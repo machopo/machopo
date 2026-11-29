@@ -9,20 +9,28 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use protocol::renderer::{CompositorMsg, RendererHostMsg, RendererMsg};
-use protocol::viz::{CompositorFrameSinkMsg, VizMsg};
+use protocol::prescan::ScriptEngineKind;
+use protocol::renderer::{CompositorMsg, RendererHostMsg, RendererMsg, Routed};
+use protocol::viz::{CompositorFrameSinkMsg, ToSink, VizMsg};
+use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken};
 
 /// A message that may go to another process.
 fn crosses<T: Serialize + DeserializeOwned + Send + 'static>() {}
 
 #[test]
 fn the_messages_across_the_boundary_can_be_serialized() {
-    // Browser -> renderer's main thread, and back.
-    crosses::<RendererMsg>();
-    crosses::<RendererHostMsg>();
+    // Identity types and prescan results.
+    crosses::<LocalFrameToken>();
+    crosses::<DevToolsFrameToken>();
+    crosses::<PageToken>();
+    crosses::<ScriptEngineKind>();
+    // Browser -> renderer's main thread, and back (routed envelopes).
+    crosses::<Routed<RendererMsg>>();
+    crosses::<Routed<RendererHostMsg>>();
     // Browser and Viz -> renderer's compositor thread.
-    crosses::<CompositorMsg>();
-    // Compositor -> Viz.
+    crosses::<Routed<CompositorMsg>>();
+    // Compositor -> Browser IO thread -> Viz.
+    crosses::<ToSink>();
     crosses::<CompositorFrameSinkMsg>();
     crosses::<VizMsg>();
 }

@@ -390,14 +390,14 @@ impl ScriptEngine for V8Engine {
         crate::frames::TOP
     }
 
-    fn frame_token(&mut self, frame: dom_api::FrameId) -> Option<dom_api::FrameToken> {
+    fn frame_token(&mut self, frame: dom_api::FrameId) -> Option<dom_api::LocalFrameToken> {
         if frame == crate::frames::TOP {
             return None;
         }
         self.state().frames.token(frame)
     }
 
-    fn frame_of_token(&mut self, token: dom_api::FrameToken) -> Option<dom_api::FrameId> {
+    fn frame_of_token(&mut self, token: dom_api::LocalFrameToken) -> Option<dom_api::FrameId> {
         self.state().frames.of_token(token).map(|frame| frame.id)
     }
 
@@ -1593,8 +1593,14 @@ impl ScriptEngine for V8Engine {
         self.data.set_idle(idle);
     }
 
-    fn set_main_frame_token(&mut self, token: dom_api::FrameToken) {
-        self.state().frames.main_token = Some(token);
+    fn set_main_frame_tokens(
+        &mut self,
+        local: dom_api::LocalFrameToken,
+        devtools: dom_api::DevToolsFrameToken,
+    ) {
+        let frames = &mut self.state().frames;
+        frames.main_token = Some(local);
+        frames.main_devtools_token = Some(devtools);
     }
 
     fn devtools_attach(&mut self, session: String, send: DevToolsSend, state: Option<&[u8]>) {
@@ -1797,7 +1803,7 @@ impl V8Engine {
                 crate::devtools::realm_destroyed(scope, before);
             }
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let token = state_scope.state().0.frames.token(frame);
+            let token = state_scope.state().0.frames.devtools_token(frame);
             crate::devtools::realm_created(&mut state_scope, context, frame, token, &document);
             if web_tests && place.is_none() {
                 install_test_runner(scope, global);

@@ -11,8 +11,9 @@
 
 use std::collections::HashMap;
 
-use protocol::FrameToken;
+use base::AtomicSequenceNumber;
 use protocol::sandbox::SandboxFlags;
+use protocol::{DevToolsFrameToken, LocalFrameToken};
 use site::{Site, SiteForCookies, StorageKey};
 
 use crate::bad_message::BadMessageReason;
@@ -20,12 +21,30 @@ use crate::navigation_controller::HistoryPlace;
 use crate::navigation_request::{DocumentLoad, NavigationRequest};
 use crate::render_process_host::LoaderParams;
 
+/// Browser-side stable identifier for a node in a [`FrameTree`] (Chromium's
+/// `FrameTreeNode::frame_tree_node_id`). Globally unique across the browser
+/// process and unchanged across renderer swaps or crashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameTreeNodeId(u64);
+
+static FRAME_TREE_NODE_IDS: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::starting_at(1);
+
+impl FrameTreeNodeId {
+    pub(crate) fn new() -> Self {
+        Self(FRAME_TREE_NODE_IDS.get_next())
+    }
+}
+
 /// A frame of the tree: its parent (none for the main frame) and its
-/// child frames, in the order they were made; its document, and its
+/// child frames, in the order they were made; its tokens, document, and
 /// navigation.
 struct FrameTreeNode {
-    parent: Option<FrameToken>,
-    children: Vec<FrameToken>,
+    parent: Option<FrameTreeNodeId>,
+    children: Vec<FrameTreeNodeId>,
+    /// DevTools/CDP frame identity: stable across renderer swaps.
+    devtools_token: DevToolsFrameToken,
+    /// Current renderer-side `LocalFrame` token used over IPC.
+    local_token: LocalFrameToken,
     /// Its place in the tab's session history (`unique_name`): empty for
     /// the main frame.
     unique_name: String,
@@ -119,7 +138,9 @@ impl CommittedOrigin {
 
 impl FrameTreeNode {
     fn new(
-        parent: Option<FrameToken>,
+        parent: Option<FrameTreeNodeId>,
+        devtools_token: DevToolsFrameToken,
+        local_token: LocalFrameToken,
         unique_name: String,
         origin: CommittedOrigin,
         storage_key: StorageKey,
@@ -127,6 +148,8 @@ impl FrameTreeNode {
         Self {
             parent,
             children: Vec::new(),
+            devtools_token,
+            local_token,
             unique_name,
             url: None,
             committed_real_load: false,
@@ -146,44 +169,83 @@ impl FrameTreeNode {
 
 /// The tree of a tab's frames, the main frame its root.
 pub struct FrameTree {
-    root: FrameToken,
-    nodes: HashMap<FrameToken, FrameTreeNode>,
+    root: FrameTreeNodeId,
+    root_devtools: DevToolsFrameToken,
+    root_local: LocalFrameToken,
+    nodes: HashMap<FrameTreeNodeId, FrameTreeNode>,
+    /// Reverse index from a renderer's `LocalFrameToken` to its tree node.
+    by_local: HashMap<LocalFrameToken, FrameTreeNodeId>,
 }
 
 impl FrameTree {
-    /// A tree of the main frame alone, whose token is `root`.
-    pub fn new(root: FrameToken) -> Self {
+    /// A tree of the main frame alone, with stable DevTools token
+    /// `devtools_token` and initial local-root IPC token `local_token`.
+    pub fn new(devtools_token: DevToolsFrameToken, local_token: LocalFrameToken) -> Self {
+        let root = FrameTreeNodeId::new();
         let mut tree = Self {
             root,
+            root_devtools: devtools_token,
+            root_local: local_token,
             nodes: HashMap::new(),
+            by_local: HashMap::new(),
         };
-        tree.reset();
+        tree.reset_with_local_token(local_token);
         tree
     }
 
-    /// The main frame's token.
-    pub fn root(&self) -> FrameToken {
+    /// The main frame's node id.
+    pub fn root(&self) -> FrameTreeNodeId {
         self.root
     }
 
-    /// Every frame's token, in no order.
-    pub(crate) fn frames(&self) -> Vec<FrameToken> {
+    /// The main frame's stable DevTools token (target id).
+    pub fn root_devtools_token(&self) -> DevToolsFrameToken {
+        self.root_devtools
+    }
+
+    /// The main frame's current renderer-side local-root token.
+    pub fn root_local_token(&self) -> LocalFrameToken {
+        self.root_local
+    }
+
+    /// `frame`'s DevTools token, if it is in the tree.
+    pub fn devtools_token(&self, frame: FrameTreeNodeId) -> Option<DevToolsFrameToken> {
+        self.nodes.get(&frame).map(|node| node.devtools_token)
+    }
+
+    /// `frame`'s current renderer-side local token, if it is in the tree.
+    pub fn local_token(&self, frame: FrameTreeNodeId) -> Option<LocalFrameToken> {
+        self.nodes.get(&frame).map(|node| node.local_token)
+    }
+
+    /// The tree node currently bound to `local`, if any.
+    pub fn node_of_local(&self, local: LocalFrameToken) -> Option<FrameTreeNodeId> {
+        self.by_local.get(&local).copied()
+    }
+
+    /// The DevTools token of the tree node currently bound to `local`, if any.
+    pub fn devtools_token_of_local(&self, local: LocalFrameToken) -> Option<DevToolsFrameToken> {
+        self.devtools_token(self.node_of_local(local)?)
+    }
+
+    /// Every frame's node id, in no order.
+    pub(crate) fn frames(&self) -> Vec<FrameTreeNodeId> {
         self.nodes.keys().copied().collect()
     }
 
     /// Whether `frame` is one of the tree's.
-    pub fn contains(&self, frame: FrameToken) -> bool {
+    pub fn contains(&self, frame: FrameTreeNodeId) -> bool {
         self.nodes.contains_key(&frame)
     }
 
     /// `frame`'s parent: none for the main frame, or a frame not in the
     /// tree.
-    pub fn parent(&self, frame: FrameToken) -> Option<FrameToken> {
+    pub fn parent(&self, frame: FrameTreeNodeId) -> Option<FrameTreeNodeId> {
         self.nodes.get(&frame)?.parent
     }
 
     /// `frame`'s child frames, in the order they were made.
-    pub fn children(&self, frame: FrameToken) -> &[FrameToken] {
+    pub fn children(&self, frame: FrameTreeNodeId) -> &[FrameTreeNodeId] {
         self.nodes
             .get(&frame)
             .map_or(&[], |node| node.children.as_slice())
@@ -191,19 +253,23 @@ impl FrameTree {
 
     /// `frame`'s document's URL, as the browser knows it: none for a frame
     /// not in the tree, or before one the browser loaded commits.
-    pub fn url(&self, frame: FrameToken) -> Option<&str> {
+    pub fn url(&self, frame: FrameTreeNodeId) -> Option<&str> {
         self.nodes.get(&frame)?.url.as_deref()
     }
 
     /// Where `frame`'s document is in the session history, as it last
     /// committed one.
-    pub(crate) fn history_place(&self, frame: FrameToken) -> Option<HistoryPlace> {
+    pub(crate) fn history_place(&self, frame: FrameTreeNodeId) -> Option<HistoryPlace> {
         self.nodes.get(&frame)?.history_place
     }
 
     /// `frame`'s document, just committed, is at `place` in the session
     /// history.
-    pub(crate) fn set_history_place(&mut self, frame: FrameToken, place: Option<HistoryPlace>) {
+    pub(crate) fn set_history_place(
+        &mut self,
+        frame: FrameTreeNodeId,
+        place: Option<HistoryPlace>,
+    ) {
         if let Some(node) = self.nodes.get_mut(&frame) {
             node.history_place = place;
         }
@@ -211,7 +277,7 @@ impl FrameTree {
 
     /// Whether `frame` committed a document not at `about:blank`: a frame
     /// not in the tree hasn't.
-    pub fn has_committed_real_load(&self, frame: FrameToken) -> bool {
+    pub fn has_committed_real_load(&self, frame: FrameTreeNodeId) -> bool {
         self.nodes
             .get(&frame)
             .is_some_and(|node| node.committed_real_load)
@@ -219,14 +285,14 @@ impl FrameTree {
 
     /// Whether `frame`'s document may open local files (a navigation it
     /// asks for to a `file:` URL): it is one, or has its origin from one.
-    pub fn may_open_local_files(&self, frame: FrameToken) -> bool {
+    pub fn may_open_local_files(&self, frame: FrameTreeNodeId) -> bool {
         self.nodes.get(&frame).is_some_and(|node| node.local)
     }
 
     /// `frame`'s place in the tab's session history, which a frame of a
     /// later document at the same place has too (Chromium's unique name):
     /// empty for the main frame.
-    pub fn unique_name(&self, frame: FrameToken) -> Option<&str> {
+    pub fn unique_name(&self, frame: FrameTreeNodeId) -> Option<&str> {
         self.nodes.get(&frame).map(|node| node.unique_name.as_str())
     }
 
@@ -236,12 +302,12 @@ impl FrameTree {
     }
 
     /// `frame`'s document's origin, as the browser knows it.
-    pub fn origin(&self, frame: FrameToken) -> Option<&url::Origin> {
+    pub fn origin(&self, frame: FrameTreeNodeId) -> Option<&url::Origin> {
         self.nodes.get(&frame).map(|node| &node.origin)
     }
 
     /// What `frame`'s document's storage is kept by.
-    pub fn storage_key(&self, frame: FrameToken) -> Option<&StorageKey> {
+    pub fn storage_key(&self, frame: FrameTreeNodeId) -> Option<&StorageKey> {
         self.nodes.get(&frame).map(|node| &node.storage_key)
     }
 
@@ -249,7 +315,7 @@ impl FrameTree {
     /// as they are (`RenderFrameHostImpl::CalculateStorageKey`): the
     /// frames above it keep their documents while it has one, as a frame
     /// whose document goes takes the frames in it with it.
-    fn storage_key_in(&self, frame: Option<FrameToken>, origin: &url::Origin) -> StorageKey {
+    fn storage_key_in(&self, frame: Option<FrameTreeNodeId>, origin: &url::Origin) -> StorageKey {
         let ancestors = std::iter::successors(frame, |at| self.nodes.get(at)?.parent)
             .filter_map(|at| self.nodes.get(&at).map(|node| &node.origin));
         StorageKey::of_frame(origin, ancestors)
@@ -260,7 +326,11 @@ impl FrameTree {
     /// `request_initiator_origin_lock`, and the `IsolationInfo` of the
     /// frame): the site it is first party to, by the frames it is in as
     /// they are now, the top-level frame's site, and its own.
-    pub(crate) fn loader_params(&self, frame: FrameToken, origin: &url::Origin) -> LoaderParams {
+    pub(crate) fn loader_params(
+        &self,
+        frame: FrameTreeNodeId,
+        origin: &url::Origin,
+    ) -> LoaderParams {
         let ancestors: Vec<&url::Origin> =
             self.ancestors(frame).map(|(_, origin)| origin).collect();
         let top = ancestors.last().copied().unwrap_or(origin);
@@ -289,9 +359,9 @@ impl FrameTree {
     /// `IsolationInfo` from the parent's).
     pub(crate) fn navigation_params(
         &self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         url: &str,
-        initiator: Option<FrameToken>,
+        initiator: Option<FrameTreeNodeId>,
     ) -> protocol::network::TrustedParams {
         let initiator = initiator
             .and_then(|initiator| self.nodes.get(&initiator))
@@ -332,7 +402,10 @@ impl FrameTree {
     /// parent's first, the top-level frame's last (none for the main
     /// frame): those a response in it would be shown in, as they last
     /// committed (Chromium's `GetLastCommittedOrigin` of each).
-    pub(crate) fn ancestor_origins(&self, frame: FrameToken) -> Vec<(FrameToken, url::Origin)> {
+    pub(crate) fn ancestor_origins(
+        &self,
+        frame: FrameTreeNodeId,
+    ) -> Vec<(FrameTreeNodeId, url::Origin)> {
         self.ancestors(frame)
             .map(|(at, origin)| (at, origin.clone()))
             .collect()
@@ -340,7 +413,10 @@ impl FrameTree {
 
     /// `frame`'s ancestors and their documents' origins, its parent's
     /// first.
-    fn ancestors(&self, frame: FrameToken) -> impl Iterator<Item = (FrameToken, &url::Origin)> {
+    fn ancestors(
+        &self,
+        frame: FrameTreeNodeId,
+    ) -> impl Iterator<Item = (FrameTreeNodeId, &url::Origin)> {
         let parent = self.nodes.get(&frame).and_then(|node| node.parent);
         std::iter::successors(parent, |at| self.nodes.get(at)?.parent)
             .filter_map(|at| self.nodes.get(&at).map(|node| (at, &node.origin)))
@@ -348,7 +424,7 @@ impl FrameTree {
 
     /// `frame`'s document's origin and whether it may open local files,
     /// for a document that has them from it.
-    pub(crate) fn committed_origin(&self, frame: FrameToken) -> Option<CommittedOrigin> {
+    pub(crate) fn committed_origin(&self, frame: FrameTreeNodeId) -> Option<CommittedOrigin> {
         let node = self.nodes.get(&frame)?;
         Some(CommittedOrigin {
             origin: node.origin.clone(),
@@ -357,7 +433,7 @@ impl FrameTree {
     }
 
     /// `frame`'s iframe's `srcdoc`, as the renderer last told.
-    pub fn srcdoc(&self, frame: FrameToken) -> Option<&str> {
+    pub fn srcdoc(&self, frame: FrameTreeNodeId) -> Option<&str> {
         self.nodes.get(&frame).map(|node| node.srcdoc.as_str())
     }
 
@@ -366,7 +442,7 @@ impl FrameTree {
     /// iframe), is a bad message.
     pub(crate) fn set_srcdoc(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         srcdoc: &str,
     ) -> Result<(), BadMessageReason> {
         match self.nodes.get_mut(&frame) {
@@ -385,7 +461,7 @@ impl FrameTree {
     /// iframe), is a bad message.
     pub(crate) fn set_frame_policy(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         sandbox: SandboxFlags,
     ) -> Result<(), BadMessageReason> {
         let parent = self
@@ -405,7 +481,7 @@ impl FrameTree {
 
     /// What `frame`'s next document is sandboxed by (its pending flags);
     /// none for a frame the tree doesn't have.
-    pub(crate) fn pending_sandbox(&self, frame: FrameToken) -> SandboxFlags {
+    pub(crate) fn pending_sandbox(&self, frame: FrameTreeNodeId) -> SandboxFlags {
         self.nodes
             .get(&frame)
             .map_or(SandboxFlags::NONE, |node| node.pending_sandbox)
@@ -413,14 +489,14 @@ impl FrameTree {
 
     /// What `frame`'s document is sandboxed by, as it last committed; none
     /// for a frame the tree doesn't have.
-    pub fn sandbox(&self, frame: FrameToken) -> SandboxFlags {
+    pub fn sandbox(&self, frame: FrameTreeNodeId) -> SandboxFlags {
         self.nodes
             .get(&frame)
             .map_or(SandboxFlags::NONE, |node| node.sandbox)
     }
 
     /// Whether `frame` is `ancestor` or below it.
-    pub(crate) fn is_within(&self, frame: FrameToken, ancestor: FrameToken) -> bool {
+    pub(crate) fn is_within(&self, frame: FrameTreeNodeId, ancestor: FrameTreeNodeId) -> bool {
         std::iter::successors(Some(frame), |at| self.nodes.get(at)?.parent).any(|at| at == ancestor)
     }
 
@@ -436,7 +512,7 @@ impl FrameTree {
     }
 
     /// `frame`'s navigation on its way.
-    pub(crate) fn navigation(&self, frame: FrameToken) -> Option<&NavigationRequest> {
+    pub(crate) fn navigation(&self, frame: FrameTreeNodeId) -> Option<&NavigationRequest> {
         self.nodes.get(&frame)?.navigation.as_ref()
     }
 
@@ -444,7 +520,11 @@ impl FrameTree {
     /// way, or sent to commit and not yet reported committed: none once it
     /// has committed, or stopped, or another took its place, or the frame
     /// went.
-    pub(crate) fn uncommitted_url(&self, frame: FrameToken, navigation_id: u64) -> Option<&str> {
+    pub(crate) fn uncommitted_url(
+        &self,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+    ) -> Option<&str> {
         let node = self.nodes.get(&frame)?;
         if let Some(navigation) = node.navigation.as_ref().filter(|n| n.id == navigation_id) {
             return Some(&navigation.url);
@@ -457,7 +537,7 @@ impl FrameTree {
 
     /// The frame whose navigation on its way is the renderer's `begin_id`
     /// (`BeginNavigation`'s), and the browser's number for it.
-    pub(crate) fn navigation_of_begin_id(&self, begin_id: u64) -> Option<(FrameToken, u64)> {
+    pub(crate) fn navigation_of_begin_id(&self, begin_id: u64) -> Option<(FrameTreeNodeId, u64)> {
         self.nodes.iter().find_map(|(frame, node)| {
             node.navigation
                 .as_ref()
@@ -469,7 +549,7 @@ impl FrameTree {
     /// `frame`'s navigation on its way, if it is `navigation_id`.
     pub(crate) fn navigation_mut(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation_id: u64,
     ) -> Option<&mut NavigationRequest> {
         self.nodes
@@ -484,7 +564,7 @@ impl FrameTree {
     /// not in the tree (it went), `navigation` going with it.
     pub(crate) fn set_navigation(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation: NavigationRequest,
     ) -> Result<Option<NavigationRequest>, FrameGone> {
         match self.nodes.get_mut(&frame) {
@@ -495,7 +575,10 @@ impl FrameTree {
 
     /// `frame`'s navigation taken out, whichever it is: another takes its
     /// place.
-    pub(crate) fn take_any_navigation(&mut self, frame: FrameToken) -> Option<NavigationRequest> {
+    pub(crate) fn take_any_navigation(
+        &mut self,
+        frame: FrameTreeNodeId,
+    ) -> Option<NavigationRequest> {
         self.nodes.get_mut(&frame)?.navigation.take()
     }
 
@@ -503,7 +586,7 @@ impl FrameTree {
     /// over.
     pub(crate) fn take_navigation(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation_id: u64,
     ) -> Option<NavigationRequest> {
         self.nodes
@@ -518,7 +601,7 @@ impl FrameTree {
     /// (`did_commit`), it is the frame's.
     pub(crate) fn committing(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation_id: u64,
         url: &str,
         origin: CommittedOrigin,
@@ -536,7 +619,7 @@ impl FrameTree {
 
     /// `load` is that of the document `frame` was last sent to commit,
     /// whose body still comes; it goes if the frame has.
-    pub(crate) fn set_document_load(&mut self, frame: FrameToken, load: DocumentLoad) {
+    pub(crate) fn set_document_load(&mut self, frame: FrameTreeNodeId, load: DocumentLoad) {
         if let Some(node) = self.nodes.get_mut(&frame) {
             node.document_load = Some(load);
         }
@@ -544,7 +627,10 @@ impl FrameTree {
 
     /// `frame`'s document's load taken out, whichever it is: another
     /// document commits.
-    pub(crate) fn take_any_document_load(&mut self, frame: FrameToken) -> Option<DocumentLoad> {
+    pub(crate) fn take_any_document_load(
+        &mut self,
+        frame: FrameTreeNodeId,
+    ) -> Option<DocumentLoad> {
         self.nodes.get_mut(&frame)?.document_load.take()
     }
 
@@ -552,7 +638,7 @@ impl FrameTree {
     /// `navigation_id`'s: it ended.
     pub(crate) fn take_document_load(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation_id: u64,
     ) -> Option<DocumentLoad> {
         self.nodes
@@ -571,7 +657,7 @@ impl FrameTree {
     /// process lock it has isn't here).
     pub(crate) fn did_commit(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation_id: u64,
         url: &str,
     ) -> Result<(), BadMessageReason> {
@@ -628,7 +714,7 @@ impl FrameTree {
     /// before any, its initial `about:blank`), is a bad message.
     pub(crate) fn did_commit_same_document(
         &mut self,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         url: &str,
     ) -> Result<(), BadMessageReason> {
         let Some(node) = self.nodes.get_mut(&frame) else {
@@ -659,27 +745,29 @@ impl FrameTree {
     /// `frame` was made, the last child of `parent`
     /// (`FrameTreeNode::AddChild`), named `name`, by script running if
     /// `created_by_script`: its unique name comes of them. A parent the
-    /// tree doesn't have, or a token one of its frames has already, is a
-    /// bad message.
+    /// tree doesn't have, or a local token one of its frames has already,
+    /// is a bad message.
     pub fn add_child(
         &mut self,
-        parent: FrameToken,
-        frame: FrameToken,
+        parent: LocalFrameToken,
+        frame: LocalFrameToken,
         name: &str,
         created_by_script: bool,
         sandbox: SandboxFlags,
-    ) -> Result<(), BadMessageReason> {
-        if self.nodes.contains_key(&frame) {
+    ) -> Result<FrameTreeNodeId, BadMessageReason> {
+        if self.by_local.contains_key(&frame) {
             return Err(BadMessageReason::FrameTokenInUse);
         }
-        if !self.nodes.contains_key(&parent) {
-            return Err(BadMessageReason::FrameParentUnknown);
-        }
-        let unique_name = crate::unique_name::for_new_child(self, parent, name, created_by_script);
-        let Some(node) = self.nodes.get_mut(&parent) else {
+        let Some(&parent_id) = self.by_local.get(&parent) else {
             return Err(BadMessageReason::FrameParentUnknown);
         };
-        node.children.push(frame);
+        let unique_name =
+            crate::unique_name::for_new_child(self, parent_id, name, created_by_script);
+        let id = FrameTreeNodeId::new();
+        let Some(node) = self.nodes.get_mut(&parent_id) else {
+            return Err(BadMessageReason::FrameParentUnknown);
+        };
+        node.children.push(id);
         // Its initial `about:blank` has its parent's origin.
         let origin = CommittedOrigin {
             origin: node.origin.clone(),
@@ -693,19 +781,29 @@ impl FrameTree {
         } else {
             origin
         };
-        let storage_key = self.storage_key_in(Some(parent), &origin.origin);
-        let mut child = FrameTreeNode::new(Some(parent), unique_name, origin, storage_key);
+        let storage_key = self.storage_key_in(Some(parent_id), &origin.origin);
+        // Same-process child frames share the same 128-bit identity for DevTools.
+        let devtools_token = DevToolsFrameToken(frame.0);
+        let mut child = FrameTreeNode::new(
+            Some(parent_id),
+            devtools_token,
+            frame,
+            unique_name,
+            origin,
+            storage_key,
+        );
         child.pending_sandbox = sandbox;
         child.sandbox = sandbox;
-        self.nodes.insert(frame, child);
-        Ok(())
+        self.nodes.insert(id, child);
+        self.by_local.insert(frame, id);
+        Ok(id)
     }
 
     /// `frame` has gone, and the frames in it with it
     /// (`RenderFrameHostImpl::Detach`), their navigations stopped. A frame
     /// the tree doesn't have, or the main frame (Chromium's
     /// `RFH_DETACH_MAIN_FRAME`), is a bad message.
-    pub fn remove(&mut self, frame: FrameToken) -> Result<(), BadMessageReason> {
+    pub fn remove(&mut self, frame: FrameTreeNodeId) -> Result<(), BadMessageReason> {
         let Some(node) = self.nodes.get(&frame) else {
             return Err(BadMessageReason::DetachUnknownFrame);
         };
@@ -718,28 +816,47 @@ impl FrameTree {
         let mut gone = vec![frame];
         while let Some(at) = gone.pop() {
             if let Some(node) = self.nodes.remove(&at) {
+                self.by_local.remove(&node.local_token);
                 gone.extend(node.children);
             }
         }
         Ok(())
     }
 
-    /// The main frame alone again, showing nothing: its renderer has gone,
-    /// or another took its place (`RenderFrameHostImpl::ResetChildren` as
-    /// the process is gone). What was sent to commit goes; its navigation
-    /// on its way, if the caller left it, goes on, to commit in the next
-    /// renderer.
+    /// The main frame alone again, showing nothing: its renderer has gone
+    /// (`RenderFrameHostImpl::ResetChildren`). Keeps the main frame's node id,
+    /// stable DevTools token, current local token, pending sandbox flags, and
+    /// any browser-initiated navigation on its way.
     pub fn reset(&mut self) {
-        let navigation = self
+        self.reset_with_local_token(self.root_local);
+    }
+
+    /// Like [`reset`](Self::reset), replacing the main frame's renderer-side
+    /// local token with `local_token` (a swap or relaunch into a new local
+    /// root).
+    pub fn reset_with_local_token(&mut self, local_token: LocalFrameToken) {
+        let (navigation, pending_sandbox) = self
             .nodes
             .get_mut(&self.root)
-            .and_then(|root| root.navigation.take());
+            .map(|root| (root.navigation.take(), root.pending_sandbox))
+            .unwrap_or((None, SandboxFlags::NONE));
         self.nodes.clear();
+        self.by_local.clear();
+        self.root_local = local_token;
         let origin = CommittedOrigin::opaque();
         let storage_key = StorageKey::first_party(&origin.origin);
-        let mut root = FrameTreeNode::new(None, String::new(), origin, storage_key);
+        let mut root = FrameTreeNode::new(
+            None,
+            self.root_devtools,
+            local_token,
+            String::new(),
+            origin,
+            storage_key,
+        );
+        root.pending_sandbox = pending_sandbox;
         root.navigation = navigation;
         self.nodes.insert(self.root, root);
+        self.by_local.insert(local_token, self.root);
     }
 }
 
@@ -770,13 +887,31 @@ pub(crate) fn can_have_url_rewritten(document: &url::Url, target: &url::Url) -> 
 mod tests {
     use super::*;
 
-    fn token(n: u8) -> FrameToken {
-        FrameToken([n; 16])
+    fn local(n: u8) -> LocalFrameToken {
+        LocalFrameToken([n; 16])
+    }
+
+    fn tree() -> (FrameTree, FrameTreeNodeId) {
+        let tree = FrameTree::new(DevToolsFrameToken([0xAA; 16]), local(0));
+        let root = tree.root();
+        (tree, root)
+    }
+
+    fn add(
+        tree: &mut FrameTree,
+        parent: FrameTreeNodeId,
+        frame: u8,
+        name: &str,
+        created_by_script: bool,
+        sandbox: SandboxFlags,
+    ) -> Result<FrameTreeNodeId, BadMessageReason> {
+        let parent_local = tree.local_token(parent).unwrap_or(local(99));
+        tree.add_child(parent_local, local(frame), name, created_by_script, sandbox)
     }
 
     /// `frame` commits navigation `id`'s document at `url`, of `url`'s
     /// origin.
-    fn commit_at(tree: &mut FrameTree, frame: FrameToken, id: u64, url: &str) {
+    fn commit_at(tree: &mut FrameTree, frame: FrameTreeNodeId, id: u64, url: &str) {
         let origin = CommittedOrigin {
             origin: url::Url::parse(url).unwrap().origin(),
             local: false,
@@ -799,19 +934,18 @@ mod tests {
     #[test]
     fn a_frames_sandbox_flags_are_its_iframes_and_its_parents() {
         use protocol::sandbox::{SandboxFlags, parse};
-        let mut tree = FrameTree::new(token(0));
-        commit_at(&mut tree, token(0), 1, "https://a.example/");
+        let (mut tree, root) = tree();
+        commit_at(&mut tree, root, 1, "https://a.example/");
         let scripts = parse("allow-same-origin").flags;
-        tree.add_child(token(0), token(1), "", false, SandboxFlags::NONE)
-            .unwrap();
-        assert_eq!(tree.sandbox(token(1)), SandboxFlags::NONE);
-        assert!(tree.origin(token(1)).unwrap().is_tuple());
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.sandbox(f1), SandboxFlags::NONE);
+        assert!(tree.origin(f1).unwrap().is_tuple());
         let all = parse("").flags;
-        tree.add_child(token(0), token(2), "", false, all).unwrap();
-        assert!(!tree.origin(token(2)).unwrap().is_tuple());
+        let f2 = add(&mut tree, root, 2, "", false, all).unwrap();
+        assert!(!tree.origin(f2).unwrap().is_tuple());
         // Its own document's, as it committed; then its child's.
         tree.committing(
-            token(1),
+            f1,
             2,
             "https://a.example/child",
             CommittedOrigin {
@@ -820,23 +954,21 @@ mod tests {
             },
             scripts,
         );
-        tree.did_commit(token(1), 2, "https://a.example/child")
-            .unwrap();
-        tree.add_child(token(1), token(3), "", false, SandboxFlags::NONE)
-            .unwrap();
-        assert_eq!(tree.sandbox(token(3)), scripts);
+        tree.did_commit(f1, 2, "https://a.example/child").unwrap();
+        let f3 = add(&mut tree, f1, 3, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.sandbox(f3), scripts);
         let forms = parse("allow-same-origin allow-scripts").flags;
-        tree.set_frame_policy(token(3), forms).unwrap();
-        assert_eq!(tree.pending_sandbox(token(3)), forms | scripts);
-        assert_eq!(tree.sandbox(token(3)), scripts, "the next document's");
-        tree.set_frame_policy(token(1), SandboxFlags::NONE).unwrap();
-        assert_eq!(tree.pending_sandbox(token(1)), SandboxFlags::NONE);
+        tree.set_frame_policy(f3, forms).unwrap();
+        assert_eq!(tree.pending_sandbox(f3), forms | scripts);
+        assert_eq!(tree.sandbox(f3), scripts, "the next document's");
+        tree.set_frame_policy(f1, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.pending_sandbox(f1), SandboxFlags::NONE);
         assert_eq!(
-            tree.set_frame_policy(token(0), all),
+            tree.set_frame_policy(root, all),
             Err(BadMessageReason::FramePolicyOfUnknownFrame)
         );
         assert_eq!(
-            tree.set_frame_policy(token(9), all),
+            tree.set_frame_policy(FrameTreeNodeId(999_999), all),
             Err(BadMessageReason::FramePolicyOfUnknownFrame)
         );
     }
@@ -847,54 +979,33 @@ mod tests {
     /// another site. The main frame alone again has an opaque one.
     #[test]
     fn each_frames_storage_key_is_of_the_frames_it_is_in() {
-        let mut tree = FrameTree::new(token(0));
-        assert!(tree.storage_key(token(0)).unwrap().is_third_party());
-        commit_at(&mut tree, token(0), 1, "https://a.example/");
-        let main = tree.storage_key(token(0)).unwrap().clone();
+        let (mut tree, root) = tree();
+        assert!(tree.storage_key(root).unwrap().is_third_party());
+        commit_at(&mut tree, root, 1, "https://a.example/");
+        let main = tree.storage_key(root).unwrap().clone();
         assert_eq!(
             main,
             StorageKey::first_party(&url::Url::parse("https://a.example/").unwrap().origin())
         );
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        assert_eq!(tree.storage_key(token(1)), Some(&main));
-        commit_at(&mut tree, token(1), 2, "https://b.example/");
-        let child = tree.storage_key(token(1)).unwrap();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.storage_key(f1), Some(&main));
+        commit_at(&mut tree, f1, 2, "https://b.example/");
+        let child = tree.storage_key(f1).unwrap();
         assert!(child.is_third_party());
         assert_eq!(child.top_level_site(), main.top_level_site());
         // `a.example` again, in `b.example`: a third party's.
-        tree.add_child(
-            token(1),
-            token(2),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        commit_at(&mut tree, token(2), 3, "https://www.a.example/");
-        let grandchild = tree.storage_key(token(2)).unwrap();
+        let f2 = add(&mut tree, f1, 2, "", false, SandboxFlags::NONE).unwrap();
+        commit_at(&mut tree, f2, 3, "https://www.a.example/");
+        let grandchild = tree.storage_key(f2).unwrap();
         assert!(grandchild.is_third_party());
         assert_eq!(grandchild.top_level_site(), main.top_level_site());
         // Of the main frame's site, in it directly: first party.
-        tree.add_child(
-            token(0),
-            token(3),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        commit_at(&mut tree, token(3), 4, "https://www.a.example/");
-        assert!(!tree.storage_key(token(3)).unwrap().is_third_party());
-        assert_eq!(tree.storage_key(token(9)), None);
+        let f3 = add(&mut tree, root, 3, "", false, SandboxFlags::NONE).unwrap();
+        commit_at(&mut tree, f3, 4, "https://www.a.example/");
+        assert!(!tree.storage_key(f3).unwrap().is_third_party());
+        assert_eq!(tree.storage_key(FrameTreeNodeId(999_999)), None);
         tree.reset();
-        assert!(tree.storage_key(token(0)).unwrap().is_third_party());
+        assert!(tree.storage_key(root).unwrap().is_third_party());
     }
 
     /// A loader's params: the document's origin, the site it is first
@@ -910,9 +1021,9 @@ mod tests {
             )
         };
         let a = || Some("https://a.example".to_owned());
-        let mut tree = FrameTree::new(token(0));
-        commit_at(&mut tree, token(0), 1, "https://a.example/");
-        let main = tree.loader_params(token(0), &origin("https://www.a.example/"));
+        let (mut tree, root) = tree();
+        commit_at(&mut tree, root, 1, "https://a.example/");
+        let main = tree.loader_params(root, &origin("https://www.a.example/"));
         assert_eq!(main.origin, origin("https://www.a.example/"));
         assert_eq!(sites(&main), (a(), a()));
         // Its requests' initiator is its document's origin, none a
@@ -922,19 +1033,12 @@ mod tests {
             Some("https://www.a.example")
         );
         assert!(!main.trusted.is_main_frame_navigation);
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
         assert_eq!(
-            sites(&tree.loader_params(token(1), &origin("https://sub.a.example/"))),
+            sites(&tree.loader_params(f1, &origin("https://sub.a.example/"))),
             (a(), a())
         );
-        let third = tree.loader_params(token(1), &origin("https://b.example/"));
+        let third = tree.loader_params(f1, &origin("https://b.example/"));
         assert_eq!(sites(&third), (None, a()));
         // Its own site, not the top-level frame's.
         assert_eq!(
@@ -943,19 +1047,12 @@ mod tests {
         );
         assert_eq!(main.trusted.frame_site, a());
         // `a.example` in `b.example` in `a.example`: no site's first party.
-        commit_at(&mut tree, token(1), 2, "https://b.example/");
-        tree.add_child(
-            token(1),
-            token(2),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        let below = tree.loader_params(token(2), &origin("https://a.example/"));
+        commit_at(&mut tree, f1, 2, "https://b.example/");
+        let f2 = add(&mut tree, f1, 2, "", false, SandboxFlags::NONE).unwrap();
+        let below = tree.loader_params(f2, &origin("https://a.example/"));
         assert_eq!(below.trusted.site_for_cookies, None);
         // An opaque top-level frame: no site; its initiator `null`.
-        let opaque = tree.loader_params(token(0), &url::Url::parse("data:,").unwrap().origin());
+        let opaque = tree.loader_params(root, &url::Url::parse("data:,").unwrap().origin());
         assert_eq!(sites(&opaque), (None, None));
         assert_eq!(opaque.trusted.frame_site, None);
         assert_eq!(opaque.trusted.initiator.as_deref(), Some("null"));
@@ -967,26 +1064,19 @@ mod tests {
     /// browser's own; no frame site (its URL's at each hop).
     #[test]
     fn a_navigations_params_are_of_its_frame_and_initiator() {
-        let mut tree = FrameTree::new(token(0));
-        commit_at(&mut tree, token(0), 1, "https://a.example/");
-        let main = tree.navigation_params(token(0), "https://www.b.example/x", None);
+        let (mut tree, root) = tree();
+        commit_at(&mut tree, root, 1, "https://a.example/");
+        let main = tree.navigation_params(root, "https://www.b.example/x", None);
         assert_eq!(main.site_for_cookies.as_deref(), Some("https://b.example"));
         assert_eq!(main.top_frame_site.as_deref(), Some("https://b.example"));
         assert_eq!(main.initiator, None);
         assert!(main.is_main_frame_navigation);
         assert_eq!(main.frame_site, None);
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        commit_at(&mut tree, token(1), 2, "https://c.example/");
-        let asked = tree.navigation_params(token(0), "https://b.example/", Some(token(1)));
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        commit_at(&mut tree, f1, 2, "https://c.example/");
+        let asked = tree.navigation_params(root, "https://b.example/", Some(f1));
         assert_eq!(asked.initiator.as_deref(), Some("https://c.example"));
-        let child = tree.navigation_params(token(1), "https://d.example/", Some(token(0)));
+        let child = tree.navigation_params(f1, "https://d.example/", Some(root));
         assert_eq!(child.site_for_cookies.as_deref(), Some("https://a.example"));
         assert_eq!(child.top_frame_site.as_deref(), Some("https://a.example"));
         assert_eq!(child.initiator.as_deref(), Some("https://a.example"));
@@ -999,66 +1089,34 @@ mod tests {
     /// they were made; a frame removed takes the frames in it with it.
     #[test]
     fn frames_come_and_go_with_the_frames_in_them() {
-        let mut tree = FrameTree::new(token(0));
-        assert_eq!(tree.root(), token(0));
+        let (mut tree, root) = tree();
+        assert_eq!(tree.root(), root);
         assert_eq!(tree.len(), 1);
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        tree.add_child(
-            token(0),
-            token(2),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        tree.add_child(
-            token(1),
-            token(3),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        tree.add_child(
-            token(3),
-            token(4),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        assert_eq!(tree.children(token(0)), [token(1), token(2)]);
-        assert_eq!(tree.children(token(1)), [token(3)]);
-        assert_eq!(tree.parent(token(4)), Some(token(3)));
-        assert_eq!(tree.parent(token(0)), None);
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        let f2 = add(&mut tree, root, 2, "", false, SandboxFlags::NONE).unwrap();
+        let f3 = add(&mut tree, f1, 3, "", false, SandboxFlags::NONE).unwrap();
+        let f4 = add(&mut tree, f3, 4, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.children(root), [f1, f2]);
+        assert_eq!(tree.children(f1), [f3]);
+        assert_eq!(tree.parent(f4), Some(f3));
+        assert_eq!(tree.parent(root), None);
         assert_eq!(tree.len(), 5);
-        tree.remove(token(1)).unwrap();
-        assert_eq!(tree.children(token(0)), [token(2)]);
-        for gone in [token(1), token(3), token(4)] {
+        tree.remove(f1).unwrap();
+        assert_eq!(tree.children(root), [f2]);
+        for (gone, tok) in [(f1, 1), (f3, 3), (f4, 4)] {
             assert!(!tree.contains(gone), "{gone:?}");
+            assert_eq!(tree.node_of_local(local(tok)), None);
         }
         assert_eq!(tree.len(), 2);
-        // Gone, its token may be made again.
-        tree.add_child(
-            token(2),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        assert_eq!(tree.parent(token(1)), Some(token(2)));
+        // Gone, its local token may be made again as a new node.
+        let f1_again = add(&mut tree, f2, 1, "", false, SandboxFlags::NONE).unwrap();
+        assert_ne!(f1_again, f1);
+        assert_eq!(tree.parent(f1_again), Some(f2));
         tree.reset();
         assert_eq!(tree.len(), 1);
-        assert!(tree.children(token(0)).is_empty());
-        assert!(!tree.contains(token(2)));
+        assert!(tree.children(root).is_empty());
+        assert!(!tree.contains(f2));
+        assert_eq!(tree.node_of_local(local(2)), None);
     }
 
     /// A frame's document is what the renderer reports committing; it may
@@ -1066,93 +1124,61 @@ mod tests {
     /// new child frame's initial `about:blank` may if its parent may.
     #[test]
     fn a_frames_document_is_what_it_committed() {
-        let mut tree = FrameTree::new(token(0));
-        assert_eq!(tree.url(token(0)), None);
-        assert!(!tree.may_open_local_files(token(0)));
-        let local = CommittedOrigin {
+        let (mut tree, root) = tree();
+        assert_eq!(tree.url(root), None);
+        assert!(!tree.may_open_local_files(root));
+        let local_origin = CommittedOrigin {
             origin: url::Url::parse("file:///a.html").unwrap().origin(),
             local: true,
         };
-        tree.committing(
-            token(0),
-            1,
-            "file:///a.html",
-            local,
-            protocol::sandbox::SandboxFlags::NONE,
-        );
-        tree.did_commit(token(0), 1, "file:///a.html").unwrap();
-        assert_eq!(tree.url(token(0)), Some("file:///a.html"));
-        assert!(tree.may_open_local_files(token(0)));
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        assert!(tree.may_open_local_files(token(1)), "its parent's");
-        assert_eq!(tree.url(token(1)), None);
-        let parents = tree.committed_origin(token(0)).unwrap();
-        tree.committing(
-            token(1),
-            2,
-            "file:///b.html",
-            parents,
-            protocol::sandbox::SandboxFlags::NONE,
-        );
-        tree.did_commit(token(1), 2, "file:///b.html").unwrap();
-        assert!(tree.may_open_local_files(token(1)), "as sent");
+        tree.committing(root, 1, "file:///a.html", local_origin, SandboxFlags::NONE);
+        tree.did_commit(root, 1, "file:///a.html").unwrap();
+        assert_eq!(tree.url(root), Some("file:///a.html"));
+        assert!(tree.may_open_local_files(root));
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        assert!(tree.may_open_local_files(f1), "its parent's");
+        assert_eq!(tree.url(f1), None);
+        let parents = tree.committed_origin(root).unwrap();
+        tree.committing(f1, 2, "file:///b.html", parents, SandboxFlags::NONE);
+        tree.did_commit(f1, 2, "file:///b.html").unwrap();
+        assert!(tree.may_open_local_files(f1), "as sent");
         let web = url::Url::parse("https://a.test/").unwrap().origin();
         let committed = CommittedOrigin {
             origin: web.clone(),
             local: false,
         };
-        tree.committing(
-            token(0),
-            4,
-            "https://a.test/",
-            committed,
-            protocol::sandbox::SandboxFlags::NONE,
-        );
-        tree.did_commit(token(0), 4, "https://a.test/").unwrap();
-        assert!(!tree.may_open_local_files(token(0)));
-        assert_eq!(tree.origin(token(0)), Some(&web));
-        assert_ne!(tree.origin(token(1)), Some(&web), "a local file's");
-        tree.add_child(
-            token(0),
-            token(2),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        assert!(!tree.may_open_local_files(token(2)), "its parent's");
-        assert_eq!(tree.origin(token(2)), Some(&web), "its parent's");
+        tree.committing(root, 4, "https://a.test/", committed, SandboxFlags::NONE);
+        tree.did_commit(root, 4, "https://a.test/").unwrap();
+        assert!(!tree.may_open_local_files(root));
+        assert_eq!(tree.origin(root), Some(&web));
+        assert_ne!(tree.origin(f1), Some(&web), "a local file's");
+        let f2 = add(&mut tree, root, 2, "", false, SandboxFlags::NONE).unwrap();
+        assert!(!tree.may_open_local_files(f2), "its parent's");
+        assert_eq!(tree.origin(f2), Some(&web), "its parent's");
         // Its iframe's `srcdoc`, a child frame's alone.
-        assert_eq!(tree.srcdoc(token(2)), Some(""));
-        tree.set_srcdoc(token(2), "<p>x").unwrap();
-        assert_eq!(tree.srcdoc(token(2)), Some("<p>x"));
-        for frame in [token(0), token(9)] {
+        assert_eq!(tree.srcdoc(f2), Some(""));
+        tree.set_srcdoc(f2, "<p>x").unwrap();
+        assert_eq!(tree.srcdoc(f2), Some("<p>x"));
+        for frame in [root, FrameTreeNodeId(999_999)] {
             assert_eq!(
                 tree.set_srcdoc(frame, "y"),
                 Err(BadMessageReason::SrcdocOfUnknownFrame)
             );
         }
         assert_eq!(
-            tree.did_commit(token(9), 5, "https://a.test/"),
+            tree.did_commit(FrameTreeNodeId(999_999), 5, "https://a.test/"),
             Err(BadMessageReason::CommitOfUnknownFrame)
         );
         // Its first document not at `about:blank`, whatever comes after.
-        assert!(!tree.has_committed_real_load(token(2)));
-        commit(&mut tree, token(2), 6, "about:blank#x");
-        assert!(!tree.has_committed_real_load(token(2)));
-        commit(&mut tree, token(2), 7, "about:srcdoc");
-        assert!(tree.has_committed_real_load(token(2)));
-        commit(&mut tree, token(2), 8, "about:blank");
-        assert!(tree.has_committed_real_load(token(2)));
+        assert!(!tree.has_committed_real_load(f2));
+        commit(&mut tree, f2, 6, "about:blank#x");
+        assert!(!tree.has_committed_real_load(f2));
+        commit(&mut tree, f2, 7, "about:srcdoc");
+        assert!(tree.has_committed_real_load(f2));
+        commit(&mut tree, f2, 8, "about:blank");
+        assert!(tree.has_committed_real_load(f2));
         tree.reset();
-        assert_eq!(tree.url(token(0)), None);
+        assert_eq!(tree.url(root), None);
     }
 
     /// A commit reported is one the browser sent the frame, at the URL it
@@ -1161,78 +1187,65 @@ mod tests {
     /// anything else is a bad message.
     #[test]
     fn a_commit_is_one_the_browser_sent() {
-        let mut tree = FrameTree::new(token(0));
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
+        let (mut tree, root) = tree();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
         let web = |url: &str| CommittedOrigin {
             origin: url::Url::parse(url).unwrap().origin(),
             local: false,
         };
         tree.committing(
-            token(0),
+            root,
             1,
             "https://a.test/",
             web("https://a.test/"),
-            protocol::sandbox::SandboxFlags::NONE,
+            SandboxFlags::NONE,
         );
         tree.committing(
-            token(0),
+            root,
             2,
             "https://b.test/",
             web("https://b.test/"),
-            protocol::sandbox::SandboxFlags::NONE,
+            SandboxFlags::NONE,
         );
         assert_eq!(
-            tree.did_commit(token(0), 3, "https://a.test/"),
+            tree.did_commit(root, 3, "https://a.test/"),
             Err(BadMessageReason::CommitOfNoNavigation)
         );
         assert_eq!(
-            tree.did_commit(token(1), 1, "https://a.test/"),
+            tree.did_commit(f1, 1, "https://a.test/"),
             Err(BadMessageReason::CommitOfNoNavigation),
             "another frame's"
         );
         assert_eq!(
-            tree.did_commit(token(0), 2, "https://a.test/"),
+            tree.did_commit(root, 2, "https://a.test/"),
             Err(BadMessageReason::CommitOfAnotherUrl)
         );
-        tree.did_commit(token(0), 2, "https://b.test/").unwrap();
-        assert_eq!(tree.url(token(0)), Some("https://b.test/"));
-        assert!(
-            tree.origin(token(0))
-                .is_some_and(|origin| origin.is_tuple())
-        );
+        tree.did_commit(root, 2, "https://b.test/").unwrap();
+        assert_eq!(tree.url(root), Some("https://b.test/"));
+        assert!(tree.origin(root).is_some_and(|origin| origin.is_tuple()));
         for (id, url) in [(1, "https://a.test/"), (2, "https://b.test/")] {
             assert_eq!(
-                tree.did_commit(token(0), id, url),
+                tree.did_commit(root, id, url),
                 Err(BadMessageReason::CommitOfNoNavigation),
                 "{id}: gone"
             );
         }
         // The renderer's own: a child frame's `javascript:` URL alone.
         let renderer = protocol::renderer::RENDERER_COMMIT;
-        for (frame, url) in [(token(0), "javascript:1"), (token(1), "https://a.test/")] {
+        for (frame, url) in [(root, "javascript:1"), (f1, "https://a.test/")] {
             assert_eq!(
                 tree.did_commit(frame, renderer, url),
                 Err(BadMessageReason::CommitOfNoNavigation),
                 "{url}"
             );
         }
-        tree.did_commit(token(1), renderer, "JavaScript:1").unwrap();
-        assert!(
-            tree.origin(token(1))
-                .is_some_and(|origin| !origin.is_tuple())
-        );
+        tree.did_commit(f1, renderer, "JavaScript:1").unwrap();
+        assert!(tree.origin(f1).is_some_and(|origin| !origin.is_tuple()));
     }
 
     /// The browser sent `frame` navigation `id` to commit at `url`, of an
     /// opaque origin, and the renderer committed it.
-    fn commit(tree: &mut FrameTree, frame: FrameToken, id: u64, url: &str) {
+    fn commit(tree: &mut FrameTree, frame: FrameTreeNodeId, id: u64, url: &str) {
         tree.committing(
             frame,
             id,
@@ -1250,19 +1263,12 @@ mod tests {
     /// message, which leaves its URL as it was.
     #[test]
     fn a_document_navigates_within_itself_as_html_lets_it() {
-        let mut tree = FrameTree::new(token(0));
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
+        let (mut tree, root) = tree();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
         let cases = [
-            (token(1), "about:blank#x", true),
-            (token(1), "about:blank?q", false),
-            (token(0), "about:blank", true),
+            (f1, "about:blank#x", true),
+            (f1, "about:blank?q", false),
+            (root, "about:blank", true),
         ];
         for (frame, url, ok) in cases {
             assert_eq!(
@@ -1271,17 +1277,18 @@ mod tests {
                 "{url}"
             );
         }
-        commit(&mut tree, token(0), 1, "https://a.test/p?q#f");
-        commit(&mut tree, token(1), 2, "file:///d/f.html");
+        commit(&mut tree, root, 1, "https://a.test/p?q#f");
+        commit(&mut tree, f1, 2, "file:///d/f.html");
+        let missing = FrameTreeNodeId(999_999);
         let cases = [
-            (token(0), "https://a.test/other?r", true),
-            (token(0), "https://b.test/other", false),
-            (token(0), "http://a.test/other", false),
-            (token(0), "https://u@a.test/other", false),
-            (token(0), "https://a.test:8443/other", false),
-            (token(1), "file:///d/f.html?x#y", true),
-            (token(1), "file:///d/g.html", false),
-            (token(9), "https://a.test/", false),
+            (root, "https://a.test/other?r", true),
+            (root, "https://b.test/other", false),
+            (root, "http://a.test/other", false),
+            (root, "https://u@a.test/other", false),
+            (root, "https://a.test:8443/other", false),
+            (f1, "file:///d/f.html?x#y", true),
+            (f1, "file:///d/g.html", false),
+            (missing, "https://a.test/", false),
         ];
         for (frame, url, ok) in cases {
             assert_eq!(
@@ -1290,23 +1297,23 @@ mod tests {
                 "{url}"
             );
         }
-        assert_eq!(tree.url(token(0)), Some("https://a.test/other?r"));
-        assert_eq!(tree.url(token(1)), Some("file:///d/f.html?x#y"));
+        assert_eq!(tree.url(root), Some("https://a.test/other?r"));
+        assert_eq!(tree.url(f1), Some("file:///d/f.html?x#y"));
         assert_eq!(
-            tree.did_commit_same_document(token(9), "https://a.test/"),
+            tree.did_commit_same_document(missing, "https://a.test/"),
             Err(BadMessageReason::SameDocumentOfUnknownFrame)
         );
         assert_eq!(
-            tree.did_commit_same_document(token(0), "https://b.test/"),
+            tree.did_commit_same_document(root, "https://b.test/"),
             Err(BadMessageReason::SameDocumentToAnotherUrl)
         );
-        commit(&mut tree, token(1), 3, "data:text/html,x");
+        commit(&mut tree, f1, 3, "data:text/html,x");
         assert!(
-            tree.did_commit_same_document(token(1), "data:text/html,x#f")
+            tree.did_commit_same_document(f1, "data:text/html,x#f")
                 .is_ok()
         );
         assert!(
-            tree.did_commit_same_document(token(1), "data:text/html,y")
+            tree.did_commit_same_document(f1, "data:text/html,y")
                 .is_err()
         );
     }
@@ -1316,55 +1323,81 @@ mod tests {
     /// frame gone. The tree stays as it was.
     #[test]
     fn what_the_tree_cant_take_is_a_bad_message() {
-        let mut tree = FrameTree::new(token(0));
-        tree.add_child(
-            token(0),
-            token(1),
-            "",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
+        let (mut tree, root) = tree();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
         assert_eq!(
-            tree.add_child(
-                token(9),
-                token(2),
-                "",
-                false,
-                protocol::sandbox::SandboxFlags::NONE
-            ),
+            tree.add_child(local(9), local(2), "", false, SandboxFlags::NONE),
             Err(BadMessageReason::FrameParentUnknown)
         );
         assert_eq!(
-            tree.add_child(
-                token(0),
-                token(1),
-                "",
-                false,
-                protocol::sandbox::SandboxFlags::NONE
-            ),
+            tree.add_child(local(0), local(1), "", false, SandboxFlags::NONE),
             Err(BadMessageReason::FrameTokenInUse)
         );
         assert_eq!(
-            tree.add_child(
-                token(1),
-                token(0),
-                "",
-                false,
-                protocol::sandbox::SandboxFlags::NONE
-            ),
+            tree.add_child(local(1), local(0), "", false, SandboxFlags::NONE),
             Err(BadMessageReason::FrameTokenInUse)
         );
         assert_eq!(
-            tree.remove(token(9)),
+            tree.remove(FrameTreeNodeId(999_999)),
             Err(BadMessageReason::DetachUnknownFrame)
         );
-        assert_eq!(
-            tree.remove(token(0)),
-            Err(BadMessageReason::DetachMainFrame)
-        );
+        assert_eq!(tree.remove(root), Err(BadMessageReason::DetachMainFrame));
         assert_eq!(tree.len(), 2);
-        assert_eq!(tree.children(token(0)), [token(1)]);
-        assert!(tree.children(token(1)).is_empty());
+        assert_eq!(tree.children(root), [f1]);
+        assert!(tree.children(f1).is_empty());
+    }
+
+    /// Resetting with a new local token keeps the root node id, DevTools token,
+    /// opener-inherited pending sandbox flags, and any in-flight navigation on
+    /// the main frame, while swapping the local token index and discarding
+    /// children.
+    #[test]
+    fn reset_preserves_devtools_token_and_pending_sandbox_while_swapping_local_token() {
+        let devtools = DevToolsFrameToken([0xCC; 16]);
+        let mut tree = FrameTree::new(devtools, local(1));
+        let root = tree.root();
+        let sandbox = protocol::sandbox::parse("allow-scripts").flags;
+        tree.set_main_frame_sandbox(sandbox);
+        let pending = NavigationRequest {
+            id: 42,
+            begin_id: None,
+            url: "https://example.test/".into(),
+            redirects: Vec::new(),
+            commit_params: crate::render_process_host::CommitParams::new(
+                None,
+                protocol::renderer::HistoryEntryParams::default(),
+                ipc::TimeTicks::now(),
+                protocol::renderer::FrameLoadType::Standard,
+                sandbox,
+            ),
+            renderer_initiated: false,
+            load: crate::navigation_request::Loading::default(),
+            response: None,
+            end: None,
+            cancellation_window: false,
+            held: None,
+        };
+        assert!(tree.set_navigation(root, pending).is_ok());
+        let child = tree
+            .add_child(local(1), local(2), "sub", false, SandboxFlags::NONE)
+            .unwrap();
+        assert_eq!(tree.devtools_token_of_local(local(1)), Some(devtools));
+        assert_eq!(
+            tree.devtools_token_of_local(local(2)),
+            Some(DevToolsFrameToken(local(2).0))
+        );
+
+        tree.reset_with_local_token(local(3));
+        assert_eq!(tree.root(), root);
+        assert_eq!(tree.root_devtools_token(), devtools);
+        assert_eq!(tree.devtools_token(root), Some(devtools));
+        assert_eq!(tree.root_local_token(), local(3));
+        assert_eq!(tree.local_token(root), Some(local(3)));
+        assert_eq!(tree.node_of_local(local(1)), None);
+        assert_eq!(tree.node_of_local(local(2)), None);
+        assert_eq!(tree.node_of_local(local(3)), Some(root));
+        assert!(!tree.contains(child));
+        assert_eq!(tree.pending_sandbox(root), sandbox);
+        assert_eq!(tree.navigation(root).map(|nav| nav.id), Some(42));
     }
 }

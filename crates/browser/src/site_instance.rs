@@ -1,0 +1,694 @@
+//! Which renderer a frame's documents go in, and who owns its host:
+//! Chromium's `BrowsingInstance` (a group of browsing contexts that may reach
+//! one another by script), its `SiteInstance`s (documents of one site in one
+//! renderer), and the browser-wide registry of renderer hosts
+//! (`RenderProcessHostImpl::GetAllHosts`).
+//!
+//! [`RenderProcessHosts`] owns every [`RenderProcessHost`] without interior
+//! mutability: callers pass `&mut RenderProcessHosts` on the UI thread. Each
+//! `Hosted` entry can hold multiple [`SiteInstance`]s and multiple
+//! [`LocalRootWidget`](protocol::LocalFrameToken)s (across different tabs or
+//! within the same tab), and remembers retired local-root tokens so late
+//! in-flight messages from a destroyed local root on a still-live shared
+//! process are discarded rather than treated as bad messages.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::{Rc, Weak};
+
+use base::AtomicSequenceNumber;
+use protocol::prescan::ScriptEngineKind;
+use protocol::renderer::RendererHostMsg;
+use protocol::{LocalFrameToken, TabId};
+
+use crate::bad_message::BadMessageReason;
+use crate::frame_tree::FrameTreeNodeId;
+use crate::render_process_host::{RenderProcessHost, RendererId};
+use crate::site_info::SiteInfo;
+
+/// `content::BrowsingInstance`, by its number: browsing contexts that may
+/// reach one another (HTML's browsing context group). A tab the user opens
+/// starts one of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BrowsingInstanceId(u64);
+
+static BROWSING_INSTANCE_IDS: AtomicSequenceNumber<u64> =
+    AtomicSequenceNumber::<u64>::starting_at(1);
+
+impl BrowsingInstanceId {
+    /// A browsing instance no one is in yet.
+    pub(crate) fn new() -> Self {
+        Self(BROWSING_INSTANCE_IDS.get_next())
+    }
+}
+
+/// `content::SiteInstance`: a browsing instance's documents that live in one
+/// renderer process. Created before the first document commits and its site
+/// is known (as Chromium's is before `SetSite`); the process lock lives on
+/// the [`RenderProcessHost`].
+#[derive(Debug)]
+pub struct SiteInstance {
+    browsing_instance: BrowsingInstanceId,
+    renderer: RendererId,
+}
+
+impl SiteInstance {
+    pub(crate) fn browsing_instance(&self) -> BrowsingInstanceId {
+        self.browsing_instance
+    }
+}
+
+/// One active local root hosted inside a renderer process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostedLocalRoot {
+    local_root: LocalFrameToken,
+    tab: TabId,
+    node: FrameTreeNodeId,
+}
+
+/// A host, the `SiteInstance`s pointing at it, the active local roots it
+/// hosts, and the local-root tokens retired while the host stayed alive for
+/// other local roots.
+struct Hosted {
+    host: RenderProcessHost,
+    site_instances: Vec<Weak<SiteInstance>>,
+    local_roots: Vec<HostedLocalRoot>,
+    /// Tokens of local roots released via `release_local_root` while this host
+    /// remained alive. Because every `CreateLocalRoot` allocates a fresh
+    /// 128-bit `LocalFrameToken`, retired tokens never collide with future
+    /// local roots and need no close handshake.
+    retired_roots: HashSet<LocalFrameToken>,
+}
+
+impl Hosted {
+    fn in_use(&self) -> bool {
+        self.site_instances.iter().any(|w| w.strong_count() > 0)
+    }
+
+    /// Distinct tabs currently hosting at least one local root on this
+    /// renderer, preserving first-seen order.
+    fn tabs(&self) -> Vec<TabId> {
+        let mut tabs = Vec::new();
+        for entry in &self.local_roots {
+            if !tabs.contains(&entry.tab) {
+                tabs.push(entry.tab);
+            }
+        }
+        tabs
+    }
+
+    fn find_local_root(&self, token: LocalFrameToken) -> Option<HostedLocalRoot> {
+        self.local_roots
+            .iter()
+            .copied()
+            .find(|entry| entry.local_root == token)
+    }
+}
+
+/// Where a renderer's message goes ([`RenderProcessHosts::route`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// To the specific local root hosted in `tab` at `node`.
+    LocalRoot {
+        tab: TabId,
+        node: FrameTreeNodeId,
+        local_root: LocalFrameToken,
+    },
+    /// Process-level message: to every distinct tab hosting this renderer, in
+    /// first-seen order.
+    Renderer(Vec<TabId>),
+    /// From a retired local root of a still-live shared renderer: discarded
+    /// (any synchronous call it waited on was refused on the way).
+    Retired,
+    /// Invalid routing or bad message: every distinct tab hosting this
+    /// renderer ends it.
+    Bad(Vec<TabId>, BadMessageReason),
+    /// From a renderer no longer in the table: ignored.
+    Gone,
+}
+
+/// The browser-wide table of live [`RenderProcessHost`]s, keyed by
+/// [`RendererId`]. Every tab of the embedder shares the same table.
+#[derive(Default)]
+pub struct RenderProcessHosts {
+    hosts: HashMap<RendererId, Hosted>,
+}
+
+impl RenderProcessHosts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `host` for `browsing_instance`, hosting the initial local
+    /// root `(local_root, tab, node)`, and returns the owning
+    /// `Rc<SiteInstance>`. Dead hosts whose `SiteInstance`s were all dropped
+    /// without explicit release are collected first.
+    pub(crate) fn add(
+        &mut self,
+        browsing_instance: BrowsingInstanceId,
+        host: RenderProcessHost,
+        local_root: LocalFrameToken,
+        tab: TabId,
+        node: FrameTreeNodeId,
+    ) -> Rc<SiteInstance> {
+        self.hosts.retain(|_, hosted| hosted.in_use());
+        let renderer = host.id();
+        let instance = Rc::new(SiteInstance {
+            browsing_instance,
+            renderer,
+        });
+        self.hosts.insert(
+            renderer,
+            Hosted {
+                host,
+                site_instances: vec![Rc::downgrade(&instance)],
+                local_roots: vec![HostedLocalRoot {
+                    local_root,
+                    tab,
+                    node,
+                }],
+                retired_roots: HashSet::new(),
+            },
+        );
+        instance
+    }
+
+    /// Attaches a new [`SiteInstance`] (for `browsing_instance`) to an
+    /// existing hosted renderer. Returns `None` if `renderer` is not in the
+    /// table.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by multi-SiteInstance sharing on one host")
+    )]
+    pub(crate) fn attach_site_instance(
+        &mut self,
+        renderer: RendererId,
+        browsing_instance: BrowsingInstanceId,
+    ) -> Option<Rc<SiteInstance>> {
+        let hosted = self.hosts.get_mut(&renderer)?;
+        hosted.site_instances.retain(|w| w.strong_count() > 0);
+        let instance = Rc::new(SiteInstance {
+            browsing_instance,
+            renderer,
+        });
+        hosted.site_instances.push(Rc::downgrade(&instance));
+        Some(instance)
+    }
+
+    /// Registers another local root `(local_root, tab, node)` on `instance`'s
+    /// renderer (e.g., another tab or another local root in the same tab).
+    /// Returns `None` if `instance`'s renderer is no longer in the table or
+    /// `local_root` is already known on it.
+    pub(crate) fn add_local_root(
+        &mut self,
+        instance: &Rc<SiteInstance>,
+        local_root: LocalFrameToken,
+        tab: TabId,
+        node: FrameTreeNodeId,
+    ) -> Option<&mut RenderProcessHost> {
+        let hosted = self.hosts.get_mut(&instance.renderer)?;
+        if hosted.find_local_root(local_root).is_some()
+            || hosted.retired_roots.contains(&local_root)
+        {
+            return None;
+        }
+        hosted.local_roots.push(HostedLocalRoot {
+            local_root,
+            tab,
+            node,
+        });
+        Some(&mut hosted.host)
+    }
+
+    /// Shares `instance`'s renderer with another local root
+    /// `(local_root, tab, node)`, returning a cloned `Rc<SiteInstance>`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used when sharing a SiteInstance across local roots"
+        )
+    )]
+    pub(crate) fn share(
+        &mut self,
+        instance: &Rc<SiteInstance>,
+        local_root: LocalFrameToken,
+        tab: TabId,
+        node: FrameTreeNodeId,
+    ) -> Option<Rc<SiteInstance>> {
+        self.add_local_root(instance, local_root, tab, node)?;
+        Some(Rc::clone(instance))
+    }
+
+    /// Finds an existing live `SiteInstance` in `browsing_instance` whose host
+    /// is locked to `site`, not ending, and admits `engine`
+    /// (`BrowsingInstance::GetSiteInstanceForSiteInfo`).
+    ///
+    /// Never matches when `site` is `None` and never matches a host whose
+    /// `site_info` is still unlocked.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used when reusing a shared renderer host across swaps"
+        )
+    )]
+    pub(crate) fn instance_for(
+        &self,
+        browsing_instance: BrowsingInstanceId,
+        site: Option<&SiteInfo>,
+        engine: ScriptEngineKind,
+    ) -> Option<Rc<SiteInstance>> {
+        let site = site?;
+        let mut hosts: Vec<&Hosted> = self.hosts.values().collect();
+        // Deterministic selection: earliest launched host first.
+        hosts.sort_by_key(|hosted| hosted.host.id());
+        hosts.into_iter().find_map(|hosted| {
+            if hosted.host.is_ending()
+                || hosted.host.site_info() != Some(site)
+                || !hosted.host.admits_script_engine(engine)
+            {
+                return None;
+            }
+            hosted
+                .site_instances
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|instance| instance.browsing_instance == browsing_instance)
+        })
+    }
+
+    /// Borrows `instance`'s host if it is still in the table.
+    pub(crate) fn host(&self, instance: &SiteInstance) -> Option<&RenderProcessHost> {
+        self.hosts
+            .get(&instance.renderer)
+            .map(|hosted| &hosted.host)
+    }
+
+    /// Mutably borrows `instance`'s host if it is still in the table.
+    pub(crate) fn host_mut(&mut self, instance: &SiteInstance) -> Option<&mut RenderProcessHost> {
+        self.hosts
+            .get_mut(&instance.renderer)
+            .map(|hosted| &mut hosted.host)
+    }
+
+    /// Releases `local_root` from `instance`'s host.
+    ///
+    /// - If other active local roots remain on the host, moves `local_root`
+    ///   into `retired_roots`, sends `RendererMsg::DestroyLocalRoot`, and
+    ///   returns `None` (the host stays alive).
+    /// - If this was the last active local root on the host, removes and
+    ///   returns the [`RenderProcessHost`] so the caller can unload, abandon,
+    ///   or shut it down.
+    pub(crate) fn release_local_root(
+        &mut self,
+        instance: &Rc<SiteInstance>,
+        local_root: LocalFrameToken,
+    ) -> Option<RenderProcessHost> {
+        let hosted = self.hosts.get_mut(&instance.renderer)?;
+        let before = hosted.local_roots.len();
+        hosted
+            .local_roots
+            .retain(|entry| entry.local_root != local_root);
+        let removed = hosted.local_roots.len() < before;
+        if !hosted.local_roots.is_empty() {
+            if removed {
+                hosted.retired_roots.insert(local_root);
+                hosted.host.destroy_local_root(local_root);
+            }
+            return None;
+        }
+        self.hosts
+            .remove(&instance.renderer)
+            .map(|hosted| hosted.host)
+    }
+
+    /// Routes a message from `renderer` (envelope `local_root`, payload `msg`).
+    ///
+    /// Process-level messages (`msg.is_process_level()`) are delivered to all
+    /// distinct tabs on the renderer when `local_root` is `None`, active, or
+    /// retired. Messages from a retired local root are silently dropped after
+    /// sending any synchronous refusal (`msg.refusal()`). Any other unknown or
+    /// missing `local_root` is reported as `BadMessageReason::UnknownLocalRoot`.
+    pub fn route(
+        &mut self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        msg: &RendererHostMsg,
+    ) -> Route {
+        let Some(hosted) = self.hosts.get_mut(&renderer) else {
+            return Route::Gone;
+        };
+        let active = local_root.and_then(|token| hosted.find_local_root(token));
+        let retired = local_root.is_some_and(|token| hosted.retired_roots.contains(&token));
+        if msg.is_process_level() && (local_root.is_none() || active.is_some() || retired) {
+            return Route::Renderer(hosted.tabs());
+        }
+        if let Some(entry) = active {
+            return Route::LocalRoot {
+                tab: entry.tab,
+                node: entry.node,
+                local_root: entry.local_root,
+            };
+        }
+        if retired {
+            if let Some(refusal) = msg.refusal() {
+                hosted.host.send_process(refusal);
+            }
+            return Route::Retired;
+        }
+        Route::Bad(hosted.tabs(), BadMessageReason::UnknownLocalRoot)
+    }
+
+    /// Distinct tabs currently hosting `renderer`, in first-seen order.
+    pub fn tabs_of(&self, renderer: RendererId) -> Vec<TabId> {
+        self.hosts
+            .get(&renderer)
+            .map(Hosted::tabs)
+            .unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.hosts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol::renderer::{RendererMsg, StorageKind};
+
+    use super::*;
+    use crate::render_process_host::tests::detached;
+
+    const ROOT_A: LocalFrameToken = LocalFrameToken([1; 16]);
+    const ROOT_B: LocalFrameToken = LocalFrameToken([2; 16]);
+    const ROOT_C: LocalFrameToken = LocalFrameToken([3; 16]);
+    const UNKNOWN: LocalFrameToken = LocalFrameToken([9; 16]);
+
+    fn site(url: &str) -> SiteInfo {
+        SiteInfo::of_document(
+            url,
+            &crate::frame_tree::CommittedOrigin {
+                origin: url::Url::parse(url).unwrap().origin(),
+                local: false,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn route_delivers_active_process_retired_bad_and_gone() {
+        let mut hosts = RenderProcessHosts::new();
+        let host = detached();
+        let renderer = host.id();
+        let tab = TabId(4);
+        let node = FrameTreeNodeId::new();
+        let instance = hosts.add(BrowsingInstanceId::new(), host, ROOT_A, tab, node);
+
+        let title = RendererHostMsg::UpdateTitle("t".into());
+        assert_eq!(
+            hosts.route(renderer, Some(ROOT_A), &title),
+            Route::LocalRoot {
+                tab,
+                node,
+                local_root: ROOT_A,
+            }
+        );
+        for process_msg in [
+            RendererHostMsg::RendererReady,
+            RendererHostMsg::RendererGone,
+            RendererHostMsg::RevokeBlobUrl {
+                url: "blob:x".into(),
+            },
+        ] {
+            assert_eq!(
+                hosts.route(renderer, None, &process_msg),
+                Route::Renderer(vec![tab]),
+                "{process_msg:?}"
+            );
+            assert_eq!(
+                hosts.route(renderer, Some(ROOT_A), &process_msg),
+                Route::Renderer(vec![tab]),
+                "bound {process_msg:?}"
+            );
+        }
+
+        let bad = Route::Bad(vec![tab], BadMessageReason::UnknownLocalRoot);
+        assert_eq!(hosts.route(renderer, None, &title), bad);
+        assert_eq!(hosts.route(renderer, Some(UNKNOWN), &title), bad);
+        assert_eq!(
+            hosts.route(renderer, Some(UNKNOWN), &RendererHostMsg::RendererReady),
+            bad,
+            "unknown local root is bad even for a process-level message"
+        );
+        assert_eq!(hosts.tabs_of(renderer), [tab]);
+
+        assert!(hosts.release_local_root(&instance, ROOT_A).is_some());
+        assert!(hosts.is_empty());
+        assert_eq!(hosts.route(renderer, Some(ROOT_A), &title), Route::Gone);
+        assert_eq!(hosts.tabs_of(renderer), []);
+    }
+
+    #[test]
+    fn shared_host_routes_per_local_root_retires_and_refuses_sync_calls() {
+        let mut hosts = RenderProcessHosts::new();
+        let host = detached();
+        let renderer = host.id();
+        let (tab_a, tab_b) = (TabId(1), TabId(2));
+        let (node_a, node_b) = (FrameTreeNodeId::new(), FrameTreeNodeId::new());
+        let first = hosts.add(BrowsingInstanceId::new(), host, ROOT_A, tab_a, node_a);
+        let second = hosts
+            .share(&first, ROOT_B, tab_b, node_b)
+            .expect("host is present");
+        assert!(Rc::ptr_eq(&first, &second));
+
+        // Duplicate active local root is rejected.
+        assert!(hosts.share(&first, ROOT_B, tab_b, node_b).is_none());
+
+        let title = RendererHostMsg::UpdateTitle("t".into());
+        assert_eq!(
+            hosts.route(renderer, Some(ROOT_A), &title),
+            Route::LocalRoot {
+                tab: tab_a,
+                node: node_a,
+                local_root: ROOT_A,
+            }
+        );
+        assert_eq!(
+            hosts.route(renderer, Some(ROOT_B), &title),
+            Route::LocalRoot {
+                tab: tab_b,
+                node: node_b,
+                local_root: ROOT_B,
+            }
+        );
+        assert_eq!(hosts.tabs_of(renderer), [tab_a, tab_b]);
+
+        // Releasing ROOT_A leaves host alive for ROOT_B and retires ROOT_A.
+        assert!(hosts.release_local_root(&first, ROOT_A).is_none());
+        assert_eq!(hosts.tabs_of(renderer), [tab_b]);
+        // Retired local root cannot be re-added on the same host.
+        assert!(hosts.share(&first, ROOT_A, tab_a, node_a).is_none());
+
+        // Late non-sync message from retired ROOT_A is dropped (Route::Retired).
+        assert_eq!(hosts.route(renderer, Some(ROOT_A), &title), Route::Retired);
+        // Process-level message stamped with retired ROOT_A still reaches live tabs.
+        assert_eq!(
+            hosts.route(
+                renderer,
+                Some(ROOT_A),
+                &RendererHostMsg::RevokeBlobUrl {
+                    url: "blob:y".into(),
+                }
+            ),
+            Route::Renderer(vec![tab_b])
+        );
+        // Late sync call from retired ROOT_A is refused on the wire so the
+        // shared renderer's main thread does not deadlock.
+        let open = RendererHostMsg::OpenStorageArea {
+            frame: ROOT_A,
+            kind: StorageKind::Local,
+            request_id: 77,
+        };
+        assert_eq!(hosts.route(renderer, Some(ROOT_A), &open), Route::Retired);
+        let reply = hosts.host(&second).unwrap().detached_reply_for_testing(77);
+        assert!(matches!(
+            reply,
+            Some(RendererMsg::StorageAreaOpened {
+                request_id: 77,
+                area: None,
+            })
+        ));
+
+        // Active ROOT_B still routes normally.
+        assert_eq!(
+            hosts.route(renderer, Some(ROOT_B), &title),
+            Route::LocalRoot {
+                tab: tab_b,
+                node: node_b,
+                local_root: ROOT_B,
+            }
+        );
+
+        // Releasing the last local root returns the host and removes it.
+        assert!(hosts.release_local_root(&second, ROOT_B).is_some());
+        assert!(hosts.is_empty());
+    }
+
+    #[test]
+    fn same_tab_multiple_local_roots_and_multiple_site_instances_deduplicate_tabs() {
+        let mut hosts = RenderProcessHosts::new();
+        let host = detached();
+        let renderer = host.id();
+        let tab = TabId(10);
+        let (node_main, node_sub) = (FrameTreeNodeId::new(), FrameTreeNodeId::new());
+        let bi_1 = BrowsingInstanceId::new();
+        let bi_2 = BrowsingInstanceId::new();
+
+        let si_1 = hosts.add(bi_1, host, ROOT_A, tab, node_main);
+        // Second local root in the same tab (e.g., OOPIF) under another SiteInstance.
+        let si_2 = hosts
+            .attach_site_instance(renderer, bi_2)
+            .expect("renderer present");
+        assert!(hosts.add_local_root(&si_2, ROOT_B, tab, node_sub).is_some());
+        // Another tab on the same host.
+        let tab_other = TabId(11);
+        let node_other = FrameTreeNodeId::new();
+        assert!(
+            hosts
+                .add_local_root(&si_1, ROOT_C, tab_other, node_other)
+                .is_some()
+        );
+
+        // `tabs_of` and `Route::Renderer` deduplicate `tab`, preserving order.
+        assert_eq!(hosts.tabs_of(renderer), [tab, tab_other]);
+        assert_eq!(
+            hosts.route(renderer, None, &RendererHostMsg::RendererGone),
+            Route::Renderer(vec![tab, tab_other])
+        );
+        assert_eq!(
+            hosts.route(
+                renderer,
+                Some(ROOT_B),
+                &RendererHostMsg::UpdateTitle("sub".into())
+            ),
+            Route::LocalRoot {
+                tab,
+                node: node_sub,
+                local_root: ROOT_B,
+            }
+        );
+
+        // Dropping si_1 keeps the host alive because si_2 is still held.
+        drop(si_1);
+        let _another = hosts.add(
+            BrowsingInstanceId::new(),
+            detached(),
+            LocalFrameToken([8; 16]),
+            TabId(99),
+            FrameTreeNodeId::new(),
+        );
+        assert!(hosts.host(&si_2).is_some(), "still referenced by si_2");
+    }
+
+    #[test]
+    fn instance_for_checks_browsing_instance_site_engine_and_ending() {
+        let a = site("https://a.example/");
+        let b = site("https://b.example/");
+        let mut hosts = RenderProcessHosts::new();
+        let (mine, theirs) = (BrowsingInstanceId::new(), BrowsingInstanceId::new());
+
+        // Unlocked host: must never be returned by `instance_for`.
+        let unlocked = hosts.add(mine, detached(), ROOT_A, TabId(1), FrameTreeNodeId::new());
+        assert!(
+            hosts
+                .instance_for(mine, None, ScriptEngineKind::JavaScript)
+                .is_none()
+        );
+        assert!(
+            hosts
+                .instance_for(mine, Some(&a), ScriptEngineKind::JavaScript)
+                .is_none()
+        );
+
+        // Host locked to `a` and `JavaScript`.
+        let locked_js = hosts.add(mine, detached(), ROOT_B, TabId(2), FrameTreeNodeId::new());
+        {
+            let h = hosts.host_mut(&locked_js).unwrap();
+            h.set_site_info(a.clone()).unwrap();
+            h.set_script_engine(ScriptEngineKind::JavaScript).unwrap();
+        }
+        // Host in another browsing instance locked to `a`.
+        let other_bi = hosts.add(theirs, detached(), ROOT_C, TabId(3), FrameTreeNodeId::new());
+        hosts
+            .host_mut(&other_bi)
+            .unwrap()
+            .set_site_info(a.clone())
+            .unwrap();
+
+        let found = hosts
+            .instance_for(mine, Some(&a), ScriptEngineKind::JavaScript)
+            .expect("matches site and JS");
+        assert!(Rc::ptr_eq(&found, &locked_js));
+
+        // Mismatched engine (Wasm vs JS) must not match.
+        assert!(
+            hosts
+                .instance_for(mine, Some(&a), ScriptEngineKind::Wasm)
+                .is_none()
+        );
+        // Mismatched site must not match.
+        assert!(
+            hosts
+                .instance_for(mine, Some(&b), ScriptEngineKind::JavaScript)
+                .is_none()
+        );
+        // Other browsing instance matches its own host.
+        let found_theirs = hosts
+            .instance_for(theirs, Some(&a), ScriptEngineKind::Wasm)
+            .expect("unlocked script engine admits Wasm");
+        assert!(Rc::ptr_eq(&found_theirs, &other_bi));
+
+        // Ending host must not match.
+        hosts.host_mut(&locked_js).unwrap().ended();
+        assert!(
+            hosts
+                .instance_for(mine, Some(&a), ScriptEngineKind::JavaScript)
+                .is_none()
+        );
+        drop(unlocked);
+    }
+
+    #[test]
+    fn dead_hosts_without_live_site_instances_are_collected_on_add() {
+        let mut hosts = RenderProcessHosts::new();
+        let kept = hosts.add(
+            BrowsingInstanceId::new(),
+            detached(),
+            ROOT_A,
+            TabId(1),
+            FrameTreeNodeId::new(),
+        );
+        drop(hosts.add(
+            BrowsingInstanceId::new(),
+            detached(),
+            ROOT_B,
+            TabId(2),
+            FrameTreeNodeId::new(),
+        ));
+        assert_eq!(hosts.len(), 2);
+        let next = hosts.add(
+            BrowsingInstanceId::new(),
+            detached(),
+            ROOT_C,
+            TabId(3),
+            FrameTreeNodeId::new(),
+        );
+        assert_eq!(hosts.len(), 2);
+        assert!(hosts.host(&kept).is_some());
+        assert!(hosts.host(&next).is_some());
+    }
+}

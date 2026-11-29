@@ -12,7 +12,7 @@ use dom::{
     DomString, Event, EventFlags, Storage, StorageEventValues, StorageKind, TargetRoot, Window,
 };
 use elise::{Gc, Persistent};
-use protocol::FrameToken;
+use protocol::LocalFrameToken;
 pub use protocol::renderer::OpenedStorageArea;
 
 use crate::exception::{DomException, ExceptionName};
@@ -27,7 +27,11 @@ pub trait StorageHost {
     /// `sessionStorage` (`kind`), waiting for the answer: its area, with
     /// its items unless the DOM has the area already; none if its document
     /// may have no storage.
-    fn open_storage_area(&self, frame: FrameToken, kind: StorageKind) -> Option<OpenedStorageArea>;
+    fn open_storage_area(
+        &self,
+        frame: LocalFrameToken,
+        kind: StorageKind,
+    ) -> Option<OpenedStorageArea>;
 
     /// Script changed an area, which the DOM has already.
     fn storage_changed(&self, change: dom::StorageChange);

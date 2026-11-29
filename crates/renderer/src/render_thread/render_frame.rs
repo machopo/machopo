@@ -23,10 +23,12 @@ pub(super) struct RenderFrames {
     frames: BTreeMap<FrameId, RenderFrame>,
     /// The top-level frame, once a document committed in it.
     top: Option<FrameId>,
-    /// The browser's token for the top-level frame (`DevToolsMainFrameToken`):
-    /// its frame's, whatever document or engine it has, so it outlasts
-    /// them (a child frame's is the engine's).
-    top_token: Option<protocol::FrameToken>,
+    /// The local-root token the browser bound this top-level frame to
+    /// (`CreateLocalRoot`): used for IPC messages with the browser.
+    top_local_token: Option<protocol::LocalFrameToken>,
+    /// The DevTools token the browser gave this top-level frame
+    /// (`CreateLocalRoot`): stable across renderer swaps, used for CDP.
+    top_devtools_token: Option<protocol::DevToolsFrameToken>,
 }
 
 /// What the renderer has of one frame.
@@ -132,13 +134,23 @@ impl RenderFrames {
         self.top = None;
     }
 
-    /// The browser's token for the top-level frame.
-    pub(super) fn top_token(&self) -> Option<protocol::FrameToken> {
-        self.top_token
+    /// The browser's local-root token for the top-level frame (IPC).
+    pub(super) fn top_local_token(&self) -> Option<protocol::LocalFrameToken> {
+        self.top_local_token
     }
 
-    pub(super) fn set_top_token(&mut self, token: protocol::FrameToken) {
-        self.top_token = Some(token);
+    /// The browser's DevTools token for the top-level frame (CDP).
+    pub(super) fn top_devtools_token(&self) -> Option<protocol::DevToolsFrameToken> {
+        self.top_devtools_token
+    }
+
+    pub(super) fn set_top_tokens(
+        &mut self,
+        local: protocol::LocalFrameToken,
+        devtools: protocol::DevToolsFrameToken,
+    ) {
+        self.top_local_token = Some(local);
+        self.top_devtools_token = Some(devtools);
     }
 }
 
@@ -254,12 +266,22 @@ mod tests {
         assert!(frames.documents().next().is_none());
     }
 
-    /// The browser's token for the top-level frame outlasts the frames.
+    /// The browser's tokens for the top-level frame outlast the frames.
     #[test]
     fn the_top_level_frames_token_outlasts_the_frames() {
         let mut frames = RenderFrames::default();
-        frames.set_top_token(protocol::FrameToken([1; 16]));
+        frames.set_top_tokens(
+            protocol::LocalFrameToken([1; 16]),
+            protocol::DevToolsFrameToken([2; 16]),
+        );
         frames.clear();
-        assert_eq!(frames.top_token(), Some(protocol::FrameToken([1; 16])));
+        assert_eq!(
+            frames.top_local_token(),
+            Some(protocol::LocalFrameToken([1; 16]))
+        );
+        assert_eq!(
+            frames.top_devtools_token(),
+            Some(protocol::DevToolsFrameToken([2; 16]))
+        );
     }
 }

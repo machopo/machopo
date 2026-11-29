@@ -10,14 +10,14 @@ use crossbeam_channel::Receiver;
 use net::test_server::{Route, TestServer};
 use protocol::renderer::RendererHostMsg;
 
-use browser::{ContentsEvent, WebContents};
+use browser::ContentsEvent;
 
-use crate::navigation::{TIMEOUT, in_memory, next_message, server, tab_in};
+use crate::navigation::{TIMEOUT, TestTab, in_memory, next_message, server, tab_in, tab_launched};
 
 /// Navigates to `url` and waits for its document's load: the renderer it
 /// committed in.
 fn load(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     host_rx: &Receiver<ContentsEvent>,
     url: &str,
 ) -> browser::RendererId {
@@ -28,7 +28,7 @@ fn load(
 /// Waits for the latest navigation's document's load: the renderer it
 /// committed in.
 fn wait_for_load(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     host_rx: &Receiver<ContentsEvent>,
 ) -> browser::RendererId {
     let loaded = web_contents.latest_navigation_id();
@@ -59,12 +59,24 @@ fn a_navigation_to_another_site_commits_in_a_new_renderer() {
     let (server, a, b) = two_sites();
     let (mut web_contents, host_rx) = tab_in(in_memory());
     let first = web_contents.renderer_id();
+    let initial_devtools = web_contents.devtools_frame_token();
+    let initial_local = web_contents.frame_tree().root_local_token();
     // The tab's first site takes the renderer it was made with.
     let in_a = load(&mut web_contents, &host_rx, &a);
     assert_eq!(in_a, first);
     assert!(!web_contents.take_renderer_replaced());
     let in_b = load(&mut web_contents, &host_rx, &b);
     assert_ne!(in_b, in_a);
+    assert_eq!(
+        web_contents.devtools_frame_token(),
+        initial_devtools,
+        "DevToolsFrameToken stays stable across cross-site swap"
+    );
+    assert_ne!(
+        web_contents.frame_tree().root_local_token(),
+        initial_local,
+        "LocalFrameToken is freshly allocated on swap"
+    );
     assert!(web_contents.take_renderer_replaced());
     assert!(!web_contents.is_current_renderer(in_a), "replaced");
     assert_eq!(web_contents.last_committed_url(), Some(b.as_str()));
@@ -147,16 +159,21 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
     ]);
     let (mut web_contents, host_rx) = tab_in(in_memory());
     let page = load(&mut web_contents, &host_rx, &server.url("/"));
-    let main = web_contents.devtools_frame_token();
-    let child = web_contents.frame_tree().children(main)[0];
+    let root = web_contents.frame_tree().root();
+    let child_node = web_contents.frame_tree().children(root)[0];
+    let main_local = web_contents.frame_tree().root_local_token();
+    let child_local = web_contents.frame_tree().local_token(child_node).unwrap();
     let child_origin = url::Url::parse(&server.url_for_host("localhost", "/"))
         .unwrap()
         .origin();
-    assert_eq!(web_contents.frame_tree().origin(child), Some(&child_origin));
+    assert_eq!(
+        web_contents.frame_tree().origin(child_node),
+        Some(&child_origin)
+    );
     // The renderer's, as the child frame's `top.location = 'about:blank'`.
     web_contents.on_renderer_message(&RendererHostMsg::BeginNavigation {
-        frame: main,
-        initiator: child,
+        frame: main_local,
+        initiator: child_local,
         id: 1,
         kind: protocol::renderer::BeginNavigationKind::To {
             url: "about:blank".into(),
@@ -172,7 +189,7 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
         .on_renderer_message(&RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![1] });
     let blank = wait_for_load(&mut web_contents, &host_rx);
     assert_ne!(blank, page);
-    assert_eq!(web_contents.frame_tree().origin(main), Some(&child_origin));
+    assert_eq!(web_contents.frame_tree().origin(root), Some(&child_origin));
     web_contents.shutdown();
 }
 
@@ -285,4 +302,69 @@ fn the_sink_before_stands_in_till_the_new_one_draws_if_the_user_acted() {
         assert_eq!(web_contents.fallback_surface_id(), None, "the new one drew");
         web_contents.shutdown();
     }
+}
+
+/// Same-site navigations between JavaScript and WebAssembly script documents
+/// swap renderers when a wasm engine is available; a DevTools command sent
+/// before any commit implicitly locks the initial renderer to JavaScript so a
+/// first commit to a wasm document also swaps.
+#[test]
+fn script_engine_mismatch_and_pre_commit_devtools_command_swap_renderers() {
+    let server = server(&[
+        (
+            "/js",
+            Route::ok("text/html", "<!DOCTYPE html><title>js</title>"),
+        ),
+        (
+            "/wasm",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><meta name=\"script\" content=\"wasm\"><title>w</title>",
+            ),
+        ),
+        (
+            "/wasm2",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><meta name=\"script\" content=\"wasm\"><title>w2</title>",
+            ),
+        ),
+    ]);
+    let launcher = browser::RendererLauncher::InProcess(browser::ScriptEngineFactory {
+        engine: dom_js::V8Engine::boxed,
+        wasm_engine: Some(dom_js::V8Engine::boxed),
+        worker_engine: None,
+    });
+
+    // Same-site JS -> Wasm -> Wasm -> JS swaps on engine change and stays on match.
+    let (mut web_contents, host_rx) = tab_launched(
+        launcher.clone(),
+        false,
+        gfx::SystemColors::DEFAULT,
+        in_memory(),
+    );
+    let initial = web_contents.renderer_id();
+    let in_js = load(&mut web_contents, &host_rx, &server.url("/js"));
+    assert_eq!(in_js, initial);
+    let in_wasm = load(&mut web_contents, &host_rx, &server.url("/wasm"));
+    assert_ne!(in_wasm, in_js, "same-site JS -> Wasm swaps renderers");
+    let in_wasm2 = load(&mut web_contents, &host_rx, &server.url("/wasm2"));
+    assert_eq!(in_wasm2, in_wasm, "same-site Wasm -> Wasm stays");
+    let back_js = load(&mut web_contents, &host_rx, &server.url("/js"));
+    assert_ne!(back_js, in_wasm, "same-site Wasm -> JS swaps renderers");
+    web_contents.shutdown();
+
+    // A DevTools command before the first commit locks the fresh host to JS,
+    // forcing a swap when the first document declares wasm.
+    let (mut web_contents, host_rx) =
+        tab_launched(launcher, false, gfx::SystemColors::DEFAULT, in_memory());
+    let initial = web_contents.renderer_id();
+    web_contents.devtools_attach("s");
+    web_contents.devtools_message("s", r#"{"id":1,"method":"Runtime.enable"}"#.into(), false);
+    let in_wasm = load(&mut web_contents, &host_rx, &server.url("/wasm"));
+    assert_ne!(
+        in_wasm, initial,
+        "pre-commit DevTools command locks initial renderer to JavaScript"
+    );
+    web_contents.shutdown();
 }

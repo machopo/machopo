@@ -12,14 +12,14 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use dom_api::{
-    ClassicScript, DevToolsPage, DevToolsQueue, DevToolsQueued, EngineSettings, FrameId,
-    FrameToken, ScriptEngine,
+    ClassicScript, DevToolsFrameToken, DevToolsPage, DevToolsQueue, DevToolsQueued, EngineSettings,
+    FrameId, LocalFrameToken, ScriptEngine,
 };
 use serde_json::{Value, json};
 
 /// An engine with a DevTools session, `"s"`, whose messages `sent` has.
 /// `parent`'s one child frame, and its token, as the engine has them.
-fn only_child(engine: &mut dom_js::V8Engine, parent: FrameId) -> (FrameId, FrameToken) {
+fn only_child(engine: &mut dom_js::V8Engine, parent: FrameId) -> (FrameId, LocalFrameToken) {
     let children = engine.child_frames(parent);
     let [child] = children[..] else {
         panic!("{children:?}");
@@ -41,8 +41,9 @@ struct Inspected {
     next_id: u64,
 }
 
-/// The main frame's token the browser gives the engine here.
-const TOP_TOKEN: FrameToken = FrameToken([0xAA; 16]);
+/// The main frame's DevTools token the browser gives the engine here.
+const TOP_TOKEN: DevToolsFrameToken = DevToolsFrameToken([0xAA; 16]);
+const TOP_LOCAL_TOKEN: LocalFrameToken = LocalFrameToken([0x11; 16]);
 
 impl Inspected {
     /// Its top-level frame's token `TOP_TOKEN`; a child frame's, the one
@@ -55,7 +56,7 @@ impl Inspected {
     /// `devtools_state`), if given.
     fn going_on_from(state: Option<&[u8]>) -> Self {
         let mut engine = crate::TestEngine::new(EngineSettings::default());
-        engine.set_main_frame_token(TOP_TOKEN);
+        engine.set_main_frame_tokens(TOP_LOCAL_TOKEN, TOP_TOKEN);
         let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
         let with_states: WithStates = Rc::default();
         let (to, to_with_states) = (sent.clone(), with_states.clone());
@@ -166,7 +167,7 @@ fn each_frames_realm_is_told_as_it_comes_and_goes() {
          document.documentElement.appendChild(document.createElement('iframe'));",
     );
     let (child, token) = only_child(&mut page.engine, top);
-    assert_ne!(token, TOP_TOKEN);
+    assert_ne!(token.to_string(), TOP_TOKEN.to_string());
     assert_eq!(
         contexts(&page.events()),
         [format!("created {token} https://example.test 2")]

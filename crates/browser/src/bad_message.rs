@@ -99,6 +99,12 @@ pub enum BadMessageReason {
     /// `SharedImageStub`'s of a shared image's pixels): it doesn't go on
     /// to Viz.
     FrameSink(protocol::viz::InvalidFrameSinkMsg),
+    /// A message to Viz naming a `FrameSinkId` that the browser did not grant
+    /// to this renderer.
+    UnknownFrameSink,
+    /// A message from a renderer bound to a local root not hosted by that
+    /// renderer (or unbound for a local-root-level message).
+    UnknownLocalRoot,
     /// What the renderer was to be given (a document's commit, a loader, a
     /// storage area) is of a top-level site its lock doesn't let it have
     /// (Chromium's `CanAccessDataForOrigin` and `CanCommitOriginAndUrl`

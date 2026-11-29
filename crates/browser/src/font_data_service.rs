@@ -52,7 +52,7 @@ impl FontRequest {
 
     /// Answers nothing to `renderer`, whose question was bad.
     pub(crate) fn refuse(self, renderer: &RendererSender) {
-        let _ = renderer.send(self.nothing());
+        let _ = renderer.send(None, self.nothing());
     }
 }
 
@@ -98,10 +98,13 @@ impl FontDataService {
                     if let Some(request_id) = send(&renderer, answer) {
                         // Files it couldn't be sent: it hears of none, and
                         // waits no more.
-                        let _ = renderer.send(RendererMsg::FontFiles {
-                            request_id,
-                            files: Vec::new(),
-                        });
+                        let _ = renderer.send(
+                            None,
+                            RendererMsg::FontFiles {
+                                request_id,
+                                files: Vec::new(),
+                            },
+                        );
                     }
                 }
             })
@@ -180,7 +183,7 @@ fn send(renderer: &RendererSender, answer: RendererMsg) -> Option<u64> {
         RendererMsg::FontFiles { request_id, .. } => Some(*request_id),
         _ => None,
     };
-    renderer.send(answer).err().and(request_id)
+    renderer.send(None, answer).err().and(request_id)
 }
 
 fn font_names(names: &renderer::FontNames) -> FontNames {

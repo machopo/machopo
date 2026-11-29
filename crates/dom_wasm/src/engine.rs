@@ -95,7 +95,8 @@ struct Host<'a> {
     /// The host's client, told of a navigation as it is asked, and the
     /// window's token (the browser's) to name the frame by.
     frame_client: &'a mut Option<Box<dyn dom_api::FrameClient>>,
-    main_token: Option<dom_api::FrameToken>,
+    main_token: Option<dom_api::LocalFrameToken>,
+    main_devtools_token: Option<dom_api::DevToolsFrameToken>,
     wasm: &'a WasmDom,
     set: &'a mut Option<StoreSet<Data>>,
     scripts: &'a mut Vec<Script>,
@@ -135,7 +136,7 @@ impl ScriptHost for Host<'_> {
     /// The window's document's (its title told after the task, by the
     /// host: the engine keeps it, not this guest's host).
     fn tell_lifecycle(&mut self, document: &dom::NodeRoot, event: dom_api::DocumentLifecycle) {
-        let Some(token) = self.main_token else {
+        let Some(token) = self.main_devtools_token else {
             return;
         };
         let (id, loader) = self.dom().read(|cx| {
@@ -289,7 +290,8 @@ pub struct WasmEngine {
     /// the host's, and the top-level frame's token, once the browser told
     /// it, for DevTools to name them by.
     load_sink: Option<Box<dyn dom_api::LoadSink>>,
-    main_token: Option<dom_api::FrameToken>,
+    main_token: Option<dom_api::LocalFrameToken>,
+    main_devtools_token: Option<dom_api::DevToolsFrameToken>,
     /// The host's, told of the window's navigations as they are asked
     /// (`ScriptEngine::set_frame_client`): the engine makes no child
     /// frames.
@@ -339,6 +341,7 @@ impl WasmEngine {
             console: None,
             load_sink: None,
             main_token: None,
+            main_devtools_token: None,
             frame_client: None,
             output: Arc::default(),
             clock,
@@ -374,6 +377,7 @@ impl WasmEngine {
             navigation: &mut self.navigation,
             frame_client: &mut self.frame_client,
             main_token: self.main_token,
+            main_devtools_token: self.main_devtools_token,
             wasm: &self.wasm,
             set: &mut self.set,
             scripts: &mut self.scripts,
@@ -1274,7 +1278,7 @@ impl ScriptEngine for WasmEngine {
         let Some(mut sink) = self.load_sink.take() else {
             return;
         };
-        let token = self.main_token.map(|token| token.to_string());
+        let token = self.main_devtools_token.map(|token| token.to_string());
         let document = self.document.clone();
         dom_api::send_image_fetches(self.dom(), sink.as_mut(), &|_| {
             (TOP, token.clone(), document.clone())
@@ -1286,7 +1290,7 @@ impl ScriptEngine for WasmEngine {
         let Some(mut sink) = self.load_sink.take() else {
             return;
         };
-        let token = self.main_token.map(|token| token.to_string());
+        let token = self.main_devtools_token.map(|token| token.to_string());
         let document = self.document.clone();
         dom_api::send_script_fetches(self.dom(), sink.as_mut(), &|_| {
             Some((TOP, token.clone(), document.clone()))
@@ -1304,7 +1308,7 @@ impl ScriptEngine for WasmEngine {
         let Some(mut sink) = self.load_sink.take() else {
             return;
         };
-        let token = self.main_token.map(|token| token.to_string());
+        let token = self.main_devtools_token.map(|token| token.to_string());
         dom_api::send_sheet_fetches(
             dom,
             self.layout.get_mut().as_deref_mut(),
@@ -1324,7 +1328,7 @@ impl ScriptEngine for WasmEngine {
         if let (Some(dom), Some(document), Some(token), Some(client)) = (
             self.dom.as_ref(),
             self.document.as_ref(),
-            self.main_token,
+            self.main_devtools_token,
             self.frame_client.as_mut(),
         ) {
             let (id, loader) = dom.read(|cx| {
@@ -1356,8 +1360,13 @@ impl ScriptEngine for WasmEngine {
         self.frame_client = Some(client);
     }
 
-    fn set_main_frame_token(&mut self, token: dom_api::FrameToken) {
-        self.main_token = Some(token);
+    fn set_main_frame_tokens(
+        &mut self,
+        local: dom_api::LocalFrameToken,
+        devtools: dom_api::DevToolsFrameToken,
+    ) {
+        self.main_token = Some(local);
+        self.main_devtools_token = Some(devtools);
     }
 
     // No inspector: DevTools' sessions hear nothing of script here.

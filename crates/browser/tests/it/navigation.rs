@@ -3,23 +3,126 @@
 //! test server, never off the machine.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use base::AtomicSequenceNumber;
 use browser::{
-    ContentsEvent, NetworkContextParams, OpenUrlParams, Profile, StoragePartition, WebContents,
+    BadMessageReason, ChildProcessTerminationInfo, ContentsEvent, FrameTreeNodeId, GaveUp,
+    NetworkContextParams, OpenUrlParams, Profile, RenderProcessHosts, Route as HostRoute,
+    StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, unbounded};
 use net::test_server::{Route, TestServer, refused_port};
-use protocol::TabId;
 use protocol::renderer::{BeginNavigationKind, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
     CompositorFrameSinkMsg, ContextLostObserver, ContextProvider, DisplayMsg, VizMsg,
 };
+use protocol::{LocalFrameToken, TabId};
 use viz::BeginFrameSource;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A tab paired with its own [`RenderProcessHosts`] table for tests.
+pub(crate) struct TestTab {
+    pub(crate) contents: WebContents,
+    pub(crate) hosts: RenderProcessHosts,
+}
+
+impl Deref for TestTab {
+    type Target = WebContents;
+
+    fn deref(&self) -> &Self::Target {
+        &self.contents
+    }
+}
+
+impl DerefMut for TestTab {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.contents
+    }
+}
+
+#[allow(dead_code)]
+impl TestTab {
+    pub(crate) fn navigate(&mut self, url: impl Into<String>) {
+        self.contents.navigate(&mut self.hosts, url);
+    }
+
+    pub(crate) fn navigate_opened(&mut self, params: &OpenUrlParams) {
+        self.contents.navigate_opened(&mut self.hosts, params);
+    }
+
+    pub(crate) fn navigate_initial(&mut self, url: impl Into<String>) {
+        self.contents.navigate_initial(&mut self.hosts, url);
+    }
+
+    pub(crate) fn go_back(&mut self) -> bool {
+        self.contents.go_back(&mut self.hosts)
+    }
+
+    pub(crate) fn go_forward(&mut self) -> bool {
+        self.contents.go_forward(&mut self.hosts)
+    }
+
+    pub(crate) fn reload(&mut self) {
+        self.contents.reload(&mut self.hosts);
+    }
+
+    pub(crate) fn reload_bypassing_cache(&mut self) {
+        self.contents.reload_bypassing_cache(&mut self.hosts);
+    }
+
+    pub(crate) fn go_to_offset(&mut self, offset: isize) -> bool {
+        self.contents.go_to_offset(&mut self.hosts, offset)
+    }
+
+    pub(crate) fn on_navigation_event(&mut self, event: ContentsEvent) {
+        self.contents.on_navigation_event(&mut self.hosts, event);
+    }
+
+    pub(crate) fn on_renderer_message(&mut self, msg: &RendererHostMsg) {
+        self.contents.on_renderer_message(&mut self.hosts, msg);
+    }
+
+    pub(crate) fn received_bad_message(&mut self, reason: BadMessageReason) {
+        self.contents.received_bad_message(&mut self.hosts, reason);
+    }
+
+    pub(crate) fn deliver_from_renderer(&mut self, msg: RendererHostMsg) {
+        self.contents.deliver_from_renderer(&mut self.hosts, msg);
+    }
+
+    pub(crate) fn deliver_renderer_gone(&mut self) {
+        self.contents.deliver_renderer_gone(&mut self.hosts);
+    }
+
+    pub(crate) fn renderer_pid(&self) -> Option<u32> {
+        self.contents.renderer_pid(&self.hosts)
+    }
+
+    pub(crate) fn renderer_shared_memory(&self) -> Option<(usize, usize)> {
+        self.contents.renderer_shared_memory(&self.hosts)
+    }
+
+    pub(crate) fn renderer_exit(&self) -> Option<ChildProcessTerminationInfo> {
+        self.contents.renderer_exit(&self.hosts)
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.contents.shutdown(&mut self.hosts);
+    }
+
+    pub(crate) fn wait_for_shutdown(
+        &mut self,
+        asked: std::time::Instant,
+        deadline: std::time::Instant,
+    ) -> Option<GaveUp> {
+        self.contents
+            .wait_for_shutdown(&mut self.hosts, asked, deadline)
+    }
+}
 
 /// The test tabs' ids: each its own, as a window's tabs are (a tab's
 /// `sessionStorage` is its own).
@@ -29,7 +132,7 @@ static TAB_IDS: AtomicSequenceNumber<u32> = AtomicSequenceNumber::<u32>::startin
 /// of its frame sink, and the `BeginFrameSource` that paces it: for tests
 /// that play Viz themselves ([`DrivenViz`]).
 fn tab_with_viz() -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
@@ -43,7 +146,7 @@ fn tab_with_viz() -> (
 fn tab_with_viz_drawing(
     wait: bool,
 ) -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
@@ -56,7 +159,7 @@ fn tab_with_viz_flags(
     wait: bool,
     automation: bool,
 ) -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
@@ -70,7 +173,7 @@ fn tab_with_viz_gpu(
     automation: bool,
     gpu: Option<Arc<dyn ContextProvider>>,
 ) -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
@@ -87,7 +190,7 @@ fn tab_with_viz_gpu(
 /// [`tab`], whose renderer's parser has `parser_budget`.
 fn tab_with_parser_budget(
     parser_budget: browser::ParserBudget,
-) -> (WebContents, Receiver<ContentsEvent>) {
+) -> (TestTab, Receiver<ContentsEvent>) {
     let (web_contents, host_rx, _, _) = tab_with_flags(
         false,
         false,
@@ -109,7 +212,7 @@ fn tab_with_viz_colors(
     system_colors: gfx::SystemColors,
     partition: StoragePartition,
 ) -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
@@ -149,7 +252,7 @@ fn tab_with_flags(
     new_content_rendering_delay: Duration,
     partition: StoragePartition,
 ) -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
@@ -178,7 +281,7 @@ pub(crate) fn tab_with_launcher(
     new_content_rendering_delay: Duration,
     partition: StoragePartition,
 ) -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
@@ -210,15 +313,17 @@ pub(crate) fn tab_with_renderer_flags(
     gpu: Option<Arc<dyn ContextProvider>>,
     partition: StoragePartition,
 ) -> (
-    WebContents,
+    TestTab,
     Receiver<ContentsEvent>,
     Receiver<VizMsg>,
     BeginFrameSource,
 ) {
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
-    let web_contents = WebContents::new(
+    let mut hosts = RenderProcessHosts::new();
+    let contents = WebContents::new(
         TabId(TAB_IDS.get_next()),
+        &mut hosts,
         flags,
         launcher,
         viz_tx,
@@ -231,10 +336,10 @@ pub(crate) fn tab_with_renderer_flags(
     .expect("renderer starts");
     let mut begin_frames = BeginFrameSource::new();
     begin_frames.add_client(
-        web_contents.frame_sink_id(),
-        Box::new(web_contents.begin_frame_sender()),
+        contents.frame_sink_id(),
+        Box::new(contents.begin_frame_sender()),
     );
-    (web_contents, host_rx, viz_rx, begin_frames)
+    (TestTab { contents, hosts }, host_rx, viz_rx, begin_frames)
 }
 
 /// The renderer's message `event` is, or `None` for a navigation's
@@ -242,20 +347,33 @@ pub(crate) fn tab_with_renderer_flags(
 /// hands it over), and for a message of a renderer the tab ended or
 /// replaced, which counts for nothing.
 pub(crate) fn renderer_message(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     event: ContentsEvent,
 ) -> Option<RendererHostMsg> {
     match event {
-        ContentsEvent::Renderer { renderer, msg } => {
-            web_contents.is_current_renderer(renderer).then_some(msg)
-        }
+        ContentsEvent::Renderer {
+            renderer,
+            local_root,
+            msg,
+        } => match web_contents.hosts.route(renderer, local_root, &msg) {
+            HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) => {
+                web_contents.is_current_renderer(renderer).then_some(msg)
+            }
+            HostRoute::Bad(_, reason) => {
+                if web_contents.is_current_renderer(renderer) {
+                    web_contents.received_bad_message(reason);
+                }
+                None
+            }
+            HostRoute::Retired | HostRoute::Gone => None,
+        },
         ContentsEvent::BadMessage { renderer, reason } => {
             if web_contents.is_current_renderer(renderer) {
                 web_contents.received_bad_message(reason);
             }
             None
         }
-        ContentsEvent::NavigationStarted(_) => None,
+        ContentsEvent::NavigationStarted(_) | ContentsEvent::NavigationRefused { .. } => None,
         event => {
             web_contents.on_navigation_event(event);
             None
@@ -279,7 +397,7 @@ fn asked_url(msg: &RendererHostMsg) -> Option<&str> {
 /// The renderer's next message within `timeout`, the tab following the
 /// redirects that come before it.
 pub(crate) fn next_message(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     host_rx: &Receiver<ContentsEvent>,
     timeout: Duration,
 ) -> Result<RendererHostMsg, RecvTimeoutError> {
@@ -301,8 +419,10 @@ pub(crate) fn next_message(
 fn a_renderer_that_ends_on_its_own_is_reported_gone() {
     let (viz_tx, _viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
-    let mut web_contents = WebContents::new(
+    let mut hosts = RenderProcessHosts::new();
+    let contents = WebContents::new(
         TabId(TAB_IDS.get_next()),
+        &mut hosts,
         browser::RendererFlags {
             test_fonts: false,
             web_tests: false,
@@ -329,6 +449,7 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
         }),
     )
     .expect("renderer starts");
+    let mut web_contents = TestTab { contents, hosts };
     web_contents.navigate("data:text/html,page");
     let gone = loop {
         match next_message(&mut web_contents, &host_rx, Duration::from_secs(20)) {
@@ -346,12 +467,12 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
 /// A fresh tab with a 200x200 viewport, and the channel its renderer's
 /// messages arrive on. The viewport matters to input: the renderer only
 /// takes a click aimed at a document it has drawn.
-fn tab() -> (WebContents, Receiver<ContentsEvent>) {
+fn tab() -> (TestTab, Receiver<ContentsEvent>) {
     tab_for(false)
 }
 
 /// [`tab`], answering `QueryElement` if `automation`.
-fn tab_for(automation: bool) -> (WebContents, Receiver<ContentsEvent>) {
+fn tab_for(automation: bool) -> (TestTab, Receiver<ContentsEvent>) {
     tab_for_colors(automation, gfx::SystemColors::DEFAULT)
 }
 
@@ -359,12 +480,12 @@ fn tab_for(automation: bool) -> (WebContents, Receiver<ContentsEvent>) {
 fn tab_for_colors(
     automation: bool,
     system_colors: gfx::SystemColors,
-) -> (WebContents, Receiver<ContentsEvent>) {
+) -> (TestTab, Receiver<ContentsEvent>) {
     tab_in_partition(automation, system_colors, in_memory())
 }
 
 /// [`tab`], of the profile whose storage `partition` is.
-pub(crate) fn tab_in(partition: StoragePartition) -> (WebContents, Receiver<ContentsEvent>) {
+pub(crate) fn tab_in(partition: StoragePartition) -> (TestTab, Receiver<ContentsEvent>) {
     tab_in_partition(false, gfx::SystemColors::DEFAULT, partition)
 }
 
@@ -372,7 +493,7 @@ fn tab_in_partition(
     automation: bool,
     system_colors: gfx::SystemColors,
     partition: StoragePartition,
-) -> (WebContents, Receiver<ContentsEvent>) {
+) -> (TestTab, Receiver<ContentsEvent>) {
     tab_launched(in_process(), automation, system_colors, partition)
 }
 
@@ -394,7 +515,7 @@ pub(crate) fn tab_launched(
     automation: bool,
     system_colors: gfx::SystemColors,
     partition: StoragePartition,
-) -> (WebContents, Receiver<ContentsEvent>) {
+) -> (TestTab, Receiver<ContentsEvent>) {
     let (mut web_contents, host_rx, viz_rx, mut begin_frames) = tab_with_launcher(
         launcher,
         true,
@@ -492,7 +613,7 @@ impl DrivenViz {
     /// renderer's messages) says so. Panics after `TIMEOUT`, naming `what`.
     pub(crate) fn run_until(
         &mut self,
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         what: &str,
         mut done: impl FnMut(&Self, Option<&RendererHostMsg>) -> bool,
@@ -575,7 +696,7 @@ impl DrivenViz {
 
     /// Stops sending `BeginFrame`s, and runs until the last is answered:
     /// from then on, nothing new is drawn.
-    fn hold(&mut self, web_contents: &mut WebContents, host_rx: &Receiver<ContentsEvent>) {
+    fn hold(&mut self, web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) {
         self.held = true;
         self.run_until(
             web_contents,
@@ -589,7 +710,7 @@ impl DrivenViz {
     /// earlier wait saw it load.
     pub(crate) fn until_loaded(
         &mut self,
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
     ) {
         let latest = web_contents.latest_navigation_id();
@@ -814,12 +935,14 @@ fn the_renderer_going_is_the_last_message() {
     }
     web_contents.shutdown();
     // Shut down, the IO thread has gone too, and the channel to the test
-    // with it: everything that is left is here. (Bounded: a channel that
-    // stays open fails the test rather than hanging it.)
+    // with it: everything that is left is here. `shutdown()` already
+    // removed the host from `hosts`, so read the raw events from `host_rx`.
+    // (Bounded: a channel that stays open fails the test rather than hanging it.)
     let mut rest = Vec::new();
     loop {
-        match next_message(&mut web_contents, &host_rx, TIMEOUT) {
-            Ok(msg) => rest.push(msg),
+        match host_rx.recv_timeout(TIMEOUT) {
+            Ok(ContentsEvent::Renderer { msg, .. }) => rest.push(msg),
+            Ok(_) => {}
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => panic!("the channel stays open: {rest:?}"),
         }
@@ -878,7 +1001,7 @@ fn a_new_document_stops_the_old_ones_animation_frames() {
 
 /// Waits for the next commit and the title that follows it.
 pub(crate) fn next_commit(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     host_rx: &Receiver<ContentsEvent>,
 ) -> (u64, String, String) {
     let mut committed = None;
@@ -957,7 +1080,7 @@ fn http_with_redirect_and_charset() {
 /// The next redirect a navigation of the tab reaches, held: the tab isn't
 /// told of it. The renderer's messages before it go to the tab.
 fn held_redirect(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     host_rx: &Receiver<ContentsEvent>,
 ) -> (u64, protocol::network::RedirectInfo) {
     loop {
@@ -978,10 +1101,7 @@ fn held_redirect(
 
 /// The next response a navigation of the tab has, held: the tab isn't
 /// told of it (nor of what of its body comes after).
-fn held_response(
-    web_contents: &mut WebContents,
-    host_rx: &Receiver<ContentsEvent>,
-) -> ContentsEvent {
+fn held_response(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) -> ContentsEvent {
     loop {
         match host_rx.recv_timeout(TIMEOUT).expect("the response comes") {
             event @ ContentsEvent::NavigationResponseStarted { .. } => return event,
@@ -1039,7 +1159,7 @@ fn a_navigation_waits_at_a_redirect_for_the_tab() {
     let (other, other_redirect) = held_redirect(&mut web_contents, &host_rx);
     assert_ne!(other, old);
     // The replaced navigation's redirect: neither it nor the latest goes on.
-    let main = web_contents.devtools_frame_token();
+    let main = web_contents.frame_tree().root();
     web_contents.on_navigation_redirected(main, old, &old_redirect);
     std::thread::sleep(Duration::from_millis(300));
     assert!(!requested("/new"), "the replaced navigation went on");
@@ -1315,8 +1435,8 @@ fn losing_the_gpu_drops_the_renderers_shared_images() {
 #[test]
 fn a_link_to_a_new_tab_is_handed_to_the_embedder() {
     let (mut web_contents, _host_rx, _viz_rx, _begin_frames) = tab_with_viz();
-    let main = web_contents.devtools_frame_token();
-    let open = |web_contents: &mut WebContents, url: &str, disposition| {
+    let main = web_contents.frame_tree().root_local_token();
+    let open = |web_contents: &mut TestTab, url: &str, disposition| {
         web_contents.on_renderer_message(&RendererHostMsg::OpenUrl {
             initiator: main,
             url: url.into(),
@@ -1369,8 +1489,8 @@ fn a_link_to_a_new_tab_is_handed_to_the_embedder() {
 
 /// The main frame's navigation `url` as the page asks for it
 /// (`BeginNavigation`, the main frame asking).
-fn page_navigates(web_contents: &mut WebContents, url: &str) {
-    let main = web_contents.devtools_frame_token();
+fn page_navigates(web_contents: &mut TestTab, url: &str) {
+    let main = web_contents.frame_tree().root_local_token();
     web_contents.on_renderer_message(&RendererHostMsg::BeginNavigation {
         frame: main,
         initiator: main,
@@ -1393,7 +1513,7 @@ fn a_page_may_not_navigate_to_a_data_url() {
     let (mut web_contents, _host_rx, _viz_rx, _begin_frames) = tab_with_viz();
     page_navigates(&mut web_contents, "data:text/html,x");
     web_contents.on_renderer_message(&RendererHostMsg::OpenUrl {
-        initiator: web_contents.devtools_frame_token(),
+        initiator: web_contents.frame_tree().root_local_token(),
         url: "data:text/html,x".into(),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
@@ -1502,7 +1622,7 @@ mod links {
     /// Hands every message to `web_contents` and returns the first that
     /// `wanted` picks.
     fn wait_for<T>(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         mut wanted: impl FnMut(&RendererHostMsg) -> Option<T>,
     ) -> T {
@@ -1549,12 +1669,12 @@ mod links {
         web_contents.shutdown();
     }
 
-    fn load(web_contents: &mut WebContents, host_rx: &Receiver<ContentsEvent>, url: &str) {
+    fn load(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>, url: &str) {
         web_contents.navigate(url);
         wait_until_loaded(web_contents, host_rx);
     }
 
-    fn wait_until_loaded(web_contents: &mut WebContents, host_rx: &Receiver<ContentsEvent>) {
+    fn wait_until_loaded(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) {
         let latest = web_contents.latest_navigation_id();
         wait_for(web_contents, host_rx, |msg| match msg {
             RendererHostMsg::DidFinishLoad { navigation_id, .. } if *navigation_id == latest => {
@@ -1564,15 +1684,15 @@ mod links {
         });
     }
 
-    fn press(web_contents: &mut WebContents, x: f32, y: f32, button: MouseButton) {
+    fn press(web_contents: &mut TestTab, x: f32, y: f32, button: MouseButton) {
         web_contents.forward_input_event(InputEvent::mouse_down(x, y, button, Modifiers::NONE));
     }
 
-    fn release(web_contents: &mut WebContents, x: f32, y: f32, button: MouseButton) {
+    fn release(web_contents: &mut TestTab, x: f32, y: f32, button: MouseButton) {
         web_contents.forward_input_event(InputEvent::mouse_up(x, y, button, Modifiers::NONE));
     }
 
-    fn click(web_contents: &mut WebContents, x: f32, y: f32) {
+    fn click(web_contents: &mut TestTab, x: f32, y: f32) {
         press(web_contents, x, y, MouseButton::Left);
         release(web_contents, x, y, MouseButton::Left);
     }
@@ -1955,7 +2075,7 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
 
     /// The page's title once it starts with `prefix`, as lines.
     fn title_lines(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         prefix: &str,
     ) -> Vec<String> {
@@ -2684,8 +2804,8 @@ document.querySelector('base').setAttribute('href', '/later/');
         );
         let server = server(&[("/", Route::ok("text/html", web_page))]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
-        let failed = |web_contents: &mut WebContents| {
+        let main = web_contents.frame_tree().root_local_token();
+        let failed = |web_contents: &mut TestTab| {
             let latest = web_contents.latest_navigation_id();
             wait_for(web_contents, &host_rx, |msg| match msg {
                 RendererHostMsg::DidFinishLoad {
@@ -2704,9 +2824,11 @@ document.querySelector('base').setAttribute('href', '/later/');
             children.insert(committed, child);
         }
         let opens = |name: &str| {
-            web_contents
+            let node = web_contents
                 .frame_tree()
-                .may_open_local_files(children[&url(name)])
+                .node_of_local(children[&url(name)])
+                .unwrap();
+            web_contents.frame_tree().may_open_local_files(node)
         };
         assert!(opens("two.html"));
         assert!(!opens("missing.html"), "an error page");
@@ -2825,7 +2947,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     /// everything else that came with them.
     fn until_acks(
         viz: &mut DrivenViz,
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         count: usize,
     ) -> (Vec<Option<u64>>, Vec<RendererHostMsg>) {
@@ -3092,7 +3214,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         web_contents.resize(gfx::Size::new(200, 200), 1.0);
         let mut viz = DrivenViz::new(viz_rx, begin_frames);
         let renderer = web_contents.renderer_id();
-        let act = |web_contents: &mut WebContents, viz: &mut DrivenViz| {
+        let act = |web_contents: &mut TestTab, viz: &mut DrivenViz| {
             click(web_contents, 10.0, 10.0);
             viz.run_until(web_contents, &host_rx, "the activation", |_, msg| {
                 matches!(msg, Some(RendererHostMsg::DidReceiveUserActivation))
@@ -3100,7 +3222,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         };
         // To `url`, a document the sheet blocks: whether an empty frame
         // showed before the sheet came, the document then drawn.
-        let to = |web_contents: &mut WebContents, viz: &mut DrivenViz, url: String| {
+        let to = |web_contents: &mut TestTab, viz: &mut DrivenViz, url: String| {
             // What the page before draws (for a click) is drawn first.
             viz.run_until(web_contents, &host_rx, "the page drawn", |viz, _| {
                 viz.idle()
@@ -3297,7 +3419,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     }
 
     /// A wheel: `dy` CSS px down at (`x`, `y`).
-    fn wheel(web_contents: &mut WebContents, x: f32, y: f32, dy: f32) {
+    fn wheel(web_contents: &mut TestTab, x: f32, y: f32, dy: f32) {
         web_contents.forward_input_event(InputEvent::wheel(
             x,
             y,
@@ -3875,7 +3997,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     /// What the page reported: the query of the next navigation it asked
     /// for to `/report?…` (script's titles don't reach the browser, its
     /// navigations do). The messages before go to `web_contents`.
-    fn report(web_contents: &mut WebContents, host_rx: &Receiver<ContentsEvent>) -> String {
+    fn report(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) -> String {
         wait_for(web_contents, host_rx, reported)
     }
 
@@ -4083,7 +4205,8 @@ document.querySelector('base').setAttribute('href', '/later/');
         );
         let server = server(&[("/", Route::ok("text/html", html))]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
+        let root = web_contents.frame_tree().root();
         web_contents.navigate(server.url("/"));
         let (mut made, mut gone) = (Vec::new(), Vec::new());
         assert_eq!(
@@ -4120,9 +4243,11 @@ document.querySelector('base').setAttribute('href', '/later/');
         );
         assert_eq!(gone, [other], "the removed iframe's frame");
         let tree = web_contents.frame_tree();
-        assert_eq!(tree.root(), main);
-        assert_eq!(tree.children(main), [first]);
-        assert_eq!(tree.children(first), [inner]);
+        let first_node = tree.node_of_local(first).unwrap();
+        let inner_node = tree.node_of_local(inner).unwrap();
+        assert_eq!(tree.root(), root);
+        assert_eq!(tree.children(root), [first_node]);
+        assert_eq!(tree.children(first_node), [inner_node]);
         assert_eq!(tree.len(), 3);
         // The report navigates the page: its frame goes, the one in it with
         // it.
@@ -4158,10 +4283,10 @@ document.querySelector('base').setAttribute('href', '/later/');
             ),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         let mut made = None;
-        let asked = |web_contents: &mut WebContents, made: &mut Option<protocol::FrameToken>| {
+        let asked = |web_contents: &mut TestTab, made: &mut Option<LocalFrameToken>| {
             wait_for(web_contents, &host_rx, |msg| match msg {
                 RendererHostMsg::DidCreateChildFrame { frame, .. } => {
                     *made = Some(*frame);
@@ -4195,7 +4320,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     /// with it, the navigations that started meanwhile, as the embedder
     /// hears of them.
     fn wait_with_starts<T>(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         mut wanted: impl FnMut(&RendererHostMsg) -> Option<T>,
     ) -> (T, Vec<browser::NavigationStarted>) {
@@ -4216,9 +4341,9 @@ document.querySelector('base').setAttribute('href', '/later/');
 
     /// The child frame `msg` tells the browser it committed, and the URL.
     fn child_commit(
-        main: protocol::FrameToken,
+        main: LocalFrameToken,
         msg: &RendererHostMsg,
-    ) -> Option<(protocol::FrameToken, String)> {
+    ) -> Option<(LocalFrameToken, String)> {
         match msg {
             RendererHostMsg::DidCommitNavigation { frame, url, .. } if *frame != main => {
                 Some((*frame, url.clone()))
@@ -4242,7 +4367,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/child", Route::ok("text/html", "<title>child</title>")),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         let mut asked = None;
         let ((child, url), started) = wait_with_starts(&mut web_contents, &host_rx, |msg| {
@@ -4257,10 +4382,18 @@ document.querySelector('base').setAttribute('href', '/later/');
         });
         assert_eq!(url, server.url("/child"));
         assert_eq!(asked, Some((child, main)), "its parent asked");
-        assert_eq!(web_contents.frame_tree().url(child), Some(url.as_str()));
+        let child_node = web_contents.frame_tree().node_of_local(child).unwrap();
+        let child_devtools = web_contents
+            .frame_tree()
+            .devtools_token(child_node)
+            .unwrap();
+        assert_eq!(
+            web_contents.frame_tree().url(child_node),
+            Some(url.as_str())
+        );
         let navigation = started
             .iter()
-            .find(|navigation| navigation.frame == child)
+            .find(|navigation| navigation.frame == child_devtools)
             .expect("its navigation started");
         assert!(!navigation.main_frame && navigation.loads, "{navigation:?}");
         assert_eq!(navigation.url, url);
@@ -4286,7 +4419,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/data", Route::ok("text/html", data)),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         let (report, started) = wait_with_starts(&mut web_contents, &host_rx, |msg| {
             assert!(child_commit(main, msg).is_none(), "{msg:?}");
@@ -4322,12 +4455,16 @@ document.querySelector('base').setAttribute('href', '/later/');
         ]);
         let failed = server.url("/loop");
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         let (child, url) = wait_for(&mut web_contents, &host_rx, |msg| child_commit(main, msg));
+        let child_node = web_contents.frame_tree().node_of_local(child).unwrap();
         assert_eq!(url, failed);
-        assert_eq!(web_contents.frame_tree().url(child), Some(failed.as_str()));
-        assert!(!web_contents.frame_tree().may_open_local_files(child));
+        assert_eq!(
+            web_contents.frame_tree().url(child_node),
+            Some(failed.as_str())
+        );
+        assert!(!web_contents.frame_tree().may_open_local_files(child_node));
         assert_eq!(report(&mut web_contents, &host_rx), "true");
         web_contents.shutdown();
     }
@@ -4354,7 +4491,7 @@ document.querySelector('base').setAttribute('href', '/later/');
 
     /// The origin of the document of `frame`'s first child frame, once the
     /// page reported.
-    fn child_origin(web_contents: &WebContents, frame: protocol::FrameToken) -> url::Origin {
+    fn child_origin(web_contents: &WebContents, frame: FrameTreeNodeId) -> url::Origin {
         let child = web_contents.frame_tree().children(frame)[0];
         web_contents
             .frame_tree()
@@ -4391,7 +4528,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 ),
             ]);
             let (mut web_contents, host_rx) = tab();
-            let main = web_contents.devtools_frame_token();
+            let main = web_contents.frame_tree().root();
             web_contents.navigate(server.url("/"));
             assert_eq!(
                 report(&mut web_contents, &host_rx),
@@ -4409,7 +4546,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/child", Route::new(204, "").with_header(xfo, "DENY")),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         web_contents.navigate(empty.url("/"));
         assert_eq!(report(&mut web_contents, &host_rx), "true");
         assert!(child_origin(&web_contents, main).is_tuple(), "a 204");
@@ -4418,7 +4555,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         let (mut web_contents, host_rx) = tab();
         web_contents.navigate(server.url("/"));
         wait_until_loaded(&mut web_contents, &host_rx);
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         assert!(web_contents.frame_tree().origin(main).unwrap().is_tuple());
         web_contents.shutdown();
     }
@@ -4443,7 +4580,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 ),
             ]);
             let (mut web_contents, host_rx) = tab();
-            let main = web_contents.devtools_frame_token();
+            let main = web_contents.frame_tree().root();
             web_contents.navigate(server.url("/"));
             assert_eq!(report(&mut web_contents, &host_rx), "true");
             let inner = web_contents.frame_tree().children(main)[0];
@@ -4463,7 +4600,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/child", Route::ok("text/html", "child")),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         web_contents.navigate(server.url("/"));
         assert_eq!(report(&mut web_contents, &host_rx), "true");
         assert!(
@@ -4510,7 +4647,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 ("/image.png", Route::ok("image/png", "png")),
             ]);
             let (mut web_contents, host_rx) = tab();
-            let main = web_contents.devtools_frame_token();
+            let main = web_contents.frame_tree().root();
             web_contents.navigate(server.url("/"));
             assert_eq!(report(&mut web_contents, &host_rx), "loaded", "{sandbox}");
             let mut frame = web_contents.frame_tree().children(main)[0];
@@ -4639,7 +4776,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/next", Route::ok("text/html", "<!DOCTYPE html>next")),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         web_contents.navigate(server.url("/"));
         assert_eq!(report(&mut web_contents, &host_rx), "true-true-true");
         let child = web_contents.frame_tree().children(main)[0];
@@ -4652,16 +4789,17 @@ document.querySelector('base').setAttribute('href', '/later/');
     }
 
     /// A page with an iframe sandboxed by `tokens` at `/child`, loaded:
-    /// the tab, its events and the frame.
+    /// the tab, its events and the frame's local token.
     fn with_sandboxed_frame(
         server: &TestServer,
         tokens: &str,
-    ) -> (WebContents, Receiver<ContentsEvent>, protocol::FrameToken) {
+    ) -> (TestTab, Receiver<ContentsEvent>, LocalFrameToken) {
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         web_contents.navigate(server.url("/"));
         assert_eq!(report(&mut web_contents, &host_rx), "loaded", "{tokens}");
-        let frame = web_contents.frame_tree().children(main)[0];
+        let node = web_contents.frame_tree().children(main)[0];
+        let frame = web_contents.frame_tree().local_token(node).unwrap();
         (web_contents, host_rx, frame)
     }
 
@@ -4715,7 +4853,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             assert!(!opener.is_crashed(), "{tokens}");
             let [opened] = <[_; 1]>::try_from(opener.take_opened()).expect("one new tab");
             let (mut tab, tab_rx) = tab();
-            let main = tab.devtools_frame_token();
+            let main = tab.frame_tree().root();
             tab.navigate_opened(&opened);
             wait_for(&mut tab, &tab_rx, |msg| {
                 matches!(msg, RendererHostMsg::DidCommitNavigation { .. }).then_some(())
@@ -4761,7 +4899,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                 ),
             ]);
             let (mut web_contents, host_rx) = tab();
-            let main = web_contents.devtools_frame_token();
+            let root = web_contents.frame_tree().root();
+            let main = web_contents.frame_tree().root_local_token();
             web_contents.navigate(server.url("/"));
             wait_for(&mut web_contents, &host_rx, |msg| {
                 matches!(
@@ -4778,12 +4917,12 @@ document.querySelector('base').setAttribute('href', '/later/');
                 protocol::sandbox::SandboxFlags::NONE
             };
             assert_eq!(
-                web_contents.frame_tree().url(main),
+                web_contents.frame_tree().url(root),
                 Some("about:blank"),
                 "{from_child}"
             );
             assert_eq!(
-                web_contents.frame_tree().sandbox(main),
+                web_contents.frame_tree().sandbox(root),
                 expected,
                 "{from_child}"
             );
@@ -4857,7 +4996,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/child", Route::ok("text/html", child)),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         let mut reloads = 0;
         let report = wait_for(&mut web_contents, &host_rx, |msg| {
@@ -4906,7 +5045,8 @@ document.querySelector('base').setAttribute('href', '/later/');
         );
         let server = server(&[("/", Route::ok("text/html", html))]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let root = web_contents.frame_tree().root();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         let mut told = Vec::new();
         // Its first `srcdoc`, its parent's origin.
@@ -4918,8 +5058,9 @@ document.querySelector('base').setAttribute('href', '/later/');
         });
         assert_eq!(url, "about:srcdoc");
         let tree = web_contents.frame_tree();
-        assert_eq!(tree.origin(child), tree.origin(main), "its parent's");
-        assert!(tree.origin(main).is_some_and(url::Origin::is_tuple));
+        let child_node = tree.node_of_local(child).unwrap();
+        assert_eq!(tree.origin(child_node), tree.origin(root), "its parent's");
+        assert!(tree.origin(root).is_some_and(url::Origin::is_tuple));
         let mut committed = vec![(child, url)];
         let report = wait_for(&mut web_contents, &host_rx, |msg| {
             match msg {
@@ -4936,11 +5077,11 @@ document.querySelector('base').setAttribute('href', '/later/');
         let urls: Vec<&str> = committed.iter().map(|(_, url)| url.as_str()).collect();
         assert_eq!(urls, ["about:srcdoc", "about:srcdoc", "about:blank"]);
         let tree = web_contents.frame_tree();
-        assert_eq!(tree.srcdoc(child), Some(""));
-        assert_eq!(tree.url(child), Some("about:blank"));
+        assert_eq!(tree.srcdoc(child_node), Some(""));
+        assert_eq!(tree.url(child_node), Some("about:blank"));
         assert_eq!(
-            tree.origin(child),
-            tree.origin(main),
+            tree.origin(child_node),
+            tree.origin(root),
             "its parent's, who asked"
         );
         web_contents.shutdown();
@@ -4958,9 +5099,10 @@ document.querySelector('base').setAttribute('href', '/later/');
                     <iframe src=\"data:text/html,<script>onload = () => parent.frames[0].location.href = 'about:srcdoc'</script>\"></iframe>";
         let server = server(&[("/", Route::ok("text/html", html))]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let root = web_contents.frame_tree().root();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
-        let mut commits: HashMap<protocol::FrameToken, usize> = HashMap::new();
+        let mut commits: HashMap<LocalFrameToken, usize> = HashMap::new();
         let srcdoc = wait_for(&mut web_contents, &host_rx, |msg| {
             let (frame, url) = child_commit(main, msg)?;
             let count = commits.entry(frame).or_default();
@@ -4968,8 +5110,16 @@ document.querySelector('base').setAttribute('href', '/later/');
             (url == "about:srcdoc" && *count == 2).then_some(frame)
         });
         let tree = web_contents.frame_tree();
-        assert_ne!(tree.origin(srcdoc), tree.origin(main), "the error page's");
-        assert!(tree.origin(srcdoc).is_some_and(|origin| !origin.is_tuple()));
+        let srcdoc_node = tree.node_of_local(srcdoc).unwrap();
+        assert_ne!(
+            tree.origin(srcdoc_node),
+            tree.origin(root),
+            "the error page's"
+        );
+        assert!(
+            tree.origin(srcdoc_node)
+                .is_some_and(|origin| !origin.is_tuple())
+        );
         web_contents.shutdown();
     }
 
@@ -4982,7 +5132,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             Route::ok("text/html", after_load("location.href = 'about:blank'")),
         )]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         web_contents.navigate(server.url("/"));
         wait_for(&mut web_contents, &host_rx, |msg| match msg {
             RendererHostMsg::DidCommitNavigation { url, .. } if url == "about:blank" => Some(()),
@@ -5031,13 +5181,17 @@ document.querySelector('base').setAttribute('href', '/later/');
             ),
         )]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         let (child, url) = wait_for(&mut web_contents, &host_rx, |msg| child_commit(main, msg));
         assert_eq!(url, "javascript:'x'");
         let tree = web_contents.frame_tree();
-        assert_eq!(tree.url(child), Some("javascript:'x'"));
-        assert!(tree.origin(child).is_some_and(|origin| !origin.is_tuple()));
+        let child_node = tree.node_of_local(child).unwrap();
+        assert_eq!(tree.url(child_node), Some("javascript:'x'"));
+        assert!(
+            tree.origin(child_node)
+                .is_some_and(|origin| !origin.is_tuple())
+        );
         web_contents.shutdown();
     }
 
@@ -5074,7 +5228,10 @@ document.querySelector('base').setAttribute('href', '/later/');
         let tree = web_contents.frame_tree();
         let names: Vec<&str> = made
             .iter()
-            .map(|(frame, ..)| tree.unique_name(*frame).unwrap())
+            .map(|(frame, ..)| {
+                let node = tree.node_of_local(*frame).unwrap();
+                tree.unique_name(node).unwrap()
+            })
             .collect();
         assert_eq!(names[..2], ["a", "<!--framePath //<!--frame1-->-->"]);
         assert!(names[2].starts_with("<!--dynamicFrame"), "{}", names[2]);
@@ -5125,7 +5282,8 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/b", Route::ok("text/html", "<title>b</title>")),
         ]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
+        let root = web_contents.frame_tree().root();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(server.url("/"));
         // The renderer's ask for `/b` and `/a`'s end, held; and the end of
         // the cancellation window of `/b`'s, which comes after it.
@@ -5135,7 +5293,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         while a.is_none() || b.is_none() {
             let event = host_rx.recv_timeout(TIMEOUT).expect("events come");
             match event {
-                ContentsEvent::NavigationCompleted { frame, .. } if frame != main => {
+                ContentsEvent::NavigationCompleted { frame, .. } if frame != root => {
                     a = Some(event)
                 }
                 ContentsEvent::Renderer {
@@ -5185,8 +5343,9 @@ document.querySelector('base').setAttribute('href', '/later/');
             Route::ok("text/html", "<!DOCTYPE html><iframe></iframe>".to_owned()),
         )]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
-        let made = |web_contents: &mut WebContents| {
+        let root = web_contents.frame_tree().root();
+        let initial_devtools = web_contents.devtools_frame_token();
+        let made = |web_contents: &mut TestTab| {
             wait_for(web_contents, &host_rx, |msg| match msg {
                 RendererHostMsg::DidCreateChildFrame { frame, .. } => Some(*frame),
                 _ => None,
@@ -5198,10 +5357,10 @@ document.querySelector('base').setAttribute('href', '/later/');
         // A parent not there, a token in use, a frame not there gone, the
         // main frame gone, a navigation of or by a frame not there, a new
         // tab or a traversal by one: each to the renderer of the time.
-        let bads: [fn(protocol::FrameToken, protocol::FrameToken) -> RendererHostMsg; 19] = [
+        let bads: [fn(LocalFrameToken, LocalFrameToken) -> RendererHostMsg; 19] = [
             |_, _| RendererHostMsg::DidCreateChildFrame {
-                parent: protocol::FrameToken([0xEE; 16]),
-                frame: protocol::FrameToken([0xEF; 16]),
+                parent: LocalFrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEF; 16]),
                 name: String::new(),
                 created_by_script: false,
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
@@ -5214,12 +5373,12 @@ document.querySelector('base').setAttribute('href', '/later/');
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
             },
             |_, _| RendererHostMsg::DidDetachFrame {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
             },
             |main, _| RendererHostMsg::DidDetachFrame { frame: main },
             // A navigation of a frame not there, or asked by one.
             |main, _| RendererHostMsg::BeginNavigation {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
                 initiator: main,
                 id: 1,
                 kind: BeginNavigationKind::Reload,
@@ -5230,7 +5389,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             |main, _| RendererHostMsg::BeginNavigation {
                 frame: main,
-                initiator: protocol::FrameToken([0xEE; 16]),
+                initiator: LocalFrameToken([0xEE; 16]),
                 id: 1,
                 kind: BeginNavigationKind::Reload,
                 devtools_initiator: None,
@@ -5240,7 +5399,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             // A new tab asked by a frame not there.
             |_, _| RendererHostMsg::OpenUrl {
-                initiator: protocol::FrameToken([0xEE; 16]),
+                initiator: LocalFrameToken([0xEE; 16]),
                 url: "https://a.test/".into(),
                 disposition: WindowOpenDisposition::NewForegroundTab,
                 new_window: true,
@@ -5248,13 +5407,13 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             // A commit in a frame not there.
             |_, _| RendererHostMsg::DidCommitNavigation {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
                 navigation_id: 1,
                 url: "https://a.test/".into(),
             },
             // The `srcdoc` of a frame not there, or of the main frame.
             |_, _| RendererHostMsg::DidChangeSrcDoc {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
                 srcdoc: String::new(),
             },
             |main, _| RendererHostMsg::DidChangeSrcDoc {
@@ -5264,7 +5423,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             // The sandbox flags of a frame not there, or of the main frame
             // (whose are no iframe's).
             |_, _| RendererHostMsg::DidChangeFramePolicy {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
                 sandbox: protocol::sandbox::SandboxFlags::ALL,
             },
             |main, _| RendererHostMsg::DidChangeFramePolicy {
@@ -5274,7 +5433,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             // A navigation within a document of a frame not there, or to a
             // URL of another origin.
             |_, _| RendererHostMsg::DidCommitSameDocumentNavigation {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
                 url: "about:blank#x".into(),
                 replace: false,
                 state: None,
@@ -5289,13 +5448,13 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             // A traversal of a frame not there's history.
             |_, _| RendererHostMsg::GoToEntryAtOffset {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
                 offset: -1,
                 has_user_activation: false,
             },
             // A scroll restoration mode of a frame not there.
             |_, _| RendererHostMsg::UpdateState {
-                frame: protocol::FrameToken([0xEE; 16]),
+                frame: LocalFrameToken([0xEE; 16]),
                 manual_scroll_restoration: true,
             },
             // A commit of a navigation the browser didn't send, the
@@ -5318,17 +5477,33 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
         ];
         for bad in bads {
+            let main = web_contents.frame_tree().root_local_token();
             let bad = bad(main, child);
             assert!(!web_contents.is_crashed());
-            assert_eq!(web_contents.frame_tree().children(main), [child]);
+            let child_node = web_contents.frame_tree().node_of_local(child).unwrap();
+            assert_eq!(web_contents.frame_tree().children(root), [child_node]);
             web_contents.on_renderer_message(&bad);
             assert!(web_contents.is_crashed(), "{bad:?}");
             assert_eq!(web_contents.frame_tree().len(), 1, "{bad:?}");
             web_contents.reload();
             assert!(!web_contents.is_crashed());
+            assert_ne!(
+                web_contents.frame_tree().root_local_token(),
+                main,
+                "each relaunch allocates a fresh LocalFrameToken"
+            );
+            assert_eq!(
+                web_contents.devtools_frame_token(),
+                initial_devtools,
+                "DevToolsFrameToken stays stable across relaunches"
+            );
             let child_again = made(&mut web_contents);
             assert_ne!(child_again, child, "a new renderer's own");
-            assert_eq!(web_contents.frame_tree().children(main), [child_again]);
+            let child_again_node = web_contents
+                .frame_tree()
+                .node_of_local(child_again)
+                .unwrap();
+            assert_eq!(web_contents.frame_tree().children(root), [child_again_node]);
             wait_until_loaded(&mut web_contents, &host_rx);
             child = child_again;
         }
@@ -5347,12 +5522,13 @@ document.querySelector('base').setAttribute('href', '/later/');
         let (mut web_contents, host_rx) = tab();
         web_contents.navigate(server.url("/"));
         // Its child frame's coming, not handed on yet.
-        let (old, late) = loop {
+        let (old, old_local_root, late) = loop {
             match host_rx.recv_timeout(TIMEOUT).expect("the renderer tells") {
                 ContentsEvent::Renderer {
                     renderer,
+                    local_root,
                     msg: msg @ RendererHostMsg::DidCreateChildFrame { .. },
-                } => break (renderer, msg),
+                } => break (renderer, local_root, msg),
                 event => {
                     if let Some(msg) = renderer_message(&mut web_contents, event) {
                         web_contents.on_renderer_message(&msg);
@@ -5365,6 +5541,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         assert!(!web_contents.is_current_renderer(old), "ended");
         let event = |msg: &RendererHostMsg| ContentsEvent::Renderer {
             renderer: old,
+            local_root: old_local_root,
             msg: msg.clone(),
         };
         assert!(renderer_message(&mut web_contents, event(&late)).is_none());
@@ -5376,8 +5553,9 @@ document.querySelector('base').setAttribute('href', '/later/');
             RendererHostMsg::DidCreateChildFrame { frame, .. } => Some(*frame),
             _ => None,
         });
-        let main = web_contents.devtools_frame_token();
-        assert_eq!(web_contents.frame_tree().children(main), [new]);
+        let main = web_contents.frame_tree().root();
+        let new_node = web_contents.frame_tree().node_of_local(new).unwrap();
+        assert_eq!(web_contents.frame_tree().children(main), [new_node]);
         web_contents.shutdown();
     }
 
@@ -5391,8 +5569,8 @@ document.querySelector('base').setAttribute('href', '/later/');
             Route::ok("text/html", "<!DOCTYPE html><iframe></iframe>".to_owned()),
         )]);
         let (mut web_contents, host_rx) = tab();
-        let main = web_contents.devtools_frame_token();
-        let made = |web_contents: &mut WebContents| {
+        let main = web_contents.frame_tree().root();
+        let made = |web_contents: &mut TestTab| {
             wait_for(web_contents, &host_rx, |msg| match msg {
                 RendererHostMsg::DidCreateChildFrame { frame, .. } => Some(*frame),
                 _ => None,
@@ -5401,13 +5579,15 @@ document.querySelector('base').setAttribute('href', '/later/');
         web_contents.navigate(server.url("/"));
         let child = made(&mut web_contents);
         wait_until_loaded(&mut web_contents, &host_rx);
-        assert_eq!(web_contents.frame_tree().children(main), [child]);
+        let child_node = web_contents.frame_tree().node_of_local(child).unwrap();
+        assert_eq!(web_contents.frame_tree().children(main), [child_node]);
         web_contents.navigate("about:crash");
         assert_eq!(web_contents.frame_tree().len(), 1);
         web_contents.reload();
         let child = made(&mut web_contents);
         wait_until_loaded(&mut web_contents, &host_rx);
-        assert_eq!(web_contents.frame_tree().children(main), [child]);
+        let child_node = web_contents.frame_tree().node_of_local(child).unwrap();
+        assert_eq!(web_contents.frame_tree().children(main), [child_node]);
         web_contents.on_renderer_message(&RendererHostMsg::RendererGone);
         assert_eq!(web_contents.frame_tree().len(), 1);
         web_contents.shutdown();
@@ -5428,7 +5608,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         let server = server(&[("/", Route::ok("text/html", html))]);
         let (mut web_contents, host_rx) = tab();
         let url = server.url("/");
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root_local_token();
         web_contents.navigate(&url);
         let mut asked = Vec::new();
         let mut within = Vec::new();
@@ -5472,7 +5652,8 @@ document.querySelector('base').setAttribute('href', '/later/');
         assert_eq!(asked, [server.url("/elsewhere")]);
         assert_eq!(within, ["about:srcdoc#x"]);
         // `/elsewhere` may have committed since, an entry after.
-        let child = web_contents.frame_tree().children(main)[0];
+        let root = web_contents.frame_tree().root();
+        let child = web_contents.frame_tree().children(root)[0];
         let name = web_contents
             .frame_tree()
             .unique_name(child)
@@ -5492,7 +5673,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     /// What the page logged: the next `machoporeport:` URL it navigated to.
     /// The browser opens no such scheme, so reporting doesn't navigate
     /// (`report`'s `/report?` does, which would race with traversals).
-    fn logged(web_contents: &mut WebContents, host_rx: &Receiver<ContentsEvent>) -> String {
+    fn logged(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) -> String {
         wait_for(web_contents, host_rx, |msg| {
             asked_url(msg)
                 .and_then(|url| url.strip_prefix("machoporeport:"))
@@ -5565,11 +5746,7 @@ document.querySelector('base').setAttribute('href', '/later/');
 
     /// Waits until the page has logged `expected` (`logged`'s, which
     /// grows with each event).
-    fn logged_until(
-        web_contents: &mut WebContents,
-        host_rx: &Receiver<ContentsEvent>,
-        expected: &str,
-    ) {
+    fn logged_until(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>, expected: &str) {
         loop {
             let log = logged(web_contents, host_rx);
             if log == expected {
@@ -6148,7 +6325,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         let (mut web_contents, host_rx) = tab();
         web_contents.navigate(server.url("/"));
         assert_eq!(logged(&mut web_contents, &host_rx), "len-2-2-2");
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         let tree = web_contents.frame_tree();
         let names: Vec<String> = tree
             .children(main)
@@ -6235,7 +6412,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     /// one (that one too), none of them handed over: the browser hears of
     /// them later than the renderer sent them.
     fn hold_from(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         mut hold: impl FnMut(&RendererHostMsg) -> bool,
         mut last: impl FnMut(&RendererHostMsg) -> bool,
@@ -6287,7 +6464,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     /// it rather than going back to the length before: `length` with the
     /// push.
     fn push_state_as_a_child_frame_commits(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         length: usize,
     ) {
@@ -6571,7 +6748,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         }
         web_contents.navigate(server.url("/"));
         logged_until(&mut web_contents, &host_rx, "a-1_b-2_c-2-2_reload-manual-2");
-        let main = web_contents.devtools_frame_token();
+        let main = web_contents.frame_tree().root();
         let tree = web_contents.frame_tree();
         let child = tree.children(main)[0];
         let name = tree.unique_name(child).expect("there").to_owned();
@@ -6611,7 +6788,7 @@ mod query_element {
 
     use super::*;
 
-    fn wait_until_loaded(web_contents: &mut WebContents, host_rx: &Receiver<ContentsEvent>) {
+    fn wait_until_loaded(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) {
         let latest = web_contents.latest_navigation_id();
         loop {
             let msg = next_message(web_contents, host_rx, TIMEOUT).expect("renderer answers");
@@ -6629,7 +6806,7 @@ mod query_element {
     }
 
     fn query(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         query_id: u64,
         selector: &str,
@@ -6640,7 +6817,7 @@ mod query_element {
     /// [`query`] in the child frame of the first iframe matching each of
     /// `frames` in turn.
     fn query_in(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         query_id: u64,
         frames: &[&str],
@@ -6827,7 +7004,7 @@ mod query_element {
         let mut viz = DrivenViz::new(viz_rx, begin_frames);
         web_contents.navigate(server.url("/"));
         viz.until_loaded(&mut web_contents, &host_rx);
-        let mut until = |web_contents: &mut WebContents, cursor: CursorType| {
+        let mut until = |web_contents: &mut TestTab, cursor: CursorType| {
             viz.run_until(
                 web_contents,
                 &host_rx,
@@ -6955,7 +7132,7 @@ mod query_element {
 
         let navigation = web_contents.latest_navigation_id();
         let mut opened = Vec::new();
-        let mut click = |web_contents: &mut WebContents, x: f32, y: f32, button, id: u64| {
+        let mut click = |web_contents: &mut TestTab, x: f32, y: f32, button, id: u64| {
             for event in [
                 InputEvent::mouse_down(x, y, button, protocol::input::Modifiers::NONE),
                 InputEvent::mouse_up(x, y, button, protocol::input::Modifiers::NONE),
@@ -7014,7 +7191,7 @@ mod query_element {
     /// A wheel: `dy` CSS px down at (`x`, `y`), then a visual state
     /// (`request_id`) once it is drawn, so queries see where it scrolled.
     fn wheel_drawn(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         viz: &mut DrivenViz,
         (x, y, dy): (f32, f32, f32),
@@ -7064,7 +7241,7 @@ mod query_element {
         web_contents.navigate(server.url("/"));
         viz.until_loaded(&mut web_contents, &host_rx);
         let mut next = 0;
-        let mut y = |web_contents: &mut WebContents, frames: &[&str], selector: &str| {
+        let mut y = |web_contents: &mut TestTab, frames: &[&str], selector: &str| {
             next += 1;
             query_in(web_contents, &host_rx, 100 + next, frames, selector)
                 .and_then(|e| e.rect)
@@ -7182,14 +7359,14 @@ mod query_element {
         web_contents.navigate(server.url("/"));
         viz.until_loaded(&mut web_contents, &host_rx);
         let frames = |frame: &str| vec![frame.to_owned()];
-        let mut scroll = |web_contents: &mut WebContents, frame: &str, selector, id| {
+        let mut scroll = |web_contents: &mut TestTab, frame: &str, selector, id| {
             web_contents.scroll_into_view_if_needed(&frames(frame), selector);
             web_contents.request_visual_state(id);
             viz.run_until(web_contents, &host_rx, "the visual state", |_, msg| {
                 matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id)
             });
         };
-        let y = |web_contents: &mut WebContents, id, frame: &[&str], selector| {
+        let y = |web_contents: &mut TestTab, id, frame: &[&str], selector| {
             query_in(web_contents, &host_rx, id, frame, selector)
                 .and_then(|e| e.rect)
                 .map(|r| r.y)
@@ -7869,7 +8046,7 @@ mod body {
     /// Over `time`, the renderer commits nothing more, and sets no title
     /// `a`.
     fn nothing_more_of_a(
-        web_contents: &mut WebContents,
+        web_contents: &mut TestTab,
         host_rx: &Receiver<ContentsEvent>,
         time: Duration,
     ) {

@@ -6,8 +6,8 @@
 //! script made has a random one, which no frame of another document gets:
 //! its place isn't restored.
 
-use crate::frame_tree::FrameTree;
-use protocol::FrameToken;
+use crate::frame_tree::{FrameTree, FrameTreeNodeId};
+use protocol::LocalFrameToken;
 
 const FRAME_PATH_PREFIX: &str = "<!--framePath /";
 const SUFFIX: &str = "-->";
@@ -23,7 +23,7 @@ const MAX_REQUESTED_NAME_SIZE: usize = 80;
 /// (`UniqueNameHelper::GenerateNameForNewChildFrame`).
 pub(crate) fn for_new_child(
     tree: &FrameTree,
-    parent: FrameToken,
+    parent: FrameTreeNodeId,
     name: &str,
     created_by_script: bool,
 ) -> String {
@@ -35,7 +35,7 @@ pub(crate) fn for_new_child(
                       on gives (Chromium's `base::RandBytes` aborts too without them)"
         )]
         getrandom::fill(&mut bytes).expect("the operating system gives random numbers");
-        return format!("{DYNAMIC_FRAME_MARKER}{}{SUFFIX}", FrameToken(bytes));
+        return format!("{DYNAMIC_FRAME_MARKER}{}{SUFFIX}", LocalFrameToken(bytes));
     }
     let hashed;
     let name = if name.len() > MAX_REQUESTED_NAME_SIZE {
@@ -82,7 +82,7 @@ fn frame_hash(name: &str) -> String {
 /// the unique names of `parent` and up, to the first that is a path
 /// (whose path it extends) or the main frame's, and how many child frames
 /// `parent` has.
-fn candidate(tree: &FrameTree, parent: FrameToken) -> String {
+fn candidate(tree: &FrameTree, parent: FrameTreeNodeId) -> String {
     let mut ancestors = Vec::new();
     let mut at = Some(parent);
     while let Some(frame) = at {
@@ -110,9 +110,9 @@ fn candidate(tree: &FrameTree, parent: FrameToken) -> String {
 /// `<!--framePosition-N-…`: the new frame's position in `parent` (as its
 /// last child), then `parent`'s in its parent, up to the main frame
 /// (`GenerateFramePosition`).
-fn frame_position(tree: &FrameTree, parent: FrameToken) -> String {
+fn frame_position(tree: &FrameTree, parent: FrameTreeNodeId) -> String {
     let mut position = String::from("<!--framePosition");
-    let mut child: Option<FrameToken> = None;
+    let mut child: Option<FrameTreeNodeId> = None;
     let mut at = Some(parent);
     while let Some(frame) = at {
         let children = tree.children(frame);
@@ -144,22 +144,29 @@ fn frame_path(name: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use protocol::DevToolsFrameToken;
+
     use super::*;
 
-    fn token(n: u8) -> FrameToken {
-        FrameToken([n; 16])
+    fn token(n: u8) -> LocalFrameToken {
+        LocalFrameToken([n; 16])
+    }
+
+    fn tree() -> FrameTree {
+        FrameTree::new(DevToolsFrameToken([0; 16]), token(0))
     }
 
     fn add(tree: &mut FrameTree, parent: u8, frame: u8, name: &str) -> String {
-        tree.add_child(
-            token(parent),
-            token(frame),
-            name,
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        tree.unique_name(token(frame)).unwrap().to_owned()
+        let id = tree
+            .add_child(
+                token(parent),
+                token(frame),
+                name,
+                false,
+                protocol::sandbox::SandboxFlags::NONE,
+            )
+            .unwrap();
+        tree.unique_name(id).unwrap().to_owned()
     }
 
     /// A frame's name if it is no other's (not `_blank`), else the path
@@ -168,8 +175,8 @@ mod tests {
     /// number.
     #[test]
     fn a_frame_is_its_name_or_its_path() {
-        let mut tree = FrameTree::new(token(0));
-        assert_eq!(tree.unique_name(token(0)), Some(""));
+        let mut tree = tree();
+        assert_eq!(tree.unique_name(tree.root()), Some(""));
         assert_eq!(add(&mut tree, 0, 1, "a"), "a");
         assert_eq!(
             add(&mut tree, 0, 2, "a"),
@@ -188,7 +195,8 @@ mod tests {
             "<!--framePath //<!--frame1-->/<!--frame0-->-->"
         );
         // The second child of 0 gone, the next has its path's number again.
-        tree.remove(token(2)).unwrap();
+        let two = tree.node_of_local(token(2)).unwrap();
+        tree.remove(two).unwrap();
         assert_eq!(
             add(&mut tree, 0, 6, ""),
             "<!--framePath //<!--frame2-->-->\
@@ -201,7 +209,7 @@ mod tests {
     /// random, another each time.
     #[test]
     fn long_names_are_hashed_and_scripts_frames_random() {
-        let mut tree = FrameTree::new(token(0));
+        let mut tree = tree();
         let long = "x".repeat(MAX_REQUESTED_NAME_SIZE + 1);
         let hashed = add(&mut tree, 0, 1, &long);
         assert!(hashed.starts_with("<!--frameHash"), "{hashed}");
@@ -210,25 +218,27 @@ mod tests {
             add(&mut tree, 0, 2, &"x".repeat(MAX_REQUESTED_NAME_SIZE)).len(),
             80
         );
-        tree.add_child(
-            token(0),
-            token(3),
-            "a",
-            true,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
-        tree.add_child(
-            token(0),
-            token(4),
-            "a",
-            true,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .unwrap();
+        let id3 = tree
+            .add_child(
+                token(0),
+                token(3),
+                "a",
+                true,
+                protocol::sandbox::SandboxFlags::NONE,
+            )
+            .unwrap();
+        let id4 = tree
+            .add_child(
+                token(0),
+                token(4),
+                "a",
+                true,
+                protocol::sandbox::SandboxFlags::NONE,
+            )
+            .unwrap();
         let (three, four) = (
-            tree.unique_name(token(3)).unwrap(),
-            tree.unique_name(token(4)).unwrap(),
+            tree.unique_name(id3).unwrap(),
+            tree.unique_name(id4).unwrap(),
         );
         assert!(
             three.starts_with(DYNAMIC_FRAME_MARKER) && three.ends_with(SUFFIX),

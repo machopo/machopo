@@ -10,10 +10,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base::SequenceNumber;
-use protocol::FrameToken;
 use protocol::renderer::HistoryEntryParams;
 
-use crate::frame_tree::FrameTree;
+use crate::frame_tree::{FrameTree, FrameTreeNodeId};
 use crate::site_info::SiteInfo;
 
 /// `content::FrameNavigationEntry`: a frame's history item, which the
@@ -118,7 +117,7 @@ impl TreeNode {
     /// `frame` is this one's (Chromium's `CloneAndReplace` leaving out
     /// "subframe history items that do not correspond to frames actually in
     /// the current page").
-    fn clone_live(&self, tree: &FrameTree, frame: FrameToken) -> Self {
+    fn clone_live(&self, tree: &FrameTree, frame: FrameTreeNodeId) -> Self {
         let children =
             self.children
                 .iter()
@@ -254,7 +253,7 @@ pub(crate) enum HistoryLoad {
 /// A navigation started and not committed yet: whose, and what it does.
 #[derive(Debug, Clone)]
 struct Pending {
-    frame: FrameToken,
+    frame: FrameTreeNodeId,
     kind: NavigationType,
     /// A main frame's, as it commits: the site of its document, for the
     /// item it commits to (`committing_site`).
@@ -361,7 +360,7 @@ impl NavigationController {
     pub(crate) fn did_start(
         &mut self,
         navigation_id: u64,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         kind: NavigationType,
     ) {
         self.pending.insert(
@@ -386,7 +385,7 @@ impl NavigationController {
     pub(crate) fn entry_params(
         &self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         kind: NavigationType,
     ) -> HistoryEntryParams {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -494,7 +493,7 @@ impl NavigationController {
     pub(crate) fn did_commit(
         &mut self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation_id: u64,
         url: String,
     ) {
@@ -590,7 +589,7 @@ impl NavigationController {
     fn did_commit_child_frame(
         &mut self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         kind: Option<NavigationType>,
         navigation_id: u64,
         url: String,
@@ -671,7 +670,7 @@ impl NavigationController {
     pub(crate) fn did_commit_same_document(
         &mut self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         url: String,
         replace: bool,
         state: Option<protocol::BigBuffer>,
@@ -755,7 +754,7 @@ impl NavigationController {
     pub(crate) fn did_commit_history_same_document(
         &mut self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         navigation_id: u64,
         url: String,
     ) {
@@ -788,7 +787,7 @@ impl NavigationController {
     pub(crate) fn did_fail_same_document(
         &mut self,
         navigation_id: u64,
-    ) -> Option<(FrameToken, usize)> {
+    ) -> Option<(FrameTreeNodeId, usize)> {
         match self.pending.remove(&navigation_id) {
             Some(Pending {
                 frame,
@@ -803,7 +802,7 @@ impl NavigationController {
     pub(crate) fn item_at(
         &self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         index: usize,
     ) -> Option<&FrameNavigationEntry> {
         let path = path(tree, frame)?;
@@ -816,7 +815,7 @@ impl NavigationController {
     pub(crate) fn current_place(
         &self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
     ) -> Option<HistoryPlace> {
         let entry = self.entries.get(self.current?)?;
         let path = path(tree, frame)?;
@@ -835,7 +834,7 @@ impl NavigationController {
     pub(crate) fn item_for_new_child_frame(
         &self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         entry: u64,
     ) -> Option<(usize, &FrameNavigationEntry)> {
         let index = self.entries.iter().position(|it| it.id == entry)?;
@@ -860,8 +859,8 @@ impl NavigationController {
         &self,
         tree: &FrameTree,
         index: usize,
-        committed: impl Fn(FrameToken) -> Option<HistoryPlace>,
-    ) -> Vec<(FrameToken, HistoryLoad)> {
+        committed: impl Fn(FrameTreeNodeId) -> Option<HistoryPlace>,
+    ) -> Vec<(FrameTreeNodeId, HistoryLoad)> {
         let mut loads = Vec::new();
         let mut frames = vec![tree.root()];
         while let Some(frame) = frames.pop() {
@@ -913,7 +912,7 @@ impl NavigationController {
     pub(crate) fn set_manual_scroll_restoration(
         &mut self,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         manual: bool,
     ) {
         let Some(current) = self.current else {
@@ -1031,7 +1030,7 @@ impl NavigationController {
 /// `frame`'s place in `tree`: the unique names from the main frame's
 /// children down to it (none for the main frame). None for a frame not in
 /// it.
-fn path(tree: &FrameTree, frame: FrameToken) -> Option<Vec<&str>> {
+fn path(tree: &FrameTree, frame: FrameTreeNodeId) -> Option<Vec<&str>> {
     let mut path = Vec::new();
     let mut at = frame;
     while let Some(parent) = tree.parent(at) {
@@ -1046,12 +1045,22 @@ fn path(tree: &FrameTree, frame: FrameToken) -> Option<Vec<&str>> {
 
 #[cfg(test)]
 mod tests {
+    use protocol::{DevToolsFrameToken, LocalFrameToken};
+
     use super::*;
 
-    const MAIN: FrameToken = FrameToken([0; 16]);
+    const MAIN_LOCAL: LocalFrameToken = LocalFrameToken([0; 16]);
 
-    fn token(n: u8) -> FrameToken {
-        FrameToken([n; 16])
+    fn local(n: u8) -> LocalFrameToken {
+        LocalFrameToken([n; 16])
+    }
+
+    fn new_tree() -> FrameTree {
+        FrameTree::new(DevToolsFrameToken([0; 16]), MAIN_LOCAL)
+    }
+
+    fn node(tree: &FrameTree, n: u8) -> FrameTreeNodeId {
+        tree.node_of_local(local(n)).expect("frame in tree")
     }
 
     /// The main frame's document in the entry at `index`.
@@ -1071,13 +1080,14 @@ mod tests {
         kind: NavigationType,
         url: &str,
     ) {
-        controller.did_start(id, MAIN, kind);
-        controller.did_commit(tree, MAIN, id, url.into());
+        let root = tree.root();
+        controller.did_start(id, root, kind);
+        controller.did_commit(tree, root, id, url.into());
     }
 
     /// `a`, `b`, `c` committed in turn, as navigations 1 to 3.
     fn three() -> (NavigationController, FrameTree) {
-        let tree = FrameTree::new(MAIN);
+        let tree = new_tree();
         let mut controller = NavigationController::default();
         for (id, url) in [(1, "a"), (2, "b"), (3, "c")] {
             commit(&mut controller, &tree, id, NavigationType::NewEntry, url);
@@ -1087,12 +1097,13 @@ mod tests {
 
     #[test]
     fn new_entries_go_after_the_current_one() {
-        let tree = FrameTree::new(MAIN);
+        let tree = new_tree();
+        let root = tree.root();
         let mut controller = NavigationController::default();
         assert!(!controller.can_go_back() && !controller.can_go_forward());
-        controller.did_start(1, MAIN, NavigationType::NewEntry);
+        controller.did_start(1, root, NavigationType::NewEntry);
         assert_eq!(controller.current_index(), None);
-        controller.did_commit(&tree, MAIN, 1, "a".into());
+        controller.did_commit(&tree, root, 1, "a".into());
         controller.set_title("A".into());
         assert_eq!(controller.entries().next().map(|e| e.title()), Some("A"));
         let (mut controller, tree) = three();
@@ -1118,14 +1129,15 @@ mod tests {
     #[test]
     fn back_and_forward_move_through_the_entries() {
         let (mut controller, tree) = three();
+        let root = tree.root();
         assert_eq!(controller.index_for_offset(-1), Some(1));
-        controller.did_start(4, MAIN, NavigationType::HistoryIndex(1));
+        controller.did_start(4, root, NavigationType::HistoryIndex(1));
         // Pending: a second back counts from where the first goes.
         assert_eq!(controller.index_for_offset(-1), Some(0));
-        controller.did_start(5, MAIN, NavigationType::HistoryIndex(0));
+        controller.did_start(5, root, NavigationType::HistoryIndex(0));
         assert_eq!(controller.index_for_offset(-1), None);
         // The later one commits; the earlier one never will.
-        controller.did_commit(&tree, MAIN, 5, "a".into());
+        controller.did_commit(&tree, root, 5, "a".into());
         assert_eq!(controller.current_index(), Some(0));
         assert_eq!(urls(&controller), ["a", "b", "c"]);
         assert_eq!(controller.index_for_offset(2), Some(2));
@@ -1144,9 +1156,10 @@ mod tests {
     #[test]
     fn reload_keeps_the_entry_and_same_document_adds_one() {
         let (mut controller, tree) = three();
+        let root = tree.root();
         commit(&mut controller, &tree, 4, NavigationType::Reload, "c");
         assert_eq!(urls(&controller), ["a", "b", "c"]);
-        controller.did_commit_same_document(&tree, MAIN, "c#x".into(), false, None);
+        controller.did_commit_same_document(&tree, root, "c#x".into(), false, None);
         assert_eq!(urls(&controller), ["a", "b", "c", "c#x"]);
         assert_eq!(controller.current_index(), Some(3));
     }
@@ -1157,6 +1170,7 @@ mod tests {
     #[test]
     fn replace_takes_the_current_entry_s_place() {
         let (mut controller, tree) = three();
+        let root = tree.root();
         commit(
             &mut controller,
             &tree,
@@ -1169,7 +1183,7 @@ mod tests {
         assert_eq!(urls(&controller), ["a", "r", "c"]);
         assert_eq!(controller.current_index(), Some(1));
         assert_eq!(controller.entry(1).map(|e| e.title()), Some(""));
-        controller.did_commit_same_document(&tree, MAIN, "r#x".into(), true, None);
+        controller.did_commit_same_document(&tree, root, "r#x".into(), true, None);
         assert_eq!(urls(&controller), ["a", "r#x", "c"]);
         assert_eq!(controller.current_index(), Some(1));
         let mut empty = NavigationController::default();
@@ -1181,16 +1195,17 @@ mod tests {
     /// place; another kind of navigation keeps it.
     #[test]
     fn a_new_entry_takes_the_initial_entry_s_place() {
-        let tree = FrameTree::new(MAIN);
+        let tree = new_tree();
+        let root = tree.root();
         let mut controller = NavigationController::default();
-        controller.did_start(1, MAIN, NavigationType::Initial);
+        controller.did_start(1, root, NavigationType::Initial);
         assert_eq!(
             controller
-                .entry_params(&tree, MAIN, NavigationType::Initial)
+                .entry_params(&tree, root, NavigationType::Initial)
                 .index,
             0
         );
-        controller.did_commit(&tree, MAIN, 1, "about:blank".into());
+        controller.did_commit(&tree, root, 1, "about:blank".into());
         assert_eq!(urls(&controller), ["about:blank"]);
         assert!(controller.is_initial());
         commit(
@@ -1201,7 +1216,7 @@ mod tests {
             "about:blank",
         );
         assert!(controller.is_initial());
-        let params = controller.entry_params(&tree, MAIN, NavigationType::NewEntry);
+        let params = controller.entry_params(&tree, root, NavigationType::NewEntry);
         assert_eq!((params.index, params.length), (0, 1));
         commit(&mut controller, &tree, 3, NavigationType::NewEntry, "a");
         assert_eq!(urls(&controller), ["a"]);
@@ -1216,11 +1231,18 @@ mod tests {
     /// old one, so they are loaded again.
     #[test]
     fn entries_know_their_document_and_state() {
-        let tree = FrameTree::new(MAIN);
+        let tree = new_tree();
+        let root_node = tree.root();
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
-        controller.set_manual_scroll_restoration(&tree, MAIN, true);
-        controller.did_commit_same_document(&tree, MAIN, "a#x".into(), false, Some(vec![1].into()));
+        controller.set_manual_scroll_restoration(&tree, root_node, true);
+        controller.did_commit_same_document(
+            &tree,
+            root_node,
+            "a#x".into(),
+            false,
+            Some(vec![1].into()),
+        );
         let root = |controller: &NavigationController, index| {
             controller.entry(index).expect("an entry").root().clone()
         };
@@ -1231,7 +1253,13 @@ mod tests {
         assert_eq!(root(&controller, 1).state, Some(vec![1].into()));
         assert!(root(&controller, 1).manual_scroll_restoration);
         assert_eq!(document(&controller, 0), document(&controller, 1));
-        controller.did_commit_same_document(&tree, MAIN, "a#y".into(), true, Some(vec![2].into()));
+        controller.did_commit_same_document(
+            &tree,
+            root_node,
+            "a#y".into(),
+            true,
+            Some(vec![2].into()),
+        );
         assert_eq!(urls(&controller), ["a", "a#y"]);
         assert_eq!(root(&controller, 1).state, Some(vec![2].into()));
         commit(&mut controller, &tree, 2, NavigationType::Reload, "a#y");
@@ -1241,7 +1269,7 @@ mod tests {
         assert_eq!(document(&controller, 1), 2);
         assert_eq!(controller.offset_and_length(), (1, 2));
         let params = |kind| {
-            let p = controller.entry_params(&tree, MAIN, kind);
+            let p = controller.entry_params(&tree, root_node, kind);
             (p.state, p.manual_scroll_restoration, p.index, p.length)
         };
         assert_eq!(
@@ -1265,16 +1293,17 @@ mod tests {
     /// back its entry, to load instead.
     #[test]
     fn traversals_within_the_document() {
-        let tree = FrameTree::new(MAIN);
+        let tree = new_tree();
+        let root = tree.root();
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
-        controller.did_commit_same_document(&tree, MAIN, "a#x".into(), false, None);
-        controller.did_start(2, MAIN, NavigationType::HistoryIndex(0));
+        controller.did_commit_same_document(&tree, root, "a#x".into(), false, None);
+        controller.did_start(2, root, NavigationType::HistoryIndex(0));
         assert_eq!(controller.index_for_offset(1), Some(1));
-        controller.did_commit_history_same_document(&tree, MAIN, 2, "a".into());
+        controller.did_commit_history_same_document(&tree, root, 2, "a".into());
         assert_eq!(controller.current_index(), Some(0));
-        controller.did_start(3, MAIN, NavigationType::HistoryIndex(1));
-        assert_eq!(controller.did_fail_same_document(3), Some((MAIN, 1)));
+        controller.did_start(3, root, NavigationType::HistoryIndex(1));
+        assert_eq!(controller.did_fail_same_document(3), Some((root, 1)));
         assert_eq!(controller.current_index(), Some(0));
         assert_eq!(controller.did_fail_same_document(3), None);
         // Loaded instead: the new document is the one its items were of,
@@ -1295,6 +1324,7 @@ mod tests {
     #[test]
     fn a_history_navigation_to_a_dropped_entry_becomes_a_new_one() {
         let (mut controller, tree) = three();
+        let root = tree.root();
         // Forward is pending when a same-document navigation drops that
         // entry: it commits as a new one instead of an index that's gone.
         commit(
@@ -1304,34 +1334,34 @@ mod tests {
             NavigationType::HistoryIndex(1),
             "b",
         );
-        controller.did_start(5, MAIN, NavigationType::HistoryIndex(2));
-        controller.did_commit_same_document(&tree, MAIN, "b#x".into(), false, None);
-        controller.did_commit(&tree, MAIN, 5, "c".into());
+        controller.did_start(5, root, NavigationType::HistoryIndex(2));
+        controller.did_commit_same_document(&tree, root, "b#x".into(), false, None);
+        controller.did_commit(&tree, root, 5, "c".into());
         assert_eq!(urls(&controller), ["a", "b", "b#x", "c"]);
     }
 
     /// A tree of the main frame with child frames 1 and 2, and 3 in 1.
     fn frames() -> FrameTree {
-        let mut tree = FrameTree::new(MAIN);
+        let mut tree = new_tree();
         tree.add_child(
-            MAIN,
-            token(1),
+            MAIN_LOCAL,
+            local(1),
             "one",
             false,
             protocol::sandbox::SandboxFlags::NONE,
         )
         .expect("made");
         tree.add_child(
-            MAIN,
-            token(2),
+            MAIN_LOCAL,
+            local(2),
             "two",
             false,
             protocol::sandbox::SandboxFlags::NONE,
         )
         .expect("made");
         tree.add_child(
-            token(1),
-            token(3),
+            local(1),
+            local(3),
             "three",
             false,
             protocol::sandbox::SandboxFlags::NONE,
@@ -1344,7 +1374,7 @@ mod tests {
     fn commit_child(
         controller: &mut NavigationController,
         tree: &FrameTree,
-        frame: FrameToken,
+        frame: FrameTreeNodeId,
         id: u64,
         kind: NavigationType,
         url: &str,
@@ -1376,7 +1406,7 @@ mod tests {
             commit_child(
                 &mut controller,
                 &tree,
-                token(frame),
+                node(&tree, frame),
                 id,
                 NavigationType::Replace,
                 url,
@@ -1387,25 +1417,26 @@ mod tests {
         assert_eq!(child_url(&controller, 0, "three"), Some("three"));
         // A frame whose parent has no place: none.
         tree.add_child(
-            token(2),
-            token(4),
+            local(2),
+            local(4),
             "four",
             false,
             protocol::sandbox::SandboxFlags::NONE,
         )
         .expect("made");
-        tree.add_child(
-            token(4),
-            token(5),
-            "five",
-            false,
-            protocol::sandbox::SandboxFlags::NONE,
-        )
-        .expect("made");
+        let n5 = tree
+            .add_child(
+                local(4),
+                local(5),
+                "five",
+                false,
+                protocol::sandbox::SandboxFlags::NONE,
+            )
+            .expect("made");
         commit_child(
             &mut controller,
             &tree,
-            token(5),
+            n5,
             5,
             NavigationType::Replace,
             "five",
@@ -1414,7 +1445,7 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(5),
+            n5,
             50,
             NavigationType::NewEntry,
             "five",
@@ -1422,10 +1453,13 @@ mod tests {
         assert_eq!(controller.entry_count(), 1);
         // Frame 1's next document: a new entry; frame 3's place went with
         // its document, frame 2's is the one before's.
+        let n1 = node(&tree, 1);
+        let n2 = node(&tree, 2);
+        let n3 = node(&tree, 3);
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             6,
             NavigationType::NewEntry,
             "one2",
@@ -1445,7 +1479,7 @@ mod tests {
         assert_eq!(item(&controller, 0, "two"), item(&controller, 1, "two"));
         assert_eq!(item(&controller, 0, ""), item(&controller, 1, ""));
         // Frame 2's state changes in both.
-        controller.set_manual_scroll_restoration(&tree, token(2), true);
+        controller.set_manual_scroll_restoration(&tree, n2, true);
         let manual = |controller: &NavigationController, index: usize, name| {
             controller
                 .entry(index)
@@ -1456,21 +1490,14 @@ mod tests {
         assert!(!manual(&controller, 1, ""));
         // A replacement, and a reload: the place, the entry kept. A reload
         // keeps the item and its state.
-        commit_child(
-            &mut controller,
-            &tree,
-            token(2),
-            7,
-            NavigationType::Reload,
-            "two",
-        );
+        commit_child(&mut controller, &tree, n2, 7, NavigationType::Reload, "two");
         assert_eq!(item(&controller, 1, "two"), item(&controller, 0, "two"));
         assert!(manual(&controller, 1, "two"));
         // Frame 1's reload: frame 3's place goes with its document.
         commit_child(
             &mut controller,
             &tree,
-            token(3),
+            n3,
             70,
             NavigationType::Replace,
             "three2",
@@ -1479,7 +1506,7 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             71,
             NavigationType::Reload,
             "one2",
@@ -1489,7 +1516,7 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(2),
+            n2,
             8,
             NavigationType::Replace,
             "two2",
@@ -1497,14 +1524,14 @@ mod tests {
         assert_eq!(controller.entry_count(), 2);
         assert_eq!(child_url(&controller, 1, "two"), Some("two2"));
         assert_eq!(child_url(&controller, 0, "two"), Some("two"));
-        let params = controller.entry_params(&tree, token(2), NavigationType::NewEntry);
+        let params = controller.entry_params(&tree, n2, NavigationType::NewEntry);
         assert_eq!((params.index, params.length), (2, 3));
         // A frame gone: a new entry has no place for it.
-        tree.remove(token(2)).expect("there");
+        tree.remove(n2).expect("there");
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             9,
             NavigationType::NewEntry,
             "one3",
@@ -1525,11 +1552,12 @@ mod tests {
     #[test]
     fn a_child_frame_s_navigations_within_its_document() {
         let tree = frames();
+        let (n1, n2, n3) = (node(&tree, 1), node(&tree, 2), node(&tree, 3));
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
         controller.did_commit_same_document(
             &tree,
-            token(2),
+            n2,
             "about:blank#x".into(),
             true,
             Some(vec![2].into()),
@@ -1546,7 +1574,7 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             2,
             NavigationType::Replace,
             "one",
@@ -1554,19 +1582,13 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(3),
+            n3,
             3,
             NavigationType::Replace,
             "three",
         );
-        controller.set_manual_scroll_restoration(&tree, token(1), true);
-        controller.did_commit_same_document(
-            &tree,
-            token(1),
-            "one#y".into(),
-            false,
-            Some(vec![1].into()),
-        );
+        controller.set_manual_scroll_restoration(&tree, n1, true);
+        controller.did_commit_same_document(&tree, n1, "one#y".into(), false, Some(vec![1].into()));
         assert_eq!(controller.entry_count(), 2);
         assert_eq!(controller.current_index(), Some(1));
         let one = frame(&controller, 1, "one").expect("there");
@@ -1586,7 +1608,7 @@ mod tests {
             frame(&controller, 0, "two").map(|i| i.item)
         );
         // Frame 2's `replaceState`: both entries' item.
-        controller.did_commit_same_document(&tree, token(2), "about:blank#z".into(), true, None);
+        controller.did_commit_same_document(&tree, n2, "about:blank#z".into(), true, None);
         assert_eq!(child_url(&controller, 0, "two"), Some("about:blank#z"));
         assert_eq!(controller.entry_count(), 2);
         // Back, then a child frame's new entry: the one forward goes, and
@@ -1598,7 +1620,7 @@ mod tests {
             NavigationType::HistoryIndex(0),
             "a",
         );
-        controller.did_commit_same_document(&tree, token(3), "three#w".into(), false, None);
+        controller.did_commit_same_document(&tree, n3, "three#w".into(), false, None);
         assert_eq!(controller.entry_count(), 2);
         assert_eq!(child_url(&controller, 1, "one"), Some("one"));
         assert_eq!(controller.items.len(), 5);
@@ -1611,13 +1633,15 @@ mod tests {
     #[test]
     fn back_and_forward_move_the_frames_at_another_item() {
         let tree = frames();
+        let root = tree.root();
+        let (n1, n2, n3) = (node(&tree, 1), node(&tree, 2), node(&tree, 3));
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
-        for (id, frame, url) in [(2, 1, "one"), (3, 2, "two"), (4, 3, "three")] {
+        for (id, frame, url) in [(2, n1, "one"), (3, n2, "two"), (4, n3, "three")] {
             commit_child(
                 &mut controller,
                 &tree,
-                token(frame),
+                frame,
                 id,
                 NavigationType::Replace,
                 url,
@@ -1626,38 +1650,35 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             5,
             NavigationType::NewEntry,
             "one2",
         );
-        controller.did_commit_same_document(&tree, token(2), "two#x".into(), false, None);
+        controller.did_commit_same_document(&tree, n2, "two#x".into(), false, None);
         let current =
             |controller: &NavigationController, frame| controller.current_place(&tree, frame);
         let none = |_| None;
         // Entry 1 from 2: frame 2 within its document.
         assert_eq!(
             controller.frames_to_navigate(&tree, 1, none),
-            [(token(2), HistoryLoad::SameDocument)]
+            [(n2, HistoryLoad::SameDocument)]
         );
         // Entry 0 from 2: frame 1 loads again (frame 3 with it), frame 2
         // within its document.
         assert_eq!(
             controller.frames_to_navigate(&tree, 0, none),
             [
-                (token(1), HistoryLoad::DifferentDocument),
-                (token(2), HistoryLoad::SameDocument)
+                (n1, HistoryLoad::DifferentDocument),
+                (n2, HistoryLoad::SameDocument)
             ]
         );
         // Frame 2 at entry 0's item already (a traversal half done): frame
         // 1 alone.
         let entry_0 = controller.entry(0).map(|e| e.entry.id).expect("there");
-        let two = controller
-            .item_at(&tree, token(2), 0)
-            .expect("there")
-            .clone();
+        let two = controller.item_at(&tree, n2, 0).expect("there").clone();
         let committed = |frame| {
-            (frame == token(2)).then_some(HistoryPlace {
+            (frame == n2).then_some(HistoryPlace {
                 entry: entry_0,
                 item: two.item,
                 document: two.document,
@@ -1665,40 +1686,37 @@ mod tests {
         };
         assert_eq!(
             controller.frames_to_navigate(&tree, 0, committed),
-            [(token(1), HistoryLoad::DifferentDocument)]
+            [(n1, HistoryLoad::DifferentDocument)]
         );
         // Frame 1's load of its item there: entry 0 the current one, its
         // item kept, the place of frame 3 under it too.
-        controller.did_start(6, token(1), NavigationType::HistoryIndex(0));
-        controller.did_commit(&tree, token(1), 6, "one".into());
+        controller.did_start(6, n1, NavigationType::HistoryIndex(0));
+        controller.did_commit(&tree, n1, 6, "one".into());
         assert_eq!(controller.current_index(), Some(0));
         assert_eq!(controller.entry_count(), 3);
         assert_eq!(child_url(&controller, 0, "three"), Some("three"));
-        assert_eq!(current(&controller, token(1)).map(|p| p.document), Some(6));
+        assert_eq!(current(&controller, n1).map(|p| p.document), Some(6));
         // The main frame at another item: it alone.
         commit(&mut controller, &tree, 7, NavigationType::NewEntry, "b");
         assert_eq!(
             controller.frames_to_navigate(&tree, 0, none),
-            [(MAIN, HistoryLoad::DifferentDocument)]
+            [(root, HistoryLoad::DifferentDocument)]
         );
         // The current entry: nothing to move.
         assert_eq!(controller.frames_to_navigate(&tree, 1, none), []);
         // A new child frame's item: in its parent's entry, if that is
         // there and has one.
-        let entry_0_place = controller.item_for_new_child_frame(&tree, token(3), entry_0);
+        let entry_0_place = controller.item_for_new_child_frame(&tree, n3, entry_0);
         assert_eq!(
             entry_0_place.map(|(index, item)| (index, item.url.as_str())),
             Some((0, "three"))
         );
         let entry_1 = controller.entry(1).map(|e| e.entry.id).expect("there");
         assert_eq!(
-            controller.item_for_new_child_frame(&tree, token(3), entry_1),
+            controller.item_for_new_child_frame(&tree, n3, entry_1),
             None
         );
-        assert_eq!(
-            controller.item_for_new_child_frame(&tree, token(3), 999),
-            None
-        );
+        assert_eq!(controller.item_for_new_child_frame(&tree, n3, 999), None);
     }
 
     /// A frame traversing within its document has its frames looked at
@@ -1706,23 +1724,25 @@ mod tests {
     #[test]
     fn back_and_forward_move_the_frames_in_one_traversing() {
         let tree = frames();
+        let root = tree.root();
+        let n1 = node(&tree, 1);
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             2,
             NavigationType::Replace,
             "one",
         );
-        controller.did_commit_same_document(&tree, MAIN, "a#x".into(), false, None);
-        controller.did_commit_same_document(&tree, token(1), "one#y".into(), false, None);
+        controller.did_commit_same_document(&tree, root, "a#x".into(), false, None);
+        controller.did_commit_same_document(&tree, n1, "one#y".into(), false, None);
         assert_eq!(
             controller.frames_to_navigate(&tree, 0, |_| None),
             [
-                (MAIN, HistoryLoad::SameDocument),
-                (token(1), HistoryLoad::SameDocument)
+                (root, HistoryLoad::SameDocument),
+                (n1, HistoryLoad::SameDocument)
             ]
         );
     }
@@ -1732,12 +1752,13 @@ mod tests {
     #[test]
     fn back_and_forward_to_an_entry_of_frames_gone_move_nothing() {
         let mut tree = frames();
+        let n2 = node(&tree, 2);
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
         commit_child(
             &mut controller,
             &tree,
-            token(2),
+            n2,
             2,
             NavigationType::Replace,
             "two",
@@ -1745,12 +1766,12 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(2),
+            n2,
             3,
             NavigationType::NewEntry,
             "two2",
         );
-        tree.remove(token(2)).expect("there");
+        tree.remove(n2).expect("there");
         assert_eq!(controller.frames_to_navigate(&tree, 0, |_| None), []);
         controller.go_to_entry_in_place(0);
         assert_eq!(controller.current_index(), Some(0));
@@ -1763,18 +1784,19 @@ mod tests {
     #[test]
     fn back_and_forward_load_a_document_of_no_number_again() {
         let tree = frames();
+        let (n1, n2) = (node(&tree, 1), node(&tree, 2));
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
-        controller.did_commit_same_document(&tree, token(2), "about:blank#x".into(), true, None);
-        controller.did_commit_same_document(&tree, token(2), "about:blank#y".into(), false, None);
-        controller.did_commit_same_document(&tree, token(1), "about:blank#z".into(), true, None);
+        controller.did_commit_same_document(&tree, n2, "about:blank#x".into(), true, None);
+        controller.did_commit_same_document(&tree, n2, "about:blank#y".into(), false, None);
+        controller.did_commit_same_document(&tree, n1, "about:blank#z".into(), true, None);
         assert_eq!(
             controller.frames_to_navigate(&tree, 0, |_| None),
-            [(token(2), HistoryLoad::DifferentDocument)]
+            [(n2, HistoryLoad::DifferentDocument)]
         );
         // Its load: the other frames' items of no number stay so.
-        controller.did_start(4, token(2), NavigationType::HistoryIndex(0));
-        controller.did_commit(&tree, token(2), 4, "about:blank#x".into());
+        controller.did_start(4, n2, NavigationType::HistoryIndex(0));
+        controller.did_commit(&tree, n2, 4, "about:blank#x".into());
         let document = |index: usize, name| {
             controller
                 .entry(index)
@@ -1791,12 +1813,14 @@ mod tests {
     #[test]
     fn items_go_with_their_last_place() {
         let tree = frames();
+        let root = tree.root();
+        let n1 = node(&tree, 1);
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             2,
             NavigationType::Replace,
             "one",
@@ -1804,7 +1828,7 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             3,
             NavigationType::Replace,
             "one2",
@@ -1813,7 +1837,7 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             4,
             NavigationType::NewEntry,
             "one3",
@@ -1837,12 +1861,12 @@ mod tests {
         commit_child(
             &mut controller,
             &tree,
-            token(1),
+            n1,
             7,
             NavigationType::Replace,
             "one4",
         );
-        controller.did_commit_same_document(&tree, MAIN, "b#x".into(), false, None);
+        controller.did_commit_same_document(&tree, root, "b#x".into(), false, None);
         assert_eq!(urls(&controller), ["a", "b", "b#x"]);
         assert_eq!(child_url(&controller, 2, "one"), Some("one4"));
     }
@@ -1853,12 +1877,14 @@ mod tests {
     #[test]
     fn a_commit_s_place_is_as_it_commits() {
         let tree = frames();
+        let root = tree.root();
+        let (n1, n2) = (node(&tree, 1), node(&tree, 2));
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
-        controller.did_start(2, token(1), NavigationType::NewEntry);
-        controller.did_start(3, token(2), NavigationType::Replace);
+        controller.did_start(2, n1, NavigationType::NewEntry);
+        controller.did_start(3, n2, NavigationType::Replace);
         assert_eq!(controller.commit_place(2), Some((1, 2)));
-        controller.did_commit_same_document(&tree, MAIN, "a#x".into(), false, None);
+        controller.did_commit_same_document(&tree, root, "a#x".into(), false, None);
         assert_eq!(controller.commit_place(2), Some((2, 3)));
         assert_eq!(controller.commit_place(3), Some((1, 2)));
         assert_eq!(controller.commit_place(4), None);
@@ -1869,17 +1895,19 @@ mod tests {
     #[test]
     fn a_commit_ends_its_frame_s_older_navigations() {
         let tree = frames();
+        let root = tree.root();
+        let (n1, n2) = (node(&tree, 1), node(&tree, 2));
         let mut controller = NavigationController::default();
         commit(&mut controller, &tree, 1, NavigationType::NewEntry, "a");
-        controller.did_start(2, token(1), NavigationType::Replace);
-        controller.did_start(3, token(2), NavigationType::Replace);
-        controller.did_start(4, token(1), NavigationType::Replace);
-        controller.did_commit(&tree, token(1), 4, "one".into());
+        controller.did_start(2, n1, NavigationType::Replace);
+        controller.did_start(3, n2, NavigationType::Replace);
+        controller.did_start(4, n1, NavigationType::Replace);
+        controller.did_commit(&tree, n1, 4, "one".into());
         assert_eq!(controller.pending.keys().copied().collect::<Vec<_>>(), [3]);
-        controller.did_start(5, token(2), NavigationType::Replace);
-        controller.did_start(6, MAIN, NavigationType::NewEntry);
-        controller.did_start(7, token(2), NavigationType::Replace);
-        controller.did_commit(&tree, MAIN, 6, "b".into());
+        controller.did_start(5, n2, NavigationType::Replace);
+        controller.did_start(6, root, NavigationType::NewEntry);
+        controller.did_start(7, n2, NavigationType::Replace);
+        controller.did_commit(&tree, root, 6, "b".into());
         assert_eq!(controller.pending.keys().copied().collect::<Vec<_>>(), [7]);
     }
 }

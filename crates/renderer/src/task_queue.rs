@@ -16,8 +16,9 @@ use base::AtomicSequenceNumber;
 use base::sequence_manager::{SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued};
+use protocol::LocalFrameToken;
 use protocol::control_channel::{ChannelLink, send_over, to_renderer};
-use protocol::renderer::RendererMsg;
+use protocol::renderer::{RendererMsg, Routed};
 
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
@@ -56,7 +57,7 @@ pub(crate) enum MainThreadTask {
     /// pipe, or its pipe is over (the pipe's watcher, Blink's
     /// `NavigationBodyLoader::OnReadable`).
     NavigationBody {
-        frame: protocol::FrameToken,
+        frame: LocalFrameToken,
         navigation_id: u64,
     },
 }
@@ -69,7 +70,7 @@ pub(crate) enum MainThreadTask {
 pub(crate) enum InternalTask {
     /// A child frame's document the renderer commits itself (a
     /// `javascript:` URL's, which the engine booked on the frame).
-    ChildCommit(protocol::FrameToken),
+    ChildCommit(LocalFrameToken),
     /// The parser's scripts that wait for a sheet that blocks scripts, tried
     /// again (Blink's `DidLoadAllScriptBlockingResources` posts it).
     RetryBlockedScripts,
@@ -299,7 +300,7 @@ impl MainThreadScheduler {
     /// channel's messages do); dropped once the main thread has gone.
     pub(crate) fn body_waker(
         self: &Arc<Self>,
-        frame: protocol::FrameToken,
+        frame: LocalFrameToken,
         navigation_id: u64,
     ) -> impl Fn() + Send + Sync + 'static {
         let scheduler = Arc::downgrade(self);
@@ -670,11 +671,16 @@ impl RendererSender {
 
     /// Fails once the main thread has gone, or the way to it; the message
     /// is dropped.
-    pub fn send(&self, msg: RendererMsg) -> Result<(), RendererGone> {
+    pub fn send(
+        &self,
+        local_root: Option<LocalFrameToken>,
+        msg: RendererMsg,
+    ) -> Result<(), RendererGone> {
         let scheduler = match &self.0 {
             Way::Local(scheduler) => scheduler,
             Way::Channel(link) => {
-                return send_over(link, to_renderer::MAIN, &msg).map_err(|_| RendererGone);
+                return send_over(link, to_renderer::MAIN, &Routed { local_root, msg })
+                    .map_err(|_| RendererGone);
             }
         };
         // A dedicated worker's: to its thread.
@@ -718,7 +724,12 @@ impl RendererSender {
             msg => {
                 // Script paused is to go on, for the main thread to get
                 // to the message.
-                let shutdown = matches!(msg, RendererMsg::Shutdown | RendererMsg::Unload);
+                let shutdown = matches!(
+                    msg,
+                    RendererMsg::Shutdown
+                        | RendererMsg::Unload
+                        | RendererMsg::DestroyLocalRoot { .. }
+                );
                 scheduler.post(TaskQueue::Browser, MainThreadTask::Browser(msg), false)?;
                 if shutdown {
                     scheduler.shutting_down();
@@ -826,9 +837,9 @@ mod tests {
     fn tasks_come_in_order_but_for_those_a_pause_leaves() {
         let (sender, _compositor, receiver) = channel();
         let scheduler = &receiver.scheduler;
-        sender.send(RendererMsg::WasHidden).unwrap();
+        sender.send(None, RendererMsg::WasHidden).unwrap();
         scheduler.post_canvas_encoded(1, None);
-        sender.send(message("a", "1", false)).unwrap();
+        sender.send(None, message("a", "1", false)).unwrap();
         scheduler.post_compositor(frame());
         scheduler.post_compositor(ToMainThread::Input {
             event: protocol::input::InputEvent::MouseMove {
@@ -843,16 +854,16 @@ mod tests {
             dispatch: compositor::InputDispatch::NonBlocking,
         });
         sender
-            .send(RendererMsg::RequestVisualState { request_id: 7 })
+            .send(None, RendererMsg::RequestVisualState { request_id: 7 })
             .unwrap();
-        sender.send(RendererMsg::SetFocus(true)).unwrap();
-        sender.send(message("a", "2", false)).unwrap();
+        sender.send(None, RendererMsg::SetFocus(true)).unwrap();
+        sender.send(None, message("a", "2", false)).unwrap();
 
         let paused: Vec<String> = std::iter::from_fn(|| scheduler.try_next(TaskQueues::PAUSED))
             .map(|task| kind(&task))
             .collect();
         assert_eq!(paused, ["devtools 1", "frame", "visual 7", "devtools 2"]);
-        sender.send(message("a", "3", false)).unwrap();
+        sender.send(None, message("a", "3", false)).unwrap();
         let all: Vec<String> = std::iter::from_fn(|| scheduler.try_next(TaskQueues::ALL))
             .map(|task| kind(&task))
             .collect();
@@ -874,7 +885,7 @@ mod tests {
                 .next(TaskQueues::ALL, Some(Duration::from_millis(10)))
                 .is_none()
         );
-        sender.send(RendererMsg::WasHidden).unwrap();
+        sender.send(None, RendererMsg::WasHidden).unwrap();
         let waiter = std::thread::spawn({
             let scheduler = scheduler.clone();
             move || scheduler.wait_for(TaskQueues::PAUSED)
@@ -916,9 +927,9 @@ mod tests {
     fn a_call_that_waits_takes_its_answer_alone() {
         let (sender, _compositor, receiver) = channel();
         let scheduler = receiver.scheduler.clone();
-        sender.send(RendererMsg::WasHidden).unwrap();
+        sender.send(None, RendererMsg::WasHidden).unwrap();
         // The next call's answer, there before this one's comes.
-        sender.send(opened(2, 2)).unwrap();
+        sender.send(None, opened(2, 2)).unwrap();
         let reply = within({
             let scheduler = scheduler.clone();
             let sender = sender.clone();
@@ -927,8 +938,8 @@ mod tests {
                     assert_eq!(id, 1);
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(50));
-                        sender.send(RendererMsg::WasShown).unwrap();
-                        sender.send(opened(id, 1)).unwrap();
+                        sender.send(None, RendererMsg::WasShown).unwrap();
+                        sender.send(None, opened(id, 1)).unwrap();
                     });
                 })
             }
@@ -964,7 +975,7 @@ mod tests {
             let scheduler = scheduler.clone();
             move || {
                 scheduler.sync_call(|_| {
-                    std::thread::spawn(move || sender.send(RendererMsg::Shutdown).unwrap());
+                    std::thread::spawn(move || sender.send(None, RendererMsg::Shutdown).unwrap());
                 })
             }
         });
@@ -977,7 +988,7 @@ mod tests {
         let (sender, _compositor, receiver) = channel();
         let scheduler = receiver.scheduler.clone();
         assert!(within(move || scheduler.sync_call(|_| scheduler.close())).is_none());
-        assert!(sender.send(opened(1, 1)).is_err());
+        assert!(sender.send(None, opened(1, 1)).is_err());
     }
 
     /// A message to interrupt script calls the engine's interrupter, and is
@@ -991,7 +1002,7 @@ mod tests {
         receiver.scheduler.set_interrupter(Box::new(move || {
             let _ = interrupted.send(());
         }));
-        sender.send(RendererMsg::WasHidden).unwrap();
+        sender.send(None, RendererMsg::WasHidden).unwrap();
         for msg in [
             message("a", "1", false),
             message("a", "2", true),
@@ -1002,7 +1013,7 @@ mod tests {
             },
             message("c", "4", true),
         ] {
-            sender.send(msg).unwrap();
+            sender.send(None, msg).unwrap();
         }
         assert_eq!(interrupts.try_iter().count(), 3);
         let scheduler = &receiver.scheduler;
@@ -1041,7 +1052,7 @@ mod tests {
         // wake fails the test rather than hanging it.
         let (woke, woken) = std::sync::mpsc::channel();
         std::thread::spawn(move || woke.send(scheduler.wait_for(TaskQueues::PAUSED)));
-        sender.send(RendererMsg::Shutdown).unwrap();
+        sender.send(None, RendererMsg::Shutdown).unwrap();
         assert_eq!(
             woken.recv_timeout(Duration::from_secs(10)),
             Ok(TaskQueue::DevTools),
@@ -1052,7 +1063,7 @@ mod tests {
             Some(MainThreadTask::Browser(RendererMsg::Shutdown))
         ));
         receiver.scheduler.close();
-        assert_eq!(sender.send(RendererMsg::WasHidden), Err(RendererGone));
+        assert_eq!(sender.send(None, RendererMsg::WasHidden), Err(RendererGone));
     }
     /// A renderer's own task asked for again and again is posted once for
     /// the earliest time: not again for the same time, a later one or one

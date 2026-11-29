@@ -469,7 +469,7 @@ mod tests {
         urls.register("blob:null/2", FrameId(2), 4, "a/b", bytes.clone());
         let registered: Vec<(u64, String, String, Vec<u8>)> = from_renderer
             .try_iter()
-            .map(|msg| match msg {
+            .map(|routed| match routed.msg {
                 RendererHostMsg::RegisterBlobUrl {
                     worker: None,
                     loader,
@@ -495,9 +495,12 @@ mod tests {
         assert!(urls.is_revoked(&first));
         assert!(from_renderer.try_recv().is_err(), "not before the flush");
         urls.flush_revoked();
-        let revoked = |rx: &crossbeam_channel::Receiver<RendererHostMsg>| -> Vec<String> {
+        let revoked = |rx: &crossbeam_channel::Receiver<
+            protocol::renderer::Routed<RendererHostMsg>,
+        >|
+         -> Vec<String> {
             rx.try_iter()
-                .map(|msg| match msg {
+                .map(|routed| match routed.msg {
                     RendererHostMsg::RevokeBlobUrl { url } => url,
                     other => panic!("{other:?}"),
                 })

@@ -7,11 +7,10 @@
 
 use std::time::Duration;
 
-use browser::WebContents;
 use net::test_server::{Route, TestServer};
 use protocol::renderer::RendererHostMsg;
 
-use crate::navigation::server;
+use crate::navigation::{TestTab, server};
 use crate::visible_url::{committed, load, page_navigates, tab, until_sent, window_ended};
 
 /// A page at `/`, one at `/b` and one at `/c` whose responses take a
@@ -23,7 +22,7 @@ fn pages() -> TestServer {
 }
 
 /// A way the tab's renderer goes, named.
-type Going = (&'static str, fn(&mut WebContents));
+type Going = (&'static str, fn(&mut TestTab));
 
 /// Each of the ways a renderer goes.
 const GOINGS: [Going; 3] = [
@@ -109,7 +108,7 @@ fn a_pages_traversal_goes_with_its_renderer_and_the_browsers_goes_on() {
     load(&mut web_contents, &host_rx, &c);
     load(&mut web_contents, &host_rx, &a);
     web_contents.on_renderer_message(&RendererHostMsg::GoToEntryAtOffset {
-        frame: web_contents.devtools_frame_token(),
+        frame: web_contents.frame_tree().root_local_token(),
         offset: -1,
         has_user_activation: false,
     });

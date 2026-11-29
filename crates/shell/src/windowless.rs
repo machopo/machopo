@@ -238,7 +238,7 @@ pub enum Ended<T> {
 pub fn drive<T>(
     browser: &mut BrowserWindow,
     session: &mut AutomationSession,
-    host_rx: &Receiver<(TabId, ContentsEvent)>,
+    host_rx: &Receiver<(Option<TabId>, ContentsEvent)>,
     context_lost: &ContextLost,
     commands: &Receiver<Read>,
     clients: &Receiver<ClientEvent>,
@@ -252,13 +252,19 @@ pub fn drive<T>(
                     return Ended::RendererGone;
                 };
                 // A navigation's, to DevTools before the tab goes on with it.
-                if !matches!(event, ContentsEvent::Renderer { .. }) {
+                if let Some(tab) = tab
+                    && !matches!(event, ContentsEvent::Renderer { .. })
+                {
                     session.on_contents_event(tab, &event, browser);
                 }
-                let Some(msg) = browser.view_mut().on_contents_event(tab, event) else {
-                    continue;
-                };
-                session.on_renderer_message(tab, &msg, browser);
+                let delivered = browser.view_mut().on_contents_event(tab, event);
+                if delivered.is_empty() {
+                    session.sync(browser);
+                } else {
+                    for (tab, msg) in delivered {
+                        session.on_renderer_message(tab, &msg, browser);
+                    }
+                }
                 if browser.view().close_requested() {
                     return Ended::Closed;
                 }
@@ -289,6 +295,7 @@ pub fn drive<T>(
                 if let Some((input, reply)) = session.client_event(event, browser) {
                     give(browser, input, scale);
                     reply.done();
+                    session.sync(browser);
                 }
                 if session.close_requested() || browser.view().close_requested() {
                     return Ended::Closed;
@@ -324,6 +331,7 @@ fn run_command<T>(
             if let Some((input, reply)) = session.command(command, browser) {
                 give(browser, input, scale);
                 reply.done();
+                session.sync(browser);
             }
             (session.close_requested() || browser.view().close_requested()).then_some(Ended::Closed)
         }

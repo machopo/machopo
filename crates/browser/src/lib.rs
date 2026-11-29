@@ -45,6 +45,7 @@ mod profile;
 mod render_process_host;
 pub mod shutdown;
 mod site_info;
+mod site_instance;
 mod storage_partition;
 mod unique_name;
 mod user_agent;
@@ -52,7 +53,7 @@ mod web_contents;
 
 pub use bad_message::BadMessageReason;
 pub use dom_storage::{CommitOptions, DomStorageContext, ToRenderer};
-pub use frame_tree::FrameTree;
+pub use frame_tree::{FrameTree, FrameTreeNodeId};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use navigation_controller::{FrameNavigationEntry, NavigationController, NavigationEntry};
 pub use net::{HostMapping, HostMappingRules, NetworkContext, NetworkContextParams};
@@ -67,6 +68,7 @@ pub use renderer::{
     ChildExit, ChildInit, NEW_CONTENT_RENDERING_DELAY, ParserBudget, RendererFlags,
     ScriptEngineFactory, run_child_process,
 };
+pub use site_instance::{RenderProcessHosts, Route, SiteInstance};
 pub use storage_partition::StoragePartition;
 pub use user_agent::user_agent;
 pub use web_contents::{

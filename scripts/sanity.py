@@ -292,6 +292,10 @@ PROTOCOL_ALLOWED = {
         "pub fn with_first_frame(mut self, first: impl Fn() + Send + Sync + 'static) -> Self {":
             "browser and Viz",
     },
+    "crates/protocol/src/prescan.rs": {
+        "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
+            "HTML's prescan walk over a document's start, which both sides run: a function, not a message",
+    },
 }
 
 # In `protocol`, bytes that aren't a `BigBuffer`: every run of bytes in a
@@ -303,6 +307,12 @@ PROTOCOL_BIG_BUFFER = "crates/protocol/src/big_buffer.rs"
 PROTOCOL_BYTES_ALLOWED = {
     "crates/protocol/src/viz.rs": {
         "pub pixels: Vec<u8>,": "`CopyOutputResult`'s: Viz to the browser, in one process",
+    },
+    "crates/protocol/src/prescan.rs": {
+        "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
+            "a `<meta>`'s attributes as the prescan reads them: a function's, not a message's",
+        "fn attribute(bytes: &[u8], i: &mut usize) -> Option<(Vec<u8>, Vec<u8>)> {":
+            "the prescan's \"get an attribute\": a function's, not a message's",
     },
 }
 

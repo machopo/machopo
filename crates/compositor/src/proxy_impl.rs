@@ -492,7 +492,7 @@ mod tests {
         viz: Viz,
         to_main: Arc<Mutex<Vec<ToMainThread>>>,
         /// What the impl side told the browser: its own acks.
-        to_browser: crossbeam_channel::Receiver<RendererHostMsg>,
+        to_browser: crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
         host: LayerTreeHost<()>,
     }
 
@@ -1617,7 +1617,7 @@ mod tests {
     fn acks(s: &Setup) -> Vec<Option<u64>> {
         s.to_browser
             .try_iter()
-            .map(|msg| match msg {
+            .map(|routed| match routed.msg {
                 RendererHostMsg::InputEventAck { frame_token } => frame_token,
                 other => panic!("not an ack: {other:?}"),
             })

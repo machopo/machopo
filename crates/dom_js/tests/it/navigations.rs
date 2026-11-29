@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dom::FrameNavigation;
-use dom_api::{ChildNavigation, FrameId, FrameToken, ScriptEngine};
+use dom_api::{ChildNavigation, DevToolsFrameToken, FrameId, LocalFrameToken, ScriptEngine};
 
 /// A navigation script asked for: the frame navigated, the one whose
 /// script asked (an iframe's: its parent), and what.
@@ -25,7 +25,7 @@ pub(crate) enum Navigation {
     Child(ChildNavigation),
 }
 
-type Told = (Option<FrameToken>, Option<FrameToken>, Navigation);
+type Told = (Option<LocalFrameToken>, Option<LocalFrameToken>, Navigation);
 
 /// The client, sending nothing (or, `numbering`, numbering each
 /// navigation to another document or reload as a host sending it would:
@@ -65,7 +65,7 @@ impl Navigations {
     /// Those told since, taken.
     pub(crate) fn take(&self, engine: &mut dom_js::V8Engine) -> Vec<Navigated> {
         let top = engine.top_frame();
-        let mut frame = |token: Option<FrameToken>| {
+        let mut frame = |token: Option<LocalFrameToken>| {
             token
                 .and_then(|token| engine.frame_of_token(token))
                 .unwrap_or(top)
@@ -84,9 +84,9 @@ impl Navigations {
 impl dom_api::FrameClient for Navigations {
     fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
 
-    fn child_document_created(&mut self, _: FrameToken, _: dom::NodeId) {}
+    fn child_document_created(&mut self, _: DevToolsFrameToken, _: dom::NodeId) {}
 
-    fn frame_detached(&mut self, _: FrameToken) {}
+    fn frame_detached(&mut self, _: LocalFrameToken) {}
 
     fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
         self.told.borrow_mut().push((

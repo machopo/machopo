@@ -11,5 +11,6 @@
 
 mod automation;
 mod boundary;
+mod calls;
 mod frame_token;
 mod network;

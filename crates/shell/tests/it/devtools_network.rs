@@ -478,76 +478,102 @@ fn a_fetch_is_stamped_as_it_is_sent() {
     );
 }
 
-/// A document replaced by the next takes its `fetch()`es still on their
-/// way with it, the one its `pagehide` sends too: each ends in a cancelled
-/// `loadingFailed` (Chrome cancels a gone context's loads), not in its
-/// response; the same when the next is a wasm document, the page's engine
-/// replaced with the document.
+/// A document replaced in the same renderer takes its `fetch()`es still on
+/// their way with it, the one its `pagehide` sends too: each ends in a
+/// cancelled `loadingFailed` (Chrome cancels a gone context's loads), not in
+/// its response. Navigating to a wasm document swaps to a new renderer
+/// process, so the old renderer's in-flight fetches go with it and never
+/// finish in the new document.
 #[test]
 fn a_replaced_documents_fetches_are_cancelled() {
     use std::time::Duration;
     let slow = || Route::ok("text/plain", "late").with_delay(Duration::from_secs(2));
-    for next in ["/js", "/wasm"] {
-        let server = server(&[
-            (
-                "/",
-                Route::ok(
-                    "text/html",
-                    "<!DOCTYPE html><script>onpagehide = () => fetch('/hidden');</script>page",
-                ),
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>onpagehide = () => fetch('/hidden');</script>page",
             ),
-            ("/slow", slow()),
-            ("/hidden", slow()),
-            ("/js", Route::ok("text/html", "<!DOCTYPE html>next")),
-            (
-                "/wasm",
-                Route::ok(
-                    "text/html",
-                    r#"<!DOCTYPE html><meta name="script" content="wasm">next"#,
-                ),
+        ),
+        ("/slow", slow()),
+        ("/hidden", slow()),
+        ("/js", Route::ok("text/html", "<!DOCTYPE html>next")),
+        (
+            "/wasm",
+            Route::ok(
+                "text/html",
+                r#"<!DOCTYPE html><meta name="script" content="wasm">next"#,
             ),
-        ]);
-        let machopo = Machopo::start();
-        let (mut page, _) = page(&machopo);
-        load(&mut page, &server.url("/"));
-        page.call(None, "Network.enable", json!({}));
-        evaluate(&mut page, "fetch('/slow'); 0", None);
-        load(&mut page, &server.url(next));
-        // Each fetch's request, and how it ended.
-        let mut events = page.take_events("Network.");
-        let ended = |events: &[Value], path: &str| {
-            let id = events
-                .iter()
-                .find(|event| {
-                    event["method"] == "Network.requestWillBeSent"
-                        && event["params"]["request"]["url"]
-                            .as_str()
-                            .is_some_and(|url| url.ends_with(path))
-                })
-                .map(|event| event["params"]["requestId"].clone())?;
-            events
-                .iter()
-                .find(|event| {
-                    event["params"]["requestId"] == id
-                        && matches!(
-                            event["method"].as_str(),
-                            Some("Network.loadingFinished" | "Network.loadingFailed")
-                        )
-                })
-                .cloned()
-        };
-        while ended(&events, "/slow").is_none() || ended(&events, "/hidden").is_none() {
-            events.push(page.read().expect("events"));
-        }
-        for path in ["/slow", "/hidden"] {
-            let end = ended(&events, path).expect("ended");
-            assert_eq!(
-                (end["method"].as_str(), end["params"]["canceled"].as_bool()),
-                (Some("Network.loadingFailed"), Some(true)),
-                "{next} {path}: {end}"
-            );
-        }
+        ),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    load(&mut page, &server.url("/"));
+    page.call(None, "Network.enable", json!({}));
+    evaluate(&mut page, "fetch('/slow'); 0", None);
+    load(&mut page, &server.url("/js"));
+    // Each fetch's request, and how it ended.
+    let mut events = page.take_events("Network.");
+    let ended = |events: &[Value], path: &str| {
+        let id = events
+            .iter()
+            .find(|event| {
+                event["method"] == "Network.requestWillBeSent"
+                    && event["params"]["request"]["url"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with(path))
+            })
+            .map(|event| event["params"]["requestId"].clone())?;
+        events
+            .iter()
+            .find(|event| {
+                event["params"]["requestId"] == id
+                    && matches!(
+                        event["method"].as_str(),
+                        Some("Network.loadingFinished" | "Network.loadingFailed")
+                    )
+            })
+            .cloned()
+    };
+    while ended(&events, "/slow").is_none() || ended(&events, "/hidden").is_none() {
+        events.push(page.read().expect("events"));
     }
+    for path in ["/slow", "/hidden"] {
+        let end = ended(&events, path).expect("ended");
+        assert_eq!(
+            (end["method"].as_str(), end["params"]["canceled"].as_bool()),
+            (Some("Network.loadingFailed"), Some(true)),
+            "/js {path}: {end}"
+        );
+    }
+
+    // Switching to a wasm document swaps to a fresh renderer process.
+    let mut machopo = Machopo::start();
+    let (mut page, _) = crate::devtools::page(&machopo);
+    load(&mut page, &server.url("/"));
+    let pids = |machopo: &mut Machopo| -> Vec<u64> {
+        machopo.pipe_call(None, "SystemInfo.getProcessInfo", json!({}))["result"]["processInfo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|info| info["type"] == "renderer")
+            .map(|info| info["id"].as_u64().unwrap())
+            .collect()
+    };
+    let before = pids(&mut machopo);
+    assert_eq!(before.len(), 1, "{before:?}");
+    page.call(None, "Network.enable", json!({}));
+    evaluate(&mut page, "fetch('/slow'); 0", None);
+    load(&mut page, &server.url("/wasm"));
+    let after = pids(&mut machopo);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_ne!(after, before, "wasm document swaps renderer process");
+    let wasm_events = page.take_events("Network.");
+    assert!(
+        ended(&wasm_events, "/slow").is_none(),
+        "unloading renderer does not finish old fetches in new document: {wasm_events:?}"
+    );
 }
 
 /// A redirect is another `requestWillBeSent` of the same request, with the

@@ -100,7 +100,7 @@ pub(crate) fn realm_created(
     scope: &mut Scope<'_, '_, '_>,
     context: v8::Local<'_, v8::Context>,
     frame: FrameId,
-    token: Option<dom_api::FrameToken>,
+    token: Option<dom_api::DevToolsFrameToken>,
     origin_of: &NodeRoot,
 ) {
     let (origin, frame_id) = {

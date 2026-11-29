@@ -299,7 +299,7 @@ fn a_new_tabs_navigation_is_the_pages_that_opened_it() {
     titles_until(&mut opener, &opener_rx, |title| title == "opener");
     // The renderer's, for a link of the page's (a click of the user's).
     opener.on_renderer_message(&RendererHostMsg::OpenUrl {
-        initiator: opener.devtools_frame_token(),
+        initiator: opener.frame_tree().root_local_token(),
         url: server.url_for_host("b.localhost", "/check"),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
@@ -337,7 +337,7 @@ fn a_new_tabs_about_blank_is_of_the_page_that_opened_it() {
     opener.navigate(page.clone());
     titles_until(&mut opener, &opener_rx, |title| title == "opener");
     opener.on_renderer_message(&RendererHostMsg::OpenUrl {
-        initiator: opener.devtools_frame_token(),
+        initiator: opener.frame_tree().root_local_token(),
         url: "about:blank".into(),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
@@ -354,7 +354,7 @@ fn a_new_tabs_about_blank_is_of_the_page_that_opened_it() {
             break;
         }
     }
-    let main = tab.devtools_frame_token();
+    let main = tab.frame_tree().root();
     assert_eq!(
         tab.frame_tree().origin(main),
         Some(&url::Url::parse(&page).unwrap().origin())

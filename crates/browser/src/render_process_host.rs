@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
@@ -17,14 +17,16 @@ use protocol::input::InputEvent;
 use protocol::network::{
     LoadResult, NetError, NetErrorCode, RequestDestination, ResourceRequest, TrustedParams,
 };
+use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
     CompositorMsg, FrameLoadType, HistoryEntryParams, NavigationLoad, RendererHostMsg, RendererMsg,
+    Routed, VisualProperties,
 };
 use protocol::viz::{
     BeginFrameArgs, CompositorFrameSinkMsg, CompositorFrameSinkSender, ContextLostObserver,
-    ContextProvider, FrameSinkId, VizMsg,
+    ContextProvider, FrameSinkId, ToSink, VizMsg,
 };
-use protocol::{FrameToken, TabId};
+use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken};
 use renderer::{
     ChildInit, CompositorSender, RendererEndpoints, RendererFlags, RendererSender,
     ScriptEngineFactory,
@@ -75,11 +77,15 @@ pub enum RendererLauncher {
     /// As threads of this process, with the script engines given: its
     /// messages are moved, not serialized.
     InProcess(ScriptEngineFactory),
-    /// As a process of its own. The function makes the command that
-    /// starts one: the embedder's executable, told to be a renderer (it
-    /// takes its end with `ipc::platform::inherited` and runs
-    /// `renderer::run_child_process`, with the engines it picks itself).
-    Process(Arc<dyn Fn() -> RendererProcess + Send + Sync>),
+    /// As a process of its own. `start` makes the command that starts one:
+    /// the embedder's executable, told to be a renderer (it takes its end
+    /// with `ipc::platform::inherited` and runs `renderer::run_child_process`,
+    /// with the engines it picks itself). `wasm_engine` tells the browser
+    /// whether the child process includes a wasm script engine.
+    Process {
+        start: Arc<dyn Fn() -> RendererProcess + Send + Sync>,
+        wasm_engine: bool,
+    },
     /// With nothing at the other end, for tests and fuzzing: what the
     /// browser sends the renderer waits in queues nobody reads, and the
     /// renderer's messages are whatever the caller hands in
@@ -92,10 +98,81 @@ impl std::fmt::Debug for RendererLauncher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::InProcess(_) => "RendererLauncher::InProcess",
-            Self::Process(_) => "RendererLauncher::Process",
+            Self::Process { .. } => "RendererLauncher::Process",
             Self::Detached => "RendererLauncher::Detached",
         })
     }
+}
+
+impl RendererLauncher {
+    /// Whether the renderers it starts have a wasm engine: when false,
+    /// documents declaring `<meta name="script" content="wasm">` still run
+    /// with `ScriptEngineKind::JavaScript`.
+    pub fn has_wasm_engine(&self) -> bool {
+        match self {
+            Self::InProcess(script_engine) => script_engine.wasm_engine.is_some(),
+            Self::Process { wasm_engine, .. } => *wasm_engine,
+            Self::Detached => false,
+        }
+    }
+}
+
+/// What the IO thread forwards of a renderer's messages
+/// (`RenderProcessHost::forwarding`).
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Forwarding {
+    /// Forward everything.
+    All = 0,
+    /// Forward only `RendererHostMsg::RendererGone`: the host was killed or
+    /// crashed by one tab, so other tabs sharing it still hear that it died
+    /// while no further payload or bad messages from it are delivered.
+    Gone = 1,
+    /// Forward nothing: the host has no remaining users (unloading or
+    /// abandoned).
+    Nothing = 2,
+}
+
+impl Forwarding {
+    fn passes(forwarding: u8, msg: &Result<Routed<RendererHostMsg>, BadMessageReason>) -> bool {
+        match forwarding {
+            f if f == Self::All as u8 => true,
+            f if f == Self::Gone as u8 => matches!(
+                msg,
+                Ok(Routed {
+                    msg: RendererHostMsg::RendererGone,
+                    ..
+                })
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// The `FrameSinkId`s granted by the browser to a renderer process's local
+/// roots (UI thread inserts on `create_local_root`, IO thread validates every
+/// `ToSink` message before forwarding to Viz).
+pub(crate) type ViewSinks = Arc<Mutex<HashSet<FrameSinkId>>>;
+
+/// Validates a renderer's `ToSink` message before forwarding to Viz: first
+/// validates the `CompositorFrameSinkMsg` payload, then verifies the named
+/// `FrameSinkId` was granted to this renderer.
+fn check_frame_sink(
+    view_sinks: &ViewSinks,
+    to_sink: ToSink,
+) -> Result<(FrameSinkId, CompositorFrameSinkMsg), BadMessageReason> {
+    to_sink
+        .msg
+        .check(false)
+        .map_err(BadMessageReason::FrameSink)?;
+    let allowed = view_sinks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&to_sink.frame_sink_id);
+    if !allowed {
+        return Err(BadMessageReason::UnknownFrameSink);
+    }
+    Ok((to_sink.frame_sink_id, to_sink.msg))
 }
 
 /// The browser's IO thread for its renderer processes (`BrowserThread::IO`):
@@ -117,12 +194,11 @@ fn io_thread() -> Option<&'static LoopHandle<Channel>> {
 
 /// The IO thread's side of a renderer process's channel: what it sends
 /// the browser goes to the object that checks it, and what it sends Viz
-/// goes there as from the sink the browser bound the renderer to,
-/// whatever the renderer would say.
+/// is validated against the sinks granted to this renderer.
 struct ChannelHost {
     /// None once the channel is over.
     host: Option<IoThreadHost>,
-    frame_sink_id: FrameSinkId,
+    view_sinks: ViewSinks,
     viz: Sender<VizMsg>,
 }
 
@@ -134,26 +210,29 @@ impl Handler<Channel> for ChannelHost {
         let _span = trace_event::trace_event!("ChannelHost::OnMessage");
         match message.destination() {
             to_browser::HOST => {
-                let msg = message.decode::<RendererHostMsg>()?;
+                let routed = message.decode::<Routed<RendererHostMsg>>()?;
                 if let Some(host) = &mut self.host {
-                    host.on_message(msg);
+                    host.on_message(routed);
                 }
             }
             to_browser::FRAME_SINK => {
-                let msg = message.decode::<CompositorFrameSinkMsg>()?;
+                let to_sink = message.decode::<ToSink>()?;
                 // Checked here, as it is read, as Chromium's mojo traits
                 // check a frame: what can't be right is the renderer's bad
                 // message, and Viz never has it. A renderer's compositor
                 // embeds no other's surface.
-                if let Err(bad) = msg.check(false) {
-                    tracing::warn!(?bad, "a renderer's message to Viz can't be right");
-                    if let Some(host) = &self.host {
-                        (host.forward)(Err(BadMessageReason::FrameSink(bad)));
+                match check_frame_sink(&self.view_sinks, to_sink) {
+                    Ok((frame_sink_id, msg)) => {
+                        // Viz gone: the browser is ending.
+                        let _ = self.viz.send(VizMsg::FrameSink(frame_sink_id, msg));
                     }
-                    return Ok(());
+                    Err(reason) => {
+                        tracing::warn!(?reason, "a renderer's message to Viz was refused");
+                        if let Some(host) = &self.host {
+                            (host.forward)(Err(reason));
+                        }
+                    }
                 }
-                // Viz gone: the browser is ending.
-                let _ = self.viz.send(VizMsg::FrameSink(self.frame_sink_id, msg));
             }
             _ => return Err(BadMessage::Rejected),
         }
@@ -174,6 +253,151 @@ impl Handler<Channel> for ChannelHost {
     }
 }
 
+/// Parameters for creating a local root inside a [`RenderProcessHost`]
+/// (`RendererMsg::CreateLocalRoot`).
+pub(crate) struct LocalRootInit {
+    pub(crate) local_root: LocalFrameToken,
+    pub(crate) devtools_frame_token: DevToolsFrameToken,
+    pub(crate) page: PageToken,
+    pub(crate) is_main_frame: bool,
+    pub(crate) frame_sink_id: FrameSinkId,
+    pub(crate) visual_properties: VisualProperties,
+    pub(crate) hidden: bool,
+    pub(crate) focused: bool,
+}
+
+/// Lightweight handle bound to one local root hosted inside a
+/// [`RenderProcessHost`]. Allows a `WebContents` to send local-root-scoped
+/// messages without borrowing [`RenderProcessHosts`].
+#[derive(Clone)]
+pub(crate) struct RendererHandle {
+    local_root: LocalFrameToken,
+    renderer_id: u64,
+    to_renderer: RendererSender,
+    to_compositor: CompositorSender,
+    file_access: Arc<AtomicBool>,
+    /// Set once a `RendererMsg::DevToolsMessage` is sent to this renderer:
+    /// a DevTools command before the first commit can materialize a JS engine
+    /// in the renderer, locking it to `ScriptEngineKind::JavaScript`.
+    devtools_commanded: Arc<AtomicBool>,
+}
+
+impl RendererHandle {
+    pub(crate) fn id(&self) -> RendererId {
+        RendererId(self.renderer_id)
+    }
+
+    pub(crate) fn renderer_id(&self) -> u64 {
+        self.renderer_id
+    }
+
+    pub(crate) fn local_root(&self) -> LocalFrameToken {
+        self.local_root
+    }
+
+    pub(crate) fn sender(&self) -> RendererSender {
+        self.to_renderer.clone()
+    }
+
+    pub(crate) fn send(&self, msg: RendererMsg) {
+        if matches!(msg, RendererMsg::DevToolsMessage { .. }) {
+            self.devtools_commanded.store(true, Ordering::Relaxed);
+        }
+        if self.to_renderer.send(Some(self.local_root), msg).is_err() {
+            tracing::warn!("renderer is gone; dropping message");
+        }
+    }
+
+    /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
+    /// compositor thread, routed to this local root.
+    pub(crate) fn send_input_event(&self, event: InputEvent) {
+        if self
+            .to_compositor
+            .send(
+                Some(self.local_root),
+                CompositorMsg::HandleInputEvent(event),
+            )
+            .is_err()
+        {
+            tracing::warn!("renderer is gone; dropping input");
+        }
+    }
+
+    /// Delivers `BeginFrame`s to this local root's compositor.
+    pub(crate) fn begin_frame_sender(&self) -> impl Fn(BeginFrameArgs) + Send + Sync + 'static {
+        let to_compositor = self.to_compositor.clone();
+        let local_root = self.local_root;
+        move |args| {
+            let _ = to_compositor.send(Some(local_root), CompositorMsg::BeginFrame(args));
+        }
+    }
+
+    /// Tells this local root's compositor that Viz has done with the pixels
+    /// of its shared image `mailbox`.
+    pub(crate) fn pixels_returned_sender(
+        &self,
+    ) -> impl Fn(protocol::viz::Mailbox) + Send + Sync + 'static {
+        let to_compositor = self.to_compositor.clone();
+        let local_root = self.local_root;
+        move |mailbox| {
+            let _ = to_compositor.send(
+                Some(local_root),
+                CompositorMsg::SharedImagePixelsReturned { mailbox },
+            );
+        }
+    }
+
+    pub(crate) fn set_file_access(&self, may: bool) {
+        self.file_access.store(may, Ordering::Relaxed);
+    }
+
+    /// Asks the renderer process to shut down without waiting (whole-browser
+    /// shutdown).
+    pub(crate) fn ask_to_shut_down(&self) {
+        let _ = self.to_renderer.send(None, RendererMsg::Shutdown);
+    }
+
+    /// Sends navigation `navigation_id`'s commit for `frame`
+    /// (`RenderFrameHostImpl::CommitNavigation`), returning a [`LoadCompleter`]
+    /// for its body completion.
+    pub(crate) fn commit_navigation(
+        &self,
+        frame: LocalFrameToken,
+        params: CommitParams,
+        navigation_id: u64,
+        document: CommittedDocument,
+        loader: u64,
+    ) -> LoadCompleter {
+        let completer = LoadCompleter {
+            to_renderer: self.to_renderer.clone(),
+            local_root: self.local_root,
+            frame,
+            navigation_id,
+        };
+        self.send(RendererMsg::CommitNavigation {
+            frame,
+            loader,
+            navigation_id,
+            begin_id: params.begin_id,
+            url: document.url,
+            error_page: document.error_page,
+            mime_type: document.mime_type,
+            charset: document.charset,
+            content_language: document.content_language,
+            body: document.body.into(),
+            body_pipe: document.body_pipe,
+            history: params.history,
+            navigation_start: params.navigation_start,
+            loaded: document.loaded.map(Box::new),
+            navigation_type: params.navigation_type,
+            paint_holding: params.paint_holding,
+            sandbox_flags: params.sandbox_flags,
+            script_engine: params.script_engine,
+        });
+        completer
+    }
+}
+
 /// `content::RenderProcessHost`: a renderer, in this process (its threads)
 /// or in one of its own (a child process and the channel to it). The
 /// messages and the checks are the same either way.
@@ -183,6 +407,7 @@ pub struct RenderProcessHost {
     /// browser's input.
     to_compositor: CompositorSender,
     file_access: Arc<AtomicBool>,
+    devtools_commanded: Arc<AtomicBool>,
     /// Told by Viz when the GPU is lost, while this is alive; it tells the
     /// renderer.
     _context_lost: Option<Arc<dyn ContextLostObserver>>,
@@ -198,22 +423,31 @@ pub struct RenderProcessHost {
     child: Option<(ipc::platform::Child, ChannelLink)>,
     /// How the process ended, once it has.
     exit: Option<ChildProcessTerminationInfo>,
+    /// Set once the process has died or started shutting down / unloading.
+    gone: bool,
     /// A renderer with nothing at the other end: what handles the messages
     /// handed in for it, and the queues the browser's messages wait in.
     detached: Option<(IoThreadHost, renderer::RendererReceiver)>,
     /// Its number, which its blob URLs are registered under.
     renderer_id: u64,
-    /// The IO thread passes the renderer's messages on: not once it was
-    /// killed, so nothing it still sends is taken for its successor's.
-    forwarding: Arc<AtomicBool>,
+    /// What the IO thread forwards (`Forwarding` as `u8`).
+    forwarding: Arc<AtomicU8>,
+    /// Handle to clear the IO thread's forward callback when this host itself
+    /// ends, without disturbing callbacks owned by other live hosts.
+    clear_forward: Arc<Mutex<Option<RendererMessageCallback>>>,
     /// The loaders the browser gave the renderer's documents, which the IO
     /// thread checks their requests by (`register_loader`).
     loaders: Arc<Mutex<Loaders>>,
+    /// The `FrameSinkId`s granted to this renderer process (`Process` mode).
+    view_sinks: Option<ViewSinks>,
     /// The site of the documents it holds, from the first one with one
     /// that committed in it (Chromium's `SiteInstance`'s `SiteInfo`, which
     /// its process is locked to): none before. A navigation to another
     /// site commits in another renderer.
     site_info: Option<SiteInfo>,
+    /// The script engine locked to this process from its first main-frame
+    /// commit (or implicitly `JavaScript` once a DevTools command is sent).
+    script_engine: Option<ScriptEngineKind>,
 }
 
 /// A loader refused: its top-level site isn't the renderer's lock's.
@@ -392,13 +626,13 @@ fn check_blob_url(
 /// Called on a renderer's IO thread with each message it sends the UI
 /// thread, by the renderer's id; or with what makes one bad (`Err`).
 pub type RendererMessageCallback =
-    Box<dyn Fn(TabId, RendererId, Result<RendererHostMsg, BadMessageReason>) + Send>;
+    Box<dyn Fn(RendererId, Result<Routed<RendererHostMsg>, BadMessageReason>) + Send>;
 
 /// Which renderer a message came from (Chromium's `ChildProcessHost` id):
 /// a tab heeds its own renderer's alone (`WebContents::is_current_renderer`),
 /// so what one it replaced or ended still sends counts for nothing, as a
 /// gone process's messages reach no one in Chromium.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RendererId(u64);
 
 /// The next renderer's number (Chromium's `ChildProcessHost` id), which
@@ -412,7 +646,7 @@ struct ContextLostForwarder(CompositorSender);
 
 impl ContextLostObserver for ContextLostForwarder {
     fn on_context_lost(&self) {
-        let _ = self.0.send(CompositorMsg::ContextLost);
+        let _ = self.0.send(None, CompositorMsg::ContextLost);
     }
 }
 
@@ -423,10 +657,7 @@ impl RenderProcessHost {
     /// requests, which the IO thread passes to `network` itself; or for
     /// one the IO thread found bad (`Err`), which the UI thread ends the
     /// renderer for.
-    #[allow(clippy::too_many_arguments)]
     pub fn launch(
-        tab: TabId,
-        frame_sink_id: FrameSinkId,
         flags: RendererFlags,
         launcher: &RendererLauncher,
         viz: Sender<VizMsg>,
@@ -437,7 +668,11 @@ impl RenderProcessHost {
         let network = partition.network().clone();
         let dom_storage = partition.dom_storage().clone();
         let file_access = Arc::new(AtomicBool::new(false));
-        let forwarding = Arc::new(AtomicBool::new(true));
+        let devtools_commanded = Arc::new(AtomicBool::new(false));
+        let forwarding = Arc::new(AtomicU8::new(Forwarding::All as u8));
+        let forward_cb: Arc<Mutex<Option<RendererMessageCallback>>> =
+            Arc::new(Mutex::new(Some(on_message)));
+        let clear_forward = forward_cb.clone();
         let renderer_id = RENDERER_IDS.get_next();
         let loaders = Arc::new(Mutex::new(Loaders::default()));
         // The system's fonts, which the renderer's text asks the browser
@@ -453,6 +688,7 @@ impl RenderProcessHost {
         // exited or crashed: nothing it sent can come after that.
         let host = |to_renderer: RendererSender| {
             let forwarding = forwarding.clone();
+            let forward_cb = forward_cb.clone();
             IoThreadHost {
                 renderer_id,
                 network,
@@ -462,8 +698,11 @@ impl RenderProcessHost {
                 file_access: file_access.clone(),
                 loaders: loaders.clone(),
                 forward: Box::new(move |msg| {
-                    if forwarding.load(Ordering::Acquire) {
-                        on_message(tab, RendererId(renderer_id), msg);
+                    if Forwarding::passes(forwarding.load(Ordering::Acquire), &msg) {
+                        let cb = forward_cb.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(cb) = cb.as_ref() {
+                            cb(RendererId(renderer_id), msg);
+                        }
                     }
                 }),
                 loads: Loads::default(),
@@ -472,6 +711,7 @@ impl RenderProcessHost {
             }
         };
         let mut detached = None;
+        let mut view_sinks = None;
         let (to_renderer, to_compositor, renderer_thread, io_thread, terminator, child) =
             match launcher {
                 RendererLauncher::InProcess(script_engine) => {
@@ -482,9 +722,8 @@ impl RenderProcessHost {
                         RendererEndpoints {
                             from_browser,
                             to_browser: to_browser.into(),
-                            // Bound to the renderer's sink (`FrameSinkManager`):
-                            // it speaks for no other.
-                            viz: CompositorFrameSinkSender::new(frame_sink_id, viz),
+                            // Bound per local root when `CreateLocalRoot` arrives.
+                            viz: CompositorFrameSinkSender::local_factory(viz),
                             gpu: gpu.is_some(),
                         },
                         flags,
@@ -504,8 +743,8 @@ impl RenderProcessHost {
                     let io_thread = std::thread::Builder::new()
                         .name("Chrome_IOThread".into())
                         .spawn(move || {
-                            while let Ok(msg) = from_renderer.recv() {
-                                host.on_message(msg);
+                            while let Ok(routed) = from_renderer.recv() {
+                                host.on_message(routed);
                             }
                             host.on_channel_closed();
                         })?;
@@ -518,10 +757,10 @@ impl RenderProcessHost {
                         None,
                     )
                 }
-                RendererLauncher::Process(command) => {
+                RendererLauncher::Process { start, .. } => {
                     let io = io_thread()
                         .ok_or_else(|| std::io::Error::other("the browser has no IO thread"))?;
-                    let mut process = command();
+                    let mut process = start();
                     #[cfg(windows)]
                     let (child, channel) = ipc::platform::spawn_handing(
                         &mut process.command,
@@ -557,14 +796,16 @@ impl RenderProcessHost {
                         }
                     }
                     let to_renderer = RendererSender::over(link.clone());
+                    let sinks: ViewSinks = Arc::new(Mutex::new(HashSet::new()));
                     io.serve(
                         endpoint,
                         ChannelHost {
                             host: Some(host(to_renderer.clone())),
-                            frame_sink_id,
+                            view_sinks: sinks.clone(),
                             viz,
                         },
                     );
+                    view_sinks = Some(sinks);
                     let to_compositor = CompositorSender::over(link.clone());
                     (
                         to_renderer,
@@ -591,18 +832,85 @@ impl RenderProcessHost {
             to_renderer,
             to_compositor,
             file_access,
+            devtools_commanded,
             _context_lost: context_lost,
             renderer_thread,
             io_thread,
             terminator,
             child,
             exit: None,
+            gone: false,
             detached,
             renderer_id,
             forwarding,
+            clear_forward,
             loaders,
+            view_sinks,
             site_info: None,
+            script_engine: None,
         })
+    }
+
+    /// Grants `init.frame_sink_id` to this renderer process, sends
+    /// `RendererMsg::CreateLocalRoot`, and returns a [`RendererHandle`] bound
+    /// to `init.local_root`.
+    pub(crate) fn create_local_root(&self, init: LocalRootInit) -> RendererHandle {
+        if let Some(view_sinks) = &self.view_sinks {
+            view_sinks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(init.frame_sink_id);
+        }
+        let local_root = init.local_root;
+        self.send_process(RendererMsg::CreateLocalRoot {
+            local_root: init.local_root,
+            devtools_frame_token: init.devtools_frame_token,
+            page: init.page,
+            is_main_frame: init.is_main_frame,
+            frame_sink_id: init.frame_sink_id,
+            visual_properties: init.visual_properties,
+            hidden: init.hidden,
+            focused: init.focused,
+        });
+        self.handle_for(local_root)
+    }
+
+    /// Returns a [`RendererHandle`] bound to `local_root` on this host.
+    pub(crate) fn handle_for(&self, local_root: LocalFrameToken) -> RendererHandle {
+        RendererHandle {
+            local_root,
+            renderer_id: self.renderer_id,
+            to_renderer: self.to_renderer.clone(),
+            to_compositor: self.to_compositor.clone(),
+            file_access: self.file_access.clone(),
+            devtools_commanded: self.devtools_commanded.clone(),
+        }
+    }
+
+    /// Tells the renderer to destroy `local_root` while the process stays
+    /// alive for other local roots.
+    pub(crate) fn destroy_local_root(&self, local_root: LocalFrameToken) {
+        let _ = self.to_renderer.send(
+            Some(local_root),
+            RendererMsg::DestroyLocalRoot { local_root },
+        );
+    }
+
+    /// Sends a process-level message (`local_root: None`) to the renderer.
+    pub(crate) fn send_process(&self, msg: RendererMsg) {
+        if self.to_renderer.send(None, msg).is_err() {
+            tracing::warn!("renderer is gone; dropping process message");
+        }
+    }
+
+    /// Whether this host has died, been killed, or begun shutting down /
+    /// unloading and must not be reused for new navigations.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "checked by RenderProcessHosts::instance_for")
+    )]
+    pub(crate) fn is_ending(&self) -> bool {
+        self.gone
     }
 
     /// The site of the documents it holds, if one has committed.
@@ -623,6 +931,45 @@ impl RenderProcessHost {
                 Ok(())
             }
         }
+    }
+
+    /// The script engine locked to this process: explicit from the first
+    /// main-frame commit, or implicitly `JavaScript` if a DevTools command
+    /// was sent before any commit (which may have instantiated V8).
+    pub(crate) fn script_engine(&self) -> Option<ScriptEngineKind> {
+        self.script_engine.or_else(|| {
+            self.devtools_commanded
+                .load(Ordering::Relaxed)
+                .then_some(ScriptEngineKind::JavaScript)
+        })
+    }
+
+    /// Whether this process can commit a main-frame document running `kind`.
+    pub(crate) fn admits_script_engine(&self, kind: ScriptEngineKind) -> bool {
+        self.script_engine().is_none_or(|locked| locked == kind)
+    }
+
+    /// Locks this process to `kind` on its first main-frame commit, or
+    /// confirms it matches the existing lock.
+    pub(crate) fn set_script_engine(
+        &mut self,
+        kind: ScriptEngineKind,
+    ) -> Result<(), ScriptEngineKind> {
+        match self.script_engine() {
+            Some(locked) if locked != kind => Err(locked),
+            _ => {
+                self.script_engine = Some(kind);
+                Ok(())
+            }
+        }
+    }
+
+    /// Drops this host's IO-thread forward callback once the host itself ends.
+    fn clear_forward(&self) {
+        *self
+            .clear_forward
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// A loader for a document about to commit, with `params`: its number,
@@ -650,24 +997,21 @@ impl RenderProcessHost {
         Ok(id)
     }
 
-    /// Its number, which its blob URLs are registered under.
-    pub(crate) fn renderer_id(&self) -> u64 {
-        self.renderer_id
-    }
-
-    /// Its way to the renderer's main thread, for what answers it from
-    /// another thread.
-    pub(crate) fn sender(&self) -> RendererSender {
-        self.to_renderer.clone()
-    }
-
     /// A message from a renderer with nothing at the other end
     /// ([`RendererLauncher::Detached`]), handled as one off a channel is,
     /// before this returns. Nothing, for any other renderer.
-    pub(crate) fn deliver(&mut self, msg: RendererHostMsg) {
+    pub(crate) fn deliver(&mut self, routed: Routed<RendererHostMsg>) {
         if let Some((host, _)) = &mut self.detached {
-            host.on_message(msg);
+            host.on_message(routed);
         }
+    }
+
+    /// Reads the sync reply queued for `request_id` on a detached renderer.
+    #[cfg(test)]
+    pub(crate) fn detached_reply_for_testing(&self, request_id: u64) -> Option<RendererMsg> {
+        self.detached
+            .as_ref()
+            .and_then(|(_, receiver)| receiver.reply_for_testing(request_id))
     }
 
     /// The channel of a renderer with nothing at the other end is over,
@@ -697,15 +1041,17 @@ impl RenderProcessHost {
     }
 
     /// Ends the renderer at once, as `chrome://kill` does, and passes on
-    /// nothing more from it, its `RendererGone` included: the caller knows
-    /// it has gone. A renderer's threads are asked to end, and do when
-    /// they get to it; a renderer process isn't asked: it is killed, and
-    /// is no more when this returns.
+    /// only `RendererGone` (so other tabs sharing the host still learn it
+    /// died). A renderer's threads are asked to end, and do when they get
+    /// to it; a renderer process isn't asked: it is killed, and is no more
+    /// when this returns.
     pub fn kill(&mut self) {
-        self.forwarding.store(false, Ordering::Release);
+        self.gone = true;
+        self.forwarding
+            .store(Forwarding::Gone as u8, Ordering::Release);
         match self.child.take() {
             Some((child, link)) => self.exit = Some(end_child(child, &link, None).info),
-            None => self.send(RendererMsg::Shutdown),
+            None => self.send_process(RendererMsg::Shutdown),
         }
     }
 
@@ -715,6 +1061,7 @@ impl RenderProcessHost {
     /// (it closed it, the channel refused what it sent) may be running,
     /// and is killed.
     pub(crate) fn ended(&mut self) {
+        self.gone = true;
         if let Some((child, link)) = self.child.take() {
             self.exit = Some(end_child(child, &link, Some(GONE_EXIT_WAIT)).info);
         }
@@ -725,14 +1072,16 @@ impl RenderProcessHost {
     /// The process ends itself, and is no more when this returns, so
     /// whatever the tab is asked next finds a renderer that is gone, as
     /// after a kill (a real crash comes whenever it does; this one is
-    /// asked for). One that doesn't crash in time is killed. Nothing more
-    /// from it is passed on.
+    /// asked for). One that doesn't crash in time is killed. Only
+    /// `RendererGone` is forwarded to any other tabs sharing this host.
     pub(crate) fn crash(&mut self) -> bool {
         let Some((child, link)) = self.child.take() else {
             return false;
         };
-        self.forwarding.store(false, Ordering::Release);
-        self.send(RendererMsg::Crash);
+        self.gone = true;
+        self.forwarding
+            .store(Forwarding::Gone as u8, Ordering::Release);
+        self.send_process(RendererMsg::Crash);
         self.exit = Some(end_child(child, &link, Some(CRASH_WAIT)).info);
         true
     }
@@ -746,7 +1095,9 @@ impl RenderProcessHost {
     /// gone, replaced by another. Waiting for one that hangs would hang the
     /// browser.
     pub fn abandon(mut self) {
-        self.forwarding.store(false, Ordering::Release);
+        self.gone = true;
+        self.forwarding
+            .store(Forwarding::Nothing as u8, Ordering::Release);
         self.renderer_thread.take();
         self.io_thread.take();
         // A process is ended, not left: nothing waits for one that is
@@ -754,69 +1105,21 @@ impl RenderProcessHost {
         if let Some((child, link)) = self.child.take() {
             end_child(child, &link, None);
         }
+        self.clear_forward();
     }
 
-    pub fn send(&self, msg: RendererMsg) {
-        if self.to_renderer.send(msg).is_err() {
-            tracing::warn!("renderer is gone; dropping message");
-        }
-    }
-
-    /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
-    /// compositor thread, which passes on what it doesn't handle.
-    pub fn send_input_event(&self, event: InputEvent) {
-        if self
-            .to_compositor
-            .send(CompositorMsg::HandleInputEvent(event))
-            .is_err()
-        {
-            tracing::warn!("renderer is gone; dropping input");
-        }
-    }
-
-    /// Delivers `BeginFrame`s to the renderer: for Viz, which sends them
-    /// to the renderer's compositor thread, as Chromium's
-    /// `CompositorFrameSinkClient` pipe is bound there, so a busy main
-    /// thread doesn't hold them up.
-    pub fn begin_frame_sender(&self) -> impl Fn(BeginFrameArgs) + Send + Sync + 'static {
-        let to_compositor = self.to_compositor.clone();
-        move |args| {
-            let _ = to_compositor.send(CompositorMsg::BeginFrame(args));
-        }
-    }
-
-    /// Tells the renderer's compositor that Viz has done with the pixels
-    /// of its shared image `mailbox`: for Viz, as `begin_frame_sender`.
-    pub fn pixels_returned_sender(
-        &self,
-    ) -> impl Fn(protocol::viz::Mailbox) + Send + Sync + 'static {
-        let to_compositor = self.to_compositor.clone();
-        move |mailbox| {
-            let _ = to_compositor.send(CompositorMsg::SharedImagePixelsReturned { mailbox });
-        }
-    }
-
-    /// Whether the renderer may read local files: while it shows one
-    /// (`ChildProcessSecurityPolicy::GrantRequestScheme`), as Chromium
-    /// allows `file:` subresources only from `file:` documents.
-    pub(crate) fn set_file_access(&self, may: bool) {
-        self.file_access.store(may, Ordering::Relaxed);
-    }
-
-    /// The tab's next document commits in another renderer: this one is
-    /// told to unload the document it shows (its `pagehide` and `unload`)
-    /// and to shut down, and is given [`UNLOAD_TIMEOUT`] (Chromium's
-    /// `kUnloadTimeout`) before it is ended, without the tab waiting
-    /// (Chromium's `RenderFrameHostImpl::Unload`, deleted on its ack or the
-    /// timeout, its process going with it). Nothing more it sends counts:
-    /// the tab's next document is another renderer's. What goes through
-    /// its IO thread alone still does (`localStorage` it writes as it
-    /// unloads).
-    pub(crate) fn unload(self) {
-        self.forwarding.store(false, Ordering::Release);
-        self.send(RendererMsg::Unload);
+    /// The tab's next document commits in another renderer and this host has
+    /// no remaining local roots: this one is told to unload the document it
+    /// shows (its `pagehide` and `unload`) and to shut down, and is given
+    /// [`UNLOAD_TIMEOUT`] before it is ended, without the tab waiting.
+    pub(crate) fn unload(mut self) {
+        self.gone = true;
+        self.forwarding
+            .store(Forwarding::Nothing as u8, Ordering::Release);
+        self.send_process(RendererMsg::Unload);
         if self.detached.is_some() {
             // Nothing at the other end to wait for.
+            self.clear_forward();
             return;
         }
         let deadline = std::time::Instant::now().checked_add(UNLOAD_TIMEOUT);
@@ -840,9 +1143,11 @@ impl RenderProcessHost {
         });
         if let Some((child, link)) = self.child.take() {
             self.exit = Some(end_child(child, &link, Some(wait)).info);
+            self.clear_forward();
             return;
         }
         let Some(thread) = &self.renderer_thread else {
+            self.clear_forward();
             return;
         };
         let asked = std::time::Instant::now();
@@ -856,6 +1161,7 @@ impl RenderProcessHost {
                     tracing::warn!("a renderer thread told to unload left running");
                     self.renderer_thread.take();
                     self.io_thread.take();
+                    self.clear_forward();
                     return;
                 }
                 terminator.terminate();
@@ -863,16 +1169,19 @@ impl RenderProcessHost {
             }
         }
         self.join_threads();
+        self.clear_forward();
     }
 
     /// Asks the renderer to exit and waits for it (a tab closed), a
     /// process for [`CHILD_EXIT_WAIT`] at most.
     pub fn shutdown(&mut self) {
+        self.gone = true;
         self.ask_to_shut_down();
         self.join_threads();
         if let Some((child, link)) = self.child.take() {
             end_child(child, &link, Some(CHILD_EXIT_WAIT));
         }
+        self.clear_forward();
     }
 
     /// Asks the renderer to exit, without waiting: machopo, ending, asks
@@ -880,26 +1189,21 @@ impl RenderProcessHost {
     /// ([`wait_for_shutdown`](Self::wait_for_shutdown)), so that hung ones
     /// take that long however many they are.
     pub fn ask_to_shut_down(&self) {
-        let _ = self.to_renderer.send(RendererMsg::Shutdown);
+        let _ = self.to_renderer.send(None, RendererMsg::Shutdown);
     }
 
     /// Waits for the renderer [`ask_to_shut_down`](Self::ask_to_shut_down)
     /// asked to exit until `deadline`: what was given up on then, if
-    /// anything. A process still running is killed (its trace not
-    /// written; Chromium kills a child it can't wait for,
-    /// `base::EnsureProcessTerminated`). A renderer of this process has its
-    /// script stopped, again and again till its thread ends (the script of
-    /// the tasks queued before the message to exit too): one whose thread
-    /// doesn't end even so (in native code) is left running, machopo to
-    /// end without it. (A tab closed, [`shutdown`](Self::shutdown), waits
-    /// for its threads as long as it takes.)
+    /// anything.
     pub fn wait_for_shutdown(&mut self, deadline: std::time::Instant) -> Option<GaveUp> {
+        self.gone = true;
         if let (Some(terminator), Some(thread)) = (&self.terminator, &self.renderer_thread) {
             while !thread.is_finished() {
                 if std::time::Instant::now() >= deadline {
                     // Its IO thread ends with it: both are left.
                     self.renderer_thread.take();
                     self.io_thread.take();
+                    self.clear_forward();
                     return Some(GaveUp::LeftRunning);
                 }
                 terminator.terminate();
@@ -907,12 +1211,15 @@ impl RenderProcessHost {
             }
         }
         self.join_threads();
-        let (child, link) = self.child.take()?;
-        let pid = child.id();
-        let wait = deadline.saturating_duration_since(std::time::Instant::now());
-        end_child(child, &link, Some(wait))
-            .killed
-            .then_some(GaveUp::Killed { pid })
+        let gave_up = self.child.take().and_then(|(child, link)| {
+            let pid = child.id();
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            end_child(child, &link, Some(wait))
+                .killed
+                .then_some(GaveUp::Killed { pid })
+        });
+        self.clear_forward();
+        gave_up
     }
 }
 
@@ -1045,7 +1352,6 @@ impl Drop for RenderProcessHost {
 /// in (Chromium's `CommitNavigationParams`): that is decided as it
 /// commits, not as it starts, as the renderer may have gone meanwhile.
 pub(crate) struct CommitParams {
-    frame: FrameToken,
     begin_id: Option<u64>,
     history: HistoryEntryParams,
     /// When the navigation started (`NavigationRequest`'s
@@ -1058,6 +1364,8 @@ pub(crate) struct CommitParams {
     /// What the document is sandboxed by: its frame's pending flags as the
     /// navigation started (Chromium's `commit_params_->frame_policy`).
     sandbox_flags: protocol::sandbox::SandboxFlags,
+    /// The script engine the browser selected for this document.
+    script_engine: ScriptEngineKind,
 }
 
 /// A navigation's document as it commits.
@@ -1129,10 +1437,9 @@ impl CommitParams {
         self.begin_id = None;
     }
 
-    /// Navigation `frame`'s commit (the renderer's `begin_id`, if it asked
+    /// Navigation commit params (the renderer's `begin_id`, if it asked
     /// for it), to an entry with `history`.
     pub(crate) fn new(
-        frame: FrameToken,
         begin_id: Option<u64>,
         history: HistoryEntryParams,
         navigation_start: ipc::TimeTicks,
@@ -1140,14 +1447,18 @@ impl CommitParams {
         sandbox_flags: protocol::sandbox::SandboxFlags,
     ) -> Self {
         Self {
-            frame,
             begin_id,
             history,
             navigation_start,
             navigation_type,
             paint_holding: true,
             sandbox_flags,
+            script_engine: ScriptEngineKind::JavaScript,
         }
+    }
+
+    pub(crate) fn set_script_engine(&mut self, script_engine: ScriptEngineKind) {
+        self.script_engine = script_engine;
     }
 
     /// What the document is sandboxed by.
@@ -1170,61 +1481,25 @@ impl CommitParams {
     }
 }
 
-impl RenderProcessHost {
-    /// Sends navigation `navigation_id`'s commit with `params`
-    /// (`RenderFrameHostImpl::CommitNavigation`), its subresources through
-    /// loader `loader`; what tells the renderer how its load ended, if it
-    /// hasn't yet, comes back.
-    pub(crate) fn commit_navigation(
-        &self,
-        params: CommitParams,
-        navigation_id: u64,
-        document: CommittedDocument,
-        loader: u64,
-    ) -> LoadCompleter {
-        let completer = LoadCompleter {
-            to_renderer: self.to_renderer.clone(),
-            frame: params.frame,
-            navigation_id,
-        };
-        let _ = self.to_renderer.send(RendererMsg::CommitNavigation {
-            frame: params.frame,
-            loader,
-            navigation_id,
-            begin_id: params.begin_id,
-            url: document.url,
-            error_page: document.error_page,
-            mime_type: document.mime_type,
-            charset: document.charset,
-            content_language: document.content_language,
-            body: document.body.into(),
-            body_pipe: document.body_pipe,
-            history: params.history,
-            navigation_start: params.navigation_start,
-            loaded: document.loaded.map(Box::new),
-            navigation_type: params.navigation_type,
-            paint_holding: params.paint_holding,
-            sandbox_flags: params.sandbox_flags,
-        });
-        completer
-    }
-}
-
 /// Tells the renderer how the load of a document it was sent to commit
 /// ended (`URLLoaderClient::OnComplete`), through the renderer it went to.
 pub(crate) struct LoadCompleter {
     to_renderer: RendererSender,
-    frame: FrameToken,
+    local_root: LocalFrameToken,
+    frame: LocalFrameToken,
     navigation_id: u64,
 }
 
 impl LoadCompleter {
     pub(crate) fn complete(self, status: protocol::network::CompletionStatus) {
-        let _ = self.to_renderer.send(RendererMsg::NavigationLoadCompleted {
-            frame: self.frame,
-            navigation_id: self.navigation_id,
-            status,
-        });
+        let _ = self.to_renderer.send(
+            Some(self.local_root),
+            RendererMsg::NavigationLoadCompleted {
+                frame: self.frame,
+                navigation_id: self.navigation_id,
+                status,
+            },
+        );
     }
 }
 
@@ -1290,7 +1565,7 @@ struct IoThreadHost {
     /// The loaders the browser gave the renderer's documents.
     loaders: Arc<Mutex<Loaders>>,
     /// To the UI thread: a message, or why one was bad.
-    forward: Box<dyn Fn(Result<RendererHostMsg, BadMessageReason>) + Send>,
+    forward: Box<dyn Fn(Result<Routed<RendererHostMsg>, BadMessageReason>) + Send>,
     /// The renderer's loads still loading.
     loads: Loads,
     /// Its dedicated workers, which may load (Chromium's
@@ -1301,8 +1576,8 @@ struct IoThreadHost {
 }
 
 impl IoThreadHost {
-    fn forward_on(&self, msg: RendererHostMsg) {
-        (self.forward)(Ok(msg));
+    fn forward_on(&self, routed: Routed<RendererHostMsg>) {
+        (self.forward)(Ok(routed));
     }
 
     /// A question of the system's fonts, to the font thread, which
@@ -1334,7 +1609,8 @@ impl IoThreadHost {
     }
 
     /// A message from the renderer.
-    fn on_message(&mut self, msg: RendererHostMsg) {
+    fn on_message(&mut self, routed: Routed<RendererHostMsg>) {
+        let Routed { local_root, msg } = routed;
         match msg {
             RendererHostMsg::FetchResource {
                 request_id,
@@ -1353,11 +1629,13 @@ impl IoThreadHost {
                 let trusted = match checked {
                     Ok(trusted) => trusted,
                     Err(reason) => {
-                        let _ =
-                            self.to_renderer.send(load.answer(Err(NetError::new(
+                        let _ = self.to_renderer.send(
+                            None,
+                            load.answer(Err(NetError::new(
                                 NetErrorCode::AccessDenied,
                                 request.url,
-                            ))));
+                            ))),
+                        );
                         (self.forward)(Err(reason));
                         return;
                     }
@@ -1366,6 +1644,7 @@ impl IoThreadHost {
                 if request.trusted.is_none() {
                     // One it didn't make, or gone.
                     let _ = self.to_renderer.send(
+                        None,
                         load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
                     );
                 } else {
@@ -1411,7 +1690,10 @@ impl IoThreadHost {
                 // here, for navigations on the UI thread.
                 for url in self.worker_blob_urls.remove(&worker).unwrap_or_default() {
                     self.network.revoke_blob_url(self.renderer_id, &url);
-                    self.forward_on(RendererHostMsg::RevokeBlobUrl { url });
+                    self.forward_on(Routed {
+                        local_root: None,
+                        msg: RendererHostMsg::RevokeBlobUrl { url },
+                    });
                 }
                 let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
                 let ended: Vec<LoadKey> = loads
@@ -1469,7 +1751,10 @@ impl IoThreadHost {
                     urls.retain(|registered| *registered != url);
                 }
                 self.network.revoke_blob_url(self.renderer_id, &url);
-                self.forward_on(RendererHostMsg::RevokeBlobUrl { url });
+                self.forward_on(Routed {
+                    local_root: None,
+                    msg: RendererHostMsg::RevokeBlobUrl { url },
+                });
             }
             // To the storage thread at once: after the
             // answer that gave the renderer the area (the
@@ -1500,10 +1785,13 @@ impl IoThreadHost {
                 );
                 let answer = self.to_renderer.clone();
                 let done = move |cookies| {
-                    let _ = answer.send(RendererMsg::Cookies {
-                        request_id,
-                        cookies,
-                    });
+                    let _ = answer.send(
+                        None,
+                        RendererMsg::Cookies {
+                            request_id,
+                            cookies,
+                        },
+                    );
                 };
                 match checked {
                     Ok((url, trusted)) => {
@@ -1540,10 +1828,13 @@ impl IoThreadHost {
                 );
                 let answer = self.to_renderer.clone();
                 let done = move |enabled| {
-                    let _ = answer.send(RendererMsg::CookiesEnabled {
-                        request_id,
-                        enabled,
-                    });
+                    let _ = answer.send(
+                        None,
+                        RendererMsg::CookiesEnabled {
+                            request_id,
+                            enabled,
+                        },
+                    );
                 };
                 match checked {
                     Ok((url, trusted)) => {
@@ -1584,7 +1875,7 @@ impl IoThreadHost {
                     load.cancel();
                 }
             }
-            msg => self.forward_on(msg),
+            msg => self.forward_on(Routed { local_root, msg }),
         }
     }
 
@@ -1596,7 +1887,10 @@ impl IoThreadHost {
         }
         self.network.revoke_blob_urls_of(self.renderer_id);
         self.dom_storage.forget(self.renderer_id);
-        self.forward_on(RendererHostMsg::RendererGone);
+        self.forward_on(Routed {
+            local_root: None,
+            msg: RendererHostMsg::RendererGone,
+        });
     }
 }
 
@@ -1612,15 +1906,17 @@ fn fetch_for_renderer(
 ) {
     if is_file_url(&request.url) && !file_access.load(Ordering::Relaxed) {
         tracing::warn!(url = %request.url, "renderer may not read local files");
-        let _ = to_renderer
-            .send(load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))));
+        let _ = to_renderer.send(
+            None,
+            load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
+        );
         return;
     }
     // A blob URL's blob, as it is now: answered at once, so a revoke after
     // the request doesn't reach it.
     if is_blob_url(&request.url) {
         let result = network.load_blob_url(&request, Some(renderer_id));
-        let _ = to_renderer.send(load.answer(result));
+        let _ = to_renderer.send(None, load.answer(result));
         return;
     }
     // Held while the load starts, so one that is over at once finds its
@@ -1630,7 +1926,7 @@ fn fetch_for_renderer(
     let answered = to_renderer.clone();
     let done = move |result| {
         over.lock().unwrap_or_else(|e| e.into_inner()).remove(&load);
-        let _ = answered.send(load.answer(result));
+        let _ = answered.send(None, load.answer(result));
     };
     let handle = match load {
         LoadKey::Resource { worker, request_id } => {
@@ -1638,11 +1934,14 @@ fn fetch_for_renderer(
             network.fetch_with_redirects(
                 request,
                 move |redirect| {
-                    let _ = redirected.send(RendererMsg::ReceivedRedirect {
-                        request_id,
-                        worker,
-                        redirect: Box::new(redirect),
-                    });
+                    let _ = redirected.send(
+                        None,
+                        RendererMsg::ReceivedRedirect {
+                            request_id,
+                            worker,
+                            redirect: Box::new(redirect),
+                        },
+                    );
                 },
                 done,
             )
@@ -1663,8 +1962,15 @@ pub(crate) fn is_blob_url(url: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn routed(msg: RendererHostMsg) -> Routed<RendererHostMsg> {
+        Routed {
+            local_root: None,
+            msg,
+        }
+    }
 
     fn loaders() -> Loaders {
         let mut loaders = Loaders::default();
@@ -1829,7 +2135,7 @@ mod tests {
     /// on, and the renderer's end of its queue (kept, so sends reach it).
     fn io_thread_host() -> (
         IoThreadHost,
-        crossbeam_channel::Receiver<Result<RendererHostMsg, BadMessageReason>>,
+        crossbeam_channel::Receiver<Result<Routed<RendererHostMsg>, BadMessageReason>>,
         renderer::RendererReceiver,
     ) {
         let (to_renderer, _to_compositor, from_browser) = renderer::channel();
@@ -1882,18 +2188,25 @@ mod tests {
     #[test]
     fn the_io_thread_host_passes_on_and_refuses() {
         let (mut host, forwarded, _renderer) = io_thread_host();
-        host.on_message(RendererHostMsg::RendererReady);
+        let token = LocalFrameToken([4; 16]);
+        host.on_message(Routed {
+            local_root: Some(token),
+            msg: RendererHostMsg::RendererReady,
+        });
         assert!(matches!(
             forwarded.try_recv(),
-            Ok(Ok(RendererHostMsg::RendererReady))
+            Ok(Ok(Routed {
+                local_root: Some(got),
+                msg: RendererHostMsg::RendererReady,
+            })) if got == token
         ));
 
-        host.on_message(RendererHostMsg::FetchResource {
+        host.on_message(routed(RendererHostMsg::FetchResource {
             request_id: 1,
             worker: None,
             loader: 9,
             request: request(None),
-        });
+        }));
         assert_eq!(
             forwarded.try_recv().unwrap().err(),
             Some(BadMessageReason::UnknownLoader)
@@ -1901,12 +2214,12 @@ mod tests {
 
         let mut document = ResourceRequest::new("https://a.example/", RequestDestination::Document);
         document.initiator = Some("https://a.example".to_owned());
-        host.on_message(RendererHostMsg::FetchResource {
+        host.on_message(routed(RendererHostMsg::FetchResource {
             request_id: 2,
             worker: None,
             loader: 1,
             request: document,
-        });
+        }));
         assert_eq!(
             forwarded.try_recv().unwrap().err(),
             Some(BadMessageReason::DocumentRequest)
@@ -1916,12 +2229,12 @@ mod tests {
             ResourceRequest::new("https://a.example/x", RequestDestination::Empty);
         navigate_subresource.mode = protocol::network::RequestMode::Navigate;
         navigate_subresource.initiator = Some("https://a.example".to_owned());
-        host.on_message(RendererHostMsg::FetchResource {
+        host.on_message(routed(RendererHostMsg::FetchResource {
             request_id: 3,
             worker: None,
             loader: 1,
             request: navigate_subresource,
-        });
+        }));
         assert_eq!(
             forwarded.try_recv().unwrap().err(),
             Some(BadMessageReason::DocumentRequest)
@@ -1931,11 +2244,11 @@ mod tests {
             ResourceRequest::new("https://a.example/w.js", RequestDestination::Worker);
         navigate_worker.mode = protocol::network::RequestMode::Navigate;
         navigate_worker.initiator = Some("https://a.example".to_owned());
-        host.on_message(RendererHostMsg::DedicatedWorkerCreated {
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             worker: 99,
             loader: 1,
             request: navigate_worker,
-        });
+        }));
         assert_eq!(
             forwarded.try_recv().unwrap().err(),
             Some(BadMessageReason::DocumentRequest)
@@ -1944,21 +2257,21 @@ mod tests {
         let mut iframe_worker =
             ResourceRequest::new("https://a.example/f.html", RequestDestination::Iframe);
         iframe_worker.initiator = Some("https://a.example".to_owned());
-        host.on_message(RendererHostMsg::DedicatedWorkerCreated {
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             worker: 100,
             loader: 1,
             request: iframe_worker,
-        });
+        }));
         assert_eq!(
             forwarded.try_recv().unwrap().err(),
             Some(BadMessageReason::DocumentRequest)
         );
 
-        host.on_message(RendererHostMsg::GetCookies {
+        host.on_message(routed(RendererHostMsg::GetCookies {
             loader: 9,
             url: "https://a.example/".to_owned(),
             request_id: 4,
-        });
+        }));
         assert_eq!(
             forwarded.try_recv().unwrap().err(),
             Some(BadMessageReason::UnknownLoader)
@@ -1977,24 +2290,36 @@ mod tests {
         let (mut host, forwarded, _renderer) = io_thread_host();
         let mut script = ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
         script.initiator = Some("https://a.example".to_owned());
-        host.on_message(RendererHostMsg::DedicatedWorkerCreated {
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             worker: 1,
             loader: 1,
             request: script,
-        });
-        host.on_message(register_blob(Some(1), "blob:https://a.example/workers"));
-        host.on_message(register_blob(Some(5), "blob:https://a.example/no-ones"));
-        host.on_message(register_blob(None, "blob:https://a.example/documents"));
+        }));
+        host.on_message(routed(register_blob(
+            Some(1),
+            "blob:https://a.example/workers",
+        )));
+        host.on_message(routed(register_blob(
+            Some(5),
+            "blob:https://a.example/no-ones",
+        )));
+        host.on_message(routed(register_blob(
+            None,
+            "blob:https://a.example/documents",
+        )));
         assert!(blob_loads(&host, "blob:https://a.example/workers"));
         assert!(!blob_loads(&host, "blob:https://a.example/no-ones"));
         assert!(blob_loads(&host, "blob:https://a.example/documents"));
 
-        host.on_message(RendererHostMsg::DedicatedWorkerGone { worker: 1 });
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerGone { worker: 1 }));
         assert!(!blob_loads(&host, "blob:https://a.example/workers"));
         assert!(blob_loads(&host, "blob:https://a.example/documents"));
         assert!(matches!(
             forwarded.try_recv(),
-            Ok(Ok(RendererHostMsg::RevokeBlobUrl { url })) if url == "blob:https://a.example/workers"
+            Ok(Ok(Routed {
+                local_root: None,
+                msg: RendererHostMsg::RevokeBlobUrl { url },
+            })) if url == "blob:https://a.example/workers"
         ));
         assert!(forwarded.try_recv().is_err());
 
@@ -2007,14 +2332,17 @@ mod tests {
         assert!(network.load_blob_url(&request, Some(7)).is_err());
         assert!(matches!(
             forwarded.try_recv(),
-            Ok(Ok(RendererHostMsg::RendererGone))
+            Ok(Ok(Routed {
+                local_root: None,
+                msg: RendererHostMsg::RendererGone,
+            }))
         ));
         assert!(forwarded.try_recv().is_err());
     }
 
     /// A host of no renderer (`RendererLauncher::Detached`), for what it
     /// decides itself.
-    fn detached() -> RenderProcessHost {
+    pub(crate) fn detached() -> RenderProcessHost {
         let flags = RendererFlags {
             test_fonts: true,
             web_tests: false,
@@ -2035,17 +2363,12 @@ mod tests {
         .unwrap();
         let (viz, _) = crossbeam_channel::unbounded();
         RenderProcessHost::launch(
-            TabId(1),
-            FrameSinkId {
-                client_id: 1,
-                sink_id: 1,
-            },
             flags,
             &RendererLauncher::Detached,
             viz,
             None,
             partition,
-            Box::new(|_, _, _| {}),
+            Box::new(|_, _| {}),
         )
         .unwrap()
     }
@@ -2110,7 +2433,7 @@ mod tests {
     fn a_blob_url_is_of_its_loaders_origin_and_no_one_elses() {
         let (mut host, forwarded, _renderer) = io_thread_host();
         let refused = |host: &mut IoThreadHost, msg: RendererHostMsg| {
-            host.on_message(msg);
+            host.on_message(routed(msg));
             forwarded.try_recv().ok().and_then(Result::err)
         };
         assert_eq!(
@@ -2148,11 +2471,11 @@ mod tests {
         );
         let mut script = ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
         script.initiator = Some("https://a.example".to_owned());
-        host.on_message(RendererHostMsg::DedicatedWorkerCreated {
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             worker: 1,
             loader: 1,
             request: script,
-        });
+        }));
         assert_eq!(
             refused(&mut host, register_blob_through(Some(1), 2, "blob:null/w")),
             Some(BadMessageReason::WorkerLoaderMismatch)
@@ -2233,10 +2556,10 @@ mod tests {
         let fonts = test_font_service();
         host.fonts = Some(fonts);
         let renderer = &*Box::leak(Box::new(renderer));
-        host.on_message(RendererHostMsg::GetFontFamily {
+        host.on_message(routed(RendererHostMsg::GetFontFamily {
             family: family_named(fonts, "Ahem"),
             request_id: 1,
-        });
+        }));
         let RendererMsg::FontFamily {
             faces: Some(faces), ..
         } = reply(renderer, 1)
@@ -2246,10 +2569,10 @@ mod tests {
         assert_eq!(faces.name, "Ahem");
         assert_eq!(faces.faces.len(), 1);
         assert_eq!(faces.faces[0].index, 0);
-        host.on_message(RendererHostMsg::GetFontFiles {
+        host.on_message(routed(RendererHostMsg::GetFontFiles {
             files: vec![faces.faces[0].file],
             request_id: 2,
-        });
+        }));
         let RendererMsg::FontFiles { files, .. } = reply(renderer, 2) else {
             panic!("no files");
         };
@@ -2262,10 +2585,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(&file.map().expect("mapped")[..], &ahem[..]);
-        host.on_message(RendererHostMsg::GetFontFallback {
+        host.on_message(routed(RendererHostMsg::GetFontFallback {
             script: *b"Latn",
             request_id: 3,
-        });
+        }));
         assert!(matches!(
             reply(renderer, 3),
             RendererMsg::FontFallback { families, .. } if families.is_empty()
@@ -2296,21 +2619,21 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        host.on_message(RendererHostMsg::GetFontFamily {
+        host.on_message(routed(RendererHostMsg::GetFontFamily {
             family: fonts.names().families,
             request_id: 1,
-        });
+        }));
         refused(1);
         // No family answered yet: no file numbered.
-        host.on_message(RendererHostMsg::GetFontFiles {
+        host.on_message(routed(RendererHostMsg::GetFontFiles {
             files: vec![0],
             request_id: 2,
-        });
+        }));
         refused(2);
-        host.on_message(RendererHostMsg::GetFontFamily {
+        host.on_message(routed(RendererHostMsg::GetFontFamily {
             family: family_named(fonts, "Lato"),
             request_id: 3,
-        });
+        }));
         let RendererMsg::FontFamily {
             faces: Some(faces), ..
         } = reply(renderer, 3)
@@ -2318,41 +2641,157 @@ mod tests {
             panic!("no faces");
         };
         let file = faces.faces[0].file;
-        host.on_message(RendererHostMsg::GetFontFiles {
+        host.on_message(routed(RendererHostMsg::GetFontFiles {
             files: vec![file.checked_add(1).unwrap()],
             request_id: 4,
-        });
+        }));
         refused(4);
-        host.on_message(RendererHostMsg::GetFontFiles {
+        host.on_message(routed(RendererHostMsg::GetFontFiles {
             files: vec![file; 17],
             request_id: 5,
-        });
+        }));
         refused(5);
-        host.on_message(RendererHostMsg::GetFontFiles {
+        host.on_message(routed(RendererHostMsg::GetFontFiles {
             files: Vec::new(),
             request_id: 6,
-        });
+        }));
         refused(6);
-        host.on_message(RendererHostMsg::GetFontFallback {
+        host.on_message(routed(RendererHostMsg::GetFontFallback {
             script: *b"La1n",
             request_id: 7,
-        });
+        }));
         refused(7);
         // Sixteen of it is one message's worth.
-        host.on_message(RendererHostMsg::GetFontFiles {
+        host.on_message(routed(RendererHostMsg::GetFontFiles {
             files: vec![file; 16],
             request_id: 8,
-        });
+        }));
         assert!(matches!(
             reply(renderer, 8),
             RendererMsg::FontFiles { files, .. } if files.len() == 16 && files.iter().all(Option::is_some)
         ));
         host.fonts = None;
-        host.on_message(RendererHostMsg::GetFontFamily {
+        host.on_message(routed(RendererHostMsg::GetFontFamily {
             family: 0,
             request_id: 9,
-        });
+        }));
         refused(9);
         assert!(forwarded.try_recv().is_err());
+    }
+
+    #[test]
+    fn check_frame_sink_accepts_granted_sinks_and_refuses_unknown_or_bad_messages() {
+        let granted = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let unknown = FrameSinkId {
+            client_id: 2,
+            sink_id: 9,
+        };
+        let sinks: ViewSinks = Arc::new(Mutex::new(HashSet::from([granted])));
+
+        let ok = check_frame_sink(
+            &sinks,
+            ToSink {
+                frame_sink_id: granted,
+                msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+            },
+        );
+        assert!(matches!(
+            ok,
+            Ok((sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true))) if sink == granted
+        ));
+
+        let ungranted = check_frame_sink(
+            &sinks,
+            ToSink {
+                frame_sink_id: unknown,
+                msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+            },
+        );
+        assert_eq!(ungranted.err(), Some(BadMessageReason::UnknownFrameSink));
+
+        // Payload validation runs even on a granted sink (mismatched pixel
+        // length for a shared image is invalid).
+        let bad_payload = check_frame_sink(
+            &sinks,
+            ToSink {
+                frame_sink_id: granted,
+                msg: CompositorFrameSinkMsg::CreateSharedImage {
+                    mailbox: protocol::viz::Mailbox(1),
+                    size: gfx::Size::new(2, 2),
+                    pixels: protocol::SharedBuffer::from(bytes::Bytes::from(vec![0; 15])),
+                },
+            },
+        );
+        assert!(matches!(bad_payload, Err(BadMessageReason::FrameSink(_))));
+    }
+
+    #[test]
+    fn forwarding_modes_filter_all_gone_and_nothing() {
+        let ready = Ok(routed(RendererHostMsg::RendererReady));
+        let gone = Ok(routed(RendererHostMsg::RendererGone));
+        let bad: Result<Routed<RendererHostMsg>, BadMessageReason> =
+            Err(BadMessageReason::UnknownLoader);
+
+        assert!(Forwarding::passes(Forwarding::All as u8, &ready));
+        assert!(Forwarding::passes(Forwarding::All as u8, &gone));
+        assert!(Forwarding::passes(Forwarding::All as u8, &bad));
+
+        assert!(!Forwarding::passes(Forwarding::Gone as u8, &ready));
+        assert!(Forwarding::passes(Forwarding::Gone as u8, &gone));
+        assert!(!Forwarding::passes(Forwarding::Gone as u8, &bad));
+
+        assert!(!Forwarding::passes(Forwarding::Nothing as u8, &ready));
+        assert!(!Forwarding::passes(Forwarding::Nothing as u8, &gone));
+        assert!(!Forwarding::passes(Forwarding::Nothing as u8, &bad));
+    }
+
+    #[test]
+    fn script_engine_locks_on_commit_and_devtools_command_locks_to_javascript() {
+        let mut host = detached();
+        assert_eq!(host.script_engine(), None);
+        assert!(host.admits_script_engine(ScriptEngineKind::JavaScript));
+        assert!(host.admits_script_engine(ScriptEngineKind::Wasm));
+
+        // Locking to Wasm refuses JavaScript.
+        assert_eq!(host.set_script_engine(ScriptEngineKind::Wasm), Ok(()));
+        assert_eq!(host.script_engine(), Some(ScriptEngineKind::Wasm));
+        assert!(host.admits_script_engine(ScriptEngineKind::Wasm));
+        assert!(!host.admits_script_engine(ScriptEngineKind::JavaScript));
+        assert_eq!(
+            host.set_script_engine(ScriptEngineKind::JavaScript),
+            Err(ScriptEngineKind::Wasm)
+        );
+        host.kill();
+
+        // Sending a DevTools command before any commit implicitly locks the
+        // host to JavaScript so a subsequent Wasm commit swaps processes.
+        let mut host = detached();
+        let handle = host.handle_for(LocalFrameToken([5; 16]));
+        handle.send(RendererMsg::DevToolsAttach {
+            session: "s1".into(),
+            state: None,
+        });
+        assert_eq!(
+            host.script_engine(),
+            None,
+            "attaching a session alone does not lock the engine"
+        );
+        handle.send(RendererMsg::DevToolsMessage {
+            session: "s1".into(),
+            message: "{}".into(),
+            interrupt: false,
+        });
+        assert_eq!(host.script_engine(), Some(ScriptEngineKind::JavaScript));
+        assert!(host.admits_script_engine(ScriptEngineKind::JavaScript));
+        assert!(!host.admits_script_engine(ScriptEngineKind::Wasm));
+        assert_eq!(
+            host.set_script_engine(ScriptEngineKind::Wasm),
+            Err(ScriptEngineKind::JavaScript)
+        );
+        assert_eq!(host.set_script_engine(ScriptEngineKind::JavaScript), Ok(()));
+        host.kill();
     }
 }

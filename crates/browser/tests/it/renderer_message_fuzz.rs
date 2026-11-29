@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use base::AtomicSequenceNumber;
 use browser::{
-    BadMessageReason, ContentsEvent, NetworkContextParams, Profile, RendererLauncher,
-    StoragePartition, WebContents,
+    BadMessageReason, ContentsEvent, NetworkContextParams, Profile, RenderProcessHosts,
+    RendererLauncher, Route, StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use ipc::codec::{self, NoRegions};
@@ -56,13 +56,20 @@ fn partition() -> StoragePartition {
 
 static TABS: AtomicSequenceNumber<u32> = AtomicSequenceNumber::<u32>::starting_at(1 << 20);
 
-/// A tab whose renderer has nothing at its end, and its events.
-fn tab() -> (WebContents, Receiver<ContentsEvent>, Receiver<VizMsg>) {
+/// A tab whose renderer has nothing at its end, its host table, and its events.
+fn tab() -> (
+    WebContents,
+    RenderProcessHosts,
+    Receiver<ContentsEvent>,
+    Receiver<VizMsg>,
+) {
     let (viz, viz_rx) = unbounded();
     let (events, events_rx) = unbounded();
     let events = Arc::new(Mutex::new(events));
+    let mut hosts = RenderProcessHosts::new();
     let web_contents = WebContents::new(
         TabId(TABS.get_next()),
+        &mut hosts,
         browser::RendererFlags {
             test_fonts: true,
             web_tests: false,
@@ -85,25 +92,43 @@ fn tab() -> (WebContents, Receiver<ContentsEvent>, Receiver<VizMsg>) {
         }),
     )
     .expect("a tab with no renderer starts");
-    (web_contents, events_rx, viz_rx)
+    (web_contents, hosts, events_rx, viz_rx)
 }
 
 /// Does with an event what an embedder does.
-fn handle(web_contents: &mut WebContents, event: ContentsEvent, outcome: &mut Outcome) {
+fn handle(
+    web_contents: &mut WebContents,
+    hosts: &mut RenderProcessHosts,
+    event: ContentsEvent,
+    outcome: &mut Outcome,
+) {
     match event {
-        ContentsEvent::Renderer { renderer, msg } => {
-            if web_contents.is_current_renderer(renderer) {
-                web_contents.on_renderer_message(&msg);
+        ContentsEvent::Renderer {
+            renderer,
+            local_root,
+            msg,
+        } => match hosts.route(renderer, local_root, &msg) {
+            Route::LocalRoot { .. } | Route::Renderer(_) => {
+                if web_contents.is_current_renderer(renderer) {
+                    web_contents.on_renderer_message(hosts, &msg);
+                }
             }
-        }
+            Route::Bad(_, reason) => {
+                if web_contents.is_current_renderer(renderer) {
+                    outcome.refused.push(reason);
+                    web_contents.received_bad_message(hosts, reason);
+                }
+            }
+            Route::Retired | Route::Gone => {}
+        },
         ContentsEvent::BadMessage { renderer, reason } => {
             if web_contents.is_current_renderer(renderer) {
                 outcome.refused.push(reason);
-                web_contents.received_bad_message(reason);
+                web_contents.received_bad_message(hosts, reason);
             }
         }
-        ContentsEvent::NavigationStarted(_) => {}
-        event => web_contents.on_navigation_event(event),
+        ContentsEvent::NavigationStarted(_) | ContentsEvent::NavigationRefused { .. } => {}
+        event => web_contents.on_navigation_event(hosts, event),
     }
 }
 
@@ -126,7 +151,7 @@ fn url(bytes: &[u8]) -> String {
 /// One input: steps of an operation, a length (two bytes) and that many
 /// bytes.
 pub fn run(data: &[u8]) -> Outcome {
-    let (mut web_contents, events, _viz) = tab();
+    let (mut web_contents, mut hosts, events, _viz) = tab();
     let mut outcome = Outcome::default();
     let mut rest = data;
     while let [op, low, high, after @ ..] = rest {
@@ -135,14 +160,14 @@ pub fn run(data: &[u8]) -> Outcome {
         rest = after;
         match op % 16 {
             // The browser navigates.
-            12 | 13 => web_contents.navigate(url(bytes)),
+            12 | 13 => web_contents.navigate(&mut hosts, url(bytes)),
             // The renderer goes, as one whose channel is over.
-            14 => web_contents.deliver_renderer_gone(),
+            14 => web_contents.deliver_renderer_gone(&mut hosts),
             // What the network was asked comes back (that nothing is
             // there): waited for a moment, since it comes from its thread.
             15 => {
                 if let Ok(event) = events.recv_timeout(Duration::from_millis(20)) {
-                    handle(&mut web_contents, event, &mut outcome);
+                    handle(&mut web_contents, &mut hosts, event, &mut outcome);
                 }
             }
             // The renderer sends: what isn't a message its channel would
@@ -150,15 +175,15 @@ pub fn run(data: &[u8]) -> Outcome {
             _ => {
                 if let Ok(msg) = codec::decode::<RendererHostMsg>(bytes, &mut NoRegions) {
                     outcome.delivered += 1;
-                    web_contents.deliver_from_renderer(msg);
+                    web_contents.deliver_from_renderer(&mut hosts, msg);
                 }
             }
         }
         while let Ok(event) = events.try_recv() {
-            handle(&mut web_contents, event, &mut outcome);
+            handle(&mut web_contents, &mut hosts, event, &mut outcome);
         }
     }
-    web_contents.shutdown();
+    web_contents.shutdown(&mut hosts);
     outcome
 }
 

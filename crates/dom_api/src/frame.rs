@@ -13,25 +13,25 @@
 
 use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, TargetRoot, names};
 
-pub use protocol::FrameToken;
+pub use protocol::{DevToolsFrameToken, LocalFrameToken};
 
 use crate::ScriptHost;
 
 /// A browsing context's number, the engine's and its host's: the window
 /// its realm has changes as it navigates, the number stays. Outside the
-/// renderer a frame is known by its token instead (`FrameToken`), which
-/// the engine keeps with it.
+/// renderer a frame is known by its token instead ([`LocalFrameToken`]),
+/// which the engine keeps with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FrameId(pub u64);
 
 /// A new child frame's token: 128 random bits from the operating system,
 /// as the browser's main frame token is (Chromium's frame tokens are
 /// `base::UnguessableToken`s), so that a page can't guess another frame's.
-pub fn new_frame_token() -> FrameToken {
+pub fn new_frame_token() -> LocalFrameToken {
     let mut bytes = [0u8; 16];
     // Chromium can't go on without them either (BoringSSL aborts).
     getrandom::fill(&mut bytes).expect("the operating system gives random numbers");
-    FrameToken(bytes)
+    LocalFrameToken(bytes)
 }
 
 /// What a child browsing context navigates to (HTML's "process the iframe

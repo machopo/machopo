@@ -1266,7 +1266,7 @@ fn a_new_nodes_wrapper_is_of_its_documents_realm() {
 fn created(
     engine: &mut dom_js::V8Engine,
     before: &[dom_api::FrameId],
-) -> Vec<(dom_api::FrameId, dom_api::FrameToken)> {
+) -> Vec<(dom_api::FrameId, dom_api::LocalFrameToken)> {
     crate::child_frames(engine)
         .into_iter()
         .filter(|frame| !before.contains(frame))
@@ -1376,7 +1376,7 @@ fn a_frame_goes_with_its_token() {
 fn an_iframes_sandbox_goes_to_its_frame() {
     let mut engine = engine();
     let main = dom_api::new_frame_token();
-    engine.set_main_frame_token(main);
+    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let client = Client::default();
     engine.set_frame_client(Box::new(client.clone()));
     let told = || std::mem::take(&mut *client.0.borrow_mut());
@@ -1537,6 +1537,7 @@ impl dom_api::FrameClient for Client {
     fn child_frame_created(&mut self, made: &dom_api::ChildFrameMade<'_>, _dom: &dom::Dom) {
         let dom_api::ChildFrameMade {
             parent,
+            parent_devtools: _,
             frame,
             name,
             created_by_script,
@@ -1558,19 +1559,27 @@ impl dom_api::FrameClient for Client {
         ));
     }
 
-    fn frame_policy_changed(&mut self, frame: dom_api::FrameToken, sandbox: dom_api::SandboxFlags) {
+    fn frame_policy_changed(
+        &mut self,
+        frame: dom_api::LocalFrameToken,
+        sandbox: dom_api::SandboxFlags,
+    ) {
         self.0
             .borrow_mut()
             .push(format!("sandbox of {frame} {:#x}", sandbox.bits()));
     }
 
-    fn child_document_created(&mut self, frame: dom_api::FrameToken, document: dom::NodeId) {
+    fn child_document_created(
+        &mut self,
+        frame: dom_api::DevToolsFrameToken,
+        document: dom::NodeId,
+    ) {
         self.0
             .borrow_mut()
             .push(format!("document {} of {frame}", document.get()));
     }
 
-    fn frame_detached(&mut self, frame: dom_api::FrameToken) {
+    fn frame_detached(&mut self, frame: dom_api::LocalFrameToken) {
         self.0.borrow_mut().push(format!("detached {frame}"));
     }
 
@@ -1609,7 +1618,8 @@ impl dom_api::FrameClient for Client {
 #[test]
 fn the_frame_client_hears_of_a_child_frames_new_document() {
     let mut engine = engine();
-    engine.set_main_frame_token(dom_api::new_frame_token());
+    let main = dom_api::new_frame_token();
+    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let client = Client::default();
     engine.set_frame_client(Box::new(client.clone()));
     let told = || std::mem::take(&mut *client.0.borrow_mut());
@@ -1667,7 +1677,7 @@ fn the_frame_client_hears_of_a_child_frames_new_document() {
 fn the_frame_client_hears_of_frames_as_they_come_and_go() {
     let mut engine = engine();
     let main = dom_api::new_frame_token();
-    engine.set_main_frame_token(main);
+    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let client = Client::default();
     engine.set_frame_client(Box::new(client.clone()));
     let told = || std::mem::take(&mut *client.0.borrow_mut());
@@ -1759,7 +1769,8 @@ fn a_document_navigated_from_is_unloading_as_the_frames_in_it_unload() {
 #[test]
 fn the_navigations_sent_are_booked_on_their_frames() {
     let mut engine = engine();
-    engine.set_main_frame_token(dom_api::new_frame_token());
+    let main = dom_api::new_frame_token();
+    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let _client = crate::navigations::Navigations::numbering(&mut engine);
     let top = engine.top_frame();
     run(

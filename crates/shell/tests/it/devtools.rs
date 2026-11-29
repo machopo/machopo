@@ -126,7 +126,7 @@ fn every_frame_has_a_context_that_goes_with_its_document() {
     assert!(
         child["auxData"]["frameId"]
             .as_str()
-            .and_then(protocol::FrameToken::parse)
+            .and_then(protocol::DevToolsFrameToken::parse)
             .is_some(),
         "{child}"
     );

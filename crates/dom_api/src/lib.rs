@@ -166,11 +166,11 @@ pub use exception::{ApiError, DomException, ExceptionName, LEGACY_CODES, legacy_
 pub use fetch::{FetchedResponse, did_receive_response};
 pub use focus::{flush_autofocus_candidates, focus_fixup, set_initial_focus, set_page_focused};
 pub use frame::{
-    ChildNavigation, FrameId, FrameRequest, FrameToken, NavigationHere, NavigationRequest,
-    child_navigation_here, child_windows, document_sandbox, documents_in_tree_order,
-    frame_tree_walks_for_testing, iframe_sandbox, named_child_windows, navigate_child_to_fragment,
-    new_frame_token, note_blocked_script, origin, same_origin, scripting_disabled,
-    set_document_sandbox, update_elements,
+    ChildNavigation, DevToolsFrameToken, FrameId, FrameRequest, LocalFrameToken, NavigationHere,
+    NavigationRequest, child_navigation_here, child_windows, document_sandbox,
+    documents_in_tree_order, frame_tree_walks_for_testing, iframe_sandbox, named_child_windows,
+    navigate_child_to_fragment, new_frame_token, note_blocked_script, origin, same_origin,
+    scripting_disabled, set_document_sandbox, update_elements,
 };
 pub use history::{
     can_have_url_rewritten, fragment_target, indicated_element, restore_history,

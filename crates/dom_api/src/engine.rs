@@ -157,7 +157,7 @@ pub trait FrameClient {
     /// navigation. Nothing by default.
     fn frame_policy_changed(
         &mut self,
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
     ) {
         let _ = (frame, sandbox);
@@ -168,11 +168,11 @@ pub trait FrameClient {
     /// inspector and any of its script runs, as Chrome tells
     /// `Page.frameNavigated` as the navigation commits, before the
     /// frame's context comes.
-    fn child_document_created(&mut self, frame: crate::FrameToken, document: dom::NodeId);
+    fn child_document_created(&mut self, frame: crate::DevToolsFrameToken, document: dom::NodeId);
 
     /// Child frame `frame` gone, and the frames in it with it: its iframe
     /// removed, or the document it was in replaced.
-    fn frame_detached(&mut self, frame: crate::FrameToken);
+    fn frame_detached(&mut self, frame: crate::LocalFrameToken);
 
     /// `frame`'s document (`document`, its loader `loader`: DevTools'
     /// names for it), the top-level frame's if `top`, reached `event` of
@@ -182,7 +182,7 @@ pub trait FrameClient {
     /// Nothing by default.
     fn document_lifecycle(
         &mut self,
-        frame: crate::FrameToken,
+        frame: crate::DevToolsFrameToken,
         top: bool,
         document: dom::NodeId,
         loader: Option<dom::DocumentLoader>,
@@ -226,7 +226,7 @@ pub trait FrameClient {
     /// come, so the script that navigated it and the parser go on first,
     /// taking it then (`ScriptEngine::take_commit_here`: none if a
     /// navigation asked for since took its place). Nothing by default.
-    fn commit_here(&mut self, frame: crate::FrameToken) {
+    fn commit_here(&mut self, frame: crate::LocalFrameToken) {
         let _ = frame;
     }
 }
@@ -235,9 +235,11 @@ pub trait FrameClient {
 /// `FrameClient::child_frame_created`.
 #[derive(Debug, Clone, Copy)]
 pub struct ChildFrameMade<'a> {
-    /// The frame, and the frame its iframe is in: their tokens.
-    pub parent: crate::FrameToken,
-    pub frame: crate::FrameToken,
+    /// The frame, and the frame its iframe is in: their IPC tokens.
+    pub parent: crate::LocalFrameToken,
+    /// The parent's DevTools frame id (for `Page.frameAttached`).
+    pub parent_devtools: crate::DevToolsFrameToken,
+    pub frame: crate::LocalFrameToken,
     /// Its iframe's name then.
     pub name: &'a str,
     /// Script was running (Blink's `is_created_by_script`).
@@ -254,8 +256,8 @@ pub struct ChildFrameMade<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct ChildNavigationAsked<'a> {
     /// The frame navigated, and its parent: their tokens.
-    pub frame: Option<crate::FrameToken>,
-    pub parent: Option<crate::FrameToken>,
+    pub frame: Option<crate::LocalFrameToken>,
+    pub parent: Option<crate::LocalFrameToken>,
     /// The iframe.
     pub owner: &'a dom::NodeRoot,
     /// The document the frame shows now, and whether it is the initial
@@ -281,9 +283,9 @@ pub struct ChildNavigationAsked<'a> {
 pub struct NavigationAsked<'a> {
     /// The frame navigated: its token, the top-level frame's the
     /// browser's (none before the browser told it).
-    pub frame: Option<crate::FrameToken>,
+    pub frame: Option<crate::LocalFrameToken>,
     /// The frame whose script asked.
-    pub initiator: Option<crate::FrameToken>,
+    pub initiator: Option<crate::LocalFrameToken>,
     /// The frame navigated is the top-level one.
     pub top: bool,
     /// The document it shows now.
@@ -458,12 +460,12 @@ pub trait ScriptEngine: ParserHost {
     /// by; none for one the engine doesn't have (any more: it goes as its
     /// iframe does). The engine's frames are the one list of them (Blink's
     /// `FrameTree`): the host asks, keeping none of its own.
-    fn frame_token(&mut self, _frame: crate::FrameId) -> Option<crate::FrameToken> {
+    fn frame_token(&mut self, _frame: crate::FrameId) -> Option<crate::LocalFrameToken> {
         None
     }
 
     /// The child frame whose token is `token`, if the engine has it.
-    fn frame_of_token(&mut self, _token: crate::FrameToken) -> Option<crate::FrameId> {
+    fn frame_of_token(&mut self, _token: crate::LocalFrameToken) -> Option<crate::FrameId> {
         None
     }
 
@@ -1089,12 +1091,15 @@ pub trait ScriptEngine: ParserHost {
     /// each task. Not while script runs.
     fn set_idle(&mut self, idle: bool);
 
-    /// The top-level frame's token, the browser's: what DevTools calls it
-    /// (`Page.Frame`'s `id`), as it does a child frame by the token the
-    /// engine drew for it. Each realm is told to the engine's inspector
-    /// with its frame's as it is made: those of the top-level frame made
-    /// before this have none.
-    fn set_main_frame_token(&mut self, token: crate::FrameToken);
+    /// The top-level frame's tokens, the browser's: its instance token
+    /// (`local`, for IPC) and stable DevTools token (`devtools`, what
+    /// DevTools calls `Page.Frame`'s `id`). Each realm is told to the
+    /// engine's inspector with its frame's DevTools token as it is made.
+    fn set_main_frame_tokens(
+        &mut self,
+        local: crate::LocalFrameToken,
+        devtools: crate::DevToolsFrameToken,
+    );
 
     /// A DevTools session of the browser's `session` for the engine's
     /// frames, whose answers and events go to `send`, as JSON (V8's

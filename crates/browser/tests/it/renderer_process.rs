@@ -12,13 +12,14 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, Received};
 use ipc::platform::Channel;
 use net::test_server::Route;
+use protocol::LocalFrameToken;
 use protocol::control_channel::{ChannelLink, config, to_browser, to_renderer};
-use protocol::renderer::{RendererHostMsg, RendererMsg};
-use protocol::viz::{CompositorFrameSinkMsg, VizMsg};
+use protocol::renderer::{RendererHostMsg, RendererMsg, Routed};
+use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, ToSink, VizMsg};
 
 use crate::navigation::{
-    DrivenViz, RecordingGpu, SCRIPT_ENGINES, TIMEOUT, in_memory, next_commit, next_message,
-    tab_launched, tab_with_launcher,
+    DrivenViz, RecordingGpu, SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, next_commit,
+    next_message, tab_launched, tab_with_launcher,
 };
 
 /// Set in the test run that is to be a renderer.
@@ -45,10 +46,13 @@ fn child() {
             let _ = link.send(to_browser::HOST, "no message of a renderer's");
         }),
         Some("another's cookies") => rogue(|link| {
-            let cookie = RendererHostMsg::SetCookie {
-                loader: 999,
-                url: "https://example.test/".into(),
-                line: "a=b".into(),
+            let cookie = Routed {
+                local_root: None,
+                msg: RendererHostMsg::SetCookie {
+                    loader: 999,
+                    url: "https://example.test/".into(),
+                    line: "a=b".into(),
+                },
             };
             let _ = link.send(to_browser::HOST, &cookie);
         }),
@@ -69,12 +73,15 @@ fn child() {
                 } else {
                     format!("blob:{}/{TAKEN_BLOB_URL}", origin.ascii_serialization())
                 };
-                let msg = RendererHostMsg::RegisterBlobUrl {
-                    worker: None,
-                    loader,
-                    url,
-                    mime_type: "text/html".into(),
-                    bytes: b"<script>steal()</script>".into(),
+                let msg = Routed {
+                    local_root: None,
+                    msg: RendererHostMsg::RegisterBlobUrl {
+                        worker: None,
+                        loader,
+                        url,
+                        mime_type: "text/html".into(),
+                        bytes: b"<script>steal()</script>".into(),
+                    },
                 };
                 let _ = link.send(to_browser::HOST, &msg);
             })
@@ -87,11 +94,14 @@ fn child() {
                 protocol::network::RequestDestination::Empty,
             );
             request.mode = protocol::network::RequestMode::Cors;
-            let msg = RendererHostMsg::FetchResource {
-                request_id: 1,
-                worker: None,
-                loader,
-                request,
+            let msg = Routed {
+                local_root: None,
+                msg: RendererHostMsg::FetchResource {
+                    request_id: 1,
+                    worker: None,
+                    loader,
+                    request,
+                },
             };
             let _ = link.send(to_browser::HOST, &msg);
         }),
@@ -104,8 +114,29 @@ fn child() {
             | "a frame that can be right"),
         ) => {
             let msg = frame_sink_msg(role);
+            rogue_on_local_root(move |link, _, frame_sink_id| {
+                let _ = link.send(
+                    to_browser::FRAME_SINK,
+                    &ToSink {
+                        frame_sink_id,
+                        msg: msg.clone(),
+                    },
+                );
+            })
+        }
+        Some("an unknown frame sink") => {
+            let msg = frame_sink_msg("a frame that can be right");
             rogue(|link| {
-                let _ = link.send(to_browser::FRAME_SINK, &msg);
+                let _ = link.send(
+                    to_browser::FRAME_SINK,
+                    &ToSink {
+                        frame_sink_id: FrameSinkId {
+                            client_id: 999,
+                            sink_id: 999,
+                        },
+                        msg,
+                    },
+                );
             })
         }
         // Takes its end of the channel, then more memory until it is
@@ -156,6 +187,43 @@ fn rogue(send: impl FnOnce(&ChannelLink)) -> ! {
 /// registered, for the role that takes it.
 const TAKEN_BLOB_URL: &str = "taken";
 
+/// [`rogue`], that sends what `send` does once the browser creates its first
+/// local root (passing its `LocalFrameToken` and granted `FrameSinkId`).
+fn rogue_on_local_root(
+    send: impl Fn(&ChannelLink, LocalFrameToken, FrameSinkId) + Send + 'static,
+) -> ! {
+    struct OnLocalRoot<F> {
+        link: ChannelLink,
+        send: F,
+    }
+    impl<F: Fn(&ChannelLink, LocalFrameToken, FrameSinkId)> Handler<Channel> for OnLocalRoot<F> {
+        fn message(&mut self, mut received: Received<'_, Channel>) -> Result<(), BadMessage> {
+            if received.destination() == to_renderer::MAIN
+                && let Ok(Routed {
+                    msg:
+                        RendererMsg::CreateLocalRoot {
+                            local_root,
+                            frame_sink_id,
+                            ..
+                        },
+                    ..
+                }) = received.decode::<Routed<RendererMsg>>()
+            {
+                (self.send)(&self.link, local_root, frame_sink_id);
+            }
+            Ok(())
+        }
+    }
+    let channel = ipc::platform::inherited().expect("its end of the channel");
+    let (link, endpoint) = endpoint::endpoint(channel, config(false));
+    let (io, io_handle) = IoLoop::new().expect("a way to wait");
+    io_handle.serve(endpoint, OnLocalRoot { link, send });
+    std::thread::spawn(move || io.run());
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
 /// [`rogue`], that sends what `send` does once the browser commits a
 /// document in it: with the document's loader and URL, as a renderer that
 /// was taken over has them.
@@ -167,8 +235,10 @@ fn rogue_on_commit(send: impl Fn(&ChannelLink, u64, &str) + Send + 'static) -> !
     impl<F: Fn(&ChannelLink, u64, &str)> Handler<Channel> for OnCommit<F> {
         fn message(&mut self, mut received: Received<'_, Channel>) -> Result<(), BadMessage> {
             if received.destination() == to_renderer::MAIN
-                && let Ok(RendererMsg::CommitNavigation { loader, url, .. }) =
-                    received.decode::<RendererMsg>()
+                && let Ok(Routed {
+                    msg: RendererMsg::CommitNavigation { loader, url, .. },
+                    ..
+                }) = received.decode::<Routed<RendererMsg>>()
             {
                 (self.send)(&self.link, loader, &url);
             }
@@ -192,16 +262,36 @@ const ANSWERED_NONE: i32 = 7;
 /// and ends with [`ANSWERED_NONE`] once the browser answers that it has
 /// none, as a renderer's main thread waits for the answer.
 fn rogue_answered() -> ! {
-    struct Answered;
+    struct Answered {
+        link: ChannelLink,
+    }
     impl Handler<Channel> for Answered {
         fn message(&mut self, mut received: Received<'_, Channel>) -> Result<(), BadMessage> {
             if received.destination() == to_renderer::MAIN
-                && let Ok(RendererMsg::StorageAreaOpened {
-                    request_id: 1,
-                    area: None,
-                }) = received.decode::<RendererMsg>()
+                && let Ok(Routed { msg, .. }) = received.decode::<Routed<RendererMsg>>()
             {
-                std::process::exit(ANSWERED_NONE);
+                match msg {
+                    RendererMsg::CreateLocalRoot { local_root, .. } => {
+                        let _ = self.link.send(
+                            to_browser::HOST,
+                            &Routed {
+                                local_root: Some(local_root),
+                                msg: RendererHostMsg::OpenStorageArea {
+                                    frame: LocalFrameToken([7; 16]),
+                                    kind: protocol::renderer::StorageKind::Local,
+                                    request_id: 1,
+                                },
+                            },
+                        );
+                    }
+                    RendererMsg::StorageAreaOpened {
+                        request_id: 1,
+                        area: None,
+                    } => {
+                        std::process::exit(ANSWERED_NONE);
+                    }
+                    _ => {}
+                }
             }
             Ok(())
         }
@@ -209,16 +299,8 @@ fn rogue_answered() -> ! {
     let channel = ipc::platform::inherited().expect("its end of the channel");
     let (link, endpoint) = endpoint::endpoint(channel, config(false));
     let (io, io_handle) = IoLoop::new().expect("a way to wait");
-    io_handle.serve(endpoint, Answered);
+    io_handle.serve(endpoint, Answered { link });
     std::thread::spawn(move || io.run());
-    let _ = link.send(
-        to_browser::HOST,
-        &RendererHostMsg::OpenStorageArea {
-            frame: protocol::FrameToken([7; 16]),
-            kind: protocol::renderer::StorageKind::Local,
-            request_id: 1,
-        },
-    );
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
@@ -296,20 +378,23 @@ fn launching(role: &'static str) -> RendererLauncher {
 
 /// [`launching`], in `sandbox` when there is one.
 fn launching_in(role: &'static str, sandbox: Option<ipc::platform::Sandbox>) -> RendererLauncher {
-    RendererLauncher::Process(Arc::new(move || {
-        let mut command = Command::new(std::env::current_exe().expect("the test's own path"));
-        command
-            .args([
-                "--exact",
-                "renderer_process::child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(RENDERER, role);
-        let mut process = browser::RendererProcess::new(command);
-        process.sandbox.clone_from(&sandbox);
-        process
-    }))
+    RendererLauncher::Process {
+        start: Arc::new(move || {
+            let mut command = Command::new(std::env::current_exe().expect("the test's own path"));
+            command
+                .args([
+                    "--exact",
+                    "renderer_process::child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(RENDERER, role);
+            let mut process = browser::RendererProcess::new(command);
+            process.sandbox.clone_from(&sandbox);
+            process
+        }),
+        wasm_engine: false,
+    }
 }
 
 #[test]
@@ -380,7 +465,7 @@ fn a_document_longer_than_its_commit_carries_loads_in_a_renderer_process() {
 /// A tab with a renderer process and a Viz that has a GPU, played by the
 /// test.
 fn tab_with_a_gpu() -> (
-    browser::WebContents,
+    TestTab,
     crossbeam_channel::Receiver<browser::ContentsEvent>,
     DrivenViz,
     Arc<RecordingGpu>,
@@ -708,10 +793,7 @@ fn limited_memory(name: &str) -> ipc::platform::Sandbox {
 
 /// Waits for the tab's renderer to go by itself.
 #[cfg(windows)]
-fn gone(
-    web_contents: &mut browser::WebContents,
-    host_rx: &crossbeam_channel::Receiver<browser::ContentsEvent>,
-) {
+fn gone(web_contents: &mut TestTab, host_rx: &crossbeam_channel::Receiver<browser::ContentsEvent>) {
     loop {
         let msg = next_message(web_contents, host_rx, TIMEOUT).expect("the renderer goes");
         web_contents.on_renderer_message(&msg);
@@ -767,7 +849,7 @@ const KILLED: i32 = 9;
 
 /// The signal that ended the tab's renderer process, if one did.
 #[cfg(unix)]
-fn ended_by(web_contents: &browser::WebContents) -> Option<i32> {
+fn ended_by(web_contents: &TestTab) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     web_contents
         .renderer_exit()
@@ -831,9 +913,8 @@ fn a_renderer_process_that_hangs_crashes_when_told_to() {
 
 /// What the tab is told was wrong with what its renderer sent: the tab
 /// ends the renderer for it, as an embedder has it do.
-#[cfg(unix)]
 fn bad_message_of(
-    web_contents: &mut browser::WebContents,
+    web_contents: &mut TestTab,
     host_rx: &crossbeam_channel::Receiver<browser::ContentsEvent>,
 ) -> browser::BadMessageReason {
     loop {
@@ -1070,5 +1151,32 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
     };
     assert_eq!(from, sink);
     assert!(!web_contents.is_crashed());
+    web_contents.shutdown();
+}
+
+/// A renderer process sending a Viz frame on a `FrameSinkId` that was not
+/// granted to it is killed with `BadMessageReason::UnknownFrameSink`.
+#[test]
+fn a_renderer_process_sending_to_an_unknown_frame_sink_is_killed() {
+    let (mut web_contents, host_rx, viz_rx, _) = tab_with_launcher(
+        launching("an unknown frame sink"),
+        true,
+        false,
+        None,
+        gfx::SystemColors::DEFAULT,
+        Default::default(),
+        browser::NEW_CONTENT_RENDERING_DELAY,
+        in_memory(),
+    );
+    assert_eq!(
+        bad_message_of(&mut web_contents, &host_rx),
+        browser::BadMessageReason::UnknownFrameSink
+    );
+    assert!(web_contents.is_crashed());
+    let forwarded_to_viz: Vec<_> = viz_rx
+        .try_iter()
+        .filter(|msg| matches!(msg, VizMsg::FrameSink(..)))
+        .collect();
+    assert!(forwarded_to_viz.is_empty(), "{forwarded_to_viz:?}");
     web_contents.shutdown();
 }

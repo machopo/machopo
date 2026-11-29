@@ -516,9 +516,9 @@ struct Navigations(Rc<RefCell<Vec<(String, bool)>>>);
 impl dom_api::FrameClient for Navigations {
     fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
 
-    fn child_document_created(&mut self, _: dom_api::FrameToken, _: dom::NodeId) {}
+    fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: dom::NodeId) {}
 
-    fn frame_detached(&mut self, _: dom_api::FrameToken) {}
+    fn frame_detached(&mut self, _: dom_api::LocalFrameToken) {}
 
     fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
         self.0
@@ -543,7 +543,9 @@ impl dom_api::FrameClient for Navigations {
 #[test]
 fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
     let mut page = Page::new("none");
-    page.engine.set_main_frame_token(dom_api::new_frame_token());
+    let main = dom_api::new_frame_token();
+    page.engine
+        .set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let told = Navigations::default();
     page.engine.set_frame_client(Box::new(told.clone()));
     let document = page.document.clone();

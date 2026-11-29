@@ -16,7 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use base::SequenceNumber;
-use browser::{ContentsEvent, OpenUrlParams, WebContents};
+use browser::{
+    BadMessageReason, ContentsEvent, OpenUrlParams, RenderProcessHosts, RendererId, Route,
+    WebContents,
+};
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
     ClipNode, ClipNodeId, LayerId, LayerProperties, LayerTreeHost, LayerTreeSettings, PictureLayer,
@@ -225,9 +228,10 @@ struct WebView {
 /// window's makes their frame sinks known to Viz, as
 /// `HostFrameSinkManager` does, and forgets them).
 pub trait TabFactory {
-    fn create(&mut self, tab: TabId) -> Result<WebContents, String>;
+    fn create(&mut self, hosts: &mut RenderProcessHosts, tab: TabId)
+    -> Result<WebContents, String>;
     /// Shuts `contents` down: its tab was closed.
-    fn destroy(&mut self, contents: WebContents);
+    fn destroy(&mut self, hosts: &mut RenderProcessHosts, contents: WebContents);
 }
 
 pub struct BrowserView {
@@ -235,6 +239,8 @@ pub struct BrowserView {
     /// What the web views after the first show (as Chromium's docked
     /// DevTools are): not tabs.
     others: Vec<WebContents>,
+    /// Renderer processes owned by this window's tabs and other web views.
+    hosts: RenderProcessHosts,
     /// Without one, no new tab opens.
     factory: Option<Box<dyn TabFactory>>,
     /// The first shows the active tab.
@@ -326,6 +332,7 @@ impl BrowserView {
     /// images; with `None` they go to Viz as pixels, which it uploads.
     pub fn new(
         web_contents: WebContents,
+        hosts: RenderProcessHosts,
         viz: Sender<VizMsg>,
         gpu: Option<Arc<dyn ContextProvider>>,
         test_fonts: bool,
@@ -356,6 +363,7 @@ impl BrowserView {
         Self {
             tabs: TabStripModel::new(web_contents),
             others: Vec::new(),
+            hosts,
             factory: None,
             // Where the UI lays them out, once the window has a size.
             web_views: Vec::new(),
@@ -461,15 +469,39 @@ impl BrowserView {
         self.tabs.iter()
     }
 
+    /// The renderer process table backing this view's web contents.
+    pub fn hosts(&self) -> &RenderProcessHosts {
+        &self.hosts
+    }
+
+    /// Mutable access to the renderer process table, for embedders and tests
+    /// attaching additional non-tab web views (`add_web_view`).
+    pub fn hosts_mut(&mut self) -> &mut RenderProcessHosts {
+        &mut self.hosts
+    }
+
+    fn contents_and_hosts_mut(
+        &mut self,
+        tab: TabId,
+    ) -> Option<(&mut WebContents, &mut RenderProcessHosts)> {
+        let contents = self
+            .tabs
+            .iter_mut()
+            .chain(&mut self.others)
+            .find(|contents| contents.tab() == tab)?;
+        Some((contents, &mut self.hosts))
+    }
+
     /// Does `act` to the web contents of `tab` (any tab, not only the
     /// active one), then shows what changed, as the view's own commands
     /// do; `None` if there is no such tab.
     pub fn update_contents<R>(
         &mut self,
         tab: TabId,
-        act: impl FnOnce(&mut WebContents) -> R,
+        act: impl FnOnce(&mut WebContents, &mut RenderProcessHosts) -> R,
     ) -> Option<R> {
-        let result = act(self.contents_mut(tab)?);
+        let (contents, hosts) = self.contents_and_hosts_mut(tab)?;
+        let result = act(contents, hosts);
         self.sync_ui();
         // A debug URL may have changed what the tab shows (`about:crash`).
         self.update();
@@ -507,14 +539,14 @@ impl BrowserView {
         let Some(factory) = &mut self.factory else {
             return;
         };
-        let mut contents = match factory.create(tab) {
+        let mut contents = match factory.create(&mut self.hosts, tab) {
             Ok(contents) => contents,
             Err(e) => {
                 tracing::warn!("couldn't open a tab: {e}");
                 return;
             }
         };
-        contents.navigate("about:blank");
+        contents.navigate(&mut self.hosts, "about:blank");
         let index = self.tabs.append(contents);
         self.activate_tab(index);
         self.chrome.focus_omnibox();
@@ -559,7 +591,7 @@ impl BrowserView {
         let Some(factory) = &mut self.factory else {
             return;
         };
-        let mut contents = match factory.create(tab) {
+        let mut contents = match factory.create(&mut self.hosts, tab) {
             Ok(contents) => contents,
             Err(e) => {
                 tracing::warn!("couldn't open a tab: {e}");
@@ -573,7 +605,7 @@ impl BrowserView {
         if !foreground {
             contents.was_hidden();
         }
-        contents.navigate_opened(&params);
+        contents.navigate_opened(&mut self.hosts, &params);
         // After the opener and the tabs it opened before: each index one
         // of a tab, or one past the last.
         #[expect(
@@ -627,7 +659,7 @@ impl BrowserView {
     pub fn open_tab(&mut self, url: &str, background: bool) -> Option<TabId> {
         let tab = self.next_tab_id();
         let factory = self.factory.as_mut()?;
-        let mut contents = match factory.create(tab) {
+        let mut contents = match factory.create(&mut self.hosts, tab) {
             Ok(contents) => contents,
             Err(e) => {
                 tracing::warn!("couldn't open a tab: {e}");
@@ -639,9 +671,9 @@ impl BrowserView {
             contents.was_hidden();
         }
         if url == "about:blank" {
-            contents.navigate_initial(url);
+            contents.navigate_initial(&mut self.hosts, url);
         } else {
-            contents.navigate(url);
+            contents.navigate(&mut self.hosts, url);
         }
         if background {
             self.insert_hidden(self.tabs.count(), contents);
@@ -705,10 +737,10 @@ impl BrowserView {
             self.captured = None;
         }
         match &mut self.factory {
-            Some(factory) => factory.destroy(contents),
+            Some(factory) => factory.destroy(&mut self.hosts, contents),
             None => {
                 let mut contents = contents;
-                contents.shutdown();
+                contents.shutdown(&mut self.hosts);
             }
         }
         if was_active {
@@ -818,7 +850,7 @@ impl BrowserView {
     /// In the active tab, as if typed in the address field: the field
     /// lets go of the keys and shows where the tab goes.
     pub fn navigate(&mut self, url: &str) {
-        self.tabs.active_mut().navigate(url);
+        self.tabs.active_mut().navigate(&mut self.hosts, url);
         self.chrome.blur_omnibox();
         self.sync_ui();
         // A debug URL may have changed what the tab shows (`about:crash`).
@@ -1179,8 +1211,8 @@ impl BrowserView {
                         if pressed {
                             self.sad_tab.mouse_down(p, size);
                         } else if self.sad_tab.mouse_up(p, size) {
-                            if let Some(contents) = self.contents_mut(tab) {
-                                contents.reload();
+                            if let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) {
+                                contents.reload(hosts);
                             }
                             self.sync_ui();
                         }
@@ -1444,13 +1476,16 @@ impl BrowserView {
     pub fn run(&mut self, command: Command) {
         match command {
             Command::Back => {
-                self.tabs.active_mut().go_back();
+                self.tabs.active_mut().go_back(&mut self.hosts);
             }
             Command::Forward => {
-                self.tabs.active_mut().go_forward();
+                self.tabs.active_mut().go_forward(&mut self.hosts);
             }
-            Command::Reload => self.tabs.active_mut().reload(),
-            Command::ReloadBypassingCache => self.tabs.active_mut().reload_bypassing_cache(),
+            Command::Reload => self.tabs.active_mut().reload(&mut self.hosts),
+            Command::ReloadBypassingCache => self
+                .tabs
+                .active_mut()
+                .reload_bypassing_cache(&mut self.hosts),
             Command::FocusLocation => self.chrome.focus_omnibox(),
             Command::NewTab => self.new_tab(),
             Command::CloseTab => self.close_tab(self.tabs.active_index()),
@@ -1476,47 +1511,92 @@ impl BrowserView {
         self.update();
     }
 
-    /// An event of `tab`'s, on the UI thread: handed to the tab, and the
-    /// renderer's message returned, if it is one that counts (its renderer
-    /// the tab's, not one it ended or replaced).
+    /// An event from a renderer process or a tab's navigation, on the UI
+    /// thread: routed to the owning tab(s), returning the renderer messages
+    /// delivered to live renderers for automation observers.
     pub fn on_contents_event(
         &mut self,
-        tab: TabId,
+        tab: Option<TabId>,
         event: ContentsEvent,
-    ) -> Option<RendererHostMsg> {
+    ) -> Vec<(TabId, RendererHostMsg)> {
         match event {
-            ContentsEvent::Renderer { renderer, msg } => {
-                // A closed tab's renderer's go on (its `RendererGone` ends
-                // what waited for the tab): the tab has nothing left to be
-                // misled.
-                if self
-                    .contents(tab)
-                    .is_some_and(|contents| !contents.is_current_renderer(renderer))
-                {
-                    return None;
+            ContentsEvent::Renderer {
+                renderer,
+                local_root,
+                msg,
+            } => match self.hosts.route(renderer, local_root, &msg) {
+                Route::LocalRoot { tab, .. } => {
+                    if self
+                        .contents(tab)
+                        .is_some_and(|contents| contents.is_current_renderer(renderer))
+                    {
+                        self.on_renderer_message(tab, &msg);
+                        self.forget_replaced_renderer(tab);
+                        vec![(tab, msg)]
+                    } else {
+                        Vec::new()
+                    }
                 }
-                self.on_renderer_message(tab, &msg);
-                self.forget_replaced_renderer(tab);
-                Some(msg)
-            }
+                Route::Renderer(tabs) => {
+                    let mut delivered = Vec::new();
+                    for tab in tabs {
+                        if self
+                            .contents(tab)
+                            .is_some_and(|contents| contents.is_current_renderer(renderer))
+                        {
+                            self.on_renderer_message(tab, &msg);
+                            self.forget_replaced_renderer(tab);
+                            delivered.push((tab, msg.clone()));
+                        }
+                    }
+                    delivered
+                }
+                Route::Bad(tabs, reason) => {
+                    self.bad_message_on(tabs, renderer, reason);
+                    Vec::new()
+                }
+                Route::Retired | Route::Gone => Vec::new(),
+            },
             ContentsEvent::BadMessage { renderer, reason } => {
-                if let Some(contents) = self.contents_mut(tab)
-                    && contents.is_current_renderer(renderer)
-                {
-                    contents.received_bad_message(reason);
-                }
-                None
+                let tabs = self.hosts.tabs_of(renderer);
+                self.bad_message_on(tabs, renderer, reason);
+                Vec::new()
             }
             // For DevTools.
-            ContentsEvent::NavigationStarted(_) => None,
-            // A navigation's: its commit may be in another renderer.
+            ContentsEvent::NavigationStarted(_) => Vec::new(),
+            // A navigation's (or FirstFrame): its commit may be in another renderer.
             event => {
-                if let Some(contents) = self.contents_mut(tab) {
-                    contents.on_navigation_event(event);
+                let Some(tab) = tab else {
+                    return Vec::new();
+                };
+                if let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) {
+                    contents.on_navigation_event(hosts, event);
                 }
                 self.forget_replaced_renderer(tab);
-                None
+                Vec::new()
             }
+        }
+    }
+
+    /// Ends `renderer` for every tab in `tabs` that still uses it after a bad
+    /// message, clearing UI state owned by that renderer.
+    fn bad_message_on(&mut self, tabs: Vec<TabId>, renderer: RendererId, reason: BadMessageReason) {
+        let mut any = false;
+        for tab in tabs {
+            if let Some((contents, hosts)) = self.contents_and_hosts_mut(tab)
+                && contents.is_current_renderer(renderer)
+            {
+                contents.received_bad_message(hosts, reason);
+                self.cursors.remove(&tab);
+                if self.captured == Some(Target::WebView(tab)) {
+                    self.captured = None;
+                }
+                any = true;
+            }
+        }
+        if any {
+            self.sync_ui();
+            self.update();
         }
     }
 
@@ -1547,10 +1627,10 @@ impl BrowserView {
     /// A message from `tab`'s renderer, on the UI thread. A tab whose
     /// renderer has gone is closed (Chrome shows its sad tab instead).
     pub fn on_renderer_message(&mut self, tab: TabId, msg: &RendererHostMsg) {
-        let Some(contents) = self.contents_mut(tab) else {
+        let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) else {
             return;
         };
-        contents.on_renderer_message(msg);
+        contents.on_renderer_message(hosts, msg);
         let opened = contents.take_opened();
         for params in opened {
             self.open_from(tab, params);
@@ -1742,7 +1822,7 @@ impl BrowserView {
             .map(|view| {
                 let exit = self
                     .contents(view.contents)
-                    .and_then(WebContents::renderer_exit);
+                    .and_then(|contents| contents.renderer_exit(&self.hosts));
                 (view.bounds, view.radius, sad_tab::Reason::of(exit))
             })
             .collect();
@@ -1919,7 +1999,7 @@ impl BrowserView {
         )]
         let deadline = asked + browser::shutdown::LIMIT;
         for contents in self.tabs.iter_mut().chain(&mut self.others) {
-            let _ = contents.wait_for_shutdown(asked, deadline);
+            let _ = contents.wait_for_shutdown(&mut self.hosts, asked, deadline);
         }
     }
 }

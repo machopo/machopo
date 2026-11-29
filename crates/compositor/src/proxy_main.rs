@@ -3,8 +3,9 @@
 
 use crossbeam_channel::{Receiver, Sender};
 use gfx::PointF;
+use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, send_over, to_renderer};
-use protocol::renderer::CompositorMsg;
+use protocol::renderer::{CompositorMsg, Routed};
 
 use crate::layer_tree_host_impl::CommitState;
 use crate::proxy_impl::{ProxyImpl, ToMainThread};
@@ -14,7 +15,7 @@ use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, SwapPromise};
 /// the order it was posted, whichever thread posted it.
 pub(crate) enum CompositorTask {
     /// From Viz or the browser.
-    External(CompositorMsg),
+    External(Routed<CompositorMsg>),
     /// `ProxyImpl::InitializeImplOnImpl`: the impl side, made on the main
     /// thread with its frame sink and handed over.
     Initialize(Box<ProxyImpl>),
@@ -63,13 +64,18 @@ impl CompositorSender {
 
     /// Fails once the compositor thread has gone, or the way to it; the
     /// message is dropped.
-    pub fn send(&self, msg: CompositorMsg) -> Result<(), CompositorGone> {
+    pub fn send(
+        &self,
+        local_root: Option<LocalFrameToken>,
+        msg: CompositorMsg,
+    ) -> Result<(), CompositorGone> {
+        let routed = Routed { local_root, msg };
         match &self.0 {
             Way::Local(queue) => queue
-                .send(CompositorTask::External(msg))
+                .send(CompositorTask::External(routed))
                 .map_err(|_| CompositorGone),
             Way::Channel(link) => {
-                send_over(link, to_renderer::COMPOSITOR, &msg).map_err(|_| CompositorGone)
+                send_over(link, to_renderer::COMPOSITOR, &routed).map_err(|_| CompositorGone)
             }
         }
     }
@@ -96,32 +102,31 @@ impl CompositorReceiver {
         let CompositorReceiver { rx, tx } = self;
         drop(tx);
         let mut proxy: Option<ProxyImpl> = None;
+        // External messages can arrive before the main thread initializes its
+        // first `ProxyImpl`; keep them in order and deliver once initialized.
+        let mut early: Vec<Routed<CompositorMsg>> = Vec::new();
         while let Ok(task) = rx.recv() {
             let task = match task {
                 CompositorTask::Initialize(impl_side) => {
-                    proxy = Some(*impl_side);
+                    let impl_side = proxy.insert(*impl_side);
+                    for routed in early.drain(..) {
+                        dispatch_external(impl_side, routed.msg);
+                    }
                     continue;
                 }
                 CompositorTask::Shutdown => break,
                 task => task,
             };
             let Some(proxy) = proxy.as_mut() else {
-                tracing::warn!("compositor task before the impl side was initialized");
+                if let CompositorTask::External(routed) = task {
+                    early.push(routed);
+                } else {
+                    tracing::warn!("compositor task before the impl side was initialized");
+                }
                 continue;
             };
             match task {
-                CompositorTask::External(CompositorMsg::BeginFrame(args)) => {
-                    proxy.begin_frame(args)
-                }
-                CompositorTask::External(CompositorMsg::HandleInputEvent(event)) => {
-                    proxy.handle_input_event(event)
-                }
-                CompositorTask::External(CompositorMsg::ContextLost) => {
-                    proxy.did_lose_layer_tree_frame_sink()
-                }
-                CompositorTask::External(CompositorMsg::SharedImagePixelsReturned { mailbox }) => {
-                    proxy.shared_image_pixels_returned(mailbox)
-                }
+                CompositorTask::External(routed) => dispatch_external(proxy, routed.msg),
                 CompositorTask::Commit(state) => proxy.commit(*state),
                 CompositorTask::BeginMainFrameAborted => proxy.begin_main_frame_aborted(),
                 CompositorTask::SetNeedsBeginMainFrame(needs) => {
@@ -134,6 +139,17 @@ impl CompositorReceiver {
             }
         }
         tracing::debug!("compositor thread exiting");
+    }
+}
+
+fn dispatch_external(proxy: &mut ProxyImpl, msg: CompositorMsg) {
+    match msg {
+        CompositorMsg::BeginFrame(args) => proxy.begin_frame(args),
+        CompositorMsg::HandleInputEvent(event) => proxy.handle_input_event(event),
+        CompositorMsg::ContextLost => proxy.did_lose_layer_tree_frame_sink(),
+        CompositorMsg::SharedImagePixelsReturned { mailbox } => {
+            proxy.shared_image_pixels_returned(mailbox)
+        }
     }
 }
 
@@ -454,7 +470,9 @@ mod tests {
             sequence: 0,
             frame_time: 0.0,
         };
-        viz_sender.send(CompositorMsg::BeginFrame(args)).unwrap();
+        viz_sender
+            .send(None, CompositorMsg::BeginFrame(args))
+            .unwrap();
         assert_eq!(
             main.recv_timeout(TIMEOUT),
             Ok(ToMainThread::BeginMainFrame { args, scroll: None }),
@@ -481,7 +499,7 @@ mod tests {
             )
         };
         viz_sender
-            .send(CompositorMsg::HandleInputEvent(click()))
+            .send(None, CompositorMsg::HandleInputEvent(click()))
             .unwrap();
         assert_eq!(
             main.recv_timeout(TIMEOUT),
@@ -498,13 +516,16 @@ mod tests {
         // The GPU lost, as the browser tells it: the compositor thread asks
         // for a `BeginFrame` and draws. (The layer is of one color: no tile
         // was on the GPU.)
-        viz_sender.send(CompositorMsg::ContextLost).unwrap();
+        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
         assert_eq!(viz.recv_timeout(TIMEOUT), Ok(ToViz::NeedsBeginFrame(true)));
         viz_sender
-            .send(CompositorMsg::BeginFrame(BeginFrameArgs {
-                sequence: 1,
-                frame_time: 16.0,
-            }))
+            .send(
+                None,
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 1,
+                    frame_time: 16.0,
+                }),
+            )
             .unwrap();
         assert!(matches!(viz.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
 
@@ -512,9 +533,55 @@ mod tests {
         thread.join().unwrap();
         assert!(
             viz_sender
-                .send(CompositorMsg::BeginFrame(args))
+                .send(None, CompositorMsg::BeginFrame(args))
                 .is_err_and(|e| e == CompositorGone),
             "the compositor thread has gone"
         );
+    }
+
+    #[test]
+    fn external_messages_before_initialize_are_replayed_once_initialized() {
+        let (viz_tx, viz) = unbounded();
+        let (main_tx, main) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let click = InputEvent::mouse_down(
+            1.0,
+            2.0,
+            MouseButton::Left,
+            protocol::input::Modifiers::NONE,
+        );
+        // Sent before `LayerTreeHost::new_threaded` posts `Initialize`.
+        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
+        viz_sender
+            .send(None, CompositorMsg::HandleInputEvent(click.clone()))
+            .unwrap();
+
+        let host = LayerTreeHost::new_threaded(
+            LayerTreeSettings::default(),
+            Box::new(ChannelSink(viz_tx)),
+            &compositor,
+            move |task| main_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+        let thread = std::thread::Builder::new()
+            .name("Compositor".into())
+            .spawn(move || compositor.run())
+            .unwrap();
+
+        // Both pre-`Initialize` messages are replayed in order once initialized.
+        assert_eq!(viz.recv_timeout(TIMEOUT), Ok(ToViz::NeedsBeginFrame(true)));
+        assert_eq!(
+            main.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::Input {
+                event: click,
+                attribution: crate::proxy_impl::InputAttribution::TargetedFrame(None),
+                document: None,
+                scroll: None,
+                dispatch: InputDispatch::Blocking { cancelable: true },
+            })
+        );
+
+        drop(host);
+        thread.join().unwrap();
     }
 }

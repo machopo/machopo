@@ -48,9 +48,9 @@ use winit::window::{CursorIcon, Theme, Window, WindowId, WindowLevel};
 /// Events posted to the UI thread from other threads.
 #[derive(Debug)]
 enum ShellEvent {
-    /// From a tab's renderer, or its navigation. Boxed: a navigation's
+    /// From a renderer process, or a tab's navigation. Boxed: a navigation's
     /// response is much bigger than the other events.
-    FromContents(TabId, Box<ContentsEvent>),
+    FromContents(Option<TabId>, Box<ContentsEvent>),
     /// The GPU was lost, and Viz has a new one: the toolbar's tiles go on
     /// it again.
     ContextLost,
@@ -757,6 +757,9 @@ impl ApplicationHandler<ShellEvent> for App {
             _ => {}
         }
         running.apply();
+        if let Some(session) = self.session.as_mut() {
+            session.sync(&running.browser);
+        }
         if running.browser.view().close_requested() {
             self.exit(event_loop);
         }
@@ -777,19 +780,17 @@ impl ApplicationHandler<ShellEvent> for App {
         let Some(running) = &mut self.running else {
             return;
         };
-        let (tab, msg) = match event {
+        let messages = match event {
             ShellEvent::FromContents(tab, event) => {
                 let event = *event;
                 // A navigation's, to DevTools before the tab goes on with it.
-                if !matches!(event, ContentsEvent::Renderer { .. })
+                if let Some(tab) = tab
+                    && !matches!(event, ContentsEvent::Renderer { .. })
                     && let Some(session) = self.session.as_mut()
                 {
                     session.on_contents_event(tab, &event, &running.browser);
                 }
-                let Some(msg) = running.browser.view_mut().on_contents_event(tab, event) else {
-                    return;
-                };
-                (tab, msg)
+                running.browser.view_mut().on_contents_event(tab, event)
             }
             ShellEvent::ContextLost => {
                 running.browser.view_mut().did_lose_context();
@@ -854,7 +855,13 @@ impl ApplicationHandler<ShellEvent> for App {
             }
         };
         if let Some(session) = self.session.as_mut() {
-            session.on_renderer_message(tab, &msg, &running.browser);
+            if messages.is_empty() {
+                session.sync(&running.browser);
+            } else {
+                for (tab, msg) in messages {
+                    session.on_renderer_message(tab, &msg, &running.browser);
+                }
+            }
         }
         if running.browser.view().close_requested() {
             return self.exit(event_loop);

@@ -4,9 +4,7 @@
 //! the WHATWG Encoding standard.
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252, X_USER_DEFINED};
-
-/// How far `<meta charset>` (and `<meta name="script">`) is looked for.
-pub const PRESCAN_BYTES: usize = 1024;
+pub use protocol::prescan::{PRESCAN_BYTES, declares_wasm_scripts, prescan_metas};
 
 /// A document's text as its body comes (Blink's `TextResourceDecoder`, which
 /// the document's parser feeds as the bytes come): in the encoding its start
@@ -195,74 +193,6 @@ fn prescan(bytes: &[u8]) -> Option<&'static Encoding> {
     prescan_metas(bytes, meta_charset)
 }
 
-/// Whether a document declares its scripts wasm: a
-/// `<meta name="script" content="wasm">` in its first 1024 bytes, found as
-/// the encoding's `<meta>` is (the document's engine is chosen before it
-/// is parsed). The values ASCII case-insensitively.
-pub fn declares_wasm_scripts(body: &[u8]) -> bool {
-    prescan_metas(&body[..body.len().min(PRESCAN_BYTES)], |attributes| {
-        let value = |name: &[u8]| {
-            attributes
-                .iter()
-                .find(|(attribute, _)| attribute == name)
-                .map(|(_, value)| value.as_slice())
-        };
-        (value(b"name") == Some(b"script") && value(b"content") == Some(b"wasm")).then_some(())
-    })
-    .is_some()
-}
-
-/// The walk of HTML's prescan, for any `<meta>` looked for before parsing:
-/// skips comments and the attributes of other tags, and gives `found` each
-/// `<meta>`'s attributes in order (lowercased name and value, as HTML's
-/// "get an attribute" reads them), until it returns something.
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "`i` is a position in `bytes`, moved past what was found in it: at most its length (a slice's, <= isize::MAX) and a few bytes"
-)]
-pub fn prescan_metas<T>(
-    bytes: &[u8],
-    mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,
-) -> Option<T> {
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &bytes[i..];
-        if rest.starts_with(b"<!--") {
-            // The comment ends at the first `-->`, which may share its
-            // dashes with the `<!--` (`<!-->`).
-            i += 2 + find(&rest[2..], b"-->")? + 3;
-        } else if starts_with_ignore_case(rest, b"<meta")
-            && rest.get(5).is_some_and(|&b| is_space(b) || b == b'/')
-        {
-            i += 5;
-            let mut attributes = Vec::new();
-            while let Some(attribute) = attribute(bytes, &mut i) {
-                attributes.push(attribute);
-            }
-            if let Some(result) = found(&attributes) {
-                return Some(result);
-            }
-        } else if rest.len() >= 2
-            && rest[0] == b'<'
-            && (rest[1].is_ascii_alphabetic()
-                || (rest[1] == b'/' && rest.get(2).is_some_and(u8::is_ascii_alphabetic)))
-        {
-            // Another tag: skip its name and attributes, so a `<meta` in
-            // an attribute value doesn't count.
-            i += 1;
-            while i < bytes.len() && !is_space(bytes[i]) && bytes[i] != b'>' {
-                i += 1;
-            }
-            while attribute(bytes, &mut i).is_some() {}
-        } else if rest.starts_with(b"<!") || rest.starts_with(b"</") || rest.starts_with(b"<?") {
-            i += find(rest, b">")? + 1;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
 /// The encoding one `<meta>` declares, from its attributes.
 fn meta_charset(attributes: &[(Vec<u8>, Vec<u8>)]) -> Option<&'static Encoding> {
     let mut seen: Vec<&[u8]> = Vec::new();
@@ -305,73 +235,6 @@ fn meta_charset(attributes: &[(Vec<u8>, Vec<u8>)]) -> Option<&'static Encoding> 
     })
 }
 
-/// HTML's "get an attribute": `(lowercased name, value)`, or `None` at the
-/// end of the tag. Leaves `i` after the attribute.
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "`i` steps over bytes it has read from `bytes`: at most its length (a slice's, <= isize::MAX) and one"
-)]
-fn attribute(bytes: &[u8], i: &mut usize) -> Option<(Vec<u8>, Vec<u8>)> {
-    while *i < bytes.len() && (is_space(bytes[*i]) || bytes[*i] == b'/') {
-        *i += 1;
-    }
-    if *i >= bytes.len() || bytes[*i] == b'>' {
-        return None;
-    }
-    let mut name = Vec::new();
-    loop {
-        let &b = bytes.get(*i)?;
-        if b == b'=' && !name.is_empty() {
-            break;
-        }
-        if is_space(b) {
-            // Spaces may come before the `=`.
-            while bytes.get(*i).is_some_and(|&b| is_space(b)) {
-                *i += 1;
-            }
-            if bytes.get(*i) != Some(&b'=') {
-                return Some((name, Vec::new()));
-            }
-            break;
-        }
-        if b == b'/' || b == b'>' {
-            return Some((name, Vec::new()));
-        }
-        name.push(b.to_ascii_lowercase());
-        *i += 1;
-    }
-    // At the `=`.
-    *i += 1;
-    while bytes.get(*i).is_some_and(|&b| is_space(b)) {
-        *i += 1;
-    }
-    let mut value = Vec::new();
-    match bytes.get(*i) {
-        Some(&quote @ (b'"' | b'\'')) => {
-            *i += 1;
-            loop {
-                let &b = bytes.get(*i)?;
-                *i += 1;
-                if b == quote {
-                    return Some((name, value));
-                }
-                value.push(b.to_ascii_lowercase());
-            }
-        }
-        Some(b'>') => return Some((name, value)),
-        None => return None,
-        _ => {}
-    }
-    while let Some(&b) = bytes.get(*i) {
-        if is_space(b) || b == b'>' {
-            break;
-        }
-        value.push(b.to_ascii_lowercase());
-        *i += 1;
-    }
-    Some((name, value))
-}
-
 /// HTML's "extracting a character encoding from a meta element", for
 /// `content="text/html; charset=..."`.
 #[expect(
@@ -412,10 +275,6 @@ fn charset_from_content(content: &[u8]) -> Option<&'static Encoding> {
 
 fn is_space(b: u8) -> bool {
     matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
-}
-
-fn starts_with_ignore_case(bytes: &[u8], prefix: &[u8]) -> bool {
-    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

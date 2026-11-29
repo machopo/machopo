@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use browser::{
-    ContentsEventCallback, NetworkContextParams, RendererFlags, StoragePartition, WebContents,
+    ContentsEventCallback, NetworkContextParams, RenderProcessHosts, RendererFlags,
+    StoragePartition, WebContents,
 };
 use crossbeam_channel::Sender;
 use gfx::Size;
@@ -112,8 +113,9 @@ impl BrowserWindow {
             partition: partition.clone(),
             on_message: Arc::new(Mutex::new(on_message)),
         };
+        let mut hosts = RenderProcessHosts::new();
         // Registered with Viz before it starts: the message waits for it.
-        let web_contents = tabs.create(TabId(0))?;
+        let web_contents = tabs.create(&mut hosts, TabId(0))?;
 
         // The browser's own frame is the root; it embeds the active tab's.
         // Each tab's renderer asks Viz for `BeginFrame`s; the browser's UI
@@ -129,6 +131,7 @@ impl BrowserWindow {
 
         let mut view = BrowserView::new(
             web_contents,
+            hosts,
             viz_tx.clone(),
             gpu,
             options.test_fonts,
@@ -205,10 +208,15 @@ struct WindowTabs {
 }
 
 impl TabFactory for WindowTabs {
-    fn create(&mut self, tab: TabId) -> Result<WebContents, String> {
+    fn create(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        tab: TabId,
+    ) -> Result<WebContents, String> {
         let on_message = self.on_message.clone();
         let contents = WebContents::new(
             tab,
+            hosts,
             self.flags.clone(),
             self.launcher.clone(),
             self.viz.clone(),
@@ -227,9 +235,9 @@ impl TabFactory for WindowTabs {
         Ok(contents)
     }
 
-    fn destroy(&mut self, mut contents: WebContents) {
+    fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
         let sink = contents.frame_sink_id();
-        contents.shutdown();
+        contents.shutdown(hosts);
         let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
     }
 }
@@ -270,14 +278,15 @@ mod tests {
             .unwrap(),
             on_message: Arc::new(Mutex::new(Box::new(|_, _| {}))),
         };
-        let contents = tabs.create(TabId(3)).unwrap();
+        let mut hosts = RenderProcessHosts::new();
+        let contents = tabs.create(&mut hosts, TabId(3)).unwrap();
         let sink = contents.frame_sink_id();
         assert!(
             viz_rx
                 .try_iter()
                 .any(|msg| matches!(msg, VizMsg::RegisterFrameSinkId(id, _) if id == sink))
         );
-        tabs.destroy(contents);
+        tabs.destroy(&mut hosts, contents);
         assert!(
             viz_rx
                 .try_iter()

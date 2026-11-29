@@ -6,16 +6,18 @@ use std::time::{Duration, Instant};
 
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
-    CompositorScrollDelta, DocumentId, InputDispatch, LayerTreeHost, LayerTreeSettings, ProxyMain,
-    SwapPromise, ToMainThread,
+    CompositorReceiver, CompositorScrollDelta, DocumentId, InputDispatch, LayerTreeHost,
+    LayerTreeSettings, SwapPromise, ToMainThread,
 };
 use dom::NavigationType;
 use gfx::{PointF, RectF, SizeF};
 use protocol::control_channel::BrowserSender;
 use protocol::input::{InputEvent, Modifiers};
 use protocol::network::{LoadResult, RedirectInfo};
+use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{HistoryEntryParams, RendererHostMsg, RendererMsg, VisualProperties};
-use protocol::viz::{BeginFrameArgs, CompositorFrameSinkSender};
+use protocol::viz::{BeginFrameArgs, CompositorFrameSinkSender, FrameSinkId};
+use protocol::{DevToolsFrameToken, LocalFrameToken};
 use url::Url;
 
 use layout::TextContext;
@@ -52,9 +54,9 @@ pub struct RendererEndpoints {
     /// [`crate::channel`]).
     pub from_browser: RendererReceiver,
     pub to_browser: BrowserSender,
-    /// `CompositorFrameSink` to Viz, bound to the renderer's `FrameSinkId`
-    /// by the browser. cc submits frames directly to Viz, not through the
-    /// browser, as in Chromium.
+    /// Unbound `CompositorFrameSink` factory/channel to Viz; each local root
+    /// binds its `FrameSinkId` when `CreateLocalRoot` arrives. cc submits
+    /// frames directly to Viz, not through the browser, as in Chromium.
     pub viz: CompositorFrameSinkSender,
     /// Whether Viz has a GPU for the renderer's shared images (Chromium's
     /// GPU channel, which the browser establishes for the renderer): the
@@ -237,10 +239,9 @@ impl MainThreadTerminator {
     }
 }
 
-/// Spawns the renderer's threads: the compositor thread (`Compositor`,
-/// as `RenderThreadImpl::InitializeCompositorThread` does) and the main
-/// thread (`CrRendererMain`), which owns the other and stops it when it
-/// exits. The handle is the main thread's.
+/// Spawns the renderer's main thread (`CrRendererMain`), which creates the
+/// compositor thread (`Compositor`) when `CreateLocalRoot` arrives and stops
+/// it when it exits. The handle is the main thread's.
 ///
 /// `system_fonts`: where the text gets the system's fonts (none of it with
 /// `flags.test_fonts`).
@@ -261,64 +262,6 @@ pub fn spawn_renderer_main_thread(
         scheduler,
         compositor,
     } = from_browser;
-    // For the compositor thread to post to the main thread.
-    let to_main = scheduler.clone();
-    // The impl side, with the frame sink to Viz, goes to the compositor
-    // thread; it asks the main thread for main frames, and passes on the
-    // input it doesn't handle, on the main queue, and acknowledges what it
-    // handles to the browser itself.
-    // Tiles go to the GPU by messages to Viz, on the same channel as the
-    // frames that show them, if Viz has a GPU to put them on.
-    // From a process of the renderer's own a tile is drawn in a region
-    // of the channel's, where there is a free one, so its pixels cross
-    // without being copied.
-    let shared_images = gpu.then(|| {
-        let viz = viz.clone();
-        let regions = viz.clone();
-        compositor::SharedImages::with_regions(
-            move |msg| {
-                let _ = viz.send(msg);
-            },
-            move |len| regions.take_region(len),
-        )
-    });
-    let frame_sink = ChannelLayerTreeFrameSink::new(viz);
-    let defaults = LayerTreeSettings::default();
-    // The input on its way to the main thread, counted as it is posted.
-    let pending_input = PendingUserInput::default();
-    let posted_input = pending_input.clone();
-    let layer_tree_host = LayerTreeHost::new_threaded(
-        LayerTreeSettings {
-            wait_for_all_pipeline_stages_before_draw: flags
-                .wait_for_all_pipeline_stages_before_draw,
-            shared_images,
-            num_raster_threads: flags
-                .num_raster_threads
-                .unwrap_or(defaults.num_raster_threads),
-            tile_memory_limit: flags
-                .tile_memory_limit
-                .unwrap_or(defaults.tile_memory_limit),
-            ..defaults
-        },
-        Box::new(frame_sink),
-        &compositor,
-        move |task| {
-            if let ToMainThread::Input {
-                event,
-                attribution,
-                document,
-                ..
-            } = &task
-            {
-                posted_input.enqueue(Pending::of(event, *attribution, *document));
-            }
-            to_main.post_compositor(task);
-        },
-        to_browser.clone(),
-    );
-    let compositor_thread = std::thread::Builder::new()
-        .name("Compositor".into())
-        .spawn(move || compositor.run())?;
     std::thread::Builder::new()
         .name("CrRendererMain".into())
         // As a renderer's main thread has on Linux (8 MiB, Chrome's): style,
@@ -329,9 +272,10 @@ pub fn spawn_renderer_main_thread(
         .spawn(move || {
             let mut thread = RenderThread::new(
                 to_browser,
+                viz,
+                gpu,
                 scheduler.clone(),
-                layer_tree_host,
-                pending_input,
+                compositor,
                 flags,
                 script_engine,
                 terminator,
@@ -344,11 +288,23 @@ pub fn spawn_renderer_main_thread(
             // stops the compositor thread; wait for it to finish. The
             // browser hears we are gone when the last sender of the channel
             // to it (ours, or the compositor's in a swap promise) is dropped.
+            let compositor_thread = thread.compositor_thread.take();
             drop(thread);
-            if compositor_thread.join().is_err() {
+            if let Some(compositor_thread) = compositor_thread
+                && compositor_thread.join().is_err()
+            {
                 tracing::error!("compositor thread panicked");
             }
         })
+}
+
+/// Settings for `LayerTreeHost::new_threaded`, held until `CreateLocalRoot`
+/// creates the widget and spawns the compositor thread.
+#[derive(Clone, Copy)]
+struct CompositorFlags {
+    wait_for_all_pipeline_stages_before_draw: bool,
+    num_raster_threads: Option<usize>,
+    tile_memory_limit: Option<u64>,
 }
 
 /// The session history's new entries the renderer made itself and told
@@ -406,9 +362,22 @@ struct RenderThread {
     /// The dedicated workers its documents made (`worker_thread`): the
     /// engine starts them through its host of them.
     workers: Rc<crate::worker_thread::Workers>,
+    /// Unbound browser sender for process-level messages and binding per local
+    /// root when `CreateLocalRoot` arrives.
+    process_to_browser: BrowserSender,
+    /// Browser sender bound to the current local root once `CreateLocalRoot`
+    /// arrives.
     to_browser: BrowserSender,
-    /// The widget, until the first document's frame takes it: the frame's
-    /// from then on (`widget`).
+    /// Unbound Viz frame sink factory/channel; bound per local root.
+    viz: CompositorFrameSinkSender,
+    gpu: bool,
+    compositor_flags: CompositorFlags,
+    /// Compositor queue receiver, taken when `CreateLocalRoot` spawns the
+    /// compositor thread.
+    compositor: Option<CompositorReceiver>,
+    id_prefix: u64,
+    /// The widget, created on `CreateLocalRoot`, until the first document's
+    /// frame takes it: the frame's from then on (`widget`).
     widget: Option<FrameWidget>,
     visual_properties: VisualProperties,
     /// The clock's time the last `BeginMainFrame` came at: the next is
@@ -569,6 +538,10 @@ struct RenderThread {
     /// The page's log and DevTools' `Log` domain (Blink's
     /// `ConsoleMessageStorage` and `InspectorLogAgent`).
     log_agent: Rc<log_agent::LogAgent>,
+    /// Compositor thread handle once spawned by `CreateLocalRoot`. Kept last so
+    /// `widget` and `engine` drop (sending `CompositorTask::Shutdown`) before
+    /// it.
+    compositor_thread: Option<JoinHandle<()>>,
 }
 
 /// The nodes DevTools' `DOM` agent keeps go before the engine's DOM: the
@@ -588,9 +561,10 @@ impl RenderThread {
     #[allow(clippy::too_many_arguments)]
     fn new(
         to_browser: BrowserSender,
+        viz: CompositorFrameSinkSender,
+        gpu: bool,
         scheduler: Arc<MainThreadScheduler>,
-        layer_tree_host: LayerTreeHost<ProxyMain>,
-        pending_input: PendingUserInput,
+        compositor: CompositorReceiver,
         flags: RendererFlags,
         script_engine: ScriptEngineFactory,
         terminator: Option<MainThreadTerminator>,
@@ -623,6 +597,12 @@ impl RenderThread {
         let devtools_states = Rc::new(devtools::SessionStates::new(to_browser.clone()));
         tracing::info!(raster = raster::BACKEND, "renderer main thread up");
         let _ = to_browser.send(RendererHostMsg::RendererReady);
+        let compositor_flags = CompositorFlags {
+            wait_for_all_pipeline_stages_before_draw: flags
+                .wait_for_all_pipeline_stages_before_draw,
+            num_raster_threads: flags.num_raster_threads,
+            tile_memory_limit: flags.tile_memory_limit,
+        };
         Self {
             text: match system_fonts {
                 _ if flags.test_fonts => TextContext::new(true),
@@ -650,8 +630,14 @@ impl RenderThread {
                 crate::worker_thread::Owner::Main,
                 crate::worker_thread::WorkerLoaders::Documents,
             )),
+            process_to_browser: to_browser.clone(),
             to_browser,
-            widget: Some(FrameWidget::new(layer_tree_host)),
+            viz,
+            gpu,
+            compositor_flags,
+            compositor: Some(compositor),
+            id_prefix,
+            widget: None,
             visual_properties: VisualProperties::default(),
             last_main_frame: 0.0,
             idle_period_end: None,
@@ -685,7 +671,7 @@ impl RenderThread {
             page_focused: false,
             own_history_entries: OwnHistoryEntries::default(),
             retried_blocked_scripts: false,
-            pending_input,
+            pending_input: PendingUserInput::default(),
             clock: Clock::new(),
             script_engine,
             terminator,
@@ -704,6 +690,7 @@ impl RenderThread {
             engine: None,
             engine_is_wasm: false,
             render_frames: render_frame::RenderFrames::default(),
+            compositor_thread: None,
         }
     }
 
@@ -828,8 +815,8 @@ impl RenderThread {
         self.start_css_refetches();
         // What DevTools' overlay shows follows its node at each frame,
         // and draws once it changes.
-        if self.overlay_agent.showing()
-            || self.overlay_agent.version() != self.widget().overlay_version
+        if let Some(overlay_version) = self.widget_opt().map(|w| w.overlay_version)
+            && (self.overlay_agent.showing() || self.overlay_agent.version() != overlay_version)
         {
             self.request_main_frame();
         }
@@ -899,14 +886,15 @@ impl RenderThread {
         // Running transitions and CSS animations move on at each frame
         // (script played or canceled one).
         let animations = self.animations_want_frames();
-        let needs = self.widget().needs_begin_main_frame
-            || animation_frames
+        let extra = animation_frames
             || self.resize_loop_error
             || animations
             || self.pending_mouse_move.is_some();
-        self.widget()
-            .layer_tree_host
-            .set_needs_begin_main_frame(needs);
+        let Some(widget) = self.widget_opt() else {
+            return false;
+        };
+        let needs = widget.needs_begin_main_frame || extra;
+        widget.layer_tree_host.set_needs_begin_main_frame(needs);
         needs
     }
 
@@ -1051,23 +1039,152 @@ impl RenderThread {
         }
     }
 
+    /// The widget once `CreateLocalRoot` has created it: the thread's until the
+    /// first document's frame takes it, the frame's from then on.
+    fn widget_opt(&mut self) -> Option<&mut FrameWidget> {
+        if let Some(widget) = &mut self.widget {
+            return Some(widget);
+        }
+        Some(&mut documents::engine_frame(&mut self.engine)?.1.widget)
+    }
+
     /// The widget: the thread's until the first document's frame takes it,
     /// the frame's from then on (the engine keeps the frame from then on,
     /// and lends it out only within its own calls).
     fn widget(&mut self) -> &mut FrameWidget {
-        if let Some(widget) = &mut self.widget {
-            return widget;
-        }
-        &mut documents::engine_frame(&mut self.engine)
+        self.widget_opt()
             .expect("the frame has the widget once the thread hasn't")
-            .1
-            .widget
     }
 
     /// `ScheduleAnimation`: the rendering needs updating, at the next main
     /// frame.
     fn request_main_frame(&mut self) {
-        self.widget().schedule_frame();
+        if let Some(widget) = self.widget_opt() {
+            widget.schedule_frame();
+        }
+    }
+
+    /// Creates the local root's bound channels, widget, and compositor thread
+    /// upon `RendererMsg::CreateLocalRoot`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_create_local_root(
+        &mut self,
+        local_root: LocalFrameToken,
+        devtools_frame_token: DevToolsFrameToken,
+        frame_sink_id: FrameSinkId,
+        visual_properties: VisualProperties,
+        hidden: bool,
+        focused: bool,
+    ) {
+        let bound = self.process_to_browser.bound(local_root);
+        self.to_browser = bound.clone();
+        self.log_agent = Rc::new(log_agent::LogAgent::new(bound.clone()));
+        self.network_agent = Rc::new(network_agent::NetworkAgent::new(
+            bound.clone(),
+            self.id_prefix,
+            self.log_agent.clone(),
+        ));
+        self.page_agent = Rc::new(page_agent::PageAgent::new(
+            bound.clone(),
+            self.network_agent.clone(),
+        ));
+        self.dom_agent = Rc::new(dom_agent::DomAgent::new(bound.clone()));
+        self.css_agent = Rc::new(css_agent::CssAgent::new(
+            bound.clone(),
+            self.dom_agent.clone(),
+            self.page_agent.clone(),
+            self.id_prefix,
+        ));
+        self.overlay_agent = Rc::new(overlay_agent::OverlayAgent::new(
+            bound.clone(),
+            self.dom_agent.clone(),
+        ));
+        self.devtools_states = Rc::new(devtools::SessionStates::new(bound.clone()));
+
+        if let Some(compositor) = self.compositor.take() {
+            let viz = self.viz.for_sink(frame_sink_id);
+            let shared_images = self.gpu.then(|| {
+                let viz_send = viz.clone();
+                let regions = viz.clone();
+                compositor::SharedImages::with_regions(
+                    move |msg| {
+                        let _ = viz_send.send(msg);
+                    },
+                    move |len| regions.take_region(len),
+                )
+            });
+            let frame_sink = ChannelLayerTreeFrameSink::new(viz);
+            let defaults = LayerTreeSettings::default();
+            let to_main = self.scheduler.clone();
+            let posted_input = self.pending_input.clone();
+            let layer_tree_host = LayerTreeHost::new_threaded(
+                LayerTreeSettings {
+                    wait_for_all_pipeline_stages_before_draw: self
+                        .compositor_flags
+                        .wait_for_all_pipeline_stages_before_draw,
+                    shared_images,
+                    num_raster_threads: self
+                        .compositor_flags
+                        .num_raster_threads
+                        .unwrap_or(defaults.num_raster_threads),
+                    tile_memory_limit: self
+                        .compositor_flags
+                        .tile_memory_limit
+                        .unwrap_or(defaults.tile_memory_limit),
+                    ..defaults
+                },
+                Box::new(frame_sink),
+                &compositor,
+                move |task| {
+                    if let ToMainThread::Input {
+                        event,
+                        attribution,
+                        document,
+                        ..
+                    } = &task
+                    {
+                        posted_input.enqueue(Pending::of(event, *attribution, *document));
+                    }
+                    to_main.post_compositor(task);
+                },
+                bound,
+            );
+            self.widget = Some(FrameWidget::new(layer_tree_host));
+            match std::thread::Builder::new()
+                .name("Compositor".into())
+                .spawn(move || compositor.run())
+            {
+                Ok(handle) => self.compositor_thread = Some(handle),
+                Err(error) => tracing::error!(%error, "could not spawn compositor thread"),
+            }
+        }
+
+        self.render_frames
+            .set_top_tokens(local_root, devtools_frame_token);
+        if let Some(engine) = &mut self.engine {
+            engine.set_main_frame_tokens(local_root, devtools_frame_token);
+        }
+        // A newly created tab before its first resize sends an empty
+        // `0x0` placeholder with the default `LocalSurfaceId`. Keep the
+        // layout default (`800x600`) and the compositor's empty `0x0`
+        // viewport until the browser actually sizes the widget.
+        if visual_properties.viewport_size != gfx::Size::new(0, 0)
+            || visual_properties.local_surface_id != protocol::viz::LocalSurfaceId::default()
+        {
+            self.visual_properties = visual_properties;
+            self.set_viewport();
+            if let Some(widget) = self.widget_opt() {
+                widget.layer_tree_host.set_viewport_rect_and_scale(
+                    visual_properties.viewport_size,
+                    visual_properties.device_scale_factor,
+                    visual_properties.local_surface_id,
+                );
+            }
+        }
+        if hidden {
+            self.set_page_visible(false);
+        }
+        self.set_focus(focused);
     }
 
     /// A frame's new document's navigation timing, from what the browser
@@ -1158,6 +1275,7 @@ impl RenderThread {
             navigation_type,
             paint_holding,
             sandbox_flags,
+            script_engine,
         } = commit;
         let time_origin = self
             .clock
@@ -1172,7 +1290,7 @@ impl RenderThread {
         } else {
             url.clone()
         };
-        let main_frame = Some(frame) == self.render_frames.top_token();
+        let main_frame = Some(frame) == self.render_frames.top_local_token();
         let no_referrer = !main_frame && self.child_no_referrer_of(frame, begin_id);
         let timing = self.commit_timing(
             &document_url,
@@ -1213,6 +1331,7 @@ impl RenderThread {
                 loader,
                 bypass_cache,
                 sandbox_flags,
+                script_engine,
             )
         } else {
             let Ok(document_url) = Url::parse(&document_url) else {
@@ -1259,6 +1378,32 @@ impl RenderThread {
     /// Returns false on shutdown.
     fn handle_message(&mut self, msg: RendererMsg) -> bool {
         match msg {
+            RendererMsg::CreateLocalRoot {
+                local_root,
+                devtools_frame_token,
+                page: _,
+                is_main_frame: _,
+                frame_sink_id,
+                visual_properties,
+                hidden,
+                focused,
+            } => {
+                self.handle_create_local_root(
+                    local_root,
+                    devtools_frame_token,
+                    frame_sink_id,
+                    visual_properties,
+                    hidden,
+                    focused,
+                );
+            }
+            RendererMsg::DestroyLocalRoot { local_root: _ } => {
+                if let Some(engine) = self.engine.as_mut() {
+                    let top = engine.top_frame();
+                    engine.unload_document(top);
+                }
+                return false;
+            }
             RendererMsg::CommitNavigation {
                 frame,
                 loader,
@@ -1277,6 +1422,7 @@ impl RenderThread {
                 navigation_type,
                 paint_holding,
                 sandbox_flags,
+                script_engine,
             } => {
                 let commit = document_body::NavigationCommit {
                     frame,
@@ -1294,6 +1440,7 @@ impl RenderThread {
                     navigation_type,
                     paint_holding,
                     sandbox_flags,
+                    script_engine,
                 };
                 self.commit_navigation_body(commit, body.into_bytes(), body_pipe);
             }
@@ -1351,11 +1498,13 @@ impl RenderThread {
             RendererMsg::UpdateVisualProperties(props) => {
                 self.visual_properties = props;
                 self.set_viewport();
-                self.widget().layer_tree_host.set_viewport_rect_and_scale(
-                    props.viewport_size,
-                    props.device_scale_factor,
-                    props.local_surface_id,
-                );
+                if let Some(widget) = self.widget_opt() {
+                    widget.layer_tree_host.set_viewport_rect_and_scale(
+                        props.viewport_size,
+                        props.device_scale_factor,
+                        props.local_surface_id,
+                    );
+                }
                 self.request_main_frame();
             }
             RendererMsg::UpdateScreenRects { window_screen_rect } => {
@@ -1384,13 +1533,6 @@ impl RenderThread {
             | RendererMsg::DevToolsDetach { .. }
             | RendererMsg::DevToolsMessage { .. } => {
                 unreachable!("RendererSender puts DevTools' in the DevTools queue")
-            }
-            RendererMsg::DevToolsMainFrameToken(token) => {
-                self.render_frames.set_top_token(token);
-                // The realms made from now on are told by it.
-                if let Some(engine) = &mut self.engine {
-                    engine.set_main_frame_token(token);
-                }
             }
             RendererMsg::WasHidden => self.set_page_visible(false),
             RendererMsg::WasShown => self.set_page_visible(true),
@@ -1467,11 +1609,15 @@ impl RenderThread {
     /// before it commits anything (it opens a background tab hidden), so
     /// a document starts with its page's state.
     fn set_page_visible(&mut self, visible: bool) {
-        self.widget().layer_tree_host.set_visible(visible);
+        if let Some(widget) = self.widget_opt() {
+            widget.layer_tree_host.set_visible(visible);
+        }
         if !visible {
             self.dispatch_mouse_move();
-            for ack in self.widget().pending_input_acks.drain(..) {
-                ack.did_not_swap();
+            if let Some(widget) = self.widget_opt() {
+                for ack in widget.pending_input_acks.drain(..) {
+                    ack.did_not_swap();
+                }
             }
         }
         if self.page_hidden == !visible {
@@ -1546,6 +1692,7 @@ impl RenderThread {
         loader: u64,
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
+        script_engine: ScriptEngineKind,
     ) -> bool {
         if self
             .render_frames
@@ -1574,6 +1721,7 @@ impl RenderThread {
             loader,
             bypass_cache,
             sandbox,
+            script_engine,
         );
         true
     }
@@ -1637,9 +1785,11 @@ impl RenderThread {
     /// When the next frame is due, while frames are drawn (one asked for, a
     /// mouse move to dispatch, animation frame callbacks waiting).
     fn next_frame_due(&mut self) -> Option<f64> {
-        let drawing = self.widget().needs_begin_main_frame
-            || self.pending_mouse_move.is_some()
-            || self.wants_animation_frame();
+        let needs_frame = self
+            .widget_opt()
+            .is_some_and(|widget| widget.needs_begin_main_frame);
+        let drawing =
+            needs_frame || self.pending_mouse_move.is_some() || self.wants_animation_frame();
         drawing.then_some(self.last_main_frame + FRAME_INTERVAL)
     }
 

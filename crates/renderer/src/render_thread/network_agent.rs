@@ -743,9 +743,11 @@ mod tests {
     use super::*;
 
     /// What was sent: each message's session and JSON.
-    fn sent(from: &crossbeam_channel::Receiver<RendererHostMsg>) -> Vec<(String, Value)> {
+    fn sent(
+        from: &crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
+    ) -> Vec<(String, Value)> {
         from.try_iter()
-            .map(|msg| match msg {
+            .map(|routed| match routed.msg {
                 RendererHostMsg::DevToolsMessage { session, message } => {
                     (session, serde_json::from_str(&message).unwrap())
                 }
@@ -762,7 +764,10 @@ mod tests {
             .collect()
     }
 
-    fn agent() -> (NetworkAgent, crossbeam_channel::Receiver<RendererHostMsg>) {
+    fn agent() -> (
+        NetworkAgent,
+        crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
+    ) {
         let (to_browser, from) = crossbeam_channel::unbounded();
         let log = Rc::new(LogAgent::new(to_browser.clone().into()));
         (NetworkAgent::new(to_browser.into(), 0xab, log), from)

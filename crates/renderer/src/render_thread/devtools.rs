@@ -189,7 +189,7 @@ impl RenderThread {
             return self.document_frame_infos();
         }
         let mut frames = Vec::new();
-        if let Some(token) = self.render_frames.top_token() {
+        if let Some(token) = self.render_frames.top_devtools_token() {
             frames.push(FrameInfo {
                 id: token.to_string(),
                 parent_id: None,
@@ -364,8 +364,11 @@ impl RenderThread {
             cannot_render: Cell::new(false),
         }));
         self.scheduler.set_interrupter(interrupter);
-        if let Some(token) = self.render_frames.top_token() {
-            engine.set_main_frame_token(token);
+        if let (Some(local), Some(devtools)) = (
+            self.render_frames.top_local_token(),
+            self.render_frames.top_devtools_token(),
+        ) {
+            engine.set_main_frame_tokens(local, devtools);
         }
         // Going on from what the browser was last told: the sessions as the
         // engine before had them (of the other kind, or the tab's renderer

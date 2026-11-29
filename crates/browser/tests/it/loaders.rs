@@ -4,14 +4,14 @@
 //! dedicated worker's (its creator's). One the browser wouldn't take ends
 //! the renderer, and the page tells nothing.
 
-use browser::{Profile, WebContents};
+use browser::Profile;
 use crossbeam_channel::Receiver;
 use net::test_server::Route;
 use protocol::input::{InputEvent, Modifiers, MouseButton};
 use protocol::renderer::{RendererHostMsg, WindowOpenDisposition};
 
 use crate::dom_storage::{partition, titles_until};
-use crate::navigation::{TIMEOUT, next_message, server, tab_in};
+use crate::navigation::{TIMEOUT, TestTab, next_message, server, tab_in};
 
 /// A page whose cross-origin child frame loads an image, whose first
 /// `about:blank` child frame `fetch()`es, and whose worker `fetch()`es:
@@ -259,7 +259,7 @@ document.body.append(child);
     // A new tab opened by a page uses the opener's origin (not browser `none`)
     // and does not get browser-initiated `Sec-Fetch-User` without activation.
     web_contents.on_renderer_message(&RendererHostMsg::OpenUrl {
-        initiator: web_contents.devtools_frame_token(),
+        initiator: web_contents.frame_tree().root_local_token(),
         url: other.url("/opened"),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
@@ -301,7 +301,7 @@ document.body.append(child);
     web_contents.shutdown();
 }
 
-fn click(web_contents: &mut WebContents, x: f32, y: f32) {
+fn click(web_contents: &mut TestTab, x: f32, y: f32) {
     web_contents.forward_input_event(InputEvent::mouse_down(
         x,
         y,
@@ -316,7 +316,7 @@ fn click(web_contents: &mut WebContents, x: f32, y: f32) {
     ));
 }
 
-fn wait_until_loaded(web_contents: &mut WebContents, host_rx: &Receiver<browser::ContentsEvent>) {
+fn wait_until_loaded(web_contents: &mut TestTab, host_rx: &Receiver<browser::ContentsEvent>) {
     let latest = web_contents.latest_navigation_id();
     loop {
         let msg = next_message(web_contents, host_rx, TIMEOUT).expect("page finishes load");

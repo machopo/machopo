@@ -57,7 +57,7 @@ use protocol::network::{CompletionStatus, RequestDestination, ResourceRequest, R
 use protocol::renderer::RendererHostMsg;
 use protocol::viz::{CopyOutputRequest, CopyOutputResult, DisplayMsg, VizMsg};
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
-use protocol::{FrameToken, TabId};
+use protocol::{DevToolsFrameToken, TabId};
 use serde_json::{Value, json};
 use url::Url;
 use winit::keyboard::{Key, ModifiersState};
@@ -419,7 +419,7 @@ pub struct AutomationSession {
     starting: HashMap<TabId, &'static str>,
     /// Each frame's URL as last committed, by its tab, to tell a fragment
     /// from the history API in `navigatedWithinDocument`.
-    committed: HashMap<(TabId, FrameToken), String>,
+    committed: HashMap<(TabId, DevToolsFrameToken), String>,
     /// The tabs whose renderer has gone, as last told (`targetCrashed`).
     crashed: Vec<TabId>,
     /// Each tab's latest navigation that has loaded (`DidFinishLoad`).
@@ -1016,7 +1016,13 @@ impl AutomationSession {
         self.changes(browser);
         match msg {
             RendererHostMsg::DidCommitNavigation { frame, url, .. } => {
-                self.committed.insert((tab, *frame), url.clone());
+                if let Some(devtools_frame) = browser
+                    .view()
+                    .contents(tab)
+                    .and_then(|contents| contents.frame_tree().devtools_token_of_local(*frame))
+                {
+                    self.committed.insert((tab, devtools_frame), url.clone());
+                }
             }
             RendererHostMsg::DidFinishLoad { navigation_id, .. } => {
                 let loaded = self.loaded.entry(tab).or_default();
@@ -1036,13 +1042,20 @@ impl AutomationSession {
                 navigation_id,
                 ..
             } => {
+                let Some(devtools_frame) = browser
+                    .view()
+                    .contents(tab)
+                    .and_then(|contents| contents.frame_tree().devtools_token_of_local(*frame))
+                else {
+                    return;
+                };
                 let before = self
                     .committed
-                    .insert((tab, *frame), url.clone())
+                    .insert((tab, devtools_frame), url.clone())
                     .unwrap_or_default();
                 // Whichever frame's (the browser's for a child frame too;
                 // Chrome's renderer tells it).
-                let frame_id = frame.to_string();
+                let frame_id = devtools_frame.to_string();
                 let navigation_type = if navigation_id.is_some() {
                     // Back or forward between the document's entries.
                     "other"
@@ -1200,7 +1213,20 @@ impl AutomationSession {
                     .contents(tab)
                     .is_some_and(|contents| contents.is_navigating(id))
             });
-        let gone = || Err(Error::new(SERVER_ERROR, "the tab's renderer has gone"));
+        self.end_waits(tab, going_on, TARGET_CRASHED, "the tab's renderer has gone");
+    }
+
+    /// Fails every command waiting on `tab` (other than `keep_navigation` for
+    /// `loads` and `navigates`). Forwarded DevTools commands fail with
+    /// `forwarded_error`, and the rest with `other_error`.
+    fn end_waits(
+        &mut self,
+        tab: TabId,
+        keep_navigation: Option<u64>,
+        forwarded_error: &str,
+        other_error: &str,
+    ) {
+        let other = || Err(Error::new(SERVER_ERROR, other_error));
         self.sent.retain(|sent| sent.tab != tab);
         let (queries, kept) = std::mem::take(&mut self.queries)
             .into_iter()
@@ -1235,7 +1261,7 @@ impl AutomationSession {
         for (_, forwarded) in forwarded {
             forwarded
                 .reply
-                .answer(Err(Error::new(SERVER_ERROR, TARGET_CRASHED)));
+                .answer(Err(Error::new(SERVER_ERROR, forwarded_error)));
         }
         let gone_by_id: Vec<Reply> = [queries, copies, captures, scrolls, webdriver]
             .into_iter()
@@ -1244,11 +1270,11 @@ impl AutomationSession {
             .collect();
         let (loads, kept) = std::mem::take(&mut self.loads)
             .into_iter()
-            .partition(|(of, id, _)| *of == tab && Some(*id) != going_on);
+            .partition(|(of, id, _)| *of == tab && Some(*id) != keep_navigation);
         self.loads = kept;
         let (navigates, kept) = std::mem::take(&mut self.navigates)
             .into_iter()
-            .partition(|(of, id, _)| *of == tab && Some(*id) != going_on);
+            .partition(|(of, id, _)| *of == tab && Some(*id) != keep_navigation);
         self.navigates = kept;
         let (handled, kept) = std::mem::take(&mut self.input_handled)
             .into_iter()
@@ -1265,7 +1291,7 @@ impl AutomationSession {
             )
             .chain(handled.into_iter().map(|(_, reply): (_, Reply)| reply));
         for reply in waiting {
-            reply.answer(gone());
+            reply.answer(other());
         }
     }
 
@@ -1390,11 +1416,12 @@ impl AutomationSession {
                 }
             }
             ContentsEvent::NavigationRedirected {
-                frame,
+                devtools_frame,
                 navigation_id,
                 redirect,
+                ..
             } => {
-                let frame_id = frame.to_string();
+                let frame_id = devtools_frame.to_string();
                 let request = {
                     let mut request = ResourceRequest::new(
                         redirect.new_url.clone(),
@@ -1423,21 +1450,22 @@ impl AutomationSession {
                 );
             }
             ContentsEvent::NavigationResponseStarted {
-                frame,
+                devtools_frame,
                 navigation_id,
                 head,
                 ..
             }
             | ContentsEvent::NavigationBlobLoaded {
-                frame,
+                devtools_frame,
                 navigation_id,
                 result: Ok(ResourceResponse { head, .. }),
+                ..
             } => {
                 // A blob URL's has no end after it.
                 if matches!(event, ContentsEvent::NavigationResponseStarted { .. }) {
                     self.responded.insert((tab, *navigation_id));
                 }
-                let frame_id = frame.to_string();
+                let frame_id = devtools_frame.to_string();
                 let timestamp = head
                     .timing
                     .map_or_else(TimeTicks::now, |timing| timing.receive_headers_end);
@@ -1460,17 +1488,19 @@ impl AutomationSession {
                 }
             }
             ContentsEvent::NavigationCompleted {
-                frame,
+                devtools_frame,
                 navigation_id,
                 status:
                     CompletionStatus {
                         error: Some(error), ..
                     },
+                ..
             }
             | ContentsEvent::NavigationBlobLoaded {
-                frame,
+                devtools_frame,
                 navigation_id,
                 result: Err(error),
+                ..
             } if !self.responded.remove(&(tab, *navigation_id)) => {
                 let error_text = error.error_text();
                 self.to_network(
@@ -1479,7 +1509,7 @@ impl AutomationSession {
                     loading_failed(*navigation_id, error),
                 );
                 // Its error page commits, if no response came.
-                if frame.to_string() == main_frame_id {
+                if devtools_frame.to_string() == main_frame_id {
                     self.navigation_ready(tab, *navigation_id, Some(error_text));
                 }
             }
@@ -1577,6 +1607,12 @@ impl AutomationSession {
             .collect();
         clients.sort();
         clients
+    }
+
+    /// Tells clients about tab creations, closures, crashes, and renderer
+    /// swaps that occurred outside a direct command or renderer message.
+    pub fn sync(&mut self, browser: &BrowserWindow) {
+        self.changes(browser);
     }
 
     /// Tells what changed in the tabs since last told: tabs made, crashed
@@ -1720,9 +1756,10 @@ impl AutomationSession {
             client.told.clone_from(&now);
         }
         for gone in self.tabs.clone().iter().filter(|tab| !now.contains(tab)) {
+            self.end_waits(*gone, None, TARGET_CLOSED, TARGET_CLOSED);
             self.loaders.remove(gone);
             self.committed.retain(|(tab, _), _| tab != gone);
-            self.loaded.remove(gone);
+            self.responded.retain(|(tab, _)| tab != gone);
             self.crashed.retain(|known| known != gone);
         }
         // A tab's own connection ends with the tab, as Chrome's does.
@@ -1960,10 +1997,11 @@ impl AutomationSession {
                 // whose renderer is threads of this process has none).
                 // No `cpuTime`: reading another process's needs the
                 // platform's calls, which machopo makes only in `ipc`.
+                let hosts = browser.view().hosts();
                 let mut renderers: Vec<u32> = browser
                     .view()
                     .tabs()
-                    .filter_map(|contents| contents.renderer_pid())
+                    .filter_map(|contents| contents.renderer_pid(hosts))
                     .collect();
                 renderers.sort_unstable();
                 renderers.dedup();
@@ -2354,11 +2392,13 @@ impl AutomationSession {
                         "Cannot navigate to invalid URL",
                     )));
                 }
-                let Some((loader, loading)) = browser.view_mut().update_contents(tab, |contents| {
-                    contents.navigate(params.url.clone());
-                    let loader = contents.latest_navigation_id();
-                    (loader, contents.is_navigating(loader))
-                }) else {
+                let Some((loader, loading)) =
+                    browser.view_mut().update_contents(tab, |contents, hosts| {
+                        contents.navigate(hosts, params.url.clone());
+                        let loader = contents.latest_navigation_id();
+                        (loader, contents.is_navigating(loader))
+                    })
+                else {
                     return Dispatched::Now(Err(no_target()));
                 };
                 // A page of the browser's own has committed already.
@@ -2665,7 +2705,7 @@ impl AutomationSession {
                               casts are exact and their difference fits"
                 )]
                 let offset = entry as isize - current as isize;
-                view.update_contents(tab, |contents| contents.go_to_offset(offset))
+                view.update_contents(tab, |contents, hosts| contents.go_to_offset(hosts, offset))
                     .ok_or_else(no_target)?;
                 Ok(json!({}))
             }

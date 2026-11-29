@@ -5,13 +5,14 @@
 
 use bytes::Bytes;
 use ipc::data_pipe::{Consumer, Read};
-use protocol::FrameToken;
+use protocol::LocalFrameToken;
 use protocol::network::CompletionStatus;
+use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{FrameLoadType, HistoryEntryParams, NavigationLoad};
 
 /// What `CommitNavigation` brought, but the body.
 pub(super) struct NavigationCommit {
-    pub(super) frame: FrameToken,
+    pub(super) frame: LocalFrameToken,
     /// The loader the browser gave the document.
     pub(super) loader: u64,
     pub(super) navigation_id: u64,
@@ -30,6 +31,8 @@ pub(super) struct NavigationCommit {
     pub(super) paint_holding: bool,
     /// What the document is sandboxed by, as the browser worked it out.
     pub(super) sandbox_flags: protocol::sandbox::SandboxFlags,
+    /// The script engine the browser selected for this document.
+    pub(super) script_engine: ScriptEngineKind,
 }
 
 /// A document's body as a commit brings it: its start (all of it, for one

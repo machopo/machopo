@@ -7,7 +7,7 @@
 //! the isolate's state: a call that inserts an iframe makes its realm.
 
 use dom::{Dom, NodeId, NodeRoot, Window};
-use dom_api::{ChildNavigation, FrameId, FrameRequest, FrameToken};
+use dom_api::{ChildNavigation, DevToolsFrameToken, FrameId, FrameRequest, LocalFrameToken};
 
 use crate::state::Scope;
 use crate::window::create_window_realm;
@@ -19,9 +19,9 @@ pub(crate) const TOP: FrameId = FrameId(0);
 /// iframe (none for the top-level one).
 pub(crate) struct Frame {
     pub(crate) id: FrameId,
-    /// Its token, drawn as it was made: none for the top-level frame, whose
-    /// is the browser's (`Frames::main_token`).
-    token: Option<FrameToken>,
+    /// Its IPC token, drawn as it was made: none for the top-level frame,
+    /// whose is the browser's (`Frames::main_token`).
+    token: Option<LocalFrameToken>,
     pub(crate) context: v8::Global<v8::Context>,
     pub(crate) document: NodeRoot,
     document_id: NodeId,
@@ -75,9 +75,11 @@ pub(crate) struct Frames {
     frames: Vec<Frame>,
     /// The last number given (the top-level one's is 0).
     last: u64,
-    /// The top-level frame's token, once the browser told it
-    /// (`ScriptEngine::set_main_frame_token`).
-    pub(crate) main_token: Option<FrameToken>,
+    /// The top-level frame's instance token, once the browser told it
+    /// (`ScriptEngine::set_main_frame_tokens`).
+    pub(crate) main_token: Option<LocalFrameToken>,
+    /// The top-level frame's stable DevTools token.
+    pub(crate) main_devtools_token: Option<DevToolsFrameToken>,
     /// The opaque origins made, numbered.
     opaque: u64,
     /// What the host is to do, in order.
@@ -125,25 +127,33 @@ impl Frames {
         }
     }
 
-    /// The token of frame `id`, the browser's for the top-level one.
-    pub(crate) fn token(&self, id: FrameId) -> Option<FrameToken> {
+    /// The IPC token of frame `id`, the browser's for the top-level one.
+    pub(crate) fn token(&self, id: FrameId) -> Option<LocalFrameToken> {
         if id == TOP {
             return self.main_token;
         }
         self.get(id)?.token
     }
 
+    /// The stable DevTools token of frame `id`.
+    pub(crate) fn devtools_token(&self, id: FrameId) -> Option<DevToolsFrameToken> {
+        if id == TOP {
+            return self.main_devtools_token;
+        }
+        self.get(id)?.token.map(|token| DevToolsFrameToken(token.0))
+    }
+
     /// Child frame `id` has its new document `document`: its client hears
     /// of it (`FrameClient::child_document_created`). Not for the
     /// top-level frame, whose host makes its document.
     pub(crate) fn tell_document_created(&mut self, id: FrameId, document: NodeId) {
-        if let (Some(token), Some(client)) = (self.token(id), &mut self.client) {
+        if let (Some(token), Some(client)) = (self.devtools_token(id), &mut self.client) {
             client.child_document_created(token, document);
         }
     }
 
     /// The child frame whose token is `token`.
-    pub(crate) fn of_token(&self, token: FrameToken) -> Option<&Frame> {
+    pub(crate) fn of_token(&self, token: LocalFrameToken) -> Option<&Frame> {
         self.frames.iter().find(|frame| frame.token == Some(token))
     }
 
@@ -371,12 +381,15 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
                 .map(|name| name.borrow().to_string())
                 .unwrap_or_default()
         });
-        if let (Some(parent_token), Some(client)) =
-            (state.frames.token(parent), &mut state.frames.client)
-        {
+        if let (Some(parent_token), Some(parent_devtools), Some(client)) = (
+            state.frames.token(parent),
+            state.frames.devtools_token(parent),
+            &mut state.frames.client,
+        ) {
             client.child_frame_created(
                 &dom_api::ChildFrameMade {
                     parent: parent_token,
+                    parent_devtools,
                     frame: token,
                     name: &name,
                     created_by_script,
@@ -394,7 +407,13 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
             .dom
             .read(|cx| cx.root(cx.document_of(owner.get(cx.gc))))
     };
-    crate::devtools::realm_created(scope, context, id, Some(token), &parent_document);
+    crate::devtools::realm_created(
+        scope,
+        context,
+        id,
+        Some(DevToolsFrameToken(token.0)),
+        &parent_document,
+    );
     let (state, _) = scope.state_mut();
     // The page's system focus, its parent's (as `create_window`'s window
     // gets the engine's): a window that stays when it navigates to its
@@ -792,7 +811,10 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                 });
                 let origin = dom_api::FetchOrigin {
                     loader,
-                    frame_token: state.frames.token(frame).map(|token| token.to_string()),
+                    frame_token: state
+                        .frames
+                        .devtools_token(frame)
+                        .map(|token| token.to_string()),
                     document_url,
                     cache_mode,
                     stack: state
@@ -846,7 +868,7 @@ pub(crate) fn send_image_fetches(state: &mut crate::state::State) {
         let frame = frames.of_document(document).map_or(TOP, |frame| frame.id);
         (
             frame,
-            frames.token(frame).map(|token| token.to_string()),
+            frames.devtools_token(frame).map(|token| token.to_string()),
             frames.get(frame).map(|frame| frame.document.clone()),
         )
     });
@@ -866,7 +888,9 @@ pub(crate) fn send_script_fetches(state: &mut crate::state::State) {
         let frame = frames.of_document(document)?;
         Some((
             frame.id,
-            frames.token(frame.id).map(|token| token.to_string()),
+            frames
+                .devtools_token(frame.id)
+                .map(|token| token.to_string()),
             Some(frame.document.clone()),
         ))
     });
@@ -882,7 +906,8 @@ pub(crate) fn tell_lifecycle(
     event: dom_api::DocumentLifecycle,
 ) {
     state.frames.tell_title(&state.dom);
-    let (Some(found), Some(token)) = (state.frames.get(frame), state.frames.token(frame)) else {
+    let (Some(found), Some(token)) = (state.frames.get(frame), state.frames.devtools_token(frame))
+    else {
         return;
     };
     let document = found.document.clone();
@@ -909,7 +934,10 @@ pub(crate) fn send_sheet_fetches(state: &mut crate::state::State) {
         .map(|frame| {
             (
                 frame.id,
-                state.frames.token(frame.id).map(|token| token.to_string()),
+                state
+                    .frames
+                    .devtools_token(frame.id)
+                    .map(|token| token.to_string()),
                 frame.document.clone(),
             )
         })

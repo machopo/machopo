@@ -221,14 +221,54 @@ pub enum StorageChange {
 /// session history keep the URL that failed.
 pub const ERROR_PAGE_URL: &str = "chrome-error://chromewebdata/";
 
+/// A message routed to or from a single local root instance inside a
+/// renderer process (`Some(token)`), or belonging to the renderer process
+/// itself (`None`): the routing envelope over the fixed 2-destination
+/// control channel (`to_renderer::{MAIN, COMPOSITOR}` and
+/// `to_browser::HOST`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Routed<M> {
+    pub local_root: Option<crate::LocalFrameToken>,
+    pub msg: M,
+}
+
 /// Browser -> Renderer (`content.mojom.Frame`, `blink.mojom.Widget`).
 /// Not `Clone`: a commit carries its body's data pipe.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RendererMsg {
+    /// Creates a new local root widget inside this renderer process
+    /// (Chromium's `AgentSchedulingGroup::CreateView` / `CreateFrame`): used
+    /// uniformly for every local root, including the first one after launch.
+    /// Process-level (`local_root: None`).
+    CreateLocalRoot {
+        /// Fresh, never-reused instance token for all IPC and compositor
+        /// routing of this local root.
+        local_root: crate::LocalFrameToken,
+        /// Stable DevTools/WebDriver frame id (equals the tab's `targetId`
+        /// for a main frame).
+        devtools_frame_token: crate::DevToolsFrameToken,
+        /// Page identity shared by all local roots of the same tab inside
+        /// this renderer process.
+        page: crate::PageToken,
+        /// Whether this local root is the tab's main frame (rather than a
+        /// subframe local root).
+        is_main_frame: bool,
+        /// Viz frame sink bound to this local root.
+        frame_sink_id: crate::viz::FrameSinkId,
+        visual_properties: VisualProperties,
+        /// Whether the page starts hidden (`WasHidden`).
+        hidden: bool,
+        /// Whether the widget starts with system focus (`SetFocus`).
+        focused: bool,
+    },
+    /// Destroys a local root widget in this renderer process while the
+    /// process stays alive for other local roots. Process-level
+    /// (`local_root: None`).
+    DestroyLocalRoot { local_root: crate::LocalFrameToken },
     /// `CommitNavigation`: the browser has the response's head and the
     /// start of its body, and frame `frame` should show it.
     CommitNavigation {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         /// The loader the document's subresources go through (Chromium's
         /// `subresource_loader_factories`, bound with the browser's params
         /// for the document): its number, for each `FetchResource` of it.
@@ -293,6 +333,9 @@ pub enum RendererMsg {
         /// (Chromium's `PolicyContainerPolicies::sandbox_flags` of the
         /// commit): with the origin flag, its origin is a new opaque one.
         sandbox_flags: crate::sandbox::SandboxFlags,
+        /// The script engine this renderer's documents run in, decided by
+        /// the browser before committing (`protocol::prescan`).
+        script_engine: crate::prescan::ScriptEngineKind,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it
@@ -300,7 +343,7 @@ pub enum RendererMsg {
     /// error. Chromium's network service tells the renderer directly; here
     /// the browser, which keeps the load, passes it on.
     NavigationLoadCompleted {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         navigation_id: u64,
         status: CompletionStatus,
     },
@@ -308,7 +351,10 @@ pub enum RendererMsg {
     /// (`RenderFrameImpl::OnDroppedNavigation`): the navigation of `frame`
     /// the renderer asked for as `id` (`BeginNavigation`'s) won't commit,
     /// the browser didn't take it. The frame no longer waits for it.
-    NavigationDropped { frame: crate::FrameToken, id: u64 },
+    NavigationDropped {
+        frame: crate::LocalFrameToken,
+        id: u64,
+    },
     /// A message the browser has for `frame`'s console (Chromium's
     /// `RenderFrameHost::AddMessageToConsole`, which
     /// `blink::mojom::LocalFrame::AddMessageToConsole` carries): written
@@ -317,7 +363,7 @@ pub enum RendererMsg {
     /// its commit, so it is of the document that committed. One for a
     /// frame the renderer no longer has is dropped.
     AddMessageToConsole {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         level: ConsoleMessageLevel,
         text: String,
     },
@@ -328,7 +374,7 @@ pub enum RendererMsg {
     /// its message, in the page's log (`source` `security`, `error`, of no
     /// URL). One for a frame the renderer no longer has is dropped.
     ReportCspViolation {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         message: String,
     },
     /// `CommitSameDocumentNavigation` of a history traversal: back or
@@ -340,7 +386,7 @@ pub enum RendererMsg {
     /// `SameDocumentNavigationFailed` if it shows another document by then
     /// (Chromium's `CommitResult::RestartCrossDocument`).
     CommitSameDocumentNavigation {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         navigation_id: u64,
         document: u64,
         url: String,
@@ -518,11 +564,6 @@ pub enum RendererMsg {
         message: String,
         interrupt: bool,
     },
-    /// The id DevTools knows the tab's main frame by, which is its target
-    /// id: drawn by the browser when it made the tab (Chromium's
-    /// `devtools_main_frame_token`, in the view's creation parameters), and
-    /// sent first to every renderer the tab has, so it stays the same.
-    DevToolsMainFrameToken(crate::FrameToken),
     /// `blink.mojom.Widget::WasHidden`: the tab isn't shown (another tab is
     /// the current one). The compositor asks for no `BeginFrame`s, so there
     /// are no main frames and no animation frame callbacks.
@@ -733,7 +774,7 @@ pub enum RendererHostMsg {
     /// `url` (a failed one's, for an error page), or of its own
     /// (`RENDERER_COMMIT`).
     DidCommitNavigation {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         navigation_id: u64,
         url: String,
     },
@@ -749,7 +790,7 @@ pub enum RendererHostMsg {
     /// `replace` nor a traversal is a new entry the renderer counted
     /// itself, which the browser counts too (`entries_heard`).
     DidCommitSameDocumentNavigation {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         url: String,
         replace: bool,
         state: Option<BigBuffer>,
@@ -766,7 +807,7 @@ pub enum RendererHostMsg {
     /// renderer knew it. A frame sandboxed without `allow-top-navigation`
     /// goes only where the frames that change are it and those below it.
     GoToEntryAtOffset {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         offset: i32,
         /// Whether the initiating frame's window had transient user activation
         /// (`Sec-Fetch-User`).
@@ -786,7 +827,7 @@ pub enum RendererHostMsg {
     /// scroll restoration mode in the current entry
     /// (`history.scrollRestoration`).
     UpdateState {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         manual_scroll_restoration: bool,
     },
     /// `FrameHost::BeginNavigation`: a frame of the page is to have
@@ -798,8 +839,8 @@ pub enum RendererHostMsg {
     /// has `Network` on in the renderer (`BeginNavigationParams::
     /// devtools_initiator`); the browser tells DevTools of the request.
     BeginNavigation {
-        frame: crate::FrameToken,
-        initiator: crate::FrameToken,
+        frame: crate::LocalFrameToken,
+        initiator: crate::LocalFrameToken,
         id: u64,
         kind: BeginNavigationKind,
         devtools_initiator: Option<String>,
@@ -831,7 +872,7 @@ pub enum RendererHostMsg {
     /// `allow-popups` may not and whose sandbox goes to it; else one the
     /// user's keys asked for, of no sandbox.
     OpenUrl {
-        initiator: crate::FrameToken,
+        initiator: crate::LocalFrameToken,
         url: String,
         disposition: WindowOpenDisposition,
         new_window: bool,
@@ -846,8 +887,8 @@ pub enum RendererHostMsg {
     /// `created_by_script`: script running inserted it (not the parser).
     /// What its place in the session history goes by comes of them.
     DidCreateChildFrame {
-        parent: crate::FrameToken,
-        frame: crate::FrameToken,
+        parent: crate::LocalFrameToken,
+        frame: crate::LocalFrameToken,
         name: String,
         created_by_script: bool,
         /// Its iframe's `sandbox` flags then (Chromium's `FramePolicy` of
@@ -860,7 +901,7 @@ pub enum RendererHostMsg {
     /// frame's next navigation (HTML: a change counts from then on). A
     /// frame not in the browser's tree is a bad message.
     DidChangeFramePolicy {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         sandbox: crate::sandbox::SandboxFlags,
     },
     /// `FrameHost::DidChangeSrcDoc`: child frame `frame`'s iframe's `srcdoc`
@@ -868,7 +909,7 @@ pub enum RendererHostMsg {
     /// the attribute changes: the browser keeps it, for the frame's
     /// `about:srcdoc` documents to commit.
     DidChangeSrcDoc {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         srcdoc: String,
     },
     /// `FrameHost::Detach`: child frame `frame` has gone, and the frames in
@@ -877,7 +918,7 @@ pub enum RendererHostMsg {
     /// way the browser's frame tree loses a frame, but for a renderer that
     /// has gone.
     DidDetachFrame {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
     },
     /// `WidgetHost::SetCursor`: what the pointer looks like over the page.
     SetCursor(CursorType),
@@ -994,7 +1035,7 @@ pub enum RendererHostMsg {
     /// `StorageAreaOpened` with the same `request_id`, which the main
     /// thread waits for. Handled on the UI thread, which has the frames.
     OpenStorageArea {
-        frame: crate::FrameToken,
+        frame: crate::LocalFrameToken,
         kind: StorageKind,
         request_id: u64,
     },
@@ -1147,4 +1188,30 @@ pub enum RendererHostMsg {
     /// has closed (`RenderProcessHostImpl::OnChannelError`), so it is the
     /// last message from that renderer.
     RendererGone,
+}
+
+impl RendererHostMsg {
+    /// Whether this UI-thread message belongs to the renderer process as a
+    /// whole rather than a single local root: delivered to every tab using
+    /// that renderer (`Route::Renderer`).
+    pub fn is_process_level(&self) -> bool {
+        matches!(
+            self,
+            Self::RendererReady | Self::RendererGone | Self::RevokeBlobUrl { .. }
+        )
+    }
+
+    /// The refusal reply for a synchronous (`[Sync]`) UI-thread call that
+    /// arrived from a retired local root (`Route::Retired`), so the
+    /// renderer's main thread never deadlocks waiting for an answer from a
+    /// local root the browser has already destroyed.
+    pub fn refusal(&self) -> Option<RendererMsg> {
+        match self {
+            Self::OpenStorageArea { request_id, .. } => Some(RendererMsg::StorageAreaOpened {
+                request_id: *request_id,
+                area: None,
+            }),
+            _ => None,
+        }
+    }
 }

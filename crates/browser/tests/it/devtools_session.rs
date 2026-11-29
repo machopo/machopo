@@ -5,20 +5,20 @@
 
 use std::time::{Duration, Instant};
 
-use browser::{ContentsEvent, WebContents};
+use browser::ContentsEvent;
 use crossbeam_channel::Receiver;
 use net::test_server::Route;
 use protocol::renderer::{DevToolsSessionState, RendererHostMsg};
 use serde_json::{Value, json};
 
-use crate::navigation::{TIMEOUT, in_memory, next_message, server, tab_in};
+use crate::navigation::{TIMEOUT, TestTab, in_memory, next_message, server, tab_in};
 
 const SESSION: &str = "s";
 
 /// The renderer's messages until `wanted` picks one, the tab having them
 /// all; those before it, and it.
 fn until(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     host_rx: &Receiver<ContentsEvent>,
     mut wanted: impl FnMut(&RendererHostMsg) -> bool,
 ) -> Vec<RendererHostMsg> {
@@ -43,7 +43,7 @@ fn until(
 /// The session's command `method` with `params`, number `id`, and the
 /// renderer's messages up to its answer.
 fn command(
-    web_contents: &mut WebContents,
+    web_contents: &mut TestTab,
     host_rx: &Receiver<ContentsEvent>,
     id: u64,
     method: &str,

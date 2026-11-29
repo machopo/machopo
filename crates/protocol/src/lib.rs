@@ -10,6 +10,7 @@
 //! | --- | --- |
 //! | [`control_channel`] | the pipe a `mojo::core::Channel` is, and its `mojo::Remote`s |
 //! | [`automation`] | the DevTools protocol (`browser_protocol.pdl`), between the browser and what drives it |
+//! | [`prescan`] | HTML `<meta>` prescan for charset and script engine kind |
 //! | [`renderer`] | `content/common/{widget,frame}.mojom`, `blink.mojom.Widget` |
 //! | [`viz`] | `services/viz/public/mojom/compositing/*.mojom` |
 //! | [`network`] | `services/network/public/mojom` |
@@ -35,6 +36,7 @@ pub mod font;
 pub mod header_list;
 pub mod input;
 pub mod network;
+pub mod prescan;
 pub mod renderer;
 pub mod sandbox;
 pub mod viz;
@@ -44,49 +46,87 @@ pub use big_buffer::BigBuffer;
 pub use ipc::shared_buffer::{SharedBuffer, Writer as SharedBufferWriter};
 use serde::{Deserialize, Serialize};
 
-/// Identifies one tab's renderer-side frame tree. Stand-in for the
-/// `(process_id, routing_id)` pair Chromium uses before `FrameToken`s.
+/// Identifies one tab in the browser (`WebContents`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u32);
 
-/// A frame's id outside its renderer (Chromium's `blink::LocalFrameToken`,
-/// a `base::UnguessableToken`): 128 random bits, a frame's own as it
-/// navigates. The browser draws the main frame's, the renderer a child
-/// frame's as it makes it; the browser's frame tree knows a tab's frames
-/// by them. DevTools' and WebDriver's id of a frame is its token written
-/// as 32 upper-case hex digits (`Display`), as Chrome's `frameId` is.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct FrameToken(pub [u8; 16]);
+/// Identifies a page (one tab's `blink::Page`) across the browser and its
+/// renderers: local roots of the same tab in one renderer share a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PageToken(pub u64);
 
-impl FrameToken {
+/// A single local frame instance's id across IPC (Chromium's
+/// `blink::LocalFrameToken`, a `base::UnguessableToken`): 128 random bits,
+/// freshly drawn every time a local frame instance is created and never
+/// reused across crashes or process swaps. Used for all Browser <-> Renderer
+/// message routing (`Routed<M>`) and frame IPC.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LocalFrameToken(pub [u8; 16]);
+
+/// A frame tree node's stable id for DevTools and WebDriver (Chromium's
+/// `devtools_frame_token`, a `base::UnguessableToken`): 128 random bits,
+/// kept across crashes and cross-site process swaps. Written as 32
+/// upper-case hex digits (`Display`), as Chrome's `frameId` and `targetId`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DevToolsFrameToken(pub [u8; 16]);
+
+fn parse_hex_token(text: &str) -> Option<[u8; 16]> {
+    let digits = text.as_bytes();
+    if digits.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        // `from_str_radix` takes a sign, which isn't a digit.
+        if !pair.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn fmt_hex_token(bytes: &[u8; 16], f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    bytes.iter().try_for_each(|byte| write!(f, "{byte:02X}"))
+}
+
+impl LocalFrameToken {
     /// The token `text` writes (`Display`'s 32 hex digits, of either
     /// case), if it is one.
     pub fn parse(text: &str) -> Option<Self> {
-        let digits = text.as_bytes();
-        if digits.len() != 32 {
-            return None;
-        }
-        let mut bytes = [0u8; 16];
-        for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
-            let pair = std::str::from_utf8(pair).ok()?;
-            // `from_str_radix` takes a sign, which isn't a digit.
-            if !pair.bytes().all(|digit| digit.is_ascii_hexdigit()) {
-                return None;
-            }
-            *byte = u8::from_str_radix(pair, 16).ok()?;
-        }
-        Some(Self(bytes))
+        parse_hex_token(text).map(Self)
     }
 }
 
-impl std::fmt::Display for FrameToken {
+impl std::fmt::Display for LocalFrameToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02X}"))
+        fmt_hex_token(&self.0, f)
     }
 }
 
-impl std::fmt::Debug for FrameToken {
+impl std::fmt::Debug for LocalFrameToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FrameToken({self})")
+        write!(f, "LocalFrameToken({self})")
+    }
+}
+
+impl DevToolsFrameToken {
+    /// The token `text` writes (`Display`'s 32 hex digits, of either
+    /// case), if it is one.
+    pub fn parse(text: &str) -> Option<Self> {
+        parse_hex_token(text).map(Self)
+    }
+}
+
+impl std::fmt::Display for DevToolsFrameToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_hex_token(&self.0, f)
+    }
+}
+
+impl std::fmt::Debug for DevToolsFrameToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DevToolsFrameToken({self})")
     }
 }

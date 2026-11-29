@@ -487,6 +487,9 @@ fn a_new_window_a_click_doesnt_open_is_logged_at_the_document() {
     let (mut page, _) = page(&machopo);
     page.call(None, "Log.enable", json!({}));
     load(&mut page, &origin);
+    // A frame of the page first: input goes to the document the compositor
+    // last had a frame of.
+    page.call(None, "Page.captureScreenshot", json!({}));
     for kind in ["mousePressed", "mouseReleased"] {
         let click = json!({ "type": kind, "x": 10, "y": 10, "button": "left", "clickCount": 1 });
         page.call(None, "Input.dispatchMouseEvent", click);

@@ -667,33 +667,70 @@ pub enum VizMsg {
 /// `mojom::CompositorFrameSink` remote, which the browser's
 /// `FrameSinkManager` binds to the client's `FrameSinkId`): the browser
 /// makes it for the client's sink, and the client can't change which, so
-/// it speaks for no other. A renderer in a process of its own names no
-/// sink at all: the browser's IO thread adds the id of the one it bound
-/// that renderer's channel to.
+/// it speaks for no other. A renderer in a process of its own names its
+/// local root's sink ([`ToSink`]), which the browser's IO thread checks is
+/// one it gave that renderer.
 #[derive(Clone)]
 pub struct CompositorFrameSinkSender(Way);
 
 #[derive(Clone)]
 enum Way {
-    /// A client in the browser's process: the message is moved.
+    /// A client in the browser's process: the message is moved. `None`
+    /// while held as a process-level template before [`for_sink`] binds it.
     Local {
-        frame_sink_id: FrameSinkId,
+        frame_sink_id: Option<FrameSinkId>,
         viz: crossbeam_channel::Sender<VizMsg>,
     },
     /// A renderer in a process of its own: the message is written to its
-    /// channel.
-    Channel(ChannelLink),
+    /// channel in a [`ToSink`] envelope once [`for_sink`] binds a sink.
+    Channel(ChannelLink, Option<FrameSinkId>),
+}
+
+/// A renderer's message to one of its local roots' sinks as it crosses its
+/// channel (`to_browser::FRAME_SINK`): the sink the browser bound that
+/// local root to, checked against the renderer's `ViewSinks` allowlist on
+/// the browser's IO thread.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToSink {
+    pub frame_sink_id: FrameSinkId,
+    pub msg: CompositorFrameSinkMsg,
 }
 
 impl CompositorFrameSinkSender {
     /// For the browser: `frame_sink_id`'s way to Viz, at `viz`.
     pub fn new(frame_sink_id: FrameSinkId, viz: crossbeam_channel::Sender<VizMsg>) -> Self {
-        Self(Way::Local { frame_sink_id, viz })
+        Self(Way::Local {
+            frame_sink_id: Some(frame_sink_id),
+            viz,
+        })
     }
 
-    /// For a renderer in a process of its own, whose channel `link` is.
+    /// Process-level factory for a renderer in the browser's process:
+    /// unbound until [`for_sink`](Self::for_sink) binds a local root's sink.
+    pub fn local_factory(viz: crossbeam_channel::Sender<VizMsg>) -> Self {
+        Self(Way::Local {
+            frame_sink_id: None,
+            viz,
+        })
+    }
+
+    /// For a renderer in a process of its own, whose channel `link` is:
+    /// unbound until [`for_sink`](Self::for_sink) binds a local root's sink.
     pub fn over(link: ChannelLink) -> Self {
-        Self(Way::Channel(link))
+        Self(Way::Channel(link, None))
+    }
+
+    /// The same way, bound to `frame_sink_id` (the sink the browser gave a
+    /// local root in `CreateLocalRoot`).
+    #[must_use]
+    pub fn for_sink(&self, frame_sink_id: FrameSinkId) -> Self {
+        Self(match &self.0 {
+            Way::Local { viz, .. } => Way::Local {
+                frame_sink_id: Some(frame_sink_id),
+                viz: viz.clone(),
+            },
+            Way::Channel(link, _) => Way::Channel(link.clone(), Some(frame_sink_id)),
+        })
     }
 
     /// A region of the channel's to draw `len` bytes of pixels in, for a
@@ -705,20 +742,33 @@ impl CompositorFrameSinkSender {
     pub fn take_region(&self, len: usize) -> Option<crate::SharedBufferWriter> {
         match &self.0 {
             Way::Local { .. } => None,
-            Way::Channel(link) => link.take_region(len),
+            Way::Channel(link, _) => link.take_region(len),
         }
     }
 
     /// Sends `msg` to Viz, from this sink. Fails once Viz has gone, or the
-    /// way to it; the message is dropped.
+    /// way to it (or before [`for_sink`](Self::for_sink) binds a sink); the
+    /// message is dropped.
     pub fn send(&self, msg: CompositorFrameSinkMsg) -> Result<(), VizGone> {
         match &self.0 {
-            Way::Local { frame_sink_id, viz } => viz
+            Way::Local {
+                frame_sink_id: Some(frame_sink_id),
+                viz,
+            } => viz
                 .send(VizMsg::FrameSink(*frame_sink_id, msg))
                 .map_err(|_| VizGone),
-            Way::Channel(link) => {
-                send_over(link, to_browser::FRAME_SINK, &msg).map_err(|_| VizGone)
+            Way::Channel(link, Some(frame_sink_id)) => {
+                let to_sink = ToSink {
+                    frame_sink_id: *frame_sink_id,
+                    msg,
+                };
+                send_over(link, to_browser::FRAME_SINK, &to_sink).map_err(|_| VizGone)
             }
+            Way::Local {
+                frame_sink_id: None,
+                ..
+            }
+            | Way::Channel(_, None) => Err(VizGone),
         }
     }
 }
@@ -730,7 +780,10 @@ impl std::fmt::Debug for CompositorFrameSinkSender {
                 .debug_tuple("CompositorFrameSinkSender")
                 .field(frame_sink_id)
                 .finish(),
-            Way::Channel(_) => f.write_str("CompositorFrameSinkSender(channel)"),
+            Way::Channel(_, frame_sink_id) => f
+                .debug_tuple("CompositorFrameSinkSender(channel)")
+                .field(frame_sink_id)
+                .finish(),
         }
     }
 }

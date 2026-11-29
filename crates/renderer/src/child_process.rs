@@ -14,7 +14,7 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
 use protocol::control_channel::{self, BrowserSender, to_renderer};
-use protocol::renderer::{CompositorMsg, RendererMsg};
+use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
 use protocol::viz::CompositorFrameSinkSender;
 use serde::{Deserialize, Serialize};
 
@@ -69,17 +69,18 @@ impl Handler<Channel> for ChildHandler {
                 if let Some(init) = self.init.take() {
                     let _ = init.send(message.decode::<ChildInit>()?);
                 } else {
-                    let msg = message.decode::<RendererMsg>()?;
-                    if matches!(msg, RendererMsg::Crash) {
+                    let routed = message.decode::<Routed<RendererMsg>>()?;
+                    if matches!(routed.msg, RendererMsg::Crash) {
                         // Here, not on the main thread: a renderer that
                         // hangs crashes too.
                         crash();
                     }
-                    let _ = self.to_main.send(msg);
+                    let _ = self.to_main.send(routed.local_root, routed.msg);
                 }
             }
             to_renderer::COMPOSITOR => {
-                let _ = self.to_compositor.send(message.decode::<CompositorMsg>()?);
+                let routed = message.decode::<Routed<CompositorMsg>>()?;
+                let _ = self.to_compositor.send(routed.local_root, routed.msg);
             }
             _ => return Err(BadMessage::Rejected),
         }
@@ -102,7 +103,7 @@ impl Handler<Channel> for ChildHandler {
             ipc::platform::terminate_current_process_immediately(0);
         }
         self.init = None;
-        let _ = self.to_main.send(RendererMsg::Shutdown);
+        let _ = self.to_main.send(None, RendererMsg::Shutdown);
         self.io.stop();
     }
 }

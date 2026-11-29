@@ -307,7 +307,7 @@ impl RenderThread {
     /// The child frame `id` names, if the engine has it: one gone as its
     /// iframe went is no frame's at once.
     fn frame_id_of(&mut self, id: &str) -> Option<FrameId> {
-        self.child_of_token(protocol::FrameToken::parse(id)?)
+        self.child_of_token(protocol::LocalFrameToken::parse(id)?)
     }
 
     /// Switch To Frame's work in the page: the child frame of the context's

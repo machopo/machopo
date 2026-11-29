@@ -451,7 +451,7 @@ impl Clipboard for NoClipboard {
 /// session themselves.
 fn browser() -> (
     BrowserWindow,
-    Receiver<(TabId, browser::ContentsEvent)>,
+    Receiver<(Option<TabId>, browser::ContentsEvent)>,
     windowless::ContextLost,
 ) {
     browser_at(1.0)
@@ -462,7 +462,7 @@ fn browser_at(
     scale: f32,
 ) -> (
     BrowserWindow,
-    Receiver<(TabId, browser::ContentsEvent)>,
+    Receiver<(Option<TabId>, browser::ContentsEvent)>,
     windowless::ContextLost,
 ) {
     let size = Size::new(400, 300);
@@ -539,11 +539,14 @@ fn waiting_for_a_load_waits_for_did_finish_load() {
         // Nothing answers it but `DidFinishLoad`, which the session hasn't had.
         assert!(!answered(&messages, 2));
         let (tab, event) = host_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let Some(msg) = browser.view_mut().on_contents_event(tab, event) else {
-            continue;
-        };
-        session.on_renderer_message(tab, &msg, &browser);
-        if let RendererHostMsg::DidFinishLoad { .. } = msg {
+        let mut finished = false;
+        for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
+            session.on_renderer_message(tab, &msg, &browser);
+            if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
+                finished = true;
+            }
+        }
+        if finished {
             break;
         }
     }
@@ -716,12 +719,11 @@ fn waiting_for_a_load_waits_for_the_shown_tabs() {
     let mut session = AutomationSession::new(&browser, outbox);
     let until_loaded = |browser: &mut BrowserWindow, session: &mut AutomationSession, of: TabId| loop {
         let (tab, event) = host_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let Some(msg) = browser.view_mut().on_contents_event(tab, event) else {
-            continue;
-        };
-        session.on_renderer_message(tab, &msg, browser);
-        if tab == of && matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
-            return;
+        for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
+            session.on_renderer_message(tab, &msg, browser);
+            if tab == of && matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
+                return;
+            }
         }
     };
     // The first tab's second navigation has loaded.
@@ -872,6 +874,56 @@ fn a_renderer_gone_fails_what_waits_for_it() {
         assert_eq!(
             error.as_ref().unwrap_err().message,
             "the tab's renderer has gone"
+        );
+    }
+    browser.shutdown();
+}
+
+/// Closing a tab fails its pending waits (both forwarded CDP commands and
+/// automation waits) with `Inspected target navigated or closed` directly on
+/// tab removal, without relying on a late `RendererGone`.
+#[test]
+fn closing_a_tab_fails_its_pending_waits() {
+    let (mut browser, _host_rx, _context_lost) = browser();
+    let (outbox, messages) = unbounded();
+    let mut session = AutomationSession::new(&browser, outbox);
+    browser.view_mut().run(browser_view::Command::NewTab);
+    let closed_tab = browser.view().web_contents().tab();
+    assert!(
+        session
+            .command(command(1, Method::MachopoWaitForLoad), &mut browser)
+            .is_none()
+    );
+    let target_id = session.target_id(closed_tab).expect("the new tab is seen");
+    let attach = Method::TargetAttachToTarget(AttachToTarget {
+        target_id: target_id.clone(),
+        flatten: true,
+    });
+    session.command(command(2, attach), &mut browser);
+    let attached = answer(&messages, 2).expect("attached").unwrap();
+    let session_id = attached["sessionId"].as_str().map(str::to_owned);
+    let eval = Command {
+        id: 3,
+        session_id: session_id.clone(),
+        method: Method::Other {
+            name: "Runtime.evaluate".into(),
+            params: serde_json::json!({ "expression": "1 + 1" }),
+        },
+    };
+    assert!(session.command(eval, &mut browser).is_none());
+    // Close the tab from the UI side without delivering any `RendererGone`.
+    assert!(browser.view_mut().close(closed_tab));
+    session.sync(&browser);
+    let answers: Vec<_> = messages.try_iter().collect();
+    for id in [1, 3] {
+        let answered = answers.iter().find_map(|message| match message {
+            Message::Response(response) if response.id == id => Some(&response.result),
+            _ => None,
+        });
+        let error = answered.unwrap_or_else(|| panic!("{id} wasn't answered: {answers:?}"));
+        assert_eq!(
+            error.as_ref().unwrap_err().message,
+            "Inspected target navigated or closed"
         );
     }
     browser.shutdown();

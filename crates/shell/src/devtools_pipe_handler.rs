@@ -81,9 +81,9 @@ impl Default for Options {
 /// takes its place in the history.
 pub fn start_blank(browser: &mut BrowserWindow) {
     let tab = browser.view().web_contents().tab();
-    browser
-        .view_mut()
-        .update_contents(tab, |contents| contents.navigate_initial("about:blank"));
+    browser.view_mut().update_contents(tab, |contents, hosts| {
+        contents.navigate_initial(hosts, "about:blank")
+    });
 }
 
 /// What the pipe's reader read: a command, or why a message isn't one,

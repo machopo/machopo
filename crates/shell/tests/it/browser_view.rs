@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
-use browser::{ContentsEvent, NetworkContextParams, WebContents};
+use browser::{ContentsEvent, NetworkContextParams, RenderProcessHosts, WebContents};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
 use net::test_server::{Route, TestServer};
@@ -70,8 +70,8 @@ impl ContextProvider for QuietGpu {
 
 struct Window {
     view: BrowserView,
-    host: Receiver<(TabId, ContentsEvent)>,
-    host_tx: Sender<(TabId, ContentsEvent)>,
+    host: Receiver<(Option<TabId>, ContentsEvent)>,
+    host_tx: Sender<(Option<TabId>, ContentsEvent)>,
     viz: Receiver<VizMsg>,
     viz_tx: Sender<VizMsg>,
     /// The renderers' `BeginFrame`s, sent back to back as Viz messages are
@@ -120,11 +120,13 @@ impl Window {
     ) -> Self {
         let (viz_tx, viz) = unbounded::<VizMsg>();
         let (host_tx, host) = unbounded();
-        let web_contents = start_contents(TabId(0), &viz_tx, &host_tx);
+        let mut hosts = RenderProcessHosts::new();
+        let web_contents = start_contents(&mut hosts, TabId(0), &viz_tx, &host_tx);
         let closed = Rc::default();
         let clipboard = SharedClipboard::default();
         let mut view = BrowserView::new(
             web_contents,
+            hosts,
             viz_tx.clone(),
             gpu,
             true,
@@ -163,11 +165,20 @@ impl Window {
         let mut window = Self::open(window_size(scale), scale);
         window.view.set_layout(Some(side_by_side_layout(overlap)));
         window.load(first);
-        let contents = start_contents(SECOND, &window.viz_tx, &window.host_tx);
+        let contents = start_contents(
+            window.view.hosts_mut(),
+            SECOND,
+            &window.viz_tx,
+            &window.host_tx,
+        );
         window.view.add_web_view(contents);
-        let second_contents = window.view.contents_mut(SECOND).unwrap();
-        second_contents.navigate(second);
-        let latest = second_contents.latest_navigation_id();
+        let latest = window
+            .view
+            .update_contents(SECOND, |contents, hosts| {
+                contents.navigate(hosts, second);
+                contents.latest_navigation_id()
+            })
+            .unwrap();
         window.until_from(|tab, msg| {
             tab == SECOND
                 && matches!(msg, RendererHostMsg::DidFinishLoad { navigation_id, .. } if *navigation_id == latest)
@@ -269,11 +280,12 @@ impl Window {
             }
             self.send_begin_frames();
             // Messages may keep coming: the wait as a whole is bounded.
-            if let Ok((tab, event)) = self.host.recv_timeout(Duration::from_millis(5))
-                && let Some(msg) = self.view.on_contents_event(tab, event)
-                && done(tab, &msg)
-            {
-                return;
+            if let Ok((tab, event)) = self.host.recv_timeout(Duration::from_millis(5)) {
+                for (tab, msg) in self.view.on_contents_event(tab, event) {
+                    if done(tab, &msg) {
+                        return;
+                    }
+                }
             }
             assert!(start.elapsed() < TIMEOUT, "the renderer answers");
         }
@@ -508,19 +520,23 @@ impl Window {
 /// sinks.
 struct TestTabs {
     viz: Sender<VizMsg>,
-    host: Sender<(TabId, ContentsEvent)>,
+    host: Sender<(Option<TabId>, ContentsEvent)>,
     closed: Rc<RefCell<Vec<TabId>>>,
 }
 
 impl TabFactory for TestTabs {
-    fn create(&mut self, tab: TabId) -> Result<WebContents, String> {
-        Ok(start_contents(tab, &self.viz, &self.host))
+    fn create(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        tab: TabId,
+    ) -> Result<WebContents, String> {
+        Ok(start_contents(hosts, tab, &self.viz, &self.host))
     }
 
-    fn destroy(&mut self, mut contents: WebContents) {
+    fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
         self.closed.borrow_mut().push(contents.tab());
         let sink = contents.frame_sink_id();
-        contents.shutdown();
+        contents.shutdown(hosts);
         let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
     }
 }
@@ -528,13 +544,15 @@ impl TabFactory for TestTabs {
 /// Starts `tab`'s renderer, its frames going to `viz` and its messages to
 /// `host`, and tells Viz of its sink, to send it `BeginFrame`s.
 fn start_contents(
+    hosts: &mut RenderProcessHosts,
     tab: TabId,
     viz: &Sender<VizMsg>,
-    host: &Sender<(TabId, ContentsEvent)>,
+    host: &Sender<(Option<TabId>, ContentsEvent)>,
 ) -> WebContents {
     let host = host.clone();
     let contents = WebContents::new(
         tab,
+        hosts,
         browser::RendererFlags {
             test_fonts: true,
             web_tests: false,
@@ -1327,7 +1345,7 @@ fn keys_go_to_the_web_view_pressed_last() {
     // Gone while it has the keys and the pointer: both go back.
     window.view.mouse_input(MouseButton::Left, true);
     let mut gone = window.view.remove_web_view(SECOND).expect("shown");
-    gone.shutdown();
+    gone.shutdown(window.view.hosts_mut());
     assert!(
         window.view.remove_web_view(TabId(0)).is_none(),
         "the tab stays"
@@ -1540,7 +1558,7 @@ fn an_ended_renderers_late_message_counts_for_nothing() {
     window.view.navigate(&server.url("/"));
     // Its child frame's coming, held back.
     let start = Instant::now();
-    let (tab, renderer, held) = loop {
+    let (tab, renderer, local_root, held) = loop {
         while let Ok(msg) = window.viz.try_recv() {
             window.viz_message(msg);
         }
@@ -1549,8 +1567,9 @@ fn an_ended_renderers_late_message_counts_for_nothing() {
             match event {
                 ContentsEvent::Renderer {
                     renderer,
+                    local_root,
                     msg: msg @ RendererHostMsg::DidCreateChildFrame { .. },
-                } => break (tab, renderer, msg),
+                } => break (tab, renderer, local_root, msg),
                 event => {
                     window.view.on_contents_event(tab, event);
                 }
@@ -1560,13 +1579,14 @@ fn an_ended_renderers_late_message_counts_for_nothing() {
     };
     let late = |msg: &RendererHostMsg| ContentsEvent::Renderer {
         renderer,
+        local_root,
         msg: msg.clone(),
     };
     window.view.navigate("about:crash");
-    assert!(window.view.on_contents_event(tab, late(&held)).is_none());
+    assert!(window.view.on_contents_event(tab, late(&held)).is_empty());
     window.shortcut("r");
     window.until_loaded();
-    assert!(window.view.on_contents_event(tab, late(&held)).is_none());
+    assert!(window.view.on_contents_event(tab, late(&held)).is_empty());
     window.close();
 }
 

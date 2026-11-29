@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base::numerics::saturated_cast;
-use browser::{ContentsEvent, NetworkContextParams, RendererFlags, StoragePartition, WebContents};
+use browser::{
+    ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags, Route,
+    StoragePartition, WebContents,
+};
 use crossbeam_channel::unbounded;
 use gfx::Size;
-use protocol::TabId;
 use protocol::input::InputEvent;
 use protocol::renderer::RendererHostMsg;
 use protocol::viz::{CompositorFrameSinkMsg, ContextProvider, CopyOutputRequest, VizMsg};
+use protocol::{LocalFrameToken, TabId};
 use viz::{BeginFrameSource, Display, GpuSharedImages, WgpuRenderer};
 
 /// The first frame that shows a navigation fully loaded.
@@ -61,7 +64,11 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 enum Event {
     Viz(VizMsg),
     /// From a renderer: the tab's, or one it ended.
-    Host(browser::RendererId, RendererHostMsg),
+    Host(
+        browser::RendererId,
+        Option<LocalFrameToken>,
+        RendererHostMsg,
+    ),
     /// What a renderer's IO thread found bad.
     Bad(browser::RendererId, browser::BadMessageReason),
     /// A frame's navigation's redirect, response, body's data or end.
@@ -246,8 +253,10 @@ fn drive(
         user_agent: user_agent.clone(),
         ..network
     };
+    let mut hosts = RenderProcessHosts::new();
     let mut web_contents = WebContents::new(
         TabId(0),
+        &mut hosts,
         RendererFlags {
             test_fonts,
             // Tests that use `reftest-wait` are captured once it goes.
@@ -274,7 +283,11 @@ fn drive(
             .map_err(|e| format!("failed to start the storage and the network service: {e}"))?,
         Box::new(move |_tab, event| {
             let _ = events_tx.send(match event {
-                ContentsEvent::Renderer { renderer, msg } => Event::Host(renderer, msg),
+                ContentsEvent::Renderer {
+                    renderer,
+                    local_root,
+                    msg,
+                } => Event::Host(renderer, local_root, msg),
                 ContentsEvent::BadMessage { renderer, reason } => Event::Bad(renderer, reason),
                 ContentsEvent::NavigationStarted(_) => Event::Other,
                 event => Event::Navigation(Box::new(event)),
@@ -286,7 +299,7 @@ fn drive(
     web_contents.resize(viewport_size, device_scale_factor);
     // As in Chrome's headless mode, the page has the focus.
     web_contents.set_focus(true);
-    web_contents.navigate(url);
+    web_contents.navigate(&mut hosts, url);
 
     let mut display = Display::new(renderer, web_contents.frame_sink_id());
     // `BeginFrame`s go out back to back: the next as soon as the renderer
@@ -479,17 +492,24 @@ fn drive(
                 display.remove_frame_sink(sink);
             }
             Ok(Event::Viz(VizMsg::Display(_))) => {}
-            Ok(Event::Navigation(event)) => web_contents.on_navigation_event(*event),
+            Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),
             Ok(Event::Bad(renderer, reason)) => {
                 if web_contents.is_current_renderer(renderer) {
-                    web_contents.received_bad_message(reason);
+                    web_contents.received_bad_message(&mut hosts, reason);
                 }
             }
             Ok(Event::Other) => {}
-            // What a renderer the tab ended still sent counts for nothing.
-            Ok(Event::Host(renderer, _)) if !web_contents.is_current_renderer(renderer) => {}
-            Ok(Event::Host(_, msg)) => {
-                web_contents.on_renderer_message(&msg);
+            Ok(Event::Host(renderer, local_root, msg)) => {
+                match hosts.route(renderer, local_root, &msg) {
+                    Route::LocalRoot { .. } | Route::Renderer(_)
+                        if web_contents.is_current_renderer(renderer) => {}
+                    Route::Bad(_, reason) if web_contents.is_current_renderer(renderer) => {
+                        web_contents.received_bad_message(&mut hosts, reason);
+                        continue;
+                    }
+                    _ => continue,
+                }
+                web_contents.on_renderer_message(&mut hosts, &msg);
                 match msg {
                     RendererHostMsg::UpdateTitle(t) => title = Some(t),
                     RendererHostMsg::IdleFrameReady { frame_token } => {
@@ -565,7 +585,7 @@ fn drive(
         reason = "seconds from now: within any clock's range"
     )]
     let deadline = asked + browser::shutdown::LIMIT;
-    let left = web_contents.wait_for_shutdown(asked, deadline);
+    let left = web_contents.wait_for_shutdown(&mut hosts, asked, deadline);
     // The renderer has gone, so the frame forwarder's channel closes; one
     // left running keeps it open, and the forwarder with it.
     drop(web_contents);

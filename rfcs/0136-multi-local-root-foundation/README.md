@@ -1,7 +1,7 @@
 # RFC 0136：通用多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座
 
 - 開始日期：2026-11-29
-- 狀態：👍 已接受：2026-11-29
+- 狀態：🚧 已排程：2026-11-29
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`R1`**（M3 後半與 M4 OOPIF 共用的第一張底座 RFC；取代原 [RFC 0131](../0131-window-open/README.md) 第 1–2 段並預先對齊 M4 分層）。

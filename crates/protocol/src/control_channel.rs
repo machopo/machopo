@@ -11,7 +11,8 @@ use crossbeam_channel::Sender;
 use ipc::core::channel::MAX_QUEUED_BYTES;
 use ipc::endpoint::{Config, Link, SendError};
 
-use crate::renderer::RendererHostMsg;
+use crate::LocalFrameToken;
+use crate::renderer::{RendererHostMsg, Routed};
 
 /// The channel's end, as a process's threads send by it.
 pub type ChannelLink = Link<ipc::platform::Channel>;
@@ -19,10 +20,11 @@ pub type ChannelLink = Link<ipc::platform::Channel>;
 /// The destinations at a renderer's end: what the browser's messages are
 /// for.
 pub mod to_renderer {
-    /// [`crate::renderer::RendererMsg`], for the main thread; the first
-    /// one is what the renderer starts with.
+    /// [`crate::renderer::RendererMsg`], in its envelope ([`Routed`]), for
+    /// the main thread; the first message is the renderer's `ChildInit`.
     pub const MAIN: u32 = 0;
-    /// [`crate::renderer::CompositorMsg`], for the compositor thread.
+    /// [`crate::renderer::CompositorMsg`], in its envelope ([`Routed`]),
+    /// for the compositor thread.
     pub const COMPOSITOR: u32 = 1;
     /// How many there are.
     pub const COUNT: u32 = 2;
@@ -31,10 +33,11 @@ pub mod to_renderer {
 /// The destinations at the browser's end: what a renderer's messages are
 /// for.
 pub mod to_browser {
-    /// [`crate::renderer::RendererHostMsg`].
+    /// [`crate::renderer::RendererHostMsg`], in its envelope ([`Routed`]).
     pub const HOST: u32 = 0;
-    /// [`crate::viz::CompositorFrameSinkMsg`], for Viz: the browser adds
-    /// which sink it is from.
+    /// [`crate::viz::ToSink`], for Viz: names the frame sink of the local
+    /// root it is from, which the browser's IO thread checks it gave the
+    /// renderer.
     pub const FRAME_SINK: u32 = 1;
     /// How many there are.
     pub const COUNT: u32 = 2;
@@ -72,13 +75,19 @@ pub struct BrowserGone;
 
 /// A renderer's way to send the browser a message (a `mojo::Remote` to
 /// the browser's interfaces), from any of its threads, without waiting.
+/// One bound to a local root ([`bound`](Self::bound)) is that local root's
+/// (a remote of its frame's or widget's interfaces): its messages say so;
+/// one that isn't is the renderer's own.
 #[derive(Clone)]
-pub struct BrowserSender(Way);
+pub struct BrowserSender {
+    way: Way,
+    local_root: Option<LocalFrameToken>,
+}
 
 #[derive(Clone)]
 enum Way {
     /// A renderer in the browser's process: the message is moved.
-    Local(Sender<RendererHostMsg>),
+    Local(Sender<Routed<RendererHostMsg>>),
     /// A renderer in its own: the message is written to its channel.
     Channel(ChannelLink),
 }
@@ -86,29 +95,56 @@ enum Way {
 impl BrowserSender {
     /// For a renderer in a process of its own, whose channel `link` is.
     pub fn over(link: ChannelLink) -> Self {
-        Self(Way::Channel(link))
+        Self {
+            way: Way::Channel(link),
+            local_root: None,
+        }
+    }
+
+    /// The same way, bound to the local root whose token `local_root` is:
+    /// what is sent by it is of that local root.
+    #[must_use]
+    pub fn bound(&self, local_root: LocalFrameToken) -> Self {
+        Self {
+            way: self.way.clone(),
+            local_root: Some(local_root),
+        }
+    }
+
+    /// The local root it is bound to, if it is.
+    pub fn local_root(&self) -> Option<LocalFrameToken> {
+        self.local_root
     }
 
     /// Fails once the browser's end has gone; the message is dropped.
     pub fn send(&self, msg: RendererHostMsg) -> Result<(), BrowserGone> {
-        match &self.0 {
-            Way::Local(sender) => sender.send(msg).map_err(|_| BrowserGone),
-            Way::Channel(link) => send_over(link, to_browser::HOST, &msg).map_err(|_| BrowserGone),
+        let routed = Routed {
+            local_root: self.local_root,
+            msg,
+        };
+        match &self.way {
+            Way::Local(sender) => sender.send(routed).map_err(|_| BrowserGone),
+            Way::Channel(link) => {
+                send_over(link, to_browser::HOST, &routed).map_err(|_| BrowserGone)
+            }
         }
     }
 }
 
 /// For a renderer in the browser's process, and the tests that stand in
 /// for a browser.
-impl From<Sender<RendererHostMsg>> for BrowserSender {
-    fn from(sender: Sender<RendererHostMsg>) -> Self {
-        Self(Way::Local(sender))
+impl From<Sender<Routed<RendererHostMsg>>> for BrowserSender {
+    fn from(sender: Sender<Routed<RendererHostMsg>>) -> Self {
+        Self {
+            way: Way::Local(sender),
+            local_root: None,
+        }
     }
 }
 
 impl std::fmt::Debug for BrowserSender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.0 {
+        f.write_str(match self.way {
             Way::Local(_) => "BrowserSender(local)",
             Way::Channel(_) => "BrowserSender(channel)",
         })

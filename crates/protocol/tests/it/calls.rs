@@ -1,0 +1,66 @@
+//! Routing classification (`is_process_level`) and synchronous call refusal
+//! (`refusal`) on `RendererHostMsg`, plus `CompositorFrameSinkSender::for_sink`.
+
+use protocol::LocalFrameToken;
+use protocol::renderer::{RendererHostMsg, RendererMsg, StorageKind};
+use protocol::viz::{CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkId, VizMsg};
+
+#[test]
+fn process_level_and_refusal_messages() {
+    assert!(RendererHostMsg::RendererReady.is_process_level());
+    assert!(RendererHostMsg::RendererGone.is_process_level());
+    assert!(
+        RendererHostMsg::RevokeBlobUrl {
+            url: "blob:https://a.example/1".into()
+        }
+        .is_process_level()
+    );
+    assert!(!RendererHostMsg::UpdateTitle("t".into()).is_process_level());
+    assert!(
+        !RendererHostMsg::OpenStorageArea {
+            frame: LocalFrameToken([1; 16]),
+            kind: StorageKind::Local,
+            request_id: 9,
+        }
+        .is_process_level()
+    );
+
+    let open = RendererHostMsg::OpenStorageArea {
+        frame: LocalFrameToken([1; 16]),
+        kind: StorageKind::Local,
+        request_id: 42,
+    };
+    assert!(matches!(
+        open.refusal(),
+        Some(RendererMsg::StorageAreaOpened {
+            request_id: 42,
+            area: None
+        })
+    ));
+    assert!(RendererHostMsg::RendererReady.refusal().is_none());
+    assert!(RendererHostMsg::UpdateTitle("t".into()).refusal().is_none());
+}
+
+#[test]
+fn frame_sink_sender_requires_sink_binding() {
+    let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+    let factory = CompositorFrameSinkSender::local_factory(viz_tx);
+    assert!(
+        factory
+            .send(CompositorFrameSinkMsg::DidNotProduceFrame)
+            .is_err()
+    );
+
+    let sink = FrameSinkId {
+        client_id: 3,
+        sink_id: 7,
+    };
+    let bound = factory.for_sink(sink);
+    bound
+        .send(CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
+        .expect("bound sink sends");
+    assert!(matches!(
+        viz_rx.try_recv(),
+        Ok(VizMsg::FrameSink(id, CompositorFrameSinkMsg::SetNeedsBeginFrame(true))) if id == sink
+    ));
+}

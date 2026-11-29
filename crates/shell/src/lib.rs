@@ -110,43 +110,46 @@ pub fn renderer_launcher(process_per_tab: bool, test_fonts: bool) -> browser::Re
     if !process_per_tab {
         return browser::RendererLauncher::InProcess(SCRIPT_ENGINES);
     }
-    browser::RendererLauncher::Process(std::sync::Arc::new(move || {
-        // The executable as it was started: one replaced on disk since is
-        // another build, which may speak otherwise. A path that can't be
-        // had starts nothing, and the tab says its renderer didn't start.
-        let executable = std::env::current_exe().unwrap_or_default();
-        let mut command = std::process::Command::new(executable);
-        command.arg(RENDERER_PROCESS_SWITCH);
-        renderer_sandbox::ChildSwitches::for_renderer(test_fonts).append_to(&mut command);
-        renderer_sandbox::limit_environment(&mut command);
-        // This machine's time zone, by name: ICU then finds it without the
-        // zone files, which the renderer's sandbox doesn't let it read.
-        #[cfg(target_os = "linux")]
-        if let Some(zone) = renderer_sandbox::linux::renderer_time_zone() {
-            command.env("TZ", zone);
-        }
-        // Its input is nothing, as a Chromium child's (`LaunchProcess`); its
-        // output and errors are the browser's, as a Chromium child's are.
-        // The pipe isn't among them: the browser took its ends
-        // close-on-exec (not inheritable on Windows), so a client hears the
-        // pipe end as the browser does, not once the last renderer has.
-        command.stdin(std::process::Stdio::null());
-        let mut process = browser::RendererProcess::new(command);
-        // What `limit_environment` cleared, where the process isn't the
-        // standard library's to start.
-        #[cfg(windows)]
-        {
-            process.clear_environment = renderer_sandbox::LIMITS_ENVIRONMENT;
-        }
-        process.sandbox = renderer_sandbox::sandbox();
-        // Started inside its sandbox, it can open nothing: what it writes
-        // is opened for it here.
-        #[cfg(windows)]
-        if process.sandbox.is_some() {
-            renderer_sandbox::windows::hand_files(&mut process);
-        }
-        process
-    }))
+    browser::RendererLauncher::Process {
+        start: std::sync::Arc::new(move || {
+            // The executable as it was started: one replaced on disk since is
+            // another build, which may speak otherwise. A path that can't be
+            // had starts nothing, and the tab says its renderer didn't start.
+            let executable = std::env::current_exe().unwrap_or_default();
+            let mut command = std::process::Command::new(executable);
+            command.arg(RENDERER_PROCESS_SWITCH);
+            renderer_sandbox::ChildSwitches::for_renderer(test_fonts).append_to(&mut command);
+            renderer_sandbox::limit_environment(&mut command);
+            // This machine's time zone, by name: ICU then finds it without the
+            // zone files, which the renderer's sandbox doesn't let it read.
+            #[cfg(target_os = "linux")]
+            if let Some(zone) = renderer_sandbox::linux::renderer_time_zone() {
+                command.env("TZ", zone);
+            }
+            // Its input is nothing, as a Chromium child's (`LaunchProcess`); its
+            // output and errors are the browser's, as a Chromium child's are.
+            // The pipe isn't among them: the browser took its ends
+            // close-on-exec (not inheritable on Windows), so a client hears the
+            // pipe end as the browser does, not once the last renderer has.
+            command.stdin(std::process::Stdio::null());
+            let mut process = browser::RendererProcess::new(command);
+            // What `limit_environment` cleared, where the process isn't the
+            // standard library's to start.
+            #[cfg(windows)]
+            {
+                process.clear_environment = renderer_sandbox::LIMITS_ENVIRONMENT;
+            }
+            process.sandbox = renderer_sandbox::sandbox();
+            // Started inside its sandbox, it can open nothing: what it writes
+            // is opened for it here.
+            #[cfg(windows)]
+            if process.sandbox.is_some() {
+                renderer_sandbox::windows::hand_files(&mut process);
+            }
+            process
+        }),
+        wasm_engine: true,
+    }
 }
 
 /// URLs pass through; anything else is a file path, which becomes a

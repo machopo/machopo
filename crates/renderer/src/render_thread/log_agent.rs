@@ -343,9 +343,11 @@ mod tests {
 
     /// What `session` was sent: the entries' texts, then `answered` for
     /// the answer.
-    fn sent(from: &crossbeam_channel::Receiver<RendererHostMsg>) -> Vec<String> {
+    fn sent(
+        from: &crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
+    ) -> Vec<String> {
         from.try_iter()
-            .map(|msg| match msg {
+            .map(|routed| match routed.msg {
                 RendererHostMsg::DevToolsMessage { message, .. } => {
                     let message: Value = serde_json::from_str(&message).unwrap();
                     match message["params"]["entry"]["text"].as_str() {

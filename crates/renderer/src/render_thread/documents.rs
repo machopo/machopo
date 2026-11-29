@@ -17,7 +17,6 @@ use compositor::DocumentId;
 use dom::{Dom, NodeRoot};
 use dom_api::FrameLayout as _;
 use dom_api::document_loader::ParseOutcome;
-use dom_api::encoding;
 use dom_api::{
     ChildNavigation, FrameId, FrameRequest, KeyInput, KeyResult, MouseAction, MouseInput,
     ScriptEngine, WheelInput,
@@ -28,9 +27,11 @@ use protocol::input::{InputEvent, Modifiers, MouseButton};
 use protocol::network::{
     CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest, ResponseTainting,
 };
+use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
     CursorType, MenuItem, MenuItemKind, PopupMenu, PopupMenuResult, RendererHostMsg,
 };
+use protocol::{DevToolsFrameToken, LocalFrameToken};
 use url::Url;
 
 use super::document_body::{BodyRead, DocumentBody, NavigationBody};
@@ -171,7 +172,7 @@ pub(super) struct ChildCommit<'a> {
     pub(super) timing: crate::navigation_timing::NavigationTiming,
     pub(super) content_language: Option<&'a str>,
     pub(super) navigation_id: u64,
-    pub(super) token: protocol::FrameToken,
+    pub(super) token: LocalFrameToken,
     pub(super) url: String,
     /// The document it has its origin from, if not its URL or its parent.
     pub(super) origin_source: Option<NodeRoot>,
@@ -214,7 +215,7 @@ fn set_document_metadata(
 /// `navigation_id` as DevTools tells them; none before DevTools gave the
 /// frame its token.
 fn main_frame_info(
-    token: Option<protocol::FrameToken>,
+    token: Option<DevToolsFrameToken>,
     navigation_id: u64,
     url: &Url,
     mime_type: &str,
@@ -339,14 +340,14 @@ impl RenderThread {
         loader: u64,
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
+        script_engine: ScriptEngineKind,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
         let document_id = crate::frame_view::next_document_id();
-        // The engine the document's scripts are of, known before it is
-        // parsed: a page whose engine is the other kind takes a new one.
-        let wasm = self.script_engine.wasm_engine.is_some()
-            && mime_type == "text/html"
-            && encoding::declares_wasm_scripts(&body.start);
+        // The engine the document's scripts are of, as decided by the browser
+        // before commit: a page whose engine is the other kind takes a new one.
+        let wasm =
+            self.script_engine.wasm_engine.is_some() && script_engine == ScriptEngineKind::Wasm;
         let replacing = self.engine.is_some() && self.engine_is_wasm != wasm;
         // The initiator's document is the engine before's, which goes with
         // its DOM (what the renderer holds of it let go first): no other
@@ -394,7 +395,7 @@ impl RenderThread {
         // with it.
         if !self.devtools_sessions.is_empty()
             && let Some(main) = main_frame_info(
-                self.render_frames.top_token(),
+                self.render_frames.top_devtools_token(),
                 navigation_id,
                 &document_url,
                 mime_type,
@@ -530,7 +531,7 @@ impl RenderThread {
             },
         );
         self.request_main_frame();
-        if let Some(frame) = self.render_frames.top_token() {
+        if let Some(frame) = self.render_frames.top_local_token() {
             let _ = self.to_browser.send(RendererHostMsg::DidCommitNavigation {
                 frame,
                 navigation_id,
@@ -766,14 +767,14 @@ impl RenderThread {
 
     /// Child frame `frame`'s token, the engine's (its frames are the one
     /// list of them).
-    pub(super) fn child_token(&mut self, frame: FrameId) -> Option<protocol::FrameToken> {
+    pub(super) fn child_token(&mut self, frame: FrameId) -> Option<LocalFrameToken> {
         self.engine.as_mut()?.frame_token(frame)
     }
 
     /// The frame whose token is `token`, the top-level one or a child, if
     /// it is there.
-    pub(super) fn frame_of_token(&mut self, token: protocol::FrameToken) -> Option<FrameId> {
-        if self.render_frames.top_token() == Some(token) {
+    pub(super) fn frame_of_token(&mut self, token: LocalFrameToken) -> Option<FrameId> {
+        if self.render_frames.top_local_token() == Some(token) {
             self.render_frames.top()
         } else {
             self.child_of_token(token)
@@ -785,7 +786,7 @@ impl RenderThread {
     /// frame's document; dropped if the frame isn't there.
     pub(super) fn add_message_to_console(
         &mut self,
-        token: protocol::FrameToken,
+        token: LocalFrameToken,
         level: protocol::renderer::ConsoleMessageLevel,
         text: String,
     ) {
@@ -804,7 +805,7 @@ impl RenderThread {
 
     /// A CSP violation the browser found in `token`'s context: its message
     /// in the page's log; dropped if the frame isn't there.
-    pub(super) fn report_csp_violation(&mut self, token: protocol::FrameToken, message: String) {
+    pub(super) fn report_csp_violation(&mut self, token: LocalFrameToken, message: String) {
         if self.frame_of_token(token).is_some() {
             self.log_agent
                 .add(super::log_agent::LogEntry::csp_violation(message));
@@ -812,7 +813,7 @@ impl RenderThread {
     }
 
     /// The child frame whose token is `token`, if the engine has it.
-    pub(super) fn child_of_token(&mut self, token: protocol::FrameToken) -> Option<FrameId> {
+    pub(super) fn child_of_token(&mut self, token: LocalFrameToken) -> Option<FrameId> {
         self.engine.as_mut()?.frame_of_token(token)
     }
 
@@ -961,9 +962,9 @@ impl RenderThread {
 
     /// The token the browser knows `frame` by: the main frame's, the
     /// browser's; a child frame's, the engine's.
-    pub(super) fn frame_token(&mut self, frame: FrameId) -> Option<protocol::FrameToken> {
+    pub(super) fn frame_token(&mut self, frame: FrameId) -> Option<LocalFrameToken> {
         if self.render_frames.top() == Some(frame) {
-            self.render_frames.top_token()
+            self.render_frames.top_local_token()
         } else {
             self.child_token(frame)
         }
@@ -977,7 +978,7 @@ impl RenderThread {
     /// another document by now, the browser loads the entry.
     pub(super) fn commit_same_document_traversal(
         &mut self,
-        token: protocol::FrameToken,
+        token: LocalFrameToken,
         navigation_id: u64,
         document: u64,
         url: &str,
@@ -1040,7 +1041,7 @@ impl RenderThread {
     /// stopped short as the later one replaced it). Whether it committed.
     pub(super) fn commit_child_navigation(
         &mut self,
-        token: protocol::FrameToken,
+        token: LocalFrameToken,
         begin_id: Option<u64>,
         document: ChildDocument<'_>,
         navigation: ChildCommit<'_>,
@@ -1091,7 +1092,7 @@ impl RenderThread {
     /// `no-referrer` policy (its iframe's, as it asked).
     pub(super) fn child_no_referrer_of(
         &mut self,
-        token: protocol::FrameToken,
+        token: LocalFrameToken,
         begin_id: Option<u64>,
     ) -> bool {
         let frame = self.child_of_token(token);
@@ -1104,7 +1105,7 @@ impl RenderThread {
     /// The browser dropped navigation `id` of child frame `token`
     /// (`NavigationDropped`): it no longer loads, and its parent's `load`
     /// no longer waits for it, unless it asked for another since.
-    pub(super) fn navigation_dropped(&mut self, token: protocol::FrameToken, id: u64) {
+    pub(super) fn navigation_dropped(&mut self, token: LocalFrameToken, id: u64) {
         let Some(frame) = self.child_of_token(token) else {
             return;
         };
@@ -1127,7 +1128,7 @@ impl RenderThread {
     /// its own: an empty document commits, as one fetched would once its
     /// response came (Chrome's goes through a navigation request too).
     /// Nothing if a navigation took its place since, or the frame went.
-    pub(super) fn run_child_commit(&mut self, token: protocol::FrameToken) {
+    pub(super) fn run_child_commit(&mut self, token: LocalFrameToken) {
         let Some(frame) = self.child_of_token(token) else {
             return;
         };
@@ -1468,11 +1469,7 @@ impl RenderThread {
 
     /// The document `token`'s navigation `navigation_id` committed in it,
     /// while its body comes: its frame.
-    fn frame_with_body(
-        &mut self,
-        token: protocol::FrameToken,
-        navigation_id: u64,
-    ) -> Option<FrameId> {
+    fn frame_with_body(&mut self, token: LocalFrameToken, navigation_id: u64) -> Option<FrameId> {
         let frame = self.frame_of_token(token)?;
         self.doc(frame)
             .filter(|next| next.navigation_id == navigation_id && next.body.is_some())
@@ -1482,7 +1479,7 @@ impl RenderThread {
     /// The pipe of the body of the document navigation `navigation_id`
     /// committed in `token` has more, or is over (its watcher's task):
     /// read. Nothing if that document has gone.
-    pub(super) fn read_body_of(&mut self, token: protocol::FrameToken, navigation_id: u64) {
+    pub(super) fn read_body_of(&mut self, token: LocalFrameToken, navigation_id: u64) {
         if let Some(frame) = self.frame_with_body(token, navigation_id) {
             self.read_body(frame);
         }
@@ -1493,7 +1490,7 @@ impl RenderThread {
     /// over once its pipe is too.
     pub(super) fn document_load_completed(
         &mut self,
-        token: protocol::FrameToken,
+        token: LocalFrameToken,
         navigation_id: u64,
         status: protocol::network::CompletionStatus,
     ) {
@@ -1773,7 +1770,7 @@ impl RenderThread {
         let source = self.document_source(self.render_frames.top()?);
         let next = self.render_frames.top_document()?;
         main_frame_info(
-            self.render_frames.top_token(),
+            self.render_frames.top_devtools_token(),
             next.navigation_id,
             &url,
             &next.mime_type,
@@ -1869,7 +1866,7 @@ impl RenderThread {
             .collect();
         let main = self
             .render_frames
-            .top_token()
+            .top_devtools_token()
             .map(|token| token.to_string())
             .unwrap_or_default();
         let Some(engine) = self.engine.as_mut() else {
@@ -3357,7 +3354,7 @@ impl RenderThread {
     fn request_frame(&mut self, frame: FrameId) -> Option<RequestFrame> {
         let top = self.render_frames.top();
         let frame_id = if Some(frame) == top {
-            self.render_frames.top_token()?.to_string()
+            self.render_frames.top_devtools_token()?.to_string()
         } else {
             self.frame_id(frame)
         };
@@ -3546,7 +3543,7 @@ impl dom_api::FrameClient for RendererFrameClient {
 
     fn document_lifecycle(
         &mut self,
-        frame: protocol::FrameToken,
+        frame: DevToolsFrameToken,
         top: bool,
         document: dom::NodeId,
         loader: Option<dom::DocumentLoader>,
@@ -3590,7 +3587,7 @@ impl dom_api::FrameClient for RendererFrameClient {
 
     fn frame_policy_changed(
         &mut self,
-        frame: protocol::FrameToken,
+        frame: LocalFrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
     ) {
         let _ = self
@@ -3598,7 +3595,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
     }
 
-    fn frame_detached(&mut self, frame: protocol::FrameToken) {
+    fn frame_detached(&mut self, frame: LocalFrameToken) {
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidDetachFrame { frame });
@@ -3608,6 +3605,7 @@ impl dom_api::FrameClient for RendererFrameClient {
     fn child_frame_created(&mut self, made: &dom_api::ChildFrameMade<'_>, dom: &dom::Dom) {
         let dom_api::ChildFrameMade {
             parent,
+            parent_devtools,
             frame,
             name,
             created_by_script,
@@ -3627,10 +3625,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             self.dom_agent.take_changes(dom);
         }
         self.page_agent
-            .frame_attached(frame.to_string(), parent.to_string(), stack);
+            .frame_attached(frame.to_string(), parent_devtools.to_string(), stack);
     }
 
-    fn child_document_created(&mut self, frame: protocol::FrameToken, document: dom::NodeId) {
+    fn child_document_created(&mut self, frame: DevToolsFrameToken, document: dom::NodeId) {
         self.page_agent
             .child_document_created(&frame.to_string(), u64::from(document.get()));
     }
@@ -3754,7 +3752,7 @@ impl dom_api::FrameClient for RendererFrameClient {
     /// the attribute or inserted the iframe, or the parser's line), unless
     /// it goes nowhere (a fragment of the frame's document, a `javascript:`
     /// URL: the render thread does it after the call).
-    fn commit_here(&mut self, frame: protocol::FrameToken) {
+    fn commit_here(&mut self, frame: LocalFrameToken) {
         self.scheduler
             .post_internal(InternalTask::ChildCommit(frame));
     }
@@ -4170,7 +4168,7 @@ pub(super) struct RendererStorageHost {
 impl dom_api::StorageHost for RendererStorageHost {
     fn open_storage_area(
         &self,
-        frame: protocol::FrameToken,
+        frame: LocalFrameToken,
         kind: dom::StorageKind,
     ) -> Option<dom_api::OpenedStorageArea> {
         let kind = match kind {
