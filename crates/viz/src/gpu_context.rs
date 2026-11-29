@@ -449,8 +449,9 @@ impl GpuContext {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        // Tiles are drawn 1:1, so nearest keeps them pixel exact; a
-        // canvas's layer is scaled, bilinearly.
+        // A quad drawn 1:1 is sampled at the nearest texel, which keeps
+        // it pixel exact; one scaled or turned (a canvas's layer, a
+        // turned layer's tiles) bilinearly.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("viz nearest"),
             ..Default::default()
@@ -564,12 +565,13 @@ impl GpuContext {
                                 array_stride: std::mem::size_of::<Vertex>() as u64,
                                 step_mode: wgpu::VertexStepMode::Vertex,
                                 attributes: &wgpu::vertex_attr_array![
-                                    0 => Float32x2,
+                                    0 => Float32x4,
                                     1 => Float32x2,
                                     2 => Float32x4,
                                     3 => Float32x4,
                                     4 => Float32x4,
-                                    5 => Float32x4
+                                    5 => Float32x4,
+                                    6 => Float32x4
                                 ],
                             })],
                         },

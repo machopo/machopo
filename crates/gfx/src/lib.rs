@@ -597,6 +597,23 @@ impl Transform {
         Some(Self(from.interpolate(&to, progress).compose()))
     }
 
+    /// Whether a rect's sides stay parallel to the axes, mapped
+    /// (`gfx::Transform::Preserves2dAxisAlignment`): a scale and a
+    /// translation, or those turned by a quarter, or flattened by a scale
+    /// of 0. A rect mapped by one is [`Self::map_rect`] exactly.
+    pub fn preserves_2d_axis_alignment(&self) -> bool {
+        let [a, b, c, d, ..] = self.0;
+        (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)
+    }
+
+    /// Whether [`Self::inverse`] has one (`gfx::Transform::IsInvertible`):
+    /// it doesn't flatten the plane, nor is its scale part infinite or NaN.
+    pub fn is_invertible(&self) -> bool {
+        let [a, b, c, d, ..] = self.0;
+        let det = a * d - b * c;
+        det != 0.0 && det.is_finite()
+    }
+
     /// The offset, if this only moves things (no scale, rotation or skew).
     pub fn as_translation(&self) -> Option<PointF> {
         let [a, b, c, d, e, f] = self.0;
@@ -643,11 +660,11 @@ impl Transform {
     /// The transform that undoes this one; `None` if it flattens the
     /// plane (`scale(0)`), which nothing can undo.
     pub fn inverse(&self) -> Option<Self> {
-        let [a, b, c, d, e, f] = self.0;
-        let det = a * d - b * c;
-        if det == 0.0 || !det.is_finite() {
+        if !self.is_invertible() {
             return None;
         }
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
         let (ia, ib, ic, id) = (d / det, -b / det, -c / det, a / det);
         Some(Self([
             ia,
@@ -662,6 +679,13 @@ impl Transform {
     pub fn map_point(&self, p: PointF) -> PointF {
         let [a, b, c, d, e, f] = self.0;
         PointF::new(a * p.x + c * p.y + e, b * p.x + d * p.y + f)
+    }
+
+    /// `v`, a vector (an arrow from the origin), mapped: the translation
+    /// left out (`gfx::Transform::MapVector`).
+    pub fn map_vector(&self, v: PointF) -> PointF {
+        let [a, b, c, d, ..] = self.0;
+        PointF::new(a * v.x + c * v.y, b * v.x + d * v.y)
     }
 
     /// The bounding box of `rect` mapped.
@@ -1468,6 +1492,51 @@ mod tests {
         let r = Transform::scale(2.0, 2.0).map_rect(RectF::new(1.0, 1.0, 2.0, 3.0));
         assert_eq!(r, RectF::new(2.0, 2.0, 4.0, 6.0));
         assert!(Transform::translate(0.0, 0.0).is_identity());
+        let v = Transform::translate(1e9, 5.0)
+            .then(&Transform::scale(2.0, 3.0))
+            .map_vector(PointF::new(1.0, 1.0));
+        assert_eq!(v, PointF::new(2.0, 3.0));
+    }
+
+    /// Scales, translations and quarter turns keep a rect's sides on the
+    /// axes; any other turn, or a skew, doesn't.
+    #[test]
+    fn axis_alignment_is_kept_by_scales_and_quarter_turns() {
+        for kept in [
+            Transform::IDENTITY,
+            Transform::translate(3.0, -2.0).then(&Transform::scale(2.0, -0.5)),
+            Transform::rotate(90.0),
+            Transform::rotate(270.0).then(&Transform::scale(3.0, 1.0)),
+            Transform::scale(0.0, 1.0),
+        ] {
+            assert!(kept.preserves_2d_axis_alignment(), "{kept:?}");
+        }
+        for lost in [
+            Transform::rotate(10.0),
+            Transform::skew(20.0, 0.0),
+            Transform::skew(0.0, -5.0),
+            Transform([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).then(&Transform::rotate(45.0)),
+        ] {
+            assert!(!lost.preserves_2d_axis_alignment(), "{lost:?}");
+        }
+    }
+
+    /// One that flattens the plane, or whose scale isn't a number, has no
+    /// inverse; a huge translation alone still has one.
+    #[test]
+    fn what_flattens_or_isnt_finite_isnt_invertible() {
+        assert!(Transform::rotate(30.0).is_invertible());
+        assert!(Transform::translate(f32::MAX, 0.0).is_invertible());
+        for flat in [
+            Transform::scale(0.0, 2.0),
+            Transform([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]),
+            Transform::scale(f32::INFINITY, 1.0),
+            Transform::scale(f32::NAN, 1.0),
+            Transform::scale(f32::MAX, f32::MAX),
+        ] {
+            assert!(!flat.is_invertible(), "{flat:?}");
+            assert!(flat.inverse().is_none(), "{flat:?}");
+        }
     }
 
     /// A huge scale about an origin away from 0 doesn't overflow to an

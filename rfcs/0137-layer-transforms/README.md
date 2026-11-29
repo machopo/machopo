@@ -1,7 +1,8 @@
 # RFC 0137：compositor 和 Viz 的 2D 矩陣
 
 - 開始日期：2026-11-29
-- 狀態：👍 已接受：2026-11-29
+- 狀態：🚧 已排程：2026-11-29
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 ## 摘要
@@ -72,7 +73,7 @@
 - **可見範圍和 interest rect**：viewport 用逆矩陣對應回 layer 的空間、取外接矩形（cc 的 `MathUtil::ProjectEnclosingClippedRect`），再像現在一樣長大成 interest rect；矩陣不可逆（縮放成 0）的 layer 不畫。
 - **damage**：layer 裡變了的範圍用矩陣對應到目標空間、取外接矩形。
 - **raster 的比例**（已決定的事項第 4 條）：每個 picture layer 的理想比例是它到目標空間的矩陣（含裝置比例）的 x、y 兩個縮放分量（`scale_components_2d`），大的最多是小的 5 倍，夾在「1 ÷ layer 較短的邊」和 10000 之間，並且「layer 的大小 × 比例」不溢位（cc 的 `GetIdealContentsScale`、`GetPreferredRasterScale`、`MinimumContentsScale`、`MaximumContentsScale`）。理想的比例變了就換一個新的 tiling 重新 raster；`Tiling` 和 `raster` 的 `contents_scale` 從一個 `f32` 改成 x、y 兩個。記憶體照舊交給 tile 的預算和優先序：可見的 tile 大約是螢幕的面積，和比例無關。
-- **tile 的邊框**：不只平移的 layer 用雙線性取樣，tile 多 raster 一圈邊框像素（cc 的 `PictureLayerTiling` 的 border texel，`TilingData` 的 `border_texels`），quad 的 texture 座標不含它，取樣讀得到鄰居的像素，tile 之間不出現接縫；只有平移的照舊沒有邊框、最近點取樣（像素完全一樣）。
+- **tile 的邊框**（已決定的事項第 6 條）：每個 picture layer 的 tile 都多 raster 一圈邊框像素，和相鄰的 tile 重疊（cc 的 `PictureLayerTiling::kBorderTexels`、`TilingData`）：256 的 tile 放 254 的內容，quad 的 texture 座標不含邊框，雙線性取樣讀得到鄰居的像素，tile 之間不出現接縫。靠近 tile 邊的 invalidation 讓重疊的 tile 都重新 raster。
 - **clip**：照已決定的事項第 2 條，每個 layer 的 clip 鏈裡的每個 clip 在 commit 時照它自己的空間分類：
   1. 矩形，clip 的空間到目標空間保持軸對齊：對應成目標空間的矩形，和其他同類的交起來放進 `clip_rect`，Viz 用 scissor（和 Chromium 一樣；被裁的 layer 怎麼轉都可以，scissor 是逐個像素裁的）。
   2. 矩形，不在目標空間軸對齊、但 clip 的空間和 layer 的空間互相保持軸對齊（轉過的捲動容器的 overflow clip 和它的內容）：對應到 layer 的空間，產生 quad 時裁掉每個 tile 的 quad 的 `rect` 和 texture 座標，捲動時在 compositor thread 上重算；裁過的範圍就是 `quad_layer_rect`，裁出來的邊照已決定的事項第 3 條反鋸齒（Chromium 沒有這一種，它在這裡用 `kClipAxisAlignment` 的 render surface）。
@@ -83,15 +84,15 @@
 
 ### protocol::viz
 
-- `SharedQuadState` 加 `quad_to_target_transform: Transform`（預設 identity）和 `quad_layer_rect`（layer 在 quad 的空間裡的範圍，已決定的事項第 3 條），`DrawQuad::rect` 改成在 quad 的空間；`clip_rect`、`rounded_clip` 照舊在目標空間。
-- `CompositorFrameSinkMsg::check`（renderer 送來的 frame 的檢查）多檢查矩陣是有限的數；不可逆的矩陣的 quad 不算錯，Viz 不畫它（cc 一樣跳過）。renderer 的 frame 照舊不嵌 surface。
+- `SharedQuadState` 加 `quad_to_target_transform: Transform`（預設 identity）和 `quad_layer_rect`（layer 在 quad 的空間裡的範圍，已決定的事項第 3 條；cc 的一定有，這裡是 `Option`，`None` 是沒有邊是 layer 的外邊，不反鋸齒：Browser 的 UI 的 quad、第 1b 段之前 compositor 送的），`DrawQuad::rect` 改成在 quad 的空間；`clip_rect`、`rounded_clip` 照舊在目標空間。
+- `CompositorFrame::check`（renderer 送來的 frame 的檢查）不檢查矩陣：不是有限的數、不可逆的矩陣的 quad 不算錯，Viz 不畫它（cc 一樣跳過不可逆的）。原本打算把不是有限的數的矩陣當成壞訊息，但 `check` 本來就不檢查座標（NaN 和無限大畫不出東西，wgpu 也收），矩陣照同樣的規則；當成壞訊息的話，數值上的邊角情況會讓 Browser 結束那個 renderer（2026-11-29，第 1a 段）。renderer 的 frame 照舊不嵌 surface。
 
 ### Viz
 
-- **`SurfaceAggregator`**：嵌子 surface 時，子 surface 的 quad 的矩陣接上嵌入的 quad 的矩陣；嵌入的矩陣只有平移和縮放（Browser 的 UI 嵌分頁：軸對齊），`clip_rect` 照樣對應成軸對齊的矩形。轉過的嵌入不在範圍內（見「不在範圍內」）：debug build 斷言，release 照外接矩形裁切。
+- **`SurfaceAggregator`**：嵌子 surface 時，子 surface 的 quad 的矩陣接在嵌入的 quad 的矩陣和它的位置之後，quad 的 `rect` 留在自己的空間；`clip_rect` 用同一個矩陣對應成矩形（保持軸對齊時精確）。Browser 的 UI 只把分頁平移到它的位置；縮放或轉過的嵌入不在範圍內（見「不在範圍內」）：clip 是對應過去的外接矩形，子 surface 自己的圓角 clip 不跟著（只留嵌入它的 quad 的），記一筆 debug 的 log。原本打算在 debug build 斷言，改成這樣是因為 Viz 照 Browser 的規則能不 panic 就不 panic（嵌入的矩陣雖然是 Browser 自己的 UI 給的，範圍外的情況也只該畫得不完全，不該結束 Browser）（2026-11-29，第 1a 段）。
 - **`WgpuRenderer`**：
   - quad 的四個角在 CPU 上照 `quad_to_target_transform` 對應到目標像素再換成 NDC（現在就在 CPU 上算角，只是多乘矩陣），頂點的位置是齊次座標（已決定的事項第 1 條）。
-  - 不只平移的 quad 的 tile 用雙線性取樣（`linear_bind_group`，canvas 已經在用）。
+  - 取樣逐個 quad 決定（已決定的事項第 6 條）：tile 的 quad 只有整數平移、又和來源一樣大、角落在整數像素上時用最近點（像素和現在一樣），其他的用雙線性（`linear_bind_group`，canvas 已經在用）；標了 `nearest_neighbor` 的照舊最近點。
   - 非軸對齊的邊的反鋸齒（已決定的事項第 3 條）：quad 的邊和 `quad_layer_rect` 的邊重合時才開那個邊（cc 的 `DrawQuad::IsLeftEdge` 這類判斷，tile 之間的邊不開）；CPU 把要反鋸齒的邊往外推半個像素，每個頂點帶它到四個邊的目標像素距離（`@interpolate(linear)`），fragment shader 取 `clamp(距離 + 0.5, 0, 1)` 的最小值當覆蓋率。只有平移又對齊像素的 quad 不開。
   - `clip_rect` 照舊是 scissor；`rounded_clip` 照舊在目標空間算覆蓋率（只放在目標空間軸對齊的圓角）。Viz 不知道第 2 種 clip：compositor 送來的 quad 已經裁過。
 
@@ -111,12 +112,14 @@
 
 ### 分階段
 
-1. **compositor 和 Viz 會畫帶矩陣的 quad**：`gfx` 的方法、compositor 的 property tree 和 quad（矩陣、可見範圍、damage、raster 比例、tile 的邊框、clip 的分類）、`protocol::viz` 的欄位和檢查、aggregator、`WgpuRenderer`（矩陣、取樣、反鋸齒）。paint 照舊只送平移的 layer，所以畫面不變；用 compositor 和 Viz 的單元測試、像素測試守著。
+1. **compositor 和 Viz 會畫帶矩陣的 quad**。paint 照舊只送平移的 layer，所以畫面不變；分成兩小段（已決定的事項第 5 條）：
+   - 1a：`gfx` 的方法、`protocol::viz` 的 `quad_to_target_transform`、`quad_layer_rect` 和檢查、aggregator 接起矩陣、`WgpuRenderer`（齊次座標的頂點、照矩陣算角、取樣、反鋸齒）。compositor 一律送 identity；用 `gfx`、`protocol`、aggregator 的單元測試和 `WgpuRenderer` 的 offscreen 像素測試守著。
+   - 1b：compositor 的 property tree 和 quad（矩陣、`to_target`、可見範圍、interest rect、damage、二維的 raster 比例和 `raster` 的參數、tile 的邊框、clip 的分類和裁 quad）；用 compositor 的單元測試守著。
 2. **轉過、縮放的捲動容器和 canvas 成為 layer**：放寬 layerize、`compositing.rs` 照抄矩陣、compositor thread 的 hit test 和捲動的位移、paint 的 hit test；reftest、端對端測試、WPT；量比例一直在變時重新 raster 的量，決定「待決定」那一題；更新 `docs/limitations.md`。
 
 ## 缺點
 
-- tile 多一圈邊框（只在不只平移的 layer）：多 raster 一點、多一點記憶體。
+- 每個 tile 多一圈邊框（所有的 layer）：256 的 tile 數多約 1.6%，raster 的量也多這麼多（每個 tile 的記憶體不變）；靠近 tile 邊的 invalidation 重新 raster 兩個 tile。
 - 照比例 raster：縮放變了（改 `transform` 時）要換新的 tiling、重新 raster 整個 layer 的 interest rect；main thread 上的 `scale()` 動畫套在成為 layer 的捲動容器上時，每個 frame 都要，比現在（重新 raster 外面的 layer 被它碰到的 tile）多（「待決定」）。
 - 轉過的、有圓角的捲動容器，和 clip 的轉法和 layer 不同、也不在目標空間軸對齊的，還是要等 `G2` 才成為 layer。
 - clip 的第 2 種和 Chromium 不同（Chromium 用 render surface）：compositor 多一段裁 quad 的程式，要用 reftest（和直接畫出來的比）守著。
@@ -142,6 +145,8 @@
 2. **不軸對齊的 clip：Chromium 的規則加上 compositor 裁 quad（K1+）**（2026-11-29，使用者決定）：clip 照它自己的空間分類（「詳細設計」的 compositor 的 clip）：在目標空間軸對齊的矩形用 scissor；和 layer 互相軸對齊的矩形由 compositor 裁掉 quad 的幾何；圓角只在它的空間到目標空間保持軸對齊時（目標空間的 `rounded_clip`）；其他的不成為 layer，等 `G2`。第一和第三種和 Chromium 一樣（Blink 的 `PropertyTreeManager::SyntheticEffectType`：矩形 clip 不和 render surface 軸對齊時一定加 `kClipAxisAlignment` 的 render surface，這個理由不像 opacity 在只管一個 layer 時拿掉；`ShaderBasedRRect` 在那時也不用 shader 的圓角）。第二種是 Chromium 沒有的：Chromium 在那裡用 render surface，這份還沒有 render surface，不做的話轉過、skew 的捲動容器全部要等 `G2`；它只在 compositor 裡（每個 frame 每個 tile 交一次矩形），Viz 和 shader 不變，裁出來的邊照第 3 條反鋸齒，`G2` 之後可以留著當快速路徑（省一次離屏的 pass）。不選嚴格照 Chromium（少裁 quad 的程式，但轉過的捲動容器要等 `G2`）；不選 shader 在 quad 的空間裁（K2：每個頂點多帶約 12 個 float，只多解決轉過、有圓角的捲動容器，`G2` 之後 Viz 裡兩條路並存）；不選 stencil（K3：要 stencil 的 attachment、每個 clip 多畫一次、邊緣沒有反鋸齒，Chromium 也不這樣做）。
 3. **不軸對齊的邊用 per-edge AA（A1）**（2026-11-29，使用者決定）：照 Chromium 的 `SkiaRenderer::CalculateDrawQuadParams`（`GetRectilinearEdgeFlags`：只開 layer 的外邊、而且沒被 `visible_rect` 裁到的邊）：`SharedQuadState` 加 cc 的 `quad_layer_rect`，quad 的邊和它重合時才開那個邊，tile 之間的邊不開（否則相鄰的 tile 各自淡出，留下半透明的縫）；要反鋸齒的邊往外推半個像素，覆蓋率從頂點插值的到邊的像素距離算（對 2D 仿射在螢幕上是線性的，插值精確；`@interpolate(linear)` 讓之後的透視不會把它校正錯）。和 Chromium 唯一不同的地方是第 2 條的裁邊：Chromium 被 `visible_rect` 裁到的邊不開（那只是剔除），這裡第 2 種 clip 裁出來的是真正的 clip 的邊，所以 `quad_layer_rect` 是「layer 的範圍 ∩ 第 2 種 clip」，判斷外邊的方法不必改。成本只在轉過的 quad：每個頂點多 4 個 float、外邊多畫半個像素寬；只有平移又對齊像素的不開，結果不變。不選整個 render pass 開 4× MSAA（A2：不必分哪些邊、quad 之間也沒有縫，但 color attachment 變 4 倍，4K 多約 100 MB 加一次 resolve 的頻寬，沒轉的內容也付；只有 5 級覆蓋率，和 vello 的連續覆蓋率不同，Chromium 的合成也不這樣做）；不選不做（A3：轉過的邊有鋸齒，和沒有 layer 時 vello 畫的不一樣，reftest 對不上）。
 4. **tile 照二維的理想比例 raster（S1）**（2026-11-29，使用者決定）：照 Chromium 的 `LayerImpl::GetIdealContentsScale`：layer 到螢幕的矩陣（含裝置比例）的 x、y 兩個縮放分量（`gfx::Vector2dF`），`GetPreferredRasterScale` 讓大的最多是小的 5 倍；上下限照 `PictureLayerImpl::UpdateIdealScales`（`MinimumContentsScale` 是 1 ÷ 較短的邊，`kMaxIdealContentsScale` 是 10000）和 `MaximumContentsScale`（大小乘比例不溢位）；沒有 compositor 動畫時，理想的比例變了就換（`ShouldAdjustRasterScale` 的「Match the raster scale in all other cases」）。記憶體不靠比例的上限擋：可見的 tile 大約是螢幕的面積，和比例無關，其餘交給 tile 的預算和優先序（`tile_memory_limit` 已經照 Chromium）。`Tiling` 和 `raster` 的 `contents_scale` 改成二維，多半是機械性的修改，vello 用矩陣畫，非等比例也一樣。不選一維、取較大的分量（S1′，Chromium 舊的做法：`scaleX(4)`、skew 會在另一個方向多 raster，`scaleX(4)` 的可見範圍約多 4 倍的 tile，容易超過預算）；不選照舊用裝置比例（S2：放大的糊、縮小的浪費，和不成為 layer 時不一樣，reftest 對不上）。
+5. **第 1 段分成 1a（protocol 和 Viz）、1b（compositor）**（2026-11-29，使用者決定）：1a 不碰 compositor（它一律送 identity），Viz 的像素測試先守住「畫得對」，1b 出錯時分得出是哪一邊；每一小段跑改到的 crate 的測試、`sanity.py` 和 mutation test，1b 做完跑整個 workspace 的測試、fmt 和 clippy。不選一次做完（審核和找問題都比較難）。clip 的分類不另外決定：paint 只送表達得出來的 layer，compositor 只判斷 clip 到目標空間是否保持軸對齊（是就 scissor，不是就裁 quad，debug build 斷言它和 layer 互相軸對齊），paint 的 layerize 用同一個 `gfx` 的判斷。
+6. **每個 tile 都有一圈邊框，取樣照 Skia 的實際效果（B1）**（2026-11-29，使用者決定）：照 Chromium，所有 picture layer 的 tile 都有 1 像素的邊框（`PictureLayerTiling` 的 `TilingData tiling_data_{..., kBorderTexels}`，`kBorderTexels = 1`），和 layer 怎麼轉無關；SkiaRenderer 的 `GetSampling` 預設雙線性（`nearest_neighbor` 才用最近點），Skia 的 `TextureOp::Make` 在 quad 軸對齊、和來源一樣大、角落在整數像素上時（`FilterAndMipmapHaveNoEffect`）降成最近點，所以這裡也逐個 quad 決定：對齊像素的最近點（像素和現在一樣），其他的雙線性。tile 的配置只有一種，layer 從平移變成旋轉（縮放分量不變時）不必重新切 tile、重新 raster。代價：所有頁面的 tile 數和 raster 多約 1.6%（256 的 tile；測試用的 64 的 tile 約 6.5%），compositor 用 tile 數算預算的單元測試要改數字，畫面用現有的 reftest 確認不變。不選只有不只平移的 layer 有邊框（B2：只有平移的完全不動，但 tile 的配置有兩種，平移和旋轉之間切換時要整個重新切 tile、重新 raster，和 Chromium 不同）。
 ## 待決定
 
 - **比例一直在變時要不要固定**：main thread 上的 `transform: scale()` 動畫（或 script 每個 frame 改 `transform`）套在成為 layer 的捲動容器上時，照已決定的事項第 4 條每個 frame 都換 tiling、重新 raster 整個 interest rect。Chromium 在 compositor 的動畫中保留最大的動畫比例（`ShouldAdjustRasterScale`、`MaximumAnimationToScreenScale`），main thread 改的沒有特別處理。第 2 段量過再定：照 Chromium 不處理，或比例連續幾個 frame 都在變時先維持舊的、停下來才換。

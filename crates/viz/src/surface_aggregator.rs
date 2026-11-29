@@ -3,8 +3,8 @@
 //! The root surface (the browser's own frame in a window, the tab's in
 //! headless mode) embeds others with `SurfaceDrawQuad`s. Aggregation copies
 //! the root frame's quads and puts each embedded surface's quads where its
-//! `SurfaceDrawQuad` was: moved to the quad's origin, clipped to it, with
-//! the surface's background behind them. Resource ids are only unique per
+//! `SurfaceDrawQuad` was: their matrices after the quad's, moved to its
+//! origin, clipped to it, with the surface's background behind them. Resource ids are only unique per
 //! client, so each one is renumbered (`DisplayResourceProvider`'s child to
 //! parent mapping), the same way for as long as the client uses it, so a
 //! renderer can keep its upload.
@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use base::SequenceNumber;
-use gfx::{Color, PointF, RRectF, RectF, Size};
+use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     CompositorFrame, CompositorRenderPass, DrawQuad, FrameSinkId, LocalSurfaceId, Material,
     RenderPassId, ResourceId, SharedQuadState, TransferableResource,
@@ -146,7 +146,7 @@ impl SurfaceAggregator {
             manager,
             root,
             frame,
-            PointF::new(0.0, 0.0),
+            &Transform::IDENTITY,
             None,
             None,
             1.0,
@@ -172,16 +172,24 @@ impl SurfaceAggregator {
         })
     }
 
-    /// Appends `frame`'s root pass, from `sink`, moved by `offset`, clipped
-    /// to `clip` and faded by `opacity` (in the aggregated frame's space).
-    /// `path`: the sinks being copied, to stop a surface embedding itself.
+    /// Appends `frame`'s root pass, from `sink`, mapped by `to_target`
+    /// into the aggregated frame's space, clipped to `clip` and faded by
+    /// `opacity` (in that space). `path`: the sinks being copied, to stop a
+    /// surface embedding itself.
+    ///
+    /// The frame's clips are in its own target space: they stay rects
+    /// mapped by one that keeps the axes (Viz's only embedder, the
+    /// browser's UI, moves a tab to its place). A turned one would need
+    /// the frame drawn into a pass of its own and that turned (Chromium's
+    /// render surface), which there isn't: its clips are their bounds
+    /// mapped, and its rounded ones are left out.
     #[allow(clippy::too_many_arguments)]
     fn copy_frame<'a>(
         &mut self,
         manager: &'a SurfaceManager,
         sink: FrameSinkId,
         frame: &'a CompositorFrame,
-        offset: PointF,
+        to_target: &Transform,
         clip: Option<RectF>,
         rounded: Option<RRectF>,
         opacity: f32,
@@ -193,7 +201,14 @@ impl SurfaceAggregator {
         };
         let resources: HashMap<ResourceId, &'a TransferableResource> =
             frame.resource_list.iter().map(|r| (r.id, r)).collect();
-        let moved = |r: RectF| RectF::new(r.x + offset.x, r.y + offset.y, r.width, r.height);
+        let keeps_axes = to_target.preserves_2d_axis_alignment();
+        let offset = to_target.as_translation();
+        if !keeps_axes {
+            tracing::debug!(
+                ?sink,
+                "a surface embedded turned: its clips are their bounds"
+            );
+        }
         // This pass's shared quad states, as added to the output.
         let mut states: HashMap<usize, usize> = HashMap::new();
         for quad in &pass.quad_list {
@@ -202,14 +217,23 @@ impl SurfaceAggregator {
                 .get(quad.shared_quad_state)
                 .copied()
                 .unwrap_or_default();
-            let quad_clip = intersect(clip, state.clip_rect.map(moved));
-            // One rounded clip per quad: its own, else the embedder's.
-            let quad_rounded = state
-                .rounded_clip
-                .map(|r| r.offset(offset.x, offset.y))
-                .or(rounded);
+            let quad_clip = intersect(clip, state.clip_rect.map(|r| to_target.map_rect(r)));
+            // One rounded clip per quad: its own, moved with the frame,
+            // else the embedder's. A frame scaled or turned keeps only its
+            // embedder's (nothing embeds one so).
+            let quad_rounded = match (state.rounded_clip, offset) {
+                (Some(own), Some(offset)) => Some(own.offset(offset.x, offset.y)),
+                _ => rounded,
+            };
             let quad_opacity = opacity * state.opacity;
-            let rect = moved(quad.rect);
+            let quad_to_target = to_target.then(&state.quad_to_target_transform);
+            let quad_state = SharedQuadState {
+                quad_to_target_transform: quad_to_target,
+                quad_layer_rect: state.quad_layer_rect,
+                clip_rect: quad_clip,
+                rounded_clip: quad_rounded,
+                opacity: quad_opacity,
+            };
             match quad.material {
                 Material::Surface {
                     surface_id,
@@ -224,7 +248,8 @@ impl SurfaceAggregator {
                     if let Some(fallback) = fallback {
                         out.embedded.insert(fallback.frame_sink_id);
                     }
-                    let surface_clip = intersect(quad_clip, Some(rect));
+                    let surface_clip =
+                        intersect(quad_clip, Some(quad_to_target.map_rect(quad.rect)));
                     let (child_sink, child) = std::iter::once(primary)
                         .chain(fallback.map(|fallback| fallback.frame_sink_id))
                         .find_map(|sink| {
@@ -246,7 +271,7 @@ impl SurfaceAggregator {
                             manager,
                             child_sink,
                             child,
-                            PointF::new(rect.x, rect.y),
+                            &quad_to_target.then(&Transform::translate(quad.rect.x, quad.rect.y)),
                             surface_clip,
                             quad_rounded,
                             quad_opacity,
@@ -256,9 +281,18 @@ impl SurfaceAggregator {
                         path.pop();
                     }
                     // Behind the surface's quads (the list is front to back).
-                    let index = push_state(out, surface_clip, quad_rounded, quad_opacity);
+                    let index = push_state(
+                        out,
+                        SharedQuadState {
+                            quad_to_target_transform: quad_to_target,
+                            quad_layer_rect: None,
+                            clip_rect: surface_clip,
+                            rounded_clip: quad_rounded,
+                            opacity: quad_opacity,
+                        },
+                    );
                     out.quads.push(DrawQuad {
-                        rect,
+                        rect: quad.rect,
                         shared_quad_state: index,
                         material: Material::SolidColor { color: background },
                     });
@@ -279,9 +313,9 @@ impl SurfaceAggregator {
                     }
                     let index = *states
                         .entry(quad.shared_quad_state)
-                        .or_insert_with(|| push_state(out, quad_clip, quad_rounded, quad_opacity));
+                        .or_insert_with(|| push_state(out, quad_state));
                     out.quads.push(DrawQuad {
-                        rect,
+                        rect: quad.rect,
                         shared_quad_state: index,
                         material: Material::Texture {
                             resource_id: id,
@@ -293,9 +327,9 @@ impl SurfaceAggregator {
                 Material::SolidColor { color } => {
                     let index = *states
                         .entry(quad.shared_quad_state)
-                        .or_insert_with(|| push_state(out, quad_clip, quad_rounded, quad_opacity));
+                        .or_insert_with(|| push_state(out, quad_state));
                     out.quads.push(DrawQuad {
-                        rect,
+                        rect: quad.rect,
                         shared_quad_state: index,
                         material: Material::SolidColor { color },
                     });
@@ -322,18 +356,9 @@ impl SurfaceAggregator {
     }
 }
 
-fn push_state(
-    out: &mut Output<'_>,
-    clip_rect: Option<RectF>,
-    rounded_clip: Option<RRectF>,
-    opacity: f32,
-) -> usize {
+fn push_state(out: &mut Output<'_>, state: SharedQuadState) -> usize {
     let index = out.shared_quad_states.len();
-    out.shared_quad_states.push(SharedQuadState {
-        clip_rect,
-        rounded_clip,
-        opacity,
-    });
+    out.shared_quad_states.push(state);
     index
 }
 
@@ -443,14 +468,19 @@ mod tests {
         manager.submit(sink, LocalSurfaceId::default(), frame, HashMap::new());
     }
 
-    /// The aggregated quads: rect, clip, and what they draw.
+    /// The aggregated quads: where they are drawn (their rects mapped),
+    /// clip, and what they draw.
     fn quads(frame: &AggregatedFrame<'_>) -> Vec<(RectF, Option<RectF>, Material)> {
         let pass = &frame.render_pass_list[0];
         pass.quad_list
             .iter()
             .map(|q| {
                 let state = pass.shared_quad_state_list[q.shared_quad_state];
-                (q.rect, state.clip_rect, q.material)
+                (
+                    state.quad_to_target_transform.map_rect(q.rect),
+                    state.clip_rect,
+                    q.material,
+                )
             })
             .collect()
     }
@@ -603,6 +633,53 @@ mod tests {
         let nearest = |material| matches!(material, Material::Texture { nearest_neighbor, .. } if nearest_neighbor);
         assert!(nearest(q[0].2));
         assert!(!nearest(q[2].2));
+    }
+
+    /// An embedded surface's quads keep their own matrices, after their
+    /// embedding quad's and its place: a tab's turned layer stays turned
+    /// where the tab is, its edges on its layer still, its clip moved.
+    #[test]
+    fn an_embedded_surfaces_quads_keep_their_matrices_after_its_quads() {
+        let mut manager = SurfaceManager::default();
+        let mut browser = frame(
+            vec![surface(TAB, RectF::new(1.0, 2.0, 6.0, 6.0))],
+            Vec::new(),
+            Color::WHITE,
+        );
+        // The browser's own quads may be placed by a matrix too.
+        browser.render_pass_list[0].shared_quad_state_list[0].quad_to_target_transform =
+            Transform::translate(0.0, 1.0);
+        submit(&mut manager, BROWSER, browser);
+        let turned = Transform::translate(4.0, 0.0).then(&Transform::rotate(90.0));
+        let layer = RectF::new(0.0, 0.0, 3.0, 2.0);
+        let mut tab = frame(vec![solid(RED, layer)], Vec::new(), GREEN);
+        tab.render_pass_list[0].shared_quad_state_list[0] = SharedQuadState {
+            quad_to_target_transform: turned,
+            quad_layer_rect: Some(layer),
+            clip_rect: Some(RectF::new(0.0, 0.0, 4.0, 4.0)),
+            ..SharedQuadState::default()
+        };
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let pass = &frame.render_pass_list[0];
+        let red = &pass.quad_list[0];
+        let state = pass.shared_quad_state_list[red.shared_quad_state];
+        assert_eq!(red.rect, layer, "in its own space still");
+        let placed = Transform::translate(1.0, 3.0).then(&turned);
+        assert_eq!(state.quad_to_target_transform, placed);
+        assert_eq!(state.quad_layer_rect, Some(layer));
+        // Its clip, moved with the tab, within the tab's quad.
+        assert_eq!(state.clip_rect, Some(RectF::new(1.0, 3.0, 4.0, 4.0)));
+        // The tab's background is where its quad is, under the browser's
+        // matrix.
+        let background = &pass.quad_list[1];
+        let behind = pass.shared_quad_state_list[background.shared_quad_state];
+        assert_eq!(
+            behind.quad_to_target_transform.map_rect(background.rect),
+            RectF::new(1.0, 3.0, 6.0, 6.0)
+        );
+        assert_eq!(behind.clip_rect, Some(RectF::new(1.0, 3.0, 6.0, 6.0)));
     }
 
     #[test]

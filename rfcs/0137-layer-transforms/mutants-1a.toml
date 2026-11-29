@@ -1,0 +1,179 @@
+# Stage 1a's mutants (`gfx`'s matrix methods, the aggregator's matrices,
+# `WgpuRenderer`'s corners, sampling and per-edge AA):
+# `python3 scripts/test.py mutate rfcs/0137-layer-transforms/mutants-1a.toml`.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "wgpu_renderer::"]
+timeout = 600
+
+[[mutant]]
+name = "a quarter turn doesn't keep the axes"
+file = "crates/gfx/src/lib.rs"
+from = '''        (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)'''
+to = '''        b == 0.0 && c == 0.0 && (a == 0.0 || d == 0.0 || true)'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib", "--", "axis_alignment"]
+
+[[mutant]]
+name = "a skew along x keeps the axes"
+file = "crates/gfx/src/lib.rs"
+from = '''        (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)'''
+to = '''        b == 0.0 || (a == 0.0 && d == 0.0)'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib", "--", "axis_alignment"]
+
+[[mutant]]
+name = "an infinite scale can be inverted"
+file = "crates/gfx/src/lib.rs"
+from = '''        det != 0.0 && det.is_finite()
+    }'''
+to = '''        det != 0.0
+    }'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib", "--", "invertible"]
+
+[[mutant]]
+name = "a vector is moved by the translation"
+file = "crates/gfx/src/lib.rs"
+from = '''        let [a, b, c, d, ..] = self.0;
+        PointF::new(a * v.x + c * v.y, b * v.x + d * v.y)'''
+to = '''        let [a, b, c, d, e, f] = self.0;
+        PointF::new(a * v.x + c * v.y + e, b * v.x + d * v.y + f)'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib", "--", "transform_then"]
+
+[[mutant]]
+name = "a quad that can't be inverted is drawn"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    if !transform.is_invertible() {
+        return None;
+    }
+    let map = '''
+to = '''    if !transform.is_invertible() && false {
+        return None;
+    }
+    let map = '''
+
+[[mutant]]
+name = "a turned quad on whole pixels is taken as only moved"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let aligned = transform.as_translation().is_some()
+        && ['''
+to = '''    let aligned = transform.as_translation().is_some() || true
+        && ['''
+
+[[mutant]]
+name = "a quad moved by part of a pixel is taken as on whole pixels"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''            .all(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0);'''
+to = '''            .all(|p| p.x.fract() == 0.0 || p.y.fract() == 0.0 || true);'''
+
+[[mutant]]
+name = "a tile's left edge inside its layer is anti-aliased"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''            on(rect.x, layer.x),'''
+to = '''            on(rect.x, rect.x),'''
+
+[[mutant]]
+name = "a tile's edges inside its layer are anti-aliased"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let on = |a: f32, b: f32| (a - b).abs() < AA_EPSILON;'''
+to = '''    let on = |a: f32, b: f32| (a - b).abs() < AA_EPSILON || true;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "wgpu_renderer::drawing_tests::a_turned_layers_tiles_meet_without_a_seam"]
+
+[[mutant]]
+name = "an anti-aliased edge isn't moved out"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let out_x = |aa: bool| if aa { 0.5 / per_x } else { 0.0 };'''
+to = '''    let out_x = |aa: bool| if aa { 0.0 / per_x } else { 0.0 };'''
+
+[[mutant]]
+name = "x's distance is taken across the wrong edges"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let per_x = area / along_y.x.hypot(along_y.y);'''
+to = '''    let per_x = area / along_x.x.hypot(along_x.y);'''
+
+[[mutant]]
+name = "the distance to the left edge is outside in"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                edge(left, (x - rect.x) * per_x),'''
+to = '''                edge(left, (rect.x - x) * per_x),'''
+
+[[mutant]]
+name = "an edge not anti-aliased has its distance"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        let edge = |aa: bool, d: f32| if aa { d } else { NO_EDGE };'''
+to = '''        let edge = |aa: bool, d: f32| if aa || true { d } else { NO_EDGE };'''
+
+[[mutant]]
+name = "texture coordinates moved out aren't scaled to the texture"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                uv.x + (x - rect.x) / rect.width * uv.width,'''
+to = '''                uv.x + (x - rect.x) * uv.width,'''
+
+[[mutant]]
+name = "a pixel on an edge isn't half covered"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let edge_coverage = clamp(nearest_edge + 0.5, 0.0, 1.0);'''
+to = '''    let edge_coverage = clamp(nearest_edge + 0.0, 0.0, 1.0);'''
+
+[[mutant]]
+name = "only the left edge is anti-aliased in the shader"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let nearest_edge = min(min(in.edges.x, in.edges.y), min(in.edges.z, in.edges.w));'''
+to = '''    let nearest_edge = min(min(in.edges.x, in.edges.y), min(in.edges.x, in.edges.y));'''
+
+[[mutant]]
+name = "a stretched texture drawn bilinearly is drawn nearest"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    } => !filter_has_no_effect(quad.rect, tex_coord_rect, &transform),'''
+to = '''    } => !filter_has_no_effect(quad.rect, tex_coord_rect, &transform) && false,'''
+
+[[mutant]]
+name = "a texture of another size is taken as drawn one to one"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        && rect.width == tex_coord_rect.width
+        && rect.height == tex_coord_rect.height'''
+to = '''        && rect.width == tex_coord_rect.width'''
+
+[[mutant]]
+name = "a vertex's w isn't 1"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                        position: [x, y, 0.0, 1.0],'''
+to = '''                        position: [x, y, 0.0, 2.0],'''
+
+[[mutant]]
+name = "an embedded quad's matrix isn't after its embedder's"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''            let quad_to_target = to_target.then(&state.quad_to_target_transform);'''
+to = '''            let quad_to_target = state.quad_to_target_transform;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "surface_aggregator::"]
+
+[[mutant]]
+name = "an embedded surface isn't moved to its quad's origin"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                            &quad_to_target.then(&Transform::translate(quad.rect.x, quad.rect.y)),'''
+to = '''                            &quad_to_target,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "surface_aggregator::"]
+
+[[mutant]]
+name = "an embedded quad's clip isn't mapped"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''            let quad_clip = intersect(clip, state.clip_rect.map(|r| to_target.map_rect(r)));'''
+to = '''            let quad_clip = intersect(clip, state.clip_rect);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "surface_aggregator::"]
+
+[[mutant]]
+name = "a surface's clip isn't where its quad is drawn"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                        intersect(quad_clip, Some(quad_to_target.map_rect(quad.rect)));'''
+to = '''                        intersect(quad_clip, Some(quad.rect));'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "surface_aggregator::"]
+
+[[mutant]]
+name = "an embedded quad forgets its layer's rect"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                quad_layer_rect: state.quad_layer_rect,'''
+to = '''                quad_layer_rect: None,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "surface_aggregator::"]
+
+[[mutant]]
+name = "an embedded quad's rounded clip isn't moved"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                (Some(own), Some(offset)) => Some(own.offset(offset.x, offset.y)),'''
+to = '''                (Some(own), Some(_)) => Some(own),'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "surface_aggregator::"]

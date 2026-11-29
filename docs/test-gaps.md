@@ -330,6 +330,10 @@
 
 弄壞之後行為完全一樣，記在這裡免得重複追查。
 
+**Viz 把只平移到整數像素、和來源一樣大的 texture quad 從雙線性降成最近點（`viz` 的 `wgpu_renderer.rs` 的 `filter_has_no_effect`）**
+
+- 拿掉這個判斷、一律照 quad 要的雙線性取樣時畫出來的一樣：1:1 對齊時每個像素的中心正好在一個 texel 的中心，雙線性取到的就是那個 texel。留著是照 Skia 的 `FilterAndMipmapHaveNoEffect`，不讓浮點數的誤差混進鄰居的一點顏色；判斷本身有單元測試（`filtering_has_no_effect_only_one_to_one_on_whole_pixels`），反過來（一律最近點）有像素測試抓到。
+
 **`data:` 網址的文件照發起者的 sandbox 旗標（`browser` 的 `WebContents::begin_navigation` 的 `local_scheme`，`about:blank` 也是）**
 
 - 拿掉 `data:` 的那一半時看不出：sandbox 的發起者能導覽的 frame，不是它自己和它底下的（已經帶著它的旗標），就是最上層，而頁面不能把最上層導覽到 `data:`（`page_may_navigate_to`），開新分頁也不行。留著是照 Chromium 的 local scheme 繼承發起者的 policy；有了 `window.open` 的 opener 導覽它開的視窗、或 CSP 的 `sandbox` 時不再等價，那時補測試。`about:blank` 的那一半有測試（`browser` 的 `navigation::links::an_about_blank_is_sandboxed_by_its_initiators_flags`）。

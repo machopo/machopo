@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use base::numerics::saturated_cast;
-use gfx::{RectF, Size};
+use gfx::{PointF, RectF, Size, Transform};
 use protocol::viz::{
     ContextLostObserver, ContextProvider, CopyOutputResult, Material, ResourceId,
     TransferableResource,
@@ -40,24 +40,29 @@ struct VsOut {
     @location(2) @interpolate(flat) clip: vec4<f32>,
     @location(3) @interpolate(flat) clip_rx: vec4<f32>,
     @location(4) @interpolate(flat) clip_ry: vec4<f32>,
+    // Linear on the screen, as a distance to a line is (and stays so
+    // through a perspective divide, which `perspective` would bring).
+    @location(5) @interpolate(linear) edges: vec4<f32>,
 };
 
 @vertex
 fn vs_main(
-    @location(0) position: vec2<f32>,
+    @location(0) position: vec4<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) clip: vec4<f32>,
     @location(4) clip_rx: vec4<f32>,
     @location(5) clip_ry: vec4<f32>,
+    @location(6) edges: vec4<f32>,
 ) -> VsOut {
     var out: VsOut;
-    out.position = vec4<f32>(position, 0.0, 1.0);
+    out.position = position;
     out.uv = uv;
     out.color = color;
     out.clip = clip;
     out.clip_rx = clip_rx;
     out.clip_ry = clip_ry;
+    out.edges = edges;
     return out;
 }
 
@@ -67,8 +72,12 @@ fn vs_main(
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Texture and color are both premultiplied; a rounded clip takes off
-    // what is outside its curves.
-    let coverage = rounded_clip_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry);
+    // what is outside its curves, and an anti-aliased edge what of a pixel
+    // is past it (its center 0.5 inside covers it whole).
+    let nearest_edge = min(min(in.edges.x, in.edges.y), min(in.edges.z, in.edges.w));
+    let edge_coverage = clamp(nearest_edge + 0.5, 0.0, 1.0);
+    let coverage =
+        rounded_clip_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry) * edge_coverage;
     return textureSample(quad_texture, quad_sampler, in.uv) * in.color * coverage;
 }
 "#;
@@ -76,7 +85,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Vertex {
-    position: [f32; 2],
+    /// Clip space, homogeneous (w is 1: the matrices are 2D).
+    position: [f32; 4],
     uv: [f32; 2],
     color: [f32; 4],
     /// The quad's rounded clip, in the output's pixels: its rect as (x0,
@@ -84,6 +94,115 @@ pub(crate) struct Vertex {
     clip: [f32; 4],
     clip_rx: [f32; 4],
     clip_ry: [f32; 4],
+    /// The output's pixels from here to the quad's left, top, right and
+    /// bottom edges, inside, where they are anti-aliased; [`NO_EDGE`]
+    /// where they aren't.
+    edges: [f32; 4],
+}
+
+/// The distance to an edge that isn't anti-aliased: far enough that the
+/// whole quad is covered.
+const NO_EDGE: f32 = 1.0e6;
+
+/// How close two edges are to be one (cc's `kAAEpsilon`, as SkiaRenderer
+/// finds a quad's edges on its layer's).
+const AA_EPSILON: f32 = 1.0 / 1024.0;
+
+/// A quad's corners mapped into the output (top left, top right, bottom
+/// left, bottom right): each one's position in the output's pixels, its
+/// texture coordinate and its [`Vertex::edges`].
+type Corners = [([f32; 2], [f32; 2], [f32; 4]); 4];
+
+/// `rect`'s corners, sampling `uv`, mapped by `transform`; `None` if it
+/// can't be inverted (nothing is drawn, as cc skips such a quad).
+///
+/// The edges on `layer_rect`'s, the layer's outside, are anti-aliased
+/// (SkiaRenderer's `GetRectilinearEdgeFlags`; the edges between a
+/// layer's tiles aren't, or each would fade and leave a seam): moved out
+/// half a pixel of the output, so the pixels they cross are drawn, which
+/// their distance to the edge covers in part. A quad only moved to whole
+/// pixels has none, and draws as it would without (Skia leaves such a
+/// rect alone too).
+fn corners(
+    rect: RectF,
+    uv: RectF,
+    transform: &Transform,
+    layer_rect: Option<RectF>,
+) -> Option<Corners> {
+    if !transform.is_invertible() {
+        return None;
+    }
+    let map = |x: f32, y: f32| transform.map_point(PointF::new(x, y));
+    let to_pixels = |x: f32, y: f32| {
+        let p = map(x, y);
+        [p.x, p.y]
+    };
+    let aligned = transform.as_translation().is_some()
+        && [map(rect.x, rect.y), map(rect.right(), rect.bottom())]
+            .iter()
+            .all(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0);
+    let on = |a: f32, b: f32| (a - b).abs() < AA_EPSILON;
+    let [left, top, right, bottom] = match layer_rect {
+        Some(layer) if !aligned => [
+            on(rect.x, layer.x),
+            on(rect.y, layer.y),
+            on(rect.right(), layer.right()),
+            on(rect.bottom(), layer.bottom()),
+        ],
+        _ => [false; 4],
+    };
+    // The output's pixels a unit of the quad's x is from its left and
+    // right edges (the area a unit square maps to, over the length a unit
+    // of y maps to: its height across them), and a unit of y from its top
+    // and bottom.
+    let along_x = transform.map_vector(PointF::new(1.0, 0.0));
+    let along_y = transform.map_vector(PointF::new(0.0, 1.0));
+    let area = (along_x.x * along_y.y - along_x.y * along_y.x).abs();
+    let per_x = area / along_y.x.hypot(along_y.y);
+    let per_y = area / along_x.x.hypot(along_x.y);
+    let out_x = |aa: bool| if aa { 0.5 / per_x } else { 0.0 };
+    let out_y = |aa: bool| if aa { 0.5 / per_y } else { 0.0 };
+    let (x0, x1) = (rect.x - out_x(left), rect.right() + out_x(right));
+    let (y0, y1) = (rect.y - out_y(top), rect.bottom() + out_y(bottom));
+    let corner = |x: f32, y: f32| {
+        let edge = |aa: bool, d: f32| if aa { d } else { NO_EDGE };
+        (
+            to_pixels(x, y),
+            [
+                uv.x + (x - rect.x) / rect.width * uv.width,
+                uv.y + (y - rect.y) / rect.height * uv.height,
+            ],
+            [
+                edge(left, (x - rect.x) * per_x),
+                edge(top, (y - rect.y) * per_y),
+                edge(right, (rect.right() - x) * per_x),
+                edge(bottom, (rect.bottom() - y) * per_y),
+            ],
+        )
+    };
+    Some([
+        corner(x0, y0),
+        corner(x1, y0),
+        corner(x0, y1),
+        corner(x1, y1),
+    ])
+}
+
+/// Whether sampling bilinearly would draw `rect` as nearest does: it is
+/// only moved, to whole pixels, from whole texels of `tex_coord_rect` of
+/// its size (Skia's `FilterAndMipmapHaveNoEffect`, which makes such a
+/// draw nearest whatever was asked).
+fn filter_has_no_effect(rect: RectF, tex_coord_rect: RectF, transform: &Transform) -> bool {
+    let Some(offset) = transform.as_translation() else {
+        return false;
+    };
+    let whole = |v: f32| v.fract() == 0.0;
+    whole(rect.x + offset.x)
+        && whole(rect.y + offset.y)
+        && whole(tex_coord_rect.x)
+        && whole(tex_coord_rect.y)
+        && rect.width == tex_coord_rect.width
+        && rect.height == tex_coord_rect.height
 }
 
 #[derive(Clone)]
@@ -250,7 +369,7 @@ struct DrawCmd {
 }
 
 /// The most vertices in one buffer: the most quads a client's frame has,
-/// six each (120 MiB, under the 256 MiB a buffer may have on any device
+/// six each (156 MiB, under the 256 MiB a buffer may have on any device
 /// Viz takes). A frame aggregated from several clients' is drawn from
 /// several.
 const VERTICES_PER_BUFFER: usize = protocol::viz::MAX_QUADS * 6;
@@ -846,13 +965,17 @@ impl WgpuRenderer {
                     .get(quad.shared_quad_state)
                     .copied()
                     .unwrap_or_default();
-                let linear = matches!(
-                    quad.material,
+                let transform = sqs.quad_to_target_transform;
+                // Bilinear unless asked not to, or where it would draw
+                // what nearest does.
+                let linear = match quad.material {
                     Material::Texture {
                         nearest_neighbor: false,
+                        tex_coord_rect,
                         ..
-                    }
-                );
+                    } => !filter_has_no_effect(quad.rect, tex_coord_rect, &transform),
+                    _ => false,
+                };
                 let (resource, uv, color) = match quad.material {
                     Material::SolidColor { color } => {
                         let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
@@ -876,13 +999,9 @@ impl WgpuRenderer {
                     // The aggregator has replaced it with the surface's quads.
                     Material::Surface { .. } => continue,
                 };
-                let r = quad.rect;
-                let corners = [
-                    (r.x, r.y, uv.x, uv.y),
-                    (r.right(), r.y, uv.right(), uv.y),
-                    (r.x, r.bottom(), uv.x, uv.bottom()),
-                    (r.right(), r.bottom(), uv.right(), uv.bottom()),
-                ];
+                let Some(corners) = corners(quad.rect, uv, &transform, sqs.quad_layer_rect) else {
+                    continue;
+                };
                 if vertices
                     .last()
                     .is_none_or(|v| v.len() >= VERTICES_PER_BUFFER)
@@ -907,7 +1026,7 @@ impl WgpuRenderer {
                     None => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], [0.0; 4]),
                 };
                 let [top_left, top_right, bottom_left, bottom_right] = corners;
-                for (x, y, u, v) in [
+                for ([x, y], uv, edges) in [
                     top_left,
                     top_right,
                     bottom_left,
@@ -915,13 +1034,15 @@ impl WgpuRenderer {
                     top_right,
                     bottom_right,
                 ] {
+                    let [x, y] = Self::to_ndc(size, x, y);
                     vertices.push(Vertex {
-                        position: Self::to_ndc(size, x, y),
-                        uv: [u, v],
+                        position: [x, y, 0.0, 1.0],
+                        uv,
                         color,
                         clip,
                         clip_rx,
                         clip_ry,
+                        edges,
                     });
                 }
                 cmds.push(DrawCmd {
@@ -1204,6 +1325,159 @@ mod tests {
 
     use super::*;
 
+    const UNIT: RectF = RectF {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    #[track_caller]
+    fn assert_near(actual: [f32; 2], expected: [f32; 2]) {
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, e)| (a - e).abs() < 1e-4),
+            "{actual:?} is not {expected:?}"
+        );
+    }
+
+    /// A quad moved to whole pixels is drawn as it is, its layer's
+    /// edges or not: nothing is anti-aliased.
+    #[test]
+    fn a_quad_moved_to_whole_pixels_isnt_anti_aliased() {
+        let rect = RectF::new(2.0, 3.0, 4.0, 2.0);
+        let moved = Transform::translate(5.0, -1.0);
+        let whole = corners(rect, UNIT, &moved, Some(rect)).expect("drawn");
+        let positions = whole.map(|(p, ..)| p);
+        assert_eq!(
+            positions,
+            [[7.0, 2.0], [11.0, 2.0], [7.0, 4.0], [11.0, 4.0]]
+        );
+        assert_eq!(
+            whole.map(|(_, uv, _)| uv),
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+        );
+        assert!(whole.iter().all(|(.., edges)| *edges == [NO_EDGE; 4]));
+        // Moved by a part of a pixel, its layer's edges are.
+        let part = Transform::translate(0.5, 0.0);
+        let parted = corners(rect, UNIT, &part, Some(rect)).expect("drawn");
+        assert!(
+            parted
+                .iter()
+                .all(|(.., edges)| edges.iter().all(|&d| d < NO_EDGE))
+        );
+    }
+
+    /// A turned quad's edges on its layer's go out half a pixel of the
+    /// output, its texture coordinates with them, and are 0.5 from there.
+    #[test]
+    fn a_turned_quads_outside_edges_go_out_half_a_pixel() {
+        let rect = RectF::new(0.0, 0.0, 4.0, 2.0);
+        let turned = Transform::translate(10.0, 0.0).then(&Transform::rotate(90.0));
+        let [top_left, top_right, bottom_left, bottom_right] =
+            corners(rect, UNIT, &turned, Some(rect)).expect("drawn");
+        // (x, y) goes to (10 - y, x).
+        assert_near(top_left.0, [10.5, -0.5]);
+        assert_near(top_right.0, [10.5, 4.5]);
+        assert_near(bottom_left.0, [7.5, -0.5]);
+        assert_near(bottom_right.0, [7.5, 4.5]);
+        assert_near(top_left.1, [-0.125, -0.25]);
+        assert_near(bottom_right.1, [1.125, 1.25]);
+        assert_eq!(top_left.2, [-0.5, -0.5, 4.5, 2.5]);
+        assert_eq!(bottom_right.2, [4.5, 2.5, -0.5, -0.5]);
+    }
+
+    /// A tile's edges inside its layer aren't anti-aliased (each tile
+    /// would fade, and leave a seam), nor moved; its others are, by half a
+    /// pixel of the output whatever the scale.
+    #[test]
+    fn a_tiles_edges_inside_its_layer_arent_anti_aliased() {
+        let layer = RectF::new(0.0, 0.0, 8.0, 4.0);
+        let tile = RectF::new(4.0, 0.0, 4.0, 4.0);
+        let scaled = Transform::rotate(30.0).then(&Transform::scale(2.0, 2.0));
+        let [top_left, top_right, bottom_left, bottom_right] =
+            corners(tile, UNIT, &scaled, Some(layer)).expect("drawn");
+        for (.., edges) in [top_left, top_right, bottom_left, bottom_right] {
+            assert_eq!(edges[0], NO_EDGE, "the left, inside the layer");
+        }
+        assert!((top_left.2[1] + 0.5).abs() < 1e-4, "{:?}", top_left.2);
+        assert!((top_right.2[2] + 0.5).abs() < 1e-4, "{:?}", top_right.2);
+        assert!(
+            (bottom_right.2[3] + 0.5).abs() < 1e-4,
+            "{:?}",
+            bottom_right.2
+        );
+        // The left corners are where the tile's left edge is: not moved
+        // along x, only out along y (a quarter of a unit, half a pixel).
+        let left = scaled.map_point(PointF::new(4.0, -0.25));
+        assert_near(top_left.0, [left.x, left.y]);
+        // Not on its layer at all (no layer rect): none is.
+        let none = corners(tile, UNIT, &scaled, None).expect("drawn");
+        assert!(none.iter().all(|(.., edges)| *edges == [NO_EDGE; 4]));
+    }
+
+    /// Scaled more one way than the other, each edge still goes out half
+    /// a pixel of the output: a unit of x is 2 pixels from the left and
+    /// right edges, a unit of y 4 from the top and bottom.
+    #[test]
+    fn a_stretched_quads_edges_go_out_half_a_pixel_each_way() {
+        let rect = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let stretched = Transform::scale(2.0, 4.0);
+        let [top_left, .., bottom_right] =
+            corners(rect, UNIT, &stretched, Some(rect)).expect("drawn");
+        assert_near(top_left.0, [-0.5, -0.5]);
+        assert_near(bottom_right.0, [4.5, 8.5]);
+        assert_eq!(top_left.2, [-0.5, -0.5, 4.5, 8.5]);
+        assert_eq!(bottom_right.2, [4.5, 8.5, -0.5, -0.5]);
+    }
+
+    /// One that flattens the quad, or isn't a number, draws nothing.
+    #[test]
+    fn a_quad_whose_matrix_cant_be_inverted_isnt_drawn() {
+        for flat in [
+            Transform::scale(0.0, 1.0),
+            Transform::scale(f32::NAN, 1.0),
+            Transform::scale(f32::INFINITY, 1.0),
+        ] {
+            assert!(corners(UNIT, UNIT, &flat, None).is_none(), "{flat:?}");
+        }
+    }
+
+    /// Bilinear sampling draws as nearest does only for a quad moved to
+    /// whole pixels, from whole texels, of its own size.
+    #[test]
+    fn filtering_has_no_effect_only_one_to_one_on_whole_pixels() {
+        let rect = RectF::new(0.0, 0.0, 4.0, 2.0);
+        let texels = RectF::new(2.0, 0.0, 4.0, 2.0);
+        assert!(filter_has_no_effect(
+            rect,
+            texels,
+            &Transform::translate(3.0, 1.0)
+        ));
+        assert!(filter_has_no_effect(
+            rect.offset(0.5, 0.0),
+            texels,
+            &Transform::translate(0.5, 0.0)
+        ));
+        for (rect, texels, transform) in [
+            (rect, texels, Transform::translate(0.5, 0.0)),
+            (rect, texels, Transform::translate(0.0, 0.25)),
+            (rect, texels.offset(0.5, 0.0), Transform::IDENTITY),
+            (rect, texels.offset(0.0, 0.5), Transform::IDENTITY),
+            (rect, RectF::new(0.0, 0.0, 2.0, 2.0), Transform::IDENTITY),
+            (rect, RectF::new(0.0, 0.0, 4.0, 1.0), Transform::IDENTITY),
+            (rect, texels, Transform::scale(2.0, 2.0)),
+            (rect, texels, Transform::rotate(180.0)),
+        ] {
+            assert!(
+                !filter_has_no_effect(rect, texels, &transform),
+                "{rect:?} {texels:?} {transform:?}"
+            );
+        }
+    }
+
     /// Counts the times it is told.
     struct Observer(Arc<AtomicU64>);
 
@@ -1336,7 +1610,7 @@ mod drawing_tests {
 
     use std::sync::Mutex;
 
-    use gfx::{Color, RRectF, RectF, Size, SizeF};
+    use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform};
     use protocol::viz::*;
 
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1692,6 +1966,216 @@ mod drawing_tests {
         assert_eq!(linear[3], blue);
     }
 
+    /// A frame of `quads`, each with a state of its own.
+    fn frame_of(size: Size, quads: Vec<(SharedQuadState, DrawQuad)>) -> CompositorFrame {
+        let mut f = frame(size, SharedQuadState::default(), Vec::new());
+        let pass = &mut f.render_pass_list[0];
+        pass.shared_quad_state_list.clear();
+        for (index, (state, quad)) in quads.into_iter().enumerate() {
+            pass.shared_quad_state_list.push(state);
+            pass.quad_list.push(DrawQuad {
+                shared_quad_state: index,
+                ..quad
+            });
+        }
+        f
+    }
+
+    fn turned(transform: Transform, layer_rect: Option<RectF>) -> SharedQuadState {
+        SharedQuadState {
+            quad_to_target_transform: transform,
+            quad_layer_rect: layer_rect,
+            ..SharedQuadState::default()
+        }
+    }
+
+    /// A quad is drawn where its matrix puts it, its texture turned with
+    /// it.
+    #[test]
+    fn a_quad_is_drawn_where_its_matrix_puts_it() {
+        let _gpu = gpu();
+        let size = Size::new(8, 8);
+        // (x, y) goes to (6 - y, 1 + x): 4 by 2 becomes 2 by 4 at (4, 1).
+        let quarter = Transform::translate(6.0, 1.0).then(&Transform::rotate(90.0));
+        let red = solid(Color::rgb(255, 0, 0), RectF::new(0.0, 0.0, 4.0, 2.0));
+        // Two texels, blue then green along x, which goes down.
+        let texture = DrawQuad {
+            rect: RectF::new(0.0, 0.0, 2.0, 1.0),
+            shared_quad_state: 0,
+            material: Material::Texture {
+                resource_id: ResourceId(7),
+                tex_coord_rect: RectF::new(0.0, 0.0, 2.0, 1.0),
+                nearest_neighbor: true,
+            },
+        };
+        let mut f = frame_of(
+            size,
+            vec![
+                (
+                    turned(
+                        Transform::translate(1.0, 0.0).then(&Transform::rotate(90.0)),
+                        None,
+                    ),
+                    texture,
+                ),
+                (turned(quarter, None), red),
+            ],
+        );
+        f.resource_list.push(TransferableResource {
+            id: ResourceId(7),
+            size: Size::new(2, 1),
+            format: ResourceFormat::Rgba8Premul,
+            pixels: protocol::BigBuffer::from([0, 0, 255, 255, 0, 255, 0, 255]),
+            shared_image: None,
+        });
+        let mut display = display(size);
+        display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
+        let copy = draw(&mut display);
+        let (red, white) = ([255, 0, 0, 255], [255, 255, 255, 255]);
+        for (x, y) in [(4, 1), (5, 1), (4, 4), (5, 4)] {
+            assert_eq!(px(&copy, x, y), red, "({x}, {y}) is in it");
+        }
+        for (x, y) in [(3, 2), (6, 2), (4, 0), (5, 5)] {
+            assert_eq!(px(&copy, x, y), white, "({x}, {y}) isn't");
+        }
+        assert_eq!(px(&copy, 0, 0), [0, 0, 255, 255], "the first texel on top");
+        assert_eq!(px(&copy, 0, 1), [0, 255, 0, 255], "the second under it");
+        assert_eq!(px(&copy, 1, 0), white);
+    }
+
+    /// The edges of a turned layer are anti-aliased: pixels they cross
+    /// are part covered. A quad not on its layer's edges has none.
+    #[test]
+    fn a_turned_layers_edges_are_anti_aliased() {
+        let _gpu = gpu();
+        let size = Size::new(24, 24);
+        let square = RectF::new(0.0, 0.0, 12.0, 12.0);
+        let about_the_middle = Transform::translate(12.0, 12.0)
+            .then(&Transform::rotate(30.0))
+            .then(&Transform::translate(-6.0, -6.0));
+        let grays = |layer_rect| {
+            let mut display = display(size);
+            display.submit_compositor_frame(
+                SINK,
+                LocalSurfaceId::default(),
+                frame_of(
+                    size,
+                    vec![(
+                        turned(about_the_middle, layer_rect),
+                        solid(Color::rgb(0, 0, 0), square),
+                    )],
+                ),
+            );
+            let copy = draw(&mut display);
+            assert_eq!(px(&copy, 12, 12), [0, 0, 0, 255], "inside");
+            assert_eq!(px(&copy, 0, 0), [255, 255, 255, 255], "outside");
+            (0..24)
+                .flat_map(|y| (0..24).map(move |x| (x, y)))
+                .filter(|&(x, y)| (8..=247).contains(&px(&copy, x, y)[0]))
+                .count()
+        };
+        assert!(grays(Some(square)) > 40, "the edges are smooth");
+        assert_eq!(grays(None), 0, "and without its layer's, hard");
+    }
+
+    /// A layer moved by half a pixel covers the pixels its edges cross
+    /// by half: its edges are where they are, not moved in or out.
+    #[test]
+    fn a_layer_moved_by_part_of_a_pixel_covers_the_pixels_it_crosses_in_part() {
+        let _gpu = gpu();
+        let size = Size::new(4, 1);
+        let rect = RectF::new(0.0, 0.0, 2.0, 1.0);
+        let mut display = display(size);
+        display.submit_compositor_frame(
+            SINK,
+            LocalSurfaceId::default(),
+            frame_of(
+                size,
+                vec![(
+                    turned(Transform::translate(0.5, 0.0), Some(rect)),
+                    solid(Color::rgb(0, 0, 0), rect),
+                )],
+            ),
+        );
+        let copy = draw(&mut display);
+        assert_within_1(px(&copy, 0, 0), [128, 128, 128, 255]);
+        assert_eq!(px(&copy, 1, 0), [0, 0, 0, 255]);
+        assert_within_1(px(&copy, 2, 0), [128, 128, 128, 255]);
+        assert_eq!(px(&copy, 3, 0), [255, 255, 255, 255]);
+    }
+
+    /// Two tiles of a turned layer meet without a seam: the edge between
+    /// them isn't anti-aliased, so each pixel on it is one tile's.
+    #[test]
+    fn a_turned_layers_tiles_meet_without_a_seam() {
+        let _gpu = gpu();
+        let size = Size::new(24, 24);
+        let layer = RectF::new(0.0, 0.0, 16.0, 16.0);
+        let transform = Transform::translate(12.0, 12.0)
+            .then(&Transform::rotate(20.0))
+            .then(&Transform::translate(-8.0, -8.0));
+        let tile = |x: f32| solid(Color::rgb(0, 0, 0), RectF::new(x, 0.0, 8.0, 16.0));
+        let mut display = display(size);
+        display.submit_compositor_frame(
+            SINK,
+            LocalSurfaceId::default(),
+            frame_of(
+                size,
+                vec![
+                    (turned(transform, Some(layer)), tile(0.0)),
+                    (turned(transform, Some(layer)), tile(8.0)),
+                ],
+            ),
+        );
+        let copy = draw(&mut display);
+        // The pixels the edge between them goes through, away from the
+        // layer's own edges.
+        for y in 3..=13 {
+            let on = transform.map_point(PointF::new(8.0, y as f32));
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "in the output"
+            )]
+            let (x, y) = (on.x as u32, on.y as u32);
+            assert_eq!(px(&copy, x, y), [0, 0, 0, 255], "({x}, {y})");
+        }
+    }
+
+    /// A quad whose matrix flattens it, or isn't a number, isn't drawn;
+    /// the next is.
+    #[test]
+    fn a_quad_whose_matrix_cant_be_inverted_isnt_drawn() {
+        let _gpu = gpu();
+        let size = Size::new(4, 4);
+        let all = RectF::new(0.0, 0.0, 4.0, 4.0);
+        let mut display = display(size);
+        display.submit_compositor_frame(
+            SINK,
+            LocalSurfaceId::default(),
+            frame_of(
+                size,
+                vec![
+                    (
+                        turned(Transform::scale(0.0, 1.0), None),
+                        solid(Color::rgb(255, 0, 0), all),
+                    ),
+                    (
+                        turned(Transform::scale(f32::NAN, 1.0), None),
+                        solid(Color::rgb(255, 0, 0), all),
+                    ),
+                    (
+                        turned(Transform::translate(2.0, 0.0), None),
+                        solid(Color::rgb(0, 0, 255), RectF::new(0.0, 0.0, 2.0, 4.0)),
+                    ),
+                ],
+            ),
+        );
+        let copy = draw(&mut display);
+        assert_eq!(px(&copy, 0, 0), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 3, 0), [0, 0, 255, 255]);
+    }
+
     #[test]
     fn a_rounded_clip_leaves_its_corners_out() {
         let _gpu = gpu();
@@ -1700,7 +2184,7 @@ mod drawing_tests {
         let sqs = SharedQuadState {
             clip_rect: Some(area),
             rounded_clip: Some(RRectF::new(area, [SizeF::new(20.0, 20.0); 4])),
-            opacity: 1.0,
+            ..SharedQuadState::default()
         };
         let mut display = display(size);
         display.submit_compositor_frame(
@@ -1722,8 +2206,8 @@ mod drawing_tests {
         let size = Size::new(4, 4);
         let sqs = SharedQuadState {
             clip_rect: Some(RectF::new(0.0, 0.0, 2.0, 4.0)),
-            rounded_clip: None,
             opacity: 0.5,
+            ..SharedQuadState::default()
         };
         let mut display = display(size);
         display.submit_compositor_frame(

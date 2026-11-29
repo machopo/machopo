@@ -32,7 +32,7 @@ use std::sync::{Arc, Weak};
 use crate::BigBuffer;
 use crate::control_channel::{ChannelLink, send_over, to_browser};
 use base::numerics::saturated_cast;
-use gfx::{Color, RRectF, RectF, Size};
+use gfx::{Color, RRectF, RectF, Size, Transform};
 use serde::{Deserialize, Serialize};
 
 /// The widest and tallest texture a client may hand Viz (a canvas's
@@ -159,6 +159,17 @@ pub struct RenderPassId(pub u64);
 /// `viz::SharedQuadState`: state shared by consecutive quads from one layer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SharedQuadState {
+    /// Maps the quads' `rect`s, in the layer's content space, into the
+    /// render pass's (target) space
+    /// (`viz::SharedQuadState::quad_to_target_transform`). One that can't
+    /// be inverted (a layer scaled to nothing) draws nothing.
+    pub quad_to_target_transform: Transform,
+    /// The layer's bounds in the quads' space, as its clips in that space
+    /// have cut them (`viz::SharedQuadState::quad_layer_rect`): a quad's
+    /// edge on one of its edges is the layer's outside, which the renderer
+    /// anti-aliases where it doesn't fall on the pixels' edges. `None` (a
+    /// layer only moved to whole pixels): no edge is, and none is.
+    pub quad_layer_rect: Option<RectF>,
     /// Clip in render pass (target) space, if any.
     pub clip_rect: Option<RectF>,
     /// A clip with rounded corners, in the same space, inside `clip_rect`
@@ -172,6 +183,8 @@ pub struct SharedQuadState {
 impl Default for SharedQuadState {
     fn default() -> Self {
         Self {
+            quad_to_target_transform: Transform::IDENTITY,
+            quad_layer_rect: None,
             clip_rect: None,
             rounded_clip: None,
             opacity: 1.0,
@@ -209,8 +222,9 @@ pub enum Material {
     },
 }
 
-/// `viz::DrawQuad`. Geometry is already in render pass (target) space:
-/// there is no `quad_to_target_transform` yet.
+/// `viz::DrawQuad`. `rect` is in its layer's content space, which its
+/// shared quad state's `quad_to_target_transform` maps into the render
+/// pass's.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DrawQuad {
     pub rect: RectF,
@@ -267,7 +281,7 @@ impl CompositorFrame {
 }
 
 /// The most quads a frame may draw, in all its render passes. Viz puts a
-/// frame's vertices in one buffer (six of 80 bytes a quad: 120 MiB, under
+/// frame's vertices in one buffer (six of 104 bytes a quad: 156 MiB, under
 /// the 256 MiB a buffer may have on any device it takes) and draws every
 /// client's frames on one thread: a frame of millions would hold up every
 /// tab's. A page's compositor draws a quad a visible tile, a few thousand
@@ -362,8 +376,9 @@ pub fn pixels_fit(size: Size, pixels: usize) -> bool {
 impl CompositorFrame {
     /// Whether the frame can be right, from a client that `may_embed`
     /// others' surfaces (the browser's own UI) or not (a renderer's).
-    /// Coordinates of NaN or infinity are not checked: they draw nothing,
-    /// and wgpu takes them (vertices aren't validated).
+    /// Coordinates of NaN or infinity are not checked, nor are matrices:
+    /// they draw nothing, and wgpu takes them (vertices aren't validated);
+    /// a quad of a matrix that can't be inverted isn't drawn.
     pub fn check(&self, may_embed: bool) -> Result<(), InvalidFrameSinkMsg> {
         let Some(root) = self.root_pass() else {
             return Err(InvalidFrameSinkMsg::NoRenderPass);
@@ -953,8 +968,9 @@ mod tests {
         assert_eq!(frame.check(true), Ok(()));
     }
 
-    /// Coordinates aren't checked: NaN and infinity draw nothing, and
-    /// wgpu takes them.
+    /// Coordinates and matrices aren't checked: NaN and infinity draw
+    /// nothing, and wgpu takes them; nor is a matrix that can't be
+    /// inverted wrong.
     #[test]
     fn odd_coordinates_can_be_right() {
         for odd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
@@ -962,7 +978,11 @@ mod tests {
             let pass = &mut frame.render_pass_list[0];
             pass.quad_list[0].rect = RectF::new(odd, odd, odd, odd);
             pass.shared_quad_state_list[1].clip_rect = Some(RectF::new(odd, 0.0, odd, 1.0));
+            pass.shared_quad_state_list[1].quad_layer_rect = Some(RectF::new(0.0, odd, odd, 1.0));
             pass.shared_quad_state_list[1].opacity = odd;
+            pass.shared_quad_state_list[0].quad_to_target_transform =
+                Transform([odd, 0.0, 0.0, 1.0, odd, 0.0]);
+            pass.shared_quad_state_list[2].quad_to_target_transform = Transform::scale(0.0, odd);
             pass.damage_rect = RectF::new(odd, odd, odd, odd);
             frame.metadata.device_scale_factor = odd;
             assert_eq!(frame.check(false), Ok(()));

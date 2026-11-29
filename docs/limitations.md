@@ -271,7 +271,7 @@
 
 ## Viz、GPU 和記憶體
 
-- 每個 frame 只有一個 render pass；`DrawQuad` 只有平移，Viz 嵌入 surface 時直接把位移算進座標。
+- 每個 frame 只有一個 render pass。Viz 嵌入 surface 時，嵌入的矩陣只能是平移：縮放或旋轉時（Browser 只把分頁平移到它的位置，沒有這種嵌入），子 surface 的 clip 是對應過去的外接矩形，它自己的圓角 clip 不跟著（只留嵌入它的 quad 的）；Chromium 會用 render surface。
 - shared image 的生命週期是兩則訊息（建立、銷毀），Viz 讓 frame 拿著它畫的那幾個；沒有 cc 的 `ReturnResources`（Viz 告訴 client 哪些 resource 沒有 frame 在用了：machopo 的 client 自己決定什麼時候銷毀，Viz 只把像素的緩衝區還回去）。Viz 照舊整個畫面重畫（damage rect 送到了，但沒用來 partial swap）。
 - 網頁 frame 的 `LocalSurfaceId` 不比對：Viz 用那個 sink 最新的 frame，視窗大小改變的那一下會先顯示舊大小的 frame。
 - `about:demo` 的 GPU 那份比活著的 texture 多約 95 MB，跟著動畫出現（每個 frame 上傳一個 tile、畫一個 frame），不會繼續長；不是 texture 建立和銷毀造成的（重用 texture 試過，省不下來），原因還沒查到。
