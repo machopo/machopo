@@ -42,27 +42,27 @@ machopo 目前的 WPT 測試由 `tests/wpt/include.txt` 納管部分子集並透
 
 ### 兩個 repo 的分工
 
-- **`machopo`（主 repo）**：只放與瀏覽器原始碼、WPT 測試清單及量測工具耦合的程式（`tests/wpt/wptrunner_machopo/wptrunner_machopo/run.py` 新參數、置於 `scripts/` 下的 `dashboard.py` 與對應測試）。主 repo 不存放前端 HTML/JS、資料分支或覆蓋用 Release。
+- **`machopo`（主 repo）**：只放與瀏覽器原始碼、WPT 測試清單及量測工具耦合的程式（`tests/wpt/wptrunner_machopo/wptrunner_machopo/run.py` 新參數、置於 `scripts/` 下的 `metrics.py` 與對應測試）。主 repo 不存放前端 HTML/JS、資料分支或覆蓋用 Release。
 - **`machopo.org`（獨立公開主站 repo，本機預設放旁邊 `../machopo.org`）**：放純靜態主站與監控前端（`site/`：`index.html`、`wpt/index.html`、`benchmarks/index.html`、`assets/`）、極輕量歷史與摘要 JSON（`data/`，直接置於該 repo 的 `main`）、覆蓋式 Release `latest`（存放本次全量明細壓縮包）與 GitHub Pages 部署 workflow（`.github/workflows/deploy.yml`）。
 
 ### 開發者在 Steam Machine（或一般開發機）的使用方式
 
 1. **跑全量 WPT 覆蓋率並彙整**（預設 `release` profile，支援斷點續跑與分片）：
    ```sh
-   python3 scripts/dashboard.py wpt-full
+   python3 scripts/metrics.py wpt-full
    ```
-   執行結束後自動將原始 `wptreport.json` 轉成精簡網站資料（寫於 `target/dashboard/staging/`）並印出本次變化摘要（subtests 增減、退步檔案數、新通過檔案數、高通過率未納管目錄候選）。需要改用其他 profile 時可帶 `--profile perf` 或 `--profile ci`。
+   執行結束後自動將原始 `wptreport.json` 轉成精簡網站資料（寫於 `target/metrics/staging/`）並印出本次變化摘要（subtests 增減、退步檔案數、新通過檔案數、高通過率未納管目錄候選）。需要改用其他 profile 時可帶 `--profile perf` 或 `--profile ci`。
 2. **匯出最新一次 Speedometer 3.1 結果**（沿用既有量測指令，平常仍依約定僅在需要時執行）：
    ```sh
    python3 scripts/bench.py speedometer
-   python3 scripts/dashboard.py bench-export --machine steam-machine
+   python3 scripts/metrics.py bench-export --machine steam-machine
    ```
 3. **本機預覽與發佈至獨立主站 repo**：
    ```sh
-   python3 scripts/dashboard.py serve --dashboard-repo ../machopo.org
-   python3 scripts/dashboard.py publish --dashboard-repo ../machopo.org
+   python3 scripts/metrics.py serve --site-repo ../machopo.org
+   python3 scripts/metrics.py publish --site-repo ../machopo.org
    ```
-   （路徑亦可透過環境變數 `MACHOPO_DASHBOARD_REPO` 指定，預設為 `../machopo.org`。）`publish` 推送後，`machopo.org` 的 GitHub Actions 在約 20 秒內把最新版網站部署到 GitHub Pages；若要定時自動跑，可在 Steam Machine 啟用附帶的 `systemd --user` timer 範本。
+   （路徑亦可透過環境變數 `MACHOPO_SITE_REPO` 指定，預設為 `../machopo.org`。）`publish` 推送後，`machopo.org` 的 GitHub Actions 在約 20 秒內把最新版網站部署到 GitHub Pages；若要定時自動跑，可在 Steam Machine 啟用附帶的 `systemd --user` timer 範本。
 
 ### 網站使用者看到的畫面
 
@@ -94,13 +94,13 @@ machopo 目前的 WPT 測試由 `tests/wpt/include.txt` 納管部分子集並透
 
 `checkout_untouched()` 檢查照舊保留，確保 `../third_party/wpt` 絕不被寫入。
 
-### 2. 全量 WPT 執行與可續跑分片（`dashboard.py wpt-full`）
+### 2. 全量 WPT 執行與可續跑分片（`metrics.py wpt-full`）
 
-- 單機跑 6 萬支測試約需 1–2 小時；為避免中途失敗前功盡棄，`wpt-full` 預設將全量切成 `--chunks N`（例如預設 8 片，每片 10–15 分鐘），依序在同台機器執行並將每片 `wptreport.json` 存至 `target/dashboard/wpt-full/chunks/<I>-of-<N>.json`（附帶 `suite_end` 完成標記）。
+- 單機跑 6 萬支測試約需 1–2 小時；為避免中途失敗前功盡棄，`wpt-full` 預設將全量切成 `--chunks N`（例如預設 8 片，每片 10–15 分鐘），依序在同台機器執行並將每片 `wptreport.json` 存至 `target/metrics/wpt-full/chunks/<I>-of-<N>.json`（附帶 `suite_end` 完成標記）。
 - 支援 `--resume`（跳過已完整結束的分片，只補跑未完成片）與 `--chunk I/N`（供未來多機或 CI 平行分片沿用同一套工具）。
 - 預設使用 `--profile release`（見「已決定的事項」第 5 條：關閉 debug-only 交叉檢查以兼顧編譯與執行速度，避免把 debug 斷言算成 `CRASH`），並維持標準逾時 `--timeout-multiplier 1`（見「已決定的事項」第 6 條）；同時開放 `--profile perf` / `--profile ci` 與 `--processes` 切換，所選 profile 記錄於產出 JSON 的 metadata。
 
-### 3. WPT 資料彙整與變化偵測（`dashboard.py wpt-aggregate`）
+### 3. WPT 資料彙整與變化偵測（`metrics.py wpt-aggregate`）
 
 輸入：全量跑完的一或多份 `wptreport.json`、`target/wptrunner/MANIFEST.json`、`tests/wpt/include.txt`、`tests/wpt/metadata/`，以及前一次 run 的精簡檔案狀態索引（`wpt-prev-status.json.gz`，本機留存或自 `machopo.org` 的 `latest` Release 下載）。
 
@@ -128,7 +128,7 @@ machopo 目前的 WPT 測試由 `tests/wpt/include.txt` 納管部分子集並透
 - **Improvements**：上次非 `pass`、本次變為 `pass` 的檔案，或通過 subtest 數上升。
 - **Enroll candidates**：不在 `tests/wpt/include.txt` 中、至少含 5 支測試且檔案通過率 ≥ 70%（或 subtest 通過率 ≥ 80%）且無 `crash` 的目錄。
 
-### 4. Speedometer 3.1 匯出與偵測（`dashboard.py bench-export`）
+### 4. Speedometer 3.1 匯出與偵測（`metrics.py bench-export`）
 
 輸入：`target/bench/speedometer/machopo-runs.json` 與 `chrome-runs.json`（由 `python3 scripts/bench.py speedometer` 產出）。
 
@@ -145,9 +145,9 @@ machopo 目前的 WPT 測試由 `tests/wpt/include.txt` 納管部分子集並透
 ### 5. 獨立主站 repo（`machopo.org`）前端與部署管線
 
 - **零建置架構**：`machopo.org` 下的 `site/` 放置 `index.html`（主站首頁與 WPT/Benchmarks 即時摘要）、`wpt/index.html`、`benchmarks/index.html` 與共用資源 `assets/{style.css,app.js,charts.js,wpt.js,benchmarks.js}`（純原生 HTML/CSS/JS/SVG，不依賴 npm / CDN，全部使用相對路徑同時相容自訂網域 `machopo.org`、GitHub Pages 子路徑與本機 `serve`）。
-- **URL 路由**：乾淨目錄路徑加 query string（如 `/wpt/?scope=all&dir=dom`、`/wpt/?test=/dom/attributes-are-nodes.html`、`/benchmarks/?metric=total&stat=median&sort=ratio`），天然相容 GitHub Pages 靜態託管與 `python3 scripts/dashboard.py serve` 本機預覽，網址可直接分享。
-- **發佈流程（`dashboard.py publish` + `machopo.org` 的 `.github/workflows/deploy.yml`）**：
-  1. 本機 `publish` 檢查 `--dashboard-repo`（預設 `../machopo.org`）位於乾淨的 `main` 分支，先 `git pull --rebase`（避免與手動更新官網首頁衝突），合併本次追加的 `history.json` 與更新後的 `latest.json` / `latest.md` 寫入 `data/`，只 stage `data/` 後 commit 並 `git push origin main`。
+- **URL 路由**：乾淨目錄路徑加 query string（如 `/wpt/?scope=all&dir=dom`、`/wpt/?test=/dom/attributes-are-nodes.html`、`/benchmarks/?metric=total&stat=median&sort=ratio`），天然相容 GitHub Pages 靜態託管與 `python3 scripts/metrics.py serve` 本機預覽，網址可直接分享。
+- **發佈流程（`metrics.py publish` + `machopo.org` 的 `.github/workflows/deploy.yml`）**：
+  1. 本機 `publish` 檢查 `--site-repo`（預設 `../machopo.org`）位於乾淨的 `main` 分支，先 `git pull --rebase`（避免與手動更新官網首頁衝突），合併本次追加的 `history.json` 與更新後的 `latest.json` / `latest.md` 寫入 `data/`，只 stage `data/` 後 commit 並 `git push origin main`。
   2. 透過 `gh release upload latest wpt-details-latest.tar.gz wpt-prev-status.json.gz --clobber`（指定 `machopo/machopo.org` repo；若無 `latest` tag 則先建 prerelease）覆蓋上傳本次明細包，不進入 git 歷史。
   3. `machopo.org` 自己的 `.github/workflows/deploy.yml` 在 `main` 推送或手動 `workflow_dispatch` 時觸發，將 `site/`、`data/` 與 `latest` Release 解壓後的 `tree.json` / `dirs/` / `diff.json` 合併為 `_site/`，呼叫 `actions/upload-pages-artifact` 與 `actions/deploy-pages` 部署（耗時約 20 秒，僅使用 `pages: write` / `id-token: write` 權限，不需跨 repo PAT）。
 - **Steam Machine 執行環境**：於 SteamOS 內建 `distrobox` 建立 Ubuntu 24.04 容器（與 CI 同 OS、避開 SteamOS 唯讀 rootfs、直通 RDNA3 Vulkan GPU），附帶 `systemd --user` unit/timer 範本於 `machopo.org` 的 `README.md`，可設為每週或每日夜間閒置自動跑全量 WPT 並發佈（`Persistent=true`）。
@@ -160,7 +160,7 @@ machopo 目前的 WPT 測試由 `tests/wpt/include.txt` 納管部分子集並透
   - `publish` 測試：以本機 bare git repo 與模擬 release 上傳端驗證獨立 repo 的 `data/` 合併、commit、push 冪等性與主 repo 零變動。
   - `wptrunner_machopo` 參數測試：驗證新參數的預設值不改變現有 `python3 scripts/test.py wpt` 的行為，並實際對單一小目錄跑一次 `wpt-full` 確認產物完整且 `../third_party/wpt` 維持未變動。
 - **Mutation test**：針對新寫的彙整、偵測與分數換算核心邏輯建立 TOML spec 並執行 `python3 scripts/test.py mutate`。
-- **前端驗證**：以本機 `dashboard.py serve` 載入合成與真實全量資料，用瀏覽器驗證首頁 `/`、`/wpt/` 三層下鑽、`/benchmarks/` 橫條／展開／URL 狀態同步與 Light/Dark 主題；`python3 scripts/sanity.py docs` 與 `.github/workflows/ci.yml` 全數通過。
+- **前端驗證**：以本機 `metrics.py serve` 載入合成與真實全量資料，用瀏覽器驗證首頁 `/`、`/wpt/` 三層下鑽、`/benchmarks/` 橫條／展開／URL 狀態同步與 Light/Dark 主題；`python3 scripts/sanity.py docs` 與 `.github/workflows/ci.yml` 全數通過。
 - **Linux Speedometer 驗證**：實作第 2 段後由使用者在 Steam Machine 上執行一次 `python3 scripts/bench.py speedometer`（遵守平常不主動跑 Speedometer 之約定），驗證 Linux Chrome CDP pipe 與匯出流程。
 
 ### 分階段
@@ -169,16 +169,16 @@ machopo 目前的 WPT 測試由 `tests/wpt/include.txt` 納管部分子集並透
 
 1. **第 1 段：全量 WPT 執行器與資料彙整引擎（`machopo`）**
    - 擴充 `tests/wpt/wptrunner_machopo/wptrunner_machopo/run.py` 新參數（維持既有預設）。
-   - 新增 `dashboard.py`（置於 `scripts/` 下）的 `wpt-full`（含可續跑分片與 `full-exclude.txt`）與 `wpt-aggregate`（完整 JSON 產出＋雙視角＋退步與納管推薦偵測）。
+   - 新增 `metrics.py`（置於 `scripts/` 下）的 `wpt-full`（含可續跑分片與 `full-exclude.txt`）與 `wpt-aggregate`（完整 JSON 產出＋雙視角＋退步與納管推薦偵測）。
    - 單元測試、mutation test、小目錄實跑驗證。
 2. **第 2 段：Speedometer 3.1 匯出與偵測（`machopo`）**
-   - 新增 `dashboard.py` 的 `bench-export`（含 `machine_id` 分組、總分／統計值、退步與 Chrome 基線漂移偵測），視需要補記一般量測之 peak memory。
+   - 新增 `metrics.py` 的 `bench-export`（含 `machine_id` 分組、總分／統計值、退步與 Chrome 基線漂移偵測），視需要補記一般量測之 peak memory。
    - 單元測試、mutation test；由使用者於 Steam Machine 驗證 Linux Chrome pipe 與匯出。
 3. **第 3 段：純靜態主站與監控前端（`machopo.org` ＋ `machopo` 的 `serve`）**
-   - 在獨立主站 repo `machopo.org` 建立 `site/` 零建置靜態網站（首頁 `index.html`、`/wpt/` 三層下鑽與雙視角、`/benchmarks/` 趨勢圖與互動橫條、Light/Dark 主題、URL 狀態同步），並在 `dashboard.py` 新增 `serve` 供本機載入 `site/` 與暫存資料即時預覽。
+   - 在獨立主站 repo `machopo.org` 建立 `site/` 零建置靜態網站（首頁 `index.html`、`/wpt/` 三層下鑽與雙視角、`/benchmarks/` 趨勢圖與互動橫條、Light/Dark 主題、URL 狀態同步），並在 `metrics.py` 新增 `serve` 供本機載入 `site/` 與暫存資料即時預覽。
    - 瀏覽器端到端互動檢查（空資料、錯誤項目、大目錄、深淺色主題）。
 4. **第 4 段：發佈管線、GitHub Pages 自動部署與 Steam Machine 排程文件（兩 repo 串接）**
-   - 在 `dashboard.py` 新增 `publish`（推輕量 JSON 到 `machopo.org` 的 `main`，覆蓋上傳明細壓縮包到其 `latest` Release）。
+   - 在 `metrics.py` 新增 `publish`（推輕量 JSON 到 `machopo.org` 的 `main`，覆蓋上傳明細壓縮包到其 `latest` Release）。
    - 在 `machopo.org` 補上 `.github/workflows/deploy.yml` 與 `README.md`（含 Steam Machine `distrobox` 與 `systemd --user` 排程指南），在 `machopo` 更新 `docs/testing.md` 與 `docs/limitations.md`。
    - 發佈測試與首次實際上線 GitHub Pages 驗收。
 

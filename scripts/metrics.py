@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""Full WPT coverage sweeps and dashboard data aggregation:
+"""Full WPT coverage sweeps and Speedometer metrics aggregation:
 
-    python3 scripts/dashboard.py wpt-full [TEST ...] [--profile NAME] [--chunks N] [--resume]
-    python3 scripts/dashboard.py wpt-aggregate REPORT [REPORT ...] --manifest FILE [--out DIR]
-    python3 scripts/dashboard.py bench-export [--machine ID] [--out DIR]
-    python3 scripts/dashboard.py serve [--dashboard-repo DIR] [--site DIR] [--data DIR] [--host HOST] [--port PORT]
+    python3 scripts/metrics.py wpt-full [TEST ...] [--profile NAME] [--chunks N] [--resume]
+    python3 scripts/metrics.py wpt-aggregate REPORT [REPORT ...] --manifest FILE [--out DIR]
+    python3 scripts/metrics.py bench-export [--machine ID] [--out DIR]
+    python3 scripts/metrics.py serve [--site-repo DIR] [--site DIR] [--data DIR] [--host HOST] [--port PORT]
 
 `wpt-full` runs the entire upstream WPT checkout (`testharness`, `reftest`,
 `crashtest`) without `.ini` expectations, with unexpected-result restarts and
 reftest screenshots disabled, split into resumable chunks by test hash. Once all
-chunks finish, it aggregates them into the static dashboard's JSON and Markdown
-outputs under `target/dashboard/staging/` (`All WPT` and `Enrolled` views,
-directory tree, sharded per-file/subtest details, and regression / enroll
-candidate detection).
+chunks finish, it aggregates them into static site JSON and Markdown outputs
+under `target/metrics/staging/` (`All WPT` and `Enrolled` views, directory tree,
+sharded per-file/subtest details, and regression / enroll candidate detection).
 
 `bench-export` consumes `python3 scripts/bench.py speedometer`'s
 `machopo-runs.json` and `chrome-runs.json` and exports hardware-isolated
 Speedometer 3.1 history, suite/sub-test medians, regression alerts, and Chrome
-baseline drift checks under `target/dashboard/staging/data/benchmarks/`.
+baseline drift checks under `target/metrics/staging/data/benchmarks/`.
 
 Standard library only. Exits non-zero on failure.
 """
@@ -46,10 +45,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 WPT = ROOT.parent / "third_party" / "wpt"
 WPTRUNNER = ROOT / "target" / "wptrunner"
-DASHBOARD_TARGET = ROOT / "target" / "dashboard"
-DEFAULT_STAGING = DASHBOARD_TARGET / "staging"
-DEFAULT_CHUNKS_DIR = DASHBOARD_TARGET / "wpt-full" / "chunks"
-DEFAULT_SUBSET_DIR = DASHBOARD_TARGET / "wpt-full" / "subset"
+METRICS_TARGET = ROOT / "target" / "metrics"
+DEFAULT_STAGING = METRICS_TARGET / "staging"
+DEFAULT_CHUNKS_DIR = METRICS_TARGET / "wpt-full" / "chunks"
+DEFAULT_SUBSET_DIR = METRICS_TARGET / "wpt-full" / "subset"
 DEFAULT_INCLUDE_FILE = ROOT / "tests" / "wpt" / "include.txt"
 DEFAULT_METADATA_DIR = ROOT / "tests" / "wpt" / "metadata"
 DEFAULT_EXCLUDE_FILE = ROOT / "tests" / "wpt" / "full-exclude.txt"
@@ -58,7 +57,7 @@ DEFAULT_PREV_STATUS = DEFAULT_STAGING / "wpt-prev-status.json.gz"
 DEFAULT_SPEEDOMETER_DIR = ROOT / "target" / "bench" / "speedometer"
 DEFAULT_MACHOPO_RUNS = DEFAULT_SPEEDOMETER_DIR / "machopo-runs.json"
 DEFAULT_CHROME_RUNS = DEFAULT_SPEEDOMETER_DIR / "chrome-runs.json"
-DEFAULT_DASHBOARD_REPO = Path(os.environ["MACHOPO_DASHBOARD_REPO"]) if os.environ.get("MACHOPO_DASHBOARD_REPO") else (ROOT.parent / "machopo.org")
+DEFAULT_SITE_REPO = Path(os.environ["MACHOPO_SITE_REPO"]) if os.environ.get("MACHOPO_SITE_REPO") else (ROOT.parent / "machopo.org")
 DEFAULT_SERVE_DATA_DIR = DEFAULT_STAGING / "data"
 
 SCHEMA_VERSION = 1
@@ -871,7 +870,7 @@ def aggregate_wpt(
     shard_subtest_limit: int = SHARD_SUBTEST_LIMIT,
 ) -> dict[str, Any]:
     """Aggregates one or more `wptreport.json` files against `MANIFEST.json`,
-    `include.txt`, and `metadata/` into static dashboard outputs under `out_dir`."""
+    `include.txt`, and `metadata/` into static site outputs under `out_dir`."""
     manifest_tests = load_manifest_tests(manifest_path, scope_prefixes=scope_prefixes)
     include_matcher = IncludeMatcher.from_file(include_file)
     metadata_index = MetadataIndex(metadata_dir, target_os=target_os)
@@ -1187,7 +1186,7 @@ def wpt_full_runner_cmd(
 
 def cmd_wpt_full(args: argparse.Namespace) -> int:
     """Runs full (or scoped) WPT coverage sweeps in resumable chunks and
-    aggregates the results into `target/dashboard/staging/`."""
+    aggregates the results into `target/metrics/staging/`."""
     test_py = load_test_py()
     ci_py = load_ci_py()
 
@@ -1343,7 +1342,7 @@ def cmd_wpt_full(args: argparse.Namespace) -> int:
     if args.chunk or args.skip_aggregate:
         return 0
 
-    out_dir = args.out if args.out is not None else (DASHBOARD_TARGET / "staging-subset" if is_subset else DEFAULT_STAGING)
+    out_dir = args.out if args.out is not None else (METRICS_TARGET / "staging-subset" if is_subset else DEFAULT_STAGING)
     if args.prev is not None:
         prev_path = args.prev
     elif not is_subset and DEFAULT_PREV_STATUS.is_file():
@@ -1949,7 +1948,7 @@ def print_bench_summary(latest: dict[str, Any], out_dir: Path) -> None:
 
 
 def cmd_bench_export(args: argparse.Namespace) -> int:
-    """Exports Speedometer 3.1 results into dashboard JSON and Markdown files."""
+    """Exports Speedometer 3.1 results into site metrics JSON and Markdown files."""
     if not args.machopo_runs.is_file():
         print(f"machopo runs not found: {args.machopo_runs} (run `python3 scripts/bench.py speedometer` first)")
         return 1
@@ -2059,7 +2058,7 @@ def create_serve_server(
     site_root = site_dir.resolve()
     data_root = data_dir.resolve()
 
-    class DashboardHandler(http.server.BaseHTTPRequestHandler):
+    class MetricsPreviewHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             if not quiet:
                 super().log_message(format, *args)
@@ -2102,16 +2101,16 @@ def create_serve_server(
         def do_HEAD(self) -> None:
             self._handle(send_body=False)
 
-    return http.server.ThreadingHTTPServer((host, port), DashboardHandler)
+    return http.server.ThreadingHTTPServer((host, port), MetricsPreviewHandler)
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    """Serves `site/` and staging `data/` locally for dashboard preview."""
-    site_dir = args.site if args.site is not None else (args.dashboard_repo / "site")
+    """Serves `site/` and staging `data/` locally for preview."""
+    site_dir = args.site if args.site is not None else (args.site_repo / "site")
     data_dir = args.data
     if not site_dir.is_dir():
         print(f"site directory not found: {site_dir}")
-        print("Pass --dashboard-repo DIR or --site DIR pointing to the machopo.org site checkout.")
+        print("Pass --site-repo DIR or --site DIR pointing to the machopo.org site checkout.")
         return 1
     server = create_serve_server(site_dir, data_dir, host=args.host, port=args.port)
     actual_host, actual_port = server.server_address[:2]
@@ -2158,19 +2157,19 @@ def build_parser() -> argparse.ArgumentParser:
     full.add_argument("--timeout-multiplier", type=float, default=1.0, help="wptrunner timeout multiplier (default: 1.0)")
     full.add_argument("--exclude-file", type=Path, default=DEFAULT_EXCLUDE_FILE, help="exclude list with # reasons")
     full.add_argument("--work-dir", type=Path, default=None, help="directory for chunk reports and metadata")
-    full.add_argument("--out", type=Path, default=None, help="staging directory for dashboard outputs")
+    full.add_argument("--out", type=Path, default=None, help="staging directory for metrics outputs")
     full.add_argument("--prev", type=Path, default=None, help="previous wpt-prev-status.json.gz for diffing")
     full.add_argument("--history", type=Path, default=None, help="existing history.json to append to")
     full.add_argument("--machine", help="machine identifier recorded in metadata")
     full.add_argument("--skip-aggregate", action="store_true", help="stop after chunk runs without aggregating")
     full.set_defaults(func=cmd_wpt_full)
 
-    agg = sub.add_parser("wpt-aggregate", help="aggregate existing wptreport.json files into dashboard data")
+    agg = sub.add_parser("wpt-aggregate", help="aggregate existing wptreport.json files into site metrics data")
     agg.add_argument("reports", nargs="+", help="one or more wptreport.json files")
     agg.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="path to WPT MANIFEST.json")
     agg.add_argument("--include-file", type=Path, default=DEFAULT_INCLUDE_FILE, help="path to tests/wpt/include.txt")
     agg.add_argument("--metadata-dir", type=Path, default=DEFAULT_METADATA_DIR, help="path to tests/wpt/metadata")
-    agg.add_argument("--out", type=Path, default=DEFAULT_STAGING, help="output directory for dashboard data")
+    agg.add_argument("--out", type=Path, default=DEFAULT_STAGING, help="output directory for metrics data")
     agg.add_argument("--prev", type=Path, default=None, help="previous wpt-prev-status.json.gz for diffing")
     agg.add_argument("--history", type=Path, default=None, help="existing history.json to append to")
     agg.add_argument("--machopo-rev", help="machopo commit hash (default: git HEAD)")
@@ -2180,7 +2179,7 @@ def build_parser() -> argparse.ArgumentParser:
     agg.add_argument("--scope-prefix", action="append", default=[], help="restrict manifest denominator to prefix")
     agg.set_defaults(func=cmd_wpt_aggregate)
 
-    bench = sub.add_parser("bench-export", help="export Speedometer 3.1 runs into dashboard JSON and Markdown")
+    bench = sub.add_parser("bench-export", help="export Speedometer 3.1 runs into metrics JSON and Markdown")
     bench.add_argument("--machopo-runs", type=Path, default=DEFAULT_MACHOPO_RUNS, help="path to machopo-runs.json")
     bench.add_argument("--chrome-runs", type=Path, default=DEFAULT_CHROME_RUNS, help="path to chrome-runs.json")
     bench.add_argument("--out", type=Path, default=DEFAULT_STAGING, help="output staging directory")
@@ -2193,8 +2192,8 @@ def build_parser() -> argparse.ArgumentParser:
     bench.set_defaults(func=cmd_bench_export)
 
     serve = sub.add_parser("serve", help="preview the static site with local staging data")
-    serve.add_argument("--dashboard-repo", type=Path, default=DEFAULT_DASHBOARD_REPO, help=f"path to machopo.org checkout (default: {DEFAULT_DASHBOARD_REPO})")
-    serve.add_argument("--site", type=Path, default=None, help="override static site directory (default: <dashboard-repo>/site)")
+    serve.add_argument("--site-repo", type=Path, default=DEFAULT_SITE_REPO, help=f"path to machopo.org checkout (default: {DEFAULT_SITE_REPO})")
+    serve.add_argument("--site", type=Path, default=None, help="override static site directory (default: <site-repo>/site)")
     serve.add_argument("--data", type=Path, default=DEFAULT_SERVE_DATA_DIR, help=f"data directory mounted at /data/ (default: {DEFAULT_SERVE_DATA_DIR})")
     serve.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     serve.add_argument("--port", type=int, default=8080, help="bind port (default: 8080)")

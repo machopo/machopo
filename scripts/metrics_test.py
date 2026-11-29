@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests for `scripts/dashboard.py` and `wptrunner_machopo.run` options:
+"""Unit tests for `scripts/metrics.py` and `wptrunner_machopo.run` options:
 full WPT outcome classification, synthetic subtest units, dual All/Enrolled
 views, static metadata expectations, sharding of large directories, message
 truncation, regression / improvement / enroll-candidate detection, exclude-list
 validation, chunk resume checks, and wptrunner CLI flag wiring.
 
-    python3 scripts/dashboard_test.py [-k NAME]
+    python3 scripts/metrics_test.py [-k NAME]
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def _load_module(name: str, path: Path):
     return mod
 
 
-dashboard = _load_module("machopo_dashboard_py", ROOT / "scripts" / "dashboard.py")
+metrics = _load_module("machopo_metrics_py", ROOT / "scripts" / "metrics.py")
 wpt_run = _load_module(
     "machopo_wptrunner_run",
     ROOT / "tests" / "wpt" / "wptrunner_machopo" / "wptrunner_machopo" / "run.py",
@@ -44,7 +44,7 @@ wpt_run = _load_module(
 class ClassificationTests(unittest.TestCase):
     def test_six_outcomes_and_synthetic_units(self):
         # Testharness OK with all PASS subtests -> pass, counts real subtests.
-        outcome, code, sub_counts, compact = dashboard.classify_test(
+        outcome, code, sub_counts, compact = metrics.classify_test(
             "OK",
             [
                 {"name": "a", "status": "PASS", "message": None},
@@ -57,7 +57,7 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(compact, [["a", 0], ["b", 0]])
 
         # Testharness OK with one failing and one NOTRUN subtest -> fail.
-        outcome, code, sub_counts, compact = dashboard.classify_test(
+        outcome, code, sub_counts, compact = metrics.classify_test(
             "OK",
             [
                 {"name": "ok", "status": "PASS"},
@@ -72,7 +72,7 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(compact, [["ok", 0], ["bad", 1, "expected 1 got 2"], ["never", 6]])
 
         # Reftest/crashtest PASS with no subtests -> 1 synthetic pass unit.
-        outcome, code, sub_counts, compact = dashboard.classify_test("PASS", [])
+        outcome, code, sub_counts, compact = metrics.classify_test("PASS", [])
         self.assertEqual((outcome, code), ("pass", 0))
         self.assertEqual(sub_counts["pass"], 1)
         self.assertEqual(sub_counts["total"], 1)
@@ -87,7 +87,7 @@ class ClassificationTests(unittest.TestCase):
             ("FAIL", "fail", 1),
             ("PRECONDITION_FAILED", "fail", 1),
         ):
-            outcome, code, sub_counts, compact = dashboard.classify_test(raw, [])
+            outcome, code, sub_counts, compact = metrics.classify_test(raw, [])
             self.assertEqual((outcome, code), (expected_outcome, expected_code), raw)
             self.assertEqual(sub_counts[expected_outcome], 1, raw)
             self.assertEqual(sub_counts["total"], 1, raw)
@@ -95,16 +95,16 @@ class ClassificationTests(unittest.TestCase):
 
     def test_message_truncation_at_300_chars(self):
         exact = "x" * 300
-        self.assertEqual(dashboard.truncate_message(exact), exact)
+        self.assertEqual(metrics.truncate_message(exact), exact)
         over = "a" * 301
-        truncated = dashboard.truncate_message(over)
+        truncated = metrics.truncate_message(over)
         assert truncated is not None
         self.assertEqual(len(truncated), 300)
         self.assertTrue(truncated.endswith("..."))
         self.assertEqual(truncated, "a" * 297 + "...")
-        self.assertEqual(dashboard.truncate_message("line1\r\nline2  \n"), "line1\nline2")
-        self.assertIsNone(dashboard.truncate_message(""))
-        self.assertIsNone(dashboard.truncate_message("   \n"))
+        self.assertEqual(metrics.truncate_message("line1\r\nline2  \n"), "line1\nline2")
+        self.assertIsNone(metrics.truncate_message(""))
+        self.assertIsNone(metrics.truncate_message("   \n"))
 
 
 class ExcludeListTests(unittest.TestCase):
@@ -115,25 +115,25 @@ class ExcludeListTests(unittest.TestCase):
                 "# header comment\n\nfoo/hang.html  # hangs past timeout\n/bar/oom/ # OOMs worker\n",
                 encoding="utf-8",
             )
-            self.assertEqual(dashboard.load_exclude_list(p), ["foo/hang.html", "bar/oom/"])
+            self.assertEqual(metrics.load_exclude_list(p), ["foo/hang.html", "bar/oom/"])
 
             p.write_text("foo/no-reason.html\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                dashboard.load_exclude_list(p)
+                metrics.load_exclude_list(p)
 
             p.write_text("foo/empty-reason.html #\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                dashboard.load_exclude_list(p)
+                metrics.load_exclude_list(p)
 
     def test_repo_full_exclude_file_is_valid(self):
-        excludes = dashboard.load_exclude_list(dashboard.DEFAULT_EXCLUDE_FILE)
+        excludes = metrics.load_exclude_list(metrics.DEFAULT_EXCLUDE_FILE)
         self.assertIn("infrastructure/server/test-pac.html", excludes)
         self.assertIn("preload/preconnect.html", excludes)
 
 
 class IncludeAndMetadataTests(unittest.TestCase):
     def test_include_matcher_handles_dirs_files_and_variants(self):
-        matcher = dashboard.IncludeMatcher([
+        matcher = metrics.IncludeMatcher([
             "# comment",
             "dom/nodes/",
             "css/box.html  # single file",
@@ -170,7 +170,7 @@ class IncludeAndMetadataTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            index = dashboard.MetadataIndex(meta, target_os="linux")
+            index = metrics.MetadataIndex(meta, target_os="linux")
             self.assertEqual(index.classify_expectation("/dom/a.html", "dom/a.html", False, "fail"), "unenrolled")
             self.assertEqual(
                 index.classify_expectation("/disabled_dir/a.html", "disabled_dir/a.html", True, "pass"),
@@ -181,7 +181,7 @@ class IncludeAndMetadataTests(unittest.TestCase):
                 index.classify_expectation("/dom/win-only.html", "dom/win-only.html", True, "pass"),
                 "expected",
             )
-            win_index = dashboard.MetadataIndex(meta, target_os="win")
+            win_index = metrics.MetadataIndex(meta, target_os="win")
             self.assertEqual(
                 win_index.classify_expectation("/dom/win-only.html", "dom/win-only.html", True, "pass"),
                 "disabled",
@@ -363,7 +363,7 @@ class AggregateEndToEndTests(unittest.TestCase):
             # /css/ref-pass.html was FAIL (0/1) -> improvement;
             # /dom/skipped.html was PASS (1/1) -> skipped now, NOT a regression.
             prev_gz = root / "prev.json.gz"
-            dashboard.save_prev_status(
+            metrics.save_prev_status(
                 prev_gz,
                 {
                     "/dom/ok.html": [0, 1, 1],
@@ -374,7 +374,7 @@ class AggregateEndToEndTests(unittest.TestCase):
             )
 
             out = root / "staging"
-            latest = dashboard.aggregate_wpt(
+            latest = metrics.aggregate_wpt(
                 report_paths=[report1, report2],
                 manifest_path=manifest,
                 include_file=include,
@@ -455,7 +455,7 @@ class AggregateEndToEndTests(unittest.TestCase):
 
             # History append and delta calculation on second run.
             history_file = out / "data" / "wpt" / "history.json"
-            latest2 = dashboard.aggregate_wpt(
+            latest2 = metrics.aggregate_wpt(
                 report_paths=[report1, report2],
                 manifest_path=manifest,
                 include_file=include,
@@ -498,7 +498,7 @@ class EnrollCandidatePruningTests(unittest.TestCase):
             # Below min_files (4 < 5) -> excluded.
             "too_small": node(4, 4, 40, 40),
         }
-        candidates = dashboard.find_enroll_candidates(dirs)
+        candidates = metrics.find_enroll_candidates(dirs)
         self.assertEqual([c["dir"] for c in candidates], ["parent", "high_subtests"])
 
 
@@ -509,7 +509,7 @@ class ChunkResumeTests(unittest.TestCase):
             report = d / "1-of-8.json"
             meta = d / "1-of-8.meta.json"
             self.assertFalse(
-                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
+                metrics.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
             )
 
             report.write_text(json.dumps({"time_start": 1, "time_end": 2, "results": []}), encoding="utf-8")
@@ -518,19 +518,19 @@ class ChunkResumeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertTrue(
-                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
+                metrics.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
             )
             # Commit or profile mismatch invalidates cached chunk.
             self.assertFalse(
-                dashboard.chunk_is_complete(report, meta, machopo_rev="ccc", wpt_rev="bbb", profile="release")
+                metrics.chunk_is_complete(report, meta, machopo_rev="ccc", wpt_rev="bbb", profile="release")
             )
             self.assertFalse(
-                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="ci")
+                metrics.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="ci")
             )
             # Missing time_end means incomplete wptreport.
             report.write_text(json.dumps({"time_start": 1, "results": []}), encoding="utf-8")
             self.assertFalse(
-                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
+                metrics.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
             )
 
 
@@ -644,7 +644,7 @@ class WptrunnerRunOptionsTests(unittest.TestCase):
         self.assertNotIn("verbose info", buf.getvalue())
 
     def test_wpt_full_runner_cmd_passes_quiet_and_excludes(self):
-        cmd = dashboard.wpt_full_runner_cmd(
+        cmd = metrics.wpt_full_runner_cmd(
             python=Path("/venv/bin/python"),
             wpt=Path("/wpt"),
             chunk_out=Path("/out/run-1-of-8"),
@@ -705,12 +705,12 @@ class BenchExportTests(unittest.TestCase):
         return run
 
     def test_stats_and_machine_normalization(self):
-        self.assertEqual(dashboard.calc_median([10.0, 20.0, 30.0]), 20.0)
-        self.assertEqual(dashboard.calc_median([10.0, 20.0, 30.0, 40.0]), 25.0)
-        self.assertEqual(dashboard.calc_p95([float(i) for i in range(1, 21)]), 19.0)
-        self.assertAlmostEqual(dashboard.calc_geomean([4.0, 9.0]), 6.0, places=6)
+        self.assertEqual(metrics.calc_median([10.0, 20.0, 30.0]), 20.0)
+        self.assertEqual(metrics.calc_median([10.0, 20.0, 30.0, 40.0]), 25.0)
+        self.assertEqual(metrics.calc_p95([float(i) for i in range(1, 21)]), 19.0)
+        self.assertAlmostEqual(metrics.calc_geomean([4.0, 9.0]), 6.0, places=6)
 
-        mid = dashboard.normalize_machine_id({
+        mid = metrics.normalize_machine_id({
             "os": "Linux-7.2.7-x86_64",
             "cpu": "AMD Custom CPU 1772",
             "gpu": "AMD Radeon Graphics (RADV NAVI33) (DiscreteGpu, Vulkan)",
@@ -753,7 +753,7 @@ class BenchExportTests(unittest.TestCase):
             c_path.write_text(json.dumps({"environment": env, "iterations": 10, "suites": c_suites}), encoding="utf-8")
 
             out = root / "staging"
-            latest = dashboard.export_speedometer(
+            latest = metrics.export_speedometer(
                 m_path,
                 c_path,
                 out,
@@ -805,7 +805,7 @@ class BenchExportTests(unittest.TestCase):
             m_path.write_text(json.dumps({"environment": env, "iterations": 2, "suites": m_suites}), encoding="utf-8")
             c_path.write_text(json.dumps({"environment": env, "iterations": 2, "suites": c_suites}), encoding="utf-8")
 
-            latest = dashboard.export_speedometer(m_path, c_path, root / "out", machine_id="m1")
+            latest = metrics.export_speedometer(m_path, c_path, root / "out", machine_id="m1")
             entry = latest["by_machine"]["m1"]
             self.assertEqual(entry["valid_suites"], 19)
             self.assertEqual(entry["total_suites"], 20)
@@ -842,7 +842,7 @@ class BenchExportTests(unittest.TestCase):
                 c_path = root / f"c-{ts}.json"
                 m_path.write_text(json.dumps({"environment": env, "iterations": 1, "suites": m_suites}), encoding="utf-8")
                 c_path.write_text(json.dumps({"environment": env, "iterations": 1, "suites": c_suites}), encoding="utf-8")
-                return dashboard.export_speedometer(
+                return metrics.export_speedometer(
                     m_path,
                     c_path,
                     out,
@@ -897,7 +897,7 @@ class ServeAndSubtestShardTests(unittest.TestCase):
             {"id": "/exact/sub1/c.html", "subtests_total": 60},
             {"id": "/exact/sub2/d.html", "subtests_total": 40},
         ]
-        shards, dir_shards = dashboard.shard_records(records, limit=100, subtest_limit=100)
+        shards, dir_shards = metrics.shard_records(records, limit=100, subtest_limit=100)
         # heavy has 101 > 100 subtests -> splits into 2nd-level shards.
         self.assertIn("heavy/sub1", shards)
         self.assertIn("heavy/sub2", shards)
@@ -925,14 +925,14 @@ class ServeAndSubtestShardTests(unittest.TestCase):
             # Direct resolver checks including traversal attempts.
             # On POSIX, a literal backslash filename proves the explicit `\\` guard rejects it.
             (site / "a\\b.txt").write_text("backslash", encoding="utf-8")
-            self.assertEqual(dashboard.resolve_serve_target("/../secret.txt", site, data), ("not_found", None))
-            self.assertEqual(dashboard.resolve_serve_target("/data/../secret.txt", site, data), ("not_found", None))
-            self.assertEqual(dashboard.resolve_serve_target("/%2e%2e/secret.txt", site, data), ("not_found", None))
-            self.assertEqual(dashboard.resolve_serve_target("/a\\b.txt", site, data), ("not_found", None))
-            self.assertEqual(dashboard.resolve_serve_target("/wpt?scope=enrolled", site, data), ("redirect", "/wpt/?scope=enrolled"))
-            self.assertEqual(dashboard.resolve_serve_target("/wpt/", site, data), ("file", (site / "wpt" / "index.html").resolve()))
+            self.assertEqual(metrics.resolve_serve_target("/../secret.txt", site, data), ("not_found", None))
+            self.assertEqual(metrics.resolve_serve_target("/data/../secret.txt", site, data), ("not_found", None))
+            self.assertEqual(metrics.resolve_serve_target("/%2e%2e/secret.txt", site, data), ("not_found", None))
+            self.assertEqual(metrics.resolve_serve_target("/a\\b.txt", site, data), ("not_found", None))
+            self.assertEqual(metrics.resolve_serve_target("/wpt?scope=enrolled", site, data), ("redirect", "/wpt/?scope=enrolled"))
+            self.assertEqual(metrics.resolve_serve_target("/wpt/", site, data), ("file", (site / "wpt" / "index.html").resolve()))
 
-            server = dashboard.create_serve_server(site, data, host="127.0.0.1", port=0, quiet=True)
+            server = metrics.create_serve_server(site, data, host="127.0.0.1", port=0, quiet=True)
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()

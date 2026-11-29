@@ -1,4 +1,4 @@
-# Tests excluded from full WPT coverage sweeps (`python3 scripts/dashboard.py wpt-full`).
+# Tests excluded from full WPT coverage sweeps (`python3 scripts/metrics.py wpt-full`).
 # Only list tests verified to hang past timeout, OOM the machine, or fail WebDriver session
 # creation with unsupported browser settings without cleanly terminating.
 # Every entry MUST include an inline `# <reason>` comment explaining why it is excluded.

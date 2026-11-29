@@ -1,35 +1,35 @@
 # Mutation testing spec for Stage 2 (Speedometer 3.1 benchmark export and anomaly detection).
 
-test = ["python3", "scripts/dashboard_test.py"]
+test = ["python3", "scripts/metrics_test.py"]
 timeout = 30
 
 [[mutant]]
 name = "wrong official Speedometer score constant"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''    score_machopo = round(1000.0 / calc_geomean(valid_m_medians), 2) if all_default_valid else None'''
 to = '''    score_machopo = round(100.0 / calc_geomean(valid_m_medians), 2) if all_default_valid else None'''
 
 [[mutant]]
 name = "compute total score even when a suite is invalid"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''    all_default_valid = total_suites >= default_suite_count and valid_suites == total_suites'''
 to = '''    all_default_valid = valid_suites > 0'''
 
 [[mutant]]
 name = "use median instead of p95 for calc_p95"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''    idx = min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))'''
 to = '''    idx = len(ordered) // 2'''
 
 [[mutant]]
 name = "drop subtest extraction in latest.json"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''        suite_detail["tests"] = _extract_subtests(m_run, c_run, name)'''
 to = '''        suite_detail["tests"] = []'''
 
 [[mutant]]
 name = "mix different machines when finding previous run"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''    prev_same_machine = next(
         (r for r in reversed(history_runs) if r.get("machine_id") == resolved_machine),
         None,
@@ -38,7 +38,7 @@ to = '''    prev_same_machine = history_runs[-1] if history_runs else None'''
 
 [[mutant]]
 name = "ignore Chrome version mismatch in baseline drift check"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''    if not cur_ver or cur_ver != prev_run.get("chrome_version"):
         return False, None'''
 to = '''    if not cur_ver:
@@ -46,7 +46,7 @@ to = '''    if not cur_ver:
 
 [[mutant]]
 name = "disable Chrome baseline drift threshold check (score branch)"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''        pct = (cur_score - prev_score) / prev_score
         return abs(pct) > threshold, round(pct * 100.0, 2)'''
 to = '''        pct = (cur_score - prev_score) / prev_score
@@ -54,7 +54,7 @@ to = '''        pct = (cur_score - prev_score) / prev_score
 
 [[mutant]]
 name = "disable Chrome baseline drift threshold check (geomean fallback branch)"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''    pct = (cur_gm - prev_gm) / prev_gm
     return abs(pct) > threshold, round(pct * 100.0, 2)'''
 to = '''    pct = (cur_gm - prev_gm) / prev_gm
@@ -62,7 +62,7 @@ to = '''    pct = (cur_gm - prev_gm) / prev_gm
 
 [[mutant]]
 name = "ignore suite becoming invalid in regression check"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''        if not cur_s.get("valid"):
             regressions.append({'''
 to = '''        if False:
@@ -70,12 +70,12 @@ to = '''        if False:
 
 [[mutant]]
 name = "flag non-regressed suites using >= 0 instead of > threshold"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''        m_regressed = m_pct is not None and m_pct > threshold'''
 to = '''        m_regressed = m_pct is not None and m_pct > 0'''
 
 [[mutant]]
 name = "drop peak_memory_mib extraction"
-file = "scripts/dashboard.py"
+file = "scripts/metrics.py"
 from = '''        if isinstance(mem_proc, dict) and isinstance(mem_proc.get("total"), int):'''
 to = '''        if False:'''
