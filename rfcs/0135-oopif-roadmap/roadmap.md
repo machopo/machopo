@@ -28,8 +28,9 @@
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 對應原 0122 代號 | 里程碑 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **R1**（[RFC 0136](../0136-multi-local-root-foundation/README.md)，已完成：2026-11-30） | 通用多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座：`BrowsingInstance`/`SiteInstance`、`RenderProcessHosts` 表（1 host 可服務多 `SiteInstance`）、分離 `FrameTreeNodeId` 與 `LocalFrameToken`（免 `closing_views`）、分離 `Page` 與 `LocalRootWidget`、單 compositor thread 多 `ProxyImpl` + 共用 `RasterPool`、`viz::ToSink` + `ViewSinks`、per-widget V8 inspector context group、`ScriptEngineKind` 鎖定與 `ThreadShared` | **M–L** | 無（**可與 G1/G2 平行**） | `protocol`、`compositor`、`bindings`、`dom_api`、`dom_js`、`dom_wasm`、`renderer`、`browser` | 原 W（第 1–2 段重設計）＋分攤 O1/O2 底座 | M3 |
-| **W1** | 同網站 `window.open` 與周圍 API：同步 `CreateNewWindow`、初始 `about:blank` 與其專屬 loader、`opener`、`window.name`、具名查找（`choose a navigable`）、`noopener`/`noreferrer`、`close()`/`closed`、popup blocker 與消耗 user activation、`sessionStorage` 複製、WPT 與 WebDriver 對應測試 | **M** | R1 | `dom`、`dom_api`、`dom_js`、`renderer`、`browser`、`shell` | 原 W（第 3 段） | M3 |
+| **W1**（[RFC 0139](../0139-same-site-window-open/README.md)，已接受：2026-11-30） | 同網站 `window.open` 與周圍 API：同步 `CreateNewWindow`、初始 `about:blank` 與其專屬 loader、`opener`、`window.name`、具名查找（`choose a navigable`）、`noopener`/`noreferrer`、`close()`/`closed`、popup blocker 與消耗 user activation、`sessionStorage` 複製、WPT 與 WebDriver 對應測試 | **M** | R1 | `dom`、`dom_api`、`dom_js`、`renderer`、`browser`、`shell` | 原 W（第 3 段） | M3 |
 | **W2** | `Cross-Origin-Opener-Policy`（COOP）：回應 header 解析、COOP 換 `BrowsingInstance` 與斷開 `opener`、同站一般分頁與 `--single-process` 換頁策略確認 | **S–M** | W1 | `net`、`browser`、`protocol` | 原 W（第 4/5 段） | M3 |
+| **W3** | Popup blocker 提示與手動放行 UI（可獨立後置，不阻塞 M3/M4）：`WebContents` 記錄該頁被擋下的彈出視窗清單（導覽換頁清空）、Horizontal 與 Sidebar 兩套版面與明暗主題的網址列圖示按鈕、浮動清單點擊重開單一彈窗，以及評估 `Profile` 層 per-origin「一律允許彈出視窗」權限設定（Chromium `PopupBlockerTabHelper`） | **S–M** | W1（不阻塞 `W2`/`X`/M4） | `browser`、`shell`、`ui` | 新增（原列於之後的可能） | M3 打磨 |
 | **G** | `Origin-Agent-Cluster` 與 `document.domain`：預設 origin-keyed agent cluster、`?0` 退出為 site-keyed、`window.originAgentCluster`、`document.domain` getter/setter 與 same origin-domain 跨 window 檢查 | **S–M** | M2（可隨時獨立穿插） | `dom_api`、`dom_js`、`bindings`、`renderer`、`browser` | 原 G | M3 |
 | **X** | cross-origin isolated（COEP + `SharedArrayBuffer`）：`Cross-Origin-Embedder-Policy`（`require-corp`、`credentialless`）、CORP embedder policy 切換、report-only、`crossOriginIsolated`、`SharedArrayBuffer`、高精度計時器、`SiteInfo` 加入隔離維度 | **M** | W2、RFC 0128（CORP） | `browser`、`net`、`dom_api`、`bindings` | 原 X | M3 |
 
@@ -58,8 +59,8 @@
   G1 (M) ──► G2 (M–L) ──────────────────────────┐
                                                 ▼
 【軌道 B：M3 後半（可與軌道 A 雙機平行）】       │
-  R1 (M–L) ──► W1 (M) ──► W2 (S–M) ──► X (M)    │
-     │            │                             │
+  R1 (M–L) ──► W1 (M) ──┬──► W2 (S–M) ──► X (M) │
+     │            │     └──► W3 (S–M, 可後置)   │
      │  (獨立穿插) │       G (S–M)              │
      │            │                             │
      ▼            ▼                             ▼
@@ -91,6 +92,7 @@
 - **`R1`**：`FrameTreeNodeId` vs `LocalFrameToken` 在 `protocol`、`browser::frame_tree`、`dom_api` 的確切型別名稱與邊界；`Page` vs `LocalRootWidget` 拆分後的 `ScriptEngine` trait 介面；`RenderProcessHosts` 支援 1 host 多 `SiteInstance` 時的回收條件；`RendererMsg::CreateView` 改為 `CreateLocalRoot`（或同等命名）以同時相容頂層分頁與未來 OOPIF；wasm `ScriptEngineKind` prescan 是否照舊 `0131` 設計直接納入。
 - **`W1`**：直接檢視舊 `0131` 第 3 段已踩過的細節（同步 `CreateNewWindow`、初始 `about:blank` loader、跨網站 iframe 開同網站視窗的臨時處理、popup blocker 自動化開關），確認是否全數沿用。
 - **`W2`**：COOP 涵蓋的值（`same-origin`、`same-origin-allow-popups`、`unsafe-none`、`noopener-allow-popups`）；是否在此份一併重估 RFC 0124 留下的 `--single-process` 換頁策略。
+- **`W3`**：採極簡版（僅當頁被擋清單＋單次點擊重開）或完整版（一併在 `Profile` 引入 per-origin content settings「一律允許此網站彈出視窗」）；`shell` 通用 chrome 浮動泡泡的元件歸屬與 Horizontal／Sidebar 兩套版面定位方式；每頁保留被擋彈窗的上限。
 - **`G`**：設過 `document.domain` 後的 V8 security token 更新方式（對照 Blink 原始碼）；與 site-keyed process lock 的並存檢查。
 - **`X`**：`SharedArrayBuffer` 只對 `crossOriginIsolated` 開放的 V8 接法；高精度計時器精度調整；`SiteInfo` 加入隔離維度後對 `admits`/`allows` 的影響。
 - **`F1`**：`FrameTree` 的 `RenderFrameHost`／`RenderFrameProxyHost` 資料結構；`about:blank`、`srcdoc`、`data:`、`blob:` 子 frame 的歸屬規則；跨站子 frame 導覽取消與父 `begin_id` 釋放；子行程 crash 後重整／重新導覽的恢復流程。

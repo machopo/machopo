@@ -12,7 +12,7 @@
 RFC 0122 規劃的 M1、M2、Fetch Metadata（RFC 0132）、iframe `sandbox`（RFC 0130）與 OOPIF 畫面原型 P（RFC 0134）皆已完成。透過 RFC 0134 的真實雙行程實測，以及在 `0131` 分支實作 `window.open` 過程暴露出的結構問題，原本 RFC 0122 把剩餘工作切為 `W`（L）與 `O1–O5`（含兩個 XL 巨石）的方式已不合適：一方面 `O2` 把底層圖形升級跟 OOPIF 業務混成 XL、卡住平行進度；另一方面 `0131` 膨脹成跨越兩萬行的單一分支，且為遷就「沒有 OOPIF」而引入多處會讓 M4 二次重構的捷徑。
 
 這份路線圖不直接寫實作，而是重新規劃 **M3 後半與整個 M4（OOPIF）**：
-- 把原本的 `W` 與 `O1–O5` 重切為 **12 張控制在小到中大（S–M 至 L、不再出現 XL 巨石）的獨立 RFC**（詳見 `roadmap.md`）；
+- 把原本的 `W` 與 `O1–O5` 重切為 **12 張核心 RFC**（另加可獨立後置的 UI 打磨項 **`W3`**，皆控制在 S–M 至 L、不再出現 XL 巨石，詳見 `roadmap.md`）；
 - 從第一張底座 RFC（`R1`）就統一對齊 Chromium／Blink 的分層（`FrameTreeNodeId` ≠ 實例 token、`Page` ≠ `LocalRootWidget`、`RenderProcessHost` 不綁死單一 `SiteInstance`），讓 `window.open` 與 OOPIF 共用同一套地基、零返工；
 - 把與 process 模型無關的圖形能力（`G1` 任意矩陣、`G2` 多 `CompositorRenderPass`）獨立出來，與 `R1`/`W1` 雙軌平行推進；
 - 跨網站 `window.open` 與跨網站 `<iframe>` 統一在 `S1` 共用 `RemoteFrame` / `RemoteDOMWindow`，不再先刻 top-level 特化版。
@@ -45,7 +45,7 @@ RFC 0122 規劃的 M1、M2、Fetch Metadata（RFC 0132）、iframe `sandbox`（R
 - GPU process、network service 拆成獨立 process（另外的路線）。
 - V8 sandbox。
 - Android 式部分隔離、全域 process 數軟上限與跨 `BrowsingInstance` 重用調校（列於「之後的可能」）。
-- 彈出視窗開成新的作業系統視窗、popup blocker 工具列圖示 UI。
+- 彈出視窗開成新的作業系統視窗（popup blocker 工具列提示與手動放行 UI 另於 2026-11-30 納入 `roadmap.md` 的可選後置項 **`W3`**）。
 - extension、WebUI 的隔離。
 
 要解決的 `docs/limitations.md` 項目（由各子 RFC 完成時逐條更新或移除）：
@@ -172,4 +172,4 @@ RFC 0122 規劃的 M1、M2、Fetch Metadata（RFC 0132）、iframe `sandbox`（R
 - **全域 process 數軟上限與跨 `BrowsingInstance` 同站 process 重用**（對照 Chromium 的 `kMaxRendererProcessCount` 與 OOPIF process reuse 策略）：等 M4 上線並在真實多 iframe 網站量測總記憶體後再定。
 - **獨立隔離 sandboxed opaque iframe**：對照 Chromium 127+ 將無 `allow-same-origin` 的 sandbox iframe 放進專屬 opaque process，與其 precursor origin 隔離。
 - **GPU process 與 Network service 獨立 process**：徹底移除 `docs/limitations.md` 中「Viz／GPU 仍在 Browser process」的剩餘攻擊面。
-- **popup blocker 工具列圖示 UI**（Chrome 的 `PopupBlockerTabHelper`）與 **彈出視窗獨立 OS 視窗**。
+- **彈出視窗獨立 OS 視窗**與 `features` 視窗幾何尺寸支援（popup blocker 工具列提示 UI 已於 2026-11-30 升格納入 `roadmap.md` 的 **`W3`**）。
