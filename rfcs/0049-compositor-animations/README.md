@@ -6,7 +6,7 @@
 
 ## 摘要
 
-照 Chromium，把 `transform` 和 `opacity` 的動畫交給 compositor thread 跑：Blink 判斷能不能交（`CompositorAnimations::CheckCanStartAnimationOnCompositor`），cc 的 `AnimationHost`、`KeyframeModel` 在 impl thread 上用 frame 的時間算值、改 property tree，main thread 只在開始時同步，照樣自己 tick、發事件。範圍（要不要做 render surface，`will-change` 要不要一起做）還沒決定，見「待決定」。
+照 Chromium，把 `transform` 和 `opacity` 的動畫交給 compositor thread 跑：Blink 判斷能不能交（`CompositorAnimations::CheckCanStartAnimationOnCompositor`），cc 的 `AnimationHost`、`KeyframeModel` 在 impl thread 上用 frame 的時間算值、改 property tree，main thread 只在開始時同步，照樣自己 tick、發事件。範圍（要不要做 render surface，`will-change` 要不要一起做）還沒決定，見「待決定」。compositor 的 property tree 的矩陣和 Viz 的 affine quad 由 [RFC 0137](../0137-layer-transforms/README.md) 做（2026-11-29），這份之後只剩動畫本身；render surface 和 effect tree 是 RFC 0135 路線圖的 `G2`。
 
 ## 動機
 
