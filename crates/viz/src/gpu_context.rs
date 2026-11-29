@@ -135,6 +135,10 @@ pub(crate) struct GpuContext {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) bind_group_layout: wgpu::BindGroupLayout,
+    /// The color matrices of the quads that draw passes (group 1 of the
+    /// quads' shader), and how far apart each quad's are in their buffer.
+    pub(crate) matrices_layout: wgpu::BindGroupLayout,
+    pub(crate) matrices_stride: u64,
     pub(crate) sampler: wgpu::Sampler,
     pub(crate) linear_sampler: wgpu::Sampler,
     shader: wgpu::ShaderModule,
@@ -156,6 +160,9 @@ pub(crate) struct GpuContext {
     /// The textures of shared images let go, for the next ones.
     pub(crate) pool: Arc<TexturePool>,
 }
+
+/// The bytes of a quad's color matrices in the quads' shader.
+const QUAD_MATRICES_SIZE: u64 = std::mem::size_of::<crate::filters::QuadMatrices>() as u64;
 
 /// The kinds of wgpu's errors, as Viz handles them (Chromium's GPU process
 /// loses the context on a client's error); the worst last.
@@ -425,7 +432,12 @@ impl GpuContext {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viz quad shader"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{SHADER}{}", crate::rounded_corner::ROUNDED_CLIP_WGSL).into(),
+                format!(
+                    "{SHADER}{}{}",
+                    crate::rounded_corner::ROUNDED_CLIP_WGSL,
+                    crate::filters::COLOR_MATRIX_WGSL
+                )
+                .into(),
             ),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -449,11 +461,31 @@ impl GpuContext {
                 },
             ],
         });
+        // The color matrices a quad drawing a pass multiplies in: each
+        // quad's at its offset into one buffer of the frame's.
+        let matrices_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viz quad matrices bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(QUAD_MATRICES_SIZE),
+                },
+                count: None,
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viz quad layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&matrices_layout)],
             immediate_size: 0,
         });
+        // Each quad's matrices start at a multiple of the device's
+        // alignment for a uniform's offset (256 at most, by WebGPU).
+        let matrices_stride = QUAD_MATRICES_SIZE.next_multiple_of(
+            u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1),
+        );
         // A quad drawn 1:1 is sampled at the nearest texel, which keeps
         // it pixel exact; one scaled or turned (a canvas's layer, a
         // turned layer's tiles) bilinearly.
@@ -497,6 +529,8 @@ impl GpuContext {
             device,
             queue,
             bind_group_layout,
+            matrices_layout,
+            matrices_stride,
             sampler,
             linear_sampler,
             shader,

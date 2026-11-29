@@ -544,6 +544,7 @@ mod tests {
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
+                filters: Vec::new(),
                 id: RenderPassId(1),
                 output_rect: rect,
                 damage_rect: rect,

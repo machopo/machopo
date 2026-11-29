@@ -120,6 +120,8 @@ jpeg-encoder = "0.7.1"
 # patch in `patches/vello/`), next to the repo; see
 # ../third_party/vello/README.machopo.md.
 vello_cpu = { path = "../third_party/vello/vello_cpu", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
+# vello_cpu's own, for Viz to plan its blur as raster's is planned.
+vello_common = { path = "../third_party/vello/vello_common", default-features = false, features = ["std"] }
 glifo = { path = "../third_party/vello/glifo", default-features = false, features = ["std"] }
 # A variable font's axis values as the coordinates Vello draws with: the
 # version parley already pulls in.

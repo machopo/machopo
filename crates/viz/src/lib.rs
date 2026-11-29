@@ -41,6 +41,7 @@
 
 mod begin_frame_source;
 mod display;
+mod filters;
 pub mod gpu_context;
 mod rounded_corner;
 pub mod surface_aggregator;

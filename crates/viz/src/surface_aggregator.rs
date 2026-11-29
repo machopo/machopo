@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
-    CompositorFrame, CompositorRenderPass, DrawQuad, FrameSinkId, LocalSurfaceId, Material,
-    RenderPassId, ResourceId, SharedQuadState, TransferableResource,
+    CompositorFrame, CompositorRenderPass, DrawQuad, FilterOperation, FrameSinkId, LocalSurfaceId,
+    Material, RenderPassId, ResourceId, SharedQuadState, TransferableResource,
 };
 
 use crate::display::SharedImageHandle;
@@ -173,8 +173,16 @@ struct PassOut {
 }
 
 impl PassOut {
-    fn finish(self, id: RenderPassId, output_rect: RectF) -> CompositorRenderPass {
+    /// The pass of `id`, drawing `output_rect`, its texture through
+    /// `filters` before a quad draws it.
+    fn finish(
+        self,
+        id: RenderPassId,
+        output_rect: RectF,
+        filters: Vec<FilterOperation>,
+    ) -> CompositorRenderPass {
         CompositorRenderPass {
+            filters,
             id,
             output_rect,
             damage_rect: output_rect,
@@ -270,7 +278,8 @@ impl SurfaceAggregator {
             &mut out,
         );
         let id = self.pass_id(root, root_pass.id, &mut out);
-        out.passes.push(into.finish(id, root_pass.output_rect));
+        out.passes
+            .push(into.finish(id, root_pass.output_rect, Vec::new()));
         // Ids nothing uses any more are forgotten, as a renderer drops
         // their uploads and their textures.
         self.resource_ids = out.used_ids;
@@ -333,7 +342,8 @@ impl SurfaceAggregator {
                 out,
             );
             let id = self.pass_id(sink, pass.id, out);
-            out.passes.push(pass_out.finish(id, pass.output_rect));
+            out.passes
+                .push(pass_out.finish(id, pass.output_rect, pass.filters.clone()));
             passes.insert(pass.id, id);
         }
         self.copy_pass(
@@ -599,7 +609,8 @@ impl SurfaceAggregator {
             material: Material::SolidColor { color: background },
         });
         let id = self.pass_id(child_sink, child_root.id, out);
-        out.passes.push(pass_out.finish(id, output_rect));
+        out.passes
+            .push(pass_out.finish(id, output_rect, Vec::new()));
         Some((id, output_rect))
     }
 
@@ -737,6 +748,7 @@ mod tests {
             },
             resource_list: resources,
             render_pass_list: vec![CompositorRenderPass {
+                filters: Vec::new(),
                 id: RenderPassId(1),
                 output_rect: RectF::new(0.0, 0.0, 8.0, 8.0),
                 damage_rect: RectF::new(0.0, 0.0, 8.0, 8.0),
@@ -1111,6 +1123,7 @@ mod tests {
     /// (and any more in `states`).
     fn render_pass(id: u64, output_rect: RectF, quads: Vec<DrawQuad>) -> CompositorRenderPass {
         CompositorRenderPass {
+            filters: Vec::new(),
             id: RenderPassId(id),
             output_rect,
             damage_rect: output_rect,
@@ -1211,6 +1224,39 @@ mod tests {
         let (again, _) = ids(&mut aggregator, &manager);
         assert_eq!(again[0], browsers);
         assert_ne!(again[1], tabs);
+    }
+
+    /// A client's pass keeps its filters; a surface's pass of its own, and
+    /// the frame's root, have none.
+    #[test]
+    fn a_clients_pass_keeps_its_filters() {
+        let mut manager = SurfaceManager::default();
+        let mut browser = frame(
+            vec![surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0))],
+            vec![],
+            Color::WHITE,
+        );
+        browser.render_pass_list[0].shared_quad_state_list[0].opacity = 0.5;
+        submit(&mut manager, BROWSER, browser);
+        let small = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let blur = FilterOperation::Blur {
+            sigma: gfx::Vector2dF::new(1.0, 1.0),
+        };
+        let mut tab = frame(vec![draws(5, small)], vec![], GREEN);
+        let mut filtered = render_pass(5, small, vec![solid(RED, small)]);
+        filtered.filters = vec![blur];
+        tab.render_pass_list.insert(0, filtered);
+        tab.render_pass_list[1].filters = vec![blur];
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let filters: Vec<usize> = frame
+            .render_pass_list
+            .iter()
+            .map(|p| p.filters.len())
+            .collect();
+        // The tab's pass, the tab's (faded) as a pass of its own, the root.
+        assert_eq!(filters, [1, 0, 0]);
     }
 
     /// A surface embedded faded is a pass of its own (Chromium merges only

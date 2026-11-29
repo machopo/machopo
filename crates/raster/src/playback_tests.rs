@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use compositor_paint::{
     BlendMode, ColorInterpolation, DisplayItemList, FilterQuality, GradientShader,
-    GradientShaderKind, ImageFilter, LayerFlags, LineCap, LineJoin, PaintFlags, PaintOp,
-    PaintShader, ShaderImage, TileMode, TiledShader,
+    GradientShaderKind, ImageFilter, LayerFlags, LineCap, LineJoin, MAX_BLUR_SIGMA, PaintFlags,
+    PaintOp, PaintShader, ShaderImage, TileMode, TiledShader,
 };
 use gfx::{Color, FillRule, FontData, ImageData, PointF, RectF, Size, Transform, Vector2dF};
 
@@ -793,6 +793,68 @@ fn layer_filters_invert_blur_and_chain() {
         .into(),
     ));
     assert_eq!(bmp.pixel(15, 5), [0, 0, 0, 255]);
+}
+
+/// A blur larger than the largest is drawn as the largest: a filter's,
+/// a shadow's and a paint's, of a red that spreads far past what is drawn
+/// (which stays red: one that vello leaves out, or blurs to nothing, is
+/// the page; and its plan, of an infinite variance, would halve forever).
+#[test]
+fn a_blur_past_the_largest_is_the_largest() {
+    let draw = |sigma: f32, rect: RectF| {
+        let filtered = |filter: ImageFilter| {
+            play(
+                vec![
+                    PaintOp::SaveLayer {
+                        bounds: None,
+                        flags: LayerFlags {
+                            image_filter: Some(filter),
+                            ..LayerFlags::default()
+                        },
+                    },
+                    PaintOp::DrawRect {
+                        rect,
+                        flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
+                    },
+                    PaintOp::Restore,
+                ],
+                30.0,
+                10.0,
+            )
+        };
+        let mut blurred = PaintFlags::fill(Color::rgb(255, 0, 0));
+        blurred.blur = sigma;
+        [
+            filtered(ImageFilter::Blur { sigma }),
+            filtered(ImageFilter::DropShadow {
+                offset: (0.0, 0.0),
+                sigma,
+                color: Color::rgb(255, 0, 0),
+                shadow_only: true,
+            }),
+            play(
+                vec![PaintOp::DrawRect {
+                    rect,
+                    flags: blurred,
+                }],
+                30.0,
+                10.0,
+            ),
+        ]
+    };
+    let far = RectF::new(-4000.0, -4000.0, 8000.0, 8000.0);
+    let largest = draw(MAX_BLUR_SIGMA, far);
+    for (largest, past) in largest.iter().zip(draw(1e30, far)) {
+        assert!(largest.pixels == past.pixels);
+        let [r, g, _, _] = largest.pixel(15, 5);
+        assert!(r == 255 && g < 64, "{:?}", largest.pixel(15, 5));
+    }
+    // Blurred: a small rect spread so thin that the page is all there is.
+    let small = RectF::new(10.0, 0.0, 10.0, 10.0);
+    for (largest, sharp) in draw(MAX_BLUR_SIGMA, small).iter().zip(draw(0.0, small)) {
+        assert!(largest.pixels != sharp.pixels);
+        assert_eq!(largest.pixel(15, 5), WHITE);
+    }
 }
 
 #[test]

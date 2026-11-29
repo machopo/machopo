@@ -32,7 +32,7 @@ use std::sync::{Arc, Weak};
 use crate::BigBuffer;
 use crate::control_channel::{ChannelLink, send_over, to_browser};
 use base::numerics::saturated_cast;
-use gfx::{Color, RRectF, RectF, Size, Transform};
+use gfx::{Color, RRectF, RectF, Size, Transform, Vector2dF};
 use serde::{Deserialize, Serialize};
 
 /// The widest and tallest texture a client may hand Viz (a canvas's
@@ -249,7 +249,55 @@ pub struct CompositorRenderPass {
     pub damage_rect: RectF,
     pub shared_quad_state_list: Vec<SharedQuadState>,
     pub quad_list: Vec<DrawQuad>,
+    /// What the pass drew goes through these, one after the other, before
+    /// a quad draws it (`CompositorRenderPass::filters`, cc's
+    /// `FilterOperations`), in the pass's pixels: the compositor scales
+    /// them into its space (Chromium's `filters_scale`). The root's are
+    /// ignored.
+    pub filters: Vec<FilterOperation>,
 }
+
+/// `cc::FilterOperation`, those CSS `filter` makes: what a render pass drew
+/// (premultiplied) made into another image, the size of its texture.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum FilterOperation {
+    /// Each color (not premultiplied, 0 to 1) through a 4×5 matrix, row by
+    /// row, the last column added (`COLOR_MATRIX`: CSS's `brightness()`,
+    /// `grayscale()`, `opacity()`... are such).
+    ColorMatrix([f32; 20]),
+    /// What was drawn blurred with a Gaussian of `sigma` pixels along each
+    /// axis (`BLUR`).
+    Blur { sigma: Vector2dF },
+    /// A shadow of what was drawn: its alpha blurred by `sigma`, moved by
+    /// `offset` and filled with `color`, under what was drawn, or alone if
+    /// `shadow_only` (`DROP_SHADOW`).
+    DropShadow {
+        offset: Vector2dF,
+        sigma: Vector2dF,
+        color: Color,
+        shadow_only: bool,
+    },
+}
+
+impl FilterOperation {
+    /// Whether its numbers are ones Viz can draw with: finite, a blur of
+    /// no negative sigma.
+    fn can_be_right(&self) -> bool {
+        let finite = |v: &[f32]| v.iter().all(|v| v.is_finite());
+        match self {
+            Self::ColorMatrix(matrix) => finite(matrix),
+            Self::Blur { sigma } => finite(&[sigma.x, sigma.y]) && sigma.x >= 0.0 && sigma.y >= 0.0,
+            Self::DropShadow { offset, sigma, .. } => {
+                finite(&[offset.x, offset.y, sigma.x, sigma.y]) && sigma.x >= 0.0 && sigma.y >= 0.0
+            }
+        }
+    }
+}
+
+/// The most filters a render pass has: each is a few passes over its
+/// texture on the one thread that draws every client's frames. CSS lists
+/// rarely have more than a few; a compositor leaves the rest out.
+pub const MAX_FILTERS: usize = 32;
 
 /// `viz::CompositorFrameMetadata`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +416,9 @@ pub enum InvalidFrameSinkMsg {
     EmbedsSurface,
     /// Two render passes of one id.
     DuplicateRenderPass,
+    /// A render pass with more than [`MAX_FILTERS`], or one of numbers Viz
+    /// can't draw with (not finite, a negative blur).
+    Filters,
     /// A quad drawing a render pass that isn't before its own in the list
     /// (none of that id, itself, or one after it: Chromium's
     /// `ResolvedFrameData` refuses a frame so, which also keeps a pass from
@@ -407,6 +458,11 @@ impl CompositorFrame {
         for pass in &self.render_pass_list {
             quads = quads.saturating_add(pass.quad_list.len());
             states = states.saturating_add(pass.shared_quad_state_list.len());
+            if pass.filters.len() > MAX_FILTERS
+                || !pass.filters.iter().all(FilterOperation::can_be_right)
+            {
+                return Err(InvalidFrameSinkMsg::Filters);
+            }
         }
         if quads > MAX_QUADS {
             return Err(InvalidFrameSinkMsg::TooManyQuads);
@@ -864,6 +920,7 @@ mod tests {
     fn pass_of(id: u64, states: usize, quads: Vec<DrawQuad>) -> CompositorRenderPass {
         let area = RectF::new(0.0, 0.0, 8.0, 8.0);
         CompositorRenderPass {
+            filters: Vec::new(),
             id: RenderPassId(id),
             output_rect: area,
             damage_rect: area,
@@ -969,6 +1026,48 @@ mod tests {
             .shared_quad_state_list
             .push(SharedQuadState::default());
         refused(&frame, InvalidFrameSinkMsg::TooManySharedQuadStates);
+    }
+
+    /// A pass's filters are so many at most, of numbers Viz can draw with:
+    /// finite, a blur's sigma not negative.
+    #[test]
+    fn a_passs_filters_are_so_many_at_most_of_numbers_that_draw() {
+        let blur = |x: f32, y: f32| FilterOperation::Blur {
+            sigma: Vector2dF::new(x, y),
+        };
+        let with = |filters: Vec<FilterOperation>| {
+            let mut frame = page();
+            let mut pass = pass_of(2, 1, Vec::new());
+            pass.filters = filters;
+            frame.render_pass_list.insert(0, pass);
+            frame
+        };
+        assert_eq!(with(vec![blur(2.0, 0.0); MAX_FILTERS]).check(false), Ok(()));
+        refused(
+            &with(vec![blur(2.0, 0.0); MAX_FILTERS + 1]),
+            InvalidFrameSinkMsg::Filters,
+        );
+        let mut matrix = [0.0; 20];
+        matrix[7] = f32::NAN;
+        for filter in [
+            blur(-1.0, 0.0),
+            blur(f32::INFINITY, 1.0),
+            FilterOperation::ColorMatrix(matrix),
+            FilterOperation::DropShadow {
+                offset: Vector2dF::new(f32::NAN, 0.0),
+                sigma: Vector2dF::new(1.0, 1.0),
+                color: Color::BLACK,
+                shadow_only: false,
+            },
+            FilterOperation::DropShadow {
+                offset: Vector2dF::new(0.0, 0.0),
+                sigma: Vector2dF::new(1.0, -1.0),
+                color: Color::BLACK,
+                shadow_only: false,
+            },
+        ] {
+            refused(&with(vec![filter]), InvalidFrameSinkMsg::Filters);
+        }
     }
 
     /// A quad draws a pass drawn before its own (Chromium's

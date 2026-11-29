@@ -5664,13 +5664,16 @@ dependencies = [
  "base",
  "bytemuck",
  "bytes",
+ "compositor_paint",
  "crossbeam-channel",
  "gfx",
  "ipc",
  "pollster",
  "protocol",
+ "raster",
  "trace_event",
  "tracing",
+ "vello_common",
  "wgpu",
 ]
 

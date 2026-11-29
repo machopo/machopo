@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use base::numerics::{clamp_ceil, clamp_floor, clamp_round, f32_from_f64, saturated_cast};
 use compositor_paint::{
     BlendMode, ColorInterpolation, DisplayItemList, FilterQuality, GradientShader,
-    GradientShaderKind, ImageFilter, LineCap, LineJoin, PaintFlags, PaintOp, PaintShader,
-    PaintStyle, ShaderImage, TileMode, TiledShader,
+    GradientShaderKind, ImageFilter, LineCap, LineJoin, MAX_BLUR_SIGMA, PaintFlags, PaintOp,
+    PaintShader, PaintStyle, ShaderImage, TileMode, TiledShader,
 };
 use gfx::{Color, FillRule, FontData, ImageData, PathElement, PointF, RRectF, RectF, Size};
 use vello_cpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
@@ -831,10 +831,11 @@ fn pad_for(reach: f64) -> u16 {
 /// here, a chain one after the other.
 fn filtered(cache: &VelloCache, pixmap: Pixmap, filter: &ImageFilter, to_device: Affine) -> Pixmap {
     let scale = scale_of(to_device);
-    let sigma = |sigma: f32| f64::from(sigma) * scale;
+    let sigma = |sigma: f32| (f64::from(sigma) * scale).min(f64::from(MAX_BLUR_SIGMA));
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "a sigma or an offset in device pixels, far inside an f32's range"
+        reason = "a sigma at most MAX_BLUR_SIGMA; an offset in device pixels, which `as` \
+                  saturates if an f32 can't hold it"
     )]
     let primitive = match filter {
         // vello: no color matrix filter (linebender/vello#1296; it panics

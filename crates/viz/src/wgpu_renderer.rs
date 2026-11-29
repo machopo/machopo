@@ -23,11 +23,12 @@ use std::time::{Duration, Instant};
 use base::numerics::saturated_cast;
 use gfx::{PointF, RectF, Size, Transform, Vector2dF};
 use protocol::viz::{
-    CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult, MAX_TEXTURE_SIZE,
-    Material, RenderPassId, ResourceId, TransferableResource,
+    CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult, FilterOperation,
+    MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, TransferableResource,
 };
 
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageHandle};
+use crate::filters::{FilterPipelines, FilterTextures, QuadMatrices, quad_matrices_at};
 use crate::gpu_context::{GpuContext, RENDER_PASS_FORMAT};
 use crate::surface_aggregator::AggregatedFrame;
 
@@ -69,6 +70,14 @@ fn vs_main(
 @group(0) @binding(0) var quad_texture: texture_2d<f32>;
 @group(0) @binding(1) var quad_sampler: sampler;
 
+// The color matrices a quad drawing a pass multiplies in (`QuadMatrices`):
+// the first `count.x` of `m`, in order; none for other quads.
+struct QuadMatrices {
+    count: vec4<u32>,
+    m: array<array<vec4<f32>, 5>, 8>,
+}
+@group(1) @binding(0) var<uniform> quad_matrices: QuadMatrices;
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Texture and color are both premultiplied; a rounded clip takes off
@@ -78,7 +87,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let edge_coverage = clamp(nearest_edge + 0.5, 0.0, 1.0);
     let coverage =
         rounded_clip_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry) * edge_coverage;
-    return textureSample(quad_texture, quad_sampler, in.uv) * in.color * coverage;
+    // What is sampled through the matrices before the quad's opacity, as
+    // a pass's filters come before its effect's opacity.
+    var sampled = textureSample(quad_texture, quad_sampler, in.uv);
+    for (var i = 0u; i < min(quad_matrices.count.x, 8u); i++) {
+        sampled = color_matrix(sampled, quad_matrices.m[i]);
+    }
+    return sampled * in.color * coverage;
 }
 "#;
 
@@ -377,6 +392,8 @@ struct DrawCmd {
     /// Which of the frame's vertex buffers, and where in it.
     buffer: usize,
     first_vertex: u32,
+    /// Which of the frame's color matrices it multiplies in (0: none).
+    matrices: u32,
 }
 
 /// Where a pass is drawn: into a texture of `size`, whose pixel (0, 0) is
@@ -385,6 +402,15 @@ struct DrawCmd {
 struct PassTarget {
     origin: PointF,
     size: Size,
+}
+
+/// A pass to draw: its id (`None`: the root), where, its commands, and
+/// what it drew is drawn through before a quad draws it.
+struct PassDraw<'a> {
+    id: Option<RenderPassId>,
+    target: PassTarget,
+    cmds: Vec<DrawCmd>,
+    filters: &'a [FilterOperation],
 }
 
 /// Where a pass other than the root draws in its own space: the whole
@@ -547,6 +573,12 @@ pub struct WgpuRenderer {
     /// by id, kept while frames have those passes (Chromium's render pass
     /// backings).
     render_passes: HashMap<RenderPassId, UploadedResource>,
+    /// What those of them with filters drew, through them, this frame:
+    /// what the quads drawing them draw.
+    filtered: HashMap<RenderPassId, UploadedResource>,
+    /// Made the first time a pass has filters, on this device.
+    filter_pipelines: Option<FilterPipelines>,
+    filter_textures: FilterTextures,
     /// Told, once, that a lost device's next one can't draw
     /// ([`on_failure`](Self::on_failure)).
     on_failure: Option<Box<dyn FnOnce(String) + Send>>,
@@ -594,6 +626,9 @@ impl WgpuRenderer {
             context,
             resources: HashMap::new(),
             render_passes: HashMap::new(),
+            filtered: HashMap::new(),
+            filter_pipelines: None,
+            filter_textures: FilterTextures::default(),
             on_failure: None,
             failed: false,
         };
@@ -654,6 +689,9 @@ impl WgpuRenderer {
         self.shared_images.set_gpu(None);
         self.resources.clear();
         self.render_passes.clear();
+        self.filtered.clear();
+        self.filter_pipelines = None;
+        self.filter_textures = FilterTextures::default();
         let size = self.output().size();
         // A Direct3D 12 swap chain belongs to its device, and wgpu would
         // resize the old one for the new device, which fails: the old
@@ -1006,6 +1044,7 @@ impl WgpuRenderer {
         copy: bool,
     ) -> Option<Readback> {
         self.sync_resources(frame);
+        self.filtered.clear();
         let size = self.output().size();
         let texture = target.texture();
 
@@ -1014,7 +1053,11 @@ impl WgpuRenderer {
         // back-to-front (quad lists are front-to-back), in buffers of
         // VERTICES_PER_BUFFER at most.
         let mut vertices: Vec<Vec<Vertex>> = vec![Vec::new()];
-        let mut passes: Vec<(Option<RenderPassId>, PassTarget, Vec<DrawCmd>)> = Vec::new();
+        let mut passes: Vec<PassDraw<'_>> = Vec::new();
+        // The color matrices quads drawing passes multiply in, the first
+        // none (every other quad's); which of them each pass's quads do.
+        let mut matrices = vec![QuadMatrices::NONE];
+        let mut matrices_of: HashMap<RenderPassId, u32> = HashMap::new();
         // The passes drawn so far, by id: where their textures start.
         let mut drawn: HashMap<RenderPassId, PointF> = HashMap::new();
         let max = self
@@ -1053,16 +1096,42 @@ impl WgpuRenderer {
                 // cleared, and drawn by no quad of the pass.
                 (Some(pass.id), PassTarget { origin, size })
             };
-            let cmds = self.quads_of(pass, target, &drawn, &mut vertices);
-            passes.push((id, target, cmds));
+            let cmds = self.quads_of(pass, target, &drawn, &matrices_of, &mut vertices);
+            // Its filters drawn as passes, and the color matrices after
+            // them, which the quads drawing it multiply in. The root's
+            // aren't drawn: a frame's output isn't filtered (the
+            // aggregator's root has none).
+            let (filters, quad_filters) = pass
+                .filters
+                .split_at_checked(quad_matrices_at(&pass.filters))
+                .unwrap_or((&pass.filters, &[]));
+            passes.push(PassDraw {
+                id,
+                target,
+                cmds,
+                filters,
+            });
             if let Some(id) = id {
                 drawn.insert(id, target.origin);
+                if let Some(quad) = QuadMatrices::of(quad_filters) {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "one for each pass at most, MAX_RENDER_PASSES and one"
+                    )]
+                    matrices_of.insert(id, matrices.len() as u32);
+                    matrices.push(quad);
+                }
             }
         }
         // A frame without a pass still clears the output.
         if frame.render_pass_list.is_empty() {
             let origin = PointF::new(0.0, 0.0);
-            passes.push((None, PassTarget { origin, size }, Vec::new()));
+            passes.push(PassDraw {
+                id: None,
+                target: PassTarget { origin, size },
+                cmds: Vec::new(),
+                filters: &[],
+            });
         }
         // Textures of passes this frame hasn't are let go (Chromium's
         // `UpdateRenderPassTextures`).
@@ -1077,13 +1146,21 @@ impl WgpuRenderer {
             .filter(|vertices| !vertices.is_empty())
             .map(|vertices| self.vertex_buffer(vertices))
             .collect::<Option<Vec<_>>>()?;
+        let matrices = self.matrices_bind_group(&matrices)?;
+        let stride = u32::try_from(self.context.matrices_stride).ok()?;
 
         let bg = frame.background_color.premultiplied_f32();
         let mut encoder = self
             .context
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viz") });
-        for (id, target, cmds) in &passes {
+        for PassDraw {
+            id,
+            target,
+            cmds,
+            filters,
+        } in &passes
+        {
             let (view, pipeline, clear) = match id {
                 Some(id) => {
                     let Some(texture) = self.render_passes.get(id) else {
@@ -1101,70 +1178,104 @@ impl WgpuRenderer {
                     (&root_view, &root_pipeline, clear)
                 }
             };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if id.is_some() {
-                    "viz render pass"
-                } else {
-                    "viz root pass"
-                }),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if cmds.is_empty() || buffers.is_empty() {
-                continue;
-            }
-            pass.set_pipeline(pipeline);
-            let full = (0, 0, target.size.width, target.size.height);
-            let mut bound = None;
-            for cmd in cmds {
-                let (x, y, w, h) = cmd.scissor.unwrap_or(full);
-                if w == 0 || h == 0 {
-                    continue;
+            'draw: {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(if id.is_some() {
+                        "viz render pass"
+                    } else {
+                        "viz root pass"
+                    }),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if cmds.is_empty() || buffers.is_empty() {
+                    break 'draw;
                 }
-                if bound != Some(cmd.buffer) {
-                    let Some(buffer) = buffers.get(cmd.buffer) else {
+                pass.set_pipeline(pipeline);
+                let full = (0, 0, target.size.width, target.size.height);
+                let mut bound = None;
+                let mut bound_matrices = None;
+                for cmd in cmds {
+                    let (x, y, w, h) = cmd.scissor.unwrap_or(full);
+                    if w == 0 || h == 0 {
                         continue;
+                    }
+                    if bound != Some(cmd.buffer) {
+                        let Some(buffer) = buffers.get(cmd.buffer) else {
+                            continue;
+                        };
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        bound = Some(cmd.buffer);
+                    }
+                    pass.set_scissor_rect(x, y, w, h);
+                    // A command is made for a texture it has (see where).
+                    let texture = match cmd.source {
+                        Source::White => &self.context.white,
+                        Source::Resource(id) => match self.resources.get(&id) {
+                            Some(resource) => resource,
+                            None => continue,
+                        },
+                        Source::RenderPass(id) => match self
+                            .filtered
+                            .get(&id)
+                            .or_else(|| self.render_passes.get(&id))
+                        {
+                            Some(texture) => texture,
+                            None => continue,
+                        },
                     };
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    bound = Some(cmd.buffer);
-                }
-                pass.set_scissor_rect(x, y, w, h);
-                // A command is made for a texture it has (see where).
-                let texture = match cmd.source {
-                    Source::White => &self.context.white,
-                    Source::Resource(id) => match self.resources.get(&id) {
-                        Some(resource) => resource,
-                        None => continue,
-                    },
-                    Source::RenderPass(id) => match self.render_passes.get(&id) {
-                        Some(texture) => texture,
-                        None => continue,
-                    },
-                };
-                let bind_group = if cmd.linear {
-                    self.context.linear(texture)
-                } else {
-                    &texture.bind_group
-                };
-                pass.set_bind_group(0, bind_group, &[]);
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "the quad's six vertices are in the buffer, whose length \
+                    let bind_group = if cmd.linear {
+                        self.context.linear(texture)
+                    } else {
+                        &texture.bind_group
+                    };
+                    pass.set_bind_group(0, bind_group, &[]);
+                    if bound_matrices != Some(cmd.matrices) {
+                        let Some(offset) = cmd.matrices.checked_mul(stride) else {
+                            continue;
+                        };
+                        pass.set_bind_group(1, &matrices, &[offset]);
+                        bound_matrices = Some(cmd.matrices);
+                    }
+                    #[expect(
+                        clippy::arithmetic_side_effects,
+                        reason = "the quad's six vertices are in the buffer, whose length \
                               `first_vertex` fits (see where it is taken)"
-                )]
-                let vertices = cmd.first_vertex..cmd.first_vertex + 6;
-                pass.draw(vertices, 0..1);
+                    )]
+                    let vertices = cmd.first_vertex..cmd.first_vertex + 6;
+                    pass.draw(vertices, 0..1);
+                }
+            }
+            // What the pass drew through its filters, which the quads after
+            // draw instead.
+            if let Some(id) = id
+                && !filters.is_empty()
+                && let Some(source) = self.render_passes.get(id).cloned()
+            {
+                let pipelines = self
+                    .filter_pipelines
+                    .get_or_insert_with(|| FilterPipelines::new(&self.context.device));
+                let filtered = pipelines.apply(
+                    &self.context,
+                    &mut encoder,
+                    &source,
+                    filters,
+                    &mut self.filter_textures,
+                );
+                if let Some(filtered) = filtered {
+                    self.filtered.insert(*id, filtered);
+                }
             }
         }
         let readback = (copy && self.output().readback())
@@ -1182,6 +1293,7 @@ impl WgpuRenderer {
                 .queue
                 .submit(staged.into_iter().chain([encoder.finish()]));
         }
+        self.filter_textures.end_frame();
         readback
     }
 
@@ -1193,6 +1305,7 @@ impl WgpuRenderer {
         pass: &CompositorRenderPass,
         target: PassTarget,
         drawn: &HashMap<RenderPassId, PointF>,
+        matrices_of: &HashMap<RenderPassId, u32>,
         vertices: &mut Vec<Vec<Vertex>>,
     ) -> Vec<DrawCmd> {
         let mut cmds = Vec::new();
@@ -1207,6 +1320,7 @@ impl WgpuRenderer {
             let transform = sqs.quad_to_target_transform;
             // What the quad samples, over which texels, of a texture of
             // what size, and whether it asks for the nearest.
+            let mut matrices = 0;
             let (source, texels, texture_size, nearest, color) = match quad.material {
                 Material::SolidColor { color } => {
                     let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
@@ -1236,6 +1350,7 @@ impl WgpuRenderer {
                     };
                     let texels = quad.rect.offset(-origin.x, -origin.y);
                     let source = Source::RenderPass(render_pass_id);
+                    matrices = matrices_of.get(&render_pass_id).copied().unwrap_or(0);
                     (source, texels, texture.size, false, [sqs.opacity; 4])
                 }
                 // The aggregator has replaced it with the surface's quads.
@@ -1306,9 +1421,54 @@ impl WgpuRenderer {
                 scissor: Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy))),
                 buffer,
                 first_vertex,
+                matrices,
             });
         }
         cmds
+    }
+
+    /// The frame's color matrices, each at its multiple of the stride the
+    /// device aligns a uniform's offset to, bound a quad's at a time; made
+    /// as [`Self::vertex_buffer`] is.
+    fn matrices_bind_group(&self, matrices: &[QuadMatrices]) -> Option<wgpu::BindGroup> {
+        let stride = usize::try_from(self.context.matrices_stride).ok()?;
+        let size = stride.checked_mul(matrices.len())?;
+        let buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viz quad matrices"),
+            size: size as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
+            tracing::debug!(bytes = size, "viz: no buffer for a frame's color matrices");
+            return None;
+        };
+        let mut bytes = vec![0; size];
+        for (into, matrices) in bytes.chunks_mut(stride).zip(matrices) {
+            let matrices = bytemuck::bytes_of(matrices);
+            if let Some(into) = into.get_mut(..matrices.len()) {
+                into.copy_from_slice(matrices);
+            }
+        }
+        mapped.slice(..).copy_from_slice(&bytes);
+        drop(mapped);
+        buffer.unmap();
+        Some(
+            self.context
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("viz quad matrices"),
+                    layout: &self.context.matrices_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(std::mem::size_of::<QuadMatrices>() as u64),
+                        }),
+                    }],
+                }),
+        )
     }
 
     /// A buffer of `vertices` to draw from, made mapped and written into
@@ -1796,7 +1956,29 @@ mod shader_tests {
     #[test]
     fn the_shader_is_valid_wgsl() {
         use wgpu::naga;
-        let source = format!("{SHADER}{}", crate::rounded_corner::ROUNDED_CLIP_WGSL);
+        let source = format!(
+            "{SHADER}{}{}",
+            crate::rounded_corner::ROUNDED_CLIP_WGSL,
+            crate::filters::COLOR_MATRIX_WGSL
+        );
+        let module = naga::front::wgsl::parse_str(&source).expect("parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("validates");
+    }
+
+    /// The filters' shaders too.
+    #[test]
+    fn the_filters_shaders_are_valid_wgsl() {
+        use wgpu::naga;
+        let source = format!(
+            "{}{}",
+            crate::filters::FILTERS_WGSL,
+            crate::filters::COLOR_MATRIX_WGSL
+        );
         let module = naga::front::wgsl::parse_str(&source).expect("parses");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -1847,6 +2029,7 @@ mod drawing_tests {
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
+                filters: Vec::new(),
                 id: RenderPassId(1),
                 output_rect: area,
                 damage_rect: area,
@@ -3289,6 +3472,7 @@ mod drawing_tests {
         quads: Vec<DrawQuad>,
     ) -> CompositorRenderPass {
         CompositorRenderPass {
+            filters: Vec::new(),
             id: RenderPassId(id),
             output_rect,
             damage_rect: output_rect,
@@ -3729,5 +3913,492 @@ mod drawing_tests {
         draw_passes(&mut renderer, size, vec![root()]);
         assert_eq!(texture(&renderer), None);
         renderer.shutdown();
+    }
+
+    /// `filter` over `rect` of `color` in a texture of `size`, as raster
+    /// draws it (vello_cpu, a filter layer), and as Viz draws a pass with
+    /// `filters` that draws it, over nothing: their pixels, premultiplied.
+    fn filtered_both_ways(
+        size: Size,
+        rect: RectF,
+        color: Color,
+        filter: compositor_paint::ImageFilter,
+        filters: Vec<FilterOperation>,
+    ) -> (raster::Bitmap, CopyOutputResult) {
+        use compositor_paint::{DisplayItemList, LayerFlags, PaintFlags, PaintOp};
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::SaveLayer {
+            bounds: None,
+            flags: LayerFlags {
+                image_filter: Some(filter),
+                ..LayerFlags::default()
+            },
+        });
+        list.push_op(PaintOp::DrawRect {
+            rect,
+            flags: PaintFlags::fill(color),
+        });
+        list.push_op(PaintOp::Restore);
+        list.finalize();
+        let area = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
+        let rastered = raster::playback(
+            &list,
+            &raster::PlaybackParams {
+                content_rect: area,
+                contents_scale: Vector2dF::new(1.0, 1.0),
+                clear_color: Color::TRANSPARENT,
+            },
+            &raster::RasterCache::default(),
+        );
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let mut pass = render_pass(
+            2,
+            area,
+            vec![SharedQuadState::default()],
+            vec![solid(color, rect)],
+        );
+        pass.filters = filters;
+        let mut frame = of_passes(
+            size,
+            vec![
+                pass,
+                render_pass(
+                    1,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![draws(2, area, 0)],
+                ),
+            ],
+        );
+        frame.background_color = Color::TRANSPARENT;
+        let drawn = renderer.draw_frame_and_copy(&frame).expect("drawn");
+        renderer.shutdown();
+        (rastered, drawn)
+    }
+
+    /// The largest difference of a channel between the two, and where.
+    fn largest_difference(rastered: &raster::Bitmap, drawn: &CopyOutputResult) -> (u8, u32, u32) {
+        let mut largest = (0, 0, 0);
+        for y in 0..drawn.size.height {
+            for x in 0..drawn.size.width {
+                let (a, b) = (rastered.pixel(x, y), px(drawn, x, y));
+                let d = a
+                    .iter()
+                    .zip(b)
+                    .map(|(a, b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                if d > largest.0 {
+                    largest = (d, x, y);
+                }
+            }
+        }
+        largest
+    }
+
+    /// A blur is drawn as raster draws it (the same plan, halved and doubled
+    /// back as vello does): within a few of each channel, at every size of
+    /// blur (one with no halving, one halved twice). A GPU's comes within
+    /// 1; the CPU adapter rounds its bilinear weights coarser, 3 off where
+    /// a blur is halved twice.
+    #[test]
+    fn a_blur_is_drawn_as_raster_draws_it() {
+        let _gpu = gpu();
+        let size = Size::new(64, 64);
+        for sigma in [1.0, 3.0, 8.0] {
+            let (rastered, drawn) = filtered_both_ways(
+                size,
+                RectF::new(20.0, 20.0, 24.0, 24.0),
+                RED,
+                compositor_paint::ImageFilter::Blur { sigma },
+                vec![FilterOperation::Blur {
+                    sigma: Vector2dF::new(sigma, sigma),
+                }],
+            );
+            let (largest, x, y) = largest_difference(&rastered, &drawn);
+            assert!(
+                largest <= 3,
+                "sigma {sigma}: {largest} at ({x}, {y}): {:?} and {:?}",
+                rastered.pixel(x, y),
+                px(&drawn, x, y)
+            );
+            // Blurred: the edge is in between.
+            let [r, _, _, a] = px(&drawn, 20, 32);
+            assert!(a > 20 && a < 235, "sigma {sigma}: {:?}", px(&drawn, 20, 32));
+            assert_eq!(r, a);
+        }
+    }
+
+    /// What is past a texture's edges is clear to a shadow and a blur, as
+    /// raster and Skia's decal have it: what is drawn at the edge isn't
+    /// spread from beyond it. A shadow comes from past it as raster draws
+    /// it. A blur at the edge is a little fainter than raster's, whose
+    /// layer has room around what it blurs: halved, what spreads past the
+    /// edge has no texel to go to (the compositor leaves room around a
+    /// blurred pass, three sigmas, which only a clip takes away, that far
+    /// from what it shows).
+    #[test]
+    fn what_is_past_a_textures_edges_is_clear() {
+        let _gpu = gpu();
+        let rect = RectF::new(0.0, 0.0, 24.0, 64.0);
+        let (rastered, drawn) = filtered_both_ways(
+            Size::new(64, 64),
+            rect,
+            RED,
+            compositor_paint::ImageFilter::DropShadow {
+                offset: (8.0, 0.0),
+                sigma: 0.0,
+                color: Color::rgb(0, 0, 255),
+                shadow_only: true,
+            },
+            vec![FilterOperation::DropShadow {
+                offset: Vector2dF::new(8.0, 0.0),
+                sigma: Vector2dF::new(0.0, 0.0),
+                color: Color::rgb(0, 0, 255),
+                shadow_only: true,
+            }],
+        );
+        let (largest, x, y) = largest_difference(&rastered, &drawn);
+        assert!(largest <= 1, "{largest} at ({x}, {y})");
+        assert_eq!(px(&drawn, 4, 32), [0, 0, 0, 0]);
+        // Blurred out of the edge as out of the rect's other edge, or a
+        // little fainter (a sampler would have repeated the edge: all of it
+        // there).
+        for sigma in [1.0, 3.0] {
+            let (_, drawn) = filtered_both_ways(
+                Size::new(64, 64),
+                rect,
+                RED,
+                compositor_paint::ImageFilter::Blur { sigma },
+                vec![FilterOperation::Blur {
+                    sigma: Vector2dF::new(sigma, sigma),
+                }],
+            );
+            let edge = px(&drawn, 0, 32)[3];
+            let other = px(&drawn, 23, 32)[3];
+            assert!(
+                edge <= other.saturating_add(3) && edge >= other / 4 * 3 && other < 200,
+                "sigma {sigma}: {edge} {other}"
+            );
+        }
+    }
+
+    /// The textures a frame's filters drew into are the next frame's to
+    /// draw into, those it didn't take let go; a pass drawn without its
+    /// filters after one with them draws what it drew, not what was
+    /// filtered the frame before.
+    #[test]
+    fn filters_draw_into_the_frame_befores_textures() {
+        let _gpu = gpu();
+        let size = Size::new(64, 64);
+        let area = RectF::new(0.0, 0.0, 64.0, 64.0);
+        let rect = RectF::new(20.0, 20.0, 24.0, 24.0);
+        let frame = |filters: Vec<FilterOperation>| {
+            let mut pass = render_pass(
+                2,
+                area,
+                vec![SharedQuadState::default()],
+                vec![solid(RED, rect)],
+            );
+            pass.filters = filters;
+            let mut frame = of_passes(
+                size,
+                vec![
+                    pass,
+                    render_pass(
+                        1,
+                        area,
+                        vec![SharedQuadState::default()],
+                        vec![draws(2, area, 0)],
+                    ),
+                ],
+            );
+            frame.background_color = Color::TRANSPARENT;
+            frame
+        };
+        let blur = || {
+            vec![FilterOperation::Blur {
+                sigma: Vector2dF::new(4.0, 4.0),
+            }]
+        };
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        renderer.draw_frame_and_copy(&frame(blur())).expect("drawn");
+        let made = renderer.filter_textures.made;
+        assert!(made > 0);
+        renderer.draw_frame_and_copy(&frame(blur())).expect("drawn");
+        assert_eq!(renderer.filter_textures.made, made);
+        // Sharp, and the textures let go.
+        let drawn = renderer
+            .draw_frame_and_copy(&frame(Vec::new()))
+            .expect("drawn");
+        assert_eq!(px(&drawn, 20, 32), px(&drawn, 32, 32));
+        renderer
+            .draw_frame_and_copy(&frame(Vec::new()))
+            .expect("drawn");
+        renderer.draw_frame_and_copy(&frame(blur())).expect("drawn");
+        assert_eq!(renderer.filter_textures.made, made * 2);
+        renderer.shutdown();
+    }
+
+    /// A color matrix before a blur is a pass of its own; those after the
+    /// last blur are multiplied in by the quad drawing the pass, eight at
+    /// most (the rest passes of their own); each clamped before the next,
+    /// all as raster draws them.
+    #[test]
+    fn color_matrices_are_drawn_in_order_before_and_after_a_blur() {
+        let _gpu = gpu();
+        let brightness = |a: f32| {
+            let mut m = [0.0; 20];
+            m[0] = a;
+            m[6] = a;
+            m[12] = a;
+            m[18] = 1.0;
+            m
+        };
+        #[rustfmt::skip]
+        let to_blue = [
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        // Twice as bright, then half, five times: clamped in between, as
+        // bright as half (they would be as they were, multiplied into one).
+        let pairs: Vec<[f32; 20]> = (0..10)
+            .map(|i| brightness(if i % 2 == 0 { 2.0 } else { 0.5 }))
+            .collect();
+        // A matrix before a blur; ten after one (two passes, eight in
+        // the quad); eleven (three passes).
+        let eleven = [vec![brightness(1.0)], pairs.clone()].concat();
+        let cases = [(vec![to_blue], false), (pairs, true), (eleven, true)];
+        for (at, (matrices, blurred_first)) in cases.into_iter().enumerate() {
+            let mut filters: Vec<FilterOperation> = matrices
+                .iter()
+                .map(|m| FilterOperation::ColorMatrix(*m))
+                .collect();
+            let mut image: Vec<compositor_paint::ImageFilter> = matrices
+                .iter()
+                .map(|m| compositor_paint::ImageFilter::ColorMatrix(*m))
+                .collect();
+            let blur_at = if blurred_first { 0 } else { matrices.len() };
+            filters.insert(
+                blur_at,
+                FilterOperation::Blur {
+                    sigma: Vector2dF::new(2.0, 2.0),
+                },
+            );
+            image.insert(blur_at, compositor_paint::ImageFilter::Blur { sigma: 2.0 });
+            let (rastered, drawn) = filtered_both_ways(
+                Size::new(64, 64),
+                RectF::new(20.0, 20.0, 24.0, 24.0),
+                Color::rgb(192, 64, 0),
+                compositor_paint::ImageFilter::Chain(image.into()),
+                filters,
+            );
+            let (largest, x, y) = largest_difference(&rastered, &drawn);
+            assert!(
+                largest <= 3,
+                "case {at}: {largest} at ({x}, {y}): {:?} {:?}",
+                rastered.pixel(x, y),
+                px(&drawn, x, y)
+            );
+            if at > 0 {
+                // Half as bright, not as it was.
+                let [r, g, ..] = px(&drawn, 32, 32);
+                assert!(
+                    r.abs_diff(128) <= 2 && g.abs_diff(64) <= 2,
+                    "case {at}: {r} {g}"
+                );
+            }
+        }
+    }
+
+    /// A pass whose filters are color matrices is drawn with them by the
+    /// quad that draws it, not into another texture; a quad drawn after
+    /// it, of no pass, isn't through them.
+    #[test]
+    fn a_passs_color_matrices_are_the_quads_drawing_it() {
+        let _gpu = gpu();
+        let size = Size::new(64, 64);
+        let area = RectF::new(0.0, 0.0, 64.0, 64.0);
+        #[rustfmt::skip]
+        let invert = [
+            -1.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, -1.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, -1.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let mut pass = render_pass(
+            2,
+            area,
+            vec![SharedQuadState::default()],
+            vec![solid(RED, RectF::new(0.0, 0.0, 32.0, 64.0))],
+        );
+        pass.filters = vec![FilterOperation::ColorMatrix(invert)];
+        // Front to back: green over the right half, then the pass.
+        let root = render_pass(
+            1,
+            area,
+            vec![SharedQuadState::default()],
+            vec![
+                solid(Color::rgb(0, 255, 0), RectF::new(32.0, 0.0, 32.0, 64.0)),
+                draws(2, area, 0),
+            ],
+        );
+        let mut frame = of_passes(size, vec![pass, root]);
+        frame.background_color = Color::TRANSPARENT;
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let drawn = renderer.draw_frame_and_copy(&frame).expect("drawn");
+        assert_eq!(px(&drawn, 16, 32), [0, 255, 255, 255]);
+        assert_eq!(px(&drawn, 48, 32), [0, 255, 0, 255]);
+        assert_eq!(renderer.filter_textures.made, 0);
+        renderer.shutdown();
+    }
+
+    /// A blur larger than the largest is drawn as the largest, as raster
+    /// draws it (whose plan, of an infinite variance, would halve forever).
+    #[test]
+    fn a_blur_past_the_largest_is_the_largest() {
+        assert_eq!(
+            crate::filters::MAX_BLUR_SIGMA,
+            compositor_paint::MAX_BLUR_SIGMA
+        );
+        let _gpu = gpu();
+        let sigma = 1e30;
+        let (rastered, drawn) = filtered_both_ways(
+            Size::new(64, 64),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+            RED,
+            compositor_paint::ImageFilter::Blur { sigma },
+            vec![FilterOperation::Blur {
+                sigma: Vector2dF::new(sigma, sigma),
+            }],
+        );
+        let (largest, x, y) = largest_difference(&rastered, &drawn);
+        assert!(largest <= 3, "{largest} at ({x}, {y})");
+        // Blurred: spread thin.
+        assert!(px(&drawn, 32, 32)[3] < 20, "{:?}", px(&drawn, 32, 32));
+    }
+
+    /// A color matrix (grayscale) is drawn as raster draws it.
+    #[test]
+    fn a_color_matrix_is_drawn_as_raster_draws_it() {
+        let _gpu = gpu();
+        #[rustfmt::skip]
+        let grayscale = [
+            0.2126, 0.7152, 0.0722, 0.0, 0.0,
+            0.2126, 0.7152, 0.0722, 0.0, 0.0,
+            0.2126, 0.7152, 0.0722, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let (rastered, drawn) = filtered_both_ways(
+            Size::new(64, 64),
+            RectF::new(20.0, 20.0, 24.0, 24.0),
+            Color::rgba(255, 0, 0, 128),
+            compositor_paint::ImageFilter::ColorMatrix(grayscale),
+            vec![FilterOperation::ColorMatrix(grayscale)],
+        );
+        let (largest, x, y) = largest_difference(&rastered, &drawn);
+        assert!(largest <= 1, "{largest} at ({x}, {y})");
+        let [r, g, b, a] = px(&drawn, 32, 32);
+        assert!(
+            r == g && g == b && a > 100 && a < 150,
+            "{:?}",
+            px(&drawn, 32, 32)
+        );
+        // One that adds (invert): cyan, still half there; clear around.
+        #[rustfmt::skip]
+        let invert = [
+            -1.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, -1.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, -1.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let (rastered, drawn) = filtered_both_ways(
+            Size::new(64, 64),
+            RectF::new(20.0, 20.0, 24.0, 24.0),
+            Color::rgba(255, 0, 0, 128),
+            compositor_paint::ImageFilter::ColorMatrix(invert),
+            vec![FilterOperation::ColorMatrix(invert)],
+        );
+        let (largest, x, y) = largest_difference(&rastered, &drawn);
+        assert!(largest <= 1, "{largest} at ({x}, {y})");
+        assert_eq!(px(&drawn, 32, 32), [0, 128, 128, 128]);
+        assert_eq!(px(&drawn, 4, 4), [0, 0, 0, 0]);
+    }
+
+    /// A drop shadow is drawn as raster draws it: moved, blurred, colored,
+    /// under what was drawn; or alone.
+    #[test]
+    fn a_drop_shadow_is_drawn_as_raster_draws_it() {
+        let _gpu = gpu();
+        for shadow_only in [false, true] {
+            let color = Color::rgb(0, 0, 255);
+            let (rastered, drawn) = filtered_both_ways(
+                Size::new(64, 64),
+                RectF::new(16.0, 16.0, 24.0, 24.0),
+                RED,
+                compositor_paint::ImageFilter::DropShadow {
+                    offset: (4.0, 6.0),
+                    sigma: 2.0,
+                    color,
+                    shadow_only,
+                },
+                vec![FilterOperation::DropShadow {
+                    offset: Vector2dF::new(4.0, 6.0),
+                    sigma: Vector2dF::new(2.0, 2.0),
+                    color,
+                    shadow_only,
+                }],
+            );
+            let (largest, x, y) = largest_difference(&rastered, &drawn);
+            assert!(
+                largest <= 3,
+                "shadow only {shadow_only}: {largest} at ({x}, {y}): {:?} and {:?}",
+                rastered.pixel(x, y),
+                px(&drawn, x, y)
+            );
+            // The shadow, past what was drawn, down and right.
+            assert!(px(&drawn, 42, 44)[2] > 100, "{:?}", px(&drawn, 42, 44));
+            // What was drawn, over it, or not.
+            let center = px(&drawn, 28, 28);
+            assert_eq!(center[0] > 200, !shadow_only, "{center:?}");
+        }
+    }
+
+    /// Filters one after the other: a blur, then a color matrix of what it
+    /// made.
+    #[test]
+    fn filters_go_one_after_the_other() {
+        let _gpu = gpu();
+        #[rustfmt::skip]
+        let to_blue = [
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let (rastered, drawn) = filtered_both_ways(
+            Size::new(64, 64),
+            RectF::new(20.0, 20.0, 24.0, 24.0),
+            RED,
+            compositor_paint::ImageFilter::Chain(
+                vec![
+                    compositor_paint::ImageFilter::Blur { sigma: 3.0 },
+                    compositor_paint::ImageFilter::ColorMatrix(to_blue),
+                ]
+                .into(),
+            ),
+            vec![
+                FilterOperation::Blur {
+                    sigma: Vector2dF::new(3.0, 3.0),
+                },
+                FilterOperation::ColorMatrix(to_blue),
+            ],
+        );
+        let (largest, x, y) = largest_difference(&rastered, &drawn);
+        assert!(largest <= 3, "{largest} at ({x}, {y})");
+        let [r, _, b, a] = px(&drawn, 20, 32);
+        assert!(r == 0 && b == a && a > 20, "{:?}", px(&drawn, 20, 32));
     }
 }

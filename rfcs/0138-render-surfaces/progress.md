@@ -12,7 +12,8 @@
 | 1b. aggregator 保留子 surface 的 pass、合併或不合併 root pass（分頁的圓角、轉過的嵌入）、每個 client 的上限 | 做完 | 2026-11-29 |
 | 2a. compositor 的 effect tree 和 render surface（理由、範圍和空間、多個 pass、opacity 0 不畫） | 做完 | 2026-11-29 |
 | 2b. paint 交出 effect（第 7 條）、合成兩層以上的圓角和不軸對齊的 clip（矩形和圓角的，第 9、10 條）、`compositing.rs` 照抄 effect；fixed 盒子、轉過的圓角的捲動容器、reftest、端對端、量上限的 k | 做完 | 2026-11-30 |
-| 3. filter（Viz 的 color matrix、blur、陰影） | | |
+| 3a. protocol 和 Viz 畫 filter（color matrix、blur、陰影；最後的 color matrix 由 quad 乘） | 做完 | 2026-11-30 |
+| 3b. compositor 的 effect 帶 filter、paint 交出 filter 的 effect；hit test 測試改寫 | | |
 | 4. `clip-path`（mask layer、`DstIn`） | | |
 
 ## 驗收
@@ -37,6 +38,15 @@
 | 畫出來的：opacity 群組裡的 fixed 盒子重疊的地方只淡一次；opacity 底下捲過的捲動容器（背景和內容一起淡）；兩層圓角裡捲過的捲動容器；轉過、有圓角、捲過的捲動容器；opacity 底下的 canvas | `python3 scripts/test.py reftest effects/opacity-group-fixed.html effects/opacity-scroller.html effects/rounded-in-rounded-scroller.html transforms/scroller-turned-rounded.html effects/canvas-opacity.html` |
 | main thread 忙的時候滾輪照樣捲 opacity 底下的、兩層圓角裡的、轉過又有圓角的容器，之後點到捲進來的連結 | `cargo test -p browser --test it -- a_container_layer_in_a_render_surface` |
 | 在視窗裡：`about:demo` 轉過、有圓角、淡出的盒子，main thread 忙的時候照樣捲，之後點到捲進來的那一列 | `python3 scripts/test.py scenarios demo-turned`（`--window` 在真的視窗裡） |
+| `CompositorFrame::check`：每個 pass 的 filter 最多 32 個（剛好 32 個的收），數都是有限的、blur 和陰影的 sigma 不是負的 | `cargo test -p protocol --lib -- viz::tests::a_passs_filters` |
+| aggregator 複製 client 的 pass 時帶著它的 filter；為不合併的 surface 建的 pass 和 root 沒有 | `cargo test -p viz --lib -- surface_aggregator::tests::a_clients_pass_keeps_its_filters` |
+| Viz 畫 filter 和 raster（vello_cpu）畫的一樣：blur（σ 1、3、8：不縮小、縮小一次、兩次）、color matrix（grayscale、會加上常數的 invert）、陰影（在原本的底下、只有陰影）、blur 之後的 color matrix；每個通道差 3 以內（GPU 上 1 以內） | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::a_blur_is wgpu_renderer::drawing_tests::a_color_matrix wgpu_renderer::drawing_tests::a_drop_shadow wgpu_renderer::drawing_tests::filters_go`（GPU；`MACHOPO_GPU_ADAPTER=cpu` 也跑） |
+| texture 外面對 filter 是透明的：從外面移進來的陰影和 raster 一樣，邊上的 blur 不會把邊重複出去 | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::what_is_past_a_textures_edges` |
+| blur 的 sigma 最大 532（Skia 的 `kMaxSigma`）：更大的畫得和 532 一樣（不會一直縮小下去），Viz 和 raster 都是，兩邊的上限相同 | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::a_blur_past_the_largest`、`cargo test -p raster --lib -- a_blur_past_the_largest` |
+| filter 用的 texture 照大小留給下一個 frame，下一個 frame 沒用到的放掉；之前帶 filter、這個 frame 不帶的 pass 畫它自己畫的 | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::filters_draw_into` |
+| blur 的 kernel 換成雙線性取樣：中間一個、每兩個合成一個、剩一個的在它的 texel 上；quad 乘的是最後一個不是 color matrix 的之後的，最多 8 個 | `cargo test -p viz --lib -- filters::tests` |
+| color matrix 照順序一個一個套、每個之後夾到 0 到 1（`brightness(2) brightness(0.5)` 五次是一半亮，不是原本的）：blur 前面的另外畫、blur 後面的十個（兩個另外畫、八個在 quad 裡）、十一個，都和 raster 一樣 | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::color_matrices_are_drawn_in_order` |
+| 只有 color matrix 的 pass 由畫它的 quad 乘，不另外用 texture；之後畫的、不是 pass 的 quad 不受影響 | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::a_passs_color_matrices` |
 
 ## 做過的檢查
 
@@ -80,4 +90,17 @@
 - **reftest**：`python3 scripts/test.py reftest`（161，0 個非預期的結果：原本的 156 個和新的 5 個；`opacity-group-fixed` 原本差 65）。
 - **第 2 段做完時**：`cargo fmt --check`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans；`cargo clippy --workspace --all-targets -- -D warnings` 第一次抓到 `composited_effects` 裡的 `at - 1`、`at + 1`（整數運算的規則），改成 `checked_sub`、`saturating_add`。`cargo test --workspace --no-fail-fast` 第一次 5232 通過、1 失敗：browser 的 `scrolling_a_container_layer_rasters_nothing_again` 拿 opacity 當不成為 layer 的例子，改成 filter，opacity 的改成成為 layer、捲動不重新 raster；改了之後 5231 通過、2 失敗，都是 shell 的時序：`devtools_log::a_new_window_a_click_doesnt_open_is_logged_at_the_document`（RFC 0132 記下的），和 `script::an_idle_period_ends_at_the_next_frame_once_frames_are_drawn`（`load` 之後 100 ms 要求 idle callback，假設那時沒有 frame 在畫；整個 workspace 一起跑、機器很忙時 load 的 frame 還在畫，idle period 被截到下一個 frame，第一個值是 `false`；頁面沒有 effect，畫 frame 的結果和改動前一樣），兩個單獨跑三次都過，idle 的那個單獨跑 20 次都過。
 - **第 2 段的驗收**：`python3 scripts/test.py reftest`（161，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過），看過 `demo-turned` 的截圖（轉過、有圓角、淡出的盒子：圓角平滑，邊框沿著圓角，捲過的列裁在圓角矩形裡）。
+
+### 第 3a 段（2026-11-30，Linux）
+
+- **決定**：第 11 條（第 3 段分成 3a、3b）；第 12 條（CM2：color matrix 不能先乘成一個，最後的幾個由畫 pass 的 quad 乘）。先照每個 color matrix 都另外畫做完、測過，寫報告時發現和第 3 條寫的不同，讓使用者決定之後改成 CM2：quad 的 shader 多一個每個 quad 的 uniform（group 1，dynamic offset），color matrix 的 WGSL 兩個 shader 共用一份。
+- **新的測試**：`protocol` 的 `a_passs_filters_are_so_many_at_most_of_numbers_that_draw`；`viz` 的 `surface_aggregator::tests::a_clients_pass_keeps_its_filters`、`shader_tests::the_filters_shaders_are_valid_wgsl`、`filters::tests::a_kernel_is_read_in_bilinear_taps`、`filters::tests::a_quad_multiplies_in_the_last_color_matrices`、`wgpu_renderer::drawing_tests` 9 個（blur、color matrix、陰影、串起來的，和 raster 畫的直接比；texture 的邊；最大的 sigma；texture 留給下一個 frame；color matrix 的順序、在 blur 前後、超過 8 個；quad 乘的不影響別的 quad）；`raster` 的 `a_blur_past_the_largest_is_the_largest`。和 raster 比的像素測試用同一份 `compositor_paint` 的 display list 給 raster 畫、手組的帶 filter 的 frame 給 Viz 畫（`viz` 的 dev-dependency 多了 `compositor_paint` 和 `raster`）。
+- **和 raster 的差**：GPU 上每個通道最多差 1，`MACHOPO_GPU_ADAPTER=cpu` 的 adapter 最多 3（σ 8，縮小兩次：它的雙線性取樣的權重比較粗）；測試容許 3（color matrix 1）。
+- **找到的事**：
+  - 很大的 sigma（例如 `blur(1e30px)`）平方之後是無限大，`vello_common` 的規劃一直縮小下去、停不下來：Viz 照收的話整條 Viz thread 卡住（mutation test 拿掉上限時 hung）。raster 把它交給 vello 時，vello 整個略過那個 layer（畫出來是頁面，沒有內容）。照 Skia 的 `SkBlurImageFilter`（`kMaxSigma = 532`：「ensures consistent behaviour between the GPU and raster paths」）兩邊都把 device 空間的 sigma 夾到 532（`compositor_paint::MAX_BLUR_SIGMA`；Viz 的同值，測試比對兩者相同）；`check` 不拒收大的 sigma（合法的 CSS 給得出來）。
+  - texture 外面：取樣器的 clamp-to-edge 會把邊重複出去，vello_cpu 和 Skia（decal）把外面當成透明；改成取樣碰到邊時自己讀四個 texel、外面的是透明。內容貼著 texture 的邊時 blur 比 raster 淡一點（縮小的那幾層從同一個原點開始，擴散到邊外面的沒有 texel 收；raster 的 layer 四周有空間）：σ 3 時邊上的 alpha 是 116，raster 145。compositor 在會擴散的 filter 四周留空間（第 3b 段），只有 clip 切掉的地方會貼邊，離看得到的地方至少 3σ。
+  - 設計的調整：filter 放在 `CompositorRenderPass` 上（Chromium 也是），不放在畫它的 quad 上；`check` 每個 pass 最多 32 個。
+- **mutation test**（`mutants-3a.toml`，35 個，最後都抓到；改成 CM2 之後加了 9 個，整份再跑一次）：寫 spec 前補了 color matrix 會加常數的那一個（invert：原本的兩個矩陣最後一行都是 0，「不加常數」抓不到）、`LinearKernel` 的單元測試（剩一個的 tap 在 σ 很小的 kernel 的尾巴，像素差在容許以內）、texture 留給下一個 frame 的測試。第一輪 1 個沒抓到：「raster 的 sigma 沒有上限」：測試的小方塊在 532 時模糊到看不見，和 vello 略過的頁面一樣；改成一大片紅色（532 時中間照樣是紅的）之後抓到。1 個 mutant 寫錯、編不過，改了之後抓到。拿掉 Viz 的上限的 hung（300 秒，算抓到）。抓到的：`check` 的四條（個數、blur 的負 sigma、陰影的數、color matrix 的數）；aggregator 丟掉 filter；畫 pass 的 quad 畫沒套過的、filter 沒畫、畫上一個 frame 套過的、texture 不留給下一個 frame、上一個 frame 的不拿來用、沒用到的不放；邊外面是邊；縮小的取樣位置（兩個）、放大的方向、blur 沒有中間的、兩兩合成的位置、剩一個的位置、只模糊一個方向；color matrix 不先除 alpha、不乘回去、不加常數；陰影反方向移動、原本的不畫在上面；另外畫的 color matrix 什麼都沒做、quad 的從最後一個不是的開始（含它）、quad 收任意多個、收不到 8 個、只乘一個（數或 shader 的迴圈）、畫 pass 的 quad 不乘、之後的 quad 沿用前一個的、最後的那幾個也另外畫（乘兩次）。
+- **跑過的**：`cargo test -p protocol -p viz -p raster -p compositor_paint` 全過（`viz` 106，`raster` 103）；`viz` 也在 `MACHOPO_GPU_ADAPTER=cpu` 跑過（106）；`cargo clippy -p viz -p raster -p compositor_paint -p protocol --all-targets -- -D warnings`；`sanity.py` 的 numerics、deps、spans、boundary、unsafe、tests、docs。compositor 和 paint 沒動（還不產生 filter），畫面不變。
+- **視窗**：quad 的 shader 和 pipeline 多了 color matrix 的 uniform（每個 quad 都綁，視窗那一層）：`python3 scripts/test.py reftest`（161，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過），看過 `demo-turned` 的截圖（轉過、有圓角、淡出的盒子和以前一樣）。
 

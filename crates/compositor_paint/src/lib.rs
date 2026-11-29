@@ -129,6 +129,13 @@ pub enum ImageFilter {
     Chain(Arc<[ImageFilter]>),
 }
 
+/// The largest sigma a blur is drawn with, in device pixels; one larger is
+/// drawn as one of this (Skia's `SkBlurImageFilter`'s `kMaxSigma`, which
+/// keeps its GPU and raster blurs the same). Past it a blur is spread too
+/// thin to tell apart, and its plan's halvings never end at an infinite
+/// variance.
+pub const MAX_BLUR_SIGMA: f32 = 532.0;
+
 /// How a layer is composited when it is restored (the `cc::PaintFlags` of
 /// a `cc::SaveLayerOp`).
 #[derive(Debug, Clone, PartialEq)]

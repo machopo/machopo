@@ -25,8 +25,12 @@ pollster.workspace = true
 tracing.workspace = true
 trace_event.workspace = true
 crossbeam-channel.workspace = true
+vello_common.workspace = true
 
 [dev-dependencies]
 # Pixels in a region of shared memory with no channel under it, for the
 # tests of what draws in one and what reads one.
 ipc.workspace = true
+# What raster draws a filter as, for the filters drawn here to be held to.
+compositor_paint.workspace = true
+raster.workspace = true
