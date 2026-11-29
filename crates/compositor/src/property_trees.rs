@@ -1,6 +1,7 @@
-//! The compositor's property trees (cc's `TransformTree`, `ClipTree` and
-//! `ScrollTree`): where each layer is in the document, what clips it, and
-//! what the compositor may scroll, and where. The renderer builds them from
+//! The compositor's property trees (cc's `TransformTree`, `ClipTree`,
+//! `EffectTree` and `ScrollTree`): where each layer is in the document,
+//! what clips it, what group it is drawn in, and what the compositor may
+//! scroll, and where. The renderer builds them from
 //! paint's (Blink's `PropertyTreeManager`).
 //!
 //! A transform node is paint's 2D matrix. The scroll offsets of the
@@ -39,6 +40,58 @@ pub struct ClipNodeId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScrollNodeId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct EffectNodeId(pub usize);
+
+/// Why an effect is drawn into a render surface of its own (cc's
+/// `RenderSurfaceReason`: those machopo has).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderSurfaceReason {
+    /// A group's opacity, conditional (Blink's
+    /// `UpdateConditionalRenderSurfaceReasons`): only where it controls two
+    /// layers or render surfaces or more, which may overlap; over one, it
+    /// is that one's opacity.
+    Opacity,
+    /// A rounded clip that a layer's quads, which have one of their own,
+    /// can't take too (Blink's synthetic effect, `kRoundedCorner`): the
+    /// effect's `clip`, which the render surface's quad is cut to.
+    RoundedCorner,
+    /// A clip that keeps neither the axes of what it is drawn into nor the
+    /// layer's (Blink's synthetic effect, `kClipAxisAlignment`): the clip
+    /// inside the effect's `clip`, drawn in the render surface, whose
+    /// space is the clip's, where it is a rect.
+    ClipAxisAlignment,
+}
+
+/// `cc::EffectNode`: a group of layers drawn as one, faded by `opacity`,
+/// into a render surface of its own where it needs one. Paint hands only
+/// those with layers under them to the compositor (Blink decomposites the
+/// others into their layers).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectNode {
+    pub parent: Option<EffectNodeId>,
+    /// The space its render surface is in (cc's `transform_id`), scaled to
+    /// the screen.
+    pub transform: TransformNodeId,
+    /// The clip it is in (cc's `clip_id`): this one and those around it
+    /// are drawn on its render surface's quad, those inside it in the
+    /// render surface (but around a layer that escapes it, as a fixed box
+    /// does its scroller's: from the clip around both).
+    pub clip: ClipNodeId,
+    pub opacity: f32,
+    pub render_surface_reason: Option<RenderSurfaceReason>,
+}
+
+/// Where a layer's clips are drawn into, which they are mapped to: the
+/// document (CSS px, which the root and render surfaces only moved by whole
+/// pixels are), or a render surface's transform node's space (CSS px,
+/// which a render surface turned or scaled is).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClipSpace {
+    Document,
+    Node(TransformNodeId),
+}
 
 /// `cc::TransformNode`: a 2D matrix.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +185,7 @@ pub struct ScrollTreeNode {
 pub struct PropertyTrees {
     pub transform: Vec<TransformNode>,
     pub clip: Vec<ClipNode>,
+    pub effect: Vec<EffectNode>,
     /// Each container a scroll translation node scrolls by its element.
     pub scroll: Vec<ScrollTreeNode>,
     /// Where a wheel needs the main thread, in the document's space,
@@ -204,22 +258,25 @@ pub struct StickyRegions {
     pub wheel_event_handler_region: Arc<[RectF]>,
 }
 
-/// How a layer's clips are drawn: what cc draws without a render surface
-/// (Blink's `PropertyTreeManager` asks for one, `kClipAxisAlignment` or
-/// `kRoundedCorner`, for the rest, which paint makes no layer of).
+/// How a layer's clips are drawn into what it is drawn into: what cc draws
+/// without a render surface (Blink's `PropertyTreeManager` synthesizes an
+/// effect with one, `kClipAxisAlignment` or `kRoundedCorner`, for the
+/// rest).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct DrawClips {
-    /// What the clips that keep the axes in the document leave, there,
-    /// CSS px: Viz's scissor (cc's `clip_rect`), once in its pixels.
+    /// What the clips that keep the axes of what it is drawn into leave,
+    /// in its [`ClipSpace`]: Viz's scissor (cc's `clip_rect`), once in its
+    /// pixels.
     pub(crate) rect: Option<RectF>,
     /// What those that don't, but keep them with the layer, leave, in the
     /// layer's space (CSS px, from its origin): its quads are cut to it,
     /// which cc has no need of (it draws such a clip into a render
     /// surface of its own axes).
     pub(crate) in_layer: Option<RectF>,
-    /// The rounded one, where it is in the document, CSS px: paint makes
-    /// only layers under one at most that keeps the axes (Viz's fast
-    /// rounded corners), so there is one at most (the innermost, if not).
+    /// The rounded one, in the [`ClipSpace`]: paint makes only layers
+    /// under one at most that keeps its axes (Viz's fast rounded corners;
+    /// a synthesized effect has another), so there is one at most (the
+    /// innermost, if not).
     pub(crate) rounded: Option<RRectF>,
 }
 
@@ -251,6 +308,13 @@ impl Default for PropertyTrees {
                 transform: TransformNodeId(0),
                 rect: None,
                 radii: Default::default(),
+            }],
+            effect: vec![EffectNode {
+                parent: None,
+                transform: TransformNodeId(0),
+                clip: ClipNodeId(0),
+                opacity: 1.0,
+                render_surface_reason: None,
             }],
             scroll: Vec::new(),
             main_thread_scroll_hit_test_region: Arc::from([]),
@@ -499,36 +563,39 @@ impl PropertyTrees {
         InputAttribution::TargetedFrame(top.frame.map(|f| attribution.frames[f].document))
     }
 
-    /// How `clip` and the clips around it are drawn for a layer whose
-    /// space `layer` maps into the document's (CSS px), the containers at
-    /// `offsets`. One that neither keeps the axes in the document nor with
-    /// the layer, or a rounded one that doesn't keep them in the
-    /// document, isn't one paint makes a layer under: a debug build
-    /// stops, and else it is drawn as its bounds (in the document) or not
-    /// rounded.
+    /// How `clip` and the clips around it, up to `stop` (not with it), are
+    /// drawn for a layer whose space `layer` maps into the document's (CSS
+    /// px, its origin at `origin`), into what is mapped from `space`, the
+    /// containers at `offsets`. One that neither keeps the axes of `space`
+    /// nor the layer's, or a rounded one that doesn't keep `space`'s, isn't
+    /// one paint leaves to the layer (it synthesizes an effect drawn in a
+    /// render surface of the clip's own): a debug build stops, and else it
+    /// is drawn as its bounds or not rounded.
     pub(crate) fn draw_clips(
         &self,
         mut clip: ClipNodeId,
+        stop: ClipNodeId,
         layer: TransformNodeId,
         origin: PointF,
+        space: ClipSpace,
         offsets: &ScrollOffsets,
     ) -> DrawClips {
         let mut out = DrawClips::default();
         let add = |to: &mut Option<RectF>, rect: RectF| {
             *to = Some(to.map_or(rect, |o| o.intersect(&rect)));
         };
-        loop {
+        while clip != stop {
             let node = &self.clip[clip.0];
             if let Some(rect) = node.rect {
-                let to_document = self.to_document(node.transform, offsets);
+                let to_space = self.to_space(node.transform, space, offsets);
                 // Only moved, as most are: moved exactly, its size kept.
-                let moved = to_document.as_translation();
-                let in_document = || match moved {
+                let moved = to_space.as_translation();
+                let in_space = || match moved {
                     Some(at) => rect.offset(at.x, at.y),
-                    None => to_document.map_rect(rect),
+                    None => to_space.map_rect(rect),
                 };
-                if to_document.preserves_2d_axis_alignment() {
-                    add(&mut out.rect, in_document());
+                if to_space.preserves_2d_axis_alignment() {
+                    add(&mut out.rect, in_space());
                 } else if let Some(in_layer) = self
                     .to_ancestor(layer, node.transform, offsets)
                     .filter(Transform::preserves_2d_axis_alignment)
@@ -541,7 +608,7 @@ impl PropertyTrees {
                     add(&mut out.in_layer, in_layer.map_rect(rect));
                 } else {
                     debug_assert!(false, "a layer under a clip that keeps no axes: {node:?}");
-                    add(&mut out.rect, in_document());
+                    add(&mut out.rect, in_space());
                 }
                 let rrect = RRectF {
                     rect,
@@ -550,14 +617,58 @@ impl PropertyTrees {
                 if out.rounded.is_none() && !rrect.is_rect() {
                     out.rounded = match moved {
                         Some(at) => Some(rrect.offset(at.x, at.y)),
-                        None => rrect.map(&to_document),
+                        None => rrect.map(&to_space),
                     };
                     debug_assert!(out.rounded.is_some(), "a rounded clip turned: {node:?}");
                 }
             }
             match node.parent {
                 Some(parent) => clip = parent,
-                None => return out,
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// What maps `node`'s space into `space` (CSS px), the containers at
+    /// `offsets`: up to the space's node if it is one around `node` (no
+    /// inverse taken, so what keeps the axes keeps them exactly), else
+    /// through the document.
+    pub(crate) fn to_space(
+        &self,
+        node: TransformNodeId,
+        space: ClipSpace,
+        offsets: &ScrollOffsets,
+    ) -> Transform {
+        match space {
+            ClipSpace::Document => self.to_document(node, offsets),
+            ClipSpace::Node(target) => {
+                self.to_ancestor(node, target, offsets).unwrap_or_else(|| {
+                    let from_target = self.to_document(target, offsets).inverse();
+                    let to_document = self.to_document(node, offsets);
+                    from_target.map_or(Transform::IDENTITY, |from| from.then(&to_document))
+                })
+            }
+        }
+    }
+
+    /// The innermost clip around both `a` and `b` (either, if it is around
+    /// the other).
+    pub(crate) fn common_clip(&self, a: ClipNodeId, b: ClipNodeId) -> ClipNodeId {
+        let mut around_a = std::collections::HashSet::new();
+        let mut at = Some(a);
+        while let Some(clip) = at {
+            around_a.insert(clip);
+            at = self.clip[clip.0].parent;
+        }
+        let mut at = b;
+        loop {
+            if around_a.contains(&at) {
+                return at;
+            }
+            match self.clip[at.0].parent {
+                Some(parent) => at = parent,
+                None => return at,
             }
         }
     }
@@ -786,7 +897,14 @@ mod tests {
         let offsets: ScrollOffsets = [(ElementId(7), PointF::new(0.0, 30.0))].into();
         let clip = |id| {
             trees
-                .draw_clips(id, TransformNodeId(0), PointF::default(), &offsets)
+                .draw_clips(
+                    id,
+                    ClipNodeId(0),
+                    TransformNodeId(0),
+                    PointF::default(),
+                    ClipSpace::Document,
+                    &offsets,
+                )
                 .rect
         };
         assert_eq!(clip(ClipNodeId(0)), None);
@@ -1248,22 +1366,50 @@ mod tests {
         // clip, there, exactly (the matrices from the layer up to the
         // clip's space only move).
         let layer = TransformNodeId(2);
-        let clips = trees.draw_clips(ClipNodeId(2), layer, PointF::default(), &offsets);
+        let clips = trees.draw_clips(
+            ClipNodeId(2),
+            ClipNodeId(0),
+            layer,
+            PointF::default(),
+            ClipSpace::Document,
+            &offsets,
+        );
         assert_eq!(clips.rect, Some(RectF::new(0.0, 0.0, 300.0, 200.0)));
         assert_eq!(clips.in_layer, Some(RectF::new(0.0, 10.0, 80.0, 30.0)));
         assert_eq!(clips.rounded, None);
         // From the layer's origin (5, 5) in its space.
-        let moved = trees.draw_clips(ClipNodeId(2), layer, PointF::new(5.0, 5.0), &offsets);
+        let moved = trees.draw_clips(
+            ClipNodeId(2),
+            ClipNodeId(0),
+            layer,
+            PointF::new(5.0, 5.0),
+            ClipSpace::Document,
+            &offsets,
+        );
         assert_eq!(moved.in_layer, Some(RectF::new(-5.0, 5.0, 80.0, 30.0)));
         // A quarter turn keeps the document's axes: its clip is a rect of
         // the document's.
         trees.transform[1].matrix = Transform::translate(100.0, 0.0).then(&Transform::rotate(90.0));
-        let clips = trees.draw_clips(ClipNodeId(2), layer, PointF::default(), &offsets);
+        let clips = trees.draw_clips(
+            ClipNodeId(2),
+            ClipNodeId(0),
+            layer,
+            PointF::default(),
+            ClipSpace::Document,
+            &offsets,
+        );
         assert_eq!(clips.rect, Some(RectF::new(70.0, 0.0, 30.0, 80.0)));
         assert_eq!(clips.in_layer, None);
         // Under the rounded one (in the document's clip): in the document,
         // scaled, its corners with it; its rect a rect of the document's.
-        let clips = trees.draw_clips(ClipNodeId(3), layer, PointF::default(), &offsets);
+        let clips = trees.draw_clips(
+            ClipNodeId(3),
+            ClipNodeId(0),
+            layer,
+            PointF::default(),
+            ClipSpace::Document,
+            &offsets,
+        );
         assert_eq!(clips.rect, Some(RectF::new(0.0, 0.0, 200.0, 200.0)));
         assert_eq!(
             clips.rounded,

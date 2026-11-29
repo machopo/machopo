@@ -104,6 +104,7 @@ impl PaintArtifactCompositor {
                 let properties = LayerProperties {
                     transform: manager.transform(layer.transform(trees)),
                     clip: manager.clip(layer.clip(trees)),
+                    effect: compositor::EffectNodeId::default(),
                     origin: gfx::PointF::new(bounds.x, bounds.y),
                     fixed: layer.fixed,
                     over_surfaces: false,

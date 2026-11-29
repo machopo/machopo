@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | 1a. protocol 和 `WgpuRenderer` 會畫多個 render pass（`Material::RenderPass`、`check` 的 id 和參照、非 root 的 pass 的 texture、render pass 的 quad 的矩陣、clip、圓角、opacity、反鋸齒） | 做完 | 2026-11-29 |
 | 1b. aggregator 保留子 surface 的 pass、合併或不合併 root pass（分頁的圓角、轉過的嵌入）、每個 client 的上限 | 做完 | 2026-11-29 |
-| 2. compositor 的 effect tree 和 render surface（opacity、兩層以上的圓角、不軸對齊的 clip、fixed 盒子）、量上限的 k | | |
+| 2a. compositor 的 effect tree 和 render surface（理由、範圍和空間、多個 pass、opacity 0 不畫） | 做完 | 2026-11-29 |
+| 2b. paint 交出 effect（第 7 條）、合成兩層以上的圓角和不軸對齊的 clip、`compositing.rs` 照抄 effect；fixed 盒子、reftest、端對端、量上限的 k | | |
 | 3. filter（Viz 的 color matrix、blur、陰影） | | |
 | 4. `clip-path` 和不在 document 的軸上的圓角（mask layer、`DstIn`） | | |
 
@@ -27,6 +28,9 @@
 | 每個 client 的 root 以外的 pass 最多是它的 root 的 8 倍面積（剛好用完的算），超過的不複製、畫它的 quad 什麼都不畫；不合併時建的 pass 算嵌入它的 client 的 | `cargo test -p viz --lib -- surface_aggregator::tests::a_clients_passes_cover` |
 | 畫出來的：分頁的圓角裁得到分頁裡有自己的圓角、碰到分頁的角的 layer | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::a_tabs_rounded_corners`（GPU） |
 | 在視窗裡：側邊欄的版面下，分頁的卡片的圓角蓋過填滿它的、有圓角的捲動容器 | `python3 scripts/test.py scenarios card-corners --window`，看 `card-corners` 的截圖 |
+| compositor 的 render surface：opacity 控制兩個 layer 時有（它們的 quad 在自己的 pass、不淡，root 的一個 quad 淡著畫它，1:1）；控制一個 layer 或一個 render surface 時沒有（opacity 乘進那個的 quad）；opacity 0 的和它裡面的不畫、不 raster；並排的和巢狀的各一個 pass、在畫它的 pass 之前 | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::an_opacity layer_tree_host_impl::tests::an_effect_of_opacity_zero layer_tree_host_impl::tests::render_surfaces_side_by_side` |
+| compositor 的 render surface 的 clip：layer 的 clip 畫到它的 effect 的 clip 為止，effect 的 clip 和外面的在畫它的 quad 上；跳出 effect 的 clip 的 layer 讓它再往外；合成的圓角在畫它的 quad 上、layer 只帶最內層的；合成的軸對齊的 clip 在 render surface 的空間裡是 scissor、畫它的 quad 轉著；和它的軸對齊、不和外面的對齊的 clip 裁掉畫它的 quad | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::a_surfaces layer_tree_host_impl::tests::a_rounded_corner_effect layer_tree_host_impl::tests::a_clip_axis_alignment` |
+| 只平移小數像素的 render surface 是 document 的像素移動整數的像素：裡面的和畫它的 quad 都在整數像素上；多個 pass 一起守 Viz 的 quad 的上限，先畫的 pass 留著、root 最底下的先丟 | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::a_surface_only_moved layer_tree_host_impl::tests::a_frames_passes_keep` |
 
 ## 做過的檢查
 
@@ -47,4 +51,12 @@
 - **跑過的**：`cargo test -p gfx -p viz` 全過（`viz` 93）；`cargo clippy -p viz --all-targets -- -D warnings`。
 - **第 1 段做完時**：`cargo test --workspace --no-fail-fast` 5215 通過、0 失敗、1 忽略；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans。
 - **第 1 段的驗收**：`python3 scripts/test.py reftest`（156，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過）。看過 `card-corners` 的截圖：放大卡片左上角，圓弧約 7 個像素（卡片的 8 px，不是捲動容器自己的 2 px），角上的 (268, 8)、(269, 9) 是側邊欄的灰色。
+
+### 第 2a 段（2026-11-29，Linux）
+
+- **新的測試**：compositor 的 `layer_tree_host_impl::tests` 10 個（兩個 layer 上的 opacity、一個 layer 或一個 render surface 上的、opacity 0、clip、合成的圓角、合成的軸對齊、只平移小數像素的、並排和巢狀、和它的軸對齊的 clip 裁它的 quad、多個 pass 的上限）。`fit_to_limits` 改成照多個 pass，原本的測試包成一個 pass。原本的 152 個 compositor 測試照舊通過（沒有 effect 時一個 pass，畫出來和以前一樣）。
+- **找到的問題**（實作時，在 commit 之前）：第 1a 段的 `a_pass_turned_is_drawn_with_smooth_edges` 用 `Transform::rotate(FRAC_PI_4)`，`rotate` 收的是度數，轉了 0.785 度、不是 45 度（稍微斜的邊也有蓋一部分的像素，所以照樣通過）；改成 45 度，照樣通過。
+- **設計的調整**（README 的「詳細設計」的 compositor）：effect 不另外帶合成的圓角，effect 的 clip 就是那個圓角的 clip；render surface 的 clip 是 effect 的 clip 和它裡面所有東西的 clip 的共同祖先（跳出 effect 的 clip 的 fixed 盒子）；在 compositor 的 effect 裡的 layer 的 damage 不照 clip 裁。
+- **mutation test**（`mutants-2a.toml`，20 個，全部抓到）：寫 spec 前補了 4 個測試：只平移小數像素的 render surface（沒有取整數抓不到）、並排和巢狀（分組的邏輯）、和它的軸對齊的 clip 裁它的 quad（沒有測試走到）、多個 pass 的上限；opacity 0 的測試改成看 raster 了幾個 tile（frame 的 resource 只有畫的，看不出「不畫的照樣 raster」）。抓到的：opacity 控制一個也有、合成的控制一個沒有、子 render surface 照它控制的數、opacity 0 照畫、opacity 0 裡面的照畫、不畫的照樣 raster、每個 layer 重開一個組、render surface 的 clip 不是 effect 的、不包住跳出的 layer、layer 的 clip 不停、只平移的不取整數、沒有 render surface 的 effect 不淡、畫它的 quad 不淡、不圓、不裁、不照它的軸裁、pass 的 id 和 root 的一樣、畫它的 quad 不在 effect 的地方、裡面的 layer 照 document 畫、多個 pass 各自用滿上限。
+- **跑過的**：`cargo test -p compositor -p renderer -p viz -p gfx` 全過（compositor 162、gfx 28、renderer 128、viz 93）；`cargo clippy -p compositor -p renderer -p viz --all-targets -- -D warnings`；`sanity.py` 的 numerics、deps、spans、boundary、unsafe、tests、docs。compositor 畫 frame 的那一段整個改寫了，所以也跑了 `python3 scripts/test.py reftest`（156，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）：沒有 effect 交給 compositor 時畫出來和以前一樣。
 

@@ -1391,6 +1391,7 @@ mod tests {
                 origin: gfx::PointF::new(0.0, 20.0),
                 fixed: false,
                 over_surfaces: false,
+                ..Default::default()
             },
             ..layer(display_list(Color::rgb(0, 255, 0)))
         };

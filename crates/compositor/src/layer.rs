@@ -6,7 +6,7 @@ use compositor_paint::DisplayItemList;
 use gfx::{Color, ImageData, PointF, RectF, SizeF};
 use protocol::viz::SurfaceId;
 
-use crate::{ClipNodeId, TransformNodeId};
+use crate::{ClipNodeId, EffectNodeId, TransformNodeId};
 
 /// `cc::Layer` id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,14 +117,17 @@ impl From<TextureLayer> for Layer {
     }
 }
 
-/// A layer's place in the property trees (cc's transform and clip tree
-/// indices on a `Layer`), and where in its transform node's space its
+/// A layer's place in the property trees (cc's transform, clip and effect
+/// tree indices on a `Layer`), and where in its transform node's space its
 /// content's top left corner is. The default is the document's origin,
-/// unclipped.
+/// unclipped, in no group.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayerProperties {
     pub transform: TransformNodeId,
     pub clip: ClipNodeId,
+    /// The innermost effect it is drawn in; those in it are painted into
+    /// its display list.
+    pub effect: EffectNodeId,
     pub origin: PointF,
     /// Whether the layer is fixed to the viewport (`position: fixed`, RFC
     /// 0013's decision 16): it is drawn where it is however far the

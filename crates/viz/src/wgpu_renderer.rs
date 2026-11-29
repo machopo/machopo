@@ -3549,8 +3549,7 @@ mod drawing_tests {
         let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
         let area = RectF::new(0.0, 0.0, 8.0, 8.0);
         let turned = SharedQuadState {
-            quad_to_target_transform: Transform::translate(8.0, 2.0)
-                .then(&Transform::rotate(std::f32::consts::FRAC_PI_4)),
+            quad_to_target_transform: Transform::translate(8.0, 2.0).then(&Transform::rotate(45.0)),
             quad_layer_rect: Some(area),
             ..SharedQuadState::default()
         };

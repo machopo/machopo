@@ -55,9 +55,10 @@ pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer, Tex
 pub use layer_tree_host::{DocumentId, LayerTreeHost, LayerTreeSettings};
 pub use layer_tree_host_impl::{LayerTreeHostImpl, RasterPool};
 pub use property_trees::{
-    AttributedFrame, AttributionRect, AttributionSpace, ClipNode, ClipNodeId, ElementId,
-    FrameAttributionRegion, PropertyTrees, ScrollNodeId, ScrollOffsets, ScrollTreeNode,
-    StickyPositionConstraint, StickyRegions, TransformNode, TransformNodeId,
+    AttributedFrame, AttributionRect, AttributionSpace, ClipNode, ClipNodeId, EffectNode,
+    EffectNodeId, ElementId, FrameAttributionRegion, PropertyTrees, RenderSurfaceReason,
+    ScrollNodeId, ScrollOffsets, ScrollTreeNode, StickyPositionConstraint, StickyRegions,
+    TransformNode, TransformNodeId,
 };
 pub use proxy_impl::{CompositorScrollDelta, InputAttribution, InputDispatch, ToMainThread};
 pub use proxy_main::{

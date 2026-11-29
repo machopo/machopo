@@ -11,13 +11,13 @@ use protocol::viz::{
 use raster::PlaybackParams;
 
 use crate::DocumentId;
-use crate::property_trees::{DrawClips, ScrollHitTest};
+use crate::property_trees::{ClipSpace, DrawClips, ScrollHitTest};
 use crate::proxy_impl::CompositorScrollDelta;
 use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
-    ElementId, Layer, LayerProperties, LayerTreeFrameSink, LayerTreeSettings, PictureLayer,
-    PropertyTrees, ScrollNode, ScrollNodeId, ScrollOffsets, SurfaceLayer, SwapPromise,
-    TextureLayer,
+    ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerProperties, LayerTreeFrameSink,
+    LayerTreeSettings, PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId,
+    ScrollOffsets, SurfaceLayer, SwapPromise, TextureLayer,
 };
 
 /// Everything the main thread hands over at commit
@@ -823,7 +823,22 @@ impl LayerTreeHostImpl {
                 drawn_scroll,
                 contents_scale,
             );
-            let clips = Self::layer_clips(previous, &offsets, &properties);
+            // Cut to its clips where it is drawn into the frame's pass;
+            // in a group drawn into a render surface, not cut (more, never
+            // less): its clips may keep neither the document's axes nor
+            // its own.
+            let clips = if properties.effect == EffectNodeId::default() {
+                previous.property_trees.draw_clips(
+                    properties.clip,
+                    ClipNodeId::default(),
+                    properties.transform,
+                    properties.origin,
+                    ClipSpace::Document,
+                    &offsets,
+                )
+            } else {
+                DrawClips::default()
+            };
             let cut = clips.in_layer.map(|r| scale_rect(r, contents_scale));
             for rect in rects {
                 let mut content = scale_rect(*rect, contents_scale);
@@ -1199,21 +1214,6 @@ impl LayerTreeHostImpl {
         }
     }
 
-    /// How the clips around `properties`' layer are drawn, with the
-    /// containers at `offsets`.
-    fn layer_clips(
-        tree: &LayerTreeImpl,
-        offsets: &ScrollOffsets,
-        properties: &LayerProperties,
-    ) -> DrawClips {
-        tree.property_trees.draw_clips(
-            properties.clip,
-            properties.transform,
-            properties.origin,
-            offsets,
-        )
-    }
-
     /// `TileManager::PrepareTiles`: raster each tile near the viewport that
     /// has no resource yet, and let go of the ones far from it. "Near" is
     /// the interest rect: the visible rect grown by a viewport on each
@@ -1235,11 +1235,15 @@ impl LayerTreeHostImpl {
         };
         let _span = trace_event::trace_event!("TileManager::PrepareTiles");
         // What maps the target's pixels into each layer's content space
-        // (`None`: one scaled to nothing, not drawn).
+        // (`None`: one scaled to nothing, or in an effect not drawn).
+        let drawn = drawn_effects(&tree.property_trees);
         let from_target: Vec<Option<Transform>> = tree
             .layers
             .iter()
             .map(|layer| {
+                if drawn.get(layer.properties().effect.0) != Some(&true) {
+                    return None;
+                }
                 let contents_scale = layer.contents_scale(tree.device_scale_factor);
                 Transform::translate(-scroll.x, -scroll.y)
                     .then(&Self::content_to_document(
@@ -1589,14 +1593,19 @@ impl LayerTreeHostImpl {
         let viewport = RectF::from_size(tree.viewport_size.to_f32());
         let scroll = self.scroll_offset_in_pixels(tree);
         let offsets = self.drawn_offsets(tree);
-        let mut quads = Vec::new();
+        let scale = tree.device_scale_factor;
+        let drawing = Drawing {
+            tree,
+            offsets: &offsets,
+            scroll,
+            viewport,
+            groups: render_surfaces(tree),
+        };
         let mut resources = Vec::new();
-        // The picture layers drawn over the surface layers, front to back.
-        let mut over = Vec::new();
-        let mut shared_quad_states = vec![SharedQuadState::default()];
+        let mut passes = Vec::new();
+        let mut root = PassQuads::default();
         // `SurfaceLayerImpl::AppendQuads`: front to back, so the last
         // surface layer first, all of them over the root layer.
-        let scale = tree.device_scale_factor;
         for layer in tree.surface_layers.iter().rev() {
             let rect = RectF::new(
                 (layer.position.x * scale).round(),
@@ -1607,8 +1616,8 @@ impl LayerTreeHostImpl {
             // Rounded corners: a state of its own, which Viz gives the
             // surface's quads too.
             let shared_quad_state = if layer.corner_radius > 0.0 {
-                let index = shared_quad_states.len();
-                shared_quad_states.push(SharedQuadState {
+                let index = root.states.len();
+                root.states.push(SharedQuadState {
                     rounded_clip: Some(RRectF::uniform(rect, layer.corner_radius * scale)),
                     ..SharedQuadState::default()
                 });
@@ -1616,7 +1625,7 @@ impl LayerTreeHostImpl {
             } else {
                 0
             };
-            quads.push(DrawQuad {
+            root.quads.push(DrawQuad {
                 rect,
                 shared_quad_state,
                 material: Material::Surface {
@@ -1626,145 +1635,19 @@ impl LayerTreeHostImpl {
                 },
             });
         }
-        // `PictureLayerImpl::AppendQuads`, front to back too: the last
-        // layer first. Each layer's quads are in its content space, which
-        // its shared state's matrix maps into the target's (cc's draw
-        // transform), with the clips around it.
-        for layer in tree.layers.iter().rev() {
-            let properties = layer.properties();
-            let quads = if properties.over_surfaces {
-                &mut over
-            } else {
-                &mut quads
-            };
-            let contents_scale = layer.contents_scale(scale);
-            let to_target = Transform::translate(-scroll.x, -scroll.y).then(
-                &Self::content_to_document(tree, &offsets, &properties, scroll, contents_scale),
-            );
-            // Flattened (scaled to nothing): not drawn (cc skips it).
-            let Some(from_target) = to_target.inverse() else {
-                continue;
-            };
-            let visible = map_rect(&from_target, viewport);
-            let clips = Self::layer_clips(tree, &offsets, &properties);
-            let s = tree.device_scale_factor;
-            // The clips that keep the layer's axes but not the target's,
-            // in its content space: its quads are cut to them.
-            let cut = clips.in_layer.map(|r| scale_rect(r, contents_scale));
-            let cut_to = |rect: RectF| cut.map_or(rect, |cut| rect.intersect(&cut));
-            let index = shared_quad_states.len();
-            let state = |layer_rect: RectF| SharedQuadState {
-                quad_to_target_transform: to_target,
-                quad_layer_rect: Some(cut_to(layer_rect)),
-                clip_rect: clips
-                    .rect
-                    .map(|clip| clip.scale(s).offset(-scroll.x, -scroll.y)),
-                // A rounded one among the clips: Viz cuts the quads to its
-                // curves too.
-                rounded_clip: clips.rounded.map(|r| RRectF {
-                    rect: r.rect.scale(s).offset(-scroll.x, -scroll.y),
-                    radii: r
-                        .radii
-                        .map(|radius| SizeF::new(radius.width * s, radius.height * s)),
-                }),
-                ..SharedQuadState::default()
-            };
-            let layer = match layer {
-                LayerImpl::Picture(layer) => layer,
-                // `TextureLayerImpl::AppendQuads`: one quad, the snapshot
-                // scaled bilinearly into the layer's bounds (whole pixels
-                // where it is only moved, as its place is).
-                LayerImpl::Texture(layer) => {
-                    let Some((resource, _)) = &layer.resource else {
-                        continue;
-                    };
-                    let bounds = layer.layer.bounds;
-                    let size = SizeF::new(bounds.width * s, bounds.height * s);
-                    let rect = if to_target.as_translation().is_some() {
-                        RectF::new(0.0, 0.0, size.width.round(), size.height.round())
-                    } else {
-                        RectF::from_size(size)
-                    };
-                    let drawn = cut_to(rect);
-                    if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
-                        continue;
-                    }
-                    // All of the snapshot, or the part the cut leaves.
-                    let texels = resource.size.to_f32();
-                    let tex_coord_rect = if drawn == rect {
-                        RectF::from_size(texels)
-                    } else {
-                        let (across, down) =
-                            (texels.width / rect.width, texels.height / rect.height);
-                        RectF::new(
-                            (drawn.x - rect.x) * across,
-                            (drawn.y - rect.y) * down,
-                            drawn.width * across,
-                            drawn.height * down,
-                        )
-                    };
-                    shared_quad_states.push(state(rect));
-                    resources.push(resource.clone());
-                    quads.push(DrawQuad {
-                        rect: drawn,
-                        shared_quad_state: index,
-                        material: Material::Texture {
-                            resource_id: resource.id,
-                            tex_coord_rect,
-                            nearest_neighbor: false,
-                        },
-                    });
-                    continue;
-                }
-            };
-            let (width, height) = layer.tiling.content_size;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the content's size, an f32's rounded up in f64: back to the f32 it was"
-            )]
-            shared_quad_states.push(state(RectF::new(0.0, 0.0, width as f32, height as f32)));
-            for tile in layer.tiling.tiles.values() {
-                let Some(draw_info) = &tile.draw_info else {
-                    continue;
-                };
-                let drawn = cut_to(tile.content_rect);
-                if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
-                    continue;
-                }
-                let material = match draw_info {
-                    TileDrawInfo::Resource(resource, _) => {
-                        resources.push(resource.clone());
-                        // Sampled bilinearly where the layer is turned or
-                        // scaled (Viz samples the nearest texel where it is
-                        // drawn 1:1), the borders reaching the neighbors'
-                        // texels.
-                        let raster = tile.raster_rect;
-                        Material::Texture {
-                            resource_id: resource.id,
-                            tex_coord_rect: drawn.offset(-raster.x, -raster.y),
-                            nearest_neighbor: false,
-                        }
-                    }
-                    // Nothing to draw.
-                    TileDrawInfo::SolidColor(color) | TileDrawInfo::OutOfMemory(color)
-                        if color.a == 0 =>
-                    {
-                        continue;
-                    }
-                    TileDrawInfo::SolidColor(color) | TileDrawInfo::OutOfMemory(color) => {
-                        Material::SolidColor { color: *color }
-                    }
-                };
-                quads.push(DrawQuad {
-                    rect: drawn,
-                    shared_quad_state: index,
-                    material,
-                });
-            }
-        }
+        drawing.draw_group(
+            0,
+            &Target::root(scale, scroll),
+            &mut root,
+            &mut passes,
+            &mut resources,
+        );
+        let PassQuads {
+            mut quads,
+            mut over,
+            states,
+        } = root;
         over.append(&mut quads);
-        let mut quads = over;
-        fit_to_limits(&mut quads, &mut shared_quad_states);
         // What changed since the last frame drawn, where it is drawn now;
         // everything if anything moved.
         let drawn_at = (scroll, offsets);
@@ -1783,6 +1666,14 @@ impl LayerTreeHostImpl {
         };
         self.damage = Damage::None;
         self.drawn_at = Some(drawn_at);
+        passes.push(CompositorRenderPass {
+            id: RenderPassId(1),
+            output_rect: viewport,
+            damage_rect,
+            shared_quad_state_list: states,
+            quad_list: over,
+        });
+        fit_to_limits(&mut passes);
         let token = self.frame_tokens.get_next();
         let frame = CompositorFrame {
             metadata: CompositorFrameMetadata {
@@ -1791,13 +1682,7 @@ impl LayerTreeHostImpl {
                 root_background_color: tree.background_color,
             },
             resource_list: resources,
-            render_pass_list: vec![CompositorRenderPass {
-                id: RenderPassId(1),
-                output_rect: viewport,
-                damage_rect,
-                shared_quad_state_list: shared_quad_states,
-                quad_list: quads,
-            }],
+            render_pass_list: passes,
         };
         // What Viz takes: a frame that can't be right is the renderer's bad
         // message, which ends it. Only the browser's own UI embeds others'
@@ -1808,6 +1693,583 @@ impl LayerTreeHostImpl {
             "a quad or clip nowhere: {frame:?}"
         );
         Some(frame)
+    }
+}
+
+/// A group of what a frame draws into one pass: the root's, or an effect's
+/// render surface's (cc's `RenderSurfaceImpl`), its layers and the render
+/// surfaces in it in paint order.
+struct Group {
+    effect: EffectNodeId,
+    items: Vec<Item>,
+    /// The clip around all of it: those inside it, up to this one, are
+    /// drawn in its pass; this one and those around it, on its quad.
+    clip: ClipNodeId,
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    /// The tree's layer of this index.
+    Layer(usize),
+    /// The group of this index.
+    Surface(usize),
+}
+
+/// Which effects have render surfaces and what each draws, the root's
+/// group first (cc's `ComputeRenderSurfaceReason`, the conditional reasons
+/// as Blink's `UpdateConditionalRenderSurfaceReasons` has them): an effect
+/// controls the layers in it and the render surfaces, and what those
+/// without one in it control. One of opacity 0, and all in it, isn't
+/// drawn (cc's `EffectNode::is_drawn`).
+fn render_surfaces(tree: &LayerTreeImpl) -> Vec<Group> {
+    let effects = &tree.property_trees.effect;
+    let drawn = drawn_effects(&tree.property_trees);
+    let drawn_layer = |properties: &LayerProperties| drawn.get(properties.effect.0) == Some(&true);
+    let mut controls = vec![0_u32; effects.len()];
+    for layer in &tree.layers {
+        let properties = layer.properties();
+        if drawn_layer(&properties)
+            && let Some(count) = controls.get_mut(properties.effect.0)
+        {
+            *count = count.saturating_add(1);
+        }
+    }
+    let mut surface = vec![false; effects.len()];
+    // Children before their parents; the root draws into the frame's
+    // pass.
+    for (index, node) in effects.iter().enumerate().skip(1).rev() {
+        let count = controls.get(index).copied().unwrap_or(0);
+        let has = drawn.get(index) == Some(&true)
+            && match node.render_surface_reason {
+                None => false,
+                Some(RenderSurfaceReason::Opacity) => count >= 2,
+                Some(_) => count >= 1,
+            };
+        if let Some(at) = surface.get_mut(index) {
+            *at = has;
+        }
+        if let Some(parent) = node.parent.and_then(|p| controls.get_mut(p.0)) {
+            *parent = parent.saturating_add(if has { 1 } else { count });
+        }
+    }
+    // The groups, from the layers in paint order: each layer in its
+    // effects' render surfaces, outermost first. An effect's layers are one
+    // run (it is a stacking context, painted whole).
+    let mut groups = vec![Group {
+        effect: EffectNodeId::default(),
+        items: Vec::new(),
+        clip: ClipNodeId::default(),
+    }];
+    let mut open: Vec<usize> = vec![0];
+    for (index, layer) in tree.layers.iter().enumerate() {
+        let properties = layer.properties();
+        if !drawn_layer(&properties) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut at = Some(properties.effect);
+        while let Some(effect) = at {
+            if surface.get(effect.0) == Some(&true) {
+                chain.push(effect);
+            }
+            at = effects.get(effect.0).and_then(|node| node.parent);
+        }
+        chain.reverse();
+        let kept = open
+            .iter()
+            .skip(1)
+            .zip(&chain)
+            .take_while(|(group, effect)| groups.get(**group).is_some_and(|g| g.effect == **effect))
+            .count();
+        open.truncate(kept.saturating_add(1));
+        for &effect in chain.iter().skip(kept) {
+            debug_assert!(
+                !groups.iter().any(|g| g.effect == effect),
+                "an effect's layers aren't one run"
+            );
+            let group = groups.len();
+            groups.push(Group {
+                effect,
+                items: Vec::new(),
+                clip: ClipNodeId::default(),
+            });
+            if let Some(parent) = open.last().and_then(|g| groups.get_mut(*g)) {
+                parent.items.push(Item::Surface(group));
+            }
+            open.push(group);
+        }
+        if let Some(group) = open.last().and_then(|g| groups.get_mut(*g)) {
+            group.items.push(Item::Layer(index));
+        }
+    }
+    // Each render surface's clip: around its effect's and all in it; a
+    // group's children come after it.
+    let trees = &tree.property_trees;
+    for index in (1..groups.len()).rev() {
+        let Some(group) = groups.get(index) else {
+            continue;
+        };
+        let mut clip = effects
+            .get(group.effect.0)
+            .map_or(ClipNodeId::default(), |node| node.clip);
+        for item in &group.items {
+            let inner = match *item {
+                Item::Layer(layer) => tree.layers.get(layer).map(|l| l.properties().clip),
+                Item::Surface(child) => groups.get(child).map(|g| g.clip),
+            };
+            if let Some(inner) = inner {
+                clip = trees.common_clip(clip, inner);
+            }
+        }
+        if let Some(group) = groups.get_mut(index) {
+            group.clip = clip;
+        }
+    }
+    groups
+}
+
+/// Whether each effect is drawn: not of opacity 0, nor in one (cc's
+/// `EffectNode::is_drawn`); what is in one that isn't draws nothing, and
+/// has no tiles rastered.
+fn drawn_effects(trees: &PropertyTrees) -> Vec<bool> {
+    let mut drawn = vec![true; trees.effect.len()];
+    // A node's parent comes before it.
+    for (index, node) in trees.effect.iter().enumerate() {
+        let parent = node.parent.and_then(|p| drawn.get(p.0).copied());
+        if let Some(at) = drawn.get_mut(index) {
+            *at = node.opacity > 0.0 && parent.unwrap_or(true);
+        }
+    }
+    drawn
+}
+
+/// What a frame is drawn from.
+struct Drawing<'a> {
+    tree: &'a LayerTreeImpl,
+    offsets: &'a ScrollOffsets,
+    /// The viewport's scroll offset, physical pixels.
+    scroll: PointF,
+    viewport: RectF,
+    groups: Vec<Group>,
+}
+
+/// A pass's quads (front to back) and their states; the root's picture
+/// layers drawn over the surface layers apart.
+struct PassQuads {
+    quads: Vec<DrawQuad>,
+    over: Vec<DrawQuad>,
+    states: Vec<SharedQuadState>,
+}
+
+impl Default for PassQuads {
+    fn default() -> Self {
+        Self {
+            quads: Vec::new(),
+            over: Vec::new(),
+            states: vec![SharedQuadState::default()],
+        }
+    }
+}
+
+/// Where a pass is drawn from (cc's render surface's draw transform and
+/// clip): what maps its pixels into the document's physical pixels and
+/// back, and how clips are mapped into it.
+#[derive(Clone, Copy)]
+struct Target {
+    to_document: Transform,
+    from_document: Transform,
+    /// Where clips are mapped from ([`DrawClips`]): the document's CSS px,
+    /// then scaled by `scale` and moved back by `offset`; or its effect's
+    /// space, then scaled by `scale`.
+    space: ClipSpace,
+    scale: Vector2dF,
+    offset: PointF,
+}
+
+impl Target {
+    /// The frame's pass: the viewport, scrolled by `scroll`.
+    fn root(scale: f32, scroll: PointF) -> Self {
+        Self {
+            to_document: Transform::translate(scroll.x, scroll.y),
+            from_document: Transform::translate(-scroll.x, -scroll.y),
+            space: ClipSpace::Document,
+            scale: Vector2dF::new(scale, scale),
+            offset: scroll,
+        }
+    }
+
+    /// An effect's render surface (cc's `RenderSurfaceImpl`): in its
+    /// space, scaled to the screen by its scale along each axis (cc's
+    /// surface contents scale); one only moved, the document's pixels
+    /// moved by whole ones, so what is in it is drawn 1:1. `None` where it
+    /// is flattened.
+    fn surface(drawing: &Drawing<'_>, effect: &EffectNode) -> Option<Self> {
+        let scale = drawing.tree.device_scale_factor;
+        let to_document = drawing
+            .tree
+            .property_trees
+            .to_document(effect.transform, drawing.offsets);
+        if let Some(at) = to_document.as_translation() {
+            let offset = PointF::new((at.x * scale).round(), (at.y * scale).round());
+            return Some(Self {
+                to_document: Transform::translate(offset.x, offset.y),
+                from_document: Transform::translate(-offset.x, -offset.y),
+                space: ClipSpace::Document,
+                scale: Vector2dF::new(scale, scale),
+                offset,
+            });
+        }
+        let screen = Transform::scale(scale, scale).then(&to_document);
+        let contents = screen.scale_components_2d();
+        if !(contents.x > 0.0 && contents.y > 0.0) {
+            return None;
+        }
+        let to_document = screen.then(&Transform::scale(1.0 / contents.x, 1.0 / contents.y));
+        Some(Self {
+            from_document: to_document.inverse()?,
+            to_document,
+            space: ClipSpace::Node(effect.transform),
+            scale: contents,
+            offset: PointF::new(0.0, 0.0),
+        })
+    }
+
+    /// `rect` of its clip space in its pixels (exactly, where the space is
+    /// the document's).
+    fn rect(&self, rect: RectF) -> RectF {
+        match self.space {
+            ClipSpace::Document => rect
+                .scale(self.scale.x)
+                .offset(-self.offset.x, -self.offset.y),
+            ClipSpace::Node(_) => scale_rect(rect, self.scale),
+        }
+    }
+
+    fn rrect(&self, rrect: RRectF) -> RRectF {
+        RRectF {
+            rect: self.rect(rrect.rect),
+            radii: rrect
+                .radii
+                .map(|r| SizeF::new(r.width * self.scale.x, r.height * self.scale.y)),
+        }
+    }
+}
+
+/// The whole pixels `content` covers, a side at most the largest texture:
+/// a render surface's output rect. `None` if it covers none.
+fn pass_rect(content: RectF) -> Option<RectF> {
+    let rect = content.enclosing();
+    let finite = [rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|v| v.is_finite());
+    if !finite || rect.is_empty() {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "MAX_TEXTURE_SIZE, 16384, is an f32 exactly"
+    )]
+    let max = protocol::viz::MAX_TEXTURE_SIZE as f32;
+    Some(RectF::new(
+        rect.x,
+        rect.y,
+        rect.width.min(max),
+        rect.height.min(max),
+    ))
+}
+
+impl Drawing<'_> {
+    /// The opacity of the effects from `from` up to `to` (not with it),
+    /// those without render surfaces between: what a quad drawn into
+    /// `to`'s pass is faded by.
+    fn opacity_between(&self, from: EffectNodeId, to: EffectNodeId) -> f32 {
+        let effects = &self.tree.property_trees.effect;
+        let mut opacity = 1.0;
+        let mut at = Some(from);
+        while let Some(effect) = at
+            && effect != to
+        {
+            let node = effects.get(effect.0);
+            opacity *= node.map_or(1.0, |node| node.opacity);
+            at = node.and_then(|node| node.parent);
+        }
+        opacity
+    }
+
+    /// Appends the quads of `group` (of `self.groups`), front to back, to
+    /// `out`, drawn from `target`: its layers' (`PictureLayerImpl::
+    /// AppendQuads`, `TextureLayerImpl::AppendQuads`), and a quad for each
+    /// render surface in it, whose pass goes into `passes` first. What it
+    /// draws, in `target`'s pixels.
+    fn draw_group(
+        &self,
+        index: usize,
+        target: &Target,
+        out: &mut PassQuads,
+        passes: &mut Vec<CompositorRenderPass>,
+        resources: &mut Vec<TransferableResource>,
+    ) -> RectF {
+        let mut content = RectF::default();
+        let Some(group) = self.groups.get(index) else {
+            return content;
+        };
+        let add = |content: &mut RectF, rect: RectF, clip: Option<RectF>| {
+            let rect = clip.map_or(rect, |clip| rect.intersect(&clip));
+            if !rect.is_empty() {
+                *content = if content.is_empty() {
+                    rect
+                } else {
+                    content.union(&rect)
+                };
+            }
+        };
+        for item in group.items.iter().rev() {
+            match *item {
+                Item::Layer(layer) => {
+                    let Some(layer) = self.tree.layers.get(layer) else {
+                        continue;
+                    };
+                    let drawn = self.draw_layer(layer, group, target, index == 0, out, resources);
+                    if let Some((rect, clip)) = drawn {
+                        add(&mut content, rect, clip);
+                    }
+                }
+                Item::Surface(child) => {
+                    let drawn = self.draw_surface(child, group, target, out, passes, resources);
+                    if let Some((rect, clip)) = drawn {
+                        add(&mut content, rect, clip);
+                    }
+                }
+            }
+        }
+        content
+    }
+
+    /// Appends `layer`'s quads, drawn from `target` into `group`'s pass
+    /// (over the surface layers if `root` and it asks to be), to `out`.
+    /// What they cover in `target`'s pixels, and the scissor they are cut
+    /// to there.
+    fn draw_layer(
+        &self,
+        layer: &LayerImpl,
+        group: &Group,
+        target: &Target,
+        root: bool,
+        out: &mut PassQuads,
+        resources: &mut Vec<TransferableResource>,
+    ) -> Option<(RectF, Option<RectF>)> {
+        let tree = self.tree;
+        let scale = tree.device_scale_factor;
+        let properties = layer.properties();
+        let quads = if root && properties.over_surfaces {
+            &mut out.over
+        } else {
+            &mut out.quads
+        };
+        let contents_scale = layer.contents_scale(scale);
+        let to_document = LayerTreeHostImpl::content_to_document(
+            tree,
+            self.offsets,
+            &properties,
+            self.scroll,
+            contents_scale,
+        );
+        // Where it is on the screen: what of it is seen.
+        let on_screen = Transform::translate(-self.scroll.x, -self.scroll.y).then(&to_document);
+        // Flattened (scaled to nothing): not drawn (cc skips it).
+        let from_screen = on_screen.inverse()?;
+        let visible = map_rect(&from_screen, self.viewport);
+        let to_target = target.from_document.then(&to_document);
+        let clips = tree.property_trees.draw_clips(
+            properties.clip,
+            group.clip,
+            properties.transform,
+            properties.origin,
+            target.space,
+            self.offsets,
+        );
+        // The clips that keep the layer's axes but not the target's, in
+        // its content space: its quads are cut to them.
+        let cut = clips.in_layer.map(|r| scale_rect(r, contents_scale));
+        let cut_to = |rect: RectF| cut.map_or(rect, |cut| rect.intersect(&cut));
+        let clip_rect = clips.rect.map(|clip| target.rect(clip));
+        let index = out.states.len();
+        let state = |layer_rect: RectF| SharedQuadState {
+            quad_to_target_transform: to_target,
+            quad_layer_rect: Some(cut_to(layer_rect)),
+            clip_rect,
+            // A rounded one among the clips: Viz cuts the quads to its
+            // curves too.
+            rounded_clip: clips.rounded.map(|r| target.rrect(r)),
+            opacity: self.opacity_between(properties.effect, group.effect),
+        };
+        let layer = match layer {
+            LayerImpl::Picture(layer) => layer,
+            // `TextureLayerImpl::AppendQuads`: one quad, the snapshot
+            // scaled bilinearly into the layer's bounds (whole pixels
+            // where it is only moved, as its place is).
+            LayerImpl::Texture(layer) => {
+                let (resource, _) = layer.resource.as_ref()?;
+                let bounds = layer.layer.bounds;
+                let size = SizeF::new(bounds.width * scale, bounds.height * scale);
+                let rect = if to_target.as_translation().is_some() {
+                    RectF::new(0.0, 0.0, size.width.round(), size.height.round())
+                } else {
+                    RectF::from_size(size)
+                };
+                let drawn = cut_to(rect);
+                if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
+                    return None;
+                }
+                // All of the snapshot, or the part the cut leaves.
+                let texels = resource.size.to_f32();
+                let tex_coord_rect = if drawn == rect {
+                    RectF::from_size(texels)
+                } else {
+                    let (across, down) = (texels.width / rect.width, texels.height / rect.height);
+                    RectF::new(
+                        (drawn.x - rect.x) * across,
+                        (drawn.y - rect.y) * down,
+                        drawn.width * across,
+                        drawn.height * down,
+                    )
+                };
+                out.states.push(state(rect));
+                resources.push(resource.clone());
+                quads.push(DrawQuad {
+                    rect: drawn,
+                    shared_quad_state: index,
+                    material: Material::Texture {
+                        resource_id: resource.id,
+                        tex_coord_rect,
+                        nearest_neighbor: false,
+                    },
+                });
+                return Some((map_rect(&to_target, drawn), clip_rect));
+            }
+        };
+        let (width, height) = layer.tiling.content_size;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the content's size, an f32's rounded up in f64: back to the f32 it was"
+        )]
+        out.states
+            .push(state(RectF::new(0.0, 0.0, width as f32, height as f32)));
+        let mut covered: Option<RectF> = None;
+        for tile in layer.tiling.tiles.values() {
+            let Some(draw_info) = &tile.draw_info else {
+                continue;
+            };
+            let drawn = cut_to(tile.content_rect);
+            if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
+                continue;
+            }
+            let material = match draw_info {
+                TileDrawInfo::Resource(resource, _) => {
+                    resources.push(resource.clone());
+                    // Sampled bilinearly where the layer is turned or
+                    // scaled (Viz samples the nearest texel where it is
+                    // drawn 1:1), the borders reaching the neighbors'
+                    // texels.
+                    let raster = tile.raster_rect;
+                    Material::Texture {
+                        resource_id: resource.id,
+                        tex_coord_rect: drawn.offset(-raster.x, -raster.y),
+                        nearest_neighbor: false,
+                    }
+                }
+                // Nothing to draw.
+                TileDrawInfo::SolidColor(color) | TileDrawInfo::OutOfMemory(color)
+                    if color.a == 0 =>
+                {
+                    continue;
+                }
+                TileDrawInfo::SolidColor(color) | TileDrawInfo::OutOfMemory(color) => {
+                    Material::SolidColor { color: *color }
+                }
+            };
+            covered = Some(covered.map_or(drawn, |c| c.union(&drawn)));
+            quads.push(DrawQuad {
+                rect: drawn,
+                shared_quad_state: index,
+                material,
+            });
+        }
+        covered.map(|covered| (map_rect(&to_target, covered), clip_rect))
+    }
+
+    /// Draws the render surface of group `index` (in `parent`, drawn from
+    /// `target`) into a pass of its own, which goes into `passes`, and
+    /// appends the quad drawing it to `out`. What that quad covers in
+    /// `target`'s pixels, and the scissor it is cut to there.
+    fn draw_surface(
+        &self,
+        index: usize,
+        parent: &Group,
+        target: &Target,
+        out: &mut PassQuads,
+        passes: &mut Vec<CompositorRenderPass>,
+        resources: &mut Vec<TransferableResource>,
+    ) -> Option<(RectF, Option<RectF>)> {
+        let trees = &self.tree.property_trees;
+        let group = self.groups.get(index)?;
+        let effect = trees.effect.get(group.effect.0)?;
+        let surface = Target::surface(self, effect)?;
+        let mut drawn = PassQuads::default();
+        let content = self.draw_group(index, &surface, &mut drawn, passes, resources);
+        let output_rect = pass_rect(content)?;
+        // Its effect's own: Viz keeps its texture while frames have it.
+        let id =
+            RenderPassId(u64::try_from(group.effect.0).map_or(u64::MAX, |e| e.saturating_add(2)));
+        passes.push(CompositorRenderPass {
+            id,
+            output_rect,
+            damage_rect: output_rect,
+            shared_quad_state_list: drawn.states,
+            quad_list: drawn.quads,
+        });
+        let to_target = target.from_document.then(&surface.to_document);
+        let clips = trees.draw_clips(
+            group.clip,
+            parent.clip,
+            effect.transform,
+            PointF::new(0.0, 0.0),
+            target.space,
+            self.offsets,
+        );
+        // Those that keep its axes but not the target's: in its pixels.
+        let effect_to_surface = surface
+            .from_document
+            .then(&Transform::scale(
+                self.tree.device_scale_factor,
+                self.tree.device_scale_factor,
+            ))
+            .then(&trees.to_document(effect.transform, self.offsets));
+        let rect = match clips.in_layer {
+            Some(cut) => output_rect.intersect(&map_rect(&effect_to_surface, cut)),
+            None => output_rect,
+        };
+        if rect.is_empty() {
+            return None;
+        }
+        let clip_rect = clips.rect.map(|clip| target.rect(clip));
+        let index = out.states.len();
+        out.states.push(SharedQuadState {
+            quad_to_target_transform: to_target,
+            quad_layer_rect: Some(rect),
+            clip_rect,
+            rounded_clip: clips.rounded.map(|r| target.rrect(r)),
+            opacity: effect.opacity
+                * effect
+                    .parent
+                    .map_or(1.0, |p| self.opacity_between(p, parent.effect)),
+        });
+        out.quads.push(DrawQuad {
+            rect,
+            shared_quad_state: index,
+            material: Material::RenderPass { render_pass_id: id },
+        });
+        Some((map_rect(&to_target, rect), clip_rect))
     }
 }
 
@@ -1856,32 +2318,47 @@ fn ideal_contents_scale(
 /// out (Chromium has no such limit: it draws no quads of one buffer), and
 /// a state no quad left is of goes, so there are no more of them than
 /// quads, and one.
-fn fit_to_limits(quads: &mut Vec<DrawQuad>, states: &mut Vec<SharedQuadState>) {
+fn fit_to_limits(passes: &mut [CompositorRenderPass]) {
     use protocol::viz::MAX_QUADS;
-    if quads.len() <= MAX_QUADS && states.len() <= MAX_QUADS.saturating_add(1) {
+    let (quads, states) = passes.iter().fold((0_usize, 0_usize), |(q, s), pass| {
+        (
+            q.saturating_add(pass.quad_list.len()),
+            s.saturating_add(pass.shared_quad_state_list.len()),
+        )
+    });
+    if quads <= MAX_QUADS && states <= MAX_QUADS.saturating_add(1) {
         return;
     }
     tracing::warn!(
-        quads = quads.len(),
-        states = states.len(),
+        quads,
+        states,
         "compositor: more quads than Viz takes: the ones furthest back are left out"
     );
-    quads.truncate(MAX_QUADS);
-    let mut kept: Vec<SharedQuadState> = vec![SharedQuadState::default()];
-    let mut moved = HashMap::new();
-    for quad in quads.iter_mut() {
-        let at = *moved.entry(quad.shared_quad_state).or_insert_with(|| {
-            kept.push(
-                states
-                    .get(quad.shared_quad_state)
-                    .copied()
-                    .unwrap_or_default(),
-            );
-            kept.len().saturating_sub(1)
-        });
-        quad.shared_quad_state = at;
+    // What each pass may keep, in the frame's order: the root last, so the
+    // passes it draws keep theirs first.
+    let (mut quads_left, mut states_left) = (MAX_QUADS, MAX_QUADS.saturating_add(1));
+    for pass in passes.iter_mut() {
+        let quads = &mut pass.quad_list;
+        let states = &mut pass.shared_quad_state_list;
+        quads.truncate(quads_left.min(states_left.saturating_sub(1)));
+        let mut kept: Vec<SharedQuadState> = vec![SharedQuadState::default()];
+        let mut moved = HashMap::new();
+        for quad in quads.iter_mut() {
+            let at = *moved.entry(quad.shared_quad_state).or_insert_with(|| {
+                kept.push(
+                    states
+                        .get(quad.shared_quad_state)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+                kept.len().saturating_sub(1)
+            });
+            quad.shared_quad_state = at;
+        }
+        quads_left = quads_left.saturating_sub(quads.len());
+        states_left = states_left.saturating_sub(kept.len());
+        *states = kept;
     }
-    *states = kept;
 }
 
 /// A tile to raster, as [`assign_tile_memory`] looked at it.
@@ -2310,7 +2787,22 @@ mod tests {
             .collect();
         let before = quads.clone();
         let had = states.clone();
-        super::fit_to_limits(&mut quads, &mut states);
+        // One pass of them.
+        let fit = |quads: &mut Vec<DrawQuad>, states: &mut Vec<SharedQuadState>| {
+            let area = RectF::new(0.0, 0.0, 8.0, 8.0);
+            let mut passes = [CompositorRenderPass {
+                id: RenderPassId(1),
+                output_rect: area,
+                damage_rect: area,
+                shared_quad_state_list: std::mem::take(states),
+                quad_list: std::mem::take(quads),
+            }];
+            super::fit_to_limits(&mut passes);
+            let [pass] = passes;
+            *quads = pass.quad_list;
+            *states = pass.shared_quad_state_list;
+        };
+        fit(&mut quads, &mut states);
         assert_eq!(quads.len(), MAX_QUADS);
         for (kept, was) in quads.iter().zip(&before) {
             assert_eq!(kept.rect, was.rect);
@@ -2338,7 +2830,7 @@ mod tests {
         // quads stay, each with its state.
         let mut quads = before[..3].to_vec();
         let mut states = had.clone();
-        super::fit_to_limits(&mut quads, &mut states);
+        fit(&mut quads, &mut states);
         assert_eq!(quads.len(), 3);
         assert!(states.len() <= 4, "{} states", states.len());
         for (kept, was) in quads.iter().zip(&before) {
@@ -2353,7 +2845,7 @@ mod tests {
             quad.shared_quad_state = 7;
         }
         let (quads_were, states_were) = (quads.clone(), states.clone());
-        super::fit_to_limits(&mut quads, &mut states);
+        fit(&mut quads, &mut states);
         assert_eq!(quads, quads_were);
         assert_eq!(states, states_were);
     }
@@ -2947,6 +3439,7 @@ mod tests {
                 origin: gfx::PointF::new(0.0, 50.0),
                 fixed: false,
                 over_surfaces: false,
+                ..Default::default()
             },
         };
         host.set_layers(vec![document, container], trees);
@@ -4771,5 +5264,479 @@ mod tests {
             damage(&frames.lock().unwrap()[1]),
             RectF::new(20.0, 40.0, 8.0, 4.0)
         );
+    }
+
+    /// An effect after the root (`parent` its index), in the document's
+    /// space and clip.
+    fn effect(
+        parent: usize,
+        opacity: f32,
+        reason: Option<crate::RenderSurfaceReason>,
+    ) -> crate::EffectNode {
+        crate::EffectNode {
+            parent: Some(crate::EffectNodeId(parent)),
+            transform: TransformNodeId(0),
+            clip: ClipNodeId(0),
+            opacity,
+            render_surface_reason: reason,
+        }
+    }
+
+    /// 100 x 100 of `color` at `x` (a transform node of its own, after the
+    /// root's and `trees`' others), in `effect`.
+    fn layer_in(
+        trees: &mut PropertyTrees,
+        id: u32,
+        x: f32,
+        effect: usize,
+        color: Color,
+    ) -> PictureLayer {
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::translate(x, 0.0),
+            scroll: None,
+            sticky: None,
+        });
+        PictureLayer {
+            id: LayerId(id),
+            bounds: SizeF::new(100.0, 100.0),
+            display_list: solid(100.0, 100.0, color),
+            contents_opaque: false,
+            invalidation: None,
+            properties: LayerProperties {
+                transform: TransformNodeId(trees.transform.len() - 1),
+                effect: crate::EffectNodeId(effect),
+                ..Default::default()
+            },
+            ..document_layer(id, 100.0, color, None)
+        }
+    }
+
+    /// `layers` drawn on a 200 x 200 viewport, under `trees`: the frame.
+    fn drawn(trees: PropertyTrees, layers: Vec<PictureLayer>) -> CompositorFrame {
+        let (mut host, frames) = host();
+        viewport(&mut host);
+        host.set_layers(layers, trees);
+        host.composite();
+        frames.lock().unwrap().last().unwrap().clone()
+    }
+
+    /// The states of `pass`'s quads, in the order of its quads.
+    fn states(pass: &protocol::viz::CompositorRenderPass) -> Vec<protocol::viz::SharedQuadState> {
+        pass.quad_list
+            .iter()
+            .map(|q| pass.shared_quad_state_list[q.shared_quad_state])
+            .collect()
+    }
+
+    /// The pass a quad draws, if it draws one.
+    fn pass_drawn(quad: &protocol::viz::DrawQuad) -> Option<protocol::viz::RenderPassId> {
+        match quad.material {
+            Material::RenderPass { render_pass_id } => Some(render_pass_id),
+            _ => None,
+        }
+    }
+
+    /// A group's opacity over two layers, which overlap, is a render
+    /// surface (Blink's conditional reason, kept): their quads go into a
+    /// pass of its own, unfaded, which one quad of the root's draws faded,
+    /// where they are, 1:1.
+    #[test]
+    fn an_opacity_over_two_layers_is_a_render_surface() {
+        use crate::RenderSurfaceReason::Opacity;
+        let mut trees = PropertyTrees::default();
+        trees.effect.push(effect(0, 0.5, Some(Opacity)));
+        let layers = vec![
+            layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0)),
+            layer_in(&mut trees, 2, 50.0, 1, Color::rgb(0, 128, 0)),
+        ];
+        let frame = drawn(trees, layers);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes: {:?}", frame.render_pass_list);
+        };
+        assert_eq!(surface.output_rect, RectF::new(0.0, 0.0, 150.0, 100.0));
+        assert!(!surface.quad_list.is_empty());
+        assert!(states(surface).iter().all(|s| s.opacity == 1.0));
+        let [quad] = &root.quad_list[..] else {
+            panic!("one quad: {:?}", root.quad_list);
+        };
+        assert_eq!(pass_drawn(quad), Some(surface.id));
+        assert_eq!(quad.rect, surface.output_rect);
+        let state = states(root)[0];
+        assert_eq!(state.opacity, 0.5);
+        assert_eq!(state.quad_to_target_transform, gfx::Transform::IDENTITY);
+        assert_eq!(frame.check(false), Ok(()));
+    }
+
+    /// An opacity over one layer is that layer's quads' (Blink's
+    /// conditional reason, dropped): no pass of its own. Over one render
+    /// surface, it is that one's quad's, with its own.
+    #[test]
+    fn an_opacity_over_one_layer_or_surface_fades_its_quads() {
+        use crate::RenderSurfaceReason::Opacity;
+        let mut trees = PropertyTrees::default();
+        trees.effect.push(effect(0, 0.5, Some(Opacity)));
+        let layers = vec![layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0))];
+        let frame = drawn(trees, layers);
+        assert_eq!(frame.render_pass_list.len(), 1);
+        let root = &frame.render_pass_list[0];
+        assert!(!root.quad_list.is_empty());
+        assert!(states(root).iter().all(|s| s.opacity == 0.5));
+
+        let mut trees = PropertyTrees::default();
+        trees.effect.push(effect(0, 0.5, Some(Opacity)));
+        trees.effect.push(effect(1, 0.5, Some(Opacity)));
+        let layers = vec![
+            layer_in(&mut trees, 1, 0.0, 2, Color::rgb(0, 128, 0)),
+            layer_in(&mut trees, 2, 50.0, 2, Color::rgb(0, 128, 0)),
+        ];
+        let frame = drawn(trees, layers);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes: {:?}", frame.render_pass_list);
+        };
+        assert!(states(surface).iter().all(|s| s.opacity == 1.0));
+        assert_eq!(pass_drawn(&root.quad_list[0]), Some(surface.id));
+        assert_eq!(states(root)[0].opacity, 0.25);
+    }
+
+    /// An effect of opacity 0, and all in it, draws nothing, and has no
+    /// tiles rastered (cc's `EffectNode::is_drawn`).
+    #[test]
+    fn an_effect_of_opacity_zero_draws_nothing() {
+        use crate::RenderSurfaceReason::Opacity;
+        let mut trees = PropertyTrees::default();
+        trees.effect.push(effect(0, 0.0, Some(Opacity)));
+        trees.effect.push(effect(1, 1.0, None));
+        let layers = vec![
+            layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0)),
+            layer_in(&mut trees, 2, 50.0, 2, Color::rgb(0, 128, 0)),
+        ];
+        let (mut host, frames) = host();
+        viewport(&mut host);
+        host.set_layers(layers, trees);
+        host.composite();
+        assert_eq!(host.host_impl().tiles_prepared().rastered, 0);
+        let frames = frames.lock().unwrap();
+        let frame = frames.last().unwrap();
+        assert_eq!(frame.render_pass_list.len(), 1);
+        assert!(frame.render_pass_list[0].quad_list.is_empty());
+    }
+
+    /// A layer's clips inside its render surface (up to its effect's clip)
+    /// are drawn in the surface's pass; the effect's clip and those around
+    /// it, on the surface's quad. A layer that escapes the effect's clip (a
+    /// fixed box its scroller's) takes the surface's clip out to the one
+    /// around both: the clip it escapes is on the other layer, in the pass.
+    #[test]
+    fn a_surfaces_clips_are_its_effects_and_those_around() {
+        use crate::RenderSurfaceReason::Opacity;
+        let mut trees = PropertyTrees::default();
+        let around = RectF::new(0.0, 0.0, 180.0, 180.0);
+        let inner = RectF::new(10.0, 10.0, 60.0, 60.0);
+        for (parent, rect) in [(0, around), (1, inner)] {
+            trees.clip.push(ClipNode {
+                parent: Some(ClipNodeId(parent)),
+                transform: TransformNodeId(0),
+                rect: Some(rect),
+                radii: Default::default(),
+            });
+        }
+        let mut faded = effect(0, 0.5, Some(Opacity));
+        faded.clip = ClipNodeId(1);
+        trees.effect.push(faded);
+        let mut first = layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0));
+        first.properties.clip = ClipNodeId(2);
+        let mut second = layer_in(&mut trees, 2, 50.0, 1, Color::rgb(0, 128, 0));
+        second.properties.clip = ClipNodeId(1);
+        let frame = drawn(trees.clone(), vec![first.clone(), second]);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes");
+        };
+        // In the pass: the inner clip on the first; on its quad, the clip
+        // around.
+        let clips: Vec<Option<RectF>> = states(surface).iter().map(|s| s.clip_rect).collect();
+        assert!(clips.contains(&Some(inner)), "{clips:?}");
+        assert!(clips.contains(&None), "{clips:?}");
+        assert_eq!(states(root)[0].clip_rect, Some(around));
+
+        // The second escapes the clip around (as a fixed box escapes its
+        // scroller's): that one is in the pass, on the first, none on the
+        // quad.
+        let mut escaping = layer_in(&mut trees, 2, 50.0, 1, Color::rgb(0, 128, 0));
+        escaping.properties.clip = ClipNodeId(0);
+        let frame = drawn(trees, vec![first, escaping]);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes");
+        };
+        let clips: Vec<Option<RectF>> = states(surface).iter().map(|s| s.clip_rect).collect();
+        assert!(clips.contains(&Some(inner)), "{clips:?}");
+        assert!(clips.contains(&None), "{clips:?}");
+        assert_eq!(states(root)[0].clip_rect, None);
+    }
+
+    /// Two rounded clips: the layer's quads take the inner one, and the
+    /// render surface of the effect synthesized at the outer one (Blink's
+    /// `kRoundedCorner`), whose clip it is, the outer one on its quad.
+    #[test]
+    fn a_rounded_corner_effect_cuts_its_surfaces_quad() {
+        use crate::RenderSurfaceReason::RoundedCorner;
+        let mut trees = PropertyTrees::default();
+        let outer = gfx::RRectF::uniform(RectF::new(0.0, 0.0, 150.0, 100.0), 10.0);
+        let inner = gfx::RRectF::uniform(RectF::new(10.0, 10.0, 80.0, 80.0), 5.0);
+        for (parent, rrect) in [(0, outer), (1, inner)] {
+            trees.clip.push(ClipNode {
+                parent: Some(ClipNodeId(parent)),
+                transform: TransformNodeId(0),
+                rect: Some(rrect.rect),
+                radii: rrect.radii,
+            });
+        }
+        let mut rounded = effect(0, 1.0, Some(RoundedCorner));
+        rounded.clip = ClipNodeId(1);
+        trees.effect.push(rounded);
+        let mut layer = layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0));
+        layer.properties.clip = ClipNodeId(2);
+        let frame = drawn(trees, vec![layer]);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes: {:?}", frame.render_pass_list);
+        };
+        assert!(
+            states(surface)
+                .iter()
+                .all(|s| s.rounded_clip == Some(inner)),
+            "{:?}",
+            states(surface)
+        );
+        assert_eq!(states(root)[0].rounded_clip, Some(outer));
+    }
+
+    /// A clip turned off the document's axes and the layer's, around a
+    /// layer: the effect synthesized at it (Blink's `kClipAxisAlignment`)
+    /// has a render surface in its space, where it is a rect, the pass's
+    /// scissor; the surface's quad is turned.
+    #[test]
+    fn a_clip_axis_alignment_effect_draws_the_clip_in_its_space() {
+        use crate::RenderSurfaceReason::ClipAxisAlignment;
+        let mut trees = PropertyTrees::default();
+        let turned = gfx::Transform::translate(100.0, 20.0).then(&gfx::Transform::rotate(30.0));
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: turned,
+            scroll: None,
+            sticky: None,
+        });
+        let clip = RectF::new(0.0, 0.0, 50.0, 50.0);
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(1),
+            rect: Some(clip),
+            radii: Default::default(),
+        });
+        let mut synthesized = effect(0, 1.0, Some(ClipAxisAlignment));
+        synthesized.transform = TransformNodeId(1);
+        trees.effect.push(synthesized);
+        // A layer turned the other way in it: the clip keeps neither its
+        // axes nor the document's.
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: gfx::Transform::rotate(-60.0),
+            scroll: None,
+            sticky: None,
+        });
+        let layer = PictureLayer {
+            properties: LayerProperties {
+                transform: TransformNodeId(2),
+                clip: ClipNodeId(1),
+                effect: crate::EffectNodeId(1),
+                ..Default::default()
+            },
+            ..layer_in(
+                &mut PropertyTrees::default(),
+                1,
+                0.0,
+                0,
+                Color::rgb(0, 128, 0),
+            )
+        };
+        let frame = drawn(trees, vec![layer]);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes: {:?}", frame.render_pass_list);
+        };
+        let near = |a: RectF, b: RectF| {
+            [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+                .iter()
+                .all(|d| d.abs() < 1e-3)
+        };
+        for state in states(surface) {
+            let scissor = state.clip_rect.expect("the clip, a scissor");
+            assert!(near(scissor, clip), "{scissor:?}");
+        }
+        let to_target = states(root)[0].quad_to_target_transform;
+        let corner = to_target.map_point(gfx::PointF::new(0.0, 0.0));
+        assert!((corner.x - 100.0).abs() < 1e-3 && (corner.y - 20.0).abs() < 1e-3);
+        assert!(!to_target.preserves_2d_axis_alignment());
+    }
+
+    /// A render surface only moved, by part of a pixel, is the document's
+    /// pixels moved by whole ones: what is in it, and its quad, are drawn
+    /// 1:1 on whole pixels.
+    #[test]
+    fn a_surface_only_moved_is_drawn_one_to_one() {
+        use crate::RenderSurfaceReason::Opacity;
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::translate(10.5, 20.25),
+            scroll: None,
+            sticky: None,
+        });
+        let mut faded = effect(0, 0.5, Some(Opacity));
+        faded.transform = TransformNodeId(1);
+        trees.effect.push(faded);
+        let mut layers = vec![
+            layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0)),
+            layer_in(&mut trees, 2, 50.0, 1, Color::rgb(0, 128, 0)),
+        ];
+        for layer in &mut layers {
+            let node = layer.properties.transform.0;
+            trees.transform[node].parent = Some(TransformNodeId(1));
+        }
+        let frame = drawn(trees, layers);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes");
+        };
+        let whole = |t: gfx::Transform| {
+            t.as_translation()
+                .is_some_and(|at| at.x.fract() == 0.0 && at.y.fract() == 0.0)
+        };
+        assert!(
+            states(surface)
+                .iter()
+                .all(|s| whole(s.quad_to_target_transform))
+        );
+        assert!(whole(states(root)[0].quad_to_target_transform));
+        // The first layer at the surface's corner; the surface where the
+        // layer would be drawn alone, at the pixel nearest (10.5, 20.25).
+        let corner = surface
+            .quad_list
+            .iter()
+            .map(|q| drawn_at(surface, q))
+            .fold((f32::MAX, f32::MAX), |(x, y), r| (x.min(r.x), y.min(r.y)));
+        assert_eq!(corner, (0.0, 0.0));
+        let placed = drawn_at(root, &root.quad_list[0]);
+        assert_eq!((placed.x, placed.y), (11.0, 20.0));
+    }
+
+    /// Render surfaces side by side, and one in another: a pass each, each
+    /// before the pass drawing it.
+    #[test]
+    fn render_surfaces_side_by_side_and_inside_are_a_pass_each() {
+        use crate::RenderSurfaceReason::Opacity;
+        let mut trees = PropertyTrees::default();
+        trees.effect.push(effect(0, 0.5, Some(Opacity)));
+        trees.effect.push(effect(0, 0.5, Some(Opacity)));
+        trees.effect.push(effect(2, 0.5, Some(Opacity)));
+        let green = Color::rgb(0, 128, 0);
+        let layers = vec![
+            layer_in(&mut trees, 1, 0.0, 1, green),
+            layer_in(&mut trees, 2, 10.0, 1, green),
+            layer_in(&mut trees, 3, 20.0, 2, green),
+            layer_in(&mut trees, 4, 30.0, 3, green),
+            layer_in(&mut trees, 5, 40.0, 3, green),
+        ];
+        let frame = drawn(trees, layers);
+        assert_eq!(frame.check(false), Ok(()));
+        let ids: Vec<protocol::viz::RenderPassId> =
+            frame.render_pass_list.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        // The root draws the first two; the second draws the third.
+        let root = frame.render_pass_list.last().unwrap();
+        let drawn_by_root: Vec<_> = root.quad_list.iter().filter_map(pass_drawn).collect();
+        assert_eq!(drawn_by_root.len(), 2);
+        let second = frame
+            .render_pass_list
+            .iter()
+            .find(|p| p.id == drawn_by_root[0])
+            .unwrap();
+        assert_eq!(second.quad_list.iter().filter_map(pass_drawn).count(), 1);
+    }
+
+    /// A clip around a render surface that keeps its axes but not the
+    /// target's (around a turned group): its quad is cut to it, in its
+    /// pixels.
+    #[test]
+    fn a_surfaces_quad_is_cut_to_a_clip_on_its_axes() {
+        use crate::RenderSurfaceReason::Opacity;
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::translate(100.0, 20.0).then(&gfx::Transform::rotate(30.0)),
+            scroll: None,
+            sticky: None,
+        });
+        let cut = RectF::new(0.0, 0.0, 40.0, 30.0);
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(1),
+            rect: Some(cut),
+            radii: Default::default(),
+        });
+        let mut faded = effect(0, 0.5, Some(Opacity));
+        faded.transform = TransformNodeId(1);
+        faded.clip = ClipNodeId(1);
+        trees.effect.push(faded);
+        let mut layers = vec![
+            layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0)),
+            layer_in(&mut trees, 2, 50.0, 1, Color::rgb(0, 128, 0)),
+        ];
+        for layer in &mut layers {
+            let node = layer.properties.transform.0;
+            trees.transform[node].parent = Some(TransformNodeId(1));
+            layer.properties.clip = ClipNodeId(1);
+        }
+        let frame = drawn(trees, layers);
+        let root = frame.render_pass_list.last().unwrap();
+        let quad = &root.quad_list[0];
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(
+            near(quad.rect.x, 0.0)
+                && near(quad.rect.y, 0.0)
+                && near(quad.rect.width, 40.0)
+                && near(quad.rect.height, 30.0),
+            "{:?}",
+            quad.rect
+        );
+        assert_eq!(states(root)[0].clip_rect, None);
+    }
+
+    /// The passes together keep within the quads Viz takes: those drawn
+    /// first keep theirs, the root's furthest back are left out.
+    #[test]
+    fn a_frames_passes_keep_within_what_viz_takes() {
+        use protocol::viz::{CompositorRenderPass, DrawQuad, MAX_QUADS, RenderPassId};
+        let area = RectF::new(0.0, 0.0, 8.0, 8.0);
+        let quads = |n: usize| {
+            vec![
+                DrawQuad {
+                    rect: area,
+                    shared_quad_state: 0,
+                    material: Material::SolidColor {
+                        color: Color::WHITE,
+                    },
+                };
+                n
+            ]
+        };
+        let pass = |id: u64, n: usize| CompositorRenderPass {
+            id: RenderPassId(id),
+            output_rect: area,
+            damage_rect: area,
+            shared_quad_state_list: vec![protocol::viz::SharedQuadState::default()],
+            quad_list: quads(n),
+        };
+        let mut passes = [pass(2, 10), pass(1, MAX_QUADS)];
+        super::fit_to_limits(&mut passes);
+        assert_eq!(passes[0].quad_list.len(), 10);
+        assert_eq!(passes[1].quad_list.len(), MAX_QUADS - 10);
     }
 }
