@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -121,6 +122,11 @@ class ExcludeListTests(unittest.TestCase):
             p.write_text("foo/empty-reason.html #\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 dashboard.load_exclude_list(p)
+
+    def test_repo_full_exclude_file_is_valid(self):
+        excludes = dashboard.load_exclude_list(dashboard.DEFAULT_EXCLUDE_FILE)
+        self.assertIn("infrastructure/server/test-pac.html", excludes)
+        self.assertIn("preload/preconnect.html", excludes)
 
 
 class IncludeAndMetadataTests(unittest.TestCase):
@@ -602,6 +608,61 @@ class WptrunnerRunOptionsTests(unittest.TestCase):
             else:
                 sys.modules["wptrunner.wptcommandline"] = prev_cmd
         self.assertEqual(kwargs["reftest_screenshot"], "none")
+
+    def test_quiet_disables_mach_stdout_and_emits_compact_progress(self):
+        default_args = self._parse([])
+        self.assertFalse(default_args.quiet)
+        self.assertEqual(wpt_run.logger_defaults(default_args), {"mach": sys.stdout})
+
+        quiet_args = self._parse(["--quiet"])
+        self.assertTrue(quiet_args.quiet)
+        self.assertEqual(wpt_run.logger_defaults(quiet_args), {})
+
+        # Verify ProgressHandler emits suite_start, interval & heartbeat progress,
+        # ERROR/CRITICAL (skipping WARNING/INFO), and suite_end summary.
+        ticks = iter([100.0, 105.0, 110.0, 175.0, 180.0])
+        buf = io.StringIO()
+        handler = wpt_run.ProgressHandler(stream=buf, interval=2, heartbeat_s=60.0, clock=lambda: next(ticks))
+        handler({"action": "suite_start", "tests": {"testharness": ["a", "b", "c"]}})
+        handler({"action": "log", "level": "WARNING", "message": "noisy testdriver warning"})
+        handler({"action": "log", "level": "INFO", "message": "verbose info"})
+        handler({"action": "test_end", "status": "OK"})
+        handler({"action": "test_end", "status": "FAIL"})
+        handler({"action": "log", "level": "CRITICAL", "message": "Max restarts exceeded"})
+        handler({"action": "test_end", "status": "TIMEOUT"})
+        handler({"action": "suite_end"})
+
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(lines[0], "suite_start: 3 tests")
+        self.assertIn("progress: 2/3", lines[1])
+        self.assertEqual(lines[2], "CRITICAL: Max restarts exceeded")
+        self.assertIn("progress: 3/3", lines[3])
+        self.assertIn("suite_end: 3/3 tests in 80.0s (FAIL=1, OK=1, TIMEOUT=1)", lines[4])
+        self.assertNotIn("noisy testdriver warning", buf.getvalue())
+        self.assertNotIn("verbose info", buf.getvalue())
+
+    def test_wpt_full_runner_cmd_passes_quiet_and_excludes(self):
+        cmd = dashboard.wpt_full_runner_cmd(
+            python=Path("/venv/bin/python"),
+            wpt=Path("/wpt"),
+            chunk_out=Path("/out/run-1-of-8"),
+            empty_metadata=Path("/out/empty"),
+            manifest=Path("/out/MANIFEST.json"),
+            machopo_bin=Path("/bin/machopo"),
+            driver_bin=Path("/bin/machopodriver"),
+            timeout_multiplier=1.0,
+            processes_args=["--processes", "12"],
+            excludes=["infrastructure/server/test-pac.html"],
+            chunk_idx=1,
+            total_chunks=8,
+            tests=[],
+        )
+        self.assertIn("--quiet", cmd)
+        self.assertIn("--no-restart-on-unexpected", cmd)
+        self.assertIn("--no-fail-on-unexpected", cmd)
+        self.assertIn("--exclude", cmd)
+        self.assertEqual(cmd[cmd.index("--exclude") + 1], "infrastructure/server/test-pac.html")
+        self.assertEqual(cmd[cmd.index("--chunk-type") + 1], "hash")
 
 
 class BenchExportTests(unittest.TestCase):

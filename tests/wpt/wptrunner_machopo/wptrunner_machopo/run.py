@@ -6,7 +6,7 @@
         [--exclude PREFIX ...] [--test-types TYPE ...] [--processes N] \\
         [--timeout-multiplier N] [--this-chunk I --total-chunks N] [--chunk-type TYPE] \\
         [--reftest-screenshot MODE] [--no-restart-on-unexpected] [--no-fail-on-unexpected] \\
-        [--machopo-arg ARG ...] [--update] [TEST ...]
+        [--quiet] [--machopo-arg ARG ...] [--update] [TEST ...]
 
 `python3 scripts/test.py wpt` and `wdspec` run it in their venv. Not through
 `wpt run`, which checks the system's hosts file for WPT's domains for every
@@ -33,6 +33,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 # The most processes a run starts by default: each is wptrunner's worker, a
 # machopodriver and a whole machopo (some 80 MB). Most of them wait, on a test's
@@ -256,9 +257,75 @@ def build_parser():
         "--no-fail-on-unexpected", action="store_true",
         help="exit 0 even when tests have unexpected results",
     )
+    parser.add_argument(
+        "--quiet", action="store_true",
+        help="replace the mach stdout formatter with compact progress and ERROR/CRITICAL logs",
+    )
     parser.add_argument("--update", action="store_true", help="write the results as the expected ones")
     parser.add_argument("tests", nargs="*", help="only these tests (paths in the checkout)")
     return parser
+
+
+class ProgressHandler:
+    """Compact stdout handler for `--quiet` runs: avoids mozlog's `mach`
+    formatter dumping every unexpected subtest during full-suite sweeps while
+    still reporting periodic progress and ERROR/CRITICAL logs."""
+
+    def __init__(self, stream=None, interval=500, heartbeat_s=60.0, clock=time.monotonic):
+        self.stream = sys.stdout if stream is None else stream
+        self.interval = interval
+        self.heartbeat_s = heartbeat_s
+        self.clock = clock
+        self.total = 0
+        self.done = 0
+        self.counts = {}
+        self.start_time = None
+        self.last_report = None
+
+    def _write(self, line):
+        print(line, file=self.stream, flush=True)
+
+    def __call__(self, data):
+        action = data.get("action")
+        if action == "suite_start":
+            tests = data.get("tests") or {}
+            self.total = sum(len(v) for v in tests.values())
+            self.done = 0
+            self.counts = {}
+            self.start_time = self.clock()
+            self.last_report = self.start_time
+            self._write(f"suite_start: {self.total} tests")
+        elif action == "test_end":
+            self.done += 1
+            status = data.get("status", "UNKNOWN")
+            self.counts[status] = self.counts.get(status, 0) + 1
+            now = self.clock()
+            if self.start_time is None:
+                self.start_time = now
+                self.last_report = now
+            due_count = self.interval > 0 and self.done % self.interval == 0
+            due_time = self.heartbeat_s > 0 and (now - self.last_report) >= self.heartbeat_s
+            if due_count or due_time:
+                elapsed = max(now - self.start_time, 1e-6)
+                rate = self.done / elapsed
+                self._write(f"progress: {self.done}/{self.total} ({elapsed:.0f}s, {rate:.1f}/s)")
+                self.last_report = now
+        elif action == "log":
+            level = str(data.get("level", "")).upper()
+            if level in ("ERROR", "CRITICAL"):
+                msg = str(data.get("message", "")).strip()
+                self._write(f"{level}: {msg}")
+        elif action == "suite_end":
+            now = self.clock()
+            elapsed = (now - self.start_time) if self.start_time is not None else 0.0
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(self.counts.items()))
+            self._write(f"suite_end: {self.done}/{self.total} tests in {elapsed:.1f}s ({summary})")
+
+
+def logger_defaults(args):
+    """Default mozlog stdout handler mapping: omitted under `--quiet` so
+    `raw.log` and `wptreport.json` stay untouched without huge mach dumps."""
+    return {} if args.quiet else {"mach": sys.stdout}
 
 
 def main(argv=None):
@@ -281,8 +348,15 @@ def main(argv=None):
 
     update_root_manifests(args)
     kwargs = wptrunner_kwargs(args, update_manifest)
-    with wptrunner.GlobalLogger(kwargs, {"mach": sys.stdout}):
-        status = wptrunner.start(**kwargs)
+    with wptrunner.GlobalLogger(kwargs, logger_defaults(args)) as logger:
+        progress = ProgressHandler() if args.quiet else None
+        if progress is not None:
+            logger.add_handler(progress)
+        try:
+            status = wptrunner.start(**kwargs)
+        finally:
+            if progress is not None:
+                logger.remove_handler(progress)
     if update_manifest and commit is not None and os.path.exists(args.manifest):
         with open(args.manifest + ".commit", "w", encoding="utf-8", newline="\n") as f:
             f.write(commit + "\n")

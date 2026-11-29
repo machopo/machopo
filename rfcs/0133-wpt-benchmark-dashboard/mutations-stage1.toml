@@ -127,3 +127,22 @@ name = "hardcode chunk-type to dir_hash"
 file = "tests/wpt/wptrunner_machopo/wptrunner_machopo/run.py"
 from = '''            "--chunk-type", args.chunk_type,'''
 to = '''            "--chunk-type", "dir_hash",'''
+
+[[mutant]]
+name = "keep mach stdout logger even under --quiet"
+file = "tests/wpt/wptrunner_machopo/wptrunner_machopo/run.py"
+from = '''    return {} if args.quiet else {"mach": sys.stdout}'''
+to = '''    return {"mach": sys.stdout}'''
+
+[[mutant]]
+name = "let WARNING spam quiet progress handler"
+file = "tests/wpt/wptrunner_machopo/wptrunner_machopo/run.py"
+from = '''            if level in ("ERROR", "CRITICAL"):'''
+to = '''            if level in ("WARNING", "ERROR", "CRITICAL"):'''
+
+[[mutant]]
+name = "drop --quiet from wpt_full_runner_cmd"
+file = "scripts/dashboard.py"
+from = '''        "--reftest-screenshot", "none",
+        "--quiet",'''
+to = '''        "--reftest-screenshot", "none",'''

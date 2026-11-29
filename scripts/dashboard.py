@@ -1129,6 +1129,50 @@ def chunk_is_complete(
         return False
 
 
+def wpt_full_runner_cmd(
+    *,
+    python: Path,
+    wpt: Path,
+    chunk_out: Path,
+    empty_metadata: Path,
+    manifest: Path,
+    machopo_bin: Path,
+    driver_bin: Path,
+    timeout_multiplier: float,
+    processes_args: list[str],
+    excludes: list[str],
+    chunk_idx: int,
+    total_chunks: int,
+    tests: list[str],
+) -> list[str]:
+    """Builds the `wptrunner_machopo.run` argv for a single `wpt-full` chunk."""
+    cmd = [
+        str(python),
+        "-m",
+        "wptrunner_machopo.run",
+        "--wpt", str(wpt),
+        "--out", str(chunk_out),
+        "--metadata", str(empty_metadata),
+        "--manifest", str(manifest),
+        "--machopo", str(machopo_bin),
+        "--machopodriver", str(driver_bin),
+        "--no-restart-on-unexpected",
+        "--no-fail-on-unexpected",
+        "--reftest-screenshot", "none",
+        "--quiet",
+        "--timeout-multiplier", str(timeout_multiplier),
+        *processes_args,
+    ]
+    for prefix in excludes:
+        cmd += ["--exclude", prefix]
+    if total_chunks > 1:
+        cmd += ["--this-chunk", str(chunk_idx), "--total-chunks", str(total_chunks), "--chunk-type", "hash"]
+    if tests:
+        cmd += tests
+    cmd += ["--test-types", *FULL_TEST_TYPES]
+    return cmd
+
+
 def cmd_wpt_full(args: argparse.Namespace) -> int:
     """Runs full (or scoped) WPT coverage sweeps in resumable chunks and
     aggregates the results into `target/dashboard/staging/`."""
@@ -1233,29 +1277,21 @@ def cmd_wpt_full(args: argparse.Namespace) -> int:
             shutil.rmtree(chunk_out)
         chunk_out.mkdir(parents=True)
 
-        cmd = [
-            str(python),
-            "-m",
-            "wptrunner_machopo.run",
-            "--wpt", str(WPT),
-            "--out", str(chunk_out),
-            "--metadata", str(empty_metadata),
-            "--manifest", str(DEFAULT_MANIFEST),
-            "--machopo", str(machopo_bin),
-            "--machopodriver", str(driver_bin),
-            "--no-restart-on-unexpected",
-            "--no-fail-on-unexpected",
-            "--reftest-screenshot", "none",
-            "--timeout-multiplier", str(args.timeout_multiplier),
-            *processes_args,
-        ]
-        for prefix in excludes:
-            cmd += ["--exclude", prefix]
-        if total_chunks > 1:
-            cmd += ["--this-chunk", str(idx), "--total-chunks", str(total_chunks), "--chunk-type", "hash"]
-        if args.tests:
-            cmd += [test_py.wptrunner_include(t, test_py.WPT_ROOT) for t in args.tests]
-        cmd += ["--test-types", *FULL_TEST_TYPES]
+        cmd = wpt_full_runner_cmd(
+            python=python,
+            wpt=WPT,
+            chunk_out=chunk_out,
+            empty_metadata=empty_metadata,
+            manifest=DEFAULT_MANIFEST,
+            machopo_bin=machopo_bin,
+            driver_bin=driver_bin,
+            timeout_multiplier=args.timeout_multiplier,
+            processes_args=processes_args,
+            excludes=excludes,
+            chunk_idx=idx,
+            total_chunks=total_chunks,
+            tests=[test_py.wptrunner_include(t, test_py.WPT_ROOT) for t in args.tests] if args.tests else [],
+        )
 
         print(f"chunk {idx}/{total_chunks}: running ({args.profile} profile)...", flush=True)
         start = time.monotonic()

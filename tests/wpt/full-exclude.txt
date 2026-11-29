@@ -1,3 +1,7 @@
 # Tests excluded from full WPT coverage sweeps (`python3 scripts/dashboard.py wpt-full`).
-# Only list tests verified to hang past timeout or OOM the machine without cleanly terminating.
+# Only list tests verified to hang past timeout, OOM the machine, or fail WebDriver session
+# creation with unsupported browser settings without cleanly terminating.
 # Every entry MUST include an inline `# <reason>` comment explaining why it is excluded.
+
+infrastructure/server/test-pac.html  # requires WebDriver proxy (PAC) capability unsupported by machopodriver, triggering CRITICAL Max restarts exceeded
+preload/preconnect.html  # requires WebDriver proxy (PAC) capability unsupported by machopodriver, triggering CRITICAL Max restarts exceeded
