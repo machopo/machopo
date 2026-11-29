@@ -255,22 +255,22 @@ impl Handler<Channel> for ChannelHost {
 
 /// Parameters for creating a local root inside a [`RenderProcessHost`]
 /// (`RendererMsg::CreateLocalRoot`).
-pub(crate) struct LocalRootInit {
-    pub(crate) local_root: LocalFrameToken,
-    pub(crate) devtools_frame_token: DevToolsFrameToken,
-    pub(crate) page: PageToken,
-    pub(crate) is_main_frame: bool,
-    pub(crate) frame_sink_id: FrameSinkId,
-    pub(crate) visual_properties: VisualProperties,
-    pub(crate) hidden: bool,
-    pub(crate) focused: bool,
+pub struct LocalRootInit {
+    pub local_root: LocalFrameToken,
+    pub devtools_frame_token: DevToolsFrameToken,
+    pub page: PageToken,
+    pub is_main_frame: bool,
+    pub frame_sink_id: FrameSinkId,
+    pub visual_properties: VisualProperties,
+    pub hidden: bool,
+    pub focused: bool,
 }
 
 /// Lightweight handle bound to one local root hosted inside a
 /// [`RenderProcessHost`]. Allows a `WebContents` to send local-root-scoped
 /// messages without borrowing [`RenderProcessHosts`].
 #[derive(Clone)]
-pub(crate) struct RendererHandle {
+pub struct RendererHandle {
     local_root: LocalFrameToken,
     renderer_id: u64,
     to_renderer: RendererSender,
@@ -283,7 +283,7 @@ pub(crate) struct RendererHandle {
 }
 
 impl RendererHandle {
-    pub(crate) fn id(&self) -> RendererId {
+    pub fn id(&self) -> RendererId {
         RendererId(self.renderer_id)
     }
 
@@ -291,7 +291,7 @@ impl RendererHandle {
         self.renderer_id
     }
 
-    pub(crate) fn local_root(&self) -> LocalFrameToken {
+    pub fn local_root(&self) -> LocalFrameToken {
         self.local_root
     }
 
@@ -299,7 +299,7 @@ impl RendererHandle {
         self.to_renderer.clone()
     }
 
-    pub(crate) fn send(&self, msg: RendererMsg) {
+    pub fn send(&self, msg: RendererMsg) {
         if matches!(msg, RendererMsg::DevToolsMessage { .. }) {
             self.devtools_commanded.store(true, Ordering::Relaxed);
         }
@@ -310,7 +310,7 @@ impl RendererHandle {
 
     /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
     /// compositor thread, routed to this local root.
-    pub(crate) fn send_input_event(&self, event: InputEvent) {
+    pub fn send_input_event(&self, event: InputEvent) {
         if self
             .to_compositor
             .send(
@@ -324,7 +324,7 @@ impl RendererHandle {
     }
 
     /// Delivers `BeginFrame`s to this local root's compositor.
-    pub(crate) fn begin_frame_sender(&self) -> impl Fn(BeginFrameArgs) + Send + Sync + 'static {
+    pub fn begin_frame_sender(&self) -> impl Fn(BeginFrameArgs) + Send + Sync + 'static {
         let to_compositor = self.to_compositor.clone();
         let local_root = self.local_root;
         move |args| {
@@ -854,7 +854,7 @@ impl RenderProcessHost {
     /// Grants `init.frame_sink_id` to this renderer process, sends
     /// `RendererMsg::CreateLocalRoot`, and returns a [`RendererHandle`] bound
     /// to `init.local_root`.
-    pub(crate) fn create_local_root(&self, init: LocalRootInit) -> RendererHandle {
+    pub fn create_local_root(&self, init: LocalRootInit) -> RendererHandle {
         if let Some(view_sinks) = &self.view_sinks {
             view_sinks
                 .lock()
@@ -889,11 +889,8 @@ impl RenderProcessHost {
 
     /// Tells the renderer to destroy `local_root` while the process stays
     /// alive for other local roots.
-    pub(crate) fn destroy_local_root(&self, local_root: LocalFrameToken) {
-        let _ = self.to_renderer.send(
-            Some(local_root),
-            RendererMsg::DestroyLocalRoot { local_root },
-        );
+    pub fn destroy_local_root(&self, local_root: LocalFrameToken) {
+        self.send_process(RendererMsg::DestroyLocalRoot { local_root });
     }
 
     /// Sends a process-level message (`local_root: None`) to the renderer.
@@ -905,10 +902,6 @@ impl RenderProcessHost {
 
     /// Whether this host has died, been killed, or begun shutting down /
     /// unloading and must not be reused for new navigations.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "checked by RenderProcessHosts::instance_for")
-    )]
     pub(crate) fn is_ending(&self) -> bool {
         self.gone
     }
@@ -1174,14 +1167,18 @@ impl RenderProcessHost {
 
     /// Asks the renderer to exit and waits for it (a tab closed), a
     /// process for [`CHILD_EXIT_WAIT`] at most.
-    pub fn shutdown(&mut self) {
+    ///
+    /// Returns `true` if every joined renderer-side thread exited cleanly, or
+    /// `false` if any in-process renderer or IO thread panicked.
+    pub fn shutdown(&mut self) -> bool {
         self.gone = true;
         self.ask_to_shut_down();
-        self.join_threads();
+        let clean = self.join_threads();
         if let Some((child, link)) = self.child.take() {
             end_child(child, &link, Some(CHILD_EXIT_WAIT));
         }
         self.clear_forward();
+        clean
     }
 
     /// Asks the renderer to exit, without waiting: machopo, ending, asks
@@ -1224,16 +1221,20 @@ impl RenderProcessHost {
 }
 
 impl RenderProcessHost {
-    /// The renderer's threads in this process, ended.
-    fn join_threads(&mut self) {
+    /// Joins the renderer-side threads in this process, returning `false` if
+    /// any thread panicked.
+    fn join_threads(&mut self) -> bool {
+        let mut clean = true;
         for handle in [self.renderer_thread.take(), self.io_thread.take()]
             .into_iter()
             .flatten()
         {
             if handle.join().is_err() {
                 tracing::error!("renderer-side thread panicked");
+                clean = false;
             }
         }
+        clean
     }
 }
 
@@ -2793,5 +2794,18 @@ pub(crate) mod tests {
         );
         assert_eq!(host.set_script_engine(ScriptEngineKind::JavaScript), Ok(()));
         host.kill();
+    }
+
+    #[test]
+    fn shutdown_reports_panicked_renderer_thread() {
+        let mut clean_host = detached();
+        clean_host.renderer_thread = Some(std::thread::spawn(|| {}));
+        assert!(clean_host.shutdown(), "clean thread returns true");
+
+        let mut panicked_host = detached();
+        panicked_host.renderer_thread = Some(std::thread::spawn(|| {
+            panic!("simulated renderer thread panic");
+        }));
+        assert!(!panicked_host.shutdown(), "panicked thread returns false");
     }
 }

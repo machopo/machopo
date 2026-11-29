@@ -1,6 +1,6 @@
 # dom_wasm
 
-DOM（`dom`、`dom_api`）給 wasm guest 用，在 wasmtime 上：`machopo:dom` 的 WIT 和 host 函式，每個 Store 對節點的 handle，wasm 的 GC 物件跟節點共用的 heap，guest 的 WASI，和頁面的 engine（`WasmEngine`）：renderer 替宣告成 wasm 的文件（`<meta name="script" content="wasm">`）用它。最接近的 Blink 是 `bindings/core/v8`（engine 那一側的 DOM interface），wasm 本身 Blink 沒有對應（Chrome 的 wasm 經過 JS 碰 DOM）。
+DOM（`dom`、`dom_api`）給 wasm guest 用，在 wasmtime 上：`machopo:dom` 的 WIT 和 host 函式，每個 Store 對節點的 handle，wasm 的 GC 物件跟節點共用的 heap，guest 的 WASI，和頁面的 engine（`WasmEngine`）：Browser 在 commit 前由 `protocol::prescan` 偵測 `<meta name="script" content="wasm">` 並鎖定該 renderer process 的 `ScriptEngineKind::Wasm`，由 renderer 啟動 `WasmEngine` 執行。最接近的 Blink 是 `bindings/core/v8`（engine 那一側的 DOM interface），wasm 本身 Blink 沒有對應（Chrome 的 wasm 經過 JS 碰 DOM）。
 
 不寫 `unsafe`（`#![forbid(unsafe_code)]`）。
 
@@ -25,9 +25,9 @@ set.with(index, |mut cx| run.call(&mut cx, args))?;  // 呼叫都經過 set 借�
 
 ## 頁面的 engine（`WasmEngine`）
 
-`dom_api::ScriptEngine` 的實作（`src/engine.rs`），wasm 文件用的；對應 `dom_js::V8Engine`。renderer 照文件選它（`shell` 把 `WasmEngine::boxed` 裝成 `ScriptEngineFactory` 的 `wasm_engine`）。
+`dom_api::ScriptEngine` 的實作（`src/engine.rs`），wasm 文件用的；對應 `dom_js::V8Engine`。一個 `WasmEngine` 服務同一 renderer process 內的所有 `PageId` 與 `LocalRoot`（`shell` 把 `WasmEngine::boxed` 裝成 `ScriptEngineFactory` 的 `wasm_engine`），並以共用 `StoreSet` 管理各 local root 的 guest Store。
 
-- **DOM 是它的**（上面的「engine 擁有的 DOM」）：`dom_mut()`、`dom_and_layout()` 直接給；跑 guest 的每一輪、建和丟 Store 時借進 thread-local。
+- **DOM 是它的**（上面的「engine 擁有的 DOM」）：`dom_mut()` 與 `EngineLocalRoot::into_dom_and_layout()` 直接借出 `Dom` 與該 local root 的 `FrameLayout`；跑 guest 的每一輪、建和丟 Store 時透過 `Layouts` 借進 thread-local。
 - **沒有 JS**：不建 isolate。`run_classic_script`、module、`execute_webdriver_script`、DevTools 的 inspector、observer、idle callback、`requestAnimationFrame` 的方法什麼都不做（WebDriver 的 script 回錯誤）。event handler 的屬性（`onclick=""`）是 JS，不執行。
 - **DOM 自己的工作照樣經過 `dom_api`**：輸入的預設動作（`handle_mouse`、`handle_key`、`handle_wheel`）、focus、文件生命週期的事件、元素的 task、CSS 的動畫、WebDriver 的查詢和輸入，都和 V8 那邊呼叫同樣的函式，host 是 engine 的 `ScriptHost`：分派走到 guest 的 listener 時呼叫它（下一條），timer、observer 這些 script 的 callback 什麼都不做。microtask checkpoint 只有 DOM 自己的（圖片的更新、元素改變之後的步驟），結束時把 guest 的 listener 印的東西送到 console。
 - **guest 的 listener 經過它的 export `handle-event(callback, event)` 呼叫**：`event-target-add-event-listener(this, type, callback, options)` 的 `callback` 是 guest 自己編的 `u32`、`options` 是 `capture`；host 把「哪個 Store（它在 DOM 裡的編號加一）、哪個編號」存在 listener 的 callback edge 的 embedder word 裡（`listener_word`），`remove` 和重複的 `add` 比對這個 word。呼叫有兩條路，都是同步的、在分派裡面：
@@ -35,8 +35,8 @@ set.with(index, |mut cx| run.call(&mut cx, args))?;  // 呼叫都經過 set 借�
   - **guest 自己的分派**（它呼叫 `click()`、`focus()`、`blur()`，host 函式是 `front::add_scripted` 加的）：`WasmFront::call_listener` 在 guest 的那次呼叫的 stack 上直接 `call` 它的 `handle-event`（fork 讓 set 的 Store 在 fiber 上接受同步的呼叫）。**這條路只呼叫同一個 Store 的 listener**，其他 script 的 listener 和 event handler 屬性的（JS）跳過。
   - 事件的 handle 只在那次呼叫裡是 guest 的：回來時 host 收回（guest 自己 `release` 過也可以），之後拿它呼叫成員會 trap。listener trap 時報到 console（`uncaught`、script 的 URL），那個 script 的 Store 結束、它的 listener 都不再被呼叫；在 guest 自己的分派裡 trap 時，同一次分派剩下的 listener 不跑，trap 往上經過 guest 的那次呼叫。
   - host 不告訴 guest 哪個 callback 不用了：guest 自己的「編號對到什麼」的表只會長。
-- **只有最上層的 frame**：`create_window` 對其他 frame 回 `None`，iframe 沒有子文件。DOM 的工作要 host 做的事：導覽（連結、表單、fragment：`take_frame_requests` 的 `Navigation`），和文件要的圖、排著的 script 的請求（`set_load_sink` 給的 sink，`send_image_fetches`、`send_script_fetches`，帶著 browser 給的 main frame 的 token）。
-- **一個 script 一個 Store**（`run_wasm_script`，bytes 是 component，world 是 `wit/script.wit` 的 `script`）：在呼叫的 thread 上同步編譯、建 Store、實例化、呼叫 `start(document)`（頁面的 document 在這個 Store 的 handle）。`start` 第一次等待時這個 script 對頁面就算執行完了，Store 留著。編不過、import 對不上、trap 都報到 console（`uncaught`，URL 是 script 的），trap 的 Store 丟掉；之後的 script 照常跑。新的 window（換頁）時前一份文件的 Store 全部丟掉。
+- **每個 local root 只有它自己的頂層 frame**：`create_local_root` 在指定 `PageId` 下建立獨立的 local root，`create_window` 對非 local root 的 frame 回 `None`（iframe 沒有子文件）；`destroy_local_root` 僅釋放該 local root 的 guest Store（`drop_scripts_for`），不影響同一個 `WasmEngine` 內的其他 local root。DOM 的工作要 host 做的事：導覽（連結、表單、fragment：`take_frame_requests` 的 `Navigation`），和文件要的圖、排著的 script 的請求（`EngineLocalRoot::set_load_sink` 給的 sink，`send_image_fetches`、`send_script_fetches`，帶著 browser 給的 `LocalFrameToken`）。
+- **一個 script 一個 Store**（`run_wasm_script`，bytes 是 component，world 是 `wit/script.wit` 的 `script`）：在呼叫的 thread 上同步編譯、建 Store、實例化、呼叫 `start(document)`（頁面的 document 在這個 Store 的 handle）。`start` 第一次等待時這個 script 對頁面就算執行完了，Store 留著。編不過、import 對不上、trap 都報到 console（`uncaught`，URL 是 script 的），trap 的 Store 丟掉；之後的 script 照常跑。該 local root 換新文件（換頁）或被銷毀時，只丟掉屬於該 local root 的 Store。
 - **guest 的等待是 engine 的 timer**：`until_due_guests()` 是各個 Store 最早的期限（renderer 照它排一個延後的 task），`run_due_guests()`（renderer 的那個 task）讓期限到了的 Store 各跑一輪；DOM 自己的 task 是 host 的 scheduler 的（`run_dom_task`，和 dom_js 一樣）。期限在每一輪結束時從 Store 讀出來記著（時鐘在 Store 裡，只有一輪裡拿得到）。
 - **guest 印的東西**在每一輪結束時一行一行交給 console 的 sink（不是 `uncaught`）。
 - `WasmEngine::with_clock` 給測試用：guest 的時鐘讀測試給的時間。

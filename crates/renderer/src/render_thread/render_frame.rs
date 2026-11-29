@@ -127,8 +127,8 @@ impl RenderFrames {
         self.frames.retain(|frame, _| !gone.contains(frame));
     }
 
-    /// Every frame gone (the engine replaced, its DOM with it); the
-    /// browser's token for the top-level frame stays.
+    /// Every frame gone; the browser's token for the top-level frame stays.
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.frames.clear();
         self.top = None;

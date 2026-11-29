@@ -8,7 +8,7 @@
 //! runs the same scheduler with the page's queues paused), the others
 //! staying where they are, in order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,16 +24,25 @@ use protocol::renderer::{RendererMsg, Routed};
 pub(crate) enum MainThreadTask {
     /// A message from the browser (`content.mojom.Frame`,
     /// `blink.mojom.Widget`).
-    Browser(RendererMsg),
+    Browser {
+        local_root: Option<LocalFrameToken>,
+        msg: Box<RendererMsg>,
+    },
     /// From the compositor thread: a main frame to run
     /// (`ProxyMain::BeginMainFrame`), or input it didn't handle.
-    Compositor(ToMainThread),
+    Compositor {
+        local_root: LocalFrameToken,
+        task: ToMainThread,
+    },
     /// From the canvas encoder thread: the file of the DOM's `toBlob`
     /// call numbered `id` (none if it couldn't be encoded).
     CanvasEncoded { id: u64, file: Option<Vec<u8>> },
     /// The DOM's `fetch()` numbered `fetch` went nowhere (a revoked blob
     /// URL's): its network error, in a task of its own, as a response's.
-    FetchFailed { fetch: u64 },
+    FetchFailed {
+        local_root: LocalFrameToken,
+        fetch: u64,
+    },
     /// What the browser asked of the page's DevTools sessions.
     DevTools(DevToolsQueued),
     /// From the thread of the dedicated worker numbered `id`: what it
@@ -57,6 +66,7 @@ pub(crate) enum MainThreadTask {
     /// pipe, or its pipe is over (the pipe's watcher, Blink's
     /// `NavigationBodyLoader::OnReadable`).
     NavigationBody {
+        local_root: LocalFrameToken,
         frame: LocalFrameToken,
         navigation_id: u64,
     },
@@ -70,27 +80,27 @@ pub(crate) enum MainThreadTask {
 pub(crate) enum InternalTask {
     /// A child frame's document the renderer commits itself (a
     /// `javascript:` URL's, which the engine booked on the frame).
-    ChildCommit(LocalFrameToken),
+    ChildCommit(LocalFrameToken, LocalFrameToken),
     /// The parser's scripts that wait for a sheet that blocks scripts, tried
     /// again (Blink's `DidLoadAllScriptBlockingResources` posts it).
-    RetryBlockedScripts,
+    RetryBlockedScripts(LocalFrameToken),
     /// The caret blinks (Blink's `FrameCaret` timer).
-    CaretBlink,
+    CaretBlink(LocalFrameToken),
     /// The intersection observers' `delay` is up: a frame for them (Blink's
     /// `ScheduleDelayedIntersection`).
-    Intersections,
+    Intersections(LocalFrameToken),
     /// The browser may commit navigation numbered so now: the task that
     /// asked for it is over (Blink's `NotifyNavigationCancellationWindowEnded`).
-    NavigationCancellationWindowEnded(u64),
+    NavigationCancellationWindowEnded(LocalFrameToken, u64),
     /// The main frame's new document's delay to be drawn is up
     /// (`RenderWidgetHostImpl`'s `TimeoutMonitor`).
-    NewContentTimeout,
+    NewContentTimeout(LocalFrameToken),
     /// The engine's platform tasks that are due (V8's foreground tasks:
     /// Blink's `kMainThreadTaskQueueV8`).
     PlatformTasks,
     /// A document's network may have been quiet long enough (Blink's
     /// `IdlenessDetector`'s timer).
-    NetworkIdle,
+    NetworkIdle(LocalFrameToken),
     /// The engine's guests whose waits are over (a wasm guest's).
     Guests,
 }
@@ -179,6 +189,16 @@ struct MainExtra {
     /// The browser said to shut down: a call waiting gives up, for the
     /// main thread to get to it.
     shutting_down: bool,
+    /// Local roots for which `DestroyLocalRoot` has arrived: a sync call on
+    /// any of them gives up immediately instead of waiting for a reply.
+    destroyed_roots: HashSet<LocalFrameToken>,
+    /// Every DevTools session attached through `RendererSender`, by session
+    /// id: its owning local root and whether it is still live (not yet
+    /// detached or synthetically detached on `DestroyLocalRoot`). The entry
+    /// stays until the main thread finishes its detach so an `Attach` put
+    /// back during a pause (or followed immediately by a `Detach`) still
+    /// resolves its target local root.
+    devtools_sessions: HashMap<String, (LocalFrameToken, bool)>,
 }
 
 /// The main thread's queues as `base::sequence_manager` takes them.
@@ -271,7 +291,7 @@ impl MainThreadScheduler {
     }
 
     /// The compositor thread's main frames and input.
-    pub(crate) fn post_compositor(&self, task: ToMainThread) {
+    pub(crate) fn post_compositor(&self, local_root: LocalFrameToken, task: ToMainThread) {
         let queue = match task {
             // A failed raster's message too: it waits for nothing a
             // frame doesn't.
@@ -280,7 +300,11 @@ impl MainThreadScheduler {
             }
             ToMainThread::Input { .. } => TaskQueue::Input,
         };
-        let _ = self.post(queue, MainThreadTask::Compositor(task), false);
+        let _ = self.post(
+            queue,
+            MainThreadTask::Compositor { local_root, task },
+            false,
+        );
     }
 
     /// What the dedicated worker numbered `id` sends its `Worker`, from its
@@ -300,6 +324,7 @@ impl MainThreadScheduler {
     /// channel's messages do); dropped once the main thread has gone.
     pub(crate) fn body_waker(
         self: &Arc<Self>,
+        local_root: LocalFrameToken,
         frame: LocalFrameToken,
         navigation_id: u64,
     ) -> impl Fn() + Send + Sync + 'static {
@@ -309,6 +334,7 @@ impl MainThreadScheduler {
                 let _ = scheduler.post(
                     TaskQueue::Browser,
                     MainThreadTask::NavigationBody {
+                        local_root,
                         frame,
                         navigation_id,
                     },
@@ -497,10 +523,10 @@ impl MainThreadScheduler {
     /// The network error of the DOM's `fetch()` numbered `fetch`, which
     /// went nowhere: after the browser's messages posted before, as its
     /// response would have been.
-    pub(crate) fn post_fetch_failed(&self, fetch: u64) {
+    pub(crate) fn post_fetch_failed(&self, local_root: LocalFrameToken, fetch: u64) {
         let _ = self.post(
             TaskQueue::Browser,
-            MainThreadTask::FetchFailed { fetch },
+            MainThreadTask::FetchFailed { local_root, fetch },
             false,
         );
     }
@@ -512,14 +538,17 @@ impl MainThreadScheduler {
     pub(crate) fn post_request_failed(&self, request_id: u64, url: &str) {
         let _ = self.post(
             TaskQueue::Browser,
-            MainThreadTask::Browser(RendererMsg::ResourceResponse {
-                request_id,
-                worker: None,
-                result: Err(protocol::network::NetError::new(
-                    protocol::network::NetErrorCode::FileNotFound,
-                    url,
-                )),
-            }),
+            MainThreadTask::Browser {
+                local_root: None,
+                msg: Box::new(RendererMsg::ResourceResponse {
+                    request_id,
+                    worker: None,
+                    result: Err(protocol::network::NetError::new(
+                        protocol::network::NetErrorCode::FileNotFound,
+                        url,
+                    )),
+                }),
+            },
             false,
         );
     }
@@ -549,16 +578,30 @@ impl MainThreadScheduler {
         self.state.wait_for(|queue| queues.has(queue))
     }
 
-    /// A call to the browser that waits for its answer (a mojo `[Sync]`
-    /// call): `send` sends the message with the number given, and the
-    /// main thread waits for the answer of that number, which the
-    /// browser's sender puts aside for it (`post_reply`), every task left
-    /// queued, in order. None if the renderer is shutting down or has
-    /// gone first: nothing will answer.
+    /// A process-level call to the browser that waits for its answer (a mojo
+    /// `[Sync]` call): `send` sends the message with the number given, and the
+    /// main thread waits for the answer of that number, which the browser's
+    /// sender puts aside for it (`post_reply`), every task left queued, in
+    /// order. None if the renderer is shutting down or has gone first: nothing
+    /// will answer.
     pub(crate) fn sync_call(&self, send: impl FnOnce(u64)) -> Option<RendererMsg> {
+        self.sync_call_of(None, send)
+    }
+
+    /// Like [`Self::sync_call`], additionally giving up immediately if
+    /// `local_root` has received `DestroyLocalRoot` on the IO thread while
+    /// waiting (or before the call starts).
+    pub(crate) fn sync_call_of(
+        &self,
+        local_root: Option<LocalFrameToken>,
+        send: impl FnOnce(u64),
+    ) -> Option<RendererMsg> {
         let id = self.call_ids.0.get_next();
         send(id);
-        self.state.sync_wait(id, |extra| extra.shutting_down)
+        self.state.sync_wait(id, |extra| {
+            extra.shutting_down
+                || local_root.is_some_and(|root| extra.destroyed_roots.contains(&root))
+        })
     }
 
     /// The browser's answer to the call numbered `id` (`sync_call`), for
@@ -570,6 +613,70 @@ impl MainThreadScheduler {
     /// The browser said to shut down: a call waiting gives up.
     fn shutting_down(&self) {
         self.state.with_extra(|extra| extra.shutting_down = true);
+    }
+
+    /// Records `session` as attached to `local_root`; returns `false` if
+    /// `local_root` is already destroying so the late attach is dropped.
+    fn record_devtools_attach(&self, local_root: LocalFrameToken, session: &str) -> bool {
+        self.state.with_extra(|extra| {
+            if extra.destroyed_roots.contains(&local_root) {
+                return false;
+            }
+            extra
+                .devtools_sessions
+                .insert(session.to_owned(), (local_root, true));
+            true
+        })
+    }
+
+    /// Marks `session` as no longer live on the sender side while keeping its
+    /// local-root mapping until the main thread finishes its detach.
+    fn record_devtools_detach(&self, session: &str) {
+        self.state.with_extra(|extra| {
+            if let Some((_, live)) = extra.devtools_sessions.get_mut(session) {
+                *live = false;
+            }
+        });
+    }
+
+    /// Marks `local_root` as destroying (waking any `sync_call_of` for it) and
+    /// returns every currently live DevTools session belonging to `local_root`,
+    /// marking each non-live so the caller can enqueue synthetic detaches.
+    fn destroy_local_root(&self, local_root: LocalFrameToken) -> Vec<String> {
+        self.state.with_extra(|extra| {
+            extra.destroyed_roots.insert(local_root);
+            let mut sessions: Vec<String> = extra
+                .devtools_sessions
+                .iter_mut()
+                .filter_map(|(session, (root, live))| {
+                    if *root == local_root && *live {
+                        *live = false;
+                        Some(session.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            sessions.sort_unstable();
+            sessions
+        })
+    }
+
+    /// Which local root owns DevTools `session`, as recorded when
+    /// `DevToolsAttach` arrived on the sender.
+    pub(crate) fn devtools_session_root(&self, session: &str) -> Option<LocalFrameToken> {
+        self.state
+            .with_extra(|extra| extra.devtools_sessions.get(session).map(|&(root, _)| root))
+    }
+
+    /// Drops `session`'s local-root entry once the main thread has finished
+    /// detaching it (if it was not re-attached in the meantime).
+    pub(crate) fn forget_devtools_session(&self, session: &str) {
+        self.state.with_extra(|extra| {
+            if matches!(extra.devtools_sessions.get(session), Some(&(_, false))) {
+                extra.devtools_sessions.remove(session);
+            }
+        });
     }
 
     /// Whether a task waits in `queues`.
@@ -709,9 +816,17 @@ impl RendererSender {
         }
         let (queued, interrupt) = match msg {
             RendererMsg::DevToolsAttach { session, state } => {
+                if let Some(root) = local_root
+                    && !scheduler.record_devtools_attach(root, &session)
+                {
+                    return Ok(());
+                }
                 (DevToolsQueued::Attach { session, state }, false)
             }
-            RendererMsg::DevToolsDetach { session } => (DevToolsQueued::Detach(session), false),
+            RendererMsg::DevToolsDetach { session } => {
+                scheduler.record_devtools_detach(&session);
+                (DevToolsQueued::Detach(session), false)
+            }
             RendererMsg::DevToolsMessage {
                 session,
                 message,
@@ -719,18 +834,48 @@ impl RendererSender {
             } => (DevToolsQueued::Message { session, message }, interrupt),
             // A frame asked for runs while script is paused too.
             msg @ RendererMsg::RequestVisualState { .. } => {
-                return scheduler.post(TaskQueue::Rendering, MainThreadTask::Browser(msg), false);
+                return scheduler.post(
+                    TaskQueue::Rendering,
+                    MainThreadTask::Browser {
+                        local_root,
+                        msg: Box::new(msg),
+                    },
+                    false,
+                );
+            }
+            RendererMsg::DestroyLocalRoot { local_root: root } => {
+                // Unblock any sync call waiting on this local root and any
+                // DevTools pause held by its sessions, without disturbing
+                // other local roots sharing this process.
+                let sessions = scheduler.destroy_local_root(root);
+                for session in sessions {
+                    scheduler.post(
+                        TaskQueue::DevTools,
+                        MainThreadTask::DevTools(DevToolsQueued::Detach(session)),
+                        false,
+                    )?;
+                }
+                return scheduler.post(
+                    TaskQueue::Browser,
+                    MainThreadTask::Browser {
+                        local_root: None,
+                        msg: Box::new(RendererMsg::DestroyLocalRoot { local_root: root }),
+                    },
+                    false,
+                );
             }
             msg => {
                 // Script paused is to go on, for the main thread to get
                 // to the message.
-                let shutdown = matches!(
-                    msg,
-                    RendererMsg::Shutdown
-                        | RendererMsg::Unload
-                        | RendererMsg::DestroyLocalRoot { .. }
-                );
-                scheduler.post(TaskQueue::Browser, MainThreadTask::Browser(msg), false)?;
+                let shutdown = matches!(msg, RendererMsg::Shutdown | RendererMsg::Unload);
+                scheduler.post(
+                    TaskQueue::Browser,
+                    MainThreadTask::Browser {
+                        local_root,
+                        msg: Box::new(msg),
+                    },
+                    false,
+                )?;
                 if shutdown {
                     scheduler.shutting_down();
                     scheduler.post(
@@ -794,18 +939,25 @@ mod tests {
     /// What a task is, in short.
     fn kind(task: &MainThreadTask) -> String {
         match task {
-            MainThreadTask::Browser(RendererMsg::RequestVisualState { request_id }) => {
-                format!("visual {request_id}")
-            }
-            MainThreadTask::Browser(RendererMsg::Shutdown) => "shutdown".to_owned(),
-            MainThreadTask::Browser(_) => "browser".to_owned(),
-            MainThreadTask::Compositor(ToMainThread::BeginMainFrame { .. }) => "frame".to_owned(),
-            MainThreadTask::Compositor(ToMainThread::Input { .. }) => "input".to_owned(),
-            MainThreadTask::Compositor(ToMainThread::RasterFailed { .. }) => {
-                "raster failed".to_owned()
-            }
+            MainThreadTask::Browser { msg, .. } => match msg.as_ref() {
+                RendererMsg::RequestVisualState { request_id } => format!("visual {request_id}"),
+                RendererMsg::Shutdown => "shutdown".to_owned(),
+                _ => "browser".to_owned(),
+            },
+            MainThreadTask::Compositor {
+                task: ToMainThread::BeginMainFrame { .. },
+                ..
+            } => "frame".to_owned(),
+            MainThreadTask::Compositor {
+                task: ToMainThread::Input { .. },
+                ..
+            } => "input".to_owned(),
+            MainThreadTask::Compositor {
+                task: ToMainThread::RasterFailed { .. },
+                ..
+            } => "raster failed".to_owned(),
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
-            MainThreadTask::FetchFailed { fetch } => format!("fetch failed {fetch}"),
+            MainThreadTask::FetchFailed { fetch, .. } => format!("fetch failed {fetch}"),
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
             MainThreadTask::PortMessages => "ports".to_owned(),
             MainThreadTask::DomTask { number } => format!("dom {number}"),
@@ -818,6 +970,10 @@ mod tests {
             }
             MainThreadTask::DevTools(queued) => format!("{queued:?}"),
         }
+    }
+
+    fn root(n: u8) -> LocalFrameToken {
+        LocalFrameToken([n; 16])
     }
 
     fn frame() -> ToMainThread {
@@ -840,19 +996,22 @@ mod tests {
         sender.send(None, RendererMsg::WasHidden).unwrap();
         scheduler.post_canvas_encoded(1, None);
         sender.send(None, message("a", "1", false)).unwrap();
-        scheduler.post_compositor(frame());
-        scheduler.post_compositor(ToMainThread::Input {
-            event: protocol::input::InputEvent::MouseMove {
-                x: 0.0,
-                y: 0.0,
-                buttons: 0,
-                modifiers: protocol::input::Modifiers::default(),
+        scheduler.post_compositor(root(1), frame());
+        scheduler.post_compositor(
+            root(1),
+            ToMainThread::Input {
+                event: protocol::input::InputEvent::MouseMove {
+                    x: 0.0,
+                    y: 0.0,
+                    buttons: 0,
+                    modifiers: protocol::input::Modifiers::default(),
+                },
+                attribution: compositor::InputAttribution::Unknown,
+                document: None,
+                scroll: None,
+                dispatch: compositor::InputDispatch::NonBlocking,
             },
-            attribution: compositor::InputAttribution::Unknown,
-            document: None,
-            scroll: None,
-            dispatch: compositor::InputDispatch::NonBlocking,
-        });
+        );
         sender
             .send(None, RendererMsg::RequestVisualState { request_id: 7 })
             .unwrap();
@@ -890,13 +1049,14 @@ mod tests {
             let scheduler = scheduler.clone();
             move || scheduler.wait_for(TaskQueues::PAUSED)
         });
-        scheduler.post_compositor(frame());
+        scheduler.post_compositor(root(1), frame());
         assert_eq!(waiter.join().unwrap(), TaskQueue::Rendering);
         assert!(matches!(
             scheduler.try_next(TaskQueues::PAUSED),
-            Some(MainThreadTask::Compositor(
-                ToMainThread::BeginMainFrame { .. }
-            ))
+            Some(MainThreadTask::Compositor {
+                task: ToMainThread::BeginMainFrame { .. },
+                ..
+            })
         ));
         assert!(scheduler.next(TaskQueues::ALL, None).is_some());
     }
@@ -982,7 +1142,7 @@ mod tests {
         assert!(reply.is_none());
         assert!(matches!(
             scheduler.try_next(TaskQueues::ALL),
-            Some(MainThreadTask::Browser(RendererMsg::Shutdown))
+            Some(MainThreadTask::Browser { msg, .. }) if matches!(msg.as_ref(), RendererMsg::Shutdown)
         ));
 
         let (sender, _compositor, receiver) = channel();
@@ -1060,47 +1220,158 @@ mod tests {
         );
         assert!(matches!(
             receiver.scheduler.try_next(TaskQueues::ALL),
-            Some(MainThreadTask::Browser(RendererMsg::Shutdown))
+            Some(MainThreadTask::Browser { msg, .. }) if matches!(msg.as_ref(), RendererMsg::Shutdown)
         ));
         receiver.scheduler.close();
         assert_eq!(sender.send(None, RendererMsg::WasHidden), Err(RendererGone));
     }
+
+    /// `DestroyLocalRoot` detaches only that root's DevTools sessions and
+    /// aborts only sync calls for that root, without posting `Quit` or
+    /// disrupting another local root sharing the same renderer process.
+    #[test]
+    fn destroy_local_root_scopes_detach_and_sync_abort() {
+        let (sender, _compositor, receiver) = channel();
+        let scheduler = receiver.scheduler.clone();
+        let root_a = root(1);
+        let root_b = root(2);
+
+        sender
+            .send(
+                Some(root_a),
+                RendererMsg::DevToolsAttach {
+                    session: "s-a".to_owned(),
+                    state: None,
+                },
+            )
+            .unwrap();
+        sender
+            .send(
+                Some(root_b),
+                RendererMsg::DevToolsAttach {
+                    session: "s-b".to_owned(),
+                    state: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(scheduler.devtools_session_root("s-a"), Some(root_a));
+        assert_eq!(scheduler.devtools_session_root("s-b"), Some(root_b));
+        // Drain the two Attach tasks before triggering DestroyLocalRoot.
+        let _ = scheduler.try_next(TaskQueues::DEVTOOLS);
+        let _ = scheduler.try_next(TaskQueues::DEVTOOLS);
+
+        // A sync call for root_a aborts when DestroyLocalRoot(root_a) arrives.
+        let reply_a = within({
+            let scheduler = scheduler.clone();
+            let sender = sender.clone();
+            move || {
+                scheduler.sync_call_of(Some(root_a), |_| {
+                    std::thread::spawn(move || {
+                        sender
+                            .send(None, RendererMsg::DestroyLocalRoot { local_root: root_a })
+                            .unwrap();
+                    });
+                })
+            }
+        });
+        assert!(reply_a.is_none());
+
+        // Only s-a got a synthetic Detach (never Quit, never s-b).
+        let paused: Vec<String> = std::iter::from_fn(|| scheduler.try_next(TaskQueues::PAUSED))
+            .map(|task| kind(&task))
+            .collect();
+        assert_eq!(paused, [r#"Detach("s-a")"#]);
+
+        // Late attach targeting the already-destroying root_a is dropped.
+        sender
+            .send(
+                Some(root_a),
+                RendererMsg::DevToolsAttach {
+                    session: "s-late".to_owned(),
+                    state: None,
+                },
+            )
+            .unwrap();
+        assert!(scheduler.try_next(TaskQueues::DEVTOOLS).is_none());
+
+        // A sync call for root_b still waits for and receives its own reply.
+        let reply_b = within({
+            let scheduler = scheduler.clone();
+            let sender = sender.clone();
+            move || {
+                scheduler.sync_call_of(Some(root_b), |id| {
+                    std::thread::spawn(move || {
+                        sender.send(None, opened(id, 99)).unwrap();
+                    });
+                })
+            }
+        });
+        assert!(matches!(
+            reply_b,
+            Some(RendererMsg::StorageAreaOpened {
+                area: Some(protocol::renderer::OpenedStorageArea { area: 99, .. }),
+                ..
+            })
+        ));
+
+        // Explicit Detach keeps root mapping until forget_devtools_session.
+        sender
+            .send(
+                Some(root_b),
+                RendererMsg::DevToolsDetach {
+                    session: "s-b".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(scheduler.devtools_session_root("s-b"), Some(root_b));
+        scheduler.forget_devtools_session("s-b");
+        assert_eq!(scheduler.devtools_session_root("s-b"), None);
+    }
+
     /// A renderer's own task asked for again and again is posted once for
     /// the earliest time: not again for the same time, a later one or one
     /// a little sooner (the clocks' converting), again for one sooner than
-    /// that, and anew once it is taken.
+    /// that, and anew once it is taken. Tasks for distinct local roots do not
+    /// deduplicate against each other.
     #[test]
     fn a_task_asked_for_again_is_posted_once() {
         let (_sender, _compositor, receiver) = channel();
         let scheduler = &receiver.scheduler;
         let now = Instant::now();
         let soon = now.checked_sub(Duration::from_millis(5)).unwrap_or(now);
-        scheduler.post_internal_once_at(InternalTask::NetworkIdle, soon);
-        scheduler.post_internal_once_at(InternalTask::NetworkIdle, soon);
+        let r1 = root(1);
+        let r2 = root(2);
+        scheduler.post_internal_once_at(InternalTask::NetworkIdle(r1), soon);
+        scheduler.post_internal_once_at(InternalTask::NetworkIdle(r1), soon);
         let later = soon.checked_add(Duration::from_millis(5)).unwrap();
-        scheduler.post_internal_once_at(InternalTask::NetworkIdle, later);
+        scheduler.post_internal_once_at(InternalTask::NetworkIdle(r1), later);
         let near = soon.checked_sub(Duration::from_micros(500)).unwrap_or(soon);
-        scheduler.post_internal_once_at(InternalTask::NetworkIdle, near);
+        scheduler.post_internal_once_at(InternalTask::NetworkIdle(r1), near);
+        // Another local root's task isn't deduplicated against r1's.
+        scheduler.post_internal_once_at(InternalTask::NetworkIdle(r2), soon);
         // Another task isn't the same.
         scheduler.post_internal_once_at(InternalTask::Guests, soon);
         let sooner = soon.checked_sub(Duration::from_millis(2)).unwrap_or(soon);
-        scheduler.post_internal_once_at(InternalTask::NetworkIdle, sooner);
+        scheduler.post_internal_once_at(InternalTask::NetworkIdle(r1), sooner);
         let taken: Vec<String> = std::iter::from_fn(|| scheduler.try_next(TaskQueues::ALL))
             .map(|task| kind(&task))
             .collect();
+        let expected_r1 = format!("internal {:?}", InternalTask::NetworkIdle(r1));
+        let expected_r2 = format!("internal {:?}", InternalTask::NetworkIdle(r2));
         assert_eq!(
             taken,
             [
-                "internal NetworkIdle",
-                "internal Guests",
-                "internal NetworkIdle"
+                expected_r1.clone(),
+                expected_r2,
+                "internal Guests".to_owned(),
+                expected_r1.clone()
             ]
         );
         // Taken: asked for again, it is posted again.
-        scheduler.post_internal_once_at(InternalTask::NetworkIdle, sooner);
+        scheduler.post_internal_once_at(InternalTask::NetworkIdle(r1), sooner);
         assert_eq!(
             scheduler.try_next(TaskQueues::ALL).map(|task| kind(&task)),
-            Some("internal NetworkIdle".to_owned())
+            Some(expected_r1)
         );
     }
 }

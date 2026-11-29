@@ -26,7 +26,7 @@ use gfx::{PointF, RectF};
 use protocol::renderer::{QueriedElement, RendererHostMsg};
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 
-use super::RenderThread;
+use super::ActiveRoot;
 use super::documents::engine_frame;
 use super::webdriver::{BOOLEAN_ATTRIBUTES, error, stale};
 
@@ -95,7 +95,7 @@ fn point_value(point: gfx::PointF) -> WebDriverValue {
     ])
 }
 
-impl RenderThread {
+impl ActiveRoot<'_> {
     /// `RendererMsg::WebDriver` for the DOM's document.
     pub(super) fn run_webdriver(
         &mut self,
@@ -137,8 +137,14 @@ impl RenderThread {
                 engine
                     .execute_webdriver_script(cx.frame, request_id, &body, &args, is_async)
                     .map_err(script_error)?;
-                self.webdriver_state.scripts.insert(request_id, cx.document);
-                self.webdriver_state.documents.insert(cx.document, cx.frame);
+                self.root
+                    .webdriver_state
+                    .scripts
+                    .insert(request_id, cx.document);
+                self.root
+                    .webdriver_state
+                    .documents
+                    .insert(cx.document, cx.frame);
                 // Answered once it settles: maybe already.
                 self.send_webdriver_results();
                 return Ok(None);
@@ -273,6 +279,7 @@ impl RenderThread {
     fn webdriver_context(&mut self, frame: Option<&str>) -> Result<Context, WebDriverError> {
         let gone = || error(ErrorKind::NoSuchWindow, format!("no frame {frame:?}"));
         let top = self
+            .root
             .root_frame
             .filter(|_| self.engine.is_some())
             .ok_or_else(|| error(ErrorKind::NoSuchWindow, "the tab has no document"))?;
@@ -280,7 +287,7 @@ impl RenderThread {
             None => top,
             Some(id) => self.frame_id_of(id).ok_or_else(gone)?,
         };
-        let (_, next) = engine_frame(&mut self.engine, self.root_frame)
+        let (_, next) = engine_frame(self.engine, self.root.root_frame)
             .ok_or_else(|| error(ErrorKind::NoSuchWindow, "the tab has no document"))?;
         let document = if id == top {
             next.view.document_id()
@@ -345,15 +352,15 @@ impl RenderThread {
                 });
             }
         };
-        let (_, next) = engine_frame(&mut self.engine, self.root_frame).ok_or_else(no_frame)?;
+        let (_, next) = engine_frame(self.engine, self.root.root_frame).ok_or_else(no_frame)?;
         let frame = next.view.frame_owned_by(owner).ok_or_else(no_frame)?;
         Ok(WebDriverValue::String(self.frame_id(frame)))
     }
 
     /// The document `frame` shows now.
     fn document_of(&mut self, frame: FrameId) -> Option<dom::NodeRoot> {
-        let top = self.root_frame?;
-        let (_, next) = engine_frame(&mut self.engine, self.root_frame)?;
+        let top = self.root.root_frame?;
+        let (_, next) = engine_frame(self.engine, self.root.root_frame)?;
         if frame == top {
             return Some(next.view.document().clone());
         }
@@ -390,14 +397,14 @@ impl RenderThread {
         ) else {
             return Err(unknown());
         };
-        if prefix != self.webdriver_state.prefix {
+        if prefix != self.root.webdriver_state.prefix {
             return Err(unknown());
         }
         let of = DocumentId(of);
         if of != cx.document {
             // A document the frame showed before.
             return Err(
-                if self.webdriver_state.documents.get(&of) == Some(&cx.frame) {
+                if self.root.webdriver_state.documents.get(&of) == Some(&cx.frame) {
                     stale()
                 } else {
                     unknown()
@@ -411,10 +418,13 @@ impl RenderThread {
 
     /// A reference to `element`, of the context's document.
     fn reference(&mut self, cx: Context, element: NodeId) -> String {
-        self.webdriver_state.documents.insert(cx.document, cx.frame);
+        self.root
+            .webdriver_state
+            .documents
+            .insert(cx.document, cx.frame);
         format!(
             "{:016x}.{}.{}",
-            self.webdriver_state.prefix,
+            self.root.webdriver_state.prefix,
             cx.document.0,
             element.get()
         )
@@ -465,7 +475,7 @@ impl RenderThread {
                         "the window's frame has gone",
                     )
                 };
-                let (_, next) = engine_frame(&mut self.engine, self.root_frame).ok_or_else(gone)?;
+                let (_, next) = engine_frame(self.engine, self.root.root_frame).ok_or_else(gone)?;
                 let view = next.view.view_of(document).ok_or_else(gone)?;
                 match view.child_frame() {
                     None => WebDriverValue::Window,
@@ -503,7 +513,7 @@ impl RenderThread {
             ),
             WebDriverValue::Element(id) => Engine::Element(self.element(cx, id)?),
             WebDriverValue::Window => {
-                let (dom, next) = engine_frame(&mut self.engine, self.root_frame)
+                let (dom, next) = engine_frame(self.engine, self.root.root_frame)
                     .ok_or_else(|| error(ErrorKind::NoSuchWindow, "the tab has no document"))?;
                 let document = next.view.document().clone();
                 Engine::Window(dom.read(|cx| cx.node_id(document.get(cx.gc))))
@@ -512,7 +522,7 @@ impl RenderThread {
                 let no_frame = || error(ErrorKind::NoSuchFrame, format!("no frame {id:?}"));
                 let frame = self.frame_id_of(id).ok_or_else(no_frame)?;
                 let (dom, next) =
-                    engine_frame(&mut self.engine, self.root_frame).ok_or_else(no_frame)?;
+                    engine_frame(self.engine, self.root.root_frame).ok_or_else(no_frame)?;
                 let document = next
                     .view
                     .child_mut(frame)
@@ -535,6 +545,7 @@ impl RenderThread {
                 text: probed.text,
             });
         let _ = self
+            .root
             .to_browser
             .send(RendererHostMsg::QueryElementResult { query_id, element });
     }
@@ -557,7 +568,7 @@ impl RenderThread {
         else {
             return;
         };
-        let Some((_, next)) = engine_frame(&mut self.engine, self.root_frame) else {
+        let Some((_, next)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
         let port = next.viewport().size;
@@ -590,7 +601,7 @@ impl RenderThread {
     /// from the top-level frame; with those frames and their iframes (and
     /// the iframes' rects in the top-level viewport), the outermost first.
     fn probe(&mut self, frames: &[String], selector: &str) -> Option<(Vec<ProbedFrame>, Probed)> {
-        let mut frame = self.root_frame?;
+        let mut frame = self.root.root_frame?;
         let mut owners = Vec::with_capacity(frames.len());
         for iframe in frames {
             let WebDriverAnswer::Probed(Some(found)) =
@@ -598,7 +609,7 @@ impl RenderThread {
             else {
                 return None;
             };
-            let (_, next) = engine_frame(&mut self.engine, self.root_frame)?;
+            let (_, next) = engine_frame(self.engine, self.root.root_frame)?;
             frame = next.view.frame_owned_by(found.element)?;
             owners.push((frame, found.element, found.rect));
         }
@@ -608,31 +619,56 @@ impl RenderThread {
         }
     }
 
-    /// From the top of the event loop: answers the scripts that settled,
-    /// and those whose document has gone, which never will.
+    /// Answers scripts belonging to this local root that settled, deferring
+    /// settled results belonging to other local roots to `thread` for
+    /// `after_task`, and rejects those whose document has gone.
     pub(super) fn send_webdriver_results(&mut self) {
-        if self.webdriver_state.scripts.is_empty() {
+        if self.root.webdriver_state.scripts.is_empty() {
             return;
         }
-        let settled = self
-            .engine
-            .as_mut()
-            .map(|engine| engine.take_webdriver_results())
-            .unwrap_or_default();
+        let mut settled = std::mem::take(&mut self.thread.deferred_webdriver_results);
+        if let Some(engine) = self.engine.as_mut() {
+            settled.extend(engine.take_webdriver_results());
+        }
         for (request_id, result) in settled {
-            let Some(document) = self.webdriver_state.scripts.remove(&request_id) else {
-                continue;
-            };
-            // Its frame may have gone as it ran (it removed its own iframe,
-            // which is gone at once): what names nothing of its document
-            // is still its result, as WebDriver's JSON clone of it.
-            let result = result.map_err(script_error).and_then(|value| {
-                let cx = self.script_context(document);
-                self.value_out(cx, value)
-            });
-            self.reply_webdriver(request_id, result);
+            if !self.answer_settled_webdriver(request_id, result) {
+                // Belongs to another local root; already deferred inside
+                // `answer_settled_webdriver`.
+            }
+        }
+        self.reject_gone_webdriver_scripts();
+    }
+
+    /// Delivers a single settled WebDriver script result if it belongs to this
+    /// local root, returning `true` if owned and answered. If it belongs to
+    /// another local root, pushes it back onto `deferred_webdriver_results`.
+    pub(super) fn answer_settled_webdriver(
+        &mut self,
+        request_id: u64,
+        result: Result<dom_api::WebDriverValue, dom_api::WebDriverScriptError>,
+    ) -> bool {
+        let Some(document) = self.root.webdriver_state.scripts.remove(&request_id) else {
+            self.thread
+                .deferred_webdriver_results
+                .push((request_id, result));
+            return false;
+        };
+        let result = result.map_err(script_error).and_then(|value| {
+            let cx = self.script_context(document);
+            self.value_out(cx, value)
+        });
+        self.reply_webdriver(request_id, result);
+        true
+    }
+
+    /// Rejects any pending WebDriver scripts of this local root whose document
+    /// is no longer shown.
+    pub(super) fn reject_gone_webdriver_scripts(&mut self) {
+        if self.root.webdriver_state.scripts.is_empty() {
+            return;
         }
         let gone: Vec<u64> = self
+            .root
             .webdriver_state
             .scripts
             .clone()
@@ -641,7 +677,7 @@ impl RenderThread {
             .map(|(request_id, _)| request_id)
             .collect();
         for request_id in gone {
-            self.webdriver_state.scripts.remove(&request_id);
+            self.root.webdriver_state.scripts.remove(&request_id);
             self.reply_webdriver(
                 request_id,
                 Err(error(
@@ -655,9 +691,9 @@ impl RenderThread {
     /// The context a script started in `document` is in, if its frame
     /// still shows it.
     fn script_context(&mut self, document: DocumentId) -> Option<Context> {
-        let frame = *self.webdriver_state.documents.get(&document)?;
-        let top = self.root_frame?;
-        let (_, next) = engine_frame(&mut self.engine, self.root_frame)?;
+        let frame = *self.root.webdriver_state.documents.get(&document)?;
+        let top = self.root.root_frame?;
+        let (_, next) = engine_frame(self.engine, self.root.root_frame)?;
         let shown = if frame == top {
             next.view.document_id()
         } else {

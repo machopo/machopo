@@ -11,7 +11,7 @@ use compositor::DocumentId;
 use protocol::renderer::RendererHostMsg;
 use protocol::webdriver::{ErrorKind, WebDriverCommand, WebDriverError, WebDriverValue};
 
-use super::RenderThread;
+use super::ActiveRoot;
 
 /// HTML's boolean attributes, as WebDriver's Get Element Attribute lists
 /// them (Selenium's): "true" when the element has one, whatever its value.
@@ -108,7 +108,7 @@ pub(super) fn stale() -> WebDriverError {
     )
 }
 
-impl RenderThread {
+impl ActiveRoot<'_> {
     /// `RendererMsg::WebDriver`, with `RendererFlags::automation` only: in
     /// the frame `frame` names, the top-level one if none.
     pub(super) fn webdriver(
@@ -117,7 +117,7 @@ impl RenderThread {
         frame: Option<&str>,
         command: WebDriverCommand,
     ) {
-        if !self.automation {
+        if !self.thread.automation {
             tracing::warn!("WebDriver without RendererFlags::automation; ignored");
             return;
         }
@@ -130,6 +130,7 @@ impl RenderThread {
         result: Result<WebDriverValue, WebDriverError>,
     ) {
         let _ = self
+            .root
             .to_browser
             .send(RendererHostMsg::WebDriverReply { request_id, result });
     }

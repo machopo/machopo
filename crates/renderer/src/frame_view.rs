@@ -18,8 +18,9 @@
 //! layout reads). Its child frames' views are its `children`, laid out at
 //! their iframes' content boxes and painted with it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use compositor::{CompositorScrollDelta, DocumentId, Layer, ScrollKey, ScrollNode};
@@ -2015,14 +2016,67 @@ fn focused_caret<'gc>(
     control_caret(cx, token, control, selection.start, box_tree, text)
 }
 
+/// The renderer main thread's single `LocalToken` (style writes with it, all
+/// else reads) and `TextContext` (the font and shaping cache), shared by every
+/// local root's [`Frame`] on the thread.
+///
+/// `Rc<ThreadShared>` with `Cell<Option<...>>` (rather than `RefCell`): each
+/// operation moves the value out for one non-reentrant call and puts it back on
+/// drop (including on unwind), without runtime borrow counters or moving the
+/// `TextContext` between widgets.
+pub(crate) struct ThreadShared {
+    token: Cell<Option<LocalToken>>,
+    text: Cell<Option<TextContext>>,
+}
+
+impl ThreadShared {
+    pub(crate) fn new(token: LocalToken, text: TextContext) -> Self {
+        Self {
+            token: Cell::new(Some(token)),
+            text: Cell::new(Some(text)),
+        }
+    }
+
+    pub(crate) fn with_token<R>(&self, f: impl FnOnce(&mut LocalToken) -> R) -> R {
+        struct PutBack<'a>(&'a Cell<Option<LocalToken>>, Option<LocalToken>);
+        impl Drop for PutBack<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1.take());
+            }
+        }
+        let mut guard = PutBack(
+            &self.token,
+            Some(self.token.take().expect("LocalToken already borrowed")),
+        );
+        f(guard.1.as_mut().expect("just set"))
+    }
+
+    pub(crate) fn with_text<R>(&self, f: impl FnOnce(&mut TextContext) -> R) -> R {
+        struct PutBack<'a>(&'a Cell<Option<TextContext>>, Option<TextContext>);
+        impl Drop for PutBack<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1.take());
+            }
+        }
+        let mut guard = PutBack(
+            &self.text,
+            Some(self.text.take().expect("TextContext already borrowed")),
+        );
+        f(guard.1.as_mut().expect("just set"))
+    }
+
+    pub(crate) fn with_both<R>(&self, f: impl FnOnce(&mut LocalToken, &mut TextContext) -> R) -> R {
+        self.with_token(|token| self.with_text(|text| f(token, text)))
+    }
+}
+
 /// The frame's layout as the engine holds it (`dom_api::FrameLayout`):
-/// its view, the thread's token (style writes with it, all else reads) and
-/// text, and the viewport the renderer last gave it.
+/// its view, the thread's shared token and text, and the viewport the
+/// renderer last gave it.
 pub(crate) struct Frame {
     pub(crate) view: FrameView,
     document: NodeId,
-    pub(crate) token: LocalToken,
-    pub(crate) text: TextContext,
+    pub(crate) shared: Rc<ThreadShared>,
     viewport: SizeF,
     device_scale_factor: f32,
     window_screen_rect: Option<RectF>,
@@ -2032,25 +2086,23 @@ pub(crate) struct Frame {
     pub(crate) svg_images: SvgImages,
     /// The document whose frame the queries are of (`shows`).
     selected: NodeId,
-    /// The frame's widget (the thread's until the first frame takes it).
+    /// The frame's widget (the local root's until the first frame takes it).
     pub(crate) widget: crate::frame_widget::FrameWidget,
 }
 
 impl Frame {
     /// `view`, of the document whose id is `document`, with the thread's
-    /// token, text and widget.
+    /// shared token and text and the local root's widget.
     pub(crate) fn new(
         view: FrameView,
         document: NodeId,
-        token: LocalToken,
-        text: TextContext,
+        shared: Rc<ThreadShared>,
         widget: crate::frame_widget::FrameWidget,
     ) -> Self {
         Self {
             view,
             document,
-            token,
-            text,
+            shared,
             widget,
             viewport: SizeF::default(),
             device_scale_factor: 1.0,
@@ -2059,12 +2111,6 @@ impl Frame {
             svg_images: SvgImages::default(),
             selected: document,
         }
-    }
-
-    /// The thread's text and widget back, as the page takes another engine
-    /// (another DOM): the view, of the DOM that goes, and the token go.
-    pub(crate) fn into_thread_parts(self) -> (TextContext, crate::frame_widget::FrameWidget) {
-        (self.text, self.widget)
     }
 
     /// The view the queries are of (`FrameLayout::shows`).
@@ -2200,21 +2246,22 @@ impl Frame {
     pub(crate) fn update_all_lifecycle_phases(&mut self, dom: &mut Dom) -> Arc<PaintOutput> {
         let Self {
             view,
-            token,
-            text,
+            shared,
             svg_images,
             viewport,
             device_scale_factor,
             ..
         } = self;
-        view.update_all_lifecycle_phases(
-            dom,
-            token,
-            text,
-            svg_images,
-            *viewport,
-            *device_scale_factor,
-        )
+        shared.with_both(|token, text| {
+            view.update_all_lifecycle_phases(
+                dom,
+                token,
+                text,
+                svg_images,
+                *viewport,
+                *device_scale_factor,
+            )
+        })
     }
 }
 
@@ -2324,7 +2371,10 @@ impl Frame {
             word_spacing: 0.0,
             kerning: computed_style::FontKerning::Auto,
         };
-        Some(layout::shape_canvas_text(&mut self.text, text, &style))
+        Some(
+            self.shared
+                .with_text(|text_cx| layout::shape_canvas_text(text_cx, text, &style)),
+        )
     }
 
     /// `FrameView::wheel`, style and layout brought up to date first
@@ -2357,13 +2407,14 @@ impl dom_api::FrameLayout for Frame {
     fn update_style_and_layout(&mut self, cx: &Cx<'_, '_>) {
         let Self {
             view,
-            token,
-            text,
+            shared,
             viewport,
             device_scale_factor,
             ..
         } = self;
-        view.update_style_and_layout(cx, token, text, *viewport, *device_scale_factor);
+        shared.with_both(|token, text| {
+            view.update_style_and_layout(cx, token, text, *viewport, *device_scale_factor);
+        });
     }
 
     /// The shown document's frame's style only: its own (a child frame's at
@@ -2372,7 +2423,7 @@ impl dom_api::FrameLayout for Frame {
         let selected = self.selected;
         let Self {
             view,
-            token,
+            shared,
             viewport,
             device_scale_factor,
             document,
@@ -2388,7 +2439,7 @@ impl dom_api::FrameLayout for Frame {
         } else {
             view
         };
-        frame.update_style(cx, token);
+        shared.with_token(|token| frame.update_style(cx, token));
     }
 
     fn element_box(&self, node: NodeId) -> Option<ElementBox> {
@@ -2417,7 +2468,9 @@ impl dom_api::FrameLayout for Frame {
         style: &computed_style::CanvasTextStyle,
         ink: bool,
     ) -> Option<gfx::ShapedText> {
-        let mut shaped = layout::shape_canvas_text(&mut self.text, text, style);
+        let mut shaped = self
+            .shared
+            .with_text(|text_cx| layout::shape_canvas_text(text_cx, text, style));
         if ink {
             shaped.ink = raster::ink_bounds(&shaped.runs);
         }
@@ -2465,14 +2518,15 @@ impl dom_api::FrameLayout for Frame {
         }
         let Self {
             view,
-            token,
-            text,
+            shared,
             viewport,
             device_scale_factor,
             selected,
             ..
         } = self;
-        view.update_frames_around(cx, token, text, *viewport, *device_scale_factor, *selected);
+        shared.with_both(|token, text| {
+            view.update_frames_around(cx, token, text, *viewport, *device_scale_factor, *selected);
+        });
         self.selected().viewport
     }
 
@@ -2527,7 +2581,8 @@ impl dom_api::FrameLayout for Frame {
         cx: &Cx<'_, 'gc>,
         node: NodeRef<'gc>,
     ) -> Option<Arc<computed_style::ComputedStyle>> {
-        cx.computed_style(node, &self.token).cloned()
+        self.shared
+            .with_token(|token| cx.computed_style(node, token).cloned())
     }
 
     fn pseudo_style<'gc>(
@@ -2536,11 +2591,13 @@ impl dom_api::FrameLayout for Frame {
         element: NodeRef<'gc>,
         pseudo: computed_style::PseudoId,
     ) -> Option<Arc<computed_style::ComputedStyle>> {
-        cx.element_style(element, &self.token)?
-            .pseudo
-            .as_ref()?
-            .get(pseudo)
-            .cloned()
+        self.shared.with_token(|token| {
+            cx.element_style(element, token)?
+                .pseudo
+                .as_ref()?
+                .get(pseudo)
+                .cloned()
+        })
     }
 
     /// A child frame's point hit through the top-level frame's pre-paint,
@@ -2565,23 +2622,31 @@ impl dom_api::FrameLayout for Frame {
     }
 
     fn svg_geometry<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> SvgGeometry {
-        self.selected()
-            .svg_geometry(layout::svg_element(cx, &self.token, element))
+        self.shared.with_token(|token| {
+            self.selected()
+                .svg_geometry(layout::svg_element(cx, token, element))
+        })
     }
 
     /// One not styled (not in the document) is no shape: a `<path>` still
     /// has its data, as Blink's `SVGPathElement` reads it (relative
     /// commands made absolute, what comes before an error).
     fn svg_shape_path<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<gfx::Path> {
-        if let Some(path) =
-            self.selected()
-                .svg_shape_path(layout::svg_element(cx, &self.token, element))
-        {
-            return Some(path);
+        let styled = self.shared.with_token(|token| {
+            if let Some(path) = self
+                .selected()
+                .svg_shape_path(layout::svg_element(cx, token, element))
+            {
+                return Ok(path);
+            }
+            Err(cx.computed_style(element, token).is_some())
+        });
+        match styled {
+            Ok(path) => return Some(path),
+            Err(true) => return None,
+            Err(false) => {}
         }
-        if cx.computed_style(element, &self.token).is_some()
-            || cx.qualified_name(element) != Some(dom::QualifiedName::svg(dom::names::local::PATH))
-        {
+        if cx.qualified_name(element) != Some(dom::QualifiedName::svg(dom::names::local::PATH)) {
             return None;
         }
         let data = cx
@@ -2598,16 +2663,20 @@ impl dom_api::FrameLayout for Frame {
         point: PointF,
         stroke: bool,
     ) -> bool {
-        self.selected().svg_point_in_shape(
-            layout::svg_element(cx, &self.token, element),
-            point,
-            stroke,
-        )
+        self.shared.with_token(|token| {
+            self.selected().svg_point_in_shape(
+                layout::svg_element(cx, token, element),
+                point,
+                stroke,
+            )
+        })
     }
 
     fn svg_text_chars<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Vec<SvgTextChar> {
-        self.selected()
-            .svg_text_chars(layout::svg_element(cx, &self.token, element))
+        self.shared.with_token(|token| {
+            self.selected()
+                .svg_text_chars(layout::svg_element(cx, token, element))
+        })
     }
 
     fn elements_at(&mut self, point: PointF) -> Vec<NodeId> {
@@ -2654,7 +2723,10 @@ impl dom_api::FrameLayout for Frame {
         else {
             return false;
         };
-        let Some(caret) = focused_caret(cx, &self.token, document, box_tree, &mut self.text) else {
+        let Some(caret) = self
+            .shared
+            .with_both(|token, text| focused_caret(cx, token, document, box_tree, text))
+        else {
             return false;
         };
         let Some(rect) = caret_rect(box_tree, fragment, caret) else {
@@ -4879,5 +4951,21 @@ mod tests {
             ],
         );
         assert_eq!(read, [1600.0, 1600.0]);
+    }
+
+    /// `ThreadShared` lends the thread's single `LocalToken` and `TextContext`
+    /// to multiple callers in turn and restores both even if a closure unwinds.
+    #[test]
+    fn thread_shared_restores_token_and_text_after_unwind() {
+        let shared = Rc::new(ThreadShared::new(LocalToken::new(), TextContext::new(true)));
+        let shared_b = Rc::clone(&shared);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.with_both(|_token, _text| -> () {
+                panic!("simulated unwind");
+            });
+        }));
+        assert!(panicked.is_err());
+        let ok = shared_b.with_both(|_token, _text| true);
+        assert!(ok);
     }
 }

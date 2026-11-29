@@ -6,35 +6,175 @@
 //! inspector answers the rest (V8's: `Runtime`, `Debugger`...), what it
 //! hasn't that it isn't there.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use dom_api::{DevToolsQueued, EngineSettings, ScriptEngine};
+use protocol::LocalFrameToken;
 use protocol::control_channel::BrowserSender;
 use protocol::renderer::{DevToolsSessionState, RendererHostMsg, RendererMsg};
 use url::Url;
 
-use super::RenderThread;
 use super::page_agent::FrameInfo;
+use super::{ActiveRoot, LocalRootWidget, PageState, RenderThread, ThreadState};
 use crate::frame_view::Frame;
 use crate::task_queue::{MainThreadScheduler, MainThreadTask, TaskQueue, TaskQueues};
 
 /// JSON-RPC's "method not found", as CDP answers a method no one has.
 const METHOD_NOT_FOUND: i64 = -32601;
 
+/// Per-local-root DevTools handles registered in [`DevToolsViews`] so
+/// [`DevToolsQueueHandle`] can dispatch commands and rendering tasks while
+/// script is paused inside an engine call.
+#[derive(Clone)]
+pub(super) struct DevToolsView {
+    pub(super) root_frame: Option<dom_api::FrameId>,
+    pub(super) to_browser: BrowserSender,
+    pub(super) page_agent: Rc<super::page_agent::PageAgent>,
+    pub(super) network_agent: Rc<super::network_agent::NetworkAgent>,
+    pub(super) log_agent: Rc<super::log_agent::LogAgent>,
+    pub(super) dom_agent: Rc<super::dom_agent::DomAgent>,
+    pub(super) css_agent: Rc<super::css_agent::CssAgent>,
+    pub(super) overlay_agent: Rc<super::overlay_agent::OverlayAgent>,
+    pub(super) devtools_states: Rc<SessionStates>,
+}
+
+/// Dispatch table shared (`Rc<RefCell<...>>`) on the single main thread
+/// between [`ThreadState`] and [`DevToolsQueueHandle`]. No borrow outlives
+/// one lookup or update.
+#[derive(Default)]
+pub(super) struct DevToolsViews {
+    views: RefCell<HashMap<LocalFrameToken, DevToolsView>>,
+    sessions: RefCell<HashMap<String, LocalFrameToken>>,
+    roots: RefCell<HashMap<dom_api::FrameId, LocalFrameToken>>,
+}
+
+impl DevToolsViews {
+    pub(super) fn register_root(&self, token: LocalFrameToken, view: DevToolsView) {
+        if let Some(root_frame) = view.root_frame {
+            self.roots.borrow_mut().insert(root_frame, token);
+        }
+        self.views.borrow_mut().insert(token, view);
+    }
+
+    pub(super) fn set_root_frame(&self, token: LocalFrameToken, root_frame: dom_api::FrameId) {
+        if let Some(view) = self.views.borrow_mut().get_mut(&token) {
+            if let Some(old) = view.root_frame.replace(root_frame) {
+                self.roots.borrow_mut().remove(&old);
+            }
+            self.roots.borrow_mut().insert(root_frame, token);
+        }
+    }
+
+    pub(super) fn remove_root(&self, token: LocalFrameToken, root_frame: Option<dom_api::FrameId>) {
+        let removed = self.views.borrow_mut().remove(&token);
+        let frame = root_frame.or_else(|| removed.and_then(|v| v.root_frame));
+        if let Some(frame) = frame {
+            self.roots.borrow_mut().remove(&frame);
+        }
+        self.sessions.borrow_mut().retain(|_, root| *root != token);
+    }
+
+    pub(super) fn attach_session(&self, session: String, token: LocalFrameToken) {
+        self.sessions.borrow_mut().insert(session, token);
+    }
+
+    pub(super) fn detach_session(&self, session: &str) {
+        self.sessions.borrow_mut().remove(session);
+    }
+
+    pub(super) fn root_of_session(&self, session: &str) -> Option<LocalFrameToken> {
+        self.sessions.borrow().get(session).copied()
+    }
+
+    fn for_session(&self, session: &str) -> Option<DevToolsView> {
+        let token = self.root_of_session(session)?;
+        self.for_token(token)
+    }
+
+    fn for_token(&self, token: LocalFrameToken) -> Option<DevToolsView> {
+        self.views.borrow().get(&token).cloned()
+    }
+
+    fn for_root_frame(&self, root_frame: dom_api::FrameId) -> Option<DevToolsView> {
+        let token = *self.roots.borrow().get(&root_frame)?;
+        self.for_token(token)
+    }
+
+    fn all_views(&self) -> Vec<DevToolsView> {
+        self.views.borrow().values().cloned().collect()
+    }
+
+    fn any_dom_enabled(&self) -> bool {
+        self.views
+            .borrow()
+            .values()
+            .any(|view| view.dom_agent.any_enabled())
+    }
+
+    /// Drops every cached `Rc` agent handle ahead of `RenderThread::drop`
+    /// clearing the DOM roots before the engine heap is freed.
+    pub(super) fn clear(&self) {
+        self.views.borrow_mut().clear();
+        self.sessions.borrow_mut().clear();
+        self.roots.borrow_mut().clear();
+    }
+}
+
 impl RenderThread {
     /// What the browser asked of DevTools' sessions, a task of the
     /// scheduler's that script paused or interrupted didn't take already.
     pub(super) fn run_devtools_task(&mut self, queued: DevToolsQueued) {
         match queued {
-            DevToolsQueued::Attach { session, state } => self.devtools_attach(session, state),
-            DevToolsQueued::Detach(session) => self.devtools_detach(&session),
+            DevToolsQueued::Attach { session, state } => {
+                if let Some(token) = self.thread.scheduler.devtools_session_root(&session)
+                    && let Some(mut active) = self.active_root(token)
+                {
+                    active.devtools_attach(session, state);
+                }
+                self.sync_devtools_wants();
+            }
+            DevToolsQueued::Detach(session) => {
+                let token = self
+                    .thread
+                    .devtools_views
+                    .root_of_session(&session)
+                    .or_else(|| self.thread.scheduler.devtools_session_root(&session));
+                if let Some(mut active) = token.and_then(|t| self.active_root(t)) {
+                    active.devtools_detach(&session);
+                }
+                self.thread.devtools_views.detach_session(&session);
+                self.thread.scheduler.forget_devtools_session(&session);
+                self.sync_devtools_wants();
+            }
             DevToolsQueued::Message { session, message } => {
-                self.devtools_message(&session, &message);
+                let Some(token) = self
+                    .thread
+                    .devtools_views
+                    .root_of_session(&session)
+                    .or_else(|| self.thread.scheduler.devtools_session_root(&session))
+                else {
+                    return;
+                };
+                if !self.local_roots.iter().any(|root| root.token == token) {
+                    return;
+                }
+                let handled = self
+                    .active_root(token)
+                    .is_some_and(|mut active| active.devtools_message_agents(&session, &message));
+                if handled {
+                    self.sync_devtools_wants();
+                    return;
+                }
+                if self.engine.is_none() {
+                    self.ensure_engine(false);
+                }
+                if let Some(mut active) = self.active_root(token) {
+                    active.devtools_message_with_engine(&session, &message);
+                }
+                self.sync_devtools_wants();
             }
             // The browser's queue has the shutdown; a frame to draw is said
             // only to script paused.
@@ -42,22 +182,138 @@ impl RenderThread {
         }
     }
 
+    /// Creates the single process-wide script engine if it does not exist yet
+    /// and registers every existing page and local root inside it.
+    pub(super) fn ensure_engine(&mut self, wasm: bool) {
+        if self.engine.is_some() {
+            return;
+        }
+        self.thread.engine_is_wasm = wasm;
+        let mut engine = make_engine(&self.thread);
+        for page in &mut self.pages {
+            let id = engine.create_page();
+            page.page_id = Some(id);
+            engine.set_page_focused(id, page.page_focused);
+            engine.set_page_visible(id, !page.page_hidden);
+        }
+        for root in &mut self.local_roots {
+            let Some(page) = self.pages.iter().find(|p| p.token == root.page) else {
+                continue;
+            };
+            let Some(page_id) = page.page_id else {
+                continue;
+            };
+            let root_frame =
+                engine.create_local_root(page_id, root.token, root.devtools_frame_token);
+            root.root_frame = Some(root_frame);
+            self.thread
+                .devtools_views
+                .set_root_frame(root.token, root_frame);
+            bind_local_root_on(&mut *engine, root, page, &self.thread, root_frame);
+        }
+        self.engine = Some(engine);
+        self.sync_devtools_wants();
+    }
+
+    /// Registers a newly created local root (and its page, if new) inside an
+    /// already-running script engine.
+    pub(super) fn register_local_root_in_engine(&mut self, token: LocalFrameToken) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        let Some(root) = self.local_roots.iter_mut().find(|r| r.token == token) else {
+            return;
+        };
+        if root.root_frame.is_some() {
+            return;
+        }
+        let Some(page) = self.pages.iter_mut().find(|p| p.token == root.page) else {
+            return;
+        };
+        let page_id = *page.page_id.get_or_insert_with(|| {
+            let id = engine.create_page();
+            engine.set_page_focused(id, page.page_focused);
+            engine.set_page_visible(id, !page.page_hidden);
+            id
+        });
+        let root_frame = engine.create_local_root(page_id, root.token, root.devtools_frame_token);
+        root.root_frame = Some(root_frame);
+        self.thread
+            .devtools_views
+            .set_root_frame(root.token, root_frame);
+        bind_local_root_on(&mut **engine, root, page, &self.thread, root_frame);
+    }
+
+    /// Updates engine-wide DevTools capture flags (`DevToolsWants`) as the
+    /// union across all active local roots.
+    pub(super) fn sync_devtools_wants(&mut self) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        let stacks = self
+            .local_roots
+            .iter()
+            .any(|root| root.network_agent.wants_stacks());
+        let frames = self
+            .local_roots
+            .iter()
+            .any(|root| root.page_agent.any_enabled());
+        let dom_changes = self
+            .local_roots
+            .iter()
+            .any(|root| root.dom_agent.any_enabled());
+        engine.set_stacks_wanted(stacks, frames);
+        engine.dom_mut().set_dom_changes_wanted(dom_changes);
+    }
+
+    /// The loop waits for its next task (`idle`), or has one: the engine's
+    /// inspector tells the two apart in a profile.
+    pub(super) fn set_idle(&mut self, idle: bool) {
+        if let Some(engine) = &mut self.engine {
+            engine.set_idle(idle);
+        }
+    }
+
+    /// Drains any console notes not attributed to an active local root's
+    /// document (such as unattributed notes with `document: None`), adding
+    /// them to the first local root's log if one exists.
+    pub(super) fn drain_remaining_console_notes(&mut self) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        let notes = engine.dom_mut().take_console_notes();
+        if let Some(first) = self.local_roots.first() {
+            for note in notes {
+                first
+                    .log_agent
+                    .add(super::log_agent::LogEntry::of_dom(note));
+            }
+        }
+    }
+}
+
+impl ActiveRoot<'_> {
     /// `session` attached; with `state`, it goes on where it was in the
     /// tab's renderer before (Blink's `DevToolsSession` reattaching), each
     /// agent as that one told it: `DOM` before the two that need it.
     pub(super) fn devtools_attach(&mut self, session: String, state: Option<DevToolsSessionState>) {
-        if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+        self.thread
+            .devtools_views
+            .attach_session(session.clone(), self.root.token);
+        if let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
             && let Some(mut lr) = engine.local_root(root)
         {
             let engine_state = state.as_ref().and_then(|state| state.engine.as_deref());
             lr.devtools_attach(
                 session.clone(),
-                devtools_send(&self.to_browser, &self.devtools_states, &session),
+                devtools_send(&self.root.to_browser, &self.root.devtools_states, &session),
                 engine_state,
             );
         }
-        self.devtools_sessions.retain(|known| *known != session);
-        self.devtools_sessions.push(session.clone());
+        self.root
+            .devtools_sessions
+            .retain(|known| *known != session);
+        self.root.devtools_sessions.push(session.clone());
         let Some(state) = state else {
             return;
         };
@@ -69,28 +325,24 @@ impl RenderThread {
                 .and_then(|(_, state)| serde_json::from_str::<serde_json::Value>(state).ok())
         };
         if let Some(page) = agent_state("Page") {
-            self.page_agent.restore(&session, &page);
+            self.root.page_agent.restore(&session, &page);
         }
         if let Some(network) = agent_state("Network") {
-            self.network_agent.restore(&session, &network);
+            self.root.network_agent.restore(&session, &network);
         }
         if let Some(log) = agent_state("Log") {
-            self.log_agent.restore(&session, &log);
+            self.root.log_agent.restore(&session, &log);
         }
         if let Some(dom) = agent_state("DOM") {
-            self.dom_agent.restore(&session, &dom);
-            if let Some(engine) = &mut self.engine {
-                engine.dom_mut().set_dom_changes_wanted(true);
-            }
+            self.root.dom_agent.restore(&session, &dom);
         }
         if let Some(css) = agent_state("CSS") {
-            self.css_agent.restore(&session, &css);
+            self.root.css_agent.restore(&session, &css);
         }
         if let Some(overlay) = agent_state("Overlay") {
-            self.overlay_agent.restore(&session, &overlay);
+            self.root.overlay_agent.restore(&session, &overlay);
         }
-        self.update_stacks_wanted();
-        self.devtools_states.restored(&session, state);
+        self.root.devtools_states.restored(&session, state);
     }
 
     /// Tells the browser what `session` has on now, if a command changed it:
@@ -102,53 +354,49 @@ impl RenderThread {
             .engine
             .as_ref()
             .and_then(|engine| engine.devtools_state(session))
-            .or_else(|| self.devtools_states.engine(session));
-        self.devtools_states.tell(
+            .or_else(|| self.root.devtools_states.engine(session));
+        self.root.devtools_states.tell(
             session,
             engine,
             agents_state(
-                &self.page_agent,
-                &self.network_agent,
-                &self.log_agent,
-                &self.dom_agent,
-                &self.css_agent,
-                &self.overlay_agent,
+                &self.root.page_agent,
+                &self.root.network_agent,
+                &self.root.log_agent,
+                &self.root.dom_agent,
+                &self.root.css_agent,
+                &self.root.overlay_agent,
                 session,
             ),
         );
     }
 
     pub(super) fn devtools_detach(&mut self, session: &str) {
-        if let Some(engine) = &mut self.engine {
+        if let Some(engine) = self.engine.as_mut() {
             engine.devtools_detach(session);
         }
-        self.page_agent.detach(session);
-        self.network_agent.detach(session);
-        self.log_agent.detach(session);
-        self.dom_agent.detach(session);
-        self.css_agent
+        self.root.page_agent.detach(session);
+        self.root.network_agent.detach(session);
+        self.root.log_agent.detach(session);
+        self.root.dom_agent.detach(session);
+        self.root
+            .css_agent
             .detach(session, self.engine.as_mut().map(|engine| engine.dom_mut()));
-        self.overlay_agent.detach(session);
-        if let Some(engine) = &mut self.engine {
-            engine
-                .dom_mut()
-                .set_dom_changes_wanted(self.dom_agent.any_enabled());
-        }
-        self.devtools_sessions.retain(|known| known != session);
-        self.devtools_states.forget(session);
-        self.update_stacks_wanted();
+        self.root.overlay_agent.detach(session);
+        self.root.devtools_sessions.retain(|known| known != session);
+        self.root.devtools_states.forget(session);
+        self.thread.devtools_views.detach_session(session);
     }
 
     /// Tells the `Page` agent the frames now, while there are sessions:
     /// what changed goes to those that turned `Page` on.
     pub(super) fn tell_frames(&mut self) {
-        if !self.devtools_sessions.is_empty() {
+        if !self.root.devtools_sessions.is_empty() {
             let frames = self.frame_infos();
-            self.page_agent.update(frames);
-            if self.dom_agent.any_enabled() {
+            self.root.page_agent.update(frames);
+            if self.root.dom_agent.any_enabled() {
                 let frames = self.dom_frames();
-                if let Some(engine) = &mut self.engine {
-                    self.dom_agent.set_frames(engine.dom_mut(), frames);
+                if let Some(engine) = self.engine.as_mut() {
+                    self.root.dom_agent.set_frames(engine.dom_mut(), frames);
                 }
             }
         }
@@ -157,46 +405,37 @@ impl RenderThread {
     /// What a task left for DevTools, told as it ends (Blink's
     /// `WebDevToolsAgentImpl::DidProcessTask` flushes each session's
     /// queued events): the warnings script earned, the frames if one was
-    /// made, went or committed a document (a new frame's initial document
-    /// and an iframe's new document are what the agents' comparing
-    /// tells), and the DOM's changes. The warnings go to the page's log whether or not a
-    /// session is attached (it keeps them for one to come); the rest only
-    /// while one is.
+    /// made, went or committed a document, and the DOM's changes.
     pub(super) fn tell_devtools_after_task(&mut self) {
         self.log_console_warnings();
-        if self.devtools_sessions.is_empty() {
+        if self.root.devtools_sessions.is_empty() {
             return;
         }
-        if std::mem::take(&mut self.frames_changed) {
+        if std::mem::take(&mut self.root.frames_changed) {
             self.tell_frames();
         }
-        if self.dom_agent.any_enabled() {
+        if self.root.dom_agent.any_enabled() {
             self.tell_dom_changes();
         }
     }
 
-    /// Tells the `DOM` agent's sessions of the DOM's changes since.
+    /// Tells the `DOM` agent's sessions of this local root's DOM changes since.
     pub(super) fn tell_dom_changes(&mut self) {
-        if let Some(engine) = &mut self.engine {
-            self.dom_agent.take_changes(engine.dom_mut());
+        if let Some(engine) = self.engine.as_mut() {
+            self.root.dom_agent.take_changes(engine.dom_mut());
         }
     }
 
     /// The frames, parents first, as DevTools' `Page.Frame`s tell them.
-    /// Before the main frame's first document commits, the main frame
-    /// with none, as Chrome's tab has its frame from the start (its
-    /// initial empty document: no URL, an opaque origin).
     fn frame_infos(&mut self) -> Vec<FrameInfo> {
-        if self.render_frames.top_document().is_some() {
+        if self.root.render_frames.top_document().is_some() {
             return self.document_frame_infos();
         }
         let mut frames = Vec::new();
-        if let Some(token) = self.render_frames.top_devtools_token() {
+        if let Some(token) = self.root.render_frames.top_devtools_token() {
             frames.push(FrameInfo {
                 id: token.to_string(),
                 parent_id: None,
-                // No navigation's: theirs start at 1, so its first
-                // document's is told as navigated.
                 loader_id: "0".to_owned(),
                 document: 0,
                 name: None,
@@ -213,49 +452,50 @@ impl RenderThread {
         frames
     }
 
-    /// Answers `message` with the agent whose it is, or hands it to the
-    /// engine's inspector (made now if it isn't yet: the page's first
-    /// document hasn't come), as a task of its own: script it runs
-    /// (`Runtime.evaluate`) is followed by a microtask checkpoint, as any
-    /// task's. One that none takes is answered that the method isn't
-    /// there.
-    pub(super) fn devtools_message(&mut self, session: &str, message: &str) {
-        // The agents', with the frames as they are now.
+    /// Dispatches `message` to the engine-independent renderer agents
+    /// (`Page`, `Network`, `Log`); returns `true` if handled.
+    pub(super) fn devtools_message_agents(&mut self, session: &str, message: &str) -> bool {
         self.tell_frames();
         let answer = self
+            .root
             .page_agent
             .dispatch(session, message)
-            .or_else(|| self.network_agent.dispatch(session, message))
-            .or_else(|| self.log_agent.dispatch(session, message));
+            .or_else(|| self.root.network_agent.dispatch(session, message))
+            .or_else(|| self.root.log_agent.dispatch(session, message));
+        let Some(answer) = answer else {
+            return false;
+        };
+        self.tell_devtools_state(session);
+        send_answer(&self.root.to_browser, session, &answer);
+        true
+    }
+
+    /// Dispatches `message` to the DOM/CSS/Overlay agents or the script
+    /// engine's inspector once the engine has been created.
+    pub(super) fn devtools_message_with_engine(&mut self, session: &str, message: &str) {
+        let answer = self
+            .engine
+            .as_mut()
+            .zip(self.root.root_frame)
+            .and_then(|(engine, root)| {
+                let mut page = engine.local_root(root)?.into_devtools_page();
+                if let Some(answer) = self.root.dom_agent.dispatch(session, message, &mut *page) {
+                    self.root.css_agent.dom_answered(session, &mut *page);
+                    return Some(answer);
+                }
+                self.root
+                    .css_agent
+                    .dispatch(session, message, &mut *page)
+                    .or_else(|| {
+                        self.root
+                            .overlay_agent
+                            .dispatch(session, message, &mut *page)
+                    })
+            });
         if let Some(answer) = answer {
-            // The stacks they want from now on (`Page.enable`,
-            // `Network.setAttachDebugStack`).
-            self.update_stacks_wanted();
-            self.tell_devtools_state(session);
-            send_answer(&self.to_browser, session, &answer);
-            return;
-        }
-        if self.engine.is_none() {
-            self.engine = Some(self.make_engine());
-        }
-        let root = self.ensure_local_root_in_engine();
-        let answer = self.engine.as_mut().zip(root).and_then(|(engine, root)| {
-            let mut page = engine.local_root(root)?.into_devtools_page();
-            if let Some(answer) = self.dom_agent.dispatch(session, message, &mut *page) {
-                self.css_agent.dom_answered(session, &mut *page);
-                return Some(answer);
-            }
-            self.css_agent
-                .dispatch(session, message, &mut *page)
-                .or_else(|| self.overlay_agent.dispatch(session, message, &mut *page))
-        });
-        if let Some(answer) = answer {
-            // The sheets `CSS` wants the texts of, asked for in the task
-            // that wanted them (Blink's `InspectorResourceContentLoader`
-            // fetches in `CSS.enable`'s).
             self.start_css_refetches();
             self.tell_devtools_state(session);
-            send_answer(&self.to_browser, session, &answer);
+            send_answer(&self.root.to_browser, session, &answer);
             return;
         }
         let handled = self
@@ -263,7 +503,6 @@ impl RenderThread {
             .as_mut()
             .is_some_and(|engine| engine.dispatch_devtools_message(session, message));
         if handled {
-            // What its script left for the page (its results, warnings).
             self.send_harness_results();
             self.log_console_warnings();
             self.tell_devtools_state(session);
@@ -279,173 +518,128 @@ impl RenderThread {
                 "message": format!("'{method}' wasn't found"),
             },
         });
-        let _ = self.to_browser.send(RendererHostMsg::DevToolsMessage {
+        let _ = self.root.to_browser.send(RendererHostMsg::DevToolsMessage {
             session: session.to_owned(),
             message: answer.to_string(),
         });
     }
+
+    /// The messages the DOM's operations left for documents in this local root
+    /// (Blink's `ExecutionContext::AddConsoleMessage`): its log has them.
+    pub(super) fn log_console_warnings(&mut self) {
+        if self.engine.is_none() || self.root.root_frame.is_none() {
+            return;
+        }
+        let frames = self.frames_with_documents();
+        let mut owned = Vec::with_capacity(frames.len());
+        for frame in frames {
+            if let Some(document) = self.engine_document(frame)
+                && let Some(engine) = self.engine.as_mut()
+            {
+                owned.push(engine.dom_mut().read(|cx| cx.node_id(document.get(cx.gc))));
+            }
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        for note in engine
+            .dom_mut()
+            .take_console_notes_for(|doc| doc.is_some_and(|d| owned.contains(&d)))
+        {
+            self.root
+                .log_agent
+                .add(super::log_agent::LogEntry::of_dom(note));
+        }
+    }
 }
 
-impl RenderThread {
-    /// The page's engine, as its first document (or DevTools' first
-    /// command for its inspector) comes: its `console` printed
-    /// (`print_console`), its inspector taking from the DevTools queue
-    /// while script is paused or busy, and attached to the browser's
-    /// sessions, its frames named as DevTools names them.
-    pub(super) fn make_engine(&mut self) -> Box<dyn ScriptEngine> {
-        // The wasm one for a page whose document declared its scripts wasm.
-        let make = self
-            .script_engine
-            .wasm_engine
-            .filter(|_| self.engine_is_wasm)
-            .unwrap_or(self.script_engine.engine);
-        let mut engine = make(EngineSettings {
-            web_tests: self.web_tests,
-        });
-        if let Some(terminator) = &self.terminator {
-            terminator.set(engine.terminator());
-        }
-        // The engine's platform tasks, a task of the scheduler's as V8
-        // posts them (Blink's task runner for V8).
-        engine.set_platform_task_waker(self.scheduler.platform_task_waker());
-        // The DOM's tasks, each a task of the scheduler's in its turn with
-        // the thread's own (Blink's frame task runners).
-        engine
-            .dom_mut()
-            .set_task_waker(self.scheduler.dom_task_waker());
-        // `document.cookie`, a read waiting for the browser.
-        engine.set_cookie_host(Box::new(super::documents::RendererCookieHost {
-            to_browser: self.to_browser.clone(),
-            scheduler: self.scheduler.clone(),
-        }));
-        // What every frame's `navigator` answers, a new iframe's too.
-        engine
-            .dom_mut()
-            .set_agent(&self.user_agent, self.automation);
-        // `new Worker()`'s, on the thread's workers.
-        engine.set_worker_host(self.workers.host());
-        engine.set_console_sink(Box::new(|message| {
-            let kind = if message.uncaught {
-                "uncaught"
-            } else {
-                "console"
-            };
-            super::print_console(kind, &message.text, &message.url, message.line)
-        }));
-        let interrupter = engine.set_devtools_queue(Box::new(DevToolsQueueHandle {
-            scheduler: self.scheduler.clone(),
-            page_agent: self.page_agent.clone(),
-            network_agent: self.network_agent.clone(),
-            log_agent: self.log_agent.clone(),
-            dom_agent: self.dom_agent.clone(),
-            css_agent: self.css_agent.clone(),
-            overlay_agent: self.overlay_agent.clone(),
-            devtools_states: self.devtools_states.clone(),
-            to_browser: self.to_browser.clone(),
-            automation: self.automation,
-            cannot_render: Cell::new(false),
-        }));
-        self.scheduler.set_interrupter(interrupter);
-        let page = engine.create_page();
-        self.page_id = Some(page);
-        self.root_frame = None;
-        if let (Some(local), Some(devtools)) = (
-            self.render_frames.top_local_token(),
-            self.render_frames.top_devtools_token(),
-        ) {
-            let root = engine.create_local_root(page, local, devtools);
-            self.root_frame = Some(root);
-            self.bind_local_root_on(&mut *engine, root);
-        }
-        engine.set_stacks_wanted(
-            self.network_agent.wants_stacks(),
-            self.page_agent.any_enabled(),
+/// Creates the renderer's script engine (`make_engine`) wired to process-level
+/// services (`MainThreadScheduler`, `RendererCookieHost`, `Workers`,
+/// `DevToolsQueueHandle`).
+fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
+    let make = thread
+        .script_engine
+        .wasm_engine
+        .filter(|_| thread.engine_is_wasm)
+        .unwrap_or(thread.script_engine.engine);
+    let mut engine = make(EngineSettings {
+        web_tests: thread.web_tests,
+    });
+    if let Some(terminator) = &thread.terminator {
+        terminator.set(engine.terminator());
+    }
+    engine.set_platform_task_waker(thread.scheduler.platform_task_waker());
+    engine
+        .dom_mut()
+        .set_task_waker(thread.scheduler.dom_task_waker());
+    engine.set_cookie_host(Box::new(super::documents::RendererCookieHost {
+        to_browser: thread.process_to_browser.clone(),
+        scheduler: thread.scheduler.clone(),
+    }));
+    engine
+        .dom_mut()
+        .set_agent(&thread.user_agent, thread.automation);
+    engine.set_worker_host(thread.workers.host());
+    engine.set_console_sink(Box::new(|message| {
+        let kind = if message.uncaught {
+            "uncaught"
+        } else {
+            "console"
+        };
+        super::print_console(kind, &message.text, &message.url, message.line)
+    }));
+    let interrupter = engine.set_devtools_queue(Box::new(DevToolsQueueHandle {
+        scheduler: thread.scheduler.clone(),
+        views: thread.devtools_views.clone(),
+        automation: thread.automation,
+        cannot_render: Cell::new(false),
+    }));
+    thread.scheduler.set_interrupter(interrupter);
+    engine
+}
+
+/// Attaches a local root's per-root sinks (`LoadSink`, `FrameClient`,
+/// `StorageHost`) and any already-attached DevTools sessions onto its engine
+/// local root.
+fn bind_local_root_on(
+    engine: &mut dyn ScriptEngine,
+    root: &LocalRootWidget,
+    page: &PageState,
+    thread: &ThreadState,
+    root_frame: dom_api::FrameId,
+) {
+    let Some(mut lr) = engine.local_root(root_frame) else {
+        return;
+    };
+    lr.set_load_sink(Box::new(super::documents::RendererLoadSink {
+        local_root: root.token,
+        to_browser: root.to_browser.clone(),
+        scheduler: thread.scheduler.clone(),
+        request_urls: thread.request_urls.clone(),
+        blob_urls: thread.blob_urls.clone(),
+        network_agent: root.network_agent.clone(),
+    }));
+    lr.set_frame_client(Box::new(super::documents::RendererFrameClient {
+        local_root: root.token,
+        to_browser: root.to_browser.clone(),
+        page_agent: root.page_agent.clone(),
+        dom_agent: root.dom_agent.clone(),
+        network_agent: root.network_agent.clone(),
+        scheduler: thread.scheduler.clone(),
+        own_history_entries: page.own_history_entries.clone(),
+    }));
+    lr.set_storage_host(Box::new(super::documents::RendererStorageHost {
+        local_root: root.token,
+        to_browser: root.to_browser.clone(),
+        scheduler: thread.scheduler.clone(),
+    }));
+    for session in &root.devtools_sessions {
+        let state = root.devtools_states.engine(session);
+        lr.devtools_attach(
+            session.clone(),
+            devtools_send(&root.to_browser, &root.devtools_states, session),
+            state.as_deref(),
         );
-        // A session that came with `DOM` on (from the tab's renderer
-        // before) hears of the new engine's DOM's changes too.
-        engine
-            .dom_mut()
-            .set_dom_changes_wanted(self.dom_agent.any_enabled());
-        engine
-    }
-
-    /// Creates the single local root inside `self.engine` if the browser has
-    /// already provided its tokens via `CreateLocalRoot`.
-    pub(super) fn ensure_local_root_in_engine(&mut self) -> Option<dom_api::FrameId> {
-        if let Some(root) = self.root_frame {
-            return Some(root);
-        }
-        let (local, devtools) = (
-            self.render_frames.top_local_token()?,
-            self.render_frames.top_devtools_token()?,
-        );
-        let (root, mut engine) = {
-            let mut engine = self.engine.take()?;
-            let page = *self.page_id.get_or_insert_with(|| engine.create_page());
-            let root = engine.create_local_root(page, local, devtools);
-            (root, engine)
-        };
-        self.root_frame = Some(root);
-        self.bind_local_root_on(&mut *engine, root);
-        self.engine = Some(engine);
-        Some(root)
-    }
-
-    fn bind_local_root_on(&self, engine: &mut dyn ScriptEngine, root: dom_api::FrameId) {
-        let Some(mut lr) = engine.local_root(root) else {
-            return;
-        };
-        // `fetch()` and blob URLs at the call, on the thread's handles.
-        lr.set_load_sink(Box::new(super::documents::RendererLoadSink {
-            to_browser: self.to_browser.clone(),
-            scheduler: self.scheduler.clone(),
-            blob_urls: self.blob_urls.clone(),
-            network_agent: self.network_agent.clone(),
-        }));
-        // Its child frames told to the browser as they are made and go.
-        lr.set_frame_client(Box::new(super::documents::RendererFrameClient {
-            to_browser: self.to_browser.clone(),
-            page_agent: self.page_agent.clone(),
-            dom_agent: self.dom_agent.clone(),
-            network_agent: self.network_agent.clone(),
-            scheduler: self.scheduler.clone(),
-            own_history_entries: self.own_history_entries.clone(),
-        }));
-        // `localStorage`, its areas opened waiting for the browser.
-        lr.set_storage_host(Box::new(super::documents::RendererStorageHost {
-            to_browser: self.to_browser.clone(),
-            scheduler: self.scheduler.clone(),
-        }));
-        // Going on from what the browser was last told: the sessions as the
-        // engine before had them (of the other kind, or the tab's renderer
-        // before as it was attached).
-        for session in &self.devtools_sessions {
-            let state = self.devtools_states.engine(session);
-            lr.devtools_attach(
-                session.clone(),
-                devtools_send(&self.to_browser, &self.devtools_states, session),
-                state.as_deref(),
-            );
-        }
-    }
-
-    /// The loop waits for its next task (`idle`), or has one: the engine's
-    /// inspector tells the two apart in a profile.
-    pub(super) fn set_idle(&mut self, idle: bool) {
-        if let Some(engine) = &mut self.engine {
-            engine.set_idle(idle);
-        }
-    }
-
-    /// The messages the DOM's operations left since (Blink's
-    /// `ExecutionContext::AddConsoleMessage`): the page's log has them.
-    pub(super) fn log_console_warnings(&mut self) {
-        let Some(engine) = &mut self.engine else {
-            return;
-        };
-        for note in engine.dom_mut().take_console_notes() {
-            self.log_agent.add(super::log_agent::LogEntry::of_dom(note));
-        }
     }
 }
 
@@ -499,15 +693,7 @@ fn devtools_send(
 /// engine's, which it can't be borrowed in.
 struct DevToolsQueueHandle {
     scheduler: Arc<MainThreadScheduler>,
-    page_agent: Rc<super::page_agent::PageAgent>,
-    network_agent: Rc<super::network_agent::NetworkAgent>,
-    log_agent: Rc<super::log_agent::LogAgent>,
-    dom_agent: Rc<super::dom_agent::DomAgent>,
-    css_agent: Rc<super::css_agent::CssAgent>,
-    overlay_agent: Rc<super::overlay_agent::OverlayAgent>,
-    devtools_states: Rc<SessionStates>,
-    /// For a frame asked for (`RequestVisualState`) while paused.
-    to_browser: BrowserSender,
+    views: Rc<DevToolsViews>,
     automation: bool,
     /// The frame can't be drawn in this pause: the operation that called
     /// the paused script holds the layout (script paused in a
@@ -559,49 +745,62 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
         message: &str,
         page: &mut dyn dom_api::DevToolsPage,
     ) -> bool {
-        let answer = self
+        let Some(view) = self.views.for_session(session) else {
+            return false;
+        };
+        let previous = page.root();
+        if let Some(root_frame) = view.root_frame {
+            page.show_root(root_frame);
+        }
+        let answer = view
             .page_agent
             .dispatch(session, message)
-            .or_else(|| self.network_agent.dispatch(session, message))
-            .or_else(|| self.log_agent.dispatch(session, message))
+            .or_else(|| view.network_agent.dispatch(session, message))
+            .or_else(|| view.log_agent.dispatch(session, message))
             .or_else(|| {
-                let answer = self.dom_agent.dispatch(session, message, page)?;
-                self.css_agent.dom_answered(session, page);
+                let answer = view.dom_agent.dispatch(session, message, page)?;
+                view.css_agent.dom_answered(session, page);
+                page.dom()
+                    .set_dom_changes_wanted(self.views.any_dom_enabled());
                 Some(answer)
             })
-            .or_else(|| self.css_agent.dispatch(session, message, page))
-            .or_else(|| self.overlay_agent.dispatch(session, message, page));
+            .or_else(|| view.css_agent.dispatch(session, message, page))
+            .or_else(|| view.overlay_agent.dispatch(session, message, page));
+        page.show_root(previous);
         let Some(answer) = answer else {
             return false;
         };
-        self.devtools_states.tell(
+        view.devtools_states.tell(
             session,
-            self.devtools_states.engine(session),
+            view.devtools_states.engine(session),
             agents_state(
-                &self.page_agent,
-                &self.network_agent,
-                &self.log_agent,
-                &self.dom_agent,
-                &self.css_agent,
-                &self.overlay_agent,
+                &view.page_agent,
+                &view.network_agent,
+                &view.log_agent,
+                &view.dom_agent,
+                &view.css_agent,
+                &view.overlay_agent,
                 session,
             ),
         );
-        send_answer(&self.to_browser, session, &answer);
+        send_answer(&view.to_browser, session, &answer);
         true
     }
 
     fn dispatched(&self, session: &str, state: Vec<u8>) {
-        self.devtools_states.tell(
+        let Some(view) = self.views.for_session(session) else {
+            return;
+        };
+        view.devtools_states.tell(
             session,
             Some(state),
             agents_state(
-                &self.page_agent,
-                &self.network_agent,
-                &self.log_agent,
-                &self.dom_agent,
-                &self.css_agent,
-                &self.overlay_agent,
+                &view.page_agent,
+                &view.network_agent,
+                &view.log_agent,
+                &view.dom_agent,
+                &view.css_agent,
+                &view.overlay_agent,
                 session,
             ),
         );
@@ -609,7 +808,9 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
 
     fn paused(&self, page: &mut dyn dom_api::DevToolsPage) {
         self.cannot_render.set(Self::frame(page).is_none());
-        self.dom_agent.take_changes(page.dom());
+        if let Some(view) = self.views.for_root_frame(page.root()) {
+            view.dom_agent.take_changes(page.dom());
+        }
     }
 
     /// What the last command changed told (the DOM's changes), and a frame
@@ -617,16 +818,24 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
     /// last, or the overlay) or a frame waited for (`RequestVisualState`'s);
     /// none otherwise, so a pause with nothing changing draws nothing.
     fn waiting(&self, page: &mut dyn dom_api::DevToolsPage) {
-        self.dom_agent.take_changes(page.dom());
-        let Some((dom, frame)) = Self::frame(page) else {
-            return;
-        };
-        let widget = &mut frame.widget;
-        let needs = dom.read(|cx| cx.tree_version()) != widget.rendered_tree_version
-            || self.overlay_agent.showing()
-            || self.overlay_agent.version() != widget.overlay_version
-            || !widget.pending_visual_states.is_empty();
-        widget.layer_tree_host.set_needs_begin_main_frame(needs);
+        let previous = page.root();
+        for view in self.views.all_views() {
+            view.dom_agent.take_changes(page.dom());
+            let Some(root_frame) = view.root_frame else {
+                continue;
+            };
+            page.show_root(root_frame);
+            let Some((dom, frame)) = Self::frame(page) else {
+                continue;
+            };
+            let widget = &mut frame.widget;
+            let needs = dom.read(|cx| cx.tree_version()) != widget.rendered_tree_version
+                || view.overlay_agent.showing()
+                || view.overlay_agent.version() != widget.overlay_version
+                || !widget.pending_visual_states.is_empty();
+            widget.layer_tree_host.set_needs_begin_main_frame(needs);
+        }
+        page.show_root(previous);
     }
 
     /// The rendering's next task while script is paused: a main frame drawn
@@ -634,18 +843,51 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
     /// steps that run script: animation frames, resize observers), or a
     /// frame asked for.
     fn render(&self, page: &mut dyn dom_api::DevToolsPage) {
-        let Some((dom, frame)) = Self::frame(page) else {
-            // Left for after the pause.
-            self.cannot_render.set(true);
-            return;
-        };
         let Some(task) = self.scheduler.try_next(TaskQueues::RENDERING) else {
             return;
         };
+        let target = match &task {
+            MainThreadTask::Compositor { local_root, .. } => *local_root,
+            MainThreadTask::Browser {
+                local_root: Some(local_root),
+                msg,
+            } if matches!(msg.as_ref(), RendererMsg::RequestVisualState { .. }) => *local_root,
+            _ => return,
+        };
+        let Some(view) = self.views.for_token(target) else {
+            return;
+        };
+        if let MainThreadTask::Compositor {
+            task: compositor::ToMainThread::RasterFailed { message, count },
+            ..
+        } = task
+        {
+            view.log_agent
+                .add(super::log_agent::LogEntry::raster_failed(
+                    super::log_agent::RasterFailed::Tile,
+                    &raster::RasterFailure { message, count },
+                    "",
+                ));
+            return;
+        }
+        let Some(root_frame) = view.root_frame else {
+            return;
+        };
+        let previous = page.root();
+        page.show_root(root_frame);
+        let Some((dom, frame)) = Self::frame(page) else {
+            page.show_root(previous);
+            if root_frame == previous {
+                // Left for after the pause.
+                self.cannot_render.set(true);
+            }
+            return;
+        };
         match task {
-            MainThreadTask::Compositor(compositor::ToMainThread::BeginMainFrame {
-                scroll, ..
-            }) => {
+            MainThreadTask::Compositor {
+                task: compositor::ToMainThread::BeginMainFrame { scroll, .. },
+                ..
+            } => {
                 let _span = trace_event::trace_event!("ProxyMain::BeginMainFrame", paused = true);
                 if let Some(scroll) = &scroll
                     && frame.view.document_id() == scroll.document
@@ -655,8 +897,8 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
                 super::documents::update_lifecycle_and_layers(
                     dom,
                     frame,
-                    &self.overlay_agent,
-                    &self.css_agent,
+                    &view.overlay_agent,
+                    &view.css_agent,
                     None,
                 );
                 let widget = &mut frame.widget;
@@ -664,9 +906,14 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
                 promises.append(&mut widget.pending_visual_states);
                 widget.layer_tree_host.commit(promises);
             }
-            MainThreadTask::Browser(RendererMsg::RequestVisualState { request_id }) => {
+            MainThreadTask::Browser { msg, .. }
+                if matches!(msg.as_ref(), RendererMsg::RequestVisualState { .. }) =>
+            {
+                let RendererMsg::RequestVisualState { request_id } = *msg else {
+                    unreachable!()
+                };
                 if let Some(promise) =
-                    super::visual_state_promise(&self.to_browser, self.automation, request_id)
+                    super::visual_state_promise(&view.to_browser, self.automation, request_id)
                 {
                     frame.widget.pending_visual_states.push(promise);
                     frame
@@ -677,6 +924,7 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
             }
             _ => unreachable!("the rendering's queue has main frames and frames asked for"),
         }
+        page.show_root(previous);
     }
 }
 

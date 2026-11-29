@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use base::SequenceNumber;
 use dom_api::FrameId;
+use protocol::LocalFrameToken;
 use protocol::control_channel::BrowserSender;
 use protocol::network::{
     CredentialsMode, LoadFlags, LoadResult, RedirectMode, RequestDestination, RequestMode,
@@ -62,21 +63,90 @@ pub(crate) fn next_begin_navigation_id() -> u64 {
     NEXT_BEGIN_NAVIGATION_ID.with_borrow_mut(SequenceNumber::get_next)
 }
 
-/// The URL of each request the render thread sent, until it is answered,
-/// which the page's log names a failed load by (a `fetch()`'s is the
-/// DOM's, `Dom::sent_fetch`).
-#[derive(Debug, Default)]
-pub(crate) struct RequestUrls(HashMap<u64, String>);
+/// Each in-flight request the render thread or a local root's load sink sent,
+/// until it is answered or cancelled: its owning local root (so process-level
+/// `ReceivedRedirect` and `ResourceResponse` messages route back to the right
+/// local root) and, for requests started by the render thread, the URL asked
+/// for (which the page's log names a failed load by; a `fetch()`'s URL is in
+/// `Dom::sent_fetch`).
+///
+/// Shared (`Rc<RefCell<...>>`) on the single main thread between `ThreadState`
+/// and each local root's `RendererLoadSink`; no borrow outlives one map
+/// operation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequestUrls(Rc<RefCell<HashMap<u64, RequestRecord>>>);
+
+#[derive(Debug)]
+struct RequestRecord {
+    local_root: LocalFrameToken,
+    url: Option<String>,
+}
 
 impl RequestUrls {
-    /// Request `request_id`, `request`, is being sent.
-    pub(crate) fn sent(&mut self, request_id: u64, request: &ResourceRequest) {
-        self.0.insert(request_id, request.url.clone());
+    /// Request `request_id`, `request`, is being sent on behalf of `local_root`.
+    pub(crate) fn sent(
+        &self,
+        request_id: u64,
+        local_root: LocalFrameToken,
+        request: &ResourceRequest,
+    ) {
+        self.0.borrow_mut().insert(
+            request_id,
+            RequestRecord {
+                local_root,
+                url: Some(request.url.clone()),
+            },
+        );
     }
 
-    /// Request `request_id` was answered: its URL, if it was sent.
-    pub(crate) fn answered(&mut self, request_id: u64) -> Option<String> {
-        self.0.remove(&request_id)
+    /// Request `request_id` is being sent by `local_root`'s `LoadSink` (its
+    /// URL is kept on the DOM's own record).
+    pub(crate) fn sent_by_sink(&self, request_id: u64, local_root: LocalFrameToken) {
+        self.0.borrow_mut().insert(
+            request_id,
+            RequestRecord {
+                local_root,
+                url: None,
+            },
+        );
+    }
+
+    /// Which local root sent `request_id`, while it is still in flight.
+    pub(crate) fn owner(&self, request_id: u64) -> Option<LocalFrameToken> {
+        self.0
+            .borrow()
+            .get(&request_id)
+            .map(|record| record.local_root)
+    }
+
+    /// Request `request_id` was answered: its owning local root and its URL
+    /// (if recorded by [`Self::sent`]).
+    pub(crate) fn answered(&self, request_id: u64) -> Option<(LocalFrameToken, Option<String>)> {
+        self.0
+            .borrow_mut()
+            .remove(&request_id)
+            .map(|record| (record.local_root, record.url))
+    }
+
+    /// Request `request_id` was cancelled before answering.
+    pub(crate) fn cancelled(&self, request_id: u64) {
+        self.0.borrow_mut().remove(&request_id);
+    }
+
+    /// Removes and returns all remaining in-flight request ids belonging to
+    /// `local_root` (sorted for deterministic cancellation order).
+    pub(crate) fn take_root(&self, local_root: LocalFrameToken) -> Vec<u64> {
+        let mut ids = Vec::new();
+        self.0.borrow_mut().retain(|&id, record| {
+            if record.local_root == local_root {
+                ids.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        ids.sort_unstable();
+        ids
     }
 }
 

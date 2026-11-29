@@ -7179,10 +7179,14 @@ mod query_element {
         click(&mut web_contents, 30.0, 20.0, MouseButton::Left, 6);
         drop(click);
         assert_eq!(opened, [server.url("/child#t")], "only the new tab's");
+        let deadline = std::time::Instant::now() + TIMEOUT;
         let mut query = 8;
         while query_in(&mut web_contents, &host_rx, query, &["#a"], "#e").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child frame never got to /elsewhere"
+            );
             query += 1;
-            assert!(query < 200, "the child frame never got to /elsewhere");
         }
         assert_eq!(web_contents.latest_navigation_id(), navigation);
         web_contents.shutdown();

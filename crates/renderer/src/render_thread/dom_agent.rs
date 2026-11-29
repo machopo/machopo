@@ -377,8 +377,19 @@ impl DomAgent {
         self.take_changes_with(dom, Some(frame));
     }
 
+    /// Whether `document` is this local root's top-level document or one of
+    /// its child frames' documents.
+    fn owns_document(&self, document: NodeId) -> bool {
+        self.document.get() == Some(document)
+            || self
+                .frames
+                .borrow()
+                .iter()
+                .any(|frame| frame.document == document)
+    }
+
     fn take_changes_with(&self, dom: &Dom, layout: Option<&Frame>) {
-        let mut changes = dom.take_dom_changes();
+        let mut changes = dom.take_dom_changes_for(|doc| self.owns_document(doc));
         {
             let mut pending = self.pseudo_pending.borrow_mut();
             match layout {
@@ -455,7 +466,6 @@ impl DomAgent {
             Ok(result) => json!({ "id": id, "result": result }),
             Err(error) => json!({ "id": id, "error": { "code": -32000, "message": error } }),
         };
-        page.dom().set_dom_changes_wanted(self.any_enabled());
         Some(message)
     }
 
@@ -2185,5 +2195,74 @@ mod tests {
         assert!(agent.handle("a", &command("DOM.disable"), page));
         assert_eq!(agent.state("a"), None);
         drop(document);
+    }
+
+    /// Two `DomAgent`s sharing one `Dom` take only their own document's
+    /// changes without stealing each other's notifications.
+    #[test]
+    fn two_dom_agents_only_take_their_own_documents_changes() {
+        let (tx_a, rx_a) = crossbeam_channel::unbounded();
+        let (tx_b, rx_b) = crossbeam_channel::unbounded();
+        let agent_a = DomAgent::new(tx_a.into());
+        let agent_b = DomAgent::new(tx_b.into());
+
+        let mut dom = Dom::new();
+        dom.set_dom_changes_wanted(true);
+        let (doc_a, body_a, doc_b, body_b) = dom.mutate(|cx| {
+            let make = |cx: &Cx<'_, '_>| {
+                let doc = cx.create_document(true);
+                let html = cx.create_element(doc, dom::QualName::html("html"));
+                cx.append_child(doc, html).unwrap();
+                let body = cx.create_element(doc, dom::QualName::html("body"));
+                cx.append_child(html, body).unwrap();
+                (cx.root(doc), cx.root(body))
+            };
+            let (doc_a, body_a) = make(cx);
+            let (doc_b, body_b) = make(cx);
+            (doc_a, body_a, doc_b, body_b)
+        });
+        let id_a = dom.read(|cx| cx.node_id(doc_a.get(cx.gc)));
+        let id_b = dom.read(|cx| cx.node_id(doc_b.get(cx.gc)));
+        agent_a.document_committed(id_a);
+        agent_b.document_committed(id_b);
+
+        {
+            let page = &mut Lent(&mut dom);
+            assert!(agent_a.handle("sa", &command("DOM.enable"), page));
+            assert!(agent_a.handle("sa", &command("DOM.getDocument"), page));
+            assert!(agent_b.handle("sb", &command("DOM.enable"), page));
+            assert!(agent_b.handle("sb", &command("DOM.getDocument"), page));
+        }
+        // Drain initial responses.
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        // Mutate both documents.
+        dom.mutate(|cx| {
+            let da = doc_a.get(cx.gc);
+            let div_a = cx.create_element(da, dom::QualName::html("div"));
+            cx.append_child(body_a.get(cx.gc), div_a).unwrap();
+            let db = doc_b.get(cx.gc);
+            let span_b = cx.create_element(db, dom::QualName::html("span"));
+            cx.append_child(body_b.get(cx.gc), span_b).unwrap();
+        });
+
+        // Agent A taking changes emits A's event and leaves B's intact.
+        agent_a.take_changes(&dom);
+        let events_a: Vec<_> = rx_a.try_iter().collect();
+        assert!(!events_a.is_empty(), "agent A should receive its change");
+        assert!(rx_b.try_recv().is_err());
+
+        agent_b.take_changes(&dom);
+        let events_b: Vec<_> = rx_b.try_iter().collect();
+        assert!(
+            !events_b.is_empty(),
+            "agent B should still receive its own change"
+        );
+
+        drop(body_a);
+        drop(body_b);
+        drop(doc_a);
+        drop(doc_b);
     }
 }

@@ -13,6 +13,7 @@ mod cookies;
 mod devtools_session;
 mod dom_storage;
 mod loaders;
+mod multi_local_root;
 mod navigation;
 mod process_swap;
 mod profile;

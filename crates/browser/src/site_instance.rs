@@ -29,15 +29,21 @@ use crate::site_info::SiteInfo;
 /// reach one another (HTML's browsing context group). A tab the user opens
 /// starts one of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct BrowsingInstanceId(u64);
+pub struct BrowsingInstanceId(u64);
 
 static BROWSING_INSTANCE_IDS: AtomicSequenceNumber<u64> =
     AtomicSequenceNumber::<u64>::starting_at(1);
 
 impl BrowsingInstanceId {
     /// A browsing instance no one is in yet.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(BROWSING_INSTANCE_IDS.get_next())
+    }
+}
+
+impl Default for BrowsingInstanceId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -221,13 +227,6 @@ impl RenderProcessHosts {
 
     /// Shares `instance`'s renderer with another local root
     /// `(local_root, tab, node)`, returning a cloned `Rc<SiteInstance>`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used when sharing a SiteInstance across local roots"
-        )
-    )]
     pub(crate) fn share(
         &mut self,
         instance: &Rc<SiteInstance>,
@@ -245,13 +244,6 @@ impl RenderProcessHosts {
     ///
     /// Never matches when `site` is `None` and never matches a host whose
     /// `site_info` is still unlocked.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used when reusing a shared renderer host across swaps"
-        )
-    )]
     pub(crate) fn instance_for(
         &self,
         browsing_instance: BrowsingInstanceId,

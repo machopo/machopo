@@ -424,6 +424,8 @@ fn truncated_title(title: &str) -> String {
 impl WebContents {
     /// `gpu` is where the renderer puts its tiles on the GPU Viz draws
     /// with; with `None` they go to Viz as pixels, which it uploads.
+    ///
+    /// Creates a tab in a new, independent [`BrowsingInstanceId`].
     #[expect(
         clippy::too_many_arguments,
         reason = "creating a tab takes its host table, flags, launcher, viz, gpu, storage, and callback"
@@ -431,6 +433,37 @@ impl WebContents {
     pub fn new(
         tab: TabId,
         hosts: &mut RenderProcessHosts,
+        flags: RendererFlags,
+        launcher: RendererLauncher,
+        viz: Sender<VizMsg>,
+        gpu: Option<Arc<dyn ContextProvider>>,
+        partition: StoragePartition,
+        on_event: ContentsEventCallback,
+    ) -> std::io::Result<Self> {
+        Self::new_in_browsing_instance(
+            tab,
+            hosts,
+            BrowsingInstanceId::new(),
+            flags,
+            launcher,
+            viz,
+            gpu,
+            partition,
+            on_event,
+        )
+    }
+
+    /// Creates a tab belonging to `browsing_instance`: subsequent navigations
+    /// to a site already hosted in the same `browsing_instance` (with the same
+    /// script engine) share that `RenderProcessHost`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "creating a tab takes its host table, browsing instance, flags, launcher, viz, gpu, storage, and callback"
+    )]
+    pub fn new_in_browsing_instance(
+        tab: TabId,
+        hosts: &mut RenderProcessHosts,
+        browsing_instance: BrowsingInstanceId,
         flags: RendererFlags,
         launcher: RendererLauncher,
         viz: Sender<VizMsg>,
@@ -476,7 +509,7 @@ impl WebContents {
             focused: false,
         });
         let site_instance = hosts.add(
-            BrowsingInstanceId::new(),
+            browsing_instance,
             process,
             local_root,
             tab,
@@ -519,6 +552,11 @@ impl WebContents {
 
     pub fn tab(&self) -> TabId {
         self.tab
+    }
+
+    /// This tab's browsing instance (`content::BrowsingInstance`).
+    pub fn browsing_instance(&self) -> BrowsingInstanceId {
+        self.site_instance.browsing_instance()
     }
 
     /// The main frame's token: what DevTools calls the tab and its main
@@ -1218,7 +1256,7 @@ impl WebContents {
     fn relaunch(&mut self, hosts: &mut RenderProcessHosts) {
         // The frame tree is the main frame alone already: it was reset as
         // the renderer before went. The new one tells of its frames.
-        if let Some(Some(gone)) = self.replace_renderer(hosts, false) {
+        if let Some(Some(gone)) = self.replace_renderer(hosts, None, false) {
             gone.abandon();
         }
     }
@@ -1249,8 +1287,13 @@ impl WebContents {
     /// With `paint_holding`, its last frame shows till the new one's first
     /// does. False if no renderer could be launched: the tab stays with
     /// the one it has, at its page.
-    fn swap_renderer(&mut self, hosts: &mut RenderProcessHosts, paint_holding: bool) -> bool {
-        let Some(replaced) = self.replace_renderer(hosts, paint_holding) else {
+    fn swap_renderer(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        target: Option<Rc<SiteInstance>>,
+        paint_holding: bool,
+    ) -> bool {
+        let Some(replaced) = self.replace_renderer(hosts, target, paint_holding) else {
             return false;
         };
         if let Some(replaced) = replaced {
@@ -1261,29 +1304,24 @@ impl WebContents {
         true
     }
 
-    /// A new renderer, with a new frame sink and fresh `LocalFrameToken`,
-    /// in the place of the tab's, told what the tab is before anything else.
+    /// Moves this tab onto `target` (an existing shared `SiteInstance` in the
+    /// same `BrowsingInstance`) or launches a fresh renderer, with a new frame
+    /// sink and fresh `LocalFrameToken`.
     /// Returns `None` if no renderer could be launched; otherwise returns
     /// `Some(released)` where `released` is `Some(host)` if this tab held
     /// the last local root on the replaced host.
     fn replace_renderer(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        target: Option<Rc<SiteInstance>>,
         keep_drawn: bool,
     ) -> Option<Option<RenderProcessHost>> {
         let frame_sink_id = FrameSinkId {
             client_id: self.frame_sink_id.client_id,
             sink_id: self.sink_ids.get_next(),
         };
-        let process = match self.launch.process(&self.viz, &self.partition) {
-            Ok(process) => process,
-            Err(e) => {
-                tracing::error!("failed to launch a renderer: {e}");
-                return None;
-            }
-        };
         let local_root = local_frame_token();
-        let handle = process.create_local_root(LocalRootInit {
+        let init = LocalRootInit {
             local_root,
             devtools_frame_token: self.frame_tree.root_devtools_token(),
             page: self.page_token,
@@ -1292,15 +1330,33 @@ impl WebContents {
             visual_properties: self.visual_properties,
             hidden: !self.visible,
             focused: self.focused,
-        });
-        let browsing_instance = self.site_instance.browsing_instance();
-        let new_instance = hosts.add(
-            browsing_instance,
-            process,
-            local_root,
-            self.tab,
-            self.frame_tree.root(),
-        );
+        };
+        let (new_instance, handle) = if let Some(existing) = target
+            && let Some(shared) =
+                hosts.share(&existing, local_root, self.tab, self.frame_tree.root())
+            && let Some(host) = hosts.host(&shared)
+        {
+            let handle = host.create_local_root(init);
+            (shared, handle)
+        } else {
+            let process = match self.launch.process(&self.viz, &self.partition) {
+                Ok(process) => process,
+                Err(e) => {
+                    tracing::error!("failed to launch a renderer: {e}");
+                    return None;
+                }
+            };
+            let handle = process.create_local_root(init);
+            let browsing_instance = self.site_instance.browsing_instance();
+            let instance = hosts.add(
+                browsing_instance,
+                process,
+                local_root,
+                self.tab,
+                self.frame_tree.root(),
+            );
+            (instance, handle)
+        };
         let old_instance = std::mem::replace(&mut self.site_instance, new_instance);
         let old_handle = std::mem::replace(&mut self.handle, handle);
         let replaced = hosts.release_local_root(&old_instance, old_handle.local_root());
@@ -1716,12 +1772,17 @@ impl WebContents {
                 .controller
                 .kept_site(navigation_id, &document.url)
                 .or_else(|| SiteInfo::of_document(&document.url, &origin));
-            let needs_swap = hosts.host(&self.site_instance).is_none_or(|host| {
-                !site_info::admits(host.site_info(), site.as_ref())
-                    || !host.admits_script_engine(script_engine)
-            });
+            let browsing_instance = self.site_instance.browsing_instance();
+            let shared = hosts
+                .instance_for(browsing_instance, site.as_ref(), script_engine)
+                .filter(|existing| !Rc::ptr_eq(existing, &self.site_instance));
+            let needs_swap = shared.is_some()
+                || hosts.host(&self.site_instance).is_none_or(|host| {
+                    !site_info::admits(host.site_info(), site.as_ref())
+                        || !host.admits_script_engine(script_engine)
+                });
             if needs_swap {
-                if !self.swap_renderer(hosts, paint_holding) {
+                if !self.swap_renderer(hosts, shared, paint_holding) {
                     self.controller.did_stop(navigation_id);
                     return None;
                 }
@@ -2834,15 +2895,19 @@ impl WebContents {
 
     /// The tab closes: its local root is released, and if it held the last
     /// local root on its renderer, that renderer is asked to exit and waited
-    /// for.
-    pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) {
+    /// for. Returns `true` if every joined renderer-side thread exited without
+    /// panicking (or if another local root still keeps the host alive).
+    pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) -> bool {
         self.stop_navigations();
-        if let Some(mut host) =
+        let clean = if let Some(mut host) =
             hosts.release_local_root(&self.site_instance, self.handle.local_root())
         {
-            host.shutdown();
-        }
+            host.shutdown()
+        } else {
+            true
+        };
         self.shut_down();
+        clean
     }
 
     /// machopo is ending: the tab's navigations stop, and its renderer is

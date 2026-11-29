@@ -1,14 +1,14 @@
 # RFC 0136：通用多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座
 
 - 開始日期：2026-11-29
-- 狀態：🚧 已排程：2026-11-29
+- 狀態：✅ 已完成：2026-11-30（驗收與驗證結果見 `progress.md`）
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`R1`**（M3 後半與 M4 OOPIF 共用的第一張底座 RFC；取代原 [RFC 0131](../0131-window-open/README.md) 第 1–2 段並預先對齊 M4 分層）。
 
 ## 摘要
 
-目前 machopo 的 Browser、IPC、Compositor 與 Renderer 全線假設「1 個分頁 ＝ 1 個 `RenderProcessHost` ＝ 1 條 `Compositor` 執行緒 ＝ 1 個 `FrameWidget` ＝ 1 個 `ScriptEngine` 頂層 frame」：`WebContents` 直接以值擁有 `RenderProcessHost`，`ChannelHost` 綁死單一 `FrameSinkId`，`FrameToken` 同時承擔穩定節點身分與 IPC 路由鍵。這份 RFC 不直接加入 `window.open` 或跨站 `<iframe>` 行為，而是打好兩者共用的多 local-root 底座：
+本份替 machopo 建立了通用的多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座，取代過去 Browser、IPC、Compositor 與 Renderer 全線「1 個分頁 ＝ 1 個 `RenderProcessHost` ＝ 1 條 `Compositor` 執行緒 ＝ 1 個 `FrameWidget` ＝ 1 個 `ScriptEngine` 頂層 frame」的單視圖假設；本份不直接加入 `window.open` 或跨站 `<iframe>` 行為，而是打好兩者共用的多 local-root 底座：
 
 - 在 Browser 建立由表擁有的 `RenderProcessHosts`、`BrowsingInstanceId` 與 `SiteInstance`（無內部可變性、解除 1 host 綁死 1 `SiteInstance` 的限制），並將所有跨邊界控制／合成訊息升級為帶路由鍵的封裝（`Routed<M>` 與 `protocol::viz::ToSink` + `ViewSinks`）。
 - 依 RFC 0135 已決定的事項第 2 條，從底座就分離 **穩定節點／DevTools 身分**（`FrameTreeNodeId` / `DevToolsFrameToken`）與 **單次實例路由鍵**（`LocalFrameToken`），徹底消除舊實例撞號、`closing_views` 順序假設與 compositor `ViewClosed` 回執。
@@ -181,7 +181,7 @@
 
 ## 待決定
 
-沒有（已決定的事項第 1 至 5 條）。各階段開始時若遇新的細部實作選擇再補充確認。
+沒有（全部 7 項設計與實作決定皆已定案並完成實作，詳見「已決定的事項」；驗收結果見 `progress.md`）。
 
 ## 之後的可能
 

@@ -367,7 +367,7 @@ fn frame_sink_msg(role: &str) -> CompositorFrameSinkMsg {
 }
 
 /// Starts this test binary again as a renderer.
-fn as_a_process() -> RendererLauncher {
+pub(crate) fn as_a_process() -> RendererLauncher {
     launching("a renderer")
 }
 
