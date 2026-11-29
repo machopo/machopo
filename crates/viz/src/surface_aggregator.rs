@@ -2,12 +2,16 @@
 //!
 //! The root surface (the browser's own frame in a window, the tab's in
 //! headless mode) embeds others with `SurfaceDrawQuad`s. Aggregation copies
-//! the root frame's quads and puts each embedded surface's quads where its
-//! `SurfaceDrawQuad` was: their matrices after the quad's, moved to its
-//! origin, clipped to it, with the surface's background behind them. Resource ids are only unique per
-//! client, so each one is renumbered (`DisplayResourceProvider`'s child to
-//! parent mapping), the same way for as long as the client uses it, so a
-//! renderer can keep its upload.
+//! the root frame and puts each embedded surface where its
+//! `SurfaceDrawQuad` was: its passes but the root as passes of their own,
+//! and its root pass merged into the embedding pass (its quads' matrices
+//! after the quad's, moved to its origin, clipped to it, with the surface's
+//! background behind them) or, where merging would draw it wrong (faded,
+//! turned, under two rounded clips), as a pass of its own the quad draws.
+//! Resource and render pass ids are only unique per client, so each one is
+//! renumbered (`DisplayResourceProvider`'s child to parent mapping,
+//! `ResolvedFrameData`'s of passes), the same way for as long as the
+//! client uses it, so a renderer can keep its upload and its texture.
 
 use std::collections::{HashMap, HashSet};
 
@@ -94,12 +98,30 @@ pub struct AggregatedFrame<'a> {
     pub embedded: HashSet<FrameSinkId>,
 }
 
-/// The aggregator's state across frames: how resource ids are renumbered.
+/// The most a client's frame's passes other than its root may cover
+/// together, in its root pass's areas: Viz's own cap on what a client makes
+/// it draw offscreen (its GPU is the browser's, where Chromium's is a
+/// process of its own, which ends and is started again when it runs out). A
+/// page's compositor makes passes no larger than what is seen (a render
+/// surface is clipped to it), and few deep.
+const PASS_AREA_PER_ROOT: f32 = 8.0;
+
+/// Chromium's `kOpacityEpsilon`: a surface embedded this close to opaque is
+/// merged.
+const OPACITY_EPSILON: f32 = 0.001;
+
+/// The aggregator's state across frames: how resource and render pass ids
+/// are renumbered.
 pub struct SurfaceAggregator {
     resource_ids: HashMap<(FrameSinkId, ResourceId), ResourceId>,
     /// From 1, never handed out twice: the renderer keeps what it uploaded
     /// under these.
     aggregated_ids: SequenceNumber<u64>,
+    /// Clients' passes' ids, renumbered as resources are, and the same as
+    /// long as the client's frames have the pass (Chromium's
+    /// `ResolvedFrameData`): the renderer keeps a pass's texture by it.
+    pass_ids: HashMap<(FrameSinkId, RenderPassId), RenderPassId>,
+    pass_numbers: SequenceNumber<u64>,
 }
 
 impl Default for SurfaceAggregator {
@@ -107,19 +129,113 @@ impl Default for SurfaceAggregator {
         Self {
             resource_ids: HashMap::new(),
             aggregated_ids: SequenceNumber::starting_at(1),
+            pass_ids: HashMap::new(),
+            pass_numbers: SequenceNumber::starting_at(1),
         }
     }
 }
 
 /// What one aggregation builds.
 struct Output<'a> {
-    quads: Vec<DrawQuad>,
-    shared_quad_states: Vec<SharedQuadState>,
+    /// The passes made so far: each before the passes whose quads draw it.
+    passes: Vec<CompositorRenderPass>,
     resources: HashMap<ResourceId, &'a TransferableResource>,
     images: HashMap<ResourceId, &'a SharedImageHandle>,
     embedded: HashSet<FrameSinkId>,
     /// The ids used this time; the rest are dropped after.
     used_ids: HashMap<(FrameSinkId, ResourceId), ResourceId>,
+    /// The pass ids used this time: a pass copied already (its surface
+    /// embedded twice) is drawn again, not copied again.
+    used_pass_ids: HashMap<(FrameSinkId, RenderPassId), RenderPassId>,
+    /// The area each client's passes may still cover this time
+    /// ([`PASS_AREA_PER_ROOT`]).
+    budgets: HashMap<FrameSinkId, f32>,
+}
+
+impl Output<'_> {
+    /// Takes `area` from `sink`'s budget, if it has that much left.
+    fn charge(&mut self, sink: FrameSinkId, area: f32) -> bool {
+        match self.budgets.get_mut(&sink) {
+            Some(left) if area <= *left => {
+                *left -= area;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A pass being made: its quads, front to back, and their states.
+#[derive(Default)]
+struct PassOut {
+    quads: Vec<DrawQuad>,
+    shared_quad_states: Vec<SharedQuadState>,
+}
+
+impl PassOut {
+    fn finish(self, id: RenderPassId, output_rect: RectF) -> CompositorRenderPass {
+        CompositorRenderPass {
+            id,
+            output_rect,
+            damage_rect: output_rect,
+            shared_quad_state_list: self.shared_quad_states,
+            quad_list: self.quads,
+        }
+    }
+}
+
+/// How a client's root pass is drawn into the pass being made: mapped by
+/// `to_target` into its space, clipped to `clip` and `rounded` and faded by
+/// `opacity` (in that space).
+#[derive(Clone, Copy)]
+struct Embedding {
+    to_target: Transform,
+    clip: Option<RectF>,
+    rounded: Option<RRectF>,
+    opacity: f32,
+}
+
+impl Embedding {
+    /// Into a pass of its own, as it is.
+    const NONE: Self = Self {
+        to_target: Transform::IDENTITY,
+        clip: None,
+        rounded: None,
+        opacity: 1.0,
+    };
+}
+
+/// The area `rect` covers: infinite for one of infinity (which no budget
+/// takes), none for one of NaN or of no size (which draws nothing).
+fn area(rect: RectF) -> f32 {
+    rect.width.max(0.0) * rect.height.max(0.0)
+}
+
+/// Whether a surface's root `pass`, drawn under `embedding`, goes into the
+/// pass embedding it rather than into one of its own (Chromium's
+/// `CanPotentiallyMergePass`, `CanMergeMaskFilterInfo`): it is opaque,
+/// keeps its axes (its clips stay rects), and each of its quads with a
+/// rounded clip of its own has it inside the embedder's, which then cuts
+/// nothing of that quad (a quad takes one rounded clip).
+fn merges(pass: &CompositorRenderPass, embedding: &Embedding) -> bool {
+    if embedding.opacity < 1.0 - OPACITY_EPSILON
+        || !embedding.to_target.preserves_2d_axis_alignment()
+    {
+        return false;
+    }
+    let Some(outer) = embedding.rounded else {
+        return true;
+    };
+    pass.quad_list.iter().all(|quad| {
+        let own = pass
+            .shared_quad_state_list
+            .get(quad.shared_quad_state)
+            .and_then(|state| state.rounded_clip);
+        own.is_none_or(|own| {
+            own.map(&embedding.to_target)
+                .is_some_and(|own| outer.contains_rect(&own.rect))
+        })
+    })
 }
 
 impl SurfaceAggregator {
@@ -134,36 +250,33 @@ impl SurfaceAggregator {
         let frame = manager.latest(root)?;
         let root_pass = frame.root_pass()?;
         let mut out = Output {
-            quads: Vec::new(),
-            shared_quad_states: Vec::new(),
+            passes: Vec::new(),
             resources: HashMap::new(),
             images: HashMap::new(),
             embedded: HashSet::new(),
             used_ids: HashMap::new(),
+            used_pass_ids: HashMap::new(),
+            budgets: HashMap::new(),
         };
+        let mut into = PassOut::default();
         let mut path = vec![root];
         self.copy_frame(
             manager,
             root,
             frame,
-            &Transform::IDENTITY,
-            None,
-            None,
-            1.0,
+            &Embedding::NONE,
+            &mut into,
             &mut path,
             &mut out,
         );
+        let id = self.pass_id(root, root_pass.id, &mut out);
+        out.passes.push(into.finish(id, root_pass.output_rect));
         // Ids nothing uses any more are forgotten, as a renderer drops
-        // their uploads.
+        // their uploads and their textures.
         self.resource_ids = out.used_ids;
+        self.pass_ids = out.used_pass_ids;
         Some(AggregatedFrame {
-            render_pass_list: vec![CompositorRenderPass {
-                id: RenderPassId(1),
-                output_rect: root_pass.output_rect,
-                damage_rect: root_pass.output_rect,
-                shared_quad_state_list: out.shared_quad_states,
-                quad_list: out.quads,
-            }],
+            render_pass_list: out.passes,
             resources: out.resources,
             images: out.images,
             background_color: frame.metadata.root_background_color,
@@ -172,43 +285,89 @@ impl SurfaceAggregator {
         })
     }
 
-    /// Appends `frame`'s root pass, from `sink`, mapped by `to_target`
-    /// into the aggregated frame's space, clipped to `clip` and faded by
-    /// `opacity` (in that space). `path`: the sinks being copied, to stop a
-    /// surface embedding itself.
-    ///
-    /// The frame's clips are in its own target space: they stay rects
-    /// mapped by one that keeps the axes (Viz's only embedder, the
-    /// browser's UI, moves a tab to its place). A turned one would need
-    /// the frame drawn into a pass of its own and that turned (Chromium's
-    /// render surface), which there isn't: its clips are their bounds
-    /// mapped, and its rounded ones are left out.
-    #[allow(clippy::too_many_arguments)]
+    /// Copies `frame`, from `sink`: its passes but the root as passes of
+    /// their own (up to its budget, [`PASS_AREA_PER_ROOT`]), and its root
+    /// pass into `into` under `embedding`. `path`: the sinks being copied,
+    /// to stop a surface embedding itself.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a copy needs, borrowed apart"
+    )]
     fn copy_frame<'a>(
         &mut self,
         manager: &'a SurfaceManager,
         sink: FrameSinkId,
         frame: &'a CompositorFrame,
-        to_target: &Transform,
-        clip: Option<RectF>,
-        rounded: Option<RRectF>,
-        opacity: f32,
+        embedding: &Embedding,
+        into: &mut PassOut,
         path: &mut Vec<FrameSinkId>,
         out: &mut Output<'a>,
     ) {
-        let Some(pass) = frame.root_pass() else {
+        let Some((root_pass, others)) = frame.render_pass_list.split_last() else {
             return;
         };
+        out.budgets
+            .entry(sink)
+            .or_insert_with(|| area(root_pass.output_rect) * PASS_AREA_PER_ROOT);
+        // Its passes as aggregated, by its own ids.
+        let mut passes: HashMap<RenderPassId, RenderPassId> = HashMap::new();
+        for pass in others {
+            if let Some(&id) = out.used_pass_ids.get(&(sink, pass.id)) {
+                passes.insert(pass.id, id);
+                continue;
+            }
+            if !out.charge(sink, area(pass.output_rect)) {
+                tracing::debug!(?sink, id = ?pass.id, "a render pass past its client's cap");
+                continue;
+            }
+            let mut pass_out = PassOut::default();
+            self.copy_pass(
+                manager,
+                sink,
+                frame,
+                pass,
+                &passes,
+                &Embedding::NONE,
+                &mut pass_out,
+                path,
+                out,
+            );
+            let id = self.pass_id(sink, pass.id, out);
+            out.passes.push(pass_out.finish(id, pass.output_rect));
+            passes.insert(pass.id, id);
+        }
+        self.copy_pass(
+            manager, sink, frame, root_pass, &passes, embedding, into, path, out,
+        );
+    }
+
+    /// Appends `pass`'s quads, of `sink`'s `frame`, to `into` under
+    /// `embedding`; a quad drawing one of the frame's passes draws it as
+    /// `passes` has it, or nothing if it isn't there.
+    ///
+    /// Its clips are in its own target space: they stay rects mapped by a
+    /// matrix that keeps the axes; a surface turned isn't merged, and its
+    /// root pass is drawn turned as a pass of its own.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a copy needs, borrowed apart"
+    )]
+    fn copy_pass<'a>(
+        &mut self,
+        manager: &'a SurfaceManager,
+        sink: FrameSinkId,
+        frame: &'a CompositorFrame,
+        pass: &CompositorRenderPass,
+        passes: &HashMap<RenderPassId, RenderPassId>,
+        embedding: &Embedding,
+        into: &mut PassOut,
+        path: &mut Vec<FrameSinkId>,
+        out: &mut Output<'a>,
+    ) {
         let resources: HashMap<ResourceId, &'a TransferableResource> =
             frame.resource_list.iter().map(|r| (r.id, r)).collect();
-        let keeps_axes = to_target.preserves_2d_axis_alignment();
+        let to_target = &embedding.to_target;
         let offset = to_target.as_translation();
-        if !keeps_axes {
-            tracing::debug!(
-                ?sink,
-                "a surface embedded turned: its clips are their bounds"
-            );
-        }
         // This pass's shared quad states, as added to the output.
         let mut states: HashMap<usize, usize> = HashMap::new();
         for quad in &pass.quad_list {
@@ -217,15 +376,18 @@ impl SurfaceAggregator {
                 .get(quad.shared_quad_state)
                 .copied()
                 .unwrap_or_default();
-            let quad_clip = intersect(clip, state.clip_rect.map(|r| to_target.map_rect(r)));
-            // One rounded clip per quad: its own, moved with the frame,
-            // else the embedder's. A frame scaled or turned keeps only its
-            // embedder's (nothing embeds one so).
+            let quad_clip = intersect(
+                embedding.clip,
+                state.clip_rect.map(|r| to_target.map_rect(r)),
+            );
+            // One rounded clip per quad: its own, moved with the frame
+            // (inside the embedder's: see `merges`), else the embedder's.
             let quad_rounded = match (state.rounded_clip, offset) {
                 (Some(own), Some(offset)) => Some(own.offset(offset.x, offset.y)),
-                _ => rounded,
+                (Some(own), None) => own.map(to_target).or(embedding.rounded),
+                (None, _) => embedding.rounded,
             };
-            let quad_opacity = opacity * state.opacity;
+            let quad_opacity = embedding.opacity * state.opacity;
             let quad_to_target = to_target.then(&state.quad_to_target_transform);
             let quad_state = SharedQuadState {
                 quad_to_target_transform: quad_to_target,
@@ -265,42 +427,82 @@ impl SurfaceAggregator {
                     let background = child.map_or(default_background_color, |child| {
                         child.metadata.root_background_color
                     });
-                    if let Some(child) = child {
-                        path.push(child_sink);
-                        self.copy_frame(
-                            manager,
-                            child_sink,
-                            child,
-                            &quad_to_target.then(&Transform::translate(quad.rect.x, quad.rect.y)),
-                            surface_clip,
-                            quad_rounded,
-                            quad_opacity,
-                            path,
-                            out,
-                        );
-                        path.pop();
+                    let child_embedding = Embedding {
+                        to_target: quad_to_target
+                            .then(&Transform::translate(quad.rect.x, quad.rect.y)),
+                        clip: surface_clip,
+                        rounded: quad_rounded,
+                        opacity: quad_opacity,
+                    };
+                    let behind = SharedQuadState {
+                        quad_to_target_transform: quad_to_target,
+                        quad_layer_rect: None,
+                        clip_rect: surface_clip,
+                        rounded_clip: quad_rounded,
+                        opacity: quad_opacity,
+                    };
+                    let child = child.and_then(|child| Some((child, child.root_pass()?)));
+                    match child {
+                        Some((child, child_root)) if merges(child_root, &child_embedding) => {
+                            path.push(child_sink);
+                            self.copy_frame(
+                                manager,
+                                child_sink,
+                                child,
+                                &child_embedding,
+                                into,
+                                path,
+                                out,
+                            );
+                            path.pop();
+                        }
+                        Some((child, child_root)) => {
+                            // A pass of its own, drawn by a quad with the
+                            // embedding: its quads and its background
+                            // faded, turned and rounded together.
+                            let drawn = self.surface_pass(
+                                manager, sink, child_sink, child, child_root, quad.rect,
+                                background, path, out,
+                            );
+                            if let Some((id, rect)) = drawn {
+                                let index = push_state(
+                                    into,
+                                    SharedQuadState {
+                                        quad_to_target_transform: child_embedding.to_target,
+                                        quad_layer_rect: Some(rect),
+                                        ..behind
+                                    },
+                                );
+                                into.quads.push(DrawQuad {
+                                    rect,
+                                    shared_quad_state: index,
+                                    material: Material::RenderPass { render_pass_id: id },
+                                });
+                                continue;
+                            }
+                        }
+                        None => {}
                     }
                     // Behind the surface's quads (the list is front to back).
-                    let index = push_state(
-                        out,
-                        SharedQuadState {
-                            quad_to_target_transform: quad_to_target,
-                            quad_layer_rect: None,
-                            clip_rect: surface_clip,
-                            rounded_clip: quad_rounded,
-                            opacity: quad_opacity,
-                        },
-                    );
-                    out.quads.push(DrawQuad {
+                    let index = push_state(into, behind);
+                    into.quads.push(DrawQuad {
                         rect: quad.rect,
                         shared_quad_state: index,
                         material: Material::SolidColor { color: background },
                     });
                 }
-                // Only a frame's root pass is copied, so the pass it draws
-                // isn't there.
                 Material::RenderPass { render_pass_id } => {
-                    tracing::debug!(?sink, ?render_pass_id, "a render pass left out");
+                    let Some(&id) = passes.get(&render_pass_id) else {
+                        continue;
+                    };
+                    let index = *states
+                        .entry(quad.shared_quad_state)
+                        .or_insert_with(|| push_state(into, quad_state));
+                    into.quads.push(DrawQuad {
+                        rect: quad.rect,
+                        shared_quad_state: index,
+                        material: Material::RenderPass { render_pass_id: id },
+                    });
                 }
                 Material::Texture {
                     resource_id,
@@ -318,8 +520,8 @@ impl SurfaceAggregator {
                     }
                     let index = *states
                         .entry(quad.shared_quad_state)
-                        .or_insert_with(|| push_state(out, quad_state));
-                    out.quads.push(DrawQuad {
+                        .or_insert_with(|| push_state(into, quad_state));
+                    into.quads.push(DrawQuad {
                         rect: quad.rect,
                         shared_quad_state: index,
                         material: Material::Texture {
@@ -332,8 +534,8 @@ impl SurfaceAggregator {
                 Material::SolidColor { color } => {
                     let index = *states
                         .entry(quad.shared_quad_state)
-                        .or_insert_with(|| push_state(out, quad_state));
-                    out.quads.push(DrawQuad {
+                        .or_insert_with(|| push_state(into, quad_state));
+                    into.quads.push(DrawQuad {
                         rect: quad.rect,
                         shared_quad_state: index,
                         material: Material::SolidColor { color },
@@ -341,6 +543,81 @@ impl SurfaceAggregator {
                 }
             }
         }
+    }
+
+    /// `child`'s root pass (`child_root`, of `child_sink`) as a pass of its
+    /// own, as a surface quad of `rect` (`embedder`'s) shows it: what of it
+    /// is in the quad, from the quad's origin, over `background`. Its id
+    /// and output rect, unless past the embedder's budget (it is the
+    /// embedder that has it drawn offscreen); a surface embedded twice is
+    /// copied once.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a copy needs, borrowed apart"
+    )]
+    fn surface_pass<'a>(
+        &mut self,
+        manager: &'a SurfaceManager,
+        embedder: FrameSinkId,
+        child_sink: FrameSinkId,
+        child: &'a CompositorFrame,
+        child_root: &CompositorRenderPass,
+        rect: RectF,
+        background: Color,
+        path: &mut Vec<FrameSinkId>,
+        out: &mut Output<'a>,
+    ) -> Option<(RenderPassId, RectF)> {
+        let key = (child_sink, child_root.id);
+        let output_rect = RectF::new(0.0, 0.0, rect.width, rect.height);
+        if let Some(&id) = out.used_pass_ids.get(&key) {
+            return Some((id, output_rect));
+        }
+        if !out.charge(embedder, area(output_rect)) {
+            tracing::debug!(
+                ?embedder,
+                ?child_sink,
+                "a surface's pass past its embedder's cap"
+            );
+            return None;
+        }
+        let mut pass_out = PassOut::default();
+        path.push(child_sink);
+        self.copy_frame(
+            manager,
+            child_sink,
+            child,
+            &Embedding::NONE,
+            &mut pass_out,
+            path,
+            out,
+        );
+        path.pop();
+        let index = push_state(&mut pass_out, SharedQuadState::default());
+        pass_out.quads.push(DrawQuad {
+            rect: output_rect,
+            shared_quad_state: index,
+            material: Material::SolidColor { color: background },
+        });
+        let id = self.pass_id(child_sink, child_root.id, out);
+        out.passes.push(pass_out.finish(id, output_rect));
+        Some((id, output_rect))
+    }
+
+    /// The aggregated id of `sink`'s pass `id`: the one it had last time,
+    /// or a new one.
+    fn pass_id(
+        &mut self,
+        sink: FrameSinkId,
+        id: RenderPassId,
+        out: &mut Output<'_>,
+    ) -> RenderPassId {
+        let key = (sink, id);
+        let aggregated = match self.pass_ids.get(&key) {
+            Some(&aggregated) => aggregated,
+            None => RenderPassId(self.pass_numbers.get_next()),
+        };
+        out.used_pass_ids.insert(key, aggregated);
+        aggregated
     }
 
     /// The aggregated id for `sink`'s `id`: the one it had last time, or a
@@ -361,9 +638,9 @@ impl SurfaceAggregator {
     }
 }
 
-fn push_state(out: &mut Output<'_>, state: SharedQuadState) -> usize {
-    let index = out.shared_quad_states.len();
-    out.shared_quad_states.push(state);
+fn push_state(into: &mut PassOut, state: SharedQuadState) -> usize {
+    let index = into.shared_quad_states.len();
+    into.shared_quad_states.push(state);
     index
 }
 
@@ -476,7 +753,7 @@ mod tests {
     /// The aggregated quads: where they are drawn (their rects mapped),
     /// clip, and what they draw.
     fn quads(frame: &AggregatedFrame<'_>) -> Vec<(RectF, Option<RectF>, Material)> {
-        let pass = &frame.render_pass_list[0];
+        let pass = frame.render_pass_list.last().unwrap();
         pass.quad_list
             .iter()
             .map(|q| {
@@ -828,5 +1105,396 @@ mod tests {
         let frame = aggregator.aggregate(&manager, TAB).unwrap();
         // Only the default background where it would go again.
         assert_eq!(quads(&frame).len(), 1);
+    }
+
+    /// A pass of `id` drawing `output_rect`, its quads of one default state
+    /// (and any more in `states`).
+    fn render_pass(id: u64, output_rect: RectF, quads: Vec<DrawQuad>) -> CompositorRenderPass {
+        CompositorRenderPass {
+            id: RenderPassId(id),
+            output_rect,
+            damage_rect: output_rect,
+            shared_quad_state_list: vec![SharedQuadState::default()],
+            quad_list: quads,
+        }
+    }
+
+    fn draws(id: u64, rect: RectF) -> DrawQuad {
+        DrawQuad {
+            rect,
+            shared_quad_state: 0,
+            material: Material::RenderPass {
+                render_pass_id: RenderPassId(id),
+            },
+        }
+    }
+
+    fn pass_drawn(material: Material) -> RenderPassId {
+        match material {
+            Material::RenderPass { render_pass_id } => render_pass_id,
+            other => panic!("not a render pass: {other:?}"),
+        }
+    }
+
+    /// The root pass and its quads' states, in the order of its quads.
+    fn root_states(frame: &AggregatedFrame<'_>) -> Vec<(DrawQuad, SharedQuadState)> {
+        let pass = frame.render_pass_list.last().unwrap();
+        pass.quad_list
+            .iter()
+            .map(|q| (*q, pass.shared_quad_state_list[q.shared_quad_state]))
+            .collect()
+    }
+
+    /// A surface's passes other than its root are passes of the aggregated
+    /// frame, before the root, each of an id of its own (the browser's and
+    /// the tab's pass 5 aren't one), the same in the next frame while the
+    /// client's frames have the pass; once one hasn't, the id is
+    /// forgotten.
+    #[test]
+    fn a_surfaces_passes_are_passes_of_their_own_with_ids_they_keep() {
+        let mut manager = SurfaceManager::default();
+        let small = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let mut browser = frame(
+            vec![
+                draws(5, small),
+                surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0)),
+            ],
+            vec![],
+            Color::WHITE,
+        );
+        browser
+            .render_pass_list
+            .insert(0, render_pass(5, small, vec![solid(GREEN, small)]));
+        submit(&mut manager, BROWSER, browser);
+        let tab_with = |pass| {
+            let mut tab = frame(vec![draws(5, small)], vec![], GREEN);
+            if pass {
+                tab.render_pass_list
+                    .insert(0, render_pass(5, small, vec![solid(RED, small)]));
+            }
+            tab
+        };
+        submit(&mut manager, TAB, tab_with(true));
+        let mut aggregator = SurfaceAggregator::default();
+        let ids = |aggregator: &mut SurfaceAggregator, manager: &SurfaceManager| {
+            let frame = aggregator.aggregate(manager, BROWSER).unwrap();
+            let passes: Vec<RenderPassId> = frame.render_pass_list.iter().map(|p| p.id).collect();
+            let drawn: Vec<Material> = frame
+                .render_pass_list
+                .last()
+                .unwrap()
+                .quad_list
+                .iter()
+                .map(|q| q.material)
+                .collect();
+            (passes, drawn)
+        };
+        let (passes, drawn) = ids(&mut aggregator, &manager);
+        let [browsers, tabs, root] = passes[..] else {
+            panic!("{passes:?}");
+        };
+        assert!(browsers != tabs && tabs != root && browsers != root);
+        // The browser's, the tab's (its root merged into the browser's),
+        // the tab's background.
+        assert_eq!(pass_drawn(drawn[0]), browsers);
+        assert_eq!(pass_drawn(drawn[1]), tabs);
+        assert!(matches!(drawn[2], Material::SolidColor { .. }));
+        assert_eq!(ids(&mut aggregator, &manager).0, passes);
+
+        // Gone, then back: another id.
+        submit(&mut manager, TAB, tab_with(false));
+        let (without, drawn) = ids(&mut aggregator, &manager);
+        assert_eq!(without, [browsers, root]);
+        // The quad drawing a pass the tab hasn't draws nothing.
+        assert_eq!(drawn.len(), 2);
+        submit(&mut manager, TAB, tab_with(true));
+        let (again, _) = ids(&mut aggregator, &manager);
+        assert_eq!(again[0], browsers);
+        assert_ne!(again[1], tabs);
+    }
+
+    /// A surface embedded faded is a pass of its own (Chromium merges only
+    /// an opaque one): its quads and its background faded together by the
+    /// quad drawing it, which has the embedding's place and clip.
+    #[test]
+    fn a_surface_faded_is_a_pass_of_its_own() {
+        let mut manager = SurfaceManager::default();
+        let mut browser = frame(
+            vec![surface(TAB, RectF::new(1.0, 2.0, 6.0, 6.0))],
+            vec![],
+            Color::WHITE,
+        );
+        browser.render_pass_list[0].shared_quad_state_list[0].opacity = 0.5;
+        submit(&mut manager, BROWSER, browser);
+        let red = RectF::new(0.0, 0.0, 4.0, 4.0);
+        submit(
+            &mut manager,
+            TAB,
+            frame(vec![solid(RED, red)], vec![], GREEN),
+        );
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let [tab, _root] = &frame.render_pass_list[..] else {
+            panic!("{:?}", frame.render_pass_list);
+        };
+        let area = RectF::new(0.0, 0.0, 6.0, 6.0);
+        assert_eq!(tab.output_rect, area);
+        let in_tab: Vec<(RectF, Material, f32)> = tab
+            .quad_list
+            .iter()
+            .map(|q| {
+                let state = tab.shared_quad_state_list[q.shared_quad_state];
+                (q.rect, q.material, state.opacity)
+            })
+            .collect();
+        assert_eq!(
+            in_tab,
+            [
+                (red, Material::SolidColor { color: RED }, 1.0),
+                (area, Material::SolidColor { color: GREEN }, 1.0),
+            ]
+        );
+        let [(quad, state)] = root_states(&frame)[..] else {
+            panic!("one quad");
+        };
+        assert_eq!(pass_drawn(quad.material), tab.id);
+        assert_eq!(quad.rect, area);
+        assert_eq!(state.opacity, 0.5);
+        assert_eq!(
+            state.quad_to_target_transform,
+            Transform::translate(1.0, 2.0)
+        );
+        assert_eq!(state.clip_rect, Some(RectF::new(1.0, 2.0, 6.0, 6.0)));
+        assert_eq!(state.quad_layer_rect, Some(area));
+    }
+
+    /// A tab's quad with a rounded clip of its own that the tab's corners
+    /// would cut more of (a rounded scroller at the tab's corner) puts the
+    /// tab in a pass of its own, drawn with the tab's corners: both cut
+    /// it. One inside them (`an_embedded_surfaces_quads_keep_one_rounded_
+    /// clip`) is merged.
+    #[test]
+    fn a_surface_under_two_rounded_clips_is_a_pass_of_its_own() {
+        use gfx::{RRectF, SizeF};
+        let mut manager = SurfaceManager::default();
+        let tab_corners = RRectF::uniform(RectF::new(0.0, 2.0, 8.0, 6.0), 2.0);
+        let mut browser = frame(
+            vec![surface(TAB, RectF::new(0.0, 2.0, 8.0, 6.0))],
+            vec![],
+            Color::WHITE,
+        );
+        browser.render_pass_list[0].shared_quad_state_list[0].rounded_clip = Some(tab_corners);
+        submit(&mut manager, BROWSER, browser);
+        // At the tab's top left corner.
+        let own = RRectF::new(RectF::new(0.0, 0.0, 4.0, 4.0), [SizeF::new(1.0, 1.0); 4]);
+        let mut tab = frame(
+            vec![DrawQuad {
+                shared_quad_state: 1,
+                ..solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))
+            }],
+            vec![],
+            GREEN,
+        );
+        tab.render_pass_list[0]
+            .shared_quad_state_list
+            .push(SharedQuadState {
+                rounded_clip: Some(own),
+                ..SharedQuadState::default()
+            });
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let [tab, _root] = &frame.render_pass_list[..] else {
+            panic!("{:?}", frame.render_pass_list);
+        };
+        let red = tab.quad_list[0];
+        assert_eq!(
+            tab.shared_quad_state_list[red.shared_quad_state].rounded_clip,
+            Some(own),
+            "its own, in the tab's space"
+        );
+        let [(quad, state)] = root_states(&frame)[..] else {
+            panic!("one quad");
+        };
+        assert_eq!(pass_drawn(quad.material), tab.id);
+        assert_eq!(state.rounded_clip, Some(tab_corners));
+        assert_eq!(state.opacity, 1.0);
+    }
+
+    /// A surface embedded turned is a pass of its own, turned: its clips
+    /// stay the rects they are in it, not bounds of them turned.
+    #[test]
+    fn a_surface_turned_is_a_pass_of_its_own() {
+        let mut manager = SurfaceManager::default();
+        let mut browser = frame(
+            vec![surface(TAB, RectF::new(1.0, 2.0, 6.0, 6.0))],
+            vec![],
+            Color::WHITE,
+        );
+        let turned = Transform::translate(8.0, 0.0).then(&Transform::rotate(30.0));
+        browser.render_pass_list[0].shared_quad_state_list[0].quad_to_target_transform = turned;
+        submit(&mut manager, BROWSER, browser);
+        let mut tab = frame(
+            vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
+            vec![],
+            GREEN,
+        );
+        let clip = RectF::new(1.0, 1.0, 2.0, 2.0);
+        tab.render_pass_list[0].shared_quad_state_list[0].clip_rect = Some(clip);
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let [tab, _root] = &frame.render_pass_list[..] else {
+            panic!("{:?}", frame.render_pass_list);
+        };
+        let red = tab.quad_list[0];
+        let red_state = tab.shared_quad_state_list[red.shared_quad_state];
+        assert_eq!(red_state.clip_rect, Some(clip));
+        assert_eq!(red_state.quad_to_target_transform, Transform::IDENTITY);
+        let [(_, state)] = root_states(&frame)[..] else {
+            panic!("one quad");
+        };
+        assert_eq!(
+            state.quad_to_target_transform,
+            turned.then(&Transform::translate(1.0, 2.0))
+        );
+    }
+
+    /// A client's passes but its root cover eight times its root pass at
+    /// most: past that a pass is left out, and the quad drawing it draws
+    /// nothing. A surface's pass of its own is its embedder's.
+    #[test]
+    fn a_clients_passes_cover_eight_times_its_root_at_most() {
+        let mut manager = SurfaceManager::default();
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(
+                vec![surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0))],
+                vec![],
+                Color::WHITE,
+            ),
+        );
+        // 8x8 a root: 512 for the rest, two of 256 and no more.
+        let large = RectF::new(0.0, 0.0, 16.0, 16.0);
+        let tiny = RectF::new(0.0, 0.0, 1.0, 1.0);
+        let mut tab = frame(
+            vec![draws(2, large), draws(3, large), draws(4, tiny)],
+            vec![],
+            GREEN,
+        );
+        for (id, rect) in [(4, tiny), (3, large), (2, large)] {
+            tab.render_pass_list
+                .insert(0, render_pass(id, rect, vec![solid(RED, rect)]));
+        }
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let kept: Vec<RectF> = aggregated
+            .render_pass_list
+            .iter()
+            .map(|p| p.output_rect)
+            .collect();
+        // The two large ones (the second just fits), the root.
+        assert_eq!(kept, [large, large, RectF::new(0.0, 0.0, 8.0, 8.0)]);
+        let drawn: Vec<Material> = quads(&aggregated).into_iter().map(|q| q.2).collect();
+        assert_eq!(drawn.len(), 3, "two passes and the background: {drawn:?}");
+
+        // The browser's 2x2 root has 32 for a surface's pass: a faded 8x8
+        // tab is past it, and shows its background only.
+        let mut manager = SurfaceManager::default();
+        let mut browser = frame(
+            vec![surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0))],
+            vec![],
+            Color::WHITE,
+        );
+        browser.render_pass_list[0].output_rect = RectF::new(0.0, 0.0, 2.0, 2.0);
+        browser.render_pass_list[0].shared_quad_state_list[0].opacity = 0.5;
+        submit(&mut manager, BROWSER, browser);
+        submit(
+            &mut manager,
+            TAB,
+            frame(vec![solid(RED, large)], vec![], GREEN),
+        );
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(aggregated.render_pass_list.len(), 1);
+        assert_eq!(
+            quads(&aggregated)
+                .into_iter()
+                .map(|q| q.2)
+                .collect::<Vec<_>>(),
+            [Material::SolidColor { color: GREEN }]
+        );
+    }
+
+    /// A surface embedded scaled, its axes kept, is merged: a quad's own
+    /// rounded clip is scaled with it.
+    #[test]
+    fn an_embedded_surface_scaled_keeps_its_quads_rounded_clips_scaled() {
+        use gfx::{RRectF, SizeF};
+        let mut manager = SurfaceManager::default();
+        let mut browser = frame(
+            vec![surface(TAB, RectF::new(0.0, 0.0, 4.0, 4.0))],
+            vec![],
+            Color::WHITE,
+        );
+        browser.render_pass_list[0].shared_quad_state_list[0].quad_to_target_transform =
+            Transform::scale(2.0, 2.0);
+        submit(&mut manager, BROWSER, browser);
+        let own = RRectF::new(RectF::new(1.0, 1.0, 2.0, 2.0), [SizeF::new(1.0, 1.0); 4]);
+        let mut tab = frame(
+            vec![solid(RED, RectF::new(1.0, 1.0, 2.0, 2.0))],
+            vec![],
+            GREEN,
+        );
+        tab.render_pass_list[0].shared_quad_state_list[0].rounded_clip = Some(own);
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(frame.render_pass_list.len(), 1, "merged");
+        let (_, state) = root_states(&frame)[0];
+        assert_eq!(
+            state.rounded_clip,
+            Some(RRectF::new(
+                RectF::new(2.0, 2.0, 4.0, 4.0),
+                [SizeF::new(2.0, 2.0); 4]
+            ))
+        );
+    }
+
+    /// A surface embedded twice has its passes copied once, which each of
+    /// its embeddings draws.
+    #[test]
+    fn a_surface_embedded_twice_has_its_passes_copied_once() {
+        let mut manager = SurfaceManager::default();
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(
+                vec![
+                    surface(TAB, RectF::new(0.0, 0.0, 4.0, 4.0)),
+                    surface(TAB, RectF::new(4.0, 4.0, 4.0, 4.0)),
+                ],
+                vec![],
+                Color::WHITE,
+            ),
+        );
+        let small = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let mut tab = frame(vec![draws(5, small)], vec![], GREEN);
+        tab.render_pass_list
+            .insert(0, render_pass(5, small, vec![solid(RED, small)]));
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(frame.render_pass_list.len(), 2);
+        let tabs = frame.render_pass_list[0].id;
+        let drawn: Vec<RenderPassId> = quads(&frame)
+            .into_iter()
+            .filter_map(|q| match q.2 {
+                Material::RenderPass { render_pass_id } => Some(render_pass_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, [tabs, tabs]);
     }
 }

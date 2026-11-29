@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<!-- card-corners.txt: a scroller filling the page, its own corners
+     rounded less than the card's. -->
+<title>card corners</title>
+<style>
+  html, body { margin: 0; height: 100% }
+  #scroller {
+    height: 100%;
+    overflow: auto;
+    border-radius: 2px;
+    background: rgb(220, 20, 60);
+  }
+  #content { height: 3000px }
+</style>
+<div id=scroller><p id=name>corners</p><div id=content></div></div>

@@ -273,7 +273,7 @@
 
 ## Viz、GPU 和記憶體
 
-- 每個 frame 只有一個 render pass。Viz 嵌入 surface 時，嵌入的矩陣只能是平移：縮放或旋轉時（Browser 只把分頁平移到它的位置，沒有這種嵌入），子 surface 的 clip 是對應過去的外接矩形，它自己的圓角 clip 不跟著（只留嵌入它的 quad 的）；Chromium 會用 render surface。每個 quad 也只帶得了一個圓角：子 surface 的 quad 有自己的圓角時，嵌入它的 quad 的圓角就不見了。Browser 在卡片的版面下給分頁 8 px 的圓角，分頁裡有圓角、碰到分頁的角的捲動容器，內容會畫到分頁的圓角外面；Chromium 在這時不合併那個 surface 的 pass，讓它成為自己的 render pass。
+- 一個 client 的 frame 裡 root 以外的 render pass 加起來，最多是它的 root pass 的 8 倍面積，超過的 pass 不畫（畫它的 quad 什麼都不畫）；Viz 嵌入的 surface 成為自己的 pass 時，算嵌入它的 client 的。Chromium 沒有這個上限（它的 GPU process 用完記憶體時結束、Browser 再開一個），machopo 的 GPU 在 Browser 裡，不讓一個 renderer 要它畫無限多離屏的 texture。
 - Viz 的 `clip_rect` 是浮點數的矩形（Chromium 的 `SharedQuadState::clip_rect` 是整數的 `gfx::Rect`）：嵌入 surface 時，子 surface 的 clip 平移到嵌入的位置、再和嵌入的 clip 交起來，寬和高是右邊減左邊算的；位置有小數、寬或高是整數的 clip（例如裝置比例 1.5 時），算出來可能少一個 ulp，scissor 把位置和寬高各自取整數時就少一行或一列像素。Browser 把分頁嵌在整數像素上，所以只在子 surface 的 clip 有小數時碰到；嵌入 OOPIF 的畫面時會比較常見。之後照 Chromium 讓 compositor 送整數的 clip（往外取整數），或 Viz 從左右邊各自取整數再算寬高。
 - shared image 的生命週期是兩則訊息（建立、銷毀），Viz 讓 frame 拿著它畫的那幾個；沒有 cc 的 `ReturnResources`（Viz 告訴 client 哪些 resource 沒有 frame 在用了：machopo 的 client 自己決定什麼時候銷毀，Viz 只把像素的緩衝區還回去）。Viz 照舊整個畫面重畫（damage rect 送到了，但沒用來 partial swap）。
 - 網頁 frame 的 `LocalSurfaceId` 不比對：Viz 用那個 sink 最新的 frame，視窗大小改變的那一下會先顯示舊大小的 frame。

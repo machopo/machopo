@@ -1,0 +1,13 @@
+# The page a card with rounded corners (the sidebar's layout), a rounded
+# scroller filling it: the card's corners cut the scroller, whose quads
+# have rounded corners of their own (a quad takes one rounded clip, so Viz
+# draws the tab into a pass of its own and that with the card's corners).
+navigate pages/card-corners.html
+wait-loaded
+wait-text #name "corners"
+key primary+shift+,
+hover-at 500 300
+wheel #scroller 0 200
+# For a person to look at: the card's corners round over the red, as
+# where the page is white; no red square past them.
+screenshot card-corners

@@ -1,0 +1,98 @@
+# Stage 1b's mutants (the aggregator keeping clients' passes, merging or
+# not a surface's root pass, the cap on a client's passes):
+# `python3 scripts/test.py mutate rfcs/0138-render-surfaces/mutants-1b.toml`.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "surface_aggregator::", "wgpu_renderer::drawing_tests::a_tabs_rounded"]
+timeout = 600
+
+[[mutant]]
+name = "a rect is in a rounded rect whose bounds it is in"
+file = "crates/gfx/src/lib.rs"
+from = '''        inside(left, top, cl, ct, tl, left < cl && top < ct)'''
+to = '''        true || inside(left, top, cl, ct, tl, left < cl && top < ct)'''
+
+[[mutant]]
+name = "a surface faded is merged"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''    if embedding.opacity < 1.0 - OPACITY_EPSILON
+        || !embedding.to_target.preserves_2d_axis_alignment()'''
+to = '''    if !embedding.to_target.preserves_2d_axis_alignment()'''
+
+[[mutant]]
+name = "a surface turned is merged"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''    if embedding.opacity < 1.0 - OPACITY_EPSILON
+        || !embedding.to_target.preserves_2d_axis_alignment()'''
+to = '''    if embedding.opacity < 1.0 - OPACITY_EPSILON'''
+
+[[mutant]]
+name = "a surface under two rounded clips is merged"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                .is_some_and(|own| outer.contains_rect(&own.rect))'''
+to = '''                .is_some_and(|_| true)'''
+
+[[mutant]]
+name = "a quad's rounded clip isn't scaled with its surface"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                (Some(own), None) => own.map(to_target).or(embedding.rounded),'''
+to = '''                (Some(_), None) => embedding.rounded,'''
+
+[[mutant]]
+name = "a quad drawing a pass of its surface draws none"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                    let Some(&id) = passes.get(&render_pass_id) else {'''
+to = '''                    let Some(&id) = passes.get(&render_pass_id).filter(|_| false) else {'''
+
+[[mutant]]
+name = "a client's passes cover nine times its root"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''const PASS_AREA_PER_ROOT: f32 = 8.0;'''
+to = '''const PASS_AREA_PER_ROOT: f32 = 9.0;'''
+
+[[mutant]]
+name = "a pass that just fits the budget is left out"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''            Some(left) if area <= *left => {'''
+to = '''            Some(left) if area < *left => {'''
+
+[[mutant]]
+name = "a surface's pass of its own is the surface's"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''        if !out.charge(embedder, area(output_rect)) {'''
+to = '''        if !out.charge(child_sink, area(output_rect)) {'''
+
+[[mutant]]
+name = "a pass takes a new id each frame"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''        let aggregated = match self.pass_ids.get(&key) {
+            Some(&aggregated) => aggregated,'''
+to = '''        let aggregated = match self.pass_ids.get(&key).filter(|_| false) {
+            Some(&aggregated) => aggregated,'''
+
+[[mutant]]
+name = "a pass's id is kept after its client's frames stop having it"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''        self.pass_ids = out.used_pass_ids;'''
+to = '''        self.pass_ids.extend(out.used_pass_ids);'''
+
+[[mutant]]
+name = "a surface embedded twice has its passes copied twice"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''            if let Some(&id) = out.used_pass_ids.get(&(sink, pass.id)) {'''
+to = '''            if let Some(&id) = out.used_pass_ids.get(&(sink, pass.id)).filter(|_| false) {'''
+
+[[mutant]]
+name = "a surface's pass of its own has no background"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''        let index = push_state(&mut pass_out, SharedQuadState::default());
+        pass_out.quads.push(DrawQuad {
+            rect: output_rect,
+            shared_quad_state: index,
+            material: Material::SolidColor { color: background },
+        });'''
+to = '''        let _ = background;'''
+
+[[mutant]]
+name = "the quad drawing a surface's pass has no layer rect"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                                        quad_layer_rect: Some(rect),'''
+to = '''                                        quad_layer_rect: None,'''

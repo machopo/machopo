@@ -2478,6 +2478,57 @@ mod drawing_tests {
         assert_eq!(px(&copy, 3, 3), [0, 0, 255, 255]);
     }
 
+    /// A tab's rounded corners cut a layer at them with rounded corners of
+    /// its own (a rounded scroller filling the tab): a quad takes one
+    /// rounded clip, so the tab is a pass of its own, drawn with its
+    /// corners. Once the layer's own corners were kept and the tab's left
+    /// out, and the page drew past the tab's corners.
+    #[test]
+    fn a_tabs_rounded_corners_cut_a_rounded_layer_at_them() {
+        let _gpu = gpu();
+        let size = Size::new(8, 8);
+        let tab = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let area = RectF::new(0.0, 0.0, 8.0, 8.0);
+        let rounded = |radius| SharedQuadState {
+            rounded_clip: Some(RRectF::uniform(area, radius)),
+            ..SharedQuadState::default()
+        };
+        let mut display = display(size);
+        let root = frame(
+            size,
+            rounded(4.0),
+            vec![DrawQuad {
+                rect: area,
+                shared_quad_state: 0,
+                material: Material::Surface {
+                    surface_id: SurfaceId {
+                        frame_sink_id: tab,
+                        local_surface_id: LocalSurfaceId::default(),
+                    },
+                    fallback: None,
+                    default_background_color: Color::WHITE,
+                },
+            }],
+        );
+        display.add_frame_sink(tab);
+        display.submit_compositor_frame(SINK, LocalSurfaceId::default(), root);
+        display.submit_compositor_frame(
+            tab,
+            LocalSurfaceId::default(),
+            frame(size, rounded(1.0), vec![solid(RED, area)]),
+        );
+        let copy = draw(&mut display);
+        assert_eq!(px(&copy, 0, 0), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 7, 7), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 4, 4), [255, 0, 0, 255]);
+        // On the tab's edge, between its corners (the rounded clip's
+        // coverage there is 1 off on some adapters).
+        assert_within_1(px(&copy, 4, 0), [255, 0, 0, 255]);
+    }
+
     #[test]
     fn a_resized_output_is_read_back_at_its_new_size() {
         let _gpu = gpu();

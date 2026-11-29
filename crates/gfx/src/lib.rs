@@ -472,6 +472,39 @@ impl RRectF {
             dx * dx + dy * dy <= 1.0
         })
     }
+
+    /// Whether all of `rect` is inside, edges included: its four corners
+    /// are, a rounded rect being convex (Chromium's `RRectF::Contains` of
+    /// a rect). One of NaN isn't.
+    pub fn contains_rect(&self, rect: &RectF) -> bool {
+        let r = self.rect;
+        let within = rect.x >= r.x
+            && rect.y >= r.y
+            && rect.right() <= r.right()
+            && rect.bottom() <= r.bottom();
+        if !within {
+            return false;
+        }
+        let [tl, tr, br, bl] = self.radii;
+        // Each corner of `rect`, against the curve of the same corner: in
+        // that corner's box, inside its ellipse.
+        let inside = |px: f32, py: f32, cx: f32, cy: f32, radius: SizeF, in_box: bool| {
+            if !in_box || radius.width <= 0.0 || radius.height <= 0.0 {
+                return true;
+            }
+            let (dx, dy) = ((px - cx) / radius.width, (py - cy) / radius.height);
+            dx * dx + dy * dy <= 1.0
+        };
+        let (left, top, right, bottom) = (rect.x, rect.y, rect.right(), rect.bottom());
+        let (cl, ct) = (r.x + tl.width, r.y + tl.height);
+        let (cr, crt) = (r.right() - tr.width, r.y + tr.height);
+        let (crr, cb) = (r.right() - br.width, r.bottom() - br.height);
+        let (cbl, cbb) = (r.x + bl.width, r.bottom() - bl.height);
+        inside(left, top, cl, ct, tl, left < cl && top < ct)
+            && inside(right, top, cr, crt, tr, right > cr && top < crt)
+            && inside(right, bottom, crr, cb, br, right > crr && bottom > cb)
+            && inside(left, bottom, cbl, cbb, bl, left < cbl && bottom > cbb)
+    }
 }
 
 /// Non-premultiplied sRGB color, 8 bits per channel (`SkColor`).
@@ -1610,6 +1643,29 @@ mod tests {
 
     /// A rounded rect scaled, flipped or turned a quarter is one still,
     /// its corners' radii with them; turned otherwise it isn't.
+    #[test]
+    fn a_rounded_rect_contains_a_rect_whose_corners_it_does() {
+        let rounded = RRectF::uniform(RectF::new(0.0, 0.0, 10.0, 10.0), 4.0);
+        // Its edges, away from the corners; its middle.
+        assert!(rounded.contains_rect(&RectF::new(4.0, 0.0, 2.0, 10.0)));
+        assert!(rounded.contains_rect(&RectF::new(2.0, 2.0, 6.0, 6.0)));
+        // A corner of the rect past a curve, each in turn.
+        for rect in [
+            RectF::new(0.0, 1.0, 5.0, 5.0),
+            RectF::new(5.0, 1.0, 5.0, 5.0),
+            RectF::new(5.0, 4.0, 5.0, 5.0),
+            RectF::new(0.0, 4.0, 5.0, 5.0),
+        ] {
+            assert!(!rounded.contains_rect(&rect), "{rect:?}");
+        }
+        // Past an edge; or of NaN.
+        assert!(!rounded.contains_rect(&RectF::new(4.0, -1.0, 2.0, 5.0)));
+        assert!(!rounded.contains_rect(&RectF::new(f32::NAN, 2.0, 2.0, 2.0)));
+        // Square corners: the rect itself.
+        let square = RRectF::from_rect(RectF::new(0.0, 0.0, 10.0, 10.0));
+        assert!(square.contains_rect(&RectF::new(0.0, 0.0, 10.0, 10.0)));
+    }
+
     #[test]
     fn a_rounded_rect_maps_where_the_axes_are_kept() {
         let rrect = RRectF {
