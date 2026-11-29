@@ -238,6 +238,11 @@ struct FreeTextures {
     bytes: usize,
 }
 
+/// The format render passes other than the root are drawn in: premultiplied
+/// RGBA of eight bits a channel, as the shared images and the output are
+/// (Chromium's render pass backings take the output's format too).
+pub(crate) const RENDER_PASS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
 /// How much the pool keeps: about a screen's worth of tiles twice over at
 /// a device scale factor of 2 (cc's pool keeps what its tile manager's
 /// memory limit leaves).
@@ -599,6 +604,34 @@ impl GpuContext {
     pub(crate) fn upload<'a>(&self, size: Size, pixels: impl Into<Pixels<'a>>) -> UploadedResource {
         let texture = texture(&self.device, size);
         self.stage(&texture, size, pixels.into());
+        resource(
+            &self.device,
+            &self.bind_group_layout,
+            &self.sampler,
+            size,
+            texture,
+        )
+    }
+
+    /// A texture of `size` a render pass is drawn into, and sampled from
+    /// where a quad draws that pass (Chromium's render pass backing):
+    /// drawn in the format an offscreen output is, so one pipeline draws
+    /// both.
+    pub(crate) fn render_target(&self, size: Size) -> UploadedResource {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viz render pass"),
+            size: wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: RENDER_PASS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
         resource(
             &self.device,
             &self.bind_group_layout,

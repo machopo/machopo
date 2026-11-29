@@ -78,8 +78,8 @@ impl SurfaceManager {
 
 /// `viz::AggregatedFrame`: what a `DirectRenderer` draws.
 pub struct AggregatedFrame<'a> {
-    /// Root last, as in `CompositorFrame`. One pass for now: no client
-    /// makes more.
+    /// Root last, as in `CompositorFrame`: a pass before the quads that
+    /// draw it. The aggregator makes one, of its clients' root passes.
     pub render_pass_list: Vec<CompositorRenderPass>,
     /// By the aggregated ids the quads use.
     pub resources: HashMap<ResourceId, &'a TransferableResource>,
@@ -296,6 +296,11 @@ impl SurfaceAggregator {
                         shared_quad_state: index,
                         material: Material::SolidColor { color: background },
                     });
+                }
+                // Only a frame's root pass is copied, so the pass it draws
+                // isn't there.
+                Material::RenderPass { render_pass_id } => {
+                    tracing::debug!(?sink, ?render_pass_id, "a render pass left out");
                 }
                 Material::Texture {
                     resource_id,

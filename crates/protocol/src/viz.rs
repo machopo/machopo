@@ -221,6 +221,12 @@ pub enum Material {
         /// Shown while neither has a frame.
         default_background_color: Color,
     },
+    /// `viz::CompositorRenderPassDrawQuad`: what the frame's pass
+    /// `render_pass_id` drew, which comes before this quad's pass in the
+    /// list. `rect` is in that pass's own space (its `output_rect`'s): the
+    /// quad shows what the pass drew there, moved by its shared state as
+    /// any quad's content is.
+    RenderPass { render_pass_id: RenderPassId },
 }
 
 /// `viz::DrawQuad`. `rect` is in its layer's content space, which its
@@ -360,6 +366,13 @@ pub enum InvalidFrameSinkMsg {
     /// A surface embedded by a client that may embed none (a renderer's
     /// compositor embeds no other's).
     EmbedsSurface,
+    /// Two render passes of one id.
+    DuplicateRenderPass,
+    /// A quad drawing a render pass that isn't before its own in the list
+    /// (none of that id, itself, or one after it: Chromium's
+    /// `ResolvedFrameData` refuses a frame so, which also keeps a pass from
+    /// drawing itself).
+    RenderPassNotDrawnBefore,
     /// A `CreateSharedImage` of no size, or pixels that aren't those of a
     /// texture of its size Viz can make.
     SharedImagePixels,
@@ -419,12 +432,20 @@ impl CompositorFrame {
                 return Err(InvalidFrameSinkMsg::ResourcePixels);
             }
         }
+        // The passes before the one being looked at: what its quads may
+        // draw.
+        let mut drawn = std::collections::HashSet::with_capacity(self.render_pass_list.len());
         for pass in &self.render_pass_list {
             for quad in &pass.quad_list {
                 if quad.shared_quad_state >= pass.shared_quad_state_list.len() {
                     return Err(InvalidFrameSinkMsg::SharedQuadStateOutOfRange);
                 }
                 match quad.material {
+                    Material::RenderPass { render_pass_id } => {
+                        if !drawn.contains(&render_pass_id) {
+                            return Err(InvalidFrameSinkMsg::RenderPassNotDrawnBefore);
+                        }
+                    }
                     Material::SolidColor { .. } => {}
                     Material::Texture { resource_id, .. } => {
                         if !resources.contains(&resource_id) {
@@ -437,6 +458,9 @@ impl CompositorFrame {
                         }
                     }
                 }
+            }
+            if !drawn.insert(pass.id) {
+                return Err(InvalidFrameSinkMsg::DuplicateRenderPass);
             }
         }
         Ok(())
@@ -834,9 +858,13 @@ mod tests {
     }
 
     fn pass(states: usize, quads: Vec<DrawQuad>) -> CompositorRenderPass {
+        pass_of(1, states, quads)
+    }
+
+    fn pass_of(id: u64, states: usize, quads: Vec<DrawQuad>) -> CompositorRenderPass {
         let area = RectF::new(0.0, 0.0, 8.0, 8.0);
         CompositorRenderPass {
-            id: RenderPassId(1),
+            id: RenderPassId(id),
             output_rect: area,
             damage_rect: area,
             shared_quad_state_list: vec![SharedQuadState::default(); states],
@@ -903,7 +931,7 @@ mod tests {
         }
         // Only the root's counts: Viz draws only it.
         let mut frame = page();
-        frame.render_pass_list.insert(0, pass(1, Vec::new()));
+        frame.render_pass_list.insert(0, pass_of(2, 1, Vec::new()));
         frame.render_pass_list[0].output_rect = RectF::default();
         assert_eq!(frame.check(false), Ok(()));
     }
@@ -911,9 +939,13 @@ mod tests {
     #[test]
     fn a_frame_has_so_many_passes_quads_and_states_at_most() {
         let mut frame = page();
-        frame.render_pass_list = vec![pass(1, Vec::new()); MAX_RENDER_PASSES];
+        frame.render_pass_list = (0..MAX_RENDER_PASSES as u64)
+            .map(|id| pass_of(id, 1, Vec::new()))
+            .collect();
         assert_eq!(frame.check(false), Ok(()));
-        frame.render_pass_list.push(pass(1, Vec::new()));
+        frame
+            .render_pass_list
+            .push(pass_of(MAX_RENDER_PASSES as u64, 1, Vec::new()));
         refused(&frame, InvalidFrameSinkMsg::TooManyRenderPasses);
 
         // Quads of every pass, together.
@@ -921,7 +953,7 @@ mod tests {
         let others = MAX_QUADS - frame.render_pass_list[0].quad_list.len();
         frame
             .render_pass_list
-            .insert(0, pass(1, vec![quad(0, solid()); others]));
+            .insert(0, pass_of(2, 1, vec![quad(0, solid()); others]));
         assert_eq!(frame.check(false), Ok(()));
         frame.render_pass_list[1].quad_list.push(quad(0, solid()));
         refused(&frame, InvalidFrameSinkMsg::TooManyQuads);
@@ -929,12 +961,61 @@ mod tests {
         // States too, though no quad is of them.
         let mut frame = page();
         let others = MAX_QUADS + 1 - frame.render_pass_list[0].shared_quad_state_list.len();
-        frame.render_pass_list.insert(0, pass(others, Vec::new()));
+        frame
+            .render_pass_list
+            .insert(0, pass_of(2, others, Vec::new()));
         assert_eq!(frame.check(false), Ok(()));
         frame.render_pass_list[0]
             .shared_quad_state_list
             .push(SharedQuadState::default());
         refused(&frame, InvalidFrameSinkMsg::TooManySharedQuadStates);
+    }
+
+    /// A quad draws a pass drawn before its own (Chromium's
+    /// `ResolvedFrameData` refuses a frame otherwise): an earlier one, from
+    /// any pass after it, as many times as it likes; not one after, nor its
+    /// own pass, nor one the frame hasn't. Passes' ids are their own.
+    #[test]
+    fn a_quad_draws_a_pass_drawn_before_its_own() {
+        let draws = |id| {
+            quad(
+                0,
+                Material::RenderPass {
+                    render_pass_id: RenderPassId(id),
+                },
+            )
+        };
+        let mut frame = page();
+        frame
+            .render_pass_list
+            .insert(0, pass_of(2, 1, vec![quad(0, solid())]));
+        frame
+            .render_pass_list
+            .insert(1, pass_of(3, 1, vec![draws(2)]));
+        frame.render_pass_list[2].quad_list.push(draws(2));
+        frame.render_pass_list[2].quad_list.push(draws(3));
+        assert_eq!(frame.check(false), Ok(()));
+
+        for (into, id) in [
+            // One after its own.
+            (1, 1),
+            // Its own.
+            (1, 3),
+            // None.
+            (2, 4),
+        ] {
+            let mut frame = frame.clone();
+            frame.render_pass_list[into].quad_list.push(draws(id));
+            refused(&frame, InvalidFrameSinkMsg::RenderPassNotDrawnBefore);
+        }
+
+        let mut frame = frame.clone();
+        frame.render_pass_list[1].id = RenderPassId(2);
+        refused(&frame, InvalidFrameSinkMsg::DuplicateRenderPass);
+        // The root's too.
+        let mut frame = page();
+        frame.render_pass_list.insert(0, pass_of(1, 1, Vec::new()));
+        refused(&frame, InvalidFrameSinkMsg::DuplicateRenderPass);
     }
 
     /// A quad's state and resource are its frame's: one of none it has
@@ -951,7 +1032,7 @@ mod tests {
         let mut frame = page();
         frame
             .render_pass_list
-            .insert(0, pass(1, vec![quad(2, solid())]));
+            .insert(0, pass_of(2, 1, vec![quad(2, solid())]));
         refused(&frame, InvalidFrameSinkMsg::SharedQuadStateOutOfRange);
 
         let mut frame = page();

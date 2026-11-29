@@ -1,0 +1,116 @@
+# Stage 1a's mutants (protocol's checks of passes, `WgpuRenderer`'s
+# passes, their textures and the quads drawing them):
+# `python3 scripts/test.py mutate rfcs/0138-render-surfaces/mutants-1a.toml`.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "wgpu_renderer::"]
+timeout = 600
+
+[[mutant]]
+name = "a quad may draw a pass not drawn before"
+file = "crates/protocol/src/viz.rs"
+from = '''                        if !drawn.contains(&render_pass_id) {'''
+to = '''                        if !drawn.contains(&render_pass_id) && false {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib"]
+
+[[mutant]]
+name = "a pass may draw itself"
+file = "crates/protocol/src/viz.rs"
+from = '''                        if !drawn.contains(&render_pass_id) {'''
+to = '''                        if !drawn.contains(&render_pass_id) && render_pass_id != pass.id {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib"]
+
+[[mutant]]
+name = "two passes may have one id"
+file = "crates/protocol/src/viz.rs"
+from = '''            if !drawn.insert(pass.id) {'''
+to = '''            if !drawn.insert(pass.id) && false {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib"]
+
+[[mutant]]
+name = "a pass's area isn't whole pixels"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let (left, top) = (output_rect.x.floor(), output_rect.y.floor());'''
+to = '''    let (left, top) = (output_rect.x, output_rect.y);'''
+
+[[mutant]]
+name = "a pass of infinite numbers has an area"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let finite = [left, top, right, bottom].iter().all(|v| v.is_finite());'''
+to = '''    let finite = [left, top, right, bottom].iter().all(|v| !v.is_nan());'''
+
+[[mutant]]
+name = "a pass's texture is a multiple of 32"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        side.checked_next_multiple_of(64)'''
+to = '''        side.checked_next_multiple_of(32)'''
+
+[[mutant]]
+name = "a pass of an id drawn already is drawn again"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                if drawn.contains_key(&pass.id) {'''
+to = '''                if drawn.contains_key(&pass.id) && false {'''
+
+[[mutant]]
+name = "a pass's texture too small is kept"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    Some(kept) if kept.width >= needed.width && kept.height >= needed.height => {'''
+to = '''                    Some(kept) if kept.width >= needed.width || kept.height >= needed.height => {'''
+
+[[mutant]]
+name = "a pass drawn isn't drawn by the quads after"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                drawn.insert(id, target.origin);'''
+to = '''                let _ = (id, target.origin);'''
+
+[[mutant]]
+name = "a frame without a pass leaves the output as it was"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        if frame.render_pass_list.is_empty() {'''
+to = '''        if frame.render_pass_list.is_empty() && false {'''
+
+[[mutant]]
+name = "a pass's texture is kept after frames stop having it"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        self.render_passes.retain(|id, _| drawn.contains_key(id));'''
+to = '''        self.render_passes.retain(|_, _| true);'''
+
+[[mutant]]
+name = "a pass starts opaque black"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    (&texture.view, &pass_pipeline, wgpu::Color::TRANSPARENT)'''
+to = '''                    (&texture.view, &pass_pipeline, wgpu::Color::BLACK)'''
+
+[[mutant]]
+name = "a quad drawing a pass samples from its texture's corner"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    let texels = quad.rect.offset(-origin.x, -origin.y);'''
+to = '''                    let texels = quad.rect;'''
+
+[[mutant]]
+name = "a quad drawing a pass isn't faded"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    (source, texels, texture.size, false, [sqs.opacity; 4])'''
+to = '''                    (source, texels, texture.size, false, [1.0; 4])'''
+
+[[mutant]]
+name = "a quad drawing a pass samples the nearest texel"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    (source, texels, texture.size, false, [sqs.opacity; 4])'''
+to = '''                    (source, texels, texture.size, true, [sqs.opacity; 4])'''
+
+[[mutant]]
+name = "a pass's rounded clip isn't from its origin"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    let r = rr.rect.offset(dx, dy);'''
+to = '''                    let r = rr.rect;'''
+
+[[mutant]]
+name = "a pass's quads aren't drawn from its origin"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                let [x, y] = Self::to_ndc(target.size, x + dx, y + dy);'''
+to = '''                let [x, y] = Self::to_ndc(target.size, x, y);'''
+
+[[mutant]]
+name = "a pass's clips aren't from its origin"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                scissor: Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy))),'''
+to = '''                scissor: Self::scissor(target.size, sqs.clip_rect),'''

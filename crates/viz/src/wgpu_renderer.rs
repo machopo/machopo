@@ -23,12 +23,12 @@ use std::time::{Duration, Instant};
 use base::numerics::saturated_cast;
 use gfx::{PointF, RectF, Size, Transform, Vector2dF};
 use protocol::viz::{
-    ContextLostObserver, ContextProvider, CopyOutputResult, Material, ResourceId,
-    TransferableResource,
+    CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult, MAX_TEXTURE_SIZE,
+    Material, RenderPassId, ResourceId, TransferableResource,
 };
 
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageHandle};
-use crate::gpu_context::GpuContext;
+use crate::gpu_context::{GpuContext, RENDER_PASS_FORMAT};
 use crate::surface_aggregator::AggregatedFrame;
 
 /// The quads' shader; `rounded_corner::ROUNDED_CLIP_WGSL` is added to it.
@@ -357,15 +357,63 @@ impl ContextProvider for GpuSharedImages {
     }
 }
 
+/// What a quad samples.
+#[derive(Clone, Copy)]
+enum Source {
+    /// A 1x1 white texture: a solid color quad, its color the vertices'.
+    White,
+    Resource(ResourceId),
+    /// The texture a pass drawn before this one in the frame was drawn
+    /// into.
+    RenderPass(RenderPassId),
+}
+
 /// One draw call's worth of state.
 struct DrawCmd {
-    resource: Option<ResourceId>,
+    source: Source,
     /// Sampled bilinearly rather than at the nearest texel.
     linear: bool,
     scissor: Option<(u32, u32, u32, u32)>,
     /// Which of the frame's vertex buffers, and where in it.
     buffer: usize,
     first_vertex: u32,
+}
+
+/// Where a pass is drawn: into a texture of `size`, whose pixel (0, 0) is
+/// `origin` in the pass's space (the root: the output, from its origin).
+#[derive(Clone, Copy)]
+struct PassTarget {
+    origin: PointF,
+    size: Size,
+}
+
+/// Where a pass other than the root draws in its own space: the whole
+/// pixels its `output_rect` covers, its origin and size, at most `max` a
+/// side (Chromium clamps a pass's backing to the largest texture too).
+/// `None` for one that draws nothing: empty, or not a rect of finite
+/// numbers.
+fn pass_area(output_rect: RectF, max: u32) -> Option<(PointF, Size)> {
+    let (left, top) = (output_rect.x.floor(), output_rect.y.floor());
+    let (right, bottom) = (output_rect.right().ceil(), output_rect.bottom().ceil());
+    let finite = [left, top, right, bottom].iter().all(|v| v.is_finite());
+    if !(finite && right > left && bottom > top) {
+        return None;
+    }
+    let width = saturated_cast::<u32, f32>(right - left).min(max);
+    let height = saturated_cast::<u32, f32>(bottom - top).min(max);
+    Some((PointF::new(left, top), Size::new(width, height)))
+}
+
+/// The size of the texture a pass of `size` (at most `max` a side) is drawn
+/// into: each side up to a multiple of 64, at most `max` (Chromium's
+/// `CalculateTextureSizeForRenderPass`: fewer sizes, so a pass that grows
+/// or shrinks a little keeps its texture).
+fn pass_texture_size(size: Size, max: u32) -> Size {
+    let up = |side: u32| {
+        side.checked_next_multiple_of(64)
+            .map_or(max, |up| up.min(max))
+    };
+    Size::new(up(size.width), up(size.height))
 }
 
 /// The most vertices in one buffer: the most quads a client's frame has,
@@ -495,6 +543,10 @@ pub struct WgpuRenderer {
     shared_images: Arc<GpuSharedImages>,
     context: Arc<GpuContext>,
     resources: HashMap<ResourceId, UploadedResource>,
+    /// The textures the frame's passes other than the root are drawn into,
+    /// by id, kept while frames have those passes (Chromium's render pass
+    /// backings).
+    render_passes: HashMap<RenderPassId, UploadedResource>,
     /// Told, once, that a lost device's next one can't draw
     /// ([`on_failure`](Self::on_failure)).
     on_failure: Option<Box<dyn FnOnce(String) + Send>>,
@@ -541,6 +593,7 @@ impl WgpuRenderer {
             shared_images,
             context,
             resources: HashMap::new(),
+            render_passes: HashMap::new(),
             on_failure: None,
             failed: false,
         };
@@ -600,6 +653,7 @@ impl WgpuRenderer {
     fn recreate_context(&mut self) -> Result<(), String> {
         self.shared_images.set_gpu(None);
         self.resources.clear();
+        self.render_passes.clear();
         let size = self.output().size();
         // A Direct3D 12 swap chain belongs to its device, and wgpu would
         // resize the old one for the new device, which fails: the old
@@ -953,111 +1007,70 @@ impl WgpuRenderer {
     ) -> Option<Readback> {
         self.sync_resources(frame);
         let size = self.output().size();
+        let texture = target.texture();
 
-        // Build vertices back-to-front (quad lists are front-to-back), in
-        // buffers of VERTICES_PER_BUFFER at most.
+        // Each pass's draw commands, in the frame's order (a pass before the
+        // quads that draw it); the root last, into the output. Vertices go
+        // back-to-front (quad lists are front-to-back), in buffers of
+        // VERTICES_PER_BUFFER at most.
         let mut vertices: Vec<Vec<Vertex>> = vec![Vec::new()];
-        let mut cmds: Vec<DrawCmd> = Vec::new();
-        if let Some(root) = frame.render_pass_list.last() {
-            for quad in root.quad_list.iter().rev() {
-                let sqs = root
-                    .shared_quad_state_list
-                    .get(quad.shared_quad_state)
-                    .copied()
-                    .unwrap_or_default();
-                let transform = sqs.quad_to_target_transform;
-                // Bilinear unless asked not to, or where it would draw
-                // what nearest does.
-                let linear = match quad.material {
-                    Material::Texture {
-                        nearest_neighbor: false,
-                        tex_coord_rect,
-                        ..
-                    } => !filter_has_no_effect(quad.rect, tex_coord_rect, &transform),
-                    _ => false,
-                };
-                let (resource, uv, color) = match quad.material {
-                    Material::SolidColor { color } => {
-                        let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
-                        (None, RectF::new(0.0, 0.0, 1.0, 1.0), c)
-                    }
-                    Material::Texture {
-                        resource_id,
-                        tex_coord_rect: t,
-                        ..
-                    } => {
-                        let Some(res) = self.resources.get(&resource_id) else {
-                            continue;
-                        };
-                        let (w, h) = (res.size.width as f32, res.size.height as f32);
-                        (
-                            Some(resource_id),
-                            RectF::new(t.x / w, t.y / h, t.width / w, t.height / h),
-                            [sqs.opacity; 4],
-                        )
-                    }
-                    // The aggregator has replaced it with the surface's quads.
-                    Material::Surface { .. } => continue,
-                };
-                let Some(corners) = corners(quad.rect, uv, &transform, sqs.quad_layer_rect) else {
+        let mut passes: Vec<(Option<RenderPassId>, PassTarget, Vec<DrawCmd>)> = Vec::new();
+        // The passes drawn so far, by id: where their textures start.
+        let mut drawn: HashMap<RenderPassId, PointF> = HashMap::new();
+        let max = self
+            .context
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_TEXTURE_SIZE);
+        let last = frame.render_pass_list.len().saturating_sub(1);
+        for (index, pass) in frame.render_pass_list.iter().enumerate() {
+            let (id, target) = if index == last {
+                let origin = PointF::new(0.0, 0.0);
+                (None, PassTarget { origin, size })
+            } else {
+                // A pass of an id drawn already (which a frame Viz takes
+                // hasn't), or of no area, isn't drawn.
+                if drawn.contains_key(&pass.id) {
+                    continue;
+                }
+                let Some((origin, area)) = pass_area(pass.output_rect, max) else {
                     continue;
                 };
-                if vertices
-                    .last()
-                    .is_none_or(|v| v.len() >= VERTICES_PER_BUFFER)
-                {
-                    vertices.push(Vec::with_capacity(6));
-                }
-                let buffer = vertices.len().saturating_sub(1);
-                let Some(vertices) = vertices.last_mut() else {
-                    continue;
+                let needed = pass_texture_size(area, max);
+                let kept = self.render_passes.get(&pass.id).map(|texture| texture.size);
+                let size = match kept {
+                    Some(kept) if kept.width >= needed.width && kept.height >= needed.height => {
+                        kept
+                    }
+                    _ => {
+                        let texture = self.context.render_target(needed);
+                        self.render_passes.insert(pass.id, texture);
+                        needed
+                    }
                 };
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "fewer than VERTICES_PER_BUFFER (1.5 million) in a buffer"
-                )]
-                let first_vertex = vertices.len() as u32;
-                let (clip, clip_rx, clip_ry) = match sqs.rounded_clip {
-                    Some(rr) => (
-                        [rr.rect.x, rr.rect.y, rr.rect.right(), rr.rect.bottom()],
-                        rr.radii.map(|r| r.width),
-                        rr.radii.map(|r| r.height),
-                    ),
-                    None => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], [0.0; 4]),
-                };
-                let [top_left, top_right, bottom_left, bottom_right] = corners;
-                for ([x, y], uv, edges) in [
-                    top_left,
-                    top_right,
-                    bottom_left,
-                    bottom_left,
-                    top_right,
-                    bottom_right,
-                ] {
-                    let [x, y] = Self::to_ndc(size, x, y);
-                    vertices.push(Vertex {
-                        position: [x, y, 0.0, 1.0],
-                        uv,
-                        color,
-                        clip,
-                        clip_rx,
-                        clip_ry,
-                        edges,
-                    });
-                }
-                cmds.push(DrawCmd {
-                    resource,
-                    linear,
-                    scissor: Self::scissor(size, sqs.clip_rect),
-                    buffer,
-                    first_vertex,
-                });
+                // The whole texture: what it has past the pass's area is
+                // cleared, and drawn by no quad of the pass.
+                (Some(pass.id), PassTarget { origin, size })
+            };
+            let cmds = self.quads_of(pass, target, &drawn, &mut vertices);
+            passes.push((id, target, cmds));
+            if let Some(id) = id {
+                drawn.insert(id, target.origin);
             }
         }
+        // A frame without a pass still clears the output.
+        if frame.render_pass_list.is_empty() {
+            let origin = PointF::new(0.0, 0.0);
+            passes.push((None, PassTarget { origin, size }, Vec::new()));
+        }
+        // Textures of passes this frame hasn't are let go (Chromium's
+        // `UpdateRenderPassTextures`).
+        self.render_passes.retain(|id, _| drawn.contains_key(id));
 
-        let texture = target.texture();
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let pipeline = self.context.pipeline(texture.format());
+        let root_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let root_pipeline = self.context.pipeline(texture.format());
+        let pass_pipeline = self.context.pipeline(RENDER_PASS_FORMAT);
 
         let buffers = vertices
             .iter()
@@ -1070,20 +1083,36 @@ impl WgpuRenderer {
             .context
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viz") });
-        {
+        for (id, target, cmds) in &passes {
+            let (view, pipeline, clear) = match id {
+                Some(id) => {
+                    let Some(texture) = self.render_passes.get(id) else {
+                        continue;
+                    };
+                    (&texture.view, &pass_pipeline, wgpu::Color::TRANSPARENT)
+                }
+                None => {
+                    let clear = wgpu::Color {
+                        r: bg[0] as f64,
+                        g: bg[1] as f64,
+                        b: bg[2] as f64,
+                        a: bg[3] as f64,
+                    };
+                    (&root_view, &root_pipeline, clear)
+                }
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("viz root pass"),
+                label: Some(if id.is_some() {
+                    "viz render pass"
+                } else {
+                    "viz root pass"
+                }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg[0] as f64,
-                            g: bg[1] as f64,
-                            b: bg[2] as f64,
-                            a: bg[3] as f64,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1092,39 +1121,50 @@ impl WgpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if !buffers.is_empty() {
-                pass.set_pipeline(&pipeline);
-                let full = (0, 0, size.width, size.height);
-                let mut bound = None;
-                for cmd in &cmds {
-                    let (x, y, w, h) = cmd.scissor.unwrap_or(full);
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
-                    if bound != Some(cmd.buffer) {
-                        let Some(buffer) = buffers.get(cmd.buffer) else {
-                            continue;
-                        };
-                        pass.set_vertex_buffer(0, buffer.slice(..));
-                        bound = Some(cmd.buffer);
-                    }
-                    pass.set_scissor_rect(x, y, w, h);
-                    // A command is made for a resource it has (see where).
-                    let bind_group = match cmd.resource.map(|id| self.resources.get(&id)) {
-                        Some(None) => continue,
-                        Some(Some(resource)) if cmd.linear => self.context.linear(resource),
-                        Some(Some(resource)) => &resource.bind_group,
-                        None => &self.context.white.bind_group,
-                    };
-                    pass.set_bind_group(0, bind_group, &[]);
-                    #[expect(
-                        clippy::arithmetic_side_effects,
-                        reason = "the quad's six vertices are in the buffer, whose length \
-                                  `first_vertex` fits (see where it is taken)"
-                    )]
-                    let vertices = cmd.first_vertex..cmd.first_vertex + 6;
-                    pass.draw(vertices, 0..1);
+            if cmds.is_empty() || buffers.is_empty() {
+                continue;
+            }
+            pass.set_pipeline(pipeline);
+            let full = (0, 0, target.size.width, target.size.height);
+            let mut bound = None;
+            for cmd in cmds {
+                let (x, y, w, h) = cmd.scissor.unwrap_or(full);
+                if w == 0 || h == 0 {
+                    continue;
                 }
+                if bound != Some(cmd.buffer) {
+                    let Some(buffer) = buffers.get(cmd.buffer) else {
+                        continue;
+                    };
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    bound = Some(cmd.buffer);
+                }
+                pass.set_scissor_rect(x, y, w, h);
+                // A command is made for a texture it has (see where).
+                let texture = match cmd.source {
+                    Source::White => &self.context.white,
+                    Source::Resource(id) => match self.resources.get(&id) {
+                        Some(resource) => resource,
+                        None => continue,
+                    },
+                    Source::RenderPass(id) => match self.render_passes.get(&id) {
+                        Some(texture) => texture,
+                        None => continue,
+                    },
+                };
+                let bind_group = if cmd.linear {
+                    self.context.linear(texture)
+                } else {
+                    &texture.bind_group
+                };
+                pass.set_bind_group(0, bind_group, &[]);
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "the quad's six vertices are in the buffer, whose length \
+                              `first_vertex` fits (see where it is taken)"
+                )]
+                let vertices = cmd.first_vertex..cmd.first_vertex + 6;
+                pass.draw(vertices, 0..1);
             }
         }
         let readback = (copy && self.output().readback())
@@ -1143,6 +1183,132 @@ impl WgpuRenderer {
                 .submit(staged.into_iter().chain([encoder.finish()]));
         }
         readback
+    }
+
+    /// The draw commands of `pass`'s quads into `target`, their vertices
+    /// appended to `vertices`. A quad drawing a pass draws one of `drawn`
+    /// (by id, where its texture starts), else nothing.
+    fn quads_of(
+        &self,
+        pass: &CompositorRenderPass,
+        target: PassTarget,
+        drawn: &HashMap<RenderPassId, PointF>,
+        vertices: &mut Vec<Vec<Vertex>>,
+    ) -> Vec<DrawCmd> {
+        let mut cmds = Vec::new();
+        // Into the target's pixels: what is drawn, clipped and rounded.
+        let (dx, dy) = (-target.origin.x, -target.origin.y);
+        for quad in pass.quad_list.iter().rev() {
+            let sqs = pass
+                .shared_quad_state_list
+                .get(quad.shared_quad_state)
+                .copied()
+                .unwrap_or_default();
+            let transform = sqs.quad_to_target_transform;
+            // What the quad samples, over which texels, of a texture of
+            // what size, and whether it asks for the nearest.
+            let (source, texels, texture_size, nearest, color) = match quad.material {
+                Material::SolidColor { color } => {
+                    let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
+                    let unit = RectF::new(0.0, 0.0, 1.0, 1.0);
+                    (Source::White, unit, Size::new(1, 1), true, c)
+                }
+                Material::Texture {
+                    resource_id,
+                    tex_coord_rect,
+                    nearest_neighbor,
+                } => {
+                    let Some(res) = self.resources.get(&resource_id) else {
+                        continue;
+                    };
+                    let source = Source::Resource(resource_id);
+                    let color = [sqs.opacity; 4];
+                    (source, tex_coord_rect, res.size, nearest_neighbor, color)
+                }
+                // Its rect is in that pass's space, where its texture
+                // starts at the pass's origin.
+                Material::RenderPass { render_pass_id } => {
+                    let (Some(origin), Some(texture)) = (
+                        drawn.get(&render_pass_id),
+                        self.render_passes.get(&render_pass_id),
+                    ) else {
+                        continue;
+                    };
+                    let texels = quad.rect.offset(-origin.x, -origin.y);
+                    let source = Source::RenderPass(render_pass_id);
+                    (source, texels, texture.size, false, [sqs.opacity; 4])
+                }
+                // The aggregator has replaced it with the surface's quads.
+                Material::Surface { .. } => continue,
+            };
+            // Bilinear unless asked not to, or where it would draw what
+            // nearest does.
+            let linear = !nearest && !filter_has_no_effect(quad.rect, texels, &transform);
+            let (w, h) = (texture_size.width as f32, texture_size.height as f32);
+            let uv = RectF::new(
+                texels.x / w,
+                texels.y / h,
+                texels.width / w,
+                texels.height / h,
+            );
+            let Some(corners) = corners(quad.rect, uv, &transform, sqs.quad_layer_rect) else {
+                continue;
+            };
+            if vertices
+                .last()
+                .is_none_or(|v| v.len() >= VERTICES_PER_BUFFER)
+            {
+                vertices.push(Vec::with_capacity(6));
+            }
+            let buffer = vertices.len().saturating_sub(1);
+            let Some(vertices) = vertices.last_mut() else {
+                continue;
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "fewer than VERTICES_PER_BUFFER (1.5 million) in a buffer"
+            )]
+            let first_vertex = vertices.len() as u32;
+            let (clip, clip_rx, clip_ry) = match sqs.rounded_clip {
+                Some(rr) => {
+                    let r = rr.rect.offset(dx, dy);
+                    (
+                        [r.x, r.y, r.right(), r.bottom()],
+                        rr.radii.map(|r| r.width),
+                        rr.radii.map(|r| r.height),
+                    )
+                }
+                None => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], [0.0; 4]),
+            };
+            let [top_left, top_right, bottom_left, bottom_right] = corners;
+            for ([x, y], uv, edges) in [
+                top_left,
+                top_right,
+                bottom_left,
+                bottom_left,
+                top_right,
+                bottom_right,
+            ] {
+                let [x, y] = Self::to_ndc(target.size, x + dx, y + dy);
+                vertices.push(Vertex {
+                    position: [x, y, 0.0, 1.0],
+                    uv,
+                    color,
+                    clip,
+                    clip_rx,
+                    clip_ry,
+                    edges,
+                });
+            }
+            cmds.push(DrawCmd {
+                source,
+                linear,
+                scissor: Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy))),
+                buffer,
+                first_vertex,
+            });
+        }
+        cmds
     }
 
     /// A buffer of `vertices` to draw from, made mapped and written into
@@ -1578,6 +1744,46 @@ mod tests {
         let (another, _) = observer();
         images.add_context_lost_observer(Arc::downgrade(&another));
         assert_eq!(images.observers.lock().unwrap().len(), 2);
+    }
+
+    /// A pass draws the whole pixels its output rect covers, at most the
+    /// largest texture a side; one of no area, or not of finite numbers,
+    /// draws nothing.
+    #[test]
+    fn a_pass_draws_the_whole_pixels_its_output_covers() {
+        let area = |x, y, w, h| pass_area(RectF::new(x, y, w, h), 100);
+        assert_eq!(
+            area(10.5, -3.25, 4.0, 2.5),
+            Some((PointF::new(10.0, -4.0), Size::new(5, 4)))
+        );
+        assert_eq!(
+            area(0.0, 0.0, 300.0, 7.0),
+            Some((PointF::new(0.0, 0.0), Size::new(100, 7)))
+        );
+        for (x, y, w, h) in [
+            (0.0, 0.0, 0.0, 4.0),
+            (3.0, 3.0, 4.0, -1.0),
+            (f32::NAN, 0.0, 4.0, 4.0),
+            (0.0, 0.0, f32::INFINITY, 4.0),
+            (f32::NEG_INFINITY, 0.0, 4.0, 4.0),
+        ] {
+            assert_eq!(area(x, y, w, h), None, "{x} {y} {w} {h}");
+        }
+    }
+
+    /// Its texture is the next multiple of 64 a side, at most the largest
+    /// texture.
+    #[test]
+    fn a_passs_texture_is_a_multiple_of_64_a_side() {
+        assert_eq!(pass_texture_size(Size::new(1, 64), 8192), Size::new(64, 64));
+        assert_eq!(
+            pass_texture_size(Size::new(65, 129), 8192),
+            Size::new(128, 192)
+        );
+        assert_eq!(
+            pass_texture_size(Size::new(99, 100), 100),
+            Size::new(100, 100)
+        );
     }
 }
 
@@ -3021,5 +3227,457 @@ mod drawing_tests {
         let copy = draw(&mut display);
         assert_eq!(px(&copy, 0, 0), [0, 0, 255, 255]);
         assert_eq!(px(&copy, 1, 1), [0, 0, 255, 255]);
+    }
+
+    /// A pass of `id` drawing `output_rect` of its space, its quads of
+    /// `states`.
+    fn render_pass(
+        id: u64,
+        output_rect: RectF,
+        states: Vec<SharedQuadState>,
+        quads: Vec<DrawQuad>,
+    ) -> CompositorRenderPass {
+        CompositorRenderPass {
+            id: RenderPassId(id),
+            output_rect,
+            damage_rect: output_rect,
+            shared_quad_state_list: states,
+            quad_list: quads,
+        }
+    }
+
+    /// A quad of state `state` drawing `rect` of pass `id`.
+    fn draws(id: u64, rect: RectF, state: usize) -> DrawQuad {
+        DrawQuad {
+            rect,
+            shared_quad_state: state,
+            material: Material::RenderPass {
+                render_pass_id: RenderPassId(id),
+            },
+        }
+    }
+
+    fn of_passes<'a>(size: Size, passes: Vec<CompositorRenderPass>) -> AggregatedFrame<'a> {
+        AggregatedFrame {
+            render_pass_list: passes,
+            resources: HashMap::new(),
+            images: HashMap::new(),
+            background_color: Color::WHITE,
+            size_in_pixels: size,
+            embedded: Default::default(),
+        }
+    }
+
+    /// `passes` (the root last) drawn and read back.
+    fn draw_passes(
+        renderer: &mut WgpuRenderer,
+        size: Size,
+        passes: Vec<CompositorRenderPass>,
+    ) -> CopyOutputResult {
+        renderer
+            .draw_frame_and_copy(&of_passes(size, passes))
+            .expect("drawn")
+    }
+
+    fn moved(x: f32, y: f32) -> SharedQuadState {
+        SharedQuadState {
+            quad_to_target_transform: Transform::translate(x, y),
+            ..SharedQuadState::default()
+        }
+    }
+
+    const RED: Color = Color::rgb(255, 0, 0);
+    const BLUE: Color = Color::rgb(0, 0, 255);
+
+    /// A pass is drawn into a texture of its own, which a quad of a later
+    /// pass draws where its matrix puts it, 1:1 at the nearest texel; what
+    /// the pass didn't draw is clear.
+    #[test]
+    fn a_pass_is_drawn_where_the_quad_drawing_it_puts_it() {
+        let _gpu = gpu();
+        let size = Size::new(8, 8);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(0.0, 0.0, 4.0, 4.0);
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                render_pass(
+                    2,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![
+                        solid(RED, RectF::new(0.0, 0.0, 2.0, 2.0)),
+                        solid(BLUE, RectF::new(2.0, 2.0, 2.0, 2.0)),
+                    ],
+                ),
+                render_pass(
+                    1,
+                    RectF::new(0.0, 0.0, 8.0, 8.0),
+                    vec![moved(3.0, 1.0)],
+                    vec![draws(2, area, 0)],
+                ),
+            ],
+        );
+        assert_eq!(px(&copy, 3, 1), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 4, 2), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 5, 3), [0, 0, 255, 255]);
+        assert_eq!(px(&copy, 6, 4), [0, 0, 255, 255]);
+        // The pass's clear corners, and outside it.
+        assert_eq!(px(&copy, 5, 1), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 3, 3), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 7, 1), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 2, 1), [255, 255, 255, 255]);
+        renderer.shutdown();
+    }
+
+    /// A pass drawn with an opacity is faded whole: its quads that overlap
+    /// blend once, as a group's (CSS `opacity`), where quads faded each
+    /// darken where they overlap.
+    #[test]
+    fn a_pass_is_faded_whole() {
+        let _gpu = gpu();
+        let size = Size::new(4, 4);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let green = Color::rgb(0, 128, 0);
+        let area = RectF::new(0.0, 0.0, 4.0, 4.0);
+        let overlapping = vec![
+            solid(green, RectF::new(0.0, 0.0, 4.0, 3.0)),
+            solid(green, RectF::new(0.0, 1.0, 4.0, 3.0)),
+        ];
+        let faded = SharedQuadState {
+            opacity: 0.5,
+            ..SharedQuadState::default()
+        };
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                render_pass(
+                    2,
+                    area,
+                    vec![SharedQuadState::default()],
+                    overlapping.clone(),
+                ),
+                render_pass(1, area, vec![faded], vec![draws(2, area, 0)]),
+            ],
+        );
+        for y in 0..4 {
+            assert_within_1(px(&copy, 1, y), [128, 192, 128, 255]);
+        }
+        // Each faded instead: darker where they overlap.
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![render_pass(1, area, vec![faded], overlapping)],
+        );
+        assert!(px(&copy, 1, 1)[0] < 100, "{:?}", px(&copy, 1, 1));
+        renderer.shutdown();
+    }
+
+    /// A pass's texture starts where its output rect does, in its own
+    /// space: its quads, their clips and their rounded clips are drawn
+    /// from there.
+    #[test]
+    fn a_pass_draws_from_its_own_origin() {
+        let _gpu = gpu();
+        let size = Size::new(8, 8);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(10.0, 20.0, 4.0, 4.0);
+        let clipped = SharedQuadState {
+            clip_rect: Some(RectF::new(10.0, 20.0, 3.0, 4.0)),
+            rounded_clip: Some(RRectF {
+                rect: area,
+                radii: [SizeF::new(2.0, 2.0); 4],
+            }),
+            ..SharedQuadState::default()
+        };
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                render_pass(2, area, vec![clipped], vec![solid(RED, area)]),
+                render_pass(
+                    1,
+                    RectF::new(0.0, 0.0, 8.0, 8.0),
+                    vec![moved(-9.0, -19.0)],
+                    vec![draws(2, area, 0)],
+                ),
+            ],
+        );
+        // The pass's (10, 20) at (1, 1): its rounded corner there.
+        assert_ne!(px(&copy, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 2, 2), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 3, 3), [255, 0, 0, 255]);
+        // Its clip leaves out the last column.
+        assert_eq!(px(&copy, 4, 2), [255, 255, 255, 255]);
+        renderer.shutdown();
+    }
+
+    /// A pass draws passes drawn before it, which draw others.
+    #[test]
+    fn passes_draw_passes() {
+        let _gpu = gpu();
+        let size = Size::new(8, 8);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                render_pass(
+                    3,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![solid(BLUE, area)],
+                ),
+                render_pass(
+                    2,
+                    RectF::new(0.0, 0.0, 4.0, 4.0),
+                    vec![moved(2.0, 2.0)],
+                    vec![draws(3, area, 0)],
+                ),
+                render_pass(
+                    1,
+                    RectF::new(0.0, 0.0, 8.0, 8.0),
+                    vec![moved(1.0, 1.0)],
+                    vec![draws(2, RectF::new(0.0, 0.0, 4.0, 4.0), 0)],
+                ),
+            ],
+        );
+        assert_eq!(px(&copy, 3, 3), [0, 0, 255, 255]);
+        assert_eq!(px(&copy, 4, 4), [0, 0, 255, 255]);
+        assert_eq!(px(&copy, 2, 2), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 5, 5), [255, 255, 255, 255]);
+        renderer.shutdown();
+    }
+
+    /// A pass's own rounded clip and the one of the quad drawing it both
+    /// cut it: a quad takes one, a pass takes another.
+    #[test]
+    fn a_pass_and_the_quad_drawing_it_are_rounded_each() {
+        let _gpu = gpu();
+        let size = Size::new(8, 8);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(0.0, 0.0, 8.0, 8.0);
+        let corner = |at: usize| {
+            let mut radii = [SizeF::new(0.0, 0.0); 4];
+            radii[at] = SizeF::new(4.0, 4.0);
+            Some(RRectF { rect: area, radii })
+        };
+        let inner = SharedQuadState {
+            rounded_clip: corner(0),
+            ..SharedQuadState::default()
+        };
+        let outer = SharedQuadState {
+            rounded_clip: corner(2),
+            ..SharedQuadState::default()
+        };
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                render_pass(2, area, vec![inner], vec![solid(RED, area)]),
+                render_pass(1, area, vec![outer], vec![draws(2, area, 0)]),
+            ],
+        );
+        assert_eq!(px(&copy, 0, 0), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 7, 7), [255, 255, 255, 255]);
+        assert_eq!(px(&copy, 7, 0), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 0, 7), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 4, 4), [255, 0, 0, 255]);
+        renderer.shutdown();
+    }
+
+    /// A pass turned is sampled bilinearly, its layer's edges anti-aliased
+    /// as any quad's.
+    #[test]
+    fn a_pass_turned_is_drawn_with_smooth_edges() {
+        let _gpu = gpu();
+        let size = Size::new(16, 16);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(0.0, 0.0, 8.0, 8.0);
+        let turned = SharedQuadState {
+            quad_to_target_transform: Transform::translate(8.0, 2.0)
+                .then(&Transform::rotate(std::f32::consts::FRAC_PI_4)),
+            quad_layer_rect: Some(area),
+            ..SharedQuadState::default()
+        };
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                render_pass(
+                    2,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![solid(BLUE, area)],
+                ),
+                render_pass(
+                    1,
+                    RectF::new(0.0, 0.0, 16.0, 16.0),
+                    vec![turned],
+                    vec![draws(2, area, 0)],
+                ),
+            ],
+        );
+        // Inside, and on an edge: in part.
+        assert_eq!(px(&copy, 8, 7), [0, 0, 255, 255]);
+        let edge = (0..16)
+            .map(|x| px(&copy, x, 7))
+            .find(|p| p[0] > 10 && p[0] < 245);
+        assert!(edge.is_some(), "no pixel covered in part on row 7");
+        renderer.shutdown();
+    }
+
+    /// A pass scaled is sampled bilinearly: between two of its colors,
+    /// some of each.
+    #[test]
+    fn a_pass_scaled_is_sampled_bilinearly() {
+        let _gpu = gpu();
+        let size = Size::new(8, 4);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(0.0, 0.0, 2.0, 1.0);
+        let scaled = SharedQuadState {
+            quad_to_target_transform: Transform::scale(4.0, 4.0),
+            ..SharedQuadState::default()
+        };
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                render_pass(
+                    2,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![
+                        solid(RED, RectF::new(0.0, 0.0, 1.0, 1.0)),
+                        solid(BLUE, RectF::new(1.0, 0.0, 1.0, 1.0)),
+                    ],
+                ),
+                render_pass(
+                    1,
+                    RectF::new(0.0, 0.0, 8.0, 4.0),
+                    vec![scaled],
+                    vec![draws(2, area, 0)],
+                ),
+            ],
+        );
+        let [r, _, b, _] = px(&copy, 3, 1);
+        assert!(r > 0 && b > 0, "{:?}", px(&copy, 3, 1));
+        renderer.shutdown();
+    }
+
+    /// A frame without a pass is its background, whatever was drawn
+    /// before.
+    #[test]
+    fn a_frame_without_a_pass_is_its_background() {
+        let _gpu = gpu();
+        let size = Size::new(4, 4);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(0.0, 0.0, 4.0, 4.0);
+        let red = render_pass(
+            1,
+            area,
+            vec![SharedQuadState::default()],
+            vec![solid(RED, area)],
+        );
+        let copy = draw_passes(&mut renderer, size, vec![red]);
+        assert_eq!(px(&copy, 1, 1), [255, 0, 0, 255]);
+        let copy = draw_passes(&mut renderer, size, Vec::new());
+        assert_eq!(px(&copy, 1, 1), [255, 255, 255, 255]);
+        renderer.shutdown();
+    }
+
+    /// A quad drawing a pass the frame hasn't, or one of no area, draws
+    /// nothing; nor does a pass of an id drawn already.
+    #[test]
+    fn a_pass_not_drawn_is_drawn_by_nothing() {
+        let _gpu = gpu();
+        let size = Size::new(4, 4);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let area = RectF::new(0.0, 0.0, 4.0, 4.0);
+        let red = || {
+            render_pass(
+                2,
+                area,
+                vec![SharedQuadState::default()],
+                vec![solid(RED, area)],
+            )
+        };
+        let mut empty = red();
+        empty.output_rect = RectF::new(0.0, 0.0, 0.0, 4.0);
+        let mut again = red();
+        again.quad_list = vec![solid(BLUE, area)];
+        for passes in [
+            vec![
+                red(),
+                render_pass(
+                    1,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![draws(9, area, 0)],
+                ),
+            ],
+            vec![
+                empty,
+                render_pass(
+                    1,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![draws(2, area, 0)],
+                ),
+            ],
+        ] {
+            let copy = draw_passes(&mut renderer, size, passes);
+            assert_eq!(px(&copy, 1, 1), [255, 255, 255, 255]);
+        }
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                red(),
+                again,
+                render_pass(
+                    1,
+                    area,
+                    vec![SharedQuadState::default()],
+                    vec![draws(2, area, 0)],
+                ),
+            ],
+        );
+        assert_eq!(px(&copy, 1, 1), [255, 0, 0, 255]);
+        renderer.shutdown();
+    }
+
+    /// A pass's texture is kept from frame to frame while frames have the
+    /// pass, and while it is large enough; let go once one hasn't.
+    #[test]
+    fn a_passs_texture_is_kept_while_frames_have_it() {
+        let _gpu = gpu();
+        let size = Size::new(4, 4);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let root = || render_pass(1, RectF::new(0.0, 0.0, 4.0, 4.0), Vec::new(), Vec::new());
+        let of = |width, height| {
+            let area = RectF::new(0.0, 0.0, width, height);
+            render_pass(
+                2,
+                area,
+                vec![SharedQuadState::default()],
+                vec![solid(RED, area)],
+            )
+        };
+        let texture =
+            |renderer: &WgpuRenderer| renderer.render_passes.get(&RenderPassId(2)).map(|t| t.size);
+        draw_passes(&mut renderer, size, vec![of(4.0, 4.0), root()]);
+        assert_eq!(texture(&renderer), Some(Size::new(64, 64)));
+        draw_passes(&mut renderer, size, vec![of(100.0, 10.0), root()]);
+        assert_eq!(texture(&renderer), Some(Size::new(128, 64)));
+        // Large enough: kept.
+        draw_passes(&mut renderer, size, vec![of(4.0, 4.0), root()]);
+        assert_eq!(texture(&renderer), Some(Size::new(128, 64)));
+        draw_passes(&mut renderer, size, vec![root()]);
+        assert_eq!(texture(&renderer), None);
+        renderer.shutdown();
     }
 }

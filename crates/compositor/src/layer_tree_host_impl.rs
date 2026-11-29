@@ -2072,6 +2072,7 @@ mod tests {
                         background.push((at.x, at.y));
                     }
                     Material::Surface { .. } => panic!("no surface"),
+                    Material::RenderPass { .. } => panic!("no render pass"),
                 }
             }
             background.sort_by(|a, b| a.partial_cmp(b).unwrap());
