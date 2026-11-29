@@ -4,7 +4,8 @@
         --machopo MACHOPO --machopodriver MACHOPODRIVER [--manifest FILE] [--include-file FILE] \\
         [--root URL_BASE TESTS METADATA ...] [--subsuite-file FILE] \\
         [--exclude PREFIX ...] [--test-types TYPE ...] [--processes N] \\
-        [--timeout-multiplier N] [--this-chunk I --total-chunks N] \\
+        [--timeout-multiplier N] [--this-chunk I --total-chunks N] [--chunk-type TYPE] \\
+        [--reftest-screenshot MODE] [--no-restart-on-unexpected] [--no-fail-on-unexpected] \\
         [--machopo-arg ARG ...] [--update] [TEST ...]
 
 `python3 scripts/test.py wpt` and `wdspec` run it in their venv. Not through
@@ -104,10 +105,12 @@ def write_config(args):
     return path
 
 
-def wptrunner_kwargs(args, update_manifest):
-    from wptrunner import wptcommandline
-
+def wptrunner_argv(args, update_manifest):
     certs = os.path.join(args.wpt, "tools", "certs")
+    # wptcommandline's parser accepts only "always", "fail", "unexpected";
+    # "none" is applied to the parsed kwargs after check_args so reftests omit
+    # base64 screenshots from the logs completely.
+    parsed_screenshot = "unexpected" if args.reftest_screenshot == "none" else args.reftest_screenshot
     argv = [
         "--product", "machopo",
         "--binary", args.machopo,
@@ -125,10 +128,10 @@ def wptrunner_kwargs(args, update_manifest):
         # Else every test, a group of its own, would start a new browser.
         "--no-restart-on-new-group",
         "--processes", str(args.processes),
-        # Every failing reftest's screenshots go into the log, expected
-        # failures' too (by default only the unexpected): `screenshots.py`
-        # writes them out.
-        "--reftest-screenshot", "fail",
+        # By default every failing reftest's screenshots go into the log,
+        # expected failures' too (`screenshots.py` writes them out); full-suite
+        # sweeps pass "none" to avoid multi-GB logs.
+        "--reftest-screenshot", parsed_screenshot,
         "--timeout-multiplier", str(args.timeout_multiplier),
         "--ssl-type", "pregenerated",
         "--ca-cert-path", os.path.join(certs, "cacert.pem"),
@@ -138,6 +141,10 @@ def wptrunner_kwargs(args, update_manifest):
         "--log-wptreport", os.path.join(args.out, "wptreport.json"),
         "--test-types", *args.test_types,
     ]
+    if args.no_restart_on_unexpected:
+        argv.append("--no-restart-on-unexpected")
+    if args.no_fail_on_unexpected:
+        argv += ["--no-fail-on-unexpected", "--no-fail-on-unexpected-pass"]
     # machopodriver's `--binary-arg`, each a word of its own.
     for arg in args.machopo_arg:
         argv += ["--webdriver-arg=--binary-arg", f"--webdriver-arg={arg}"]
@@ -150,16 +157,23 @@ def wptrunner_kwargs(args, update_manifest):
     for prefix in args.exclude:
         argv += ["--exclude", prefix]
     if args.total_chunks > 1:
-        # By directory: a chunk's tests are whole directories, the same ones
-        # every run, so a chunk's failures point at the directories it holds.
         argv += [
             "--this-chunk", str(args.this_chunk),
             "--total-chunks", str(args.total_chunks),
-            "--chunk-type", "dir_hash",
+            "--chunk-type", args.chunk_type,
         ]
+    return argv
+
+
+def wptrunner_kwargs(args, update_manifest):
+    from wptrunner import wptcommandline
+
+    argv = wptrunner_argv(args, update_manifest)
     # The tests first: `--test-types` takes a list.
     kwargs = vars(wptcommandline.create_parser().parse_args(args.tests + argv))
     wptcommandline.check_args(kwargs)
+    if args.reftest_screenshot == "none":
+        kwargs["reftest_screenshot"] = "none"
     return kwargs
 
 
@@ -197,7 +211,7 @@ def update(args):
     return subprocess.run(cmd).returncode
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--wpt", required=True, help="the WPT checkout")
     parser.add_argument("--out", required=True, help="where the logs go")
@@ -225,10 +239,30 @@ def main(argv=None):
     )
     parser.add_argument("--timeout-multiplier", type=float, default=1, help="each test's timeout times this")
     parser.add_argument("--this-chunk", type=int, default=1, metavar="I", help="run the I-th chunk of the tests")
-    parser.add_argument("--total-chunks", type=int, default=1, metavar="N", help="of N, by directory")
+    parser.add_argument("--total-chunks", type=int, default=1, metavar="N", help="of N chunks")
+    parser.add_argument(
+        "--chunk-type", choices=["dir_hash", "hash"], default="dir_hash",
+        help="how chunks split tests (default: dir_hash)",
+    )
+    parser.add_argument(
+        "--reftest-screenshot", choices=["fail", "unexpected", "none"], default="fail",
+        help="when to record reftest screenshots in logs (default: fail)",
+    )
+    parser.add_argument(
+        "--no-restart-on-unexpected", action="store_true",
+        help="keep the browser running after unexpected test results",
+    )
+    parser.add_argument(
+        "--no-fail-on-unexpected", action="store_true",
+        help="exit 0 even when tests have unexpected results",
+    )
     parser.add_argument("--update", action="store_true", help="write the results as the expected ones")
     parser.add_argument("tests", nargs="*", help="only these tests (paths in the checkout)")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     args.wpt, args.out, args.metadata = (os.path.abspath(p) for p in (args.wpt, args.out, args.metadata))
     args.manifest = os.path.abspath(args.manifest or os.path.join(args.out, "MANIFEST.json"))
     args.root = [(url_base, os.path.abspath(tests), os.path.abspath(metadata)) for url_base, tests, metadata in args.root]
@@ -252,11 +286,12 @@ def main(argv=None):
     if update_manifest and commit is not None and os.path.exists(args.manifest):
         with open(args.manifest + ".commit", "w", encoding="utf-8", newline="\n") as f:
             f.write(commit + "\n")
-    from wptrunner_machopo import screenshots
+    if args.reftest_screenshot != "none":
+        from wptrunner_machopo import screenshots
 
-    shots = os.path.join(args.out, "screenshots")
-    if count := screenshots.write(os.path.join(args.out, "raw.log"), shots):
-        print(f"the screenshots of {count} failing reftests are under {shots}")
+        shots = os.path.join(args.out, "screenshots")
+        if count := screenshots.write(os.path.join(args.out, "raw.log"), shots):
+            print(f"the screenshots of {count} failing reftests are under {shots}")
     if args.update:
         return update(args)
     return status

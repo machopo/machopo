@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Unit tests for `scripts/dashboard.py` and `wptrunner_machopo.run` options:
+full WPT outcome classification, synthetic subtest units, dual All/Enrolled
+views, static metadata expectations, sharding of large directories, message
+truncation, regression / improvement / enroll-candidate detection, exclude-list
+validation, chunk resume checks, and wptrunner CLI flag wiring.
+
+    python3 scripts/dashboard_test.py [-k NAME]
+"""
+
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+dashboard = _load_module("machopo_dashboard_py", ROOT / "scripts" / "dashboard.py")
+wpt_run = _load_module(
+    "machopo_wptrunner_run",
+    ROOT / "tests" / "wpt" / "wptrunner_machopo" / "wptrunner_machopo" / "run.py",
+)
+
+
+class ClassificationTests(unittest.TestCase):
+    def test_six_outcomes_and_synthetic_units(self):
+        # Testharness OK with all PASS subtests -> pass, counts real subtests.
+        outcome, code, sub_counts, compact = dashboard.classify_test(
+            "OK",
+            [
+                {"name": "a", "status": "PASS", "message": None},
+                {"name": "b", "status": "PASS", "message": ""},
+            ],
+        )
+        self.assertEqual((outcome, code), ("pass", 0))
+        self.assertEqual(sub_counts["pass"], 2)
+        self.assertEqual(sub_counts["total"], 2)
+        self.assertEqual(compact, [["a", 0], ["b", 0]])
+
+        # Testharness OK with one failing and one NOTRUN subtest -> fail.
+        outcome, code, sub_counts, compact = dashboard.classify_test(
+            "OK",
+            [
+                {"name": "ok", "status": "PASS"},
+                {"name": "bad", "status": "FAIL", "message": "expected 1 got 2"},
+                {"name": "never", "status": "NOTRUN"},
+            ],
+        )
+        self.assertEqual((outcome, code), ("fail", 1))
+        self.assertEqual(sub_counts["pass"], 1)
+        self.assertEqual(sub_counts["fail"], 2)
+        self.assertEqual(sub_counts["total"], 3)
+        self.assertEqual(compact, [["ok", 0], ["bad", 1, "expected 1 got 2"], ["never", 6]])
+
+        # Reftest/crashtest PASS with no subtests -> 1 synthetic pass unit.
+        outcome, code, sub_counts, compact = dashboard.classify_test("PASS", [])
+        self.assertEqual((outcome, code), ("pass", 0))
+        self.assertEqual(sub_counts["pass"], 1)
+        self.assertEqual(sub_counts["total"], 1)
+        self.assertEqual(compact, [])
+
+        # Harness ERROR / TIMEOUT / CRASH / SKIP before subtests -> 1 synthetic unit each.
+        for raw, expected_outcome, expected_code in (
+            ("ERROR", "error", 2),
+            ("TIMEOUT", "timeout", 3),
+            ("CRASH", "crash", 4),
+            ("SKIP", "skip", 5),
+            ("FAIL", "fail", 1),
+            ("PRECONDITION_FAILED", "fail", 1),
+        ):
+            outcome, code, sub_counts, compact = dashboard.classify_test(raw, [])
+            self.assertEqual((outcome, code), (expected_outcome, expected_code), raw)
+            self.assertEqual(sub_counts[expected_outcome], 1, raw)
+            self.assertEqual(sub_counts["total"], 1, raw)
+            self.assertEqual(compact, [], raw)
+
+    def test_message_truncation_at_300_chars(self):
+        exact = "x" * 300
+        self.assertEqual(dashboard.truncate_message(exact), exact)
+        over = "a" * 301
+        truncated = dashboard.truncate_message(over)
+        assert truncated is not None
+        self.assertEqual(len(truncated), 300)
+        self.assertTrue(truncated.endswith("..."))
+        self.assertEqual(truncated, "a" * 297 + "...")
+        self.assertEqual(dashboard.truncate_message("line1\r\nline2  \n"), "line1\nline2")
+        self.assertIsNone(dashboard.truncate_message(""))
+        self.assertIsNone(dashboard.truncate_message("   \n"))
+
+
+class ExcludeListTests(unittest.TestCase):
+    def test_exclude_list_requires_inline_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "full-exclude.txt"
+            p.write_text(
+                "# header comment\n\nfoo/hang.html  # hangs past timeout\n/bar/oom/ # OOMs worker\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(dashboard.load_exclude_list(p), ["foo/hang.html", "bar/oom/"])
+
+            p.write_text("foo/no-reason.html\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                dashboard.load_exclude_list(p)
+
+            p.write_text("foo/empty-reason.html #\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                dashboard.load_exclude_list(p)
+
+
+class IncludeAndMetadataTests(unittest.TestCase):
+    def test_include_matcher_handles_dirs_files_and_variants(self):
+        matcher = dashboard.IncludeMatcher([
+            "# comment",
+            "dom/nodes/",
+            "css/box.html  # single file",
+            "fetch/foo.any.js",
+            "html/dir-without-slash",
+        ])
+        self.assertTrue(matcher.matches("dom/nodes/Node-appendChild.html", "/dom/nodes/Node-appendChild.html"))
+        self.assertTrue(matcher.matches("css/box.html", "/css/box.html"))
+        self.assertTrue(matcher.matches("fetch/foo.any.js", "/fetch/foo.any.worker.html?v=1"))
+        self.assertTrue(matcher.matches("html/dir-without-slash/a.html", "/html/dir-without-slash/a.html"))
+        self.assertFalse(matcher.matches("dom/other/x.html", "/dom/other/x.html"))
+        self.assertFalse(matcher.matches("css/box-extra.html", "/css/box-extra.html"))
+
+    def test_metadata_expectations_and_os_conditions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = Path(tmp)
+            (meta / "disabled_dir").mkdir()
+            (meta / "disabled_dir" / "__dir__.ini").write_text("disabled: not implemented\n", encoding="utf-8")
+            (meta / "dom").mkdir()
+            (meta / "dom" / "win-only.html.ini").write_text(
+                '[win-only.html]\n  disabled:\n    if os == "win": windows timer\n',
+                encoding="utf-8",
+            )
+            (meta / "dom" / "known-fail.html.ini").write_text(
+                "[known-fail.html]\n  [sub 1]\n    expected: FAIL\n",
+                encoding="utf-8",
+            )
+            (meta / "dom" / "flaky.html.ini").write_text(
+                "# intermittent\n[flaky.html]\n  expected: [OK, ERROR]\n",
+                encoding="utf-8",
+            )
+            (meta / "dom" / "fallback.html.ini").write_text(
+                '[fallback.html]\n  expected:\n    if os == "win": TIMEOUT\n    FAIL\n',
+                encoding="utf-8",
+            )
+
+            index = dashboard.MetadataIndex(meta, target_os="linux")
+            self.assertEqual(index.classify_expectation("/dom/a.html", "dom/a.html", False, "fail"), "unenrolled")
+            self.assertEqual(
+                index.classify_expectation("/disabled_dir/a.html", "disabled_dir/a.html", True, "pass"),
+                "disabled",
+            )
+            # Windows-only disabled does not disable Linux.
+            self.assertEqual(
+                index.classify_expectation("/dom/win-only.html", "dom/win-only.html", True, "pass"),
+                "expected",
+            )
+            win_index = dashboard.MetadataIndex(meta, target_os="win")
+            self.assertEqual(
+                win_index.classify_expectation("/dom/win-only.html", "dom/win-only.html", True, "pass"),
+                "disabled",
+            )
+            # Known failing subtest: fail is expected, pass is unexpected, crash is unexpected.
+            self.assertEqual(
+                index.classify_expectation("/dom/known-fail.html", "dom/known-fail.html", True, "fail"),
+                "expected",
+            )
+            self.assertEqual(
+                index.classify_expectation("/dom/known-fail.html", "dom/known-fail.html", True, "pass"),
+                "unexpected",
+            )
+            self.assertEqual(
+                index.classify_expectation("/dom/known-fail.html", "dom/known-fail.html", True, "crash"),
+                "unexpected",
+            )
+            # Intermittent [OK, ERROR]: both pass and error are expected.
+            self.assertEqual(
+                index.classify_expectation("/dom/flaky.html", "dom/flaky.html", True, "pass"),
+                "expected",
+            )
+            self.assertEqual(
+                index.classify_expectation("/dom/flaky.html", "dom/flaky.html", True, "error"),
+                "expected",
+            )
+            # Bare fallback value without `:` under conditional expected block.
+            self.assertEqual(
+                index.classify_expectation("/dom/fallback.html", "dom/fallback.html", True, "fail"),
+                "expected",
+            )
+            self.assertEqual(
+                index.classify_expectation("/dom/fallback.html", "dom/fallback.html", True, "pass"),
+                "unexpected",
+            )
+
+
+class AggregateEndToEndTests(unittest.TestCase):
+    def _write_manifest(self, path: Path, items: dict) -> None:
+        path.write_text(
+            json.dumps({"url_base": "/", "version": 9, "items": items}),
+            encoding="utf-8",
+        )
+
+    def test_full_aggregation_dual_views_sharding_and_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "MANIFEST.json"
+            self._write_manifest(
+                manifest,
+                {
+                    "testharness": {
+                        "dom": {
+                            "ok.html": ["h1", [None, {}]],
+                            "fail.html": ["h2", [None, {}]],
+                            "skipped.html": ["h3", [None, {}]],
+                            "multi.any.js": [
+                                "h4",
+                                ["dom/multi.any.html", {}],
+                                ["dom/multi.any.worker.html", {}],
+                            ],
+                        },
+                        "good_unenrolled": {
+                            f"t{i}.html": [f"hg{i}", [None, {}]] for i in range(5)
+                        },
+                        "crash_unenrolled": {
+                            f"c{i}.html": [f"hc{i}", [None, {}]] for i in range(5)
+                        },
+                        "big": {
+                            "sub1": {f"a{i}.html": [f"ha{i}", [None, {}]] for i in range(3)},
+                            "sub2": {f"b{i}.html": [f"hb{i}", [None, {}]] for i in range(3)},
+                            "top.html": ["htop", [None, {}]],
+                        },
+                    },
+                    "reftest": {
+                        "css": {
+                            "ref-pass.html": ["hr1", [None, [], {}]],
+                            "ref-fail.html": ["hr2", [None, [], {}]],
+                        }
+                    },
+                    "crashtest": {
+                        "dom": {
+                            "no-crash.html": ["hc0", [None, {}]],
+                        }
+                    },
+                },
+            )
+
+            include = root / "include.txt"
+            include.write_text("dom/\ncss/ref-pass.html\n", encoding="utf-8")
+            metadata = root / "metadata"
+            (metadata / "dom").mkdir(parents=True)
+            (metadata / "dom" / "fail.html.ini").write_text(
+                "[fail.html]\n  [s2]\n    expected: FAIL\n",
+                encoding="utf-8",
+            )
+
+            # Split results across two chunk reports.
+            report1 = root / "chunk1.json"
+            report1.write_text(
+                json.dumps({
+                    "time_start": 1000,
+                    "time_end": 4000,
+                    "results": [
+                        {
+                            "test": "/dom/ok.html",
+                            "status": "OK",
+                            "duration": 15,
+                            "subtests": [{"name": "s1", "status": "PASS"}],
+                        },
+                        {
+                            "test": "/dom/fail.html",
+                            "status": "OK",
+                            "duration": 25,
+                            "subtests": [
+                                {"name": "s1", "status": "PASS"},
+                                {"name": "s2", "status": "FAIL", "message": "m" * 350},
+                            ],
+                        },
+                        {
+                            "test": "/dom/multi.any.html",
+                            "status": "ERROR",
+                            "duration": 5,
+                            "message": "syntax error",
+                            "subtests": [],
+                        },
+                        {
+                            "test": "/dom/multi.any.worker.html",
+                            "status": "TIMEOUT",
+                            "duration": 10000,
+                            "subtests": [],
+                        },
+                        {"test": "/dom/no-crash.html", "status": "PASS", "duration": 10, "subtests": []},
+                        {"test": "/css/ref-pass.html", "status": "PASS", "duration": 12, "subtests": []},
+                        {"test": "/css/ref-fail.html", "status": "FAIL", "duration": 14, "subtests": []},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            report2 = root / "chunk2.json"
+            report2_results = []
+            # good_unenrolled: 4 pass + 1 fail (80% >= 70%, 5 files, 0 crash -> enroll candidate!)
+            for i in range(4):
+                report2_results.append({
+                    "test": f"/good_unenrolled/t{i}.html",
+                    "status": "OK",
+                    "subtests": [{"name": "ok", "status": "PASS"}],
+                })
+            report2_results.append({
+                "test": "/good_unenrolled/t4.html",
+                "status": "OK",
+                "subtests": [{"name": "bad", "status": "FAIL"}],
+            })
+            # crash_unenrolled: 4 pass + 1 crash -> NOT an enroll candidate because crash > 0.
+            for i in range(4):
+                report2_results.append({
+                    "test": f"/crash_unenrolled/c{i}.html",
+                    "status": "OK",
+                    "subtests": [{"name": "ok", "status": "PASS"}],
+                })
+            report2_results.append({
+                "test": "/crash_unenrolled/c4.html",
+                "status": "CRASH",
+                "subtests": [],
+            })
+            # big/: 7 files (> shard_limit=6 below -> splits into big/sub1, big/sub2, big/_root).
+            for i in range(3):
+                report2_results.append({"test": f"/big/sub1/a{i}.html", "status": "OK", "subtests": []})
+                report2_results.append({"test": f"/big/sub2/b{i}.html", "status": "FAIL", "subtests": []})
+            report2_results.append({"test": "/big/top.html", "status": "FAIL", "subtests": []})
+
+            report2.write_text(
+                json.dumps({"time_start": 4000, "time_end": 9000, "results": report2_results}),
+                encoding="utf-8",
+            )
+
+            # Previous run status: /dom/fail.html was PASS (2/2) -> regression;
+            # /css/ref-pass.html was FAIL (0/1) -> improvement;
+            # /dom/skipped.html was PASS (1/1) -> skipped now, NOT a regression.
+            prev_gz = root / "prev.json.gz"
+            dashboard.save_prev_status(
+                prev_gz,
+                {
+                    "/dom/ok.html": [0, 1, 1],
+                    "/dom/fail.html": [0, 2, 2],
+                    "/dom/skipped.html": [0, 1, 1],
+                    "/css/ref-pass.html": [1, 0, 1],
+                },
+            )
+
+            out = root / "staging"
+            latest = dashboard.aggregate_wpt(
+                report_paths=[report1, report2],
+                manifest_path=manifest,
+                include_file=include,
+                metadata_dir=metadata,
+                out_dir=out,
+                prev_status_path=prev_gz,
+                machopo_rev="1234567890abcdef",
+                wpt_rev="fedcba0987654321",
+                machine="steam-machine",
+                profile="release",
+                timestamp="2026-11-29T18:00:00Z",
+                shard_limit=6,
+            )
+
+            run = latest["run"]
+            self.assertEqual(run["id"], "20261129T180000Z-12345678")
+            self.assertEqual(run["duration_s"], 8)
+
+            # Total files in manifest: dom(6) + good(5) + crash(5) + big(7) + css(2) = 25.
+            af = run["all"]["files"]
+            self.assertEqual(af["total"], 25)
+            # pass: dom/ok, dom/no-crash, css/ref-pass, good(4), crash(4), big/sub1(3) = 14
+            self.assertEqual(af["pass"], 14)
+            # fail: dom/fail, css/ref-fail, good(1), big/sub2(3), big/top(1) = 7
+            self.assertEqual(af["fail"], 7)
+            self.assertEqual(af["error"], 1)    # dom/multi.any.html
+            self.assertEqual(af["timeout"], 1)  # dom/multi.any.worker.html
+            self.assertEqual(af["crash"], 1)    # crash_unenrolled/c4.html
+            self.assertEqual(af["skip"], 1)     # dom/skipped.html (missing from reports)
+
+            # Enrolled: dom(6) + css/ref-pass(1) = 7 files.
+            ef = run["enrolled"]["files"]
+            self.assertEqual(ef["total"], 7)
+            self.assertEqual(ef["pass"], 3)
+            self.assertEqual(ef["fail"], 1)
+            self.assertEqual(ef["error"], 1)
+            self.assertEqual(ef["timeout"], 1)
+            self.assertEqual(ef["skip"], 1)
+
+            # Diff: regression (/dom/fail.html) and improvement (/css/ref-pass.html), NOT /dom/skipped.html.
+            diff = json.loads((out / "data" / "wpt" / "diff.json").read_text(encoding="utf-8"))
+            self.assertEqual([r["id"] for r in diff["regressions"]], ["/dom/fail.html"])
+            self.assertEqual(diff["regressions"][0]["delta"], -1)
+            self.assertEqual([r["id"] for r in diff["improvements"]], ["/css/ref-pass.html"])
+            self.assertEqual(diff["improvements"][0]["delta"], 1)
+
+            # Enroll candidates: good_unenrolled qualifies; crash_unenrolled excluded (crash > 0);
+            # big/sub1 only has 3 files (< 5) so excluded.
+            self.assertEqual([c["dir"] for c in diff["enroll_candidates"]], ["good_unenrolled"])
+
+            # Sharding: `dom` (6 <= 6) is a single shard; `big` (7 > 6) splits into `big/sub1`, `big/sub2`, `big/_root`.
+            dirs_out = out / "data" / "wpt" / "dirs"
+            self.assertTrue((dirs_out / "dom.json").is_file())
+            self.assertTrue((dirs_out / "big" / "sub1.json").is_file())
+            self.assertTrue((dirs_out / "big" / "sub2.json").is_file())
+            self.assertTrue((dirs_out / "big" / "_root.json").is_file())
+            self.assertFalse((dirs_out / "big.json").exists())
+
+            tree = json.loads((out / "data" / "wpt" / "tree.json").read_text(encoding="utf-8"))
+            self.assertEqual(tree["directories"]["big"]["shards"], ["big/_root", "big/sub1", "big/sub2"])
+            self.assertEqual(tree["directories"]["big/sub1"]["shards"], ["big/sub1"])
+
+            # Check truncated 300-char subtest message inside dom.json shard.
+            dom_shard = json.loads((dirs_out / "dom.json").read_text(encoding="utf-8"))
+            fail_rec = next(f for f in dom_shard["files"] if f["id"] == "/dom/fail.html")
+            self.assertEqual(fail_rec["expected"], "expected")
+            self.assertEqual(len(fail_rec["subtests"][1][2]), 300)
+            self.assertTrue(fail_rec["subtests"][1][2].endswith("..."))
+
+            # Verify wpt-prev-status.json.gz round-trip and latest.md creation.
+            with gzip.open(out / "wpt-prev-status.json.gz", "rt", encoding="utf-8") as f:
+                saved_prev = json.load(f)
+            self.assertEqual(saved_prev["/dom/fail.html"], [1, 1, 2])
+            self.assertEqual(saved_prev["/dom/skipped.html"], [5, 0, 1])
+            md = (out / "data" / "wpt" / "latest.md").read_text(encoding="utf-8")
+            self.assertIn("14/25", md)
+            self.assertIn("good_unenrolled/", md)
+
+            # History append and delta calculation on second run.
+            history_file = out / "data" / "wpt" / "history.json"
+            latest2 = dashboard.aggregate_wpt(
+                report_paths=[report1, report2],
+                manifest_path=manifest,
+                include_file=include,
+                metadata_dir=metadata,
+                out_dir=out,
+                history_path=history_file,
+                machopo_rev="abcdef1234567890",
+                wpt_rev="fedcba0987654321",
+                machine="steam-machine",
+                profile="release",
+                timestamp="2026-11-30T18:00:00Z",
+                shard_limit=6,
+            )
+            history_after = json.loads(history_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(history_after["runs"]), 2)
+            self.assertEqual(latest2["delta"]["all_files_pass"], 0)
+
+
+class EnrollCandidatePruningTests(unittest.TestCase):
+    def test_ancestor_candidate_prunes_descendants_and_subtest_threshold_works(self):
+        def node(files_pass, files_total, sub_pass, sub_total, *, crash=0, enrolled_total=0):
+            return {
+                "all": {
+                    "files": {"pass": files_pass, "fail": files_total - files_pass - crash, "error": 0, "timeout": 0, "crash": crash, "skip": 0, "total": files_total},
+                    "subtests": {"pass": sub_pass, "fail": sub_total - sub_pass, "error": 0, "timeout": 0, "crash": 0, "skip": 0, "total": sub_total},
+                },
+                "enrolled": {
+                    "files": {"pass": 0, "fail": 0, "error": 0, "timeout": 0, "crash": 0, "skip": 0, "total": enrolled_total},
+                    "subtests": {"pass": 0, "fail": 0, "error": 0, "timeout": 0, "crash": 0, "skip": 0, "total": enrolled_total},
+                },
+            }
+
+        dirs = {
+            "parent": node(8, 10, 80, 100),
+            "parent/child": node(5, 5, 50, 50),
+            # Low file pass rate (40%) but high subtest pass rate (85% >= 80%) qualifies.
+            "high_subtests": node(2, 5, 85, 100),
+            # Already partially enrolled -> excluded.
+            "partial_enrolled": node(10, 10, 100, 100, enrolled_total=1),
+            # Below min_files (4 < 5) -> excluded.
+            "too_small": node(4, 4, 40, 40),
+        }
+        candidates = dashboard.find_enroll_candidates(dirs)
+        self.assertEqual([c["dir"] for c in candidates], ["parent", "high_subtests"])
+
+
+class ChunkResumeTests(unittest.TestCase):
+    def test_chunk_is_complete_checks_revs_profile_and_time_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            report = d / "1-of-8.json"
+            meta = d / "1-of-8.meta.json"
+            self.assertFalse(
+                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
+            )
+
+            report.write_text(json.dumps({"time_start": 1, "time_end": 2, "results": []}), encoding="utf-8")
+            meta.write_text(
+                json.dumps({"machopo_rev": "aaa", "wpt_rev": "bbb", "profile": "release", "suite_end": True}),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
+            )
+            # Commit or profile mismatch invalidates cached chunk.
+            self.assertFalse(
+                dashboard.chunk_is_complete(report, meta, machopo_rev="ccc", wpt_rev="bbb", profile="release")
+            )
+            self.assertFalse(
+                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="ci")
+            )
+            # Missing time_end means incomplete wptreport.
+            report.write_text(json.dumps({"time_start": 1, "results": []}), encoding="utf-8")
+            self.assertFalse(
+                dashboard.chunk_is_complete(report, meta, machopo_rev="aaa", wpt_rev="bbb", profile="release")
+            )
+
+
+class WptrunnerRunOptionsTests(unittest.TestCase):
+    def _parse(self, extra: list[str]):
+        base = [
+            "--wpt", "/tmp/wpt",
+            "--out", "/tmp/out",
+            "--metadata", "/tmp/meta",
+            "--machopo", "/tmp/machopo",
+            "--machopodriver", "/tmp/driver",
+        ]
+        args = wpt_run.build_parser().parse_args(base + extra)
+        args.metadata_copy = "/tmp/out/metadata"
+        args.manifest = "/tmp/out/MANIFEST.json"
+        return args
+
+    def test_defaults_preserve_existing_behavior(self):
+        args = self._parse(["--this-chunk", "1", "--total-chunks", "4"])
+        self.assertEqual(args.reftest_screenshot, "fail")
+        self.assertEqual(args.chunk_type, "dir_hash")
+        self.assertFalse(args.no_restart_on_unexpected)
+        self.assertFalse(args.no_fail_on_unexpected)
+
+        argv = wpt_run.wptrunner_argv(args, update_manifest=False)
+        self.assertNotIn("--no-restart-on-unexpected", argv)
+        self.assertNotIn("--no-fail-on-unexpected", argv)
+        idx = argv.index("--reftest-screenshot")
+        self.assertEqual(argv[idx + 1], "fail")
+        cidx = argv.index("--chunk-type")
+        self.assertEqual(argv[cidx + 1], "dir_hash")
+
+    def test_full_sweep_flags_wire_through_to_wptrunner(self):
+        args = self._parse([
+            "--no-restart-on-unexpected",
+            "--no-fail-on-unexpected",
+            "--reftest-screenshot", "none",
+            "--this-chunk", "2",
+            "--total-chunks", "8",
+            "--chunk-type", "hash",
+            "--exclude", "foo/bar.html",
+        ])
+        argv = wpt_run.wptrunner_argv(args, update_manifest=False)
+        self.assertIn("--no-restart-on-unexpected", argv)
+        self.assertIn("--no-fail-on-unexpected", argv)
+        self.assertIn("--no-fail-on-unexpected-pass", argv)
+        idx = argv.index("--reftest-screenshot")
+        # Passed as "unexpected" to satisfy wptcommandline's parser before
+        # wptrunner_kwargs overrides kwargs["reftest_screenshot"] = "none".
+        self.assertEqual(argv[idx + 1], "unexpected")
+        cidx = argv.index("--chunk-type")
+        self.assertEqual(argv[cidx + 1], "hash")
+        eidx = argv.index("--exclude")
+        self.assertEqual(argv[eidx + 1], "foo/bar.html")
+
+        # Verify wptrunner_kwargs sets kwargs["reftest_screenshot"] = "none".
+        fake_wptcommandline = SimpleNamespace(
+            create_parser=lambda: SimpleNamespace(
+                parse_args=lambda raw: SimpleNamespace(reftest_screenshot="unexpected", raw=raw)
+            ),
+            check_args=lambda kw: None,
+        )
+        fake_pkg = SimpleNamespace(wptcommandline=fake_wptcommandline)
+        prev_pkg = sys.modules.get("wptrunner")
+        prev_cmd = sys.modules.get("wptrunner.wptcommandline")
+        sys.modules["wptrunner"] = fake_pkg
+        sys.modules["wptrunner.wptcommandline"] = fake_wptcommandline
+        try:
+            kwargs = wpt_run.wptrunner_kwargs(args, update_manifest=False)
+        finally:
+            if prev_pkg is None:
+                sys.modules.pop("wptrunner", None)
+            else:
+                sys.modules["wptrunner"] = prev_pkg
+            if prev_cmd is None:
+                sys.modules.pop("wptrunner.wptcommandline", None)
+            else:
+                sys.modules["wptrunner.wptcommandline"] = prev_cmd
+        self.assertEqual(kwargs["reftest_screenshot"], "none")
+
+
+if __name__ == "__main__":
+    unittest.main()

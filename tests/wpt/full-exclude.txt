@@ -1,0 +1,3 @@
+# Tests excluded from full WPT coverage sweeps (`python3 scripts/dashboard.py wpt-full`).
+# Only list tests verified to hang past timeout or OOM the machine without cleanly terminating.
+# Every entry MUST include an inline `# <reason>` comment explaining why it is excluded.

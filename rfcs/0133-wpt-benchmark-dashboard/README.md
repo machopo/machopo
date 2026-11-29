@@ -1,7 +1,7 @@
 # RFC 0133：WPT 全量覆蓋率與 Speedometer 監控網站
 
 - 開始日期：2026-11-29
-- 狀態：👍 已接受：2026-11-29
+- 狀態：🚧 已排程：2026-11-29
 - 細節：`details.md`
 
 ## 摘要
@@ -87,7 +87,7 @@ machopo 目前的 WPT 測試由 `tests/wpt/include.txt` 納管部分子集並透
 既有的 `tests/wpt/wptrunner_machopo/wptrunner_machopo/run.py` 針對 `include.txt` 回歸測試設計，若直接跑全量 6 萬支測試會踩到四個問題，因此新增對應命令列選項（預設值維持現狀，完全不影響 `python3 scripts/test.py wpt`）：
 
 1. **`--no-restart-on-unexpected` 與 `--no-fail-on-unexpected`**：全量模式不套用 `.ini`，若不關閉 `restart-on-unexpected`，數萬個未實作 API 的 `FAIL` 都會觸發重啟 `machopodriver` + `machopo`（耗掉數小時）。開啟後僅在真正的 `CRASH` / driver 無回應時重啟，且不以非零結束碼中斷彙整。
-2. **`--reftest-screenshot {fail,unexpected,none}`**（預設 `fail`）：全量模式設為 `none`，避免上萬支失敗 reftest 把 base64 截圖塞進 `raw.log` 撐爆數 GB 磁碟與 I/O。
+2. **`--reftest-screenshot {fail,unexpected,none}`**（預設 `fail`）：全量模式設為 `none`，避免上萬支失敗 reftest 把 base64 截圖塞進 `raw.log` 撐爆數 GB 磁碟與 I/O（上游 `wptcommandline` 的 parser 只收 `always`/`fail`/`unexpected`，因此 `run.py` 在 `check_args` 後直接覆寫 `kwargs["reftest_screenshot"] = "none"` 並跳過 `screenshots.write`）。
 3. **`--chunk-type {dir_hash,hash}`**（預設 `dir_hash`）：全量分片改用 `hash` 逐測試打散，避免 `css/` 佔半數檔案導致分片極度不均。
 4. **忽略既有 metadata**：全量模式傳入空白暫存目錄給 `--metadata`，並可選擇透過 `--exclude` 套用極小的排除清單（置於 `tests/wpt/` 下的 `full-exclude.txt`，只收錄經實測會造成無限卡死或 OOM 且 timeout 殺不掉的測試，每條必填 `#` 理由）。
 
