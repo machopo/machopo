@@ -1,7 +1,7 @@
 # RFC 0131：`window.open` 和 `opener`
 
 - 開始日期：2026-11-28
-- 狀態：✅ 已接受：2026-11-28
+- 狀態：❌ 否決：2026-11-29（由 [RFC 0135](../0135-oopif-roadmap/README.md) 取代：改拆為 `R1` 通用多 `LocalRootWidget` 底座、`W1` 同網站 `window.open` 與 `W2` COOP，跨站遠端 window 歸入 `S1`；原 `0131` 分支保留作踩雷與 WPT 參考，「已決定的事項」第 4 條）
 - 細節：`details.md`
 
 RFC 0122 路線圖的 W（M3）。
@@ -110,6 +110,7 @@ Chromium 的 `BrowsingInstance`（一組互相碰得到的 browsing context：�
 2. **跨 renderer 的 `MessagePort` 移到 O4**（2026-11-28，使用者決定）：路線圖把它列在 W，但能把 port 帶到別的 renderer 的只有 `postMessage`，跨 renderer 的 window 要遠端的 window（O4）才碰得到，machopo 也沒有 `BroadcastChannel`、`SharedWorker`：這時做了測不到。`docs/limitations.md` 的那一條留著，開 O4 的 RFC 時列進它的範圍。
 
 3. **表擁有 `RenderProcessHost`，分頁拿 `Rc<SiteInstance>` 當憑證，沒有內部可變性（C2）**（2026-11-28，使用者決定）：照「資料模型（Browser）」的「誰擁有什麼」。理由：共用之後「這個 renderer 不在了」要通知用它的每個分頁，本來就要一個知道「哪個 renderer 有誰在用」的地方，讓它順便擁有 host；誰能改 host 由編譯器檢查；host 不用拆（`unload(self)` 照舊把它從表裡拿出來、搬到 timer 的 thread）；process 那一層和 Chromium 一樣是一張表，資料模型那一層和 Chromium 一樣是計數的物件；OOPIF 時一個分頁用好幾個 process，照編號查表的寫法不用再改。代價：22 個公開方法多一個參數，`browser` 的測試約 625 處、`shell` 約 20 處機械性的改動；沒呼叫 `shutdown` 就丟掉的分頁，它的 renderer 多活到表下一次被碰到或被丟掉。不選 `SiteInstance` 擁有 host、可變的部分放 `RefCell`（A：簽名不變，但 host 要拆成共用的把手和結束用的那一包，重入只能靠論證，錯了是 Browser 的 process 裡的 panic，Chromium 的 `Cleanup()` 在同一個地方出過重入的事；而且沒有通知其他分頁的地方，還是得另外建表）。不選分頁直接共用 `Rc<RenderProcessHost>`（B：同樣的代價，資料模型和擁有關係還可能對不上）。不選全部用編號、手動登記（C1：漏了取消登記就是洩漏或太早結束，`WebContents` 的 `Drop` 拿不到表、補不了）。
+4. **由 [RFC 0135](../0135-oopif-roadmap/README.md) 取代，改拆重做（否決本案）**（2026-11-29，使用者決定）：實作分支 `0131`（`3f8ca3b6`）膨脹至逾兩百檔，且為遷就「無 OOPIF」引入了 `FrameToken` 未分離（需 `closing_views`/`ViewClosed`）、`RenderView`/`EnginePage` 混層、`Hosted` 1-to-1 綁定單一 `SiteInstance` 以及 top-level 特化版遠端 window 等會在 M4 二次重構的設計。依 RFC 0135 已決定的事項第 1 條改拆為 `R1`（通用多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座）、`W1`（同網站 `window.open`）與 `W2`（COOP），跨網站遠端 window 統一歸入 `S1`；本資料夾與 `0131` 分支保留作踩雷與 WPT 參考（`RenderProcessHosts` 擁有權模型、`ProxyImpl`/`RasterPool`、`ViewSinks`、`ThreadShared` 等驗證過的好設計直接繼承至 `R1`/`W1`）。
 
 ## 待決定
 
