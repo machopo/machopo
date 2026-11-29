@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use base::SequenceNumber;
 use base::numerics::{clamp_ceil, clamp_floor};
-use gfx::{Color, PointF, RRectF, RectF, Size, SizeF};
+use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
 use protocol::viz::{
     CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, LocalSurfaceId,
     Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState, TransferableResource,
@@ -11,7 +11,7 @@ use protocol::viz::{
 use raster::PlaybackParams;
 
 use crate::DocumentId;
-use crate::property_trees::ScrollHitTest;
+use crate::property_trees::{DrawClips, ScrollHitTest};
 use crate::proxy_impl::CompositorScrollDelta;
 use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
@@ -73,8 +73,12 @@ impl Damage {
 /// `cc::Tile`: one rectangle of a layer's scaled content.
 #[derive(Clone)]
 struct Tile {
-    /// In the layer's content space, physical pixels.
+    /// In the layer's content space, physical pixels: what it draws
+    /// (`TilingData::TileBounds`).
     content_rect: RectF,
+    /// What is rastered: its content rect and the border texels around it
+    /// (`TileBoundsWithBorder`), its texture's.
+    raster_rect: RectF,
     /// What it is drawn with, once rastered.
     draw_info: Option<TileDrawInfo>,
 }
@@ -175,15 +179,44 @@ impl TileDrawInfo {
     }
 }
 
+/// The texels each tile has past its bounds on each side, its
+/// neighbors' (cc's `PictureLayerTiling::kBorderTexels`): what a bilinear
+/// sample at a tile's edge reads, so the tiles of a layer turned or
+/// scaled meet without a seam.
+const BORDER_TEXELS: f64 = 1.0;
+
+/// `rect` scaled by `scale` along each axis.
+fn scale_rect(rect: RectF, scale: Vector2dF) -> RectF {
+    RectF::new(
+        rect.x * scale.x,
+        rect.y * scale.y,
+        rect.width * scale.x,
+        rect.height * scale.y,
+    )
+}
+
+/// `rect` mapped by `t`: moved exactly, its size kept, where `t` only
+/// moves (as most layers' do); else its bounds mapped.
+fn map_rect(t: &Transform, rect: RectF) -> RectF {
+    match t.as_translation() {
+        Some(by) => rect.offset(by.x, by.y),
+        None => t.map_rect(rect),
+    }
+}
+
 /// `cc::PictureLayerTiling` at a single scale, over `cc::TilingData`: the
 /// layer's content cut into a grid of tiles, of which only those near the
 /// viewport exist (`prepare_tiles` makes them, and drops the others), so a
-/// layer of any size costs only what is near. The grid is worked out in
-/// whole numbers: a content size past f32's integers, where adding a tile's
-/// width no longer moves on, still has a last tile.
+/// layer of any size costs only what is near. Each tile's texture is
+/// `tile_size` on a side, its bounds and [`BORDER_TEXELS`] on each side
+/// within the content (a layer as small as a tile has one tile, of no
+/// border). The grid is worked out in whole numbers: a content size past
+/// f32's integers, where adding a tile's width no longer moves on, still
+/// has a last tile.
 #[derive(Clone)]
 struct PictureLayerTiling {
-    contents_scale: f32,
+    /// Along each axis.
+    contents_scale: Vector2dF,
     /// The content's size, physical pixels, rounded up.
     content_size: (f64, f64),
     tile_size: u32,
@@ -192,7 +225,7 @@ struct PictureLayerTiling {
 }
 
 impl PictureLayerTiling {
-    fn new(content_size: SizeF, contents_scale: f32, tile_size: u32) -> Self {
+    fn new(content_size: SizeF, contents_scale: Vector2dF, tile_size: u32) -> Self {
         let size = |v: f32| f64::from(v).ceil().max(0.0);
         Self {
             contents_scale,
@@ -202,28 +235,75 @@ impl PictureLayerTiling {
         }
     }
 
-    /// The tile at `row`, `column`: in the layer's content space, the
-    /// last row's and column's cut off at its edge.
+    /// How far apart the tiles start: a texture less its two borders
+    /// (`TilingData`'s inner size), a texel at least.
+    fn inner(&self) -> f64 {
+        (f64::from(self.tile_size) - 2.0 * BORDER_TEXELS).max(1.0)
+    }
+
+    /// How many tiles there are along an axis of `size`
+    /// (`TilingData::ComputeNumTiles`): those past the first take the
+    /// texels the first's texture doesn't, an inner size each.
+    fn tile_count(&self, size: f64) -> f64 {
+        if size <= 0.0 {
+            return 0.0;
+        }
+        (1.0 + ((size - 1.0 - 2.0 * BORDER_TEXELS) / self.inner()).floor()).max(1.0)
+    }
+
+    /// Where tile `index` of `count` starts and ends along an axis of
+    /// `size`, without its borders (`TilingData::TileBounds`): the first
+    /// from 0, the last to the end.
+    fn bounds(&self, index: f64, count: f64, size: f64) -> (f64, f64) {
+        let inner = self.inner();
+        let start = if index == 0.0 {
+            0.0
+        } else {
+            index * inner + BORDER_TEXELS
+        };
+        let end = if index + 1.0 >= count {
+            size
+        } else {
+            (index + 1.0) * inner + BORDER_TEXELS
+        };
+        (start, end)
+    }
+
+    /// The tile at `row`, `column`: its bounds and its raster rect (the
+    /// bounds and the border texels within the content), in the layer's
+    /// content space.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "worked out in f64, the rect is an f32's: the nearest one is wanted"
+        reason = "worked out in f64, the rects are f32s': the nearest ones are wanted"
     )]
-    fn tile_rect(&self, (row, column): (u64, u64)) -> RectF {
-        let ts = f64::from(self.tile_size);
-        let (x, y) = (column as f64 * ts, row as f64 * ts);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a tile's index, as f64 for the arithmetic: no tiling has 2^53 of them"
+    )]
+    fn tile_rects(&self, (row, column): (u64, u64)) -> (RectF, RectF) {
         let (width, height) = self.content_size;
-        RectF::new(
-            x as f32,
-            y as f32,
-            ts.min(width - x) as f32,
-            ts.min(height - y) as f32,
+        let (x0, x1) = self.bounds(column as f64, self.tile_count(width), width);
+        let (y0, y1) = self.bounds(row as f64, self.tile_count(height), height);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32)
+        };
+        let border = BORDER_TEXELS;
+        (
+            rect(x0, y0, x1, y1),
+            rect(
+                (x0 - border).max(0.0),
+                (y0 - border).max(0.0),
+                (x1 + border).min(width),
+                (y1 + border).min(height),
+            ),
         )
     }
 
-    /// The rows and columns of the tiles `rect` (the layer's content
-    /// space) touches, half-open (`TilingData::TileXIndexFromSrcCoord`).
+    /// The rows and columns of the tiles whose bounds `rect` (the layer's
+    /// content space) touches, half-open
+    /// (`TilingData::TileXIndexFromSrcCoord`).
     fn tiles_in(&self, rect: RectF) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
-        let ts = f64::from(self.tile_size);
+        let inner = self.inner();
         let (width, height) = self.content_size;
         let span = |start: f32, length: f32, size: f64| {
             let (start, end) = (f64::from(start), f64::from(start) + f64::from(length));
@@ -231,7 +311,14 @@ impl PictureLayerTiling {
             if end <= start {
                 return 0..0;
             }
-            clamp_floor::<u64>(start / ts)..clamp_ceil::<u64>(end / ts)
+            let last = (self.tile_count(size) - 1.0).max(0.0);
+            // The tile `start` is in, and the last that starts before
+            // `end`.
+            let first = ((start - BORDER_TEXELS) / inner).floor().clamp(0.0, last);
+            let past = ((end - BORDER_TEXELS) / inner)
+                .ceil()
+                .clamp(1.0, last + 1.0);
+            clamp_floor::<u64>(first)..clamp_floor::<u64>(past)
         };
         (
             span(rect.y, rect.height, height),
@@ -241,28 +328,33 @@ impl PictureLayerTiling {
 
     /// A tiling for `content_size` that keeps the tiles of `self` (a layer
     /// at the same scale, with another recording) that are where they were
-    /// and that `invalidation` (the layer's space, CSS px) doesn't touch
-    /// (cc's `PictureLayerTiling` taking over the active tree's tiles but
-    /// the invalidated ones). A tile at the edge that grew or shrank is
-    /// rastered again.
+    /// and whose rastered texels, borders and all, `invalidation` (the
+    /// layer's space, CSS px) doesn't touch (cc's `PictureLayerTiling`
+    /// taking over the active tree's tiles but the invalidated ones). A
+    /// tile at the edge that grew or shrank is rastered again.
     fn keeping(&self, content_size: SizeF, tile_size: u32, invalidation: &[RectF]) -> Self {
         let scale = self.contents_scale;
-        let invalidated: Vec<RectF> = invalidation.iter().map(|rect| rect.scale(scale)).collect();
+        let invalidated: Vec<RectF> = invalidation
+            .iter()
+            .map(|rect| scale_rect(*rect, scale))
+            .collect();
         let mut tiling = Self::new(content_size, scale, tile_size);
         if tile_size != self.tile_size {
             return tiling;
         }
         for (&index, tile) in &self.tiles {
-            let rect = tiling.tile_rect(index);
+            let (rect, raster_rect) = tiling.tile_rects(index);
             let kept = tile.content_rect == rect
+                && tile.raster_rect == raster_rect
                 && !invalidated
                     .iter()
-                    .any(|invalid| !invalid.intersect(&rect).is_empty());
+                    .any(|invalid| !invalid.intersect(&raster_rect).is_empty());
             if kept && let Some(draw_info) = &tile.draw_info {
                 tiling.tiles.insert(
                     index,
                     Tile {
                         content_rect: rect,
+                        raster_rect,
                         draw_info: Some(draw_info.clone()),
                     },
                 );
@@ -292,7 +384,7 @@ impl PictureLayerImpl {
     /// Whether `layer`'s tiles would come out the same as this one's: the
     /// same recording (the same `Arc`, as paint hands out a new display list
     /// whenever anything in it changes), size, scale and tile clearing.
-    fn rasters_like(&self, layer: &PictureLayer, contents_scale: f32) -> bool {
+    fn rasters_like(&self, layer: &PictureLayer, contents_scale: Vector2dF) -> bool {
         Arc::ptr_eq(&self.layer.display_list, &layer.display_list)
             && self.layer.bounds == layer.bounds
             && self.clears_like(layer, contents_scale)
@@ -301,7 +393,7 @@ impl PictureLayerImpl {
     /// Whether `layer`'s tiles are rastered at the same scale onto the same
     /// clear color as this one's: those its invalidation doesn't touch come
     /// out the same.
-    fn clears_like(&self, layer: &PictureLayer, contents_scale: f32) -> bool {
+    fn clears_like(&self, layer: &PictureLayer, contents_scale: Vector2dF) -> bool {
         self.tiling.contents_scale == contents_scale
             && self.layer.contents_opaque == layer.contents_opaque
             && self.layer.background_color == layer.background_color
@@ -341,6 +433,15 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.properties,
             Self::Texture(layer) => layer.layer.properties,
+        }
+    }
+
+    /// Its content's physical pixels per CSS px along each axis: its
+    /// tiles', or a snapshot's, at the device's.
+    fn contents_scale(&self, device_scale_factor: f32) -> Vector2dF {
+        match self {
+            Self::Picture(layer) => layer.tiling.contents_scale,
+            Self::Texture(_) => Vector2dF::new(device_scale_factor, device_scale_factor),
         }
     }
 }
@@ -496,20 +597,30 @@ impl LayerTreeHostImpl {
                     .and_then(|tree| tree.layers.iter().find(|l| l.id() == layer.id()));
                 match layer {
                     Layer::Picture(layer) => {
-                        let size =
-                            SizeF::new(layer.bounds.width * scale, layer.bounds.height * scale);
+                        let contents_scale = ideal_contents_scale(
+                            &state.property_trees,
+                            &layer.properties,
+                            layer.bounds,
+                            scale,
+                        );
+                        let size = SizeF::new(
+                            layer.bounds.width * contents_scale.x,
+                            layer.bounds.height * contents_scale.y,
+                        );
                         let last = match last {
                             Some(LayerImpl::Picture(last)) => Some(last),
                             _ => None,
                         };
                         let tiling = match (last, &layer.invalidation) {
-                            (Some(last), _) if last.rasters_like(&layer, scale) => {
+                            (Some(last), _) if last.rasters_like(&layer, contents_scale) => {
                                 last.tiling.clone()
                             }
-                            (Some(last), Some(invalidation)) if last.clears_like(&layer, scale) => {
+                            (Some(last), Some(invalidation))
+                                if last.clears_like(&layer, contents_scale) =>
+                            {
                                 last.tiling.keeping(size, tile_size, invalidation)
                             }
-                            _ => PictureLayerTiling::new(size, scale, tile_size),
+                            _ => PictureLayerTiling::new(size, contents_scale, tile_size),
                         };
                         LayerImpl::Picture(PictureLayerImpl { layer, tiling })
                     }
@@ -646,13 +757,24 @@ impl LayerTreeHostImpl {
             // The trees are the same as before: where the layer was is
             // where it is.
             let properties = is.properties();
-            let origin =
-                Self::layer_origin_in_pixels(previous, &offsets, &properties, drawn_scroll);
-            let clip = Self::layer_clip_in_pixels(previous, &offsets, &properties);
+            let contents_scale = is.contents_scale(scale);
+            let to_document = Self::content_to_document(
+                previous,
+                &offsets,
+                &properties,
+                drawn_scroll,
+                contents_scale,
+            );
+            let clips = Self::layer_clips(previous, &offsets, &properties);
+            let cut = clips.in_layer.map(|r| scale_rect(r, contents_scale));
             for rect in rects {
-                let mut rect = rect.scale(scale).offset(origin.x, origin.y);
-                if let Some(clip) = clip {
-                    rect = rect.intersect(&clip);
+                let mut content = scale_rect(*rect, contents_scale);
+                if let Some(cut) = cut {
+                    content = content.intersect(&cut);
+                }
+                let mut rect = map_rect(&to_document, content);
+                if let Some(clip) = clips.rect {
+                    rect = rect.intersect(&clip.scale(scale));
                 }
                 if !rect.is_empty() {
                     damage = damage.add(Damage::Rect(rect));
@@ -964,24 +1086,37 @@ impl LayerTreeHostImpl {
         PointF::new((offset.x * scale).round(), (offset.y * scale).round())
     }
 
-    /// The visible part of the document, in its physical pixels.
-    fn visible_rect(&self, tree: &LayerTreeImpl) -> RectF {
-        let size = tree.viewport_size.to_f32();
-        let offset = self.scroll_offset_in_pixels(tree);
-        RectF::new(offset.x, offset.y, size.width, size.height)
+    /// What maps `properties`' layer's space (CSS px, from its origin)
+    /// into the document's, with the containers at `offsets`.
+    fn layer_to_document(
+        tree: &LayerTreeImpl,
+        offsets: &ScrollOffsets,
+        properties: &LayerProperties,
+    ) -> Transform {
+        tree.property_trees
+            .to_document(properties.transform, offsets)
+            .then(&Transform::translate(
+                properties.origin.x,
+                properties.origin.y,
+            ))
     }
 
-    /// Where `layer`'s content starts in the document, with the containers
-    /// at `offsets`, in `tree`'s physical pixels, snapped to whole ones so
-    /// its tiles land on the pixel grid.
-    fn layer_origin_in_pixels(
+    /// What maps `properties`' layer's content space (physical pixels at
+    /// `contents_scale`, from its origin) into `tree`'s document's physical
+    /// pixels, with the containers at `offsets` (cc's draw transform, but
+    /// for the viewport's scroll `scroll`, which the draw takes off). A
+    /// layer only moved is moved to whole pixels, its content at the
+    /// device's scale (cc's `TransformTree::UpdateSnapping`), so its tiles
+    /// land on the pixel grid.
+    fn content_to_document(
         tree: &LayerTreeImpl,
         offsets: &ScrollOffsets,
         properties: &LayerProperties,
         scroll: PointF,
-    ) -> PointF {
+        contents_scale: Vector2dF,
+    ) -> Transform {
         let properties = *properties;
-        let at = tree.property_trees.position(properties.transform, offsets);
+        let layer = Self::layer_to_document(tree, offsets, &properties);
         let scale = tree.device_scale_factor;
         // A layer fixed to the viewport stays where it is drawn: the
         // scroll offset the draw takes off again goes back in here (RFC
@@ -991,22 +1126,33 @@ impl LayerTreeHostImpl {
         } else {
             PointF::new(0.0, 0.0)
         };
-        PointF::new(
-            ((at.x + properties.origin.x) * scale).round() + fixed.x,
-            ((at.y + properties.origin.y) * scale).round() + fixed.y,
-        )
+        match layer.as_translation() {
+            Some(at) => Transform::translate(
+                (at.x * scale).round() + fixed.x,
+                (at.y * scale).round() + fixed.y,
+            ),
+            None => Transform::translate(fixed.x, fixed.y)
+                .then(&Transform::scale(scale, scale))
+                .then(&layer)
+                .then(&Transform::scale(
+                    1.0 / contents_scale.x,
+                    1.0 / contents_scale.y,
+                )),
+        }
     }
 
-    /// What clips `layer`, with the containers at `offsets`, in the
-    /// document's physical pixels; `None` if nothing does.
-    fn layer_clip_in_pixels(
+    /// How the clips around `properties`' layer are drawn, with the
+    /// containers at `offsets`.
+    fn layer_clips(
         tree: &LayerTreeImpl,
         offsets: &ScrollOffsets,
         properties: &LayerProperties,
-    ) -> Option<RectF> {
-        tree.property_trees
-            .clip_rect(properties.clip, offsets)
-            .map(|clip| clip.scale(tree.device_scale_factor))
+    ) -> DrawClips {
+        tree.property_trees.draw_clips(
+            properties.clip,
+            &Self::layer_to_document(tree, offsets, properties),
+            offsets,
+        )
     }
 
     /// `TileManager::PrepareTiles`: raster each tile near the viewport that
@@ -1019,26 +1165,43 @@ impl LayerTreeHostImpl {
         let Some(tree) = self.pending_tree.as_ref().or(self.active_tree.as_ref()) else {
             return;
         };
-        let visible = self.visible_rect(tree);
         let offsets = self.drawn_offsets(tree);
         let scroll = self.scroll_offset_in_pixels(tree);
-        self.tiles_prepared_for = Some((PointF::new(visible.x, visible.y), self.scroll_offsets()));
-        let interest = visible.inset(-visible.width.max(visible.height));
+        self.tiles_prepared_for = Some((scroll, self.scroll_offsets()));
+        let viewport = RectF::from_size(tree.viewport_size.to_f32());
+        let interest = viewport.inset(-viewport.width.max(viewport.height));
         let tile_memory_limit = self.settings.tile_memory_limit;
         let Some(tree) = self.pending_tree.as_mut().or(self.active_tree.as_mut()) else {
             return;
         };
         let _span = trace_event::trace_event!("TileManager::PrepareTiles");
-        let origins: Vec<PointF> = tree
+        // What maps the target's pixels into each layer's content space
+        // (`None`: one scaled to nothing, not drawn).
+        let from_target: Vec<Option<Transform>> = tree
             .layers
             .iter()
-            .map(|layer| Self::layer_origin_in_pixels(tree, &offsets, &layer.properties(), scroll))
+            .map(|layer| {
+                let contents_scale = layer.contents_scale(tree.device_scale_factor);
+                Transform::translate(-scroll.x, -scroll.y)
+                    .then(&Self::content_to_document(
+                        tree,
+                        &offsets,
+                        &layer.properties(),
+                        scroll,
+                        contents_scale,
+                    ))
+                    .inverse()
+            })
+            .collect();
+        let visible: Vec<Option<RectF>> = from_target
+            .iter()
+            .map(|from| from.map(|from| map_rect(&from, viewport)))
             .collect();
         let mut prepared = TilesPrepared::default();
         // The tiles to raster, in the order they are drawn: their resources
         // are numbered in that order, however many threads raster them.
         let mut jobs = Vec::new();
-        for (layer, origin) in tree.layers.iter_mut().zip(origins.iter().copied()) {
+        for (layer, from_target) in tree.layers.iter_mut().zip(from_target.iter().copied()) {
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
                 // A snapshot not on the GPU yet: put there (once for each),
@@ -1082,8 +1245,9 @@ impl LayerTreeHostImpl {
                     continue;
                 }
             };
-            // The interest rect in the layer's own space.
-            let interest = interest.offset(-origin.x, -origin.y);
+            // The interest rect in the layer's own space: its bounds there,
+            // where the layer is turned. None for one not drawn.
+            let interest = from_target.map_or(RectF::default(), |from| map_rect(&from, interest));
             // Only the tiles it touches exist: the others go, and those
             // missing are made.
             let (rows, columns) = layer.tiling.tiles_in(interest);
@@ -1093,9 +1257,10 @@ impl LayerTreeHostImpl {
                 .retain(|(row, column), _| rows.contains(row) && columns.contains(column));
             for row in rows {
                 for column in columns.clone() {
-                    let content_rect = layer.tiling.tile_rect((row, column));
+                    let (content_rect, raster_rect) = layer.tiling.tile_rects((row, column));
                     layer.tiling.tiles.entry((row, column)).or_insert(Tile {
                         content_rect,
+                        raster_rect,
                         draw_info: None,
                     });
                 }
@@ -1104,13 +1269,8 @@ impl LayerTreeHostImpl {
         // The tile memory, the tiles nearest the viewport first; the rest
         // aren't rastered (and let go if they were). What it plans to raster
         // it has looked at already, to tell those of one color.
-        let mut planned = assign_tile_memory(
-            &mut tree.layers,
-            &origins,
-            visible,
-            tile_memory_limit,
-            &mut prepared,
-        );
+        let mut planned =
+            assign_tile_memory(&mut tree.layers, &visible, tile_memory_limit, &mut prepared);
         for (index, layer) in tree.layers.iter_mut().enumerate() {
             let LayerImpl::Picture(layer) = layer else {
                 continue;
@@ -1383,7 +1543,6 @@ impl LayerTreeHostImpl {
         }
         let _span = trace_event::trace_event!("LayerTreeHostImpl::DrawLayers");
         let viewport = RectF::from_size(tree.viewport_size.to_f32());
-        let visible = self.visible_rect(tree);
         let scroll = self.scroll_offset_in_pixels(tree);
         let offsets = self.drawn_offsets(tree);
         let mut quads = Vec::new();
@@ -1424,9 +1583,9 @@ impl LayerTreeHostImpl {
             });
         }
         // `PictureLayerImpl::AppendQuads`, front to back too: the last
-        // layer first. Each layer's content space is the target space moved
-        // to where the layer is, less the viewport's scroll offset; the
-        // clips around a layer are its quads' shared state.
+        // layer first. Each layer's quads are in its content space, which
+        // its shared state's matrix maps into the target's (cc's draw
+        // transform), with the clips around it.
         for layer in tree.layers.iter().rev() {
             let properties = layer.properties();
             let quads = if properties.over_surfaces {
@@ -1434,82 +1593,112 @@ impl LayerTreeHostImpl {
             } else {
                 &mut quads
             };
-            let origin = Self::layer_origin_in_pixels(tree, &offsets, &properties, scroll);
-            let at = PointF::new(origin.x - scroll.x, origin.y - scroll.y);
-            let state = match Self::layer_clip_in_pixels(tree, &offsets, &properties) {
-                Some(clip) => {
-                    // A rounded one among the clips: Viz cuts the quads to
-                    // its curves too.
-                    let rounded = tree
-                        .property_trees
-                        .rounded_clip(properties.clip, &offsets)
-                        .map(|r| {
-                            let s = tree.device_scale_factor;
-                            RRectF {
-                                rect: r.rect.scale(s).offset(-scroll.x, -scroll.y),
-                                radii: r
-                                    .radii
-                                    .map(|radius| SizeF::new(radius.width * s, radius.height * s)),
-                            }
-                        });
-                    let index = shared_quad_states.len();
-                    shared_quad_states.push(SharedQuadState {
-                        clip_rect: Some(clip.offset(-scroll.x, -scroll.y)),
-                        rounded_clip: rounded,
-                        ..SharedQuadState::default()
-                    });
-                    index
-                }
-                None => 0,
+            let contents_scale = layer.contents_scale(scale);
+            let to_target = Transform::translate(-scroll.x, -scroll.y).then(
+                &Self::content_to_document(tree, &offsets, &properties, scroll, contents_scale),
+            );
+            // Flattened (scaled to nothing): not drawn (cc skips it).
+            let Some(from_target) = to_target.inverse() else {
+                continue;
             };
-            let visible = visible.offset(-origin.x, -origin.y);
+            let visible = map_rect(&from_target, viewport);
+            let clips = Self::layer_clips(tree, &offsets, &properties);
+            let s = tree.device_scale_factor;
+            // The clips that keep the layer's axes but not the target's,
+            // in its content space: its quads are cut to them.
+            let cut = clips.in_layer.map(|r| scale_rect(r, contents_scale));
+            let cut_to = |rect: RectF| cut.map_or(rect, |cut| rect.intersect(&cut));
+            let index = shared_quad_states.len();
+            let state = |layer_rect: RectF| SharedQuadState {
+                quad_to_target_transform: to_target,
+                quad_layer_rect: Some(cut_to(layer_rect)),
+                clip_rect: clips
+                    .rect
+                    .map(|clip| clip.scale(s).offset(-scroll.x, -scroll.y)),
+                // A rounded one among the clips: Viz cuts the quads to its
+                // curves too.
+                rounded_clip: clips.rounded.map(|r| RRectF {
+                    rect: r.rect.scale(s).offset(-scroll.x, -scroll.y),
+                    radii: r
+                        .radii
+                        .map(|radius| SizeF::new(radius.width * s, radius.height * s)),
+                }),
+                ..SharedQuadState::default()
+            };
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
                 // `TextureLayerImpl::AppendQuads`: one quad, the snapshot
-                // scaled bilinearly into the layer's bounds.
+                // scaled bilinearly into the layer's bounds (whole pixels
+                // where it is only moved, as its place is).
                 LayerImpl::Texture(layer) => {
                     let Some((resource, _)) = &layer.resource else {
                         continue;
                     };
                     let bounds = layer.layer.bounds;
-                    let rect = RectF::new(
-                        at.x,
-                        at.y,
-                        (bounds.width * scale).round(),
-                        (bounds.height * scale).round(),
-                    );
-                    if rect.offset(-at.x, -at.y).intersect(&visible).is_empty() {
+                    let size = SizeF::new(bounds.width * s, bounds.height * s);
+                    let rect = if to_target.as_translation().is_some() {
+                        RectF::new(0.0, 0.0, size.width.round(), size.height.round())
+                    } else {
+                        RectF::from_size(size)
+                    };
+                    let drawn = cut_to(rect);
+                    if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
                         continue;
                     }
+                    // All of the snapshot, or the part the cut leaves.
+                    let texels = resource.size.to_f32();
+                    let tex_coord_rect = if drawn == rect {
+                        RectF::from_size(texels)
+                    } else {
+                        let (across, down) =
+                            (texels.width / rect.width, texels.height / rect.height);
+                        RectF::new(
+                            (drawn.x - rect.x) * across,
+                            (drawn.y - rect.y) * down,
+                            drawn.width * across,
+                            drawn.height * down,
+                        )
+                    };
+                    shared_quad_states.push(state(rect));
                     resources.push(resource.clone());
                     quads.push(DrawQuad {
-                        rect,
-                        shared_quad_state: state,
+                        rect: drawn,
+                        shared_quad_state: index,
                         material: Material::Texture {
                             resource_id: resource.id,
-                            tex_coord_rect: RectF::from_size(resource.size.to_f32()),
+                            tex_coord_rect,
                             nearest_neighbor: false,
                         },
                     });
                     continue;
                 }
             };
+            let (width, height) = layer.tiling.content_size;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the content's size, an f32's rounded up in f64: back to the f32 it was"
+            )]
+            shared_quad_states.push(state(RectF::new(0.0, 0.0, width as f32, height as f32)));
             for tile in layer.tiling.tiles.values() {
                 let Some(draw_info) = &tile.draw_info else {
                     continue;
                 };
-                if tile.content_rect.intersect(&visible).is_empty() {
+                let drawn = cut_to(tile.content_rect);
+                if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
                     continue;
                 }
-                let r = tile.content_rect;
                 let material = match draw_info {
                     TileDrawInfo::Resource(resource, _) => {
                         resources.push(resource.clone());
-                        // Drawn 1:1: nearest keeps them pixel exact.
+                        // Sampled bilinearly where the layer is turned or
+                        // scaled (Viz samples the nearest texel where it is
+                        // drawn 1:1), the borders reaching the neighbors'
+                        // texels.
+                        let raster = tile.raster_rect;
                         Material::Texture {
                             resource_id: resource.id,
-                            tex_coord_rect: RectF::from_size(resource.size.to_f32()),
-                            nearest_neighbor: true,
+                            tex_coord_rect: drawn.offset(-raster.x, -raster.y),
+                            nearest_neighbor: false,
                         }
                     }
                     // Nothing to draw.
@@ -1523,8 +1712,8 @@ impl LayerTreeHostImpl {
                     }
                 };
                 quads.push(DrawQuad {
-                    rect: RectF::new(r.x + at.x, r.y + at.y, r.width, r.height),
-                    shared_quad_state: state,
+                    rect: drawn,
+                    shared_quad_state: index,
                     material,
                 });
             }
@@ -1578,6 +1767,46 @@ impl LayerTreeHostImpl {
     }
 }
 
+/// The scale a picture layer's tiles are rastered at along each axis
+/// (cc's `PictureLayerImpl::UpdateIdealScales`): how much its space is
+/// scaled on the screen, the device's scale with it
+/// (`LayerImpl::GetIdealContentsScale`), the larger of the two no more
+/// than 5 times the other (`GetPreferredRasterScale`), between a pixel
+/// across its shorter side (`MinimumContentsScale`) and 10000
+/// (`kMaxIdealContentsScale`), its size at it within an `i32`
+/// (`MaximumContentsScale`). A layer only moved is at the device's scale,
+/// exactly. The scroll and sticky offsets only move, so it is the same
+/// wherever they are.
+fn ideal_contents_scale(
+    trees: &PropertyTrees,
+    properties: &LayerProperties,
+    bounds: SizeF,
+    device_scale_factor: f32,
+) -> Vector2dF {
+    let to_document = trees.to_document(properties.transform, &ScrollOffsets::default());
+    let device = Vector2dF::new(device_scale_factor, device_scale_factor);
+    if to_document.as_translation().is_some() {
+        return device;
+    }
+    let scales = Transform::scale(device_scale_factor, device_scale_factor)
+        .then(&to_document)
+        .scale_components_2d();
+    if !(scales.x > 0.0 && scales.y > 0.0 && scales.x.is_finite() && scales.y.is_finite()) {
+        // Flattened (not drawn) or not a number.
+        return device;
+    }
+    let cap = (5.0 * scales.x.min(scales.y)).min(scales.x.max(scales.y));
+    let shorter = bounds.width.min(bounds.height);
+    let least = if shorter >= 1.0 { 1.0 / shorter } else { 1.0 };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "i32::MAX as f32 is a little over it: what is wanted is a scale under it"
+    )]
+    let most = (i32::MAX as f32 / bounds.width.max(bounds.height).max(1.0)).min(10_000.0);
+    let fit = |v: f32| v.min(cap).clamp(least, most.max(least));
+    Vector2dF::new(fit(scales.x), fit(scales.y))
+}
+
 /// Keeps a frame's quads (front to back) and their states within what Viz
 /// takes ([`protocol::viz::MAX_QUADS`]): the ones furthest back are left
 /// out (Chromium has no such limit: it draws no quads of one buffer), and
@@ -1621,50 +1850,52 @@ struct Planned {
 }
 
 /// `TileManager::AssignGpuMemoryToTiles`: gives `limit` bytes of tile
-/// memory to the picture layers' tiles nearest the `visible` rect (target
-/// space; each layer's at its `origins`), the visible ones first, until a
-/// tile doesn't fit; each one after it is over (cc's eviction of the
-/// lowest priorities), smaller or not: let go, and drawn in its layer's
-/// background color if visible (`OOM_MODE`). One that fits again is
-/// rastered again. A tile
-/// of one color takes none: one not rastered yet is looked at first (its
-/// ops), so one its ops tell is of one color takes none either, rather
-/// than a tile's worth. The tiles to raster, by layer and tile, with what
-/// was looked at.
+/// memory to the picture layers' tiles nearest the visible rect (each
+/// layer's, in its content space: `visible`, `None` for a layer not
+/// drawn), the visible ones first, until a tile doesn't fit; each one
+/// after it is over (cc's eviction of the lowest priorities), smaller or
+/// not: let go, and drawn in its layer's background color if visible
+/// (`OOM_MODE`). One that fits again is rastered again. A tile takes its
+/// texels' bytes, its borders' with them; one of one color takes none:
+/// one not rastered yet is looked at first (its ops), so one its ops tell
+/// is of one color takes none either, rather than a tile's worth. The
+/// tiles to raster, by layer and tile, with what was looked at.
 fn assign_tile_memory(
     layers: &mut [LayerImpl],
-    origins: &[PointF],
-    visible: RectF,
+    visible: &[Option<RectF>],
     limit: u64,
     prepared: &mut TilesPrepared,
 ) -> HashMap<(usize, (u64, u64)), Planned> {
     let mut wanted = Vec::new();
     let mut planned = HashMap::new();
-    for (index, (layer, origin)) in layers.iter().zip(origins).enumerate() {
+    for (index, (layer, visible)) in layers.iter().zip(visible).enumerate() {
         let LayerImpl::Picture(layer) = layer else {
             continue;
         };
-        let visible = visible.offset(-origin.x, -origin.y);
+        let Some(visible) = *visible else {
+            continue;
+        };
         let list = &layer.layer.display_list;
         let contents_scale = layer.tiling.contents_scale;
         let clear_color = layer.clear_color();
         for (&key, tile) in &layer.tiling.tiles {
-            let r = tile.content_rect;
-            let mut bytes = clamp_ceil::<u64>(r.width)
-                .saturating_mul(clamp_ceil(r.height))
+            // What it draws, and what it rasters (with its borders).
+            let (r, raster) = (tile.content_rect, tile.raster_rect);
+            let mut bytes = clamp_ceil::<u64>(raster.width)
+                .saturating_mul(clamp_ceil(raster.height))
                 .saturating_mul(4);
             match tile.draw_info {
                 Some(TileDrawInfo::SolidColor(_)) => continue,
                 Some(TileDrawInfo::Resource(..)) => {}
                 None | Some(TileDrawInfo::OutOfMemory(_)) => {
                     let params = PlaybackParams {
-                        content_rect: r,
+                        content_rect: raster,
                         contents_scale,
                         clear_color,
                     };
                     let ops = raster::ops_for(list, &params);
                     let predicted =
-                        list.color_if_solid_in_rect(&ops, r, contents_scale, clear_color);
+                        list.color_if_solid_in_rect(&ops, raster, contents_scale, clear_color);
                     if predicted.is_some() {
                         bytes = 0;
                     }
@@ -1764,16 +1995,18 @@ mod tests {
     #[test]
     fn the_tiles_nearest_the_viewport_take_the_tile_memory() {
         // 64px tiles, all of them of more than one color (the dots):
-        // 16 KiB each. A 256x128 viewport shows rows 0 and 1, four tiles
-        // across; the interest rect reaches rows 0 to 5.
+        // 16 KiB each. They start 62px apart (their borders overlap), the
+        // first at 0 and the next at 63: a 250px wide layer is four
+        // across, and a 249x124 viewport shows rows 0 and 1 of them; the
+        // interest rect reaches rows 0 to 5.
         const TILE: u64 = 64 * 64 * 4;
         let (mut host, frames) = host();
         let mut list = DisplayItemList::new();
-        dots(&mut list, 256.0, 640.0);
+        dots(&mut list, 250.0, 640.0);
         list.finalize();
         host.set_root_layer(PictureLayer {
             id: LayerId(1),
-            bounds: SizeF::new(256.0, 640.0),
+            bounds: SizeF::new(250.0, 640.0),
             display_list: Arc::new(list),
             contents_opaque: true,
             background_color: Color::rgb(0, 0, 255),
@@ -1785,12 +2018,14 @@ mod tests {
             let frame = frames.last().unwrap();
             let mut textures = 0;
             let mut background = Vec::new();
-            for quad in &frame.root_pass().unwrap().quad_list {
+            let pass = frame.root_pass().unwrap();
+            for quad in &pass.quad_list {
                 match quad.material {
                     Material::Texture { .. } => textures += 1,
                     Material::SolidColor { color } => {
                         assert_eq!(color, Color::rgb(0, 0, 255));
-                        background.push((quad.rect.x, quad.rect.y));
+                        let at = drawn_at(pass, quad);
+                        background.push((at.x, at.y));
                     }
                     Material::Surface { .. } => panic!("no surface"),
                 }
@@ -1801,7 +2036,7 @@ mod tests {
 
         // The visible ones, and no more.
         host.set_tile_memory_limit(8 * TILE);
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
         assert!(host.composite().is_some());
         let prepared = host.host_impl().tiles_prepared();
         assert_eq!((prepared.rastered, prepared.over_budget), (8, 16));
@@ -1811,11 +2046,11 @@ mod tests {
         // are kept, the others drawn in the background color.
         let (mut host, frames) = self::host();
         let mut list = DisplayItemList::new();
-        dots(&mut list, 256.0, 640.0);
+        dots(&mut list, 250.0, 640.0);
         list.finalize();
         host.set_root_layer(PictureLayer {
             id: LayerId(1),
-            bounds: SizeF::new(256.0, 640.0),
+            bounds: SizeF::new(250.0, 640.0),
             display_list: Arc::new(list),
             contents_opaque: true,
             background_color: Color::rgb(0, 0, 255),
@@ -1823,18 +2058,18 @@ mod tests {
             properties: Default::default(),
         });
         host.set_tile_memory_limit(5 * TILE);
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
         assert!(host.composite().is_some());
         let prepared = host.host_impl().tiles_prepared();
         assert_eq!((prepared.rastered, prepared.over_budget), (5, 19));
         assert_eq!(
             drawn(&frames),
-            (5, vec![(64.0, 64.0), (128.0, 64.0), (192.0, 64.0)], 5)
+            (5, vec![(63.0, 63.0), (125.0, 63.0), (187.0, 63.0)], 5)
         );
 
         // With the memory for them, they are rastered.
         host.set_tile_memory_limit(8 * TILE);
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
         host.set_needs_commit();
         assert!(host.composite().is_some());
         let prepared = host.host_impl().tiles_prepared();
@@ -1846,11 +2081,11 @@ mod tests {
         // not the first rows' nor those of the visible rows off to the side.
         let (mut host, frames) = self::host();
         let mut list = DisplayItemList::new();
-        dots(&mut list, 512.0, 640.0);
+        dots(&mut list, 498.0, 640.0);
         list.finalize();
         host.set_root_layer(PictureLayer {
             id: LayerId(1),
-            bounds: SizeF::new(512.0, 640.0),
+            bounds: SizeF::new(498.0, 640.0),
             display_list: Arc::new(list),
             contents_opaque: true,
             background_color: Color::rgb(0, 0, 255),
@@ -1858,8 +2093,8 @@ mod tests {
             properties: Default::default(),
         });
         host.set_tile_memory_limit(8 * TILE);
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
-        host.set_root_scroll_offset(gfx::PointF::new(0.0, 192.0));
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
+        host.set_root_scroll_offset(gfx::PointF::new(0.0, 187.0));
         assert!(host.composite().is_some());
         let prepared = host.host_impl().tiles_prepared();
         assert_eq!(prepared.rastered, 8);
@@ -1874,11 +2109,12 @@ mod tests {
         const TILE: u64 = 64 * 64 * 4;
         let (mut host, _frames) = host();
         let mut list = DisplayItemList::new();
-        dots(&mut list, 288.0, 640.0);
+        // The fifth column is half a tile's texels: 248 to 280.
+        dots(&mut list, 280.0, 640.0);
         list.finalize();
         host.set_root_layer(PictureLayer {
             id: LayerId(1),
-            bounds: SizeF::new(288.0, 640.0),
+            bounds: SizeF::new(280.0, 640.0),
             display_list: Arc::new(list),
             contents_opaque: true,
             background_color: Color::WHITE,
@@ -1886,7 +2122,7 @@ mod tests {
             properties: Default::default(),
         });
         host.set_tile_memory_limit(7 * TILE + TILE / 2);
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
         assert!(host.composite().is_some());
         // Rows 0 to 5, five across: the eighth visible one, and the 22
         // that aren't visible.
@@ -1926,7 +2162,7 @@ mod tests {
             list.finalize();
             PictureLayer {
                 id: LayerId(1),
-                bounds: SizeF::new(256.0, 640.0),
+                bounds: SizeF::new(250.0, 640.0),
                 display_list: Arc::new(list),
                 contents_opaque: true,
                 background_color: Color::WHITE,
@@ -1937,7 +2173,7 @@ mod tests {
         let (mut host, frames) = host();
         host.set_root_layer(one_dot());
         host.set_tile_memory_limit(TILE);
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
         assert!(host.composite().is_some());
         assert_eq!(host.host_impl().tiles_prepared().over_budget, 0);
         let frames = frames.lock().unwrap();
@@ -1948,16 +2184,16 @@ mod tests {
             .quad_list
             .iter()
             .filter(|q| matches!(q.material, Material::Texture { .. }))
-            .map(|q| (q.rect.x, q.rect.y))
+            .map(|q| (drawn_at(pass, q).x, drawn_at(pass, q).y))
             .collect();
-        assert_eq!(textured, [(192.0, 64.0)]);
+        assert_eq!(textured, [(187.0, 63.0)]);
         drop(frames);
         // Not even that one fits: it alone is over, not the tiles of one
         // color after it (a new tab's: none told of one color yet).
         let (mut host, _frames) = self::host();
         host.set_root_layer(one_dot());
         host.set_tile_memory_limit(TILE / 2);
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
         assert!(host.composite().is_some());
         assert_eq!(host.host_impl().tiles_prepared().over_budget, 1);
     }
@@ -1972,11 +2208,11 @@ mod tests {
         let (mut host, _frames) = host_with(Some(gpu.images.clone()));
         let layer = |invalidation: Option<Vec<RectF>>| {
             let mut list = DisplayItemList::new();
-            dots(&mut list, 256.0, 640.0);
+            dots(&mut list, 250.0, 640.0);
             list.finalize();
             PictureLayer {
                 id: LayerId(1),
-                bounds: SizeF::new(256.0, 640.0),
+                bounds: SizeF::new(250.0, 640.0),
                 display_list: Arc::new(list),
                 contents_opaque: true,
                 background_color: Color::WHITE,
@@ -1985,12 +2221,12 @@ mod tests {
             }
         };
         host.set_root_layer(layer(None));
-        host.set_viewport_rect_and_scale(Size::new(256, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
         assert!(host.composite().is_some());
         // The interest rect's: rows 0 to 5, four across.
         assert_eq!(gpu.alive(), 24);
         // All of it changed: every tile is rastered again.
-        host.set_root_layer(layer(Some(vec![RectF::new(0.0, 0.0, 256.0, 640.0)])));
+        host.set_root_layer(layer(Some(vec![RectF::new(0.0, 0.0, 250.0, 640.0)])));
         assert!(host.composite().is_some());
         assert_eq!(gpu.made(), 48);
         assert_eq!(gpu.alive(), 24);
@@ -2084,6 +2320,17 @@ mod tests {
         host_with(None)
     }
 
+    /// Where `quad` of `pass` is drawn, in the target's pixels: its rect
+    /// mapped by its state's matrix.
+    fn drawn_at(
+        pass: &protocol::viz::CompositorRenderPass,
+        quad: &protocol::viz::DrawQuad,
+    ) -> RectF {
+        pass.shared_quad_state_list[quad.shared_quad_state]
+            .quad_to_target_transform
+            .map_rect(quad.rect)
+    }
+
     fn host_with(
         gpu: Option<Arc<crate::SharedImages>>,
     ) -> (
@@ -2140,13 +2387,18 @@ mod tests {
         let frames = frames.lock().unwrap();
         let frame = &frames[0];
         let pass = frame.root_pass().unwrap();
-        // Visible tiles: columns 0..3 (0,64,128) x rows 0..2 (0,64) = 6.
+        // Visible tiles, 62 apart after the first's 63: columns 0..3 (0,
+        // 63, 125) x rows 0..2 (0, 63) = 6.
         assert_eq!(pass.quad_list.len(), 6);
         assert_eq!(frame.resource_list.len(), 6);
         assert_eq!(frame.size_in_pixels(), Size::new(150, 100));
-        // Tiles are full-size except at the layer edge (x = 192, not visible).
-        let last_col = pass.quad_list.iter().find(|q| q.rect.x == 128.0).unwrap();
-        assert_eq!(last_col.rect.width, 64.0);
+        // Tiles are full-size except at the layer edge (x = 187, not visible).
+        let last_col = pass
+            .quad_list
+            .iter()
+            .find(|q| drawn_at(pass, q).x == 125.0)
+            .unwrap();
+        assert_eq!(last_col.rect.width, 62.0);
         let Material::Texture { resource_id, .. } = pass.quad_list[0].material else {
             panic!("expected texture quad");
         };
@@ -2178,17 +2430,14 @@ mod tests {
     #[test]
     fn tiles_of_one_color_are_drawn_as_solid_color_quads() {
         let (mut host, frames) = host();
-        // 64px tiles at 1x: the red rect fills the first column, the dot
-        // makes the tile at 64,0 not of one color, and the rest of the
-        // translucent layer is empty.
+        // 64px tiles at 1x, 62 apart: the red rect fills the first
+        // column's texels (0 to 64); the second's (62 to 126) have red at
+        // their edge, which their borders reach, and are rastered; the
+        // third column of the translucent layer (from 124) is empty.
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::DrawRect {
             rect: RectF::new(0.0, 0.0, 64.0, 128.0),
             flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
-        });
-        list.push_op(PaintOp::DrawRect {
-            rect: RectF::new(70.0, 10.0, 1.0, 1.0),
-            flags: PaintFlags::fill(Color::BLACK),
         });
         list.finalize();
         host.set_root_layer(PictureLayer {
@@ -2207,21 +2456,25 @@ mod tests {
         let materials: Vec<(f32, f32, Material)> = pass
             .quad_list
             .iter()
-            .map(|q| (q.rect.x, q.rect.y, q.material))
+            .map(|q| (drawn_at(pass, q).x, drawn_at(pass, q).y, q.material))
             .collect();
         let red = Material::SolidColor {
             color: Color::rgb(255, 0, 0),
         };
-        assert!(materials.contains(&(0.0, 0.0, red)), "{materials:?}");
-        assert!(materials.contains(&(0.0, 64.0, red)), "{materials:?}");
-        // The dotted tile, rastered; the empty one at 64,64 not drawn.
-        assert_eq!(materials.len(), 3, "{materials:?}");
-        assert_eq!(frames[0].resource_list.len(), 1);
-        assert!(matches!(
-            materials.iter().find(|m| (m.0, m.1) == (64.0, 0.0)),
-            Some((_, _, Material::Texture { .. }))
-        ));
-        assert_eq!(host.host_impl().resident_tiles(), 4, "all four kept");
+        for y in [0.0, 63.0, 125.0] {
+            assert!(materials.contains(&(0.0, y, red)), "{materials:?}");
+            assert!(
+                matches!(
+                    materials.iter().find(|m| (m.0, m.1) == (63.0, y)),
+                    Some((_, _, Material::Texture { .. }))
+                ),
+                "{materials:?}"
+            );
+        }
+        // The empty ones at 125, not drawn.
+        assert_eq!(materials.len(), 6, "{materials:?}");
+        assert_eq!(frames[0].resource_list.len(), 3);
+        assert_eq!(host.host_impl().resident_tiles(), 9, "all nine kept");
     }
 
     /// A tile of one color is kept like another, until something it is in
@@ -2229,19 +2482,20 @@ mod tests {
     #[test]
     fn a_tile_of_one_color_is_kept_until_it_changes() {
         let (mut host, _frames) = host();
-        host.set_viewport_rect_and_scale(Size::new(128, 128), 1.0, LocalSurfaceId::default());
+        // Two tiles of 64 across, 62 apart: 125 wide.
+        host.set_viewport_rect_and_scale(Size::new(125, 125), 1.0, LocalSurfaceId::default());
         let layer = |invalidation: Option<&[RectF]>| {
             let mut list = DisplayItemList::new();
             // A rounded rect with no rounding: of one color once rastered,
             // which its ops don't tell.
             list.push_op(PaintOp::DrawRRect {
-                rrect: gfx::RRectF::uniform(RectF::new(0.0, 0.0, 128.0, 128.0), 0.0),
+                rrect: gfx::RRectF::uniform(RectF::new(0.0, 0.0, 125.0, 125.0), 0.0),
                 flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
             });
             list.finalize();
             PictureLayer {
                 id: LayerId(1),
-                bounds: SizeF::new(128.0, 128.0),
+                bounds: SizeF::new(125.0, 125.0),
                 display_list: Arc::new(list),
                 contents_opaque: true,
                 background_color: Color::WHITE,
@@ -2328,10 +2582,11 @@ mod tests {
     /// color is translucent, or the ops don't tell.
     #[test]
     fn a_tile_outside_the_content_is_not_rastered() {
-        // A 128x128 layer at 1.5x: 3x3 tiles of 64px. A red rect from
-        // 120,15 to 127.5,150: in the middle column, and within a pixel of
-        // the last one; the first column blank.
-        let column = [RectF::new(80.0, 10.0, 5.0, 90.0)];
+        // A 124x124 layer at 1.5x: 186px, 3x3 tiles of 64px, 62 apart
+        // (their borders overlap). A red rect from 117,15 to 123.75,150: in
+        // the middle column, and within a pixel of the last one's texels
+        // (from 124); the first column blank.
+        let column = [RectF::new(78.0, 10.0, 4.5, 90.0)];
         let layer = |rects: &[RectF], contents_opaque, background_color, analyzed: bool| {
             let mut list = DisplayItemList::new();
             if !analyzed {
@@ -2362,7 +2617,7 @@ mod tests {
             list.finalize();
             PictureLayer {
                 id: LayerId(1),
-                bounds: SizeF::new(128.0, 128.0),
+                bounds: SizeF::new(124.0, 124.0),
                 display_list: Arc::new(list),
                 contents_opaque,
                 background_color,
@@ -2374,7 +2629,7 @@ mod tests {
         // tile's pixels.
         let run = |layer: PictureLayer| {
             let (mut host, frames) = host();
-            host.set_viewport_rect_and_scale(Size::new(192, 192), 1.5, LocalSurfaceId::default());
+            host.set_viewport_rect_and_scale(Size::new(186, 186), 1.5, LocalSurfaceId::default());
             draw(&mut host, layer);
             let prepared = host.host_impl().tiles_prepared();
             let frames = frames.lock().unwrap();
@@ -2440,7 +2695,7 @@ mod tests {
                 .count();
             assert_eq!(blank, if contents_opaque { 6 } else { 0 });
         }
-        // Two rects, in the tiles at 0,0 and 128,128: the tiles between
+        // Two rects, in the tiles at 0,0 and 125,125: the tiles between
         // them, though inside the content's bounds, aren't rastered either.
         let corners = [
             RectF::new(10.0, 10.0, 10.0, 10.0),
@@ -2450,7 +2705,7 @@ mod tests {
         assert_eq!((prepared.rastered, prepared.skipped), (2, 7));
         assert_eq!(drawn, run(layer(&corners, true, Color::WHITE, false)).1);
         // An opaque rect over all of them: each of its color, unrastered.
-        let all = [RectF::new(0.0, 0.0, 128.0, 128.0)];
+        let all = [RectF::new(0.0, 0.0, 124.0, 124.0)];
         let (prepared, drawn) = run(layer(&all, true, Color::WHITE, true));
         assert_eq!((prepared.rastered, prepared.skipped), (0, 9));
         let red = Ok(Color::rgb(255, 0, 0));
@@ -2466,15 +2721,18 @@ mod tests {
     /// for more than one thread.
     #[test]
     fn raster_threads_raster_as_the_compositor_thread_does() {
-        // 320x320 at 1x: 5x5 tiles of 64px. A dot in every other tile,
-        // a band of one color rastered (a rounded rect's), the rest blank.
+        // 312x312 at 1x: 5x5 tiles of 64px, 62 apart after the first's 63
+        // (their borders overlap). A dot in every other tile, a band of one
+        // color rastered (a rounded rect's) over the middle row's texels,
+        // which the rows beside it reach too, the rest blank.
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::DrawRRect {
-            rrect: gfx::RRectF::uniform(RectF::new(0.0, 128.0, 320.0, 64.0), 0.0),
+            rrect: gfx::RRectF::uniform(RectF::new(0.0, 124.0, 312.0, 64.0), 0.0),
             flags: PaintFlags::fill(Color::rgb(0, 0, 255)),
         });
+        let start = |i: usize| [0.0, 63.0, 125.0, 187.0, 249.0][i];
         for i in (0..25).step_by(2) {
-            let (x, y) = ((i % 5) as f32 * 64.0, (i / 5) as f32 * 64.0);
+            let (x, y) = (start(i % 5), start(i / 5));
             list.push_op(PaintOp::DrawRect {
                 rect: RectF::new(x + 7.0, y + 9.0, 3.0, 3.0),
                 flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
@@ -2484,12 +2742,12 @@ mod tests {
         let list = Arc::new(list);
         let run = |threads| {
             let (mut host, frames) = host_with_threads(None, threads);
-            host.set_viewport_rect_and_scale(Size::new(320, 320), 1.0, LocalSurfaceId::default());
+            host.set_viewport_rect_and_scale(Size::new(312, 312), 1.0, LocalSurfaceId::default());
             draw(
                 &mut host,
                 PictureLayer {
                     id: LayerId(1),
-                    bounds: SizeF::new(320.0, 320.0),
+                    bounds: SizeF::new(312.0, 312.0),
                     display_list: list.clone(),
                     contents_opaque: true,
                     background_color: Color::WHITE,
@@ -2535,13 +2793,15 @@ mod tests {
         };
         let (one, pooled, quads, resources) = run(1);
         assert!(!pooled);
-        assert_eq!((one.rastered, one.solid), (15, 2), "{one:?}");
+        // Rows 0 and 4, the three dotted tiles; rows 1 to 3, all of them:
+        // of the middle row, the two undotted ones come out of one color.
+        assert_eq!((one.rastered, one.solid), (21, 2), "{one:?}");
         let (four, pooled, quads4, resources4) = run(4);
         assert!(pooled);
         assert_eq!(one, four);
         assert_eq!(quads, quads4);
         assert_eq!(resources, resources4);
-        assert_eq!(resources.len(), 13);
+        assert_eq!(resources.len(), 19);
     }
 
     /// `width` x `height` filled with `color`, with dots on it.
@@ -2556,10 +2816,10 @@ mod tests {
         Arc::new(list)
     }
 
-    /// A dot a pixel into every 32 CSS px over `width` x `height`: tiles
-    /// start on those lines, so none of what is filled under it is of one
-    /// color (its top left pixel still is the fill): tiles are rastered and
-    /// kept as resources, not drawn as solid color quads.
+    /// A dot a pixel into every 32 CSS px over `width` x `height`: a tile's
+    /// texels (64 across) have one or two, so none of what is filled under
+    /// it is of one color: tiles are rastered and kept as resources, not
+    /// drawn as solid color quads.
     fn dots(list: &mut DisplayItemList, width: f32, height: f32) {
         for y in (0..(height / 32.0).ceil() as usize).map(|i| i as f32 * 32.0 + 1.0) {
             for x in (0..(width / 32.0).ceil() as usize).map(|i| i as f32 * 32.0 + 1.0) {
@@ -2588,13 +2848,13 @@ mod tests {
         let mut trees = PropertyTrees::default();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            offset: gfx::PointF::new(0.0, 0.0),
+            matrix: gfx::Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            offset: clip_at,
+            matrix: gfx::Transform::translate(clip_at.x, clip_at.y),
             scroll: None,
             sticky: None,
         });
@@ -2648,18 +2908,22 @@ mod tests {
         host.set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
     }
 
-    /// The container's quads (the clipped ones) and their clip.
+    /// Whether `quad` of `pass` is clipped: the container's are.
+    fn clipped(pass: &protocol::viz::CompositorRenderPass, quad: &protocol::viz::DrawQuad) -> bool {
+        pass.shared_quad_state_list[quad.shared_quad_state]
+            .clip_rect
+            .is_some()
+    }
+
+    /// Where the container's quads (the clipped ones) are drawn, and their
+    /// clip.
     fn container_quads(frame: &CompositorFrame) -> (Vec<RectF>, Option<RectF>) {
         let pass = frame.root_pass().unwrap();
-        let quads: Vec<_> = pass
-            .quad_list
-            .iter()
-            .filter(|q| q.shared_quad_state != 0)
-            .collect();
+        let quads: Vec<_> = pass.quad_list.iter().filter(|q| clipped(pass, q)).collect();
         let clip = quads
             .first()
             .and_then(|q| pass.shared_quad_state_list[q.shared_quad_state].clip_rect);
-        (quads.iter().map(|q| q.rect).collect(), clip)
+        (quads.iter().map(|q| drawn_at(pass, q)).collect(), clip)
     }
 
     #[test]
@@ -2670,11 +2934,7 @@ mod tests {
         let frames = frames.lock().unwrap();
         let pass = frames[0].root_pass().unwrap();
         // Front to back: the container's quads, then the document's.
-        let states: Vec<_> = pass
-            .quad_list
-            .iter()
-            .map(|q| q.shared_quad_state != 0)
-            .collect();
+        let states: Vec<_> = pass.quad_list.iter().map(|q| clipped(pass, q)).collect();
         let first_document = states.iter().position(|clipped| !clipped).unwrap();
         assert!(first_document > 0, "the container first: {states:?}");
         assert!(
@@ -2682,7 +2942,7 @@ mod tests {
             "{states:?}"
         );
         let (rects, clip) = container_quads(&frames[0]);
-        assert_eq!(rects[0], RectF::new(0.0, 50.0, 64.0, 64.0));
+        assert_eq!(rects[0], RectF::new(0.0, 50.0, 63.0, 63.0));
         assert_eq!(clip, Some(RectF::new(0.0, 50.0, 100.0, 100.0)));
     }
 
@@ -2692,11 +2952,7 @@ mod tests {
     fn a_rounded_container_layers_quads_carry_its_corners() {
         let rounded_clip = |frame: &CompositorFrame| {
             let pass = frame.root_pass().unwrap();
-            let quad = pass
-                .quad_list
-                .iter()
-                .find(|q| q.shared_quad_state != 0)
-                .unwrap();
+            let quad = pass.quad_list.iter().find(|q| clipped(pass, q)).unwrap();
             pass.shared_quad_state_list[quad.shared_quad_state].rounded_clip
         };
         let (mut rounded_host, frames) = host();
@@ -2727,6 +2983,11 @@ mod tests {
         with_a_rounded_container_layer(&mut moved_host, radii, gfx::PointF::new(10.0, 5.0));
         moved_host.composite();
         assert_eq!(rounded_clip(&frames.lock().unwrap()[0]), at(10.0, 55.0));
+        // Its rect too.
+        assert_eq!(
+            container_quads(&frames.lock().unwrap()[0]).1,
+            Some(RectF::new(10.0, 55.0, 100.0, 100.0))
+        );
         let (mut square_host, frames) = host();
         with_a_container_layer(&mut square_host);
         square_host.composite();
@@ -2756,7 +3017,7 @@ mod tests {
             "rastered again"
         );
         let (rects, clip) = container_quads(&frames[1]);
-        assert_eq!(rects[0], RectF::new(0.0, 20.0, 64.0, 64.0), "up by 30");
+        assert_eq!(rects[0], RectF::new(0.0, 20.0, 63.0, 63.0), "up by 30");
         assert_eq!(
             clip,
             Some(RectF::new(0.0, 50.0, 100.0, 100.0)),
@@ -2945,7 +3206,7 @@ mod tests {
         );
         let frames = frames.lock().unwrap();
         let ids = resources(&frames);
-        assert_eq!(ids[0].len(), 49, "7 by 7 tiles of 64 over 400");
+        assert_eq!(ids[0].len(), 49, "7 by 7 tiles of 64, 62 apart, over 400");
         // Where the one tile rastered again is drawn.
         let pass = frames[1].root_pass().unwrap();
         let new: Vec<RectF> = pass
@@ -2953,12 +3214,13 @@ mod tests {
             .iter()
             .filter_map(|quad| match quad.material {
                 Material::Texture { resource_id, .. } if !ids[0].contains(&resource_id.0) => {
-                    Some(quad.rect)
+                    Some(drawn_at(pass, quad))
                 }
                 _ => None,
             })
             .collect();
-        assert_eq!(new, [RectF::new(128.0, 128.0, 64.0, 64.0)]);
+        // 140 to 180 at 2x: only the tile whose texels are 124 to 188.
+        assert_eq!(new, [RectF::new(125.0, 125.0, 62.0, 62.0)]);
     }
 
     /// The document's layer, and over it a 100x100 layer moved by its own
@@ -2973,7 +3235,7 @@ mod tests {
         let mut trees = PropertyTrees::default();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            offset: gfx::PointF::new(x, 0.0),
+            matrix: gfx::Transform::translate(x, 0.0),
             scroll: None,
             sticky: None,
         });
@@ -3072,12 +3334,12 @@ mod tests {
 
         let frames = frames.lock().unwrap();
         let pass = frames[1].root_pass().unwrap();
-        // Visible: 250..350, the tile rows at 192, 256 and 320, drawn
-        // moved up by 250.
-        let mut ys: Vec<f32> = pass.quad_list.iter().map(|q| q.rect.y).collect();
+        // Visible: 250..350, the tile rows at 249 and 311 (62 apart after
+        // the first's 63), drawn moved up by 250.
+        let mut ys: Vec<f32> = pass.quad_list.iter().map(|q| drawn_at(pass, q).y).collect();
         ys.sort_by(f32::total_cmp);
         ys.dedup();
-        assert_eq!(ys, [-58.0, 6.0, 70.0]);
+        assert_eq!(ys, [-1.0, 61.0]);
     }
 
     /// The root scroll offset is a position from the document's start: with
@@ -3093,10 +3355,10 @@ mod tests {
 
         let frames = frames.lock().unwrap();
         let pass = frames[1].root_pass().unwrap();
-        let mut ys: Vec<f32> = pass.quad_list.iter().map(|q| q.rect.y).collect();
+        let mut ys: Vec<f32> = pass.quad_list.iter().map(|q| drawn_at(pass, q).y).collect();
         ys.sort_by(f32::total_cmp);
         ys.dedup();
-        assert_eq!(ys, [-58.0, 6.0, 70.0]);
+        assert_eq!(ys, [-1.0, 61.0]);
     }
 
     /// A layer fixed to the viewport stays where it is drawn while the
@@ -3140,7 +3402,7 @@ mod tests {
                 .quad_list
                 .iter()
                 .filter(|q| q.rect.height <= 20.0)
-                .map(|q| q.rect.y)
+                .map(|q| drawn_at(pass, q).y)
                 .collect();
             ys.sort_by(f32::total_cmp);
             ys.dedup();
@@ -3183,7 +3445,7 @@ mod tests {
         let mut trees = PropertyTrees::default();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            offset: gfx::PointF::new(0.0, 0.0),
+            matrix: gfx::Transform::IDENTITY,
             scroll: None,
             sticky: Some(crate::StickyPositionConstraint {
                 scroller: ElementId::VIEWPORT,
@@ -3224,7 +3486,7 @@ mod tests {
                 .quad_list
                 .iter()
                 .filter(|q| q.rect.height <= 20.0)
-                .map(|q| q.rect.y)
+                .map(|q| drawn_at(pass, q).y)
                 .collect();
             ys.dedup();
             ys
@@ -3300,8 +3562,9 @@ mod tests {
         host.set_viewport_rect_and_scale(Size::new(150, 100), 1.0, LocalSurfaceId::default());
         assert_eq!(host.composite(), Some(1));
         // The interest rect: the viewport grown by 150px on each side,
-        // -150..300 by -150..250: columns 0..5 by rows 0..4 of 64px tiles.
-        assert_eq!(host.host_impl().resident_tiles(), 20);
+        // -150..300 by -150..250: columns 0..5 by rows 0..5 of 64px tiles,
+        // 62 apart after the first's 63 (the fifth at 249).
+        assert_eq!(host.host_impl().resident_tiles(), 25);
         assert_eq!(
             frames.lock().unwrap()[0]
                 .root_pass()
@@ -3310,15 +3573,37 @@ mod tests {
                 .len(),
             6
         );
-        let tiling = super::PictureLayerTiling::new(SizeF::new(4.0e9, 4.0e9), 1.0, 256);
+        let one = gfx::Vector2dF::new(1.0, 1.0);
+        let tiling = super::PictureLayerTiling::new(SizeF::new(4.0e9, 4.0e9), one, 256);
         let end = 4.0e9_f32;
         let (rows, columns) = tiling.tiles_in(RectF::new(end - 300.0, end - 300.0, 1000.0, 1000.0));
-        assert_eq!((rows.end, columns.end), (15_625_000, 15_625_000));
-        let last = tiling.tile_rect((rows.end - 1, columns.end - 1));
+        // 254 texels apart (256 less the two borders): the first 255 wide,
+        // the others 254, the last the rest.
+        assert_eq!((rows.end, columns.end), (15_748_032, 15_748_032));
+        let (last, _) = tiling.tile_rects((rows.end - 1, columns.end - 1));
         assert_eq!(last.x + last.width, end);
-        // A last tile cut at the content's edge.
-        let small = super::PictureLayerTiling::new(SizeF::new(300.0, 100.0), 1.0, 256);
-        assert_eq!(small.tile_rect((0, 1)), RectF::new(256.0, 0.0, 44.0, 100.0));
+        // A rect up to a tile's end touches it alone; one from its last
+        // pixel, it alone too.
+        let small = super::PictureLayerTiling::new(SizeF::new(300.0, 100.0), one, 256);
+        assert_eq!(small.tiles_in(RectF::new(0.0, 0.0, 255.0, 1.0)).1, 0..1);
+        assert_eq!(small.tiles_in(RectF::new(254.5, 0.0, 0.5, 1.0)).1, 0..1);
+        assert_eq!(small.tiles_in(RectF::new(254.5, 0.0, 1.0, 1.0)).1, 0..2);
+        assert_eq!(small.tiles_in(RectF::new(255.0, 0.0, 1.0, 1.0)).1, 1..2);
+        // A last tile cut at the content's edge, its border too.
+        assert_eq!(
+            small.tile_rects((0, 0)),
+            (
+                RectF::new(0.0, 0.0, 255.0, 100.0),
+                RectF::new(0.0, 0.0, 256.0, 100.0)
+            )
+        );
+        assert_eq!(
+            small.tile_rects((0, 1)),
+            (
+                RectF::new(255.0, 0.0, 45.0, 100.0),
+                RectF::new(254.0, 0.0, 46.0, 100.0)
+            )
+        );
     }
 
     #[test]
@@ -3479,10 +3764,11 @@ mod tests {
             },
             Box::new(|_: LocalSurfaceId, _: CompositorFrame| {}),
         );
-        // Four tiles down, each all red but the last, which has a dot.
+        // Four tiles down, 62 apart (their texels 64 tall each, the last's
+        // too), each all red but the last, which has a dot.
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::DrawRect {
-            rect: RectF::new(0.0, 0.0, 64.0, 256.0),
+            rect: RectF::new(0.0, 0.0, 64.0, 250.0),
             flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
         });
         list.push_op(PaintOp::DrawRect {
@@ -3492,14 +3778,14 @@ mod tests {
         list.finalize();
         host.set_root_layer(PictureLayer {
             id: LayerId(1),
-            bounds: SizeF::new(64.0, 256.0),
+            bounds: SizeF::new(64.0, 250.0),
             display_list: Arc::new(list),
             contents_opaque: false,
             background_color: Color::TRANSPARENT,
             invalidation: None,
             properties: Default::default(),
         });
-        host.set_viewport_rect_and_scale(Size::new(64, 256), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(64, 250), 1.0, LocalSurfaceId::default());
         host.composite();
         assert_eq!(created(&sent).len(), 1, "the dotted tile alone");
         // The three before it were drawn into one buffer, and the dotted
@@ -3546,29 +3832,28 @@ mod tests {
     fn losing_the_gpu_rasters_again_the_tiles_that_were_on_it() {
         let gpu = FakeGpu::default();
         let (mut host, frames) = host_with(Some(gpu.images.clone()));
-        // As in `tiles_of_one_color_are_drawn_as_solid_color_quads`: the
-        // first column red, the tile at 64,0 dotted, the one at 64,64
-        // empty.
+        // Two by two tiles of 64, 62 apart: all red, the one at 63,0
+        // dotted.
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::DrawRect {
-            rect: RectF::new(0.0, 0.0, 64.0, 128.0),
+            rect: RectF::new(0.0, 0.0, 125.0, 125.0),
             flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
         });
         list.push_op(PaintOp::DrawRect {
-            rect: RectF::new(70.0, 10.0, 1.0, 1.0),
+            rect: RectF::new(100.0, 10.0, 1.0, 1.0),
             flags: PaintFlags::fill(Color::BLACK),
         });
         list.finalize();
         host.set_root_layer(PictureLayer {
             id: LayerId(1),
-            bounds: SizeF::new(128.0, 128.0),
+            bounds: SizeF::new(125.0, 125.0),
             display_list: Arc::new(list),
             contents_opaque: false,
             background_color: Color::WHITE,
             invalidation: None,
             properties: Default::default(),
         });
-        host.set_viewport_rect_and_scale(Size::new(128, 128), 1.0, LocalSurfaceId::default());
+        host.set_viewport_rect_and_scale(Size::new(125, 125), 1.0, LocalSurfaceId::default());
         host.composite();
         host.composite();
         assert_eq!(gpu.made(), 1);
@@ -3580,9 +3865,9 @@ mod tests {
         assert_eq!(gpu.made(), 2);
         let mut frames = frames.lock().unwrap();
         assert_eq!(damage(&frames[1]), RectF::default(), "nothing changed");
-        assert_eq!(damage(&frames[2]), RectF::new(0.0, 0.0, 128.0, 128.0));
+        assert_eq!(damage(&frames[2]), RectF::new(0.0, 0.0, 125.0, 125.0));
         assert_ne!(resource_ids(&frames[2]), resource_ids(&frames[1]));
-        assert_eq!(frames[2].root_pass().unwrap().quad_list.len(), 3);
+        assert_eq!(frames[2].root_pass().unwrap().quad_list.len(), 4);
         // Viz is done with the frames before.
         frames.drain(..2);
         assert_eq!(gpu.alive(), 1, "the tile holds only the new one");
@@ -3648,14 +3933,18 @@ mod tests {
         }]);
         host.composite();
         let frames = frames.lock().unwrap();
-        let quads = &frames[0].root_pass().unwrap().quad_list;
+        let pass = frames[0].root_pass().unwrap();
+        let quads = &pass.quad_list;
         assert_eq!(
             quads[0].material,
             Material::SolidColor {
                 color: Color::rgb(255, 0, 0)
             }
         );
-        assert_eq!(quads[0].rect, RectF::new(10.0, 10.0, 40.0, 40.0));
+        assert_eq!(
+            drawn_at(pass, &quads[0]),
+            RectF::new(10.0, 10.0, 40.0, 40.0)
+        );
         assert!(matches!(quads[1].material, Material::Surface { .. }));
         assert!(
             quads[2..]
@@ -3835,7 +4124,8 @@ mod tests {
         assert_eq!(host.composite(), Some(1));
         let frames = frames.lock().unwrap();
         let (quad, resource) = texture_quad(&frames[0]);
-        assert_eq!(quad.rect, RectF::new(20.0, 40.0, 8.0, 4.0));
+        let pass = frames[0].root_pass().unwrap();
+        assert_eq!(drawn_at(pass, &quad), RectF::new(20.0, 40.0, 8.0, 4.0));
         assert_eq!(
             quad.material,
             Material::Texture {
@@ -3846,15 +4136,16 @@ mod tests {
         );
         assert_eq!(resource.size, Size::new(2, 1));
         assert_eq!(&*resource.pixels, &[0, 0, 255, 255, 0, 0, 255, 255]);
-        // The document's tiles are behind it, drawn 1:1.
-        let pass = frames[0].root_pass().unwrap();
-        assert!(pass.quad_list[1..].iter().all(|q| matches!(
-            q.material,
-            Material::Texture {
-                nearest_neighbor: true,
-                ..
-            } | Material::SolidColor { .. }
-        )));
+        // The document's tiles are behind it, only moved to whole pixels:
+        // drawn 1:1 (from the nearest texels, Viz finds).
+        assert!(pass.quad_list[1..].iter().all(|q| {
+            let state = pass.shared_quad_state_list[q.shared_quad_state];
+            let moved = state.quad_to_target_transform.as_translation();
+            matches!(
+                q.material,
+                Material::Texture { .. } | Material::SolidColor { .. }
+            ) && moved.is_some_and(|at| at.x.fract() == 0.0 && at.y.fract() == 0.0)
+        }));
     }
 
     /// A canvas drawn on another thread: its snapshot is waited for before
@@ -3880,15 +4171,12 @@ mod tests {
         let frames = frames.lock().unwrap();
         let (_, resource) = texture_quad(&frames[0]);
         assert_eq!(&*resource.pixels, &[0, 0, 255, 255, 0, 0, 255, 255]);
+        // None drawn where the layer is (its bounds at 10,20).
         let last = frames.last().unwrap().root_pass().unwrap();
         assert!(
-            last.quad_list.iter().all(|q| !matches!(
-                q.material,
-                Material::Texture {
-                    nearest_neighbor: false,
-                    ..
-                }
-            )),
+            last.quad_list
+                .iter()
+                .all(|q| drawn_at(last, q) != RectF::new(10.0, 20.0, 4.0, 2.0)),
             "{:?}",
             last.quad_list
         );
@@ -3953,5 +4241,490 @@ mod tests {
         let (_, before) = texture_quad(&frames[0]);
         let (_, after) = texture_quad(frames.last().unwrap());
         assert_ne!(after.id, before.id);
+    }
+
+    /// `bounds` of `list` alone, under a node of `matrix`, in a 200x200
+    /// viewport at 1x.
+    fn under(
+        host: &mut LayerTreeHost<SingleThreadProxy>,
+        matrix: gfx::Transform,
+        bounds: SizeF,
+        list: Arc<DisplayItemList>,
+        invalidation: Option<&[RectF]>,
+    ) {
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix,
+            scroll: None,
+            sticky: None,
+        });
+        host.set_layers(
+            vec![PictureLayer {
+                id: LayerId(1),
+                bounds,
+                display_list: list,
+                contents_opaque: true,
+                background_color: Color::WHITE,
+                invalidation: invalidation.map(Arc::from),
+                properties: LayerProperties {
+                    transform: TransformNodeId(1),
+                    ..Default::default()
+                },
+            }],
+            trees,
+        );
+        viewport(host);
+    }
+
+    /// The picture layer `index` of the active tree.
+    fn picture(host: &LayerTreeHost<SingleThreadProxy>, index: usize) -> &super::PictureLayerImpl {
+        match &host.host_impl().active_tree.as_ref().unwrap().layers[index] {
+            LayerImpl::Picture(layer) => layer,
+            LayerImpl::Texture(_) => panic!("a texture layer"),
+        }
+    }
+
+    /// A turned layer's quads are its tiles in its content space, which
+    /// its state's matrix turns to where it is; its layer rect is its
+    /// bounds there, for Viz to anti-alias its outside. A turn scales
+    /// nothing: it is rastered at the device's scale.
+    #[test]
+    fn a_turned_layer_is_drawn_through_its_matrix() {
+        let (mut host, frames) = host();
+        let turned = gfx::Transform::translate(150.0, 20.0).then(&gfx::Transform::rotate(90.0));
+        under(
+            &mut host,
+            turned,
+            SizeF::new(100.0, 50.0),
+            solid(100.0, 50.0, Color::rgb(0, 255, 0)),
+            None,
+        );
+        host.composite();
+        assert_eq!(
+            picture(&host, 0).tiling.contents_scale,
+            gfx::Vector2dF::new(1.0, 1.0)
+        );
+        let frames = frames.lock().unwrap();
+        let pass = frames[0].root_pass().unwrap();
+        let rects: Vec<RectF> = pass.quad_list.iter().map(|q| q.rect).collect();
+        // Two tiles across its 100px: to 63, and the rest.
+        assert_eq!(
+            rects,
+            [
+                RectF::new(0.0, 0.0, 63.0, 50.0),
+                RectF::new(63.0, 0.0, 37.0, 50.0)
+            ]
+        );
+        let state = pass.shared_quad_state_list[pass.quad_list[0].shared_quad_state];
+        assert_eq!(state.quad_to_target_transform, turned);
+        assert_eq!(
+            state.quad_layer_rect,
+            Some(RectF::new(0.0, 0.0, 100.0, 50.0))
+        );
+        assert_eq!(state.clip_rect, None);
+        // Where it is: turned a quarter, 50 wide and 100 tall, from 100.
+        let at = pass
+            .quad_list
+            .iter()
+            .map(|q| drawn_at(pass, q))
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        assert_eq!(at, RectF::new(100.0, 20.0, 50.0, 100.0));
+    }
+
+    /// A layer scaled is rastered at its scale on the screen, along each
+    /// axis (the device's with it): its tiles are as many as its scaled
+    /// size takes, and drawn the size it is.
+    #[test]
+    fn a_scaled_layer_is_rastered_at_its_scale() {
+        let (mut host, frames) = host();
+        let scaled = gfx::Transform::scale(2.0, 3.0);
+        under(
+            &mut host,
+            scaled,
+            SizeF::new(20.0, 10.0),
+            solid(20.0, 10.0, Color::rgb(0, 255, 0)),
+            None,
+        );
+        host.set_viewport_rect_and_scale(Size::new(400, 400), 2.0, LocalSurfaceId::default());
+        host.composite();
+        assert_eq!(
+            picture(&host, 0).tiling.contents_scale,
+            gfx::Vector2dF::new(4.0, 6.0)
+        );
+        let frames = frames.lock().unwrap();
+        // 80x60: two tiles across (texels 0 to 64, and 62 to 80).
+        let rastered: Vec<RectF> = picture(&host, 0)
+            .tiling
+            .tiles
+            .values()
+            .map(|tile| tile.raster_rect)
+            .collect();
+        assert_eq!(
+            rastered,
+            [
+                RectF::new(0.0, 0.0, 64.0, 60.0),
+                RectF::new(62.0, 0.0, 18.0, 60.0)
+            ]
+        );
+        let pass = frames[0].root_pass().unwrap();
+        let at = pass
+            .quad_list
+            .iter()
+            .map(|q| drawn_at(pass, q))
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(
+            near(at.x, 0.0) && near(at.y, 0.0) && near(at.width, 80.0) && near(at.height, 60.0),
+            "{at:?}"
+        );
+    }
+
+    /// The raster scale: the device's for a layer only moved; else its
+    /// scale on the screen along each axis, the larger no more than five
+    /// times the other, no less than a pixel across its shorter side, and
+    /// no more than 10000 nor what its size can be at.
+    #[test]
+    fn a_layers_raster_scale_is_its_scale_on_the_screen_within_bounds() {
+        let scale = |matrix: gfx::Transform, bounds: SizeF, device: f32| {
+            let mut trees = PropertyTrees::default();
+            trees.transform.push(TransformNode {
+                parent: Some(TransformNodeId(0)),
+                matrix,
+                scroll: None,
+                sticky: None,
+            });
+            let properties = LayerProperties {
+                transform: TransformNodeId(1),
+                ..Default::default()
+            };
+            super::ideal_contents_scale(&trees, &properties, bounds, device)
+        };
+        let v = gfx::Vector2dF::new;
+        let size = SizeF::new(100.0, 100.0);
+        assert_eq!(
+            scale(gfx::Transform::translate(3.5, 0.25), size, 1.5),
+            v(1.5, 1.5)
+        );
+        let turned = gfx::Transform::rotate(30.0).then(&gfx::Transform::scale(2.0, 3.0));
+        let s = scale(turned, size, 2.0);
+        assert!(
+            (s.x - 4.0).abs() < 1e-5 && (s.y - 6.0).abs() < 1e-5,
+            "{s:?}"
+        );
+        assert_eq!(
+            scale(gfx::Transform::scale(1.0, 10.0), size, 1.0),
+            v(1.0, 5.0)
+        );
+        assert_eq!(
+            scale(gfx::Transform::scale(0.001, 0.001), size, 1.0),
+            v(0.01, 0.01)
+        );
+        assert_eq!(
+            scale(gfx::Transform::scale(1e6, 1e6), size, 1.0),
+            v(10_000.0, 10_000.0)
+        );
+        let huge = scale(gfx::Transform::scale(1e4, 1e4), SizeF::new(1e6, 10.0), 1.0);
+        assert!(
+            (huge.x - 2147.4836).abs() < 1e-2 && huge.x == huge.y,
+            "{huge:?}"
+        );
+        // Flattened: not drawn, at the device's scale meanwhile.
+        assert_eq!(
+            scale(gfx::Transform::scale(0.0, 1.0), size, 2.0),
+            v(2.0, 2.0)
+        );
+    }
+
+    /// A layer scaled to nothing isn't drawn, nor are its tiles made.
+    #[test]
+    fn a_layer_scaled_to_nothing_isnt_drawn() {
+        let (mut host, frames) = host();
+        under(
+            &mut host,
+            gfx::Transform::scale(0.0, 1.0),
+            SizeF::new(100.0, 50.0),
+            solid(100.0, 50.0, Color::rgb(0, 255, 0)),
+            None,
+        );
+        host.composite();
+        assert!(picture(&host, 0).tiling.tiles.is_empty());
+        assert!(
+            frames.lock().unwrap()[0]
+                .root_pass()
+                .unwrap()
+                .quad_list
+                .is_empty()
+        );
+    }
+
+    /// Only the tiles near the viewport of a long layer turned across it
+    /// are made: the interest rect turned back into its content.
+    #[test]
+    fn a_turned_layer_has_tiles_only_near_the_viewport() {
+        let (mut host, _frames) = host();
+        let turned = gfx::Transform::translate(100.0, 0.0).then(&gfx::Transform::rotate(90.0));
+        under(
+            &mut host,
+            turned,
+            SizeF::new(4000.0, 50.0),
+            solid(4000.0, 50.0, Color::rgb(0, 255, 0)),
+            None,
+        );
+        host.composite();
+        // Its x is the viewport's y: -200 to 400, the tiles from 0, 63,
+        // ... to the one at 373.
+        assert_eq!(host.host_impl().resident_tiles(), 7);
+    }
+
+    /// A turned layer's invalidation damages its bounds where it is drawn.
+    #[test]
+    fn a_turned_layers_damage_is_where_it_is_drawn() {
+        let (mut host, frames) = host();
+        let turned = gfx::Transform::translate(150.0, 20.0).then(&gfx::Transform::rotate(90.0));
+        let green = solid(100.0, 50.0, Color::rgb(0, 255, 0));
+        under(&mut host, turned, SizeF::new(100.0, 50.0), green, None);
+        host.composite();
+        under(
+            &mut host,
+            turned,
+            SizeF::new(100.0, 50.0),
+            solid(100.0, 50.0, Color::rgb(255, 0, 0)),
+            Some(&[RectF::new(0.0, 0.0, 10.0, 5.0)]),
+        );
+        host.composite();
+        assert_eq!(
+            damage(&frames.lock().unwrap()[1]),
+            RectF::new(145.0, 20.0, 5.0, 10.0)
+        );
+    }
+
+    /// A tile's quad samples its own texels in its texture, past the
+    /// border its neighbor's are copied into; an invalidation where a
+    /// border reaches rasters both tiles again, one past it only its own.
+    #[test]
+    fn a_tiles_border_is_its_neighbors_texels() {
+        let (mut host, frames) = host();
+        let layer = |color, invalidation| PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(125.0, 50.0),
+            display_list: solid(125.0, 50.0, color),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation,
+            properties: Default::default(),
+        };
+        viewport(&mut host);
+        draw(&mut host, layer(Color::rgb(0, 255, 0), None));
+        {
+            let frames = frames.lock().unwrap();
+            let pass = frames[0].root_pass().unwrap();
+            let second = pass.quad_list[1];
+            assert_eq!(second.rect, RectF::new(63.0, 0.0, 62.0, 50.0));
+            let Material::Texture {
+                resource_id,
+                tex_coord_rect,
+                ..
+            } = second.material
+            else {
+                panic!("{second:?}");
+            };
+            // Its texels from 62: its own from 63, one in.
+            assert_eq!(tex_coord_rect, RectF::new(1.0, 0.0, 62.0, 50.0));
+            let resource = frames[0]
+                .resource_list
+                .iter()
+                .find(|r| r.id == resource_id)
+                .unwrap();
+            assert_eq!(resource.size, Size::new(63, 50));
+        }
+        let on_the_border = [RectF::new(63.25, 10.0, 0.5, 1.0)];
+        draw(
+            &mut host,
+            layer(Color::rgb(255, 0, 0), Some(Arc::from(on_the_border))),
+        );
+        let past_it = [RectF::new(64.5, 10.0, 0.5, 1.0)];
+        draw(
+            &mut host,
+            layer(Color::rgb(0, 0, 255), Some(Arc::from(past_it))),
+        );
+        let frames = frames.lock().unwrap();
+        let ids = resources(&frames);
+        assert_eq!(rastered(&ids[0], &ids[1]), 2, "the first's texels reach 64");
+        assert_eq!(rastered(&ids[1], &ids[2]), 1, "the second's alone");
+    }
+
+    /// A container turned with its content: its clip is on the layer's
+    /// axes, not the target's, so its quads are cut to it in the layer's
+    /// space (and the layer rect with them), as it scrolls; there is no
+    /// scissor of it.
+    #[test]
+    fn a_turned_containers_clip_cuts_its_quads() {
+        let (mut host, frames) = host();
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::translate(100.0, 20.0).then(&gfx::Transform::rotate(30.0)),
+            scroll: None,
+            sticky: None,
+        });
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: gfx::Transform::IDENTITY,
+            scroll: Some(ElementId(7)),
+            sticky: None,
+        });
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(1),
+            rect: Some(RectF::new(0.0, 0.0, 80.0, 30.0)),
+            radii: Default::default(),
+        });
+        trees.scroll.push(ScrollTreeNode {
+            parent: None,
+            element: ElementId(7),
+            scroller: ScrollNode {
+                container_bounds: SizeF::new(80.0, 30.0),
+                bounds: SizeF::new(100.0, 300.0),
+                user_scrollable_horizontal: true,
+                user_scrollable_vertical: true,
+            },
+            transform: TransformNodeId(1),
+            border_box: RectF::new(0.0, 0.0, 80.0, 30.0),
+            clip: ClipNodeId(0),
+            scroll_translation: TransformNodeId(2),
+            main_thread_scroll_hit_test_region: Arc::from([]),
+            wheel_event_handler_region: Arc::from([]),
+        });
+        let content = PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 300.0),
+            display_list: solid(100.0, 300.0, Color::rgb(0, 255, 0)),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: LayerProperties {
+                transform: TransformNodeId(2),
+                clip: ClipNodeId(1),
+                ..Default::default()
+            },
+        };
+        host.set_layers(vec![content], trees);
+        viewport(&mut host);
+        host.composite();
+        host.set_scroll_offsets(ScrollOffsets::from([(
+            ElementId(7),
+            gfx::PointF::new(0.0, 10.0),
+        )]));
+        host.composite();
+        let frames = frames.lock().unwrap();
+        let near = |a: RectF, b: RectF| {
+            [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+                .iter()
+                .all(|d| d.abs() < 1e-3)
+        };
+        for (frame, top) in frames.iter().zip([0.0, 10.0]) {
+            let pass = frame.root_pass().unwrap();
+            let state = pass.shared_quad_state_list[pass.quad_list[0].shared_quad_state];
+            assert_eq!(state.clip_rect, None, "no scissor");
+            let cut = RectF::new(0.0, top, 80.0, 30.0);
+            assert!(near(state.quad_layer_rect.unwrap(), cut), "{state:?}");
+            let quads: Vec<(RectF, RectF)> = pass
+                .quad_list
+                .iter()
+                .map(|q| match q.material {
+                    Material::Texture { tex_coord_rect, .. } => (q.rect, tex_coord_rect),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            // Two tiles across, cut at 80; the second's texels from 62.
+            assert_eq!(quads.len(), 2, "{quads:?}");
+            assert!(
+                near(quads[0].0, RectF::new(0.0, top, 63.0, 30.0)),
+                "{quads:?}"
+            );
+            assert!(
+                near(quads[0].1, RectF::new(0.0, top, 63.0, 30.0)),
+                "{quads:?}"
+            );
+            assert!(
+                near(quads[1].0, RectF::new(63.0, top, 17.0, 30.0)),
+                "{quads:?}"
+            );
+            assert!(
+                near(quads[1].1, RectF::new(1.0, top, 17.0, 30.0)),
+                "{quads:?}"
+            );
+        }
+    }
+
+    /// A layer only moved, by parts of a pixel, is drawn on whole pixels:
+    /// its matrix is the nearest whole move (cc's snapping), at 1x and 2x.
+    #[test]
+    fn a_layer_only_moved_is_drawn_on_whole_pixels() {
+        for (scale, at) in [(1.0, (10.0, 1.0)), (2.0, (21.0, 1.0))] {
+            let (mut host, frames) = host();
+            let moved = gfx::Transform::translate(10.25, 0.5);
+            under(
+                &mut host,
+                moved,
+                SizeF::new(20.0, 20.0),
+                solid(20.0, 20.0, Color::rgb(0, 255, 0)),
+                None,
+            );
+            host.set_viewport_rect_and_scale(Size::new(200, 200), scale, LocalSurfaceId::default());
+            host.composite();
+            let frames = frames.lock().unwrap();
+            let pass = frames[0].root_pass().unwrap();
+            let state = pass.shared_quad_state_list[pass.quad_list[0].shared_quad_state];
+            assert_eq!(
+                state.quad_to_target_transform,
+                gfx::Transform::translate(at.0, at.1),
+                "at {scale}x"
+            );
+        }
+    }
+
+    /// A tile takes its texels' bytes, its border's too: of two tiles of
+    /// 64 and 63 texels across (63 and 62 their own), the memory for the
+    /// first's and the second's own isn't enough for both.
+    #[test]
+    fn a_tile_takes_its_borders_bytes_too() {
+        let (mut host, _frames) = host();
+        let mut list = DisplayItemList::new();
+        dots(&mut list, 125.0, 10.0);
+        list.finalize();
+        host.set_root_layer(PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(125.0, 10.0),
+            display_list: Arc::new(list),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        });
+        host.set_tile_memory_limit((64 + 62) * 10 * 4);
+        viewport(&mut host);
+        host.composite();
+        let prepared = host.host_impl().tiles_prepared();
+        assert_eq!((prepared.rastered, prepared.over_budget), (1, 1));
+    }
+
+    /// A new snapshot damages the texture layer's bounds at the device's
+    /// scale.
+    #[test]
+    fn a_texture_layers_damage_is_at_the_devices_scale() {
+        let (mut host, frames) = host();
+        with_texture(&mut host, texture_layer(snapshot([0, 0, 255, 255])));
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
+        host.composite();
+        with_texture(&mut host, texture_layer(snapshot([255, 0, 0, 255])));
+        host.composite();
+        assert_eq!(
+            damage(&frames.lock().unwrap()[1]),
+            RectF::new(20.0, 40.0, 8.0, 4.0)
+        );
     }
 }

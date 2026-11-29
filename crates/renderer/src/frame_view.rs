@@ -3851,7 +3851,10 @@ mod tests {
             .iter()
             .find(|node| node.scroll == Some(element))
             .expect("composited");
-        assert_eq!(translation.offset, PointF::new(200.0, 0.0));
+        assert_eq!(
+            translation.matrix.as_translation(),
+            Some(PointF::new(200.0, 0.0))
+        );
         let document_node = page.view.document_node;
         page.view
             .scroll_to(document_node, container, PointF::new(-30.0, 0.0));

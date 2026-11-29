@@ -8,7 +8,7 @@ use compositor_paint::{
     GradientShaderKind, ImageFilter, LayerFlags, LineCap, LineJoin, PaintFlags, PaintOp,
     PaintShader, ShaderImage, TileMode, TiledShader,
 };
-use gfx::{Color, FillRule, FontData, ImageData, PointF, RectF, Size, Transform};
+use gfx::{Color, FillRule, FontData, ImageData, PointF, RectF, Size, Transform, Vector2dF};
 
 use crate::{PlaybackParams, RasterCache};
 
@@ -36,7 +36,7 @@ fn draw_with(cache: &RasterCache, image: ImageData, dst: RectF, size: Size) -> c
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, size.width as f32, size.height as f32),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         cache,
@@ -60,7 +60,7 @@ fn red_blue(src: Option<RectF>, dst: RectF, filter: FilterQuality, alpha: u8) ->
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, 8.0, 4.0),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::TRANSPARENT,
         },
         &RasterCache::default(),
@@ -156,7 +156,7 @@ fn played(ops: Vec<PaintOp>, width: f32, height: f32) -> crate::Bitmap {
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, width, height),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::TRANSPARENT,
         },
         &RasterCache::default(),
@@ -501,7 +501,7 @@ fn fill_with(shader: impl Into<PaintShader>, rect: RectF, size: Size) -> crate::
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, size.width as f32, size.height as f32),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -587,7 +587,7 @@ fn a_shadow_is_blurred_and_clipped_to_its_side_of_the_box() {
             &list,
             &PlaybackParams {
                 content_rect: RectF::new(0.0, 0.0, 60.0, 60.0),
-                contents_scale: 1.0,
+                contents_scale: Vector2dF::new(1.0, 1.0),
                 clear_color: Color::WHITE,
             },
             &RasterCache::default(),
@@ -652,7 +652,7 @@ fn dashes_leave_gaps_and_dots_are_round() {
             &list,
             &PlaybackParams {
                 content_rect: RectF::new(0.0, 0.0, 40.0, 10.0),
-                contents_scale: 1.0,
+                contents_scale: Vector2dF::new(1.0, 1.0),
                 clear_color: Color::WHITE,
             },
             &RasterCache::default(),
@@ -690,7 +690,7 @@ fn play(ops: Vec<PaintOp>, width: f32, height: f32) -> crate::Bitmap {
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, width, height),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -970,7 +970,7 @@ fn a_clipped_op_draws_only_inside_its_polygon() {
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, 20.0, 20.0),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -998,7 +998,7 @@ fn a_ring_with_a_clip_draws_only_inside_the_polygon() {
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, 40.0, 40.0),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -1444,7 +1444,7 @@ fn ahem_square(at: PointF, rotation: Option<f32>, flags: PaintFlags) -> crate::B
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, 40.0, 40.0),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -1891,7 +1891,7 @@ fn one_of_everything_is_drawn() {
             &list,
             &PlaybackParams {
                 content_rect: RectF::new(x, y, 64.0, 64.0),
-                contents_scale: scale,
+                contents_scale: Vector2dF::new(scale, scale),
                 clear_color: Color::WHITE,
             },
             &RasterCache::default(),
@@ -1916,7 +1916,7 @@ fn seam(ops: Vec<PaintOp>, side: u32, tile: u32, scale: f32) -> (u8, (u32, u32))
             &list,
             &PlaybackParams {
                 content_rect: RectF::new(x as f32, y as f32, size as f32, size as f32),
-                contents_scale: scale,
+                contents_scale: Vector2dF::new(scale, scale),
                 clear_color: Color::WHITE,
             },
             &cache,
@@ -2320,7 +2320,7 @@ fn draws_a_face_after_the_first_of_a_collection() {
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, 24.0, 24.0),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -2355,7 +2355,7 @@ fn drawn_bounds(run: &gfx::GlyphRun) -> [f32; 4] {
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, 200.0, 200.0),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -2528,7 +2528,7 @@ fn an_image_made_much_smaller_is_its_pixels_averaged() {
             &list,
             &PlaybackParams {
                 content_rect: RectF::new(0.0, 0.0, 4.0, 4.0),
-                contents_scale: 1.0,
+                contents_scale: Vector2dF::new(1.0, 1.0),
                 clear_color: Color::WHITE,
             },
             &RasterCache::default(),
@@ -2565,7 +2565,7 @@ fn an_image_made_much_smaller_is_its_pixels_averaged() {
         &list,
         &PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, 4.0, 4.0),
-            contents_scale: 1.0,
+            contents_scale: Vector2dF::new(1.0, 1.0),
             clear_color: Color::WHITE,
         },
         &RasterCache::default(),
@@ -2585,7 +2585,7 @@ fn a_part_and_a_pattern_of_an_image_made_smaller_are_from_its_level() {
             &list_of(vec![op]),
             &PlaybackParams {
                 content_rect: RectF::new(0.0, 0.0, 8.0, 8.0),
-                contents_scale: 1.0,
+                contents_scale: Vector2dF::new(1.0, 1.0),
                 clear_color: Color::WHITE,
             },
             &RasterCache::default(),
@@ -2652,7 +2652,7 @@ fn red_tile() -> DisplayItemList {
 fn tile_params(clear_color: Color) -> PlaybackParams {
     PlaybackParams {
         content_rect: RectF::new(0.0, 0.0, 4.0, 2.0),
-        contents_scale: 1.0,
+        contents_scale: Vector2dF::new(1.0, 1.0),
         clear_color,
     }
 }
@@ -2785,7 +2785,7 @@ fn a_panic_of_vellos_is_caught() {
     let all: Vec<usize> = (0..list.ops().len()).collect();
     let params = PlaybackParams {
         content_rect: RectF::new(0.0, 0.0, 20.0, 20.0),
-        contents_scale: 1.0,
+        contents_scale: Vector2dF::new(1.0, 1.0),
         clear_color: Color::WHITE,
     };
     let red = [255, 0, 0, 255];
@@ -2922,7 +2922,7 @@ fn cpu_only(ops: Vec<PaintOp>) -> crate::CpuOnly {
     let all: Vec<usize> = (0..list.ops().len()).collect();
     let params = PlaybackParams {
         content_rect: RectF::new(0.0, 0.0, 32.0, 32.0),
-        contents_scale: 1.0,
+        contents_scale: Vector2dF::new(1.0, 1.0),
         clear_color: Color::WHITE,
     };
     let mut pixels = Vec::new();

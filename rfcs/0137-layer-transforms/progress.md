@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a. protocol 和 Viz 會畫帶矩陣的 quad（`gfx` 的方法、`SharedQuadState` 的 `quad_to_target_transform` 和 `quad_layer_rect`、aggregator 接起矩陣、`WgpuRenderer` 的齊次座標、取樣和 per-edge AA） | 做完 | 2026-11-29 |
-| 1b. compositor 的矩陣、raster 比例、tile 的邊框和 clip | 未開始 | |
+| 1b. compositor 的矩陣、raster 比例、tile 的邊框和 clip（`TransformNode` 的矩陣和 `to_document`、quad 在 content 空間、二維的理想 raster 比例和 `raster` 的參數、tile 的 border texel、clip 的分類和裁 quad、可見範圍和 interest rect 反向對應） | 做完 | 2026-11-29 |
 | 2. 轉過、縮放的捲動容器和 canvas 成為 layer | 未開始 | |
 
 ## 驗收
@@ -22,6 +22,11 @@
 | aggregator：嵌入的 surface 的 quad 的矩陣接在嵌入它的 quad 的矩陣和位置之後，`rect` 留在自己的空間，`quad_layer_rect` 跟著，clip 對應過去 | `cargo test -p viz --lib -- surface_aggregator::` |
 | `CompositorFrame::check` 不檢查矩陣（NaN、無限大、不可逆的都不是壞訊息） | `cargo test -p protocol --lib -- viz::tests::odd_coordinates_can_be_right` |
 | compositor 照舊送 identity：畫面不變 | `python3 scripts/test.py reftest` |
+| `gfx`：`Vector2dF`、`scale_components_2d`（轉了也是兩軸的長度）、`RRectF::map`（縮放、翻轉、四分之一圈時角跟著，其他的轉不行） | `cargo test -p gfx --lib -- scale_components rounded_rect` |
+| `raster` 和 `compositor_paint` 的比例是兩軸的：拉伸只在那一軸、tile 找得到它畫的 op；單色的判斷照兩軸的比例 | `cargo test -p raster --lib -- a_scale_along_each_axis`、`cargo test -p compositor_paint --lib -- a_tile_is_of_one_color_at_a_scale` |
+| compositor 的 property tree：矩陣接在 parent 的之後、捲動接在節點的矩陣之後；只平移的一串照原本的順序加；clip 照誰的軸分類（document 的 scissor、layer 的裁 quad、四分之一圈也是 document 的、縮放的圓角） | `cargo test -p compositor --lib -- property_trees::tests::a_nodes_space property_trees::tests::a_clip_is_drawn` |
+| compositor 畫 frame：轉過的 layer 的 quad 在 content 空間、矩陣、`quad_layer_rect`；縮放的照兩軸的比例 raster；raster 比例的上下限；壓扁的不畫、不建 tile；轉過的長 layer 只有 viewport 附近的 tile；轉過的 damage；tile 的 border 是鄰居的像素、碰到 border 的 invalidation 兩個 tile 都重新 raster；轉過的捲動容器的 clip 裁掉 quad 和 layer rect、捲動時跟著 | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::a_turned layer_tree_host_impl::tests::a_scaled layer_tree_host_impl::tests::a_layers_raster_scale layer_tree_host_impl::tests::a_layer_scaled_to_nothing layer_tree_host_impl::tests::a_tiles_border` |
+| tile 加了邊框、quad 改在 content 空間之後畫面不變（只平移的 layer 照舊對齊像素、取最近點） | `python3 scripts/test.py reftest`、`python3 scripts/test.py scenarios` |
 
 ## 做過的檢查
 
@@ -33,3 +38,17 @@
 - **mutation test**（`mutants-1a.toml`，25 個，全部抓到）：`gfx` 的軸對齊（四分之一圈、skew）、可逆（無限大）、`map_vector`（加上平移）；`WgpuRenderer` 的不可逆的照畫、轉過的當成只平移、平移半個像素當成整數、tile 的內邊反鋸齒（左邊一個、全部一個：`a_turned_layers_tiles_meet_without_a_seam` 抓到）、邊不往外推、x 的距離用錯的邊、左邊的距離反向、沒反鋸齒的邊也有距離、外推的 texture 座標沒照 texture 縮放、邊上的像素沒蓋一半（`a_layer_moved_by_part_of_a_pixel_covers_the_pixels_it_crosses_in_part`）、shader 只看左、上兩個邊、拉伸的 texture 一律最近點、大小不同的當成 1:1、頂點的 w 不是 1；aggregator 的矩陣沒接、沒移到 quad 的位置、clip 沒對應、surface 的 clip 不在 quad 畫的地方、丟掉 `quad_layer_rect`、圓角的 clip 沒移。寫 spec 時發現原本的測試抓不到「x 的距離用錯的邊」（轉過和縮放的都是等比例的）和 shader 的覆蓋率差半個像素，補了 `a_stretched_quads_edges_go_out_half_a_pixel_each_way` 和半個像素的像素測試。拿掉「降成最近點」的判斷（一律雙線性）畫出來的一樣，沒有放進 spec，記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」。
 - **跑過的**：`cargo test -p gfx -p protocol -p viz -p compositor` 全過（`gfx` 25，`protocol` 20 + 13，`viz` 73，`compositor` 137）；`viz` 的 `drawing_tests` 也在 `MACHOPO_GPU_ADAPTER=cpu` 跑過（30）；`cargo clippy -p gfx -p protocol -p viz -p compositor --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs；`python3 scripts/test.py reftest`（152，0 個非預期的結果）。
 - **視窗**：改了 `WgpuRenderer`（視窗那一層）：`python3 scripts/test.py scenarios`（99 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，75 次，0 失敗；`pipe --window` 通過），看過 `target/automation-results/` 的截圖（`rounded` 的圓角捲動容器、Browser 的 UI 和以前一樣）。
+
+### 第 1b 段（2026-11-29，Linux）
+
+- **新的測試**：`gfx` 的 `scale_components_are_the_lengths_the_axes_map_to`、`a_rounded_rect_maps_where_the_axes_are_kept`；`raster` 的 `a_scale_along_each_axis_stretches_along_each`；`compositor_paint` 的 `a_tile_is_of_one_color_at_a_scale_along_each_axis`；compositor 的 `property_trees::tests` 2 個（矩陣和捲動的順序、clip 照誰的軸分類）、`layer_tree_host_impl::tests` 12 個（轉過的 layer 的矩陣和 `quad_layer_rect`、縮放的照兩軸 raster、raster 比例的上下限、壓扁的不畫、轉過的長 layer 的 tile、轉過的 damage、tile 的 border 和 invalidation、轉過的捲動容器的 clip 裁 quad、小數位置的 layer 對齊像素、tile 照 texel 算記憶體、texture layer 在 2x 的 damage），tiling 的測試加上 `tiles_in` 在 tile 邊上的情況。
+- **改了的測試**：tile 有了邊框，64 的 tile 相隔 62：記憶體和 tile 數的測試把 layer 和 viewport 改成合乎新格子的大小（250 寬的 layer 四個 tile、249×124 的 viewport 兩排，每個 tile 的 texel 照舊 64×64），其他的照新的格子改數字；quad 在 content 空間，看位置的測試改用 `drawn_at`（照矩陣對應過去）、看「被 clip 的 quad」的改看 `clip_rect`（每個 layer 都有自己的 state 了）；tile 的 quad 要雙線性取樣，看 `nearest_neighbor` 的 texture layer 測試改看矩陣是不是整數的平移。單色的 tile 的測試：border 讓相鄰的 tile 也碰到填色，紅色那一欄旁邊的 tile 照樣 raster。
+- **mutation test**（`mutants-1b.toml`，38 個）：第一輪 34 個抓到、4 個沒抓到，補了測試之後都抓到：
+  - 平移的 clip 沒移：現有的測試的 clip 都在沒平移的空間（只有圓角的那個看了），`a_rounded_container_layers_quads_carry_its_corners` 加上 `clip_rect`。
+  - 只平移的 layer 沒對齊像素：容器的捲動位移在 `drawn_scroll_offsets` 就對齊了，原本就沒有測試碰到 layer 本身在小數位置的情況，補了 `a_layer_only_moved_is_drawn_on_whole_pixels`。
+  - tile 照 bounds 算記憶體：記憶體的測試裡 bounds 和 texel 只差一點，結果一樣，補了 `a_tile_takes_its_borders_bytes_too`。
+  - texture layer 的 content 在 1x：那個比例只在 damage 用到，原本的測試都在 1x，補了 `a_texture_layers_damage_is_at_the_devices_scale`。
+  - 抓到的：`gfx` 的長度、縮放分量、圓角矩形（轉了不拒絕、翻轉的角、四分之一圈的半徑）；`raster` 找 op 和播放、`compositor_paint` 的單色判斷用錯的軸；property tree 的矩陣順序、clip 的分類（轉過的當成軸對齊、layer 的軸的沒對應、圓角沒對應或沒移）；compositor 的轉過的 layer 沒縮回 raster 比例、沒乘裝置比例、raster 比例的上下限和上限（五倍、最小、10000、`i32`）、tile 的邊框（沒有、數錯、往前、左邊沒有、`tiles_in` 的頭尾）、border 上的 invalidation、texture 座標、raster 沒有 border、quad 沒裁、layer rect 沒裁、可見範圍和 interest rect 沒對應、damage 沒對應。
+- **跑過的**：`cargo test -p gfx -p raster -p compositor_paint -p compositor -p viz -p protocol -p renderer` 全過（compositor 150）；`cargo clippy -p gfx -p raster -p compositor_paint -p compositor -p viz -p renderer --all-targets -- -D warnings`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans；`python3 scripts/test.py reftest`（152，0 個非預期的結果）；`python3 scripts/test.py scenarios`（99 次，0 失敗）。
+- **第 1 段做完時**：`cargo test --workspace --no-fail-fast` 5183 通過、0 失敗、1 忽略；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`。
+- **第 1 段的驗收**：`python3 scripts/test.py scenarios --window`（Wayland，75 次，0 失敗；`pipe --window` 通過），看過 `target/automation-results/` 的截圖（`canvas`、`rounded`、Browser 的 UI 和以前一樣）。

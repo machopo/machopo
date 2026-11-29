@@ -109,6 +109,25 @@ impl PointF {
     }
 }
 
+/// Floating point vector (`gfx::Vector2dF`): an arrow, or a scale along
+/// each axis.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Vector2dF {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vector2dF {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    /// How long it is (`gfx::Vector2dF::Length`).
+    pub fn length(&self) -> f32 {
+        self.x.hypot(self.y)
+    }
+}
+
 /// Integer rectangle in physical pixels (`gfx::Rect`): where something sits
 /// whole pixels apart, so its edges never fall between two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -307,6 +326,46 @@ impl RRectF {
             rect: self.rect.offset(dx, dy),
             radii: self.radii,
         }
+    }
+
+    /// Mapped by `t`, if that keeps it a rounded rect: `t` keeps the axes
+    /// (as Skia's `SkRRect::transform` takes only a matrix that keeps a
+    /// rect a rect). Each corner's radii are scaled along the sides they
+    /// lie on, and go with the corner where a quarter turn or a flip puts
+    /// it.
+    pub fn map(&self, t: &Transform) -> Option<RRectF> {
+        if !t.preserves_2d_axis_alignment() {
+            return None;
+        }
+        let rect = t.map_rect(self.rect);
+        let r = self.rect;
+        let corners = [
+            PointF::new(r.x, r.y),
+            PointF::new(r.right(), r.y),
+            PointF::new(r.right(), r.bottom()),
+            PointF::new(r.x, r.bottom()),
+        ];
+        let mut radii = [SizeF::new(0.0, 0.0); 4];
+        for (corner, radius) in corners.into_iter().zip(self.radii) {
+            let p = t.map_point(corner);
+            let left = (p.x - rect.x).abs() <= (p.x - rect.right()).abs();
+            let top = (p.y - rect.y).abs() <= (p.y - rect.bottom()).abs();
+            let to = match (left, top) {
+                (true, true) => 0,
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, false) => 3,
+            };
+            // A quarter turn lays the x radius along y: one of each
+            // pair is 0.
+            let along_x = t.map_vector(Vector2dF::new(radius.width, 0.0));
+            let along_y = t.map_vector(Vector2dF::new(0.0, radius.height));
+            radii[to] = SizeF::new(
+                along_x.x.abs() + along_y.x.abs(),
+                along_x.y.abs() + along_y.y.abs(),
+            );
+        }
+        Some(RRectF { rect, radii })
     }
 
     /// The rect inside by these widths (top, right, bottom, left), each
@@ -681,11 +740,20 @@ impl Transform {
         PointF::new(a * p.x + c * p.y + e, b * p.x + d * p.y + f)
     }
 
-    /// `v`, a vector (an arrow from the origin), mapped: the translation
-    /// left out (`gfx::Transform::MapVector`).
-    pub fn map_vector(&self, v: PointF) -> PointF {
+    /// `v` mapped: the translation left out (`gfx::Transform::MapVector`).
+    pub fn map_vector(&self, v: Vector2dF) -> Vector2dF {
         let [a, b, c, d, ..] = self.0;
-        PointF::new(a * v.x + c * v.y, b * v.x + d * v.y)
+        Vector2dF::new(a * v.x + c * v.y, b * v.x + d * v.y)
+    }
+
+    /// How much it scales along each axis: the lengths a unit along x and
+    /// a unit along y map to (cc's `ComputeTransform2dScaleComponents`),
+    /// whatever turns them.
+    pub fn scale_components_2d(&self) -> Vector2dF {
+        Vector2dF::new(
+            self.map_vector(Vector2dF::new(1.0, 0.0)).length(),
+            self.map_vector(Vector2dF::new(0.0, 1.0)).length(),
+        )
     }
 
     /// The bounding box of `rect` mapped.
@@ -1494,8 +1562,8 @@ mod tests {
         assert!(Transform::translate(0.0, 0.0).is_identity());
         let v = Transform::translate(1e9, 5.0)
             .then(&Transform::scale(2.0, 3.0))
-            .map_vector(PointF::new(1.0, 1.0));
-        assert_eq!(v, PointF::new(2.0, 3.0));
+            .map_vector(Vector2dF::new(1.0, 1.0));
+        assert_eq!(v, Vector2dF::new(2.0, 3.0));
     }
 
     /// Scales, translations and quarter turns keep a rect's sides on the
@@ -1519,6 +1587,65 @@ mod tests {
         ] {
             assert!(!lost.preserves_2d_axis_alignment(), "{lost:?}");
         }
+    }
+
+    /// The scale along each axis, whatever turns it.
+    #[test]
+    fn scale_components_are_the_lengths_the_axes_map_to() {
+        let turned = Transform::rotate(30.0).then(&Transform::scale(2.0, 3.0));
+        let scales = turned.scale_components_2d();
+        assert!(
+            (scales.x - 2.0).abs() < 1e-6 && (scales.y - 3.0).abs() < 1e-6,
+            "{scales:?}"
+        );
+        let skewed = Transform::translate(5.0, 0.0).then(&Transform::skew(45.0, 0.0));
+        let scales = skewed.scale_components_2d();
+        assert!((scales.x - 1.0).abs() < 1e-6, "{scales:?}");
+        assert!((scales.y - 2.0_f32.sqrt()).abs() < 1e-6, "{scales:?}");
+        assert_eq!(
+            Transform::scale(-2.0, 0.5).scale_components_2d(),
+            Vector2dF::new(2.0, 0.5)
+        );
+    }
+
+    /// A rounded rect scaled, flipped or turned a quarter is one still,
+    /// its corners' radii with them; turned otherwise it isn't.
+    #[test]
+    fn a_rounded_rect_maps_where_the_axes_are_kept() {
+        let rrect = RRectF {
+            rect: RectF::new(0.0, 0.0, 40.0, 20.0),
+            radii: [
+                SizeF::new(1.0, 2.0),
+                SizeF::new(3.0, 4.0),
+                SizeF::new(5.0, 6.0),
+                SizeF::new(7.0, 8.0),
+            ],
+        };
+        let scaled = rrect.map(&Transform::translate(10.0, 0.0).then(&Transform::scale(2.0, 0.5)));
+        assert_eq!(
+            scaled,
+            Some(RRectF {
+                rect: RectF::new(10.0, 0.0, 80.0, 10.0),
+                radii: [
+                    SizeF::new(2.0, 1.0),
+                    SizeF::new(6.0, 2.0),
+                    SizeF::new(10.0, 3.0),
+                    SizeF::new(14.0, 4.0),
+                ],
+            })
+        );
+        // Flipped across: left and right corners swap.
+        let flipped = rrect.map(&Transform::scale(-1.0, 1.0)).unwrap();
+        assert_eq!(flipped.rect, RectF::new(-40.0, 0.0, 40.0, 20.0));
+        assert_eq!(flipped.radii[0], SizeF::new(3.0, 4.0));
+        assert_eq!(flipped.radii[1], SizeF::new(1.0, 2.0));
+        // A quarter turn clockwise: the top left goes top right, its x
+        // radius down.
+        let turned = rrect.map(&Transform::rotate(90.0)).unwrap();
+        assert_eq!(turned.rect, RectF::new(-20.0, 0.0, 20.0, 40.0));
+        assert_eq!(turned.radii[1], SizeF::new(2.0, 1.0));
+        assert_eq!(turned.radii[0], SizeF::new(8.0, 7.0));
+        assert_eq!(rrect.map(&Transform::rotate(10.0)), None);
     }
 
     /// One that flattens the plane, or whose scale isn't a number, has no

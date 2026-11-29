@@ -3,16 +3,16 @@
 //! what the compositor may scroll, and where. The renderer builds them from
 //! paint's (Blink's `PropertyTreeManager`).
 //!
-//! Only scroll containers become layers, and only those that are merely
-//! translated, so a transform node is an offset. The scroll offsets of
-//! those containers are applied here rather than painted: a container's
-//! scroll translation node moves its content by its element's offset, so
-//! scrolling it, on either thread, changes no display list.
+//! A transform node is paint's 2D matrix. The scroll offsets of the
+//! containers that are layers are applied here rather than painted: a
+//! container's scroll translation node moves its content by its
+//! element's offset, so scrolling it, on either thread, changes no
+//! display list.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gfx::{PointF, RRectF, RectF, SizeF};
+use gfx::{PointF, RRectF, RectF, SizeF, Transform};
 
 use crate::ScrollNode;
 use crate::proxy_impl::InputAttribution;
@@ -40,12 +40,15 @@ pub struct ClipNodeId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScrollNodeId(pub usize);
 
-/// `cc::TransformNode`, translations only.
+/// `cc::TransformNode`: a 2D matrix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransformNode {
     pub parent: Option<TransformNodeId>,
-    /// Where this node's space is in its parent's, CSS px.
-    pub offset: PointF,
+    /// Maps this node's space into its parent's, CSS px (cc's
+    /// `to_parent`). A scroll translation or a sticky box's translation
+    /// only moves (paint makes no node that turns and scrolls or sticks),
+    /// and moves on by its offset.
+    pub matrix: Transform,
     /// A scroll container's scroll translation: its content also moves up
     /// and left by that element's scroll offset.
     pub scroll: Option<ElementId>,
@@ -201,6 +204,25 @@ pub struct StickyRegions {
     pub wheel_event_handler_region: Arc<[RectF]>,
 }
 
+/// How a layer's clips are drawn: what cc draws without a render surface
+/// (Blink's `PropertyTreeManager` asks for one, `kClipAxisAlignment` or
+/// `kRoundedCorner`, for the rest, which paint makes no layer of).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct DrawClips {
+    /// What the clips that keep the axes in the document leave, there,
+    /// CSS px: Viz's scissor (cc's `clip_rect`), once in its pixels.
+    pub(crate) rect: Option<RectF>,
+    /// What those that don't, but keep them with the layer, leave, in the
+    /// layer's space (CSS px, from its origin): its quads are cut to it,
+    /// which cc has no need of (it draws such a clip into a render
+    /// surface of its own axes).
+    pub(crate) in_layer: Option<RectF>,
+    /// The rounded one, where it is in the document, CSS px: paint makes
+    /// only layers under one at most that keeps the axes (Viz's fast
+    /// rounded corners), so there is one at most (the innermost, if not).
+    pub(crate) rounded: Option<RRectF>,
+}
+
 /// What a wheel at a point is for (cc's `ScrollTree` hit test, with
 /// `InputHandler`'s main thread hit test).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +242,7 @@ impl Default for PropertyTrees {
         Self {
             transform: vec![TransformNode {
                 parent: None,
-                offset: PointF::new(0.0, 0.0),
+                matrix: Transform::IDENTITY,
                 scroll: None,
                 sticky: None,
             }],
@@ -241,26 +263,41 @@ impl Default for PropertyTrees {
 }
 
 impl PropertyTrees {
-    /// Where `node`'s origin is in the document, CSS px, each container
-    /// scrolled by its offset in `offsets`: those drawn, which the caller
-    /// has snapped to device pixels.
-    pub(crate) fn position(&self, mut node: TransformNodeId, offsets: &ScrollOffsets) -> PointF {
-        let mut at = PointF::new(0.0, 0.0);
+    /// What maps `node`'s space into the document's, CSS px, each
+    /// container scrolled by its offset in `offsets` and each sticky box
+    /// stuck (cc's `TransformTree::ToScreen`, before the device scale):
+    /// those drawn. Where the nodes only move things, the offsets add up
+    /// in the same order every time (each node's, its scroll's, its
+    /// sticky box's), so a layer only moved lands on the same pixels.
+    pub(crate) fn to_document(
+        &self,
+        mut node: TransformNodeId,
+        offsets: &ScrollOffsets,
+    ) -> Transform {
+        let mut to = Transform::IDENTITY;
         loop {
             let n = &self.transform[node.0];
-            at = PointF::new(at.x + n.offset.x, at.y + n.offset.y);
+            to = n.matrix.then(&to);
             if let Some(scroll) = n.scroll.and_then(|element| offsets.get(&element)) {
-                at = PointF::new(at.x - scroll.x, at.y - scroll.y);
+                to = Transform::translate(-scroll.x, -scroll.y).then(&to);
             }
             if let Some(sticky) = &n.sticky {
                 let by = sticky.snapped(self.sticky_offset(node, offsets));
-                at = PointF::new(at.x + by.x, at.y + by.y);
+                to = Transform::translate(by.x, by.y).then(&to);
             }
             match n.parent {
                 Some(parent) => node = parent,
-                None => return at,
+                None => return to,
             }
         }
+    }
+
+    /// Where `node`'s origin is in the document, CSS px, the containers
+    /// at `offsets`. Input finds where it is by it: what is under it is
+    /// only moved (paint makes no layer of what turns or scales).
+    pub(crate) fn position(&self, node: TransformNodeId, offsets: &ScrollOffsets) -> PointF {
+        self.to_document(node, offsets)
+            .map_point(PointF::new(0.0, 0.0))
     }
 
     /// How far the sticky box of translation `node` moves with the
@@ -413,28 +450,61 @@ impl PropertyTrees {
         InputAttribution::TargetedFrame(top.frame.map(|f| attribution.frames[f].document))
     }
 
-    /// The rounded one of `clip` and the clips around it, where it is in
-    /// the document, CSS px; `None` if none is rounded. Paint makes only
-    /// scroll containers under at most one rounded clip layers, so there
-    /// is one at most (the innermost, if not).
-    pub(crate) fn rounded_clip(
+    /// How `clip` and the clips around it are drawn for a layer whose
+    /// space `layer` maps into the document's (CSS px), the containers at
+    /// `offsets`. One that neither keeps the axes in the document nor with
+    /// the layer, or a rounded one that doesn't keep them in the
+    /// document, isn't one paint makes a layer under: a debug build
+    /// stops, and else it is drawn as its bounds (in the document) or not
+    /// rounded.
+    pub(crate) fn draw_clips(
         &self,
         mut clip: ClipNodeId,
+        layer: &Transform,
         offsets: &ScrollOffsets,
-    ) -> Option<RRectF> {
+    ) -> DrawClips {
+        let mut out = DrawClips::default();
+        let to_layer = layer.inverse();
+        let add = |to: &mut Option<RectF>, rect: RectF| {
+            *to = Some(to.map_or(rect, |o| o.intersect(&rect)));
+        };
         loop {
             let node = &self.clip[clip.0];
             if let Some(rect) = node.rect {
+                let to_document = self.to_document(node.transform, offsets);
+                // Only moved, as most are: moved exactly, its size kept.
+                let moved = to_document.as_translation();
+                let in_document = || match moved {
+                    Some(at) => rect.offset(at.x, at.y),
+                    None => to_document.map_rect(rect),
+                };
+                if to_document.preserves_2d_axis_alignment() {
+                    add(&mut out.rect, in_document());
+                } else if let Some(in_layer) = to_layer
+                    .map(|to_layer| to_layer.then(&to_document))
+                    .filter(Transform::preserves_2d_axis_alignment)
+                {
+                    add(&mut out.in_layer, in_layer.map_rect(rect));
+                } else {
+                    debug_assert!(false, "a layer under a clip that keeps no axes: {node:?}");
+                    add(&mut out.rect, in_document());
+                }
                 let rrect = RRectF {
                     rect,
                     radii: node.radii,
                 };
-                if !rrect.is_rect() {
-                    let at = self.position(node.transform, offsets);
-                    return Some(rrect.offset(at.x, at.y));
+                if out.rounded.is_none() && !rrect.is_rect() {
+                    out.rounded = match moved {
+                        Some(at) => Some(rrect.offset(at.x, at.y)),
+                        None => rrect.map(&to_document),
+                    };
+                    debug_assert!(out.rounded.is_some(), "a rounded clip turned: {node:?}");
                 }
             }
-            clip = node.parent?;
+            match node.parent {
+                Some(parent) => clip = parent,
+                None => return out,
+            }
         }
     }
 
@@ -505,13 +575,13 @@ mod tests {
         let mut trees = PropertyTrees::default();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            offset: PointF::new(10.0, 20.0),
+            matrix: Transform::translate(10.0, 20.0),
             scroll: None,
             sticky: None,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
-            offset: PointF::new(0.0, 0.0),
+            matrix: Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
         });
@@ -691,7 +761,7 @@ mod tests {
     ) -> TransformNodeId {
         trees.transform.push(TransformNode {
             parent: Some(parent),
-            offset: PointF::new(0.0, 0.0),
+            matrix: Transform::IDENTITY,
             scroll: None,
             sticky: Some(StickyPositionConstraint {
                 scroller,
@@ -1046,6 +1116,116 @@ mod tests {
         assert_eq!(
             trees.frame_attribution(PointF::new(210.0, 305.0), &scroll),
             child
+        );
+    }
+
+    /// A node's matrix is after its parent's, its scroll offset moving its
+    /// own space; a chain of offsets only adds up as before.
+    #[test]
+    fn a_nodes_space_maps_through_its_matrices_and_scroll() {
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::translate(10.0, 0.0).then(&Transform::scale(2.0, 2.0)),
+            scroll: None,
+            sticky: None,
+        });
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: Transform::IDENTITY,
+            scroll: Some(ElementId(7)),
+            sticky: None,
+        });
+        let offsets = ScrollOffsets::from([(ElementId(7), PointF::new(0.0, 5.0))]);
+        let to = trees.to_document(TransformNodeId(2), &offsets);
+        // Up 5 in the scaled space, then scaled, then moved.
+        assert_eq!(to.map_point(PointF::new(1.0, 1.0)), PointF::new(12.0, -8.0));
+        assert_eq!(
+            trees.position(TransformNodeId(2), &offsets),
+            PointF::new(10.0, -10.0)
+        );
+        // Offsets alone: the sum, in the order they always were added in.
+        let moved = container();
+        let offsets = ScrollOffsets::from([(ElementId(7), PointF::new(0.1, 0.2))]);
+        let to = moved.to_document(TransformNodeId(2), &offsets);
+        assert_eq!(
+            to.as_translation(),
+            Some(PointF::new(10.0 - 0.1, 20.0 - 0.2))
+        );
+    }
+
+    /// A layer turned in a container turned with it: the container's clip
+    /// isn't on the document's axes but is on the layer's, so the layer's
+    /// quads are cut to it there; a clip of the document's stays a rect of
+    /// the document's (Viz's scissor), and a rounded one of a space only
+    /// scaled is its corners scaled.
+    #[test]
+    fn a_clip_is_drawn_by_whose_axes_it_keeps() {
+        let mut trees = PropertyTrees::default();
+        let turned = Transform::translate(100.0, 0.0).then(&Transform::rotate(30.0));
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: turned,
+            scroll: None,
+            sticky: None,
+        });
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: Transform::IDENTITY,
+            scroll: Some(ElementId(7)),
+            sticky: None,
+        });
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::scale(2.0, 2.0),
+            scroll: None,
+            sticky: None,
+        });
+        // The document's, the container's (turned), a rounded one scaled.
+        for (parent, transform, rect, radius) in [
+            (0, 0, RectF::new(0.0, 0.0, 300.0, 200.0), 0.0),
+            (1, 1, RectF::new(0.0, 0.0, 80.0, 30.0), 0.0),
+            (1, 3, RectF::new(0.0, 0.0, 100.0, 100.0), 5.0),
+        ] {
+            trees.clip.push(ClipNode {
+                parent: Some(ClipNodeId(parent)),
+                transform: TransformNodeId(transform),
+                rect: Some(rect),
+                radii: [SizeF::new(radius, radius); 4],
+            });
+        }
+        let offsets = ScrollOffsets::from([(ElementId(7), PointF::new(0.0, 10.0))]);
+        // The layer: the container's content, scrolled 10 down.
+        let layer = trees.to_document(TransformNodeId(2), &offsets);
+        let clips = trees.draw_clips(ClipNodeId(2), &layer, &offsets);
+        assert_eq!(clips.rect, Some(RectF::new(0.0, 0.0, 300.0, 200.0)));
+        let cut = clips.in_layer.unwrap();
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(
+            near(cut.x, 0.0)
+                && near(cut.y, 10.0)
+                && near(cut.width, 80.0)
+                && near(cut.height, 30.0),
+            "{cut:?}"
+        );
+        assert_eq!(clips.rounded, None);
+        // A quarter turn keeps the document's axes: its clip is a rect of
+        // the document's.
+        trees.transform[1].matrix = Transform::translate(100.0, 0.0).then(&Transform::rotate(90.0));
+        let layer = trees.to_document(TransformNodeId(2), &offsets);
+        let clips = trees.draw_clips(ClipNodeId(2), &layer, &offsets);
+        assert_eq!(clips.rect, Some(RectF::new(70.0, 0.0, 30.0, 80.0)));
+        assert_eq!(clips.in_layer, None);
+        // Under the rounded one (in the document's clip): in the document,
+        // scaled, its corners with it; its rect a rect of the document's.
+        let clips = trees.draw_clips(ClipNodeId(3), &layer, &offsets);
+        assert_eq!(clips.rect, Some(RectF::new(0.0, 0.0, 200.0, 200.0)));
+        assert_eq!(
+            clips.rounded,
+            Some(RRectF {
+                rect: RectF::new(0.0, 0.0, 200.0, 200.0),
+                radii: [SizeF::new(10.0, 10.0); 4],
+            })
         );
     }
 }

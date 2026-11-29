@@ -408,7 +408,7 @@ impl<'a> PropertyTreeManager<'a> {
         let out = TransformNodeId(self.out.transform.len());
         self.out.transform.push(TransformNode {
             parent: Some(parent),
-            offset,
+            matrix: gfx::Transform::translate(offset.x, offset.y),
             scroll: self.scrolls.get(&id).copied(),
             sticky,
         });

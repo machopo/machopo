@@ -450,14 +450,19 @@ mod tests {
     impl LayerTreeFrameSink for Viz {
         fn submit_compositor_frame(&mut self, _: LocalSurfaceId, frame: CompositorFrame) {
             let resources = frame.resource_list.iter().map(|r| r.id.0).collect();
+            // The topmost of the quads (of those of a clipped layer), where
+            // they are drawn.
             let top = |clipped: bool| {
                 frame
                     .root_pass()
                     .map(|pass| {
                         pass.quad_list
                             .iter()
-                            .filter(|q| !clipped || q.shared_quad_state != 0)
-                            .map(|q| q.rect.y)
+                            .filter_map(|q| {
+                                let state = pass.shared_quad_state_list[q.shared_quad_state];
+                                (!clipped || state.clip_rect.is_some())
+                                    .then(|| state.quad_to_target_transform.map_rect(q.rect).y)
+                            })
                             .fold(f32::INFINITY, f32::min)
                     })
                     .unwrap_or(f32::INFINITY)
@@ -1120,7 +1125,9 @@ mod tests {
             }
         );
         main_commits_at(&mut s, 50.0);
-        assert_eq!(frame_top(&s.viz.take()), -16.0, "80: 64 + 16, no jump back");
+        // Rows of 64px tiles start 62 apart (less their borders), after
+        // the first's 63: the row at 63 is 17 above 80.
+        assert_eq!(frame_top(&s.viz.take()), -17.0, "80: 63 + 17, no jump back");
         assert_eq!(offset(&s), 80.0);
         assert!(
             s.proxy.needs_begin_frame,
@@ -1349,7 +1356,7 @@ mod tests {
         let mut trees = PropertyTrees::default();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            offset: gfx::PointF::new(0.0, 0.0),
+            matrix: gfx::Transform::IDENTITY,
             scroll: Some(CONTAINER),
             sticky: None,
         });
@@ -1578,11 +1585,12 @@ mod tests {
         s.proxy.begin_frame(args(2));
         s.proxy.begin_main_frame_aborted();
         let sent = s.viz.take();
-        assert_eq!(clipped_top(&sent), -52.0, "the row at 128, from -180");
+        // Rows of 64px tiles start 62 apart, after the first's 63.
+        assert_eq!(clipped_top(&sent), -55.0, "the row at 125, from -180");
         assert_eq!(
             frame_resources(&sent).len(),
             4 + 6,
-            "the page's rows at 0 and 64, the container's at 128, 192 and 256, two tiles each"
+            "the page's rows at 0 and 63, the container's at 125, 187 and 249, two tiles each"
         );
     }
 
@@ -1939,7 +1947,7 @@ mod tests {
         let mut trees = s.proxy.host_impl.active_property_trees();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
-            offset: gfx::PointF::new(0.0, 0.0),
+            matrix: gfx::Transform::IDENTITY,
             scroll: Some(INNER),
             sticky: None,
         });

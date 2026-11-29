@@ -366,11 +366,11 @@ pub(crate) fn playback(
         let (context, resources) =
             slot.get_or_insert_with(|| (RenderContext::new(width, height), Resources::new()));
         context.reset_and_resize(width, height);
-        let scale = f64::from(params.contents_scale);
+        let scale = params.contents_scale;
         let base = Affine::translate((
             -f64::from(params.content_rect.x),
             -f64::from(params.content_rect.y),
-        )) * Affine::scale(scale);
+        )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.y));
         // The two halves of a playback: the scene (paths flattened into
         // strips of coverage), which a GPU renderer builds on the CPU too,
         // and the render (pixels filled and blended), which it doesn't.

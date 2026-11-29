@@ -68,8 +68,8 @@
 
 ### compositor
 
-- **property tree**：`TransformNode` 的 `offset` 換成 `matrix: Transform`（到 parent），捲動和 sticky 的位移照舊在節點自己的空間裡、矩陣之前套上（cc 的 scroll translation node 和 sticky 的 translation）。`position` 換成到目標空間的矩陣（`to_target`），快取照 commit 和捲動的 offsets 失效。`renderer` 的 `compositing.rs` 照抄 paint 的矩陣，不再 `expect` 只有平移。
-- **layer 的 quad**：picture layer 的每個 tile 的 quad 在 layer 的 content 空間（照 raster 的比例縮放過），`quad_to_target_transform` 是「layer 到目標空間的矩陣 × 裝置比例 ÷ raster 比例（x、y 各一）」減掉 viewport 的捲動（cc 的 `draw_transform`）。只有平移時照舊對齊到像素（cc 的 `TransformTree::UpdateSnapping` 只對 2D 平移），不只平移時不對齊。
+- **property tree**：`TransformNode` 的 `offset` 換成 `matrix: Transform`（到 parent）。捲動和 sticky 的位移接在節點的矩陣之後（cc 的 scroll translation node 和 sticky 的 translation）：它們的節點只移動（paint 不做又轉又捲的節點），接在前或後一樣；接在之後，只平移的那一串節點照原本的順序一個一個加起來，位置和以前的每個位元都一樣（原本打算接在矩陣之前，第 1b 段改成這樣）。`position` 換成到 document 空間的矩陣 `to_document`（cc 的 `TransformTree::ToScreen`，少了裝置比例），每次用到時沿著節點乘起來，和原本的 `position` 一樣不快取（原本打算快取到捲動的 offsets 變了：每個 layer 一次、深度不大，沒有量到需要）；compositor thread 的 hit test 到第 2 段之前照舊只用它的原點（`position`）。`renderer` 的 `compositing.rs` 在第 2 段照抄 paint 的矩陣，第 1b 段寫成平移的矩陣、照舊 `expect` 只有平移。
+- **layer 的 quad**：picture layer 的每個 tile 的 quad 在 layer 的 content 空間（照 raster 的比例縮放過），`quad_to_target_transform` 是「layer 到目標空間的矩陣 × 裝置比例 ÷ raster 比例（x、y 各一）」減掉 viewport 的捲動（cc 的 `draw_transform`），每個 layer 一個 `SharedQuadState`（cc 一樣）；tile 的 quad 要雙線性取樣（`nearest_neighbor: false`），1:1 時 Viz 取最近點。只有平移時照舊對齊到像素（cc 的 `TransformTree::UpdateSnapping` 只對 2D 平移），矩陣就是那個整數的平移，矩形照舊用加法移動、大小不變（不經過矩陣的外接矩形，那會在浮點數上差一點，scissor 就少一個像素），canvas 的 quad 的大小照舊四捨五入到像素；不只平移時不對齊。
 - **可見範圍和 interest rect**：viewport 用逆矩陣對應回 layer 的空間、取外接矩形（cc 的 `MathUtil::ProjectEnclosingClippedRect`），再像現在一樣長大成 interest rect；矩陣不可逆（縮放成 0）的 layer 不畫。
 - **damage**：layer 裡變了的範圍用矩陣對應到目標空間、取外接矩形。
 - **raster 的比例**（已決定的事項第 4 條）：每個 picture layer 的理想比例是它到目標空間的矩陣（含裝置比例）的 x、y 兩個縮放分量（`scale_components_2d`），大的最多是小的 5 倍，夾在「1 ÷ layer 較短的邊」和 10000 之間，並且「layer 的大小 × 比例」不溢位（cc 的 `GetIdealContentsScale`、`GetPreferredRasterScale`、`MinimumContentsScale`、`MaximumContentsScale`）。理想的比例變了就換一個新的 tiling 重新 raster；`Tiling` 和 `raster` 的 `contents_scale` 從一個 `f32` 改成 x、y 兩個。記憶體照舊交給 tile 的預算和優先序：可見的 tile 大約是螢幕的面積，和比例無關。
@@ -123,7 +123,7 @@
 - 照比例 raster：縮放變了（改 `transform` 時）要換新的 tiling、重新 raster 整個 layer 的 interest rect；main thread 上的 `scale()` 動畫套在成為 layer 的捲動容器上時，每個 frame 都要，比現在（重新 raster 外面的 layer 被它碰到的 tile）多（「待決定」）。
 - 轉過的、有圓角的捲動容器，和 clip 的轉法和 layer 不同、也不在目標空間軸對齊的，還是要等 `G2` 才成為 layer。
 - clip 的第 2 種和 Chromium 不同（Chromium 用 render surface）：compositor 多一段裁 quad 的程式，要用 reftest（和直接畫出來的比）守著。
-- compositor 的 property tree 每個 frame 多算矩陣乘法（每個 layer 一次，快取到捲動的 offsets 變了）。
+- compositor 每個 frame 對每個 layer 沿著節點把矩陣乘起來（原本是把位移加起來，一樣不快取）。
 
 ## 理由和其他做法
 

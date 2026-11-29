@@ -1,0 +1,257 @@
+# Stage 1b's mutants (`gfx`'s vectors and rounded rects, `raster`'s and
+# `compositor_paint`'s scales along each axis, the compositor's matrices,
+# raster scales, tile borders and clips):
+# `python3 scripts/test.py mutate rfcs/0137-layer-transforms/mutants-1b.toml`.
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+timeout = 600
+
+[[mutant]]
+name = "a vector's length is its sides added"
+file = "crates/gfx/src/lib.rs"
+from = '''        self.x.hypot(self.y)'''
+to = '''        self.x.abs() + self.y.abs()'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "the x scale is y's"
+file = "crates/gfx/src/lib.rs"
+from = '''            self.map_vector(Vector2dF::new(1.0, 0.0)).length(),'''
+to = '''            self.map_vector(Vector2dF::new(0.0, 1.0)).length(),'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "a rounded rect turned isn't refused"
+file = "crates/gfx/src/lib.rs"
+from = '''        if !t.preserves_2d_axis_alignment() {
+            return None;
+        }
+        let rect = t.map_rect(self.rect);'''
+to = '''        if !t.preserves_2d_axis_alignment() && false {
+            return None;
+        }
+        let rect = t.map_rect(self.rect);'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "a corner stays on the left, flipped"
+file = "crates/gfx/src/lib.rs"
+from = '''            let left = (p.x - rect.x).abs() <= (p.x - rect.right()).abs();'''
+to = '''            let left = (p.x - rect.x).abs() <= (p.x - rect.right()).abs() || true;'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "a radius turned a quarter isn't laid along the other axis"
+file = "crates/gfx/src/lib.rs"
+from = '''                along_x.x.abs() + along_y.x.abs(),'''
+to = '''                along_x.x.abs(),'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "a tile's ops are found with x's scale down"
+file = "crates/raster/src/lib.rs"
+from = '''    list.ops_in(RectF::new(r.x * x, r.y * y, r.width * x, r.height * y))'''
+to = '''    list.ops_in(RectF::new(r.x * x, r.y * x, r.width * x, r.height * x))'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "--", "a_scale_along_each_axis"]
+
+[[mutant]]
+name = "playback scales y as x"
+file = "crates/raster/src/vello_backend.rs"
+from = '''        )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.y));'''
+to = '''        )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.x));'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "--", "a_scale_along_each_axis"]
+
+[[mutant]]
+name = "a tile's color is told at x's scale down"
+file = "crates/compositor_paint/src/lib.rs"
+from = '''        let to_device = Transform::scale(scale.x, scale.y);'''
+to = '''        let to_device = Transform::scale(scale.x, scale.x);'''
+test = ["cargo", "test", "-q", "-p", "compositor_paint", "--lib"]
+
+[[mutant]]
+name = "a node's matrix is before what is below it"
+file = "crates/compositor/src/property_trees.rs"
+from = '''            to = n.matrix.then(&to);'''
+to = '''            to = to.then(&n.matrix);'''
+
+[[mutant]]
+name = "a clip turned in the document is taken as on its axes"
+file = "crates/compositor/src/property_trees.rs"
+from = '''                if to_document.preserves_2d_axis_alignment() {
+                    add(&mut out.rect, in_document());'''
+to = '''                if to_document.preserves_2d_axis_alignment() || true {
+                    add(&mut out.rect, in_document());'''
+
+[[mutant]]
+name = "a clip on the layer's axes isn't mapped into its space"
+file = "crates/compositor/src/property_trees.rs"
+from = '''                    add(&mut out.in_layer, in_layer.map_rect(rect));'''
+to = '''                    add(&mut out.in_layer, rect);'''
+
+[[mutant]]
+name = "a rounded clip scaled isn't mapped"
+file = "crates/compositor/src/property_trees.rs"
+from = '''                        None => rrect.map(&to_document),'''
+to = '''                        None => Some(rrect),'''
+
+[[mutant]]
+name = "a rounded clip moved isn't moved"
+file = "crates/compositor/src/property_trees.rs"
+from = '''                        Some(at) => Some(rrect.offset(at.x, at.y)),'''
+to = '''                        Some(_) => Some(rrect),'''
+
+[[mutant]]
+name = "a clip moved isn't moved"
+file = "crates/compositor/src/property_trees.rs"
+from = '''                    Some(at) => rect.offset(at.x, at.y),'''
+to = '''                    Some(_) => rect,'''
+
+[[mutant]]
+name = "a layer only moved isn't snapped"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                (at.x * scale).round() + fixed.x,
+                (at.y * scale).round() + fixed.y,'''
+to = '''                (at.x * scale) + fixed.x,
+                (at.y * scale) + fixed.y,'''
+
+[[mutant]]
+name = "a turned layer's content isn't scaled back from its raster scale"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                .then(&Transform::scale(
+                    1.0 / contents_scale.x,
+                    1.0 / contents_scale.y,
+                )),'''
+to = '''                .then(&Transform::scale(1.0, 1.0)),'''
+
+[[mutant]]
+name = "a turned layer isn't at the device's scale"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                .then(&Transform::scale(scale, scale))'''
+to = '''                .then(&Transform::scale(1.0, 1.0))'''
+
+[[mutant]]
+name = "the raster scale isn't capped at five times the smaller"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''    let cap = (5.0 * scales.x.min(scales.y)).min(scales.x.max(scales.y));'''
+to = '''    let cap = (50.0 * scales.x.min(scales.y)).min(scales.x.max(scales.y));'''
+
+[[mutant]]
+name = "the raster scale has no least"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''    let least = if shorter >= 1.0 { 1.0 / shorter } else { 1.0 };'''
+to = '''    let least = if shorter >= 1.0 { 0.0 / shorter } else { 0.0 };'''
+
+[[mutant]]
+name = "the raster scale isn't kept under 10000"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''.min(10_000.0);'''
+to = '''.min(100_000.0);'''
+
+[[mutant]]
+name = "the raster scale isn't kept within an i32's size"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''    let most = (i32::MAX as f32 / bounds.width.max(bounds.height).max(1.0)).min(10_000.0);'''
+to = '''    let most = (f32::MAX / bounds.width.max(bounds.height).max(1.0)).min(10_000.0);'''
+
+[[mutant]]
+name = "the raster scale isn't capped"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''    let fit = |v: f32| v.min(cap).clamp(least, most.max(least));'''
+to = '''    let fit = |v: f32| v.min(v.max(cap)).clamp(least, most.max(least));'''
+
+[[mutant]]
+name = "tiles have no border"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''const BORDER_TEXELS: f64 = 1.0;'''
+to = '''const BORDER_TEXELS: f64 = 0.0;'''
+
+[[mutant]]
+name = "a tiling counts one border"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''        (1.0 + ((size - 1.0 - 2.0 * BORDER_TEXELS) / self.inner()).floor()).max(1.0)'''
+to = '''        (1.0 + ((size - 1.0 - BORDER_TEXELS) / self.inner()).floor()).max(1.0)'''
+
+[[mutant]]
+name = "a tile after the first starts a border early"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            index * inner + BORDER_TEXELS'''
+to = '''            index * inner'''
+
+[[mutant]]
+name = "a tile has no border on its left"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                (x0 - border).max(0.0),'''
+to = '''                x0.max(0.0),'''
+
+[[mutant]]
+name = "the tile a rect starts in leaves out the border"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            let first = ((start - BORDER_TEXELS) / inner).floor().clamp(0.0, last);'''
+to = '''            let first = (start / inner).floor().clamp(0.0, last);'''
+
+[[mutant]]
+name = "the last tile a rect touches leaves out the border"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            let past = ((end - BORDER_TEXELS) / inner)'''
+to = '''            let past = (end / inner)'''
+
+[[mutant]]
+name = "an invalidation on a tile's border keeps it"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                    .any(|invalid| !invalid.intersect(&raster_rect).is_empty());'''
+to = '''                    .any(|invalid| !invalid.intersect(&rect).is_empty());'''
+
+[[mutant]]
+name = "a tile's quad samples from its border"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                            tex_coord_rect: drawn.offset(-raster.x, -raster.y),'''
+to = '''                            tex_coord_rect: drawn,'''
+
+[[mutant]]
+name = "a tile is rastered without its borders"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                        content_rect: raster,'''
+to = '''                        content_rect: r,'''
+
+[[mutant]]
+name = "a tile takes its bounds' bytes"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            let mut bytes = clamp_ceil::<u64>(raster.width)
+                .saturating_mul(clamp_ceil(raster.height))'''
+to = '''            let mut bytes = clamp_ceil::<u64>(r.width)
+                .saturating_mul(clamp_ceil(r.height))'''
+
+[[mutant]]
+name = "the quads aren't cut to the layer's clips"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            let cut_to = |rect: RectF| cut.map_or(rect, |cut| rect.intersect(&cut));'''
+to = '''            let cut_to = |rect: RectF| cut.map_or(rect, |_| rect);'''
+
+[[mutant]]
+name = "the layer rect isn't cut"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                quad_layer_rect: Some(cut_to(layer_rect)),'''
+to = '''                quad_layer_rect: Some(layer_rect),'''
+
+[[mutant]]
+name = "the visible rect isn't in the layer's space"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            let visible = map_rect(&from_target, viewport);'''
+to = '''            let visible = viewport;'''
+
+[[mutant]]
+name = "the interest rect isn't in the layer's space"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            let interest = from_target.map_or(RectF::default(), |from| map_rect(&from, interest));'''
+to = '''            let interest = from_target.map_or(RectF::default(), |_| interest);'''
+
+[[mutant]]
+name = "a layer's damage isn't where it is drawn"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                let mut rect = map_rect(&to_document, content);'''
+to = '''                let mut rect = content;'''
+
+[[mutant]]
+name = "a texture layer's content is at 1x"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            Self::Texture(_) => Vector2dF::new(device_scale_factor, device_scale_factor),'''
+to = '''            Self::Texture(_) => Vector2dF::new(1.0, 1.0),'''

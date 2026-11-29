@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use base::numerics::saturated_cast;
-use gfx::{PointF, RectF, Size, Transform};
+use gfx::{PointF, RectF, Size, Transform, Vector2dF};
 use protocol::viz::{
     ContextLostObserver, ContextProvider, CopyOutputResult, Material, ResourceId,
     TransferableResource,
@@ -155,8 +155,8 @@ fn corners(
     // right edges (the area a unit square maps to, over the length a unit
     // of y maps to: its height across them), and a unit of y from its top
     // and bottom.
-    let along_x = transform.map_vector(PointF::new(1.0, 0.0));
-    let along_y = transform.map_vector(PointF::new(0.0, 1.0));
+    let along_x = transform.map_vector(Vector2dF::new(1.0, 0.0));
+    let along_y = transform.map_vector(Vector2dF::new(0.0, 1.0));
     let area = (along_x.x * along_y.y - along_x.y * along_y.x).abs();
     let per_x = area / along_y.x.hypot(along_y.y);
     let per_y = area / along_x.x.hypot(along_x.y);

@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use compositor_paint::DisplayItemList;
-use gfx::{Color, RectF, Size};
+use gfx::{Color, RectF, Size, Vector2dF};
 
 mod encode;
 mod image_decode;
@@ -231,15 +231,17 @@ impl Bitmap {
 }
 
 /// What to raster: a window onto the layer's content at a given scale
-/// (`raster_transform` in Chromium, restricted to scale + translate).
+/// (`raster_transform` in Chromium, restricted to scale + translate), one
+/// along each axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlaybackParams {
     /// Region of the *scaled* content to produce, in physical pixels. Its size
     /// is the output bitmap size; its origin is where the bitmap sits in the
     /// layer (a tile's position).
     pub content_rect: RectF,
-    /// CSS px -> physical px (device scale factor x page zoom).
-    pub contents_scale: f32,
+    /// CSS px -> physical px along each axis (device scale factor x page
+    /// zoom, times how much the layer is scaled on the screen).
+    pub contents_scale: Vector2dF,
     /// Cleared before playback. `Color::TRANSPARENT` for non-opaque layers.
     pub clear_color: Color,
 }
@@ -311,8 +313,9 @@ pub fn playback(list: &DisplayItemList, params: &PlaybackParams, cache: &RasterC
 /// (cc's `DisplayItemList::Raster` searching its R-tree for the playback
 /// rect). None: what `params` rasters stays the clear color.
 pub fn ops_for(list: &DisplayItemList, params: &PlaybackParams) -> Vec<usize> {
-    let scale = params.contents_scale;
-    list.ops_in(params.content_rect.inset(-1.0).scale(1.0 / scale))
+    let (x, y) = (1.0 / params.contents_scale.x, 1.0 / params.contents_scale.y);
+    let r = params.content_rect.inset(-1.0);
+    list.ops_in(RectF::new(r.x * x, r.y * y, r.width * x, r.height * y))
 }
 
 /// Rasters `ops` of `list` (indices into its ops, in order: [`ops_for`]'s)
@@ -612,9 +615,52 @@ mod tests {
     fn params(w: f32, h: f32, scale: f32) -> PlaybackParams {
         PlaybackParams {
             content_rect: RectF::new(0.0, 0.0, w, h),
-            contents_scale: scale,
+            contents_scale: Vector2dF::new(scale, scale),
             clear_color: Color::WHITE,
         }
+    }
+
+    /// Scaled more along one axis than the other, a rect is stretched
+    /// only along it, and a tile finds the ops it draws.
+    #[test]
+    fn a_scale_along_each_axis_stretches_along_each() {
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(2.0, 2.0, 4.0, 4.0),
+            flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
+        });
+        list.finalize();
+        let params = PlaybackParams {
+            content_rect: RectF::new(8.0, 0.0, 16.0, 8.0),
+            contents_scale: Vector2dF::new(3.0, 1.0),
+            clear_color: Color::WHITE,
+        };
+        assert_eq!(ops_for(&list, &params), [0]);
+        let bmp = playback(&list, &params, &RasterCache::default());
+        let red = [255, 0, 0, 255];
+        // x 6 to 18 (2 to 6 at 3x), less the tile's 8; y 2 to 6.
+        assert_eq!(bmp.pixel(0, 2), red);
+        assert_eq!(bmp.pixel(9, 5), red);
+        assert_eq!(bmp.pixel(10, 2), [255, 255, 255, 255]);
+        assert_eq!(bmp.pixel(5, 1), [255, 255, 255, 255]);
+        assert_eq!(bmp.pixel(5, 6), [255, 255, 255, 255]);
+        // A tile at 20 along x is past it (6 at 3x is 18), one at 4 down
+        // isn't (only x is scaled).
+        let past = PlaybackParams {
+            content_rect: RectF::new(20.0, 0.0, 8.0, 8.0),
+            ..params
+        };
+        assert!(ops_for(&list, &past).is_empty());
+        let below = PlaybackParams {
+            content_rect: RectF::new(8.0, 4.0, 8.0, 8.0),
+            ..params
+        };
+        assert_eq!(ops_for(&list, &below), [0]);
+        let past_below = PlaybackParams {
+            content_rect: RectF::new(8.0, 7.5, 8.0, 8.0),
+            ..params
+        };
+        assert!(ops_for(&list, &past_below).is_empty());
     }
 
     #[test]
@@ -1064,7 +1110,7 @@ mod tests {
                         64.0,
                         64.0,
                     ),
-                    contents_scale: scale,
+                    contents_scale: Vector2dF::new(scale, scale),
                     clear_color: [Color::TRANSPARENT, Color::WHITE][rng.below(2)],
                 };
                 let ops = ops_for(&list, &params);
@@ -1081,7 +1127,7 @@ mod tests {
                 let solid = list.color_if_solid_in_rect(
                     &ops,
                     params.content_rect,
-                    scale,
+                    params.contents_scale,
                     params.clear_color,
                 );
                 if let Some(color) = solid {

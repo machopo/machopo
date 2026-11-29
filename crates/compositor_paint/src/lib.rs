@@ -23,7 +23,9 @@ mod rtree;
 
 use std::sync::Arc;
 
-use gfx::{Color, FontData, ImageData, Path, PointF, RRectF, RectF, Size, SizeF, Transform};
+use gfx::{
+    Color, FontData, ImageData, Path, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF,
+};
 // A stroke's geometry, which hit testing shares.
 pub use gfx::{LineCap, LineJoin};
 
@@ -766,7 +768,7 @@ impl DisplayItemList {
 
     /// cc's `DisplayItemList::GetColorIfSolidInRect` (its `SolidColorAnalyzer`):
     /// the one color playing `ops` (`ops_in`'s, in order) leaves all of
-    /// `rect` (the layer's device pixels at `scale`) when it was cleared to
+    /// `rect` (the layer's device pixels at `scale` along each axis) when it was cleared to
     /// `clear`, as `TileDrawInfo` would read it back: opaque, or
     /// transparent. `None` when the ops can't tell, or the answer is
     /// neither. Ops whose geometry misses `rect` draw nothing in it; one
@@ -777,7 +779,7 @@ impl DisplayItemList {
         &self,
         ops: &[usize],
         rect: RectF,
-        scale: f32,
+        scale: Vector2dF,
         clear: Color,
     ) -> Option<Color> {
         #[derive(Clone, Copy)]
@@ -791,7 +793,7 @@ impl DisplayItemList {
             let [_, b, c, _, _, _] = t.0;
             (b == 0.0 && c == 0.0).then_some(t)
         };
-        let to_device = Transform::scale(scale, scale);
+        let to_device = Transform::scale(scale.x, scale.y);
         let mut color = match clear.a {
             255 => Some(clear),
             0 => Some(Color::TRANSPARENT),
@@ -1207,7 +1209,26 @@ mod tests {
         list.finalize();
         let tile = RectF::new(64.0, 64.0, 64.0, 64.0);
         let found = list.ops_in(tile.inset(-1.0).scale(0.5));
-        list.color_if_solid_in_rect(&found, tile, 2.0, clear)
+        list.color_if_solid_in_rect(&found, tile, Vector2dF::new(2.0, 2.0), clear)
+    }
+
+    /// At a scale along each axis, a fill covers the tile where it does
+    /// at that scale: a 10x10 rect at 2 across and 4 down covers 20x40.
+    #[test]
+    fn a_tile_is_of_one_color_at_a_scale_along_each_axis() {
+        let red = Color::rgb(255, 0, 0);
+        let rect = RectF::new(0.0, 0.0, 10.0, 10.0);
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect,
+            flags: PaintFlags::fill(red),
+        });
+        list.finalize();
+        let scale = Vector2dF::new(2.0, 4.0);
+        let solid = |tile: RectF| list.color_if_solid_in_rect(&[0], tile, scale, Color::WHITE);
+        assert_eq!(solid(RectF::new(0.0, 0.0, 20.0, 40.0)), Some(red));
+        assert_eq!(solid(RectF::new(0.0, 0.0, 20.0, 41.0)), None);
+        assert_eq!(solid(RectF::new(0.0, 0.0, 21.0, 40.0)), None);
     }
 
     #[test]
