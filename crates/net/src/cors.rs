@@ -129,6 +129,11 @@ impl<'r> Cors<'r> {
                 }
                 self.tainting = ResponseTainting::Cors;
             }
+            RequestMode::Navigate => {
+                return Err(blocked(format!(
+                    "{url}: a subresource request may not use navigate mode"
+                )));
+            }
         }
         Ok(())
     }

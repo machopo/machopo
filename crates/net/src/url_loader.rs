@@ -231,6 +231,8 @@ pub(crate) async fn load(
     let mut method = request.method.clone();
     let mut headers = request.headers.clone();
     let mut body = request.body.clone();
+    // Prior hops, for Fetch Metadata's `Sec-Fetch-Site` across redirects.
+    let mut url_chain: Vec<Url> = Vec::new();
     // Following redirects here, not in the transport, keeps every hop in
     // one place whatever the transport is.
     for hops in 0..=MAX_REDIRECTS {
@@ -260,7 +262,8 @@ pub(crate) async fn load(
             cors.add_origin(&method, &mut sent);
             // Fetch's "CORS-preflight fetch", for each hop that needs one
             // (no cache): the other origin has to allow the request first.
-            if let Some(preflight) = cors.preflight(&method, &headers) {
+            if let Some(mut preflight) = cors.preflight(&method, &headers) {
+                crate::sec_fetch::add_preflight_headers(request, &url_chain, &url, &mut preflight);
                 // Its body isn't read (Chromium's isn't either): one that
                 // never ends mustn't stall the request.
                 let answer = transport
@@ -269,6 +272,9 @@ pub(crate) async fn load(
                 cors.check_preflight(&url, &answer, &method, &headers)?;
             }
         }
+        // Fetch Metadata (`Sec-Fetch-*`), before the HTTP cache so `Vary`
+        // sees them.
+        crate::sec_fetch::add_headers(request, &url_chain, &url, &mut sent);
         let mut raw = crate::http_cache::transaction::send(
             cache,
             transport,
@@ -357,6 +363,7 @@ pub(crate) async fn load(
                         })
                         .await;
                 }
+                url_chain.push(url);
                 url = next;
                 if let Some(cors) = &mut cors {
                     cors.start(&url)?;

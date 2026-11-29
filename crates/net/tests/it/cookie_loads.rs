@@ -99,6 +99,7 @@ fn first_party(site: &str) -> TrustedParams {
         frame_site: Some(format!("http://{site}")),
         initiator: Some(format!("http://{site}")),
         is_main_frame_navigation: false,
+        has_user_activation: false,
     }
 }
 
@@ -225,6 +226,7 @@ fn same_site_by_the_requests_context() {
         frame_site: None,
         initiator: initiator.map(|site| format!("http://{site}")),
         is_main_frame_navigation: true,
+        has_user_activation: false,
     };
     load(
         &network,
@@ -262,6 +264,7 @@ fn a_third_partys_cookies_by_the_policy() {
         frame_site: Some("http://b.localhost".to_owned()),
         initiator: Some("http://b.localhost".to_owned()),
         is_main_frame_navigation: false,
+        has_user_activation: false,
     };
     for site_for_cookies in [Some("http://b.localhost"), None] {
         load(
@@ -294,6 +297,7 @@ fn embedded_in(top: &str) -> TrustedParams {
         frame_site: Some(format!("http://{top}")),
         initiator: Some(format!("http://{top}")),
         is_main_frame_navigation: false,
+        has_user_activation: false,
     }
 }
 

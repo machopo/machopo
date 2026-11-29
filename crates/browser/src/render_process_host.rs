@@ -289,6 +289,17 @@ fn check_request(
         .params
         .get(&loader)
         .ok_or(BadMessageReason::UnknownLoader)?;
+    // The browser loads every frame's document, as a navigation: a renderer
+    // asking for a document destination or `RequestMode::Navigate` is bad
+    // (the network service's "frame destination requires kNavigate mode" and
+    // untrusted factory's rejection of `kNavigate`).
+    if matches!(
+        request.destination,
+        RequestDestination::Document | RequestDestination::Iframe
+    ) || request.mode == protocol::network::RequestMode::Navigate
+    {
+        return Err(BadMessageReason::DocumentRequest);
+    }
     let mut opaque = false;
     if let Some(worker) = worker {
         let Some(known) = workers.get(&worker) else {
@@ -1352,19 +1363,7 @@ impl IoThreadHost {
                     }
                 };
                 request.trusted = trusted;
-                // The browser loads every frame's document,
-                // as a navigation: a renderer asking for one
-                // is bad (the network service's "frame
-                // destination requires kNavigate mode").
-                if matches!(
-                    request.destination,
-                    RequestDestination::Document | RequestDestination::Iframe
-                ) {
-                    let _ = self.to_renderer.send(
-                        load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
-                    );
-                    (self.forward)(Err(BadMessageReason::DocumentRequest));
-                } else if request.trusted.is_none() {
+                if request.trusted.is_none() {
                     // One it didn't make, or gone.
                     let _ = self.to_renderer.send(
                         load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
@@ -1913,10 +1912,52 @@ mod tests {
             Some(BadMessageReason::DocumentRequest)
         );
 
+        let mut navigate_subresource =
+            ResourceRequest::new("https://a.example/x", RequestDestination::Empty);
+        navigate_subresource.mode = protocol::network::RequestMode::Navigate;
+        navigate_subresource.initiator = Some("https://a.example".to_owned());
+        host.on_message(RendererHostMsg::FetchResource {
+            request_id: 3,
+            worker: None,
+            loader: 1,
+            request: navigate_subresource,
+        });
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::DocumentRequest)
+        );
+
+        let mut navigate_worker =
+            ResourceRequest::new("https://a.example/w.js", RequestDestination::Worker);
+        navigate_worker.mode = protocol::network::RequestMode::Navigate;
+        navigate_worker.initiator = Some("https://a.example".to_owned());
+        host.on_message(RendererHostMsg::DedicatedWorkerCreated {
+            worker: 99,
+            loader: 1,
+            request: navigate_worker,
+        });
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::DocumentRequest)
+        );
+
+        let mut iframe_worker =
+            ResourceRequest::new("https://a.example/f.html", RequestDestination::Iframe);
+        iframe_worker.initiator = Some("https://a.example".to_owned());
+        host.on_message(RendererHostMsg::DedicatedWorkerCreated {
+            worker: 100,
+            loader: 1,
+            request: iframe_worker,
+        });
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::DocumentRequest)
+        );
+
         host.on_message(RendererHostMsg::GetCookies {
             loader: 9,
             url: "https://a.example/".to_owned(),
-            request_id: 3,
+            request_id: 4,
         });
         assert_eq!(
             forwarded.try_recv().unwrap().err(),

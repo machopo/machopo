@@ -46,6 +46,9 @@ pub enum RequestMode {
     NoCors,
     /// Anywhere the other origin allows (CORS).
     Cors,
+    /// A document or iframe navigation: only the browser makes one
+    /// (`kNavigate`); a renderer sending one is a bad message.
+    Navigate,
 }
 
 /// A request's credentials mode (`network::mojom::CredentialsMode`): whether
@@ -137,6 +140,11 @@ pub struct TrustedParams {
     /// site for cookies and top-level site are its URL's at each hop, and a
     /// cross-site one still gets `Lax` cookies.
     pub is_main_frame_navigation: bool,
+    /// A navigation triggered by user activation (`TrustedUrlRequestParams::
+    /// has_user_activation`): browser-initiated navigations, or a page's
+    /// initiated with transient user activation. Sent as `Sec-Fetch-User: ?1`
+    /// for `RequestMode::Navigate` to potentially trustworthy URLs.
+    pub has_user_activation: bool,
 }
 
 impl ResourceRequest {

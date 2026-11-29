@@ -74,6 +74,7 @@ mod http;
 mod http_cache;
 mod mime;
 mod orb;
+mod sec_fetch;
 pub mod test_server;
 mod url_loader;
 

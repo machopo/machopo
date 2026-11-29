@@ -1341,12 +1341,14 @@ impl WebContents {
             RequestDestination::Iframe
         };
         let mut request = ResourceRequest::new(url.clone(), destination);
+        request.mode = protocol::network::RequestMode::Navigate;
         let mut trusted = self
             .frame_tree
             .navigation_params(frame, &url, asked.initiator);
         if let Some(opener) = asked.opener.as_ref().filter(|_| asked.initiator.is_none()) {
             trusted.initiator = Some(crate::frame_tree::serialize_origin(&opener.origin));
         }
+        trusted.has_user_activation = !asked.renderer_initiated && asked.opener.is_none();
         request.trusted = Some(trusted);
         request.load_flags = navigation_load_flags(navigation_type).union(asked.load_flags);
         // DevTools' cache disabled: past it, whatever the navigation

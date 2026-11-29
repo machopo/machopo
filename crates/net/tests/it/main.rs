@@ -18,4 +18,5 @@ mod http_cache;
 mod load;
 mod redirects;
 mod resend;
+mod sec_fetch;
 mod timing;

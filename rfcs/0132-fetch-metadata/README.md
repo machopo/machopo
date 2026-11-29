@@ -1,7 +1,8 @@
 # RFC 0132：Fetch Metadata（`Sec-Fetch-Site`、`Sec-Fetch-Mode`、`Sec-Fetch-Dest`、`Sec-Fetch-User`）
 
 - 開始日期：2026-11-29
-- 狀態：👍 已接受：2026-11-29
+- 狀態：🚧 已排程：2026-11-29
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 RFC 0122 路線圖的 FM（RFC 0127 的已決定的事項第 5 條）。
@@ -99,7 +100,7 @@ machopo 送出的 HTTP(S) 請求還沒有 Fetch Metadata header（`Sec-Fetch-Sit
 - **CORS preflight `OPTIONS`**：在 `transport.send("OPTIONS", &url, "*/*", &preflight, None)` 前，若 `is_potentially_trustworthy(&url)` 為真，附上：
   - `Sec-Fetch-Dest: empty`
   - `Sec-Fetch-Mode: cors`
-  - `Sec-Fetch-Site`：若 `cors` 已被 taint（cross-origin redirect 後）或發起者為 opaque 則為 `cross-site`，否則照發起者與 `url_chain` 對 `url` 計算（不含 `Sec-Fetch-User`）。
+  - `Sec-Fetch-Site`：照發起者與 `url_chain` 對 `url` 計算（CORS origin taint 只影響 `Origin: null`，不強制覆蓋 `Sec-Fetch-Site`；不含 `Sec-Fetch-User`）。
 - **主請求**：在 `crate::http_cache::transaction::send` 之前把四個 header 寫進 `sent`；`transaction::send` 會把 `sent` 交給 `VaryData`，因此回應帶 `Vary: Sec-Fetch-Site` 等時快取自動區分。
 - 跳到下一跳前把原本的 `url` push 進 `url_chain`。
 

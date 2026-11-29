@@ -45,6 +45,7 @@
 | `127.0.0.1:P1` 頁面 `fetch` 跨站再跳回同源（`127.0.0.1` → `localhost` → `127.0.0.1`） | 終點 `127.0.0.1:P1` | **`site: cross-site`**, `mode: cors`, `dest: empty` |
 | `sandbox="allow-scripts" srcdoc` 的 opaque iframe `fetch` 父頁面 origin | `http://127.0.0.1:P1/from-opaque-sandbox` | **`site: cross-site`**, `mode: cors`, `dest: empty` |
 | `127.0.0.1:P1` 帶自訂 header `fetch` `localhost:P2`（preflight `OPTIONS`） | `OPTIONS http://localhost:P2/fetch-preflight` | **`site: cross-site`**, **`mode: cors`**, **`dest: empty`**（無 `user`） |
+| `127.0.0.1:P1` `fetch` 經同站不同 port 跳回同源（`P1` → `P2` → `P1`，觸發 CORS tainted） | 終點 `127.0.0.1:P1/final-simple` | `Origin: null`，但 **`site: same-site`**（CORS taint 不把 `Sec-Fetch-Site` 降成 `cross-site`） |
 | Browser `Page.navigate` 後直接 Browser `Page.reload` | `http://127.0.0.1:P1/fresh` | `site: none`, `mode: navigate`, `dest: document`, `user: ?1` |
 | 頁面 `setTimeout(() => location.reload())` | `http://127.0.0.1:P1/reload-page` | `site: same-origin`, `mode: navigate`, `dest: document`（無 `user`） |
 | 上一筆 `location.reload()` 之後再按 Browser `Page.reload` | `http://127.0.0.1:P1/reload-page` | `site: same-origin`（沿用該筆 history entry 的 `initiator_origin`）, `user: ?1` |

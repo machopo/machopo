@@ -571,6 +571,7 @@ mod tests {
             frame_site: Some("https://a.example".to_owned()),
             initiator: Some("https://a.example".to_owned()),
             is_main_frame_navigation: false,
+            has_user_activation: false,
         }
     }
 
@@ -617,6 +618,7 @@ mod tests {
             frame_site: None,
             initiator: None,
             is_main_frame_navigation: true,
+            has_user_activation: false,
         };
         let headers = [(
             "set-cookie".to_owned(),

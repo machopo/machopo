@@ -51,9 +51,10 @@ pub enum BadMessageReason {
     /// `RFH_ERROR_PAGE_URL_MISMATCH`, and its process lock's check).
     CommitOfAnotherUrl,
     /// A request for a document (`RequestDestination::Document` or
-    /// `Iframe`) as a subresource: the browser loads every frame's
-    /// documents (network service's "frame destination requires kNavigate
-    /// mode").
+    /// `Iframe`), or with `RequestMode::Navigate`, as a subresource or worker:
+    /// the browser loads every frame's documents (network service's "frame
+    /// destination requires kNavigate mode" and untrusted factory's rejection
+    /// of `kNavigate`).
     DocumentRequest,
     /// A request through a loader the browser didn't give the renderer
     /// (Chromium's factory's pipe is the browser's to make).

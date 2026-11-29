@@ -454,7 +454,6 @@
 
 **DOM、bindings 和 script**
 
-- browser 載入子 frame 的文件時用 `RequestDestination::Iframe`（`web_contents.rs` 的 `start_navigation`）：換成 `Document` 也一樣。兩者送的 `Accept` 一樣（`net` 的 `accept_for`），DevTools 的 `type` 都是 `Document`；照 Fetch 的 destination 留著，之後的 fetch metadata（`Sec-Fetch-Dest`）會用到。
 - 同一個 frame 的導覽被另一個取代時，browser 告訴 renderer 舊的被丟掉了（`web_contents.rs` 的 `replaced`）：拿掉也一樣。取代它的導覽是 renderer 自己請求的時候，renderer 已經只等新的，舊的編號的 `NavigationDropped` 本來就不理；browser 自己發起的（子 frame 的上一頁、下一頁）取代 renderer 請求的時候，它的 commit 不帶 renderer 的編號，renderer 照樣收下、不再等舊的，結果一樣。
 - 子 frame commit 了 `file:` 的文件時讓 renderer 讀本機檔案（`web_contents.rs` 的 `commit` 的 `else if local`）：拿掉也一樣。子 frame 的文件要是 `file:`，發起的文件就要是 `file:`，一路往上，main frame 一開始就是 `file:` 的文件，已經給過了；上一頁、下一頁也一樣：entry 裡子 frame 是 `file:` 的文件時，那個 entry 的 main frame 也是 `file:` 的文件，只動子 frame 的 traversal 不換 main frame 的文件，main frame 重新載入時它自己的 commit 給了。
 - DevTools 只在 main frame 的導覽收到回應時回答等著的 `Page.navigate`（`automation_session.rs` 的 `navigation_ready` 前的 `frame_id == main_frame_id`）：拿掉也一樣。`navigation_ready` 照導覽的 id 找等著的 `Page.navigate`，子 frame 的導覽的 id 不會是它等的。

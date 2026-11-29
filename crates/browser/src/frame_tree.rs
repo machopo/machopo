@@ -275,6 +275,7 @@ impl FrameTree {
                 frame_site: (!frame_site.is_opaque()).then(|| frame_site.serialize()),
                 initiator: Some(serialize_origin(origin)),
                 is_main_frame_navigation: false,
+                has_user_activation: false,
             },
         }
     }
@@ -316,6 +317,7 @@ impl FrameTree {
                 frame_site: None,
                 initiator,
                 is_main_frame_navigation: true,
+                has_user_activation: false,
             };
         };
         let (parent, parent_node) = parent;

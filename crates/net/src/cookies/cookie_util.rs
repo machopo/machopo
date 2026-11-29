@@ -153,6 +153,13 @@ pub(crate) fn provisional_access_scheme(url: &Url) -> CookieAccessScheme {
     }
 }
 
+/// Whether `url` is a potentially trustworthy HTTP(S)/WS(S) URL (W3C Secure
+/// Contexts, Chromium's `network::IsUrlPotentiallyTrustworthy` for network
+/// schemes): cryptographic (`https:`, `wss:`) or loopback / `localhost`.
+pub(crate) fn is_potentially_trustworthy(url: &Url) -> bool {
+    provisional_access_scheme(url) != CookieAccessScheme::NonCryptographic
+}
+
 /// The schemes cookies are for (`CookieMonster::kDefaultCookieableSchemes`;
 /// `file:` is one only if the embedder asks).
 pub(crate) fn is_cookieable_scheme(url: &Url) -> bool {
