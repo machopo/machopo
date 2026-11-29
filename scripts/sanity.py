@@ -682,6 +682,8 @@ def cmd_numerics(args: argparse.Namespace) -> int:
 DOC_GLOBS = [
     "README.md",
     "CLAUDE.md",
+    "AGENTS.md",
+    ".claude/skills/*/SKILL.md",
     "docs/*.md",
     "rfcs/*.md",
     "rfcs/*/*.md",
@@ -727,7 +729,13 @@ RFC_CITATION = re.compile(
 )
 # The files about the process and where to find things may point at the
 # RFC directory, never at one RFC.
-RFC_POINTERS_ALLOWED = {"CLAUDE.md", "docs/README.md", "README.md"}
+RFC_POINTERS_ALLOWED = {
+    "CLAUDE.md",
+    "AGENTS.md",
+    ".claude/skills/machopo-rfc-workflow/SKILL.md",
+    "docs/README.md",
+    "README.md",
+}
 RFC_POINTERS = {"rfcs/", "rfcs/README.md", "rfcs/0000-template/", "rfcs/pre-rfcs/"}
 # Kept as upstream wrote them (saved sites), and this script, which has to
 # name the paths under `rfcs/` it reads.

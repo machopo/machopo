@@ -21,7 +21,8 @@
 | `crates/ipc/soundness.md` | `ipc` 的安全論證：要保證的性質、信任誰、對 kernel 的假設（每個平台）、不變式、每一處 `unsafe`、修改時要審查什麼 | API 和各部分怎麼運作（在它的 README） |
 | `../third_party/*/README.machopo.md` | 放在 machopo 旁邊、各自是 git repo 的第三方專案裡，上游的 fork（`machopo` 分支；`../third_party/wpt` 是上游本身、不改，沒有這個檔，見 `tests/wpt/README.md`）：上游和分支的起點、為什麼 fork、本地的修改（`machopo` 分支上的 commit；parley 和 taffy 的另外標明上游的狀態，每個也是 machopo 的 `patches/<名稱>/` 底下的 patch）、怎麼更新。用英文 | 設計理由（寫在對應的 RFC） |
 | repo 根目錄的 `README.md` | 入口，英文：這是什麼、從哪幾份文件讀起、怎麼放第三方的專案、怎麼 build 和跑、常用的測試指令、哪些部分用哪一種授權（條文在 `LICENSE-MIT`、`LICENSE-APACHE`） | 設計、細節（寫在各自的文件） |
-| repo 根目錄的 `CLAUDE.md` | 給 AI 助手的工作約定：先讀哪些文件、怎麼做決定、不要做的事、完成前要跑的檢查、fork 的規則。內容盡量指向其他文件；在 repo 裡，`sanity.py docs` 也檢查它（它寫到的 `../third_party/rusty_v8_artifacts` 是 `ci.py v8` 在本機產生的，不算錯） | 設計、進度、規則的完整內容（寫在它指向的文件裡） |
+| repo 根目錄的 `CLAUDE.md`、`AGENTS.md` | 給 AI 助手的常駐核心約定（先讀導覽、怎麼做決定、不要做的事、程式碼紅線）；`AGENTS.md` 直接引入 `CLAUDE.md` 供支援它的工具共用，不另存副本。在 repo 裡，`sanity.py docs` 也檢查它 | 設計、進度、特定任務的長篇操作手冊（寫在 `.claude/skills/` 或它指向的文件裡） |
+| `.claude/skills/*/SKILL.md`、`.agents/skills.json` | 按任務載入的操作手冊與檢查清單（測試、RFC 流程、soundness、第三方 fork、效能基準、新增 Web 平台功能）；`.agents/skills.json` 指向 `.claude/skills` 讓不同 AI 工具共用同一份。`sanity.py docs` 同樣檢查其中的路徑與章節引用 | 重複抄寫 `docs/` 或 `soundness.md` 的正文（只寫觸發條件與步驟、指向唯一來源） |
 | `tests/*/README.md`、`resources/*/README.md` | 測試和資源的格式、來源、固定的 commit、license、怎麼更新 | 結果統計以外的進度 |
 | `machopo --help`、`scripts/*.py -h` | 命令列選項和會影響程式的環境變數。**這是唯一的來源**，文件只寫「見 `--help`」 | |
 
@@ -32,7 +33,7 @@
   - 帶著理由的，把理由用一兩句寫在原處；理由太長的寫結論，細節留在 RFC。
   - 之後才做的事寫「之後」，不寫哪一份 RFC 會做；只是來歷（哪次工作加的）就不寫。
   - 反方向由 RFC 指過去：RFC 的「動機」列出它要解決的 `docs/limitations.md` 裡的限制，寫出它改到的檔案和模組；做完時刪掉那一條限制，不必在其他文件裡找它的編號。要找某個檔案的來歷，在 `rfcs/` 裡 grep 它的路徑，或看 `git log`。
-  - 例外是講流程和導覽的這份、`CLAUDE.md` 和根目錄的 `README.md`：可以寫 `rfcs/`、`rfcs/README.md`、`rfcs/0000-template/`、`rfcs/pre-rfcs/` 這幾個不會過時的路徑。
+  - 例外是講流程和導覽的這份、`CLAUDE.md`、`AGENTS.md`、`.claude/skills/machopo-rfc-workflow/SKILL.md` 和根目錄的 `README.md`：可以寫 `rfcs/`、`rfcs/README.md`、`rfcs/0000-template/`、`rfcs/pre-rfcs/` 這幾個不會過時的路徑。
   - 為什麼：RFC 會延後、拆開、改範圍，做完時也會改寫，指向它的引用和預告就跟著過時，要一處處找出來改；MVP 時期沒排的預告也是到改了範圍、到里程碑才一起發現過時。現況文件寫的是現在，來歷對讀的人沒有用。
 - **程式碼的註解也不引用 `docs/` 的文件**，要解釋的直接寫在註解裡；文件可以引用程式碼。
 - **沿用每份文件原本的語言**：`docs/`、`rfcs/` 和 crate 的 README 用中文，根目錄的 `README.md`（repo 的入口）和 `tests/` 底下的 README 用英文。
@@ -56,7 +57,7 @@ RFC 的「分階段」裡的一步（或再細分的一段）做完時。那份 
 
 4. `docs/limitations.md`：新的限制加進去；**被這一步解決的舊限制刪掉**。`docs/test-gaps.md` 的「測試守不住的地方」裡被這一步解決的項目（補了測試、加了工具）也刪掉。新增或拿掉 crate、thread 時更新 `docs/architecture.md`。
 5. **在視窗裡看得到新的行為**：在 `about:demo`（`resources/demo.html`，視窗預設開的頁面）加上示範這一步的東西，例如「Busy for 3 seconds」按鈕（點了之後 script 忙等 3 秒，期間照樣能捲）。頁面維持英文，新增的地方標明它示範什麼。然後把「在視窗裡做什麼、應該看到什麼」寫成情境，或補進現有的一份（`tests/scenarios/`，格式見它的 README）：`python3 scripts/test.py scenarios` 在沒有平台視窗的瀏覽器視窗裡跑它（`cargo test --workspace` 跳過情境：寫了或改了情境時用 `python3 scripts/test.py scenarios <名稱>` 跑那幾份，CI 每天跑全部）。純重構、畫面上看不出差別時，現有的情境就是回歸檢查。
-   - **動到視窗那一層時**（`CLAUDE.md` 列出的檔案）再跑 `python3 scripts/test.py scenarios --window`：同樣的情境在真的視窗（winit、wgpu）裡跑；看 `target/automation-results/` 的截圖，結果和日期記進 `progress.md` 的「做過的檢查」。
+   - **動到視窗那一層時**（`.claude/skills/machopo-testing/SKILL.md` 列出的檔案）再跑 `python3 scripts/test.py scenarios --window`：同樣的情境在真的視窗（winit、wgpu）裡跑；看 `target/automation-results/` 的截圖，結果和日期記進 `progress.md` 的「做過的檢查」。
    - **人開視窗確認**只在情境做不到的地方：輸入法、剪貼簿、游標的樣子、外觀和「順不順」（`docs/test-gaps.md` 的「只做過手動確認」），或使用者要求時。
 
 其他文件裡寫到這次改動的地方，當下就改，不要留到最後：
