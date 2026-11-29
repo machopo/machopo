@@ -157,8 +157,9 @@ pub use dom_api_macros::declare;
 pub use engine::{
     ChildFrameMade, ChildNavigationAsked, ClassicScript, ConsoleMessage, ConsoleSink,
     DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
-    DevToolsSend, DocumentLifecycle, EngineSettings, FetchOrigin, FrameClient, LoadFrame, LoadSink,
-    NavigationAsked, ScriptEngine, WasmScript, WorkerEngine, WorkerGlobalParams,
+    DevToolsSend, DocumentLifecycle, EngineLocalRoot, EngineSettings, FetchOrigin, FrameClient,
+    LoadFrame, LoadSink, NavigationAsked, PageId, ScriptEngine, WasmScript, WorkerEngine,
+    WorkerGlobalParams,
 };
 pub use event::{cancel as cancel_event, coarsen};
 pub use event_target::{dispatch, fire_event};
@@ -177,7 +178,9 @@ pub use history::{
     traverse_within_document, update_target_element,
 };
 pub use idle::run_idle_callback;
-pub use image::{react_to_environment_changes, run_image_updates, send_image_fetches};
+pub use image::{
+    react_to_environment_changes, run_image_updates, send_image_fetches, send_image_fetches_for,
+};
 pub use input::{
     EventHandler, KeyInput, KeyResult, MouseAction, MouseButton, MouseInput, WheelInput,
 };
@@ -185,7 +188,7 @@ pub use interfaces::{CALLBACK_INTERFACES, INTERFACES};
 pub use intersection_observer::{
     ComputedIntersection, notify_intersection_observers, update_intersections,
 };
-pub use layout::{FrameLayout, Hit, LayoutCell};
+pub use layout::{FrameLayout, Hit, LayoutCell, Layouts};
 pub use lifecycle::{
     DocumentReadiness, LoadCheck, check_completed, document_ready, report_unhandled_rejection,
     unload_document,
@@ -209,7 +212,8 @@ pub use resize_observer::{
 };
 pub use script::{
     ModuleSource, ModuleStart, Prepared, is_javascript_mime_type, prepare_script,
-    prepare_wasm_script, run_script_task, send_script_fetches, uses_credentials,
+    prepare_wasm_script, run_script_task, send_script_fetches, send_script_fetches_for,
+    uses_credentials,
 };
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};
 pub use timer::{Reported, next_due, report_exception, run_task, until_next_due};
@@ -249,11 +253,20 @@ impl<'a, 'gc> ApiCx<'a, 'gc> {
         Self { dom, layout: None }
     }
 
-    /// An operation that reaches the frame's layout in `layout`.
+    /// An operation that reaches one frame's layout in `layout`.
     pub fn with_layout_cell(dom: &'a Cx<'a, 'gc>, layout: &'a LayoutCell) -> Self {
         Self {
             dom,
             layout: Some(layout),
+        }
+    }
+
+    /// An operation that resolves each document's layout through the engine's
+    /// multi-root `layouts` table on demand.
+    pub fn with_layouts(dom: &'a Cx<'a, 'gc>, layouts: &'a Layouts) -> Self {
+        Self {
+            dom,
+            layout: Some(layouts),
         }
     }
 
@@ -302,16 +315,35 @@ impl<'a, 'gc> ApiCx<'a, 'gc> {
         self.lend_layout(node, |layout| f(layout))
     }
 
-    /// `f` with the frame's layout as it is, whatever document's the node
-    /// it is for: what draws a canvas that isn't shown (the renderer finds
-    /// it by its id). None without a frame.
+    /// `f` with a frame's layout as it is, preferring the layout showing
+    /// `preferred_document` (if given) and falling back to any available
+    /// layout: for offscreen canvases, image encoding, or system colors.
+    /// None without any frame.
     pub(crate) fn lend_frame_layout<R>(
         &self,
+        preferred_document: Option<dom::NodeId>,
         f: impl FnOnce(&mut dyn FrameLayout) -> R,
     ) -> Option<R> {
         let mut f = Some(f);
         let mut result = None;
-        self.layout?.lend(&mut |layout| {
+        self.layout?
+            .lend_for(preferred_document, true, &mut |layout| {
+                result = f.take().map(|f| f(layout));
+            });
+        result
+    }
+
+    /// `f` with the layout that shows `document` (even if a node isn't
+    /// connected, e.g. canvas font resolution in its owning document).
+    /// None if no frame shows `document`.
+    pub(crate) fn lend_document_layout<R>(
+        &self,
+        document: dom::NodeId,
+        f: impl FnOnce(&mut dyn FrameLayout) -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        let mut result = None;
+        self.layout?.lend_for(Some(document), false, &mut |layout| {
             result = f.take().map(|f| f(layout));
         });
         result
@@ -322,12 +354,11 @@ impl<'a, 'gc> ApiCx<'a, 'gc> {
         node: NodeRef<'gc>,
         f: impl FnOnce(&mut dyn FrameLayout) -> R,
     ) -> Option<R> {
-        let document = self.document_of(node);
-        self.lend_frame_layout(|layout| {
-            let shown = self.is_connected(node) && layout.shows(self.node_id(document));
-            shown.then(|| f(layout))
-        })
-        .flatten()
+        if !self.is_connected(node) {
+            return None;
+        }
+        let document = self.node_id(self.document_of(node));
+        self.lend_document_layout(document, f)
     }
 
     /// Whether `element` is an HTML element in an HTML document: whose

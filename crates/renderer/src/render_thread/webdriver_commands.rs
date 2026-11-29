@@ -272,16 +272,15 @@ impl RenderThread {
     /// document gone).
     fn webdriver_context(&mut self, frame: Option<&str>) -> Result<Context, WebDriverError> {
         let gone = || error(ErrorKind::NoSuchWindow, format!("no frame {frame:?}"));
-        let engine = self
-            .engine
-            .as_ref()
+        let top = self
+            .root_frame
+            .filter(|_| self.engine.is_some())
             .ok_or_else(|| error(ErrorKind::NoSuchWindow, "the tab has no document"))?;
-        let top = engine.top_frame();
         let id = match frame {
             None => top,
             Some(id) => self.frame_id_of(id).ok_or_else(gone)?,
         };
-        let (_, next) = engine_frame(&mut self.engine)
+        let (_, next) = engine_frame(&mut self.engine, self.root_frame)
             .ok_or_else(|| error(ErrorKind::NoSuchWindow, "the tab has no document"))?;
         let document = if id == top {
             next.view.document_id()
@@ -346,15 +345,15 @@ impl RenderThread {
                 });
             }
         };
-        let (_, next) = engine_frame(&mut self.engine).ok_or_else(no_frame)?;
+        let (_, next) = engine_frame(&mut self.engine, self.root_frame).ok_or_else(no_frame)?;
         let frame = next.view.frame_owned_by(owner).ok_or_else(no_frame)?;
         Ok(WebDriverValue::String(self.frame_id(frame)))
     }
 
     /// The document `frame` shows now.
     fn document_of(&mut self, frame: FrameId) -> Option<dom::NodeRoot> {
-        let top = self.engine.as_ref()?.top_frame();
-        let (_, next) = engine_frame(&mut self.engine)?;
+        let top = self.root_frame?;
+        let (_, next) = engine_frame(&mut self.engine, self.root_frame)?;
         if frame == top {
             return Some(next.view.document().clone());
         }
@@ -466,7 +465,7 @@ impl RenderThread {
                         "the window's frame has gone",
                     )
                 };
-                let (_, next) = engine_frame(&mut self.engine).ok_or_else(gone)?;
+                let (_, next) = engine_frame(&mut self.engine, self.root_frame).ok_or_else(gone)?;
                 let view = next.view.view_of(document).ok_or_else(gone)?;
                 match view.child_frame() {
                     None => WebDriverValue::Window,
@@ -504,7 +503,7 @@ impl RenderThread {
             ),
             WebDriverValue::Element(id) => Engine::Element(self.element(cx, id)?),
             WebDriverValue::Window => {
-                let (dom, next) = engine_frame(&mut self.engine)
+                let (dom, next) = engine_frame(&mut self.engine, self.root_frame)
                     .ok_or_else(|| error(ErrorKind::NoSuchWindow, "the tab has no document"))?;
                 let document = next.view.document().clone();
                 Engine::Window(dom.read(|cx| cx.node_id(document.get(cx.gc))))
@@ -512,7 +511,8 @@ impl RenderThread {
             WebDriverValue::Frame(id) => {
                 let no_frame = || error(ErrorKind::NoSuchFrame, format!("no frame {id:?}"));
                 let frame = self.frame_id_of(id).ok_or_else(no_frame)?;
-                let (dom, next) = engine_frame(&mut self.engine).ok_or_else(no_frame)?;
+                let (dom, next) =
+                    engine_frame(&mut self.engine, self.root_frame).ok_or_else(no_frame)?;
                 let document = next
                     .view
                     .child_mut(frame)
@@ -557,7 +557,7 @@ impl RenderThread {
         else {
             return;
         };
-        let Some((_, next)) = engine_frame(&mut self.engine) else {
+        let Some((_, next)) = engine_frame(&mut self.engine, self.root_frame) else {
             return;
         };
         let port = next.viewport().size;
@@ -590,7 +590,7 @@ impl RenderThread {
     /// from the top-level frame; with those frames and their iframes (and
     /// the iframes' rects in the top-level viewport), the outermost first.
     fn probe(&mut self, frames: &[String], selector: &str) -> Option<(Vec<ProbedFrame>, Probed)> {
-        let mut frame = self.engine.as_ref()?.top_frame();
+        let mut frame = self.root_frame?;
         let mut owners = Vec::with_capacity(frames.len());
         for iframe in frames {
             let WebDriverAnswer::Probed(Some(found)) =
@@ -598,7 +598,7 @@ impl RenderThread {
             else {
                 return None;
             };
-            let (_, next) = engine_frame(&mut self.engine)?;
+            let (_, next) = engine_frame(&mut self.engine, self.root_frame)?;
             frame = next.view.frame_owned_by(found.element)?;
             owners.push((frame, found.element, found.rect));
         }
@@ -656,8 +656,8 @@ impl RenderThread {
     /// still shows it.
     fn script_context(&mut self, document: DocumentId) -> Option<Context> {
         let frame = *self.webdriver_state.documents.get(&document)?;
-        let top = self.engine.as_ref()?.top_frame();
-        let (_, next) = engine_frame(&mut self.engine)?;
+        let top = self.root_frame?;
+        let (_, next) = engine_frame(&mut self.engine, self.root_frame)?;
         let shown = if frame == top {
             next.view.document_id()
         } else {

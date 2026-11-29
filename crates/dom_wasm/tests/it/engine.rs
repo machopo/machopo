@@ -30,6 +30,7 @@ fn guest() -> &'static [u8] {
 struct Page {
     // Before the engine: a root doesn't outlive its heap.
     document: NodeRoot,
+    root: dom_api::FrameId,
     engine: WasmEngine,
     time: Arc<AtomicU64>,
     console: Rc<RefCell<Vec<ConsoleMessage>>>,
@@ -46,7 +47,9 @@ impl Page {
         let console = Rc::new(RefCell::new(Vec::new()));
         let sink = console.clone();
         engine.set_console_sink(Box::new(move |message| sink.borrow_mut().push(message)));
-        let top = engine.top_frame();
+        let page_id = engine.create_page();
+        let token = dom_api::new_frame_token();
+        let top = engine.create_local_root(page_id, token, dom_api::DevToolsFrameToken(token.0));
         let document = engine
             .create_window(top, "https://page.test/", Instant::now())
             .unwrap();
@@ -58,6 +61,7 @@ impl Page {
         });
         Self {
             engine,
+            root: top,
             document,
             time,
             console,
@@ -65,7 +69,7 @@ impl Page {
     }
 
     fn run(&mut self, bytes: &[u8]) {
-        let top = self.engine.top_frame();
+        let top = self.root;
         self.engine.run_wasm_script(
             top,
             &WasmScript {
@@ -224,7 +228,7 @@ fn a_new_window_drops_the_scripts_of_the_one_before() {
     let mut page = Page::new("sleep");
     page.run(guest());
     assert!(page.engine.until_next_timer().is_some());
-    let top = page.engine.top_frame();
+    let top = page.root;
     let next = page
         .engine
         .create_window(top, "https://page.test/next", Instant::now())
@@ -543,11 +547,11 @@ impl dom_api::FrameClient for Navigations {
 #[test]
 fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
     let mut page = Page::new("none");
-    let main = dom_api::new_frame_token();
-    page.engine
-        .set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let told = Navigations::default();
-    page.engine.set_frame_client(Box::new(told.clone()));
+    page.engine
+        .local_root(page.root)
+        .expect("local root")
+        .set_frame_client(Box::new(told.clone()));
     let document = page.document.clone();
     page.engine.dom_mut().mutate(|cx| {
         cx.request_navigation(
@@ -567,7 +571,7 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
         )]
     );
     // Booked on the frame as it went, till the host takes it.
-    let top = page.engine.top_frame();
+    let top = page.root;
     assert_eq!(
         page.engine.navigation(top).map(|asked| asked.begin_id),
         Some(7)
@@ -607,4 +611,110 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
             true
         ))
     );
+}
+
+#[test]
+fn two_local_roots_share_one_wasm_engine_and_destroy_independently() {
+    let time = Arc::new(AtomicU64::new(1_000_000_000));
+    let now = time.clone();
+    let mut engine = WasmEngine::with_clock(
+        EngineSettings { web_tests: false },
+        Arc::new(move || now.load(Ordering::Relaxed)),
+    );
+    let page_a = engine.create_page();
+    let page_b = engine.create_page();
+    let token_a = dom_api::new_frame_token();
+    let token_b = dom_api::new_frame_token();
+    let root_a = engine.create_local_root(page_a, token_a, dom_api::DevToolsFrameToken(token_a.0));
+    let root_b = engine.create_local_root(page_b, token_b, dom_api::DevToolsFrameToken(token_b.0));
+    assert_ne!(root_a, root_b);
+    assert_eq!(engine.page_of(root_a), Some(page_a));
+    assert_eq!(engine.page_of(root_b), Some(page_b));
+    assert_eq!(engine.frame_of_token(token_a), Some(root_a));
+    assert_eq!(engine.frame_of_token(token_b), Some(root_b));
+
+    let doc_a = engine
+        .create_window(root_a, "https://a.test/", Instant::now())
+        .unwrap();
+    let doc_b = engine
+        .create_window(root_b, "https://b.test/", Instant::now())
+        .unwrap();
+    let (id_a, id_b) = engine.dom_mut().mutate(|cx| {
+        for (doc, case) in [(&doc_a, "sleep"), (&doc_b, "sleep")] {
+            let document = doc.get(cx.gc);
+            let html = cx.create_element(document, QualName::local("html"));
+            cx.set_attribute(html, "data-case", case);
+            cx.append_child(document, html).unwrap();
+        }
+        (cx.node_id(doc_a.get(cx.gc)), cx.node_id(doc_b.get(cx.gc)))
+    });
+    assert_eq!(engine.frame_of_document(id_a), Some(root_a));
+    assert_eq!(engine.frame_of_document(id_b), Some(root_b));
+    assert_eq!(engine.all_frames(), [root_a, root_b]);
+
+    // Independent per-page visibility.
+    engine.set_page_visible(page_a, false);
+    let (hidden_a, hidden_b) = engine.dom_mut().read(|cx| {
+        let win_a = cx.window_of(doc_a.get(cx.gc)).unwrap();
+        let win_b = cx.window_of(doc_b.get(cx.gc)).unwrap();
+        (cx.page_hidden(win_a), cx.page_hidden(win_b))
+    });
+    assert!(hidden_a);
+    assert!(!hidden_b);
+
+    // Both local roots run sleeping wasm scripts in the shared StoreSet.
+    engine.run_wasm_script(
+        root_a,
+        &WasmScript {
+            bytes: guest(),
+            url: "https://a.test/page.wasm",
+        },
+    );
+    engine.run_wasm_script(
+        root_b,
+        &WasmScript {
+            bytes: guest(),
+            url: "https://b.test/page.wasm",
+        },
+    );
+    assert!(engine.until_next_timer().is_some());
+
+    // Destroy root A: its sleeping script and document mapping go, while root B's survives.
+    let _ = engine.destroy_local_root(root_a);
+    assert!(!engine.has_local_root(root_a));
+    assert!(engine.has_local_root(root_b));
+    assert_eq!(engine.frame_of_document(id_a), None);
+    assert_eq!(engine.frame_of_document(id_b), Some(root_b));
+    assert_eq!(engine.frame_of_token(token_a), None);
+    assert_eq!(engine.all_frames(), [root_b]);
+    assert!(
+        engine.until_next_timer().is_some(),
+        "root B's timer remains"
+    );
+
+    // Advance past sleep deadline: only root B wakes and completes its turn.
+    time.store(1_000_000_000 + 10_000_000, Ordering::Relaxed);
+    assert!(engine.run_due_guests());
+    let read_lines = |engine: &mut WasmEngine, doc: &NodeRoot| -> Vec<String> {
+        engine.dom_mut().read(|cx| {
+            let html = cx.first_child(doc.get(cx.gc)).unwrap();
+            let mut lines = Vec::new();
+            let mut child = cx.first_child(html);
+            while let Some(at) = child {
+                lines.push(cx.text_content(at).unwrap().to_string());
+                child = cx.next_sibling(at);
+            }
+            lines
+        })
+    };
+    assert_eq!(read_lines(&mut engine, &doc_a), ["before the wait"]);
+    assert_eq!(
+        read_lines(&mut engine, &doc_b),
+        ["before the wait", "after the wait"]
+    );
+
+    drop(doc_a);
+    drop(doc_b);
+    engine.close_page(page_a);
+    engine.close_page(page_b);
 }

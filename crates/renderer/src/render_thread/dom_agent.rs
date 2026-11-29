@@ -2124,6 +2124,12 @@ mod tests {
     struct Lent<'a>(&'a mut Dom);
 
     impl DevToolsPage for Lent<'_> {
+        fn root(&self) -> dom_api::FrameId {
+            dom_api::FrameId(0)
+        }
+
+        fn show_root(&mut self, _: dom_api::FrameId) {}
+
         fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn dom_api::FrameLayout>) {
             (self.0, None)
         }

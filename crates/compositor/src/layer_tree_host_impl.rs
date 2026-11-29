@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base::SequenceNumber;
 use base::numerics::{clamp_ceil, clamp_floor};
@@ -464,6 +464,61 @@ struct LayerTreeImpl {
     source_frame_number: u64,
 }
 
+/// Process-wide tile raster worker pool (`cc::CategorizedWorkerPool`),
+/// shared by all `LayerTreeHostImpl` instances in a renderer process. Built
+/// lazily the first time a frame has more than one tile to raster and
+/// `num_threads > 1`.
+pub struct RasterPool {
+    num_threads: usize,
+    pool: OnceLock<Option<rayon::ThreadPool>>,
+}
+
+impl RasterPool {
+    /// Creates a lazy pool configured for `num_threads` workers. Values
+    /// `<= 1` raster inline on the compositor thread without spawning workers.
+    pub fn new(num_threads: usize) -> Self {
+        Self {
+            num_threads,
+            pool: OnceLock::new(),
+        }
+    }
+
+    /// The configured worker count.
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    /// Whether the underlying worker pool has been initialized (for tests).
+    pub fn is_initialized(&self) -> bool {
+        self.pool.get().is_some()
+    }
+
+    pub(crate) fn get_or_init(&self) -> Option<&rayon::ThreadPool> {
+        if self.num_threads <= 1 {
+            return None;
+        }
+        self.pool
+            .get_or_init(|| {
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "a thread's index, below the number of threads asked for"
+                )]
+                let built = rayon::ThreadPoolBuilder::new()
+                    .num_threads(self.num_threads)
+                    .thread_name(|i| format!("CompositorTileWorker{}", i + 1))
+                    .build();
+                match built {
+                    Ok(pool) => Some(pool),
+                    Err(e) => {
+                        tracing::warn!("no raster threads, rastering on the compositor's: {e}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+}
+
 /// `cc::LayerTreeHostImpl`: the impl-side half. Owns tiles and resources and
 /// produces compositor frames.
 pub struct LayerTreeHostImpl {
@@ -502,10 +557,9 @@ pub struct LayerTreeHostImpl {
     /// This compositor's own: no other renderer shares it. Its raster
     /// workers do.
     raster_cache: raster::RasterCache,
-    /// `settings.num_raster_threads` threads (cc's `CategorizedWorkerPool`,
-    /// one a renderer), made the first time there are tiles for more than
-    /// one.
-    raster_pool: Option<rayon::ThreadPool>,
+    /// Shared tile raster worker pool (`cc::CategorizedWorkerPool`), made
+    /// the first time there are tiles for more than one worker.
+    raster_pool: Arc<RasterPool>,
 }
 
 /// A tile to raster: which, how, and with which of its list's ops. With
@@ -556,6 +610,10 @@ impl LayerTreeHostImpl {
         settings: LayerTreeSettings,
         frame_sink: Box<dyn LayerTreeFrameSink>,
     ) -> Self {
+        let raster_pool = settings
+            .raster_pool
+            .clone()
+            .unwrap_or_else(|| Arc::new(RasterPool::new(settings.num_raster_threads)));
         Self {
             settings,
             frame_sink,
@@ -572,7 +630,7 @@ impl LayerTreeHostImpl {
             resource_ids: SequenceNumber::starting_at(1),
             frame_tokens: SequenceNumber::starting_at(1),
             raster_cache: raster::RasterCache::default(),
-            raster_pool: None,
+            raster_pool,
         }
     }
 
@@ -1309,26 +1367,8 @@ impl LayerTreeHostImpl {
             }
         }
 
-        // Raster, on the pool's threads if there are tiles for more than
+        // Raster, on the shared pool's threads if there are tiles for more than
         // one; reading each tile's pixels for one color there too.
-        let threads = self.settings.num_raster_threads;
-        if jobs.len() > 1 && threads > 1 && self.raster_pool.is_none() {
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "a thread's index, below the number of threads asked for"
-            )]
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|i| format!("CompositorTileWorker{}", i + 1))
-                .build();
-            match pool {
-                Ok(pool) => self.raster_pool = Some(pool),
-                Err(e) => {
-                    tracing::warn!("no raster threads, rastering on the compositor's: {e}");
-                    self.settings.num_raster_threads = 1;
-                }
-            }
-        }
         let cache = &self.raster_cache;
         // Done with each tile where it was rastered: its pixels go to the
         // GPU, or into what is kept, right away, not all of a frame's at
@@ -1388,12 +1428,15 @@ impl LayerTreeHostImpl {
                 }
             })
         };
-        let rastered: Vec<Rastered> = match &self.raster_pool {
-            Some(pool) if jobs.len() > 1 => {
+        let rastered: Vec<Rastered> = match (jobs.len() > 1)
+            .then(|| self.raster_pool.get_or_init())
+            .flatten()
+        {
+            Some(pool) => {
                 use rayon::prelude::*;
                 pool.install(|| jobs.par_iter().map(raster).collect())
             }
-            _ => jobs.iter().map(raster).collect(),
+            None => jobs.iter().map(raster).collect(),
         };
 
         let Some(tree) = self.pending_tree.as_mut().or(self.active_tree.as_mut()) else {
@@ -2757,7 +2800,7 @@ mod tests {
                 },
             );
             let prepared = host.host_impl().tiles_prepared();
-            let pooled = host.host_impl().raster_pool.is_some();
+            let pooled = host.host_impl().raster_pool.is_initialized();
             let tiles = host
                 .host_impl()
                 .active_tree

@@ -4,9 +4,10 @@
 //! pages, and what V8's own `console` hands its calls to.
 //!
 //! One per isolate, made with it and gone with it: V8's builtin `console`
-//! does nothing without the inspector as its delegate. The renderer's tab
-//! is its one context group. It lives in an isolate slot, so script entries
-//! and bindings alike reach it ([`context_created`], [`exception_thrown`]);
+//! does nothing without the inspector as its delegate. Each local root has
+//! its own context group id (allocated by the engine). It lives in an
+//! isolate slot, so script entries and bindings alike reach it
+//! ([`context_created`], [`exception_thrown`]);
 //! [`V8PerIsolateData`](crate::V8PerIsolateData) holds the sessions.
 //!
 //! A session's messages go in as V8 runs page script (`Runtime.evaluate`),
@@ -26,8 +27,10 @@ use v8::inspector::{
     V8StackTrace,
 };
 
-/// The renderer's tab: the inspector's one context group.
-const CONTEXT_GROUP: i32 = 1;
+/// Each local root's default realm, keyed by its V8 inspector context group
+/// id (`Blink`'s `MainThreadDebugger::ensureDefaultContextInGroup`). Weak so
+/// the inspector never keeps a discarded realm alive.
+type DefaultContexts = Rc<RefCell<HashMap<i32, v8::Weak<v8::Context>>>>;
 
 /// The most promises reported as unhandled whose later handler is told to
 /// DevTools (Blink's `kMaxReportedHandlersPendingResolution`).
@@ -101,16 +104,17 @@ pub trait Queue {
     /// itself: whether it did. Script is paused at a statement, so no one
     /// borrows the isolate's state: it may (`isolate_state_mut`).
     fn answer_here(&self, isolate: &mut v8::Isolate, session: &str, message: &str) -> bool;
-    /// Script paused, before the loop takes the first message: the
-    /// renderer's agents tell what script did up to there (the DOM's
-    /// changes), with the isolate's state as `answer_here` borrows it.
-    fn paused(&self, isolate: &mut v8::Isolate);
-    /// Script paused waits for the next: what the last command changed
-    /// (script the console ran) is told, and drawn at the next frame.
-    fn waiting(&self, isolate: &mut v8::Isolate);
-    /// Script paused: the frame `next` said is to be drawn, with the
-    /// isolate's state as `answer_here` borrows it.
-    fn render(&self, isolate: &mut v8::Isolate);
+    /// Script paused in `context_group`, before the loop takes the first
+    /// message: the renderer's agents tell what script did up to there (the
+    /// DOM's changes), with the isolate's state as `answer_here` borrows it.
+    fn paused(&self, isolate: &mut v8::Isolate, context_group: i32);
+    /// Script paused in `context_group` waits for the next: what the last
+    /// command changed (script the console ran) is told, and drawn at the
+    /// next frame.
+    fn waiting(&self, isolate: &mut v8::Isolate, context_group: i32);
+    /// Script paused in `context_group`: the frame `next` said is to be
+    /// drawn, with the isolate's state as `answer_here` borrows it.
+    fn render(&self, isolate: &mut v8::Isolate, context_group: i32);
     /// The inspector took a command of `session`'s while script was paused
     /// or running: what the session has on in it now ([`Inspector::state`]),
     /// for the renderer to tell the browser if it changed.
@@ -303,18 +307,18 @@ impl Shared {
     /// renderer's own agents). The renderer ending lets script go on, to
     /// its termination. `isolate` is the paused one, for the renderer's
     /// own agents to borrow its state through.
-    fn run_paused(&self, isolate: &mut v8::Isolate) {
+    fn run_paused(&self, isolate: &mut v8::Isolate, context_group: i32) {
         let Some(queue) = self.queue.get() else {
             return;
         };
         self.quit.set(false);
-        queue.paused(isolate);
+        queue.paused(isolate, context_group);
         let mut after = Vec::new();
         let mut gone = Vec::new();
         while !self.quit.get() {
-            queue.waiting(isolate);
+            queue.waiting(isolate, context_group);
             match queue.next() {
-                Queued::Render => queue.render(isolate),
+                Queued::Render => queue.render(isolate, context_group),
                 Queued::Message { session, message } => {
                     let waiting = after
                         .iter()
@@ -398,21 +402,22 @@ struct Client {
     shared: Rc<Shared>,
     console: Rc<RefCell<Option<ConsoleSink>>>,
     subtypes: Rc<RefCell<Option<Subtypes>>>,
-    /// The main frame's realm, which a command that names no context runs
-    /// in (Blink's `MainThreadDebugger::ensureDefaultContextInGroup`).
-    default_context: Rc<RefCell<Option<v8::Weak<v8::Context>>>>,
+    /// Each local root's default realm, keyed by context group id, which a
+    /// command that names no context runs in (Blink's
+    /// `MainThreadDebugger::ensureDefaultContextInGroup`).
+    default_contexts: DefaultContexts,
     /// The isolate, for the default context's handle.
     isolate: v8::UnsafeRawIsolatePtr,
 }
 
 impl V8InspectorClientImpl for Client {
-    fn run_message_loop_on_pause(&self, _context_group_id: i32) {
+    fn run_message_loop_on_pause(&self, context_group_id: i32) {
         // SAFETY: V8 calls this on the isolate's thread as script pauses at
         // a statement: the isolate is alive (the inspector goes before it),
         // and the Rust around the script has handed its scope to V8, so it
         // holds no borrow of the isolate's state while the loop lends it.
         let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(self.isolate) };
-        self.shared.run_paused(&mut isolate);
+        self.shared.run_paused(&mut isolate, context_group_id);
     }
 
     fn quit_message_loop_on_pause(&self) {
@@ -427,10 +432,10 @@ impl V8InspectorClientImpl for Client {
 
     fn ensure_default_context_in_group(
         &self,
-        _context_group_id: i32,
+        context_group_id: i32,
     ) -> Option<v8::Local<'_, v8::Context>> {
-        let context = self.default_context.borrow();
-        let context = context.as_ref()?;
+        let contexts = self.default_contexts.borrow();
+        let context = contexts.get(&context_group_id)?;
         // SAFETY: V8's inspector calls this on the isolate's thread while it
         // looks for a command's context, in a handle scope of its own; the
         // isolate is alive (the inspector goes before it).
@@ -542,6 +547,7 @@ impl ChannelImpl for Outlet {
 
 /// A promise reported as unhandled, until its handler comes or it goes.
 struct Reported {
+    context_group: i32,
     promise: v8::Weak<v8::Promise>,
     exception_id: u32,
 }
@@ -552,7 +558,7 @@ pub(crate) struct DevTools {
     inspector: V8Inspector,
     console: Rc<RefCell<Option<ConsoleSink>>>,
     subtypes: Rc<RefCell<Option<Subtypes>>>,
-    default_context: Rc<RefCell<Option<v8::Weak<v8::Context>>>>,
+    default_contexts: DefaultContexts,
     /// Promises reported as unhandled, oldest first.
     reported: RefCell<Vec<Reported>>,
 }
@@ -562,12 +568,12 @@ impl DevTools {
         let shared = Rc::new(Shared::default());
         let console = Rc::new(RefCell::new(None));
         let subtypes = Rc::new(RefCell::new(None));
-        let default_context = Rc::new(RefCell::new(None));
+        let default_contexts = Rc::new(RefCell::new(HashMap::new()));
         let client = V8InspectorClient::new(Box::new(Client {
             shared: shared.clone(),
             console: console.clone(),
             subtypes: subtypes.clone(),
-            default_context: default_context.clone(),
+            default_contexts: default_contexts.clone(),
             // SAFETY: only used while the client is: the inspector, which
             // owns it, goes before the isolate.
             isolate: unsafe { isolate.as_raw_isolate_ptr() },
@@ -577,7 +583,7 @@ impl DevTools {
             inspector: V8Inspector::create(isolate, client),
             console,
             subtypes,
-            default_context,
+            default_contexts,
             reported: RefCell::new(Vec::new()),
         }
     }
@@ -594,13 +600,19 @@ impl DevTools {
         *self.console.borrow_mut() = Some(sink);
     }
 
-    /// A session of a DevTools client, the browser's `session`, whose
-    /// answers and events go to `send`. Fully trusted: whoever reaches the
-    /// renderer's sessions already controls the browser. With `state`
-    /// ([`Self::state`], another isolate's inspector's), it goes on from
-    /// there: V8 restores its domains as they were, and its breakpoints by
-    /// URL are set again (their answers no one's).
-    pub(crate) fn attach(&self, session: String, send: SessionSend, state: Option<&[u8]>) {
+    /// A session of a DevTools client, the browser's `session`, attached to
+    /// `context_group`, whose answers and events go to `send`. Fully trusted:
+    /// whoever reaches the renderer's sessions already controls the browser.
+    /// With `state` ([`Self::state`], another isolate's inspector's), it goes
+    /// on from there: V8 restores its domains as they were, and its
+    /// breakpoints by URL are set again (their answers no one's).
+    pub(crate) fn attach(
+        &self,
+        session: String,
+        context_group: i32,
+        send: SessionSend,
+        state: Option<&[u8]>,
+    ) {
         let alive = Rc::new(Cell::new(true));
         let url_breakpoints = Rc::new(RefCell::new(UrlBreakpoints::default()));
         let made = Rc::new(OnceCell::new());
@@ -612,7 +624,7 @@ impl DevTools {
         };
         let (v8_state, commands) = state.map(parse_state).unwrap_or_default();
         let connected = Rc::new(self.inspector.connect(
-            CONTEXT_GROUP,
+            context_group,
             Channel::new(Box::new(outlet)),
             StringView::from(v8_state),
             V8InspectorClientTrustLevel::FullyTrusted,
@@ -790,13 +802,14 @@ pub fn add_inspected_object(
     }
 }
 
-/// Tells the inspector of `context`, a frame's realm (DevTools'
-/// `Runtime.executionContextCreated`): the frame's main world, for the
-/// frame DevTools calls `frame_id`; the main frame's is where a command
-/// that names no context runs.
+/// Tells the inspector of `context`, a frame's realm in `context_group`
+/// (DevTools' `Runtime.executionContextCreated`): the frame's main world,
+/// for the frame DevTools calls `frame_id`; the local root's (`main == true`)
+/// is where a command that names no context runs for that group.
 pub fn context_created(
     scope: &mut v8::PinScope<'_, '_>,
     context: v8::Local<'_, v8::Context>,
+    context_group: i32,
     origin: &str,
     frame_id: Option<&str>,
     main: bool,
@@ -805,7 +818,10 @@ pub fn context_created(
         return;
     };
     if main {
-        *devtools.default_context.borrow_mut() = Some(v8::Weak::new(scope, context));
+        devtools
+            .default_contexts
+            .borrow_mut()
+            .insert(context_group, v8::Weak::new(scope, context));
     }
     // As Blink's `MainThreadDebugger::ContextCreated` describes a frame's
     // main world.
@@ -816,23 +832,31 @@ pub fn context_created(
     let aux = aux.to_string();
     devtools.inspector.context_created_with_origin(
         context,
-        CONTEXT_GROUP,
+        context_group,
         StringView::empty(),
         StringView::from(origin.as_bytes()),
         StringView::from(aux.as_bytes()),
     );
 }
 
-/// Tells the inspector every context has gone, as the main frame's
-/// document is discarded (`Runtime.executionContextsCleared`; Blink's
-/// `MainThreadDebugger::DidClearContextsForFrame`): the console messages
-/// and the exceptions reported go with them.
-pub fn contexts_cleared(isolate: &v8::Isolate) {
+/// Tells the inspector every context in `context_group` has gone, as a
+/// local root's document is discarded (`Runtime.executionContextsCleared`;
+/// Blink's `MainThreadDebugger::DidClearContextsForFrame`): the console
+/// messages, default context, and reported rejections of that group go with
+/// them, leaving other context groups intact.
+pub fn contexts_cleared(isolate: &v8::Isolate, context_group: i32) {
     let Some(devtools) = devtools(isolate) else {
         return;
     };
-    devtools.inspector.reset_context_group(CONTEXT_GROUP);
-    devtools.reported.borrow_mut().clear();
+    devtools.inspector.reset_context_group(context_group);
+    devtools
+        .default_contexts
+        .borrow_mut()
+        .remove(&context_group);
+    devtools
+        .reported
+        .borrow_mut()
+        .retain(|reported| reported.context_group != context_group);
 }
 
 /// Tells the inspector `context` has gone with its document
@@ -912,11 +936,12 @@ pub fn capture_stack(isolate: &v8::Isolate, max_async_depth: i32) -> Option<Stri
     devtools(isolate)?.capture_stack(max_async_depth)
 }
 
-/// `promise`'s rejection was reported as unhandled with `exception_id`:
-/// DevTools is told if a handler comes later.
+/// `promise`'s rejection in `context_group` was reported as unhandled with
+/// `exception_id`: DevTools is told if a handler comes later.
 pub fn rejection_reported(
     scope: &mut v8::PinScope<'_, '_>,
     promise: v8::Local<'_, v8::Promise>,
+    context_group: i32,
     exception_id: u32,
 ) {
     let Some(devtools) = devtools(scope) else {
@@ -928,6 +953,7 @@ pub fn rejection_reported(
         reported.remove(0);
     }
     reported.push(Reported {
+        context_group,
         promise: v8::Weak::new(scope, promise),
         exception_id,
     });

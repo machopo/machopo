@@ -431,40 +431,292 @@ pub struct ClassicScript<'a> {
     pub use_credentials: bool,
 }
 
-/// The DOM's engine for a page: its browsing contexts by `FrameId`
-/// (the top-level one's, `top_frame`, and a child's for each iframe), each
-/// one document and its window at a time; its documents' parsers' host too
-/// (the parser constructs custom elements through it).
+/// One page (tab / browsing context group's top-level navigable chain)
+/// inside a [`ScriptEngine`], corresponding to Blink's `blink::Page`.
+/// Allocated by the engine's own sequence counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageId(pub u64);
+
+/// Zero-allocation borrowed handle to one local root inside a [`ScriptEngine`]
+/// (corresponding to Blink's `WebFrameWidgetImpl` + local root `LocalFrameView`).
+/// Obtained through [`ScriptEngine::local_root`]; groups all local-root-scoped
+/// layout, input, rendering update, sink/host, and DevTools operations.
+pub struct EngineLocalRoot<'a> {
+    engine: &'a mut dyn ScriptEngine,
+    root: crate::FrameId,
+}
+
+impl<'a> EngineLocalRoot<'a> {
+    /// This local root's frame identifier.
+    pub fn frame_id(&self) -> crate::FrameId {
+        self.root
+    }
+
+    /// Sets or replaces this local root's layout.
+    pub fn set_layout(&mut self, layout: Box<dyn FrameLayout>) {
+        self.engine.local_root_set_layout(self.root, layout);
+    }
+
+    /// Borrows the DOM and this local root's layout.
+    pub fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn FrameLayout>) {
+        self.engine.local_root_dom_and_layout(self.root)
+    }
+
+    /// Consumes this handle, returning a borrow of the DOM and this local
+    /// root's layout tied directly to the engine's lifetime `'a`.
+    pub fn into_dom_and_layout(self) -> (&'a mut Dom, Option<&'a mut dyn FrameLayout>) {
+        self.engine.local_root_dom_and_layout(self.root)
+    }
+
+    /// Takes this local root's layout back out.
+    pub fn take_layout(&mut self) -> Option<Box<dyn FrameLayout>> {
+        self.engine.local_root_take_layout(self.root)
+    }
+
+    /// Sets this local root's frame client.
+    pub fn set_frame_client(&mut self, client: Box<dyn FrameClient>) {
+        self.engine.local_root_set_frame_client(self.root, client);
+    }
+
+    /// Sets this local root's load sink.
+    pub fn set_load_sink(&mut self, sink: Box<dyn LoadSink>) {
+        self.engine.local_root_set_load_sink(self.root, sink);
+    }
+
+    /// Sets this local root's storage host.
+    pub fn set_storage_host(&mut self, host: Box<dyn crate::StorageHost>) {
+        self.engine.local_root_set_storage_host(self.root, host);
+    }
+
+    /// Sets this local root's input monitor (`isInputPending()`).
+    pub fn set_input_monitor(&mut self, monitor: Box<dyn crate::InputMonitor>) {
+        self.engine.local_root_set_input_monitor(self.root, monitor);
+    }
+
+    /// Mouse input on this local root's subtree.
+    pub fn handle_mouse(&mut self, input: &MouseInput) -> crate::CursorKeyword {
+        self.engine.local_root_handle_mouse(self.root, input)
+    }
+
+    /// Recomputes hover/boundary state under the last mouse position for this
+    /// local root.
+    pub fn recompute_under_mouse(&mut self) -> Option<crate::CursorKeyword> {
+        self.engine.local_root_recompute_under_mouse(self.root)
+    }
+
+    /// Wheel input on this local root's subtree.
+    pub fn handle_wheel(&mut self, input: &WheelInput) -> bool {
+        self.engine.local_root_handle_wheel(self.root, input)
+    }
+
+    /// Key input on this local root's subtree.
+    pub fn handle_key(&mut self, input: &KeyInput) -> KeyResult {
+        self.engine.local_root_handle_key(self.root, input)
+    }
+
+    /// Tab from the browser's toolbar into this local root.
+    pub fn set_initial_focus(&mut self, reverse: bool) {
+        self.engine.local_root_set_initial_focus(self.root, reverse);
+    }
+
+    /// Popup menu closed for a `<select>` in this local root.
+    pub fn popup_menu_closed(&mut self, select: NodeId, result: crate::PopupResult) {
+        self.engine
+            .local_root_popup_menu_closed(self.root, select, result);
+    }
+
+    /// Begins a rendering update for this local root's frame subtree.
+    pub fn begin_rendering_update(&mut self) {
+        self.engine.local_root_begin_rendering_update(self.root);
+    }
+
+    /// Ends this local root's rendering update.
+    pub fn end_rendering_update(&mut self) {
+        self.engine.local_root_end_rendering_update(self.root);
+    }
+
+    /// Frames in this local root's subtree, in shadow-including tree order.
+    pub fn frames_in_tree_order(&mut self) -> Vec<crate::FrameId> {
+        self.engine.local_root_frames_in_tree_order(self.root)
+    }
+
+    /// Frames in this local root's subtree, in creation order.
+    pub fn frames(&mut self) -> Vec<crate::FrameId> {
+        self.engine.local_root_frames(self.root)
+    }
+
+    /// Documents in this local root's subtree, in tree order.
+    pub fn documents_in_tree_order(&mut self) -> Vec<NodeId> {
+        self.engine.local_root_documents_in_tree_order(self.root)
+    }
+
+    /// Whether any frame in this local root has animation frame callbacks.
+    pub fn has_animation_frames(&mut self) -> bool {
+        self.engine.local_root_has_animation_frames(self.root)
+    }
+
+    /// Whether any frame in this local root has animations wanting frames.
+    pub fn animations_want_frames(&mut self) -> bool {
+        self.engine.local_root_animations_want_frames(self.root)
+    }
+
+    /// Runs animation frame callbacks for this local root's subtree.
+    pub fn run_animation_frames(&mut self, frame_time: Instant) {
+        self.engine
+            .local_root_run_animation_frames(self.root, frame_time);
+    }
+
+    /// Flushes autofocus candidates for this local root's document.
+    pub fn flush_autofocus_candidates(&mut self) {
+        self.engine.local_root_flush_autofocus_candidates(self.root);
+    }
+
+    /// Runs HTML focus fixup across this local root's subtree.
+    pub fn run_focus_fixup(&mut self) {
+        self.engine.local_root_run_focus_fixup(self.root);
+    }
+
+    /// Reports this local root's title to its frame client if it changed.
+    pub fn tell_title(&mut self) {
+        self.engine.local_root_tell_title(self.root);
+    }
+
+    /// Whether child frames in this local root changed since last asked.
+    pub fn take_frames_changed(&mut self) -> bool {
+        self.engine.local_root_take_frames_changed(self.root)
+    }
+
+    /// Takes frame requests queued for this local root's subtree.
+    pub fn take_frame_requests(&mut self) -> Vec<crate::FrameRequest> {
+        self.engine.local_root_take_frame_requests(self.root)
+    }
+
+    /// Sends queued image fetches for this local root's subtree.
+    pub fn send_image_fetches(&mut self) {
+        self.engine.local_root_send_image_fetches(self.root);
+    }
+
+    /// Sends queued script fetches for this local root's subtree.
+    pub fn send_script_fetches(&mut self) {
+        self.engine.local_root_send_script_fetches(self.root);
+    }
+
+    /// Sends queued stylesheet fetches for this local root's subtree.
+    pub fn send_sheet_fetches(&mut self) {
+        self.engine.local_root_send_sheet_fetches(self.root);
+    }
+
+    /// Attaches a DevTools session to this local root's inspector context group.
+    pub fn devtools_attach(&mut self, session: String, send: DevToolsSend, state: Option<&[u8]>) {
+        self.engine
+            .local_root_devtools_attach(self.root, session, send, state);
+    }
+
+    /// Borrows a [`DevToolsPage`] initially showing this local root.
+    pub fn devtools_page(&mut self) -> Box<dyn DevToolsPage + '_> {
+        self.engine.local_root_devtools_page(self.root)
+    }
+
+    /// Consumes this handle into a [`DevToolsPage`] tied to lifetime `'a`.
+    pub fn into_devtools_page(self) -> Box<dyn DevToolsPage + 'a> {
+        self.engine.local_root_devtools_page(self.root)
+    }
+
+    /// This local root's V8 inspector context group id, if the engine has one.
+    pub fn context_group(&mut self) -> Option<i32> {
+        self.engine.local_root_context_group(self.root)
+    }
+}
+
+/// The DOM's script engine for a renderer process: manages pages ([`PageId`])
+/// and local roots ([`EngineLocalRoot`], each a browsing-context subtree by
+/// `FrameId`), each frame holding one active document and window at a time;
+/// its documents' parsers' host too (the parser constructs custom elements
+/// through it).
 pub trait ScriptEngine: ParserHost {
     /// The DOM the engine's documents are in, as long as the engine is
     /// borrowed (none of its calls runs meanwhile): the parser builds a
     /// document in it.
     fn dom_mut(&mut self) -> &mut Dom;
 
-    /// The frame's layout, the host's (its document's members bring it up
-    /// to date and read it): replaces the one before.
-    fn set_layout(&mut self, layout: Box<dyn FrameLayout>);
+    /// Creates a new page (`blink::Page`) inside this engine.
+    fn create_page(&mut self) -> PageId;
 
-    /// The DOM and the frame's layout, if it has one, both borrowed (none
-    /// of the engine's calls runs meanwhile): what the host's frame needs.
-    fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn FrameLayout>);
+    /// Closes `page`, releasing its page-level state (including session
+    /// history). All local roots belonging to `page` should be destroyed
+    /// first.
+    fn close_page(&mut self, page: PageId);
 
-    /// Takes the layout back (`set_layout`'s), as the page changes
-    /// engines: what it holds of the host's goes to the next one's.
-    fn take_layout(&mut self) -> Option<Box<dyn FrameLayout>>;
+    /// Creates a new local root frame belonging to `page`, identified by the
+    /// browser's `local_token` (for IPC) and `devtools_token` (for DevTools),
+    /// allocating a fresh inspector context group where supported.
+    fn create_local_root(
+        &mut self,
+        page: PageId,
+        local_token: crate::LocalFrameToken,
+        devtools_token: crate::DevToolsFrameToken,
+    ) -> crate::FrameId;
 
-    /// The top-level browsing context's number.
-    fn top_frame(&self) -> crate::FrameId;
+    /// Destroys local root `root` and its entire child frame subtree:
+    /// discards their documents, clears the local root's inspector context
+    /// group, drops its hosts/sinks, and returns its layout (if installed)
+    /// so the caller can drop it cleanly.
+    fn destroy_local_root(&mut self, root: crate::FrameId) -> Option<Box<dyn FrameLayout>>;
 
-    /// Child frame `frame`'s token, which the browser and DevTools call it
-    /// by; none for one the engine doesn't have (any more: it goes as its
-    /// iframe does). The engine's frames are the one list of them (Blink's
-    /// `FrameTree`): the host asks, keeping none of its own.
+    /// Whether `root` is a currently live local root in this engine.
+    fn has_local_root(&mut self, root: crate::FrameId) -> bool;
+
+    /// The local root owning `frame` (`Some(frame)` when `frame` is itself a
+    /// local root, or its local-root ancestor for a child iframe).
+    fn local_root_of(&mut self, frame: crate::FrameId) -> Option<crate::FrameId>;
+
+    /// The [`PageId`] owning `frame` (local root or child frame).
+    fn page_of(&mut self, frame: crate::FrameId) -> Option<PageId>;
+
+    /// Coerces `self` to `&mut dyn ScriptEngine` for [`Self::local_root`].
+    fn as_engine_mut(&mut self) -> &mut dyn ScriptEngine;
+
+    /// Returns a zero-allocation [`EngineLocalRoot`] handle for `root`, or
+    /// `None` if `root` is not a live local root.
+    fn local_root(&mut self, root: crate::FrameId) -> Option<EngineLocalRoot<'_>> {
+        if self.has_local_root(root) {
+            Some(EngineLocalRoot {
+                engine: self.as_engine_mut(),
+                root,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Sets or replaces local root `root`'s layout.
+    fn local_root_set_layout(&mut self, root: crate::FrameId, layout: Box<dyn FrameLayout>);
+
+    /// Borrows the DOM and local root `root`'s layout.
+    fn local_root_dom_and_layout(
+        &mut self,
+        root: crate::FrameId,
+    ) -> (&mut Dom, Option<&mut dyn FrameLayout>);
+
+    /// Takes local root `root`'s layout back out.
+    fn local_root_take_layout(&mut self, root: crate::FrameId) -> Option<Box<dyn FrameLayout>>;
+
+    /// Frame `frame`'s instance token (local root or child frame), which the
+    /// browser names it by; none for one the engine doesn't have.
     fn frame_token(&mut self, _frame: crate::FrameId) -> Option<crate::LocalFrameToken> {
         None
     }
 
-    /// The child frame whose token is `token`, if the engine has it.
+    /// Frame `frame`'s stable DevTools token (local root or child frame).
+    fn frame_devtools_token(
+        &mut self,
+        _frame: crate::FrameId,
+    ) -> Option<crate::DevToolsFrameToken> {
+        None
+    }
+
+    /// The frame (local root or child) whose instance token is `token`, if
+    /// the engine has it.
     fn frame_of_token(&mut self, _token: crate::LocalFrameToken) -> Option<crate::FrameId> {
         None
     }
@@ -547,10 +799,9 @@ pub trait ScriptEngine: ParserHost {
             .mutate(|cx| cx.set_origin_source(document.get(cx.gc), source.get(cx.gc)));
     }
 
-    /// What the engine asks the host to do for its frames since the last
-    /// time (a child to navigate, a navigation script made, a blob URL
-    /// registered or revoked), in order, taken.
-    fn take_frame_requests(&mut self) -> Vec<crate::FrameRequest>;
+    /// What the engine asks the host to do for local root `root`'s frames
+    /// since the last time, in order, taken.
+    fn local_root_take_frame_requests(&mut self, root: crate::FrameId) -> Vec<crate::FrameRequest>;
 
     /// `frame`'s navigation to another document on its way, booked as the
     /// frame client sent it (`NavigationRequest`); none by default (an
@@ -654,89 +905,89 @@ pub trait ScriptEngine: ParserHost {
     /// one no longer in its document.
     fn fire_scroll_event(&mut self, target: dom::NodeId);
 
-    /// The user's mouse `input` on the window's document
+    /// The user's mouse `input` on local root `root`'s document
     /// (`EventHandler::handle_mouse`: hit tested in the frame's layout, a
     /// microtask checkpoint after each event), then a microtask
     /// checkpoint: the cursor for what the pointer is over (never `auto`).
-    fn handle_mouse(&mut self, input: &MouseInput) -> crate::CursorKeyword;
+    fn local_root_handle_mouse(
+        &mut self,
+        root: crate::FrameId,
+        input: &MouseInput,
+    ) -> crate::CursorKeyword;
 
-    /// What the pointer is over, found again where it last was after a
-    /// rendering update (`EventHandler::recompute_under_mouse`: the
-    /// boundary events, no `mousemove`), then a microtask checkpoint: the
-    /// cursor for it; none before the pointer was over the page.
-    fn recompute_under_mouse(&mut self) -> Option<crate::CursorKeyword>;
+    /// What the pointer is over in local root `root`, found again where it
+    /// last was after a rendering update (`EventHandler::recompute_under_mouse`).
+    fn local_root_recompute_under_mouse(
+        &mut self,
+        root: crate::FrameId,
+    ) -> Option<crate::CursorKeyword>;
 
-    /// The user's wheel `input` on the window's document
+    /// The user's wheel `input` on local root `root`'s document
     /// (`EventHandler::handle_wheel`), then a microtask checkpoint: whether
     /// nothing canceled its `wheel` event (the host scrolls then).
-    fn handle_wheel(&mut self, input: &WheelInput) -> bool;
+    fn local_root_handle_wheel(&mut self, root: crate::FrameId, input: &WheelInput) -> bool;
 
-    /// A key going down or up on the window's document
+    /// A key going down or up on local root `root`'s document
     /// (`EventHandler::handle_key`), then a microtask checkpoint: what it
     /// left the host to do.
-    fn handle_key(&mut self, input: &KeyInput) -> KeyResult;
+    fn local_root_handle_key(&mut self, root: crate::FrameId, input: &KeyInput) -> KeyResult;
 
-    /// Tab from the browser's toolbar into the page (`set_initial_focus`),
-    /// then a microtask checkpoint.
-    fn set_initial_focus(&mut self, reverse: bool);
+    /// Tab from the browser's toolbar into local root `root`
+    /// (`set_initial_focus`), then a microtask checkpoint.
+    fn local_root_set_initial_focus(&mut self, root: crate::FrameId, reverse: bool);
 
-    /// The popup the host showed for `select` (one of the window's
-    /// document's, by its id: `dom::PopupRequest`) closed with
-    /// `result` (`popup_menu_closed`), then a microtask checkpoint.
-    fn popup_menu_closed(&mut self, select: NodeId, result: crate::PopupResult);
+    /// The popup the host showed for `select` (in local root `root`) closed
+    /// with `result` (`popup_menu_closed`), then a microtask checkpoint.
+    fn local_root_popup_menu_closed(
+        &mut self,
+        root: crate::FrameId,
+        select: NodeId,
+        result: crate::PopupResult,
+    );
 
-    /// Whether a frame's window has an animation frame callback: the
-    /// host asks for a frame.
-    fn has_animation_frames(&mut self) -> bool;
+    /// Whether any frame in local root `root`'s subtree has an animation
+    /// frame callback: the host asks for a frame.
+    fn local_root_has_animation_frames(&mut self, root: crate::FrameId) -> bool;
 
-    /// Whether a frame's document has animations that run, or events of
-    /// theirs to send (`dom::Cx::animations_want_frames`): the host
-    /// asks for a frame, as after script played or canceled one.
-    fn animations_want_frames(&mut self) -> bool;
+    /// Whether any frame in local root `root`'s subtree has animations that
+    /// run, or events of theirs to send (`dom::Cx::animations_want_frames`).
+    fn local_root_animations_want_frames(&mut self, root: crate::FrameId) -> bool;
 
-    /// The frames, the top-level one first, each followed by its child
-    /// frames in their iframes' (shadow-including) tree order: HTML's order
-    /// of the documents the rendering update goes through. Between
-    /// `begin_rendering_update` and `end_rendering_update`, those of the
-    /// frames found as it began that are still there.
-    fn frames_in_tree_order(&mut self) -> Vec<crate::FrameId>;
+    /// The frames of local root `root`'s subtree, `root` first, each followed
+    /// by its child frames in their iframes' (shadow-including) tree order.
+    fn local_root_frames_in_tree_order(&mut self, root: crate::FrameId) -> Vec<crate::FrameId>;
 
-    /// The frames the engine has, in the order it made them (the top-level
-    /// one first): its own list, without walking the documents' trees (as
-    /// `frames_in_tree_order` does outside a rendering update), for what
-    /// asks after every task.
-    fn frames(&mut self) -> Vec<crate::FrameId>;
+    /// All frames across all local roots in this engine, in creation order
+    /// (for isolate-level task / parser lookup without walking DOM trees).
+    fn all_frames(&mut self) -> Vec<crate::FrameId>;
 
-    /// `frames_in_tree_order`'s documents.
-    fn documents_in_tree_order(&mut self) -> Vec<NodeId>;
+    /// The frames of local root `root`'s subtree, in the order they were made
+    /// (`root` first), without walking the documents' trees.
+    fn local_root_frames(&mut self, root: crate::FrameId) -> Vec<crate::FrameId>;
 
-    /// HTML's "update the rendering" begins: its documents (its `docs`),
-    /// found once by walking the frame tree's documents for their
-    /// iframes, are what each of its steps goes through until
-    /// `end_rendering_update`, rather than each step walking them again.
-    /// A frame that goes in the meantime is left out; one that comes is
-    /// the next update's (as HTML's `docs`, made as the update begins).
-    fn begin_rendering_update(&mut self);
+    /// `local_root_frames_in_tree_order`'s documents.
+    fn local_root_documents_in_tree_order(&mut self, root: crate::FrameId) -> Vec<NodeId>;
 
-    /// The rendering update is over: `frames_in_tree_order` walks again.
-    fn end_rendering_update(&mut self);
+    /// HTML's "update the rendering" begins for local root `root`'s subtree.
+    fn local_root_begin_rendering_update(&mut self, root: crate::FrameId);
 
-    /// HTML's "run the animation frame callbacks" of each frame's window
-    /// in tree order (`frames_in_tree_order`, as the step began), the
-    /// frame's time `frame_time` (`run_animation_frame_callbacks`), then a
-    /// microtask checkpoint.
-    fn run_animation_frames(&mut self, frame_time: Instant);
+    /// Local root `root`'s rendering update is over.
+    fn local_root_end_rendering_update(&mut self, root: crate::FrameId);
 
-    /// The page took or lost the system's focus (the browser's `SetFocus`):
-    /// kept for each window to come; the window's document's focus events
-    /// (`set_page_focused`), then a microtask checkpoint.
-    fn set_page_focused(&mut self, focused: bool);
+    /// HTML's "run the animation frame callbacks" of each frame's window in
+    /// local root `root`'s subtree in tree order.
+    fn local_root_run_animation_frames(&mut self, root: crate::FrameId, frame_time: Instant);
 
-    /// The page was hidden or shown (the browser's `WasHidden`,
-    /// `WasShown`): kept for each window to come; each document of the frame
-    /// tree's `visibilitychange` if it changed (`set_page_visible`), then a
-    /// microtask checkpoint.
-    fn set_page_visible(&mut self, visible: bool);
+    /// `page` took or lost the system's focus (the browser's `SetFocus`):
+    /// kept for each window to come on `page`; fires focus events on `page`'s
+    /// local roots, then a microtask checkpoint.
+    fn set_page_focused(&mut self, page: PageId, focused: bool);
+
+    /// `page` was hidden or shown (the browser's `WasHidden`, `WasShown`):
+    /// kept for each window to come on `page`; each document of `page`'s
+    /// local roots fires `visibilitychange` if it changed, then a microtask
+    /// checkpoint.
+    fn set_page_visible(&mut self, page: PageId, visible: bool);
 
     /// What WebDriver asks of `frame`'s document
     /// (`dom_api::webdriver`'s `answer`), in an operation:
@@ -791,14 +1042,15 @@ pub trait ScriptEngine: ParserHost {
         name: &str,
     ) -> Result<WebDriverValue, WebDriverScriptError>;
 
-    /// HTML's "flush autofocus candidates" of the top-level document at
+    /// HTML's "flush autofocus candidates" of local root `root`'s document at
     /// the start of the rendering update (`flush_autofocus_candidates`),
     /// then a microtask checkpoint.
-    fn flush_autofocus_candidates(&mut self);
+    fn local_root_flush_autofocus_candidates(&mut self, root: crate::FrameId);
 
-    /// HTML's focus fixup of each frame's document in tree order at the
-    /// rendering update (`focus_fixup`), then a microtask checkpoint.
-    fn run_focus_fixup(&mut self);
+    /// HTML's focus fixup of each frame's document in local root `root`'s
+    /// subtree in tree order at the rendering update (`focus_fixup`), then a
+    /// microtask checkpoint.
+    fn local_root_run_focus_fixup(&mut self, root: crate::FrameId);
 
     /// HTML's "react to environment changes" of `frame`'s document, whose
     /// viewport or device pixel ratio changed
@@ -820,9 +1072,9 @@ pub trait ScriptEngine: ParserHost {
         frame_time: std::time::Instant,
     ) -> crate::AnimationsUpdate;
 
-    /// The page's session history as the browser has it now: the current
+    /// `page`'s session history as the browser has it now: the current
     /// entry's index and how many there are (`history.length`).
-    fn set_session_history(&mut self, history: dom::SessionHistory);
+    fn set_session_history(&mut self, page: PageId, history: dom::SessionHistory);
 
     /// The browser's traversal to another entry of `frame`'s document
     /// (`traverse_within_document`): its URL `url`, its history's state
@@ -912,15 +1164,23 @@ pub trait ScriptEngine: ParserHost {
     /// checkpoint after it. Whether one ran.
     fn run_idle_callback(&mut self, deadline: std::time::Instant) -> bool;
 
-    /// What tells `isInputPending()` of the input waiting for the main
-    /// thread (`InputMonitor`), the host's: replaces the one before.
-    fn set_input_monitor(&mut self, monitor: Box<dyn crate::InputMonitor>);
+    /// What tells `isInputPending()` of the input waiting for local root
+    /// `root` (`InputMonitor`), the host's: replaces the one before.
+    fn local_root_set_input_monitor(
+        &mut self,
+        root: crate::FrameId,
+        monitor: Box<dyn crate::InputMonitor>,
+    );
 
-    /// What opens the frames' `localStorage` and hears what script changes
-    /// in it (`StorageHost`), the host's. An engine without `localStorage`
-    /// drops it.
-    fn set_storage_host(&mut self, host: Box<dyn crate::StorageHost>) {
-        let _ = host;
+    /// What opens local root `root`'s frames' `localStorage` and hears what
+    /// script changes in it (`StorageHost`), the host's. An engine without
+    /// `localStorage` drops it.
+    fn local_root_set_storage_host(
+        &mut self,
+        root: crate::FrameId,
+        host: Box<dyn crate::StorageHost>,
+    ) {
+        let _ = (root, host);
     }
 
     /// What reads and writes the frames' cookies (`CookieHost`), the
@@ -994,56 +1254,58 @@ pub trait ScriptEngine: ParserHost {
     /// Where `console` messages go.
     fn set_console_sink(&mut self, sink: ConsoleSink);
 
-    /// What sends the loads script asks for as it asks (`LoadSink`): the
-    /// host's, in place of the frame requests for blob URLs
-    /// (`FrameRequest::RegisterBlobUrl`, `RevokeBlobUrl`). Without one, a
-    /// `fetch()` goes nowhere: its promise stays pending.
-    fn set_load_sink(&mut self, sink: Box<dyn LoadSink>);
+    /// What sends the loads script asks for in local root `root`'s subtree
+    /// as it asks (`LoadSink`).
+    fn local_root_set_load_sink(&mut self, root: crate::FrameId, sink: Box<dyn LoadSink>);
 
-    /// The images the DOM queued to fetch, sent now through the load sink
-    /// (`send_image_fetches`): those queued outside the engine's calls (a
-    /// background the host's style update found) and any still waiting.
+    /// The images the DOM queued to fetch in local root `root`'s subtree,
+    /// sent now through its load sink (`send_image_fetches`). Nothing by
+    /// default.
+    fn local_root_send_image_fetches(&mut self, root: crate::FrameId) {
+        let _ = root;
+    }
+
+    /// The scripts the DOM queued to fetch in local root `root`'s subtree,
+    /// sent now through its load sink (`send_script_fetches`). Nothing by
+    /// default.
+    fn local_root_send_script_fetches(&mut self, root: crate::FrameId) {
+        let _ = root;
+    }
+
+    /// The sheets of the `<link>`s of local root `root`'s subtree not asked
+    /// for yet, asked for now through its load sink (`send_sheet_fetches`).
     /// Nothing by default.
-    fn send_image_fetches(&mut self) {}
+    fn local_root_send_sheet_fetches(&mut self, root: crate::FrameId) {
+        let _ = root;
+    }
 
-    /// The scripts the DOM queued to fetch, sent now through the load sink
-    /// (`send_script_fetches`): those queued outside the engine's calls
-    /// (a module's imports its response brought, the parser's) and any
-    /// still waiting. Nothing by default.
-    fn send_script_fetches(&mut self) {}
-
-    /// The sheets of the `<link>`s of its frames' documents not asked for
-    /// yet, asked for now through the load sink (`send_sheet_fetches`):
-    /// those script inserted or changed (the parser's ask before the
-    /// scripts they block run). Nothing by default.
-    fn send_sheet_fetches(&mut self) {}
-
-    /// The top-level frame's document's title told to the frame client if
-    /// it changed since it was last told (`document_loader::tell_title`):
-    /// the host asks after a task and an animation frame's callbacks; the
-    /// parser, before each script. Nothing by default.
-    fn tell_title(&mut self) {}
+    /// Local root `root`'s document's title told to its frame client if it
+    /// changed since it was last told (`document_loader::tell_title`).
+    /// Nothing by default.
+    fn local_root_tell_title(&mut self, root: crate::FrameId) {
+        let _ = root;
+    }
 
     /// `frame`'s document reached `event` of HTML's "the end": its title,
-    /// then `event`, told to the frame client
+    /// then `event`, told to its local root's frame client
     /// (`FrameClient::document_lifecycle`), for a frame the browser named.
     /// Nothing by default.
     fn tell_lifecycle(&mut self, frame: crate::FrameId, event: DocumentLifecycle) {
         let _ = (frame, event);
     }
 
-    /// Whether a child frame was made or went since the last ask: what the
-    /// host keeps of its frames follows them then (`child_frames`,
-    /// `frame_parent`). None by default: an engine with no child frames.
-    fn take_frames_changed(&mut self) -> bool {
+    /// Whether a child frame in local root `root`'s subtree was made or went
+    /// since the last ask. False by default: an engine with no child frames.
+    fn local_root_take_frames_changed(&mut self, root: crate::FrameId) -> bool {
+        let _ = root;
         false
     }
 
-    /// What the engine tells of its child frames as they are made and go,
-    /// and of script's navigations as they are asked (`FrameClient`).
-    /// Nothing by default: an engine with no frames to tell of.
-    fn set_frame_client(&mut self, client: Box<dyn FrameClient>) {
-        let _ = client;
+    /// What the engine tells of local root `root`'s child frames as they are
+    /// made and go, and of script's navigations as they are asked
+    /// (`FrameClient`). Nothing by default: an engine with no frames to tell of.
+    fn local_root_set_frame_client(&mut self, root: crate::FrameId, client: Box<dyn FrameClient>) {
+        let _ = (root, client);
     }
 
     /// What `testRunner.reportHarnessResults` was given since the last
@@ -1091,22 +1353,17 @@ pub trait ScriptEngine: ParserHost {
     /// each task. Not while script runs.
     fn set_idle(&mut self, idle: bool);
 
-    /// The top-level frame's tokens, the browser's: its instance token
-    /// (`local`, for IPC) and stable DevTools token (`devtools`, what
-    /// DevTools calls `Page.Frame`'s `id`). Each realm is told to the
-    /// engine's inspector with its frame's DevTools token as it is made.
-    fn set_main_frame_tokens(
-        &mut self,
-        local: crate::LocalFrameToken,
-        devtools: crate::DevToolsFrameToken,
-    );
-
-    /// A DevTools session of the browser's `session` for the engine's
-    /// frames, whose answers and events go to `send`, as JSON (V8's
+    /// A DevTools session of the browser's `session` for local root `root`'s
+    /// context group, whose answers and events go to `send`, as JSON (V8's
     /// inspector answers `Runtime`, `Debugger`...); going on from `state`,
-    /// what [`Self::devtools_state`] gave (another engine's: the tab's
-    /// renderer before, or the engine of the other kind), if given.
-    fn devtools_attach(&mut self, session: String, send: DevToolsSend, state: Option<&[u8]>);
+    /// what [`Self::devtools_state`] gave, if given.
+    fn local_root_devtools_attach(
+        &mut self,
+        root: crate::FrameId,
+        session: String,
+        send: DevToolsSend,
+        state: Option<&[u8]>,
+    );
 
     /// What the browser's `session` has on in the engine's inspector, for
     /// another engine to go on from; none for an engine with no inspector,
@@ -1143,8 +1400,13 @@ pub trait ScriptEngine: ParserHost {
     fn set_stacks_wanted(&mut self, requests: bool, frames: bool);
 
     /// The page as the host's DevTools agents read it (`DevToolsPage`),
-    /// while script doesn't run.
-    fn devtools_page(&mut self) -> Box<dyn DevToolsPage + '_>;
+    /// initially showing local root `root`, while script doesn't run.
+    fn local_root_devtools_page(&mut self, root: crate::FrameId) -> Box<dyn DevToolsPage + '_>;
+
+    /// Local root `root`'s inspector context group id, if the engine has one.
+    fn local_root_context_group(&mut self, _root: crate::FrameId) -> Option<i32> {
+        None
+    }
 }
 
 /// What a dedicated worker's global is made with (Blink's
@@ -1377,8 +1639,16 @@ pub trait DevToolsQueue {
 /// pause's nested loop with the whole page): its DOM, the top-level
 /// frame's layout, and what its inspector knows of script's objects.
 pub trait DevToolsPage {
-    /// The DOM, and the layout unless an operation that called the paused
-    /// script holds it.
+    /// The local root currently shown by `dom_and_layout` (initially the
+    /// paused local root during a breakpoint, or the root passed to
+    /// `EngineLocalRoot::devtools_page`).
+    fn root(&self) -> crate::FrameId;
+    /// Switches which local root's layout `dom_and_layout` lends, restoring
+    /// the previously lent layout first so another local root can be
+    /// inspected or rendered while one local root is paused at a breakpoint.
+    fn show_root(&mut self, root: crate::FrameId);
+    /// The DOM, and the shown local root's layout unless an operation that
+    /// called the paused script holds it.
     fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn FrameLayout>);
     fn dom(&mut self) -> &mut Dom {
         self.dom_and_layout().0

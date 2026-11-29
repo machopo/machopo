@@ -324,6 +324,23 @@ impl Dom {
     pub fn take_image_fetches(&self) -> Vec<ImageFetch> {
         std::mem::take(&mut self.changes.images.borrow_mut().fetches)
     }
+
+    /// Takes only the image fetches whose `document` satisfies `pred`, in
+    /// order, retaining fetches belonging to other documents.
+    pub fn take_image_fetches_for(&self, mut pred: impl FnMut(NodeId) -> bool) -> Vec<ImageFetch> {
+        let mut images = self.changes.images.borrow_mut();
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for fetch in images.fetches.drain(..) {
+            if pred(fetch.document) {
+                taken.push(fetch);
+            } else {
+                kept.push(fetch);
+            }
+        }
+        images.fetches = kept;
+        taken
+    }
 }
 
 impl<'gc> Cx<'_, 'gc> {

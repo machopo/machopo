@@ -428,10 +428,11 @@ fn supported(name: &str) -> Option<PerformanceEntryType> {
 
 /// `name`, an entry type machopo doesn't make, in the page's console as
 /// Chrome 152 warns of it (`supported`'s `None`).
-fn warn_unsupported(cx: &ApiCx<'_, '_>, name: &str) {
-    cx.warn_console(format!(
-        "The entry type '{name}' does not exist or isn't supported."
-    ));
+fn warn_unsupported(cx: &ApiCx<'_, '_>, document: Option<dom::NodeId>, name: &str) {
+    cx.warn_console(
+        document,
+        format!("The entry type '{name}' does not exist or isn't supported."),
+    );
 }
 
 /// `new PerformanceObserver(callback)`, in the realm making it.
@@ -503,15 +504,17 @@ pub(crate) fn observe<'gc>(
                 ));
             }
             cx.set_performance_observer_mode(this, PerformanceObserverMode::Multiple);
+            let document = cx.context_document_id(cx.performance_observer_context(this));
             let mut types = Vec::new();
             for name in entry_types {
                 match supported(name) {
                     Some(entry_type) => types.push(entry_type),
-                    None => warn_unsupported(cx, name),
+                    None => warn_unsupported(cx, document, name),
                 }
             }
             if options.buffered == Some(true) {
                 cx.warn_console(
+                    document,
                     "The PerformanceObserver does not support buffered flag with the entryTypes \
                      argument."
                         .to_owned(),
@@ -529,7 +532,8 @@ pub(crate) fn observe<'gc>(
             match supported(entry_type) {
                 Some(entry_type) => (vec![entry_type], options.buffered == Some(true)),
                 None => {
-                    warn_unsupported(cx, entry_type);
+                    let document = cx.context_document_id(cx.performance_observer_context(this));
+                    warn_unsupported(cx, document, entry_type);
                     (Vec::new(), false)
                 }
             }

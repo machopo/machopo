@@ -24,6 +24,23 @@ pub(crate) struct Queue(
     pub(crate) RefCell<HashMap<String, DevToolsSessionState>>,
 );
 
+fn root_of_context_group(isolate: &mut v8::Isolate, context_group: i32) -> FrameId {
+    bindings::isolate_state_mut::<crate::state::State>(isolate)
+        .and_then(|state| {
+            state
+                .frames
+                .root_of_context_group(context_group)
+                .or_else(|| state.frames.first_local_root())
+        })
+        .unwrap_or(FrameId(0))
+}
+
+fn default_root(isolate: &mut v8::Isolate) -> FrameId {
+    bindings::isolate_state_mut::<crate::state::State>(isolate)
+        .and_then(|state| state.frames.first_local_root())
+        .unwrap_or(FrameId(0))
+}
+
 impl bindings::devtools::Queue for Queue {
     fn next(&self) -> Queued {
         match self.0.next() {
@@ -66,10 +83,11 @@ impl bindings::devtools::Queue for Queue {
 
     /// Lends the host the page through the isolate (`devtools_page`).
     fn answer_here(&self, isolate: &mut v8::Isolate, session: &str, message: &str) -> bool {
+        let root = default_root(isolate);
         self.0.answer_here(
             session,
             message,
-            &mut crate::devtools_page::Page::new(isolate),
+            &mut crate::devtools_page::Page::new(isolate, root),
         )
     }
 
@@ -77,29 +95,35 @@ impl bindings::devtools::Queue for Queue {
         self.0.dispatched(session, state);
     }
 
-    fn paused(&self, isolate: &mut v8::Isolate) {
-        self.0.paused(&mut crate::devtools_page::Page::new(isolate));
-    }
-
-    fn waiting(&self, isolate: &mut v8::Isolate) {
+    fn paused(&self, isolate: &mut v8::Isolate, context_group: i32) {
+        let root = root_of_context_group(isolate, context_group);
         self.0
-            .waiting(&mut crate::devtools_page::Page::new(isolate));
+            .paused(&mut crate::devtools_page::Page::new(isolate, root));
     }
 
-    fn render(&self, isolate: &mut v8::Isolate) {
-        self.0.render(&mut crate::devtools_page::Page::new(isolate));
+    fn waiting(&self, isolate: &mut v8::Isolate, context_group: i32) {
+        let root = root_of_context_group(isolate, context_group);
+        self.0
+            .waiting(&mut crate::devtools_page::Page::new(isolate, root));
+    }
+
+    fn render(&self, isolate: &mut v8::Isolate, context_group: i32) {
+        let root = root_of_context_group(isolate, context_group);
+        self.0
+            .render(&mut crate::devtools_page::Page::new(isolate, root));
     }
 }
 
-/// Tells the inspector of `context`, the realm made for `frame`, whose
-/// document has the origin `origin_of` has (an initial `about:blank`'s,
-/// its parent's): for the frame DevTools calls it by, its `token` (none
-/// for the top-level one before the browser told it), the top-level one's
-/// where a command that names no context runs.
+/// Tells the inspector of `context`, the realm made for `frame` in
+/// `context_group`, whose document has the origin `origin_of` has (an
+/// initial `about:blank`'s, its parent's): for the frame DevTools calls it
+/// by, its `token`; a local root's (`is_local_root == true`) is where a
+/// command that names no context runs for that group.
 pub(crate) fn realm_created(
     scope: &mut Scope<'_, '_, '_>,
     context: v8::Local<'_, v8::Context>,
-    frame: FrameId,
+    context_group: i32,
+    is_local_root: bool,
     token: Option<dom_api::DevToolsFrameToken>,
     origin_of: &NodeRoot,
 ) {
@@ -118,9 +142,10 @@ pub(crate) fn realm_created(
     bindings::devtools::context_created(
         scope.scope(),
         context,
+        context_group,
         &origin,
         frame_id.as_deref(),
-        frame == crate::frames::TOP,
+        is_local_root,
     );
 }
 
@@ -131,11 +156,11 @@ pub(crate) fn realm_destroyed(scope: &mut v8::PinScope<'_, '_>, context: &v8::Gl
     bindings::devtools::context_destroyed(scope, &weak);
 }
 
-/// Tells the inspector every realm has gone, as the top-level frame
-/// navigates (`Runtime.executionContextsCleared`): the console messages
-/// and the exceptions reported go with them.
-pub(crate) fn realms_cleared(isolate: &v8::Isolate) {
-    bindings::devtools::contexts_cleared(isolate);
+/// Tells the inspector every realm in `context_group` has gone, as a local
+/// root navigates or is destroyed (`Runtime.executionContextsCleared`): the
+/// console messages and reported exceptions of that group go with them.
+pub(crate) fn realms_cleared(isolate: &v8::Isolate, context_group: i32) {
+    bindings::devtools::contexts_cleared(isolate, context_group);
 }
 
 /// Where DevTools is told an exception was (Blink's
@@ -249,6 +274,7 @@ pub(crate) fn exception_thrown(
 pub(crate) fn rejection_unhandled(
     scope: &mut v8::PinScope<'_, '_>,
     context: v8::Local<'_, v8::Context>,
+    context_group: i32,
     promise: v8::Local<'_, v8::Promise>,
     reason: v8::Local<'_, v8::Value>,
     reason_text: &str,
@@ -264,6 +290,6 @@ pub(crate) fn rejection_unhandled(
         made,
     );
     if let Some(id) = id {
-        bindings::devtools::rejection_reported(scope, promise, id);
+        bindings::devtools::rejection_reported(scope, promise, context_group, id);
     }
 }

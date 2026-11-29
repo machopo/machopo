@@ -735,6 +735,7 @@ pub fn note_blocked_script<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'g
         .map(|url| url.to_string())
         .unwrap_or_default();
     cx.add_console_note(dom::ConsoleNote {
+        document: Some(cx.node_id(document)),
         source: dom::ConsoleSource::Security,
         level: dom::ConsoleLevel::Error,
         text: format!(
@@ -753,6 +754,7 @@ pub fn may_open_window<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>, 
         return true;
     }
     cx.add_console_note_at_script(dom::ConsoleNote {
+        document: Some(cx.node_id(document)),
         source: dom::ConsoleSource::Security,
         level: dom::ConsoleLevel::Error,
         text: format!(
@@ -824,6 +826,7 @@ pub(crate) fn sandbox_allows_navigation<'gc>(
         .document_origin(target)
         .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
     cx.add_console_note_at_script(dom::ConsoleNote {
+        document: Some(cx.node_id(source)),
         source: dom::ConsoleSource::JavaScript,
         level: dom::ConsoleLevel::Error,
         text: format!(

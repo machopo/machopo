@@ -98,23 +98,18 @@ pub(crate) struct State {
     /// isn't one V8 lets be cast back to). A registry gone with a promise
     /// pending leaves it here, as a window's going does now.
     pub(crate) when_defined: rustc_hash::FxHashMap<u64, v8::Global<v8::PromiseResolver>>,
-    /// What tells `isInputPending()` of the input waiting, the host's
-    /// (`ScriptEngine::set_input_monitor`); none without one.
-    pub(crate) input_monitor: Option<Box<dyn dom_api::InputMonitor>>,
-    /// What opens the frames' `localStorage` and hears its changes, the
-    /// host's (`ScriptEngine::set_storage_host`); none without one.
-    pub(crate) storage_host: Option<Box<dyn dom_api::StorageHost>>,
     /// What reads and writes the frames' cookies, the host's
     /// (`ScriptEngine::set_cookie_host`); none without one: no cookies.
     pub(crate) cookie_host: Option<Box<dyn dom_api::CookieHost>>,
-    /// The frame's layout, the host's (`ScriptEngine::set_layout`): lent to
-    /// each operation by a move (`dom_api::ApiCx::with_layout_cell`).
+    /// Every local root's layout, the host's (`EngineLocalRoot::set_layout`):
+    /// lent on demand by target document (`dom_api::ApiCx::with_layouts`).
     /// In a box of its own: in the state, beside the fields each call
     /// writes, every operation that is handed its address ran slower
     /// (`setAttribute` 256 → 332 cycles, the same instructions), though
     /// none touched it.
-    pub(crate) layout: Box<dom_api::LayoutCell>,
-    /// The browsing contexts: their realms and documents (`frames`).
+    pub(crate) layouts: Box<dom_api::Layouts>,
+    /// The pages, local roots, and browsing contexts: their realms,
+    /// documents, and per-local-root hosts/sinks (`frames`).
     /// Before the DOM: their roots go first.
     pub(crate) frames: crate::frames::Frames,
     /// A worker's isolate's realm, for its modules (`modules`); none in a
@@ -122,8 +117,8 @@ pub(crate) struct State {
     pub(crate) worker_realm: Option<crate::modules::WorkerRealm>,
     /// The DOM: each operation borrows it from the isolate (`Front::read`,
     /// `Front::mutate`); V8's major GCs between them (`EmbedderHeapState`).
-    /// Last, as fields drop in order: the roots above (the frame's, in
-    /// `layout`) go before their heap.
+    /// Last, as fields drop in order: the roots above (the frames', in
+    /// `layouts` and `frames`) go before their heap.
     pub(crate) dom: Dom,
 }
 
@@ -280,11 +275,9 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
             harness_results: None,
             webdriver_results: Vec::new(),
             when_defined: rustc_hash::FxHashMap::default(),
-            input_monitor: None,
-            storage_host: None,
             cookie_host: None,
-            layout: Box::new(std::cell::Cell::new(None)),
-            frames: crate::frames::Frames::default(),
+            layouts: Box::new(dom_api::Layouts::new()),
+            frames: crate::frames::Frames::new(),
             worker_realm: None,
         },
     );
@@ -425,7 +418,7 @@ fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, microtasks: dom::Microtasks) 
     }
     // Nor the scripts it prepared: requested as they were (Blink's
     // `ScriptLoader::PrepareScript`), their stacks noted above.
-    crate::frames::send_script_fetches(scope.state_mut().0);
+    crate::frames::send_all_script_fetches(scope.state_mut().0);
     // Nor what changed in `localStorage`: the host told before the call
     // returns, in order.
     if microtasks.storage() {

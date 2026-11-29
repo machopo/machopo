@@ -41,7 +41,7 @@ fn engine_and_document() -> (crate::TestEngine, dom::NodeRoot) {
     (engine, document)
 }
 
-fn run(engine: &mut dom_js::V8Engine, source: &str) {
+fn run(engine: &mut crate::TestEngine, source: &str) {
     engine.run_classic_script(
         engine.top_frame(),
         &ClassicScript {
@@ -55,7 +55,7 @@ fn run(engine: &mut dom_js::V8Engine, source: &str) {
     );
 }
 
-fn log(engine: &mut dom_js::V8Engine) -> String {
+fn log(engine: &mut crate::TestEngine) -> String {
     run(
         engine,
         "testRunner.reportHarnessResults(log.join(' / ')); log = [];",

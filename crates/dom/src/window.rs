@@ -1629,6 +1629,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         character_set: LocalExternal::new(RefCell::new(DomString::new(""))),
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),
+        page_id: Cell::new(0),
         ids: elise::External::new(std::cell::Cell::new(None)),
         hover: None,
         active: None,

@@ -46,6 +46,7 @@ mod links;
 mod markup;
 mod media_queries;
 mod messages;
+mod multi_local_root;
 mod mutation_observer;
 mod named_properties;
 mod navigations;
@@ -85,8 +86,7 @@ mod wrappers;
 /// The engine's child frames, parents before their children, each parent's
 /// in the order it made them: as the host asks for them
 /// (`ScriptEngine::child_frames`).
-pub(crate) fn child_frames(engine: &mut dom_js::V8Engine) -> Vec<dom_api::FrameId> {
-    use dom_api::ScriptEngine;
+pub(crate) fn child_frames(engine: &mut TestEngine) -> Vec<dom_api::FrameId> {
     let mut frames = Vec::new();
     let mut parents = std::collections::VecDeque::from([engine.top_frame()]);
     while let Some(parent) = parents.pop_front() {
@@ -104,16 +104,45 @@ pub(crate) fn child_frames(engine: &mut dom_js::V8Engine) -> Vec<dom_api::FrameI
 /// runs them. The engine's own calls through it, as one.
 pub(crate) struct TestEngine {
     engine: dom_js::V8Engine,
+    page: dom_api::PageId,
+    root: dom_api::FrameId,
+    local_token: dom_api::LocalFrameToken,
     tokens: dom::TaskTokens,
 }
 
 impl TestEngine {
     pub(crate) fn new(settings: dom_api::EngineSettings) -> Self {
+        let local = dom_api::new_frame_token();
+        Self::with_tokens(settings, local, dom_api::DevToolsFrameToken(local.0))
+    }
+
+    pub(crate) fn with_tokens(
+        settings: dom_api::EngineSettings,
+        local_token: dom_api::LocalFrameToken,
+        devtools_token: dom_api::DevToolsFrameToken,
+    ) -> Self {
         use dom_api::ScriptEngine;
         let mut engine = dom_js::V8Engine::new(settings);
         let tokens = dom::TaskTokens::new();
         engine.dom_mut().set_task_waker(tokens.waker());
-        Self { engine, tokens }
+        let page = engine.create_page();
+        let root = engine.create_local_root(page, local_token, devtools_token);
+        Self {
+            engine,
+            page,
+            root,
+            local_token,
+            tokens,
+        }
+    }
+
+    pub(crate) fn top_frame(&self) -> dom_api::FrameId {
+        self.root
+    }
+
+    #[allow(dead_code, reason = "used by frame tests")]
+    pub(crate) fn main_token(&self) -> dom_api::LocalFrameToken {
+        self.local_token
     }
 
     /// Runs the tasks whose tokens are due now, each by its number, in the
@@ -134,12 +163,212 @@ impl TestEngine {
     }
 }
 
-/// The engine's calls a test makes with the engine's own frame as an
-/// argument (`engine.run_classic_script(engine.top_frame(), ..)`): through
-/// `DerefMut` alone the call's borrow of the engine comes before its
-/// arguments'.
+/// Single-page / single-local-root convenience forwards for existing tests.
 #[allow(dead_code, reason = "each test file uses some")]
 impl TestEngine {
+    pub(crate) fn set_layout(&mut self, layout: Box<dyn dom_api::FrameLayout>) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .set_layout(layout);
+    }
+
+    pub(crate) fn take_layout(&mut self) -> Option<Box<dyn dom_api::FrameLayout>> {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .take_layout()
+    }
+
+    pub(crate) fn dom_and_layout(
+        &mut self,
+    ) -> (&mut dom::Dom, Option<&mut dyn dom_api::FrameLayout>) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .into_dom_and_layout()
+    }
+
+    pub(crate) fn set_page_focused(&mut self, focused: bool) {
+        dom_api::ScriptEngine::set_page_focused(&mut self.engine, self.page, focused);
+    }
+
+    pub(crate) fn set_page_visible(&mut self, visible: bool) {
+        dom_api::ScriptEngine::set_page_visible(&mut self.engine, self.page, visible);
+    }
+
+    pub(crate) fn set_session_history(&mut self, history: dom::SessionHistory) {
+        dom_api::ScriptEngine::set_session_history(&mut self.engine, self.page, history);
+    }
+
+    pub(crate) fn handle_mouse(&mut self, input: &dom_api::MouseInput) -> dom_api::CursorKeyword {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .handle_mouse(input)
+    }
+
+    pub(crate) fn recompute_under_mouse(&mut self) -> Option<dom_api::CursorKeyword> {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .recompute_under_mouse()
+    }
+
+    pub(crate) fn handle_wheel(&mut self, input: &dom_api::WheelInput) -> bool {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .handle_wheel(input)
+    }
+
+    pub(crate) fn handle_key(&mut self, input: &dom_api::KeyInput) -> dom_api::KeyResult {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .handle_key(input)
+    }
+
+    pub(crate) fn set_initial_focus(&mut self, reverse: bool) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .set_initial_focus(reverse);
+    }
+
+    pub(crate) fn popup_menu_closed(&mut self, select: dom::NodeId, result: dom_api::PopupResult) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .popup_menu_closed(select, result);
+    }
+
+    pub(crate) fn has_animation_frames(&mut self) -> bool {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .has_animation_frames()
+    }
+
+    pub(crate) fn animations_want_frames(&mut self) -> bool {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .animations_want_frames()
+    }
+
+    pub(crate) fn frames_in_tree_order(&mut self) -> Vec<dom_api::FrameId> {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .frames_in_tree_order()
+    }
+
+    pub(crate) fn frames(&mut self) -> Vec<dom_api::FrameId> {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .frames()
+    }
+
+    pub(crate) fn documents_in_tree_order(&mut self) -> Vec<dom::NodeId> {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .documents_in_tree_order()
+    }
+
+    pub(crate) fn begin_rendering_update(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .begin_rendering_update();
+    }
+
+    pub(crate) fn end_rendering_update(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .end_rendering_update();
+    }
+
+    pub(crate) fn run_animation_frames(&mut self, frame_time: std::time::Instant) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .run_animation_frames(frame_time);
+    }
+
+    pub(crate) fn flush_autofocus_candidates(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .flush_autofocus_candidates();
+    }
+
+    pub(crate) fn run_focus_fixup(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .run_focus_fixup();
+    }
+
+    pub(crate) fn take_frames_changed(&mut self) -> bool {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .take_frames_changed()
+    }
+
+    pub(crate) fn take_frame_requests(&mut self) -> Vec<dom_api::FrameRequest> {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .take_frame_requests()
+    }
+
+    pub(crate) fn set_input_monitor(&mut self, monitor: Box<dyn dom_api::InputMonitor>) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .set_input_monitor(monitor);
+    }
+
+    pub(crate) fn set_storage_host(&mut self, host: Box<dyn dom_api::StorageHost>) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .set_storage_host(host);
+    }
+
+    pub(crate) fn set_load_sink(&mut self, sink: Box<dyn dom_api::LoadSink>) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .set_load_sink(sink);
+    }
+
+    pub(crate) fn set_frame_client(&mut self, client: Box<dyn dom_api::FrameClient>) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .set_frame_client(client);
+    }
+
+    pub(crate) fn send_image_fetches(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .send_image_fetches();
+    }
+
+    pub(crate) fn send_script_fetches(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .send_script_fetches();
+    }
+
+    pub(crate) fn send_sheet_fetches(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .send_sheet_fetches();
+    }
+
+    pub(crate) fn tell_title(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .tell_title();
+    }
+
+    pub(crate) fn devtools_attach(
+        &mut self,
+        session_id: String,
+        send: dom_api::DevToolsSend,
+        state: Option<&[u8]>,
+    ) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .devtools_attach(session_id, send, state);
+    }
+
+    pub(crate) fn devtools_page(&mut self) -> Box<dyn dom_api::DevToolsPage + '_> {
+        dom_api::ScriptEngine::local_root_devtools_page(&mut self.engine, self.root)
+    }
+
     pub(crate) fn run_classic_script(
         &mut self,
         frame: dom_api::FrameId,

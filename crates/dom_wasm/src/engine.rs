@@ -1,12 +1,12 @@
-//! wasmtime as a page's script engine (`dom_api::ScriptEngine`): a document
-//! whose scripts are wasm components. The engine owns the page's DOM and
-//! lends it to the guests for each turn of theirs (`WasmDom::lend`); each
-//! script is a store, whose `start` gets the page's document, and whose
-//! listeners the DOM's dispatch calls through its `handle-event`. There is
-//! no JS: no realm, no timer or observer of script's, no inspector, so the
-//! calls for those do nothing, and the DOM's own work (the default actions
-//! of input, focus, the lifecycle's events, the tasks of elements) runs
-//! through `dom_api` as it does under V8.
+//! wasmtime as a script engine (`dom_api::ScriptEngine`): documents whose
+//! scripts are wasm components. The engine owns the DOM and lends it to the
+//! guests for each turn of theirs (`WasmDom::lend_page`); each script is a
+//! store in a shared `StoreSet`, whose `start` gets its local root's
+//! document, and whose listeners the DOM's dispatch calls through its
+//! `handle-event`. There is no JS: no realm, no timer or observer of
+//! script's, no inspector, so the calls for those do nothing, and the DOM's
+//! own work (the default actions of input, focus, the lifecycle's events,
+//! the tasks of elements) runs through `dom_api` as it does under V8.
 
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use dom::{Dom, NodeId, NodeRoot, Window};
 use dom_api::typed::ScriptHost;
 use dom_api::{
-    ApiCx, ConsoleMessage, ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage,
-    DevToolsQueue, DevToolsSend, DocumentReadiness, EngineSettings, FrameId, FrameLayout,
-    LayoutCell, ScriptEngine, WasmScript,
+    ApiCx, ConsoleMessage, ConsoleSink, DevToolsFrameToken, DevToolsInterrupter, DevToolsObjects,
+    DevToolsPage, DevToolsQueue, DevToolsSend, DocumentReadiness, EngineSettings, FrameId,
+    FrameLayout, Layouts, LocalFrameToken, PageId, ScriptEngine, WasmScript,
 };
 use elise::Persistent;
 use wasmtime::component::{Component, Linker};
@@ -26,9 +26,6 @@ use wasmtime::{AsContextMut, Config, Engine, Store, StoreSet};
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
 use crate::{GuestClock, GuestClockView, Output, WasmDom, WasmStore, WasmWasi, poll_until_idle};
-
-/// The page's one frame: a wasm document has no child frames.
-const TOP: FrameId = FrameId(0);
 
 /// A script's store's data.
 struct Data {
@@ -48,8 +45,8 @@ impl GuestClockView for Data {
     }
 }
 
-/// wasmtime's engine and the guests' imports: a page's engine's own,
-/// made with its first script (a renderer shares nothing with another).
+/// wasmtime's engine and the guests' imports: made with the engine's first
+/// script (a renderer shares nothing with another).
 struct Runtime {
     engine: Engine,
     linker: Linker<Data>,
@@ -70,8 +67,10 @@ impl Runtime {
 /// The embedder's time for the guests' clocks: nanoseconds, never back.
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// A script's store in the set, and when it next has something to do.
+/// A script's store in the set, belonging to one local root, and when it
+/// next has something to do.
 struct Script {
+    root: FrameId,
     index: usize,
     /// The store's number in the DOM, which its listeners' callbacks carry.
     number: u32,
@@ -81,22 +80,48 @@ struct Script {
     deadline: Option<u64>,
 }
 
+/// Page-level state (`blink::Page`): shared by all local roots on that page.
+struct WasmPage {
+    id: PageId,
+    focused: bool,
+    hidden: bool,
+}
+
+/// One local root inside a [`WasmEngine`]: a wasm document has no child
+/// frames.
+struct WasmRoot {
+    id: FrameId,
+    page: PageId,
+    local_token: LocalFrameToken,
+    devtools_token: DevToolsFrameToken,
+    /// The window's document, once there is one, and its number.
+    document: Option<NodeRoot>,
+    document_id: Option<NodeId>,
+    /// Its loading, the host's to start (`set_document_loader`): none with
+    /// each new window.
+    loader: Option<Box<dom_api::DocumentLoader>>,
+    /// The window's frame's navigation to another document on its way,
+    /// booked as the frame client sent it: the frame's, so a new window
+    /// keeps it (the browser's commit of another one may come first).
+    navigation: Option<dom_api::NavigationRequest>,
+    /// The window's mouse state (a new one with each window).
+    event_handler: dom_api::EventHandler,
+    /// The documents of the rendering update that runs, in tree order.
+    rendering_documents: Option<Vec<NodeId>>,
+    /// What sends the images and scripts its document asks for.
+    load_sink: Option<Box<dyn dom_api::LoadSink>>,
+    /// The host's, told of the window's navigations as they are asked.
+    frame_client: Option<Box<dyn dom_api::FrameClient>>,
+}
+
 /// What the DOM's work calls script for, in a wasm document: the guests'
 /// listeners (a guest can't add a timer or an observer, so each of those
 /// is a call of nothing). The operations are the engine's DOM's.
 struct Host<'a> {
     /// The engine's DOM: lent to a guest for each listener of its.
     dom: &'a mut Option<Dom>,
-    layout: &'a LayoutCell,
-    /// The window's document's number, and its frame's navigation on its
-    /// way (`ScriptEngine::navigation`).
-    top: Option<NodeId>,
-    navigation: &'a mut Option<dom_api::NavigationRequest>,
-    /// The host's client, told of a navigation as it is asked, and the
-    /// window's token (the browser's) to name the frame by.
-    frame_client: &'a mut Option<Box<dyn dom_api::FrameClient>>,
-    main_token: Option<dom_api::LocalFrameToken>,
-    main_devtools_token: Option<dom_api::DevToolsFrameToken>,
+    layouts: &'a mut Layouts,
+    roots: &'a mut [WasmRoot],
     wasm: &'a WasmDom,
     set: &'a mut Option<StoreSet<Data>>,
     scripts: &'a mut Vec<Script>,
@@ -128,32 +153,29 @@ impl ScriptHost for Host<'_> {
     type Lifecycle = std::convert::Infallible;
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
-        let layout = self.layout;
-        self.dom()
-            .read(|cx| f(&ApiCx::with_layout_cell(cx, layout)))
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        let layouts: &Layouts = self.layouts;
+        dom.read(|cx| f(&ApiCx::with_layouts(cx, layouts)))
     }
 
     /// The window's document's (its title told after the task, by the
     /// host: the engine keeps it, not this guest's host).
     fn tell_lifecycle(&mut self, document: &dom::NodeRoot, event: dom_api::DocumentLifecycle) {
-        let Some(token) = self.main_devtools_token else {
-            return;
-        };
         let (id, loader) = self.dom().read(|cx| {
             let document = document.get(cx.gc);
             (cx.node_id(document), cx.document_loader(document))
         });
-        if self.top == Some(id)
-            && let Some(client) = self.frame_client.as_mut()
+        if let Some(root) = self.roots.iter_mut().find(|r| r.document_id == Some(id))
+            && let Some(client) = root.frame_client.as_mut()
         {
-            client.document_lifecycle(token, true, id, loader, event);
+            client.document_lifecycle(root.devtools_token, true, id, loader, event);
         }
     }
 
     fn mutate<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
-        let layout = self.layout;
-        self.dom()
-            .mutate(|cx| f(&ApiCx::with_layout_cell(cx, layout)))
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        let layouts: &Layouts = self.layouts;
+        dom.mutate(|cx| f(&ApiCx::with_layouts(cx, layouts)))
     }
 
     /// The window's document navigated, or is to (a link followed, a form
@@ -168,20 +190,19 @@ impl ScriptHost for Host<'_> {
                     .is_some_and(|window| cx.has_transient_activation(window)),
             )
         });
-        if self.top != Some(id) {
+        let Some(root) = self.roots.iter_mut().find(|r| r.document_id == Some(id)) else {
             return;
-        }
-        // The one frame: whatever asked is in it.
+        };
         let asked = dom_api::NavigationAsked {
-            frame: self.main_token,
-            initiator: self.main_token,
+            frame: Some(root.local_token),
+            initiator: Some(root.local_token),
             top: true,
             document,
             navigation: &navigation,
             has_user_activation,
         };
         let dom = self.dom.as_ref().expect("the DOM, outside a guest's turn");
-        let begin_id = self
+        let begin_id = root
             .frame_client
             .as_mut()
             .and_then(|client| client.navigate(&asked, dom));
@@ -191,7 +212,7 @@ impl ScriptHost for Host<'_> {
                 dom::FrameNavigation::To { url, .. } => Some(url.as_str()),
                 _ => None,
             };
-            *self.navigation = Some(dom.read(|cx| {
+            root.navigation = Some(dom.read(|cx| {
                 dom_api::NavigationRequest::new(cx, begin_id, None, document.get(cx.gc), url)
             }));
         }
@@ -221,7 +242,7 @@ impl ScriptHost for Host<'_> {
             return;
         };
         let index = script.index;
-        let called = self.wasm.lend_page(self.dom, self.layout, || {
+        let called = self.wasm.lend_page(self.dom, self.layouts, || {
             let called = set
                 .with(index, |mut cx| -> wasmtime::Result<()> {
                     let Some(handler) = cx.data().dom.handler() else {
@@ -268,39 +289,19 @@ impl ScriptHost for Host<'_> {
 
 /// wasmtime as the DOM's engine.
 pub struct WasmEngine {
-    /// The window's document, once there is one, and its number.
-    document: Option<NodeRoot>,
-    document_id: Option<NodeId>,
-    /// Its loading, the host's to start (`set_document_loader`): none with
-    /// each new window.
-    loader: Option<Box<dom_api::DocumentLoader>>,
-    /// The window's frame's navigation to another document on its way,
-    /// booked as the frame client sent it: the frame's, so a new window
-    /// keeps it (the browser's commit of another one may come first).
-    navigation: Option<dom_api::NavigationRequest>,
-    /// The window's mouse state (a new one with each window).
-    event_handler: dom_api::EventHandler,
-    page_focused: bool,
-    page_hidden: bool,
-    /// The documents of the rendering update that runs, in tree order.
-    rendering_documents: Option<Vec<NodeId>>,
-    layout: Box<LayoutCell>,
+    next_page_id: u64,
+    next_frame_id: u64,
+    pages: Vec<WasmPage>,
+    // Roots and layouts before `dom`: their held `NodeRoot`s and
+    // `FrameLayout`s drop before the DOM's GC heap.
+    roots: Vec<WasmRoot>,
+    layouts: Box<Layouts>,
     console: Option<ConsoleSink>,
-    /// What sends the images its document asks for (`send_image_fetches`),
-    /// the host's, and the top-level frame's token, once the browser told
-    /// it, for DevTools to name them by.
-    load_sink: Option<Box<dyn dom_api::LoadSink>>,
-    main_token: Option<dom_api::LocalFrameToken>,
-    main_devtools_token: Option<dom_api::DevToolsFrameToken>,
-    /// The host's, told of the window's navigations as they are asked
-    /// (`ScriptEngine::set_frame_client`): the engine makes no child
-    /// frames.
-    frame_client: Option<Box<dyn dom_api::FrameClient>>,
     /// The lines the guests wrote since the last turn: their sink is the
     /// stores' (`Send`), the console's isn't.
     output: Arc<Mutex<Vec<(Output, String)>>>,
     clock: Clock,
-    /// The document's scripts' stores, in the set.
+    /// The documents' scripts' stores, in the shared set.
     scripts: Vec<Script>,
     /// Made with the first script, and dropped, as each store is, while
     /// the DOM is lent.
@@ -310,7 +311,7 @@ pub struct WasmEngine {
     /// The thread's place for the DOM while a guest runs, and the stores'
     /// tables: before the DOM, whose heap's roots they are.
     wasm: WasmDom,
-    /// The page's DOM: here but in a turn of the guests.
+    /// The engine's DOM: here except during a turn of the guests.
     dom: Option<Dom>,
 }
 
@@ -329,20 +330,12 @@ impl WasmEngine {
         let wasm = WasmDom::new();
         let dom = Some(wasm.take());
         Self {
-            document: None,
-            document_id: None,
-            loader: None,
-            navigation: None,
-            event_handler: dom_api::EventHandler::default(),
-            page_focused: false,
-            page_hidden: false,
-            rendering_documents: None,
-            layout: Box::new(std::cell::Cell::new(None)),
+            next_page_id: 0,
+            next_frame_id: 0,
+            pages: Vec::new(),
+            roots: Vec::new(),
+            layouts: Box::new(Layouts::new()),
             console: None,
-            load_sink: None,
-            main_token: None,
-            main_devtools_token: None,
-            frame_client: None,
             output: Arc::default(),
             clock,
             scripts: Vec::new(),
@@ -362,32 +355,61 @@ impl WasmEngine {
         self.dom.as_mut().expect("the DOM, outside a guest's turn")
     }
 
-    /// The DOM's side of a call of `dom_api`'s, and the window's document.
-    fn host(&mut self) -> Host<'_> {
-        self.host_and_input().0
+    fn root(&self, frame: FrameId) -> Option<&WasmRoot> {
+        self.roots.iter().find(|r| r.id == frame)
     }
 
-    /// `host`, with the window's mouse state and its document: what the
-    /// input's handling takes beside it.
-    fn host_and_input(&mut self) -> (Host<'_>, &mut dom_api::EventHandler, Option<&NodeRoot>) {
-        let host = Host {
+    fn root_mut(&mut self, frame: FrameId) -> Option<&mut WasmRoot> {
+        self.roots.iter_mut().find(|r| r.id == frame)
+    }
+
+    fn root_document(&self, frame: FrameId) -> Option<NodeRoot> {
+        self.root(frame).and_then(|r| r.document.clone())
+    }
+
+    fn page(&self, page: PageId) -> Option<&WasmPage> {
+        self.pages.iter().find(|p| p.id == page)
+    }
+
+    fn page_mut(&mut self, page: PageId) -> Option<&mut WasmPage> {
+        self.pages.iter_mut().find(|p| p.id == page)
+    }
+
+    /// The DOM's side of a call of `dom_api`'s.
+    fn host(&mut self) -> Host<'_> {
+        Host {
             dom: &mut self.dom,
-            layout: &self.layout,
-            top: self.document_id,
-            navigation: &mut self.navigation,
-            frame_client: &mut self.frame_client,
-            main_token: self.main_token,
-            main_devtools_token: self.main_devtools_token,
+            layouts: &mut self.layouts,
+            roots: &mut self.roots,
             wasm: &self.wasm,
             set: &mut self.set,
             scripts: &mut self.scripts,
             console: &self.console,
-        };
-        (host, &mut self.event_handler, self.document.as_ref())
+        }
     }
 
-    fn window(&mut self) -> Option<Persistent<Window>> {
-        let document = self.document.clone()?;
+    /// Runs `f` with `root`'s event handler temporarily taken out alongside a
+    /// `Host` borrowing the engine's state, restoring the handler afterwards.
+    fn with_event_handler<R>(
+        &mut self,
+        root: FrameId,
+        f: impl FnOnce(&mut Host<'_>, &mut dom_api::EventHandler, &NodeRoot) -> R,
+    ) -> Option<R> {
+        let root_data = self.root_mut(root)?;
+        let document = root_data.document.clone()?;
+        let mut event_handler = std::mem::take(&mut root_data.event_handler);
+        let result = {
+            let mut host = self.host();
+            f(&mut host, &mut event_handler, &document)
+        };
+        if let Some(root_data) = self.root_mut(root) {
+            root_data.event_handler = event_handler;
+        }
+        Some(result)
+    }
+
+    fn window_of(&mut self, frame: FrameId) -> Option<Persistent<Window>> {
+        let document = self.root_document(frame)?;
         self.dom().read(|cx| {
             cx.window_of(document.get(cx.gc))
                 .map(|window| Persistent::new(cx.gc, window))
@@ -407,9 +429,38 @@ impl WasmEngine {
         }
     }
 
-    /// The stores gone (the document is: a navigation, or the engine),
-    /// while the DOM is lent.
-    fn drop_scripts(&mut self) {
+    /// Drops the script stores belonging to local root `root` while the DOM is
+    /// lent, leaving other local roots' stores intact.
+    fn drop_scripts_for(&mut self, root: FrameId) {
+        let Self {
+            wasm,
+            dom,
+            set,
+            scripts,
+            ..
+        } = self;
+        let Some(set) = set.as_mut() else {
+            return;
+        };
+        if !scripts.iter().any(|s| s.root == root) {
+            return;
+        }
+        wasm.lend(dom, || {
+            let mut i = 0;
+            while i < scripts.len() {
+                if scripts[i].root == root {
+                    let removed = scripts.remove(i);
+                    let _ = set.remove(removed.index);
+                } else {
+                    i = i.saturating_add(1);
+                }
+            }
+        });
+        self.flush_output();
+    }
+
+    /// Drops all script stores and the shared `StoreSet` while the DOM is lent.
+    fn drop_all_scripts(&mut self) {
         let Self {
             wasm,
             dom,
@@ -439,7 +490,7 @@ impl WasmEngine {
         let Self {
             wasm,
             dom,
-            layout,
+            layouts,
             set,
             scripts,
             ..
@@ -448,7 +499,7 @@ impl WasmEngine {
             return;
         };
         let index = script.index;
-        let ran = wasm.lend_page(dom, layout, || {
+        let ran = wasm.lend_page(dom, layouts, || {
             let ran = set
                 .with(index, |mut cx| -> wasmtime::Result<Option<u64>> {
                     cx.data_mut().guest_clock().wake_due();
@@ -484,9 +535,15 @@ impl WasmEngine {
         self.perform_microtask_checkpoint();
     }
 
-    /// `script`'s store made and instantiated, and its `start` called with
-    /// `document`.
-    fn start_script(&mut self, runtime: &Runtime, document: &NodeRoot, script: &WasmScript<'_>) {
+    /// `script`'s store made and instantiated for `root`, and its `start`
+    /// called with `document`.
+    fn start_script(
+        &mut self,
+        root: FrameId,
+        runtime: &Runtime,
+        document: &NodeRoot,
+        script: &WasmScript<'_>,
+    ) {
         let (engine, linker) = (&runtime.engine, &runtime.linker);
         let component = match Component::new(engine, script.bytes) {
             Ok(component) => component,
@@ -521,6 +578,7 @@ impl WasmEngine {
             Err(error) => return self.report(script.url, format!("{error:?}"), true),
         };
         self.scripts.push(Script {
+            root,
             index,
             number,
             url: script.url.to_owned(),
@@ -575,10 +633,10 @@ impl WasmEngine {
 
 impl Drop for WasmEngine {
     fn drop(&mut self) {
-        self.drop_scripts();
-        // The roots of the heap before it.
-        self.document = None;
-        self.event_handler = dom_api::EventHandler::default();
+        self.drop_all_scripts();
+        // The roots and layouts before the DOM's GC heap.
+        self.roots.clear();
+        *self.layouts = Layouts::new();
     }
 }
 
@@ -609,31 +667,128 @@ impl ScriptEngine for WasmEngine {
         self.dom()
     }
 
-    fn set_layout(&mut self, layout: Box<dyn FrameLayout>) {
-        self.layout.set(Some(layout));
+    fn create_page(&mut self) -> PageId {
+        let id = PageId(self.next_page_id);
+        self.next_page_id = self.next_page_id.checked_add(1).expect("2^64 pages");
+        self.pages.push(WasmPage {
+            id,
+            focused: false,
+            hidden: false,
+        });
+        id
     }
 
-    fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn FrameLayout>) {
+    fn close_page(&mut self, page: PageId) {
+        let roots: Vec<FrameId> = self
+            .roots
+            .iter()
+            .filter(|r| r.page == page)
+            .map(|r| r.id)
+            .collect();
+        for root in roots {
+            let _ = self.destroy_local_root(root);
+        }
+        self.pages.retain(|p| p.id != page);
+        self.dom().read(|cx| cx.remove_page_session_history(page.0));
+    }
+
+    fn create_local_root(
+        &mut self,
+        page: PageId,
+        local_token: LocalFrameToken,
+        devtools_token: DevToolsFrameToken,
+    ) -> FrameId {
+        let id = FrameId(self.next_frame_id);
+        self.next_frame_id = self.next_frame_id.checked_add(1).expect("2^64 frames");
+        self.roots.push(WasmRoot {
+            id,
+            page,
+            local_token,
+            devtools_token,
+            document: None,
+            document_id: None,
+            loader: None,
+            navigation: None,
+            event_handler: dom_api::EventHandler::default(),
+            rendering_documents: None,
+            load_sink: None,
+            frame_client: None,
+        });
+        id
+    }
+
+    fn destroy_local_root(&mut self, root: FrameId) -> Option<Box<dyn FrameLayout>> {
+        self.drop_scripts_for(root);
+        if let Some(pos) = self.roots.iter().position(|r| r.id == root) {
+            let removed = self.roots.remove(pos);
+            if let Some(document) = removed.document {
+                self.dom()
+                    .mutate(|cx| cx.discard_document(document.get(cx.gc)));
+            }
+        }
+        self.layouts.remove(root)
+    }
+
+    fn has_local_root(&mut self, root: FrameId) -> bool {
+        self.root(root).is_some()
+    }
+
+    fn local_root_of(&mut self, frame: FrameId) -> Option<FrameId> {
+        self.root(frame).map(|r| r.id)
+    }
+
+    fn page_of(&mut self, frame: FrameId) -> Option<PageId> {
+        self.root(frame).map(|r| r.page)
+    }
+
+    fn as_engine_mut(&mut self) -> &mut dyn ScriptEngine {
+        self
+    }
+
+    fn local_root_set_layout(&mut self, root: FrameId, layout: Box<dyn FrameLayout>) {
+        if self.root(root).is_some() {
+            self.layouts.set(root, layout);
+        }
+    }
+
+    fn local_root_dom_and_layout(
+        &mut self,
+        root: FrameId,
+    ) -> (&mut Dom, Option<&mut dyn FrameLayout>) {
         (
             self.dom.as_mut().expect("the DOM, outside a guest's turn"),
-            self.layout.get_mut().as_deref_mut(),
+            self.layouts.get_mut(root),
         )
     }
 
-    fn take_layout(&mut self) -> Option<Box<dyn FrameLayout>> {
-        self.layout.take()
+    fn local_root_take_layout(&mut self, root: FrameId) -> Option<Box<dyn FrameLayout>> {
+        self.layouts.take(root)
     }
 
-    fn top_frame(&self) -> FrameId {
-        TOP
+    fn frame_token(&mut self, frame: FrameId) -> Option<LocalFrameToken> {
+        self.root(frame).map(|r| r.local_token)
+    }
+
+    fn frame_devtools_token(&mut self, frame: FrameId) -> Option<DevToolsFrameToken> {
+        self.root(frame).map(|r| r.devtools_token)
+    }
+
+    fn frame_of_token(&mut self, token: LocalFrameToken) -> Option<FrameId> {
+        self.roots
+            .iter()
+            .find(|r| r.local_token == token)
+            .map(|r| r.id)
     }
 
     fn frame_of_document(&mut self, document: NodeId) -> Option<FrameId> {
-        (self.document_id == Some(document)).then_some(TOP)
+        self.roots
+            .iter()
+            .find(|r| r.document_id == Some(document))
+            .map(|r| r.id)
     }
 
     fn set_navigation_timing(&mut self, frame: FrameId, timing: dom::NavigationTiming) {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return;
         };
         self.dom().mutate(|cx| {
@@ -650,7 +805,7 @@ impl ScriptEngine for WasmEngine {
         encoded_body_size: u64,
         decoded_body_size: u64,
     ) {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return;
         };
         self.dom().mutate(|cx| {
@@ -671,15 +826,15 @@ impl ScriptEngine for WasmEngine {
         url: &str,
         time_origin: Instant,
     ) -> Option<NodeRoot> {
-        if frame != TOP {
-            return None;
-        }
+        let page_id = self.root(frame)?.page;
         // The document before goes, its scripts and its loading with it.
-        self.drop_scripts();
-        self.loader = None;
-        let (page_focused, page_hidden) = (self.page_focused, self.page_hidden);
-        let document = self.dom().mutate(|cx| {
+        self.drop_scripts_for(frame);
+        let (page_focused, page_hidden) = self
+            .page(page_id)
+            .map_or((false, false), |p| (p.focused, p.hidden));
+        let (document, id) = self.dom().mutate(|cx| {
             let document = cx.create_document(true);
+            cx.set_document_page(document, page_id.0);
             cx.set_document_url(document, url);
             let window = cx.create_window(document);
             cx.set_window_time_origin(window, time_origin);
@@ -690,20 +845,21 @@ impl ScriptEngine for WasmEngine {
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
             (cx.root(document), cx.node_id(document))
         });
-        let (document, id) = document;
-        self.document = Some(document.clone());
-        self.document_id = Some(id);
-        self.event_handler = dom_api::EventHandler::default();
+        let root_data = self.root_mut(frame)?;
+        root_data.loader = None;
+        root_data.document = Some(document.clone());
+        root_data.document_id = Some(id);
+        root_data.event_handler = dom_api::EventHandler::default();
         Some(document)
     }
 
-    fn take_frame_requests(&mut self) -> Vec<dom_api::FrameRequest> {
-        // The one frame's navigations are booked on it; it has no others.
+    fn local_root_take_frame_requests(&mut self, _root: FrameId) -> Vec<dom_api::FrameRequest> {
+        // Each local root's navigations are booked on it; it has no child frames.
         Vec::new()
     }
 
     fn navigation(&mut self, frame: dom_api::FrameId) -> Option<dom_api::NavigationRequest> {
-        self.navigation.clone().filter(|_| frame == TOP)
+        self.root(frame).and_then(|r| r.navigation.clone())
     }
 
     fn take_navigation(
@@ -711,23 +867,18 @@ impl ScriptEngine for WasmEngine {
         frame: dom_api::FrameId,
         begin_id: Option<u64>,
     ) -> Option<dom_api::NavigationRequest> {
-        if frame != TOP {
-            return None;
-        }
-        self.navigation
+        self.root_mut(frame)?
+            .navigation
             .take_if(|booked| begin_id.is_none_or(|id| booked.begin_id == id))
     }
 
     fn document_loader(&mut self, frame: FrameId) -> Option<&mut dom_api::DocumentLoader> {
-        if frame != TOP {
-            return None;
-        }
-        self.loader.as_deref_mut()
+        self.root_mut(frame)?.loader.as_deref_mut()
     }
 
     fn set_document_loader(&mut self, frame: FrameId, loader: dom_api::DocumentLoader) {
-        if frame == TOP {
-            self.loader = Some(Box::new(loader));
+        if let Some(root) = self.root_mut(frame) {
+            root.loader = Some(Box::new(loader));
         }
     }
 
@@ -745,7 +896,7 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn run_wasm_script(&mut self, frame: FrameId, script: &WasmScript<'_>) {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return;
         };
         // Out of `self` while its turn borrows it; back after.
@@ -753,7 +904,7 @@ impl ScriptEngine for WasmEngine {
             Ok(runtime) => runtime,
             Err(error) => return self.report(script.url, format!("{error:?}"), true),
         };
-        self.start_script(&runtime, &document, script);
+        self.start_script(frame, &runtime, &document, script);
         self.runtime = Some(runtime);
     }
 
@@ -785,7 +936,7 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn document_ready(&mut self, frame: FrameId, readiness: DocumentReadiness) {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return;
         };
         dom_api::document_ready(&mut self.host(), &document, readiness);
@@ -793,7 +944,7 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn unload_document(&mut self, frame: FrameId) -> Option<(Instant, Instant)> {
-        let document = self.document.clone().filter(|_| frame == TOP)?;
+        let document = self.root_document(frame)?;
         let unloaded = dom_api::unload_document(&mut self.host(), &document);
         self.perform_microtask_checkpoint();
         unloaded
@@ -824,54 +975,72 @@ impl ScriptEngine for WasmEngine {
         self.perform_microtask_checkpoint();
     }
 
-    fn handle_mouse(&mut self, input: &dom_api::MouseInput) -> dom_api::CursorKeyword {
-        let (mut host, event_handler, document) = self.host_and_input();
-        let Some(document) = document else {
+    fn local_root_handle_mouse(
+        &mut self,
+        root: FrameId,
+        input: &dom_api::MouseInput,
+    ) -> dom_api::CursorKeyword {
+        let Some(cursor) = self.with_event_handler(root, |host, handler, document| {
+            handler.handle_mouse(host, document, input)
+        }) else {
             return dom_api::CursorKeyword::Default;
         };
-        let cursor = event_handler.handle_mouse(&mut host, document, input);
         self.perform_microtask_checkpoint();
         cursor
     }
 
-    fn recompute_under_mouse(&mut self) -> Option<dom_api::CursorKeyword> {
-        let (mut host, event_handler, document) = self.host_and_input();
-        let document = document?;
-        let cursor = event_handler.recompute_under_mouse(&mut host, document);
+    fn local_root_recompute_under_mouse(
+        &mut self,
+        root: FrameId,
+    ) -> Option<dom_api::CursorKeyword> {
+        let cursor = self
+            .with_event_handler(root, |host, handler, document| {
+                handler.recompute_under_mouse(host, document)
+            })
+            .flatten();
         self.perform_microtask_checkpoint();
         cursor
     }
 
-    fn handle_wheel(&mut self, input: &dom_api::WheelInput) -> bool {
-        let (mut host, event_handler, document) = self.host_and_input();
-        let Some(document) = document else {
+    fn local_root_handle_wheel(&mut self, root: FrameId, input: &dom_api::WheelInput) -> bool {
+        let Some(not_canceled) = self.with_event_handler(root, |host, handler, document| {
+            handler.handle_wheel(host, document, input)
+        }) else {
             return true;
         };
-        let not_canceled = event_handler.handle_wheel(&mut host, document, input);
         self.perform_microtask_checkpoint();
         not_canceled
     }
 
-    fn handle_key(&mut self, input: &dom_api::KeyInput) -> dom_api::KeyResult {
-        let (mut host, event_handler, document) = self.host_and_input();
-        let Some(document) = document else {
+    fn local_root_handle_key(
+        &mut self,
+        root: FrameId,
+        input: &dom_api::KeyInput,
+    ) -> dom_api::KeyResult {
+        let Some(result) = self.with_event_handler(root, |host, handler, document| {
+            handler.handle_key(host, document, input)
+        }) else {
             return dom_api::KeyResult::Done;
         };
-        let result = event_handler.handle_key(&mut host, document, input);
         self.perform_microtask_checkpoint();
         result
     }
 
-    fn set_initial_focus(&mut self, reverse: bool) {
-        let Some(document) = self.document.clone() else {
+    fn local_root_set_initial_focus(&mut self, root: FrameId, reverse: bool) {
+        let Some(document) = self.root_document(root) else {
             return;
         };
         dom_api::set_initial_focus(&mut self.host(), &document, reverse);
         self.perform_microtask_checkpoint();
     }
 
-    fn popup_menu_closed(&mut self, select: NodeId, result: dom_api::PopupResult) {
-        if self.document.is_none() {
+    fn local_root_popup_menu_closed(
+        &mut self,
+        root: FrameId,
+        select: NodeId,
+        result: dom_api::PopupResult,
+    ) {
+        if self.root_document(root).is_none() {
             return;
         }
         let select = self
@@ -884,63 +1053,96 @@ impl ScriptEngine for WasmEngine {
     }
 
     // No guest asks for an animation frame.
-    fn has_animation_frames(&mut self) -> bool {
+    fn local_root_has_animation_frames(&mut self, _root: FrameId) -> bool {
         false
     }
 
-    fn animations_want_frames(&mut self) -> bool {
-        let Some(document) = self.document.clone() else {
+    fn local_root_animations_want_frames(&mut self, root: FrameId) -> bool {
+        let Some(document) = self.root_document(root) else {
             return false;
         };
         self.dom()
             .read(|cx| cx.animations_want_frames(document.get(cx.gc)))
     }
 
-    fn frames_in_tree_order(&mut self) -> Vec<FrameId> {
-        self.document.iter().map(|_| TOP).collect()
+    fn local_root_frames_in_tree_order(&mut self, root: FrameId) -> Vec<FrameId> {
+        self.root_document(root).into_iter().map(|_| root).collect()
     }
 
-    fn frames(&mut self) -> Vec<FrameId> {
-        self.frames_in_tree_order()
+    fn all_frames(&mut self) -> Vec<FrameId> {
+        self.roots
+            .iter()
+            .filter(|r| r.document.is_some())
+            .map(|r| r.id)
+            .collect()
     }
 
-    fn documents_in_tree_order(&mut self) -> Vec<NodeId> {
-        if let Some(documents) = &self.rendering_documents {
+    fn local_root_frames(&mut self, root: FrameId) -> Vec<FrameId> {
+        self.local_root_frames_in_tree_order(root)
+    }
+
+    fn local_root_documents_in_tree_order(&mut self, root: FrameId) -> Vec<NodeId> {
+        if let Some(documents) = self.root(root).and_then(|r| r.rendering_documents.as_ref()) {
             return documents.clone();
         }
-        let Some(document) = self.document.clone() else {
+        let Some(document) = self.root_document(root) else {
             return Vec::new();
         };
         self.dom().read(|cx| vec![cx.node_id(document.get(cx.gc))])
     }
 
-    fn begin_rendering_update(&mut self) {
-        self.rendering_documents = None;
-        self.rendering_documents = Some(self.documents_in_tree_order());
+    fn local_root_begin_rendering_update(&mut self, root: FrameId) {
+        if let Some(r) = self.root_mut(root) {
+            r.rendering_documents = None;
+        }
+        let docs = self.local_root_documents_in_tree_order(root);
+        if let Some(r) = self.root_mut(root) {
+            r.rendering_documents = Some(docs);
+        }
     }
 
-    fn end_rendering_update(&mut self) {
-        self.rendering_documents = None;
+    fn local_root_end_rendering_update(&mut self, root: FrameId) {
+        if let Some(r) = self.root_mut(root) {
+            r.rendering_documents = None;
+        }
     }
 
-    fn run_animation_frames(&mut self, _: Instant) {}
+    fn local_root_run_animation_frames(&mut self, _root: FrameId, _: Instant) {}
 
-    fn set_page_focused(&mut self, focused: bool) {
-        self.page_focused = focused;
-        let Some(window) = self.window() else {
-            return;
-        };
-        dom_api::set_page_focused(&mut self.host(), &window, focused);
-        self.perform_microtask_checkpoint();
+    fn set_page_focused(&mut self, page: PageId, focused: bool) {
+        if let Some(p) = self.page_mut(page) {
+            p.focused = focused;
+        }
+        let roots: Vec<FrameId> = self
+            .roots
+            .iter()
+            .filter(|r| r.page == page)
+            .map(|r| r.id)
+            .collect();
+        for root in roots {
+            if let Some(window) = self.window_of(root) {
+                dom_api::set_page_focused(&mut self.host(), &window, focused);
+                self.perform_microtask_checkpoint();
+            }
+        }
     }
 
-    fn set_page_visible(&mut self, visible: bool) {
-        self.page_hidden = !visible;
-        let Some(document) = self.document.clone() else {
-            return;
-        };
-        dom_api::set_page_visible(&mut self.host(), &document, visible);
-        self.perform_microtask_checkpoint();
+    fn set_page_visible(&mut self, page: PageId, visible: bool) {
+        if let Some(p) = self.page_mut(page) {
+            p.hidden = !visible;
+        }
+        let roots: Vec<FrameId> = self
+            .roots
+            .iter()
+            .filter(|r| r.page == page)
+            .map(|r| r.id)
+            .collect();
+        for root in roots {
+            if let Some(document) = self.root_document(root) {
+                dom_api::set_page_visible(&mut self.host(), &document, visible);
+                self.perform_microtask_checkpoint();
+            }
+        }
     }
 
     fn webdriver_query(
@@ -948,14 +1150,14 @@ impl ScriptEngine for WasmEngine {
         frame: FrameId,
         query: &dom_api::WebDriverQuery<'_>,
     ) -> Result<dom_api::WebDriverAnswer, dom_api::WebDriverQueryError> {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return Err(dom_api::WebDriverQueryError::NotShown);
         };
-        let Self { dom, layout, .. } = self;
+        let Self { dom, layouts, .. } = self;
         let dom = dom.as_mut().expect("the DOM, outside a guest's turn");
         dom.mutate(|cx| {
             dom_api::webdriver_answer(
-                &ApiCx::with_layout_cell(cx, layout),
+                &ApiCx::with_layouts(cx, layouts),
                 document.get(cx.gc),
                 query,
             )
@@ -968,7 +1170,7 @@ impl ScriptEngine for WasmEngine {
         element: NodeId,
         text: &str,
     ) -> Result<bool, dom_api::WebDriverActionError> {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return Err(dom_api::WebDriverActionError::Query(
                 dom_api::WebDriverQueryError::NotShown,
             ));
@@ -983,7 +1185,7 @@ impl ScriptEngine for WasmEngine {
         frame: FrameId,
         element: NodeId,
     ) -> Result<(), dom_api::WebDriverActionError> {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return Err(dom_api::WebDriverActionError::Query(
                 dom_api::WebDriverQueryError::NotShown,
             ));
@@ -1027,8 +1229,8 @@ impl ScriptEngine for WasmEngine {
         ))
     }
 
-    fn flush_autofocus_candidates(&mut self) {
-        let Some(document) = self.document.clone() else {
+    fn local_root_flush_autofocus_candidates(&mut self, root: FrameId) {
+        let Some(document) = self.root_document(root) else {
             return;
         };
         if !self
@@ -1041,8 +1243,8 @@ impl ScriptEngine for WasmEngine {
         self.perform_microtask_checkpoint();
     }
 
-    fn run_focus_fixup(&mut self) {
-        let Some(document) = self.document.clone() else {
+    fn local_root_run_focus_fixup(&mut self, root: FrameId) {
+        let Some(document) = self.root_document(root) else {
             return;
         };
         dom_api::focus_fixup(&mut self.host(), &document);
@@ -1050,7 +1252,7 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn react_to_environment_changes(&mut self, frame: FrameId) {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return;
         };
         dom_api::react_to_environment_changes(&mut self.host(), &document);
@@ -1065,7 +1267,7 @@ impl ScriptEngine for WasmEngine {
         frame: FrameId,
         frame_time: Instant,
     ) -> dom_api::AnimationsUpdate {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return dom_api::AnimationsUpdate::default();
         };
         let (now, any) = self.dom().read(|cx| {
@@ -1085,8 +1287,9 @@ impl ScriptEngine for WasmEngine {
         update
     }
 
-    fn set_session_history(&mut self, history: dom::SessionHistory) {
-        self.dom().read(|cx| cx.set_session_history(history));
+    fn set_session_history(&mut self, page: PageId, history: dom::SessionHistory) {
+        self.dom()
+            .read(|cx| cx.set_session_history_of(page.0, history));
     }
 
     fn traverse_within_document(
@@ -1097,7 +1300,7 @@ impl ScriptEngine for WasmEngine {
         manual_scroll_restoration: bool,
         committed: &mut dyn FnMut(),
     ) -> bool {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return false;
         };
         let traversed = dom_api::traverse_within_document(
@@ -1118,7 +1321,7 @@ impl ScriptEngine for WasmEngine {
         state: Option<Vec<u8>>,
         manual_scroll_restoration: bool,
     ) {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return;
         };
         dom_api::restore_history(
@@ -1130,7 +1333,7 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn start_pending_animations(&mut self, frame: FrameId) -> bool {
-        let Some(document) = self.document.clone().filter(|_| frame == TOP) else {
+        let Some(document) = self.root_document(frame) else {
             return false;
         };
         let started = self
@@ -1146,8 +1349,8 @@ impl ScriptEngine for WasmEngine {
                 .read(|cx| cx.animations_want_frames(document.get(cx.gc)))
     }
 
-    /// The window's next task of the DOM's own, or the earliest deadline a
-    /// guest waits for, whichever is first.
+    /// The earliest next task of the DOM's own across all local roots, or the
+    /// earliest deadline a guest waits for, whichever is first.
     fn until_next_timer(&mut self) -> Option<Duration> {
         let now = (self.clock)();
         let guests = self
@@ -1156,12 +1359,20 @@ impl ScriptEngine for WasmEngine {
             .filter_map(|script| script.deadline)
             .min()
             .map(|deadline| Duration::from_nanos(deadline.saturating_sub(now)));
-        let document = self.document.clone()?;
+        let docs: Vec<NodeRoot> = self
+            .roots
+            .iter()
+            .filter_map(|r| r.document.clone())
+            .collect();
         let own = self.dom().read(|cx| {
-            dom_api::until_next_due(
-                cx,
-                dom::GlobalRef::Window(cx.window_of(document.get(cx.gc))?),
-            )
+            docs.iter()
+                .filter_map(|document| {
+                    dom_api::until_next_due(
+                        cx,
+                        dom::GlobalRef::Window(cx.window_of(document.get(cx.gc))?),
+                    )
+                })
+                .min()
         });
         match (guests, own) {
             (Some(guests), Some(own)) => Some(guests.min(own)),
@@ -1170,44 +1381,59 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn run_dom_task(&mut self, number: u64) -> bool {
-        let Some(window) = self.window() else {
-            return false;
-        };
-        // The one task the token stands for, wherever it is in its queue,
-        // taken by its number: the scheduler said it is due.
-        let found = self.dom().read(|cx| {
-            let window = window.get(cx.gc);
-            let queue = cx.task_numbered(cx.window_context(window), number)?;
-            Some((queue, cx.now_since(Some(window))))
-        });
-        let Some((queue, now)) = found else {
-            return false;
-        };
-        dom_api::run_task(
-            &mut self.host(),
-            &dom::GlobalRoot::Window(window),
-            queue,
-            now,
-            number,
-        )
+        let ids: Vec<FrameId> = self.roots.iter().map(|r| r.id).collect();
+        for id in ids {
+            let Some(window) = self.window_of(id) else {
+                continue;
+            };
+            // The one task the token stands for, wherever it is in its queue,
+            // taken by its number: the scheduler said it is due.
+            let found = self.dom().read(|cx| {
+                let window = window.get(cx.gc);
+                let queue = cx.task_numbered(cx.window_context(window), number)?;
+                Some((queue, cx.now_since(Some(window))))
+            });
+            if let Some((queue, now)) = found {
+                return dom_api::run_task(
+                    &mut self.host(),
+                    &dom::GlobalRoot::Window(window),
+                    queue,
+                    now,
+                    number,
+                );
+            }
+        }
+        false
     }
 
     fn has_dom_task_due_for(&mut self, ms: f64) -> bool {
-        let Some(window) = self.window() else {
-            return false;
-        };
+        let docs: Vec<NodeRoot> = self
+            .roots
+            .iter()
+            .filter_map(|r| r.document.clone())
+            .collect();
         self.dom().read(|cx| {
             let by = cx.dom_now() - ms;
-            cx.has_task_due_by(cx.window_context(window.get(cx.gc)), by)
+            docs.iter().any(|document| {
+                cx.window_of(document.get(cx.gc))
+                    .is_some_and(|window| cx.has_task_due_by(cx.window_context(window), by))
+            })
         })
     }
 
     fn port_messages_arrived(&mut self) {
-        let Some(window) = self.window() else {
-            return;
-        };
-        self.dom()
-            .read(|cx| cx.port_messages_arrived(cx.window_context(window.get(cx.gc))));
+        let docs: Vec<NodeRoot> = self
+            .roots
+            .iter()
+            .filter_map(|r| r.document.clone())
+            .collect();
+        self.dom().read(|cx| {
+            for document in &docs {
+                if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                    cx.port_messages_arrived(cx.window_context(window));
+                }
+            }
+        });
     }
 
     fn until_due_guests(&mut self) -> Option<Duration> {
@@ -1238,7 +1464,7 @@ impl ScriptEngine for WasmEngine {
     }
 
     // What `isInputPending` asks: script's.
-    fn set_input_monitor(&mut self, _: Box<dyn dom_api::InputMonitor>) {}
+    fn local_root_set_input_monitor(&mut self, _: FrameId, _: Box<dyn dom_api::InputMonitor>) {}
 
     fn has_resize_observations(&mut self, _: FrameId) -> bool {
         false
@@ -1270,81 +1496,122 @@ impl ScriptEngine for WasmEngine {
     }
 
     // A guest starts no load of its own; its document's images load.
-    fn set_load_sink(&mut self, sink: Box<dyn dom_api::LoadSink>) {
-        self.load_sink = Some(sink);
+    fn local_root_set_load_sink(&mut self, root: FrameId, sink: Box<dyn dom_api::LoadSink>) {
+        if let Some(r) = self.root_mut(root) {
+            r.load_sink = Some(sink);
+        }
     }
 
-    fn send_image_fetches(&mut self) {
-        let Some(mut sink) = self.load_sink.take() else {
+    fn local_root_send_image_fetches(&mut self, root: FrameId) {
+        let Some(r) = self.root_mut(root) else {
             return;
         };
-        let token = self.main_devtools_token.map(|token| token.to_string());
-        let document = self.document.clone();
-        dom_api::send_image_fetches(self.dom(), sink.as_mut(), &|_| {
-            (TOP, token.clone(), document.clone())
-        });
-        self.load_sink = Some(sink);
-    }
-
-    fn send_script_fetches(&mut self) {
-        let Some(mut sink) = self.load_sink.take() else {
+        let Some(mut sink) = r.load_sink.take() else {
             return;
         };
-        let token = self.main_devtools_token.map(|token| token.to_string());
-        let document = self.document.clone();
-        dom_api::send_script_fetches(self.dom(), sink.as_mut(), &|_| {
-            Some((TOP, token.clone(), document.clone()))
-        });
-        self.load_sink = Some(sink);
-    }
-
-    fn send_sheet_fetches(&mut self) {
-        let Some(document) = self.document.clone() else {
-            return;
-        };
-        let Some(dom) = self.dom.as_mut() else {
-            return;
-        };
-        let Some(mut sink) = self.load_sink.take() else {
-            return;
-        };
-        let token = self.main_devtools_token.map(|token| token.to_string());
-        dom_api::send_sheet_fetches(
-            dom,
-            self.layout.get_mut().as_deref_mut(),
+        let token = Some(r.devtools_token.to_string());
+        let document = r.document.clone();
+        let doc_id = r.document_id;
+        let other_docs: Vec<NodeId> = self
+            .roots
+            .iter()
+            .filter(|other| other.id != root)
+            .filter_map(|other| other.document_id)
+            .collect();
+        dom_api::send_image_fetches_for(
+            self.dom(),
             sink.as_mut(),
-            TOP,
-            token,
-            &document,
+            |doc| doc_id == Some(doc) || !other_docs.contains(&doc),
+            &|_| (root, token.clone(), document.clone()),
         );
-        self.load_sink = Some(sink);
+        if let Some(r) = self.root_mut(root) {
+            r.load_sink = Some(sink);
+        }
+    }
+
+    fn local_root_send_script_fetches(&mut self, root: FrameId) {
+        let Some(r) = self.root_mut(root) else {
+            return;
+        };
+        let Some(mut sink) = r.load_sink.take() else {
+            return;
+        };
+        let token = Some(r.devtools_token.to_string());
+        let document = r.document.clone();
+        let doc_id = r.document_id;
+        let other_docs: Vec<NodeId> = self
+            .roots
+            .iter()
+            .filter(|other| other.id != root)
+            .filter_map(|other| other.document_id)
+            .collect();
+        dom_api::send_script_fetches_for(
+            self.dom(),
+            sink.as_mut(),
+            |doc| doc_id == Some(doc) || !other_docs.contains(&doc),
+            &|_| Some((root, token.clone(), document.clone())),
+        );
+        if let Some(r) = self.root_mut(root) {
+            r.load_sink = Some(sink);
+        }
+    }
+
+    fn local_root_send_sheet_fetches(&mut self, root: FrameId) {
+        let Some(r) = self.root_mut(root) else {
+            return;
+        };
+        let Some(document) = r.document.clone() else {
+            return;
+        };
+        let Some(mut sink) = r.load_sink.take() else {
+            return;
+        };
+        let token = Some(r.devtools_token.to_string());
+        if let Some(dom) = self.dom.as_mut() {
+            dom_api::send_sheet_fetches(
+                dom,
+                self.layouts.get_mut(root),
+                sink.as_mut(),
+                root,
+                token,
+                &document,
+            );
+        }
+        if let Some(r) = self.root_mut(root) {
+            r.load_sink = Some(sink);
+        }
     }
 
     fn tell_lifecycle(&mut self, frame: FrameId, event: dom_api::DocumentLifecycle) {
-        if frame != TOP {
+        if self.root(frame).is_none() {
             return;
         }
-        self.tell_title();
-        if let (Some(dom), Some(document), Some(token), Some(client)) = (
-            self.dom.as_ref(),
-            self.document.as_ref(),
-            self.main_devtools_token,
-            self.frame_client.as_mut(),
-        ) {
+        self.local_root_tell_title(frame);
+        let Self { dom, roots, .. } = self;
+        let Some(dom) = dom.as_ref() else {
+            return;
+        };
+        let Some(r) = roots.iter_mut().find(|r| r.id == frame) else {
+            return;
+        };
+        if let (Some(document), Some(client)) = (r.document.as_ref(), r.frame_client.as_mut()) {
             let (id, loader) = dom.read(|cx| {
                 let document = document.get(cx.gc);
                 (cx.node_id(document), cx.document_loader(document))
             });
-            client.document_lifecycle(token, true, id, loader, event);
+            client.document_lifecycle(r.devtools_token, true, id, loader, event);
         }
     }
 
-    fn tell_title(&mut self) {
-        if let (Some(dom), Some(loader), Some(client)) = (
-            self.dom.as_ref(),
-            self.loader.as_deref_mut(),
-            self.frame_client.as_mut(),
-        ) {
+    fn local_root_tell_title(&mut self, root: FrameId) {
+        let Self { dom, roots, .. } = self;
+        let Some(dom) = dom.as_ref() else {
+            return;
+        };
+        let Some(r) = roots.iter_mut().find(|r| r.id == root) else {
+            return;
+        };
+        if let (Some(loader), Some(client)) = (r.loader.as_deref_mut(), r.frame_client.as_mut()) {
             dom_api::document_loader::tell_title(dom, loader, client.as_mut());
         }
     }
@@ -1355,22 +1622,25 @@ impl ScriptEngine for WasmEngine {
 
     fn set_idle(&mut self, _: bool) {}
 
-    // No inspector, and no child frame: the token names nothing here.
-    fn set_frame_client(&mut self, client: Box<dyn dom_api::FrameClient>) {
-        self.frame_client = Some(client);
-    }
-
-    fn set_main_frame_tokens(
+    fn local_root_set_frame_client(
         &mut self,
-        local: dom_api::LocalFrameToken,
-        devtools: dom_api::DevToolsFrameToken,
+        root: FrameId,
+        client: Box<dyn dom_api::FrameClient>,
     ) {
-        self.main_token = Some(local);
-        self.main_devtools_token = Some(devtools);
+        if let Some(r) = self.root_mut(root) {
+            r.frame_client = Some(client);
+        }
     }
 
     // No inspector: DevTools' sessions hear nothing of script here.
-    fn devtools_attach(&mut self, _: String, _: DevToolsSend, _: Option<&[u8]>) {}
+    fn local_root_devtools_attach(
+        &mut self,
+        _: FrameId,
+        _: String,
+        _: DevToolsSend,
+        _: Option<&[u8]>,
+    ) {
+    }
 
     fn devtools_detach(&mut self, _: &str) {}
 
@@ -1384,26 +1654,36 @@ impl ScriptEngine for WasmEngine {
 
     fn set_stacks_wanted(&mut self, _: bool, _: bool) {}
 
-    fn devtools_page(&mut self) -> Box<dyn DevToolsPage + '_> {
+    fn local_root_devtools_page(&mut self, root: FrameId) -> Box<dyn DevToolsPage + '_> {
         Box::new(Page {
             dom: self.dom.as_mut().expect("the DOM, outside a guest's turn"),
-            layout: &mut self.layout,
+            layouts: &mut self.layouts,
+            shown_root: root,
             objects: NoObjects,
         })
     }
 }
 
-/// The page for DevTools' agents: its DOM and layout, and no objects of
+/// The page for DevTools' agents: its DOM and layouts, and no objects of
 /// script's.
 struct Page<'a> {
     dom: &'a mut Dom,
-    layout: &'a mut LayoutCell,
+    layouts: &'a mut Layouts,
+    shown_root: FrameId,
     objects: NoObjects,
 }
 
 impl DevToolsPage for Page<'_> {
+    fn root(&self) -> FrameId {
+        self.shown_root
+    }
+
+    fn show_root(&mut self, root: FrameId) {
+        self.shown_root = root;
+    }
+
     fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn FrameLayout>) {
-        (self.dom, self.layout.get_mut().as_deref_mut())
+        (self.dom, self.layouts.get_mut(self.shown_root))
     }
 
     fn objects(&mut self) -> &mut dyn DevToolsObjects {

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
-    CompositorReceiver, CompositorScrollDelta, DocumentId, InputDispatch, LayerTreeHost,
-    LayerTreeSettings, SwapPromise, ToMainThread,
+    CompositorHandle, CompositorReceiver, CompositorScrollDelta, DocumentId, InputDispatch,
+    LayerTreeHost, LayerTreeSettings, SwapPromise, ToMainThread,
 };
 use dom::NavigationType;
 use gfx::{PointF, RectF, SizeF};
@@ -284,16 +284,15 @@ pub fn spawn_renderer_main_thread(
             thread.run();
             // Nothing is posted to the main thread from now on.
             scheduler.close();
-            // Drop V8 state, and the main side of the compositor, which
-            // stops the compositor thread; wait for it to finish. The
-            // browser hears we are gone when the last sender of the channel
-            // to it (ours, or the compositor's in a swap promise) is dropped.
-            let compositor_thread = thread.compositor_thread.take();
+            // Drop V8 state and the main side of the compositor (sending
+            // `CompositorTask::Shutdown`), then exit and join the compositor
+            // thread. The browser hears we are gone when the last sender of
+            // the channel to it (ours, or the compositor's in a swap promise)
+            // is dropped.
+            let compositor_handle = thread.compositor_handle.take();
             drop(thread);
-            if let Some(compositor_thread) = compositor_thread
-                && compositor_thread.join().is_err()
-            {
-                tracing::error!("compositor thread panicked");
+            if let Some(compositor_handle) = compositor_handle {
+                compositor_handle.shutdown();
             }
         })
 }
@@ -523,6 +522,9 @@ struct RenderThread {
     css_refetches: std::collections::HashMap<u64, (usize, dom_api::FrameId)>,
     /// DevTools' `Overlay` domain (Blink's `InspectorOverlayAgent`).
     overlay_agent: Rc<overlay_agent::OverlayAgent>,
+    /// The current page and local root ids allocated inside `engine`.
+    page_id: Option<dom_api::PageId>,
+    root_frame: Option<dom_api::FrameId>,
     /// The DOM's engine, made at its first document, or at DevTools'
     /// first command for its inspector (`make_engine`).
     engine: Option<Box<dyn dom_api::ScriptEngine>>,
@@ -540,8 +542,8 @@ struct RenderThread {
     log_agent: Rc<log_agent::LogAgent>,
     /// Compositor thread handle once spawned by `CreateLocalRoot`. Kept last so
     /// `widget` and `engine` drop (sending `CompositorTask::Shutdown`) before
-    /// it.
-    compositor_thread: Option<JoinHandle<()>>,
+    /// `CompositorHandle::drop` sends `CompositorTask::Exit` and joins.
+    compositor_handle: Option<CompositorHandle>,
 }
 
 /// The nodes DevTools' `DOM` agent keeps go before the engine's DOM: the
@@ -687,10 +689,12 @@ impl RenderThread {
             css_refetches: std::collections::HashMap::new(),
             overlay_agent,
             scheduler,
+            page_id: None,
+            root_frame: None,
             engine: None,
             engine_is_wasm: false,
             render_frames: render_frame::RenderFrames::default(),
-            compositor_thread: None,
+            compositor_handle: None,
         }
     }
 
@@ -1045,7 +1049,11 @@ impl RenderThread {
         if let Some(widget) = &mut self.widget {
             return Some(widget);
         }
-        Some(&mut documents::engine_frame(&mut self.engine)?.1.widget)
+        Some(
+            &mut documents::engine_frame(&mut self.engine, self.root_frame)?
+                .1
+                .widget,
+        )
     }
 
     /// The widget: the thread's until the first document's frame takes it,
@@ -1102,6 +1110,17 @@ impl RenderThread {
         self.devtools_states = Rc::new(devtools::SessionStates::new(bound.clone()));
 
         if let Some(compositor) = self.compositor.take() {
+            let defaults = LayerTreeSettings::default();
+            let num_raster_threads = self
+                .compositor_flags
+                .num_raster_threads
+                .unwrap_or(defaults.num_raster_threads);
+            match CompositorHandle::spawn(compositor, num_raster_threads) {
+                Ok(handle) => self.compositor_handle = Some(handle),
+                Err(error) => tracing::error!(%error, "could not spawn compositor thread"),
+            }
+        }
+        if let Some(compositor_handle) = &self.compositor_handle {
             let viz = self.viz.for_sink(frame_sink_id);
             let shared_images = self.gpu.then(|| {
                 let viz_send = viz.clone();
@@ -1118,6 +1137,7 @@ impl RenderThread {
             let to_main = self.scheduler.clone();
             let posted_input = self.pending_input.clone();
             let layer_tree_host = LayerTreeHost::new_threaded(
+                local_root,
                 LayerTreeSettings {
                     wait_for_all_pipeline_stages_before_draw: self
                         .compositor_flags
@@ -1134,7 +1154,7 @@ impl RenderThread {
                     ..defaults
                 },
                 Box::new(frame_sink),
-                &compositor,
+                compositor_handle,
                 move |task| {
                     if let ToMainThread::Input {
                         event,
@@ -1150,19 +1170,12 @@ impl RenderThread {
                 bound,
             );
             self.widget = Some(FrameWidget::new(layer_tree_host));
-            match std::thread::Builder::new()
-                .name("Compositor".into())
-                .spawn(move || compositor.run())
-            {
-                Ok(handle) => self.compositor_thread = Some(handle),
-                Err(error) => tracing::error!(%error, "could not spawn compositor thread"),
-            }
         }
 
         self.render_frames
             .set_top_tokens(local_root, devtools_frame_token);
-        if let Some(engine) = &mut self.engine {
-            engine.set_main_frame_tokens(local_root, devtools_frame_token);
+        if self.engine.is_some() {
+            let _ = self.ensure_local_root_in_engine();
         }
         // A newly created tab before its first resize sends an empty
         // `0x0` placeholder with the default `LocalSurfaceId`. Keep the
@@ -1398,8 +1411,7 @@ impl RenderThread {
                 );
             }
             RendererMsg::DestroyLocalRoot { local_root: _ } => {
-                if let Some(engine) = self.engine.as_mut() {
-                    let top = engine.top_frame();
+                if let (Some(engine), Some(top)) = (self.engine.as_mut(), self.root_frame) {
                     engine.unload_document(top);
                 }
                 return false;
@@ -1473,8 +1485,8 @@ impl RenderThread {
                 // The new entries script made were counted as they went
                 // (`OwnHistoryEntries`), among those it hadn't heard of.
                 let history = self.own_history_entries.place(index, length, entries_heard);
-                if let Some(engine) = &mut self.engine {
-                    engine.set_session_history(history);
+                if let (Some(engine), Some(page)) = (&mut self.engine, self.page_id) {
+                    engine.set_session_history(page, history);
                 }
             }
             RendererMsg::ReceivedRedirect {
@@ -1583,8 +1595,7 @@ impl RenderThread {
             RendererMsg::Unload => {
                 // Its document goes as a navigation's would take it, the
                 // documents of its frames after it; the renderer with it.
-                if let Some(engine) = self.engine.as_mut() {
-                    let top = engine.top_frame();
+                if let (Some(engine), Some(top)) = (self.engine.as_mut(), self.root_frame) {
                     engine.unload_document(top);
                 }
                 return false;
@@ -1624,8 +1635,8 @@ impl RenderThread {
             return;
         }
         self.page_hidden = !visible;
-        if let Some(engine) = &mut self.engine {
-            engine.set_page_visible(visible);
+        if let (Some(engine), Some(page)) = (&mut self.engine, self.page_id) {
+            engine.set_page_visible(page, visible);
             self.request_next_frame_if_dom_changed();
         }
     }
@@ -1896,7 +1907,7 @@ impl RenderThread {
         if now < due {
             return;
         }
-        let Some((_, frame)) = documents::engine_frame(&mut self.engine) else {
+        let Some((_, frame)) = documents::engine_frame(&mut self.engine, self.root_frame) else {
             self.next_caret_blink = None;
             return;
         };
@@ -2151,8 +2162,10 @@ impl RenderThread {
             // HTML's "update the rendering": its documents found once, for
             // every step below (each walked the frame tree's documents for
             // their iframes again).
-            if let Some(engine) = &mut self.engine {
-                engine.begin_rendering_update();
+            if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+                && let Some(mut lr) = engine.local_root(root)
+            {
+                lr.begin_rendering_update();
             }
             self.flush_autofocus_candidates();
             self.run_scroll_steps();
@@ -2177,8 +2190,10 @@ impl RenderThread {
         } else {
             self.widget().layer_tree_host.abort_main_frame();
         }
-        if let Some(engine) = &mut self.engine {
-            engine.end_rendering_update();
+        if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            lr.end_rendering_update();
         }
     }
 

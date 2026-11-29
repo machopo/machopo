@@ -46,9 +46,11 @@ impl RenderThread {
     /// tab's renderer before (Blink's `DevToolsSession` reattaching), each
     /// agent as that one told it: `DOM` before the two that need it.
     pub(super) fn devtools_attach(&mut self, session: String, state: Option<DevToolsSessionState>) {
-        if let Some(engine) = &mut self.engine {
+        if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
             let engine_state = state.as_ref().and_then(|state| state.engine.as_deref());
-            engine.devtools_attach(
+            lr.devtools_attach(
                 session.clone(),
                 devtools_send(&self.to_browser, &self.devtools_states, &session),
                 engine_state,
@@ -236,8 +238,9 @@ impl RenderThread {
         if self.engine.is_none() {
             self.engine = Some(self.make_engine());
         }
-        let answer = self.engine.as_mut().and_then(|engine| {
-            let mut page = engine.devtools_page();
+        let root = self.ensure_local_root_in_engine();
+        let answer = self.engine.as_mut().zip(root).and_then(|(engine, root)| {
+            let mut page = engine.local_root(root)?.into_devtools_page();
             if let Some(answer) = self.dom_agent.dispatch(session, message, &mut *page) {
                 self.css_agent.dom_answered(session, &mut *page);
                 return Some(answer);
@@ -289,7 +292,7 @@ impl RenderThread {
     /// (`print_console`), its inspector taking from the DevTools queue
     /// while script is paused or busy, and attached to the browser's
     /// sessions, its frames named as DevTools names them.
-    pub(super) fn make_engine(&self) -> Box<dyn ScriptEngine> {
+    pub(super) fn make_engine(&mut self) -> Box<dyn ScriptEngine> {
         // The wasm one for a page whose document declared its scripts wasm.
         let make = self
             .script_engine
@@ -302,14 +305,6 @@ impl RenderThread {
         if let Some(terminator) = &self.terminator {
             terminator.set(engine.terminator());
         }
-        // `fetch()` and blob URLs at the call, on the thread's handles.
-        engine.set_load_sink(Box::new(super::documents::RendererLoadSink {
-            to_browser: self.to_browser.clone(),
-            scheduler: self.scheduler.clone(),
-            blob_urls: self.blob_urls.clone(),
-            network_agent: self.network_agent.clone(),
-        }));
-        // Its child frames told to the browser as they are made and go.
         // The engine's platform tasks, a task of the scheduler's as V8
         // posts them (Blink's task runner for V8).
         engine.set_platform_task_waker(self.scheduler.platform_task_waker());
@@ -318,19 +313,6 @@ impl RenderThread {
         engine
             .dom_mut()
             .set_task_waker(self.scheduler.dom_task_waker());
-        engine.set_frame_client(Box::new(super::documents::RendererFrameClient {
-            to_browser: self.to_browser.clone(),
-            page_agent: self.page_agent.clone(),
-            dom_agent: self.dom_agent.clone(),
-            network_agent: self.network_agent.clone(),
-            scheduler: self.scheduler.clone(),
-            own_history_entries: self.own_history_entries.clone(),
-        }));
-        // `localStorage`, its areas opened waiting for the browser.
-        engine.set_storage_host(Box::new(super::documents::RendererStorageHost {
-            to_browser: self.to_browser.clone(),
-            scheduler: self.scheduler.clone(),
-        }));
         // `document.cookie`, a read waiting for the browser.
         engine.set_cookie_host(Box::new(super::documents::RendererCookieHost {
             to_browser: self.to_browser.clone(),
@@ -364,22 +346,16 @@ impl RenderThread {
             cannot_render: Cell::new(false),
         }));
         self.scheduler.set_interrupter(interrupter);
+        let page = engine.create_page();
+        self.page_id = Some(page);
+        self.root_frame = None;
         if let (Some(local), Some(devtools)) = (
             self.render_frames.top_local_token(),
             self.render_frames.top_devtools_token(),
         ) {
-            engine.set_main_frame_tokens(local, devtools);
-        }
-        // Going on from what the browser was last told: the sessions as the
-        // engine before had them (of the other kind, or the tab's renderer
-        // before as it was attached).
-        for session in &self.devtools_sessions {
-            let state = self.devtools_states.engine(session);
-            engine.devtools_attach(
-                session.clone(),
-                devtools_send(&self.to_browser, &self.devtools_states, session),
-                state.as_deref(),
-            );
+            let root = engine.create_local_root(page, local, devtools);
+            self.root_frame = Some(root);
+            self.bind_local_root_on(&mut *engine, root);
         }
         engine.set_stacks_wanted(
             self.network_agent.wants_stacks(),
@@ -391,6 +367,66 @@ impl RenderThread {
             .dom_mut()
             .set_dom_changes_wanted(self.dom_agent.any_enabled());
         engine
+    }
+
+    /// Creates the single local root inside `self.engine` if the browser has
+    /// already provided its tokens via `CreateLocalRoot`.
+    pub(super) fn ensure_local_root_in_engine(&mut self) -> Option<dom_api::FrameId> {
+        if let Some(root) = self.root_frame {
+            return Some(root);
+        }
+        let (local, devtools) = (
+            self.render_frames.top_local_token()?,
+            self.render_frames.top_devtools_token()?,
+        );
+        let (root, mut engine) = {
+            let mut engine = self.engine.take()?;
+            let page = *self.page_id.get_or_insert_with(|| engine.create_page());
+            let root = engine.create_local_root(page, local, devtools);
+            (root, engine)
+        };
+        self.root_frame = Some(root);
+        self.bind_local_root_on(&mut *engine, root);
+        self.engine = Some(engine);
+        Some(root)
+    }
+
+    fn bind_local_root_on(&self, engine: &mut dyn ScriptEngine, root: dom_api::FrameId) {
+        let Some(mut lr) = engine.local_root(root) else {
+            return;
+        };
+        // `fetch()` and blob URLs at the call, on the thread's handles.
+        lr.set_load_sink(Box::new(super::documents::RendererLoadSink {
+            to_browser: self.to_browser.clone(),
+            scheduler: self.scheduler.clone(),
+            blob_urls: self.blob_urls.clone(),
+            network_agent: self.network_agent.clone(),
+        }));
+        // Its child frames told to the browser as they are made and go.
+        lr.set_frame_client(Box::new(super::documents::RendererFrameClient {
+            to_browser: self.to_browser.clone(),
+            page_agent: self.page_agent.clone(),
+            dom_agent: self.dom_agent.clone(),
+            network_agent: self.network_agent.clone(),
+            scheduler: self.scheduler.clone(),
+            own_history_entries: self.own_history_entries.clone(),
+        }));
+        // `localStorage`, its areas opened waiting for the browser.
+        lr.set_storage_host(Box::new(super::documents::RendererStorageHost {
+            to_browser: self.to_browser.clone(),
+            scheduler: self.scheduler.clone(),
+        }));
+        // Going on from what the browser was last told: the sessions as the
+        // engine before had them (of the other kind, or the tab's renderer
+        // before as it was attached).
+        for session in &self.devtools_sessions {
+            let state = self.devtools_states.engine(session);
+            lr.devtools_attach(
+                session.clone(),
+                devtools_send(&self.to_browser, &self.devtools_states, session),
+                state.as_deref(),
+            );
+        }
     }
 
     /// The loop waits for its next task (`idle`), or has one: the engine's

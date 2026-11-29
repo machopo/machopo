@@ -12,52 +12,65 @@ use dom::{
     Dom, EventTargetImpl, Node, NodeId, NodeKind, NodeRef, ObjectRef, TargetRef, TargetRoot,
     Window, names,
 };
-use dom_api::{DevToolsObjects, DevToolsPage, FrameLayout};
+use dom_api::{DevToolsObjects, DevToolsPage, FrameId, FrameLayout};
 use serde_json::{Value, json};
 
 use crate::listeners::{have, wrap};
 use crate::state::{self, Scope, State};
 
-/// The page, borrowed through `isolate`; the layout taken from the state as
-/// an operation takes it (`ApiCx::with_layout_cell`), put back as the page
-/// goes.
+/// The page, borrowed through `isolate`; the shown local root's layout taken
+/// from the state's `Layouts` table on demand and restored when switching
+/// roots (`show_root`), running inspector operations, or dropping the page.
 pub(crate) struct Page<'a> {
     isolate: &'a mut v8::Isolate,
+    shown_root: FrameId,
     layout: Option<Box<dyn FrameLayout>>,
-    taken: bool,
+    taken_from: Option<FrameId>,
 }
 
 impl<'a> Page<'a> {
-    pub(crate) fn new(isolate: &'a mut v8::Isolate) -> Self {
+    pub(crate) fn new(isolate: &'a mut v8::Isolate, root: FrameId) -> Self {
         Self {
             isolate,
+            shown_root: root,
             layout: None,
-            taken: false,
+            taken_from: None,
         }
     }
 }
 
 impl Drop for Page<'_> {
     fn drop(&mut self) {
-        if self.taken
-            && let Some(state) = bindings::isolate_state_mut::<State>(self.isolate)
-        {
-            state.layout.set(self.layout.take());
-        }
+        self.put_back_layout();
     }
 }
 
 impl DevToolsPage for Page<'_> {
+    fn root(&self) -> FrameId {
+        self.shown_root
+    }
+
+    fn show_root(&mut self, root: FrameId) {
+        if self.shown_root != root {
+            self.put_back_layout();
+            self.shown_root = root;
+        }
+    }
+
     fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn FrameLayout>) {
         let Self {
             isolate,
+            shown_root,
             layout,
-            taken,
+            taken_from,
         } = self;
         let state = bindings::isolate_state_mut::<State>(isolate).expect("the engine's DOM");
-        if !*taken {
-            *layout = state.layout.take();
-            *taken = true;
+        if *taken_from != Some(*shown_root) {
+            if let Some(prev) = taken_from.take() {
+                state.layouts.restore_root(prev, layout.take());
+            }
+            *layout = state.layouts.lend_root(*shown_root);
+            *taken_from = Some(*shown_root);
         }
         (&mut state.dom, layout.as_deref_mut())
     }
@@ -93,11 +106,15 @@ fn realm_of(isolate: &mut v8::Isolate, node: NodeId) -> Option<v8::Global<v8::Co
     Some(state.frames.of_document(document)?.context.clone())
 }
 
-/// The top-level frame's realm: what an object is unwrapped in (the
-/// inspector gives its own context with it).
-fn top_realm(isolate: &mut v8::Isolate) -> Option<v8::Global<v8::Context>> {
+/// A realm of the shown local root (or any live frame): what an object is
+/// unwrapped in (the inspector gives its own context with it).
+fn top_realm(isolate: &mut v8::Isolate, root: FrameId) -> Option<v8::Global<v8::Context>> {
     let state = bindings::isolate_state_mut::<State>(isolate)?;
-    Some(state.frames.get(crate::frames::TOP)?.context.clone())
+    state
+        .frames
+        .get(root)
+        .or_else(|| state.frames.iter().next())
+        .map(|frame| frame.context.clone())
 }
 
 impl DevToolsObjects for Page<'_> {
@@ -115,7 +132,7 @@ impl DevToolsObjects for Page<'_> {
     fn node_of_object(&mut self, session: &str, object_id: &str) -> Result<NodeId, String> {
         self.put_back_layout();
         let not_a_node = || "Object id doesn't reference a Node".to_owned();
-        let realm = top_realm(self.isolate).ok_or_else(not_a_node)?;
+        let realm = top_realm(self.isolate, self.shown_root).ok_or_else(not_a_node)?;
         v8::scope!(let v8_scope, &mut *self.isolate);
         let top = v8::Local::new(v8_scope, realm);
         let v8_scope = &mut v8::ContextScope::new(v8_scope, top);
@@ -147,7 +164,7 @@ impl DevToolsObjects for Page<'_> {
         include_whitespace: bool,
     ) -> Result<String, String> {
         self.put_back_layout();
-        let Some(realm) = top_realm(self.isolate) else {
+        let Some(realm) = top_realm(self.isolate, self.shown_root) else {
             return Ok("[]".to_owned());
         };
         v8::scope!(let v8_scope, &mut *self.isolate);
@@ -181,15 +198,15 @@ impl DevToolsObjects for Page<'_> {
 }
 
 impl Page<'_> {
-    /// The layout back in the state before the inspector runs: what it
-    /// does may reach the DOM (a getter, a handler compiled), whose
-    /// operations borrow the layout from there.
+    /// The layout back in the state before the inspector runs or before
+    /// switching to another local root: what it does may reach the DOM (a
+    /// getter, a handler compiled), whose operations borrow the layout from
+    /// there.
     fn put_back_layout(&mut self) {
-        if self.taken
+        if let Some(prev) = self.taken_from.take()
             && let Some(state) = bindings::isolate_state_mut::<State>(self.isolate)
         {
-            state.layout.set(self.layout.take());
-            self.taken = false;
+            state.layouts.restore_root(prev, self.layout.take());
         }
     }
 }

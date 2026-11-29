@@ -71,18 +71,20 @@ impl V8PerIsolateData {
         Rc::new(move || devtools.upgrade()?.capture_stack(i32::MAX))
     }
 
-    /// A DevTools session of the browser's `session`, whose answers and
-    /// events go to `send`, as JSON, each answer with what the session has
-    /// on as it answers (as [`Self::devtools_state`] says it), each event
-    /// with nothing; going on from `state` (what [`Self::devtools_state`]
-    /// gave, of another isolate), if given.
+    /// A DevTools session of the browser's `session`, attached to
+    /// `context_group`, whose answers and events go to `send`, as JSON, each
+    /// answer with what the session has on as it answers (as
+    /// [`Self::devtools_state`] says it), each event with nothing; going on
+    /// from `state` (what [`Self::devtools_state`] gave, of another isolate),
+    /// if given.
     pub fn devtools_attach(
         &mut self,
         session: String,
+        context_group: i32,
         send: Box<dyn Fn(String, Option<Vec<u8>>)>,
         state: Option<&[u8]>,
     ) {
-        self.devtools.attach(session, send, state);
+        self.devtools.attach(session, context_group, send, state);
     }
 
     /// What the browser's `session` has on in the inspector, for another

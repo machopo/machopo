@@ -5,7 +5,6 @@
 //! script's clicks open no tab), and `document.title`.
 
 use dom::FrameNavigation;
-use dom_api::ScriptEngine;
 
 use crate::history::{Page, to};
 

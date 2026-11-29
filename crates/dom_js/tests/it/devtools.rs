@@ -55,8 +55,8 @@ impl Inspected {
     /// [`Self::new`], its session going on from `state` (another engine's
     /// `devtools_state`), if given.
     fn going_on_from(state: Option<&[u8]>) -> Self {
-        let mut engine = crate::TestEngine::new(EngineSettings::default());
-        engine.set_main_frame_tokens(TOP_LOCAL_TOKEN, TOP_TOKEN);
+        let mut engine =
+            crate::TestEngine::with_tokens(EngineSettings::default(), TOP_LOCAL_TOKEN, TOP_TOKEN);
         let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
         let with_states: WithStates = Rc::default();
         let (to, to_with_states) = (sent.clone(), with_states.clone());

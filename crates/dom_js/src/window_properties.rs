@@ -79,7 +79,7 @@ pub(crate) fn detached(scope: &mut Scope<'_, '_, '_>, context: v8::Local<'_, v8:
         state.dom.read(|cx| {
             let window = no_gc.unwrap::<Window>(cx.gc, global)?;
             let document = cx.window_document(window);
-            let api = ApiCx::with_layout_cell(cx, &state.layout);
+            let api = ApiCx::with_layouts(cx, &state.layouts);
             let object = dom::ObjectRef::Node(document);
             Some((cx.root_object(object), dom_api::interface_of(&api, object)))
         })
@@ -135,7 +135,7 @@ fn named<'s>(
             match dom_api::named_property(cx, window, &name) {
                 NamedProperty::None => Found::None,
                 NamedProperty::Object(object) => {
-                    let api = ApiCx::with_layout_cell(cx, &state.layout);
+                    let api = ApiCx::with_layouts(cx, &state.layouts);
                     Found::Object(cx.root_object(object), dom_api::interface_of(&api, object))
                 }
                 NamedProperty::Several => Found::Several(elise::Persistent::new(cx.gc, window)),
@@ -155,7 +155,7 @@ fn named<'s>(
                 state.dom.mutate(|cx| {
                     let window = window.get(cx.gc);
                     let collection = dom_api::named_property_collection(cx, window, &name);
-                    let api = ApiCx::with_layout_cell(cx, &state.layout);
+                    let api = ApiCx::with_layouts(cx, &state.layouts);
                     (
                         cx.root_object(collection),
                         dom_api::interface_of(&api, collection),

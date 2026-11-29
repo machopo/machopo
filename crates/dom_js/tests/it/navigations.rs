@@ -39,14 +39,22 @@ pub(crate) struct Navigations {
 
 impl Navigations {
     /// `engine`'s frame client from now on.
-    pub(crate) fn watch(engine: &mut dom_js::V8Engine) -> Self {
+    pub(crate) fn watch(engine: &mut crate::TestEngine) -> Self {
+        let root = engine.top_frame();
+        Self::watch_root(engine, root)
+    }
+
+    pub(crate) fn watch_root(engine: &mut dom_js::V8Engine, root: FrameId) -> Self {
         let navigations = Self::default();
-        engine.set_frame_client(Box::new(navigations.clone()));
+        engine
+            .local_root(root)
+            .expect("local root")
+            .set_frame_client(Box::new(navigations.clone()));
         navigations
     }
 
     /// `engine`'s frame client from now on, numbering what it sends.
-    pub(crate) fn numbering(engine: &mut dom_js::V8Engine) -> Self {
+    pub(crate) fn numbering(engine: &mut crate::TestEngine) -> Self {
         let navigations = Self {
             sent: Some(Rc::default()),
             ..Self::default()
@@ -63,8 +71,12 @@ impl Navigations {
     }
 
     /// Those told since, taken.
-    pub(crate) fn take(&self, engine: &mut dom_js::V8Engine) -> Vec<Navigated> {
+    pub(crate) fn take(&self, engine: &mut crate::TestEngine) -> Vec<Navigated> {
         let top = engine.top_frame();
+        self.take_root(engine, top)
+    }
+
+    pub(crate) fn take_root(&self, engine: &mut dom_js::V8Engine, top: FrameId) -> Vec<Navigated> {
         let mut frame = |token: Option<LocalFrameToken>| {
             token
                 .and_then(|token| engine.frame_of_token(token))

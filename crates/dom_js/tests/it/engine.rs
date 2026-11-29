@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use dom_js::V8Engine;
 
-fn run(engine: &mut dom_js::V8Engine, source: &str) {
+fn run_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) {
     engine.run_classic_script(
-        engine.top_frame(),
+        frame,
         &ClassicScript {
             source,
             url: "https://example.test/page.html",
@@ -21,6 +21,11 @@ fn run(engine: &mut dom_js::V8Engine, source: &str) {
             use_credentials: false,
         },
     );
+}
+
+fn run(engine: &mut crate::TestEngine, source: &str) {
+    let top = engine.top_frame();
+    run_in(engine, top, source);
 }
 
 #[test]
@@ -180,12 +185,18 @@ fn time_counts_from_the_origin_given() {
     assert_eq!(name, "UNDEFINED");
 }
 
-fn report(engine: &mut dom_js::V8Engine, expression: &str) -> String {
-    run(
+fn report_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, expression: &str) -> String {
+    run_in(
         engine,
+        frame,
         &format!("testRunner.reportHarnessResults(String({expression}))"),
     );
     engine.take_harness_results().unwrap_or_default()
+}
+
+fn report(engine: &mut crate::TestEngine, expression: &str) -> String {
+    let top = engine.top_frame();
+    report_in(engine, top, expression)
 }
 
 /// A promise rejected with no handler at a checkpoint's end fires an
@@ -414,12 +425,11 @@ fn the_parsers_defined_elements_upgrade_at_a_checkpoint() {
 fn the_parser_constructs_defined_elements_at_once() {
     use html::parser::{Parser, ParserState};
     let mut engine = Box::new(dom_js::V8Engine::new(EngineSettings { web_tests: true }));
+    let page = engine.create_page();
+    let local = dom_api::new_frame_token();
+    let top = engine.create_local_root(page, local, dom_api::DevToolsFrameToken(local.0));
     let document = engine
-        .create_window(
-            engine.top_frame(),
-            "https://example.test/page.html",
-            Instant::now(),
-        )
+        .create_window(top, "https://example.test/page.html", Instant::now())
         .expect("a window");
     let mut parser = Parser::<V8Engine>::new(engine.dom_mut(), &document);
     parser.push(
@@ -446,7 +456,7 @@ fn the_parser_constructs_defined_elements_at_once() {
             .to_string()
     });
     engine.run_classic_script(
-        engine.top_frame(),
+        top,
         &ClassicScript {
             source: &source,
             url: "https://example.test/page.html",
@@ -461,12 +471,13 @@ fn the_parser_constructs_defined_elements_at_once() {
     assert!(matches!(state, ParserState::NeedsInput));
     engine = parser.finish(engine);
     assert_eq!(
-        report(&mut engine, "log.join('|')"),
+        report_in(&mut engine, top, "log.join('|')"),
         "micro|made false true true|a=1|connected true true"
     );
     assert_eq!(
-        report(
+        report_in(
             &mut engine,
+            top,
             "[document.getElementById('x') instanceof P, document.getElementById('x').firstChild.nodeName, \
                              errors, document.getElementById('t').constructor === HTMLUnknownElement].join()"
         ),
@@ -483,12 +494,11 @@ fn the_parser_constructs_defined_elements_at_once() {
 fn attach_shadow_takes_over_a_declarative_shadow_root() {
     use html::parser::Parser;
     let mut engine = Box::new(dom_js::V8Engine::new(EngineSettings { web_tests: true }));
+    let page = engine.create_page();
+    let local = dom_api::new_frame_token();
+    let top = engine.create_local_root(page, local, dom_api::DevToolsFrameToken(local.0));
     let document = engine
-        .create_window(
-            engine.top_frame(),
-            "https://example.test/page.html",
-            Instant::now(),
-        )
+        .create_window(top, "https://example.test/page.html", Instant::now())
         .expect("a window");
     let mut parser = Parser::<V8Engine>::new(engine.dom_mut(), &document);
     parser.push(
@@ -498,8 +508,9 @@ fn attach_shadow_takes_over_a_declarative_shadow_root() {
     let (_, back) = parser.resume(engine);
     engine = parser.finish(back);
     assert_eq!(
-        report(
+        report_in(
             &mut engine,
+            top,
             "(() => { try { var h = document.getElementById('h'); var root = h.shadowRoot; \
              var before = [root.mode, root.firstChild.nodeName, h.firstChild.nodeValue].join(); \
              var again = h.attachShadow({ mode: 'open' }); \

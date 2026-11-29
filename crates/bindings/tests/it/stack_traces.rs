@@ -35,7 +35,14 @@ fn setup(told: bool) -> (V8PerIsolateData, ScriptState) {
             .global(scope)
             .set(scope, name.into(), function.into());
         if told {
-            bindings::devtools::context_created(scope, context, "https://example.test", None, true);
+            bindings::devtools::context_created(
+                scope,
+                context,
+                1,
+                "https://example.test",
+                None,
+                true,
+            );
         }
     }
     CAPTURED.with_borrow_mut(Vec::clear);

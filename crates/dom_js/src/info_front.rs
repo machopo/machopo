@@ -1306,7 +1306,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         };
         state
             .dom
-            .read(|cx| f(&ApiCx::with_layout_cell(cx, &state.layout), &mut op))
+            .read(|cx| f(&ApiCx::with_layouts(cx, &state.layouts), &mut op))
     }
 
     #[inline(always)]
@@ -1321,7 +1321,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         let State {
             dom,
             caches,
-            layout,
+            layouts,
             ..
         } = state;
         let mut op = InfoOp {
@@ -1333,7 +1333,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
             noted: &mut self.noted,
             caches,
         };
-        dom.mutate(|cx| f(&ApiCx::with_layout_cell(cx, layout), &mut op))
+        dom.mutate(|cx| f(&ApiCx::with_layouts(cx, layouts), &mut op))
     }
 
     #[inline(always)]

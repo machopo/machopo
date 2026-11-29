@@ -53,14 +53,17 @@ mod synced_scroll_offset;
 pub use frame_sink::LayerTreeFrameSink;
 pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer, TextureLayer};
 pub use layer_tree_host::{DocumentId, LayerTreeHost, LayerTreeSettings};
-pub use layer_tree_host_impl::LayerTreeHostImpl;
+pub use layer_tree_host_impl::{LayerTreeHostImpl, RasterPool};
 pub use property_trees::{
     AttributedFrame, AttributionRect, AttributionSpace, ClipNode, ClipNodeId, ElementId,
     FrameAttributionRegion, PropertyTrees, ScrollNodeId, ScrollOffsets, ScrollTreeNode,
     StickyPositionConstraint, StickyRegions, TransformNode, TransformNodeId,
 };
 pub use proxy_impl::{CompositorScrollDelta, InputAttribution, InputDispatch, ToMainThread};
-pub use proxy_main::{CompositorGone, CompositorReceiver, CompositorSender, ProxyMain, channel};
+pub use proxy_main::{
+    CompositorGone, CompositorHandle, CompositorReceiver, CompositorRunner, CompositorSender,
+    ProxyMain, channel,
+};
 pub use scroll_node::ScrollNode;
 pub use scroll_utils::{Key as ScrollKey, key_scroll_delta, wheel_scroll_delta};
 pub use shared_image::{ClientSharedImage, PixelBuffer, SharedImages};

@@ -313,8 +313,10 @@ pub(super) fn update_lifecycle_and_layers(
 
 pub(super) fn engine_frame(
     engine: &mut Option<Box<dyn ScriptEngine>>,
+    root: Option<FrameId>,
 ) -> Option<(&mut Dom, &mut Frame)> {
-    let (dom, layout) = engine.as_mut()?.dom_and_layout();
+    let root = root?;
+    let (dom, layout) = engine.as_mut()?.local_root(root)?.into_dom_and_layout();
     Some((dom, layout?.as_any_mut().downcast_mut::<Frame>()?))
 }
 
@@ -367,12 +369,16 @@ impl RenderThread {
         if self.engine.is_none() {
             self.engine = Some(self.make_engine());
         }
+        let top = self
+            .ensure_local_root_in_engine()
+            .expect("CreateLocalRoot before CommitNavigation");
+        let page = self.page_id.expect("page");
         let engine = self.engine.as_mut().expect("just made");
         // The system's focus may have come before the first document (and
         // its engine): the window starts with it.
-        engine.set_page_focused(self.page_focused);
+        engine.set_page_focused(page, self.page_focused);
         // And the page's visibility (a background tab opens hidden).
-        engine.set_page_visible(!self.page_hidden);
+        engine.set_page_visible(page, !self.page_hidden);
         let more = body.pipe.is_some();
         let (body, start) = DocumentBody::new(body);
         let source: Rc<str> = Rc::from("");
@@ -386,7 +392,6 @@ impl RenderThread {
             .clock
             .instant_at(time_origin)
             .unwrap_or(self.clock.start());
-        let top = engine.top_frame();
         // The realm before it goes, and the blob URLs it made.
         self.blob_urls.revoke_frame(top);
         // DevTools hears of the frame's new document before its realm (as
@@ -463,11 +468,11 @@ impl RenderThread {
             content_language,
         );
         // Where its entry is in the session history, and its state.
-        engine.set_session_history(self.own_history_entries.place(
-            history.index,
-            history.length,
-            history.entries_heard,
-        ));
+        engine.set_session_history(
+            page,
+            self.own_history_entries
+                .place(history.index, history.length, history.entries_heard),
+        );
         engine.restore_history(
             top,
             history.state.as_deref().map(<[u8]>::to_vec),
@@ -489,7 +494,8 @@ impl RenderThread {
             }
         });
         let view = FrameView::new(document.clone(), node, document_id, self.system_colors);
-        match engine
+        let mut lr = engine.local_root(top).expect("local root");
+        match lr
             .dom_and_layout()
             .1
             .and_then(|layout| layout.as_any_mut().downcast_mut::<Frame>())
@@ -505,12 +511,12 @@ impl RenderThread {
                     .take()
                     .expect("the thread's widget, before any frame");
                 let frame = Frame::new(view, node, dom::LocalToken::new(), text, widget);
-                engine.set_layout(Box::new(frame));
+                lr.set_layout(Box::new(frame));
             }
         }
         // What `isInputPending()` reads: the counts, and the document drawn
         // now, which input aimed at no child frame is for.
-        engine.set_input_monitor(Box::new(PendingUserInputMonitor::new(
+        lr.set_input_monitor(Box::new(PendingUserInputMonitor::new(
             self.pending_input.clone(),
             document_id,
             node,
@@ -584,8 +590,9 @@ impl RenderThread {
     /// taken back for the next engine's frame.
     fn replace_engine(&mut self, wasm: bool) -> Option<(std::time::Instant, std::time::Instant)> {
         let mut engine = self.engine.take()?;
-        let top = engine.top_frame();
-        let unloaded = engine.unload_document(top);
+        let top = self.root_frame.take();
+        self.page_id = None;
+        let unloaded = top.and_then(|top| engine.unload_document(top));
         self.dom_agent.dom_gone();
         self.css_agent.dom_gone();
         self.overlay_agent.dom_gone();
@@ -600,7 +607,7 @@ impl RenderThread {
         self.popup_closed_by_press = None;
         self.under_mouse_pre_paints = None;
         self.intersections_computed = None;
-        if let Some(layout) = engine.take_layout() {
+        if let Some(layout) = top.and_then(|top| engine.local_root(top)?.take_layout()) {
             let layout: Box<dyn std::any::Any> = layout;
             if let Ok(frame) = layout.downcast::<Frame>() {
                 let (text, widget) = frame.into_thread_parts();
@@ -655,10 +662,13 @@ impl RenderThread {
     /// `RenderFrameImpl` goes in the engine's call; the renderer's state
     /// isn't the engine's to reach).
     fn forget_gone_frames(&mut self) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        if !engine.take_frames_changed() {
+        if !engine
+            .local_root(root)
+            .is_some_and(|mut lr| lr.take_frames_changed())
+        {
             return;
         }
         self.frames_changed = true;
@@ -689,7 +699,7 @@ impl RenderThread {
         if self.render_frames.contains(frame) {
             return true;
         }
-        let Some((dom, view)) = engine_frame(&mut self.engine) else {
+        let Some((dom, view)) = engine_frame(&mut self.engine, self.root_frame) else {
             return false;
         };
         let document = dom.read(|cx| {
@@ -725,7 +735,9 @@ impl RenderThread {
         let mut frames = self
             .engine
             .as_mut()
-            .map(|engine| engine.frames())
+            .zip(self.root_frame)
+            .and_then(|(engine, root)| engine.local_root(root))
+            .map(|mut lr| lr.frames())
             .unwrap_or_default();
         frames.retain(|frame| self.has_frame_document(*frame));
         frames
@@ -768,6 +780,9 @@ impl RenderThread {
     /// Child frame `frame`'s token, the engine's (its frames are the one
     /// list of them).
     pub(super) fn child_token(&mut self, frame: FrameId) -> Option<LocalFrameToken> {
+        if self.root_frame == Some(frame) {
+            return None;
+        }
         self.engine.as_mut()?.frame_token(frame)
     }
 
@@ -814,7 +829,8 @@ impl RenderThread {
 
     /// The child frame whose token is `token`, if the engine has it.
     pub(super) fn child_of_token(&mut self, token: LocalFrameToken) -> Option<FrameId> {
-        self.engine.as_mut()?.frame_of_token(token)
+        let frame = self.engine.as_mut()?.frame_of_token(token)?;
+        (self.root_frame != Some(frame)).then_some(frame)
     }
 
     /// Child frame `frame`'s parent and iframe, the engine's: none for the
@@ -931,10 +947,13 @@ impl RenderThread {
     pub(super) fn handle_frame_requests(&mut self) {
         loop {
             self.forget_gone_frames();
-            let Some(engine) = &mut self.engine else {
+            let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
                 return;
             };
-            let requests = engine.take_frame_requests();
+            let Some(mut lr) = engine.local_root(root) else {
+                return;
+            };
+            let requests = lr.take_frame_requests();
             if requests.is_empty() {
                 return;
             }
@@ -989,7 +1008,8 @@ impl RenderThread {
                 .is_some_and(|next| next.navigation_id == document)
         });
         let token = frame.and_then(|frame| self.frame_token(frame));
-        let (Some(frame), Ok(new_url), Some(engine)) = (frame, Url::parse(url), &mut self.engine)
+        let (Some(frame), Ok(new_url), Some(engine), Some(page)) =
+            (frame, Url::parse(url), &mut self.engine, self.page_id)
         else {
             let _ = self
                 .to_browser
@@ -999,10 +1019,13 @@ impl RenderThread {
         // As the browser says: the new entries of the renderer's own it
         // hears of before the traversal is in come before it, and it says
         // where things are once it is (`SetHistoryOffsetAndLength`).
-        engine.set_session_history(dom::SessionHistory {
-            index: history.index,
-            length: history.length,
-        });
+        engine.set_session_history(
+            page,
+            dom::SessionHistory {
+                index: history.index,
+                length: history.length,
+            },
+        );
         // The browser hears it committed before `popstate` fires, as
         // Blink tells it: a navigation a handler asks for comes after.
         let to_browser = &self.to_browser;
@@ -1286,18 +1309,23 @@ impl RenderThread {
         // its item's state.
         if let Some(navigation) = &navigation {
             let history = &navigation.history;
-            engine.set_session_history(self.own_history_entries.place(
-                history.index,
-                history.length,
-                history.entries_heard,
-            ));
+            if let Some(page) = self.page_id {
+                engine.set_session_history(
+                    page,
+                    self.own_history_entries.place(
+                        history.index,
+                        history.length,
+                        history.entries_heard,
+                    ),
+                );
+            }
             engine.restore_history(
                 frame,
                 history.state.as_deref().map(<[u8]>::to_vec),
                 history.manual_scroll_restoration,
             );
         }
-        let Some((dom, next)) = engine_frame(&mut self.engine) else {
+        let Some((dom, next)) = engine_frame(&mut self.engine, self.root_frame) else {
             return;
         };
         let (node, owner_id) = dom.read(|cx| {
@@ -1684,8 +1712,10 @@ impl RenderThread {
     /// engine sent those its calls prepared already; the rest (the
     /// parser's) it sends now (`RendererLoadSink::start_script_fetch`).
     pub(super) fn start_script_fetches(&mut self) {
-        if let Some(engine) = &mut self.engine {
-            engine.send_script_fetches();
+        if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            lr.send_script_fetches();
         }
     }
 
@@ -1729,10 +1759,13 @@ impl RenderThread {
     /// their parents' (whose `load` waits for theirs): the later made
     /// first, as a child frame is made after its parent.
     fn finish_loads(&mut self) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        let mut frames = engine.frames();
+        let Some(mut lr) = engine.local_root(root) else {
+            return;
+        };
+        let mut frames = lr.frames();
         frames.reverse();
         for frame in frames {
             self.finish_load(frame);
@@ -1758,8 +1791,10 @@ impl RenderThread {
     /// empty or not, at once; the browser shows the URL for an empty one,
     /// as before any).
     pub(super) fn update_title(&mut self) {
-        if let Some(engine) = &mut self.engine {
-            engine.tell_title();
+        if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            lr.tell_title();
         }
     }
 
@@ -2104,8 +2139,10 @@ impl RenderThread {
     /// loads start before the document is complete and include what
     /// script added.
     fn start_loads(&mut self) {
-        if let Some(engine) = &mut self.engine {
-            engine.send_sheet_fetches();
+        if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            lr.send_sheet_fetches();
         }
     }
 
@@ -2137,7 +2174,7 @@ impl RenderThread {
     /// document's, so input goes to it; the input waiting for a frame goes
     /// with it, a visual state and the load's end wait for it to be drawn.
     fn commit_empty_frame(&mut self) -> bool {
-        let Some((_, frame)) = engine_frame(&mut self.engine) else {
+        let Some((_, frame)) = engine_frame(&mut self.engine, self.root_frame) else {
             return false;
         };
         let Frame { view, widget, .. } = frame;
@@ -2160,7 +2197,7 @@ impl RenderThread {
 
     /// The document of the DOM's frame, as the compositor knows it.
     pub(super) fn frame_document_id(&mut self) -> Option<DocumentId> {
-        engine_frame(&mut self.engine).map(|(_, frame)| frame.view.document_id())
+        engine_frame(&mut self.engine, self.root_frame).map(|(_, frame)| frame.view.document_id())
     }
 
     /// A mouse or key input for the DOM's document
@@ -2219,7 +2256,7 @@ impl RenderThread {
         if let Some(other) = self.popup.take() {
             self.close_popup(other, canceled);
         }
-        let menu = engine_frame(&mut self.engine).and_then(|(dom, frame)| {
+        let menu = engine_frame(&mut self.engine, self.root_frame).and_then(|(dom, frame)| {
             dom.mutate(|cx| frame.update_style_and_layout(cx));
             dom.read(|cx| {
                 let node = cx.node_by_id(select)?;
@@ -2265,7 +2302,10 @@ impl RenderThread {
 
     /// Tells `select` its popup closed with `result`.
     pub(super) fn close_popup(&mut self, select: dom::NodeId, result: PopupMenuResult) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
+            return;
+        };
+        let Some(mut lr) = engine.local_root(root) else {
             return;
         };
         let result = match result {
@@ -2274,7 +2314,7 @@ impl RenderThread {
             }
             PopupMenuResult::Canceled { .. } => dom_api::PopupResult::Canceled,
         };
-        engine.popup_menu_closed(select, result);
+        lr.popup_menu_closed(select, result);
     }
 
     pub(super) fn handle_input(&mut self, event: &InputEvent) {
@@ -2282,9 +2322,10 @@ impl RenderThread {
         // highlighted, a click inspects it, and the page sees none of it
         // (Blink's `InspectorOverlayAgent::HandleInputEvent`).
         if self.overlay_agent.inspecting()
-            && let Some(engine) = &mut self.engine
+            && let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+            && let Some(lr) = engine.local_root(root)
         {
-            let mut page = engine.devtools_page();
+            let mut page = lr.into_devtools_page();
             match *event {
                 InputEvent::MouseMove { x, y, .. } => {
                     self.overlay_agent
@@ -2300,10 +2341,13 @@ impl RenderThread {
             }
         }
         if let InputEvent::Key(key) = event {
-            let Some(engine) = &mut self.engine else {
+            let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
                 return;
             };
-            let result = engine.handle_key(&KeyInput {
+            let Some(mut lr) = engine.local_root(root) else {
+                return;
+            };
+            let result = lr.handle_key(&KeyInput {
                 down: key.down,
                 key: key.key.clone(),
                 code: key.code.clone(),
@@ -2376,10 +2420,13 @@ impl RenderThread {
             self.close_popup(select, PopupMenuResult::Canceled { by_press: true });
             self.popup_closed_by_press = Some(select);
         }
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        let cursor = engine.handle_mouse(&MouseInput {
+        let Some(mut lr) = engine.local_root(root) else {
+            return;
+        };
+        let cursor = lr.handle_mouse(&MouseInput {
             action,
             point,
             buttons,
@@ -2394,7 +2441,7 @@ impl RenderThread {
     /// What is under the pointer was just found, as the top-level view is
     /// pre-painted now.
     fn note_under_mouse(&mut self) {
-        self.under_mouse_pre_paints = engine_frame(&mut self.engine)
+        self.under_mouse_pre_paints = engine_frame(&mut self.engine, self.root_frame)
             .map(|(_, frame)| (frame.view.document_id(), frame.view.pre_paints()));
     }
 
@@ -2412,16 +2459,19 @@ impl RenderThread {
         let Some(noted) = self.under_mouse_pre_paints else {
             return;
         };
-        let now = engine_frame(&mut self.engine)
+        let now = engine_frame(&mut self.engine, self.root_frame)
             .map(|(_, frame)| (frame.view.document_id(), frame.view.pre_paints()));
         if now.is_none_or(|now| now == noted) {
             return;
         }
         let _span = trace_event::trace_event!("MouseEventManager::RecomputeMouseHoverState");
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        let cursor = engine.recompute_under_mouse();
+        let Some(mut lr) = engine.local_root(root) else {
+            return;
+        };
+        let cursor = lr.recompute_under_mouse();
         self.note_under_mouse();
         if let Some(cursor) = cursor {
             self.set_cursor(cursor_type(cursor));
@@ -2456,12 +2506,15 @@ impl RenderThread {
         else {
             return;
         };
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
+            return;
+        };
+        let Some(mut lr) = engine.local_root(root) else {
             return;
         };
         let point = PointF::new(x, y);
         let step = compositor::wheel_scroll_delta(delta);
-        let not_canceled = engine.handle_wheel(&WheelInput {
+        let not_canceled = lr.handle_wheel(&WheelInput {
             point,
             delta: step,
             buttons,
@@ -2470,7 +2523,7 @@ impl RenderThread {
         });
         if scroll
             && not_canceled
-            && let Some((dom, frame)) = engine_frame(&mut self.engine)
+            && let Some((dom, frame)) = engine_frame(&mut self.engine, self.root_frame)
             && frame.wheel(dom, point, step)
         {
             self.request_main_frame();
@@ -2482,30 +2535,43 @@ impl RenderThread {
     /// Whether the DOM's window has an animation frame callback: a
     /// frame is wanted.
     pub(super) fn wants_animation_frame(&mut self) -> bool {
+        let Some(root) = self.root_frame else {
+            return false;
+        };
         self.engine
             .as_mut()
-            .is_some_and(|engine| engine.has_animation_frames())
+            .and_then(|engine| engine.local_root(root))
+            .is_some_and(|mut lr| lr.has_animation_frames())
     }
 
     /// Whether the DOM's documents have animations that run, or events
     /// of theirs to send (script played or canceled one since the last
     /// frame): a frame is wanted.
     pub(super) fn animations_want_frames(&mut self) -> bool {
-        self.animations_running
-            || self
-                .engine
-                .as_mut()
-                .is_some_and(|engine| engine.animations_want_frames())
+        if self.animations_running {
+            return true;
+        }
+        let Some(root) = self.root_frame else {
+            return false;
+        };
+        self.engine
+            .as_mut()
+            .and_then(|engine| engine.local_root(root))
+            .is_some_and(|mut lr| lr.animations_want_frames())
     }
 
     /// HTML's "evaluate media queries and report changes" of each of the
     /// new DOM's documents in tree order (`ScriptEngine::
     /// report_media_query_changes`), before the animation frame callbacks.
     pub(super) fn report_media_query_changes(&mut self) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        for frame in engine.frames_in_tree_order() {
+        let frames = engine
+            .local_root(root)
+            .map(|mut lr| lr.frames_in_tree_order())
+            .unwrap_or_default();
+        for frame in frames {
             engine.report_media_query_changes(frame);
         }
         self.request_next_frame_if_dom_changed();
@@ -2518,13 +2584,17 @@ impl RenderThread {
     /// on is styled in this frame's rendering update; frames are wanted
     /// while they run.
     pub(super) fn update_animations(&mut self, frame_time: std::time::Instant) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
         let _span =
             trace_event::trace_event!("DocumentAnimations::UpdateAnimationTimingForAnimationFrame");
         let mut update = dom_api::AnimationsUpdate::default();
-        for frame in engine.frames_in_tree_order() {
+        let frames = engine
+            .local_root(root)
+            .map(|mut lr| lr.frames_in_tree_order())
+            .unwrap_or_default();
+        for frame in frames {
             let frame = engine.update_animations(frame, frame_time);
             update.changed |= frame.changed;
             update.running |= frame.running;
@@ -2546,15 +2616,19 @@ impl RenderThread {
     fn start_pending_animations(&mut self) {
         let _span = trace_event::trace_event!("PendingAnimations::Update");
         let mut shown = Vec::new();
-        if let Some((_, frame)) = engine_frame(&mut self.engine) {
+        if let Some((_, frame)) = engine_frame(&mut self.engine, self.root_frame) {
             frame.view.child_frames_shown(&mut shown);
         }
         let top = self.render_frames.top();
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
         let mut running = false;
-        for frame in engine.frames_in_tree_order() {
+        let frames = engine
+            .local_root(root)
+            .map(|mut lr| lr.frames_in_tree_order())
+            .unwrap_or_default();
+        for frame in frames {
             if Some(frame) == top || shown.contains(&frame) {
                 running |= engine.start_pending_animations(frame);
             }
@@ -2566,14 +2640,17 @@ impl RenderThread {
     /// (`ScriptEngine::run_animation_frames`), at this main frame's time,
     /// before its rendering update: what they change is drawn in it.
     pub(super) fn run_animation_frames(&mut self, frame_time: std::time::Instant) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        if !engine.has_animation_frames() {
+        let Some(mut lr) = engine.local_root(root) else {
+            return;
+        };
+        if !lr.has_animation_frames() {
             return;
         }
         let _span = trace_event::trace_event!("PageAnimator::serviceScriptedAnimations");
-        engine.run_animation_frames(frame_time);
+        lr.run_animation_frames(frame_time);
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
     }
@@ -2591,12 +2668,16 @@ impl RenderThread {
         if self.render_blocked() {
             return;
         }
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
         // Each document's loop in tree order (HTML's: for each of the
         // rendering update's documents).
-        for frame in engine.frames_in_tree_order() {
+        let frames = engine
+            .local_root(root)
+            .map(|mut lr| lr.frames_in_tree_order())
+            .unwrap_or_default();
+        for frame in frames {
             self.run_resize_observer_loop(frame);
         }
         self.request_next_frame_if_dom_changed();
@@ -2617,7 +2698,7 @@ impl RenderThread {
         let _span = trace_event::trace_event!("LocalFrameView::NotifyResizeObservers");
         let mut depth = 0;
         let skipped = loop {
-            if let Some((dom, view)) = engine_frame(&mut self.engine) {
+            if let Some((dom, view)) = engine_frame(&mut self.engine, self.root_frame) {
                 dom.mutate(|cx| view.update_lifecycle_to_pre_paint(cx));
             }
             let Some(engine) = &mut self.engine else {
@@ -2642,10 +2723,10 @@ impl RenderThread {
     pub(super) fn set_page_focused(&mut self, focused: bool) {
         // Kept for the first document, which may come later.
         let changed = std::mem::replace(&mut self.page_focused, focused) != focused;
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(page)) = (&mut self.engine, self.page_id) else {
             return;
         };
-        engine.set_page_focused(focused);
+        engine.set_page_focused(page, focused);
         // `:window-inactive` may match otherwise: style looks at the next
         // frame (it changes no DOM).
         if changed {
@@ -2658,10 +2739,12 @@ impl RenderThread {
     /// `RendererMsg::SetInitialFocus` on the DOM: Tab from the toolbar
     /// into the page (`ScriptEngine::set_initial_focus`).
     pub(super) fn set_document_initial_focus(&mut self, reverse: bool) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        engine.set_initial_focus(reverse);
+        if let Some(mut lr) = engine.local_root(root) {
+            lr.set_initial_focus(reverse);
+        }
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
     }
@@ -2670,10 +2753,12 @@ impl RenderThread {
     /// start of the rendering update
     /// (`ScriptEngine::flush_autofocus_candidates`).
     pub(super) fn flush_autofocus_candidates(&mut self) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        engine.flush_autofocus_candidates();
+        if let Some(mut lr) = engine.local_root(root) {
+            lr.flush_autofocus_candidates();
+        }
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
     }
@@ -2681,10 +2766,12 @@ impl RenderThread {
     /// HTML's focus fixup of the DOM's document at the rendering update
     /// (`ScriptEngine::run_focus_fixup`).
     pub(super) fn run_focus_fixup(&mut self) {
-        let Some(engine) = &mut self.engine else {
+        let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame) else {
             return;
         };
-        engine.run_focus_fixup();
+        if let Some(mut lr) = engine.local_root(root) {
+            lr.run_focus_fixup();
+        }
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
     }
@@ -2712,7 +2799,7 @@ impl RenderThread {
         next.rendered_resizes = resizes;
         next.rendered_canvas_draws = canvas_draws;
         // Script's scrolling, which changes no DOM, asks for one too.
-        let scrolled = engine_frame(&mut self.engine)
+        let scrolled = engine_frame(&mut self.engine, self.root_frame)
             .is_some_and(|(_, frame)| frame.view.take_scrolled_by_script());
         let Some(next) = self.render_frames.top_document_mut() else {
             return;
@@ -2733,14 +2820,13 @@ impl RenderThread {
     pub(super) fn set_viewport(&mut self) {
         let (viewport, dsf) = super::viewport(&self.visual_properties);
         let window = self.window_screen_rect;
-        let Some((_, frame)) = engine_frame(&mut self.engine) else {
+        let Some((_, frame)) = engine_frame(&mut self.engine, self.root_frame) else {
             return;
         };
         let changed = frame.set_viewport(viewport, dsf);
         frame.set_window_screen_rect(window);
         // Its `<img>`s with `srcset` or in a `<picture>` select again.
-        if changed && let Some(engine) = &mut self.engine {
-            let top = engine.top_frame();
+        if changed && let (Some(engine), Some(top)) = (&mut self.engine, self.root_frame) {
             engine.react_to_environment_changes(top);
         }
     }
@@ -2761,7 +2847,7 @@ impl RenderThread {
         // is one of them already.
         let frames = self.css_agent.on().then(|| self.dom_frames());
         let (Some((dom, frame)), Some(next)) = (
-            engine_frame(&mut self.engine),
+            engine_frame(&mut self.engine, self.root_frame),
             self.render_frames.top_document_mut(),
         ) else {
             return false;
@@ -2836,12 +2922,14 @@ impl RenderThread {
         // environment changed (their `<img>`s select again), and the next
         // rendering update evaluates their media queries (Blink's
         // `MediaQueryAffectingValueChanged` schedules a frame).
-        let resized = engine_frame(&mut self.engine)
+        let resized = engine_frame(&mut self.engine, self.root_frame)
             .map(|(_, frame)| frame.view.take_resized_frames())
             .unwrap_or_default();
         // Layout clamping a scroll offset moved it: its `scroll` event goes
         // in the next frame's scroll steps.
-        if engine_frame(&mut self.engine).is_some_and(|(_, frame)| frame.view.has_scroll_events()) {
+        if engine_frame(&mut self.engine, self.root_frame)
+            .is_some_and(|(_, frame)| frame.view.has_scroll_events())
+        {
             self.request_main_frame();
         }
         if let Some(engine) = &mut self.engine {
@@ -2862,7 +2950,9 @@ impl RenderThread {
         let frames = self
             .engine
             .as_mut()
-            .map(|engine| engine.frames_in_tree_order())
+            .zip(self.root_frame)
+            .and_then(|(engine, root)| engine.local_root(root))
+            .map(|mut lr| lr.frames_in_tree_order())
             .unwrap_or_default();
         let mut blocked: Vec<NodeRoot> = Vec::new();
         for frame in frames.into_iter().filter(|frame| Some(*frame) != top) {
@@ -2876,9 +2966,11 @@ impl RenderThread {
         let documents = self
             .engine
             .as_mut()
-            .map(|engine| engine.documents_in_tree_order())
+            .zip(self.root_frame)
+            .and_then(|(engine, root)| engine.local_root(root))
+            .map(|mut lr| lr.documents_in_tree_order())
             .unwrap_or_default();
-        if let Some((dom, frame)) = engine_frame(&mut self.engine) {
+        if let Some((dom, frame)) = engine_frame(&mut self.engine, self.root_frame) {
             let _span =
                 trace_event::trace_event!("LocalFrameView::UpdateViewportIntersectionsForSubtree");
             let due = compute_intersections(
@@ -2903,7 +2995,7 @@ impl RenderThread {
     /// script's), in the order it first moved; and this frame updated, so
     /// that its intersections are computed again.
     pub(super) fn run_scroll_steps(&mut self) {
-        let Some((_, frame)) = engine_frame(&mut self.engine) else {
+        let Some((_, frame)) = engine_frame(&mut self.engine, self.root_frame) else {
             return;
         };
         let mut due = Vec::new();
@@ -2927,7 +3019,7 @@ impl RenderThread {
         &mut self,
         scroll: &compositor::CompositorScrollDelta,
     ) {
-        let Some((_, frame)) = engine_frame(&mut self.engine) else {
+        let Some((_, frame)) = engine_frame(&mut self.engine, self.root_frame) else {
             return;
         };
         if frame.view.document_id() == scroll.document && frame.view.apply_compositor_scroll(scroll)
@@ -3035,8 +3127,10 @@ impl RenderThread {
         // The engine's load sink sends them (`RendererLoadSink::
         // start_image_fetch`): those it hasn't yet, a background's that a
         // style update found among them.
-        if let Some(engine) = &mut self.engine {
-            engine.send_image_fetches();
+        if let (Some(engine), Some(root)) = (&mut self.engine, self.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            lr.send_image_fetches();
         }
     }
 
@@ -3074,7 +3168,7 @@ impl RenderThread {
     /// The canvas drawing that failed, on the canvas raster thread or
     /// here, if one is to be told of: logged as a tile's is.
     pub(super) fn log_canvas_raster_failure(&mut self) {
-        let failure = engine_frame(&mut self.engine)
+        let failure = engine_frame(&mut self.engine, self.root_frame)
             .and_then(|(_, frame)| frame.canvas_raster.cache().take_failure());
         if let Some(failure) = failure {
             self.log_raster_failure(super::log_agent::RasterFailed::Canvas, &failure);
@@ -3106,7 +3200,7 @@ impl RenderThread {
         // its MIME type), kept by the frame.
         let image = result.as_ref().ok().and_then(|response| {
             if response.head.mime_type == "image/svg+xml" {
-                let (dom, frame) = engine_frame(&mut self.engine)?;
+                let (dom, frame) = engine_frame(&mut self.engine, self.root_frame)?;
                 let image = SvgImage::new(
                     dom,
                     &mut frame.token,
@@ -3133,7 +3227,7 @@ impl RenderThread {
         engine
             .dom_mut()
             .mutate(|cx| cx.image_fetched(url, image, origin_clean));
-        if let Some((_, frame)) = engine_frame(&mut self.engine) {
+        if let Some((_, frame)) = engine_frame(&mut self.engine, self.root_frame) {
             frame.view.images_changed();
         }
         self.request_main_frame();

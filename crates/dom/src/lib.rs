@@ -412,6 +412,8 @@ pub struct DocumentData {
     current_script: Member<Node>,
     /// `DocumentReadyState` as a number.
     ready_state: Cell<u8>,
+    /// The engine's page identifier (`0` for standalone documents outside a page).
+    pub(crate) page_id: Cell<u64>,
     /// Its tree's elements by id (`ids`).
     ids: External<ids::IdTableCell>,
     /// The elements at the bottom of its `:hover` and `:active` chains
@@ -884,8 +886,8 @@ struct Changes {
     /// The microtasks the engine has yet to queue (`Microtasks`' bits),
     /// one byte read after each call.
     microtasks: Cell<u8>,
-    /// The page's session history, as its host gives it (`history`).
-    session_history: Cell<history::SessionHistory>,
+    /// Each page's session history, keyed by `DocumentData::page_id` (`history`).
+    session_history: RefCell<rustc_hash::FxHashMap<u64, history::SessionHistory>>,
     /// Whether a form was seen, and the elements `form` attributes name
     /// forms by (`form`).
     forms: form::FormState,

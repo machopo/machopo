@@ -561,7 +561,18 @@ pub fn send_script_fetches(
     sink: &mut dyn crate::LoadSink,
     frame_of: &dyn Fn(dom::NodeId) -> Option<crate::LoadFrame>,
 ) {
-    for fetch in dom.take_script_fetches() {
+    send_script_fetches_for(dom, sink, |_| true, frame_of);
+}
+
+/// Sends only the queued script fetches whose `document` satisfies `pred`,
+/// leaving fetches belonging to other local roots in the DOM's queue.
+pub fn send_script_fetches_for(
+    dom: &mut dom::Dom,
+    sink: &mut dyn crate::LoadSink,
+    pred: impl FnMut(dom::NodeId) -> bool,
+    frame_of: &dyn Fn(dom::NodeId) -> Option<crate::LoadFrame>,
+) {
+    for fetch in dom.take_script_fetches_for(pred) {
         let Some((frame, frame_token, frame_document)) = frame_of(fetch.document) else {
             continue;
         };

@@ -146,6 +146,26 @@ impl Dom {
     pub fn take_script_fetches(&self) -> Vec<ScriptFetch> {
         std::mem::take(&mut self.changes.scripts.fetches.borrow_mut())
     }
+
+    /// Takes only the script fetches whose `document` satisfies `pred`, in
+    /// order, retaining fetches belonging to other documents.
+    pub fn take_script_fetches_for(
+        &self,
+        mut pred: impl FnMut(NodeId) -> bool,
+    ) -> Vec<ScriptFetch> {
+        let mut fetches = self.changes.scripts.fetches.borrow_mut();
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for fetch in fetches.drain(..) {
+            if pred(fetch.document) {
+                taken.push(fetch);
+            } else {
+                kept.push(fetch);
+            }
+        }
+        *fetches = kept;
+        taken
+    }
 }
 
 impl ScriptFetches {

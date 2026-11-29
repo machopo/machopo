@@ -656,6 +656,12 @@ impl<'gc> Cx<'_, 'gc> {
         data.autofocus_candidates.set(Vec::new());
     }
 
+    /// Discards `document` and every child iframe's content document below it
+    /// (called when a local root is destroyed or torn down).
+    pub fn discard_document(&self, document: NodeRef<'gc>) {
+        self.discard_document_tree(document);
+    }
+
     /// `document` discarded, and the content documents of the iframes in
     /// it, down (shadow trees too), each no longer its iframe's.
     fn discard_document_tree(&self, document: NodeRef<'gc>) {

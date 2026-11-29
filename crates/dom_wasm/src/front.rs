@@ -986,7 +986,7 @@ where
         }
         let mut front = WasmFront {
             dom: state.dom(),
-            layout: &state.layout,
+            layouts: &state.layouts,
             tables: &state.tables,
             store: number,
             this,
@@ -1014,8 +1014,8 @@ where
 /// operation (`OpFront`).
 struct WasmFront<'r, 'g, A> {
     dom: &'r RefCell<Dom>,
-    /// The page's layout, if the DOM was lent with one.
-    layout: &'r dom_api::LayoutCell,
+    /// The engine's layouts, if the DOM was lent with them.
+    layouts: &'r dom_api::Layouts,
     tables: &'r RefCell<Tables>,
     store: u32,
     this: u32,
@@ -1132,18 +1132,18 @@ impl<'r, 'g, A: ReadArgs> Front for WasmFront<'r, 'g, A> {
         &'o mut self,
         f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>, &mut Self::Op<'o>) -> R,
     ) -> R {
-        let (dom, layout) = (self.dom, self.layout);
+        let (dom, layouts) = (self.dom, self.layouts);
         dom.borrow()
-            .read(|cx| f(&ApiCx::with_layout_cell(cx, layout), self))
+            .read(|cx| f(&ApiCx::with_layouts(cx, layouts), self))
     }
 
     fn mutate<'o, R>(
         &'o mut self,
         f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>, &mut Self::Op<'o>) -> R,
     ) -> R {
-        let (dom, layout) = (self.dom, self.layout);
+        let (dom, layouts) = (self.dom, self.layouts);
         dom.borrow_mut()
-            .mutate(|cx| f(&ApiCx::with_layout_cell(cx, layout), self))
+            .mutate(|cx| f(&ApiCx::with_layouts(cx, layouts), self))
     }
 
     // A typed function's arguments are counted by its type.

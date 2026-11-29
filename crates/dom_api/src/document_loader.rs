@@ -226,7 +226,9 @@ pub fn parse(
     // after (Blink's, after a token).
     let mut gave = false;
     loop {
-        engine.send_sheet_fetches();
+        if let Some(root) = engine.local_root_of(frame) {
+            engine.local_root_send_sheet_fetches(root);
+        }
         let Some(loader) = engine.document_loader(frame) else {
             return (ParseOutcome::Stopped, engine);
         };
@@ -309,7 +311,9 @@ pub fn parse(
                 // The title parsed so far goes before the script runs
                 // (Blink tells it as its `<title>` ends; a script may set
                 // another at once).
-                engine.tell_title();
+                if let Some(root) = engine.local_root_of(frame) {
+                    engine.local_root_tell_title(root);
+                }
                 // HTML's "an end tag whose tag name is script": a microtask
                 // checkpoint first, so the mutation observers hear of what
                 // the parser inserted before the script is prepared
@@ -351,7 +355,7 @@ pub fn run_dom_task(
 ) -> (bool, Box<dyn ScriptEngine>) {
     // Every DOM task comes here: the engine's list of frames, not a walk of
     // the documents' trees.
-    let parser = engine.frames().into_iter().find(|&frame| {
+    let parser = engine.all_frames().into_iter().find(|&frame| {
         engine
             .document_loader(frame)
             .is_some_and(|loader| loader.parse_task == Some(number))
@@ -410,7 +414,7 @@ pub fn script_fetched(
         }
         engine.module_fetched(sent.key, module);
         // A deferred module script's graph may be in.
-        for frame in engine.frames() {
+        for frame in engine.all_frames() {
             run_deferred_scripts(engine.as_mut(), frame);
         }
         return (true, engine);
@@ -537,7 +541,9 @@ pub fn sheet_fetched(
         run_deferred_scripts(engine.as_mut(), frame);
     }
     finish_load(engine.as_mut(), &document);
-    schedule_frame(engine.as_mut());
+    if let Some(root) = engine.local_root_of(frame) {
+        schedule_frame(engine.as_mut(), root);
+    }
     (true, kept, engine)
 }
 
@@ -594,10 +600,13 @@ fn stopped_at_script(
         element: element.clone(),
         kind,
     };
+    let root = engine.local_root_of(frame);
     let script = match prepared {
         Prepared::Nothing => return,
         Prepared::Queued => {
-            engine.send_script_fetches();
+            if let Some(root) = root {
+                engine.local_root_send_script_fetches(root);
+            }
             return;
         }
         Prepared::Inline { source, base_url } => {
@@ -613,18 +622,24 @@ fn stopped_at_script(
             return;
         }
         Prepared::Blocking(_) => {
-            engine.send_script_fetches();
+            if let Some(root) = root {
+                engine.local_root_send_script_fetches(root);
+            }
             if let Some(loader) = engine.document_loader(frame) {
                 loader.blocking = Some(pending(PendingKind::Classic));
             }
             return;
         }
         Prepared::Defer(_) => {
-            engine.send_script_fetches();
+            if let Some(root) = root {
+                engine.local_root_send_script_fetches(root);
+            }
             pending(PendingKind::Classic)
         }
         Prepared::Wasm(_) => {
-            engine.send_script_fetches();
+            if let Some(root) = root {
+                engine.local_root_send_script_fetches(root);
+            }
             pending(PendingKind::Wasm)
         }
         Prepared::Module(mut start) => {
@@ -797,7 +812,9 @@ fn run_inline(
 fn parsed(engine: &mut dyn ScriptEngine, frame: FrameId, document: &NodeRoot) {
     // The `<link>`s the last of the input brought asked for first: the
     // deferred scripts wait for their sheets.
-    engine.send_sheet_fetches();
+    if let Some(root) = engine.local_root_of(frame) {
+        engine.local_root_send_sheet_fetches(root);
+    }
     if engine
         .document_loader(frame)
         .is_some_and(|loader| loader.aborted)
@@ -832,7 +849,9 @@ fn aborted(engine: &mut dyn ScriptEngine, frame: FrameId, document: &NodeRoot) {
             .read(|cx| cx.root(cx.document_of(iframe.get(cx.gc))));
         finish_load(engine, &parent_document);
     }
-    schedule_frame(engine);
+    if let Some(root) = engine.local_root_of(frame) {
+        schedule_frame(engine, root);
+    }
 }
 
 /// `frame`'s document's deferred scripts run in order, each once fetched
@@ -867,18 +886,20 @@ pub fn run_deferred_scripts(engine: &mut dyn ScriptEngine, frame: FrameId) -> bo
 /// window's `load` once nothing delays it (`finish_load`).
 fn content_loaded(engine: &mut dyn ScriptEngine, frame: FrameId, document: &NodeRoot) {
     engine.document_ready(frame, crate::DocumentReadiness::ContentLoaded);
-    let (dom, layout) = engine.dom_and_layout();
-    let target = dom.mutate(|cx| {
-        let document = document.get(cx.gc);
-        let url = url::Url::parse(&cx.document_url(document)?.to_string()).ok()?;
-        let element = crate::fragment_target(cx, document, &url)?;
-        Some((cx.node_id(document), element))
-    });
-    if let Some(layout) = layout {
-        if let Some((document, element)) = target {
-            layout.scroll_to_fragment(document, element);
+    if let Some(root) = engine.local_root_of(frame) {
+        let (dom, layout) = engine.local_root_dom_and_layout(root);
+        let target = dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            let url = url::Url::parse(&cx.document_url(document)?.to_string()).ok()?;
+            let element = crate::fragment_target(cx, document, &url)?;
+            Some((cx.node_id(document), element))
+        });
+        if let Some(layout) = layout {
+            if let Some((document, element)) = target {
+                layout.scroll_to_fragment(document, element);
+            }
+            layout.schedule_frame();
         }
-        layout.schedule_frame();
     }
     engine.tell_lifecycle(frame, crate::DocumentLifecycle::DomContentLoaded);
     finish_load(engine, document);
@@ -893,21 +914,35 @@ fn content_loaded(engine: &mut dyn ScriptEngine, frame: FrameId, document: &Node
 /// revoked blob URL's, delays it no more). Its window's `load` task ends
 /// it.
 pub fn finish_load(engine: &mut dyn ScriptEngine, document: &NodeRoot) {
-    engine.send_sheet_fetches();
+    let doc_id = engine.dom_mut().read(|cx| cx.node_id(document.get(cx.gc)));
+    let root = engine
+        .frame_of_document(doc_id)
+        .and_then(|frame| engine.local_root_of(frame));
+    if let Some(root) = root {
+        engine.local_root_send_sheet_fetches(root);
+    }
     let check = |engine: &mut dyn ScriptEngine| {
-        let (dom, layout) = engine.dom_and_layout();
-        dom.mutate(|cx| crate::check_completed(cx, layout, document.get(cx.gc)))
+        if let Some(root) = root {
+            let (dom, layout) = engine.local_root_dom_and_layout(root);
+            dom.mutate(|cx| crate::check_completed(cx, layout, document.get(cx.gc)))
+        } else {
+            engine
+                .dom_mut()
+                .mutate(|cx| crate::check_completed(cx, None, document.get(cx.gc)))
+        }
     };
     if check(engine) == crate::LoadCheck::WaitsForImages {
-        engine.send_image_fetches();
+        if let Some(root) = root {
+            engine.local_root_send_image_fetches(root);
+        }
         check(engine);
     }
 }
 
-/// A frame asked for of the frame's layout: what the end changed is drawn
+/// A frame asked for of `root`'s layout: what the end changed is drawn
 /// (and the next frame tells the load it ended).
-fn schedule_frame(engine: &mut dyn ScriptEngine) {
-    if let (_, Some(layout)) = engine.dom_and_layout() {
+fn schedule_frame(engine: &mut dyn ScriptEngine, root: FrameId) {
+    if let (_, Some(layout)) = engine.local_root_dom_and_layout(root) {
         layout.schedule_frame();
     }
 }

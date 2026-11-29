@@ -105,3 +105,83 @@ fn changes_are_noted_in_order_while_wanted() {
     dom.set_dom_changes_wanted(false);
     assert!(dom.take_dom_changes().is_empty());
 }
+
+#[test]
+fn changes_console_notes_and_session_history_isolate_by_document_and_page() {
+    let mut dom = Dom::new();
+    dom.set_dom_changes_wanted(true);
+    let (doc_a, doc_b, body_a, body_b) = dom.mutate(|cx| {
+        let body_a = page(cx);
+        let body_b = page(cx);
+        let doc_a = cx.document_of(body_a);
+        let doc_b = cx.document_of(body_b);
+        cx.set_document_page(doc_a, 1);
+        cx.set_document_page(doc_b, 2);
+        (
+            cx.node_id(doc_a),
+            cx.node_id(doc_b),
+            cx.root(body_a),
+            cx.root(body_b),
+        )
+    });
+    let _ = dom.take_dom_changes();
+
+    dom.mutate(|cx| {
+        let a = body_a.get(cx.gc);
+        let b = body_b.get(cx.gc);
+        cx.set_attribute(a, "data-side", "a");
+        cx.set_attribute(b, "data-side", "b");
+        cx.warn_console(Some(doc_a), "note-a".to_owned());
+        cx.warn_console(Some(doc_b), "note-b".to_owned());
+        cx.set_session_history_of(
+            1,
+            dom::SessionHistory {
+                index: 2,
+                length: 5,
+            },
+        );
+        cx.set_session_history_of(
+            2,
+            dom::SessionHistory {
+                index: 0,
+                length: 1,
+            },
+        );
+        cx.push_session_history_entry_of(2);
+    });
+
+    let changes_a = dom.take_dom_changes_for(|doc| doc == doc_a);
+    assert_eq!(changes_a.len(), 1);
+    let changes_b = dom.take_dom_changes_for(|doc| doc == doc_b);
+    assert_eq!(changes_b.len(), 1);
+    assert!(dom.take_dom_changes().is_empty());
+
+    let notes_a = dom.take_console_notes_for(|doc| doc == Some(doc_a));
+    assert_eq!(notes_a.len(), 1);
+    assert_eq!(notes_a[0].text, "note-a");
+    let notes_b = dom.take_console_notes_for(|doc| doc == Some(doc_b));
+    assert_eq!(notes_b.len(), 1);
+    assert_eq!(notes_b[0].text, "note-b");
+    assert!(dom.take_console_notes().is_empty());
+
+    dom.read(|cx| {
+        assert_eq!(
+            cx.session_history_of(1),
+            dom::SessionHistory {
+                index: 2,
+                length: 5
+            }
+        );
+        assert_eq!(
+            cx.session_history_of(2),
+            dom::SessionHistory {
+                index: 1,
+                length: 2
+            }
+        );
+        cx.remove_page_session_history(1);
+        assert_eq!(cx.session_history_of(1), dom::SessionHistory::default());
+    });
+    drop(body_a);
+    drop(body_b);
+}

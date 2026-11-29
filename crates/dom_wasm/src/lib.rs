@@ -60,13 +60,13 @@ struct State {
     serial: u64,
     // Before the DOM: its holders are roots of the DOM's heap.
     tables: RefCell<Tables>,
-    /// The DOM, while it is here: an engine that owns it (a page's) takes
-    /// it (`WasmDom::take`) and lends it for each turn of its guests
-    /// (`WasmDom::lend`), as the page's own work needs the `Dom` itself.
+    /// The engine's layouts, while its DOM is lent with them (`lend_page`):
+    /// what a guest's calls read boxes from, and bring up to date. Empty else.
+    layouts: dom_api::Layouts,
+    /// The DOM, while it is here: an engine that owns it takes it
+    /// (`WasmDom::take`) and lends it for each turn of its guests
+    /// (`WasmDom::lend`), as the engine's own work needs the `Dom` itself.
     dom: Option<RefCell<Dom>>,
-    /// The page's layout, while its DOM is lent with it (`lend_page`): what
-    /// a guest's calls read boxes from, and bring up to date. None else.
-    layout: dom_api::LayoutCell,
 }
 
 impl State {
@@ -186,8 +186,8 @@ impl WasmDom {
             slot.state = Some(State {
                 serial: slot.made,
                 tables: RefCell::default(),
+                layouts: dom_api::Layouts::new(),
                 dom: Some(RefCell::new(Dom::new())),
-                layout: std::cell::Cell::new(None),
             });
         });
         Self(())
@@ -218,13 +218,14 @@ impl WasmDom {
     ///
     /// If `dom` holds none, or the DOM is here already.
     pub fn lend<R>(&self, dom: &mut Option<Dom>, f: impl FnOnce() -> R) -> R {
-        self.lend_page(dom, &std::cell::Cell::new(None), f)
+        let mut empty = dom_api::Layouts::new();
+        self.lend_page(dom, &mut empty, f)
     }
 
-    /// `lend`, with the page's layout (the engine's cell's, moved here and
-    /// back with the DOM): a guest's members that ask for boxes (`focus()`
-    /// of what is rendered, an element's geometry) find it, as a JS
-    /// document's do.
+    /// `lend`, with the engine's layouts (swapped here and back with the
+    /// DOM): a guest's members that ask for boxes (`focus()` of what is
+    /// rendered, an element's geometry) find the right document's layout, as
+    /// a JS document's do.
     ///
     /// # Panics
     ///
@@ -232,16 +233,16 @@ impl WasmDom {
     pub fn lend_page<R>(
         &self,
         dom: &mut Option<Dom>,
-        layout: &dom_api::LayoutCell,
+        layouts: &mut dom_api::Layouts,
         f: impl FnOnce() -> R,
     ) -> R {
-        /// Hands the DOM and the layout back as it goes.
-        struct Lent<'a>(&'a mut Option<Dom>, &'a dom_api::LayoutCell);
+        /// Hands the DOM and the layouts back as it goes.
+        struct Lent<'a>(&'a mut Option<Dom>, &'a mut dom_api::Layouts);
         impl Drop for Lent<'_> {
             fn drop(&mut self) {
                 let back = STATE.with_borrow_mut(|slot| {
                     let state = slot.state.as_mut()?;
-                    self.1.set(state.layout.take());
+                    std::mem::swap(&mut state.layouts, self.1);
                     Some(state.dom.take()?.into_inner())
                 });
                 *self.0 = back;
@@ -252,9 +253,9 @@ impl WasmDom {
             let state = slot.state.as_mut().expect("the thread's DOM");
             assert!(state.dom.is_none(), "the DOM is here already");
             state.dom = Some(RefCell::new(lent));
-            state.layout.set(layout.take());
+            std::mem::swap(&mut state.layouts, layouts);
         });
-        let _lent = Lent(dom, layout);
+        let _lent = Lent(dom, layouts);
         f()
     }
 

@@ -1,5 +1,10 @@
 //! `cc::ProxyMain`: the main thread's side of a threaded `LayerTreeHost`,
-//! and the compositor thread's queue and loop.
+//! and the shared compositor thread's queue and loop for all local roots in a
+//! renderer process.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender};
 use gfx::PointF;
@@ -9,26 +14,30 @@ use protocol::renderer::{CompositorMsg, Routed};
 
 use crate::layer_tree_host_impl::CommitState;
 use crate::proxy_impl::{ProxyImpl, ToMainThread};
-use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, SwapPromise};
+use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SwapPromise};
 
 /// One task for the compositor thread. Everything it does arrives here, in
 /// the order it was posted, whichever thread posted it.
 pub(crate) enum CompositorTask {
     /// From Viz or the browser.
     External(Routed<CompositorMsg>),
-    /// `ProxyImpl::InitializeImplOnImpl`: the impl side, made on the main
-    /// thread with its frame sink and handed over.
-    Initialize(Box<ProxyImpl>),
-    /// A main frame's commit.
-    Commit(Box<CommitState>),
-    /// A main frame with nothing to commit.
-    BeginMainFrameAborted,
-    /// Whether the main thread wants main frames.
-    SetNeedsBeginMainFrame(bool),
-    /// Whether the tab is shown.
-    SetVisible(bool),
-    /// The main side has gone (`ProxyMain::Stop`).
-    Shutdown,
+    /// `ProxyImpl::InitializeImplOnImpl`: a local root's impl side, made on
+    /// the main thread with its frame sink and handed over.
+    Initialize(LocalFrameToken, Box<ProxyImpl>),
+    /// A local root's main frame commit.
+    Commit(LocalFrameToken, Box<CommitState>),
+    /// A local root's main frame with nothing to commit.
+    BeginMainFrameAborted(LocalFrameToken),
+    /// Whether a local root's main thread wants main frames.
+    SetNeedsBeginMainFrame(LocalFrameToken, bool),
+    /// Whether a local root is shown.
+    SetVisible(LocalFrameToken, bool),
+    /// One local root's main side has gone (`ProxyMain::Stop`). Removes
+    /// only that `ProxyImpl`; the compositor thread stays alive for other
+    /// local roots until [`CompositorTask::Exit`].
+    Shutdown(LocalFrameToken),
+    /// The renderer process is shutting down: exit the compositor thread.
+    Exit,
 }
 
 /// A new compositor thread's queue: the sender for Viz and the browser, and
@@ -85,56 +94,165 @@ impl CompositorSender {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompositorGone;
 
-/// The compositor thread's end of its queue. Before the thread takes it,
-/// the main thread's `LayerTreeHost` gets its own way in from it
-/// ([`LayerTreeHost::new_threaded`]).
+/// The compositor thread's end of its queue, handed to the renderer main
+/// thread to split ([`CompositorReceiver::split`]) or spawn
+/// ([`CompositorHandle::spawn`]).
 pub struct CompositorReceiver {
     rx: Receiver<CompositorTask>,
-    /// For the main side's `ProxyMain`.
+    /// For the main side's `CompositorHandle` and `ProxyMain`s.
     tx: Sender<CompositorTask>,
 }
 
 impl CompositorReceiver {
-    /// The compositor thread's loop: runs the tasks in order until the main
-    /// side shuts it down (its `LayerTreeHost` dropped). Viz may still hold
-    /// a sender then; what it sends after is dropped.
-    pub fn run(self) {
+    /// Splits the receiver into the main-thread [`CompositorHandle`] (with
+    /// the process-wide lazy [`RasterPool`]) and the [`CompositorRunner`]
+    /// that runs on the compositor thread.
+    pub fn split(self, num_raster_threads: usize) -> (CompositorHandle, CompositorRunner) {
         let CompositorReceiver { rx, tx } = self;
-        drop(tx);
-        let mut proxy: Option<ProxyImpl> = None;
-        // External messages can arrive before the main thread initializes its
-        // first `ProxyImpl`; keep them in order and deliver once initialized.
-        let mut early: Vec<Routed<CompositorMsg>> = Vec::new();
-        while let Ok(task) = rx.recv() {
-            let task = match task {
-                CompositorTask::Initialize(impl_side) => {
-                    let impl_side = proxy.insert(*impl_side);
-                    for routed in early.drain(..) {
-                        dispatch_external(impl_side, routed.msg);
-                    }
-                    continue;
-                }
-                CompositorTask::Shutdown => break,
-                task => task,
-            };
-            let Some(proxy) = proxy.as_mut() else {
-                if let CompositorTask::External(routed) = task {
-                    early.push(routed);
-                } else {
-                    tracing::warn!("compositor task before the impl side was initialized");
-                }
-                continue;
-            };
+        (
+            CompositorHandle {
+                tx,
+                raster_pool: Arc::new(RasterPool::new(num_raster_threads)),
+                thread: None,
+            },
+            CompositorRunner { rx },
+        )
+    }
+}
+
+/// The main thread's handle to the renderer process's single compositor
+/// thread and its shared [`RasterPool`]. Every local root's
+/// [`LayerTreeHost<ProxyMain>`] registers against this handle; dropping all
+/// hosts first posts [`CompositorTask::Shutdown`] for each local root, and
+/// dropping this handle (or calling [`CompositorHandle::shutdown`]) posts
+/// [`CompositorTask::Exit`] and joins the compositor thread.
+pub struct CompositorHandle {
+    tx: Sender<CompositorTask>,
+    raster_pool: Arc<RasterPool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CompositorHandle {
+    /// Spawns the `"Compositor"` thread running `receiver`'s loop and returns
+    /// the main-thread handle to it.
+    pub fn spawn(receiver: CompositorReceiver, num_raster_threads: usize) -> std::io::Result<Self> {
+        let (mut handle, runner) = receiver.split(num_raster_threads);
+        let thread = std::thread::Builder::new()
+            .name("Compositor".into())
+            .spawn(move || runner.run())?;
+        handle.thread = Some(thread);
+        Ok(handle)
+    }
+
+    /// The process-wide shared raster worker pool attached to this
+    /// compositor thread.
+    pub fn raster_pool(&self) -> Arc<RasterPool> {
+        Arc::clone(&self.raster_pool)
+    }
+
+    /// Posts [`CompositorTask::Exit`] and joins the compositor thread if one
+    /// was spawned. Returns `true` if no thread panicked.
+    pub fn shutdown(mut self) -> bool {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> bool {
+        let _ = self.tx.send(CompositorTask::Exit);
+        self.thread
+            .take()
+            .is_none_or(|thread| thread.join().is_ok())
+    }
+}
+
+impl Drop for CompositorHandle {
+    fn drop(&mut self) {
+        let _ = self.stop_and_join();
+    }
+}
+
+/// The compositor thread's half of the channel. Runs a single event loop
+/// multiplexing all [`ProxyImpl`] instances in the renderer process, keyed
+/// by [`LocalFrameToken`].
+pub struct CompositorRunner {
+    rx: Receiver<CompositorTask>,
+}
+
+impl CompositorRunner {
+    /// The compositor thread's loop: runs tasks in FIFO order until
+    /// [`CompositorTask::Exit`] (or all senders drop). Viz may still hold a
+    /// sender then; what it sends after is dropped.
+    pub fn run(self) {
+        let mut proxies: HashMap<LocalFrameToken, ProxyImpl> = HashMap::new();
+        // External messages for a local root can arrive before the main
+        // thread posts `Initialize(token, ...)`; keep them in order per local
+        // root and deliver once initialized.
+        let mut early: HashMap<LocalFrameToken, Vec<CompositorMsg>> = HashMap::new();
+        // Local roots already shut down: late external messages for them are
+        // silently dropped rather than buffered in `early`.
+        let mut retired: HashSet<LocalFrameToken> = HashSet::new();
+
+        while let Ok(task) = self.rx.recv() {
             match task {
-                CompositorTask::External(routed) => dispatch_external(proxy, routed.msg),
-                CompositorTask::Commit(state) => proxy.commit(*state),
-                CompositorTask::BeginMainFrameAborted => proxy.begin_main_frame_aborted(),
-                CompositorTask::SetNeedsBeginMainFrame(needs) => {
-                    proxy.set_needs_begin_main_frame(needs)
+                CompositorTask::Initialize(token, impl_side) => {
+                    debug_assert!(
+                        !retired.contains(&token),
+                        "LocalFrameToken must never be reused"
+                    );
+                    let proxy = proxies.entry(token).or_insert(*impl_side);
+                    if let Some(pending) = early.remove(&token) {
+                        for msg in pending {
+                            dispatch_external(proxy, msg);
+                        }
+                    }
                 }
-                CompositorTask::SetVisible(visible) => proxy.set_visible(visible),
-                CompositorTask::Initialize(_) | CompositorTask::Shutdown => {
-                    unreachable!("handled above")
+                CompositorTask::Shutdown(token) => {
+                    proxies.remove(&token);
+                    early.remove(&token);
+                    retired.insert(token);
+                }
+                CompositorTask::Exit => break,
+                CompositorTask::External(Routed {
+                    local_root: None,
+                    msg,
+                }) => match msg {
+                    CompositorMsg::ContextLost => {
+                        for proxy in proxies.values_mut() {
+                            proxy.did_lose_layer_tree_frame_sink();
+                        }
+                    }
+                    other => {
+                        tracing::warn!(?other, "unrouted non-broadcast compositor message dropped");
+                    }
+                },
+                CompositorTask::External(Routed {
+                    local_root: Some(token),
+                    msg,
+                }) => {
+                    if let Some(proxy) = proxies.get_mut(&token) {
+                        dispatch_external(proxy, msg);
+                    } else if !retired.contains(&token) {
+                        early.entry(token).or_default().push(msg);
+                    }
+                }
+                CompositorTask::Commit(token, state) => {
+                    if let Some(proxy) = proxies.get_mut(&token) {
+                        proxy.commit(*state);
+                    }
+                }
+                CompositorTask::BeginMainFrameAborted(token) => {
+                    if let Some(proxy) = proxies.get_mut(&token) {
+                        proxy.begin_main_frame_aborted();
+                    }
+                }
+                CompositorTask::SetNeedsBeginMainFrame(token, needs) => {
+                    if let Some(proxy) = proxies.get_mut(&token) {
+                        proxy.set_needs_begin_main_frame(needs);
+                    }
+                }
+                CompositorTask::SetVisible(token, visible) => {
+                    if let Some(proxy) = proxies.get_mut(&token) {
+                        proxy.set_visible(visible);
+                    }
                 }
             }
         }
@@ -153,17 +271,19 @@ fn dispatch_external(proxy: &mut ProxyImpl, msg: CompositorMsg) {
     }
 }
 
-/// `cc::ProxyMain`: the main thread's side of a threaded `LayerTreeHost`.
-/// Everything it does is a task posted to the compositor thread; it never
-/// waits for one. Dropping it shuts the compositor thread down.
+/// `cc::ProxyMain`: the main thread's side of a threaded `LayerTreeHost` for
+/// one local root. Everything it does is a task posted to the shared
+/// compositor thread; it never waits for one. Dropping it removes only this
+/// local root's `ProxyImpl` from the compositor thread.
 pub struct ProxyMain {
+    local_root: LocalFrameToken,
     to_impl: Sender<CompositorTask>,
     /// What the impl side was last told.
     needs_begin_main_frame: bool,
     /// The viewport's offset the last commit carried, CSS px. Moving it
     /// takes a commit, which keeps the tiles.
     committed_scroll_offset: PointF,
-    /// The tab is shown (`LayerTreeHost::IsVisible`).
+    /// The local root is shown (`LayerTreeHost::IsVisible`).
     visible: bool,
 }
 
@@ -177,24 +297,30 @@ impl ProxyMain {
 
 impl Drop for ProxyMain {
     fn drop(&mut self) {
-        self.post(CompositorTask::Shutdown);
+        self.post(CompositorTask::Shutdown(self.local_root));
     }
 }
 
 impl LayerTreeHost<ProxyMain> {
-    /// `LayerTreeHost::CreateThreaded`: the impl side, with `frame_sink`,
-    /// goes to whichever thread runs `compositor` ([`CompositorReceiver::run`]).
-    /// `post_to_main_thread` is how the compositor asks things of the main
-    /// thread, from the compositor thread; `to_browser` takes the acks of
-    /// the input it handles itself.
+    /// `LayerTreeHost::CreateThreaded`: registers a new local root's impl
+    /// side (with `frame_sink`) on the shared compositor thread behind
+    /// `compositor`. If `settings.raster_pool` is `None`, it shares
+    /// `compositor.raster_pool()`. `post_to_main_thread` is how the
+    /// compositor asks things of the main thread, from the compositor thread;
+    /// `to_browser` takes the acks of the input it handles itself.
     pub fn new_threaded(
-        settings: LayerTreeSettings,
+        local_root: LocalFrameToken,
+        mut settings: LayerTreeSettings,
         frame_sink: Box<dyn LayerTreeFrameSink>,
-        compositor: &CompositorReceiver,
+        compositor: &CompositorHandle,
         post_to_main_thread: impl FnMut(ToMainThread) + Send + 'static,
         to_browser: BrowserSender,
     ) -> Self {
+        if settings.raster_pool.is_none() {
+            settings.raster_pool = Some(compositor.raster_pool());
+        }
         let proxy = ProxyMain {
+            local_root,
             to_impl: compositor.tx.clone(),
             needs_begin_main_frame: false,
             committed_scroll_offset: PointF::new(0.0, 0.0),
@@ -206,7 +332,7 @@ impl LayerTreeHost<ProxyMain> {
             Box::new(post_to_main_thread),
             to_browser,
         );
-        proxy.post(CompositorTask::Initialize(Box::new(impl_side)));
+        proxy.post(CompositorTask::Initialize(local_root, Box::new(impl_side)));
         Self::with_proxy(proxy)
     }
 
@@ -215,17 +341,20 @@ impl LayerTreeHost<ProxyMain> {
     pub fn set_needs_begin_main_frame(&mut self, needs: bool) {
         if needs != self.proxy.needs_begin_main_frame {
             self.proxy.needs_begin_main_frame = needs;
-            self.proxy
-                .post(CompositorTask::SetNeedsBeginMainFrame(needs));
+            self.proxy.post(CompositorTask::SetNeedsBeginMainFrame(
+                self.proxy.local_root,
+                needs,
+            ));
         }
     }
 
-    /// `LayerTreeHost::SetVisible`: a hidden tab's compositor asks for no
-    /// `BeginFrame`s, so there are no main frames either; shown again, it
+    /// `LayerTreeHost::SetVisible`: a hidden local root's compositor asks for
+    /// no `BeginFrame`s, so there are no main frames either; shown again, it
     /// draws.
     pub fn set_visible(&mut self, visible: bool) {
         self.proxy.visible = visible;
-        self.proxy.post(CompositorTask::SetVisible(visible));
+        self.proxy
+            .post(CompositorTask::SetVisible(self.proxy.local_root, visible));
     }
 
     /// `LayerTreeHost::IsVisible`.
@@ -245,9 +374,14 @@ impl LayerTreeHost<ProxyMain> {
             Some(mut state) => {
                 self.proxy.committed_scroll_offset = state.root_scroll_offset;
                 state.swap_promises = promises;
-                self.proxy.post(CompositorTask::Commit(Box::new(state)));
+                self.proxy.post(CompositorTask::Commit(
+                    self.proxy.local_root,
+                    Box::new(state),
+                ));
             }
-            None => self.proxy.post(CompositorTask::BeginMainFrameAborted),
+            None => self
+                .proxy
+                .post(CompositorTask::BeginMainFrameAborted(self.proxy.local_root)),
         }
     }
 
@@ -255,13 +389,13 @@ impl LayerTreeHost<ProxyMain> {
     /// anything (nothing asked for an update, no document yet, or
     /// rendering is blocked).
     pub fn abort_main_frame(&mut self) {
-        self.proxy.post(CompositorTask::BeginMainFrameAborted);
+        self.proxy
+            .post(CompositorTask::BeginMainFrameAborted(self.proxy.local_root));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{DocumentId, InputDispatch};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -273,9 +407,13 @@ mod tests {
 
     use super::*;
     use crate::fake_gpu::FakeGpu;
-    use crate::{LayerId, PictureLayer, ScrollNode};
+    use crate::{DocumentId, InputDispatch, LayerId, PictureLayer, ScrollNode};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn token(byte: u8) -> LocalFrameToken {
+        LocalFrameToken([byte; 16])
+    }
 
     fn layer(color: Color) -> PictureLayer {
         let mut list = DisplayItemList::new();
@@ -295,41 +433,78 @@ mod tests {
         }
     }
 
+    fn two_tone_layer(width: f32, height: f32) -> PictureLayer {
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, width, height),
+            flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
+        });
+        // A diagonal stripe crossing every tile so none is solid-color skipped.
+        for i in 0..4 {
+            let offset = (i as f32) * 32.0;
+            list.push_op(PaintOp::DrawRect {
+                rect: RectF::new(offset + 4.0, 4.0, 16.0, height - 8.0),
+                flags: PaintFlags::fill(Color::rgb(0, 0, 255)),
+            });
+        }
+        list.finalize();
+        PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(width, height),
+            display_list: Arc::new(list),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        }
+    }
+
     /// A threaded host whose compositor thread doesn't run: the tests read
     /// what the main side posts.
-    fn host() -> (LayerTreeHost<ProxyMain>, Receiver<CompositorTask>) {
+    fn host() -> (
+        LayerTreeHost<ProxyMain>,
+        CompositorHandle,
+        Receiver<CompositorTask>,
+    ) {
         let (_viz, compositor) = channel();
+        let (handle, runner) = compositor.split(1);
+        let root = token(1);
         let host = LayerTreeHost::new_threaded(
+            root,
             LayerTreeSettings::default(),
             Box::new(|_: LocalSurfaceId, _: CompositorFrame| {}),
-            &compositor,
+            &handle,
             |_| {},
             unbounded().0.into(),
         );
-        let rx = compositor.rx.clone();
-        assert!(matches!(rx.try_recv(), Ok(CompositorTask::Initialize(_))));
-        (host, rx)
+        let rx = runner.rx;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CompositorTask::Initialize(t, _)) if t == root
+        ));
+        (host, handle, rx)
     }
 
     fn posted(rx: &Receiver<CompositorTask>) -> Vec<&'static str> {
         rx.try_iter()
             .map(|task| match task {
                 CompositorTask::External(_) => "External",
-                CompositorTask::Initialize(_) => "Initialize",
-                CompositorTask::Commit(_) => "Commit",
-                CompositorTask::BeginMainFrameAborted => "BeginMainFrameAborted",
-                CompositorTask::SetNeedsBeginMainFrame(true) => "SetNeedsBeginMainFrame(true)",
-                CompositorTask::SetNeedsBeginMainFrame(false) => "SetNeedsBeginMainFrame(false)",
-                CompositorTask::SetVisible(true) => "SetVisible(true)",
-                CompositorTask::SetVisible(false) => "SetVisible(false)",
-                CompositorTask::Shutdown => "Shutdown",
+                CompositorTask::Initialize(_, _) => "Initialize",
+                CompositorTask::Commit(_, _) => "Commit",
+                CompositorTask::BeginMainFrameAborted(_) => "BeginMainFrameAborted",
+                CompositorTask::SetNeedsBeginMainFrame(_, true) => "SetNeedsBeginMainFrame(true)",
+                CompositorTask::SetNeedsBeginMainFrame(_, false) => "SetNeedsBeginMainFrame(false)",
+                CompositorTask::SetVisible(_, true) => "SetVisible(true)",
+                CompositorTask::SetVisible(_, false) => "SetVisible(false)",
+                CompositorTask::Shutdown(_) => "Shutdown",
+                CompositorTask::Exit => "Exit",
             })
             .collect()
     }
 
     #[test]
     fn a_main_frame_commits_what_changed_or_aborts() {
-        let (mut host, rx) = host();
+        let (mut host, _handle, rx) = host();
         host.set_root_layer(layer(Color::WHITE));
         host.commit(Vec::new());
         assert_eq!(posted(&rx), ["Commit"]);
@@ -341,7 +516,7 @@ mod tests {
 
     #[test]
     fn a_moved_viewport_commits_with_its_offset() {
-        let (mut host, rx) = host();
+        let (mut host, _handle, rx) = host();
         host.set_root_layer(layer(Color::WHITE));
         host.commit(Vec::new());
         rx.try_iter().for_each(drop);
@@ -349,7 +524,7 @@ mod tests {
         host.set_root_scroll_offset(PointF::new(0.0, 40.0));
         host.commit(Vec::new());
         match rx.try_recv() {
-            Ok(CompositorTask::Commit(state)) => {
+            Ok(CompositorTask::Commit(_, state)) => {
                 assert_eq!(state.root_scroll_offset, PointF::new(0.0, 40.0))
             }
             _ => panic!("expected a commit"),
@@ -360,7 +535,7 @@ mod tests {
 
     #[test]
     fn a_new_viewport_scroll_node_commits() {
-        let (mut host, rx) = host();
+        let (mut host, _handle, rx) = host();
         host.set_root_layer(layer(Color::WHITE));
         host.commit(Vec::new());
         rx.try_iter().for_each(drop);
@@ -374,7 +549,9 @@ mod tests {
         host.set_viewport_scroll_node(Some(node));
         host.commit(Vec::new());
         match rx.try_recv() {
-            Ok(CompositorTask::Commit(state)) => assert_eq!(state.viewport_scroll_node, Some(node)),
+            Ok(CompositorTask::Commit(_, state)) => {
+                assert_eq!(state.viewport_scroll_node, Some(node))
+            }
             _ => panic!("expected a commit"),
         }
         host.set_viewport_scroll_node(Some(node));
@@ -384,21 +561,21 @@ mod tests {
 
     #[test]
     fn promises_commit_even_with_nothing_changed() {
-        let (mut host, rx) = host();
+        let (mut host, _handle, rx) = host();
         host.set_root_layer(layer(Color::WHITE));
         host.commit(Vec::new());
         rx.try_iter().for_each(drop);
 
         host.commit(vec![SwapPromise::new(|_| {})]);
         match rx.try_recv() {
-            Ok(CompositorTask::Commit(state)) => assert_eq!(state.swap_promises.len(), 1),
+            Ok(CompositorTask::Commit(_, state)) => assert_eq!(state.swap_promises.len(), 1),
             _ => panic!("expected a commit"),
         }
     }
 
     #[test]
     fn needing_main_frames_is_posted_when_it_changes() {
-        let (mut host, rx) = host();
+        let (mut host, _handle, rx) = host();
         host.set_needs_begin_main_frame(true);
         host.set_needs_begin_main_frame(true);
         host.set_needs_begin_main_frame(false);
@@ -412,10 +589,12 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_host_shuts_the_compositor_down() {
-        let (host, rx) = host();
+    fn dropping_the_host_shuts_down_only_that_local_root_and_handle_exits() {
+        let (host, handle, rx) = host();
         drop(host);
         assert_eq!(posted(&rx), ["Shutdown"]);
+        drop(handle);
+        assert_eq!(posted(&rx), ["Exit"]);
     }
 
     /// What reached Viz from the compositor thread.
@@ -446,20 +625,19 @@ mod tests {
         let (main_tx, main) = unbounded();
         let (viz_sender, compositor) = channel();
         let gpu = FakeGpu::default();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let root = token(1);
         let mut host = LayerTreeHost::new_threaded(
+            root,
             LayerTreeSettings {
                 shared_images: Some(gpu.images.clone()),
                 ..LayerTreeSettings::default()
             },
             Box::new(ChannelSink(viz_tx)),
-            &compositor,
+            &handle,
             move |task| main_tx.send(task).unwrap(),
             unbounded().0.into(),
         );
-        let thread = std::thread::Builder::new()
-            .name("Compositor".into())
-            .spawn(move || compositor.run())
-            .unwrap();
         host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
         host.set_root_layer(layer(Color::rgb(255, 0, 0)));
         host.set_document_id(DocumentId(3));
@@ -471,7 +649,7 @@ mod tests {
             frame_time: 0.0,
         };
         viz_sender
-            .send(None, CompositorMsg::BeginFrame(args))
+            .send(Some(root), CompositorMsg::BeginFrame(args))
             .unwrap();
         assert_eq!(
             main.recv_timeout(TIMEOUT),
@@ -481,13 +659,13 @@ mod tests {
 
         // As the renderer does: commit, then (at the end of its loop) stop
         // wanting main frames.
-        let (token_tx, token) = unbounded();
+        let (token_tx, frame_token_rx) = unbounded();
         host.commit(vec![SwapPromise::new(move |t| token_tx.send(t).unwrap())]);
         host.set_needs_begin_main_frame(false);
         let Ok(ToViz::Frame(frame_token)) = viz.recv_timeout(TIMEOUT) else {
             panic!("expected a frame");
         };
-        assert_eq!(token.recv_timeout(TIMEOUT), Ok(Some(frame_token)));
+        assert_eq!(frame_token_rx.recv_timeout(TIMEOUT), Ok(Some(frame_token)));
         assert_eq!(viz.recv_timeout(TIMEOUT), Ok(ToViz::NeedsBeginFrame(false)));
 
         let click = || {
@@ -499,7 +677,7 @@ mod tests {
             )
         };
         viz_sender
-            .send(None, CompositorMsg::HandleInputEvent(click()))
+            .send(Some(root), CompositorMsg::HandleInputEvent(click()))
             .unwrap();
         assert_eq!(
             main.recv_timeout(TIMEOUT),
@@ -513,14 +691,14 @@ mod tests {
             "input goes on to the main thread, aimed at the drawn document"
         );
 
-        // The GPU lost, as the browser tells it: the compositor thread asks
+        // The GPU lost, broadcast process-wide: the compositor thread asks
         // for a `BeginFrame` and draws. (The layer is of one color: no tile
         // was on the GPU.)
         viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
         assert_eq!(viz.recv_timeout(TIMEOUT), Ok(ToViz::NeedsBeginFrame(true)));
         viz_sender
             .send(
-                None,
+                Some(root),
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 1,
                     frame_time: 16.0,
@@ -530,10 +708,10 @@ mod tests {
         assert!(matches!(viz.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
 
         drop(host);
-        thread.join().unwrap();
+        assert!(handle.shutdown());
         assert!(
             viz_sender
-                .send(None, CompositorMsg::BeginFrame(args))
+                .send(Some(root), CompositorMsg::BeginFrame(args))
                 .is_err_and(|e| e == CompositorGone),
             "the compositor thread has gone"
         );
@@ -544,6 +722,8 @@ mod tests {
         let (viz_tx, viz) = unbounded();
         let (main_tx, main) = unbounded();
         let (viz_sender, compositor) = channel();
+        let (handle, runner) = compositor.split(1);
+        let root = token(7);
         let click = InputEvent::mouse_down(
             1.0,
             2.0,
@@ -551,21 +731,24 @@ mod tests {
             protocol::input::Modifiers::NONE,
         );
         // Sent before `LayerTreeHost::new_threaded` posts `Initialize`.
-        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
         viz_sender
-            .send(None, CompositorMsg::HandleInputEvent(click.clone()))
+            .send(Some(root), CompositorMsg::ContextLost)
+            .unwrap();
+        viz_sender
+            .send(Some(root), CompositorMsg::HandleInputEvent(click.clone()))
             .unwrap();
 
         let host = LayerTreeHost::new_threaded(
+            root,
             LayerTreeSettings::default(),
             Box::new(ChannelSink(viz_tx)),
-            &compositor,
+            &handle,
             move |task| main_tx.send(task).unwrap(),
             unbounded().0.into(),
         );
         let thread = std::thread::Builder::new()
             .name("Compositor".into())
-            .spawn(move || compositor.run())
+            .spawn(move || runner.run())
             .unwrap();
 
         // Both pre-`Initialize` messages are replayed in order once initialized.
@@ -582,6 +765,253 @@ mod tests {
         );
 
         drop(host);
+        drop(handle);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn two_local_roots_interleave_broadcast_context_lost_and_retire_independently() {
+        let (viz_a_tx, viz_a) = unbounded();
+        let (viz_b_tx, viz_b) = unbounded();
+        let (main_a_tx, main_a) = unbounded();
+        let (main_b_tx, main_b) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let root_a = token(10);
+        let root_b = token(20);
+
+        let mut host_a = LayerTreeHost::new_threaded(
+            root_a,
+            LayerTreeSettings::default(),
+            Box::new(ChannelSink(viz_a_tx)),
+            &handle,
+            move |task| main_a_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+        let mut host_b = LayerTreeHost::new_threaded(
+            root_b,
+            LayerTreeSettings::default(),
+            Box::new(ChannelSink(viz_b_tx)),
+            &handle,
+            move |task| main_b_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+
+        host_a.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
+        host_a.set_root_layer(layer(Color::rgb(255, 0, 0)));
+        host_a.set_document_id(DocumentId(1));
+
+        host_b.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
+        host_b.set_root_layer(layer(Color::rgb(0, 255, 0)));
+        host_b.set_document_id(DocumentId(2));
+
+        // Interleaved BeginFrame / Commit for both local roots on the same thread.
+        host_a.set_needs_begin_main_frame(true);
+        host_b.set_needs_begin_main_frame(true);
+        assert_eq!(
+            viz_a.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        assert_eq!(
+            viz_b.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+
+        let args_a = BeginFrameArgs {
+            sequence: 1,
+            frame_time: 16.0,
+        };
+        let args_b = BeginFrameArgs {
+            sequence: 2,
+            frame_time: 32.0,
+        };
+        viz_sender
+            .send(Some(root_b), CompositorMsg::BeginFrame(args_b))
+            .unwrap();
+        viz_sender
+            .send(Some(root_a), CompositorMsg::BeginFrame(args_a))
+            .unwrap();
+
+        assert_eq!(
+            main_b.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame {
+                args: args_b,
+                scroll: None,
+            })
+        );
+        assert_eq!(
+            main_a.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame {
+                args: args_a,
+                scroll: None,
+            })
+        );
+
+        host_a.commit(Vec::new());
+        host_a.set_needs_begin_main_frame(false);
+        host_b.commit(Vec::new());
+        host_b.set_needs_begin_main_frame(false);
+
+        assert!(matches!(viz_a.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
+        assert_eq!(
+            viz_a.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(false))
+        );
+        assert!(matches!(viz_b.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
+        assert_eq!(
+            viz_b.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(false))
+        );
+
+        // Process-level ContextLost broadcasts to every active ProxyImpl.
+        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
+        assert_eq!(
+            viz_a.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        assert_eq!(
+            viz_b.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+
+        // Shutting down root A removes only root A; late messages for root A
+        // are silently ignored while root B keeps running normally.
+        drop(host_a);
+        let click = InputEvent::mouse_down(
+            5.0,
+            5.0,
+            MouseButton::Left,
+            protocol::input::Modifiers::NONE,
+        );
+        viz_sender
+            .send(Some(root_a), CompositorMsg::HandleInputEvent(click.clone()))
+            .unwrap();
+        viz_sender
+            .send(Some(root_b), CompositorMsg::HandleInputEvent(click.clone()))
+            .unwrap();
+
+        assert_eq!(
+            main_b.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::Input {
+                event: click,
+                attribution: crate::proxy_impl::InputAttribution::TargetedFrame(None),
+                document: Some(DocumentId(2)),
+                scroll: None,
+                dispatch: InputDispatch::Blocking { cancelable: true },
+            })
+        );
+        assert!(
+            main_a.try_recv().is_err(),
+            "retired local root receives no late input"
+        );
+
+        // Root B can still draw after root A retired.
+        viz_sender
+            .send(
+                Some(root_b),
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 3,
+                    frame_time: 48.0,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(viz_b.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
+
+        drop(host_b);
+        assert!(handle.shutdown());
+    }
+
+    #[test]
+    fn two_local_roots_share_one_lazy_raster_pool() {
+        let (viz_a_tx, viz_a) = unbounded();
+        let (viz_b_tx, viz_b) = unbounded();
+        let (main_a_tx, main_a) = unbounded();
+        let (main_b_tx, main_b) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 2).unwrap();
+        let pool = handle.raster_pool();
+        assert_eq!(pool.num_threads(), 2);
+        assert!(
+            !pool.is_initialized(),
+            "raster pool stays lazy before multi-tile raster"
+        );
+
+        let root_a = token(30);
+        let root_b = token(31);
+        let settings = LayerTreeSettings {
+            default_tile_size: 64,
+            ..LayerTreeSettings::default()
+        };
+        let mut host_a = LayerTreeHost::new_threaded(
+            root_a,
+            settings.clone(),
+            Box::new(ChannelSink(viz_a_tx)),
+            &handle,
+            move |task| main_a_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+        let mut host_b = LayerTreeHost::new_threaded(
+            root_b,
+            settings,
+            Box::new(ChannelSink(viz_b_tx)),
+            &handle,
+            move |task| main_b_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+
+        host_a.set_viewport_rect_and_scale(Size::new(128, 128), 1.0, LocalSurfaceId::default());
+        host_a.set_root_layer(two_tone_layer(128.0, 128.0));
+        host_a.set_needs_begin_main_frame(true);
+        assert_eq!(
+            viz_a.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        viz_sender
+            .send(
+                Some(root_a),
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 1,
+                    frame_time: 0.0,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            main_a.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        host_a.commit(Vec::new());
+        assert!(matches!(viz_a.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
+        assert!(
+            pool.is_initialized(),
+            "first multi-tile raster initializes the shared pool"
+        );
+
+        // Second local root renders through the same already-initialized pool.
+        host_b.set_viewport_rect_and_scale(Size::new(128, 128), 1.0, LocalSurfaceId::default());
+        host_b.set_root_layer(two_tone_layer(128.0, 128.0));
+        host_b.set_needs_begin_main_frame(true);
+        assert_eq!(
+            viz_b.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        viz_sender
+            .send(
+                Some(root_b),
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 2,
+                    frame_time: 16.0,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            main_b.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        host_b.commit(Vec::new());
+        assert!(matches!(viz_b.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
+
+        drop(host_a);
+        drop(host_b);
+        assert!(handle.shutdown());
     }
 }

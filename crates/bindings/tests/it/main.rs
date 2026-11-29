@@ -13,6 +13,7 @@
 
 mod cppgc_traced;
 mod cpu_profiles;
+mod devtools_context_groups;
 mod devtools_session;
 mod gc_platform;
 mod heap_snapshot;

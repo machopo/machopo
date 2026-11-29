@@ -129,8 +129,13 @@ pub(crate) fn to_data_url<'gc>(
     quality: Option<f64>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let encoding = export::image_encoding(mime_type.unwrap_or("image/png"), quality);
+    let doc_id = cx.node_id(cx.document_of(this));
     let file = bitmap_to_export(cx, this)?
-        .and_then(|bitmap| cx.lend_frame_layout(|layout| layout.encode_image(&bitmap, encoding)))
+        .and_then(|bitmap| {
+            cx.lend_frame_layout(Some(doc_id), |layout| {
+                layout.encode_image(&bitmap, encoding)
+            })
+        })
         .flatten();
     let url = match file {
         Some(bytes) => {
@@ -250,8 +255,10 @@ fn record_ops_with<'gc>(
 /// says (`FrameLayout::flush_canvas`): any canvas's, shown or not. Nothing
 /// without a frame.
 fn flush<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CanvasRenderingContext2d>, flush: CanvasFlush) {
-    let id = cx.node_id(cx.canvas_context_canvas(this));
-    cx.lend_frame_layout(|layout| layout.flush_canvas(cx, id, flush));
+    let canvas = cx.canvas_context_canvas(this);
+    let id = cx.node_id(canvas);
+    let doc_id = cx.node_id(cx.document_of(canvas));
+    cx.lend_frame_layout(Some(doc_id), |layout| layout.flush_canvas(cx, id, flush));
 }
 
 /// `f` with the bitmap's pixels as script reads them, what was recorded
@@ -467,7 +474,7 @@ fn style<'gc>(
 /// The system colors a color names, the frame's (the defaults without
 /// one).
 fn system_colors<'gc>(cx: &ApiCx<'_, 'gc>) -> gfx::SystemColors {
-    cx.lend_frame_layout(|layout| layout.system_colors())
+    cx.lend_frame_layout(None, |layout| layout.system_colors())
         .unwrap_or(gfx::SystemColors::DEFAULT)
 }
 
@@ -1333,8 +1340,7 @@ pub(crate) fn font<'gc>(
 /// no font and draws no text.
 fn in_frame<'gc>(cx: &ApiCx<'_, 'gc>, canvas: NodeRef<'gc>) -> bool {
     let document = cx.node_id(cx.document_of(canvas));
-    cx.lend_frame_layout(|layout| layout.shows(document))
-        .unwrap_or(false)
+    cx.lend_document_layout(document, |_| true).unwrap_or(false)
 }
 
 /// What a canvas's `font` computes against (Blink's `ResolveFont`): its
@@ -1347,10 +1353,11 @@ fn font_parent<'gc>(
     canvas: NodeRef<'gc>,
 ) -> (Arc<computed_style::ComputedStyle>, f32) {
     let document = cx.document_of(canvas);
+    let doc_id = cx.node_id(document);
     let root = std::iter::successors(cx.first_child(document), |&node| cx.next_sibling(node))
         .find(|&node| cx.kind(node) == dom::NodeKind::Element);
     let connected = cx.is_connected(canvas);
-    let found = cx.lend_frame_layout(|layout| {
+    let found = cx.lend_document_layout(doc_id, |layout| {
         if connected {
             layout.update_style_and_layout(cx);
         }
@@ -1645,8 +1652,11 @@ fn lay_out_text<'gc>(
     let direction = state.direction.unwrap_or_else(|| cx.directionality(canvas));
     let style = text_style(&state, direction);
     let text = text::prepare_text(text);
+    let doc_id = cx.node_id(cx.document_of(canvas));
     let shaped = cx
-        .lend_frame_layout(|layout| layout.shape_canvas_text(&text, &style, ink))
+        .lend_document_layout(doc_id, |layout| {
+            layout.shape_canvas_text(&text, &style, ink)
+        })
         .flatten()?;
     Some((state, direction, shaped))
 }

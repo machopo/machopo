@@ -11,7 +11,7 @@ use dom_api::{ClassicScript, EngineSettings, ScriptEngine, WebDriverScriptError,
 
 use WebDriverValue::{Array, Bool, Null, Number, Object};
 
-fn run(engine: &mut dom_js::V8Engine, source: &str) {
+fn run(engine: &mut crate::TestEngine, source: &str) {
     engine.run_classic_script(
         engine.top_frame(),
         &ClassicScript {
@@ -53,7 +53,7 @@ fn page() -> (crate::TestEngine, NodeId, NodeId) {
 
 /// What script `id` settled with, now.
 fn result(
-    engine: &mut dom_js::V8Engine,
+    engine: &mut crate::TestEngine,
     id: u64,
 ) -> Option<Result<WebDriverValue, WebDriverScriptError>> {
     let mut results = engine.take_webdriver_results();
@@ -65,7 +65,7 @@ fn result(
 }
 
 fn execute(
-    engine: &mut dom_js::V8Engine,
+    engine: &mut crate::TestEngine,
     body: &str,
     args: &[WebDriverValue],
 ) -> Result<WebDriverValue, WebDriverScriptError> {
@@ -74,7 +74,7 @@ fn execute(
 }
 
 fn execute_async(
-    engine: &mut dom_js::V8Engine,
+    engine: &mut crate::TestEngine,
     body: &str,
 ) -> Option<Result<WebDriverValue, WebDriverScriptError>> {
     let top = engine.top_frame();

@@ -10,9 +10,9 @@ use std::time::Instant;
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use dom_js::V8Engine;
 
-fn run(engine: &mut dom_js::V8Engine, source: &str) {
+fn run_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) {
     engine.run_classic_script(
-        engine.top_frame(),
+        frame,
         &ClassicScript {
             source,
             url: "https://example.test/page.html",
@@ -25,12 +25,23 @@ fn run(engine: &mut dom_js::V8Engine, source: &str) {
     engine.perform_microtask_checkpoint();
 }
 
-fn report(engine: &mut dom_js::V8Engine, expression: &str) -> String {
-    run(
+fn run(engine: &mut crate::TestEngine, source: &str) {
+    let top = engine.top_frame();
+    run_in(engine, top, source);
+}
+
+fn report_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, expression: &str) -> String {
+    run_in(
         engine,
+        frame,
         &format!("testRunner.reportHarnessResults(String({expression}))"),
     );
     engine.take_harness_results().unwrap_or_default()
+}
+
+fn report(engine: &mut crate::TestEngine, expression: &str) -> String {
+    let top = engine.top_frame();
+    report_in(engine, top, expression)
 }
 
 /// `source`'s value and what its statements before the first that
@@ -38,7 +49,7 @@ fn report(engine: &mut dom_js::V8Engine, expression: &str) -> String {
 /// (`env::slow_paths`): the dispatch is run after the count, as it is the
 /// whole front end's, in a scope of its own. Statements as one expression
 /// (the comma operator), unless `source` is one already.
-fn counted_before_dispatch(engine: &mut dom_js::V8Engine, source: &str) -> (String, u64) {
+fn counted_before_dispatch(engine: &mut crate::TestEngine, source: &str) -> (String, u64) {
     let expression = |statements: &str| format!("({})", statements.replace("; ", ", "));
     if source.starts_with("(() =>") {
         let before = crate::env::slow_paths();
@@ -273,26 +284,26 @@ fn a_windows_onerror_gets_the_errors_parts() {
 #[test]
 fn the_parsers_handlers_are_at_their_lines() {
     let mut engine = Box::new(dom_js::V8Engine::new(EngineSettings { web_tests: true }));
+    let page = engine.create_page();
+    let local = dom_api::new_frame_token();
+    let top = engine.create_local_root(page, local, dom_api::DevToolsFrameToken(local.0));
     let document = engine
-        .create_window(
-            engine.top_frame(),
-            "https://example.test/page.html",
-            Instant::now(),
-        )
+        .create_window(top, "https://example.test/page.html", Instant::now())
         .expect("a window");
     let mut parser = html::parser::Parser::<V8Engine>::new(engine.dom_mut(), &document);
     parser.push("<!DOCTYPE html>\n<body>\n\n<div id=d onclick=\"\n  null.x\"></div>");
     let (_, back) = parser.resume(engine);
     engine = parser.finish(back);
-    run(
+    run_in(
         &mut engine,
+        top,
         "var log = []; addEventListener('error', e => log.push(e.lineno)); \
          document.getElementById('d').dispatchEvent(new Event('click'));",
     );
     // The parser's line as it sets the attributes: where the start tag
     // ends (line 5), as Blink's `TextPosition` then; the throw is on the
     // source's second line.
-    assert_eq!(report(&mut engine, "log.join()"), "6");
+    assert_eq!(report_in(&mut engine, top, "log.join()"), "6");
 }
 
 /// A callback is its argument, handed to the DOM's function and back as

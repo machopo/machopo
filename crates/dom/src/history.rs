@@ -154,26 +154,70 @@ impl<'gc> Cx<'_, 'gc> {
         &history.into_ref().wrapper
     }
 
-    /// The page's session history, as its host last gave it.
+    /// Which page `document` belongs to (`0` for standalone documents).
+    pub fn document_page(&self, document: NodeRef<'gc>) -> u64 {
+        self.document_data(document)
+            .map_or(0, |data| data.page_id.get())
+    }
+
+    /// Associates `document` with `page` so its `history` reads and updates
+    /// that page's session history.
+    pub fn set_document_page(&self, document: NodeRef<'gc>, page: u64) {
+        self.ensure_document_data(document).page_id.set(page);
+    }
+
+    /// `page`'s session history, as its host last gave it.
+    pub fn session_history_of(&self, page: u64) -> SessionHistory {
+        self.changes
+            .session_history
+            .borrow()
+            .get(&page)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The browser's session history for `page`: `index` of `length` (at least
+    /// the entries to it).
+    pub fn set_session_history_of(&self, page: u64, history: SessionHistory) {
+        self.changes.session_history.borrow_mut().insert(
+            page,
+            SessionHistory {
+                index: history.index,
+                length: history.length.max(history.index.saturating_add(1)),
+            },
+        );
+    }
+
+    /// A document of `page` added an entry after the current one (`pushState`,
+    /// a fragment's navigation), which the browser hears of after: the current
+    /// one now, those forward of it gone (Blink's renderer counts it as well,
+    /// `IncreaseHistoryListFromNavigation`).
+    pub fn push_session_history_entry_of(&self, page: u64) {
+        let history = self.session_history_of(page).after_new_entries(1);
+        self.changes
+            .session_history
+            .borrow_mut()
+            .insert(page, history);
+    }
+
+    /// Drops `page`'s session history entry once the page closes.
+    pub fn remove_page_session_history(&self, page: u64) {
+        self.changes.session_history.borrow_mut().remove(&page);
+    }
+
+    /// The default page's (`0`) session history, as its host last gave it.
     pub fn session_history(&self) -> SessionHistory {
-        self.changes.session_history.get()
+        self.session_history_of(0)
     }
 
-    /// The browser's: `index` of `length` (at least the entries to it).
+    /// The browser's session history for the default page (`0`).
     pub fn set_session_history(&self, history: SessionHistory) {
-        self.changes.session_history.set(SessionHistory {
-            index: history.index,
-            length: history.length.max(history.index.saturating_add(1)),
-        });
+        self.set_session_history_of(0, history);
     }
 
-    /// A document of the page added an entry after the current one
-    /// (`pushState`, a fragment's navigation), which the browser hears of
-    /// after: the current one now, those forward of it gone (Blink's
-    /// renderer counts it as well, `IncreaseHistoryListFromNavigation`).
+    /// A document of the default page (`0`) added an entry after the current one.
     pub fn push_session_history_entry(&self) {
-        let history = self.session_history().after_new_entries(1);
-        self.changes.session_history.set(history);
+        self.push_session_history_entry_of(0);
     }
 
     /// Makes `event` a `PopStateEvent` (its `state` the engine writes).

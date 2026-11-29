@@ -5,7 +5,7 @@
 //! script's URL and line once the operation is over: the engine places it
 //! (`Dom::place_console_notes`), as V8 allocates and an operation may not.
 
-use crate::{Cx, Dom, Microtasks};
+use crate::{Cx, Dom, Microtasks, NodeId};
 
 /// Where a message comes from (DevTools' `Log.LogEntry`'s `source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,9 @@ pub enum ConsoleLevel {
 /// A message for the page's console.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleNote {
+    /// The document that produced this note, if any; used by multi-root
+    /// hosts to route notes to the owning local root's log.
+    pub document: Option<NodeId>,
     pub source: ConsoleSource,
     pub level: ConsoleLevel,
     pub text: String,
@@ -46,8 +49,9 @@ impl<'gc> Cx<'_, 'gc> {
     /// A warning for the page's console about what script asked (Blink's
     /// `ExecutionContext::AddConsoleMessage`, a JavaScript one at the
     /// warning level), of no place, for the host to log.
-    pub fn warn_console(&self, text: String) {
+    pub fn warn_console(&self, document: Option<NodeId>, text: String) {
         self.add_console_note(ConsoleNote {
+            document,
             source: ConsoleSource::JavaScript,
             level: ConsoleLevel::Warning,
             text,
@@ -79,6 +83,26 @@ impl Dom {
             .into_iter()
             .map(|(note, _)| note)
             .collect()
+    }
+
+    /// Takes the console messages whose `document` satisfies `pred`, in order,
+    /// retaining messages belonging to other documents.
+    pub fn take_console_notes_for(
+        &self,
+        mut pred: impl FnMut(Option<NodeId>) -> bool,
+    ) -> Vec<ConsoleNote> {
+        let mut notes = self.changes.console.notes.borrow_mut();
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for (note, unplaced) in notes.drain(..) {
+            if pred(note.document) {
+                taken.push(note);
+            } else {
+                kept.push((note, unplaced));
+            }
+        }
+        *notes = kept;
+        taken
     }
 
     /// Whether a message waits to be placed at the script running.

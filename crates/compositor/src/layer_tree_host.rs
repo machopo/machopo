@@ -32,6 +32,10 @@ pub struct LayerTreeSettings {
     /// suites, a few % more memory), so they are asked for. Chromium's
     /// renderer has 1 too, rastering on the GPU.
     pub num_raster_threads: usize,
+    /// Shared process-level tile raster pool (cc's `CategorizedWorkerPool`).
+    /// When `None`, the `LayerTreeHostImpl` creates a private pool sized to
+    /// `num_raster_threads`.
+    pub raster_pool: Option<Arc<crate::RasterPool>>,
     /// The bytes of tiles' pixels kept (cc's
     /// `ManagedMemoryPolicy::bytes_limit_when_visible`, which the browser
     /// gives each renderer for its screen and machine): past it the tiles
@@ -50,6 +54,7 @@ impl std::fmt::Debug for LayerTreeSettings {
             )
             .field("shared_images", &self.shared_images.is_some())
             .field("num_raster_threads", &self.num_raster_threads)
+            .field("raster_pool", &self.raster_pool.is_some())
             .field("tile_memory_limit", &self.tile_memory_limit)
             .finish()
     }
@@ -62,6 +67,7 @@ impl Default for LayerTreeSettings {
             wait_for_all_pipeline_stages_before_draw: true,
             shared_images: None,
             num_raster_threads: 1,
+            raster_pool: None,
             tile_memory_limit: protocol::viz::DEFAULT_TILE_MEMORY_LIMIT,
         }
     }

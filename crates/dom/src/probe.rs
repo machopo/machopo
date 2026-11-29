@@ -53,12 +53,13 @@ pub enum DomChange {
     PseudoElements { element: NodeId },
 }
 
-/// Whether the host wants the changes, and those since it last took them.
-/// `RefCell`: reached through `&Cx`, its borrow never held past a push.
+/// Whether the host wants the changes, and those since it last took them
+/// (each tagged with the document whose tree changed). `RefCell`: reached
+/// through `&Cx`, its borrow never held past a push.
 #[derive(Default)]
 pub(crate) struct DomChanges {
     wanted: Cell<bool>,
-    changes: RefCell<Vec<DomChange>>,
+    changes: RefCell<Vec<(NodeId, DomChange)>>,
 }
 
 /// The pseudo-classes forced on an element, a bit each: the names Chrome
@@ -208,6 +209,26 @@ impl Dom {
     /// The trees' changes since the host last took them, in order.
     pub fn take_dom_changes(&self) -> Vec<DomChange> {
         std::mem::take(&mut *self.changes.dom_changes.changes.borrow_mut())
+            .into_iter()
+            .map(|(_, change)| change)
+            .collect()
+    }
+
+    /// Takes the tree changes belonging to documents satisfying `pred`, in
+    /// order, retaining changes of other documents.
+    pub fn take_dom_changes_for(&self, mut pred: impl FnMut(NodeId) -> bool) -> Vec<DomChange> {
+        let mut changes = self.changes.dom_changes.changes.borrow_mut();
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for (doc, change) in changes.drain(..) {
+            if pred(doc) {
+                taken.push(change);
+            } else {
+                kept.push((doc, change));
+            }
+        }
+        *changes = kept;
+        taken
     }
 }
 
@@ -220,8 +241,13 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     #[cold]
-    fn note_dom_change(&self, change: DomChange) {
-        self.changes.dom_changes.changes.borrow_mut().push(change);
+    fn note_dom_change(&self, node: NodeRef<'gc>, change: DomChange) {
+        let doc = self.node_id(self.document_of(node));
+        self.changes
+            .dom_changes
+            .changes
+            .borrow_mut()
+            .push((doc, change));
     }
 
     #[cold]
@@ -231,57 +257,78 @@ impl<'gc> Cx<'_, 'gc> {
         node: NodeRef<'gc>,
         previous: Option<NodeRef<'gc>>,
     ) {
-        self.note_dom_change(DomChange::Inserted {
-            parent: self.node_id(parent),
-            node: self.node_id(node),
-            previous: previous.map(|previous| self.node_id(previous)),
-        });
+        self.note_dom_change(
+            parent,
+            DomChange::Inserted {
+                parent: self.node_id(parent),
+                node: self.node_id(node),
+                previous: previous.map(|previous| self.node_id(previous)),
+            },
+        );
     }
 
     #[cold]
     pub(crate) fn note_removed(&self, parent: NodeRef<'gc>, node: NodeRef<'gc>) {
-        self.note_dom_change(DomChange::Removed {
-            parent: self.node_id(parent),
-            node: self.node_id(node),
-        });
+        self.note_dom_change(
+            parent,
+            DomChange::Removed {
+                parent: self.node_id(parent),
+                node: self.node_id(node),
+            },
+        );
     }
 
     #[cold]
     pub(crate) fn note_attribute(&self, element: NodeRef<'gc>, name: QualifiedName) {
-        self.note_dom_change(DomChange::Attribute {
-            element: self.node_id(element),
-            name,
-        });
+        self.note_dom_change(
+            element,
+            DomChange::Attribute {
+                element: self.node_id(element),
+                name,
+            },
+        );
     }
 
     #[cold]
     pub(crate) fn note_character_data(&self, node: NodeRef<'gc>) {
-        self.note_dom_change(DomChange::CharacterData {
-            node: self.node_id(node),
-        });
+        self.note_dom_change(
+            node,
+            DomChange::CharacterData {
+                node: self.node_id(node),
+            },
+        );
     }
 
     #[cold]
     pub(crate) fn note_inline_style(&self, element: NodeRef<'gc>) {
-        self.note_dom_change(DomChange::InlineStyle {
-            element: self.node_id(element),
-        });
+        self.note_dom_change(
+            element,
+            DomChange::InlineStyle {
+                element: self.node_id(element),
+            },
+        );
     }
 
     #[cold]
     pub(crate) fn note_pseudo_elements(&self, element: NodeRef<'gc>) {
-        self.note_dom_change(DomChange::PseudoElements {
-            element: self.node_id(element),
-        });
+        self.note_dom_change(
+            element,
+            DomChange::PseudoElements {
+                element: self.node_id(element),
+            },
+        );
     }
 
     #[cold]
     pub(crate) fn note_shadow_attached(&self, host: NodeRef<'gc>) {
         if let Some(root) = self.shadow_root(host) {
-            self.note_dom_change(DomChange::ShadowAttached {
-                host: self.node_id(host),
-                root: self.node_id(root),
-            });
+            self.note_dom_change(
+                host,
+                DomChange::ShadowAttached {
+                    host: self.node_id(host),
+                    root: self.node_id(root),
+                },
+            );
         }
     }
 

@@ -796,7 +796,7 @@ fn page() -> (crate::TestEngine, Rc<Workers>) {
     (engine, workers)
 }
 
-fn page_result(engine: &mut dom_js::V8Engine, source: &str) -> String {
+fn page_result(engine: &mut crate::TestEngine, source: &str) -> String {
     engine.run_classic_script(
         engine.top_frame(),
         &ClassicScript {

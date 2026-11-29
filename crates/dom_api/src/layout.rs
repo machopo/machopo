@@ -358,19 +358,131 @@ pub trait FrameLayout: Any {
 /// move (taken out and put back: no borrow flag), shared or whole alike.
 pub type LayoutCell = Cell<Option<Box<dyn FrameLayout>>>;
 
-/// What an operation borrows the host's layout from (`ApiCx`): the
-/// engine's cell, or a layout the host lends for one call of its own.
-/// Either lends it by a move, so a borrow inside another finds none.
+/// All local roots' layouts in a single engine, boxed on the engine's state
+/// apart from hot mutable fields so pure DOM operations only carry a
+/// `&dyn LendLayout` fat pointer without touching this table.
+#[derive(Default)]
+pub struct Layouts {
+    slots: Vec<(FrameId, LayoutCell)>,
+}
+
+impl Layouts {
+    pub fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    /// Sets or replaces `root`'s layout.
+    pub fn set(&mut self, root: FrameId, layout: Box<dyn FrameLayout>) {
+        if let Some((_, cell)) = self.slots.iter_mut().find(|(id, _)| *id == root) {
+            cell.set(Some(layout));
+        } else {
+            self.slots.push((root, Cell::new(Some(layout))));
+        }
+    }
+
+    /// Borrows `root`'s layout mutably if installed.
+    pub fn get_mut(&mut self, root: FrameId) -> Option<&mut dyn FrameLayout> {
+        self.slots
+            .iter_mut()
+            .find(|(id, _)| *id == root)
+            .and_then(|(_, cell)| cell.get_mut().as_deref_mut())
+    }
+
+    /// Takes `root`'s layout out without removing its slot.
+    pub fn take(&mut self, root: FrameId) -> Option<Box<dyn FrameLayout>> {
+        self.slots
+            .iter_mut()
+            .find(|(id, _)| *id == root)
+            .and_then(|(_, cell)| cell.take())
+    }
+
+    /// Removes `root`'s slot and returns its layout, if any.
+    pub fn remove(&mut self, root: FrameId) -> Option<Box<dyn FrameLayout>> {
+        let index = self.slots.iter().position(|(id, _)| *id == root)?;
+        self.slots.swap_remove(index).1.take()
+    }
+
+    /// Temporarily removes `root`'s layout via shared reference (for
+    /// `DevToolsPage::show_root`).
+    pub fn lend_root(&self, root: FrameId) -> Option<Box<dyn FrameLayout>> {
+        self.slots
+            .iter()
+            .find(|(id, _)| *id == root)
+            .and_then(|(_, cell)| cell.take())
+    }
+
+    /// Restores a layout taken by [`Self::lend_root`].
+    pub fn restore_root(&self, root: FrameId, layout: Option<Box<dyn FrameLayout>>) {
+        let Some(layout) = layout else {
+            return;
+        };
+        if let Some((_, cell)) = self.slots.iter().find(|(id, _)| *id == root) {
+            cell.set(Some(layout));
+        }
+    }
+}
+
 pub(crate) trait LendLayout {
-    /// `f` with the layout, if it isn't lent already.
-    fn lend(&self, f: &mut dyn FnMut(&mut dyn FrameLayout));
+    /// Lends the layout showing `document` (if `Some`), or if `fallback_any`
+    /// is true and no layout shows `document` (or `document` is `None`),
+    /// lends the first available layout.
+    fn lend_for(
+        &self,
+        document: Option<NodeId>,
+        fallback_any: bool,
+        f: &mut dyn FnMut(&mut dyn FrameLayout),
+    );
 }
 
 impl LendLayout for LayoutCell {
-    fn lend(&self, f: &mut dyn FnMut(&mut dyn FrameLayout)) {
+    fn lend_for(
+        &self,
+        document: Option<NodeId>,
+        fallback_any: bool,
+        f: &mut dyn FnMut(&mut dyn FrameLayout),
+    ) {
         if let Some(mut layout) = self.take() {
-            f(&mut *layout);
+            let run = match document {
+                Some(doc) => layout.shows(doc) || fallback_any,
+                None => true,
+            };
+            if run {
+                f(&mut *layout);
+            }
             self.set(Some(layout));
+        }
+    }
+}
+
+impl LendLayout for Layouts {
+    fn lend_for(
+        &self,
+        document: Option<NodeId>,
+        fallback_any: bool,
+        f: &mut dyn FnMut(&mut dyn FrameLayout),
+    ) {
+        if let Some(doc) = document {
+            for (_, cell) in &self.slots {
+                if let Some(mut layout) = cell.take() {
+                    let matched = layout.shows(doc);
+                    if matched {
+                        f(&mut *layout);
+                    }
+                    cell.set(Some(layout));
+                    if matched {
+                        return;
+                    }
+                }
+            }
+        }
+        if fallback_any {
+            for (_, cell) in &self.slots {
+                if let Some(mut layout) = cell.take() {
+                    f(&mut *layout);
+                    cell.set(Some(layout));
+                    return;
+                }
+            }
         }
     }
 }
@@ -386,10 +498,130 @@ impl<'l> LentLayout<'l> {
 }
 
 impl LendLayout for LentLayout<'_> {
-    fn lend(&self, f: &mut dyn FnMut(&mut dyn FrameLayout)) {
+    fn lend_for(
+        &self,
+        document: Option<NodeId>,
+        fallback_any: bool,
+        f: &mut dyn FnMut(&mut dyn FrameLayout),
+    ) {
         if let Some(layout) = self.0.take() {
-            f(&mut *layout);
+            let run = match document {
+                Some(doc) => layout.shows(doc) || fallback_any,
+                None => true,
+            };
+            if run {
+                f(&mut *layout);
+            }
             self.0.set(Some(layout));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockLayout {
+        doc: NodeId,
+        tag: f32,
+    }
+
+    impl FrameLayout for MockLayout {
+        fn shows(&mut self, document: NodeId) -> bool {
+            self.doc == document
+        }
+        fn update_style_and_layout(&mut self, _: &Cx<'_, '_>) {}
+        fn element_box(&self, _: NodeId) -> Option<ElementBox> {
+            None
+        }
+        fn client_rects(&self, _: NodeId) -> Vec<RectF> {
+            Vec::new()
+        }
+        fn viewport(&self) -> Viewport {
+            Viewport {
+                size: SizeF::new(self.tag, 100.0),
+                device_scale_factor: 1.0,
+                scroll: PointF::new(0.0, 0.0),
+                content_size: SizeF::new(self.tag, 100.0),
+            }
+        }
+        fn window_screen_rect(&self) -> Option<RectF> {
+            None
+        }
+        fn computed_style<'gc>(
+            &self,
+            _: &Cx<'_, 'gc>,
+            _: NodeRef<'gc>,
+        ) -> Option<Arc<ComputedStyle>> {
+            None
+        }
+        fn element_at(&mut self, _: PointF) -> Option<NodeId> {
+            None
+        }
+        fn elements_at(&mut self, _: PointF) -> Vec<NodeId> {
+            Vec::new()
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn layouts_lend_for_matches_document_and_fallback_any() {
+        let mut dom = dom::Dom::new();
+        let (doc_a, doc_b, doc_c) = dom.mutate(|cx| {
+            let a = cx.create_document(true);
+            let b = cx.create_document(true);
+            let c = cx.create_document(true);
+            (cx.node_id(a), cx.node_id(b), cx.node_id(c))
+        });
+        let mut layouts = Layouts::new();
+        layouts.set(
+            FrameId(1),
+            Box::new(MockLayout {
+                doc: doc_a,
+                tag: 10.0,
+            }),
+        );
+        layouts.set(
+            FrameId(2),
+            Box::new(MockLayout {
+                doc: doc_b,
+                tag: 20.0,
+            }),
+        );
+
+        let mut seen = None;
+        layouts.lend_for(Some(doc_b), false, &mut |l| {
+            seen = Some(l.viewport().size.width)
+        });
+        assert_eq!(seen, Some(20.0));
+
+        let mut seen = None;
+        layouts.lend_for(Some(doc_c), false, &mut |l| {
+            seen = Some(l.viewport().size.width)
+        });
+        assert_eq!(
+            seen, None,
+            "unknown document without fallback lends nothing"
+        );
+
+        let mut seen = None;
+        layouts.lend_for(Some(doc_c), true, &mut |l| {
+            seen = Some(l.viewport().size.width)
+        });
+        assert_eq!(
+            seen,
+            Some(10.0),
+            "fallback_any lends first available layout"
+        );
+
+        let removed = layouts.remove(FrameId(1));
+        assert_eq!(removed.unwrap().viewport().size.width, 10.0);
+        let mut seen = None;
+        layouts.lend_for(Some(doc_a), false, &mut |l| {
+            seen = Some(l.viewport().size.width)
+        });
+        assert_eq!(seen, None);
     }
 }

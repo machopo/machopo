@@ -1,8 +1,9 @@
-//! The DOM's engine for a frame (`dom_api::ScriptEngine`) on V8:
-//! an isolate of its own, one realm at a time whose global is a window of
-//! a new document (`create_window_realm`), its classic scripts and
-//! microtasks; with web tests, a `testRunner` on the window (Blink's
-//! `WebTestControlHost`'s `testRunner`, its `reportHarnessResults`).
+//! The DOM's script engine (`dom_api::ScriptEngine`) on V8: one isolate per
+//! renderer process hosting one or more pages ([`PageId`]) and local roots
+//! ([`dom_api::EngineLocalRoot`]), each frame holding one active realm and
+//! document at a time (`create_window_realm`), its classic/module scripts and
+//! microtasks; with web tests, a `testRunner` on each local root's window
+//! (Blink's `WebTestControlHost`'s `testRunner`, its `reportHarnessResults`).
 
 use std::time::Instant;
 
@@ -10,7 +11,7 @@ use bindings::V8PerIsolateData;
 use dom::{Dom, NodeId, NodeRoot, Window};
 use dom_api::{
     ClassicScript, ConsoleMessage, ConsoleSink, DevToolsInterrupter, DevToolsQueue, DevToolsSend,
-    DocumentReadiness, EngineSettings, ScriptEngine,
+    DocumentReadiness, EngineSettings, FrameId, PageId, ScriptEngine,
 };
 use elise::Persistent;
 
@@ -19,10 +20,9 @@ use crate::state::{self, State};
 use crate::templates::string;
 use crate::window::create_window_realm;
 
-/// V8 as the DOM's engine.
-/// Stops the script an engine runs, from any thread (`V8Engine::
-/// terminator`): what runs stops, and no script runs in the engine's isolate
-/// till its stack has unwound. Nothing once the engine is gone.
+/// Stops the script an engine runs, from any thread (`V8Engine::terminator`):
+/// what runs stops, and no script runs in the engine's isolate till its stack
+/// has unwound. Nothing once the engine is gone.
 pub struct ScriptTerminator(v8::IsolateHandle);
 
 impl ScriptTerminator {
@@ -33,25 +33,12 @@ impl ScriptTerminator {
 
 pub struct V8Engine {
     settings: EngineSettings,
-    /// A context of no window, to make the first realm in (a realm is
-    /// made in some context of its isolate).
+    /// A context of no window, to make new realms in (a realm is made in some
+    /// context of its isolate). Dropped before `data`.
     bootstrap: v8::Global<v8::Context>,
-    /// The window's realm and its document, once there is one.
-    context: Option<v8::Global<v8::Context>>,
-    document: Option<NodeRoot>,
-    /// The window's mouse state (a new one with each window).
-    event_handler: dom_api::EventHandler,
-    /// Whether the page has the system's focus (the host's): each new
-    /// window starts with it.
-    page_focused: bool,
-    /// The page is hidden (`set_page_visible`): each window made takes it.
-    page_hidden: bool,
-    /// The documents of the rendering update that runs
-    /// (`begin_rendering_update`), in tree order: none outside one.
-    rendering_documents: Option<Vec<NodeId>>,
-    /// The isolate, and in its state the DOM's heap: last, as fields drop
-    /// in order, so that the roots above go first (a root never outlives
-    /// its heap) and the `Global`s before their isolate.
+    /// The isolate, and in its state the DOM's heap (`layouts` and `frames`
+    /// drop before `dom` inside `State`): last, so `bootstrap` drops before
+    /// its isolate.
     data: V8PerIsolateData,
 }
 
@@ -69,23 +56,12 @@ impl V8Engine {
             v8::Global::new(scope, context)
         };
         Self {
-            data,
             settings,
             bootstrap,
-            context: None,
-            document: None,
-            event_handler: dom_api::EventHandler::default(),
-            page_focused: false,
-            page_hidden: false,
-            rendering_documents: None,
+            data,
         }
     }
 
-    /// For whoever starts a renderer: its new DOM's engine.
-    /// What stops the script the engine runs from another thread (V8's
-    /// `TerminateExecution`, Blink's `WorkerThread::
-    /// EnsureScriptExecutionTerminates`): a worker's owner's, as it
-    /// terminates the worker.
     pub fn terminator(&mut self) -> ScriptTerminator {
         ScriptTerminator(self.data.isolate().thread_safe_handle())
     }
@@ -99,38 +75,47 @@ impl V8Engine {
     }
 
     /// `frame`'s realm, if it is one of the engine's.
-    fn frame_context(&mut self, frame: dom_api::FrameId) -> Option<v8::Global<v8::Context>> {
+    fn frame_context(&mut self, frame: FrameId) -> Option<v8::Global<v8::Context>> {
         Some(self.state().frames.get(frame)?.context.clone())
     }
 
     fn frame_context_and_document(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
     ) -> Option<(v8::Global<v8::Context>, NodeRoot)> {
         let frame = self.state().frames.get(frame)?;
         Some((frame.context.clone(), frame.document.clone()))
     }
 
-    /// The realm of the frame showing `node`'s document: the top-level
-    /// one's for a node of none.
+    /// Any live frame's realm, for isolate-level work that needs an active
+    /// context (microtask queueing, module fetch dispatch, CE reactions).
+    fn any_frame_context(&mut self) -> Option<v8::Global<v8::Context>> {
+        self.state()
+            .frames
+            .iter()
+            .next()
+            .map(|frame| frame.context.clone())
+    }
+
+    /// The realm of the frame showing `node`'s document, falling back to any
+    /// live frame's realm for detached nodes.
     fn context_of_node(&mut self, node: &NodeRoot) -> Option<v8::Global<v8::Context>> {
         let state = self.state();
         let document = state
             .dom
             .read(|cx| cx.node_id(cx.document_of(node.get(cx.gc))));
-        match state.frames.of_document(document) {
-            Some(frame) => Some(frame.context.clone()),
-            None => self.context.clone(),
-        }
+        state
+            .frames
+            .of_document(document)
+            .or_else(|| state.frames.iter().next())
+            .map(|frame| frame.context.clone())
     }
 
     /// Whether a document at `url` in a child frame of `parent` is of the
     /// origin its initial `about:blank` has, its parent's: an `about:` one
     /// (`about:srcdoc`, `about:blank`) or a `javascript:` URL's, or one of
     /// the same tuple origin.
-    fn inherits_origin(&mut self, parent: Option<dom_api::FrameId>, url: &str) -> bool {
-        // A `javascript:` URL's document has its initiator's origin
-        // (HTML's), as an `about:` one has.
+    fn inherits_origin(&mut self, parent: Option<FrameId>, url: &str) -> bool {
         if url.starts_with("about:") || url.starts_with("javascript:") {
             return true;
         }
@@ -147,16 +132,19 @@ impl V8Engine {
     }
 
     /// `create_window` for a child frame whose initial `about:blank`'s
-    /// window stays (`inherits_origin`): a new document at `url` is that
-    /// window's (`dom`'s `reuse_window`), in the same realm, loading,
-    /// its iframe's content document.
+    /// window stays (`inherits_origin`).
+    #[expect(clippy::too_many_arguments, reason = "internal window reuse helper")]
     fn reuse_initial_window(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
+        local_root: FrameId,
+        page: PageId,
+        token: dom_api::LocalFrameToken,
+        devtools_token: dom_api::DevToolsFrameToken,
         context: &v8::Global<v8::Context>,
         url: &str,
         time_origin: Instant,
-        parent: Option<dom_api::FrameId>,
+        parent: Option<FrameId>,
         owner: &NodeRoot,
     ) -> NodeRoot {
         let isolate = self.data.isolate();
@@ -171,6 +159,7 @@ impl V8Engine {
                 .unwrap::<Window>(cx.gc, global)
                 .expect("a realm's window");
             let document = cx.create_document(true);
+            cx.set_document_page(document, page.0);
             cx.set_document_url(document, url);
             cx.reuse_window(window, document);
             cx.set_window_time_origin(window, time_origin);
@@ -180,6 +169,10 @@ impl V8Engine {
         });
         state.frames.set(crate::frames::Frame::new(
             frame,
+            local_root,
+            page,
+            token,
+            devtools_token,
             context.clone(),
             document.clone(),
             document_id,
@@ -188,36 +181,42 @@ impl V8Engine {
             false,
         ));
         state.frames.tell_document_created(frame, document_id);
-        // The global's `document` is the new one now.
         crate::window::update_cached_accessors(&mut scope, global);
         document
     }
 
-    /// The frames in tree order (`ScriptEngine::frames_in_tree_order`), with
-    /// their realms and documents: the documents of the top-level frame's
-    /// tree that a frame shows.
-    fn frames_with_contexts(
+    /// The frames of local root `root`'s subtree in tree order, with their
+    /// realms and documents.
+    fn frames_with_contexts_in(
         &mut self,
-    ) -> Vec<(dom_api::FrameId, v8::Global<v8::Context>, NodeRoot)> {
-        let documents = match &self.rendering_documents {
-            Some(documents) => documents.clone(),
-            None => self.walk_documents(),
+        root: FrameId,
+    ) -> Vec<(FrameId, v8::Global<v8::Context>, NodeRoot)> {
+        let documents = match self
+            .state()
+            .frames
+            .local_root_data(root)
+            .and_then(|data| data.rendering_documents.clone())
+        {
+            Some(documents) => documents,
+            None => self.walk_documents_in(root),
         };
         let state = self.state();
         documents
             .into_iter()
             .filter_map(|document| {
                 let frame = state.frames.of_document(document)?;
+                if frame.local_root != root {
+                    return None;
+                }
                 Some((frame.id, frame.context.clone(), frame.document.clone()))
             })
             .collect()
     }
 
-    /// The top-level frame's tree's documents in tree order, found by
-    /// walking each document's tree for its iframes.
-    fn walk_documents(&mut self) -> Vec<NodeId> {
+    /// Local root `root`'s tree's documents in tree order.
+    fn walk_documents_in(&mut self, root: FrameId) -> Vec<NodeId> {
         let state = self.state();
-        let Some(top) = state.frames.get(crate::frames::TOP) else {
+        let Some(top) = state.frames.get(root) else {
             return Vec::new();
         };
         let top = top.document.clone();
@@ -229,9 +228,8 @@ impl V8Engine {
         })
     }
 
-    /// The frames as `Frames::iter` gives them (no tree walked: what each
-    /// turn of the host's loop asks), with their realms and documents.
-    fn frames_as_made(&mut self) -> Vec<(dom_api::FrameId, v8::Global<v8::Context>, NodeRoot)> {
+    /// All frames across every local root as `Frames::iter` gives them.
+    fn frames_as_made(&mut self) -> Vec<(FrameId, v8::Global<v8::Context>, NodeRoot)> {
         self.state()
             .frames
             .iter()
@@ -256,7 +254,7 @@ impl V8Engine {
         })
     }
 
-    /// Whether `test` holds of a frame's window.
+    /// Whether `test` holds of any frame's window across the isolate.
     fn any_window(
         &mut self,
         test: impl for<'gc> Fn(&dom::Cx<'_, 'gc>, elise::Gc<'gc, dom::Window>) -> bool,
@@ -283,11 +281,45 @@ impl V8Engine {
         let scope = &mut v8::ContextScope::new(scope, context);
         f(scope)
     }
+
+    /// Temporarily takes `root`'s `EventHandler` out of `State` so it can be
+    /// called with `&mut Host { scope }` without aliasing `State`, then puts
+    /// it back.
+    fn with_event_handler<R>(
+        &mut self,
+        root: FrameId,
+        default: R,
+        f: impl FnOnce(&mut dom_api::EventHandler, &mut Host<'_, '_, '_, '_>, &NodeRoot) -> R,
+    ) -> R {
+        let Some((context, document)) = self.frame_context_and_document(root) else {
+            return default;
+        };
+        let Some(mut handler) = self
+            .state()
+            .frames
+            .local_root_data_mut(root)
+            .map(|data| std::mem::take(&mut data.event_handler))
+        else {
+            return default;
+        };
+        let result = {
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, &context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            f(&mut handler, &mut Host { scope: &mut scope }, &document)
+        };
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            data.event_handler = handler;
+        }
+        self.perform_microtask_checkpoint();
+        result
+    }
 }
 
 /// The document's parser's host: its DOM, and the custom elements it
-/// constructs at once (HTML's "create an element for a token" that will
-/// execute script: the parser runs as a task, the JS stack empty).
+/// constructs at once.
 impl dom_api::ParserHost for V8Engine {
     fn parser_dom(&mut self) -> &mut Dom {
         self.dom_mut()
@@ -339,18 +371,16 @@ impl dom_api::ParserHost for V8Engine {
     }
 
     fn run_custom_element_reactions(&mut self) {
-        let Some(context) = &self.context else {
+        let Some(context) = self.any_frame_context() else {
             return;
         };
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
-        let context = v8::Local::new(scope, context);
+        let context = v8::Local::new(scope, &context);
         let scope = &mut v8::ContextScope::new(scope, context);
         let Some(mut scope) = state::scope(scope) else {
             return;
         };
-        // The iframes' and scripts' steps first, as a member's call does
-        // them.
         if scope.state().0.dom.read(|cx| cx.has_element_changes()) {
             state::update_elements(&mut scope);
         }
@@ -366,54 +396,110 @@ impl ScriptEngine for V8Engine {
             .dom
     }
 
-    fn set_layout(&mut self, layout: Box<dyn dom_api::FrameLayout>) {
-        bindings::isolate_state_mut::<State>(self.data.isolate())
-            .expect("the engine's DOM")
-            .layout
-            .set(Some(layout));
+    fn create_page(&mut self) -> PageId {
+        self.state().frames.create_page()
     }
 
-    fn dom_and_layout(&mut self) -> (&mut Dom, Option<&mut dyn dom_api::FrameLayout>) {
+    fn close_page(&mut self, page: PageId) {
+        let state = self.state();
+        state.frames.close_page(page);
+        state.dom.read(|cx| cx.remove_page_session_history(page.0));
+    }
+
+    fn create_local_root(
+        &mut self,
+        page: PageId,
+        local_token: dom_api::LocalFrameToken,
+        devtools_token: dom_api::DevToolsFrameToken,
+    ) -> FrameId {
+        self.state()
+            .frames
+            .create_local_root(page, local_token, devtools_token)
+    }
+
+    fn destroy_local_root(&mut self, root: FrameId) -> Option<Box<dyn dom_api::FrameLayout>> {
+        let (data, removed) = self.state().frames.remove_local_root(root)?;
+        let documents: Vec<NodeRoot> = removed.iter().map(|f| f.document.clone()).collect();
+        {
+            let state = self.state();
+            crate::frames::terminate_workers(state, &documents);
+            state.dom.mutate(|cx| {
+                for document in &documents {
+                    cx.discard_document(document.get(cx.gc));
+                }
+            });
+            if let Some(sink) = &data.load_sink {
+                for frame in &removed {
+                    sink.frame_gone(frame.id);
+                }
+            }
+        }
+        // Clear ONLY this local root's inspector context group (other local
+        // roots' context groups stay untouched).
+        crate::devtools::realms_cleared(self.data.isolate(), data.context_group);
+        drop(data);
+        drop(removed);
+        self.state().layouts.remove(root)
+    }
+
+    fn has_local_root(&mut self, root: FrameId) -> bool {
+        self.state().frames.has_local_root(root)
+    }
+
+    fn local_root_of(&mut self, frame: FrameId) -> Option<FrameId> {
+        self.state().frames.local_root_of(frame)
+    }
+
+    fn page_of(&mut self, frame: FrameId) -> Option<PageId> {
+        self.state().frames.page_of(frame)
+    }
+
+    fn as_engine_mut(&mut self) -> &mut dyn ScriptEngine {
+        self
+    }
+
+    fn local_root_set_layout(&mut self, root: FrameId, layout: Box<dyn dom_api::FrameLayout>) {
+        self.state().layouts.set(root, layout);
+    }
+
+    fn local_root_dom_and_layout(
+        &mut self,
+        root: FrameId,
+    ) -> (&mut Dom, Option<&mut dyn dom_api::FrameLayout>) {
         let state =
             bindings::isolate_state_mut::<State>(self.data.isolate()).expect("the engine's DOM");
-        (&mut state.dom, state.layout.get_mut().as_deref_mut())
+        (&mut state.dom, state.layouts.get_mut(root))
     }
 
-    fn take_layout(&mut self) -> Option<Box<dyn dom_api::FrameLayout>> {
-        bindings::isolate_state_mut::<State>(self.data.isolate())
-            .expect("the engine's DOM")
-            .layout
-            .take()
+    fn local_root_take_layout(&mut self, root: FrameId) -> Option<Box<dyn dom_api::FrameLayout>> {
+        self.state().layouts.take(root)
     }
 
-    fn top_frame(&self) -> dom_api::FrameId {
-        crate::frames::TOP
-    }
-
-    fn frame_token(&mut self, frame: dom_api::FrameId) -> Option<dom_api::LocalFrameToken> {
-        if frame == crate::frames::TOP {
-            return None;
-        }
+    fn frame_token(&mut self, frame: FrameId) -> Option<dom_api::LocalFrameToken> {
         self.state().frames.token(frame)
     }
 
-    fn frame_of_token(&mut self, token: dom_api::LocalFrameToken) -> Option<dom_api::FrameId> {
-        self.state().frames.of_token(token).map(|frame| frame.id)
+    fn frame_devtools_token(&mut self, frame: FrameId) -> Option<dom_api::DevToolsFrameToken> {
+        self.state().frames.devtools_token(frame)
     }
 
-    fn frame_of_document(&mut self, document: dom::NodeId) -> Option<dom_api::FrameId> {
+    fn frame_of_token(&mut self, token: dom_api::LocalFrameToken) -> Option<FrameId> {
+        self.state().frames.of_token(token)
+    }
+
+    fn frame_of_document(&mut self, document: dom::NodeId) -> Option<FrameId> {
         self.state()
             .frames
             .of_document(document)
             .map(|frame| frame.id)
     }
 
-    fn frame_parent(&mut self, frame: dom_api::FrameId) -> Option<(dom_api::FrameId, NodeRoot)> {
+    fn frame_parent(&mut self, frame: FrameId) -> Option<(FrameId, NodeRoot)> {
         let frame = self.state().frames.get(frame)?;
         Some((frame.parent?, frame.owner.clone()?))
     }
 
-    fn child_frames(&mut self, frame: dom_api::FrameId) -> Vec<dom_api::FrameId> {
+    fn child_frames(&mut self, frame: FrameId) -> Vec<FrameId> {
         self.state()
             .frames
             .iter()
@@ -422,7 +508,7 @@ impl ScriptEngine for V8Engine {
             .collect()
     }
 
-    fn set_navigation_timing(&mut self, frame: dom_api::FrameId, timing: dom::NavigationTiming) {
+    fn set_navigation_timing(&mut self, frame: FrameId, timing: dom::NavigationTiming) {
         let Some((_, document)) = self.frame_context_and_document(frame) else {
             return;
         };
@@ -435,7 +521,7 @@ impl ScriptEngine for V8Engine {
 
     fn navigation_body_ended(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         response_end: f64,
         encoded_body_size: u64,
         decoded_body_size: u64,
@@ -457,18 +543,16 @@ impl ScriptEngine for V8Engine {
 
     fn create_window(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         url: &str,
         time_origin: Instant,
     ) -> Option<NodeRoot> {
         self.create_window_reusing(frame, url, time_origin, true)
     }
 
-    /// As the DOM's, and the realm follows: a new window, never an initial
-    /// `about:blank`'s, and a new opaque security token, sandboxed so.
     fn create_sandboxed_window(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         url: &str,
         time_origin: Instant,
         flags: dom_api::SandboxFlags,
@@ -484,11 +568,7 @@ impl ScriptEngine for V8Engine {
         Some(document)
     }
 
-    /// As the DOM's, and the realm's security token follows: that of the
-    /// realm of `source`'s origin's document, if a frame shows it still
-    /// (an opaque origin is that realm's alone), else its origin's. A
-    /// document sandboxed to an opaque origin has none from `source`.
-    fn inherit_origin(&mut self, frame: dom_api::FrameId, document: &NodeRoot, source: &NodeRoot) {
+    fn inherit_origin(&mut self, frame: FrameId, document: &NodeRoot, source: &NodeRoot) {
         let Some((context, _)) = self.frame_context_and_document(frame) else {
             return;
         };
@@ -529,11 +609,15 @@ impl ScriptEngine for V8Engine {
         }
     }
 
-    fn take_frame_requests(&mut self) -> Vec<dom_api::FrameRequest> {
-        std::mem::take(&mut self.state().frames.requests)
+    fn local_root_take_frame_requests(&mut self, root: FrameId) -> Vec<dom_api::FrameRequest> {
+        self.state()
+            .frames
+            .local_root_data_mut(root)
+            .map(|data| std::mem::take(&mut data.requests))
+            .unwrap_or_default()
     }
 
-    fn navigation(&mut self, frame: dom_api::FrameId) -> Option<dom_api::NavigationRequest> {
+    fn navigation(&mut self, frame: FrameId) -> Option<dom_api::NavigationRequest> {
         match self.state().frames.get(frame)?.navigation.as_ref()? {
             crate::frames::Pending::Sent(request) => Some(request.clone()),
             crate::frames::Pending::Here(_) => None,
@@ -542,7 +626,7 @@ impl ScriptEngine for V8Engine {
 
     fn take_navigation(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         begin_id: Option<u64>,
     ) -> Option<dom_api::NavigationRequest> {
         let taken = crate::frames::take_pending(self.state(), frame, |pending| {
@@ -555,7 +639,7 @@ impl ScriptEngine for V8Engine {
         }
     }
 
-    fn take_commit_here(&mut self, frame: dom_api::FrameId) -> Option<url::Url> {
+    fn take_commit_here(&mut self, frame: FrameId) -> Option<url::Url> {
         let taken = crate::frames::take_pending(self.state(), frame, |pending| {
             matches!(pending, crate::frames::Pending::Here(_))
         });
@@ -565,18 +649,17 @@ impl ScriptEngine for V8Engine {
         }
     }
 
-    fn document_loader(&mut self, frame: dom_api::FrameId) -> Option<&mut dom_api::DocumentLoader> {
+    fn document_loader(&mut self, frame: FrameId) -> Option<&mut dom_api::DocumentLoader> {
         self.state().frames.get_mut(frame)?.loader.as_deref_mut()
     }
 
-    fn set_document_loader(&mut self, frame: dom_api::FrameId, loader: dom_api::DocumentLoader) {
+    fn set_document_loader(&mut self, frame: FrameId, loader: dom_api::DocumentLoader) {
         if let Some(next) = self.state().frames.get_mut(frame) {
             next.loader = Some(Box::new(loader));
         }
     }
 
     fn fetch_response(&mut self, id: u64, response: Result<dom_api::FetchedResponse, ()>) -> bool {
-        // The window whose fetch it is.
         let frames = self.frames_as_made();
         let found = {
             let dom = &self.state().dom;
@@ -602,7 +685,7 @@ impl ScriptEngine for V8Engine {
         true
     }
 
-    fn run_classic_script(&mut self, frame: dom_api::FrameId, script: &ClassicScript<'_>) {
+    fn run_classic_script(&mut self, frame: FrameId, script: &ClassicScript<'_>) {
         let Some(context) = self.frame_context(frame) else {
             return;
         };
@@ -612,8 +695,6 @@ impl ScriptEngine for V8Engine {
         let context = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context);
         let global = context.global(scope);
-        // What the parser changed before the script: its records' delivery
-        // queued first.
         state::report(&mut state::scope(scope).expect("the engine's DOM"));
         v8::tc_scope!(let scope, scope);
         let (Some(source), Some(name)) = (
@@ -623,7 +704,6 @@ impl ScriptEngine for V8Engine {
             return;
         };
         let line_offset = i32::try_from(script.line.saturating_sub(1)).unwrap_or(i32::MAX);
-        // Its base URL and fetch options, which an `import()` in it takes.
         let options = bindings::script_options(
             scope,
             crate::frames::import_base_url(script),
@@ -642,9 +722,6 @@ impl ScriptEngine for V8Engine {
             false,
             options,
         );
-        // Script entered until what it threw is reported (HTML's "run a
-        // classic script" reports before its "clean up after running
-        // script"): the `error` listeners don't each get a checkpoint.
         let _entry = bindings::trace::enter_script();
         let span = trace_event::trace_event!("EvaluateScript");
         let ran =
@@ -673,7 +750,7 @@ impl ScriptEngine for V8Engine {
         key: u64,
         response: Option<dom_api::module::FetchedModule>,
     ) -> bool {
-        let Some(context) = self.context.clone() else {
+        let Some(context) = self.any_frame_context() else {
             return false;
         };
         let found = self.in_context(&context, |scope| {
@@ -684,7 +761,6 @@ impl ScriptEngine for V8Engine {
             state::report(&mut scope);
             found
         });
-        // A task's end: an `import()` it settled reacts now.
         if found {
             self.perform_microtask_checkpoint();
         }
@@ -707,14 +783,13 @@ impl ScriptEngine for V8Engine {
     fn perform_microtask_checkpoint(&mut self) {
         self.queue_mutation_delivery();
         let _span = trace_event::trace_event!("RunMicrotasks");
-        // The microtasks are script.
         let entry = bindings::trace::enter_script();
         self.data.isolate().perform_microtask_checkpoint();
         drop(entry);
         self.notify_rejected_promises();
     }
 
-    fn document_ready(&mut self, frame: dom_api::FrameId, readiness: DocumentReadiness) {
+    fn document_ready(&mut self, frame: FrameId, readiness: DocumentReadiness) {
         let Some((context, document)) = self.frame_context_and_document(frame) else {
             return;
         };
@@ -730,11 +805,9 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
-    fn unload_document(&mut self, frame: dom_api::FrameId) -> Option<(Instant, Instant)> {
+    fn unload_document(&mut self, frame: FrameId) -> Option<(Instant, Instant)> {
         let initial = self.state().frames.get(frame)?.initial;
         let (context, document) = self.frame_context_and_document(frame)?;
-        // Unloading till the frames below it are done too (Blink's
-        // disablers last through `DetachChildren`).
         self.dom_mut()
             .mutate(|cx| cx.change_unload_counter(document.get(cx.gc), true));
         let unloaded = if initial {
@@ -751,11 +824,7 @@ impl ScriptEngine for V8Engine {
             self.perform_microtask_checkpoint();
             unloaded
         };
-        // Then the frames below it, in the order they were made, as
-        // Blink's `FrameLoader::DetachDocument` dispatches its document's
-        // and then detaches its children (HTML's "unload a document and
-        // its descendants" waits for theirs first).
-        let children: Vec<dom_api::FrameId> = self
+        let children: Vec<FrameId> = self
             .state()
             .frames
             .iter()
@@ -818,82 +887,56 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
-    fn handle_wheel(&mut self, input: &dom_api::WheelInput) -> bool {
-        let (Some(context), Some(document)) = (&self.context, &self.document) else {
-            return true;
-        };
-        let not_canceled = {
-            let isolate = self.data.isolate();
-            v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, context);
-            let scope = &mut v8::ContextScope::new(scope, context);
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            self.event_handler
-                .handle_wheel(&mut Host { scope: &mut scope }, document, input)
-        };
-        self.perform_microtask_checkpoint();
-        not_canceled
+    fn local_root_handle_wheel(&mut self, root: FrameId, input: &dom_api::WheelInput) -> bool {
+        self.with_event_handler(root, true, |handler, host, document| {
+            handler.handle_wheel(host, document, input)
+        })
     }
 
-    fn handle_mouse(&mut self, input: &dom_api::MouseInput) -> dom_api::CursorKeyword {
-        let (Some(context), Some(document)) = (&self.context, &self.document) else {
-            return dom_api::CursorKeyword::Default;
-        };
-        let cursor = {
-            let isolate = self.data.isolate();
-            v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, context);
-            let scope = &mut v8::ContextScope::new(scope, context);
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            self.event_handler
-                .handle_mouse(&mut Host { scope: &mut scope }, document, input)
-        };
-        self.perform_microtask_checkpoint();
-        cursor
+    fn local_root_handle_mouse(
+        &mut self,
+        root: FrameId,
+        input: &dom_api::MouseInput,
+    ) -> dom_api::CursorKeyword {
+        self.with_event_handler(
+            root,
+            dom_api::CursorKeyword::Default,
+            |handler, host, document| handler.handle_mouse(host, document, input),
+        )
     }
 
-    fn recompute_under_mouse(&mut self) -> Option<dom_api::CursorKeyword> {
-        let (Some(context), Some(document)) = (&self.context, &self.document) else {
-            return None;
-        };
-        let cursor = {
-            let isolate = self.data.isolate();
-            v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, context);
-            let scope = &mut v8::ContextScope::new(scope, context);
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            self.event_handler
-                .recompute_under_mouse(&mut Host { scope: &mut scope }, document)
-        };
-        self.perform_microtask_checkpoint();
-        cursor
+    fn local_root_recompute_under_mouse(
+        &mut self,
+        root: FrameId,
+    ) -> Option<dom_api::CursorKeyword> {
+        self.with_event_handler(root, None, |handler, host, document| {
+            handler.recompute_under_mouse(host, document)
+        })
     }
 
-    fn handle_key(&mut self, input: &dom_api::KeyInput) -> dom_api::KeyResult {
-        let (Some(context), Some(document)) = (&self.context, &self.document) else {
-            return dom_api::KeyResult::Done;
-        };
-        let result = {
-            let isolate = self.data.isolate();
-            v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, context);
-            let scope = &mut v8::ContextScope::new(scope, context);
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            self.event_handler
-                .handle_key(&mut Host { scope: &mut scope }, document, input)
-        };
-        self.perform_microtask_checkpoint();
-        result
+    fn local_root_handle_key(
+        &mut self,
+        root: FrameId,
+        input: &dom_api::KeyInput,
+    ) -> dom_api::KeyResult {
+        self.with_event_handler(root, dom_api::KeyResult::Done, |handler, host, document| {
+            handler.handle_key(host, document, input)
+        })
     }
 
-    fn popup_menu_closed(&mut self, select: dom::NodeId, result: dom_api::PopupResult) {
-        let Some(context) = &self.context else {
+    fn local_root_popup_menu_closed(
+        &mut self,
+        root: FrameId,
+        select: dom::NodeId,
+        result: dom_api::PopupResult,
+    ) {
+        let Some(context) = self.frame_context(root) else {
             return;
         };
         {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, context);
+            let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             let mut scope = state::scope(scope).expect("the engine's DOM");
             let mut host = Host { scope: &mut scope };
@@ -907,67 +950,83 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
-    fn set_initial_focus(&mut self, reverse: bool) {
-        let (Some(context), Some(document)) = (&self.context, &self.document) else {
+    fn local_root_set_initial_focus(&mut self, root: FrameId, reverse: bool) {
+        let Some((context, document)) = self.frame_context_and_document(root) else {
             return;
         };
         {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, context);
+            let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             let mut scope = state::scope(scope).expect("the engine's DOM");
-            dom_api::set_initial_focus(&mut Host { scope: &mut scope }, document, reverse);
+            dom_api::set_initial_focus(&mut Host { scope: &mut scope }, &document, reverse);
         }
         self.perform_microtask_checkpoint();
     }
 
-    /// The DOM read through the isolate's state, no scope entered: the
-    /// host asks at each turn of its loop.
-    fn has_animation_frames(&mut self) -> bool {
+    fn local_root_has_animation_frames(&mut self, root: FrameId) -> bool {
         let State { dom, frames, .. } = self.state();
         dom.read(|cx| {
-            frames.iter().any(|frame| {
+            frames.iter_in(root).any(|frame| {
                 cx.window_of(frame.document.get(cx.gc))
                     .is_some_and(|window| cx.has_animation_frames(window))
             })
         })
     }
 
-    fn frames_in_tree_order(&mut self) -> Vec<dom_api::FrameId> {
-        self.frames_with_contexts()
+    fn local_root_frames_in_tree_order(&mut self, root: FrameId) -> Vec<FrameId> {
+        self.frames_with_contexts_in(root)
             .into_iter()
             .map(|(frame, ..)| frame)
             .collect()
     }
 
-    fn frames(&mut self) -> Vec<dom_api::FrameId> {
+    fn all_frames(&mut self) -> Vec<FrameId> {
         self.state().frames.ids()
     }
 
-    fn documents_in_tree_order(&mut self) -> Vec<NodeId> {
-        let documents = match &self.rendering_documents {
-            Some(documents) => documents.clone(),
-            None => self.walk_documents(),
+    fn local_root_frames(&mut self, root: FrameId) -> Vec<FrameId> {
+        self.state().frames.ids_in(root)
+    }
+
+    fn local_root_documents_in_tree_order(&mut self, root: FrameId) -> Vec<NodeId> {
+        let documents = match self
+            .state()
+            .frames
+            .local_root_data(root)
+            .and_then(|data| data.rendering_documents.clone())
+        {
+            Some(documents) => documents,
+            None => self.walk_documents_in(root),
         };
         let state = self.state();
         documents
             .into_iter()
-            .filter(|&document| state.frames.of_document(document).is_some())
+            .filter(|&document| {
+                state
+                    .frames
+                    .of_document(document)
+                    .is_some_and(|frame| frame.local_root == root)
+            })
             .collect()
     }
 
-    fn begin_rendering_update(&mut self) {
-        self.rendering_documents = Some(self.walk_documents());
+    fn local_root_begin_rendering_update(&mut self, root: FrameId) {
+        let docs = self.walk_documents_in(root);
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            data.rendering_documents = Some(docs);
+        }
     }
 
-    fn end_rendering_update(&mut self) {
-        self.rendering_documents = None;
+    fn local_root_end_rendering_update(&mut self, root: FrameId) {
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            data.rendering_documents = None;
+        }
     }
 
-    fn run_animation_frames(&mut self, frame_time: Instant) {
-        // The documents as the step began (HTML's `docs`).
-        for (_, context, _) in self.frames_with_contexts() {
+    fn local_root_run_animation_frames(&mut self, root: FrameId, frame_time: Instant) {
+        for (_, context, _) in self.frames_with_contexts_in(root) {
             self.in_context(&context, |scope| {
                 let context = scope.get_current_context();
                 crate::window::run_animation_frames(scope, context, frame_time);
@@ -976,36 +1035,58 @@ impl ScriptEngine for V8Engine {
         self.notify_rejected_promises();
     }
 
-    fn set_page_focused(&mut self, focused: bool) {
-        self.page_focused = focused;
-        let Some(context) = &self.context else {
-            return;
+    fn set_page_focused(&mut self, page: PageId, focused: bool) {
+        let roots = {
+            let frames = &mut self.state().frames;
+            if let Some(page_data) = frames.page_mut(page) {
+                page_data.focused = focused;
+            }
+            frames.local_roots_of_page(page)
         };
-        {
+        let mut any = false;
+        for root in roots {
+            let Some(context) = self.frame_context(root) else {
+                continue;
+            };
+            any = true;
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, context);
+            let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             crate::window::set_page_focused(scope, context, focused);
         }
-        self.perform_microtask_checkpoint();
+        if any {
+            self.perform_microtask_checkpoint();
+        }
     }
 
-    fn set_page_visible(&mut self, visible: bool) {
-        self.page_hidden = !visible;
-        let (Some(context), Some(document)) = (self.context.clone(), self.document.clone()) else {
-            return;
+    fn set_page_visible(&mut self, page: PageId, visible: bool) {
+        let roots = {
+            let frames = &mut self.state().frames;
+            if let Some(page_data) = frames.page_mut(page) {
+                page_data.hidden = !visible;
+            }
+            frames.local_roots_of_page(page)
         };
-        self.in_context(&context, |scope| {
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            dom_api::set_page_visible(&mut Host { scope: &mut scope }, &document, visible);
-            state::report(&mut scope);
-        });
-        self.perform_microtask_checkpoint();
+        let mut any = false;
+        for root in roots {
+            let Some((context, document)) = self.frame_context_and_document(root) else {
+                continue;
+            };
+            any = true;
+            self.in_context(&context, |scope| {
+                let mut scope = state::scope(scope).expect("the engine's DOM");
+                dom_api::set_page_visible(&mut Host { scope: &mut scope }, &document, visible);
+                state::report(&mut scope);
+            });
+        }
+        if any {
+            self.perform_microtask_checkpoint();
+        }
     }
 
-    fn flush_autofocus_candidates(&mut self) {
-        let (Some(context), Some(document)) = (self.context.clone(), self.document.clone()) else {
+    fn local_root_flush_autofocus_candidates(&mut self, root: FrameId) {
+        let Some((context, document)) = self.frame_context_and_document(root) else {
             return;
         };
         let flushed = self.in_context(&context, |scope| {
@@ -1025,8 +1106,8 @@ impl ScriptEngine for V8Engine {
         }
     }
 
-    fn run_focus_fixup(&mut self) {
-        for (_, context, document) in self.frames_with_contexts() {
+    fn local_root_run_focus_fixup(&mut self, root: FrameId) {
+        for (_, context, document) in self.frames_with_contexts_in(root) {
             self.in_context(&context, |scope| {
                 let mut scope = state::scope(scope).expect("the engine's DOM");
                 dom_api::focus_fixup(&mut Host { scope: &mut scope }, &document);
@@ -1035,7 +1116,7 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
-    fn react_to_environment_changes(&mut self, frame: dom_api::FrameId) {
+    fn react_to_environment_changes(&mut self, frame: FrameId) {
         let Some((context, document)) = self.frame_context_and_document(frame) else {
             return;
         };
@@ -1046,12 +1127,10 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
-    fn report_media_query_changes(&mut self, frame: dom_api::FrameId) {
+    fn report_media_query_changes(&mut self, frame: FrameId) {
         let Some((context, document)) = self.frame_context_and_document(frame) else {
             return;
         };
-        // A document that never made one: nothing to evaluate, no realm
-        // entered.
         if !self
             .dom_mut()
             .read(|cx| cx.has_media_query_lists(document.get(cx.gc)))
@@ -1067,13 +1146,12 @@ impl ScriptEngine for V8Engine {
 
     fn update_animations(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         frame_time: Instant,
     ) -> dom_api::AnimationsUpdate {
         let Some((context, document)) = self.frame_context_and_document(frame) else {
             return dom_api::AnimationsUpdate::default();
         };
-        // Its timeline's time: the frame's, from its window's time origin.
         let (now, any) = self.dom_mut().read(|cx| {
             let document = document.get(cx.gc);
             let now = cx.window_of(document).map_or(0.0, |window| {
@@ -1081,8 +1159,6 @@ impl ScriptEngine for V8Engine {
             });
             (now, cx.has_animations(document))
         });
-        // A document with none (most): its timeline moves on, no realm
-        // entered.
         if !any {
             self.dom_mut()
                 .read(|cx| cx.tick_animations(document.get(cx.gc), now));
@@ -1096,29 +1172,23 @@ impl ScriptEngine for V8Engine {
         update
     }
 
-    fn animations_want_frames(&mut self) -> bool {
-        // Asked at every turn of the host's loop, of any frame: the frames
-        // as made, no tree walked (Chrome's tasks don't look for every
-        // frame either).
-        let documents: Vec<NodeRoot> = self
-            .frames_as_made()
-            .into_iter()
-            .map(|(_, _, document)| document)
-            .collect();
-        self.dom_mut().read(|cx| {
-            documents
-                .iter()
-                .any(|document| cx.animations_want_frames(document.get(cx.gc)))
+    fn local_root_animations_want_frames(&mut self, root: FrameId) -> bool {
+        let State { dom, frames, .. } = self.state();
+        dom.read(|cx| {
+            frames
+                .iter_in(root)
+                .any(|frame| cx.animations_want_frames(frame.document.get(cx.gc)))
         })
     }
 
-    fn set_session_history(&mut self, history: dom::SessionHistory) {
-        self.dom_mut().read(|cx| cx.set_session_history(history));
+    fn set_session_history(&mut self, page: PageId, history: dom::SessionHistory) {
+        self.dom_mut()
+            .read(|cx| cx.set_session_history_of(page.0, history));
     }
 
     fn traverse_within_document(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         url: &str,
         state: Option<Vec<u8>>,
         manual_scroll_restoration: bool,
@@ -1144,7 +1214,7 @@ impl ScriptEngine for V8Engine {
 
     fn restore_history(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         state: Option<Vec<u8>>,
         manual_scroll_restoration: bool,
     ) {
@@ -1162,14 +1232,13 @@ impl ScriptEngine for V8Engine {
         });
     }
 
-    fn start_pending_animations(&mut self, frame: dom_api::FrameId) -> bool {
+    fn start_pending_animations(&mut self, frame: FrameId) -> bool {
         let Some((context, document)) = self.frame_context_and_document(frame) else {
             return false;
         };
         let started = self
             .dom_mut()
             .read(|cx| cx.start_pending_animations(document.get(cx.gc)));
-        // Their `ready` promises settle now (a realm entered only then).
         if started {
             self.in_context(&context, |scope| {
                 let mut scope = state::scope(scope).expect("the engine's DOM");
@@ -1185,7 +1254,7 @@ impl ScriptEngine for V8Engine {
 
     fn webdriver_send_keys(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         element: dom::NodeId,
         text: &str,
     ) -> Result<bool, dom_api::WebDriverActionError> {
@@ -1215,7 +1284,7 @@ impl ScriptEngine for V8Engine {
 
     fn webdriver_clear(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         element: dom::NodeId,
     ) -> Result<(), dom_api::WebDriverActionError> {
         let Some((context, document)) = self.frame_context_and_document(frame) else {
@@ -1240,7 +1309,7 @@ impl ScriptEngine for V8Engine {
 
     fn webdriver_query(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         query: &dom_api::WebDriverQuery<'_>,
     ) -> Result<dom_api::WebDriverAnswer, dom_api::WebDriverQueryError> {
         let Some((_, document)) = self.frame_context_and_document(frame) else {
@@ -1248,10 +1317,10 @@ impl ScriptEngine for V8Engine {
         };
         let state =
             bindings::isolate_state_mut::<State>(self.data.isolate()).expect("the engine's DOM");
-        let State { dom, layout, .. } = state;
+        let State { dom, layouts, .. } = state;
         dom.mutate(|cx| {
             dom_api::webdriver_answer(
-                &dom_api::ApiCx::with_layout_cell(cx, layout),
+                &dom_api::ApiCx::with_layouts(cx, layouts),
                 document.get(cx.gc),
                 query,
             )
@@ -1260,7 +1329,7 @@ impl ScriptEngine for V8Engine {
 
     fn execute_webdriver_script(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         id: u64,
         body: &str,
         args: &[dom_api::WebDriverValue],
@@ -1279,8 +1348,6 @@ impl ScriptEngine for V8Engine {
             let _entry = bindings::trace::enter_script();
             crate::webdriver::execute(scope, id, body, args, is_async)
         };
-        // What settled at once (an `async` function's promise settles in a
-        // microtask).
         self.perform_microtask_checkpoint();
         started
     }
@@ -1298,7 +1365,7 @@ impl ScriptEngine for V8Engine {
 
     fn webdriver_element_property(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         element: dom::NodeId,
         name: &str,
     ) -> Result<dom_api::WebDriverValue, dom_api::WebDriverScriptError> {
@@ -1332,8 +1399,6 @@ impl ScriptEngine for V8Engine {
 
     fn run_dom_task(&mut self, number: u64) -> bool {
         let frames = self.frames_as_made();
-        // The one task the token stands for, wherever it is in its queue,
-        // taken by its number: the scheduler said it is due.
         let found = self.state().dom.read(|cx| {
             frames
                 .iter()
@@ -1353,7 +1418,6 @@ impl ScriptEngine for V8Engine {
             crate::window::run_task(scope, context, queue, now, number)
         });
         if ran {
-            // Its own checkpoint ran; the rejections it left.
             self.notify_rejected_promises();
         }
         ran
@@ -1381,7 +1445,7 @@ impl ScriptEngine for V8Engine {
         });
     }
 
-    fn has_resize_observations(&mut self, frame: dom_api::FrameId) -> bool {
+    fn has_resize_observations(&mut self, frame: FrameId) -> bool {
         let Some(context) = self.frame_context(frame) else {
             return false;
         };
@@ -1393,7 +1457,7 @@ impl ScriptEngine for V8Engine {
 
     fn gather_and_broadcast_resizes(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         depth: usize,
     ) -> dom_api::ResizeObserverRound {
         let Some(context) = self.frame_context(frame) else {
@@ -1405,7 +1469,7 @@ impl ScriptEngine for V8Engine {
         })
     }
 
-    fn report_resize_loop_error(&mut self, frame: dom_api::FrameId) {
+    fn report_resize_loop_error(&mut self, frame: FrameId) {
         let Some(context) = self.frame_context(frame) else {
             return;
         };
@@ -1477,25 +1541,36 @@ impl ScriptEngine for V8Engine {
     }
 
     fn run_idle_callback(&mut self, deadline: Instant) -> bool {
-        for (_, context, _) in self.frames_with_contexts() {
-            let ran = self.in_context(&context, |scope| {
-                let context = scope.get_current_context();
-                crate::window::run_idle_callback(scope, context, deadline)
-            });
-            if ran {
-                self.notify_rejected_promises();
-                return true;
+        let roots = self.state().frames.local_root_ids();
+        for root in roots {
+            for (_, context, _) in self.frames_with_contexts_in(root) {
+                let ran = self.in_context(&context, |scope| {
+                    let context = scope.get_current_context();
+                    crate::window::run_idle_callback(scope, context, deadline)
+                });
+                if ran {
+                    self.notify_rejected_promises();
+                    return true;
+                }
             }
         }
         false
     }
 
-    fn set_input_monitor(&mut self, monitor: Box<dyn dom_api::InputMonitor>) {
-        self.state().input_monitor = Some(monitor);
+    fn local_root_set_input_monitor(
+        &mut self,
+        root: FrameId,
+        monitor: Box<dyn dom_api::InputMonitor>,
+    ) {
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            data.input_monitor = Some(monitor);
+        }
     }
 
-    fn set_storage_host(&mut self, host: Box<dyn dom_api::StorageHost>) {
-        self.state().storage_host = Some(host);
+    fn local_root_set_storage_host(&mut self, root: FrameId, host: Box<dyn dom_api::StorageHost>) {
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            data.storage_host = Some(host);
+        }
     }
 
     fn set_cookie_host(&mut self, host: Box<dyn dom_api::CookieHost>) {
@@ -1523,7 +1598,6 @@ impl ScriptEngine for V8Engine {
     }
 
     fn run_platform_tasks(&mut self) -> bool {
-        // V8's own tasks may run script (a finalization registry's cleanup).
         let _entry = bindings::trace::enter_script();
         self.data.pump_platform_tasks()
     }
@@ -1540,37 +1614,48 @@ impl ScriptEngine for V8Engine {
         Box::new(move || terminator.terminate())
     }
 
-    fn take_frames_changed(&mut self) -> bool {
-        std::mem::take(&mut self.state().frames.changed)
+    fn local_root_take_frames_changed(&mut self, root: FrameId) -> bool {
+        self.state()
+            .frames
+            .local_root_data_mut(root)
+            .is_some_and(|data| std::mem::take(&mut data.changed))
     }
 
-    fn set_frame_client(&mut self, client: Box<dyn dom_api::FrameClient>) {
-        self.state().frames.client = Some(client);
+    fn local_root_set_frame_client(
+        &mut self,
+        root: FrameId,
+        client: Box<dyn dom_api::FrameClient>,
+    ) {
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            data.client = Some(client);
+        }
     }
 
-    fn send_image_fetches(&mut self) {
-        crate::frames::send_image_fetches(self.state());
+    fn local_root_send_image_fetches(&mut self, root: FrameId) {
+        crate::frames::send_image_fetches(self.state(), root);
     }
 
-    fn send_script_fetches(&mut self) {
-        crate::frames::send_script_fetches(self.state());
+    fn local_root_send_script_fetches(&mut self, root: FrameId) {
+        crate::frames::send_script_fetches(self.state(), root);
     }
 
-    fn send_sheet_fetches(&mut self) {
-        crate::frames::send_sheet_fetches(self.state());
+    fn local_root_send_sheet_fetches(&mut self, root: FrameId) {
+        crate::frames::send_sheet_fetches(self.state(), root);
     }
 
-    fn tell_title(&mut self) {
+    fn local_root_tell_title(&mut self, root: FrameId) {
         let state = self.state();
-        state.frames.tell_title(&state.dom);
+        state.frames.tell_title(root, &state.dom);
     }
 
-    fn tell_lifecycle(&mut self, frame: dom_api::FrameId, event: dom_api::DocumentLifecycle) {
+    fn tell_lifecycle(&mut self, frame: FrameId, event: dom_api::DocumentLifecycle) {
         crate::frames::tell_lifecycle(self.state(), frame, event);
     }
 
-    fn set_load_sink(&mut self, sink: Box<dyn dom_api::LoadSink>) {
-        self.state().frames.load_sink = Some(sink);
+    fn local_root_set_load_sink(&mut self, root: FrameId, sink: Box<dyn dom_api::LoadSink>) {
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            data.load_sink = Some(sink);
+        }
     }
 
     fn set_console_sink(&mut self, sink: ConsoleSink) {
@@ -1593,18 +1678,23 @@ impl ScriptEngine for V8Engine {
         self.data.set_idle(idle);
     }
 
-    fn set_main_frame_tokens(
+    fn local_root_devtools_attach(
         &mut self,
-        local: dom_api::LocalFrameToken,
-        devtools: dom_api::DevToolsFrameToken,
+        root: FrameId,
+        session: String,
+        send: DevToolsSend,
+        state: Option<&[u8]>,
     ) {
-        let frames = &mut self.state().frames;
-        frames.main_token = Some(local);
-        frames.main_devtools_token = Some(devtools);
-    }
-
-    fn devtools_attach(&mut self, session: String, send: DevToolsSend, state: Option<&[u8]>) {
-        self.data.devtools_attach(session, send, state);
+        let Some(context_group) = self
+            .state()
+            .frames
+            .local_root_data(root)
+            .map(|data| data.context_group)
+        else {
+            return;
+        };
+        self.data
+            .devtools_attach(session, context_group, send, state);
     }
 
     fn devtools_state(&self, session: &str) -> Option<Vec<u8>> {
@@ -1616,8 +1706,6 @@ impl ScriptEngine for V8Engine {
     }
 
     fn dispatch_devtools_message(&mut self, session: &str, message: &str) -> bool {
-        // An entry of script: what the command runs reaches the DOM as any
-        // script does (the state isn't borrowed meanwhile), and may pause.
         let entry = bindings::trace::enter_script();
         let dispatched = self.data.dispatch_devtools_message(session, message);
         drop(entry);
@@ -1635,22 +1723,24 @@ impl ScriptEngine for V8Engine {
             )))
     }
 
-    /// The DOM notes who asks while they are wanted; the stacks are
-    /// captured as each operation ends (`state::report`), an `import()`'s
-    /// as it runs.
     fn set_stacks_wanted(&mut self, requests: bool, frames: bool) {
         self.state().dom.set_stacks_wanted(requests, frames);
     }
 
-    fn devtools_page(&mut self) -> Box<dyn dom_api::DevToolsPage + '_> {
-        Box::new(crate::devtools_page::Page::new(self.data.isolate()))
+    fn local_root_devtools_page(&mut self, root: FrameId) -> Box<dyn dom_api::DevToolsPage + '_> {
+        Box::new(crate::devtools_page::Page::new(self.data.isolate(), root))
+    }
+
+    fn local_root_context_group(&mut self, root: FrameId) -> Option<i32> {
+        self.state()
+            .frames
+            .local_root_data(root)
+            .map(|data| data.context_group)
     }
 }
 
 impl V8Engine {
-    /// The realm of `frame`'s document has a new opaque origin's security
-    /// token.
-    fn give_opaque_token(&mut self, frame: dom_api::FrameId) {
+    fn give_opaque_token(&mut self, frame: FrameId) {
         let Some((context, _)) = self.frame_context_and_document(frame) else {
             return;
         };
@@ -1662,20 +1752,15 @@ impl V8Engine {
         crate::frames::set_origin_token(&mut scope, context, None);
     }
 
-    /// `ScriptEngine::create_window`, its child frame's initial
-    /// `about:blank`'s window kept if `reuse` and HTML keeps it: a document
-    /// of that window's origin (not one sandboxed to an opaque origin, nor
-    /// in a window that is of one).
     fn create_window_reusing(
         &mut self,
-        frame: dom_api::FrameId,
+        frame: FrameId,
         url: &str,
         time_origin: Instant,
         reuse: bool,
     ) -> Option<NodeRoot> {
         // HTML's: a child frame's initial `about:blank` navigated to a
-        // document of its origin keeps its window, and what script put on
-        // it (Blink reuses the `LocalDOMWindow`).
+        // document of its origin keeps its window.
         let initial = self
             .state()
             .frames
@@ -1683,13 +1768,18 @@ impl V8Engine {
             .filter(|known| reuse && known.initial)
             .and_then(|known| {
                 Some((
+                    known.local_root,
+                    known.page,
+                    known.token,
+                    known.devtools_token,
                     known.parent,
                     known.owner.clone()?,
                     known.context.clone(),
                     known.document.clone(),
                 ))
             });
-        if let Some((parent, owner, context, document)) = initial
+        if let Some((local_root, page, token, devtools_token, parent, owner, context, document)) =
+            initial
             && !self
                 .state()
                 .dom
@@ -1698,6 +1788,10 @@ impl V8Engine {
         {
             return Some(self.reuse_initial_window(
                 frame,
+                local_root,
+                page,
+                token,
+                devtools_token,
                 &context,
                 url,
                 time_origin,
@@ -1706,14 +1800,51 @@ impl V8Engine {
             ));
         }
         let web_tests = self.settings.web_tests;
-        let page_focused = self.page_focused;
-        let page_hidden = self.page_hidden;
+        let (
+            is_root,
+            local_root,
+            page,
+            token,
+            devtools_token,
+            context_group,
+            page_focused,
+            page_hidden,
+        ) = {
+            let frames = &self.state().frames;
+            if let Some(root_data) = frames.local_root_data(frame) {
+                let page_data = frames.page(root_data.page);
+                (
+                    true,
+                    root_data.id,
+                    root_data.page,
+                    root_data.local_token,
+                    root_data.devtools_token,
+                    root_data.context_group,
+                    page_data.is_some_and(|p| p.focused),
+                    page_data.is_some_and(|p| p.hidden),
+                )
+            } else {
+                let existing = frames.get(frame)?;
+                let root_data = frames.local_root_data(existing.local_root)?;
+                let page_data = frames.page(existing.page);
+                (
+                    false,
+                    existing.local_root,
+                    existing.page,
+                    existing.token,
+                    existing.devtools_token,
+                    root_data.context_group,
+                    page_data.is_some_and(|p| p.focused),
+                    page_data.is_some_and(|p| p.hidden),
+                )
+            }
+        };
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
         let bootstrap = v8::Local::new(scope, &self.bootstrap);
         let scope = &mut v8::ContextScope::new(scope, bootstrap);
         // A child frame's place: its parent and iframe, as they were.
-        let place = if frame == crate::frames::TOP {
+        let place = if is_root {
             None
         } else {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
@@ -1727,14 +1858,12 @@ impl V8Engine {
             let (state, _) = state_scope.state();
             state.frames.get(frame).map(|frame| frame.context.clone())
         };
-        // A child frame that navigates: the frames of its document before
-        // go with it.
-        if place.is_some() && before.is_some() {
+        // A child frame that navigates: the frames of its document before go with it.
+        if !is_root && before.is_some() {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
             crate::frames::discard_descendants(&mut state_scope, frame);
         }
-        // HTML's `WindowProxy`: the frame's global proxy goes on, the
-        // realm before detached from it (Blink's `LocalWindowProxy`).
+        // HTML's `WindowProxy`: detach the old realm's global proxy.
         let proxy = before.as_ref().map(|context| {
             let context = v8::Local::new(scope, context);
             crate::window_properties::detached(
@@ -1745,11 +1874,10 @@ impl V8Engine {
             context.detach_global();
             proxy
         });
-        // The top-level frame navigates: every realm has gone for the
-        // inspector, before it hears of the new one (Blink's
-        // `MainThreadDebugger::DidClearContextsForFrame`).
-        if place.is_none() && before.is_some() {
-            crate::devtools::realms_cleared(scope);
+        // A local root navigates: clear ONLY this local root's context group
+        // before reporting the new realm.
+        if is_root && before.is_some() {
+            crate::devtools::realms_cleared(scope, context_group);
         }
         let context = create_window_realm(scope, url, proxy);
         {
@@ -1772,11 +1900,10 @@ impl V8Engine {
                     .unwrap::<Window>(cx.gc, global)
                     .expect("a realm's window");
                 cx.set_window_time_origin(window, time_origin);
-                // No element has the focus yet: no events.
                 cx.set_page_focused(window, page_focused);
                 cx.set_page_hidden(window, page_hidden);
-                // The parser's: loading until it is parsed.
                 let document = cx.window_document(window);
+                cx.set_document_page(document, page.0);
                 cx.set_ready_state(document, dom::DocumentReadyState::Loading);
                 if let Some((_, Some(owner))) = &place {
                     cx.set_content_document(owner.get(cx.gc), Some(document));
@@ -1784,8 +1911,7 @@ impl V8Engine {
                 (cx.root(document), cx.node_id(document))
             })
         };
-        // A child frame's new document is told before its realm is.
-        if place.is_some() {
+        if !is_root {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
             state_scope
                 .state_mut()
@@ -1795,40 +1921,55 @@ impl V8Engine {
         }
         {
             let scope = &mut v8::ContextScope::new(scope, context);
-            // A child frame's realm before has gone for the inspector, and
-            // it hears of the new one (Blink's
-            // `MainThreadDebugger::ContextCreated`): V8's `console` reports
-            // through it.
-            if let Some(before) = before.as_ref().filter(|_| place.is_some()) {
+            if let Some(before) = before.as_ref().filter(|_| !is_root) {
                 crate::devtools::realm_destroyed(scope, before);
             }
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let token = state_scope.state().0.frames.devtools_token(frame);
-            crate::devtools::realm_created(&mut state_scope, context, frame, token, &document);
-            if web_tests && place.is_none() {
+            crate::devtools::realm_created(
+                &mut state_scope,
+                context,
+                context_group,
+                is_root,
+                Some(devtools_token),
+                &document,
+            );
+            if web_tests && is_root {
                 install_test_runner(scope, global);
             }
         }
         let global_context = v8::Global::new(scope, context);
         {
             let mut scope = state::scope(scope).expect("the engine's DOM");
-            let (parent, owner) = place.clone().unwrap_or((None, None));
-            // The documents gone: the frame's before, and with a new
-            // top-level one every frame's; their workers with them.
+            let (parent, owner) = place.unwrap_or((None, None));
             let state = scope.state_mut().0;
+            // Terminate workers of ONLY the frame(s) being replaced (for a
+            // local root, only its own subtree — never another local root!).
             let gone: Vec<NodeRoot> = state
                 .frames
                 .iter()
-                .filter(|before| place.is_none() || before.id == frame)
-                .map(|before| before.document.clone())
+                .filter(|existing| {
+                    if is_root {
+                        existing.local_root == local_root
+                    } else {
+                        existing.id == frame
+                    }
+                })
+                .map(|existing| existing.document.clone())
                 .collect();
             crate::frames::terminate_workers(state, &gone);
-            if place.is_none() {
-                scope.state_mut().0.frames.clear_children();
+            if is_root {
+                state.frames.clear_children(local_root);
+                if let Some(data) = state.frames.local_root_data_mut(local_root) {
+                    data.event_handler = dom_api::EventHandler::default();
+                }
             }
-            scope.state_mut().0.frames.set(crate::frames::Frame::new(
+            state.frames.set(crate::frames::Frame::new(
                 frame,
-                global_context.clone(),
+                local_root,
+                page,
+                token,
+                devtools_token,
+                global_context,
                 document.clone(),
                 document_id,
                 parent,
@@ -1836,32 +1977,20 @@ impl V8Engine {
                 false,
             ));
         }
-        if place.is_none() {
-            self.context = Some(global_context);
-            self.document = Some(document.clone());
-            self.event_handler = dom_api::EventHandler::default();
-        }
         Some(document)
     }
 
-    /// The mutation observers' microtask queued, in the realm, if an
-    /// operation out of script (the parser's) queued the first record.
     fn queue_mutation_delivery(&mut self) {
-        let Some(context) = &self.context else {
+        let Some(context) = self.any_frame_context() else {
             return;
         };
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
-        let context = v8::Local::new(scope, context);
+        let context = v8::Local::new(scope, &context);
         let scope = &mut v8::ContextScope::new(scope, context);
         state::report(&mut state::scope(scope).expect("the engine's DOM"));
     }
 
-    /// HTML's "notify about rejected promises": each promise rejected with
-    /// no handler since the last (and none added since: V8 tells), an
-    /// `unhandledrejection` at its realm's window; one not canceled, or of
-    /// a realm whose global isn't a window of the DOM, logged, and told
-    /// to DevTools' console.
     fn notify_rejected_promises(&mut self) {
         let rejected = self.data.take_rejected_promises();
         if rejected.is_empty() {
@@ -1877,13 +2006,20 @@ impl V8Engine {
             let global = context.global(scope);
             {
                 let mut scope = state::scope(scope).expect("the engine's DOM");
-                let window = {
+                let (window, context_group) = {
                     let (state, mut no_gc) = scope.state();
-                    state.dom.read(|cx| {
-                        no_gc
-                            .unwrap::<Window>(cx.gc, global)
-                            .map(|window| Persistent::new(cx.gc, window))
-                    })
+                    let (window, doc_id) = state.dom.read(|cx| {
+                        let Some(window) = no_gc.unwrap::<Window>(cx.gc, global) else {
+                            return (None, None);
+                        };
+                        let doc_id = cx.node_id(cx.window_document(window));
+                        (Some(Persistent::new(cx.gc, window)), Some(doc_id))
+                    });
+                    let group = doc_id
+                        .and_then(|id| state.frames.of_document(id))
+                        .and_then(|frame| state.frames.context_group_of(frame.id))
+                        .unwrap_or(0);
+                    (window, group)
                 };
                 let not_canceled = match window {
                     Some(window) => dom_api::report_unhandled_rejection(
@@ -1910,6 +2046,7 @@ impl V8Engine {
                     crate::devtools::rejection_unhandled(
                         scope.scope(),
                         context,
+                        context_group,
                         promise,
                         reason,
                         &text,

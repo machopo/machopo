@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 
-fn run(engine: &mut dom_js::V8Engine, source: &str) {
+fn run(engine: &mut crate::TestEngine, source: &str) {
     engine.run_classic_script(
         engine.top_frame(),
         &ClassicScript {

@@ -31,9 +31,9 @@ fn engine() -> crate::TestEngine {
     engine
 }
 
-fn run(engine: &mut dom_js::V8Engine, source: &str) {
+fn run_at(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) {
     engine.run_classic_script(
-        engine.top_frame(),
+        frame,
         &ClassicScript {
             source,
             url: "https://example.test/a/",
@@ -45,12 +45,23 @@ fn run(engine: &mut dom_js::V8Engine, source: &str) {
     );
 }
 
-fn log(engine: &mut dom_js::V8Engine) -> String {
-    run(
+fn run(engine: &mut crate::TestEngine, source: &str) {
+    let top = engine.top_frame();
+    run_at(engine, top, source);
+}
+
+fn log_at(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId) -> String {
+    run_at(
         engine,
+        frame,
         "testRunner.reportHarnessResults(log.join(' / ')); log = [];",
     );
     engine.take_harness_results().expect("reported")
+}
+
+fn log(engine: &mut crate::TestEngine) -> String {
+    let top = engine.top_frame();
+    log_at(engine, top)
 }
 
 #[test]
@@ -423,20 +434,19 @@ fn realms_reach_each_other_by_origin() {
 #[test]
 fn the_parsers_iframe_gets_one_as_it_is_inserted() {
     let mut engine = Box::new(dom_js::V8Engine::new(EngineSettings { web_tests: true }));
+    let page = engine.create_page();
+    let local = dom_api::new_frame_token();
+    let top = engine.create_local_root(page, local, dom_api::DevToolsFrameToken(local.0));
     let document = engine
-        .create_window(
-            engine.top_frame(),
-            "https://example.test/a/",
-            Instant::now(),
-        )
+        .create_window(top, "https://example.test/a/", Instant::now())
         .expect("a window");
-    let watched = crate::navigations::Navigations::watch(&mut engine);
+    let watched = crate::navigations::Navigations::watch_root(&mut engine, top);
     let mut parser = html::parser::Parser::<V8Engine>::new(engine.dom_mut(), &document);
     parser.push("<!DOCTYPE html><body><iframe id=f src=b.html></iframe><p>");
     let (_, back) = parser.resume(engine);
     // Into the same binding: it drops after `document`'s root.
     engine = parser.finish(back);
-    let told = watched.take(&mut engine);
+    let told = watched.take_root(&mut engine, top);
     assert!(
         matches!(
             told.as_slice(),
@@ -455,15 +465,15 @@ fn the_parsers_iframe_gets_one_as_it_is_inserted() {
 #[test]
 fn the_parsers_move_runs_the_iframes_steps_first() {
     let mut engine = Box::new(dom_js::V8Engine::new(EngineSettings { web_tests: true }));
+    let page = engine.create_page();
+    let local = dom_api::new_frame_token();
+    let top = engine.create_local_root(page, local, dom_api::DevToolsFrameToken(local.0));
     let document = engine
-        .create_window(
-            engine.top_frame(),
-            "https://example.test/a/",
-            Instant::now(),
-        )
+        .create_window(top, "https://example.test/a/", Instant::now())
         .expect("a window");
-    run(
+    run_at(
         &mut engine,
+        top,
         "var log = [];
          customElements.define('x-a', class extends HTMLElement {
              connectedCallback() { log.push(String(this.previousSibling.contentWindow === null)); }
@@ -474,9 +484,9 @@ fn the_parsers_move_runs_the_iframes_steps_first() {
     let (_, back) = parser.resume(engine);
     // Into the same binding: it drops after `document`'s root.
     engine = parser.finish(back);
-    run(&mut engine, "log.push(document.body.innerHTML);");
+    run_at(&mut engine, top, "log.push(document.body.innerHTML);");
     assert_eq!(
-        log(&mut engine),
+        log_at(&mut engine, top),
         "false / false / false / <b></b><p><b><iframe></iframe><x-a></x-a></b></p>"
     );
 }
@@ -623,23 +633,22 @@ fn what_is_asked_after_every_task_walks_no_frame_tree() {
     let mut engine = Box::new(dom_js::V8Engine::new(EngineSettings { web_tests: true }));
     let tokens = dom::TaskTokens::new();
     engine.dom_mut().set_task_waker(tokens.waker());
+    let page = engine.create_page();
+    let local = dom_api::new_frame_token();
+    let top = engine.create_local_root(page, local, dom_api::DevToolsFrameToken(local.0));
     engine
-        .create_window(
-            engine.top_frame(),
-            "https://example.test/a/",
-            Instant::now(),
-        )
+        .create_window(top, "https://example.test/a/", Instant::now())
         .expect("a window");
-    run(
+    run_at(
         &mut engine,
+        top,
         "var log = [];
          document.appendChild(document.createElement('html')).appendChild(document.createElement('body'));
          var f = document.body.appendChild(document.createElement('iframe'));
          setTimeout(() => log.push('timer'), 0);",
     );
     let before = walks();
-    let top = engine.top_frame();
-    let frames = engine.frames();
+    let frames = engine.local_root(top).expect("root").frames();
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0], top, "the top-level frame first");
     let run = dom_api::document_loader::ParseRun {
@@ -1264,7 +1273,7 @@ fn a_new_nodes_wrapper_is_of_its_documents_realm() {
 /// The engine's child frames not among `before`, each with its token, as
 /// they were made (parents first).
 fn created(
-    engine: &mut dom_js::V8Engine,
+    engine: &mut crate::TestEngine,
     before: &[dom_api::FrameId],
 ) -> Vec<(dom_api::FrameId, dom_api::LocalFrameToken)> {
     crate::child_frames(engine)
@@ -1375,8 +1384,7 @@ fn a_frame_goes_with_its_token() {
 #[test]
 fn an_iframes_sandbox_goes_to_its_frame() {
     let mut engine = engine();
-    let main = dom_api::new_frame_token();
-    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
+    let main = engine.main_token();
     let client = Client::default();
     engine.set_frame_client(Box::new(client.clone()));
     let told = || std::mem::take(&mut *client.0.borrow_mut());
@@ -1618,8 +1626,6 @@ impl dom_api::FrameClient for Client {
 #[test]
 fn the_frame_client_hears_of_a_child_frames_new_document() {
     let mut engine = engine();
-    let main = dom_api::new_frame_token();
-    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let client = Client::default();
     engine.set_frame_client(Box::new(client.clone()));
     let told = || std::mem::take(&mut *client.0.borrow_mut());
@@ -1676,8 +1682,7 @@ fn the_frame_client_hears_of_a_child_frames_new_document() {
 #[test]
 fn the_frame_client_hears_of_frames_as_they_come_and_go() {
     let mut engine = engine();
-    let main = dom_api::new_frame_token();
-    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
+    let main = engine.main_token();
     let client = Client::default();
     engine.set_frame_client(Box::new(client.clone()));
     let told = || std::mem::take(&mut *client.0.borrow_mut());
@@ -1769,8 +1774,6 @@ fn a_document_navigated_from_is_unloading_as_the_frames_in_it_unload() {
 #[test]
 fn the_navigations_sent_are_booked_on_their_frames() {
     let mut engine = engine();
-    let main = dom_api::new_frame_token();
-    engine.set_main_frame_tokens(main, dom_api::DevToolsFrameToken(main.0));
     let _client = crate::navigations::Navigations::numbering(&mut engine);
     let top = engine.top_frame();
     run(

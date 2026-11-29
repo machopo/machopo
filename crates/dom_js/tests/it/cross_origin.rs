@@ -44,7 +44,7 @@ fn engine(urls: &[&str]) -> (crate::TestEngine, Vec<FrameId>) {
     (engine, frames)
 }
 
-fn run(engine: &mut dom_js::V8Engine, source: &str) {
+fn run(engine: &mut crate::TestEngine, source: &str) {
     engine.run_classic_script(
         engine.top_frame(),
         &ClassicScript {
@@ -72,7 +72,7 @@ fn run_in(engine: &mut dom_js::V8Engine, frame: FrameId, url: &str, source: &str
     );
 }
 
-fn log(engine: &mut dom_js::V8Engine) -> String {
+fn log(engine: &mut crate::TestEngine) -> String {
     run(
         engine,
         "testRunner.reportHarnessResults(log.join(' / ')); log = [];",
@@ -83,7 +83,7 @@ fn log(engine: &mut dom_js::V8Engine) -> String {
 /// The navigations to another document script asked for since, as
 /// `watched` was told.
 fn navigations(
-    engine: &mut dom_js::V8Engine,
+    engine: &mut crate::TestEngine,
     watched: &crate::navigations::Navigations,
 ) -> Vec<(FrameId, String)> {
     use crate::navigations::Navigation;
