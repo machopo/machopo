@@ -76,7 +76,8 @@ pub use intersection::{
     IntersectionGeometry, IntersectionRequest, IntersectionRoot, Occlusion, intersections,
 };
 pub use layerize::{
-    CanvasLayer, LAYER_GRID, PendingLayer, composited_scrollers, composited_sticky, layerize,
+    CanvasLayer, CompositedEffect, LAYER_GRID, PendingLayer, composited_effects,
+    composited_scrollers, composited_sticky, layerize,
 };
 pub use paint_controller::{CachedItems, PaintController, PaintId};
 use paint_controller::{PaintCache, PaintedBox, Previous, Start};
@@ -4557,6 +4558,9 @@ pub fn to_display_list(artifact: &PaintArtifact, trees: &PropertyTrees) -> Displ
 pub(crate) struct LayerSpace {
     pub(crate) transform: TransformNodeId,
     pub(crate) clip: ClipNodeId,
+    /// The innermost effect the compositor draws it in: it and those
+    /// around it aren't painted.
+    pub(crate) effect: EffectNodeId,
     pub(crate) origin: PointF,
 }
 
@@ -4577,6 +4581,7 @@ impl LayerSpace {
     const ROOT: Self = Self {
         transform: TransformNodeId(0),
         clip: ClipNodeId(0),
+        effect: EffectNodeId(0),
         origin: PointF::new(0.0, 0.0),
     };
 }
@@ -4588,8 +4593,8 @@ impl LayerSpace {
 /// consecutive chunks under it, so overlapping content inside is composited
 /// once (css-color's group opacity). Inside, each chunk that isn't at the
 /// layer's own state gets its clips and matrix (all relative to the layer,
-/// via `SetMatrix`) between a `Save` and a `Restore`. The clips `space`
-/// already has are the compositor's, so they are left out.
+/// via `SetMatrix`) between a `Save` and a `Restore`. The clips and effects
+/// `space` already has are the compositor's, so they are left out.
 pub(crate) fn chunks_to_display_list(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
@@ -4599,6 +4604,7 @@ pub(crate) fn chunks_to_display_list(
 ) -> DisplayItemList {
     let to_layer = space.to_layer(trees);
     let outside = trees.clip_chain(space.clip).len();
+    let handed = trees.effect_chain(space.effect).len();
     // The clips `clips` (inside the layer's), each in its space.
     let push_clips = |list: &mut DisplayItemList, clips: &[ClipNodeId]| {
         for clip in clips {
@@ -4642,9 +4648,10 @@ pub(crate) fn chunks_to_display_list(
     for chunk in chunks {
         let state = chunk.state;
         let effects = trees.effect_chain(state.effect);
+        let effects: &[EffectNodeId] = effects.get(handed..).unwrap_or_default();
         let common = open_effects
             .iter()
-            .zip(&effects)
+            .zip(effects)
             .take_while(|((a, _), b)| a == *b)
             .count();
         while open_effects.len() > common {

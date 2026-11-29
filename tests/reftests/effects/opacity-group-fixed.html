@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<title>opacity applies to its group with a fixed box in it, a layer of its own: a render surface around both, so where they overlap they blend once (WPT has none of a fixed box in an opacity group over what is around it)</title>
+<link rel="match" href="opacity-group-fixed-ref.html">
+<meta name="fuzzy" content="maxDifference=0-2;totalPixels=0-20000">
+<style>html, body { margin: 0 }</style>
+<div style="opacity: 0.5">
+  <div style="width: 100px; height: 60px; background-color: green"></div>
+  <div style="position: fixed; top: 40px; left: 0; width: 100px; height: 60px; background-color: green"></div>
+</div>

@@ -219,10 +219,10 @@ fn a_scaled_box_is_rastered_again_with_a_pixel_around_it() {
 /// What a clip cuts away isn't drawn, and isn't rastered again.
 #[test]
 fn what_is_clipped_away_is_not_rastered_again() {
-    // The opacity keeps the container in the document's layer.
+    // The filter keeps the container in the document's layer.
     let clipped = |color: &str| {
         page(&format!(
-            "<div style='overflow: hidden; opacity: 0.9'>
+            "<div style='overflow: hidden; filter: opacity(0.9)'>
                <div style='width: 200px; height: 20px; background-color: {color}'></div>
              </div>"
         ))

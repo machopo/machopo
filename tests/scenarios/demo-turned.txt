@@ -1,5 +1,7 @@
-# about:demo's turned box: a layer the compositor draws turned and scrolls
-# by itself, in its own direction, while script keeps the main thread busy;
+# about:demo's turned box: a layer the compositor draws turned (its rounded
+# corners in a render surface of its clip's space, its opacity a render
+# surface around it and its border) and scrolls by itself, in its own
+# direction, while script keeps the main thread busy;
 # a click then picks the row that came under the pointer. pages/turned.html
 # has the box at a fixed place: while the page is busy, nothing can be
 # asked about where it is. The tab strip and the toolbar are 74px high, so

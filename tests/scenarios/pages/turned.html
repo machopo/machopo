@@ -7,9 +7,10 @@
   p { margin: 0; height: 30px }
   #stall { display: block; width: 200px; height: 30px; background-color: #1a73e8 }
   /* 300x120 inside a 1px border, at (200, 150): its middle at (351, 211),
-     turned 20 degrees about it. */
+     turned 20 degrees about it; its corners round, a little transparent. */
   #turned { position: absolute; left: 200px; top: 150px; width: 300px; height: 120px;
-            overflow: auto; border: 1px solid #202124; transform: rotate(20deg) }
+            overflow: auto; border: 1px solid #202124; transform: rotate(20deg);
+            border-radius: 12px; opacity: 0.9 }
   #turned div { height: 40px }
   .a { background-color: #e8f0fe }
   .b { background-color: #fce8e6 }

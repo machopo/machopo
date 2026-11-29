@@ -389,6 +389,22 @@ impl PropertyTrees {
         chain
     }
 
+    /// The innermost clip around both `a` and `b` (either, if it is around
+    /// the other): the compositor's `PropertyTrees::common_clip`.
+    pub fn common_clip(&self, a: ClipNodeId, b: ClipNodeId) -> ClipNodeId {
+        let around_a = self.clip_chain(a);
+        let mut at = b;
+        loop {
+            if at == a || around_a.contains(&at) {
+                return at;
+            }
+            match self.clip[at.0].parent {
+                Some(parent) => at = parent,
+                None => return at,
+            }
+        }
+    }
+
     /// The effect nodes from the outermost to `effect`, without the root.
     pub fn effect_chain(&self, mut effect: EffectNodeId) -> Vec<EffectNodeId> {
         let mut chain = Vec::new();

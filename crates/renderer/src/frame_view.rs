@@ -3438,14 +3438,14 @@ mod tests {
         assert_eq!(stuck, [(-70.0, true), (-60.0, true)]);
     }
 
-    /// A sticky box in a child frame the compositor can't move (under an
-    /// opacity): as the compositor scrolls the child frame's viewport (a
+    /// A sticky box in a child frame the compositor can't move (under a
+    /// filter): as the compositor scrolls the child frame's viewport (a
     /// layer), nothing is painted until the box sticks elsewhere, then it
     /// is painted again where it sticks.
     #[test]
     fn a_child_frames_sticky_box_is_painted_again_where_it_sticks() {
         let (mut page, child) = page_with_child(
-            "<!doctype html><body style='margin: 0'><div style='opacity: 0.5'>\
+            "<!doctype html><body style='margin: 0'><div style='filter: opacity(0.5)'>\
              <div style='height: 20px'></div>\
              <div style='position: sticky; top: 0; height: 10px; background: green'></div>\
              <div style='height: 300px'></div></div>",
@@ -3779,7 +3779,7 @@ mod tests {
 
     /// A canvas that is a layer and is drawn on takes its new snapshot in
     /// its layer without a paint (Blink's `TextureLayer` of a composited
-    /// canvas); one that isn't (under an opacity) is painted again; one that
+    /// canvas); one that isn't (under a filter) is painted again; one that
     /// is gone is let go of.
     #[test]
     fn a_canvas_layer_takes_its_new_snapshot_without_a_paint() {
@@ -3860,14 +3860,14 @@ mod tests {
         assert_eq!(before.len(), after.len());
         assert!(before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)));
 
-        // Under an opacity, painted into the page: painted again, with the
+        // Under a filter, painted into the page: painted again, with the
         // snapshot.
         page.dom.mutate(|cx| {
             let wrapper = cx.parent(cx.node_by_id(canvas).unwrap()).unwrap();
-            cx.set_attribute(wrapper, "style", "opacity: 0.5");
+            cx.set_attribute(wrapper, "style", "filter: opacity(0.5)");
         });
         let third = page.update(SIZE, 1.0);
-        assert!(texture(&third).is_none(), "under an opacity, no layer");
+        assert!(texture(&third).is_none(), "under a filter, no layer");
         let green = fill(&mut page.dom, Color::rgb(0, 128, 0));
         page.view.canvases_drawn(vec![(canvas, green)]);
         assert!(page.view.paint_dirty, "painted again");

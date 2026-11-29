@@ -11,9 +11,9 @@
 | 1a. protocol 和 `WgpuRenderer` 會畫多個 render pass（`Material::RenderPass`、`check` 的 id 和參照、非 root 的 pass 的 texture、render pass 的 quad 的矩陣、clip、圓角、opacity、反鋸齒） | 做完 | 2026-11-29 |
 | 1b. aggregator 保留子 surface 的 pass、合併或不合併 root pass（分頁的圓角、轉過的嵌入）、每個 client 的上限 | 做完 | 2026-11-29 |
 | 2a. compositor 的 effect tree 和 render surface（理由、範圍和空間、多個 pass、opacity 0 不畫） | 做完 | 2026-11-29 |
-| 2b. paint 交出 effect（第 7 條）、合成兩層以上的圓角和不軸對齊的 clip、`compositing.rs` 照抄 effect；fixed 盒子、reftest、端對端、量上限的 k | | |
+| 2b. paint 交出 effect（第 7 條）、合成兩層以上的圓角和不軸對齊的 clip（矩形和圓角的，第 9、10 條）、`compositing.rs` 照抄 effect；fixed 盒子、轉過的圓角的捲動容器、reftest、端對端、量上限的 k | 做完 | 2026-11-30 |
 | 3. filter（Viz 的 color matrix、blur、陰影） | | |
-| 4. `clip-path` 和不在 document 的軸上的圓角（mask layer、`DstIn`） | | |
+| 4. `clip-path`（mask layer、`DstIn`） | | |
 
 ## 驗收
 
@@ -31,6 +31,12 @@
 | compositor 的 render surface：opacity 控制兩個 layer 時有（它們的 quad 在自己的 pass、不淡，root 的一個 quad 淡著畫它，1:1）；控制一個 layer 或一個 render surface 時沒有（opacity 乘進那個的 quad）；opacity 0 的和它裡面的不畫、不 raster；並排的和巢狀的各一個 pass、在畫它的 pass 之前 | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::an_opacity layer_tree_host_impl::tests::an_effect_of_opacity_zero layer_tree_host_impl::tests::render_surfaces_side_by_side` |
 | compositor 的 render surface 的 clip：layer 的 clip 畫到它的 effect 的 clip 為止，effect 的 clip 和外面的在畫它的 quad 上；跳出 effect 的 clip 的 layer 讓它再往外；合成的圓角在畫它的 quad 上、layer 只帶最內層的；合成的軸對齊的 clip 在 render surface 的空間裡是 scissor、畫它的 quad 轉著；和它的軸對齊、不和外面的對齊的 clip 裁掉畫它的 quad | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::a_surfaces layer_tree_host_impl::tests::a_rounded_corner_effect layer_tree_host_impl::tests::a_clip_axis_alignment` |
 | 只平移小數像素的 render surface 是 document 的像素移動整數的像素：裡面的和畫它的 quad 都在整數像素上；多個 pass 一起守 Viz 的 quad 的上限，先畫的 pass 留著、root 最底下的先丟 | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::a_surface_only_moved layer_tree_host_impl::tests::a_frames_passes_keep` |
+| paint 交出 effect：opacity 底下的 canvas 是 layer、在那個 opacity 裡（交給 compositor）；filter 底下的沒有自成 layer 的（fixed 盒子在它的 containing block 裡），filter 照舊畫進 layer；layer 不畫交出去的 effect，畫更內層的 | `cargo test -p paint --test it -- layerize::a_canvas_under_opacity layerize::nothing_under_a_filter layerize::a_layer_doesnt_paint` |
+| paint 合成 effect：兩層圓角的外層一個 `RoundedCorner`；轉了不同角度的內層容器在外層 clip 的空間一個 `AxisAlignment`；轉過的 opacity 底下、只和 root 對齊的 clip，和轉過的 opacity 可能帶的、只和 layer 對齊的 clip，各一個 `AxisAlignment`（K3）；兩層圓角的 canvas | `cargo test -p paint --test it -- layerize::a_scroller_is_a_layer_under_rounded layerize::a_scroller_in_a_turned_one layerize::a_clip_under_an_opacity layerize::a_clip_over_an_opacity layerize::a_canvas_is_a_layer_under_rounded` |
+| renderer 建 compositor 的 effect：opacity（兩個 layer 在裡面）、合成的圓角（它的 clip 是那個圓角）、合成的軸對齊（它的 clip 是那個 clip 的外面一層），每個 layer 在它最內層的 | `cargo test -p renderer --lib -- compositing::tests::the_effects_around` |
+| 畫出來的：opacity 群組裡的 fixed 盒子重疊的地方只淡一次；opacity 底下捲過的捲動容器（背景和內容一起淡）；兩層圓角裡捲過的捲動容器；轉過、有圓角、捲過的捲動容器；opacity 底下的 canvas | `python3 scripts/test.py reftest effects/opacity-group-fixed.html effects/opacity-scroller.html effects/rounded-in-rounded-scroller.html transforms/scroller-turned-rounded.html effects/canvas-opacity.html` |
+| main thread 忙的時候滾輪照樣捲 opacity 底下的、兩層圓角裡的、轉過又有圓角的容器，之後點到捲進來的連結 | `cargo test -p browser --test it -- a_container_layer_in_a_render_surface` |
+| 在視窗裡：`about:demo` 轉過、有圓角、淡出的盒子，main thread 忙的時候照樣捲，之後點到捲進來的那一列 | `python3 scripts/test.py scenarios demo-turned`（`--window` 在真的視窗裡） |
 
 ## 做過的檢查
 
@@ -59,4 +65,19 @@
 - **設計的調整**（README 的「詳細設計」的 compositor）：effect 不另外帶合成的圓角，effect 的 clip 就是那個圓角的 clip；render surface 的 clip 是 effect 的 clip 和它裡面所有東西的 clip 的共同祖先（跳出 effect 的 clip 的 fixed 盒子）；在 compositor 的 effect 裡的 layer 的 damage 不照 clip 裁。
 - **mutation test**（`mutants-2a.toml`，20 個，全部抓到）：寫 spec 前補了 4 個測試：只平移小數像素的 render surface（沒有取整數抓不到）、並排和巢狀（分組的邏輯）、和它的軸對齊的 clip 裁它的 quad（沒有測試走到）、多個 pass 的上限；opacity 0 的測試改成看 raster 了幾個 tile（frame 的 resource 只有畫的，看不出「不畫的照樣 raster」）。抓到的：opacity 控制一個也有、合成的控制一個沒有、子 render surface 照它控制的數、opacity 0 照畫、opacity 0 裡面的照畫、不畫的照樣 raster、每個 layer 重開一個組、render surface 的 clip 不是 effect 的、不包住跳出的 layer、layer 的 clip 不停、只平移的不取整數、沒有 render surface 的 effect 不淡、畫它的 quad 不淡、不圓、不裁、不照它的軸裁、pass 的 id 和 root 的一樣、畫它的 quad 不在 effect 的地方、裡面的 layer 照 document 畫、多個 pass 各自用滿上限。
 - **跑過的**：`cargo test -p compositor -p renderer -p viz -p gfx` 全過（compositor 162、gfx 28、renderer 128、viz 93）；`cargo clippy -p compositor -p renderer -p viz --all-targets -- -D warnings`；`sanity.py` 的 numerics、deps、spans、boundary、unsafe、tests、docs。compositor 畫 frame 的那一段整個改寫了，所以也跑了 `python3 scripts/test.py reftest`（156，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）：沒有 effect 交給 compositor 時畫出來和以前一樣。
+
+### 第 2b 段（2026-11-29 到 11-30，Linux）
+
+- **決定**：第 9 條（轉過的圓角用它的空間的 render surface，第 4 條只剩 `clip-path`）、第 10 條（K3：有條件的 render surface 底下的 clip 照 Blink 保守地判斷，加上裁 quad）。
+- **新的測試**：paint 的 `layerize::` 5 個（filter 底下沒有自成的 layer、layer 不畫交出去的 effect、轉過的 opacity 底下的 clip、轉過的 opacity 可能帶的 clip，canvas 在 opacity 裡的改寫）；renderer 的 `compositing::tests::the_effects_around_the_layers_are_the_compositors`；reftest 5 份（`effects/opacity-group-fixed`、`opacity-scroller`、`rounded-in-rounded-scroller`、`canvas-opacity`，`transforms/scroller-turned-rounded`）；browser 的 `a_container_layer_in_a_render_surface_scrolls_while_script_keeps_the_main_thread_busy`；`about:demo` 和 `pages/turned.html` 的轉過的盒子加上圓角和 opacity（情境 `demo-turned`）。
+- **改了的測試**：原本拿「opacity」「兩層圓角」「轉過的圓角」當「不成為 layer」的例子的（paint 的 layerize、hit test、raster invalidation，renderer 的 compositing、frame view），opacity 改成 `filter: opacity(…)`（畫出來一樣、第 3 段之前照樣不成為 layer；第 3 段要再看），圓角的改成成為 layer、再看合成了哪些 effect；sticky 的 `faded` 改成 filter（`unscrolled` 要一個 compositor 不移動的）。
+- **找到的事**：
+  - 第 2 段開始前在 `docs/limitations.md` 加的那一條（fixed 盒子在祖先的 filter 底下自成 layer）不成立：`filter` 讓它成為 fixed 後代的 containing block，machopo 也這樣做，fixed 盒子跟著它捲動；刪掉那一條。`handed_effects` 本來排除 filter 的那段也因此走不到（filter 底下沒有自成的 layer），拿掉了。
+  - 寫 K3 的測試時一度以為分析錯了：opacity 底下有一般的內容時，那個 layer 的 clip 是 root 的（裡面的 clip 畫進 layer），opacity 的組因此在 root 的 clip，轉過的 clip 在 layer 的 quad 上、裁 quad 就對，不必合成；測試改成 opacity 底下只有 canvas（它們的 clip 都是那個轉過的 clip）。
+- **mutation test**（`mutants-2b.toml`，16 個，最後都抓到）：寫 spec 前補了 4 個測試（filter 底下、layer 不畫交出去的 effect、K3 的兩個方向），renderer 的測試加上合成的軸對齊 effect 的 clip。第一輪 3 個沒抓到，都補了測試：只在 canvas 上的 opacity（測試的 canvas 有邊框，effect 本來就跨兩個 layer）、不在交出去的 effect 的邊界切 layer（測試的頁面裡 effect 前後剛好換了 layer 的種類）、effect 的組不包住它的 layer 的 clip（寫 K3 的測試時第一個版本正是這種情況，留下來當它的測試）；第二輪「不切 layer」還沒抓到是 spec 指定了 renderer 的測試，改成 paint 的之後抓到。抓到的：跨兩個 layer 的不交、canvas 上的不交、不切、layer 畫交出去的 effect、filter 底下可以是 layer、組不包住 layer 的 clip、圓角不合成、軸對齊不合成、圓角照 bearer 裁、opacity 的 render surface 不算可能的 target、不算可能的 bearer、每個 layer 各自的 effect、交出去的 opacity 不要 render surface、合成的軸對齊的 clip 是那個 clip、合成的圓角的 clip 是外面一層、compositor 的組不包住 layer 的 clip。
+- **k**（第 5 條）：暫時在 aggregator 記下每個 client 每個 frame 用掉幾倍（沒有留下），跑情境 102 次和 reftest 161 個：64 個 frame 有 pass，最多 1.66 倍（`about:demo` 的轉過的盒子），其次 1 倍（分頁的圓角）和以下；k 定為 8。
+- **WPT**：`css/css-transforms css/css-backgrounds css/css-masking css/css-overflow css/css-position css/filter-effects html/canvas css/css-color css/compositing css/cssom-view css/css-contain`（3290 個測試、28086 個 check），0 個非預期的結果。
+- **reftest**：`python3 scripts/test.py reftest`（161，0 個非預期的結果：原本的 156 個和新的 5 個；`opacity-group-fixed` 原本差 65）。
+- **第 2 段做完時**：`cargo fmt --check`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans；`cargo clippy --workspace --all-targets -- -D warnings` 第一次抓到 `composited_effects` 裡的 `at - 1`、`at + 1`（整數運算的規則），改成 `checked_sub`、`saturating_add`。`cargo test --workspace --no-fail-fast` 第一次 5232 通過、1 失敗：browser 的 `scrolling_a_container_layer_rasters_nothing_again` 拿 opacity 當不成為 layer 的例子，改成 filter，opacity 的改成成為 layer、捲動不重新 raster；改了之後 5231 通過、2 失敗，都是 shell 的時序：`devtools_log::a_new_window_a_click_doesnt_open_is_logged_at_the_document`（RFC 0132 記下的），和 `script::an_idle_period_ends_at_the_next_frame_once_frames_are_drawn`（`load` 之後 100 ms 要求 idle callback，假設那時沒有 frame 在畫；整個 workspace 一起跑、機器很忙時 load 的 frame 還在畫，idle period 被截到下一個 frame，第一個值是 `false`；頁面沒有 effect，畫 frame 的結果和改動前一樣），兩個單獨跑三次都過，idle 的那個單獨跑 20 次都過。
+- **第 2 段的驗收**：`python3 scripts/test.py reftest`（161，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過），看過 `demo-turned` 的截圖（轉過、有圓角、淡出的盒子：圓角平滑，邊框沿著圓角，捲過的列裁在圓角矩形裡）。
 

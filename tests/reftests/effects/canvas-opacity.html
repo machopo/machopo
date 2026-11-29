@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>A canvas under an opacity over it alone is a layer of its own, its quad faded (no render surface for one layer); as painted (WPT has none of a canvas a layer under an opacity)</title>
+<link rel="match" href="canvas-opacity-ref.html">
+<meta name="fuzzy" content="maxDifference=0-2;totalPixels=0-2000">
+<style>html, body { margin: 0 } canvas { display: block }</style>
+<div style="position: absolute; left: 50px; top: 50px; opacity: 0.5"><canvas id="c" width="40" height="20"></canvas></div>
+<script>
+  const c = document.getElementById("c").getContext("2d");
+  c.fillStyle = "green";
+  c.fillRect(0, 0, 20, 20);
+  c.fillStyle = "blue";
+  c.fillRect(20, 0, 20, 20);
+</script>

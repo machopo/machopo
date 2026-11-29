@@ -59,6 +59,10 @@ pub struct PendingLayer {
     pub fixed: bool,
     /// Indices into the artifact's chunks.
     pub chunks: Range<usize>,
+    /// The innermost effect handed to the compositor its chunks are in
+    /// (the root's if none): it and those around it are the compositor's;
+    /// those inside it are painted into the layer.
+    pub effect: EffectNodeId,
     /// Where the layer is in its space (see [`layerize`]), snapped to device
     /// pixels like what is painted in it, so its content lands on the
     /// pixel grid in the layer as in the document.
@@ -79,16 +83,11 @@ pub struct CanvasLayer {
 
 /// Whether content under `transform`, `effect` and `clip` can be a layer of
 /// its own: its space not flattened (a layer scaled to nothing isn't
-/// drawn), no opacity on it or around it, and each clip one the
-/// compositor draws without a render surface (its `PropertyTrees::
-/// draw_clips`; Blink asks cc for one, `kClipAxisAlignment` or
-/// `kRoundedCorner`, for the rest): a rect on the root's axes (Viz's
-/// scissor) or, around the layer, on its axes (its quads cut to it), the
-/// two found as the compositor finds them (the matrices multiplied, no
-/// inverse taken); at most one rounded clip, on the root's axes (Viz cuts
-/// a layer's quads to one, Chromium's fast rounded corners; more would
-/// need a render surface with a mask, which machopo doesn't have); and no
-/// path clip (Blink makes a mask layer for one, `SynthesizedClip`).
+/// drawn), no filter on it or around it (the compositor draws none), and no
+/// path clip around it (Blink makes a mask layer for one,
+/// `SynthesizedClip`). Any other clip the compositor draws, with an effect
+/// synthesized where it needs a render surface ([`composited_effects`]),
+/// as an opacity around it is handed to it ([`layerize`]).
 pub(crate) fn can_be_layer(
     trees: &PropertyTrees,
     transform: TransformNodeId,
@@ -104,30 +103,15 @@ pub(crate) fn can_be_layer(
     if !to_root(transform).is_some_and(|to| to.is_invertible()) {
         return false;
     }
-    let mut rounded = 0_u32;
-    for id in trees.clip_chain(clip) {
-        let node = &trees.clip[id.0];
-        // The compositor's clips are rounded rects: what a path clips is
-        // painted into the layer it is in, its clip with it.
-        if node.paths.is_some() {
-            return false;
-        }
-        let keeps_root = to_root(node.transform).is_some_and(|to| to.preserves_2d_axis_alignment());
-        if node.is_rounded() {
-            rounded = rounded.saturating_add(1);
-            if !keeps_root {
-                return false;
-            }
-        } else if node.rect.is_some()
-            && !keeps_root
-            && !trees
-                .to_ancestor(transform, node.transform)
-                .is_some_and(|to| to.preserves_2d_axis_alignment())
-        {
-            return false;
-        }
-    }
-    trees.effect_chain(effect).is_empty() && rounded <= 1
+    let paths = trees
+        .clip_chain(clip)
+        .iter()
+        .any(|id| trees.clip[id.0].paths.is_some());
+    let filtered = trees
+        .effect_chain(effect)
+        .iter()
+        .any(|id| trees.effect[id.0].filter.is_some());
+    !paths && !filtered
 }
 
 /// For each scroll node, whether its container becomes a layer: something
@@ -273,6 +257,7 @@ pub fn layerize(
         sticky: None,
         fixed: false,
         chunks: 0..0,
+        effect: EffectNodeId(0),
         bounds: RectF::default(),
         canvas: None,
     }];
@@ -304,11 +289,14 @@ pub fn layerize(
                 sticky,
                 fixed,
                 chunks: index..next,
+                effect: EffectNodeId(0),
                 bounds: RectF::default(),
                 canvas,
             }),
         }
     }
+    let handed = handed_effects(artifact, trees, &layers);
+    let mut layers = split_at_effects(artifact, trees, layers, &handed);
     let dsf = artifact.device_scale_factor;
     let root = TransformNodeId(0);
     for (index, layer) in layers.iter_mut().enumerate() {
@@ -354,6 +342,324 @@ pub fn layerize(
         layer.bounds = crate::snap(bounds, dsf);
     }
     layers
+}
+
+/// For each effect, whether it is handed to the compositor (Blink's
+/// effects `Layerizer::DecompositeEffect` doesn't paint into a layer): one
+/// whose chunks are in two layers or more, which only the compositor can
+/// draw as a group, or in a canvas's (a texture, with no effect painted
+/// in). Those around one handed are handed too (they have its chunks), so
+/// what is handed runs from the root. None with a filter, or in one, which
+/// the compositor doesn't draw yet: nothing under one is a layer of its own
+/// ([`can_be_layer`]; a fixed box in one is in its containing block).
+fn handed_effects(
+    artifact: &PaintArtifact,
+    trees: &PropertyTrees,
+    layers: &[PendingLayer],
+) -> Vec<bool> {
+    let mut first: Vec<Option<usize>> = vec![None; trees.effect.len()];
+    let mut spans = vec![false; trees.effect.len()];
+    for (index, layer) in layers.iter().enumerate() {
+        for chunk in &artifact.chunks[layer.chunks.clone()] {
+            let mut effect = chunk.state.effect;
+            while let Some(parent) = trees.effect[effect.0].parent {
+                match first[effect.0] {
+                    None => first[effect.0] = Some(index),
+                    Some(at) if at != index => spans[effect.0] = true,
+                    Some(_) => {}
+                }
+                if layer.canvas.is_some() {
+                    spans[effect.0] = true;
+                }
+                effect = parent;
+            }
+        }
+    }
+    let mut handed = spans;
+    if let Some(root) = handed.first_mut() {
+        *root = false;
+    }
+    handed
+}
+
+/// The innermost effect `handed` has around `effect` (the root if none).
+fn innermost_handed(
+    trees: &PropertyTrees,
+    handed: &[bool],
+    mut effect: EffectNodeId,
+) -> EffectNodeId {
+    while !handed[effect.0] {
+        match trees.effect[effect.0].parent {
+            Some(parent) => effect = parent,
+            None => return effect,
+        }
+    }
+    effect
+}
+
+/// `layers` split where the innermost effect `handed` has around their
+/// chunks changes: a layer is in one, and its edges are the group's.
+fn split_at_effects(
+    artifact: &PaintArtifact,
+    trees: &PropertyTrees,
+    layers: Vec<PendingLayer>,
+    handed: &[bool],
+) -> Vec<PendingLayer> {
+    let mut out = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let mut start = layer.chunks.start;
+        let mut current: Option<EffectNodeId> = None;
+        for index in layer.chunks.clone() {
+            let effect = innermost_handed(trees, handed, artifact.chunks[index].state.effect);
+            match current {
+                Some(at) if at != effect => {
+                    out.push(PendingLayer {
+                        chunks: start..index,
+                        effect: at,
+                        ..layer.clone()
+                    });
+                    start = index;
+                    current = Some(effect);
+                }
+                Some(_) => {}
+                None => current = Some(effect),
+            }
+        }
+        out.push(PendingLayer {
+            chunks: start..layer.chunks.end,
+            effect: current.unwrap_or(EffectNodeId(0)),
+            ..layer
+        });
+    }
+    out
+}
+
+/// An effect the compositor draws a layer in: one handed to it, or one
+/// synthesized at a clip around the layer that it can't draw on what the
+/// layer, or a render surface around it, is drawn into (Blink's
+/// `PropertyTreeManager::SynthesizeCcEffectsForClipsIfNeeded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompositedEffect {
+    Effect(EffectNodeId),
+    /// A render surface in the clip's space, the clip drawn in it, where it
+    /// keeps the axes (`kClipAxisAlignment`); rounded, its quads' rounded
+    /// clip.
+    AxisAlignment(ClipNodeId),
+    /// A render surface whose quad is cut to the rounded clip, so that the
+    /// quads inside may have one of their own (`kRoundedCorner`).
+    RoundedCorner(ClipNodeId),
+}
+
+/// For each of `layers`, the effects the compositor draws it in, the
+/// outermost first: those handed to it, and those synthesized at its clips
+/// (the compositor's, from its clip out). Each clip of a layer is drawn on
+/// one quad (the layer's, or a render surface's around it, its bearer)
+/// into one pass (its target): a rect where it keeps the axes of every
+/// target it may be drawn into, or of every bearer that may have it (its
+/// quads cut to it in its space); a rounded one where it keeps the
+/// target's, one to a bearer. Which it is may be one of two: the
+/// compositor drops the render surface of an opacity over one layer or
+/// surface (Blink's conditional reason), which paint doesn't know, so
+/// both count (Blink's `EffectStateMayBe2dAxisMisalignedToRenderSurface`).
+/// Any other clip gets an effect of its own space, and each rounded one
+/// but the innermost an effect whose quad has it.
+pub fn composited_effects(
+    trees: &PropertyTrees,
+    layers: &[PendingLayer],
+) -> Vec<Vec<CompositedEffect>> {
+    // Each handed effect's clip as the compositor groups it: around its
+    // own and all in it, layers and effects (its `render_surfaces`), each
+    // effect after those it is in.
+    let mut grouped: Vec<ClipNodeId> = trees.effect.iter().map(|e| e.output_clip).collect();
+    for layer in layers {
+        let clip = layer.clip(trees);
+        for effect in trees.effect_chain(layer.effect) {
+            grouped[effect.0] = trees.common_clip(grouped[effect.0], clip);
+        }
+    }
+    let handed: Vec<bool> = {
+        let mut handed = vec![false; trees.effect.len()];
+        for layer in layers {
+            for effect in trees.effect_chain(layer.effect) {
+                handed[effect.0] = true;
+            }
+        }
+        handed
+    };
+    for index in (1..trees.effect.len()).rev() {
+        if !handed[index] {
+            continue;
+        }
+        if let Some(parent) = trees.effect[index].parent.filter(|p| handed[p.0]) {
+            grouped[parent.0] = trees.common_clip(grouped[parent.0], grouped[index]);
+        }
+    }
+    layers
+        .iter()
+        .map(|layer| layer_effects(trees, &grouped, layer))
+        .collect()
+}
+
+/// What a layer's clips and effects are, from the outside in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Around {
+    Clip(ClipNodeId),
+    Effect(CompositedEffect),
+}
+
+/// The space a clip is drawn into, or on: the root's, or a node's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Space {
+    Root,
+    Node(TransformNodeId),
+}
+
+/// The effects of `layer` ([`composited_effects`]), each handed effect's
+/// clip as the compositor groups it in `grouped`.
+fn layer_effects(
+    trees: &PropertyTrees,
+    grouped: &[ClipNodeId],
+    layer: &PendingLayer,
+) -> Vec<CompositedEffect> {
+    let clips = trees.clip_chain(layer.clip(trees));
+    let effects = trees.effect_chain(layer.effect);
+    let rounded: Vec<ClipNodeId> = clips
+        .iter()
+        .copied()
+        .filter(|c| trees.clip[c.0].is_rounded())
+        .collect();
+    // Each rounded clip but the innermost, on a render surface's quad.
+    let outer_rounded = rounded.split_last().map_or(&[][..], |(_, outer)| outer);
+    // Each handed effect after its clip, those at the root's first; a
+    // synthesized rounded one right after its clip, around the effects
+    // there.
+    let mut items: Vec<Around> = Vec::new();
+    let mut next = effects.iter().peekable();
+    while let Some(&&effect) = next.peek() {
+        if grouped[effect.0] != ClipNodeId(0) {
+            break;
+        }
+        items.push(Around::Effect(CompositedEffect::Effect(effect)));
+        next.next();
+    }
+    for &clip in &clips {
+        items.push(Around::Clip(clip));
+        if outer_rounded.contains(&clip) {
+            items.push(Around::Effect(CompositedEffect::RoundedCorner(clip)));
+        }
+        while let Some(&&effect) = next.peek() {
+            if grouped[effect.0] != clip {
+                break;
+            }
+            items.push(Around::Effect(CompositedEffect::Effect(effect)));
+            next.next();
+        }
+    }
+    // Any whose clip isn't around the layer's (none: it is around all in
+    // the effect): innermost.
+    for &effect in next {
+        items.push(Around::Effect(CompositedEffect::Effect(effect)));
+    }
+    let space_of = |effect: CompositedEffect| match effect {
+        CompositedEffect::Effect(e) => trees.effect[e.0].transform,
+        CompositedEffect::AxisAlignment(c) | CompositedEffect::RoundedCorner(c) => {
+            trees.clip[c.0].transform
+        }
+    };
+    let definite = |effect: CompositedEffect| !matches!(effect, CompositedEffect::Effect(_));
+    let layer_space = layer.transform(trees);
+    // Until no clip needs an effect of its own space: one synthesized
+    // changes what is drawn into it and what bears it, outside and inside.
+    loop {
+        let mut synthesize = None;
+        for (at, item) in items.iter().enumerate() {
+            let Around::Clip(clip) = *item else {
+                continue;
+            };
+            let node = &trees.clip[clip.0];
+            let synthesized = Around::Effect(CompositedEffect::AxisAlignment(clip));
+            if at.checked_sub(1).and_then(|before| items.get(before)) == Some(&synthesized) {
+                continue;
+            }
+            // The targets it may be drawn into: out to the first render
+            // surface sure to be one, those that may be on the way.
+            let mut targets = Vec::new();
+            let mut sure = false;
+            for item in items[..at].iter().rev() {
+                if let Around::Effect(effect) = *item {
+                    targets.push(Space::Node(space_of(effect)));
+                    if definite(effect) {
+                        sure = true;
+                        break;
+                    }
+                }
+            }
+            if !sure {
+                targets.push(Space::Root);
+            }
+            // The bearers it may be on: in to the first sure to be one.
+            let mut bearers = Vec::new();
+            sure = false;
+            for item in items.get(at.saturating_add(1)..).unwrap_or_default() {
+                if let Around::Effect(effect) = *item {
+                    bearers.push(space_of(effect));
+                    if definite(effect) {
+                        sure = true;
+                        break;
+                    }
+                }
+            }
+            if !sure {
+                bearers.push(layer_space);
+            }
+            let in_targets = targets
+                .iter()
+                .all(|&target| keeps_axes(trees, node.transform, target));
+            let on_bearers = !node.is_rounded()
+                && bearers.iter().all(|&bearer| {
+                    trees
+                        .to_ancestor(bearer, node.transform)
+                        .is_some_and(|to| to.preserves_2d_axis_alignment())
+                });
+            if !in_targets && !on_bearers {
+                synthesize = Some((at, clip));
+                break;
+            }
+        }
+        match synthesize {
+            Some((at, clip)) => {
+                items.insert(at, Around::Effect(CompositedEffect::AxisAlignment(clip)))
+            }
+            None => break,
+        }
+    }
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Around::Effect(effect) => Some(effect),
+            Around::Clip(_) => None,
+        })
+        .collect()
+}
+
+/// Whether `node`'s space keeps the axes of `space`, as the compositor
+/// maps a clip into what it is drawn into (its `PropertyTrees::to_space`):
+/// the matrices up to it multiplied, else through the root's.
+fn keeps_axes(trees: &PropertyTrees, node: TransformNodeId, space: Space) -> bool {
+    let root = TransformNodeId(0);
+    let to_root = |node: TransformNodeId| {
+        trees
+            .to_ancestor(node, root)
+            .map(|to| trees.transform[root.0].matrix.then(&to))
+    };
+    let to = match space {
+        Space::Root => to_root(node),
+        Space::Node(target) => trees.to_ancestor(node, target).or_else(|| {
+            let from = to_root(target)?.inverse()?;
+            Some(from.then(&to_root(node)?))
+        }),
+    };
+    to.is_some_and(|to| to.preserves_2d_axis_alignment())
 }
 
 /// What `chunks` (of a layer in `space`) paint, there: each item's visual
@@ -484,6 +790,7 @@ impl PendingLayer {
         LayerSpace {
             transform: self.transform(trees),
             clip: self.clip(trees),
+            effect: self.effect,
             origin: gfx::PointF::new(self.bounds.x, self.bounds.y),
         }
     }

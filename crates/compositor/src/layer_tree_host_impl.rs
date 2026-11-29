@@ -1802,26 +1802,31 @@ fn render_surfaces(tree: &LayerTreeImpl) -> Vec<Group> {
             group.items.push(Item::Layer(index));
         }
     }
-    // Each render surface's clip: around its effect's and all in it; a
-    // group's children come after it.
+    // Each render surface's clip: around its effect's and all in it, the
+    // layers and the effects, whether those have render surfaces or not
+    // (paint's `composited_effects` finds it so, not knowing which do).
     let trees = &tree.property_trees;
-    for index in (1..groups.len()).rev() {
-        let Some(group) = groups.get(index) else {
+    let mut grouped: Vec<ClipNodeId> = effects.iter().map(|node| node.clip).collect();
+    for layer in &tree.layers {
+        let properties = layer.properties();
+        let mut at = Some(properties.effect);
+        while let Some(effect) = at {
+            if let Some(clip) = grouped.get_mut(effect.0) {
+                *clip = trees.common_clip(*clip, properties.clip);
+            }
+            at = effects.get(effect.0).and_then(|node| node.parent);
+        }
+    }
+    for (index, node) in effects.iter().enumerate().skip(1).rev() {
+        let (Some(inner), Some(parent)) = (grouped.get(index).copied(), node.parent) else {
             continue;
         };
-        let mut clip = effects
-            .get(group.effect.0)
-            .map_or(ClipNodeId::default(), |node| node.clip);
-        for item in &group.items {
-            let inner = match *item {
-                Item::Layer(layer) => tree.layers.get(layer).map(|l| l.properties().clip),
-                Item::Surface(child) => groups.get(child).map(|g| g.clip),
-            };
-            if let Some(inner) = inner {
-                clip = trees.common_clip(clip, inner);
-            }
+        if let Some(clip) = grouped.get_mut(parent.0) {
+            *clip = trees.common_clip(*clip, inner);
         }
-        if let Some(group) = groups.get_mut(index) {
+    }
+    for group in groups.iter_mut().skip(1) {
+        if let Some(&clip) = grouped.get(group.effect.0) {
             group.clip = clip;
         }
     }

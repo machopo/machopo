@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use compositor_paint::PaintOp;
 use gfx::{NodeId, RectF, SizeF, Transform};
 use layout::BoxFragment;
-use paint::{ClipNodeId, PaintArtifact, PendingLayer, PrePaint, ScrollNodeId, TransformNodeId};
+use paint::{
+    ClipNodeId, EffectNodeId, PaintArtifact, PendingLayer, PrePaint, ScrollNodeId, TransformNodeId,
+};
 
 use crate::page;
 
@@ -83,12 +85,12 @@ fn a_translated_scroller_is_a_layer_between_what_is_before_and_after_it() {
     );
 }
 
-/// A scroller the compositor can't draw on its own: under an opacity (a
-/// group of its own), a path clip, or with nothing to scroll.
+/// A scroller the compositor can't draw on its own: under a filter (it
+/// draws none), a path clip, or with nothing to scroll.
 #[test]
 fn scrollers_under_an_effect_or_a_path_clip_stay_painted() {
     for style in [
-        "opacity: 0.5",
+        "filter: opacity(0.5)",
         // The compositor's clips are rounded rects.
         "clip-path: inset(0px)",
         // Nothing to scroll.
@@ -114,6 +116,7 @@ fn scrollers_under_an_effect_or_a_path_clip_stay_painted() {
                 sticky: None,
                 fixed: false,
                 chunks: 0..p.artifact.chunks.len(),
+                effect: EffectNodeId(0),
                 bounds: RectF::new(0.0, 0.0, document.width, document.height),
                 canvas: None,
             }],
@@ -138,6 +141,9 @@ fn a_scroller_turned_or_scaled_is_a_layer() {
         "transform: skewX(20deg)",
         "transform: scale(1.5) rotate(90deg); border-radius: 10px",
         "transform: scale(2); border-radius: 10px",
+        // Its rounded clip off the root's axes: drawn in a render surface
+        // of its space (an effect synthesized at it).
+        "transform: rotate(30deg); border-radius: 10px",
     ] {
         let p = scroller(style);
         assert_eq!(paint::composited_scrollers(&p.pre.trees), [true], "{style}");
@@ -152,10 +158,7 @@ fn a_scroller_turned_or_scaled_is_a_layer() {
             "{style}"
         );
     }
-    for style in [
-        "transform: scale(0, 1)",
-        "transform: rotate(30deg); border-radius: 10px",
-    ] {
+    for style in ["transform: scale(0, 1)", "filter: blur(1px)"] {
         let p = scroller(style);
         assert_eq!(
             paint::composited_scrollers(&p.pre.trees),
@@ -165,9 +168,11 @@ fn a_scroller_turned_or_scaled_is_a_layer() {
     }
 }
 
-/// A scroller in a turned scroller: turned with it, the outer one's clip is
-/// on its axes too (around it), and it is a layer; turned another way,
-/// neither the outer clip's axes nor the root's are its, and it isn't.
+/// A scroller in a turned scroller is a layer: turned with it, the outer
+/// one's clip is on its axes too (its quads cut to it); turned another
+/// way, neither the outer clip's axes nor the root's are its, and the
+/// clip is drawn in a render surface of its own space, an effect
+/// synthesized at it.
 #[test]
 fn a_scroller_in_a_turned_one_is_a_layer_turned_with_it() {
     let page = |inner: &str| {
@@ -175,19 +180,29 @@ fn a_scroller_in_a_turned_one_is_a_layer_turned_with_it() {
             "<style>html, body {{ margin: 0 }}</style>
              <div style='width: 200px; height: 150px; overflow: auto; transform: rotate(30deg)'>
                <div style='width: 100px; height: 100px; overflow: auto; {inner}'>
-                 <div style='height: 300px'></div>
+                 <div style='height: 300px; background: blue'></div>
                </div>
                <div style='height: 300px'></div>
              </div>"
         ))
     };
+    let effects = |p: &Painted| {
+        let layers = layers_of(p);
+        let inner = layers
+            .iter()
+            .position(|l| l.scroller == Some(ScrollNodeId(1)))
+            .unwrap_or_else(|| panic!("the inner scroller's layer: {layers:#?}"));
+        paint::composited_effects(&p.pre.trees, &layers)[inner].clone()
+    };
+    let with = page("");
+    assert_eq!(paint::composited_scrollers(&with.pre.trees), [true, true]);
+    assert_eq!(effects(&with), []);
+    let other = page("transform: rotate(15deg)");
+    assert_eq!(paint::composited_scrollers(&other.pre.trees), [true, true]);
+    let outer_clip = other.pre.trees.scroll(ScrollNodeId(0)).overflow_clip;
     assert_eq!(
-        paint::composited_scrollers(&page("").pre.trees),
-        [true, true]
-    );
-    assert_eq!(
-        paint::composited_scrollers(&page("transform: rotate(15deg)").pre.trees),
-        [true, false]
+        effects(&other),
+        [paint::CompositedEffect::AxisAlignment(outer_clip)]
     );
 }
 
@@ -216,6 +231,7 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
             sticky: None,
             fixed: false,
             chunks: 0..0,
+            effect: EffectNodeId(0),
             bounds: RectF::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height),
             canvas: None,
         }]
@@ -340,9 +356,9 @@ fn the_layer_after_a_scroller_is_what_its_clips_and_transforms_leave() {
             1.0,
         )
     };
-    // Clipped to 100px: the 2000px inside doesn't count. (With opacity, so
-    // it isn't a layer of its own.)
-    let clipped = "height: 100px; overflow: hidden; opacity: 0.9";
+    // Clipped to 100px: the 2000px inside doesn't count. (With a filter,
+    // so it isn't a layer of its own.)
+    let clipped = "height: 100px; overflow: hidden; filter: opacity(0.9)";
     assert_eq!(after(clipped), RectF::new(0.0, 0.0, 256.0, 256.0));
     // Moved down a tile and more.
     let moved = after(&format!("{clipped}; transform: translate(0, 300px)"));
@@ -426,20 +442,45 @@ fn fixed_content_is_a_layer_of_its_own() {
     );
 }
 
+/// A scroller is a layer under rounded clips: its quads cut to the
+/// innermost; each one around it the quad of a render surface of an effect
+/// synthesized at it (a quad takes one).
 #[test]
-fn a_scroller_is_a_layer_under_one_rounded_clip_not_two() {
+fn a_scroller_is_a_layer_under_rounded_clips() {
     // Its own rounded clip: Viz cuts its quads to it.
     let p = scroller("border-radius: 10px");
     assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
-    // In another rounded clip as well: two would need a render surface.
+    let layers = layers_of(&p);
+    assert!(
+        paint::composited_effects(&p.pre.trees, &layers)
+            .iter()
+            .all(|effects| effects.is_empty())
+    );
+    // In another rounded clip as well: an effect at that one.
     let p = paint_html(
         "<div style='width: 200px; height: 200px; overflow: hidden; border-radius: 20px'>
            <div style='height: 100px; overflow: auto; border-radius: 10px'>
-             <div style='height: 300px'></div>
+             <div style='height: 300px; background: blue'></div>
            </div>
          </div>",
     );
-    assert_eq!(paint::composited_scrollers(&p.pre.trees), [false, false]);
+    assert_eq!(paint::composited_scrollers(&p.pre.trees), [false, true]);
+    let layers = layers_of(&p);
+    let content = layers
+        .iter()
+        .position(|l| l.scroller == Some(ScrollNodeId(1)))
+        .expect("the scroller's layer");
+    let outer = p
+        .pre
+        .trees
+        .clip_chain(p.pre.trees.scroll(ScrollNodeId(1)).overflow_clip)
+        .into_iter()
+        .find(|&c| p.pre.trees.clip[c.0].is_rounded())
+        .expect("the outer rounded clip");
+    assert_eq!(
+        paint::composited_effects(&p.pre.trees, &layers)[content],
+        [paint::CompositedEffect::RoundedCorner(outer)]
+    );
     // A rounded clip around a square scroller is the one.
     let p = paint_html(
         "<div style='width: 200px; height: 200px; overflow: hidden; border-radius: 20px'>
@@ -516,11 +557,36 @@ fn a_canvas_is_a_layer_of_its_own_between_what_is_before_and_after_it() {
     assert_eq!(layers.len(), 3, "{layers:?}");
 }
 
-/// Under opacity, or flattened, a canvas is painted into the page: the
-/// compositor draws no group, and nothing scaled to nothing.
+/// Under an opacity, a canvas is a layer in it, the opacity the
+/// compositor's (handed to it: a texture has no effect painted in).
+/// Flattened, or filtered, it is painted into the page: nothing scaled to
+/// nothing is drawn, and the compositor draws no filter.
 #[test]
-fn a_canvas_under_opacity_or_flattened_is_painted_into_the_page() {
-    for style in ["opacity: 0.5", "transform: scale(0)"] {
+fn a_canvas_under_opacity_is_a_layer_flattened_or_filtered_painted() {
+    let p = canvas("opacity: 0.5");
+    let layers = layers_of(&p);
+    let index = layers
+        .iter()
+        .position(|layer| layer.canvas.is_some())
+        .expect("a canvas layer");
+    let effect = p.artifact.chunks[layers[index].chunks.start].state.effect;
+    assert_eq!(layers[index].effect, effect);
+    assert_eq!(p.pre.trees.effect[effect.0].opacity, 0.5);
+    assert_eq!(
+        paint::composited_effects(&p.pre.trees, &layers)[index],
+        [paint::CompositedEffect::Effect(effect)]
+    );
+    // On the canvas alone (no border painted around it): handed all the
+    // same, its layer a texture.
+    let alone =
+        paint_canvases("<canvas width=20 height=10 style='display: block; opacity: 0.5'></canvas>");
+    let layers = layers_of(&alone);
+    let index = layers
+        .iter()
+        .position(|layer| layer.canvas.is_some())
+        .expect("a canvas layer");
+    assert_ne!(layers[index].effect, EffectNodeId(0));
+    for style in ["transform: scale(0)", "filter: blur(1px)"] {
         let p = canvas(style);
         let layers = layers_of(&p);
         assert!(layers.iter().all(|layer| layer.canvas.is_none()), "{style}");
@@ -586,10 +652,10 @@ fn a_canvas_in_a_scroller_layer_scrolls_with_it() {
     assert!(under);
 }
 
-/// A canvas under one rounded clip (its own `border-radius`) is a layer,
-/// under two it is painted into the page.
+/// A canvas under a rounded clip (its own `border-radius`) is a layer,
+/// cut to it; under two as well, the outer one on a render surface's quad.
 #[test]
-fn a_canvas_is_a_layer_under_one_rounded_clip_not_two() {
+fn a_canvas_is_a_layer_under_rounded_clips() {
     let rounded = paint_canvases(
         "<canvas width=20 height=10 style='display: block; border-radius: 5px'></canvas>",
     );
@@ -606,7 +672,20 @@ fn a_canvas_is_a_layer_under_one_rounded_clip_not_two() {
            <canvas width=20 height=10 style='display: block; border-radius: 5px'></canvas>
          </div>",
     );
-    assert!(layers_of(&two).iter().all(|layer| layer.canvas.is_none()));
+    let layers = layers_of(&two);
+    let index = layers
+        .iter()
+        .position(|layer| layer.canvas.is_some())
+        .expect("a canvas layer");
+    let effects = paint::composited_effects(&two.pre.trees, &layers);
+    assert!(
+        matches!(
+            effects[index][..],
+            [paint::CompositedEffect::RoundedCorner(_)]
+        ),
+        "{:?}",
+        effects[index]
+    );
 }
 
 /// A fixed box a `transform` around it contains scrolls with it: it is
@@ -657,14 +736,15 @@ const STICKY: &str = "<style>html, body { margin: 0 } .s { position: sticky; top
      <div class=c><div class=s id=layer></div><div class=tall></div></div>
      <div class=c style='opacity: 0.5'><div class=s id=painted></div><div class=tall></div></div>
      <div class=c><div class=s id=still></div></div>
-     <div style='opacity: 0.5; height: 1000px'><div class=s id=faded></div></div>
+     <div style='filter: opacity(0.5); height: 1000px'><div class=s id=faded></div></div>
      <div style='position: fixed; top: 0; height: 50px; width: 50px'><div class=s id=fixed></div></div>
      <div style='height: 2000px'></div>";
 
 /// The compositor moves a sticky box in the main frame's viewport or in a
-/// container that is a layer, if what is in it can be a layer; not one in a
-/// container painted with what is around it (under an opacity, or with
-/// nothing to scroll), under an opacity, or in a box fixed to the viewport.
+/// container that is a layer (under an opacity too, which is handed to
+/// it), if what is in it can be a layer; not one in a container painted
+/// with what is around it (with nothing to scroll), under a filter, or in a
+/// box fixed to the viewport.
 #[test]
 fn the_compositor_moves_the_sticky_boxes_that_can_be_layers() {
     let p = paint_html(STICKY);
@@ -673,7 +753,7 @@ fn the_compositor_moves_the_sticky_boxes_that_can_be_layers() {
         [
             ("viewport".into(), true),
             ("layer".into(), true),
-            ("painted".into(), false),
+            ("painted".into(), true),
             ("still".into(), false),
             ("faded".into(), false),
             ("fixed".into(), false),
@@ -856,5 +936,199 @@ fn a_sticky_layer_is_under_the_clips_around_it() {
     assert_eq!(
         trees.clip[clip.0].rect,
         Some(RectF::new(0.0, 0.0, 800.0, 300.0))
+    );
+}
+
+/// Under a filter nothing is a layer of its own, a fixed box in it either
+/// (in its containing block): the filter, and an opacity in it, are in one
+/// layer and painted there, never handed to the compositor, which draws no
+/// filter yet.
+#[test]
+fn nothing_under_a_filter_is_a_layer_and_it_is_painted() {
+    for style in ["filter: blur(1px)", "filter: blur(1px); opacity: 0.5"] {
+        let p = paint_html(&format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='{style}'>
+               <div style='height: 20px; background: yellow'></div>
+               <div style='opacity: 0.5'>
+                 <div style='height: 20px; background: blue'></div>
+                 <div style='position: fixed; top: 0; width: 20px; height: 20px; background: green'></div>
+               </div>
+             </div>"
+        ));
+        let layers = layers_of(&p);
+        assert!(!layers.iter().any(|l| l.fixed), "{style}");
+        assert!(
+            layers.iter().all(|l| l.effect == EffectNodeId(0)),
+            "{style}: {layers:?}"
+        );
+    }
+}
+
+/// A layer in an effect handed to the compositor doesn't paint it: its
+/// display list has no layer for its opacity (the compositor's), but for
+/// an effect inside it.
+#[test]
+fn a_layer_doesnt_paint_the_effect_it_is_handed() {
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='opacity: 0.5'>
+           <div style='height: 20px; background: yellow'></div>
+           <div style='height: 50px; overflow: auto'>
+             <div style='height: 300px; background: green; opacity: 0.25'></div>
+           </div>
+         </div>",
+    );
+    let layers = layers_of(&p);
+    let content = layers
+        .iter()
+        .find(|l| l.scroller.is_some())
+        .expect("the scroller's layer");
+    assert_ne!(content.effect, EffectNodeId(0));
+    let alphas: Vec<f32> = content
+        .display_list(&p.artifact, &p.pre.trees)
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            compositor_paint::PaintOp::SaveLayerAlpha { alpha, .. } => Some(*alpha),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(alphas, [0.25], "the inner one's only");
+}
+
+/// Under an opacity handed to the compositor, a clip may be drawn into its
+/// render surface or (over one layer) into the one around: one on the
+/// root's axes but not the opacity's, which the layer it is around doesn't
+/// share either, keeps the axes of neither for sure, and gets an effect of
+/// its own space (Blink's `EffectStateMayBe2dAxisMisalignedToRenderSurface`).
+#[test]
+fn a_clip_under_an_opacity_that_may_be_drawn_off_its_axes_gets_its_space() {
+    let p = paint_canvases(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: absolute; left: 50px; top: 50px; width: 200px; opacity: 0.5; transform: rotate(30deg)'>
+           <div style='height: 10px; background: yellow'></div>
+           <div style='width: 100px; height: 100px; overflow: hidden; transform: rotate(-30deg)'>
+             <canvas width=20 height=10 style='display: block; transform: rotate(10deg)'></canvas>
+           </div>
+         </div>",
+    );
+    let layers = layers_of(&p);
+    let index = layers
+        .iter()
+        .position(|l| l.canvas.is_some())
+        .expect("a canvas layer");
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    assert!(
+        matches!(
+            effects[index][..],
+            [
+                paint::CompositedEffect::Effect(_),
+                paint::CompositedEffect::AxisAlignment(_)
+            ]
+        ),
+        "{:?}",
+        effects[index]
+    );
+}
+
+/// A clip around an opacity handed to the compositor may be on the
+/// opacity's render surface's quad (over two layers) or on the layer's
+/// (over one): one on the layer's axes but not the opacity's keeps the axes
+/// of neither for sure, and gets an effect of its own space. (The opacity's
+/// layers are canvases under the clip: a layer of other content has the
+/// root's clip, the clip painted in it, and the opacity's group is around
+/// that, the clip on the layers' quads.)
+#[test]
+fn a_clip_over_an_opacity_that_may_bear_it_off_its_axes_gets_its_space() {
+    let p = paint_canvases(
+        "<style>html, body { margin: 0 } canvas { display: block; transform: rotate(30deg) }</style>
+         <div style='position: absolute; left: 100px; top: 50px; width: 200px; height: 150px;
+                     overflow: hidden; transform: rotate(30deg)'>
+           <div style='opacity: 0.5; transform: rotate(-30deg)'>
+             <canvas width=20 height=10></canvas>
+             <canvas width=20 height=10></canvas>
+           </div>
+         </div>",
+    );
+    let layers = layers_of(&p);
+    let index = layers
+        .iter()
+        .position(|l| l.canvas.is_some())
+        .expect("a canvas layer");
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    assert!(
+        matches!(
+            effects[index][..],
+            [
+                paint::CompositedEffect::AxisAlignment(_),
+                paint::CompositedEffect::Effect(_)
+            ]
+        ),
+        "{:?}",
+        effects[index]
+    );
+}
+
+/// A layer is split where the effect handed to the compositor its chunks
+/// are in changes: what is painted before the group, in the same layer
+/// otherwise, is a layer of its own, out of it.
+#[test]
+fn a_layer_is_split_at_an_effect_handed() {
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='height: 10px; background: red'></div>
+         <div style='opacity: 0.5'>
+           <div style='height: 10px; background: yellow'></div>
+           <div style='height: 50px; overflow: auto'><div style='height: 300px; background: green'></div></div>
+         </div>",
+    );
+    let layers = layers_of(&p);
+    let of = |color: gfx::Color| {
+        layers
+            .iter()
+            .find(|l| {
+                p.artifact.chunks[l.chunks.clone()].iter().any(|chunk| {
+                    p.artifact.items[chunk.items.clone()].iter().any(|item| {
+                        matches!(&item.op, compositor_paint::PaintOp::DrawRect { flags, .. } if flags.color == color)
+                    })
+                })
+            })
+            .expect("a layer painting it")
+    };
+    let red = of(gfx::Color::rgb(255, 0, 0));
+    let yellow = of(gfx::Color::rgb(255, 255, 0));
+    assert_eq!(red.effect, EffectNodeId(0));
+    assert_ne!(yellow.effect, EffectNodeId(0));
+    assert_ne!(red.chunks, yellow.chunks);
+}
+
+/// An effect handed to the compositor is grouped around all its layers'
+/// clips, as the compositor groups it: a layer of other content than a
+/// canvas has the root's clip (what clips its content painted in it), so
+/// the group is out there, and a turned clip around a canvas in it is on
+/// the canvas's quads, which are on its axes: no effect is synthesized.
+#[test]
+fn an_effects_group_is_around_its_layers_clips() {
+    let p = paint_canvases(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: absolute; left: 100px; top: 50px; width: 200px; height: 150px;
+                     overflow: hidden; transform: rotate(30deg)'>
+           <div style='opacity: 0.5; transform: rotate(-30deg)'>
+             <div style='height: 10px; background: yellow'></div>
+             <canvas width=20 height=10 style='display: block; transform: rotate(30deg)'></canvas>
+           </div>
+         </div>",
+    );
+    let layers = layers_of(&p);
+    let index = layers
+        .iter()
+        .position(|l| l.canvas.is_some())
+        .expect("a canvas layer");
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    assert!(
+        matches!(effects[index][..], [paint::CompositedEffect::Effect(_)]),
+        "{:?}",
+        effects[index]
     );
 }

@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use compositor::{
-    ClipNode, ClipNodeId, ElementId, Layer, LayerId, LayerProperties, PictureLayer, PropertyTrees,
-    ScrollNode, ScrollNodeId, ScrollTreeNode, StickyPositionConstraint, StickyRegions,
-    TextureLayer, TransformNode, TransformNodeId,
+    ClipNode, ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerId, LayerProperties,
+    PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId, ScrollTreeNode,
+    StickyPositionConstraint, StickyRegions, TextureLayer, TransformNode, TransformNodeId,
 };
 use compositor_paint::DisplayItemList;
 use gfx::{Color, SizeF};
@@ -90,6 +90,7 @@ impl PaintArtifactCompositor {
         canvases: CanvasSnapshot<'_>,
     ) -> (Vec<Layer>, PropertyTrees) {
         let pending = paint::layerize(artifact, trees, document, self.max_texture_size);
+        let effects = paint::composited_effects(trees, &pending);
         let mut manager = PropertyTreeManager::new(trees, sticky, artifact.device_scale_factor);
         manager.scroll_tree(region);
         manager.frame_attribution(attribution);
@@ -104,7 +105,7 @@ impl PaintArtifactCompositor {
                 let properties = LayerProperties {
                     transform: manager.transform(layer.transform(trees)),
                     clip: manager.clip(layer.clip(trees)),
-                    effect: compositor::EffectNodeId::default(),
+                    effect: manager.effect(effects.get(index).map_or(&[][..], |e| &e[..])),
                     origin: gfx::PointF::new(bounds.x, bounds.y),
                     fixed: layer.fixed,
                     over_surfaces: false,
@@ -220,6 +221,8 @@ struct PropertyTreeManager<'a> {
     /// The scroll tree's node of each container that is a layer, by
     /// paint's.
     scroll_ids: HashMap<paint::ScrollNodeId, ScrollNodeId>,
+    /// The effects of the layer before, outermost first, and their nodes.
+    effect_run: Vec<(paint::CompositedEffect, EffectNodeId)>,
 }
 
 impl<'a> PropertyTreeManager<'a> {
@@ -253,6 +256,7 @@ impl<'a> PropertyTreeManager<'a> {
             sticky,
             device_scale_factor,
             scroll_ids: HashMap::new(),
+            effect_run: Vec::new(),
         }
     }
 
@@ -412,6 +416,67 @@ impl<'a> PropertyTreeManager<'a> {
         });
         self.transforms.insert(id, out);
         out
+    }
+
+    /// The compositor's effect a layer drawn in `chain` (outermost first,
+    /// `paint::composited_effects`) is in, the layers in paint order: the
+    /// layer before's nodes where its chain begins the same, new ones from
+    /// where it differs (an effect synthesized at a clip is one for each
+    /// run of layers, as Blink's are; one handed to the compositor, its
+    /// layers one run, once).
+    fn effect(&mut self, chain: &[paint::CompositedEffect]) -> EffectNodeId {
+        let common = self
+            .effect_run
+            .iter()
+            .zip(chain)
+            .take_while(|((a, _), b)| a == *b)
+            .count();
+        self.effect_run.truncate(common);
+        let paint = self.paint;
+        for &effect in chain.get(common..).unwrap_or_default() {
+            let parent = self
+                .effect_run
+                .last()
+                .map_or(EffectNodeId::default(), |(_, id)| *id);
+            let node = match effect {
+                paint::CompositedEffect::Effect(id) => {
+                    let node = &paint.effect[id.0];
+                    EffectNode {
+                        parent: Some(parent),
+                        transform: self.transform(node.transform),
+                        clip: self.clip(node.output_clip),
+                        opacity: node.opacity,
+                        render_surface_reason: (node.opacity < 1.0)
+                            .then_some(RenderSurfaceReason::Opacity),
+                    }
+                }
+                // In the clip's space; the clip itself drawn in it.
+                paint::CompositedEffect::AxisAlignment(id) => {
+                    let node = &paint.clip[id.0];
+                    EffectNode {
+                        parent: Some(parent),
+                        transform: self.transform(node.transform),
+                        clip: self.clip(node.parent.expect("only the root has no parent")),
+                        opacity: 1.0,
+                        render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
+                    }
+                }
+                // Its quad cut to the clip.
+                paint::CompositedEffect::RoundedCorner(id) => EffectNode {
+                    parent: Some(parent),
+                    transform: self.transform(paint.clip[id.0].transform),
+                    clip: self.clip(id),
+                    opacity: 1.0,
+                    render_surface_reason: Some(RenderSurfaceReason::RoundedCorner),
+                },
+            };
+            let id = EffectNodeId(self.out.effect.len());
+            self.out.effect.push(node);
+            self.effect_run.push((effect, id));
+        }
+        self.effect_run
+            .last()
+            .map_or(EffectNodeId::default(), |(_, id)| *id)
     }
 
     fn clip(&mut self, id: paint::ClipNodeId) -> ClipNodeId {
@@ -651,12 +716,12 @@ mod tests {
     fn the_scroll_tree_has_the_containers_that_are_layers_and_their_regions() {
         let trees = compositor_trees(
             "<style>html, body { margin: 0 } .layer { width: 200px; height: 100px; overflow: auto }</style>
-             <div style='width: 100px; height: 50px; overflow: auto; opacity: 0.9'><div style='height: 300px'></div></div>
+             <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>
              <div class=layer id=outer>
                <div style='overflow: auto'>
                  <div class=layer id=inner><div style='height: 300px'></div></div>
                </div>
-               <div style='width: 100px; height: 50px; overflow: auto; opacity: 0.9'><div style='height: 300px'></div></div>
+               <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>
                <div style='height: 300px'></div>
              </div>",
         );
@@ -680,6 +745,81 @@ mod tests {
     }
 
     /// A page with a canvas, `style` around it, between two boxes.
+    /// The effects around the layers are the compositor's: an opacity
+    /// around a scroller's layers (its background's and its content's)
+    /// handed to it; an effect synthesized at a rounded clip around a
+    /// rounded scroller (its quad cut to that one), and at a turned one
+    /// (drawn in its space); each layer in its innermost.
+    #[test]
+    fn the_effects_around_the_layers_are_the_compositors() {
+        use compositor::RenderSurfaceReason::{ClipAxisAlignment, Opacity, RoundedCorner};
+        let (layers, trees) = compose(
+            &mut PaintArtifactCompositor::default(),
+            "<style>html, body { margin: 0 } .scroller { height: 50px; overflow: auto }
+               .tall { height: 300px; background-color: green }</style>
+             <div style='opacity: 0.5'>
+               <div class=scroller style='background-color: yellow'><div class=tall></div></div>
+             </div>
+             <div style='height: 100px; overflow: hidden; border-radius: 20px'>
+               <div class=scroller style='border-radius: 10px'><div class=tall></div></div>
+             </div>
+             <div class=scroller style='width: 100px; border-radius: 10px; transform: rotate(30deg)'>
+               <div class=tall></div>
+             </div>",
+        );
+        // In paint order: the rounded scroller in flow, then the stacking
+        // contexts.
+        let reasons: Vec<_> = trees
+            .effect
+            .iter()
+            .map(|e| e.render_surface_reason)
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                None,
+                Some(RoundedCorner),
+                Some(Opacity),
+                Some(ClipAxisAlignment)
+            ]
+        );
+        let of = |reason| {
+            trees
+                .effect
+                .iter()
+                .position(|e| e.render_surface_reason == Some(reason))
+                .unwrap()
+        };
+        assert_eq!(trees.effect[of(Opacity)].opacity, 0.5);
+        let in_effect = |effect: usize| {
+            layers
+                .iter()
+                .filter(|l| l.properties.effect == EffectNodeId(effect))
+                .count()
+        };
+        assert_eq!(
+            in_effect(of(Opacity)),
+            2,
+            "the scroller's background and content"
+        );
+        assert_eq!(
+            in_effect(of(RoundedCorner)),
+            1,
+            "the rounded scroller's content"
+        );
+        assert_eq!(
+            in_effect(of(ClipAxisAlignment)),
+            1,
+            "the turned scroller's content"
+        );
+        // The one synthesized at the outer rounded clip has it, which its
+        // quad is cut to; the one at the turned clip is in the clip around
+        // it (the root's), the clip drawn in its render surface.
+        let rounded = &trees.clip[trees.effect[of(RoundedCorner)].clip.0];
+        assert_eq!(rounded.radii[0].width, 20.0);
+        assert_eq!(trees.effect[of(ClipAxisAlignment)].clip, ClipNodeId(0));
+    }
+
     fn canvas_page(style: &str) -> String {
         format!(
             "<style>html, body {{ margin: 0 }}</style>
@@ -691,7 +831,7 @@ mod tests {
 
     /// A canvas that can be a layer is a `TextureLayer` of its bitmap as it
     /// is now, over its content box, between the layers of what is painted
-    /// before and after it. It keeps its id while it is one; under opacity
+    /// before and after it. It keeps its id while it is one; under a filter
     /// it is painted into the page, and is no layer.
     #[test]
     fn a_canvas_is_a_texture_layer_of_its_snapshot_that_keeps_its_id() {
@@ -729,7 +869,7 @@ mod tests {
 
         let (faded, _) = compose_with(
             &mut compositor,
-            &canvas_page("opacity: 0.5"),
+            &canvas_page("filter: opacity(0.5)"),
             &painted,
             &|_| Some((old.clone(), false)),
         );
@@ -813,7 +953,7 @@ mod tests {
              <div style='position: sticky; top: 0; height: 100px; background: green'>
                <div style='height: 20px'></div>
                <div style='position: sticky; top: 5px; height: 20px; background: blue'></div>
-               <div style='width: 50px; height: 40px; overflow: auto; opacity: 0.5'>
+               <div style='width: 50px; height: 40px; overflow: auto; filter: opacity(0.5)'>
                  <div style='height: 100px'></div>
                </div>
              </div>

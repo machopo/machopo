@@ -579,12 +579,12 @@ fn area(x: f32, y: f32, width: f32, height: f32) -> RectF {
     RectF::new(x, y, width, height)
 }
 
-/// A container that isn't a layer (its opacity), which the user can
+/// A container that isn't a layer (its filter), which the user can
 /// scroll: its border box, grown by 1px.
 #[test]
 fn the_region_covers_a_containers_border() {
     let page = lay_out(&format!(
-        "{RESET}<div style='width: 100px; height: 50px; border: 10px solid; overflow: auto; opacity: 0.9'>
+        "{RESET}<div style='width: 100px; height: 50px; border: 10px solid; overflow: auto; filter: opacity(0.9)'>
            <div style='height: 300px'></div>
          </div>"
     ));
@@ -609,7 +609,7 @@ fn the_region_covers_a_scaled_containers_rounded_clip() {
     page.assert_compositor_agrees_unscrolled(area(-120.0, -10.0, 260.0, 620.0), 0.5);
 }
 
-/// The turned container isn't a layer (its opacity); the one around it
+/// The turned container isn't a layer (its filter); the one around it
 /// is, and the compositor scrolls it without painting again: the turned
 /// one's rect moves with it.
 #[test]
@@ -617,7 +617,7 @@ fn the_region_in_a_container_that_is_a_layer_moves_with_it() {
     let page = lay_out(&format!(
         "{RESET}<div id=outer style='width: 200px; height: 150px; overflow: auto'>
            <div style='height: 40px'></div>
-           <div id=inner style='width: 100px; height: 60px; overflow: auto; opacity: 0.9;
+           <div id=inner style='width: 100px; height: 60px; overflow: auto; filter: opacity(0.9);
              transform: matrix(0.866, 0.5, -0.5, 0.866, 0, 0)'>
              <div style='height: 300px'></div>
            </div>
@@ -642,14 +642,14 @@ fn the_region_in_a_container_that_is_a_layer_moves_with_it() {
 #[test]
 fn the_region_is_cut_by_the_clips_outside_not_by_the_viewport() {
     // The inner container sticks out of the outer one, which clips it.
-    // Neither is a layer (the opacity); the outer one, `hidden`, can't be
+    // Neither is a layer (the filter); the outer one, `hidden`, can't be
     // scrolled by the user, and is left out.
     let page = lay_out(&format!(
-        "{RESET}<div style='width: 100px; height: 50px; margin-bottom: 100px; overflow: hidden; opacity: 0.9'>
+        "{RESET}<div style='width: 100px; height: 50px; margin-bottom: 100px; overflow: hidden; filter: opacity(0.9)'>
            <div style='height: 100px; overflow: auto'><div style='height: 300px'></div></div>
          </div>
          <div style='height: 700px'></div>
-         <div style='width: 100px; height: 50px; overflow: auto; opacity: 0.9'><div style='height: 300px'></div></div>"
+         <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>"
     ));
     let region = page.region(&Default::default()).root;
     assert_eq!(region.len(), 2);
@@ -833,7 +833,7 @@ fn a_box_further_in_a_run_of_targets_covers_a_container() {
 fn a_container_the_user_cant_scroll_is_left_out() {
     let page = |overflow: &str, content: &str| {
         lay_out(&format!(
-            "{RESET}<div style='width: 100px; height: 50px; opacity: 0.9; {overflow}'>
+            "{RESET}<div style='width: 100px; height: 50px; filter: opacity(0.9); {overflow}'>
                <div style='{content}'></div>
              </div>"
         ))
@@ -882,7 +882,7 @@ fn the_region_below_a_container_layers_port_comes_into_view_with_it() {
         "{RESET}<div style='height: 30px'></div>
          <div id=outer style='margin-left: 20px; width: 200px; height: 100px; overflow: auto'>
            <div style='height: 150px'></div>
-           <div style='width: 100px; height: 50px; overflow: auto; opacity: 0.9'><div style='height: 300px'></div></div>
+           <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>
            <div style='height: 300px'></div>
          </div>"
     ));
@@ -1027,7 +1027,7 @@ fn the_wheel_event_handler_region() {
                <div id=deep style='width: 100px; height: 50px'{}></div>
                <div style='height: 300px'></div>
              </div>
-             <div style='height: 30px; overflow: hidden; opacity: 0.9'><div id=tall style='height: 100px'{}></div></div>",
+             <div style='height: 30px; overflow: hidden; filter: opacity(0.9)'><div id=tall style='height: 100px'{}></div></div>",
             wheel("listener"),
             wheel("deep"),
             wheel("tall"),
@@ -1413,7 +1413,7 @@ fn a_sticky_boxs_regions_are_in_its_space() {
     let page = lay_out(&format!(
         "{RESET}<div style='height: 100px'></div>
          <div style='position: sticky; top: 0; height: 60px'>
-           <div style='margin-left: 10px; width: 50px; height: 40px; overflow: auto; opacity: 0.5'>
+           <div style='margin-left: 10px; width: 50px; height: 40px; overflow: auto; filter: opacity(0.5)'>
              <div style='height: 100px'></div>
            </div>
            <div data-wheel style='margin-left: 100px; width: 20px; height: 20px'></div>
