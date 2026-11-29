@@ -37,8 +37,8 @@ to = '''        if "#" not in stripped:
 [[mutant]]
 name = "off-by-one on shard file limit"
 file = "scripts/dashboard.py"
-from = '''        if len(items) <= limit:'''
-to = '''        if len(items) < limit:'''
+from = '''        if len(items) <= limit and within_subtests:'''
+to = '''        if len(items) < limit and within_subtests:'''
 
 [[mutant]]
 name = "count PASS to SKIP as regression"

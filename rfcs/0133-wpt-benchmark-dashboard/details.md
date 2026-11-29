@@ -31,7 +31,7 @@
 | --- | --- | --- | --- |
 | GitHub Actions 每週分片（16–20 shards） | Public repo \$0；wall-clock 1.5–2.5 hr | 完全無人值守 | `lavapipe` 單執行緒慢、吃滿 20 concurrent jobs 上限、不能跑準確 Speedometer |
 | 固定開發機主動推送至主 repo 的 `dashboard-data` 分支 | Steam Machine 單機 1–2 hr，\$0 | 單 repo 管理 | 會在 `machopo` 主 repo 留下額外資料分支、覆蓋用 Release 與前端程式 |
-| 固定開發機主動推送至獨立 repo `machopo-dashboard`（4A ＋ 獨立 repo，採用） | Steam Machine 單機 1–2 hr，\$0 | 主 repo 100% 乾淨；本機發佈無需跨 repo CI PAT；多核＋真實 GPU 快 10–20 倍；同機跑 Speedometer 準確；Public repo 零安全風險；比照 Servo `wpt-dashboard` | 需管理第二個 repo 並透過 `schema_version` 同步資料格式 |
+| 固定開發機主動推送至獨立主站 repo `machopo.org`（4A ＋ 獨立主站 repo，採用） | Steam Machine 單機 1–2 hr，\$0 | 主 repo 100% 乾淨；與官網主網域統一（`/`、`/wpt/`、`/benchmarks/`）；本機發佈無需跨 repo CI PAT；多核＋真實 GPU 快 10–20 倍；同機跑 Speedometer 準確；Public repo 零安全風險；比照 Servo `wpt-dashboard` 與 `kitesurf.dev` | 需管理第二個 repo 並透過 `schema_version` 同步資料格式 |
 | 固定開發機掛 `self-hosted` runner（4B） | 單機 1–2 hr，\$0 | 可從 GitHub 網頁點觸發 | Public repo 掛載有外部程式碼執行風險；容易在使用機器時搶資源影響 Speedometer |
 
 ### 單檔明細與資料容量成長分析
@@ -42,7 +42,7 @@
 | --- | --- | --- | --- |
 | 全部 commit 進 git branch | ~1 GB | ~5 GB（暴肥） | 完整三層 |
 | 只存目錄樹與檔案狀態（1B） | ~3 MB | ~15 MB | 僅到檔案層級，看不到單條 subtest 失敗訊息 |
-| 僅 `history.json` / `latest.json` / `latest.md` 進 `machopo-dashboard` 的 `main`，`tree.json` ＋ `dirs/*.json` ＋ `diff.json` 覆蓋上傳至 `latest` Release（1A，採用） | **< 500 KB**（`history.json` 兩份合計 ~230 KB） | **< 2.5 MB** | 完整三層（最新一次含全部 6 萬檔與每條 subtest 訊息；Release 永遠只佔 1 份 ~5–8 MB，不累積；部署後 Pages 總大小 ~25–35 MB） |
+| 僅 `history.json` / `latest.json` / `latest.md` 進 `machopo.org` 的 `main`，`tree.json` ＋ `dirs/*.json` ＋ `diff.json` 覆蓋上傳至 `latest` Release（1A，採用） | **< 500 KB**（`history.json` 兩份合計 ~230 KB） | **< 2.5 MB** | 完整三層（最新一次含全部 6.9 萬檔與每條 subtest 訊息；Release 永遠只佔 1 份，不累積） |
 
 ### WPT 資料來源
 
@@ -60,7 +60,7 @@
 
 ## JSON Schema 草案
 
-### `data/wpt/history.json`（存於 `machopo-dashboard` 的 `main`）
+### `data/wpt/history.json`（存於 `machopo.org` 的 `main`）
 
 ```json
 {
@@ -87,7 +87,7 @@
 }
 ```
 
-### `data/wpt/dirs/<shard>.json`（存於 `machopo-dashboard` 的 `latest` Release）
+### `data/wpt/dirs/<shard>.json`（存於 `machopo.org` 的 `latest` Release）
 
 狀態代碼對照：`0 = PASS`, `1 = FAIL`, `2 = ERROR`, `3 = TIMEOUT`, `4 = CRASH`, `5 = SKIP`, `6 = NOTRUN`。
 
@@ -115,7 +115,7 @@
 }
 ```
 
-### `data/benchmarks/history.json` 與 `latest.json`（存於 `machopo-dashboard` 的 `main`）
+### `data/benchmarks/history.json` 與 `latest.json`（存於 `machopo.org` 的 `main`）
 
 ```json
 {

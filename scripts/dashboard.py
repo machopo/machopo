@@ -4,6 +4,7 @@
     python3 scripts/dashboard.py wpt-full [TEST ...] [--profile NAME] [--chunks N] [--resume]
     python3 scripts/dashboard.py wpt-aggregate REPORT [REPORT ...] --manifest FILE [--out DIR]
     python3 scripts/dashboard.py bench-export [--machine ID] [--out DIR]
+    python3 scripts/dashboard.py serve [--dashboard-repo DIR] [--site DIR] [--data DIR] [--host HOST] [--port PORT]
 
 `wpt-full` runs the entire upstream WPT checkout (`testharness`, `reftest`,
 `crashtest`) without `.ini` expectations, with unexpected-result restarts and
@@ -26,9 +27,11 @@ from __future__ import annotations
 import argparse
 import datetime
 import gzip
+import http.server
 import importlib.util
 import json
 import math
+import mimetypes
 import os
 import platform
 import re
@@ -36,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +58,8 @@ DEFAULT_PREV_STATUS = DEFAULT_STAGING / "wpt-prev-status.json.gz"
 DEFAULT_SPEEDOMETER_DIR = ROOT / "target" / "bench" / "speedometer"
 DEFAULT_MACHOPO_RUNS = DEFAULT_SPEEDOMETER_DIR / "machopo-runs.json"
 DEFAULT_CHROME_RUNS = DEFAULT_SPEEDOMETER_DIR / "chrome-runs.json"
+DEFAULT_DASHBOARD_REPO = Path(os.environ["MACHOPO_DASHBOARD_REPO"]) if os.environ.get("MACHOPO_DASHBOARD_REPO") else (ROOT.parent / "machopo.org")
+DEFAULT_SERVE_DATA_DIR = DEFAULT_STAGING / "data"
 
 SCHEMA_VERSION = 1
 SPEEDOMETER_DEFAULT_SUITES = 20
@@ -74,6 +80,7 @@ CODE_TO_STATUS = {code: name for name, code in STATUS_CODE.items()}
 
 MAX_MESSAGE_LEN = 300
 SHARD_FILE_LIMIT = 1000
+SHARD_SUBTEST_LIMIT = 20000
 SUMMARY_DIFF_LIMIT = 50
 ENROLL_MIN_FILES = 5
 ENROLL_FILE_PASS_RATE = 0.70
@@ -597,11 +604,13 @@ def save_prev_status(path: Path, status_map: dict[str, list[int]]) -> None:
 def shard_records(
     records: list[dict[str, Any]],
     limit: int = SHARD_FILE_LIMIT,
+    subtest_limit: int = SHARD_SUBTEST_LIMIT,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[str]]]:
     """Splits file records into shards under `data/wpt/dirs/<shard>.json`.
 
-    Top-level directories with more than `limit` test entries are split by
-    their second-level subdirectory (`<top>/<sub2>`) so every shard stays small.
+    Top-level directories with more than `limit` test entries or more than
+    `subtest_limit` total subtests are split by their second-level subdirectory
+    (`<top>/<sub2>`) so every shard stays compact for browser loading.
     Returns `(shards_by_id, dir_to_shards)`.
     """
     by_top: dict[str, list[dict[str, Any]]] = {}
@@ -614,7 +623,9 @@ def shard_records(
     dir_shard_sets: dict[str, set[str]] = {}
 
     for top, items in sorted(by_top.items()):
-        if len(items) <= limit:
+        subtest_count = sum(int(r.get("subtests_total", 0)) for r in items)
+        within_subtests = subtest_limit <= 0 or subtest_count <= subtest_limit
+        if len(items) <= limit and within_subtests:
             shard_id = top
             shards[shard_id] = sorted(items, key=lambda r: r["id"])
             for rec in items:
@@ -857,6 +868,7 @@ def aggregate_wpt(
     scope_prefixes: list[str] | None = None,
     target_os: str = "linux",
     shard_limit: int = SHARD_FILE_LIMIT,
+    shard_subtest_limit: int = SHARD_SUBTEST_LIMIT,
 ) -> dict[str, Any]:
     """Aggregates one or more `wptreport.json` files against `MANIFEST.json`,
     `include.txt`, and `metadata/` into static dashboard outputs under `out_dir`."""
@@ -987,7 +999,7 @@ def aggregate_wpt(
                     parent = "/".join(parts[: depth - 1])
                     ensure_dir(parent)["children"].add(d)
 
-    shards, dir_shards = shard_records(records, limit=shard_limit)
+    shards, dir_shards = shard_records(records, limit=shard_limit, subtest_limit=shard_subtest_limit)
     regressions, improvements = compute_diff(records, prev_status)
     enroll_candidates = find_enroll_candidates(directories)
 
@@ -1957,6 +1969,168 @@ def cmd_bench_export(args: argparse.Namespace) -> int:
     return 0
 
 
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".txt": "text/plain; charset=utf-8",
+    ".gz": "application/gzip",
+}
+
+
+def content_type_for(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _CONTENT_TYPES:
+        return _CONTENT_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+def resolve_serve_target(
+    raw_target: str,
+    site_dir: Path,
+    data_dir: Path,
+) -> tuple[str, Path | str | None]:
+    """Resolves a request URL target against merged `site/` and `/data/` roots.
+
+    Returns `("file", Path)`, `("redirect", location)`, or `("not_found", None)`.
+    Rejects path traversal outside either root and redirects clean directory
+    paths without trailing slash (`/wpt` -> `/wpt/`) to match GitHub Pages.
+    """
+    split = urllib.parse.urlsplit(raw_target)
+    decoded = urllib.parse.unquote(split.path)
+    if "\x00" in decoded or "\\" in decoded:
+        return ("not_found", None)
+
+    site_root = site_dir.resolve()
+    data_root = data_dir.resolve()
+
+    if decoded == "/data" or decoded.startswith("/data/"):
+        rel = decoded[len("/data"):].lstrip("/")
+        if not rel or rel.endswith("/"):
+            return ("not_found", None)
+        candidate = (data_root / rel).resolve()
+        if not candidate.is_relative_to(data_root) or not candidate.is_file():
+            return ("not_found", None)
+        return ("file", candidate)
+
+    rel = decoded.lstrip("/")
+    if not rel:
+        candidate = (site_root / "index.html").resolve()
+        if candidate.is_relative_to(site_root) and candidate.is_file():
+            return ("file", candidate)
+        return ("not_found", None)
+
+    candidate = (site_root / rel).resolve()
+    if not candidate.is_relative_to(site_root):
+        return ("not_found", None)
+
+    if candidate.is_dir():
+        index_file = (candidate / "index.html").resolve()
+        if not index_file.is_relative_to(site_root) or not index_file.is_file():
+            return ("not_found", None)
+        if not decoded.endswith("/"):
+            location = decoded + "/"
+            if split.query:
+                location += "?" + split.query
+            return ("redirect", location)
+        return ("file", index_file)
+
+    if candidate.is_file():
+        return ("file", candidate)
+    return ("not_found", None)
+
+
+def create_serve_server(
+    site_dir: Path,
+    data_dir: Path,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    *,
+    quiet: bool = False,
+) -> http.server.ThreadingHTTPServer:
+    """Creates a local static preview server overlaying `data_dir` at `/data/`."""
+    site_root = site_dir.resolve()
+    data_root = data_dir.resolve()
+
+    class DashboardHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            if not quiet:
+                super().log_message(format, *args)
+
+        def _handle(self, send_body: bool) -> None:
+            kind, target = resolve_serve_target(self.path, site_root, data_root)
+            if kind == "redirect" and isinstance(target, str):
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            if kind != "file" or not isinstance(target, Path):
+                body = b"404 Not Found\n"
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(body)
+                return
+
+            try:
+                data = target.read_bytes()
+            except OSError:
+                self.send_error(500, "Failed to read file")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type_for(target))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if send_body:
+                self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            self._handle(send_body=True)
+
+        def do_HEAD(self) -> None:
+            self._handle(send_body=False)
+
+    return http.server.ThreadingHTTPServer((host, port), DashboardHandler)
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Serves `site/` and staging `data/` locally for dashboard preview."""
+    site_dir = args.site if args.site is not None else (args.dashboard_repo / "site")
+    data_dir = args.data
+    if not site_dir.is_dir():
+        print(f"site directory not found: {site_dir}")
+        print("Pass --dashboard-repo DIR or --site DIR pointing to the machopo.org site checkout.")
+        return 1
+    server = create_serve_server(site_dir, data_dir, host=args.host, port=args.port)
+    actual_host, actual_port = server.server_address[:2]
+    base_url = f"http://{actual_host}:{actual_port}"
+    print(f"Serving {site_dir}")
+    print(f"Data:   {data_dir} -> /data/")
+    print(f"Open:   {base_url}/")
+    print(f"        {base_url}/wpt/")
+    print(f"        {base_url}/benchmarks/")
+    print("Press Ctrl+C to stop.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def chunk_arg(value: str) -> tuple[int, int]:
     try:
         this, total = (int(part) for part in value.split("/"))
@@ -2017,6 +2191,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--drift-threshold", type=float, default=DEFAULT_DRIFT_THRESHOLD, help="Chrome drift alert threshold (default: 0.05)")
     bench.add_argument("--regression-threshold", type=float, default=DEFAULT_REGRESSION_THRESHOLD, help="suite regression alert threshold (default: 0.05)")
     bench.set_defaults(func=cmd_bench_export)
+
+    serve = sub.add_parser("serve", help="preview the static site with local staging data")
+    serve.add_argument("--dashboard-repo", type=Path, default=DEFAULT_DASHBOARD_REPO, help=f"path to machopo.org checkout (default: {DEFAULT_DASHBOARD_REPO})")
+    serve.add_argument("--site", type=Path, default=None, help="override static site directory (default: <dashboard-repo>/site)")
+    serve.add_argument("--data", type=Path, default=DEFAULT_SERVE_DATA_DIR, help=f"data directory mounted at /data/ (default: {DEFAULT_SERVE_DATA_DIR})")
+    serve.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    serve.add_argument("--port", type=int, default=8080, help="bind port (default: 8080)")
+    serve.set_defaults(func=cmd_serve)
 
     return parser
 

@@ -11,11 +11,13 @@ validation, chunk resume checks, and wptrunner CLI flag wiring.
 from __future__ import annotations
 
 import gzip
+import http.client
 import importlib.util
 import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -885,6 +887,101 @@ class BenchExportTests(unittest.TestCase):
             run4 = export_run("steam-machine", "2026-12-02T10:00:00Z", "rev44444", "153.0", [100.0] * 20, [40.0] * 20)
             e4 = run4["by_machine"]["steam-machine"]
             self.assertFalse(e4["chrome_baseline_drift"])
+
+
+class ServeAndSubtestShardTests(unittest.TestCase):
+    def test_shard_records_splits_on_subtest_limit_even_below_file_limit(self):
+        records = [
+            {"id": "/heavy/sub1/a.html", "subtests_total": 60},
+            {"id": "/heavy/sub2/b.html", "subtests_total": 41},
+            {"id": "/exact/sub1/c.html", "subtests_total": 60},
+            {"id": "/exact/sub2/d.html", "subtests_total": 40},
+        ]
+        shards, dir_shards = dashboard.shard_records(records, limit=100, subtest_limit=100)
+        # heavy has 101 > 100 subtests -> splits into 2nd-level shards.
+        self.assertIn("heavy/sub1", shards)
+        self.assertIn("heavy/sub2", shards)
+        self.assertNotIn("heavy", shards)
+        self.assertEqual(dir_shards["heavy"], ["heavy/sub1", "heavy/sub2"])
+        # exact has 100 <= 100 subtests -> remains a single shard.
+        self.assertIn("exact", shards)
+        self.assertNotIn("exact/sub1", shards)
+        self.assertEqual(dir_shards["exact"], ["exact"])
+
+    def test_serve_routes_redirects_mime_types_and_traversal_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            site = root / "site"
+            data = root / "data"
+            (site / "wpt").mkdir(parents=True)
+            (site / "assets").mkdir(parents=True)
+            (data / "wpt").mkdir(parents=True)
+            (root / "secret.txt").write_text("top-secret", encoding="utf-8")
+            (site / "index.html").write_text("<h1>home</h1>", encoding="utf-8")
+            (site / "wpt" / "index.html").write_text("<h1>wpt</h1>", encoding="utf-8")
+            (site / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+            (data / "wpt" / "latest.json").write_text('{"ok":true}', encoding="utf-8")
+
+            # Direct resolver checks including traversal attempts.
+            # On POSIX, a literal backslash filename proves the explicit `\\` guard rejects it.
+            (site / "a\\b.txt").write_text("backslash", encoding="utf-8")
+            self.assertEqual(dashboard.resolve_serve_target("/../secret.txt", site, data), ("not_found", None))
+            self.assertEqual(dashboard.resolve_serve_target("/data/../secret.txt", site, data), ("not_found", None))
+            self.assertEqual(dashboard.resolve_serve_target("/%2e%2e/secret.txt", site, data), ("not_found", None))
+            self.assertEqual(dashboard.resolve_serve_target("/a\\b.txt", site, data), ("not_found", None))
+            self.assertEqual(dashboard.resolve_serve_target("/wpt?scope=enrolled", site, data), ("redirect", "/wpt/?scope=enrolled"))
+            self.assertEqual(dashboard.resolve_serve_target("/wpt/", site, data), ("file", (site / "wpt" / "index.html").resolve()))
+
+            server = dashboard.create_serve_server(site, data, host="127.0.0.1", port=0, quiet=True)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def get(path: str, method: str = "GET"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(method, path)
+                        resp = conn.getresponse()
+                        body = resp.read()
+                        return resp.status, dict(resp.getheaders()), body
+                    finally:
+                        conn.close()
+
+                status, hdrs, body = get("/")
+                self.assertEqual(status, 200)
+                self.assertIn("text/html", hdrs.get("Content-Type", ""))
+                self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+                self.assertEqual(body, b"<h1>home</h1>")
+
+                status, hdrs, body = get("/wpt?scope=enrolled")
+                self.assertEqual(status, 302)
+                self.assertEqual(hdrs.get("Location"), "/wpt/?scope=enrolled")
+
+                status, hdrs, body = get("/wpt/?scope=enrolled")
+                self.assertEqual(status, 200)
+                self.assertEqual(body, b"<h1>wpt</h1>")
+
+                status, hdrs, body = get("/assets/app.js")
+                self.assertEqual(status, 200)
+                self.assertIn("text/javascript", hdrs.get("Content-Type", ""))
+
+                status, hdrs, body = get("/data/wpt/latest.json")
+                self.assertEqual(status, 200)
+                self.assertIn("application/json", hdrs.get("Content-Type", ""))
+                self.assertEqual(json.loads(body), {"ok": True})
+
+                status, hdrs, body = get("/data/wpt/latest.json", method="HEAD")
+                self.assertEqual(status, 200)
+                self.assertEqual(body, b"")
+
+                status, _, _ = get("/data/../secret.txt")
+                self.assertEqual(status, 404)
+                status, _, _ = get("/missing.json")
+                self.assertEqual(status, 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":
