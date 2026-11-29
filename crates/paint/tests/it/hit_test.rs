@@ -1056,6 +1056,73 @@ fn the_wheel_event_handler_region() {
     assert!(region.root[0].contains(PointF::new(0.0, 100_000.0)));
 }
 
+/// A turned container that is a layer (marked one here: paint doesn't make
+/// one yet) has its wheel listener's rect in its content's space, exactly:
+/// the listener is turned with it, so its rect is one there; one turned
+/// another way inside it is its bounds there, a rect that holds it.
+#[test]
+fn a_turned_container_layers_wheel_region_is_in_its_content_space() {
+    let page = |inner: &str| {
+        lay_out(&format!(
+            "{RESET}<div id=outer style='margin-left: 20px; width: 200px; height: 100px;
+               overflow: auto; transform: rotate(30deg)'>
+               <div style='height: 150px'></div>
+               <div id=deep style='width: 100px; height: 50px; {inner}' data-wheel></div>
+               <div style='height: 300px'></div>
+             </div>"
+        ))
+    };
+    let region = |page: &Page| {
+        let pre = page.pre(&Default::default());
+        let outer = page.ids["outer"];
+        let composited: Vec<bool> = pre
+            .trees
+            .scroll
+            .iter()
+            .map(|node| node.as_ref().is_some_and(|node| node.element == outer))
+            .collect();
+        let artifact = paint::paint(&page.view, &pre, layout::document_size(&page.view), &());
+        paint::wheel_event_handler_region(&artifact, &pre, &composited, false)
+    };
+    let turned = region(&page(""));
+    assert_eq!(turned.root, []);
+    // The container's own space starts at its box (its margin is outside
+    // its transform).
+    assert_eq!(turned.scrollers, [vec![area(-1.0, 149.0, 102.0, 52.0)]]);
+    // Turned 90 degrees more about its middle (50, 175): still a rect
+    // there, 50 wide and 100 tall.
+    let quarter = region(&page("transform: rotate(90deg)"));
+    assert_eq!(quarter.scrollers, [vec![area(24.0, 124.0, 52.0, 102.0)]]);
+    // Moved inside, then turned: the turn after the move.
+    let moved_then_turned = lay_out(&format!(
+        "{RESET}<div id=outer style='margin-left: 20px; width: 200px; height: 100px;
+           overflow: auto; transform: rotate(30deg)'>
+           <div style='height: 150px'></div>
+           <div style='transform: translateX(10px)'>
+             <div style='width: 100px; height: 50px; transform: rotate(90deg)' data-wheel></div>
+           </div>
+           <div style='height: 300px'></div>
+         </div>"
+    ));
+    assert_eq!(
+        region(&moved_then_turned).scrollers,
+        [vec![area(34.0, 124.0, 52.0, 102.0)]]
+    );
+    // Turned 45 more: its bounds there, about 106 on a side.
+    let bounds = region(&page("transform: rotate(45deg)"));
+    let [rect] = bounds.scrollers[0][..] else {
+        panic!("{bounds:?}");
+    };
+    assert!(
+        rect.contains(PointF::new(0.0, 151.0)) && rect.contains(PointF::new(99.0, 199.0)),
+        "{rect:?}"
+    );
+    assert!(
+        (105.0..=110.0).contains(&rect.width) && (105.0..=110.0).contains(&rect.height),
+        "{rect:?}"
+    );
+}
+
 /// An SVG element's targets are in the region as its style says: inside the
 /// listener the `<svg>` is in.
 #[test]

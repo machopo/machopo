@@ -982,6 +982,72 @@ fn what_is_painted_over_a_child_frame_is_its_parents() {
     );
 }
 
+/// A child frame turned so its canvas isn't a rect in the space that moves
+/// it is its bounds there, masked: which frame is at a point in them can't
+/// be told. Turned a quarter, it is a rect still, and known.
+#[test]
+fn a_turned_child_frame_is_masked_where_it_isnt_a_rect() {
+    let mut frames = Frames::new();
+    let canvas = |frames: &mut Frames, turn: &str| {
+        let (region, documents) = attribution(
+            frames,
+            &format!(
+                "<style>body {{ margin: 0 }}</style>\
+                 <iframe id=f style='{IFRAME}; transform: rotate({turn})'></iframe>"
+            ),
+            &[("f", "", SIZE)],
+        );
+        let frame = region
+            .frames
+            .iter()
+            .position(|f| f.document == documents[0]);
+        *region
+            .rects
+            .iter()
+            .find(|r| r.frame == frame)
+            .expect("a canvas")
+    };
+    let turned = canvas(&mut frames, "30deg");
+    assert!(turned.masked);
+    // Its bounds: 100x60 turned 30 degrees about its middle (50, 30).
+    assert!(
+        turned.rect.contains(gfx::PointF::new(0.0, 0.0)),
+        "{turned:?}"
+    );
+    let quarter = canvas(&mut frames, "90deg");
+    assert!(!quarter.masked);
+    assert_eq!(quarter.rect, RectF::new(20.0, -20.0, 60.0, 100.0));
+}
+
+/// A box turned and painted over a child frame, of no clip of its own: its
+/// rect is its bounds, masked.
+#[test]
+fn a_turned_box_over_a_child_frame_is_masked() {
+    let mut frames = Frames::new();
+    let (region, _) = attribution(
+        &mut frames,
+        &format!(
+            "<style>body {{ margin: 0 }}</style>\
+             <iframe id=f style='{IFRAME}'></iframe>\
+             <div style='position: absolute; left: 10px; top: 10px; width: 20px; height: 10px;
+               transform: rotate(30deg)'></div>"
+        ),
+        &[("f", "", SIZE)],
+    );
+    let over = region
+        .rects
+        .iter()
+        .find(|r| r.frame.is_none())
+        .expect("the box");
+    assert!(over.masked, "{over:?}");
+    let canvas = region
+        .rects
+        .iter()
+        .find(|r| r.frame.is_some())
+        .expect("the canvas");
+    assert!(!canvas.masked);
+}
+
 /// A child frame's canvas under a rounded clip or a `clip-path`, its own
 /// `border-radius` included, is masked (cc's `HitTestMayBeAffectedByMask`):
 /// no frame can be told there. One under a plain clip isn't.

@@ -78,19 +78,13 @@ impl ScrollHitTestRegion {
         }
     }
 
-    /// `rect`, in the root's space as `to_root` has it, into the region of
-    /// what moves it.
-    fn push(&mut self, trees: &PropertyTrees, to_root: &[Transform], mover: Mover, rect: RectF) {
+    /// `rect`, in the space of what moves it ([`RegionSpace::finish`]),
+    /// into its region.
+    fn push(&mut self, mover: Mover, rect: RectF) {
         match mover {
             Mover::Document => self.root.push(rect),
-            Mover::Scroller(scroller) => {
-                let space = trees.scroll(scroller).scroll_translation;
-                let origin = translation(&to_root[space.0]);
-                self.scrollers[scroller.0].push(rect.offset(-origin.x, -origin.y));
-            }
+            Mover::Scroller(scroller) => self.scrollers[scroller.0].push(rect),
             Mover::Sticky(sticky) => {
-                let origin = translation(&to_root[sticky.0]);
-                let rect = rect.offset(-origin.x, -origin.y);
                 match self
                     .sticky
                     .binary_search_by_key(&sticky.0, |(node, _)| node.0)
@@ -110,6 +104,94 @@ enum Mover {
     Document,
     Scroller(ScrollNodeId),
     Sticky(TransformNodeId),
+}
+
+/// Where the rects of a [`Mover`]'s region are worked out, before they
+/// are in its space (the root's for the document, a container's scroll
+/// translation's, a sticky box's translation's).
+#[derive(Debug, Clone, Copy)]
+enum RegionSpace {
+    /// The root's, then moved into the mover's, which is at this offset
+    /// from it: while the mover only moves, as rects always were (made
+    /// whole px in the root's space, the offset whole or not).
+    Root(PointF),
+    /// The mover's own (`space`), turned or scaled: a rect is mapped there
+    /// from its own space, exactly where that keeps its sides on the
+    /// mover's axes, as its bounds otherwise. `from_root` maps the root's
+    /// space into it.
+    Mover {
+        space: TransformNodeId,
+        from_root: Transform,
+    },
+    /// The mover's is flattened (scaled to nothing): nothing is there.
+    Nowhere,
+}
+
+impl RegionSpace {
+    fn of(trees: &PropertyTrees, to_root: &[Transform], mover: Mover) -> Self {
+        let space = match mover {
+            Mover::Document => return Self::Root(PointF::new(0.0, 0.0)),
+            Mover::Scroller(scroller) => trees.scroll(scroller).scroll_translation,
+            Mover::Sticky(sticky) => sticky,
+        };
+        let to = to_root[space.0];
+        match (to.as_translation(), to.inverse()) {
+            (Some(origin), _) => Self::Root(origin),
+            (None, Some(from_root)) => Self::Mover { space, from_root },
+            (None, None) => Self::Nowhere,
+        }
+    }
+
+    /// What maps `space` into where rects are worked out; `None` if
+    /// nowhere. A space the mover moves is under the mover's: its nodes'
+    /// matrices up to there, multiplied (no inverse: content in the
+    /// mover's space maps exactly onto it).
+    fn map_from(
+        &self,
+        trees: &PropertyTrees,
+        to_root: &[Transform],
+        space: TransformNodeId,
+    ) -> Option<Transform> {
+        match self {
+            Self::Root(_) => Some(to_root[space.0]),
+            Self::Mover {
+                space: mover,
+                from_root,
+            } => {
+                let mut to = Transform::IDENTITY;
+                let mut at = space;
+                while at != *mover {
+                    let node = &trees.transform[at.0];
+                    to = node.matrix.then(&to);
+                    match node.parent {
+                        Some(parent) => at = parent,
+                        // Not under it: through the root's.
+                        None => return Some(from_root.then(&to_root[space.0])),
+                    }
+                }
+                Some(to)
+            }
+            Self::Nowhere => None,
+        }
+    }
+
+    /// `rect`, worked out, in the mover's space.
+    fn finish(&self, rect: RectF) -> RectF {
+        match self {
+            Self::Root(origin) => rect.offset(-origin.x, -origin.y),
+            Self::Mover { .. } | Self::Nowhere => rect,
+        }
+    }
+
+    /// `rect`, in the root's space, in the mover's: its bounds there where
+    /// the mover turns or scales.
+    fn root_rect(&self, rect: RectF) -> Option<RectF> {
+        match self {
+            Self::Root(origin) => Some(rect.offset(-origin.x, -origin.y)),
+            Self::Mover { from_root, .. } => Some(from_root.map_rect(rect)),
+            Self::Nowhere => None,
+        }
+    }
 }
 
 /// For each transform node, the innermost [`Mover`] of its space, with the
@@ -168,7 +250,10 @@ pub fn main_thread_scroll_hit_test_region(
         // moved by one under: where it is.
         for (chunk, rect) in over {
             let mover = mover_of[artifact.hit_test.chunks[chunk].state.transform.0];
-            region.push(trees, &to_root, mover, enclosing(rect).inset(-1.0));
+            let space = RegionSpace::of(trees, &to_root, mover);
+            if let Some(rect) = space.root_rect(enclosing(rect).inset(-1.0)) {
+                region.push(mover, rect);
+            }
         }
         covered
     } else {
@@ -185,19 +270,24 @@ pub fn main_thread_scroll_hit_test_region(
             continue;
         }
         let moved_by = mover_of[node.transform.0];
-        let mut rect = enclosing(to_root[node.transform.0].map_rect(enclosing(node.border_box)));
+        let space = RegionSpace::of(trees, &to_root, moved_by);
+        let Some(to) = space.map_from(trees, &to_root, node.transform) else {
+            continue;
+        };
+        let mut rect = enclosing(to.map_rect(enclosing(node.border_box)));
         for clip in trees.clip_chain(node.clip) {
             let clip = &trees.clip[clip.0];
             if let Some(clip_rect) = clip.rect
                 && mover_of[clip.transform.0] == moved_by
+                && let Some(to) = space.map_from(trees, &to_root, clip.transform)
             {
-                rect = rect.intersect(&to_root[clip.transform.0].map_rect(clip_rect));
+                rect = rect.intersect(&to.map_rect(clip_rect));
             }
         }
         if rect.is_empty() {
             continue;
         }
-        region.push(trees, &to_root, moved_by, enclosing(rect).inset(-1.0));
+        region.push(moved_by, space.finish(enclosing(rect).inset(-1.0)));
     }
     region
 }
@@ -233,7 +323,11 @@ pub fn wheel_event_handler_region(
     for chunk in data.chunks.iter().filter(|chunk| chunk.wheel) {
         let state = chunk.state;
         let moved_by = mover_of[state.transform.0];
-        // The clips that move with it, in the root's space.
+        let space = RegionSpace::of(trees, &to_root, moved_by);
+        let Some(to) = space.map_from(trees, &to_root, state.transform) else {
+            continue;
+        };
+        // The clips that move with it, where rects are worked out.
         let clips: Vec<RectF> = trees
             .clip_chain(state.clip)
             .iter()
@@ -241,18 +335,20 @@ pub fn wheel_event_handler_region(
                 let clip = &trees.clip[clip.0];
                 let rect = clip.rect?;
                 (mover_of[clip.transform.0] == moved_by)
-                    .then(|| to_root[clip.transform.0].map_rect(rect))
+                    .then(|| space.map_from(trees, &to_root, clip.transform))
+                    .flatten()
+                    .map(|to| to.map_rect(rect))
             })
             .collect();
         for &target in &data.rects[chunk.rects.clone()] {
-            let mut rect = enclosing(to_root[state.transform.0].map_rect(target));
+            let mut rect = enclosing(to.map_rect(target));
             for clip in &clips {
                 rect = rect.intersect(clip);
             }
             if rect.is_empty() {
                 continue;
             }
-            region.push(trees, &to_root, moved_by, enclosing(rect).inset(-1.0));
+            region.push(moved_by, space.finish(enclosing(rect).inset(-1.0)));
         }
     }
     region
@@ -388,25 +484,37 @@ pub fn frame_attribution_region(
             continue;
         }
         let moved_by = mover_of[state.transform.0];
+        let space = RegionSpace::of(trees, &to_root, moved_by);
+        let Some(to) = space.map_from(trees, &to_root, state.transform) else {
+            continue;
+        };
         let chain = trees.clip_chain(state.clip);
-        let masked = canvas
-            && chain.iter().any(|clip| {
-                let clip = &trees.clip[clip.0];
-                clip.is_rounded() || clip.paths.is_some()
-            });
-        // The clips that move with it, in the root's space.
-        let clips: Vec<RectF> = chain
+        // The clips that move with it, where rects are worked out, and
+        // whether each keeps its sides on the axes there.
+        let clips: Vec<(RectF, bool)> = chain
             .iter()
             .filter_map(|clip| {
                 let clip = &trees.clip[clip.0];
                 let rect = clip.rect?;
-                (mover_of[clip.transform.0] == moved_by)
-                    .then(|| to_root[clip.transform.0].map_rect(rect))
+                let to = (mover_of[clip.transform.0] == moved_by)
+                    .then(|| space.map_from(trees, &to_root, clip.transform))
+                    .flatten()?;
+                Some((to.map_rect(rect), to.preserves_2d_axis_alignment()))
             })
             .collect();
+        // Where it isn't a rect where it is worked out (turned there), it
+        // is its bounds there: which frame is at a point in them isn't
+        // known, as under a mask.
+        let masked = (canvas
+            && chain.iter().any(|clip| {
+                let clip = &trees.clip[clip.0];
+                clip.is_rounded() || clip.paths.is_some()
+            }))
+            || !to.preserves_2d_axis_alignment()
+            || clips.iter().any(|&(_, kept)| !kept);
         for &target in &data.rects[chunk.rects.clone()] {
-            let mut rect = enclosing(to_root[state.transform.0].map_rect(target));
-            for clip in &clips {
+            let mut rect = enclosing(to.map_rect(target));
+            for (clip, _) in &clips {
                 rect = rect.intersect(clip);
             }
             if rect.is_empty() {
@@ -419,15 +527,13 @@ pub fn frame_attribution_region(
             }) {
                 continue;
             }
-            let mut attributed = AttributionRect {
-                rect: enclosing(rect),
-                space: AttributionSpace::Document,
+            rects.push(AttributionRect {
+                rect: space.finish(enclosing(rect)),
+                space: attribution_space(moved_by),
                 order: base::numerics::saturated_cast(order),
                 frame,
                 masked,
-            };
-            place(&mut attributed, trees, &to_root, moved_by);
-            rects.push(attributed);
+            });
         }
     }
     region.rects = rects;
@@ -439,24 +545,13 @@ fn frame_index(frames: &[(NodeId, usize)], iframe: NodeId) -> Option<usize> {
     frames.iter().find(|(i, _)| *i == iframe).map(|(_, f)| *f)
 }
 
-/// Moves `rect`, in the root's space, into the space of what moves it.
-fn place(rect: &mut AttributionRect, trees: &PropertyTrees, to_root: &[Transform], mover: Mover) {
-    let (space, origin) = match mover {
-        Mover::Document => (AttributionSpace::Document, PointF::new(0.0, 0.0)),
-        Mover::Scroller(scroller) => {
-            let space = trees.scroll(scroller).scroll_translation;
-            (
-                AttributionSpace::Scroller(scroller),
-                translation(&to_root[space.0]),
-            )
-        }
-        Mover::Sticky(sticky) => (
-            AttributionSpace::Sticky(sticky),
-            translation(&to_root[sticky.0]),
-        ),
-    };
-    rect.space = space;
-    rect.rect = rect.rect.offset(-origin.x, -origin.y);
+/// The space of what moves an attribution rect.
+fn attribution_space(mover: Mover) -> AttributionSpace {
+    match mover {
+        Mover::Document => AttributionSpace::Document,
+        Mover::Scroller(scroller) => AttributionSpace::Scroller(scroller),
+        Mover::Sticky(sticky) => AttributionSpace::Sticky(sticky),
+    }
 }
 
 /// Whether a wheel can move `node`: on an axis the user may scroll, with
@@ -464,13 +559,6 @@ fn place(rect: &mut AttributionRect, trees: &PropertyTrees, to_root: &[Transform
 fn user_can_scroll(node: &ScrollNode) -> bool {
     (node.user_scrollable_x && node.contents.width > node.container.width)
         || (node.user_scrollable_y && node.contents.height > node.container.height)
-}
-
-/// Where a space only moved by translations is, from the root's.
-fn translation(to_root: &Transform) -> PointF {
-    to_root
-        .as_translation()
-        .expect("a container that is a layer is only translated")
 }
 
 /// For each scroll node that is a layer, whether something hit testing can

@@ -292,12 +292,50 @@ impl PropertyTrees {
         }
     }
 
-    /// Where `node`'s origin is in the document, CSS px, the containers
-    /// at `offsets`. Input finds where it is by it: what is under it is
-    /// only moved (paint makes no layer of what turns or scales).
-    pub(crate) fn position(&self, node: TransformNodeId, offsets: &ScrollOffsets) -> PointF {
-        self.to_document(node, offsets)
-            .map_point(PointF::new(0.0, 0.0))
+    /// Where `at` (the document's space, CSS px) is in `node`'s space, the
+    /// containers at `offsets` (cc's `PointHitsRect` mapping a point by the
+    /// inverse of a layer's screen space transform); `None` where the
+    /// space is flattened, where nothing of it is.
+    pub(crate) fn point_in(
+        &self,
+        node: TransformNodeId,
+        at: PointF,
+        offsets: &ScrollOffsets,
+    ) -> Option<PointF> {
+        Some(self.to_document(node, offsets).inverse()?.map_point(at))
+    }
+
+    /// Whether `at` (the document's space) is inside `clip` and the clips
+    /// around it, each in its own space (their rects: the compositor
+    /// knows no rounded clip's curves).
+    fn clips_contain(&self, mut clip: ClipNodeId, at: PointF, offsets: &ScrollOffsets) -> bool {
+        loop {
+            let node = &self.clip[clip.0];
+            if let Some(rect) = node.rect
+                && !self
+                    .point_in(node.transform, at, offsets)
+                    .is_some_and(|at| rect.contains(at))
+            {
+                return false;
+            }
+            match node.parent {
+                Some(parent) => clip = parent,
+                None => return true,
+            }
+        }
+    }
+
+    /// Where `at` (the document's space) is in `node`'s content, if it is
+    /// where a wheel picks it: in its border box, inside the clips around
+    /// it.
+    fn picked(&self, node: &ScrollTreeNode, at: PointF, offsets: &ScrollOffsets) -> Option<PointF> {
+        let in_box = self
+            .point_in(node.transform, at, offsets)
+            .is_some_and(|at| node.border_box.contains(at));
+        if !in_box || !self.clips_contain(node.clip, at, offsets) {
+            return None;
+        }
+        self.point_in(node.scroll_translation, at, offsets)
     }
 
     /// How far the sticky box of translation `node` moves with the
@@ -362,24 +400,18 @@ impl PropertyTrees {
         let mut blocking = in_region(&self.wheel_event_handler_region, at);
         let mut innermost = None;
         for (index, node) in self.scroll.iter().enumerate() {
-            let origin = self.position(node.transform, offsets);
-            let mut picked_at = node.border_box.offset(origin.x, origin.y);
-            if let Some(clip) = self.clip_rect(node.clip, offsets) {
-                picked_at = picked_at.intersect(&clip);
-            }
-            if !picked_at.contains(at) {
+            let Some(inside) = self.picked(node, at, offsets) else {
                 continue;
-            }
-            let content = self.position(node.scroll_translation, offsets);
-            let inside = PointF::new(at.x - content.x, at.y - content.y);
+            };
             main_thread |= in_region(&node.main_thread_scroll_hit_test_region, inside);
             blocking |= in_region(&node.wheel_event_handler_region, inside);
             // Parents come first: the last is the innermost.
             innermost = Some(ScrollNodeId(index));
         }
         for sticky in &self.sticky_regions {
-            let origin = self.position(sticky.transform, offsets);
-            let inside = PointF::new(at.x - origin.x, at.y - origin.y);
+            let Some(inside) = self.point_in(sticky.transform, at, offsets) else {
+                continue;
+            };
             main_thread |= in_region(&sticky.main_thread_scroll_hit_test_region, inside);
             blocking |= in_region(&sticky.wheel_event_handler_region, inside);
         }
@@ -409,23 +441,8 @@ impl PropertyTrees {
         let inside = |space: AttributionSpace| -> Option<PointF> {
             match space {
                 AttributionSpace::Document => Some(at),
-                AttributionSpace::Scroller(id) => {
-                    let node = &self.scroll[id.0];
-                    let origin = self.position(node.transform, offsets);
-                    let mut picked_at = node.border_box.offset(origin.x, origin.y);
-                    if let Some(clip) = self.clip_rect(node.clip, offsets) {
-                        picked_at = picked_at.intersect(&clip);
-                    }
-                    if !picked_at.contains(at) {
-                        return None;
-                    }
-                    let content = self.position(node.scroll_translation, offsets);
-                    Some(PointF::new(at.x - content.x, at.y - content.y))
-                }
-                AttributionSpace::Sticky(transform) => {
-                    let origin = self.position(transform, offsets);
-                    Some(PointF::new(at.x - origin.x, at.y - origin.y))
-                }
+                AttributionSpace::Scroller(id) => self.picked(&self.scroll[id.0], at, offsets),
+                AttributionSpace::Sticky(transform) => self.point_in(transform, at, offsets),
             }
         };
         let hits: Vec<&AttributionRect> = attribution
@@ -507,24 +524,6 @@ impl PropertyTrees {
             }
         }
     }
-
-    /// What `clip` and the clips around it leave, in the document, CSS px;
-    /// `None` if nothing clips.
-    pub(crate) fn clip_rect(&self, mut clip: ClipNodeId, offsets: &ScrollOffsets) -> Option<RectF> {
-        let mut out: Option<RectF> = None;
-        loop {
-            let node = &self.clip[clip.0];
-            if let Some(rect) = node.rect {
-                let at = self.position(node.transform, offsets);
-                let rect = RectF::new(rect.x + at.x, rect.y + at.y, rect.width, rect.height);
-                out = Some(out.map_or(rect, |o| o.intersect(&rect)));
-            }
-            match node.parent {
-                Some(parent) => clip = parent,
-                None => return out,
-            }
-        }
-    }
 }
 
 impl StickyPositionConstraint {
@@ -568,6 +567,14 @@ fn sticky_axis_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl PropertyTrees {
+        /// Where `node`'s origin is in the document.
+        fn position(&self, node: TransformNodeId, offsets: &ScrollOffsets) -> PointF {
+            self.to_document(node, offsets)
+                .map_point(PointF::new(0.0, 0.0))
+        }
+    }
 
     /// A container at (10, 20) whose content is its element 7's, clipped to
     /// its 100x50 padding box at (12, 22) in its space.
@@ -740,9 +747,10 @@ mod tests {
     fn a_clip_is_where_its_space_is_and_doesnt_scroll() {
         let trees = container();
         let offsets: ScrollOffsets = [(ElementId(7), PointF::new(0.0, 30.0))].into();
-        assert_eq!(trees.clip_rect(ClipNodeId(0), &offsets), None);
+        let clip = |id| trees.draw_clips(id, &Transform::IDENTITY, &offsets).rect;
+        assert_eq!(clip(ClipNodeId(0)), None);
         assert_eq!(
-            trees.clip_rect(ClipNodeId(1), &offsets),
+            clip(ClipNodeId(1)),
             Some(RectF::new(12.0, 22.0, 100.0, 50.0))
         );
     }
@@ -1226,6 +1234,105 @@ mod tests {
                 rect: RectF::new(0.0, 0.0, 200.0, 200.0),
                 radii: [SizeF::new(10.0, 10.0); 4],
             })
+        );
+    }
+
+    /// A container turned 45 degrees about the middle of its 100x100
+    /// border box at (100, 100): content of 100x300 that is its element
+    /// 7's, clipped to its border box in its space, with a region of the
+    /// main thread's 10 px tall across its content's top.
+    fn turned() -> PropertyTrees {
+        let mut trees = PropertyTrees::default();
+        let about_the_middle = Transform::translate(150.0, 150.0)
+            .then(&Transform::rotate(45.0))
+            .then(&Transform::translate(-50.0, -50.0));
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: about_the_middle,
+            scroll: None,
+            sticky: None,
+        });
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: Transform::IDENTITY,
+            scroll: Some(ElementId(7)),
+            sticky: None,
+        });
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(1),
+            rect: Some(RectF::new(0.0, 0.0, 100.0, 100.0)),
+            radii: Default::default(),
+        });
+        trees.scroll.push(ScrollTreeNode {
+            parent: None,
+            element: ElementId(7),
+            scroller: ScrollNode {
+                container_bounds: gfx::SizeF::new(100.0, 100.0),
+                bounds: gfx::SizeF::new(100.0, 300.0),
+                user_scrollable_horizontal: true,
+                user_scrollable_vertical: true,
+            },
+            transform: TransformNodeId(1),
+            border_box: RectF::new(0.0, 0.0, 100.0, 100.0),
+            clip: ClipNodeId(1),
+            scroll_translation: TransformNodeId(2),
+            main_thread_scroll_hit_test_region: Arc::from([RectF::new(0.0, 0.0, 100.0, 10.0)]),
+            wheel_event_handler_region: Arc::from([]),
+        });
+        trees
+    }
+
+    /// A wheel picks a turned container where its turned border box is,
+    /// not its bounds; its region is in its content's space, which its
+    /// offset moves.
+    #[test]
+    fn a_wheel_picks_a_turned_container_where_it_is_turned_to() {
+        let trees = turned();
+        let none = ScrollOffsets::default();
+        // The middle, the corner of its bounds (outside the turned box),
+        // and the turned box's top corner, at (150, 79.3).
+        assert_eq!(hit(&trees, 150.0, 150.0, &none), CONTAINER);
+        assert_eq!(hit(&trees, 82.0, 82.0, &none), VIEWPORT);
+        assert_eq!(
+            hit(&trees, 150.0, 82.0, &none),
+            ScrollHitTest::MainThread { blocking: false },
+            "its content's top"
+        );
+        // Scrolled down 20, its content's top is above the box: what is
+        // there now is below the region.
+        assert_eq!(
+            hit(&trees, 150.0, 82.0, &scrolled(ElementId(7), 0.0, 20.0)),
+            CONTAINER
+        );
+        // Flattened, nothing of it is anywhere.
+        let mut flat = turned();
+        flat.transform[1].matrix = Transform::scale(0.0, 1.0);
+        assert_eq!(hit(&flat, 150.0, 150.0, &none), VIEWPORT);
+    }
+
+    /// A rect of a turned container's content is where the container is
+    /// turned to.
+    #[test]
+    fn a_frame_in_a_turned_container_is_found_where_it_is_turned_to() {
+        let mut trees = turned();
+        trees.frame_attribution = attributed(vec![AttributionRect {
+            space: AttributionSpace::Scroller(ScrollNodeId(0)),
+            ..of(Some(0), 1, RectF::new(0.0, 40.0, 100.0, 20.0))
+        }])
+        .frame_attribution;
+        let none = ScrollOffsets::default();
+        let child = InputAttribution::TargetedFrame(Some(ElementId(100)));
+        let main = InputAttribution::TargetedFrame(None);
+        assert_eq!(
+            trees.frame_attribution(PointF::new(150.0, 150.0), &none),
+            child
+        );
+        // Off the turned box's left corner, though in its bounds (and
+        // the rect's, mapped): the main frame's.
+        assert_eq!(
+            trees.frame_attribution(PointF::new(110.0, 110.0), &none),
+            main
         );
     }
 }

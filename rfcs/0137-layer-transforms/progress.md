@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | 1a. protocol 和 Viz 會畫帶矩陣的 quad（`gfx` 的方法、`SharedQuadState` 的 `quad_to_target_transform` 和 `quad_layer_rect`、aggregator 接起矩陣、`WgpuRenderer` 的齊次座標、取樣和 per-edge AA） | 做完 | 2026-11-29 |
 | 1b. compositor 的矩陣、raster 比例、tile 的邊框和 clip（`TransformNode` 的矩陣和 `to_document`、quad 在 content 空間、二維的理想 raster 比例和 `raster` 的參數、tile 的 border texel、clip 的分類和裁 quad、可見範圍和 interest rect 反向對應） | 做完 | 2026-11-29 |
-| 2. 轉過、縮放的捲動容器和 canvas 成為 layer | 未開始 | |
+| 2a. 輸入照矩陣算（compositor thread 的 hit test 和 frame 歸屬、paint 的 hit test region 和歸屬的 rect） | 做完 | 2026-11-29 |
+| 2b. 轉過、縮放的捲動容器和 canvas 成為 layer | 未開始 | |
 
 ## 驗收
 
@@ -27,6 +28,8 @@
 | compositor 的 property tree：矩陣接在 parent 的之後、捲動接在節點的矩陣之後；只平移的一串照原本的順序加；clip 照誰的軸分類（document 的 scissor、layer 的裁 quad、四分之一圈也是 document 的、縮放的圓角） | `cargo test -p compositor --lib -- property_trees::tests::a_nodes_space property_trees::tests::a_clip_is_drawn` |
 | compositor 畫 frame：轉過的 layer 的 quad 在 content 空間、矩陣、`quad_layer_rect`；縮放的照兩軸的比例 raster；raster 比例的上下限；壓扁的不畫、不建 tile；轉過的長 layer 只有 viewport 附近的 tile；轉過的 damage；tile 的 border 是鄰居的像素、碰到 border 的 invalidation 兩個 tile 都重新 raster；轉過的捲動容器的 clip 裁掉 quad 和 layer rect、捲動時跟著 | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::a_turned layer_tree_host_impl::tests::a_scaled layer_tree_host_impl::tests::a_layers_raster_scale layer_tree_host_impl::tests::a_layer_scaled_to_nothing layer_tree_host_impl::tests::a_tiles_border` |
 | tile 加了邊框、quad 改在 content 空間之後畫面不變（只平移的 layer 照舊對齊像素、取最近點） | `python3 scripts/test.py reftest`、`python3 scripts/test.py scenarios` |
+| compositor thread 的滾輪找轉過的容器：在它轉過的 border box 裡（不是外接矩形），region 在它的內容空間、跟著捲動；壓扁的找不到；frame 歸屬的 rect 一樣 | `cargo test -p compositor --lib -- property_trees::tests::a_wheel_picks_a_turned property_trees::tests::a_frame_in_a_turned` |
+| paint 的 region 在轉過的容器（測試裡標成 layer）的內容空間：同方向的是精確的矩形，再轉 90 度的也是，平移裡再轉的照順序，轉 45 度的取外接矩形；轉過的 iframe 和蓋在它上面的轉過的盒子的歸屬標成不知道，轉 90 度的照舊知道 | `cargo test -p paint --test it -- a_turned` |
 
 ## 做過的檢查
 
@@ -52,3 +55,14 @@
 - **跑過的**：`cargo test -p gfx -p raster -p compositor_paint -p compositor -p viz -p protocol -p renderer` 全過（compositor 150）；`cargo clippy -p gfx -p raster -p compositor_paint -p compositor -p viz -p renderer --all-targets -- -D warnings`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans；`python3 scripts/test.py reftest`（152，0 個非預期的結果）；`python3 scripts/test.py scenarios`（99 次，0 失敗）。
 - **第 1 段做完時**：`cargo test --workspace --no-fail-fast` 5183 通過、0 失敗、1 忽略；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`。
 - **第 1 段的驗收**：`python3 scripts/test.py scenarios --window`（Wayland，75 次，0 失敗；`pipe --window` 通過），看過 `target/automation-results/` 的截圖（`canvas`、`rounded`、Browser 的 UI 和以前一樣）。
+
+### 第 2a 段（2026-11-29，Linux）
+
+- **新的測試**：compositor 的 `property_trees::tests::a_wheel_picks_a_turned_container_where_it_is_turned_to`、`a_frame_in_a_turned_container_is_found_where_it_is_turned_to`（`clip_rect` 拿掉了，`a_clip_is_where_its_space_is_and_doesnt_scroll` 改看 `draw_clips`）；paint 的 `hit_test::a_turned_container_layers_wheel_region_is_in_its_content_space`、`child_frames::a_turned_child_frame_is_masked_where_it_isnt_a_rect`、`child_frames::a_turned_box_over_a_child_frame_is_masked`。paint 還不讓轉過的容器成為 layer，測試直接把它標成 layer（`composited` 的參數）。
+- **mutation test**（`mutants-2a.toml`，13 個）：第一輪 10 個抓到、3 個沒抓到：
+  - 往上乘到移動它的空間時順序反了：測試裡中間只有一個節點，順序沒差，補了平移裡再轉的情況。
+  - 轉過的 frame 沒標成不知道：iframe 自己的 clip 也在轉過的空間，光那一條就標了，補了 `a_turned_box_over_a_child_frame_is_masked`（沒有 clip 的盒子）。
+  - root 的空間的 rect 沒對應到轉過的移動者的空間（`RegionSpace::root_rect`）：只有 sticky 盒子可能蓋到容器的那些 rect 走這條路，而 sticky 盒子要能成為 layer（`composited_sticky` 也看 `can_be_layer`）才會，第 2a 段轉過的走不到。第 2b 段放寬之後補測試、重跑這一個。
+  - 補了測試之後前兩個抓到。抓到的：點用正的矩陣對應、clip 全部包含、clip 在 document 的空間、border box 在內容空間、region 在容器自己的空間、sticky 的 region 和兩種歸屬的空間在 document 的、轉過的移動者照 root 的空間算、root 的空間的 rect 沒移到移動者的空間。
+- **跑過的**：`cargo test -p paint -p compositor -p renderer` 全過（paint 281 個整合測試、compositor 152）；`cargo clippy -p paint -p compositor --all-targets -- -D warnings`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans。
+
