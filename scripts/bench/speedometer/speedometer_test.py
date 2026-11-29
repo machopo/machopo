@@ -793,6 +793,10 @@ class MeasureTests(unittest.TestCase):
             self.assertEqual(sorted(saved["suites"]), ["list", "random"])
             self.assertEqual(len(saved["suites"]["list"]["iterations"]), 6)
             self.assertEqual(saved["environment"]["profile"], "dev")
+            if browser == "machopo":
+                mem = saved["suites"]["list"].get("memory_by_process")
+                self.assertIsInstance(mem, dict)
+                self.assertGreater(mem["total"], 0)
         row = next(line for line in lines if line.startswith("| list |"))
         self.assertRegex(row, r"^\| list \| [\d.]+ \([\d.]+–[\d.]+\) \| [\d.]+ \([\d.]+–[\d.]+\) \| [\d.]+ \| [\d.]+, [\d.]+ \|$")
         self.assertTrue(any(line.startswith("| list | Adding3Items |") for line in lines))
@@ -2076,9 +2080,12 @@ class PipeTests(unittest.TestCase):
             self.assertEqual(new_command[:3], ["machopo", "--remote-debugging-pipe", "--headless"])
             self.assertTrue(new_command[-1].startswith("--remote-debugging-io-pipes="), new_command)
         else:
-            # `sh` puts the pipe at 3 and 4, and machopo runs in its place.
-            self.assertEqual(new_command[:2], ["sh", "-c"])
-            self.assertRegex(new_command[2], r'^exec "\$0" "\$@" 3<&\d+ 4>&\d+$')
+            # `bash` puts the pipe at 3 and 4 (supporting fds >= 10), and machopo runs in its place.
+            self.assertEqual(new_command[:2], ["bash", "-c"])
+            self.assertRegex(
+                new_command[2],
+                r'^exec \d+<&\d+ \d+>&\d+ \d+<&- \d+>&-; exec 3<&\d+ 4>&\d+ \d+<&- \d+>&-; exec "\$0" "\$@"$',
+            )
             self.assertEqual(new_command[3:], ["machopo", "--remote-debugging-pipe", "--headless"])
             self.assertEqual(len(new_options["pass_fds"]), 2)
         self.assertEqual(new_options["stdin"], subprocess.DEVNULL)
@@ -2107,6 +2114,30 @@ class PipeTests(unittest.TestCase):
             self.assertEqual(read, [b'{"id":1}\0'])
             self.assertEqual(process.wait(timeout=10), 0)
             from_browser.close()
+
+    @unittest.skipIf(sys.platform == "win32", "a shell script for the browser")
+    def test_high_fd_numbers_still_reach_3_and_4(self):
+        # Occupy low fds so `os.pipe()` allocates descriptors >= 10 (which
+        # `dash`'s `/bin/sh` rejects with `Syntax error: Bad fd number`).
+        held = [os.open(os.devnull, os.O_RDONLY) for _ in range(12)]
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                browser = Path(folder) / "browser"
+                browser.write_text("#!/bin/sh\nexec cat <&3 >&4\n", encoding="utf-8")
+                browser.chmod(0o755)
+                process, to_browser, from_browser = common.start_with_pipe([str(browser)])
+                to_browser.write(b'{"id":2}\0')
+                to_browser.close()
+                read = []
+                reader = threading.Thread(target=lambda: read.append(from_browser.read()), daemon=True)
+                reader.start()
+                reader.join(timeout=10)
+                self.assertEqual(read, [b'{"id":2}\0'])
+                self.assertEqual(process.wait(timeout=10), 0)
+                from_browser.close()
+        finally:
+            for fd in held:
+                os.close(fd)
 
 
 class SingleProcessTests(unittest.TestCase):

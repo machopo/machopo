@@ -604,5 +604,227 @@ class WptrunnerRunOptionsTests(unittest.TestCase):
         self.assertEqual(kwargs["reftest_screenshot"], "none")
 
 
+class BenchExportTests(unittest.TestCase):
+    def _make_suite_run(self, suite: str, totals: list[float], *, status: str = "done", errors=None,
+                        summary_count: int = 3, memory_total: int | None = None) -> dict:
+        iterations = []
+        summaries = []
+        for total in totals:
+            sync = total * 0.75
+            async_t = total * 0.25
+            iterations.append({
+                suite: {
+                    "total": total,
+                    "tests": {
+                        "StepA": {"total": total, "tests": {"Sync": sync, "Async": async_t}},
+                    },
+                }
+            })
+            summaries.append({
+                f"{suite}/StepA": {
+                    "elements": {"div": summary_count},
+                    "classes": {"item": summary_count},
+                    "text": summary_count * 5,
+                }
+            })
+        run = {
+            "status": status,
+            "errors": errors or [],
+            "iterations": iterations,
+            "summaries": summaries,
+        }
+        if memory_total is not None:
+            run["memory_by_process"] = {
+                "browser": memory_total // 3,
+                "renderer": memory_total - memory_total // 3,
+                "total": memory_total,
+            }
+        return run
+
+    def test_stats_and_machine_normalization(self):
+        self.assertEqual(dashboard.calc_median([10.0, 20.0, 30.0]), 20.0)
+        self.assertEqual(dashboard.calc_median([10.0, 20.0, 30.0, 40.0]), 25.0)
+        self.assertEqual(dashboard.calc_p95([float(i) for i in range(1, 21)]), 19.0)
+        self.assertAlmostEqual(dashboard.calc_geomean([4.0, 9.0]), 6.0, places=6)
+
+        mid = dashboard.normalize_machine_id({
+            "os": "Linux-7.2.7-x86_64",
+            "cpu": "AMD Custom CPU 1772",
+            "gpu": "AMD Radeon Graphics (RADV NAVI33) (DiscreteGpu, Vulkan)",
+        })
+        self.assertEqual(mid, "linux-amd-custom-cpu-1772-amd-radeon-graphics")
+
+    def test_full_20_suite_export_scores_memory_and_subtests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                "date": "2026-11-29",
+                "machopo": "1234567890ab",
+                "profile": "perf",
+                "chrome": "152.0.7977.82",
+                "os": "Linux-7.2.7-x86_64",
+                "cpu": "AMD Custom CPU 1772",
+                "cores": 12,
+                "gpu": "AMD Radeon Graphics (RADV NAVI33) (DiscreteGpu, Vulkan)",
+                "renderers": "processes of their own",
+            }
+            m_suites = {}
+            c_suites = {}
+            for i in range(20):
+                name = f"Suite-{i:02d}"
+                # machopo: median 100.0 ms, first 120.0, min 90.0, p95 120.0
+                m_suites[name] = self._make_suite_run(
+                    name,
+                    [120.0, 90.0, 100.0, 100.0, 105.0, 95.0, 100.0, 100.0, 100.0, 110.0],
+                    memory_total=(200 + i) * 2**20,
+                )
+                # Chrome: median 50.0 ms -> ratio 2.0, score_chrome = 20.0, score_machopo = 10.0
+                c_suites[name] = self._make_suite_run(
+                    name,
+                    [55.0, 48.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 52.0],
+                )
+
+            m_path = root / "machopo-runs.json"
+            c_path = root / "chrome-runs.json"
+            m_path.write_text(json.dumps({"environment": env, "iterations": 10, "suites": m_suites}), encoding="utf-8")
+            c_path.write_text(json.dumps({"environment": env, "iterations": 10, "suites": c_suites}), encoding="utf-8")
+
+            out = root / "staging"
+            latest = dashboard.export_speedometer(
+                m_path,
+                c_path,
+                out,
+                machine_id="steam-machine",
+                machine_label="Steam Machine (SteamOS)",
+                timestamp="2026-11-29T20:00:00Z",
+            )
+            entry = latest["by_machine"]["steam-machine"]
+            self.assertEqual(entry["valid_suites"], 20)
+            self.assertEqual(entry["total_suites"], 20)
+            self.assertEqual(entry["score_machopo"], 10.0)
+            self.assertEqual(entry["score_chrome"], 20.0)
+            self.assertEqual(entry["ratio_geomean"], 2.0)
+            self.assertEqual(entry["peak_memory_mib"], 219.0)
+            self.assertFalse(entry["chrome_baseline_drift"])
+            self.assertEqual(entry["regressions"], [])
+
+            s0 = entry["suites"]["Suite-00"]
+            self.assertEqual(s0["machopo_median_ms"], 100.0)
+            self.assertEqual(s0["machopo_min_ms"], 90.0)
+            self.assertEqual(s0["machopo_first_ms"], 120.0)
+            self.assertEqual(s0["machopo_p95_ms"], 120.0)
+            self.assertEqual(s0["ratio"], 2.0)
+            self.assertEqual(s0["tests"][0]["name"], "StepA")
+            self.assertEqual(s0["tests"][0]["machopo_sync_ms"], 75.0)
+            self.assertEqual(s0["tests"][0]["machopo_async_ms"], 25.0)
+            self.assertEqual(s0["tests"][0]["chrome_sync_ms"], 37.5)
+            self.assertEqual(s0["tests"][0]["ratio"], 2.0)
+
+            # History keeps per-suite summary without sub-test arrays.
+            history = json.loads((out / "data" / "benchmarks" / "history.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(history["runs"]), 1)
+            self.assertNotIn("tests", history["runs"][0]["suites"]["Suite-00"])
+            md = (out / "data" / "benchmarks" / "latest.md").read_text(encoding="utf-8")
+            self.assertIn("2.00x", md)
+            self.assertIn("219.0 MiB", md)
+
+    def test_invalid_suite_nulls_total_score_and_preserves_geomean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"machopo": "aaa11111", "profile": "perf", "chrome": "152.0", "os": "Linux", "cpu": "CPU", "gpu": "GPU"}
+            m_suites = {f"S{i}": self._make_suite_run(f"S{i}", [100.0, 100.0]) for i in range(20)}
+            c_suites = {f"S{i}": self._make_suite_run(f"S{i}", [50.0, 50.0]) for i in range(20)}
+            # Break S00 DOM summary mismatch against Chrome.
+            m_suites["S0"] = self._make_suite_run("S0", [100.0, 100.0], summary_count=99)
+
+            m_path = root / "m.json"
+            c_path = root / "c.json"
+            m_path.write_text(json.dumps({"environment": env, "iterations": 2, "suites": m_suites}), encoding="utf-8")
+            c_path.write_text(json.dumps({"environment": env, "iterations": 2, "suites": c_suites}), encoding="utf-8")
+
+            latest = dashboard.export_speedometer(m_path, c_path, root / "out", machine_id="m1")
+            entry = latest["by_machine"]["m1"]
+            self.assertEqual(entry["valid_suites"], 19)
+            self.assertEqual(entry["total_suites"], 20)
+            self.assertIsNone(entry["score_machopo"])
+            self.assertIsNone(entry["score_chrome"])
+            self.assertEqual(entry["ratio_geomean"], 2.0)
+            self.assertFalse(entry["suites"]["S0"]["valid"])
+            self.assertIn("error", entry["suites"]["S0"])
+
+    def test_machine_isolation_chrome_drift_and_suite_regressions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "staging"
+            hist = out / "data" / "benchmarks" / "history.json"
+            lat = out / "data" / "benchmarks" / "latest.json"
+
+            def export_run(machine_id, ts, rev, chrome_ver, m_vals, c_vals, *, invalid_suite=None):
+                env = {
+                    "machopo": rev,
+                    "profile": "perf",
+                    "chrome": chrome_ver,
+                    "os": "Linux",
+                    "cpu": "CPU",
+                    "gpu": "GPU",
+                }
+                m_suites = {
+                    f"S{i}": self._make_suite_run(
+                        f"S{i}", [m_vals[i]], status="timeout" if f"S{i}" == invalid_suite else "done"
+                    )
+                    for i in range(20)
+                }
+                c_suites = {f"S{i}": self._make_suite_run(f"S{i}", [c_vals[i]]) for i in range(20)}
+                m_path = root / f"m-{ts}.json"
+                c_path = root / f"c-{ts}.json"
+                m_path.write_text(json.dumps({"environment": env, "iterations": 1, "suites": m_suites}), encoding="utf-8")
+                c_path.write_text(json.dumps({"environment": env, "iterations": 1, "suites": c_suites}), encoding="utf-8")
+                return dashboard.export_speedometer(
+                    m_path,
+                    c_path,
+                    out,
+                    history_path=hist if hist.exists() else None,
+                    latest_path=lat if lat.exists() else None,
+                    machine_id=machine_id,
+                    timestamp=ts,
+                )
+
+            # Baseline on steam-machine: machopo=100, chrome=50 across all 20 suites.
+            export_run("steam-machine", "2026-11-29T10:00:00Z", "rev11111", "152.0", [100.0] * 20, [50.0] * 20)
+
+            # Different machine with wildly different numbers -> isolated, no alerts.
+            other = export_run("other-box", "2026-11-29T11:00:00Z", "rev11111", "152.0", [200.0] * 20, [80.0] * 20)
+            self.assertFalse(other["by_machine"]["other-box"]["chrome_baseline_drift"])
+            self.assertEqual(other["by_machine"]["other-box"]["regressions"], [])
+            self.assertIn("steam-machine", other["by_machine"])
+
+            # Second run on steam-machine, same Chrome version, all 20 valid:
+            # Chrome drifts +10% slower (55ms -> score_chrome drops ~9.1% > 5%, testing score_chrome branch),
+            # S0 machopo worsens +10% (110ms), S1 worsens +3% (103ms, <=5% no alert).
+            m2 = [100.0] * 20
+            m2[0] = 110.0
+            m2[1] = 103.0
+            c2 = [55.0] * 20
+            run2 = export_run("steam-machine", "2026-11-30T10:00:00Z", "rev22222", "152.0", m2, c2)
+            e2 = run2["by_machine"]["steam-machine"]
+            self.assertIsNotNone(e2["score_chrome"])
+            self.assertTrue(e2["chrome_baseline_drift"])
+            self.assertEqual([r["suite"] for r in e2["regressions"]], ["S0"])
+
+            # Third run on steam-machine, same Chrome version, with S2 invalid (score_chrome is None):
+            # tests geomean fallback drift branch (Chrome 55 -> 62ms, +12.7% > 5%) and invalid regression.
+            run3 = export_run("steam-machine", "2026-12-01T10:00:00Z", "rev33333", "152.0", [100.0] * 20, [62.0] * 20, invalid_suite="S2")
+            e3 = run3["by_machine"]["steam-machine"]
+            self.assertIsNone(e3["score_chrome"])
+            self.assertTrue(e3["chrome_baseline_drift"])
+            self.assertEqual([r["suite"] for r in e3["regressions"]], ["S2"])
+
+            # Fourth run on steam-machine with a NEW Chrome version (153.0) and big Chrome shift:
+            # different Chrome version must NOT flag chrome_baseline_drift.
+            run4 = export_run("steam-machine", "2026-12-02T10:00:00Z", "rev44444", "153.0", [100.0] * 20, [40.0] * 20)
+            e4 = run4["by_machine"]["steam-machine"]
+            self.assertFalse(e4["chrome_baseline_drift"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -380,9 +380,10 @@ def start_with_pipe(command: list[str], **options) -> tuple[subprocess.Popen, ty
     a pipe where Chrome's `--remote-debugging-pipe` takes it, and machopo's:
     on Windows two handles `--remote-debugging-io-pipes` names (put at the
     end of `command`), which it inherits and nothing else does; elsewhere
-    file descriptors 3 (what it reads) and 4 (what it writes), which `sh`
+    file descriptors 3 (what it reads) and 4 (what it writes), which `bash`
     moves the pipe's ends to (`subprocess` keeps a descriptor's number, and
-    a wrapper hands them on). On `browser_cpus`. `options` are `Popen`'s.
+    a wrapper hands them on; `/bin/sh` on Debian/Ubuntu is `dash`, which
+    rejects fds >= 10). On `browser_cpus`. `options` are `Popen`'s.
     The process, the file its input is written to, and the one its output
     is read from."""
     to_child, to_browser = os.pipe()
@@ -401,7 +402,18 @@ def start_with_pipe(command: list[str], **options) -> tuple[subprocess.Popen, ty
         options = {**options, "startupinfo": startup, "close_fds": True}
         command = on_browser_cpus(command)
     else:
-        command = on_browser_cpus(["sh", "-c", f'exec "$0" "$@" 3<&{to_child} 4>&{from_child}', *command])
+        # `bash` rather than `sh`: Debian/Ubuntu's `/bin/sh` is `dash`, which
+        # rejects redirections with multi-digit fd numbers (>= 10). Stage
+        # through two fresh fds so `to_child == 4` or `from_child == 3` never
+        # clobber each other, and close the originals before `exec`.
+        t1 = max(5, to_child, from_child) + 1
+        t2 = t1 + 1
+        move = (
+            f"exec {t1}<&{to_child} {t2}>&{from_child} {to_child}<&- {from_child}>&-; "
+            f"exec 3<&{t1} 4>&{t2} {t1}<&- {t2}>&-; "
+            'exec "$0" "$@"'
+        )
+        command = on_browser_cpus(["bash", "-c", move, *command])
         options = {**options, "pass_fds": (to_child, from_child)}
     try:
         with browser_affinity():

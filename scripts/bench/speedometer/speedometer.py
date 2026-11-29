@@ -1381,6 +1381,8 @@ def cmd_measure(args, all_suites: list[tuple[str, bool]], chosen: list[str] | No
                 else:
                     result = run_in_chrome(server, url, timeout)
                 run = parse_run(result)
+                if browser == "machopo" and "error" not in run and result.get("memory_by_process") is not None:
+                    run["memory_by_process"] = result["memory_by_process"]
                 results[browser][name] = run
                 print(f"  {name}, {browser}: {run.get('status') or run['error']}, "
                       f"{time.monotonic() - started:.0f} s")

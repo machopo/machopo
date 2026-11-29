@@ -150,11 +150,11 @@ class CpuTests(unittest.TestCase):
                 common.MachopoPipe(Path("machopo"), None, wrapper=["perf", "record"])
             with self.assertRaises(OSError):
                 common.ChromePipe(["--headless=new"])
-        # Both through `sh`, which puts the pipe at 3 and 4, and runs what it
+        # Both through `bash`, which puts the pipe at 3 and 4, and runs what it
         # was given in its place: machopo under its sampler.
-        self.assertEqual(started[0][:5], ["taskset", "-c", "0-1,12", "sh", "-c"])
+        self.assertEqual(started[0][:5], ["taskset", "-c", "0-1,12", "bash", "-c"])
         self.assertEqual(started[0][6:9], ["perf", "record", "machopo"])
-        self.assertEqual(started[1][:4], ["taskset", "-c", "0-1,12", "sh"])
+        self.assertEqual(started[1][:4], ["taskset", "-c", "0-1,12", "bash"])
         with mock.patch.object(common, "browser_cpus", lambda: None):
             self.assertEqual(common.on_browser_cpus(["machopo"]), ["machopo"])
 

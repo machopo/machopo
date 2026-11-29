@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 第 1 段：全量 WPT 執行器與資料彙整引擎（`machopo`） | 已完成 | 2026-11-29 |
-| 第 2 段：Speedometer 3.1 匯出與偵測（`machopo`） | 待辦 | |
+| 第 2 段：Speedometer 3.1 匯出與偵測（`machopo`） | 已完成 | 2026-11-29 |
 | 第 3 段：純靜態監控網站前端（`machopo-dashboard` ＋ `machopo` 的 `serve`） | 待辦 | |
 | 第 4 段：發佈管線、GitHub Pages 自動部署與 Steam Machine 排程文件 | 待辦 | |
 
@@ -18,6 +18,8 @@
 | `wptrunner_machopo` 新參數（`--no-restart-on-unexpected`、`--no-fail-on-unexpected`、`--reftest-screenshot none`、`--chunk-type hash`）且不改變既有預設 | `python3 scripts/dashboard_test.py`、`python3 scripts/wpt_expectations_test.py` |
 | 全量 WPT 彙整引擎（六類狀態、0-subtest 合成單位、`all`/`enrolled` 雙視角、靜態 `.ini` 預期與 OS 條件、大目錄二層切分、300 字元訊息截斷、退步／進步／納管候選偵測、分片續跑檢查、`full-exclude.txt` 理由檢查） | `python3 scripts/dashboard_test.py`、`python3 scripts/test.py mutate rfcs/0133-wpt-benchmark-dashboard/mutations-stage1.toml` |
 | 小目錄端到端實跑（含分片續跑、大量失敗 reftest 不寫入 base64 截圖、`../third_party/wpt` 維持未動） | `python3 scripts/dashboard.py wpt-full dom/lists/ --profile dev --no-build --chunks 2 --processes 4`（接 `--resume`）、`python3 scripts/dashboard.py wpt-full css/css-gaps/ --profile dev --no-build --processes 4` |
+| Speedometer 3.1 匯出引擎（官方總分與幾何平均、`median`/`p95`/`min`/`first`、sub-test `sync`/`async`、無效 suite 總分歸 `null`、`machine_id` 硬體隔離、Chrome 基線漂移與退步偵測、`memory_by_process` 匯出） | `python3 scripts/dashboard_test.py`、`python3 scripts/test.py mutate rfcs/0133-wpt-benchmark-dashboard/mutations-stage2.toml` |
+| Linux 上 Chrome for Testing CDP pipe（fd 3/4 支援兩位數 fd）與 `machopo-runs.json` 記錄 `memory_by_process` | `python3 scripts/bench/speedometer/speedometer_test.py`、`python3 scripts/bench/blink_perf/blink_perf_test.py`、`python3 scripts/bench/raster/raster_test.py`、`python3 scripts/bench/census/census_test.py` |
 
 ## 做過的檢查
 
@@ -33,3 +35,17 @@
   - `python3 scripts/dashboard.py wpt-full css/css-gaps/ --profile dev --no-build --processes 4`：38.3 秒跑完 582 支測試（含 521 支 FAIL reftest，無重啟瀏覽器，`Enrolled` 精準對上 `include.txt` 裡的 21 支，並揪出 1 個納管候選 `css/css-gaps/agnostic/` 7/7）；驗證 `raw.log` 內 `reftest_screenshots` 為 0 筆、未建立 `screenshots/` 目錄、`../third_party/wpt` 的 `git status --porcelain --ignored` 為空。
   - 既有 `python3 scripts/test.py wpt dom/lists/ --no-build --processes 4`：確認維持原本讀 `.ini` metadata、遇 unexpected 重啟與回傳非零碼的行為未受影響。
 - **靜態檢查**：`python3 scripts/sanity.py` 全 7 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`）與 CI Python 測試（`sanity_numerics_test.py`、`ci_patches_test.py`、`mutate_test.py`）全數通過。
+
+### 第 2 段（2026-11-29，Linux x86-64 SteamOS 3.9.5 ＋ Ubuntu 24.04 `machopo-dev` 容器，Chrome for Testing 152.0.7977.82）
+
+- **找到並修正的 Linux bug**：`scripts/bench/common.py` 的 `start_with_pipe` 原本透過 `sh -c 'exec "$0" "$@" 3<&N 4>&M'` 搬動 pipe fd，在 Ubuntu 24.04 上 `/bin/sh` 是 `dash`，對兩位數 fd（`>= 10`）直接報 `Syntax error: Bad fd number`，導致 Linux 上 Chrome 與 machopo 的 CDP pipe 全數啟動失敗。改為 `bash -c` 並經兩個暫存 fd 兩段搬移且關閉原始 fd（同時避開 `to_child == 4` / `from_child == 3` 互蓋），補上高編號 fd（`>= 10`）回歸測試，並更新 `docs/limitations.md` 移除 Linux 的未驗證標記（保留 macOS）。
+- **單元測試**：
+  - `python3 scripts/dashboard_test.py`：14 通過 / 0 失敗（新增 4 組 Speedometer 3.1 匯出測試：統計函式與硬體正規化、20 suite 官方總分與 `peak_memory_mib`/sub-test 明細、無效 suite 總分歸 `null` 並保留幾何平均、`machine_id` 硬體隔離＋同版 Chrome 基線漂移兩條分支＋跨版 Chrome 不誤報＋suite 退步偵測）。
+- **Mutation test**：`python3 scripts/test.py mutate rfcs/0133-wpt-benchmark-dashboard/mutations-stage2.toml` — 首次跑抓出測試缺口（原本退步測試含 1 個無效 suite 導致只走 `geomean` fallback 分支、漏測 `score_chrome` 主分支），補齊測試案例並拆成兩個 mutant 後 **11/11 全部抓到**。
+- **量測工具回歸測試（含真實 Linux Chrome for Testing）**：
+  - `python3 scripts/bench/speedometer/speedometer_test.py`：全套 142 通過（4 skipped，皆為 Windows/macOS/perf 專屬測試），`MeasureTests`（含驗證 `machopo-runs.json` 寫入 `memory_by_process`）與 `PipeTests`（含 `>= 10` 高編號 fd 測試）10/10 通過。註：`test_profiles_of_both` 偶見 `profiles.py` 既有的負 `timeDelta` 造成 `whole` 與 `timed + OUTSIDE` 差 0.002 ms（本次未改 `profiles.py`）。
+  - `python3 scripts/bench/blink_perf/blink_perf_test.py`：46 通過（1 skipped）。
+  - `python3 scripts/bench/raster/raster_test.py`：13 通過。
+  - `python3 scripts/bench/census/census_test.py`：5 通過。
+- **靜態檢查**：`cargo fmt --check`、`python3 scripts/sanity.py` 全 7 項與全部腳本測試通過。
+- **備註**：遵守平常不主動跑 Speedometer 之約定，本段未自動跑正式 20-suite `bench.py speedometer`；待使用者需要時可在 Steam Machine 上直接執行 `python3 scripts/bench.py speedometer` 接 `python3 scripts/dashboard.py bench-export --machine steam-machine` 建立首筆乾淨基線。

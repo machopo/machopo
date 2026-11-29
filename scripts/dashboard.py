@@ -3,6 +3,7 @@
 
     python3 scripts/dashboard.py wpt-full [TEST ...] [--profile NAME] [--chunks N] [--resume]
     python3 scripts/dashboard.py wpt-aggregate REPORT [REPORT ...] --manifest FILE [--out DIR]
+    python3 scripts/dashboard.py bench-export [--machine ID] [--out DIR]
 
 `wpt-full` runs the entire upstream WPT checkout (`testharness`, `reftest`,
 `crashtest`) without `.ini` expectations, with unexpected-result restarts and
@@ -11,6 +12,11 @@ chunks finish, it aggregates them into the static dashboard's JSON and Markdown
 outputs under `target/dashboard/staging/` (`All WPT` and `Enrolled` views,
 directory tree, sharded per-file/subtest details, and regression / enroll
 candidate detection).
+
+`bench-export` consumes `python3 scripts/bench.py speedometer`'s
+`machopo-runs.json` and `chrome-runs.json` and exports hardware-isolated
+Speedometer 3.1 history, suite/sub-test medians, regression alerts, and Chrome
+baseline drift checks under `target/dashboard/staging/data/benchmarks/`.
 
 Standard library only. Exits non-zero on failure.
 """
@@ -22,6 +28,7 @@ import datetime
 import gzip
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -44,8 +51,14 @@ DEFAULT_METADATA_DIR = ROOT / "tests" / "wpt" / "metadata"
 DEFAULT_EXCLUDE_FILE = ROOT / "tests" / "wpt" / "full-exclude.txt"
 DEFAULT_MANIFEST = WPTRUNNER / "MANIFEST.json"
 DEFAULT_PREV_STATUS = DEFAULT_STAGING / "wpt-prev-status.json.gz"
+DEFAULT_SPEEDOMETER_DIR = ROOT / "target" / "bench" / "speedometer"
+DEFAULT_MACHOPO_RUNS = DEFAULT_SPEEDOMETER_DIR / "machopo-runs.json"
+DEFAULT_CHROME_RUNS = DEFAULT_SPEEDOMETER_DIR / "chrome-runs.json"
 
 SCHEMA_VERSION = 1
+SPEEDOMETER_DEFAULT_SUITES = 20
+DEFAULT_DRIFT_THRESHOLD = 0.05
+DEFAULT_REGRESSION_THRESHOLD = 0.05
 FULL_TEST_TYPES = ("testharness", "reftest", "crashtest")
 OUTCOMES = ("pass", "fail", "error", "timeout", "crash", "skip")
 STATUS_CODE = {
@@ -71,6 +84,7 @@ EXE = ".exe" if sys.platform == "win32" else ""
 
 _TEST_PY = None
 _CI_PY = None
+_SPEEDOMETER_PY = None
 
 
 def load_test_py():
@@ -97,6 +111,26 @@ def load_ci_py():
         spec.loader.exec_module(mod)
         _CI_PY = mod
     return _CI_PY
+
+
+def load_speedometer_py():
+    """Loads `scripts/bench/speedometer/speedometer.py` for run validity checks."""
+    global _SPEEDOMETER_PY
+    if _SPEEDOMETER_PY is None:
+        bench_dir = str(ROOT / "scripts" / "bench")
+        speedo_dir = str(ROOT / "scripts" / "bench" / "speedometer")
+        for p in (speedo_dir, bench_dir):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        spec = importlib.util.spec_from_file_location(
+            "machopo_speedometer_py", ROOT / "scripts" / "bench" / "speedometer" / "speedometer.py"
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        _SPEEDOMETER_PY = mod
+    return _SPEEDOMETER_PY
 
 
 def git_rev(repo: Path) -> str:
@@ -1337,6 +1371,556 @@ def print_summary(latest: dict[str, Any], out_dir: Path) -> None:
     )
 
 
+# --- Speedometer 3.1 benchmark export ---------------------------------------
+
+
+def calc_median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def calc_p95(values: list[float]) -> float:
+    """Nearest-rank 95th percentile."""
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))
+    return ordered[idx]
+
+
+def calc_geomean(values: list[float]) -> float:
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+def _slugify(text: str, max_len: int = 32) -> str:
+    cleaned = re.sub(r"\([^)]*\)", " ", text)
+    slug = re.sub(r"[^a-z0-9]+", "-", cleaned.lower()).strip("-")
+    return slug[:max_len].strip("-") or "unknown"
+
+
+def normalize_machine_id(env: dict[str, Any]) -> str:
+    """Normalizes `os + cpu + gpu` from Speedometer's environment dict into a
+    stable hardware group identifier when `--machine` is not explicitly given."""
+    raw_os = str(env.get("os", "")).lower()
+    if "linux" in raw_os:
+        os_slug = "linux"
+    elif "darwin" in raw_os or "macos" in raw_os or "mac" in raw_os:
+        os_slug = "macos"
+    elif "win" in raw_os:
+        os_slug = "windows"
+    else:
+        os_slug = _slugify(raw_os, 16)
+    cpu_slug = _slugify(str(env.get("cpu", "")), 24)
+    gpu_slug = _slugify(str(env.get("gpu", "")), 24)
+    return f"{os_slug}-{cpu_slug}-{gpu_slug}"
+
+
+def machine_metadata(env: dict[str, Any], label: str | None = None) -> dict[str, str]:
+    os_name = str(env.get("os", "unknown"))
+    cpu = str(env.get("cpu", "unknown"))
+    gpu = str(env.get("gpu", "unknown"))
+    short_os = (
+        "Linux" if "linux" in os_name.lower()
+        else "macOS" if ("darwin" in os_name.lower() or "macos" in os_name.lower())
+        else "Windows" if "win" in os_name.lower()
+        else os_name
+    )
+    return {
+        "label": label or f"{cpu} ({short_os})",
+        "os": short_os,
+        "cpu": cpu,
+        "gpu": gpu,
+    }
+
+
+def _extract_suite_totals(run: dict[str, Any], suite: str) -> list[float] | None:
+    iterations = run.get("iterations")
+    if not isinstance(iterations, list) or not iterations:
+        return None
+    totals: list[float] = []
+    for it in iterations:
+        entry = it.get(suite) if isinstance(it, dict) else None
+        if not isinstance(entry, dict) or not isinstance(entry.get("total"), (int, float)):
+            return None
+        val = float(entry["total"])
+        if val <= 0:
+            return None
+        totals.append(val)
+    return totals
+
+
+def _extract_subtests(
+    m_run: dict[str, Any],
+    c_run: dict[str, Any] | None,
+    suite: str,
+) -> list[dict[str, Any]]:
+    first_tests = m_run["iterations"][0].get(suite, {}).get("tests", {})
+    if not isinstance(first_tests, dict):
+        return []
+    rows: list[dict[str, Any]] = []
+    for test_name in first_tests:
+        m_sync = [
+            float(it[suite]["tests"][test_name]["tests"]["Sync"])
+            for it in m_run["iterations"]
+            if test_name in it.get(suite, {}).get("tests", {})
+        ]
+        m_async = [
+            float(it[suite]["tests"][test_name]["tests"]["Async"])
+            for it in m_run["iterations"]
+            if test_name in it.get(suite, {}).get("tests", {})
+        ]
+        if not m_sync or not m_async:
+            continue
+        m_sync_med = calc_median(m_sync)
+        m_async_med = calc_median(m_async)
+        entry: dict[str, Any] = {
+            "name": test_name,
+            "machopo_sync_ms": round(m_sync_med, 3),
+            "machopo_async_ms": round(m_async_med, 3),
+        }
+        if c_run is not None:
+            c_sync = [
+                float(it[suite]["tests"][test_name]["tests"]["Sync"])
+                for it in c_run["iterations"]
+                if test_name in it.get(suite, {}).get("tests", {})
+            ]
+            c_async = [
+                float(it[suite]["tests"][test_name]["tests"]["Async"])
+                for it in c_run["iterations"]
+                if test_name in it.get(suite, {}).get("tests", {})
+            ]
+            if c_sync and c_async:
+                c_sync_med = calc_median(c_sync)
+                c_async_med = calc_median(c_async)
+                entry["chrome_sync_ms"] = round(c_sync_med, 3)
+                entry["chrome_async_ms"] = round(c_async_med, 3)
+                c_tot = c_sync_med + c_async_med
+                entry["ratio"] = round((m_sync_med + m_async_med) / c_tot, 4) if c_tot > 0 else None
+        rows.append(entry)
+    return rows
+
+
+def detect_chrome_drift(
+    cur_run: dict[str, Any],
+    prev_run: dict[str, Any] | None,
+    threshold: float = DEFAULT_DRIFT_THRESHOLD,
+) -> tuple[bool, float | None]:
+    """Detects whether Chrome's baseline drifted beyond `threshold` between two
+    runs on the same machine and same Chrome version."""
+    if prev_run is None:
+        return False, None
+    cur_ver = cur_run.get("chrome_version")
+    if not cur_ver or cur_ver != prev_run.get("chrome_version"):
+        return False, None
+
+    cur_score = cur_run.get("score_chrome")
+    prev_score = prev_run.get("score_chrome")
+    if isinstance(cur_score, (int, float)) and isinstance(prev_score, (int, float)) and prev_score > 0:
+        pct = (cur_score - prev_score) / prev_score
+        return abs(pct) > threshold, round(pct * 100.0, 2)
+
+    cur_suites = cur_run.get("suites", {})
+    prev_suites = prev_run.get("suites", {})
+    cur_vals: list[float] = []
+    prev_vals: list[float] = []
+    for name, c_suite in cur_suites.items():
+        p_suite = prev_suites.get(name)
+        if not (c_suite.get("valid") and p_suite and p_suite.get("valid")):
+            continue
+        cm = c_suite.get("chrome_median_ms")
+        pm = p_suite.get("chrome_median_ms")
+        if isinstance(cm, (int, float)) and isinstance(pm, (int, float)) and cm > 0 and pm > 0:
+            cur_vals.append(float(cm))
+            prev_vals.append(float(pm))
+    if not cur_vals:
+        return False, None
+    cur_gm = calc_geomean(cur_vals)
+    prev_gm = calc_geomean(prev_vals)
+    pct = (cur_gm - prev_gm) / prev_gm
+    return abs(pct) > threshold, round(pct * 100.0, 2)
+
+
+def detect_bench_regressions(
+    cur_suites: dict[str, dict[str, Any]],
+    prev_suites: dict[str, dict[str, Any]] | None,
+    threshold: float = DEFAULT_REGRESSION_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Detects per-suite regressions (> `threshold` slowdown in machopo median
+    or machopo/Chrome ratio, or a previously valid suite turning invalid)."""
+    if not prev_suites:
+        return []
+    regressions: list[dict[str, Any]] = []
+    for name, prev_s in sorted(prev_suites.items()):
+        if not prev_s.get("valid"):
+            continue
+        cur_s = cur_suites.get(name)
+        if cur_s is None:
+            continue
+        if not cur_s.get("valid"):
+            regressions.append({
+                "suite": name,
+                "reason": "became invalid",
+                "error": cur_s.get("error", ""),
+                "prev_machopo_median_ms": prev_s.get("machopo_median_ms"),
+                "machopo_median_ms": None,
+                "machopo_change_pct": None,
+                "prev_ratio": prev_s.get("ratio"),
+                "ratio": None,
+                "ratio_change_pct": None,
+            })
+            continue
+        prev_m = prev_s.get("machopo_median_ms")
+        cur_m = cur_s.get("machopo_median_ms")
+        prev_r = prev_s.get("ratio")
+        cur_r = cur_s.get("ratio")
+        m_pct = ((cur_m - prev_m) / prev_m) if (prev_m and cur_m is not None) else None
+        r_pct = ((cur_r - prev_r) / prev_r) if (prev_r and cur_r is not None) else None
+        m_regressed = m_pct is not None and m_pct > threshold
+        r_regressed = r_pct is not None and r_pct > threshold
+        if m_regressed or r_regressed:
+            reasons = []
+            if m_regressed:
+                reasons.append(f"machopo median {m_pct * 100:+.1f}%")
+            if r_regressed:
+                reasons.append(f"ratio {r_pct * 100:+.1f}%")
+            regressions.append({
+                "suite": name,
+                "reason": ", ".join(reasons),
+                "prev_machopo_median_ms": prev_m,
+                "machopo_median_ms": cur_m,
+                "machopo_change_pct": round(m_pct * 100.0, 2) if m_pct is not None else None,
+                "prev_ratio": prev_r,
+                "ratio": cur_r,
+                "ratio_change_pct": round(r_pct * 100.0, 2) if r_pct is not None else None,
+            })
+    regressions.sort(
+        key=lambda r: (
+            0 if r["machopo_change_pct"] is None else 1,
+            -(r["machopo_change_pct"] or 0.0),
+            r["suite"],
+        )
+    )
+    return regressions
+
+
+def render_benchmarks_markdown(latest_entry: dict[str, Any], machine_info: dict[str, str]) -> str:
+    score_m = latest_entry["score_machopo"]
+    score_c = latest_entry["score_chrome"]
+    ratio_gm = latest_entry["ratio_geomean"]
+    mem = latest_entry["peak_memory_mib"]
+    lines = [
+        "# Speedometer 3.1 Benchmark Summary",
+        "",
+        f"- Run ID: `{latest_entry['id']}`",
+        f"- Timestamp: `{latest_entry['timestamp']}`",
+        f"- Machine: `{latest_entry['machine_id']}` — {machine_info['label']} ({machine_info['cpu']}, {machine_info['gpu']})",
+        f"- machopo: `{latest_entry['machopo_rev']}` (`{latest_entry['profile']}` profile), Chrome: `{latest_entry['chrome_version']}`",
+        f"- Iterations: {latest_entry['iterations']}, Valid suites: {latest_entry['valid_suites']}/{latest_entry['total_suites']}",
+        f"- Speedometer 3.1 score: machopo `{score_m if score_m is not None else 'N/A'}` vs Chrome `{score_c if score_c is not None else 'N/A'}`",
+        f"- Geometric mean (`machopo / Chrome`): `{f'{ratio_gm:.2f}x' if ratio_gm is not None else 'N/A'}`",
+    ]
+    if mem is not None:
+        lines.append(f"- Peak memory (max suite): `{mem:.1f} MiB`")
+
+    if latest_entry.get("chrome_baseline_drift"):
+        drift = latest_entry.get("chrome_drift_pct")
+        lines += [
+            "",
+            f"> WARNING: Chrome baseline drifted by {drift:+.2f}% on the same machine and Chrome version."
+            if drift is not None
+            else "> WARNING: Chrome baseline drifted on the same machine and Chrome version.",
+        ]
+
+    regressions = latest_entry.get("regressions", [])
+    if regressions:
+        lines += ["", f"## Regressions ({len(regressions)})", ""]
+        for reg in regressions:
+            lines.append(f"- `{reg['suite']}`: {reg['reason']}")
+
+    lines += [
+        "",
+        "## Suites",
+        "",
+        "| Suite | machopo median (ms) | p95 (ms) | min (ms) | first (ms) | Chrome median (ms) | Ratio |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for name, s in latest_entry["suites"].items():
+        if not s.get("valid"):
+            err = str(s.get("error", "invalid")).replace("|", "\\|")
+            lines.append(f"| `{name}` | invalid: {err} | | | | | |")
+            continue
+        cm = f"{s['chrome_median_ms']:.2f}" if s.get("chrome_median_ms") is not None else "N/A"
+        ratio = f"{s['ratio']:.2f}x" if s.get("ratio") is not None else "N/A"
+        lines.append(
+            f"| `{name}` | {s['machopo_median_ms']:.2f} | {s['machopo_p95_ms']:.2f} "
+            f"| {s['machopo_min_ms']:.2f} | {s['machopo_first_ms']:.2f} | {cm} | {ratio} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def export_speedometer(
+    machopo_runs_path: Path,
+    chrome_runs_path: Path | None,
+    out_dir: Path,
+    *,
+    history_path: Path | None = None,
+    latest_path: Path | None = None,
+    machine_id: str | None = None,
+    machine_label: str | None = None,
+    timestamp: str | None = None,
+    drift_threshold: float = DEFAULT_DRIFT_THRESHOLD,
+    regression_threshold: float = DEFAULT_REGRESSION_THRESHOLD,
+    default_suite_count: int = SPEEDOMETER_DEFAULT_SUITES,
+) -> dict[str, Any]:
+    """Exports Speedometer 3.1 runs (`machopo-runs.json` + optional
+    `chrome-runs.json`) into `data/benchmarks/{history.json,latest.json,latest.md}`."""
+    speedometer = load_speedometer_py()
+    machopo_data = json.loads(machopo_runs_path.read_text(encoding="utf-8"))
+    chrome_data = (
+        json.loads(chrome_runs_path.read_text(encoding="utf-8"))
+        if chrome_runs_path is not None and chrome_runs_path.is_file()
+        else None
+    )
+
+    env = dict(machopo_data.get("environment") or {})
+    if chrome_data and chrome_data.get("environment"):
+        for k, v in chrome_data["environment"].items():
+            env.setdefault(k, v)
+
+    resolved_machine = machine_id or normalize_machine_id(env)
+    mach_info = machine_metadata(env, label=machine_label)
+    machopo_rev = str(env.get("machopo") or git_rev(ROOT))
+    profile = str(env.get("profile") or "perf")
+    chrome_version = str(env.get("chrome") or "")
+    iterations = int(machopo_data.get("iterations") or 0)
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ts = timestamp or now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    compact_ts = re.sub(r"[-:]", "", ts)
+    run_id = f"{compact_ts}-{machopo_rev[:8]}"
+
+    m_suites: dict[str, dict[str, Any]] = machopo_data.get("suites") or {}
+    c_suites: dict[str, dict[str, Any]] | None = chrome_data.get("suites") if chrome_data else None
+    suite_names = list(m_suites.keys())
+
+    history_suites: dict[str, dict[str, Any]] = {}
+    detailed_suites: dict[str, dict[str, Any]] = {}
+    valid_m_medians: list[float] = []
+    valid_c_medians: list[float] = []
+    valid_ratios: list[float] = []
+    peak_bytes: list[int] = []
+
+    for name in suite_names:
+        m_run = m_suites[name]
+        c_run = c_suites.get(name) if c_suites is not None else None
+        problem: str | None = None
+        if c_suites is not None:
+            if c_run is None:
+                problem = "no Chrome reference run"
+            else:
+                c_probs = speedometer.run_problems(c_run, c_run)
+                if c_probs:
+                    problem = f"Chrome: {c_probs[0]}"
+                else:
+                    m_probs = speedometer.run_problems(m_run, c_run)
+                    if m_probs:
+                        problem = f"machopo: {m_probs[0]}"
+        else:
+            m_probs = speedometer.run_problems(m_run, None)
+            if m_probs:
+                problem = f"machopo: {m_probs[0]}"
+
+        m_totals = None if problem else _extract_suite_totals(m_run, name)
+        c_totals = None if (problem or c_run is None) else _extract_suite_totals(c_run, name)
+        if not problem and m_totals is None:
+            problem = "machopo: missing iteration totals"
+        if not problem and c_run is not None and c_totals is None:
+            problem = "Chrome: missing iteration totals"
+
+        if problem is not None:
+            invalid_entry = {"valid": False, "error": problem}
+            history_suites[name] = invalid_entry
+            detailed_suites[name] = dict(invalid_entry)
+            continue
+
+        assert m_totals is not None
+        m_med = calc_median(m_totals)
+        m_p95 = calc_p95(m_totals)
+        m_min = min(m_totals)
+        m_first = m_totals[0]
+        valid_m_medians.append(m_med)
+
+        suite_summary: dict[str, Any] = {
+            "valid": True,
+            "machopo_median_ms": round(m_med, 3),
+            "machopo_p95_ms": round(m_p95, 3),
+            "machopo_min_ms": round(m_min, 3),
+            "machopo_first_ms": round(m_first, 3),
+            "chrome_median_ms": None,
+            "chrome_p95_ms": None,
+            "chrome_min_ms": None,
+            "chrome_first_ms": None,
+            "ratio": None,
+        }
+        if c_totals is not None:
+            c_med = calc_median(c_totals)
+            c_p95 = calc_p95(c_totals)
+            c_min = min(c_totals)
+            c_first = c_totals[0]
+            ratio = m_med / c_med
+            valid_c_medians.append(c_med)
+            valid_ratios.append(ratio)
+            suite_summary["chrome_median_ms"] = round(c_med, 3)
+            suite_summary["chrome_p95_ms"] = round(c_p95, 3)
+            suite_summary["chrome_min_ms"] = round(c_min, 3)
+            suite_summary["chrome_first_ms"] = round(c_first, 3)
+            suite_summary["ratio"] = round(ratio, 4)
+
+        mem_proc = m_run.get("memory_by_process")
+        suite_detail = dict(suite_summary)
+        if isinstance(mem_proc, dict) and isinstance(mem_proc.get("total"), int):
+            peak_bytes.append(mem_proc["total"])
+            suite_summary["peak_memory_mib"] = round(mem_proc["total"] / 2**20, 1)
+            suite_detail["peak_memory_mib"] = suite_summary["peak_memory_mib"]
+            suite_detail["memory_by_process_mib"] = {
+                k: (round(v / 2**20, 1) if isinstance(v, int) else None)
+                for k, v in mem_proc.items()
+                if k in ("browser", "renderer", "total")
+            }
+
+        suite_detail["tests"] = _extract_subtests(m_run, c_run, name)
+        history_suites[name] = suite_summary
+        detailed_suites[name] = suite_detail
+
+    total_suites = len(suite_names)
+    valid_suites = len(valid_m_medians)
+    all_default_valid = total_suites >= default_suite_count and valid_suites == total_suites
+    score_machopo = round(1000.0 / calc_geomean(valid_m_medians), 2) if all_default_valid else None
+    score_chrome = (
+        round(1000.0 / calc_geomean(valid_c_medians), 2)
+        if (all_default_valid and len(valid_c_medians) == total_suites)
+        else None
+    )
+    ratio_geomean = round(calc_geomean(valid_ratios), 4) if valid_ratios else None
+    peak_memory_mib = round(max(peak_bytes) / 2**20, 1) if peak_bytes else None
+
+    # Load existing history and locate the latest prior run on the SAME machine.
+    machines: dict[str, dict[str, str]] = {}
+    history_runs: list[dict[str, Any]] = []
+    if history_path is not None and history_path.is_file():
+        existing = json.loads(history_path.read_text(encoding="utf-8"))
+        machines.update(existing.get("machines") or {})
+        history_runs = [r for r in existing.get("runs", []) if r.get("id") != run_id]
+    machines[resolved_machine] = mach_info
+
+    prev_same_machine = next(
+        (r for r in reversed(history_runs) if r.get("machine_id") == resolved_machine),
+        None,
+    )
+
+    run_entry: dict[str, Any] = {
+        "id": run_id,
+        "timestamp": ts,
+        "machine_id": resolved_machine,
+        "machopo_rev": machopo_rev,
+        "profile": profile,
+        "chrome_version": chrome_version,
+        "iterations": iterations,
+        "valid_suites": valid_suites,
+        "total_suites": total_suites,
+        "score_machopo": score_machopo,
+        "score_chrome": score_chrome,
+        "ratio_geomean": ratio_geomean,
+        "chrome_baseline_drift": False,
+        "peak_memory_mib": peak_memory_mib,
+        "suites": history_suites,
+    }
+
+    drifted, drift_pct = detect_chrome_drift(run_entry, prev_same_machine, threshold=drift_threshold)
+    run_entry["chrome_baseline_drift"] = drifted
+    regressions = detect_bench_regressions(
+        history_suites,
+        prev_same_machine.get("suites") if prev_same_machine else None,
+        threshold=regression_threshold,
+    )
+
+    history_runs.append(run_entry)
+    history_obj = {
+        "schema_version": SCHEMA_VERSION,
+        "machines": machines,
+        "runs": history_runs,
+    }
+
+    by_machine: dict[str, dict[str, Any]] = {}
+    if latest_path is not None and latest_path.is_file():
+        existing_latest = json.loads(latest_path.read_text(encoding="utf-8"))
+        by_machine.update(existing_latest.get("by_machine") or {})
+
+    latest_machine_entry = {
+        **run_entry,
+        "chrome_drift_pct": drift_pct,
+        "regressions": regressions,
+        "environment": env,
+        "suites": detailed_suites,
+    }
+    by_machine[resolved_machine] = latest_machine_entry
+
+    latest_obj = {
+        "schema_version": SCHEMA_VERSION,
+        "default_machine": resolved_machine,
+        "machines": machines,
+        "by_machine": by_machine,
+    }
+
+    bench_dir = out_dir / "data" / "benchmarks"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    write_json(bench_dir / "history.json", history_obj)
+    write_json(bench_dir / "latest.json", latest_obj)
+    (bench_dir / "latest.md").write_text(
+        render_benchmarks_markdown(latest_machine_entry, mach_info),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return latest_obj
+
+
+def print_bench_summary(latest: dict[str, Any], out_dir: Path) -> None:
+    machine_id = latest["default_machine"]
+    entry = latest["by_machine"][machine_id]
+    score_m = entry["score_machopo"]
+    score_c = entry["score_chrome"]
+    ratio = entry["ratio_geomean"]
+    print(
+        f"\nSpeedometer export ({entry['id']} on {machine_id}):\n"
+        f"  Valid suites: {entry['valid_suites']}/{entry['total_suites']} ({entry['iterations']} iterations)\n"
+        f"  Score:        machopo={score_m if score_m is not None else 'N/A'} "
+        f"chrome={score_c if score_c is not None else 'N/A'} "
+        f"ratio_geomean={f'{ratio:.3f}x' if ratio is not None else 'N/A'}\n"
+        f"  Alerts:       chrome_drift={entry['chrome_baseline_drift']} regressions={len(entry['regressions'])}\n"
+        f"  Output:       {out_dir / 'data' / 'benchmarks'}"
+    )
+
+
+def cmd_bench_export(args: argparse.Namespace) -> int:
+    """Exports Speedometer 3.1 results into dashboard JSON and Markdown files."""
+    if not args.machopo_runs.is_file():
+        print(f"machopo runs not found: {args.machopo_runs} (run `python3 scripts/bench.py speedometer` first)")
+        return 1
+    chrome_path = args.chrome_runs if (args.chrome_runs and args.chrome_runs.is_file()) else None
+    latest = export_speedometer(
+        machopo_runs_path=args.machopo_runs,
+        chrome_runs_path=chrome_path,
+        out_dir=args.out,
+        history_path=args.history,
+        latest_path=args.latest,
+        machine_id=args.machine,
+        machine_label=args.machine_label,
+        drift_threshold=args.drift_threshold,
+        regression_threshold=args.regression_threshold,
+    )
+    print_bench_summary(latest, args.out)
+    return 0
+
+
 def chunk_arg(value: str) -> tuple[int, int]:
     try:
         this, total = (int(part) for part in value.split("/"))
@@ -1385,6 +1969,18 @@ def build_parser() -> argparse.ArgumentParser:
     agg.add_argument("--profile", default="release", help="build profile label (default: release)")
     agg.add_argument("--scope-prefix", action="append", default=[], help="restrict manifest denominator to prefix")
     agg.set_defaults(func=cmd_wpt_aggregate)
+
+    bench = sub.add_parser("bench-export", help="export Speedometer 3.1 runs into dashboard JSON and Markdown")
+    bench.add_argument("--machopo-runs", type=Path, default=DEFAULT_MACHOPO_RUNS, help="path to machopo-runs.json")
+    bench.add_argument("--chrome-runs", type=Path, default=DEFAULT_CHROME_RUNS, help="path to chrome-runs.json")
+    bench.add_argument("--out", type=Path, default=DEFAULT_STAGING, help="output staging directory")
+    bench.add_argument("--history", type=Path, default=None, help="existing benchmarks history.json to append to")
+    bench.add_argument("--latest", type=Path, default=None, help="existing benchmarks latest.json to merge machines into")
+    bench.add_argument("--machine", help="explicit machine_id (default: normalized from os + cpu + gpu)")
+    bench.add_argument("--machine-label", help="display label for the machine")
+    bench.add_argument("--drift-threshold", type=float, default=DEFAULT_DRIFT_THRESHOLD, help="Chrome drift alert threshold (default: 0.05)")
+    bench.add_argument("--regression-threshold", type=float, default=DEFAULT_REGRESSION_THRESHOLD, help="suite regression alert threshold (default: 0.05)")
+    bench.set_defaults(func=cmd_bench_export)
 
     return parser
 
