@@ -15,7 +15,11 @@ import http.client
 import importlib.util
 import io
 import json
+import os
+import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -982,6 +986,280 @@ class ServeAndSubtestShardTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+class PublishTests(unittest.TestCase):
+    def _git(self, repo: Path, *args: str) -> str:
+        proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+        return proc.stdout.strip()
+
+    def _init_repo_with_bare_remote(self, root: Path) -> tuple[Path, Path]:
+        bare = root / "remote.git"
+        work = root / "machopo.org"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+        self._git(work, "config", "user.email", "test@machopo.org")
+        self._git(work, "config", "user.name", "Test Bot")
+        self._git(work, "remote", "add", "origin", str(bare))
+        (work / "site").mkdir()
+        (work / "site" / "index.html").write_text("<h1>v1</h1>\n", encoding="utf-8")
+        self._git(work, "add", "site")
+        self._git(work, "commit", "-m", "Initial site")
+        return bare, work
+
+    def _make_staging(self, staging: Path, *, run_id: str, ts: str, rev: str, machine: str = "steam-machine") -> None:
+        wpt = staging / "data" / "wpt"
+        (wpt / "dirs" / "dom").mkdir(parents=True, exist_ok=True)
+        bench = staging / "data" / "benchmarks"
+        bench.mkdir(parents=True, exist_ok=True)
+
+        wpt_run = {
+            "id": run_id,
+            "timestamp": ts,
+            "machopo_rev": rev,
+            "wpt_rev": "wptrev1234",
+            "machine": machine,
+            "profile": "release",
+            "duration_s": 100,
+            "all": {"files": {"pass": 1, "total": 2}, "subtests": {"pass": 2, "total": 4}},
+            "enrolled": {"files": {"pass": 1, "total": 1}, "subtests": {"pass": 2, "total": 2}},
+        }
+        (wpt / "history.json").write_text(json.dumps({"schema_version": 1, "runs": [wpt_run]}), encoding="utf-8")
+        (wpt / "latest.json").write_text(json.dumps({"schema_version": 1, "run": wpt_run, "top_dirs": [], "diff": {}}), encoding="utf-8")
+        (wpt / "latest.md").write_text(f"# WPT {run_id}\n", encoding="utf-8")
+        (wpt / "tree.json").write_text(json.dumps({"schema_version": 1, "run_id": run_id, "directories": {}}), encoding="utf-8")
+        (wpt / "diff.json").write_text(json.dumps({"schema_version": 1, "run_id": run_id, "regressions": []}), encoding="utf-8")
+        (wpt / "dirs" / "dom" / "lists.json").write_text(json.dumps({"schema_version": 1, "files": []}), encoding="utf-8")
+        with gzip.open(staging / "wpt-prev-status.json.gz", "wt", encoding="utf-8") as gz:
+            json.dump({"/dom/lists/a.html": [0, 1, 1]}, gz)
+
+        bench_run = {
+            "id": run_id,
+            "timestamp": ts,
+            "machine_id": machine,
+            "machopo_rev": rev,
+            "profile": "perf",
+            "score_machopo": 18.0,
+            "score_chrome": 26.0,
+            "ratio_geomean": 1.44,
+            "suites": {},
+        }
+        machines = {machine: {"label": machine, "os": "Linux", "cpu": "CPU", "gpu": "GPU"}}
+        (bench / "history.json").write_text(
+            json.dumps({"schema_version": 1, "machines": machines, "runs": [bench_run]}), encoding="utf-8"
+        )
+        (bench / "latest.json").write_text(
+            json.dumps({"schema_version": 1, "default_machine": machine, "machines": machines, "by_machine": {machine: bench_run}}),
+            encoding="utf-8",
+        )
+        (bench / "latest.md").write_text(f"# Bench {run_id}\n", encoding="utf-8")
+
+    def _make_fake_gh(self, root: Path, log_file: Path, release_dir: Path, bare_repo: Path) -> Path:
+        """Creates a fake `gh` executable that logs calls, records whether
+        `bare_repo` already had commits at call time, and saves uploaded assets."""
+        gh = root / "fake-gh.py"
+        gh.write_text(
+            f"""#!{sys.executable}
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+rel_dir = Path({str(release_dir)!r})
+bare = Path({str(bare_repo)!r})
+args = sys.argv[1:]
+
+head_proc = subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "refs/heads/main"], capture_output=True, text=True)
+remote_head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+
+entries = json.loads(log_file.read_text(encoding="utf-8")) if log_file.exists() else []
+entries.append({{"args": args, "remote_head": remote_head}})
+log_file.write_text(json.dumps(entries), encoding="utf-8")
+
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    sys.exit(0 if (rel_dir / tag).is_dir() else 1)
+
+if args[:2] in (["release", "create"], ["release", "upload"]):
+    tag = args[2]
+    dst = rel_dir / tag
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in args[3:]:
+        if item.startswith("-"):
+            break
+        p = Path(item)
+        if p.is_file():
+            shutil.copyfile(p, dst / p.name)
+    sys.exit(0)
+
+sys.exit(2)
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return gh
+
+    def test_parse_github_repo_and_mergers(self):
+        self.assertEqual(metrics.parse_github_repo("git@github.com:machopo/machopo.org.git"), "machopo/machopo.org")
+        self.assertEqual(metrics.parse_github_repo("https://github.com/machopo/machopo.org.git"), "machopo/machopo.org")
+        self.assertEqual(metrics.parse_github_repo("https://github.com/machopo/machopo.org/"), "machopo/machopo.org")
+        self.assertEqual(metrics.parse_github_repo("ssh://git@github.com/machopo/machopo.org.git"), "machopo/machopo.org")
+        self.assertIsNone(metrics.parse_github_repo("/tmp/local-bare.git"))
+
+        # History deduplication and chronological ordering.
+        h = metrics.merge_wpt_history(
+            {"runs": [{"id": "r2", "timestamp": "2026-11-30T00:00:00Z", "val": 1}]},
+            {"runs": [{"id": "r1", "timestamp": "2026-11-29T00:00:00Z"}, {"id": "r2", "timestamp": "2026-11-30T00:00:00Z", "val": 2}]},
+            None,
+        )
+        self.assertEqual([r["id"] for r in h["runs"]], ["r1", "r2"])
+        self.assertEqual(h["runs"][1]["val"], 2)
+
+        # Multi-machine bench latest preserves existing machines.
+        merged_latest = metrics.merge_bench_latest(
+            {"default_machine": "mac", "machines": {"mac": {"label": "Mac"}}, "by_machine": {"mac": {"id": "m1"}}},
+            {"default_machine": "steam", "machines": {"steam": {"label": "Steam"}}, "by_machine": {"steam": {"id": "s1"}}},
+        )
+        self.assertEqual(merged_latest["default_machine"], "steam")
+        self.assertEqual(set(merged_latest["by_machine"].keys()), {"mac", "steam"})
+
+    def test_publish_end_to_end_guards_bootstrap_rebase_idempotency_and_tarball(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare, work = self._init_repo_with_bare_remote(root)
+            staging = root / "staging"
+            log_file = root / "gh-log.json"
+            rel_dir = root / "releases"
+            fake_gh = self._make_fake_gh(root, log_file, rel_dir, bare)
+
+            # Empty staging fails fast.
+            with self.assertRaises(ValueError):
+                metrics.publish_metrics(staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh))
+
+            self._make_staging(staging, run_id="20261129T100000Z-aaaa1111", ts="2026-11-29T10:00:00Z", rev="aaaa1111")
+
+            # Dirty working tree fails fast.
+            (work / "site" / "dirty.txt").write_text("uncommitted", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                metrics.publish_metrics(staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh))
+            (work / "site" / "dirty.txt").unlink()
+
+            # Wrong branch fails fast.
+            self._git(work, "checkout", "-b", "other")
+            with self.assertRaises(RuntimeError):
+                metrics.publish_metrics(staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh))
+            self._git(work, "checkout", "main")
+
+            # Dry-run makes no changes and invokes no gh commands.
+            dry = metrics.publish_metrics(
+                staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh), dry_run=True
+            )
+            self.assertTrue(dry["dry_run"])
+            self.assertFalse((work / "data").exists())
+            self.assertFalse(log_file.exists())
+
+            # First publish to empty remote repo (bootstrap): pushes main BEFORE creating release.
+            res1 = metrics.publish_metrics(
+                staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh)
+            )
+            self.assertTrue(res1["committed"])
+            self.assertTrue(res1["pushed"])
+            self.assertEqual(res1["release_action"], "created")
+            self.assertEqual(res1["tarball_files"], 3)
+
+            # Verify lightweight-only files in git data/ (no tree.json, diff.json, or dirs/).
+            self.assertTrue((work / "data" / "wpt" / "history.json").is_file())
+            self.assertTrue((work / "data" / "wpt" / "latest.json").is_file())
+            self.assertTrue((work / "data" / "wpt" / "latest.md").is_file())
+            self.assertFalse((work / "data" / "wpt" / "tree.json").exists())
+            self.assertFalse((work / "data" / "wpt" / "diff.json").exists())
+            self.assertFalse((work / "data" / "wpt" / "dirs").exists())
+
+            # Verify tarball contents uploaded to rolling release `latest`.
+            uploaded_tar = rel_dir / "latest" / "wpt-details-latest.tar.gz"
+            self.assertTrue(uploaded_tar.is_file())
+            self.assertTrue((rel_dir / "latest" / "wpt-prev-status.json.gz").is_file())
+            with tarfile.open(uploaded_tar, "r:gz") as tf:
+                names = sorted(tf.getnames())
+            self.assertEqual(names, ["diff.json", "dirs/dom/lists.json", "tree.json"])
+
+            # Verify on bootstrap that remote_head was already pushed when `release create` ran.
+            calls1 = json.loads(log_file.read_text(encoding="utf-8"))
+            create_call = next(c for c in calls1 if c["args"][:2] == ["release", "create"])
+            self.assertIsNotNone(create_call["remote_head"])
+            first_head = create_call["remote_head"]
+
+            # Re-publishing identical data is idempotent (no duplicate commit, release uses upload --clobber).
+            res_idem = metrics.publish_metrics(
+                staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh)
+            )
+            self.assertFalse(res_idem["committed"])
+            self.assertEqual(res_idem["release_action"], "uploaded")
+            wpt_hist = json.loads((work / "data" / "wpt" / "history.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(wpt_hist["runs"]), 1)
+
+            # Simulate a concurrent manual edit to `site/index.html` pushed from another clone.
+            other_clone = root / "other-clone"
+            subprocess.run(["git", "clone", str(bare), str(other_clone)], check=True, capture_output=True)
+            self._git(other_clone, "config", "user.email", "human@machopo.org")
+            self._git(other_clone, "config", "user.name", "Human")
+            (other_clone / "site" / "index.html").write_text("<h1>v2 manual edit</h1>\n", encoding="utf-8")
+            self._git(other_clone, "add", "site/index.html")
+            self._git(other_clone, "commit", "-m", "Update homepage copy")
+            self._git(other_clone, "push", "origin", "main")
+            pre_publish_remote_head = self._git(bare, "rev-parse", "refs/heads/main")
+            self.assertNotEqual(pre_publish_remote_head, first_head)
+
+            # Second publish on a different machine: rebases cleanly over manual site edit,
+            # merges history & multi-machine latest.json, and uploads Release BEFORE git push!
+            log_file.unlink()
+            self._make_staging(
+                staging, run_id="20261130T100000Z-bbbb2222", ts="2026-11-30T10:00:00Z", rev="bbbb2222", machine="mac-m4"
+            )
+            res2 = metrics.publish_metrics(
+                staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh)
+            )
+            self.assertTrue(res2["committed"])
+            self.assertTrue(res2["pushed"])
+            self.assertEqual(res2["release_action"], "uploaded")
+
+            # Manual edit to site/index.html was preserved via rebase.
+            self.assertEqual((work / "site" / "index.html").read_text(encoding="utf-8"), "<h1>v2 manual edit</h1>\n")
+            # History now has 2 runs and benchmarks/latest.json preserves both machines.
+            wpt_hist2 = json.loads((work / "data" / "wpt" / "history.json").read_text(encoding="utf-8"))
+            self.assertEqual([r["id"] for r in wpt_hist2["runs"]], ["20261129T100000Z-aaaa1111", "20261130T100000Z-bbbb2222"])
+            bench_latest2 = json.loads((work / "data" / "benchmarks" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(bench_latest2["by_machine"].keys()), {"steam-machine", "mac-m4"})
+
+            # Race-free ordering: `release upload` saw pre_publish_remote_head (ran BEFORE git push).
+            calls2 = json.loads(log_file.read_text(encoding="utf-8"))
+            upload_call = next(c for c in calls2 if c["args"][:2] == ["release", "upload"])
+            self.assertIn("--clobber", upload_call["args"])
+            self.assertEqual(upload_call["remote_head"], pre_publish_remote_head)
+            post_publish_remote_head = self._git(bare, "rev-parse", "refs/heads/main")
+            self.assertNotEqual(post_publish_remote_head, pre_publish_remote_head)
+
+            # --skip-release pushes data/ without invoking gh.
+            log_file.unlink()
+            self._make_staging(staging, run_id="20261201T100000Z-cccc3333", ts="2026-12-01T10:00:00Z", rev="cccc3333")
+            res3 = metrics.publish_metrics(
+                staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh), skip_release=True
+            )
+            self.assertTrue(res3["committed"])
+            self.assertTrue(res3["pushed"])
+            self.assertIsNone(res3["release_action"])
+            self.assertFalse(log_file.exists())
+
+            # --no-push commits locally without pushing to bare remote or invoking gh.
+            head_before_nopush = self._git(bare, "rev-parse", "refs/heads/main")
+            self._make_staging(staging, run_id="20261202T100000Z-dddd4444", ts="2026-12-02T10:00:00Z", rev="dddd4444")
+            res4 = metrics.publish_metrics(
+                staging_dir=staging, site_repo=work, gh_repo="machopo/machopo.org", gh_bin=str(fake_gh), no_push=True
+            )
+            self.assertTrue(res4["committed"])
+            self.assertFalse(res4["pushed"])
+            self.assertIsNone(res4["release_action"])
+            self.assertEqual(self._git(bare, "rev-parse", "refs/heads/main"), head_before_nopush)
 
 
 if __name__ == "__main__":

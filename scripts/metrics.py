@@ -5,6 +5,7 @@
     python3 scripts/metrics.py wpt-aggregate REPORT [REPORT ...] --manifest FILE [--out DIR]
     python3 scripts/metrics.py bench-export [--machine ID] [--out DIR]
     python3 scripts/metrics.py serve [--site-repo DIR] [--site DIR] [--data DIR] [--host HOST] [--port PORT]
+    python3 scripts/metrics.py publish [--staging DIR] [--site-repo DIR] [--dry-run] [--no-push]
 
 `wpt-full` runs the entire upstream WPT checkout (`testharness`, `reftest`,
 `crashtest`) without `.ini` expectations, with unexpected-result restarts and
@@ -37,6 +38,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -2130,6 +2133,356 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def parse_github_repo(remote_url: str) -> str | None:
+    """Extracts `owner/repo` from a GitHub SSH or HTTPS remote URL."""
+    url = remote_url.strip()
+    patterns = (
+        r"^git@github\.com:([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+        r"^ssh://git@github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+        r"^https?://github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+    )
+    for pat in patterns:
+        m = re.match(pat, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+def merge_wpt_history(
+    existing: dict[str, Any] | None,
+    staging_history: dict[str, Any] | None,
+    staging_latest: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merges WPT history runs deduplicated by `run.id`, ordered chronologically."""
+    by_id: dict[str, dict[str, Any]] = {}
+    if existing:
+        for run in existing.get("runs") or []:
+            if isinstance(run, dict) and run.get("id"):
+                by_id[str(run["id"])] = run
+    incoming: list[dict[str, Any]] = []
+    if staging_history and isinstance(staging_history.get("runs"), list):
+        incoming.extend(r for r in staging_history["runs"] if isinstance(r, dict) and r.get("id"))
+    if staging_latest and isinstance(staging_latest.get("run"), dict) and staging_latest["run"].get("id"):
+        incoming.append(staging_latest["run"])
+    for run in incoming:
+        by_id[str(run["id"])] = run
+    runs = sorted(by_id.values(), key=lambda r: (str(r.get("timestamp", "")), str(r.get("id", ""))))
+    return {"schema_version": SCHEMA_VERSION, "runs": runs}
+
+
+def merge_bench_history(
+    existing: dict[str, Any] | None,
+    staging_history: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merges Speedometer history runs deduplicated by `run.id` and machine metadata."""
+    machines: dict[str, dict[str, str]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    for src in (existing, staging_history):
+        if not src:
+            continue
+        for mid, info in (src.get("machines") or {}).items():
+            machines[mid] = info
+        for run in src.get("runs") or []:
+            if isinstance(run, dict) and run.get("id"):
+                by_id[str(run["id"])] = run
+    runs = sorted(by_id.values(), key=lambda r: (str(r.get("timestamp", "")), str(r.get("id", ""))))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "machines": dict(sorted(machines.items())),
+        "runs": runs,
+    }
+
+
+def merge_bench_latest(
+    existing: dict[str, Any] | None,
+    staging_latest: dict[str, Any],
+) -> dict[str, Any]:
+    """Merges Speedometer `latest.json` across machines without clobbering other hardware."""
+    machines: dict[str, dict[str, str]] = {}
+    by_machine: dict[str, dict[str, Any]] = {}
+    if existing:
+        machines.update(existing.get("machines") or {})
+        by_machine.update(existing.get("by_machine") or {})
+    machines.update(staging_latest.get("machines") or {})
+    by_machine.update(staging_latest.get("by_machine") or {})
+    default_machine = staging_latest.get("default_machine") or (existing.get("default_machine") if existing else None)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "default_machine": default_machine,
+        "machines": dict(sorted(machines.items())),
+        "by_machine": dict(sorted(by_machine.items())),
+    }
+
+
+def build_wpt_details_tarball(staging_dir: Path, tarball_path: Path) -> int:
+    """Packs heavy WPT artifacts (`tree.json`, `diff.json`, `dirs/**`) relative
+    to `data/wpt/` into a deterministic gzipped tarball for the `latest` Release.
+    Returns the number of archived files (0 if none exist)."""
+    wpt_dir = staging_dir / "data" / "wpt"
+    files: list[tuple[Path, str]] = []
+    for name in ("tree.json", "diff.json"):
+        candidate = wpt_dir / name
+        if candidate.is_file():
+            files.append((candidate, name))
+    dirs_root = wpt_dir / "dirs"
+    if dirs_root.is_dir():
+        for shard in sorted(dirs_root.rglob("*.json")):
+            if shard.is_file():
+                arcname = "dirs/" + shard.relative_to(dirs_root).as_posix()
+                files.append((shard, arcname))
+    if not files:
+        return 0
+    tarball_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(tarball_path, "wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w") as tar:
+                for src, arcname in files:
+                    info = tar.gettarinfo(str(src), arcname=arcname)
+                    info.mtime = 0
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    with open(src, "rb") as fh:
+                        tar.addfile(info, fh)
+    return len(files)
+
+
+def _run_git(repo: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"git {' '.join(args)} failed (rc={proc.returncode}): {detail}")
+    return proc
+
+
+def upload_release_assets(
+    gh_bin: str,
+    gh_repo: str,
+    tag: str,
+    assets: list[Path],
+) -> str:
+    """Uploads `assets` to rolling release `tag` on `gh_repo` (`--clobber`),
+    creating a prerelease first if the tag does not yet exist. Returns `"created"`
+    or `"uploaded"`."""
+    if not assets:
+        raise ValueError("assets must not be empty")
+    asset_args = [str(p) for p in assets]
+    view = subprocess.run(
+        [gh_bin, "release", "view", tag, "--repo", gh_repo],
+        capture_output=True,
+        text=True,
+    )
+    if view.returncode == 0:
+        cmd = [gh_bin, "release", "upload", tag, *asset_args, "--repo", gh_repo, "--clobber"]
+        action = "uploaded"
+    else:
+        cmd = [
+            gh_bin,
+            "release",
+            "create",
+            tag,
+            *asset_args,
+            "--repo",
+            gh_repo,
+            "--prerelease",
+            "--title",
+            "Latest metrics snapshot",
+            "--notes",
+            "Rolling snapshot of full WPT tree, sharded file/subtest details, and previous-run index.",
+        ]
+        action = "created"
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise RuntimeError(f"{' '.join(cmd[:4])} failed (rc={res.returncode}): {detail}")
+    return action
+
+
+def _read_optional_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def publish_metrics(
+    *,
+    staging_dir: Path,
+    site_repo: Path,
+    branch: str = "main",
+    remote: str = "origin",
+    release_tag: str = "latest",
+    gh_repo: str | None = None,
+    gh_bin: str = "gh",
+    no_push: bool = False,
+    skip_release: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Publishes lightweight metrics JSON/Markdown from `staging_dir` into
+    `site_repo/data/` (git `main`) and rolls heavy WPT detail artifacts into
+    the `latest` GitHub Release."""
+    staging_wpt = staging_dir / "data" / "wpt"
+    staging_bench = staging_dir / "data" / "benchmarks"
+    has_wpt = (staging_wpt / "latest.json").is_file()
+    has_bench = (staging_bench / "latest.json").is_file()
+    if not has_wpt and not has_bench:
+        raise ValueError(
+            f"no staged metrics found under {staging_dir} "
+            "(expected data/wpt/latest.json or data/benchmarks/latest.json)"
+        )
+
+    if not (site_repo / ".git").exists():
+        raise ValueError(f"site repo is not a git checkout: {site_repo}")
+
+    current_branch = _run_git(site_repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    if current_branch != branch:
+        raise RuntimeError(f"site repo {site_repo} is on branch {current_branch!r}, expected {branch!r}")
+
+    dirty = _run_git(site_repo, ["status", "--porcelain"]).stdout.strip()
+    if dirty:
+        raise RuntimeError(f"site repo {site_repo} has uncommitted changes; commit or stash them before publishing")
+
+    remote_url = ""
+    remote_proc = _run_git(site_repo, ["remote", "get-url", remote], check=False)
+    if remote_proc.returncode == 0:
+        remote_url = remote_proc.stdout.strip()
+
+    resolved_gh_repo = gh_repo or (parse_github_repo(remote_url) if remote_url else None)
+
+    has_wpt_details = has_wpt and (
+        (staging_wpt / "tree.json").is_file()
+        or (staging_wpt / "diff.json").is_file()
+        or ((staging_wpt / "dirs").is_dir() and any((staging_wpt / "dirs").rglob("*.json")))
+    )
+    will_upload_release = has_wpt_details and not skip_release and not no_push
+
+    if will_upload_release and not resolved_gh_repo:
+        raise RuntimeError(
+            f"cannot infer GitHub repo from remote {remote!r} ({remote_url!r}); pass --gh-repo OWNER/REPO or --skip-release"
+        )
+
+    summary: dict[str, Any] = {
+        "wpt_published": has_wpt,
+        "bench_published": has_bench,
+        "committed": False,
+        "pushed": False,
+        "release_action": None,
+        "tarball_files": 0,
+        "gh_repo": resolved_gh_repo,
+        "dry_run": dry_run,
+    }
+
+    if dry_run:
+        return summary
+
+    remote_has_branch = False
+    if not no_push and remote_url:
+        ls_remote = _run_git(site_repo, ["ls-remote", "--heads", remote, branch], check=False)
+        if ls_remote.returncode == 0 and ls_remote.stdout.strip():
+            remote_has_branch = True
+            _run_git(site_repo, ["pull", "--rebase", remote, branch])
+
+    commit_parts: list[str] = []
+
+    if has_wpt:
+        dst_wpt = site_repo / "data" / "wpt"
+        dst_wpt.mkdir(parents=True, exist_ok=True)
+        wpt_latest = json.loads((staging_wpt / "latest.json").read_text(encoding="utf-8"))
+        wpt_hist_staging = _read_optional_json(staging_wpt / "history.json")
+        wpt_hist_existing = _read_optional_json(dst_wpt / "history.json")
+        merged_wpt_hist = merge_wpt_history(wpt_hist_existing, wpt_hist_staging, wpt_latest)
+        write_json(dst_wpt / "history.json", merged_wpt_hist)
+        shutil.copyfile(staging_wpt / "latest.json", dst_wpt / "latest.json")
+        if (staging_wpt / "latest.md").is_file():
+            shutil.copyfile(staging_wpt / "latest.md", dst_wpt / "latest.md")
+        rev = str((wpt_latest.get("run") or {}).get("machopo_rev", "unknown"))[:8]
+        commit_parts.append(f"WPT {rev}")
+
+    if has_bench:
+        dst_bench = site_repo / "data" / "benchmarks"
+        dst_bench.mkdir(parents=True, exist_ok=True)
+        bench_latest = json.loads((staging_bench / "latest.json").read_text(encoding="utf-8"))
+        bench_hist_staging = _read_optional_json(staging_bench / "history.json")
+        bench_hist_existing = _read_optional_json(dst_bench / "history.json")
+        bench_latest_existing = _read_optional_json(dst_bench / "latest.json")
+        write_json(dst_bench / "history.json", merge_bench_history(bench_hist_existing, bench_hist_staging))
+        write_json(dst_bench / "latest.json", merge_bench_latest(bench_latest_existing, bench_latest))
+        if (staging_bench / "latest.md").is_file():
+            shutil.copyfile(staging_bench / "latest.md", dst_bench / "latest.md")
+        default_m = bench_latest.get("default_machine")
+        entry = (bench_latest.get("by_machine") or {}).get(default_m or "", {})
+        rev = str(entry.get("machopo_rev", "unknown"))[:8]
+        commit_parts.append(f"Speedometer {rev}")
+
+    # Stage only `data/` so hand-edited files under `site/` are never touched.
+    _run_git(site_repo, ["add", "--", "data"])
+    diff_cached = _run_git(site_repo, ["diff", "--cached", "--quiet"], check=False)
+    if diff_cached.returncode != 0:
+        msg = f"Update metrics data ({', '.join(commit_parts)})"
+        _run_git(site_repo, ["commit", "-m", msg])
+        summary["committed"] = True
+
+    def do_upload_release() -> None:
+        assert resolved_gh_repo is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            tarball = Path(tmp) / "wpt-details-latest.tar.gz"
+            count = build_wpt_details_tarball(staging_dir, tarball)
+            summary["tarball_files"] = count
+            assets = [tarball]
+            prev_status = staging_dir / "wpt-prev-status.json.gz"
+            if prev_status.is_file():
+                assets.append(prev_status)
+            summary["release_action"] = upload_release_assets(gh_bin, resolved_gh_repo, release_tag, assets)
+
+    # Upload Release assets BEFORE pushing `main` whenever the remote already
+    # has commits, so GitHub Actions `deploy.yml` triggered by the push always
+    # fetches the matching WPT tarball instead of racing with the upload. On a
+    # brand-new empty remote repo, push `main` first so the Release tag has a
+    # target commit.
+    if will_upload_release and remote_has_branch:
+        do_upload_release()
+
+    if not no_push:
+        if not remote_url:
+            raise RuntimeError(f"site repo {site_repo} has no remote {remote!r}; pass --no-push for local-only commits")
+        _run_git(site_repo, ["push", "-u", remote, branch])
+        summary["pushed"] = True
+
+    if will_upload_release and not remote_has_branch:
+        do_upload_release()
+
+    return summary
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    """Publishes staged metrics into the `machopo.org` checkout and rolling Release."""
+    try:
+        res = publish_metrics(
+            staging_dir=args.staging,
+            site_repo=args.site_repo,
+            branch=args.branch,
+            remote=args.remote,
+            release_tag=args.release_tag,
+            gh_repo=args.gh_repo,
+            gh_bin=args.gh_bin,
+            no_push=args.no_push,
+            skip_release=args.skip_release,
+            dry_run=args.dry_run,
+        )
+    except (ValueError, RuntimeError, OSError) as err:
+        print(f"publish failed: {err}")
+        return 1
+
+    mode = "dry-run" if res["dry_run"] else "done"
+    print(
+        f"Publish ({mode}): wpt={res['wpt_published']} benchmarks={res['bench_published']} "
+        f"committed={res['committed']} pushed={res['pushed']} "
+        f"release={res['release_action'] or 'skipped'} "
+        f"(tarball_files={res['tarball_files']}, gh_repo={res['gh_repo'] or 'none'})"
+    )
+    return 0
+
+
 def chunk_arg(value: str) -> tuple[int, int]:
     try:
         this, total = (int(part) for part in value.split("/"))
@@ -2198,6 +2551,19 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     serve.add_argument("--port", type=int, default=8080, help="bind port (default: 8080)")
     serve.set_defaults(func=cmd_serve)
+
+    pub = sub.add_parser("publish", help="publish lightweight data to machopo.org main and WPT details to its latest Release")
+    pub.add_argument("--staging", type=Path, default=DEFAULT_STAGING, help=f"staging directory (default: {DEFAULT_STAGING})")
+    pub.add_argument("--site-repo", type=Path, default=DEFAULT_SITE_REPO, help=f"path to machopo.org checkout (default: {DEFAULT_SITE_REPO})")
+    pub.add_argument("--branch", default="main", help="target git branch in site repo (default: main)")
+    pub.add_argument("--remote", default="origin", help="git remote name in site repo (default: origin)")
+    pub.add_argument("--release-tag", default="latest", help="rolling GitHub Release tag (default: latest)")
+    pub.add_argument("--gh-repo", default=None, help="GitHub OWNER/REPO for gh release upload (default: parsed from remote URL)")
+    pub.add_argument("--gh-bin", default="gh", help="path to gh CLI binary (default: gh)")
+    pub.add_argument("--no-push", action="store_true", help="merge and commit locally without git pull/push or gh release upload")
+    pub.add_argument("--skip-release", action="store_true", help="push git data/ without uploading Release assets")
+    pub.add_argument("--dry-run", action="store_true", help="validate repo and staging inputs without making changes")
+    pub.set_defaults(func=cmd_publish)
 
     return parser
 

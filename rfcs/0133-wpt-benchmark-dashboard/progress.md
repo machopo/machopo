@@ -9,7 +9,7 @@
 | 第 1 段：全量 WPT 執行器與資料彙整引擎（`machopo`） | 已完成 | 2026-11-29 |
 | 第 2 段：Speedometer 3.1 匯出與偵測（`machopo`） | 已完成 | 2026-11-29 |
 | 第 3 段：純靜態主站與監控前端（`machopo.org` ＋ `machopo` 的 `serve`） | 已完成 | 2026-11-29 |
-| 第 4 段：發佈管線、GitHub Pages 自動部署與 Steam Machine 排程文件 | 待辦 | |
+| 第 4 段：發佈管線、GitHub Pages 自動部署與 Steam Machine 排程文件 | 已完成（待首次實際推上線驗收） | 2026-11-29 |
 
 ## 驗收
 
@@ -22,6 +22,7 @@
 | Linux 上 Chrome for Testing CDP pipe（fd 3/4 支援兩位數 fd）與 `machopo-runs.json` 記錄 `memory_by_process` | `python3 scripts/bench/speedometer/speedometer_test.py`、`python3 scripts/bench/blink_perf/blink_perf_test.py`、`python3 scripts/bench/raster/raster_test.py`、`python3 scripts/bench/census/census_test.py` |
 | 全量 8/8 WPT 掃描穩定度（排除 2 支不支援 PAC 測試、`--quiet` 精簡進度輸出、`dirs/` 依 20,000 subtests 切二層 shard） | Steam Machine 實跑 `python3 scripts/metrics.py wpt-full --no-build --chunks 8 --processes 20 --machine steam-machine`、`python3 scripts/metrics_test.py` |
 | `machopo.org` 純靜態網站（首頁 `/`、`/wpt/` 雙視角與三層下鑽、`/benchmarks/` 互動橫條與展開明細、System/Light/Dark 主題、URL 狀態同步）與 `metrics.py serve` | `python3 scripts/metrics_test.py`、`python3 scripts/test.py mutate rfcs/0133-wpt-benchmark-dashboard/mutations-stage3.toml`、Chrome for Testing 152 與 `machopo` headless 端到端驗證 |
+| `metrics.py publish` 發佈管線（乾淨工作樹／分支檢查、先 `git pull --rebase`、只 stage `data/`、去重歷史與多機合併、既設遠端先上傳滾動 Release 再 push 防競態、空遠端先 push 再建 Release、`--dry-run` / `--no-push` / `--skip-release`）與 `machopo.org` 的 `.github/workflows/deploy.yml` / `site/CNAME` / `README.md` 雙 timer 排程範本 | `python3 scripts/metrics_test.py`、`python3 scripts/test.py mutate rfcs/0133-wpt-benchmark-dashboard/mutations-stage4.toml`、`python3 scripts/metrics.py publish --dry-run` |
 
 ## 做過的檢查
 
@@ -70,3 +71,16 @@
   - **Chrome for Testing 152.0.7977.82**（headless + CDP pipe 連本機 `metrics.py serve`）：全數通過、零 console/JS 錯誤，涵蓋：(1) 真實 8/8 全量 WPT + Speedometer 3.1 資料（首頁 `/` 摘要卡與深淺色切換、`/wpt/` 5 KPI 卡＋SVG 趨勢圖＋`All WPT / Enrolled` 切換＋URL 同步＋`css/` 大目錄子目錄頁＋`dom/ranges/` 檔案頁＋10,920 subtests 的 `Range-set.html` 分批渲染與「Show more」＋crash 測試檔細節、`/benchmarks/` 20 suites 雙橫條＋展開 `TodoMVC-JavaScript-ES5` sub-test 與 process RSS＋`Sync` 切換與 URL 同步＋`How we measure` 環境欄位）；(2) 空資料夾三頁優雅空狀態；(3) 合成多筆歷史、無效 suite（紅字 `INVALID` 與總分 `N/A`）、>5% Chrome 基線漂移黃色警示與 suite 退步紅色警示。
   - **`target/release/machopo --remote-debugging-pipe --headless`（dogfooding）**：實測以 machopo 自身開啟 `/`、`/wpt/`、`/benchmarks/` 皆正確載入並渲染真實數據（`43.7%`、`69,208`、`17.89`）。
 - **靜態檢查**：`python3 scripts/sanity.py` 全 7 項與全部檔案 LF 換行檢查通過。
+
+### 第 4 段（2026-11-29，發佈管線、GitHub Pages workflow、雙 timer 排程與文件更新）
+
+- **腳本改名**：依使用者要求將 `scripts/dashboard.py` / `scripts/dashboard_test.py` 改名為 `scripts/metrics.py` / `scripts/metrics_test.py`（暫存目錄改為 `target/metrics/`、旗標 `--site-repo`、環境變數 `MACHOPO_SITE_REPO`），並重跑第 1–3 段全部單元測試、38 條 mutation test 與 Chrome headless E2E 確認零回歸。
+- **`scripts/metrics.py publish`**：
+  - 實作 `parse_github_repo`、`merge_wpt_history`、`merge_bench_history`、`merge_bench_latest`、`build_wpt_details_tarball`、`upload_release_assets`、`publish_metrics`。
+  - 關鍵防呆與零競態設計：強制檢查 `site_repo` 位於乾淨的 `main` 分支；遠端已有 `main` 時先 `git pull --rebase`（不干擾手動改動的官網 `site/`）、只 `git add -- data`、先透過 `gh release upload latest --clobber` 上傳 `wpt-details-latest.tar.gz` 與 `wpt-prev-status.json.gz` 再 `git push`（確保 push 觸發 `deploy.yml` 時新版明細包已就位）；遠端為空 repo 首次 bootstrap 時則先 `git push` 再 `gh release create latest --prerelease`。
+- **獨立主站 `../machopo.org`**：
+  - 新增 `site/CNAME`（`machopo.org`）、`.github/workflows/deploy.yml`（`push: main` + `release: published` + `workflow_dispatch`，複製 `site/` 與 `.nojekyll` 避免底線開頭 `_root.json` 被 Jekyll 略過、合併 `data/` 並自 `latest` Release 解壓 `wpt-details-latest.tar.gz`，使用 `pages: write` / `id-token: write` 部署 GitHub Pages，零跨 repo PAT）、與 `README.md`（含 GitHub Pages / DNS 紀錄與 Steam Machine `distrobox` + 兩支錯開時間的 `systemd --user` timer 範本：`machopo-wpt-full.timer` 02:00 與 `machopo-speedometer.timer` 05:30）。
+- **單元測試與 Mutation test**：
+  - `python3 scripts/metrics_test.py`：21 通過 / 0 失敗（新增 `PublishTests` 以本機 bare git repo 與模擬 `gh` CLI 驗證全部防呆、首次空遠端 bootstrap 順序、冪等重發、並發手動修改 `site/index.html` 的 rebase 合併、既有遠端先傳 Release 再 push 的零競態順序、`--dry-run` / `--skip-release` / `--no-push` 與 tarball 內容）。
+  - `python3 scripts/test.py mutate rfcs/0133-wpt-benchmark-dashboard/mutations-stage4.toml`：**10/10 全部抓到**（第 1–4 段累計 **48/48 抓到**）。
+- **文件與全套靜態檢查**：更新 `docs/testing.md`（新增 `metrics.py` 測試列、`-h` 說明與 `MACHOPO_SITE_REPO` 環境變數），跑完 `scripts/sanity.py` 全 7 項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 與全腳本單元測試；待使用者完成 `gh auth login` 與 GitHub Pages / DNS 設定後執行首次正式發佈驗收。
