@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<title>A scroller scaled by 1.5 under a blur is a layer: the blur is drawn in its render surface's pixels, its sigma scaled as the surface is (cc's filters_scale); scrolled, as painted, where raster scales the sigma (WPT has none of a scroller scrolled under a filter)</title>
+<link rel="match" href="scroller-scaled-blur-ref.html">
+<meta name="fuzzy" content="maxDifference=0-4;totalPixels=0-90000">
+<style>
+  html, body { margin: 0 }
+  #scroller { position: absolute; left: 20px; top: 20px; width: 160px; height: 80px; overflow: hidden; background-color: yellow; transform-origin: 0 0; transform: scale(1.5); filter: blur(2px) }
+  .row { height: 80px }
+</style>
+<div id="scroller">
+  <div class="row" style="background-color: red"></div>
+  <div class="row" style="margin: 0 30px; background-color: green"></div>
+  <div class="row" style="background-color: red"></div>
+</div>
+<script src="../invalidation/after-frames.js"></script>
+<script>afterFrames(() => document.getElementById("scroller").scrollTop = 80);</script>
+</html>

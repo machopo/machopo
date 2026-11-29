@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use compositor_paint::ImageFilter;
 use gfx::{PointF, RRectF, RectF, SizeF, Transform};
 
 use crate::ScrollNode;
@@ -62,6 +63,9 @@ pub enum RenderSurfaceReason {
     /// inside the effect's `clip`, drawn in the render surface, whose
     /// space is the clip's, where it is a rect.
     ClipAxisAlignment,
+    /// A filter, which Viz draws on what the render surface drew (cc's
+    /// `kFilter`).
+    Filter,
 }
 
 /// `cc::EffectNode`: a group of layers drawn as one, faded by `opacity`,
@@ -80,6 +84,9 @@ pub struct EffectNode {
     /// does its scroller's: from the clip around both).
     pub clip: ClipNodeId,
     pub opacity: f32,
+    /// What its render surface drew is drawn through before its opacity
+    /// (cc's `filters`), in its space's CSS px.
+    pub filter: Option<ImageFilter>,
     pub render_surface_reason: Option<RenderSurfaceReason>,
 }
 
@@ -314,6 +321,7 @@ impl Default for PropertyTrees {
                 transform: TransformNodeId(0),
                 clip: ClipNodeId(0),
                 opacity: 1.0,
+                filter: None,
                 render_surface_reason: None,
             }],
             scroll: Vec::new(),

@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>A canvas under a blur and a sepia over it alone is a layer of its own: a texture can't have the filter painted in, so Viz draws it on a render surface (the blur on the pass, the sepia on the quad drawing it); as painted (WPT has none of a canvas a layer under a filter)</title>
+<link rel="match" href="canvas-filter-ref.html">
+<meta name="fuzzy" content="maxDifference=0-4;totalPixels=0-8000">
+<style>html, body { margin: 0 } canvas { display: block }</style>
+<div style="position: absolute; left: 50px; top: 50px; filter: blur(2px) sepia(1)"><canvas id="c" width="40" height="20"></canvas></div>
+<script>
+  const c = document.getElementById("c").getContext("2d");
+  c.fillStyle = "green";
+  c.fillRect(0, 0, 20, 20);
+  c.fillStyle = "blue";
+  c.fillRect(20, 0, 20, 20);
+</script>

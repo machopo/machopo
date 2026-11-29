@@ -129,6 +129,22 @@ pub enum ImageFilter {
     Chain(Arc<[ImageFilter]>),
 }
 
+impl ImageFilter {
+    /// How far past what it filters it may draw, in the space it is in
+    /// (cc's `FilterOperations::MapRect`): three sigmas of a blur, and a
+    /// shadow's offset too; a chain, all of its.
+    pub fn reach(&self) -> f32 {
+        match self {
+            Self::Blur { sigma } => 3.0 * sigma,
+            Self::DropShadow { offset, sigma, .. } => {
+                offset.0.abs().max(offset.1.abs()) + 3.0 * sigma
+            }
+            Self::ColorMatrix(_) => 0.0,
+            Self::Chain(filters) => filters.iter().map(Self::reach).sum(),
+        }
+    }
+}
+
 /// The largest sigma a blur is drawn with, in device pixels; one larger is
 /// drawn as one of this (Skia's `SkBlurImageFilter`'s `kMaxSigma`, which
 /// keeps its GPU and raster blurs the same). Past it a blur is spread too

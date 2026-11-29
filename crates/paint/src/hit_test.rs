@@ -868,7 +868,7 @@ impl VisualOverflow {
                     let node = &trees.effect[effect.0];
                     let filter = node.filter.as_ref()?;
                     let [a, b, c, d, ..] = to_root[node.transform.0].0;
-                    Some(crate::filter::reach(filter) * (a.abs() + c.abs()).max(b.abs() + d.abs()))
+                    Some(filter.reach() * (a.abs() + c.abs()).max(b.abs() + d.abs()))
                 })
                 .sum();
             for item in &artifact.items[chunk.items.clone()] {

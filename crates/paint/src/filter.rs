@@ -46,19 +46,6 @@ fn one(function: &FilterFunction, style: &ComputedStyle) -> ImageFilter {
     }
 }
 
-/// How far past what was drawn `filter` may draw, in its space: three
-/// standard deviations of a blur, and a shadow's offset too.
-pub(crate) fn reach(filter: &ImageFilter) -> f32 {
-    match filter {
-        ImageFilter::Blur { sigma } => 3.0 * sigma,
-        ImageFilter::DropShadow { offset, sigma, .. } => {
-            offset.0.abs().max(offset.1.abs()) + 3.0 * sigma
-        }
-        ImageFilter::ColorMatrix(_) => 0.0,
-        ImageFilter::Chain(filters) => filters.iter().map(reach).sum(),
-    }
-}
-
 const IDENTITY: [f32; 20] = [
     1.0, 0.0, 0.0, 0.0, 0.0, //
     0.0, 1.0, 0.0, 0.0, 0.0, //

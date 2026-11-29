@@ -13,7 +13,7 @@
 | 2a. compositor 的 effect tree 和 render surface（理由、範圍和空間、多個 pass、opacity 0 不畫） | 做完 | 2026-11-29 |
 | 2b. paint 交出 effect（第 7 條）、合成兩層以上的圓角和不軸對齊的 clip（矩形和圓角的，第 9、10 條）、`compositing.rs` 照抄 effect；fixed 盒子、轉過的圓角的捲動容器、reftest、端對端、量上限的 k | 做完 | 2026-11-30 |
 | 3a. protocol 和 Viz 畫 filter（color matrix、blur、陰影；最後的 color matrix 由 quad 乘） | 做完 | 2026-11-30 |
-| 3b. compositor 的 effect 帶 filter、paint 交出 filter 的 effect；hit test 測試改寫 | | |
+| 3b. compositor 的 effect 帶 filter、paint 交出 filter 的 effect；hit test 測試改寫 | 做完 | 2026-11-30 |
 | 4. `clip-path`（mask layer、`DstIn`） | | |
 
 ## 驗收
@@ -47,6 +47,13 @@
 | blur 的 kernel 換成雙線性取樣：中間一個、每兩個合成一個、剩一個的在它的 texel 上；quad 乘的是最後一個不是 color matrix 的之後的，最多 8 個 | `cargo test -p viz --lib -- filters::tests` |
 | color matrix 照順序一個一個套、每個之後夾到 0 到 1（`brightness(2) brightness(0.5)` 五次是一半亮，不是原本的）：blur 前面的另外畫、blur 後面的十個（兩個另外畫、八個在 quad 裡）、十一個，都和 raster 一樣 | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::color_matrices_are_drawn_in_order` |
 | 只有 color matrix 的 pass 由畫它的 quad 乘，不另外用 texture；之後畫的、不是 pass 的 quad 不受影響 | `cargo test -p viz --lib -- wgpu_renderer::drawing_tests::a_passs_color_matrices` |
+| paint：filter 底下的捲動容器是 layer、在 filter 裡（filter 交給 compositor，它的背景和內容兩個 layer）；canvas 也是；filter 底下的 sticky 盒子由 compositor 移動；filter 在捲動容器自己身上、chunk 全在它的 layer 裡時照樣交（opacity 照舊畫進去）；document 的 layer 留在第一個、不在 effect 裡；filter 的 render surface 一定有，對齊它的 clip 不必合成（opacity 的要） | `cargo test -p paint --test it -- layerize::a_scroller_under_a_filter layerize::a_canvas_under_an_effect layerize::the_compositor_moves_the_sticky layerize::a_filter_outside_its_layers_clip layerize::the_documents_layer_stays_first layerize::a_clip_on_a_filters_axes` |
+| 交給 compositor 的 filter 改了，layer 不重新 raster（只比 layer 自己畫的 effect） | `cargo test -p paint --test it -- raster_invalidation::a_changed_filter_the_compositor_draws` |
+| renderer 建的 compositor 的 effect 帶 filter、理由是 `Filter` | `cargo test -p renderer --lib -- compositing::tests::a_filter_around` |
+| compositor：filter 一個 layer 也有 render surface，在 pass 的像素裡（2x 時 sigma 和位移兩倍，非等比縮放的空間各軸各自乘），pass 照它擴散的距離往外擴；換成 Viz 的數時個數、sigma、不是有限的數都守住；看得到的範圍、interest rect、tile 記憶體的順序和 damage 照它擴散的距離擴大；什麼都看不到的不建 pass，reach 大到無限的照樣畫 | `cargo test -p compositor --lib -- tests::a_filter tests::a_filters tests::a_layer_a_filter tests::what_a_filter_spreads tests::what_changed_under_a_filter` |
+| 畫出來的：blur 底下捲過的捲動容器、灰階和陰影底下捲過的、縮放 1.5 倍又 blur 的、blur 和 sepia 底下的 canvas，和 raster 畫的一樣（Viz 和 raster 的 blur 差幾階） | `python3 scripts/test.py reftest effects/blur-scroller.html effects/shadow-scroller.html effects/canvas-filter.html transforms/scroller-scaled-blur.html` |
+| main thread 忙的時候滾輪照樣捲 filter 底下的容器，之後點到捲進來的連結；捲 filter 底下的容器不重新 raster | `cargo test -p browser --test it -- a_container_layer_in_a_render_surface scrolling_a_container_layer_rasters_nothing_again` |
+| 在視窗裡：`about:demo` 轉過的盒子多了陰影（Viz 畫），照樣捲、點得到 | `python3 scripts/test.py scenarios demo-turned`（`--window` 在真的視窗裡） |
 
 ## 做過的檢查
 
@@ -103,4 +110,20 @@
 - **mutation test**（`mutants-3a.toml`，35 個，最後都抓到；改成 CM2 之後加了 9 個，整份再跑一次）：寫 spec 前補了 color matrix 會加常數的那一個（invert：原本的兩個矩陣最後一行都是 0，「不加常數」抓不到）、`LinearKernel` 的單元測試（剩一個的 tap 在 σ 很小的 kernel 的尾巴，像素差在容許以內）、texture 留給下一個 frame 的測試。第一輪 1 個沒抓到：「raster 的 sigma 沒有上限」：測試的小方塊在 532 時模糊到看不見，和 vello 略過的頁面一樣；改成一大片紅色（532 時中間照樣是紅的）之後抓到。1 個 mutant 寫錯、編不過，改了之後抓到。拿掉 Viz 的上限的 hung（300 秒，算抓到）。抓到的：`check` 的四條（個數、blur 的負 sigma、陰影的數、color matrix 的數）；aggregator 丟掉 filter；畫 pass 的 quad 畫沒套過的、filter 沒畫、畫上一個 frame 套過的、texture 不留給下一個 frame、上一個 frame 的不拿來用、沒用到的不放；邊外面是邊；縮小的取樣位置（兩個）、放大的方向、blur 沒有中間的、兩兩合成的位置、剩一個的位置、只模糊一個方向；color matrix 不先除 alpha、不乘回去、不加常數；陰影反方向移動、原本的不畫在上面；另外畫的 color matrix 什麼都沒做、quad 的從最後一個不是的開始（含它）、quad 收任意多個、收不到 8 個、只乘一個（數或 shader 的迴圈）、畫 pass 的 quad 不乘、之後的 quad 沿用前一個的、最後的那幾個也另外畫（乘兩次）。
 - **跑過的**：`cargo test -p protocol -p viz -p raster -p compositor_paint` 全過（`viz` 106，`raster` 103）；`viz` 也在 `MACHOPO_GPU_ADAPTER=cpu` 跑過（106）；`cargo clippy -p viz -p raster -p compositor_paint -p protocol --all-targets -- -D warnings`；`sanity.py` 的 numerics、deps、spans、boundary、unsafe、tests、docs。compositor 和 paint 沒動（還不產生 filter），畫面不變。
 - **視窗**：quad 的 shader 和 pipeline 多了 color matrix 的 uniform（每個 quad 都綁，視窗那一層）：`python3 scripts/test.py reftest`（161，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過），看過 `demo-turned` 的截圖（轉過、有圓角、淡出的盒子和以前一樣）。
+
+### 第 3b 段（2026-11-30，Linux）
+
+- **決定**：沒有新的；照第 3、7、11 條和 cc 的做法（filter 一定有 render surface、`filters_scale`、`MapRect`、`ExpandClipForPixelMovingFilter`）。
+- **新的測試**：paint 的 `layerize::` 5 個（filter 底下的捲動容器、filter 在 layer 的 clip 外面、document 的 layer 留在第一個、filter 的 render surface 一定有），`raster_invalidation::a_changed_filter_the_compositor_draws_rasters_nothing_again`；renderer 的 `compositing::tests::a_filter_around_layers_is_the_compositors`；compositor 的 `layer_tree_host_impl::tests::` 8 個（filter 的 pass 和範圍、縮放、換成 Viz 的數、擴散進畫面的 tile、interest rect、tile 的記憶體、damage、什麼都看不到和 reach 無限大）；viz 的 `a_drop_shadow_then_a_color_matrix_is_drawn_as_raster_draws_it`；reftest 4 份；browser 的端對端加了 `filtered`。
+- **改了的測試**：拿 filter 當「不成為 layer」的測試，hit test 改成直接告訴 paint 哪些容器是 layer（`Page::with_layers`，原本的 8 個）；layerize、raster invalidation 改用 `overflow: clip`（有 clip、不是捲動容器）或壓扁的空間（`scale(0, 1)`），canvas 和 sticky 的改成壓扁；renderer 的兩個走整條 pipeline、需要一個有東西可捲但不是 layer 的容器（`the_scroll_tree_has_the_containers_that_are_layers_and_their_regions`、`a_sticky_boxs_node_has_its_constraints`）改用 `clip-path: inset(0)`：第 4 段讓 `clip-path` 底下的也成為 layer 時要再改（那時不再有 CSS 做得到，要讓 renderer 的 pipeline 能指定，或改成只用壓扁的）。browser 的 `scrolling_a_container_layer_rasters_nothing_again` 的 `/filtered` 改成不重新 raster。
+- **找到的問題**（實作時，在 commit 之前）：
+  - filter 在捲動容器自己身上、背景沒畫東西時，filter 的 chunk 全在捲動容器的 layer 裡，照第 7 條不交、畫進那個 layer；可是 layer 的 clip 在 filter 裡面，compositor 會把 filter 擴散出去的部分裁掉，paint 的檢查（effect 在 layer 的 clip 底下）也在 renderer 裡 panic（browser 的 `scrolling_a_container_layer_rasters_nothing_again` 的 `/filtered` 抓到）。照 Blink 的 `CanUpcastWith` 補一條：有 filter、output clip 不在 layer 的 clip 外面的也交。
+  - document 的 layer 的第一個 chunk 就在交出去的 effect 裡時，`split_at_effects` 把整個第一個 layer 切進 effect，renderer 讓第一個 layer 不透明、白色背景，背景就進了 filter 的 render surface（陰影落在整頁的外面，`shadow-scroller` 的 reftest 抓到）。2b 的 opacity 看不出來（白色淡一半疊在白色上還是白色）。改成前面留一個空的 document layer。
+  - raster invalidation 比 chunk 的整串 effect，連交給 compositor、layer 不畫的也比：改了交出去的 opacity（2b 起）或 filter 會重新 raster 它的 layer，filter 擴散的範圍也多算。改成只比 layer 自己畫的。
+  - paint 和 raster 各有一份 filter 的 reach，compositor 也要用：合成一個 `ImageFilter::reach`。
+- **WPT**：`css/filter-effects/clip-under-filter-001.html`、`-002.html` 的容器（內容超出、有東西可捲）成為 filter 底下的 layer，blur 改由 Viz 畫，和參考頁的 raster 差最多 5、11247 個像素：兩邊的規劃一樣，縮小的格子起點的奇偶不同（Viz 的 pass 從畫到的範圍往外 3σ，raster 的 layer 照 tile 往外留 `ceil(reach) + 1`；raster 自己不同 tile 的起點也不同），在 metadata 記 `fuzzy`。其他 `css/filter-effects css/css-transforms css/css-backgrounds css/css-masking css/css-overflow css/css-position html/canvas css/css-color css/compositing css/cssom-view css/css-contain`（3290 個測試、28086 個 check）沒有其他非預期的結果。
+- **reftest**：`python3 scripts/test.py reftest`（165，0 個非預期的結果：原本的 161 個和新的 4 個）。
+- **mutation test**（`mutants-3b.toml`，20 個，全部抓到）：寫 spec 前補了 3 個測試（什麼都看不到的 filter 不建 pass、reach 大到無限的照樣畫、tile 記憶體的順序），拿掉兩處走不到的：`handed_effects` 把交出去的 effect 往外傳（外面的 effect 自己的 chunk 畫在捲動容器的 layer 外面，本來就跨兩個 layer、會交）、`grown_by_filters` 的空矩形判斷（viewport 和 damage 都不是空的）。第一輪 21 個、1 個沒抓到：filter 的 reach 的上限（1e6 CSS px）。`RectF` 的交集和聯集取邊的大小，`f32::min`、`max` 略過 NaN，reach 無限大時（遠邊是 NaN）照樣是「到處都看得到」、畫得出來，平移和轉過的空間都是（測試加了轉過的），上限是多餘的，拿掉。抓到的：filter 在 layer 的 clip 外面時畫進去、document 的 layer 切進 effect、filter 的 render surface 當成可能沒有、交出去的 effect 改了重新 raster、renderer 的 effect 沒有 filter、理由是 opacity；sigma 沒照比例、矩陣和位移不是有限的、個數沒有上限、blur 只擴兩個 sigma、陰影的位移沒取絕對值、pass 沒往外擴、什麼都沒畫也擴、pass 沒有 filter、畫的範圍只是 viewport、tile 記憶體不算擴散進來的、interest rect 不擴、矩形沒往外擴、damage 不擴。
+- **第 3 段做完時**：`cargo fmt --check`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --no-fail-fast` 5263 通過、0 失敗、1 忽略。
+- **第 3 段的驗收**：`python3 scripts/test.py reftest`（165，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過），看過 `demo-turned` 的截圖（轉過的盒子的陰影跟著它轉、在它下方，圓角平滑，捲過的列裁在圓角矩形裡）。
 

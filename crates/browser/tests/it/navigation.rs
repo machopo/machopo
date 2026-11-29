@@ -3862,11 +3862,12 @@ document.querySelector('base').setAttribute('href', '/later/');
     }
 
     /// A container under an opacity (over its background's layer and its
-    /// content's: a render surface), in two rounded clips, or turned with
-    /// rounded corners (drawn in a render surface of its clip's space) is
-    /// a layer: while script keeps the main thread busy, a wheel over it
-    /// scrolls it; under the opacity, what then comes into view is where
-    /// the main thread hit tests once the script is done.
+    /// content's: a render surface) or a filter (one too, which Viz draws
+    /// the filter on), in two rounded clips, or turned with rounded corners
+    /// (drawn in a render surface of its clip's space) is a layer: while
+    /// script keeps the main thread busy, a wheel over it scrolls it; under
+    /// the opacity and the filter, what then comes into view is where the
+    /// main thread hit tests once the script is done.
     #[test]
     fn a_container_layer_in_a_render_surface_scrolls_while_script_keeps_the_main_thread_busy() {
         let container = "<div style='height: 250px'></div><a href='/inner'></a><div style='height: 100px'></div>";
@@ -3876,6 +3877,12 @@ document.querySelector('base').setAttribute('href', '/later/');
                 "faded",
                 format!(
                     "<div style='{box_}; opacity: 0.5; background-color: yellow'>{container}</div>"
+                ),
+            ),
+            (
+                "filtered",
+                format!(
+                    "<div style='{box_}; filter: blur(1px) drop-shadow(red 4px 4px 2px); background-color: yellow'>{container}</div>"
                 ),
             ),
             (
@@ -3924,7 +3931,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             );
             assert!(viz.frames.contains(&scrolled), "{case}");
 
-            if case == "faded" {
+            if case == "faded" || case == "filtered" {
                 // The link, 250 down, scrolled 200: 50 into the box at 100.
                 click(&mut web_contents, 150.0, 175.0);
                 let (_, others) = until_acks(&mut viz, &mut web_contents, &host_rx, 2);
@@ -4033,8 +4040,8 @@ document.querySelector('base').setAttribute('href', '/later/');
             )
         };
         // Scaled, it is a layer too, rastered at its scale; under an
-        // opacity too, in a render surface; under a filter it isn't, and
-        // scrolling it paints it again.
+        // opacity or a filter too, the filter's drawn by Viz on its render
+        // surface.
         let server = server(&[
             ("/layer", Route::ok("text/html", page(""))),
             (
@@ -4044,14 +4051,14 @@ document.querySelector('base').setAttribute('href', '/later/');
             ("/faded", Route::ok("text/html", page("opacity: 0.9"))),
             (
                 "/filtered",
-                Route::ok("text/html", page("filter: opacity(0.9)")),
+                Route::ok("text/html", page("filter: blur(2px)")),
             ),
         ]);
         for (path, rasters_again) in [
             ("/layer", false),
             ("/scaled", false),
             ("/faded", false),
-            ("/filtered", true),
+            ("/filtered", false),
         ] {
             let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz();
             let mut viz = DrivenViz::new(viz_rx, begin_frames);

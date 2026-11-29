@@ -81,17 +81,15 @@ pub struct CanvasLayer {
     pub state: PropertyTreeState,
 }
 
-/// Whether content under `transform`, `effect` and `clip` can be a layer of
-/// its own: its space not flattened (a layer scaled to nothing isn't
-/// drawn), no filter on it or around it (the compositor draws none), and no
+/// Whether content under `transform` and `clip` can be a layer of its own:
+/// its space not flattened (a layer scaled to nothing isn't drawn), and no
 /// path clip around it (Blink makes a mask layer for one,
 /// `SynthesizedClip`). Any other clip the compositor draws, with an effect
 /// synthesized where it needs a render surface ([`composited_effects`]),
-/// as an opacity around it is handed to it ([`layerize`]).
+/// as an effect around it is handed to it ([`layerize`]).
 pub(crate) fn can_be_layer(
     trees: &PropertyTrees,
     transform: TransformNodeId,
-    effect: EffectNodeId,
     clip: ClipNodeId,
 ) -> bool {
     let root = TransformNodeId(0);
@@ -103,15 +101,10 @@ pub(crate) fn can_be_layer(
     if !to_root(transform).is_some_and(|to| to.is_invertible()) {
         return false;
     }
-    let paths = trees
+    !trees
         .clip_chain(clip)
         .iter()
-        .any(|id| trees.clip[id.0].paths.is_some());
-    let filtered = trees
-        .effect_chain(effect)
-        .iter()
-        .any(|id| trees.effect[id.0].filter.is_some());
-    !paths && !filtered
+        .any(|id| trees.clip[id.0].paths.is_some())
 }
 
 /// For each scroll node, whether its container becomes a layer: something
@@ -125,7 +118,7 @@ pub fn composited_scrollers(trees: &PropertyTrees) -> Vec<bool> {
             node.as_ref().is_some_and(|node| {
                 let overflows = node.contents.width > node.container.width
                     || node.contents.height > node.container.height;
-                overflows && can_be_layer(trees, node.transform, node.effect, node.overflow_clip)
+                overflows && can_be_layer(trees, node.transform, node.overflow_clip)
             })
         })
         .collect()
@@ -153,7 +146,7 @@ fn canvas_layer(
     };
     (item.kind == DisplayItemKind::Canvas
         && fits
-        && can_be_layer(trees, state.transform, state.effect, state.clip))
+        && can_be_layer(trees, state.transform, state.clip))
     .then_some(CanvasLayer {
         element: item.client?,
         state,
@@ -181,7 +174,7 @@ pub fn composited_sticky(trees: &PropertyTrees, composited: &[bool]) -> Vec<bool
                     StickyScroll::Scroller(scroller) => composited[scroller.0],
                     StickyScroll::Fixed => false,
                 };
-                scrolls && can_be_layer(trees, TransformNodeId(index), sticky.effect, sticky.clip)
+                scrolls && can_be_layer(trees, TransformNodeId(index), sticky.clip)
             })
         })
         .collect()
@@ -348,34 +341,44 @@ pub fn layerize(
 /// effects `Layerizer::DecompositeEffect` doesn't paint into a layer): one
 /// whose chunks are in two layers or more, which only the compositor can
 /// draw as a group, or in a canvas's (a texture, with no effect painted
-/// in). Those around one handed are handed too (they have its chunks), so
-/// what is handed runs from the root. None with a filter, or in one, which
-/// the compositor doesn't draw yet: nothing under one is a layer of its own
-/// ([`can_be_layer`]; a fixed box in one is in its containing block).
+/// in); and one with a filter whose output clip isn't around its layer's
+/// clip (a scroller's layer, of a filter on the scroller): painted in, it
+/// would be cut by the clips the compositor puts on the layer, where it
+/// spreads past them (Blink doesn't decomposite an effect its layer's
+/// state can't be upcast to, `PropertyTreeState::CanUpcastWith`). Those
+/// around one handed are handed too, so what is handed runs from the root:
+/// they have its chunks, and their own in another layer (painted outside
+/// the scroller whose layer it is in) if any.
 fn handed_effects(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
     layers: &[PendingLayer],
 ) -> Vec<bool> {
     let mut first: Vec<Option<usize>> = vec![None; trees.effect.len()];
-    let mut spans = vec![false; trees.effect.len()];
+    let mut handed = vec![false; trees.effect.len()];
     for (index, layer) in layers.iter().enumerate() {
+        let layer_clips = trees.clip_chain(layer.clip(trees));
         for chunk in &artifact.chunks[layer.chunks.clone()] {
             let mut effect = chunk.state.effect;
             while let Some(parent) = trees.effect[effect.0].parent {
                 match first[effect.0] {
                     None => first[effect.0] = Some(index),
-                    Some(at) if at != index => spans[effect.0] = true,
+                    Some(at) if at != index => handed[effect.0] = true,
                     Some(_) => {}
                 }
                 if layer.canvas.is_some() {
-                    spans[effect.0] = true;
+                    handed[effect.0] = true;
+                }
+                let node = &trees.effect[effect.0];
+                if node.filter.is_some()
+                    && !trees.clip_chain(node.output_clip).starts_with(&layer_clips)
+                {
+                    handed[effect.0] = true;
                 }
                 effect = parent;
             }
         }
     }
-    let mut handed = spans;
     if let Some(root) = handed.first_mut() {
         *root = false;
     }
@@ -398,7 +401,9 @@ fn innermost_handed(
 }
 
 /// `layers` split where the innermost effect `handed` has around their
-/// chunks changes: a layer is in one, and its edges are the group's.
+/// chunks changes: a layer is in one, and its edges are the group's. The
+/// document's layer stays first, in none (empty if what it has first is in
+/// one): it has the document's background, under all.
 fn split_at_effects(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
@@ -409,6 +414,17 @@ fn split_at_effects(
     for layer in layers {
         let mut start = layer.chunks.start;
         let mut current: Option<EffectNodeId> = None;
+        if out.is_empty()
+            && let Some(chunk) = artifact.chunks.get(start)
+            && layer.chunks.contains(&start)
+            && innermost_handed(trees, handed, chunk.state.effect) != EffectNodeId(0)
+        {
+            out.push(PendingLayer {
+                chunks: start..start,
+                effect: EffectNodeId(0),
+                ..layer.clone()
+            });
+        }
         for index in layer.chunks.clone() {
             let effect = innermost_handed(trees, handed, artifact.chunks[index].state.effect);
             match current {
@@ -566,7 +582,12 @@ fn layer_effects(
             trees.clip[c.0].transform
         }
     };
-    let definite = |effect: CompositedEffect| !matches!(effect, CompositedEffect::Effect(_));
+    // A render surface sure to be one: a synthesized effect's, a filter's
+    // (an opacity's the compositor may drop).
+    let definite = |effect: CompositedEffect| match effect {
+        CompositedEffect::Effect(e) => trees.effect[e.0].filter.is_some(),
+        CompositedEffect::AxisAlignment(_) | CompositedEffect::RoundedCorner(_) => true,
+    };
     let layer_space = layer.transform(trees);
     // Until no clip needs an effect of its own space: one synthesized
     // changes what is drawn into it and what bears it, outside and inside.

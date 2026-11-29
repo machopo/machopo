@@ -3,10 +3,12 @@ use std::sync::{Arc, OnceLock};
 
 use base::SequenceNumber;
 use base::numerics::{clamp_ceil, clamp_floor};
+use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
 use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
 use protocol::viz::{
-    CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, LocalSurfaceId,
-    Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState, TransferableResource,
+    CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, FilterOperation,
+    LocalSurfaceId, Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState,
+    TransferableResource,
 };
 use raster::PlaybackParams;
 
@@ -849,6 +851,14 @@ impl LayerTreeHostImpl {
                 if let Some(clip) = clips.rect {
                     rect = rect.intersect(&clip.scale(scale));
                 }
+                // Spread by the filters around it.
+                let rect = grown_by_filters(
+                    &previous.property_trees,
+                    &offsets,
+                    properties.effect,
+                    &Transform::scale(scale, scale),
+                    rect,
+                );
                 if !rect.is_empty() {
                     damage = damage.add(Damage::Rect(rect));
                 }
@@ -1256,15 +1266,38 @@ impl LayerTreeHostImpl {
                     .inverse()
             })
             .collect();
+        // The viewport and the interest rect, grown by the filters around
+        // each layer (what they spread in from past them).
+        let to_screen = Transform::translate(-scroll.x, -scroll.y).then(&Transform::scale(
+            tree.device_scale_factor,
+            tree.device_scale_factor,
+        ));
+        let seen: Vec<(RectF, RectF)> = tree
+            .layers
+            .iter()
+            .map(|layer| {
+                let effect = layer.properties().effect;
+                let grown = |rect| {
+                    grown_by_filters(&tree.property_trees, &offsets, effect, &to_screen, rect)
+                };
+                (grown(viewport), grown(interest))
+            })
+            .collect();
         let visible: Vec<Option<RectF>> = from_target
             .iter()
-            .map(|from| from.map(|from| map_rect(&from, viewport)))
+            .zip(&seen)
+            .map(|(from, (viewport, _))| from.map(|from| map_rect(&from, *viewport)))
             .collect();
         let mut prepared = TilesPrepared::default();
         // The tiles to raster, in the order they are drawn: their resources
         // are numbered in that order, however many threads raster them.
         let mut jobs = Vec::new();
-        for (layer, from_target) in tree.layers.iter_mut().zip(from_target.iter().copied()) {
+        for ((layer, from_target), (_, interest)) in tree
+            .layers
+            .iter_mut()
+            .zip(from_target.iter().copied())
+            .zip(seen.iter().copied())
+        {
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
                 // A snapshot not on the GPU yet: put there (once for each),
@@ -1984,6 +2017,110 @@ fn pass_rect(content: RectF) -> Option<RectF> {
     ))
 }
 
+/// `filter` as Viz draws it on a render surface scaled by `scale` along
+/// each axis from the filter's space (cc's `filters_scale`, which the
+/// compositor applies here): an operation for each filter function, at
+/// most [`MAX_FILTERS`](protocol::viz::MAX_FILTERS) (cc's are as many as
+/// CSS has), of numbers Viz takes: a sigma at most the largest raster
+/// draws with, the rest finite.
+fn filter_operations(filter: &ImageFilter, scale: Vector2dF) -> Vec<FilterOperation> {
+    fn push(filter: &ImageFilter, scale: Vector2dF, out: &mut Vec<FilterOperation>) {
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let sigma = |sigma: f32| {
+            Vector2dF::new(
+                (sigma * scale.x).clamp(0.0, MAX_BLUR_SIGMA),
+                (sigma * scale.y).clamp(0.0, MAX_BLUR_SIGMA),
+            )
+        };
+        let operation = match filter {
+            ImageFilter::Chain(filters) => {
+                for filter in filters.iter() {
+                    push(filter, scale, out);
+                }
+                return;
+            }
+            ImageFilter::ColorMatrix(matrix) => FilterOperation::ColorMatrix(matrix.map(finite)),
+            ImageFilter::Blur { sigma: s } => FilterOperation::Blur { sigma: sigma(*s) },
+            ImageFilter::DropShadow {
+                offset,
+                sigma: s,
+                color,
+                shadow_only,
+            } => FilterOperation::DropShadow {
+                offset: Vector2dF::new(finite(offset.0 * scale.x), finite(offset.1 * scale.y)),
+                sigma: sigma(*s),
+                color: *color,
+                shadow_only: *shadow_only,
+            },
+        };
+        if out.len() < protocol::viz::MAX_FILTERS {
+            out.push(operation);
+        }
+    }
+    let mut out = Vec::new();
+    push(filter, scale, &mut out);
+    out
+}
+
+/// How far `filters` draw past what they filter, along each axis, in the
+/// pixels they are in (cc's `FilterOperations::MapRect`): three sigmas of
+/// a blur, and a shadow's offset too, each filter's from the last's.
+fn filters_reach(filters: &[FilterOperation]) -> Vector2dF {
+    let mut reach = Vector2dF::new(0.0, 0.0);
+    for filter in filters {
+        let (by, sigma) = match *filter {
+            FilterOperation::ColorMatrix(_) => continue,
+            FilterOperation::Blur { sigma } => (Vector2dF::new(0.0, 0.0), sigma),
+            FilterOperation::DropShadow { offset, sigma, .. } => {
+                (Vector2dF::new(offset.x.abs(), offset.y.abs()), sigma)
+            }
+        };
+        reach.x += by.x + 3.0 * sigma.x;
+        reach.y += by.y + 3.0 * sigma.y;
+    }
+    reach
+}
+
+/// `rect` grown by `reach` along each axis.
+fn grow(rect: RectF, reach: Vector2dF) -> RectF {
+    RectF::new(
+        rect.x - reach.x,
+        rect.y - reach.y,
+        rect.width + 2.0 * reach.x,
+        rect.height + 2.0 * reach.y,
+    )
+}
+
+/// `rect`, in the pixels `to_pixels` maps the document's CSS px into,
+/// grown by how far the filters of `effect` and those around it draw past
+/// what they filter: each time mapped into the filter's space, grown there
+/// and mapped back, the innermost first. Where what changed may be seen,
+/// through them (cc's damage of a render surface, `MapRect`), and what may
+/// be seen through them of what they filter, from a viewport (cc's
+/// `ExpandClipForPixelMovingFilter`: it is drawn, so they spread it in).
+fn grown_by_filters(
+    trees: &PropertyTrees,
+    offsets: &ScrollOffsets,
+    effect: EffectNodeId,
+    to_pixels: &Transform,
+    mut rect: RectF,
+) -> RectF {
+    let mut at = Some(effect);
+    while let Some(node) = at.and_then(|id| trees.effect.get(id.0)) {
+        if let Some(filter) = &node.filter {
+            let reach = filter.reach();
+            let to = to_pixels.then(&trees.to_document(node.transform, offsets));
+            if reach > 0.0
+                && let Some(from) = to.inverse()
+            {
+                rect = rect.union(&map_rect(&to, map_rect(&from, rect).inset(-reach)));
+            }
+        }
+        at = node.parent;
+    }
+    rect
+}
+
 impl Drawing<'_> {
     /// The opacity of the effects from `from` up to `to` (not with it),
     /// those without render surfaces between: what a quad drawn into
@@ -2080,11 +2217,20 @@ impl Drawing<'_> {
             self.scroll,
             contents_scale,
         );
-        // Where it is on the screen: what of it is seen.
+        // Where it is on the screen: what of it is seen, through the
+        // filters around it too.
         let on_screen = Transform::translate(-self.scroll.x, -self.scroll.y).then(&to_document);
         // Flattened (scaled to nothing): not drawn (cc skips it).
         let from_screen = on_screen.inverse()?;
-        let visible = map_rect(&from_screen, self.viewport);
+        let seen = grown_by_filters(
+            &tree.property_trees,
+            self.offsets,
+            properties.effect,
+            &Transform::translate(-self.scroll.x, -self.scroll.y)
+                .then(&Transform::scale(scale, scale)),
+            self.viewport,
+        );
+        let visible = map_rect(&from_screen, seen);
         let to_target = target.from_document.then(&to_document);
         let clips = tree.property_trees.draw_clips(
             properties.clip,
@@ -2223,12 +2369,25 @@ impl Drawing<'_> {
         let surface = Target::surface(self, effect)?;
         let mut drawn = PassQuads::default();
         let content = self.draw_group(index, &surface, &mut drawn, passes, resources);
+        // What its filter draws, past what was drawn too (cc's render
+        // surface's content rect, through `FilterOperations::MapRect`):
+        // room for Viz's blur to spread into, clear at the texture's edges.
+        let filters = effect
+            .filter
+            .as_ref()
+            .map(|filter| filter_operations(filter, surface.scale))
+            .unwrap_or_default();
+        let content = if content.is_empty() {
+            content
+        } else {
+            grow(content, filters_reach(&filters))
+        };
         let output_rect = pass_rect(content)?;
         // Its effect's own: Viz keeps its texture while frames have it.
         let id =
             RenderPassId(u64::try_from(group.effect.0).map_or(u64::MAX, |e| e.saturating_add(2)));
         passes.push(CompositorRenderPass {
-            filters: Vec::new(),
+            filters,
             id,
             output_rect,
             damage_rect: output_rect,
@@ -5287,6 +5446,7 @@ mod tests {
             transform: TransformNodeId(0),
             clip: ClipNodeId(0),
             opacity,
+            filter: None,
             render_surface_reason: reason,
         }
     }
@@ -5344,6 +5504,314 @@ mod tests {
             Material::RenderPass { render_pass_id } => Some(render_pass_id),
             _ => None,
         }
+    }
+
+    /// An effect with `filter` around what is in it, in the document's
+    /// space and clip.
+    fn filtered(filter: compositor_paint::ImageFilter) -> crate::EffectNode {
+        crate::EffectNode {
+            filter: Some(filter),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::Filter))
+        }
+    }
+
+    /// A filter over one layer is a render surface all the same (cc's
+    /// `kFilter`): Viz draws it on the pass, in its pixels (at 2x, sigmas
+    /// and offsets twice the CSS px), which is grown by how far it reaches
+    /// along each axis, so that what it spreads is in it, clear at its
+    /// edges.
+    #[test]
+    fn a_filter_is_drawn_on_a_render_surface_grown_by_its_reach() {
+        use compositor_paint::ImageFilter;
+        use protocol::viz::FilterOperation;
+        let blue = Color::rgb(0, 0, 255);
+        let mut trees = PropertyTrees::default();
+        trees.effect.push(filtered(ImageFilter::Chain(
+            [
+                ImageFilter::Blur { sigma: 2.0 },
+                ImageFilter::DropShadow {
+                    offset: (3.0, -1.0),
+                    sigma: 1.0,
+                    color: blue,
+                    shadow_only: false,
+                },
+            ]
+            .into(),
+        )));
+        let layers = vec![layer_in(&mut trees, 1, 50.0, 1, Color::rgb(0, 128, 0))];
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(400, 400), 2.0, LocalSurfaceId::default());
+        host.set_layers(layers, trees);
+        host.composite();
+        let frame = frames.lock().unwrap().last().unwrap().clone();
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes: {:?}", frame.render_pass_list);
+        };
+        assert_eq!(
+            surface.filters,
+            [
+                FilterOperation::Blur {
+                    sigma: gfx::Vector2dF::new(4.0, 4.0)
+                },
+                FilterOperation::DropShadow {
+                    offset: gfx::Vector2dF::new(6.0, -2.0),
+                    sigma: gfx::Vector2dF::new(2.0, 2.0),
+                    color: blue,
+                    shadow_only: false,
+                },
+            ]
+        );
+        // The layer at 100..300 by 0..200 (2x), grown by the blur's 12 and
+        // the shadow's 6 + 6 across, 2 + 6 down.
+        assert_eq!(surface.output_rect, RectF::new(76.0, -20.0, 248.0, 240.0));
+        let [quad] = &root.quad_list[..] else {
+            panic!("one quad: {:?}", root.quad_list);
+        };
+        assert_eq!(pass_drawn(quad), Some(surface.id));
+        assert_eq!(quad.rect, surface.output_rect);
+        assert!(root.filters.is_empty());
+        assert_eq!(frame.check(false), Ok(()));
+    }
+
+    /// A filter in a space scaled differently along each axis is drawn in
+    /// the render surface's pixels, scaled as it is (cc's `filters_scale`).
+    #[test]
+    fn a_filter_is_scaled_as_its_render_surface_is() {
+        use compositor_paint::ImageFilter;
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::scale(2.0, 1.0),
+            scroll: None,
+            sticky: None,
+        });
+        trees.effect.push(crate::EffectNode {
+            transform: TransformNodeId(1),
+            ..filtered(ImageFilter::Blur { sigma: 2.0 })
+        });
+        let layers = vec![layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0))];
+        let frame = drawn(trees, layers);
+        assert_eq!(
+            frame.render_pass_list[0].filters,
+            [protocol::viz::FilterOperation::Blur {
+                sigma: gfx::Vector2dF::new(4.0, 2.0)
+            }]
+        );
+    }
+
+    /// A filter's operations are numbers Viz takes: as many as it takes at
+    /// most, a sigma at most the largest raster draws with, the rest
+    /// finite.
+    #[test]
+    fn a_filters_operations_are_numbers_viz_takes() {
+        use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
+        use protocol::viz::{FilterOperation, MAX_FILTERS};
+        let one = gfx::Vector2dF::new(1.0, 1.0);
+        let many =
+            ImageFilter::Chain(vec![ImageFilter::ColorMatrix([0.5; 20]); MAX_FILTERS + 8].into());
+        assert_eq!(super::filter_operations(&many, one).len(), MAX_FILTERS);
+        let mut matrix = [0.5; 20];
+        matrix[3] = f32::NAN;
+        let odd = ImageFilter::Chain(
+            [
+                ImageFilter::Blur { sigma: 1e30 },
+                ImageFilter::DropShadow {
+                    offset: (f32::MAX, 1.0),
+                    sigma: 1.0,
+                    color: Color::BLACK,
+                    shadow_only: true,
+                },
+                ImageFilter::ColorMatrix(matrix),
+            ]
+            .into(),
+        );
+        let ops = super::filter_operations(&odd, gfx::Vector2dF::new(2.0, 2.0));
+        let largest = gfx::Vector2dF::new(MAX_BLUR_SIGMA, MAX_BLUR_SIGMA);
+        assert_eq!(ops[0], FilterOperation::Blur { sigma: largest });
+        let FilterOperation::DropShadow { offset, sigma, .. } = ops[1] else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(
+            (offset, sigma),
+            (gfx::Vector2dF::new(0.0, 2.0), gfx::Vector2dF::new(2.0, 2.0))
+        );
+        let FilterOperation::ColorMatrix(m) = ops[2] else {
+            panic!("{ops:?}");
+        };
+        assert_eq!((m[3], m[4]), (0.0, 0.5));
+    }
+
+    /// What a filter spreads into view from past the viewport is drawn
+    /// (cc's `ExpandClipForPixelMovingFilter`): a layer 10px past the
+    /// viewport's edge, which isn't, is drawn in a blur's render surface
+    /// that reaches it (sigma 5, 15px), not in one that doesn't (sigma 1).
+    #[test]
+    fn a_layer_a_filter_spreads_into_view_is_drawn() {
+        use compositor_paint::ImageFilter;
+        let mut counts = Vec::new();
+        for sigma in [None, Some(5.0), Some(1.0)] {
+            let mut trees = PropertyTrees::default();
+            trees.effect.push(match sigma {
+                Some(sigma) => filtered(ImageFilter::Blur { sigma }),
+                None => effect(0, 1.0, None),
+            });
+            let layers = vec![
+                layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0)),
+                layer_in(&mut trees, 2, 210.0, 1, Color::rgb(0, 128, 0)),
+            ];
+            let frame = drawn(trees, layers);
+            let tiles = frame
+                .render_pass_list
+                .iter()
+                .flat_map(|pass| &pass.quad_list)
+                .filter(|quad| pass_drawn(quad).is_none())
+                .count();
+            counts.push(tiles);
+        }
+        // The first layer's tiles; and the second's those the blur
+        // reaches (its left column), not the others.
+        let [none, reached, short] = counts[..] else {
+            unreachable!()
+        };
+        assert!(reached > none && reached < none * 2, "{counts:?}");
+        assert_eq!(short, none);
+    }
+
+    /// A filter over nothing seen (its layer past the viewport, farther
+    /// than it reaches) has no pass; one of a sigma whose reach is past an
+    /// f32's still draws what is in it: seen everywhere (a rect grown by
+    /// an infinity, its far edges NaNs, which the intersections with it
+    /// pass over), in a space only moved or turned.
+    #[test]
+    fn a_filter_draws_what_is_seen_through_it() {
+        use compositor_paint::ImageFilter;
+        let passes = |sigma: f32, x: f32| {
+            let mut trees = PropertyTrees::default();
+            trees.effect.push(filtered(ImageFilter::Blur { sigma }));
+            let layers = vec![layer_in(&mut trees, 1, x, 1, Color::rgb(0, 128, 0))];
+            let frame = drawn(trees, layers);
+            let tiles = frame
+                .render_pass_list
+                .iter()
+                .flat_map(|pass| &pass.quad_list)
+                .filter(|quad| pass_drawn(quad).is_none())
+                .count();
+            (frame.render_pass_list.len(), tiles)
+        };
+        assert_eq!(passes(1.0, 300.0), (1, 0));
+        let (count, tiles) = passes(f32::MAX, 0.0);
+        assert_eq!(count, 2);
+        assert!(tiles > 0);
+        // In a turned space too (its corners mapped, where an infinity
+        // times nothing is a NaN).
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::rotate(30.0),
+            scroll: None,
+            sticky: None,
+        });
+        trees.effect.push(crate::EffectNode {
+            transform: TransformNodeId(1),
+            ..filtered(ImageFilter::Blur { sigma: f32::MAX })
+        });
+        let layers = vec![layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0))];
+        let frame = drawn(trees, layers);
+        let tiles = frame
+            .render_pass_list
+            .iter()
+            .flat_map(|pass| &pass.quad_list)
+            .filter(|quad| pass_drawn(quad).is_none())
+            .count();
+        assert!(tiles > 0, "{frame:?}");
+    }
+
+    /// What a filter spreads into view counts as seen for the tile memory:
+    /// with none to raster with, the tiles of a layer 10px past the
+    /// viewport that a blur reaches (sigma 5, 15px) are drawn in its color,
+    /// as the visible ones are, not left out as those it doesn't reach.
+    #[test]
+    fn what_a_filter_spreads_in_is_seen_for_the_tile_memory() {
+        use compositor_paint::ImageFilter;
+        let mut counts = Vec::new();
+        for sigma in [5.0, 1.0] {
+            let mut trees = PropertyTrees::default();
+            trees.effect.push(filtered(ImageFilter::Blur { sigma }));
+            let opaque = |layer: PictureLayer| PictureLayer {
+                contents_opaque: true,
+                background_color: Color::rgb(0, 128, 0),
+                ..layer
+            };
+            let layers = vec![
+                opaque(layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0))),
+                opaque(layer_in(&mut trees, 2, 210.0, 1, Color::rgb(0, 128, 0))),
+            ];
+            let (mut host, frames) = host();
+            viewport(&mut host);
+            host.set_tile_memory_limit(0);
+            host.set_layers(layers, trees);
+            host.composite();
+            let frame = frames.lock().unwrap().last().unwrap().clone();
+            let colored = frame
+                .render_pass_list
+                .iter()
+                .flat_map(|pass| &pass.quad_list)
+                .filter(|quad| matches!(quad.material, Material::SolidColor { .. }))
+                .count();
+            counts.push(colored);
+        }
+        assert!(counts[0] > counts[1], "{counts:?}");
+    }
+
+    /// A filter that reaches past the interest rect has the tiles there
+    /// made (and rastered), for what it spreads into view: a layer 300px
+    /// past a 200px viewport (100px past its interest rect) has tiles under
+    /// a blur of sigma 50 (150px), none under one of 10 (30px).
+    #[test]
+    fn a_filters_reach_grows_the_interest_rect() {
+        use compositor_paint::ImageFilter;
+        for (sigma, made) in [(50.0, true), (10.0, false)] {
+            let mut trees = PropertyTrees::default();
+            trees.effect.push(filtered(ImageFilter::Blur { sigma }));
+            let layers = vec![
+                layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0)),
+                layer_in(&mut trees, 2, 500.0, 1, Color::rgb(0, 128, 0)),
+            ];
+            let (mut host, _frames) = host();
+            viewport(&mut host);
+            host.set_layers(layers, trees);
+            host.composite();
+            let tiles = match &host.host_impl().active_tree.as_ref().unwrap().layers[1] {
+                LayerImpl::Picture(layer) => layer.tiling.tiles.len(),
+                LayerImpl::Texture(_) => panic!("a picture layer"),
+            };
+            assert_eq!(tiles > 0, made, "sigma {sigma}");
+        }
+    }
+
+    /// What changed under a filter is damaged as far as the filter spreads
+    /// it: a blur of sigma 2, 6px around.
+    #[test]
+    fn what_changed_under_a_filter_is_damaged_as_far_as_it_reaches() {
+        use compositor_paint::ImageFilter;
+        let mut trees = PropertyTrees::default();
+        trees
+            .effect
+            .push(filtered(ImageFilter::Blur { sigma: 2.0 }));
+        let layer = layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0));
+        let changed = PictureLayer {
+            display_list: solid(100.0, 100.0, Color::rgb(255, 0, 0)),
+            invalidation: Some(Arc::from(&[RectF::new(10.0, 10.0, 20.0, 20.0)][..])),
+            ..layer.clone()
+        };
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(400, 400), 1.0, LocalSurfaceId::default());
+        host.set_layers(vec![layer], trees.clone());
+        host.composite();
+        host.set_layers(vec![changed], trees);
+        host.composite();
+        let frames = frames.lock().unwrap();
+        assert_eq!(damage(&frames[1]), RectF::new(4.0, 4.0, 32.0, 32.0));
     }
 
     /// A group's opacity over two layers, which overlap, is a render

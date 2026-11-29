@@ -807,19 +807,6 @@ fn pixmap_paint(pixmap: Pixmap, alpha: f32) -> Image {
     }
 }
 
-/// How far `filter` reaches past what it filters, in the space it is in
-/// (cc's `MapRect`: three sigmas of a blur).
-fn reach(filter: &ImageFilter) -> f32 {
-    match filter {
-        ImageFilter::Blur { sigma } => 3.0 * sigma,
-        ImageFilter::DropShadow { offset, sigma, .. } => {
-            offset.0.abs().max(offset.1.abs()) + 3.0 * sigma
-        }
-        ImageFilter::ColorMatrix(_) => 0.0,
-        ImageFilter::Chain(filters) => filters.iter().map(reach).sum(),
-    }
-}
-
 /// The pixels a context is enlarged by on each side for what reaches
 /// `reach` device pixels past a tile; no more than a tile's side or so.
 fn pad_for(reach: f64) -> u16 {
@@ -1482,7 +1469,7 @@ impl<'a> Player<'a> {
             _ => self.cpu_only.filters = true,
         }
         let to_device = self.transform;
-        let pad = pad_for(f64::from(reach(filter)) * scale_of(to_device));
+        let pad = pad_for(f64::from(filter.reach()) * scale_of(to_device));
         let Some(pixmap) = self.offscreen(pad, |player| {
             if let Some(bounds) = bounds {
                 player.push_clip(rect(bounds).to_path(0.1), Fill::NonZero, true);

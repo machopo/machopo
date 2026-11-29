@@ -219,10 +219,10 @@ fn a_scaled_box_is_rastered_again_with_a_pixel_around_it() {
 /// What a clip cuts away isn't drawn, and isn't rastered again.
 #[test]
 fn what_is_clipped_away_is_not_rastered_again() {
-    // The filter keeps the container in the document's layer.
+    // `clip`: no scroller, in the document's layer.
     let clipped = |color: &str| {
         page(&format!(
-            "<div style='overflow: hidden; filter: opacity(0.9)'>
+            "<div style='overflow: clip'>
                <div style='width: 200px; height: 20px; background-color: {color}'></div>
              </div>"
         ))
@@ -258,12 +258,34 @@ fn a_clip_of_another_shape_in_the_same_bounds_is_rastered_again() {
 
 /// A filter that changed rasters what it made again, as far as it reaches
 /// past what it filtered (three times a blur's sigma) and past the clips
+/// A filter the compositor draws (around a scroller, in two layers) isn't
+/// painted: changed, nothing is rastered again (its render surface is drawn
+/// through the new one).
+#[test]
+fn a_changed_filter_the_compositor_draws_rasters_nothing_again() {
+    let filtered = |filter: &str| {
+        page(&format!(
+            "<div style='margin: 40px; overflow: auto; height: 20px; filter: {filter}; background-color: green'>
+               <div style='height: 40px; background-color: blue'></div></div>"
+        ))
+    };
+    let (old, new) = (
+        painted(&filtered("blur(1px)")),
+        painted(&filtered("blur(2px)")),
+    );
+    assert_eq!(old.len(), new.len());
+    assert!(old.len() > 2, "the page's layer, the filter's two");
+    for (old, new) in old.iter().zip(&new) {
+        assert_eq!(new.invalidation(old), []);
+    }
+}
+
 /// inside it; another opacity, where it filters.
 #[test]
 fn a_changed_filter_is_rastered_again_as_far_as_it_reaches() {
     let filtered = |filter: &str| {
         page(&format!(
-            "<div style='margin: 40px; overflow: hidden; height: 20px; filter: {filter}'>
+            "<div style='margin: 40px; overflow: clip; height: 20px; filter: {filter}'>
                <div style='height: 40px; background-color: green'></div></div>"
         ))
     };

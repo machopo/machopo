@@ -446,8 +446,14 @@ impl<'a> PropertyTreeManager<'a> {
                         transform: self.transform(node.transform),
                         clip: self.clip(node.output_clip),
                         opacity: node.opacity,
-                        render_surface_reason: (node.opacity < 1.0)
-                            .then_some(RenderSurfaceReason::Opacity),
+                        filter: node.filter.clone(),
+                        // A filter always has one; an opacity, where it
+                        // controls two or more.
+                        render_surface_reason: if node.filter.is_some() {
+                            Some(RenderSurfaceReason::Filter)
+                        } else {
+                            (node.opacity < 1.0).then_some(RenderSurfaceReason::Opacity)
+                        },
                     }
                 }
                 // In the clip's space; the clip itself drawn in it.
@@ -458,6 +464,7 @@ impl<'a> PropertyTreeManager<'a> {
                         transform: self.transform(node.transform),
                         clip: self.clip(node.parent.expect("only the root has no parent")),
                         opacity: 1.0,
+                        filter: None,
                         render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
                     }
                 }
@@ -467,6 +474,7 @@ impl<'a> PropertyTreeManager<'a> {
                     transform: self.transform(paint.clip[id.0].transform),
                     clip: self.clip(id),
                     opacity: 1.0,
+                    filter: None,
                     render_surface_reason: Some(RenderSurfaceReason::RoundedCorner),
                 },
             };
@@ -716,12 +724,12 @@ mod tests {
     fn the_scroll_tree_has_the_containers_that_are_layers_and_their_regions() {
         let trees = compositor_trees(
             "<style>html, body { margin: 0 } .layer { width: 200px; height: 100px; overflow: auto }</style>
-             <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>
+             <div style='width: 100px; height: 50px; overflow: auto; clip-path: inset(0)'><div style='height: 300px'></div></div>
              <div class=layer id=outer>
                <div style='overflow: auto'>
                  <div class=layer id=inner><div style='height: 300px'></div></div>
                </div>
-               <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>
+               <div style='width: 100px; height: 50px; overflow: auto; clip-path: inset(0)'><div style='height: 300px'></div></div>
                <div style='height: 300px'></div>
              </div>",
         );
@@ -820,6 +828,38 @@ mod tests {
         assert_eq!(trees.effect[of(ClipAxisAlignment)].clip, ClipNodeId(0));
     }
 
+    /// A filter around a scroller's layers is the compositor's, with a
+    /// render surface whatever it controls (Viz draws the filter on it).
+    #[test]
+    fn a_filter_around_layers_is_the_compositors() {
+        let (layers, trees) = compose(
+            &mut PaintArtifactCompositor::default(),
+            "<style>html, body { margin: 0 }</style>
+             <div style='filter: blur(2px)'>
+               <div style='height: 50px; overflow: auto; background-color: yellow'>
+                 <div style='height: 300px; background-color: green'></div>
+               </div>
+             </div>",
+        );
+        let [_, filter] = &trees.effect[..] else {
+            panic!("the root's and the filter's: {:?}", trees.effect);
+        };
+        assert_eq!(
+            filter.render_surface_reason,
+            Some(compositor::RenderSurfaceReason::Filter)
+        );
+        assert_eq!(
+            filter.filter,
+            Some(compositor_paint::ImageFilter::Blur { sigma: 2.0 })
+        );
+        assert_eq!(filter.opacity, 1.0);
+        let in_filter = layers
+            .iter()
+            .filter(|l| l.properties.effect == EffectNodeId(1))
+            .count();
+        assert_eq!(in_filter, 2, "the scroller's background and content");
+    }
+
     fn canvas_page(style: &str) -> String {
         format!(
             "<style>html, body {{ margin: 0 }}</style>
@@ -831,8 +871,8 @@ mod tests {
 
     /// A canvas that can be a layer is a `TextureLayer` of its bitmap as it
     /// is now, over its content box, between the layers of what is painted
-    /// before and after it. It keeps its id while it is one; under a filter
-    /// it is painted into the page, and is no layer.
+    /// before and after it. It keeps its id while it is one; scaled to
+    /// nothing it is painted into the page, and is no layer.
     #[test]
     fn a_canvas_is_a_texture_layer_of_its_snapshot_that_keeps_its_id() {
         let element = std::cell::Cell::new(None);
@@ -867,13 +907,17 @@ mod tests {
         assert_eq!(again[1].id(), id);
         assert_eq!(compositor.canvas_layer(element), Some(id));
 
-        let (faded, _) = compose_with(
+        let (flattened, _) = compose_with(
             &mut compositor,
-            &canvas_page("filter: opacity(0.5)"),
+            &canvas_page("transform: scale(0, 1)"),
             &painted,
             &|_| Some((old.clone(), false)),
         );
-        assert!(faded.iter().all(|layer| matches!(layer, Layer::Picture(_))));
+        assert!(
+            flattened
+                .iter()
+                .all(|layer| matches!(layer, Layer::Picture(_)))
+        );
         assert_eq!(compositor.canvas_layer(element), None);
     }
 
@@ -953,7 +997,7 @@ mod tests {
              <div style='position: sticky; top: 0; height: 100px; background: green'>
                <div style='height: 20px'></div>
                <div style='position: sticky; top: 5px; height: 20px; background: blue'></div>
-               <div style='width: 50px; height: 40px; overflow: auto; filter: opacity(0.5)'>
+               <div style='width: 50px; height: 40px; overflow: auto; clip-path: inset(0)'>
                  <div style='height: 100px'></div>
                </div>
              </div>

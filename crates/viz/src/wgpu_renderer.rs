@@ -4366,6 +4366,54 @@ mod drawing_tests {
         }
     }
 
+    /// A drop shadow, then a grayscale (the quad's): as raster draws them.
+    #[test]
+    fn a_drop_shadow_then_a_color_matrix_is_drawn_as_raster_draws_it() {
+        let _gpu = gpu();
+        #[rustfmt::skip]
+        let gray = [
+            0.2126, 0.7152, 0.0722, 0.0, 0.0,
+            0.2126, 0.7152, 0.0722, 0.0, 0.0,
+            0.2126, 0.7152, 0.0722, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let blue = Color::rgb(0, 0, 255);
+        let (rastered, drawn) = filtered_both_ways(
+            Size::new(64, 64),
+            RectF::new(16.0, 16.0, 24.0, 24.0),
+            RED,
+            compositor_paint::ImageFilter::Chain(
+                vec![
+                    compositor_paint::ImageFilter::DropShadow {
+                        offset: (6.0, 4.0),
+                        sigma: 2.0,
+                        color: blue,
+                        shadow_only: false,
+                    },
+                    compositor_paint::ImageFilter::ColorMatrix(gray),
+                ]
+                .into(),
+            ),
+            vec![
+                FilterOperation::DropShadow {
+                    offset: Vector2dF::new(6.0, 4.0),
+                    sigma: Vector2dF::new(2.0, 2.0),
+                    color: blue,
+                    shadow_only: false,
+                },
+                FilterOperation::ColorMatrix(gray),
+            ],
+        );
+        let (largest, x, y) = largest_difference(&rastered, &drawn);
+        assert!(
+            largest <= 3,
+            "{largest} at ({x}, {y}): {:?} {:?}",
+            rastered.pixel(x, y),
+            px(&drawn, x, y)
+        );
+        assert!(px(&drawn, 44, 40)[3] > 100, "{:?}", px(&drawn, 44, 40));
+    }
+
     /// Filters one after the other: a blur, then a color matrix of what it
     /// made.
     #[test]

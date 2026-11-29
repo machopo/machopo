@@ -36,7 +36,7 @@
   .stripes div:nth-child(even) { background-color: #ffffff; }
   .over { width: 120px; height: 40px; margin: -20px 0 0 240px; background-color: #34a853; }
   .turned { margin: 40px 0 40px 30px; transform: rotate(-8deg) scale(1.15); border-radius: 12px;
-            opacity: 0.9; }
+            opacity: 0.9; filter: drop-shadow(0 6px 8px rgba(32, 33, 36, 0.4)); }
   .flex { display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
           margin-top: 16px; padding: 8px; border: 1px solid #1a73e8; }
   .flex span { flex: 1; padding: 8px; background-color: #e8f0fe; text-align: center; }
@@ -452,10 +452,11 @@
       <div class="a">B5</div><div class="b">B6</div><div class="a">B7</div><div class="b">B8</div>
     </div>
     <div class="over"></div>
-    <p class="layer-note">The box below is turned and scaled, its corners round and the whole of
-       it a little transparent: a layer of its own too, which the compositor draws turned, its
-       edges and corners smooth and its rows sharp at their scale, faded as one with its border.
-       The wheel scrolls it in its own direction, while the page is busy too.</p>
+    <p class="layer-note">The box below is turned and scaled, its corners round, a soft shadow
+       under it and the whole of it a little transparent: a layer of its own too, which the
+       compositor draws turned, its edges and corners smooth and its rows sharp at their scale,
+       faded as one with its border, its shadow drawn on the GPU. The wheel scrolls it in its own
+       direction, while the page is busy too.</p>
     <div class="scroller turned">
       <div class="a" onclick="picked('T1')">T1</div><div class="b" onclick="picked('T2')">T2</div>
       <div class="a" onclick="picked('T3')">T3</div><div class="b" onclick="picked('T4')">T4</div>

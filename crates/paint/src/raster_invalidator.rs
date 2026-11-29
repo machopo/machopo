@@ -42,8 +42,9 @@ struct ItemId {
 
 /// How a chunk's items are drawn into the layer: the matrix into its
 /// space, the clips between the layer's and the chunk's (each with its
-/// matrix, its corners and its paths), and the effects around it (each
-/// its opacity, its filter and the filter's space's matrix).
+/// matrix, its corners and its paths), and the effects around it that the
+/// layer paints, inside those the compositor draws it in (each its
+/// opacity, its filter and the filter's space's matrix).
 #[derive(Debug, Clone, PartialEq)]
 struct ChunkState {
     matrix: Transform,
@@ -62,7 +63,7 @@ impl ChunkState {
                 let filter = filter.as_ref()?;
                 let [a, b, c, d, ..] = matrix.0;
                 let stretch = (a.abs() + c.abs()).max(b.abs() + d.abs());
-                Some(crate::filter::reach(filter) * stretch)
+                Some(filter.reach() * stretch)
             })
             .sum()
     }
@@ -132,6 +133,9 @@ impl PaintedLayer {
     ) -> Self {
         let space = layer.space(trees);
         let outside = trees.clip_chain(space.clip).len();
+        // The effects the compositor draws the layer in, which it doesn't
+        // paint: those up to its own.
+        let handed = trees.effect_chain(space.effect).len();
         // What `artifact` copied from `old`'s paint.
         let copied = old.and_then(|old| {
             artifact
@@ -185,6 +189,8 @@ impl PaintedLayer {
                 .collect();
             let effects = trees
                 .effect_chain(chunk.state.effect)
+                .get(handed..)
+                .unwrap_or_default()
                 .iter()
                 .map(|effect| {
                     let node = &trees.effect[effect.0];

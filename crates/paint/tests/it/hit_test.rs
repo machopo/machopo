@@ -16,6 +16,9 @@ const VIEWPORT: SizeF = SizeF::new(800.0, 600.0);
 struct Page {
     view: Arc<BoxFragment>,
     ids: HashMap<String, NodeId>,
+    /// Which containers are layers, by scroll node, where a test says so
+    /// rather than paint (`composited_scrollers`).
+    layers: Option<Vec<bool>>,
 }
 
 fn lay_out(html: &str) -> Page {
@@ -47,10 +50,34 @@ fn lay_out_with_shadows(html: &str, shadows: &[(&str, &str)]) -> Page {
     Page {
         view: page.lay_out(VIEWPORT),
         ids: page.ids(),
+        layers: None,
     }
 }
 
 impl Page {
+    /// These containers layers (by scroll node), and the others not,
+    /// whatever paint would make them: a container that isn't one is
+    /// hit-tested on the main thread.
+    fn with_layers(mut self, layers: &[bool]) -> Self {
+        self.layers = Some(layers.to_vec());
+        self
+    }
+
+    /// Which containers are layers.
+    fn composited(&self, trees: &paint::PropertyTrees) -> Vec<bool> {
+        match &self.layers {
+            Some(layers) => {
+                assert_eq!(
+                    layers.len(),
+                    trees.scroll.len(),
+                    "a layer or not for each container"
+                );
+                layers.clone()
+            }
+            None => paint::composited_scrollers(trees),
+        }
+    }
+
     fn pre(&self, scroll: &ScrollOffsets) -> PrePaint {
         paint::pre_paint(&self.view, scroll, 1.0)
     }
@@ -476,7 +503,7 @@ impl Page {
     /// The region as painted with the containers scrolled by `scroll`.
     fn region(&self, scroll: &ScrollOffsets) -> ScrollHitTestRegion {
         let pre = self.pre(scroll);
-        let composited = paint::composited_scrollers(&pre.trees);
+        let composited = self.composited(&pre.trees);
         let size = layout::document_size(&self.view);
         let artifact = paint::paint(&self.view, &pre, size, &());
         paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited)
@@ -501,7 +528,7 @@ impl Page {
         let region = self.region(painted);
         let pre = self.pre(scroll);
         let trees = &pre.trees;
-        let composited = paint::composited_scrollers(trees);
+        let composited = self.composited(trees);
         let to_root = trees.to_root();
         // Where `p` is in `space`, as the compositor maps it.
         let point_in = |space: paint::TransformNodeId, p: PointF| {
@@ -579,15 +606,16 @@ fn area(x: f32, y: f32, width: f32, height: f32) -> RectF {
     RectF::new(x, y, width, height)
 }
 
-/// A container that isn't a layer (its filter), which the user can
-/// scroll: its border box, grown by 1px.
+/// A container that isn't a layer, which the user can scroll: its border
+/// box, grown by 1px.
 #[test]
 fn the_region_covers_a_containers_border() {
     let page = lay_out(&format!(
-        "{RESET}<div style='width: 100px; height: 50px; border: 10px solid; overflow: auto; filter: opacity(0.9)'>
+        "{RESET}<div style='width: 100px; height: 50px; border: 10px solid; overflow: auto'>
            <div style='height: 300px'></div>
          </div>"
-    ));
+    ))
+    .with_layers(&[false]);
     assert_eq!(
         page.region(&Default::default()).root,
         [area(-1.0, -1.0, 122.0, 72.0)]
@@ -609,21 +637,22 @@ fn the_region_covers_a_scaled_containers_rounded_clip() {
     page.assert_compositor_agrees_unscrolled(area(-120.0, -10.0, 260.0, 620.0), 0.5);
 }
 
-/// The turned container isn't a layer (its filter); the one around it
-/// is, and the compositor scrolls it without painting again: the turned
-/// one's rect moves with it.
+/// The turned container isn't a layer; the one around it is, and the
+/// compositor scrolls it without painting again: the turned one's rect
+/// moves with it.
 #[test]
 fn the_region_in_a_container_that_is_a_layer_moves_with_it() {
     let page = lay_out(&format!(
         "{RESET}<div id=outer style='width: 200px; height: 150px; overflow: auto'>
            <div style='height: 40px'></div>
-           <div id=inner style='width: 100px; height: 60px; overflow: auto; filter: opacity(0.9);
+           <div id=inner style='width: 100px; height: 60px; overflow: auto;
              transform: matrix(0.866, 0.5, -0.5, 0.866, 0, 0)'>
              <div style='height: 300px'></div>
            </div>
            <div style='height: 400px'></div>
          </div>"
-    ));
+    ))
+    .with_layers(&[true, false]);
     let outer = page.ids["outer"];
     let region = page.region(&Default::default());
     assert_eq!(region.root, []);
@@ -642,15 +671,16 @@ fn the_region_in_a_container_that_is_a_layer_moves_with_it() {
 #[test]
 fn the_region_is_cut_by_the_clips_outside_not_by_the_viewport() {
     // The inner container sticks out of the outer one, which clips it.
-    // Neither is a layer (the filter); the outer one, `hidden`, can't be
-    // scrolled by the user, and is left out.
+    // Neither is a layer; the outer one, `hidden`, can't be scrolled by
+    // the user, and is left out.
     let page = lay_out(&format!(
-        "{RESET}<div style='width: 100px; height: 50px; margin-bottom: 100px; overflow: hidden; filter: opacity(0.9)'>
+        "{RESET}<div style='width: 100px; height: 50px; margin-bottom: 100px; overflow: hidden'>
            <div style='height: 100px; overflow: auto'><div style='height: 300px'></div></div>
          </div>
          <div style='height: 700px'></div>
-         <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>"
-    ));
+         <div style='width: 100px; height: 50px; overflow: auto'><div style='height: 300px'></div></div>"
+    ))
+    .with_layers(&[false, false, false]);
     let region = page.region(&Default::default()).root;
     assert_eq!(region.len(), 2);
     // Below the outer one, where the inner one is clipped away, a wheel
@@ -833,10 +863,11 @@ fn a_box_further_in_a_run_of_targets_covers_a_container() {
 fn a_container_the_user_cant_scroll_is_left_out() {
     let page = |overflow: &str, content: &str| {
         lay_out(&format!(
-            "{RESET}<div style='width: 100px; height: 50px; filter: opacity(0.9); {overflow}'>
+            "{RESET}<div style='width: 100px; height: 50px; {overflow}'>
                <div style='{content}'></div>
              </div>"
         ))
+        .with_layers(&[false])
     };
     for (overflow, content, in_region) in [
         ("overflow: hidden", "width: 300px; height: 300px", false),
@@ -882,10 +913,11 @@ fn the_region_below_a_container_layers_port_comes_into_view_with_it() {
         "{RESET}<div style='height: 30px'></div>
          <div id=outer style='margin-left: 20px; width: 200px; height: 100px; overflow: auto'>
            <div style='height: 150px'></div>
-           <div style='width: 100px; height: 50px; overflow: auto; filter: opacity(0.9)'><div style='height: 300px'></div></div>
+           <div style='width: 100px; height: 50px; overflow: auto'><div style='height: 300px'></div></div>
            <div style='height: 300px'></div>
          </div>"
-    ));
+    ))
+    .with_layers(&[true, false]);
     let outer = page.ids["outer"];
     let at = |y: f32| -> ScrollOffsets { [(outer, PointF::new(0.0, y))].into_iter().collect() };
     for painted in [0.0, 20.0] {
@@ -1001,7 +1033,7 @@ impl Page {
     /// by `scroll`.
     fn wheel_region(&self, scroll: &ScrollOffsets, whole_document: bool) -> ScrollHitTestRegion {
         let pre = self.pre(scroll);
-        let composited = paint::composited_scrollers(&pre.trees);
+        let composited = self.composited(&pre.trees);
         let artifact = paint::paint(&self.view, &pre, layout::document_size(&self.view), &());
         paint::wheel_event_handler_region(&artifact, &pre, &composited, whole_document)
     }
@@ -1027,11 +1059,12 @@ fn the_wheel_event_handler_region() {
                <div id=deep style='width: 100px; height: 50px'{}></div>
                <div style='height: 300px'></div>
              </div>
-             <div style='height: 30px; overflow: hidden; filter: opacity(0.9)'><div id=tall style='height: 100px'{}></div></div>",
+             <div style='height: 30px; overflow: hidden'><div id=tall style='height: 100px'{}></div></div>",
             wheel("listener"),
             wheel("deep"),
             wheel("tall"),
         ))
+        .with_layers(&[true, false])
     };
     let region = page("listener").wheel_region(&Default::default(), false);
     assert_eq!(
@@ -1395,7 +1428,7 @@ impl Page {
             PointF::new(0.0, y),
             None,
         );
-        let composited = paint::composited_scrollers(&pre.trees);
+        let composited = self.composited(&pre.trees);
         let artifact = paint::paint(&self.view, &pre, layout::document_size(&self.view), &());
         (
             paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited),
@@ -1413,13 +1446,14 @@ fn a_sticky_boxs_regions_are_in_its_space() {
     let page = lay_out(&format!(
         "{RESET}<div style='height: 100px'></div>
          <div style='position: sticky; top: 0; height: 60px'>
-           <div style='margin-left: 10px; width: 50px; height: 40px; overflow: auto; filter: opacity(0.5)'>
+           <div style='margin-left: 10px; width: 50px; height: 40px; overflow: auto'>
              <div style='height: 100px'></div>
            </div>
            <div data-wheel style='margin-left: 100px; width: 20px; height: 20px'></div>
          </div>
          <div style='height: 2000px'></div>"
-    ));
+    ))
+    .with_layers(&[false]);
     for y in [0.0, 500.0] {
         let (region, wheel) = page.stuck_regions(y);
         assert_eq!(region.root, [], "scrolled {y}");
