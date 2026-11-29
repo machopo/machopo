@@ -83,10 +83,11 @@ fn a_translated_scroller_is_a_layer_between_what_is_before_and_after_it() {
     );
 }
 
+/// A scroller the compositor can't draw on its own: under an opacity (a
+/// group of its own), a path clip, or with nothing to scroll.
 #[test]
-fn scrollers_that_arent_only_translated_stay_painted() {
+fn scrollers_under_an_effect_or_a_path_clip_stay_painted() {
     for style in [
-        "transform: scale(2)",
         "opacity: 0.5",
         // The compositor's clips are rounded rects.
         "clip-path: inset(0px)",
@@ -122,6 +123,72 @@ fn scrollers_that_arent_only_translated_stay_painted() {
     // Moved is fine.
     let p = scroller("transform: translate(10px, 20px)");
     assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
+}
+
+/// A scroller scaled, turned or skewed is a layer (its clip in its own
+/// space, around its content, where the compositor cuts its quads), as big
+/// as what scrolls, in its own space; flattened, it isn't (it is drawn
+/// nowhere). Turned with rounded corners, it isn't: its corners would
+/// need a render surface; scaled, it is (they stay on the axes).
+#[test]
+fn a_scroller_turned_or_scaled_is_a_layer() {
+    for style in [
+        "transform: scale(2)",
+        "transform: rotate(30deg)",
+        "transform: skewX(20deg)",
+        "transform: scale(1.5) rotate(90deg); border-radius: 10px",
+        "transform: scale(2); border-radius: 10px",
+    ] {
+        let p = scroller(style);
+        assert_eq!(paint::composited_scrollers(&p.pre.trees), [true], "{style}");
+        // Painted after what follows it (its transform makes it a stacking
+        // context): the page's layer, then its.
+        let layers = layers_of(&p);
+        let scrollers: Vec<_> = layers.iter().map(|l| l.scroller).collect();
+        assert_eq!(scrollers, [None, Some(ScrollNodeId(0))], "{style}");
+        assert_eq!(
+            layers[1].bounds,
+            RectF::new(0.0, 0.0, 100.0, 300.0),
+            "{style}"
+        );
+    }
+    for style in [
+        "transform: scale(0, 1)",
+        "transform: rotate(30deg); border-radius: 10px",
+    ] {
+        let p = scroller(style);
+        assert_eq!(
+            paint::composited_scrollers(&p.pre.trees),
+            [false],
+            "{style}"
+        );
+    }
+}
+
+/// A scroller in a turned scroller: turned with it, the outer one's clip is
+/// on its axes too (around it), and it is a layer; turned another way,
+/// neither the outer clip's axes nor the root's are its, and it isn't.
+#[test]
+fn a_scroller_in_a_turned_one_is_a_layer_turned_with_it() {
+    let page = |inner: &str| {
+        paint_html(&format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='width: 200px; height: 150px; overflow: auto; transform: rotate(30deg)'>
+               <div style='width: 100px; height: 100px; overflow: auto; {inner}'>
+                 <div style='height: 300px'></div>
+               </div>
+               <div style='height: 300px'></div>
+             </div>"
+        ))
+    };
+    assert_eq!(
+        paint::composited_scrollers(&page("").pre.trees),
+        [true, true]
+    );
+    assert_eq!(
+        paint::composited_scrollers(&page("transform: rotate(15deg)").pre.trees),
+        [true, false]
+    );
 }
 
 #[test]
@@ -449,15 +516,11 @@ fn a_canvas_is_a_layer_of_its_own_between_what_is_before_and_after_it() {
     assert_eq!(layers.len(), 3, "{layers:?}");
 }
 
-/// Under a transform other than a translation, or opacity, a canvas is
-/// painted into the page: the compositor and Viz only translate layers.
+/// Under opacity, or flattened, a canvas is painted into the page: the
+/// compositor draws no group, and nothing scaled to nothing.
 #[test]
-fn a_canvas_under_more_than_a_translation_or_opacity_is_painted_into_the_page() {
-    for style in [
-        "transform: matrix(1, 0.2, 0, 1, 0, 0)",
-        "transform: scale(2)",
-        "opacity: 0.5",
-    ] {
+fn a_canvas_under_opacity_or_flattened_is_painted_into_the_page() {
+    for style in ["opacity: 0.5", "transform: scale(0)"] {
         let p = canvas(style);
         let layers = layers_of(&p);
         assert!(layers.iter().all(|layer| layer.canvas.is_none()), "{style}");
@@ -470,15 +533,26 @@ fn a_canvas_under_more_than_a_translation_or_opacity_is_painted_into_the_page() 
             "{style}"
         );
     }
-    // Under a translation, a layer in its own space (not the root's).
-    let p = canvas("transform: translate(5px, 5px)");
-    let layer = layers_of(&p)
-        .into_iter()
-        .find(|layer| layer.canvas.is_some())
-        .expect("a canvas layer");
-    let chunk = &p.artifact.chunks[layer.chunks.start];
-    assert_ne!(chunk.state.transform, TransformNodeId(0));
-    assert_eq!(layer.transform(&p.pre.trees), chunk.state.transform);
+    // Under a translation, a skew or a scale, a layer in its own space
+    // (not the root's).
+    for style in [
+        "transform: translate(5px, 5px)",
+        "transform: matrix(1, 0.2, 0, 1, 0, 0)",
+        "transform: scale(2)",
+    ] {
+        let p = canvas(style);
+        let layer = layers_of(&p)
+            .into_iter()
+            .find(|layer| layer.canvas.is_some())
+            .expect("a canvas layer");
+        let chunk = &p.artifact.chunks[layer.chunks.start];
+        assert_ne!(chunk.state.transform, TransformNodeId(0), "{style}");
+        assert_eq!(
+            layer.transform(&p.pre.trees),
+            chunk.state.transform,
+            "{style}"
+        );
+    }
 }
 
 /// In a scroller that is a layer, a canvas's layer is moved with it.
@@ -657,6 +731,25 @@ fn a_sticky_box_the_compositor_moves_is_a_layer() {
     let top = &layers[4];
     assert_eq!(top.bounds, RectF::new(0.0, 0.0, 1024.0, 256.0));
     assert_eq!(top.clip(&p.pre.trees), ClipNodeId(0));
+}
+
+/// A sticky box in a turned container that is a layer is a layer too, as
+/// big as what it paints in its own space (turned with it), not where it
+/// is in the root's.
+#[test]
+fn a_sticky_box_in_a_turned_container_is_a_layer_in_its_space() {
+    let html = "<style>html, body { margin: 0 }</style>
+        <div style='margin-left: 600px; width: 200px; height: 100px; overflow: auto; transform: rotate(30deg)'>
+          <div style='position: sticky; top: 0; height: 20px; background: green'></div>
+          <div style='height: 300px'></div>
+        </div>";
+    let p = paint_html(html);
+    let sticky = layers_of(&p)
+        .into_iter()
+        .find(|layer| layer.sticky.is_some())
+        .expect("a sticky layer");
+    // Its 200x20 at its space's origin, out to the 256px grid.
+    assert_eq!(sticky.bounds, RectF::new(0.0, 0.0, 256.0, 256.0));
 }
 
 /// A container in a sticky box the compositor moves is a layer moved by

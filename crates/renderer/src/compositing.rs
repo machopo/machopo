@@ -330,7 +330,7 @@ impl<'a> PropertyTreeManager<'a> {
                 element: element_id(node.element),
                 scroller: scroll_node(node),
                 transform: self.transform(node.transform),
-                border_box: node.border_box,
+                border_box: node.picked_box(self.paint),
                 clip: self.clip(node.clip),
                 scroll_translation: self.transform(node.scroll_translation),
                 main_thread_scroll_hit_test_region: region.scrollers[index].as_slice().into(),
@@ -396,19 +396,16 @@ impl<'a> PropertyTreeManager<'a> {
         }
         let node = &self.paint.transform[id.0];
         let parent = self.transform(node.parent.expect("only the root has no parent"));
-        // A layer's nodes, and a composited container's, only move things:
-        // only such containers become layers. A composited container's scroll translation was painted
-        // unscrolled; the compositor moves it by the element's offset. So
-        // is a sticky box's translation the compositor moves as it sticks.
-        let offset = node
-            .matrix
-            .as_translation()
-            .expect("a layer is under translations only");
+        // Paint's matrix (`cc::TransformNode` from Blink's
+        // `TransformPaintPropertyNode`). A composited container's scroll
+        // translation was painted unscrolled; the compositor moves it by
+        // the element's offset. So is a sticky box's translation the
+        // compositor moves as it sticks.
         let sticky = self.sticky_constraint(id);
         let out = TransformNodeId(self.out.transform.len());
         self.out.transform.push(TransformNode {
             parent: Some(parent),
-            matrix: gfx::Transform::translate(offset.x, offset.y),
+            matrix: node.matrix,
             scroll: self.scrolls.get(&id).copied(),
             sticky,
         });

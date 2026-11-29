@@ -98,7 +98,8 @@
 
 ### paint
 
-- **layerize**：`can_be_layer` 不再要求只有平移，改成「clip 鏈裡每個 clip 都是上面 compositor 的 clip 的第 1 到 3 種」（已決定的事項第 2 條，paint 和 compositor 用同一個判斷）；沒有 opacity、至多一個圓角、沒有路徑 clip 照舊。canvas 的條件（`docs/limitations.md` 的那一條）跟著同一個判斷。
+- **layerize**：`can_be_layer` 不再要求只有平移，改成「空間沒被壓扁（矩陣可逆），clip 鏈裡每個 clip 都是上面 compositor 的 clip 的第 1 到 3 種」（已決定的事項第 2 條）；沒有 opacity、至多一個圓角、沒有路徑 clip 照舊。canvas、sticky 盒子的條件跟著同一個判斷。paint 和 compositor 用同一個算法判斷「clip 和 layer 互相軸對齊」：從 layer 的節點往上乘到 clip 的節點（paint 的 `PropertyTrees::to_ancestor`、compositor 的 `to_ancestor`，cc 的 `CombineTransformsBetween`），不取逆矩陣，保持軸對齊的乘起來是精確的 0；clip 的空間不在 layer 之上時不算（原本打算用「layer 的逆矩陣乘 clip 的」，第 2b 段改成這樣：逆矩陣的浮點誤差讓同一個方向的 clip 也可能不是精確的 0，兩邊的判斷就可能不同，compositor 的 debug build 會停下來）。`painted_rect`（layer 的大小）在轉過、縮放的空間（sticky 盒子在轉過的容器裡）也照往上乘的矩陣算；只平移的照舊。
+- **滾輪找容器的範圍**：`ScrollNode::picked_box`，容器的 border box 和它的 overflow clip 的聯集，compositor 的 `ScrollTreeNode::border_box` 和 paint 的 region 都用它（第 2b 段加的：overflow clip 是 padding box 的每一邊取整數，可能超出 border box 半個 CSS px，放大十倍就是 5 px；main thread 的 hit test 在那裡點到內容、捲這個容器，compositor 只照 border box 就找不到它。以前放大的容器不成為 layer，region 把它交給 main thread，所以沒碰到）。
 - **hit test**：`hit_test.rs` 的 hit test region 和 frame 歸屬的 rect 用矩陣對應到移動它的空間（已決定的事項第 8 條）：移動它的空間只平移時照舊在 root 的空間算好、移過去（結果和以前的一樣，原點是不是整數都照舊）；轉過、縮放時從 rect 自己的空間往上乘到移動它的空間（不用逆矩陣，和它同方向的內容對應過去剛好是矩形），對不齊時取外接矩形，歸屬的 rect 標成 `masked`；已經在 root 的空間的（sticky 盒子可能蓋到容器的那些）用逆矩陣對應過去、取外接矩形。不再 `expect` 只有平移。
 
 ### 測試
@@ -108,7 +109,7 @@
 - **reftest**（`tests/reftests/`）：轉過、縮放的捲動容器（捲動前後）和 canvas 畫成 layer 時，和同樣的內容直接畫出來的參考頁一樣（不能捲動、內容照捲過的位置擺好的容器；canvas 換成同樣內容的圖片）；先找 WPT 的 `css/css-transforms/`、`css/cssom-view/` 有沒有涵蓋，有的話加進 `tests/wpt/include.txt`。
 - **端對端**：`browser` 或 `shell` 照 `scrolling_goes_on_while_script_keeps_the_main_thread_busy` 的做法，script 讓 main thread 忙的時候，轉過的捲動容器照樣捲；滾輪捲轉了 90 度的容器，捲的是它自己的方向（和 main thread 捲的一樣）。
 - **mutation test**：每一段的新行為。
-- **效能**：`bench.py raster` 和 `base::census` 看縮放的 layer 照比例 raster 的成本和 tile 的記憶體；第 2 段量 main thread 上的 `transform: scale()` 動畫套在成為 layer 的捲動容器上時，每個 frame 重新 raster 的量（「待決定」）。
+- **效能**：`bench.py raster` 和 `base::census` 看縮放的 layer 照比例 raster 的成本和 tile 的記憶體；main thread 上的 `transform: scale()` 動畫套在成為 layer 的捲動容器上時，每個 frame 重新 raster 的量（已決定的事項第 9 條，第 2b 段量的）。
 
 ### 分階段
 
@@ -117,12 +118,12 @@
    - 1b：compositor 的 property tree 和 quad（矩陣、`to_target`、可見範圍、interest rect、damage、二維的 raster 比例和 `raster` 的參數、tile 的邊框、clip 的分類和裁 quad）；用 compositor 的單元測試守著。
 2. **轉過、縮放的捲動容器和 canvas 成為 layer**，分成兩小段（已決定的事項第 7 條）：
    - 2a：輸入。compositor thread 的 `scroll_hit_test` 和 `frame_attribution` 把點用逆矩陣對應回每個空間再比，clip 一個一個比；paint 的 hit test region 和 frame 歸屬的 rect 用矩陣對應到移動它的空間。paint 照舊只讓只平移的成為 layer，行為不變；用單元測試守著。
-   - 2b：放寬 layerize（和 compositor 的 `draw_clips` 同一個條件）、`compositing.rs` 照抄矩陣；reftest、端對端測試、WPT；量比例一直在變時重新 raster 的量，決定「待決定」那一題；更新 `docs/limitations.md`。
+   - 2b：放寬 layerize（和 compositor 的 `draw_clips` 同一個條件）、`compositing.rs` 照抄矩陣；reftest、端對端測試、WPT；量比例一直在變時重新 raster 的量（已決定的事項第 9 條）；更新 `docs/limitations.md`。
 
 ## 缺點
 
 - 每個 tile 多一圈邊框（所有的 layer）：256 的 tile 數多約 1.6%，raster 的量也多這麼多（每個 tile 的記憶體不變）；靠近 tile 邊的 invalidation 重新 raster 兩個 tile。
-- 照比例 raster：縮放變了（改 `transform` 時）要換新的 tiling、重新 raster 整個 layer 的 interest rect；main thread 上的 `scale()` 動畫套在成為 layer 的捲動容器上時，每個 frame 都要，比現在（重新 raster 外面的 layer 被它碰到的 tile）多（「待決定」）。
+- 照比例 raster：縮放變了（改 `transform` 時）要換新的 tiling、重新 raster 整個 layer 的 interest rect；main thread 上的 `scale()` 動畫套在成為 layer 的捲動容器上時，每個 frame 都要，內容比顯示的高時比畫進頁面（重新 raster 外面的 layer 被它碰到的 tile）多幾倍（已決定的事項第 9 條）。
 - 轉過的、有圓角的捲動容器，和 clip 的轉法和 layer 不同、也不在目標空間軸對齊的，還是要等 `G2` 才成為 layer。
 - clip 的第 2 種和 Chromium 不同（Chromium 用 render surface）：compositor 多一段裁 quad 的程式，要用 reftest（和直接畫出來的比）守著。
 - compositor 每個 frame 對每個 layer 沿著節點把矩陣乘起來（原本是把位移加起來，一樣不快取）。
@@ -151,9 +152,10 @@
 6. **每個 tile 都有一圈邊框，取樣照 Skia 的實際效果（B1）**（2026-11-29，使用者決定）：照 Chromium，所有 picture layer 的 tile 都有 1 像素的邊框（`PictureLayerTiling` 的 `TilingData tiling_data_{..., kBorderTexels}`，`kBorderTexels = 1`），和 layer 怎麼轉無關；SkiaRenderer 的 `GetSampling` 預設雙線性（`nearest_neighbor` 才用最近點），Skia 的 `TextureOp::Make` 在 quad 軸對齊、和來源一樣大、角落在整數像素上時（`FilterAndMipmapHaveNoEffect`）降成最近點，所以這裡也逐個 quad 決定：對齊像素的最近點（像素和現在一樣），其他的雙線性。tile 的配置只有一種，layer 從平移變成旋轉（縮放分量不變時）不必重新切 tile、重新 raster。代價：所有頁面的 tile 數和 raster 多約 1.6%（256 的 tile；測試用的 64 的 tile 約 6.5%），compositor 用 tile 數算預算的單元測試要改數字，畫面用現有的 reftest 確認不變。不選只有不只平移的 layer 有邊框（B2：只有平移的完全不動，但 tile 的配置有兩種，平移和旋轉之間切換時要整個重新切 tile、重新 raster，和 Chromium 不同）。
 7. **第 2 段分成 2a（輸入）、2b（成為 layer）**（2026-11-29，使用者決定）：「只有平移」的假設除了 layerize，還在 compositor thread 的 hit test 和 frame 歸屬（容器原點的位移、document 空間的 clip 的外接矩形）和 paint 的 hit test region 與歸屬的 rect（減掉容器的原點，`expect` 只有平移）；先讓輸入照矩陣算對、paint 照舊只送平移的 layer（行為不變），2b 打開之後滾輪走到 compositor 的 hit test 時已經是對的，可以直接用端對端測試驗證。不選先打開 layer（中間那一段轉過的容器的滾輪會被 compositor 用平移的位置找錯）。
 8. **沒有和移動它的空間互相軸對齊的 hit test region 和 frame 歸屬的 rect，取外接矩形、歸屬標成不知道（H1）**（2026-11-29，使用者決定）：paint 的 region 和歸屬的 rect 用矩陣對應到移動它的空間（document、成為 layer 的容器的內容、sticky 盒子），和那個空間互相軸對齊時精確（轉過的容器裡和它同方向的內容，最常見）；對不齊時取外接矩形：region 變大，那裡的滾輪交給 main thread 捲（照樣對、比較慢），歸屬的 rect 標成 `masked`（不知道，main thread 判斷，cc 的 `FindFrameElementIdAtPoint` 對 mask 也這樣），也改正了現在轉過的 iframe 連它外接矩形的角落都算它的。cc 把 region 存在每個 layer 的空間、用 `PointHitsRect`、`PointHitsRegion` 把點逆對應過去，永遠精確；不選照它讓每個 rect 帶自己的 transform node（H2：資料多一份 node，compositor 每次 hit test 對每個 rect 沿著節點乘矩陣，程式多得多；RFC 0135 的 `I1` 本來就要在 Viz 做帶矩陣的 `HitTestRegion`，frame 歸屬精確的那條路在那裡，現在做會被它取代）。
+9. **比例一直在變時照 Chromium 不固定（F1）**（2026-11-29，使用者決定）：main thread 上的 `transform: scale()` 動畫（或 script 每個 frame 改 `transform`）套在成為 layer 的捲動容器上時，照第 4 條每個 frame 換 tiling、重新 raster 整個 interest rect（Chromium 也是：`ShouldAdjustRasterScale` 只在 cc 的動畫中保留最大的動畫比例、`will-change: transform` 時不換，main thread 改的照理想的比例換）。第 2b 段量（臨時的 compositor 測試，256 的 tile、2x、1280×800，顯示 300×300 的容器的 `scale` 每個 frame 加 0.01，九個 frame）：內容 300×300 時成為 layer 和畫進頁面一樣，81 個 tile；內容 300×3000 時成為 layer 459 個（每個 frame 約 51 個），畫進頁面 81 個，約 5.7 倍。少見的組合，記進 `docs/limitations.md`；RFC 0049 讓動畫在 compositor 上跑時照 Chromium 保留最大的比例。不選比例連續在變時先維持舊的、停下來才換（F2：要自己判斷「停了」，最後一個 frame 之後未必有 commit，是 Chromium 沒有的 heuristic）；不選 transform 在動畫的容器先不成為 layer（F3：paint 要知道 transform 是不是在動畫，是 RFC 0049 的範圍，動畫期間捲動它也要重新 paint）。
 ## 待決定
 
-- **比例一直在變時要不要固定**：main thread 上的 `transform: scale()` 動畫（或 script 每個 frame 改 `transform`）套在成為 layer 的捲動容器上時，照已決定的事項第 4 條每個 frame 都換 tiling、重新 raster 整個 interest rect。Chromium 在 compositor 的動畫中保留最大的動畫比例（`ShouldAdjustRasterScale`、`MaximumAnimationToScreenScale`），main thread 改的沒有特別處理。第 2 段量過再定：照 Chromium 不處理，或比例連續幾個 frame 都在變時先維持舊的、停下來才換。
+無。
 
 ## 之後的可能
 

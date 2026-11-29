@@ -35,6 +35,7 @@
   .stripes div { height: 0.5px; background-color: #202124; }
   .stripes div:nth-child(even) { background-color: #ffffff; }
   .over { width: 120px; height: 40px; margin: -20px 0 0 240px; background-color: #34a853; }
+  .turned { margin: 40px 0 40px 30px; transform: rotate(-8deg) scale(1.15); }
   .flex { display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
           margin-top: 16px; padding: 8px; border: 1px solid #1a73e8; }
   .flex span { flex: 1; padding: 8px; background-color: #e8f0fe; text-align: center; }
@@ -443,13 +444,22 @@
       <div class="a" onclick="picked('A5')">A5</div><div class="b" onclick="picked('A6')">A6</div>
       <div class="a" onclick="picked('A7')">A7</div><div class="b" onclick="picked('A8')">A8</div>
     </div>
-    <p id="picked">Click a row of the first box: the one under the pointer, where it scrolled to,
-       is named here.</p>
+    <p id="picked">Click a row of the first box, or of the turned one below: the one under the
+       pointer, where it scrolled to, is named here.</p>
     <div class="scroller covered">
       <div class="a">B1</div><div class="b">B2</div><div class="a">B3</div><div class="b">B4</div>
       <div class="a">B5</div><div class="b">B6</div><div class="a">B7</div><div class="b">B8</div>
     </div>
     <div class="over"></div>
+    <p class="layer-note">The box below is turned and scaled: a layer of its own too, which the
+       compositor draws turned, its edges smooth and its rows sharp at their scale. The wheel
+       scrolls it in its own direction, while the page is busy too.</p>
+    <div class="scroller turned">
+      <div class="a" onclick="picked('T1')">T1</div><div class="b" onclick="picked('T2')">T2</div>
+      <div class="a" onclick="picked('T3')">T3</div><div class="b" onclick="picked('T4')">T4</div>
+      <div class="a" onclick="picked('T5')">T5</div><div class="b" onclick="picked('T6')">T6</div>
+      <div class="a" onclick="picked('T7')">T7</div><div class="b" onclick="picked('T8')">T8</div>
+    </div>
     <p class="layer-note">On a 2x display: the box below has a 0.5px border, one device
        pixel on all four sides, and under it are sixteen 0.5px stripes, alternating dark and
        white one device pixel each. At 1x the border is one pixel, and the stripes round to

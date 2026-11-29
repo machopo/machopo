@@ -77,34 +77,56 @@ pub struct CanvasLayer {
 }
 
 /// Whether content under `transform`, `effect` and `clip` can be a layer of
-/// its own: only translations from its space up to the root, no opacity on
-/// it or around it, at most one rounded clip (Viz cuts a layer's quads to
-/// one, Chromium's fast rounded corners; more would need a render surface
-/// with a mask, which machopo doesn't have) and no path clip (Blink makes a
-/// mask layer for one, `SynthesizedClip`).
+/// its own: its space not flattened (a layer scaled to nothing isn't
+/// drawn), no opacity on it or around it, and each clip one the
+/// compositor draws without a render surface (its `PropertyTrees::
+/// draw_clips`; Blink asks cc for one, `kClipAxisAlignment` or
+/// `kRoundedCorner`, for the rest): a rect on the root's axes (Viz's
+/// scissor) or, around the layer, on its axes (its quads cut to it), the
+/// two found as the compositor finds them (the matrices multiplied, no
+/// inverse taken); at most one rounded clip, on the root's axes (Viz cuts
+/// a layer's quads to one, Chromium's fast rounded corners; more would
+/// need a render surface with a mask, which machopo doesn't have); and no
+/// path clip (Blink makes a mask layer for one, `SynthesizedClip`).
 pub(crate) fn can_be_layer(
     trees: &PropertyTrees,
     transform: TransformNodeId,
     effect: EffectNodeId,
     clip: ClipNodeId,
 ) -> bool {
-    let mut node = Some(transform);
-    while let Some(t) = node {
-        let t = &trees.transform[t.0];
-        if t.matrix.as_translation().is_none() {
+    let root = TransformNodeId(0);
+    let to_root = |node: TransformNodeId| {
+        trees
+            .to_ancestor(node, root)
+            .map(|to| trees.transform[root.0].matrix.then(&to))
+    };
+    if !to_root(transform).is_some_and(|to| to.is_invertible()) {
+        return false;
+    }
+    let mut rounded = 0_u32;
+    for id in trees.clip_chain(clip) {
+        let node = &trees.clip[id.0];
+        // The compositor's clips are rounded rects: what a path clips is
+        // painted into the layer it is in, its clip with it.
+        if node.paths.is_some() {
             return false;
         }
-        node = t.parent;
+        let keeps_root = to_root(node.transform).is_some_and(|to| to.preserves_2d_axis_alignment());
+        if node.is_rounded() {
+            rounded = rounded.saturating_add(1);
+            if !keeps_root {
+                return false;
+            }
+        } else if node.rect.is_some()
+            && !keeps_root
+            && !trees
+                .to_ancestor(transform, node.transform)
+                .is_some_and(|to| to.preserves_2d_axis_alignment())
+        {
+            return false;
+        }
     }
-    let clips = trees.clip_chain(clip);
-    let rounded = clips
-        .iter()
-        .filter(|clip| trees.clip[clip.0].is_rounded())
-        .count();
-    // The compositor's clips are rounded rects: what a path clips is
-    // painted into the layer it is in, its clip with it.
-    let paths = clips.iter().any(|clip| trees.clip[clip.0].paths.is_some());
-    trees.effect_chain(effect).is_empty() && rounded <= 1 && !paths
+    trees.effect_chain(effect).is_empty() && rounded <= 1
 }
 
 /// For each scroll node, whether its container becomes a layer: something
@@ -333,11 +355,10 @@ pub fn layerize(
     layers
 }
 
-/// What `chunks` (of a layer in `space`, only translated from the root's)
-/// paint, there: each item's visual rect through its chunk's transform,
-/// cut by its clips inside `around` (the layer's, which the compositor
-/// applies where the layer is), a pixel more where anti-aliasing reaches
-/// past it.
+/// What `chunks` (of a layer in `space`) paint, there: each item's visual
+/// rect through its chunk's transform, cut by its clips inside `around`
+/// (the layer's, which the compositor applies where the layer is), a pixel
+/// more where anti-aliasing reaches past it (where it isn't only moved).
 fn painted_rect(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
@@ -346,17 +367,21 @@ fn painted_rect(
     around: ClipNodeId,
 ) -> RectF {
     let outside = trees.clip_chain(around);
-    let to_space = trees.to_root();
-    let origin = to_space[space.0]
-        .as_translation()
-        .expect("a layer's space is only translated");
-    let to_root: Vec<Transform> = to_space
-        .iter()
-        .map(|m| Transform::translate(-origin.x, -origin.y).then(m))
-        .collect();
+    let to_root = trees.to_root();
+    // What maps a space into the layer's: where that is only moved, the
+    // root's moved back, as always; else the matrices up to it (a layer's
+    // content is under its space), or through the root's.
+    let moved = to_root[space.0].as_translation();
+    let from_root = to_root[space.0].inverse().unwrap_or(Transform::IDENTITY);
+    let into = |node: TransformNodeId| match moved {
+        Some(origin) => Transform::translate(-origin.x, -origin.y).then(&to_root[node.0]),
+        None => trees
+            .to_ancestor(node, space)
+            .unwrap_or_else(|| from_root.then(&to_root[node.0])),
+    };
     let mut painted: Option<RectF> = None;
     for chunk in &artifact.chunks[chunks] {
-        let matrix = &to_root[chunk.state.transform.0];
+        let matrix = &into(chunk.state.transform);
         let bleed = if matrix.as_translation().is_some() {
             0.0
         } else {
@@ -368,7 +393,7 @@ fn painted_rect(
             .filter(|clip| !outside.contains(clip))
             .filter_map(|clip| {
                 let node = &trees.clip[clip.0];
-                Some(to_root[node.transform.0].map_rect(node.rect?))
+                Some(into(node.transform).map_rect(node.rect?))
             })
             .reduce(|a, b| a.intersect(&b));
         for item in &artifact.items[chunk.items.clone()] {

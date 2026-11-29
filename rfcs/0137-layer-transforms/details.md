@@ -69,7 +69,7 @@
 - 二維的比例：`Tiling` 的 `contents_scale` 和 `raster` 的參數（`raster/src/lib.rs` 的 `contents_scale`、`vello_backend.rs` 的 scale）改成 x、y 兩個；tile 的格子照 content 空間（照舊是正方形的 tile），layer 的空間到 content 空間是 `scale(sx, sy)`；`quad_to_target_transform` 乘上它的逆。
 - 只有平移的 layer：兩個分量都等於裝置比例，和現在一樣。
 - 記憶體：可見範圍對應回 layer 的空間取外接矩形，轉 45 度時最多是螢幕面積的 2 倍；interest rect 照舊從它長大。
-- 每個 frame 都在變的比例（「待決定」）：第 2 段用 `bench.py raster` 量 main thread 的 `scale()` 動畫套在成為 layer 的捲動容器上時每個 frame raster 的 tile 數和時間，和它不成為 layer 時比。
+- 每個 frame 都在變的比例（已決定的事項第 9 條）：`bench.py raster` 沒有動畫中縮放的情境，第 2b 段用臨時的 compositor 測試數 main thread 的 `scale()` 動畫套在成為 layer 的捲動容器上時每個 frame raster 的 tile 數，和它不成為 layer 時比（內容只有單色和點，時間沒有意義）。
 
 ## 參考資料
 

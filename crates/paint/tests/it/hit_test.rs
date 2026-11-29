@@ -503,24 +503,28 @@ impl Page {
         let trees = &pre.trees;
         let composited = paint::composited_scrollers(trees);
         let to_root = trees.to_root();
-        let picked_at: Vec<Option<RectF>> = trees
-            .scroll
-            .iter()
-            .zip(&composited)
-            .map(|(node, &composited)| {
-                composited.then(|| {
-                    let node = node.as_ref().expect("a composited container's node");
-                    let mut rect = to_root[node.transform.0].map_rect(node.border_box);
-                    for clip in trees.clip_chain(node.clip) {
-                        let clip = &trees.clip[clip.0];
-                        if let Some(clip_rect) = clip.rect {
-                            rect = rect.intersect(&to_root[clip.transform.0].map_rect(clip_rect));
-                        }
-                    }
-                    rect
+        // Where `p` is in `space`, as the compositor maps it.
+        let point_in = |space: paint::TransformNodeId, p: PointF| {
+            to_root[space.0].inverse().map(|from| from.map_point(p))
+        };
+        // Whether the compositor picks container `i` at `p`: in its picked
+        // box (its border box and its overflow clip), and in each of its
+        // clips, each in its own space.
+        let picked_at = |i: usize, p: PointF| {
+            if !composited[i] {
+                return false;
+            }
+            let node = trees.scroll[i]
+                .as_ref()
+                .expect("a composited container's node");
+            point_in(node.transform, p).is_some_and(|at| node.picked_box(trees).contains(at))
+                && trees.clip_chain(node.clip).iter().all(|clip| {
+                    let clip = &trees.clip[clip.0];
+                    clip.rect.is_none_or(|rect| {
+                        point_in(clip.transform, p).is_some_and(|at| rect.contains(at))
+                    })
                 })
-            })
-            .collect();
+        };
         let movable = |node: &paint::ScrollNode| {
             (node.user_scrollable_x && node.contents.width > node.container.width)
                 || (node.user_scrollable_y && node.contents.height > node.container.height)
@@ -542,14 +546,14 @@ impl Page {
             while x < area.right() {
                 let p = PointF::new(x, y);
                 let under: Vec<usize> = (0..trees.scroll.len())
-                    .filter(|&i| picked_at[i].is_some_and(|r| r.contains(p)))
+                    .filter(|&i| picked_at(i, p))
                     .collect();
                 let forwarded = region.root.iter().any(|r| r.contains(p))
                     || under.iter().any(|&i| {
                         let space = trees.scroll(paint::ScrollNodeId(i)).scroll_translation;
-                        let origin = to_root[space.0].as_translation().unwrap();
-                        let inside = PointF::new(p.x - origin.x, p.y - origin.y);
-                        region.scrollers[i].iter().any(|r| r.contains(inside))
+                        point_in(space, p).is_some_and(|inside| {
+                            region.scrollers[i].iter().any(|r| r.contains(inside))
+                        })
                     });
                 if !forwarded {
                     let main = paint::hit_test(&self.view, &pre, p).scroll;
@@ -605,15 +609,16 @@ fn the_region_covers_a_scaled_containers_rounded_clip() {
     page.assert_compositor_agrees_unscrolled(area(-120.0, -10.0, 260.0, 620.0), 0.5);
 }
 
-/// The turned container isn't a layer; the one around it is, and the
-/// compositor scrolls it without painting again: the turned one's rect
-/// moves with it.
+/// The turned container isn't a layer (its opacity); the one around it
+/// is, and the compositor scrolls it without painting again: the turned
+/// one's rect moves with it.
 #[test]
 fn the_region_in_a_container_that_is_a_layer_moves_with_it() {
     let page = lay_out(&format!(
         "{RESET}<div id=outer style='width: 200px; height: 150px; overflow: auto'>
            <div style='height: 40px'></div>
-           <div id=inner style='width: 100px; height: 60px; overflow: auto; transform: matrix(0.866, 0.5, -0.5, 0.866, 0, 0)'>
+           <div id=inner style='width: 100px; height: 60px; overflow: auto; opacity: 0.9;
+             transform: matrix(0.866, 0.5, -0.5, 0.866, 0, 0)'>
              <div style='height: 300px'></div>
            </div>
            <div style='height: 400px'></div>
@@ -1119,6 +1124,35 @@ fn a_turned_container_layers_wheel_region_is_in_its_content_space() {
     );
     assert!(
         (105.0..=110.0).contains(&rect.width) && (105.0..=110.0).contains(&rect.height),
+        "{rect:?}"
+    );
+}
+
+/// A sticky box in a turned container that is a layer, which may stick
+/// over a container that is a layer in it: what it has is the main
+/// thread's where it is, in its own space (its bounds there: worked out in
+/// the root's, turned back). Nothing else follows the inner container: in
+/// the turned space, what does would cover it by its bounds first.
+#[test]
+fn a_sticky_box_over_a_container_in_a_turned_one_is_in_its_space() {
+    let page = lay_out(&format!(
+        "{RESET}<div id=outer style='margin-left: 300px; width: 200px; height: 100px;
+           overflow: auto; transform: rotate(30deg)'>
+           <div style='position: sticky; top: 0; height: 20px; width: 200px'></div>
+           <div id=inner style='height: 150px; width: 100px; overflow: auto'><div style='height: 300px'></div></div>
+         </div>"
+    ));
+    let pre = page.pre(&Default::default());
+    assert_eq!(paint::composited_scrollers(&pre.trees), [true, true]);
+    let region = page.region(&Default::default());
+    let [(_, ref rects)] = region.sticky[..] else {
+        panic!("{region:?}");
+    };
+    let [rect] = rects[..] else {
+        panic!("{region:?}");
+    };
+    assert!(
+        rect.contains(PointF::new(0.0, 0.0)) && rect.contains(PointF::new(199.0, 19.0)),
         "{rect:?}"
     );
 }

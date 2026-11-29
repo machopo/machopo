@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<title>A scroller turned 30 degrees is a layer of its own: scrolled, the compositor cuts its quads to its clip in its own space and anti-aliases their edges; as painted but for the edges' anti-aliasing (WPT has none of a turned scroller scrolled)</title>
+<link rel="match" href="scroller-turned-ref.html">
+<meta name="fuzzy" content="maxDifference=0-80;totalPixels=0-900">
+<style>
+  html, body { margin: 0 }
+  #scroller { position: absolute; left: 200px; top: 150px; width: 200px; height: 100px; overflow: hidden; transform: rotate(30deg) }
+  .row { height: 100px }
+</style>
+<div id="scroller">
+  <div class="row" style="background-color: red"></div>
+  <div class="row" style="background-color: green"></div>
+  <div class="row" style="background-color: red"></div>
+</div>
+<script src="../invalidation/after-frames.js"></script>
+<script>afterFrames(() => document.getElementById("scroller").scrollTop = 100);</script>
+</html>

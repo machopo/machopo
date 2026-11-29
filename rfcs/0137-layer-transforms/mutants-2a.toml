@@ -67,9 +67,9 @@ test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "a_turned"]
 
 [[mutant]]
 name = "a space's matrices are multiplied the wrong way up to its mover"
-file = "crates/paint/src/hit_test.rs"
-from = '''                    to = node.matrix.then(&to);'''
-to = '''                    to = to.then(&node.matrix);'''
+file = "crates/paint/src/property_trees.rs"
+from = '''            to = n.matrix.then(&to);'''
+to = '''            to = to.then(&n.matrix);'''
 test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "a_turned"]
 
 [[mutant]]

@@ -157,20 +157,12 @@ impl RegionSpace {
             Self::Mover {
                 space: mover,
                 from_root,
-            } => {
-                let mut to = Transform::IDENTITY;
-                let mut at = space;
-                while at != *mover {
-                    let node = &trees.transform[at.0];
-                    to = node.matrix.then(&to);
-                    match node.parent {
-                        Some(parent) => at = parent,
-                        // Not under it: through the root's.
-                        None => return Some(from_root.then(&to_root[space.0])),
-                    }
-                }
-                Some(to)
-            }
+            } => Some(
+                trees
+                    .to_ancestor(space, *mover)
+                    // Not under it: through the root's.
+                    .unwrap_or_else(|| from_root.then(&to_root[space.0])),
+            ),
             Self::Nowhere => None,
         }
     }
@@ -634,11 +626,12 @@ fn covered_scrollers(
         }
         rect
     };
-    // Where a wheel picks a container: its border box, cut by its clips.
+    // Where a wheel picks a container (`ScrollNode::picked_box`), cut by
+    // its clips.
     let picked_at = |scroller: ScrollNodeId| {
         let node = &trees.scroll(scroller);
         clipped(
-            node.border_box,
+            node.picked_box(trees),
             PropertyTreeState {
                 transform: node.transform,
                 clip: node.clip,

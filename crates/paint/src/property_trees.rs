@@ -188,6 +188,21 @@ pub struct ScrollNode {
     pub user_scrollable_y: bool,
 }
 
+impl ScrollNode {
+    /// Where a wheel picks this container, in its space: its border box,
+    /// and where its content may be hit past it, its overflow clip (the
+    /// padding box with each edge rounded, which a scale stretches past
+    /// the border box: hit testing finds the content there, and so the
+    /// container).
+    pub fn picked_box(&self, trees: &PropertyTrees) -> RectF {
+        let clip = &trees.clip[self.overflow_clip.0];
+        match clip.rect {
+            Some(rect) if clip.transform == self.transform => self.border_box.union(&rect),
+            _ => self.border_box,
+        }
+    }
+}
+
 /// All the trees, each node at its id: a parent may come after its
 /// children, and a place may be empty (see the module).
 #[derive(Debug, Clone, PartialEq)]
@@ -330,6 +345,24 @@ impl PropertyTrees {
             output_clip: ClipNodeId(0),
         });
         id
+    }
+
+    /// What maps `node`'s space into `ancestor`'s, if that is `node` or
+    /// one around it: the matrices up to it multiplied, no inverse taken,
+    /// so what keeps the axes keeps them exactly (cc's
+    /// `TransformTree::CombineTransformsBetween`).
+    pub fn to_ancestor(
+        &self,
+        mut node: TransformNodeId,
+        ancestor: TransformNodeId,
+    ) -> Option<Transform> {
+        let mut to = Transform::IDENTITY;
+        while node != ancestor {
+            let n = &self.transform[node.0];
+            to = n.matrix.then(&to);
+            node = n.parent?;
+        }
+        Some(to)
     }
 
     /// Each transform node's matrix to the root space.

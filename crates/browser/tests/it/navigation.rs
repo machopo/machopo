@@ -3684,6 +3684,61 @@ document.querySelector('base').setAttribute('href', '/later/');
         web_contents.shutdown();
     }
 
+    /// A container turned a quarter is a layer too: while script keeps the
+    /// main thread busy, a wheel over it scrolls it in its own direction
+    /// (its content goes across the screen), and what then comes into view
+    /// is where the main thread hit tests once the script is done.
+    #[test]
+    fn a_turned_container_layer_scrolls_while_script_keeps_the_main_thread_busy() {
+        // Its box, 200x100 at (50, 100), turned about its middle (150,
+        // 150): 100 across from 100, 200 down from 50.
+        let html = "<!DOCTYPE html><style>html, body { margin: 0 } a, #busy { display: block; height: 50px }</style>\
+             <div id=busy></div>\
+             <div style='position: absolute; left: 50px; top: 100px; width: 200px; height: 100px; overflow: auto; transform: rotate(90deg)'>\
+               <div style='height: 250px'></div><a href='/inner'></a><div style='height: 100px'></div>\
+             </div>\
+             <div style='height: 1000px'></div>\
+             <script>\
+               document.getElementById('busy').addEventListener('click', () => {\
+                 const end = Date.now() + 500;\
+                 while (Date.now() < end) {}\
+               });\
+             </script>";
+        let server = server(&[("/", Route::ok("text/html", html))]);
+        let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz_drawing(false);
+        let mut viz = DrivenViz::new(viz_rx, begin_frames);
+        web_contents.resize(gfx::Size::new(300, 300), 1.0);
+        web_contents.navigate(server.url("/"));
+        viz.until_loaded(&mut web_contents, &host_rx);
+
+        press(&mut web_contents, 10.0, 10.0, MouseButton::Left);
+        until_acks(&mut viz, &mut web_contents, &host_rx, 1);
+        release(&mut web_contents, 10.0, 10.0, MouseButton::Left);
+        // Over its middle: its link comes up to its box's lower half, on
+        // the screen its left one.
+        wheel(&mut web_contents, 150.0, 150.0, 200.0);
+        let (acks, _) = until_acks(&mut viz, &mut web_contents, &host_rx, 2);
+        let [Some(scrolled), Some(clicked)] = acks[..] else {
+            panic!("the wheel's and the click's acks: {acks:?}");
+        };
+        assert!(
+            scrolled < clicked,
+            "the wheel didn't wait for the script: {acks:?}"
+        );
+        assert!(viz.frames.contains(&scrolled));
+
+        // The link: its box's (100, 75), on the screen (125, 150).
+        click(&mut web_contents, 125.0, 150.0);
+        let (_, others) = until_acks(&mut viz, &mut web_contents, &host_rx, 2);
+        assert!(
+            others
+                .iter()
+                .any(|m| asked_url(m) == Some(server.url("/inner").as_str())),
+            "{others:?}"
+        );
+        web_contents.shutdown();
+    }
+
     /// Script that runs every frame but changes no DOM needs no style,
     /// layout or paint: nothing is committed or drawn. One that changes a
     /// box's width each frame is drawn each frame, as a check (an attribute
@@ -3777,14 +3832,17 @@ document.querySelector('base').setAttribute('href', '/later/');
                  </div>"
             )
         };
+        // Scaled, it is a layer too, rastered at its scale; under an
+        // opacity it isn't, and scrolling it paints it again.
         let server = server(&[
             ("/layer", Route::ok("text/html", page(""))),
             (
                 "/scaled",
                 Route::ok("text/html", page("transform: scale(1.5)")),
             ),
+            ("/faded", Route::ok("text/html", page("opacity: 0.9"))),
         ]);
-        for (path, rasters_again) in [("/layer", false), ("/scaled", true)] {
+        for (path, rasters_again) in [("/layer", false), ("/scaled", false), ("/faded", true)] {
             let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz();
             let mut viz = DrivenViz::new(viz_rx, begin_frames);
             // Tall enough that all of the container's content, scrolled or

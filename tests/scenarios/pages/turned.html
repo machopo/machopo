@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<!-- about:demo's turned box, at a fixed place, so demo-turned.txt can point
+     at it while the page answers no query. -->
+<title>turned</title>
+<style>
+  html, body { margin: 0 }
+  p { margin: 0; height: 30px }
+  #stall { display: block; width: 200px; height: 30px; background-color: #1a73e8 }
+  /* 300x120 inside a 1px border, at (200, 150): its middle at (351, 211),
+     turned 20 degrees about it. */
+  #turned { position: absolute; left: 200px; top: 150px; width: 300px; height: 120px;
+            overflow: auto; border: 1px solid #202124; transform: rotate(20deg) }
+  #turned div { height: 40px }
+  .a { background-color: #e8f0fe }
+  .b { background-color: #fce8e6 }
+</style>
+<span id="stall" onclick="stall()"></span>
+<p id="note">idle</p>
+<p id="picked">none</p>
+<div id="turned">
+  <div class="a" onclick="picked('T1')"></div><div class="b" onclick="picked('T2')"></div>
+  <div class="a" onclick="picked('T3')"></div><div class="b" onclick="picked('T4')"></div>
+  <div class="a" onclick="picked('T5')"></div><div class="b" onclick="picked('T6')"></div>
+  <div class="a" onclick="picked('T7')"></div><div class="b" onclick="picked('T8')"></div>
+</div>
+<script>
+  function stall() {
+    const end = Date.now() + 3000;
+    while (Date.now() < end) {}
+    document.getElementById("note").textContent = "done";
+  }
+  function picked(row) {
+    document.getElementById("picked").textContent = row;
+  }
+</script>

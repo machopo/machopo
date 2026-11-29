@@ -11,7 +11,7 @@
 | 1a. protocol 和 Viz 會畫帶矩陣的 quad（`gfx` 的方法、`SharedQuadState` 的 `quad_to_target_transform` 和 `quad_layer_rect`、aggregator 接起矩陣、`WgpuRenderer` 的齊次座標、取樣和 per-edge AA） | 做完 | 2026-11-29 |
 | 1b. compositor 的矩陣、raster 比例、tile 的邊框和 clip（`TransformNode` 的矩陣和 `to_document`、quad 在 content 空間、二維的理想 raster 比例和 `raster` 的參數、tile 的 border texel、clip 的分類和裁 quad、可見範圍和 interest rect 反向對應） | 做完 | 2026-11-29 |
 | 2a. 輸入照矩陣算（compositor thread 的 hit test 和 frame 歸屬、paint 的 hit test region 和歸屬的 rect） | 做完 | 2026-11-29 |
-| 2b. 轉過、縮放的捲動容器和 canvas 成為 layer | 未開始 | |
+| 2b. 轉過、縮放的捲動容器和 canvas 成為 layer（`can_be_layer`、`compositing.rs` 照抄矩陣、`picked_box`、`painted_rect`、reftest、WPT、端對端、情境、量比例一直在變的成本） | 做完 | 2026-11-29 |
 
 ## 驗收
 
@@ -29,6 +29,11 @@
 | compositor 畫 frame：轉過的 layer 的 quad 在 content 空間、矩陣、`quad_layer_rect`；縮放的照兩軸的比例 raster；raster 比例的上下限；壓扁的不畫、不建 tile；轉過的長 layer 只有 viewport 附近的 tile；轉過的 damage；tile 的 border 是鄰居的像素、碰到 border 的 invalidation 兩個 tile 都重新 raster；轉過的捲動容器的 clip 裁掉 quad 和 layer rect、捲動時跟著 | `cargo test -p compositor --lib -- layer_tree_host_impl::tests::a_turned layer_tree_host_impl::tests::a_scaled layer_tree_host_impl::tests::a_layers_raster_scale layer_tree_host_impl::tests::a_layer_scaled_to_nothing layer_tree_host_impl::tests::a_tiles_border` |
 | tile 加了邊框、quad 改在 content 空間之後畫面不變（只平移的 layer 照舊對齊像素、取最近點） | `python3 scripts/test.py reftest`、`python3 scripts/test.py scenarios` |
 | compositor thread 的滾輪找轉過的容器：在它轉過的 border box 裡（不是外接矩形），region 在它的內容空間、跟著捲動；壓扁的找不到；frame 歸屬的 rect 一樣 | `cargo test -p compositor --lib -- property_trees::tests::a_wheel_picks_a_turned property_trees::tests::a_frame_in_a_turned` |
+| 縮放、轉過、skew 的捲動容器和 canvas 成為 layer，壓扁的、轉過又有圓角的、裡外轉的角度不同的不成為；轉過的容器裡的 sticky 盒子的 layer 在它自己的空間 | `cargo test -p paint --test it -- layerize::` |
+| 成為 layer 的轉過、縮放的捲動容器和 canvas 畫出來和直接畫的一樣（轉 90 度、放大的完全一樣；轉 30 度的只差邊緣的反鋸齒） | `python3 scripts/test.py reftest transforms/` |
+| main thread 忙的時候滾輪照樣捲轉了 90 度的容器（照它自己的方向），之後點到轉進畫面的連結 | `cargo test -p browser --test it -- a_turned_container_layer_scrolls` |
+| 在視窗裡：`about:demo` 的轉過又放大的捲動容器，main thread 忙的時候照樣捲，之後點到捲進來的那一列 | `python3 scripts/test.py scenarios demo-turned`（`--window` 在真的視窗裡） |
+| 放大的容器的內容超出 border box 的那一圈，compositor 照樣找到它（和 main thread 一樣） | `cargo test -p paint --test it -- hit_test::the_region_covers_a_scaled_containers_rounded_clip` |
 | paint 的 region 在轉過的容器（測試裡標成 layer）的內容空間：同方向的是精確的矩形，再轉 90 度的也是，平移裡再轉的照順序，轉 45 度的取外接矩形；轉過的 iframe 和蓋在它上面的轉過的盒子的歸屬標成不知道，轉 90 度的照舊知道 | `cargo test -p paint --test it -- a_turned` |
 
 ## 做過的檢查
@@ -65,4 +70,16 @@
   - root 的空間的 rect 沒對應到轉過的移動者的空間（`RegionSpace::root_rect`）：只有 sticky 盒子可能蓋到容器的那些 rect 走這條路，而 sticky 盒子要能成為 layer（`composited_sticky` 也看 `can_be_layer`）才會，第 2a 段轉過的走不到。第 2b 段放寬之後補測試、重跑這一個。
   - 補了測試之後前兩個抓到。抓到的：點用正的矩陣對應、clip 全部包含、clip 在 document 的空間、border box 在內容空間、region 在容器自己的空間、sticky 的 region 和兩種歸屬的空間在 document 的、轉過的移動者照 root 的空間算、root 的空間的 rect 沒移到移動者的空間。
 - **跑過的**：`cargo test -p paint -p compositor -p renderer` 全過（paint 281 個整合測試、compositor 152）；`cargo clippy -p paint -p compositor --all-targets -- -D warnings`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans。
+
+### 第 2b 段（2026-11-29，Linux）
+
+- **新的測試**：paint 的 `layerize::a_scroller_turned_or_scaled_is_a_layer`、`a_scroller_in_a_turned_one_is_a_layer_turned_with_it`、`a_sticky_box_in_a_turned_container_is_a_layer_in_its_space`，`hit_test::a_sticky_box_over_a_container_in_a_turned_one_is_in_its_space`（第 2a 段走不到的那一個）；reftest `transforms/scroller-quarter-turn`、`scroller-scaled`、`scroller-turned`（轉 30 度，`fuzzy` 允許邊緣的反鋸齒不同：量到 732 個像素、每個通道最多差 66）、`canvas-turned`；browser 的 `a_turned_container_layer_scrolls_while_script_keeps_the_main_thread_busy`；情境 `demo-turned`（`about:demo` 加了轉過又放大的捲動容器）。
+- **改了的測試**：`layerize::scrollers_that_arent_only_translated_stay_painted` 改成 `scrollers_under_an_effect_or_a_path_clip_stay_painted`（縮放的會成為 layer 了），canvas 的改成 `a_canvas_under_opacity_or_flattened_is_painted_into_the_page`，轉過、縮放的移到成為 layer 的那一半；hit test 的 `assert_compositor_agrees` 照矩陣模擬 compositor（點逆對應過去、clip 一個一個比、用 `picked_box`）；`the_region_in_a_container_that_is_a_layer_moves_with_it` 的轉過的容器加上 opacity，讓它照舊不成為 layer；compositor 的 `draw_clips` 改成收 layer 的節點和原點。
+- **找到的問題**：放大十倍的捲動容器成為 layer 之後，`the_region_covers_a_scaled_containers_rounded_clip` 在 border box 外 0.2 px 的地方 main thread 找到它、compositor 找不到：overflow clip 是 padding box 的每一邊取整數，放大之後超出 border box 好幾個 px。改成 compositor 用 border box 和 overflow clip 的聯集找容器（`ScrollNode::picked_box`）。
+- **mutation test**（`mutants-2b.toml`，9 個）：第一輪 8 個抓到、1 個沒抓到：轉過的空間畫的東西沒對應進去（`painted_rect`）只在轉過的容器裡的 sticky 盒子用到，補了 `a_sticky_box_in_a_turned_container_is_a_layer_in_its_space`，之後抓到。抓到的：壓扁的成為 layer、轉過的圓角畫得出、layer 的軸上的 clip 畫不出、兩個軸都不是的 clip 畫得出、只用 border box 找容器、compositor 的節點只平移（端對端測試抓到）、clip 往上找的方向反了、clip 沒從 layer 的原點算。第 2a 段的 `mutants-2a.toml` 那一個（root 的空間的 rect 沒對應到轉過的移動者的空間）在這一段重跑，抓到；它的「往上乘的順序」那一條隨 `to_ancestor` 搬到 paint 的 `property_trees.rs`。
+- **比例一直在變的成本**（已決定的事項第 9 條）：臨時的 compositor 測試（沒有留下），256 的 tile、2x、1280×800，顯示 300×300 的容器的 `scale` 每個 frame 加 0.01，數後面九個 frame 重新 raster 的 tile：內容 300×300 時成為 layer 和畫進頁面都是 81 個；內容 300×3000 時成為 layer 459 個、畫進頁面 81 個。
+- **WPT**：`python3 scripts/test.py wpt css/css-transforms css/css-overflow css/cssom-view html/canvas`（2089 個測試、10628 個 check）只有一個非預期的結果：`css/css-transforms/scale/svg-scale-016.html` 變成通過（連續三次）。它是 SVG、不經過 layer，原本預期失敗是右邊緣在 199.9995、反鋸齒不同；推測是第 1b 段的 tile 邊框讓下面那排 tile 的 raster 原點從 256 變成 254，vello 照它的 4 像素的條切的位置跟著變，邊緣的覆蓋率差了一點。拿掉了它的 `.ini`。
+- **跑過的**：`python3 scripts/test.py reftest`（152，0 個非預期的結果；加了 `transforms/` 的四個之後 16 個也是）；`cargo test -p paint -p compositor -p renderer`、`cargo clippy -p paint -p compositor --all-targets -- -D warnings`。
+- **第 2 段做完時**：`cargo test --workspace --no-fail-fast` 第一次 5190 通過、3 失敗：`browser` 的 `navigation::links::scrolling_a_container_layer_rasters_nothing_again` 和 `renderer` 的 `frame_view::tests::a_canvas_layer_takes_its_new_snapshot_without_a_paint` 拿縮放當不成為 layer 的例子（改用 opacity，縮放的那一組改成成為 layer、捲動不重新 raster），改了之後 `cargo test -p renderer -p browser` 全過；`shell` 的 `devtools_log::a_new_window_a_click_doesnt_open_is_logged_at_the_document` 是 RFC 0132 記下的時序問題（`load()` 之後沒等第一個 frame 就送點擊，整個 workspace 一起跑、GPU 初始化慢時點擊落空），單獨跑三次都通過。`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans。
+- **第 2 段的驗收**：`python3 scripts/test.py scenarios`（100 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，76 次，0 失敗；`pipe --window` 通過），看過 `demo-turned` 的截圖（轉過的捲動容器邊緣平滑，捲過的列裁在它轉過的框裡）。
 

@@ -1150,7 +1150,8 @@ impl LayerTreeHostImpl {
     ) -> DrawClips {
         tree.property_trees.draw_clips(
             properties.clip,
-            &Self::layer_to_document(tree, offsets, properties),
+            properties.transform,
+            properties.origin,
             offsets,
         )
     }

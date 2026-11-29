@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>A canvas turned a quarter, and one scaled, are layers of their own: the compositor draws their snapshots turned and scaled (WPT has none of a canvas so)</title>
+<link rel="match" href="canvas-turned-ref.html">
+<style>html, body { margin: 0 } canvas { position: absolute; display: block }</style>
+<canvas id="turned" width="20" height="10" style="left: 100px; top: 100px; transform: rotate(90deg)"></canvas>
+<canvas id="scaled" width="20" height="10" style="left: 200px; top: 100px; transform: scale(3); transform-origin: 0 0"></canvas>
+<script>
+  const turned = document.getElementById("turned").getContext("2d");
+  turned.fillStyle = "green";
+  turned.fillRect(0, 0, 10, 10);
+  turned.fillStyle = "blue";
+  turned.fillRect(10, 0, 10, 10);
+  const scaled = document.getElementById("scaled").getContext("2d");
+  scaled.fillStyle = "green";
+  scaled.fillRect(0, 0, 20, 10);
+</script>

@@ -276,20 +276,52 @@ impl PropertyTrees {
     ) -> Transform {
         let mut to = Transform::IDENTITY;
         loop {
-            let n = &self.transform[node.0];
-            to = n.matrix.then(&to);
-            if let Some(scroll) = n.scroll.and_then(|element| offsets.get(&element)) {
-                to = Transform::translate(-scroll.x, -scroll.y).then(&to);
-            }
-            if let Some(sticky) = &n.sticky {
-                let by = sticky.snapped(self.sticky_offset(node, offsets));
-                to = Transform::translate(by.x, by.y).then(&to);
-            }
-            match n.parent {
+            to = self.to_parent(node, &to, offsets);
+            match self.transform[node.0].parent {
                 Some(parent) => node = parent,
                 None => return to,
             }
         }
+    }
+
+    /// What maps `node`'s space into `ancestor`'s, if that is `node` or
+    /// one around it, the containers at `offsets`: the nodes' matrices up
+    /// to it multiplied, no inverse taken, so what keeps the axes keeps
+    /// them exactly (cc's `TransformTree::CombineTransformsBetween`; paint's
+    /// `PropertyTrees::to_ancestor`, which tells whether a clip around a
+    /// layer keeps its axes the same way).
+    pub(crate) fn to_ancestor(
+        &self,
+        mut node: TransformNodeId,
+        ancestor: TransformNodeId,
+        offsets: &ScrollOffsets,
+    ) -> Option<Transform> {
+        let mut to = Transform::IDENTITY;
+        while node != ancestor {
+            to = self.to_parent(node, &to, offsets);
+            node = self.transform[node.0].parent?;
+        }
+        Some(to)
+    }
+
+    /// `to` (into `node`'s space) on into its parent's: its matrix, then
+    /// its scroll offset and how far its sticky box sticks.
+    fn to_parent(
+        &self,
+        node: TransformNodeId,
+        to: &Transform,
+        offsets: &ScrollOffsets,
+    ) -> Transform {
+        let n = &self.transform[node.0];
+        let mut to = n.matrix.then(to);
+        if let Some(scroll) = n.scroll.and_then(|element| offsets.get(&element)) {
+            to = Transform::translate(-scroll.x, -scroll.y).then(&to);
+        }
+        if let Some(sticky) = &n.sticky {
+            let by = sticky.snapped(self.sticky_offset(node, offsets));
+            to = Transform::translate(by.x, by.y).then(&to);
+        }
+        to
     }
 
     /// Where `at` (the document's space, CSS px) is in `node`'s space, the
@@ -477,11 +509,11 @@ impl PropertyTrees {
     pub(crate) fn draw_clips(
         &self,
         mut clip: ClipNodeId,
-        layer: &Transform,
+        layer: TransformNodeId,
+        origin: PointF,
         offsets: &ScrollOffsets,
     ) -> DrawClips {
         let mut out = DrawClips::default();
-        let to_layer = layer.inverse();
         let add = |to: &mut Option<RectF>, rect: RectF| {
             *to = Some(to.map_or(rect, |o| o.intersect(&rect)));
         };
@@ -497,9 +529,14 @@ impl PropertyTrees {
                 };
                 if to_document.preserves_2d_axis_alignment() {
                     add(&mut out.rect, in_document());
-                } else if let Some(in_layer) = to_layer
-                    .map(|to_layer| to_layer.then(&to_document))
+                } else if let Some(in_layer) = self
+                    .to_ancestor(layer, node.transform, offsets)
                     .filter(Transform::preserves_2d_axis_alignment)
+                    .and_then(|to_clip| {
+                        to_clip
+                            .then(&Transform::translate(origin.x, origin.y))
+                            .inverse()
+                    })
                 {
                     add(&mut out.in_layer, in_layer.map_rect(rect));
                 } else {
@@ -747,7 +784,11 @@ mod tests {
     fn a_clip_is_where_its_space_is_and_doesnt_scroll() {
         let trees = container();
         let offsets: ScrollOffsets = [(ElementId(7), PointF::new(0.0, 30.0))].into();
-        let clip = |id| trees.draw_clips(id, &Transform::IDENTITY, &offsets).rect;
+        let clip = |id| {
+            trees
+                .draw_clips(id, TransformNodeId(0), PointF::default(), &offsets)
+                .rect
+        };
         assert_eq!(clip(ClipNodeId(0)), None);
         assert_eq!(
             clip(ClipNodeId(1)),
@@ -1203,30 +1244,26 @@ mod tests {
             });
         }
         let offsets = ScrollOffsets::from([(ElementId(7), PointF::new(0.0, 10.0))]);
-        // The layer: the container's content, scrolled 10 down.
-        let layer = trees.to_document(TransformNodeId(2), &offsets);
-        let clips = trees.draw_clips(ClipNodeId(2), &layer, &offsets);
+        // The layer: the container's content, scrolled 10 down; its
+        // clip, there, exactly (the matrices from the layer up to the
+        // clip's space only move).
+        let layer = TransformNodeId(2);
+        let clips = trees.draw_clips(ClipNodeId(2), layer, PointF::default(), &offsets);
         assert_eq!(clips.rect, Some(RectF::new(0.0, 0.0, 300.0, 200.0)));
-        let cut = clips.in_layer.unwrap();
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        assert!(
-            near(cut.x, 0.0)
-                && near(cut.y, 10.0)
-                && near(cut.width, 80.0)
-                && near(cut.height, 30.0),
-            "{cut:?}"
-        );
+        assert_eq!(clips.in_layer, Some(RectF::new(0.0, 10.0, 80.0, 30.0)));
         assert_eq!(clips.rounded, None);
+        // From the layer's origin (5, 5) in its space.
+        let moved = trees.draw_clips(ClipNodeId(2), layer, PointF::new(5.0, 5.0), &offsets);
+        assert_eq!(moved.in_layer, Some(RectF::new(-5.0, 5.0, 80.0, 30.0)));
         // A quarter turn keeps the document's axes: its clip is a rect of
         // the document's.
         trees.transform[1].matrix = Transform::translate(100.0, 0.0).then(&Transform::rotate(90.0));
-        let layer = trees.to_document(TransformNodeId(2), &offsets);
-        let clips = trees.draw_clips(ClipNodeId(2), &layer, &offsets);
+        let clips = trees.draw_clips(ClipNodeId(2), layer, PointF::default(), &offsets);
         assert_eq!(clips.rect, Some(RectF::new(70.0, 0.0, 30.0, 80.0)));
         assert_eq!(clips.in_layer, None);
         // Under the rounded one (in the document's clip): in the document,
         // scaled, its corners with it; its rect a rect of the document's.
-        let clips = trees.draw_clips(ClipNodeId(3), &layer, &offsets);
+        let clips = trees.draw_clips(ClipNodeId(3), layer, PointF::default(), &offsets);
         assert_eq!(clips.rect, Some(RectF::new(0.0, 0.0, 200.0, 200.0)));
         assert_eq!(
             clips.rounded,

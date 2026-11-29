@@ -3707,7 +3707,7 @@ mod tests {
 
     /// A canvas that is a layer and is drawn on takes its new snapshot in
     /// its layer without a paint (Blink's `TextureLayer` of a composited
-    /// canvas); one that isn't (under a scale) is painted again; one that
+    /// canvas); one that isn't (under an opacity) is painted again; one that
     /// is gone is let go of.
     #[test]
     fn a_canvas_layer_takes_its_new_snapshot_without_a_paint() {
@@ -3788,14 +3788,14 @@ mod tests {
         assert_eq!(before.len(), after.len());
         assert!(before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)));
 
-        // Under a scale, painted into the page: painted again, with the
+        // Under an opacity, painted into the page: painted again, with the
         // snapshot.
         page.dom.mutate(|cx| {
             let wrapper = cx.parent(cx.node_by_id(canvas).unwrap()).unwrap();
-            cx.set_attribute(wrapper, "style", "transform: scale(2)");
+            cx.set_attribute(wrapper, "style", "opacity: 0.5");
         });
         let third = page.update(SIZE, 1.0);
-        assert!(texture(&third).is_none(), "under a scale, no layer");
+        assert!(texture(&third).is_none(), "under an opacity, no layer");
         let green = fill(&mut page.dom, Color::rgb(0, 128, 0));
         page.view.canvases_drawn(vec![(canvas, green)]);
         assert!(page.view.paint_dirty, "painted again");
