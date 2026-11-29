@@ -198,9 +198,10 @@ pub enum Material {
     /// `viz::SolidColorDrawQuad`.
     SolidColor { color: Color },
     /// `viz::TileDrawQuad` / `TextureDrawQuad`: samples `resource_id` over
-    /// `tex_coord_rect` (in texels of the resource): the nearest texel
-    /// (`TextureDrawQuad::nearest_neighbor`; a tile, drawn 1:1), or
-    /// bilinearly (a canvas's layer, which may be scaled).
+    /// `tex_coord_rect` (in texels of the resource): the nearest texel if
+    /// asked (`TextureDrawQuad::nearest_neighbor`), else bilinearly (a
+    /// tile, a canvas's layer), which Viz makes the nearest texel where the
+    /// quad is drawn 1:1 on whole pixels.
     Texture {
         resource_id: ResourceId,
         tex_coord_rect: RectF,

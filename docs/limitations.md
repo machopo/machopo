@@ -233,7 +233,7 @@
 - main thread 上的 `transform: scale()` 動畫（或 script 每個 frame 改 `transform` 的縮放）套在成為 layer 的捲動容器上時，每個 frame 照新的比例重新 raster 它在 interest rect 裡的內容：內容比顯示的高時比畫進頁面多幾倍的 tile（顯示 300×300、內容 300×3000 的容器約 5.7 倍）。Chrome 也是比例變了就照理想的比例重新 raster，但它的 raster 是非同步的、先畫看得到的 tile；動畫在 compositor 上跑時，它在動畫中保留最大的比例。
 - 在兩層以上的圓角 clip（`overflow` 不是 `visible`、有 `border-radius` 的祖先，或它自己）底下的捲動容器不成為 layer：compositor 給 Viz 的每個 quad 只帶一個圓角的 clip（Viz 的 `mask_filter_info` 也是一個；Chromium 多的那幾層用 render surface 疊起來，machopo 還沒有 render surface）。
 - 每個成為 layer 的容器把頁面切成「之前、容器、之後」，不做重疊判斷（依序切段一定正確），n 個容器最多 2n+1 個 layer。「之後」的 layer 和容器自己的 layer 是透明的：裡面抗鋸齒的像素先 raster 在透明的底上、再由 Viz 疊上去，和直接畫在背景上的捨入不同，可能差 1；差不差看平台（Skia 畫在透明的底上和畫在不透明的底上的捨入，在 macOS 上和其他平台不同），所以這類 reftest 的預期結果照平台分：WPT 的 `margin-collapse-009`、`css/CSS2/floats/new-fc-beside-adjoining-float`、`new-fc-separates-from-float-2`、`css/CSS2/floats-clear/clear-on-parent-and-child`、`css/css-overflow/text-overflow-020` 只在 macOS 上是預期的失敗（block 的背景比文字先畫，捲動容器裡的背景就讓前面段落的文字落到「之後」）。使用者捲不動的容器（`overflow: hidden`、`clip`）有東西可捲時也成為 layer，Chrome 不會（它的 composited scrolling 只給使用者捲得動的）：它裡面的文字因此和 Chrome 差 1（`css/css-overflow/text-overflow-012`、`022`，macOS 上兩者捨入一樣、通過）。canvas 也一律是自己的 layer，它的 bitmap 和頁面上直接畫的同樣形狀在 macOS 上也差 1（machopo 自己的 reftest 用 fuzzy 容許）；canvas 之後畫的東西同樣落到「之後」的透明 layer，Linux 上它的抗鋸齒像素也可能差 1（WPT 的 `css/css-images/object-fit-none-png-00{1,2}c`、`object-fit-scale-down-png-00{1,2}c`：第二個以後的 canvas 的虛線邊框，`.ini` 用 fuzzy 容許；Chrome 把不和 canvas 重疊的內容併回下面的 layer，Blink 的 `PendingLayer` merging）。
-- 這些捲動容器上的滾輪還是要等 main thread，JS 卡住時捲不動：被縮放、旋轉或有 opacity 的；被畫在它之後的東西蓋到的（連同它裡面的）；以及在這些容器裡面的。compositor 判斷「被蓋到」很保守：只要有一點可能重疊，整個容器都交給 main。之後改成 Chromium 的 scroll unification。
+- 這些捲動容器上的滾輪還是要等 main thread，JS 卡住時捲不動：上面說的不成為 layer 的（有 opacity 的、clip 要 render surface 的、兩層以上的圓角底下的）；被畫在它之後的東西蓋到的（連同它裡面的）；以及在這些容器裡面的。compositor 判斷「被蓋到」很保守：只要有一點可能重疊，整個容器都交給 main。之後改成 Chromium 的 scroll unification。
 - 範圍的不變式（所有範圍的聯集和捲動位移無關）照舊成立：`position: fixed` 的內容不算進捲動範圍，`covered_scrollers` 也跳過它。它自成一個 layer，捲動時 compositor 把捲動位移加回那一層的原點，所以不用重 raster。
 - layout 沒有 Chromium 的 `LayoutUnit`：computed value 的長度和百分比照 Blink 夾到約 ±3,355 萬 px，但幾個大的值加起來（`margin` 加 `width`、百分比乘上容器的寬度）可以超過，Chrome 的 `LayoutUnit` 讓加總也飽和在那裡（`width: 1e39%` 在 Chrome 是 3,355 萬 px，machopo 是 3,355 萬 % 乘上容器的寬度；`getComputedStyle` 的 `width` 讀回的 used value 跟著不同），仍然是有限的數。超過 f32 能精確表示的整數（約 1,677 萬 px）之後，位置和大小有誤差。
 
@@ -273,6 +273,7 @@
 ## Viz、GPU 和記憶體
 
 - 每個 frame 只有一個 render pass。Viz 嵌入 surface 時，嵌入的矩陣只能是平移：縮放或旋轉時（Browser 只把分頁平移到它的位置，沒有這種嵌入），子 surface 的 clip 是對應過去的外接矩形，它自己的圓角 clip 不跟著（只留嵌入它的 quad 的）；Chromium 會用 render surface。
+- Viz 的 `clip_rect` 是浮點數的矩形（Chromium 的 `SharedQuadState::clip_rect` 是整數的 `gfx::Rect`）：嵌入 surface 時，子 surface 的 clip 平移到嵌入的位置、再和嵌入的 clip 交起來，寬和高是右邊減左邊算的；位置有小數、寬或高是整數的 clip（例如裝置比例 1.5 時），算出來可能少一個 ulp，scissor 把位置和寬高各自取整數時就少一行或一列像素。Browser 把分頁嵌在整數像素上，所以只在子 surface 的 clip 有小數時碰到；嵌入 OOPIF 的畫面時會比較常見。之後照 Chromium 讓 compositor 送整數的 clip（往外取整數），或 Viz 從左右邊各自取整數再算寬高。
 - shared image 的生命週期是兩則訊息（建立、銷毀），Viz 讓 frame 拿著它畫的那幾個；沒有 cc 的 `ReturnResources`（Viz 告訴 client 哪些 resource 沒有 frame 在用了：machopo 的 client 自己決定什麼時候銷毀，Viz 只把像素的緩衝區還回去）。Viz 照舊整個畫面重畫（damage rect 送到了，但沒用來 partial swap）。
 - 網頁 frame 的 `LocalSurfaceId` 不比對：Viz 用那個 sink 最新的 frame，視窗大小改變的那一下會先顯示舊大小的 frame。
 - `about:demo` 的 GPU 那份比活著的 texture 多約 95 MB，跟著動畫出現（每個 frame 上傳一個 tile、畫一個 frame），不會繼續長；不是 texture 建立和銷毀造成的（重用 texture 試過，省不下來），原因還沒查到。

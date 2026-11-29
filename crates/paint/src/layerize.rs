@@ -5,9 +5,10 @@
 //! container, so the compositor moves its content by the scroll offset
 //! without painting or rastering it again; a canvas (Blink's foreign layer
 //! of a composited canvas), so a draw on it changes only its texture. Each
-//! one only where its transforms up to the root only move things, under no
-//! opacity (the compositor and Viz only translate layers) and at most one
-//! rounded clip; a container also has to have something to scroll.
+//! one only where the compositor can draw it by itself ([`can_be_layer`]):
+//! its space not flattened, under no opacity (the compositor draws no
+//! group), and its clips ones it draws without a render surface; a
+//! container also has to have something to scroll.
 //! Transforms and opacity stay painted into their layer: without a reason
 //! such as an animation, Blink doesn't composite them either.
 //!
