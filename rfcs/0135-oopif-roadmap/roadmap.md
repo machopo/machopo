@@ -21,7 +21,7 @@
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 對應原 0122 代號 | 里程碑 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **G1**（[RFC 0137](../0137-layer-transforms/README.md)，已完成：2026-11-29） | `compositor` + `viz` 任意 2D/4×4 矩陣（`quad_to_target_transform`）：`compositor::TransformNode` 升級矩陣、`SharedQuadState::quad_to_target_transform`、`SurfaceAggregator` 合成父子矩陣、`WgpuRenderer` 依矩陣繪製非軸對齊 quad 與裁切、`paint::layerize` 放寬非平移 transform 成層條件 | **M** | 無（**可立刻開工**） | `compositor`、`protocol::viz`、`viz`、`paint` | 原 O2（G3 缺口） | M4 前置 |
-| **G2** | Viz 多 `CompositorRenderPass` 離屏合成：`compositor` 新增 `EffectTree`、`protocol::viz` 支援 `RenderPassDrawQuad`、`SurfaceAggregator` 依需要產出多 pass、`WgpuRenderer` 支援離屏中間紋理與 group `opacity`、`filter`、`mix-blend-mode`、`clip-path` 及多層 `border-radius` 交集 | **M–L** | G1（**可與 R1/W1/W2 平行**） | `compositor`、`protocol::viz`、`viz`、`paint` | 原 O2（G4 缺口） | M4 前置 |
+| **G2**（[RFC 0138](../0138-render-surfaces/README.md)，已接受） | Viz 多 `CompositorRenderPass` 離屏合成：`compositor` 新增 `EffectTree`、`protocol::viz` 支援 `RenderPassDrawQuad`、`SurfaceAggregator` 依需要產出多 pass、`WgpuRenderer` 支援離屏中間紋理與 group `opacity`、`filter`、`mix-blend-mode`、`clip-path` 及多層 `border-radius` 交集 | **M–L** | G1（**可與 R1/W1/W2 平行**） | `compositor`、`protocol::viz`、`viz`、`paint` | 原 O2（G4 缺口） | M4 前置 |
 
 ### 軌道 B：M3 後半（共用多 Local-Root 底座、`window.open`、COOP、`document.domain`、COI）
 

@@ -1,0 +1,152 @@
+# RFC 0138：compositor 的 render surface 和 Viz 的多個 render pass
+
+- 開始日期：2026-11-29
+- 狀態：👍 已接受：2026-11-29
+- 細節：`details.md`
+
+## 摘要
+
+compositor 照 cc 有一棵 effect tree，在需要的地方建 render surface（cc 的 `RenderSurfaceImpl`），每個 render surface 是 frame 裡的一個 render pass：先畫進一張離屏的 texture，再用 `CompositorRenderPassDrawQuad` 畫進外面的 pass。有了它，群組的 opacity、filter、`clip-path`、兩層以上的圓角、和 layer 及 document 都不軸對齊的 clip 底下的捲動容器和 canvas 也能成為 layer；Viz 的 aggregator 嵌入不能合併的 surface 時，讓它成為自己的 pass（圓角疊得起來、嵌入可以轉）。這是 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 `G2`，接在 [RFC 0137](../0137-layer-transforms/README.md)（`G1`）之後，`F2` 的 OOPIF 畫面建在它上面。五個設計的選擇在「已決定的事項」。
+
+## 動機
+
+現況（2026-11-29，`main` `7ceaf2a8`；完整的盤點在 `details.md` 的「現況」）：每個 frame 只有一個 render pass。
+
+- **paint**：effect 只有 opacity 和 `filter` 兩種，一律畫進所在的 layer（`SaveLayer`）。`can_be_layer` 不讓 effect 底下、`clip-path` 底下、兩層以上的圓角底下、和轉得和 layer 及 document 都不同的 clip 底下的捲動容器和 canvas 成為 layer。
+- **compositor**：沒有 effect tree，`SharedQuadState::opacity` 一直是 1；每個 frame 一個 render pass。
+- **Viz**：aggregator 只取每個 frame 的最後一個 pass；嵌入的 surface 的 quad 只帶得了一個圓角，子 surface 的 quad 有自己的圓角時，嵌入它的 quad 的圓角就被丟掉。`WgpuRenderer` 只畫最後一個 pass，沒有中間的 texture，shader 沒有 filter、mask 和 src-over 以外的混合。
+- **兩個畫錯的地方**：
+  - `position: fixed` 的盒子不經過 `can_be_layer`：在祖先的 opacity 或 filter 底下照樣自成一個 layer，群組被切成幾個 layer、各自做一次效果。和群組裡其他內容重疊的地方效果算兩次（2026-11-29 用 reftest 確認：opacity 0.5 的群組裡重疊的 20 px，每個通道差到 65）。
+  - Browser 在卡片的版面下給分頁 8 px 的圓角（嵌入的 surface 的 quad 的圓角）；分頁裡有圓角、碰到分頁的角的捲動容器，它的 quad 帶著自己的圓角，分頁的圓角就不見了，內容畫到圓角外面。RFC 0134 的實驗 6 在 iframe 上量到同樣的漏色（父 35 px、子 4 px）。
+
+所以這些捲動容器捲動時重新 paint、raster，這些 canvas 每次畫都重新 raster 頁面的 tile；`F2` 的 OOPIF 不能畫進父 frame 的 layer，在這些效果底下就畫不出來（RFC 0134 實驗 6）。
+
+**目標**
+
+1. compositor 有 effect tree，照 Blink 和 cc 的規則決定哪裡要 render surface；每個 render surface 一個 render pass。
+2. Viz 畫多個 render pass：`CompositorRenderPassDrawQuad` 帶矩陣、clip、圓角、opacity 和 filter；aggregator 照 Chromium 合併或保留嵌入的 surface 的 root pass。
+3. 群組的 opacity、filter、`clip-path`、兩層以上的圓角、和 layer 及 document 都不軸對齊的 clip（例如轉過又有圓角的捲動容器）底下的捲動容器和 canvas 成為 layer，畫出來和直接畫的一樣（reftest）。
+4. 上面兩個畫錯的地方畫對。
+
+**不在範圍內**
+
+- machopo 還沒有的 CSS：`mix-blend-mode`、`backdrop-filter`、`mask` 和 `mask-image`、`filter: url()`；`isolation` 的混合語意跟著 `mix-blend-mode`。
+- 讓 opacity、filter 本身成為 compositing reason（`will-change`、compositor 上的動畫，RFC 0049）；render pass 的快取（cc 的 `cache_render_pass`）。
+- 3D 的 transform、`perspective`。
+- OOPIF 的嵌合（`F2`）；Viz 的 partial swap（Viz 每個 frame 照舊整個重畫）。
+
+要解決的 `docs/limitations.md` 的限制：
+
+- 「Compositor、layer 和 input」：「`position: fixed` 的盒子在祖先的 `opacity` 或 `filter` 底下照樣自成一個 layer」、「有些捲動容器不會成為 layer」（有 opacity 的、clip 要 render surface 的）、「在兩層以上的圓角 clip 底下的捲動容器不成為 layer」、「這些捲動容器上的滾輪還是要等 main thread」裡不成為 layer 的那些。
+- 「Viz、GPU 和記憶體」：「每個 frame 只有一個 render pass。Viz 嵌入 surface 時，嵌入的矩陣只能是平移」，連同每個 quad 只帶得了一個圓角、分頁的圓角不見的那一段。
+- 「`<canvas>`」：畫布有 opacity、clip 畫不出來時不是自己的 layer。
+- 「`filter`」：「filter 底下不成為 compositor 的 layer」（filter 的動畫照舊在 main thread，RFC 0049）。
+
+## 設計概要
+
+對網頁的作者：
+
+- `opacity`、`filter`、`clip-path` 底下的捲動容器，和兩層圓角裡的捲動容器，捲動起來和其他的一樣順：JS 忙的時候照樣捲；`opacity: 0.5` 的 `<canvas>` 每次畫只換它的 texture。
+- 畫面照舊：群組的 opacity 是整個群組一起透明（重疊的地方不會比較深）；blur 和陰影照舊伸到盒子外面；`clip-path` 的邊照舊反鋸齒。
+
+對改 machopo 的人：
+
+- paint 照 Blink：effect 底下沒有要自成 layer 的東西時照舊畫進 layer（Blink 的 `DecompositeEffect`），有的時候交給 compositor 成為 effect node；compositor 畫不出來的 clip 由 paint 加一個合成的 effect（Blink 的 `SynthesizeCcEffectsForClipsIfNeeded`）。
+- compositor 的 `PropertyTrees` 多一棵 effect tree，layer 多一個 effect 的節點；`generate_compositor_frame` 照 render surface 產生多個 pass，最外面的是 root。
+- `protocol::viz::Material::RenderPass`：畫另一個 pass 的 quad（Viz 的 `CompositorRenderPassDrawQuad`）。
+
+## 詳細設計
+
+開始時要改的地方在 `details.md` 的「現況」；五個選擇的理由在「已決定的事項」，比較在 `details.md` 的「選項的比較」。
+
+### paint：哪些 effect 交給 compositor
+
+- **effect node**：layerize 決定好 layer 之後，照 Blink 的 `Layerizer::DecompositeEffect`：effect 底下的 chunk 都在同一個 layer、那個 layer 不是要自成 layer 的（canvas、捲動容器的內容、fixed、sticky）時，照舊畫進 layer（`SaveLayer`）；其他的成為 compositor 的 effect node（opacity、filter、它的空間和 output clip）。layer 的 property tree state 多一個 effect（它所在、最內層交給 compositor 的那個），比它更內層的照舊畫進 layer。
+- **合成的 effect**（Blink 的 `SynthesizeCcEffectsForClipsIfNeeded`）：layer 的 clip 鏈裡 compositor 自己畫不出來的 clip，由 paint 在那裡加一個 effect node：
+  - 兩層以上的圓角：最內層的照舊放進 quad 的 `rounded_clip`，外面的每一層一個 effect，它的 render surface 的 quad 帶那個圓角（Blink 的 `ForceRenderSurfaceIfSyntheticRoundedCornerClip`）。
+  - 矩形的 clip，和 layer 及 document 都不軸對齊：一個 effect，render surface 在那個 clip 的空間（cc 的 `kClipAxisAlignment`），clip 在那裡是 scissor。
+  - `clip-path`，和不在 document 的軸上的圓角：一個 effect，render surface 裡最後畫一個 mask layer（已決定的事項第 4 條）。
+- **`can_be_layer`** 只剩「空間沒被壓扁」；canvas 和 sticky 盒子跟著。fixed 盒子在 effect 底下時，那個 effect 交給 compositor（它底下有兩個以上的 layer），所以群組畫對了。
+- **hit test**：opacity 和 filter 不影響 hit test。`clip-path` 和圓角底下的捲動容器成為 layer 之後，compositor 的滾輪範圍照舊用 clip 的外框（和現在一個圓角的一樣），frame 的歸屬照舊標成不知道。
+
+### compositor：effect tree 和 render surface
+
+- **effect tree**（cc 的 `EffectTree`、`EffectNode`）：opacity、filter、空間（transform node）、output clip、合成的圓角或 mask，和 `render_surface_reason`。`renderer` 的 `compositing.rs` 照抄 paint 的。
+- **哪些 effect 有 render surface**（已決定的事項第 2 條）：照 Blink 的 `RenderSurfaceReasonForEffect` 和 `UpdateConditionalRenderSurfaceReasons`：filter、mask、合成的圓角和軸對齊一定有；opacity 只在它控制兩個以上的 layer 或 render surface 時有，只控制一個時把它乘進那個 layer 的 quad 的 opacity（cc 的 `LayerDrawOpacity`）。
+- **render surface 的空間和大小**（cc 的 `RenderSurfaceImpl`）：在 effect 的空間，乘上它到 target 的兩個縮放分量（和 tile 的 raster 比例同一個算法），剩下的轉動和 skew 放在 render pass 的 quad 的矩陣裡。範圍是它裡面的 layer 和 render surface 看得到的範圍的聯集，裁到它的 clip、照 filter 擴大，最多是 texture 的上限（cc 的 `CalculateContentRectFromAccumulatedContentRect`）。
+- **frame**：每個 render surface 一個 `CompositorRenderPass`，裡面的 layer 的 quad 的矩陣到那個 surface 的空間；render surface 的 quad 放進外面的 pass，帶它的矩陣、clip、圓角和 opacity、filter。pass 照「裡面的先」排，root 在最後。
+- **damage**：每個 render surface 一份（cc 的 `DamageTracker`），會移動像素的 filter（blur、陰影）照它伸出去的範圍擴大（cc 的 `FilterOperations::MapRect`）。
+- **clip**：layer 到它所在的 render surface 之間的 clip 照 RFC 0137 的分類畫在那個 pass 裡；render surface 外面的 clip 由它的 quad 帶。
+
+### protocol::viz
+
+- `Material::RenderPass { render_pass_id, filters, filters_scale, ... }`（Viz 的 `CompositorRenderPassDrawQuad`）：`rect` 是那個 pass 的範圍，`SharedQuadState` 的矩陣、clip、圓角和 opacity 照舊；filter 是 `compositor_paint::ImageFilter` 那一套（color matrix、blur、陰影，和它們串起來）在 Viz 的版本。
+- `SharedQuadState` 加一個混合的方式（`SrcOver`、`DstIn`；mask layer 用，已決定的事項第 4 條）。
+- `CompositorFrame::check`：pass 的 id 不重複；render pass 的 quad 只指到排在它前面的 pass（沒有環）；filter 的數是有限的。
+- render pass 的記憶體（已決定的事項第 5 條）：Viz 照每個 client 的 root pass 限制它的非 root 的 pass 的總面積。
+
+### Viz
+
+- **aggregator**：子 surface 的每個 pass 都留著，id 換成 Viz 自己的、跨 frame 不變（Chromium 的 `ResolvedFrameData`）；子 surface 的 root pass 照 Chromium 的 `CanPotentiallyMergePass`、`CanMergeMaskFilterInfo` 判斷：opacity 是 1、矩陣保持軸對齊、圓角疊得起來時合併進嵌入它的 pass（和現在一樣），不然成為自己的 pass，由一個 render pass 的 quad 帶嵌入的矩陣、clip、圓角和 opacity。分頁的圓角和分頁裡的圓角因此疊得起來，轉過、縮放的嵌入也畫得對。
+- **`WgpuRenderer`**：pass 依序畫，非 root 的畫進 Viz 自己的 texture（大小取到 64 的倍數、照 id 跨 frame 留著，pass 不在了就放掉，Chromium 的 `CalculateTextureSizeForRenderPass`、`UpdateRenderPassTextures`），root 畫進輸出。render pass 的 quad 用雙線性取樣那張 texture，fragment shader 裡做 color matrix、opacity、圓角和邊的反鋸齒；blur 和陰影多畫幾次（已決定的事項第 3 條）；mask layer 用 `DstIn` 的 pipeline。
+
+### 測試
+
+- **單元測試**：paint 的 layerize（哪些 effect 交給 compositor、合成的 effect）；compositor 的 effect tree、render surface 的理由、範圍、damage；`protocol::viz` 的 `check`（id、環、filter）；aggregator 的合併和不合併、id 的對應。
+- **像素測試**：`WgpuRenderer` 的 offscreen 測試：render pass 的 quad（矩陣、圓角、opacity）、每一種 filter、`DstIn`、記憶體的上限。
+- **reftest**：每一種效果底下的捲動容器和 canvas 成為 layer 時，和直接畫的一樣；fixed 盒子在 opacity 群組裡；先找 WPT 的 `css/filter-effects/`、`css/css-masking/`、`css/compositing/` 有沒有涵蓋。
+- **端對端**：main thread 忙的時候，opacity、filter、`clip-path` 底下的捲動容器照樣捲。
+- **情境**：Browser 的卡片版面下，分頁的圓角在有圓角的捲動容器上照樣裁得到（視窗那一層）。
+- **mutation test**：每一段的新行為。
+- **效能**：`bench.py raster` 和 `base::census` 看 render pass 的 texture 和 blur 的成本。
+
+### 分階段
+
+分成四段（每段再怎麼分，開始前再決定）：
+
+1. **Viz 會畫多個 render pass**：protocol 的 render pass 的 quad 和檢查、`WgpuRenderer` 的 pass 和 texture、記憶體的上限、aggregator 的合併和不合併。compositor 照舊一個 pass；分頁的圓角和轉過的嵌入畫對了。
+2. **compositor 的 effect tree 和 render surface**：paint 交出 opacity 的 effect、合成兩層以上的圓角和不軸對齊的 clip 的 effect；fixed 盒子畫對了。
+3. **filter**：Viz 的 color matrix、blur、陰影，damage 和範圍照 filter 擴大；paint 交出 filter 的 effect。
+1. **`clip-path` 和不在 document 的軸上的圓角**：mask layer 和 `DstIn`。
+
+## 缺點
+
+- 每個 render surface 多一張離屏的 texture 和一次畫；blur 和陰影再多幾次。
+- filter 有兩份實作：raster（vello_cpu）和 Viz（WGSL），結果要對得上（reftest 允許的差）。
+- Viz 多一種要管的 GPU 記憶體（render pass 的 texture）。
+- mask layer 多 raster 一個 picture layer。
+- paint、compositor、Viz 三邊都多一層邏輯（哪些 effect 交出去、哪裡有 render surface、pass 的合併）。
+
+## 理由和其他做法
+
+照 Chromium 的分法：Blink 決定哪些 effect 交給 compositor、哪裡要合成的 effect（它知道 layer 是怎麼切的），cc 照 effect tree 建 render surface，Viz 只畫 pass 和合併嵌入的 surface。RFC 0137 已經讓不用 render surface 就畫得出來的那些成為 layer（一個圓角、和 layer 軸對齊的 clip），這份補上要 render surface 的。各題的比較在 `details.md` 的「選項的比較」。
+
+不做的話：這些效果底下的捲動容器和 canvas 照舊每次重新 paint 和 raster；fixed 盒子在 effect 底下和分頁的圓角照舊畫錯；`F2` 的 OOPIF 在這些效果底下畫不出來（RFC 0135 的決策 3）。
+
+和 RFC 0049（compositor 的動畫，草稿）：它要的 effect tree 由這份做，0049 只剩動畫本身和讓 opacity、filter 成為 compositing reason。
+
+## 先例
+
+- **Chromium**：Blink 的 `PaintArtifactCompositor`（`Layerizer::DecompositeEffect`）、`PropertyTreeManager`（`RenderSurfaceReasonForEffect`、`UpdateConditionalRenderSurfaceReasons`、`SynthesizeCcEffectsForClipsIfNeeded`、`EmitClipMaskLayer`）；cc 的 `EffectTree`、`RenderSurfaceImpl`、`DamageTracker`、`FilterOperations`；Viz 的 `CompositorRenderPassDrawQuad`、`SurfaceAggregator`（`CanPotentiallyMergePass`、`CanMergeMaskFilterInfo`）、`ResolvedFrameData`、`DirectRenderer`（`CalculateTextureSizeForRenderPass`、`CanSkipRenderPass`）、`SkiaRenderer`（`UpdateRenderPassTextures`、`CalculateRPDQParams`）。細節和引用在 `details.md` 的「Chromium 的對照」。
+- **Gecko**：WebRender 的 picture（stacking context 需要時是一個離屏的 surface）、`ClipChain` 需要時的 clip mask。
+- **vello**：`vello_common` 的 decimated Gaussian blur（raster 的 blur 用的，Viz 的 blur 可以照同一個規劃）。
+
+## 已決定的事項
+
+1. **範圍：machopo 已經有、要 render surface 才畫得出的效果都做（R1）**（2026-11-29，使用者決定）：群組的 opacity、filter（machopo 有的十個函式）、`clip-path`、兩層以上的圓角、和 layer 及 document 都不軸對齊的 clip 底下的內容可以成為 layer，aggregator 不能合併的 surface 成為自己的 pass；fixed 盒子在 effect 底下、分頁的圓角這兩個畫錯的地方一起畫對。理由：這是路線圖的 `G2`，`F2` 的 OOPIF 不能退回畫進父 frame 的 layer，在任何 machopo 支援的效果底下都要畫得出；Chromium 在這些效果底下都用 render surface。不選先做一半（R2：render pass、opacity、圓角、軸對齊，filter 和 `clip-path` 下一份；小一半，但 `F2` 之前還是要補）；不選加上 `mix-blend-mode`（R3：machopo 還沒有這個 CSS，style、paint、raster、Viz 都要加，還有 Blink 對混合的 decomposite 規則，是自己一份 RFC 的量；`backdrop-filter`、`mask-image` 也一樣，之後各自建在這份的 render surface 上）。
+2. **哪些 effect 有 render surface：照 Blink 和 cc，opacity 是有條件的（E1）**（2026-11-29，使用者決定）：paint 照 Blink 的 `DecompositeEffect`，effect 底下沒有要自成 layer 的東西時照舊畫進 layer，有的時候交給 compositor；交給 compositor 的 effect，filter、mask、合成的圓角和軸對齊一定有 render surface，opacity 只在控制兩個以上的 layer 或 render surface 時有，只控制一個時乘進那個 layer 的 quad 的 opacity（Blink 的 `UpdateConditionalRenderSurfaceReasons`：「controls less than two composited layers or render surfaces」，cc 的 `LayerDrawOpacity`）。兩者畫出來一樣：同一個 layer 的 quad 不互相重疊（tile 的邊框只拿來取樣、不畫出來），群組的 opacity 就是每個 quad 的。代價是 layerize 之後數每個 effect 底下的 layer（commit 時走過 layer 一次）。不選一律有 render surface（E2：程式少一段，但 `opacity: 0.5` 的 canvas、只控制一個 layer 的 opacity 每個 frame 多一張 texture 和一次畫，和 Chromium 不同）。
+3. **filter 都在 Viz 做，blur 照 vello 的 decimated blur（V1）**（2026-11-29，使用者決定）：machopo 的十個 `filter` 函式都由 Viz 套在 render pass 的 texture 上：color matrix（brightness、contrast、grayscale、hue-rotate、invert、opacity、saturate、sepia）在 render pass 的 quad 的 fragment shader 裡乘，連續的幾個先在 CPU 上乘成一個；blur 照 raster 用的 vello 的步驟在 WGSL 裡做（`vello_common` 的 `plan_decimated_blur` 算出縮小幾次和 kernel：[1,3,3,1]/8 的縮小直到 σ ≤ 2、最多 13 個 tap 的分離 kernel、再放大，中間是 8 位元的 premultiplied RGBA，和 vello_cpu 一樣），陰影是 alpha 模糊、上色、移動，再把原本的畫在上面。會移動像素的 filter 讓 damage 和 render surface 的範圍往外擴大（cc 的 `FilterOperations::MapRect`、`ExpandRect`）。blur 在 render surface 自己的空間裡做、轉動留給它的 quad 的矩陣（和 Chromium 一樣，合乎 filter 在元素的座標裡算）；raster 對轉過的 blur 是近似（vello 丟掉矩陣的斜向項），轉過的 blur 兩邊差一點，reftest 容許。Chromium 的 filter 也都在 Viz（`RenderSurfaceFilters::BuildImageFilter` 串成 Skia 的 image filter，Skia 的 GPU blur 在 σ 大時也先縮小）。不選只有 color matrix（V2：不必擴大 damage 和範圍，但 `F2` 前還是要做，blur 底下的捲動容器照舊重新 raster）；不選不縮小的 Gaussian（V3：`blur(20px)` 在 2x 是 241 個 tap、每個像素兩個方向 482 次取樣，大的 blur 每個 frame 都慢，和 raster 也對不上）。
+4. **`clip-path` 和不在 document 的軸上的圓角用 mask layer（C1）**（2026-11-29，使用者決定）：照 Blink 的 `SynthesizeCcEffectsForClipsIfNeeded` 和 `EmitClipMaskLayer`：paint 在那個 clip 合成一個 effect，它的 render surface 裁到 clip 的外框，裡面最後加一個 mask layer（填滿 clip 的路徑或那個圓角矩形的 picture layer，照一般的 tile raster）；Viz 用 `DstIn` 混合畫它（目的地乘上 mask 的 alpha）。邊的反鋸齒和直接畫的同一套（都是 vello），mask 只 raster 一次、捲動時不動，完全在裡面和完全在外面的 tile 是單色、不佔 texture；Viz 只多一種 blend state。`clip-path` 剛好是軸對齊的圓角矩形（`inset(... round ...)`）時，paint 把它當成圓角的 clip（Blink 的 `MaybeConvertToFloatRoundedRect`），走 shader 的圓角、不用 mask layer。不選 Viz 自己畫路徑（C2：Viz 要有路徑的三角化和反鋸齒，邊和 vello 不同，protocol 多一種不可信的幾何）；不選照舊不成為 layer（C3：違反第 1 條，`F2` 的 OOPIF 在 `clip-path` 底下畫不出）。
+
+5. **render pass 的記憶體：照 Chromium 留著和重用，再加每個 client 的上限（M1）**（2026-11-29，使用者決定）：非 root 的 pass 的 texture 寬高取到 64 的倍數、夾到 texture 的上限、照 Viz 的 id 跨 frame 留著，這個 frame 沒有的放掉（Chromium 的 `CalculateTextureSizeForRenderPass`、`UpdateRenderPassTextures`）；每個 client 的 frame 的非 root 的 pass 加起來最多是它的 root pass 的 k 倍，超過的 pass 不畫（畫它的 quad 什麼都不畫）、記一筆 log，aggregator 不合併時建的 pass 算嵌入它的 client 的。k 在第 1 段暫定 8（4K、2x 的視窗約 265 MB），量過 `tests/sites/` 的網站和 `about:demo` 再定。blur 的中間 texture 是暫時的，用完還回現有的 texture pool。理由：pass 的數量和大小由不可信的 renderer 決定；Chromium 的 GPU 在自己的 process，記憶體不夠時那個 process 結束、Browser 再開一個，所以 Chromium 沒有這個上限，machopo 的 GPU 在 Browser 裡（RFC 0123：renderer 送什麼都不能讓 Browser 結束）；正常的頁面的 render surface 裁到看得到的範圍，碰不到上限，上限跟著視窗的大小和裝置比例長。不選算進 shared image 的預算（M2：renderer 分配 tile 時不知道 pass 要多少，tile 用滿預算時正常的頁面的 pass 也畫不出來；Chromium 的 cc 也不把 render surface 算進 tile 的預算）；不選沒有上限（M3：一個 renderer 可以要 1024 張 8192² 的 texture，GPU 的記憶體不夠時所有的分頁和 Browser 的 UI 都受影響）。
+
+## 待決定
+
+無（「分階段」的每一段開始前，再決定那一段的事）。
+
+## 之後的可能
+
+- `mix-blend-mode`、`backdrop-filter`、`mask-image`（各自的 RFC，建在這份的 render surface 上）。
+- RFC 0049：opacity、filter 的動畫在 compositor 上跑，effect tree 的值在 impl thread 上改。
+- render pass 的快取、Viz 的 partial swap。
+- `F2`：OOPIF 的 surface 嵌在任何效果底下。
