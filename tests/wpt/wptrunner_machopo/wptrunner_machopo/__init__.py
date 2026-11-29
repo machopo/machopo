@@ -17,7 +17,7 @@ import re
 
 # machopo's rules for WPT's domains: `nonexistent` ones don't resolve, the
 # others are this machine, where wptserve listens.
-HOST_RESOLVER_RULES = "MAP nonexistent.*.test ^NOTFOUND, MAP *.test 127.0.0.1"
+HOST_RESOLVER_RULES = "MAP nonexistent.*.test ^NOTFOUND, MAP *.test 127.0.0.1, MAP *.test. 127.0.0.1"
 
 # What machopodriver prints once it listens: `machopodriver listening on 127.0.0.1:N`.
 LISTENING = re.compile(r"machopodriver listening on \S+:(\d+)\s*$")

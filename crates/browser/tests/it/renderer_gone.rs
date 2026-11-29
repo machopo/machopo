@@ -111,6 +111,7 @@ fn a_pages_traversal_goes_with_its_renderer_and_the_browsers_goes_on() {
     web_contents.on_renderer_message(&RendererHostMsg::GoToEntryAtOffset {
         frame: web_contents.devtools_frame_token(),
         offset: -1,
+        has_user_activation: false,
     });
     let id = web_contents.latest_navigation_id();
     assert!(web_contents.is_navigating(id));

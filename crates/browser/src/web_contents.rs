@@ -298,6 +298,10 @@ struct Asked {
     /// A page asked for it (`BeginNavigation`, or `history.back()` and
     /// the like), not the browser.
     renderer_initiated: bool,
+    /// Whether the initiating page had transient user activation
+    /// (`Sec-Fetch-User`). Browser-initiated navigations (neither
+    /// `renderer_initiated` nor `opener`) get `?1` regardless.
+    has_user_activation: bool,
 }
 
 /// What launches this tab's renderers.
@@ -367,6 +371,9 @@ pub struct OpenUrlParams {
     /// document's flags, unless they let its windows escape them
     /// (`allow-popups-to-escape-sandbox`).
     sandbox: protocol::sandbox::SandboxFlags,
+    /// Whether the opening page had transient user activation
+    /// (`OpenURLParams::user_gesture` / `Sec-Fetch-User`).
+    has_user_activation: bool,
 }
 
 /// The longest title a tab takes, in characters (Chromium's
@@ -641,6 +648,7 @@ impl WebContents {
             NavigationType::NewEntry,
             Asked {
                 opener: Some(params.initiator.clone()),
+                has_user_activation: params.has_user_activation,
                 ..Asked::default()
             },
         );
@@ -708,7 +716,7 @@ impl WebContents {
     /// (Chromium's `NavigateToExistingPendingEntry` drops it so). After a
     /// crash, the main frame loads it. False if there is no such entry.
     pub fn go_to_offset(&mut self, offset: isize) -> bool {
-        self.traverse(offset, false, None)
+        self.traverse(offset, false, false, None)
     }
 
     /// [`go_to_offset`](Self::go_to_offset), as the page asked if
@@ -717,6 +725,7 @@ impl WebContents {
         &mut self,
         offset: isize,
         renderer_initiated: bool,
+        has_user_activation: bool,
         sandboxed: Option<FrameToken>,
     ) -> bool {
         let Some(index) = self.controller.index_for_offset(offset) else {
@@ -761,6 +770,7 @@ impl WebContents {
             if load == HistoryLoad::DifferentDocument {
                 let asked = Asked {
                     renderer_initiated,
+                    has_user_activation,
                     ..Asked::default()
                 };
                 self.history_load(frame, index, url, asked);
@@ -825,6 +835,7 @@ impl WebContents {
         devtools_initiator: Option<&str>,
         history_in_new_child_frame: bool,
         load_flags: LoadFlags,
+        has_user_activation: bool,
     ) {
         if !self.frame_tree.contains(frame) {
             return self.received_bad_message(BadMessageReason::NavigationOfUnknownFrame);
@@ -843,6 +854,7 @@ impl WebContents {
             load_flags,
             renderer_initiated: true,
             opener: None,
+            has_user_activation,
         };
         // A new child frame of a document back or forward loaded: what the
         // session history has for it in the entry its parent's document is
@@ -969,6 +981,7 @@ impl WebContents {
         url: &str,
         disposition: WindowOpenDisposition,
         new_window: bool,
+        has_user_activation: bool,
     ) {
         let Some(origin) = self.frame_tree.committed_origin(initiator) else {
             return self.received_bad_message(BadMessageReason::NavigationByUnknownFrame);
@@ -1000,6 +1013,7 @@ impl WebContents {
             disposition,
             initiator: origin,
             sandbox,
+            has_user_activation,
         });
     }
 
@@ -1348,7 +1362,8 @@ impl WebContents {
         if let Some(opener) = asked.opener.as_ref().filter(|_| asked.initiator.is_none()) {
             trusted.initiator = Some(crate::frame_tree::serialize_origin(&opener.origin));
         }
-        trusted.has_user_activation = !asked.renderer_initiated && asked.opener.is_none();
+        trusted.has_user_activation =
+            asked.has_user_activation || (!asked.renderer_initiated && asked.opener.is_none());
         request.trusted = Some(trusted);
         request.load_flags = navigation_load_flags(navigation_type).union(asked.load_flags);
         // DevTools' cache disabled: past it, whatever the navigation
@@ -2354,7 +2369,11 @@ impl WebContents {
                     self.history_load(frame, index, url, Asked::default());
                 }
             }
-            RendererHostMsg::GoToEntryAtOffset { frame, offset } => {
+            RendererHostMsg::GoToEntryAtOffset {
+                frame,
+                offset,
+                has_user_activation,
+            } => {
                 if !self.frame_tree.contains(*frame) {
                     return self.received_bad_message(BadMessageReason::NavigationByUnknownFrame);
                 }
@@ -2366,7 +2385,12 @@ impl WebContents {
                     .frame_tree
                     .sandbox(*frame)
                     .contains(protocol::sandbox::SandboxFlags::TOP_NAVIGATION);
-                self.traverse(*offset as isize, true, sandboxed.then_some(*frame));
+                self.traverse(
+                    *offset as isize,
+                    true,
+                    *has_user_activation,
+                    sandboxed.then_some(*frame),
+                );
             }
             RendererHostMsg::NavigationCancellationWindowEnded { ids } => {
                 self.cancellation_windows_ended(ids);
@@ -2392,6 +2416,7 @@ impl WebContents {
                 devtools_initiator,
                 history_in_new_child_frame,
                 load_flags,
+                has_user_activation,
             } => self.begin_renderer_navigation(
                 *frame,
                 *initiator,
@@ -2400,13 +2425,21 @@ impl WebContents {
                 devtools_initiator.as_deref(),
                 *history_in_new_child_frame,
                 *load_flags,
+                *has_user_activation,
             ),
             RendererHostMsg::OpenUrl {
                 initiator,
                 url,
                 disposition,
                 new_window,
-            } => self.open_url(*initiator, url, *disposition, *new_window),
+                has_user_activation,
+            } => self.open_url(
+                *initiator,
+                url,
+                *disposition,
+                *new_window,
+                *has_user_activation,
+            ),
             // The embedder shows it.
             RendererHostMsg::SetCursor(_)
             | RendererHostMsg::TakeFocus { .. }

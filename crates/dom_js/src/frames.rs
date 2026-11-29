@@ -478,9 +478,15 @@ pub(crate) fn navigate_child(
         .then(|| crate::state::capture_stack(scope))
         .flatten();
     let (state, _) = scope.state_mut();
-    let document = state.dom.read(|cx| {
-        cx.content_document(owner.get(cx.gc))
-            .map(|document| cx.node_id(document))
+    let (document, has_user_activation) = state.dom.read(|cx| {
+        let owner = owner.get(cx.gc);
+        let owner_document = cx.document_of(owner);
+        (
+            cx.content_document(owner)
+                .map(|document| cx.node_id(document)),
+            cx.window_of(owner_document)
+                .is_some_and(|window| cx.has_transient_activation(window)),
+        )
     });
     let frame = document.and_then(|document| state.frames.of_document(document))?;
     let (id, parent, initial, frame_document) = (
@@ -502,6 +508,7 @@ pub(crate) fn navigate_child(
         navigation: &navigation,
         here: here.is_some(),
         stack: stack.as_deref(),
+        has_user_activation,
     };
     let begin_id = state
         .frames
@@ -569,10 +576,13 @@ pub(crate) fn navigate(
     navigation: dom::FrameNavigation,
 ) {
     let (state, _) = scope.state_mut();
-    let (id, by) = state.dom.read(|cx| {
+    let (id, by, has_user_activation) = state.dom.read(|cx| {
+        let initiator = initiator.get(cx.gc);
         (
             cx.node_id(document.get(cx.gc)),
-            cx.node_id(initiator.get(cx.gc)),
+            cx.node_id(initiator),
+            cx.window_of(initiator)
+                .is_some_and(|window| cx.has_transient_activation(window)),
         )
     });
     let Some(frame) = state.frames.of_document(id).map(|frame| frame.id) else {
@@ -590,6 +600,7 @@ pub(crate) fn navigate(
         top: frame == TOP,
         document,
         navigation: &navigation,
+        has_user_activation,
     };
     let begin_id = state
         .frames

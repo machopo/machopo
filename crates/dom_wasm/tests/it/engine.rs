@@ -511,7 +511,7 @@ fn an_events_handle_in_the_guests_own_dispatch_is_its_for_the_call_only() {
 /// What a `FrameClient` was told of navigations, in order; each to
 /// another document numbered 7.
 #[derive(Clone, Default)]
-struct Navigations(Rc<RefCell<Vec<String>>>);
+struct Navigations(Rc<RefCell<Vec<(String, bool)>>>);
 
 impl dom_api::FrameClient for Navigations {
     fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
@@ -521,7 +521,9 @@ impl dom_api::FrameClient for Navigations {
     fn frame_detached(&mut self, _: dom_api::FrameToken) {}
 
     fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
-        self.0.borrow_mut().push(format!("{:?}", asked.navigation));
+        self.0
+            .borrow_mut()
+            .push((format!("{:?}", asked.navigation), asked.has_user_activation));
         matches!(asked.navigation, dom::FrameNavigation::To { .. }).then_some(7)
     }
 
@@ -557,7 +559,10 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
     page.engine.perform_microtask_checkpoint();
     assert_eq!(
         *told.0.borrow(),
-        ["To { url: \"https://page.test/next\", replace: false }"]
+        [(
+            "To { url: \"https://page.test/next\", replace: false }".to_owned(),
+            false
+        )]
     );
     // Booked on the frame as it went, till the host takes it.
     let top = page.engine.top_frame();
@@ -578,4 +583,26 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
         Some(7)
     );
     assert!(page.engine.navigation(top).is_none());
+
+    // Once the document's window has transient activation, `has_user_activation` is true.
+    page.engine.dom_mut().mutate(|cx| {
+        let doc = document.get(cx.gc);
+        let window = cx.window_of(doc).expect("main window");
+        cx.notify_activation(window);
+        cx.request_navigation(
+            doc,
+            dom::FrameNavigation::To {
+                url: "https://page.test/activated".into(),
+                replace: false,
+            },
+        );
+    });
+    page.engine.perform_microtask_checkpoint();
+    assert_eq!(
+        told.0.borrow().last().cloned(),
+        Some((
+            "To { url: \"https://page.test/activated\", replace: false }".to_owned(),
+            true
+        ))
+    );
 }

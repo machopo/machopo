@@ -3697,6 +3697,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     url: url.clone(),
                     disposition,
                     new_window: *new_window,
+                    has_user_activation: asked.has_user_activation,
                 });
                 return None;
             }
@@ -3707,6 +3708,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     let _ = self.to_browser.send(RendererHostMsg::GoToEntryAtOffset {
                         frame,
                         offset: *delta,
+                        has_user_activation: asked.has_user_activation,
                     });
                 }
                 return None;
@@ -3739,6 +3741,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             devtools_initiator: None,
             history_in_new_child_frame: false,
             load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation: asked.has_user_activation,
         });
         self.end_cancellation_window_after_task(id);
         Some(id)
@@ -3805,6 +3808,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                 dom,
             ),
             load_flags: child_navigation_load_flags(asked.owner, dom),
+            has_user_activation: asked.has_user_activation,
         });
         self.end_cancellation_window_after_task(id);
         Some(id)

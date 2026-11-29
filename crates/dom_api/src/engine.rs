@@ -269,6 +269,10 @@ pub struct ChildNavigationAsked<'a> {
     /// The stack of the script that asked, if the DOM wants requests'
     /// stacks (`Dom::request_stacks_wanted`) and script ran.
     pub stack: Option<&'a str>,
+    /// Whether the parent document's window had transient user activation
+    /// (HTML's `has transient activation`, read without consuming), for
+    /// Fetch Metadata's `Sec-Fetch-User`.
+    pub has_user_activation: bool,
 }
 
 /// A navigation script asked for, as the engine tells its host's
@@ -285,6 +289,10 @@ pub struct NavigationAsked<'a> {
     /// The document it shows now.
     pub document: &'a dom::NodeRoot,
     pub navigation: &'a dom::FrameNavigation,
+    /// Whether the initiating document's window had transient user activation
+    /// (HTML's `has transient activation`, read without consuming), for
+    /// Fetch Metadata's `Sec-Fetch-User`.
+    pub has_user_activation: bool,
 }
 
 /// Where a `fetch()` comes from, as the engine knows it as it is sent:

@@ -159,7 +159,14 @@ impl ScriptHost for Host<'_> {
     /// submitted, a fragment gone to): the host told, its client at once
     /// (`FrameClient::navigate`), then as the call ends.
     fn navigate(&mut self, document: &NodeRoot, _: &NodeRoot, navigation: dom::FrameNavigation) {
-        let id = self.dom().read(|cx| cx.node_id(document.get(cx.gc)));
+        let (id, has_user_activation) = self.dom().read(|cx| {
+            let document = document.get(cx.gc);
+            (
+                cx.node_id(document),
+                cx.window_of(document)
+                    .is_some_and(|window| cx.has_transient_activation(window)),
+            )
+        });
         if self.top != Some(id) {
             return;
         }
@@ -170,6 +177,7 @@ impl ScriptHost for Host<'_> {
             top: true,
             document,
             navigation: &navigation,
+            has_user_activation,
         };
         let dom = self.dom.as_ref().expect("the DOM, outside a guest's turn");
         let begin_id = self

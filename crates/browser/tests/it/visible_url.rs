@@ -88,6 +88,7 @@ pub(crate) fn page_navigates(web_contents: &mut WebContents, begin_id: u64, url:
         devtools_initiator: None,
         history_in_new_child_frame: false,
         load_flags: Default::default(),
+        has_user_activation: false,
     });
 }
 

@@ -1,0 +1,321 @@
+# Stage 2's mutants (page-initiated `has_user_activation` propagation through
+# `dom_js`, `dom_wasm`, `renderer`, and `browser`):
+# `python3 scripts/test.py mutate rfcs/0132-fetch-metadata/mutants-2.toml`.
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "loaders::page_navigations_propagate_user_activation"]
+timeout = 1200
+
+[[mutant]]
+name = "dom_js navigate_child drops has_user_activation"
+file = "crates/dom_js/src/frames.rs"
+from = '''    let asked = dom_api::ChildNavigationAsked {
+        frame: token,
+        parent: parent.and_then(|parent| state.frames.token(parent)),
+        owner,
+        document: &frame_document,
+        initial,
+        navigation: &navigation,
+        here: here.is_some(),
+        stack: stack.as_deref(),
+        has_user_activation,
+    };'''
+to = '''    let asked = dom_api::ChildNavigationAsked {
+        frame: token,
+        parent: parent.and_then(|parent| state.frames.token(parent)),
+        owner,
+        document: &frame_document,
+        initial,
+        navigation: &navigation,
+        here: here.is_some(),
+        stack: stack.as_deref(),
+        has_user_activation: false,
+    };'''
+
+[[mutant]]
+name = "dom_js navigate_child always sets has_user_activation"
+file = "crates/dom_js/src/frames.rs"
+from = '''    let asked = dom_api::ChildNavigationAsked {
+        frame: token,
+        parent: parent.and_then(|parent| state.frames.token(parent)),
+        owner,
+        document: &frame_document,
+        initial,
+        navigation: &navigation,
+        here: here.is_some(),
+        stack: stack.as_deref(),
+        has_user_activation,
+    };'''
+to = '''    let asked = dom_api::ChildNavigationAsked {
+        frame: token,
+        parent: parent.and_then(|parent| state.frames.token(parent)),
+        owner,
+        document: &frame_document,
+        initial,
+        navigation: &navigation,
+        here: here.is_some(),
+        stack: stack.as_deref(),
+        has_user_activation: true,
+    };'''
+
+[[mutant]]
+name = "dom_js navigate reads target document activation instead of initiator"
+file = "crates/dom_js/src/frames.rs"
+from = '''    let (id, by, has_user_activation) = state.dom.read(|cx| {
+        let initiator = initiator.get(cx.gc);
+        (
+            cx.node_id(document.get(cx.gc)),
+            cx.node_id(initiator),
+            cx.window_of(initiator)
+                .is_some_and(|window| cx.has_transient_activation(window)),
+        )
+    });'''
+to = '''    let (id, by, has_user_activation) = state.dom.read(|cx| {
+        let target = document.get(cx.gc);
+        let initiator = initiator.get(cx.gc);
+        (
+            cx.node_id(target),
+            cx.node_id(initiator),
+            cx.window_of(target)
+                .is_some_and(|window| cx.has_transient_activation(window)),
+        )
+    });'''
+
+[[mutant]]
+name = "dom_js navigate drops has_user_activation"
+file = "crates/dom_js/src/frames.rs"
+from = '''    let asked = dom_api::NavigationAsked {
+        frame: state.frames.token(frame),
+        initiator: state.frames.token(initiator),
+        top: frame == TOP,
+        document,
+        navigation: &navigation,
+        has_user_activation,
+    };'''
+to = '''    let asked = dom_api::NavigationAsked {
+        frame: state.frames.token(frame),
+        initiator: state.frames.token(initiator),
+        top: frame == TOP,
+        document,
+        navigation: &navigation,
+        has_user_activation: false,
+    };'''
+
+[[mutant]]
+name = "dom_js navigate always sets has_user_activation"
+file = "crates/dom_js/src/frames.rs"
+from = '''    let asked = dom_api::NavigationAsked {
+        frame: state.frames.token(frame),
+        initiator: state.frames.token(initiator),
+        top: frame == TOP,
+        document,
+        navigation: &navigation,
+        has_user_activation,
+    };'''
+to = '''    let asked = dom_api::NavigationAsked {
+        frame: state.frames.token(frame),
+        initiator: state.frames.token(initiator),
+        top: frame == TOP,
+        document,
+        navigation: &navigation,
+        has_user_activation: true,
+    };'''
+
+[[mutant]]
+name = "dom_wasm navigate drops has_user_activation"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        let asked = dom_api::NavigationAsked {
+            frame: self.main_token,
+            initiator: self.main_token,
+            top: true,
+            document,
+            navigation: &navigation,
+            has_user_activation,
+        };'''
+to = '''        let asked = dom_api::NavigationAsked {
+            frame: self.main_token,
+            initiator: self.main_token,
+            top: true,
+            document,
+            navigation: &navigation,
+            has_user_activation: false,
+        };'''
+test = ["cargo", "test", "-q", "-p", "dom_wasm", "--test", "it", "--", "a_navigation_is_told_to_the_frame_client_as_it_is_asked"]
+
+[[mutant]]
+name = "dom_wasm navigate always sets has_user_activation"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        let asked = dom_api::NavigationAsked {
+            frame: self.main_token,
+            initiator: self.main_token,
+            top: true,
+            document,
+            navigation: &navigation,
+            has_user_activation,
+        };'''
+to = '''        let asked = dom_api::NavigationAsked {
+            frame: self.main_token,
+            initiator: self.main_token,
+            top: true,
+            document,
+            navigation: &navigation,
+            has_user_activation: true,
+        };'''
+test = ["cargo", "test", "-q", "-p", "dom_wasm", "--test", "it", "--", "a_navigation_is_told_to_the_frame_client_as_it_is_asked"]
+
+[[mutant]]
+name = "renderer OpenUrl drops has_user_activation"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                let _ = self.to_browser.send(RendererHostMsg::OpenUrl {
+                    initiator,
+                    url: url.clone(),
+                    disposition,
+                    new_window: *new_window,
+                    has_user_activation: asked.has_user_activation,
+                });'''
+to = '''                let _ = self.to_browser.send(RendererHostMsg::OpenUrl {
+                    initiator,
+                    url: url.clone(),
+                    disposition,
+                    new_window: *new_window,
+                    has_user_activation: false,
+                });'''
+
+[[mutant]]
+name = "renderer GoToEntryAtOffset drops has_user_activation"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    let _ = self.to_browser.send(RendererHostMsg::GoToEntryAtOffset {
+                        frame,
+                        offset: *delta,
+                        has_user_activation: asked.has_user_activation,
+                    });'''
+to = '''                    let _ = self.to_browser.send(RendererHostMsg::GoToEntryAtOffset {
+                        frame,
+                        offset: *delta,
+                        has_user_activation: false,
+                    });'''
+
+[[mutant]]
+name = "renderer GoToEntryAtOffset always sets has_user_activation"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    let _ = self.to_browser.send(RendererHostMsg::GoToEntryAtOffset {
+                        frame,
+                        offset: *delta,
+                        has_user_activation: asked.has_user_activation,
+                    });'''
+to = '''                    let _ = self.to_browser.send(RendererHostMsg::GoToEntryAtOffset {
+                        frame,
+                        offset: *delta,
+                        has_user_activation: true,
+                    });'''
+
+[[mutant]]
+name = "renderer BeginNavigation drops has_user_activation"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation: asked.has_user_activation,
+        });'''
+to = '''            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation: false,
+        });'''
+
+[[mutant]]
+name = "renderer BeginNavigation always sets has_user_activation"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation: asked.has_user_activation,
+        });'''
+to = '''            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation: true,
+        });'''
+
+[[mutant]]
+name = "renderer child BeginNavigation drops has_user_activation"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            load_flags: child_navigation_load_flags(asked.owner, dom),
+            has_user_activation: asked.has_user_activation,
+        });'''
+to = '''            load_flags: child_navigation_load_flags(asked.owner, dom),
+            has_user_activation: false,
+        });'''
+
+[[mutant]]
+name = "renderer child BeginNavigation always sets has_user_activation"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            load_flags: child_navigation_load_flags(asked.owner, dom),
+            has_user_activation: asked.has_user_activation,
+        });'''
+to = '''            load_flags: child_navigation_load_flags(asked.owner, dom),
+            has_user_activation: true,
+        });'''
+
+[[mutant]]
+name = "browser navigate_opened drops params.has_user_activation"
+file = "crates/browser/src/web_contents.rs"
+from = '''            Asked {
+                opener: Some(params.initiator.clone()),
+                has_user_activation: params.has_user_activation,
+                ..Asked::default()
+            },'''
+to = '''            Asked {
+                opener: Some(params.initiator.clone()),
+                has_user_activation: false,
+                ..Asked::default()
+            },'''
+
+[[mutant]]
+name = "browser traverse drops has_user_activation"
+file = "crates/browser/src/web_contents.rs"
+from = '''                let asked = Asked {
+                    renderer_initiated,
+                    has_user_activation,
+                    ..Asked::default()
+                };'''
+to = '''                let asked = Asked {
+                    renderer_initiated,
+                    has_user_activation: false,
+                    ..Asked::default()
+                };'''
+
+[[mutant]]
+name = "browser begin_renderer_navigation drops has_user_activation"
+file = "crates/browser/src/web_contents.rs"
+from = '''            renderer_initiated: true,
+            opener: None,
+            has_user_activation,
+        };'''
+to = '''            renderer_initiated: true,
+            opener: None,
+            has_user_activation: false,
+        };'''
+
+[[mutant]]
+name = "browser open_url drops has_user_activation"
+file = "crates/browser/src/web_contents.rs"
+from = '''        self.opened.push(OpenUrlParams {
+            url: url.to_owned(),
+            disposition,
+            initiator: origin,
+            sandbox,
+            has_user_activation,
+        });'''
+to = '''        self.opened.push(OpenUrlParams {
+            url: url.to_owned(),
+            disposition,
+            initiator: origin,
+            sandbox,
+            has_user_activation: false,
+        });'''
+
+[[mutant]]
+name = "browser start_navigation drops asked.has_user_activation"
+file = "crates/browser/src/web_contents.rs"
+from = '''        trusted.has_user_activation =
+            asked.has_user_activation || (!asked.renderer_initiated && asked.opener.is_none());'''
+to = '''        trusted.has_user_activation = !asked.renderer_initiated && asked.opener.is_none();'''
+
+[[mutant]]
+name = "browser start_navigation drops browser-initiated default has_user_activation"
+file = "crates/browser/src/web_contents.rs"
+from = '''        trusted.has_user_activation =
+            asked.has_user_activation || (!asked.renderer_initiated && asked.opener.is_none());'''
+to = '''        trusted.has_user_activation = asked.has_user_activation;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "loaders::fetch_metadata"]

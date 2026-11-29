@@ -768,6 +768,9 @@ pub enum RendererHostMsg {
     GoToEntryAtOffset {
         frame: crate::FrameToken,
         offset: i32,
+        /// Whether the initiating frame's window had transient user activation
+        /// (`Sec-Fetch-User`).
+        has_user_activation: bool,
     },
     /// `NavigationClient`'s `NotifyNavigationCancellationWindowEnded`: the
     /// task that asked for the renderer's navigations `ids`
@@ -815,6 +818,9 @@ pub enum RendererHostMsg {
         /// `kAllowedBeginParamsLoadFlags`: they only touch the frame's own
         /// entries).
         load_flags: crate::network::LoadFlags,
+        /// Whether the initiating frame's window had transient user activation
+        /// (`BeginNavigationParams::has_user_gesture` / `Sec-Fetch-User`).
+        has_user_activation: bool,
     },
     /// `FrameHost::OpenURL`: a link followed to a new tab, which the
     /// browser decides whether to open, as frame `initiator` asked (its
@@ -829,6 +835,9 @@ pub enum RendererHostMsg {
         url: String,
         disposition: WindowOpenDisposition,
         new_window: bool,
+        /// Whether the initiating frame's window had transient user activation
+        /// (`OpenURLParams::user_gesture` / `Sec-Fetch-User`).
+        has_user_activation: bool,
     },
     /// `FrameHost::CreateChildFrame`: the renderer made child frame `frame`
     /// of `parent` (an iframe inserted), at once and on its own, as script

@@ -165,6 +165,7 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
         devtools_initiator: None,
         history_in_new_child_frame: false,
         load_flags: Default::default(),
+        has_user_activation: false,
     });
     // Its task is over: the browser may commit it.
     web_contents

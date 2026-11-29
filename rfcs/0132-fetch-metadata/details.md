@@ -69,20 +69,19 @@
 
 `../third_party/wpt/fetch/metadata/` 共約 80 個實際測試檔（不含 `tools/templates/`、`resources/`、`META.yml`）：
 
-- **這次可直接納入並驗收的（machopo 已有對應功能）**：
-  - 頂層：`navigation.https.sub.html`、`fetch.https.sub.any.js`、`fetch-preflight.https.sub.any.js`、`trailing-dot.https.sub.any.js`、`style.https.sub.html`、`worker.https.sub.html`
-  - `generated/`：
+- **已納入 `tests/wpt/include.txt`（24 份檔案，展開為 33 個測試變體）**：
+  - 頂層（6 份）：`navigation.https.sub.html`、`fetch.https.sub.any.js`、`fetch-preflight.https.sub.any.js`、`trailing-dot.https.sub.any.js`（另於 `tests/wpt/wptrunner_machopo/` 比照上游 Chrome product 補上 `MAP *.test. 127.0.0.1`）、`style.https.sub.html`、`worker.https.sub.html`
+  - `generated/`（18 份）：
     - `fetch.https.sub.html`、`fetch.sub.html`
-    - `element-iframe.https.sub.html`、`element-iframe.sub.html`（不含 `sec-fetch-storage-access` 兩個 subtest）
-    - `element-img.https.sub.html`、`element-img.sub.html`、`element-img-environment-change.https.sub.html`、`element-img-environment-change.sub.html`
-    - `element-picture.https.sub.html`、`element-picture.sub.html`
-    - `element-script.https.sub.html`、`element-script.sub.html`
+    - `element-iframe.https.sub.html`、`element-iframe.sub.html`（含 `sec-fetch-user with user activation` 全過，僅 `sec-fetch-storage-access` 預期失敗）
+    - `element-img.https.sub.html`、`element-img.sub.html`（僅 `<img crossorigin>` 與 `sec-fetch-storage-access` 預期失敗）
+    - `element-picture.https.sub.html`、`element-picture.sub.html`（僅 `crossorigin` 與 `sec-fetch-storage-access` 預期失敗）
+    - `element-script.https.sub.html`、`element-script.sub.html`（僅 `sec-fetch-storage-access` 預期失敗）
     - `script-module-import-static.https.sub.html`、`script-module-import-static.sub.html`
     - `script-module-import-dynamic.https.sub.html`、`script-module-import-dynamic.sub.html`
-    - `css-images.https.sub.tentative.html`、`css-images.sub.tentative.html`
-    - `svg-image.https.sub.html`、`svg-image.sub.html`
     - `worker-dedicated-constructor.https.sub.html`、`worker-dedicated-constructor.sub.html`
-    - `worker-dedicated-importscripts.https.sub.html`、`worker-dedicated-importscripts.sub.html`
-- **這次不納入或預期失敗（依賴 machopo 尚未實作的功能）**：
+    - `worker-dedicated-importscripts.https.sub.html`、`worker-dedicated-importscripts.sub.html`（僅 `sec-fetch-storage-access` 預期失敗）
+- **這次不納入（實測確認依賴缺席功能或上游測試 bug）**：
   - 依賴 `window.open`（等 RFC 0131）：`window-open.https.sub.html`、`generated/element-a.*`、`generated/element-area.*`、`generated/window-location.*`、`generated/window-history.*`、`redirect/*`（`RunCommonRedirectTests` 用 `window.open` 與 `<embed>`/`<object>`/`<video>`/`@font-face`）
-  - 依賴未實作的元素／API：`audio-worklet`、`paint-worklet`、`embed`、`object`、`preload`、`report`、`serviceworker*`、`sharedworker`、`track`、`unload`（`sendBeacon`）、`text`、`generated/css-font-face.*`、`generated/element-audio.*`、`generated/element-video*`、`generated/element-frame.*`、`generated/element-input-image.*`、`generated/element-link-*`、`generated/element-meta-refresh.*`、`generated/form-submission.*`、`generated/header-*`、`generated/script-json-module-*`、`generated/script-text-module-*`、`generated/fetch-via-serviceworker.*`。
+  - 實測確認無法納入的候選：`generated/element-img-environment-change.*`（全數呼叫尚未實作的 `document.open()`）、`generated/svg-image.*`（SVG `<image href>` 尚未載入）、`generated/css-images.*.tentative.html`（上游 `background-image` subtest 對陣列用 `assert_equals` 且 rejection callback 漏呼叫 `t.unreached_func()()` 導致逾時，且其餘 4 個 CSS 屬性未實作）
+  - 依賴其他未實作的元素／API：`audio-worklet`、`paint-worklet`、`embed`、`object`、`preload`、`report`、`serviceworker*`、`sharedworker`、`track`、`unload`（`sendBeacon`）、`text`、`generated/css-font-face.*`、`generated/element-audio.*`、`generated/element-video*`、`generated/element-frame.*`、`generated/element-input-image.*`、`generated/element-link-*`、`generated/element-meta-refresh.*`、`generated/form-submission.*`、`generated/header-*`、`generated/script-json-module-*`、`generated/script-text-module-*`、`generated/fetch-via-serviceworker.*`。

@@ -901,6 +901,37 @@ fetch/cross-origin-resource-policy/
 fetch/orb/
 fetch/corb/
 
+# Fetch Metadata request headers (`Sec-Fetch-Site`, `-Mode`, `-Dest`, `-User`):
+# those files of `fetch/metadata/` that don't depend on `window.open`,
+# `document.open()`, SVG `<image>`, `<video>`/`<audio>`/`<form>`/`@font-face`/
+# `<link rel=preload>`, or `css-images`'s upstream timeout bug. The `.any.js`
+# files' SharedWorker and service worker variants error, `Sec-Fetch-Storage-Access`
+# isn't implemented, and `<img crossorigin>` loads by `no-cors`.
+fetch/metadata/fetch.https.sub.any.js
+fetch/metadata/fetch-preflight.https.sub.any.js
+fetch/metadata/trailing-dot.https.sub.any.js
+fetch/metadata/navigation.https.sub.html
+fetch/metadata/style.https.sub.html
+fetch/metadata/worker.https.sub.html
+fetch/metadata/generated/fetch.https.sub.html
+fetch/metadata/generated/fetch.sub.html
+fetch/metadata/generated/element-iframe.https.sub.html
+fetch/metadata/generated/element-iframe.sub.html
+fetch/metadata/generated/element-img.https.sub.html
+fetch/metadata/generated/element-img.sub.html
+fetch/metadata/generated/element-picture.https.sub.html
+fetch/metadata/generated/element-picture.sub.html
+fetch/metadata/generated/element-script.https.sub.html
+fetch/metadata/generated/element-script.sub.html
+fetch/metadata/generated/script-module-import-static.https.sub.html
+fetch/metadata/generated/script-module-import-static.sub.html
+fetch/metadata/generated/script-module-import-dynamic.https.sub.html
+fetch/metadata/generated/script-module-import-dynamic.sub.html
+fetch/metadata/generated/worker-dedicated-constructor.https.sub.html
+fetch/metadata/generated/worker-dedicated-constructor.sub.html
+fetch/metadata/generated/worker-dedicated-importscripts.https.sub.html
+fetch/metadata/generated/worker-dedicated-importscripts.sub.html
+
 # Whether a site lets itself be framed: `X-Frame-Options` and CSP's
 # `frame-ancestors`, checked by the browser before a child frame's final
 # response commits. Their results are Chrome's but where machopo lacks

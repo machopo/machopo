@@ -1,7 +1,7 @@
 # RFC 0132：Fetch Metadata（`Sec-Fetch-Site`、`Sec-Fetch-Mode`、`Sec-Fetch-Dest`、`Sec-Fetch-User`）
 
 - 開始日期：2026-11-29
-- 狀態：🚧 已排程：2026-11-29
+- 狀態：✅ 已完成：2026-11-29
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 

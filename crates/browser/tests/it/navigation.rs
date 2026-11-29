@@ -1322,6 +1322,7 @@ fn a_link_to_a_new_tab_is_handed_to_the_embedder() {
             url: url.into(),
             disposition,
             new_window: true,
+            has_user_activation: false,
         });
     };
     open(
@@ -1381,6 +1382,7 @@ fn page_navigates(web_contents: &mut WebContents, url: &str) {
         devtools_initiator: None,
         history_in_new_child_frame: false,
         load_flags: Default::default(),
+        has_user_activation: false,
     });
 }
 
@@ -1395,6 +1397,7 @@ fn a_page_may_not_navigate_to_a_data_url() {
         url: "data:text/html,x".into(),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
+        has_user_activation: false,
     });
     assert_eq!(web_contents.latest_navigation_id(), 0);
     assert_eq!(web_contents.take_opened(), []);
@@ -4643,6 +4646,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 url: server.url("/new"),
                 disposition: WindowOpenDisposition::NewForegroundTab,
                 new_window,
+                has_user_activation: false,
             });
             let Some(opaque) = opaque else {
                 assert!(opener.is_crashed(), "{tokens}");
@@ -5164,6 +5168,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 devtools_initiator: None,
                 history_in_new_child_frame: false,
                 load_flags: Default::default(),
+                has_user_activation: false,
             },
             |main, _| RendererHostMsg::BeginNavigation {
                 frame: main,
@@ -5173,6 +5178,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 devtools_initiator: None,
                 history_in_new_child_frame: false,
                 load_flags: Default::default(),
+                has_user_activation: false,
             },
             // A new tab asked by a frame not there.
             |_, _| RendererHostMsg::OpenUrl {
@@ -5180,6 +5186,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 url: "https://a.test/".into(),
                 disposition: WindowOpenDisposition::NewForegroundTab,
                 new_window: true,
+                has_user_activation: false,
             },
             // A commit in a frame not there.
             |_, _| RendererHostMsg::DidCommitNavigation {
@@ -5226,6 +5233,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             |_, _| RendererHostMsg::GoToEntryAtOffset {
                 frame: protocol::FrameToken([0xEE; 16]),
                 offset: -1,
+                has_user_activation: false,
             },
             // A scroll restoration mode of a frame not there.
             |_, _| RendererHostMsg::UpdateState {
