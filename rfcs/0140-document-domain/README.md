@@ -8,7 +8,7 @@
 
 ## 摘要
 
-照 Chrome：Browser 讀文件的回應的 `Origin-Agent-Cluster`，決定文件的 agent cluster 照 origin 還是照 site。預設和 `?1` 照 origin，`?0` 照 site，opaque 的 origin 一律照 origin。同一個 `BrowsingInstance` 裡同一個 origin 只有一種：header 要求過的照舊；沒有 header、照預設照 origin 的同 origin 文件還在時，之後的 header 不算。結果由 `CommitNavigation` 帶給 renderer。
+照 Chrome：Browser 讀文件的回應的 `Origin-Agent-Cluster`，決定文件的 agent cluster 照 origin 還是照 site。預設和 `?1` 照 origin，`?0` 照 site，opaque 的 origin 一律照 origin。同一個 `BrowsingInstance` 裡，一個 origin 第一次定下來的之後照舊（HTML 的 historical agent cluster key map，Chrome 實際的結果也是）。結果由 `CommitNavigation` 帶給 renderer。
 
 renderer 新增 `window.originAgentCluster` 和 `document.domain` 的 getter 與 setter。setter 照 Blink 的順序檢查，只在照 site 的 agent cluster 裡生效；照 origin 的寫 console、沒有效果。跨 window 的檢查從「同 origin」改成 HTML 的「same origin-domain」，V8 的 security token 和 DOM 這一側的檢查兩處都改：設過 domain 的文件照 Blink 改用 V8 的 default token，存取檢查照 DOM 算。
 
@@ -33,9 +33,12 @@ process 照舊照 site 鎖。分兩段做：先做 header、keying 和 getter，
 
 1. Browser 讀文件最後一個回應的 `Origin-Agent-Cluster`，redirect 的不算。它是 structured header 的 boolean；Chromium 對應的是 `ParseOriginAgentCluster`。依下列順序決定文件的 agent cluster：
    - opaque 的 origin 一律照 origin。
-   - 同一個 `BrowsingInstance` 裡 header 要求過這個 origin 的（`?1` 或 `?0`），照舊。
-   - 帶 header、這個 origin 還沒要求過：同一個 `BrowsingInstance` 裡還有同 origin 的文件（一定是照預設照 origin 的），就照 origin、記下來，忽略這次的 header（Chrome 的 `RecordOriginAgentClusterRequestIfNew`）；沒有的話 `?0` 照 site、`?1` 照 origin，記下來。
-   - 沒有 header：照 origin（Chrome 的 `OriginAgentClusterDefaultEnable`），不記。
+   - 不是 secure context 的 `http:`、`https:` 以外的 origin（例如 `http:` 到別台機器），一律照 site，不看 header（Chromium 的 `IsolatedOriginUtil::IsValidOriginForOriginAgentClusterOptIn`；HTML 只讓 secure context 的回應要求照 origin）。`http://localhost` 這類 potentially trustworthy 的算 secure context。
+   - 同一個 `BrowsingInstance` 裡這個 origin 定過的，照舊（HTML 的 historical agent cluster key map），沒有 header 時照預設定下來的也算。
+   - `?0` 照 site。
+   - `?1` 和沒有 header 照 origin（Chrome 的 `OriginAgentClusterDefaultEnable`）。
+
+   每一次定下來的都記住。
 
    結果由 `CommitNavigation` 帶給 renderer。
 2. `window.originAgentCluster`。
@@ -84,11 +87,11 @@ document.domain = "example.com"
 frames[0].document.body          // 碰得到（現在是 SecurityError）
 ```
 
-同一個 `BrowsingInstance` 裡（現在是同一個分頁）同一個 origin 只有一種，照 Chrome：
+同一個 `BrowsingInstance` 裡（現在是同一個分頁），一個 origin 第一次載入時定了照什麼，之後同一個 origin 的文件都照舊，不管它的 header：
 
-- header 要求過的照舊：同一個分頁先開了送 `?0` 的 `https://a.example.com/`，之後沒有 header 的 `https://a.example.com/` 也照 site，`originAgentCluster` 是 `false`。
-- 沒有 header 的同 origin 文件還在時，header 不算：頁面裡有一個沒有 header 的 `https://a.example.com/` 的 iframe，再插入一個送 `?0` 的同 origin iframe，它還是照 origin，`originAgentCluster` 是 `true`。
-- 沒有 header 的文件不在了，`?0` 照樣有作用：同一個分頁先開沒有 header 的 `https://a.example.com/`，離開之後再走到送 `?0` 的同 origin 頁面，它照 site。
+- 先開送 `?0` 的 `https://a.example.com/`，之後沒有 header 的 `https://a.example.com/` 也照 site，`originAgentCluster` 是 `false`。
+- 先開沒有 header 的 `https://a.example.com/`，之後送 `?0` 的 `https://a.example.com/` 還是照 origin，`originAgentCluster` 是 `true`。第一份文件離開了、iframe 拿掉了也一樣，和 Chrome 一樣：Chrome 看 session history 和拿掉的 frame。
+- 和 Chrome 不同的一種：Chrome 在網址列輸入別的網站時換一個新的 `BrowsingInstance`，表跟著重來；machopo 一個分頁從頭到尾一個 `BrowsingInstance`，所以中間輸入過別的網站，先前的 `https://a.example.com/` 還是算。
 
 process 不變，照 site 鎖。
 
@@ -97,13 +100,11 @@ process 不變，照 site 鎖。
 ### Browser：讀 header、決定照什麼
 
 - `net` 解析 `Origin-Agent-Cluster`，結果是 `Absent`、`True` 或 `False`（Chromium 的 `OriginAgentClusterValue`）。parse 不了或不是 boolean 都當成 `Absent`。structured header 用 `sfv` crate parse（已決定的事項第 2 條）：`Origin-Agent-Cluster` 是一個 Item，值要是 boolean，參數不看，和 Chromium 的 `ParseOriginAgentCluster` 一樣。
-- **一個 `BrowsingInstance` 一張表**（已決定的事項第 4 條）：從 origin 對到「是不是照 origin」，只記 header 要求過的，和 Chromium 的 `ChildProcessSecurityPolicyImpl` 照 `BrowsingInstance` 記的 OAC 狀態一樣。
-  - `WebContents::commit()` 照目標第 1 點的順序決定。表放在 `RenderProcessHosts` 旁邊，它也是照 `BrowsingInstanceId` 找 `SiteInstance`。
-  - 帶 header、表裡沒有的 origin，看這個 `BrowsingInstance` 每個分頁的 frame tree 裡有沒有同 origin 的文件。表裡沒有的 origin 的文件一定是照預設照 origin 的，所以只要看有沒有同 origin 的文件。看的是 Browser 已經決定 commit 的（`commit()` 裡 `frame_tree.committing` 記下的 origin），不等 renderer 回報，所以同時載入的兩個 iframe 也照 commit 的先後決定。
-  - 現在一個 `BrowsingInstance` 一個分頁；有了 `window.open` 之後，要走同一個 `BrowsingInstance` 的每個分頁。
-  - `BrowsingInstance` 的最後一個分頁關掉時，拿掉它的表。
+- **一個 `BrowsingInstance` 一張表**（已決定的事項第 4 條）：從 origin 對到「是不是照 origin」，每一次定下來的都記，包括沒有 header 時照預設的。對應 Chromium 的 `ChildProcessSecurityPolicyImpl` 照 `BrowsingInstance` 記的 OAC 狀態：Chromium 只記 header 要求的，其他的在需要時走 session history 補記，結果一樣。
+  - `WebContents::commit()` 照目標第 1 點的順序決定，表裡沒有就記下。表放在 `RenderProcessHosts` 旁邊，它也是照 `BrowsingInstanceId` 找 `SiteInstance`；查和記都在 `commit()` 裡，同時載入的兩個 iframe 照 commit 的先後決定。
+  - `BrowsingInstance` 不在了（它的 `SiteInstance` 都不在了）時，拿掉它的表。
   - 主 frame 和子 frame 都經過 `commit()`，走同一條路。
-- **不經過 Browser 的文件**：初始的 `about:blank`、`srcdoc`、`javascript:` 網址的結果。它們的 origin 是繼承的，keying 也跟著那個 origin 的文件。規範保證同一個 group 裡同一個 origin 只有一種 keying，所以這樣是對的。經過 Browser 的 `about:blank`（導覽到 `about:blank`）照它繼承的 origin，和沒有 header 的文件一樣決定：表裡有就照表，沒有就照 origin，和它繼承 origin 的那份文件一致。
+- **不經過 Browser 的文件**：初始的 `about:blank`、`srcdoc`、`javascript:` 網址的結果。它們的 origin 是繼承的，keying 也跟著那個 origin 的文件。規範保證同一個 group 裡同一個 origin 只有一種 keying，所以這樣是對的。經過 Browser 的 `about:blank`（導覽到 `about:blank`）照它繼承的 origin 查表：那個 origin 的文件 commit 時已經記下了。
 - **不信任 renderer，但不需要 Browser 另外檢查**：被攻破的 renderer 可以假裝照 site、設 `document.domain`，但碰得到的只有同一個 process 裡同網站的文件。這和現在被攻破的 renderer 拿得到的一樣，因為 process 照 site 鎖。cookie、storage 和 loader 照 origin，不看 domain。Chromium 也一樣，它的說法是 OAC 是「hint, not a security guarantee」。
 
 ### Protocol
@@ -137,7 +138,7 @@ process 不變，照 site 鎖。
 
 - **Rust 的測試**：
   - `net`：header 的 parse（`?1`、`?0`、帶參數、壞的、有多個值）。
-  - `browser`：header 要求過的照舊；沒有 header 的同 origin 文件還在時 header 不算、不在了就算；不同的 `BrowsingInstance` 各自決定；opaque 的一律照 origin；redirect 的 header 不算。
+  - `browser`：同一個 `BrowsingInstance` 裡第一次定下來的勝出，沒有 header 時照預設的也算；不同的 `BrowsingInstance` 各自決定；opaque 的一律照 origin；redirect 的 header 不算。
   - `dom_api`：same origin-domain 的每一種情況；setter 的每一種拒絕。
 - **WPT**：目標第 5 點的目錄。有兩類先記成預期的失敗：
   - `origin-keyed-agent-clusters/` 裡照規範預設照 site 的測試（沒有 header 的 `parent-no-*` 等）。Chrome 預設照 origin，這些在 Chrome 上也失敗，照 Chrome 記。
@@ -153,7 +154,8 @@ process 不變，照 site 鎖。
 
 - **在執行中放寬同源政策，是安全敏感的程式**：V8 的 token 和 DOM 這一側的檢查不一致，就是多給了存取的洞，所以兩邊都要有測試。
 - **照 Chrome 預設照 origin**：WPT 裡照規範預設照 site 的測試會失敗，和 Chrome 一樣。
-- **多一張要留著的表和一次走訪**：表每個 `BrowsingInstance` 一張，只記 header 要求過的 origin，到 `BrowsingInstance` 結束才拿掉；帶 header、表裡又沒有的回應，要走一遍同一個 `BrowsingInstance` 的 frame tree。結果因此看那時還有哪些文件在，和 Chrome 一樣。
+- **多一張要一直留著的表**：每個 `BrowsingInstance` 一張，只增不減，到 `BrowsingInstance` 結束才拿掉。Chromium 只記 header 要求的來省記憶體，machopo 不省：一個 origin 一個 bool。
+- **`BrowsingInstance` 活到分頁關掉**：在網址列輸入別的網站之後，先前沒有 header 的同 origin 文件還是讓之後的 `?0` 沒有效果；Chrome 在這時換新的 `BrowsingInstance`，`?0` 有效果。
 
 ## 理由和其他做法
 
@@ -175,14 +177,14 @@ process 不變，照 site 鎖。
   - `SecurityOrigin::ToTokenForFastCheck`：origin 加上 agent cluster 的 id。
 - **HTML**：`document.domain` 的 setter；「obtain a similar-origin window agent」。規範的預設照 site。
 
-照做的：keying 照 Chrome（預設照 origin，表只記 header 要求的）、setter 檢查的順序、console 的原文、設過 domain 的用 default token。不照做的：送 `?1` 的 origin 這份不給自己的 process（已決定的事項第 3 條）；token 不加 agent cluster 的 id（「Renderer：V8」）；domain 改了之後，共用這個 origin 的每個 realm 都更新 token。
+照做的：keying 照 Chrome（預設照 origin；同一個 `BrowsingInstance` 裡記住每個 origin 定下來的，和 Chrome 的結果一樣）、setter 檢查的順序、console 的原文、設過 domain 的用 default token。不照做的：送 `?1` 的 origin 這份不給自己的 process（已決定的事項第 3 條）；token 不加 agent cluster 的 id（「Renderer：V8」）；domain 改了之後，共用這個 origin 的每個 realm 都更新 token。
 
 ## 已決定的事項
 
 1. **設過 `document.domain` 的文件的 security token 照 Blink（A）**（2026-11-30，使用者決定）：domain 設了之後，共用這個 origin 的每個 realm 改用 V8 的 default token，V8 每次跨 realm 的存取都問 `may_access`；`may_access` 在 token 相同時放行，不同時從兩個 context 找到文件，用 `dom_api` 的 `same_origin_domain` 判斷。理由：這是在執行中放寬同源政策，V8 和 DOM 這一側用同一個定義就不會不一致；和 Blink 的 `LocalWindowProxy::SetSecurityToken` 一樣。代價是設了 domain 的頁面每次跨 realm 的存取都經過 callback（這種頁面很少），一般跨源的存取多一次 DOM 的查詢。不選 domain 的 token（B：設了之後 token 改成 `"domain <scheme> <domain>"`，V8 的快速路徑照樣有用，但同一個規則寫在 token 和 `dom_api` 兩處，要靠測試保證一致，也和 Blink 不同）。
 2. **structured header 用 `sfv` crate parse（B）**（2026-11-30，使用者決定）：`net` 依賴 `sfv`（RFC 9651 的完整實作），`Origin-Agent-Cluster` 照 Item parse。理由：這是規範定好的文法，machopo 解析標準格式一向用現成的 crate（`url`、`cssparser`、`html5ever`），`net` 本來就用外部的 crate 解析不可信的輸入（`hyper`、`reqwest`、`data-url`、`brotli-decompressor`、`flate2`）；路線圖之後的 COOP、COEP 是 Item，`Permissions-Policy`、`Document-Policy`、client hints 是 List 或 Dictionary，也都用得到。代價是多一個依賴，它的程式不在 machopo 的 no-panic lint 底下。不選自己寫在 `net` 裡（A：只做 Item，約 200 行，在 no-panic lint 底下，Chromium 也有自己的 `net/http/structured_headers`；但文法要自己維護，遇到 List 和 Dictionary 要再擴充）。
 3. **送 `?1` 的 origin 這份不給自己的 process，交給路線圖的 F1（A）**（2026-11-30，使用者決定）：這份只在邏輯上照 origin（`originAgentCluster` 和 setter），process 照舊照 site 鎖。F1 讓 `ProcessLock` 改查 frame 的 site 時，給 lock 的 key 加 origin 的維度，送 `?1` 的 origin 的主 frame 和 iframe 一起有自己的 process（Chrome 桌面版的 `IsProcessIsolationForOriginAgentClusterEnabled`），在 `--site-per-process` 底下，M4b 可用、M4 成為預設；路線圖 [`roadmap.md`](../0135-oopif-roadmap/roadmap.md) 的「每一份開始時要定的（先記下來）」的 F1 和 `X` 記著。理由：OOPIF 之前 iframe 搬不出父 frame 的 process（跨網站的 iframe 現在也和頁面同一個 process），只給主 frame 自己的 process 只做了一半，多得的安全有限；process 的鎖由 F1 一次改好，不用 G 先改、F1 或 `X` 再改。代價：M3 到 M4b 之間，送 `?1` 的網站拿不到 Chrome 桌面版給的 process，這份做完時記進 `docs/limitations.md`，F1 做完時拿掉。不選這份先做主 frame 的部分（B：`SiteInfo` 加 origin 的維度，同網站不同 origin 的主 frame 之間有一邊送 `?1` 就換 process）。
-4. **沒有 header 時的決定不記進表，照 Chrome（B）**（2026-11-30，使用者決定）：表只記 `?1` 和 `?0` 決定的；帶 header 的回應來、表裡沒有這個 origin 時，看同一個 `BrowsingInstance` 現有的文件，有同 origin 的（一定是照預設照 origin 的）就記成照 origin、忽略這次的 header，沒有就照 header 記（Chromium 的 `AddOriginAgentClusterStateIfNecessary`、`RecordOriginAgentClusterRequestIfNew`）。理由：machopo 的 `BrowsingInstance` 活到分頁關掉（Chromium 在 Browser 發起的跨網站導覽時換新的），預設又照 origin；全部記的話，同一個分頁裡只要先前載入過一份沒有 header 的同 origin 文件，之後送 `?0` 的頁面的 `document.domain` 就沒有效果，而 Chrome 上它能用，這正是這份要支援的舊網站。代價：帶 header、表裡又沒有時要走同一個 `BrowsingInstance` 的 frame tree，結果看那時還有哪些文件在。不選照規範全部記（A：查表 O(1)、結果不看時機，但擋掉之後的 `?0`）；不選只記 header 要求的、不看現有的文件（同一個 group 裡同一個 origin 會有兩種 keying，第 1 條不在 token 裡加 agent cluster 的 id，靠的就是只有一種）。
+4. **每個 origin 定下來的都記進表，照規範（A）**（2026-11-30，使用者決定；同一天先選了 B，發現依據錯了之後改的）：同一個 `BrowsingInstance` 裡，每個 origin 第一次定下來的都記，包括沒有 header 時照預設照 origin 的，之後同 origin 的文件照舊。理由：這是 HTML 的 historical agent cluster key map，也是 Chrome 實際的結果。Chromium 的表只記 header 要求的，但一個 origin 第一次送 header 時走過每一筆 session history（`NavigationControllerImpl::RegisterExistingOriginAsHavingDefaultIsolation`），session history 拿掉一筆、拿掉 script 建的 iframe 時記下它的 origin（`navigation_entry_impl.cc`：「to be spec compliant」），送過 header 的 origin 之後每次 commit 都記，只是為了省記憶體。只用一張表，不用走訪 session history 和別的分頁的 frame tree。代價：machopo 的 `BrowsingInstance` 活到分頁關掉（Chromium 在 Browser 發起的跨網站導覽時換新的），在網址列輸入別的網站之後，先前沒有 header 的同 origin 文件還是讓之後的 `?0` 沒有效果；這份做完時記進 `docs/limitations.md`，machopo 也換 `BrowsingInstance` 時消失。不選只記 header 要求的、預設的只看還在的文件（B：比 Chrome 寬鬆，忘了 session history 裡的頁面和拿掉的 iframe；先前以為 Chrome 是這樣做的，是錯的）。不選完整照 Chromium 的實作（C：結果和 A 幾乎一樣，為了省記憶體要多掛 session history、拿掉的時候和整個 profile 一份的清單三個地方）。
 
 ## 待決定
 

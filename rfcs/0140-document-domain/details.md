@@ -118,7 +118,12 @@ bool LocalDOMWindow::originAgentCluster() const {
 - `IsOriginAgentClusterOptOutRequested()`：OAC 預設開的時候才有作用，值是 `kFalse`。
 - `IsIsolationImplied()`：預設開，且沒有回應或 header 是 `kAbsent`。
 - `AddOriginAgentClusterStateIfNecessary()`：只記 header 要求的狀態（「We never register isolation state for default states」），交給 `ChildProcessSecurityPolicyImpl::AddOriginAgentClusterStateForBrowsingInstance`。這個 origin 在這個 `BrowsingInstance` 已經有狀態時，這次的呼叫什麼都不做。
-- 預設照 origin、沒有記的 origin，之後有同一個 origin 的請求帶 header 時，會走一遍現有的 frame，把已經「implicitly isolated」的記下來（`RecordOriginAgentClusterRequestIfNew`）。
+- 預設照 origin、沒有記的 origin，靠下面三處補記，結果和全部記一樣：
+  - 一個 origin 在整個 profile 第一次送 header 時（`ChildProcessSecurityPolicyImpl::RecordOriginAgentClusterRequestIfNew` 回 true），`NavigationRequest::MaybeRegisterExistingOriginAsHavingDefaultIsolation` 做「a global walk of session history to find any existing instances of |origin|」，`NavigationControllerImpl::RegisterExistingOriginAsHavingDefaultIsolation` 走過每一筆 entry（`GetEntryCount()`）。
+  - `navigation_entry_impl.cc` 拿掉 session history 的一筆 frame entry 時記下它的 origin：「If we remove a frame_entry, its origin won't be available to any future global walk if the same origin later wants to opt-in. So we add it to the non-opt-in list here to be spec compliant」。script 建的 iframe 拿掉時，它的 frame entry 跟著拿掉（`FrameTreeNode::MaybeRemoveFromLastCommittedEntry`）。
+  - `RecordDefaultOriginAgentClusterOriginIfNew`：「Commits of origins that have ever sent the OriginAgentCluster header in this BrowserContext are tracked in every BrowsingInstance in this BrowserContext, to avoid having to do multiple global walks」。
+- `DetermineOriginAgentClusterIsolation`：origin 不能要求照 origin 時一律照 site（`CreateNonIsolatedByDefault()`）；這個 `BrowsingInstance` 記過這個 origin 就照記的，否則照這次要求的。
+- 能要求照 origin 的 origin（`content/browser/isolated_origin_util.cc` 的 `IsValidOriginForOriginAgentClusterOptIn`）：「Per https://html.spec.whatwg.org/C/#initialise-the-document-object, non-secure contexts cannot be isolated via opt-in origin isolation」，要不是 opaque、是 `http:` 或 `https:`（IP address 也可以），而且 `network::IsOriginPotentiallyTrustworthy`。WPT 的 `origin-keyed-agent-clusters/insecure-http.sub.html` 也期望 `http:` 的兩邊都照 site。
 
 `services/network/public/cpp/origin_agent_cluster_parser.cc`：
 
@@ -274,26 +279,34 @@ return *boolean ? mojom::OriginAgentClusterValue::kTrue
 先知道的：
 
 - machopo 的 `BrowsingInstance` 只在開分頁時建（`WebContents` 建立時的 `BrowsingInstanceId::new()`），活到分頁關掉。Chromium 在 Browser 發起的跨網站導覽（網址列）時換新的 `BrowsingInstance`。
-- 規範的預設照 site，Chrome 的預設照 origin。所以規範的「全部記」，在規範裡擋掉的是之後的 `?1`：少了一個隔離的提示，頁面照樣能用。照 Chrome 的預設再全部記，擋掉的變成之後的 `?0`：頁面的 `document.domain` 沒有效果，正是這份要支援的舊網站。
+- Chromium 的表只記 header 要求的，但靠走 session history、拿掉時補記、送過 header 的 origin 每次 commit 都記（上面的「Browser 的決定」），結果和全部記一樣。
 
 **A. 全部記，照規範的 historical agent cluster key map**
 
-- 每個 origin 第一次的決定都記，包括沒有 header 時預設照 origin 的。
-- 優點：查表 O(1)，結果不看時機。
-- 代價：同一個分頁裡，只要先前載入過一份沒有 header 的同 origin 文件（就算早就離開了），之後送 `?0` 的頁面就照 origin，`document.domain` 沒有效果。例如先打開 `https://a.example.com/`，之後同一個分頁走到同 origin、送 `?0` 的舊頁面。Chrome 上這個頁面能用。
+- 每個 origin 第一次定下來的都記，包括沒有 header 時預設照 origin 的。
+- 優點：結果和 Chrome 一樣；一張表，查和記都是 O(1)，不用走訪。
+- 代價：`BrowsingInstance` 活到分頁關掉，在網址列輸入別的網站之後，先前沒有 header 的同 origin 文件還是讓之後的 `?0` 沒有效果，Chrome 這時換了新的 `BrowsingInstance`。這是 process 模型的差別，不是表的。
 
-**B. 照 Chrome：只記 header 要求的，預設的看現有的文件**
+**B. 只記 header 要求的，預設的只看還在的文件**
 
-- 表只記 `?1` 和 `?0` 決定的（Chromium 的 `AddOriginAgentClusterStateIfNecessary`：「We never register isolation state for default states」）。
-- 帶 header 的回應來了、表裡沒有這個 origin 時，走一遍這個 `BrowsingInstance` 現有的文件：有同 origin、照預設照 origin 的文件還在，就記成照 origin，忽略這次的 header（Chromium 的 `RecordOriginAgentClusterRequestIfNew` 的 global walk）。Chromium 走的範圍包不包括 back/forward cache 裡的文件，沒有核對；machopo 沒有 back/forward cache，現有的文件就是 frame tree 裡的。
-- 優點：和 Chrome 一樣；前一份沒有 header 的文件不在了，`?0` 照樣有作用。
-- 代價：
-  - 要走 `BrowsingInstance` 裡每個分頁的 frame tree：現在一個 `BrowsingInstance` 一個分頁，`W1` 之後可能好幾個。只在帶 header、表裡又沒有的回應才走，次數很少。
-  - 結果看那時還有哪些文件在。
+- 帶 header 的回應來、表裡沒有這個 origin 時，看 `BrowsingInstance` 裡還在的文件，有同 origin 的就記成照 origin。
+- 代價：比 Chrome 寬鬆，忘了 session history 裡的頁面和拿掉的 iframe；要走每個分頁的 frame tree。
 
-**不考慮的變形：只記 header 要求的，但不走現有的文件**。同一個 origin 的文件會在同一個 group 裡一個照 origin、一個照 site。已決定的事項第 1 條不在 token 裡加 agent cluster 的 id，靠的就是「同一個 group 裡同一個 origin 只有一種 keying」，所以不能這樣做。
+**C. 完整照 Chromium 的實作**
 
-**決定：B**（2026-11-30，`README.md` 的已決定的事項第 4 條；原本的看法是 A，那時沒有考慮到 `BrowsingInstance` 活到分頁關掉，也沒有考慮到預設照 origin 時擋掉的是 `?0`）。
+- 表只記 header 要求的，另外在三個地方補記：一個 origin 第一次送 header 時走過 session history 的每一筆；session history 拿掉一筆、拿掉 iframe 時；送過 header 的 origin 之後每次 commit（整個 profile 一份的清單）。
+- 代價：結果和 A 幾乎一樣，為了省記憶體多掛三個地方。
+
+同一個分頁裡的例子：
+
+| 情況 | A | B | C、Chrome |
+| --- | --- | --- | --- |
+| 頁面裡有一個沒有 header 的 `a.example.com` iframe，再插入一個送 `?0` 的同 origin iframe | 照 origin | 照 origin | 照 origin |
+| 先開沒有 header 的 `a.example.com`，點連結到送 `?0` 的同 origin 頁面（第一頁還在 session history 裡） | 照 origin | 照 site | 照 origin |
+| script 建的、沒有 header 的 `a.example.com` iframe 拿掉之後，再插入一個送 `?0` 的同 origin iframe | 照 origin | 照 site | 照 origin |
+| 先開 `a.example.com`，在網址列輸入 `other.test`，再輸入送 `?0` 的 `a.example.com/legacy` | 照 origin | 照 site | 照 site（換了新的 `BrowsingInstance`） |
+
+**決定：A**（2026-11-30，`README.md` 的已決定的事項第 4 條）。同一天先選了 B：那時以為 Chromium 只看還在的文件，讀了 `MaybeRegisterExistingOriginAsHavingDefaultIsolation` 和 `navigation_entry_impl.cc` 之後知道它走 session history、拿掉時也記，改成 A。
 
 ## WPT
 
