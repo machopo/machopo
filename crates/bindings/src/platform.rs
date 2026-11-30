@@ -21,6 +21,14 @@ const CHROME_FLAGS: &str = "--sparkplug-plus --homomorphic-ic \
 /// Appended after every other flag, so neither a test's flags nor
 /// `MACHOPO_V8_FLAGS` can undo it.
 ///
+/// `--enable-sharedarraybuffer-per-context`: a realm has the
+/// `SharedArrayBuffer` constructor only if the embedder's check says so as
+/// it installs the realm's conditional features
+/// (`set_shared_array_buffer_check`), as Chrome's renderers have it
+/// (`RenderProcessImpl`): a page without the cross-origin isolated
+/// capability has none. Pinned, so that no flag a job varies gives one to
+/// every page.
+///
 /// `--no-single-threaded-gc-in-background`: V8 lets every GC cycle use
 /// background threads from the start, even when the isolate is in
 /// efficiency mode (`--efficiency-mode`, or a lowered isolate priority).
@@ -38,7 +46,8 @@ const CHROME_FLAGS: &str = "--sparkplug-plus --homomorphic-ic \
 /// experimental flag would turn it on at run time: minor GCs, generational
 /// barriers, and `TracedReference` slots remembered by address, none of
 /// which the CppHeap, empty, needs; kept off, as Chrome keeps it.
-const PINNED_FLAGS: &str = "--no-single-threaded-gc-in-background --no-cppgc-young-generation";
+const PINNED_FLAGS: &str = "--no-single-threaded-gc-in-background --no-cppgc-young-generation \
+    --enable-sharedarraybuffer-per-context";
 
 /// Initialises V8 and cppgc for the process. Idempotent; safe to call from
 /// any thread.

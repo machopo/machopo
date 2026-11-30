@@ -414,20 +414,18 @@ impl ActiveRoot<'_> {
             previous.as_ref(),
             &document_url,
         );
-        // Sandboxed before it is parsed (`<noscript>`) or any of its
-        // script runs.
+        // Sandboxed, and with its realm's capability as the browser worked
+        // it out, before it is parsed (`<noscript>`) or any of its script
+        // runs.
         let document = engine
-            .create_sandboxed_window(top, document_url.as_str(), origin, sandbox)
-            .expect("the top-level frame is the engine's");
-        // Its realm's capability, as the browser worked it out, before any
-        // of its script runs.
-        engine.dom_mut().mutate(|cx| {
-            dom_api::set_document_cross_origin_isolated(
-                cx,
-                document.get(cx.gc),
+            .create_sandboxed_window(
+                top,
+                document_url.as_str(),
+                origin,
+                sandbox,
                 cross_origin_isolated,
-            );
-        });
+            )
+            .expect("the top-level frame is the engine's");
         // Carry the browser's `FrameTreeNode` name across a process swap (when
         // this local root has not shown a document yet). Same-process
         // navigations preserve `window.name` in the engine directly so a
@@ -1389,19 +1387,18 @@ impl ActiveRoot<'_> {
             .map(|(start, end)| (clock.at(start), clock.at(end)));
         let timing =
             crate::navigation_timing::with_unload(timing, unloaded, previous.as_ref(), &url);
-        // Sandboxed before it is parsed (`<noscript>`) or any of its
-        // script runs, in a window of its own if of an opaque origin.
-        let Some(document) = engine.create_sandboxed_window(frame, url.as_str(), now, sandbox)
-        else {
+        // Sandboxed, and with its realm's capability as the browser worked
+        // it out, before it is parsed (`<noscript>`) or any of its script
+        // runs, in a window of its own if of an opaque origin.
+        let Some(document) = engine.create_sandboxed_window(
+            frame,
+            url.as_str(),
+            now,
+            sandbox,
+            cross_origin_isolated,
+        ) else {
             return;
         };
-        engine.dom_mut().mutate(|cx| {
-            dom_api::set_document_cross_origin_isolated(
-                cx,
-                document.get(cx.gc),
-                cross_origin_isolated,
-            );
-        });
         // Its loading: its body decoded as its start says, and parsed (an
         // iframe's `srcdoc` document never in quirks mode).
         let loading = dom_api::DocumentLoader::new(

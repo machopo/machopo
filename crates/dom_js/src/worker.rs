@@ -216,6 +216,7 @@ fn create_worker_realm<'s>(
         crate::engine::install_test_runner(scope, proxy);
     }
     state::report(&mut state::scope(scope).expect("installed"));
+    crate::conditional_features::install(scope, context);
     (context, global)
 }
 

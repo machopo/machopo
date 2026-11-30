@@ -841,7 +841,14 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
     // `is_created_by_script`), before any of its own realm's.
     let created_by_script = v8::StackTrace::current_stack_trace(scope.scope(), 1)
         .is_some_and(|stack| stack.get_frame_count() > 0);
-    let context = create_window_realm(scope.scope(), "about:blank", None);
+    // Its initial `about:blank`'s realm has its creator's capability.
+    let cross_origin_isolated = {
+        let (state, _) = scope.state();
+        state.dom.read(|cx| {
+            dom_api::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)))
+        })
+    };
+    let context = create_window_realm(scope.scope(), "about:blank", None, cross_origin_isolated);
     // Sandboxed by its iframe's flags and its parent's document's, its
     // initial `about:blank` too (the browser adds the parent's to what it
     // is told: the iframe's alone).
@@ -948,7 +955,6 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         cx.set_page_hidden(window, parent.is_some_and(|parent| cx.page_hidden(parent)));
         cx.set_initial_about_blank(doc);
         dom_api::set_document_sandbox(cx, doc, sandbox);
-        dom_api::inherit_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)), doc);
         // Its browsing context's name: its iframe's `name` attribute as made.
         let name = cx
             .attribute_value_by_id(owner.get(cx.gc), dom::names::local::NAME)
@@ -1070,7 +1076,14 @@ pub(crate) fn open_window(
         }
         (page_id, root, context_group)
     };
-    let context = create_window_realm(scope.scope(), "about:blank", None);
+    // Its initial `about:blank`'s realm has its opener's capability.
+    let cross_origin_isolated = {
+        let (state, _) = scope.state();
+        state
+            .dom
+            .read(|cx| dom_api::document_cross_origin_isolated(cx, opener.get(cx.gc)))
+    };
+    let context = create_window_realm(scope.scope(), "about:blank", None, cross_origin_isolated);
     // Sandboxed as its opener's document is, if that lets its windows be
     // (the browser works out the same).
     let sandbox = {
@@ -1128,7 +1141,6 @@ pub(crate) fn open_window(
         cx.set_initial_about_blank(doc);
         cx.set_origin_source(doc, opener.get(cx.gc));
         dom_api::set_document_sandbox(cx, doc, sandbox);
-        dom_api::inherit_cross_origin_isolated(cx, opener.get(cx.gc), doc);
         cx.set_window_opener(window, cx.window_of(opener.get(cx.gc)));
         cx.set_window_name(window, asked.name.to_owned());
         cx.set_window_opened_by_script(window, true);
@@ -2176,7 +2188,14 @@ pub(crate) fn swap_remote_to_local(
         )
     };
 
-    let context = create_window_realm(scope.scope(), "about:blank", None);
+    // Its initial `about:blank`'s realm has its parent's capability.
+    let cross_origin_isolated = {
+        let (state, _) = scope.state();
+        state.dom.read(|cx| {
+            dom_api::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)))
+        })
+    };
+    let context = create_window_realm(scope.scope(), "about:blank", None, cross_origin_isolated);
     let combined_sandbox = {
         let (state, _) = scope.state();
         state
@@ -2230,7 +2249,6 @@ pub(crate) fn swap_remote_to_local(
         cx.set_page_hidden(window, parent_win.is_some_and(|w| cx.page_hidden(w)));
         cx.set_initial_about_blank(doc);
         dom_api::set_document_sandbox(cx, doc, combined_sandbox);
-        dom_api::inherit_cross_origin_isolated(cx, parent_doc, doc);
         cx.set_window_name(window, replicated_name);
         dom_api::fill_initial_about_blank(cx, doc);
         cx.set_content_document(owner_ref, Some(doc));

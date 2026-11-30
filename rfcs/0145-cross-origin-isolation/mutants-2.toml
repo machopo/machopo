@@ -91,36 +91,32 @@ to = '''                    .all(|(_, _)| true),'''
 [[mutant]]
 name = "a top-level document's realm isn't told its capability"
 file = "crates/renderer/src/render_thread/documents.rs"
-from = '''        // of its script runs.
-        engine.dom_mut().mutate(|cx| {
-            dom_api::set_document_cross_origin_isolated(
-                cx,
-                document.get(cx.gc),
+from = '''                sandbox,
                 cross_origin_isolated,
-            );
-        });'''
-to = '''        // of its script runs.'''
+            )
+            .expect("the top-level frame is the engine's");'''
+to = '''                sandbox,
+                false,
+            )
+            .expect("the top-level frame is the engine's");'''
 
 [[mutant]]
 name = "a child frame's document's realm isn't told its capability"
 file = "crates/renderer/src/render_thread/documents.rs"
-from = '''            return;
-        };
-        engine.dom_mut().mutate(|cx| {
-            dom_api::set_document_cross_origin_isolated(
-                cx,
-                document.get(cx.gc),
-                cross_origin_isolated,
-            );
-        });'''
-to = '''            return;
-        };'''
+from = '''            sandbox,
+            cross_origin_isolated,
+        ) else {'''
+to = '''            sandbox,
+            false,
+        ) else {'''
 
 [[mutant]]
 name = "an iframe's initial about:blank doesn't inherit the capability"
 file = "crates/dom_js/src/frames.rs"
-from = '''        dom_api::inherit_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)), doc);'''
-to = ''''''
+from = '''    // Its initial `about:blank`'s realm has its creator's capability.
+    let cross_origin_isolated = {'''
+to = '''    // Its initial `about:blank`'s realm has its creator's capability.
+    let cross_origin_isolated = false && {'''
 
 [[mutant]]
 name = "a worker's owner has no capability"

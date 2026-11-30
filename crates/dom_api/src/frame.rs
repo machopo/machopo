@@ -1284,20 +1284,6 @@ pub fn document_cross_origin_isolated<'gc>(
         .is_some_and(|window| cx.context_cross_origin_isolated(cx.window_context(window)))
 }
 
-/// `document`'s realm has the capability `creator`'s has: an initial
-/// `about:blank`'s, its creator's (its parent, or its opener), whose origin
-/// it has.
-pub fn inherit_cross_origin_isolated<'gc>(
-    cx: &dom::Cx<'_, 'gc>,
-    creator: dom::NodeRef<'gc>,
-    document: dom::NodeRef<'gc>,
-) {
-    let isolated = cx
-        .window_of(creator)
-        .is_some_and(|window| cx.context_cross_origin_isolated(cx.window_context(window)));
-    set_document_cross_origin_isolated(cx, document, isolated);
-}
-
 /// What `document` is sandboxed by, as its host committed it (the DOM's
 /// bits, read as flags).
 pub fn document_sandbox<'gc>(

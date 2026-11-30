@@ -14,6 +14,7 @@ mod bench;
 mod blobs;
 mod canvas;
 mod collections;
+mod conditional_features;
 mod cross_origin;
 mod css_style;
 mod custom_elements;

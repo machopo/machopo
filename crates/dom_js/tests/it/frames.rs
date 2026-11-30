@@ -14,7 +14,7 @@ use dom_js::V8Engine;
 
 /// A window of a document at `https://example.test/a/` with
 /// `<html><body>`; `log`.
-fn engine() -> crate::TestEngine {
+pub(crate) fn engine() -> crate::TestEngine {
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
     engine
         .create_window(
@@ -45,7 +45,7 @@ fn run_at(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) 
     );
 }
 
-fn run(engine: &mut crate::TestEngine, source: &str) {
+pub(crate) fn run(engine: &mut crate::TestEngine, source: &str) {
     let top = engine.top_frame();
     run_at(engine, top, source);
 }
@@ -59,7 +59,7 @@ fn log_at(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId) -> String {
     engine.take_harness_results().expect("reported")
 }
 
-fn log(engine: &mut crate::TestEngine) -> String {
+pub(crate) fn log(engine: &mut crate::TestEngine) -> String {
     let top = engine.top_frame();
     log_at(engine, top)
 }
@@ -1272,7 +1272,7 @@ fn a_new_nodes_wrapper_is_of_its_documents_realm() {
 
 /// The engine's child frames not among `before`, each with its token, as
 /// they were made (parents first).
-fn created(
+pub(crate) fn created(
     engine: &mut crate::TestEngine,
     before: &[dom_api::FrameId],
 ) -> Vec<(dom_api::FrameId, dom_api::LocalFrameToken)> {
@@ -1498,6 +1498,7 @@ fn an_opaque_initial_window_is_kept_for_no_document() {
             "https://example.test/a/child.html",
             Instant::now(),
             dom_api::SandboxFlags::NONE,
+            false,
         )
         .expect("its frame");
     run(
@@ -1527,6 +1528,7 @@ fn a_document_sandboxed_so_is_of_an_opaque_origin() {
             "https://example.test/a/child.html",
             Instant::now(),
             dom_api::SandboxFlags::ALL,
+            false,
         )
         .expect("its frame");
     run(
@@ -1880,6 +1882,7 @@ fn sandboxed_frame(tokens: &str) -> (crate::TestEngine, dom_api::FrameId, dom::N
             "https://example.test/a/child.html",
             Instant::now(),
             protocol::sandbox::parse(tokens).flags,
+            false,
         )
         .expect("its frame");
     engine

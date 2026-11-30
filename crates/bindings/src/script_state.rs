@@ -264,6 +264,41 @@ unsafe extern "C" fn is_native_error_wrapper(
     check(scope, object)
 }
 
+/// Whether a realm may have the `SharedArrayBuffer` constructor
+/// (`set_shared_array_buffer_check`).
+pub type SharedArrayBufferCheck = fn(&mut v8::PinScope<'_, '_>, v8::Local<'_, v8::Context>) -> bool;
+
+/// What V8 asks of a context, with `--enable-sharedarraybuffer-per-context`
+/// (which `platform` sets), as the embedder calls
+/// `Isolate::install_conditional_features` for it: whether `check` says its
+/// realm may have the `SharedArrayBuffer` constructor (Blink's
+/// `V8Initializer` answers with the realm's `ExecutionContext`'s
+/// `SharedArrayBufferTransferAllowed`). A context never installed, or of an
+/// isolate with no check, has none. `check` reads what the realm is; it
+/// runs no JS.
+pub fn set_shared_array_buffer_check(isolate: &mut v8::Isolate, check: SharedArrayBufferCheck) {
+    isolate.set_slot(SharedArrayBufferSlot(check));
+    isolate.set_shared_array_buffer_constructor_enabled_callback(shared_array_buffer_enabled);
+}
+
+struct SharedArrayBufferSlot(SharedArrayBufferCheck);
+
+/// V8's `SharedArrayBufferConstructorEnabledCallback`: the isolate's
+/// check's answer.
+unsafe extern "C" fn shared_array_buffer_enabled(context: v8::Local<v8::Context>) -> bool {
+    // SAFETY: V8 calls this on the isolate's thread only inside
+    // `Isolate::InstallConditionalFeatures`, which the embedder called with
+    // the context, and which opened a handle scope of its own and entered
+    // the context: a callback scope may be opened on it.
+    v8::callback_scope!(unsafe scope, context);
+    let Some(SharedArrayBufferSlot(check)) = scope.get_slot::<SharedArrayBufferSlot>() else {
+        return false;
+    };
+    let check = *check;
+    let context = v8::Local::new(scope, context);
+    check(scope, context)
+}
+
 extern "C" fn promise_reject_callback(message: v8::PromiseRejectMessage) {
     // SAFETY: V8 calls this on the isolate's thread with a valid message,
     // inside script execution, so a callback scope may be opened on it.

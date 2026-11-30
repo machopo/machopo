@@ -303,6 +303,32 @@ fn window_open_features_tokenizer_handles_noopener_noreferrer_and_booleans() {
     }
 }
 
+/// A new window's initial `about:blank` has its opener's cross-origin
+/// isolated capability, and `SharedArrayBuffer` with it alone.
+#[test]
+fn a_new_windows_initial_about_blank_has_its_openers_capability() {
+    for isolated in [true, false] {
+        let url = "https://example.test/dir/page";
+        let (mut engine, root, _, _) = setup(url, OpenMode::Allow);
+        engine
+            .create_sandboxed_window(root, url, Instant::now(), SandboxFlags::NONE, isolated)
+            .expect("the opener's window");
+        let result = eval_in(
+            &mut engine,
+            root,
+            url,
+            "(() => { const w = window.open(); \
+             return [w.crossOriginIsolated, typeof w.SharedArrayBuffer].join('|'); })()",
+        );
+        let expected = if isolated {
+            "true|function"
+        } else {
+            "false|undefined"
+        };
+        assert_eq!(result, expected);
+    }
+}
+
 #[test]
 fn window_open_rejects_invalid_url_with_syntax_error_without_calling_host() {
     let (mut engine, root, _, client) = setup("https://example.test/page", OpenMode::Allow);
@@ -839,6 +865,7 @@ fn sandbox_without_allow_popups_blocks_window_open_without_calling_host() {
             "https://example.test/sand",
             Instant::now(),
             SandboxFlags::POPUPS,
+            false,
         )
         .unwrap();
     let got = eval_in(

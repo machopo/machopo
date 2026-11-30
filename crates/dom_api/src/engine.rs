@@ -973,23 +973,28 @@ pub trait ScriptEngine: ParserHost {
         time_origin: Instant,
     ) -> Option<NodeRoot>;
 
-    /// `create_window`, the document sandboxed by `flags` as its host
-    /// committed it, before it is parsed or any of its script runs: with
-    /// the origin flag its origin is a new opaque one, so it takes no
-    /// initial `about:blank`'s window (HTML keeps that window for a
-    /// document of its origin alone). The DOM's by default; an engine
-    /// whose realms have their own say (V8's security tokens, its windows)
-    /// has them follow.
+    /// `create_window`, the document as its host committed it, before it
+    /// is parsed or any of its script runs: sandboxed by `flags` (with the
+    /// origin flag its origin is a new opaque one, so it takes no initial
+    /// `about:blank`'s window: HTML keeps that window for a document of
+    /// its origin alone), its realm with the cross-origin isolated
+    /// capability or not, and what that lets the realm have. The DOM's by
+    /// default; an engine whose realms have their own say (V8's security
+    /// tokens, its windows, its conditional features) has them follow.
     fn create_sandboxed_window(
         &mut self,
         frame: crate::FrameId,
         url: &str,
         time_origin: Instant,
         flags: protocol::sandbox::SandboxFlags,
+        cross_origin_isolated: bool,
     ) -> Option<NodeRoot> {
         let document = self.create_window(frame, url, time_origin)?;
-        self.dom_mut()
-            .mutate(|cx| crate::frame::set_document_sandbox(cx, document.get(cx.gc), flags));
+        self.dom_mut().mutate(|cx| {
+            let document = document.get(cx.gc);
+            crate::frame::set_document_sandbox(cx, document, flags);
+            crate::frame::set_document_cross_origin_isolated(cx, document, cross_origin_isolated);
+        });
         Some(document)
     }
 

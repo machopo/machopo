@@ -293,6 +293,12 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
     isolate.set_host_import_module_dynamically_callback(crate::modules::import_dynamically);
     // `Error.isError` of a `DOMException`.
     bindings::set_native_error_check(isolate, crate::exception::is_dom_exception);
+    // `SharedArrayBuffer` in a realm with the cross-origin isolated
+    // capability alone.
+    bindings::set_shared_array_buffer_check(
+        isolate,
+        crate::conditional_features::shared_array_buffer_allowed,
+    );
 }
 
 /// `scope`, if its isolate has the DOM (checked once).

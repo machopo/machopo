@@ -116,7 +116,7 @@ impl Env {
             // Any context of the isolate to make its templates in.
             let bootstrap = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, bootstrap);
-            let context = dom_js::create_window_realm(scope, url, None);
+            let context = dom_js::create_window_realm(scope, url, None, false);
             v8::Global::new(scope, context)
         };
         Self::with(data, context)
@@ -129,7 +129,7 @@ impl Env {
         v8::scope!(let scope, isolate);
         let current = v8::Local::new(scope, &self.context);
         let scope = &mut v8::ContextScope::new(scope, current);
-        let context = dom_js::create_window_realm(scope, url, None);
+        let context = dom_js::create_window_realm(scope, url, None, false);
         self.context = v8::Global::new(scope, context);
     }
 

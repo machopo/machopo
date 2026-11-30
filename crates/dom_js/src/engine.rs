@@ -750,7 +750,7 @@ impl ScriptEngine for V8Engine {
         url: &str,
         time_origin: Instant,
     ) -> Option<NodeRoot> {
-        self.create_window_reusing(frame, url, time_origin, true)
+        self.create_window_reusing(frame, url, time_origin, true, false)
     }
 
     fn create_sandboxed_window(
@@ -759,9 +759,11 @@ impl ScriptEngine for V8Engine {
         url: &str,
         time_origin: Instant,
         flags: dom_api::SandboxFlags,
+        cross_origin_isolated: bool,
     ) -> Option<NodeRoot> {
         let opaque = flags.contains(dom_api::SandboxFlags::ORIGIN);
-        let document = self.create_window_reusing(frame, url, time_origin, !opaque)?;
+        let document =
+            self.create_window_reusing(frame, url, time_origin, !opaque, cross_origin_isolated)?;
         self.state().dom.mutate(|cx| {
             dom_api::set_document_sandbox(cx, document.get(cx.gc), flags);
         });
@@ -1990,6 +1992,7 @@ impl V8Engine {
         url: &str,
         time_origin: Instant,
         reuse: bool,
+        cross_origin_isolated: bool,
     ) -> Option<NodeRoot> {
         // HTML's: an initial `about:blank` navigated to a document of its
         // origin keeps its window ("If browsingContext's active document's
@@ -2022,7 +2025,7 @@ impl V8Engine {
                 .read(|cx| cx.has_opaque_origin(document.get(cx.gc)))
             && self.inherits_origin(&document, owner.is_none(), url)
         {
-            return Some(match owner {
+            let document = match owner {
                 Some(owner) => self.reuse_initial_window(
                     frame,
                     local_root,
@@ -2045,7 +2048,23 @@ impl V8Engine {
                     url,
                     time_origin,
                 ),
+            };
+            // The window has the capability its new document was committed
+            // with (its initial `about:blank` had its creator's), and what
+            // that now lets it have.
+            self.state().dom.mutate(|cx| {
+                dom_api::set_document_cross_origin_isolated(
+                    cx,
+                    document.get(cx.gc),
+                    cross_origin_isolated,
+                );
             });
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, &context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            crate::conditional_features::install(scope, context);
+            return Some(document);
         }
         let web_tests = self.settings.web_tests;
         let (
@@ -2131,7 +2150,7 @@ impl V8Engine {
         if is_root && before.is_some() {
             crate::devtools::realms_cleared(scope, context_group);
         }
-        let context = create_window_realm(scope, url, proxy);
+        let context = create_window_realm(scope, url, proxy, cross_origin_isolated);
         {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
             let parent = place

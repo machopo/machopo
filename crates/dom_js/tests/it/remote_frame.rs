@@ -600,6 +600,7 @@ fn swap_remote_to_local_restores_local_child_in_place_without_create_notificatio
             "https://a.test/back",
             Instant::now(),
             SandboxFlags::FORMS | SandboxFlags::ORIGIN,
+            false,
         )
         .expect("commit in restored local child");
     assert!(engine.dom_mut().read(|cx| {
@@ -608,6 +609,67 @@ fn swap_remote_to_local_restores_local_child_in_place_without_create_notificatio
         dom_api::document_sandbox(cx, doc).contains(SandboxFlags::FORMS | SandboxFlags::ORIGIN)
             && cx.window_name(win) == "replicated-sub"
     }));
+}
+
+/// A remote child frame made local again has an initial `about:blank`
+/// with its parent's cross-origin isolated capability, and
+/// `SharedArrayBuffer` with it alone.
+#[test]
+fn a_child_made_local_again_has_its_parents_capability() {
+    for isolated in [true, false] {
+        let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+        let page = engine.create_page();
+        let main_tok = dom_api::new_frame_token();
+        let root = engine.create_local_root(page, main_tok, DevToolsFrameToken(main_tok.0));
+        engine
+            .local_root(root)
+            .unwrap()
+            .set_frame_client(Box::new(RecordingClient::default()));
+        let url = "https://a.test/";
+        engine
+            .create_sandboxed_window(root, url, Instant::now(), SandboxFlags::NONE, isolated)
+            .expect("the parent's window");
+        run_in(
+            &mut engine,
+            root,
+            url,
+            "document.appendChild(document.createElement('html'))
+                 .appendChild(document.createElement('body'))
+                 .appendChild(document.createElement('iframe')).id = 'f';",
+        );
+        let child = engine.child_frames(root)[0];
+        let child_token = engine.frame_token(child).unwrap();
+        let remote = RemoteFrameToken([0x45; 16]);
+        engine
+            .swap_local_to_remote(
+                child_token,
+                remote,
+                replication("", "b.test", SandboxFlags::NONE),
+            )
+            .expect("made remote");
+        let local = dom_api::new_frame_token();
+        engine
+            .swap_remote_to_local(
+                remote,
+                local,
+                DevToolsFrameToken(local.0),
+                SandboxFlags::NONE,
+            )
+            .expect("made local again");
+        let told = eval_str(
+            &mut engine,
+            root,
+            url,
+            "(() => { const w = document.getElementById('f').contentWindow; \
+             return [w.crossOriginIsolated, typeof w.SharedArrayBuffer].join('|'); })()",
+        );
+        let expected = if isolated {
+            "true|function"
+        } else {
+            "false|undefined"
+        };
+        assert_eq!(told, expected);
+    }
 }
 
 #[test]

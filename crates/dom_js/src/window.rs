@@ -16,14 +16,16 @@ use crate::templates;
 /// A new realm of the isolate whose global is a new window, of a new HTML
 /// document at `url`; its global proxy `proxy` if given (a window proxy
 /// going on from a realm whose global it was, detached: HTML's
-/// `WindowProxy`, Blink's `LocalWindowProxy`). `scope` is in any context of
-/// the isolate (the interfaces' templates are the isolate's, made in it at
-/// the first); the new context is entered only here, the caller enters it
-/// to run script.
+/// `WindowProxy`, Blink's `LocalWindowProxy`); with the cross-origin
+/// isolated capability or not, and what that lets it have
+/// (`conditional_features`). `scope` is in any context of the isolate (the
+/// interfaces' templates are the isolate's, made in it at the first); the
+/// new context is entered only here, the caller enters it to run script.
 pub fn create_window_realm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     url: &str,
     proxy: Option<v8::Local<'s, v8::Object>>,
+    cross_origin_isolated: bool,
 ) -> v8::Local<'s, v8::Context> {
     state::install(scope, templates::GlobalKind::Window);
     let index = dom_api::INTERFACES
@@ -52,6 +54,7 @@ pub fn create_window_realm<'s>(
             let document = cx.create_document(true);
             cx.set_document_url(document, url);
             let window = cx.create_window(document);
+            cx.set_context_cross_origin_isolated(cx.window_context(window), cross_origin_isolated);
             wrap_new_object(&mut no_gc, cx, proxy, window.into());
         });
     }
@@ -60,6 +63,7 @@ pub fn create_window_realm<'s>(
     crate::window_properties::install_in_realm(&mut state::scope(scope).expect("installed"), proxy);
     install_queue_microtask(scope, proxy);
     state::report(&mut state::scope(scope).expect("installed"));
+    crate::conditional_features::install(scope, context);
     context
 }
 

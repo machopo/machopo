@@ -4,15 +4,21 @@
 //! secure context) has the cross-origin isolated capability, and so do its
 //! same-origin child frames and its dedicated workers (but one of a `data:`
 //! URL), not its cross-origin child frames (`cross-origin-isolated`'s
-//! default allowlist, `self`); its times are 5 µs fine. A window's agent
+//! default allowlist, `self`); its times are 5 µs fine, and each realm
+//! with it, and none without, has `SharedArrayBuffer`. A window's agent
 //! never blocks: `Atomics.wait` throws on the main thread.
 
 use net::test_server::Route;
 
 use crate::navigation::server;
 
-/// What a page tells of its realms, as its title: `self`'s
-/// `crossOriginIsolated` and `origin`, its `srcdoc` child's, its initial
+/// What a realm tells of itself: its `crossOriginIsolated`, if it has
+/// `SharedArrayBuffer` exactly when that is true, else `mismatch`.
+const TOLD: &str = "(self.crossOriginIsolated === (typeof SharedArrayBuffer == 'function') \
+                    ? self.crossOriginIsolated : 'mismatch')";
+
+/// What a page tells of its realms, as its title (each realm's
+/// `crossOriginIsolated` as `TOLD` has it): `self`'s, its `origin`, its `srcdoc` child's, its initial
 /// `about:blank` child's (`blank`), its cross-origin child's (`child`), a
 /// child of its origin in a window of its own (`same`: first of another
 /// origin, whose window it doesn't take), its worker's and its `data:` URL
@@ -27,8 +33,9 @@ const tell = (what, value) => {{
   told[what] = value;
   if (Object.keys(told).length == 11) document.title = JSON.stringify(told, Object.keys(told).sort());
 }};
-tell('self', self.crossOriginIsolated);
-tell('blank', b.contentWindow.crossOriginIsolated);
+const toldOf = (w) => w.crossOriginIsolated === (typeof w.SharedArrayBuffer == 'function') ? w.crossOriginIsolated : 'mismatch';
+tell('self', toldOf(self));
+tell('blank', toldOf(b.contentWindow));
 tell('origin', self.origin == location.origin);
 const times = [];
 for (let i = 0; i < 2000; i++) times.push(performance.now());
@@ -50,7 +57,7 @@ const worker = (url, what) => {{
   w.onerror = () => tell(what, 'error');
 }};
 worker('/worker.js', 'worker');
-worker('data:text/javascript,postMessage(self.crossOriginIsolated)', 'data');
+worker(`data:text/javascript,postMessage{TOLD}`, 'data');
 onmessage = (e) => tell(e.data[0], e.data[1]);
 n.onload = () => {{
   if (!n.dataset.went) {{
@@ -58,7 +65,7 @@ n.onload = () => {{
     n.src = '/same';
   }}
 }};
-onload = () => tell('srcdoc', s.contentWindow.crossOriginIsolated);
+onload = () => tell('srcdoc', toldOf(s.contentWindow));
 </script>"#
     )
 }
@@ -67,13 +74,13 @@ onload = () => tell('srcdoc', s.contentWindow.crossOriginIsolated);
 fn isolated_documents_and_workers_have_the_capability() {
     let child_route = Route::ok(
         "text/html",
-        "<script>parent.postMessage(['child', self.crossOriginIsolated], '*')</script>",
+        format!("<script>parent.postMessage(['child', {TOLD}], '*')</script>"),
     )
     .with_header("Cross-Origin-Resource-Policy", "cross-origin")
     .with_header("Cross-Origin-Embedder-Policy", "require-corp");
     let children = server(&[("/child", child_route)]);
     let child = children.url("/child").replace("127.0.0.1", "localhost");
-    let worker = Route::ok("text/javascript", "postMessage(self.crossOriginIsolated)")
+    let worker = Route::ok("text/javascript", format!("postMessage{TOLD}"))
         .with_header("Cross-Origin-Embedder-Policy", "require-corp");
     let server = server(&[
         (
@@ -87,7 +94,7 @@ fn isolated_documents_and_workers_have_the_capability() {
             "/same",
             Route::ok(
                 "text/html",
-                "<script>parent.postMessage(['same', self.crossOriginIsolated], '*')</script>",
+                format!("<script>parent.postMessage(['same', {TOLD}], '*')</script>"),
             )
             .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
         ),
