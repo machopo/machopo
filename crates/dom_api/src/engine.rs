@@ -1660,6 +1660,8 @@ pub struct WorkerGlobalParams {
     /// dedicated worker's agent cluster is its owner's), but for a worker
     /// of a `data:` URL (HTML's "run a worker").
     pub cross_origin_isolated: bool,
+    /// Its agent cluster: its owner's, whatever its own origin.
+    pub agent_cluster: dom::AgentCluster,
 }
 
 /// A dedicated worker's engine, on the worker's thread (Blink's

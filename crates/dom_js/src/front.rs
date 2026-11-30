@@ -2079,6 +2079,7 @@ pub(crate) fn history_state<'s>(
                     bytes,
                     transferred: None,
                     ports: Vec::new(),
+                    agent_cluster: None,
                 },
                 Vec::new(),
             )
@@ -2125,6 +2126,7 @@ fn entry_detail<'s>(
                     bytes,
                     transferred: None,
                     ports: Vec::new(),
+                    agent_cluster: None,
                 },
                 Vec::new(),
             )

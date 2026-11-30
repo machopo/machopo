@@ -84,9 +84,13 @@ fn a_worker_starts_its_worker() {
     )
     .expect("a worker");
     let origin = url::Url::parse("https://example.test/").unwrap().origin();
-    let document = dom.read(|cx| {
+    let (document, cluster) = dom.read(|cx| {
         let window = dom.1.current_window.borrow();
-        cx.node_id(cx.window_document(window.as_ref().unwrap().get(cx.gc)))
+        let window = window.as_ref().unwrap().get(cx.gc);
+        (
+            cx.node_id(cx.window_document(window)),
+            cx.context_agent_cluster(cx.window_context(window)),
+        )
     });
     assert_eq!(
         calls(&dom),
@@ -98,6 +102,7 @@ fn a_worker_starts_its_worker() {
             owner_loader: None,
             module: None,
             owner_cross_origin_isolated: false,
+            owner_agent_cluster: Box::new(cluster),
         })]
     );
     dom.read(|cx| {

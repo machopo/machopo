@@ -20,6 +20,7 @@ fn message(byte: u8, ports: Vec<PortEnd>) -> SerializedMessage {
         bytes: vec![byte],
         transferred: None,
         ports,
+        agent_cluster: None,
     }
 }
 

@@ -25,14 +25,18 @@ use crate::message_pipe::{Home, PortEnd};
 use crate::{Cx, DomString, Event, EventTargetImpl, TargetRef, Window, sites};
 
 /// A message's serialization: the engine's bytes (V8's `ValueSerializer`'s),
-/// what it transfers with them (`ArrayBuffer`s' backing stores), which only
-/// the engine reads, and the ends of the ports shipped with it, in the
-/// order the serialization numbers them. All of it may go to another
-/// thread.
+/// what it transfers or shares with them (`ArrayBuffer`s' backing stores,
+/// `SharedArrayBuffer`s'), which only the engine reads, and the ends of the
+/// ports shipped with it, in the order the serialization numbers them; the
+/// agent cluster of the memory it shares, the only one whose realms it
+/// deserializes in (Blink's `SerializedScriptValue::IsLockedToAgentCluster`;
+/// none for a message that shares none; boxed, as few do, so that a
+/// message stays small). All of it may go to another thread.
 pub struct SerializedMessage {
     pub bytes: Vec<u8>,
     pub transferred: Option<Box<dyn Any + Send>>,
     pub ports: Vec<PortEnd>,
+    pub agent_cluster: Option<Box<crate::AgentCluster>>,
 }
 
 /// A message waiting to be delivered (HTML's message of a posted message

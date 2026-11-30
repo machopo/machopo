@@ -39,6 +39,8 @@ use elise::{
 };
 
 mod abort;
+mod agent_cluster;
+pub use agent_cluster::AgentCluster;
 mod animation_objects;
 mod animations;
 mod attr;
@@ -888,6 +890,9 @@ struct Changes {
     microtasks: Cell<u8>,
     /// Each page's session history, keyed by `DocumentData::page_id` (`history`).
     session_history: RefCell<rustc_hash::FxHashMap<u64, history::SessionHistory>>,
+    /// Each page's browsing context group, keyed as `session_history`
+    /// (`agent_cluster`).
+    page_groups: RefCell<rustc_hash::FxHashMap<u64, u64>>,
     /// Whether a form was seen, and the elements `form` attributes name
     /// forms by (`form`).
     forms: form::FormState,

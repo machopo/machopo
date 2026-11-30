@@ -782,6 +782,7 @@ impl<'d> Front for TestFront<'d> {
             bytes,
             transferred: None,
             ports: Vec::new(),
+            agent_cluster: None,
         };
         Some((message, ports))
     }

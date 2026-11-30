@@ -65,6 +65,7 @@ mod scrolling;
 mod select;
 mod selections;
 mod shadow_dom;
+mod shared_memory;
 mod strings;
 mod style_sheets;
 mod svg;

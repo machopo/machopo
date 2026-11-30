@@ -203,6 +203,7 @@ fn create_worker_realm<'s>(
                 cx.worker_global_context(global),
                 params.cross_origin_isolated,
             );
+            cx.set_context_agent_cluster(cx.worker_global_context(global), params.agent_cluster);
             if params.module {
                 cx.set_worker_global_module(global);
             }

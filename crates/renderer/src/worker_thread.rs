@@ -831,6 +831,7 @@ fn run(thread: WorkerThread) {
             webdriver: agent.webdriver,
             module: start.module.is_some(),
             cross_origin_isolated: start.owner_cross_origin_isolated && url.scheme() != "data",
+            agent_cluster: (*start.owner_agent_cluster).clone(),
         },
         Box::new(host),
     );
@@ -1124,6 +1125,7 @@ mod tests {
             owner_loader: None,
             module: None,
             owner_cross_origin_isolated: false,
+            owner_agent_cluster: Box::new(dom::AgentCluster::new(0, url::Origin::new_opaque())),
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));

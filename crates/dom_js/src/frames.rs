@@ -990,6 +990,15 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
     Some(document)
 }
 
+/// The DOM told `page`'s browsing context group (its related pages',
+/// `PageData::related`): its windows' agent clusters are of it.
+pub(crate) fn tell_page_group(state: &crate::state::State, page: PageId) {
+    if let Some(data) = state.frames.page(page) {
+        let group = data.related;
+        state.dom.read(|cx| cx.set_page_group(page.0, group));
+    }
+}
+
 /// Top-level documents of pages related to `document`'s
 /// (`Frames::related_top_documents`).
 pub(crate) fn related_top_documents(
@@ -1061,6 +1070,7 @@ pub(crate) fn open_window(
         let page_id = state
             .frames
             .create_opened_page(opener_frame, focused, hidden);
+        tell_page_group(state, page_id);
         let root = state
             .frames
             .create_local_root(page_id, local_token, devtools_token);

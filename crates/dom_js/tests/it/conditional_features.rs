@@ -12,7 +12,7 @@ use crate::frames::{created, engine, log, run};
 
 /// The page's window committed with the capability or not, its `log` and
 /// body made.
-fn page(isolated: bool) -> crate::TestEngine {
+pub(crate) fn page(isolated: bool) -> crate::TestEngine {
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
     let top = engine.top_frame();
     engine

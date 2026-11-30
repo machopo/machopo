@@ -139,6 +139,7 @@ fn worker_of_kind(
             webdriver: false,
             module,
             cross_origin_isolated: false,
+            agent_cluster: dom::AgentCluster::new(0, url.origin()),
         },
         Box::new(Host(sent.clone())),
     );

@@ -470,13 +470,19 @@ impl ScriptEngine for V8Engine {
     }
 
     fn create_page(&mut self) -> PageId {
-        self.state().frames.create_page()
+        let state = self.state();
+        let page = state.frames.create_page();
+        crate::frames::tell_page_group(state, page);
+        page
     }
 
     fn close_page(&mut self, page: PageId) {
         let state = self.state();
         state.frames.close_page(page);
-        state.dom.read(|cx| cx.remove_page_session_history(page.0));
+        state.dom.read(|cx| {
+            cx.remove_page_session_history(page.0);
+            cx.remove_page_group(page.0);
+        });
     }
 
     fn create_local_root(

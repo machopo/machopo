@@ -5,13 +5,18 @@
 //! its place among the message's ports and read back as the port at that
 //! place; a transferred `ArrayBuffer` is V8's own transfer, its backing
 //! store taken from the buffer (then detached) and given to a new one
-//! where it is read. A `DOMException` (WebIDL's `[Serializable]`) is
+//! where it is read. A `SharedArrayBuffer` is shared, from a realm with the
+//! cross-origin isolated capability alone (not for storage): its backing
+//! store goes with the message, which only a realm of the sender's agent
+//! cluster reads (another's: a `messageerror`), as a new
+//! `SharedArrayBuffer` of the same memory. A `DOMException` (WebIDL's `[Serializable]`) is
 //! written as its name and message, a `QuotaExceededError` as its message,
 //! quota and amount requested, each read back as a new one of the realm
 //! where it is read (Blink's). Any other platform object is
 //! a `DataCloneError`.
 
 use std::any::Any;
+use std::cell::Cell;
 
 use dom::{EventTargetImpl, SerializedMessage};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
@@ -107,9 +112,32 @@ fn read_dom_exception<'s>(
     }
 }
 
-/// The backing stores of the `ArrayBuffer`s a message transfers, in order
+/// The backing stores of the `ArrayBuffer`s a message transfers and of the
+/// `SharedArrayBuffer`s it shares, each in order
 /// (`SerializedMessage::transferred`, which only this engine reads).
-struct Transferred(Vec<v8::SharedRef<v8::BackingStore>>);
+struct Transferred {
+    buffers: Vec<v8::SharedRef<v8::BackingStore>>,
+    shared: Vec<v8::SharedRef<v8::BackingStore>>,
+}
+
+/// The agent cluster of `context`'s realm (`Cx::context_agent_cluster`):
+/// one of its own for a context whose global isn't the DOM's.
+fn agent_cluster_of(
+    scope: &mut v8::PinScope<'_, '_>,
+    context: v8::Local<'_, v8::Context>,
+) -> dom::AgentCluster {
+    let own = || dom::AgentCluster::new(0, url::Origin::new_opaque());
+    let Some(mut scope) = state::scope(scope) else {
+        return own();
+    };
+    let Some(global) = crate::window::global_of(&mut scope, context) else {
+        return own();
+    };
+    let (state, _) = scope.state();
+    state
+        .dom
+        .read(|cx| cx.context_agent_cluster(cx.global_context(global.get(cx.gc))))
+}
 
 /// Throws a `DataCloneError` with `message`.
 fn throw_data_clone_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
@@ -120,12 +148,16 @@ fn throw_data_clone_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
 
 /// The serializer's delegate: the ports transferred (their wrappers, in
 /// order) are written as their places; any other platform object is a
-/// `DataCloneError`, as V8's own refusals (a function) are.
-struct ForMessage {
+/// `DataCloneError`, as V8's own refusals (a function) are. The
+/// `SharedArrayBuffer`s met have their backing stores put in `shared`, the
+/// caller's (the serializer owns the delegate), in the order their ids
+/// number them; none for storage, which shares no memory.
+struct ForMessage<'a> {
     ports: Vec<v8::Global<v8::Object>>,
+    shared: Option<&'a Cell<Vec<v8::SharedRef<v8::BackingStore>>>>,
 }
 
-impl v8::ValueSerializerImpl for ForMessage {
+impl v8::ValueSerializerImpl for ForMessage<'_> {
     fn throw_data_clone_error<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -178,14 +210,41 @@ impl v8::ValueSerializerImpl for ForMessage {
         None
     }
 
+    /// HTML's `StructuredSerializeInternal` of a `SharedArrayBuffer`: not
+    /// for storage, and from a realm with the cross-origin isolated
+    /// capability alone (the current one's: Blink's
+    /// `V8ScriptValueSerializer::GetSharedArrayBufferId`, its messages).
     fn get_shared_array_buffer_id<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
-        _shared_array_buffer: v8::Local<'s, v8::SharedArrayBuffer>,
+        shared_array_buffer: v8::Local<'s, v8::SharedArrayBuffer>,
     ) -> Option<u32> {
-        // Only a cross-origin isolated agent shares memory; machopo's aren't.
-        throw_data_clone_error(scope, "SharedArrayBuffer can't be cloned here.");
-        None
+        let Some(shared) = self.shared else {
+            throw_data_clone_error(
+                scope,
+                "A SharedArrayBuffer can not be serialized for storage.",
+            );
+            return None;
+        };
+        let context = scope.get_current_context();
+        if !crate::conditional_features::shared_array_buffer_allowed(scope, context) {
+            throw_data_clone_error(
+                scope,
+                "SharedArrayBuffer transfer requires self.crossOriginIsolated.",
+            );
+            return None;
+        }
+        let mut stores = shared.take();
+        let id = u32::try_from(stores.len()).ok();
+        if id.is_some() {
+            stores.push(shared_array_buffer.get_backing_store());
+        }
+        shared.set(stores);
+        // More than a `u32` numbers: the rest can't be told apart.
+        if id.is_none() {
+            throw_data_clone_error(scope, "Too many SharedArrayBuffers to clone.");
+        }
+        id
     }
 
     fn get_wasm_module_transfer_id(
@@ -200,12 +259,23 @@ impl v8::ValueSerializerImpl for ForMessage {
 
 /// The deserializer's delegate: a host object is a transferred port, read
 /// as its place among `ports` (the message's, wrapped where it is read),
-/// or a `DOMException`.
+/// or a `DOMException`; a `SharedArrayBuffer`, by its id, a new one of the
+/// backing store at that place among `shared`.
 struct FromMessage {
     ports: Vec<v8::Global<v8::Object>>,
+    shared: Vec<v8::SharedRef<v8::BackingStore>>,
 }
 
 impl v8::ValueDeserializerImpl for FromMessage {
+    fn get_shared_array_buffer_from_id<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        transfer_id: u32,
+    ) -> Option<v8::Local<'s, v8::SharedArrayBuffer>> {
+        let store = self.shared.get(usize::try_from(transfer_id).ok()?)?;
+        Some(v8::SharedArrayBuffer::with_backing_store(scope, store))
+    }
+
     fn read_host_object<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -314,6 +384,7 @@ pub(crate) fn serialize_message<'s>(
     source: Option<v8::Local<'s, v8::Object>>,
 ) -> Option<(SerializedMessage, Vec<v8::Local<'s, v8::Object>>)> {
     let items = transfer_items(scope.scope(), transfer, form)?;
+    let shared = Cell::new(Vec::new());
     let mut ports: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
     let mut buffers: Vec<(usize, v8::Local<'s, v8::ArrayBuffer>)> = Vec::new();
     for (index, item) in items.into_iter().enumerate() {
@@ -358,7 +429,13 @@ pub(crate) fn serialize_message<'s>(
             .iter()
             .map(|(_, port)| v8::Global::new(scope, *port))
             .collect();
-        let serializer = v8::ValueSerializer::new(scope, Box::new(ForMessage { ports: wrappers }));
+        let serializer = v8::ValueSerializer::new(
+            scope,
+            Box::new(ForMessage {
+                ports: wrappers,
+                shared: Some(&shared),
+            }),
+        );
         for (place, (_, buffer)) in buffers.iter().enumerate() {
             serializer.transfer_array_buffer(u32::try_from(place).unwrap_or(u32::MAX), *buffer);
         }
@@ -410,13 +487,25 @@ pub(crate) fn serialize_message<'s>(
             store
         })
         .collect();
-    let transferred =
-        (!stores.is_empty()).then(|| Box::new(Transferred(stores)) as Box<dyn Any + Send>);
+    let shared = shared.into_inner();
+    // Memory shared: only a realm of the sender's agent cluster reads it.
+    let agent_cluster = (!shared.is_empty()).then(|| {
+        let scope = scope.scope();
+        let context = scope.get_current_context();
+        Box::new(agent_cluster_of(scope, context))
+    });
+    let transferred = (!stores.is_empty() || !shared.is_empty()).then(|| {
+        Box::new(Transferred {
+            buffers: stores,
+            shared,
+        }) as Box<dyn Any + Send>
+    });
     Some((
         SerializedMessage {
             bytes,
             transferred,
             ports: Vec::new(),
+            agent_cluster,
         },
         ports.into_iter().map(|(_, port)| port).collect(),
     ))
@@ -430,7 +519,13 @@ pub(crate) fn serialize_for_storage<'s>(
     value: v8::Local<'s, v8::Value>,
 ) -> Option<Vec<u8>> {
     let context = scope.get_current_context();
-    let serializer = v8::ValueSerializer::new(scope, Box::new(ForMessage { ports: Vec::new() }));
+    let serializer = v8::ValueSerializer::new(
+        scope,
+        Box::new(ForMessage {
+            ports: Vec::new(),
+            shared: None,
+        }),
+    );
     serializer.write_header();
     match serializer.write_value(context, value) {
         Some(true) => Some(serializer.release()),
@@ -459,21 +554,33 @@ fn is_port<'s>(
 }
 
 /// `payload` deserialized in the current context, its host objects
-/// `ports`' wrappers and its transferred buffers new `ArrayBuffer`s of
-/// their backing stores: none if it doesn't deserialize.
+/// `ports`' wrappers, its transferred buffers new `ArrayBuffer`s of their
+/// backing stores and its shared ones new `SharedArrayBuffer`s of theirs:
+/// none if it doesn't deserialize, or if it shares memory of another agent
+/// cluster than the current realm's (HTML's `StructuredDeserialize` of a
+/// `SharedArrayBuffer`: a `DataCloneError`, a `messageerror` for a
+/// message).
 pub(crate) fn deserialize_message<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     payload: SerializedMessage,
     ports: Vec<v8::Global<v8::Object>>,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let context = scope.get_current_context();
-    v8::tc_scope!(let tc, scope);
-    let deserializer =
-        v8::ValueDeserializer::new(tc, Box::new(FromMessage { ports }), &payload.bytes);
-    let stores = payload
+    if let Some(cluster) = &payload.agent_cluster
+        && agent_cluster_of(scope, context) != **cluster
+    {
+        return None;
+    }
+    let (stores, shared) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
-        .map_or_else(Vec::new, |transferred| transferred.0);
+        .map_or_else(
+            || (Vec::new(), Vec::new()),
+            |transferred| (transferred.buffers, transferred.shared),
+        );
+    v8::tc_scope!(let tc, scope);
+    let deserializer =
+        v8::ValueDeserializer::new(tc, Box::new(FromMessage { ports, shared }), &payload.bytes);
     for (place, store) in stores.into_iter().enumerate() {
         let buffer = v8::ArrayBuffer::with_backing_store(tc, &store);
         deserializer.transfer_array_buffer(u32::try_from(place).unwrap_or(u32::MAX), buffer);

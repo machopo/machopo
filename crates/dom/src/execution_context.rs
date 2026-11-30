@@ -79,6 +79,10 @@ pub struct ExecutionContext {
     /// (or a worker's owner had it): `crossOriginIsolated`, its times'
     /// resolution.
     pub(crate) cross_origin_isolated: Cell<bool>,
+    /// A dedicated worker's agent cluster, its owner's (`agent_cluster`);
+    /// none for a window's, which its page and origin give. Taken and put
+    /// back.
+    pub(crate) agent_cluster: LocalExternal<Cell<Option<crate::AgentCluster>>>,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -105,6 +109,7 @@ impl<'gc> Cx<'_, 'gc> {
                 performance: None,
                 reporting: Cell::new(false),
                 cross_origin_isolated: Cell::new(false),
+                agent_cluster: LocalExternal::new(Cell::new(None)),
             },
         )
     }
@@ -130,7 +135,10 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The document of `context`'s global, if it has one (a window's): the
     /// DOM's own, as the global is.
-    fn context_document(&self, context: Gc<'gc, ExecutionContext>) -> Option<NodeRef<'gc>> {
+    pub(crate) fn context_document(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+    ) -> Option<NodeRef<'gc>> {
         let window = context.window.get(self.gc)?;
         Some(self.window_document(window))
     }
