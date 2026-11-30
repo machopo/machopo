@@ -1041,12 +1041,12 @@ fn a_sticky_layer_is_under_the_clips_around_it() {
     );
 }
 
-/// Under a filter nothing is a layer of its own, a fixed box in it either
-/// (in its containing block): the filter, and an opacity in it, are in one
-/// layer and painted there, never handed to the compositor, which draws no
-/// filter yet.
+/// A fixed box under a filter isn't a layer of its own (the filter is its
+/// containing block): with nothing else of its own under it, the filter,
+/// and an opacity in it, are in one layer, painted there (Blink
+/// decomposites it), not handed to the compositor.
 #[test]
-fn nothing_under_a_filter_is_a_layer_and_it_is_painted() {
+fn a_filter_over_one_layer_is_painted_into_it() {
     for style in ["filter: blur(1px)", "filter: blur(1px); opacity: 0.5"] {
         let p = paint_html(&format!(
             "<style>html, body {{ margin: 0 }}</style>
