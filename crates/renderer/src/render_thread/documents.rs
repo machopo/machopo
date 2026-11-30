@@ -518,6 +518,10 @@ impl ActiveRoot<'_> {
             node,
         )));
         self.set_viewport();
+        // Shown till a frame of this one is drawn, the compositor's layers
+        // are the document's before: told at once, so input it would handle
+        // with them comes here, for this one.
+        self.widget().layer_tree_host.document_committed();
         self.root.frames_changed = true;
         self.root.render_frames.commit_top(
             top,
@@ -1450,6 +1454,11 @@ impl ActiveRoot<'_> {
         let top = self.root.render_frames.top();
         next.view
             .show_child((Some(parent) != top).then_some(parent), view);
+        // Not in the compositor's layers till a frame of the next commit is
+        // drawn: input it would handle with them comes here.
+        if let Some(widget) = self.widget_opt() {
+            widget.layer_tree_host.document_committed();
+        }
         // The document before's `fetch()`es go with it (the DOM has it
         // discarded).
         self.cancel_fetches_of_gone_documents();

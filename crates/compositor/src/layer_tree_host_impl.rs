@@ -462,7 +462,6 @@ struct LayerTreeImpl {
     document_id: DocumentId,
     viewport_scroll_node: Option<ScrollNode>,
     root_scroll_origin: PointF,
-    #[allow(dead_code)]
     source_frame_number: u64,
 }
 
@@ -535,6 +534,8 @@ pub struct LayerTreeHostImpl {
     swap_promises: Vec<SwapPromise>,
     /// The document of the last frame submitted: what the user sees.
     drawn_document: Option<DocumentId>,
+    /// The commit (its source frame number) of the last frame submitted.
+    drawn_commit: Option<u64>,
     /// The viewport's scroll offset: the main thread's, and what the impl
     /// side scrolled since. Scrolling here needs no commit, and the tiles
     /// stay.
@@ -623,6 +624,7 @@ impl LayerTreeHostImpl {
             active_tree: None,
             swap_promises: Vec::new(),
             drawn_document: None,
+            drawn_commit: None,
             scroll: SyncedScrollOffset::default(),
             container_scrolls: HashMap::new(),
             tiles_prepared_for: None,
@@ -1587,6 +1589,12 @@ impl LayerTreeHostImpl {
         self.drawn_document
     }
 
+    /// The commit (its source frame number) of the last frame submitted,
+    /// if any was.
+    pub(crate) fn drawn_commit(&self) -> Option<u64> {
+        self.drawn_commit
+    }
+
     pub(crate) fn frame_sink(&mut self) -> &mut dyn LayerTreeFrameSink {
         self.frame_sink.as_mut()
     }
@@ -1604,6 +1612,7 @@ impl LayerTreeHostImpl {
                 .expect("a frame comes from the active tree");
             let local_surface_id = tree.local_surface_id;
             self.drawn_document = Some(tree.document_id);
+            self.drawn_commit = Some(tree.source_frame_number);
             self.frame_sink
                 .submit_compositor_frame(local_surface_id, frame);
             // With Viz's "frame drawn" of the same token: how long a

@@ -17,8 +17,10 @@
 //! the last. Navigating, and switching windows, go back to the top.
 //!
 //! Navigations wait as the page load strategy says, on machopo's
-//! `Page.lifecycleEvent`s for the navigation's loader and, for `normal`,
-//! on `Machopo.waitForLoad` (the page drawn). Element Click asks
+//! `Page.lifecycleEvent`s for the navigation's loader (WebDriver's
+//! readiness state; chromedriver's too: no frame is waited for, a
+//! screenshot asks for its own, and the page takes the input sent before
+//! it is drawn). Element Click asks
 //! machopo where the pointer goes (`Machopo.getElementClickPoint`, the element
 //! scrolled into view), then moves it there and clicks with
 //! `Input.dispatchMouseEvent`, straight to the tab's renderer, as
@@ -1244,9 +1246,7 @@ impl Session {
     }
 
     /// Waits for `loader`'s document as far as the page load strategy
-    /// says: `DOMContentLoaded` (`eager`), or `load` and the frame that
-    /// shows it drawn (`normal`), so what is asked next (a screenshot) sees
-    /// it.
+    /// says: `DOMContentLoaded` (`eager`), or `load` (`normal`).
     fn wait_for_load(&mut self, loader: &str, deadline: Option<Instant>) -> Result<()> {
         let wanted = match self.page_load_strategy {
             PageLoadStrategy::None => return Ok(()),
@@ -1277,19 +1277,6 @@ impl Session {
         match reached {
             None => Err(self.timed_out()),
             Some(Err(failure)) => Err(failure),
-            // The frame by the same deadline: a page whose script hangs
-            // after `load`, before the frame, never draws it.
-            Some(Ok(())) if self.page_load_strategy == PageLoadStrategy::Normal => {
-                let page = self.page();
-                match self.machopo.call_ok_until(
-                    Some(&page),
-                    Method::MachopoWaitForLoad,
-                    deadline,
-                )? {
-                    Some(_) => Ok(()),
-                    None => Err(self.timed_out()),
-                }
-            }
             Some(Ok(())) => Ok(()),
         }
     }

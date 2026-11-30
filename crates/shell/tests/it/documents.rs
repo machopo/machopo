@@ -222,9 +222,9 @@ fn the_compositor_scrolls_it() {
     assert_eq!(pixel(&scrolled, 10, 60), GREEN, "the viewport didn't");
 }
 
-/// The load asks for the frame `DidFinishLoad` goes with, though it
-/// changed nothing (a slow external script, the last thing parsed, that
-/// does nothing): the page's first frame was before it.
+/// Once loaded, the frame headless asks for (a visual state) is drawn,
+/// though the load changed nothing (a slow external script, the last thing
+/// parsed, that does nothing): the page's first frame was before it.
 #[test]
 fn the_load_is_drawn() {
     use std::collections::HashMap;

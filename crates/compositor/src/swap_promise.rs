@@ -7,8 +7,8 @@
 /// newer commit shows it too.
 ///
 /// Chromium's has `WillSwap` / `DidSwap` / `DidNotSwap(reason)`; this keeps
-/// the one answer the renderer needs, the frame (`DidFinishLoad`, input
-/// acks). Dropped without a call if the compositor shuts down first.
+/// the one answer the renderer needs, the frame (visual states,
+/// `ReftestWaitEnded`, input acks). Dropped without a call if the compositor shuts down first.
 pub struct SwapPromise {
     on_swap: Box<dyn FnOnce(Option<u64>) + Send>,
     input_ack: bool,

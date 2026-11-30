@@ -2876,9 +2876,7 @@ fn wheels_scroll_the_page() {
     let mut browser = Browser::start();
     let session = browser.attach();
     browser.navigate(&session, &server.url("/"));
-    // A wheel scrolls what is on the screen (the compositor's): the page
-    // before this one, till this one is drawn.
-    browser.drawn(&session);
+    // Maybe not drawn yet: automation's wheels are the page's all the same.
     let wheel = json!({ "type": "mouseWheel", "x": 10, "y": 20, "deltaY": 100, "modifiers": 8 });
     browser
         .call(Some(&session), "Input.dispatchMouseEvent", wheel.clone())

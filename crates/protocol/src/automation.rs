@@ -169,7 +169,7 @@ pub enum Method {
     MachopoNavigateFromAddressBar(Navigate),
     /// `Machopo.waitForLoad`: answered once the latest navigation that loads a
     /// document, of the session's tab (without one, the tab shown), has
-    /// loaded and the frame showing it is drawn (`DidFinishLoad`).
+    /// loaded (`DidFinishLoad`), drawn or not.
     MachopoWaitForLoad,
     /// `Machopo.dispatchWindowInput`: input to the window as the platform
     /// gives it (the tab strip, the toolbar, the page: wherever it lands),

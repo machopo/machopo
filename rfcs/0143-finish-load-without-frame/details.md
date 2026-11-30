@@ -17,7 +17,7 @@
 | shell | `headless.rs` | 用 `DidFinishLoad`（或 `ReftestWaitEnded`）的 token 認出要讀回的那張 frame；不帶 token 的是錯誤 | 載入完之後要一個 visual state，它的 token 是載入完的那一張；有 `reftest-wait` 時讀回 `ReftestWaitEnded` 那一張 |
 | shell | `automation.rs`（情境的執行器） | 呼叫 `Machopo.waitForLoad`，截圖用 `Machopo.captureWindow` | 截圖本來就要新畫面，不變 |
 | driver | `session.rs` 的 `wait_for_load` | `normal` 在 `load` 之後再呼叫 `Machopo.waitForLoad`（期限是 pageLoad 的逾時） | 只等 `load` 的 lifecycle event |
-| scripts | `bench/raster/raster.py` | 呼叫 `Machopo.waitForLoad` 之後量 | 確認量的東西不依賴「已經畫好」（它之後自己要畫面的話不變） |
+| scripts | `bench/raster/raster.py` | 呼叫 `Machopo.waitForLoad` 之後量 | 不變：答覆之後先等 2 秒才開始量，第一張 frame 早就畫了（`load` 之後約 15 到 20 ms） |
 | 測試 | browser 的 `devtools_session`、`window_open`、`loaders`、`multi_local_root`、`navigation`、`process_swap`、`site_per_process`，shell 的 `browser_view`、`documents`、`script`、`window_open`、`network`、`windowless` | 約 40 處斷言比對 `DidFinishLoad`（有的比 token）；browser 的 `DrivenViz::until_loaded` 以為收到它時已經畫好 | 照新的語意改；`until_loaded` 收到之後再要一個 visual state |
 
 ## 卡住的分析
@@ -51,7 +51,7 @@ Chrome 的做法（2026-11-30 讀的原始碼）：
 - `chrome/test/chromedriver/chrome_launcher.cc` 的 `kCommonSwitches` 有 `"allow-pre-commit-input"`：chromedriver 啟動的 Chrome 一律不丟。
 - `chrome/test/chromedriver/chrome/navigation_tracker.cc`：Navigate 等 `Page.loadEventFired`（或 `Page.frameStoppedLoading`）和 `document.readyState`，不等畫面。
 
-所以 machopo 照做：`RendererFlags::automation` 時不丟（machopodriver、情境、WPT 都在自動化模式下）。滾輪由 compositor 處理，捲的是它畫面上的那一份，新文件畫出來之前是舊的；Chrome 帶這個 switch 時一樣（輸入照樣進 compositor 的舊內容）。
+所以 machopo 照做：`RendererFlags::automation` 時不丟（machopodriver、情境、WPT 都在自動化模式下）。滾輪原本由 compositor 處理，捲的是它畫面上的那一份，新文件畫出來之前是舊的（Chrome 帶這個 switch 時一樣：輸入照樣進 compositor 的舊內容）；整套 WPT 因此有 5 個滾輪的測試失敗，第 2 步改成交給 main thread（`README.md` 的「已決定的事項」第 6 條）。
 
 ## 選項的比較
 

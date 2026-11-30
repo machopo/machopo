@@ -32,6 +32,10 @@ pub(crate) enum CompositorTask {
     SetNeedsBeginMainFrame(LocalFrameToken, bool),
     /// Whether a local root is shown.
     SetVisible(LocalFrameToken, bool),
+    /// A local root's main thread has a document (its own, or an
+    /// in-process child frame's) that frames before the commit numbered
+    /// so (the next) don't show.
+    DocumentCommitted(LocalFrameToken, u64),
     /// One local root's main side has gone (`ProxyMain::Stop`). Removes
     /// only that `ProxyImpl`; the compositor thread stays alive for other
     /// local roots until [`CompositorTask::Exit`].
@@ -254,6 +258,11 @@ impl CompositorRunner {
                         proxy.set_visible(visible);
                     }
                 }
+                CompositorTask::DocumentCommitted(token, from_commit) => {
+                    if let Some(proxy) = proxies.get_mut(&token) {
+                        proxy.document_committed(from_commit);
+                    }
+                }
             }
         }
         tracing::debug!("compositor thread exiting");
@@ -355,6 +364,19 @@ impl LayerTreeHost<ProxyMain> {
         self.proxy.visible = visible;
         self.proxy
             .post(CompositorTask::SetVisible(self.proxy.local_root, visible));
+    }
+
+    /// A navigation committed a document of the local root's (its own,
+    /// or an in-process child frame's): the compositor's layers don't show
+    /// it till a frame of the next commit is drawn. Told at once, not with
+    /// a commit: input that comes meanwhile isn't handled with layers
+    /// that don't show it (`ProxyImpl::handle_input_event`).
+    pub fn document_committed(&mut self) {
+        let next = self.source_frame_number();
+        self.proxy.post(CompositorTask::DocumentCommitted(
+            self.proxy.local_root,
+            next,
+        ));
     }
 
     /// `LayerTreeHost::IsVisible`.
@@ -496,6 +518,7 @@ mod tests {
                 CompositorTask::SetNeedsBeginMainFrame(_, false) => "SetNeedsBeginMainFrame(false)",
                 CompositorTask::SetVisible(_, true) => "SetVisible(true)",
                 CompositorTask::SetVisible(_, false) => "SetVisible(false)",
+                CompositorTask::DocumentCommitted(_, _) => "DocumentCommitted",
                 CompositorTask::Shutdown(_) => "Shutdown",
                 CompositorTask::Exit => "Exit",
             })

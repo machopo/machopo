@@ -3208,6 +3208,88 @@ document.querySelector('base').setAttribute('href', '/later/');
         web_contents.shutdown();
     }
 
+    /// So does automation's wheel: the compositor, whose layers are still
+    /// the document's before, hands it to the main thread, which gives it
+    /// to the new document; not canceled, it scrolls it.
+    #[test]
+    fn automations_wheel_reaches_a_document_not_drawn_yet() {
+        let tall = "<!DOCTYPE html><style>html, body { margin: 0 }</style>\
+            <div style='height: 3000px'></div><script>\
+            addEventListener('wheel', () => setTimeout(() => \
+              document.title = 'scrolled ' + Math.round(scrollY)));</script>";
+        let server = server(&[
+            (
+                "/one",
+                Route::ok("text/html", "<div style='height: 1000px'></div>"),
+            ),
+            ("/two", Route::ok("text/html", tall)),
+        ]);
+        let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz_flags(true, true);
+        let mut viz = DrivenViz::new(viz_rx, begin_frames);
+        web_contents.resize(gfx::Size::new(200, 200), 1.0);
+        web_contents.navigate(server.url("/one"));
+        viz.until_loaded(&mut web_contents, &host_rx);
+
+        viz.hold(&mut web_contents, &host_rx);
+        web_contents.navigate(server.url("/two"));
+        let two = web_contents.latest_navigation_id();
+        let drawn = viz.frames.len();
+        viz.run_until(&mut web_contents, &host_rx, "the load", |_, msg| {
+            matches!(msg, Some(RendererHostMsg::DidFinishLoad { navigation_id, .. }) if *navigation_id == two)
+        });
+        assert_eq!(viz.frames.len(), drawn, "nothing of it is drawn");
+        wheel(&mut web_contents, 10.0, 10.0, 100.0);
+        viz.run_until(&mut web_contents, &host_rx, "the wheel", |_, msg| {
+            matches!(msg, Some(RendererHostMsg::UpdateTitle(title)) if title == "scrolled 100")
+        });
+        web_contents.shutdown();
+    }
+
+    /// A person's wheel over a child frame whose new document isn't drawn
+    /// yet, though the page's is: the compositor, whose layers have the
+    /// document before there, hands it to the main thread, which gives it
+    /// to the new one (with the layers, the short document before would
+    /// have had no listener, and the page around it would have scrolled).
+    #[test]
+    fn a_wheel_reaches_a_child_frames_document_not_drawn_yet() {
+        let top = "<!DOCTYPE html><style>html, body { margin: 0 } \
+              iframe { display: block; border: 0; width: 150px; height: 100px } \
+              a { display: block; height: 50px }</style>\
+            <iframe name=f src=/short></iframe><a href=/tall target=f></a>\
+            <div style='height: 3000px'></div>";
+        let tall = "<!DOCTYPE html><style>html, body { margin: 0 }</style>\
+            <div style='height: 3000px'></div><script>\
+            addEventListener('wheel', () => setTimeout(() => \
+              parent.document.title = 'scrolled ' + Math.round(scrollY)));</script>";
+        let server = server(&[
+            ("/", Route::ok("text/html", top)),
+            ("/short", Route::ok("text/html", "<!DOCTYPE html>short")),
+            ("/tall", Route::ok("text/html", tall)),
+        ]);
+        let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz_flags(true, false);
+        let mut viz = DrivenViz::new(viz_rx, begin_frames);
+        web_contents.resize(gfx::Size::new(200, 200), 1.0);
+        web_contents.navigate(server.url("/"));
+        viz.until_loaded(&mut web_contents, &host_rx);
+
+        viz.hold(&mut web_contents, &host_rx);
+        let drawn = viz.frames.len();
+        click(&mut web_contents, 10.0, 120.0);
+        let tall_url = server.url("/tall");
+        viz.run_until(
+            &mut web_contents,
+            &host_rx,
+            "the child's commit",
+            |_, msg| msg.and_then(committed).as_deref() == Some(tall_url.as_str()),
+        );
+        assert_eq!(viz.frames.len(), drawn, "nothing of it is drawn");
+        wheel(&mut web_contents, 10.0, 10.0, 100.0);
+        viz.run_until(&mut web_contents, &host_rx, "the child's wheel", |_, msg| {
+            matches!(msg, Some(RendererHostMsg::UpdateTitle(title)) if title == "scrolled 100")
+        });
+        web_contents.shutdown();
+    }
+
     /// An ack waiting for a frame waits through render-blocking: the click
     /// adds a stylesheet that comes 300 ms later, the main frames until
     /// then are aborted, and the ack goes with the commit after it loads.

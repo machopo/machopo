@@ -144,6 +144,9 @@ pub(crate) struct ProxyImpl {
     needs_begin_frame: bool,
     /// The tab is shown (the scheduler's visibility).
     visible: bool,
+    /// The commit from whose frames on the main thread's documents are
+    /// shown, as it last told (`document_committed`): none before it does.
+    documents_drawn_from: Option<u64>,
 }
 
 impl ProxyImpl {
@@ -165,6 +168,7 @@ impl ProxyImpl {
             needs_redraw: false,
             needs_begin_frame: false,
             visible: true,
+            documents_drawn_from: None,
         }
     }
 
@@ -181,6 +185,26 @@ impl ProxyImpl {
     /// buffer is the pool's again.
     pub(crate) fn shared_image_pixels_returned(&mut self, mailbox: protocol::viz::Mailbox) {
         self.host_impl.shared_image_pixels_returned(mailbox);
+    }
+
+    /// A navigation committed a document of the main thread's (the local
+    /// root's own, or an in-process child frame's), which frames of the
+    /// commit numbered `from_commit` on show.
+    pub(crate) fn document_committed(&mut self, from_commit: u64) {
+        self.documents_drawn_from = Some(
+            self.documents_drawn_from
+                .map_or(from_commit, |before| before.max(from_commit)),
+        );
+    }
+
+    /// Whether a document the main thread has committed isn't drawn yet:
+    /// the last frame drawn is of a commit before it, or none was.
+    fn document_not_drawn(&self) -> bool {
+        self.documents_drawn_from.is_some_and(|from| {
+            self.host_impl
+                .drawn_commit()
+                .is_none_or(|drawn| drawn < from)
+        })
     }
 
     /// `Scheduler::SetVisible`: hidden, it asks for no `BeginFrame`s, and
@@ -252,6 +276,17 @@ impl ProxyImpl {
     /// taking along what was scrolled here, so the main thread hit tests
     /// where the user sees things; a commit will have to confirm that.
     pub(crate) fn handle_input_event(&mut self, event: InputEvent) {
+        // A wheel while the main thread shows a document not drawn yet
+        // isn't handled with the layers here, the document's before (they
+        // would scroll it, or drop the wheel for want of its listeners, as
+        // cc's `InputHandlerProxy::HandleMouseWheel` does with its tree):
+        // it goes to the main thread, which knows whose it is (a person's
+        // was aimed at the page on the screen, and goes nowhere;
+        // automation's is the new document's).
+        if matches!(event, InputEvent::MouseWheel { .. }) && self.document_not_drawn() {
+            self.post_input(event, InputDispatch::Blocking { cancelable: true });
+            return;
+        }
         let disposition = input_handler::handle_input_event(&mut self.host_impl, &event);
         // A wheel the compositor scrolled or dropped still goes to the page's
         // listeners, if it may have some, which can't cancel it.
@@ -800,9 +835,9 @@ mod tests {
     }
 
     /// What rides on a commit is answered in the order the commits came,
-    /// within a frame and across frames. The renderer's `DidFinishLoad`
-    /// for one navigation and the next one's both ride on commits, so an
-    /// old navigation's never reaches the browser after a newer one's.
+    /// within a frame and across frames. The renderer's visual states
+    /// (and `ReftestWaitEnded`) ride on commits, so an older one's answer
+    /// never reaches the browser after a newer one's.
     #[test]
     fn promises_are_answered_in_the_order_their_commits_came() {
         let mut s = setup();
@@ -1624,6 +1659,64 @@ mod tests {
                 other => panic!("not an ack: {other:?}"),
             })
             .collect()
+    }
+
+    /// While the main thread has a document not drawn yet (a navigation
+    /// committed it: the local root's own, or an in-process child frame's),
+    /// a wheel isn't handled with the layers here, which don't show it: it
+    /// goes to the main thread, blocking, aimed at the document drawn (the
+    /// main thread decides: a person's for a document no longer shown goes
+    /// nowhere, automation's to the new one). Once a frame of the commit
+    /// that brings it is drawn, wheels are handled here again.
+    #[test]
+    fn a_wheel_before_a_new_document_is_drawn_goes_to_the_main_thread() {
+        let mut s = drawn();
+        let blocking = |s: &mut Setup| {
+            s.to_main.lock().unwrap().iter().any(|task| {
+                matches!(
+                    task,
+                    ToMainThread::Input {
+                        dispatch: InputDispatch::Blocking { .. },
+                        ..
+                    }
+                )
+            })
+        };
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 50.0));
+        assert!(!blocking(&mut s), "the document drawn scrolls here");
+
+        s.proxy.document_committed(s.host.source_frame_number());
+        s.to_main.lock().unwrap().clear();
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 50.0));
+        let handed = s.to_main.lock().unwrap().pop();
+        assert!(
+            matches!(
+                handed,
+                Some(ToMainThread::Input {
+                    event: InputEvent::MouseWheel { .. },
+                    document: Some(DocumentId(1)),
+                    dispatch: InputDispatch::Blocking { cancelable: true },
+                    ..
+                })
+            ),
+            "{handed:?}"
+        );
+
+        s.host.set_document_id(DocumentId(2));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame(args(2));
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        s.proxy.set_needs_begin_main_frame(false);
+        assert!(
+            s.viz
+                .take()
+                .iter()
+                .any(|t| matches!(t, ToViz::Frame { .. })),
+            "the new document is drawn"
+        );
+        s.to_main.lock().unwrap().clear();
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 50.0));
+        assert!(!blocking(&mut s), "the document drawn scrolls here again");
     }
 
     /// `drawn()`, with a scroll container that isn't a layer at document y
