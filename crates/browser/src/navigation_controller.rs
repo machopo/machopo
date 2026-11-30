@@ -421,31 +421,38 @@ impl NavigationController {
         Some((count(index), count(length)))
     }
 
-    /// The site the main frame's navigation `navigation_id` commits its
-    /// document at `url` as, if it goes to an entry there is (a reload, a
-    /// traversal) whose item's document was at `url` too: the site that one
-    /// committed as. None for a new entry, another URL (a redirect), or an
-    /// item of no site.
+    /// The site `frame`'s navigation `navigation_id` commits its document at
+    /// `url` as, if it goes to an entry there is (a reload, a traversal) whose
+    /// item's document was at `url` too: the site that one committed as. None
+    /// for a new entry, another URL (a redirect), or an item of no site.
     #[expect(
         clippy::indexing_slicing,
         reason = "`current` is one of `entries`' indices (`push` sets it to the one it pushes and \
                   keeps those up to it), and a history navigation's is checked first"
     )]
-    pub(crate) fn kept_site(&self, navigation_id: u64, url: &str) -> Option<SiteInfo> {
+    pub(crate) fn kept_site(
+        &self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        url: &str,
+    ) -> Option<SiteInfo> {
         let index = match (self.pending.get(&navigation_id)?.kind, self.current) {
             (NavigationType::HistoryIndex(index), _) if index < self.entries.len() => index,
             (NavigationType::Reload, Some(current)) => current,
             _ => return None,
         };
-        let item = self.items.get(&self.entries[index].root.item)?;
+        let path = path(tree, frame)?;
+        let item_id = self.entries[index].root.find(&path)?.item;
+        let item = self.items.get(&item_id)?;
         if item.url != url {
             return None;
         }
         item.site_info.clone()
     }
 
-    /// The main frame's navigation `navigation_id` commits its document as
-    /// of `site`: the item it commits to keeps it.
+    /// `frame`'s navigation `navigation_id` commits its document as of `site`:
+    /// the item it commits to keeps it.
     pub(crate) fn committing_site(&mut self, navigation_id: u64, site: Option<SiteInfo>) {
         if let Some(pending) = self.pending.get_mut(&navigation_id) {
             pending.site = site;
@@ -506,16 +513,19 @@ impl NavigationController {
             .retain(|id, pending| *id > navigation_id || !(main_frame || pending.frame == frame));
         if main_frame {
             self.did_commit_main_frame(kind, navigation_id, url);
-            if let Some(item) = self
-                .current
-                .and_then(|current| self.entries.get(current))
-                .map(|entry| entry.root.item)
-                .and_then(|item| self.items.get_mut(&item))
-            {
-                item.site_info = site;
-            }
         } else {
             self.did_commit_child_frame(tree, frame, kind, navigation_id, url);
+        }
+        if let Some(current) = self.current
+            && let Some(path) = path(tree, frame)
+            && let Some(item_id) = self
+                .entries
+                .get(current)
+                .and_then(|entry| entry.root.find(&path))
+                .map(|node| node.item)
+            && let Some(item) = self.items.get_mut(&item_id)
+        {
+            item.site_info = site;
         }
         self.sweep();
     }
@@ -1909,5 +1919,47 @@ mod tests {
         controller.did_start(7, n2, NavigationType::Replace);
         controller.did_commit(&tree, root, 6, "b".into());
         assert_eq!(controller.pending.keys().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn child_frame_keeps_its_own_site_info_across_history_traversal() {
+        let tree = frames();
+        let root = tree.root();
+        let n1 = node(&tree, 1);
+        let site_of = |url: &str| SiteInfo::for_origin(url::Url::parse(url).unwrap().origin());
+        let site_a = site_of("https://a.test/");
+        let site_b = site_of("https://b.test/1");
+        let site_c = site_of("https://c.test/2");
+        let mut controller = NavigationController::default();
+
+        controller.did_start(1, root, NavigationType::NewEntry);
+        controller.committing_site(1, Some(site_a.clone()));
+        controller.did_commit(&tree, root, 1, "https://a.test/".into());
+
+        controller.did_start(2, n1, NavigationType::Replace);
+        controller.committing_site(2, Some(site_b.clone()));
+        controller.did_commit(&tree, n1, 2, "https://b.test/1".into());
+
+        controller.did_start(3, n1, NavigationType::NewEntry);
+        controller.committing_site(3, Some(site_c.clone()));
+        controller.did_commit(&tree, n1, 3, "https://c.test/2".into());
+
+        // Traversing child back to entry 0 keeps `site_b` (not root's `site_a`).
+        controller.did_start(4, n1, NavigationType::HistoryIndex(0));
+        assert_eq!(
+            controller.kept_site(&tree, n1, 4, "https://b.test/1"),
+            Some(site_b)
+        );
+        assert_eq!(
+            controller.kept_site(&tree, n1, 4, "https://other.test/"),
+            None
+        );
+
+        // Reloading child at entry 1 keeps `site_c`.
+        controller.did_start(5, n1, NavigationType::Reload);
+        assert_eq!(
+            controller.kept_site(&tree, n1, 5, "https://c.test/2"),
+            Some(site_c)
+        );
     }
 }

@@ -1,8 +1,9 @@
 # RFC 0142：OOPIF 跨行程 `FrameTree`、`frame_site` `ProcessLock` 與 `RemoteFrame` 骨架
 
 - 開始日期：2026-11-30
-- 狀態：👍 已接受：2026-11-30
+- 狀態：✅ 已完成：2026-11-30
 - 細節：`details.md`
+- 進度與驗收：`progress.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`F1`**（M4 OOPIF 軌道的第一張實作 RFC；建立在已完成的 `R1` [RFC 0136](../0136-multi-local-root-foundation/README.md) 通用多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座上，並預先銜接 [RFC 0140](../0140-document-domain/README.md) 已決定的事項第 3 條的 `ProcessLock` origin 維度；全程以 `--site-per-process` 旗標保護，預設關閉，直到後續 `T1` 驗收完成才切換為預設）。
 
@@ -79,10 +80,10 @@
 
 | 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
 | --- | --- | --- | --- | --- |
-| **A（建議）** | **`SiteInfo` 升級具名結構預留 origin 維度 + 依 `site_per_process` 切換 `ProcessLock` 檢查目標**：將 `SiteInfo::Web(Site)` 升級為 `SiteInfo::Web { site: Site, origin: Option<url::Origin> }`（一般網站 `origin: None`，供 [RFC 0140](../0140-document-domain/README.md) 未來送 `Origin-Agent-Cluster: ?1` 時直接填 `Some(origin)`）；新增 `site_info::allows_origin(lock, origin: &url::Origin)`（opaque 放行，tuple 檢查 `site == Site::of(origin)` 且若鎖帶 `origin` 則額外要求精確相等）。當 `site_per_process == true` 時，`register_loader` 與 `open_storage_area` 改呼叫 `allows_origin(lock, &origin)`（鎖的是 **frame 自己的 site／origin**，不再看 `top_frame_site`），且 `commit()` 對**所有 frame（含子 frame）**執行 `admits`／`set_site_info` 鎖檢；當 `site_per_process == false`（預設）時維持既有 `top_frame_site` 檢查 | 在 `--site-per-process` 下立刻落實完整的 per-frame Citadel/Jail 隔離（被攻破的父行程拿不到跨站子行程的任何 loader／cookie／storage，反之亦然）；直接兌現 RFC 0140 已決定的事項第 3 條，`0140` 恢復實作時零重構；預設模式 100% 零回歸 | `F1`–`T1` 過渡期間，`register_loader` 與 `open_storage_area` 保留一個 `site_per_process` 判斷分支（至 `T1` 切預設時清理） | 檢查成本與現有字串比較相當（省去序列化 `top_frame_site` 甚至更快），零額外配置 |
+| **A（最終定案）** | **`SiteInfo` 升級具名結構預留 origin 維度 + 依 `site_per_process` 切換 `ProcessLock` 檢查目標**：將 `SiteInfo::Web(Site)` 升級為 `SiteInfo::Web { site: Site, origin: Option<url::Origin> }`（一般網站 `origin: None`，供 [RFC 0140](../0140-document-domain/README.md) 未來送 `Origin-Agent-Cluster: ?1` 時直接填 `Some(origin)`）；新增 `site_info::allows_origin(lock, origin: &url::Origin)`（opaque 放行，tuple 檢查 `site == Site::of(origin)` 且若鎖帶 `origin` 則額外要求精確相等）。當 `site_per_process == true` 時，`register_loader` 與 `open_storage_area` 改呼叫 `allows_origin(lock, &origin)`（鎖的是 **frame 自己的 site／origin**，不再看 `top_frame_site`），且 `commit()` 對**所有 frame（含子 frame）**執行 `admits`／`set_site_info` 鎖檢；當 `site_per_process == false`（預設）時維持既有 `top_frame_site` 檢查 | 在 `--site-per-process` 下立刻落實完整的 per-frame Citadel/Jail 隔離（被攻破的父行程拿不到跨站子行程的任何 loader／cookie／storage，反之亦然）；直接兌現 RFC 0140 已決定的事項第 3 條，`0140` 恢復實作時零重構；預設模式 100% 零回歸 | `F1`–`T1` 過渡期間，`register_loader` 與 `open_storage_area` 保留一個 `site_per_process` 判斷分支（至 `T1` 切預設時清理） | 檢查成本與現有字串比較相當（省去序列化 `top_frame_site` 甚至更快），零額外配置 |
 | **B** | **只改字串版的 `allows(lock, frame_site)`，不在 `SiteInfo` 預留 `origin` 維度** | 少改約 30 行 `SiteInfo` 定義與測試 | 之後 RFC 0140（`G`）或 `X`（COEP）仍須回頭重改 `SiteInfo` 與所有 `allows` 呼叫點 | 多一次全 crate 重改 |
 
-**對照 Chromium**：Chromium 的 `content::SiteInfo` 為結構體（含 `site_url_`、`process_lock_url_`、`is_origin_keyed_` 等維度），`ChildProcessSecurityPolicyImpl::CanAccessDataForOrigin` 直接拿 `url::Origin` 對 `ProcessLock` 做檢查。**建議選 A**。
+**對照 Chromium**：Chromium 的 `content::SiteInfo` 為結構體（含 `site_url_`、`process_lock_url_`、`is_origin_keyed_` 等維度），`ChildProcessSecurityPolicyImpl::CanAccessDataForOrigin` 直接拿 `url::Origin` 對 `ProcessLock` 做檢查。採 **A**。
 
 ---
 
@@ -90,10 +91,10 @@
 
 | 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
 | --- | --- | --- | --- | --- |
-| **A（建議）** | **對齊 Chromium 歸屬規則**：(1) **初始 `about:blank` 與 `about:srcdoc`** 一律留在父 frame 的 `SiteInstance`（繼承父 origin，父頁須同步存取 `contentDocument`）；(2) **顯式導覽的 `about:blank`** 依 `SiteInfo::of_document` 歸入發起者（initiator）的網站行程（發起者為 opaque 時留原行程）；(3) **`data:` 與 opaque `blob:null/...` 子 frame** 留在父（或發起者）行程（不為每個內嵌 `data:` iframe 另起新行程；主 frame 導覽到 `data:` 照舊維持獨立行程）；(4) **非 opaque `http:`/`https:`/`blob:https://...`/`file:` 與錯誤頁子 frame** 統一依 `SiteInfo::of_document` 分配 `SiteInstance`（與父同站留父行程、不同站進該站行程，同 `BrowsingInstance` 下同站共用）；(5) **無 `allow-same-origin` 的 sandboxed iframe** 在 `F1` 照其目標 URL 站點歸屬（同站留父行程、跨站拆至跨站行程；獨立 sandboxed opaque process 留待 M4 後續） | 100% 符合 HTML 同步存取規則與 `ProcessLock` 安全性（opaque origin 無 cookie 且無跨站 storage）；避免 `<iframe src="data:...">` 每次多吃 ~25 MiB 記憶體與 5 ms 冷啟動；與 Chromium 桌面版行為完全一致 | `data:` 子 frame 與主 frame 的規則略有差異（子 frame 留父行程、主 frame 換獨立行程），需在 `commit()` 與文件註記清楚 | 最省記憶體，對內含大量 `data:` iframe 的頁面不造成行程爆炸 |
+| **A（最終定案）** | **對齊 Chromium 歸屬規則**：(1) **初始 `about:blank` 與 `about:srcdoc`** 一律留在父 frame 的 `SiteInstance`（繼承父 origin，父頁須同步存取 `contentDocument`）；(2) **顯式導覽的 `about:blank`** 依 `SiteInfo::of_document` 歸入發起者（initiator）的網站行程（發起者為 opaque 時留原行程）；(3) **`data:` 與 opaque `blob:null/...` 子 frame** 留在父（或發起者）行程（不為每個內嵌 `data:` iframe 另起新行程；主 frame 導覽到 `data:` 照舊維持獨立行程）；(4) **非 opaque `http:`/`https:`/`blob:https://...`/`file:` 與錯誤頁子 frame** 統一依 `SiteInfo::of_document` 分配 `SiteInstance`（與父同站留父行程、不同站進該站行程，同 `BrowsingInstance` 下同站共用）；(5) **無 `allow-same-origin` 的 sandboxed iframe** 在 `F1` 照其目標 URL 站點歸屬（同站留父行程、跨站拆至跨站行程；獨立 sandboxed opaque process 留待 M4 後續） | 100% 符合 HTML 同步存取規則與 `ProcessLock` 安全性（opaque origin 無 cookie 且無跨站 storage）；避免 `<iframe src="data:...">` 每次多吃 ~25 MiB 記憶體與 5 ms 冷啟動；與 Chromium 桌面版行為完全一致 | `data:` 子 frame 與主 frame 的規則略有差異（子 frame 留父行程、主 frame 換獨立行程），需在 `commit()` 與文件註記清楚 | 最省記憶體，對內含大量 `data:` iframe 的頁面不造成行程爆炸 |
 | **B** | **凡 `SiteInfo::of_document` 產生新 opaque `Site`（含 `data:` 子 frame）一律拆獨立行程** | 主 frame 與子 frame 規則完全同一行 | 每個 `<iframe src="data:text/html,...">` 都啟動一個 ~25 MiB 的獨立 OS process（WPT 測試常單頁塞數十個 `data:` iframe），記憶體與啟動延遲不可接受 | 極高記憶體與冷啟動開銷 |
 
-**對照 Chromium**：Chromium（`RenderFrameHostManager::GetSiteInstanceForNavigationRequest` 與 `ShouldAssignSiteForURL`）明確讓 `about:blank`、`about:srcdoc` 與 subframe `data:` 留在父／發起者 `SiteInstance`，只為 tuple-origin 跨站 iframe 與跨站錯誤頁切換 `SiteInstance`（sandboxed opaque process isolation 是近年獨立專案，RFC 0135 已列為 M4 後的「之後的可能」）。**建議選 A**。
+**對照 Chromium**：Chromium（`RenderFrameHostManager::GetSiteInstanceForNavigationRequest` 與 `ShouldAssignSiteForURL`）明確讓 `about:blank`、`about:srcdoc` 與 subframe `data:` 留在父／發起者 `SiteInstance`，只為 tuple-origin 跨站 iframe 與跨站錯誤頁切換 `SiteInstance`（sandboxed opaque process isolation 是近年獨立專案，RFC 0135 已列為 M4 後的「之後的可能」）。採 **A**。
 
 ---
 
@@ -101,10 +102,10 @@
 
 | 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
 | --- | --- | --- | --- | --- |
-| **A（建議）** | **在 `dom_js::Frames` 建置 `RemoteFrame` 結構表 + Browser 單向結構訊息（`SwapLocalToRemote` / `SwapRemoteToLocal`）+ `(RendererId, begin_id)` 追蹤**：`protocol` 新增 `RemoteFrameToken([u8; 16])`、`FrameToken::{Local, Remote}` 與 `FrameReplicationState { name, origin, sandbox }`，擴充 `CreateLocalRoot` 帶 `parent: Option<RemoteFrameToken>` 與 `replication`，並新增 `CreateRemoteFrame`、`SwapLocalToRemote`、`SwapRemoteToLocal`、`DeleteRemoteFrame`、`DidUpdateReplicationState`、`ChildFrameCrashed`（皆為非同步單向訊息，零同步等待）。`dom::ElementData` 對處於 remote 狀態的 `<iframe>` 設輕量旗標（Token 映射留在 `dom_js::Frames`），使 `src`/`srcdoc`/`sandbox` 變更與移除照常送給 Browser（`BeginNavigation` / `DidChangeFramePolicy` / `DidChangeSrcDoc` / `DidDetachFrame` 欄位改收 `FrameToken`），`contentDocument` 自然為 `null`，並於 Local→Remote 時呼叫 `layout.child_frame_removed` 撤掉本地 `FrameView`。Browser 端改以 `(RendererId, begin_id)` 追蹤取消窗口與 `NavigationDropped`；`LocalRootData` 明確區分 `is_main_frame` 與 local root | 對齊 Blink `RemoteFrame` 直接綁在 `HTMLFrameOwnerElement` 的設計，原地互換不摧毀 `<iframe>`；`S1` 直接在同一個 `RemoteFrame` 上掛 `RemoteDOMWindow`，`F2` 直接在同一表上讀 `RemoteFrameToken` 與 `crashed` 畫 `Layer::Surface`，完全零返工；無任何跨行程同步鎖或死鎖風險；`(RendererId, begin_id)` 徹底杜絕跨行程 `begin_id` 撞號 | 動到 `dom`（1 個輕量旗標）、`dom_api`（`ScriptEngine` 加預設 no-op 的 remote frame 方法、`FrameClient` 支援 `FrameToken`）、`dom_js`（`Frames` 增 `remote_frames` 與互換邏輯）與 `renderer`（`RenderThread` 接 6 則新訊息與 `is_main_frame` 分流） | `RemoteFrame` 僅幾十 bytes，單行程分頁零額外開銷；無同步 IPC 阻塞 |
+| **A（最終定案）** | **在 `dom_js::Frames` 建置 `RemoteFrame` 結構表 + Browser 單向結構訊息（`SwapLocalToRemote` / `SwapRemoteToLocal`）+ `(RendererId, begin_id)` 追蹤**：`protocol` 新增 `RemoteFrameToken([u8; 16])`、`FrameToken::{Local, Remote}` 與 `FrameReplicationState { name, origin, sandbox }`，擴充 `CreateLocalRoot` 帶 `parent: Option<RemoteFrameToken>` 與 `replication`，並新增 `CreateRemoteFrame`、`SwapLocalToRemote`、`SwapRemoteToLocal`、`DeleteRemoteFrame`、`DidUpdateReplicationState`、`ChildFrameCrashed`（皆為非同步單向訊息，零同步等待）。`dom::ElementData` 對處於 remote 狀態的 `<iframe>` 設輕量旗標（Token 映射留在 `dom_js::Frames`），使 `src`/`srcdoc`/`sandbox` 變更與移除照常送給 Browser（`BeginNavigation` / `DidChangeFramePolicy` / `DidChangeSrcDoc` / `DidDetachFrame` 欄位改收 `FrameToken`），`contentDocument` 自然為 `null`，並於 Local→Remote 時呼叫 `layout.child_frame_removed` 撤掉本地 `FrameView`。Browser 端改以 `(RendererId, begin_id)` 追蹤取消窗口與 `NavigationDropped`；`LocalRootData` 明確區分 `is_main_frame` 與 local root | 對齊 Blink `RemoteFrame` 直接綁在 `HTMLFrameOwnerElement` 的設計，原地互換不摧毀 `<iframe>`；`S1` 直接在同一個 `RemoteFrame` 上掛 `RemoteDOMWindow`，`F2` 直接在同一表上讀 `RemoteFrameToken` 與 `crashed` 畫 `Layer::Surface`，完全零返工；無任何跨行程同步鎖或死鎖風險；`(RendererId, begin_id)` 徹底杜絕跨行程 `begin_id` 撞號 | 動到 `dom`（1 個輕量旗標）、`dom_api`（`ScriptEngine` 加預設 no-op 的 remote frame 方法、`FrameClient` 支援 `FrameToken`）、`dom_js`（`Frames` 增 `remote_frames` 與互換邏輯）與 `renderer`（`RenderThread` 接 6 則新訊息與 `is_main_frame` 分流） | `RemoteFrame` 僅幾十 bytes，單行程分頁零額外開銷；無同步 IPC 阻塞 |
 | **B** | **把 `RemoteFrame` 暫放 `renderer::RenderFrames` 側表（不動 `dom` / `dom_api` / `dom_js`）** | `F1` 少改 3 個 crate | `dom_api` 處理 `<iframe>` 屬性變更與移除時看不到 remote 狀態，得反過來開 callback 查 renderer；到 `S1` 仍必須把整個 `RemoteFrame` 表搬進 `dom_js::Frames` | `S1` 必做二次搬家 |
 
-**對照 Chromium**：Blink 的 `RemoteFrame` 住在 DOM/Frame 層（與 `LocalFrame` 共繼承 `Frame`，同掛在 `HTMLFrameOwnerElement::content_frame_` 並由 `Frame::Swap` 原地替換），`FrameReplicationState` 存在 `RemoteFrame` 與 `SecurityContext` 上；Browser 以 `(RenderFrameHostId / ProcessId, navigation_token)` 對應取消窗口。**建議選 A**。
+**對照 Chromium**：Blink 的 `RemoteFrame` 住在 DOM/Frame 層（與 `LocalFrame` 共繼承 `Frame`，同掛在 `HTMLFrameOwnerElement::content_frame_` 並由 `Frame::Swap` 原地替換），`FrameReplicationState` 存在 `RemoteFrame` 與 `SecurityContext` 上；Browser 以 `(RenderFrameHostId / ProcessId, navigation_token)` 對應取消窗口。採 **A**。
 
 ---
 
@@ -112,10 +113,10 @@
 
 | 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
 | --- | --- | --- | --- | --- |
-| **A（建議）** | **子行程崩潰只影響該行程的節點（局部 `crashed` 狀態）+ 遞迴清理子孫行程 + 支援重導覽／重整恢復**：`BrowserView::on_contents_event` 改依來源 `RendererId` 分派（移除 `is_current_renderer` 只看主行程的限制），`WebContents::renderer_gone_for(hosts, renderer)` 區分崩潰角色：(1) 若為 `speculative` 槽位崩潰則僅丟棄 `speculative` 與取消導覽，保留原 `current` 完好無傷；(2) 若為主行程崩潰維持既有整頁 sad tab 並一併回收存活子行程；(3) 若為子行程 `current` 崩潰則僅標記 `current.renderer_id == renderer` 的子節點 `crashed = true`、遞迴移除其所有子孫節點（並對子孫中住在其他存活行程的 local root 送 `DestroyLocalRoot`，例如 `A→B→A` 中 B 崩潰時安全清掉內層 A 而不傷主頁 A）、清理全樹指向死行程的 `proxies`、通知父行程 `ChildFrameCrashed { remote }`，保留該子節點在 `FrameTree` 中等待父頁改 `src`、重新導覽或分頁重整時自動重建新 `LocalRoot` 並恢復 | 真正兌現 Site Isolation 容錯隔離（第三方 iframe 當機／壞訊息不殺主頁，`speculative` 崩潰亦不波及舊文件）；`A→B→A` 巢狀回收無孤兒 local root 與記憶體洩漏；`F2` 直接讀 `RemoteFrame::crashed` 畫 sad frame 畫面即可 | 需小心測試「單一子行程同時承載多個同站 iframe 一起崩潰」、「`speculative` 崩潰保留 `current`」與「`A→B→A` 崩潰 B 僅清內層 A」等拓樸 | 崩潰時僅走訪受影響子樹，正常路徑零開銷 |
+| **A（最終定案）** | **子行程崩潰只影響該行程的節點（局部 `crashed` 狀態）+ 遞迴清理子孫行程 + 支援重導覽／重整恢復**：`BrowserView::on_contents_event` 改依來源 `RendererId` 分派（移除 `is_current_renderer` 只看主行程的限制），`WebContents::renderer_gone_for(hosts, renderer)` 區分崩潰角色：(1) 若為 `speculative` 槽位崩潰則僅丟棄 `speculative` 與取消導覽，保留原 `current` 完好無傷；(2) 若為主行程崩潰維持既有整頁 sad tab 並一併回收存活子行程；(3) 若為子行程 `current` 崩潰則僅標記 `current.renderer_id == renderer` 的子節點 `crashed = true`、遞迴移除其所有子孫節點（並對子孫中住在其他存活行程的 local root 送 `DestroyLocalRoot`，例如 `A→B→A` 中 B 崩潰時安全清掉內層 A 而不傷主頁 A）、清理全樹指向死行程的 `proxies`、通知父行程 `ChildFrameCrashed { remote }`，保留該子節點在 `FrameTree` 中等待父頁改 `src`、重新導覽或分頁重整時自動重建新 `LocalRoot` 並恢復 | 真正兌現 Site Isolation 容錯隔離（第三方 iframe 當機／壞訊息不殺主頁，`speculative` 崩潰亦不波及舊文件）；`A→B→A` 巢狀回收無孤兒 local root 與記憶體洩漏；`F2` 直接讀 `RemoteFrame::crashed` 畫 sad frame 畫面即可 | 需小心測試「單一子行程同時承載多個同站 iframe 一起崩潰」、「`speculative` 崩潰保留 `current`」與「`A→B→A` 崩潰 B 僅清內層 A」等拓樸 | 崩潰時僅走訪受影響子樹，正常路徑零開銷 |
 | **B** | **`F1` 先讓任何子行程崩潰也整頁 sad tab，留到 `F2` 再改局部 sad frame** | 少寫約 80 行局部拆除與恢復程式 | 無法在 `F1` 驗證多行程容錯與 `A→B→A` 子樹回收，把核心行程生命週期邏輯推給負責繪圖的 `F2` | `F2` 混入行程管理職責 |
 
-**對照 Chromium**：Chromium 的 `RenderFrameHostImpl::RenderProcessGone` 對非主 frame 保留該 `FrameTreeNode` 並設為非 live、遞迴銷毀所有子孫（含嵌套孫子 OOPIF）、通知父端 `RemoteFrame` 進入 sad frame 狀態，下次導覽該節點或重整分頁即重新建立 `RenderFrameHost`。**建議選 A**。
+**對照 Chromium**：Chromium 的 `RenderFrameHostImpl::RenderProcessGone` 對非主 frame 保留該 `FrameTreeNode` 並設為非 live、遞迴銷毀所有子孫（含嵌套孫子 OOPIF）、通知父端 `RemoteFrame` 進入 sad frame 狀態，下次導覽該節點或重整分頁即重新建立 `RenderFrameHost`。採 **A**。
 
 ---
 
@@ -123,10 +124,10 @@
 
 | 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
 | --- | --- | --- | --- | --- |
-| **A（建議）** | **`--site-per-process` 為獨立開關（預設關閉），CLI 允許與 `--single-process` 並用，Browser 內部亦與測試用 `InProcess` 正交相容**：比照既有架構，Browser 內的 `site_per_process: bool` 與 `RendererLauncher`（真實 OS process vs in-process thread）為正交開關；CLI 允許同時傳 `--single-process --site-per-process`（跨站 iframe 拆到獨立 renderer thread、走同一套跨 `RemoteFrame` 協定，於 `--help` 註記無 OS sandbox 隔離） | Browser 端永遠只有一條程式路徑；從命令列實機重現 OOPIF 問題時，可用單一 debugger 掛一個 `machopo` 行程同時追蹤 Browser 與多個站點的 renderer thread；測試層亦可同時跑快速 in-process 與真實 multi-process 雙模式整合測試 | `--single-process` 與 `--site-per-process` 字面略有張力，需在 `--help` 明確說明並用時拆的是獨立 thread 而非 OS process（無 sandbox） | 實機與測試除錯成本最低、零雙軌維護成本 |
+| **A（最終定案）** | **`--site-per-process` 為獨立開關（預設關閉），CLI 允許與 `--single-process` 並用，Browser 內部亦與測試用 `InProcess` 正交相容**：比照既有架構，Browser 內的 `site_per_process: bool` 與 `RendererLauncher`（真實 OS process vs in-process thread）為正交開關；CLI 允許同時傳 `--single-process --site-per-process`（跨站 iframe 拆到獨立 renderer thread、走同一套跨 `RemoteFrame` 協定，於 `--help` 註記無 OS sandbox 隔離） | Browser 端永遠只有一條程式路徑；從命令列實機重現 OOPIF 問題時，可用單一 debugger 掛一個 `machopo` 行程同時追蹤 Browser 與多個站點的 renderer thread；測試層亦可同時跑快速 in-process 與真實 multi-process 雙模式整合測試 | `--single-process` 與 `--site-per-process` 字面略有張力，需在 `--help` 明確說明並用時拆的是獨立 thread 而非 OS process（無 sandbox） | 實機與測試除錯成本最低、零雙軌維護成本 |
 | **B** | **CLI 禁止 `--site-per-process` 與 `--single-process` 並用（直接報錯）**（測試層 API 仍各自獨立） | CLI 語意直覺，避免使用者誤以為 `--single-process --site-per-process` 有 OS process 隔離（與既有的 `--single-process` vs `--process-per-tab` 互斥風格一致） | 從命令列開真實視窗除錯 OOPIF 時無法收進單一 OS process 掛 debugger（須改採多行程 attach 或改寫 in-process Rust 測試） | 實機多行程除錯較繁瑣 |
 
-**對照 Chromium**：Chromium 的 `--site-per-process` 是獨立的站點隔離政策開關；machopo 在 RFC 0124 已定案讓 in-process renderer thread 與真實 renderer process 共用同一條 Browser 換行程路徑。**建議選 A**。
+**對照 Chromium**：Chromium 的 `--site-per-process` 是獨立的站點隔離政策開關；machopo 在 RFC 0124 已定案讓 in-process renderer thread 與真實 renderer process 共用同一條 Browser 換行程路徑。採 **A**。
 
 ---
 
@@ -142,7 +143,14 @@
     - `cli`：`--site-per-process` 參數解析與 `--help` 檢查。
     - 端到端多行程驗證：真實 OS process 下主頁 `a.test` 嵌跨站 `b.test`（不同 PID、獨立 `ProcessLock`）、雙 `b.test` 共用同 PID、`A→B→A` 內外層同 PID、子行程 `about:crash` 或 kill 後主頁仍存活可互動且重導覽該 iframe 恢復載入、分頁關閉正確回收所有子行程零殘留、`window.open` 自跨站 OOPIF iframe 呼叫時因該 iframe 已住在 `b.test` 行程自然通過 `ProcessLock` 檢查。
 - **Mutation test 與靜態檢查**：
-  - 每階段完成後撰寫並跑通對應 `mutants-*.toml`（100% 抓到）；階段與整份完成前跑 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 與 `python scripts/sanity.py` 全 7 項。
+  - 全部三段均已完成 mutation test（100% 抓到）與全工作區靜態／回歸檢查，詳細驗收項目、測試指令與結果見 [`progress.md`](progress.md)。
+
+### 實作踩坑與細節修正
+
+- **父文件 `load` 解鎖**：本地子 `<iframe>` 進行跨站導覽時，`dom_api::lifecycle::children_loading` 會因本地子 frame 仍在導覽而暫緩父文件的 `window.onload`／`DidFinishLoad`；當 `SwapLocalToRemote` 在父行程丟棄舊 `content_document` 並設 `remote_frame = true` 後，須於 `ActiveRoot::swap_local_to_remote` 立即呼叫 `self.finish_loads()`，才能解鎖父文件 `load` 事件。
+- **關閉分頁順序與子行程回收**：`WebContents::ask_to_shut_down()` 原本透過 `stop_navigations()` 提早呼叫 `frame_tree.reset()`，會在 `wait_for_shutdown()` 走訪 `distinct_local_roots()` 前清掉所有子 frame 導致子行程殘留；改為 `stop_navigations()` 只中止進行中的導覽與串流，待 `shutdown()`／`wait_for_shutdown()` 完整釋放每個 local root、撤銷其 Viz sink 與對存活行程送 `DeleteRemoteFrame` 後再 `reset()`。
+- **未鎖定 `about:blank` 父行程保護**：`prepare_subframe_commit` 判斷同行程沿用時要求 `rph.site_info() == Some(target_site)`（而非 `admits`，後者對未鎖定的 `None` 會回傳 `true`），確保未鎖定的 `about:blank` 父行程不會吸收首個跨站子 frame 而鎖成子網站。
+- **主頁導覽至既有 OOPIF 站點**：`WebContents::replace_renderer` 在換往目標站點（可能正由本分頁某 OOPIF 使用）之前，先清掉目標行程與其他存活行程內指向舊樹的殘留 proxy，避免舊 `R_main_in_B` 殘留在 Process B 中。
 
 ### 分階段
 
@@ -185,7 +193,7 @@
 
 ## 待決定
 
-沒有（已決定的事項第 1 至 6 條）。各階段開始時若遇新的細部實作選擇再補充確認。
+沒有。
 
 ## 之後的可能
 

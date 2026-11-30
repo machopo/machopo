@@ -2544,6 +2544,7 @@ pub(crate) mod tests {
                 top_frame_site: top.map(str::to_owned),
                 ..TrustedParams::default()
             },
+            opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
         };
         let b_site = crate::site_info::SiteInfo::of_document(
             "https://b.example/",

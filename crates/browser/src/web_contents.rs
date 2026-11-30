@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -19,14 +20,18 @@ use protocol::viz::{
     BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg, FrameSinkId, LocalSurfaceId,
     SurfaceId, VizMsg,
 };
-use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, TabId};
+use protocol::{
+    DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
+};
 
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 
 use crate::bad_message::BadMessageReason;
 use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
-use crate::frame_tree::{CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup};
+use crate::frame_tree::{
+    CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup, RemoteFrameProxy,
+};
 use crate::navigation_controller::{HistoryLoad, NavigationController, NavigationType};
 use crate::navigation_request::{
     BeginSource, DocumentLoad, HeldCommit, Loading, NavigationRequest, NavigationResponse,
@@ -276,12 +281,11 @@ pub struct WebContents {
     /// DevTools has the HTTP cache disabled for the tab
     /// (`Network.setCacheDisabled`): its navigations go past it.
     cache_disabled: bool,
-    /// How many of the renderer's own new entries it has heard of
+    /// How many of each renderer's own new entries this tab has heard of
     /// (`DidCommitSameDocumentNavigation`s neither `replace` nor a
-    /// traversal), which every place it gives the renderer says
-    /// (`entries_heard`): the renderer counts those it made after on top.
-    /// A new renderer's start again.
-    entries_heard: SequenceNumber<u64>,
+    /// traversal), which every place it gives that renderer says
+    /// (`entries_heard`): each renderer counts those it made after on top.
+    entries_heard: HashMap<RendererId, u64>,
     /// How to launch a renderer, again after one has gone.
     launch: Launch,
     /// Input events handed to the renderer that it (or its compositor) has
@@ -468,6 +472,21 @@ fn devtools_frame_token() -> DevToolsFrameToken {
 /// A fresh, never-reused IPC token for a local root instance.
 fn local_frame_token() -> LocalFrameToken {
     LocalFrameToken(random_token())
+}
+
+/// A fresh, never-reused IPC token for a remote frame proxy instance.
+fn remote_frame_token() -> RemoteFrameToken {
+    RemoteFrameToken(random_token())
+}
+
+/// Renderer provenance of a navigation being committed: which renderer sent
+/// `BeginNavigation` (so `begin_id` is forgotten when committing into a
+/// different renderer) and which renderer hosted the initiating frame (so
+/// inline `data:` / opaque `blob:` navigations stay with their initiator).
+#[derive(Clone, Copy, Default)]
+struct CommitSource {
+    begin_renderer: Option<RendererId>,
+    initiator_renderer: Option<RendererId>,
 }
 
 /// `content::OpenURLParams`: a link to open in another tab, which the new
@@ -676,7 +695,7 @@ impl WebContents {
             visible: true,
             focused: false,
             cache_disabled: false,
-            entries_heard: SequenceNumber::new(),
+            entries_heard: HashMap::new(),
             launch,
             input_in_flight: 0,
             devtools_sessions: Vec::new(),
@@ -824,7 +843,7 @@ impl WebContents {
             visible: true,
             focused: false,
             cache_disabled: false,
-            entries_heard: SequenceNumber::new(),
+            entries_heard: HashMap::new(),
             launch,
             input_in_flight: 0,
             devtools_sessions: Vec::new(),
@@ -946,10 +965,18 @@ impl WebContents {
     /// The same, for registering with Viz while it runs
     /// (`VizMsg::RegisterFrameSinkId`).
     pub fn begin_frame_observer(&self) -> BeginFrameObserver {
+        self.begin_frame_observer_for(self.main_handle(), self.main_frame_sink_id())
+    }
+
+    fn begin_frame_observer_for(
+        &self,
+        handle: &RendererHandle,
+        sink: FrameSinkId,
+    ) -> BeginFrameObserver {
         let on_event = self.launch.on_event.clone();
-        let (tab, sink) = (self.tab, self.main_frame_sink_id());
-        BeginFrameObserver::new(self.begin_frame_sender())
-            .with_pixels_returned(self.main_handle().pixels_returned_sender())
+        let tab = self.tab;
+        BeginFrameObserver::new(handle.begin_frame_sender())
+            .with_pixels_returned(handle.pixels_returned_sender())
             .with_first_frame(move || {
                 let on_event = on_event.lock().unwrap_or_else(|e| e.into_inner());
                 on_event(Some(tab), ContentsEvent::FirstFrame(sink));
@@ -1221,7 +1248,7 @@ impl WebContents {
                 continue;
             };
             let (url, document) = (item.url.clone(), item.document);
-            if load == HistoryLoad::DifferentDocument {
+            if load == HistoryLoad::DifferentDocument || self.frame_tree.is_crashed(frame) {
                 let asked = Asked {
                     renderer_initiated,
                     has_user_activation,
@@ -1615,6 +1642,10 @@ impl WebContents {
                 Some(HeldCommit::Page(document, origin)) => {
                     if let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id)
                     {
+                        let source = CommitSource {
+                            begin_renderer: navigation.begin.as_ref().map(|b| b.renderer),
+                            initiator_renderer: navigation.initiator_renderer,
+                        };
                         self.commit(
                             hosts,
                             frame,
@@ -1622,6 +1653,7 @@ impl WebContents {
                             navigation.commit_params,
                             document,
                             Some(origin),
+                            source,
                         );
                     }
                 }
@@ -1996,6 +2028,15 @@ impl WebContents {
             .and_then(RenderProcessHost::pid)
     }
 
+    /// The OS process id of `frame`'s active (`current`) renderer, if `frame`
+    /// is hosted in an out-of-process renderer.
+    pub fn frame_pid(&self, hosts: &RenderProcessHosts, frame: FrameTreeNodeId) -> Option<u32> {
+        let host = self.frame_tree.host(frame)?;
+        hosts
+            .host(&host.site_instance)
+            .and_then(RenderProcessHost::pid)
+    }
+
     /// The shared memory the browser keeps for what it sends the tab's
     /// renderer process: its bytes, and how many of its regions are free.
     /// None for a renderer in this process.
@@ -2127,7 +2168,19 @@ impl WebContents {
             hidden: !self.visible,
             focused: self.focused,
         };
-        let browsing_instance = self.browsing_instance();
+        // If reusing a renderer that already held remote proxies for this tab
+        // (e.g. a main-frame navigation into an existing OOPIF's site), delete
+        // those stale proxies before creating the new main-frame local root.
+        if let Some(existing) = &target
+            && let Some(target_rph) = hosts.host(existing)
+        {
+            let target_renderer = target_rph.id();
+            for proxy in self.frame_tree.remove_all_proxies_for(target_renderer) {
+                target_rph.send_process(RendererMsg::DeleteRemoteFrame {
+                    remote: proxy.token,
+                });
+            }
+        }
         let (new_instance, handle) = if let Some(existing) = target
             && let Some(shared) = hosts.share(&existing, local_root, self.tab, root_node)
             && let Some(host) = hosts.host(&shared)
@@ -2148,6 +2201,7 @@ impl WebContents {
         };
         let old_sink = self.main_frame_sink_id();
         let old_root_host = self.frame_tree.root_host().clone();
+        let remaining_proxies = self.frame_tree.all_proxies();
         // Release any out-of-process child local roots before resetting the tree.
         for child_root in self.frame_tree.distinct_local_roots() {
             if child_root.local_root == old_root_host.local_root {
@@ -2164,6 +2218,15 @@ impl WebContents {
         }
         let replaced =
             hosts.release_local_root(&old_root_host.site_instance, old_root_host.local_root);
+        // Clean up any remaining proxies held in renderers that stayed alive
+        // for other tabs.
+        for (proxy_renderer, proxy) in remaining_proxies {
+            if let Some(rph) = hosts.host_by_id(proxy_renderer) {
+                rph.send_process(RendererMsg::DeleteRemoteFrame {
+                    remote: proxy.token,
+                });
+            }
+        }
         self.frame_tree.reset_with_host(FrameHost::new_local_root(
             new_instance,
             handle,
@@ -2185,7 +2248,7 @@ impl WebContents {
             frame_sink_id,
             self.begin_frame_observer(),
         ));
-        self.entries_heard = SequenceNumber::new();
+        self.entries_heard.clear();
         if let Some(window_screen_rect) = self.window_screen_rect {
             self.main_handle()
                 .send(RendererMsg::UpdateScreenRects { window_screen_rect });
@@ -2310,6 +2373,11 @@ impl WebContents {
         );
         commit_params.set_browser_initiated(!asked.renderer_initiated && asked.elsewhere.is_none());
         let renderer_initiated = asked.renderer_initiated;
+        let initiator_renderer = asked
+            .initiator
+            .and_then(|node| self.frame_tree.host(node))
+            .map(FrameHost::renderer_id)
+            .or_else(|| asked.begin.as_ref().map(|begin| begin.renderer));
         if let Some((document, origin)) = page {
             // The renderer's: held till the task that asked is over.
             if asked.begin.is_some() {
@@ -2320,6 +2388,7 @@ impl WebContents {
                     redirects: Vec::new(),
                     commit_params,
                     renderer_initiated,
+                    initiator_renderer,
                     load: Loading::default(),
                     response: None,
                     end: None,
@@ -2343,6 +2412,10 @@ impl WebContents {
                 commit_params,
                 document,
                 Some(origin),
+                CommitSource {
+                    begin_renderer: None,
+                    initiator_renderer,
+                },
             );
             return;
         }
@@ -2385,6 +2458,7 @@ impl WebContents {
             redirects: Vec::new(),
             commit_params,
             renderer_initiated,
+            initiator_renderer,
             load: Loading::default(),
             response: None,
             end: None,
@@ -2613,6 +2687,557 @@ impl WebContents {
         on_event(Some(self.tab), event);
     }
 
+    /// Prepares the target `SiteInstance` and renderer lock for a main-frame
+    /// commit (`frame == root`), swapping the tab's main renderer if its site
+    /// or script engine does not match. Kept separate from subframe process
+    /// assignment so main-frame browsing-instance changes remain self-contained.
+    fn prepare_main_frame_commit(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        navigation_id: u64,
+        params: &mut CommitParams,
+        document: &CommittedDocument,
+        origin: &CommittedOrigin,
+    ) -> bool {
+        let root = self.frame_tree.root();
+        let paint_holding = self.allows_paint_holding(&origin.origin);
+        params.set_paint_holding(paint_holding);
+        let script_engine = ScriptEngineKind::of_document(
+            &document.mime_type,
+            &document.body,
+            self.launch.launcher.has_wasm_engine(),
+        );
+        params.set_script_engine(script_engine);
+        // A reload's or a traversal's to the same URL, the site its
+        // entry's document committed as (a `data:` URL's opaque one).
+        let site = self
+            .controller
+            .kept_site(&self.frame_tree, root, navigation_id, &document.url)
+            .or_else(|| SiteInfo::of_document(&document.url, origin));
+        let main_site = Rc::clone(self.main_site_instance());
+        // In a browsing instance of its own, it is in a renderer of its
+        // own: `instance_for` finds none of a new one's.
+        let swap = self.browsing_instance_swap(hosts, params, document, site.as_ref());
+        let browsing_instance = if swap.is_some() {
+            BrowsingInstanceId::new()
+        } else {
+            main_site.browsing_instance()
+        };
+        let shared = hosts
+            .instance_for(browsing_instance, site.as_ref(), script_engine)
+            .filter(|existing| !Rc::ptr_eq(existing, &main_site));
+        let needs_swap = swap.is_some()
+            || shared.is_some()
+            || hosts.host(&main_site).is_none_or(|host| {
+                !site_info::admits(host.site_info(), site.as_ref())
+                    || !host.admits_script_engine(script_engine)
+            });
+        if needs_swap {
+            if let Some(swap) = swap {
+                tracing::info!(?swap, url = %document.url, "a new browsing instance");
+            }
+            if !self.swap_renderer(hosts, shared, paint_holding, browsing_instance) {
+                self.controller.did_stop(navigation_id);
+                return false;
+            }
+            // The new renderer asked for nothing: the number was the
+            // one before's.
+            params.forget_begin_id();
+        }
+        // An opener policy's swap leaves the name behind too: a page of
+        // the group it left named it.
+        if swap.is_some_and(BrowsingInstanceSwap::clears_name) {
+            self.frame_tree.set_name(root, String::new());
+        }
+        self.controller.committing_site(navigation_id, site.clone());
+        let main_site = Rc::clone(self.main_site_instance());
+        let main_renderer = self.main_handle().id();
+        if let Some(site) = site {
+            let set = hosts
+                .host_mut(&main_site)
+                .map(|host| host.set_site_info(site.clone()));
+            if let Some(Err(lock)) = set {
+                self.lock_mismatch(
+                    hosts,
+                    main_renderer,
+                    &lock,
+                    &format!("{site:?}"),
+                    "a document",
+                );
+                self.controller.did_stop(navigation_id);
+                return false;
+            }
+        }
+        let set_engine = hosts
+            .host_mut(&main_site)
+            .map(|host| host.set_script_engine(script_engine));
+        if let Some(Err(locked)) = set_engine {
+            tracing::error!(
+                ?locked,
+                ?script_engine,
+                "a renderer's script engine lock refuses what it was to commit"
+            );
+            self.received_bad_message_from(
+                hosts,
+                main_renderer,
+                BadMessageReason::ProcessLockMismatch,
+            );
+            self.controller.did_stop(navigation_id);
+            return false;
+        }
+        true
+    }
+
+    /// Creates remote proxies inside `target_instance`'s renderer for every
+    /// ancestor of `frame` (root down to `frame`'s parent) that is not already
+    /// local or proxied in that renderer (`CreateProxiesForSiteInstance`).
+    fn create_proxies_for_site_instance(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        target_instance: &Rc<SiteInstance>,
+    ) {
+        let Some(target_rph) = hosts.host(target_instance) else {
+            return;
+        };
+        let target_renderer = target_rph.id();
+        let root = self.frame_tree.root();
+        for ancestor in self.frame_tree.ancestors_top_down(frame) {
+            if self
+                .frame_tree
+                .host(ancestor)
+                .is_some_and(|host| host.renderer_id() == target_renderer)
+            {
+                continue;
+            }
+            if self.frame_tree.proxy(ancestor, target_renderer).is_some() {
+                continue;
+            }
+            let parent_token = self.frame_tree.parent(ancestor).and_then(|parent| {
+                if let Some(parent_host) = self
+                    .frame_tree
+                    .host(parent)
+                    .filter(|host| host.renderer_id() == target_renderer)
+                {
+                    Some(FrameToken::Local(parent_host.local_token))
+                } else {
+                    self.frame_tree
+                        .proxy(parent, target_renderer)
+                        .map(|proxy| FrameToken::Remote(proxy.token))
+                }
+            });
+            let Some(devtools_frame_token) = self.frame_tree.devtools_token(ancestor) else {
+                continue;
+            };
+            let replication = self
+                .frame_tree
+                .replication_state(ancestor)
+                .unwrap_or_default();
+            let token = remote_frame_token();
+            target_rph.send_process(RendererMsg::CreateRemoteFrame {
+                page: self.page_token,
+                token,
+                devtools_frame_token,
+                parent: parent_token,
+                is_main_frame: ancestor == root,
+                replication,
+            });
+            self.frame_tree.insert_proxy(
+                ancestor,
+                target_renderer,
+                RemoteFrameProxy {
+                    token,
+                    site_instance: Rc::clone(target_instance),
+                },
+            );
+        }
+    }
+
+    /// Releases `host` (an out-of-process local root), invalidating its Viz
+    /// sink, removing it from `hosts` (unloading or abandoning if it was the
+    /// last local root on its process), and cleaning up any proxies for its
+    /// renderer if this tab no longer uses that renderer.
+    fn release_local_root_host(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        host: &FrameHost,
+        abandon: bool,
+    ) {
+        if let Some(sink) = host.frame_sink_id {
+            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+        }
+        if let Some(released) = hosts.release_local_root(&host.site_instance, host.local_root) {
+            if abandon {
+                released.abandon();
+            } else {
+                released.unload();
+            }
+        }
+        self.cleanup_unused_renderer_proxies(hosts, host.renderer_id());
+    }
+
+    /// If `renderer` no longer hosts any node (`current` or `speculative`) in
+    /// this tab, deletes all proxies belonging to `renderer` in this tab's
+    /// frame tree and drops any retired child tokens for `renderer`.
+    fn cleanup_unused_renderer_proxies(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        renderer: RendererId,
+    ) {
+        if self.frame_tree.has_renderer(renderer) {
+            return;
+        }
+        self.frame_tree.clear_retired_tokens_for(renderer);
+        self.entries_heard.remove(&renderer);
+        let removed_proxies = self.frame_tree.remove_all_proxies_for(renderer);
+        if let Some(rph) = hosts.host_by_id(renderer) {
+            for proxy in removed_proxies {
+                rph.send_process(RendererMsg::DeleteRemoteFrame {
+                    remote: proxy.token,
+                });
+            }
+        }
+    }
+
+    /// Discards `frame`'s pending `speculative` host (if any), stopping its
+    /// pending history navigations, releasing any out-of-process local root,
+    /// or swapping an uncommitted `SwapRemoteToLocal` child back into a remote
+    /// proxy in its parent process.
+    fn discard_speculative(&mut self, hosts: &mut RenderProcessHosts, frame: FrameTreeNodeId) {
+        let Some(spec_token) = self
+            .frame_tree
+            .speculative_host(frame)
+            .map(|spec| spec.local_token)
+        else {
+            return;
+        };
+        for nav_id in self.frame_tree.committing_ids_for(frame, spec_token) {
+            self.controller.did_stop(nav_id);
+        }
+        let Some(spec) = self.frame_tree.take_speculative_host(frame) else {
+            return;
+        };
+        if spec.is_local_root() {
+            self.release_local_root_host(hosts, &spec, false);
+        } else if !spec.crashed {
+            // An uncommitted `SwapRemoteToLocal` had already replaced the
+            // parent's remote proxy with `spec.local_token`; swap it back to a
+            // remote proxy so the parent's `<iframe>` stays consistent with
+            // `frame`'s remote `current`.
+            let remote = remote_frame_token();
+            let replication = self.frame_tree.replication_state(frame).unwrap_or_default();
+            let spec_renderer = spec.renderer_id();
+            self.frame_tree.insert_proxy(
+                frame,
+                spec_renderer,
+                RemoteFrameProxy {
+                    token: remote,
+                    site_instance: Rc::clone(&spec.site_instance),
+                },
+            );
+            self.frame_tree
+                .retire_child_token(spec_renderer, spec.local_token);
+            spec.handle.send(RendererMsg::SwapLocalToRemote {
+                frame: spec.local_token,
+                remote,
+                replication,
+            });
+        }
+    }
+
+    /// Prepares the target `(SiteInstance, RendererHandle, LocalFrameToken)`
+    /// for a subframe commit when `--site-per-process` is enabled:
+    ///
+    /// - Commits in place on `current` when `current` is live and already
+    ///   matches the subframe's assigned site and script engine.
+    /// - Swaps `Remote -> Local` (`SwapRemoteToLocal`) in `speculative` when
+    ///   the target matches `parent`'s live process while `current` is remote.
+    /// - Otherwise creates/reuses a site-locked `SiteInstance`, ensures all
+    ///   ancestor remote proxies exist in that process, creates a new subframe
+    ///   local root in `speculative` (`CreateLocalRoot`), and locks the target
+    ///   host before committing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "subframe process selection needs hosts, frame, navigation id, params, document, origin, and commit source"
+    )]
+    fn prepare_subframe_commit(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        params: &mut CommitParams,
+        document: &CommittedDocument,
+        origin: &CommittedOrigin,
+        source: CommitSource,
+    ) -> Option<(Rc<SiteInstance>, RendererHandle, LocalFrameToken)> {
+        let parent = self.frame_tree.parent(frame)?;
+        let parent_host = self.frame_tree.host(parent)?.clone();
+        let current_host = self.frame_tree.host(frame)?.clone();
+        let script_engine = ScriptEngineKind::of_document(
+            &document.mime_type,
+            &document.body,
+            self.launch.launcher.has_wasm_engine(),
+        );
+        params.set_script_engine(script_engine);
+        let site = self
+            .controller
+            .kept_site(&self.frame_tree, frame, navigation_id, &document.url)
+            .or_else(|| SiteInfo::of_subframe(&document.url, origin));
+        let about_srcdoc = crate::loader::about_path(&document.url) == Some("srcdoc");
+        let browsing_instance = self.browsing_instance();
+
+        // 1. Check whether `current_host` can commit this document in place.
+        let can_stay_in_current = !current_host.crashed
+            && hosts.host(&current_host.site_instance).is_some_and(|rph| {
+                if rph.is_ending() || !rph.admits_script_engine(script_engine) {
+                    return false;
+                }
+                if about_srcdoc {
+                    return current_host.renderer_id() == parent_host.renderer_id();
+                }
+                match &site {
+                    None => {
+                        current_host.renderer_id() == parent_host.renderer_id()
+                            || source.initiator_renderer == Some(current_host.renderer_id())
+                    }
+                    Some(target_site) => rph.site_info() == Some(target_site),
+                }
+            });
+        if can_stay_in_current {
+            self.discard_speculative(hosts, frame);
+            self.controller.committing_site(navigation_id, site);
+            if source
+                .begin_renderer
+                .is_some_and(|renderer| renderer != current_host.renderer_id())
+            {
+                params.forget_begin_id();
+            }
+            if let Some(Err(locked)) = hosts
+                .host_mut(&current_host.site_instance)
+                .map(|host| host.set_script_engine(script_engine))
+            {
+                tracing::error!(
+                    ?locked,
+                    ?script_engine,
+                    "a subframe renderer's script engine lock refuses what it was to commit"
+                );
+                self.received_bad_message_from(
+                    hosts,
+                    current_host.renderer_id(),
+                    BadMessageReason::ProcessLockMismatch,
+                );
+                self.controller.did_stop(navigation_id);
+                return None;
+            }
+            return Some((
+                current_host.site_instance,
+                current_host.handle,
+                current_host.local_token,
+            ));
+        }
+
+        // 2. Check whether the target belongs in `parent_host`'s process
+        //    (Remote -> Local via `SwapRemoteToLocal`).
+        let targets_parent = current_host.renderer_id() != parent_host.renderer_id()
+            && !parent_host.crashed
+            && hosts.host(&parent_host.site_instance).is_some_and(|rph| {
+                if rph.is_ending() || !rph.admits_script_engine(script_engine) {
+                    return false;
+                }
+                about_srcdoc || site.is_none() || rph.site_info() == site.as_ref()
+            });
+        if targets_parent {
+            let parent_renderer = parent_host.renderer_id();
+            // Reuse an existing uncommitted `SwapRemoteToLocal` speculative
+            // child in `parent`'s process if one is already in place.
+            if let Some(spec) = self.frame_tree.speculative_host(frame)
+                && !spec.is_local_root()
+                && !spec.crashed
+                && spec.renderer_id() == parent_renderer
+            {
+                let target = (
+                    Rc::clone(&spec.site_instance),
+                    spec.handle.clone(),
+                    spec.local_token,
+                );
+                self.controller.committing_site(navigation_id, site);
+                params.forget_begin_id();
+                return Some(target);
+            }
+            self.discard_speculative(hosts, frame);
+            let old_proxy = self.frame_tree.remove_proxy(frame, parent_renderer)?;
+            let devtools_frame_token = self.frame_tree.devtools_token(frame)?;
+            let new_local = local_frame_token();
+            let spec_host = parent_host.child(new_local);
+            let sandbox = params.sandbox_flags();
+            parent_host.handle.send(RendererMsg::SwapRemoteToLocal {
+                remote: old_proxy.token,
+                new_local,
+                devtools_frame_token,
+                sandbox,
+            });
+            self.frame_tree
+                .set_speculative_host(frame, spec_host.clone());
+            self.controller.committing_site(navigation_id, site);
+            params.forget_begin_id();
+            return Some((spec_host.site_instance, spec_host.handle, new_local));
+        }
+
+        // 3. Cross-process subframe local root (`CreateLocalRoot` in a shared
+        //    or newly launched site-locked renderer).
+        self.discard_speculative(hosts, frame);
+        let devtools_frame_token = self.frame_tree.devtools_token(frame)?;
+        let replication = self.frame_tree.replication_state(frame).unwrap_or_default();
+        let local_root = local_frame_token();
+        let frame_sink_id = FrameSinkId {
+            client_id: self.frame_sink_client_id,
+            sink_id: self.sink_ids.get_next(),
+        };
+        let existing = hosts.instance_for(browsing_instance, site.as_ref(), script_engine);
+        let (target_instance, handle) = if let Some(existing) = existing {
+            self.create_proxies_for_site_instance(hosts, frame, &existing);
+            let target_renderer = hosts.host(&existing)?.id();
+            let parent_remote = self
+                .frame_tree
+                .proxy(parent, target_renderer)
+                .map(|proxy| proxy.token);
+            let shared = hosts.share(&existing, local_root, self.tab, frame)?;
+            let handle = hosts.host(&shared)?.create_local_root(LocalRootInit {
+                local_root,
+                devtools_frame_token,
+                page: self.page_token,
+                is_main_frame: false,
+                parent: parent_remote,
+                replication,
+                frame_sink_id,
+                visual_properties: VisualProperties::default(),
+                hidden: !self.visible,
+                focused: self.focused,
+            });
+            (shared, handle)
+        } else {
+            let process = match self.launch.process(&self.viz, &self.partition) {
+                Ok(process) => process,
+                Err(e) => {
+                    tracing::error!("failed to launch a subframe renderer: {e}");
+                    self.controller.did_stop(navigation_id);
+                    return None;
+                }
+            };
+            let instance = hosts.add(browsing_instance, process, local_root, self.tab, frame);
+            self.create_proxies_for_site_instance(hosts, frame, &instance);
+            let target_renderer = hosts.host(&instance)?.id();
+            let parent_remote = self
+                .frame_tree
+                .proxy(parent, target_renderer)
+                .map(|proxy| proxy.token);
+            let handle = hosts.host(&instance)?.create_local_root(LocalRootInit {
+                local_root,
+                devtools_frame_token,
+                page: self.page_token,
+                is_main_frame: false,
+                parent: parent_remote,
+                replication,
+                frame_sink_id,
+                visual_properties: VisualProperties::default(),
+                hidden: !self.visible,
+                focused: self.focused,
+            });
+            (instance, handle)
+        };
+        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+            frame_sink_id,
+            self.begin_frame_observer_for(&handle, frame_sink_id),
+        ));
+        if let Some(window_screen_rect) = self.window_screen_rect {
+            handle.send(RendererMsg::UpdateScreenRects { window_screen_rect });
+        }
+        let spec_host = FrameHost::new_local_root(
+            Rc::clone(&target_instance),
+            handle.clone(),
+            local_root,
+            frame_sink_id,
+        );
+        self.frame_tree.set_speculative_host(frame, spec_host);
+        self.controller.committing_site(navigation_id, site.clone());
+        let target_renderer = handle.id();
+        if let Some(site) = site {
+            let set = hosts
+                .host_mut(&target_instance)
+                .map(|host| host.set_site_info(site.clone()));
+            if let Some(Err(lock)) = set {
+                self.lock_mismatch(
+                    hosts,
+                    target_renderer,
+                    &lock,
+                    &format!("{site:?}"),
+                    "a subframe document",
+                );
+                self.controller.did_stop(navigation_id);
+                return None;
+            }
+        }
+        let set_engine = hosts
+            .host_mut(&target_instance)
+            .map(|host| host.set_script_engine(script_engine));
+        if let Some(Err(locked)) = set_engine {
+            tracing::error!(
+                ?locked,
+                ?script_engine,
+                "a subframe renderer's script engine lock refuses what it was to commit"
+            );
+            self.received_bad_message_from(
+                hosts,
+                target_renderer,
+                BadMessageReason::ProcessLockMismatch,
+            );
+            self.controller.did_stop(navigation_id);
+            return None;
+        }
+        if let Some(name) = self.frame_tree.name(frame).filter(|n| !n.is_empty()) {
+            params.set_frame_name(name.to_owned());
+        }
+        params.forget_begin_id();
+        Some((target_instance, handle, local_root))
+    }
+
+    /// Completes promotion of `node`'s `speculative` host into `current`:
+    /// tears down any descendants that belonged to `old_host`'s document, and
+    /// either swaps `old_host` in place into a remote proxy in its parent
+    /// process (`SwapLocalToRemote`) or releases the old out-of-process local
+    /// root.
+    fn finish_speculative_promotion(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        node: FrameTreeNodeId,
+        old_host: FrameHost,
+    ) {
+        let removed_children = self.frame_tree.remove_children_of(node);
+        self.teardown_removed_nodes(hosts, removed_children);
+        if old_host.is_local_root() {
+            self.release_local_root_host(hosts, &old_host, false);
+        } else if !old_host.crashed {
+            let remote = remote_frame_token();
+            let replication = self.frame_tree.replication_state(node).unwrap_or_default();
+            let old_renderer = old_host.renderer_id();
+            self.frame_tree.insert_proxy(
+                node,
+                old_renderer,
+                RemoteFrameProxy {
+                    token: remote,
+                    site_instance: Rc::clone(&old_host.site_instance),
+                },
+            );
+            self.frame_tree
+                .retire_child_token(old_renderer, old_host.local_token);
+            old_host.handle.send(RendererMsg::SwapLocalToRemote {
+                frame: old_host.local_token,
+                remote,
+                replication,
+            });
+        }
+    }
+
     /// `frame` commits `document`, navigation `navigation_id`'s, with
     /// `params`, in the renderer the tab has now (a new one if the one
     /// before has gone since the navigation started: Chromium's crashed
@@ -2629,8 +3254,14 @@ impl WebContents {
     /// or what its history entry committed as: `site_info::admits`) or
     /// its script engine (`ScriptEngineKind::of_document`,
     /// `admits_script_engine`); its site and script engine lock a renderer
-    /// that has none yet. A document or loader the lock refuses ends the
+    /// that has none yet. When `--site-per-process` is enabled, subframes
+    /// likewise isolate into per-site processes via `speculative` hosts and
+    /// remote proxies. A document or loader the lock refuses ends the
     /// renderer as for a bad message, and nothing commits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "committing a navigation takes hosts, frame, id, params, document, origin, and commit source"
+    )]
     fn commit(
         &mut self,
         hosts: &mut RenderProcessHosts,
@@ -2639,6 +3270,7 @@ impl WebContents {
         mut params: CommitParams,
         document: CommittedDocument,
         origin: Option<CommittedOrigin>,
+        source: CommitSource,
     ) -> Option<crate::render_process_host::LoadCompleter> {
         if self.is_crashed() {
             self.relaunch(hosts);
@@ -2653,104 +3285,44 @@ impl WebContents {
         } else {
             origin
         };
-        if frame == self.frame_tree.root() {
-            let paint_holding = self.allows_paint_holding(&origin.origin);
-            params.set_paint_holding(paint_holding);
-            let script_engine = ScriptEngineKind::of_document(
-                &document.mime_type,
-                &document.body,
-                self.launch.launcher.has_wasm_engine(),
-            );
-            params.set_script_engine(script_engine);
-            // A reload's or a traversal's to the same URL, the site its
-            // entry's document committed as (a `data:` URL's opaque one).
-            let site = self
-                .controller
-                .kept_site(navigation_id, &document.url)
-                .or_else(|| SiteInfo::of_document(&document.url, &origin));
-            let main_site = Rc::clone(self.main_site_instance());
-            // In a browsing instance of its own, it is in a renderer of its
-            // own: `instance_for` finds none of a new one's.
-            let swap = self.browsing_instance_swap(hosts, &params, &document, site.as_ref());
-            let browsing_instance = if swap.is_some() {
-                BrowsingInstanceId::new()
-            } else {
-                main_site.browsing_instance()
-            };
-            let shared = hosts
-                .instance_for(browsing_instance, site.as_ref(), script_engine)
-                .filter(|existing| !Rc::ptr_eq(existing, &main_site));
-            let needs_swap = swap.is_some()
-                || shared.is_some()
-                || hosts.host(&main_site).is_none_or(|host| {
-                    !site_info::admits(host.site_info(), site.as_ref())
-                        || !host.admits_script_engine(script_engine)
-                });
-            if needs_swap {
-                if let Some(swap) = swap {
-                    tracing::info!(?swap, url = %document.url, "a new browsing instance");
-                }
-                if !self.swap_renderer(hosts, shared, paint_holding, browsing_instance) {
-                    self.controller.did_stop(navigation_id);
-                    return None;
-                }
-                // The new renderer asked for nothing: the number was the
-                // one before's.
-                params.forget_begin_id();
-            }
-            // An opener policy's swap leaves the name behind too: a page of
-            // the group it left named it.
-            if swap.is_some_and(BrowsingInstanceSwap::clears_name) {
-                self.frame_tree.set_name(frame, String::new());
-            }
-            self.controller.committing_site(navigation_id, site.clone());
-            let main_site = Rc::clone(self.main_site_instance());
-            let main_renderer = self.main_handle().id();
-            if let Some(site) = site {
-                let set = hosts
-                    .host_mut(&main_site)
-                    .map(|host| host.set_site_info(site.clone()));
-                if let Some(Err(lock)) = set {
-                    self.lock_mismatch(
-                        hosts,
-                        main_renderer,
-                        &lock,
-                        &format!("{site:?}"),
-                        "a document",
-                    );
-                    self.controller.did_stop(navigation_id);
-                    return None;
-                }
-            }
-            let set_engine = hosts
-                .host_mut(&main_site)
-                .map(|host| host.set_script_engine(script_engine));
-            if let Some(Err(locked)) = set_engine {
-                tracing::error!(
-                    ?locked,
-                    ?script_engine,
-                    "a renderer's script engine lock refuses what it was to commit"
-                );
-                self.received_bad_message_from(
-                    hosts,
-                    main_renderer,
-                    BadMessageReason::ProcessLockMismatch,
-                );
-                self.controller.did_stop(navigation_id);
+        let (target_site, target_handle, local_frame) = if frame == self.frame_tree.root() {
+            if !self.prepare_main_frame_commit(
+                hosts,
+                navigation_id,
+                &mut params,
+                &document,
+                &origin,
+            ) {
                 return None;
             }
-        }
-        let Some((target_site, target_handle, local_frame)) =
-            self.frame_tree.host(frame).map(|host| {
+            let root = self.frame_tree.root_host();
+            (
+                Rc::clone(&root.site_instance),
+                root.handle.clone(),
+                root.local_token,
+            )
+        } else if self.site_per_process {
+            self.prepare_subframe_commit(
+                hosts,
+                frame,
+                navigation_id,
+                &mut params,
+                &document,
+                &origin,
+                source,
+            )?
+        } else {
+            let Some(target) = self.frame_tree.host(frame).map(|host| {
                 (
                     Rc::clone(&host.site_instance),
                     host.handle.clone(),
                     host.local_token,
                 )
-            })
-        else {
-            self.controller.did_stop(navigation_id);
-            return None;
+            }) else {
+                self.controller.did_stop(navigation_id);
+                return None;
+            };
+            target
         };
         if frame == self.frame_tree.root()
             && let Some(name) = self.frame_tree.name(frame)
@@ -2811,7 +3383,12 @@ impl WebContents {
         );
         let before = self.frame_tree.take_any_document_load(frame);
         let place = self.controller.commit_place(navigation_id);
-        params.set_history_place(place, self.entries_heard.peek());
+        let heard = self
+            .entries_heard
+            .get(&target_handle.id())
+            .copied()
+            .unwrap_or(0);
+        params.set_history_place(place, heard);
         let completer =
             target_handle.commit_navigation(local_frame, params, navigation_id, document, loader);
         // The document before is no more: its body stops, and the renderer
@@ -3096,6 +3673,10 @@ impl WebContents {
             navigation.url.clone(),
             crate::loader::error_page(&error),
         );
+        let source = CommitSource {
+            begin_renderer: navigation.begin.as_ref().map(|b| b.renderer),
+            initiator_renderer: navigation.initiator_renderer,
+        };
         self.commit(
             hosts,
             frame,
@@ -3103,6 +3684,7 @@ impl WebContents {
             navigation.commit_params,
             document,
             None,
+            source,
         );
     }
 
@@ -3145,7 +3727,11 @@ impl WebContents {
     /// The browser's `messages` for `frame`'s console, errors, after what
     /// it committed (Chromium's `SendDeferredConsoleMessages`).
     fn add_messages_to_console(&self, frame: FrameTreeNodeId, messages: Vec<String>) {
-        let Some(host) = self.frame_tree.host(frame) else {
+        let Some(host) = self
+            .frame_tree
+            .speculative_host(frame)
+            .or_else(|| self.frame_tree.host(frame))
+        else {
             return;
         };
         for text in messages {
@@ -3176,14 +3762,20 @@ impl WebContents {
             return;
         };
         let NavigationRequest {
+            begin,
             mut commit_params,
             redirects,
+            initiator_renderer,
             load,
             response,
             end,
             mut opener_policy,
             ..
         } = navigation;
+        let source = CommitSource {
+            begin_renderer: begin.as_ref().map(|b| b.renderer),
+            initiator_renderer,
+        };
         let Some(response) = response else {
             return;
         };
@@ -3216,7 +3808,15 @@ impl WebContents {
             let document =
                 CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
             if self
-                .commit(hosts, frame, navigation_id, commit_params, document, None)
+                .commit(
+                    hosts,
+                    frame,
+                    navigation_id,
+                    commit_params,
+                    document,
+                    None,
+                    source,
+                )
                 .is_some()
             {
                 self.add_messages_to_console(frame, deferred);
@@ -3261,7 +3861,15 @@ impl WebContents {
             });
             let document =
                 CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
-            self.commit(hosts, frame, navigation_id, commit_params, document, None);
+            self.commit(
+                hosts,
+                frame,
+                navigation_id,
+                commit_params,
+                document,
+                None,
+                source,
+            );
             return;
         }
         let header = |name: &str| {
@@ -3299,7 +3907,15 @@ impl WebContents {
                 .as_ref()
                 .is_some_and(CrossOriginOpenerPolicyStatus::requires_swap),
         );
-        let completer = self.commit(hosts, frame, navigation_id, commit_params, document, None);
+        let completer = self.commit(
+            hosts,
+            frame,
+            navigation_id,
+            commit_params,
+            document,
+            None,
+            source,
+        );
         if completer.is_some() {
             self.add_messages_to_console(frame, deferred);
         }
@@ -3331,13 +3947,19 @@ impl WebContents {
             return;
         };
         let NavigationRequest {
+            begin,
             mut commit_params,
             url,
             redirects,
+            initiator_renderer,
             mut opener_policy,
             blob_opener_policy,
             ..
         } = navigation;
+        let source = CommitSource {
+            begin_renderer: begin.as_ref().map(|b| b.renderer),
+            initiator_renderer,
+        };
         // A blob's document has the opener policy of the document that
         // made it (Chromium's blob URL's policy container); a top-level
         // one is compared as a response's; its error page is an error
@@ -3398,7 +4020,15 @@ impl WebContents {
                 CommittedDocument::error_page(url, crate::loader::error_page(&error))
             }
         };
-        self.commit(hosts, frame, navigation_id, commit_params, document, None);
+        self.commit(
+            hosts,
+            frame,
+            navigation_id,
+            commit_params,
+            document,
+            None,
+            source,
+        );
     }
 
     /// `RenderWidgetHostImpl::SynchronizeVisualProperties`. Allocates a new
@@ -3423,28 +4053,40 @@ impl WebContents {
             .send(RendererMsg::UpdateVisualProperties(props));
     }
 
-    /// `RenderWidgetHostImpl::SendScreenRects`: tells the renderer where
-    /// the browser window is on the screen and how big (CSS px), if that
+    /// `RenderWidgetHostImpl::SendScreenRects`: tells every live local root
+    /// where the browser window is on the screen and how big (CSS px), if that
     /// changed.
     pub fn set_window_screen_rect(&mut self, window_screen_rect: RectF) {
         if self.window_screen_rect == Some(window_screen_rect) {
             return;
         }
         self.window_screen_rect = Some(window_screen_rect);
-        self.main_handle()
-            .send(RendererMsg::UpdateScreenRects { window_screen_rect });
+        for host in self.frame_tree.distinct_local_roots() {
+            if !host.crashed {
+                host.handle
+                    .send(RendererMsg::UpdateScreenRects { window_screen_rect });
+            }
+        }
     }
 
     /// `WebContentsImpl::WasHidden`: another tab is shown instead.
     pub fn was_hidden(&mut self) {
         self.visible = false;
-        self.main_handle().send(RendererMsg::WasHidden);
+        for host in self.frame_tree.distinct_local_roots() {
+            if !host.crashed {
+                host.handle.send(RendererMsg::WasHidden);
+            }
+        }
     }
 
     /// `WebContentsImpl::WasShown`.
     pub fn was_shown(&mut self) {
         self.visible = true;
-        self.main_handle().send(RendererMsg::WasShown);
+        for host in self.frame_tree.distinct_local_roots() {
+            if !host.crashed {
+                host.handle.send(RendererMsg::WasShown);
+            }
+        }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -3452,11 +4094,15 @@ impl WebContents {
     }
 
     /// `RenderWidgetHostImpl::SetFocus`: the page takes or loses the
-    /// system's focus; the renderer hears of changes only.
+    /// system's focus; every live local root hears of changes only.
     pub fn set_focus(&mut self, focused: bool) {
         if self.focused != focused {
             self.focused = focused;
-            self.main_handle().send(RendererMsg::SetFocus(focused));
+            for host in self.frame_tree.distinct_local_roots() {
+                if !host.crashed {
+                    host.handle.send(RendererMsg::SetFocus(focused));
+                }
+            }
         }
     }
 
@@ -3603,9 +4249,13 @@ impl WebContents {
     /// of its own it has heard of.
     fn send_history_offset_and_length(&self) {
         let (index, length) = self.controller.offset_and_length();
-        let entries_heard = self.entries_heard.peek();
         for host in self.frame_tree.distinct_local_roots() {
             if !host.crashed {
+                let entries_heard = self
+                    .entries_heard
+                    .get(&host.renderer_id())
+                    .copied()
+                    .unwrap_or(0);
                 host.handle.send(RendererMsg::SetHistoryOffsetAndLength {
                     index,
                     length,
@@ -3769,11 +4419,18 @@ impl WebContents {
                         );
                     }
                 };
-                if let Err(reason) =
-                    self.frame_tree
+                let replaced =
+                    match self
+                        .frame_tree
                         .did_commit_on(node, *frame, *navigation_id, url)
-                {
-                    return self.received_bad_message_from(hosts, renderer, reason);
+                    {
+                        Ok(replaced) => replaced,
+                        Err(reason) => {
+                            return self.received_bad_message_from(hosts, renderer, reason);
+                        }
+                    };
+                if let Some(old_host) = replaced {
+                    self.finish_speculative_promotion(hosts, node, old_host);
                 }
                 if node == self.frame_tree.root() {
                     self.committed_url = Some(url.clone());
@@ -3810,7 +4467,8 @@ impl WebContents {
                     }
                 };
                 if !replace && navigation_id.is_none() {
-                    self.entries_heard.get_next();
+                    let count = self.entries_heard.entry(renderer).or_insert(0);
+                    *count = count.saturating_add(1);
                 }
                 if let Err(reason) = self.frame_tree.did_commit_same_document(node, url) {
                     return self.received_bad_message_from(hosts, renderer, reason);
@@ -4132,14 +4790,17 @@ impl WebContents {
         }
     }
 
-    /// Releases any out-of-process local roots and deletes remote proxies for
-    /// detached nodes.
+    /// Releases any out-of-process local roots, deletes remote proxies, and
+    /// stops pending history navigations for detached nodes.
     fn teardown_removed_nodes(
-        &self,
+        &mut self,
         hosts: &mut RenderProcessHosts,
         removed: Vec<crate::frame_tree::RemovedNode>,
     ) {
         for node in removed {
+            for nav_id in node.pending_navigations {
+                self.controller.did_stop(nav_id);
+            }
             for (_, proxy) in node.proxies {
                 if let Some(host) = hosts.host(&proxy.site_instance) {
                     host.send_process(RendererMsg::DeleteRemoteFrame {
@@ -4149,14 +4810,7 @@ impl WebContents {
             }
             for host in std::iter::once(node.current).chain(node.speculative) {
                 if host.is_local_root() {
-                    if let Some(sink) = host.frame_sink_id {
-                        let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
-                    }
-                    if let Some(released) =
-                        hosts.release_local_root(&host.site_instance, host.local_root)
-                    {
-                        released.unload();
-                    }
+                    self.release_local_root_host(hosts, &host, false);
                 }
             }
         }
@@ -4197,47 +4851,106 @@ impl WebContents {
     /// - If `renderer` is the main frame's renderer, enters whole-tab crashed
     ///   state and tears down all child local roots.
     /// - If `renderer` is a child or speculative renderer, discards any
-    ///   `speculative` slots hosted on `renderer` (leaving `current` intact)
-    ///   and marks affected child `current` nodes crashed without hurting the
-    ///   main frame.
+    ///   `speculative` slots hosted on `renderer` (leaving `current` intact),
+    ///   recursively tears down nested descendants of crashed child nodes
+    ///   (including `A -> B -> A` grandchildren without hurting the main frame),
+    ///   marks affected top-most child nodes crashed, and notifies their parent
+    ///   process via `ChildFrameCrashed`.
     fn renderer_gone_for(&mut self, hosts: &mut RenderProcessHosts, renderer: RendererId) {
         if renderer == self.main_handle().id() {
             self.renderer_gone(hosts);
             return;
         }
         self.frame_tree.clear_retired_tokens_for(renderer);
-        self.frame_tree.remove_all_proxies_for(renderer);
-        let frames = self.frame_tree.frames();
-        for node in frames {
-            if self
+        self.entries_heard.remove(&renderer);
+        let _ = self.frame_tree.remove_all_proxies_for(renderer);
+
+        // Pass 1: discard any pending `speculative` hosts on `renderer`,
+        // leaving each node's `current` document untouched.
+        for node in self.frame_tree.frames() {
+            if let Some(spec_token) = self
                 .frame_tree
                 .speculative_host(node)
-                .is_some_and(|spec| spec.renderer_id() == renderer)
-                && let Some(spec) = self.frame_tree.take_speculative_host(node)
-                && let Some(sink) = spec.frame_sink_id
+                .filter(|spec| spec.renderer_id() == renderer)
+                .map(|spec| spec.local_token)
             {
-                let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
-            }
-            if self
-                .frame_tree
-                .host(node)
-                .is_some_and(|host| host.renderer_id() == renderer)
-            {
-                if let Some(host) = self.frame_tree.host_mut(node) {
-                    host.crashed = true;
+                for nav_id in self.frame_tree.committing_ids_for(node, spec_token) {
+                    self.controller.did_stop(nav_id);
                 }
-                if let Some(navigation) = self.frame_tree.take_any_navigation(node) {
-                    self.controller.did_stop(navigation.id);
-                }
-                drop(self.frame_tree.take_any_document_load(node));
-                if let Some(parent) = self.frame_tree.parent(node)
-                    && let Some(parent_host) = self.frame_tree.host(parent)
-                    && let Some(proxy) = self.frame_tree.proxy(node, parent_host.renderer_id())
+                if let Some(spec) = self.frame_tree.take_speculative_host(node)
+                    && spec.is_local_root()
                 {
-                    parent_host.handle.send(RendererMsg::ChildFrameCrashed {
-                        remote: proxy.token,
-                    });
+                    self.release_local_root_host(hosts, &spec, true);
                 }
+            }
+        }
+
+        // Pass 2: find top-most nodes whose `current` host is on `renderer`
+        // (descendants also in `renderer` are removed with their ancestor).
+        let crashed_roots: Vec<FrameTreeNodeId> = self
+            .frame_tree
+            .frames()
+            .into_iter()
+            .filter(|&node| {
+                self.frame_tree
+                    .host(node)
+                    .is_some_and(|host| host.renderer_id() == renderer)
+                    && !self
+                        .frame_tree
+                        .ancestors_top_down(node)
+                        .into_iter()
+                        .any(|anc| {
+                            self.frame_tree
+                                .host(anc)
+                                .is_some_and(|host| host.renderer_id() == renderer)
+                        })
+            })
+            .collect();
+
+        for node in crashed_roots {
+            // Recursively tear down every descendant below this crashed child
+            // (for example, in `A -> B -> A`, inner `A` receives
+            // `DestroyLocalRoot` while Process A's main frame stays alive).
+            let removed_descendants = self.frame_tree.remove_children_of(node);
+            self.teardown_removed_nodes(hosts, removed_descendants);
+
+            if let Some(navigation) = self.frame_tree.take_any_navigation(node) {
+                self.controller.did_stop(navigation.id);
+            }
+            drop(self.frame_tree.take_any_document_load(node));
+
+            let release = if let Some(host) = self.frame_tree.host_mut(node) {
+                host.crashed = true;
+                let sink = host.frame_sink_id.take();
+                let local_token = host.local_token;
+                let is_local_root = host.is_local_root();
+                let site_instance = Rc::clone(&host.site_instance);
+                let local_root = host.local_root;
+                Some((sink, local_token, is_local_root, site_instance, local_root))
+            } else {
+                None
+            };
+            if let Some((sink, local_token, is_local_root, site_instance, local_root)) = release {
+                for nav_id in self.frame_tree.take_committing_ids_for(node, local_token) {
+                    self.controller.did_stop(nav_id);
+                }
+                if let Some(sink) = sink {
+                    let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+                }
+                if is_local_root
+                    && let Some(gone) = hosts.release_local_root(&site_instance, local_root)
+                {
+                    gone.abandon();
+                }
+            }
+            if let Some(parent) = self.frame_tree.parent(node)
+                && let Some(parent_host) = self.frame_tree.host(parent)
+                && !parent_host.crashed
+                && let Some(proxy) = self.frame_tree.proxy(node, parent_host.renderer_id())
+            {
+                parent_host.handle.send(RendererMsg::ChildFrameCrashed {
+                    remote: proxy.token,
+                });
             }
         }
     }
@@ -4250,7 +4963,12 @@ impl WebContents {
     /// it sent. The browser's own navigation goes on, to commit in a new
     /// renderer. What was in flight will never be acknowledged.
     fn renderer_gone(&mut self, hosts: &mut RenderProcessHosts) {
+        let root = self.frame_tree.root();
         let root_local = self.frame_tree.root_local_token();
+        let main_renderer = self.main_handle().id();
+        let remaining_proxies = self.frame_tree.all_proxies();
+        let removed_children = self.frame_tree.remove_children_of(root);
+        self.teardown_removed_nodes(hosts, removed_children);
         for child_root in self.frame_tree.distinct_local_roots() {
             if child_root.local_root == root_local {
                 continue;
@@ -4261,14 +4979,26 @@ impl WebContents {
             if let Some(released) =
                 hosts.release_local_root(&child_root.site_instance, child_root.local_root)
             {
-                released.unload();
+                if child_root.renderer_id() == main_renderer {
+                    released.abandon();
+                } else {
+                    released.unload();
+                }
+            }
+        }
+        for (proxy_renderer, proxy) in remaining_proxies {
+            if proxy_renderer != main_renderer
+                && let Some(rph) = hosts.host_by_id(proxy_renderer)
+            {
+                rph.send_process(RendererMsg::DeleteRemoteFrame {
+                    remote: proxy.token,
+                });
             }
         }
         self.frame_tree.root_host_mut().crashed = true;
         self.input_in_flight = 0;
         // The sad tab shows in its place, not the page before.
         self.forget_fallback();
-        let root = self.frame_tree.root();
         if self
             .frame_tree
             .navigation(root)
@@ -4286,15 +5016,27 @@ impl WebContents {
     /// panicking (or if another local root still keeps its host alive).
     pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) -> bool {
         let local_roots = self.frame_tree.distinct_local_roots();
+        let proxies = self.frame_tree.all_proxies();
         self.stop_navigations();
         let mut clean = true;
         for host_ref in local_roots {
+            if let Some(sink) = host_ref.frame_sink_id {
+                let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+            }
             if let Some(mut host) =
                 hosts.release_local_root(&host_ref.site_instance, host_ref.local_root)
             {
                 clean &= host.shutdown();
             }
         }
+        for (proxy_renderer, proxy) in proxies {
+            if let Some(rph) = hosts.host_by_id(proxy_renderer) {
+                rph.send_process(RendererMsg::DeleteRemoteFrame {
+                    remote: proxy.token,
+                });
+            }
+        }
+        self.frame_tree.reset();
         self.shut_down();
         clean
     }
@@ -4306,17 +5048,25 @@ impl WebContents {
     ///
     /// [`wait_for_shutdown`]: Self::wait_for_shutdown
     pub fn ask_to_shut_down(&mut self) {
-        let local_roots = self.frame_tree.distinct_local_roots();
         self.stop_navigations();
-        for host_ref in local_roots {
-            host_ref.handle.ask_to_shut_down();
+        let mut asked_renderers = Vec::new();
+        for host_ref in self.frame_tree.distinct_local_roots() {
+            let renderer = host_ref.renderer_id();
+            if !asked_renderers.contains(&renderer) {
+                asked_renderers.push(renderer);
+                host_ref.handle.ask_to_shut_down();
+            }
         }
     }
 
-    /// Every frame's navigation stops.
+    /// Every frame's navigation and streaming document load stops, keeping the
+    /// frame tree's local roots intact until [`wait_for_shutdown`] or
+    /// [`shutdown`] releases them.
     fn stop_navigations(&mut self) {
-        drop(self.frame_tree.take_any_navigation(self.frame_tree.root()));
-        self.frame_tree.reset();
+        for frame in self.frame_tree.frames() {
+            drop(self.frame_tree.take_any_navigation(frame));
+            drop(self.frame_tree.take_any_document_load(frame));
+        }
     }
 
     /// Waits for the renderer(s) [`ask_to_shut_down`](Self::ask_to_shut_down)
@@ -4331,7 +5081,12 @@ impl WebContents {
         deadline: std::time::Instant,
     ) -> Option<crate::GaveUp> {
         let mut first_gave_up = None;
-        for host_ref in self.frame_tree.distinct_local_roots() {
+        let local_roots = self.frame_tree.distinct_local_roots();
+        let proxies = self.frame_tree.all_proxies();
+        for host_ref in local_roots {
+            if let Some(sink) = host_ref.frame_sink_id {
+                let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+            }
             let gave_up = hosts
                 .release_local_root(&host_ref.site_instance, host_ref.local_root)
                 .and_then(|mut host| host.wait_for_shutdown(deadline));
@@ -4352,6 +5107,14 @@ impl WebContents {
                 first_gave_up = gave_up;
             }
         }
+        for (proxy_renderer, proxy) in proxies {
+            if let Some(rph) = hosts.host_by_id(proxy_renderer) {
+                rph.send_process(RendererMsg::DeleteRemoteFrame {
+                    remote: proxy.token,
+                });
+            }
+        }
+        self.frame_tree.reset();
         self.shut_down();
         first_gave_up
     }

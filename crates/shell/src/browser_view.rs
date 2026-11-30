@@ -1650,14 +1650,35 @@ impl BrowserView {
                 local_root,
                 msg,
             } => match self.hosts.route(renderer, local_root, &msg) {
-                Route::LocalRoot { tab, .. } => {
+                Route::LocalRoot {
+                    tab,
+                    local_root: routed_root,
+                    ..
+                } => {
+                    let is_main_root = self.contents(tab).is_some_and(|contents| {
+                        contents.frame_tree().root_local_token() == routed_root
+                    });
                     if self
                         .contents(tab)
                         .is_some_and(|contents| contents.has_renderer(renderer))
                     {
                         self.on_renderer_message_from(tab, renderer, &msg);
                         self.forget_replaced_renderer(tab);
-                        vec![(tab, msg)]
+                        // Forward main local-root messages plus frame commit
+                        // updates (which carry explicit `LocalFrameToken`s);
+                        // keep subframe local-root `DidFinishLoad` /
+                        // `ReftestWaitEnded` from resolving tab-level load waits.
+                        if is_main_root
+                            || matches!(
+                                msg,
+                                RendererHostMsg::DidCommitNavigation { .. }
+                                    | RendererHostMsg::DidCommitSameDocumentNavigation { .. }
+                            )
+                        {
+                            vec![(tab, msg)]
+                        } else {
+                            Vec::new()
+                        }
                     } else {
                         Vec::new()
                     }
@@ -1671,7 +1692,12 @@ impl BrowserView {
                         {
                             self.on_renderer_message_from(tab, renderer, &msg);
                             self.forget_replaced_renderer(tab);
-                            delivered.push((tab, msg.clone()));
+                            // A child OOPIF renderer crashing leaves the main
+                            // tab alive; only forward `RendererGone` to
+                            // automation observers when the main frame crashed.
+                            if !matches!(msg, RendererHostMsg::RendererGone) || self.crashed(tab) {
+                                delivered.push((tab, msg.clone()));
+                            }
                         }
                     }
                     delivered
@@ -1788,13 +1814,16 @@ impl BrowserView {
             self.close(tab);
             return;
         }
+        let is_main_renderer = self
+            .contents(tab)
+            .is_some_and(|contents| contents.renderer_id() == renderer);
         match msg {
-            RendererHostMsg::SetCursor(cursor) => {
+            RendererHostMsg::SetCursor(cursor) if is_main_renderer => {
                 self.cursors.insert(tab, *cursor);
             }
-            RendererHostMsg::TakeFocus { .. } => self.take_focus(tab),
+            RendererHostMsg::TakeFocus { .. } if is_main_renderer => self.take_focus(tab),
             // Only the tab shown has one, over its web view.
-            RendererHostMsg::ShowPopupMenu(menu) => {
+            RendererHostMsg::ShowPopupMenu(menu) if is_main_renderer => {
                 let anchor = self.web_view_to_window(tab, menu.bounds);
                 if let Some(anchor) = anchor.filter(|_| tab == self.tabs.active().tab()) {
                     let window = SizeF::new(
@@ -1814,16 +1843,16 @@ impl BrowserView {
                     contents.popup_menu_closed(PopupMenuResult::Canceled { by_press: false });
                 }
             }
-            RendererHostMsg::HidePopupMenu => {
+            RendererHostMsg::HidePopupMenu if is_main_renderer => {
                 if self.popup.as_ref().is_some_and(|p| p.tab() == tab) {
                     self.popup = None;
                     self.pressed_in_popup = false;
                     self.popup_dirty = true;
                 }
             }
-            // The tab stays, with its sad tab, until a navigation launches
-            // another renderer.
-            RendererHostMsg::RendererGone => {
+            // The tab stays, with its sad tab (only if its main renderer went),
+            // until a navigation launches another renderer.
+            RendererHostMsg::RendererGone if self.crashed(tab) => {
                 self.cursors.remove(&tab);
                 if self.captured == Some(Target::WebView(tab)) {
                     self.captured = None;

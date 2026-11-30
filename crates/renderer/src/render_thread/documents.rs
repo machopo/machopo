@@ -734,6 +734,8 @@ impl ActiveRoot<'_> {
         self.thread.blob_urls.revoke_frame(old_frame);
         self.root.render_frames.remove(&[old_frame]);
         self.forget_gone_frames();
+        // The old local child frame no longer delays its parent's `load`.
+        self.finish_loads();
         self.root.frames_changed = true;
         self.request_main_frame();
     }

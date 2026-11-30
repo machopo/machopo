@@ -1,0 +1,238 @@
+# Stage 3 mutation test spec for RFC 0142 (cross-process subframe speculative
+# commit orchestration, proxy lifecycle, child crash isolation & nested
+# teardown, per-frame history kept_site, shutdown cleanup, and BrowserView
+# main-local-root / crash event filtering).
+
+timeout = 300
+
+[[mutant]]
+name = "web_contents_commit_skips_prepare_subframe_commit"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::a_to_b_isolation_in_process"]
+from = '''        } else if self.site_per_process {
+            self.prepare_subframe_commit('''
+to = '''        } else if false && self.site_per_process {
+            self.prepare_subframe_commit('''
+
+[[mutant]]
+name = "web_contents_subframe_commit_lets_unlocked_parent_absorb_child"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::unlocked_about_blank_parent_isolates_cross_site_iframe"]
+from = '''                        Some(target_site) => rph.site_info() == Some(target_site),'''
+to = '''                        Some(target_site) => site_info::admits(rph.site_info(), Some(target_site)),'''
+
+[[mutant]]
+name = "web_contents_subframe_commit_ignores_about_srcdoc_stay_in_parent"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::subframe_special_urls_follow_assignment_rules"]
+from = '''                    about_srcdoc || site.is_none() || rph.site_info() == site.as_ref()'''
+to = '''                    false && (about_srcdoc || site.is_none() || rph.site_info() == site.as_ref())'''
+
+[[mutant]]
+name = "web_contents_subframe_commit_skips_swap_remote_to_local"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::remote_transitions_and_detach_in_process"]
+from = '''        if targets_parent {
+            let parent_renderer = parent_host.renderer_id();'''
+to = '''        if false && targets_parent {
+            let parent_renderer = parent_host.renderer_id();'''
+
+[[mutant]]
+name = "web_contents_subframe_commit_skips_process_reuse"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::two_same_site_iframes_share_process_in_process"]
+from = '''        let existing = hosts.instance_for(browsing_instance, site.as_ref(), script_engine);'''
+to = '''        let existing: Option<Rc<SiteInstance>> = None;'''
+
+[[mutant]]
+name = "web_contents_subframe_commit_skips_ancestor_proxy_creation"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::a_to_b_isolation_in_process"]
+from = '''            let instance = hosts.add(browsing_instance, process, local_root, self.tab, frame);
+            self.create_proxies_for_site_instance(hosts, frame, &instance);'''
+to = '''            let instance = hosts.add(browsing_instance, process, local_root, self.tab, frame);'''
+
+[[mutant]]
+name = "web_contents_subframe_commit_skips_oopif_frame_sink_registration"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::a_to_b_isolation_in_process"]
+from = '''        let spec_host = FrameHost::new_local_root(
+            Rc::clone(&target_instance),
+            handle.clone(),
+            local_root,
+            frame_sink_id,
+        );'''
+to = '''        let mut spec_host = FrameHost::new_local_root(
+            Rc::clone(&target_instance),
+            handle.clone(),
+            local_root,
+            frame_sink_id,
+        );
+        spec_host.frame_sink_id = None;'''
+
+[[mutant]]
+name = "web_contents_finish_speculative_promotion_skips_swap_local_to_remote"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::a_to_b_isolation_in_process"]
+from = '''        } else if !old_host.crashed {
+            let remote = remote_frame_token();'''
+to = '''        } else if false && !old_host.crashed {
+            let remote = remote_frame_token();'''
+
+[[mutant]]
+name = "web_contents_finish_speculative_promotion_leaks_old_local_root"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::remote_transitions_and_detach_in_process"]
+from = '''        if old_host.is_local_root() {
+            self.release_local_root_host(hosts, &old_host, false);
+        } else if !old_host.crashed {'''
+to = '''        if old_host.is_local_root() {
+        } else if !old_host.crashed {'''
+
+[[mutant]]
+name = "web_contents_cleanup_unused_renderer_proxies_skipped"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::remote_transitions_and_detach_in_process"]
+from = '''        let removed_proxies = self.frame_tree.remove_all_proxies_for(renderer);'''
+to = '''        let removed_proxies: Vec<RemoteFrameProxy> = Vec::new();'''
+
+[[mutant]]
+name = "web_contents_renderer_gone_for_skips_speculative_discard"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::speculative_child_crash_leaves_current_document_intact"]
+from = '''        // Pass 1: discard any pending `speculative` hosts on `renderer`,
+        // leaving each node's `current` document untouched.
+        for node in self.frame_tree.frames() {'''
+to = '''        // Pass 1: discard any pending `speculative` hosts on `renderer`,
+        // leaving each node's `current` document untouched.
+        for node in Vec::<FrameTreeNodeId>::new() {'''
+
+[[mutant]]
+name = "web_contents_renderer_gone_for_skips_nested_descendant_teardown"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::child_crash_nested_teardown_and_recovery_in_process"]
+from = '''            let removed_descendants = self.frame_tree.remove_children_of(node);
+            self.teardown_removed_nodes(hosts, removed_descendants);'''
+to = '''            let _ = node;'''
+
+[[mutant]]
+name = "web_contents_renderer_gone_for_leaks_dead_child_host"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::child_crash_nested_teardown_and_recovery_in_process"]
+from = '''                if is_local_root
+                    && let Some(gone) = hosts.release_local_root(&site_instance, local_root)
+                {
+                    gone.abandon();
+                }'''
+to = '''                if false && is_local_root
+                    && let Some(gone) = hosts.release_local_root(&site_instance, local_root)
+                {
+                    gone.abandon();
+                }'''
+
+[[mutant]]
+name = "web_contents_traverse_does_not_force_different_document_for_crashed_child"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::cross_process_subframe_history_back_and_forward"]
+from = '''            if load == HistoryLoad::DifferentDocument || self.frame_tree.is_crashed(frame) {'''
+to = '''            if load == HistoryLoad::DifferentDocument {'''
+
+[[mutant]]
+name = "web_contents_shutdown_leaks_child_local_roots"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::a_to_b_isolation_in_process"]
+from = '''    pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) -> bool {
+        let local_roots = self.frame_tree.distinct_local_roots();'''
+to = '''    pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) -> bool {
+        let local_roots = vec![self.frame_tree.root_host().clone()];'''
+
+[[mutant]]
+name = "frame_tree_remove_children_of_noop"
+file = "crates/browser/src/frame_tree.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::child_crash_nested_teardown_and_recovery_in_process"]
+from = '''    pub(crate) fn remove_children_of(&mut self, frame: FrameTreeNodeId) -> Vec<RemovedNode> {
+        let Some(children) = self
+            .node_mut(frame)
+            .map(|node| std::mem::take(&mut node.children))
+        else {
+            return Vec::new();
+        };
+        self.detach_nodes(children)
+    }'''
+to = '''    pub(crate) fn remove_children_of(&mut self, _frame: FrameTreeNodeId) -> Vec<RemovedNode> {
+        Vec::new()
+    }'''
+
+[[mutant]]
+name = "frame_tree_remove_all_proxies_for_skips_root"
+file = "crates/browser/src/frame_tree.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "site_per_process::remote_transitions_and_detach_in_process"]
+from = '''        if let Some(proxy) = self.root_node.proxies.remove(&renderer) {
+            self.by_remote.remove(&(renderer, proxy.token));
+            removed.push(proxy);
+        }'''
+to = '''        if false && let Some(proxy) = self.root_node.proxies.remove(&renderer) {
+            self.by_remote.remove(&(renderer, proxy.token));
+            removed.push(proxy);
+        }'''
+
+[[mutant]]
+name = "navigation_controller_kept_site_uses_root_instead_of_child_path"
+file = "crates/browser/src/navigation_controller.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "navigation_controller::tests::child_frame_keeps_its_own_site_info_across_history_traversal"]
+from = '''        let path = path(tree, frame)?;
+        let item_id = self.entries[index].root.find(&path)?.item;'''
+to = '''        let _ = path(tree, frame)?;
+        let item_id = self.entries[index].root.item;'''
+
+[[mutant]]
+name = "navigation_controller_did_commit_stores_site_only_on_root"
+file = "crates/browser/src/navigation_controller.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "navigation_controller::tests::child_frame_keeps_its_own_site_info_across_history_traversal"]
+from = '''        if let Some(current) = self.current
+            && let Some(path) = path(tree, frame)
+            && let Some(item_id) = self
+                .entries
+                .get(current)
+                .and_then(|entry| entry.root.find(&path))
+                .map(|node| node.item)'''
+to = '''        if frame == tree.root()
+            && let Some(current) = self.current
+            && let Some(path) = path(tree, frame)
+            && let Some(item_id) = self
+                .entries
+                .get(current)
+                .and_then(|entry| entry.root.find(&path))
+                .map(|node| node.item)'''
+
+[[mutant]]
+name = "renderer_swap_local_to_remote_skips_finish_loads"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "site_per_process::browser_view_oopif_crash_and_shutdown_in_process"]
+from = '''        // The old local child frame no longer delays its parent's `load`.
+        self.finish_loads();'''
+to = '''        // The old local child frame no longer delays its parent's `load`.'''
+
+[[mutant]]
+name = "shell_browser_view_forwards_subframe_did_finish_load"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "site_per_process::browser_view_oopif_crash_and_shutdown_in_process"]
+from = '''                        if is_main_root
+                            || matches!(
+                                msg,
+                                RendererHostMsg::DidCommitNavigation { .. }
+                                    | RendererHostMsg::DidCommitSameDocumentNavigation { .. }
+                            )'''
+to = '''                        if true || is_main_root
+                            || matches!(
+                                msg,
+                                RendererHostMsg::DidCommitNavigation { .. }
+                                    | RendererHostMsg::DidCommitSameDocumentNavigation { .. }
+                            )'''
+
+[[mutant]]
+name = "shell_browser_view_forwards_child_renderer_gone"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "site_per_process::browser_view_oopif_crash_and_shutdown_in_process"]
+from = '''                            if !matches!(msg, RendererHostMsg::RendererGone) || self.crashed(tab) {'''
+to = '''                            if true || !matches!(msg, RendererHostMsg::RendererGone) || self.crashed(tab) {'''

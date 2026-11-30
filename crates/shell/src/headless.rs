@@ -447,7 +447,10 @@ fn drive(
                         *into.lock().unwrap_or_else(|e| e.into_inner()) = result;
                     }));
                 }
-                if display.needs_draw() && display.draw_and_swap() {
+                if sink == web_contents.frame_sink_id()
+                    && display.needs_draw()
+                    && display.draw_and_swap()
+                {
                     drawn_token = Some(token);
                     drawn_tokens.push(token);
                     first_drawn_after.get_or_insert_with(|| started.elapsed());
@@ -511,13 +514,14 @@ fn drive(
                     }
                     _ => continue,
                 }
+                let is_main = local_root == Some(web_contents.frame_tree().root_local_token());
                 web_contents.on_renderer_message_from(&mut hosts, renderer, &msg);
                 match msg {
-                    RendererHostMsg::UpdateTitle(t) => title = Some(t),
-                    RendererHostMsg::IdleFrameReady { frame_token } => {
+                    RendererHostMsg::UpdateTitle(t) if is_main => title = Some(t),
+                    RendererHostMsg::IdleFrameReady { frame_token } if is_main => {
                         idle_frame = Some(frame_token);
                     }
-                    RendererHostMsg::InputEventAck { frame_token } => {
+                    RendererHostMsg::InputEventAck { frame_token } if is_main => {
                         // Only compared with the inputs sent.
                         acks = usize::saturating_add(acks, 1);
                         acked_frame = acked_frame.max(frame_token);
@@ -527,7 +531,7 @@ fn drive(
                         frame_token: Some(token),
                         failed_subresources: failed,
                         reftest_wait,
-                    } => {
+                    } if is_main => {
                         failed_subresources = failed;
                         load_token = Some(token);
                         if reftest_wait {
@@ -540,7 +544,7 @@ fn drive(
                     RendererHostMsg::ReftestWaitEnded {
                         navigation_id,
                         frame_token: Some(token),
-                    } => {
+                    } if is_main => {
                         reftest_waiting = None;
                         loaded = Some((navigation_id, token));
                     }
@@ -549,17 +553,20 @@ fn drive(
                     }
                     | RendererHostMsg::ReftestWaitEnded {
                         frame_token: None, ..
-                    } => break Err("the renderer drew no frame for the loaded page".into()),
+                    } if is_main => {
+                        break Err("the renderer drew no frame for the loaded page".into());
+                    }
                     RendererHostMsg::TestharnessResults {
                         navigation_id,
                         results: reported,
-                    } if deadline.is_some()
+                    } if is_main
+                        && deadline.is_some()
                         && navigation_id == web_contents.latest_navigation_id() =>
                     {
                         results = Some(reported);
                         break Ok(());
                     }
-                    RendererHostMsg::RendererGone => {
+                    RendererHostMsg::RendererGone if web_contents.is_crashed() => {
                         break Err("the renderer exited before the page loaded".into());
                     }
                     _ => {}

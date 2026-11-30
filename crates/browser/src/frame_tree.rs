@@ -127,13 +127,15 @@ pub(crate) enum LocalLookup {
     Retired,
 }
 
-/// Information about a node detached by [`FrameTree::remove_subtree`],
-/// allowing the caller to tear down cross-process local roots and remote
-/// proxies cleanly.
+/// Information about a node detached by [`FrameTree::remove_subtree`] or
+/// [`FrameTree::remove_children_of`], allowing the caller to tear down
+/// cross-process local roots, remote proxies, and pending history navigations
+/// cleanly.
 pub(crate) struct RemovedNode {
     pub(crate) current: FrameHost,
     pub(crate) speculative: Option<FrameHost>,
     pub(crate) proxies: HashMap<RendererId, RemoteFrameProxy>,
+    pub(crate) pending_navigations: Vec<u64>,
 }
 
 /// Converts a browser `url::Origin` into a serializable [`ReplicatedOrigin`].
@@ -433,16 +435,29 @@ impl FrameTree {
         self.node(frame).and_then(|node| node.speculative.as_ref())
     }
 
+    /// The renderer currently hosting `frame`'s active (`current`) document.
+    pub fn renderer_id(&self, frame: FrameTreeNodeId) -> Option<RendererId> {
+        self.host(frame).map(FrameHost::renderer_id)
+    }
+
+    /// Whether `frame`'s active (`current`) host has crashed.
+    pub fn is_crashed(&self, frame: FrameTreeNodeId) -> bool {
+        self.host(frame).is_some_and(|host| host.crashed)
+    }
+
+    /// Whether `frame` currently has a pending `speculative` host.
+    pub fn has_speculative(&self, frame: FrameTreeNodeId) -> bool {
+        self.speculative_host(frame).is_some()
+    }
+
+    /// Whether `frame` has a remote proxy inside `renderer`.
+    pub fn has_proxy_in(&self, frame: FrameTreeNodeId, renderer: RendererId) -> bool {
+        self.proxy(frame, renderer).is_some()
+    }
+
     /// Installs `host` in `frame`'s `speculative` slot, replacing and
     /// returning any prior speculative host (updating `by_local` and dropping
     /// stale committing records for the replaced speculative host).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by cross-process speculative commit orchestration"
-        )
-    )]
     pub(crate) fn set_speculative_host(
         &mut self,
         frame: FrameTreeNodeId,
@@ -465,6 +480,43 @@ impl FrameTree {
         replaced
     }
 
+    /// Navigation ids currently in `frame`'s `committing` queue for `local_token`.
+    pub(crate) fn committing_ids_for(
+        &self,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+    ) -> Vec<u64> {
+        self.node(frame).map_or_else(Vec::new, |node| {
+            node.committing
+                .iter()
+                .filter(|sent| sent.local_token == local_token)
+                .map(|sent| sent.navigation_id)
+                .collect()
+        })
+    }
+
+    /// Clears `frame`'s `committing` entries for `local_token` and returns
+    /// their navigation ids so `NavigationController` can stop them.
+    pub(crate) fn take_committing_ids_for(
+        &mut self,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+    ) -> Vec<u64> {
+        let Some(node) = self.node_mut(frame) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        node.committing.retain(|sent| {
+            if sent.local_token == local_token {
+                ids.push(sent.navigation_id);
+                false
+            } else {
+                true
+            }
+        });
+        ids
+    }
+
     /// Discards `frame`'s pending `speculative` host (e.g. if it crashed or
     /// was superseded before committing), leaving `current` intact.
     pub(crate) fn take_speculative_host(&mut self, frame: FrameTreeNodeId) -> Option<FrameHost> {
@@ -482,13 +534,6 @@ impl FrameTree {
     /// Marks `token` (belonging to `renderer`) as recently swapped out via
     /// `SwapLocalToRemote` so racing in-flight messages from `renderer` are
     /// ignored rather than treated as bad messages.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used after SwapLocalToRemote on cross-process commit"
-        )
-    )]
     pub(crate) fn retire_child_token(&mut self, renderer: RendererId, token: LocalFrameToken) {
         self.retired_child_tokens.insert(token, renderer);
     }
@@ -528,10 +573,6 @@ impl FrameTree {
     }
 
     /// Registers `proxy` for `frame` inside `renderer`, updating `by_remote`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by cross-process proxy creation")
-    )]
     pub(crate) fn insert_proxy(
         &mut self,
         frame: FrameTreeNodeId,
@@ -548,10 +589,6 @@ impl FrameTree {
     }
 
     /// Removes `frame`'s proxy from `renderer`, updating `by_remote`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by SwapRemoteToLocal and proxy teardown")
-    )]
     pub(crate) fn remove_proxy(
         &mut self,
         frame: FrameTreeNodeId,
@@ -562,16 +599,42 @@ impl FrameTree {
         Some(removed)
     }
 
-    /// Removes every proxy held inside `renderer` across the whole tree.
-    pub(crate) fn remove_all_proxies_for(&mut self, renderer: RendererId) {
-        if let Some(removed) = self.root_node.proxies.remove(&renderer) {
-            self.by_remote.remove(&(renderer, removed.token));
+    /// Removes every proxy held inside `renderer` across the whole tree,
+    /// returning the removed proxies so the caller can send
+    /// `DeleteRemoteFrame` if `renderer` is still alive.
+    pub(crate) fn remove_all_proxies_for(&mut self, renderer: RendererId) -> Vec<RemoteFrameProxy> {
+        let mut removed = Vec::new();
+        if let Some(proxy) = self.root_node.proxies.remove(&renderer) {
+            self.by_remote.remove(&(renderer, proxy.token));
+            removed.push(proxy);
         }
         for node in self.descendants.values_mut() {
-            if let Some(removed) = node.proxies.remove(&renderer) {
-                self.by_remote.remove(&(renderer, removed.token));
+            if let Some(proxy) = node.proxies.remove(&renderer) {
+                self.by_remote.remove(&(renderer, proxy.token));
+                removed.push(proxy);
             }
         }
+        removed
+    }
+
+    /// Every remote proxy across the whole tree (with its hosting renderer),
+    /// used when tearing down or replacing the entire tree.
+    pub(crate) fn all_proxies(&self) -> Vec<(RendererId, RemoteFrameProxy)> {
+        let mut out = Vec::new();
+        for (_, node) in self.all_nodes() {
+            for (&renderer, proxy) in &node.proxies {
+                out.push((renderer, proxy.clone()));
+            }
+        }
+        out
+    }
+
+    /// Ancestors of `frame` ordered top-down from root to `frame`'s direct
+    /// parent (excluding `frame` itself).
+    pub(crate) fn ancestors_top_down(&self, frame: FrameTreeNodeId) -> Vec<FrameTreeNodeId> {
+        let mut ancestors: Vec<FrameTreeNodeId> = self.ancestors(frame).map(|(id, _)| id).collect();
+        ancestors.reverse();
+        ancestors
     }
 
     /// Whether `renderer` currently hosts any live (`!crashed`) node's
@@ -588,10 +651,6 @@ impl FrameTree {
 
     /// Whether `renderer` currently hosts any node's `current` or
     /// `speculative` frame in this tab (live or crashed).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by crash and multi-renderer diagnostics")
-    )]
     pub(crate) fn has_renderer(&self, renderer: RendererId) -> bool {
         self.all_nodes().any(|(_, node)| {
             node.current.renderer_id() == renderer
@@ -1447,7 +1506,23 @@ impl FrameTree {
         if let Some(parent) = self.node_mut(parent) {
             parent.children.retain(|child| *child != frame);
         }
-        let mut gone = vec![frame];
+        Ok(self.detach_nodes(vec![frame]))
+    }
+
+    /// Detaches every descendant below `frame` while keeping `frame` itself in
+    /// the tree (used when `frame` promotes a cross-process speculative host or
+    /// its child renderer crashes and nested descendants must be torn down).
+    pub(crate) fn remove_children_of(&mut self, frame: FrameTreeNodeId) -> Vec<RemovedNode> {
+        let Some(children) = self
+            .node_mut(frame)
+            .map(|node| std::mem::take(&mut node.children))
+        else {
+            return Vec::new();
+        };
+        self.detach_nodes(children)
+    }
+
+    fn detach_nodes(&mut self, mut gone: Vec<FrameTreeNodeId>) -> Vec<RemovedNode> {
         let mut removed = Vec::new();
         while let Some(at) = gone.pop() {
             if let Some(node) = self.descendants.remove(&at) {
@@ -1458,15 +1533,24 @@ impl FrameTree {
                 for (&renderer, proxy) in &node.proxies {
                     self.by_remote.remove(&(renderer, proxy.token));
                 }
+                let mut pending_navigations: Vec<u64> = node
+                    .committing
+                    .iter()
+                    .map(|sent| sent.navigation_id)
+                    .collect();
+                if let Some(nav) = &node.navigation {
+                    pending_navigations.push(nav.id);
+                }
                 gone.extend(node.children);
                 removed.push(RemovedNode {
                     current: node.current,
                     speculative: node.speculative,
                     proxies: node.proxies,
+                    pending_navigations,
                 });
             }
         }
-        Ok(removed)
+        removed
     }
 
     /// `frame` has gone, and the frames in it with it
@@ -2186,6 +2270,7 @@ mod tests {
                 sandbox,
             ),
             renderer_initiated: false,
+            initiator_renderer: None,
             load: crate::navigation_request::Loading::default(),
             response: None,
             end: None,
@@ -2450,11 +2535,14 @@ mod tests {
                     SandboxFlags::NONE,
                 ),
                 renderer_initiated: true,
+                initiator_renderer: Some(RendererId(renderer)),
                 load: crate::navigation_request::Loading::default(),
                 response: None,
                 end: None,
                 cancellation_window: true,
                 held: None,
+                opener_policy: None,
+                blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))

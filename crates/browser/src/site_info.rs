@@ -80,13 +80,6 @@ impl SiteInfo {
     ///   data iframe.
     /// - Non-opaque `http:`/`https:`/`blob:https://…`/`file:`, error pages,
     ///   and cross-site sandboxed iframes follow their URL's site.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into WebContents::commit for cross-process subframes"
-        )
-    )]
     pub(crate) fn of_subframe(url: &str, origin: &CommittedOrigin) -> Option<Self> {
         if let Some(path) = crate::loader::about_path(url) {
             return match path {

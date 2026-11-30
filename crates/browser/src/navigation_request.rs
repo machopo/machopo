@@ -38,6 +38,10 @@ pub(crate) struct NavigationRequest {
     /// A page asked for it (Chromium's `IsRendererInitiated`): it goes if
     /// the renderer does, which may have been ended for what it sent.
     pub(crate) renderer_initiated: bool,
+    /// Renderer hosting the initiating frame (when renderer-initiated in this
+    /// tab), used to keep inline `data:` / opaque `blob:` navigations in their
+    /// initiator's process.
+    pub(crate) initiator_renderer: Option<RendererId>,
     pub(crate) load: Loading,
     /// Its response, once its head has come, and the start of its body
     /// read so far: it commits with the head and the body's first bytes.

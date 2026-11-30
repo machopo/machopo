@@ -1,18 +1,211 @@
-//! Cross-process `FrameTree`, sender `RendererId` validation, and
-//! `--site-per-process` per-frame `ProcessLock` integration tests.
+//! Cross-process `FrameTree`, sender `RendererId` validation, `--site-per-process`
+//! per-frame `ProcessLock`, and dual-mode (in-process + multi-process OS PID)
+//! OOPIF end-to-end tests.
 
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use browser::{ContentsEvent, RendererLauncher, Route as HostRoute};
-use crossbeam_channel::Receiver;
-use net::test_server::Route;
+use browser::{
+    BadMessageReason, ContentsEvent, HostMappingRules, NetworkContextParams, Profile,
+    RenderProcessHosts, RendererFlags, RendererId, RendererLauncher, Route as HostRoute,
+    StoragePartition, WebContents,
+};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use gfx::Size;
+use net::test_server::{Route, refused_port};
 use protocol::renderer::{
     BeginNavigationKind, RendererHostMsg, StorageKind, WindowOpenDisposition,
 };
 use protocol::sandbox::SandboxFlags;
-use protocol::{FrameToken, LocalFrameToken};
+use protocol::viz::VizMsg;
+use protocol::{FrameToken, LocalFrameToken, TabId};
+use serde_json::{Value, json};
+use viz::BeginFrameSource;
 
 use crate::navigation::{SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, server, tab_launched};
+use crate::renderer_process::as_a_process;
+
+fn in_process_launcher() -> RendererLauncher {
+    RendererLauncher::InProcess(SCRIPT_ENGINES)
+}
+
+fn site_partition() -> StoragePartition {
+    StoragePartition::new(
+        &Profile::in_memory(),
+        NetworkContextParams {
+            user_agent: browser::user_agent(),
+            host_resolver_rules: HostMappingRules::parse("MAP *.test 127.0.0.1")
+                .expect("host mapping parses"),
+            ..Default::default()
+        },
+    )
+    .expect("storage partition starts")
+}
+
+/// Multi-sink Viz pump + single-tab harness supporting `--site-per-process`,
+/// DevTools `Runtime.evaluate`, and both in-process and multi-process modes.
+struct OopifTab {
+    contents: WebContents,
+    hosts: RenderProcessHosts,
+    events_rx: Receiver<(Option<TabId>, ContentsEvent)>,
+    _viz_tx: Sender<VizMsg>,
+    devtools_answers: HashMap<i64, Value>,
+    next_cdp_id: i64,
+}
+
+impl OopifTab {
+    fn start(launcher: RendererLauncher, site_per_process: bool) -> Self {
+        let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+        std::thread::spawn(move || {
+            let mut begin_frames = BeginFrameSource::new();
+            let mut frame_time = 0.0;
+            loop {
+                if begin_frames.wants_begin_frame() {
+                    begin_frames.issue(frame_time);
+                    frame_time += 1000.0 / 60.0;
+                }
+                match viz_rx.recv() {
+                    Ok(VizMsg::FrameSink(sink, msg)) => begin_frames.did_receive(sink, &msg),
+                    Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                        begin_frames
+                            .add_client(sink, Box::new(move |args| observer.on_begin_frame(args)));
+                    }
+                    Ok(VizMsg::InvalidateFrameSinkId(sink)) => begin_frames.remove_client(sink),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let (events_tx, events_rx) = unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            RendererFlags {
+                test_fonts: true,
+                web_tests: false,
+                wait_for_all_pipeline_stages_before_draw: true,
+                automation: true,
+                user_agent: browser::user_agent(),
+                system_colors: gfx::SystemColors::DEFAULT,
+                num_raster_threads: None,
+                tile_memory_limit: None,
+                caret_blink_interval: None,
+                parser_budget: Default::default(),
+                new_content_rendering_delay: Duration::ZERO,
+            },
+            launcher,
+            viz_tx.clone(),
+            None,
+            site_partition(),
+            Box::new(move |tab, ev| {
+                let _ = events_tx.send((tab, ev));
+            }),
+        )
+        .expect("tab starts");
+        contents.set_site_per_process(site_per_process);
+        let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
+            contents.frame_sink_id(),
+            contents.begin_frame_observer(),
+        ));
+        contents.resize(Size::new(640, 480), 1.0);
+        contents.devtools_attach("s1");
+        Self {
+            contents,
+            hosts,
+            events_rx,
+            _viz_tx: viz_tx,
+            devtools_answers: HashMap::new(),
+            next_cdp_id: 1,
+        }
+    }
+
+    fn navigate(&mut self, url: impl Into<String>) {
+        self.contents.navigate(&mut self.hosts, url);
+    }
+
+    fn step(&mut self, timeout: Duration) -> Option<RendererHostMsg> {
+        let (_, event) = self.events_rx.recv_timeout(timeout).ok()?;
+        match event {
+            ContentsEvent::Renderer {
+                renderer,
+                local_root,
+                msg,
+            } => match self.hosts.route(renderer, local_root, &msg) {
+                HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                    if self.contents.has_renderer(renderer) =>
+                {
+                    self.contents
+                        .on_renderer_message_from(&mut self.hosts, renderer, &msg);
+                    if let RendererHostMsg::DevToolsMessage { session, message } = &msg
+                        && session == "s1"
+                        && let Ok(val) = serde_json::from_str::<Value>(message)
+                        && let Some(id) = val.get("id").and_then(Value::as_i64)
+                    {
+                        self.devtools_answers.insert(id, val);
+                    }
+                    Some(msg)
+                }
+                HostRoute::Bad(_, reason) if self.contents.has_renderer(renderer) => {
+                    self.contents
+                        .received_bad_message_from(&mut self.hosts, renderer, reason);
+                    None
+                }
+                _ => None,
+            },
+            ContentsEvent::BadMessage { renderer, reason } => {
+                if self.contents.has_renderer(renderer) {
+                    self.contents
+                        .received_bad_message_from(&mut self.hosts, renderer, reason);
+                }
+                None
+            }
+            event => {
+                self.contents.on_navigation_event(&mut self.hosts, event);
+                None
+            }
+        }
+    }
+
+    fn wait_for(&mut self, mut pred: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !pred(self) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for OopifTab condition (crashed={}, hosts={}, frames={})",
+                self.contents.is_crashed(),
+                self.hosts.len(),
+                self.contents.frame_tree().len(),
+            );
+            let _ = self.step(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
+    fn eval_main(&mut self, expression: &str) -> Value {
+        let id = self.next_cdp_id;
+        self.next_cdp_id += 1;
+        let msg = json!({
+            "id": id,
+            "method": "Runtime.evaluate",
+            "params": { "expression": expression, "returnByValue": true }
+        })
+        .to_string();
+        self.contents.devtools_message("s1", msg, false);
+        self.wait_for(|tab| tab.devtools_answers.contains_key(&id));
+        self.devtools_answers.remove(&id).expect("answer present")["result"]["result"]["value"]
+            .clone()
+    }
+
+    fn shutdown(mut self) {
+        assert!(self.contents.shutdown(&mut self.hosts));
+        assert!(
+            self.hosts.is_empty(),
+            "all renderer hosts must be released on tab close (remaining: {})",
+            self.hosts.len()
+        );
+    }
+}
 
 fn wait_loaded(tab: &mut TestTab, rx: &Receiver<ContentsEvent>) {
     let deadline = Instant::now() + TIMEOUT;
@@ -188,82 +381,6 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
     tab.shutdown();
 }
 
-/// Under `--site-per-process` (per-frame `ProcessLock`), a cross-site iframe
-/// cannot obtain a loader inside its parent's site-locked process (`allows_origin`
-/// rejects `localhost` in a `127.0.0.1`-locked host), whereas with the flag off
-/// (default) it continues to commit under `top_frame_site`.
-#[test]
-fn site_per_process_flag_switches_loader_process_lock_to_frame_origin() {
-    let child_srv = server(&[("/child", Route::ok("text/html", "<title>child</title>"))]);
-    let cross_site_child = child_srv.url_for_host("localhost", "/child");
-    let page_html = format!("<title>top</title><iframe src=\"{cross_site_child}\"></iframe>");
-    let srv = server(&[("/", Route::ok("text/html", page_html))]);
-
-    // Default (`site_per_process == false`): cross-site iframe commits cleanly in parent process.
-    let (mut default_tab, default_rx) = tab_launched(
-        RendererLauncher::InProcess(SCRIPT_ENGINES),
-        false,
-        gfx::SystemColors::DEFAULT,
-        in_memory(),
-    );
-    assert!(!default_tab.contents.site_per_process());
-    default_tab.navigate(srv.url("/"));
-    wait_loaded(&mut default_tab, &default_rx);
-    assert!(!default_tab.is_crashed());
-    let default_child = default_tab
-        .frame_tree()
-        .children(default_tab.frame_tree().root())[0];
-    assert_eq!(
-        default_tab.frame_tree().url(default_child),
-        Some(cross_site_child.as_str())
-    );
-    default_tab.shutdown();
-
-    // Enabled (`site_per_process == true`): attempting to commit a cross-site iframe
-    // loader inside the parent's `127.0.0.1` process trips `ProcessLockMismatch`.
-    let (mut isolated_tab, isolated_rx) = tab_launched(
-        RendererLauncher::InProcess(SCRIPT_ENGINES),
-        false,
-        gfx::SystemColors::DEFAULT,
-        in_memory(),
-    );
-    isolated_tab.contents.set_site_per_process(true);
-    assert!(isolated_tab.contents.site_per_process());
-    isolated_tab.navigate(srv.url("/"));
-    let deadline = Instant::now() + TIMEOUT;
-    while !isolated_tab.is_crashed() {
-        let ev = isolated_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("process lock refusal before timeout");
-        match ev {
-            ContentsEvent::Renderer {
-                renderer,
-                local_root,
-                msg,
-            } => {
-                if matches!(
-                    isolated_tab.hosts.route(renderer, local_root, &msg),
-                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
-                ) {
-                    isolated_tab.contents.on_renderer_message_from(
-                        &mut isolated_tab.hosts,
-                        renderer,
-                        &msg,
-                    );
-                }
-            }
-            ev => isolated_tab.on_navigation_event(ev),
-        }
-    }
-    assert!(isolated_tab.is_crashed());
-    assert!(
-        !isolated_tab
-            .contents
-            .has_renderer(isolated_tab.renderer_id())
-    );
-    isolated_tab.shutdown();
-}
-
 /// Under `--site-per-process`, `OpenStorageArea` enforces `allows_origin` against
 /// the frame's own origin rather than the tab's `top_frame_site`.
 #[test]
@@ -314,5 +431,818 @@ fn site_per_process_flag_switches_storage_area_lock_to_frame_origin() {
         },
     );
     assert!(tab.is_crashed());
+    tab.shutdown();
+}
+
+/// `A -> B`: with `--site-per-process` off, the cross-site iframe stays in the
+/// parent's process; with `--site-per-process` on, it isolates into a dedicated
+/// site-locked process (distinct `RendererId` and distinct OS PID in
+/// multi-process mode), runs JS + `localStorage` under its own lock, and leaves
+/// zero processes after tab close.
+fn run_a_to_b_isolation(launcher: RendererLauncher, multi_process: bool) {
+    let srv = server(&[
+        (
+            "/b",
+            Route::ok(
+                "text/html",
+                "<title>child-b</title><script>localStorage.setItem('k','v'); fetch('/ls?v=' + localStorage.getItem('k'));</script>",
+            ),
+        ),
+        ("/ls", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top-a</title><iframe id=\"f\" src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+
+    // Flag OFF: cross-site iframe shares the main process.
+    let mut default_tab = OopifTab::start(launcher.clone(), false);
+    default_tab.navigate(a_url.clone());
+    default_tab.wait_for(|tab| {
+        let root = tab.contents.frame_tree().root();
+        tab.contents
+            .frame_tree()
+            .children(root)
+            .first()
+            .is_some_and(|&child| tab.contents.frame_tree().url(child) == Some(b_url.as_str()))
+            && srv.requests().iter().any(|r| r.target == "/ls?v=v")
+    });
+    let root = default_tab.contents.frame_tree().root();
+    let child = default_tab.contents.frame_tree().children(root)[0];
+    assert_eq!(default_tab.hosts.len(), 1);
+    assert_eq!(
+        default_tab.contents.frame_tree().renderer_id(root),
+        default_tab.contents.frame_tree().renderer_id(child)
+    );
+    if multi_process {
+        assert_eq!(
+            default_tab.contents.frame_pid(&default_tab.hosts, root),
+            default_tab.contents.frame_pid(&default_tab.hosts, child)
+        );
+    }
+    default_tab.shutdown();
+
+    let ls_before = srv
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/ls?v=v")
+        .count();
+
+    // Flag ON: cross-site iframe isolates into its own `b.test` process.
+    let mut tab = OopifTab::start(launcher, true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let root = tab.contents.frame_tree().root();
+        let Some(&child) = tab.contents.frame_tree().children(root).first() else {
+            return false;
+        };
+        tab.contents.frame_tree().url(child) == Some(b_url.as_str())
+            && !tab.contents.frame_tree().has_speculative(child)
+            && srv
+                .requests()
+                .iter()
+                .filter(|r| r.target == "/ls?v=v")
+                .count()
+                > ls_before
+    });
+    assert!(!tab.contents.is_crashed());
+    // Child's `<title>` must not overwrite the tab's title (`top-a`).
+    assert_eq!(tab.contents.title(), "top-a");
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let renderer_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let renderer_b = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(renderer_a, renderer_b);
+    assert_eq!(tab.hosts.len(), 2);
+    assert!(tab.contents.frame_tree().has_proxy_in(root, renderer_b));
+    assert!(tab.contents.frame_tree().has_proxy_in(child, renderer_a));
+    assert_eq!(tab.contents.all_frame_sink_ids().len(), 2);
+    if multi_process {
+        let pid_a = tab.contents.frame_pid(&tab.hosts, root).unwrap();
+        let pid_b = tab.contents.frame_pid(&tab.hosts, child).unwrap();
+        assert_ne!(pid_a, pid_b, "OOPIF must run in a distinct OS process");
+    }
+    // Process B completed `localStorage.setItem` + `getItem` + `fetch('/ls?v=v')`
+    // under its own `b.test` `ProcessLock` without tripping `ProcessLockMismatch`.
+    assert_eq!(tab.eval_main("document.title"), json!("top-a"));
+    assert!(!tab.contents.frame_tree().is_crashed(child));
+    tab.shutdown();
+}
+
+#[test]
+fn a_to_b_isolation_in_process() {
+    run_a_to_b_isolation(in_process_launcher(), false);
+}
+
+#[test]
+fn a_to_b_isolation_multi_process() {
+    run_a_to_b_isolation(as_a_process(), true);
+}
+
+/// `A -> B1` + `A -> B2`: two cross-site iframes of the same site share ONE
+/// process (same `RendererId` and same OS PID), with zero extra processes.
+fn run_two_same_site_iframes_share_process(launcher: RendererLauncher, multi_process: bool) {
+    let srv = server(&[
+        ("/b1", Route::ok("text/html", "<p>b1</p>")),
+        ("/b2", Route::ok("text/html", "<p>b2</p>")),
+    ]);
+    let b1_url = srv.url_for_host("b.test", "/b1");
+    let b2_url = srv.url_for_host("b.test", "/b2");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<title>dual</title><iframe src=\"{b1_url}\"></iframe><iframe src=\"{b2_url}\"></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(launcher, true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let root = tab.contents.frame_tree().root();
+        let children = tab.contents.frame_tree().children(root);
+        children.len() == 2
+            && tab.contents.frame_tree().url(children[0]) == Some(b1_url.as_str())
+            && tab.contents.frame_tree().url(children[1]) == Some(b2_url.as_str())
+            && !tab.contents.frame_tree().has_speculative(children[0])
+            && !tab.contents.frame_tree().has_speculative(children[1])
+    });
+    let root = tab.contents.frame_tree().root();
+    let children = tab.contents.frame_tree().children(root);
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let r_b1 = tab.contents.frame_tree().renderer_id(children[0]).unwrap();
+    let r_b2 = tab.contents.frame_tree().renderer_id(children[1]).unwrap();
+    assert_ne!(r_a, r_b1);
+    assert_eq!(
+        r_b1, r_b2,
+        "same-site cross-origin iframes must share one process"
+    );
+    assert_eq!(tab.hosts.len(), 2);
+    assert_eq!(tab.contents.all_frame_sink_ids().len(), 3);
+    if multi_process {
+        let pid_a = tab.contents.frame_pid(&tab.hosts, root).unwrap();
+        let pid_b1 = tab.contents.frame_pid(&tab.hosts, children[0]).unwrap();
+        let pid_b2 = tab.contents.frame_pid(&tab.hosts, children[1]).unwrap();
+        assert_ne!(pid_a, pid_b1);
+        assert_eq!(pid_b1, pid_b2);
+    }
+    tab.shutdown();
+}
+
+#[test]
+fn two_same_site_iframes_share_process_in_process() {
+    run_two_same_site_iframes_share_process(in_process_launcher(), false);
+}
+
+#[test]
+fn two_same_site_iframes_share_process_multi_process() {
+    run_two_same_site_iframes_share_process(as_a_process(), true);
+}
+
+/// `A -> B -> A`: inner `a.test` reuses outer `a.test`'s process as a second
+/// `LocalRootWidget` under the same `PageToken` (same `RendererId` and OS PID).
+fn run_nested_a_b_a_reuses_outer_process(launcher: RendererLauncher, multi_process: bool) {
+    let inner_srv = server(&[("/inner", Route::ok("text/html", "<p>inner-a</p>"))]);
+    let inner_a_url = inner_srv.url_for_host("a.test", "/inner");
+    let mid_srv = server(&[(
+        "/mid",
+        Route::ok(
+            "text/html",
+            format!("<iframe src=\"{inner_a_url}\"></iframe>"),
+        ),
+    )]);
+    let mid_b_url = mid_srv.url_for_host("b.test", "/mid");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>outer-a</title><iframe id=\"f\" src=\"{mid_b_url}\"></iframe>"),
+        ),
+    )]);
+    let outer_a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(launcher, true);
+    tab.navigate(outer_a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let root = tree.root();
+        let Some(&mid) = tree.children(root).first() else {
+            return false;
+        };
+        let Some(&inner) = tree.children(mid).first() else {
+            return false;
+        };
+        tree.url(inner) == Some(inner_a_url.as_str()) && !tree.has_speculative(inner)
+    });
+    let tree = tab.contents.frame_tree();
+    let root = tree.root();
+    let mid = tree.children(root)[0];
+    let inner = tree.children(mid)[0];
+    let r_outer = tree.renderer_id(root).unwrap();
+    let r_mid = tree.renderer_id(mid).unwrap();
+    let r_inner = tree.renderer_id(inner).unwrap();
+    assert_ne!(r_outer, r_mid);
+    assert_eq!(r_outer, r_inner, "inner a.test must reuse outer Process A");
+    assert_eq!(tab.hosts.len(), 2);
+    assert_eq!(tab.contents.all_frame_sink_ids().len(), 3);
+    assert!(tree.has_proxy_in(mid, r_outer));
+    assert!(tree.has_proxy_in(inner, r_mid));
+    if multi_process {
+        let pid_outer = tab.contents.frame_pid(&tab.hosts, root).unwrap();
+        let pid_mid = tab.contents.frame_pid(&tab.hosts, mid).unwrap();
+        let pid_inner = tab.contents.frame_pid(&tab.hosts, inner).unwrap();
+        assert_ne!(pid_outer, pid_mid);
+        assert_eq!(pid_outer, pid_inner);
+    }
+    tab.shutdown();
+}
+
+#[test]
+fn nested_a_b_a_reuses_outer_process_in_process() {
+    run_nested_a_b_a_reuses_outer_process(in_process_launcher(), false);
+}
+
+#[test]
+fn nested_a_b_a_reuses_outer_process_multi_process() {
+    run_nested_a_b_a_reuses_outer_process(as_a_process(), true);
+}
+
+/// Remote -> Remote (`B -> C`), Remote -> Local (`C -> A` via
+/// `SwapRemoteToLocal`), re-isolation (`A -> B2`), and detaching a remote
+/// `<iframe>` (`DidDetachFrame(Remote)`).
+fn run_remote_transitions_and_detach(launcher: RendererLauncher, multi_process: bool) {
+    let srv = server(&[
+        ("/b1", Route::ok("text/html", "<p>b1</p>")),
+        ("/c1", Route::ok("text/html", "<p>c1</p>")),
+        ("/b2", Route::ok("text/html", "<p>b2</p>")),
+    ]);
+    let b1_url = srv.url_for_host("b.test", "/b1");
+    let c1_url = srv.url_for_host("c.test", "/c1");
+    let b2_url = srv.url_for_host("b.test", "/b2");
+    let top_srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!("<title>host</title><iframe id=\"f\" src=\"{b1_url}\"></iframe>"),
+            ),
+        ),
+        (
+            "/back",
+            Route::ok(
+                "text/html",
+                "<p id=\"ok\">back-in-a</p><script>parent.__backText = document.getElementById('ok').textContent;</script>",
+            ),
+        ),
+    ]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+    let a_back_url = top_srv.url_for_host("a.test", "/back");
+
+    let mut tab = OopifTab::start(launcher, true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b1_url.as_str()) && !tree.has_speculative(c))
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let r_b = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(r_a, r_b);
+    assert_eq!(tab.hosts.len(), 2);
+
+    // 1. Remote -> Remote (`B -> C`).
+    tab.eval_main(&format!("document.getElementById('f').src = '{c1_url}';"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(c1_url.as_str()) && !tree.has_speculative(child)
+    });
+    let r_c = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(r_c, r_a);
+    assert_ne!(r_c, r_b);
+    assert_eq!(
+        tab.hosts.len(),
+        2,
+        "old Process B must be released on B -> C"
+    );
+    assert!(tab.contents.frame_tree().has_proxy_in(root, r_c));
+    assert!(!tab.contents.frame_tree().has_proxy_in(root, r_b));
+    assert!(tab.contents.frame_tree().has_proxy_in(child, r_a));
+    if multi_process {
+        let pid_a = tab.contents.frame_pid(&tab.hosts, root).unwrap();
+        let pid_c = tab.contents.frame_pid(&tab.hosts, child).unwrap();
+        assert_ne!(pid_a, pid_c);
+    }
+
+    // 2. Remote -> Local (`C -> A` via `SwapRemoteToLocal`).
+    tab.eval_main(&format!(
+        "document.getElementById('f').src = '{a_back_url}';"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(a_back_url.as_str()) && !tree.has_speculative(child)
+    });
+    assert_eq!(tab.contents.frame_tree().renderer_id(child), Some(r_a));
+    assert_eq!(
+        tab.hosts.len(),
+        1,
+        "old Process C must be released on C -> A"
+    );
+    assert!(!tab.contents.frame_tree().has_proxy_in(child, r_a));
+    let deadline = Instant::now() + TIMEOUT;
+    while tab.eval_main("window.__backText || ''") != json!("back-in-a") {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for swapped local iframe body to parse"
+        );
+        let _ = tab.step(Duration::from_millis(20));
+    }
+    assert_eq!(
+        tab.eval_main(
+            "document.getElementById('f').contentDocument.getElementById('ok').textContent"
+        ),
+        json!("back-in-a")
+    );
+
+    // 3. Local -> Remote again (`A -> B2`), then remove remote `<iframe>`.
+    tab.eval_main(&format!("document.getElementById('f').src = '{b2_url}';"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(b2_url.as_str()) && !tree.has_speculative(child)
+    });
+    assert_eq!(tab.hosts.len(), 2);
+    tab.eval_main("document.getElementById('f').remove();");
+    tab.wait_for(|tab| tab.contents.frame_tree().len() == 1);
+    assert_eq!(
+        tab.hosts.len(),
+        1,
+        "removing remote iframe must unload its process"
+    );
+    tab.shutdown();
+}
+
+#[test]
+fn remote_transitions_and_detach_in_process() {
+    run_remote_transitions_and_detach(in_process_launcher(), false);
+}
+
+#[test]
+fn remote_transitions_and_detach_multi_process() {
+    run_remote_transitions_and_detach(as_a_process(), true);
+}
+
+/// Subframe special-URL process assignment under `--site-per-process`:
+/// initial `about:blank`, `about:srcdoc`, and `data:` stay in parent;
+/// sandboxed cross-site iframes and cross-site error pages isolate into their
+/// URL's site process; setting `srcdoc` on a remote iframe swaps back to parent.
+#[test]
+fn subframe_special_urls_follow_assignment_rules() {
+    let srv = server(&[("/sb", Route::ok("text/html", "<p>sandboxed-b</p>"))]);
+    let b_sb_url = srv.url_for_host("b.test", "/sb");
+    let dead_port = refused_port();
+    let err_url = format!("http://err.test:{}/fail", dead_port.port());
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<title>special</title>\
+                 <iframe id=\"blank\"></iframe>\
+                 <iframe id=\"srcdoc\" srcdoc=\"<p>sd</p>\"></iframe>\
+                 <iframe id=\"data\" src=\"data:text/html,<p>d</p>\"></iframe>\
+                 <iframe id=\"sb\" sandbox=\"allow-scripts\" src=\"{b_sb_url}\"></iframe>\
+                 <iframe id=\"err\" src=\"{err_url}\"></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 5
+            && tree.url(children[1]) == Some("about:srcdoc")
+            && tree.url(children[2]) == Some("data:text/html,<p>d</p>")
+            && tree.url(children[3]) == Some(b_sb_url.as_str())
+            && !tree.has_speculative(children[3])
+            && tree.url(children[4]) == Some(err_url.as_str())
+            && !tree.has_speculative(children[4])
+    });
+    let tree = tab.contents.frame_tree();
+    let root = tree.root();
+    let children = tree.children(root);
+    let r_a = tree.renderer_id(root).unwrap();
+    // Initial `about:blank`, `about:srcdoc`, and `data:` stay in parent Process A.
+    assert_eq!(tree.renderer_id(children[0]), Some(r_a));
+    assert_eq!(tree.renderer_id(children[1]), Some(r_a));
+    assert_eq!(tree.renderer_id(children[2]), Some(r_a));
+    // Sandboxed cross-site `b.test` and cross-site error page each isolate.
+    let r_sb = tree.renderer_id(children[3]).unwrap();
+    let r_err = tree.renderer_id(children[4]).unwrap();
+    assert_ne!(r_sb, r_a);
+    assert_ne!(r_err, r_a);
+    assert_ne!(r_sb, r_err);
+    assert_eq!(tab.hosts.len(), 3);
+
+    // Setting `srcdoc` on the remote `b.test` iframe swaps it back to Process A.
+    let sb_child = children[3];
+    tab.eval_main("document.getElementById('sb').srcdoc = '<p>back-srcdoc</p>';");
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(sb_child) == Some("about:srcdoc") && !tree.has_speculative(sb_child)
+    });
+    assert_eq!(tab.contents.frame_tree().renderer_id(sb_child), Some(r_a));
+    assert_eq!(
+        tab.hosts.len(),
+        2,
+        "Process B unloaded once iframe became srcdoc"
+    );
+    tab.shutdown();
+}
+
+/// Child crash local sad frame + nested `A -> B -> A` teardown + recovery:
+/// killing Process B marks only `B` crashed, tears down inner `A` cleanly
+/// without harming main Process A, and re-navigating `iframe.src` recovers `B`
+/// in a fresh process.
+fn run_child_crash_nested_teardown_and_recovery(launcher: RendererLauncher, multi_process: bool) {
+    let inner_srv = server(&[("/inner", Route::ok("text/html", "<p>inner-a</p>"))]);
+    let inner_a_url = inner_srv.url_for_host("a.test", "/inner");
+    let mid_srv = server(&[
+        (
+            "/mid",
+            Route::ok(
+                "text/html",
+                format!("<iframe src=\"{inner_a_url}\"></iframe>"),
+            ),
+        ),
+        ("/recovered", Route::ok("text/html", "<p>recovered-b</p>")),
+    ]);
+    let mid_b_url = mid_srv.url_for_host("b.test", "/mid");
+    let recovered_b_url = mid_srv.url_for_host("b.test", "/recovered");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>main-alive</title><iframe id=\"f\" src=\"{mid_b_url}\"></iframe>"),
+        ),
+    )]);
+    let outer_a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(launcher, true);
+    tab.navigate(outer_a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let Some(&mid) = tree.children(tree.root()).first() else {
+            return false;
+        };
+        let Some(&inner) = tree.children(mid).first() else {
+            return false;
+        };
+        tree.url(inner) == Some(inner_a_url.as_str()) && !tree.has_speculative(inner)
+    });
+    let root = tab.contents.frame_tree().root();
+    let child_b = tab.contents.frame_tree().children(root)[0];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let r_b = tab.contents.frame_tree().renderer_id(child_b).unwrap();
+    let pid_b_before = tab.contents.frame_pid(&tab.hosts, child_b);
+    assert_eq!(tab.contents.frame_tree().len(), 3);
+    assert_eq!(tab.hosts.len(), 2);
+
+    // Kill only Process B (via bad-message termination).
+    tab.contents.received_bad_message_from(
+        &mut tab.hosts,
+        r_b,
+        BadMessageReason::ProcessLockMismatch,
+    );
+    assert!(!tab.contents.is_crashed(), "main tab must stay alive");
+    assert!(tab.contents.frame_tree().is_crashed(child_b));
+    assert_eq!(
+        tab.contents.frame_tree().children(child_b).len(),
+        0,
+        "nested A -> B -> A grandchild must be torn down when B crashes"
+    );
+    assert_eq!(tab.contents.frame_tree().len(), 2);
+    assert_eq!(tab.hosts.len(), 1, "dead Process B must be released");
+    assert_eq!(tab.eval_main("1 + 41"), json!(42));
+
+    // Recover the crashed child iframe by navigating it to a fresh `b.test` URL.
+    tab.eval_main(&format!(
+        "document.getElementById('f').src = '{recovered_b_url}';"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child_b) == Some(recovered_b_url.as_str()) && !tree.has_speculative(child_b)
+    });
+    assert!(!tab.contents.frame_tree().is_crashed(child_b));
+    let r_b2 = tab.contents.frame_tree().renderer_id(child_b).unwrap();
+    assert_ne!(r_b2, r_a);
+    assert_ne!(r_b2, r_b);
+    assert_eq!(tab.hosts.len(), 2);
+    if multi_process {
+        let pid_b_after = tab.contents.frame_pid(&tab.hosts, child_b).unwrap();
+        assert_ne!(Some(pid_b_after), pid_b_before);
+    }
+    tab.shutdown();
+}
+
+#[test]
+fn child_crash_nested_teardown_and_recovery_in_process() {
+    run_child_crash_nested_teardown_and_recovery(in_process_launcher(), false);
+}
+
+#[test]
+fn child_crash_nested_teardown_and_recovery_multi_process() {
+    run_child_crash_nested_teardown_and_recovery(as_a_process(), true);
+}
+
+/// If a cross-process `speculative` child host crashes before `DidCommitNavigation`,
+/// the `speculative` slot is discarded while `current` stays live and intact.
+#[test]
+fn speculative_child_crash_leaves_current_document_intact() {
+    let srv = server(&[
+        ("/b", Route::ok("text/html", "<p>stay-b</p>")),
+        ("/c", Route::ok("text/html", "<p>spec-c</p>")),
+    ]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let c_url = srv.url_for_host("c.test", "/c");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top</title><iframe id=\"f\" src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_url.as_str()) && !tree.has_speculative(c))
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let r_b = tab.contents.frame_tree().renderer_id(child).unwrap();
+
+    // Trigger `B -> C` navigation; drive events until `speculative` is created
+    // (before `DidCommitNavigation` from C is processed).
+    let eval_id = tab.next_cdp_id;
+    tab.next_cdp_id += 1;
+    let msg = json!({
+        "id": eval_id,
+        "method": "Runtime.evaluate",
+        "params": { "expression": format!("document.getElementById('f').src = '{c_url}';") }
+    })
+    .to_string();
+    tab.contents.devtools_message("s1", msg, false);
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut spec_renderer: Option<RendererId> = None;
+    while spec_renderer.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for speculative host"
+        );
+        let Ok((_, event)) = tab
+            .events_rx
+            .recv_timeout(remaining.min(Duration::from_millis(20)))
+        else {
+            continue;
+        };
+        match event {
+            ContentsEvent::Renderer {
+                renderer,
+                local_root,
+                msg,
+            } => {
+                // Intercept the first message (e.g., `RendererReady` or
+                // `DidCommitNavigation`) from the speculative process and kill
+                // it before `DidCommitNavigation` is delivered!
+                if tab.contents.frame_tree().has_speculative(child)
+                    && renderer != tab.contents.renderer_id()
+                    && renderer != r_b
+                {
+                    spec_renderer = Some(renderer);
+                    break;
+                }
+                if matches!(
+                    tab.hosts.route(renderer, local_root, &msg),
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                ) && tab.contents.has_renderer(renderer)
+                {
+                    tab.contents
+                        .on_renderer_message_from(&mut tab.hosts, renderer, &msg);
+                }
+            }
+            ev => {
+                tab.contents.on_navigation_event(&mut tab.hosts, ev);
+            }
+        }
+    }
+    let r_c = spec_renderer.expect("captured speculative renderer");
+    tab.contents.received_bad_message_from(
+        &mut tab.hosts,
+        r_c,
+        BadMessageReason::ProcessLockMismatch,
+    );
+
+    assert!(!tab.contents.is_crashed());
+    assert!(!tab.contents.frame_tree().is_crashed(child));
+    assert!(!tab.contents.frame_tree().has_speculative(child));
+    assert_eq!(tab.contents.frame_tree().renderer_id(child), Some(r_b));
+    assert_eq!(tab.contents.frame_tree().url(child), Some(b_url.as_str()));
+    assert_eq!(
+        tab.hosts.len(),
+        2,
+        "Process A and Process B both remain alive"
+    );
+    tab.shutdown();
+}
+
+/// Cross-process subframe session history traversal (`go_back` / `go_forward`)
+/// switches the subframe cleanly between Process B and Process C.
+#[test]
+fn cross_process_subframe_history_back_and_forward() {
+    let srv = server(&[
+        ("/b", Route::ok("text/html", "<p>b</p>")),
+        (
+            "/c",
+            Route::ok(
+                "text/html",
+                "<p>c</p><script>history.pushState(null, '', '#s');</script>",
+            )
+            .with_header("Cache-Control", "no-store")
+            .then(
+                Route::ok("text/html", "<p>c-reloaded</p>")
+                    .with_header("Cache-Control", "no-store"),
+            ),
+        ),
+    ]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let c_url = srv.url_for_host("c.test", "/c");
+    let c_hash_url = format!("{c_url}#s");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>hist</title><iframe id=\"f\" src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_url.as_str()) && !tree.has_speculative(c))
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+
+    // Navigate iframe `B -> C` (which also pushes same-document `#s`).
+    tab.eval_main(&format!("document.getElementById('f').src = '{c_url}';"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(c_hash_url.as_str()) && !tree.has_speculative(child)
+    });
+    let r_c = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(r_c, r_a);
+    assert!(tab.contents.controller().can_go_back());
+
+    // Crash the child (`c.test#s`) and go back one step to same-document
+    // `c.test`: because the child crashed, `traverse` must force a fresh
+    // `DifferentDocument` load instead of sending `TraverseHistory` to dead C.
+    tab.contents.received_bad_message_from(
+        &mut tab.hosts,
+        r_c,
+        BadMessageReason::ProcessLockMismatch,
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child));
+    assert!(tab.contents.go_back(&mut tab.hosts));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(c_url.as_str())
+            && !tree.is_crashed(child)
+            && !tree.has_speculative(child)
+    });
+    let r_c_recovered = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(r_c_recovered, r_a);
+    assert_ne!(r_c_recovered, r_c);
+
+    // Back: returns child to `b.test` in a `b.test`-locked process.
+    assert!(tab.contents.go_back(&mut tab.hosts));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(b_url.as_str()) && !tree.has_speculative(child)
+    });
+    let r_b_back = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(r_b_back, r_a);
+    assert_ne!(r_b_back, r_c_recovered);
+    assert_eq!(tab.hosts.len(), 2);
+
+    // Forward: returns child to `c.test` in a `c.test`-locked process.
+    assert!(tab.contents.go_forward(&mut tab.hosts));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(c_url.as_str()) && !tree.has_speculative(child)
+    });
+    let r_c_fwd = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(r_c_fwd, r_a);
+    assert_ne!(r_c_fwd, r_b_back);
+    assert_eq!(tab.hosts.len(), 2);
+    tab.shutdown();
+}
+
+/// Navigating the main frame to a site already hosted by an existing OOPIF
+/// cleans up child local roots and stale proxies cleanly, leaving one host.
+#[test]
+fn main_navigation_to_existing_oopif_site_cleans_up_proxies() {
+    let srv = server(&[
+        ("/sub", Route::ok("text/html", "<p>sub-b</p>")),
+        (
+            "/top",
+            Route::ok("text/html", "<title>top-b</title><p>ok</p>"),
+        ),
+    ]);
+    let b_sub_url = srv.url_for_host("b.test", "/sub");
+    let b_top_url = srv.url_for_host("b.test", "/top");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top-a</title><iframe src=\"{b_sub_url}\"></iframe>"),
+        ),
+    )]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_sub_url.as_str()) && !tree.has_speculative(c))
+    });
+    assert_eq!(tab.hosts.len(), 2);
+
+    tab.navigate(b_top_url.clone());
+    tab.wait_for(|tab| {
+        tab.contents.last_committed_url() == Some(b_top_url.as_str())
+            && tab.contents.title() == "top-b"
+    });
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(tab.contents.title(), "top-b");
+    assert_eq!(tab.contents.frame_tree().len(), 1);
+    assert_eq!(tab.hosts.len(), 1);
+    tab.shutdown();
+}
+
+/// An unlocked `about:blank` main frame must not absorb a cross-site iframe
+/// into its own process: the iframe isolates into a dedicated site-locked host.
+#[test]
+fn unlocked_about_blank_parent_isolates_cross_site_iframe() {
+    let srv = server(&[("/b", Route::ok("text/html", "<p>b</p>"))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate("about:blank");
+    tab.wait_for(|tab| tab.contents.last_committed_url() == Some("about:blank"));
+    let root = tab.contents.frame_tree().root();
+    let r_blank = tab.contents.frame_tree().renderer_id(root).unwrap();
+
+    tab.eval_main(&format!(
+        "const f = document.createElement('iframe'); f.src = '{b_url}'; document.body.appendChild(f);"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_url.as_str()) && !tree.has_speculative(c))
+    });
+    let child = tab.contents.frame_tree().children(root)[0];
+    assert_ne!(
+        tab.contents.frame_tree().renderer_id(child),
+        Some(r_blank),
+        "unlocked about:blank parent must not be locked to child's site"
+    );
+    assert_eq!(tab.hosts.len(), 2);
     tab.shutdown();
 }

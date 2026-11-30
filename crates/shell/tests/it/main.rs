@@ -58,6 +58,7 @@ mod script;
 mod scroll_anchoring;
 mod selection_painting;
 mod selections;
+mod site_per_process;
 mod sites;
 mod style_sheets;
 mod trace;
