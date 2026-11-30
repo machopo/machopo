@@ -431,6 +431,7 @@ impl ScriptEngine for V8Engine {
                     cx.discard_document(document.get(cx.gc));
                 }
             });
+            crate::frames::clear_openers_to(state, &documents);
             if let Some(sink) = &data.load_sink {
                 for frame in &removed {
                     sink.frame_gone(frame.id);
@@ -2057,6 +2058,7 @@ impl V8Engine {
                     if is_root {
                         cx.set_window_opener(after, cx.window_opener(before));
                         cx.set_window_opened_by_script(after, cx.window_opened_by_script(before));
+                        cx.set_window_closing(after, cx.window_closing(before));
                     }
                     cx.set_window_name(after, cx.window_name(before));
                     for top in &tops {

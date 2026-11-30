@@ -261,6 +261,9 @@ pub struct WebContents {
     /// (`set_opens_windows`): one that doesn't (no tab strip) has every
     /// one blocked.
     opens_windows: bool,
+    /// Script called `window.close()` on this tab (`RendererHostMsg::RequestClose`):
+    /// the embedder closes it (`take_close_requested`).
+    close_requested: bool,
     /// Shown (`WebContentsImpl::GetVisibility`): the renderer was last told
     /// so.
     visible: bool,
@@ -652,6 +655,7 @@ impl WebContents {
             new_windows: Vec::new(),
             initiated_elsewhere: Vec::new(),
             opens_windows: false,
+            close_requested: false,
             visible: true,
             focused: false,
             crashed: false,
@@ -767,6 +771,7 @@ impl WebContents {
             new_windows: Vec::new(),
             initiated_elsewhere: Vec::new(),
             opens_windows: opener.opens_windows,
+            close_requested: false,
             visible: true,
             focused: false,
             crashed: false,
@@ -1655,6 +1660,12 @@ impl WebContents {
     /// The links followed to new tabs since last asked, in order.
     pub fn take_opened(&mut self) -> Vec<OpenUrlParams> {
         std::mem::take(&mut self.opened)
+    }
+
+    /// Whether script asked to close this tab (`RendererHostMsg::RequestClose`)
+    /// since last asked.
+    pub fn take_close_requested(&mut self) -> bool {
+        std::mem::take(&mut self.close_requested)
     }
 
     /// Whether the renderer has gone: its sad tab shows until the next
@@ -3254,6 +3265,9 @@ impl WebContents {
                     noopener: *noopener,
                 },
             ),
+            RendererHostMsg::RequestClose => {
+                self.close_requested = true;
+            }
             // The embedder shows it.
             RendererHostMsg::SetCursor(_)
             | RendererHostMsg::TakeFocus { .. }

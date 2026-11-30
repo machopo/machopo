@@ -7155,6 +7155,7 @@ mod query_element {
                 ("/child", Route::ok("text/html", child)),
             ]);
             let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz_flags(true, true);
+            web_contents.set_opens_windows(true);
             web_contents.resize(gfx::Size::new(200, 200), 1.0);
             let mut viz = DrivenViz::new(viz_rx, begin_frames);
             web_contents.navigate(server.url("/"));
@@ -7166,31 +7167,60 @@ mod query_element {
                 web_contents.forward_input_event(event);
             }
             let mut asked = Vec::new();
+            let mut created = 0usize;
             let mut acks = 0;
-            let note = |asked: &mut Vec<bool>, msg: Option<&RendererHostMsg>| {
-                if let Some(RendererHostMsg::OpenUrl { new_window, .. }) = msg {
-                    asked.push(*new_window);
+            while acks < 2 {
+                viz.run_until(&mut web_contents, &host_rx, "the click's acks", |_, msg| {
+                    match msg {
+                        Some(RendererHostMsg::OpenUrl { new_window, .. }) => {
+                            asked.push(*new_window);
+                        }
+                        Some(RendererHostMsg::CreateNewWindow { .. }) => {
+                            asked.push(true);
+                            return true;
+                        }
+                        Some(RendererHostMsg::InputEventAck { .. }) => acks += 1,
+                        _ => {}
+                    }
+                    acks == 2
+                });
+                for params in web_contents.take_new_windows() {
+                    created += 1;
+                    web_contents.window_ignored(&params);
                 }
-            };
-            viz.run_until(&mut web_contents, &host_rx, "the click's acks", |_, msg| {
-                note(&mut asked, msg);
-                if matches!(msg, Some(RendererHostMsg::InputEventAck { .. })) {
-                    acks += 1;
-                }
-                acks == 2
-            });
+            }
             // The click's task is over by the visual state it then gives.
             web_contents.request_visual_state(1);
-            viz.run_until(&mut web_contents, &host_rx, "the visual state", |_, msg| {
-                note(&mut asked, msg);
-                matches!(
-                    msg,
-                    Some(RendererHostMsg::VisualStateReady { request_id: 1 })
-                )
-            });
+            let mut ready = false;
+            while !ready {
+                viz.run_until(&mut web_contents, &host_rx, "the visual state", |_, msg| {
+                    match msg {
+                        Some(RendererHostMsg::OpenUrl { new_window, .. }) => {
+                            asked.push(*new_window);
+                        }
+                        Some(RendererHostMsg::CreateNewWindow { .. }) => {
+                            asked.push(true);
+                            return true;
+                        }
+                        Some(RendererHostMsg::VisualStateReady { request_id: 1 }) => {
+                            ready = true;
+                        }
+                        _ => {}
+                    }
+                    ready
+                });
+                for params in web_contents.take_new_windows() {
+                    created += 1;
+                    web_contents.window_ignored(&params);
+                }
+            }
             assert_eq!(asked, Vec::from_iter(opened), "{tokens} {button:?}");
             assert!(!web_contents.is_crashed(), "{tokens}");
-            assert_eq!(web_contents.take_opened().len(), asked.len(), "{tokens}");
+            assert_eq!(
+                web_contents.take_opened().len() + created,
+                asked.len(),
+                "{tokens}"
+            );
             web_contents.shutdown();
         }
     }

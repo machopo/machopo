@@ -59,6 +59,8 @@ fn process_level_and_refusal_messages() {
     };
     assert!(!rename.is_process_level());
     assert!(rename.refusal().is_none());
+    assert!(!RendererHostMsg::RequestClose.is_process_level());
+    assert!(RendererHostMsg::RequestClose.refusal().is_none());
     assert!(RendererHostMsg::RendererReady.refusal().is_none());
     assert!(RendererHostMsg::UpdateTitle("t".into()).refusal().is_none());
 }

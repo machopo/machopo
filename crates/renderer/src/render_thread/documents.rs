@@ -3979,6 +3979,12 @@ impl dom_api::FrameClient for RendererFrameClient {
                 }
                 return None;
             }
+            FrameNavigation::Close => {
+                if asked.top {
+                    let _ = self.to_browser.send(RendererHostMsg::RequestClose);
+                }
+                return None;
+            }
         };
         // A reload is the frame's own.
         let initiator = match kind {

@@ -1,0 +1,15 @@
+# A button opens a window of the site (`window.open`): a tab after the one
+# it came from, shown, whose page reaches the one that opened it
+# (`opener`) and has the name it was opened with. The window closes itself
+# on a click (`window.close()`): its tab goes, the one it came from shows
+# again and sees it closed. Over HTTP: a `file:` page is of an opaque
+# origin, which its window is not of.
+navigate-site a.test pages/window-open.html
+wait-loaded
+click #open
+wait-text #said "opened by opener as opened"
+screenshot opened
+click #close
+wait-text #out "closed"
+wait-text #name "opener"
+screenshot back

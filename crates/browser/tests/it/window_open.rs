@@ -499,3 +499,21 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
     assert_eq!(tab.title(), "after");
     tab.shutdown();
 }
+
+/// `RendererHostMsg::RequestClose` sets `close_requested` and drains once via
+/// `take_close_requested()`.
+#[test]
+fn request_close_sets_and_drains_take_close_requested() {
+    let (mut tab, _) = tab_launched(
+        RendererLauncher::InProcess(SCRIPT_ENGINES),
+        false,
+        gfx::SystemColors::DEFAULT,
+        in_memory(),
+    );
+    assert!(!tab.take_close_requested());
+    tab.on_renderer_message(&RendererHostMsg::RequestClose);
+    assert!(tab.take_close_requested());
+    assert!(!tab.take_close_requested());
+    assert!(!tab.is_crashed());
+    tab.shutdown();
+}

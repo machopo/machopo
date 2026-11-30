@@ -161,6 +161,9 @@ pub enum FrameNavigation {
     /// The frame's browsing context's name is `name` now (`window.name`
     /// set: the browser keeps it, for its documents in another renderer).
     Name(String),
+    /// Script called `window.close()` on a script-closable top-level
+    /// browsing context: the browser closes its tab.
+    Close,
 }
 
 impl<'gc> Cx<'_, 'gc> {

@@ -72,9 +72,17 @@ wait-text #abort-note "Aborted: TimeoutError (signal timed out)."
 # TreeWalker: the buttons, in tree order, through a filter
 # that skips everything else.
 click #walk
-wait-text #walk-note "50 buttons: Click me, Hide or show, performance.now(), innerHTML, MutationObserver, Start, Cancel, TreeWalker, element.style, getComputedStyle, adoptedStyleSheets, var(), calc(), margin-inline-start, getBoundingClientRect, scrollBy, elementsFromPoint, scrollIntoView, import(), Insert scripts, location.hash, history.pushState, fetch(), Busy for 3 seconds, A worker busy for 3 seconds, Move A, Raise 1, Add a word, Widen tile 1, Swap sides, Rename, More, Bring 3 forward, Open menu, Pin a bar, Restyle the card, Add one later, Read a pixel, New size, Bigger text, Copy as image, More padding, Move the title, Add a row, Collapse a column, Collapse borders, Move the bar, Pause the spinner, Reverse the spinner, Add a line above."
+wait-text #walk-note "51 buttons: Click me, Hide or show, performance.now(), innerHTML, MutationObserver, Start, Cancel, TreeWalker, window.open, element.style, getComputedStyle, adoptedStyleSheets, var(), calc(), margin-inline-start, getBoundingClientRect, scrollBy, elementsFromPoint, scrollIntoView, import(), Insert scripts, location.hash, history.pushState, fetch(), Busy for 3 seconds, A worker busy for 3 seconds, Move A, Raise 1, Add a word, Widen tile 1, Swap sides, Rename, More, Bring 3 forward, Open menu, Pin a bar, Restyle the card, Add one later, Read a pixel, New size, Bigger text, Copy as image, More padding, Move the title, Add a row, Collapse a column, Collapse borders, Move the bar, Pause the spinner, Reverse the spinner, Add a line above."
 wait-change #mover
 screenshot demo
+# window.open: a window in this page's renderer, a tab shown after this
+# one, its initial about:blank written by this page and reaching it back
+# (opener); its button closes it, and this page shows again, saying so.
+click #open-window
+wait-text #opened-by "Opened by machopo demo (clicks: 2)."
+screenshot window-opened
+click button
+wait-text #open-window-note "The window it opened was closed."
 # import(): a module from a data: URL (the modulepreload link's,
 # in the module map already), run once however often it is imported. Its
 # button is below the window: clicking scrolls to it, so after the

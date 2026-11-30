@@ -481,17 +481,18 @@ fn javascript_urls_stop_once_their_frame_goes() {
     );
 }
 
-/// The window's `close()` and `blur()` do nothing, `opener` is none,
-/// `closed` whether its iframe is gone; a child's `focus()` makes it the
-/// focused frame (its iframe the parent's active element).
+/// A single-entry top-level window's `close()` marks it `closed`, while
+/// child iframes' `close()` (same- or cross-origin) and `blur()` do nothing,
+/// `opener` is none, and a child's `focus()` makes it the focused frame
+/// (its iframe the parent's active element).
 #[test]
 fn a_windows_close_focus_and_blur() {
     let (mut engine, _) = engine(&["https://example.test/b.html", "https://other.test/"]);
     run(
         &mut engine,
         "var w = f0.contentWindow, o = f1.contentWindow;
-         close(); blur(); w.blur();
-         log.push(closed, String(opener), w.closed, document.activeElement === document.body);
+         w.close(); o.close(); close(); blur(); w.blur();
+         log.push(closed, String(opener), w.closed, o.closed, document.activeElement === document.body);
          w.focus();
          log.push(document.activeElement === f0);
          o.focus();
@@ -503,7 +504,7 @@ fn a_windows_close_focus_and_blur() {
     );
     assert_eq!(
         log(&mut engine),
-        "false / null / false / true / true / true / true / true / true"
+        "true / null / false / false / true / true / true / true / true / true"
     );
 }
 

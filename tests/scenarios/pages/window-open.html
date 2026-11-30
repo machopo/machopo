@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<!-- window-open.txt's page: a button that opens a window of the site, and
+     says once the window is closed. -->
+<title>opener</title>
+<p id=name>opener</p>
+<p id=out></p>
+<button id=open onclick="
+  const w = window.open('window-opened.html', 'opened');
+  const poll = setInterval(() => {
+    if (w.closed) {
+      out.textContent = 'closed';
+      clearInterval(poll);
+    }
+  }, 10);
+">open a window</button>

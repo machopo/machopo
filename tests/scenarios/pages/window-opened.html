@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<!-- window-open.txt's window: says what it reaches of its opener, and its
+     name; closes itself on a click. -->
+<title>opened</title>
+<p id=said></p>
+<button id=close onclick="window.close()">close this window</button>
+<script>
+said.textContent = 'opened by ' + opener.document.title + ' as ' + window.name;
+</script>

@@ -598,7 +598,13 @@ pub(crate) fn open<H: ScriptHost>(
     };
     if let Some(chosen) = chosen {
         // A window that is there navigates (HTML's: unless the URL is
-        // `about:blank` and it's new, which it isn't).
+        // `about:blank` and it's new, which it isn't). Special keywords
+        // (`_self`, `_parent`, `_top`) ignore `noopener` when returning the
+        // existing window; named matches still return null with `noopener`.
+        let special = target.is_empty()
+            || target.eq_ignore_ascii_case("_self")
+            || target.eq_ignore_ascii_case("_parent")
+            || target.eq_ignore_ascii_case("_top");
         return Ok(host.mutate(|cx| {
             let chosen = chosen.get(cx.gc);
             if let Some(url) = url {
@@ -606,7 +612,7 @@ pub(crate) fn open<H: ScriptHost>(
                 crate::history::navigate(cx, chosen, url, false, by);
             }
             cx.window_of(chosen)
-                .filter(|_| !noopener)
+                .filter(|_| !noopener || special)
                 .map(|window| elise::Persistent::new(cx.gc, window))
         }));
     }
@@ -795,21 +801,42 @@ pub(crate) fn set_name<'gc>(
     Ok(())
 }
 
-/// `close()`: a browsing context script didn't open isn't one script may
-/// close (HTML's script-closable), and a child's never is.
+/// `close()`: HTML's `Window.prototype.close()` (Blink's
+/// `LocalDOMWindow::close`). A child browsing context is never
+/// script-closable; a top-level one is script-closable if script created it
+/// (`window.open`) or its page's session history has at most one entry.
 pub(crate) fn close<'gc>(
-    _: &crate::ApiCx<'_, 'gc>,
-    _: elise::Gc<'gc, dom::Window>,
+    cx: &crate::ApiCx<'_, 'gc>,
+    this: elise::Gc<'gc, dom::Window>,
 ) -> Result<(), crate::ApiError> {
+    if is_discarded(cx, this) || cx.window_closing(this) {
+        return Ok(());
+    }
+    let document = cx.window_document(this);
+    if cx.frame_owner(document).is_some() {
+        return Ok(());
+    }
+    if !cx.window_opened_by_script(this)
+        && cx.session_history_of(cx.document_page(document)).length > 1
+    {
+        cx.warn_console(
+            Some(cx.node_id(document)),
+            "Scripts may close only the windows that were opened by them.".to_owned(),
+        );
+        return Ok(());
+    }
+    cx.set_window_closing(this, true);
+    cx.request_navigation(document, dom::FrameNavigation::Close);
     Ok(())
 }
 
-/// `closed`: whether it has no browsing context (its iframe gone).
+/// `closed`: whether the browsing context has been discarded or is closing
+/// (`window.close()` called).
 pub(crate) fn closed<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::Window>,
 ) -> Result<bool, crate::ApiError> {
-    Ok(is_discarded(cx, this))
+    Ok(is_discarded(cx, this) || cx.window_closing(this))
 }
 
 /// `opener`: the window of the browsing context that opened this one's

@@ -4038,3 +4038,57 @@ fn standard_input_left_open_is_no_part_of_the_pipe() {
     drop(input);
     assert!(wait(&mut child).success());
 }
+
+/// Clicking a button that closes its own tab (`window.close()`) settles
+/// `Machopo.waitForInputHandled` cleanly instead of failing with `TARGET_CLOSED`.
+#[test]
+fn click_calling_window_close_settles_wait_for_input_handled() {
+    let opener = r#"<!DOCTYPE html>
+<title>opener</title>
+<button id="open" onclick="
+  window.w = window.open('/child', 'pop');
+  const poll = setInterval(() => {
+    if (window.w && window.w.closed) {
+      document.getElementById('out').textContent = 'closed';
+      clearInterval(poll);
+    }
+  }, 10);
+">open</button>
+<p id="out">open</p>"#;
+    let child = r#"<!DOCTYPE html>
+<title>child</title>
+<button id="close" onclick="window.close()">close</button>"#;
+    let server = server(&[
+        ("/", Route::ok("text/html", opener)),
+        ("/child", Route::ok("text/html", child)),
+    ]);
+    let mut browser = Browser::start();
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    browser.click("#open");
+    // Wait until the popup is active, loaded, and has drawn `#close` so input
+    // targets the committed document rather than the initial `about:blank`.
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.targets().len() < 2 || browser.query("#close")["element"].is_null() {
+        assert!(Instant::now() < deadline, "popup #close never appeared");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    browser
+        .call(None, "Machopo.waitForLoad", json!({}))
+        .unwrap();
+    // `click` calls `Machopo.dispatchWindowInput` + `Machopo.waitForInputHandled`:
+    // this must succeed even though the click closes the active tab before `InputEventAck`.
+    browser.click("#close");
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.query("#out")["element"]["text"] != "closed" {
+        assert!(
+            Instant::now() < deadline,
+            "opener did not observe closed (targets={:?}, out={:?}, close={:?})",
+            browser.targets(),
+            browser.query("#out"),
+            browser.query("#close"),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(browser.end().success());
+}

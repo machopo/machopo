@@ -1611,6 +1611,7 @@ pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot) 
     };
     let removed = state.frames.remove(frame);
     terminate_workers(state, removed.iter().map(|frame| &frame.document));
+    clear_openers_to(state, removed.iter().map(|frame| &frame.document));
     if let Some(sink) = state
         .frames
         .local_root_data(local_root)
@@ -1658,6 +1659,45 @@ pub(crate) fn terminate_workers<'a>(
     });
 }
 
+/// Clears `opener` on surviving top-level windows whose `opener` pointed at
+/// any of the removed `documents`' windows, and clears `opener` on the removed
+/// windows themselves, so discarded windows and documents are not kept alive
+/// by `Member<Window>` GC edges.
+pub(crate) fn clear_openers_to<'a>(
+    state: &mut crate::state::State,
+    documents: impl IntoIterator<Item = &'a NodeRoot>,
+) {
+    let surviving_tops: Vec<NodeRoot> = state
+        .frames
+        .iter()
+        .filter(|existing| existing.parent.is_none())
+        .map(|existing| existing.document.clone())
+        .collect();
+    state.dom.mutate(|cx| {
+        let removed_windows: Vec<_> = documents
+            .into_iter()
+            .filter_map(|doc| cx.window_of(doc.get(cx.gc)))
+            .collect();
+        if removed_windows.is_empty() {
+            return;
+        }
+        for &gone in &removed_windows {
+            cx.set_window_opener(gone, None);
+        }
+        for top in &surviving_tops {
+            if let Some(top) = cx.window_of(top.get(cx.gc))
+                && cx.window_opener(top).is_some_and(|opener| {
+                    removed_windows
+                        .iter()
+                        .any(|&gone| elise::Gc::ptr_eq(opener, gone))
+                })
+            {
+                cx.set_window_opener(top, None);
+            }
+        }
+    });
+}
+
 /// The frames inside child frame `frame`'s document, as it navigates to
 /// another (Blink's `FrameLoader::DetachChildren`): gone as a removed
 /// iframe's are, `frame` itself kept.
@@ -1668,6 +1708,7 @@ pub(crate) fn discard_descendants(scope: &mut Scope<'_, '_, '_>, frame: FrameId)
     };
     let removed = state.frames.remove_descendants(frame);
     terminate_workers(state, removed.iter().map(|frame| &frame.document));
+    clear_openers_to(state, removed.iter().map(|frame| &frame.document));
     if let Some(sink) = state
         .frames
         .local_root_data(local_root)

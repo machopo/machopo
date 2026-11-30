@@ -327,7 +327,12 @@ pub(crate) fn chosen_document<'gc>(
     // A name: this frame, its descendants, then the page's others in tree
     // order, then the related pages' (Blink's
     // `FrameTree::FindFrameForNavigation`): a child frame by its iframe's
-    // `name` or `window.name`, a top-level one by its `window.name`.
+    // `name` or `window.name`, a top-level one by its `window.name`. A closing
+    // browsing context (after `window.close()`) is skipped immediately.
+    let closing = |at: NodeRef<'gc>| {
+        cx.window_of(at)
+            .is_some_and(|window| cx.window_closing(window))
+    };
     let named = |at: NodeRef<'gc>| match cx.frame_owner(at) {
         Some(owner) => {
             cx.window_of(at)
@@ -336,11 +341,17 @@ pub(crate) fn chosen_document<'gc>(
                     .attribute_value_by_id(owner, names::local::NAME)
                     .is_some_and(|name| name.borrow().to_str() == target)
         }
-        None => cx
-            .window_of(at)
-            .is_some_and(|window| !cx.is_discarded(at) && cx.window_name(window) == target),
+        None => {
+            !closing(at)
+                && cx
+                    .window_of(at)
+                    .is_some_and(|window| !cx.is_discarded(at) && cx.window_name(window) == target)
+        }
     };
     let in_tree = |root: NodeRef<'gc>| {
+        if closing(root) {
+            return None;
+        }
         let mut found = None;
         let mut stack = vec![root];
         while let Some(at) = stack.pop() {
@@ -362,34 +373,34 @@ pub(crate) fn chosen_document<'gc>(
 /// HTML's "follow the hyperlink" of `element` (an `<a>` or `<area>`),
 /// clicked by `event` (Blink's `HTMLAnchorElement::HandleClick`): its URL
 /// against its document's base URL, in the frame its `target` (or its
-/// document's `<base>`'s) chooses; a new tab for one that opens one, if
-/// the user clicked (script's clicks open none: with no user activation
-/// to allow it, Chrome blocks such a popup), in the background for a
-/// middle button or the platform's new-tab key, in the foreground with
-/// Shift too or else. Not for one of a document not fully active, nor for
-/// a disconnected one but an HTML `<a>` (HTML's "cannot navigate"; Blink's
+/// document's `<base>`'s) chooses across this page and related pages; a new
+/// tab via `FrameNavigation::NewTab` when the user's keys asked for one
+/// (middle button, platform new-tab key, or Shift), or a new window via
+/// `frame::open_new_window` (`CreateNewWindow`, respecting `rel=opener` /
+/// `noopener` / `noreferrer` and `_blank`'s implicit `noopener`) when the
+/// target names no existing frame. Not for a document not fully active, nor
+/// for a disconnected `<area>` (HTML's "cannot navigate"; Blink's
 /// `HTMLAnchorElementBase::HandleClick` stops a disconnected `<area>`
 /// alone); navigated before the document is completely loaded, without
-/// the user, it replaces the entry. Recorded, as `location`'s are: the
-/// engine does it once the call (or the input's dispatch) is over.
+/// the user, it replaces the entry.
 pub(crate) fn follow_hyperlink<H: ScriptHost>(
     host: &mut H,
     element: &NodeRoot,
     event: &Persistent<Event>,
 ) {
-    host.mutate(|cx| {
+    let document = host.read(|cx| cx.root(cx.document_of(element.get(cx.gc))));
+    let related = host.related_top_documents(&document);
+    let new_window = host.mutate(|cx| {
         let element = element.get(cx.gc);
-        let document = cx.document_of(element);
+        let document = document.get(cx.gc);
         let anchor = cx.qualified_name(element) == Some(QualifiedName::html(names::local::A));
         if !(anchor || cx.is_connected(element)) || !crate::history::is_fully_active(cx, document) {
-            return;
+            return None;
         }
-        let Some(url) = link_href(cx, element).and_then(|href| {
+        let url = link_href(cx, element).and_then(|href| {
             let href = href.borrow().to_str().into_owned();
             cx.resolve_url(document, &href)
-        }) else {
-            return;
-        };
+        })?;
         let target = cx
             .get_attribute(element, "target")
             .or_else(|| base_target(cx, document))
@@ -413,43 +424,63 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
                 shift.then_some(false)
             }
         });
-        let chosen = chosen_document(cx, document, &target, &[]);
-        // A target no frame has opens a new window, which a sandbox may
-        // forbid, the console told even of a script's click (Blink's
-        // `CreateNewWindow` checks it first); the user's keys' new tab it
-        // doesn't (Blink's `FrameTree::FindOrCreateFrameForNavigation`
-        // drops a script's keys alone, `by_keys`'s untrusted ones).
-        if by_keys.is_none()
-            && chosen.is_none()
-            && !crate::frame::may_open_window(cx, document, url.as_str())
-        {
-            return;
-        }
+        let related: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
+        let chosen = chosen_document(cx, document, &target, &related);
         match (by_keys, chosen) {
-            (Some(background), _) => cx.request_navigation(
-                document,
-                FrameNavigation::NewTab {
-                    url: url.into(),
-                    background,
-                    new_window: false,
-                },
-            ),
+            (Some(background), _) => {
+                cx.request_navigation(
+                    document,
+                    FrameNavigation::NewTab {
+                        url: url.into(),
+                        background,
+                        new_window: false,
+                    },
+                );
+                None
+            }
             (None, Some(chosen)) => {
                 let replace = !trusted && !cx.is_completely_loaded(chosen);
                 let by = dom::NavigationInitiator::Document(document);
                 crate::history::navigate(cx, chosen, url, replace, by);
+                None
             }
-            (None, None) if trusted => cx.request_navigation(
-                document,
-                FrameNavigation::NewTab {
-                    url: url.into(),
-                    background: false,
-                    new_window: true,
-                },
-            ),
-            (None, None) => {}
+            (None, None) => {
+                let blank = target.eq_ignore_ascii_case("_blank");
+                let noopener = link_noopener(cx, element, blank);
+                let name = if blank { String::new() } else { target };
+                let user_gesture = cx
+                    .window_of(document)
+                    .is_some_and(|window| cx.has_transient_activation(window));
+                Some((url, name, user_gesture, noopener))
+            }
         }
     });
+    if let Some((url, name, user_gesture, noopener)) = new_window {
+        let _ = crate::frame::open_new_window(
+            host,
+            &document,
+            Some(url),
+            &name,
+            user_gesture,
+            noopener,
+        );
+    }
+}
+
+/// HTML's "get an element's noopener for window open": `noopener` or
+/// `noreferrer` in `rel`, or `_blank` without `opener` in `rel`.
+fn link_noopener<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>, blank: bool) -> bool {
+    let (mut noopener, mut opener) = (false, false);
+    if let Some(rel) = cx.get_attribute(element, "rel") {
+        for token in rel.to_str().split_ascii_whitespace() {
+            if token.eq_ignore_ascii_case("noopener") || token.eq_ignore_ascii_case("noreferrer") {
+                noopener = true;
+            } else if token.eq_ignore_ascii_case("opener") {
+                opener = true;
+            }
+        }
+    }
+    noopener || (blank && !opener)
 }
 
 /// The `target` of `document`'s first `<base>` with one (HTML's

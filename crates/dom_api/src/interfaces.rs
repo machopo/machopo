@@ -1160,8 +1160,7 @@ crate::declare! {
         // HTML's base64 utility methods.
         method btoa(data: DomString) -> DomString = window_or_worker_global_scope::btoa;
         method atob(data: DomString) -> DomString = window_or_worker_global_scope::atob;
-        // No auxiliary browsing contexts: none opened by script, so none
-        // that script may close (HTML's script-closable), and no opener.
+        // HTML's `Window.prototype.close` / `closed` (cross-origin accessible).
         #[cross_origin]
         method close() = frame::close;
         #[cross_origin]

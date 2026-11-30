@@ -1755,6 +1755,17 @@ impl AutomationSession {
         for client in self.clients.values_mut() {
             client.told.clone_from(&now);
         }
+        // Input that closed the tab (e.g. clicking a button that calls
+        // `window.close()`) will never receive an `InputEventAck` from the
+        // closed tab: settle `Machopo.waitForInputHandled` cleanly before
+        // failing remaining waits with `TARGET_CLOSED`.
+        let (done, waiting) = std::mem::take(&mut self.input_handled)
+            .into_iter()
+            .partition(|(of, _)| !now.contains(of));
+        self.input_handled = waiting;
+        for (_, reply) in done {
+            reply.done();
+        }
         for gone in self.tabs.clone().iter().filter(|tab| !now.contains(tab)) {
             self.end_waits(*gone, None, TARGET_CLOSED, TARGET_CLOSED);
             self.loaders.remove(gone);

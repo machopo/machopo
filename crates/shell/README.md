@@ -30,7 +30,7 @@
 | 切換側邊欄和橫式的版面 | Cmd+Shift+, | Ctrl+Shift+, |
 | 收合或展開側邊欄（側邊欄的版面） | Cmd+Shift+L | Ctrl+Shift+L |
 
-連結：中鍵、Cmd+點擊（macOS）或 Ctrl+點擊（Windows、Linux）在背景開新分頁，再加 Shift 在前景開；Shift+點擊和 `target="_blank"` 的連結在前景開新分頁。從連結開的分頁放在原本的分頁右邊，關掉它時回到原本的分頁。
+連結：中鍵、Cmd+點擊（macOS）或 Ctrl+點擊（Windows、Linux）在背景開新分頁，再加 Shift 在前景開；Shift+點擊與找不到同名關聯分頁的 `target="_blank"`／具名連結在前景開新分頁（預設隱含 `noopener`，加 `rel="opener"` 則與 `window.open` 一樣共用同站 renderer 並保留 `opener`）。從連結或 `window.open` 開的分頁放在原本的分頁右邊，關掉它時回到原本的分頁；script 呼叫 `window.close()` 關閉最後一個分頁時會一併關閉視窗。
 
 網頁上的連點：在系統的連按間隔之內（macOS 照「輔助使用」裡的設定，Windows、Linux 是 500 ms）、在同一處（各方向 2 px 之內）再按同一個鍵，算下一下，第二下有 `dblclick`。
 
@@ -125,7 +125,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.navigateFromAddressBar` | 像在網址列輸入之後按 Enter |
 | `Machopo.waitForLoad` | 分頁最新的導覽載入完、顯示它的 frame 畫出來（`DidFinishLoad`）才回答；已經載入完的立刻回答。帶 session 時是那個 session 的分頁，沒帶時是顯示的分頁；藏在後面的分頁不畫 frame，載入完要等它顯示出來 |
 | `Machopo.dispatchWindowInput` | 給視窗輸入（視窗的 CSS px）：`move`（滑鼠移到那裡）、`click`（主按鍵按下、放開，一串連點的第一下）、`dblclick`（在那裡連點兩下，第二下是 double click）、`wheel`（`deltaX`、`deltaY`）、`key`（`key` 是 winit 的 `NamedKey` 的名字或一個字元，`modifiers` 照 CDP：Alt 1、Ctrl 2、Meta 4、Shift 8，`text` 是它打出的字）；給了才回答 |
-| `Machopo.waitForInputHandled` | 給目前的分頁的輸入都處理完（ack）才回答；分頁換了 renderer（導覽到別的網站）時，給舊的那個的輸入不再等 |
+| `Machopo.waitForInputHandled` | 給目前的分頁的輸入都處理完（ack）才回答；分頁換了 renderer（導覽到別的網站）或輸入處理期間分頁關閉（例如 `click` 呼叫 `window.close()`）時，不再繼續等待並立即回答 |
 | `Machopo.getTitle` | 目前的分頁的標題，分頁列上顯示的（`title`） |
 | `Machopo.getCursor` | 滑鼠所在的地方的游標，用 CSS 的關鍵字（`cursor`：`default` 是箭頭、`pointer` 是手指、`text` 是 I 形；`all-scroll` 和 `move` 一樣）：網頁上是 renderer 要的，工具列上是工具列的 |
 | `Machopo.queryElement` | `selector`（和 iframe 的 selector 路徑 `frames`）找到的元素：視窗座標的框（沒有框是 `null`）和 `textContent`，以及網頁 view 在視窗裡的位置、視窗的 scale |

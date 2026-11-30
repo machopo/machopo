@@ -1776,10 +1776,11 @@ fn links_open_tabs_where_the_click_says() {
     let mut window = Window::open(Size::new(400, 300), 1.0);
     window.load(&server.url("/"));
     let opened = |msg: &RendererHostMsg| matches!(msg, RendererHostMsg::OpenUrl { .. });
+    let created = |msg: &RendererHostMsg| matches!(msg, RendererHostMsg::CreateNewWindow { .. });
     let (blank, green, canceled) = (TOP + 25.0, TOP + 75.0, TOP + 125.0);
     // `target`: a new tab, shown.
     window.click(10.0, blank);
-    window.until(opened);
+    window.until(created);
     assert_eq!(window.view.tab_count(), 2);
     assert_eq!(window.view.active_tab_index(), 1);
     window.until_loaded();

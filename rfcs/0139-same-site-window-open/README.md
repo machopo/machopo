@@ -1,7 +1,7 @@
 # RFC 0139：同網站 `window.open`、`opener` 與周圍 API
 
 - 開始日期：2026-11-30
-- 狀態：🚧 進行中（第 1 段已完成，第 2 段待進行；進度見 `progress.md`）
+- 狀態：✅ 已完成：2026-11-30（進度與驗收見 `progress.md`）
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`W1`**（接在已完成的 `R1` [RFC 0136](../0136-multi-local-root-foundation/README.md) 通用多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座之上；取代原 [RFC 0131](../0131-window-open/README.md) 第 3 段並修補初始 `about:blank` loader 與跨站 iframe `ProcessLock` 邊界）。
@@ -126,9 +126,9 @@
 
 - **初始 `about:blank` 的 `document.title`**：將「上次送出的標題」改存在 local root（而非 `DocumentLoader`），使停留於初始 `about:blank` 的新視窗呼叫 `w.document.title = ...` 也能正常更新分頁標題（一併修掉舊 `0131` 遺留的小限制）。
 - **`window.open` 網址符合 `about:blank` 時不重複導覽**：對齊 HTML 與 WPT `initial-empty-document/load-pageshow-events-window-open.html`，`url` 為空或符合 `about:blank` 時停留於初始空白文件，不送額外 `BeginNavigation`。
-- **具名查找與 `Page::related_group`**：在 `dom_js` 的 `Page` 層維護同組關聯頁（opener 與其開出的視窗同組），`choose a navigable` 先找本頁 frame tree、再依序找同組其他頁的頂層 `window.name` 與子 frame `name`。
+- **具名查找與 `Page::related_group`**：在 `dom_js` 的 `Page` 層維護同組關聯頁（opener 與其開出的視窗同組），`choose a navigable` 先找本頁 frame tree、再依序找同組其他頁的頂層 `window.name` 與子 frame `name`，並立即跳過已呼叫 `window.close()` 標記 `closing` 的視窗（對齊 HTML 與 WPT `close-method.window.js`）；帶有 `noopener` 時仍先執行具名查找，且命中特殊關鍵字目標（`""`、`_self`、`_parent`、`_top`）時忽略 `noopener` 照常回傳既有 `Window`（命中具名分頁則回傳 `null`，對齊 WPT `window-open-noopener.html`）。
 - **`testharness` 結果分 local root**：將 `ScriptEngine::take_harness_results` 移至 `EngineLocalRoot::take_harness_results`，避免多頁共用時結果送錯分頁。
-- **`AutomationSession` 分頁關閉結算待回輸入**：當頁面在 `click` handler 裡呼叫 `window.close()` 關閉自己時，分頁消失不會再有 `InputEventAck`，`AutomationSession` 偵測分頁移除即結算其 `input_handled` 等待（承接舊 `0131` 踩雷修正）。
+- **`AutomationSession` 分頁關閉結算與 `machopodriver` 自關彈窗處理**：當頁面在 `click` handler 裡呼叫 `window.close()` 關閉自己時，分頁消失不會再有 `InputEventAck`，`AutomationSession` 偵測分頁移除即結算其 `input_handled` 等待；此外 `crates/driver/src/session.rs` 在彈出視窗於 `Target.attachToTarget`、`Page.enable`、`Page.setLifecycleEventsEnabled` 或 `Target.activateTarget` 期間已自行關閉時，將 CDP 錯誤轉為 WebDriver 404 `no such window`（而非 500 `unknown error`），使 `wptrunner` 的 `close_old_windows()` 正常收斂。
 
 ### 測試
 
@@ -175,10 +175,13 @@
 3. **同 process 彈出視窗跨網站導覽照常換行程、留在同 `BrowsingInstance`，遠端 window 代理留待 `S1`（決策 3：A）**（2026-11-30，使用者決定）：跨網站 commit 換新 `RenderProcessHost` 但留在同一個 `BrowsingInstance`，舊 renderer 正常走 `R1` 的 `DestroyLocalRoot`（舊 window 變為 `closed == true`、新行程 `opener` 為 `null`），並以 `CommitNavigation.frame_name` 跨行程保留 `window.name`。理由：遵守 RFC 0135 決策 1、5，不寫 top-level 特化遠端代理，統一交由 `S1` 與遠端 `<iframe>` 共用 `RemoteDOMWindow`。不選跨站暫不換行程（B：違反 Site Isolation）。
 4. **跨分頁 `BeginNavigation` 採 `InitiatedElsewhere` 由外層查回 Browser 權威 `InitiatorState`（決策 4：A）**（2026-11-30，使用者決定）：`WebContents` 在本分頁 `FrameTree` 找不到 `initiator` 時暫存 `InitiatedElsewhere`，由 `BrowserView` 在其他分頁中依 `LocalFrameToken` 查找：同 renderer 則帶 Browser 端 `InitiatorState { origin, sandbox }` 繼續導覽；別的 renderer 判 `BadMessageReason::NavigationByUnknownFrame`；都找不到（發起者剛關）回 `NavigationDropped`。理由：與 Chromium `RenderFrameHostImpl::FromFrameToken` 一致，即使同 process 嵌著跨站 iframe 也無法偽造發起者 origin 或 sandbox。不選由 renderer 自報 `initiator_origin`（B：OOPIF 前無法區分同 process 內嵌跨站 iframe 且不能信任自報 sandbox）。
 5. **Popup Blocker 採 Browser 端 `opens_windows && (user_gesture || flags.automation)`，擋下靜默回 `null`，提示與重開 UI 另排入路線圖 `W3`（決策 5：A）**（2026-11-30，使用者決定）：放行條件對齊 Chrome 與 wptrunner 預設（無分頁列嵌入者 `opens_windows = false` 一律擋下），放行後 renderer 呼叫 `consume_activation` 消耗 transient user activation；本 RFC 擋下時靜默回 `Blocked`（`window.open` 回 `null`），網址列提示圖示與手動放行／權限設定 UI 依使用者要求補列至 [RFC 0135 路線圖](../0135-oopif-roadmap/roadmap.md) 的可選項目 **`W3`**。理由：讓 `W1` 專注於核心 Web Platform 交付，不把 Horizontal／Sidebar 兩套視窗 UI 與浮動泡泡混進同一張 RFC，且未來補上 `W3` 零返工。不選併入本 RFC（B：拉大範圍並牽動視窗層兩套版面與新浮動元件）。
+6. **`RequestClose` 呼叫 `BrowserView::close(tab)`，關閉最後一個分頁時一併關閉視窗（第 2 段決策 1：A）**（2026-11-30，使用者決定）：`BrowserView::on_renderer_message` 收到 `RendererHostMsg::RequestClose`（由 `WebContents::take_close_requested` 取出）後，統一呼叫 `self.close(tab)`；若為最後一個分頁則照 `TabStripModel` 既有規則設 `close_requested = true` 並關閉視窗。理由：與 Chromium `Browser::CloseContents` → `TabStripModel::CloseWebContentsAt` 完全一致，且零額外狀態機。不選最後一頁改開空白頁或略過（B：不符瀏覽器慣例且造成關閉行為不一致）。
+7. **更新受影響的既有 WPT／wdspec 預期，並新增 `browsing-context-names/` 與 `the-window-object/` 相關測試至 `tests/wpt/include.txt`（第 2 段決策 2：A）**（2026-11-30，使用者決定）：完整重跑並清理既有受 `window.open` 影響的 WPT 與 wdspec 預期檔，同時將 `html/browsers/windows/browsing-context-names/` 與 `html/browsers/the-window-object/` 的 `window.open`/`opener`/`name`/`closed` 核心測試納管進 `include.txt`。理由：立即把同網站 `window.open`、具名查找、`window.name`、`closed` 與 `noopener`/`noreferrer` tokenizer 納入每日 CI 回歸防護。不選只更新舊檔不加新測試（B：缺少具名查找與開窗規格測試覆蓋）。
+8. **情境驗收同時跑 headless 與真實視窗模式（`scripts/test.py scenarios --window demo-script window-open`）並人工檢查截圖（第 2 段決策 3：A）**（2026-11-30，使用者決定）：除更新 `resources/demo.html`、`tests/scenarios/demo-script.txt` 並新增 `tests/scenarios/window-open.txt` 在無視窗模式通過外，實際啟動 winit/wgpu 真實視窗執行兩份情境並檢視截圖確認分頁列標題與頁面渲染。理由：直接驗證分頁列新增、切換、關閉與 `window.open` 畫面在真實視窗下的正確性。不選跳過真實視窗確認（B：無法目視確認視窗層分頁列與初始空白頁標題顯示）。
 
 ## 待決定
 
-沒有（已決定的事項第 1 至 5 條）。
+沒有（已決定的事項第 1 至 8 條）。
 
 ## 之後的可能
 

@@ -1758,6 +1758,7 @@ impl BrowserView {
         let opened = contents.take_opened();
         let new_windows = contents.take_new_windows();
         let initiated_elsewhere = contents.take_initiated_elsewhere();
+        let close_requested = contents.take_close_requested();
         for params in opened {
             self.open_from(tab, params);
         }
@@ -1766,6 +1767,10 @@ impl BrowserView {
         }
         for elsewhere in initiated_elsewhere {
             self.begin_initiated_elsewhere(tab, elsewhere);
+        }
+        if close_requested {
+            self.close(tab);
+            return;
         }
         match msg {
             RendererHostMsg::SetCursor(cursor) => {

@@ -448,17 +448,25 @@ document.getElementById('reload-btn').onclick = () => {{
     );
     assert_eq!(sec_user(&main, "/iframe-activated").as_deref(), Some("?1"));
 
-    // 3. Click on `<a target=_blank>` propagates activation through `OpenUrl` -> `navigate_opened`.
+    // 3. Click on `<a target=_blank>` propagates activation through `CreateNewWindow` -> `navigate_opened`.
+    web_contents.set_opens_windows(true);
     click(&mut web_contents, 10.0, 75.0);
-    let opened = loop {
-        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT).expect("OpenUrl arrives");
+    let new_windows = loop {
+        let msg =
+            next_message(&mut web_contents, &host_rx, TIMEOUT).expect("CreateNewWindow arrives");
         web_contents.on_renderer_message(&msg);
-        let opened = web_contents.take_opened();
-        if !opened.is_empty() {
-            break opened;
+        let new_windows = web_contents.take_new_windows();
+        if !new_windows.is_empty() {
+            break new_windows;
         }
     };
-    let [opened] = <[_; 1]>::try_from(opened).expect("one opened tab");
+    let [params] = <[_; 1]>::try_from(new_windows).expect("one new window");
+    assert!(
+        params.noopener,
+        "_blank without rel=opener implies noopener"
+    );
+    web_contents.window_ignored(&params);
+    let opened = params.open_url_params();
     let (mut opened_tab, opened_rx) = tab_in(part);
     opened_tab.navigate_opened(&opened);
     assert_eq!(

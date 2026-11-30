@@ -151,6 +151,7 @@ struct Harness {
     viz: Receiver<VizMsg>,
     begin_frames: BeginFrameSource,
     frame_time: f64,
+    loads: HashMap<TabId, u64>,
 }
 
 impl Harness {
@@ -183,6 +184,7 @@ impl Harness {
             viz,
             begin_frames: BeginFrameSource::new(),
             frame_time: 0.0,
+            loads: HashMap::new(),
         }
     }
 
@@ -211,14 +213,28 @@ impl Harness {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "timed out waiting for BrowserView state"
+                "timed out waiting for BrowserView state (tabs={}, active={}, title={:?}, url={:?})",
+                self.view.tab_count(),
+                self.view.active_tab_index(),
+                self.view.web_contents().title(),
+                self.view.web_contents().visible_url(),
             );
             match self
                 .host
                 .recv_timeout(remaining.min(Duration::from_millis(20)))
             {
                 Ok((tab, event)) => {
-                    let _ = self.view.on_contents_event(tab, event);
+                    for (delivered_tab, msg) in self.view.on_contents_event(tab, event) {
+                        if matches!(
+                            msg,
+                            RendererHostMsg::DidFinishLoad {
+                                frame_token: Some(_),
+                                ..
+                            }
+                        ) {
+                            *self.loads.entry(delivered_tab).or_default() += 1;
+                        }
+                    }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -226,6 +242,43 @@ impl Harness {
                 }
             }
         }
+    }
+
+    fn wait_loaded(&mut self, tab: TabId, before: u64) -> u64 {
+        let deadline = Instant::now() + TIMEOUT;
+        while self.loads.get(&tab).copied().unwrap_or(0) <= before {
+            self.drain_viz();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for DidFinishLoad on {tab:?} (title={:?}, url={:?})",
+                self.view.contents(tab).map(WebContents::title),
+                self.view.contents(tab).and_then(WebContents::visible_url),
+            );
+            match self
+                .host
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok((t, event)) => {
+                    for (delivered_tab, msg) in self.view.on_contents_event(t, event) {
+                        if matches!(
+                            msg,
+                            RendererHostMsg::DidFinishLoad {
+                                frame_token: Some(_),
+                                ..
+                            }
+                        ) {
+                            *self.loads.entry(delivered_tab).or_default() += 1;
+                        }
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    panic!("host channel closed before DidFinishLoad");
+                }
+            }
+        }
+        self.loads[&tab]
     }
 
     fn shutdown(mut self) {
@@ -564,4 +617,191 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
         "victim tab's renderer stays alive"
     );
     h.shutdown();
+}
+
+fn run_window_close_and_link_targets(launcher: RendererLauncher) {
+    let opener_html = r#"<!DOCTYPE html>
+<style>html, body { margin: 0; } a { display: block; width: 200px; height: 40px; }</style>
+<title>opener</title>
+<a id="blank" href="/blank" target="_blank">blank</a>
+<a id="rel-opener" href="/rel-opener" target="_blank" rel="opener">rel-opener</a>
+<a id="named1" href="/named1" target="named-win">named1</a>
+<a id="named2" href="/named2" target="named-win">named2</a>
+<script>
+window.marker = 'opener-alive';
+window.openPop = () => {
+  window.pop = window.open('/child', 'panel');
+  const poll = setInterval(() => {
+    if (window.pop && window.pop.closed) {
+      document.title = 'opener-saw-closed';
+      clearInterval(poll);
+    }
+  }, 10);
+};
+</script>"#;
+    let child_html = r#"<!DOCTYPE html>
+<style>html, body { margin: 0; } button { display: block; width: 200px; height: 40px; border: 0; }</style>
+<title>child</title>
+<button id="close" onclick="window.close()">close</button>
+<script>
+document.title = `child:${window.opener && window.opener.marker}:${window.name}`;
+</script>"#;
+    let blank_html = r#"<!DOCTYPE html>
+<script>document.title = `blank:${window.opener === null}`;</script>"#;
+    let rel_opener_html = r#"<!DOCTYPE html>
+<script>document.title = `rel:${window.opener && window.opener.marker}`;</script>"#;
+    let named1_html = r#"<!DOCTYPE html>
+<script>document.title = `named1:${window.name}:${window.opener && window.opener.marker}`;</script>"#;
+    let named2_html = r#"<!DOCTYPE html>
+<script>document.title = `named2:${window.name}:${window.opener && window.opener.marker}`;</script>"#;
+
+    let srv = server(&[
+        ("/", Route::ok("text/html", opener_html)),
+        ("/child", Route::ok("text/html", child_html)),
+        ("/blank", Route::ok("text/html", blank_html)),
+        ("/rel-opener", Route::ok("text/html", rel_opener_html)),
+        ("/named1", Route::ok("text/html", named1_html)),
+        ("/named2", Route::ok("text/html", named2_html)),
+    ]);
+
+    let click_active = |h: &mut Harness, x: f32, y: f32| {
+        use protocol::input::{InputEvent, Modifiers, MouseButton};
+        let tab = h.view.web_contents().tab();
+        for ev in [
+            InputEvent::mouse_down(x, y, MouseButton::Left, Modifiers::NONE),
+            InputEvent::mouse_up(x, y, MouseButton::Left, Modifiers::NONE),
+        ] {
+            h.view.contents_mut(tab).unwrap().forward_input_event(ev);
+        }
+    };
+
+    let mut h = Harness::start(launcher, false);
+    let opener_tab = h.view.web_contents().tab();
+    h.view.navigate(&srv.url("/"));
+    let opener_loads = h.wait_loaded(opener_tab, 0);
+    assert_eq!(h.view.web_contents().title(), "opener");
+    let opener_renderer = h.view.web_contents().renderer_id();
+
+    // 1. `<a target="_blank">` opens in an independent renderer with opener === null.
+    click_active(&mut h, 20.0, 20.0);
+    h.until(|v| v.tab_count() == 2 && v.web_contents().title() == "blank:true");
+    let blank_tab = h.view.web_contents().tab();
+    assert_ne!(
+        h.view.web_contents().renderer_id(),
+        opener_renderer,
+        "_blank without rel=opener must isolate renderer"
+    );
+    assert!(h.view.close(blank_tab));
+    assert_eq!(h.view.tab_count(), 1);
+    assert_eq!(h.view.web_contents().tab(), opener_tab);
+
+    // 2. `<a target="_blank" rel="opener">` opens in the opener's renderer with opener set.
+    click_active(&mut h, 20.0, 60.0);
+    h.until(|v| v.tab_count() == 2 && v.web_contents().title() == "rel:opener-alive");
+    let rel_tab = h.view.web_contents().tab();
+    assert_eq!(h.view.web_contents().renderer_id(), opener_renderer);
+    assert!(h.view.close(rel_tab));
+    assert_eq!(h.view.tab_count(), 1);
+
+    // 3. `<a target="named-win">` opens a named tab, and a second click reuses it.
+    click_active(&mut h, 20.0, 100.0);
+    h.until(|v| v.tab_count() == 2 && v.web_contents().title() == "named1:named-win:opener-alive");
+    let named_tab = h.view.web_contents().tab();
+    assert_eq!(h.view.web_contents().renderer_id(), opener_renderer);
+    assert!(h.view.activate(opener_tab));
+    click_active(&mut h, 20.0, 140.0);
+    h.until(|v| {
+        v.contents(named_tab)
+            .is_some_and(|c| c.title() == "named2:named-win:opener-alive")
+    });
+    assert_eq!(h.view.tab_count(), 2, "second named click must reuse tab");
+    assert!(h.view.close(named_tab));
+    assert_eq!(h.view.tab_count(), 1);
+
+    // 4. `window.close()` from a button closes the popup, activates opener, and sets `w.closed`.
+    // Trigger `openPop()` via a user click (mouse_down activates, then script runs via href=javascript: or button).
+    let pop_server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                r#"<!DOCTYPE html>
+<style>html, body { margin: 0; } button { display: block; width: 200px; height: 40px; border: 0; }</style>
+<title>opener2</title>
+<button id="go" onclick="
+  window.marker = 'opener-alive';
+  window.pop = window.open('/child', 'panel');
+  const poll = setInterval(() => {
+    if (window.pop && window.pop.closed) {
+      document.title = 'opener-saw-closed';
+      clearInterval(poll);
+    }
+  }, 10);
+">open</button>"#,
+            ),
+        ),
+        ("/child", Route::ok("text/html", child_html)),
+    ]);
+    h.view.navigate(&pop_server.url("/"));
+    let opener_loads = h.wait_loaded(opener_tab, opener_loads);
+    assert_eq!(h.view.web_contents().title(), "opener2");
+    click_active(&mut h, 20.0, 20.0);
+    h.until(|v| v.tab_count() == 2 && v.web_contents().title() == "child:opener-alive:panel");
+    let child_tab = h.view.web_contents().tab();
+    h.wait_loaded(child_tab, 0);
+
+    // Click the popup's Close button (`window.close()`).
+    click_active(&mut h, 20.0, 20.0);
+    h.until(|v| v.tab_count() == 1 && v.web_contents().title() == "opener-saw-closed");
+    assert_eq!(h.view.active_tab_index(), 0);
+
+    // 5. Closing the opener tab clears `window.opener` on the surviving popup.
+    let close_opener_srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                r#"<!DOCTYPE html>
+<style>html, body { margin: 0; } button { display: block; width: 200px; height: 40px; border: 0; }</style>
+<title>opener3</title>
+<button onclick="window.open('/watch', 'watcher')">open</button>"#,
+            ),
+        ),
+        (
+            "/watch",
+            Route::ok(
+                "text/html",
+                r#"<!DOCTYPE html>
+<title>watching</title>
+<script>
+const poll = setInterval(() => {
+  if (window.opener === null) {
+    document.title = 'opener-gone';
+    clearInterval(poll);
+  }
+}, 10);
+</script>"#,
+            ),
+        ),
+    ]);
+    h.view.navigate(&close_opener_srv.url("/"));
+    let _ = h.wait_loaded(opener_tab, opener_loads);
+    assert_eq!(h.view.web_contents().title(), "opener3");
+    let opener3_tab = h.view.web_contents().tab();
+    click_active(&mut h, 20.0, 20.0);
+    h.until(|v| v.tab_count() == 2 && v.web_contents().title() == "watching");
+    assert!(h.view.close(opener3_tab));
+    assert_eq!(h.view.tab_count(), 1);
+    h.until(|v| v.web_contents().title() == "opener-gone");
+    h.shutdown();
+}
+
+#[test]
+fn window_close_and_link_targets_in_process() {
+    run_window_close_and_link_targets(in_process());
+}
+
+#[test]
+fn window_close_and_link_targets_multi_process() {
+    run_window_close_and_link_targets(multi_process());
 }

@@ -87,6 +87,10 @@ pub struct Window {
     /// HTML's "is created by script", Blink's `Page::OpenedByDOM`), which
     /// script may close; the engine moves it on as it navigates.
     opened_by_script: Cell<bool>,
+    /// Script has called `window.close()` on this browsing context (HTML's
+    /// "is closing"): `window.closed` reads true immediately, before the
+    /// browser tears down the tab.
+    closing: Cell<bool>,
     /// Its `customElements`, once asked for.
     pub(crate) custom_elements: Member<crate::CustomElementRegistry>,
     /// HTML's current event (`window.event`): the event whose listener of
@@ -349,6 +353,7 @@ impl<'gc> Cx<'_, 'gc> {
                 opener: None,
                 name: LocalExternal::new(Cell::new(String::new())),
                 opened_by_script: Cell::new(false),
+                closing: Cell::new(false),
                 custom_elements: None,
                 current_event: None,
                 wrapper: (),
@@ -412,6 +417,15 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn set_window_opened_by_script(&self, window: Gc<'gc, Window>, opened: bool) {
         window.opened_by_script.set(opened);
+    }
+
+    /// Whether `window.close()` has marked `window`'s browsing context as closing.
+    pub fn window_closing(&self, window: Gc<'gc, Window>) -> bool {
+        window.closing.get()
+    }
+
+    pub fn set_window_closing(&self, window: Gc<'gc, Window>, closing: bool) {
+        window.closing.set(closing);
     }
 
     /// `window` activated (HTML's activation notification steps, for each

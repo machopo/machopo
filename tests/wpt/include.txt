@@ -70,7 +70,7 @@ webstorage/
 
 # HTTP cookies: the whole directory, cookies in requests and responses,
 # `document.cookie`, `navigator.cookieEnabled` and testdriver's cookie
-# actions. What needs `window.open` (`samesite/`, nearly all), `WebSocket`
+# actions. What needs cross-site `window.open` (`samesite/`), `WebSocket`
 # or a service worker fails.
 cookies/
 html/dom/documents/resource-metadata-management/document-cookie.html
@@ -107,9 +107,18 @@ html/semantics/embedded-content/the-iframe-element/iframe-nosrc.html
 html/semantics/embedded-content/the-iframe-element/iframe-synchronously-discard.html
 html/semantics/embedded-content/the-iframe-element/move_iframe_in_dom_01.html
 html/browsers/the-window-object/accessing-other-browsing-contexts/iterator.html
+html/browsers/the-window-object/closed-attribute.window.js
 html/browsers/the-window-object/document-attribute.window.js
+html/browsers/the-window-object/name-attribute.window.js
 html/browsers/the-window-object/named-access-on-the-window-object/
+html/browsers/the-window-object/open-close/open-features-tokenization-noopener.html
+html/browsers/the-window-object/open-close/open-features-tokenization-noreferrer.html
 html/browsers/the-window-object/window-aliases.html
+html/browsers/the-window-object/window-open-invalid-url.html
+html/browsers/the-window-object/window-open-noopener-existing-iframe.html
+html/browsers/the-window-object/window-opener-unconfigurable.window.js
+# Browsing context names and target choosing (`window.open`, `<a target>`).
+html/browsers/windows/browsing-context-names/
 
 # HTML's fragment parsing and serializing (`innerHTML`,
 # `outerHTML`, `insertAdjacentHTML`, `getHTML()`, `setHTMLUnsafe`,
@@ -945,7 +954,7 @@ content-security-policy/frame-ancestors/
 # `allow-same-origin`, scripting disabled without `allow-scripts`, what a
 # sandboxed frame may navigate (itself and those below it, the top with
 # `allow-top-navigation`, its history) and its new windows. Their results
-# are Chrome's but where machopo lacks what a test uses: `window.open`,
+# are Chrome's but where machopo lacks what a test uses: cross-site `window.open`,
 # form submission, modals (`alert`), downloads and `XMLHttpRequest`,
 # `<video>`, PDF, `document.domain`, CSP's `sandbox`.
 html/browsers/sandboxing/

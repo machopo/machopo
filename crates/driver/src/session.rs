@@ -464,24 +464,30 @@ fn value(value: Value) -> WebDriverResponse {
 }
 
 /// A page session for the tab `window`, which gets the events navigations
-/// wait for.
+/// wait for; `no such window` if the tab closed while attaching.
 fn attach(machopo: &mut Machopo, window: &str) -> Result<String> {
-    let attached = machopo.call_ok(
-        None,
-        Method::TargetAttachToTarget(AttachToTarget {
-            target_id: window.to_owned(),
-            flatten: true,
-        }),
-    )?;
+    let attached = machopo
+        .call(
+            None,
+            Method::TargetAttachToTarget(AttachToTarget {
+                target_id: window.to_owned(),
+                flatten: true,
+            }),
+        )?
+        .map_err(|_| no_such_window())?;
     let page = attached["sessionId"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    machopo.call_ok(Some(&page), Method::PageEnable)?;
-    machopo.call_ok(
-        Some(&page),
-        Method::PageSetLifecycleEventsEnabled(SetLifecycleEventsEnabled { enabled: true }),
-    )?;
+    machopo
+        .call(Some(&page), Method::PageEnable)?
+        .map_err(|_| no_such_window())?;
+    machopo
+        .call(
+            Some(&page),
+            Method::PageSetLifecycleEventsEnabled(SetLifecycleEventsEnabled { enabled: true }),
+        )?
+        .map_err(|_| no_such_window())?;
     Ok(page)
 }
 
@@ -654,12 +660,14 @@ impl Session {
             let page = attach(&mut self.machopo, handle)?;
             self.pages.insert(handle.to_owned(), page);
         }
-        self.machopo.call_ok(
-            None,
-            Method::TargetActivateTarget(TargetParams {
-                target_id: handle.to_owned(),
-            }),
-        )?;
+        self.machopo
+            .call(
+                None,
+                Method::TargetActivateTarget(TargetParams {
+                    target_id: handle.to_owned(),
+                }),
+            )?
+            .map_err(|_| no_such_window())?;
         self.window = handle.to_owned();
         self.frames.clear();
         Ok(())

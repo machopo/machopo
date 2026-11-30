@@ -788,3 +788,405 @@ fn initial_about_blank_replays_child_iframes_on_layout_attach_and_syncs_title() 
     engine.local_root(popup_root).unwrap().tell_title();
     assert_eq!(client.take_titles(), vec![String::new()]);
 }
+
+#[test]
+fn window_close_and_closed_follow_script_closable_rules() {
+    let (mut engine, opener_root, opener_token, client) =
+        setup("https://example.test/opener", OpenMode::Allow);
+    let opener_page = engine.page_of(opener_root).expect("opener page");
+
+    // 1. Child iframe cannot close itself and produces no warning.
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const html = document.createElement('html'); \
+         const body = document.createElement('body'); \
+         const f = document.createElement('iframe'); \
+         body.appendChild(f); html.appendChild(body); document.appendChild(html); \
+         f.contentWindow.close();",
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            "https://example.test/opener",
+            "document.querySelector('iframe').contentWindow.closed"
+        ),
+        "false"
+    );
+    assert!(
+        !client
+            .take_navigations()
+            .iter()
+            .any(|n| matches!(n.navigation, FrameNavigation::Close)),
+        "iframe.close() must not emit FrameNavigation::Close"
+    );
+    assert!(
+        engine.dom_mut().take_console_notes().is_empty(),
+        "iframe.close() must stay silent"
+    );
+
+    // 2. Non-script-opened window with history.length > 1 refuses close() with a warning.
+    engine.set_session_history(
+        opener_page,
+        dom::SessionHistory {
+            index: 1,
+            length: 2,
+        },
+    );
+    let closed = eval_in(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "(() => { window.close(); return window.closed; })()",
+    );
+    assert_eq!(closed, "false");
+    assert!(client.take_navigations().is_empty());
+    let notes = engine.dom_mut().take_console_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.text.contains("Scripts may close only the windows")),
+        "expected script-closable warning, got {notes:?}"
+    );
+
+    // 3. Script-opened window may close even with history.length > 1; closed flips
+    // immediately, repeated close() sends Close only once, and name targeting
+    // skips the closing window immediately.
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "globalThis.pop = window.open('', 'greatname');",
+    );
+    let popup_token = client.opened_tokens()[0];
+    let popup_root = engine.frame_of_token(popup_token).expect("popup frame");
+    let popup_page = engine.page_of(popup_root).expect("popup page");
+    engine.set_session_history(
+        popup_page,
+        dom::SessionHistory {
+            index: 2,
+            length: 3,
+        },
+    );
+    let _ = client.take_navigations();
+
+    let state = eval_in(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "(() => { \
+            const before = pop.closed; \
+            pop.close(); \
+            const after = pop.closed; \
+            pop.close(); \
+            const next = window.open('', 'greatname'); \
+            return `${before}|${after}|${next !== pop}`; \
+         })()",
+    );
+    assert_eq!(state, "false|true|true");
+    assert_eq!(
+        client.take_navigations(),
+        vec![RecordedNav {
+            frame: Some(popup_token),
+            initiator: Some(popup_token),
+            navigation: FrameNavigation::Close,
+        }]
+    );
+
+    // Navigating a closing browsing context preserves `window.closed === true`.
+    engine
+        .create_window(popup_root, "https://example.test/after", Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            "https://example.test/after",
+            "window.closed"
+        ),
+        "true"
+    );
+
+    // 4. Non-script-opened window with history.length == 1 is script-closable.
+    engine.set_session_history(
+        opener_page,
+        dom::SessionHistory {
+            index: 0,
+            length: 1,
+        },
+    );
+    let _ = client.take_navigations();
+    let closed = eval_in(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "(() => { window.close(); window.close(); return window.closed; })()",
+    );
+    assert_eq!(closed, "true");
+    assert_eq!(
+        client.take_navigations(),
+        vec![RecordedNav {
+            frame: Some(opener_token),
+            initiator: Some(opener_token),
+            navigation: FrameNavigation::Close,
+        }]
+    );
+}
+
+#[test]
+fn destroy_local_root_marks_closed_and_clears_surviving_openers() {
+    let (mut engine, opener_root, _, client) =
+        setup("https://example.test/opener", OpenMode::Allow);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "globalThis.pop1 = window.open(''); globalThis.pop2 = window.open('');",
+    );
+    let pop1_token = client.opened_tokens()[0];
+    let pop2_token = client.opened_tokens()[1];
+    let pop1_root = engine.frame_of_token(pop1_token).expect("pop1 frame");
+    let pop2_root = engine.frame_of_token(pop2_token).expect("pop2 frame");
+
+    // Destroying pop1 marks it closed and clears its opener GC edge.
+    let pop1_doc = engine.local_root(pop1_root).unwrap().document().unwrap();
+    engine.destroy_local_root(pop1_root);
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            "https://example.test/opener",
+            "`${pop1.closed}|${pop1.opener === null}`"
+        ),
+        "true|true"
+    );
+    let pop1_opener_cleared = engine.dom_mut().read(|cx| {
+        cx.window_of(pop1_doc.get(cx.gc))
+            .is_some_and(|w| cx.window_opener(w).is_none())
+    });
+    assert!(
+        pop1_opener_cleared,
+        "destroyed window's opener edge must be cleared"
+    );
+
+    // Destroying opener clears `window_opener` on surviving pop2 directly in DOM.
+    let pop2_doc = engine.local_root(pop2_root).unwrap().document().unwrap();
+    engine.destroy_local_root(opener_root);
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            pop2_root,
+            "about:blank",
+            "window.opener === null"
+        ),
+        "true"
+    );
+    let pop2_opener_cleared = engine.dom_mut().read(|cx| {
+        cx.window_of(pop2_doc.get(cx.gc))
+            .is_some_and(|w| cx.window_opener(w).is_none())
+    });
+    assert!(
+        pop2_opener_cleared,
+        "surviving popup's opener GC edge must be cleared when opener closes"
+    );
+
+    // Child iframe opening a popup, then iframe removed: popup's opener GC edge is cleared.
+    let (mut engine, main_root, _, client) = setup("https://example.test/main", OpenMode::Allow);
+    run(
+        &mut engine,
+        main_root,
+        "https://example.test/main",
+        "const html = document.createElement('html'); \
+         const body = document.createElement('body'); \
+         const f = document.createElement('iframe'); \
+         body.appendChild(f); html.appendChild(body); document.appendChild(html); \
+         globalThis.fromChild = f.contentWindow.open(''); \
+         f.remove();",
+    );
+    let from_child_root = engine
+        .frame_of_token(client.opened_tokens()[0])
+        .expect("popup frame");
+    let from_child_doc = engine
+        .local_root(from_child_root)
+        .unwrap()
+        .document()
+        .unwrap();
+    let child_opener_cleared = engine.dom_mut().read(|cx| {
+        cx.window_of(from_child_doc.get(cx.gc))
+            .is_some_and(|w| cx.window_opener(w).is_none())
+    });
+    assert!(
+        child_opener_cleared,
+        "removing an opener iframe must clear the popup's opener GC edge"
+    );
+}
+
+#[test]
+fn hyperlink_target_lookup_rel_opener_and_special_noopener_targets() {
+    let (mut engine, opener_root, opener_token, client) =
+        setup("https://example.test/opener", OpenMode::Allow);
+
+    let activate = |engine: &mut V8Engine, root: FrameId| {
+        let doc = engine.local_root(root).unwrap().document().unwrap();
+        engine.dom_mut().mutate(|cx| {
+            let w = cx.window_of(doc.get(cx.gc)).expect("window");
+            cx.notify_activation(w);
+        });
+    };
+
+    // 1. `<a target="_blank">` implies noopener=true, empty name, consumes activation.
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const html = document.createElement('html'); \
+         const body = document.createElement('body'); \
+         html.appendChild(body); document.appendChild(html);",
+    );
+    activate(&mut engine, opener_root);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const a = document.createElement('a'); \
+         a.href = '/p1'; a.target = '_blank'; \
+         document.body.appendChild(a); a.click();",
+    );
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].url, "https://example.test/p1");
+    assert_eq!(opens[0].name, "");
+    assert!(opens[0].user_gesture);
+    assert!(opens[0].noopener);
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            "https://example.test/opener",
+            "navigator.userActivation.isActive"
+        ),
+        "false"
+    );
+
+    // 2. `<a target="_blank" rel="opener">` clears noopener and creates a same-process window.
+    activate(&mut engine, opener_root);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const a2 = document.createElement('a'); \
+         a2.href = '/p2'; a2.target = '_blank'; a2.rel = 'opener'; \
+         document.body.appendChild(a2); a2.click();",
+    );
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert!(!opens[0].noopener);
+    assert_eq!(opens[0].name, "");
+    let p2_token = client.opened_tokens()[0];
+    assert!(
+        client.take_navigations().iter().any(|n| n.frame == Some(p2_token)
+            && n.initiator == Some(opener_token)
+            && matches!(&n.navigation, FrameNavigation::To { url, .. } if url == "https://example.test/p2"))
+    );
+
+    // 3. `rel="opener noopener"` and `rel="noreferrer opener"` keep noopener=true.
+    for rel in ["opener noopener", "noreferrer opener"] {
+        activate(&mut engine, opener_root);
+        run(
+            &mut engine,
+            opener_root,
+            "https://example.test/opener",
+            &format!(
+                "{{ const ax = document.createElement('a'); \
+                 ax.href = '/p3'; ax.target = '_blank'; ax.rel = '{rel}'; \
+                 document.body.appendChild(ax); ax.click(); }}"
+            ),
+        );
+        let opens = client.take_opens();
+        assert_eq!(opens.len(), 1, "rel={rel}");
+        assert!(opens[0].noopener, "rel={rel} must force noopener");
+    }
+
+    // 4. `<a target="panel">` opens a named same-process window, and a second click reuses it
+    // via `related_top_documents` without calling CreateNewWindow.
+    activate(&mut engine, opener_root);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const a5 = document.createElement('a'); \
+         a5.href = '/p5'; a5.target = 'panel'; \
+         document.body.appendChild(a5); a5.click();",
+    );
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].name, "panel");
+    assert!(!opens[0].noopener);
+    let panel_token = client.opened_tokens()[1];
+    let panel_root = engine.frame_of_token(panel_token).expect("panel frame");
+    let _ = client.take_navigations();
+
+    // Second click on target='panel' (even without activation) reuses the existing tab.
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const a6 = document.createElement('a'); \
+         a6.href = '/p6'; a6.target = 'panel'; \
+         document.body.appendChild(a6); a6.click();",
+    );
+    assert!(
+        client.take_opens().is_empty(),
+        "must reuse existing named window"
+    );
+    assert!(
+        client.take_navigations().iter().any(|n| n.frame == Some(panel_token)
+            && n.initiator == Some(opener_token)
+            && matches!(&n.navigation, FrameNavigation::To { url, .. } if url == "https://example.test/p6"))
+    );
+
+    // 5. Named child iframe inside the related tab is also found by `<a target="panel-child">`.
+    run(
+        &mut engine,
+        panel_root,
+        "about:blank",
+        "const f = document.createElement('iframe'); \
+         f.name = 'panel-child'; document.body.appendChild(f);",
+    );
+    let child_frame = engine.child_frames(panel_root)[0];
+    let child_token = engine.frame_token(child_frame).expect("child token");
+    let _ = client.take_navigations();
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const a7 = document.createElement('a'); \
+         a7.href = '/p7'; a7.target = 'panel-child'; \
+         document.body.appendChild(a7); a7.click();",
+    );
+    assert!(client.take_opens().is_empty());
+    assert!(
+        client.take_navigations().iter().any(|n| n.frame == Some(child_token)
+            && n.initiator == Some(opener_token)
+            && matches!(&n.navigation, FrameNavigation::To { url, .. } if url == "https://example.test/p7"))
+    );
+
+    // 6. `window.open` with `noopener` targeting special keywords returns the window,
+    // while targeting an existing named window still navigates it and returns null.
+    let special = eval_in(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "`${window.open('', '_self', 'noopener') === window}|\
+          ${window.open('', '_top', 'noopener') === window}|\
+          ${window.open('/p8', 'panel', 'noopener') === null}`",
+    );
+    assert_eq!(special, "true|true|true");
+    assert!(client.take_opens().is_empty());
+    assert!(
+        client.take_navigations().iter().any(|n| n.frame == Some(panel_token)
+            && matches!(&n.navigation, FrameNavigation::To { url, .. } if url == "https://example.test/p8"))
+    );
+}

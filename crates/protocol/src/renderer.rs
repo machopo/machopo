@@ -950,6 +950,10 @@ pub enum RendererHostMsg {
         user_gesture: bool,
         noopener: bool,
     },
+    /// `LocalMainFrameHost::ClosePage`: script called `window.close()` on a
+    /// script-closable top-level window. Routed by `local_root` to the tab
+    /// to close.
+    RequestClose,
     /// `FrameHost::CreateChildFrame`: the renderer made child frame `frame`
     /// of `parent` (an iframe inserted), at once and on its own, as script
     /// reads its window next. The browser's frame tree takes it. `name`:

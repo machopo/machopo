@@ -1,0 +1,139 @@
+# RFC 0139, Stage 2: window.close() / closed / RequestClose, teardown opener
+# cleanup, named target lookup across related pages, hyperlink rel=opener /
+# _blank unification with CreateNewWindow, and AutomationSession tab-close
+# input settlement.
+timeout = 900
+
+[[mutant]]
+name = "dom_api window.close allows closing a child iframe"
+file = "crates/dom_api/src/frame.rs"
+from = '''    if cx.frame_owner(document).is_some() {
+        return Ok(());
+    }'''
+to = '''    if false && cx.frame_owner(document).is_some() {
+        return Ok(());
+    }'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_close_and_closed_follow_script_closable_rules"]
+
+[[mutant]]
+name = "dom_api window.close skips script-closable history length check"
+file = "crates/dom_api/src/frame.rs"
+from = '''    if !cx.window_opened_by_script(this)
+        && cx.session_history_of(cx.document_page(document)).length > 1
+    {'''
+to = '''    if false
+        && !cx.window_opened_by_script(this)
+        && cx.session_history_of(cx.document_page(document)).length > 1
+    {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_close_and_closed_follow_script_closable_rules"]
+
+[[mutant]]
+name = "dom_api window.closed ignores window_closing flag"
+file = "crates/dom_api/src/frame.rs"
+from = '''    Ok(is_discarded(cx, this) || cx.window_closing(this))'''
+to = '''    Ok(is_discarded(cx, this))'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_close_and_closed_follow_script_closable_rules"]
+
+[[mutant]]
+name = "dom_api window.open suppresses return value for special keywords with noopener"
+file = "crates/dom_api/src/frame.rs"
+from = '''            cx.window_of(chosen)
+                .filter(|_| !noopener || special)
+                .map(|window| elise::Persistent::new(cx.gc, window))'''
+to = '''            let _ = special;
+            cx.window_of(chosen)
+                .filter(|_| !noopener)
+                .map(|window| elise::Persistent::new(cx.gc, window))'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::hyperlink_target_lookup_rel_opener_and_special_noopener_targets"]
+
+[[mutant]]
+name = "dom_api chosen_document fails to skip closing top-level windows"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''    let closing =
+        |at: NodeRef<'gc>| cx.window_of(at).is_some_and(|window| cx.window_closing(window));'''
+to = '''    let closing = |_: NodeRef<'gc>| false;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_close_and_closed_follow_script_closable_rules"]
+
+[[mutant]]
+name = "dom_api follow_hyperlink skips related_top_documents lookup"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''        let chosen = chosen_document(cx, document, &target, &related);'''
+to = '''        let _ = related;
+        let chosen = chosen_document(cx, document, &target, &[]);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::hyperlink_target_lookup_rel_opener_and_special_noopener_targets"]
+
+[[mutant]]
+name = "dom_api link_noopener omits implicit noopener for _blank"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''    noopener || (blank && !opener)'''
+to = '''    let _ = (blank, opener);
+    noopener'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::hyperlink_target_lookup_rel_opener_and_special_noopener_targets"]
+
+[[mutant]]
+name = "dom_api link_noopener ignores rel=opener for _blank"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''    noopener || (blank && !opener)'''
+to = '''    let _ = opener;
+    noopener || blank'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::hyperlink_target_lookup_rel_opener_and_special_noopener_targets"]
+
+[[mutant]]
+name = "dom_js destroy_local_root skips clearing surviving openers"
+file = "crates/dom_js/src/engine.rs"
+from = '''            crate::frames::clear_openers_to(state, &documents);'''
+to = '''            let _ = &documents;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::destroy_local_root_marks_closed_and_clears_surviving_openers"]
+
+[[mutant]]
+name = "dom_js create_window_reusing drops window_closing across navigation"
+file = "crates/dom_js/src/engine.rs"
+from = '''                        cx.set_window_closing(after, cx.window_closing(before));'''
+to = '''                        let _ = cx.window_closing(before);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_close_and_closed_follow_script_closable_rules"]
+
+[[mutant]]
+name = "renderer FrameNavigation::Close drops RequestClose"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            FrameNavigation::Close => {
+                if asked.top {
+                    let _ = self.to_browser.send(RendererHostMsg::RequestClose);
+                }
+                return None;
+            }'''
+to = '''            FrameNavigation::Close => {
+                return None;
+            }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "window_open::window_close_and_link_targets_in_process"]
+
+[[mutant]]
+name = "browser WebContents ignores RendererHostMsg::RequestClose"
+file = "crates/browser/src/web_contents.rs"
+from = '''            RendererHostMsg::RequestClose => {
+                self.close_requested = true;
+            }'''
+to = '''            RendererHostMsg::RequestClose => {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::request_close_sets_and_drains_take_close_requested"]
+
+[[mutant]]
+name = "shell BrowserView ignores take_close_requested"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if close_requested {
+            self.close(tab);
+            return;
+        }'''
+to = '''        let _ = close_requested;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "window_open::window_close_and_link_targets_in_process"]
+
+[[mutant]]
+name = "shell AutomationSession fails to settle input_handled when tab closes"
+file = "crates/shell/src/automation_session.rs"
+from = '''        let (done, waiting) = std::mem::take(&mut self.input_handled)
+            .into_iter()
+            .partition(|(of, _)| !now.contains(of));
+        self.input_handled = waiting;
+        for (_, reply) in done {
+            reply.done();
+        }'''
+to = '''        let _ = &now;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::click_calling_window_close_settles_wait_for_input_handled"]
