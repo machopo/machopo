@@ -114,24 +114,24 @@ impl V8Engine {
             .map(|frame| frame.context.clone())
     }
 
-    /// Whether a document at `url` in a child frame of `parent` is of the
-    /// origin its initial `about:blank` has, its parent's: an `about:` one
-    /// (`about:srcdoc`, `about:blank`) or a `javascript:` URL's, or one of
-    /// the same tuple origin.
-    fn inherits_origin(&mut self, parent: Option<FrameId>, url: &str) -> bool {
-        if url.starts_with("about:") || url.starts_with("javascript:") {
+    /// Whether a document at `url` replacing the initial `about:blank`
+    /// `initial` is of the origin that one has (a child frame's, its
+    /// parent's; a popup's, its opener's): one of the same tuple origin;
+    /// in a child frame, an `about:` one (`about:srcdoc`, `about:blank`) or
+    /// a `javascript:` URL's too, whose origin is the parent's. (A main
+    /// frame's `about:blank` has its origin from whoever navigated it,
+    /// which the commit says after this, if at all: it gets a window of its
+    /// own, as before.)
+    fn inherits_origin(&mut self, initial: &NodeRoot, main_frame: bool, url: &str) -> bool {
+        if !main_frame && (url.starts_with("about:") || url.starts_with("javascript:")) {
             return true;
         }
-        let Some(parent) = parent.and_then(|parent| self.state().frames.get(parent)) else {
-            return false;
-        };
-        let document = parent.document.clone();
-        let parent = self
+        let of_initial = self
             .state()
             .dom
-            .read(|cx| dom_api::origin(cx, document.get(cx.gc)));
+            .read(|cx| dom_api::origin(cx, initial.get(cx.gc)));
         let origin = url::Url::parse(url).map(|url| url.origin());
-        matches!((parent, origin), (Some(parent), Ok(origin)) if parent.is_tuple() && parent == origin)
+        matches!((of_initial, origin), (Some(of_initial), Ok(origin)) if of_initial.is_tuple() && of_initial == origin)
     }
 
     /// `create_window` for a child frame whose initial `about:blank`'s
@@ -184,6 +184,71 @@ impl V8Engine {
             false,
         ));
         state.frames.tell_document_created(frame, document_id);
+        crate::window::update_cached_accessors(&mut scope, global);
+        document
+    }
+
+    /// `create_window` for a main frame whose initial `about:blank`'s window
+    /// stays (`inherits_origin`): a popup's first document of its opener's
+    /// origin, which keeps the window its opener had (`w = open(url);
+    /// w.onload = ...`). As a main frame's new document does otherwise, the
+    /// old one's workers and child frames go and the local root's input
+    /// state starts over; the realm and its window stay.
+    #[expect(clippy::too_many_arguments, reason = "internal window reuse helper")]
+    fn reuse_initial_top_window(
+        &mut self,
+        frame: FrameId,
+        local_root: FrameId,
+        page: PageId,
+        token: dom_api::LocalFrameToken,
+        devtools_token: dom_api::DevToolsFrameToken,
+        context: &v8::Global<v8::Context>,
+        url: &str,
+        time_origin: Instant,
+    ) -> NodeRoot {
+        let isolate = self.data.isolate();
+        v8::scope!(let scope, isolate);
+        let local = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, local);
+        let global = local.global(scope);
+        let mut scope = state::scope(scope).expect("the engine's DOM");
+        let (state, mut no_gc) = scope.state_mut();
+        let gone: Vec<NodeRoot> = state
+            .frames
+            .iter()
+            .filter(|existing| existing.local_root == local_root)
+            .map(|existing| existing.document.clone())
+            .collect();
+        crate::frames::terminate_workers(state, &gone);
+        state.frames.clear_children(local_root);
+        if let Some(data) = state.frames.local_root_data_mut(local_root) {
+            data.event_handler = dom_api::EventHandler::default();
+        }
+        let (document, document_id) = state.dom.mutate(|cx| {
+            let window = no_gc
+                .unwrap::<Window>(cx.gc, global)
+                .expect("a realm's window");
+            let document = cx.create_document(true);
+            cx.set_document_page(document, page.0);
+            cx.set_document_url(document, url);
+            cx.reuse_window(window, document);
+            cx.set_window_time_origin(window, time_origin);
+            cx.set_ready_state(document, dom::DocumentReadyState::Loading);
+            (cx.root(document), cx.node_id(document))
+        });
+        state.frames.set(crate::frames::Frame::new(
+            frame,
+            local_root,
+            page,
+            token,
+            devtools_token,
+            context.clone(),
+            document.clone(),
+            document_id,
+            None,
+            None,
+            false,
+        ));
         crate::window::update_cached_accessors(&mut scope, global);
         document
     }
@@ -1816,24 +1881,28 @@ impl V8Engine {
         time_origin: Instant,
         reuse: bool,
     ) -> Option<NodeRoot> {
-        // HTML's: a child frame's initial `about:blank` navigated to a
-        // document of its origin keeps its window.
+        // HTML's: an initial `about:blank` navigated to a document of its
+        // origin keeps its window ("If browsingContext's active document's
+        // is initial about:blank is true, and [its] origin is same
+        // origin-domain with navigationParams's origin, then set window to
+        // browsingContext's active window"): a child frame's, and a
+        // popup's (a main frame's, of its opener's origin).
         let initial = self
             .state()
             .frames
             .get(frame)
             .filter(|known| reuse && known.initial)
-            .and_then(|known| {
-                Some((
+            .map(|known| {
+                (
                     known.local_root,
                     known.page,
                     known.token,
                     known.devtools_token,
                     known.parent,
-                    known.owner.clone()?,
+                    known.owner.clone(),
                     known.context.clone(),
                     known.document.clone(),
-                ))
+                )
             });
         if let Some((local_root, page, token, devtools_token, parent, owner, context, document)) =
             initial
@@ -1841,20 +1910,32 @@ impl V8Engine {
                 .state()
                 .dom
                 .read(|cx| cx.has_opaque_origin(document.get(cx.gc)))
-            && self.inherits_origin(parent, url)
+            && self.inherits_origin(&document, owner.is_none(), url)
         {
-            return Some(self.reuse_initial_window(
-                frame,
-                local_root,
-                page,
-                token,
-                devtools_token,
-                &context,
-                url,
-                time_origin,
-                parent,
-                &owner,
-            ));
+            return Some(match owner {
+                Some(owner) => self.reuse_initial_window(
+                    frame,
+                    local_root,
+                    page,
+                    token,
+                    devtools_token,
+                    &context,
+                    url,
+                    time_origin,
+                    parent,
+                    &owner,
+                ),
+                None => self.reuse_initial_top_window(
+                    frame,
+                    local_root,
+                    page,
+                    token,
+                    devtools_token,
+                    &context,
+                    url,
+                    time_origin,
+                ),
+            });
         }
         let web_tests = self.settings.web_tests;
         let (

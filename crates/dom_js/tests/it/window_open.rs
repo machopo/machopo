@@ -197,6 +197,32 @@ impl FrameClient for WindowOpener {
     }
 }
 
+/// A workers' host that numbers its workers from 1 and keeps the ones it
+/// was told to terminate.
+#[derive(Clone, Default)]
+struct EndedWorkers {
+    started: Rc<Cell<u64>>,
+    ended: Rc<RefCell<Vec<u64>>>,
+}
+
+impl dom_api::WorkerHost for EndedWorkers {
+    fn start_worker(&self, _: dom_api::WorkerStart) -> u64 {
+        let id = self
+            .started
+            .get()
+            .checked_add(1)
+            .expect("a test's few workers");
+        self.started.set(id);
+        id
+    }
+
+    fn post_to_worker(&self, _: u64, _: dom::SerializedMessage) {}
+
+    fn terminate_worker(&self, id: u64) {
+        self.ended.borrow_mut().push(id);
+    }
+}
+
 fn setup(url: &str, mode: OpenMode) -> (V8Engine, FrameId, LocalFrameToken, WindowOpener) {
     let mut engine = V8Engine::new(EngineSettings { web_tests: true });
     let page = engine.create_page();
@@ -512,6 +538,95 @@ fn window_opener_preserves_and_retargets_across_navigations_and_null_disowns() {
         ),
         "true"
     );
+}
+
+/// A popup's first document of its opener's origin keeps the window its
+/// initial `about:blank` had (HTML: an initial `about:blank` navigated to
+/// a document of its origin keeps its window): what its opener put on it
+/// (a property, `onload`) is still there, and the opener's handle is it;
+/// the initial document's child frames go. A later document, one of
+/// another origin, and `about:blank` get windows of their own.
+#[test]
+fn a_popups_first_document_of_its_openers_origin_keeps_its_window() {
+    let (mut engine, opener_root, _, client) =
+        setup("https://example.test/opener", OpenMode::Allow);
+    let workers = EndedWorkers::default();
+    engine.set_worker_host(Box::new(workers.clone()));
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "globalThis.pop = window.open(''); pop.mark = 'kept'; pop.onload = () => {}; \
+         pop.document.body.appendChild(pop.document.createElement('iframe')); \
+         new Worker('opener.js'); new pop.Worker('https://example.test/popup.js'); \
+         new pop.frames[0].Worker('https://example.test/child.js');",
+    );
+    assert_eq!(workers.started.get(), 3);
+    let popup_root = engine
+        .frame_of_token(client.opened_tokens()[0])
+        .expect("popup frame");
+    assert_eq!(engine.child_frames(popup_root).len(), 1);
+    let first = "https://example.test/first";
+    engine
+        .create_window(popup_root, first, Instant::now())
+        .unwrap();
+    // The frames of the document before go with it, and its workers and
+    // theirs end, as they do when a window isn't kept; the opener's run on.
+    assert!(engine.child_frames(popup_root).is_empty());
+    let mut ended = workers.ended.borrow().clone();
+    ended.sort_unstable();
+    assert_eq!(ended, [2, 3]);
+    assert_eq!(
+        eval_in(&mut engine, popup_root, first, "window.length"),
+        "0"
+    );
+    assert_eq!(
+        eval_in(&mut engine, popup_root, first, "window.mark"),
+        "kept"
+    );
+    assert_eq!(
+        eval_in(&mut engine, popup_root, first, "typeof window.onload"),
+        "function"
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            first,
+            "window.opener.pop === window"
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval_in(&mut engine, popup_root, first, "document.URL"),
+        first
+    );
+    let second = "https://example.test/second";
+    engine
+        .create_window(popup_root, second, Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(&mut engine, popup_root, second, "typeof window.mark"),
+        "undefined"
+    );
+
+    for (index, url) in [(1, "https://other.test/"), (2, "about:blank")] {
+        run(
+            &mut engine,
+            opener_root,
+            "https://example.test/opener",
+            "window.open('').mark = 'kept';",
+        );
+        let root = engine
+            .frame_of_token(client.opened_tokens()[index])
+            .expect("popup frame");
+        engine.create_window(root, url, Instant::now()).unwrap();
+        assert_eq!(
+            eval_in(&mut engine, root, url, "typeof window.mark"),
+            "undefined",
+            "{url}"
+        );
+    }
 }
 
 #[test]
