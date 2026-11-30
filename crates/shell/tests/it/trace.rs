@@ -244,6 +244,8 @@ fn a_renderer_process_writes_a_trace_of_its_own() {
             Browser::start_with_args_and_env(&[switch], &[("MACHOPO_TRACE", file.as_os_str())]);
         let session = browser.attach();
         browser.navigate(&session, &server.url("/page"));
+        // Drawn: the compositor's thread has done something to trace.
+        browser.drawn(&session);
         assert!(browser.end().success());
         file
     };

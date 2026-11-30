@@ -624,7 +624,6 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     let interrupter = engine.set_devtools_queue(Box::new(DevToolsQueueHandle {
         scheduler: thread.scheduler.clone(),
         views: thread.devtools_views.clone(),
-        automation: thread.automation,
         cannot_render: Cell::new(false),
     }));
     thread.scheduler.set_interrupter(interrupter);
@@ -729,7 +728,6 @@ fn devtools_send(
 struct DevToolsQueueHandle {
     scheduler: Arc<MainThreadScheduler>,
     views: Rc<DevToolsViews>,
-    automation: bool,
     /// The frame can't be drawn in this pause: the operation that called
     /// the paused script holds the layout (script paused in a
     /// `ResizeObserver` callback in the middle of the frame's layout).
@@ -947,15 +945,12 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
                 let RendererMsg::RequestVisualState { request_id } = *msg else {
                     unreachable!()
                 };
-                if let Some(promise) =
-                    super::visual_state_promise(&view.to_browser, self.automation, request_id)
-                {
-                    frame.widget.pending_visual_states.push(promise);
-                    frame
-                        .widget
-                        .layer_tree_host
-                        .set_needs_begin_main_frame(true);
-                }
+                let promise = super::visual_state_promise(&view.to_browser, request_id);
+                frame.widget.pending_visual_states.push(promise);
+                frame
+                    .widget
+                    .layer_tree_host
+                    .set_needs_begin_main_frame(true);
             }
             _ => unreachable!("the rendering's queue has main frames and frames asked for"),
         }

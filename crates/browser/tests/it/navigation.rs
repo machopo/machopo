@@ -582,6 +582,9 @@ pub(crate) struct DrivenViz {
     /// The navigations whose load finished, whichever wait saw it: a wait
     /// for something else takes the renderer's messages too.
     loaded: HashSet<u64>,
+    /// The next visual state `until_drawn` asks for: numbers no test asks
+    /// for itself.
+    next_visual_state: u64,
 }
 
 impl DrivenViz {
@@ -600,6 +603,7 @@ impl DrivenViz {
             keep_pixels: false,
             kept_pixels: Vec::new(),
             loaded: HashSet::new(),
+            next_visual_state: 1 << 32,
         }
     }
 
@@ -706,8 +710,9 @@ impl DrivenViz {
         );
     }
 
-    /// Runs Viz until the latest navigation has loaded: at once if an
-    /// earlier wait saw it load.
+    /// Runs Viz until the latest navigation has loaded (at once if an
+    /// earlier wait saw it load) and a frame that shows it has been
+    /// submitted: `DidFinishLoad` waits for no frame.
     pub(crate) fn until_loaded(
         &mut self,
         web_contents: &mut TestTab,
@@ -717,6 +722,41 @@ impl DrivenViz {
         self.run_until(web_contents, host_rx, "the load", |viz, _| {
             viz.loaded.contains(&latest)
         });
+        self.until_drawn(web_contents, host_rx);
+    }
+
+    /// Runs Viz until a frame that shows what the page has changed so far
+    /// has been submitted, here too (its visual state: the renderer's
+    /// answer and the frame come by different ways).
+    pub(crate) fn until_drawn(
+        &mut self,
+        web_contents: &mut TestTab,
+        host_rx: &Receiver<ContentsEvent>,
+    ) {
+        let request_id = self.next_visual_state;
+        self.next_visual_state = request_id.checked_add(1).expect("fewer than 2^32 waits");
+        web_contents.request_visual_state(request_id);
+        let mut shown = None;
+        self.run_until(
+            web_contents,
+            host_rx,
+            "a frame that shows the page",
+            |viz, msg| {
+                if let Some(RendererHostMsg::VisualStateReady {
+                    request_id: answered,
+                    frame_token,
+                }) = msg
+                    && *answered == request_id
+                {
+                    shown = Some(*frame_token);
+                }
+                match shown {
+                    Some(Some(token)) => viz.frames.contains(&token),
+                    Some(None) => true,
+                    None => false,
+                }
+            },
+        );
     }
 }
 
@@ -902,16 +942,82 @@ fn a_begin_frame_before_any_document_is_answered() {
         &mut web_contents,
         &host_rx,
         "the load",
+        |_, msg| matches!(msg, Some(RendererHostMsg::DidFinishLoad { navigation_id, .. }) if *navigation_id == latest),
+    );
+    web_contents.request_visual_state(1);
+    viz.run_until(
+        &mut web_contents,
+        &host_rx,
+        "the loaded page's frame",
         |_, msg| match msg {
-            Some(RendererHostMsg::DidFinishLoad {
-                navigation_id,
+            Some(RendererHostMsg::VisualStateReady {
+                request_id: 1,
                 frame_token,
-                ..
-            }) if *navigation_id == latest => {
+            }) => {
                 assert!(frame_token.is_some(), "the loaded page is drawn");
                 true
             }
             _ => false,
+        },
+    );
+    web_contents.shutdown();
+}
+
+/// A document's load is told as it ends, whatever is drawn (as Chromium's
+/// `DidFinishLoad`, which no frame waits for): a tab whose renderer is
+/// given no `BeginFrame` draws nothing (as one hidden before its next frame
+/// is drawn), and hears it all the same.
+#[test]
+fn a_load_is_told_with_no_frame_drawn() {
+    // Viz never sends a `BeginFrame`: the renderer's frames wait forever.
+    let (mut web_contents, host_rx, _viz_rx, _begin_frames) = tab_with_viz();
+    web_contents.resize(gfx::Size::new(200, 200), 1.0);
+    web_contents.navigate("about:blank");
+    let latest = web_contents.latest_navigation_id();
+    loop {
+        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT)
+            .expect("the load is told with no frame drawn");
+        web_contents.on_renderer_message(&msg);
+        if matches!(msg, RendererHostMsg::DidFinishLoad { navigation_id, .. } if navigation_id == latest)
+        {
+            break;
+        }
+    }
+    web_contents.shutdown();
+}
+
+/// A renderer answers a visual state whoever asks, with no flag of
+/// automation's or web tests' (as Chromium's `VisualStateRequest`), naming
+/// the frame that shows the page: the test harness's, an automation's
+/// capture, a test's wait all ask for one.
+#[test]
+fn a_renderer_answers_a_visual_state_with_its_frame() {
+    let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz();
+    let mut viz = DrivenViz::new(viz_rx, begin_frames);
+    web_contents.resize(gfx::Size::new(200, 200), 1.0);
+    web_contents.navigate("about:blank");
+    let latest = web_contents.latest_navigation_id();
+    viz.run_until(
+        &mut web_contents,
+        &host_rx,
+        "the load",
+        |_, msg| matches!(msg, Some(RendererHostMsg::DidFinishLoad { navigation_id, .. }) if *navigation_id == latest),
+    );
+    web_contents.request_visual_state(7);
+    let mut answered = None;
+    viz.run_until(
+        &mut web_contents,
+        &host_rx,
+        "the visual state",
+        |viz, msg| {
+            if let Some(RendererHostMsg::VisualStateReady {
+                request_id: 7,
+                frame_token,
+            }) = msg
+            {
+                answered = Some(frame_token.expect("it names the frame drawn"));
+            }
+            answered.is_some_and(|token| viz.frames.contains(&token))
         },
     );
     web_contents.shutdown();
@@ -3062,6 +3168,42 @@ document.querySelector('base').setAttribute('href', '/later/');
         let next = server.url("/next");
         viz.run_until(&mut web_contents, &host_rx, "the link", |_, msg| {
             msg.and_then(asked_url) == Some(next.as_str())
+        });
+        web_contents.shutdown();
+    }
+
+    /// Automation's input isn't dropped for a document not drawn yet
+    /// (chromedriver starts Chrome with `--allow-pre-commit-input`): its
+    /// input is meant for the document it found loaded. With Viz holding
+    /// the frames back, the new document loads undrawn, and a click on it
+    /// follows its link; a person's would go nowhere (above).
+    #[test]
+    fn automations_click_reaches_a_document_not_drawn_yet() {
+        let server = server(&[
+            (
+                "/one",
+                Route::ok("text/html", "<div style='height: 1000px'></div>"),
+            ),
+            ("/two", Route::ok("text/html", page(&["/b"]))),
+        ]);
+        let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz_flags(true, true);
+        let mut viz = DrivenViz::new(viz_rx, begin_frames);
+        web_contents.resize(gfx::Size::new(200, 200), 1.0);
+        web_contents.navigate(server.url("/one"));
+        viz.until_loaded(&mut web_contents, &host_rx);
+
+        viz.hold(&mut web_contents, &host_rx);
+        web_contents.navigate(server.url("/two"));
+        let two = web_contents.latest_navigation_id();
+        let drawn = viz.frames.len();
+        viz.run_until(&mut web_contents, &host_rx, "the load", |_, msg| {
+            matches!(msg, Some(RendererHostMsg::DidFinishLoad { navigation_id, .. }) if *navigation_id == two)
+        });
+        assert_eq!(viz.frames.len(), drawn, "nothing of it is drawn");
+        click(&mut web_contents, 10.0, 10.0);
+        let b = server.url("/b");
+        viz.run_until(&mut web_contents, &host_rx, "the link", |_, msg| {
+            msg.and_then(asked_url) == Some(b.as_str())
         });
         web_contents.shutdown();
     }
@@ -7099,7 +7241,7 @@ mod query_element {
         viz.run_until(&mut web_contents, &host_rx, "the visual state", |_, msg| {
             matches!(
                 msg,
-                Some(RendererHostMsg::VisualStateReady { request_id: 8 })
+                Some(RendererHostMsg::VisualStateReady { request_id: 8, .. })
             )
         });
         let half = query_in(&mut web_contents, &host_rx, 9, &["#a"], "#half").expect("found");
@@ -7215,7 +7357,7 @@ mod query_element {
                             asked.push(true);
                             return true;
                         }
-                        Some(RendererHostMsg::VisualStateReady { request_id: 1 }) => {
+                        Some(RendererHostMsg::VisualStateReady { request_id: 1, .. }) => {
                             ready = true;
                         }
                         _ => {}
@@ -7300,7 +7442,7 @@ mod query_element {
             });
             web_contents.request_visual_state(id);
             viz.run_until(web_contents, &host_rx, "the visual state", |_, msg| {
-                matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id)
+                matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id)
             });
         };
         // `#c` is at (0, 0) in the child frame, whose viewport is at (20, 0).
@@ -7361,7 +7503,7 @@ mod query_element {
         });
         web_contents.request_visual_state(request_id);
         viz.run_until(web_contents, host_rx, "the visual state", |_, msg| {
-            matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id: id }) if *id == request_id)
+            matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id: id, .. }) if *id == request_id)
         });
     }
 
@@ -7517,7 +7659,7 @@ mod query_element {
             web_contents.scroll_into_view_if_needed(&frames(frame), selector);
             web_contents.request_visual_state(id);
             viz.run_until(web_contents, &host_rx, "the visual state", |_, msg| {
-                matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id)
+                matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id)
             });
         };
         let y = |web_contents: &mut TestTab, id, frame: &[&str], selector| {
@@ -7628,7 +7770,7 @@ mod query_element {
         }
         web_contents.request_visual_state(id + 1);
         viz.run_until(&mut web_contents, &host_rx, "the visual state", |_, msg| {
-            matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id + 1)
+            matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id + 1)
         });
         let c = query_in(&mut web_contents, &host_rx, id + 2, &["#a"], "#c").expect("found");
         assert_eq!(c.rect, None, "laid out before its stylesheet came");
@@ -7664,7 +7806,7 @@ mod query_element {
         let mut id = id + 4;
         web_contents.request_visual_state(id);
         viz.run_until(&mut web_contents, &host_rx, "the visual state", |_, msg| {
-            matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id)
+            matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id)
         });
         let c = query_in(&mut web_contents, &host_rx, id + 1, &["#a"], "#c").expect("found");
         assert_eq!(
@@ -7677,7 +7819,7 @@ mod query_element {
             id += 2;
             web_contents.request_visual_state(id);
             viz.run_until(&mut web_contents, &host_rx, "the visual state", |_, msg| {
-                matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id)
+                matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id)
             });
             let c = query_in(&mut web_contents, &host_rx, id + 1, &["#a"], "#c").expect("found");
             if c.rect.map(|r| r.height) == Some(41.0) {
@@ -7703,7 +7845,7 @@ mod query_element {
         let mut viz = DrivenViz::new(viz_rx, begin_frames);
         web_contents.navigate(server.url("/"));
         viz.until_loaded(&mut web_contents, &host_rx);
-        let ready = |id: u64| move |_: &DrivenViz, msg: Option<&RendererHostMsg>| matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id);
+        let ready = |id: u64| move |_: &DrivenViz, msg: Option<&RendererHostMsg>| matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id);
 
         web_contents.scroll_into_view_if_needed(&[], "#a");
         web_contents.scroll_into_view_if_needed(&[], "#none");
@@ -7739,7 +7881,7 @@ mod query_element {
         let mut viz = DrivenViz::new(viz_rx, begin_frames);
         web_contents.navigate(server.url("/"));
         viz.until_loaded(&mut web_contents, &host_rx);
-        let ready = |id: u64| move |_: &DrivenViz, msg: Option<&RendererHostMsg>| matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id }) if *request_id == id);
+        let ready = |id: u64| move |_: &DrivenViz, msg: Option<&RendererHostMsg>| matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id);
 
         let inner = query(&mut web_contents, &host_rx, 1, "#inner").expect("found");
         assert_eq!(inner.rect.map(|r| r.y), Some(300.0));
@@ -7814,7 +7956,8 @@ mod query_element {
     }
 
     /// Without `RendererFlags::automation` no page hears of it: no answer
-    /// comes before what the renderer does next.
+    /// comes before what the renderer does next. (A visual state is
+    /// answered whoever asks: it changes nothing of the page's.)
     #[test]
     fn it_is_ignored_without_automation() {
         let server = server(&[("/", Route::ok("text/html", PAGE))]);
@@ -7823,7 +7966,6 @@ mod query_element {
         wait_until_loaded(&mut web_contents, &host_rx);
         web_contents.query_element(1, &[], "#a");
         web_contents.scroll_into_view_if_needed(&[], "#far");
-        web_contents.request_visual_state(2);
         web_contents.navigate(server.url("/"));
         wait_until_loaded(&mut web_contents, &host_rx);
         web_contents.shutdown();
@@ -7844,7 +7986,7 @@ mod query_element {
         viz.until_loaded(&mut web_contents, &host_rx);
         viz.hold(&mut web_contents, &host_rx);
 
-        let ready = |msg: &RendererHostMsg, id: u64| matches!(msg, RendererHostMsg::VisualStateReady { request_id } if *request_id == id);
+        let ready = |msg: &RendererHostMsg, id: u64| matches!(msg, RendererHostMsg::VisualStateReady { request_id, .. } if *request_id == id);
         // Nothing new to draw: still a frame first.
         web_contents.request_visual_state(1);
         let deadline = std::time::Instant::now() + Duration::from_millis(500);

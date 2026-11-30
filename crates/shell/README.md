@@ -123,7 +123,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Browser.getWindowForTarget` | machopo 唯一的視窗：`windowId` 是 1，`bounds` 是視窗的位置和大小（CSS px，大小包括分頁列和工具列） |
 | `Browser.setWindowBounds` | 改視窗的位置和大小（`left`、`top`、`width`、`height`，沒給的不變；大小每邊不超過 `protocol::viz::MAX_TEXTURE_SIZE` 實體像素，Viz 把視窗畫成一張 texture；沒有平台視窗時位置只記下來），視窗變成那個大小才回答；`windowState` 是 -32602 |
 | `Machopo.navigateFromAddressBar` | 像在網址列輸入之後按 Enter |
-| `Machopo.waitForLoad` | 分頁最新的導覽載入完、顯示它的 frame 畫出來（`DidFinishLoad`）才回答；已經載入完的立刻回答。帶 session 時是那個 session 的分頁，沒帶時是顯示的分頁；藏在後面的分頁不畫 frame，載入完要等它顯示出來 |
+| `Machopo.waitForLoad` | 分頁最新的導覽載入完（`DidFinishLoad`：renderer 在 `load` 跑完的那個 task 之後送，不等畫面，藏在後面的分頁也一樣）才回答；已經載入完的立刻回答。帶 session 時是那個 session 的分頁，沒帶時是顯示的分頁。頁面可能還沒畫出來：自動化的點擊和按鍵照樣送進它（renderer 在 `automation` 時不丟還沒畫出來的文件的輸入，像 chromedriver 帶的 `--allow-pre-commit-input`），滾輪捲的是畫面上的那一份（新文件畫出來之前是舊的）；截圖（`Page.captureScreenshot`、`Machopo.captureWindow`）自己要一張新的 frame |
 | `Machopo.dispatchWindowInput` | 給視窗輸入（視窗的 CSS px）：`move`（滑鼠移到那裡）、`click`（主按鍵按下、放開，一串連點的第一下）、`dblclick`（在那裡連點兩下，第二下是 double click）、`wheel`（`deltaX`、`deltaY`）、`key`（`key` 是 winit 的 `NamedKey` 的名字或一個字元，`modifiers` 照 CDP：Alt 1、Ctrl 2、Meta 4、Shift 8，`text` 是它打出的字）；給了才回答 |
 | `Machopo.waitForInputHandled` | 給目前的分頁的輸入都處理完（ack）才回答；分頁換了 renderer（導覽到別的網站）或輸入處理期間分頁關閉（例如 `click` 呼叫 `window.close()`）時，不再繼續等待並立即回答 |
 | `Machopo.getTitle` | 目前的分頁的標題，分頁列上顯示的（`title`） |

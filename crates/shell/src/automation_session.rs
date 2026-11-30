@@ -1136,7 +1136,7 @@ impl AutomationSession {
                         .map_err(Error::from),
                 );
             }
-            RendererHostMsg::VisualStateReady { request_id } => {
+            RendererHostMsg::VisualStateReady { request_id, .. } => {
                 self.answered(Answer::VisualState, *request_id);
                 if let Some(capture) = self.page_captures.remove(request_id) {
                     copy_page(browser, capture);

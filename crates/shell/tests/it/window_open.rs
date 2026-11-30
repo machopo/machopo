@@ -152,6 +152,8 @@ struct Harness {
     begin_frames: BeginFrameSource,
     frame_time: f64,
     loads: HashMap<TabId, u64>,
+    /// The next visual state `wait_drawn` asks for.
+    next_visual_state: u64,
 }
 
 impl Harness {
@@ -185,6 +187,7 @@ impl Harness {
             begin_frames: BeginFrameSource::new(),
             frame_time: 0.0,
             loads: HashMap::new(),
+            next_visual_state: 1,
         }
     }
 
@@ -225,13 +228,7 @@ impl Harness {
             {
                 Ok((tab, event)) => {
                     for (delivered_tab, msg) in self.view.on_contents_event(tab, event) {
-                        if matches!(
-                            msg,
-                            RendererHostMsg::DidFinishLoad {
-                                frame_token: Some(_),
-                                ..
-                            }
-                        ) {
+                        if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
                             *self.loads.entry(delivered_tab).or_default() += 1;
                         }
                     }
@@ -261,13 +258,7 @@ impl Harness {
             {
                 Ok((t, event)) => {
                     for (delivered_tab, msg) in self.view.on_contents_event(t, event) {
-                        if matches!(
-                            msg,
-                            RendererHostMsg::DidFinishLoad {
-                                frame_token: Some(_),
-                                ..
-                            }
-                        ) {
+                        if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
                             *self.loads.entry(delivered_tab).or_default() += 1;
                         }
                     }
@@ -278,7 +269,57 @@ impl Harness {
                 }
             }
         }
+        // The tab shown is clicked next: drawn first (a person's click
+        // before the page is drawn is aimed at the one before it, and
+        // dropped). One behind draws nothing.
+        if self.view.web_contents().tab() == tab {
+            self.wait_drawn(tab);
+        }
         self.loads[&tab]
+    }
+
+    /// Until `tab` has drawn what it has changed so far: a visual state's
+    /// frame, which went to Viz before the renderer answers
+    /// (`DidFinishLoad` waits for none).
+    fn wait_drawn(&mut self, tab: TabId) {
+        let id = self.next_visual_state;
+        self.next_visual_state += 1;
+        self.view.contents(tab).unwrap().request_visual_state(id);
+        let deadline = Instant::now() + TIMEOUT;
+        let mut drawn = false;
+        while !drawn {
+            self.drain_viz();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {tab:?} to be drawn"
+            );
+            match self
+                .host
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok((t, event)) => {
+                    for (delivered_tab, msg) in self.view.on_contents_event(t, event) {
+                        match msg {
+                            RendererHostMsg::DidFinishLoad { .. } => {
+                                *self.loads.entry(delivered_tab).or_default() += 1;
+                            }
+                            RendererHostMsg::VisualStateReady { request_id, .. }
+                                if delivered_tab == tab && request_id == id =>
+                            {
+                                drawn = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    panic!("host channel closed before the frame");
+                }
+            }
+        }
+        self.drain_viz();
     }
 
     fn shutdown(mut self) {

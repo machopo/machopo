@@ -328,11 +328,11 @@ fn navigations_wait_as_the_page_load_strategy_says() {
     session.delete();
 }
 
-/// `normal` waits for the frame after `load` by the same timeout: a
-/// script that hangs right after `load` keeps that frame from being drawn,
-/// and the navigation ends in `timeout`, not never.
+/// `normal` waits for the document's readiness state, `load` (WebDriver's
+/// Navigate To), not for a frame: a script that hangs right after `load`,
+/// before the page is drawn, doesn't keep the navigation from ending.
 #[test]
-fn the_frame_after_load_is_waited_for_by_the_page_load_timeout() {
+fn a_navigation_ends_with_load_not_with_a_frame() {
     let server = server(&[(
         "/",
         Route::ok(
@@ -341,12 +341,9 @@ fn the_frame_after_load_is_waited_for_by_the_page_load_timeout() {
         ),
     )]);
     let addr = driver();
-    let (session, _) = Session::new(addr, json!({ "timeouts": { "pageLoad": 1000 } }));
+    let (session, _) = Session::new(addr, json!({ "timeouts": { "pageLoad": 30000 } }));
     let start = Instant::now();
-    assert_eq!(
-        error(session.navigate(&server.url("/"))),
-        (500, "timeout".into())
-    );
+    ok(session.navigate(&server.url("/")));
     assert!(start.elapsed() < Duration::from_secs(10));
     session.delete();
 }

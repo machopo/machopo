@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base::SequenceNumber;
 use base::numerics::saturated_cast;
 use browser::{
     ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags, Route,
@@ -40,8 +41,9 @@ pub struct Frame {
     /// is asked for as each task ends), so a test of what was drawn before
     /// the load reads `first_pixels`.
     pub frames_drawn: usize,
-    /// Of them, those after the frame `DidFinishLoad` named (the page's
-    /// `load` and what came of it): what the page did once loaded.
+    /// Of them, those after the frame asked for once `DidFinishLoad` came
+    /// (the page's `load` and what came of it): what the page did once
+    /// loaded.
     pub frames_drawn_after_load: usize,
     /// The first frame drawn, as `pixels` (empty if none was): what showed
     /// before anything else did; and how long after the navigation began.
@@ -321,9 +323,15 @@ fn drive(
     )]);
     let mut frame_time = 0.0;
     let mut title = None;
-    // The navigation `DidFinishLoad` was for and the token of the frame it
-    // pointed at, once it came (with `reftest-wait`, once that ended).
+    // The navigation `DidFinishLoad` was for and the token of the frame
+    // that shows it loaded, once that came (with `reftest-wait`, the frame
+    // that shows it gone).
     let mut loaded = None;
+    // `DidFinishLoad` doesn't wait for a frame: once it comes, a frame is
+    // asked for (a visual state), which shows the page loaded. Which
+    // navigation, which request, and whether `reftest-wait` is still on.
+    let mut visual_states = SequenceNumber::<u64>::starting_at(1);
+    let mut load_frame_asked: Option<(u64, u64, bool)> = None;
     // While the loaded page waits for `reftest-wait` to go: the
     // `BeginFrame`s sent since (an animation that never removes it would
     // run forever), and when its time runs out (a page that stops asking
@@ -333,8 +341,8 @@ fn drive(
     // The newest frame drawn so far.
     let mut drawn_token = None;
     let mut frames_drawn = 0;
-    // Each frame drawn's token, the one `DidFinishLoad` named, and the
-    // first frame read back as it is drawn.
+    // Each frame drawn's token, the one that showed the page loaded, and
+    // the first frame read back as it is drawn.
     let mut drawn_tokens = Vec::new();
     let mut load_token = None;
     let first_copy = Arc::new(Mutex::new(None));
@@ -528,17 +536,33 @@ fn drive(
                     }
                     RendererHostMsg::DidFinishLoad {
                         navigation_id,
-                        frame_token: Some(token),
                         failed_subresources: failed,
                         reftest_wait,
                     } if is_main => {
                         failed_subresources = failed;
-                        load_token = Some(token);
+                        let request_id = visual_states.get_next();
+                        web_contents.request_visual_state(request_id);
+                        load_frame_asked = Some((navigation_id, request_id, reftest_wait));
                         if reftest_wait {
                             reftest_waiting =
                                 Some((0, crate::automation::deadline(reftest_wait_timeout)));
-                        } else {
-                            loaded = Some((navigation_id, token));
+                        }
+                    }
+                    RendererHostMsg::VisualStateReady {
+                        request_id,
+                        frame_token,
+                    } if is_main => {
+                        if let Some((navigation_id, asked, reftest_wait)) = load_frame_asked
+                            && asked == request_id
+                        {
+                            load_frame_asked = None;
+                            let Some(token) = frame_token else {
+                                break Err("the renderer drew no frame for the loaded page".into());
+                            };
+                            load_token = Some(token);
+                            if !reftest_wait {
+                                loaded = Some((navigation_id, token));
+                            }
                         }
                     }
                     RendererHostMsg::ReftestWaitEnded {
@@ -548,10 +572,7 @@ fn drive(
                         reftest_waiting = None;
                         loaded = Some((navigation_id, token));
                     }
-                    RendererHostMsg::DidFinishLoad {
-                        frame_token: None, ..
-                    }
-                    | RendererHostMsg::ReftestWaitEnded {
+                    RendererHostMsg::ReftestWaitEnded {
                         frame_token: None, ..
                     } if is_main => {
                         break Err("the renderer drew no frame for the loaded page".into());

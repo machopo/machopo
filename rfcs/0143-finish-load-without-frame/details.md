@@ -6,19 +6,19 @@
 
 | 層 | 檔案 | 現在怎麼用 | 這份 RFC 之後 |
 | --- | --- | --- | --- |
-| renderer | `render_thread/documents.rs` 的 `update_document_rendering` | 載入完之後的那張 frame commit 時，把 `DidFinishLoad`（和 `ReftestWaitEnded`）掛成 swap promise，`load_told` 設成 true | 不掛；載入完時直接送，不帶 token |
+| renderer | `render_thread/documents.rs` 的 `update_document_rendering` | 載入完之後的那張 frame commit 時，把 `DidFinishLoad`（和 `ReftestWaitEnded`）掛成 swap promise，`load_told` 設成 true | `DidFinishLoad` 不掛，載入完時直接送、不帶 token；`ReftestWaitEnded` 照舊 |
 | renderer | `render_thread/documents.rs` 的 `tell_hidden_load`，`render_thread.rs` 的 task 之後和 `set_page_visible(false)` | 隱藏時才載入完的當場送，不帶 token；已經掛上的（`load_told`）不送 | 拿掉，所有情況都走「載入完時直接送」 |
-| renderer | `render_thread.rs` 的 `visual_state_promise` | `RequestVisualState` 的 swap promise，只在 `automation` 下答覆，`VisualStateReady` 不帶 token | 帶 token；`web_tests` 下也答覆 |
+| renderer | `render_thread.rs` 的 `visual_state_promise` | `RequestVisualState` 的 swap promise，只在 `automation` 下答覆，`VisualStateReady` 不帶 token | 帶 token；不看 flag，誰要都答覆 |
 | compositor | `swap_promise.rs`、`proxy_impl.rs` | 隱藏時只 break 輸入的 ack，其他 promise 等再顯示 | 不變 |
-| protocol | `renderer.rs` 的 `DidFinishLoad`、`ReftestWaitEnded`、`VisualStateReady` | 前兩個帶 `frame_token: Option<u64>` | 前兩個不帶 token，`VisualStateReady` 帶 |
+| protocol | `renderer.rs` 的 `DidFinishLoad`、`ReftestWaitEnded`、`VisualStateReady` | 前兩個帶 `frame_token: Option<u64>` | `DidFinishLoad` 不帶 token，`ReftestWaitEnded` 照舊帶，`VisualStateReady` 帶 |
 | protocol | `automation.rs` 的 `Machopo.waitForLoad` | 「載入完、顯示它的 frame 畫出來」才答覆 | 載入完就答覆 |
 | browser | `web_contents.rs` | 只記 `failed_subresources` 的警告 | 不變 |
 | shell | `automation_session.rs` | `DidFinishLoad` 推進 `loaded`，答覆等著的 `Machopo.waitForLoad`；截圖（`Page.captureScreenshot`、`Machopo.captureWindow`）先要 visual state | `waitForLoad` 只等 `DidFinishLoad`；截圖不變 |
-| shell | `headless.rs` | 用 `DidFinishLoad`（或 `ReftestWaitEnded`）的 token 認出要讀回的那張 frame；不帶 token 的是錯誤 | 載入完（或 `reftest-wait` 結束）之後要一個 visual state，讀回它的 token 那一張 |
+| shell | `headless.rs` | 用 `DidFinishLoad`（或 `ReftestWaitEnded`）的 token 認出要讀回的那張 frame；不帶 token 的是錯誤 | 載入完之後要一個 visual state，它的 token 是載入完的那一張；有 `reftest-wait` 時讀回 `ReftestWaitEnded` 那一張 |
 | shell | `automation.rs`（情境的執行器） | 呼叫 `Machopo.waitForLoad`，截圖用 `Machopo.captureWindow` | 截圖本來就要新畫面，不變 |
 | driver | `session.rs` 的 `wait_for_load` | `normal` 在 `load` 之後再呼叫 `Machopo.waitForLoad`（期限是 pageLoad 的逾時） | 只等 `load` 的 lifecycle event |
 | scripts | `bench/raster/raster.py` | 呼叫 `Machopo.waitForLoad` 之後量 | 確認量的東西不依賴「已經畫好」（它之後自己要畫面的話不變） |
-| 測試 | browser 的 `devtools_session`、`window_open`、`loaders`、`multi_local_root`、`navigation`、`process_swap`、`site_per_process`，shell 的 `browser_view`、`documents`、`script`、`window_open`、`network`、`windowless` | 約 40 處斷言比對 `DidFinishLoad`（有的比 token） | 照新的語意改 |
+| 測試 | browser 的 `devtools_session`、`window_open`、`loaders`、`multi_local_root`、`navigation`、`process_swap`、`site_per_process`，shell 的 `browser_view`、`documents`、`script`、`window_open`、`network`、`windowless` | 約 40 處斷言比對 `DidFinishLoad`（有的比 token）；browser 的 `DrivenViz::until_loaded` 以為收到它時已經畫好 | 照新的語意改；`until_loaded` 收到之後再要一個 visual state |
 
 ## 卡住的分析
 
@@ -40,6 +40,18 @@
 - chromedriver 的 Navigate：等導覽結束、`document.readyState`，不等畫面。
 - DevTools 的 `Page.captureScreenshot`：截的當下才從 surface 讀，需要時先要一張新的畫面。
 - content_shell 的 web test：測試結束後才合成、讀回像素，不是在載入完時綁定某一張 frame。
+
+## 自動化的輸入
+
+Navigate To 不等畫面之後（「已決定的事項」第 3 條），自動化在新文件載入完、還沒畫出來時送的輸入，碰上 machopo 丟掉「瞄準別份文件」的輸入：compositor 轉給 main thread 的輸入標著它畫面上的文件（第一次 commit 之前是舊的那一份），main thread 的文件已經是新的。2026-11-30 第 1 階段做到一半時，shell 的測試有二十幾個因此失敗（automation pipe 的點擊和按鍵、machopodriver 的 actions、情境的 Tab、`browser_view` 和 `window_open` 的 harness 的點擊）。
+
+Chrome 的做法（2026-11-30 讀的原始碼）：
+
+- `third_party/blink/renderer/platform/widget/input/widget_input_handler_manager.cc`：延後 main frame 更新（`kDeferMainFrameUpdates`）或延後 commit（`kDeferCommits`，paint holding 到第一次有內容的繪製）時，移動以外的輸入 `SuppressEvent`，答覆 `kNotConsumed`；「Tests and other code can allow pre-commit input through the "allow-pre-commit-input" command line flag」。
+- `chrome/test/chromedriver/chrome_launcher.cc` 的 `kCommonSwitches` 有 `"allow-pre-commit-input"`：chromedriver 啟動的 Chrome 一律不丟。
+- `chrome/test/chromedriver/chrome/navigation_tracker.cc`：Navigate 等 `Page.loadEventFired`（或 `Page.frameStoppedLoading`）和 `document.readyState`，不等畫面。
+
+所以 machopo 照做：`RendererFlags::automation` 時不丟（machopodriver、情境、WPT 都在自動化模式下）。滾輪由 compositor 處理，捲的是它畫面上的那一份，新文件畫出來之前是舊的；Chrome 帶這個 switch 時一樣（輸入照樣進 compositor 的舊內容）。
 
 ## 選項的比較
 

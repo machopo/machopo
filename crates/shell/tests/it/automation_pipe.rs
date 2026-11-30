@@ -280,6 +280,14 @@ impl Browser {
         loader
     }
 
+    /// Until the page of `session`'s tab is drawn: a capture asks for a
+    /// frame that shows it (a navigation's wait ends with its `load`, which
+    /// waits for none).
+    pub(crate) fn drawn(&mut self, session: &str) {
+        self.call(Some(session), "Page.captureScreenshot", json!({}))
+            .unwrap();
+    }
+
     /// Starts navigating to `url`, without waiting for its `load`: its
     /// loader.
     pub(crate) fn start_navigation(&mut self, session: &str, url: &str) -> String {
@@ -289,9 +297,10 @@ impl Browser {
         result["loaderId"].as_str().unwrap().to_owned()
     }
 
-    /// Waits for `loader`'s document's `load`, then for the frame that
-    /// shows it to be drawn (`Machopo.waitForLoad`), as machopodriver does: what
-    /// comes next (input, a screenshot) finds the page on the screen.
+    /// Waits for `loader`'s document's `load`, then for the browser to have
+    /// heard of it (`Machopo.waitForLoad`), as machopodriver does. The page
+    /// may not be drawn yet: automation's input reaches it all the same,
+    /// and a capture asks for a frame of its own (`drawn`).
     fn load(&mut self, loader: &str) {
         self.wait_for(|event| match &event.event {
             EventKind::LifecycleEvent {
@@ -2867,6 +2876,9 @@ fn wheels_scroll_the_page() {
     let mut browser = Browser::start();
     let session = browser.attach();
     browser.navigate(&session, &server.url("/"));
+    // A wheel scrolls what is on the screen (the compositor's): the page
+    // before this one, till this one is drawn.
+    browser.drawn(&session);
     let wheel = json!({ "type": "mouseWheel", "x": 10, "y": 20, "deltaY": 100, "modifiers": 8 });
     browser
         .call(Some(&session), "Input.dispatchMouseEvent", wheel.clone())

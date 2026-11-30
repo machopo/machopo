@@ -183,6 +183,7 @@ impl Window {
             tab == SECOND
                 && matches!(msg, RendererHostMsg::DidFinishLoad { navigation_id, .. } if *navigation_id == latest)
         });
+        window.until_drawn(SECOND);
         window
     }
 
@@ -359,6 +360,24 @@ impl Window {
         self.until(|msg| {
             matches!(msg, RendererHostMsg::DidFinishLoad { navigation_id, .. } if *navigation_id == latest)
         });
+        let tab = self.view.web_contents().tab();
+        self.until_drawn(tab);
+    }
+
+    /// Until `tab` has drawn what it has changed so far, here too: the
+    /// frame of a visual state (`DidFinishLoad` waits for none), which went
+    /// to Viz before the renderer answers.
+    fn until_drawn(&mut self, tab: TabId) {
+        static STATES: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
+        let id = STATES.get_next();
+        self.view.contents(tab).unwrap().request_visual_state(id);
+        self.until_from(|from, msg| {
+            from == tab
+                && matches!(msg, RendererHostMsg::VisualStateReady { request_id, .. } if *request_id == id)
+        });
+        while let Ok(msg) = self.viz.try_recv() {
+            self.viz_message(msg);
+        }
     }
 
     fn load(&mut self, url: &str) {

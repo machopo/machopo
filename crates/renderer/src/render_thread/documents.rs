@@ -77,8 +77,8 @@ pub(super) struct FrameDocument {
     /// How many times its canvases drew when the rendering was last asked
     /// for, or last updated.
     rendered_canvas_draws: u64,
-    /// `DidFinishLoad` went with a frame: its load ended (the DOM's,
-    /// `LoadProgress::Loaded`), told once.
+    /// `DidFinishLoad` went: its load ended (the DOM's,
+    /// `LoadProgress::Loaded`), told once (`tell_load`).
     load_told: bool,
     /// `DidFinishLoad` said the root element had `reftest-wait`:
     /// `ReftestWaitEnded` goes with the frame that shows it gone.
@@ -2994,7 +2994,7 @@ impl ActiveRoot<'_> {
     }
 
     /// `update_rendering` for the DOM's document: its lifecycle, then
-    /// the commit, `DidFinishLoad` with the first frame after its `load`.
+    /// the commit.
     /// Whether there was one to update.
     pub(super) fn update_document_rendering(&mut self) -> bool {
         // A sheet's response asks for the next frame.
@@ -3045,30 +3045,17 @@ impl ActiveRoot<'_> {
             }
         }
         let Frame { view, widget, .. } = frame;
-        let reftest_wait = self.thread.web_tests && {
-            let document = view.document();
-            dom.read(|cx| document::root_has_class(cx, document.get(cx.gc), "reftest-wait"))
-        };
         let mut promises = std::mem::take(&mut widget.pending_input_acks);
         promises.append(&mut widget.pending_visual_states);
-        let to_browser = self.root.to_browser.clone();
-        let navigation_id = next.navigation_id;
-        let load_ended =
-            dom.read(|cx| cx.load_progress(next.document.get(cx.gc))) == dom::LoadProgress::Loaded;
-        if load_ended && !std::mem::replace(&mut next.load_told, true) {
-            next.waiting_for_reftest = reftest_wait;
-            // The DOM's, which whoever found each noted.
-            let failed_subresources = dom.read(|cx| cx.take_failed_loads(next.document.get(cx.gc)));
-            promises.push(SwapPromise::new(move |frame_token| {
-                let _ = to_browser.send(RendererHostMsg::DidFinishLoad {
-                    navigation_id,
-                    frame_token,
-                    failed_subresources,
-                    reftest_wait,
-                });
-            }));
-        } else if next.waiting_for_reftest && !reftest_wait {
+        // `reftest-wait`'s end goes with the frame that shows it, which the
+        // test harness reads back (`DidFinishLoad` doesn't wait for one).
+        if next.waiting_for_reftest && {
+            let document = view.document();
+            !dom.read(|cx| document::root_has_class(cx, document.get(cx.gc), "reftest-wait"))
+        } {
             next.waiting_for_reftest = false;
+            let to_browser = self.root.to_browser.clone();
+            let navigation_id = next.navigation_id;
             promises.push(SwapPromise::new(move |frame_token| {
                 let _ = to_browser.send(RendererHostMsg::ReftestWaitEnded {
                     navigation_id,
@@ -3193,13 +3180,15 @@ impl ActiveRoot<'_> {
         }
     }
 
-    /// A hidden local root draws no frames, so once its top-level document
-    /// finishes loading (`LoadProgress::Loaded`) we send `DidFinishLoad`
-    /// immediately instead of waiting for a `BeginMainFrame` swap promise.
-    pub(super) fn tell_hidden_load(&mut self) {
-        if !self.root.hidden {
-            return;
-        }
+    /// `DidFinishLoad` once the local root's document has finished loading
+    /// (`LoadProgress::Loaded`: `load` dispatched, every subresource in),
+    /// after the task that ended it, whatever is drawn: as Chromium's
+    /// `RenderFrameImpl::DidFinishLoad`, which no frame waits for, so a tab
+    /// hidden before its next frame is drawn tells it all the same; who
+    /// needs the pixels asks for a frame. With `reftest-wait` on the root
+    /// element then, the frame that shows it gone tells `ReftestWaitEnded`
+    /// (`update_document_rendering`).
+    pub(super) fn tell_load(&mut self) {
         let (Some(engine), Some(next)) = (
             self.engine.as_mut(),
             self.root.render_frames.top_document_mut(),
@@ -3220,10 +3209,10 @@ impl ActiveRoot<'_> {
             && dom
                 .read(|cx| document::root_has_class(cx, next.document.get(cx.gc), "reftest-wait"));
         next.waiting_for_reftest = reftest_wait;
+        // The DOM's, which whoever found each noted.
         let failed_subresources = dom.read(|cx| cx.take_failed_loads(next.document.get(cx.gc)));
         let _ = self.root.to_browser.send(RendererHostMsg::DidFinishLoad {
             navigation_id: next.navigation_id,
-            frame_token: None,
             failed_subresources,
             reftest_wait,
         });

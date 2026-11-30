@@ -604,9 +604,10 @@ pub enum RendererMsg {
         frames: Vec<String>,
         selector: String,
     },
-    /// With `RendererFlags::automation`: answer with `VisualStateReady`
-    /// once a frame showing what the document has changed so far has gone
-    /// to Viz (Chromium's `VisualStateRequest`). The renderer asks for a
+    /// Answer with `VisualStateReady` once a frame showing what the
+    /// document has changed so far has gone to Viz (Chromium's
+    /// `VisualStateRequest`: whoever in the browser asks, an automation's
+    /// capture or a web test's read back). The renderer asks for a
     /// main frame and answers once it has swapped, even with nothing new to
     /// draw: the last commit may not have reached Viz yet.
     RequestVisualState { request_id: u64 },
@@ -1266,12 +1267,12 @@ pub enum RendererHostMsg {
         url: String,
     },
     /// `DidFinishLoad`: the document and every subresource it asked for
-    /// have loaded or failed. Sent once the frame showing that is
-    /// submitted, with the frame's token (`None` if none could be drawn,
-    /// e.g. for an empty viewport), so a caller can wait for the pixels.
+    /// have loaded or failed, `load` dispatched. Sent after the task that
+    /// ended the load, whatever is drawn (Chromium's, which no frame
+    /// waits for): a tab hidden meanwhile draws none. Who needs the pixels
+    /// asks for a frame (`RequestVisualState`).
     DidFinishLoad {
         navigation_id: u64,
-        frame_token: Option<u64>,
         /// The subresources that failed (URLs, or the `href` / `src` as
         /// written when it didn't resolve). For logs and tests.
         failed_subresources: Vec<String>,
@@ -1282,7 +1283,10 @@ pub enum RendererHostMsg {
     },
     /// With `RendererFlags::web_tests`: the `reftest-wait` class is gone
     /// from the root element, and this is the frame (`None` if none could
-    /// be drawn) that shows the document since. Once per navigation.
+    /// be drawn) that shows the document since: the one the test harness
+    /// reads back (a web test's tab is always shown, so it never waits on
+    /// a hidden one; asking for a frame after this one would add frames
+    /// the page didn't). Once per navigation.
     ReftestWaitEnded {
         navigation_id: u64,
         frame_token: Option<u64>,
@@ -1307,9 +1311,12 @@ pub enum RendererHostMsg {
         frame_token: Option<u64>,
     },
     /// The answer to `RendererMsg::RequestVisualState`: the frame showing
-    /// it has gone to Viz before this.
+    /// it has gone to Viz before this, by its token (`None` if none could
+    /// be drawn, e.g. for an empty viewport), so a caller can wait for
+    /// its pixels.
     VisualStateReady {
         request_id: u64,
+        frame_token: Option<u64>,
     },
     /// The answer to `RendererMsg::WebDriver`.
     WebDriverReply {

@@ -1,0 +1,51 @@
+# RFC 0143, Stage 1 (headless): the loaded page's frame a visual state
+# asked for once DidFinishLoad came; reftest-wait's end with its frame;
+# the failed subresources and reftest-wait told with the load.
+timeout = 1200
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "canvas::", "documents::", "network::", "selections::", "wasm_documents::"]
+
+[[mutant]]
+name = "headless reads back before reftest-wait goes"
+file = "crates/shell/src/headless.rs"
+from = '''                            if !reftest_wait {
+                                loaded = Some((navigation_id, token));
+                            }'''
+to = '''                            if !reftest_wait || true {
+                                loaded = Some((navigation_id, token));
+                            }'''
+
+[[mutant]]
+name = "headless counts frames after load from none"
+file = "crates/shell/src/headless.rs"
+from = '''                            load_token = Some(token);'''
+to = '''                            load_token = Some(0);'''
+
+[[mutant]]
+name = "the load tells no reftest-wait"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        let reftest_wait = self.thread.web_tests
+            && dom
+                .read(|cx| document::root_has_class(cx, next.document.get(cx.gc), "reftest-wait"));'''
+to = '''        let reftest_wait = false
+            && dom
+                .read(|cx| document::root_has_class(cx, next.document.get(cx.gc), "reftest-wait"));'''
+
+[[mutant]]
+name = "the load tells no failed subresource"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        let failed_subresources = dom.read(|cx| cx.take_failed_loads(next.document.get(cx.gc)));
+        let _ = self.root.to_browser.send(RendererHostMsg::DidFinishLoad {'''
+to = '''        let failed_subresources = Vec::<String>::new();
+        let _ = self.root.to_browser.send(RendererHostMsg::DidFinishLoad {'''
+
+[[mutant]]
+name = "reftest-wait's end goes before the class does"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        if next.waiting_for_reftest && {
+            let document = view.document();
+            !dom.read(|cx| document::root_has_class(cx, document.get(cx.gc), "reftest-wait"))
+        } {'''
+to = '''        if next.waiting_for_reftest && {
+            let document = view.document();
+            dom.read(|cx| document::root_has_class(cx, document.get(cx.gc), "reftest-wait")) || true
+        } {'''

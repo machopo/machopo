@@ -740,7 +740,6 @@ fn waiting_for_a_load_waits_for_the_shown_tabs() {
     // Another tab's load, however late a navigation, is another tab's.
     let other = RendererHostMsg::DidFinishLoad {
         navigation_id: 99,
-        frame_token: None,
         failed_subresources: Vec::new(),
         reftest_wait: false,
     };

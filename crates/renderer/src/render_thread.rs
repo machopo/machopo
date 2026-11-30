@@ -942,7 +942,7 @@ impl RenderThread {
                 active.request_main_frame();
             }
             active.request_next_frame_if_dom_changed();
-            active.tell_hidden_load();
+            active.tell_load();
         });
         self.drain_remaining_console_notes();
         if let Some(engine) = &mut self.engine {
@@ -2414,7 +2414,6 @@ impl ActiveRoot<'_> {
                     ack.did_not_swap();
                 }
             }
-            self.tell_hidden_load();
         }
         if !self.root.is_main_frame || self.page.page_hidden == !visible {
             return;
@@ -2443,11 +2442,7 @@ impl ActiveRoot<'_> {
     }
 
     fn request_visual_state(&mut self, request_id: u64) {
-        let Some(promise) =
-            visual_state_promise(&self.root.to_browser, self.thread.automation, request_id)
-        else {
-            return;
-        };
+        let promise = visual_state_promise(&self.root.to_browser, request_id);
         self.request_main_frame();
         self.widget().pending_visual_states.push(promise);
     }
@@ -2614,7 +2609,13 @@ impl ActiveRoot<'_> {
         cancelable: bool,
     ) {
         let current = self.frame_document_id();
-        let stale = document.is_none() || document != current;
+        // Input aimed at a document the frame no longer shows (the one
+        // before, kept on the screen till the new one is drawn: what a
+        // person clicked) is dropped, as Blink drops input while it defers
+        // a new document's commits; automation's isn't (chromedriver starts
+        // Chrome with `--allow-pre-commit-input`): its input is meant for
+        // the document it found loaded, which may not be drawn yet.
+        let stale = (document.is_none() || document != current) && !self.thread.automation;
         if stale && !matches!(event, InputEvent::MouseMove { .. }) {
             self.dispatch_mouse_move();
             tracing::debug!(
@@ -2691,7 +2692,9 @@ impl ActiveRoot<'_> {
         if !matches!(event, InputEvent::MouseWheel { .. }) {
             return;
         }
-        if document.is_none() || document != current {
+        // As `handle_forwarded_input`: automation's goes to the document
+        // shown now.
+        if (document.is_none() || document != current) && !self.thread.automation {
             return;
         }
         self.dispatch_mouse_move();
@@ -2820,21 +2823,17 @@ impl ActiveRoot<'_> {
 }
 
 /// The promise of a `VisualStateReady` for the request `request_id`, with
-/// the frame's next commit; none without `RendererFlags::automation`, which
-/// is what asks.
-fn visual_state_promise(
-    to_browser: &BrowserSender,
-    automation: bool,
-    request_id: u64,
-) -> Option<SwapPromise> {
-    if !automation {
-        tracing::warn!("RequestVisualState without RendererFlags::automation; ignored");
-        return None;
-    }
+/// the frame's next commit, naming that frame. Whoever in the browser
+/// asks is answered (as Chromium's `VisualStateRequest`): an automation's
+/// capture, a web test's read back, a test's wait for the page drawn.
+fn visual_state_promise(to_browser: &BrowserSender, request_id: u64) -> SwapPromise {
     let to_browser = to_browser.clone();
-    Some(SwapPromise::new(move |_| {
-        let _ = to_browser.send(RendererHostMsg::VisualStateReady { request_id });
-    }))
+    SwapPromise::new(move |frame_token| {
+        let _ = to_browser.send(RendererHostMsg::VisualStateReady {
+            request_id,
+            frame_token,
+        });
+    })
 }
 
 /// The page's log's message for a response of `status`, 400 or more.
@@ -3723,7 +3722,7 @@ mod tests {
             });
             active.update_title();
             active.tell_user_activation();
-            active.tell_hidden_load();
+            active.tell_load();
             // Even if paint_holding was false on CommitNavigation, subframe must not
             // schedule a main-frame NewContentTimeout.
             assert!(active.root.new_content_due.is_none());
