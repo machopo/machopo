@@ -501,21 +501,24 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
     ];
     let read = "return [Intl.DateTimeFormat().resolvedOptions().locale, \
         Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(0).getTimezoneOffset()]";
+    // The browser is kept till the renderer's environment is read: its
+    // renderers end with it.
     let seen = |args: &[&str]| {
         let mut browser = Browser::start_in(args, &env, std::process::Stdio::null());
         let session = browser.attach();
         browser.navigate(&session, "about:blank");
         let seen = script(&mut browser, &session, read, serde_json::json!([])).unwrap();
-        (seen, renderer_pids(&mut browser))
+        let pids = renderer_pids(&mut browser);
+        (seen, pids, browser)
     };
-    let (on_a_thread, none) = seen(&["--single-process"]);
+    let (on_a_thread, none, _) = seen(&["--single-process"]);
     assert!(none.is_empty(), "{none:?}");
     assert_eq!(on_a_thread, serde_json::json!(["ja-JP", zone, offset]));
     for args in [
         &["--process-per-tab"][..],
         &["--process-per-tab", "--no-sandbox"],
     ] {
-        let (seen, pids) = seen(args);
+        let (seen, pids, _browser) = seen(args);
         assert_eq!(seen, on_a_thread, "{args:?}");
         assert_eq!(pids.len(), 1, "{args:?}: {pids:?}");
         let environment = environment_of(pids[0]);
@@ -824,16 +827,19 @@ fn a_renderer_process_is_told_the_zone_a_copied_localtime_is() {
     ];
     let read = "return [new Date(2026, 0, 1).getTimezoneOffset(), \
         new Date(2026, 6, 1).getTimezoneOffset()]";
+    // The browser is kept till the renderer's `/proc` is read: its
+    // renderers end with it.
     let seen = |args: &[&str]| {
         let mut browser = Browser::start_wrapped(&copied, args, std::process::Stdio::null());
         let session = browser.attach();
         browser.navigate(&session, "about:blank");
         let seen = script(&mut browser, &session, read, serde_json::json!([])).unwrap();
-        (seen, renderer_pids(&mut browser))
+        let pids = renderer_pids(&mut browser);
+        (seen, pids, browser)
     };
-    let (on_a_thread, _) = seen(&["--single-process"]);
+    let (on_a_thread, _, _) = seen(&["--single-process"]);
     assert_eq!(on_a_thread, serde_json::json!([-60, -120]));
-    let (in_a_process, pids) = seen(&["--process-per-tab"]);
+    let (in_a_process, pids, _browser) = seen(&["--process-per-tab"]);
     assert_eq!(in_a_process, on_a_thread);
     let pid = pids[0].to_string();
     let environment = environment_of(pids[0]);
