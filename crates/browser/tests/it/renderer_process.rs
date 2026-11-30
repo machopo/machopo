@@ -782,13 +782,12 @@ fn state_of(pid: u32) -> Option<String> {
     (!state.is_empty()).then_some(state)
 }
 
-/// A sandbox that lets a renderer process commit 256 MiB, and call into
-/// win32k: this test binary loads `user32.dll` as it starts.
+/// A sandbox that lets a renderer process commit 256 MiB.
 #[cfg(windows)]
 fn limited_memory(name: &str) -> ipc::platform::Sandbox {
     let mut sandbox =
         ipc::platform::Sandbox::new(format!("machopo.test.{}.{name}", std::process::id()));
-    sandbox.allow_win32k().limit_memory(256 << 20);
+    sandbox.limit_memory(256 << 20);
     sandbox
 }
 
