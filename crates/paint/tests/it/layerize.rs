@@ -85,16 +85,11 @@ fn a_translated_scroller_is_a_layer_between_what_is_before_and_after_it() {
     );
 }
 
-/// A scroller the compositor can't draw on its own: under a path clip, or
-/// with nothing to scroll.
+/// A scroller with nothing to scroll, or scaled to nothing (drawn
+/// nowhere), stays painted.
 #[test]
-fn scrollers_under_a_path_clip_or_with_nothing_to_scroll_stay_painted() {
-    for style in [
-        // The compositor's clips are rounded rects.
-        "clip-path: inset(0px)",
-        // Nothing to scroll.
-        "height: 400px",
-    ] {
+fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
+    for style in ["height: 400px", "transform: scale(0, 1)"] {
         let p = scroller(style);
         assert_eq!(
             paint::composited_scrollers(&p.pre.trees),
@@ -125,6 +120,35 @@ fn scrollers_under_a_path_clip_or_with_nothing_to_scroll_stay_painted() {
     // Moved is fine.
     let p = scroller("transform: translate(10px, 20px)");
     assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
+}
+
+/// A scroller under a `clip-path` of a path (a polygon) is a layer, in an
+/// effect synthesized at the clip (its render surface cut to the path's
+/// bounds, a mask layer of its paths in it); under one of a rounded rect
+/// alone (`circle()`), the clip is a rounded clip, its quads' (none
+/// synthesized at it, the innermost).
+#[test]
+fn a_scroller_under_a_clip_path_is_a_layer() {
+    let p = scroller("clip-path: polygon(0 0, 100% 0, 0 100%)");
+    assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
+    let layers = layers_of(&p);
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    let clip = p
+        .pre
+        .trees
+        .clip
+        .iter()
+        .position(|c| c.paths.is_some())
+        .map(ClipNodeId)
+        .expect("the path clip");
+    for (at, effects) in effects.iter().enumerate().skip(1) {
+        assert_eq!(effects, &[paint::CompositedEffect::ClipPath(clip)], "{at}");
+    }
+    let p = scroller("clip-path: circle(40px)");
+    assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
+    let layers = layers_of(&p);
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    assert!(effects.iter().all(Vec::is_empty), "{effects:?}");
 }
 
 /// A scroller under a filter is a layer in it: the filter, its chunks in
@@ -1148,14 +1172,21 @@ fn a_clip_over_an_opacity_that_may_bear_it_off_its_axes_gets_its_space() {
     );
 }
 
-/// A filter's render surface is sure to be one (an opacity's the
-/// compositor may drop): a clip on a turned filter's axes is drawn into
-/// it, and needs no effect of its own; on a turned opacity's, it may be
-/// drawn into the root's pass, off its axes, and gets one (the canvas in
-/// it, turned again, can't bear it).
+/// A filter's render surface is sure to be one, a path clip's too (an
+/// opacity's the compositor may drop): a clip on a turned filter's or
+/// path clip's axes is drawn into it, and needs no effect of its own; on a
+/// turned opacity's, it may be drawn into the root's pass, off its axes,
+/// and gets one (the canvas in it, turned again, can't bear it).
 #[test]
 fn a_clip_on_a_filters_axes_is_drawn_into_its_render_surface() {
-    for (style, synthesized) in [("filter: grayscale(1)", false), ("opacity: 0.5", true)] {
+    for (style, synthesized) in [
+        ("filter: grayscale(1)", false),
+        (
+            "clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 50%)",
+            false,
+        ),
+        ("opacity: 0.5", true),
+    ] {
         let p = paint_canvases(&format!(
             "<style>html, body {{ margin: 0 }}</style>
              <div style='position: absolute; left: 50px; top: 50px; width: 200px; {style}; transform: rotate(30deg)'>
@@ -1176,7 +1207,10 @@ fn a_clip_on_a_filters_axes_is_drawn_into_its_render_surface() {
             .any(|e| matches!(e, paint::CompositedEffect::AxisAlignment(_)));
         assert_eq!(axis_aligned, synthesized, "{style}: {:?}", effects[index]);
         assert!(
-            matches!(effects[index][0], paint::CompositedEffect::Effect(_)),
+            matches!(
+                effects[index][0],
+                paint::CompositedEffect::Effect(_) | paint::CompositedEffect::ClipPath(_)
+            ),
             "{style}"
         );
     }

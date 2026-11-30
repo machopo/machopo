@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use base::numerics::saturated_cast;
 use gfx::{PointF, RectF, Size, Transform, Vector2dF};
 use protocol::viz::{
-    CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult, FilterOperation,
-    MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, TransferableResource,
+    BlendMode, CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult,
+    FilterOperation, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, TransferableResource,
 };
 
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageHandle};
@@ -394,6 +394,7 @@ struct DrawCmd {
     first_vertex: u32,
     /// Which of the frame's color matrices it multiplies in (0: none).
     matrices: u32,
+    blend: BlendMode,
 }
 
 /// Where a pass is drawn: into a texture of `size`, whose pixel (0, 0) is
@@ -1138,8 +1139,13 @@ impl WgpuRenderer {
         self.render_passes.retain(|id, _| drawn.contains_key(id));
 
         let root_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let root_pipeline = self.context.pipeline(texture.format());
-        let pass_pipeline = self.context.pipeline(RENDER_PASS_FORMAT);
+        // Over what is there, and a mask's (only in a pass, as Viz takes a
+        // frame's).
+        let root_pipeline = self.context.pipeline(texture.format(), BlendMode::SrcOver);
+        let pass_pipeline = self
+            .context
+            .pipeline(RENDER_PASS_FORMAT, BlendMode::SrcOver);
+        let mask_pipeline = self.context.pipeline(RENDER_PASS_FORMAT, BlendMode::DstIn);
 
         let buffers = vertices
             .iter()
@@ -1206,10 +1212,22 @@ impl WgpuRenderer {
                 let full = (0, 0, target.size.width, target.size.height);
                 let mut bound = None;
                 let mut bound_matrices = None;
+                let mut blend = BlendMode::SrcOver;
                 for cmd in cmds {
                     let (x, y, w, h) = cmd.scissor.unwrap_or(full);
                     if w == 0 || h == 0 {
                         continue;
+                    }
+                    if cmd.blend != blend {
+                        // The root's quads are all over what is there.
+                        if id.is_none() {
+                            continue;
+                        }
+                        pass.set_pipeline(match cmd.blend {
+                            BlendMode::SrcOver => &pass_pipeline,
+                            BlendMode::DstIn => &mask_pipeline,
+                        });
+                        blend = cmd.blend;
                     }
                     if bound != Some(cmd.buffer) {
                         let Some(buffer) = buffers.get(cmd.buffer) else {
@@ -1422,6 +1440,7 @@ impl WgpuRenderer {
                 buffer,
                 first_vertex,
                 matrices,
+                blend: sqs.blend_mode,
             });
         }
         cmds
@@ -4252,6 +4271,84 @@ mod drawing_tests {
         assert_eq!(px(&drawn, 16, 32), [0, 255, 255, 255]);
         assert_eq!(px(&drawn, 48, 32), [0, 255, 0, 255]);
         assert_eq!(renderer.filter_textures.made, 0);
+        renderer.shutdown();
+    }
+
+    /// A quad blended `DstIn` (a mask layer's) keeps what the pass drew
+    /// under it only as much as it covers it: where it is opaque, all;
+    /// where it is half there, half; where it is clear, nothing (where no
+    /// quad of it is, what is there stays). Quads after it are drawn over
+    /// again.
+    #[test]
+    fn a_mask_keeps_only_what_it_covers() {
+        let _gpu = gpu();
+        let size = Size::new(64, 64);
+        let area = RectF::new(0.0, 0.0, 64.0, 64.0);
+        let mask = SharedQuadState {
+            blend_mode: BlendMode::DstIn,
+            ..SharedQuadState::default()
+        };
+        // Front to back: green over the bottom left, after the masks; the
+        // masks; red under all of it.
+        let pass = render_pass(
+            2,
+            area,
+            vec![SharedQuadState::default(), mask],
+            vec![
+                solid(Color::rgb(0, 255, 0), RectF::new(0.0, 48.0, 16.0, 16.0)),
+                DrawQuad {
+                    shared_quad_state: 1,
+                    ..solid(Color::BLACK, RectF::new(0.0, 0.0, 32.0, 64.0))
+                },
+                DrawQuad {
+                    shared_quad_state: 1,
+                    ..solid(Color::rgba(0, 0, 0, 128), RectF::new(32.0, 0.0, 16.0, 64.0))
+                },
+                DrawQuad {
+                    shared_quad_state: 1,
+                    ..solid(Color::TRANSPARENT, RectF::new(48.0, 0.0, 8.0, 64.0))
+                },
+                solid(RED, area),
+            ],
+        );
+        let root = render_pass(
+            1,
+            area,
+            vec![SharedQuadState::default()],
+            vec![draws(2, area, 0)],
+        );
+        let mut frame = of_passes(size, vec![pass, root]);
+        frame.background_color = Color::TRANSPARENT;
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let drawn = renderer.draw_frame_and_copy(&frame).expect("drawn");
+        assert_eq!(px(&drawn, 8, 8), [255, 0, 0, 255]);
+        let [r, _, _, a] = px(&drawn, 40, 8);
+        assert!(
+            r.abs_diff(128) <= 1 && a.abs_diff(128) <= 1,
+            "{:?}",
+            px(&drawn, 40, 8)
+        );
+        assert_eq!(px(&drawn, 52, 8), [0, 0, 0, 0]);
+        assert_eq!(px(&drawn, 60, 8), [255, 0, 0, 255]);
+        assert_eq!(px(&drawn, 8, 56), [0, 255, 0, 255]);
+
+        // In the root pass, none is (no frame Viz takes has one there).
+        let root = render_pass(
+            1,
+            area,
+            vec![SharedQuadState::default(), mask],
+            vec![
+                DrawQuad {
+                    shared_quad_state: 1,
+                    ..solid(Color::TRANSPARENT, area)
+                },
+                solid(RED, area),
+            ],
+        );
+        let mut frame = of_passes(size, vec![root]);
+        frame.background_color = Color::TRANSPARENT;
+        let drawn = renderer.draw_frame_and_copy(&frame).expect("drawn");
+        assert_eq!(px(&drawn, 8, 8), [255, 0, 0, 255]);
         renderer.shutdown();
     }
 

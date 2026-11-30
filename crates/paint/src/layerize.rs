@@ -81,30 +81,20 @@ pub struct CanvasLayer {
     pub state: PropertyTreeState,
 }
 
-/// Whether content under `transform` and `clip` can be a layer of its own:
-/// its space not flattened (a layer scaled to nothing isn't drawn), and no
-/// path clip around it (Blink makes a mask layer for one,
-/// `SynthesizedClip`). Any other clip the compositor draws, with an effect
-/// synthesized where it needs a render surface ([`composited_effects`]),
-/// as an effect around it is handed to it ([`layerize`]).
-pub(crate) fn can_be_layer(
-    trees: &PropertyTrees,
-    transform: TransformNodeId,
-    clip: ClipNodeId,
-) -> bool {
+/// Whether content under `transform` can be a layer of its own: its space
+/// not flattened (a layer scaled to nothing isn't drawn). Every clip around
+/// it the compositor draws, with an effect synthesized where it needs a
+/// render surface, a path's with a mask layer in it
+/// ([`composited_effects`]), as an effect around it is handed to it
+/// ([`layerize`]).
+pub(crate) fn can_be_layer(trees: &PropertyTrees, transform: TransformNodeId) -> bool {
     let root = TransformNodeId(0);
     let to_root = |node: TransformNodeId| {
         trees
             .to_ancestor(node, root)
             .map(|to| trees.transform[root.0].matrix.then(&to))
     };
-    if !to_root(transform).is_some_and(|to| to.is_invertible()) {
-        return false;
-    }
-    !trees
-        .clip_chain(clip)
-        .iter()
-        .any(|id| trees.clip[id.0].paths.is_some())
+    to_root(transform).is_some_and(|to| to.is_invertible())
 }
 
 /// For each scroll node, whether its container becomes a layer: something
@@ -118,7 +108,7 @@ pub fn composited_scrollers(trees: &PropertyTrees) -> Vec<bool> {
             node.as_ref().is_some_and(|node| {
                 let overflows = node.contents.width > node.container.width
                     || node.contents.height > node.container.height;
-                overflows && can_be_layer(trees, node.transform, node.overflow_clip)
+                overflows && can_be_layer(trees, node.transform)
             })
         })
         .collect()
@@ -144,13 +134,11 @@ fn canvas_layer(
             .is_some_and(|size| size.width <= max_texture_size && size.height <= max_texture_size),
         _ => false,
     };
-    (item.kind == DisplayItemKind::Canvas
-        && fits
-        && can_be_layer(trees, state.transform, state.clip))
-    .then_some(CanvasLayer {
-        element: item.client?,
-        state,
-    })
+    (item.kind == DisplayItemKind::Canvas && fits && can_be_layer(trees, state.transform))
+        .then_some(CanvasLayer {
+            element: item.client?,
+            state,
+        })
 }
 
 /// For each transform node, whether it is a sticky box's translation that
@@ -174,7 +162,7 @@ pub fn composited_sticky(trees: &PropertyTrees, composited: &[bool]) -> Vec<bool
                     StickyScroll::Scroller(scroller) => composited[scroller.0],
                     StickyScroll::Fixed => false,
                 };
-                scrolls && can_be_layer(trees, TransformNodeId(index), sticky.clip)
+                scrolls && can_be_layer(trees, TransformNodeId(index))
             })
         })
         .collect()
@@ -243,8 +231,20 @@ pub fn layerize(
     max_texture_size: u32,
 ) -> Vec<PendingLayer> {
     let composited = composited_scrollers(trees);
-    let scroller_of = composited_scroller_of(trees, &composited);
-    let sticky_of = composited_sticky_of(trees, &composited, &scroller_of);
+    layerize_with(artifact, trees, document, max_texture_size, &composited)
+}
+
+/// [`layerize`], the containers that are layers `composited` (by scroll
+/// node: what [`composited_scrollers`] has, or what a test says).
+pub fn layerize_with(
+    artifact: &PaintArtifact,
+    trees: &PropertyTrees,
+    document: SizeF,
+    max_texture_size: u32,
+    composited: &[bool],
+) -> Vec<PendingLayer> {
+    let scroller_of = composited_scroller_of(trees, composited);
+    let sticky_of = composited_sticky_of(trees, composited, &scroller_of);
     let mut layers = vec![PendingLayer {
         scroller: None,
         sticky: None,
@@ -464,6 +464,10 @@ pub enum CompositedEffect {
     /// A render surface whose quad is cut to the rounded clip, so that the
     /// quads inside may have one of their own (`kRoundedCorner`).
     RoundedCorner(ClipNodeId),
+    /// A render surface whose quad is cut to the path clip's bounds, a
+    /// mask layer of its paths last in it (`kClipPath`, Blink's
+    /// `EmitClipMaskLayer`).
+    ClipPath(ClipNodeId),
 }
 
 /// For each of `layers`, the effects the compositor draws it in, the
@@ -477,8 +481,9 @@ pub enum CompositedEffect {
 /// compositor drops the render surface of an opacity over one layer or
 /// surface (Blink's conditional reason), which paint doesn't know, so
 /// both count (Blink's `EffectStateMayBe2dAxisMisalignedToRenderSurface`).
-/// Any other clip gets an effect of its own space, and each rounded one
-/// but the innermost an effect whose quad has it.
+/// Any other clip gets an effect of its own space, each rounded one but
+/// the innermost an effect whose quad has it, and each of paths an effect
+/// whose quad has its bounds, with a mask layer of its paths in it.
 pub fn composited_effects(
     trees: &PropertyTrees,
     layers: &[PendingLayer],
@@ -563,6 +568,9 @@ fn layer_effects(
         if outer_rounded.contains(&clip) {
             items.push(Around::Effect(CompositedEffect::RoundedCorner(clip)));
         }
+        if trees.clip[clip.0].paths.is_some() {
+            items.push(Around::Effect(CompositedEffect::ClipPath(clip)));
+        }
         while let Some(&&effect) = next.peek() {
             if grouped[effect.0] != clip {
                 break;
@@ -578,15 +586,17 @@ fn layer_effects(
     }
     let space_of = |effect: CompositedEffect| match effect {
         CompositedEffect::Effect(e) => trees.effect[e.0].transform,
-        CompositedEffect::AxisAlignment(c) | CompositedEffect::RoundedCorner(c) => {
-            trees.clip[c.0].transform
-        }
+        CompositedEffect::AxisAlignment(c)
+        | CompositedEffect::RoundedCorner(c)
+        | CompositedEffect::ClipPath(c) => trees.clip[c.0].transform,
     };
     // A render surface sure to be one: a synthesized effect's, a filter's
     // (an opacity's the compositor may drop).
     let definite = |effect: CompositedEffect| match effect {
         CompositedEffect::Effect(e) => trees.effect[e.0].filter.is_some(),
-        CompositedEffect::AxisAlignment(_) | CompositedEffect::RoundedCorner(_) => true,
+        CompositedEffect::AxisAlignment(_)
+        | CompositedEffect::RoundedCorner(_)
+        | CompositedEffect::ClipPath(_) => true,
     };
     let layer_space = layer.transform(trees);
     // Until no clip needs an effect of its own space: one synthesized

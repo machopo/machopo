@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>A canvas under a clip-path of a polygon over it alone is a layer of its own: a texture can't have the clip painted in, so the clip is a render surface with a mask layer; as painted (WPT has none of a canvas a layer under a clip-path)</title>
+<link rel="match" href="clip-path-canvas-ref.html">
+<meta name="fuzzy" content="maxDifference=0-4;totalPixels=0-400">
+<style>html, body { margin: 0 } canvas { display: block }</style>
+<div style="position: absolute; left: 50px; top: 50px; clip-path: polygon(0 0, 100% 0, 0 100%)"><canvas id="c" width="40" height="20"></canvas></div>
+<script>
+  const c = document.getElementById("c").getContext("2d");
+  c.fillStyle = "green";
+  c.fillRect(0, 0, 20, 20);
+  c.fillStyle = "blue";
+  c.fillRect(20, 0, 20, 20);
+</script>

@@ -1876,6 +1876,7 @@ impl BrowserView {
                             transform: TransformNodeId(0),
                             rect: layer.clip,
                             radii: Default::default(),
+                            paths: None,
                         });
                         layers.push(PictureLayer {
                             id,
@@ -1906,6 +1907,7 @@ impl BrowserView {
                     transform: TransformNodeId(0),
                     rect: Some(at),
                     radii: [SizeF::new(radius, radius); 4],
+                    paths: None,
                 });
                 layers.push(PictureLayer {
                     id: LayerId(id),

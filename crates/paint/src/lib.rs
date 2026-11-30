@@ -77,7 +77,7 @@ pub use intersection::{
 };
 pub use layerize::{
     CanvasLayer, CompositedEffect, LAYER_GRID, PendingLayer, composited_effects,
-    composited_scrollers, composited_sticky, layerize,
+    composited_scrollers, composited_sticky, layerize, layerize_with,
 };
 pub use paint_controller::{CachedItems, PaintController, PaintId};
 use paint_controller::{PaintCache, PaintedBox, Previous, Start};
@@ -696,7 +696,11 @@ impl PrePaint {
     }
 
     /// A clip node to the union of `paths` (none: everything is cut
-    /// away) moved by `at`, in their bounds.
+    /// away) moved by `at`, in their bounds; one of a rect, an oval or a
+    /// rounded rect alone (`inset()`, `circle()`, `ellipse()`), to it, with
+    /// no path: a rounded rect the compositor draws a layer under in its
+    /// shader, where a path would take a mask layer (Blink's
+    /// `MaybeConvertToFloatRoundedRect`).
     fn clip_paths_node(
         &mut self,
         key: Option<NodeKey>,
@@ -713,6 +717,11 @@ impl PrePaint {
                 path
             })
             .collect();
+        if let [path] = &paths[..]
+            && let Some(rrect) = path.round_rect()
+        {
+            return self.clip_node(key, parent, transform, rrect);
+        }
         let bounds = paths
             .iter()
             .filter_map(Path::bounds)

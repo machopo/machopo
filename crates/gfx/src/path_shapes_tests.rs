@@ -6,7 +6,7 @@
 
 use std::fmt::Write;
 
-use crate::{Path, PathElement, PointF, RectF, SizeF, Transform};
+use crate::{Path, PathElement, PointF, RRectF, RectF, SizeF, Transform};
 
 fn p(x: f32, y: f32) -> PointF {
     PointF::new(x, y)
@@ -172,4 +172,101 @@ fn shapes_are_skias_bit_for_bit() {
     for ((name, path), line) in cases.iter().zip(lines) {
         assert_eq!(format!("{name}:{}", dump(path)), line);
     }
+}
+
+/// A rect, oval or rounded rect added to an empty path is what the path
+/// is (Skia's `isRect`, `isOval`, `isRRect`): with the radii fitted, an
+/// oval's half its sides; moved or scaled it stays one, turned or flipped
+/// not; anything added before or after it, or another path, forgets it.
+#[test]
+fn a_rect_oval_or_rounded_rect_alone_is_what_the_path_is() {
+    let rect = RectF::new(10.0, 20.0, 40.0, 30.0);
+    let radii = [SizeF::new(4.0, 4.0); 4];
+    let mut rounded = Path::new();
+    rounded.add_round_rect(rect, radii, true);
+    assert_eq!(rounded.round_rect(), Some(RRectF { rect, radii }));
+    // Radii past the sides, fitted (scaled down alike); half the sides,
+    // an oval.
+    let mut fitted = Path::new();
+    fitted.add_round_rect(rect, [SizeF::new(100.0, 100.0); 4], true);
+    let radii_fitted = [SizeF::new(15.0, 15.0); 4];
+    assert_eq!(
+        fitted.round_rect(),
+        Some(RRectF {
+            rect,
+            radii: radii_fitted
+        })
+    );
+    let half = [SizeF::new(20.0, 15.0); 4];
+    let mut oval = Path::new();
+    oval.add_round_rect(rect, half, true);
+    assert_eq!(oval.round_rect(), Some(RRectF { rect, radii: half }));
+    let mut ellipse = Path::new();
+    ellipse.add_oval(rect, true, 1);
+    assert_eq!(ellipse.round_rect(), Some(RRectF { rect, radii: half }));
+    let mut plain = Path::new();
+    plain.add_rect(PointF::new(50.0, 50.0), PointF::new(10.0, 20.0));
+    assert_eq!(
+        plain.round_rect(),
+        Some(RRectF::from_rect(RectF::new(10.0, 20.0, 40.0, 30.0)))
+    );
+    let mut square = Path::new();
+    square.add_round_rect(rect, [SizeF::new(0.0, 0.0); 4], true);
+    assert_eq!(square.round_rect(), Some(RRectF::from_rect(rect)));
+    let mut empty = Path::new();
+    empty.add_round_rect(RectF::new(10.0, 10.0, 0.0, 5.0), radii, true);
+    assert_eq!(
+        empty.round_rect(),
+        Some(RRectF::from_rect(RectF::new(10.0, 10.0, 0.0, 5.0)))
+    );
+
+    let mut moved = rounded.clone();
+    moved.transform(&Transform::translate(5.0, -5.0).then(&Transform::scale(2.0, 3.0)));
+    assert_eq!(
+        moved.round_rect(),
+        Some(RRectF {
+            rect: RectF::new(25.0, 55.0, 80.0, 90.0),
+            radii: [SizeF::new(8.0, 12.0); 4]
+        })
+    );
+    for transform in [
+        Transform::rotate(10.0),
+        Transform::scale(-1.0, 1.0),
+        Transform::scale(0.0, 1.0),
+    ] {
+        let mut path = rounded.clone();
+        path.transform(&transform);
+        assert_eq!(path.round_rect(), None, "{transform:?}");
+    }
+    let mut more = rounded.clone();
+    more.line_to(PointF::new(0.0, 0.0));
+    assert_eq!(more.round_rect(), None);
+    let mut after = Path::new();
+    after.move_to(PointF::new(0.0, 0.0));
+    after.add_round_rect(rect, radii, true);
+    assert_eq!(after.round_rect(), None);
+    let mut joined = rounded.clone();
+    joined.add_path(&ellipse, &Transform::IDENTITY);
+    assert_eq!(joined.round_rect(), None);
+    let mut two = Path::new();
+    two.add_oval(rect, true, 1);
+    two.add_oval(rect, true, 1);
+    assert_eq!(two.round_rect(), None);
+}
+
+/// Paths of the same segments and fill rule are the same, whether one
+/// knows it is a rect or not.
+#[test]
+fn paths_are_the_same_by_their_segments() {
+    let mut rect = Path::new();
+    rect.add_rect(PointF::new(10.0, 20.0), PointF::new(40.0, 60.0));
+    let polygon = Path::polygons([[
+        PointF::new(10.0, 20.0),
+        PointF::new(40.0, 20.0),
+        PointF::new(40.0, 60.0),
+        PointF::new(10.0, 60.0),
+    ]]);
+    assert!(rect.round_rect().is_some() && polygon.round_rect().is_none());
+    assert_eq!(rect, polygon);
+    assert_ne!(rect, polygon.with_fill_rule(crate::FillRule::EvenOdd));
 }

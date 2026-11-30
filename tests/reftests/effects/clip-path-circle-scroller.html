@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<title>A scroller under a clip-path of a circle is a layer of its own: a circle alone is a rounded clip, its quads cut to it in Viz's shader (no mask layer); scrolled, as painted (WPT has none of a scroller scrolled under a clip-path)</title>
+<link rel="match" href="clip-path-circle-scroller-ref.html">
+<!-- The circle's edge where what scrolls meets it: anti-aliased by Viz's shader over the layer, by vello where it is painted. -->
+<meta name="fuzzy" content="maxDifference=0-40;totalPixels=0-600">
+<style>
+  html, body { margin: 0 }
+  #scroller { position: absolute; left: 50px; top: 50px; width: 200px; height: 100px; overflow: hidden; background-color: yellow;
+              clip-path: circle(50px at 100px 50px) }
+  .row { height: 100px }
+</style>
+<div id="scroller">
+  <div class="row" style="background-color: red"></div>
+  <div class="row" style="margin: 0 70px; background-color: green"></div>
+  <div class="row" style="background-color: red"></div>
+</div>
+<script src="../invalidation/after-frames.js"></script>
+<script>afterFrames(() => document.getElementById("scroller").scrollTop = 100);</script>
+</html>

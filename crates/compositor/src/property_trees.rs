@@ -66,6 +66,10 @@ pub enum RenderSurfaceReason {
     /// A filter, which Viz draws on what the render surface drew (cc's
     /// `kFilter`).
     Filter,
+    /// A path clip (Blink's synthetic effect, `kClipPath`): the effect's
+    /// `clip`, whose bounds the render surface's quad is cut to, its paths
+    /// a mask layer's, drawn last in it.
+    ClipPath,
 }
 
 /// `cc::EffectNode`: a group of layers drawn as one, faded by `opacity`,
@@ -154,6 +158,12 @@ pub struct ClipNode {
     /// left), all 0 for a plain rect: a scroll container's
     /// `border-radius`, which Viz cuts the layer's quads to.
     pub radii: [SizeF; 4],
+    /// A `clip-path`'s paths, in `rect` (their bounds), filled by their
+    /// rules: drawn by a mask layer, in the render surface of an effect
+    /// synthesized at it; here for a wheel's hit test, which they cut as
+    /// the main thread's does (cc's clip nodes have none: Blink's mask
+    /// layer is hit-testable, and cc asks the main thread).
+    pub paths: Option<Arc<[gfx::Path]>>,
 }
 
 /// A node of cc's `ScrollTree`: a scroll container that is a layer, which
@@ -315,6 +325,7 @@ impl Default for PropertyTrees {
                 transform: TransformNodeId(0),
                 rect: None,
                 radii: Default::default(),
+                paths: None,
             }],
             effect: vec![EffectNode {
                 parent: None,
@@ -410,17 +421,26 @@ impl PropertyTrees {
     }
 
     /// Whether `at` (the document's space) is inside `clip` and the clips
-    /// around it, each in its own space (their rects: the compositor
-    /// knows no rounded clip's curves).
+    /// around it, each in its own space: their rects, and a path clip's
+    /// paths, as the main thread's hit test has them (a rounded clip's
+    /// curves aren't looked at).
     fn clips_contain(&self, mut clip: ClipNodeId, at: PointF, offsets: &ScrollOffsets) -> bool {
         loop {
             let node = &self.clip[clip.0];
-            if let Some(rect) = node.rect
-                && !self
+            if let Some(rect) = node.rect {
+                // In the rect, and in a path's paths (a mask layer cuts
+                // what is under them to them).
+                let inside = self
                     .point_in(node.transform, at, offsets)
-                    .is_some_and(|at| rect.contains(at))
-            {
-                return false;
+                    .is_some_and(|at| {
+                        rect.contains(at)
+                            && node.paths.as_ref().is_none_or(|paths| {
+                                paths.iter().any(|path| path.contains(at, path.fill_rule()))
+                            })
+                    });
+                if !inside {
+                    return false;
+                }
             }
             match node.parent {
                 Some(parent) => clip = parent,
@@ -753,6 +773,7 @@ mod tests {
             transform: TransformNodeId(1),
             rect: Some(RectF::new(2.0, 2.0, 100.0, 50.0)),
             radii: Default::default(),
+            paths: None,
         });
         trees
     }
@@ -787,6 +808,7 @@ mod tests {
             transform: TransformNodeId(0),
             rect: Some(RectF::new(0.0, 0.0, 500.0, 50.0)),
             radii: Default::default(),
+            paths: None,
         });
         trees.scroll.push(ScrollTreeNode {
             parent: None,
@@ -813,6 +835,28 @@ mod tests {
 
     const CONTAINER: ScrollHitTest = ScrollHitTest::Scroll(Some(ScrollNodeId(0)));
     const VIEWPORT: ScrollHitTest = ScrollHitTest::Scroll(None);
+
+    /// A path clip around a container cuts where a wheel picks it to its
+    /// paths, as the main thread's hit test has them (a mask layer draws
+    /// them): in their bounds but outside them, a wheel is the viewport's.
+    #[test]
+    fn a_wheel_picks_a_container_inside_a_path_clips_paths() {
+        let mut trees = picked();
+        // A triangle over the root's top left, 0..100 both ways: its
+        // bounds take in the container (at 10, 20, 104 x 54 under the
+        // clip to y 50).
+        trees.clip[2].rect = Some(RectF::new(0.0, 0.0, 100.0, 100.0));
+        trees.clip[2].paths = Some(Arc::from([gfx::Path::polygons([[
+            PointF::new(0.0, 0.0),
+            PointF::new(100.0, 0.0),
+            PointF::new(0.0, 100.0),
+        ]])]));
+        let none = ScrollOffsets::default();
+        assert_eq!(hit(&trees, 20.0, 30.0, &none), CONTAINER);
+        assert_eq!(hit(&trees, 90.0, 40.0, &none), VIEWPORT);
+        trees.clip[2].paths = None;
+        assert_eq!(hit(&trees, 90.0, 40.0, &none), CONTAINER);
+    }
 
     #[test]
     fn a_wheel_picks_a_container_by_its_border_box_cut_by_its_clips() {
@@ -1367,6 +1411,7 @@ mod tests {
                 transform: TransformNodeId(transform),
                 rect: Some(rect),
                 radii: [SizeF::new(radius, radius); 4],
+                paths: None,
             });
         }
         let offsets = ScrollOffsets::from([(ElementId(7), PointF::new(0.0, 10.0))]);
@@ -1454,6 +1499,7 @@ mod tests {
             transform: TransformNodeId(1),
             rect: Some(RectF::new(0.0, 0.0, 100.0, 100.0)),
             radii: Default::default(),
+            paths: None,
         });
         trees.scroll.push(ScrollTreeNode {
             parent: None,

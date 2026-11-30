@@ -14,7 +14,7 @@
 | 2b. paint 交出 effect（第 7 條）、合成兩層以上的圓角和不軸對齊的 clip（矩形和圓角的，第 9、10 條）、`compositing.rs` 照抄 effect；fixed 盒子、轉過的圓角的捲動容器、reftest、端對端、量上限的 k | 做完 | 2026-11-30 |
 | 3a. protocol 和 Viz 畫 filter（color matrix、blur、陰影；最後的 color matrix 由 quad 乘） | 做完 | 2026-11-30 |
 | 3b. compositor 的 effect 帶 filter、paint 交出 filter 的 effect；hit test 測試改寫 | 做完 | 2026-11-30 |
-| 4. `clip-path`（mask layer、`DstIn`） | | |
+| 4. `clip-path`（mask layer、`DstIn`、compositor 照路徑判斷滾輪） | 做完 | 2026-11-30 |
 
 ## 驗收
 
@@ -54,6 +54,15 @@
 | 畫出來的：blur 底下捲過的捲動容器、灰階和陰影底下捲過的、縮放 1.5 倍又 blur 的、blur 和 sepia 底下的 canvas，和 raster 畫的一樣（Viz 和 raster 的 blur 差幾階） | `python3 scripts/test.py reftest effects/blur-scroller.html effects/shadow-scroller.html effects/canvas-filter.html transforms/scroller-scaled-blur.html` |
 | main thread 忙的時候滾輪照樣捲 filter 底下的容器，之後點到捲進來的連結；捲 filter 底下的容器不重新 raster | `cargo test -p browser --test it -- a_container_layer_in_a_render_surface scrolling_a_container_layer_rasters_nothing_again` |
 | 在視窗裡：`about:demo` 轉過的盒子多了陰影（Viz 畫），照樣捲、點得到 | `python3 scripts/test.py scenarios demo-turned`（`--window` 在真的視窗裡） |
+| `gfx::Path` 記下加在空路徑上的矩形、橢圓、圓角矩形（radii 照 Skia 調整過的）；移動、縮放之後照樣是，轉、翻、壓扁之後不是；之後再加任何東西、加在別的東西之後、合併別的路徑都不是 | `cargo test -p gfx --lib -- a_rect_oval_or_rounded_rect_alone` |
+| `clip-path` 剛好是一個 `inset() round`、`circle()`、`inset()` 時，clip node 是那個圓角矩形、不帶路徑（畫成 `ClipRRect`）；多邊形是路徑 | `cargo test -p paint --test it -- artifact::a_clip_path_of_a_rounded_rect_alone` |
+| `clip-path` 的多邊形底下的捲動容器是 layer，它的每個 layer 在一個合成的 `ClipPath` 的 effect 裡；`circle()` 底下的沒有合成的 effect（最內層的圓角在 quad 上）；路徑的 render surface 一定有，對齊它的 clip 不必合成 | `cargo test -p paint --test it -- layerize::a_scroller_under_a_clip_path layerize::a_clip_on_a_filters_axes` |
+| renderer：路徑的 effect 是 `ClipPath`、它的 clip 是那個路徑的 clip；mask layer 在它的最後、`DstIn`、在 clip 的空間、範圍是外框取到整數像素；再畫一樣的時沿用同一個 layer 和 display list；在 fixed 盒子裡時是 fixed 的 | `cargo test -p renderer --lib -- compositing::tests::a_path_clips_mask` |
+| compositor：mask layer 的 quad 在 `ClipPath` 的 render surface 裡畫成 `DstIn`，透明的 tile 也畫；root 的 quad 都是 `SrcOver` | `cargo test -p compositor --lib -- tests::a_mask_layers` |
+| compositor 判斷滾輪時照 clip 的路徑：外框裡、路徑外的是 viewport 的 | `cargo test -p compositor --lib -- a_wheel_picks_a_container_inside_a_path_clips_paths` |
+| protocol：root pass 的 quad 不能是 `DstIn`；aggregator 複製 client 的 pass 時保留它的混合；Viz 的 `DstIn` 只留下 mask 蓋住的（不透明的全留、一半的留一半、透明的擦掉，沒蓋到的不動），root pass 的不畫 | `cargo test -p protocol --lib -- a_mask_is_in_a_pass`、`cargo test -p viz --lib -- surface_aggregator::tests::a_clients_pass_keeps_its_masks wgpu_renderer::drawing_tests::a_mask_keeps_only_what_it_covers`（GPU；`MACHOPO_GPU_ADAPTER=cpu` 也跑） |
+| 畫出來的：`clip-path` 的多邊形底下捲過的捲動容器、`circle()` 底下的、多邊形底下的 canvas，和直接畫的一樣 | `python3 scripts/test.py reftest effects/clip-path-scroller.html effects/clip-path-circle-scroller.html effects/clip-path-canvas.html` |
+| main thread 忙的時候滾輪照樣捲 `clip-path` 的多邊形底下的容器，之後點到捲進來的連結 | `cargo test -p browser --test it -- a_container_layer_in_a_render_surface` |
 
 ## 做過的檢查
 
@@ -126,4 +135,20 @@
 - **mutation test**（`mutants-3b.toml`，20 個，全部抓到）：寫 spec 前補了 3 個測試（什麼都看不到的 filter 不建 pass、reach 大到無限的照樣畫、tile 記憶體的順序），拿掉兩處走不到的：`handed_effects` 把交出去的 effect 往外傳（外面的 effect 自己的 chunk 畫在捲動容器的 layer 外面，本來就跨兩個 layer、會交）、`grown_by_filters` 的空矩形判斷（viewport 和 damage 都不是空的）。第一輪 21 個、1 個沒抓到：filter 的 reach 的上限（1e6 CSS px）。`RectF` 的交集和聯集取邊的大小，`f32::min`、`max` 略過 NaN，reach 無限大時（遠邊是 NaN）照樣是「到處都看得到」、畫得出來，平移和轉過的空間都是（測試加了轉過的），上限是多餘的，拿掉。抓到的：filter 在 layer 的 clip 外面時畫進去、document 的 layer 切進 effect、filter 的 render surface 當成可能沒有、交出去的 effect 改了重新 raster、renderer 的 effect 沒有 filter、理由是 opacity；sigma 沒照比例、矩陣和位移不是有限的、個數沒有上限、blur 只擴兩個 sigma、陰影的位移沒取絕對值、pass 沒往外擴、什麼都沒畫也擴、pass 沒有 filter、畫的範圍只是 viewport、tile 記憶體不算擴散進來的、interest rect 不擴、矩形沒往外擴、damage 不擴。
 - **第 3 段做完時**：`cargo fmt --check`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --no-fail-fast` 5263 通過、0 失敗、1 忽略。
 - **第 3 段的驗收**：`python3 scripts/test.py reftest`（165，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過），看過 `demo-turned` 的截圖（轉過的盒子的陰影跟著它轉、在它下方，圓角平滑，捲過的列裁在圓角矩形裡）。
+
+### 第 4 段（2026-11-30，Linux）
+
+- **決定**：第 13 條（W3：compositor 照 `clip-path` 的路徑判斷滾輪）、第 14 條（S1：不分段）。
+- **新的測試**：`gfx` 的 `a_rect_oval_or_rounded_rect_alone_is_what_the_path_is`；paint 的 `artifact::a_clip_path_of_a_rounded_rect_alone_is_a_rounded_clip`、`layerize::a_scroller_under_a_clip_path_is_a_layer`，`layerize::a_clip_on_a_filters_axes_is_drawn_into_its_render_surface` 加了 `clip-path`；renderer 的 `compositing::tests::a_path_clips_mask_layer_is_last_in_its_effect`；compositor 的 `a_wheel_picks_a_container_inside_a_path_clips_paths`、`a_mask_layers_quads_are_drawn_dst_in_its_clear_tiles_too`；protocol 的 `a_mask_is_in_a_pass_not_the_roots`；viz 的 `a_mask_keeps_only_what_it_covers`、`a_clients_pass_keeps_its_masks`；reftest 3 份；browser 的端對端加了 `clipped`。
+- **改了的測試**：拿 `clip-path` 當「不成為 layer」的（3b 留下的 renderer 的兩個、layerize 的一個）：沒有 CSS 能讓有東西可捲的容器不是 layer 了（壓扁的除外，它也不進 region），renderer 的兩個改成直接指定哪些容器是 layer：`composited` 由 `FrameView` 算一次、傳給 `PaintArtifactCompositor::update`，layerize（`paint::layerize_with`）和 scroll tree 用同一份（原本三處各算一次），測試的 `compose_layers` 換成自己的；layerize 的改成「沒東西可捲、壓扁的照舊畫進去」。paint 的 artifact 測試裡 `inset()`、一個 `<rect>` 的 `<clipPath>` 現在是矩形的 clip，改用多邊形當路徑的例子。
+- **找到的事**（實作時）：
+  - mask layer 路徑外的 tile 是透明的單色，compositor 原本略過透明的 tile：不畫的話 `DstIn` 擦不掉它底下的（Viz 的像素測試顯示 `DstIn` 只改得到畫到的地方）。mask layer（`DstIn`）的透明 tile 也畫。
+  - `gfx::Path` 多了記下的圓角矩形（48 bytes），layout 帶著 `Path` 的 enum 的變體因此大太多（clippy 的 `large_enum_variant`）；改成 `Box`，只在空路徑上加形狀時配置一次。
+  - `circle()` 的 `clip-path` 當成圓角的 clip 之後由 Viz 的 shader 反鋸齒，和 vello 畫的參考頁在邊上差最多 24（140 個像素，和 2b 的圓角 reftest 一樣容許）。
+  - 3b 時記的 `devtools_log::a_new_window_a_click_doesnt_open_is_logged_at_the_document` 在整套一起跑時又逾時一次；單獨跑 5 次都過。
+  - `gfx::Path` 的 `PartialEq` 原本是 derive 的，記下的形狀也比：`add_rect` 和 `polygons` 做的同樣的矩形變成不相等（layout 的 `svg::rects_and_their_corners` 在整個 workspace 跑時抓到）。記下的形狀是從點推得出來的，改成只比點和填色規則（Skia 的 `SkPath::operator==` 也一樣），加了 `paths_are_the_same_by_their_segments`。
+- **mutation test**（`mutants-4.toml`，24 個，全部抓到；改了 `Path` 的相等之後加了一個，只跑那一個）：寫 spec 前補了 3 個測試（mask 的範圍取整數像素、Viz 不畫 root pass 裡的 mask、aggregator 保留混合），K3 的測試加了 `clip-path`（路徑的 render surface 一定有）。抓到的：`Path` 的圓角矩形在加線、合併、轉或翻、加在別的之後還留著，縮放沒縮半徑，橢圓不記；圓角矩形的 `clip-path` 照舊是路徑；路徑的 clip 不合成 effect、它的 render surface 當成可能沒有；沒有 mask layer、每次重做、fixed 盒子裡的不 fixed、混合是 `SrcOver`、範圍不取整數、effect 的理由是 opacity；mask 的透明 tile 被略過、layer 的混合沒帶到 quad；滾輪不照路徑；`check` 收 root 的 mask；Viz 的 `DstIn` 不擦、不換 pipeline、root 的 mask 照畫；aggregator 丟掉混合；路徑相等時不比填色規則。
+- **reftest 和 WPT**：`python3 scripts/test.py reftest`（168，0 個非預期的結果：原本的 165 個和新的 3 個）；`python3 scripts/test.py wpt css/css-masking css/filter-effects css/css-transforms css/css-backgrounds css/css-overflow css/css-position html/canvas css/css-color css/compositing css/cssom-view css/css-contain css/css-shapes svg/painting`（3308 個測試、30608 個 check），0 個非預期的結果。
+- **第 4 段做完時**：`cargo fmt --check`；`sanity.py` 的 numerics、docs、boundary、deps、tests、unsafe、spans；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --no-fail-fast` 第一次 5271 通過、1 失敗（上面 `Path` 的相等），改了之後 5273 通過、0 失敗、1 忽略。
+- **第 4 段的驗收**：`python3 scripts/test.py reftest`（168，0 個非預期的結果）、`python3 scripts/test.py scenarios`（102 次，0 失敗）、`python3 scripts/test.py scenarios --window`（Wayland，77 次，0 失敗；`pipe --window` 通過）。這三個在改 `Path` 的相等之前跑：相等只讓多一些路徑算成一樣（raster invalidation 少重畫），不改畫出來的。
 

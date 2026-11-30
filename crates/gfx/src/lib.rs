@@ -969,10 +969,24 @@ pub enum PathElement {
 /// A segment with no `MoveTo` before it (after a `Close`, or first)
 /// starts where the last subpath did, or at the origin, as
 /// `SkPathBuilder` injects a move there.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Path {
     elements: Vec<PathElement>,
     fill_rule: FillRule,
+    /// The rect, oval or rounded rect it is alone, added to it empty
+    /// ([`Path::round_rect`]); any other change forgets it. Boxed: a path
+    /// is in many a shape's struct, most never one.
+    #[serde(skip)]
+    round_rect: Option<Box<RRectF>>,
+}
+
+/// Two paths are the same by their segments and fill rule (Skia's
+/// `SkPath::operator==`): what one recorded of its shape is what its
+/// segments are, known or not.
+impl PartialEq for Path {
+    fn eq(&self, other: &Self) -> bool {
+        self.elements == other.elements && self.fill_rule == other.fill_rule
+    }
 }
 
 impl Path {
@@ -1002,28 +1016,43 @@ impl Path {
     }
 
     pub fn move_to(&mut self, p: PointF) {
+        self.round_rect = None;
         self.elements.push(PathElement::MoveTo(p));
     }
 
     pub fn line_to(&mut self, p: PointF) {
+        self.round_rect = None;
         self.elements.push(PathElement::LineTo(p));
     }
 
     pub fn quad_to(&mut self, control: PointF, p: PointF) {
+        self.round_rect = None;
         self.elements.push(PathElement::QuadTo(control, p));
     }
 
     pub fn cubic_to(&mut self, control1: PointF, control2: PointF, p: PointF) {
+        self.round_rect = None;
         self.elements
             .push(PathElement::CubicTo(control1, control2, p));
     }
 
     pub fn conic_to(&mut self, control: PointF, p: PointF, weight: f32) {
+        self.round_rect = None;
         self.elements.push(PathElement::ConicTo(control, p, weight));
     }
 
     pub fn close(&mut self) {
+        self.round_rect = None;
         self.elements.push(PathElement::Close);
+    }
+
+    /// The rect, oval or rounded rect this path is alone, if it was added
+    /// to it empty and nothing else was since (Skia's `SkPath::isRect`,
+    /// `isOval`, `isRRect`, which `addRect`, `addOval` and `addRRect`
+    /// record): what a clip to it can be without a path. Moved or scaled
+    /// it stays one; turned, skewed or flipped, not.
+    pub fn round_rect(&self) -> Option<RRectF> {
+        self.round_rect.as_deref().copied()
     }
 
     pub fn elements(&self) -> &[PathElement] {

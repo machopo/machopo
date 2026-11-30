@@ -6,9 +6,9 @@ use base::numerics::{clamp_ceil, clamp_floor};
 use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
 use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
 use protocol::viz::{
-    CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, FilterOperation,
-    LocalSurfaceId, Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState,
-    TransferableResource,
+    BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
+    FilterOperation, LocalSurfaceId, Material, RenderPassId, ResourceFormat, ResourceId,
+    SharedQuadState, TransferableResource,
 };
 use raster::PlaybackParams;
 
@@ -2254,6 +2254,7 @@ impl Drawing<'_> {
             // curves too.
             rounded_clip: clips.rounded.map(|r| target.rrect(r)),
             opacity: self.opacity_between(properties.effect, group.effect),
+            blend_mode: properties.blend_mode,
         };
         let layer = match layer {
             LayerImpl::Picture(layer) => layer,
@@ -2330,9 +2331,10 @@ impl Drawing<'_> {
                         nearest_neighbor: false,
                     }
                 }
-                // Nothing to draw.
+                // Nothing to draw; but a mask's clear tile clears what is
+                // under it (outside its paths).
                 TileDrawInfo::SolidColor(color) | TileDrawInfo::OutOfMemory(color)
-                    if color.a == 0 =>
+                    if color.a == 0 && properties.blend_mode == BlendMode::SrcOver =>
                 {
                     continue;
                 }
@@ -2429,6 +2431,7 @@ impl Drawing<'_> {
                 * effect
                     .parent
                     .map_or(1.0, |p| self.opacity_between(p, parent.effect)),
+            blend_mode: BlendMode::SrcOver,
         });
         out.quads.push(DrawQuad {
             rect,
@@ -3568,6 +3571,7 @@ mod tests {
             transform: TransformNodeId(2),
             rect: Some(RectF::new(0.0, 50.0, 100.0, 100.0)),
             radii,
+            paths: None,
         });
         trees.scroll.push(ScrollTreeNode {
             parent: None,
@@ -5287,6 +5291,7 @@ mod tests {
             transform: TransformNodeId(1),
             rect: Some(RectF::new(0.0, 0.0, 80.0, 30.0)),
             radii: Default::default(),
+            paths: None,
         });
         trees.scroll.push(ScrollTreeNode {
             parent: None,
@@ -5504,6 +5509,72 @@ mod tests {
             Material::RenderPass { render_pass_id } => Some(render_pass_id),
             _ => None,
         }
+    }
+
+    /// A path clip's effect is a render surface over one layer too (cc's
+    /// `kClipPath`); its mask layer's quads are drawn `DstIn` in it, its
+    /// clear tiles too (outside its paths: they clear what is under them,
+    /// where a picture layer's are left out).
+    #[test]
+    fn a_mask_layers_quads_are_drawn_dst_in_its_clear_tiles_too() {
+        use protocol::viz::BlendMode;
+        let mut trees = PropertyTrees::default();
+        trees
+            .effect
+            .push(effect(0, 1.0, Some(crate::RenderSurfaceReason::ClipPath)));
+        let wide = |layer: PictureLayer, painted: f32, color: Color| PictureLayer {
+            bounds: SizeF::new(400.0, 100.0),
+            display_list: solid(painted, 100.0, color),
+            ..layer
+        };
+        let content = wide(
+            layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0)),
+            400.0,
+            Color::rgb(0, 128, 0),
+        );
+        let mut mask = wide(
+            layer_in(&mut trees, 2, 0.0, 1, Color::BLACK),
+            100.0,
+            Color::BLACK,
+        );
+        mask.properties.blend_mode = BlendMode::DstIn;
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(400, 400), 1.0, LocalSurfaceId::default());
+        host.set_layers(vec![content, mask], trees);
+        host.composite();
+        let frame = frames.lock().unwrap().last().unwrap().clone();
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes: {:?}", frame.render_pass_list);
+        };
+        assert!(
+            states(root)
+                .iter()
+                .all(|s| s.blend_mode == BlendMode::SrcOver)
+        );
+        let masked: Vec<&protocol::viz::DrawQuad> = surface
+            .quad_list
+            .iter()
+            .filter(|q| {
+                surface.shared_quad_state_list[q.shared_quad_state].blend_mode == BlendMode::DstIn
+            })
+            .collect();
+        // Front to back: the mask's first, over the content's.
+        assert_eq!(
+            surface.shared_quad_state_list[surface.quad_list[0].shared_quad_state].blend_mode,
+            BlendMode::DstIn
+        );
+        assert!(
+            masked
+                .iter()
+                .any(|q| matches!(q.material, Material::SolidColor { color } if color.a == 0)),
+            "{masked:?}"
+        );
+        assert!(
+            masked
+                .iter()
+                .any(|q| !matches!(q.material, Material::SolidColor { color } if color.a == 0))
+        );
+        assert_eq!(frame.check(false), Ok(()));
     }
 
     /// An effect with `filter` around what is in it, in the document's
@@ -5916,6 +5987,7 @@ mod tests {
                 transform: TransformNodeId(0),
                 rect: Some(rect),
                 radii: Default::default(),
+                paths: None,
             });
         }
         let mut faded = effect(0, 0.5, Some(Opacity));
@@ -5966,6 +6038,7 @@ mod tests {
                 transform: TransformNodeId(0),
                 rect: Some(rrect.rect),
                 radii: rrect.radii,
+                paths: None,
             });
         }
         let mut rounded = effect(0, 1.0, Some(RoundedCorner));
@@ -6008,6 +6081,7 @@ mod tests {
             transform: TransformNodeId(1),
             rect: Some(clip),
             radii: Default::default(),
+            paths: None,
         });
         let mut synthesized = effect(0, 1.0, Some(ClipAxisAlignment));
         synthesized.transform = TransformNodeId(1);
@@ -6157,6 +6231,7 @@ mod tests {
             transform: TransformNodeId(1),
             rect: Some(cut),
             radii: Default::default(),
+            paths: None,
         });
         let mut faded = effect(0, 0.5, Some(Opacity));
         faded.transform = TransformNodeId(1);

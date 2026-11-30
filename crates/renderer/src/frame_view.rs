@@ -1192,6 +1192,7 @@ impl FrameView {
                     &artifact,
                     &painted.trees,
                     self.document_size,
+                    &layers,
                     &region,
                     &attribution,
                     &sticky_boxes,

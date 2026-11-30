@@ -178,6 +178,9 @@ pub struct SharedQuadState {
     /// only what is inside its curves, anti-aliased.
     pub rounded_clip: Option<RRectF>,
     pub opacity: f32,
+    /// How the quads are combined with what is under them in the pass
+    /// (`viz::SharedQuadState::blend_mode`).
+    pub blend_mode: BlendMode,
 }
 
 impl Default for SharedQuadState {
@@ -188,8 +191,21 @@ impl Default for SharedQuadState {
             clip_rect: None,
             rounded_clip: None,
             opacity: 1.0,
+            blend_mode: BlendMode::SrcOver,
         }
     }
+}
+
+/// How a quad is combined with what is under it (`SkBlendMode`: those
+/// machopo draws with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BlendMode {
+    /// Over it (`kSrcOver`).
+    #[default]
+    SrcOver,
+    /// What is under it kept only as much as the quad covers it (`kDstIn`):
+    /// a mask layer's, last in the render surface of a `clip-path`.
+    DstIn,
 }
 
 /// `viz::DrawQuad` material.
@@ -419,6 +435,11 @@ pub enum InvalidFrameSinkMsg {
     /// A render pass with more than [`MAX_FILTERS`], or one of numbers Viz
     /// can't draw with (not finite, a negative blur).
     Filters,
+    /// A quad of the root pass blended other than over what is under it:
+    /// a client's root pass may be merged into the pass embedding it, where
+    /// a mask would cut away what the embedder drew (a mask layer is in a
+    /// render surface of its own).
+    RootBlendMode,
     /// A quad drawing a render pass that isn't before its own in the list
     /// (none of that id, itself, or one after it: Chromium's
     /// `ResolvedFrameData` refuses a frame so, which also keeps a pass from
@@ -469,6 +490,13 @@ impl CompositorFrame {
         }
         if states > MAX_QUADS.saturating_add(1) {
             return Err(InvalidFrameSinkMsg::TooManySharedQuadStates);
+        }
+        if root
+            .shared_quad_state_list
+            .iter()
+            .any(|state| state.blend_mode != BlendMode::SrcOver)
+        {
+            return Err(InvalidFrameSinkMsg::RootBlendMode);
         }
         let mut resources = std::collections::HashSet::with_capacity(self.resource_list.len());
         for resource in &self.resource_list {
@@ -1026,6 +1054,26 @@ mod tests {
             .shared_quad_state_list
             .push(SharedQuadState::default());
         refused(&frame, InvalidFrameSinkMsg::TooManySharedQuadStates);
+    }
+
+    /// A mask (a quad blended `DstIn`) is only in a pass that isn't the
+    /// root: one the root's could cut away what the frame's embedder drew.
+    #[test]
+    fn a_mask_is_in_a_pass_not_the_roots() {
+        let masked = |root: bool| {
+            let mut frame = page();
+            let mut pass = pass_of(2, 1, Vec::new());
+            pass.shared_quad_state_list[0].blend_mode = BlendMode::DstIn;
+            frame.render_pass_list.insert(0, pass);
+            if root {
+                let last = frame.render_pass_list.len() - 1;
+                frame.render_pass_list[last].shared_quad_state_list[0].blend_mode =
+                    BlendMode::DstIn;
+            }
+            frame
+        };
+        assert_eq!(masked(false).check(false), Ok(()));
+        refused(&masked(true), InvalidFrameSinkMsg::RootBlendMode);
     }
 
     /// A pass's filters are so many at most, of numbers Viz can draw with:

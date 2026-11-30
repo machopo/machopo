@@ -8,7 +8,7 @@
 
 use base::numerics::f32_from_f64;
 
-use crate::{Path, PathElement, PointF, RectF, SizeF, Transform};
+use crate::{Path, PathElement, PointF, RRectF, RectF, SizeF, Transform};
 
 /// Skia's `SK_ScalarNearlyZero`, the tolerance of `SkScalarNearlyEqual`.
 const NEARLY_ZERO: f32 = 1.0 / 4096.0;
@@ -244,6 +244,7 @@ impl Path {
     pub fn add_path(&mut self, other: &Path, transform: &Transform) {
         let mut other = other.clone();
         other.transform(transform);
+        self.round_rect = None;
         self.elements.extend(other.elements);
     }
 
@@ -251,6 +252,18 @@ impl Path {
     /// affine map leaves conic weights as they are). A segment before
     /// any move starts at the origin, which is mapped too.
     pub fn transform(&mut self, transform: &Transform) {
+        // A rect moved or scaled (by more than nothing, unflipped) is one.
+        let [a, b, c, d, ..] = transform.0;
+        self.round_rect = self
+            .round_rect
+            .take()
+            .filter(|_| b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0)
+            .map(|rrect| {
+                Box::new(RRectF {
+                    rect: transform.map_rect(rrect.rect),
+                    radii: rrect.radii.map(|r| SizeF::new(r.width * a, r.height * d)),
+                })
+            });
         let first = self
             .elements
             .iter()
@@ -415,7 +428,18 @@ impl Path {
     /// `p1`, from `p0` toward `(p1.x, p0.y)` (`addRect` of
     /// `SkRect::MakeLTRB`, unsorted, clockwise from index 0).
     pub fn add_rect(&mut self, p0: PointF, p1: PointF) {
+        let alone = self.is_empty();
         self.add_rect_from(rect_corners(p0.x, p0.y, p1.x, p1.y), true, 0);
+        if alone {
+            let (x0, x1) = (p0.x.min(p1.x), p0.x.max(p1.x));
+            let (y0, y1) = (p0.y.min(p1.y), p0.y.max(p1.y));
+            self.round_rect = Some(Box::new(RRectF::from_rect(RectF::new(
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+            ))));
+        }
     }
 
     fn add_rect_from(&mut self, corners: [PointF; 4], clockwise: bool, start: usize) {
@@ -434,6 +458,7 @@ impl Path {
     /// `<circle>` and `<ellipse>`), bottom (2) or left (3), clockwise or
     /// not.
     pub fn add_oval(&mut self, rect: RectF, clockwise: bool, start: usize) {
+        let alone = self.is_empty();
         self.add_oval_from(
             rect.x,
             rect.y,
@@ -442,6 +467,11 @@ impl Path {
             clockwise,
             start,
         );
+        if alone {
+            let (left, right) = (rect.x.min(rect.right()), rect.x.max(rect.right()));
+            let (top, bottom) = (rect.y.min(rect.bottom()), rect.y.max(rect.bottom()));
+            self.round_rect = Some(Box::new(oval(left, top, right, bottom)));
+        }
     }
 
     fn add_oval_from(
@@ -501,11 +531,23 @@ impl Path {
         } else {
             fit_radii(right - left, bottom - top, radii)
         };
+        let alone = self.is_empty();
         let radii = match shape {
             RoundRect::Rect => {
-                return self.add_rect_from(rect_corners(left, top, right, bottom), clockwise, 0);
+                self.add_rect_from(rect_corners(left, top, right, bottom), clockwise, 0);
+                if alone {
+                    let rect = RectF::new(left, top, right - left, bottom - top);
+                    self.round_rect = Some(Box::new(RRectF::from_rect(rect)));
+                }
+                return;
             }
-            RoundRect::Oval => return self.add_oval_from(left, top, right, bottom, clockwise, 0),
+            RoundRect::Oval => {
+                self.add_oval_from(left, top, right, bottom, clockwise, 0);
+                if alone {
+                    self.round_rect = Some(Box::new(oval(left, top, right, bottom)));
+                }
+                return;
+            }
             RoundRect::Rounded(radii) => radii,
         };
         // `SkPath_RRectPointIterator`: where each corner's curve meets the
@@ -553,6 +595,20 @@ impl Path {
             }
         }
         self.close();
+        if alone {
+            let rect = RectF::new(left, top, right - left, bottom - top);
+            self.round_rect = Some(Box::new(RRectF { rect, radii }));
+        }
+    }
+}
+
+/// The ellipse from `left`, `top` to `right`, `bottom` as a rounded rect:
+/// each corner's radii half its sides.
+fn oval(left: f32, top: f32, right: f32, bottom: f32) -> RRectF {
+    let (width, height) = (right - left, bottom - top);
+    RRectF {
+        rect: RectF::new(left, top, width, height),
+        radii: [SizeF::new(width / 2.0, height / 2.0); 4],
     }
 }
 

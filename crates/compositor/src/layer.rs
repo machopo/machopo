@@ -140,6 +140,10 @@ pub struct LayerProperties {
     /// views (Chromium's browser layer tree orders a popup's layer with
     /// the web contents' as siblings).
     pub over_surfaces: bool,
+    /// How its quads are combined with what is under them in its pass:
+    /// a mask layer's keep only what it covers (cc's `Layer::blend_mode`,
+    /// `SkBlendMode::kDstIn` for Blink's synthesized clip's mask layer).
+    pub blend_mode: protocol::viz::BlendMode,
 }
 
 /// `cc::SurfaceLayer`: shows another client's surface, as the browser's

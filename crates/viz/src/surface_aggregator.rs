@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
-    CompositorFrame, CompositorRenderPass, DrawQuad, FilterOperation, FrameSinkId, LocalSurfaceId,
-    Material, RenderPassId, ResourceId, SharedQuadState, TransferableResource,
+    BlendMode, CompositorFrame, CompositorRenderPass, DrawQuad, FilterOperation, FrameSinkId,
+    LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, TransferableResource,
 };
 
 use crate::display::SharedImageHandle;
@@ -405,6 +405,7 @@ impl SurfaceAggregator {
                 clip_rect: quad_clip,
                 rounded_clip: quad_rounded,
                 opacity: quad_opacity,
+                blend_mode: state.blend_mode,
             };
             match quad.material {
                 Material::Surface {
@@ -450,6 +451,7 @@ impl SurfaceAggregator {
                         clip_rect: surface_clip,
                         rounded_clip: quad_rounded,
                         opacity: quad_opacity,
+                        blend_mode: BlendMode::SrcOver,
                     };
                     let child = child.and_then(|child| Some((child, child.root_pass()?)));
                     match child {
@@ -1224,6 +1226,47 @@ mod tests {
         let (again, _) = ids(&mut aggregator, &manager);
         assert_eq!(again[0], browsers);
         assert_ne!(again[1], tabs);
+    }
+
+    /// A client's pass keeps its quads' blend modes (a mask layer's
+    /// `DstIn`), when copied as a pass of its own.
+    #[test]
+    fn a_clients_pass_keeps_its_masks() {
+        let mut manager = SurfaceManager::default();
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(
+                vec![surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0))],
+                vec![],
+                Color::WHITE,
+            ),
+        );
+        let small = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let mut tab = frame(vec![draws(5, small)], vec![], GREEN);
+        let mut masked = render_pass(5, small, vec![solid(RED, small)]);
+        masked.shared_quad_state_list[0].blend_mode = BlendMode::DstIn;
+        tab.render_pass_list.insert(0, masked);
+        submit(&mut manager, TAB, tab);
+        let mut aggregator = SurfaceAggregator::default();
+        let frame = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let blends: Vec<Vec<BlendMode>> = frame
+            .render_pass_list
+            .iter()
+            .map(|p| {
+                p.shared_quad_state_list
+                    .iter()
+                    .map(|s| s.blend_mode)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(blends[0], [BlendMode::DstIn]);
+        assert!(
+            blends[1..]
+                .iter()
+                .flatten()
+                .all(|b| *b == BlendMode::SrcOver)
+        );
     }
 
     /// A client's pass keeps its filters; a surface's pass of its own, and

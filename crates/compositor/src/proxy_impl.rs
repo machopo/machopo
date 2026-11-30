@@ -1365,6 +1365,7 @@ mod tests {
             transform: TransformNodeId(0),
             rect: Some(RectF::new(0.0, 20.0, 100.0, 50.0)),
             radii: Default::default(),
+            paths: None,
         });
         trees.scroll.push(ScrollTreeNode {
             parent: None,
@@ -1957,6 +1958,7 @@ mod tests {
             transform: TransformNodeId(1),
             rect: Some(RectF::new(0.0, 100.0, 100.0, 40.0)),
             radii: Default::default(),
+            paths: None,
         });
         trees.scroll.push(ScrollTreeNode {
             parent: Some(crate::ScrollNodeId(0)),

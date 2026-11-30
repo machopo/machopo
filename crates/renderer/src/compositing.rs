@@ -14,10 +14,11 @@ use compositor::{
     PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId, ScrollTreeNode,
     StickyPositionConstraint, StickyRegions, TextureLayer, TransformNode, TransformNodeId,
 };
-use compositor_paint::DisplayItemList;
+use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::{Color, SizeF};
 use layout::{StickyConstraints, StickyKey};
 use paint::{PaintArtifact, PaintedLayer};
+use protocol::viz::BlendMode;
 
 /// Which layer is which from one paint to the next: what moves it (its
 /// container and sticky box, or none for the document's own) and how many
@@ -48,7 +49,15 @@ pub(crate) struct PaintArtifactCompositor {
     /// The biggest canvas that is a layer of its own: the texture Viz
     /// takes (smaller in tests).
     max_texture_size: u32,
+    /// The mask layers of the path clips the compositor draws, by clip:
+    /// each keeps its id, and its display list, while its paths and bounds
+    /// are the same (nothing to raster again).
+    masks: HashMap<paint::ClipNodeId, Mask>,
 }
+
+/// A path clip's mask layer: its id, the paths and bounds it was made of,
+/// and its display list.
+type Mask = (LayerId, Arc<[gfx::Path]>, gfx::RectF, Arc<DisplayItemList>);
 
 impl Default for PaintArtifactCompositor {
     fn default() -> Self {
@@ -56,6 +65,7 @@ impl Default for PaintArtifactCompositor {
             layers: HashMap::new(),
             canvases: HashMap::new(),
             max_texture_size: protocol::viz::MAX_TEXTURE_SIZE,
+            masks: HashMap::new(),
         }
     }
 }
@@ -67,7 +77,8 @@ pub(crate) type CanvasSnapshot<'a> = &'a dyn Fn(gfx::NodeId) -> Option<(gfx::Ima
 impl PaintArtifactCompositor {
     /// The layers of `artifact` (painted with the composited containers
     /// unscrolled), in paint order, and the trees they are in, with the
-    /// containers that are layers in the scroll tree, the main thread's
+    /// containers that are layers (`composited`, by scroll node, as the
+    /// regions were made with) in the scroll tree, the main thread's
     /// scroll hit test `region` and the frames' `attribution` for input.
     /// The first layer is the document's own, opaque. A layer that was
     /// there last time keeps its id, and says what to raster again; a new
@@ -84,23 +95,26 @@ impl PaintArtifactCompositor {
         artifact: &Arc<PaintArtifact>,
         trees: &paint::PropertyTrees,
         document: SizeF,
+        composited: &[bool],
         region: &paint::ScrollHitTestRegion,
         attribution: &paint::FrameAttributionRegion,
         sticky: &StickyBoxes,
         canvases: CanvasSnapshot<'_>,
     ) -> (Vec<Layer>, PropertyTrees) {
-        let pending = paint::layerize(artifact, trees, document, self.max_texture_size);
+        let pending =
+            paint::layerize_with(artifact, trees, document, self.max_texture_size, composited);
         let effects = paint::composited_effects(trees, &pending);
-        let mut manager = PropertyTreeManager::new(trees, sticky, artifact.device_scale_factor);
+        let mut manager =
+            PropertyTreeManager::new(trees, composited, sticky, artifact.device_scale_factor);
         manager.scroll_tree(region);
         manager.frame_attribution(attribution);
         let mut seen: HashMap<(Option<gfx::NodeId>, Option<StickyKey>), usize> = HashMap::new();
         let mut last = std::mem::take(&mut self.layers);
         let mut last_canvases = std::mem::take(&mut self.canvases);
-        let layers = pending
-            .iter()
-            .enumerate()
-            .filter_map(|(index, layer)| {
+        let mut last_masks = std::mem::take(&mut self.masks);
+        let mut layers = Vec::with_capacity(pending.len());
+        for (index, layer) in pending.iter().enumerate() {
+            let built = (|| {
                 let bounds = layer.bounds;
                 let properties = LayerProperties {
                     transform: manager.transform(layer.transform(trees)),
@@ -109,6 +123,7 @@ impl PaintArtifactCompositor {
                     origin: gfx::PointF::new(bounds.x, bounds.y),
                     fixed: layer.fixed,
                     over_surfaces: false,
+                    blend_mode: BlendMode::SrcOver,
                 };
                 if let Some(canvas) = layer.canvas {
                     let (snapshot, opaque) = canvases(canvas.element)?;
@@ -169,11 +184,108 @@ impl PaintArtifactCompositor {
                     background_color: Color::WHITE,
                     properties,
                 }))
-            })
-            .collect();
+            })();
+            layers.extend(built);
+            // The masks of the path clips' effects that end with it, the
+            // innermost first: each last in its effect (Blink's
+            // `EmitClipMaskLayer`).
+            let chain = effects.get(index).map_or(&[][..], |e| &e[..]);
+            let next = effects
+                .get(index.saturating_add(1))
+                .map_or(&[][..], |e| &e[..]);
+            let common = chain.iter().zip(next).take_while(|(a, b)| a == b).count();
+            for at in (common..chain.len()).rev() {
+                let Some(&paint::CompositedEffect::ClipPath(clip)) = chain.get(at) else {
+                    continue;
+                };
+                let effect = manager.effect(chain.get(..=at).unwrap_or_default());
+                layers.push(self.mask_layer(
+                    trees,
+                    &mut manager,
+                    clip,
+                    effect,
+                    &mut last_masks,
+                    artifact.device_scale_factor,
+                ));
+            }
+        }
         #[cfg(debug_assertions)]
         manager.check_sticky_offsets();
         (layers, manager.out)
+    }
+
+    /// The mask layer of path clip `clip`, last in its effect `effect`
+    /// (Blink's `SynthesizedClip`): its paths filled, as paint clips to
+    /// them (the same anti-aliased edges), in the clip's space, over their
+    /// bounds made whole device pixels; blended `DstIn`, so that the
+    /// render surface keeps only what they cover. The one in `last` of the
+    /// same paths and bounds goes on, nothing to raster again.
+    fn mask_layer(
+        &mut self,
+        trees: &paint::PropertyTrees,
+        manager: &mut PropertyTreeManager<'_>,
+        clip: paint::ClipNodeId,
+        effect: EffectNodeId,
+        last: &mut HashMap<paint::ClipNodeId, Mask>,
+        device_scale_factor: f32,
+    ) -> Layer {
+        let node = &trees.clip[clip.0];
+        let paths = node.paths.clone().unwrap_or_else(|| Arc::from([]));
+        let rect = node.rect.unwrap_or_default();
+        let dsf = device_scale_factor;
+        let (x0, y0) = ((rect.x * dsf).floor() / dsf, (rect.y * dsf).floor() / dsf);
+        let (x1, y1) = (
+            (rect.right() * dsf).ceil() / dsf,
+            (rect.bottom() * dsf).ceil() / dsf,
+        );
+        let bounds = gfx::RectF::new(x0, y0, x1 - x0, y1 - y0);
+        let (id, invalidation, display_list) = match last.remove(&clip) {
+            Some((id, was, at, list)) if was == paths && at == bounds => {
+                (id, Some(Arc::from([])), list)
+            }
+            _ => {
+                let mut list = DisplayItemList::new();
+                list.push_op(PaintOp::Translate {
+                    dx: -bounds.x,
+                    dy: -bounds.y,
+                });
+                list.push_op(match &paths[..] {
+                    [path] => PaintOp::ClipPath {
+                        path: path.clone(),
+                        anti_alias: true,
+                    },
+                    paths => PaintOp::ClipPaths {
+                        paths: paths.to_vec(),
+                        anti_alias: true,
+                    },
+                });
+                list.push_op(PaintOp::DrawColor {
+                    color: Color::BLACK,
+                    blend_mode: compositor_paint::BlendMode::SrcOver,
+                });
+                list.finalize();
+                (LayerId::next(), None, Arc::new(list))
+            }
+        };
+        self.masks
+            .insert(clip, (id, paths, bounds, display_list.clone()));
+        Layer::Picture(PictureLayer {
+            id,
+            invalidation,
+            bounds: SizeF::new(bounds.width, bounds.height),
+            display_list,
+            contents_opaque: false,
+            background_color: Color::TRANSPARENT,
+            properties: LayerProperties {
+                transform: manager.transform(node.transform),
+                clip: manager.clip(clip),
+                effect,
+                origin: gfx::PointF::new(bounds.x, bounds.y),
+                fixed: trees.is_fixed(node.transform),
+                over_surfaces: false,
+                blend_mode: BlendMode::DstIn,
+            },
+        })
     }
 
     /// The layer the canvas `element` is, if the last update made it one.
@@ -228,10 +340,11 @@ struct PropertyTreeManager<'a> {
 impl<'a> PropertyTreeManager<'a> {
     fn new(
         paint: &'a paint::PropertyTrees,
+        composited: &[bool],
         sticky: &'a StickyBoxes,
         device_scale_factor: f32,
     ) -> Self {
-        let composited = paint::composited_scrollers(paint);
+        let composited = composited.to_vec();
         let scrolls = paint
             .scroll_nodes()
             .filter(|(id, _)| composited[id.0])
@@ -468,6 +581,16 @@ impl<'a> PropertyTreeManager<'a> {
                         render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
                     }
                 }
+                // Its quad cut to the clip's bounds; its mask layer, last in
+                // it, cuts what is in it to the paths.
+                paint::CompositedEffect::ClipPath(id) => EffectNode {
+                    parent: Some(parent),
+                    transform: self.transform(paint.clip[id.0].transform),
+                    clip: self.clip(id),
+                    opacity: 1.0,
+                    filter: None,
+                    render_surface_reason: Some(RenderSurfaceReason::ClipPath),
+                },
                 // Its quad cut to the clip.
                 paint::CompositedEffect::RoundedCorner(id) => EffectNode {
                     parent: Some(parent),
@@ -492,7 +615,6 @@ impl<'a> PropertyTreeManager<'a> {
             return out;
         }
         let node = &self.paint.clip[id.0];
-        debug_assert!(node.paths.is_none(), "nothing under a path clip is a layer");
         let parent = self.clip(node.parent.expect("only the root has no parent"));
         let transform = self.transform(node.transform);
         let out = ClipNodeId(self.out.clip.len());
@@ -501,6 +623,7 @@ impl<'a> PropertyTreeManager<'a> {
             transform,
             rect: node.rect,
             radii: node.radii,
+            paths: node.paths.clone(),
         });
         self.clips.insert(id, out);
         out
@@ -559,12 +682,6 @@ fn sticky_region(
 mod tests {
     use super::*;
 
-    /// Lays out and paints `html` at 400x300, unscrolled, and turns it into
-    /// the compositor's trees, as `FrameView` does.
-    fn compositor_trees(html: &str) -> PropertyTrees {
-        compose(&mut PaintArtifactCompositor::default(), html).1
-    }
-
     /// `html` laid out, painted and turned into layers by `compositor`.
     fn compose(
         compositor: &mut PaintArtifactCompositor,
@@ -601,6 +718,20 @@ mod tests {
         html: &str,
         painted: CanvasSnapshot<'_>,
         canvases: CanvasSnapshot<'_>,
+    ) -> (Vec<Layer>, PropertyTrees) {
+        compose_layers(compositor, html, painted, canvases, None)
+    }
+
+    /// [`compose_with`], the containers that are layers `layers` (by scroll
+    /// node) if given, else as paint has them: one with something to
+    /// scroll that isn't, which no CSS makes now but one scaled to nothing
+    /// (seen nowhere), is hit-tested on the main thread.
+    fn compose_layers(
+        compositor: &mut PaintArtifactCompositor,
+        html: &str,
+        painted: CanvasSnapshot<'_>,
+        canvases: CanvasSnapshot<'_>,
+        layers: Option<Vec<bool>>,
     ) -> (Vec<Layer>, PropertyTrees) {
         let (mut tree, _) = crate::testing::box_tree(html);
         let viewport = SizeF::new(400.0, 300.0);
@@ -640,7 +771,7 @@ mod tests {
             gfx::PointF::new(0.0, 0.0),
             None,
         );
-        let composited = paint::composited_scrollers(&pre.trees);
+        let composited = layers.unwrap_or_else(|| paint::composited_scrollers(&pre.trees));
         let artifact = Arc::new(paint::paint(&view, &pre, size, &Painted(painted)));
         let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
         let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
@@ -648,6 +779,7 @@ mod tests {
             &artifact,
             &pre.trees,
             size,
+            &composited,
             &region,
             &attribution,
             &sticky,
@@ -722,16 +854,21 @@ mod tests {
     /// outer one's node, or the trees'.
     #[test]
     fn the_scroll_tree_has_the_containers_that_are_layers_and_their_regions() {
-        let trees = compositor_trees(
+        // The first box and the box in the outer one not layers.
+        let (_, trees) = compose_layers(
+            &mut PaintArtifactCompositor::default(),
             "<style>html, body { margin: 0 } .layer { width: 200px; height: 100px; overflow: auto }</style>
-             <div style='width: 100px; height: 50px; overflow: auto; clip-path: inset(0)'><div style='height: 300px'></div></div>
+             <div style='width: 100px; height: 50px; overflow: auto'><div style='height: 300px'></div></div>
              <div class=layer id=outer>
                <div style='overflow: auto'>
                  <div class=layer id=inner><div style='height: 300px'></div></div>
                </div>
-               <div style='width: 100px; height: 50px; overflow: auto; clip-path: inset(0)'><div style='height: 300px'></div></div>
+               <div style='width: 100px; height: 50px; overflow: auto'><div style='height: 300px'></div></div>
                <div style='height: 300px'></div>
              </div>",
+            &|_| None,
+            &|_| None,
+            Some(vec![false, true, false, true, false]),
         );
         let parents: Vec<_> = trees.scroll.iter().map(|node| node.parent).collect();
         assert_eq!(parents, [None, Some(ScrollNodeId(0))], "outer, then inner");
@@ -858,6 +995,69 @@ mod tests {
             .filter(|l| l.properties.effect == EffectNodeId(1))
             .count();
         assert_eq!(in_filter, 2, "the scroller's background and content");
+    }
+
+    /// A path clip around layers is the compositor's: an effect
+    /// synthesized at it (`ClipPath`, its clip the path's), and a mask
+    /// layer of its paths last in it, blended `DstIn`, in the clip's
+    /// space over their bounds; painted again the same, the same layer,
+    /// nothing to raster again. In a fixed box, the mask is fixed too.
+    #[test]
+    fn a_path_clips_mask_layer_is_last_in_its_effect() {
+        let page = |position: &str| {
+            format!(
+                "<style>html, body {{ margin: 0 }}</style>
+                 <div style='{position}; left: 10px; top: 20px; width: 100px; height: 50px; overflow: auto;
+                             background-color: yellow; clip-path: polygon(0 0, 100% 0, 0 100%)'>
+                   <div style='height: 300px; background-color: green'></div>
+                 </div>"
+            )
+        };
+        let mut compositor = PaintArtifactCompositor::default();
+        let (layers, trees) = compose(&mut compositor, &page("position: absolute"));
+        let masks: Vec<usize> = (0..layers.len())
+            .filter(|&at| layers[at].properties.blend_mode == BlendMode::DstIn)
+            .collect();
+        assert_eq!(masks, [layers.len() - 1], "last");
+        let mask = &layers[masks[0]];
+        let effect = &trees.effect[mask.properties.effect.0];
+        assert_eq!(
+            effect.render_surface_reason,
+            Some(RenderSurfaceReason::ClipPath)
+        );
+        assert_eq!(effect.clip, mask.properties.clip);
+        assert!(trees.clip[effect.clip.0].paths.is_some());
+        // The scroller's content and the mask (its background is in the
+        // page's layer, which paint cuts to the paths itself).
+        let in_effect = layers
+            .iter()
+            .filter(|l| l.properties.effect == mask.properties.effect)
+            .count();
+        assert_eq!(in_effect, 2);
+        assert_eq!(mask.bounds, SizeF::new(100.0, 50.0));
+        assert_eq!(mask.properties.origin, gfx::PointF::new(10.0, 20.0));
+        assert!(!mask.contents_opaque && !mask.properties.fixed);
+        let (id, list) = (mask.id, mask.display_list.clone());
+
+        let (again, _) = compose(&mut compositor, &page("position: absolute"));
+        let mask = again.last().unwrap();
+        assert_eq!(mask.id, id);
+        assert!(Arc::ptr_eq(&mask.display_list, &list));
+        assert_eq!(mask.invalidation.as_deref(), Some(&[][..]));
+
+        let (fixed, _) = compose(&mut compositor, &page("position: fixed"));
+        let mask = fixed.last().unwrap();
+        assert_eq!(mask.properties.blend_mode, BlendMode::DstIn);
+        assert!(mask.properties.fixed);
+
+        // Bounds of half pixels: the mask over the whole pixels around.
+        let (half, _) = compose(
+            &mut compositor,
+            &page("position: absolute").replace("left: 10px", "left: 10.5px"),
+        );
+        let mask = half.last().unwrap();
+        assert_eq!(mask.properties.origin, gfx::PointF::new(10.0, 20.0));
+        assert_eq!(mask.bounds, SizeF::new(101.0, 50.0));
     }
 
     fn canvas_page(style: &str) -> String {
@@ -990,19 +1190,30 @@ mod tests {
     /// its space.
     #[test]
     fn a_sticky_boxs_node_has_its_constraints() {
-        let (layers, trees) = compose(
+        // The container in the outer box not a layer.
+        let (layers, trees) = compose_layers(
             &mut PaintArtifactCompositor::default(),
             "<style>html, body { margin: 0 }</style>
              <div style='height: 50px'></div>
              <div style='position: sticky; top: 0; height: 100px; background: green'>
                <div style='height: 20px'></div>
                <div style='position: sticky; top: 5px; height: 20px; background: blue'></div>
-               <div style='width: 50px; height: 40px; overflow: auto; clip-path: inset(0)'>
+               <div style='width: 50px; height: 40px; overflow: auto'>
                  <div style='height: 100px'></div>
                </div>
              </div>
              <div style='height: 2000px'></div>",
+            &|_| None,
+            &|_| None,
+            Some(vec![false]),
         );
+        let layers: Vec<PictureLayer> = layers
+            .into_iter()
+            .map(|layer| match layer {
+                Layer::Picture(layer) => layer,
+                Layer::Texture(_) => panic!("no canvas here"),
+            })
+            .collect();
         let sticky: Vec<(TransformNodeId, StickyPositionConstraint)> = trees
             .transform
             .iter()

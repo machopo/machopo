@@ -684,7 +684,7 @@ fn filters_are_layers_cut_by_the_clips_around_them() {
         "<style>html, body { margin: 0 }</style>
          <div style='overflow: hidden; height: 50px'>
            <div style='height: 10px; background-color: blue; opacity: 0.5; transform: scale(2);
-                       clip-path: inset(1px); filter: invert(1) drop-shadow(red 1px 2px 6px)'></div>
+                       clip-path: polygon(1px 1px, 99% 1px, 99% 99%, 1px 99%); filter: invert(1) drop-shadow(red 1px 2px 6px)'></div>
          </div>",
         VIEWPORT,
     );
@@ -1726,7 +1726,7 @@ fn paint_containment_cuts_without_scrolling() {
 #[test]
 fn clip_paths_and_clips_are_clip_nodes() {
     let html = "<style>html, body { margin: 0 } div { width: 100px; height: 100px; background-color: green }</style>
-         <div style='clip-path: inset(10px 20px)'></div>
+         <div style='clip-path: polygon(20px 10px, 80px 10px, 80px 90px, 20px 90px)'></div>
          <div style='position: absolute; top: 100px; clip: rect(5px, auto, 50px, 10px)'></div>
          <div style='margin-top: 100px; clip: rect(5px, auto, 50px, 10px)'></div>";
     let (pre, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());
@@ -1755,6 +1755,46 @@ fn clip_paths_and_clips_are_clip_nodes() {
     assert_eq!(paths, [Some(RectF::new(20.0, 10.0, 60.0, 80.0))]);
 }
 
+/// A `clip-path` that is a rect, an oval or a rounded rect alone
+/// (`inset()`, `circle()`, `ellipse()`) is a clip node of it, rounded, with
+/// no path: drawn as a rounded clip, and the compositor's rounded clip
+/// where a layer is under it; one of another shape (a polygon), a path.
+#[test]
+fn a_clip_path_of_a_rounded_rect_alone_is_a_rounded_clip() {
+    let clip = |clip_path: &str| {
+        let html = format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='width: 100px; height: 80px; background-color: green; clip-path: {clip_path}'></div>"
+        );
+        let (pre, artifact, _) = paint_html_with(&html, &Default::default(), 1.0, &());
+        let node = pre
+            .trees
+            .clip
+            .iter()
+            .find(|c| c.rect.is_some())
+            .cloned()
+            .expect("the clip-path's");
+        let list = paint::to_display_list(&artifact, &pre.trees);
+        let rounded = list
+            .ops()
+            .iter()
+            .any(|op| matches!(op, PaintOp::ClipRRect { .. }));
+        (node.rrect().unwrap(), node.paths.is_some(), rounded)
+    };
+    let (rrect, paths, rounded) = clip("inset(10px 20px round 5px)");
+    assert_eq!(rrect.rect, RectF::new(20.0, 10.0, 60.0, 60.0));
+    assert_eq!(rrect.radii, [gfx::SizeF::new(5.0, 5.0); 4]);
+    assert!(!paths && rounded);
+    let (rrect, paths, _) = clip("circle(20px at 50px 40px)");
+    assert_eq!(rrect.rect, RectF::new(30.0, 20.0, 40.0, 40.0));
+    assert_eq!(rrect.radii, [gfx::SizeF::new(20.0, 20.0); 4]);
+    assert!(!paths);
+    let (rrect, paths, rounded) = clip("inset(10px)");
+    assert!(rrect.is_rect() && !paths && !rounded);
+    let (_, paths, _) = clip("polygon(0 0, 100% 0, 0 100%)");
+    assert!(paths);
+}
+
 /// A `<clipPath>` of several shapes is one clip node of all their paths,
 /// drawn as their union; the one its own `clip-path` names, another.
 #[test]
@@ -1762,7 +1802,7 @@ fn a_clip_path_element_of_shapes_is_their_union() {
     let html = "<style>html, body { margin: 0 }</style>
          <svg width=0 height=0 style='position: absolute'>
            <clipPath id=c clip-path='url(#d)'><rect width=10 height=10 /><rect x=20 width=10 height=10 /></clipPath>
-           <clipPath id=d><rect width=25 height=5 /></clipPath>
+           <clipPath id=d><polygon points='0,0 25,0 25,5 0,5' /></clipPath>
          </svg>
          <div style='width: 100px; height: 100px; background-color: green; clip-path: url(#c)'></div>";
     let (pre, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());

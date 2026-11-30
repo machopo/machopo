@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gfx::Size;
 use protocol::SharedBuffer;
-use protocol::viz::MAX_TEXTURE_SIZE;
+use protocol::viz::{BlendMode, MAX_TEXTURE_SIZE};
 
 use crate::display::Pixels;
 use crate::wgpu_renderer::{SHADER, UploadedResource, Vertex};
@@ -144,7 +144,7 @@ pub(crate) struct GpuContext {
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
     /// The quads' pipeline for each output format drawn to.
-    pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    pipelines: Mutex<HashMap<(wgpu::TextureFormat, BlendMode), wgpu::RenderPipeline>>,
     /// 1x1 opaque white, used for solid color quads.
     pub(crate) white: UploadedResource,
     /// Held by whoever submits, and by a renderer while it configures its
@@ -586,11 +586,31 @@ impl GpuContext {
         self.lost.store(true, Ordering::Release);
     }
 
-    /// The quads' pipeline for drawing to `format`.
-    pub(crate) fn pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    /// The quads' pipeline for drawing to `format`, combined with what is
+    /// there by `blend`: over it (premultiplied), or keeping it as much as
+    /// a quad covers it (`DstIn`: what is there times the quad's alpha).
+    pub(crate) fn pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+        blend: BlendMode,
+    ) -> wgpu::RenderPipeline {
+        let blend_state = match blend {
+            BlendMode::SrcOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            BlendMode::DstIn => {
+                let keep = wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::SrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                };
+                wgpu::BlendState {
+                    color: keep,
+                    alpha: keep,
+                }
+            }
+        };
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         pipelines
-            .entry(format)
+            .entry((format, blend))
             .or_insert_with(|| {
                 self.device
                     .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -623,7 +643,7 @@ impl GpuContext {
                             compilation_options: Default::default(),
                             targets: &[Some(wgpu::ColorTargetState {
                                 format,
-                                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                                blend: Some(blend_state),
                                 write_mask: wgpu::ColorWrites::ALL,
                             })],
                         }),
