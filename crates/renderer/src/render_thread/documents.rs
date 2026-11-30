@@ -413,7 +413,12 @@ impl ActiveRoot<'_> {
         // navigations preserve `window.name` in the engine directly so a
         // script write after `location = ...` is not overwritten by an older
         // `CommitNavigation`.
-        if !had_document && let Some(name) = frame_name {
+        if !had_document
+            && let Some(name) = frame_name.or_else(|| {
+                (!self.root.replication.name.is_empty())
+                    .then_some(self.root.replication.name.as_str())
+            })
+        {
             engine.set_frame_name(top, name);
         }
         // Its loading: its body decoded as its start says, and parsed.
@@ -535,7 +540,9 @@ impl ActiveRoot<'_> {
                 });
         }
         self.set_cursor(CursorType::Pointer);
-        self.start_new_content_rendering_timeout();
+        if self.root.is_main_frame {
+            self.start_new_content_rendering_timeout();
+        }
         self.root.activation_told = false;
         self.start_body(top, start);
     }
@@ -596,7 +603,7 @@ impl ActiveRoot<'_> {
     /// Tells the browser once the top-level document's window has sticky
     /// activation (Chromium's `UpdateUserActivationState`).
     pub(super) fn tell_user_activation(&mut self) {
-        if self.root.activation_told {
+        if !self.root.is_main_frame || self.root.activation_told {
             return;
         }
         let Some(document) = self
@@ -686,7 +693,7 @@ impl ActiveRoot<'_> {
     /// (`doc`), so this only lets go of what nothing reads (Chrome's
     /// `RenderFrameImpl` goes in the engine's call; the renderer's state
     /// isn't the engine's to reach).
-    fn forget_gone_frames(&mut self) {
+    pub(super) fn forget_gone_frames(&mut self) {
         let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
             return;
         };
@@ -706,6 +713,47 @@ impl ActiveRoot<'_> {
         // Their iframes, which changed the DOM, asked for the frame that
         // shows them made or gone.
         self.cancel_fetches_of_gone_documents();
+    }
+
+    /// Replaces a local child frame in place with a `RemoteFrame` proxy
+    /// (`RendererMsg::SwapLocalToRemote`), cleaning up its renderer-side
+    /// `RenderFrames` entries, blob URLs, and gone-document fetches.
+    pub(super) fn swap_local_to_remote(
+        &mut self,
+        frame: LocalFrameToken,
+        remote: protocol::RemoteFrameToken,
+        replication: protocol::renderer::FrameReplicationState,
+    ) {
+        let Some(old_frame) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.swap_local_to_remote(frame, remote, replication))
+        else {
+            return;
+        };
+        self.thread.blob_urls.revoke_frame(old_frame);
+        self.root.render_frames.remove(&[old_frame]);
+        self.forget_gone_frames();
+        self.root.frames_changed = true;
+        self.request_main_frame();
+    }
+
+    /// Replaces a `RemoteFrame` proxy attached to an `<iframe>` in place with
+    /// a fresh local child frame (`RendererMsg::SwapRemoteToLocal`).
+    pub(super) fn swap_remote_to_local(
+        &mut self,
+        remote: protocol::RemoteFrameToken,
+        new_local: LocalFrameToken,
+        devtools_frame_token: DevToolsFrameToken,
+        sandbox: protocol::sandbox::SandboxFlags,
+    ) {
+        let Some(_) = self.engine.as_mut().and_then(|engine| {
+            engine.swap_remote_to_local(remote, new_local, devtools_frame_token, sandbox)
+        }) else {
+            return;
+        };
+        self.root.frames_changed = true;
+        self.request_main_frame();
     }
 
     /// Whether the renderer has what it keeps of `frame`'s document, as
@@ -1850,6 +1898,9 @@ impl ActiveRoot<'_> {
     /// empty or not, at once; the browser shows the URL for an empty one,
     /// as before any).
     pub(super) fn update_title(&mut self) {
+        if !self.root.is_main_frame {
+            return;
+        }
         if let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
             && let Some(mut lr) = engine.local_root(root)
         {
@@ -3756,6 +3807,7 @@ impl ActiveRoot<'_> {
 /// What the DOM's engine tells of its child frames (`dom_api::FrameClient`).
 pub(super) struct RendererFrameClient {
     pub(super) local_root: LocalFrameToken,
+    pub(super) is_main_frame: bool,
     pub(super) to_browser: BrowserSender,
     /// DevTools' agents, told of a frame as it comes and goes (Blink's
     /// `probe::FrameAttachedToParent`): observers on this thread, which
@@ -3786,6 +3838,9 @@ pub(super) struct RendererFrameClient {
 /// for the browser before anything after its removal is.
 impl dom_api::FrameClient for RendererFrameClient {
     fn title_changed(&mut self, title: &str) {
+        if !self.is_main_frame {
+            return;
+        }
         let _ = self
             .to_browser
             .send(RendererHostMsg::UpdateTitle(title.to_owned()));
@@ -3837,20 +3892,21 @@ impl dom_api::FrameClient for RendererFrameClient {
 
     fn frame_policy_changed(
         &mut self,
-        frame: LocalFrameToken,
+        frame: protocol::FrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
     ) {
-        let _ = self.to_browser.send(RendererHostMsg::DidChangeFramePolicy {
-            frame: protocol::FrameToken::Local(frame),
-            sandbox,
-        });
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
     }
 
-    fn frame_detached(&mut self, frame: LocalFrameToken) {
-        let _ = self.to_browser.send(RendererHostMsg::DidDetachFrame {
-            frame: protocol::FrameToken::Local(frame),
-        });
-        self.page_agent.frame_detached(&frame.to_string());
+    fn frame_detached(&mut self, frame: protocol::FrameToken) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::DidDetachFrame { frame });
+        if let protocol::FrameToken::Local(local) = frame {
+            self.page_agent.frame_detached(&local.to_string());
+        }
     }
 
     fn child_frame_created(&mut self, made: &dom_api::ChildFrameMade<'_>, dom: &dom::Dom) {
@@ -3981,7 +4037,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                 return None;
             }
             FrameNavigation::Close => {
-                if asked.top {
+                if asked.top && self.is_main_frame {
                     let _ = self.to_browser.send(RendererHostMsg::RequestClose);
                 }
                 return None;
@@ -4084,10 +4140,9 @@ impl dom_api::FrameClient for RendererFrameClient {
             ChildNavigation::Src(_) | ChildNavigation::AboutBlank => String::new(),
         };
         if let Some(frame) = asked.frame {
-            let _ = self.to_browser.send(RendererHostMsg::DidChangeSrcDoc {
-                frame: protocol::FrameToken::Local(frame),
-                srcdoc,
-            });
+            let _ = self
+                .to_browser
+                .send(RendererHostMsg::DidChangeSrcDoc { frame, srcdoc });
         }
         // The engine does it (a fragment, a `javascript:` URL).
         if asked.here {
@@ -4102,10 +4157,13 @@ impl dom_api::FrameClient for RendererFrameClient {
             tracing::warn!(?kind, "a navigation of a frame the browser doesn't know");
             return None;
         };
-        if asked.initial && self.page_agent.any_enabled() {
-            let document = dom.read(|cx| u64::from(cx.node_id(asked.document.get(cx.gc)).get()));
+        if asked.initial
+            && self.page_agent.any_enabled()
+            && let (protocol::FrameToken::Local(local), Some(doc)) = (frame, asked.document)
+        {
+            let document = dom.read(|cx| u64::from(cx.node_id(doc.get(cx.gc)).get()));
             self.page_agent
-                .initial_document_navigated_from(&frame.to_string(), document);
+                .initial_document_navigated_from(&local.to_string(), document);
         }
         let devtools_initiator = self
             .network_agent
@@ -4113,7 +4171,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             .then(|| self.iframe_initiator(asked, dom));
         let id = crate::loader::next_begin_navigation_id();
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
-            frame: protocol::FrameToken::Local(frame),
+            frame,
             initiator,
             id,
             kind,

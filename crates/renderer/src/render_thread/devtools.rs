@@ -196,6 +196,27 @@ impl RenderThread {
             engine.set_page_focused(id, page.page_focused);
             engine.set_page_visible(id, !page.page_hidden);
         }
+        for pending in self.pending_remote_frames.drain(..) {
+            let Some(page_id) = self
+                .pages
+                .iter()
+                .find(|p| p.token == pending.page)
+                .and_then(|p| p.page_id)
+            else {
+                continue;
+            };
+            engine.create_remote_frame(dom_api::RemoteFrameInit {
+                token: pending.token,
+                devtools_token: pending.devtools_frame_token,
+                page: page_id,
+                parent: pending.parent,
+                is_main_frame: pending.is_main_frame,
+                replication: pending.replication,
+            });
+            if pending.crashed {
+                engine.child_frame_crashed(pending.token);
+            }
+        }
         for root in &mut self.local_roots {
             let Some(page) = self.pages.iter().find(|p| p.token == root.page) else {
                 continue;
@@ -205,6 +226,12 @@ impl RenderThread {
             };
             let root_frame =
                 engine.create_local_root(page_id, root.token, root.devtools_frame_token);
+            engine.configure_local_root(
+                root_frame,
+                root.is_main_frame,
+                root.parent,
+                root.replication.clone(),
+            );
             root.root_frame = Some(root_frame);
             self.thread
                 .devtools_views
@@ -237,6 +264,12 @@ impl RenderThread {
             id
         });
         let root_frame = engine.create_local_root(page_id, root.token, root.devtools_frame_token);
+        engine.configure_local_root(
+            root_frame,
+            root.is_main_frame,
+            root.parent,
+            root.replication.clone(),
+        );
         root.root_frame = Some(root_frame);
         self.thread
             .devtools_views
@@ -621,6 +654,7 @@ fn bind_local_root_on(
     }));
     lr.set_frame_client(Box::new(super::documents::RendererFrameClient {
         local_root: root.token,
+        is_main_frame: root.is_main_frame,
         to_browser: root.to_browser.clone(),
         page_agent: root.page_agent.clone(),
         dom_agent: root.dom_agent.clone(),

@@ -13,7 +13,8 @@
 
 use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, TargetRoot, names};
 
-pub use protocol::{DevToolsFrameToken, LocalFrameToken};
+pub use protocol::renderer::{FrameReplicationState, ReplicatedOrigin};
+pub use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
 
 use crate::ScriptHost;
 use elise::Persistent;
@@ -283,7 +284,8 @@ fn update_element_changes<H: ScriptHost>(host: &mut H) {
             FrameOwnerChange::SrcChanged(owner) | FrameOwnerChange::SrcdocChanged(owner) => {
                 let owner = host.read(|cx| {
                     let owner = cx.node_by_id(owner)?;
-                    let has_frame = cx.content_document(owner).is_some();
+                    let has_frame =
+                        cx.content_document(owner).is_some() || cx.is_remote_frame(owner);
                     let srcdoc = cx
                         .attribute_value_by_id(owner, names::local::SRCDOC)
                         .is_some();
@@ -299,8 +301,8 @@ fn update_element_changes<H: ScriptHost>(host: &mut H) {
             FrameOwnerChange::SandboxChanged(owner) => {
                 let changed = host.read(|cx| {
                     let owner = cx.node_by_id(owner)?;
-                    cx.content_document(owner)?;
-                    Some((cx.root(owner), iframe_sandbox(cx, owner)))
+                    (cx.content_document(owner).is_some() || cx.is_remote_frame(owner))
+                        .then(|| (cx.root(owner), iframe_sandbox(cx, owner)))
                 });
                 if let Some((owner, sandbox)) = changed {
                     host.frame_policy_changed(&owner, sandbox);
@@ -319,11 +321,34 @@ fn update_element_changes<H: ScriptHost>(host: &mut H) {
 /// the child goes). The unload's handlers may have changed anything: its
 /// content document is looked for again.
 fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
-    let Some(document) = host.read(|cx| {
+    let found = host.read(|cx| {
         let owner = cx.node_by_id(owner)?;
-        cx.content_document(owner).map(|document| cx.root(document))
-    }) else {
-        return;
+        if let Some(document) = cx.content_document(owner) {
+            Some(Ok(cx.root(document)))
+        } else if cx.is_remote_frame(owner) {
+            Some(Err(cx.root(owner)))
+        } else {
+            None
+        }
+    });
+    let document = match found {
+        Some(Ok(document)) => document,
+        Some(Err(owner)) => {
+            let parent = host.mutate(|cx| {
+                let owner = owner.get(cx.gc);
+                if !cx.is_remote_frame(owner) {
+                    return None;
+                }
+                cx.set_remote_frame(owner, false);
+                Some(cx.root(cx.document_of(owner)))
+            });
+            if let Some(parent) = parent {
+                host.discard_remote_child(&owner);
+                check_parent_completed(host, &parent);
+            }
+            return;
+        }
+        None => return,
     };
     host.unload_child(&document);
     let gone = host.mutate(|cx| {
@@ -690,7 +715,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
 
 /// HTML's initial `about:blank`'s content: `<html>`, `<head>`, `<body>`,
 /// in quirks mode.
-fn fill_initial_about_blank<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>) {
+pub fn fill_initial_about_blank<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>) {
     cx.set_quirks_mode(document, QuirksMode::Quirks);
     let html = cx.create_element(document, QualName::html("html"));
     let head = cx.create_element(document, QualName::html("head"));

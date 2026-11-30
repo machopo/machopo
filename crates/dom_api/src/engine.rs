@@ -157,7 +157,7 @@ pub trait FrameClient {
     /// navigation. Nothing by default.
     fn frame_policy_changed(
         &mut self,
-        frame: crate::LocalFrameToken,
+        frame: crate::FrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
     ) {
         let _ = (frame, sandbox);
@@ -172,7 +172,7 @@ pub trait FrameClient {
 
     /// Child frame `frame` gone, and the frames in it with it: its iframe
     /// removed, or the document it was in replaced.
-    fn frame_detached(&mut self, frame: crate::LocalFrameToken);
+    fn frame_detached(&mut self, frame: crate::FrameToken);
 
     /// `frame`'s document (`document`, its loader `loader`: DevTools'
     /// names for it), the top-level frame's if `top`, reached `event` of
@@ -311,14 +311,15 @@ pub struct ChildFrameMade<'a> {
 /// `FrameClient::navigate_child`.
 #[derive(Debug, Clone, Copy)]
 pub struct ChildNavigationAsked<'a> {
-    /// The frame navigated, and its parent: their tokens.
-    pub frame: Option<crate::LocalFrameToken>,
+    /// The frame navigated (local or remote proxy), and its local parent.
+    pub frame: Option<crate::FrameToken>,
     pub parent: Option<crate::LocalFrameToken>,
     /// The iframe.
     pub owner: &'a dom::NodeRoot,
-    /// The document the frame shows now, and whether it is the initial
+    /// The document the frame shows now (`None` when the child is a remote
+    /// frame proxy in another process), and whether it is the initial
     /// `about:blank` the frame was made with.
-    pub document: &'a dom::NodeRoot,
+    pub document: Option<&'a dom::NodeRoot>,
     pub initial: bool,
     pub navigation: &'a crate::ChildNavigation,
     /// It goes nowhere the browser is told of (`NavigationHere`): the
@@ -331,6 +332,31 @@ pub struct ChildNavigationAsked<'a> {
     /// (HTML's `has transient activation`, read without consuming), for
     /// Fetch Metadata's `Sec-Fetch-User`.
     pub has_user_activation: bool,
+}
+
+/// Parameters for creating an out-of-process `RemoteFrame` proxy inside the
+/// script engine (`ScriptEngine::create_remote_frame`).
+#[derive(Debug, Clone)]
+pub struct RemoteFrameInit {
+    pub page: PageId,
+    pub token: crate::RemoteFrameToken,
+    pub devtools_token: crate::DevToolsFrameToken,
+    pub parent: Option<crate::FrameToken>,
+    pub is_main_frame: bool,
+    pub replication: crate::FrameReplicationState,
+}
+
+/// Snapshot of a `RemoteFrame` proxy held by the script engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFrameInfo {
+    pub token: crate::RemoteFrameToken,
+    pub devtools_token: crate::DevToolsFrameToken,
+    pub page: PageId,
+    pub parent: Option<crate::FrameToken>,
+    pub owner: Option<NodeId>,
+    pub is_main_frame: bool,
+    pub replication: crate::FrameReplicationState,
+    pub crashed: bool,
 }
 
 /// A navigation script asked for, as the engine tells its host's
@@ -723,6 +749,90 @@ pub trait ScriptEngine: ParserHost {
         local_token: crate::LocalFrameToken,
         devtools_token: crate::DevToolsFrameToken,
     ) -> crate::FrameId;
+
+    /// Configures main-frame vs subframe local-root metadata (`is_main_frame`,
+    /// remote parent proxy, and initial replicated state) on a freshly created
+    /// local root. Defaults to a no-op for engines that only host main frames.
+    fn configure_local_root(
+        &mut self,
+        _root: crate::FrameId,
+        _is_main_frame: bool,
+        _parent: Option<crate::RemoteFrameToken>,
+        _replication: crate::FrameReplicationState,
+    ) {
+    }
+
+    /// Whether local root `root` represents the tab's top-level main frame
+    /// (as opposed to an out-of-process subframe local root).
+    fn is_main_frame_root(&mut self, _root: crate::FrameId) -> bool {
+        true
+    }
+
+    /// Creates a `RemoteFrame` proxy for an ancestor or sibling frame hosted
+    /// in another renderer process (Blink's `WebRemoteFrame::Create*`).
+    fn create_remote_frame(&mut self, _init: RemoteFrameInit) {}
+
+    /// Swaps an existing local child frame `frame` in place to a `RemoteFrame`
+    /// proxy `remote`, preserving its owner `<iframe>` DOM element, unloading
+    /// and discarding the old local subtree (without reporting `DidDetachFrame`
+    /// back to the browser), and removing its child layout view. Returns the
+    /// replaced local `FrameId` when found.
+    fn swap_local_to_remote(
+        &mut self,
+        _frame: crate::LocalFrameToken,
+        _remote: crate::RemoteFrameToken,
+        _replication: crate::FrameReplicationState,
+    ) -> Option<crate::FrameId> {
+        None
+    }
+
+    /// Swaps a `RemoteFrame` proxy `remote` attached to an `<iframe>` in place
+    /// back into a fresh local child frame with browser-assigned `new_local`
+    /// and `devtools_token` (without reporting `DidCreateChildFrame` back to
+    /// the browser). Returns the new local `FrameId` when found.
+    fn swap_remote_to_local(
+        &mut self,
+        _remote: crate::RemoteFrameToken,
+        _new_local: crate::LocalFrameToken,
+        _devtools_token: crate::DevToolsFrameToken,
+        _sandbox: protocol::sandbox::SandboxFlags,
+    ) -> Option<crate::FrameId> {
+        None
+    }
+
+    /// Deletes the `RemoteFrame` proxy `remote` (clearing any owner element's
+    /// remote flag without reporting `DidDetachFrame`). Returns whether `remote`
+    /// existed.
+    fn delete_remote_frame(&mut self, _remote: crate::RemoteFrameToken) -> bool {
+        false
+    }
+
+    /// Updates replicated state (`name`, `origin`, `sandbox`) on `remote` and
+    /// clears its crashed marker. Returns whether `remote` existed.
+    fn update_replication_state(
+        &mut self,
+        _remote: crate::RemoteFrameToken,
+        _replication: crate::FrameReplicationState,
+    ) -> bool {
+        false
+    }
+
+    /// Marks `remote` as crashed so the owner iframe knows its child process
+    /// died. Returns whether `remote` existed.
+    fn child_frame_crashed(&mut self, _remote: crate::RemoteFrameToken) -> bool {
+        false
+    }
+
+    /// Returns a snapshot of `remote`, if present in the engine.
+    fn remote_frame_info(&mut self, _remote: crate::RemoteFrameToken) -> Option<RemoteFrameInfo> {
+        None
+    }
+
+    /// Returns the `RemoteFrameToken` currently hosted by `<iframe>` `owner`,
+    /// if any.
+    fn remote_frame_of_owner(&mut self, _owner: NodeId) -> Option<crate::RemoteFrameToken> {
+        None
+    }
 
     /// Destroys local root `root` and its entire child frame subtree:
     /// discards their documents, clears the local root's inspector context

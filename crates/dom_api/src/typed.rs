@@ -2184,6 +2184,13 @@ pub trait ScriptHost {
         let _ = document;
     }
 
+    /// `owner`, an `<iframe>` hosting an out-of-process `RemoteFrame`, was
+    /// removed from the DOM: drop its proxy and tell the browser. Nothing by
+    /// default.
+    fn discard_remote_child(&mut self, owner: &dom::NodeRoot) {
+        let _ = owner;
+    }
+
     /// A message's serialization deserialized in `window`'s realm (HTML's
     /// `StructuredDeserializeWithTransfer`), its ports `ports`' objects:
     /// the value, or none if it can't be (then `messageerror`). None by

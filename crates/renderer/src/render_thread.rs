@@ -15,9 +15,11 @@ use protocol::control_channel::BrowserSender;
 use protocol::input::{InputEvent, Modifiers};
 use protocol::network::{LoadResult, RedirectInfo};
 use protocol::prescan::ScriptEngineKind;
-use protocol::renderer::{HistoryEntryParams, RendererHostMsg, RendererMsg, VisualProperties};
+use protocol::renderer::{
+    FrameReplicationState, HistoryEntryParams, RendererHostMsg, RendererMsg, VisualProperties,
+};
 use protocol::viz::{BeginFrameArgs, CompositorFrameSinkSender, FrameSinkId};
-use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken};
+use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
 use url::Url;
 
 use layout::TextContext;
@@ -445,6 +447,7 @@ impl OpenedRootFactory {
         });
         let frame_client = Box::new(documents::RendererFrameClient {
             local_root,
+            is_main_frame: true,
             to_browser: bound.clone(),
             page_agent: page_agent.clone(),
             dom_agent: dom_agent.clone(),
@@ -571,6 +574,8 @@ struct LocalRootWidget {
     devtools_frame_token: DevToolsFrameToken,
     page: PageToken,
     is_main_frame: bool,
+    parent: Option<RemoteFrameToken>,
+    replication: FrameReplicationState,
     /// Browser sender bound to `self.token`.
     to_browser: BrowserSender,
     /// The widget created on `CreateLocalRoot`, until this local root's first
@@ -623,12 +628,26 @@ struct ActiveRoot<'a> {
     thread: &'a mut ThreadState,
 }
 
+/// Remote frame proxy state buffered before `RenderThread::ensure_engine`
+/// creates the script engine (for example, when a freshly spawned OOPIF
+/// renderer receives `CreateRemoteFrame` for its parent before its first
+/// `CommitNavigation`).
+pub(super) struct PendingRemoteFrame {
+    pub(super) page: PageToken,
+    pub(super) token: RemoteFrameToken,
+    pub(super) devtools_frame_token: DevToolsFrameToken,
+    pub(super) parent: Option<FrameToken>,
+    pub(super) is_main_frame: bool,
+    pub(super) replication: FrameReplicationState,
+    pub(super) crashed: bool,
+}
+
 /// Everything that lives on the renderer main thread.
 ///
 /// Field order is drop order:
 /// 1. `local_roots`: drops every `RenderFrames` (`NodeRoot`s), uncommitted
 ///    `FrameWidget`, and DevTools agent before the engine heap.
-/// 2. `pages`: drops page-level state.
+/// 2. `pages` / `pending_remote_frames`: drops page-level and buffered proxy state.
 /// 3. `engine`: drops V8 isolate, committed `Frame`s (posting
 ///    `CompositorTask::Shutdown(token)`), and the DOM heap.
 /// 4. `thread`: drops `CompositorHandle` (posting `CompositorTask::Exit` and
@@ -636,6 +655,7 @@ struct ActiveRoot<'a> {
 struct RenderThread {
     local_roots: Vec<LocalRootWidget>,
     pages: Vec<PageState>,
+    pending_remote_frames: Vec<PendingRemoteFrame>,
     engine: Option<Box<dyn dom_api::ScriptEngine>>,
     thread: ThreadState,
 }
@@ -708,6 +728,7 @@ impl RenderThread {
         Self {
             local_roots: Vec::new(),
             pages: Vec::new(),
+            pending_remote_frames: Vec::new(),
             engine: None,
             thread: ThreadState {
                 shared,
@@ -1153,6 +1174,8 @@ impl RenderThread {
         devtools_frame_token: DevToolsFrameToken,
         page: PageToken,
         is_main_frame: bool,
+        parent: Option<RemoteFrameToken>,
+        replication: FrameReplicationState,
         frame_sink_id: FrameSinkId,
         visual_properties: VisualProperties,
         hidden: bool,
@@ -1161,8 +1184,17 @@ impl RenderThread {
         if self.local_roots.iter().any(|r| r.token == local_root) {
             return;
         }
-        let new_page = !self.pages.iter().any(|p| p.token == page);
-        if new_page {
+        let first_local_root = !self.local_roots.iter().any(|r| r.page == page);
+        if let Some(existing) = self.pages.iter_mut().find(|p| p.token == page) {
+            if first_local_root {
+                existing.page_hidden = hidden;
+                existing.page_focused = focused;
+                if let (Some(engine), Some(page_id)) = (&mut self.engine, existing.page_id) {
+                    engine.set_page_focused(page_id, focused);
+                    engine.set_page_visible(page_id, !hidden);
+                }
+            }
+        } else {
             self.pages.push(PageState {
                 token: page,
                 page_id: None,
@@ -1221,6 +1253,8 @@ impl RenderThread {
             devtools_frame_token,
             page,
             is_main_frame,
+            parent,
+            replication,
             to_browser: bound,
             widget,
             visual_properties: VisualProperties::default(),
@@ -1285,7 +1319,7 @@ impl RenderThread {
             if hidden {
                 active.set_page_visible(false);
             }
-            if is_main_frame || new_page {
+            if is_main_frame || first_local_root {
                 active.set_focus(focused);
             }
         }
@@ -1435,6 +1469,8 @@ impl RenderThread {
                 devtools_frame_token: opened.devtools_frame_token,
                 page: opened.page,
                 is_main_frame: true,
+                parent: None,
+                replication: FrameReplicationState::default(),
                 to_browser: opened.to_browser,
                 widget,
                 visual_properties: VisualProperties::default(),
@@ -1552,11 +1588,127 @@ impl RenderThread {
             && let Some(pos) = self.pages.iter().position(|p| p.token == page_token)
         {
             let page = self.pages.remove(pos);
+            self.pending_remote_frames
+                .retain(|rf| rf.page != page_token);
             if let (Some(engine), Some(page_id)) = (&mut self.engine, page.page_id) {
                 engine.close_page(page_id);
             }
         }
         self.sync_devtools_wants();
+    }
+
+    fn handle_create_remote_frame(
+        &mut self,
+        page: PageToken,
+        token: RemoteFrameToken,
+        devtools_frame_token: DevToolsFrameToken,
+        parent: Option<FrameToken>,
+        is_main_frame: bool,
+        replication: FrameReplicationState,
+    ) {
+        if !self.pages.iter().any(|p| p.token == page) {
+            self.pages.push(PageState {
+                token: page,
+                page_id: None,
+                page_hidden: false,
+                page_focused: false,
+                own_history_entries: OwnHistoryEntries::default(),
+            });
+        }
+        if let Some(engine) = &mut self.engine {
+            if let Some(page_state) = self.pages.iter_mut().find(|p| p.token == page) {
+                let page_id = *page_state.page_id.get_or_insert_with(|| {
+                    let id = engine.create_page();
+                    engine.set_page_focused(id, page_state.page_focused);
+                    engine.set_page_visible(id, !page_state.page_hidden);
+                    id
+                });
+                engine.create_remote_frame(dom_api::RemoteFrameInit {
+                    token,
+                    devtools_token: devtools_frame_token,
+                    page: page_id,
+                    parent,
+                    is_main_frame,
+                    replication,
+                });
+            }
+            return;
+        }
+        if let Some(existing) = self
+            .pending_remote_frames
+            .iter_mut()
+            .find(|rf| rf.token == token)
+        {
+            existing.page = page;
+            existing.devtools_frame_token = devtools_frame_token;
+            existing.parent = parent;
+            existing.is_main_frame = is_main_frame;
+            existing.replication = replication;
+            existing.crashed = false;
+            return;
+        }
+        self.pending_remote_frames.push(PendingRemoteFrame {
+            page,
+            token,
+            devtools_frame_token,
+            parent,
+            is_main_frame,
+            replication,
+            crashed: false,
+        });
+    }
+
+    fn handle_delete_remote_frame(&mut self, remote: RemoteFrameToken) {
+        if let Some(engine) = &mut self.engine {
+            if engine.delete_remote_frame(remote) {
+                self.for_each_root(|active| {
+                    active.forget_gone_frames();
+                });
+            }
+            return;
+        }
+        self.pending_remote_frames.retain(|rf| rf.token != remote);
+    }
+
+    fn handle_did_update_replication_state(
+        &mut self,
+        remote: RemoteFrameToken,
+        replication: FrameReplicationState,
+    ) {
+        if let Some(engine) = &mut self.engine {
+            engine.update_replication_state(remote, replication);
+            return;
+        }
+        if let Some(pending) = self
+            .pending_remote_frames
+            .iter_mut()
+            .find(|rf| rf.token == remote)
+        {
+            pending.replication = replication;
+            pending.crashed = false;
+        }
+    }
+
+    fn handle_child_frame_crashed(
+        &mut self,
+        local_root: Option<LocalFrameToken>,
+        remote: RemoteFrameToken,
+    ) {
+        if let Some(engine) = &mut self.engine {
+            if engine.child_frame_crashed(remote)
+                && let Some(mut active) = local_root.and_then(|r| self.active_root(r))
+            {
+                active.request_main_frame();
+            }
+            return;
+        }
+        if let Some(pending) = self
+            .pending_remote_frames
+            .iter_mut()
+            .find(|rf| rf.token == remote)
+        {
+            pending.crashed = true;
+        }
     }
 
     /// Returns false on shutdown.
@@ -1567,8 +1719,8 @@ impl RenderThread {
                 devtools_frame_token,
                 page,
                 is_main_frame,
-                parent: _,
-                replication: _,
+                parent,
+                replication,
                 frame_sink_id,
                 visual_properties,
                 hidden,
@@ -1579,6 +1731,8 @@ impl RenderThread {
                     devtools_frame_token,
                     page,
                     is_main_frame,
+                    parent,
+                    replication,
                     frame_sink_id,
                     visual_properties,
                     hidden,
@@ -1588,12 +1742,54 @@ impl RenderThread {
             RendererMsg::DestroyLocalRoot { local_root } => {
                 self.handle_destroy_local_root(local_root);
             }
-            RendererMsg::CreateRemoteFrame { .. }
-            | RendererMsg::SwapLocalToRemote { .. }
-            | RendererMsg::SwapRemoteToLocal { .. }
-            | RendererMsg::DeleteRemoteFrame { .. }
-            | RendererMsg::DidUpdateReplicationState { .. }
-            | RendererMsg::ChildFrameCrashed { .. } => {}
+            RendererMsg::CreateRemoteFrame {
+                page,
+                token,
+                devtools_frame_token,
+                parent,
+                is_main_frame,
+                replication,
+            } => {
+                self.handle_create_remote_frame(
+                    page,
+                    token,
+                    devtools_frame_token,
+                    parent,
+                    is_main_frame,
+                    replication,
+                );
+            }
+            RendererMsg::SwapLocalToRemote {
+                frame,
+                remote,
+                replication,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.swap_local_to_remote(frame, remote, replication);
+                }
+            }
+            RendererMsg::SwapRemoteToLocal {
+                remote,
+                new_local,
+                devtools_frame_token,
+                sandbox,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.swap_remote_to_local(remote, new_local, devtools_frame_token, sandbox);
+                }
+            }
+            RendererMsg::DeleteRemoteFrame { remote } => {
+                self.handle_delete_remote_frame(remote);
+            }
+            RendererMsg::DidUpdateReplicationState {
+                remote,
+                replication,
+            } => {
+                self.handle_did_update_replication_state(remote, replication);
+            }
+            RendererMsg::ChildFrameCrashed { remote } => {
+                self.handle_child_frame_crashed(local_root, remote);
+            }
             RendererMsg::CommitNavigation {
                 frame,
                 loader,
@@ -2120,8 +2316,9 @@ impl ActiveRoot<'_> {
         } else {
             url.clone()
         };
-        let main_frame = Some(frame) == self.root.render_frames.top_local_token();
-        let no_referrer = !main_frame && self.child_no_referrer_of(frame, begin_id);
+        let is_local_root = Some(frame) == self.root.render_frames.top_local_token();
+        let is_main_frame = is_local_root && self.root.is_main_frame;
+        let no_referrer = !is_local_root && self.child_no_referrer_of(frame, begin_id);
         let timing = self.commit_timing(
             &document_url,
             &mime_type,
@@ -2139,7 +2336,7 @@ impl ActiveRoot<'_> {
             url: url.clone(),
         };
         let loaded_url = url.clone();
-        let committed = if main_frame {
+        let committed = if is_local_root {
             let origin_source = begin_id
                 .zip(self.root.render_frames.top())
                 .zip(self.engine.as_mut())
@@ -2190,7 +2387,7 @@ impl ActiveRoot<'_> {
                 },
             )
         };
-        if committed && main_frame && !paint_holding {
+        if committed && is_main_frame && !paint_holding {
             self.end_paint_holding();
         }
         if committed
@@ -2727,5 +2924,1051 @@ mod tests {
             ParserBudget::yield_every_slice(64).of_run(0),
             Duration::ZERO
         );
+    }
+
+    fn take_stub_events(thread: &mut RenderThread) -> Vec<String> {
+        thread
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.take_harness_results())
+            .map(|s| s.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    struct StubRoot {
+        page: dom_api::PageId,
+        token: LocalFrameToken,
+        is_main_frame: bool,
+        layout: Option<Box<dyn dom_api::FrameLayout>>,
+        client: Option<Box<dyn dom_api::FrameClient>>,
+        document: Option<dom::NodeRoot>,
+        loader: Option<dom_api::DocumentLoader>,
+        frames_changed: bool,
+    }
+
+    struct StubEngine {
+        dom: dom::Dom,
+        next_page: u64,
+        next_frame: u64,
+        roots: std::collections::HashMap<dom_api::FrameId, StubRoot>,
+        remotes: std::collections::HashSet<RemoteFrameToken>,
+        events: Vec<String>,
+    }
+
+    impl StubEngine {
+        fn factory() -> ScriptEngineFactory {
+            ScriptEngineFactory {
+                engine: |_| {
+                    Box::new(Self {
+                        dom: dom::Dom::new(),
+                        next_page: 1,
+                        next_frame: 1,
+                        roots: std::collections::HashMap::new(),
+                        remotes: std::collections::HashSet::new(),
+                        events: Vec::new(),
+                    })
+                },
+                wasm_engine: None,
+                worker_engine: None,
+            }
+        }
+
+        fn record(&mut self, event: impl Into<String>) {
+            self.events.push(event.into());
+        }
+    }
+
+    impl html::parser::ParserHost for StubEngine {
+        fn parser_dom(&mut self) -> &mut dom::Dom {
+            &mut self.dom
+        }
+
+        fn create_custom_element(
+            &mut self,
+            _: &dom::NodeRoot,
+            _: &str,
+            _: &[(dom::QualName<'_>, &str)],
+        ) -> Option<dom::NodeRoot> {
+            None
+        }
+
+        fn run_custom_element_reactions(&mut self) {}
+    }
+
+    impl dom_api::ScriptEngine for StubEngine {
+        fn dom_mut(&mut self) -> &mut dom::Dom {
+            &mut self.dom
+        }
+
+        fn create_page(&mut self) -> dom_api::PageId {
+            let id = dom_api::PageId(self.next_page);
+            self.next_page += 1;
+            self.record(format!("create_page:{}", id.0));
+            id
+        }
+
+        fn close_page(&mut self, page: dom_api::PageId) {
+            self.record(format!("close_page:{}", page.0));
+        }
+
+        fn create_local_root(
+            &mut self,
+            page: dom_api::PageId,
+            local_token: LocalFrameToken,
+            _: DevToolsFrameToken,
+        ) -> dom_api::FrameId {
+            let id = dom_api::FrameId(self.next_frame);
+            self.next_frame += 1;
+            self.roots.insert(
+                id,
+                StubRoot {
+                    page,
+                    token: local_token,
+                    is_main_frame: true,
+                    layout: None,
+                    client: None,
+                    document: None,
+                    loader: None,
+                    frames_changed: false,
+                },
+            );
+            self.record(format!("create_local_root:{}:page={}", id.0, page.0));
+            id
+        }
+
+        fn configure_local_root(
+            &mut self,
+            root: dom_api::FrameId,
+            is_main_frame: bool,
+            parent: Option<RemoteFrameToken>,
+            replication: FrameReplicationState,
+        ) {
+            if let Some(entry) = self.roots.get_mut(&root) {
+                entry.is_main_frame = is_main_frame;
+            }
+            self.record(format!(
+                "configure_local_root:{}:main={is_main_frame}:parent={}:name={}",
+                root.0,
+                parent.is_some(),
+                replication.name
+            ));
+        }
+
+        fn is_main_frame_root(&mut self, root: dom_api::FrameId) -> bool {
+            self.roots.get(&root).is_some_and(|r| r.is_main_frame)
+        }
+
+        fn create_remote_frame(&mut self, init: dom_api::RemoteFrameInit) {
+            self.remotes.insert(init.token);
+            self.record(format!(
+                "create_remote_frame:page={}:main={}:name={}",
+                init.page.0, init.is_main_frame, init.replication.name
+            ));
+        }
+
+        fn swap_local_to_remote(
+            &mut self,
+            frame: LocalFrameToken,
+            remote: RemoteFrameToken,
+            replication: FrameReplicationState,
+        ) -> Option<dom_api::FrameId> {
+            self.remotes.insert(remote);
+            for root in self.roots.values_mut() {
+                root.frames_changed = true;
+            }
+            self.record(format!(
+                "swap_local_to_remote:{frame}:{remote}:name={}",
+                replication.name
+            ));
+            Some(dom_api::FrameId(99))
+        }
+
+        fn swap_remote_to_local(
+            &mut self,
+            remote: RemoteFrameToken,
+            new_local: LocalFrameToken,
+            _: DevToolsFrameToken,
+            sandbox: protocol::sandbox::SandboxFlags,
+        ) -> Option<dom_api::FrameId> {
+            if !self.remotes.remove(&remote) {
+                return None;
+            }
+            self.record(format!(
+                "swap_remote_to_local:{remote}:{new_local}:sandbox={}",
+                sandbox.bits()
+            ));
+            Some(dom_api::FrameId(100))
+        }
+
+        fn delete_remote_frame(&mut self, remote: RemoteFrameToken) -> bool {
+            let existed = self.remotes.remove(&remote);
+            self.record(format!("delete_remote_frame:{remote}:{existed}"));
+            existed
+        }
+
+        fn update_replication_state(
+            &mut self,
+            remote: RemoteFrameToken,
+            replication: FrameReplicationState,
+        ) -> bool {
+            let existed = self.remotes.contains(&remote);
+            self.record(format!(
+                "update_replication_state:{remote}:{existed}:name={}",
+                replication.name
+            ));
+            existed
+        }
+
+        fn child_frame_crashed(&mut self, remote: RemoteFrameToken) -> bool {
+            let existed = self.remotes.contains(&remote);
+            self.record(format!("child_frame_crashed:{remote}:{existed}"));
+            existed
+        }
+
+        fn destroy_local_root(
+            &mut self,
+            root: dom_api::FrameId,
+        ) -> Option<Box<dyn dom_api::FrameLayout>> {
+            self.record(format!("destroy_local_root:{}", root.0));
+            self.roots.remove(&root).and_then(|r| r.layout)
+        }
+
+        fn has_local_root(&mut self, root: dom_api::FrameId) -> bool {
+            self.roots.contains_key(&root)
+        }
+
+        fn local_root_of(&mut self, frame: dom_api::FrameId) -> Option<dom_api::FrameId> {
+            self.roots.contains_key(&frame).then_some(frame)
+        }
+
+        fn page_of(&mut self, frame: dom_api::FrameId) -> Option<dom_api::PageId> {
+            self.roots.get(&frame).map(|r| r.page)
+        }
+
+        fn as_engine_mut(&mut self) -> &mut dyn dom_api::ScriptEngine {
+            self
+        }
+
+        fn local_root_set_layout(
+            &mut self,
+            root: dom_api::FrameId,
+            layout: Box<dyn dom_api::FrameLayout>,
+        ) {
+            if let Some(entry) = self.roots.get_mut(&root) {
+                entry.layout = Some(layout);
+            }
+        }
+
+        fn local_root_dom_and_layout(
+            &mut self,
+            root: dom_api::FrameId,
+        ) -> (&mut dom::Dom, Option<&mut dyn dom_api::FrameLayout>) {
+            let layout = self
+                .roots
+                .get_mut(&root)
+                .and_then(|r| r.layout.as_deref_mut());
+            (&mut self.dom, layout)
+        }
+
+        fn local_root_take_layout(
+            &mut self,
+            root: dom_api::FrameId,
+        ) -> Option<Box<dyn dom_api::FrameLayout>> {
+            self.roots.get_mut(&root).and_then(|r| r.layout.take())
+        }
+
+        fn frame_token(&mut self, frame: dom_api::FrameId) -> Option<LocalFrameToken> {
+            self.roots.get(&frame).map(|r| r.token)
+        }
+
+        fn frame_of_token(&mut self, token: LocalFrameToken) -> Option<dom_api::FrameId> {
+            self.roots
+                .iter()
+                .find(|(_, r)| r.token == token)
+                .map(|(id, _)| *id)
+        }
+
+        fn set_navigation_timing(&mut self, _: dom_api::FrameId, _: dom::NavigationTiming) {}
+        fn navigation_body_ended(&mut self, _: dom_api::FrameId, _: f64, _: u64, _: u64) {}
+
+        fn create_window(
+            &mut self,
+            frame: dom_api::FrameId,
+            url: &str,
+            _: Instant,
+        ) -> Option<dom::NodeRoot> {
+            let doc = self.dom.mutate(|cx| {
+                let doc = cx.create_document(true);
+                cx.set_document_url(doc, url);
+                cx.create_window(doc);
+                cx.root(doc)
+            });
+            self.roots.get_mut(&frame)?.document = Some(doc.clone());
+            self.record(format!("create_window:{}:{url}", frame.0));
+            Some(doc)
+        }
+
+        fn set_frame_name(&mut self, frame: dom_api::FrameId, name: &str) {
+            self.record(format!("set_frame_name:{}:{name}", frame.0));
+        }
+
+        fn local_root_take_frame_requests(
+            &mut self,
+            _: dom_api::FrameId,
+        ) -> Vec<dom_api::FrameRequest> {
+            Vec::new()
+        }
+
+        fn document_loader(
+            &mut self,
+            frame: dom_api::FrameId,
+        ) -> Option<&mut dom_api::DocumentLoader> {
+            self.roots.get_mut(&frame).and_then(|r| r.loader.as_mut())
+        }
+
+        fn set_document_loader(
+            &mut self,
+            frame: dom_api::FrameId,
+            loader: dom_api::DocumentLoader,
+        ) {
+            if let Some(entry) = self.roots.get_mut(&frame) {
+                entry.loader = Some(loader);
+            }
+        }
+
+        fn fetch_response(&mut self, _: u64, _: Result<dom_api::FetchedResponse, ()>) -> bool {
+            false
+        }
+        fn run_classic_script(&mut self, _: dom_api::FrameId, _: &dom_api::ClassicScript<'_>) {}
+        fn start_module_graph(&mut self, _: &dom::NodeRoot, _: dom_api::ModuleStart) {}
+        fn module_fetched(&mut self, _: u64, _: Option<dom_api::module::FetchedModule>) -> bool {
+            false
+        }
+        fn run_ready_script(&mut self, _: &dom::NodeRoot) {}
+        fn perform_microtask_checkpoint(&mut self) {}
+        fn document_ready(&mut self, _: dom_api::FrameId, _: dom_api::DocumentReadiness) {}
+        fn unload_document(&mut self, _: dom_api::FrameId) -> Option<(Instant, Instant)> {
+            None
+        }
+        fn fire_event(&mut self, _: &dom::NodeRoot, _: dom::NameId) {}
+        fn fire_scroll_event(&mut self, _: dom::NodeId) {}
+        fn local_root_handle_mouse(
+            &mut self,
+            _: dom_api::FrameId,
+            _: &dom_api::MouseInput,
+        ) -> dom_api::CursorKeyword {
+            dom_api::CursorKeyword::Default
+        }
+        fn local_root_recompute_under_mouse(
+            &mut self,
+            _: dom_api::FrameId,
+        ) -> Option<dom_api::CursorKeyword> {
+            None
+        }
+        fn local_root_handle_wheel(
+            &mut self,
+            _: dom_api::FrameId,
+            _: &dom_api::WheelInput,
+        ) -> bool {
+            true
+        }
+        fn local_root_handle_key(
+            &mut self,
+            _: dom_api::FrameId,
+            _: &dom_api::KeyInput,
+        ) -> dom_api::KeyResult {
+            dom_api::KeyResult::Done
+        }
+        fn local_root_set_initial_focus(&mut self, _: dom_api::FrameId, _: bool) {}
+        fn local_root_popup_menu_closed(
+            &mut self,
+            _: dom_api::FrameId,
+            _: dom::NodeId,
+            _: dom_api::PopupResult,
+        ) {
+        }
+        fn local_root_has_animation_frames(&mut self, _: dom_api::FrameId) -> bool {
+            false
+        }
+        fn local_root_animations_want_frames(&mut self, _: dom_api::FrameId) -> bool {
+            false
+        }
+        fn local_root_frames_in_tree_order(
+            &mut self,
+            root: dom_api::FrameId,
+        ) -> Vec<dom_api::FrameId> {
+            self.roots
+                .contains_key(&root)
+                .then_some(root)
+                .into_iter()
+                .collect()
+        }
+        fn all_frames(&mut self) -> Vec<dom_api::FrameId> {
+            self.roots.keys().copied().collect()
+        }
+        fn local_root_frames(&mut self, root: dom_api::FrameId) -> Vec<dom_api::FrameId> {
+            self.roots
+                .contains_key(&root)
+                .then_some(root)
+                .into_iter()
+                .collect()
+        }
+        fn local_root_documents_in_tree_order(&mut self, _: dom_api::FrameId) -> Vec<dom::NodeId> {
+            Vec::new()
+        }
+        fn local_root_begin_rendering_update(&mut self, _: dom_api::FrameId) {}
+        fn local_root_end_rendering_update(&mut self, _: dom_api::FrameId) {}
+        fn local_root_run_animation_frames(&mut self, _: dom_api::FrameId, _: Instant) {}
+        fn set_page_focused(&mut self, page: dom_api::PageId, focused: bool) {
+            self.record(format!("set_page_focused:{}:{focused}", page.0));
+        }
+        fn set_page_visible(&mut self, page: dom_api::PageId, visible: bool) {
+            self.record(format!("set_page_visible:{}:{visible}", page.0));
+        }
+        fn webdriver_query(
+            &mut self,
+            _: dom_api::FrameId,
+            _: &dom_api::WebDriverQuery<'_>,
+        ) -> Result<dom_api::WebDriverAnswer, dom_api::WebDriverQueryError> {
+            Err(dom_api::WebDriverQueryError::NotShown)
+        }
+        fn webdriver_send_keys(
+            &mut self,
+            _: dom_api::FrameId,
+            _: dom::NodeId,
+            _: &str,
+        ) -> Result<bool, dom_api::WebDriverActionError> {
+            Ok(false)
+        }
+        fn webdriver_clear(
+            &mut self,
+            _: dom_api::FrameId,
+            _: dom::NodeId,
+        ) -> Result<(), dom_api::WebDriverActionError> {
+            Ok(())
+        }
+        fn execute_webdriver_script(
+            &mut self,
+            _: dom_api::FrameId,
+            _: u64,
+            _: &str,
+            _: &[dom_api::WebDriverValue],
+            _: bool,
+        ) -> Result<(), dom_api::WebDriverScriptError> {
+            Ok(())
+        }
+        fn take_webdriver_results(
+            &mut self,
+        ) -> Vec<(
+            u64,
+            Result<dom_api::WebDriverValue, dom_api::WebDriverScriptError>,
+        )> {
+            Vec::new()
+        }
+        fn webdriver_element_property(
+            &mut self,
+            _: dom_api::FrameId,
+            _: dom::NodeId,
+            _: &str,
+        ) -> Result<dom_api::WebDriverValue, dom_api::WebDriverScriptError> {
+            Ok(dom_api::WebDriverValue::Null)
+        }
+        fn local_root_flush_autofocus_candidates(&mut self, _: dom_api::FrameId) {}
+        fn local_root_run_focus_fixup(&mut self, _: dom_api::FrameId) {}
+        fn react_to_environment_changes(&mut self, _: dom_api::FrameId) {}
+        fn report_media_query_changes(&mut self, _: dom_api::FrameId) {}
+        fn update_animations(
+            &mut self,
+            _: dom_api::FrameId,
+            _: Instant,
+        ) -> dom_api::AnimationsUpdate {
+            dom_api::AnimationsUpdate::default()
+        }
+        fn set_session_history(&mut self, _: dom_api::PageId, _: dom::SessionHistory) {}
+        fn traverse_within_document(
+            &mut self,
+            _: dom_api::FrameId,
+            _: &str,
+            _: Option<Vec<u8>>,
+            _: bool,
+            _: &mut dyn FnMut(),
+        ) -> bool {
+            false
+        }
+        fn restore_history(&mut self, _: dom_api::FrameId, _: Option<Vec<u8>>, _: bool) {}
+        fn start_pending_animations(&mut self, _: dom_api::FrameId) -> bool {
+            false
+        }
+        fn until_next_timer(&mut self) -> Option<Duration> {
+            None
+        }
+        fn has_idle_callbacks(&mut self) -> bool {
+            false
+        }
+        fn has_runnable_idle_callback(&mut self) -> bool {
+            false
+        }
+        fn start_idle_period(&mut self) {}
+        fn run_idle_callback(&mut self, _: Instant) -> bool {
+            false
+        }
+        fn local_root_set_input_monitor(
+            &mut self,
+            _: dom_api::FrameId,
+            _: Box<dyn dom_api::InputMonitor>,
+        ) {
+        }
+        fn has_resize_observations(&mut self, _: dom_api::FrameId) -> bool {
+            false
+        }
+        fn gather_and_broadcast_resizes(
+            &mut self,
+            _: dom_api::FrameId,
+            _: usize,
+        ) -> dom_api::ResizeObserverRound {
+            dom_api::ResizeObserverRound::default()
+        }
+        fn report_resize_loop_error(&mut self, _: dom_api::FrameId) {}
+        fn run_platform_tasks(&mut self) -> bool {
+            false
+        }
+        fn terminator(&mut self) -> Box<dyn Fn() + Send> {
+            Box::new(|| {})
+        }
+        fn set_console_sink(&mut self, _: dom_api::ConsoleSink) {}
+        fn local_root_set_load_sink(&mut self, _: dom_api::FrameId, _: Box<dyn dom_api::LoadSink>) {
+        }
+        fn local_root_set_frame_client(
+            &mut self,
+            root: dom_api::FrameId,
+            client: Box<dyn dom_api::FrameClient>,
+        ) {
+            if let Some(entry) = self.roots.get_mut(&root) {
+                entry.client = Some(client);
+            }
+        }
+        fn local_root_tell_title(&mut self, root: dom_api::FrameId) {
+            if let Some(client) = self
+                .roots
+                .get_mut(&root)
+                .and_then(|entry| entry.client.as_mut())
+            {
+                client.title_changed("Stub Title");
+            }
+        }
+        fn local_root_take_frames_changed(&mut self, root: dom_api::FrameId) -> bool {
+            self.roots
+                .get_mut(&root)
+                .is_some_and(|entry| std::mem::take(&mut entry.frames_changed))
+        }
+        fn take_harness_results(&mut self) -> Option<String> {
+            let drained = std::mem::take(&mut self.events);
+            (!drained.is_empty()).then(|| drained.join("\n"))
+        }
+        fn local_root_take_harness_results(&mut self, _: dom_api::FrameId) -> Option<String> {
+            None
+        }
+        fn local_root_document(&mut self, root: dom_api::FrameId) -> Option<dom::NodeRoot> {
+            self.roots.get(&root).and_then(|r| r.document.clone())
+        }
+        fn set_idle(&mut self, _: bool) {}
+        fn local_root_devtools_attach(
+            &mut self,
+            _: dom_api::FrameId,
+            _: String,
+            _: dom_api::DevToolsSend,
+            _: Option<&[u8]>,
+        ) {
+        }
+        fn devtools_detach(&mut self, _: &str) {}
+        fn dispatch_devtools_message(&mut self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn set_devtools_queue(
+            &mut self,
+            _: Box<dyn dom_api::DevToolsQueue>,
+        ) -> dom_api::DevToolsInterrupter {
+            Box::new(|| {})
+        }
+        fn set_stacks_wanted(&mut self, _: bool, _: bool) {}
+        fn local_root_devtools_page(
+            &mut self,
+            _: dom_api::FrameId,
+        ) -> Box<dyn dom_api::DevToolsPage + '_> {
+            unreachable!("not used in stub tests")
+        }
+    }
+
+    fn test_flags() -> RendererFlags {
+        RendererFlags {
+            test_fonts: true,
+            web_tests: false,
+            wait_for_all_pipeline_stages_before_draw: false,
+            automation: false,
+            user_agent: String::new(),
+            system_colors: gfx::SystemColors::default(),
+            num_raster_threads: Some(1),
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: ParserBudget::default(),
+            new_content_rendering_delay: NEW_CONTENT_RENDERING_DELAY,
+        }
+    }
+
+    fn make_test_thread() -> (
+        RenderThread,
+        crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
+        Box<dyn std::any::Any>,
+    ) {
+        let (to_browser_tx, to_browser_rx) = crossbeam_channel::unbounded();
+        let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+        let (_sender, _comp_sender, receiver) = crate::channel();
+        let thread = RenderThread::new(
+            BrowserSender::from(to_browser_tx),
+            CompositorFrameSinkSender::local_factory(viz_tx),
+            false,
+            receiver.scheduler,
+            receiver.compositor,
+            test_flags(),
+            StubEngine::factory(),
+            None,
+            SystemFontSource::FindHere,
+        );
+        // Drain initial `RendererReady`.
+        let _ = to_browser_rx.try_recv();
+        (thread, to_browser_rx, Box::new(viz_rx))
+    }
+
+    fn shutdown_test_thread(mut thread: RenderThread) {
+        let handle = thread.thread.compositor_handle.take();
+        drop(thread);
+        if let Some(handle) = handle {
+            handle.shutdown();
+        }
+    }
+
+    fn commit_msg(frame: LocalFrameToken, navigation_id: u64, url: &str) -> RendererMsg {
+        RendererMsg::CommitNavigation {
+            frame,
+            loader: 1,
+            navigation_id,
+            begin_id: None,
+            url: url.to_owned(),
+            error_page: false,
+            mime_type: "text/html".to_owned(),
+            charset: None,
+            content_language: None,
+            body: protocol::BigBuffer::from(b"<title>Sub</title><p>hi</p>".to_vec()),
+            body_pipe: None,
+            history: HistoryEntryParams {
+                index: 0,
+                length: 1,
+                entries_heard: 0,
+                state: None,
+                manual_scroll_restoration: false,
+            },
+            navigation_start: ipc::TimeTicks::now(),
+            loaded: None,
+            navigation_type: protocol::renderer::FrameLoadType::Standard,
+            paint_holding: false,
+            sandbox_flags: protocol::sandbox::SandboxFlags::NONE,
+            script_engine: ScriptEngineKind::JavaScript,
+            frame_name: None,
+        }
+    }
+
+    #[test]
+    fn pre_engine_remote_frames_buffer_and_replay_before_subframe_local_root() {
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let page = PageToken(7);
+        let parent_remote = RemoteFrameToken([0x11; 16]);
+        let dropped_remote = RemoteFrameToken([0x22; 16]);
+        let sub_local = LocalFrameToken([0x33; 16]);
+
+        // Buffer remote frames, replication update, crash, and delete before engine exists.
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateRemoteFrame {
+                page,
+                token: parent_remote,
+                devtools_frame_token: DevToolsFrameToken([0xA1; 16]),
+                parent: None,
+                is_main_frame: true,
+                replication: FrameReplicationState {
+                    name: "initial".to_owned(),
+                    ..FrameReplicationState::default()
+                },
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DidUpdateReplicationState {
+                remote: parent_remote,
+                replication: FrameReplicationState {
+                    name: "updated-parent".to_owned(),
+                    ..FrameReplicationState::default()
+                },
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::ChildFrameCrashed {
+                remote: parent_remote,
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateRemoteFrame {
+                page,
+                token: dropped_remote,
+                devtools_frame_token: DevToolsFrameToken([0xA2; 16]),
+                parent: Some(FrameToken::Remote(parent_remote)),
+                is_main_frame: false,
+                replication: FrameReplicationState::default(),
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DeleteRemoteFrame {
+                remote: dropped_remote,
+            },
+        ));
+        assert!(thread.engine.is_none());
+        assert_eq!(thread.pending_remote_frames.len(), 1);
+        assert!(thread.pending_remote_frames[0].crashed);
+        assert_eq!(
+            thread.pending_remote_frames[0].replication.name,
+            "updated-parent"
+        );
+
+        // Create a hidden subframe local root for the same page; first_local_root
+        // must update the PageState created by CreateRemoteFrame with hidden=true, focused=true.
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                local_root: sub_local,
+                devtools_frame_token: DevToolsFrameToken([0xB3; 16]),
+                page,
+                is_main_frame: false,
+                parent: Some(parent_remote),
+                replication: FrameReplicationState {
+                    name: "oopif-child".to_owned(),
+                    ..FrameReplicationState::default()
+                },
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 2,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: true,
+                focused: true,
+            },
+        ));
+        assert!(thread.engine.is_none());
+        assert!(thread.pages[0].page_hidden);
+        assert!(thread.pages[0].page_focused);
+
+        // CommitNavigation creates the engine and replays pending remotes BEFORE local roots.
+        assert!(thread.handle_message(
+            Some(sub_local),
+            commit_msg(sub_local, 1, "https://b.test/frame"),
+        ));
+        assert!(thread.pending_remote_frames.is_empty());
+
+        let events = take_stub_events(&mut thread);
+        let pos_remote = events
+            .iter()
+            .position(|e| e == "create_remote_frame:page=1:main=true:name=updated-parent")
+            .expect("replayed remote frame");
+        let pos_crash = events
+            .iter()
+            .position(|e| e == &format!("child_frame_crashed:{parent_remote}:true"))
+            .expect("replayed crashed state");
+        let pos_local = events
+            .iter()
+            .position(|e| e == "create_local_root:1:page=1")
+            .expect("created local root");
+        let pos_cfg = events
+            .iter()
+            .position(|e| e == "configure_local_root:1:main=false:parent=true:name=oopif-child")
+            .expect("configured local root");
+        let pos_name = events
+            .iter()
+            .position(|e| e == "set_frame_name:1:oopif-child")
+            .expect("replicated name applied on first commit");
+        assert!(
+            pos_remote < pos_crash
+                && pos_crash < pos_local
+                && pos_local < pos_cfg
+                && pos_cfg < pos_name
+        );
+
+        // Subframe local root suppresses tab-level UpdateTitle,
+        // DidReceiveUserActivation, RequestClose, and NewContentTimeout, while
+        // still emitting its own routed DidCommitNavigation and DidFinishLoad.
+        {
+            let mut active = thread.active_root(sub_local).unwrap();
+            let doc = active
+                .root
+                .render_frames
+                .top_document()
+                .unwrap()
+                .node()
+                .clone();
+            active.engine.as_mut().unwrap().dom_mut().mutate(|cx| {
+                let d = doc.get(cx.gc);
+                cx.set_load_ended(d);
+                let win = cx.window_of(d).unwrap();
+                cx.notify_activation(win);
+            });
+            active.update_title();
+            active.tell_user_activation();
+            active.tell_hidden_load();
+            // Even if paint_holding was false on CommitNavigation, subframe must not
+            // schedule a main-frame NewContentTimeout.
+            assert!(active.root.new_content_due.is_none());
+        }
+
+        let sent: Vec<_> = from_renderer.try_iter().collect();
+        assert!(
+            sent.iter().any(|r| r.local_root == Some(sub_local)
+                && matches!(r.msg, RendererHostMsg::DidCommitNavigation { frame, .. } if frame == sub_local)),
+            "subframe must send routed DidCommitNavigation: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|r| r.local_root == Some(sub_local)
+                && matches!(
+                    r.msg,
+                    RendererHostMsg::DidFinishLoad {
+                        navigation_id: 1,
+                        ..
+                    }
+                )),
+            "subframe local root must still send its own routed DidFinishLoad: {sent:?}"
+        );
+        assert!(
+            sent.iter().all(|r| !matches!(
+                r.msg,
+                RendererHostMsg::UpdateTitle(_)
+                    | RendererHostMsg::DidReceiveUserActivation
+                    | RendererHostMsg::RequestClose
+            )),
+            "subframe local root must not send tab-level host messages: {sent:?}"
+        );
+
+        // Live-engine remote messages: swap, update, crash, delete, and destroy local root.
+        let child_local = LocalFrameToken([0x44; 16]);
+        let child_remote = RemoteFrameToken([0x55; 16]);
+        let restored_local = LocalFrameToken([0x66; 16]);
+        assert!(thread.handle_message(
+            Some(sub_local),
+            RendererMsg::SwapLocalToRemote {
+                frame: child_local,
+                remote: child_remote,
+                replication: FrameReplicationState {
+                    name: "swapped".to_owned(),
+                    ..FrameReplicationState::default()
+                },
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DidUpdateReplicationState {
+                remote: child_remote,
+                replication: FrameReplicationState {
+                    name: "swapped-2".to_owned(),
+                    ..FrameReplicationState::default()
+                },
+            },
+        ));
+        assert!(thread.handle_message(
+            Some(sub_local),
+            RendererMsg::ChildFrameCrashed {
+                remote: child_remote,
+            },
+        ));
+        assert!(thread.handle_message(
+            Some(sub_local),
+            RendererMsg::SwapRemoteToLocal {
+                remote: child_remote,
+                new_local: restored_local,
+                devtools_frame_token: DevToolsFrameToken(restored_local.0),
+                sandbox: protocol::sandbox::SandboxFlags::SCRIPTS,
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DeleteRemoteFrame {
+                remote: parent_remote,
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DestroyLocalRoot {
+                local_root: sub_local,
+            },
+        ));
+
+        let live_events = take_stub_events(&mut thread);
+        assert!(live_events.contains(&format!(
+            "swap_local_to_remote:{child_local}:{child_remote}:name=swapped"
+        )));
+        assert!(live_events.contains(&format!(
+            "update_replication_state:{child_remote}:true:name=swapped-2"
+        )));
+        assert!(live_events.contains(&format!("child_frame_crashed:{child_remote}:true")));
+        assert!(live_events.contains(&format!(
+            "swap_remote_to_local:{child_remote}:{restored_local}:sandbox={}",
+            protocol::sandbox::SandboxFlags::SCRIPTS.bits()
+        )));
+        assert!(live_events.contains(&format!("delete_remote_frame:{parent_remote}:true")));
+        assert!(live_events.contains(&"destroy_local_root:1".to_owned()));
+        assert!(live_events.contains(&"close_page:1".to_owned()));
+
+        shutdown_test_thread(thread);
+    }
+
+    #[test]
+    fn renderer_frame_client_routes_remote_tokens_and_guards_main_frame_messages() {
+        use dom_api::FrameClient as _;
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (_sender, _comp, receiver) = crate::channel();
+        let local_root = LocalFrameToken([0x77; 16]);
+        let bound = BrowserSender::from(tx).bound(local_root);
+        let log_agent = Rc::new(log_agent::LogAgent::new(bound.clone()));
+        let network_agent = Rc::new(network_agent::NetworkAgent::new(
+            bound.clone(),
+            1,
+            log_agent,
+        ));
+        let page_agent = Rc::new(page_agent::PageAgent::new(
+            bound.clone(),
+            network_agent.clone(),
+        ));
+        let dom_agent = Rc::new(dom_agent::DomAgent::new(bound.clone()));
+        let opened_roots = Rc::new(OpenedRootFactory {
+            process_to_browser: bound.clone(),
+            id_prefix: 1,
+            scheduler: receiver.scheduler.clone(),
+            request_urls: crate::loader::RequestUrls::default(),
+            blob_urls: BlobUrls::new(bound.clone()),
+            pending: RefCell::new(Vec::new()),
+        });
+
+        let make_client = |is_main_frame| documents::RendererFrameClient {
+            local_root,
+            is_main_frame,
+            to_browser: bound.clone(),
+            page_agent: page_agent.clone(),
+            dom_agent: dom_agent.clone(),
+            network_agent: network_agent.clone(),
+            scheduler: receiver.scheduler.clone(),
+            own_history_entries: OwnHistoryEntries::default(),
+            opened_roots: opened_roots.clone(),
+        };
+
+        let mut dom = dom::Dom::new();
+        let (doc, iframe) = dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let html = cx.create_element(doc, dom::QualName::html("html"));
+            cx.append_child(doc, html).unwrap();
+            let iframe = cx.create_element(doc, dom::QualName::html("iframe"));
+            cx.append_child(html, iframe).unwrap();
+            (cx.root(doc), cx.root(iframe))
+        });
+
+        // Subframe client suppresses UpdateTitle and RequestClose, but routes Remote tokens.
+        let mut sub_client = make_client(false);
+        sub_client.title_changed("Ignored");
+        let close = dom::FrameNavigation::Close;
+        let _ = sub_client.navigate(
+            &dom_api::NavigationAsked {
+                frame: Some(local_root),
+                initiator: Some(local_root),
+                top: true,
+                document: &doc,
+                navigation: &close,
+                has_user_activation: false,
+            },
+            &dom,
+        );
+        let remote = RemoteFrameToken([0x88; 16]);
+        sub_client.frame_policy_changed(
+            FrameToken::Remote(remote),
+            protocol::sandbox::SandboxFlags::SCRIPTS,
+        );
+        let nav = dom_api::ChildNavigation::Src("https://c.test/".to_owned());
+        let _ = sub_client.navigate_child(
+            &dom_api::ChildNavigationAsked {
+                frame: Some(FrameToken::Remote(remote)),
+                parent: Some(local_root),
+                owner: &iframe,
+                document: None,
+                initial: false,
+                navigation: &nav,
+                here: false,
+                stack: None,
+                has_user_activation: false,
+            },
+            &dom,
+        );
+        sub_client.frame_detached(FrameToken::Remote(remote));
+
+        let sub_msgs: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert!(
+            sub_msgs.iter().all(|m| !matches!(
+                m,
+                RendererHostMsg::UpdateTitle(_) | RendererHostMsg::RequestClose
+            )),
+            "subframe client must suppress UpdateTitle/RequestClose: {sub_msgs:?}"
+        );
+        assert!(matches!(
+            sub_msgs.first(),
+            Some(RendererHostMsg::DidChangeFramePolicy {
+                frame,
+                sandbox,
+            }) if *frame == FrameToken::Remote(remote)
+                && *sandbox == protocol::sandbox::SandboxFlags::SCRIPTS
+        ));
+        assert!(matches!(
+            sub_msgs.get(1),
+            Some(RendererHostMsg::DidChangeSrcDoc { frame, .. })
+                if *frame == FrameToken::Remote(remote)
+        ));
+        assert!(matches!(
+            sub_msgs.get(2),
+            Some(RendererHostMsg::BeginNavigation { frame, .. })
+                if *frame == FrameToken::Remote(remote)
+        ));
+        assert!(matches!(
+            sub_msgs.get(3),
+            Some(RendererHostMsg::DidDetachFrame { frame })
+                if *frame == FrameToken::Remote(remote)
+        ));
+
+        // Main-frame client DOES send UpdateTitle and RequestClose.
+        let mut main_client = make_client(true);
+        main_client.title_changed("Shown");
+        let _ = main_client.navigate(
+            &dom_api::NavigationAsked {
+                frame: Some(local_root),
+                initiator: Some(local_root),
+                top: true,
+                document: &doc,
+                navigation: &close,
+                has_user_activation: false,
+            },
+            &dom,
+        );
+        let main_msgs: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert!(matches!(
+            main_msgs.first(),
+            Some(RendererHostMsg::UpdateTitle(t)) if t == "Shown"
+        ));
+        assert!(matches!(
+            main_msgs.get(1),
+            Some(RendererHostMsg::RequestClose)
+        ));
     }
 }

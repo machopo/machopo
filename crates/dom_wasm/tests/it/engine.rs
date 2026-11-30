@@ -522,7 +522,7 @@ impl dom_api::FrameClient for Navigations {
 
     fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: dom::NodeId) {}
 
-    fn frame_detached(&mut self, _: dom_api::LocalFrameToken) {}
+    fn frame_detached(&mut self, _: dom_api::FrameToken) {}
 
     fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
         self.0

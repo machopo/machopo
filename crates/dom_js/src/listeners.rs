@@ -287,6 +287,10 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::discard_child(self.scope, document);
     }
 
+    fn discard_remote_child(&mut self, owner: &dom::NodeRoot) {
+        crate::frames::discard_remote_child(self.scope, owner);
+    }
+
     fn perform_microtask_checkpoint(&mut self) {
         perform_microtask_checkpoint(self.scope);
     }

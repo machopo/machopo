@@ -56,6 +56,7 @@ mod node_tree;
 mod performance;
 mod queries;
 mod ranges;
+mod remote_frame;
 mod resize_observers;
 mod script_members;
 mod scripts;

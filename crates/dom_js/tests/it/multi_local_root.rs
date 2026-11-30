@@ -194,8 +194,10 @@ impl FrameClient for RecordingFrameClient {
 
     fn child_document_created(&mut self, _: DevToolsFrameToken, _: NodeId) {}
 
-    fn frame_detached(&mut self, frame: LocalFrameToken) {
-        self.detached.borrow_mut().push(frame);
+    fn frame_detached(&mut self, frame: dom_api::FrameToken) {
+        if let Some(local) = frame.as_local() {
+            self.detached.borrow_mut().push(local);
+        }
     }
 
     fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {

@@ -485,6 +485,96 @@ impl ScriptEngine for V8Engine {
             .create_local_root(page, local_token, devtools_token)
     }
 
+    fn configure_local_root(
+        &mut self,
+        root: FrameId,
+        is_main_frame: bool,
+        parent: Option<dom_api::RemoteFrameToken>,
+        replication: dom_api::FrameReplicationState,
+    ) {
+        self.state()
+            .frames
+            .configure_local_root(root, is_main_frame, parent, replication);
+    }
+
+    fn is_main_frame_root(&mut self, root: FrameId) -> bool {
+        self.state().frames.is_main_frame(root)
+    }
+
+    fn create_remote_frame(&mut self, init: dom_api::RemoteFrameInit) {
+        self.state().frames.create_remote_frame(init);
+    }
+
+    fn swap_local_to_remote(
+        &mut self,
+        frame: dom_api::LocalFrameToken,
+        remote: dom_api::RemoteFrameToken,
+        replication: dom_api::FrameReplicationState,
+    ) -> Option<FrameId> {
+        let swapped = {
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let bootstrap = v8::Local::new(scope, &self.bootstrap);
+            let scope = &mut v8::ContextScope::new(scope, bootstrap);
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            crate::frames::swap_local_to_remote(&mut scope, frame, remote, replication)
+        };
+        if swapped.is_some() {
+            self.perform_microtask_checkpoint();
+        }
+        swapped
+    }
+
+    fn swap_remote_to_local(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        new_local: dom_api::LocalFrameToken,
+        devtools_token: dom_api::DevToolsFrameToken,
+        sandbox: dom_api::SandboxFlags,
+    ) -> Option<FrameId> {
+        let isolate = self.data.isolate();
+        v8::scope!(let scope, isolate);
+        let bootstrap = v8::Local::new(scope, &self.bootstrap);
+        let scope = &mut v8::ContextScope::new(scope, bootstrap);
+        let mut scope = state::scope(scope).expect("the engine's DOM");
+        crate::frames::swap_remote_to_local(&mut scope, remote, new_local, devtools_token, sandbox)
+    }
+
+    fn delete_remote_frame(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
+        crate::frames::delete_remote_frame(self.state(), remote)
+    }
+
+    fn update_replication_state(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        replication: dom_api::FrameReplicationState,
+    ) -> bool {
+        self.state()
+            .frames
+            .update_replication_state(remote, replication)
+    }
+
+    fn child_frame_crashed(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
+        self.state().frames.mark_remote_crashed(remote)
+    }
+
+    fn remote_frame_info(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+    ) -> Option<dom_api::RemoteFrameInfo> {
+        self.state()
+            .frames
+            .remote(remote)
+            .map(crate::frames::RemoteFrame::info)
+    }
+
+    fn remote_frame_of_owner(&mut self, owner: dom::NodeId) -> Option<dom_api::RemoteFrameToken> {
+        self.state()
+            .frames
+            .remote_of_owner(owner)
+            .map(|rf| rf.token)
+    }
+
     fn destroy_local_root(&mut self, root: FrameId) -> Option<Box<dyn dom_api::FrameLayout>> {
         let (data, removed) = self.state().frames.remove_local_root(root)?;
         let documents: Vec<NodeRoot> = removed.iter().map(|f| f.document.clone()).collect();
@@ -2122,11 +2212,12 @@ impl V8Engine {
             // the browsing context: carry them onto the new window, and
             // retarget every top-level window whose `opener` pointed at the
             // old window to the new window so a later close clears `opener`.
+            let is_main_frame = state.frames.is_main_frame(frame);
             if let Some(before) = &before_document {
                 let tops: Vec<NodeRoot> = state
                     .frames
                     .iter()
-                    .filter(|existing| existing.parent.is_none())
+                    .filter(|existing| state.frames.is_main_frame(existing.id))
                     .map(|existing| existing.document.clone())
                     .collect();
                 state.dom.mutate(|cx| {
@@ -2136,7 +2227,7 @@ impl V8Engine {
                     ) else {
                         return;
                     };
-                    if is_root {
+                    if is_main_frame {
                         cx.set_window_opener(after, cx.window_opener(before));
                         cx.set_window_opened_by_script(after, cx.window_opened_by_script(before));
                         cx.set_window_closing(after, cx.window_closing(before));
@@ -2150,6 +2241,18 @@ impl V8Engine {
                         {
                             cx.set_window_opener(top, Some(after));
                         }
+                    }
+                });
+            } else if is_root
+                && let Some(replicated_name) = state
+                    .frames
+                    .local_root_data(local_root)
+                    .map(|data| data.replication.name.clone())
+                    .filter(|name| !name.is_empty())
+            {
+                state.dom.mutate(|cx| {
+                    if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                        cx.set_window_name(window, replicated_name);
                     }
                 });
             }

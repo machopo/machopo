@@ -1,0 +1,366 @@
+# Stage 2 mutation test spec for RFC 0142 (dom remote flag, dom_api owner
+# routing, dom_js RemoteFrame & local-root/main-frame split, renderer wiring).
+
+timeout = 300
+
+[[mutant]]
+name = "dom_set_remote_frame_drops_clear_content_document"
+file = "crates/dom/src/frame.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "frames::"]
+from = '''        if remote {
+            debug_assert_eq!(self.kind(owner), NodeKind::Element);
+            if self.content_document(owner).is_some() {
+                self.set_content_document(owner, None);
+            }
+            self.element_data(owner).remote_frame.set(true);'''
+to = '''        if remote {
+            debug_assert_eq!(self.kind(owner), NodeKind::Element);
+            self.element_data(owner).remote_frame.set(true);'''
+
+[[mutant]]
+name = "dom_set_content_document_keeps_remote_flag"
+file = "crates/dom/src/frame.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "frames::"]
+from = '''        if let Some(document) = document {
+            data.remote_frame.set(false);
+            self.ensure_document_data(document)'''
+to = '''        if let Some(document) = document {
+            self.ensure_document_data(document)'''
+
+[[mutant]]
+name = "dom_discard_document_tree_keeps_remote_flag"
+file = "crates/dom/src/frame.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "frames::"]
+from = '''                } else if self.is_remote_frame(node) {
+                    self.set_remote_frame(node, false);
+                }'''
+to = '''                } else if self.is_remote_frame(node) {
+                }'''
+
+[[mutant]]
+name = "dom_api_src_changed_ignores_remote_frame"
+file = "crates/dom_api/src/frame.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''                    let has_frame =
+                        cx.content_document(owner).is_some() || cx.is_remote_frame(owner);'''
+to = '''                    let has_frame =
+                        cx.content_document(owner).is_some();'''
+
+[[mutant]]
+name = "dom_api_sandbox_changed_ignores_remote_frame"
+file = "crates/dom_api/src/frame.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''                    (cx.content_document(owner).is_some() || cx.is_remote_frame(owner))
+                        .then(|| (cx.root(owner), iframe_sandbox(cx, owner)))'''
+to = '''                    cx.content_document(owner).is_some()
+                        .then(|| (cx.root(owner), iframe_sandbox(cx, owner)))'''
+
+[[mutant]]
+name = "dom_api_remove_child_frame_ignores_remote_frame"
+file = "crates/dom_api/src/frame.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''        if let Some(document) = cx.content_document(owner) {
+            Some(Ok(cx.root(document)))
+        } else if cx.is_remote_frame(owner) {
+            Some(Err(cx.root(owner)))
+        } else {'''
+to = '''        if let Some(document) = cx.content_document(owner) {
+            Some(Ok(cx.root(document)))
+        } else if false && cx.is_remote_frame(owner) {
+            Some(Err(cx.root(owner)))
+        } else {'''
+
+[[mutant]]
+name = "dom_js_close_page_leaks_remote_frames"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''    pub(crate) fn close_page(&mut self, page: PageId) {
+        self.pages.retain(|p| p.id != page);
+        self.remote_frames.retain(|rf| rf.page != page);
+    }'''
+to = '''    pub(crate) fn close_page(&mut self, page: PageId) {
+        self.pages.retain(|p| p.id != page);
+    }'''
+
+[[mutant]]
+name = "dom_js_update_replication_keeps_crashed"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''        rf.replication = replication;
+        rf.crashed = false;
+        true'''
+to = '''        rf.replication = replication;
+        true'''
+
+[[mutant]]
+name = "dom_js_tell_title_ignores_is_main_frame"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''        let Some(root_data) = local_roots.iter_mut().find(|r| r.id == root) else {
+            return;
+        };
+        if !root_data.is_main_frame {
+            return;
+        }'''
+to = '''        let Some(root_data) = local_roots.iter_mut().find(|r| r.id == root) else {
+            return;
+        };'''
+
+[[mutant]]
+name = "dom_js_tell_lifecycle_uses_local_root_not_main_frame"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''    let is_top = state.frames.is_main_frame(frame);
+    state.frames.tell_title(local_root, &state.dom);'''
+to = '''    let is_top = frame == local_root;
+    state.frames.tell_title(local_root, &state.dom);'''
+
+[[mutant]]
+name = "dom_js_navigate_uses_local_root_not_main_frame"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''    let is_top = state.frames.is_main_frame(frame);
+    let initiator_document = initiator.clone();'''
+to = '''    let is_top = frame == local_root;
+    let initiator_document = initiator.clone();'''
+
+[[mutant]]
+name = "dom_js_related_top_documents_includes_subframe_local_root"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''                    .filter(move |root| root.page == other.id && root.is_main_frame)'''
+to = '''                    .filter(move |root| root.page == other.id)'''
+
+[[mutant]]
+name = "dom_js_swap_local_to_remote_allows_root"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''        if frame.parent.is_none() || frame.owner.is_none() {
+            return None;
+        }'''
+to = '''        if frame.owner.is_none() && false {
+            return None;
+        }'''
+
+[[mutant]]
+name = "dom_js_swap_local_to_remote_skips_unload"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''    unload_frame(scope, frame_id);
+
+    let (state, _) = scope.state_mut();'''
+to = '''    let (state, _) = scope.state_mut();'''
+
+[[mutant]]
+name = "dom_js_swap_local_to_remote_skips_layout_remove"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''    if let Some(mut layout) = state.layouts.lend_root(local_root) {
+        layout.child_frame_removed(frame_id);
+        state.layouts.restore_root(local_root, Some(layout));
+    }'''
+to = '''    if let Some(layout) = state.layouts.lend_root(local_root) {
+        state.layouts.restore_root(local_root, Some(layout));
+    }'''
+
+[[mutant]]
+name = "dom_js_swap_remote_to_local_skips_layout_create"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''    if let Some(mut layout) = state.layouts.lend_root(local_root) {
+        layout.child_frame_created(id, parent_doc_id, owner_id, document, document_id);
+        state.layouts.restore_root(local_root, Some(layout));
+    }'''
+to = '''    if let Some(layout) = state.layouts.lend_root(local_root) {
+        let _ = (parent_doc_id, owner_id, document, document_id);
+        state.layouts.restore_root(local_root, Some(layout));
+    }'''
+
+[[mutant]]
+name = "dom_js_swap_remote_to_local_drops_replicated_name"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''        cx.set_window_name(window, replicated_name);'''
+to = '''        let _ = replicated_name;
+        cx.set_window_name(window, String::new());'''
+
+[[mutant]]
+name = "dom_js_delete_remote_frame_keeps_owner_remote_flag"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''    if let Some(owner) = &removed.owner {
+        state
+            .dom
+            .mutate(|cx| cx.set_remote_frame(owner.get(cx.gc), false));
+    }'''
+to = '''    if let Some(_owner) = &removed.owner {
+    }'''
+
+[[mutant]]
+name = "dom_js_clear_children_skips_remote_detach"
+file = "crates/dom_js/src/frames.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''        self.tell_removed(root, &removed, &direct_remotes, root);'''
+to = '''        let _ = direct_remotes;
+        self.tell_removed(root, &removed, &[], root);'''
+
+[[mutant]]
+name = "dom_js_create_window_drops_initial_replicated_name"
+file = "crates/dom_js/src/engine.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_frame::"]
+from = '''            } else if is_root
+                && let Some(replicated_name) = state
+                    .frames
+                    .local_root_data(local_root)
+                    .map(|data| data.replication.name.clone())
+                    .filter(|name| !name.is_empty())'''
+to = '''            } else if false
+                && is_root
+                && let Some(replicated_name) = state
+                    .frames
+                    .local_root_data(local_root)
+                    .map(|data| data.replication.name.clone())
+                    .filter(|name| !name.is_empty())'''
+
+[[mutant]]
+name = "renderer_create_local_root_forgets_first_local_root_sync"
+file = "crates/renderer/src/render_thread.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''            if first_local_root {
+                existing.page_hidden = hidden;
+                existing.page_focused = focused;'''
+to = '''            if false && first_local_root {
+                existing.page_hidden = hidden;
+                existing.page_focused = focused;'''
+
+[[mutant]]
+name = "renderer_handle_delete_remote_before_engine_noop"
+file = "crates/renderer/src/render_thread.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        self.pending_remote_frames.retain(|rf| rf.token != remote);'''
+to = '''        let _ = remote;'''
+
+[[mutant]]
+name = "renderer_handle_did_update_replication_before_engine_noop"
+file = "crates/renderer/src/render_thread.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''            pending.replication = replication;
+            pending.crashed = false;'''
+to = '''            let _ = (pending, replication);'''
+
+[[mutant]]
+name = "renderer_handle_child_frame_crashed_before_engine_noop"
+file = "crates/renderer/src/render_thread.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''            pending.crashed = true;'''
+to = '''            let _ = pending;'''
+
+[[mutant]]
+name = "renderer_commit_paint_holding_ignores_is_main_frame"
+file = "crates/renderer/src/render_thread.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        if committed && is_main_frame && !paint_holding {
+            self.end_paint_holding();
+        }'''
+to = '''        if committed && is_local_root && !paint_holding {
+            self.end_paint_holding();
+        }'''
+
+[[mutant]]
+name = "renderer_ensure_engine_skips_pending_remote_replay"
+file = "crates/renderer/src/render_thread/devtools.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        for pending in self.pending_remote_frames.drain(..) {'''
+to = '''        for pending in std::iter::empty::<super::PendingRemoteFrame>() {'''
+
+[[mutant]]
+name = "renderer_ensure_engine_skips_configure_local_root"
+file = "crates/renderer/src/render_thread/devtools.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''            let root_frame =
+                engine.create_local_root(page_id, root.token, root.devtools_frame_token);
+            engine.configure_local_root(
+                root_frame,
+                root.is_main_frame,
+                root.parent,
+                root.replication.clone(),
+            );'''
+to = '''            let root_frame =
+                engine.create_local_root(page_id, root.token, root.devtools_frame_token);'''
+
+[[mutant]]
+name = "renderer_commit_drops_replicated_name_fallback"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        if !had_document
+            && let Some(name) = frame_name.or_else(|| {
+                (!self.root.replication.name.is_empty())
+                    .then_some(self.root.replication.name.as_str())
+            })
+        {'''
+to = '''        if !had_document && let Some(name) = frame_name {'''
+
+[[mutant]]
+name = "renderer_commit_new_content_timeout_ignores_is_main_frame"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        if self.root.is_main_frame {
+            self.start_new_content_rendering_timeout();
+        }'''
+to = '''        self.start_new_content_rendering_timeout();'''
+
+[[mutant]]
+name = "renderer_tell_user_activation_ignores_is_main_frame"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        if !self.root.is_main_frame || self.root.activation_told {
+            return;
+        }'''
+to = '''        if self.root.activation_told {
+            return;
+        }'''
+
+[[mutant]]
+name = "renderer_swap_local_to_remote_noop"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        let Some(old_frame) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.swap_local_to_remote(frame, remote, replication))
+        else {'''
+to = '''        let _ = (frame, remote, replication);
+        let Some(old_frame) = None::<FrameId> else {'''
+
+[[mutant]]
+name = "renderer_swap_remote_to_local_noop"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''        let Some(_) = self.engine.as_mut().and_then(|engine| {
+            engine.swap_remote_to_local(remote, new_local, devtools_frame_token, sandbox)
+        }) else {'''
+to = '''        let _ = (remote, new_local, devtools_frame_token, sandbox);
+        let Some(_) = None::<FrameId> else {'''
+
+[[mutant]]
+name = "renderer_frame_client_title_changed_ignores_is_main_frame"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''    fn title_changed(&mut self, title: &str) {
+        if !self.is_main_frame {
+            return;
+        }'''
+to = '''    fn title_changed(&mut self, title: &str) {'''
+
+[[mutant]]
+name = "renderer_frame_client_close_ignores_is_main_frame"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::tests::"]
+from = '''            FrameNavigation::Close => {
+                if asked.top && self.is_main_frame {
+                    let _ = self.to_browser.send(RendererHostMsg::RequestClose);
+                }'''
+to = '''            FrameNavigation::Close => {
+                if asked.top {
+                    let _ = self.to_browser.send(RendererHostMsg::RequestClose);
+                }'''

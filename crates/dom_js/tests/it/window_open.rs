@@ -147,7 +147,7 @@ impl FrameClient for WindowOpener {
 
     fn child_document_created(&mut self, _: DevToolsFrameToken, _: NodeId) {}
 
-    fn frame_detached(&mut self, _: LocalFrameToken) {}
+    fn frame_detached(&mut self, _: dom_api::FrameToken) {}
 
     fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
         self.navigations.borrow_mut().push(RecordedNav {

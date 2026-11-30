@@ -380,6 +380,29 @@ impl<'gc> Cx<'_, 'gc> {
             .get(self.gc)
     }
 
+    /// Whether `owner` (an `<iframe>`) currently hosts an out-of-process
+    /// `RemoteFrame` proxy rather than a local content document.
+    pub fn is_remote_frame(&self, owner: NodeRef<'gc>) -> bool {
+        self.existing_element_data(owner)
+            .is_some_and(|data| data.into_ref().remote_frame.get())
+    }
+
+    /// Marks `owner` as hosting (or no longer hosting) an out-of-process
+    /// `RemoteFrame` proxy. Setting `remote == true` detaches any existing
+    /// local `content_document` link (without discarding, which the caller
+    /// handles).
+    pub fn set_remote_frame(&self, owner: NodeRef<'gc>, remote: bool) {
+        if remote {
+            debug_assert_eq!(self.kind(owner), NodeKind::Element);
+            if self.content_document(owner).is_some() {
+                self.set_content_document(owner, None);
+            }
+            self.element_data(owner).remote_frame.set(true);
+        } else if let Some(data) = self.existing_element_data(owner) {
+            data.into_ref().remote_frame.set(false);
+        }
+    }
+
     /// The `<iframe>` whose content document `document` is, if it is one.
     pub fn frame_owner(&self, document: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         self.document_data(document)?
@@ -555,6 +578,7 @@ impl<'gc> Cx<'_, 'gc> {
         });
         data.content_document.set(self.gc, document);
         if let Some(document) = document {
+            data.remote_frame.set(false);
             self.ensure_document_data(document)
                 .frame_owner
                 .set(self.gc, Some(owner));
@@ -680,6 +704,8 @@ impl<'gc> Cx<'_, 'gc> {
                 if let Some(inner) = self.content_document(node) {
                     self.set_content_document(node, None);
                     documents.push(inner);
+                } else if self.is_remote_frame(node) {
+                    self.set_remote_frame(node, false);
                 }
             });
         }

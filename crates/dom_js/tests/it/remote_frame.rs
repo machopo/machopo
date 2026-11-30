@@ -1,0 +1,844 @@
+//! `RemoteFrame` proxies, in-place local <-> remote swaps, owner element
+//! routing with `FrameToken::Remote`, and main-frame vs subframe local-root
+//! separation in `V8Engine`.
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dom::NodeId;
+use dom_api::{
+    ChildNavigation, ClassicScript, DevToolsFrameToken, DocumentLifecycle, EngineSettings,
+    FrameClient, FrameId, FrameLayout, FrameReplicationState, FrameToken, LocalFrameToken,
+    NewWindow, NewWindowAsked, OpenedPage, RemoteFrameInit, RemoteFrameToken, ReplicatedOrigin,
+    SandboxFlags, ScriptEngine,
+};
+use dom_js::V8Engine;
+use gfx::{ElementBox, PointF, RectF, SizeF, Viewport};
+
+fn run_in(engine: &mut V8Engine, frame: FrameId, url: &str, source: &str) {
+    engine.run_classic_script(
+        frame,
+        &ClassicScript {
+            source,
+            url,
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+        },
+    );
+    engine.perform_microtask_checkpoint();
+}
+
+fn eval_str(engine: &mut V8Engine, frame: FrameId, url: &str, expr: &str) -> String {
+    run_in(
+        engine,
+        frame,
+        url,
+        &format!("testRunner.reportHarnessResults(String({expr}))"),
+    );
+    engine.take_harness_results().expect("reported")
+}
+
+fn commit_html(engine: &mut V8Engine, frame: FrameId, url: &str) -> dom::NodeRoot {
+    let doc = engine
+        .create_window(frame, url, Instant::now())
+        .expect("window created");
+    engine.dom_mut().mutate(|cx| {
+        let d = doc.get(cx.gc);
+        let html = cx.create_element(d, dom::QualName::html("html"));
+        let head = cx.create_element(d, dom::QualName::html("head"));
+        let body = cx.create_element(d, dom::QualName::html("body"));
+        cx.append_child(html, head).unwrap();
+        cx.append_child(html, body).unwrap();
+        cx.append_child(d, html).unwrap();
+    });
+    doc
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClientEvent {
+    Title(String),
+    Created(LocalFrameToken),
+    Policy(FrameToken, SandboxFlags),
+    Detached(FrameToken),
+    Navigate {
+        frame: Option<LocalFrameToken>,
+        top: bool,
+        close: bool,
+    },
+    NavigateChild {
+        frame: Option<FrameToken>,
+        has_document: bool,
+        nav: ChildNavigation,
+    },
+    Lifecycle {
+        frame: DevToolsFrameToken,
+        top: bool,
+        event: DocumentLifecycle,
+    },
+}
+
+#[derive(Clone, Default)]
+struct RecordingClient {
+    events: Rc<RefCell<Vec<ClientEvent>>>,
+}
+
+impl RecordingClient {
+    fn take(&self) -> Vec<ClientEvent> {
+        std::mem::take(&mut *self.events.borrow_mut())
+    }
+}
+
+impl FrameClient for RecordingClient {
+    fn title_changed(&mut self, title: &str) {
+        self.events
+            .borrow_mut()
+            .push(ClientEvent::Title(title.to_owned()));
+    }
+
+    fn document_lifecycle(
+        &mut self,
+        frame: DevToolsFrameToken,
+        top: bool,
+        _: NodeId,
+        _: Option<dom::DocumentLoader>,
+        event: DocumentLifecycle,
+    ) {
+        self.events
+            .borrow_mut()
+            .push(ClientEvent::Lifecycle { frame, top, event });
+    }
+
+    fn child_frame_created(&mut self, made: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {
+        self.events
+            .borrow_mut()
+            .push(ClientEvent::Created(made.frame));
+    }
+
+    fn child_document_created(&mut self, _: DevToolsFrameToken, _: NodeId) {}
+
+    fn frame_policy_changed(&mut self, frame: FrameToken, sandbox: SandboxFlags) {
+        self.events
+            .borrow_mut()
+            .push(ClientEvent::Policy(frame, sandbox));
+    }
+
+    fn frame_detached(&mut self, frame: FrameToken) {
+        self.events.borrow_mut().push(ClientEvent::Detached(frame));
+    }
+
+    fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+        self.events.borrow_mut().push(ClientEvent::Navigate {
+            frame: asked.frame,
+            top: asked.top,
+            close: matches!(asked.navigation, dom::FrameNavigation::Close),
+        });
+        None
+    }
+
+    fn navigate_child(
+        &mut self,
+        asked: &dom_api::ChildNavigationAsked<'_>,
+        _: &dom::Dom,
+    ) -> Option<u64> {
+        self.events.borrow_mut().push(ClientEvent::NavigateChild {
+            frame: asked.frame,
+            has_document: asked.document.is_some(),
+            nav: asked.navigation.clone(),
+        });
+        Some(1)
+    }
+
+    fn create_new_window(&mut self, _: &NewWindowAsked<'_>) -> NewWindow {
+        let local_token = dom_api::new_frame_token();
+        let devtools_token = DevToolsFrameToken(local_token.0);
+        NewWindow::Opened(Box::new(OpenedPage {
+            local_token,
+            devtools_token,
+            frame_client: Box::new(Self::default()),
+            load_sink: Box::new(NullLoadSink),
+            storage_host: Box::new(NullStorageHost),
+            initial_loader: Some(1),
+            focused: true,
+            hidden: false,
+        }))
+    }
+}
+
+struct NullLoadSink;
+impl dom_api::LoadSink for NullLoadSink {
+    fn start_fetch(
+        &mut self,
+        _: FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn start_image_fetch(
+        &mut self,
+        _: FrameId,
+        _: NodeId,
+        _: &str,
+        _: Option<&str>,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn start_script_fetch(
+        &mut self,
+        _: FrameId,
+        _: NodeId,
+        _: &dom::ScriptRequest,
+        _: Option<&str>,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn start_sheet_fetch(
+        &mut self,
+        _: FrameId,
+        _: NodeId,
+        _: &str,
+        _: Option<dom::ScriptCors>,
+        _: Option<&str>,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, _: FrameId) {}
+}
+
+struct NullStorageHost;
+impl dom_api::StorageHost for NullStorageHost {
+    fn open_storage_area(
+        &self,
+        _: LocalFrameToken,
+        _: dom::StorageKind,
+    ) -> Option<dom_api::OpenedStorageArea> {
+        None
+    }
+    fn storage_changed(&self, _: dom::StorageChange) {}
+}
+
+#[derive(Clone, Default)]
+struct LayoutLog {
+    created: Rc<RefCell<Vec<(FrameId, NodeId)>>>,
+    removed: Rc<RefCell<Vec<FrameId>>>,
+}
+
+struct RecordingLayout {
+    log: LayoutLog,
+}
+
+impl FrameLayout for RecordingLayout {
+    fn shows(&mut self, _: NodeId) -> bool {
+        true
+    }
+    fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+    fn element_box(&self, _: NodeId) -> Option<ElementBox> {
+        None
+    }
+    fn client_rects(&self, _: NodeId) -> Vec<RectF> {
+        Vec::new()
+    }
+    fn viewport(&self) -> Viewport {
+        Viewport {
+            size: SizeF::new(800.0, 600.0),
+            device_scale_factor: 1.0,
+            scroll: PointF::new(0.0, 0.0),
+            content_size: SizeF::new(800.0, 600.0),
+        }
+    }
+    fn window_screen_rect(&self) -> Option<RectF> {
+        None
+    }
+    fn computed_style<'gc>(
+        &self,
+        _: &dom::Cx<'_, 'gc>,
+        _: dom::NodeRef<'gc>,
+    ) -> Option<Arc<computed_style::ComputedStyle>> {
+        None
+    }
+    fn element_at(&mut self, _: PointF) -> Option<NodeId> {
+        None
+    }
+    fn elements_at(&mut self, _: PointF) -> Vec<NodeId> {
+        Vec::new()
+    }
+    fn child_frame_created(
+        &mut self,
+        frame: FrameId,
+        _: NodeId,
+        owner: NodeId,
+        _: dom::NodeRoot,
+        _: NodeId,
+    ) {
+        self.log.created.borrow_mut().push((frame, owner));
+    }
+    fn child_frame_removed(&mut self, frame: FrameId) {
+        self.log.removed.borrow_mut().push(frame);
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn replication(name: &str, host: &str, sandbox: SandboxFlags) -> FrameReplicationState {
+    FrameReplicationState {
+        name: name.to_owned(),
+        origin: ReplicatedOrigin::Tuple {
+            scheme: "https".to_owned(),
+            host: host.to_owned(),
+            port: 443,
+        },
+        sandbox,
+    }
+}
+
+#[test]
+fn create_update_crash_delete_and_close_page_for_remote_frames() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page_a = engine.create_page();
+    let page_b = engine.create_page();
+    let remote_a = RemoteFrameToken([0x11; 16]);
+    let remote_b = RemoteFrameToken([0x22; 16]);
+    let devtools_a = DevToolsFrameToken([0xA1; 16]);
+    let devtools_b = DevToolsFrameToken([0xB2; 16]);
+
+    engine.create_remote_frame(RemoteFrameInit {
+        token: remote_a,
+        devtools_token: devtools_a,
+        page: page_a,
+        parent: None,
+        is_main_frame: true,
+        replication: replication("main-a", "a.test", SandboxFlags::NONE),
+    });
+    engine.create_remote_frame(RemoteFrameInit {
+        token: remote_b,
+        devtools_token: devtools_b,
+        page: page_b,
+        parent: Some(FrameToken::Remote(remote_a)),
+        is_main_frame: false,
+        replication: replication("child-b", "b.test", SandboxFlags::ORIGIN),
+    });
+
+    let info_a = engine.remote_frame_info(remote_a).expect("remote A exists");
+    assert_eq!(info_a.token, remote_a);
+    assert_eq!(info_a.devtools_token, devtools_a);
+    assert_eq!(info_a.page, page_a);
+    assert_eq!(info_a.parent, None);
+    assert_eq!(info_a.owner, None);
+    assert!(info_a.is_main_frame);
+    assert_eq!(info_a.replication.name, "main-a");
+    assert!(!info_a.crashed);
+
+    // Marking crashed sets crashed=true; updating replication clears it.
+    assert!(engine.child_frame_crashed(remote_a));
+    assert!(engine.remote_frame_info(remote_a).unwrap().crashed);
+    assert!(!engine.child_frame_crashed(RemoteFrameToken([0xFF; 16])));
+
+    let updated = replication("renamed-a", "a2.test", SandboxFlags::SCRIPTS);
+    assert!(engine.update_replication_state(remote_a, updated.clone()));
+    let info_a = engine.remote_frame_info(remote_a).unwrap();
+    assert_eq!(info_a.replication, updated);
+    assert!(!info_a.crashed);
+    assert!(!engine.update_replication_state(RemoteFrameToken([0xFF; 16]), updated));
+
+    // Closing page_a drops remote_a while leaving page_b's remote_b intact.
+    engine.close_page(page_a);
+    assert!(engine.remote_frame_info(remote_a).is_none());
+    assert!(engine.remote_frame_info(remote_b).is_some());
+
+    // Explicit delete removes remote_b once.
+    assert!(engine.delete_remote_frame(remote_b));
+    assert!(engine.remote_frame_info(remote_b).is_none());
+    assert!(!engine.delete_remote_frame(remote_b));
+}
+
+#[test]
+fn swap_local_to_remote_preserves_iframe_and_routes_owner_changes_with_remote_token() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let main_tok = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, main_tok, DevToolsFrameToken(main_tok.0));
+    let client = RecordingClient::default();
+    let layout_log = LayoutLog::default();
+    {
+        let mut lr = engine.local_root(root).unwrap();
+        lr.set_frame_client(Box::new(client.clone()));
+        lr.set_layout(Box::new(RecordingLayout {
+            log: layout_log.clone(),
+        }));
+    }
+
+    let url = "https://a.test/";
+    let _doc = commit_html(&mut engine, root, url);
+    run_in(
+        &mut engine,
+        root,
+        url,
+        "window.unloaded = false;
+         window.mainUnloaded = false;
+         window.addEventListener('unload', () => { window.mainUnloaded = true; });
+         const f = document.createElement('iframe');
+         f.id = 'f';
+         f.name = 'sub';
+         document.body.appendChild(f);",
+    );
+
+    let child_id = engine.child_frames(root)[0];
+    let child_tok = engine.frame_token(child_id).unwrap();
+    // Commit a non-initial document so its `unload` handler fires on swap.
+    let _child_doc = commit_html(&mut engine, child_id, "https://a.test/local");
+    run_in(
+        &mut engine,
+        child_id,
+        "https://a.test/local",
+        "window.addEventListener('unload', () => { parent.unloaded = true; });",
+    );
+    let _ = client.take();
+    layout_log.removed.borrow_mut().clear();
+
+    // Swapping a local root itself is rejected before running its unload handlers.
+    let remote = RemoteFrameToken([0x33; 16]);
+    assert_eq!(
+        engine.swap_local_to_remote(
+            main_tok,
+            remote,
+            replication("root", "b.test", SandboxFlags::NONE)
+        ),
+        None
+    );
+    assert_eq!(
+        eval_str(&mut engine, root, url, "window.mainUnloaded"),
+        "false"
+    );
+
+    // Swap the child frame in place into `remote`.
+    let swapped = engine.swap_local_to_remote(
+        child_tok,
+        remote,
+        replication("sub", "b.test", SandboxFlags::NONE),
+    );
+    assert_eq!(swapped, Some(child_id));
+
+    // Old document ran unload; browser was NOT told DidDetachFrame; layout removed child view.
+    assert_eq!(eval_str(&mut engine, root, url, "window.unloaded"), "true");
+    assert!(
+        client
+            .take()
+            .into_iter()
+            .all(|e| !matches!(e, ClientEvent::Detached(_))),
+        "SwapLocalToRemote must not send frame_detached"
+    );
+    assert_eq!(*layout_log.removed.borrow(), vec![child_id]);
+    assert_eq!(engine.frame_of_token(child_tok), None);
+
+    // Owner element stayed in the DOM, contentDocument is null, remote flag is set.
+    assert_eq!(
+        eval_str(
+            &mut engine,
+            root,
+            url,
+            "document.getElementById('f') !== null && document.getElementById('f').contentDocument === null"
+        ),
+        "true"
+    );
+    let info = engine.remote_frame_info(remote).expect("remote exists");
+    let owner_id = info.owner.expect("attached to iframe owner");
+    assert_eq!(info.parent, Some(FrameToken::Local(main_tok)));
+    assert_eq!(engine.remote_frame_of_owner(owner_id), Some(remote));
+    assert!(engine.dom_mut().read(|cx| {
+        let node = cx.node_by_id(owner_id).unwrap();
+        cx.is_remote_frame(node)
+    }));
+
+    // Setting src, srcdoc, sandbox on the remote <iframe> sends FrameToken::Remote.
+    run_in(
+        &mut engine,
+        root,
+        url,
+        "{
+           const el = document.getElementById('f');
+           el.src = 'https://c.test/page';
+           el.srcdoc = '<p>hi</p>';
+           el.setAttribute('sandbox', 'allow-scripts');
+         }",
+    );
+    let events = client.take();
+    assert_eq!(
+        events,
+        vec![
+            ClientEvent::NavigateChild {
+                frame: Some(FrameToken::Remote(remote)),
+                has_document: false,
+                nav: ChildNavigation::Src("https://c.test/page".to_owned()),
+            },
+            ClientEvent::NavigateChild {
+                frame: Some(FrameToken::Remote(remote)),
+                has_document: false,
+                nav: ChildNavigation::Srcdoc("<p>hi</p>".to_owned()),
+            },
+            ClientEvent::Policy(
+                FrameToken::Remote(remote),
+                SandboxFlags::from_bits(
+                    SandboxFlags::ALL.bits()
+                        & !(SandboxFlags::SCRIPTS.bits() | SandboxFlags::AUTOMATIC_FEATURES.bits()),
+                ),
+            ),
+        ]
+    );
+
+    // Removing the remote <iframe> sends frame_detached(Remote) and drops the proxy.
+    run_in(
+        &mut engine,
+        root,
+        url,
+        "document.getElementById('f').remove();",
+    );
+    assert_eq!(
+        client.take(),
+        vec![ClientEvent::Detached(FrameToken::Remote(remote))]
+    );
+    assert!(engine.remote_frame_info(remote).is_none());
+    assert!(engine.remote_frame_of_owner(owner_id).is_none());
+}
+
+#[test]
+fn swap_remote_to_local_restores_local_child_in_place_without_create_notification() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let main_tok = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, main_tok, DevToolsFrameToken(main_tok.0));
+    let client = RecordingClient::default();
+    let layout_log = LayoutLog::default();
+    {
+        let mut lr = engine.local_root(root).unwrap();
+        lr.set_frame_client(Box::new(client.clone()));
+        lr.set_layout(Box::new(RecordingLayout {
+            log: layout_log.clone(),
+        }));
+    }
+
+    let url = "https://a.test/";
+    let _doc = commit_html(&mut engine, root, url);
+    run_in(
+        &mut engine,
+        root,
+        url,
+        "const f = document.createElement('iframe');
+         f.id = 'f';
+         document.body.appendChild(f);",
+    );
+    let child_id = engine.child_frames(root)[0];
+    let child_tok = engine.frame_token(child_id).unwrap();
+    let remote = RemoteFrameToken([0x44; 16]);
+    assert_eq!(
+        engine.swap_local_to_remote(
+            child_tok,
+            remote,
+            replication("replicated-sub", "b.test", SandboxFlags::NONE)
+        ),
+        Some(child_id)
+    );
+    let owner_id = engine.remote_frame_info(remote).unwrap().owner.unwrap();
+    let _ = client.take();
+    layout_log.created.borrow_mut().clear();
+
+    // Swap back to a fresh local child with browser-assigned token & sandbox.
+    let new_local = dom_api::new_frame_token();
+    let new_devtools = DevToolsFrameToken(new_local.0);
+    let restored = engine
+        .swap_remote_to_local(remote, new_local, new_devtools, SandboxFlags::FORMS)
+        .expect("restored local child");
+
+    assert!(
+        client
+            .take()
+            .into_iter()
+            .all(|e| !matches!(e, ClientEvent::Created(_))),
+        "SwapRemoteToLocal must not send child_frame_created"
+    );
+    assert_eq!(*layout_log.created.borrow(), vec![(restored, owner_id)]);
+    assert!(engine.remote_frame_info(remote).is_none());
+    assert_eq!(engine.frame_of_token(new_local), Some(restored));
+    assert!(engine.dom_mut().read(|cx| {
+        let node = cx.node_by_id(owner_id).unwrap();
+        !cx.is_remote_frame(node) && cx.content_document(node).is_some()
+    }));
+
+    // The restored initial about:blank carries the replicated name and sandbox.
+    assert_eq!(
+        eval_str(
+            &mut engine,
+            root,
+            url,
+            "document.getElementById('f').contentWindow.name"
+        ),
+        "replicated-sub"
+    );
+    assert!(engine.dom_mut().read(|cx| {
+        let doc = cx
+            .content_document(cx.node_by_id(owner_id).unwrap())
+            .unwrap();
+        dom_api::document_sandbox(cx, doc).contains(SandboxFlags::FORMS)
+    }));
+
+    // Committing a new document into the restored local child preserves `window.name`
+    // and applies the new sandbox flags.
+    let restored_doc = engine
+        .create_sandboxed_window(
+            restored,
+            "https://a.test/back",
+            Instant::now(),
+            SandboxFlags::FORMS | SandboxFlags::ORIGIN,
+        )
+        .expect("commit in restored local child");
+    assert!(engine.dom_mut().read(|cx| {
+        let doc = restored_doc.get(cx.gc);
+        let win = cx.window_of(doc).unwrap();
+        dom_api::document_sandbox(cx, doc).contains(SandboxFlags::FORMS | SandboxFlags::ORIGIN)
+            && cx.window_name(win) == "replicated-sub"
+    }));
+}
+
+#[test]
+fn parent_navigation_detaches_remote_children_and_delete_remote_frame_stays_quiet() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let main_tok = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, main_tok, DevToolsFrameToken(main_tok.0));
+    let client = RecordingClient::default();
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_frame_client(Box::new(client.clone()));
+
+    let url = "https://a.test/";
+    let _ = commit_html(&mut engine, root, url);
+    run_in(
+        &mut engine,
+        root,
+        url,
+        "const f1 = document.createElement('iframe');
+         const f2 = document.createElement('iframe');
+         document.body.append(f1, f2);",
+    );
+    let children = engine.child_frames(root);
+    assert_eq!(children.len(), 2);
+    let tok1 = engine.frame_token(children[0]).unwrap();
+    let tok2 = engine.frame_token(children[1]).unwrap();
+    let remote1 = RemoteFrameToken([0x51; 16]);
+    let remote2 = RemoteFrameToken([0x52; 16]);
+    engine.swap_local_to_remote(
+        tok1,
+        remote1,
+        replication("r1", "b.test", SandboxFlags::NONE),
+    );
+    engine.swap_local_to_remote(
+        tok2,
+        remote2,
+        replication("r2", "c.test", SandboxFlags::NONE),
+    );
+    let owner1 = engine.remote_frame_info(remote1).unwrap().owner.unwrap();
+    let _ = client.take();
+
+    // Browser-driven DeleteRemoteFrame clears the remote flag without DidDetachFrame.
+    assert!(engine.delete_remote_frame(remote1));
+    assert!(client.take().is_empty());
+    assert!(
+        engine
+            .dom_mut()
+            .read(|cx| !cx.is_remote_frame(cx.node_by_id(owner1).unwrap()))
+    );
+
+    // Navigating the parent detaches remaining direct remote child remote2.
+    let _ = engine
+        .create_window(root, "https://a.test/next", Instant::now())
+        .unwrap();
+    assert_eq!(
+        client.take(),
+        vec![ClientEvent::Detached(FrameToken::Remote(remote2))]
+    );
+    assert!(engine.remote_frame_info(remote2).is_none());
+}
+
+#[test]
+fn subframe_local_root_is_distinct_from_main_frame() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let main_tok = dom_api::new_frame_token();
+    let main_devtools = DevToolsFrameToken(main_tok.0);
+    let main_root = engine.create_local_root(page, main_tok, main_devtools);
+
+    let sub_tok = dom_api::new_frame_token();
+    let sub_devtools = DevToolsFrameToken(sub_tok.0);
+    let sub_root = engine.create_local_root(page, sub_tok, sub_devtools);
+    let parent_proxy = RemoteFrameToken([0x66; 16]);
+    engine.create_remote_frame(RemoteFrameInit {
+        token: parent_proxy,
+        devtools_token: DevToolsFrameToken([0x67; 16]),
+        page,
+        parent: None,
+        is_main_frame: true,
+        replication: replication("", "a.test", SandboxFlags::NONE),
+    });
+    engine.configure_local_root(
+        sub_root,
+        false,
+        Some(parent_proxy),
+        replication("oopif-sub", "b.test", SandboxFlags::NONE),
+    );
+
+    assert!(engine.is_main_frame_root(main_root));
+    assert!(!engine.is_main_frame_root(sub_root));
+
+    let main_client = RecordingClient::default();
+    let sub_client = RecordingClient::default();
+    engine
+        .local_root(main_root)
+        .unwrap()
+        .set_frame_client(Box::new(main_client.clone()));
+    engine
+        .local_root(sub_root)
+        .unwrap()
+        .set_frame_client(Box::new(sub_client.clone()));
+
+    let main_url = "https://a.test/";
+    let sub_url = "https://b.test/frame";
+    let main_doc = commit_html(&mut engine, main_root, main_url);
+    let sub_doc = commit_html(&mut engine, sub_root, sub_url);
+
+    // Initial replication.name seeds window.name on subframe local root's first commit.
+    assert_eq!(
+        eval_str(&mut engine, sub_root, sub_url, "window.name"),
+        "oopif-sub"
+    );
+
+    // Setting document.title in main_root reports title_changed; sub_root must NOT.
+    run_in(
+        &mut engine,
+        main_root,
+        main_url,
+        "document.title = 'Main Title';",
+    );
+    run_in(
+        &mut engine,
+        sub_root,
+        sub_url,
+        "document.title = 'Sub Title';",
+    );
+    engine.local_root(main_root).unwrap().tell_title();
+    engine.local_root(sub_root).unwrap().tell_title();
+    assert_eq!(
+        main_client.take(),
+        vec![ClientEvent::Title("Main Title".to_owned())]
+    );
+    assert!(
+        sub_client.take().is_empty(),
+        "subframe local root must not report tab title changes"
+    );
+
+    // `related_top_documents` excludes subframe local roots: open a popup in
+    // `main_root`'s related-page group (a distinct `PageId`), then call
+    // `window.open("", "oopif-sub")` FROM THE POPUP (while `sub_root` is still
+    // open and not closing) so `related_top_documents` inspects `page`'s local
+    // roots. It must NOT match `sub_root` as an existing top-level browsing
+    // context, so a fresh 4th local root is opened.
+    engine.dom_mut().mutate(|cx| {
+        let win = cx.window_of(main_doc.get(cx.gc)).unwrap();
+        cx.notify_activation(win);
+    });
+    run_in(
+        &mut engine,
+        main_root,
+        main_url,
+        "window.__popup = window.open('', 'popup-win');",
+    );
+    let popup_root = engine
+        .all_frames()
+        .into_iter()
+        .find(|&f| f != main_root && f != sub_root)
+        .expect("opened popup local root");
+    let popup_doc = engine.local_root(popup_root).unwrap().document().unwrap();
+    engine.dom_mut().mutate(|cx| {
+        let win = cx.window_of(popup_doc.get(cx.gc)).unwrap();
+        cx.notify_activation(win);
+    });
+    let frames_before = engine.all_frames().len();
+    run_in(
+        &mut engine,
+        popup_root,
+        main_url,
+        "window.__second = window.open('', 'oopif-sub');",
+    );
+    assert_eq!(engine.all_frames().len(), frames_before + 1);
+    assert_eq!(
+        eval_str(
+            &mut engine,
+            popup_root,
+            main_url,
+            "window.__second !== null && window.__second.location.href === 'about:blank'"
+        ),
+        "true"
+    );
+
+    // window.close() in sub_root must pass top: false (even if marked opened_by_script).
+    engine.dom_mut().mutate(|cx| {
+        let win = cx.window_of(sub_doc.get(cx.gc)).unwrap();
+        cx.set_window_opened_by_script(win, true);
+    });
+    run_in(&mut engine, sub_root, sub_url, "window.close();");
+    let sub_events = sub_client.take();
+    assert!(
+        sub_events.iter().all(|e| match e {
+            ClientEvent::Navigate { top, .. } => !*top,
+            _ => true,
+        }),
+        "subframe local root must never emit a top-level Close navigation: {sub_events:?}"
+    );
+
+    // Lifecycle events pass top: true for main_root and top: false for sub_root.
+    engine.tell_lifecycle(main_root, DocumentLifecycle::DomContentLoaded);
+    engine.tell_lifecycle(main_root, DocumentLifecycle::Load);
+    engine.tell_lifecycle(sub_root, DocumentLifecycle::DomContentLoaded);
+    engine.tell_lifecycle(sub_root, DocumentLifecycle::Load);
+    let main_lc: Vec<_> = main_client
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            ClientEvent::Lifecycle { top, event, .. } => Some((top, event)),
+            _ => None,
+        })
+        .collect();
+    let sub_lc: Vec<_> = sub_client
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            ClientEvent::Lifecycle { top, event, .. } => Some((top, event)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        main_lc,
+        vec![
+            (true, DocumentLifecycle::DomContentLoaded),
+            (true, DocumentLifecycle::Load),
+        ]
+    );
+    assert_eq!(
+        sub_lc,
+        vec![
+            (false, DocumentLifecycle::DomContentLoaded),
+            (false, DocumentLifecycle::Load),
+        ]
+    );
+}

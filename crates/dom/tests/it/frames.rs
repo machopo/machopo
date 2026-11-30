@@ -291,3 +291,56 @@ fn a_documents_load_says_how_its_subresources_use_the_cache() {
         assert_eq!(cx.subresource_cache_mode(other), Mode::Default);
     });
 }
+
+#[test]
+fn remote_frame_flag_is_mutually_exclusive_with_content_document_and_cleared_on_discard() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let top = cx.document_of(body);
+        let iframe = cx.create_element(top, QualName::html("iframe"));
+        cx.append_child(body, iframe).unwrap();
+
+        assert!(!cx.is_remote_frame(iframe));
+        let child = cx.document_of(page(cx));
+        cx.set_content_document(iframe, Some(child));
+        assert!(!cx.is_remote_frame(iframe));
+        assert_eq!(id(cx, cx.content_document(iframe)), Some(cx.node_id(child)));
+
+        // Setting remote detaches the local content_document link.
+        cx.set_remote_frame(iframe, true);
+        assert!(cx.is_remote_frame(iframe));
+        assert_eq!(id(cx, cx.content_document(iframe)), None);
+        assert_eq!(id(cx, cx.frame_owner(child)), None);
+
+        // Setting a new content_document clears the remote flag.
+        let restored = cx.document_of(page(cx));
+        cx.set_content_document(iframe, Some(restored));
+        assert!(!cx.is_remote_frame(iframe));
+        assert_eq!(
+            id(cx, cx.content_document(iframe)),
+            Some(cx.node_id(restored))
+        );
+
+        // Setting remote=false clears the flag without allocating or panicking.
+        cx.set_remote_frame(iframe, true);
+        assert!(cx.is_remote_frame(iframe));
+        cx.set_remote_frame(iframe, false);
+        assert!(!cx.is_remote_frame(iframe));
+
+        // Discarding the parent document clears remote flags on nested iframes.
+        let outer_body = page(cx);
+        let outer = cx.document_of(outer_body);
+        let outer_iframe = cx.create_element(outer, QualName::html("iframe"));
+        cx.append_child(outer_body, outer_iframe).unwrap();
+        let inner_body = page(cx);
+        let inner = cx.document_of(inner_body);
+        let remote_leaf = cx.create_element(inner, QualName::html("iframe"));
+        cx.append_child(inner_body, remote_leaf).unwrap();
+        cx.set_content_document(outer_iframe, Some(inner));
+        cx.set_remote_frame(remote_leaf, true);
+        assert!(cx.is_remote_frame(remote_leaf));
+        let _ = cx.discard_content_document(outer_iframe);
+        assert!(!cx.is_remote_frame(remote_leaf));
+    });
+}

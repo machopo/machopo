@@ -1567,11 +1567,11 @@ impl dom_api::FrameClient for Client {
         ));
     }
 
-    fn frame_policy_changed(
-        &mut self,
-        frame: dom_api::LocalFrameToken,
-        sandbox: dom_api::SandboxFlags,
-    ) {
+    fn frame_policy_changed(&mut self, frame: dom_api::FrameToken, sandbox: dom_api::SandboxFlags) {
+        let frame = match frame {
+            dom_api::FrameToken::Local(token) => token.to_string(),
+            dom_api::FrameToken::Remote(token) => format!("remote:{token}"),
+        };
         self.0
             .borrow_mut()
             .push(format!("sandbox of {frame} {:#x}", sandbox.bits()));
@@ -1587,7 +1587,11 @@ impl dom_api::FrameClient for Client {
             .push(format!("document {} of {frame}", document.get()));
     }
 
-    fn frame_detached(&mut self, frame: dom_api::LocalFrameToken) {
+    fn frame_detached(&mut self, frame: dom_api::FrameToken) {
+        let frame = match frame {
+            dom_api::FrameToken::Local(token) => token.to_string(),
+            dom_api::FrameToken::Remote(token) => format!("remote:{token}"),
+        };
         self.0.borrow_mut().push(format!("detached {frame}"));
     }
 
@@ -1609,7 +1613,10 @@ impl dom_api::FrameClient for Client {
     ) -> Option<u64> {
         let frame = asked
             .frame
-            .map(|frame| frame.to_string())
+            .map(|frame| match frame {
+                dom_api::FrameToken::Local(token) => token.to_string(),
+                dom_api::FrameToken::Remote(token) => format!("remote:{token}"),
+            })
             .unwrap_or_default();
         self.0
             .borrow_mut()
