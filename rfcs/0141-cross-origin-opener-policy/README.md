@@ -1,7 +1,7 @@
 # RFC 0141：`Cross-Origin-Opener-Policy` 和換 `BrowsingInstance`
 
 - 開始日期：2026-11-30
-- 狀態：🚧 已排程：2026-11-30
+- 狀態：✅ 已完成：2026-11-30
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 
@@ -15,7 +15,7 @@
 - 斷開兩邊的 `opener`，舊的那一邊的 window 變成 `closed`；
 - 清掉 `window.name`。
 
-Browser 發起的跨網站導覽（網址列、`--automation`）也換，照 Chrome 的 security swap，但不清名字。彈出視窗的初始空白文件繼承 opener 的最上層文件的 COOP（同 origin 時）。帶 sandbox 旗標的彈出視窗導覽到有 COOP 的文件時，擋下來顯示錯誤頁。另外重新看 RFC 0124 留下的兩條：同網站的一般分頁要不要共用 process，以及 `--single-process` 時怎麼換。
+錯誤頁當成 `unsafe-none`、opaque 的 origin 比。Browser 發起的跨網站導覽（網址列、`--automation`）也換，照 Chrome 的 security swap，但不清名字。彈出視窗的初始空白文件繼承 opener 的最上層文件的 COOP（同 origin 時），blob URL 的文件帶著做出它的文件的 COOP。帶 sandbox 旗標的彈出視窗導覽到有 COOP 的文件、或經過這樣的 redirect 時，擋下來顯示錯誤頁；`same-origin` 頁面裡別的 origin 的 frame 開的視窗一律沒有 opener、沒有名字。不做回報（沒有 Reporting API）。重新看了 RFC 0124 留下的兩條：同網站的一般分頁維持不共用 process，`--single-process` 時照樣換一組新的 thread。
 
 ## 動機
 
@@ -135,8 +135,10 @@ https://a.example/        （沒有 COOP）
 
 ### 分階段
 
-1. 解析、記住（包括彈出視窗的繼承）、判斷（表、redirect、sandbox 擋下）。這一段還不換，判斷的結果只有測試看得到。
-2. 換 `BrowsingInstance`（新的 `SiteInstance` 和 renderer、斷開 `opener`、清名字），和 Browser 發起的跨網站導覽的換；WPT。
+兩段，都做完了（`progress.md`）：
+
+1. 解析、記住（包括彈出視窗的繼承）、判斷（表、redirect、sandbox 擋下）。
+2. 換 `BrowsingInstance`（新的 `SiteInstance` 和 renderer、斷開 `opener`、清名字），和 Browser 發起的跨網站導覽的換；WPT。WPT 找到的三件（`same-origin` 頁面裡別的 origin 的 frame 開的視窗沒有 opener、redirect 時也擋 sandbox 的彈出視窗、blob URL 的文件的 COOP）也在這一段照 Chromium 補上。
 
 ## 缺點
 
