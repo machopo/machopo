@@ -4,6 +4,7 @@
 //! dedicated worker's (its creator's). One the browser wouldn't take ends
 //! the renderer, and the page tells nothing.
 
+use base::AtomicSequenceNumber;
 use browser::Profile;
 use crossbeam_channel::Receiver;
 use net::test_server::Route;
@@ -316,13 +317,28 @@ fn click(web_contents: &mut TestTab, x: f32, y: f32) {
     ));
 }
 
+/// Waits until the latest navigation has loaded and a frame that shows it
+/// has gone to Viz, so a click can hit it: `DidFinishLoad` waits for no
+/// frame, and a person's input aimed at the document before, still on the
+/// screen, is dropped. The frame is a visual state's, which the compositor
+/// drew before the renderer answers.
 fn wait_until_loaded(web_contents: &mut TestTab, host_rx: &Receiver<browser::ContentsEvent>) {
+    static STATES: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
     let latest = web_contents.latest_navigation_id();
     loop {
         let msg = next_message(web_contents, host_rx, TIMEOUT).expect("page finishes load");
         web_contents.on_renderer_message(&msg);
         if matches!(msg, RendererHostMsg::DidFinishLoad { navigation_id, .. } if navigation_id == latest)
         {
+            break;
+        }
+    }
+    let id = STATES.get_next();
+    web_contents.request_visual_state(id);
+    loop {
+        let msg = next_message(web_contents, host_rx, TIMEOUT).expect("page is drawn");
+        web_contents.on_renderer_message(&msg);
+        if matches!(msg, RendererHostMsg::VisualStateReady { request_id, .. } if request_id == id) {
             return;
         }
     }

@@ -4230,8 +4230,8 @@ impl WebContents {
 
     /// Asks the renderer to answer, with `RendererHostMsg::VisualStateReady`
     /// and the same `request_id`, once a frame showing what the document
-    /// has changed so far has gone to Viz (`InsertVisualStateCallback`);
-    /// only with `RendererFlags::automation`.
+    /// has changed so far has gone to Viz (`InsertVisualStateCallback`),
+    /// naming that frame; whoever asks, with no flag.
     pub fn request_visual_state(&self, request_id: u64) {
         self.main_handle()
             .send(RendererMsg::RequestVisualState { request_id });

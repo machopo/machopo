@@ -1741,8 +1741,6 @@ mod links {
         }
     }
 
-    /// Navigates and waits until the page is laid out, so input can hit
-    /// it.
     /// `about:crash` ends the renderer, and nothing more comes from it; the
     /// tab stays, and its next navigation launches another renderer, with
     /// the history it had and a frame sink of its own.
@@ -1775,17 +1773,30 @@ mod links {
         web_contents.shutdown();
     }
 
+    /// Navigates and waits until the page is drawn, so input can hit it.
     fn load(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>, url: &str) {
         web_contents.navigate(url);
         wait_until_loaded(web_contents, host_rx);
     }
 
+    /// Waits until the latest navigation has loaded and a frame that shows
+    /// it has gone to Viz: `DidFinishLoad` waits for no frame, and a
+    /// person's input aimed at the document before, still on the screen, is
+    /// dropped. The frame is a visual state's, which the compositor drew
+    /// before the renderer answers.
     fn wait_until_loaded(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) {
+        static STATES: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
         let latest = web_contents.latest_navigation_id();
         wait_for(web_contents, host_rx, |msg| match msg {
             RendererHostMsg::DidFinishLoad { navigation_id, .. } if *navigation_id == latest => {
                 Some(())
             }
+            _ => None,
+        });
+        let id = STATES.get_next();
+        web_contents.request_visual_state(id);
+        wait_for(web_contents, host_rx, |msg| match msg {
+            RendererHostMsg::VisualStateReady { request_id, .. } if *request_id == id => Some(()),
             _ => None,
         });
     }
