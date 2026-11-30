@@ -619,8 +619,20 @@ impl NetworkContext {
         url: &str,
         mime_type: String,
         bytes: bytes::Bytes,
+        opener_policy: cross_origin_opener_policy::CrossOriginOpenerPolicy,
     ) -> Result<(), BlobUrlTaken> {
-        self.blob_urls.register(owner, url, mime_type, bytes)
+        self.blob_urls
+            .register(owner, url, mime_type, bytes, opener_policy)
+    }
+
+    /// The opener policy of the document that made the `blob:` URL `url`
+    /// (`register_blob_url`'s), which a top-level document of it has: none
+    /// for one no renderer registered.
+    pub fn blob_url_opener_policy(
+        &self,
+        url: &str,
+    ) -> cross_origin_opener_policy::CrossOriginOpenerPolicy {
+        self.blob_urls.opener_policy(url)
     }
 
     /// `url` no longer stands for its blob for loads, if renderer `owner`

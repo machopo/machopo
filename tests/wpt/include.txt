@@ -119,6 +119,9 @@ html/browsers/the-window-object/window-open-noopener-existing-iframe.html
 html/browsers/the-window-object/window-opener-unconfigurable.window.js
 # Browsing context names and target choosing (`window.open`, `<a target>`).
 html/browsers/windows/browsing-context-names/
+# `Cross-Origin-Opener-Policy`: the whole directory but for its reports
+# (`reporting/`, `disabled`: no Reporting API).
+html/cross-origin-opener-policy/
 
 # HTML's fragment parsing and serializing (`innerHTML`,
 # `outerHTML`, `insertAdjacentHTML`, `getHTML()`, `setHTMLUnsafe`,

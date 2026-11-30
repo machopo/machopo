@@ -1029,7 +1029,13 @@ fn a_renderer_registers_no_blob_url_but_its_documents_own() {
         let partition = in_memory();
         partition
             .network()
-            .register_blob_url(u64::MAX, &taken, "text/plain".into(), b"theirs"[..].into())
+            .register_blob_url(
+                u64::MAX,
+                &taken,
+                "text/plain".into(),
+                b"theirs"[..].into(),
+                net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+            )
             .unwrap();
         let (mut web_contents, host_rx) = tab_launched(
             launching(role),

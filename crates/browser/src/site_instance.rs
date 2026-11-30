@@ -47,6 +47,27 @@ impl Default for BrowsingInstanceId {
     }
 }
 
+/// Why a main frame's navigation commits in a browsing instance of its
+/// own, away from the documents of the one it was in (Chromium's
+/// `BrowsingContextGroupSwapType`; HTML's browsing context group switch).
+/// Neither is a back/forward cache's (`kProactiveSwap`): there is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowsingInstanceSwap {
+    /// Its opener policy requires it (`kCoopSwap`).
+    OpenerPolicy,
+    /// The browser started it to another site (`kSecuritySwap`): the
+    /// address bar, automation.
+    Security,
+}
+
+impl BrowsingInstanceSwap {
+    /// Whether the main frame's name goes too (Chromium's
+    /// `ShouldClearWindowName`): an opener policy's swap only.
+    pub(crate) fn clears_name(self) -> bool {
+        self == Self::OpenerPolicy
+    }
+}
+
 /// `content::SiteInstance`: a browsing instance's documents that live in one
 /// renderer process. Created before the first document commits and its site
 /// is known (as Chromium's is before `SetSite`); the process lock lives on

@@ -361,7 +361,17 @@ impl FrameTree {
         let site_for_cookies = SiteForCookies::of_frame(origin, ancestors.iter().copied());
         let top_frame_site = Site::of(top);
         let frame_site = Site::of(origin);
+        // The main frame's document's own; a child frame's, the main
+        // frame's if of its origin (Chromium's "Set embedded documents'
+        // cross-origin-opener-policy from their top level").
+        let root_policy = self.opener_policy(self.root);
+        let opener_policy = if frame == self.root || top == origin {
+            root_policy
+        } else {
+            CrossOriginOpenerPolicy::UnsafeNone
+        };
         LoaderParams {
+            opener_policy,
             origin: origin.clone(),
             trusted: protocol::network::TrustedParams {
                 site_for_cookies: site_for_cookies.site().map(Site::serialize),
@@ -1564,6 +1574,7 @@ mod tests {
             response: None,
             end: None,
             opener_policy: None,
+            blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
             cancellation_window: false,
             held: None,
         };

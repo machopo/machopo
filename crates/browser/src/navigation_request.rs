@@ -44,6 +44,9 @@ pub(crate) struct NavigationRequest {
     /// none for a child frame's, or a page of the browser's own, which has
     /// no response to have one.
     pub(crate) opener_policy: Option<CrossOriginOpenerPolicyStatus>,
+    /// A navigation to a blob URL: the opener policy of the document that
+    /// made it, as the navigation started (its top-level document's).
+    pub(crate) blob_opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy,
 }
 
 /// A navigation's commit, ready but held till its cancellation window

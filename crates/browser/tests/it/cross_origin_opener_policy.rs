@@ -1,7 +1,9 @@
 //! `Cross-Origin-Opener-Policy` as the browser takes it from a top-level
 //! document's response: the main frame's document has it, a popup's
-//! initial `about:blank` has its opener's, and a popup sandboxed by its
-//! opener is refused a document with one.
+//! initial `about:blank` has its opener's, a popup sandboxed by its opener
+//! is refused a document with one, and a navigation it requires it of
+//! takes its tab to a browsing instance of its own; as does a navigation
+//! the browser starts to another site.
 
 use std::time::{Duration, Instant};
 
@@ -11,10 +13,10 @@ use browser::{
 use crossbeam_channel::{Receiver, unbounded};
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use net::test_server::Route as ServerRoute;
-use protocol::TabId;
 use protocol::network::BlockedByResponseReason;
 use protocol::renderer::RendererHostMsg;
 use protocol::viz::VizMsg;
+use protocol::{LocalFrameToken, TabId};
 
 use crate::navigation::{SCRIPT_ENGINES, TIMEOUT, in_memory, server};
 
@@ -131,6 +133,121 @@ fn pump_till_refused(
     }
 }
 
+/// What the tabs of a test share: the table of their renderers, the events
+/// they post, Viz.
+struct Tabs {
+    hosts: RenderProcessHosts,
+    sender: crossbeam_channel::Sender<(Option<TabId>, ContentsEvent)>,
+    events: Events,
+    viz: crossbeam_channel::Sender<VizMsg>,
+    _viz: Receiver<VizMsg>,
+}
+
+impl Tabs {
+    fn new() -> Self {
+        let (viz, viz_rx) = unbounded::<VizMsg>();
+        let (sender, events) = unbounded();
+        Self {
+            hosts: RenderProcessHosts::new(),
+            sender,
+            events,
+            viz,
+            _viz: viz_rx,
+        }
+    }
+
+    fn to_events(&self) -> Box<dyn Fn(Option<TabId>, ContentsEvent) + Send> {
+        let sender = self.sender.clone();
+        Box::new(move |tab, event| {
+            let _ = sender.send((tab, event));
+        })
+    }
+
+    /// A tab the user opened, `tab`, which may open windows.
+    fn tab(&mut self, tab: u32) -> WebContents {
+        let events = self.to_events();
+        let mut contents = WebContents::new(
+            TabId(tab),
+            &mut self.hosts,
+            flags(),
+            RendererLauncher::InProcess(SCRIPT_ENGINES),
+            self.viz.clone(),
+            None,
+            in_memory(),
+            events,
+        )
+        .expect("the tab starts");
+        contents.set_opens_windows(true);
+        contents
+    }
+
+    /// The popup `tab` `frame` of `opener` opens, named `name`, at its
+    /// initial `about:blank`. (The test, not the page, asks for it: the
+    /// renderer the popup shares with its opener has no page of the
+    /// popup's, so it commits only once in a renderer of its own.)
+    fn popup(
+        &mut self,
+        opener: &mut WebContents,
+        frame: LocalFrameToken,
+        tab: u32,
+        name: &str,
+    ) -> WebContents {
+        opener.on_renderer_message(
+            &mut self.hosts,
+            &RendererHostMsg::CreateNewWindow {
+                request_id: u64::from(tab),
+                opener: frame,
+                url: String::new(),
+                name: name.to_owned(),
+                user_gesture: true,
+                noopener: false,
+            },
+        );
+        let [params] = <[_; 1]>::try_from(opener.take_new_windows()).expect("one new window");
+        let events = self.to_events();
+        let (opened, initial_loader) = WebContents::new_window_in(
+            &mut self.hosts,
+            TabId(tab),
+            opener,
+            &params,
+            flags(),
+            RendererLauncher::InProcess(SCRIPT_ENGINES),
+            self.viz.clone(),
+            events,
+        )
+        .expect("the popup is made");
+        opener.window_opened(&params, &opened, initial_loader);
+        opened
+    }
+
+    /// `tab` navigates to `url`, the others handed their events, till its
+    /// main frame commits it.
+    fn load(&mut self, tab: usize, tabs: &mut [&mut WebContents], url: &str) {
+        tabs[tab].navigate(&mut self.hosts, url.to_owned());
+        pump_until(tabs, &mut self.hosts, &self.events, &|tabs| {
+            committed(tabs[tab]) == Some(url)
+        });
+    }
+}
+
+/// The main frame's name (`window.name`).
+fn name(tab: &WebContents) -> &str {
+    let tree = tab.frame_tree();
+    tree.name(tree.root()).expect("a main frame")
+}
+
+/// The page names its window `name` (`DidChangeName`).
+fn rename(tabs: &mut Tabs, tab: &mut WebContents, name: &str) {
+    let frame = tab.frame_tree().root_local_token();
+    tab.on_renderer_message(
+        &mut tabs.hosts,
+        &RendererHostMsg::DidChangeName {
+            frame,
+            name: name.to_owned(),
+        },
+    );
+}
+
 /// A top-level document has its response's policy (`127.0.0.1` and
 /// `localhost` are secure contexts). A popup's initial `about:blank` has
 /// its opener's top-level document's if the opener is of that document's
@@ -158,31 +275,17 @@ fn documents_and_popups_have_their_opener_policy_and_a_sandboxed_popup_none() {
                 .with_header("Cross-Origin-Opener-Policy", "same-origin"),
         ),
         ("/plain", ServerRoute::ok("text/html", "<p>plain</p>")),
+        (
+            "/through",
+            ServerRoute::redirect(302, "/plain")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
     ]);
-    let (viz, _viz) = unbounded::<VizMsg>();
-    let (sender, events) = unbounded::<(Option<TabId>, ContentsEvent)>();
-    let mut hosts = RenderProcessHosts::new();
-    let to_events = |sender: &crossbeam_channel::Sender<_>| {
-        let sender = sender.clone();
-        Box::new(move |tab, event| {
-            let _ = sender.send((tab, event));
-        })
-    };
-    let mut opener = WebContents::new(
-        TabId(0),
-        &mut hosts,
-        flags(),
-        RendererLauncher::InProcess(SCRIPT_ENGINES),
-        viz.clone(),
-        None,
-        in_memory(),
-        to_events(&sender),
-    )
-    .expect("the opener starts");
-    opener.set_opens_windows(true);
-    opener.navigate(&mut hosts, server.url("/"));
+    let mut tabs = Tabs::new();
+    let mut opener = tabs.tab(0);
+    opener.navigate(&mut tabs.hosts, server.url("/"));
     let child_url = server.url("/child");
-    pump_until(&mut [&mut opener], &mut hosts, &events, &|tabs| {
+    pump_until(&mut [&mut opener], &mut tabs.hosts, &tabs.events, &|tabs| {
         let tree = tabs[0].frame_tree();
         tree.children(tree.root())
             .first()
@@ -194,85 +297,62 @@ fn documents_and_popups_have_their_opener_policy_and_a_sandboxed_popup_none() {
         CrossOriginOpenerPolicy::SameOriginAllowPopups
     );
 
-    // The sandboxed iframe's popup.
+    // The sandboxed iframe's popup. The popups navigate to another site
+    // (`localhost`, a secure context as `127.0.0.1` is), to a renderer of
+    // their own.
     let tree = opener.frame_tree();
     let child = tree
         .local_token(tree.children(tree.root())[0])
         .expect("the iframe's token");
-    let open = |opener: &mut WebContents, hosts: &mut RenderProcessHosts, frame, tab| {
-        opener.on_renderer_message(
-            hosts,
-            &RendererHostMsg::CreateNewWindow {
-                request_id: tab,
-                opener: frame,
-                url: String::new(),
-                name: String::new(),
-                user_gesture: true,
-                noopener: false,
-            },
-        );
-        let [params] = <[_; 1]>::try_from(opener.take_new_windows()).expect("one new window");
-        let (opened, initial_loader) = WebContents::new_window_in(
-            hosts,
-            TabId(tab.try_into().expect("a small tab id")),
-            opener,
-            &params,
-            flags(),
-            RendererLauncher::InProcess(SCRIPT_ENGINES),
-            viz.clone(),
-            to_events(&sender),
-        )
-        .expect("the popup is made");
-        opener.window_opened(&params, &opened, initial_loader);
-        opened
-    };
-    // The popups navigate to another site (`localhost`, a secure context
-    // as `127.0.0.1` is): the renderer they share with their opener has no
-    // page of theirs (the test, not the page, asked for them), and a
-    // cross-site navigation takes them to a renderer of their own.
     let elsewhere = |path| server.url(path).replace("127.0.0.1", "localhost");
-    let mut sandboxed = open(&mut opener, &mut hosts, child, 1);
+    let mut sandboxed = tabs.popup(&mut opener, child, 1, "");
     // Its opener (opaque, sandboxed) isn't of its top-level document's
     // origin: none.
     assert_eq!(
         opener_policy(&sandboxed),
         CrossOriginOpenerPolicy::UnsafeNone
     );
-    sandboxed.navigate(&mut hosts, elsewhere("/coop"));
-    let (tab, error) = pump_till_refused(&mut [&mut opener, &mut sandboxed], &mut hosts, &events);
+    sandboxed.navigate(&mut tabs.hosts, elsewhere("/coop"));
+    let (tab, error) = pump_till_refused(
+        &mut [&mut opener, &mut sandboxed],
+        &mut tabs.hosts,
+        &tabs.events,
+    );
     assert_eq!(tab, Some(TabId(1)));
     assert_eq!(
         error.blocked_by_response,
         Some(BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage)
     );
-    // Without a policy, it goes.
-    let plain = elsewhere("/plain");
-    sandboxed.navigate(&mut hosts, plain.clone());
-    pump_until(
+    // Without a policy, it goes. (Its documents' origins are opaque,
+    // sandboxed without `allow-same-origin`: that it wasn't refused says
+    // it is no error page.)
+    tabs.load(1, &mut [&mut opener, &mut sandboxed], &elsewhere("/plain"));
+    // Nor through a redirect with one, whatever the document's
+    // (Chromium's `SanitizeResponse` as it redirects).
+    sandboxed.navigate(&mut tabs.hosts, elsewhere("/through"));
+    let (tab, error) = pump_till_refused(
         &mut [&mut opener, &mut sandboxed],
-        &mut hosts,
-        &events,
-        &|tabs| committed(tabs[1]) == Some(plain.as_str()),
+        &mut tabs.hosts,
+        &tabs.events,
     );
-    // (Its documents' origins are opaque, sandboxed without
-    // `allow-same-origin`: that it wasn't refused says it is no error
-    // page.)
+    assert_eq!(tab, Some(TabId(1)));
+    assert_eq!(
+        error.blocked_by_response,
+        Some(BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage)
+    );
 
     // The main frame's popup isn't sandboxed: it shows the document.
     let main = opener.frame_tree().root_local_token();
-    let mut free = open(&mut opener, &mut hosts, main, 2);
+    let mut free = tabs.popup(&mut opener, main, 2, "");
     // Its opener is the top-level document: its policy.
     assert_eq!(
         opener_policy(&free),
         CrossOriginOpenerPolicy::SameOriginAllowPopups
     );
-    let coop = elsewhere("/coop");
-    free.navigate(&mut hosts, coop.clone());
-    pump_until(
+    tabs.load(
+        2,
         &mut [&mut opener, &mut sandboxed, &mut free],
-        &mut hosts,
-        &events,
-        &|tabs| committed(tabs[2]) == Some(coop.as_str()),
+        &elsewhere("/coop"),
     );
     assert!(
         top_origin(&free).is_tuple(),
@@ -280,7 +360,283 @@ fn documents_and_popups_have_their_opener_policy_and_a_sandboxed_popup_none() {
     );
     assert_eq!(opener_policy(&free), CrossOriginOpenerPolicy::SameOrigin);
 
-    free.shutdown(&mut hosts);
-    sandboxed.shutdown(&mut hosts);
-    opener.shutdown(&mut hosts);
+    free.shutdown(&mut tabs.hosts);
+    sandboxed.shutdown(&mut tabs.hosts);
+    opener.shutdown(&mut tabs.hosts);
+}
+
+/// A `same-origin` page's frame of another origin (of its site: another
+/// port) opens its windows with no opener and no name (HTML's rules for
+/// choosing a navigable; Chromium's `CoopSuppressOpener`); a frame of the
+/// page's origin, or one of a page of another policy, as it asks.
+#[test]
+fn a_same_origin_pages_frames_of_another_origin_open_windows_with_no_opener() {
+    let framed = server(&[("/", ServerRoute::ok("text/html", "<p>framed</p>"))]);
+    let page = |policy: &str| {
+        ServerRoute::ok(
+            "text/html",
+            format!("<iframe src='{}'></iframe>", framed.url("/")),
+        )
+        .with_header("Cross-Origin-Opener-Policy", policy)
+    };
+    let server = server(&[
+        ("/coop", page("same-origin")),
+        ("/soap", page("same-origin-allow-popups")),
+    ]);
+    let mut tabs = Tabs::new();
+    for (path, suppressed) in [("/coop", true), ("/soap", false)] {
+        let mut tab = tabs.tab(0);
+        tab.navigate(&mut tabs.hosts, server.url(path));
+        let framed_url = framed.url("/");
+        pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+            let tree = tabs[0].frame_tree();
+            tree.children(tree.root())
+                .first()
+                .is_some_and(|&child| tree.url(child) == Some(framed_url.as_str()))
+        });
+        let tree = tab.frame_tree();
+        let child = tree
+            .local_token(tree.children(tree.root())[0])
+            .expect("the iframe's token");
+        for (frame, of_another_origin) in [(child, true), (tree.root_local_token(), false)] {
+            tab.on_renderer_message(
+                &mut tabs.hosts,
+                &RendererHostMsg::CreateNewWindow {
+                    request_id: 1,
+                    opener: frame,
+                    url: String::new(),
+                    name: "asked".into(),
+                    user_gesture: true,
+                    noopener: false,
+                },
+            );
+            let [params] = <[_; 1]>::try_from(tab.take_new_windows()).expect("one new window");
+            let expected = suppressed && of_another_origin;
+            assert_eq!(
+                params.noopener, expected,
+                "{path}, the iframe's: {of_another_origin}"
+            );
+            assert_eq!(params.name, if expected { "" } else { "asked" });
+            tab.window_ignored(&params);
+        }
+        tab.shutdown(&mut tabs.hosts);
+    }
+}
+
+/// A popup whose navigation's policy requires it goes to a browsing
+/// instance of its own: a renderer of its own, its name gone (Chromium's
+/// `kCoopSwap`), its policy the document's; one of the same origin and
+/// policy as its opener's top-level document. A `same-origin-allow-popups`
+/// page's popup keeps its browsing instance and name on its first
+/// navigation, to a page of none on another site.
+#[test]
+fn an_opener_policy_takes_a_popup_to_a_browsing_instance_of_its_own() {
+    let server = server(&[
+        ("/", ServerRoute::ok("text/html", "<p>opener</p>")),
+        (
+            "/coop",
+            ServerRoute::ok("text/html", "<p>coop</p>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
+        (
+            "/soap",
+            ServerRoute::ok("text/html", "<p>soap</p>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups"),
+        ),
+        ("/plain", ServerRoute::ok("text/html", "<p>plain</p>")),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut opener = tabs.tab(0);
+    tabs.load(0, &mut [&mut opener], &server.url("/"));
+    let main = opener.frame_tree().root_local_token();
+    let mut popup = tabs.popup(&mut opener, main, 1, "named");
+    assert_eq!(popup.browsing_instance(), opener.browsing_instance());
+    tabs.load(1, &mut [&mut opener, &mut popup], &server.url("/coop"));
+    assert_ne!(popup.browsing_instance(), opener.browsing_instance());
+    assert_ne!(popup.renderer_id(), opener.renderer_id());
+    assert_eq!(name(&popup), "", "an opener policy's swap takes the name");
+    assert_eq!(opener_policy(&popup), CrossOriginOpenerPolicy::SameOrigin);
+
+    let mut soap = tabs.tab(2);
+    tabs.load(0, &mut [&mut soap], &server.url("/soap"));
+    let main = soap.frame_tree().root_local_token();
+    let mut kept = tabs.popup(&mut soap, main, 3, "kept");
+    let plain = server.url("/plain").replace("127.0.0.1", "localhost");
+    tabs.load(1, &mut [&mut soap, &mut kept], &plain);
+    assert_eq!(kept.browsing_instance(), soap.browsing_instance());
+    assert_eq!(name(&kept), "kept");
+    assert_ne!(kept.renderer_id(), soap.renderer_id(), "another site's");
+
+    for tab in [&mut kept, &mut soap, &mut popup, &mut opener] {
+        tab.shutdown(&mut tabs.hosts);
+    }
+}
+
+/// An error page in place of a document with a policy is compared as a
+/// response of none and an opaque origin: it swaps (Chromium's
+/// `ComputePoliciesToCommitForError`). So does a navigation one step of
+/// whose redirects requires it, whatever its last response.
+#[test]
+fn an_error_page_and_a_redirects_step_swap() {
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let gone = format!(
+        "http://127.0.0.1:{}/",
+        refused.local_addr().expect("its address").port()
+    );
+    drop(refused);
+    let server = server(&[
+        ("/", ServerRoute::ok("text/html", "<p>plain</p>")),
+        (
+            "/coop",
+            ServerRoute::ok("text/html", "<p>coop</p>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
+        (
+            "/through",
+            ServerRoute::redirect(302, "/")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab(0);
+    tabs.load(0, &mut [&mut tab], &server.url("/coop"));
+    rename(&mut tabs, &mut tab, "named");
+    let before = tab.browsing_instance();
+    tabs.load(0, &mut [&mut tab], &gone);
+    assert!(!top_origin(&tab).is_tuple(), "an error page");
+    assert_ne!(tab.browsing_instance(), before);
+    assert_eq!(name(&tab), "");
+
+    let mut other = tabs.tab(1);
+    tabs.load(0, &mut [&mut other], &server.url("/"));
+    let before = other.browsing_instance();
+    other.navigate(&mut tabs.hosts, server.url("/through"));
+    let landed = server.url("/");
+    let first = other.latest_navigation_id();
+    pump_until(&mut [&mut other], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].latest_navigation_id() == first
+            && committed(tabs[0]) == Some(landed.as_str())
+            && tabs[0].browsing_instance() != before
+    });
+    assert_eq!(opener_policy(&other), CrossOriginOpenerPolicy::UnsafeNone);
+
+    tab.shutdown(&mut tabs.hosts);
+    other.shutdown(&mut tabs.hosts);
+}
+
+/// A blob URL's document has the opener policy of the document that made
+/// it (Chromium's blob URL's policy container): a `same-origin` page that
+/// navigates itself to a blob of its own stays in its browsing instance,
+/// as it does to one its iframe of its origin made (which has the page's
+/// policy, Chromium's embedded documents'), the blob's document
+/// `same-origin`'s too.
+#[test]
+fn a_blob_urls_document_has_its_makers_opener_policy() {
+    let to_blob = |navigated: &str| {
+        format!(
+            "<script>onload = () => {navigated}.location = URL.createObjectURL(new Blob(['<p>blob</p>'], {{type: 'text/html'}}));</script>"
+        )
+    };
+    let server = server(&[
+        (
+            "/itself",
+            ServerRoute::ok("text/html", to_blob("window"))
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
+        (
+            "/framed",
+            ServerRoute::ok("text/html", "<iframe src='/frame'></iframe>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
+        ("/frame", ServerRoute::ok("text/html", to_blob("top"))),
+    ]);
+    let mut tabs = Tabs::new();
+    for path in ["/itself", "/framed"] {
+        let mut tab = tabs.tab(0);
+        tab.navigate(&mut tabs.hosts, server.url(path));
+        let page = server.url(path);
+        pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+            committed(tabs[0]) == Some(page.as_str())
+        });
+        let before = tab.browsing_instance();
+        pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+            committed(tabs[0]).is_some_and(|url| url.starts_with("blob:"))
+        });
+        assert_eq!(tab.browsing_instance(), before, "{path}");
+        assert_eq!(
+            opener_policy(&tab),
+            CrossOriginOpenerPolicy::SameOrigin,
+            "{path}"
+        );
+        tab.shutdown(&mut tabs.hosts);
+    }
+}
+
+/// A navigation the browser starts to another site than the tab shows
+/// takes the tab to a browsing instance of its own (Chromium's
+/// `kSecuritySwap`), its name kept; one to the same site, a reload, a
+/// traversal, a new tab's first navigation, an error page's, and one to a
+/// `data:` URL keep it.
+#[test]
+fn a_navigation_the_browser_starts_to_another_site_swaps() {
+    let server = server(&[
+        ("/", ServerRoute::ok("text/html", "<p>a</p>")),
+        ("/other", ServerRoute::ok("text/html", "<p>other</p>")),
+    ]);
+    let a = server.url("/");
+    let b = server.url("/").replace("127.0.0.1", "localhost");
+    let b2 = server.url("/other").replace("127.0.0.1", "localhost");
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab(0);
+    let opened = tab.browsing_instance();
+    tabs.load(0, &mut [&mut tab], &a);
+    assert_eq!(
+        tab.browsing_instance(),
+        opened,
+        "a new tab's first navigation"
+    );
+    rename(&mut tabs, &mut tab, "kept");
+    tabs.load(0, &mut [&mut tab], &b);
+    let swapped = tab.browsing_instance();
+    assert_ne!(swapped, opened);
+    assert_eq!(name(&tab), "kept", "a security swap keeps the name");
+    tabs.load(0, &mut [&mut tab], &b2);
+    assert_eq!(tab.browsing_instance(), swapped, "the same site");
+    let reloaded = tab.latest_navigation_id();
+    tab.reload(&mut tabs.hosts);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].latest_navigation_id() > reloaded && committed(tabs[0]) == Some(b2.as_str())
+    });
+    assert_eq!(tab.browsing_instance(), swapped, "a reload");
+    assert!(tab.go_back(&mut tabs.hosts));
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        committed(tabs[0]) == Some(b.as_str())
+    });
+    assert!(tab.go_back(&mut tabs.hosts));
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        committed(tabs[0]) == Some(a.as_str())
+    });
+    assert_eq!(
+        tab.browsing_instance(),
+        swapped,
+        "a traversal to another site"
+    );
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let gone = format!(
+        "http://localhost:{}/",
+        refused.local_addr().expect("its address").port()
+    );
+    drop(refused);
+    tabs.load(0, &mut [&mut tab], &gone);
+    assert!(!top_origin(&tab).is_tuple(), "an error page");
+    assert_eq!(tab.browsing_instance(), swapped, "an error page's");
+    // (The error page is of its URL's site: back to `a` is another site's
+    // again.)
+    tabs.load(0, &mut [&mut tab], &a);
+    let at_a = tab.browsing_instance();
+    let data = "data:text/html,<p>data</p>";
+    tabs.load(0, &mut [&mut tab], data);
+    assert_eq!(tab.browsing_instance(), at_a, "a data: URL's");
+
+    tab.shutdown(&mut tabs.hosts);
 }

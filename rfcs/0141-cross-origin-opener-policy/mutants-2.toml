@@ -1,0 +1,137 @@
+# RFC 0141, Stage 2: the browsing instance swap (an opener policy's and the
+# browser's to another site), its conditions, the name cleared, error
+# pages and redirects compared, a sandboxed popup refused at a redirect, a
+# same-origin page's frames of another origin opening with no opener, a
+# blob URL's document with its maker's policy.
+timeout = 900
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "an opener policy's swap keeps the name"
+file = "crates/browser/src/site_instance.rs"
+from = '''        self == Self::OpenerPolicy'''
+to = '''        self != self'''
+
+[[mutant]]
+name = "a security swap takes the name"
+file = "crates/browser/src/site_instance.rs"
+from = '''        self == Self::OpenerPolicy'''
+to = '''        self == self'''
+
+[[mutant]]
+name = "an opener policy doesn't swap"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if params.opener_policy_swap() {'''
+to = '''        if false && params.opener_policy_swap() {'''
+
+[[mutant]]
+name = "a page's navigation swaps as the browser's does"
+file = "crates/browser/src/web_contents.rs"
+from = '''        (params.browser_initiated()'''
+to = '''        (true'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "multi_local_root::shared_process_hidden"]
+
+[[mutant]]
+name = "a traversal and a reload swap"
+file = "crates/browser/src/web_contents.rs"
+from = '''            && params.navigation_type() == FrameLoadType::Standard'''
+to = '''            && params.navigation_type() != FrameLoadType::ReloadBypassingCache'''
+
+[[mutant]]
+name = "an error page swaps as a document does"
+file = "crates/browser/src/web_contents.rs"
+from = '''            && !document.error_page
+            && !local_scheme'''
+to = '''            && !local_scheme'''
+
+[[mutant]]
+name = "a data: URL swaps"
+file = "crates/browser/src/web_contents.rs"
+from = '''            && !document.error_page
+            && !local_scheme'''
+to = '''            && !document.error_page'''
+
+[[mutant]]
+name = "a popup's first navigation swaps"
+file = "crates/browser/src/web_contents.rs"
+from = '''            && self.frame_tree.has_committed_real_load(root)'''
+to = '''            && root == root'''
+
+[[mutant]]
+name = "a document of no site is of another"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let cross_site = current
+            .zip(site)
+            .is_some_and(|(current, site)| current != site);'''
+to = '''        let cross_site = current.is_some_and(|current| Some(current) != site);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "process_swap::"]
+
+[[mutant]]
+name = "a swap keeps the renderer"
+file = "crates/browser/src/web_contents.rs"
+from = '''            let needs_swap = swap.is_some()
+                || shared.is_some()'''
+to = '''            let needs_swap = shared.is_some()'''
+
+[[mutant]]
+name = "the name stays"
+file = "crates/browser/src/web_contents.rs"
+from = '''            if swap.is_some_and(BrowsingInstanceSwap::clears_name) {'''
+to = '''            if swap.is_some_and(|_| false) {'''
+
+[[mutant]]
+name = "a failed load's error page isn't compared"
+file = "crates/browser/src/web_contents.rs"
+from = '''        // Its error page is compared as a response, after its redirects.
+        if let Some(status) = navigation.opener_policy.as_mut() {
+            status.error_page();'''
+to = '''        // Its error page is compared as a response, after its redirects.
+        if let Some(status) = navigation.opener_policy.as_mut() {'''
+
+[[mutant]]
+name = "a redirect's step isn't compared"
+file = "crates/browser/src/web_contents.rs"
+from = '''                &redirect.response.headers,
+            );
+            status.response(policy, origin);'''
+to = '''                &redirect.response.headers,
+            );
+            let _ = origin;'''
+
+[[mutant]]
+name = "a sandboxed popup goes through a redirect with a policy"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if !refused {
+            navigation.load.follow_redirect();'''
+to = '''        if refused || !refused {
+            navigation.load.follow_redirect();'''
+
+[[mutant]]
+name = "a same-origin page's frames of another origin keep their opener"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''    top_policy == CrossOriginOpenerPolicy::SameOrigin && opener_origin != top_origin'''
+to = '''    top_policy == CrossOriginOpenerPolicy::SameOrigin && opener_origin == top_origin'''
+
+[[mutant]]
+name = "a blob's document has no policy"
+file = "crates/browser/src/web_contents.rs"
+from = '''                status.response(blob_opener_policy, origin);'''
+to = '''                status.response(CrossOriginOpenerPolicy::UnsafeNone, origin);'''
+
+[[mutant]]
+name = "the main frame's loader has the policy before's"
+file = "crates/browser/src/web_contents.rs"
+from = '''            loader_params.opener_policy = document.opener_policy;'''
+to = '''            let _ = document.opener_policy;'''
+
+[[mutant]]
+name = "a child frame of the top's origin has no policy for its blobs"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        let opener_policy = if frame == self.root || top == origin {'''
+to = '''        let opener_policy = if frame == self.root {'''
+
+[[mutant]]
+name = "a blob URL keeps no policy"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        origin if origin == params.origin => Ok(Some(params.opener_policy)),'''
+to = '''        origin if origin == params.origin => Ok(Some(Default::default())),'''

@@ -23,6 +23,7 @@ use protocol::network::{
 };
 use url::Url;
 
+use crate::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use crate::mime;
 
 /// A registered URL's blob, and the renderer that registered it.
@@ -30,6 +31,10 @@ struct Entry {
     owner: u64,
     mime_type: String,
     bytes: Bytes,
+    /// The opener policy of the document that made it, which a top-level
+    /// document of it has (Chromium's blob URL's policy container, which a
+    /// navigation to it inherits).
+    opener_policy: CrossOriginOpenerPolicy,
     /// Revoked for its renderer's loads; still there for a navigation it
     /// asked for before.
     revoked: bool,
@@ -64,6 +69,7 @@ impl BlobUrlRegistry {
         url: &str,
         mime_type: String,
         bytes: Bytes,
+        opener_policy: CrossOriginOpenerPolicy,
     ) -> Result<(), BlobUrlTaken> {
         let Some(key) = key(url) else {
             return Ok(());
@@ -76,10 +82,26 @@ impl BlobUrlRegistry {
             owner,
             mime_type,
             bytes,
+            opener_policy,
             revoked: false,
         };
         entries.insert(key, entry);
         Ok(())
+    }
+
+    /// The opener policy of the document that made `url`, for a top-level
+    /// navigation to it (revoked or not, as `load` has it for one): none
+    /// for a URL no renderer registered.
+    pub(crate) fn opener_policy(&self, url: &str) -> CrossOriginOpenerPolicy {
+        let Some(key) = key(url) else {
+            return CrossOriginOpenerPolicy::UnsafeNone;
+        };
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .get(&key)
+            .map_or(CrossOriginOpenerPolicy::UnsafeNone, |entry| {
+                entry.opener_policy
+            })
     }
 
     /// Revokes `url` for loads, if renderer `owner` registered it.
@@ -236,9 +258,34 @@ mod tests {
                 URL,
                 "text/plain;charset=utf-8".into(),
                 Bytes::from_static(b"hello"),
+                CrossOriginOpenerPolicy::SameOrigin,
             )
             .unwrap();
         registry
+    }
+
+    /// A blob URL's document has the opener policy of the document that
+    /// made it, revoked or not; one never registered, none.
+    #[test]
+    fn a_urls_opener_policy_is_its_makers() {
+        let registry = registry();
+        assert_eq!(
+            registry.opener_policy(URL),
+            CrossOriginOpenerPolicy::SameOrigin
+        );
+        assert_eq!(
+            registry.opener_policy(&format!("{URL}#fragment")),
+            CrossOriginOpenerPolicy::SameOrigin
+        );
+        registry.revoke(1, URL);
+        assert_eq!(
+            registry.opener_policy(URL),
+            CrossOriginOpenerPolicy::SameOrigin
+        );
+        assert_eq!(
+            registry.opener_policy("blob:https://a.test/another"),
+            CrossOriginOpenerPolicy::UnsafeNone
+        );
     }
 
     fn get(url: &str) -> ResourceRequest {
@@ -300,8 +347,15 @@ mod tests {
     #[test]
     fn another_renderers_url_is_kept() {
         let registry = registry();
-        let again =
-            |owner| registry.register(owner, &format!("{URL}#f"), String::new(), Bytes::new());
+        let again = |owner| {
+            registry.register(
+                owner,
+                &format!("{URL}#f"),
+                String::new(),
+                Bytes::new(),
+                CrossOriginOpenerPolicy::UnsafeNone,
+            )
+        };
         assert_eq!(again(2), Err(BlobUrlTaken));
         registry.revoke(1, URL);
         assert_eq!(

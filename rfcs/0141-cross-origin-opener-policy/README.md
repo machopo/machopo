@@ -31,14 +31,14 @@ Browser 發起的跨網站導覽（網址列、`--automation`）也換，照 Chr
 1. **解析**：照 Chromium 的 `ParseCrossOriginOpenerPolicy`，用 `sfv` crate（RFC 0140 的已決定的事項第 2 條）把 header 解析成 structured field 的 item，值是 token。
    - 值：`unsafe-none`、`same-origin-allow-popups`、`same-origin`、`noopener-allow-popups`。其他的、parse 不了的，當成沒有（`unsafe-none`）。
    - 只有 potentially trustworthy 的網址、最上層 frame 的回應才算數，其他的當成 `unsafe-none`（Chromium 的 `SanitizeCoopHeaders`）。
-2. **記住**：Browser 記住每個最上層文件的 COOP 和 origin。彈出視窗的初始空白文件繼承 opener 的最上層文件的 COOP，前提是 opener 和它的最上層文件同 origin（HTML 的「create a new browsing context and document」）。
+2. **記住**：Browser 記住每個最上層文件的 COOP 和 origin。彈出視窗的初始空白文件繼承 opener 的最上層文件的 COOP，前提是 opener 和它的最上層文件同 origin（HTML 的「create a new browsing context and document」）。 blob URL 的文件帶著做出它的文件的 COOP（Chromium 的 blob URL 的 policy container）。
 3. **判斷要不要換**：最上層 frame 導覽時，redirect 的每一步和最後的回應，都照 Chromium 的表和「現在的」比一次，比完之後「現在的」換成這個回應的 COOP 和 origin。有一步要換，這次導覽就換（表在 `details.md` 的「要不要換 `BrowsingInstance`」）。
 4. **換 `BrowsingInstance`**：
    - commit 時用一個新的 `BrowsingInstanceId`，所以一定是新的 `SiteInstance` 和 renderer。
    - 舊的 local root 照現在換 renderer 的路放掉：和 opener 或它開的彈出視窗共用 renderer 時，對方看到的 `opener` 變成 `null`、`closed` 變成 `true`。
    - 清掉分頁的 `window.name`（Chromium 的 `kCoopSwap` 的 `ShouldClearWindowName`）。
 5. **Browser 發起的跨網站導覽也換**（已決定的事項第 2 條，Chromium 的 `kSecuritySwap`）：主 frame、網址列或 `--automation` 的導覽（WebDriver 的 Navigate To、CDP 的 `Page.navigate`）、和現在的文件不同網站、分頁已經 commit 過真正的文件、目的地不是 `data:` 和 `file:`。上一頁下一頁、重新整理不換。名字不清。
-6. **帶 sandbox 旗標的彈出視窗**：導覽到 COOP 不是 `unsafe-none` 的文件時，擋下來顯示錯誤頁，並且照樣換（Chromium 的 `SanitizeResponse`）。
+6. **帶 sandbox 旗標的彈出視窗**：導覽到 COOP 不是 `unsafe-none` 的文件，或經過這樣的 redirect 時，擋下來顯示錯誤頁，並且照樣換（Chromium 的 `SanitizeResponse`，redirect 時也呼叫）。`same-origin` 的頁面裡別的 origin 的文件（它的跨源 iframe）開的視窗，一律沒有 opener、沒有名字（HTML 的 rules for choosing a navigable；Chromium 的 `CoopSuppressOpener`）。
 7. **WPT**：納管 `html/cross-origin-opener-policy/` 的最上層和 `historical/`、`tentative/noopener/`。
 
 **不在範圍內**
@@ -85,14 +85,20 @@ https://a.example/        （沒有 COOP）
   - 回應的 COOP 由 `CommittedDocument` 帶著，`commit` 時交給 `FrameTree::committing`，renderer 回報 commit 了（`did_commit`）才是節點的，和 origin、sandbox 旗標一樣。
   - 初始的空白文件、Browser 自己的頁面、錯誤頁、blob 的文件是 `unsafe-none`。renderer 換掉或當掉之後節點重來，也是 `unsafe-none`。
 - **彈出視窗**：`create_new_window` 時，opener 的文件和它的最上層文件同 origin，就把最上層文件的 COOP 放進 `NewWindowParams`；`new_window_in` 交給 `FrameTree::set_initial_origin`，彈出視窗的初始空白文件就帶著它。
+- **blob URL**：Browser 的 loader 表記著每份文件的 COOP（子 frame 的，和最上層文件同 origin 時是最上層文件的，否則沒有：Chromium 的「Set embedded documents' cross-origin-opener-policy from their top level」）；`RegisterBlobUrl` 把做出 URL 的文件的 COOP 和 URL 一起記在 `net` 的 blob 表；最上層的導覽到 blob URL 時，在開始時查出來，當成那份文件的 COOP 比、記住。
 
 ### Browser：判斷
 
 - **一次導覽的狀態**：`NavigationRequest` 帶著「現在的」COOP 和 origin，起點是分頁現在的文件的，加上「從初始的空白文件導覽」的旗標（`committed_real_load` 是 false 的時候），以及「要換」。對應 Chromium 的 `CrossOriginOpenerPolicyStatus`。
 - **每一步**：`on_navigation_redirected` 用 `RedirectInfo` 的 `ResponseHead`，`commit_response` 用最後的回應，各比一次，比完更新「現在的」。
 - **只看主 frame**：子 frame 的導覽不比。
-- **沒有回應的 commit**：Browser 自己的 `about:` 頁面不比，`NavigationRequest` 不帶狀態（Chromium 也只在回應來時比）。blob 的文件當成 `unsafe-none` 比（Chromium 把 blob 的文件的 COOP 預設成 `unsafe-none`）。載入失敗的錯誤頁要不要換，第二段照 Chromium 定。
+- **沒有回應的 commit**：
+  - 錯誤頁（載入失敗的、被擋下的）當成 `unsafe-none`、新的 opaque origin 比，照 Chromium 的 `ComputePoliciesToCommitForError` 和用 `url::Origin()` 的 `EnforceCOOP`：現在的文件有 COOP，或 redirect 有一步要換，錯誤頁就在新的 `BrowsingInstance`。
+  - blob 的文件當成 `unsafe-none` 比（Chromium 把 blob 的文件的 COOP 預設成 `unsafe-none`）。
+  - Browser 自己的 `about:` 頁面（`about:blank`、`about:srcdoc`、machopo 自己的頁面）不比，`NavigationRequest` 不帶狀態。Chromium 拿它們從發起的一方繼承的 COOP 比；發起的是現在的文件時兩邊一樣、結果相同，不同的只有別的視窗叫它導覽到 `about:blank` 的時候。
 - **sandbox 旗標**：最後的回應的 COOP 不是 `unsafe-none`，而且這次 commit 的 sandbox 旗標（彈出視窗從 opener 繼承的）不是空的，就 commit 錯誤頁，並且照樣換。錯誤是 `ERR_BLOCKED_BY_RESPONSE`，原因是新的 `BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage`：描述的後綴照 Blink 是 `SandboxedIFrameCannotNavigateToOriginIsolatedPage`，DevTools 的 `Network.BlockedReason` 是 `coop-sandboxed-iframe-cannot-navigate-to-coop-page`。
+- **redirect 時也擋**：redirect 的回應的 COOP 不是 `unsafe-none`、sandbox 旗標不是空的，就不跟 redirect，當成載入失敗（同一個原因），錯誤頁照載入失敗的路 commit（等 cancellation window 結束）。
+- **`same-origin` 頁面裡別的 origin 的 frame 開的視窗**：`create_new_window` 時最上層文件是 `same-origin`、opener 的文件不是它的 origin，就當成 noopener、名字清掉（Chromium 的 `CoopSuppressOpener` 和 `params->frame_name.clear()`）。renderer 那一側用名字找到已經開著的視窗時，不經過 Browser，照樣導覽它。
 
 ### Browser：換
 
@@ -124,13 +130,13 @@ https://a.example/        （沒有 COOP）
     - 換了之後 `BrowsingInstanceId` 和 renderer 是新的、名字清掉、opener 那一邊看到 `closed`。
     - Browser 發起的跨網站導覽換、名字留著；同網站的、renderer 發起的、上一頁下一頁、重新整理、新分頁的第一次導覽不換。
 - **WPT**：目標第 7 點的目錄；不在範圍內的那幾類記成預期的失敗。
-- **情境**：`window.open` 一個送 `same-origin` 的頁面，看分頁的 `opener` 和 `closed`。
+- **情境：沒有**。COOP 只在 secure context 有作用，情境的伺服器是 `.test` 的 HTTP（`a.test` 不是 potentially trustworthy），碰不到。renderer 那一側看得到的（`closed`、`opener`、名字）由 WPT 的 https 測試守，Browser 這一側的由 `browser` 的整合測試守。
 - 新的行為都跑 mutation test。
 
 ### 分階段
 
 1. 解析、記住（包括彈出視窗的繼承）、判斷（表、redirect、sandbox 擋下）。這一段還不換，判斷的結果只有測試看得到。
-2. 換 `BrowsingInstance`（新的 `SiteInstance` 和 renderer、斷開 `opener`、清名字），和 Browser 發起的跨網站導覽的換；WPT 和情境。
+2. 換 `BrowsingInstance`（新的 `SiteInstance` 和 renderer、斷開 `opener`、清名字），和 Browser 發起的跨網站導覽的換；WPT。
 
 ## 缺點
 
@@ -154,7 +160,7 @@ https://a.example/        （沒有 COOP）
 
 **HTML**：「obtain a browsing context to use for a navigation response」「check if COOP values require a browsing context group switch」「create a new browsing context and document」。
 
-照做的：值、解析、表（有一格 Chromium 和 HTML 不同：`noopener-allow-popups` 的頁面導覽到 `unsafe-none` 的、不是從初始的空白文件時，HTML 換、Chromium 不換，照 Chromium；`details.md` 的「要不要換 `BrowsingInstance`」）、redirect 的每一步、sandbox 擋下、彈出視窗的繼承、清名字、Browser 發起的跨網站導覽的換（`kSecuritySwap`）。不做 `kProactiveSwap`（為了 back/forward cache，machopo 沒有）。不照做的：不做回報（已決定的事項第 1 條）；上一頁不回到原本的 `BrowsingInstance`（「缺點」）。
+照做的：值、解析、表（有一格 Chromium 和 HTML 不同：`noopener-allow-popups` 的頁面導覽到 `unsafe-none` 的、不是從初始的空白文件時，HTML 換、Chromium 不換，照 Chromium；`details.md` 的「要不要換 `BrowsingInstance`」）、redirect 的每一步、sandbox 擋下、彈出視窗的繼承、清名字、Browser 發起的跨網站導覽的換（`kSecuritySwap`）。不做 `kProactiveSwap`（為了 back/forward cache，machopo 沒有）。不照做的：不做回報（已決定的事項第 1 條）；`about:` 頁面不比（「Browser：判斷」）；上一頁不回到原本的 `BrowsingInstance`（「缺點」）。
 
 ## 已決定的事項
 

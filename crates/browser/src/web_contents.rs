@@ -35,7 +35,9 @@ use crate::render_process_host::{
     CommitParams, CommittedDocument, LocalRootInit, RendererHandle, is_file_url,
 };
 use crate::site_info::{self, SiteInfo};
-use crate::site_instance::{BrowsingInstanceId, RenderProcessHosts, SiteInstance};
+use crate::site_instance::{
+    BrowsingInstanceId, BrowsingInstanceSwap, RenderProcessHosts, SiteInstance,
+};
 use crate::{RenderProcessHost, RendererFlags, RendererId, RendererLauncher, StoragePartition};
 
 /// What a tab's other threads have for its UI thread: the embedder posts
@@ -1543,7 +1545,17 @@ impl WebContents {
         let lock_allows = hosts
             .host(&self.site_instance)
             .is_some_and(|host| site_info::allows(host.site_info(), initial_top_site.as_deref()));
-        let noopener = asked.noopener || !lock_allows;
+        let root = self.frame_tree.root();
+        let top = self
+            .frame_tree
+            .origin(root)
+            .map(|top_origin| (top_origin, self.frame_tree.opener_policy(root)));
+        // A `same-origin` page's frames of another origin open their windows
+        // with no opener and no name.
+        let suppressed = top.is_some_and(|(top_origin, top_policy)| {
+            cross_origin_opener_policy::suppresses_opener(&origin.origin, top_origin, top_policy)
+        });
+        let noopener = asked.noopener || !lock_allows || suppressed;
         // A noopener window's navigation is the browser's: one a page may
         // not make goes nowhere, the window staying at its `about:blank`.
         // The others' are their renderer's, checked as they come.
@@ -1556,14 +1568,13 @@ impl WebContents {
         } else {
             asked.url.to_owned()
         };
-        let root = self.frame_tree.root();
-        let opener_policy = self.frame_tree.origin(root).map_or(
+        let opener_policy = top.map_or(
             CrossOriginOpenerPolicy::UnsafeNone,
-            |top_origin| {
+            |(top_origin, top_policy)| {
                 cross_origin_opener_policy::popup_opener_policy(
                     &origin.origin,
                     top_origin,
-                    self.frame_tree.opener_policy(root),
+                    top_policy,
                 )
             },
         );
@@ -1571,7 +1582,11 @@ impl WebContents {
             request_id: asked.request_id,
             opener: asked.opener,
             url,
-            name: asked.name.to_owned(),
+            name: if suppressed {
+                String::new()
+            } else {
+                asked.name.to_owned()
+            },
             noopener,
             initiator: origin,
             sandbox: propagated_sandbox,
@@ -1759,7 +1774,8 @@ impl WebContents {
     fn relaunch(&mut self, hosts: &mut RenderProcessHosts) {
         // The frame tree is the main frame alone already: it was reset as
         // the renderer before went. The new one tells of its frames.
-        if let Some(Some(gone)) = self.replace_renderer(hosts, None, false) {
+        let browsing_instance = self.site_instance.browsing_instance();
+        if let Some(Some(gone)) = self.replace_renderer(hosts, None, false, browsing_instance) {
             gone.abandon();
         }
     }
@@ -1795,8 +1811,10 @@ impl WebContents {
         hosts: &mut RenderProcessHosts,
         target: Option<Rc<SiteInstance>>,
         paint_holding: bool,
+        browsing_instance: BrowsingInstanceId,
     ) -> bool {
-        let Some(replaced) = self.replace_renderer(hosts, target, paint_holding) else {
+        let Some(replaced) = self.replace_renderer(hosts, target, paint_holding, browsing_instance)
+        else {
             return false;
         };
         if let Some(replaced) = replaced {
@@ -1808,8 +1826,9 @@ impl WebContents {
     }
 
     /// Moves this tab onto `target` (an existing shared `SiteInstance` in the
-    /// same `BrowsingInstance`) or launches a fresh renderer, with a new frame
-    /// sink and fresh `LocalFrameToken`.
+    /// same `BrowsingInstance`) or launches a fresh renderer in
+    /// `browsing_instance` (the tab's, or a new one it swaps to), with a new
+    /// frame sink and fresh `LocalFrameToken`.
     /// Returns `None` if no renderer could be launched; otherwise returns
     /// `Some(released)` where `released` is `Some(host)` if this tab held
     /// the last local root on the replaced host.
@@ -1818,6 +1837,7 @@ impl WebContents {
         hosts: &mut RenderProcessHosts,
         target: Option<Rc<SiteInstance>>,
         keep_drawn: bool,
+        browsing_instance: BrowsingInstanceId,
     ) -> Option<Option<RenderProcessHost>> {
         let frame_sink_id = FrameSinkId {
             client_id: self.frame_sink_id.client_id,
@@ -1850,7 +1870,6 @@ impl WebContents {
                 }
             };
             let handle = process.create_local_root(init);
-            let browsing_instance = self.site_instance.browsing_instance();
             let instance = hosts.add(
                 browsing_instance,
                 process,
@@ -1999,13 +2018,14 @@ impl WebContents {
                 sandbox = sandbox | elsewhere.sandbox;
             }
         }
-        let commit_params = CommitParams::new(
+        let mut commit_params = CommitParams::new(
             asked.begin_id,
             history,
             navigation_start,
             navigation_type,
             sandbox,
         );
+        commit_params.set_browser_initiated(!asked.renderer_initiated && asked.elsewhere.is_none());
         let renderer_initiated = asked.renderer_initiated;
         if let Some((document, origin)) = page {
             // The renderer's: held till the task that asked is over.
@@ -2023,6 +2043,7 @@ impl WebContents {
                     cancellation_window: true,
                     held: Some(HeldCommit::Page(document, origin)),
                     opener_policy: None,
+                    blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(frame, before);
@@ -2086,6 +2107,7 @@ impl WebContents {
             cancellation_window: asked.begin_id.is_some(),
             held: None,
             opener_policy: main_frame.then(|| self.opener_policy_status()),
+            blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(frame, before),
@@ -2096,6 +2118,15 @@ impl WebContents {
         // A blob URL's blob, as it is now (`BlobURLLoaderFactory`), whole.
         if crate::render_process_host::is_blob_url(&request.url) {
             let result = self.partition.network().load_blob_url(&request, None);
+            // Its document's opener policy is its maker's, as the blob is
+            // now.
+            let policy = self
+                .partition
+                .network()
+                .blob_url_opener_policy(&request.url);
+            if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
+                navigation.blob_opener_policy = policy;
+            }
             (self.poster())(ContentsEvent::NavigationBlobLoaded {
                 frame,
                 devtools_frame,
@@ -2119,6 +2150,51 @@ impl WebContents {
         if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
             navigation.load.set(load);
         }
+    }
+
+    /// Whether the main frame's document committing with `params`, of
+    /// `site`, goes in a browsing instance of its own, and why (Chromium's
+    /// `RenderFrameHostManager::ShouldSwapBrowsingInstancesForNavigation`):
+    /// its opener policy requires it; or the browser started it to another
+    /// site than the one the tab shows (the address bar, automation:
+    /// Chromium's `kSecuritySwap` for the transitions `TYPED` and the like,
+    /// `IsBrowsingInstanceSwapAllowedForPageTransition`), not a reload or a
+    /// traversal, not to a `data:` or `file:` URL, not an error page, from a
+    /// document the tab has committed (a new tab's first navigation keeps
+    /// the browsing instance it opened in).
+    fn browsing_instance_swap(
+        &self,
+        hosts: &RenderProcessHosts,
+        params: &CommitParams,
+        document: &CommittedDocument,
+        site: Option<&SiteInfo>,
+    ) -> Option<BrowsingInstanceSwap> {
+        if params.opener_policy_swap() {
+            return Some(BrowsingInstanceSwap::OpenerPolicy);
+        }
+        let root = self.frame_tree.root();
+        let local_scheme = ["data:", "file:"].iter().any(|scheme| {
+            document
+                .url
+                .get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        });
+        let current = hosts
+            .host(&self.site_instance)
+            .and_then(RenderProcessHost::site_info);
+        // A document of no site (an opaque `about:blank`) is of the same
+        // site as any (Chromium's `IsSameSite`: "about:blank URLs should
+        // always be considered same site").
+        let cross_site = current
+            .zip(site)
+            .is_some_and(|(current, site)| current != site);
+        (params.browser_initiated()
+            && params.navigation_type() == FrameLoadType::Standard
+            && !document.error_page
+            && !local_scheme
+            && self.frame_tree.has_committed_real_load(root)
+            && cross_site)
+            .then_some(BrowsingInstanceSwap::Security)
     }
 
     /// The opener policy of a navigation of the main frame so far: from
@@ -2308,23 +2384,39 @@ impl WebContents {
                 .controller
                 .kept_site(navigation_id, &document.url)
                 .or_else(|| SiteInfo::of_document(&document.url, &origin));
-            let browsing_instance = self.site_instance.browsing_instance();
+            // In a browsing instance of its own, it is in a renderer of its
+            // own: `instance_for` finds none of a new one's.
+            let swap = self.browsing_instance_swap(hosts, &params, &document, site.as_ref());
+            let browsing_instance = if swap.is_some() {
+                BrowsingInstanceId::new()
+            } else {
+                self.site_instance.browsing_instance()
+            };
             let shared = hosts
                 .instance_for(browsing_instance, site.as_ref(), script_engine)
                 .filter(|existing| !Rc::ptr_eq(existing, &self.site_instance));
-            let needs_swap = shared.is_some()
+            let needs_swap = swap.is_some()
+                || shared.is_some()
                 || hosts.host(&self.site_instance).is_none_or(|host| {
                     !site_info::admits(host.site_info(), site.as_ref())
                         || !host.admits_script_engine(script_engine)
                 });
             if needs_swap {
-                if !self.swap_renderer(hosts, shared, paint_holding) {
+                if let Some(swap) = swap {
+                    tracing::info!(?swap, url = %document.url, "a new browsing instance");
+                }
+                if !self.swap_renderer(hosts, shared, paint_holding, browsing_instance) {
                     self.controller.did_stop(navigation_id);
                     return None;
                 }
                 // The new renderer asked for nothing: the number was the
                 // one before's.
                 params.forget_begin_id();
+            }
+            // An opener policy's swap leaves the name behind too: a page of
+            // the group it left named it.
+            if swap.is_some_and(BrowsingInstanceSwap::clears_name) {
+                self.frame_tree.set_name(frame, String::new());
             }
             self.controller.committing_site(navigation_id, site.clone());
             if let Some(site) = site {
@@ -2363,8 +2455,12 @@ impl WebContents {
             self.handle.set_file_access(true);
         }
         // Its loader's params, by the frames it is in now (before its own
-        // commit, which the renderer hasn't reported).
-        let loader_params = self.frame_tree.loader_params(frame, &origin.origin);
+        // commit, which the renderer hasn't reported): the main frame's
+        // document's opener policy is its own, not the one before's.
+        let mut loader_params = self.frame_tree.loader_params(frame, &origin.origin);
+        if frame == self.frame_tree.root() {
+            loader_params.opener_policy = document.opener_policy;
+        }
         let top = loader_params.trusted.top_frame_site.clone();
         let loader = match hosts
             .host(&self.site_instance)
@@ -2498,20 +2594,62 @@ impl WebContents {
         navigation_id: u64,
         redirect: &RedirectInfo,
     ) {
-        if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
-            navigation.redirects.push(RedirectHop::of(redirect));
-            // Each step of a top-level navigation's redirects is compared
-            // with the one before (Chromium's `EnforceCOOP` as it
-            // redirects).
-            if let Some(status) = navigation.opener_policy.as_mut() {
-                let (policy, origin) = cross_origin_opener_policy::of_response(
-                    &redirect.response.url,
-                    &redirect.response.headers,
-                );
-                status.response(policy, origin);
+        let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
+            return;
+        };
+        navigation.redirects.push(RedirectHop::of(redirect));
+        // Each step of a top-level navigation's redirects is compared with
+        // the one before (Chromium's `EnforceCOOP` as it redirects); a
+        // sandboxed popup is refused a redirect with a policy as it is the
+        // document (`SanitizeResponse` as it redirects).
+        let mut refused = false;
+        if let Some(status) = navigation.opener_policy.as_mut() {
+            let (policy, origin) = cross_origin_opener_policy::of_response(
+                &redirect.response.url,
+                &redirect.response.headers,
+            );
+            status.response(policy, origin);
+            refused = cross_origin_opener_policy::refuses_sandboxed(
+                navigation.commit_params.sandbox_flags(),
+                policy,
+            );
+            if refused {
+                status.force_swap();
             }
-            navigation.load.follow_redirect();
         }
+        if !refused {
+            navigation.load.follow_redirect();
+            return;
+        }
+        // It stops at the redirect and fails: its error page commits as a
+        // failed load's does, after its cancellation window.
+        let error = NetError::blocked_by_response(
+            BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage,
+            format!(
+                "{}: a sandboxed popup may not navigate through a redirect with a Cross-Origin-Opener-Policy",
+                redirect.response.url
+            ),
+        );
+        tracing::warn!(url = %redirect.response.url, "a sandboxed popup's redirect refused");
+        let devtools_frame = self
+            .frame_tree
+            .devtools_token(frame)
+            .unwrap_or_else(|| self.frame_tree.root_devtools_token());
+        self.post(ContentsEvent::NavigationRefused {
+            frame: devtools_frame,
+            navigation_id,
+            error: error.clone(),
+        });
+        self.post(ContentsEvent::NavigationCompleted {
+            frame,
+            devtools_frame,
+            navigation_id,
+            status: CompletionStatus {
+                error: Some(error),
+                encoded_body_length: 0,
+                completion_time: TimeTicks::now(),
+            },
+        });
     }
 
     /// Navigation `navigation_id` of `frame` has its response's head
@@ -2620,9 +2758,16 @@ impl WebContents {
             navigation.held = Some(HeldCommit::Failed);
             return;
         }
-        let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id) else {
+        let Some(mut navigation) = self.frame_tree.take_navigation(frame, navigation_id) else {
             return;
         };
+        // Its error page is compared as a response, after its redirects.
+        if let Some(status) = navigation.opener_policy.as_mut() {
+            status.error_page();
+            navigation
+                .commit_params
+                .set_opener_policy_swap(status.requires_swap());
+        }
         let error = status.error.unwrap_or_else(|| {
             NetError::new(NetErrorCode::Failed, "the load ended without a response")
         });
@@ -2711,7 +2856,7 @@ impl WebContents {
             return;
         };
         let NavigationRequest {
-            commit_params,
+            mut commit_params,
             redirects,
             load,
             response,
@@ -2774,6 +2919,8 @@ impl WebContents {
             && cross_origin_opener_policy::refuses_sandboxed(commit_params.sandbox_flags(), policy)
         {
             status.force_swap();
+            status.error_page();
+            commit_params.set_opener_policy_swap(true);
             let error = NetError::blocked_by_response(
                 BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage,
                 format!(
@@ -2827,6 +2974,11 @@ impl WebContents {
             error_page: false,
             opener_policy: policy,
         };
+        commit_params.set_opener_policy_swap(
+            opener_policy
+                .as_ref()
+                .is_some_and(CrossOriginOpenerPolicyStatus::requires_swap),
+        );
         let completer = self.commit(hosts, frame, navigation_id, commit_params, document, None);
         if completer.is_some() {
             self.add_messages_to_console(frame, deferred);
@@ -2859,18 +3011,27 @@ impl WebContents {
             return;
         };
         let NavigationRequest {
-            commit_params,
+            mut commit_params,
             url,
             redirects,
             mut opener_policy,
+            blob_opener_policy,
             ..
         } = navigation;
-        // A blob's document has no opener policy (Chromium defaults it to
-        // `unsafe-none`), compared all the same.
+        // A blob's document has the opener policy of the document that
+        // made it (Chromium's blob URL's policy container); a top-level
+        // one is compared as a response's; its error page is an error
+        // page's.
+        let main_frame = opener_policy.is_some();
         if let Some(status) = opener_policy.as_mut() {
-            let origin = url::Url::parse(&url)
-                .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
-            status.response(CrossOriginOpenerPolicy::UnsafeNone, origin);
+            if result.is_ok() {
+                let origin = url::Url::parse(&url)
+                    .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
+                status.response(blob_opener_policy, origin);
+            } else {
+                status.error_page();
+            }
+            commit_params.set_opener_policy_swap(status.requires_swap());
         }
         let document = match result {
             Ok(response) => {
@@ -2905,7 +3066,11 @@ impl WebContents {
                     body_pipe: None,
                     loaded: Some(loaded),
                     error_page: false,
-                    opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                    opener_policy: if main_frame {
+                        blob_opener_policy
+                    } else {
+                        CrossOriginOpenerPolicy::UnsafeNone
+                    },
                 }
             }
             Err(error) => {

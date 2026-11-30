@@ -190,7 +190,13 @@ fn a_local_scheme_is_timed_as_a_whole_and_named() {
 
     let url = "blob:http://timing.test/1";
     network
-        .register_blob_url(1, url, "text/plain".into(), b"blob"[..].into())
+        .register_blob_url(
+            1,
+            url,
+            "text/plain".into(),
+            b"blob"[..].into(),
+            net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+        )
         .unwrap();
     let before = TimeTicks::now();
     let response = network

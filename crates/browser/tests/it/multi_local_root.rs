@@ -671,7 +671,24 @@ fn run_hidden_tab_load_and_rejoin(launcher: RendererLauncher) {
     assert_ne!(browser.tab(tab_b).renderer_id(), host_1);
     assert_eq!(browser.tab(tab_b).title(), "Away");
 
-    browser.load_and_wait_finish(tab_b, &srv1.url("/b2"));
+    // The page navigates back itself: a navigation the browser starts to
+    // another site takes the tab to a browsing instance of its own (as
+    // Chrome's address bar does), away from host_1.
+    browser.tab_mut(tab_b).devtools_attach("back");
+    let b2 = srv1.url("/b2");
+    browser.send_cdp(
+        tab_b,
+        "back",
+        1,
+        "Runtime.evaluate",
+        json!({ "expression": format!("location.href = '{b2}'") }),
+    );
+    browser.wait_for(|browser, msgs| {
+        browser.tab(tab_b).title() == "B2"
+            && msgs
+                .iter()
+                .any(|(t, msg)| *t == tab_b && matches!(msg, RendererHostMsg::DidFinishLoad { .. }))
+    });
     assert_eq!(
         browser.tab(tab_b).renderer_id(),
         host_1,

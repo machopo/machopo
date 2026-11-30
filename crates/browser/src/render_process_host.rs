@@ -463,6 +463,11 @@ pub(crate) struct ProcessLockMismatch;
 pub(crate) struct LoaderParams {
     pub(crate) origin: url::Origin,
     pub(crate) trusted: TrustedParams,
+    /// Its document's opener policy (a child frame's: its top-level
+    /// document's if of that one's origin, else none, as Chromium sets an
+    /// embedded document's): what the blob URLs it makes hand a top-level
+    /// document of them.
+    pub(crate) opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy,
 }
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
@@ -600,10 +605,10 @@ fn check_blob_url(
     worker: Option<u64>,
     loader: u64,
     url: &str,
-) -> Result<bool, BadMessageReason> {
+) -> Result<Option<net::cross_origin_opener_policy::CrossOriginOpenerPolicy>, BadMessageReason> {
     if let Some(worker) = worker {
         let Some(known) = workers.get(&worker) else {
-            return Ok(false);
+            return Ok(None);
         };
         if known.loader != loader {
             return Err(BadMessageReason::WorkerLoaderMismatch);
@@ -618,8 +623,8 @@ fn check_blob_url(
         return Err(BadMessageReason::BlobUrlOriginMismatch);
     }
     match url.origin() {
-        url::Origin::Opaque(_) => Ok(true),
-        origin if origin == params.origin => Ok(true),
+        url::Origin::Opaque(_) => Ok(Some(params.opener_policy)),
+        origin if origin == params.origin => Ok(Some(params.opener_policy)),
         url::Origin::Tuple(..) => Err(BadMessageReason::BlobUrlOriginMismatch),
     }
 }
@@ -1383,6 +1388,12 @@ pub(crate) struct CommitParams {
     /// The main frame's browsing context's name (`window.name`), for its new
     /// window in a renderer that may not know it.
     frame_name: Option<String>,
+    /// The browser started it (the address bar, automation: Chromium's
+    /// browser-initiated navigations), not a page.
+    browser_initiated: bool,
+    /// Its opener policy, step by step, requires a browsing instance of
+    /// its own (its `CrossOriginOpenerPolicyStatus`'s).
+    opener_policy_swap: bool,
 }
 
 /// A navigation's document as it commits.
@@ -1477,7 +1488,35 @@ impl CommitParams {
             sandbox_flags,
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,
+            browser_initiated: false,
+            opener_policy_swap: false,
         }
+    }
+
+    /// The browser started it, not a page.
+    pub(crate) fn set_browser_initiated(&mut self, browser_initiated: bool) {
+        self.browser_initiated = browser_initiated;
+    }
+
+    /// Whether the browser started it.
+    pub(crate) fn browser_initiated(&self) -> bool {
+        self.browser_initiated
+    }
+
+    /// Whether its opener policy requires a browsing instance of its own,
+    /// as its responses had it.
+    pub(crate) fn set_opener_policy_swap(&mut self, swap: bool) {
+        self.opener_policy_swap = swap;
+    }
+
+    /// Whether its opener policy requires a browsing instance of its own.
+    pub(crate) fn opener_policy_swap(&self) -> bool {
+        self.opener_policy_swap
+    }
+
+    /// How it came about.
+    pub(crate) fn navigation_type(&self) -> FrameLoadType {
+        self.navigation_type
     }
 
     /// The main frame's document: its browsing context is named `name`.
@@ -1755,13 +1794,14 @@ impl IoThreadHost {
                 );
                 match checked {
                     // A worker gone: nothing.
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Ok(None) => {}
+                    Ok(Some(opener_policy)) => {
                         let registered = self.network.register_blob_url(
                             self.renderer_id,
                             &url,
                             mime_type,
                             bytes.into_bytes(),
+                            opener_policy,
                         );
                         if registered.is_err() {
                             (self.forward)(Err(BadMessageReason::BlobUrlTaken));
@@ -2011,6 +2051,7 @@ pub(crate) mod tests {
                     top_frame_site: Some("https://a.example".to_owned()),
                     ..TrustedParams::default()
                 },
+                opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::SameOrigin,
             },
         );
         loaders.params.insert(
@@ -2018,6 +2059,7 @@ pub(crate) mod tests {
             LoaderParams {
                 origin: url::Url::parse("data:,").unwrap().origin(),
                 trusted: TrustedParams::default(),
+                opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
             },
         );
         loaders
@@ -2408,6 +2450,7 @@ pub(crate) mod tests {
                 top_frame_site: top.map(str::to_owned),
                 ..TrustedParams::default()
             },
+            opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
         }
     }
 
@@ -2515,7 +2558,13 @@ pub(crate) mod tests {
             "blob:https://a.example/revoked",
         ] {
             host.network
-                .register_blob_url(theirs, url, "text/plain".to_owned(), b"theirs"[..].into())
+                .register_blob_url(
+                    theirs,
+                    url,
+                    "text/plain".to_owned(),
+                    b"theirs"[..].into(),
+                    net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+                )
                 .unwrap();
         }
         host.network

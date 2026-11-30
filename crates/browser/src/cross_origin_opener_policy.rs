@@ -26,6 +26,21 @@ pub(crate) fn popup_opener_policy(
     }
 }
 
+/// Whether a window a document of `opener_origin` opens, in a top-level
+/// document of `top_origin` with `top_policy`, is opened with no opener and
+/// no name: `same-origin`'s documents of another origin (its cross-origin
+/// iframes) open theirs so (HTML's rules for choosing a navigable: "In the
+/// presence of an opener policy, nested documents that are cross-origin
+/// with their top-level browsing context's active document always set
+/// noopener to true"; Chromium's `CoopSuppressOpener`).
+pub(crate) fn suppresses_opener(
+    opener_origin: &url::Origin,
+    top_origin: &url::Origin,
+    top_policy: CrossOriginOpenerPolicy,
+) -> bool {
+    top_policy == CrossOriginOpenerPolicy::SameOrigin && opener_origin != top_origin
+}
+
 /// Whether a top-level frame sandboxed by `sandbox` (a popup's, from its
 /// opener) is refused a document with `policy`: any but none (Chromium's
 /// `SanitizeResponse`, `kCoopSandboxedIFrameCannotNavigateToCoopPage`:
@@ -140,12 +155,18 @@ impl CrossOriginOpenerPolicyStatus {
         self.swap = true;
     }
 
+    /// An error page commits in the navigation's place: of no policy and a
+    /// new opaque origin (Chromium's `ComputePoliciesToCommitForError` and
+    /// `EnforceCOOP` with `url::Origin()`), compared as a response is.
+    pub(crate) fn error_page(&mut self) {
+        self.response(
+            CrossOriginOpenerPolicy::UnsafeNone,
+            url::Origin::new_opaque(),
+        );
+    }
+
     /// Whether the navigation's document goes in a browsing context group
     /// of its own.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the browsing instance swap reads it next")
-    )]
     pub(crate) fn requires_swap(&self) -> bool {
         self.swap
     }
@@ -294,6 +315,22 @@ mod tests {
         }
         let opaque = url::Origin::new_opaque();
         assert_eq!(popup_opener_policy(&opaque, &a, SameOrigin), UnsafeNone);
+    }
+
+    #[test]
+    fn same_origins_frames_of_another_origin_open_windows_with_no_opener() {
+        let a = origin("https://a.example/");
+        let b = origin("https://b.example/");
+        assert!(suppresses_opener(&b, &a, SameOrigin));
+        assert!(suppresses_opener(
+            &url::Origin::new_opaque(),
+            &a,
+            SameOrigin
+        ));
+        assert!(!suppresses_opener(&a, &a, SameOrigin), "its own origin's");
+        for policy in [UnsafeNone, SameOriginAllowPopups, NoopenerAllowPopups] {
+            assert!(!suppresses_opener(&b, &a, policy), "{policy:?}");
+        }
     }
 
     #[test]
