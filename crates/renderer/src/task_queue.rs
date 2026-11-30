@@ -1262,6 +1262,7 @@ mod tests {
         let _ = scheduler.try_next(TaskQueues::DEVTOOLS);
 
         // A sync call for root_a aborts when DestroyLocalRoot(root_a) arrives.
+        let (destroyed, destroy_sent) = crossbeam_channel::bounded(1);
         let reply_a = within({
             let scheduler = scheduler.clone();
             let sender = sender.clone();
@@ -1271,11 +1272,18 @@ mod tests {
                         sender
                             .send(None, RendererMsg::DestroyLocalRoot { local_root: root_a })
                             .unwrap();
+                        destroyed.send(()).unwrap();
                     });
                 })
             }
         });
         assert!(reply_a.is_none());
+        // The call gives up as soon as the root is marked destroyed, which
+        // `send` does before it posts the synthetic Detach: what it posted
+        // is all there once it has returned.
+        destroy_sent
+            .recv_timeout(Duration::from_secs(10))
+            .expect("DestroyLocalRoot is sent");
 
         // Only s-a got a synthetic Detach (never Quit, never s-b).
         let paused: Vec<String> = std::iter::from_fn(|| scheduler.try_next(TaskQueues::PAUSED))
