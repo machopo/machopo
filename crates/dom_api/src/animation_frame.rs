@@ -47,7 +47,8 @@ pub fn run_animation_frame_callbacks<H: ScriptHost>(
     window: &Persistent<Window>,
     now: f64,
 ) {
-    let time = crate::event::coarsen(now);
+    let time = host
+        .read(|cx| crate::time_clamper::coarsen_in(cx, cx.window_context(window.get(cx.gc)), now));
     let handles = host.read(|cx| cx.animation_frame_handles(window.get(cx.gc)));
     for handle in handles {
         let Some(frame) = host.mutate(|cx| {

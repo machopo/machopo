@@ -127,6 +127,9 @@ pub(crate) struct FrameInfo {
     pub(crate) mime_type: String,
     /// `Page.SecureContextType`.
     pub(crate) secure_context: &'static str,
+    /// Its realm has the cross-origin isolated capability
+    /// (`Page.CrossOriginIsolatedContextType`'s `Isolated`).
+    pub(crate) cross_origin_isolated: bool,
     /// The document's markup as it came.
     pub(crate) source: Rc<str>,
     /// The subresources its document loaded, as of when it was told (the
@@ -148,7 +151,11 @@ impl FrameInfo {
             "securityOrigin": self.origin,
             "mimeType": self.mime_type,
             "secureContextType": self.secure_context,
-            "crossOriginIsolatedContextType": "NotIsolated",
+            "crossOriginIsolatedContextType": if self.cross_origin_isolated {
+                "Isolated"
+            } else {
+                "NotIsolated"
+            },
             "gatedAPIFeatures": [],
             "securityOriginDetails": { "isLocalhost": is_localhost(&self.origin) },
         });

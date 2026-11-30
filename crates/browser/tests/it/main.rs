@@ -11,6 +11,7 @@
 
 mod cookies;
 mod cross_origin_embedder_policy;
+mod cross_origin_isolation;
 mod cross_origin_opener_policy;
 mod devtools_session;
 mod dom_storage;

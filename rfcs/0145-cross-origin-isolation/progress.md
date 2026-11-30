@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. `net` 和 Browser：policy container、COEP 的解析和繼承、子資源和 iframe 的檢查、`credentialless` 拿掉 credentials、dedicated worker 的檢查 | 做完 | 2026-11-30 |
-| 2. 隔離：COOP 的 `same-origin-plus-COEP`、`SiteInfo` 和 `BrowsingInstance` 的隔離維度、process 的鎖、`crossOriginIsolated`、`TimeClamper`、主 thread 的 `Atomics.wait` | 還沒開始 | |
+| 2. 隔離：COOP 的 `same-origin-plus-COEP`、`SiteInfo` 和 `BrowsingInstance` 的隔離維度、process 的鎖、`crossOriginIsolated` 和 `origin`、`TimeClamper`、主 thread 的 `Atomics.wait` | 做完了 | |
 | 3a. rusty_v8 的 fork 綁 per-context 的 callback 和 `InstallConditionalFeatures`、發 release；`bindings` 照 capability 裝 `SharedArrayBuffer` | 還沒開始 | |
 | 3b. `SharedArrayBuffer` 在 agent cluster 裡共用 | 還沒開始 | |
 | 3c. WPT 的匯入和預期；文件 | 還沒開始 | |
@@ -24,6 +24,10 @@
 | 每份文件的 policy container：回應的 COEP；`about:srcdoc` 照 parent、`about:blank` 和 `data:` 照 initiator、blob URL 照做出它的文件、iframe 的初始 `about:blank` 照 parent、彈出視窗的初始文件照 opener、`javascript:` 照它取代的；子 frame 沒有 COOP；上一頁回到 local scheme 的文件照 history 記著的 | `cargo test -p browser --test it cross_origin_embedder_policy` |
 | loader 的請求照它的文件的 COEP：`require-corp` 的頁面和它的 `srcdoc` iframe 抓不到沒有 CORP 的跨源資源；不安全的最上層文件底下沒有 COEP | `cargo test -p browser --lib render_process_host`、`cargo test -p browser --test it cross_origin_embedder_policy` |
 | iframe：parent 有 COEP 時，跨源的回應要有允許它的 CORP（redirect 的每一步都檢查，`credentialless` 的 parent 也要求），子文件自己的 COEP 要相容（blob URL 照做出它的文件的）；擋下的 commit 錯誤頁（`ERR_BLOCKED_BY_RESPONSE`）；parent 沒有 COEP 時都不檢查 | `cargo test -p net --lib corp`、`cargo test -p browser --test it cross_origin_embedder_policy` |
+| COOP `same-origin` 加上相容的 COEP 是 `same-origin-plus-COEP`（不安全的 context 沒有）；它在 COOP 的表裡和 `same-origin` 同一類（值和 origin 都相同才不換），它的頁面裡跨源的 frame 開的視窗沒有 opener | `cargo test -p net --lib cross_origin_opener`、`cargo test -p browser --lib cross_origin_opener` |
+| 隔離放進 process 模型：`SiteInfo` 帶隔離狀態，isolated 和不是的、不同 isolated group 的不相符；renderer 登記 loader 時隔離狀態不同就拒絕（兩種 process 鎖的模式）；isolated 頁面的子 frame 和彈出視窗的初始文件在它的 group 裡 | `cargo test -p browser --lib -- site_info render_process_host`、`cargo test -p browser --test it cross_origin_isolation` |
+| capability：isolated 的頁面、它的 `srcdoc` 和初始 `about:blank` 子 frame、它的 dedicated worker 有，跨源的子 frame、`data:` 的 worker、一般的頁面沒有；`self.origin`；`performance.now()` 細到 5 µs；主 thread 的 `Atomics.wait` 丟 `TypeError`；DevTools 的 `crossOriginIsolatedContextType` | `cargo test -p browser --test it cross_origin_isolation`、`cargo test -p shell --test it devtools::a_frame_tells_whether_it_is_cross_origin_isolated` |
+| `TimeClamper`：精度的倍數（下面那個或下一個）、同一個時間結果一樣、不倒退、門檻有 jitter、負的時間照絕對值；「現在」和 time origin 各自 clamp 再相減（整數微秒） | `cargo test -p dom_api --lib time_clamper` |
 | dedicated worker：自己的 COEP 照腳本的回應（`blob:`、`data:` 照 owner 的，不安全的 context 沒有），owner 有、它沒有時腳本載入失敗（`error` 事件）；它的請求和它做的 blob URL 照它自己的 COEP | `cargo test -p browser --lib render_process_host`、`cargo test -p browser --test it cross_origin_embedder_policy` |
 
 ## 做過的檢查
@@ -54,3 +58,27 @@
 - 改到 COOP 的地方（搬進 container）、CORP、worker 和 base URL 的 WPT（`html/cross-origin-opener-policy`、`fetch/cross-origin-resource-policy`、`workers`、`html/infrastructure/urls/base-url`）：沒有非預期的結果。
 - 段落的檢查：`cargo test --workspace` 5436 個全過；`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項都過（clippy 抓到測試裡一個太複雜的型別，改成型別別名）。
 - 不穩定的測試：`browser` 的 `window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap` 在整個 `it` 跑一次時等事件逾時，單獨跑三次、之後整個 binary 跑都過；和這一步無關（它的流程沒有 COEP），先記下。
+
+### 第 2 步（2026-12-01，Linux，Fedora 45，x86_64）
+
+- 2a（COOP）：`net::cross_origin_opener_policy::of_response` 用同一個回應的 COEP 補成 `SameOriginPlusCoep`（Chromium 的 `AugmentCoopWithCoep`，redirect 的每一步也是）；`requires_swap` 和 `suppresses_opener` 照 Chromium 把它當成 `same-origin` 的一類。
+- 2b（process 模型）：`SiteInfo::Web::isolation`（`isolated`、`isolation`）；`LoaderParams::isolation`，`register_loader` 比對；`FrameTree::isolation`（main frame 的文件是 `same-origin-plus-COEP` 時是它的 origin）；`WebContents::isolation_of`，main frame 和子 frame 的 site、commit 時的 loader 都用它（history 記著的 site 也照這次的回應重算）。
+- 2c（renderer）：
+  - `CommitNavigation::cross_origin_isolated`（Browser 照 isolation 和祖先的 origin 算）；`dom::ExecutionContext` 記著 capability；`dom_api::set_document_cross_origin_isolated`、`inherit_cross_origin_isolated`（`dom_js` 建初始 `about:blank` 的三處）；`WorkerStart::owner_cross_origin_isolated`、`WorkerGlobalParams::cross_origin_isolated`。
+  - `self.origin`、`self.crossOriginIsolated`（window、worker）；DevTools 的 `crossOriginIsolatedContextType`。
+  - `dom_api::time_clamper`（Blink 的 `TimeClamper`），取代原本的 `coarsen`；`performance.now()`、`timeOrigin`、Navigation Timing、rAF、IntersectionObserver、idle 的 deadline 照各自的 execution context，「現在」和 time origin 各自 clamp。`Event.timeStamp`：一開始在 `Event` 記 time origin 和 capability，`dom` 的 `an_event_fits_its_slot` 抓到 `Event` 從 48 bytes 變成 56 bytes；Blink 用讀它的 `ScriptState` 換算，但 machopo 的 attribute getter 拿不到目前的 realm（`#[front]` 只給 setter），改成只在 `Event` 的 `flags` 空著的一個 bit 記 capability，clamp 相對的時間（記在 `docs/limitations.md`）。
+  - window 的 isolate `set_allow_atomics_wait(false)`。
+  - idle：第一版把 deadline 用 `coarsen_in` clamp，jitter 進位時 deadline 比實際晚，timeout 跑的 callback 的 `timeRemaining()` 是 0.1 不是 0（`browser` 的 `navigation::links::idle_callbacks` 在整個 crate 跑時抓到一次，單獨跑 5 次都過：要看 clamp 落在哪一格）。改成照 Blink 存原始的 deadline，`timeRemaining()` 用 `time_clamper::floor_remaining` 照 realm 的精度往下取整（不加 jitter：保留原本「不超過剩下的時間」）。
+  - 照 jitter 改的測試：`dom_api` 的 `animation_frame::callbacks_run_in_order_once`、`intersection` 的三個（`whole_if_near`）、`dom_js` 的 `intersection_observers::the_task_calls_the_observers_back`、`performance::the_navigation_entry_and_the_legacy_timing`：寫死的往下取整的值改成容許差一格。
+  - jitter 讓一部分寫死時間的測試只在某些 secret 下失敗（每次執行的 secret 不同，單獨重跑常常過）。找到的：
+    - `shell` 的 `navigation_timing::the_entry_of_a_redirected_load`：比 `|navigationStart − timeOrigin| < 1`，但 `navigationStart` 是原始的 time origin 取整毫秒（照 Chrome，不 clamp），`timeOrigin` clamp 時可能進位到下一個整毫秒，剛好差 1（原始時間落在一毫秒的最後 100 µs 又進位，約 5%）。第一次在整個 `shell` 跑時失敗、單獨跑 30 次都過，原本以為是負載。改成 `<= 1`；`dom_js` 的 `performance::the_navigation_entry_and_the_legacy_timing` 的 `navigationStart === Math.floor(timeOrigin)` 同理改成差 0 到 1。
+    - `dom_api` 的 `animation_frame::what_callbacks_request_and_cancel`（1.0 變 0.9：改成 `whole_if_near`）；`animation_frame::callbacks_run_in_order_once` 和 `intersection::an_entrys_time_is_its_computations` 的範圍少算了 time origin 那一格：「現在」和 time origin 各自 clamp、各自可能進位，結果是兩者地板的差（比原本的時間少不到一格）再加減一格，16.789 是 16.6 到 16.9。`time_clamper` 的單元測試的界線同理改成小於兩格。
+    - 修完後和時間有關的測試各重跑多次（`dom_api` 的整合測試和單元測試 40 次；`dom_js` 的 performance、intersection、idle、animation、event、timer 20 次；`shell` 的 navigation_timing、performance、idle、event_timing、animation 和 `browser` 的 idle、`cross_origin_isolation` 10 次），都過。
+    - 寫進 `docs/testing.md` 的「寫測試時避開不穩定」。
+- WPT（`hr-time`、`navigation-timing`、`performance-timeline`、`user-timing`、`intersection-observer`、`requestidlecallback`、`html/webappapis/animation-frames`、`dom/events`、`html/cross-origin-opener-policy`、`html/webappapis/structured-clone`、`html/infrastructure/safe-passing-of-structured-data`、`workers`、`fetch/cross-origin-resource-policy`）：
+  - 意外的通過：COOP 的 `coep-*` 和 `no-https` 的 `Bonus: window.crossOriginIsolated`、`coep-with-same-origin` 的 `Same-origin popup without coep`、`coep-navigate-popup` 的 `?2-3`；`hr-time` 的 `clamped-time-origin`、`timing-attack`；六個 `Growable SharedArrayBuffer`（複製 SAB 丟 `DataCloneError` 時測試要 `self.crossOriginIsolated` 是 `false`，原本是 `undefined`）。全部照新的結果更新預期。
+  - 退步一個：`navigate-to-aboutblank` 的 `same-origin-plus-COEP` 的情況：isolated 頁面裡同源的 iframe 把同源的 popup 導覽到 `about:blank`，popup 換了 `BrowsingInstance`（`closed`）。原因：`about:blank` 繼承 iframe 的 policy container，而子 frame 的文件一律沒有 COOP，那份 `about:blank` 不是 `same-origin-plus-COEP`、隔離狀態和 popup 的鎖不同，換了 renderer。照 Chromium 改成子 frame 的文件（`frame_tree` 的初始 `about:blank`、`javascript:` URL 的文件也是）帶最上層文件的 COOP（和它同源時），loader 直接拿文件的 container；`browser` 的 `cross_origin_embedder_policy::documents_have_their_embedder_policy_and_inherit_it` 原本斷言子 frame 都沒有 COOP，改成同源的有、`data:` 的沒有。
+- 階段檢查（最後一次）：`cargo test --workspace --no-fail-fast` 5447 個都過，`cargo fmt --check`、clippy（`-D warnings`）、`sanity.py` 的七項都過。過程中：`cargo fmt --check` 過；clippy 抓到 `time_clamper` 測試裡的數字分組、`set_site_info` 的 `Err`（`SiteInfo` 多了隔離的 origin，超過 128 bytes：改成 `Box<SiteInfo>`，`Option` 本來就一定是 `Some`）；`sanity.py boundary` 抓到 `time_clamper` 的 `static SECRET`（每個 process 一個，照 Blink：加進 `STATICS_ALLOWED`，理由是它只決定每一格的門檻，對哪個頁面都一樣）；`cargo test --workspace` 504 個 binary 中一個失敗：`browser` 的 `cookies::a_profiles_http_cache_outlasts_its_storage`，單獨跑 3 次都過，和這一段無關（沒動到 cookie 和 HTTP cache），記下來。
+- mutation test（`mutants-2.toml`）：22 條，第一次有一條沒抓到（「子 frame 的文件 commit 時沒設 capability」：測試裡同源的子 frame 都沿用初始 `about:blank` 的 window，它已經從 parent 繼承了），補了一個先載入跨源頁面、再導覽回同源的子 frame（`same`：新的 window，capability 只能從 commit 來）之後抓到。
+  之後加了四條（子 frame 的文件、初始 `about:blank`、`javascript:` URL 的文件沒有最上層的 COOP；isolated 的 realm 的 `timeRemaining()` 和不是的一樣粗：整合測試的頁面加了 `idle`，2000 次 `timeRemaining()` 裡有不在 100 µs 格子上的），連同第一次漏掉的那條共 5 條，全部抓到。`mutants-1b.toml` 有四條的 `from` 因為這一段的改動對不上了（loader 拿文件的 container、初始 `about:blank` 和 `javascript:` 的 container、子 frame 的 COOP），照新的程式改寫後重跑。
+- 新的測試：`net` 的 `same_origin_with_coep_is_same_origin_plus_coep`；`browser` 的 `site_info::tests::isolation_is_part_of_the_site`、`render_process_host::tests::a_renderer_takes_loaders_of_its_isolation_alone`、COOP 的表（五個值）、整合測試 `cross_origin_isolation`（兩個）；`dom_api` 的 `time_clamper` 的五個；`shell` 的 `devtools::a_frame_tells_whether_it_is_cross_origin_isolated`。

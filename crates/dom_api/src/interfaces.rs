@@ -291,6 +291,9 @@ crate::declare! {
         method structuredClone(value: CloneValue) -> Cloned = crypto::worker_structured_clone;
         method btoa(data: DomString) -> DomString = window_or_worker_global_scope::worker_btoa;
         method atob(data: DomString) -> DomString = window_or_worker_global_scope::worker_atob;
+        #[replaceable]
+        attribute origin: DomString, get = window_or_worker_global_scope::worker_origin;
+        attribute crossOriginIsolated: bool, get = window_or_worker_global_scope::worker_cross_origin_isolated;
         #[front]
         method fetch(input: RequestInfo, init?: RequestInit) -> PendingPromise<Response> = fetch::worker_fetch;
         #[calls_script]
@@ -1161,6 +1164,11 @@ crate::declare! {
         // HTML's base64 utility methods.
         method btoa(data: DomString) -> DomString = window_or_worker_global_scope::btoa;
         method atob(data: DomString) -> DomString = window_or_worker_global_scope::atob;
+        // `WindowOrWorkerGlobalScope`'s: its realm's origin, serialized, and
+        // whether it has the cross-origin isolated capability.
+        #[replaceable]
+        attribute origin: DomString, get = window_or_worker_global_scope::origin;
+        attribute crossOriginIsolated: bool, get = window_or_worker_global_scope::cross_origin_isolated;
         // HTML's `Window.prototype.close` / `closed` (cross-origin accessible).
         #[cross_origin]
         method close() = frame::close;

@@ -31,6 +31,9 @@ pub(super) struct NavigationCommit {
     pub(super) paint_holding: bool,
     /// What the document is sandboxed by, as the browser worked it out.
     pub(super) sandbox_flags: protocol::sandbox::SandboxFlags,
+    /// Its realm has the cross-origin isolated capability, as the browser
+    /// worked it out.
+    pub(super) cross_origin_isolated: bool,
     /// The script engine the browser selected for this document.
     pub(super) script_engine: ScriptEngineKind,
     /// Target name (`window.name`) carried from the browser's `FrameTreeNode`

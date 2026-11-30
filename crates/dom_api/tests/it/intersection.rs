@@ -289,5 +289,14 @@ fn an_entrys_time_is_its_computations() {
     let observer = page.observer(1, &[0.0], false, &[&a]);
     page.update(1234.56789, &[at(&observer, &a, 0.0)]);
     let calls = page.notify();
-    assert!(calls[0].1[0].starts_with("a 1234.5 "), "{calls:?}");
+    let time: f64 = calls[0].1[0]
+        .split(' ')
+        .nth(1)
+        .and_then(|time| time.parse().ok())
+        .expect("a time");
+    // Coarsened to 100 µs, the time and the time origin each clamped, each
+    // down or up a tick (jitter): 1234.5 or 1234.6 (as the origin's
+    // remainder is), or a tick either way.
+    assert!((1234.4..=1234.7).contains(&time), "{calls:?}");
+    assert_eq!((time * 10.0).round() / 10.0, time, "{calls:?}");
 }

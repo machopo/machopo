@@ -41,27 +41,23 @@ pub(crate) fn cancel_idle_callback<'gc>(
     Ok(())
 }
 
-/// `timeRemaining()`: down to the deadline on the window's clock, on the
-/// 100 µs grid `performance.now()` is coarsened to, never more than what is
-/// left (the deadline of a period while frames are drawn, the next frame's,
-/// isn't on the grid: rounding could give past it, 16.7 for 16.67); none
-/// once the timeout ran the callback (its deadline the time it ran).
+/// `timeRemaining()`: down to the deadline on the window's clock, at the
+/// resolution of the realm's times (5 µs with the cross-origin isolated
+/// capability, 100 µs without), never more than what is left: without the
+/// jitter `performance.now()` has (the deadline of a period while frames
+/// are drawn, the next frame's, isn't on the grid: rounding up could give
+/// past it, 16.7 for 16.67). None once the timeout ran the callback (its
+/// deadline the time it ran). The deadline as it is, not clamped, as
+/// Blink's `IdleDeadline` has it.
 pub(crate) fn time_remaining<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, IdleDeadline>,
 ) -> Result<f64, ApiError> {
     let (window, deadline, _) = cx.idle_deadline(this);
-    Ok(on_grid(deadline - cx.now_since(Some(window))))
-}
-
-/// `remaining` milliseconds on the 100 µs grid, never more (none below 0).
-fn on_grid(remaining: f64) -> f64 {
-    const STEPS_PER_MS: f64 = 10.0;
-    if remaining > 0.0 {
-        (remaining * STEPS_PER_MS).floor() / STEPS_PER_MS
-    } else {
-        0.0
-    }
+    Ok(crate::time_clamper::floor_remaining(
+        deadline - cx.now_since(Some(window)),
+        cx.context_cross_origin_isolated(cx.window_context(window)),
+    ))
 }
 
 /// `didTimeout`.
@@ -84,7 +80,7 @@ pub fn run_idle_callback<H: ScriptHost>(
     let taken = host.mutate(|cx| {
         let window = window.get(cx.gc);
         let callback = cx.take_runnable_idle_callback(window)?;
-        let deadline = cx.create_idle_deadline(window, crate::event::coarsen(deadline), false);
+        let deadline = cx.create_idle_deadline(window, deadline, false);
         Some((
             Persistent::new(cx.gc, callback),
             Persistent::new(cx.gc, deadline),
@@ -110,7 +106,7 @@ pub(crate) fn run_due_timeout<H: ScriptHost>(
     let taken = host.mutate(|cx| {
         let window = window.get(cx.gc);
         let callback = cx.take_idle_timeout_numbered(window, number)?;
-        let deadline = cx.create_idle_deadline(window, crate::event::coarsen(now), true);
+        let deadline = cx.create_idle_deadline(window, now, true);
         Some((
             Persistent::new(cx.gc, callback),
             Persistent::new(cx.gc, deadline),
@@ -122,18 +118,4 @@ pub(crate) fn run_due_timeout<H: ScriptHost>(
     host.call_idle_callback(&callback, &deadline);
     host.perform_microtask_checkpoint();
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_time_remaining_is_never_more_than_left() {
-        assert_eq!(on_grid(1000.0 / 60.0), 16.6);
-        assert_eq!(on_grid(16.69), 16.6);
-        assert_eq!(on_grid(50.0), 50.0);
-        assert_eq!(on_grid(0.05), 0.0);
-        assert_eq!(on_grid(-1.0), 0.0);
-    }
 }

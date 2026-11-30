@@ -949,6 +949,10 @@ impl WebContents {
                 embedder_policy: Default::default(),
             },
             policy_container: params.policy_container,
+            // Its opener's browsing instance's, which it shares.
+            isolation: (params.policy_container.opener_policy
+                == CrossOriginOpenerPolicy::SameOriginPlusCoep)
+                .then(|| initial_committed.origin.clone()),
         };
         let initial_loader = hosts
             .host(opener_site)?
@@ -2913,6 +2917,28 @@ impl WebContents {
             })
     }
 
+    /// The isolated group a document of `frame` committing (`document`, of
+    /// `origin`) is of (Chromium's `NavigationRequest::
+    /// ComputeWebExposedIsolationInfo`): a main frame's, its own origin if
+    /// its opener policy is `same-origin-plus-COEP` (its browsing instance
+    /// cross-origin isolated: the opener policy's table has it swap to one
+    /// of its own whenever this changes); a child frame's, its main frame's
+    /// document's. None for one that isn't isolated. Recomputed as it
+    /// commits, a traversal's too, not kept with its history entry.
+    fn isolation_of(
+        &self,
+        frame: FrameTreeNodeId,
+        document: &CommittedDocument,
+        origin: &CommittedOrigin,
+    ) -> Option<url::Origin> {
+        if frame == self.frame_tree.root() {
+            (document.policy_container.opener_policy == CrossOriginOpenerPolicy::SameOriginPlusCoep)
+                .then(|| origin.origin.clone())
+        } else {
+            self.frame_tree.isolation()
+        }
+    }
+
     /// The URL of the top-level document of a document of `frame` at `url`
     /// committing (HTML's top-level creation URL): `url` itself for the
     /// main frame's.
@@ -3063,7 +3089,8 @@ impl WebContents {
         let site = self
             .controller
             .kept_site(&self.frame_tree, root, navigation_id, &document.url)
-            .or_else(|| SiteInfo::of_document(&document.url, origin));
+            .or_else(|| SiteInfo::of_document(&document.url, origin))
+            .map(|site| site.isolated(self.isolation_of(root, document, origin)));
         let main_site = Rc::clone(self.main_site_instance());
         // In a browsing instance of its own, it is in a renderer of its
         // own: `instance_for` finds none of a new one's.
@@ -3110,7 +3137,7 @@ impl WebContents {
                 self.lock_mismatch(
                     hosts,
                     main_renderer,
-                    &lock,
+                    &Some(*lock),
                     &format!("{site:?}"),
                     "a document",
                 );
@@ -3345,7 +3372,8 @@ impl WebContents {
         let site = self
             .controller
             .kept_site(&self.frame_tree, frame, navigation_id, &document.url)
-            .or_else(|| SiteInfo::of_subframe(&document.url, origin));
+            .or_else(|| SiteInfo::of_subframe(&document.url, origin))
+            .map(|site| site.isolated(self.isolation_of(frame, document, origin)));
         let about_srcdoc = crate::loader::about_path(&document.url) == Some("srcdoc");
         let browsing_instance = self.browsing_instance();
 
@@ -3562,7 +3590,7 @@ impl WebContents {
                 self.lock_mismatch(
                     hosts,
                     target_renderer,
-                    &lock,
+                    &Some(*lock),
                     &format!("{site:?}"),
                     "a subframe document",
                 );
@@ -3711,11 +3739,30 @@ impl WebContents {
         if self.is_crashed() {
             self.relaunch(hosts);
         }
-        // A child frame's document has no opener policy, whatever it
-        // inherits; any is a secure context by its top-level document's
-        // URL, whatever it inherits.
-        if frame != self.frame_tree.root() {
-            document.policy_container.opener_policy = CrossOriginOpenerPolicy::UnsafeNone;
+        let origin = origin.unwrap_or_else(|| document.origin());
+        // Sandboxed so, its origin is a new opaque one (Chromium's
+        // `GetOriginForURLLoaderFactoryBeforeResponse`): its loader, its
+        // storage and its site are of none.
+        let sandbox = params.sandbox_flags();
+        let origin = if sandbox.contains(protocol::sandbox::SandboxFlags::ORIGIN) {
+            CommittedOrigin::opaque()
+        } else {
+            origin
+        };
+        // A child frame's document has its top-level document's opener
+        // policy if of its origin, else none, whatever it inherits
+        // (Chromium's "Set embedded documents' cross-origin-opener-policy
+        // from their top level"): what an `about:blank` it navigates a
+        // window to inherits. Any is a secure context by its top-level
+        // document's URL, whatever it inherits.
+        let root = self.frame_tree.root();
+        if frame != root {
+            document.policy_container.opener_policy =
+                if self.frame_tree.origin(root) == Some(&origin.origin) {
+                    self.frame_tree.opener_policy(root)
+                } else {
+                    CrossOriginOpenerPolicy::UnsafeNone
+                };
         }
         document.policy_container.is_web_secure_context = self
             .top_level_url(frame, &document.url)
@@ -3728,16 +3775,6 @@ impl WebContents {
             && crate::loader::about_path(&document.url) != Some("srcdoc");
         self.controller
             .committing_policy_container(navigation_id, kept.then_some(document.policy_container));
-        let origin = origin.unwrap_or_else(|| document.origin());
-        // Sandboxed so, its origin is a new opaque one (Chromium's
-        // `GetOriginForURLLoaderFactoryBeforeResponse`): its loader, its
-        // storage and its site are of none.
-        let sandbox = params.sandbox_flags();
-        let origin = if sandbox.contains(protocol::sandbox::SandboxFlags::ORIGIN) {
-            CommittedOrigin::opaque()
-        } else {
-            origin
-        };
         let (target_site, target_handle, local_frame) = if frame == self.frame_tree.root() {
             if !self.prepare_main_frame_commit(
                 hosts,
@@ -3790,17 +3827,23 @@ impl WebContents {
         }
         // Its loader's params, by the frames it is in now (before its own
         // commit, which the renderer hasn't reported): its policy container
-        // is its own, not the one before's, but for a child frame's opener
-        // policy, its top-level document's as the loader has it.
+        // is its own, not the one before's.
         let mut loader_params = self.frame_tree.loader_params(frame, &origin.origin);
-        loader_params.policy_container = net::policy_container::PolicyContainer {
-            opener_policy: if frame == self.frame_tree.root() {
-                document.policy_container.opener_policy
-            } else {
-                loader_params.policy_container.opener_policy
-            },
-            ..document.policy_container
-        };
+        loader_params.isolation = self.isolation_of(frame, &document, &origin);
+        // Its realm's cross-origin isolated capability: of an isolated
+        // group, and allowed `cross-origin-isolated` by its default
+        // allowlist (`self`): it and each frame above it of one origin
+        // (Chromium's `LocalDOMWindow::CrossOriginIsolatedCapability`, by
+        // the permissions policy a frame without `allow` has).
+        params.set_cross_origin_isolated(
+            loader_params.isolation.is_some()
+                && self
+                    .frame_tree
+                    .ancestor_origins(frame)
+                    .iter()
+                    .all(|(_, ancestor)| *ancestor == origin.origin),
+        );
+        loader_params.policy_container = document.policy_container;
         let requested_label = if self.site_per_process {
             crate::frame_tree::serialize_origin(&loader_params.origin)
         } else {

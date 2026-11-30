@@ -138,6 +138,7 @@ fn worker_of_kind(
             user_agent: "Machopo/1".to_owned(),
             webdriver: false,
             module,
+            cross_origin_isolated: false,
         },
         Box::new(Host(sent.clone())),
     );

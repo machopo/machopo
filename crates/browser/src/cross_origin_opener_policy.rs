@@ -28,8 +28,8 @@ pub(crate) fn popup_opener_policy(
 
 /// Whether a window a document of `opener_origin` opens, in a top-level
 /// document of `top_origin` with `top_policy`, is opened with no opener and
-/// no name: `same-origin`'s documents of another origin (its cross-origin
-/// iframes) open theirs so (HTML's rules for choosing a navigable: "In the
+/// no name: `same-origin`'s (and `same-origin-plus-COEP`'s) documents of
+/// another origin (its cross-origin iframes) open theirs so (HTML's rules for choosing a navigable: "In the
 /// presence of an opener policy, nested documents that are cross-origin
 /// with their top-level browsing context's active document always set
 /// noopener to true"; Chromium's `CoopSuppressOpener`).
@@ -38,7 +38,10 @@ pub(crate) fn suppresses_opener(
     top_origin: &url::Origin,
     top_policy: CrossOriginOpenerPolicy,
 ) -> bool {
-    top_policy == CrossOriginOpenerPolicy::SameOrigin && opener_origin != top_origin
+    matches!(
+        top_policy,
+        CrossOriginOpenerPolicy::SameOrigin | CrossOriginOpenerPolicy::SameOriginPlusCoep
+    ) && opener_origin != top_origin
 }
 
 /// Whether a top-level frame sandboxed by `sandbox` (a popup's, from its
@@ -83,7 +86,7 @@ pub(crate) fn requires_swap(
     destination_origin: &url::Origin,
 ) -> bool {
     use CrossOriginOpenerPolicy::{
-        NoopenerAllowPopups, SameOrigin, SameOriginAllowPopups, UnsafeNone,
+        NoopenerAllowPopups, SameOrigin, SameOriginAllowPopups, SameOriginPlusCoep, UnsafeNone,
     };
     // An opaque origin is the same as no other (`url::Origin`'s equality:
     // an opaque one is equal only to itself).
@@ -98,7 +101,9 @@ pub(crate) fn requires_swap(
         (NoopenerAllowPopups, UnsafeNone) => false,
         (NoopenerAllowPopups, NoopenerAllowPopups) => from_initial_empty || !same_origin,
         (NoopenerAllowPopups, _) => true,
-        (SameOrigin, destination) => destination != SameOrigin || !same_origin,
+        // `same-origin-plus-COEP` (a cross-origin isolated group) is
+        // `same-origin` and its embedder policy: of the same value alone.
+        (SameOrigin | SameOriginPlusCoep, destination) => destination != initiator || !same_origin,
     }
 }
 
@@ -176,17 +181,18 @@ impl CrossOriginOpenerPolicyStatus {
 mod tests {
     use super::*;
     use CrossOriginOpenerPolicy::{
-        NoopenerAllowPopups, SameOrigin, SameOriginAllowPopups, UnsafeNone,
+        NoopenerAllowPopups, SameOrigin, SameOriginAllowPopups, SameOriginPlusCoep, UnsafeNone,
     };
 
     fn origin(url: &str) -> url::Origin {
         url::Url::parse(url).unwrap().origin()
     }
 
-    const ALL: [CrossOriginOpenerPolicy; 4] = [
+    const ALL: [CrossOriginOpenerPolicy; 5] = [
         UnsafeNone,
         SameOriginAllowPopups,
         SameOrigin,
+        SameOriginPlusCoep,
         NoopenerAllowPopups,
     ];
 
@@ -208,6 +214,8 @@ mod tests {
                 (SameOriginAllowPopups, _) => [true; 4],
                 (SameOrigin, SameOrigin) => [false, true, false, true],
                 (SameOrigin, _) => [true; 4],
+                (SameOriginPlusCoep, SameOriginPlusCoep) => [false, true, false, true],
+                (SameOriginPlusCoep, _) => [true; 4],
                 (NoopenerAllowPopups, UnsafeNone) => [false; 4],
                 (NoopenerAllowPopups, NoopenerAllowPopups) => [false, true, true, true],
                 (NoopenerAllowPopups, _) => [true; 4],
@@ -328,6 +336,8 @@ mod tests {
             SameOrigin
         ));
         assert!(!suppresses_opener(&a, &a, SameOrigin), "its own origin's");
+        assert!(suppresses_opener(&b, &a, SameOriginPlusCoep));
+        assert!(!suppresses_opener(&a, &a, SameOriginPlusCoep));
         for policy in [UnsafeNone, SameOriginAllowPopups, NoopenerAllowPopups] {
             assert!(!suppresses_opener(&b, &a, policy), "{policy:?}");
         }

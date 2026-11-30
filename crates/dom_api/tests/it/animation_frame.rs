@@ -74,8 +74,21 @@ fn callbacks_run_in_order_once() {
     cancel(&mut dom, &object, 9.0);
     assert!(dom.read(|cx| cx.has_animation_frames(window.get(cx.gc))));
     let checkpoints = dom.1.checkpoints.get();
-    // The frame's time, coarsened as `performance.now()` is.
-    assert_eq!(frame(&dom, &window, 16.789), [(1, 16.7), (3, 16.7)]);
+    // The frame's time, coarsened as `performance.now()` is: the time and
+    // the time origin each clamped, each down or up a tick (jitter), so
+    // 16.7 or 16.8 (as the origin's remainder is), or a tick either way;
+    // the same for each callback.
+    let ran = frame(&dom, &window, 16.789);
+    assert_eq!(
+        ran.iter()
+            .map(|(callback, _)| *callback)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+    let time = ran[0].1;
+    assert!((16.6..=16.9).contains(&time), "{ran:?}");
+    assert_eq!((time * 10.0).round() / 10.0, time);
+    assert!(ran.iter().all(|(_, each)| *each == time), "{ran:?}");
     assert_eq!(dom.1.checkpoints.get(), checkpoints + 2);
     assert!(
         !dom.read(|cx| cx.has_animation_frames(window.get(cx.gc))),
@@ -97,6 +110,14 @@ fn what_callbacks_request_and_cancel() {
     // Cancels handle 3, the next.
     request(&mut dom, &object, 203);
     request(&mut dom, &object, 5);
-    assert_eq!(frame(&dom, &window, 1.0), [(107, 1.0), (203, 1.0)]);
-    assert_eq!(frame(&dom, &window, 2.0), [(7, 2.0)]);
+    // Each frame's time as the whole milliseconds it was, coarsened (a tick
+    // either way).
+    let frame = |dom: &TestDom, now: f64| -> Vec<(u64, f64)> {
+        frame(dom, &window, now)
+            .into_iter()
+            .map(|(callback, time)| (callback, crate::whole_if_near(time)))
+            .collect()
+    };
+    assert_eq!(frame(&dom, 1.0), [(107, 1.0), (203, 1.0)]);
+    assert_eq!(frame(&dom, 2.0), [(7, 2.0)]);
 }

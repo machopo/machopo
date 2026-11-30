@@ -73,6 +73,12 @@ pub struct ExecutionContext {
     /// Whether it reports an exception now (HTML's "in error reporting
     /// mode"): one thrown meanwhile isn't reported again.
     pub(crate) reporting: Cell<bool>,
+    /// Its realm has the cross-origin isolated capability (HTML's
+    /// settings object's; Blink's `ExecutionContext::
+    /// CrossOriginIsolatedCapability`), as its host committed its document
+    /// (or a worker's owner had it): `crossOriginIsolated`, its times'
+    /// resolution.
+    pub(crate) cross_origin_isolated: Cell<bool>,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -98,6 +104,7 @@ impl<'gc> Cx<'_, 'gc> {
                 crypto: None,
                 performance: None,
                 reporting: Cell::new(false),
+                cross_origin_isolated: Cell::new(false),
             },
         )
     }
@@ -193,6 +200,27 @@ impl<'gc> Cx<'_, 'gc> {
         context: Gc<'gc, ExecutionContext>,
     ) -> Option<Gc<'gc, crate::WorkerGlobalScope>> {
         context.worker.get(self.gc)
+    }
+
+    /// Whether `context`'s realm has the cross-origin isolated capability.
+    pub fn context_cross_origin_isolated(&self, context: Gc<'gc, ExecutionContext>) -> bool {
+        context.cross_origin_isolated.get()
+    }
+
+    /// `context`'s realm has the cross-origin isolated capability, or
+    /// not, as its host committed its document (or its worker's owner).
+    pub fn set_context_cross_origin_isolated(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        cross_origin_isolated: bool,
+    ) {
+        context.cross_origin_isolated.set(cross_origin_isolated);
+    }
+
+    /// `context`'s time origin, in milliseconds since the DOM was made
+    /// (what `now_in` counts from).
+    pub fn context_time_origin(&self, context: Gc<'gc, ExecutionContext>) -> f64 {
+        context.time_origin.get()
     }
 
     /// The time since `context`'s time origin (the DOM's start with none),

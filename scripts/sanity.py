@@ -326,6 +326,9 @@ MUTABLE_STATIC = re.compile(
 )
 INTERIOR_MUTABILITY = re.compile(r"\b(?:Mutex|RwLock|LazyLock|OnceLock|OnceCell|Once|Cell|RefCell|Atomic\w+)\b")
 STATICS_ALLOWED = {
+    ("crates/dom_api/src/time_clamper.rs", "SECRET"):
+        "the time clamper's secret, one per process as Blink's `TimeClamper`'s: renderers sharing a process share it, "
+        "which gives one page nothing of another's (it only places each tick's threshold, the same for any page)",
     ("crates/gfx/src/lib.rs", "IMAGE_IDS"): "an id counter: ids only tell objects of one process apart",
     ("crates/paint/src/paint_controller.rs", "IDS"): "an id counter",
     ("crates/compositor/src/layer.rs", "IDS"): "an id counter",

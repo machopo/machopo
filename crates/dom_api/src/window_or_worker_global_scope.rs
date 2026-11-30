@@ -1,6 +1,7 @@
 //! HTML's `btoa()` and `atob()` (https://html.spec.whatwg.org/#atob; Blink's
 //! `WindowOrWorkerGlobalScope`): a window's and a worker's global's, the
-//! same for both, of nothing but their argument.
+//! same for both, of nothing but their argument; and `origin` and
+//! `crossOriginIsolated`, of the global's realm.
 
 use base64::Engine;
 use dom::Window;
@@ -46,6 +47,50 @@ pub(crate) fn worker_atob<'gc>(
     data: &str,
 ) -> Result<DomStr<'gc>, ApiError> {
     decode(data)
+}
+
+/// `origin`: its realm's origin, serialized (`"null"` for an opaque one;
+/// HTML's "the relevant settings object's origin, serialized").
+pub(crate) fn origin<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+) -> Result<DomStr<'gc>, ApiError> {
+    Ok(serialized_origin(cx, cx.window_context(this)))
+}
+
+/// A worker's global's `origin`, as a window's.
+pub(crate) fn worker_origin<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, dom::WorkerGlobalScope>,
+) -> Result<DomStr<'gc>, ApiError> {
+    Ok(serialized_origin(cx, cx.worker_global_context(this)))
+}
+
+/// `crossOriginIsolated`: whether its realm has the cross-origin isolated
+/// capability, as its host committed its document.
+pub(crate) fn cross_origin_isolated<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+) -> Result<bool, ApiError> {
+    Ok(cx.context_cross_origin_isolated(cx.window_context(this)))
+}
+
+/// A worker's global's `crossOriginIsolated`: its owner's, as it was made.
+pub(crate) fn worker_cross_origin_isolated<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, dom::WorkerGlobalScope>,
+) -> Result<bool, ApiError> {
+    Ok(cx.context_cross_origin_isolated(cx.worker_global_context(this)))
+}
+
+fn serialized_origin<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    context: Gc<'gc, dom::ExecutionContext>,
+) -> DomStr<'gc> {
+    DomStr::fresh(
+        cx.context_origin(context)
+            .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization()),
+    )
 }
 
 fn encode(data: &str) -> Result<DomStr<'static>, ApiError> {

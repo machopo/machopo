@@ -211,10 +211,12 @@ fn the_navigation_entry_and_the_legacy_timing() {
         .document_ready(top, DocumentReadiness::Interactive);
     page.engine
         .document_ready(top, DocumentReadiness::ContentLoaded);
+    // Its times coarsened to 100 µs, jittered a tick at most: rounded to
+    // the whole milliseconds given.
     assert_eq!(
         page.eval(
             "var n = performance.getEntriesByType('navigation')[0]; [n instanceof PerformanceNavigationTiming, n instanceof PerformanceResourceTiming, \
-             n.name, n.entryType, n.startTime, n.type, n.fetchStart, n.requestStart, n.responseStart, n.responseEnd, n.nextHopProtocol, n.transferSize, \
+             n.name, n.entryType, n.startTime, n.type, Math.round(n.fetchStart), Math.round(n.requestStart), Math.round(n.responseStart), Math.round(n.responseEnd), n.nextHopProtocol, n.transferSize, \
              n.encodedBodySize, n.decodedBodySize, n.responseStatus, n.contentType, n.initiatorType, n.domInteractive > 0, n.domContentLoadedEventEnd >= n.domContentLoadedEventStart, \
              n.loadEventEnd, n.duration, n.confidence.value, n.confidence !== n.confidence, String(n.notRestoredReasons), JSON.stringify(n.serverTiming), n.redirectCount].join(' ')"
         ),
@@ -223,10 +225,13 @@ fn the_navigation_entry_and_the_legacy_timing() {
     page.eval("var inLoad; addEventListener('load', () => { inLoad = performance.now(); }); 0");
     page.engine.document_ready(top, DocumentReadiness::Loaded);
     while page.engine.run_due_tasks() {}
+    // `navigationStart` is the time origin floored to a millisecond, not
+    // clamped (as Chrome's); `timeOrigin` is clamped, and may go up a tick
+    // past it: from it to a millisecond after.
     assert_eq!(
         page.eval(
             "var t = performance.timing; [log.join(), n.loadEventEnd >= inLoad && inLoad >= n.loadEventStart && n.loadEventStart >= n.domComplete && n.domComplete > 0, n.duration === n.loadEventEnd, \
-             t === performance.timing, t.navigationStart === Math.floor(performance.timeOrigin), t.fetchStart - t.navigationStart, t.unloadEventStart, t.redirectStart, \
+             t === performance.timing, performance.timeOrigin - t.navigationStart >= 0 && performance.timeOrigin - t.navigationStart <= 1, t.fetchStart - t.navigationStart, t.unloadEventStart, t.redirectStart, \
              t.loadEventEnd >= t.navigationStart, performance.navigation.type, performance.navigation.redirectCount, PerformanceNavigation.TYPE_RELOAD, \
              performance.measure('d', 'fetchStart', 'responseEnd').duration].join(' ')"
         ),

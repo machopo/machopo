@@ -97,6 +97,7 @@ fn a_worker_starts_its_worker() {
             owner_document: Some(document),
             owner_loader: None,
             module: None,
+            owner_cross_origin_isolated: false,
         })]
     );
     dom.read(|cx| {

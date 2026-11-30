@@ -13,10 +13,8 @@ to = ''''''
 [[mutant]]
 name = "a committing document's loader has the document before's policy container"
 file = "crates/browser/src/web_contents.rs"
-from = '''            ..document.policy_container
-        };'''
-to = '''            ..loader_params.policy_container
-        };'''
+from = '''        loader_params.policy_container = document.policy_container;'''
+to = ''''''
 
 [[mutant]]
 name = "a child frame's response is a secure context's by its own URL"
@@ -53,20 +51,22 @@ to = '''                    with(document, Default::default()),'''
 [[mutant]]
 name = "a child frame's initial about:blank doesn't inherit its parent's"
 file = "crates/browser/src/frame_tree.rs"
-from = '''            let policy_container = PolicyContainer {
-                opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+from = '''                    CrossOriginOpenerPolicy::UnsafeNone
+                },
                 ..node.policy_container
             };'''
-to = '''            let policy_container = PolicyContainer::default();'''
+to = '''                    CrossOriginOpenerPolicy::UnsafeNone
+                },
+                ..PolicyContainer::default()
+            };'''
 
 [[mutant]]
 name = "a javascript: URL's document doesn't keep the embedder policy"
 file = "crates/browser/src/frame_tree.rs"
-from = '''                        PolicyContainer {
-                            opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
-                            ..node.policy_container
-                        },'''
-to = '''                        PolicyContainer::default(),'''
+from = '''                        node.policy_container,
+'''
+to = '''                        PolicyContainer::default(),
+'''
 
 [[mutant]]
 name = "a popup's initial about:blank doesn't inherit its opener's"
@@ -96,9 +96,7 @@ to = '''            .committing_policy_container(navigation_id, kept.then_some(d
 [[mutant]]
 name = "a child frame's document keeps the opener policy it inherits"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if frame != self.frame_tree.root() {
-            document.policy_container.opener_policy = CrossOriginOpenerPolicy::UnsafeNone;
-        }'''
+from = '''        if frame != root {
+            document.policy_container.opener_policy ='''
 to = '''        if false {
-            document.policy_container.opener_policy = CrossOriginOpenerPolicy::UnsafeNone;
-        }'''
+            document.policy_container.opener_policy ='''

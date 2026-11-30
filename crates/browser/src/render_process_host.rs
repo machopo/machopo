@@ -515,6 +515,7 @@ impl RendererHandle {
             sandbox_flags: params.sandbox_flags,
             script_engine: params.script_engine,
             frame_name: params.frame_name,
+            cross_origin_isolated: params.cross_origin_isolated,
         });
         completer
     }
@@ -592,6 +593,11 @@ pub(crate) struct LoaderParams {
     /// if of that one's origin, else none, as Chromium sets an embedded
     /// document's.
     pub(crate) policy_container: net::policy_container::PolicyContainer,
+    /// The isolated group its document's browsing instance is of (its
+    /// top-level origin), none for one that isn't: the renderer's lock is
+    /// to be of the same (Chromium's `ProcessLock`'s
+    /// `WebExposedIsolationInfo`).
+    pub(crate) isolation: Option<url::Origin>,
 }
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
@@ -1169,10 +1175,11 @@ impl RenderProcessHost {
     /// to that site, for as long as it is (Chromium's `ProcessLock`, set
     /// before the process loads anything, and never changed); any after is
     /// of that site. `Err` with its lock for one of another, which the tab
-    /// would have committed in another renderer (`site_info::admits`).
-    pub(crate) fn set_site_info(&mut self, site: SiteInfo) -> Result<(), Option<SiteInfo>> {
+    /// would have committed in another renderer (`site_info::admits`):
+    /// boxed, as a lock with an isolated group is large and the error rare.
+    pub(crate) fn set_site_info(&mut self, site: SiteInfo) -> Result<(), Box<SiteInfo>> {
         match &self.site_info {
-            Some(lock) if *lock != site => Err(self.site_info.clone()),
+            Some(lock) if *lock != site => Err(Box::new(lock.clone())),
             _ => {
                 self.site_info = Some(site);
                 Ok(())
@@ -1224,7 +1231,9 @@ impl RenderProcessHost {
     /// the renderer's process lock refuses it: under `--site-per-process`
     /// (`site_per_process == true`) checked against the frame's own origin
     /// (`site_info::allows_origin`), else against the tab's top-level site
-    /// (`site_info::allows`).
+    /// (`site_info::allows`); and against its browsing instance's
+    /// isolation, under either (a renderer holds documents of one isolated
+    /// group, or of none).
     pub(crate) fn register_loader(
         &self,
         params: LoaderParams,
@@ -1238,7 +1247,11 @@ impl RenderProcessHost {
                 params.trusted.top_frame_site.as_deref(),
             )
         };
-        if !allowed {
+        let isolation_allowed = self
+            .site_info
+            .as_ref()
+            .is_none_or(|lock| lock.isolation() == params.isolation.as_ref());
+        if !allowed || !isolation_allowed {
             return Err(ProcessLockMismatch);
         }
         let mut loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1626,6 +1639,9 @@ pub(crate) struct CommitParams {
     /// The main frame's page before may stay shown till it is drawn
     /// (`CommitNavigation`'s `paint_holding`).
     paint_holding: bool,
+    /// The document's realm is cross-origin isolated
+    /// (`CommitNavigation`'s `cross_origin_isolated`).
+    cross_origin_isolated: bool,
     /// What the document is sandboxed by: its frame's pending flags as the
     /// navigation started (Chromium's `commit_params_->frame_policy`).
     sandbox_flags: protocol::sandbox::SandboxFlags,
@@ -1706,6 +1722,12 @@ impl CommittedDocument {
 }
 
 impl CommitParams {
+    /// Whether the document's realm is cross-origin isolated, as the
+    /// browser works it out as it commits.
+    pub(crate) fn set_cross_origin_isolated(&mut self, cross_origin_isolated: bool) {
+        self.cross_origin_isolated = cross_origin_isolated;
+    }
+
     /// Whether the page before may stay shown till it is drawn, as the
     /// browser decided as it commits.
     pub(crate) fn set_paint_holding(&mut self, paint_holding: bool) {
@@ -1733,6 +1755,7 @@ impl CommitParams {
             navigation_start,
             navigation_type,
             paint_holding: true,
+            cross_origin_isolated: false,
             sandbox_flags,
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,
@@ -2320,6 +2343,7 @@ pub(crate) mod tests {
         loaders.params.insert(
             1,
             LoaderParams {
+                isolation: None,
                 origin: url::Url::parse("https://a.example/").unwrap().origin(),
                 trusted: TrustedParams {
                     site_for_cookies: Some("https://a.example".to_owned()),
@@ -2337,6 +2361,7 @@ pub(crate) mod tests {
         loaders.params.insert(
             2,
             LoaderParams {
+                isolation: None,
                 origin: url::Url::parse("data:,").unwrap().origin(),
                 trusted: TrustedParams::default(),
                 policy_container: net::policy_container::PolicyContainer::default(),
@@ -2842,6 +2867,7 @@ pub(crate) mod tests {
 
     fn loader_of(top: Option<&str>) -> LoaderParams {
         LoaderParams {
+            isolation: None,
             origin: url::Origin::new_opaque(),
             trusted: TrustedParams {
                 top_frame_site: top.map(str::to_owned),
@@ -2851,6 +2877,59 @@ pub(crate) mod tests {
                 opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
                 ..Default::default()
             },
+        }
+    }
+
+    /// A renderer locked to a cross-origin isolated group's site takes
+    /// loaders of that group alone, and one locked to a site that isn't
+    /// isolated none of a group's: by the top-level site, and by the
+    /// frame's origin under `--site-per-process`.
+    #[test]
+    fn a_renderer_takes_loaders_of_its_isolation_alone() {
+        let a = url::Url::parse("https://a.example/").unwrap().origin();
+        let b = url::Url::parse("https://b.example/").unwrap().origin();
+        let site = |isolation: Option<&url::Origin>| {
+            crate::site_info::SiteInfo::of_document(
+                "https://a.example/",
+                &crate::frame_tree::CommittedOrigin {
+                    origin: a.clone(),
+                    local: false,
+                },
+            )
+            .unwrap()
+            .isolated(isolation.cloned())
+        };
+        let loader = |isolation: Option<&url::Origin>| LoaderParams {
+            isolation: isolation.cloned(),
+            origin: a.clone(),
+            ..loader_of(Some("https://a.example"))
+        };
+        for site_per_process in [false, true] {
+            let mut isolated = detached();
+            assert_eq!(isolated.set_site_info(site(Some(&a))), Ok(()));
+            assert!(
+                isolated
+                    .register_loader(loader(Some(&a)), site_per_process)
+                    .is_ok()
+            );
+            for other in [None, Some(&b)] {
+                assert_eq!(
+                    isolated.register_loader(loader(other), site_per_process),
+                    Err(ProcessLockMismatch),
+                    "{other:?}"
+                );
+            }
+            let mut plain = detached();
+            assert_eq!(plain.set_site_info(site(None)), Ok(()));
+            assert!(
+                plain
+                    .register_loader(loader(None), site_per_process)
+                    .is_ok()
+            );
+            assert_eq!(
+                plain.register_loader(loader(Some(&a)), site_per_process),
+                Err(ProcessLockMismatch)
+            );
         }
     }
 
@@ -2880,7 +2959,7 @@ pub(crate) mod tests {
         assert_eq!(host.set_site_info(site("https://www.a.example/")), Ok(()));
         assert_eq!(
             host.set_site_info(site("https://b.example/")),
-            Err(Some(site("https://a.example/")))
+            Err(Box::new(site("https://a.example/")))
         );
         assert_eq!(host.site_info(), Some(&site("https://a.example/")));
         assert!(
@@ -2903,6 +2982,7 @@ pub(crate) mod tests {
     #[test]
     fn site_per_process_loader_lock_checks_frame_origin_not_top_frame() {
         let loader_for = |frame_url: Option<&str>, top: Option<&str>| LoaderParams {
+            isolation: None,
             origin: frame_url.map_or_else(url::Origin::new_opaque, |u| {
                 url::Url::parse(u).unwrap().origin()
             }),

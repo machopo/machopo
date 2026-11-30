@@ -199,6 +199,10 @@ fn create_worker_realm<'s>(
                 dom::DomString::new(&params.name),
             );
             cx.set_context_time_origin(cx.worker_global_context(global), params.time_origin);
+            cx.set_context_cross_origin_isolated(
+                cx.worker_global_context(global),
+                params.cross_origin_isolated,
+            );
             if params.module {
                 cx.set_worker_global_module(global);
             }

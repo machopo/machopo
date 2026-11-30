@@ -875,6 +875,46 @@ fn the_frame_tree_has_every_frame() {
     assert!(frames.get("resources").is_none(), "{frames}");
 }
 
+/// A frame's `crossOriginIsolatedContextType`: `Isolated` for a document
+/// with the cross-origin isolated capability (a page of COOP `same-origin`
+/// and COEP, its same-origin child frame), `NotIsolated` for one without
+/// (its `data:` child frame, of an opaque origin; a page of neither).
+#[test]
+fn a_frame_tells_whether_it_is_cross_origin_isolated() {
+    let page_html = "<!DOCTYPE html><iframe name=same srcdoc='same'></iframe>\
+                     <iframe name=data src='data:text/html,data'></iframe>";
+    let server = server(&[
+        (
+            "/isolated",
+            Route::ok("text/html", page_html)
+                .with_header("Cross-Origin-Opener-Policy", "same-origin")
+                .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+        ),
+        ("/plain", Route::ok("text/html", page_html)),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    for (path, main, same) in [
+        ("/isolated", "Isolated", "Isolated"),
+        ("/plain", "NotIsolated", "NotIsolated"),
+    ] {
+        load(&mut page, &server.url(path));
+        let tree = page.call(None, "Page.getFrameTree", json!({}))["result"]["frameTree"].clone();
+        assert_eq!(
+            tree["frame"]["crossOriginIsolatedContextType"], main,
+            "{path}: {tree}"
+        );
+        let child = |name: &str| {
+            tree["childFrames"]
+                .as_array()
+                .and_then(|children| children.iter().find(|child| child["frame"]["name"] == name))
+                .map(|child| child["frame"]["crossOriginIsolatedContextType"].clone())
+        };
+        assert_eq!(child("same"), Some(json!(same)), "{path}: {tree}");
+        assert_eq!(child("data"), Some(json!("NotIsolated")), "{path}: {tree}");
+    }
+}
+
 /// `Page.getResourceContent` gives a frame's document's markup as it came;
 /// what it didn't load isn't there.
 #[test]

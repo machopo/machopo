@@ -5,6 +5,7 @@
 //! `data:` URL from their initiator, a blob URL from its maker, a child
 //! frame's initial `about:blank` from its parent).
 
+use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use net::test_server::Route as ServerRoute;
 use protocol::network::CrossOriginEmbedderPolicy;
 
@@ -119,18 +120,25 @@ fn documents_have_their_embedder_policy_and_inherit_it() {
             "child {index}"
         );
     }
-    // None of them has the page's opener policy: a top-level document's
-    // alone.
+    // Each of the page's origin has the page's opener policy (`same-origin`
+    // with its embedder policy), whatever it inherits (Chromium's "Set
+    // embedded documents' cross-origin-opener-policy from their top level":
+    // what an `about:blank` it navigates a window to inherits); the `data:`
+    // one, of an opaque origin, none.
     let tree = tab.frame_tree();
     assert_eq!(
         tree.opener_policy(tree.root()),
-        net::cross_origin_opener_policy::CrossOriginOpenerPolicy::SameOrigin
+        CrossOriginOpenerPolicy::SameOriginPlusCoep
     );
-    for &child in tree.children(tree.root()) {
-        assert_eq!(
-            tree.opener_policy(child),
-            net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone
-        );
+    let children = tree.children(tree.root());
+    assert_eq!(children.len(), expected.len());
+    for (index, &child) in children.iter().enumerate() {
+        let expected = if index == 3 {
+            CrossOriginOpenerPolicy::UnsafeNone
+        } else {
+            CrossOriginOpenerPolicy::SameOriginPlusCoep
+        };
+        assert_eq!(tree.opener_policy(child), expected, "child {index}");
     }
     assert_eq!(committed(&tab), Some(url.as_str()));
     tab.shutdown(&mut tabs.hosts);

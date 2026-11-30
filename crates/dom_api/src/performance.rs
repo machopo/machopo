@@ -3,7 +3,7 @@
 //! User Timing's marks and measures, and Navigation Timing's
 //! `PerformanceNavigationTiming`, `performance.timing` and
 //! `performance.navigation` (Blink's `core/timing`). A window's `performance` is on its timeline: times since its
-//! time origin, coarsened (`coarsen`). Its document's navigation timing is
+//! time origin, coarsened (`time_clamper`). Its document's navigation timing is
 //! the window's (`dom`'s: its host's, and the document's own marked as
 //! its events fire).
 
@@ -16,7 +16,7 @@ use elise::{Gc, Persistent};
 
 use crate::interfaces::{PerformanceMarkOptions, PerformanceObserverInit};
 use crate::typed::{Callback, MeasureStartParam, OpFront, ScriptHost, StringOrNumber};
-use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName, coarsen};
+use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
 
 /// `performance`: the same object each time, kept by the window, with its
 /// document's navigation entry in its buffer from the first time script
@@ -42,7 +42,7 @@ pub(crate) fn worker_performance<'gc>(
 /// HR-Time's "current high resolution time" of `context`: the time since
 /// its time origin, coarsened.
 fn context_now<'gc>(cx: &ApiCx<'_, 'gc>, context: Gc<'gc, ExecutionContext>) -> f64 {
-    coarsen(cx.now_in(Some(context)))
+    crate::time_clamper::coarsen_in(cx, context, cx.now_in(Some(context)))
 }
 
 /// `now()`.
@@ -58,8 +58,10 @@ pub(crate) fn time_origin<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
 ) -> Result<f64, ApiError> {
-    Ok(coarsen(
-        cx.context_unix_time_origin(cx.performance_context(this)),
+    let context = cx.performance_context(this);
+    Ok(crate::time_clamper::clamp_time(
+        cx.context_unix_time_origin(context),
+        cx.context_cross_origin_isolated(context),
     ))
 }
 
@@ -147,7 +149,9 @@ pub(crate) fn duration<'gc>(
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<f64, ApiError> {
     Ok(match cx.performance_entry_type(this) {
-        PerformanceEntryType::Navigation => relative(entry_timing(cx, this).load_event_end),
+        PerformanceEntryType::Navigation => {
+            relative(cx, this, entry_timing(cx, this).load_event_end)
+        }
         PerformanceEntryType::Mark | PerformanceEntryType::Measure => {
             cx.performance_entry_times(this).1
         }
@@ -783,16 +787,20 @@ fn entry_timing<'gc>(cx: &ApiCx<'_, 'gc>, entry: Gc<'gc, PerformanceEntry>) -> N
         .unwrap_or_default()
 }
 
-/// A time on the document's timeline (0 for none), coarsened.
-fn relative(time: Option<f64>) -> f64 {
-    time.map_or(0.0, |time| coarsen(time).max(0.0))
+/// A time on the timeline of `entry`'s document (0 for none), coarsened
+/// for its realm.
+fn relative<'gc>(cx: &ApiCx<'_, 'gc>, entry: Gc<'gc, PerformanceEntry>, time: Option<f64>) -> f64 {
+    let context = cx.performance_entry_context(entry);
+    time.map_or(0.0, |time| {
+        crate::time_clamper::coarsen_in(cx, context, time).max(0.0)
+    })
 }
 
 macro_rules! times {
     ($($(#[$meta:meta])* $name:ident => $field:ident;)*) => {$(
         $(#[$meta])*
         pub(crate) fn $name<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, PerformanceEntry>) -> Result<f64, ApiError> {
-            Ok(relative(entry_timing(cx, this).$field))
+            Ok(relative(cx, this, entry_timing(cx, this).$field))
         }
     )*};
 }

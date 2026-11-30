@@ -1918,6 +1918,7 @@ impl RenderThread {
                 sandbox_flags,
                 script_engine,
                 frame_name,
+                cross_origin_isolated,
             } => {
                 let Some(target) = local_root else {
                     return true;
@@ -1946,6 +1947,7 @@ impl RenderThread {
                     navigation_type,
                     paint_holding,
                     sandbox_flags,
+                    cross_origin_isolated,
                     script_engine,
                     frame_name,
                 };
@@ -2421,6 +2423,7 @@ impl ActiveRoot<'_> {
             navigation_type,
             paint_holding,
             sandbox_flags,
+            cross_origin_isolated,
             script_engine,
             frame_name,
         } = commit;
@@ -2476,6 +2479,7 @@ impl ActiveRoot<'_> {
                 loader,
                 bypass_cache,
                 sandbox_flags,
+                cross_origin_isolated,
                 script_engine,
                 frame_name.as_deref(),
             )
@@ -2503,6 +2507,7 @@ impl ActiveRoot<'_> {
                     history,
                     loader,
                     sandbox: sandbox_flags,
+                    cross_origin_isolated,
                 },
             )
         };
@@ -2592,6 +2597,7 @@ impl ActiveRoot<'_> {
         loader: u64,
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
+        cross_origin_isolated: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
     ) -> bool {
@@ -2621,6 +2627,7 @@ impl ActiveRoot<'_> {
             loader,
             bypass_cache,
             sandbox,
+            cross_origin_isolated,
             script_engine,
             frame_name,
         );
@@ -3714,6 +3721,7 @@ mod tests {
             sandbox_flags: protocol::sandbox::SandboxFlags::NONE,
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,
+            cross_origin_isolated: false,
         }
     }
 

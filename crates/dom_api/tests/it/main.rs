@@ -1274,6 +1274,7 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
                         .map(|id| id.to_string())
                         .unwrap_or_default();
                     let (time, intersecting, ratio, visible) = cx.intersection_entry_values(entry);
+                    let time = whole_if_near(time);
                     let rect = |rect| {
                         let [x, y, width, height] = cx.rect(rect);
                         format!("{x},{y},{width},{height}")
@@ -1658,5 +1659,18 @@ pub fn exception(error: ApiError) -> &'static str {
         ApiError::Range(message) => panic!("a RangeError: {message}"),
         ApiError::Aborted(_) => panic!("an aborted signal's reason"),
         ApiError::Thrown => panic!("what script threw"),
+    }
+}
+
+/// `time` as the whole milliseconds it is a tick (100 µs) from, if it is:
+/// the times the tests give are whole, and coarsening moves one by a tick
+/// at most (`clamp_time`'s jitter rounds some up, and the time origin is
+/// clamped too).
+pub fn whole_if_near(time: f64) -> f64 {
+    let whole = time.round();
+    if (time - whole).abs() <= 0.100_001 {
+        whole
+    } else {
+        time
     }
 }

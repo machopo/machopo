@@ -923,6 +923,15 @@ impl FrameTree {
         self.policy_container(frame).opener_policy
     }
 
+    /// The isolated group the tree's browsing instance is of, as its main
+    /// frame's document has it (Chromium's `WebExposedIsolationInfo`): that
+    /// document's origin if its opener policy is `same-origin-plus-COEP`,
+    /// none otherwise. Its child frames' documents are of the same.
+    pub(crate) fn isolation(&self) -> Option<url::Origin> {
+        (self.opener_policy(self.root) == CrossOriginOpenerPolicy::SameOriginPlusCoep)
+            .then(|| self.root_node.origin.clone())
+    }
+
     /// `frame`'s document's policy container, as it last committed one: an
     /// empty one for a frame the tree doesn't have.
     pub fn policy_container(&self, frame: FrameTreeNodeId) -> PolicyContainer {
@@ -1001,6 +1010,7 @@ impl FrameTree {
             CrossOriginOpenerPolicy::UnsafeNone
         };
         LoaderParams {
+            isolation: self.isolation(),
             // Its embedder policy, the frame's document's as it is now: a
             // document committing has its own (its caller's to set).
             policy_container: PolicyContainer {
@@ -1397,15 +1407,13 @@ impl FrameTree {
                         return Err(BadMessageReason::CommitOfNoNavigation);
                     }
                     // A `javascript:` URL's document is sandboxed as the one it
-                    // replaces, and embeds by its embedder policy; a child
-                    // frame's, it has no opener policy.
+                    // replaces, and has its policy container (Chromium's
+                    // frame keeps its `PolicyContainerHost`): its opener
+                    // policy, its top-level document's if of its origin.
                     (
                         CommittedOrigin::opaque(),
                         node.sandbox,
-                        PolicyContainer {
-                            opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
-                            ..node.policy_container
-                        },
+                        node.policy_container,
                     )
                 } else {
                     let Some(at) = node.committing.iter().position(|sent| {
@@ -1544,6 +1552,7 @@ impl FrameTree {
         let unique_name =
             crate::unique_name::for_new_child(self, parent_id, name, created_by_script);
         let id = FrameTreeNodeId::new();
+        let top = (self.root_node.origin.clone(), self.opener_policy(self.root));
         let (child_host, origin, sandbox, policy_container) = {
             let Some(node) = self.node_mut(parent_id) else {
                 return Err(BadMessageReason::FrameParentUnknown);
@@ -1564,10 +1573,16 @@ impl FrameTree {
                 origin
             };
             // Its initial `about:blank` has its parent's policy container
-            // (HTML's "create a new child navigable": its creator's), but
-            // for its opener policy, a top-level document's alone.
+            // (HTML's "create a new child navigable": its creator's): its
+            // opener policy, the top-level document's if of its origin
+            // (as a child frame's document's is), else none.
+            let (top_origin, top_policy) = top;
             let policy_container = PolicyContainer {
-                opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                opener_policy: if origin.origin == top_origin {
+                    top_policy
+                } else {
+                    CrossOriginOpenerPolicy::UnsafeNone
+                },
                 ..node.policy_container
             };
             (child_host, origin, sandbox, policy_container)

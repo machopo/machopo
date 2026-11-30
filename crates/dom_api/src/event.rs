@@ -9,15 +9,6 @@ use crate::interfaces::{CustomEventInit, ErrorEventInit, EventInit};
 use crate::typed::{AnyArg, DomStr};
 use crate::{ApiCx, ApiError};
 
-/// HR-Time's "coarsen time" (https://w3c.github.io/hr-time/#dfn-coarsen-time)
-/// for a context that isn't cross-origin isolated, which machopo has none of:
-/// down to a multiple of 100 µs, without jitter (Blink's `TimeClamper`,
-/// without its jitter).
-pub fn coarsen(ms: f64) -> f64 {
-    const STEPS_PER_MS: f64 = 10.0;
-    (ms * STEPS_PER_MS).floor() / STEPS_PER_MS
-}
-
 /// `new Event(type, eventInitDict)`: initialized, not trusted, of the
 /// current realm (its time since that window's time origin).
 pub(crate) fn construct_event<'gc, O: crate::OpFront>(
@@ -364,9 +355,16 @@ pub(crate) fn init_custom_event<'gc, O: crate::OpFront>(
     Ok(())
 }
 
-/// `timeStamp`: when it was made, relative to the DOM's start, coarsened.
+/// `timeStamp`: when it was made, relative to its relevant global's time
+/// origin, clamped for that realm (`time_clamper`). Blink clamps it and
+/// its realm's time origin each on the monotonic clock; an event keeps no
+/// more than its realm's capability, so this clamps the time since the
+/// origin: as fine, as jittered, never running back.
 pub(crate) fn time_stamp<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(coarsen(cx.event_time_stamp(this)))
+    Ok(crate::time_clamper::clamp_time(
+        cx.event_time_stamp(this),
+        cx.event_cross_origin_isolated(this),
+    ))
 }
 
 /// An `ErrorEvent`'s data, which its `this` has (the front end's checks).

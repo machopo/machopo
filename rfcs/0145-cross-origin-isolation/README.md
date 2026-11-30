@@ -97,7 +97,7 @@
   - 序列化帶著 backing store（`v8::SharedRef<BackingStore>`，`ValueSerializerImpl::get_shared_array_buffer_id`），訊息記著送出端的 agent cluster；收到的一端 agent cluster 不同時改送 `messageerror`（Chromium 的 `locked_to_sender_agent_cluster`），相同時用同一個 backing store 建 `SharedArrayBuffer`（`with_backing_store`）。
   - agent cluster：同一個 renderer、同一個 `BrowsingInstance`、同 origin 的 window，加上它們的 dedicated worker（照 owner 的）。
 - `Atomics.wait`：window 的 isolate 建立時 `allow_atomics_wait(false)`（`TypeError`），worker 的照舊（Chromium 的 `kDisallowAtomicsWait`）。
-- 計時器：`dom_api` 的 `coarsen` 改成 Chromium 的 `TimeClamper`：5 µs（isolated）或 100 µs，往下取整後照「時間和 process 的 secret 的雜湊」決定進不進位（確定的 jitter：同一段時間的結果一樣，不會倒退）。`performance.now()`、`timeOrigin`、`Event.timeStamp`、rAF、IntersectionObserver、idle 的 deadline 都走它（現在用 `coarsen` 的地方）；精度在 realm 建立時定下。
+- 計時器：`dom_api` 的 `coarsen` 改成 Chromium 的 `TimeClamper`：5 µs（isolated）或 100 µs，往下取整後照「時間和 process 的 secret 的雜湊」決定進不進位（確定的 jitter：同一段時間的結果一樣，不會倒退）。`performance.now()`、`timeOrigin`、`Event.timeStamp`、rAF、IntersectionObserver 都走它（現在用 `coarsen` 的地方）；精度在 realm 建立時定下。做的時候改了兩處（2026-12-01）：`Event.timeStamp` 不在讀的時候用讀它的 realm 換算（Blink 用目前的 `ScriptState`，machopo 的 attribute getter 拿不到目前的 realm），事件建立時在 `flags` 的一個 bit 記下它的 realm 有沒有 capability，clamp 相對於 time origin 的時間（記兩個 `f64` 會讓 `Event` 從 48 bytes 變成 56）；idle 的 deadline 照 Blink 存原始的，`timeRemaining()` 照 realm 的精度往下取整、不加 jitter（Blink 加 jitter，可能超過剩下的時間；machopo 原本就保證不超過，WPT 的 `deadline-max-rAF` 查這件事）。
 - DevTools 的 `crossOriginIsolatedContextType` 照實回答（`Isolated`、`NotIsolated`）。
 
 ### 測試

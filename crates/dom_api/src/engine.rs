@@ -1651,6 +1651,10 @@ pub struct WorkerGlobalParams {
     pub webdriver: bool,
     /// A module worker's (`type: "module"`): `importScripts()` throws.
     pub module: bool,
+    /// Its realm has the cross-origin isolated capability: its owner's (a
+    /// dedicated worker's agent cluster is its owner's), but for a worker
+    /// of a `data:` URL (HTML's "run a worker").
+    pub cross_origin_isolated: bool,
 }
 
 /// A dedicated worker's engine, on the worker's thread (Blink's

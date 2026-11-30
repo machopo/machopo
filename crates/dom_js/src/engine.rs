@@ -45,6 +45,11 @@ pub struct V8Engine {
 impl V8Engine {
     pub fn new(settings: EngineSettings) -> Self {
         let mut data = V8PerIsolateData::new();
+        // A window's agent can't block (HTML's [[CanBlock]] false for a
+        // similar-origin window agent): `Atomics.wait` throws on the main
+        // thread, as Blink's `V8PerIsolateData` of it has
+        // `kDisallowAtomicsWait`. Workers' isolates may wait.
+        data.isolate().set_allow_atomics_wait(false);
         // The isolate's DOM, made with the engine.
         state::install(data.isolate(), crate::templates::GlobalKind::Window);
         if let Some(state) = bindings::isolate_state_mut::<State>(data.isolate()) {

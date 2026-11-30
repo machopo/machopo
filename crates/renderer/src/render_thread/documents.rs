@@ -182,6 +182,9 @@ pub(super) struct ChildCommit<'a> {
     pub(super) loader: u64,
     /// What it is sandboxed by, as the browser worked it out.
     pub(super) sandbox: protocol::sandbox::SandboxFlags,
+    /// Its realm has the cross-origin isolated capability, as the browser
+    /// worked it out.
+    pub(super) cross_origin_isolated: bool,
 }
 
 /// A committed document's content type (its MIME type's essence: the
@@ -221,6 +224,7 @@ fn main_frame_info(
     mime_type: &str,
     source: &Rc<str>,
     resources: &Rc<FrameResources>,
+    cross_origin_isolated: bool,
 ) -> Option<FrameInfo> {
     let token = token?;
     // As Blink's `SecurityOrigin::ToRawString`: an opaque one's scheme
@@ -241,6 +245,7 @@ fn main_frame_info(
         origin,
         mime_type: mime_type.to_owned(),
         secure_context: super::devtools::secure_context(url.as_str(), None),
+        cross_origin_isolated,
         source: source.clone(),
         resources: resources.clone(),
     })
@@ -346,6 +351,7 @@ impl ActiveRoot<'_> {
         loader: u64,
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
+        cross_origin_isolated: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
     ) {
@@ -390,6 +396,7 @@ impl ActiveRoot<'_> {
                 mime_type,
                 &source,
                 &Rc::default(),
+                cross_origin_isolated,
             )
         {
             self.root.page_agent.update(vec![main]);
@@ -412,6 +419,15 @@ impl ActiveRoot<'_> {
         let document = engine
             .create_sandboxed_window(top, document_url.as_str(), origin, sandbox)
             .expect("the top-level frame is the engine's");
+        // Its realm's capability, as the browser worked it out, before any
+        // of its script runs.
+        engine.dom_mut().mutate(|cx| {
+            dom_api::set_document_cross_origin_isolated(
+                cx,
+                document.get(cx.gc),
+                cross_origin_isolated,
+            );
+        });
         // Carry the browser's `FrameTreeNode` name across a process swap (when
         // this local root has not shown a document yet). Same-process
         // navigations preserve `window.name` in the engine directly so a
@@ -1310,6 +1326,11 @@ impl ActiveRoot<'_> {
             Some(navigation) => navigation.loader,
             None => self.loader_of(frame),
         };
+        // Its realm's capability, as the browser worked it out; a
+        // `javascript:` URL's document, of an opaque origin, has none.
+        let cross_origin_isolated = navigation
+            .as_ref()
+            .is_some_and(|navigation| navigation.cross_origin_isolated);
         let document_id = crate::frame_view::next_document_id();
         let (now, time_origin, timing) = match &navigation {
             Some(navigation) => (
@@ -1374,6 +1395,13 @@ impl ActiveRoot<'_> {
         else {
             return;
         };
+        engine.dom_mut().mutate(|cx| {
+            dom_api::set_document_cross_origin_isolated(
+                cx,
+                document.get(cx.gc),
+                cross_origin_isolated,
+            );
+        });
         // Its loading: its body decoded as its start says, and parsed (an
         // iframe's `srcdoc` document never in quirks mode).
         let loading = dom_api::DocumentLoader::new(
@@ -1932,6 +1960,17 @@ impl ActiveRoot<'_> {
     pub(super) fn frame_info(&mut self) -> Option<FrameInfo> {
         let url = self.top_document_url()?;
         let source = self.document_source(self.root.render_frames.top()?);
+        let top_document = self
+            .doc(self.root.render_frames.top()?)
+            .map(|doc| doc.document.clone());
+        let cross_origin_isolated =
+            top_document
+                .zip(self.engine.as_mut())
+                .is_some_and(|(document, engine)| {
+                    engine
+                        .dom_mut()
+                        .read(|cx| dom_api::document_cross_origin_isolated(cx, document.get(cx.gc)))
+                });
         let next = self.root.render_frames.top_document()?;
         main_frame_info(
             self.root.render_frames.top_devtools_token(),
@@ -1940,6 +1979,7 @@ impl ActiveRoot<'_> {
             &next.mime_type,
             &source,
             &next.resources,
+            cross_origin_isolated,
         )
     }
 
@@ -2082,25 +2122,34 @@ impl ActiveRoot<'_> {
             )
         });
         let engine = self.engine.as_mut()?;
-        let (document, url, origin, name, loader) = engine.dom_mut().read(|cx| {
-            let owner = owner.get(cx.gc);
-            let document = cx.content_document(owner)?;
-            let loader = cx.document_loader(document);
-            let url: String = cx
-                .document_url(document)
-                .map_or_else(|| "about:blank".to_owned(), |url| url.to_str().into_owned());
-            // As Blink's `SecurityOrigin::ToRawString`: an opaque one's
-            // scheme and host are empty.
-            let origin = match dom_api::origin(cx, document) {
-                Some(origin @ url::Origin::Tuple(..)) => origin.ascii_serialization(),
-                _ => "://".to_owned(),
-            };
-            let name = cx
-                .attribute_value_by_id(owner, dom::names::local::NAME)
-                .map(|name| name.borrow().to_str().into_owned())
-                .unwrap_or_default();
-            Some((cx.node_id(document), url, origin, name, loader))
-        })?;
+        let (document, url, origin, name, loader, cross_origin_isolated) =
+            engine.dom_mut().read(|cx| {
+                let owner = owner.get(cx.gc);
+                let document = cx.content_document(owner)?;
+                let loader = cx.document_loader(document);
+                let url: String = cx
+                    .document_url(document)
+                    .map_or_else(|| "about:blank".to_owned(), |url| url.to_str().into_owned());
+                // As Blink's `SecurityOrigin::ToRawString`: an opaque one's
+                // scheme and host are empty.
+                let origin = match dom_api::origin(cx, document) {
+                    Some(origin @ url::Origin::Tuple(..)) => origin.ascii_serialization(),
+                    _ => "://".to_owned(),
+                };
+                let name = cx
+                    .attribute_value_by_id(owner, dom::names::local::NAME)
+                    .map(|name| name.borrow().to_str().into_owned())
+                    .unwrap_or_default();
+                let cross_origin_isolated = dom_api::document_cross_origin_isolated(cx, document);
+                Some((
+                    cx.node_id(document),
+                    url,
+                    origin,
+                    name,
+                    loader,
+                    cross_origin_isolated,
+                ))
+            })?;
         let loader_id = crate::loader::devtools_loader_id(loader, document);
         let document = u64::from(document.get());
         let secure_context = super::devtools::secure_context(&url, Some(parent.secure_context));
@@ -2119,6 +2168,7 @@ impl ActiveRoot<'_> {
             origin,
             mime_type,
             secure_context,
+            cross_origin_isolated,
             source,
             resources,
         })
@@ -2179,6 +2229,8 @@ impl ActiveRoot<'_> {
                 url.as_str(),
                 Some(parent.secure_context),
             ),
+            // Committing: its realm isn't made yet.
+            cross_origin_isolated: false,
             source: Rc::from(""),
             resources: Rc::default(),
         })

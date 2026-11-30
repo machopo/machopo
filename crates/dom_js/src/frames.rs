@@ -948,6 +948,7 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         cx.set_page_hidden(window, parent.is_some_and(|parent| cx.page_hidden(parent)));
         cx.set_initial_about_blank(doc);
         dom_api::set_document_sandbox(cx, doc, sandbox);
+        dom_api::inherit_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)), doc);
         // Its browsing context's name: its iframe's `name` attribute as made.
         let name = cx
             .attribute_value_by_id(owner.get(cx.gc), dom::names::local::NAME)
@@ -1127,6 +1128,7 @@ pub(crate) fn open_window(
         cx.set_initial_about_blank(doc);
         cx.set_origin_source(doc, opener.get(cx.gc));
         dom_api::set_document_sandbox(cx, doc, sandbox);
+        dom_api::inherit_cross_origin_isolated(cx, opener.get(cx.gc), doc);
         cx.set_window_opener(window, cx.window_of(opener.get(cx.gc)));
         cx.set_window_name(window, asked.name.to_owned());
         cx.set_window_opened_by_script(window, true);
@@ -2228,6 +2230,7 @@ pub(crate) fn swap_remote_to_local(
         cx.set_page_hidden(window, parent_win.is_some_and(|w| cx.page_hidden(w)));
         cx.set_initial_about_blank(doc);
         dom_api::set_document_sandbox(cx, doc, combined_sandbox);
+        dom_api::inherit_cross_origin_isolated(cx, parent_doc, doc);
         cx.set_window_name(window, replicated_name);
         dom_api::fill_initial_about_blank(cx, doc);
         cx.set_content_document(owner_ref, Some(doc));

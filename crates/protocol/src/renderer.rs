@@ -436,6 +436,13 @@ pub enum RendererMsg {
         /// may not know it (Chromium's `FrameReplicationState::name`).
         /// None for a child frame's document.
         frame_name: Option<String>,
+        /// The document's realm has the cross-origin isolated capability
+        /// (HTML's; Blink's `CrossOriginIsolatedCapability`), as the
+        /// browser worked it out: its browsing instance is cross-origin
+        /// isolated and it may use `cross-origin-isolated` (by the
+        /// feature's default allowlist, `self`: it and each frame above it
+        /// are of the top-level document's origin).
+        cross_origin_isolated: bool,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it

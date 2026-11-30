@@ -1263,6 +1263,41 @@ pub fn set_document_sandbox<'gc>(
     );
 }
 
+/// `document`'s realm has the cross-origin isolated capability, or not, as
+/// its host committed it (`CommitNavigation`'s `cross_origin_isolated`).
+pub fn set_document_cross_origin_isolated<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: dom::NodeRef<'gc>,
+    cross_origin_isolated: bool,
+) {
+    if let Some(window) = cx.window_of(document) {
+        cx.set_context_cross_origin_isolated(cx.window_context(window), cross_origin_isolated);
+    }
+}
+
+/// Whether `document`'s realm has the cross-origin isolated capability.
+pub fn document_cross_origin_isolated<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: dom::NodeRef<'gc>,
+) -> bool {
+    cx.window_of(document)
+        .is_some_and(|window| cx.context_cross_origin_isolated(cx.window_context(window)))
+}
+
+/// `document`'s realm has the capability `creator`'s has: an initial
+/// `about:blank`'s, its creator's (its parent, or its opener), whose origin
+/// it has.
+pub fn inherit_cross_origin_isolated<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    creator: dom::NodeRef<'gc>,
+    document: dom::NodeRef<'gc>,
+) {
+    let isolated = cx
+        .window_of(creator)
+        .is_some_and(|window| cx.context_cross_origin_isolated(cx.window_context(window)));
+    set_document_cross_origin_isolated(cx, document, isolated);
+}
+
 /// What `document` is sandboxed by, as its host committed it (the DOM's
 /// bits, read as flags).
 pub fn document_sandbox<'gc>(

@@ -830,6 +830,7 @@ fn run(thread: WorkerThread) {
             user_agent: agent.user_agent.clone(),
             webdriver: agent.webdriver,
             module: start.module.is_some(),
+            cross_origin_isolated: start.owner_cross_origin_isolated && url.scheme() != "data",
         },
         Box::new(host),
     );
@@ -1122,6 +1123,7 @@ mod tests {
             owner_document: None,
             owner_loader: None,
             module: None,
+            owner_cross_origin_isolated: false,
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));

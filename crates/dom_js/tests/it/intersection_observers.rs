@@ -242,7 +242,9 @@ fn the_task_calls_the_observers_back() {
          var d = document.documentElement;
          var first = new IntersectionObserver(function (entries, second) {
              log.push(`first ${this === first} ${second === first} ${Array.isArray(entries)} ` +
-                      entries.map(e => `${e.target === d} ${e.isIntersecting} ${e.time}`).join());
+                      // The time coarsened to 100 µs, jittered a tick at
+                      // most: to the half millisecond given, 2.5.
+                      entries.map(e => `${e.target === d} ${e.isIntersecting} ${Math.round(e.time * 2) / 2}`).join());
              throw new Error('thrown');
          });
          var taken = new IntersectionObserver(() => log.push('taken called'));

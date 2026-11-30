@@ -128,6 +128,7 @@ mod svg;
 mod svg_geometry;
 mod table;
 mod text_control;
+mod time_clamper;
 mod timer;
 mod token_list;
 mod traversal;
@@ -162,7 +163,7 @@ pub use engine::{
     RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, ScriptEngine, WasmScript,
     WorkerEngine, WorkerGlobalParams,
 };
-pub use event::{cancel as cancel_event, coarsen};
+pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
 pub use exception::{ApiError, DomException, ExceptionName, LEGACY_CODES, legacy_code};
 pub use fetch::{FetchedResponse, did_receive_response};
@@ -171,10 +172,11 @@ pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
     LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, RemoteFrameToken,
     ReplicatedOrigin, SurfaceId, WindowOpen, child_navigation_here, child_windows,
-    document_sandbox, documents_in_tree_order, fill_initial_about_blank,
-    frame_tree_walks_for_testing, iframe_sandbox, named_child_windows, navigate_child_to_fragment,
+    document_cross_origin_isolated, document_sandbox, documents_in_tree_order,
+    fill_initial_about_blank, frame_tree_walks_for_testing, iframe_sandbox,
+    inherit_cross_origin_isolated, named_child_windows, navigate_child_to_fragment,
     new_frame_token, note_blocked_script, origin, same_origin, scripting_disabled,
-    set_document_sandbox, update_elements,
+    set_document_cross_origin_isolated, set_document_sandbox, update_elements,
 };
 pub use history::{
     can_have_url_rewritten, fragment_target, indicated_element, restore_history,
@@ -219,6 +221,7 @@ pub use script::{
     uses_credentials,
 };
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};
+pub use time_clamper::{clamp_time, coarsen_since};
 pub use timer::{Reported, next_due, report_exception, run_task, until_next_due};
 pub use typed::{
     Any, AnyArg, AnyOrNull, ArgType, Callback, ConstructorInfo, Created, DictFront, DictMember,

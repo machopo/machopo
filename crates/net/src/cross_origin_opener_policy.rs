@@ -5,8 +5,8 @@
 use url::Url;
 
 /// What a response's `Cross-Origin-Opener-Policy` says (Chromium's
-/// `network::mojom::CrossOriginOpenerPolicyValue`, but for
-/// `same-origin-plus-COEP`: no COEP yet).
+/// `network::mojom::CrossOriginOpenerPolicyValue`), with its
+/// `Cross-Origin-Embedder-Policy` (`same-origin-plus-COEP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CrossOriginOpenerPolicy {
     /// None asked for: the document stays with its openers and openees.
@@ -17,6 +17,10 @@ pub enum CrossOriginOpenerPolicy {
     SameOriginAllowPopups,
     /// Away from any document of another origin or policy.
     SameOrigin,
+    /// `same-origin` with an embedder policy compatible with cross-origin
+    /// isolation (HTML's "obtain an opener policy"; not a value of the
+    /// header): its browsing context group is cross-origin isolated.
+    SameOriginPlusCoep,
     /// Away from any opener, of its origin too, but with the popups it
     /// opens that ask for none.
     NoopenerAllowPopups,
@@ -64,13 +68,25 @@ pub fn parse(headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
 /// `headers` has: its header's if `url` is a secure context's (potentially
 /// trustworthy), else none (HTML's "obtain an opener policy": "If
 /// reservedEnvironment is a non-secure context, then return
-/// "unsafe-none""; Chromium's `SanitizeCoopHeaders`). A child frame's
-/// document has none whatever it says: that is its caller's to know.
+/// "unsafe-none""; Chromium's `SanitizeCoopHeaders`); `same-origin` with
+/// the response's embedder policy compatible with cross-origin isolation
+/// is `same-origin-plus-COEP` (Chromium's `AugmentCoopWithCoep`, as the
+/// network service parses a response's headers, a redirect's too). A child
+/// frame's document has none whatever it says: that is its caller's to
+/// know.
 pub fn of_response(url: &Url, headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
     if !crate::cookies::is_potentially_trustworthy(url) {
         return CrossOriginOpenerPolicy::UnsafeNone;
     }
-    parse(headers)
+    match parse(headers) {
+        CrossOriginOpenerPolicy::SameOrigin
+            if crate::cross_origin_embedder_policy::parse(headers)
+                .compatible_with_cross_origin_isolation() =>
+        {
+            CrossOriginOpenerPolicy::SameOriginPlusCoep
+        }
+        policy => policy,
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +179,41 @@ mod tests {
             ),
         ];
         assert_eq!(parse(&headers), CrossOriginOpenerPolicy::UnsafeNone);
+    }
+
+    /// `same-origin` with an embedder policy compatible with cross-origin
+    /// isolation is `same-origin-plus-COEP`; with none, or any other
+    /// opener policy with one, as it is; never in an insecure context.
+    #[test]
+    fn same_origin_with_coep_is_same_origin_plus_coep() {
+        let of = |url: &str, coop: &str, coep: &str| {
+            let headers = vec![
+                ("cross-origin-opener-policy".to_owned(), coop.to_owned()),
+                ("cross-origin-embedder-policy".to_owned(), coep.to_owned()),
+            ];
+            of_response(&Url::parse(url).unwrap(), &headers)
+        };
+        let secure = "https://a.example/";
+        assert_eq!(
+            of(secure, "same-origin", "require-corp"),
+            CrossOriginOpenerPolicy::SameOriginPlusCoep
+        );
+        assert_eq!(
+            of(secure, "same-origin", "credentialless"),
+            CrossOriginOpenerPolicy::SameOriginPlusCoep
+        );
+        assert_eq!(
+            of(secure, "same-origin", "unsafe-none"),
+            CrossOriginOpenerPolicy::SameOrigin
+        );
+        assert_eq!(
+            of(secure, "same-origin-allow-popups", "require-corp"),
+            CrossOriginOpenerPolicy::SameOriginAllowPopups
+        );
+        assert_eq!(
+            of("http://a.example/", "same-origin", "require-corp"),
+            CrossOriginOpenerPolicy::UnsafeNone
+        );
     }
 
     #[test]

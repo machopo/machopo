@@ -481,6 +481,7 @@ impl ActiveRoot<'_> {
                 origin: "://".to_owned(),
                 mime_type: "text/html".to_owned(),
                 secure_context: secure_context("", None),
+                cross_origin_isolated: false,
                 source: Rc::from(""),
                 resources: Rc::default(),
             });

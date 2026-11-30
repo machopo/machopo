@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use dom::{ObjectRef, ObjectRoot};
-use dom_api::{ApiError, MemberKind, coarsen};
+use dom_api::{ApiError, MemberKind};
 
 use crate::{Arg, Hooks, Ret, TestDom, This, call_on};
 
@@ -175,10 +175,8 @@ fn time_stamps_are_coarsened_and_in_order() {
     let (a, b) = (time(&mut dom, &first), time(&mut dom, &second));
     assert!(a >= 0.0 && b >= a + 1.9, "{a} then {b}");
     for time in [a, b] {
-        assert_eq!(coarsen(time), time, "{time} is coarsened");
+        assert_eq!((time * 10.0).round() / 10.0, time, "{time} is coarsened");
     }
-    assert_eq!(coarsen(1.234_56), 1.2);
-    assert_eq!(coarsen(0.099_9), 0.0);
 }
 
 /// The phases' constants.

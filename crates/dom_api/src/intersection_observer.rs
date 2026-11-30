@@ -383,7 +383,7 @@ pub fn update_intersections<'gc>(
             c.target,
             IntersectionEntryValues {
                 // The computation's time, coarsened as `performance.now()`.
-                time: crate::event::coarsen(time),
+                time: crate::time_clamper::coarsen_in(cx, cx.window_context(window), time),
                 root_bounds: c.root_bounds,
                 bounding_client_rect: c.target_rect.unwrap_or_default(),
                 intersection_rect: c.intersection_rect.unwrap_or_default(),

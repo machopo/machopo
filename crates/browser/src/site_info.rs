@@ -22,6 +22,12 @@ pub(crate) enum SiteInfo {
     Web {
         site: Site,
         origin: Option<url::Origin>,
+        /// Its browsing instance is cross-origin isolated (Chromium's
+        /// `WebExposedIsolationInfo`, in its `SiteInfo` and process lock):
+        /// the top-level origin of the isolated group, none for one that
+        /// isn't. A renderer holds isolated documents of one such group, or
+        /// documents that aren't isolated, never both.
+        isolation: Option<url::Origin>,
     },
     /// Every `file:` URL's, as one (Chromium's `SiteInfo` gives them the
     /// one site `file:`): a renderer that may read local files may ask the
@@ -45,7 +51,36 @@ impl SiteInfo {
     pub(crate) fn for_origin(origin: url::Origin) -> Self {
         let site = Site::of(&origin);
         let origin = origin.is_tuple().then_some(origin);
-        Self::Web { site, origin }
+        Self::Web {
+            site,
+            origin,
+            isolation: None,
+        }
+    }
+
+    /// The same site, in a browsing instance of `isolation` (its isolated
+    /// group's top-level origin; none for one that isn't): a web page's
+    /// alone, a local file and a page of the browser's own are never
+    /// cross-origin isolated.
+    pub(crate) fn isolated(self, isolation: Option<url::Origin>) -> Self {
+        match self {
+            Self::Web { site, origin, .. } => Self::Web {
+                site,
+                origin,
+                isolation,
+            },
+            other => other,
+        }
+    }
+
+    /// The isolated group it is of (its top-level origin), none for one
+    /// that isn't: a local file's and a page of the browser's own are of
+    /// none.
+    pub(crate) fn isolation(&self) -> Option<&url::Origin> {
+        match self {
+            Self::Web { isolation, .. } => isolation.as_ref(),
+            Self::File | Self::BuiltIn(_) => None,
+        }
     }
 
     /// The site of a main-frame document at `url`, committed with `origin`:
@@ -61,6 +96,8 @@ impl SiteInfo {
                 tuple @ url::Origin::Tuple(..) => Some(Self::Web {
                     site: Site::of(tuple),
                     origin: None,
+
+                    isolation: None,
                 }),
                 url::Origin::Opaque(_) => origin.local.then_some(Self::File),
             };
@@ -101,6 +138,8 @@ impl SiteInfo {
         Some(Self::Web {
             site: Site::of(&url_origin),
             origin: None,
+
+            isolation: None,
         })
     }
 
@@ -114,6 +153,8 @@ impl SiteInfo {
             return Some(Self::Web {
                 site: Site::of(&url::Origin::new_opaque()),
                 origin: None,
+
+                isolation: None,
             });
         };
         if parsed.scheme() == "file" {
@@ -122,6 +163,8 @@ impl SiteInfo {
         Some(Self::Web {
             site: Site::of_url(&parsed),
             origin: None,
+
+            isolation: None,
         })
     }
 }
@@ -179,6 +222,7 @@ pub(crate) fn allows_origin(lock: Option<&SiteInfo>, origin: &url::Origin) -> bo
         Some(SiteInfo::Web {
             site,
             origin: locked_origin,
+            ..
         }) if !site.is_opaque() && *site == requested_site => {
             locked_origin.as_ref().is_none_or(|locked| locked == origin)
         }
@@ -308,6 +352,28 @@ mod tests {
         }
         // An opaque lock's serialization is no site's.
         assert!(!allows(site("data:,").as_ref(), Some("null")));
+    }
+
+    /// A cross-origin isolated group's site is another than the same site
+    /// not isolated, or of another group (another top-level origin): a
+    /// renderer locked to one admits none of the others'. A local file and
+    /// a page of the browser's own are never isolated.
+    #[test]
+    fn isolation_is_part_of_the_site() {
+        let a = url::Url::parse("https://a.example/").unwrap().origin();
+        let b = url::Url::parse("https://b.example/").unwrap().origin();
+        let site = SiteInfo::of_url("https://a.example/x").unwrap();
+        let isolated = site.clone().isolated(Some(a.clone()));
+        assert_eq!(isolated.isolation(), Some(&a));
+        assert!(admits(Some(&isolated), Some(&isolated.clone())));
+        assert!(!admits(Some(&isolated), Some(&site)));
+        assert!(!admits(Some(&site), Some(&isolated)));
+        assert!(!admits(
+            Some(&isolated),
+            Some(&site.clone().isolated(Some(b)))
+        ));
+        assert_eq!(SiteInfo::File.isolated(Some(a.clone())), SiteInfo::File);
+        assert_eq!(SiteInfo::File.isolation(), None);
     }
 
     #[test]

@@ -42,6 +42,9 @@ pub struct WorkerStart {
     /// script graph is fetched with (`WorkerOptions`' `credentials`, by
     /// CORS); none: a classic worker's.
     pub module: Option<dom::ScriptCors>,
+    /// The realm that made it has the cross-origin isolated capability,
+    /// which a dedicated worker has too (but one of a `data:` URL).
+    pub owner_cross_origin_isolated: bool,
 }
 
 /// What starts the dedicated workers a realm makes and carries what goes to
@@ -266,6 +269,7 @@ pub(crate) fn construct<'gc, O: OpFront>(
             .and_then(|document| cx.document_loader(document))
             .map(|loader| loader.loader),
         module,
+        owner_cross_origin_isolated: cx.context_cross_origin_isolated(context),
     };
     let host = op
         .worker_host()
