@@ -456,7 +456,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
 
     // First: park and drop (`None`).
     tab.on_renderer_message(&RendererHostMsg::BeginNavigation {
-        frame: main,
+        frame: protocol::FrameToken::Local(main),
         initiator: other,
         id: 10,
         kind: BeginNavigationKind::To {
@@ -478,7 +478,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
 
     // Second: park and resume with authoritative `InitiatorState`.
     tab.on_renderer_message(&RendererHostMsg::BeginNavigation {
-        frame: main,
+        frame: protocol::FrameToken::Local(main),
         initiator: other,
         id: 11,
         kind: BeginNavigationKind::To {

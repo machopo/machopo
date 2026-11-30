@@ -19,14 +19,14 @@ use protocol::network::{
 };
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
-    CompositorMsg, FrameLoadType, HistoryEntryParams, NavigationLoad, RendererHostMsg, RendererMsg,
-    Routed, VisualProperties,
+    CompositorMsg, FrameLoadType, FrameReplicationState, HistoryEntryParams, NavigationLoad,
+    RendererHostMsg, RendererMsg, Routed, VisualProperties,
 };
 use protocol::viz::{
     BeginFrameArgs, CompositorFrameSinkMsg, CompositorFrameSinkSender, ContextLostObserver,
     ContextProvider, FrameSinkId, ToSink, VizMsg,
 };
-use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken};
+use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
 use renderer::{
     ChildInit, CompositorSender, RendererEndpoints, RendererFlags, RendererSender,
     ScriptEngineFactory,
@@ -260,6 +260,8 @@ pub struct LocalRootInit {
     pub devtools_frame_token: DevToolsFrameToken,
     pub page: PageToken,
     pub is_main_frame: bool,
+    pub parent: Option<RemoteFrameToken>,
+    pub replication: FrameReplicationState,
     pub frame_sink_id: FrameSinkId,
     pub visual_properties: VisualProperties,
     pub hidden: bool,
@@ -308,6 +310,13 @@ impl RendererHandle {
         }
     }
 
+    /// Sends a process-level message (`local_root: None`) to this renderer.
+    pub(crate) fn send_process(&self, msg: RendererMsg) {
+        if self.to_renderer.send(None, msg).is_err() {
+            tracing::warn!("renderer is gone; dropping process message");
+        }
+    }
+
     /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
     /// compositor thread, routed to this local root.
     pub fn send_input_event(&self, event: InputEvent) {
@@ -349,6 +358,19 @@ impl RendererHandle {
 
     pub(crate) fn set_file_access(&self, may: bool) {
         self.file_access.store(may, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_for_testing(renderer_id: u64, local_root: LocalFrameToken) -> Self {
+        let (to_renderer, to_compositor, _from_browser) = renderer::channel();
+        Self {
+            local_root,
+            renderer_id,
+            to_renderer,
+            to_compositor,
+            file_access: Arc::new(AtomicBool::new(false)),
+            devtools_commanded: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Asks the renderer process to shut down without waiting (whole-browser
@@ -639,7 +661,7 @@ pub type RendererMessageCallback =
 /// so what one it replaced or ended still sends counts for nothing, as a
 /// gone process's messages reach no one in Chromium.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RendererId(u64);
+pub struct RendererId(pub(crate) u64);
 
 /// The next renderer's number (Chromium's `ChildProcessHost` id), which
 /// its blob URLs are registered under: unique among this browser's.
@@ -867,6 +889,8 @@ impl RenderProcessHost {
             devtools_frame_token: init.devtools_frame_token,
             page: init.page,
             is_main_frame: init.is_main_frame,
+            parent: init.parent,
+            replication: init.replication,
             frame_sink_id: init.frame_sink_id,
             visual_properties: init.visual_properties,
             hidden: init.hidden,
@@ -985,14 +1009,24 @@ impl RenderProcessHost {
 
     /// A loader for a document about to commit, with `params`: its number,
     /// which the commit carries (`CommitNavigation`'s `loader`). `Err` if
-    /// its top-level site isn't one the renderer's lock lets it have
-    /// (`site_info::allows`): every request and cookie through it would be
-    /// that site's.
-    pub(crate) fn register_loader(&self, params: LoaderParams) -> Result<u64, ProcessLockMismatch> {
-        if !crate::site_info::allows(
-            self.site_info.as_ref(),
-            params.trusted.top_frame_site.as_deref(),
-        ) {
+    /// the renderer's process lock refuses it: under `--site-per-process`
+    /// (`site_per_process == true`) checked against the frame's own origin
+    /// (`site_info::allows_origin`), else against the tab's top-level site
+    /// (`site_info::allows`).
+    pub(crate) fn register_loader(
+        &self,
+        params: LoaderParams,
+        site_per_process: bool,
+    ) -> Result<u64, ProcessLockMismatch> {
+        let allowed = if site_per_process {
+            crate::site_info::allows_origin(self.site_info.as_ref(), &params.origin)
+        } else {
+            crate::site_info::allows(
+                self.site_info.as_ref(),
+                params.trusted.top_frame_site.as_deref(),
+            )
+        };
+        if !allowed {
             return Err(ProcessLockMismatch);
         }
         let mut loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2472,10 +2506,10 @@ pub(crate) mod tests {
         };
         let mut host = detached();
         assert_eq!(
-            host.register_loader(loader_of(Some("https://a.example"))),
+            host.register_loader(loader_of(Some("https://a.example")), false),
             Err(ProcessLockMismatch)
         );
-        assert!(host.register_loader(loader_of(None)).is_ok());
+        assert!(host.register_loader(loader_of(None), false).is_ok());
         assert_eq!(host.set_site_info(site("https://a.example/")), Ok(()));
         assert_eq!(host.set_site_info(site("https://www.a.example/")), Ok(()));
         assert_eq!(
@@ -2484,15 +2518,95 @@ pub(crate) mod tests {
         );
         assert_eq!(host.site_info(), Some(&site("https://a.example/")));
         assert!(
-            host.register_loader(loader_of(Some("https://a.example")))
+            host.register_loader(loader_of(Some("https://a.example")), false)
                 .is_ok()
         );
-        assert!(host.register_loader(loader_of(None)).is_ok());
+        assert!(host.register_loader(loader_of(None), false).is_ok());
         assert_eq!(
-            host.register_loader(loader_of(Some("https://b.example"))),
+            host.register_loader(loader_of(Some("https://b.example")), false),
             Err(ProcessLockMismatch)
         );
         host.kill();
+    }
+
+    /// Under `--site-per-process`, `register_loader` checks the frame's own
+    /// origin against the process lock (and optional origin keying) rather
+    /// than `top_frame_site`: a subframe hosted in `b.example` under top-level
+    /// `a.example` is allowed in `b.example`'s process and refused in
+    /// `a.example`'s.
+    #[test]
+    fn site_per_process_loader_lock_checks_frame_origin_not_top_frame() {
+        let loader_for = |frame_url: Option<&str>, top: Option<&str>| LoaderParams {
+            origin: frame_url.map_or_else(url::Origin::new_opaque, |u| {
+                url::Url::parse(u).unwrap().origin()
+            }),
+            trusted: TrustedParams {
+                top_frame_site: top.map(str::to_owned),
+                ..TrustedParams::default()
+            },
+        };
+        let b_site = crate::site_info::SiteInfo::of_document(
+            "https://b.example/",
+            &crate::frame_tree::CommittedOrigin {
+                origin: url::Url::parse("https://b.example/").unwrap().origin(),
+                local: false,
+            },
+        )
+        .unwrap();
+
+        let mut host = detached();
+        // Unlocked host refuses tuple frame origin even with opaque top site.
+        assert_eq!(
+            host.register_loader(loader_for(Some("https://b.example/"), None), true),
+            Err(ProcessLockMismatch)
+        );
+        // Unlocked host admits opaque frame origin.
+        assert!(
+            host.register_loader(loader_for(None, Some("https://a.example")), true)
+                .is_ok()
+        );
+        assert_eq!(host.set_site_info(b_site), Ok(()));
+        // Frame of b.example embedded in top-level a.example: allowed in b.example's process.
+        assert!(
+            host.register_loader(
+                loader_for(Some("https://sub.b.example/x"), Some("https://a.example")),
+                true,
+            )
+            .is_ok()
+        );
+        // Frame of a.example trying to get a loader in b.example's process: refused.
+        assert_eq!(
+            host.register_loader(
+                loader_for(Some("https://a.example/"), Some("https://a.example")),
+                true,
+            ),
+            Err(ProcessLockMismatch)
+        );
+        host.kill();
+
+        // Origin-keyed lock rejects same-site sibling origins.
+        let sub_origin = url::Url::parse("https://sub.b.example/").unwrap().origin();
+        let mut origin_host = detached();
+        assert_eq!(
+            origin_host.set_site_info(crate::site_info::SiteInfo::for_origin(sub_origin)),
+            Ok(())
+        );
+        assert!(
+            origin_host
+                .register_loader(
+                    loader_for(Some("https://sub.b.example/x"), Some("https://a.example")),
+                    true,
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            origin_host.register_loader(
+                loader_for(Some("https://b.example/x"), Some("https://a.example")),
+                true,
+            ),
+            Err(ProcessLockMismatch)
+        );
+        origin_host.kill();
     }
 
     /// A blob URL is registered through a loader the renderer was given,

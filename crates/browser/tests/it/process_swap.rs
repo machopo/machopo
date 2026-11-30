@@ -172,7 +172,7 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
     );
     // The renderer's, as the child frame's `top.location = 'about:blank'`.
     web_contents.on_renderer_message(&RendererHostMsg::BeginNavigation {
-        frame: main_local,
+        frame: protocol::FrameToken::Local(main_local),
         initiator: child_local,
         id: 1,
         kind: protocol::renderer::BeginNavigationKind::To {

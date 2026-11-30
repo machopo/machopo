@@ -1564,7 +1564,11 @@ fn the_browser_hears_of_a_removed_frame() {
                 match msg {
                     RendererHostMsg::DidCreateChildFrame { frame, .. } => made = Some(*frame),
                     RendererHostMsg::DidDetachFrame { frame } => {
-                        assert_eq!(Some(*frame), made, "the frame made goes");
+                        assert_eq!(
+                            Some(*frame),
+                            made.map(protocol::FrameToken::Local),
+                            "the frame made goes"
+                        );
                         break;
                     }
                     _ => {}

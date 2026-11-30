@@ -1,7 +1,8 @@
-//! Frame tokens: instance (`LocalFrameToken`) and stable DevTools/WebDriver
-//! (`DevToolsFrameToken`), written as 32 upper-case hex digits.
+//! Frame tokens: instance (`LocalFrameToken`, `RemoteFrameToken`,
+//! `FrameToken`) and stable DevTools/WebDriver (`DevToolsFrameToken`),
+//! written as 32 upper-case hex digits.
 
-use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken};
+use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
 
 /// Its 32 upper-case hex digits, as Chrome's `frameId`; read back, of
 /// either case.
@@ -17,6 +18,22 @@ fn a_token_is_written_as_32_hex_digits() {
     assert_eq!(LocalFrameToken::parse(&text), Some(local));
     assert_eq!(LocalFrameToken::parse(&text.to_lowercase()), Some(local));
     assert_eq!(format!("{local:?}"), format!("LocalFrameToken({text})"));
+
+    let remote = RemoteFrameToken(bytes);
+    assert_eq!(remote.to_string(), text);
+    assert_eq!(RemoteFrameToken::parse(&text), Some(remote));
+    assert_eq!(RemoteFrameToken::parse(&text.to_lowercase()), Some(remote));
+    assert_eq!(format!("{remote:?}"), format!("RemoteFrameToken({text})"));
+
+    let as_local = FrameToken::from(local);
+    assert_eq!(as_local, FrameToken::Local(local));
+    assert_eq!(as_local.as_local(), Some(local));
+    assert_eq!(as_local.as_remote(), None);
+
+    let as_remote = FrameToken::from(remote);
+    assert_eq!(as_remote, FrameToken::Remote(remote));
+    assert_eq!(as_remote.as_local(), None);
+    assert_eq!(as_remote.as_remote(), Some(remote));
 
     let devtools = DevToolsFrameToken(bytes);
     assert_eq!(devtools.to_string(), text);
@@ -50,6 +67,7 @@ fn what_isnt_a_token() {
         "000123456789ABCDEF1032547698BAé",
     ] {
         assert_eq!(LocalFrameToken::parse(text), None, "{text:?}");
+        assert_eq!(RemoteFrameToken::parse(text), None, "{text:?}");
         assert_eq!(DevToolsFrameToken::parse(text), None, "{text:?}");
     }
 }

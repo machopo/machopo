@@ -211,6 +211,7 @@ struct App {
     test_fonts: bool,
     num_raster_threads: Option<usize>,
     process_per_tab: bool,
+    site_per_process: bool,
     /// The window's profile (`--user-data-dir`, or the user's own).
     profile: browser::Profile,
     proxy: EventLoopProxy<ShellEvent>,
@@ -365,6 +366,7 @@ impl App {
                 network,
                 num_raster_threads: self.num_raster_threads,
                 process_per_tab: self.process_per_tab,
+                site_per_process: self.site_per_process,
                 caret_blink_interval,
                 profile: self.profile.clone(),
                 // Where it opens (Chromium's `initial_screen_size`): moved
@@ -887,6 +889,9 @@ pub struct Options {
     pub num_raster_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
+    /// Cross-site iframes run in dedicated site-locked processes
+    /// (`--site-per-process`).
+    pub site_per_process: bool,
     /// The network settings `--remote-debugging-pipe` (no `--headless`)
     /// gives, and the pipe's ends: the pipe drives the window.
     pub pipe: Option<(NetworkContextParams, Pipe)>,
@@ -911,6 +916,7 @@ pub fn run(options: Options) -> Result<(), String> {
         test_fonts,
         num_raster_threads,
         process_per_tab,
+        site_per_process,
         pipe,
         remote_debugging,
         profile,
@@ -930,6 +936,7 @@ pub fn run(options: Options) -> Result<(), String> {
         test_fonts,
         num_raster_threads,
         process_per_tab,
+        site_per_process,
         profile,
         proxy: event_loop.create_proxy(),
         running: None,

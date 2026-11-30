@@ -109,22 +109,22 @@ fn handle(
             msg,
         } => match hosts.route(renderer, local_root, &msg) {
             Route::LocalRoot { .. } | Route::Renderer(_) => {
-                if web_contents.is_current_renderer(renderer) {
-                    web_contents.on_renderer_message(hosts, &msg);
+                if web_contents.has_renderer(renderer) {
+                    web_contents.on_renderer_message_from(hosts, renderer, &msg);
                 }
             }
             Route::Bad(_, reason) => {
-                if web_contents.is_current_renderer(renderer) {
+                if web_contents.has_renderer(renderer) {
                     outcome.refused.push(reason);
-                    web_contents.received_bad_message(hosts, reason);
+                    web_contents.received_bad_message_from(hosts, renderer, reason);
                 }
             }
             Route::Retired | Route::Gone => {}
         },
         ContentsEvent::BadMessage { renderer, reason } => {
-            if web_contents.is_current_renderer(renderer) {
+            if web_contents.has_renderer(renderer) {
                 outcome.refused.push(reason);
-                web_contents.received_bad_message(hosts, reason);
+                web_contents.received_bad_message_from(hosts, renderer, reason);
             }
         }
         ContentsEvent::NavigationStarted(_) | ContentsEvent::NavigationRefused { .. } => {}

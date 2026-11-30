@@ -3840,15 +3840,16 @@ impl dom_api::FrameClient for RendererFrameClient {
         frame: LocalFrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
     ) {
-        let _ = self
-            .to_browser
-            .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
+        let _ = self.to_browser.send(RendererHostMsg::DidChangeFramePolicy {
+            frame: protocol::FrameToken::Local(frame),
+            sandbox,
+        });
     }
 
     fn frame_detached(&mut self, frame: LocalFrameToken) {
-        let _ = self
-            .to_browser
-            .send(RendererHostMsg::DidDetachFrame { frame });
+        let _ = self.to_browser.send(RendererHostMsg::DidDetachFrame {
+            frame: protocol::FrameToken::Local(frame),
+        });
         self.page_agent.frame_detached(&frame.to_string());
     }
 
@@ -3997,7 +3998,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         };
         let id = crate::loader::next_begin_navigation_id();
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
-            frame,
+            frame: protocol::FrameToken::Local(frame),
             initiator,
             id,
             kind,
@@ -4083,9 +4084,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             ChildNavigation::Src(_) | ChildNavigation::AboutBlank => String::new(),
         };
         if let Some(frame) = asked.frame {
-            let _ = self
-                .to_browser
-                .send(RendererHostMsg::DidChangeSrcDoc { frame, srcdoc });
+            let _ = self.to_browser.send(RendererHostMsg::DidChangeSrcDoc {
+                frame: protocol::FrameToken::Local(frame),
+                srcdoc,
+            });
         }
         // The engine does it (a fragment, a `javascript:` URL).
         if asked.here {
@@ -4111,7 +4113,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             .then(|| self.iframe_initiator(asked, dom));
         let id = crate::loader::next_begin_navigation_id();
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
-            frame,
+            frame: protocol::FrameToken::Local(frame),
             initiator,
             id,
             kind,

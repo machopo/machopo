@@ -10,19 +10,25 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use protocol::prescan::ScriptEngineKind;
-use protocol::renderer::{CompositorMsg, RendererHostMsg, RendererMsg, Routed};
+use protocol::renderer::{
+    CompositorMsg, FrameReplicationState, RendererHostMsg, RendererMsg, ReplicatedOrigin, Routed,
+};
 use protocol::viz::{CompositorFrameSinkMsg, ToSink, VizMsg};
-use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken};
+use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
 
 /// A message that may go to another process.
 fn crosses<T: Serialize + DeserializeOwned + Send + 'static>() {}
 
 #[test]
 fn the_messages_across_the_boundary_can_be_serialized() {
-    // Identity types and prescan results.
+    // Identity types, replicated state, and prescan results.
     crosses::<LocalFrameToken>();
+    crosses::<RemoteFrameToken>();
+    crosses::<FrameToken>();
     crosses::<DevToolsFrameToken>();
     crosses::<PageToken>();
+    crosses::<ReplicatedOrigin>();
+    crosses::<FrameReplicationState>();
     crosses::<ScriptEngineKind>();
     // Browser -> renderer's main thread, and back (routed envelopes).
     crosses::<Routed<RendererMsg>>();

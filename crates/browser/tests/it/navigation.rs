@@ -1492,7 +1492,7 @@ fn a_link_to_a_new_tab_is_handed_to_the_embedder() {
 fn page_navigates(web_contents: &mut TestTab, url: &str) {
     let main = web_contents.frame_tree().root_local_token();
     web_contents.on_renderer_message(&RendererHostMsg::BeginNavigation {
-        frame: main,
+        frame: protocol::FrameToken::Local(main),
         initiator: main,
         id: 1,
         kind: BeginNavigationKind::To {
@@ -4344,7 +4344,11 @@ document.querySelector('base').setAttribute('href', '/later/');
             first != other && first != inner && other != inner,
             "{made:?}"
         );
-        assert_eq!(gone, [other], "the removed iframe's frame");
+        assert_eq!(
+            gone,
+            [protocol::FrameToken::Local(other)],
+            "the removed iframe's frame"
+        );
         let tree = web_contents.frame_tree();
         let first_node = tree.node_of_local(first).unwrap();
         let inner_node = tree.node_of_local(inner).unwrap();
@@ -4359,7 +4363,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             RendererHostMsg::DidCreateChildFrame { frame, .. } => panic!("{frame:?} made"),
             _ => None,
         });
-        assert_eq!(detached, first);
+        assert_eq!(detached, protocol::FrameToken::Local(first));
         assert_eq!(web_contents.frame_tree().len(), 1, "the main frame alone");
         let more = wait_for(&mut web_contents, &host_rx, |msg| match msg {
             RendererHostMsg::DidDetachFrame { frame } => Some(Some(*frame)),
@@ -4411,11 +4415,14 @@ document.querySelector('base').setAttribute('href', '/later/');
         };
         let (frame, initiator, url) = asked(&mut web_contents, &mut made);
         assert_eq!(url, server.url("/next"));
-        assert_eq!(frame, main);
+        assert_eq!(frame, protocol::FrameToken::Local(main));
         assert_eq!(Some(initiator), made, "the child frame asked");
         let (frame, initiator, url) = asked(&mut web_contents, &mut made);
         assert_eq!(url, server.url("/last"));
-        assert_eq!((frame, initiator), (main, main));
+        assert_eq!(
+            (frame, initiator),
+            (protocol::FrameToken::Local(main), main)
+        );
         web_contents.shutdown();
     }
 
@@ -4477,14 +4484,18 @@ document.querySelector('base').setAttribute('href', '/later/');
             if let RendererHostMsg::BeginNavigation {
                 frame, initiator, ..
             } = msg
-                && *frame != main
+                && *frame != protocol::FrameToken::Local(main)
             {
                 asked = Some((*frame, *initiator));
             }
             child_commit(main, msg)
         });
         assert_eq!(url, server.url("/child"));
-        assert_eq!(asked, Some((child, main)), "its parent asked");
+        assert_eq!(
+            asked,
+            Some((protocol::FrameToken::Local(child), main)),
+            "its parent asked"
+        );
         let child_node = web_contents.frame_tree().node_of_local(child).unwrap();
         let child_devtools = web_contents
             .frame_tree()
@@ -5108,7 +5119,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 kind: BeginNavigationKind::Reload,
                 ..
             } = msg
-                && *frame != main
+                && *frame != protocol::FrameToken::Local(main)
             {
                 reloads += 1;
             }
@@ -5402,7 +5413,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 ContentsEvent::Renderer {
                     msg: ref msg @ RendererHostMsg::BeginNavigation { frame, .. },
                     ..
-                } if frame != main
+                } if frame != protocol::FrameToken::Local(main)
                     && b.is_none()
                     && !matches!(
                         msg,
@@ -5476,13 +5487,15 @@ document.querySelector('base').setAttribute('href', '/later/');
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
             },
             |_, _| RendererHostMsg::DidDetachFrame {
-                frame: LocalFrameToken([0xEE; 16]),
+                frame: protocol::FrameToken::Local(LocalFrameToken([0xEE; 16])),
             },
-            |main, _| RendererHostMsg::DidDetachFrame { frame: main },
+            |main, _| RendererHostMsg::DidDetachFrame {
+                frame: protocol::FrameToken::Local(main),
+            },
             // A navigation of a frame not there (an unknown initiator may live
             // in another tab of the same renderer; `BrowserView` checks that).
             |main, _| RendererHostMsg::BeginNavigation {
-                frame: LocalFrameToken([0xEE; 16]),
+                frame: protocol::FrameToken::Local(LocalFrameToken([0xEE; 16])),
                 initiator: main,
                 id: 1,
                 kind: BeginNavigationKind::Reload,
@@ -5520,21 +5533,21 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             // The `srcdoc` of a frame not there, or of the main frame.
             |_, _| RendererHostMsg::DidChangeSrcDoc {
-                frame: LocalFrameToken([0xEE; 16]),
+                frame: protocol::FrameToken::Local(LocalFrameToken([0xEE; 16])),
                 srcdoc: String::new(),
             },
             |main, _| RendererHostMsg::DidChangeSrcDoc {
-                frame: main,
+                frame: protocol::FrameToken::Local(main),
                 srcdoc: String::new(),
             },
             // The sandbox flags of a frame not there, or of the main frame
             // (whose are no iframe's).
             |_, _| RendererHostMsg::DidChangeFramePolicy {
-                frame: LocalFrameToken([0xEE; 16]),
+                frame: protocol::FrameToken::Local(LocalFrameToken([0xEE; 16])),
                 sandbox: protocol::sandbox::SandboxFlags::ALL,
             },
             |main, _| RendererHostMsg::DidChangeFramePolicy {
-                frame: main,
+                frame: protocol::FrameToken::Local(main),
                 sandbox: protocol::sandbox::SandboxFlags::ALL,
             },
             // A navigation within a document of a frame not there, or to a
@@ -5746,8 +5759,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                         kind: BeginNavigationKind::To { url, .. },
                         ..
                     } => {
-                        assert_ne!(*frame, main, "{url}");
-                        assert_eq!(initiator, frame, "{url}");
+                        assert_ne!(*frame, protocol::FrameToken::Local(main), "{url}");
+                        assert_eq!(protocol::FrameToken::Local(*initiator), *frame, "{url}");
                         asked.push(url.clone());
                         None
                     }

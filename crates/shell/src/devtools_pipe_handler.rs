@@ -50,6 +50,9 @@ pub struct Options {
     pub num_raster_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
+    /// Cross-site iframes run in dedicated site-locked processes
+    /// (`--site-per-process`).
+    pub site_per_process: bool,
     /// `--remote-debugging-port`: other clients too, over HTTP and
     /// websockets.
     pub remote_debugging: Option<devtools_http_handler::Options>,
@@ -69,6 +72,7 @@ impl Default for Options {
             network: NetworkContextParams::default(),
             num_raster_threads: None,
             process_per_tab: false,
+            site_per_process: false,
             remote_debugging: None,
             profile: browser::Profile::in_memory(),
         }
@@ -217,6 +221,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             network: options.network,
             num_raster_threads: options.num_raster_threads,
             process_per_tab: options.process_per_tab,
+            site_per_process: options.site_per_process,
             // A web test's: no blinking, so each frame is the same.
             caret_blink_interval: None,
             profile: options.profile,

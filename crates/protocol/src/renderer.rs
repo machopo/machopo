@@ -221,6 +221,29 @@ pub enum StorageChange {
 /// session history keep the URL that failed.
 pub const ERROR_PAGE_URL: &str = "chrome-error://chromewebdata/";
 
+/// Serialized document origin replicated to remote frame proxies
+/// (Chromium's `url::Origin` in `FrameReplicationState`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicatedOrigin {
+    #[default]
+    Opaque,
+    Tuple {
+        scheme: String,
+        host: String,
+        port: u16,
+    },
+}
+
+/// Frame state replicated by the browser to every process that holds a
+/// remote proxy for the frame (Chromium's
+/// `blink::mojom::FrameReplicationState`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameReplicationState {
+    pub name: String,
+    pub origin: ReplicatedOrigin,
+    pub sandbox: crate::sandbox::SandboxFlags,
+}
+
 /// A message routed to or from a single local root instance inside a
 /// renderer process (`Some(token)`), or belonging to the renderer process
 /// itself (`None`): the routing envelope over the fixed 2-destination
@@ -253,6 +276,12 @@ pub enum RendererMsg {
         /// Whether this local root is the tab's main frame (rather than a
         /// subframe local root).
         is_main_frame: bool,
+        /// Parent proxy in this renderer process when `is_main_frame` is
+        /// `false` (`None` for a top-level main frame).
+        parent: Option<crate::RemoteFrameToken>,
+        /// Initial replicated state (`name`, `origin`, `sandbox`) for this
+        /// local root.
+        replication: FrameReplicationState,
         /// Viz frame sink bound to this local root.
         frame_sink_id: crate::viz::FrameSinkId,
         visual_properties: VisualProperties,
@@ -265,6 +294,54 @@ pub enum RendererMsg {
     /// process stays alive for other local roots. Process-level
     /// (`local_root: None`).
     DestroyLocalRoot { local_root: crate::LocalFrameToken },
+    /// Creates a remote frame proxy in this renderer process for a frame
+    /// whose active document lives in another process (Chromium's
+    /// `AgentSchedulingGroup::CreateRemoteMainFrame` /
+    /// `CreateRemoteChildFrame`). Process-level (`local_root: None`).
+    CreateRemoteFrame {
+        page: crate::PageToken,
+        token: crate::RemoteFrameToken,
+        devtools_frame_token: crate::DevToolsFrameToken,
+        /// Parent frame in this renderer process (`None` for the tab's main
+        /// frame).
+        parent: Option<crate::FrameToken>,
+        is_main_frame: bool,
+        replication: FrameReplicationState,
+    },
+    /// Replaces a local frame in this local root with a remote frame proxy
+    /// without destroying its owning `<iframe>` element (Blink's
+    /// `Frame::Swap`). Routed to the owning `local_root`.
+    SwapLocalToRemote {
+        frame: crate::LocalFrameToken,
+        remote: crate::RemoteFrameToken,
+        replication: FrameReplicationState,
+    },
+    /// Replaces a remote frame proxy attached to an `<iframe>` in this local
+    /// root with a fresh local child frame (`new_local`), followed
+    /// immediately by `CommitNavigation` for `new_local` (Blink's
+    /// `Frame::Swap`). Routed to the owning `local_root`.
+    SwapRemoteToLocal {
+        remote: crate::RemoteFrameToken,
+        new_local: crate::LocalFrameToken,
+        devtools_frame_token: crate::DevToolsFrameToken,
+        sandbox: crate::sandbox::SandboxFlags,
+    },
+    /// Removes a remote frame proxy from this renderer process when the
+    /// frame is detached or this process no longer needs the proxy.
+    /// Process-level (`local_root: None`).
+    DeleteRemoteFrame { remote: crate::RemoteFrameToken },
+    /// Updates the replicated state (`name`, `origin`, `sandbox`) of a
+    /// remote frame proxy in this renderer process (Chromium's `RemoteFrame`
+    /// replication updates); also clears any crashed flag on the proxy when
+    /// a live document commits. Process-level (`local_root: None`).
+    DidUpdateReplicationState {
+        remote: crate::RemoteFrameToken,
+        replication: FrameReplicationState,
+    },
+    /// Tells the parent process that the out-of-process child frame
+    /// represented by `remote` has crashed (Chromium's
+    /// `RemoteFrame::ChildProcessGone`). Routed to the parent's `local_root`.
+    ChildFrameCrashed { remote: crate::RemoteFrameToken },
     /// `CommitNavigation`: the browser has the response's head and the
     /// start of its body, and frame `frame` should show it.
     CommitNavigation {
@@ -356,10 +433,7 @@ pub enum RendererMsg {
     /// (`RenderFrameImpl::OnDroppedNavigation`): the navigation of `frame`
     /// the renderer asked for as `id` (`BeginNavigation`'s) won't commit,
     /// the browser didn't take it. The frame no longer waits for it.
-    NavigationDropped {
-        frame: crate::LocalFrameToken,
-        id: u64,
-    },
+    NavigationDropped { frame: crate::FrameToken, id: u64 },
     /// A message the browser has for `frame`'s console (Chromium's
     /// `RenderFrameHost::AddMessageToConsole`, which
     /// `blink::mojom::LocalFrame::AddMessageToConsole` carries): written
@@ -888,7 +962,7 @@ pub enum RendererHostMsg {
     /// has `Network` on in the renderer (`BeginNavigationParams::
     /// devtools_initiator`); the browser tells DevTools of the request.
     BeginNavigation {
-        frame: crate::LocalFrameToken,
+        frame: crate::FrameToken,
         initiator: crate::LocalFrameToken,
         id: u64,
         kind: BeginNavigationKind,
@@ -975,7 +1049,7 @@ pub enum RendererHostMsg {
     /// frame's next navigation (HTML: a change counts from then on). A
     /// frame not in the browser's tree is a bad message.
     DidChangeFramePolicy {
-        frame: crate::LocalFrameToken,
+        frame: crate::FrameToken,
         sandbox: crate::sandbox::SandboxFlags,
     },
     /// `FrameHost::DidChangeSrcDoc`: child frame `frame`'s iframe's `srcdoc`
@@ -983,7 +1057,7 @@ pub enum RendererHostMsg {
     /// the attribute changes: the browser keeps it, for the frame's
     /// `about:srcdoc` documents to commit.
     DidChangeSrcDoc {
-        frame: crate::LocalFrameToken,
+        frame: crate::FrameToken,
         srcdoc: String,
     },
     /// `FrameHost::Detach`: child frame `frame` has gone, and the frames in
@@ -992,7 +1066,7 @@ pub enum RendererHostMsg {
     /// way the browser's frame tree loses a frame, but for a renderer that
     /// has gone.
     DidDetachFrame {
-        frame: crate::LocalFrameToken,
+        frame: crate::FrameToken,
     },
     /// `WidgetHost::SetCursor`: what the pointer looks like over the page.
     SetCursor(CursorType),

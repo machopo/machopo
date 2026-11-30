@@ -63,6 +63,50 @@ pub struct PageToken(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LocalFrameToken(pub [u8; 16]);
 
+/// A single remote frame proxy instance's id inside one renderer process
+/// (Chromium's `blink::RemoteFrameToken`, a `base::UnguessableToken`):
+/// 128 random bits, freshly drawn per proxy instance and never reused.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RemoteFrameToken(pub [u8; 16]);
+
+/// Identifies either a local frame or a remote frame proxy within a renderer
+/// process (Chromium's `blink::FrameToken`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FrameToken {
+    Local(LocalFrameToken),
+    Remote(RemoteFrameToken),
+}
+
+impl FrameToken {
+    /// Returns the inner local token if this is a local frame.
+    pub fn as_local(self) -> Option<LocalFrameToken> {
+        match self {
+            Self::Local(token) => Some(token),
+            Self::Remote(_) => None,
+        }
+    }
+
+    /// Returns the inner remote token if this is a remote frame proxy.
+    pub fn as_remote(self) -> Option<RemoteFrameToken> {
+        match self {
+            Self::Remote(token) => Some(token),
+            Self::Local(_) => None,
+        }
+    }
+}
+
+impl From<LocalFrameToken> for FrameToken {
+    fn from(token: LocalFrameToken) -> Self {
+        Self::Local(token)
+    }
+}
+
+impl From<RemoteFrameToken> for FrameToken {
+    fn from(token: RemoteFrameToken) -> Self {
+        Self::Remote(token)
+    }
+}
+
 /// A frame tree node's stable id for DevTools and WebDriver (Chromium's
 /// `devtools_frame_token`, a `base::UnguessableToken`): 128 random bits,
 /// kept across crashes and cross-site process swaps. Written as 32
@@ -108,6 +152,26 @@ impl std::fmt::Display for LocalFrameToken {
 impl std::fmt::Debug for LocalFrameToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "LocalFrameToken({self})")
+    }
+}
+
+impl RemoteFrameToken {
+    /// The token `text` writes (`Display`'s 32 hex digits, of either
+    /// case), if it is one.
+    pub fn parse(text: &str) -> Option<Self> {
+        parse_hex_token(text).map(Self)
+    }
+}
+
+impl std::fmt::Display for RemoteFrameToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_hex_token(&self.0, f)
+    }
+}
+
+impl std::fmt::Debug for RemoteFrameToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RemoteFrameToken({self})")
     }
 }
 

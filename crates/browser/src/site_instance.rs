@@ -82,6 +82,14 @@ impl SiteInstance {
     pub(crate) fn browsing_instance(&self) -> BrowsingInstanceId {
         self.browsing_instance
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_testing(renderer: RendererId) -> Rc<Self> {
+        Rc::new(Self {
+            browsing_instance: BrowsingInstanceId::new(),
+            renderer,
+        })
+    }
 }
 
 /// One active local root hosted inside a renderer process.
@@ -302,6 +310,19 @@ impl RenderProcessHosts {
         self.hosts
             .get_mut(&instance.renderer)
             .map(|hosted| &mut hosted.host)
+    }
+
+    /// Borrows the host for `renderer`, if it is still in the table.
+    pub(crate) fn host_by_id(&self, renderer: RendererId) -> Option<&RenderProcessHost> {
+        self.hosts.get(&renderer).map(|hosted| &hosted.host)
+    }
+
+    /// Mutably borrows the host for `renderer`, if it is still in the table.
+    pub(crate) fn host_by_id_mut(
+        &mut self,
+        renderer: RendererId,
+    ) -> Option<&mut RenderProcessHost> {
+        self.hosts.get_mut(&renderer).map(|hosted| &mut hosted.host)
     }
 
     /// Releases `local_root` from `instance`'s host.

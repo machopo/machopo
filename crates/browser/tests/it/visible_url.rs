@@ -74,7 +74,7 @@ pub(crate) fn load(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>
 pub(crate) fn page_navigates(web_contents: &mut TestTab, begin_id: u64, url: &str) {
     let main = web_contents.frame_tree().root_local_token();
     web_contents.on_renderer_message(&RendererHostMsg::BeginNavigation {
-        frame: main,
+        frame: protocol::FrameToken::Local(main),
         initiator: main,
         id: begin_id,
         kind: BeginNavigationKind::To {

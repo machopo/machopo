@@ -576,7 +576,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
     h.view.on_renderer_message(
         tab_b,
         &RendererHostMsg::BeginNavigation {
-            frame: b_frame,
+            frame: protocol::FrameToken::Local(b_frame),
             initiator: LocalFrameToken([0xDE; 16]),
             id: 1,
             kind: BeginNavigationKind::To {
@@ -595,7 +595,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
     h.view.on_renderer_message(
         tab_a,
         &RendererHostMsg::BeginNavigation {
-            frame: a_frame,
+            frame: protocol::FrameToken::Local(a_frame),
             initiator: b_frame,
             id: 2,
             kind: BeginNavigationKind::To {

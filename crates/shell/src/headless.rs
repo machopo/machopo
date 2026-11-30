@@ -480,7 +480,9 @@ fn drive(
             // has a sink of its own, which the output shows from then on,
             // and the one it replaced goes (a renderer gone ends the run).
             Ok(Event::Viz(VizMsg::RegisterFrameSinkId(sink, observer))) => {
-                display.set_root_frame_sink(sink);
+                if sink == web_contents.frame_sink_id() {
+                    display.set_root_frame_sink(sink);
+                }
                 let begin_frame = observer.clone();
                 begin_frames
                     .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
@@ -494,22 +496,22 @@ fn drive(
             Ok(Event::Viz(VizMsg::Display(_))) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),
             Ok(Event::Bad(renderer, reason)) => {
-                if web_contents.is_current_renderer(renderer) {
-                    web_contents.received_bad_message(&mut hosts, reason);
+                if web_contents.has_renderer(renderer) {
+                    web_contents.received_bad_message_from(&mut hosts, renderer, reason);
                 }
             }
             Ok(Event::Other) => {}
             Ok(Event::Host(renderer, local_root, msg)) => {
                 match hosts.route(renderer, local_root, &msg) {
                     Route::LocalRoot { .. } | Route::Renderer(_)
-                        if web_contents.is_current_renderer(renderer) => {}
-                    Route::Bad(_, reason) if web_contents.is_current_renderer(renderer) => {
-                        web_contents.received_bad_message(&mut hosts, reason);
+                        if web_contents.has_renderer(renderer) => {}
+                    Route::Bad(_, reason) if web_contents.has_renderer(renderer) => {
+                        web_contents.received_bad_message_from(&mut hosts, renderer, reason);
                         continue;
                     }
                     _ => continue,
                 }
-                web_contents.on_renderer_message(&mut hosts, &msg);
+                web_contents.on_renderer_message_from(&mut hosts, renderer, &msg);
                 match msg {
                     RendererHostMsg::UpdateTitle(t) => title = Some(t),
                     RendererHostMsg::IdleFrameReady { frame_token } => {

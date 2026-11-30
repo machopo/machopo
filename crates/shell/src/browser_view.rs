@@ -692,26 +692,27 @@ impl BrowserView {
     /// across open tabs, enforcing same-renderer ownership
     /// (`RenderFrameHostImpl::FromFrameToken`).
     fn begin_initiated_elsewhere(&mut self, target: TabId, elsewhere: InitiatedElsewhere) {
-        let Some(target_renderer) = self.contents(target).map(WebContents::renderer_id) else {
-            return;
-        };
+        let sender_renderer = elsewhere.renderer();
         let found = self
             .tabs
             .iter()
             .chain(&self.others)
             .filter(|c| c.tab() != target)
-            .find_map(|c| Some((c.renderer_id(), c.initiator_state(elsewhere.initiator())?)));
+            .find_map(|c| {
+                let owner_renderer = c.renderer_of_local(elsewhere.initiator())?;
+                Some((owner_renderer, c.initiator_state(elsewhere.initiator())?))
+            });
         match found {
-            Some((owner_renderer, state)) if owner_renderer == target_renderer => {
+            Some((owner_renderer, state)) if owner_renderer == sender_renderer => {
                 if let Some((contents, hosts)) = self.contents_and_hosts_mut(target) {
                     contents.begin_initiated_elsewhere(hosts, elsewhere, Some(state));
                 }
             }
             Some(_) => {
-                let tabs = self.hosts.tabs_of(target_renderer);
+                let tabs = self.hosts.tabs_of(sender_renderer);
                 self.bad_message_on(
                     tabs,
-                    target_renderer,
+                    sender_renderer,
                     BadMessageReason::NavigationByUnknownFrame,
                 );
             }
@@ -1652,9 +1653,9 @@ impl BrowserView {
                 Route::LocalRoot { tab, .. } => {
                     if self
                         .contents(tab)
-                        .is_some_and(|contents| contents.is_current_renderer(renderer))
+                        .is_some_and(|contents| contents.has_renderer(renderer))
                     {
-                        self.on_renderer_message(tab, &msg);
+                        self.on_renderer_message_from(tab, renderer, &msg);
                         self.forget_replaced_renderer(tab);
                         vec![(tab, msg)]
                     } else {
@@ -1666,9 +1667,9 @@ impl BrowserView {
                     for tab in tabs {
                         if self
                             .contents(tab)
-                            .is_some_and(|contents| contents.is_current_renderer(renderer))
+                            .is_some_and(|contents| contents.has_renderer(renderer))
                         {
-                            self.on_renderer_message(tab, &msg);
+                            self.on_renderer_message_from(tab, renderer, &msg);
                             self.forget_replaced_renderer(tab);
                             delivered.push((tab, msg.clone()));
                         }
@@ -1708,12 +1709,14 @@ impl BrowserView {
         let mut any = false;
         for tab in tabs {
             if let Some((contents, hosts)) = self.contents_and_hosts_mut(tab)
-                && contents.is_current_renderer(renderer)
+                && contents.has_renderer(renderer)
             {
-                contents.received_bad_message(hosts, reason);
-                self.cursors.remove(&tab);
-                if self.captured == Some(Target::WebView(tab)) {
-                    self.captured = None;
+                contents.received_bad_message_from(hosts, renderer, reason);
+                if contents.is_crashed() {
+                    self.cursors.remove(&tab);
+                    if self.captured == Some(Target::WebView(tab)) {
+                        self.captured = None;
+                    }
                 }
                 any = true;
             }
@@ -1748,13 +1751,26 @@ impl BrowserView {
         self.update();
     }
 
-    /// A message from `tab`'s renderer, on the UI thread. A tab whose
+    /// A message from `tab`'s main renderer, on the UI thread. A tab whose
     /// renderer has gone is closed (Chrome shows its sad tab instead).
     pub fn on_renderer_message(&mut self, tab: TabId, msg: &RendererHostMsg) {
+        let Some(renderer) = self.contents(tab).map(WebContents::renderer_id) else {
+            return;
+        };
+        self.on_renderer_message_from(tab, renderer, msg);
+    }
+
+    /// A message from `renderer` belonging to `tab`, on the UI thread.
+    pub fn on_renderer_message_from(
+        &mut self,
+        tab: TabId,
+        renderer: RendererId,
+        msg: &RendererHostMsg,
+    ) {
         let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) else {
             return;
         };
-        contents.on_renderer_message(hosts, msg);
+        contents.on_renderer_message_from(hosts, renderer, msg);
         let opened = contents.take_opened();
         let new_windows = contents.take_new_windows();
         let initiated_elsewhere = contents.take_initiated_elsewhere();

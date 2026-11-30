@@ -1567,6 +1567,8 @@ impl RenderThread {
                 devtools_frame_token,
                 page,
                 is_main_frame,
+                parent: _,
+                replication: _,
                 frame_sink_id,
                 visual_properties,
                 hidden,
@@ -1586,6 +1588,12 @@ impl RenderThread {
             RendererMsg::DestroyLocalRoot { local_root } => {
                 self.handle_destroy_local_root(local_root);
             }
+            RendererMsg::CreateRemoteFrame { .. }
+            | RendererMsg::SwapLocalToRemote { .. }
+            | RendererMsg::SwapRemoteToLocal { .. }
+            | RendererMsg::DeleteRemoteFrame { .. }
+            | RendererMsg::DidUpdateReplicationState { .. }
+            | RendererMsg::ChildFrameCrashed { .. } => {}
             RendererMsg::CommitNavigation {
                 frame,
                 loader,
@@ -1651,7 +1659,9 @@ impl RenderThread {
                 }
             }
             RendererMsg::NavigationDropped { frame, id } => {
-                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                if let Some(frame) = frame.as_local()
+                    && let Some(mut active) = local_root.and_then(|r| self.active_root(r))
+                {
                     active.navigation_dropped(frame, id);
                 }
             }

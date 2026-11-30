@@ -8,15 +8,21 @@ use site::Site;
 
 use crate::frame_tree::CommittedOrigin;
 
-/// The site a document is of, for which renderer it goes in (Chromium's
-/// `SiteInfo`): a renderer holds one site's documents alone.
+/// The site (or origin, when origin-keyed) a document is of, for which
+/// renderer it goes in (Chromium's `SiteInfo`): a renderer holds one site's
+/// (or one origin's) documents alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SiteInfo {
-    /// A web page's: the scheme and registrable domain of its URL's
-    /// origin (`site::Site`). One of an opaque origin (a `data:` URL, a
-    /// `blob:null/…` one, one that doesn't parse) is the same as no other,
-    /// itself not either once it is made again.
-    Web(Site),
+    /// A web page's: the scheme and registrable domain of its URL's origin
+    /// (`site::Site`), optionally narrowed to a single tuple `origin` for
+    /// origin-keyed process isolation (Chromium's `is_origin_keyed_`). One of
+    /// an opaque origin (a `data:` URL, a `blob:null/…` one, one that doesn't
+    /// parse) has `origin: None` and is the same as no other, itself not
+    /// either once it is made again.
+    Web {
+        site: Site,
+        origin: Option<url::Origin>,
+    },
     /// Every `file:` URL's, as one (Chromium's `SiteInfo` gives them the
     /// one site `file:`): a renderer that may read local files may ask the
     /// browser for any, so two in two renderers keep nothing apart.
@@ -27,21 +33,82 @@ pub(crate) enum SiteInfo {
 }
 
 impl SiteInfo {
-    /// The site of a document at `url`, committed with `origin`: whose its
-    /// content is (Chromium's `SiteInfo`, an `about:blank`'s by its origin,
-    /// as `GetPossiblyOverriddenOriginFromUrl` has it). An `about:blank` of
-    /// its initiator's origin is that origin's site (a local file's, the
-    /// local files'); one of an opaque origin is empty, no one's, and has
-    /// none: it goes in whatever renderer the tab has. An error page is its
-    /// URL's, where it failed to go: its content is the browser's.
+    /// An origin-keyed web `SiteInfo` for `origin` (when `origin` is a tuple
+    /// origin; an opaque origin is already unique by its opaque `Site`).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "origin-keyed SiteInfo reserved for Origin-Agent-Cluster ?1"
+        )
+    )]
+    pub(crate) fn for_origin(origin: url::Origin) -> Self {
+        let site = Site::of(&origin);
+        let origin = origin.is_tuple().then_some(origin);
+        Self::Web { site, origin }
+    }
+
+    /// The site of a main-frame document at `url`, committed with `origin`:
+    /// whose its content is (Chromium's `SiteInfo`, an `about:blank`'s by its
+    /// origin, as `GetPossiblyOverriddenOriginFromUrl` has it). An
+    /// `about:blank` of its initiator's origin is that origin's site (a local
+    /// file's, the local files'); one of an opaque origin is empty, no one's,
+    /// and has none: it goes in whatever renderer the tab has. An error page
+    /// is its URL's, where it failed to go: its content is the browser's.
     pub(crate) fn of_document(url: &str, origin: &CommittedOrigin) -> Option<Self> {
         if crate::loader::about_path(url) == Some("blank") {
             return match &origin.origin {
-                tuple @ url::Origin::Tuple(..) => Some(Self::Web(Site::of(tuple))),
+                tuple @ url::Origin::Tuple(..) => Some(Self::Web {
+                    site: Site::of(tuple),
+                    origin: None,
+                }),
                 url::Origin::Opaque(_) => origin.local.then_some(Self::File),
             };
         }
         Self::of_url(url)
+    }
+
+    /// The site of a child-frame document at `url`, committed with `origin`,
+    /// under `--site-per-process` (Chromium's `ShouldAssignSiteForURL` for
+    /// subframes):
+    ///
+    /// - `about:srcdoc` stays in its parent's `SiteInstance` (`None`).
+    /// - `about:blank` follows its committed origin (initial: parent's;
+    ///   explicit navigation: initiator's; opaque: stays in place).
+    /// - `data:` and opaque `blob:null/…` stay in their parent/initiator's
+    ///   `SiteInstance` (`None`) rather than spawning a process per inline
+    ///   data iframe.
+    /// - Non-opaque `http:`/`https:`/`blob:https://…`/`file:`, error pages,
+    ///   and cross-site sandboxed iframes follow their URL's site.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into WebContents::commit for cross-process subframes"
+        )
+    )]
+    pub(crate) fn of_subframe(url: &str, origin: &CommittedOrigin) -> Option<Self> {
+        if let Some(path) = crate::loader::about_path(url) {
+            return match path {
+                "blank" => Self::of_document(url, origin),
+                "srcdoc" => None,
+                _ => Some(Self::BuiltIn(path.to_owned())),
+            };
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return None;
+        };
+        if parsed.scheme() == "file" {
+            return Some(Self::File);
+        }
+        let url_origin = parsed.origin();
+        if !url_origin.is_tuple() {
+            return None;
+        }
+        Some(Self::Web {
+            site: Site::of(&url_origin),
+            origin: None,
+        })
     }
 
     /// The site of a document at `url` (`about:blank` aside, which goes by
@@ -51,22 +118,27 @@ impl SiteInfo {
             return (path != "blank").then(|| Self::BuiltIn(path.to_owned()));
         }
         let Ok(parsed) = url::Url::parse(url) else {
-            return Some(Self::Web(Site::of(&url::Origin::new_opaque())));
+            return Some(Self::Web {
+                site: Site::of(&url::Origin::new_opaque()),
+                origin: None,
+            });
         };
         if parsed.scheme() == "file" {
             return Some(Self::File);
         }
-        Some(Self::Web(Site::of_url(&parsed)))
+        Some(Self::Web {
+            site: Site::of_url(&parsed),
+            origin: None,
+        })
     }
 }
 
 /// Whether a renderer locked to `lock` (none yet: the one a tab was made
-/// with, which takes the first site it is given) takes a main frame's
-/// document of `site` (`SiteInfo::of_document`): one of no site, or of its
-/// own. One it doesn't goes in a new renderer, and is a bad message where
+/// with, which takes the first site it is given) takes a document of `site`
+/// (`SiteInfo::of_document` / `SiteInfo::of_subframe`): one of no site, or of
+/// its own. One it doesn't goes in a new renderer, and is a bad message where
 /// it comes anyway: whether to swap and the lock's check are the one
-/// comparison, so the browser never sends a document where it would
-/// refuse it.
+/// comparison, so the browser never sends a document where it would refuse it.
 pub(crate) fn admits(lock: Option<&SiteInfo>, site: Option<&SiteInfo>) -> bool {
     match (lock, site) {
         (Some(lock), Some(site)) => lock == site,
@@ -77,7 +149,7 @@ pub(crate) fn admits(lock: Option<&SiteInfo>, site: Option<&SiteInfo>) -> bool {
 /// Whether a renderer locked to `lock` may be given what goes by the
 /// top-level site `top` (serialized; none for an opaque one): a loader's,
 /// a storage area's (Chromium's process lock's jail check, by the
-/// top-level site while out-of-process frames aren't). An opaque one's
+/// top-level site while out-of-process frames are off). An opaque one's
 /// any renderer may: under it there are no cookies (no site for cookies)
 /// and its frames' storage is under that opaque site alone, no other
 /// renderer's. Else the renderer's lock is to be that site: not a local
@@ -88,7 +160,37 @@ pub(crate) fn allows(lock: Option<&SiteInfo>, top: Option<&str>) -> bool {
     let Some(top) = top else {
         return true;
     };
-    matches!(lock, Some(SiteInfo::Web(site)) if !site.is_opaque() && site.serialize() == top)
+    matches!(
+        lock,
+        Some(SiteInfo::Web { site, .. }) if !site.is_opaque() && site.serialize() == top
+    )
+}
+
+/// Whether a renderer locked to `lock` may access data (subresource loader,
+/// cookies, storage area, same-process popup) for a frame whose own document
+/// origin is `origin` (Chromium's
+/// `ChildProcessSecurityPolicyImpl::CanAccessDataForOrigin` under
+/// `--site-per-process`).
+///
+/// - An opaque origin is allowed in any renderer (no cookies; storage is
+///   partitioned under that unique opaque nonce).
+/// - A tuple origin requires a web lock whose site matches `Site::of(origin)`;
+///   if the lock is origin-keyed (`origin: Some(locked)`), the exact tuple
+///   origin must also match.
+pub(crate) fn allows_origin(lock: Option<&SiteInfo>, origin: &url::Origin) -> bool {
+    if !origin.is_tuple() {
+        return true;
+    }
+    let requested_site = Site::of(origin);
+    match lock {
+        Some(SiteInfo::Web {
+            site,
+            origin: locked_origin,
+        }) if !site.is_opaque() && *site == requested_site => {
+            locked_origin.as_ref().is_none_or(|locked| locked == origin)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -213,5 +315,118 @@ mod tests {
         }
         // An opaque lock's serialization is no site's.
         assert!(!allows(site("data:,").as_ref(), Some("null")));
+    }
+
+    #[test]
+    fn allows_origin_enforces_frame_site_and_optional_origin_keying() {
+        let a_origin = url::Url::parse("https://a.example/p").unwrap().origin();
+        let sub_origin = url::Url::parse("https://sub.a.example:8443/")
+            .unwrap()
+            .origin();
+        let http_origin = url::Url::parse("http://a.example/").unwrap().origin();
+        let b_origin = url::Url::parse("https://b.example/").unwrap().origin();
+        let opaque = url::Origin::new_opaque();
+
+        let site_a = site("https://a.example/");
+        let origin_sub = Some(SiteInfo::for_origin(sub_origin.clone()));
+        let opaque_lock = site("data:,");
+
+        // Opaque origins are admitted by any lock (including unlocked).
+        for lock in [
+            None,
+            site_a.as_ref(),
+            origin_sub.as_ref(),
+            Some(&SiteInfo::File),
+            site("about:demo").as_ref(),
+            opaque_lock.as_ref(),
+        ] {
+            assert!(allows_origin(lock, &opaque), "{lock:?}");
+        }
+
+        // Site-keyed lock admits same-site tuple origins (including subdomains/ports)
+        // and rejects unlocked, other-scheme, other-site, File, BuiltIn, and opaque locks.
+        assert!(allows_origin(site_a.as_ref(), &a_origin));
+        assert!(allows_origin(site_a.as_ref(), &sub_origin));
+        assert!(!allows_origin(site_a.as_ref(), &http_origin));
+        assert!(!allows_origin(site_a.as_ref(), &b_origin));
+        for lock in [
+            None,
+            site("https://b.example/").as_ref(),
+            site("http://a.example/").as_ref(),
+            Some(&SiteInfo::File),
+            site("about:demo").as_ref(),
+            opaque_lock.as_ref(),
+        ] {
+            assert!(!allows_origin(lock, &a_origin), "{lock:?}");
+        }
+
+        // Origin-keyed lock admits only the exact tuple origin, not same-site siblings.
+        assert!(allows_origin(origin_sub.as_ref(), &sub_origin));
+        assert!(!allows_origin(origin_sub.as_ref(), &a_origin));
+        assert!(!allows_origin(
+            origin_sub.as_ref(),
+            &url::Url::parse("https://sub.a.example/").unwrap().origin()
+        ));
+        assert!(!admits(site_a.as_ref(), origin_sub.as_ref()));
+        assert!(admits(origin_sub.as_ref(), origin_sub.as_ref()));
+
+        // Opaque `for_origin` produces an opaque web lock that admits no tuple origin.
+        let opaque_for_origin = SiteInfo::for_origin(url::Origin::new_opaque());
+        assert!(!allows_origin(Some(&opaque_for_origin), &a_origin));
+    }
+
+    #[test]
+    fn subframe_site_assignment_follows_chromium_rules() {
+        let a = origin("https://a.example/");
+        let b = origin("https://b.example/");
+        let opaque = CommittedOrigin::opaque();
+
+        // `about:srcdoc` stays in parent's process.
+        assert_eq!(SiteInfo::of_subframe("about:srcdoc", &a), None);
+        assert_eq!(SiteInfo::of_subframe("about:srcdoc", &opaque), None);
+
+        // `about:blank` follows its committed origin (initial: parent; explicit: initiator).
+        assert_eq!(
+            SiteInfo::of_subframe("about:blank", &a),
+            site("https://a.example/")
+        );
+        assert_eq!(
+            SiteInfo::of_subframe("about:blank", &b),
+            site("https://b.example/")
+        );
+        assert_eq!(
+            SiteInfo::of_subframe("about:blank", &origin("file:///a.html")),
+            Some(SiteInfo::File)
+        );
+        assert_eq!(SiteInfo::of_subframe("about:blank", &opaque), None);
+
+        // `data:` and opaque `blob:null/...` stay in parent/initiator process.
+        assert_eq!(SiteInfo::of_subframe("data:text/html,hi", &opaque), None);
+        assert_eq!(SiteInfo::of_subframe("blob:null/0", &opaque), None);
+        assert_eq!(SiteInfo::of_subframe("not a url", &opaque), None);
+
+        // Tuple-origin web URLs, blob URLs with tuple origin, error pages, sandboxed
+        // cross-site iframes, file:, and built-in pages follow their URL's site.
+        assert_eq!(
+            SiteInfo::of_subframe("https://b.example/frame", &b),
+            site("https://b.example/")
+        );
+        assert_eq!(
+            SiteInfo::of_subframe("blob:https://b.example/0", &b),
+            site("https://b.example/")
+        );
+        // Error page or sandboxed iframe (opaque committed origin, cross-site URL).
+        assert_eq!(
+            SiteInfo::of_subframe("https://b.example/blocked", &opaque),
+            site("https://b.example/")
+        );
+        assert_eq!(
+            SiteInfo::of_subframe("file:///tmp/x.html", &origin("file:///tmp/x.html")),
+            Some(SiteInfo::File)
+        );
+        assert_eq!(
+            SiteInfo::of_subframe("about:demo", &opaque),
+            Some(SiteInfo::BuiltIn("demo".to_owned()))
+        );
     }
 }

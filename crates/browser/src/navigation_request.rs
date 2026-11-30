@@ -5,18 +5,31 @@
 use bytes::Bytes;
 use ipc::data_pipe::Consumer;
 use net::LoadHandle;
+use protocol::FrameToken;
 use protocol::network::{CompletionStatus, NetError, NetErrorCode, ResponseHead};
 use protocol::renderer::RedirectHop;
 
 use crate::cross_origin_opener_policy::CrossOriginOpenerPolicyStatus;
-use crate::render_process_host::{CommitParams, LoadCompleter};
+use crate::render_process_host::{CommitParams, LoadCompleter, RendererHandle, RendererId};
+
+/// Which renderer asked for a navigation (`BeginNavigation`), the token
+/// (`Local` or `Remote`) that renderer used for the target frame, its own
+/// per-renderer `begin_id`, and a handle back to the requesting local root so
+/// `NavigationDropped` reaches the exact requester even across processes.
+#[derive(Clone)]
+pub(crate) struct BeginSource {
+    pub(crate) renderer: RendererId,
+    pub(crate) frame: FrameToken,
+    pub(crate) id: u64,
+    pub(crate) handle: RendererHandle,
+}
 
 /// A navigation loading: what the browser's navigation `id` is, the
-/// renderer's number for it if the renderer asked for it (`begin_id`),
+/// renderer's number for it if the renderer asked for it (`begin`),
 /// and its load.
 pub(crate) struct NavigationRequest {
     pub(crate) id: u64,
-    pub(crate) begin_id: Option<u64>,
+    pub(crate) begin: Option<BeginSource>,
     pub(crate) url: String,
     /// The redirects it followed, for Navigation Timing.
     pub(crate) redirects: Vec<RedirectHop>,

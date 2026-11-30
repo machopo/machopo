@@ -21,5 +21,6 @@ mod profile;
 mod renderer_gone;
 mod renderer_message_fuzz;
 mod renderer_process;
+mod site_per_process;
 mod visible_url;
 mod window_open;
