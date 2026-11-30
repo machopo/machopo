@@ -5460,7 +5460,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         // A parent not there, a token in use, a frame not there gone, the
         // main frame gone, a navigation of or by a frame not there, a new
         // tab or a traversal by one: each to the renderer of the time.
-        let bads: [fn(LocalFrameToken, LocalFrameToken) -> RendererHostMsg; 19] = [
+        let bads: [fn(LocalFrameToken, LocalFrameToken) -> RendererHostMsg; 20] = [
             |_, _| RendererHostMsg::DidCreateChildFrame {
                 parent: LocalFrameToken([0xEE; 16]),
                 frame: LocalFrameToken([0xEF; 16]),
@@ -5479,7 +5479,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                 frame: LocalFrameToken([0xEE; 16]),
             },
             |main, _| RendererHostMsg::DidDetachFrame { frame: main },
-            // A navigation of a frame not there, or asked by one.
+            // A navigation of a frame not there (an unknown initiator may live
+            // in another tab of the same renderer; `BrowserView` checks that).
             |main, _| RendererHostMsg::BeginNavigation {
                 frame: LocalFrameToken([0xEE; 16]),
                 initiator: main,
@@ -5490,15 +5491,18 @@ document.querySelector('base').setAttribute('href', '/later/');
                 load_flags: Default::default(),
                 has_user_activation: false,
             },
-            |main, _| RendererHostMsg::BeginNavigation {
-                frame: main,
-                initiator: LocalFrameToken([0xEE; 16]),
-                id: 1,
-                kind: BeginNavigationKind::Reload,
-                devtools_initiator: None,
-                history_in_new_child_frame: false,
-                load_flags: Default::default(),
-                has_user_activation: false,
+            // A new window asked by a frame not there, or a name change on one.
+            |_, _| RendererHostMsg::CreateNewWindow {
+                request_id: 1,
+                opener: LocalFrameToken([0xEE; 16]),
+                url: "https://a.test/".into(),
+                name: String::new(),
+                user_gesture: true,
+                noopener: false,
+            },
+            |_, _| RendererHostMsg::DidChangeName {
+                frame: LocalFrameToken([0xEE; 16]),
+                name: "x".into(),
             },
             // A new tab asked by a frame not there.
             |_, _| RendererHostMsg::OpenUrl {

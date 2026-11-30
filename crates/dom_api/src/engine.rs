@@ -220,6 +220,16 @@ pub trait FrameClient {
     /// (`FrameRequest::Navigate` without one).
     fn navigate_child(&mut self, asked: &ChildNavigationAsked<'_>, dom: &dom::Dom) -> Option<u64>;
 
+    /// Script in frame `asked.opener` opens a new window (`window.open`
+    /// with a target no window has; Blink's `ChromeClient::CreateWindow`,
+    /// content's `RenderFrameImpl::CreateNewWindow`, which asks the browser
+    /// and waits): what the host made of it, the clients of a page/local root
+    /// the engine makes now if it opened in this renderer. Blocked by default.
+    fn create_new_window(&mut self, asked: &NewWindowAsked<'_>) -> NewWindow {
+        let _ = asked;
+        NewWindow::Blocked
+    }
+
     /// Child frame `frame` navigated to a `javascript:` URL
     /// (`NavigationHere::JavaScript`), booked on it: the host commits an
     /// empty document in it in a task of its own, as a response's would
@@ -229,6 +239,52 @@ pub trait FrameClient {
     fn commit_here(&mut self, frame: crate::LocalFrameToken) {
         let _ = frame;
     }
+}
+
+/// A new window script asked for (`FrameClient::create_new_window`).
+#[derive(Debug, Clone, Copy)]
+pub struct NewWindowAsked<'a> {
+    /// The frame whose script opened it.
+    pub opener: crate::LocalFrameToken,
+    /// What it is to navigate to (empty: it stays at its initial
+    /// `about:blank`), its name.
+    pub url: &'a str,
+    pub name: &'a str,
+    /// The opener's window has transient activation, which is consumed if
+    /// it opens; without it the popup blocker blocks it.
+    pub user_gesture: bool,
+    /// It opens with no opener, in a browsing context group of its own
+    /// (`noopener`, `noreferrer`).
+    pub noopener: bool,
+}
+
+/// What became of a new window script asked for.
+pub enum NewWindow {
+    /// None opened (the popup blocker, or no tab could be made).
+    Blocked,
+    /// It opened elsewhere, noopener: script gets no window.
+    Ignored,
+    /// It opened in this renderer: the engine makes its page and local root
+    /// now, with the tokens and clients its host gives it, its initial
+    /// `about:blank` of the opener's document's origin, focused or `hidden`
+    /// as the page is.
+    Opened(Box<OpenedPage>),
+}
+
+/// The page and local root a new window opened in this renderer is
+/// (`NewWindow::Opened`).
+pub struct OpenedPage {
+    pub local_token: crate::LocalFrameToken,
+    pub devtools_token: crate::DevToolsFrameToken,
+    pub frame_client: Box<dyn FrameClient>,
+    pub load_sink: Box<dyn LoadSink>,
+    pub storage_host: Box<dyn crate::StorageHost>,
+    /// Dedicated Browser loader registered for the initial `about:blank`
+    /// document (for `fetch()`, `document.cookie`, and `blob:` URLs before
+    /// the first `CommitNavigation`).
+    pub initial_loader: Option<u64>,
+    pub focused: bool,
+    pub hidden: bool,
 }
 
 /// A child frame made for an iframe, as the engine tells its host's
@@ -625,6 +681,17 @@ impl<'a> EngineLocalRoot<'a> {
     /// This local root's V8 inspector context group id, if the engine has one.
     pub fn context_group(&mut self) -> Option<i32> {
         self.engine.local_root_context_group(self.root)
+    }
+
+    /// This local root's active document, if one has been created.
+    pub fn document(&mut self) -> Option<NodeRoot> {
+        self.engine.local_root_document(self.root)
+    }
+
+    /// What `testRunner.reportHarnessResults` was given from this local root
+    /// since last asked (web tests only).
+    pub fn take_harness_results(&mut self) -> Option<String> {
+        self.engine.local_root_take_harness_results(self.root)
     }
 }
 
@@ -1311,6 +1378,26 @@ pub trait ScriptEngine: ParserHost {
     /// What `testRunner.reportHarnessResults` was given since the last
     /// ask, if anything (web tests only).
     fn take_harness_results(&mut self) -> Option<String>;
+
+    /// `take_harness_results`, of local root `root`: each tab's results stay
+    /// isolated when multiple pages share one renderer.
+    fn local_root_take_harness_results(&mut self, root: crate::FrameId) -> Option<String> {
+        let _ = root;
+        self.take_harness_results()
+    }
+
+    /// Local root `root`'s active document now, if one has been created.
+    fn local_root_document(&mut self, root: crate::FrameId) -> Option<NodeRoot> {
+        let _ = root;
+        None
+    }
+
+    /// Sets `frame`'s active window's browsing context name (`window.name`)
+    /// from the browser's `CommitNavigation.frame_name` (when committing the
+    /// first document in a new renderer after a process swap).
+    fn set_frame_name(&mut self, frame: crate::FrameId, name: &str) {
+        let _ = (frame, name);
+    }
 
     /// What starts the dedicated workers its realms make and carries what
     /// goes to them (`new Worker()` throws `NotSupportedError` without

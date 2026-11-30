@@ -343,11 +343,13 @@ impl ActiveRoot<'_> {
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
         script_engine: ScriptEngineKind,
+        frame_name: Option<&str>,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
         let document_id = crate::frame_view::next_document_id();
         let wasm = self.thread.script_engine.wasm_engine.is_some()
             && script_engine == ScriptEngineKind::Wasm;
+        let had_document = self.root.render_frames.top_document().is_some();
         let previous = self.top_document_url();
         let top = self
             .root
@@ -406,6 +408,14 @@ impl ActiveRoot<'_> {
         let document = engine
             .create_sandboxed_window(top, document_url.as_str(), origin, sandbox)
             .expect("the top-level frame is the engine's");
+        // Carry the browser's `FrameTreeNode` name across a process swap (when
+        // this local root has not shown a document yet). Same-process
+        // navigations preserve `window.name` in the engine directly so a
+        // script write after `location = ...` is not overwritten by an older
+        // `CommitNavigation`.
+        if !had_document && let Some(name) = frame_name {
+            engine.set_frame_name(top, name);
+        }
         // Its loading: its body decoded as its start says, and parsed.
         let loading = dom_api::DocumentLoader::new(
             engine.dom_mut(),
@@ -528,6 +538,59 @@ impl ActiveRoot<'_> {
         self.start_new_content_rendering_timeout();
         self.root.activation_told = false;
         self.start_body(top, start);
+    }
+
+    /// Attaches a `Frame` layout and `FrameDocument` to the initial
+    /// `about:blank` document already created synchronously in the engine by
+    /// `window.open()` (`RenderThread::adopt_opened_roots`).
+    pub(super) fn show_initial_document(&mut self) {
+        let (Some(top), Some(engine)) = (self.root.root_frame, self.engine.as_mut()) else {
+            return;
+        };
+        let Some(document) = engine.local_root(top).and_then(|mut lr| lr.document()) else {
+            return;
+        };
+        let node = engine.dom_mut().read(|cx| cx.node_id(document.get(cx.gc)));
+        let document_id = crate::frame_view::next_document_id();
+        let view = FrameView::new(
+            document.clone(),
+            node,
+            document_id,
+            self.thread.system_colors,
+        );
+        let Some(mut lr) = engine.local_root(top) else {
+            return;
+        };
+        match lr
+            .dom_and_layout()
+            .1
+            .and_then(|layout| layout.as_any_mut().downcast_mut::<Frame>())
+        {
+            Some(frame) => frame.show(view, node),
+            None => {
+                let widget = self
+                    .root
+                    .widget
+                    .take()
+                    .expect("the local root's widget, before any frame");
+                let frame = Frame::new(view, node, Rc::clone(&self.thread.shared), widget);
+                lr.set_layout(Box::new(frame));
+            }
+        }
+        lr.set_input_monitor(Box::new(PendingUserInputMonitor::new(
+            self.root.pending_input.clone(),
+            document_id,
+            node,
+        )));
+        self.root.dom_agent.document_committed(node);
+        self.set_viewport();
+        self.root.frames_changed = true;
+        let mut initial =
+            FrameDocument::new(top, "text/html", Rc::from(""), document, encoding_rs::UTF_8);
+        initial.initial = true;
+        initial.load_told = true;
+        self.root.render_frames.commit_top(top, initial);
+        self.request_main_frame();
     }
 
     /// Tells the browser once the top-level document's window has sticky
@@ -3202,17 +3265,23 @@ impl ActiveRoot<'_> {
     /// The DOM's document's testharness results, once its page
     /// reported them (web tests only).
     pub(super) fn send_harness_results(&mut self) {
-        let (Some(engine), Some(next)) =
-            (self.engine.as_mut(), self.root.render_frames.top_document())
-        else {
+        let (Some(engine), Some(top), Some(next)) = (
+            self.engine.as_mut(),
+            self.root.root_frame,
+            self.root.render_frames.top_document(),
+        ) else {
             return;
         };
-        if let Some(results) = engine.take_harness_results() {
+        let navigation_id = next.navigation_id;
+        if let Some(results) = engine
+            .local_root(top)
+            .and_then(|mut lr| lr.take_harness_results())
+        {
             let _ = self
                 .root
                 .to_browser
                 .send(RendererHostMsg::TestharnessResults {
-                    navigation_id: next.navigation_id,
+                    navigation_id,
                     results,
                 });
         }
@@ -3381,6 +3450,7 @@ impl RenderThread {
     }
 
     fn after_dom_tasks(&mut self) {
+        self.adopt_opened_roots();
         self.send_harness_results();
         self.for_each_root(|active| {
             active.finish_loads();
@@ -3454,20 +3524,25 @@ impl RenderThread {
     }
 
     pub(super) fn send_harness_results(&mut self) {
+        self.adopt_opened_roots();
         let Some(engine) = &mut self.engine else {
             return;
         };
-        let Some(results) = engine.take_harness_results() else {
-            return;
-        };
         for root in &self.local_roots {
-            if let Some(next) = root.render_frames.top_document() {
-                let _ = root.to_browser.send(RendererHostMsg::TestharnessResults {
-                    navigation_id: next.navigation_id,
-                    results,
-                });
-                return;
-            }
+            let (Some(top), Some(next)) = (root.root_frame, root.render_frames.top_document())
+            else {
+                continue;
+            };
+            let Some(results) = engine
+                .local_root(top)
+                .and_then(|mut lr| lr.take_harness_results())
+            else {
+                continue;
+            };
+            let _ = root.to_browser.send(RendererHostMsg::TestharnessResults {
+                navigation_id: next.navigation_id,
+                results,
+            });
         }
     }
 
@@ -3699,6 +3774,9 @@ pub(super) struct RendererFrameClient {
     /// (`OwnHistoryEntries`): one more as a navigation within a document
     /// that adds one is sent.
     pub(super) own_history_entries: super::OwnHistoryEntries,
+    /// Shared factory for synchronous `window.open()` local roots created
+    /// inside script calls.
+    pub(super) opened_roots: Rc<super::OpenedRootFactory>,
 }
 
 /// The engine's child frames told to the browser as they are made and go,
@@ -3892,6 +3970,15 @@ impl dom_api::FrameClient for RendererFrameClient {
                 }
                 return None;
             }
+            FrameNavigation::Name(name) => {
+                if let Some(frame) = asked.frame {
+                    let _ = self.to_browser.send(RendererHostMsg::DidChangeName {
+                        frame,
+                        name: name.clone(),
+                    });
+                }
+                return None;
+            }
         };
         // A reload is the frame's own.
         let initiator = match kind {
@@ -3927,6 +4014,57 @@ impl dom_api::FrameClient for RendererFrameClient {
     fn commit_here(&mut self, frame: LocalFrameToken) {
         self.scheduler
             .post_internal(InternalTask::ChildCommit(self.local_root, frame));
+    }
+
+    fn create_new_window(&mut self, asked: &dom_api::NewWindowAsked<'_>) -> dom_api::NewWindow {
+        use protocol::renderer::{CreateNewWindowReply, RendererMsg};
+        let reply = self
+            .scheduler
+            .sync_call_of(Some(self.local_root), |request_id| {
+                let _ = self.to_browser.send(RendererHostMsg::CreateNewWindow {
+                    request_id,
+                    opener: asked.opener,
+                    url: asked.url.to_owned(),
+                    name: asked.name.to_owned(),
+                    user_gesture: asked.user_gesture,
+                    noopener: asked.noopener,
+                });
+            });
+        match reply {
+            Some(RendererMsg::NewWindowCreated {
+                reply:
+                    CreateNewWindowReply::Created {
+                        page,
+                        local_root,
+                        devtools_frame_token,
+                        frame_sink_id,
+                        visual_properties,
+                        hidden,
+                        focused,
+                        initial_loader,
+                    },
+                ..
+            }) => dom_api::NewWindow::Opened(Box::new(self.opened_roots.create_opened_page(
+                page,
+                local_root,
+                devtools_frame_token,
+                frame_sink_id,
+                visual_properties,
+                hidden,
+                focused,
+                initial_loader,
+            ))),
+            Some(RendererMsg::NewWindowCreated {
+                reply: CreateNewWindowReply::Ignored,
+                ..
+            }) => dom_api::NewWindow::Ignored,
+            Some(RendererMsg::NewWindowCreated {
+                reply: CreateNewWindowReply::Blocked,
+                ..
+            })
+            | Some(_)
+            | None => dom_api::NewWindow::Blocked,
+        }
     }
 
     fn navigate_child(

@@ -546,6 +546,24 @@ pub trait ScriptFront: Front {
         unreachable!("a front end binding `isInputPending` asks the engine's monitor")
     }
 
+    /// `ScriptHost::related_top_documents`, for `window.open`: none of a
+    /// front end with no pages.
+    fn related_top_documents(&mut self, document: &NodeRoot) -> Vec<NodeRoot> {
+        let _ = document;
+        Vec::new()
+    }
+
+    /// `ScriptHost::open_window`, for `window.open`: blocked by a front
+    /// end with no pages.
+    fn open_window(
+        &mut self,
+        opener: &NodeRoot,
+        asked: &crate::frame::WindowOpen<'_>,
+    ) -> crate::frame::OpenedWindow {
+        let _ = (opener, asked);
+        crate::frame::OpenedWindow::Blocked
+    }
+
     /// `ScriptHost::open_storage_area`, for `localStorage` and
     /// `sessionStorage`.
     fn open_storage_area(
@@ -2045,6 +2063,32 @@ pub trait ScriptHost {
         let _ = (document, root);
     }
 
+    /// The top-level documents of the pages a name `document`'s may find
+    /// (HTML's browsing context group; Blink's `Page::RelatedPages`): those
+    /// script opened from its page and the one that opened it, theirs in
+    /// turn; not its own. None for a host with one page (by default).
+    fn related_top_documents(&mut self, document: &dom::NodeRoot) -> Vec<dom::NodeRoot> {
+        let _ = document;
+        Vec::new()
+    }
+
+    /// HTML's window open steps' new top-level traversable, which script
+    /// of `opener` (a document) asks for (`window.open` with a target no
+    /// window has): the host asks its browser (Blink's `CreateNewWindow`)
+    /// and, if it opened here, makes a page and local root whose main
+    /// frame's realm's global is a window of a new, empty HTML document
+    /// (its initial `about:blank`, of `opener`'s origin, which the caller
+    /// fills), its opener `opener`'s window. Blocked for a host with no
+    /// pages (by default).
+    fn open_window(
+        &mut self,
+        opener: &dom::NodeRoot,
+        asked: &crate::frame::WindowOpen<'_>,
+    ) -> crate::frame::OpenedWindow {
+        let _ = (opener, asked);
+        crate::frame::OpenedWindow::Blocked
+    }
+
     /// HTML's "create a new child navigable" for iframe `owner`: a new
     /// browsing context, the child of the one `owner`'s document is shown
     /// in, whose realm's global is a window of a new, empty HTML document
@@ -2556,6 +2600,18 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         self.0.open_storage_area(document, kind)
     }
 
+    fn open_window(
+        &mut self,
+        opener: &NodeRoot,
+        asked: &crate::frame::WindowOpen<'_>,
+    ) -> crate::frame::OpenedWindow {
+        self.0.open_window(opener, asked)
+    }
+
+    fn related_top_documents(&mut self, document: &NodeRoot) -> Vec<NodeRoot> {
+        self.0.related_top_documents(document)
+    }
+
     fn cookie_call(
         &mut self,
         document: &NodeRoot,
@@ -2624,6 +2680,21 @@ impl<'gc> Unroot<'gc, Option<NodeRef<'gc>>> for Option<NodeRoot> {
 impl<'gc> Unroot<'gc, Option<Gc<'gc, dom::Storage>>> for Option<Persistent<dom::Storage>> {
     fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<Gc<'gc, dom::Storage>> {
         self.map(|storage| storage.get(cx.gc))
+    }
+}
+
+impl<'gc> Unroot<'gc, Option<Gc<'gc, dom::Window>>> for Option<Persistent<dom::Window>> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<Gc<'gc, dom::Window>> {
+        self.map(|window| window.get(cx.gc))
+    }
+}
+
+/// An optional string argument of a member that calls script: a copy.
+impl<'gc> Root<'gc> for Option<&str> {
+    type Rooted = Option<String>;
+
+    fn root(self, _: &ApiCx<'_, 'gc>) -> Option<String> {
+        self.map(str::to_owned)
     }
 }
 

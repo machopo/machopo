@@ -16,6 +16,7 @@ use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, Targe
 pub use protocol::{DevToolsFrameToken, LocalFrameToken};
 
 use crate::ScriptHost;
+use elise::Persistent;
 
 /// A browsing context's number, the engine's and its host's: the window
 /// its realm has changes as it navigates, the number stays. Outside the
@@ -377,16 +378,7 @@ fn create_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) -> Option
     let document = host.create_child_window(&owner)?;
     host.mutate(|cx| {
         let document = document.get(cx.gc);
-        cx.set_quirks_mode(document, QuirksMode::Quirks);
-        let html = cx.create_element(document, QualName::html("html"));
-        let head = cx.create_element(document, QualName::html("head"));
-        let body = cx.create_element(document, QualName::html("body"));
-        cx.append_child(document, html)
-            .expect("an element goes in a new document");
-        cx.append_child(html, head)
-            .expect("an element goes in a new element");
-        cx.append_child(html, body)
-            .expect("an element goes in a new element");
+        fill_initial_about_blank(cx, document);
         cx.set_content_document(owner.get(cx.gc), Some(document));
     });
     Some(owner)
@@ -433,13 +425,17 @@ fn process_iframe_attributes<H: ScriptHost>(host: &mut H, owner: &NodeRoot, init
 /// URL is needed (a relative one never resolves to it from a document of
 /// another scheme).
 fn matches_about_blank(src: &str) -> bool {
-    url::Url::parse(src.trim()).is_ok_and(|url| {
-        url.scheme() == "about"
-            && url.path() == "blank"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.host().is_none()
-    })
+    url::Url::parse(src.trim()).is_ok_and(|url| url_matches_about_blank(&url))
+}
+
+/// URL's "matches about:blank": `about:blank`, with any query or
+/// fragment.
+fn url_matches_about_blank(url: &url::Url) -> bool {
+    url.scheme() == "about"
+        && url.path() == "blank"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host().is_none()
 }
 
 /// `contentDocument`: the iframe's content document, if it has a
@@ -522,6 +518,283 @@ pub(crate) fn frame_element<'gc>(
         .filter(|&owner| same_origin(cx, cx.document_of(owner), document)))
 }
 
+/// What `window.open` asks its host to open (`ScriptHost::open_window`).
+#[derive(Debug, Clone, Copy)]
+pub struct WindowOpen<'a> {
+    /// What it navigates to once made, resolved (empty: none, it stays
+    /// at its initial `about:blank`); its name.
+    pub url: &'a str,
+    pub name: &'a str,
+    /// The opener's window has transient activation (which is consumed
+    /// if it opens).
+    pub user_gesture: bool,
+    /// It has no opener (`noopener`, `noreferrer`).
+    pub noopener: bool,
+}
+
+/// What the host made of a new window (`ScriptHost::open_window`).
+pub enum OpenedWindow {
+    /// None opened (the popup blocker).
+    Blocked,
+    /// It opened elsewhere, with no opener.
+    Ignored,
+    /// It opened here: its initial `about:blank`, empty, in its realm.
+    Opened(dom::NodeRoot),
+}
+
+/// `window.open(url, target, features)` (HTML's window open steps; Blink's
+/// `LocalDOMWindow::open`): `url` resolved against `this`'s document's
+/// base URL (not one: `SyntaxError`; empty: `about:blank`, no
+/// navigation), `target` a window's name (`_blank` if missing or empty)
+/// chosen as a link's is (`chosen_document`); `features`' `noopener`
+/// and `noreferrer` (which implies it) are what it looks at. A window
+/// chosen navigates to `url`; else a new one opens (none from a document
+/// sandboxed without `allow-popups`), its host deciding (the popup
+/// blocker, without transient activation), and navigates to it; one
+/// that opens consumes the activation. Its window, or null: noopener,
+/// blocked, or of a document not fully active.
+pub(crate) fn open<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<dom::Window>,
+    url: String,
+    target: Option<String>,
+    features: String,
+) -> Result<Option<Persistent<dom::Window>>, crate::ApiError> {
+    let features = tokenize_features(&features);
+    let noreferrer = boolean_feature(&features, "noreferrer");
+    let noopener = noreferrer || boolean_feature(&features, "noopener");
+    let target = target.filter(|target| !target.is_empty());
+    let target = target.as_deref().unwrap_or("_blank");
+    let document = host.read(|cx| cx.root(cx.window_document(this.get(cx.gc))));
+    let related = host.related_top_documents(&document);
+    // The window it is chosen from, and what it navigates to.
+    let chosen = host.read(|cx| {
+        let window = this.get(cx.gc);
+        let document = document.get(cx.gc);
+        if !crate::history::is_fully_active(cx, document) {
+            return Ok::<_, crate::ApiError>(None);
+        }
+        let url = if url.is_empty() {
+            None
+        } else {
+            Some(cx.resolve_url(document, &url).ok_or_else(|| {
+                crate::ApiError::Dom(crate::DomException {
+                    name: crate::ExceptionName::Syntax,
+                    message: format!("Unable to open a window with invalid URL '{url}'."),
+                })
+            })?)
+        };
+        let related: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
+        let chosen = crate::hyperlink::chosen_document(cx, document, target, &related);
+        let user_gesture = cx.has_transient_activation(window);
+        Ok(Some((
+            chosen.map(|chosen| cx.root(chosen)),
+            url,
+            user_gesture,
+        )))
+    })?;
+    let Some((chosen, url, user_gesture)) = chosen else {
+        return Ok(None);
+    };
+    if let Some(chosen) = chosen {
+        // A window that is there navigates (HTML's: unless the URL is
+        // `about:blank` and it's new, which it isn't).
+        return Ok(host.mutate(|cx| {
+            let chosen = chosen.get(cx.gc);
+            if let Some(url) = url {
+                let by = dom::NavigationInitiator::Document(document.get(cx.gc));
+                crate::history::navigate(cx, chosen, url, false, by);
+            }
+            cx.window_of(chosen)
+                .filter(|_| !noopener)
+                .map(|window| elise::Persistent::new(cx.gc, window))
+        }));
+    }
+    let name = if target.eq_ignore_ascii_case("_blank") {
+        ""
+    } else {
+        target
+    };
+    Ok(open_new_window(
+        host,
+        &document,
+        url,
+        name,
+        user_gesture,
+        noopener,
+    ))
+}
+
+/// HTML's window open steps' new top-level traversable for `opener` (a
+/// document) to navigate to `url` (none: it stays at its initial
+/// `about:blank`, as it does for one that matches `about:blank`), named
+/// `name`: none from a document sandboxed without
+/// `allow-popups` (the console told); else its host decides (the popup
+/// blocker, without `user_gesture`: the opener's window's transient
+/// activation), and one that opens consumes the activation, its initial
+/// `about:blank` filled, navigating to `url`. Its window, if it opened
+/// here (not noopener).
+pub(crate) fn open_new_window<H: ScriptHost>(
+    host: &mut H,
+    opener: &NodeRoot,
+    url: Option<url::Url>,
+    name: &str,
+    user_gesture: bool,
+    noopener: bool,
+) -> Option<Persistent<dom::Window>> {
+    let target = url.as_ref().map_or("about:blank", url::Url::as_str);
+    if !host.mutate(|cx| may_open_window(cx, opener.get(cx.gc), target)) {
+        return None;
+    }
+    let opened = host.open_window(
+        opener,
+        &WindowOpen {
+            url: url.as_ref().map_or("", url::Url::as_str),
+            name,
+            user_gesture,
+            noopener,
+        },
+    );
+    let new_document = match opened {
+        OpenedWindow::Blocked => return None,
+        OpenedWindow::Ignored => None,
+        OpenedWindow::Opened(new_document) => Some(new_document),
+    };
+    host.mutate(|cx| {
+        consume_activation(cx, opener.get(cx.gc));
+        let new_document = new_document?.get(cx.gc);
+        fill_initial_about_blank(cx, new_document);
+        // HTML's: a new one to a URL that matches `about:blank` stays at
+        // its initial `about:blank`, no `load` fired (Blink commits it in
+        // place).
+        if let Some(url) = url.filter(|url| !url_matches_about_blank(url)) {
+            cx.request_navigation_from(
+                new_document,
+                dom::NavigationInitiator::Document(opener.get(cx.gc)),
+                dom::FrameNavigation::To {
+                    url: url.into(),
+                    replace: false,
+                },
+            );
+        }
+        cx.window_of(new_document)
+            .map(|window| elise::Persistent::new(cx.gc, window))
+    })
+}
+
+/// HTML's initial `about:blank`'s content: `<html>`, `<head>`, `<body>`,
+/// in quirks mode.
+fn fill_initial_about_blank<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>) {
+    cx.set_quirks_mode(document, QuirksMode::Quirks);
+    let html = cx.create_element(document, QualName::html("html"));
+    let head = cx.create_element(document, QualName::html("head"));
+    let body = cx.create_element(document, QualName::html("body"));
+    cx.append_child(document, html)
+        .expect("an element goes in a new document");
+    cx.append_child(html, head)
+        .expect("an element goes in a new element");
+    cx.append_child(html, body)
+        .expect("an element goes in a new element");
+}
+
+/// HTML's "tokenize the features argument": each name (ASCII lowercase)
+/// and its value, in order, the last of a name counting.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "`at` is a position in `chars`, moved by one only past a character it has: at most its length (a Vec's, <= isize::MAX)"
+)]
+fn tokenize_features(features: &str) -> Vec<(String, String)> {
+    let separator = |c: char| c.is_ascii_whitespace() || c == '=' || c == ',';
+    let chars: Vec<char> = features.chars().collect();
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    let collect = |at: &mut usize, keep: &dyn Fn(char) -> bool| {
+        let mut taken = String::new();
+        while let Some(&c) = chars.get(*at).filter(|&&c| keep(c)) {
+            taken.push(c.to_ascii_lowercase());
+            *at += 1;
+        }
+        taken
+    };
+    while at < chars.len() {
+        collect(&mut at, &separator);
+        let name = collect(&mut at, &|c| !separator(c));
+        // To the `=`, unless a `,` or the next name comes first.
+        while let Some(&c) = chars.get(at).filter(|&&c| c != '=') {
+            if c == ',' || !separator(c) {
+                break;
+            }
+            at += 1;
+        }
+        let mut value = String::new();
+        if chars.get(at).is_some_and(|&c| separator(c)) {
+            while chars.get(at).is_some_and(|&c| separator(c) && c != ',') {
+                at += 1;
+            }
+            value = collect(&mut at, &|c| !separator(c));
+        }
+        if !name.is_empty() {
+            tokens.push((name, value));
+        }
+    }
+    tokens
+}
+
+/// HTML's "parse a boolean feature" of feature `name`, false if it isn't
+/// there: empty, `yes`, `true`, or a nonzero integer (its leading one).
+fn boolean_feature(features: &[(String, String)], name: &str) -> bool {
+    let Some((_, value)) = features.iter().rev().find(|(feature, _)| feature == name) else {
+        return false;
+    };
+    if value.is_empty() || value == "yes" || value == "true" {
+        return true;
+    }
+    // HTML's rules for parsing integers: its leading sign and digits.
+    let digits = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = digits
+        .strip_prefix('-')
+        .or_else(|| digits.strip_prefix('+'))
+        .unwrap_or(digits);
+    let leading = digits.chars().take_while(char::is_ascii_digit);
+    let mut any = false;
+    let mut nonzero = false;
+    for digit in leading {
+        any = true;
+        nonzero |= digit != '0';
+    }
+    any && nonzero
+}
+
+/// `name`: its browsing context's name; empty without one (HTML's: a
+/// window whose browsing context has gone).
+pub(crate) fn name<'gc>(
+    cx: &crate::ApiCx<'_, 'gc>,
+    this: elise::Gc<'gc, dom::Window>,
+) -> Result<crate::DomStr<'gc>, crate::ApiError> {
+    if is_discarded(cx, this) {
+        return Ok(crate::DomStr::fresh(String::new()));
+    }
+    Ok(crate::DomStr::fresh(cx.window_name(this)))
+}
+
+/// Setting `name`: its browsing context's name, which the host tells its
+/// browser once the operation is over; nothing without one.
+pub(crate) fn set_name<'gc>(
+    cx: &crate::ApiCx<'_, 'gc>,
+    this: elise::Gc<'gc, dom::Window>,
+    value: &str,
+) -> Result<(), crate::ApiError> {
+    if is_discarded(cx, this) || cx.window_name(this) == value {
+        return Ok(());
+    }
+    cx.set_window_name(this, value.to_owned());
+    cx.request_navigation(
+        cx.window_document(this),
+        dom::FrameNavigation::Name(value.to_owned()),
+    );
+    Ok(())
+}
+
 /// `close()`: a browsing context script didn't open isn't one script may
 /// close (HTML's script-closable), and a child's never is.
 pub(crate) fn close<'gc>(
@@ -539,12 +812,20 @@ pub(crate) fn closed<'gc>(
     Ok(is_discarded(cx, this))
 }
 
-/// `opener`: none (no browsing context is opened by another).
+/// `opener`: the window of the browsing context that opened this one's
+/// (`window.open`), unless it has gone (its page closed, its iframe
+/// removed: Blink's opener is cleared as its frame detaches) or this
+/// one's has.
 pub(crate) fn opener<'gc>(
-    _: &crate::ApiCx<'_, 'gc>,
-    _: elise::Gc<'gc, dom::Window>,
+    cx: &crate::ApiCx<'_, 'gc>,
+    this: elise::Gc<'gc, dom::Window>,
 ) -> Result<Option<elise::Gc<'gc, dom::Window>>, crate::ApiError> {
-    Ok(None)
+    if is_discarded(cx, this) {
+        return Ok(None);
+    }
+    Ok(cx
+        .window_opener(this)
+        .filter(|&opener| !is_discarded(cx, opener)))
 }
 
 /// `blur()`: HTML's does nothing.

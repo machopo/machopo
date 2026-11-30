@@ -830,6 +830,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             paint_holding: false,
             sandbox_flags: SandboxFlags::NONE,
             script_engine: ScriptEngineKind::JavaScript,
+            frame_name: None,
         });
     };
 

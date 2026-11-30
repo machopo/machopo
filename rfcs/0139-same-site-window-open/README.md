@@ -1,7 +1,7 @@
 # RFC 0139：同網站 `window.open`、`opener` 與周圍 API
 
 - 開始日期：2026-11-30
-- 狀態：👍 已接受：2026-11-30
+- 狀態：🚧 進行中（第 1 段已完成，第 2 段待進行；進度見 `progress.md`）
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`W1`**（接在已完成的 `R1` [RFC 0136](../0136-multi-local-root-foundation/README.md) 通用多 `LocalRootWidget` 與共用 `RenderProcessHosts` 底座之上；取代原 [RFC 0131](../0131-window-open/README.md) 第 3 段並修補初始 `about:blank` loader 與跨站 iframe `ProcessLock` 邊界）。

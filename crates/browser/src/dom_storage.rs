@@ -114,6 +114,10 @@ enum Task {
     ForgetNamespace {
         namespace: TabId,
     },
+    CloneNamespace {
+        from: TabId,
+        to: TabId,
+    },
     /// machopo is ending: what is left is written, and the thread ends.
     Close,
 }
@@ -226,6 +230,15 @@ impl DomStorageContext {
     /// Tab `tab` has closed: its `sessionStorage` goes.
     pub fn forget_namespace(&self, tab: TabId) {
         self.send(Task::ForgetNamespace { namespace: tab });
+    }
+
+    /// Tab `to` was opened by a page of tab `from` (`window.open`, not
+    /// noopener): its `sessionStorage` starts as a copy of `from`'s, as it
+    /// is now (Chromium's `SessionStorageNamespaceImpl::CloneFrom` as the
+    /// window is made; the changes `from`'s renderer sent before it asked
+    /// for the window were sent here before this).
+    pub fn clone_namespace(&self, from: TabId, to: TabId) {
+        self.send(Task::CloneNamespace { from, to });
     }
 
     /// Closes the database as machopo ends, whichever handles are still
@@ -421,6 +434,7 @@ impl LocalStorage {
                     self.renderers.remove(&renderer);
                 }
                 Task::ForgetNamespace { namespace } => self.forget_namespace(namespace),
+                Task::CloneNamespace { from, to } => self.clone_namespace(from, to),
                 // Closed as machopo ends, the handles still about: the same.
                 Task::Close => {
                     self.commit_all();
@@ -573,6 +587,29 @@ impl LocalStorage {
             areas
                 .keys
                 .retain(|_, place| place.namespace != Some(namespace));
+        }
+    }
+
+    fn clone_namespace(&mut self, from: TabId, to: TabId) {
+        let copies: Vec<_> = self
+            .areas
+            .iter()
+            .filter(|(place, _)| place.namespace == Some(from))
+            .map(|(place, stored)| {
+                (
+                    AreaKey {
+                        namespace: Some(to),
+                        key: place.key.clone(),
+                    },
+                    Stored {
+                        items: stored.items.clone(),
+                        used: stored.used,
+                    },
+                )
+            })
+            .collect();
+        for (place, stored) in copies {
+            self.areas.insert(place, stored);
         }
     }
 

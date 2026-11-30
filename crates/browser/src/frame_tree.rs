@@ -48,6 +48,10 @@ struct FrameTreeNode {
     /// Its place in the tab's session history (`unique_name`): empty for
     /// the main frame.
     unique_name: String,
+    /// Its browsing context's name (`window.name`), as its renderer last
+    /// told (`FrameTreeNode::frame_name`, replicated to the renderers):
+    /// its next document's in another renderer has it.
+    name: String,
     /// Its document's URL, as the renderer last committed one the browser
     /// loaded (a failed one's for an error page); none before (its initial
     /// `about:blank`). The `about:` documents a child frame's renderer
@@ -151,6 +155,7 @@ impl FrameTreeNode {
             devtools_token,
             local_token,
             unique_name,
+            name: String::new(),
             url: None,
             committed_real_load: false,
             history_place: None,
@@ -831,15 +836,57 @@ impl FrameTree {
         self.reset_with_local_token(self.root_local);
     }
 
+    /// `frame`'s browsing context's name (`window.name`).
+    pub fn name(&self, frame: FrameTreeNodeId) -> Option<&str> {
+        self.nodes.get(&frame).map(|node| node.name.as_str())
+    }
+
+    /// `frame`'s browsing context is named `name` now. False for a frame
+    /// the tree doesn't have.
+    pub(crate) fn set_name(&mut self, frame: FrameTreeNodeId, name: String) -> bool {
+        let Some(node) = self.nodes.get_mut(&frame) else {
+            return false;
+        };
+        node.name = name;
+        true
+    }
+
+    /// The main frame's initial `about:blank` is of `origin` (a new
+    /// window's, its opener's document's; HTML's creator origin) and
+    /// sandboxed by what its documents are to be (`set_main_frame_sandbox`,
+    /// first), an opaque origin's if that says so: before anything has
+    /// committed in it.
+    pub(crate) fn set_initial_origin(&mut self, origin: CommittedOrigin) {
+        let root = self.root;
+        let Some(node) = self.nodes.get_mut(&root) else {
+            return;
+        };
+        node.sandbox = node.pending_sandbox;
+        let origin = if node.sandbox.contains(SandboxFlags::ORIGIN) {
+            CommittedOrigin::opaque()
+        } else {
+            origin
+        };
+        node.storage_key = StorageKey::first_party(&origin.origin);
+        node.origin = origin.origin;
+        node.local = origin.local;
+    }
+
     /// Like [`reset`](Self::reset), replacing the main frame's renderer-side
     /// local token with `local_token` (a swap or relaunch into a new local
     /// root).
     pub fn reset_with_local_token(&mut self, local_token: LocalFrameToken) {
-        let (navigation, pending_sandbox) = self
+        let (navigation, pending_sandbox, name) = self
             .nodes
             .get_mut(&self.root)
-            .map(|root| (root.navigation.take(), root.pending_sandbox))
-            .unwrap_or((None, SandboxFlags::NONE));
+            .map(|root| {
+                (
+                    root.navigation.take(),
+                    root.pending_sandbox,
+                    std::mem::take(&mut root.name),
+                )
+            })
+            .unwrap_or((None, SandboxFlags::NONE, String::new()));
         self.nodes.clear();
         self.by_local.clear();
         self.root_local = local_token;
@@ -855,6 +902,9 @@ impl FrameTree {
         );
         root.pending_sandbox = pending_sandbox;
         root.navigation = navigation;
+        // Its browsing context's name goes on across renderer swaps
+        // (Chromium's `FrameTreeNode` outlives its renderer).
+        root.name = name;
         self.nodes.insert(self.root, root);
         self.by_local.insert(local_token, self.root);
     }

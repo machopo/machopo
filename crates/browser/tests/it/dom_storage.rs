@@ -982,3 +982,59 @@ fn an_areas_commits_keep_to_its_rate() {
     drop(profile);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `DomStorageContext::clone_namespace` copies every origin's `sessionStorage`
+/// entries from the opener tab into the opened tab, and subsequent writes in
+/// either tab stay isolated from the other (HTML's session storage cloning).
+#[test]
+fn session_storage_clone_namespace_copies_snapshot_and_isolates_later_writes() {
+    let context = DomStorageContext::new(&Profile::in_memory()).unwrap();
+    let key_a = first_party("https://a.example/");
+    let key_b = first_party("https://b.example/");
+    let r = Renderer::new(1);
+
+    let area_a = r
+        .open_kind(&context, StorageKind::Session, TabId(1), &key_a)
+        .unwrap()
+        .area;
+    let area_b = r
+        .open_kind(&context, StorageKind::Session, TabId(1), &key_b)
+        .unwrap()
+        .area;
+    change(&context, 1, area_a, set("k", "v1"));
+    change(&context, 1, area_a, set("keep", "same"));
+    change(&context, 1, area_b, set("other", "origin"));
+
+    context.clone_namespace(TabId(1), TabId(2));
+
+    // Opened tab sees a full snapshot of both origins.
+    let opened_a = r
+        .open_kind(&context, StorageKind::Session, TabId(2), &key_a)
+        .unwrap();
+    assert_eq!(
+        opened_a.items,
+        items(&[("k", "v1"), ("keep", "same")]),
+        "cloned namespace carries opener's items"
+    );
+    let opened_b = r
+        .open_kind(&context, StorageKind::Session, TabId(2), &key_b)
+        .unwrap();
+    assert_eq!(opened_b.items, items(&[("other", "origin")]));
+
+    // Mutations in either tab do not leak to the other.
+    change(&context, 1, opened_a.area, set("k", "from-popup"));
+    change(&context, 1, area_a, set("k", "from-opener"));
+    let r2 = Renderer::new(2);
+    assert_eq!(
+        r2.open_kind(&context, StorageKind::Session, TabId(1), &key_a)
+            .unwrap()
+            .items,
+        items(&[("k", "from-opener"), ("keep", "same")])
+    );
+    assert_eq!(
+        r2.open_kind(&context, StorageKind::Session, TabId(2), &key_a)
+            .unwrap()
+            .items,
+        items(&[("k", "from-popup"), ("keep", "same")])
+    );
+}

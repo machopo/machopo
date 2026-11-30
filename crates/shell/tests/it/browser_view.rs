@@ -533,11 +533,56 @@ impl TabFactory for TestTabs {
         Ok(start_contents(hosts, tab, &self.viz, &self.host))
     }
 
+    fn create_window(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        tab: TabId,
+        opener: &WebContents,
+        params: &browser::NewWindowParams,
+    ) -> Result<(WebContents, u64), String> {
+        let host = self.host.clone();
+        let (contents, initial_loader) = WebContents::new_window_in(
+            hosts,
+            tab,
+            opener,
+            params,
+            test_flags(),
+            browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
+            self.viz.clone(),
+            Box::new(move |tab, msg| {
+                let _ = host.send((tab, msg));
+            }),
+        )
+        .ok_or_else(|| "opener renderer is gone".to_owned())?;
+        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+            contents.frame_sink_id(),
+            contents.begin_frame_observer(),
+        ));
+        Ok((contents, initial_loader))
+    }
+
     fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
         self.closed.borrow_mut().push(contents.tab());
         let sink = contents.frame_sink_id();
         contents.shutdown(hosts);
         let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+    }
+}
+
+fn test_flags() -> browser::RendererFlags {
+    browser::RendererFlags {
+        test_fonts: true,
+        web_tests: false,
+        wait_for_all_pipeline_stages_before_draw: true,
+        // To read what pages write (`Window::until_text`).
+        automation: true,
+        user_agent: browser::user_agent(),
+        system_colors: gfx::SystemColors::DEFAULT,
+        num_raster_threads: None,
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
     }
 }
 
@@ -553,20 +598,7 @@ fn start_contents(
     let contents = WebContents::new(
         tab,
         hosts,
-        browser::RendererFlags {
-            test_fonts: true,
-            web_tests: false,
-            wait_for_all_pipeline_stages_before_draw: true,
-            // To read what pages write (`Window::until_text`).
-            automation: true,
-            user_agent: browser::user_agent(),
-            system_colors: gfx::SystemColors::DEFAULT,
-            num_raster_threads: None,
-            tile_memory_limit: None,
-            caret_blink_interval: None,
-            parser_budget: Default::default(),
-            new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
-        },
+        test_flags(),
         browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
         viz.clone(),
         None,

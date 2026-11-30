@@ -275,10 +275,10 @@ fn init_message_event() {
          var none = document.createEvent('MessageEvent');
          none.initMessageEvent('v');
          log.push(String(none.data), none.origin === '', String(none.source));
-         var name = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
-         log.push(name(() => made.initMessageEvent('w', false, false, 1, '', '', null, [window])),
-                  name(() => made.initMessageEvent('w', false, false, 1, '', '', null, [new EventTarget()])),
-                  name(() => made.initMessageEvent('w', false, false, 1, '', '', document)));
+         var thrown = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
+         log.push(thrown(() => made.initMessageEvent('w', false, false, 1, '', '', null, [window])),
+                  thrown(() => made.initMessageEvent('w', false, false, 1, '', '', null, [new EventTarget()])),
+                  thrown(() => made.initMessageEvent('w', false, false, 1, '', '', document)));
          onmessage = ev => {
            ev.initMessageEvent('during', false, false, 7);
            log.push([ev.type, ev.data].join());

@@ -810,7 +810,8 @@ impl RendererSender {
         | RendererMsg::CookiesEnabled { request_id, .. }
         | RendererMsg::FontFamily { request_id, .. }
         | RendererMsg::FontFallback { request_id, .. }
-        | RendererMsg::FontFiles { request_id, .. } = msg
+        | RendererMsg::FontFiles { request_id, .. }
+        | RendererMsg::NewWindowCreated { request_id, .. } = msg
         {
             return scheduler.post_reply(request_id, msg);
         }

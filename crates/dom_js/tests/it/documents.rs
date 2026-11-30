@@ -258,10 +258,10 @@ fn a_documents_body_head_doctype_and_a_templates_contents() {
             // none; a listener on the contents is kept.
             (
                 "var outer = document.createElement('div'); var t2 = outer.appendChild(document.createElement('template')); \
-                 var inner = t2.content.appendChild(document.createElement('template')); var name = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }; \
+                 var inner = t2.content.appendChild(document.createElement('template')); var thrown = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }; \
                  var heard = 0; t2.content.addEventListener('x', () => heard++); t2.content.dispatchEvent(new Event('x')); \
-                 [name(() => t2.content.appendChild(outer)), name(() => inner.content.appendChild(outer)), name(() => inner.content.appendChild(t2)), \
-                  name(() => t2.content.cloneNode().appendChild(outer)), heard].join()",
+                 [thrown(() => t2.content.appendChild(outer)), thrown(() => inner.content.appendChild(outer)), thrown(() => inner.content.appendChild(t2)), \
+                  thrown(() => t2.content.cloneNode().appendChild(outer)), heard].join()",
                 "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,ok,1",
             ),
         ],

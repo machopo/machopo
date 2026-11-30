@@ -23,12 +23,12 @@ fn page() -> Env {
          globalThis.root = document.createElement('div'); \
          root.innerHTML = '<p id=a>one</p><p id=b><i id=c></i></p>'; \
          document.body.append(root); \
-         globalThis.name = n => n.id || n.nodeName; \
-         globalThis.at = r => `${name(r.startContainer)} ${r.startOffset} ${name(r.endContainer)} ${r.endOffset}`; \
+         globalThis.label = n => n.id || n.nodeName; \
+         globalThis.at = r => `${label(r.startContainer)} ${r.startOffset} ${label(r.endContainer)} ${r.endOffset}`; \
          globalThis.error = f => { try { f(); return 'none'; } catch (e) { return e.name; } }; \
          globalThis.sel = document.getSelection(); \
          globalThis.state = () => sel.rangeCount \
-             ? `${name(sel.anchorNode)} ${sel.anchorOffset} ${name(sel.focusNode)} ${sel.focusOffset} ${sel.direction} ${sel.type}` \
+             ? `${label(sel.anchorNode)} ${sel.anchorOffset} ${label(sel.focusNode)} ${sel.focusOffset} ${sel.direction} ${sel.type}` \
              : `empty ${sel.direction} ${sel.type}`; 0",
     );
     env

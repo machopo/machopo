@@ -77,6 +77,7 @@ mod web_animations;
 mod webdriver;
 mod window;
 mod window_named;
+mod window_open;
 mod worker;
 mod wrappers;
 

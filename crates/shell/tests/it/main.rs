@@ -66,5 +66,6 @@ mod wasm_documents;
 mod web_animations;
 mod webdriver;
 mod wheel;
+mod window_open;
 mod windowless;
 mod workers;

@@ -336,6 +336,11 @@ pub enum RendererMsg {
         /// The script engine this renderer's documents run in, decided by
         /// the browser before committing (`protocol::prescan`).
         script_engine: crate::prescan::ScriptEngineKind,
+        /// The main frame's browsing context's name (`window.name`), as
+        /// the browser keeps it: its new window has it, in a renderer that
+        /// may not know it (Chromium's `FrameReplicationState::name`).
+        /// None for a child frame's document.
+        frame_name: Option<String>,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it
@@ -435,6 +440,13 @@ pub enum RendererMsg {
     StorageAreaOpened {
         request_id: u64,
         area: Option<OpenedStorageArea>,
+    },
+    /// The answer to `RendererHostMsg::CreateNewWindow` (`[Sync]
+    /// CreateNewWindow`'s `CreateNewWindowStatus` and reply). Not a task,
+    /// as `StorageAreaOpened`.
+    NewWindowCreated {
+        request_id: u64,
+        reply: CreateNewWindowReply,
     },
     /// The answer to `RendererHostMsg::GetCookies` (`[Sync]
     /// GetCookiesString`): the `Cookie` string script sees, empty for none.
@@ -678,6 +690,35 @@ pub enum BeginNavigationKind {
     Reload,
 }
 
+/// What the browser made of a new window script asked for
+/// (`RendererHostMsg::CreateNewWindow`; content's `CreateNewWindowStatus`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CreateNewWindowReply {
+    /// None opens (`kBlocked`): the popup blocker's (no user activation),
+    /// or an embedder that opens no tabs. `window.open` returns null.
+    Blocked,
+    /// It opened in a browsing context group of its own, its navigation
+    /// the browser's (`kIgnore`: `noopener`, `noreferrer`, or a cross-site
+    /// iframe whose initial site violates the current process lock).
+    /// `window.open` returns null.
+    Ignored,
+    /// It opened in this renderer (`kSuccess`): the renderer makes its
+    /// page, local root widget and initial `about:blank` synchronously
+    /// (content's `CreateWebView` after the reply, without a separate
+    /// `CreateLocalRoot`), using `initial_loader` for subresources,
+    /// cookies and blob URLs until the first `CommitNavigation`.
+    Created {
+        page: crate::PageToken,
+        local_root: crate::LocalFrameToken,
+        devtools_frame_token: crate::DevToolsFrameToken,
+        frame_sink_id: crate::viz::FrameSinkId,
+        visual_properties: VisualProperties,
+        hidden: bool,
+        focused: bool,
+        initial_loader: u64,
+    },
+}
+
 /// `WindowOpenDisposition`: where a followed link opens, out of its tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowOpenDisposition {
@@ -823,6 +864,14 @@ pub enum RendererHostMsg {
     NavigationCancellationWindowEnded {
         ids: Vec<u64>,
     },
+    /// `FrameHost::DidChangeName`: script in `frame` set its browsing
+    /// context's name (`window.name`), which the browser keeps for its
+    /// next documents, in this renderer or another
+    /// (`FrameReplicationState::name`).
+    DidChangeName {
+        frame: crate::LocalFrameToken,
+        name: String,
+    },
     /// `FrameHost::UpdateState`: script in `frame` changed its item's
     /// scroll restoration mode in the current entry
     /// (`history.scrollRestoration`).
@@ -879,6 +928,27 @@ pub enum RendererHostMsg {
         /// Whether the initiating frame's window had transient user activation
         /// (`OpenURLParams::user_gesture` / `Sec-Fetch-User`).
         has_user_activation: bool,
+    },
+    /// `FrameHost::CreateNewWindow` (`[Sync]`): script in frame `opener`
+    /// opens a new window (`window.open` with a target no window has),
+    /// named `name`, to navigate to `url` (empty: it stays at its initial
+    /// `about:blank`). `user_gesture`: `opener`'s window had transient
+    /// activation, which the renderer consumes if the window opens (Blink's
+    /// `consumes_user_activation`); without one the popup blocker blocks
+    /// it. `noopener` (`noreferrer` too, which the renderer folds into it:
+    /// no navigation sends a referrer): it opens in a browsing context
+    /// group of its own, the browser navigating it. The browser answers
+    /// `RendererMsg::NewWindowCreated` with the same `request_id`, which
+    /// the main thread waits for; before it, the embedder has the new tab
+    /// (`ShowCreatedWindow`). A frame sandboxed without `allow-popups` may
+    /// not ask.
+    CreateNewWindow {
+        request_id: u64,
+        opener: crate::LocalFrameToken,
+        url: String,
+        name: String,
+        user_gesture: bool,
+        noopener: bool,
     },
     /// `FrameHost::CreateChildFrame`: the renderer made child frame `frame`
     /// of `parent` (an iframe inserted), at once and on its own, as script
@@ -1210,6 +1280,10 @@ impl RendererHostMsg {
             Self::OpenStorageArea { request_id, .. } => Some(RendererMsg::StorageAreaOpened {
                 request_id: *request_id,
                 area: None,
+            }),
+            Self::CreateNewWindow { request_id, .. } => Some(RendererMsg::NewWindowCreated {
+                request_id: *request_id,
+                reply: CreateNewWindowReply::Blocked,
             }),
             _ => None,
         }

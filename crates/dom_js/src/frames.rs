@@ -18,6 +18,9 @@ use crate::window::create_window_realm;
 /// (Blink's `blink::Page`).
 pub(crate) struct PageData {
     pub(crate) id: PageId,
+    /// Pages in the same browsing context group that may find each other by
+    /// name (HTML's related browsing contexts; Blink's `Page::RelatedPages`).
+    pub(crate) related: u64,
     /// Whether the page has system focus (each new window starts with it).
     pub(crate) focused: bool,
     /// Whether the page is hidden (`visibilityState`: each new window starts with it).
@@ -79,6 +82,12 @@ pub(crate) struct Frame {
     /// the frame's, so a new document keeps it (the browser's commit of
     /// another one may come before it).
     pub(crate) navigation: Option<Pending>,
+    /// Last `document.title` reported for a local root without a
+    /// `DocumentLoader` (initial `about:blank` from `window.open`), and the
+    /// DOM tree version when it was checked. Starts empty so an un-navigated
+    /// local root without a title does not send a spurious empty title update.
+    told_title: String,
+    title_version: u64,
 }
 
 /// A frame's navigation on its way: one to another document its host sent
@@ -117,6 +126,8 @@ pub(crate) struct Frames {
     page_ids: SequenceNumber<u64>,
     frame_ids: SequenceNumber<u64>,
     context_groups: SequenceNumber<i32>,
+    /// Numbers groups of related pages (`PageData::related`).
+    related_groups: SequenceNumber<u64>,
     /// The opaque origins made, numbered.
     opaque: u64,
 }
@@ -130,18 +141,69 @@ impl Frames {
             page_ids: SequenceNumber::starting_at(1),
             frame_ids: SequenceNumber::starting_at(1),
             context_groups: SequenceNumber::starting_at(1),
+            related_groups: SequenceNumber::starting_at(1),
             opaque: 0,
         }
     }
 
     pub(crate) fn create_page(&mut self) -> PageId {
         let id = PageId(self.page_ids.get_next());
+        let related = self.related_groups.get_next();
         self.pages.push(PageData {
             id,
+            related,
             focused: false,
             hidden: false,
         });
         id
+    }
+
+    /// Creates a page opened by script in `opener_frame`, joining the opener's
+    /// related-page group (`Blink`'s `Page::RelatedPages`).
+    pub(crate) fn create_opened_page(
+        &mut self,
+        opener_frame: FrameId,
+        focused: bool,
+        hidden: bool,
+    ) -> PageId {
+        let related = self
+            .page_of(opener_frame)
+            .and_then(|page| self.page(page))
+            .map(|page| page.related)
+            .unwrap_or_else(|| self.related_groups.get_next());
+        let id = PageId(self.page_ids.get_next());
+        self.pages.push(PageData {
+            id,
+            related,
+            focused,
+            hidden,
+        });
+        id
+    }
+
+    /// Top-level documents of pages related to the page showing `document`
+    /// (`PageData::related`), excluding `document`'s own page, in creation
+    /// order.
+    pub(crate) fn related_top_documents(&self, document: NodeId) -> Vec<NodeRoot> {
+        let Some(page_id) = self
+            .of_document(document)
+            .and_then(|frame| self.page_of(frame.id))
+        else {
+            return Vec::new();
+        };
+        let Some(related) = self.page(page_id).map(|page| page.related) else {
+            return Vec::new();
+        };
+        self.pages
+            .iter()
+            .filter(|other| other.related == related && other.id != page_id)
+            .flat_map(|other| {
+                self.local_roots
+                    .iter()
+                    .filter(move |root| root.page == other.id)
+                    .filter_map(|root| Some(self.get(root.id)?.document.clone()))
+            })
+            .collect()
     }
 
     pub(crate) fn close_page(&mut self, page: PageId) {
@@ -264,7 +326,8 @@ impl Frames {
     }
 
     /// Local root `root`'s document's title told to its frame client, if it
-    /// changed (`dom_api::document_loader::tell_title`).
+    /// changed (`dom_api::document_loader::tell_title`, or directly on the
+    /// initial `about:blank` document before any `DocumentLoader` exists).
     pub(crate) fn tell_title(&mut self, root: FrameId, dom: &Dom) {
         let Self {
             frames,
@@ -278,12 +341,24 @@ impl Frames {
         else {
             return;
         };
-        if let Some(loader) = frames
-            .iter_mut()
-            .find(|frame| frame.id == root)
-            .and_then(|frame| frame.loader.as_deref_mut())
-        {
+        let Some(frame) = frames.iter_mut().find(|frame| frame.id == root) else {
+            return;
+        };
+        if let Some(loader) = frame.loader.as_deref_mut() {
             dom_api::document_loader::tell_title(dom, loader, client);
+            return;
+        }
+        let version = dom.read(|cx| cx.tree_version());
+        if version == frame.title_version {
+            return;
+        }
+        frame.title_version = version;
+        let document = &frame.document;
+        let title =
+            dom.read(|cx| dom_api::document_title(&dom_api::ApiCx::new(cx), document.get(cx.gc)));
+        if frame.told_title != title {
+            client.title_changed(&title);
+            frame.told_title = title;
         }
     }
 
@@ -486,6 +561,8 @@ impl Frame {
             modules: None,
             loader: None,
             navigation: None,
+            told_title: String::new(),
+            title_version: 0,
         }
     }
 }
@@ -654,6 +731,12 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         cx.set_page_hidden(window, parent.is_some_and(|parent| cx.page_hidden(parent)));
         cx.set_initial_about_blank(doc);
         dom_api::set_document_sandbox(cx, doc, sandbox);
+        // Its browsing context's name: its iframe's `name` attribute as made.
+        let name = cx
+            .attribute_value_by_id(owner.get(cx.gc), dom::names::local::NAME)
+            .map(|name| name.borrow().to_string())
+            .unwrap_or_default();
+        cx.set_window_name(window, name);
     });
     state.frames.set(Frame::new(
         id,
@@ -681,6 +764,179 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         state.layouts.restore_root(local_root, Some(layout));
     }
     Some(document)
+}
+
+/// Top-level documents of pages related to `document`'s
+/// (`Frames::related_top_documents`).
+pub(crate) fn related_top_documents(
+    scope: &mut Scope<'_, '_, '_>,
+    document: &NodeRoot,
+) -> Vec<NodeRoot> {
+    let (state, _) = scope.state();
+    let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
+    state.frames.related_top_documents(id)
+}
+
+/// HTML's window open steps' new top-level traversable, which script of
+/// `opener` (a document) asked for (`ScriptHost::open_window`): its local
+/// root's host asks the browser (`FrameClient::create_new_window`), and a
+/// window that opened in this renderer becomes a new `PageId` + local root
+/// immediately, its initial `about:blank` of `opener`'s origin (opaque if
+/// `opener`'s propagated sandbox says so), its opener `opener`'s window, and
+/// its Browser-registered `initial_loader` attached to the document.
+pub(crate) fn open_window(
+    scope: &mut Scope<'_, '_, '_>,
+    opener: &NodeRoot,
+    asked: &dom_api::WindowOpen<'_>,
+) -> dom_api::OpenedWindow {
+    let (opener_frame, page) = {
+        let (state, _) = scope.state_mut();
+        let opener_id = state.dom.read(|cx| cx.node_id(opener.get(cx.gc)));
+        let Some((frame, local_root)) = state
+            .frames
+            .of_document(opener_id)
+            .map(|frame| (frame.id, frame.local_root))
+        else {
+            return dom_api::OpenedWindow::Blocked;
+        };
+        let Some(token) = state.frames.token(frame) else {
+            return dom_api::OpenedWindow::Blocked;
+        };
+        let Some(client) = state
+            .frames
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        else {
+            return dom_api::OpenedWindow::Blocked;
+        };
+        let made = client.create_new_window(&dom_api::NewWindowAsked {
+            opener: token,
+            url: asked.url,
+            name: asked.name,
+            user_gesture: asked.user_gesture,
+            noopener: asked.noopener,
+        });
+        match made {
+            dom_api::NewWindow::Blocked => return dom_api::OpenedWindow::Blocked,
+            dom_api::NewWindow::Ignored => return dom_api::OpenedWindow::Ignored,
+            dom_api::NewWindow::Opened(page) => (frame, page),
+        }
+    };
+    let dom_api::OpenedPage {
+        local_token,
+        devtools_token,
+        frame_client,
+        load_sink,
+        storage_host,
+        initial_loader,
+        focused,
+        hidden,
+    } = *page;
+    let (page_id, root, context_group) = {
+        let (state, _) = scope.state_mut();
+        let page_id = state
+            .frames
+            .create_opened_page(opener_frame, focused, hidden);
+        let root = state
+            .frames
+            .create_local_root(page_id, local_token, devtools_token);
+        let context_group = state
+            .frames
+            .local_root_data(root)
+            .expect("local root just created")
+            .context_group;
+        if let Some(data) = state.frames.local_root_data_mut(root) {
+            data.client = Some(frame_client);
+            data.load_sink = Some(load_sink);
+            data.storage_host = Some(storage_host);
+        }
+        (page_id, root, context_group)
+    };
+    let context = create_window_realm(scope.scope(), "about:blank", None);
+    // Sandboxed as its opener's document is, if that lets its windows be
+    // (the browser works out the same).
+    let sandbox = {
+        let (state, _) = scope.state();
+        state.dom.read(|cx| {
+            let sandbox = dom_api::document_sandbox(cx, opener.get(cx.gc));
+            if sandbox.contains(dom_api::SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS) {
+                sandbox
+            } else {
+                dom_api::SandboxFlags::NONE
+            }
+        })
+    };
+    // Its opener's document's origin; a new opaque one sandboxed so.
+    if sandbox.contains(dom_api::SandboxFlags::ORIGIN) {
+        set_origin_token(scope, context, None);
+    } else {
+        let opener_context = {
+            let (state, _) = scope.state();
+            state
+                .frames
+                .get(opener_frame)
+                .map(|frame| frame.context.clone())
+        };
+        if let Some(opener_context) = opener_context {
+            let opener_context = v8::Local::new(scope.scope(), opener_context);
+            context.set_security_token(opener_context.get_security_token(scope.scope()));
+        }
+    }
+    let global = v8::Global::new(scope.scope(), context);
+    let (document, document_id) = window_document(scope, context);
+    {
+        let context_scope = &mut v8::ContextScope::new(scope.scope(), context);
+        let mut inner = crate::state::scope(context_scope).expect("the engine's DOM");
+        crate::devtools::realm_created(
+            &mut inner,
+            context,
+            context_group,
+            true,
+            Some(devtools_token),
+            &document,
+        );
+        if inner.state().0.web_tests {
+            let global_obj = context.global(inner.scope());
+            crate::engine::install_test_runner(inner.scope(), global_obj);
+        }
+    }
+    let (state, _) = scope.state_mut();
+    state.dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        cx.set_document_page(doc, page_id.0);
+        let window = cx.window_of(doc).expect("a realm's window");
+        cx.set_page_focused(window, focused);
+        cx.set_page_hidden(window, hidden);
+        cx.set_initial_about_blank(doc);
+        cx.set_origin_source(doc, opener.get(cx.gc));
+        dom_api::set_document_sandbox(cx, doc, sandbox);
+        cx.set_window_opener(window, cx.window_of(opener.get(cx.gc)));
+        cx.set_window_name(window, asked.name.to_owned());
+        cx.set_window_opened_by_script(window, true);
+        if let Some(loader) = initial_loader {
+            cx.set_document_loader(
+                doc,
+                dom::DocumentLoader {
+                    loader,
+                    navigation: None,
+                },
+            );
+        }
+    });
+    state.frames.set(Frame::new(
+        root,
+        root,
+        page_id,
+        local_token,
+        devtools_token,
+        global,
+        document.clone(),
+        document_id,
+        None,
+        None,
+        true,
+    ));
+    dom_api::OpenedWindow::Opened(document)
 }
 
 /// `owner`'s iframe's `sandbox` flags are `sandbox` now: the host told

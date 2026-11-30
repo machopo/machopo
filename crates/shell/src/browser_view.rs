@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use base::SequenceNumber;
 use browser::{
-    BadMessageReason, ContentsEvent, OpenUrlParams, RenderProcessHosts, RendererId, Route,
-    WebContents,
+    BadMessageReason, ContentsEvent, InitiatedElsewhere, NewWindowParams, OpenUrlParams,
+    RenderProcessHosts, RendererId, Route, WebContents,
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
@@ -230,6 +230,17 @@ struct WebView {
 pub trait TabFactory {
     fn create(&mut self, hosts: &mut RenderProcessHosts, tab: TabId)
     -> Result<WebContents, String>;
+    /// Makes a new tab for script's `window.open()` sharing `opener`'s
+    /// renderer (`WebContents::new_window_in`), returning the new tab and
+    /// the dedicated `initial_loader` registered for its initial
+    /// `about:blank` document.
+    fn create_window(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        tab: TabId,
+        opener: &WebContents,
+        params: &NewWindowParams,
+    ) -> Result<(WebContents, u64), String>;
     /// Shuts `contents` down: its tab was closed.
     fn destroy(&mut self, hosts: &mut RenderProcessHosts, contents: WebContents);
 }
@@ -438,6 +449,9 @@ impl BrowserView {
     /// Where new tabs come from.
     pub fn set_tab_factory(&mut self, factory: Box<dyn TabFactory>) {
         self.factory = Some(factory);
+        for contents in self.tabs.iter_mut() {
+            contents.set_opens_windows(true);
+        }
     }
 
     /// The active tab's.
@@ -546,6 +560,7 @@ impl BrowserView {
                 return;
             }
         };
+        contents.set_opens_windows(true);
         contents.navigate(&mut self.hosts, "about:blank");
         let index = self.tabs.append(contents);
         self.activate_tab(index);
@@ -584,9 +599,9 @@ impl BrowserView {
     /// (`TabStripModel::AddWebContents`); in front, or behind, hidden and
     /// as big as the tab shown.
     fn open_from(&mut self, opener: TabId, params: OpenUrlParams) {
-        let Some(opener_index) = self.tabs.position(|c| c.tab() == opener) else {
+        if self.tabs.position(|c| c.tab() == opener).is_none() {
             return;
-        };
+        }
         let tab = self.next_tab_id();
         let Some(factory) = &mut self.factory else {
             return;
@@ -598,6 +613,7 @@ impl BrowserView {
                 return;
             }
         };
+        contents.set_opens_windows(true);
         // A tab opened behind is hidden before it shows anything
         // (Chromium's `WebContents::CreateParams::initially_hidden`): its
         // first document starts hidden.
@@ -606,8 +622,115 @@ impl BrowserView {
             contents.was_hidden();
         }
         contents.navigate_opened(&mut self.hosts, &params);
-        // After the opener and the tabs it opened before: each index one
-        // of a tab, or one past the last.
+        self.add_opened(opener, contents, foreground);
+    }
+
+    /// `Browser::AddNewContents`: a new window script in `opener` asked for
+    /// (`WebContents::take_new_windows`). Always replies to `opener`'s
+    /// renderer (`window_opened`, `window_ignored`, or `window_not_opened`),
+    /// because the renderer waits synchronously for `NewWindowCreated`.
+    fn open_window(&mut self, opener: TabId, params: NewWindowParams) {
+        if self.tabs.position(|c| c.tab() == opener).is_none() || self.factory.is_none() {
+            if let Some(opener) = self.contents(opener) {
+                opener.window_not_opened(&params);
+            }
+            return;
+        }
+        let tab = self.next_tab_id();
+        if params.noopener {
+            let Some(factory) = &mut self.factory else {
+                return;
+            };
+            let mut contents = match factory.create(&mut self.hosts, tab) {
+                Ok(contents) => contents,
+                Err(e) => {
+                    tracing::warn!("couldn't open a tab: {e}");
+                    if let Some(opener) = self.contents(opener) {
+                        opener.window_not_opened(&params);
+                    }
+                    return;
+                }
+            };
+            contents.set_opens_windows(true);
+            contents.navigate_opened(&mut self.hosts, &params.open_url_params());
+            if let Some(opener) = self.contents(opener) {
+                opener.window_ignored(&params);
+            }
+            self.add_opened(opener, contents, true);
+            return;
+        }
+        let created = {
+            let Some(factory) = &mut self.factory else {
+                return;
+            };
+            let Some(opener_contents) = self.tabs.iter().find(|c| c.tab() == opener) else {
+                return;
+            };
+            factory.create_window(&mut self.hosts, tab, opener_contents, &params)
+        };
+        let (mut contents, initial_loader) = match created {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!("couldn't open a window: {e}");
+                if let Some(opener) = self.contents(opener) {
+                    opener.window_not_opened(&params);
+                }
+                return;
+            }
+        };
+        contents.set_opens_windows(true);
+        // Reply before `add_opened`: activating the new tab sends `Resize`,
+        // `WasShown`, and `SetFocus` to its local root, which must arrive
+        // after `NewWindowCreated` unblocks the renderer and creates the root.
+        if let Some(opener) = self.contents(opener) {
+            opener.window_opened(&params, &contents, initial_loader);
+        }
+        self.add_opened(opener, contents, true);
+    }
+
+    /// Resolves a cross-tab `BeginNavigation` initiator (`InitiatedElsewhere`)
+    /// across open tabs, enforcing same-renderer ownership
+    /// (`RenderFrameHostImpl::FromFrameToken`).
+    fn begin_initiated_elsewhere(&mut self, target: TabId, elsewhere: InitiatedElsewhere) {
+        let Some(target_renderer) = self.contents(target).map(WebContents::renderer_id) else {
+            return;
+        };
+        let found = self
+            .tabs
+            .iter()
+            .chain(&self.others)
+            .filter(|c| c.tab() != target)
+            .find_map(|c| Some((c.renderer_id(), c.initiator_state(elsewhere.initiator())?)));
+        match found {
+            Some((owner_renderer, state)) if owner_renderer == target_renderer => {
+                if let Some((contents, hosts)) = self.contents_and_hosts_mut(target) {
+                    contents.begin_initiated_elsewhere(hosts, elsewhere, Some(state));
+                }
+            }
+            Some(_) => {
+                let tabs = self.hosts.tabs_of(target_renderer);
+                self.bad_message_on(
+                    tabs,
+                    target_renderer,
+                    BadMessageReason::NavigationByUnknownFrame,
+                );
+            }
+            None => {
+                if let Some((contents, hosts)) = self.contents_and_hosts_mut(target) {
+                    contents.begin_initiated_elsewhere(hosts, elsewhere, None);
+                }
+            }
+        }
+    }
+
+    /// Inserts `contents`, opened from `opener`, into the tab strip right of
+    /// `opener` and any tabs `opener` opened before
+    /// (`TabStripModel::AddWebContents`), activating it if `foreground`.
+    fn add_opened(&mut self, opener: TabId, contents: WebContents, foreground: bool) {
+        let Some(opener_index) = self.tabs.position(|c| c.tab() == opener) else {
+            return;
+        };
+        let tab = contents.tab();
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "index is a tab's at most, below a Vec's length"
@@ -666,6 +789,7 @@ impl BrowserView {
                 return None;
             }
         };
+        contents.set_opens_windows(true);
         // Hidden before it shows anything, as `open_from`'s.
         if background {
             contents.was_hidden();
@@ -1632,8 +1756,16 @@ impl BrowserView {
         };
         contents.on_renderer_message(hosts, msg);
         let opened = contents.take_opened();
+        let new_windows = contents.take_new_windows();
+        let initiated_elsewhere = contents.take_initiated_elsewhere();
         for params in opened {
             self.open_from(tab, params);
+        }
+        for params in new_windows {
+            self.open_window(tab, params);
+        }
+        for elsewhere in initiated_elsewhere {
+            self.begin_initiated_elsewhere(tab, elsewhere);
         }
         match msg {
             RendererHostMsg::SetCursor(cursor) => {

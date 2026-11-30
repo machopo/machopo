@@ -627,6 +627,7 @@ fn bind_local_root_on(
         network_agent: root.network_agent.clone(),
         scheduler: thread.scheduler.clone(),
         own_history_entries: page.own_history_entries.clone(),
+        opened_roots: Rc::clone(&thread.opened_roots),
     }));
     lr.set_storage_host(Box::new(super::documents::RendererStorageHost {
         local_root: root.token,

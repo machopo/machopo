@@ -158,6 +158,9 @@ pub enum FrameNavigation {
     GoToOffset(i32),
     /// `history.scrollRestoration` changed: `manual` or not.
     ScrollRestoration { manual: bool },
+    /// The frame's browsing context's name is `name` now (`window.name`
+    /// set: the browser keeps it, for its documents in another renderer).
+    Name(String),
 }
 
 impl<'gc> Cx<'_, 'gc> {

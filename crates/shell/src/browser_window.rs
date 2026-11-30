@@ -235,6 +235,35 @@ impl TabFactory for WindowTabs {
         Ok(contents)
     }
 
+    fn create_window(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        tab: TabId,
+        opener: &WebContents,
+        params: &browser::NewWindowParams,
+    ) -> Result<(WebContents, u64), String> {
+        let on_message = self.on_message.clone();
+        let (contents, initial_loader) = WebContents::new_window_in(
+            hosts,
+            tab,
+            opener,
+            params,
+            self.flags.clone(),
+            self.launcher.clone(),
+            self.viz.clone(),
+            Box::new(move |tab, msg| {
+                let on_message = on_message.lock().unwrap_or_else(|e| e.into_inner());
+                on_message(tab, msg);
+            }),
+        )
+        .ok_or_else(|| "opener renderer is gone".to_owned())?;
+        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+            contents.frame_sink_id(),
+            contents.begin_frame_observer(),
+        ));
+        Ok((contents, initial_loader))
+    }
+
     fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
         let sink = contents.frame_sink_id();
         contents.shutdown(hosts);

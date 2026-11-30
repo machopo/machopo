@@ -462,6 +462,21 @@ fn replace(
     _: v8::ReturnValue<'_>,
 ) {
     let name = v8::Local::<v8::String>::try_from(args.data()).expect("the attribute's name");
+    // HTML's `opener` setter: setting to `null` disowns the browsing context's
+    // opener without turning `opener` into an own data property.
+    if args.get(0).is_null()
+        && name.to_rust_string_lossy(scope) == "opener"
+        && let Some(mut state_scope) = state::scope(scope)
+    {
+        let this = args.this();
+        let (state, mut no_gc) = state_scope.state_mut();
+        state.dom.mutate(|cx| {
+            if let Some(window) = no_gc.unwrap::<dom::Window>(cx.gc, this) {
+                cx.set_window_opener(window, None);
+            }
+        });
+        return;
+    }
     // `None`: an exception (a proxy's trap threw), which propagates.
     if args
         .this()

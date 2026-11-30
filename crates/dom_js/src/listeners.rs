@@ -206,6 +206,18 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::create_child(self.scope, owner)
     }
 
+    fn related_top_documents(&mut self, document: &dom::NodeRoot) -> Vec<dom::NodeRoot> {
+        crate::frames::related_top_documents(self.scope, document)
+    }
+
+    fn open_window(
+        &mut self,
+        opener: &dom::NodeRoot,
+        asked: &dom_api::WindowOpen<'_>,
+    ) -> dom_api::OpenedWindow {
+        crate::frames::open_window(self.scope, opener, asked)
+    }
+
     fn frame_policy_changed(&mut self, owner: &dom::NodeRoot, sandbox: dom_api::SandboxFlags) {
         crate::frames::frame_policy_changed(self.scope, owner, sandbox);
     }

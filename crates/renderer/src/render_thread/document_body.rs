@@ -33,6 +33,9 @@ pub(super) struct NavigationCommit {
     pub(super) sandbox_flags: protocol::sandbox::SandboxFlags,
     /// The script engine the browser selected for this document.
     pub(super) script_engine: ScriptEngineKind,
+    /// Target name (`window.name`) carried from the browser's `FrameTreeNode`
+    /// when a navigation lands in a fresh local root (process swap).
+    pub(super) frame_name: Option<String>,
 }
 
 /// A document's body as a commit brings it: its start (all of it, for one

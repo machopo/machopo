@@ -83,8 +83,13 @@ pub(crate) struct State {
     /// canceled (logged), for the tests.
     pub(crate) uncaught_exceptions: u64,
     /// What `testRunner.reportHarnessResults` was last given, until the
-    /// host takes it (`ScriptEngine::take_harness_results`).
-    pub(crate) harness_results: Option<String>,
+    /// host takes it (`EngineLocalRoot::take_harness_results` /
+    /// `ScriptEngine::take_harness_results`), keyed by the reporting local
+    /// root (`None` for a worker).
+    pub(crate) harness_results: Vec<(Option<dom_api::FrameId>, String)>,
+    /// Whether this engine runs with `web_tests` enabled (for installing
+    /// `testRunner` on script-opened windows too).
+    pub(crate) web_tests: bool,
     /// The WebDriver scripts that have settled since the host last asked
     /// (`ScriptEngine::take_webdriver_results`): their ids and results.
     pub(crate) webdriver_results: Vec<(
@@ -272,7 +277,8 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
             names_made: 0,
             string_conversions: 0,
             uncaught_exceptions: 0,
-            harness_results: None,
+            harness_results: Vec::new(),
+            web_tests: false,
             webdriver_results: Vec::new(),
             when_defined: rustc_hash::FxHashMap::default(),
             cookie_host: None,

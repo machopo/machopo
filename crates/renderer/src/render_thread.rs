@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -361,6 +361,148 @@ struct PageState {
     own_history_entries: OwnHistoryEntries,
 }
 
+/// State for a local root created synchronously by `window.open()`
+/// (`RendererFrameClient::create_new_window`), waiting for
+/// [`RenderThread::adopt_opened_roots`] to attach its compositor widget and
+/// layout right after the current task finishes.
+pub(super) struct PendingOpenedRoot {
+    page: PageToken,
+    local_root: LocalFrameToken,
+    devtools_frame_token: DevToolsFrameToken,
+    frame_sink_id: FrameSinkId,
+    visual_properties: VisualProperties,
+    hidden: bool,
+    focused: bool,
+    to_browser: BrowserSender,
+    own_history_entries: OwnHistoryEntries,
+    log_agent: Rc<log_agent::LogAgent>,
+    network_agent: Rc<network_agent::NetworkAgent>,
+    page_agent: Rc<page_agent::PageAgent>,
+    dom_agent: Rc<dom_agent::DomAgent>,
+    css_agent: Rc<css_agent::CssAgent>,
+    overlay_agent: Rc<overlay_agent::OverlayAgent>,
+    devtools_states: Rc<devtools::SessionStates>,
+}
+
+/// Main-thread factory shared (`Rc`) between [`ThreadState`] and every
+/// [`documents::RendererFrameClient`] so a synchronous `window.open()` inside
+/// script can construct the new local root's clients and queue its widget state
+/// for adoption after the task. Never borrowed across a callback.
+pub(super) struct OpenedRootFactory {
+    process_to_browser: BrowserSender,
+    id_prefix: u64,
+    scheduler: Arc<MainThreadScheduler>,
+    request_urls: crate::loader::RequestUrls,
+    blob_urls: BlobUrls,
+    pending: RefCell<Vec<PendingOpenedRoot>>,
+}
+
+impl OpenedRootFactory {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_opened_page(
+        self: &Rc<Self>,
+        page: PageToken,
+        local_root: LocalFrameToken,
+        devtools_frame_token: DevToolsFrameToken,
+        frame_sink_id: FrameSinkId,
+        visual_properties: VisualProperties,
+        hidden: bool,
+        focused: bool,
+        initial_loader: u64,
+    ) -> dom_api::OpenedPage {
+        let bound = self.process_to_browser.bound(local_root);
+        let log_agent = Rc::new(log_agent::LogAgent::new(bound.clone()));
+        let network_agent = Rc::new(network_agent::NetworkAgent::new(
+            bound.clone(),
+            self.id_prefix,
+            log_agent.clone(),
+        ));
+        let page_agent = Rc::new(page_agent::PageAgent::new(
+            bound.clone(),
+            network_agent.clone(),
+        ));
+        let dom_agent = Rc::new(dom_agent::DomAgent::new(bound.clone()));
+        let css_agent = Rc::new(css_agent::CssAgent::new(
+            bound.clone(),
+            dom_agent.clone(),
+            page_agent.clone(),
+            self.id_prefix,
+        ));
+        let overlay_agent = Rc::new(overlay_agent::OverlayAgent::new(
+            bound.clone(),
+            dom_agent.clone(),
+        ));
+        let devtools_states = Rc::new(devtools::SessionStates::new(bound.clone()));
+        let own_history_entries = OwnHistoryEntries::default();
+
+        let load_sink = Box::new(documents::RendererLoadSink {
+            local_root,
+            to_browser: bound.clone(),
+            scheduler: self.scheduler.clone(),
+            request_urls: self.request_urls.clone(),
+            blob_urls: self.blob_urls.clone(),
+            network_agent: network_agent.clone(),
+        });
+        let frame_client = Box::new(documents::RendererFrameClient {
+            local_root,
+            to_browser: bound.clone(),
+            page_agent: page_agent.clone(),
+            dom_agent: dom_agent.clone(),
+            network_agent: network_agent.clone(),
+            scheduler: self.scheduler.clone(),
+            own_history_entries: own_history_entries.clone(),
+            opened_roots: Rc::clone(self),
+        });
+        let storage_host = Box::new(documents::RendererStorageHost {
+            local_root,
+            to_browser: bound.clone(),
+            scheduler: self.scheduler.clone(),
+        });
+
+        self.pending.borrow_mut().push(PendingOpenedRoot {
+            page,
+            local_root,
+            devtools_frame_token,
+            frame_sink_id,
+            visual_properties,
+            hidden,
+            focused,
+            to_browser: bound,
+            own_history_entries,
+            log_agent,
+            network_agent,
+            page_agent,
+            dom_agent,
+            css_agent,
+            overlay_agent,
+            devtools_states,
+        });
+
+        dom_api::OpenedPage {
+            local_token: local_root,
+            devtools_token: devtools_frame_token,
+            frame_client,
+            load_sink,
+            storage_host,
+            initial_loader: Some(initial_loader),
+            focused,
+            hidden,
+        }
+    }
+
+    fn take_pending(&self) -> Vec<PendingOpenedRoot> {
+        std::mem::take(&mut *self.pending.borrow_mut())
+    }
+
+    fn clear(&self) {
+        for opened in self.take_pending() {
+            opened.dom_agent.dom_gone();
+            opened.css_agent.dom_gone();
+            opened.overlay_agent.dom_gone();
+        }
+    }
+}
+
 /// Process / main-thread state shared across all pages and local roots
 /// (`content::RenderThreadImpl` / `blink::ThreadState`).
 struct ThreadState {
@@ -404,6 +546,9 @@ struct ThreadState {
     /// Per-local-root DevTools views read by `DevToolsQueueHandle` while
     /// script is paused.
     devtools_views: Rc<devtools::DevToolsViews>,
+    /// Shared factory for synchronous `window.open()` local roots created
+    /// inside script calls and adopted by `RenderThread::adopt_opened_roots`.
+    opened_roots: Rc<OpenedRootFactory>,
     /// Popup requests belonging to another local root drained during an
     /// inline input handler, flushed in `after_task`.
     deferred_popups: Vec<dom::PopupRequest>,
@@ -503,6 +648,7 @@ impl Drop for RenderThread {
         // of its own engine, on itself).
         self.thread.workers.terminate_all();
         self.thread.devtools_views.clear();
+        self.thread.opened_roots.clear();
         for root in &self.local_roots {
             root.dom_agent.dom_gone();
             root.css_agent.dom_gone();
@@ -550,6 +696,15 @@ impl RenderThread {
             num_raster_threads: flags.num_raster_threads,
             tile_memory_limit: flags.tile_memory_limit,
         };
+        let request_urls = crate::loader::RequestUrls::default();
+        let opened_roots = Rc::new(OpenedRootFactory {
+            process_to_browser: to_browser.clone(),
+            id_prefix,
+            scheduler: scheduler.clone(),
+            request_urls: request_urls.clone(),
+            blob_urls: blob_urls.clone(),
+            pending: RefCell::new(Vec::new()),
+        });
         Self {
             local_roots: Vec::new(),
             pages: Vec::new(),
@@ -581,7 +736,7 @@ impl RenderThread {
                 caret_blink_interval: flags.caret_blink_interval.filter(|i| !i.is_zero()),
                 parser_budget: flags.parser_budget,
                 new_content_rendering_delay: flags.new_content_rendering_delay,
-                request_urls: crate::loader::RequestUrls::default(),
+                request_urls,
                 blob_urls,
                 web_tests: flags.web_tests,
                 automation: flags.automation,
@@ -593,6 +748,7 @@ impl RenderThread {
                 scheduler,
                 engine_is_wasm: false,
                 devtools_views: Rc::new(devtools::DevToolsViews::default()),
+                opened_roots,
                 deferred_popups: Vec::new(),
                 deferred_webdriver_results: Vec::new(),
                 compositor_handle: None,
@@ -726,6 +882,8 @@ impl RenderThread {
     }
 
     fn after_task(&mut self) {
+        self.adopt_opened_roots();
+        self.send_harness_results();
         self.handle_all_popup_requests();
         self.for_each_root(|active| {
             active.handle_frame_requests();
@@ -1038,76 +1196,7 @@ impl RenderThread {
         let devtools_states = Rc::new(devtools::SessionStates::new(bound.clone()));
         let pending_input = PendingUserInput::default();
 
-        if let Some(compositor) = self.thread.compositor.take() {
-            let defaults = LayerTreeSettings::default();
-            let num_raster_threads = self
-                .thread
-                .compositor_flags
-                .num_raster_threads
-                .unwrap_or(defaults.num_raster_threads);
-            match CompositorHandle::spawn(compositor, num_raster_threads) {
-                Ok(handle) => self.thread.compositor_handle = Some(handle),
-                Err(error) => tracing::error!(%error, "could not spawn compositor thread"),
-            }
-        }
-        let widget = self
-            .thread
-            .compositor_handle
-            .as_ref()
-            .map(|compositor_handle| {
-                let viz = self.thread.viz.for_sink(frame_sink_id);
-                let shared_images = self.thread.gpu.then(|| {
-                    let viz_send = viz.clone();
-                    let regions = viz.clone();
-                    compositor::SharedImages::with_regions(
-                        move |msg| {
-                            let _ = viz_send.send(msg);
-                        },
-                        move |len| regions.take_region(len),
-                    )
-                });
-                let frame_sink = ChannelLayerTreeFrameSink::new(viz);
-                let defaults = LayerTreeSettings::default();
-                let to_main = self.thread.scheduler.clone();
-                let posted_input = pending_input.clone();
-                let layer_tree_host = LayerTreeHost::new_threaded(
-                    local_root,
-                    LayerTreeSettings {
-                        wait_for_all_pipeline_stages_before_draw: self
-                            .thread
-                            .compositor_flags
-                            .wait_for_all_pipeline_stages_before_draw,
-                        shared_images,
-                        num_raster_threads: self
-                            .thread
-                            .compositor_flags
-                            .num_raster_threads
-                            .unwrap_or(defaults.num_raster_threads),
-                        tile_memory_limit: self
-                            .thread
-                            .compositor_flags
-                            .tile_memory_limit
-                            .unwrap_or(defaults.tile_memory_limit),
-                        ..defaults
-                    },
-                    Box::new(frame_sink),
-                    compositor_handle,
-                    move |task| {
-                        if let ToMainThread::Input {
-                            event,
-                            attribution,
-                            document,
-                            ..
-                        } = &task
-                        {
-                            posted_input.enqueue(Pending::of(event, *attribution, *document));
-                        }
-                        to_main.post_compositor(local_root, task);
-                    },
-                    bound.clone(),
-                );
-                FrameWidget::new(layer_tree_host)
-            });
+        let widget = self.make_frame_widget(local_root, frame_sink_id, &pending_input, &bound);
 
         let mut render_frames = render_frame::RenderFrames::default();
         render_frames.set_top_tokens(local_root, devtools_frame_token);
@@ -1198,6 +1287,213 @@ impl RenderThread {
             }
             if is_main_frame || new_page {
                 active.set_focus(focused);
+            }
+        }
+    }
+
+    /// Spawns the shared compositor thread on the first local root and builds
+    /// a `FrameWidget` bound to `local_root` and `frame_sink_id`.
+    fn make_frame_widget(
+        &mut self,
+        local_root: LocalFrameToken,
+        frame_sink_id: FrameSinkId,
+        pending_input: &PendingUserInput,
+        bound: &BrowserSender,
+    ) -> Option<FrameWidget> {
+        if let Some(compositor) = self.thread.compositor.take() {
+            let defaults = LayerTreeSettings::default();
+            let num_raster_threads = self
+                .thread
+                .compositor_flags
+                .num_raster_threads
+                .unwrap_or(defaults.num_raster_threads);
+            match CompositorHandle::spawn(compositor, num_raster_threads) {
+                Ok(handle) => self.thread.compositor_handle = Some(handle),
+                Err(error) => tracing::error!(%error, "could not spawn compositor thread"),
+            }
+        }
+        self.thread
+            .compositor_handle
+            .as_ref()
+            .map(|compositor_handle| {
+                let viz = self.thread.viz.for_sink(frame_sink_id);
+                let shared_images = self.thread.gpu.then(|| {
+                    let viz_send = viz.clone();
+                    let regions = viz.clone();
+                    compositor::SharedImages::with_regions(
+                        move |msg| {
+                            let _ = viz_send.send(msg);
+                        },
+                        move |len| regions.take_region(len),
+                    )
+                });
+                let frame_sink = ChannelLayerTreeFrameSink::new(viz);
+                let defaults = LayerTreeSettings::default();
+                let to_main = self.thread.scheduler.clone();
+                let posted_input = pending_input.clone();
+                let layer_tree_host = LayerTreeHost::new_threaded(
+                    local_root,
+                    LayerTreeSettings {
+                        wait_for_all_pipeline_stages_before_draw: self
+                            .thread
+                            .compositor_flags
+                            .wait_for_all_pipeline_stages_before_draw,
+                        shared_images,
+                        num_raster_threads: self
+                            .thread
+                            .compositor_flags
+                            .num_raster_threads
+                            .unwrap_or(defaults.num_raster_threads),
+                        tile_memory_limit: self
+                            .thread
+                            .compositor_flags
+                            .tile_memory_limit
+                            .unwrap_or(defaults.tile_memory_limit),
+                        ..defaults
+                    },
+                    Box::new(frame_sink),
+                    compositor_handle,
+                    move |task| {
+                        if let ToMainThread::Input {
+                            event,
+                            attribution,
+                            document,
+                            ..
+                        } = &task
+                        {
+                            posted_input.enqueue(Pending::of(event, *attribution, *document));
+                        }
+                        to_main.post_compositor(local_root, task);
+                    },
+                    bound.clone(),
+                );
+                FrameWidget::new(layer_tree_host)
+            })
+    }
+
+    /// Adopts any local roots created synchronously by `window.open()` during
+    /// the last task, attaching their compositor widget, `DevToolsView`, and
+    /// initial `about:blank` layout.
+    pub(super) fn adopt_opened_roots(&mut self) {
+        let pending = self.thread.opened_roots.take_pending();
+        for opened in pending {
+            if self
+                .local_roots
+                .iter()
+                .any(|r| r.token == opened.local_root)
+            {
+                continue;
+            }
+            let Some(root_frame) = self
+                .engine
+                .as_mut()
+                .and_then(|engine| engine.frame_of_token(opened.local_root))
+            else {
+                continue;
+            };
+            let page_id = self
+                .engine
+                .as_mut()
+                .and_then(|engine| engine.page_of(root_frame));
+            let new_page = !self.pages.iter().any(|p| p.token == opened.page);
+            if new_page {
+                self.pages.push(PageState {
+                    token: opened.page,
+                    page_id,
+                    page_hidden: opened.hidden,
+                    page_focused: opened.focused,
+                    own_history_entries: opened.own_history_entries,
+                });
+            }
+            let pending_input = PendingUserInput::default();
+            let widget = self.make_frame_widget(
+                opened.local_root,
+                opened.frame_sink_id,
+                &pending_input,
+                &opened.to_browser,
+            );
+            let mut render_frames = render_frame::RenderFrames::default();
+            render_frames.set_top_tokens(opened.local_root, opened.devtools_frame_token);
+
+            self.thread.devtools_views.register_root(
+                opened.local_root,
+                devtools::DevToolsView {
+                    root_frame: Some(root_frame),
+                    to_browser: opened.to_browser.clone(),
+                    page_agent: opened.page_agent.clone(),
+                    network_agent: opened.network_agent.clone(),
+                    log_agent: opened.log_agent.clone(),
+                    dom_agent: opened.dom_agent.clone(),
+                    css_agent: opened.css_agent.clone(),
+                    overlay_agent: opened.overlay_agent.clone(),
+                    devtools_states: opened.devtools_states.clone(),
+                },
+            );
+
+            self.local_roots.push(LocalRootWidget {
+                token: opened.local_root,
+                devtools_frame_token: opened.devtools_frame_token,
+                page: opened.page,
+                is_main_frame: true,
+                to_browser: opened.to_browser,
+                widget,
+                visual_properties: VisualProperties::default(),
+                window_screen_rect: None,
+                hidden: false,
+                last_main_frame: 0.0,
+                next_caret_blink: None,
+                new_content_due: None,
+                empty_frame_wanted: false,
+                activation_told: false,
+                intersections_computed: None,
+                intersections_due: None,
+                resize_loop_error: false,
+                animations_running: false,
+                popup: None,
+                popup_closed_by_press: None,
+                pending_mouse_move: None,
+                cursor: protocol::renderer::CursorType::Pointer,
+                under_mouse_pre_paints: None,
+                mouse_move_acks: 0,
+                pending_move_input: None,
+                idle_frame_wanted: false,
+                retried_blocked_scripts: false,
+                pending_input,
+                webdriver_state: webdriver::WebDriverState::new(self.thread.id_prefix),
+                devtools_sessions: Vec::new(),
+                devtools_states: opened.devtools_states,
+                frames_changed: true,
+                render_frames,
+                dom_agent: opened.dom_agent,
+                css_agent: opened.css_agent,
+                css_refetches: std::collections::HashMap::new(),
+                overlay_agent: opened.overlay_agent,
+                page_agent: opened.page_agent,
+                network_agent: opened.network_agent,
+                log_agent: opened.log_agent,
+                root_frame: Some(root_frame),
+            });
+
+            if let Some(mut active) = self.active_root(opened.local_root) {
+                if opened.visual_properties.viewport_size != gfx::Size::new(0, 0)
+                    || opened.visual_properties.local_surface_id
+                        != protocol::viz::LocalSurfaceId::default()
+                {
+                    active.root.visual_properties = opened.visual_properties;
+                    active.set_viewport();
+                    if let Some(widget) = active.widget_opt() {
+                        widget.layer_tree_host.set_viewport_rect_and_scale(
+                            opened.visual_properties.viewport_size,
+                            opened.visual_properties.device_scale_factor,
+                            opened.visual_properties.local_surface_id,
+                        );
+                    }
+                }
+                if opened.hidden {
+                    active.set_page_visible(false);
+                }
+                active.set_focus(opened.focused);
+                active.show_initial_document();
             }
         }
     }
@@ -1309,6 +1605,7 @@ impl RenderThread {
                 paint_holding,
                 sandbox_flags,
                 script_engine,
+                frame_name,
             } => {
                 let Some(target) = local_root else {
                     return true;
@@ -1338,6 +1635,7 @@ impl RenderThread {
                     paint_holding,
                     sandbox_flags,
                     script_engine,
+                    frame_name,
                 };
                 if let Some(mut active) = self.active_root(target) {
                     active.commit_navigation_body(commit, body.into_bytes(), body_pipe);
@@ -1529,7 +1827,8 @@ impl RenderThread {
             | RendererMsg::CookiesEnabled { .. }
             | RendererMsg::FontFamily { .. }
             | RendererMsg::FontFallback { .. }
-            | RendererMsg::FontFiles { .. } => {}
+            | RendererMsg::FontFiles { .. }
+            | RendererMsg::NewWindowCreated { .. } => {}
             RendererMsg::StorageAreaChangeFailed { area, key, value } => {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.storage_change_failed(area, &key, value);
@@ -1798,6 +2097,7 @@ impl ActiveRoot<'_> {
             paint_holding,
             sandbox_flags,
             script_engine,
+            frame_name,
         } = commit;
         let time_origin = self
             .thread
@@ -1851,6 +2151,7 @@ impl ActiveRoot<'_> {
                 bypass_cache,
                 sandbox_flags,
                 script_engine,
+                frame_name.as_deref(),
             )
         } else {
             let Ok(document_url) = Url::parse(&document_url) else {
@@ -1962,6 +2263,7 @@ impl ActiveRoot<'_> {
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
         script_engine: ScriptEngineKind,
+        frame_name: Option<&str>,
     ) -> bool {
         if self
             .root
@@ -1990,6 +2292,7 @@ impl ActiveRoot<'_> {
             bypass_cache,
             sandbox,
             script_engine,
+            frame_name,
         );
         true
     }

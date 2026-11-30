@@ -47,6 +47,9 @@ impl V8Engine {
         let mut data = V8PerIsolateData::new();
         // The isolate's DOM, made with the engine.
         state::install(data.isolate(), crate::templates::GlobalKind::Window);
+        if let Some(state) = bindings::isolate_state_mut::<State>(data.isolate()) {
+            state.web_tests = settings.web_tests;
+        }
         // What DevTools calls its nodes.
         bindings::devtools::set_subtypes(data.isolate(), Box::new(crate::devtools_page::subtype));
         let bootstrap = {
@@ -433,6 +436,7 @@ impl ScriptEngine for V8Engine {
                     sink.frame_gone(frame.id);
                 }
             }
+            state.harness_results.retain(|(of, _)| *of != Some(root));
         }
         // Clear ONLY this local root's inspector context group (other local
         // roots' context groups stay untouched).
@@ -459,7 +463,30 @@ impl ScriptEngine for V8Engine {
     }
 
     fn local_root_set_layout(&mut self, root: FrameId, layout: Box<dyn dom_api::FrameLayout>) {
-        self.state().layouts.set(root, layout);
+        let state = self.state();
+        state.layouts.set(root, layout);
+        // Replay any child frames already created inside this local root
+        // before its host attached a layout (e.g. an iframe inserted into a
+        // script-opened window's initial `about:blank` during `window.open`'s
+        // task): parents first, in creation order.
+        let children: Vec<_> = state
+            .frames
+            .iter_in(root)
+            .filter_map(|frame| Some((frame.id, frame.owner.clone()?, frame.document.clone())))
+            .collect();
+        for (id, owner, document) in children {
+            let (parent, owner_id, document_id) = state.dom.read(|cx| {
+                let owner = owner.get(cx.gc);
+                (
+                    cx.node_id(cx.document_of(owner)),
+                    cx.node_id(owner),
+                    cx.node_id(document.get(cx.gc)),
+                )
+            });
+            if let Some(layout) = state.layouts.get_mut(root) {
+                layout.child_frame_created(id, parent, owner_id, document, document_id);
+            }
+        }
     }
 
     fn local_root_dom_and_layout(
@@ -1670,8 +1697,37 @@ impl ScriptEngine for V8Engine {
     }
 
     fn take_harness_results(&mut self) -> Option<String> {
-        bindings::isolate_state_mut::<State>(self.data.isolate())
-            .and_then(|state| state.harness_results.take())
+        let results = &mut self.state().harness_results;
+        (!results.is_empty()).then(|| results.remove(0).1)
+    }
+
+    fn local_root_take_harness_results(&mut self, root: FrameId) -> Option<String> {
+        let results = &mut self.state().harness_results;
+        let at = results.iter().position(|(of, _)| *of == Some(root))?;
+        Some(results.remove(at).1)
+    }
+
+    fn local_root_document(&mut self, root: FrameId) -> Option<NodeRoot> {
+        self.state()
+            .frames
+            .get(root)
+            .map(|frame| frame.document.clone())
+    }
+
+    fn set_frame_name(&mut self, frame: FrameId, name: &str) {
+        let Some(document) = self
+            .state()
+            .frames
+            .get(frame)
+            .map(|frame| frame.document.clone())
+        else {
+            return;
+        };
+        self.state().dom.mutate(|cx| {
+            if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                cx.set_window_name(window, name.to_owned());
+            }
+        });
     }
 
     fn set_idle(&mut self, idle: bool) {
@@ -1852,11 +1908,15 @@ impl V8Engine {
             let frame = state.frames.get(frame)?;
             Some((frame.parent, frame.owner.clone()))
         };
-        // The frame's realm before, if it has one: it navigates.
-        let before = {
+        // The frame's realm and document before, if it has one: it navigates.
+        let (before, before_document) = {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
             let (state, _) = state_scope.state();
-            state.frames.get(frame).map(|frame| frame.context.clone())
+            state
+                .frames
+                .get(frame)
+                .map(|frame| (frame.context.clone(), frame.document.clone()))
+                .unzip()
         };
         // A child frame that navigates: the frames of its document before go with it.
         if !is_root && before.is_some() {
@@ -1976,6 +2036,40 @@ impl V8Engine {
                 owner,
                 false,
             ));
+            // HTML's `opener`, `opened_by_script`, and `window.name` belong to
+            // the browsing context: carry them onto the new window, and
+            // retarget every top-level window whose `opener` pointed at the
+            // old window to the new window so a later close clears `opener`.
+            if let Some(before) = &before_document {
+                let tops: Vec<NodeRoot> = state
+                    .frames
+                    .iter()
+                    .filter(|existing| existing.parent.is_none())
+                    .map(|existing| existing.document.clone())
+                    .collect();
+                state.dom.mutate(|cx| {
+                    let (Some(before), Some(after)) = (
+                        cx.window_of(before.get(cx.gc)),
+                        cx.window_of(document.get(cx.gc)),
+                    ) else {
+                        return;
+                    };
+                    if is_root {
+                        cx.set_window_opener(after, cx.window_opener(before));
+                        cx.set_window_opened_by_script(after, cx.window_opened_by_script(before));
+                    }
+                    cx.set_window_name(after, cx.window_name(before));
+                    for top in &tops {
+                        if let Some(top) = cx.window_of(top.get(cx.gc))
+                            && cx
+                                .window_opener(top)
+                                .is_some_and(|opener| elise::Gc::ptr_eq(opener, before))
+                        {
+                            cx.set_window_opener(top, Some(after));
+                        }
+                    }
+                });
+            }
         }
         Some(document)
     }
@@ -2085,7 +2179,16 @@ fn report_harness_results(
     _: v8::ReturnValue<'_>,
 ) {
     let text = args.get(0).to_rust_string_lossy(scope);
+    let context = scope.get_current_context();
+    let context = v8::Global::new(scope, context);
     if let Some(state) = bindings::isolate_state_mut::<State>(scope) {
-        state.harness_results = Some(text);
+        let local_root = state
+            .frames
+            .iter()
+            .find(|frame| frame.context == context)
+            .map(|frame| frame.local_root);
+        // Keep the latest report per local root.
+        state.harness_results.retain(|(of, _)| *of != local_root);
+        state.harness_results.push((local_root, text));
     }
 }

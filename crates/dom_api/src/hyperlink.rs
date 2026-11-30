@@ -294,12 +294,15 @@ fn link_href<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> Option<dom::StrRef
 const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
 
 /// The frame a hyperlink's `target` names, from `document`'s (HTML's
-/// rules for choosing a navigable): none for one that opens a new tab
-/// (`_blank`, or a name no frame has).
-fn chosen_document<'gc>(
+/// rules for choosing a navigable), its page's or one of `related`'s
+/// (the top-level documents of the pages related to it,
+/// `ScriptHost::related_top_documents`): none for one that opens a new
+/// window (`_blank`, or a name no frame has). `window.open`'s too.
+pub(crate) fn chosen_document<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
     target: &str,
+    related: &[NodeRef<'gc>],
 ) -> Option<NodeRef<'gc>> {
     let parent =
         |document: NodeRef<'gc>| cx.frame_owner(document).map(|owner| cx.document_of(owner));
@@ -322,11 +325,20 @@ fn chosen_document<'gc>(
         return None;
     }
     // A name: this frame, its descendants, then the page's others in tree
-    // order (Blink's `FrameTree::FindFrameForNavigation`).
-    let named = |at: NodeRef<'gc>| {
-        cx.frame_owner(at)
-            .and_then(|owner| cx.attribute_value_by_id(owner, names::local::NAME))
-            .is_some_and(|name| name.borrow().to_str() == target)
+    // order, then the related pages' (Blink's
+    // `FrameTree::FindFrameForNavigation`): a child frame by its iframe's
+    // `name` or `window.name`, a top-level one by its `window.name`.
+    let named = |at: NodeRef<'gc>| match cx.frame_owner(at) {
+        Some(owner) => {
+            cx.window_of(at)
+                .is_some_and(|window| !cx.is_discarded(at) && cx.window_name(window) == target)
+                || cx
+                    .attribute_value_by_id(owner, names::local::NAME)
+                    .is_some_and(|name| name.borrow().to_str() == target)
+        }
+        None => cx
+            .window_of(at)
+            .is_some_and(|window| !cx.is_discarded(at) && cx.window_name(window) == target),
     };
     let in_tree = |root: NodeRef<'gc>| {
         let mut found = None;
@@ -342,7 +354,9 @@ fn chosen_document<'gc>(
         }
         found
     };
-    in_tree(document).or_else(|| in_tree(top(document)))
+    in_tree(document)
+        .or_else(|| in_tree(top(document)))
+        .or_else(|| related.iter().find_map(|&other| in_tree(other)))
 }
 
 /// HTML's "follow the hyperlink" of `element` (an `<a>` or `<area>`),
@@ -399,7 +413,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
                 shift.then_some(false)
             }
         });
-        let chosen = chosen_document(cx, document, &target);
+        let chosen = chosen_document(cx, document, &target, &[]);
         // A target no frame has opens a new window, which a sandbox may
         // forbid, the console told even of a script's click (Blink's
         // `CreateNewWindow` checks it first); the user's keys' new tab it

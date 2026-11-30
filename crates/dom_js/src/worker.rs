@@ -467,7 +467,8 @@ impl WorkerEngine for V8WorkerEngine {
     }
 
     fn take_harness_results(&mut self) -> Option<String> {
-        self.state().harness_results.take()
+        let results = &mut self.state().harness_results;
+        (!results.is_empty()).then(|| results.remove(0).1)
     }
 
     fn set_worker_host(&mut self, host: Box<dyn dom_api::WorkerHost>) {

@@ -72,6 +72,21 @@ pub struct Window {
     /// positive infinity until user input activates it, negative infinity
     /// once its transient activation is consumed.
     last_activation: Cell<f64>,
+    /// The window of the browsing context that opened this one's
+    /// (`window.open`: HTML's opener browsing context, its active
+    /// window), for a top-level one; none for one opened with noopener,
+    /// one script set `opener` to null on, or one no page opened. The
+    /// engine moves it on as either navigates (`Cx::set_window_opener`).
+    opener: Member<Window>,
+    /// Its browsing context's name (`window.name`, HTML's navigable's
+    /// target name): an iframe's `name` as it was made, a new window's as
+    /// `window.open` named it, or what script set; the engine moves it on
+    /// as the browsing context navigates.
+    name: LocalExternal<Cell<String>>,
+    /// Its top-level browsing context was made by script (`window.open`:
+    /// HTML's "is created by script", Blink's `Page::OpenedByDOM`), which
+    /// script may close; the engine moves it on as it navigates.
+    opened_by_script: Cell<bool>,
     /// Its `customElements`, once asked for.
     pub(crate) custom_elements: Member<crate::CustomElementRegistry>,
     /// HTML's current event (`window.event`): the event whose listener of
@@ -331,6 +346,9 @@ impl<'gc> Cx<'_, 'gc> {
                 focus_visible: Cell::new(true),
                 page_hidden: Cell::new(false),
                 last_activation: Cell::new(f64::INFINITY),
+                opener: None,
+                name: LocalExternal::new(Cell::new(String::new())),
+                opened_by_script: Cell::new(false),
                 custom_elements: None,
                 current_event: None,
                 wrapper: (),
@@ -360,6 +378,40 @@ impl<'gc> Cx<'_, 'gc> {
         data.window.set(self.gc, Some(window));
         // The new document's entry has its own state.
         self.set_window_history_state(window, None);
+    }
+
+    /// The window of the browsing context that opened `window`'s, as
+    /// last set: one that has gone since (its page closed, its iframe
+    /// removed) is still it, for the caller to see it discarded.
+    pub fn window_opener(&self, window: Gc<'gc, Window>) -> Option<Gc<'gc, Window>> {
+        window.opener.get(self.gc)
+    }
+
+    /// `window`'s opener is `opener` now (a new window's; none: HTML's
+    /// disowning, `opener = null`).
+    pub fn set_window_opener(&self, window: Gc<'gc, Window>, opener: Option<Gc<'gc, Window>>) {
+        window.opener.set(self.gc, opener);
+    }
+
+    /// `window`'s browsing context's name (`window.name`).
+    pub fn window_name(&self, window: Gc<'gc, Window>) -> String {
+        let name = window.name.take();
+        window.name.set(name.clone());
+        name
+    }
+
+    /// `window`'s browsing context's name is `name` now.
+    pub fn set_window_name(&self, window: Gc<'gc, Window>, name: String) {
+        window.name.set(name);
+    }
+
+    /// Whether `window`'s top-level browsing context was made by script.
+    pub fn window_opened_by_script(&self, window: Gc<'gc, Window>) -> bool {
+        window.opened_by_script.get()
+    }
+
+    pub fn set_window_opened_by_script(&self, window: Gc<'gc, Window>, opened: bool) {
+        window.opened_by_script.set(opened);
     }
 
     /// `window` activated (HTML's activation notification steps, for each

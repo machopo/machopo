@@ -1,0 +1,790 @@
+//! `window.open()`, `window.opener`, `window.name`, per-local-root testharness
+//! isolation, initial `about:blank` title syncing, and child-frame layout
+//! replay before a layout attaches.
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dom::{FrameNavigation, NodeId};
+use dom_api::{
+    ClassicScript, DevToolsFrameToken, EngineSettings, FetchOrigin, FrameClient, FrameId,
+    FrameLayout, LoadSink, LocalFrameToken, NewWindow, NewWindowAsked, OpenedPage, ScriptEngine,
+    StorageHost,
+};
+use dom_js::V8Engine;
+use gfx::{ElementBox, PointF, RectF, SizeF, Viewport};
+use protocol::sandbox::SandboxFlags;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedOpen {
+    opener: LocalFrameToken,
+    url: String,
+    name: String,
+    user_gesture: bool,
+    noopener: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RecordedNav {
+    frame: Option<LocalFrameToken>,
+    initiator: Option<LocalFrameToken>,
+    navigation: FrameNavigation,
+}
+
+#[derive(Clone, Copy)]
+enum OpenMode {
+    Allow,
+    Block,
+    Ignore,
+}
+
+struct NullLoadSink;
+
+impl LoadSink for NullLoadSink {
+    fn start_fetch(&mut self, _: FrameId, _: &dom::FetchRequest, _: &FetchOrigin) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn start_image_fetch(
+        &mut self,
+        _: FrameId,
+        _: NodeId,
+        _: &str,
+        _: Option<&str>,
+        _: &FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn start_script_fetch(
+        &mut self,
+        _: FrameId,
+        _: NodeId,
+        _: &dom::ScriptRequest,
+        _: Option<&str>,
+        _: &FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn start_sheet_fetch(
+        &mut self,
+        _: FrameId,
+        _: NodeId,
+        _: &str,
+        _: Option<dom::ScriptCors>,
+        _: Option<&str>,
+        _: &FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, _: FrameId) {}
+}
+
+struct NullStorageHost;
+
+impl StorageHost for NullStorageHost {
+    fn open_storage_area(
+        &self,
+        _: LocalFrameToken,
+        _: dom::StorageKind,
+    ) -> Option<dom_api::OpenedStorageArea> {
+        None
+    }
+    fn storage_changed(&self, _: dom::StorageChange) {}
+}
+
+#[derive(Clone)]
+struct WindowOpener {
+    mode: Rc<Cell<OpenMode>>,
+    opens: Rc<RefCell<Vec<RecordedOpen>>>,
+    navigations: Rc<RefCell<Vec<RecordedNav>>>,
+    opened_tokens: Rc<RefCell<Vec<LocalFrameToken>>>,
+    titles: Rc<RefCell<Vec<String>>>,
+}
+
+impl WindowOpener {
+    fn new(mode: OpenMode) -> Self {
+        Self {
+            mode: Rc::new(Cell::new(mode)),
+            opens: Rc::default(),
+            navigations: Rc::default(),
+            opened_tokens: Rc::default(),
+            titles: Rc::default(),
+        }
+    }
+
+    fn set_mode(&self, mode: OpenMode) {
+        self.mode.set(mode);
+    }
+
+    fn take_opens(&self) -> Vec<RecordedOpen> {
+        std::mem::take(&mut *self.opens.borrow_mut())
+    }
+
+    fn take_navigations(&self) -> Vec<RecordedNav> {
+        std::mem::take(&mut *self.navigations.borrow_mut())
+    }
+
+    fn take_titles(&self) -> Vec<String> {
+        std::mem::take(&mut *self.titles.borrow_mut())
+    }
+
+    fn opened_tokens(&self) -> Vec<LocalFrameToken> {
+        self.opened_tokens.borrow().clone()
+    }
+}
+
+impl FrameClient for WindowOpener {
+    fn title_changed(&mut self, title: &str) {
+        self.titles.borrow_mut().push(title.to_owned());
+    }
+
+    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+
+    fn child_document_created(&mut self, _: DevToolsFrameToken, _: NodeId) {}
+
+    fn frame_detached(&mut self, _: LocalFrameToken) {}
+
+    fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+        self.navigations.borrow_mut().push(RecordedNav {
+            frame: asked.frame,
+            initiator: asked.initiator,
+            navigation: asked.navigation.clone(),
+        });
+        None
+    }
+
+    fn navigate_child(
+        &mut self,
+        _: &dom_api::ChildNavigationAsked<'_>,
+        _: &dom::Dom,
+    ) -> Option<u64> {
+        None
+    }
+
+    fn create_new_window(&mut self, asked: &NewWindowAsked<'_>) -> NewWindow {
+        self.opens.borrow_mut().push(RecordedOpen {
+            opener: asked.opener,
+            url: asked.url.to_owned(),
+            name: asked.name.to_owned(),
+            user_gesture: asked.user_gesture,
+            noopener: asked.noopener,
+        });
+        match self.mode.get() {
+            OpenMode::Block => NewWindow::Blocked,
+            OpenMode::Ignore => NewWindow::Ignored,
+            OpenMode::Allow if asked.noopener => NewWindow::Ignored,
+            OpenMode::Allow => {
+                let local_token = dom_api::new_frame_token();
+                let devtools_token = DevToolsFrameToken(local_token.0);
+                self.opened_tokens.borrow_mut().push(local_token);
+                NewWindow::Opened(Box::new(OpenedPage {
+                    local_token,
+                    devtools_token,
+                    frame_client: Box::new(self.clone()),
+                    load_sink: Box::new(NullLoadSink),
+                    storage_host: Box::new(NullStorageHost),
+                    initial_loader: Some(99),
+                    focused: true,
+                    hidden: false,
+                }))
+            }
+        }
+    }
+}
+
+fn setup(url: &str, mode: OpenMode) -> (V8Engine, FrameId, LocalFrameToken, WindowOpener) {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    let client = WindowOpener::new(mode);
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_frame_client(Box::new(client.clone()));
+    engine
+        .create_window(root, url, Instant::now())
+        .expect("window created");
+    (engine, root, token, client)
+}
+
+fn run(engine: &mut V8Engine, frame: FrameId, url: &str, source: &str) {
+    engine.run_classic_script(
+        frame,
+        &ClassicScript {
+            source,
+            url,
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+        },
+    );
+    engine.perform_microtask_checkpoint();
+}
+
+fn eval_in(engine: &mut V8Engine, root: FrameId, url: &str, expr: &str) -> String {
+    run(
+        engine,
+        root,
+        url,
+        &format!("testRunner.reportHarnessResults(String({expr}))"),
+    );
+    engine
+        .local_root(root)
+        .unwrap()
+        .take_harness_results()
+        .expect("reported")
+}
+
+#[test]
+fn window_open_features_tokenizer_handles_noopener_noreferrer_and_booleans() {
+    let (mut engine, root, _, client) = setup("https://example.test/page", OpenMode::Allow);
+    let cases = [
+        ("", false, "object"),
+        ("width=400,height=300", false, "object"),
+        ("noopener", true, "null"),
+        ("NOOPENER", true, "null"),
+        ("noreferrer", true, "null"),
+        ("width=400,noopener=1", true, "null"),
+        ("noopener=yes", true, "null"),
+        ("noopener=0", false, "object"),
+        ("noopener=no", false, "object"),
+        ("noopener=0,noreferrer=1", true, "null"),
+    ];
+    for (features, expected_noopener, expected_return) in cases {
+        let got = eval_in(
+            &mut engine,
+            root,
+            "https://example.test/page",
+            &format!(
+                "(() => {{ const w = window.open('/sub', '', '{features}'); return w === null ? 'null' : typeof w; }})()"
+            ),
+        );
+        assert_eq!(got, expected_return, "features={features:?}");
+        let opens = client.take_opens();
+        assert_eq!(opens.len(), 1, "features={features:?}");
+        assert_eq!(
+            opens[0].noopener, expected_noopener,
+            "features={features:?}"
+        );
+        let _ = client.take_navigations();
+    }
+}
+
+#[test]
+fn window_open_rejects_invalid_url_with_syntax_error_without_calling_host() {
+    let (mut engine, root, _, client) = setup("https://example.test/page", OpenMode::Allow);
+    let err = eval_in(
+        &mut engine,
+        root,
+        "https://example.test/page",
+        "(() => { try { window.open('http://[::1'); return 'ok'; } catch (e) { return e.name; } })()",
+    );
+    assert_eq!(err, "SyntaxError");
+    assert!(client.take_opens().is_empty());
+}
+
+#[test]
+fn window_open_about_blank_stays_in_place_with_quirks_skeleton_and_same_origin() {
+    let (mut engine, root, opener_token, client) =
+        setup("https://example.test/dir/page", OpenMode::Allow);
+    for call in [
+        "window.open()",
+        "window.open('')",
+        "window.open('about:blank')",
+        "window.open('about:blank?q=1#frag')",
+    ] {
+        let result = eval_in(
+            &mut engine,
+            root,
+            "https://example.test/dir/page",
+            &format!(
+                "(() => {{ \
+                 const w = {call}; \
+                 w.document.body.textContent = 'hello'; \
+                 return [w.opener === window, w.document.compatMode, w.document.documentElement.tagName, !!w.document.head, w.document.body.textContent, w.location.href].join('|'); \
+                 }})()"
+            ),
+        );
+        assert_eq!(
+            result, "true|BackCompat|HTML|true|hello|about:blank",
+            "{call}"
+        );
+        let opens = client.take_opens();
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0].opener, opener_token);
+        assert!(
+            client.take_navigations().is_empty(),
+            "{call} must stay in place without sending BeginNavigation"
+        );
+    }
+}
+
+#[test]
+fn window_open_with_url_sends_navigation_initiated_by_opener() {
+    let (mut engine, root, opener_token, client) =
+        setup("https://example.test/dir/page", OpenMode::Allow);
+    let name = eval_in(
+        &mut engine,
+        root,
+        "https://example.test/dir/page",
+        "(() => { const w = window.open('next.html', 'popup_name'); return w.name; })()",
+    );
+    assert_eq!(name, "popup_name");
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].url, "https://example.test/dir/next.html");
+    assert_eq!(opens[0].name, "popup_name");
+    let opened_token = *client.opened_tokens().last().unwrap();
+    let navs = client.take_navigations();
+    assert_eq!(
+        navs,
+        vec![RecordedNav {
+            frame: Some(opened_token),
+            initiator: Some(opener_token),
+            navigation: FrameNavigation::To {
+                url: "https://example.test/dir/next.html".to_owned(),
+                replace: false,
+            },
+        }]
+    );
+}
+
+#[test]
+fn window_open_consumes_transient_user_activation_unless_blocked() {
+    let (mut engine, root, _, client) = setup("https://example.test/page", OpenMode::Block);
+    let doc = engine.local_root(root).unwrap().document().unwrap();
+    let activate = |engine: &mut V8Engine| {
+        engine.dom_mut().mutate(|cx| {
+            let win = cx.window_of(doc.get(cx.gc)).unwrap();
+            cx.notify_activation(win);
+        });
+    };
+
+    activate(&mut engine);
+    let active_after_block = eval_in(
+        &mut engine,
+        root,
+        "https://example.test/page",
+        "(() => { const w = window.open(''); return `${w === null}|${navigator.userActivation.isActive}`; })()",
+    );
+    assert_eq!(active_after_block, "true|true");
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert!(opens[0].user_gesture);
+
+    client.set_mode(OpenMode::Allow);
+    let active_after_open = eval_in(
+        &mut engine,
+        root,
+        "https://example.test/page",
+        "(() => { const w = window.open(''); return `${w !== null}|${navigator.userActivation.isActive}`; })()",
+    );
+    assert_eq!(active_after_open, "true|false");
+
+    activate(&mut engine);
+    client.set_mode(OpenMode::Ignore);
+    let active_after_ignore = eval_in(
+        &mut engine,
+        root,
+        "https://example.test/page",
+        "(() => { const w = window.open('/x', '', 'noopener'); return `${w === null}|${navigator.userActivation.isActive}`; })()",
+    );
+    assert_eq!(active_after_ignore, "true|false");
+}
+
+#[test]
+fn window_opener_preserves_and_retargets_across_navigations_and_null_disowns() {
+    let (mut engine, opener_root, _, client) =
+        setup("https://example.test/opener1", OpenMode::Allow);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener1",
+        "globalThis.pop = window.open(''); globalThis.tag = 'opener-1';",
+    );
+    let popup_token = client.opened_tokens()[0];
+    let popup_root = engine.frame_of_token(popup_token).expect("popup frame");
+
+    assert_eq!(
+        eval_in(&mut engine, popup_root, "about:blank", "window.opener.tag"),
+        "opener-1"
+    );
+
+    // Navigating popup preserves `opener`.
+    engine
+        .create_window(popup_root, "https://example.test/pop1", Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            "https://example.test/pop1",
+            "window.opener.tag"
+        ),
+        "opener-1"
+    );
+
+    // Navigating opener retargets popup's `opener` to the opener's new Window.
+    engine
+        .create_window(opener_root, "https://example.test/opener2", Instant::now())
+        .unwrap();
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener2",
+        "globalThis.tag = 'opener-2';",
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            "https://example.test/pop1",
+            "window.opener.tag"
+        ),
+        "opener-2"
+    );
+    // `dom::Window.opener` itself is retargeted to `opener2`'s `Window` rather
+    // than pinning `opener1`'s discarded `Window` behind the reused global proxy.
+    let opener2_doc = engine.local_root(opener_root).unwrap().document().unwrap();
+    let popup_doc = engine.local_root(popup_root).unwrap().document().unwrap();
+    engine.dom_mut().read(|cx| {
+        let expected = cx.window_of(opener2_doc.get(cx.gc)).unwrap();
+        let actual = cx
+            .window_opener(cx.window_of(popup_doc.get(cx.gc)).unwrap())
+            .expect("popup still has an opener");
+        assert!(
+            elise::Gc::ptr_eq(actual, expected),
+            "popup's dom::Window.opener must point to the navigated opener Window"
+        );
+    });
+
+    // Assigning a non-null value shadows `opener` on the current window via
+    // `[Replaceable]` without disowning the browsing context's opener.
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            "https://example.test/pop1",
+            "(() => { window.opener = 42; return window.opener; })()"
+        ),
+        "42"
+    );
+    engine
+        .create_window(popup_root, "https://example.test/pop2", Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            "https://example.test/pop2",
+            "window.opener.tag"
+        ),
+        "opener-2"
+    );
+
+    // Assigning `null` disowns `opener` permanently (HTML §7.2.2), surviving
+    // subsequent navigations.
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            "https://example.test/pop2",
+            "(() => { window.opener = null; return window.opener === null; })()"
+        ),
+        "true"
+    );
+    engine
+        .create_window(popup_root, "https://example.test/pop3", Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            popup_root,
+            "https://example.test/pop3",
+            "window.opener === null"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn window_name_persists_across_top_and_child_navigations_and_notifies_host() {
+    let (mut engine, root, token, client) = setup("https://example.test/p1", OpenMode::Allow);
+    assert_eq!(
+        eval_in(&mut engine, root, "https://example.test/p1", "window.name"),
+        ""
+    );
+    run(
+        &mut engine,
+        root,
+        "https://example.test/p1",
+        "window.name = 'main-win';",
+    );
+    assert_eq!(
+        client.take_navigations(),
+        vec![RecordedNav {
+            frame: Some(token),
+            initiator: Some(token),
+            navigation: FrameNavigation::Name("main-win".to_owned()),
+        }]
+    );
+
+    // Preserved across top-level navigation.
+    engine
+        .create_window(root, "https://example.test/p2", Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(&mut engine, root, "https://example.test/p2", "window.name"),
+        "main-win"
+    );
+
+    // Child iframe inherits its `name` attribute, persists across double
+    // navigation, and reports `FrameNavigation::Name` when mutated.
+    run(
+        &mut engine,
+        root,
+        "https://example.test/p2",
+        "const html = document.createElement('html'); \
+         const body = document.createElement('body'); \
+         const f = document.createElement('iframe'); \
+         f.setAttribute('name', 'child-init'); \
+         body.appendChild(f); html.appendChild(body); document.appendChild(html); \
+         globalThis.frame = f;",
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root,
+            "https://example.test/p2",
+            "frame.contentWindow.name"
+        ),
+        "child-init"
+    );
+    let child = engine.child_frames(root)[0];
+    let child_token = engine.frame_token(child).expect("child token");
+    engine
+        .create_window(child, "https://example.test/c1", Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root,
+            "https://example.test/p2",
+            "frame.contentWindow.name"
+        ),
+        "child-init"
+    );
+    let _ = client.take_navigations();
+    run(
+        &mut engine,
+        root,
+        "https://example.test/p2",
+        "frame.contentWindow.name = 'child-renamed';",
+    );
+    assert_eq!(
+        client.take_navigations(),
+        vec![RecordedNav {
+            frame: Some(child_token),
+            initiator: Some(child_token),
+            navigation: FrameNavigation::Name("child-renamed".to_owned()),
+        }]
+    );
+    engine
+        .create_window(child, "https://example.test/c2", Instant::now())
+        .unwrap();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root,
+            "https://example.test/p2",
+            "frame.contentWindow.name"
+        ),
+        "child-renamed"
+    );
+
+    // `set_frame_name` seeds a fresh local root (process swap).
+    let page2 = engine.create_page();
+    let tok2 = dom_api::new_frame_token();
+    let root2 = engine.create_local_root(page2, tok2, DevToolsFrameToken(tok2.0));
+    engine
+        .create_window(root2, "https://other.test/", Instant::now())
+        .unwrap();
+    engine.set_frame_name(root2, "swapped");
+    assert_eq!(
+        eval_in(&mut engine, root2, "https://other.test/", "window.name"),
+        "swapped"
+    );
+}
+
+#[test]
+fn sandbox_without_allow_popups_blocks_window_open_without_calling_host() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    let client = WindowOpener::new(OpenMode::Allow);
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_frame_client(Box::new(client.clone()));
+    engine
+        .create_sandboxed_window(
+            root,
+            "https://example.test/sand",
+            Instant::now(),
+            SandboxFlags::POPUPS,
+        )
+        .unwrap();
+    let got = eval_in(
+        &mut engine,
+        root,
+        "https://example.test/sand",
+        "window.open('https://example.test/next') === null",
+    );
+    assert_eq!(got, "true");
+    assert!(client.take_opens().is_empty());
+    let notes = engine.dom_mut().take_console_notes();
+    assert!(notes.iter().any(|n| n.text.contains("allow-popups")));
+}
+
+#[test]
+fn local_root_take_harness_results_isolates_siblings() {
+    let (mut engine, opener_root, _, client) =
+        setup("https://example.test/opener", OpenMode::Allow);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const w = window.open(''); \
+         testRunner.reportHarnessResults('from-opener'); \
+         w.testRunner.reportHarnessResults('from-popup');",
+    );
+    let popup_token = client.opened_tokens()[0];
+    let popup_root = engine.frame_of_token(popup_token).expect("popup frame");
+
+    assert_eq!(
+        engine
+            .local_root(popup_root)
+            .unwrap()
+            .take_harness_results(),
+        Some("from-popup".to_owned())
+    );
+    assert_eq!(
+        engine
+            .local_root(popup_root)
+            .unwrap()
+            .take_harness_results(),
+        None
+    );
+    assert_eq!(
+        engine
+            .local_root(opener_root)
+            .unwrap()
+            .take_harness_results(),
+        Some("from-opener".to_owned())
+    );
+}
+
+struct RecordingLayout {
+    children: Rc<RefCell<Vec<FrameId>>>,
+}
+
+impl FrameLayout for RecordingLayout {
+    fn shows(&mut self, _: NodeId) -> bool {
+        true
+    }
+    fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+    fn element_box(&self, _: NodeId) -> Option<ElementBox> {
+        None
+    }
+    fn client_rects(&self, _: NodeId) -> Vec<RectF> {
+        Vec::new()
+    }
+    fn viewport(&self) -> Viewport {
+        Viewport {
+            size: SizeF::new(800.0, 600.0),
+            device_scale_factor: 1.0,
+            scroll: PointF::new(0.0, 0.0),
+            content_size: SizeF::new(800.0, 600.0),
+        }
+    }
+    fn window_screen_rect(&self) -> Option<RectF> {
+        None
+    }
+    fn computed_style<'gc>(
+        &self,
+        _: &dom::Cx<'_, 'gc>,
+        _: dom::NodeRef<'gc>,
+    ) -> Option<Arc<computed_style::ComputedStyle>> {
+        None
+    }
+    fn element_at(&mut self, _: PointF) -> Option<NodeId> {
+        None
+    }
+    fn elements_at(&mut self, _: PointF) -> Vec<NodeId> {
+        Vec::new()
+    }
+    fn child_frame_created(
+        &mut self,
+        frame: FrameId,
+        _: NodeId,
+        _: NodeId,
+        _: dom::NodeRoot,
+        _: NodeId,
+    ) {
+        self.children.borrow_mut().push(frame);
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[test]
+fn initial_about_blank_replays_child_iframes_on_layout_attach_and_syncs_title() {
+    let (mut engine, opener_root, _, client) =
+        setup("https://example.test/opener", OpenMode::Allow);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "globalThis.pop = window.open(''); \
+         pop.document.title = 'Initial Pop'; \
+         const f = pop.document.createElement('iframe'); \
+         pop.document.body.appendChild(f);",
+    );
+    let popup_token = client.opened_tokens()[0];
+    let popup_root = engine.frame_of_token(popup_token).expect("popup frame");
+    let expected_child = engine.child_frames(popup_root)[0];
+
+    // Attaching layout replays the child iframe created during `window.open`'s task.
+    let replayed = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .local_root(popup_root)
+        .unwrap()
+        .set_layout(Box::new(RecordingLayout {
+            children: Rc::clone(&replayed),
+        }));
+    assert_eq!(*replayed.borrow(), vec![expected_child]);
+
+    // `tell_title` reports title changes on initial `about:blank` without a `DocumentLoader`.
+    engine.local_root(popup_root).unwrap().tell_title();
+    assert_eq!(client.take_titles(), vec!["Initial Pop".to_owned()]);
+    engine.local_root(popup_root).unwrap().tell_title();
+    assert!(client.take_titles().is_empty());
+
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "pop.document.title = '';",
+    );
+    engine.local_root(popup_root).unwrap().tell_title();
+    assert_eq!(client.take_titles(), vec![String::new()]);
+}

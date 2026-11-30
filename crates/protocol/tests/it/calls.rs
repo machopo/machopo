@@ -2,7 +2,7 @@
 //! (`refusal`) on `RendererHostMsg`, plus `CompositorFrameSinkSender::for_sink`.
 
 use protocol::LocalFrameToken;
-use protocol::renderer::{RendererHostMsg, RendererMsg, StorageKind};
+use protocol::renderer::{CreateNewWindowReply, RendererHostMsg, RendererMsg, StorageKind};
 use protocol::viz::{CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkId, VizMsg};
 
 #[test]
@@ -37,6 +37,28 @@ fn process_level_and_refusal_messages() {
             area: None
         })
     ));
+    let create = RendererHostMsg::CreateNewWindow {
+        request_id: 77,
+        opener: LocalFrameToken([2; 16]),
+        url: "https://a.example/child".into(),
+        name: "panel".into(),
+        user_gesture: true,
+        noopener: false,
+    };
+    assert!(!create.is_process_level());
+    assert!(matches!(
+        create.refusal(),
+        Some(RendererMsg::NewWindowCreated {
+            request_id: 77,
+            reply: CreateNewWindowReply::Blocked,
+        })
+    ));
+    let rename = RendererHostMsg::DidChangeName {
+        frame: LocalFrameToken([2; 16]),
+        name: "panel".into(),
+    };
+    assert!(!rename.is_process_level());
+    assert!(rename.refusal().is_none());
     assert!(RendererHostMsg::RendererReady.refusal().is_none());
     assert!(RendererHostMsg::UpdateTitle("t".into()).refusal().is_none());
 }

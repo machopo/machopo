@@ -1,0 +1,206 @@
+# RFC 0139, Stage 1: synchronous CreateNewWindow with initial_loader,
+# window.open / features / opener / window.name, sessionStorage cloning,
+# cross-site iframe ProcessLock enforcement, InitiatedElsewhere cross-tab
+# initiator verification, per-local-root testharness isolation, and initial
+# about:blank layout/title syncing.
+timeout = 900
+
+[[mutant]]
+name = "protocol CreateNewWindow refusal returns None instead of Blocked"
+file = "crates/protocol/src/renderer.rs"
+from = '''            Self::CreateNewWindow { request_id, .. } => Some(RendererMsg::NewWindowCreated {
+                request_id: *request_id,
+                reply: CreateNewWindowReply::Blocked,
+            }),'''
+to = '''            Self::CreateNewWindow { .. } => None,'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "calls::"]
+
+[[mutant]]
+name = "browser DomStorageContext::clone_namespace becomes a no-op"
+file = "crates/browser/src/dom_storage.rs"
+from = '''    pub fn clone_namespace(&self, from: TabId, to: TabId) {
+        self.send(Task::CloneNamespace { from, to });
+    }'''
+to = '''    pub fn clone_namespace(&self, _from: TabId, _to: TabId) {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "dom_storage::session_storage_clone_namespace"]
+
+[[mutant]]
+name = "browser FrameTree::reset_with_local_token drops root name"
+file = "crates/browser/src/frame_tree.rs"
+from = '''                    std::mem::take(&mut root.name),'''
+to = '''                    String::new(),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap"]
+
+[[mutant]]
+name = "browser create_new_window skips opens_windows and popup blocker gate"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if !self.opens_windows || !(asked.user_gesture || self.launch.flags.automation) {
+            return self.answer_new_window(asked.request_id, CreateNewWindowReply::Blocked);
+        }'''
+to = '''        if false && (!self.opens_windows || !(asked.user_gesture || self.launch.flags.automation)) {
+            return self.answer_new_window(asked.request_id, CreateNewWindowReply::Blocked);
+        }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::create_new_window_enforces_opens_windows_popup_blocker_and_automation"]
+
+[[mutant]]
+name = "browser create_new_window skips allow-popups sandbox check"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let sandbox = self.frame_tree.sandbox(opener_node);
+        if sandbox.contains(SandboxFlags::POPUPS) {
+            return self.received_bad_message(hosts, BadMessageReason::NewTabOfSandboxedFrame);
+        }'''
+to = '''        let sandbox = self.frame_tree.sandbox(opener_node);
+        if false && sandbox.contains(SandboxFlags::POPUPS) {
+            return self.received_bad_message(hosts, BadMessageReason::NewTabOfSandboxedFrame);
+        }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::create_new_window_without_allow_popups_kills_renderer"]
+
+[[mutant]]
+name = "browser create_new_window ignores ProcessLock for cross-site iframe"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let noopener = asked.noopener || !lock_allows;'''
+to = '''        let _ = lock_allows;
+        let noopener = asked.noopener;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::create_new_window_from_cross_site_iframe_enforces_process_lock"]
+
+[[mutant]]
+name = "browser new_window_in skips cloning sessionStorage namespace"
+file = "crates/browser/src/web_contents.rs"
+from = '''        partition.dom_storage().clone_namespace(opener.tab, tab);'''
+to = '''        let _ = opener.tab;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "window_open::window_open_clones_session_storage_and_isolates_noopener_in_process"]
+
+[[mutant]]
+name = "browser new_window_in returns 0 instead of registering initial_loader"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let initial_loader = hosts
+            .host(&opener.site_instance)?
+            .register_loader(loader_params)
+            .ok()?;'''
+to = '''        let _ = loader_params;
+        let initial_loader = 0;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "window_open::initial_about_blank_supports_fetch_cookie_blob_and_title_in_process"]
+
+[[mutant]]
+name = "browser commit omits CommitNavigation.frame_name"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if frame == self.frame_tree.root()
+            && let Some(name) = self.frame_tree.name(frame)
+        {
+            params.set_frame_name(name.to_owned());
+        }'''
+to = '''        if false && frame == self.frame_tree.root()
+            && let Some(name) = self.frame_tree.name(frame)
+        {
+            params.set_frame_name(name.to_owned());
+        }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap"]
+
+[[mutant]]
+name = "dom_api window.open noreferrer fails to imply noopener"
+file = "crates/dom_api/src/frame.rs"
+from = '''    let noreferrer = boolean_feature(&features, "noreferrer");
+    let noopener = noreferrer || boolean_feature(&features, "noopener");'''
+to = '''    let _noreferrer = boolean_feature(&features, "noreferrer");
+    let noopener = boolean_feature(&features, "noopener");'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_open_features_tokenizer_handles_noopener_noreferrer_and_booleans"]
+
+[[mutant]]
+name = "dom_api window.open navigates about:blank instead of staying in place"
+file = "crates/dom_api/src/frame.rs"
+from = '''        if let Some(url) = url.filter(|url| !url_matches_about_blank(url)) {'''
+to = '''        if let Some(url) = url {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_open_about_blank_stays_in_place_with_quirks_skeleton_and_same_origin"]
+
+[[mutant]]
+name = "dom_api open_new_window forgets to consume transient activation"
+file = "crates/dom_api/src/frame.rs"
+from = '''        consume_activation(cx, opener.get(cx.gc));'''
+to = '''        let _ = opener;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_open_consumes_transient_user_activation_unless_blocked"]
+
+[[mutant]]
+name = "dom_js window.opener = null fails to disown opener"
+file = "crates/dom_js/src/templates.rs"
+from = '''            if let Some(window) = no_gc.unwrap::<dom::Window>(cx.gc, this) {
+                cx.set_window_opener(window, None);
+            }'''
+to = '''            let _ = no_gc.unwrap::<dom::Window>(cx.gc, this);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_opener_preserves_and_retargets_across_navigations_and_null_disowns"]
+
+[[mutant]]
+name = "dom_js create_window_reusing forgets to retarget opener pointers"
+file = "crates/dom_js/src/engine.rs"
+from = '''                        if let Some(top) = cx.window_of(top.get(cx.gc))
+                            && cx
+                                .window_opener(top)
+                                .is_some_and(|opener| elise::Gc::ptr_eq(opener, before))
+                        {
+                            cx.set_window_opener(top, Some(after));
+                        }'''
+to = '''                        let _ = top;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_opener_preserves_and_retargets_across_navigations_and_null_disowns"]
+
+[[mutant]]
+name = "dom_js local_root_take_harness_results ignores owning local root"
+file = "crates/dom_js/src/engine.rs"
+from = '''    fn local_root_take_harness_results(&mut self, root: FrameId) -> Option<String> {
+        let results = &mut self.state().harness_results;
+        let at = results.iter().position(|(of, _)| *of == Some(root))?;
+        Some(results.remove(at).1)
+    }'''
+to = '''    fn local_root_take_harness_results(&mut self, _root: FrameId) -> Option<String> {
+        self.take_harness_results()
+    }'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::local_root_take_harness_results_isolates_siblings"]
+
+[[mutant]]
+name = "dom_js local_root_set_layout skips replaying existing child frames"
+file = "crates/dom_js/src/engine.rs"
+from = '''            if let Some(layout) = state.layouts.get_mut(root) {
+                layout.child_frame_created(id, parent, owner_id, document, document_id);
+            }'''
+to = '''            let _ = (id, parent, owner_id, document, document_id);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::initial_about_blank_replays_child_iframes_on_layout_attach_and_syncs_title"]
+
+[[mutant]]
+name = "dom_js Frames::tell_title ignores initial about:blank without DocumentLoader"
+file = "crates/dom_js/src/frames.rs"
+from = '''        if frame.told_title != title {
+            client.title_changed(&title);
+            frame.told_title = title;
+        }'''
+to = '''        let _ = title;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::initial_about_blank_replays_child_iframes_on_layout_attach_and_syncs_title"]
+
+[[mutant]]
+name = "renderer commit_document_navigation skips applying CommitNavigation.frame_name"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        if !had_document && let Some(name) = frame_name {
+            engine.set_frame_name(top, name);
+        }'''
+to = '''        let _ = (had_document, frame_name);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap"]
+
+[[mutant]]
+name = "shell BrowserView::begin_initiated_elsewhere allows cross-renderer forged initiator"
+file = "crates/shell/src/browser_view.rs"
+from = '''            Some((owner_renderer, state)) if owner_renderer == target_renderer => {
+                if let Some((contents, hosts)) = self.contents_and_hosts_mut(target) {
+                    contents.begin_initiated_elsewhere(hosts, elsewhere, Some(state));
+                }
+            }
+            Some(_) => {
+                let tabs = self.hosts.tabs_of(target_renderer);
+                self.bad_message_on(
+                    tabs,
+                    target_renderer,
+                    BadMessageReason::NavigationByUnknownFrame,
+                );
+            }'''
+to = '''            Some((_, state)) => {
+                if let Some((contents, hosts)) = self.contents_and_hosts_mut(target) {
+                    contents.begin_initiated_elsewhere(hosts, elsewhere, Some(state));
+                }
+            }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "window_open::browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator"]

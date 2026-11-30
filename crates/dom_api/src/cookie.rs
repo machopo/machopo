@@ -92,9 +92,14 @@ fn access<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Access {
     {
         return Access::Opaque;
     }
+    let loader_doc = if cx.document_loader(document).is_some() {
+        document
+    } else {
+        through
+    };
     Access::At {
         url: url.into(),
-        through: cx.root(through),
+        through: cx.root(loader_doc),
     }
 }
 

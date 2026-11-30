@@ -393,6 +393,7 @@ impl RendererHandle {
             paint_holding: params.paint_holding,
             sandbox_flags: params.sandbox_flags,
             script_engine: params.script_engine,
+            frame_name: params.frame_name,
         });
         completer
     }
@@ -855,13 +856,7 @@ impl RenderProcessHost {
     /// `RendererMsg::CreateLocalRoot`, and returns a [`RendererHandle`] bound
     /// to `init.local_root`.
     pub fn create_local_root(&self, init: LocalRootInit) -> RendererHandle {
-        if let Some(view_sinks) = &self.view_sinks {
-            view_sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(init.frame_sink_id);
-        }
-        let local_root = init.local_root;
+        let handle = self.add_local_root_sink(init.local_root, init.frame_sink_id);
         self.send_process(RendererMsg::CreateLocalRoot {
             local_root: init.local_root,
             devtools_frame_token: init.devtools_frame_token,
@@ -872,6 +867,24 @@ impl RenderProcessHost {
             hidden: init.hidden,
             focused: init.focused,
         });
+        handle
+    }
+
+    /// Grants `frame_sink_id` to this renderer process for a local root the
+    /// renderer makes synchronously itself (a new window from
+    /// `CreateNewWindow`), returning a [`RendererHandle`] bound to `local_root`
+    /// without sending `CreateLocalRoot`.
+    pub(crate) fn add_local_root_sink(
+        &self,
+        local_root: LocalFrameToken,
+        frame_sink_id: FrameSinkId,
+    ) -> RendererHandle {
+        if let Some(view_sinks) = &self.view_sinks {
+            view_sinks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(frame_sink_id);
+        }
         self.handle_for(local_root)
     }
 
@@ -1367,6 +1380,9 @@ pub(crate) struct CommitParams {
     sandbox_flags: protocol::sandbox::SandboxFlags,
     /// The script engine the browser selected for this document.
     script_engine: ScriptEngineKind,
+    /// The main frame's browsing context's name (`window.name`), for its new
+    /// window in a renderer that may not know it.
+    frame_name: Option<String>,
 }
 
 /// A navigation's document as it commits.
@@ -1455,7 +1471,13 @@ impl CommitParams {
             paint_holding: true,
             sandbox_flags,
             script_engine: ScriptEngineKind::JavaScript,
+            frame_name: None,
         }
+    }
+
+    /// The main frame's document: its browsing context is named `name`.
+    pub(crate) fn set_frame_name(&mut self, name: String) {
+        self.frame_name = Some(name);
     }
 
     pub(crate) fn set_script_engine(&mut self, script_engine: ScriptEngineKind) {

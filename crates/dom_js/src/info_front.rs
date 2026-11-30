@@ -2299,6 +2299,20 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         })
     }
 
+    fn related_top_documents(&mut self, document: &dom::NodeRoot) -> Vec<dom::NodeRoot> {
+        self.info
+            .with_scope(|mut scope, _| crate::frames::related_top_documents(&mut scope, document))
+    }
+
+    fn open_window(
+        &mut self,
+        opener: &dom::NodeRoot,
+        asked: &dom_api::WindowOpen<'_>,
+    ) -> dom_api::OpenedWindow {
+        self.info
+            .with_scope(|mut scope, _| crate::frames::open_window(&mut scope, opener, asked))
+    }
+
     fn open_storage_area(
         &mut self,
         document: &dom::NodeRoot,

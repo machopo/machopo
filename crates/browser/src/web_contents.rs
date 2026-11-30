@@ -11,9 +11,9 @@ use protocol::network::{
 };
 use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
-    BeginNavigationKind, DevToolsSessionState, FrameLoadType, HistoryEntryParams, NavigationLoad,
-    RedirectHop, RendererHostMsg, RendererMsg, Routed, StorageKind, VisualProperties,
-    WindowOpenDisposition,
+    BeginNavigationKind, CreateNewWindowReply, DevToolsSessionState, FrameLoadType,
+    HistoryEntryParams, NavigationLoad, RedirectHop, RendererHostMsg, RendererMsg, Routed,
+    StorageKind, VisualProperties, WindowOpenDisposition,
 };
 use protocol::viz::{
     BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg, FrameSinkId, LocalSurfaceId,
@@ -251,6 +251,16 @@ pub struct WebContents {
     /// Links the renderer followed to new tabs, for the embedder to open
     /// (`WebContentsDelegate::OpenURLFromTab`).
     opened: Vec<OpenUrlParams>,
+    /// New windows script asked for, for the embedder to open and answer
+    /// (`WebContentsDelegate::AddNewContents`).
+    new_windows: Vec<NewWindowParams>,
+    /// Navigations a frame of another tab initiated, for the embedder to
+    /// find it (`take_initiated_elsewhere`).
+    initiated_elsewhere: Vec<InitiatedElsewhere>,
+    /// The embedder opens the new windows script asks for
+    /// (`set_opens_windows`): one that doesn't (no tab strip) has every
+    /// one blocked.
+    opens_windows: bool,
     /// Shown (`WebContentsImpl::GetVisibility`): the renderer was last told
     /// so.
     visible: bool,
@@ -298,6 +308,60 @@ pub struct WebContents {
     main_frame_activated: bool,
 }
 
+/// A new window script asked for, as `RendererHostMsg::CreateNewWindow`
+/// says.
+struct NewWindowAsked<'a> {
+    request_id: u64,
+    opener: LocalFrameToken,
+    url: &'a str,
+    name: &'a str,
+    user_gesture: bool,
+    noopener: bool,
+}
+
+/// What the browser has of a navigation's initiator, a frame of a tab
+/// (`WebContents::initiator_state`): its document's origin and sandbox,
+/// as the browser's frame tree has them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitiatorState {
+    origin: CommittedOrigin,
+    sandbox: protocol::sandbox::SandboxFlags,
+}
+
+/// A navigation of a frame of this tab's the renderer asked for, which a
+/// frame of another of its tabs initiated (opener script setting a new
+/// window's `location`, the new window's first navigation), for the
+/// embedder to find that frame (`initiator`) among the renderer's tabs
+/// and begin it with what the browser has of it
+/// (`WebContents::begin_initiated_elsewhere`): Chromium finds the initiator
+/// by its token in a table of every frame's (`RenderFrameHostImpl::FromFrameToken`).
+#[derive(Debug, Clone)]
+pub struct InitiatedElsewhere {
+    frame: FrameTreeNodeId,
+    initiator: LocalFrameToken,
+    id: u64,
+    kind: BeginNavigationKind,
+    devtools_initiator: Option<String>,
+    history_in_new_child_frame: bool,
+    load_flags: LoadFlags,
+    has_user_activation: bool,
+}
+
+impl InitiatedElsewhere {
+    /// The frame that initiated it, of another tab of the renderer's.
+    pub fn initiator(&self) -> LocalFrameToken {
+        self.initiator
+    }
+}
+
+/// Who initiated a navigation the renderer asked for.
+enum Initiator {
+    /// A frame of this tab's.
+    Here(FrameTreeNodeId),
+    /// One of another tab's, as the browser has it.
+    Elsewhere(InitiatorState),
+}
+
 /// What the renderer said of a navigation it asked for: its number for
 /// it, and who asked, for DevTools; nothing for the browser's own, but
 /// whether its reload bypasses the HTTP cache.
@@ -307,9 +371,10 @@ struct Asked {
     /// The frame that asked: an `about:blank` it navigates to has its
     /// document's origin.
     initiator: Option<FrameTreeNodeId>,
-    /// A page of another tab that asked (a link it opened in this one):
-    /// the origin of its document, the initiator in place of a frame.
-    opener: Option<CommittedOrigin>,
+    /// A page of another tab that asked (a link it opened in this one, a
+    /// frame of another tab of the renderer's): what the browser has of
+    /// it, the initiator in place of a frame of this tab's.
+    elsewhere: Option<InitiatorState>,
     devtools_initiator: Option<String>,
     /// A reload that bypasses the HTTP cache (Shift+Reload, DevTools'
     /// `ignoreCache`: Chromium's `RELOAD_BYPASSING_CACHE`).
@@ -322,7 +387,7 @@ struct Asked {
     renderer_initiated: bool,
     /// Whether the initiating page had transient user activation
     /// (`Sec-Fetch-User`). Browser-initiated navigations (neither
-    /// `renderer_initiated` nor `opener`) get `?1` regardless.
+    /// `renderer_initiated` nor `elsewhere`) get `?1` regardless.
     has_user_activation: bool,
 }
 
@@ -406,6 +471,55 @@ pub struct OpenUrlParams {
     /// Whether the opening page had transient user activation
     /// (`OpenURLParams::user_gesture` / `Sec-Fetch-User`).
     has_user_activation: bool,
+}
+
+/// A new window script asked for (`RendererHostMsg::CreateNewWindow`,
+/// Chromium's `CreateNewWindowParams`), for the embedder to open
+/// (`take_new_windows`) and answer at once, its renderer waiting
+/// (`window_opened`, `window_ignored`, `window_not_opened`): as
+/// `RenderFrameHostImpl::CreateNewWindow` has the delegate show the new
+/// contents before it replies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWindowParams {
+    request_id: u64,
+    /// The frame whose script opened it.
+    opener: LocalFrameToken,
+    /// What it navigates to once made; empty: none (it stays at its
+    /// initial `about:blank`).
+    pub url: String,
+    /// Its name (`window.name`): empty for none.
+    pub name: String,
+    /// It opens in a browsing context group of its own, with no opener,
+    /// its navigation the browser's (`opener_suppressed`): a new tab as a
+    /// link's (`open_url_params`), not one in the opener's renderer.
+    pub noopener: bool,
+    /// The origin of the opener's document: its initial `about:blank`'s,
+    /// and its navigation's initiator.
+    initiator: CommittedOrigin,
+    /// What its documents are sandboxed by: the opener's document's flags,
+    /// unless they let its windows escape them.
+    sandbox: protocol::sandbox::SandboxFlags,
+    /// Whether the opener's window had transient user activation.
+    has_user_activation: bool,
+}
+
+impl NewWindowParams {
+    /// A noopener window's navigation, as a link's new tab's
+    /// (`WebContents::navigate_opened`): shown, to its URL or
+    /// `about:blank`.
+    pub fn open_url_params(&self) -> OpenUrlParams {
+        OpenUrlParams {
+            url: if self.url.is_empty() {
+                "about:blank".to_owned()
+            } else {
+                self.url.clone()
+            },
+            disposition: WindowOpenDisposition::NewForegroundTab,
+            initiator: self.initiator.clone(),
+            sandbox: self.sandbox,
+            has_user_activation: self.has_user_activation,
+        }
+    }
 }
 
 /// The longest title a tab takes, in characters (Chromium's
@@ -535,6 +649,9 @@ impl WebContents {
             document_navigation_url: None,
             title: String::new(),
             opened: Vec::new(),
+            new_windows: Vec::new(),
+            initiated_elsewhere: Vec::new(),
+            opens_windows: false,
             visible: true,
             focused: false,
             crashed: false,
@@ -550,8 +667,129 @@ impl WebContents {
         })
     }
 
+    /// Creates the tab for a new window `params` opened by script in `opener`
+    /// (`WebContentsImpl::CreateNewWindow`), sharing `opener`'s renderer and
+    /// `SiteInstance` without sending `CreateLocalRoot`: the renderer creates
+    /// its page and local root synchronously when it receives
+    /// `CreateNewWindowReply::Created` (from [`window_opened`](Self::window_opened)).
+    ///
+    /// Configures the initial `about:blank` origin (accounting for sandbox),
+    /// clones `opener`'s `sessionStorage` namespace, grants the new frame sink,
+    /// and registers a dedicated initial subresource/cookie/blob loader on the
+    /// shared host, returning `(contents, initial_loader)`.
+    ///
+    /// Returns `None` if `params.noopener` is set, if `opener`'s host is no
+    /// longer in `hosts`, or if the host's process lock refuses the initial
+    /// loader.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "creating a shared-process window tab takes its host table, opener, params, flags, launcher, viz, and callback"
+    )]
+    pub fn new_window_in(
+        hosts: &mut RenderProcessHosts,
+        tab: TabId,
+        opener: &WebContents,
+        params: &NewWindowParams,
+        flags: RendererFlags,
+        launcher: RendererLauncher,
+        viz: Sender<VizMsg>,
+        on_event: ContentsEventCallback,
+    ) -> Option<(Self, u64)> {
+        if params.noopener {
+            return None;
+        }
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "tab ids count the tabs opened: far fewer than u32::MAX"
+        )]
+        let client_id = tab.0 + 1;
+        let mut sink_ids = SequenceNumber::starting_at(1);
+        let frame_sink_id = FrameSinkId {
+            client_id,
+            sink_id: sink_ids.get_next(),
+        };
+        let visual_properties = VisualProperties {
+            viewport_size: Size::new(0, 0),
+            device_scale_factor: 1.0,
+            local_surface_id: LocalSurfaceId::default(),
+        };
+        let page_token = PageToken(PAGE_TOKENS.get_next());
+        let devtools_frame_token = devtools_frame_token();
+        let local_root = local_frame_token();
+        let mut frame_tree = FrameTree::new(devtools_frame_token, local_root);
+        frame_tree.set_main_frame_sandbox(params.sandbox);
+        frame_tree.set_initial_origin(params.initiator.clone());
+        let root = frame_tree.root();
+        frame_tree.set_name(root, params.name.clone());
+        // Register the initial `about:blank` loader before mutating `hosts`
+        // so a process lock mismatch leaves the host table untouched.
+        let initial_origin = frame_tree.origin(root)?.clone();
+        let loader_params = frame_tree.loader_params(root, &initial_origin);
+        let initial_loader = hosts
+            .host(&opener.site_instance)?
+            .register_loader(loader_params)
+            .ok()?;
+        let site_instance = hosts.share(&opener.site_instance, local_root, tab, root)?;
+        let handle = hosts
+            .host(&site_instance)?
+            .add_local_root_sink(local_root, frame_sink_id);
+        if frame_tree.may_open_local_files(root) {
+            handle.set_file_access(true);
+        }
+        let partition = opener.partition.clone();
+        partition.dom_storage().clone_namespace(opener.tab, tab);
+        let launch = Launch {
+            flags,
+            launcher,
+            gpu: opener.launch.gpu.clone(),
+            on_event: Arc::new(Mutex::new(on_event)),
+        };
+        let contents = Self {
+            tab,
+            page_token,
+            frame_tree,
+            frame_sink_id,
+            sink_ids,
+            site_instance,
+            handle,
+            partition,
+            viz,
+            navigation_ids: SequenceNumber::starting_at(1),
+            document_navigation_id: 0,
+            controller: NavigationController::default(),
+            visual_properties,
+            window_screen_rect: None,
+            committed_url: None,
+            shown_navigation: None,
+            document_navigation_url: None,
+            title: String::new(),
+            opened: Vec::new(),
+            new_windows: Vec::new(),
+            initiated_elsewhere: Vec::new(),
+            opens_windows: opener.opens_windows,
+            visible: true,
+            focused: false,
+            crashed: false,
+            cache_disabled: false,
+            entries_heard: SequenceNumber::new(),
+            launch,
+            input_in_flight: 0,
+            devtools_sessions: Vec::new(),
+            renderer_replaced: false,
+            fallback_sink: None,
+            sink_drawn: false,
+            main_frame_activated: false,
+        };
+        Some((contents, initial_loader))
+    }
+
     pub fn tab(&self) -> TabId {
         self.tab
+    }
+
+    /// This tab's page identity (`blink::Page`).
+    pub fn page_token(&self) -> PageToken {
+        self.page_token
     }
 
     /// This tab's browsing instance (`content::BrowsingInstance`).
@@ -748,7 +986,10 @@ impl WebContents {
             params.url.clone(),
             NavigationType::NewEntry,
             Asked {
-                opener: Some(params.initiator.clone()),
+                elsewhere: Some(InitiatorState {
+                    origin: params.initiator.clone(),
+                    sandbox: protocol::sandbox::SandboxFlags::NONE,
+                }),
                 has_user_activation: params.has_user_activation,
                 ..Asked::default()
             },
@@ -956,20 +1197,128 @@ impl WebContents {
         let Some(frame) = self.frame_tree.node_of_local(frame) else {
             return self.received_bad_message(hosts, BadMessageReason::NavigationOfUnknownFrame);
         };
-        let Some(initiator) = self.frame_tree.node_of_local(initiator) else {
-            return self.received_bad_message(hosts, BadMessageReason::NavigationByUnknownFrame);
+        // A frame of another tab's: the embedder finds it among the renderer's
+        // tabs (`take_initiated_elsewhere`).
+        let Some(initiator_node) = self.frame_tree.node_of_local(initiator) else {
+            self.initiated_elsewhere.push(InitiatedElsewhere {
+                frame,
+                initiator,
+                id,
+                kind: kind.clone(),
+                devtools_initiator: devtools_initiator.map(String::from),
+                history_in_new_child_frame,
+                load_flags,
+                has_user_activation,
+            });
+            return;
         };
+        self.begin_initiated_navigation(
+            hosts,
+            frame,
+            Initiator::Here(initiator_node),
+            id,
+            kind,
+            devtools_initiator,
+            history_in_new_child_frame,
+            load_flags,
+            has_user_activation,
+        );
+    }
+
+    /// The navigations a frame of another tab of the renderer's initiated
+    /// since last asked, in order, for the embedder to find that frame and
+    /// begin each (`begin_initiated_elsewhere`).
+    pub fn take_initiated_elsewhere(&mut self) -> Vec<InitiatedElsewhere> {
+        std::mem::take(&mut self.initiated_elsewhere)
+    }
+
+    /// What the browser has of `frame`, a frame of this tab's, as a
+    /// navigation's initiator: none if the tab has no such frame.
+    pub fn initiator_state(&self, frame: LocalFrameToken) -> Option<InitiatorState> {
+        let node = self.frame_tree.node_of_local(frame)?;
+        Some(InitiatorState {
+            origin: self.frame_tree.committed_origin(node)?,
+            sandbox: self.frame_tree.sandbox(node),
+        })
+    }
+
+    /// `navigation`, which the frame of another tab of the renderer's
+    /// that the embedder found initiated, of `initiator`: begun as if
+    /// asked by a frame of this tab's. None: the embedder found no such
+    /// frame (its tab closed since), and it goes nowhere.
+    pub fn begin_initiated_elsewhere(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        navigation: InitiatedElsewhere,
+        initiator: Option<InitiatorState>,
+    ) {
+        let InitiatedElsewhere {
+            frame,
+            id,
+            kind,
+            devtools_initiator,
+            history_in_new_child_frame,
+            load_flags,
+            has_user_activation,
+            ..
+        } = navigation;
+        let Some(initiator) = initiator else {
+            tracing::warn!("a navigation whose initiator has gone goes nowhere");
+            return self.dropped(frame, id);
+        };
+        // Its frame may have gone meanwhile.
+        if !self.frame_tree.contains(frame) {
+            return;
+        }
+        self.begin_initiated_navigation(
+            hosts,
+            frame,
+            Initiator::Elsewhere(initiator),
+            id,
+            &kind,
+            devtools_initiator.as_deref(),
+            history_in_new_child_frame,
+            load_flags,
+            has_user_activation,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the renderer's `BeginNavigation` has that many parts"
+    )]
+    fn begin_initiated_navigation(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        initiator: Initiator,
+        id: u64,
+        kind: &BeginNavigationKind,
+        devtools_initiator: Option<&str>,
+        history_in_new_child_frame: bool,
+        load_flags: LoadFlags,
+        has_user_activation: bool,
+    ) {
         let main_frame = frame == self.frame_tree.root();
+        // A local file only a local file's document may open.
+        let local = match &initiator {
+            Initiator::Here(initiator) => self.frame_tree.may_open_local_files(*initiator),
+            Initiator::Elsewhere(state) => state.origin.local,
+        };
+        let (initiator, elsewhere) = match initiator {
+            Initiator::Here(initiator) => (Some(initiator), None),
+            Initiator::Elsewhere(state) => (None, Some(state)),
+        };
         let asked = Asked {
             begin_id: Some(id),
-            initiator: Some(initiator),
+            initiator,
             devtools_initiator: devtools_initiator.map(String::from),
             // A page's `location.reload()` validates; only the browser
             // reloads past the cache.
             bypass_cache: false,
             load_flags,
             renderer_initiated: true,
-            opener: None,
+            elsewhere,
             has_user_activation,
         };
         // A new child frame of a document back or forward loaded: what the
@@ -992,7 +1341,6 @@ impl WebContents {
         }
         let (url, navigation_type) = match kind {
             BeginNavigationKind::To { url, .. } => {
-                let local = self.frame_tree.may_open_local_files(initiator);
                 if let Err(why) = self.page_may_navigate_to(url, main_frame, local) {
                     tracing::warn!(%url, why, "a page's navigation goes nowhere");
                     return self.dropped(frame, id);
@@ -1139,6 +1487,132 @@ impl WebContents {
             sandbox,
             has_user_activation,
         });
+    }
+
+    /// `RenderFrameHostImpl::CreateNewWindow`: script in frame `asked.opener`
+    /// opens a new window, which the embedder opens (`take_new_windows`)
+    /// unless it opens none, or the popup blocker blocks it (no user
+    /// activation; none blocked for automation, as wptrunner has Chrome
+    /// allow popups): those answered blocked at once. A frame sandboxed
+    /// without `allow-popups` is refused first by its renderer (Blink's
+    /// `CreateNewWindow`); the browser defends against one that wasn't.
+    ///
+    /// If the new window's initial `about:blank` site would violate the
+    /// current host's `ProcessLock` (a cross-site iframe living in its
+    /// parent's process before out-of-process iframes), falls back to an
+    /// isolated `noopener` window rather than weakening the process lock.
+    fn create_new_window(&mut self, hosts: &mut RenderProcessHosts, asked: NewWindowAsked<'_>) {
+        let Some(opener_node) = self.frame_tree.node_of_local(asked.opener) else {
+            return self.received_bad_message(hosts, BadMessageReason::NavigationByUnknownFrame);
+        };
+        let Some(origin) = self.frame_tree.committed_origin(opener_node) else {
+            return self.received_bad_message(hosts, BadMessageReason::NavigationByUnknownFrame);
+        };
+        use protocol::sandbox::SandboxFlags;
+        let sandbox = self.frame_tree.sandbox(opener_node);
+        if sandbox.contains(SandboxFlags::POPUPS) {
+            return self.received_bad_message(hosts, BadMessageReason::NewTabOfSandboxedFrame);
+        }
+        if !self.opens_windows || !(asked.user_gesture || self.launch.flags.automation) {
+            return self.answer_new_window(asked.request_id, CreateNewWindowReply::Blocked);
+        }
+        let propagated_sandbox =
+            if sandbox.contains(SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS) {
+                sandbox
+            } else {
+                SandboxFlags::NONE
+            };
+        let initial_origin = if propagated_sandbox.contains(SandboxFlags::ORIGIN) {
+            url::Origin::new_opaque()
+        } else {
+            origin.origin.clone()
+        };
+        let initial_site = site::Site::of(&initial_origin);
+        let initial_top_site = (!initial_site.is_opaque()).then(|| initial_site.serialize());
+        let lock_allows = hosts
+            .host(&self.site_instance)
+            .is_some_and(|host| site_info::allows(host.site_info(), initial_top_site.as_deref()));
+        let noopener = asked.noopener || !lock_allows;
+        // A noopener window's navigation is the browser's: one a page may
+        // not make goes nowhere, the window staying at its `about:blank`.
+        // The others' are their renderer's, checked as they come.
+        let url = if noopener
+            && !asked.url.is_empty()
+            && let Err(why) = self.page_may_navigate_to(asked.url, true, origin.local)
+        {
+            tracing::warn!(url = asked.url, why, "a page's new window goes nowhere");
+            String::new()
+        } else {
+            asked.url.to_owned()
+        };
+        self.new_windows.push(NewWindowParams {
+            request_id: asked.request_id,
+            opener: asked.opener,
+            url,
+            name: asked.name.to_owned(),
+            noopener,
+            initiator: origin,
+            sandbox: propagated_sandbox,
+            has_user_activation: asked.user_gesture,
+        });
+    }
+
+    fn answer_new_window(&self, request_id: u64, reply: CreateNewWindowReply) {
+        self.handle
+            .send(RendererMsg::NewWindowCreated { request_id, reply });
+    }
+
+    /// The embedder opens the new windows script asks for, answering each
+    /// it takes (`take_new_windows`); else every one is blocked.
+    pub fn set_opens_windows(&mut self, opens: bool) {
+        self.opens_windows = opens;
+    }
+
+    /// The new windows script asked for since last asked, in order, for
+    /// the embedder to open and answer before anything else (the renderer
+    /// waits): a noopener one as a link's new tab, its navigation
+    /// `open_url_params`'s (answered by [`window_ignored`](Self::window_ignored));
+    /// another made by [`new_window_in`](Self::new_window_in), in this tab's
+    /// renderer (answered by [`window_opened`](Self::window_opened)).
+    pub fn take_new_windows(&mut self) -> Vec<NewWindowParams> {
+        std::mem::take(&mut self.new_windows)
+    }
+
+    /// `params`' same-process window opened (`opened` its tab, with
+    /// `initial_loader` registered for its initial `about:blank`): the
+    /// renderer that asked creates its page and local root synchronously.
+    pub fn window_opened(
+        &self,
+        params: &NewWindowParams,
+        opened: &WebContents,
+        initial_loader: u64,
+    ) {
+        let reply = if params.noopener {
+            CreateNewWindowReply::Ignored
+        } else {
+            CreateNewWindowReply::Created {
+                page: opened.page_token,
+                local_root: opened.frame_tree.root_local_token(),
+                devtools_frame_token: opened.devtools_frame_token(),
+                frame_sink_id: opened.frame_sink_id,
+                visual_properties: opened.visual_properties,
+                hidden: !opened.visible,
+                focused: opened.focused,
+                initial_loader,
+            }
+        };
+        self.answer_new_window(params.request_id, reply);
+    }
+
+    /// `params`' `noopener` (or process-lock-isolated) window opened in an
+    /// independent browsing context group: `window.open` returns `null`.
+    pub fn window_ignored(&self, params: &NewWindowParams) {
+        self.answer_new_window(params.request_id, CreateNewWindowReply::Ignored);
+    }
+
+    /// `params`' window didn't open (the embedder couldn't make its tab).
+    pub fn window_not_opened(&self, params: &NewWindowParams) {
+        self.answer_new_window(params.request_id, CreateNewWindowReply::Blocked);
     }
 
     /// Whether a page may navigate a frame to `url` (the main frame, or a
@@ -1470,7 +1944,7 @@ impl WebContents {
             return;
         };
         let main_frame = frame == self.frame_tree.root();
-        let page = self.about_document(frame, &url, asked.initiator, asked.opener.as_ref());
+        let page = self.about_document(frame, &url, &asked);
         self.post(ContentsEvent::NavigationStarted(NavigationStarted {
             frame: devtools_frame,
             main_frame,
@@ -1489,8 +1963,12 @@ impl WebContents {
             || url
                 .get(..5)
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"));
-        if local_scheme && let Some(initiator) = asked.initiator {
-            sandbox = sandbox | self.frame_tree.sandbox(initiator);
+        if local_scheme {
+            if let Some(initiator) = asked.initiator {
+                sandbox = sandbox | self.frame_tree.sandbox(initiator);
+            } else if let Some(elsewhere) = &asked.elsewhere {
+                sandbox = sandbox | elsewhere.sandbox;
+            }
         }
         let commit_params = CommitParams::new(
             asked.begin_id,
@@ -1544,11 +2022,17 @@ impl WebContents {
         let mut trusted = self
             .frame_tree
             .navigation_params(frame, &url, asked.initiator);
-        if let Some(opener) = asked.opener.as_ref().filter(|_| asked.initiator.is_none()) {
-            trusted.initiator = Some(crate::frame_tree::serialize_origin(&opener.origin));
+        if let Some(elsewhere) = asked
+            .elsewhere
+            .as_ref()
+            .filter(|_| asked.initiator.is_none())
+        {
+            trusted.initiator = Some(crate::frame_tree::serialize_origin(
+                &elsewhere.origin.origin,
+            ));
         }
         trusted.has_user_activation =
-            asked.has_user_activation || (!asked.renderer_initiated && asked.opener.is_none());
+            asked.has_user_activation || (!asked.renderer_initiated && asked.elsewhere.is_none());
         request.trusted = Some(trusted);
         request.load_flags = navigation_load_flags(navigation_type).union(asked.load_flags);
         // DevTools' cache disabled: past it, whatever the navigation
@@ -1628,21 +2112,30 @@ impl WebContents {
         &self,
         frame: FrameTreeNodeId,
         url: &str,
-        initiator: Option<FrameTreeNodeId>,
-        opener: Option<&CommittedOrigin>,
+        asked: &Asked,
     ) -> Option<(CommittedDocument, CommittedOrigin)> {
         let main_frame = frame == self.frame_tree.root();
         let page = |markup: &str| CommittedDocument::page(url.to_owned(), markup.to_owned());
+        // The initiator's document's origin: a frame of this tab's, or of
+        // another's.
+        let initiator = asked
+            .initiator
+            .and_then(|initiator| self.frame_tree.committed_origin(initiator))
+            .or_else(|| {
+                asked
+                    .elsewhere
+                    .as_ref()
+                    .map(|elsewhere| elsewhere.origin.clone())
+            });
         match crate::loader::about_path(url)? {
             "blank" => {
-                let origin = initiator
-                    .and_then(|initiator| self.frame_tree.committed_origin(initiator))
-                    .or_else(|| opener.cloned())
-                    .unwrap_or_else(CommittedOrigin::opaque);
+                let origin = initiator.unwrap_or_else(CommittedOrigin::opaque);
                 Some((page(""), origin))
             }
             "srcdoc" if !main_frame => {
-                if initiator.is_some_and(|initiator| !self.may_commit_srcdoc(frame, initiator)) {
+                if initiator
+                    .is_some_and(|initiator| !self.may_commit_srcdoc(frame, &initiator.origin))
+                {
                     tracing::warn!(url, "a navigation to about:srcdoc the page may not make");
                     let error = NetError::new(NetErrorCode::InvalidUrl, url);
                     let page = crate::loader::error_page(&error);
@@ -1661,16 +2154,13 @@ impl WebContents {
         }
     }
 
-    /// Whether `initiator` may have child frame `frame` commit its
+    /// Whether `by` may have child frame `frame` commit its
     /// `about:srcdoc` (Chromium's `NavigationRequest::CheckAboutSrcDoc`):
     /// its content is its parent's, so an initiator of its parent's origin
     /// may, or one of its own origin while it shows one already (it
     /// reloads). Any other may not: HTML has no navigations to it.
-    fn may_commit_srcdoc(&self, frame: FrameTreeNodeId, initiator: FrameTreeNodeId) -> bool {
+    fn may_commit_srcdoc(&self, frame: FrameTreeNodeId, by: &url::Origin) -> bool {
         let tree = &self.frame_tree;
-        let Some(by) = tree.origin(initiator) else {
-            return false;
-        };
         let reloads = tree
             .url(frame)
             .is_some_and(|url| crate::loader::about_path(url) == Some("srcdoc"))
@@ -1814,6 +2304,11 @@ impl WebContents {
                 self.controller.did_stop(navigation_id);
                 return None;
             }
+        }
+        if frame == self.frame_tree.root()
+            && let Some(name) = self.frame_tree.name(frame)
+        {
+            params.set_frame_name(name.to_owned());
         }
         let local = origin.local;
         if frame == self.frame_tree.root() {
@@ -2686,6 +3181,14 @@ impl WebContents {
             RendererHostMsg::NavigationCancellationWindowEnded { ids } => {
                 self.cancellation_windows_ended(hosts, ids);
             }
+            RendererHostMsg::DidChangeName { frame, name } => {
+                let Some(node) = self.frame_tree.node_of_local(*frame) else {
+                    return self.received_bad_message(hosts, BadMessageReason::StateOfUnknownFrame);
+                };
+                if !self.frame_tree.set_name(node, name.clone()) {
+                    self.received_bad_message(hosts, BadMessageReason::StateOfUnknownFrame);
+                }
+            }
             RendererHostMsg::UpdateState {
                 frame,
                 manual_scroll_restoration,
@@ -2732,6 +3235,24 @@ impl WebContents {
                 *disposition,
                 *new_window,
                 *has_user_activation,
+            ),
+            RendererHostMsg::CreateNewWindow {
+                request_id,
+                opener,
+                url,
+                name,
+                user_gesture,
+                noopener,
+            } => self.create_new_window(
+                hosts,
+                NewWindowAsked {
+                    request_id: *request_id,
+                    opener: *opener,
+                    url,
+                    name,
+                    user_gesture: *user_gesture,
+                    noopener: *noopener,
+                },
             ),
             // The embedder shows it.
             RendererHostMsg::SetCursor(_)
