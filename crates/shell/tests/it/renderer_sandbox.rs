@@ -31,26 +31,71 @@ fn of_every_thread(pid: u32, name: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Every thread's name (`/proc/<pid>/task/<tid>/comm`: its first 15
+/// bytes).
+fn names_of_every_thread(pid: u32) -> Vec<String> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).expect("the process's threads");
+    tasks
+        .map(|task| {
+            let comm = std::fs::read_to_string(task.unwrap().path().join("comm")).unwrap();
+            comm.trim_end().to_owned()
+        })
+        .collect()
+}
+
+/// A browser (started with `args` and `--process-per-tab`) showing a page
+/// in a renderer process of its own, and that process: one whose threads
+/// are all up, those it starts for a page too (the compositor's, which
+/// waits for the page's local root, and V8's), as well as its main thread
+/// and its IO thread.
+fn renderer_showing_a_page(args: &[&str]) -> (Browser, u32) {
+    let args = [&["--process-per-tab"][..], args].concat();
+    let mut browser = Browser::start_in(&args, &[], std::process::Stdio::null());
+    let session = browser.attach();
+    browser.navigate(&session, "data:text/html,<p>machopo</p>");
+    script(&mut browser, &session, "return 1", serde_json::json!([])).unwrap();
+    let pids = renderer_pids(&mut browser);
+    let [pid] = pids[..] else {
+        panic!("one renderer process: {pids:?}");
+    };
+    (browser, u32::try_from(pid).expect("a pid"))
+}
+
+/// The threads a renderer showing a page has: its main thread, its IO
+/// thread and the compositor's among them (and more: V8's).
+fn assert_a_pages_threads(pid: u32) {
+    let names = names_of_every_thread(pid);
+    for name in ["CrRendererMain", "Chrome_ChildIOThread", "Compositor"] {
+        let short = name.get(..15).unwrap_or(name);
+        assert!(names.iter().any(|n| n == short), "{name}: {names:?}");
+    }
+    assert!(names.len() > 3, "{names:?}");
+}
+
+/// Every thread of a renderer process is in its sandbox: those it started
+/// for a page after it entered it too. A renderer whose browser goes ends
+/// as it is told to in it.
 #[test]
 fn every_thread_of_a_renderer_process_is_in_the_sandbox() {
-    let renderer = RunningRenderer::start(&["--test-fonts"]);
-    let pid = renderer.child.id();
+    let (_browser, pid) = renderer_showing_a_page(&[]);
+    assert_a_pages_threads(pid);
     let filtered = of_every_thread(pid, "Seccomp");
-    // The main thread, the IO thread, the compositor, and V8's.
-    assert!(filtered.len() > 3, "{filtered:?}");
     // 2: a filter.
     assert!(filtered.iter().all(|mode| *mode == 2), "{filtered:?}");
     let no_new_privs = of_every_thread(pid, "NoNewPrivs");
     assert!(no_new_privs.iter().all(|set| *set == 1), "{no_new_privs:?}");
+    let renderer = RunningRenderer::start(&["--test-fonts"]);
     assert_eq!(renderer.browser_goes(), Some(0));
 }
 
+/// A renderer process told it has no sandbox has no thread in one.
 #[test]
 fn a_renderer_process_told_no_sandbox_is_in_none() {
-    let renderer = RunningRenderer::start(&["--no-sandbox"]);
-    let filtered = of_every_thread(renderer.child.id(), "Seccomp");
-    assert!(filtered.len() > 3, "{filtered:?}");
+    let (_browser, pid) = renderer_showing_a_page(&["--no-sandbox"]);
+    assert_a_pages_threads(pid);
+    let filtered = of_every_thread(pid, "Seccomp");
     assert!(filtered.iter().all(|mode| *mode == 0), "{filtered:?}");
+    let renderer = RunningRenderer::start(&["--no-sandbox"]);
     assert_eq!(renderer.browser_goes(), Some(0));
 }
 
