@@ -39,7 +39,7 @@ fn flags() -> RendererFlags {
 }
 
 /// The URL of the document `tab`'s main frame committed last.
-fn committed(tab: &WebContents) -> Option<&str> {
+pub(crate) fn committed(tab: &WebContents) -> Option<&str> {
     let tree = tab.frame_tree();
     tree.url(tree.root())
 }
@@ -100,7 +100,7 @@ fn hand_on(
 }
 
 /// Hands each event on till the tabs are as `until` says.
-fn pump_until(
+pub(crate) fn pump_until(
     tabs: &mut [&mut WebContents],
     hosts: &mut RenderProcessHosts,
     events: &Events,
@@ -119,7 +119,7 @@ fn pump_until(
 
 /// Hands each event on till one is a refused navigation's, which it
 /// returns (not handing it on).
-fn pump_till_refused(
+pub(crate) fn pump_till_refused(
     tabs: &mut [&mut WebContents],
     hosts: &mut RenderProcessHosts,
     events: &Events,
@@ -135,16 +135,16 @@ fn pump_till_refused(
 
 /// What the tabs of a test share: the table of their renderers, the events
 /// they post, Viz.
-struct Tabs {
-    hosts: RenderProcessHosts,
+pub(crate) struct Tabs {
+    pub(crate) hosts: RenderProcessHosts,
     sender: crossbeam_channel::Sender<(Option<TabId>, ContentsEvent)>,
-    events: Events,
+    pub(crate) events: Events,
     viz: crossbeam_channel::Sender<VizMsg>,
     _viz: Receiver<VizMsg>,
 }
 
 impl Tabs {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (viz, viz_rx) = unbounded::<VizMsg>();
         let (sender, events) = unbounded();
         Self {
@@ -164,7 +164,13 @@ impl Tabs {
     }
 
     /// A tab the user opened, `tab`, which may open windows.
-    fn tab(&mut self, tab: u32) -> WebContents {
+    pub(crate) fn tab(&mut self, tab: u32) -> WebContents {
+        self.tab_in(tab, in_memory())
+    }
+
+    /// [`Tabs::tab`], of `partition` (another tab's too, if it is that
+    /// one's).
+    pub(crate) fn tab_in(&mut self, tab: u32, partition: browser::StoragePartition) -> WebContents {
         let events = self.to_events();
         let mut contents = WebContents::new(
             TabId(tab),
@@ -173,7 +179,7 @@ impl Tabs {
             RendererLauncher::InProcess(SCRIPT_ENGINES),
             self.viz.clone(),
             None,
-            in_memory(),
+            partition,
             events,
         )
         .expect("the tab starts");
@@ -185,7 +191,7 @@ impl Tabs {
     /// initial `about:blank`. (The test, not the page, asks for it: the
     /// renderer the popup shares with its opener has no page of the
     /// popup's, so it commits only once in a renderer of its own.)
-    fn popup(
+    pub(crate) fn popup(
         &mut self,
         opener: &mut WebContents,
         frame: LocalFrameToken,
@@ -222,7 +228,7 @@ impl Tabs {
 
     /// `tab` navigates to `url`, the others handed their events, till its
     /// main frame commits it.
-    fn load(&mut self, tab: usize, tabs: &mut [&mut WebContents], url: &str) {
+    pub(crate) fn load(&mut self, tab: usize, tabs: &mut [&mut WebContents], url: &str) {
         tabs[tab].navigate(&mut self.hosts, url.to_owned());
         pump_until(tabs, &mut self.hosts, &self.events, &|tabs| {
             committed(tabs[tab]) == Some(url)

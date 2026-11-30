@@ -195,7 +195,7 @@ fn a_local_scheme_is_timed_as_a_whole_and_named() {
             url,
             "text/plain".into(),
             b"blob"[..].into(),
-            net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+            net::policy_container::PolicyContainer::default(),
         )
         .unwrap();
     let before = TimeTicks::now();

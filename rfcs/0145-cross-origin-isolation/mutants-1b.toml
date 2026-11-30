@@ -1,0 +1,104 @@
+# RFC 0145, Stage 1b: each document's policy container (its embedder
+# policy its response's in a secure context, or inherited), its loader's
+# requests going by it, history items keeping a local scheme's.
+timeout = 1800
+test = ["sh", "-c", "cargo test -q -p browser --lib render_process_host && cargo test -q -p browser --test it cross_origin_embedder_policy && cargo test -q -p net --lib cross_origin_embedder"]
+
+[[mutant]]
+name = "a request doesn't take its loader's embedder policy"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    trusted.embedder_policy = embedder_policy;'''
+to = ''''''
+
+[[mutant]]
+name = "a committing document's loader has the document before's policy container"
+file = "crates/browser/src/web_contents.rs"
+from = '''            ..document.policy_container
+        };'''
+to = '''            ..loader_params.policy_container
+        };'''
+
+[[mutant]]
+name = "a child frame's response is a secure context's by its own URL"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let top = if frame == root {
+            Some(url)'''
+to = '''        let top = if frame == root || true {
+            Some(url)'''
+
+[[mutant]]
+name = "an insecure context's response has its embedder policy"
+file = "crates/net/src/cross_origin_embedder_policy.rs"
+from = '''    if !crate::cookies::is_potentially_trustworthy(top_level_url) {'''
+to = '''    if false && !crate::cookies::is_potentially_trustworthy(top_level_url) {'''
+
+[[mutant]]
+name = "a data: URL's document has its response's policy container"
+file = "crates/browser/src/web_contents.rs"
+from = '''            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default());'''
+to = '''            (false && is_local_scheme(&head.url)).then(|| initiator_policy_container.unwrap_or_default());'''
+
+[[mutant]]
+name = "an about:blank inherits nothing"
+file = "crates/browser/src/web_contents.rs"
+from = '''                Some((with(page(""), inherited.unwrap_or_default()), origin))'''
+to = '''                Some((with(page(""), Default::default()), origin))'''
+
+[[mutant]]
+name = "an about:srcdoc doesn't inherit its parent's"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    with(document, self.frame_tree.policy_container(parent)),'''
+to = '''                    with(document, Default::default()),'''
+
+[[mutant]]
+name = "a child frame's initial about:blank doesn't inherit its parent's"
+file = "crates/browser/src/frame_tree.rs"
+from = '''            let policy_container = PolicyContainer {
+                opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                ..node.policy_container
+            };'''
+to = '''            let policy_container = PolicyContainer::default();'''
+
+[[mutant]]
+name = "a javascript: URL's document doesn't keep the embedder policy"
+file = "crates/browser/src/frame_tree.rs"
+from = '''                        PolicyContainer {
+                            opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                            ..node.policy_container
+                        },'''
+to = '''                        PolicyContainer::default(),'''
+
+[[mutant]]
+name = "a popup's initial about:blank doesn't inherit its opener's"
+file = "crates/browser/src/web_contents.rs"
+from = '''            ..self.frame_tree.policy_container(opener_node)'''
+to = '''            ..Default::default()'''
+
+[[mutant]]
+name = "a blob URL's document doesn't have its maker's embedder policy"
+file = "crates/browser/src/web_contents.rs"
+from = '''                        ..blob_policy_container'''
+to = '''                        ..Default::default()'''
+
+[[mutant]]
+name = "a traversal doesn't take its history item's"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .kept_policy_container(&self.frame_tree, frame, navigation_id, &url)'''
+to = '''            .kept_policy_container(&self.frame_tree, frame, navigation_id, &url)
+            .filter(|_| false)'''
+
+[[mutant]]
+name = "history items keep no policy container"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .committing_policy_container(navigation_id, kept.then_some(document.policy_container));'''
+to = '''            .committing_policy_container(navigation_id, kept.then_some(document.policy_container).filter(|_| false));'''
+
+[[mutant]]
+name = "a child frame's document keeps the opener policy it inherits"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if frame != self.frame_tree.root() {
+            document.policy_container.opener_policy = CrossOriginOpenerPolicy::UnsafeNone;
+        }'''
+to = '''        if false {
+            document.policy_container.opener_policy = CrossOriginOpenerPolicy::UnsafeNone;
+        }'''

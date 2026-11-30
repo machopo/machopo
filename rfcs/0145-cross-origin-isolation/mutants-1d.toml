@@ -1,0 +1,65 @@
+# RFC 0145, Stage 1d: a dedicated worker's own embedder policy, from its
+# script's response (its owner's for a local scheme's, in its owner's
+# secure context), its script refused without one its owner requires, its
+# loads and blob URLs going by it.
+timeout = 1800
+test = ["sh", "-c", "cargo test -q -p browser --lib render_process_host && cargo test -q -p browser --test it cross_origin_embedder_policy"]
+
+[[mutant]]
+name = "a worker without the policy its owner requires runs"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            .compatible_with_cross_origin_isolation()
+            && !policy.compatible_with_cross_origin_isolation()
+        {'''
+to = '''            .compatible_with_cross_origin_isolation()
+            && !policy.compatible_with_cross_origin_isolation()
+            && false
+        {'''
+
+[[mutant]]
+name = "a local scheme's worker has its response's policy"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let policy = if local {'''
+to = '''        let policy = if false && local {'''
+
+[[mutant]]
+name = "an insecure context's worker has its response's policy"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        } else if self.owner.is_web_secure_context {'''
+to = '''        } else if true || self.owner.is_web_secure_context {'''
+
+[[mutant]]
+name = "the worker's policy isn't kept"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let _ = self.embedder_policy.set(policy);'''
+to = '''        let _ = policy;'''
+
+[[mutant]]
+name = "a worker's requests go by its owner's policy"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            embedder_policy = *policy;'''
+to = '''            let _ = policy;'''
+
+[[mutant]]
+name = "a worker's blob URLs' documents have its owner's policy"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        embedder_policy: worker_policy.unwrap_or(params.policy_container.embedder_policy),'''
+to = '''        embedder_policy: params.policy_container.embedder_policy,'''
+
+[[mutant]]
+name = "a worker's script isn't checked"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                            Some(check),'''
+to = '''                            { let _ = check; None },'''
+
+[[mutant]]
+name = "a blob URL's worker script isn't checked"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let _ = to_renderer.send(None, load.answer(checked(result)));'''
+to = '''        let _ = to_renderer.send(None, load.answer(result));'''
+
+[[mutant]]
+name = "a document isn't a secure context"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .is_some_and(|top| net::is_potentially_trustworthy(&top));'''
+to = '''            .is_some_and(|top| net::is_potentially_trustworthy(&top) && false);'''

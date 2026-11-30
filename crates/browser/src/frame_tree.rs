@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use base::AtomicSequenceNumber;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
+use net::policy_container::PolicyContainer;
 use protocol::renderer::{FrameReplicationState, ReplicatedOrigin, VisualProperties};
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{FrameSinkId, SurfaceId};
@@ -243,12 +244,12 @@ struct FrameTreeNode {
     /// What its document is sandboxed by, as it last committed one (its
     /// initial `about:blank`: `pending_sandbox` as it was made).
     sandbox: SandboxFlags,
-    /// Its document's `Cross-Origin-Opener-Policy`, as it last committed
-    /// one (Chromium's `RenderFrameHostImpl::cross_origin_opener_policy`,
-    /// of its policy container): a main frame's only, a child frame's is
-    /// always none. A popup's initial `about:blank` has its opener's
-    /// (`set_initial_origin`).
-    opener_policy: CrossOriginOpenerPolicy,
+    /// Its document's policy container, as it last committed one
+    /// (Chromium's `RenderFrameHostImpl::policy_container_host`): its
+    /// opener policy a main frame's only, a child frame's always none. A
+    /// child frame's initial `about:blank` has its parent's; a popup's, its
+    /// opener's (`set_initial_origin`).
+    policy_container: PolicyContainer,
     /// The navigations the browser sent the renderer to commit and it
     /// hasn't reported committing, oldest first (Chromium's
     /// `navigation_requests_`): a commit reported is one of them.
@@ -277,7 +278,7 @@ struct Committing {
     url: String,
     origin: CommittedOrigin,
     sandbox: SandboxFlags,
-    opener_policy: CrossOriginOpenerPolicy,
+    policy_container: PolicyContainer,
 }
 
 /// The frame isn't in the tree: it went.
@@ -338,7 +339,7 @@ impl FrameTreeNode {
             srcdoc: String::new(),
             pending_sandbox: SandboxFlags::NONE,
             sandbox: SandboxFlags::NONE,
-            opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+            policy_container: PolicyContainer::default(),
             committing: Vec::new(),
             navigation: None,
             document_load: None,
@@ -919,10 +920,14 @@ impl FrameTree {
     /// `frame`'s document's opener policy, as it last committed one: none
     /// for a frame the tree doesn't have.
     pub fn opener_policy(&self, frame: FrameTreeNodeId) -> CrossOriginOpenerPolicy {
+        self.policy_container(frame).opener_policy
+    }
+
+    /// `frame`'s document's policy container, as it last committed one: an
+    /// empty one for a frame the tree doesn't have.
+    pub fn policy_container(&self, frame: FrameTreeNodeId) -> PolicyContainer {
         self.node(frame)
-            .map_or(CrossOriginOpenerPolicy::UnsafeNone, |node| {
-                node.opener_policy
-            })
+            .map_or_else(PolicyContainer::default, |node| node.policy_container)
     }
 
     /// Whether `frame` committed a document not at `about:blank`: a frame
@@ -996,7 +1001,12 @@ impl FrameTree {
             CrossOriginOpenerPolicy::UnsafeNone
         };
         LoaderParams {
-            opener_policy,
+            // Its embedder policy, the frame's document's as it is now: a
+            // document committing has its own (its caller's to set).
+            policy_container: PolicyContainer {
+                opener_policy,
+                ..self.policy_container(frame)
+            },
             origin: origin.clone(),
             trusted: protocol::network::TrustedParams {
                 site_for_cookies: site_for_cookies.site().map(Site::serialize),
@@ -1005,6 +1015,7 @@ impl FrameTree {
                 initiator: Some(serialize_origin(origin)),
                 is_main_frame_navigation: false,
                 has_user_activation: false,
+                embedder_policy: Default::default(),
             },
         }
     }
@@ -1046,6 +1057,7 @@ impl FrameTree {
                 initiator,
                 is_main_frame_navigation: true,
                 has_user_activation: false,
+                embedder_policy: Default::default(),
             };
         };
         let (parent, parent_node) = parent;
@@ -1257,10 +1269,10 @@ impl FrameTree {
 
     /// Records that `navigation_id` was sent to `local_token` on `frame`
     /// (`current` or `speculative`), at `url`, of `origin`, sandboxed by
-    /// `sandbox`, with opener policy `opener_policy`.
+    /// `sandbox`, with policy container `policy_container`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "committing a navigation records frame, local token, id, url, origin, sandbox, and opener policy"
+        reason = "committing a navigation records frame, local token, id, url, origin, sandbox, and policy container"
     )]
     pub(crate) fn committing_on(
         &mut self,
@@ -1270,7 +1282,7 @@ impl FrameTree {
         url: &str,
         origin: CommittedOrigin,
         sandbox: SandboxFlags,
-        opener_policy: CrossOriginOpenerPolicy,
+        policy_container: PolicyContainer,
     ) {
         if let Some(node) = self.node_mut(frame) {
             node.committing.push(Committing {
@@ -1279,7 +1291,7 @@ impl FrameTree {
                 url: url.to_owned(),
                 origin,
                 sandbox,
-                opener_policy,
+                policy_container,
             });
         }
     }
@@ -1293,7 +1305,7 @@ impl FrameTree {
         url: &str,
         origin: CommittedOrigin,
         sandbox: SandboxFlags,
-        opener_policy: CrossOriginOpenerPolicy,
+        policy_container: PolicyContainer,
     ) {
         if let Some(local_token) = self.local_token(frame) {
             self.committing_on(
@@ -1303,7 +1315,7 @@ impl FrameTree {
                 url,
                 origin,
                 sandbox,
-                opener_policy,
+                policy_container,
             );
         }
     }
@@ -1372,11 +1384,11 @@ impl FrameTree {
             }
         };
 
-        let (origin, sandbox, opener_policy, parent) = {
+        let (origin, sandbox, policy_container, parent) = {
             let Some(node) = self.node_mut(frame) else {
                 return Err(BadMessageReason::CommitOfUnknownFrame);
             };
-            let (origin, sandbox, opener_policy) =
+            let (origin, sandbox, policy_container) =
                 if navigation_id == protocol::renderer::RENDERER_COMMIT {
                     let javascript = url
                         .split_once(':')
@@ -1385,11 +1397,15 @@ impl FrameTree {
                         return Err(BadMessageReason::CommitOfNoNavigation);
                     }
                     // A `javascript:` URL's document is sandboxed as the one it
-                    // replaces; a child frame's, it has no opener policy.
+                    // replaces, and embeds by its embedder policy; a child
+                    // frame's, it has no opener policy.
                     (
                         CommittedOrigin::opaque(),
                         node.sandbox,
-                        CrossOriginOpenerPolicy::UnsafeNone,
+                        PolicyContainer {
+                            opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                            ..node.policy_container
+                        },
                     )
                 } else {
                     let Some(at) = node.committing.iter().position(|sent| {
@@ -1415,9 +1431,9 @@ impl FrameTree {
                             keep
                         });
                     }
-                    (sent.origin, sent.sandbox, sent.opener_policy)
+                    (sent.origin, sent.sandbox, sent.policy_container)
                 };
-            (origin, sandbox, opener_policy, node.parent)
+            (origin, sandbox, policy_container, node.parent)
         };
 
         let storage_key = self.storage_key_in(parent, &origin.origin);
@@ -1436,7 +1452,7 @@ impl FrameTree {
             node.storage_key = storage_key;
             node.local = origin.local;
             node.sandbox = sandbox;
-            node.opener_policy = opener_policy;
+            node.policy_container = policy_container;
             node.url = Some(url.to_owned());
             node.committed_real_load |= crate::loader::about_path(url) != Some("blank");
             if navigation_id != protocol::renderer::RENDERER_COMMIT {
@@ -1528,7 +1544,7 @@ impl FrameTree {
         let unique_name =
             crate::unique_name::for_new_child(self, parent_id, name, created_by_script);
         let id = FrameTreeNodeId::new();
-        let (child_host, origin, sandbox) = {
+        let (child_host, origin, sandbox, policy_container) = {
             let Some(node) = self.node_mut(parent_id) else {
                 return Err(BadMessageReason::FrameParentUnknown);
             };
@@ -1547,7 +1563,14 @@ impl FrameTree {
             } else {
                 origin
             };
-            (child_host, origin, sandbox)
+            // Its initial `about:blank` has its parent's policy container
+            // (HTML's "create a new child navigable": its creator's), but
+            // for its opener policy, a top-level document's alone.
+            let policy_container = PolicyContainer {
+                opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                ..node.policy_container
+            };
+            (child_host, origin, sandbox, policy_container)
         };
         let storage_key = self.storage_key_in(Some(parent_id), &origin.origin);
         // Same-process child frames share the same 128-bit identity for DevTools.
@@ -1562,6 +1585,7 @@ impl FrameTree {
         );
         child.pending_sandbox = sandbox;
         child.sandbox = sandbox;
+        child.policy_container = policy_container;
         self.descendants.insert(id, child);
         self.by_local.insert(frame, id);
         Ok(Some(id))
@@ -1751,17 +1775,18 @@ impl FrameTree {
 
     /// The main frame's initial `about:blank` is of `origin` (a new
     /// window's, its opener's document's; HTML's creator origin), has the
-    /// opener policy `opener_policy` (its opener's top-level document's,
-    /// or none), and is sandboxed by what its documents are to be
+    /// policy container `policy_container` (its opener's document's, with
+    /// the opener policy its opener's top-level document's has it give a
+    /// popup, or none), and is sandboxed by what its documents are to be
     /// (`set_main_frame_sandbox`, first), an opaque origin's if that says
     /// so: before anything has committed in it.
     pub(crate) fn set_initial_origin(
         &mut self,
         origin: CommittedOrigin,
-        opener_policy: CrossOriginOpenerPolicy,
+        policy_container: PolicyContainer,
     ) {
         let node = &mut self.root_node;
-        node.opener_policy = opener_policy;
+        node.policy_container = policy_container;
         node.sandbox = node.pending_sandbox;
         let origin = if node.sandbox.contains(SandboxFlags::ORIGIN) {
             CommittedOrigin::opaque()
@@ -1843,6 +1868,14 @@ pub(crate) fn can_have_url_rewritten(document: &url::Url, target: &url::Url) -> 
 mod tests {
     use super::*;
 
+    /// A policy container of `opener_policy` alone.
+    fn opener(opener_policy: CrossOriginOpenerPolicy) -> PolicyContainer {
+        PolicyContainer {
+            opener_policy,
+            ..PolicyContainer::default()
+        }
+    }
+
     fn local(n: u8) -> LocalFrameToken {
         LocalFrameToken([n; 16])
     }
@@ -1884,7 +1917,7 @@ mod tests {
             url,
             origin,
             protocol::sandbox::SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.did_commit(frame, id, url).unwrap();
     }
@@ -1910,7 +1943,7 @@ mod tests {
             "https://a.test/",
             web("https://a.test/"),
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::SameOrigin,
+            opener(CrossOriginOpenerPolicy::SameOrigin),
         );
         tree.committing(
             root,
@@ -1918,7 +1951,7 @@ mod tests {
             "https://b.test/",
             web("https://b.test/"),
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::NoopenerAllowPopups,
+            opener(CrossOriginOpenerPolicy::NoopenerAllowPopups),
         );
         assert_eq!(
             tree.opener_policy(root),
@@ -1949,7 +1982,7 @@ mod tests {
         let (mut popup, popup_root) = tree_with(local(5));
         popup.set_initial_origin(
             web("https://a.test/"),
-            CrossOriginOpenerPolicy::SameOriginAllowPopups,
+            opener(CrossOriginOpenerPolicy::SameOriginAllowPopups),
         );
         assert_eq!(
             popup.opener_policy(popup_root),
@@ -1990,7 +2023,7 @@ mod tests {
                 local: false,
             },
             scripts,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.did_commit(f1, 2, "https://a.example/child").unwrap();
         let f3 = add(&mut tree, f1, 3, "", false, SandboxFlags::NONE).unwrap();
@@ -2175,7 +2208,7 @@ mod tests {
             "file:///a.html",
             local_origin,
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.did_commit(root, 1, "file:///a.html").unwrap();
         assert_eq!(tree.url(root), Some("file:///a.html"));
@@ -2190,7 +2223,7 @@ mod tests {
             "file:///b.html",
             parents,
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.did_commit(f1, 2, "file:///b.html").unwrap();
         assert!(tree.may_open_local_files(f1), "as sent");
@@ -2205,7 +2238,7 @@ mod tests {
             "https://a.test/",
             committed,
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.did_commit(root, 4, "https://a.test/").unwrap();
         assert!(!tree.may_open_local_files(root));
@@ -2258,7 +2291,7 @@ mod tests {
             "https://a.test/",
             web("https://a.test/"),
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.committing(
             root,
@@ -2266,7 +2299,7 @@ mod tests {
             "https://b.test/",
             web("https://b.test/"),
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         assert_eq!(
             tree.did_commit(root, 3, "https://a.test/"),
@@ -2313,7 +2346,7 @@ mod tests {
             url,
             CommittedOrigin::opaque(),
             protocol::sandbox::SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.did_commit(frame, id, url).unwrap();
     }
@@ -2438,7 +2471,8 @@ mod tests {
             response: None,
             end: None,
             opener_policy: None,
-            blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+            blob_policy_container: PolicyContainer::default(),
+            initiator_policy_container: None,
             cancellation_window: false,
             held: None,
         };
@@ -2516,7 +2550,7 @@ mod tests {
             "https://a.example/sub",
             origin_a,
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
         tree.committing_on(
             child,
@@ -2525,7 +2559,7 @@ mod tests {
             "https://b.example/",
             origin_b,
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            opener(CrossOriginOpenerPolicy::UnsafeNone),
         );
 
         // `current` committing nav 2 does not promote or wipe `speculative` nav 3.
@@ -2705,7 +2739,8 @@ mod tests {
                 cancellation_window: true,
                 held: None,
                 opener_policy: None,
-                blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                blob_policy_container: PolicyContainer::default(),
+                initiator_policy_container: None,
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))

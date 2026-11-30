@@ -14,6 +14,7 @@ use protocol::renderer::HistoryEntryParams;
 
 use crate::frame_tree::{FrameTree, FrameTreeNodeId};
 use crate::site_info::SiteInfo;
+use net::policy_container::PolicyContainer;
 
 /// `content::FrameNavigationEntry`: a frame's history item, which the
 /// entries it is in share.
@@ -38,6 +39,12 @@ pub struct FrameNavigationEntry {
     /// (Chromium's `NavigationEntry` keeps its `SiteInstance`): a `data:`
     /// URL's opaque site is the same one again.
     pub(crate) site_info: Option<SiteInfo>,
+    /// The policy container of a document of a local scheme it committed
+    /// (but `about:srcdoc`, whose is its parent's): what a traversal to it
+    /// has, its initiator gone by then (HTML's "requires storing the policy
+    /// container in history"; Chromium's `FrameNavigationEntry::
+    /// policy_container_policies`).
+    pub(crate) policy_container: Option<PolicyContainer>,
 }
 
 /// A frame's place in an entry: its item, and its child frames' places.
@@ -258,6 +265,9 @@ struct Pending {
     /// A main frame's, as it commits: the site of its document, for the
     /// item it commits to (`committing_site`).
     site: Option<SiteInfo>,
+    /// The policy container of its document, if the item it commits to
+    /// keeps it (`committing_policy_container`).
+    policy_container: Option<PolicyContainer>,
 }
 
 #[derive(Debug, Default)]
@@ -369,6 +379,7 @@ impl NavigationController {
                 frame,
                 kind,
                 site: None,
+                policy_container: None,
             },
         );
     }
@@ -425,11 +436,6 @@ impl NavigationController {
     /// `url` as, if it goes to an entry there is (a reload, a traversal) whose
     /// item's document was at `url` too: the site that one committed as. None
     /// for a new entry, another URL (a redirect), or an item of no site.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`current` is one of `entries`' indices (`push` sets it to the one it pushes and \
-                  keeps those up to it), and a history navigation's is checked first"
-    )]
     pub(crate) fn kept_site(
         &self,
         tree: &FrameTree,
@@ -437,6 +443,41 @@ impl NavigationController {
         navigation_id: u64,
         url: &str,
     ) -> Option<SiteInfo> {
+        self.kept_item(tree, frame, navigation_id, url)?
+            .site_info
+            .clone()
+    }
+
+    /// The policy container `frame`'s navigation `navigation_id` to `url`
+    /// has from its history item, if it goes to one (a reload, a
+    /// traversal) whose document was at `url` too and kept it (one of a
+    /// local scheme).
+    pub(crate) fn kept_policy_container(
+        &self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        url: &str,
+    ) -> Option<PolicyContainer> {
+        self.kept_item(tree, frame, navigation_id, url)?
+            .policy_container
+    }
+
+    /// The item `frame`'s navigation `navigation_id` to `url` goes to, if
+    /// it goes to an entry there is (a reload, a traversal) whose item's
+    /// document was at `url` too.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`current` is one of `entries`' indices (`push` sets it to the one it pushes and \
+                  keeps those up to it), and a history navigation's is checked first"
+    )]
+    fn kept_item(
+        &self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        url: &str,
+    ) -> Option<&FrameNavigationEntry> {
         let index = match (self.pending.get(&navigation_id)?.kind, self.current) {
             (NavigationType::HistoryIndex(index), _) if index < self.entries.len() => index,
             (NavigationType::Reload, Some(current)) => current,
@@ -448,7 +489,7 @@ impl NavigationController {
         if item.url != url {
             return None;
         }
-        item.site_info.clone()
+        Some(item)
     }
 
     /// `frame`'s navigation `navigation_id` commits its document as of `site`:
@@ -456,6 +497,19 @@ impl NavigationController {
     pub(crate) fn committing_site(&mut self, navigation_id: u64, site: Option<SiteInfo>) {
         if let Some(pending) = self.pending.get_mut(&navigation_id) {
             pending.site = site;
+        }
+    }
+
+    /// `frame`'s navigation `navigation_id` commits a document whose
+    /// policy container the item it commits to keeps, if `Some` (one of a
+    /// local scheme: `kept_policy_container`).
+    pub(crate) fn committing_policy_container(
+        &mut self,
+        navigation_id: u64,
+        policy_container: Option<PolicyContainer>,
+    ) {
+        if let Some(pending) = self.pending.get_mut(&navigation_id) {
+            pending.policy_container = policy_container;
         }
     }
 
@@ -505,10 +559,12 @@ impl NavigationController {
         url: String,
     ) {
         let main_frame = frame == tree.root();
-        let (kind, site) = self
+        let (kind, site, policy_container) = self
             .pending
             .remove(&navigation_id)
-            .map_or((None, None), |pending| (Some(pending.kind), pending.site));
+            .map_or((None, None, None), |pending| {
+                (Some(pending.kind), pending.site, pending.policy_container)
+            });
         self.pending
             .retain(|id, pending| *id > navigation_id || !(main_frame || pending.frame == frame));
         if main_frame {
@@ -526,6 +582,7 @@ impl NavigationController {
             && let Some(item) = self.items.get_mut(&item_id)
         {
             item.site_info = site;
+            item.policy_container = policy_container;
         }
         self.sweep();
     }
@@ -733,6 +790,7 @@ impl NavigationController {
                 manual_scroll_restoration: before.manual_scroll_restoration,
                 // The same document's.
                 site_info: before.site_info,
+                policy_container: before.policy_container,
             },
         );
         if !root.place_keeping(&path, item, true) {

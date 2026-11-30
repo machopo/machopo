@@ -1033,7 +1033,7 @@ fn a_renderer_registers_no_blob_url_but_its_documents_own() {
                 &taken,
                 "text/plain".into(),
                 b"theirs"[..].into(),
-                net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+                net::policy_container::PolicyContainer::default(),
             )
             .unwrap();
         let (mut web_contents, host_rx) = tab_launched(

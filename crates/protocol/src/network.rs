@@ -145,6 +145,40 @@ pub struct TrustedParams {
     /// initiated with transient user activation. Sent as `Sec-Fetch-User: ?1`
     /// for `RequestMode::Navigate` to potentially trustworthy URLs.
     pub has_user_activation: bool,
+    /// The embedder policy of the document or worker whose loader a
+    /// subresource's request goes through (Chromium's
+    /// `ClientSecurityState::cross_origin_embedder_policy`), which its
+    /// `no-cors` responses' `Cross-Origin-Resource-Policy` is checked by and
+    /// its credentials go by; `unsafe-none` for a navigation, which the
+    /// browser checks by its parent's.
+    pub embedder_policy: CrossOriginEmbedderPolicy,
+}
+
+/// A document's or worker's `Cross-Origin-Embedder-Policy` (Chromium's
+/// `network::mojom::CrossOriginEmbedderPolicyValue`): whether what it
+/// embeds of other origins has to say it may be (`require-corp`), or comes
+/// without credentials if it doesn't (`credentialless`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CrossOriginEmbedderPolicy {
+    /// None asked for.
+    #[default]
+    UnsafeNone,
+    /// A `no-cors` response of another origin has to have a
+    /// `Cross-Origin-Resource-Policy` that allows it (none is as
+    /// `same-origin`).
+    RequireCorp,
+    /// A `no-cors` request to another origin goes without credentials,
+    /// and its response then needs no `Cross-Origin-Resource-Policy`.
+    Credentialless,
+}
+
+impl CrossOriginEmbedderPolicy {
+    /// Whether a document of it can be cross-origin isolated (HTML's
+    /// "compatible with cross-origin isolation"; Chromium's
+    /// `CompatibleWithCrossOriginIsolated`).
+    pub fn compatible_with_cross_origin_isolation(self) -> bool {
+        self != Self::UnsafeNone
+    }
 }
 
 impl ResourceRequest {
@@ -597,16 +631,24 @@ impl NetErrorCode {
 }
 
 /// Why a response was blocked, with `ERR_BLOCKED_BY_RESPONSE` (Chromium's
-/// `network::mojom::BlockedByResponseReason`, the ones machopo has: no
-/// COEP, so none of CORP's defaulted by it).
+/// `network::mojom::BlockedByResponseReason`, the ones machopo has: none
+/// of Document-Isolation-Policy's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockedByResponseReason {
     /// A sandboxed popup's navigation to a document with a
     /// `Cross-Origin-Opener-Policy` (Chromium's
     /// `kCoopSandboxedIFrameCannotNavigateToCoopPage`).
     CoopSandboxedIframeCannotNavigateToCoopPage,
+    /// A child frame's document without an embedder policy compatible with
+    /// cross-origin isolation in a parent with one (Chromium's
+    /// `kCoepFrameResourceNeedsCoepHeader`); a dedicated worker's too.
+    CoepFrameResourceNeedsCoepHeader,
     /// `Cross-Origin-Resource-Policy: same-origin`.
     CorpNotSameOrigin,
+    /// No `Cross-Origin-Resource-Policy`, taken for `same-origin` by the
+    /// embedder policy (Chromium's
+    /// `kCorpNotSameOriginAfterDefaultedToSameOriginByCoep`).
+    CorpNotSameOriginAfterDefaultedToSameOriginByCoep,
     /// `Cross-Origin-Resource-Policy: same-site`.
     CorpNotSameSite,
 }
@@ -619,7 +661,11 @@ impl BlockedByResponseReason {
             Self::CoopSandboxedIframeCannotNavigateToCoopPage => {
                 "SandboxedIFrameCannotNavigateToOriginIsolatedPage"
             }
+            Self::CoepFrameResourceNeedsCoepHeader => "ResponseNeedsCrossOriginEmbedderPolicy",
             Self::CorpNotSameOrigin => "NotSameOrigin",
+            Self::CorpNotSameOriginAfterDefaultedToSameOriginByCoep => {
+                "NotSameOriginAfterDefaultedToSameOriginByCoep"
+            }
             Self::CorpNotSameSite => "NotSameSite",
         }
     }
@@ -630,7 +676,11 @@ impl BlockedByResponseReason {
             Self::CoopSandboxedIframeCannotNavigateToCoopPage => {
                 "coop-sandboxed-iframe-cannot-navigate-to-coop-page"
             }
+            Self::CoepFrameResourceNeedsCoepHeader => "coep-frame-resource-needs-coep-header",
             Self::CorpNotSameOrigin => "corp-not-same-origin",
+            Self::CorpNotSameOriginAfterDefaultedToSameOriginByCoep => {
+                "corp-not-same-origin-after-defaulted-to-same-origin-by-coep"
+            }
             Self::CorpNotSameSite => "corp-not-same-site",
         }
     }

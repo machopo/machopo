@@ -233,6 +233,12 @@ pub(crate) async fn load(
     let mut body = request.body.clone();
     // Prior hops, for Fetch Metadata's `Sec-Fetch-Site` across redirects.
     let mut url_chain: Vec<Url> = Vec::new();
+    // The client's, as the browser gave its loader: none for the browser's
+    // own requests.
+    let embedder = request
+        .trusted
+        .as_ref()
+        .map_or_else(Default::default, |trusted| trusted.embedder_policy);
     // Following redirects here, not in the transport, keeps every hop in
     // one place whatever the transport is.
     for hops in 0..=MAX_REDIRECTS {
@@ -242,13 +248,14 @@ pub(crate) async fn load(
         // Fetch's "include credentials" for this hop: `include`, or
         // `same-origin` while the response would be basic (of the
         // initiator's origin, or the browser's own request).
-        let credentials = match request.credentials {
-            protocol::network::CredentialsMode::Include => true,
-            protocol::network::CredentialsMode::SameOrigin => cors
-                .as_ref()
-                .is_none_or(|cors| cors.tainting == ResponseTainting::Basic),
-            protocol::network::CredentialsMode::Omit => false,
-        };
+        let credentials =
+            match request.credentials {
+                protocol::network::CredentialsMode::Include => true,
+                protocol::network::CredentialsMode::SameOrigin => cors
+                    .as_ref()
+                    .is_none_or(|cors| cors.tainting == ResponseTainting::Basic),
+                protocol::network::CredentialsMode::Omit => false,
+            } && embedder_policy_allows_credentials(request, embedder, &url_chain, &url);
         if credentials {
             // The profile's cookies first.
             cookies.wait_for_load().await;
@@ -301,12 +308,8 @@ pub(crate) async fn load(
         // browser's own have none), each hop's response.
         if request.mode == protocol::network::RequestMode::NoCors
             && let Some(initiator) = request.initiator.as_deref()
-            && let Some(reason) = crate::corp::blocks(
-                initiator,
-                &url,
-                &raw.headers,
-                crate::corp::EmbedderPolicy::default(),
-            )
+            && let Some(reason) =
+                crate::corp::blocks(initiator, &url, &raw.headers, embedder, credentials)
         {
             return Err(NetError::blocked_by_response(
                 reason,
@@ -379,6 +382,40 @@ pub(crate) async fn load(
         NetErrorCode::TooManyRedirects,
         request.url.clone(),
     ))
+}
+
+/// Fetch's "cross-origin embedder policy allows credentials" for the hop
+/// to `url` after `chain`: only a `no-cors` request of a `credentialless`
+/// client to another origin than its own (or after a redirect through one,
+/// a "redirect-tainted origin") goes without (Chromium's
+/// `WebPoliciesAllowCredentials`).
+fn embedder_policy_allows_credentials(
+    request: &ResourceRequest,
+    embedder: protocol::network::CrossOriginEmbedderPolicy,
+    chain: &[Url],
+    url: &Url,
+) -> bool {
+    if request.mode != protocol::network::RequestMode::NoCors
+        || embedder != protocol::network::CrossOriginEmbedderPolicy::Credentialless
+    {
+        return true;
+    }
+    let Some(initiator) = request.initiator.as_deref() else {
+        // The browser's own: no client.
+        return true;
+    };
+    let origin = match Url::parse(initiator) {
+        Ok(initiator) if initiator.origin().is_tuple() => initiator.origin(),
+        _ => return false,
+    };
+    // "redirect-tainted origin": a hop from another origin than the
+    // request's to yet another.
+    let urls: Vec<&Url> = chain.iter().chain([url]).collect();
+    let tainted = urls.iter().zip(urls.iter().skip(1)).any(|(last, next)| {
+        let last = last.origin();
+        next.origin() != last && origin != last
+    });
+    origin == url.origin() && !tainted
 }
 
 /// Chromium's `Accept` header for each destination, minus the image

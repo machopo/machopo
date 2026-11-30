@@ -35,7 +35,7 @@ pub use cookie_monster::{
 };
 pub use cookie_options::{CookieOptions, SameSiteCookieContext};
 pub use cookie_partition_key::CookiePartitionKey;
-pub(crate) use cookie_util::is_potentially_trustworthy;
+pub use cookie_util::is_potentially_trustworthy;
 pub use cookie_util::parse_cookie_expiration_time;
 pub use parsed_cookie::{
     MAX_COOKIE_ATTRIBUTE_VALUE_SIZE, MAX_COOKIE_NAME_PLUS_VALUE_SIZE, ParsedCookie,

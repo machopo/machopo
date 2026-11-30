@@ -23,18 +23,17 @@ use protocol::network::{
 };
 use url::Url;
 
-use crate::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use crate::mime;
+use crate::policy_container::PolicyContainer;
 
 /// A registered URL's blob, and the renderer that registered it.
 struct Entry {
     owner: u64,
     mime_type: String,
     bytes: Bytes,
-    /// The opener policy of the document that made it, which a top-level
-    /// document of it has (Chromium's blob URL's policy container, which a
-    /// navigation to it inherits).
-    opener_policy: CrossOriginOpenerPolicy,
+    /// The policy container of the document that made it, which a
+    /// document of it inherits (a top-level one its opener policy too).
+    policy_container: PolicyContainer,
     /// Revoked for its renderer's loads; still there for a navigation it
     /// asked for before.
     revoked: bool,
@@ -69,7 +68,7 @@ impl BlobUrlRegistry {
         url: &str,
         mime_type: String,
         bytes: Bytes,
-        opener_policy: CrossOriginOpenerPolicy,
+        policy_container: PolicyContainer,
     ) -> Result<(), BlobUrlTaken> {
         let Some(key) = key(url) else {
             return Ok(());
@@ -82,26 +81,24 @@ impl BlobUrlRegistry {
             owner,
             mime_type,
             bytes,
-            opener_policy,
+            policy_container,
             revoked: false,
         };
         entries.insert(key, entry);
         Ok(())
     }
 
-    /// The opener policy of the document that made `url`, for a top-level
-    /// navigation to it (revoked or not, as `load` has it for one): none
-    /// for a URL no renderer registered.
-    pub(crate) fn opener_policy(&self, url: &str) -> CrossOriginOpenerPolicy {
+    /// The policy container of the document that made `url`, for a
+    /// navigation to it (revoked or not, as `load` has it for one): an
+    /// empty one for a URL no renderer registered.
+    pub(crate) fn policy_container(&self, url: &str) -> PolicyContainer {
         let Some(key) = key(url) else {
-            return CrossOriginOpenerPolicy::UnsafeNone;
+            return PolicyContainer::default();
         };
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries
             .get(&key)
-            .map_or(CrossOriginOpenerPolicy::UnsafeNone, |entry| {
-                entry.opener_policy
-            })
+            .map_or_else(PolicyContainer::default, |entry| entry.policy_container)
     }
 
     /// Revokes `url` for loads, if renderer `owner` registered it.
@@ -244,9 +241,17 @@ impl BlobUrlRegistry {
 
 #[cfg(test)]
 mod tests {
-    use protocol::network::RequestDestination;
+    use protocol::network::{CrossOriginEmbedderPolicy, RequestDestination};
 
     use super::*;
+    use crate::cross_origin_opener_policy::CrossOriginOpenerPolicy;
+
+    /// The policy container of the document that made `URL`.
+    const MAKERS: PolicyContainer = PolicyContainer {
+        opener_policy: CrossOriginOpenerPolicy::SameOrigin,
+        embedder_policy: CrossOriginEmbedderPolicy::RequireCorp,
+        is_web_secure_context: true,
+    };
 
     const URL: &str = "blob:https://a.test/0f5c7f0e-5a1e-4c4b-9f6b-3b8a3b9c0d1e";
 
@@ -258,33 +263,27 @@ mod tests {
                 URL,
                 "text/plain;charset=utf-8".into(),
                 Bytes::from_static(b"hello"),
-                CrossOriginOpenerPolicy::SameOrigin,
+                MAKERS,
             )
             .unwrap();
         registry
     }
 
-    /// A blob URL's document has the opener policy of the document that
-    /// made it, revoked or not; one never registered, none.
+    /// A blob URL's document has the policy container of the document
+    /// that made it, revoked or not; one never registered, an empty one.
     #[test]
-    fn a_urls_opener_policy_is_its_makers() {
+    fn a_urls_policy_container_is_its_makers() {
         let registry = registry();
+        assert_eq!(registry.policy_container(URL), MAKERS);
         assert_eq!(
-            registry.opener_policy(URL),
-            CrossOriginOpenerPolicy::SameOrigin
-        );
-        assert_eq!(
-            registry.opener_policy(&format!("{URL}#fragment")),
-            CrossOriginOpenerPolicy::SameOrigin
+            registry.policy_container(&format!("{URL}#fragment")),
+            MAKERS
         );
         registry.revoke(1, URL);
+        assert_eq!(registry.policy_container(URL), MAKERS);
         assert_eq!(
-            registry.opener_policy(URL),
-            CrossOriginOpenerPolicy::SameOrigin
-        );
-        assert_eq!(
-            registry.opener_policy("blob:https://a.test/another"),
-            CrossOriginOpenerPolicy::UnsafeNone
+            registry.policy_container("blob:https://a.test/another"),
+            PolicyContainer::default()
         );
     }
 
@@ -353,7 +352,7 @@ mod tests {
                 &format!("{URL}#f"),
                 String::new(),
                 Bytes::new(),
-                CrossOriginOpenerPolicy::UnsafeNone,
+                PolicyContainer::default(),
             )
         };
         assert_eq!(again(2), Err(BlobUrlTaken));

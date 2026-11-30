@@ -25,7 +25,7 @@
 
 1. Browser 讀、記住、繼承 COEP（文件、iframe、dedicated worker；只在 secure context），`net` 和 Browser 照它擋子資源和 iframe，`credentialless` 時跨源的 `no-cors` 請求不帶 credentials。
 2. COOP + COEP 的最上層文件是 cross-origin isolated：換到 isolated 的 `BrowsingInstance`，isolated 和不是 isolated 的文件不共用 renderer。
-3. `self.crossOriginIsolated`（window、dedicated worker）；`SharedArrayBuffer` 只留給 isolated 的 realm；isolated 時 `SharedArrayBuffer` 可以在同一個 agent cluster 裡 `postMessage`（window 和 window、window 和 dedicated worker），不同時照 Chrome 送 `messageerror`。
+3. `self.crossOriginIsolated`、`self.origin`（window、dedicated worker）；`SharedArrayBuffer` 只留給 isolated 的 realm；isolated 時 `SharedArrayBuffer` 可以在同一個 agent cluster 裡 `postMessage`（window 和 window、window 和 dedicated worker），不同時照 Chrome 送 `messageerror`。
 4. 主 thread 不能 `Atomics.wait`（和 isolation 無關，照 Chrome）。
 5. 計時器照 Chrome 的 `TimeClamper`：isolated 5 µs、其他 100 µs，加上確定的 jitter。
 6. WPT：`html/cross-origin-embedder-policy/`（報告和 credentialless iframe 以外的）、`html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/`、COOP 的 `coep-*`、`hr-time` 的 isolated 的子測試。
@@ -115,7 +115,7 @@
 ### 分階段
 
 1. `net` 和 Browser：policy container（COOP 搬進去）、COEP 的解析和繼承、子資源和 iframe 的檢查、`credentialless` 拿掉 credentials、dedicated worker 的檢查；`net`、`browser` 的測試。頁面還拿不到 capability。
-2. 隔離：COOP 的 `same-origin-plus-COEP`、`SiteInfo` 和 `BrowsingInstance` 的隔離維度、process 的鎖、`CommitParams` 的 `cross_origin_isolated`（預設 allowlist）；renderer 的 `crossOriginIsolated`、`TimeClamper`、主 thread 的 `Atomics.wait`。
+2. 隔離：COOP 的 `same-origin-plus-COEP`、`SiteInfo` 和 `BrowsingInstance` 的隔離維度、process 的鎖、`CommitParams` 的 `cross_origin_isolated`（預設 allowlist）；renderer 的 `crossOriginIsolated` 和 `origin`、`TimeClamper`、主 thread 的 `Atomics.wait`。
 3. `SharedArrayBuffer`：
    - 3a. rusty_v8 的 fork 綁 `SetSharedArrayBufferConstructorEnabledCallback` 和 `InstallConditionalFeatures`，發新的 release（三個平台重編 V8 要時間，可以在第 1、2 段時先做）；`bindings` 打開 per-context 的 flag、註冊 callback，realm 建好時呼叫。
    - 3b. 共用：序列化的 backing store、agent cluster、`messageerror`。
@@ -153,6 +153,7 @@
 5. **`SharedArrayBuffer` 照 Chromium 的 per-context callback 裝**（B）：V8 的 `--enable-sharedarraybuffer-per-context`（建 context 時不裝）；rusty_v8 的 fork 綁 `Isolate::SetSharedArrayBufferConstructorEnabledCallback` 和 `Isolate::InstallConditionalFeatures`，`bindings` 註冊 callback（回答這個 context 的 realm 有沒有 capability），每個 realm 建好時呼叫 `InstallConditionalFeatures`，V8 照 callback 用 `DONT_ENUM` 裝上（Blink 的 `V8Initializer`、`LocalWindowProxy::InstallConditionalFeatures`）。預設是沒有，漏了一條建 realm 的路只會少了功能，不會讓不是 isolated 的頁面拿到；結構和 Chrome 一樣，之後要在 context 建好之後才決定的（origin trial 之類）也接得上。判斷照 Chrome 看 realm 的 capability，不看 HTML 的「隔離模式不是 none」（只在 isolated 頁面裡的跨源 iframe 不同）。代價：改 fork 的 C++（`binding.cc`），發一版新的 V8 release。不選 V8 照預設裝、不是 isolated 的再刪掉（A，HTML 的寫法）：漏了一條路就讓不該有的頁面拿到；也不選打開 flag、isolated 的由 machopo 自己裝（C，不用改 fork）：結果相同，但和 Chrome 的結構不同，事後再裝的情況要另做。
 6. **計時器照 Chromium 的 `TimeClamper`**（A）：isolated 的 realm 5 µs、其他 100 µs（HR-Time 的上限）；往下取整後，用「這一格的時間 XOR 每個 renderer 啟動時的隨機 secret」的 MurmurHash3 決定這一格的門檻，過了門檻就進位（確定的 jitter：結果是精度的倍數、不倒退、同一個時刻量幾次都一樣，平均消不掉）；「現在」和 time origin 各自 clamp 再相減；精度在 realm 建立時定下。jitter 擋的是「找刻度邊緣」：空轉到剛跳格，就知道自己在刻度的起點，量出比精度細的時間。不選只改精度、沒有 jitter（B）：找邊緣照樣有效，isolated 的頁面又有 5 µs 和 `SharedArrayBuffer`；也不選一律 100 µs 只加 jitter（C）：和 Chrome、WPT 的 `hr-time` 不同。
 7. **`cross-origin-isolated` 只照預設 allowlist `self`**（A）：Browser 在 commit 時算，文件和一路往上的祖先都同源才有 capability（最上層的文件一定有）；iframe 的 `allow` 和 `Permissions-Policy` header 不看，記成限制。沒有 `allow` 的頁面和 Chrome 一樣；WPT 裡要 `allow` 委派的子測試（`cross-origin-isolated-permission-iframe.https.window.js` 之類）標成預期的失敗、寫明原因。不選只為這個 feature 做最小的 `allow`（B）：Permissions Policy 是整套的（header、`allow` 的語法、container policy、繼承），只做一個 feature 的做整套時要重寫；也不選這份做整套 Permissions Policy（C）：它本身是一份 M 以上的 RFC。
+8. **`self.origin` 也在這份**（2026-11-30，第 2 段開始前）：`WindowOrWorkerGlobalScope` 的 `origin`（序列化的 origin，opaque 的是 `"null"`），和 `crossOriginIsolated` 同一個 mixin，第 2 段一起做。COEP 和 `SharedArrayBuffer` 的 WPT 大量用它：第 1 段跑的 COEP 的 WPT 裡，`data:`、`sandbox`、`blob:`、`javascript:` 那幾個都卡在它，走不到要測的地方。不補的話，第 3c 段匯入 WPT 時這些測試因為和 COEP 無關的原因失敗，看不出 COEP 對不對。
 
 ## 待決定
 

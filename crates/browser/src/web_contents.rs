@@ -380,6 +380,7 @@ struct NewWindowAsked<'a> {
 pub struct InitiatorState {
     origin: CommittedOrigin,
     sandbox: protocol::sandbox::SandboxFlags,
+    policy_container: net::policy_container::PolicyContainer,
 }
 
 /// A navigation of a frame of this tab's the renderer asked for, which a
@@ -456,6 +457,13 @@ impl Asked {
     fn begin_id(&self) -> Option<u64> {
         self.begin.as_ref().map(|begin| begin.id)
     }
+}
+
+/// Whether `url` is of a local scheme (Fetch's: `about:`, `blob:`,
+/// `data:`), whose document has no response of its own to have policies
+/// from.
+fn is_local_scheme(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "about" | "blob" | "data"))
 }
 
 /// What launches this tab's renderers.
@@ -634,6 +642,9 @@ pub struct OpenUrlParams {
     /// document's flags, unless they let its windows escape them
     /// (`allow-popups-to-escape-sandbox`).
     sandbox: protocol::sandbox::SandboxFlags,
+    /// The policy container of the document whose link it is, which a
+    /// document of a local scheme it opens inherits.
+    policy_container: net::policy_container::PolicyContainer,
     /// Whether the opening page had transient user activation
     /// (`OpenURLParams::user_gesture` / `Sec-Fetch-User`).
     has_user_activation: bool,
@@ -666,9 +677,10 @@ pub struct NewWindowParams {
     /// What its documents are sandboxed by: the opener's document's flags,
     /// unless they let its windows escape them.
     sandbox: protocol::sandbox::SandboxFlags,
-    /// Its initial `about:blank`'s opener policy: the opener's top-level
-    /// document's, if the opener is of its origin.
-    opener_policy: CrossOriginOpenerPolicy,
+    /// Its initial `about:blank`'s policy container: the opener's
+    /// document's (HTML's creator's), with the opener's top-level
+    /// document's opener policy, if the opener is of its origin.
+    policy_container: net::policy_container::PolicyContainer,
     /// Whether the opener's window had transient user activation.
     has_user_activation: bool,
 }
@@ -687,6 +699,7 @@ impl NewWindowParams {
             disposition: WindowOpenDisposition::NewForegroundTab,
             initiator: self.initiator.clone(),
             sandbox: self.sandbox,
+            policy_container: self.policy_container,
             has_user_activation: self.has_user_activation,
         }
     }
@@ -933,8 +946,9 @@ impl WebContents {
                 )),
                 is_main_frame_navigation: false,
                 has_user_activation: false,
+                embedder_policy: Default::default(),
             },
-            opener_policy: params.opener_policy,
+            policy_container: params.policy_container,
         };
         let initial_loader = hosts
             .host(opener_site)?
@@ -950,7 +964,7 @@ impl WebContents {
             FrameHost::new_local_root(site_instance, handle.clone(), local_root, frame_sink_id),
         );
         frame_tree.set_main_frame_sandbox(params.sandbox);
-        frame_tree.set_initial_origin(params.initiator.clone(), params.opener_policy);
+        frame_tree.set_initial_origin(params.initiator.clone(), params.policy_container);
         frame_tree.set_name(root, params.name.clone());
         if frame_tree.may_open_local_files(root) {
             handle.set_file_access(true);
@@ -1275,6 +1289,7 @@ impl WebContents {
                 elsewhere: Some(InitiatorState {
                     origin: params.initiator.clone(),
                     sandbox: protocol::sandbox::SandboxFlags::NONE,
+                    policy_container: params.policy_container,
                 }),
                 has_user_activation: params.has_user_activation,
                 ..Asked::default()
@@ -1587,6 +1602,7 @@ impl WebContents {
         Some(InitiatorState {
             origin: self.frame_tree.committed_origin(node)?,
             sandbox: self.frame_tree.sandbox(node),
+            policy_container: self.frame_tree.policy_container(node),
         })
     }
 
@@ -1881,11 +1897,13 @@ impl WebContents {
         } else {
             SandboxFlags::NONE
         };
+        let policy_container = self.frame_tree.policy_container(initiator);
         self.opened.push(OpenUrlParams {
             url: url.to_owned(),
             disposition,
             initiator: origin,
             sandbox,
+            policy_container,
             has_user_activation,
         });
     }
@@ -2014,6 +2032,10 @@ impl WebContents {
                 )
             },
         );
+        let policy_container = net::policy_container::PolicyContainer {
+            opener_policy,
+            ..self.frame_tree.policy_container(opener_node)
+        };
         self.new_windows.push(NewWindowParams {
             request_id: asked.request_id,
             opener: asked.opener,
@@ -2027,7 +2049,7 @@ impl WebContents {
             noopener,
             initiator: origin,
             sandbox: propagated_sandbox,
-            opener_policy,
+            policy_container,
             has_user_activation: asked.user_gesture,
         });
     }
@@ -2530,7 +2552,25 @@ impl WebContents {
             return;
         };
         let main_frame = frame == self.frame_tree.root();
-        let page = self.about_document(frame, &url, &asked);
+        // The policy container a document of a local scheme it commits
+        // inherits (HTML's "determine navigation params policy
+        // container"): its history item's, a traversal's to it, else its
+        // initiator's as it starts; none for the browser's own.
+        let initiator_policy_container = self
+            .controller
+            .kept_policy_container(&self.frame_tree, frame, navigation_id, &url)
+            .or_else(|| {
+                asked
+                    .initiator
+                    .map(|initiator| self.frame_tree.policy_container(initiator))
+            })
+            .or_else(|| {
+                asked
+                    .elsewhere
+                    .as_ref()
+                    .map(|elsewhere| elsewhere.policy_container)
+            });
+        let page = self.about_document(frame, &url, &asked, initiator_policy_container);
         self.post(ContentsEvent::NavigationStarted(NavigationStarted {
             frame: devtools_frame,
             main_frame,
@@ -2587,7 +2627,8 @@ impl WebContents {
                     cancellation_window: true,
                     held: Some(HeldCommit::Page(document, origin)),
                     opener_policy: None,
-                    blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+                    blob_policy_container: net::policy_container::PolicyContainer::default(),
+                    initiator_policy_container,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
@@ -2657,7 +2698,8 @@ impl WebContents {
             cancellation_window: has_begin,
             held: None,
             opener_policy: main_frame.then(|| self.opener_policy_status()),
-            blob_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
+            blob_policy_container: net::policy_container::PolicyContainer::default(),
+            initiator_policy_container,
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(before),
@@ -2668,14 +2710,14 @@ impl WebContents {
         // A blob URL's blob, as it is now (`BlobURLLoaderFactory`), whole.
         if crate::render_process_host::is_blob_url(&request.url) {
             let result = self.partition.network().load_blob_url(&request, None);
-            // Its document's opener policy is its maker's, as the blob is
-            // now.
-            let policy = self
+            // Its document's policy container is its maker's, as the blob
+            // is now.
+            let policy_container = self
                 .partition
                 .network()
-                .blob_url_opener_policy(&request.url);
+                .blob_url_policy_container(&request.url);
             if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
-                navigation.blob_opener_policy = policy;
+                navigation.blob_policy_container = policy_container;
             }
             (self.poster())(ContentsEvent::NavigationBlobLoaded {
                 frame,
@@ -2780,11 +2822,116 @@ impl WebContents {
     /// iframe's `srcdoc`, of its parent's origin, if it may have it
     /// (`may_commit_srcdoc`), else the error page; the main frame's other
     /// built-in pages, of no origin. `None` for any other URL.
+    /// Why child frame `frame`'s navigation response at `url` with
+    /// `headers` is refused by its parent's embedder policy, if it is: its
+    /// `Cross-Origin-Resource-Policy` doesn't allow the parent (at each step
+    /// of its redirects, Chromium's `EnforceCOEP`; not a local scheme's,
+    /// which has no response of another origin); or the document it
+    /// brings, of embedder policy `document` (at the last step), has none
+    /// compatible with cross-origin isolation where its parent has (HTML's
+    /// "check a navigation response's adherence to its embedder policy",
+    /// Chromium's `CheckResponseAdherenceToCoep`). None for the main
+    /// frame's.
+    fn embedder_policy_refuses(
+        &self,
+        frame: FrameTreeNodeId,
+        url: &str,
+        headers: &[(String, String)],
+        document: Option<protocol::network::CrossOriginEmbedderPolicy>,
+    ) -> Option<BlockedByResponseReason> {
+        let parent = self.frame_tree.parent(frame)?;
+        let parent_policy = self.frame_tree.policy_container(parent).embedder_policy;
+        if !is_local_scheme(url)
+            && let Ok(parsed) = url::Url::parse(url)
+            && let Some(origin) = self.frame_tree.origin(parent)
+            && let Some(reason) = net::blocks_navigation(
+                &crate::frame_tree::serialize_origin(origin),
+                &parsed,
+                headers,
+                parent_policy,
+            )
+        {
+            return Some(reason);
+        }
+        document
+            .filter(|document| {
+                parent_policy.compatible_with_cross_origin_isolation()
+                    && !document.compatible_with_cross_origin_isolation()
+            })
+            .map(|_| BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader)
+    }
+
+    /// `frame`'s navigation `navigation_id` to `url` refused, as `error`
+    /// says (`NavigationRefused`): its error page commits in its place.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a refused navigation's commit has that many parts"
+    )]
+    fn commit_refused(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        commit_params: CommitParams,
+        source: CommitSource,
+        url: String,
+        error: NetError,
+    ) {
+        let devtools_frame = self
+            .frame_tree
+            .devtools_token(frame)
+            .unwrap_or_else(|| self.frame_tree.root_devtools_token());
+        self.post(ContentsEvent::NavigationRefused {
+            frame: devtools_frame,
+            navigation_id,
+            error: error.clone(),
+        });
+        let document = CommittedDocument::error_page(url, crate::loader::error_page(&error));
+        self.commit(
+            hosts,
+            frame,
+            navigation_id,
+            commit_params,
+            document,
+            None,
+            source,
+        );
+    }
+
+    /// The embedder policy of a document of `frame` from a response at
+    /// `url` with `headers`: its header's, in a secure context, by the
+    /// top-level document's URL (`top_level_url`).
+    fn embedder_policy_of_response(
+        &self,
+        frame: FrameTreeNodeId,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> protocol::network::CrossOriginEmbedderPolicy {
+        self.top_level_url(frame, url)
+            .map_or_else(Default::default, |top| {
+                net::cross_origin_embedder_policy::of_response(&top, headers)
+            })
+    }
+
+    /// The URL of the top-level document of a document of `frame` at `url`
+    /// committing (HTML's top-level creation URL): `url` itself for the
+    /// main frame's.
+    fn top_level_url(&self, frame: FrameTreeNodeId, url: &str) -> Option<url::Url> {
+        let root = self.frame_tree.root();
+        let top = if frame == root {
+            Some(url)
+        } else {
+            self.frame_tree.url(root)
+        };
+        top.and_then(|top| url::Url::parse(top).ok())
+    }
+
     fn about_document(
         &self,
         frame: FrameTreeNodeId,
         url: &str,
         asked: &Asked,
+        inherited: Option<net::policy_container::PolicyContainer>,
     ) -> Option<(CommittedDocument, CommittedOrigin)> {
         let main_frame = frame == self.frame_tree.root();
         let page = |markup: &str| CommittedDocument::page(url.to_owned(), markup.to_owned());
@@ -2799,10 +2946,17 @@ impl WebContents {
                     .as_ref()
                     .map(|elsewhere| elsewhere.origin.clone())
             });
+        // Its policy container: an `about:blank`'s, the one it inherits
+        // (`inherited`: its history item's or its initiator's), or an empty
+        // one for the browser's own; an `about:srcdoc`'s, its parent's.
+        let with = |mut document: CommittedDocument, policy_container| {
+            document.policy_container = policy_container;
+            document
+        };
         match crate::loader::about_path(url)? {
             "blank" => {
                 let origin = initiator.unwrap_or_else(CommittedOrigin::opaque);
-                Some((page(""), origin))
+                Some((with(page(""), inherited.unwrap_or_default()), origin))
             }
             "srcdoc" if !main_frame => {
                 if initiator
@@ -2816,7 +2970,11 @@ impl WebContents {
                 }
                 let parent = self.frame_tree.parent(frame)?;
                 let origin = self.frame_tree.committed_origin(parent)?;
-                Some((page(self.frame_tree.srcdoc(frame)?), origin))
+                let document = page(self.frame_tree.srcdoc(frame)?);
+                Some((
+                    with(document, self.frame_tree.policy_container(parent)),
+                    origin,
+                ))
             }
             _ if main_frame => {
                 let markup = crate::loader::about_page(url)?;
@@ -3546,13 +3704,30 @@ impl WebContents {
         frame: FrameTreeNodeId,
         navigation_id: u64,
         mut params: CommitParams,
-        document: CommittedDocument,
+        mut document: CommittedDocument,
         origin: Option<CommittedOrigin>,
         source: CommitSource,
     ) -> Option<crate::render_process_host::LoadCompleter> {
         if self.is_crashed() {
             self.relaunch(hosts);
         }
+        // A child frame's document has no opener policy, whatever it
+        // inherits; any is a secure context by its top-level document's
+        // URL, whatever it inherits.
+        if frame != self.frame_tree.root() {
+            document.policy_container.opener_policy = CrossOriginOpenerPolicy::UnsafeNone;
+        }
+        document.policy_container.is_web_secure_context = self
+            .top_level_url(frame, &document.url)
+            .is_some_and(|top| net::is_potentially_trustworthy(&top));
+        // A document of a local scheme (but `about:srcdoc`, its parent's
+        // again) keeps its policy container in its history item, for a
+        // traversal to it.
+        let kept = is_local_scheme(&document.url)
+            && !document.error_page
+            && crate::loader::about_path(&document.url) != Some("srcdoc");
+        self.controller
+            .committing_policy_container(navigation_id, kept.then_some(document.policy_container));
         let origin = origin.unwrap_or_else(|| document.origin());
         // Sandboxed so, its origin is a new opaque one (Chromium's
         // `GetOriginForURLLoaderFactoryBeforeResponse`): its loader, its
@@ -3614,12 +3789,18 @@ impl WebContents {
             target_handle.set_file_access(true);
         }
         // Its loader's params, by the frames it is in now (before its own
-        // commit, which the renderer hasn't reported): the main frame's
-        // document's opener policy is its own, not the one before's.
+        // commit, which the renderer hasn't reported): its policy container
+        // is its own, not the one before's, but for a child frame's opener
+        // policy, its top-level document's as the loader has it.
         let mut loader_params = self.frame_tree.loader_params(frame, &origin.origin);
-        if frame == self.frame_tree.root() {
-            loader_params.opener_policy = document.opener_policy;
-        }
+        loader_params.policy_container = net::policy_container::PolicyContainer {
+            opener_policy: if frame == self.frame_tree.root() {
+                document.policy_container.opener_policy
+            } else {
+                loader_params.policy_container.opener_policy
+            },
+            ..document.policy_container
+        };
         let requested_label = if self.site_per_process {
             crate::frame_tree::serialize_origin(&loader_params.origin)
         } else {
@@ -3657,7 +3838,7 @@ impl WebContents {
             &document.url,
             origin,
             sandbox,
-            document.opener_policy,
+            document.policy_container,
         );
         let before = self.frame_tree.take_any_document_load(frame);
         let place = self.controller.commit_place(navigation_id);
@@ -3775,6 +3956,14 @@ impl WebContents {
         navigation_id: u64,
         redirect: &RedirectInfo,
     ) {
+        // A child frame's redirect its parent's embedder policy refuses
+        // (Chromium's `EnforceCOEP` as it redirects).
+        let embedder_refusal = self.embedder_policy_refuses(
+            frame,
+            &redirect.response.url,
+            &redirect.response.headers,
+            None,
+        );
         let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
             return;
         };
@@ -3798,20 +3987,29 @@ impl WebContents {
                 status.force_swap();
             }
         }
-        if !refused {
-            navigation.load.follow_redirect();
-            return;
-        }
+        let error = match (refused, embedder_refusal) {
+            (false, None) => {
+                navigation.load.follow_redirect();
+                return;
+            }
+            (true, _) => NetError::blocked_by_response(
+                BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage,
+                format!(
+                    "{}: a sandboxed popup may not navigate through a redirect with a Cross-Origin-Opener-Policy",
+                    redirect.response.url
+                ),
+            ),
+            (false, Some(reason)) => NetError::blocked_by_response(
+                reason,
+                format!(
+                    "{}: its parent's Cross-Origin-Embedder-Policy refuses it",
+                    redirect.response.url
+                ),
+            ),
+        };
         // It stops at the redirect and fails: its error page commits as a
         // failed load's does, after its cancellation window.
-        let error = NetError::blocked_by_response(
-            BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage,
-            format!(
-                "{}: a sandboxed popup may not navigate through a redirect with a Cross-Origin-Opener-Policy",
-                redirect.response.url
-            ),
-        );
-        tracing::warn!(url = %redirect.response.url, "a sandboxed popup's redirect refused");
+        tracing::warn!(url = %redirect.response.url, %error.detail, "a redirect refused");
         let devtools_frame = self
             .frame_tree
             .devtools_token(frame)
@@ -4054,6 +4252,7 @@ impl WebContents {
             response,
             end,
             mut opener_policy,
+            initiator_policy_container,
             ..
         } = navigation;
         let source = CommitSource {
@@ -4070,6 +4269,45 @@ impl WebContents {
             done,
             ..
         } = response;
+        // A child frame's response its parent's embedder policy refuses,
+        // checked before what its ancestors allow (as Chromium's
+        // `NavigationRequest` does before its throttles): its error page
+        // commits in its place, the response's body let go.
+        // A local scheme's document (`data:`) has its initiator's policy
+        // container, or an empty one; any other its response's, its
+        // embedder policy in a secure context alone.
+        let inherited_policy_container =
+            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default());
+        let document_embedder_policy = inherited_policy_container.map_or_else(
+            || self.embedder_policy_of_response(frame, &head.url, &head.headers),
+            |inherited| inherited.embedder_policy,
+        );
+        if let Some(reason) = self.embedder_policy_refuses(
+            frame,
+            &head.url,
+            &head.headers,
+            Some(document_embedder_policy),
+        ) {
+            let error = NetError::blocked_by_response(
+                reason,
+                format!(
+                    "{}: its parent's Cross-Origin-Embedder-Policy refuses it",
+                    head.url
+                ),
+            );
+            tracing::warn!(url = %head.url, ?reason, "a frame's response refused");
+            drop((body, load));
+            self.commit_refused(
+                hosts,
+                frame,
+                navigation_id,
+                commit_params,
+                source,
+                head.url,
+                error,
+            );
+            return;
+        }
         // A child frame's response its ancestors aren't allowed to show: its
         // error page commits in its place, the response's body let go.
         let (refused, deferred) = self.check_ancestors(frame, &head);
@@ -4175,6 +4413,12 @@ impl WebContents {
             content_encoding,
             end,
         };
+        let policy_container =
+            inherited_policy_container.unwrap_or(net::policy_container::PolicyContainer {
+                opener_policy: policy,
+                embedder_policy: document_embedder_policy,
+                ..Default::default()
+            });
         let document = CommittedDocument {
             url: head.url,
             mime_type: head.mime_type,
@@ -4184,7 +4428,7 @@ impl WebContents {
             body_pipe: (!done).then_some(body),
             loaded: Some(loaded),
             error_page: false,
-            opener_policy: policy,
+            policy_container,
         };
         commit_params.set_opener_policy_swap(
             opener_policy
@@ -4237,27 +4481,52 @@ impl WebContents {
             redirects,
             initiator_renderer,
             mut opener_policy,
-            blob_opener_policy,
+            blob_policy_container,
             ..
         } = navigation;
         let source = CommitSource {
             begin_renderer: begin.as_ref().map(|b| b.renderer),
             initiator_renderer,
         };
-        // A blob's document has the opener policy of the document that
-        // made it (Chromium's blob URL's policy container); a top-level
-        // one is compared as a response's; its error page is an error
-        // page's.
+        // A blob's document has the policy container of the document that
+        // made it (Chromium's blob URL's); a top-level one's opener policy
+        // is compared as a response's; its error page is an error page's.
         let main_frame = opener_policy.is_some();
         if let Some(status) = opener_policy.as_mut() {
             if result.is_ok() {
                 let origin = url::Url::parse(&url)
                     .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
-                status.response(blob_opener_policy, origin);
+                status.response(blob_policy_container.opener_policy, origin);
             } else {
                 status.error_page();
             }
             commit_params.set_opener_policy_swap(status.requires_swap());
+        }
+        // A child frame's blob of a maker without an embedder policy its
+        // parent's requires (its document's is its maker's).
+        if result.is_ok()
+            && let Some(reason) = self.embedder_policy_refuses(
+                frame,
+                &url,
+                &[],
+                Some(blob_policy_container.embedder_policy),
+            )
+        {
+            let error = NetError::blocked_by_response(
+                reason,
+                format!("{url}: its parent's Cross-Origin-Embedder-Policy refuses it"),
+            );
+            tracing::warn!(%url, ?reason, "a frame's blob refused");
+            self.commit_refused(
+                hosts,
+                frame,
+                navigation_id,
+                commit_params,
+                source,
+                url,
+                error,
+            );
+            return;
         }
         let document = match result {
             Ok(response) => {
@@ -4292,10 +4561,13 @@ impl WebContents {
                     body_pipe: None,
                     loaded: Some(loaded),
                     error_page: false,
-                    opener_policy: if main_frame {
-                        blob_opener_policy
-                    } else {
-                        CrossOriginOpenerPolicy::UnsafeNone
+                    policy_container: net::policy_container::PolicyContainer {
+                        opener_policy: if main_frame {
+                            blob_policy_container.opener_policy
+                        } else {
+                            CrossOriginOpenerPolicy::UnsafeNone
+                        },
+                        ..blob_policy_container
                     },
                 }
             }

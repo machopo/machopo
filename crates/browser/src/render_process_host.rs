@@ -583,12 +583,15 @@ pub(crate) struct ProcessLockMismatch;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoaderParams {
     pub(crate) origin: url::Origin,
+    /// Its requests' trusted params, but for their embedder policy, which
+    /// `policy_container`'s is (`check_request`).
     pub(crate) trusted: TrustedParams,
-    /// Its document's opener policy (a child frame's: its top-level
-    /// document's if of that one's origin, else none, as Chromium sets an
-    /// embedded document's): what the blob URLs it makes hand a top-level
-    /// document of them.
-    pub(crate) opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy,
+    /// Its document's policy container (Chromium's factory's
+    /// `ClientSecurityState`, and what the blob URLs it makes hand their
+    /// documents): its opener policy a child frame's top-level document's
+    /// if of that one's origin, else none, as Chromium sets an embedded
+    /// document's.
+    pub(crate) policy_container: net::policy_container::PolicyContainer,
 }
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
@@ -605,11 +608,74 @@ pub(crate) struct Loaders {
 /// origin (a `data:` URL's, or one an opaque one made), whose requests
 /// go as an opaque context's (`opaque_context`), not its creator's
 /// (Chromium gives each dedicated worker a factory of its own, of no site
-/// for cookies when its origin is opaque).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// for cookies when its origin is opaque); and its embedder policy, once
+/// its main script's response has come (`WorkerScriptCheck`).
+#[derive(Debug, Clone)]
 struct Worker {
     loader: u64,
     opaque: bool,
+    /// Set on the network service thread as the main script's response
+    /// comes, read here for each of the worker's requests after (it runs
+    /// no script before): set once, so read without a lock. Chromium's
+    /// `DedicatedWorkerHost` keeps it, on the UI thread.
+    embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
+}
+
+impl Worker {
+    fn new(loader: u64, opaque: bool) -> Self {
+        Self {
+            loader,
+            opaque,
+            embedder_policy: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+/// What a dedicated worker's main script is checked by as its response
+/// comes: its owner's policy container (the loader's it was made with),
+/// and where the worker's embedder policy goes.
+struct WorkerScriptCheck {
+    owner: net::policy_container::PolicyContainer,
+    embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
+}
+
+impl WorkerScriptCheck {
+    /// The main script's `result`, refused if the worker has no embedder
+    /// policy compatible with cross-origin isolation where its owner has
+    /// (HTML's "check a global object's embedder policy"; Chromium's
+    /// `DedicatedWorkerHost::CheckCOEP`, which fails the script's load):
+    /// else the worker's policy kept. The worker's is its owner's for a
+    /// script of a local scheme (`blob:`, `data:`), else its response's in
+    /// a secure context, its owner's (HTML's "run a worker").
+    fn check(&self, result: LoadResult) -> LoadResult {
+        use protocol::network::CrossOriginEmbedderPolicy;
+        let response = result?;
+        let local = url::Url::parse(&response.head.url)
+            .is_ok_and(|url| matches!(url.scheme(), "about" | "blob" | "data"));
+        let policy = if local {
+            self.owner.embedder_policy
+        } else if self.owner.is_web_secure_context {
+            net::cross_origin_embedder_policy::parse(&response.head.headers)
+        } else {
+            CrossOriginEmbedderPolicy::UnsafeNone
+        };
+        if self
+            .owner
+            .embedder_policy
+            .compatible_with_cross_origin_isolation()
+            && !policy.compatible_with_cross_origin_isolation()
+        {
+            return Err(NetError::blocked_by_response(
+                protocol::network::BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader,
+                format!(
+                    "{}: a worker without the Cross-Origin-Embedder-Policy its owner's requires",
+                    response.head.url
+                ),
+            ));
+        }
+        let _ = self.embedder_policy.set(policy);
+        Ok(response)
+    }
 }
 
 /// `trusted`, a loader's, for a request of an opaque context through it
@@ -662,6 +728,8 @@ fn check_request(
         return Err(BadMessageReason::DocumentRequest);
     }
     let mut opaque = false;
+    // A worker's requests go by its own embedder policy.
+    let mut embedder_policy = params.policy_container.embedder_policy;
     if let Some(worker) = worker {
         let Some(known) = workers.get(&worker) else {
             return Ok(None);
@@ -670,6 +738,9 @@ fn check_request(
             return Err(BadMessageReason::WorkerLoaderMismatch);
         }
         opaque = known.opaque;
+        if let Some(policy) = known.embedder_policy.get() {
+            embedder_policy = *policy;
+        }
     }
     let lock = match &params.origin {
         origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
@@ -681,11 +752,13 @@ fn check_request(
         Some(initiator) if initiator == lock => {}
         Some(_) => return Err(BadMessageReason::InitiatorMismatch),
     }
-    Ok(Some(if opaque && params.origin.is_tuple() {
+    let mut trusted = if opaque && params.origin.is_tuple() {
         opaque_context(&params.trusted)
     } else {
         params.trusted.clone()
-    }))
+    };
+    trusted.embedder_policy = embedder_policy;
+    Ok(Some(trusted))
 }
 
 /// Where script's cookies of `url` (a document's cookie URL) are, through
@@ -726,7 +799,8 @@ fn check_blob_url(
     worker: Option<u64>,
     loader: u64,
     url: &str,
-) -> Result<Option<net::cross_origin_opener_policy::CrossOriginOpenerPolicy>, BadMessageReason> {
+) -> Result<Option<net::policy_container::PolicyContainer>, BadMessageReason> {
+    let mut worker_policy = None;
     if let Some(worker) = worker {
         let Some(known) = workers.get(&worker) else {
             return Ok(None);
@@ -734,18 +808,24 @@ fn check_blob_url(
         if known.loader != loader {
             return Err(BadMessageReason::WorkerLoaderMismatch);
         }
+        worker_policy = known.embedder_policy.get().copied();
     }
     let params = loaders
         .params
         .get(&loader)
         .ok_or(BadMessageReason::UnknownLoader)?;
+    // A worker's blobs' documents have its embedder policy.
+    let policy_container = net::policy_container::PolicyContainer {
+        embedder_policy: worker_policy.unwrap_or(params.policy_container.embedder_policy),
+        ..params.policy_container
+    };
     let url = url::Url::parse(url).map_err(|_| BadMessageReason::BlobUrlOriginMismatch)?;
     if url.scheme() != "blob" {
         return Err(BadMessageReason::BlobUrlOriginMismatch);
     }
     match url.origin() {
-        url::Origin::Opaque(_) => Ok(Some(params.opener_policy)),
-        origin if origin == params.origin => Ok(Some(params.opener_policy)),
+        url::Origin::Opaque(_) => Ok(Some(policy_container)),
+        origin if origin == params.origin => Ok(Some(policy_container)),
         url::Origin::Tuple(..) => Err(BadMessageReason::BlobUrlOriginMismatch),
     }
 }
@@ -1577,10 +1657,12 @@ pub(crate) struct CommittedDocument {
     pub(crate) loaded: Option<NavigationLoad>,
     /// The browser's error page for `url`.
     pub(crate) error_page: bool,
-    /// Its opener policy: its response's, a top-level document's from a
-    /// secure context's response (`net::cross_origin_opener_policy::
-    /// of_response`); none for any other.
-    pub(crate) opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy,
+    /// Its policy container: its response's (a top-level document's
+    /// opener policy from a secure context's response,
+    /// `net::cross_origin_opener_policy::of_response`; its embedder policy
+    /// in a secure context), or the one it inherits (`about:blank`,
+    /// `about:srcdoc`, a blob URL's); an empty one for an error page.
+    pub(crate) policy_container: net::policy_container::PolicyContainer,
 }
 
 impl CommittedDocument {
@@ -1595,7 +1677,7 @@ impl CommittedDocument {
             body_pipe: None,
             loaded: None,
             error_page: false,
-            opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+            policy_container: net::policy_container::PolicyContainer::default(),
         }
     }
 
@@ -1838,6 +1920,7 @@ impl IoThreadHost {
             &self.loads,
             load,
             request,
+            None,
         );
     }
 
@@ -1910,8 +1993,29 @@ impl IoThreadHost {
                             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
                             || request.initiator.as_deref() == Some("null");
                         request.trusted = trusted;
-                        self.workers.insert(worker, Worker { loader, opaque });
-                        self.fetch(LoadKey::WorkerScript(worker), request);
+                        let known = Worker::new(loader, opaque);
+                        let check = WorkerScriptCheck {
+                            owner: self
+                                .loaders
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .params
+                                .get(&loader)
+                                .map(|params| params.policy_container)
+                                .unwrap_or_default(),
+                            embedder_policy: known.embedder_policy.clone(),
+                        };
+                        self.workers.insert(worker, known);
+                        fetch_for_renderer(
+                            &self.network,
+                            self.renderer_id,
+                            &self.file_access,
+                            &self.to_renderer,
+                            &self.loads,
+                            LoadKey::WorkerScript(worker),
+                            request,
+                            Some(check),
+                        );
                     }
                     Err(reason) => (self.forward)(Err(reason)),
                 }
@@ -1961,13 +2065,13 @@ impl IoThreadHost {
                 match checked {
                     // A worker gone: nothing.
                     Ok(None) => {}
-                    Ok(Some(opener_policy)) => {
+                    Ok(Some(policy_container)) => {
                         let registered = self.network.register_blob_url(
                             self.renderer_id,
                             &url,
                             mime_type,
                             bytes.into_bytes(),
-                            opener_policy,
+                            policy_container,
                         );
                         if registered.is_err() {
                             (self.forward)(Err(BadMessageReason::BlobUrlTaken));
@@ -2137,7 +2241,12 @@ fn fetch_for_renderer(
     loads: &Loads,
     load: LoadKey,
     request: ResourceRequest,
+    script_check: Option<WorkerScriptCheck>,
 ) {
+    let checked = move |result: LoadResult| match &script_check {
+        Some(check) => check.check(result),
+        None => result,
+    };
     if is_file_url(&request.url) && !file_access.load(Ordering::Relaxed) {
         tracing::warn!(url = %request.url, "renderer may not read local files");
         let _ = to_renderer.send(
@@ -2150,7 +2259,7 @@ fn fetch_for_renderer(
     // the request doesn't reach it.
     if is_blob_url(&request.url) {
         let result = network.load_blob_url(&request, Some(renderer_id));
-        let _ = to_renderer.send(None, load.answer(result));
+        let _ = to_renderer.send(None, load.answer(checked(result)));
         return;
     }
     // Held while the load starts, so one that is over at once finds its
@@ -2160,7 +2269,7 @@ fn fetch_for_renderer(
     let answered = to_renderer.clone();
     let done = move |result| {
         over.lock().unwrap_or_else(|e| e.into_inner()).remove(&load);
-        let _ = answered.send(None, load.answer(result));
+        let _ = answered.send(None, load.answer(checked(result)));
     };
     let handle = match load {
         LoadKey::Resource { worker, request_id } => {
@@ -2217,7 +2326,12 @@ pub(crate) mod tests {
                     top_frame_site: Some("https://a.example".to_owned()),
                     ..TrustedParams::default()
                 },
-                opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::SameOrigin,
+                policy_container: net::policy_container::PolicyContainer {
+                    opener_policy:
+                        net::cross_origin_opener_policy::CrossOriginOpenerPolicy::SameOrigin,
+                    embedder_policy: protocol::network::CrossOriginEmbedderPolicy::RequireCorp,
+                    is_web_secure_context: true,
+                },
             },
         );
         loaders.params.insert(
@@ -2225,7 +2339,7 @@ pub(crate) mod tests {
             LoaderParams {
                 origin: url::Url::parse("data:,").unwrap().origin(),
                 trusted: TrustedParams::default(),
-                opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+                policy_container: net::policy_container::PolicyContainer::default(),
             },
         );
         loaders
@@ -2238,22 +2352,27 @@ pub(crate) mod tests {
     }
 
     /// A request through a loader the renderer was given takes the
-    /// loader's trusted params, its initiator the loader's origin; an
-    /// opaque one's, as an opaque context's: no site for cookies, the
-    /// top-level site kept. None, another origin, a loader it wasn't
-    /// given, or trusted params of its own are bad.
+    /// loader's trusted params, and its document's embedder policy, its
+    /// initiator the loader's origin; an opaque one's, as an opaque
+    /// context's: no site for cookies, the top-level site kept. None,
+    /// another origin, a loader it wasn't given, or trusted params of its
+    /// own are bad.
     #[test]
     fn a_request_takes_its_loaders_params() {
         let (loaders, workers) = (loaders(), HashMap::new());
         let check = |loader, request: &ResourceRequest| {
             check_request(&loaders, &workers, None, loader, request)
         };
-        let trusted = loaders.params[&1].trusted.clone();
+        let trusted = TrustedParams {
+            embedder_policy: protocol::network::CrossOriginEmbedderPolicy::RequireCorp,
+            ..loaders.params[&1].trusted.clone()
+        };
         assert_eq!(
             check(1, &request(Some("https://a.example"))),
             Ok(Some(trusted.clone()))
         );
         let opaque = check(1, &request(Some("null"))).unwrap().unwrap();
+        assert_eq!(opaque.embedder_policy, trusted.embedder_policy);
         assert_eq!(opaque.site_for_cookies, None);
         assert_eq!(opaque.top_frame_site, trusted.top_frame_site);
         assert_eq!(opaque.frame_site, None);
@@ -2295,40 +2414,152 @@ pub(crate) mod tests {
     /// A worker's request goes through the loader the worker was made
     /// with; through another it is bad; of a worker the renderer has no
     /// more, refused without blame. An opaque worker's (a `data:` URL's)
-    /// go as an opaque context's, whatever their initiator.
+    /// go as an opaque context's, whatever their initiator. A worker's go
+    /// by its own embedder policy, once its script has it.
     #[test]
     fn a_workers_request_goes_through_its_loader() {
         let loaders = loaders();
-        let workers = HashMap::from([
-            (
-                7,
-                Worker {
-                    loader: 1,
-                    opaque: false,
-                },
-            ),
-            (
-                9,
-                Worker {
-                    loader: 1,
-                    opaque: true,
-                },
-            ),
-        ]);
+        let workers = HashMap::from([(7, Worker::new(1, false)), (9, Worker::new(1, true))]);
         let ok = request(Some("https://a.example"));
+        let embedding = |trusted: TrustedParams| TrustedParams {
+            embedder_policy: protocol::network::CrossOriginEmbedderPolicy::RequireCorp,
+            ..trusted
+        };
         assert_eq!(
             check_request(&loaders, &workers, Some(7), 1, &ok),
-            Ok(Some(loaders.params[&1].trusted.clone()))
+            Ok(Some(embedding(loaders.params[&1].trusted.clone())))
         );
         assert_eq!(
             check_request(&loaders, &workers, Some(9), 1, &ok),
-            Ok(Some(opaque_context(&loaders.params[&1].trusted)))
+            Ok(Some(embedding(opaque_context(&loaders.params[&1].trusted))))
         );
         assert_eq!(
             check_request(&loaders, &workers, Some(7), 2, &ok),
             Err(BadMessageReason::WorkerLoaderMismatch)
         );
         assert_eq!(check_request(&loaders, &workers, Some(8), 1, &ok), Ok(None));
+        let own = protocol::network::CrossOriginEmbedderPolicy::Credentialless;
+        let _ = workers[&7].embedder_policy.set(own);
+        assert_eq!(
+            check_request(&loaders, &workers, Some(7), 1, &ok)
+                .map(|trusted| trusted.map(|trusted| trusted.embedder_policy)),
+            Ok(Some(own))
+        );
+    }
+
+    /// A blob URL a document registers is of its loader's origin, its
+    /// documents to have the loader's policy container; a worker's, its
+    /// own embedder policy once its script has it. Of another origin, bad.
+    #[test]
+    fn a_blob_urls_policy_container_is_its_makers() {
+        use protocol::network::CrossOriginEmbedderPolicy as Coep;
+        let loaders = loaders();
+        let workers = HashMap::from([(7, Worker::new(1, false))]);
+        let url = "blob:https://a.example/0f5c";
+        let made = loaders.params[&1].policy_container;
+        assert_eq!(
+            check_blob_url(&loaders, &workers, None, 1, url),
+            Ok(Some(made))
+        );
+        assert_eq!(
+            check_blob_url(&loaders, &workers, Some(7), 1, url),
+            Ok(Some(made)),
+            "a worker's, before its script has its own"
+        );
+        let _ = workers[&7].embedder_policy.set(Coep::Credentialless);
+        assert_eq!(
+            check_blob_url(&loaders, &workers, Some(7), 1, url),
+            Ok(Some(net::policy_container::PolicyContainer {
+                embedder_policy: Coep::Credentialless,
+                ..made
+            }))
+        );
+        assert_eq!(
+            check_blob_url(&loaders, &workers, None, 1, "blob:https://b.example/0f5c"),
+            Err(BadMessageReason::BlobUrlOriginMismatch)
+        );
+    }
+
+    /// A dedicated worker's main script, as its response comes: refused
+    /// for a worker without the embedder policy its owner requires; else
+    /// the worker's kept: its response's in a secure context, its owner's
+    /// for a script of a local scheme, none in an insecure context.
+    #[test]
+    fn a_workers_script_is_checked_by_its_owners_embedder_policy() {
+        use net::policy_container::PolicyContainer;
+        use protocol::network::{CrossOriginEmbedderPolicy as Coep, ResponseHead};
+        let response = |url: &str, coep: Option<&str>| -> LoadResult {
+            Ok(protocol::network::ResourceResponse {
+                head: ResponseHead {
+                    url: url.to_owned(),
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    redirected: false,
+                    tainting: protocol::network::ResponseTainting::Basic,
+                    mime_type: "text/javascript".to_owned(),
+                    charset: None,
+                    headers: coep
+                        .map(|coep| ("cross-origin-embedder-policy".to_owned(), coep.to_owned()))
+                        .into_iter()
+                        .collect(),
+                    timing: None,
+                    remote_address: None,
+                    protocol: String::new(),
+                    encoded_headers_length: 0,
+                    was_fetched_via_cache: false,
+                },
+                encoded_body_length: 0,
+                body: Vec::new().into(),
+            })
+        };
+        let owner = |embedder_policy, is_web_secure_context| PolicyContainer {
+            embedder_policy,
+            is_web_secure_context,
+            ..PolicyContainer::default()
+        };
+        // What the worker's policy is, or why its script is refused.
+        let checked = |owner: PolicyContainer, url: &str, coep: Option<&str>| {
+            let check = WorkerScriptCheck {
+                owner,
+                embedder_policy: Arc::new(OnceLock::new()),
+            };
+            check
+                .check(response(url, coep))
+                .map(|_| *check.embedder_policy.get().expect("kept"))
+                .map_err(|error| error.blocked_by_response)
+        };
+        let script = "https://a.example/worker.js";
+        assert_eq!(
+            checked(owner(Coep::RequireCorp, true), script, None),
+            Err(Some(
+                protocol::network::BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader
+            ))
+        );
+        assert_eq!(
+            checked(
+                owner(Coep::RequireCorp, true),
+                script,
+                Some("credentialless")
+            ),
+            Ok(Coep::Credentialless)
+        );
+        assert_eq!(
+            checked(owner(Coep::UnsafeNone, true), script, Some("require-corp")),
+            Ok(Coep::RequireCorp),
+            "a worker of its own policy"
+        );
+        assert_eq!(
+            checked(owner(Coep::UnsafeNone, false), script, Some("require-corp")),
+            Ok(Coep::UnsafeNone),
+            "none in an insecure context"
+        );
+        for local in ["blob:https://a.example/0f5c", "data:text/javascript,"] {
+            assert_eq!(
+                checked(owner(Coep::RequireCorp, true), local, None),
+                Ok(Coep::RequireCorp),
+                "{local}: its owner's"
+            );
+        }
     }
 
     /// Script's cookies through a loader: of a URL of the loader's origin,
@@ -2616,7 +2847,10 @@ pub(crate) mod tests {
                 top_frame_site: top.map(str::to_owned),
                 ..TrustedParams::default()
             },
-            opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+            policy_container: net::policy_container::PolicyContainer {
+                opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+                ..Default::default()
+            },
         }
     }
 
@@ -2676,7 +2910,10 @@ pub(crate) mod tests {
                 top_frame_site: top.map(str::to_owned),
                 ..TrustedParams::default()
             },
-            opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+            policy_container: net::policy_container::PolicyContainer {
+                opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+                ..Default::default()
+            },
         };
         let b_site = crate::site_info::SiteInfo::of_document(
             "https://b.example/",
@@ -2810,7 +3047,7 @@ pub(crate) mod tests {
                     url,
                     "text/plain".to_owned(),
                     b"theirs"[..].into(),
-                    net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+                    net::policy_container::PolicyContainer::default(),
                 )
                 .unwrap();
         }

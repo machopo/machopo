@@ -64,6 +64,7 @@ mod content_encoding;
 pub mod cookies;
 mod corp;
 mod cors;
+pub mod cross_origin_embedder_policy;
 pub mod cross_origin_opener_policy;
 mod csp;
 mod data;
@@ -75,6 +76,7 @@ mod http;
 mod http_cache;
 mod mime;
 mod orb;
+pub mod policy_container;
 mod sec_fetch;
 pub mod test_server;
 mod url_loader;
@@ -95,7 +97,9 @@ pub use blob::BlobUrlTaken;
 pub use cookies::{
     CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookieSameSite,
     CookieSourceType, ExclusionReason, ParsedCookie, SameSiteCookieContext,
+    is_potentially_trustworthy,
 };
+pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
 pub use url_loader::concat;
@@ -619,20 +623,17 @@ impl NetworkContext {
         url: &str,
         mime_type: String,
         bytes: bytes::Bytes,
-        opener_policy: cross_origin_opener_policy::CrossOriginOpenerPolicy,
+        policy_container: policy_container::PolicyContainer,
     ) -> Result<(), BlobUrlTaken> {
         self.blob_urls
-            .register(owner, url, mime_type, bytes, opener_policy)
+            .register(owner, url, mime_type, bytes, policy_container)
     }
 
-    /// The opener policy of the document that made the `blob:` URL `url`
-    /// (`register_blob_url`'s), which a top-level document of it has: none
-    /// for one no renderer registered.
-    pub fn blob_url_opener_policy(
-        &self,
-        url: &str,
-    ) -> cross_origin_opener_policy::CrossOriginOpenerPolicy {
-        self.blob_urls.opener_policy(url)
+    /// The policy container of the document that made the `blob:` URL
+    /// `url` (`register_blob_url`'s), which a document of it inherits: an
+    /// empty one for one no renderer registered.
+    pub fn blob_url_policy_container(&self, url: &str) -> policy_container::PolicyContainer {
+        self.blob_urls.policy_container(url)
     }
 
     /// `url` no longer stands for its blob for loads, if renderer `owner`

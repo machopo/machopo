@@ -4,13 +4,11 @@
 //! `no-cors` request of another's doesn't get. Each hop's response is
 //! checked, a redirect's too, as Fetch's "HTTP fetch" checks each.
 //!
-//! The embedder policy is an input of the check (Cross-Origin-Embedder-
-//! Policy's `require-corp` takes a missing header for `same-origin`);
-//! machopo has no COEP, so every document's is `unsafe-none`, and a
-//! response without the header is allowed, as Chrome's for a page that
-//! sends none.
+//! The embedder policy of the request's client is an input of the check:
+//! `require-corp` takes a missing (or unknown) header for `same-origin`,
+//! and so does `credentialless` for a request that goes with credentials.
 
-use protocol::network::BlockedByResponseReason;
+use protocol::network::{BlockedByResponseReason, CrossOriginEmbedderPolicy};
 use url::{Host, Origin, Url};
 
 /// The header's name (lowercase, as the response's headers are kept).
@@ -23,14 +21,6 @@ enum Policy {
     SameOrigin,
     SameSite,
     CrossOrigin,
-}
-
-/// A document's embedder policy (Cross-Origin-Embedder-Policy's value):
-/// machopo's documents' is always `unsafe-none`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum EmbedderPolicy {
-    #[default]
-    UnsafeNone,
 }
 
 fn policy(headers: &[(String, String)]) -> Option<Policy> {
@@ -80,17 +70,28 @@ fn schemelessly_same_site(initiator: &Origin, url: &Url) -> bool {
 
 /// Why the response at `url` with `headers` is blocked for a `no-cors`
 /// request from `initiator` (serialized; `null` for an opaque origin) of a
-/// document of `embedder` policy, if it is (Fetch's "cross-origin resource
-/// policy internal check", not for a navigation; Chromium's
-/// `CrossOriginResourcePolicy::IsBlocked`, which gives the reason).
+/// client of `embedder` policy, which went `with_credentials` or not, if
+/// it is (Fetch's "cross-origin resource policy internal check", not for
+/// a navigation; Chromium's `CrossOriginResourcePolicy::IsBlocked`, which
+/// gives the reason).
 pub(crate) fn blocks(
     initiator: &str,
     url: &Url,
     headers: &[(String, String)],
-    embedder: EmbedderPolicy,
+    embedder: CrossOriginEmbedderPolicy,
+    with_credentials: bool,
 ) -> Option<BlockedByResponseReason> {
-    let policy = match (policy(headers), embedder) {
-        (policy, EmbedderPolicy::UnsafeNone) => policy,
+    // Fetch: "If policy is neither `same-origin`, `same-site`, nor
+    // `cross-origin`, then set policy to null"; then `require-corp`, or
+    // `credentialless` with credentials, takes null for `same-origin`.
+    let defaulted = match embedder {
+        CrossOriginEmbedderPolicy::UnsafeNone => false,
+        CrossOriginEmbedderPolicy::RequireCorp => true,
+        CrossOriginEmbedderPolicy::Credentialless => with_credentials,
+    };
+    let (policy, by_embedder) = match policy(headers) {
+        None if defaulted => (Some(Policy::SameOrigin), true),
+        policy => (policy, false),
     };
     let initiator = match Url::parse(initiator) {
         Ok(initiator) if initiator.origin().is_tuple() => initiator.origin(),
@@ -99,6 +100,9 @@ pub(crate) fn blocks(
     match policy {
         None | Some(Policy::CrossOrigin) => None,
         Some(_) if initiator == url.origin() => None,
+        Some(Policy::SameOrigin) if by_embedder => {
+            Some(BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep)
+        }
         Some(Policy::SameOrigin) => Some(BlockedByResponseReason::CorpNotSameOrigin),
         Some(Policy::SameSite) => {
             let secure = |scheme: &str| scheme == "https";
@@ -111,9 +115,216 @@ pub(crate) fn blocks(
     }
 }
 
+/// Why a child frame's navigation response at `url` with `headers` is
+/// blocked for a parent of origin `parent` (serialized; `null` for an
+/// opaque one) and embedder policy `embedder`, if it is (HTML's
+/// "cross-origin resource policy check" of a child navigable's response,
+/// each step of its redirects too; Chromium's `IsNavigationBlocked`, from
+/// `NavigationRequest::EnforceCOEP`): none checked for a parent of
+/// `unsafe-none`, as Chromium's; a navigation goes with credentials, so
+/// `credentialless` takes no header for `same-origin` too.
+pub fn blocks_navigation(
+    parent: &str,
+    url: &Url,
+    headers: &[(String, String)],
+    embedder: CrossOriginEmbedderPolicy,
+) -> Option<BlockedByResponseReason> {
+    if embedder == CrossOriginEmbedderPolicy::UnsafeNone {
+        return None;
+    }
+    blocks(parent, url, headers, embedder, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `blocks` for a client of `embedder` policy, with or without
+    /// credentials.
+    fn reason_for(
+        embedder: CrossOriginEmbedderPolicy,
+        with_credentials: bool,
+        initiator: &str,
+        url: &str,
+        value: Option<&str>,
+    ) -> Option<BlockedByResponseReason> {
+        let headers: Vec<(String, String)> = value
+            .map(|value| (HEADER.to_owned(), value.to_owned()))
+            .into_iter()
+            .collect();
+        blocks(
+            initiator,
+            &Url::parse(url).unwrap(),
+            &headers,
+            embedder,
+            with_credentials,
+        )
+    }
+
+    /// `require-corp` takes no header, or one that says nothing, for
+    /// `same-origin`, whether the request had credentials or not: blocked
+    /// from another origin, with its own reason; a header that says
+    /// something is as it says.
+    #[test]
+    fn require_corp_takes_no_header_for_same_origin() {
+        let require = CrossOriginEmbedderPolicy::RequireCorp;
+        let defaulted =
+            Some(BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep);
+        for with_credentials in [true, false] {
+            for value in [None, Some("Same-Origin"), Some("")] {
+                assert_eq!(
+                    reason_for(
+                        require,
+                        with_credentials,
+                        "https://b.example",
+                        "https://a.example/x",
+                        value
+                    ),
+                    defaulted,
+                    "{value:?}"
+                );
+            }
+        }
+        assert_eq!(
+            reason_for(
+                require,
+                true,
+                "https://a.example",
+                "https://a.example/x",
+                None
+            ),
+            None,
+            "its own origin's"
+        );
+        assert_eq!(
+            reason_for(require, true, "null", "https://a.example/x", None),
+            defaulted,
+            "an opaque initiator's"
+        );
+        assert_eq!(
+            reason_for(
+                require,
+                true,
+                "https://b.example",
+                "https://a.example/x",
+                Some("cross-origin")
+            ),
+            None
+        );
+        assert_eq!(
+            reason_for(
+                require,
+                true,
+                "https://b.example",
+                "https://a.example/x",
+                Some("same-origin")
+            ),
+            Some(BlockedByResponseReason::CorpNotSameOrigin),
+            "a header's own reason"
+        );
+        assert_eq!(
+            reason_for(
+                require,
+                true,
+                "https://www.a.example",
+                "https://a.example/x",
+                Some("same-site")
+            ),
+            None
+        );
+    }
+
+    /// `credentialless` takes no header for `same-origin` only for a
+    /// request that went with credentials (one without has nothing of the
+    /// user's to leak).
+    #[test]
+    fn credentialless_takes_no_header_for_same_origin_with_credentials() {
+        let credentialless = CrossOriginEmbedderPolicy::Credentialless;
+        assert_eq!(
+            reason_for(
+                credentialless,
+                false,
+                "https://b.example",
+                "https://a.example/x",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            reason_for(
+                credentialless,
+                true,
+                "https://b.example",
+                "https://a.example/x",
+                None
+            ),
+            Some(BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep)
+        );
+        assert_eq!(
+            reason_for(
+                credentialless,
+                false,
+                "https://b.example",
+                "https://a.example/x",
+                Some("same-origin")
+            ),
+            Some(BlockedByResponseReason::CorpNotSameOrigin),
+            "a header still says what it says"
+        );
+    }
+
+    /// A child frame's response is checked for its parent of an embedder
+    /// policy (`credentialless` as `require-corp`: a navigation has
+    /// credentials); for one of none, not even its header.
+    #[test]
+    fn a_child_frames_response_is_checked_for_its_parents_policy() {
+        let navigation = |embedder, value: Option<&str>| {
+            let headers: Vec<(String, String)> = value
+                .map(|value| (HEADER.to_owned(), value.to_owned()))
+                .into_iter()
+                .collect();
+            blocks_navigation(
+                "https://b.example",
+                &Url::parse("https://a.example/frame").unwrap(),
+                &headers,
+                embedder,
+            )
+        };
+        let defaulted =
+            Some(BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep);
+        assert_eq!(
+            navigation(CrossOriginEmbedderPolicy::RequireCorp, None),
+            defaulted
+        );
+        assert_eq!(
+            navigation(CrossOriginEmbedderPolicy::Credentialless, None),
+            defaulted
+        );
+        assert_eq!(
+            navigation(CrossOriginEmbedderPolicy::RequireCorp, Some("cross-origin")),
+            None
+        );
+        assert_eq!(
+            navigation(CrossOriginEmbedderPolicy::UnsafeNone, Some("same-origin")),
+            None,
+            "not checked"
+        );
+    }
+
+    /// `unsafe-none` takes no header for anything.
+    #[test]
+    fn unsafe_none_takes_no_header_for_nothing() {
+        assert_eq!(
+            reason_for(
+                CrossOriginEmbedderPolicy::UnsafeNone,
+                true,
+                "https://b.example",
+                "https://a.example/x",
+                None
+            ),
+            None
+        );
+    }
 
     fn blocked(initiator: &str, url: &str, value: Option<&str>) -> bool {
         let headers: Vec<(String, String)> = value
@@ -124,7 +335,8 @@ mod tests {
             initiator,
             &Url::parse(url).unwrap(),
             &headers,
-            EmbedderPolicy::UnsafeNone,
+            CrossOriginEmbedderPolicy::UnsafeNone,
+            true,
         );
         // Each policy's own.
         let expected = match value.map(str::trim) {
@@ -231,7 +443,8 @@ mod tests {
                 "https://b.example",
                 &Url::parse("https://a.example/").unwrap(),
                 &headers,
-                EmbedderPolicy::UnsafeNone
+                CrossOriginEmbedderPolicy::UnsafeNone,
+                true,
             ),
             None
         );
