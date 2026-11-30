@@ -32,7 +32,7 @@
 | **W2**（[RFC 0141](../0141-cross-origin-opener-policy/README.md)，已完成：2026-11-30） | `Cross-Origin-Opener-Policy`（COOP）：回應 header 解析、COOP 換 `BrowsingInstance` 與斷開 `opener`、同站一般分頁與 `--single-process` 換頁策略確認 | **S–M** | W1 | `net`、`browser`、`protocol` | 原 W（第 4/5 段） | M3 |
 | **W3** | Popup blocker 提示與手動放行 UI（可獨立後置，不阻塞 M3/M4）：`WebContents` 記錄該頁被擋下的彈出視窗清單（導覽換頁清空）、Horizontal 與 Sidebar 兩套版面與明暗主題的網址列圖示按鈕、浮動清單點擊重開單一彈窗，以及評估 `Profile` 層 per-origin「一律允許彈出視窗」權限設定（Chromium `PopupBlockerTabHelper`） | **S–M** | W1（不阻塞 `W2`/`X`/M4） | `browser`、`shell`、`ui` | 新增（原列於之後的可能） | M3 打磨 |
 | **G**（[RFC 0140](../0140-document-domain/README.md)，已接受：2026-11-30） | `Origin-Agent-Cluster` 與 `document.domain`：預設 origin-keyed agent cluster、`?0` 退出為 site-keyed、`window.originAgentCluster`、`document.domain` getter/setter 與 same origin-domain 跨 window 檢查 | **S–M** | M2（可隨時獨立穿插） | `dom_api`、`dom_js`、`bindings`、`renderer`、`browser` | 原 G | M3 |
-| **X** | cross-origin isolated（COEP + `SharedArrayBuffer`）：`Cross-Origin-Embedder-Policy`（`require-corp`、`credentialless`）、CORP embedder policy 切換、report-only、`crossOriginIsolated`、`SharedArrayBuffer`、高精度計時器、`SiteInfo` 加入隔離維度 | **M** | W2、RFC 0128（CORP） | `browser`、`net`、`dom_api`、`bindings` | 原 X | M3 |
+| **X**（[RFC 0145](../0145-cross-origin-isolation/README.md)，已接受：2026-11-30） | cross-origin isolated（COEP + `SharedArrayBuffer`）：`Cross-Origin-Embedder-Policy`（`require-corp`、`credentialless`）、CORP embedder policy 切換、report-only、`crossOriginIsolated`、`SharedArrayBuffer`、高精度計時器、`SiteInfo` 加入隔離維度 | **M** | W2、RFC 0128（CORP） | `browser`、`net`、`dom_api`、`bindings` | 原 X | M3 |
 
 ### 軌道 C：M4（OOPIF 核心、輸入、腳本、工具與預設啟用）
 
