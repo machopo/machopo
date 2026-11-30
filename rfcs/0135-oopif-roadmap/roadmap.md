@@ -21,7 +21,7 @@
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 對應原 0122 代號 | 里程碑 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **G1**（[RFC 0137](../0137-layer-transforms/README.md)，已完成：2026-11-29） | `compositor` + `viz` 任意 2D/4×4 矩陣（`quad_to_target_transform`）：`compositor::TransformNode` 升級矩陣、`SharedQuadState::quad_to_target_transform`、`SurfaceAggregator` 合成父子矩陣、`WgpuRenderer` 依矩陣繪製非軸對齊 quad 與裁切、`paint::layerize` 放寬非平移 transform 成層條件 | **M** | 無（**可立刻開工**） | `compositor`、`protocol::viz`、`viz`、`paint` | 原 O2（G3 缺口） | M4 前置 |
-| **G2**（[RFC 0138](../0138-render-surfaces/README.md)，已接受） | Viz 多 `CompositorRenderPass` 離屏合成：`compositor` 新增 `EffectTree`、`protocol::viz` 支援 `RenderPassDrawQuad`、`SurfaceAggregator` 依需要產出多 pass、`WgpuRenderer` 支援離屏中間紋理與 group `opacity`、`filter`、`mix-blend-mode`、`clip-path` 及多層 `border-radius` 交集 | **M–L** | G1（**可與 R1/W1/W2 平行**） | `compositor`、`protocol::viz`、`viz`、`paint` | 原 O2（G4 缺口） | M4 前置 |
+| **G2**（[RFC 0138](../0138-render-surfaces/README.md)，已完成：2026-11-30） | Viz 多 `CompositorRenderPass` 離屏合成：`compositor` 新增 `EffectTree`、`protocol::viz` 支援 `RenderPassDrawQuad`、`SurfaceAggregator` 依需要產出多 pass、`WgpuRenderer` 支援離屏中間紋理與 group `opacity`、`filter`、`mix-blend-mode`、`clip-path` 及多層 `border-radius` 交集 | **M–L** | G1（**可與 R1/W1/W2 平行**） | `compositor`、`protocol::viz`、`viz`、`paint` | 原 O2（G4 缺口） | M4 前置 |
 
 ### 軌道 B：M3 後半（共用多 Local-Root 底座、`window.open`、COOP、`document.domain`、COI）
 
@@ -31,7 +31,7 @@
 | **W1**（[RFC 0139](../0139-same-site-window-open/README.md)，已接受：2026-11-30） | 同網站 `window.open` 與周圍 API：同步 `CreateNewWindow`、初始 `about:blank` 與其專屬 loader、`opener`、`window.name`、具名查找（`choose a navigable`）、`noopener`/`noreferrer`、`close()`/`closed`、popup blocker 與消耗 user activation、`sessionStorage` 複製、WPT 與 WebDriver 對應測試 | **M** | R1 | `dom`、`dom_api`、`dom_js`、`renderer`、`browser`、`shell` | 原 W（第 3 段） | M3 |
 | **W2** | `Cross-Origin-Opener-Policy`（COOP）：回應 header 解析、COOP 換 `BrowsingInstance` 與斷開 `opener`、同站一般分頁與 `--single-process` 換頁策略確認 | **S–M** | W1 | `net`、`browser`、`protocol` | 原 W（第 4/5 段） | M3 |
 | **W3** | Popup blocker 提示與手動放行 UI（可獨立後置，不阻塞 M3/M4）：`WebContents` 記錄該頁被擋下的彈出視窗清單（導覽換頁清空）、Horizontal 與 Sidebar 兩套版面與明暗主題的網址列圖示按鈕、浮動清單點擊重開單一彈窗，以及評估 `Profile` 層 per-origin「一律允許彈出視窗」權限設定（Chromium `PopupBlockerTabHelper`） | **S–M** | W1（不阻塞 `W2`/`X`/M4） | `browser`、`shell`、`ui` | 新增（原列於之後的可能） | M3 打磨 |
-| **G** | `Origin-Agent-Cluster` 與 `document.domain`：預設 origin-keyed agent cluster、`?0` 退出為 site-keyed、`window.originAgentCluster`、`document.domain` getter/setter 與 same origin-domain 跨 window 檢查 | **S–M** | M2（可隨時獨立穿插） | `dom_api`、`dom_js`、`bindings`、`renderer`、`browser` | 原 G | M3 |
+| **G**（[RFC 0140](../0140-document-domain/README.md)，已接受：2026-11-30） | `Origin-Agent-Cluster` 與 `document.domain`：預設 origin-keyed agent cluster、`?0` 退出為 site-keyed、`window.originAgentCluster`、`document.domain` getter/setter 與 same origin-domain 跨 window 檢查 | **S–M** | M2（可隨時獨立穿插） | `dom_api`、`dom_js`、`bindings`、`renderer`、`browser` | 原 G | M3 |
 | **X** | cross-origin isolated（COEP + `SharedArrayBuffer`）：`Cross-Origin-Embedder-Policy`（`require-corp`、`credentialless`）、CORP embedder policy 切換、report-only、`crossOriginIsolated`、`SharedArrayBuffer`、高精度計時器、`SiteInfo` 加入隔離維度 | **M** | W2、RFC 0128（CORP） | `browser`、`net`、`dom_api`、`bindings` | 原 X | M3 |
 
 ### 軌道 C：M4（OOPIF 核心、輸入、腳本、工具與預設啟用）
@@ -94,8 +94,8 @@
 - **`W2`**：COOP 涵蓋的值（`same-origin`、`same-origin-allow-popups`、`unsafe-none`、`noopener-allow-popups`）；是否在此份一併重估 RFC 0124 留下的 `--single-process` 換頁策略。
 - **`W3`**：採極簡版（僅當頁被擋清單＋單次點擊重開）或完整版（一併在 `Profile` 引入 per-origin content settings「一律允許此網站彈出視窗」）；`shell` 通用 chrome 浮動泡泡的元件歸屬與 Horizontal／Sidebar 兩套版面定位方式；每頁保留被擋彈窗的上限。
 - **`G`**：設過 `document.domain` 後的 V8 security token 更新方式（對照 Blink 原始碼）；與 site-keyed process lock 的並存檢查。
-- **`X`**：`SharedArrayBuffer` 只對 `crossOriginIsolated` 開放的 V8 接法；高精度計時器精度調整；`SiteInfo` 加入隔離維度後對 `admits`/`allows` 的影響。
-- **`F1`**：`FrameTree` 的 `RenderFrameHost`／`RenderFrameProxyHost` 資料結構；`about:blank`、`srcdoc`、`data:`、`blob:` 子 frame 的歸屬規則；跨站子 frame 導覽取消與父 `begin_id` 釋放；子行程 crash 後重整／重新導覽的恢復流程。
+- **`X`**：`SharedArrayBuffer` 只對 `crossOriginIsolated` 開放的 V8 接法；高精度計時器精度調整；`SiteInfo` 加入隔離維度後對 `admits`/`allows` 的影響。`SiteInfo`／`ProcessLock` 加維度和 `F1` 的 origin 維度（送 `Origin-Agent-Cluster: ?1` 的 origin）改的是同一個地方，先做的那份加維度（[RFC 0140](../0140-document-domain/README.md) 已決定的事項第 3 條）。
+- **`F1`**：`FrameTree` 的 `RenderFrameHost`／`RenderFrameProxyHost` 資料結構；`about:blank`、`srcdoc`、`data:`、`blob:` 子 frame 的歸屬規則；跨站子 frame 導覽取消與父 `begin_id` 釋放；子行程 crash 後重整／重新導覽的恢復流程。`ProcessLock` 改查 `frame_site` 時，lock 的 key 加 origin 的維度，給送 `Origin-Agent-Cluster: ?1` 的 origin（Chrome 桌面版的 `IsProcessIsolationForOriginAgentClusterEnabled`），主 frame 和 iframe 一起做，做完拿掉 `docs/limitations.md` 對應的那條（[RFC 0140](../0140-document-domain/README.md) 已決定的事項第 3 條）。
 - **`F2`**：128-bit `embed_token` 的產生與輪換時機（防猜測 `FrameSinkId`）；`viewport_intersection` 更新頻率與離屏節流閾值；統一 main frame 與子 frame 的 paint holding fallback 機制（RFC 0124 留下的待定項）；`headless` 與 `BrowserView` 多 sink 同步協定。
 - **`I1`**：Hit test 放在 Viz（`HitTestAggregator` + `HitTestQuery`）還是 Browser；`HitTestRegion` 如何處理穿透（`pointer-events: none`）與重疊父元素（z-order）；滑鼠拖曳／捲動鏈結跨 process 邊界的手交規則。
 - **`I2`**：`document.hasFocus()` 與 `window` `focus`/`blur` 事件跨 process 順序；Tab 鍵在父子 process 間進入／退出的邊界協定；剪貼簿與選取互斥。
