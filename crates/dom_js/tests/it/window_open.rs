@@ -540,6 +540,90 @@ fn window_opener_preserves_and_retargets_across_navigations_and_null_disowns() {
     );
 }
 
+/// A new window's initial `about:blank` has the base URL of the document
+/// that asked for it, as it was then: the entry realm's for
+/// `window.open()` (not `this`'s), a link's document's. As Chrome, only
+/// for no URL, `about:blank` or `about:srcdoc`: one that is to navigate
+/// elsewhere has its own meanwhile, `about:blank`.
+#[test]
+fn a_new_windows_initial_about_blank_has_its_creators_base_url() {
+    let opener_url = "https://example.test/dir/opener";
+    let (mut engine, opener_root, _, client) = setup(opener_url, OpenMode::Allow);
+    run(
+        &mut engine,
+        opener_root,
+        opener_url,
+        "document.append(document.createElement('html')); \
+         globalThis.a = window.open(); globalThis.b = window.open('about:blank#x'); \
+         globalThis.c = window.open('later'); globalThis.e = window.open('about:srcdoc'); \
+         const base = document.createElement('base'); base.href = 'https://changed.test/'; \
+         document.documentElement.append(base);",
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            opener_url,
+            "[a, b, c, e, window].map(w => w.document.baseURI).join(' ')"
+        ),
+        "https://example.test/dir/opener https://example.test/dir/opener about:blank \
+         https://example.test/dir/opener https://changed.test/"
+    );
+    // What resolves against it in the popup does so as the opener's did.
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            opener_url,
+            "(() => { const l = a.document.createElement('a'); l.href = 'x'; return l.href; })()"
+        ),
+        "https://example.test/dir/x"
+    );
+
+    // A child frame's script opening a window of its parent's: the
+    // child's base URL, the entry realm's.
+    run(
+        &mut engine,
+        opener_root,
+        opener_url,
+        "const f = document.createElement('iframe'); document.documentElement.append(f); \
+         const b = f.contentDocument.createElement('base'); b.href = 'https://other.test/'; \
+         f.contentDocument.documentElement.append(b);",
+    );
+    let child = engine.child_frames(opener_root)[0];
+    run(
+        &mut engine,
+        child,
+        "about:blank",
+        "globalThis.d = parent.open('');",
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            opener_url,
+            "frames[0].d.document.baseURI + ' ' + (frames[0].d.opener === window)"
+        ),
+        "https://other.test/ true"
+    );
+
+    // A link's new window: its document's.
+    run(
+        &mut engine,
+        opener_root,
+        opener_url,
+        "const l = document.createElement('a'); l.href = 'about:blank'; l.target = '_blank'; \
+         l.rel = 'opener'; document.documentElement.append(l); l.click();",
+    );
+    let opened = client.opened_tokens();
+    assert_eq!(opened.len(), 6);
+    let linked = engine.frame_of_token(opened[5]).expect("the link's window");
+    assert_eq!(
+        eval_in(&mut engine, linked, "about:blank", "document.baseURI"),
+        "https://changed.test/"
+    );
+}
+
 /// A popup's first document of its opener's origin keeps the window its
 /// initial `about:blank` had (HTML: an initial `about:blank` navigated to
 /// a document of its origin keeps its window): what its opener put on it

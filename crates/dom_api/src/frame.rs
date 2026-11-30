@@ -543,6 +543,61 @@ pub(crate) fn frame_element<'gc>(
         .filter(|&owner| same_origin(cx, cx.document_of(owner), document)))
 }
 
+/// `window.open`'s `url` (an optional string, empty by default), with
+/// the entry realm's document's base URL as the call starts: HTML's
+/// window open steps' source document is the entry global object's
+/// (Blink's `EnteredDOMWindow`), whose base URL its new window's initial
+/// `about:blank` takes.
+pub struct WindowOpenUrl;
+
+/// `WindowOpenUrl` in the call: the URL as given, and the entry realm's
+/// base URL (none outside a window's realm, or of a document of no URL).
+pub struct OpenUrl {
+    pub(crate) url: String,
+    pub(crate) entry_base_url: Option<url::Url>,
+}
+
+impl crate::typed::ArgType for WindowOpenUrl {
+    const DESC: crate::declare::TypeDesc = crate::declare::TypeDesc::String;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: crate::typed::FrontTypes> = Option<T::Str>;
+    type Param<'a, 'gc, T: crate::typed::FrontTypes + 'a> = OpenUrl;
+
+    fn take<F: crate::typed::Front>(front: &mut F, index: usize) -> Option<Option<F::Str>> {
+        // Missing too: the entry realm is the call's, whatever its URL.
+        front.prepare_entry_window();
+        if front.is_undefined(index) {
+            return Some(None);
+        }
+        front.string_arg(index).map(Some)
+    }
+
+    fn param<'a, 'gc, O: crate::typed::OpFront + 'a>(
+        op: &mut O,
+        cx: &crate::ApiCx<'_, 'gc>,
+        taken: &'a Option<O::Str>,
+        _: usize,
+    ) -> Result<OpenUrl, crate::ApiError> {
+        Ok(OpenUrl {
+            url: taken
+                .as_ref()
+                .map_or_else(String::new, |taken| op.str_param(taken).to_owned()),
+            entry_base_url: op
+                .current_context(cx)
+                .and_then(|entry| cx.context_base_url(entry)),
+        })
+    }
+}
+
+/// `WindowOpenUrl` for after the call's operation: it is its own copy.
+impl<'gc> crate::typed::Root<'gc> for OpenUrl {
+    type Rooted = OpenUrl;
+
+    fn root(self, _: &crate::ApiCx<'_, 'gc>) -> OpenUrl {
+        self
+    }
+}
+
 /// What `window.open` asks its host to open (`ScriptHost::open_window`).
 #[derive(Debug, Clone, Copy)]
 pub struct WindowOpen<'a> {
@@ -570,7 +625,8 @@ pub enum OpenedWindow {
 /// `window.open(url, target, features)` (HTML's window open steps; Blink's
 /// `LocalDOMWindow::open`): `url` resolved against `this`'s document's
 /// base URL (not one: `SyntaxError`; empty: `about:blank`, no
-/// navigation), `target` a window's name (`_blank` if missing or empty)
+/// navigation; a new window's initial `about:blank` takes the entry
+/// realm's base URL, `open_new_window`), `target` a window's name (`_blank` if missing or empty)
 /// chosen as a link's is (`chosen_document`); `features`' `noopener`
 /// and `noreferrer` (which implies it) are what it looks at. A window
 /// chosen navigates to `url`; else a new one opens (none from a document
@@ -581,10 +637,14 @@ pub enum OpenedWindow {
 pub(crate) fn open<H: ScriptHost>(
     host: &mut H,
     this: Persistent<dom::Window>,
-    url: String,
+    url: OpenUrl,
     target: Option<String>,
     features: String,
 ) -> Result<Option<Persistent<dom::Window>>, crate::ApiError> {
+    let OpenUrl {
+        url,
+        entry_base_url,
+    } = url;
     let features = tokenize_features(&features);
     let noreferrer = boolean_feature(&features, "noreferrer");
     let noopener = noreferrer || boolean_feature(&features, "noopener");
@@ -653,6 +713,7 @@ pub(crate) fn open<H: ScriptHost>(
         name,
         user_gesture,
         noopener,
+        entry_base_url,
     ))
 }
 
@@ -663,7 +724,11 @@ pub(crate) fn open<H: ScriptHost>(
 /// `allow-popups` (the console told); else its host decides (the popup
 /// blocker, without `user_gesture`: the opener's window's transient
 /// activation), and one that opens consumes the activation, its initial
-/// `about:blank` filled, navigating to `url`. Its window, if it opened
+/// `about:blank` filled, navigating to `url`. Its initial `about:blank`
+/// takes `creator_base_url` (the base URL of the document that asked, as
+/// it asked) as its about base URL when `url` is none or one of
+/// `about:blank` or `about:srcdoc`, as Blink's `FrameLoadRequest` hands
+/// it its requestor's (HTML: whatever `url` is). Its window, if it opened
 /// here (not noopener).
 pub(crate) fn open_new_window<H: ScriptHost>(
     host: &mut H,
@@ -672,7 +737,13 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     name: &str,
     user_gesture: bool,
     noopener: bool,
+    creator_base_url: Option<url::Url>,
 ) -> Option<Persistent<dom::Window>> {
+    let creator_base_url = creator_base_url.filter(|_| {
+        url.as_ref().is_none_or(|url| {
+            url_matches_about_blank(url) || (url.scheme() == "about" && url.path() == "srcdoc")
+        })
+    });
     let target = url.as_ref().map_or("about:blank", url::Url::as_str);
     if !host.mutate(|cx| may_open_window(cx, opener.get(cx.gc), target)) {
         return None;
@@ -695,6 +766,9 @@ pub(crate) fn open_new_window<H: ScriptHost>(
         consume_activation(cx, opener.get(cx.gc));
         let new_document = new_document?.get(cx.gc);
         fill_initial_about_blank(cx, new_document);
+        if let Some(base) = creator_base_url {
+            cx.set_about_base_url(new_document, base);
+        }
         // HTML's: a new one to a URL that matches `about:blank` stays at
         // its initial `about:blank`, no `load` fired (Blink commits it in
         // place).

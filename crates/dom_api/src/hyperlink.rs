@@ -451,11 +451,14 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
                 let user_gesture = cx
                     .window_of(document)
                     .is_some_and(|window| cx.has_transient_activation(window));
-                Some((url, name, user_gesture, noopener))
+                // The link's document asks (Blink's `FrameLoadRequest` of
+                // its window): its base URL as it does.
+                let base_url = cx.document_base_url(document);
+                Some((url, name, user_gesture, noopener, base_url))
             }
         }
     });
-    if let Some((url, name, user_gesture, noopener)) = new_window {
+    if let Some((url, name, user_gesture, noopener, base_url)) = new_window {
         let _ = crate::frame::open_new_window(
             host,
             &document,
@@ -463,6 +466,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
             &name,
             user_gesture,
             noopener,
+            base_url,
         );
     }
 }

@@ -122,6 +122,9 @@ html/browsers/windows/browsing-context-names/
 # `Cross-Origin-Opener-Policy`: the whole directory but for its reports
 # (`reporting/`, `disabled`: no Reporting API).
 html/cross-origin-opener-policy/
+# The base URL of an `about:blank` or srcdoc document: its creator's, its
+# initiator's, its container's.
+html/infrastructure/urls/base-url/
 
 # HTML's fragment parsing and serializing (`innerHTML`,
 # `outerHTML`, `insertAdjacentHTML`, `getHTML()`, `setHTMLUnsafe`,

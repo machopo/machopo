@@ -135,6 +135,16 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// `document`, a new window's initial `about:blank`, takes `base` as
+    /// its about base URL (HTML's: its creator's base URL as it is made,
+    /// kept, not read again as the creator's changes; an `about:`
+    /// document's base URL is worked out at each ask, none kept to clear).
+    pub fn set_about_base_url(&self, document: NodeRef<'gc>, base: Url) {
+        if let Some(data) = self.document_data(document) {
+            *data.into_ref().about_base_url.borrow_mut() = Some(base);
+        }
+    }
+
     /// `document`'s base URL; none if neither it nor its fallback parses
     /// (a document of no URL).
     pub fn document_base_url(&self, document: NodeRef<'gc>) -> Option<Url> {
