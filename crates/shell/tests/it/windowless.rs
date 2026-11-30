@@ -541,7 +541,7 @@ fn waiting_for_a_load_waits_for_did_finish_load() {
         let (tab, event) = host_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut finished = false;
         for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
-            session.on_renderer_message(tab, &msg, &browser);
+            session.on_renderer_message(tab, &msg, &mut browser);
             if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
                 finished = true;
             }
@@ -743,9 +743,9 @@ fn waiting_for_a_load_waits_for_the_shown_tabs() {
         failed_subresources: Vec::new(),
         reftest_wait: false,
     };
-    session.on_renderer_message(TabId(0), &other, &browser);
+    session.on_renderer_message(TabId(0), &other, &mut browser);
     assert!(!answered(&messages, 3));
-    session.on_renderer_message(TabId(0), &RendererHostMsg::RendererGone, &browser);
+    session.on_renderer_message(TabId(0), &RendererHostMsg::RendererGone, &mut browser);
     assert!(!answered(&messages, 3));
     until_loaded(&mut browser, &mut session, TabId(1));
     assert!(answered(&messages, 3));
@@ -856,7 +856,7 @@ fn a_renderer_gone_fails_what_waits_for_it() {
     };
     assert!(session.command(press, &mut browser).is_none());
     let gone = RendererHostMsg::RendererGone;
-    session.on_renderer_message(TabId(0), &gone, &browser);
+    session.on_renderer_message(TabId(0), &gone, &mut browser);
     let answers: Vec<_> = messages.try_iter().collect();
     assert!(
         !answers
@@ -912,7 +912,7 @@ fn closing_a_tab_fails_its_pending_waits() {
     assert!(session.command(eval, &mut browser).is_none());
     // Close the tab from the UI side without delivering any `RendererGone`.
     assert!(browser.view_mut().close(closed_tab));
-    session.sync(&browser);
+    session.sync(&mut browser);
     let answers: Vec<_> = messages.try_iter().collect();
     for id in [1, 3] {
         let answered = answers.iter().find_map(|message| match message {
@@ -1065,14 +1065,14 @@ fn a_renderers_devtools_messages_are_checked() {
         .as_str()
         .unwrap()
         .to_owned();
-    let from = |session: &mut AutomationSession, tab, message: String| {
+    let mut from = |session: &mut AutomationSession, tab, message: String| {
         session.on_renderer_message(
             tab,
             &RendererHostMsg::DevToolsMessage {
                 session: id.clone(),
                 message,
             },
-            &browser,
+            &mut browser,
         );
     };
     from(

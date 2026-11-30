@@ -150,6 +150,7 @@ struct Harness {
     host: Receiver<(Option<TabId>, ContentsEvent)>,
     viz: Receiver<VizMsg>,
     begin_frames: BeginFrameSource,
+    clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
     frame_time: f64,
     loads: HashMap<TabId, u64>,
     /// The next visual state `wait_drawn` asks for.
@@ -185,6 +186,7 @@ impl Harness {
             host,
             viz,
             begin_frames: BeginFrameSource::new(),
+            clients: HashMap::new(),
             frame_time: 0.0,
             loads: HashMap::new(),
             next_visual_state: 1,
@@ -195,11 +197,26 @@ impl Harness {
         while let Ok(msg) = self.viz.try_recv() {
             match msg {
                 VizMsg::RegisterFrameSinkId(sink, observer) => {
+                    let begin_frame = observer.clone();
                     self.begin_frames
-                        .add_client(sink, Box::new(move |args| observer.on_begin_frame(args)));
+                        .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
+                    self.clients.insert(sink, observer);
                 }
-                VizMsg::InvalidateFrameSinkId(sink) => self.begin_frames.remove_client(sink),
-                VizMsg::FrameSink(sink, msg) => self.begin_frames.did_receive(sink, &msg),
+                VizMsg::InvalidateFrameSinkId(sink) => {
+                    self.begin_frames.remove_client(sink);
+                    self.clients.remove(&sink);
+                }
+                VizMsg::FrameSink(sink, msg) => {
+                    if let protocol::viz::CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        frame,
+                        ..
+                    } = &msg
+                        && let Some(client) = self.clients.get(&sink)
+                    {
+                        client.on_frame_token(frame.metadata.frame_token);
+                    }
+                    self.begin_frames.did_receive(sink, &msg);
+                }
                 _ => {}
             }
         }
@@ -284,7 +301,10 @@ impl Harness {
     fn wait_drawn(&mut self, tab: TabId) {
         let id = self.next_visual_state;
         self.next_visual_state += 1;
-        self.view.contents(tab).unwrap().request_visual_state(id);
+        self.view
+            .contents_mut(tab)
+            .unwrap()
+            .request_visual_state(id);
         let deadline = Instant::now() + TIMEOUT;
         let mut drawn = false;
         while !drawn {

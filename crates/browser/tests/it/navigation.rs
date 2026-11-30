@@ -357,7 +357,17 @@ pub(crate) fn renderer_message(
             msg,
         } => match web_contents.hosts.route(renderer, local_root, &msg) {
             HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) => {
-                web_contents.is_current_renderer(renderer).then_some(msg)
+                if !web_contents.is_current_renderer(renderer) {
+                    return None;
+                }
+                if matches!(msg, RendererHostMsg::VisualStateReady { .. }) {
+                    // Internal wave replies are folded by `WebContents` and
+                    // emitted as `ContentsEvent::VisualStateReady` once Viz
+                    // confirms the frame token.
+                    web_contents.on_renderer_message(&msg);
+                    return None;
+                }
+                Some(msg)
             }
             HostRoute::Bad(_, reason) => {
                 if web_contents.is_current_renderer(renderer) {
@@ -367,6 +377,13 @@ pub(crate) fn renderer_message(
             }
             HostRoute::Retired | HostRoute::Gone => None,
         },
+        ContentsEvent::VisualStateReady {
+            request_id,
+            frame_token,
+        } => Some(RendererHostMsg::VisualStateReady {
+            request_id,
+            frame_token,
+        }),
         ContentsEvent::BadMessage { renderer, reason } => {
             if web_contents.is_current_renderer(renderer) {
                 web_contents.received_bad_message(reason);
@@ -526,10 +543,13 @@ pub(crate) fn tab_launched(
         browser::NEW_CONTENT_RENDERING_DELAY,
         partition,
     );
+    let initial_sink = web_contents.frame_sink_id();
+    let initial_observer = web_contents.begin_frame_observer();
     web_contents.resize(gfx::Size::new(200, 200), 1.0);
     // Viz, minus the drawing: frames are dropped, and `BeginFrame`s go to the
     // renderer back to back, as headless sends them.
     std::thread::spawn(move || {
+        let mut clients = HashMap::from([(initial_sink, initial_observer)]);
         let mut frame_time = 0.0;
         loop {
             if begin_frames.wants_begin_frame() {
@@ -537,11 +557,25 @@ pub(crate) fn tab_launched(
                 frame_time += 1000.0 / 60.0;
             }
             match viz_rx.recv() {
-                Ok(VizMsg::FrameSink(sink, msg)) => begin_frames.did_receive(sink, &msg),
+                Ok(VizMsg::FrameSink(sink, msg)) => {
+                    if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = &msg
+                        && let Some(client) = clients.get(&sink)
+                    {
+                        client.on_frame_token(frame.metadata.frame_token);
+                    }
+                    begin_frames.did_receive(sink, &msg);
+                }
                 // A renderer launched again after one has gone.
-                Ok(VizMsg::InvalidateFrameSinkId(sink)) => begin_frames.remove_client(sink),
-                Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => begin_frames
-                    .add_client(sink, Box::new(move |args| observer.on_begin_frame(args))),
+                Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
+                    begin_frames.remove_client(sink);
+                    clients.remove(&sink);
+                }
+                Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                    let begin_frame = observer.clone();
+                    begin_frames
+                        .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
+                    clients.insert(sink, observer);
+                }
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -635,40 +669,58 @@ impl DrivenViz {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             crossbeam_channel::select! {
                 recv(self.viz_rx) -> msg => {
-                    if let Ok(VizMsg::FrameSink(sink, msg)) = msg {
-                        if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = &msg {
-                            self.frames.push(frame.metadata.frame_token);
-                            self.resources.insert(
-                                frame.metadata.frame_token,
-                                frame.resource_list.iter().map(|r| r.id.0).collect(),
+                    match msg {
+                        Ok(VizMsg::FrameSink(sink, msg)) => {
+                            if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = &msg {
+                                self.frames.push(frame.metadata.frame_token);
+                                self.resources.insert(
+                                    frame.metadata.frame_token,
+                                    frame.resource_list.iter().map(|r| r.id.0).collect(),
+                                );
+                                web_contents.on_navigation_event(
+                                    ContentsEvent::FrameTokenChanged(
+                                        sink,
+                                        frame.metadata.frame_token,
+                                    ),
+                                );
+                            }
+                            self.begin_frames.did_receive(sink, &msg);
+                            match msg {
+                                // Taken, and its pixels' buffer handed back.
+                                CompositorFrameSinkMsg::CreateSharedImage { mailbox, size, pixels } => {
+                                    self.shared_images.insert(mailbox.0);
+                                    match pixels.as_bytes() {
+                                        Some(_) => self.pixels_own += 1,
+                                        None => self.pixels_shared += 1,
+                                    }
+                                    // However they came, all of them are
+                                    // there to read.
+                                    let mut read = vec![0; pixels.len()];
+                                    assert!(pixels.copy_to(0, &mut read));
+                                    assert_eq!(size.checked_byte_size(), Some(read.len()));
+                                    if self.keep_pixels {
+                                        self.kept_pixels.push(pixels);
+                                    } else {
+                                        drop(pixels);
+                                    }
+                                    web_contents.shared_image_pixels_returned(mailbox);
+                                }
+                                CompositorFrameSinkMsg::DestroySharedImage { mailbox } => {
+                                    self.shared_images.remove(&mailbox.0);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                            self.begin_frames.add_client(
+                                sink,
+                                Box::new(move |args| observer.on_begin_frame(args)),
                             );
                         }
-                        self.begin_frames.did_receive(sink, &msg);
-                        match msg {
-                            // Taken, and its pixels' buffer handed back.
-                            CompositorFrameSinkMsg::CreateSharedImage { mailbox, size, pixels } => {
-                                self.shared_images.insert(mailbox.0);
-                                match pixels.as_bytes() {
-                                    Some(_) => self.pixels_own += 1,
-                                    None => self.pixels_shared += 1,
-                                }
-                                // However they came, all of them are
-                                // there to read.
-                                let mut read = vec![0; pixels.len()];
-                                assert!(pixels.copy_to(0, &mut read));
-                                assert_eq!(size.checked_byte_size(), Some(read.len()));
-                                if self.keep_pixels {
-                                    self.kept_pixels.push(pixels);
-                                } else {
-                                    drop(pixels);
-                                }
-                                web_contents.shared_image_pixels_returned(mailbox);
-                            }
-                            CompositorFrameSinkMsg::DestroySharedImage { mailbox } => {
-                                self.shared_images.remove(&mailbox.0);
-                            }
-                            _ => {}
+                        Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
+                            self.begin_frames.remove_client(sink);
                         }
+                        _ => {}
                     }
                 }
                 recv(host_rx) -> event => {

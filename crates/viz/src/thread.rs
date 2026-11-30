@@ -105,13 +105,17 @@ where
                                 frame,
                             },
                         ) => {
+                            let token = frame.metadata.frame_token;
                             display.submit_compositor_frame(sink, local_surface_id, frame);
-                            // A client's first frame is told it (what showed
-                            // in its place may go): once.
-                            if let Some(client) = clients.get(&sink)
-                                && first_frames.insert(sink)
-                            {
-                                client.on_first_frame();
+                            if let Some(client) = clients.get(&sink) {
+                                // A client's first frame is told it (what showed
+                                // in its place may go): once.
+                                if first_frames.insert(sink) {
+                                    client.on_first_frame();
+                                }
+                                // Report every accepted frame token so the
+                                // browser's visual-state queue knows Viz has it.
+                                client.on_frame_token(token);
                             }
                         }
                         VizMsg::FrameSink(_, CompositorFrameSinkMsg::SetNeedsBeginFrame(_))
@@ -587,11 +591,17 @@ mod tests {
         };
         let submit = |frame_token| submit_to(tab, frame_token);
         let (first_tx, first) = unbounded();
+        let (token_tx, tokens) = unbounded();
         let register = || {
             let first_tx = first_tx.clone();
-            let observer = BeginFrameObserver::new(|_| {}).with_first_frame(move || {
-                let _ = first_tx.send(());
-            });
+            let token_tx = token_tx.clone();
+            let observer = BeginFrameObserver::new(|_| {})
+                .with_first_frame(move || {
+                    let _ = first_tx.send(());
+                })
+                .with_frame_token(move |token| {
+                    let _ = token_tx.send(token);
+                });
             tx.send(VizMsg::RegisterFrameSinkId(tab, observer)).unwrap();
         };
         register();
@@ -600,6 +610,18 @@ mod tests {
         first
             .recv_timeout(Duration::from_secs(10))
             .expect("told of the first");
+        assert_eq!(
+            tokens
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first token reported"),
+            1
+        );
+        assert_eq!(
+            tokens
+                .recv_timeout(Duration::from_secs(10))
+                .expect("second token reported"),
+            2
+        );
         // What came after it was handled before the root's frame is drawn
         // and read back.
         submit_to(root, 1);
@@ -620,6 +642,12 @@ mod tests {
         first
             .recv_timeout(Duration::from_secs(10))
             .expect("told again, registered again");
+        assert_eq!(
+            tokens
+                .recv_timeout(Duration::from_secs(10))
+                .expect("token reported after re-register"),
+            3
+        );
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
     }

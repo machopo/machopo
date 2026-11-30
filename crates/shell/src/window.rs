@@ -760,7 +760,7 @@ impl ApplicationHandler<ShellEvent> for App {
         }
         running.apply();
         if let Some(session) = self.session.as_mut() {
-            session.sync(&running.browser);
+            session.sync(&mut running.browser);
         }
         if running.browser.view().close_requested() {
             self.exit(event_loop);
@@ -790,7 +790,7 @@ impl ApplicationHandler<ShellEvent> for App {
                     && !matches!(event, ContentsEvent::Renderer { .. })
                     && let Some(session) = self.session.as_mut()
                 {
-                    session.on_contents_event(tab, &event, &running.browser);
+                    session.on_contents_event(tab, &event, &mut running.browser);
                 }
                 running.browser.view_mut().on_contents_event(tab, event)
             }
@@ -858,10 +858,10 @@ impl ApplicationHandler<ShellEvent> for App {
         };
         if let Some(session) = self.session.as_mut() {
             if messages.is_empty() {
-                session.sync(&running.browser);
+                session.sync(&mut running.browser);
             } else {
                 for (tab, msg) in messages {
-                    session.on_renderer_message(tab, &msg, &running.browser);
+                    session.on_renderer_message(tab, &msg, &mut running.browser);
                 }
             }
         }

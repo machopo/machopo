@@ -647,9 +647,22 @@ impl AutomationSession {
             close: false,
             windowed: false,
         };
-        // No client yet: nothing is told of the tabs there are.
-        session.changes(browser);
+        // No client yet: record the tabs that already exist.
+        session.record_initial_tabs(browser);
         session
+    }
+
+    fn record_initial_tabs(&mut self, browser: &BrowserWindow) {
+        let view = browser.view();
+        for contents in view.tabs() {
+            let tab = contents.tab();
+            self.know_target(contents);
+            if contents.is_crashed() {
+                self.crashed.push(tab);
+            }
+            self.loaders.insert(tab, contents.latest_navigation_id());
+            self.tabs.push(tab);
+        }
     }
 
     fn add_client(&mut self, outbox: Outbox, page_session: Option<String>) -> ClientId {
@@ -1010,7 +1023,7 @@ impl AutomationSession {
         &mut self,
         tab: TabId,
         msg: &RendererHostMsg,
-        browser: &BrowserWindow,
+        browser: &mut BrowserWindow,
     ) {
         // A link followed, `location`: a navigation the page started.
         self.changes(browser);
@@ -1363,7 +1376,7 @@ impl AutomationSession {
         &mut self,
         tab: TabId,
         event: &ContentsEvent,
-        browser: &BrowserWindow,
+        browser: &mut BrowserWindow,
     ) {
         // Its start first.
         self.changes(browser);
@@ -1371,7 +1384,9 @@ impl AutomationSession {
         match event {
             ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
-            | ContentsEvent::FirstFrame(_) => {}
+            | ContentsEvent::FirstFrame(_)
+            | ContentsEvent::FrameTokenChanged(_, _)
+            | ContentsEvent::VisualStateReady { .. } => {}
             // The main frame's as the session sees its loader change
             // (`changes`), in order with what started it.
             ContentsEvent::NavigationStarted(started) if started.main_frame => {}
@@ -1611,14 +1626,14 @@ impl AutomationSession {
 
     /// Tells clients about tab creations, closures, crashes, and renderer
     /// swaps that occurred outside a direct command or renderer message.
-    pub fn sync(&mut self, browser: &BrowserWindow) {
+    pub fn sync(&mut self, browser: &mut BrowserWindow) {
         self.changes(browser);
     }
 
     /// Tells what changed in the tabs since last told: tabs made, crashed
     /// (whatever ended the renderer: it crashed, `about:crash`) or closed,
     /// loaders started.
-    fn changes(&mut self, browser: &BrowserWindow) {
+    fn changes(&mut self, browser: &mut BrowserWindow) {
         let view = browser.view();
         let now: Vec<TabId> = view.tabs().map(WebContents::tab).collect();
         for contents in view.tabs() {
@@ -1669,7 +1684,6 @@ impl AutomationSession {
             }
             if !crashed {
                 self.forward_to_renderer(contents);
-                self.resend_to_renderer(contents);
                 // Input that went to a renderer the tab's has replaced is
                 // no longer in flight, and no ack comes for it.
                 if contents.input_in_flight() == 0 {
@@ -1730,6 +1744,15 @@ impl AutomationSession {
                             "hasUserGesture": false,
                         }),
                     );
+                }
+            }
+        }
+        if !self.sent.is_empty() {
+            for &tab in &now {
+                if let Some(contents) = browser.view_mut().contents_mut(tab)
+                    && !contents.is_crashed()
+                {
+                    self.resend_to_renderer(contents);
                 }
             }
         }
@@ -1873,7 +1896,7 @@ impl AutomationSession {
     /// commands: a WebDriver command that may change the page fails
     /// ([`TARGET_CLOSED`]); the others go to this renderer, in the order
     /// they were sent. The one before, unloading, answers nothing more.
-    fn resend_to_renderer(&mut self, contents: &WebContents) {
+    fn resend_to_renderer(&mut self, contents: &mut WebContents) {
         let tab = contents.tab();
         let renderer = contents.renderer_id();
         let mut failed = Vec::new();
@@ -2004,15 +2027,16 @@ impl AutomationSession {
             }
             Method::SystemInfoGetProcessInfo => {
                 // Chrome's `SystemInfoHandler::GetProcessInfo`: the
-                // browser's process, then each renderer process (a tab
-                // whose renderer is threads of this process has none).
-                // No `cpuTime`: reading another process's needs the
-                // platform's calls, which machopo makes only in `ipc`.
+                // browser's process, then each live renderer process across
+                // every tab (main frames and out-of-process subframes; a
+                // renderer running in-process has none). No `cpuTime`:
+                // reading another process's needs the platform's calls,
+                // which machopo makes only in `ipc`.
                 let hosts = browser.view().hosts();
                 let mut renderers: Vec<u32> = browser
                     .view()
                     .tabs()
-                    .filter_map(|contents| contents.renderer_pid(hosts))
+                    .flat_map(|contents| contents.renderer_pids(hosts))
                     .collect();
                 renderers.sort_unstable();
                 renderers.dedup();
@@ -2455,13 +2479,15 @@ impl AutomationSession {
     /// must be shown.
     fn capture_page(
         &mut self,
-        browser: &BrowserWindow,
+        browser: &mut BrowserWindow,
         tab: TabId,
         reply: Reply,
         clip: Option<RectF>,
     ) {
-        let view = browser.view();
-        let (Some(contents), Some(_)) = (view.contents(tab), view.web_view_bounds(tab)) else {
+        if browser.view().web_view_bounds(tab).is_none() {
+            return reply.answer(Err(Error::new(SERVER_ERROR, "the tab isn't shown")));
+        }
+        let Some(contents) = browser.view_mut().contents_mut(tab) else {
             return reply.answer(Err(Error::new(SERVER_ERROR, "the tab isn't shown")));
         };
         let state = self.visual_states.get_next();
@@ -2547,9 +2573,12 @@ impl AutomationSession {
             // frame that shows it, if there is one to draw.
             Method::MachopoScrollIntoViewIfNeeded(params) => {
                 let state = self.visual_states.get_next();
+                let reply = self.reply(client, command);
+                let Some(contents) = browser.view_mut().contents_mut(tab) else {
+                    return Dispatched::Now(Err(no_target()));
+                };
                 contents.scroll_into_view_if_needed(&params.frames, &params.selector);
-                self.scrolls
-                    .insert(state, (tab, self.reply(client, command)));
+                self.scrolls.insert(state, (tab, reply));
                 contents.request_visual_state(state);
                 self.sent_to(
                     contents,
@@ -2567,8 +2596,11 @@ impl AutomationSession {
             }
             Method::MachopoCaptureWindow(_) => {
                 let state = self.visual_states.get_next();
-                self.copies
-                    .insert(state, (tab, self.reply(client, command)));
+                let reply = self.reply(client, command);
+                let Some(contents) = browser.view_mut().contents_mut(tab) else {
+                    return Dispatched::Now(Err(no_target()));
+                };
+                self.copies.insert(state, (tab, reply));
                 contents.request_visual_state(state);
                 self.sent_to(contents, RendererRequest::VisualState(state));
                 Dispatched::Later

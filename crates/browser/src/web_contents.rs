@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -137,6 +137,17 @@ pub enum ContentsEvent {
     /// (`DelegatedFrameHost::OnFirstSurfaceActivation`), from Viz's thread:
     /// the page before, shown in its place till then, may go.
     FirstFrame(FrameSinkId),
+    /// Viz has accepted a frame carrying `frame_token` from `sink`
+    /// (`HostFrameSinkClient::OnFrameTokenChanged`), from Viz's thread:
+    /// visual-state waits know Viz has ingested that frame before reading back.
+    FrameTokenChanged(FrameSinkId, u64),
+    /// A [`WebContents::request_visual_state`] call has converged across every
+    /// live unthrottled local root in the tab and Viz has accepted every
+    /// participating frame (`FrameTokenMessageQueue`).
+    VisualStateReady {
+        request_id: u64,
+        frame_token: Option<u64>,
+    },
 }
 
 /// A navigation's load's client (`NavigationURLLoaderImpl`), on the network
@@ -314,6 +325,41 @@ pub struct WebContents {
     /// `FrameTreeNode::HasStickyUserActivation`): the next document may
     /// show over its last frame.
     main_frame_activated: bool,
+    /// Highest `frame_token` Viz has confirmed accepting per frame sink
+    /// (`ContentsEvent::FrameTokenChanged`), mirroring Chromium's
+    /// `FrameTokenMessageQueue`.
+    viz_frame_tokens: HashMap<FrameSinkId, u64>,
+    /// Internal request ids sent to renderers for visual-state waves so they
+    /// never collide with caller-supplied ids or across `A -> B -> A` local
+    /// roots sharing a renderer process.
+    visual_state_ids: SequenceNumber<u64>,
+    /// In-flight [`request_visual_state`](Self::request_visual_state) calls
+    /// converging across live unthrottled local roots and waiting for Viz
+    /// `FrameTokenChanged` confirmation.
+    visual_states: Vec<PendingVisualState>,
+}
+
+/// One in-flight [`WebContents::request_visual_state`] synchronization.
+struct PendingVisualState {
+    caller_id: u64,
+    waiting: Vec<VisualStateWait>,
+    synced_roots: HashSet<LocalFrameToken>,
+    dirty_roots: HashSet<LocalFrameToken>,
+    main_frame_token: Option<u64>,
+    waves_left: usize,
+}
+
+/// One local root participating in the current visual-state wave.
+struct VisualStateWait {
+    internal_id: u64,
+    local_root: LocalFrameToken,
+    renderer: RendererId,
+    sink: FrameSinkId,
+    is_main: bool,
+    /// `None` while waiting for the renderer's `VisualStateReady`;
+    /// `Some(Some(token))` once replied and waiting for Viz `>= token`;
+    /// `Some(None)` if the renderer produced no frame (settled immediately).
+    reply: Option<Option<u64>>,
 }
 
 /// A new window script asked for, as `RendererHostMsg::CreateNewWindow`
@@ -794,6 +840,9 @@ impl WebContents {
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
+            viz_frame_tokens: HashMap::new(),
+            visual_state_ids: SequenceNumber::starting_at(1 << 62),
+            visual_states: Vec::new(),
         })
     }
 
@@ -948,6 +997,9 @@ impl WebContents {
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
+            viz_frame_tokens: HashMap::new(),
+            visual_state_ids: SequenceNumber::starting_at(1 << 62),
+            visual_states: Vec::new(),
         };
         Some((contents, initial_loader))
     }
@@ -1070,13 +1122,18 @@ impl WebContents {
         handle: &RendererHandle,
         sink: FrameSinkId,
     ) -> BeginFrameObserver {
-        let on_event = self.launch.on_event.clone();
+        let on_first = self.launch.on_event.clone();
+        let on_token = self.launch.on_event.clone();
         let tab = self.tab;
         BeginFrameObserver::new(handle.begin_frame_sender())
             .with_pixels_returned(handle.pixels_returned_sender())
             .with_first_frame(move || {
-                let on_event = on_event.lock().unwrap_or_else(|e| e.into_inner());
+                let on_event = on_first.lock().unwrap_or_else(|e| e.into_inner());
                 on_event(Some(tab), ContentsEvent::FirstFrame(sink));
+            })
+            .with_frame_token(move |token| {
+                let on_event = on_token.lock().unwrap_or_else(|e| e.into_inner());
+                on_event(Some(tab), ContentsEvent::FrameTokenChanged(sink, token));
             })
     }
 
@@ -2122,6 +2179,26 @@ impl WebContents {
             .and_then(RenderProcessHost::pid)
     }
 
+    /// Every OS process hosting a live local root in this tab — the main
+    /// frame and any out-of-process subframes (Chromium's
+    /// `RenderProcessHost::AllHostsIterator`, scoped to one tab).
+    pub fn renderer_pids(&self, hosts: &RenderProcessHosts) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .frame_tree
+            .distinct_local_roots()
+            .into_iter()
+            .filter(|root| !root.crashed)
+            .filter_map(|root| {
+                hosts
+                    .host(&root.site_instance)
+                    .and_then(RenderProcessHost::pid)
+            })
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     /// The OS process id of `frame`'s active (`current`) renderer, if `frame`
     /// is hosted in an out-of-process renderer.
     pub fn frame_pid(&self, hosts: &RenderProcessHosts, frame: FrameTreeNodeId) -> Option<u32> {
@@ -2345,6 +2422,10 @@ impl WebContents {
         ));
         self.visual_properties = new_visual_properties;
         self.renderer_replaced = true;
+        // Pending visual states targeted the replaced renderer, which is
+        // unloading and answers nothing more (automation resends its own).
+        self.visual_states.clear();
+        self.viz_frame_tokens.clear();
         // One that drew nothing leaves nothing to show (Chromium's
         // `TakeFallbackContentFrom` takes none from a view showing
         // nothing): what showed in its place goes too.
@@ -2987,7 +3068,9 @@ impl WebContents {
                 });
             }
             let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+            self.viz_frame_tokens.remove(&sink);
         }
+        self.drop_visual_state_waits_for_local_root(host.local_root);
         if let Some(released) = hosts.release_local_root(&host.site_instance, host.local_root) {
             if abandon {
                 released.abandon();
@@ -3420,10 +3503,17 @@ impl WebContents {
                     remote: proxy.token,
                     surface_id: Some(surface_id),
                 });
+                self.mark_visual_state_dirty(parent_host.local_root);
+            }
+            if new_host.visual_properties.is_some_and(|vp| {
+                !vp.throttled && vp.viewport_size.width > 0 && vp.viewport_size.height > 0
+            }) {
+                self.mark_visual_state_dirty(new_host.local_root);
             }
         } else {
             self.frame_tree.set_child_reported_geometry(node, None);
         }
+        self.advance_visual_states();
     }
 
     /// `frame` commits `document`, navigation `navigation_id`'s, with
@@ -3645,7 +3735,11 @@ impl WebContents {
                 ..
             } => self.on_navigation_blob_loaded(hosts, frame, navigation_id, result),
             ContentsEvent::FirstFrame(sink) => self.first_frame(sink),
-            ContentsEvent::Renderer { .. }
+            ContentsEvent::FrameTokenChanged(sink, token) => {
+                self.on_frame_token_changed(sink, token);
+            }
+            ContentsEvent::VisualStateReady { .. }
+            | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. } => {}
@@ -4290,44 +4384,67 @@ impl WebContents {
         let (physical_size, physical_intersection, throttled) =
             physical_subframe_geometry(geometry, dsf);
 
-        let update_host =
-            |host: &mut FrameHost| -> Option<(VisualProperties, bool, Option<SurfaceId>)> {
-                if !host.is_local_root() || host.crashed {
-                    return None;
+        let update_host = |host: &mut FrameHost| -> Option<(
+            VisualProperties,
+            bool,
+            bool,
+            Option<SurfaceId>,
+            LocalFrameToken,
+        )> {
+            if !host.is_local_root() || host.crashed {
+                return None;
+            }
+            let vp = host.visual_properties.as_mut()?;
+            let was_throttled = vp.throttled;
+            let geometry_changed = vp.viewport_size != physical_size
+                || vp.device_scale_factor != dsf
+                || vp.local_surface_id.parent_sequence_number == 0;
+            let intersection_changed = vp.viewport_intersection != Some(physical_intersection)
+                || vp.throttled != throttled;
+            if !geometry_changed && !intersection_changed {
+                return None;
+            }
+            if geometry_changed {
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "one per subframe resize or DSF change: far fewer than u32::MAX"
+                )]
+                {
+                    vp.local_surface_id.parent_sequence_number += 1;
                 }
-                let vp = host.visual_properties.as_mut()?;
-                let geometry_changed = vp.viewport_size != physical_size
-                    || vp.device_scale_factor != dsf
-                    || vp.local_surface_id.parent_sequence_number == 0;
-                let intersection_changed = vp.viewport_intersection != Some(physical_intersection)
-                    || vp.throttled != throttled;
-                if !geometry_changed && !intersection_changed {
-                    return None;
-                }
-                if geometry_changed {
-                    #[expect(
-                        clippy::arithmetic_side_effects,
-                        reason = "one per subframe resize or DSF change: far fewer than u32::MAX"
-                    )]
-                    {
-                        vp.local_surface_id.parent_sequence_number += 1;
-                    }
-                }
-                vp.viewport_size = physical_size;
-                vp.device_scale_factor = dsf;
-                vp.viewport_intersection = Some(physical_intersection);
-                vp.throttled = throttled;
-                let updated = *vp;
-                let surface_id = host.surface_id();
-                Some((updated, geometry_changed, surface_id))
-            };
+            }
+            vp.viewport_size = physical_size;
+            vp.device_scale_factor = dsf;
+            vp.viewport_intersection = Some(physical_intersection);
+            vp.throttled = throttled;
+            let updated = *vp;
+            let surface_id = host.surface_id();
+            Some((
+                updated,
+                geometry_changed,
+                was_throttled,
+                surface_id,
+                host.local_root,
+            ))
+        };
 
+        let mut visual_state_changed = false;
         if let Some(current) = self.frame_tree.host_mut(node)
-            && let Some((updated, geometry_changed, surface_id)) = update_host(current)
+            && let Some((updated, geometry_changed, was_throttled, surface_id, child_local_root)) =
+                update_host(current)
         {
             current
                 .handle
                 .send(RendererMsg::UpdateVisualProperties(updated));
+            if updated.throttled
+                || updated.viewport_size.width == 0
+                || updated.viewport_size.height == 0
+            {
+                self.drop_visual_state_waits_for_local_root(child_local_root);
+                visual_state_changed = true;
+            } else if geometry_changed || was_throttled {
+                self.mark_visual_state_dirty(child_local_root);
+            }
             if geometry_changed
                 && let Some(surface_id) = surface_id
                 && let Some(parent) = self.frame_tree.parent(node)
@@ -4335,17 +4452,22 @@ impl WebContents {
                 && !parent_host.crashed
                 && let Some(proxy) = self.frame_tree.proxy(node, parent_host.renderer_id())
             {
+                let parent_local_root = parent_host.local_root;
                 parent_host.handle.send(RendererMsg::SetRemoteFrameSurface {
                     remote: proxy.token,
                     surface_id: Some(surface_id),
                 });
+                self.mark_visual_state_dirty(parent_local_root);
             }
         }
         if let Some(spec) = self.frame_tree.speculative_host_mut(node)
-            && let Some((updated, _, _)) = update_host(spec)
+            && let Some((updated, _, _, _, _)) = update_host(spec)
         {
             spec.handle
                 .send(RendererMsg::UpdateVisualProperties(updated));
+        }
+        if visual_state_changed {
+            self.advance_visual_states();
         }
     }
 
@@ -4524,13 +4646,228 @@ impl WebContents {
             });
     }
 
-    /// Asks the renderer to answer, with `RendererHostMsg::VisualStateReady`
-    /// and the same `request_id`, once a frame showing what the document
-    /// has changed so far has gone to Viz (`InsertVisualStateCallback`),
-    /// naming that frame; whoever asks, with no flag.
-    pub fn request_visual_state(&self, request_id: u64) {
-        self.main_handle()
-            .send(RendererMsg::RequestVisualState { request_id });
+    /// Asks every live unthrottled local root in this tab to commit a frame
+    /// showing its current document state and waits until Viz confirms
+    /// receiving each participating frame (`ContentsEvent::FrameTokenChanged`),
+    /// then posts `ContentsEvent::VisualStateReady` with `request_id` and the
+    /// main frame's `frame_token` (`InsertVisualStateCallback` +
+    /// `FrameTokenMessageQueue`), for whoever asks, with no flag.
+    ///
+    /// Runs in converging waves so initial cross-process subframe geometry or
+    /// resizes settle both parent (`SetRemoteFrameSurface`) and child
+    /// (`UpdateVisualProperties`) frames before the callback fires.
+    pub fn request_visual_state(&mut self, request_id: u64) {
+        if self.is_crashed() {
+            self.post(ContentsEvent::VisualStateReady {
+                request_id,
+                frame_token: None,
+            });
+            return;
+        }
+        let main_root = self.frame_tree.root_local_token();
+        let main_renderer = self.main_handle().id();
+        let main_sink = self.main_frame_sink_id();
+        let internal_id = self.visual_state_ids.get_next();
+        self.main_handle().send(RendererMsg::RequestVisualState {
+            request_id: internal_id,
+        });
+        let waves_left = self.frame_tree.max_depth().max(2).saturating_add(2);
+        self.visual_states.push(PendingVisualState {
+            caller_id: request_id,
+            waiting: vec![VisualStateWait {
+                internal_id,
+                local_root: main_root,
+                renderer: main_renderer,
+                sink: main_sink,
+                is_main: true,
+                reply: None,
+            }],
+            synced_roots: HashSet::new(),
+            dirty_roots: HashSet::new(),
+            main_frame_token: None,
+            waves_left,
+        });
+    }
+
+    /// Whether any live non-root frame still has a pending navigation, an
+    /// uncommitted/speculative commit, or a committed out-of-process document
+    /// awaiting its `DidFinishLoad`.
+    pub fn has_pending_subframe_loads(&self) -> bool {
+        self.frame_tree.has_pending_subframe_loads()
+    }
+
+    /// Viz has accepted a frame carrying `token` from `sink`
+    /// (`HostFrameSinkClient::OnFrameTokenChanged`).
+    fn on_frame_token_changed(&mut self, sink: FrameSinkId, token: u64) {
+        self.viz_frame_tokens
+            .entry(sink)
+            .and_modify(|seen| *seen = (*seen).max(token))
+            .or_insert(token);
+        self.advance_visual_states();
+    }
+
+    /// Records a renderer's `VisualStateReady` reply for an internal wave id
+    /// and advances any visual-state waits whose frames have reached Viz.
+    fn on_renderer_visual_state_ready(
+        &mut self,
+        renderer: RendererId,
+        internal_id: u64,
+        frame_token: Option<u64>,
+    ) {
+        let mut matched = false;
+        for pending in &mut self.visual_states {
+            for wait in &mut pending.waiting {
+                if wait.internal_id == internal_id
+                    && wait.renderer == renderer
+                    && wait.reply.is_none()
+                {
+                    wait.reply = Some(frame_token);
+                    if wait.is_main {
+                        pending.main_frame_token = frame_token.or(pending.main_frame_token);
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        if matched {
+            self.advance_visual_states();
+        }
+    }
+
+    /// Marks `local_root` as needing another wave in every in-flight
+    /// `request_visual_state` (for example after sending updated
+    /// `UpdateVisualProperties`, `SetRemoteFrameSurface`, or
+    /// `ChildFrameCrashed`).
+    fn mark_visual_state_dirty(&mut self, local_root: LocalFrameToken) {
+        for pending in &mut self.visual_states {
+            pending.dirty_roots.insert(local_root);
+        }
+    }
+
+    /// Drops any in-flight wave waits and dirty flags for `local_root` because
+    /// it crashed, detached, was swapped out, or became throttled / zero-sized.
+    fn drop_visual_state_waits_for_local_root(&mut self, local_root: LocalFrameToken) {
+        for pending in &mut self.visual_states {
+            pending.waiting.retain(|wait| wait.local_root != local_root);
+            pending.dirty_roots.remove(&local_root);
+        }
+    }
+
+    /// Retires wave participants whose renderer replied and whose `frame_token`
+    /// Viz has confirmed, launches the next converging wave when needed, and
+    /// emits `ContentsEvent::VisualStateReady` for completed requests.
+    fn advance_visual_states(&mut self) {
+        if self.visual_states.is_empty() {
+            return;
+        }
+        let main_root = self.frame_tree.root_local_token();
+        let main_crashed = self.is_crashed();
+        let mut completed = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.visual_states.len() {
+            let Some(pending) = self.visual_states.get_mut(idx) else {
+                break;
+            };
+            if main_crashed {
+                completed.push((pending.caller_id, None));
+                self.visual_states.remove(idx);
+                continue;
+            }
+            let viz_tokens = &self.viz_frame_tokens;
+            let mut still_waiting = Vec::with_capacity(pending.waiting.len());
+            for wait in pending.waiting.drain(..) {
+                let settled = match wait.reply {
+                    None => false,
+                    Some(None) => true,
+                    Some(Some(token)) => viz_tokens
+                        .get(&wait.sink)
+                        .is_some_and(|&seen| seen >= token),
+                };
+                if settled {
+                    pending.synced_roots.insert(wait.local_root);
+                } else {
+                    still_waiting.push(wait);
+                }
+            }
+            pending.waiting = still_waiting;
+            if !pending.waiting.is_empty() {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            let next_targets: Vec<(
+                LocalFrameToken,
+                RendererId,
+                FrameSinkId,
+                RendererHandle,
+                bool,
+            )> = if pending.waves_left > 0 {
+                self.frame_tree
+                    .distinct_local_roots()
+                    .into_iter()
+                    .filter_map(|host| {
+                        if host.crashed {
+                            return None;
+                        }
+                        let sink = host.frame_sink_id?;
+                        let is_main = host.local_root == main_root;
+                        if !is_main {
+                            let vp = host.visual_properties?;
+                            if vp.throttled
+                                || vp.viewport_size.width == 0
+                                || vp.viewport_size.height == 0
+                            {
+                                return None;
+                            }
+                        }
+                        let needs_sync = !pending.synced_roots.contains(&host.local_root)
+                            || pending.dirty_roots.contains(&host.local_root);
+                        needs_sync.then(|| {
+                            (
+                                host.local_root,
+                                host.renderer_id(),
+                                sink,
+                                host.handle.clone(),
+                                is_main,
+                            )
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if next_targets.is_empty() {
+                completed.push((pending.caller_id, pending.main_frame_token));
+                self.visual_states.remove(idx);
+            } else {
+                pending.waves_left = pending.waves_left.saturating_sub(1);
+                for (local_root, renderer, sink, handle, is_main) in next_targets {
+                    pending.dirty_roots.remove(&local_root);
+                    let internal_id = self.visual_state_ids.get_next();
+                    handle.send(RendererMsg::RequestVisualState {
+                        request_id: internal_id,
+                    });
+                    pending.waiting.push(VisualStateWait {
+                        internal_id,
+                        local_root,
+                        renderer,
+                        sink,
+                        is_main,
+                        reply: None,
+                    });
+                }
+                idx = idx.saturating_add(1);
+            }
+        }
+        for (request_id, frame_token) in completed {
+            self.post(ContentsEvent::VisualStateReady {
+                request_id,
+                frame_token,
+            });
+        }
     }
 
     /// Asks the renderer, with `RendererFlags::web_tests`, for a frame once
@@ -4980,18 +5317,25 @@ impl WebContents {
                 self.open_storage_area(hosts, renderer, *frame, *kind, *request_id);
             }
             RendererHostMsg::DidFinishLoad {
+                navigation_id,
                 failed_subresources,
                 ..
             } => {
+                self.frame_tree.mark_navigation_loaded(*navigation_id);
                 for url in failed_subresources {
                     tracing::warn!(%url, "subresource failed to load");
                 }
+            }
+            RendererHostMsg::VisualStateReady {
+                request_id,
+                frame_token,
+            } => {
+                self.on_renderer_visual_state_ready(renderer, *request_id, *frame_token);
             }
             // For the test harness, and for automated checks.
             RendererHostMsg::ReftestWaitEnded { .. }
             | RendererHostMsg::TestharnessResults { .. }
             | RendererHostMsg::QueryElementResult { .. }
-            | RendererHostMsg::VisualStateReady { .. }
             | RendererHostMsg::IdleFrameReady { .. }
             | RendererHostMsg::WebDriverReply { .. }
             | RendererHostMsg::DevToolsMessage { .. } => {}
@@ -5127,6 +5471,7 @@ impl WebContents {
                 self.release_local_root_host(hosts, &spec, None, false);
             }
         }
+        self.advance_visual_states();
     }
 
     /// The main renderer sent what the browser can't take
@@ -5261,7 +5606,9 @@ impl WebContents {
                         });
                     }
                     let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+                    self.viz_frame_tokens.remove(&sink);
                 }
+                self.drop_visual_state_waits_for_local_root(local_root);
                 if is_local_root
                     && let Some(gone) = hosts.release_local_root(&site_instance, local_root)
                 {
@@ -5273,11 +5620,14 @@ impl WebContents {
                 && !parent_host.crashed
                 && let Some(proxy) = self.frame_tree.proxy(node, parent_host.renderer_id())
             {
+                let parent_local_root = parent_host.local_root;
                 parent_host.handle.send(RendererMsg::ChildFrameCrashed {
                     remote: proxy.token,
                 });
+                self.mark_visual_state_dirty(parent_local_root);
             }
         }
+        self.advance_visual_states();
     }
 
     /// The main renderer has gone, crashed or ended (`RenderFrameHostImpl::
@@ -5322,6 +5672,8 @@ impl WebContents {
         }
         self.frame_tree.root_host_mut().crashed = true;
         self.input_in_flight = 0;
+        self.viz_frame_tokens.clear();
+        self.advance_visual_states();
         // The sad tab shows in its place, not the page before.
         self.forget_fallback();
         if self

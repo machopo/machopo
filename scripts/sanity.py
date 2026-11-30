@@ -291,6 +291,9 @@ PROTOCOL_ALLOWED = {
         "first_frame: Option<Arc<dyn Fn() + Send + Sync>>,": "browser and Viz",
         "pub fn with_first_frame(mut self, first: impl Fn() + Send + Sync + 'static) -> Self {":
             "browser and Viz",
+        "frame_token: Option<Arc<dyn Fn(u64) + Send + Sync>>,": "browser and Viz",
+        "pub fn with_frame_token(mut self, on_token: impl Fn(u64) + Send + Sync + 'static) -> Self {":
+            "browser and Viz",
     },
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":

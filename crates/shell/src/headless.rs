@@ -76,6 +76,12 @@ enum Event {
     /// A frame's navigation's redirect, response, body's data or end.
     /// Boxed: a navigation's response is much bigger than the other events.
     Navigation(Box<ContentsEvent>),
+    /// A `WebContents::request_visual_state` call converged across every live
+    /// unthrottled local root and Viz confirmed each participating frame token.
+    VisualStateReady {
+        request_id: u64,
+        frame_token: Option<u64>,
+    },
     /// What headless doesn't look at.
     Other,
 }
@@ -121,9 +127,61 @@ pub fn render_with_reftest_wait_timeout(
         &[],
         crate::SCRIPT_ENGINES,
         None,
-        reftest_wait_timeout,
+        REFTEST_WAIT_TIMEOUT.min(reftest_wait_timeout),
         NetworkContextParams::default(),
         None,
+        false,
+        None,
+    )
+    .map(|(frame, _)| frame)
+}
+
+/// Like [`render`], with `--site-per-process` enabled (cross-site `<iframe>`s
+/// isolated in separate renderers via `launcher`, defaulting to in-process
+/// renderer threads when `None`) and custom `network` settings.
+pub fn render_site_per_process(
+    url: &str,
+    viewport_size: Size,
+    device_scale_factor: f32,
+    test_fonts: bool,
+    network: NetworkContextParams,
+    launcher: Option<browser::RendererLauncher>,
+) -> Result<Frame, String> {
+    render_site_per_process_after_input(
+        url,
+        viewport_size,
+        device_scale_factor,
+        test_fonts,
+        &[],
+        network,
+        launcher,
+    )
+}
+
+/// Like [`render_after_input`], with `--site-per-process` enabled and custom
+/// `network` / `launcher` settings.
+pub fn render_site_per_process_after_input(
+    url: &str,
+    viewport_size: Size,
+    device_scale_factor: f32,
+    test_fonts: bool,
+    input: &[InputEvent],
+    network: NetworkContextParams,
+    launcher: Option<browser::RendererLauncher>,
+) -> Result<Frame, String> {
+    drive(
+        url,
+        viewport_size,
+        device_scale_factor,
+        test_fonts,
+        input,
+        crate::SCRIPT_ENGINES,
+        None,
+        REFTEST_WAIT_TIMEOUT,
+        network,
+        None,
+        true,
+        launcher,
     )
     .map(|(frame, _)| frame)
 }
@@ -153,6 +211,8 @@ pub fn render_after_input(
         REFTEST_WAIT_TIMEOUT,
         NetworkContextParams::default(),
         None,
+        false,
+        None,
     )
     .map(|(frame, _)| frame)
 }
@@ -177,6 +237,8 @@ pub fn run_testharness(
         Some(deadline),
         REFTEST_WAIT_TIMEOUT,
         network,
+        None,
+        false,
         None,
     )?;
     Ok(results.expect("waited for the results"))
@@ -207,6 +269,8 @@ pub fn run_testharness_after_input(
         REFTEST_WAIT_TIMEOUT,
         NetworkContextParams::default(),
         None,
+        false,
+        None,
     )?;
     Ok(results.expect("waited for the results"))
 }
@@ -228,6 +292,8 @@ fn drive(
     reftest_wait_timeout: Duration,
     network: NetworkContextParams,
     num_raster_threads: Option<usize>,
+    site_per_process: bool,
+    launcher: Option<browser::RendererLauncher>,
 ) -> Result<(Frame, Option<String>), String> {
     let deadline = testharness.map(crate::automation::deadline);
     let mut results = None;
@@ -255,6 +321,11 @@ fn drive(
         user_agent: user_agent.clone(),
         ..network
     };
+    let launcher = launcher.unwrap_or(browser::RendererLauncher::InProcess(script_engine));
+    let gpu = match &launcher {
+        browser::RendererLauncher::InProcess(_) => Some(shared_images as Arc<dyn ContextProvider>),
+        browser::RendererLauncher::Process { .. } | browser::RendererLauncher::Detached => None,
+    };
     let mut hosts = RenderProcessHosts::new();
     let mut web_contents = WebContents::new(
         TabId(0),
@@ -278,9 +349,9 @@ fn drive(
             parser_budget: Default::default(),
             new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
         },
-        browser::RendererLauncher::InProcess(script_engine),
+        launcher,
         viz_tx,
-        Some(shared_images as Arc<dyn ContextProvider>),
+        gpu,
         StoragePartition::new(&browser::Profile::in_memory(), network)
             .map_err(|e| format!("failed to start the storage and the network service: {e}"))?,
         Box::new(move |_tab, event| {
@@ -291,6 +362,13 @@ fn drive(
                     msg,
                 } => Event::Host(renderer, local_root, msg),
                 ContentsEvent::BadMessage { renderer, reason } => Event::Bad(renderer, reason),
+                ContentsEvent::VisualStateReady {
+                    request_id,
+                    frame_token,
+                } => Event::VisualStateReady {
+                    request_id,
+                    frame_token,
+                },
                 ContentsEvent::NavigationStarted(_) => Event::Other,
                 event => Event::Navigation(Box::new(event)),
             });
@@ -298,6 +376,7 @@ fn drive(
     )
     .map_err(|e| format!("failed to start renderer: {e}"))?;
 
+    web_contents.set_site_per_process(site_per_process);
     web_contents.resize(viewport_size, device_scale_factor);
     // As in Chrome's headless mode, the page has the focus.
     web_contents.set_focus(true);
@@ -332,6 +411,12 @@ fn drive(
     // navigation, which request, and whether `reftest-wait` is still on.
     let mut visual_states = SequenceNumber::<u64>::starting_at(1);
     let mut load_frame_asked: Option<(u64, u64, bool)> = None;
+    // Transitional `--site-per-process` wait: until cross-process `load`
+    // propagation lands, main `DidFinishLoad` does not wait for cross-process
+    // subframes. Hold requesting the initial visual state until every pending
+    // subframe navigation / child local-root `DidFinishLoad` settles (or
+    // crashes). Removable once cross-process `DidFinishLoad` relay lands.
+    let mut awaiting_subframes: Option<(u64, bool)> = None;
     // While the loaded page waits for `reftest-wait` to go: the
     // `BeginFrame`s sent since (an animation that never removes it would
     // run forever), and when its time runs out (a page that stops asking
@@ -357,6 +442,10 @@ fn drive(
     // navigation), and its answer: the frame it names, if one went.
     let mut idle_frame_asked = None;
     let mut idle_frame: Option<Option<u64>> = None;
+    // Under `--site-per-process`, run one final multi-root visual state after
+    // input settles so any newly scrolled-in or resized OOPIFs converge too.
+    let mut post_input_state_asked: Option<u64> = None;
+    let mut post_input_synced = !site_per_process;
     let result = loop {
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
@@ -368,6 +457,16 @@ fn drive(
                 "reftest-wait was still on after {} s",
                 reftest_wait_timeout.as_secs_f32()
             ));
+        }
+        if let Some((navigation_id, reftest_wait)) = awaiting_subframes
+            && (!site_per_process || !web_contents.has_pending_subframe_loads())
+        {
+            awaiting_subframes = None;
+            if navigation_id == web_contents.latest_navigation_id() {
+                let request_id = visual_states.get_next();
+                web_contents.request_visual_state(request_id);
+                load_frame_asked = Some((navigation_id, request_id, reftest_wait));
+            }
         }
         // Loaded and drawn, unless a newer navigation has started since.
         if let (Some((navigation_id, loaded)), Some(drawn)) = (loaded, drawn_token)
@@ -397,7 +496,14 @@ fn drive(
                     idle_frame = None;
                 }
                 if idle_frame.is_some_and(|frame| frame.is_none_or(|frame| drawn >= frame)) {
-                    break Ok(());
+                    if post_input_synced {
+                        break Ok(());
+                    }
+                    if post_input_state_asked.is_none() {
+                        let request_id = visual_states.get_next();
+                        web_contents.request_visual_state(request_id);
+                        post_input_state_asked = Some(request_id);
+                    }
                 }
             }
         }
@@ -444,26 +550,32 @@ fn drive(
             ))) => {
                 let token = frame.metadata.frame_token;
                 display.submit_compositor_frame(sink, local_surface_id, frame);
-                if let Some(client) = clients.get(&sink)
-                    && first_frames.insert(sink)
-                {
-                    client.on_first_frame();
+                if let Some(client) = clients.get(&sink) {
+                    if first_frames.insert(sink) {
+                        client.on_first_frame();
+                    }
+                    client.on_frame_token(token);
                 }
-                if frames_drawn == 0 && display.needs_draw() {
+                if frames_drawn == 0 && sink == web_contents.frame_sink_id() && display.needs_draw()
+                {
                     let into = first_copy.clone();
                     display.request_copy_of_output(CopyOutputRequest::new(move |result| {
                         *into.lock().unwrap_or_else(|e| e.into_inner()) = result;
                     }));
                 }
-                if sink == web_contents.frame_sink_id()
-                    && display.needs_draw()
-                    && display.draw_and_swap()
-                {
-                    drawn_token = Some(token);
-                    drawn_tokens.push(token);
-                    first_drawn_after.get_or_insert_with(|| started.elapsed());
-                    // A count for tests: wrapping only miscounts.
-                    frames_drawn = usize::wrapping_add(frames_drawn, 1);
+                if sink == web_contents.frame_sink_id() {
+                    if display.needs_draw() && display.draw_and_swap() {
+                        drawn_token = Some(token);
+                        drawn_tokens.push(token);
+                        first_drawn_after.get_or_insert_with(|| started.elapsed());
+                        // A count for tests: wrapping only miscounts.
+                        frames_drawn = usize::wrapping_add(frames_drawn, 1);
+                    }
+                } else if display.needs_draw() {
+                    // Draw embedded child updates so `Display` keeps
+                    // multi-level embedded sets (`A -> B -> C`) current
+                    // without disturbing main-frame `drawn_token` counts.
+                    display.draw_and_swap();
                 }
             }
             Ok(Event::Viz(VizMsg::FrameSink(
@@ -489,10 +601,12 @@ fn drive(
             // Headless has one tab, whose surface fills the output: a
             // renderer that takes its place (a navigation to another site)
             // has a sink of its own, which the output shows from then on,
-            // and the one it replaced goes (a renderer gone ends the run).
+            // while out-of-process subframes register as embedded sinks.
             Ok(Event::Viz(VizMsg::RegisterFrameSinkId(sink, observer))) => {
                 if sink == web_contents.frame_sink_id() {
                     display.set_root_frame_sink(sink);
+                } else {
+                    display.add_frame_sink(sink);
                 }
                 let begin_frame = observer.clone();
                 begin_frames
@@ -502,6 +616,7 @@ fn drive(
             Ok(Event::Viz(VizMsg::InvalidateFrameSinkId(sink))) => {
                 begin_frames.remove_client(sink);
                 clients.remove(&sink);
+                first_frames.remove(&sink);
                 display.remove_frame_sink(sink);
             }
             Ok(Event::Viz(VizMsg::RegisterFrameSinkHierarchy { parent, child })) => {
@@ -512,6 +627,28 @@ fn drive(
             }
             Ok(Event::Viz(VizMsg::Display(_))) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),
+            Ok(Event::VisualStateReady {
+                request_id,
+                frame_token,
+            }) => {
+                if let Some((navigation_id, asked, reftest_wait)) = load_frame_asked
+                    && asked == request_id
+                {
+                    load_frame_asked = None;
+                    let Some(token) = frame_token else {
+                        break Err("the renderer drew no frame for the loaded page".into());
+                    };
+                    load_token = Some(token);
+                    if !reftest_wait {
+                        loaded = Some((navigation_id, token));
+                    }
+                } else if let Some(asked) = post_input_state_asked
+                    && asked == request_id
+                {
+                    post_input_state_asked = None;
+                    post_input_synced = true;
+                }
+            }
             Ok(Event::Bad(renderer, reason)) => {
                 if web_contents.has_renderer(renderer) {
                     web_contents.received_bad_message_from(&mut hosts, renderer, reason);
@@ -546,29 +683,16 @@ fn drive(
                         reftest_wait,
                     } if is_main => {
                         failed_subresources = failed;
-                        let request_id = visual_states.get_next();
-                        web_contents.request_visual_state(request_id);
-                        load_frame_asked = Some((navigation_id, request_id, reftest_wait));
                         if reftest_wait {
                             reftest_waiting =
                                 Some((0, crate::automation::deadline(reftest_wait_timeout)));
                         }
-                    }
-                    RendererHostMsg::VisualStateReady {
-                        request_id,
-                        frame_token,
-                    } if is_main => {
-                        if let Some((navigation_id, asked, reftest_wait)) = load_frame_asked
-                            && asked == request_id
-                        {
-                            load_frame_asked = None;
-                            let Some(token) = frame_token else {
-                                break Err("the renderer drew no frame for the loaded page".into());
-                            };
-                            load_token = Some(token);
-                            if !reftest_wait {
-                                loaded = Some((navigation_id, token));
-                            }
+                        if site_per_process && web_contents.has_pending_subframe_loads() {
+                            awaiting_subframes = Some((navigation_id, reftest_wait));
+                        } else {
+                            let request_id = visual_states.get_next();
+                            web_contents.request_visual_state(request_id);
+                            load_frame_asked = Some((navigation_id, request_id, reftest_wait));
                         }
                     }
                     RendererHostMsg::ReftestWaitEnded {
@@ -576,7 +700,13 @@ fn drive(
                         frame_token: Some(token),
                     } if is_main => {
                         reftest_waiting = None;
-                        loaded = Some((navigation_id, token));
+                        if site_per_process {
+                            let request_id = visual_states.get_next();
+                            web_contents.request_visual_state(request_id);
+                            load_frame_asked = Some((navigation_id, request_id, false));
+                        } else {
+                            loaded = Some((navigation_id, token));
+                        }
                     }
                     RendererHostMsg::ReftestWaitEnded {
                         frame_token: None, ..

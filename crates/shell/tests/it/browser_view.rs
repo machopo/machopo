@@ -382,7 +382,10 @@ impl Window {
     fn until_drawn(&mut self, tab: TabId) {
         static STATES: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
         let id = STATES.get_next();
-        self.view.contents(tab).unwrap().request_visual_state(id);
+        self.view
+            .contents_mut(tab)
+            .unwrap()
+            .request_visual_state(id);
         self.until_from(|from, msg| {
             from == tab
                 && matches!(msg, RendererHostMsg::VisualStateReady { request_id, .. } if *request_id == id)
@@ -437,12 +440,14 @@ impl Window {
         else {
             return None;
         };
+        let token = frame.metadata.frame_token;
         self.display
             .submit_compositor_frame(sink, local_surface_id, frame);
-        if let Some(client) = self.clients.get(&sink)
-            && self.first_frames.insert(sink)
-        {
-            client.on_first_frame();
+        if let Some(client) = self.clients.get(&sink) {
+            if self.first_frames.insert(sink) {
+                client.on_first_frame();
+            }
+            client.on_frame_token(token);
         }
         Some(sink)
     }

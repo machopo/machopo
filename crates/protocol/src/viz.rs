@@ -727,6 +727,8 @@ pub struct BeginFrameObserver {
     pixels_returned: Option<Arc<dyn Fn(Mailbox) + Send + Sync>>,
     #[serde(skip)]
     first_frame: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[serde(skip)]
+    frame_token: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl BeginFrameObserver {
@@ -735,6 +737,7 @@ impl BeginFrameObserver {
             send: Some(Arc::new(send)),
             pixels_returned: None,
             first_frame: None,
+            frame_token: None,
         }
     }
 
@@ -751,6 +754,23 @@ impl BeginFrameObserver {
     pub fn on_first_frame(&self) {
         if let Some(first) = &self.first_frame {
             first();
+        }
+    }
+
+    /// Also told each time Viz accepts a submitted frame of this client
+    /// (Chromium's `HostFrameSinkClient::OnFrameTokenChanged`), carrying the
+    /// frame's `frame_token` so browser-side visual-state waits know Viz has
+    /// ingested the frame before reading it back.
+    #[must_use]
+    pub fn with_frame_token(mut self, on_token: impl Fn(u64) + Send + Sync + 'static) -> Self {
+        self.frame_token = Some(Arc::new(on_token));
+        self
+    }
+
+    /// Viz has accepted a frame carrying `token` from this client.
+    pub fn on_frame_token(&self, token: u64) {
+        if let Some(on_token) = &self.frame_token {
+            on_token(token);
         }
     }
 

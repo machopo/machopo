@@ -101,8 +101,9 @@ pub enum Method {
     BrowserGetVersion,
     /// `SystemInfo.getInfo`: the GPU the browser draws with.
     SystemInfoGetInfo,
-    /// `SystemInfo.getProcessInfo`: the browser's process and each tab's
-    /// renderer process, `{processInfo: [{type, id}]}`.
+    /// `SystemInfo.getProcessInfo`: the browser's process and each live
+    /// renderer process (main frames and out-of-process subframes),
+    /// `{processInfo: [{type, id}]}`.
     SystemInfoGetProcessInfo,
     /// `Browser.close`: answered, then the browser ends.
     BrowserClose,

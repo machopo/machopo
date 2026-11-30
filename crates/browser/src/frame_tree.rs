@@ -260,6 +260,12 @@ struct FrameTreeNode {
     /// Latest parent-reported CSS geometry for this child frame when hosted
     /// out-of-process.
     child_reported_geometry: Option<ChildReportedGeometry>,
+    /// Latest browser-assigned navigation id committed on this node (`None`
+    /// before the first non-renderer commit).
+    last_committed_navigation_id: Option<u64>,
+    /// Whether `DidFinishLoad` has been observed for
+    /// `last_committed_navigation_id`.
+    finished_load: bool,
 }
 
 /// A navigation sent to commit: which host (`local_token`) it was sent to,
@@ -337,6 +343,8 @@ impl FrameTreeNode {
             navigation: None,
             document_load: None,
             child_reported_geometry: None,
+            last_committed_navigation_id: None,
+            finished_load: false,
         }
     }
 
@@ -817,6 +825,54 @@ impl FrameTree {
     /// Every frame's node id, in no order.
     pub(crate) fn frames(&self) -> Vec<FrameTreeNodeId> {
         self.all_nodes().map(|(id, _)| id).collect()
+    }
+
+    /// Records that `DidFinishLoad` arrived for `navigation_id`, marking the
+    /// matching frame's latest committed document as loaded.
+    pub(crate) fn mark_navigation_loaded(&mut self, navigation_id: u64) {
+        if self.root_node.last_committed_navigation_id == Some(navigation_id) {
+            self.root_node.finished_load = true;
+            return;
+        }
+        for node in self.descendants.values_mut() {
+            if node.last_committed_navigation_id == Some(navigation_id) {
+                node.finished_load = true;
+                return;
+            }
+        }
+    }
+
+    /// Maximum depth of the frame tree (0 when only the main frame exists).
+    pub(crate) fn max_depth(&self) -> usize {
+        let mut max_depth = 0usize;
+        let mut stack = vec![(self.root, 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
+            if let Some(node) = self.node(id) {
+                let next_depth = depth.saturating_add(1);
+                for &child in &node.children {
+                    stack.push((child, next_depth));
+                }
+            }
+        }
+        max_depth
+    }
+
+    /// Whether any live non-root frame still has a pending navigation, an
+    /// uncommitted/speculative commit, or a committed out-of-process document
+    /// awaiting its `DidFinishLoad`.
+    pub(crate) fn has_pending_subframe_loads(&self) -> bool {
+        self.descendants.values().any(|node| {
+            if node.current.crashed {
+                return false;
+            }
+            node.navigation.is_some()
+                || !node.committing.is_empty()
+                || node.speculative.is_some()
+                || (node.current.is_local_root()
+                    && node.last_committed_navigation_id.is_some()
+                    && !node.finished_load)
+        })
     }
 
     /// Whether `frame` is one of the tree's.
@@ -1383,6 +1439,10 @@ impl FrameTree {
             node.opener_policy = opener_policy;
             node.url = Some(url.to_owned());
             node.committed_real_load |= crate::loader::about_path(url) != Some("blank");
+            if navigation_id != protocol::renderer::RENDERER_COMMIT {
+                node.last_committed_navigation_id = Some(navigation_id);
+                node.finished_load = false;
+            }
             replaced
         };
         if let Some(old) = &replaced {
@@ -2693,5 +2753,71 @@ mod tests {
         let removed = tree.remove_subtree(grandchild).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].parent_embedder, Some((RendererId(1), root_sink)));
+    }
+
+    #[test]
+    fn has_pending_subframe_loads_and_max_depth_track_cross_process_lifecycle() {
+        let (mut tree, root) = tree();
+        assert_eq!(tree.max_depth(), 0);
+        assert!(!tree.has_pending_subframe_loads());
+
+        let child = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        let grandchild = add(&mut tree, child, 2, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.max_depth(), 2);
+        assert!(!tree.has_pending_subframe_loads());
+
+        // Pending speculative cross-process host on `child` counts as pending.
+        let spec_token = local(10);
+        let spec_host = FrameHost::detached_for_testing(2, spec_token);
+        assert!(tree.set_speculative_host(child, spec_host).is_none());
+        assert!(tree.has_pending_subframe_loads());
+
+        // Committing on the speculative cross-process local root promotes it
+        // and keeps `has_pending_subframe_loads()` true until `DidFinishLoad`.
+        let b_origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.test/").unwrap().origin(),
+            local: false,
+        };
+        tree.committing_on(
+            child,
+            spec_token,
+            42,
+            "https://b.test/",
+            b_origin,
+            SandboxFlags::NONE,
+            CrossOriginOpenerPolicy::UnsafeNone,
+        );
+        let replaced = tree
+            .did_commit_on(child, spec_token, 42, "https://b.test/")
+            .unwrap();
+        assert!(replaced.is_some());
+        assert!(tree.has_pending_subframe_loads());
+
+        // Another navigation id does not resolve it; matching id does.
+        tree.mark_navigation_loaded(99);
+        assert!(tree.has_pending_subframe_loads());
+        tree.mark_navigation_loaded(42);
+        assert!(!tree.has_pending_subframe_loads());
+
+        // A crashed child local root with an unfinished load does not block.
+        let c_origin = CommittedOrigin {
+            origin: url::Url::parse("https://c.test/").unwrap().origin(),
+            local: false,
+        };
+        tree.committing_on(
+            child,
+            spec_token,
+            43,
+            "https://c.test/",
+            c_origin,
+            SandboxFlags::NONE,
+            CrossOriginOpenerPolicy::UnsafeNone,
+        );
+        tree.did_commit_on(child, spec_token, 43, "https://c.test/")
+            .unwrap();
+        assert!(tree.has_pending_subframe_loads());
+        tree.host_mut(child).unwrap().crashed = true;
+        assert!(!tree.has_pending_subframe_loads());
+        let _ = grandchild;
     }
 }

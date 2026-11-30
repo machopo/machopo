@@ -77,6 +77,8 @@ impl OopifTab {
         let pump_log = Arc::clone(&viz_log);
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
+            let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> =
+                HashMap::new();
             let mut frame_time = 0.0;
             loop {
                 if begin_frames.wants_begin_frame() {
@@ -86,27 +88,42 @@ impl OopifTab {
                 match viz_rx.recv() {
                     Ok(VizMsg::FrameSink(sink, msg)) => {
                         begin_frames.did_receive(sink, &msg);
-                        let mut log = pump_log.lock().unwrap();
                         match msg {
                             CompositorFrameSinkMsg::SubmitCompositorFrame {
                                 local_surface_id,
                                 frame,
                             } => {
-                                log.latest_frames.insert(sink, (local_surface_id, frame));
-                                *log.frame_counts.entry(sink).or_default() += 1;
+                                let token = frame.metadata.frame_token;
+                                {
+                                    let mut log = pump_log.lock().unwrap();
+                                    log.latest_frames.insert(sink, (local_surface_id, frame));
+                                    *log.frame_counts.entry(sink).or_default() += 1;
+                                }
+                                if let Some(client) = clients.get(&sink) {
+                                    client.on_frame_token(token);
+                                }
                             }
                             CompositorFrameSinkMsg::SetNeedsBeginFrame(wants) => {
-                                log.needs_begin_frame.insert(sink, wants);
+                                pump_log
+                                    .lock()
+                                    .unwrap()
+                                    .needs_begin_frame
+                                    .insert(sink, wants);
                             }
                             _ => {}
                         }
                     }
                     Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
-                        begin_frames
-                            .add_client(sink, Box::new(move |args| observer.on_begin_frame(args)));
+                        let begin_frame = observer.clone();
+                        begin_frames.add_client(
+                            sink,
+                            Box::new(move |args| begin_frame.on_begin_frame(args)),
+                        );
+                        clients.insert(sink, observer);
                     }
                     Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
                         begin_frames.remove_client(sink);
+                        clients.remove(&sink);
                         let mut log = pump_log.lock().unwrap();
                         log.invalidated_sinks.insert(sink);
                         log.hierarchy
@@ -1813,4 +1830,349 @@ fn oopif_child_crash_revokes_hierarchy_paints_sad_frame_and_recovers_multi_proce
         })
     });
     tab.shutdown();
+}
+
+/// `WebContents::request_visual_state` holds `ContentsEvent::VisualStateReady`
+/// until Viz confirms `FrameTokenChanged` for every participating live
+/// unthrottled local root, converges parent/child `LocalSurfaceId` versions
+/// across nested `A -> B -> C` frames, skips throttled offscreen children
+/// without hanging, and recovers if a child crashes mid-request.
+#[test]
+fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
+    let srv_c = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: rgb(0, 0, 255); }</style>c",
+        ),
+    )]);
+    let c_url = srv_c.url_for_host("c.test", "/");
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(0, 255, 0); }}</style>\
+                 <iframe style='display: block; width: 100px; height: 60px; border: 0' src='{c_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_off = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: yellow; }</style>off",
+        ),
+    )]);
+    let off_url = srv_off.url_for_host("off.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(255, 0, 0); }}</style>\
+                 <iframe style='display: block; width: 200px; height: 120px; border: 0' src='{b_url}'></iframe>\
+                 <div style='height: 1500px'></div>\
+                 <iframe style='display: block; width: 120px; height: 80px; border: 0' src='{off_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    // Manual Viz pump so we can explicitly hold `FrameTokenChanged` for one
+    // sink and prove `ContentsEvent::VisualStateReady` waits for Viz.
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (events_tx, events_rx) = unbounded();
+    let mut hosts = RenderProcessHosts::new();
+    let mut contents = WebContents::new(
+        TabId(0),
+        &mut hosts,
+        RendererFlags {
+            test_fonts: true,
+            web_tests: false,
+            wait_for_all_pipeline_stages_before_draw: true,
+            automation: true,
+            user_agent: browser::user_agent(),
+            system_colors: gfx::SystemColors::DEFAULT,
+            num_raster_threads: None,
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: Default::default(),
+            new_content_rendering_delay: Duration::ZERO,
+        },
+        in_process_launcher(),
+        viz_tx.clone(),
+        None,
+        site_partition(),
+        Box::new(move |tab, ev| {
+            let _ = events_tx.send((tab, ev));
+        }),
+    )
+    .expect("tab starts");
+    contents.set_site_per_process(true);
+    let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
+        contents.frame_sink_id(),
+        contents.begin_frame_observer(),
+    ));
+    contents.resize(Size::new(400, 300), 1.0);
+    contents.navigate(&mut hosts, a_url);
+
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
+    let mut latest_frames: HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)> = HashMap::new();
+    let mut held_sink: Option<FrameSinkId> = None;
+    let mut held_tokens: Vec<(FrameSinkId, u64)> = Vec::new();
+    let mut ready_states: Vec<(u64, Option<u64>)> = Vec::new();
+    let mut frame_time = 0.0;
+
+    let pump = |contents: &mut WebContents,
+                hosts: &mut RenderProcessHosts,
+                begin_frames: &mut BeginFrameSource,
+                clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                latest_frames: &mut HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)>,
+                held_sink: Option<FrameSinkId>,
+                held_tokens: &mut Vec<(FrameSinkId, u64)>,
+                ready_states: &mut Vec<(u64, Option<u64>)>,
+                frame_time: &mut f64| {
+        while let Ok(msg) = viz_rx.try_recv() {
+            match msg {
+                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                    let bf = observer.clone();
+                    begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
+                    clients.insert(sink, observer);
+                }
+                VizMsg::InvalidateFrameSinkId(sink) => {
+                    begin_frames.remove_client(sink);
+                    clients.remove(&sink);
+                }
+                VizMsg::FrameSink(sink, msg) => {
+                    begin_frames.did_receive(sink, &msg);
+                    if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
+                        frame,
+                    } = msg
+                    {
+                        let token = frame.metadata.frame_token;
+                        latest_frames.insert(sink, (local_surface_id, frame));
+                        if held_sink == Some(sink) {
+                            held_tokens.push((sink, token));
+                        } else if let Some(client) = clients.get(&sink) {
+                            client.on_frame_token(token);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if begin_frames.wants_begin_frame() {
+            begin_frames.issue(*frame_time);
+            *frame_time += 1000.0 / 60.0;
+        }
+        if let Ok((_, event)) = events_rx.recv_timeout(Duration::from_millis(10)) {
+            match event {
+                ContentsEvent::Renderer {
+                    renderer,
+                    local_root,
+                    msg,
+                } => match hosts.route(renderer, local_root, &msg) {
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                        if contents.has_renderer(renderer) =>
+                    {
+                        contents.on_renderer_message_from(hosts, renderer, &msg);
+                    }
+                    HostRoute::Bad(_, reason) if contents.has_renderer(renderer) => {
+                        contents.received_bad_message_from(hosts, renderer, reason);
+                    }
+                    _ => {}
+                },
+                ContentsEvent::VisualStateReady {
+                    request_id,
+                    frame_token,
+                } => ready_states.push((request_id, frame_token)),
+                ContentsEvent::BadMessage { renderer, reason } => {
+                    if contents.has_renderer(renderer) {
+                        contents.received_bad_message_from(hosts, renderer, reason);
+                    }
+                }
+                event => contents.on_navigation_event(hosts, event),
+            }
+        }
+    };
+
+    // Wait until A, B, C, and offscreen `off.test` have all committed and
+    // finished loading (`!has_pending_subframe_loads()`).
+    let deadline = Instant::now() + TIMEOUT;
+    while {
+        let tree = contents.frame_tree();
+        let root = tree.root();
+        let children = tree.children(root);
+        let ready_tree = children.len() == 2
+            && !tree.children(children[0]).is_empty()
+            && !contents.has_pending_subframe_loads();
+        !ready_tree
+    } {
+        assert!(Instant::now() < deadline, "nested OOPIFs finish loading");
+        pump(
+            &mut contents,
+            &mut hosts,
+            &mut begin_frames,
+            &mut clients,
+            &mut latest_frames,
+            held_sink,
+            &mut held_tokens,
+            &mut ready_states,
+            &mut frame_time,
+        );
+    }
+
+    let root = contents.frame_tree().root();
+    let children = contents.frame_tree().children(root);
+    let node_b = children[0];
+    let node_off = children[1];
+    let node_c = contents.frame_tree().children(node_b)[0];
+    let sink_a = contents.frame_tree().frame_sink_id(root).unwrap();
+    let sink_b = contents.frame_tree().frame_sink_id(node_b).unwrap();
+    let sink_c = contents.frame_tree().frame_sink_id(node_c).unwrap();
+    assert!(contents.frame_tree().frame_sink_id(node_off).is_some());
+
+    // Hold `FrameTokenChanged` on sink_b while requesting visual state #101:
+    // the offscreen `off.test` child is throttled and must be skipped, while
+    // `VisualStateReady` must stay held until Viz confirms sink_b's token.
+    held_sink = Some(sink_b);
+    contents.request_visual_state(101);
+    let wait_until = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < wait_until || held_tokens.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "sink_b submits a frame while its FrameTokenChanged is held"
+        );
+        pump(
+            &mut contents,
+            &mut hosts,
+            &mut begin_frames,
+            &mut clients,
+            &mut latest_frames,
+            held_sink,
+            &mut held_tokens,
+            &mut ready_states,
+            &mut frame_time,
+        );
+        assert!(
+            ready_states.is_empty(),
+            "VisualStateReady must wait for Viz FrameTokenChanged on child sink_b"
+        );
+    }
+
+    // Release held `FrameTokenChanged` tokens for sink_b: now #101 must settle
+    // with converged parent/child LocalSurfaceIds across A -> B -> C.
+    held_sink = None;
+    for (sink, token) in held_tokens.drain(..) {
+        if let Some(client) = clients.get(&sink) {
+            client.on_frame_token(token);
+        }
+    }
+    while !ready_states.iter().any(|&(id, _)| id == 101) {
+        assert!(
+            Instant::now() < deadline,
+            "VisualStateReady #101 arrives once Viz confirms all tokens"
+        );
+        pump(
+            &mut contents,
+            &mut hosts,
+            &mut begin_frames,
+            &mut clients,
+            &mut latest_frames,
+            held_sink,
+            &mut held_tokens,
+            &mut ready_states,
+            &mut frame_time,
+        );
+    }
+    let (_, main_token) = ready_states
+        .iter()
+        .find(|&&(id, _)| id == 101)
+        .copied()
+        .unwrap();
+    assert!(main_token.is_some());
+    let (_, frame_a) = latest_frames.get(&sink_a).expect("A frame");
+    let (lsid_b, frame_b) = latest_frames.get(&sink_b).expect("B frame");
+    let (lsid_c, _) = latest_frames.get(&sink_c).expect("C frame");
+    let emb_a = embedded_surfaces(frame_a);
+    let emb_b = embedded_surfaces(frame_b);
+    assert!(
+        emb_a.iter().any(|(s, _)| *s
+            == SurfaceId {
+                frame_sink_id: sink_b,
+                local_surface_id: *lsid_b,
+            }),
+        "A's converged frame must embed B's exact LocalSurfaceId"
+    );
+    assert!(
+        emb_b.iter().any(|(s, _)| *s
+            == SurfaceId {
+                frame_sink_id: sink_c,
+                local_surface_id: *lsid_c,
+            }),
+        "B's converged frame must embed C's exact LocalSurfaceId"
+    );
+
+    // Crash B while visual state #102 is already in wave 2 waiting on B
+    // (after wave 1 already synced A into `synced_roots`): #102 must not hang,
+    // and `dirty_roots` must trigger a re-wave on A so its post-crash frame
+    // replaces crashed B with a sad frame before #102 completes.
+    let r_b = contents.frame_tree().renderer_id(node_b).unwrap();
+    held_sink = Some(sink_b);
+    held_tokens.clear();
+    contents.request_visual_state(102);
+    while held_tokens.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "wave 2 reaches sink_b after wave 1 synced A"
+        );
+        pump(
+            &mut contents,
+            &mut hosts,
+            &mut begin_frames,
+            &mut clients,
+            &mut latest_frames,
+            held_sink,
+            &mut held_tokens,
+            &mut ready_states,
+            &mut frame_time,
+        );
+    }
+    assert!(
+        !ready_states.iter().any(|&(id, _)| id == 102),
+        "#102 must still wait on sink_b before crash"
+    );
+    held_sink = None;
+    held_tokens.clear();
+    contents.received_bad_message_from(&mut hosts, r_b, BadMessageReason::Channel);
+    while !ready_states.iter().any(|&(id, _)| id == 102) {
+        assert!(
+            Instant::now() < deadline,
+            "VisualStateReady #102 completes cleanly when child B crashes mid-request"
+        );
+        pump(
+            &mut contents,
+            &mut hosts,
+            &mut begin_frames,
+            &mut clients,
+            &mut latest_frames,
+            held_sink,
+            &mut held_tokens,
+            &mut ready_states,
+            &mut frame_time,
+        );
+    }
+    let (_, frame_a_after) = latest_frames.get(&sink_a).expect("A frame after B crash");
+    assert!(
+        !embedded_surfaces(frame_a_after)
+            .iter()
+            .any(|(s, _)| s.frame_sink_id == sink_b),
+        "A's post-crash visual state frame must replace crashed B with a sad frame"
+    );
+
+    contents.shutdown(&mut hosts);
 }

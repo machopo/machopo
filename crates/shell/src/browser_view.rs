@@ -1679,8 +1679,13 @@ impl BrowserView {
                         // Forward main local-root messages plus frame commit
                         // updates (which carry explicit `LocalFrameToken`s);
                         // keep subframe local-root `DidFinishLoad` /
-                        // `ReftestWaitEnded` from resolving tab-level load waits.
-                        if is_main_root
+                        // `ReftestWaitEnded` from resolving tab-level load
+                        // waits, and fold raw `VisualStateReady` replies into
+                        // `ContentsEvent::VisualStateReady` once Viz confirms
+                        // every participating sink's frame token.
+                        if matches!(msg, RendererHostMsg::VisualStateReady { .. }) {
+                            Vec::new()
+                        } else if is_main_root
                             || matches!(
                                 msg,
                                 RendererHostMsg::DidCommitNavigation { .. }
@@ -1727,7 +1732,24 @@ impl BrowserView {
             }
             // For DevTools.
             ContentsEvent::NavigationStarted(_) => Vec::new(),
-            // A navigation's (or FirstFrame): its commit may be in another renderer.
+            // Aggregated visual state confirmed by Viz across all live
+            // unthrottled local roots: deliver to automation observers.
+            ContentsEvent::VisualStateReady {
+                request_id,
+                frame_token,
+            } => tab
+                .map(|tab| {
+                    vec![(
+                        tab,
+                        RendererHostMsg::VisualStateReady {
+                            request_id,
+                            frame_token,
+                        },
+                    )]
+                })
+                .unwrap_or_default(),
+            // A navigation's (or FirstFrame / FrameTokenChanged): its commit
+            // may be in another renderer.
             event => {
                 let Some(tab) = tab else {
                     return Vec::new();
