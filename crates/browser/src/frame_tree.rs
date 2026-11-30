@@ -14,9 +14,9 @@ use std::rc::Rc;
 
 use base::AtomicSequenceNumber;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
-use protocol::renderer::{FrameReplicationState, ReplicatedOrigin};
+use protocol::renderer::{FrameReplicationState, ReplicatedOrigin, VisualProperties};
 use protocol::sandbox::SandboxFlags;
-use protocol::viz::FrameSinkId;
+use protocol::viz::{FrameSinkId, SurfaceId};
 use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
 use site::{Site, SiteForCookies, StorageKey};
 
@@ -51,6 +51,10 @@ pub(crate) struct FrameHost {
     pub(crate) local_token: LocalFrameToken,
     pub(crate) local_root: LocalFrameToken,
     pub(crate) frame_sink_id: Option<FrameSinkId>,
+    /// Visual properties allocated by the browser for an out-of-process
+    /// subframe local root (including its 128-bit `EmbedToken` and
+    /// `parent_sequence_number`).
+    pub(crate) visual_properties: Option<VisualProperties>,
     pub(crate) crashed: bool,
 }
 
@@ -67,8 +71,21 @@ impl FrameHost {
             local_token: local_root,
             local_root,
             frame_sink_id: Some(frame_sink_id),
+            visual_properties: None,
             crashed: false,
         }
+    }
+
+    pub(crate) fn with_visual_properties(mut self, visual_properties: VisualProperties) -> Self {
+        self.visual_properties = Some(visual_properties);
+        self
+    }
+
+    pub(crate) fn surface_id(&self) -> Option<SurfaceId> {
+        Some(SurfaceId {
+            frame_sink_id: self.frame_sink_id?,
+            local_surface_id: self.visual_properties?.local_surface_id,
+        })
     }
 
     /// A same-process child frame hosted inside this host's `LocalRootWidget`.
@@ -79,6 +96,7 @@ impl FrameHost {
             local_token,
             local_root: self.local_root,
             frame_sink_id: None,
+            visual_properties: None,
             crashed: false,
         }
     }
@@ -102,9 +120,19 @@ impl FrameHost {
                 client_id: 1,
                 sink_id: 1,
             }),
+            visual_properties: None,
             crashed: false,
         }
     }
+}
+
+/// Latest CSS-space content-box geometry and visible intersection slice
+/// reported by the parent renderer for a cross-process child `<iframe>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChildReportedGeometry {
+    pub(crate) size: gfx::SizeF,
+    pub(crate) viewport_intersection: gfx::RectF,
+    pub(crate) visible: bool,
 }
 
 /// A remote proxy for a [`FrameTreeNode`] hosted inside another renderer
@@ -136,6 +164,10 @@ pub(crate) struct RemovedNode {
     pub(crate) speculative: Option<FrameHost>,
     pub(crate) proxies: HashMap<RendererId, RemoteFrameProxy>,
     pub(crate) pending_navigations: Vec<u64>,
+    /// The embedding ancestor local root's `(renderer_id, frame_sink_id)`
+    /// captured before detachment, so the caller can revoke embed authorization
+    /// and unregister Viz `FrameSinkHierarchy`.
+    pub(crate) parent_embedder: Option<(RendererId, FrameSinkId)>,
 }
 
 /// Converts a browser `url::Origin` into a serializable [`ReplicatedOrigin`].
@@ -225,6 +257,9 @@ struct FrameTreeNode {
     /// The load of the document last sent to commit, while its body still
     /// comes: it stops as another commits or the frame goes.
     document_load: Option<DocumentLoad>,
+    /// Latest parent-reported CSS geometry for this child frame when hosted
+    /// out-of-process.
+    child_reported_geometry: Option<ChildReportedGeometry>,
 }
 
 /// A navigation sent to commit: which host (`local_token`) it was sent to,
@@ -301,6 +336,7 @@ impl FrameTreeNode {
             committing: Vec::new(),
             navigation: None,
             document_load: None,
+            child_reported_geometry: None,
         }
     }
 
@@ -438,6 +474,12 @@ impl FrameTree {
     /// The renderer currently hosting `frame`'s active (`current`) document.
     pub fn renderer_id(&self, frame: FrameTreeNodeId) -> Option<RendererId> {
         self.host(frame).map(FrameHost::renderer_id)
+    }
+
+    /// The Viz `FrameSinkId` owned by `frame`'s active (`current`) host when
+    /// it is a local root.
+    pub fn frame_sink_id(&self, frame: FrameTreeNodeId) -> Option<FrameSinkId> {
+        self.host(frame).and_then(|host| host.frame_sink_id)
     }
 
     /// Whether `frame`'s active (`current`) host has crashed.
@@ -1503,29 +1545,85 @@ impl FrameTree {
         let Some(parent) = self.descendants.get(&frame).and_then(|node| node.parent) else {
             return Err(BadMessageReason::DetachUnknownFrame);
         };
+        let parent_embedder = self.local_root_sink_of(parent);
         if let Some(parent) = self.node_mut(parent) {
             parent.children.retain(|child| *child != frame);
         }
-        Ok(self.detach_nodes(vec![frame]))
+        Ok(self.detach_nodes(vec![(frame, parent_embedder)]))
     }
 
     /// Detaches every descendant below `frame` while keeping `frame` itself in
     /// the tree (used when `frame` promotes a cross-process speculative host or
     /// its child renderer crashes and nested descendants must be torn down).
     pub(crate) fn remove_children_of(&mut self, frame: FrameTreeNodeId) -> Vec<RemovedNode> {
+        let parent_embedder = self.local_root_sink_of(frame);
         let Some(children) = self
             .node_mut(frame)
             .map(|node| std::mem::take(&mut node.children))
         else {
             return Vec::new();
         };
-        self.detach_nodes(children)
+        let gone = children
+            .into_iter()
+            .map(|child| (child, parent_embedder))
+            .collect();
+        self.detach_nodes(gone)
     }
 
-    fn detach_nodes(&mut self, mut gone: Vec<FrameTreeNodeId>) -> Vec<RemovedNode> {
+    /// Walks up from `frame` to its enclosing local root and returns that local
+    /// root's `(renderer_id, frame_sink_id)`, if it currently holds a live Viz
+    /// sink.
+    pub(crate) fn local_root_sink_of(
+        &self,
+        mut frame: FrameTreeNodeId,
+    ) -> Option<(RendererId, FrameSinkId)> {
+        loop {
+            let node = self.node(frame)?;
+            if node.current.is_local_root() {
+                return Some((node.current.renderer_id(), node.current.frame_sink_id?));
+            }
+            frame = node.parent?;
+        }
+    }
+
+    pub(crate) fn child_reported_geometry(
+        &self,
+        frame: FrameTreeNodeId,
+    ) -> Option<ChildReportedGeometry> {
+        self.node(frame)?.child_reported_geometry
+    }
+
+    pub(crate) fn set_child_reported_geometry(
+        &mut self,
+        frame: FrameTreeNodeId,
+        geometry: Option<ChildReportedGeometry>,
+    ) {
+        if let Some(node) = self.node_mut(frame) {
+            node.child_reported_geometry = geometry;
+        }
+    }
+
+    pub(crate) fn speculative_host_mut(
+        &mut self,
+        frame: FrameTreeNodeId,
+    ) -> Option<&mut FrameHost> {
+        self.node_mut(frame)?.speculative.as_mut()
+    }
+
+    fn detach_nodes(
+        &mut self,
+        mut gone: Vec<(FrameTreeNodeId, Option<(RendererId, FrameSinkId)>)>,
+    ) -> Vec<RemovedNode> {
         let mut removed = Vec::new();
-        while let Some(at) = gone.pop() {
+        while let Some((at, parent_embedder)) = gone.pop() {
             if let Some(node) = self.descendants.remove(&at) {
+                let child_embedder = if node.current.is_local_root() {
+                    node.current
+                        .frame_sink_id
+                        .map(|sink| (node.current.renderer_id(), sink))
+                } else {
+                    parent_embedder
+                };
                 self.by_local.remove(&node.current.local_token);
                 if let Some(spec) = &node.speculative {
                     self.by_local.remove(&spec.local_token);
@@ -1541,12 +1639,17 @@ impl FrameTree {
                 if let Some(nav) = &node.navigation {
                     pending_navigations.push(nav.id);
                 }
-                gone.extend(node.children);
+                gone.extend(
+                    node.children
+                        .into_iter()
+                        .map(|child| (child, child_embedder)),
+                );
                 removed.push(RemovedNode {
                     current: node.current,
                     speculative: node.speculative,
                     proxies: node.proxies,
                     pending_navigations,
+                    parent_embedder,
                 });
             }
         }
@@ -2561,5 +2664,34 @@ mod tests {
             Some((child, 20))
         );
         assert_eq!(tree.navigation_of_begin_id(RendererId(3), 7), None);
+    }
+
+    #[test]
+    fn local_root_sink_of_walks_through_in_process_child_and_detach_records_parent_embedder() {
+        let (mut tree, root) = tree();
+        let root_sink = tree.frame_sink_id(root).expect("root sink");
+        let in_process_child = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        let grandchild = add(
+            &mut tree,
+            in_process_child,
+            2,
+            "",
+            false,
+            SandboxFlags::NONE,
+        )
+        .unwrap();
+
+        // In-process child has no own sink; `local_root_sink_of` walks up to root.
+        assert_eq!(tree.frame_sink_id(in_process_child), None);
+        assert_eq!(
+            tree.local_root_sink_of(in_process_child),
+            Some((RendererId(1), root_sink))
+        );
+
+        // Detaching the grandchild records the enclosing ancestor local root
+        // (root's sink) as its `parent_embedder`.
+        let removed = tree.remove_subtree(grandchild).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].parent_embedder, Some((RendererId(1), root_sink)));
     }
 }

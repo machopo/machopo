@@ -2,7 +2,8 @@
 //! per-frame `ProcessLock`, and dual-mode (in-process + multi-process OS PID)
 //! OOPIF end-to-end tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use browser::{
@@ -11,16 +12,20 @@ use browser::{
     StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use gfx::Size;
+use gfx::{Color, Size};
 use net::test_server::{Route, refused_port};
 use protocol::renderer::{
     BeginNavigationKind, RendererHostMsg, StorageKind, WindowOpenDisposition,
 };
 use protocol::sandbox::SandboxFlags;
-use protocol::viz::VizMsg;
+use protocol::viz::{
+    CompositorFrame, CompositorFrameSinkMsg, EmbedToken, FrameSinkId, LocalSurfaceId, Material,
+    SurfaceId, VizMsg,
+};
 use protocol::{FrameToken, LocalFrameToken, TabId};
 use serde_json::{Value, json};
 use viz::BeginFrameSource;
+use viz::surface_aggregator::{SurfaceAggregator, SurfaceManager};
 
 use crate::navigation::{SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, server, tab_launched};
 use crate::renderer_process::as_a_process;
@@ -42,6 +47,17 @@ fn site_partition() -> StoragePartition {
     .expect("storage partition starts")
 }
 
+/// Observed Viz state recorded by [`OopifTab`]'s multi-sink pump thread.
+#[derive(Default)]
+struct VizLog {
+    hierarchy: HashSet<(FrameSinkId, FrameSinkId)>,
+    unregistered_hierarchy: Vec<(FrameSinkId, FrameSinkId)>,
+    invalidated_sinks: HashSet<FrameSinkId>,
+    latest_frames: HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)>,
+    frame_counts: HashMap<FrameSinkId, usize>,
+    needs_begin_frame: HashMap<FrameSinkId, bool>,
+}
+
 /// Multi-sink Viz pump + single-tab harness supporting `--site-per-process`,
 /// DevTools `Runtime.evaluate`, and both in-process and multi-process modes.
 struct OopifTab {
@@ -49,6 +65,7 @@ struct OopifTab {
     hosts: RenderProcessHosts,
     events_rx: Receiver<(Option<TabId>, ContentsEvent)>,
     _viz_tx: Sender<VizMsg>,
+    viz_log: Arc<Mutex<VizLog>>,
     devtools_answers: HashMap<i64, Value>,
     next_cdp_id: i64,
 }
@@ -56,6 +73,8 @@ struct OopifTab {
 impl OopifTab {
     fn start(launcher: RendererLauncher, site_per_process: bool) -> Self {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+        let viz_log = Arc::new(Mutex::new(VizLog::default()));
+        let pump_log = Arc::clone(&viz_log);
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
             let mut frame_time = 0.0;
@@ -65,12 +84,42 @@ impl OopifTab {
                     frame_time += 1000.0 / 60.0;
                 }
                 match viz_rx.recv() {
-                    Ok(VizMsg::FrameSink(sink, msg)) => begin_frames.did_receive(sink, &msg),
+                    Ok(VizMsg::FrameSink(sink, msg)) => {
+                        begin_frames.did_receive(sink, &msg);
+                        let mut log = pump_log.lock().unwrap();
+                        match msg {
+                            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                                local_surface_id,
+                                frame,
+                            } => {
+                                log.latest_frames.insert(sink, (local_surface_id, frame));
+                                *log.frame_counts.entry(sink).or_default() += 1;
+                            }
+                            CompositorFrameSinkMsg::SetNeedsBeginFrame(wants) => {
+                                log.needs_begin_frame.insert(sink, wants);
+                            }
+                            _ => {}
+                        }
+                    }
                     Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
                         begin_frames
                             .add_client(sink, Box::new(move |args| observer.on_begin_frame(args)));
                     }
-                    Ok(VizMsg::InvalidateFrameSinkId(sink)) => begin_frames.remove_client(sink),
+                    Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
+                        begin_frames.remove_client(sink);
+                        let mut log = pump_log.lock().unwrap();
+                        log.invalidated_sinks.insert(sink);
+                        log.hierarchy
+                            .retain(|&(parent, child)| parent != sink && child != sink);
+                    }
+                    Ok(VizMsg::RegisterFrameSinkHierarchy { parent, child }) => {
+                        pump_log.lock().unwrap().hierarchy.insert((parent, child));
+                    }
+                    Ok(VizMsg::UnregisterFrameSinkHierarchy { parent, child }) => {
+                        let mut log = pump_log.lock().unwrap();
+                        log.hierarchy.remove(&(parent, child));
+                        log.unregistered_hierarchy.push((parent, child));
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -115,9 +164,14 @@ impl OopifTab {
             hosts,
             events_rx,
             _viz_tx: viz_tx,
+            viz_log,
             devtools_answers: HashMap::new(),
             next_cdp_id: 1,
         }
+    }
+
+    fn viz<R>(&self, f: impl FnOnce(&VizLog) -> R) -> R {
+        f(&self.viz_log.lock().unwrap())
     }
 
     fn navigate(&mut self, url: impl Into<String>) {
@@ -1244,5 +1298,519 @@ fn unlocked_about_blank_parent_isolates_cross_site_iframe() {
         "unlocked about:blank parent must not be locked to child's site"
     );
     assert_eq!(tab.hosts.len(), 2);
+    tab.shutdown();
+}
+
+fn embedded_surfaces(frame: &CompositorFrame) -> Vec<(SurfaceId, Option<SurfaceId>)> {
+    frame
+        .render_pass_list
+        .iter()
+        .flat_map(|pass| {
+            pass.quad_list
+                .iter()
+                .filter_map(|quad| match quad.material {
+                    Material::Surface {
+                        surface_id,
+                        fallback,
+                        ..
+                    } => Some((surface_id, fallback)),
+                    _ => None,
+                })
+        })
+        .collect()
+}
+
+fn run_oopif_compositing_and_resize(launcher: RendererLauncher) {
+    let srv = server(&[(
+        "/child",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: transparent; }</style><div style='width: 50px; height: 50px; background: rgb(0, 128, 0)'></div>",
+        ),
+    )]);
+    let b_url = srv.url_for_host("b.test", "/child");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0 }}</style>\
+                 <iframe id='f' style='display: block; width: 200px; height: 120px; border: 5px solid black' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = top_srv.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(launcher, true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_url.as_str()) && !tree.has_speculative(c))
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let parent_sink = tab.contents.frame_tree().frame_sink_id(root).unwrap();
+    let child_sink = tab.contents.frame_tree().frame_sink_id(child).unwrap();
+    assert_ne!(parent_sink, child_sink);
+
+    // Wait for Viz hierarchy, matching parent Material::Surface, and child's
+    // 200x120 transparent-root CompositorFrame with identical EmbedToken.
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            if !log.hierarchy.contains(&(parent_sink, child_sink)) {
+                return false;
+            }
+            let Some((_, parent_frame)) = log.latest_frames.get(&parent_sink) else {
+                return false;
+            };
+            let Some((child_lsid, child_frame)) = log.latest_frames.get(&child_sink) else {
+                return false;
+            };
+            let Some(child_pass) = child_frame.root_pass() else {
+                return false;
+            };
+            let surfaces = embedded_surfaces(parent_frame);
+            surfaces.len() == 1
+                && surfaces[0].0.frame_sink_id == child_sink
+                && surfaces[0].1.is_none()
+                && surfaces[0].0.local_surface_id == *child_lsid
+                && child_lsid.embed_token != EmbedToken::default()
+                && child_lsid.parent_sequence_number >= 1
+                && child_pass.output_rect.width == 200.0
+                && child_pass.output_rect.height == 120.0
+                && child_frame.metadata.root_background_color == Color::TRANSPARENT
+        })
+    });
+
+    // Verify Viz SurfaceAggregator cleanly aggregates parent + child frames
+    // under the registered hierarchy and EmbedToken.
+    let first_lsid = tab.viz(|log| {
+        let (parent_lsid, parent_frame) = log.latest_frames.get(&parent_sink).unwrap().clone();
+        let (child_lsid, child_frame) = log.latest_frames.get(&child_sink).unwrap().clone();
+        let mut manager = SurfaceManager::default();
+        manager.register_hierarchy(parent_sink, child_sink);
+        manager.submit(parent_sink, parent_lsid, parent_frame, HashMap::new());
+        manager.submit(child_sink, child_lsid, child_frame, HashMap::new());
+        let mut agg = SurfaceAggregator::default();
+        let aggregated = agg.aggregate(&manager, parent_sink).unwrap();
+        assert!(
+            aggregated.embedded.contains(&child_sink),
+            "child_sink must be tracked as embedded after aggregation"
+        );
+        assert!(
+            aggregated.render_pass_list.iter().all(|p| {
+                p.quad_list
+                    .iter()
+                    .all(|q| !matches!(q.material, Material::Surface { .. }))
+            }),
+            "all embedded surfaces must be resolved during aggregation"
+        );
+        child_lsid
+    });
+
+    // Resizing the iframe bumps parent_sequence_number while preserving
+    // EmbedToken, updates child output_rect to 300x180, and updates parent's
+    // embedded SurfaceId in place.
+    tab.eval_main("document.getElementById('f').style.width = '300px'; document.getElementById('f').style.height = '180px';");
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            let Some((_, parent_frame)) = log.latest_frames.get(&parent_sink) else {
+                return false;
+            };
+            let Some((child_lsid, child_frame)) = log.latest_frames.get(&child_sink) else {
+                return false;
+            };
+            let Some(child_pass) = child_frame.root_pass() else {
+                return false;
+            };
+            let surfaces = embedded_surfaces(parent_frame);
+            surfaces.len() == 1
+                && surfaces[0].0.frame_sink_id == child_sink
+                && surfaces[0].0.local_surface_id == *child_lsid
+                && child_lsid.embed_token == first_lsid.embed_token
+                && child_lsid.parent_sequence_number > first_lsid.parent_sequence_number
+                && child_pass.output_rect.width == 300.0
+                && child_pass.output_rect.height == 180.0
+        })
+    });
+
+    tab.shutdown();
+}
+
+#[test]
+fn oopif_compositing_embeds_child_surface_with_hierarchy_and_resize_in_process() {
+    run_oopif_compositing_and_resize(in_process_launcher());
+}
+
+#[test]
+fn oopif_compositing_embeds_child_surface_with_hierarchy_and_resize_multi_process() {
+    run_oopif_compositing_and_resize(as_a_process());
+}
+
+/// Nested `A -> B -> C` and same-site re-entry `A -> B -> A` establish 2-level
+/// Viz `FrameSinkHierarchy` chains and submit matching `Material::Surface`
+/// embeddings across all three local roots in real multi-process mode.
+#[test]
+fn oopif_nested_a_b_c_and_a_b_a_compositing_hierarchy_multi_process() {
+    let srv_c = server(&[(
+        "/leaf",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: blue; }</style>",
+        ),
+    )]);
+    let c_url = srv_c.url_for_host("c.test", "/leaf");
+    let srv_a_inner = server(&[(
+        "/inner",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: green; }</style>",
+        ),
+    )]);
+    let a_inner_url = srv_a_inner.url_for_host("a.test", "/inner");
+    let srv_b = server(&[(
+        "/mid",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0 }}</style>\
+                 <iframe style='display: block; width: 100px; height: 60px; border: 0' src='{c_url}'></iframe>\
+                 <iframe style='display: block; width: 100px; height: 60px; border: 0' src='{a_inner_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/mid");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0 }}</style>\
+                 <iframe style='display: block; width: 300px; height: 200px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(as_a_process(), true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let Some(&b) = tree.children(tree.root()).first() else {
+            return false;
+        };
+        let grandchildren = tree.children(b);
+        grandchildren.len() == 2
+            && grandchildren.iter().all(|&g| {
+                !tree.has_speculative(g)
+                    && matches!(
+                        tree.url(g),
+                        Some(u) if u == c_url.as_str() || u == a_inner_url.as_str()
+                    )
+            })
+    });
+    let root = tab.contents.frame_tree().root();
+    let b = tab.contents.frame_tree().children(root)[0];
+    let grandchildren = tab.contents.frame_tree().children(b);
+    let sink_a = tab.contents.frame_tree().frame_sink_id(root).unwrap();
+    let sink_b = tab.contents.frame_tree().frame_sink_id(b).unwrap();
+    let sink_g0 = tab
+        .contents
+        .frame_tree()
+        .frame_sink_id(grandchildren[0])
+        .unwrap();
+    let sink_g1 = tab
+        .contents
+        .frame_tree()
+        .frame_sink_id(grandchildren[1])
+        .unwrap();
+    assert_eq!(
+        tab.hosts.len(),
+        3,
+        "A (shared by root and inner A), B, and C"
+    );
+
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            log.hierarchy.contains(&(sink_a, sink_b))
+                && log.hierarchy.contains(&(sink_b, sink_g0))
+                && log.hierarchy.contains(&(sink_b, sink_g1))
+                && log.latest_frames.get(&sink_b).is_some_and(|(_, fb)| {
+                    let s = embedded_surfaces(fb);
+                    s.iter().any(|(id, _)| id.frame_sink_id == sink_g0)
+                        && s.iter().any(|(id, _)| id.frame_sink_id == sink_g1)
+                })
+                && log.latest_frames.get(&sink_g0).is_some_and(|(_, f)| {
+                    f.root_pass().is_some_and(|p| {
+                        p.output_rect.width == 100.0 && p.output_rect.height == 60.0
+                    })
+                })
+                && log.latest_frames.get(&sink_g1).is_some_and(|(_, f)| {
+                    f.root_pass().is_some_and(|p| {
+                        p.output_rect.width == 100.0 && p.output_rect.height == 60.0
+                    })
+                })
+        })
+    });
+    tab.shutdown();
+}
+
+fn run_oopif_offscreen_throttling(launcher: RendererLauncher) {
+    let srv_b = server(&[
+        (
+            "/offscreen",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html, body { margin: 0; background: orange; }</style>\
+                 <script>\
+                   setTimeout(() => { fetch('/timer-fired'); }, 10);\
+                   function raf() { requestAnimationFrame(raf); }\
+                   requestAnimationFrame(raf);\
+                 </script>",
+            ),
+        ),
+        ("/timer-fired", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv_b.url_for_host("b.test", "/offscreen");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0 }}</style>\
+                 <div style='height: 2000px'></div>\
+                 <iframe id='f' style='display: block; width: 200px; height: 150px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(launcher, true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_url.as_str()) && !tree.has_speculative(c))
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let child_sink = tab.contents.frame_tree().frame_sink_id(child).unwrap();
+
+    // Offscreen child pauses BeginFrame (SetNeedsBeginFrame(false)) while its
+    // DOM timer still fires normally.
+    tab.wait_for(|tab| {
+        srv_b.requests().iter().any(|r| r.target == "/timer-fired")
+            && tab.viz(|log| log.needs_begin_frame.get(&child_sink) == Some(&false))
+    });
+    let frames_before_scroll =
+        tab.viz(|log| log.frame_counts.get(&child_sink).copied().unwrap_or(0));
+
+    // Scrolling the parent brings the iframe into the 480px viewport: child
+    // unthrottles, resumes BeginFrame, and submits a 200x150 frame.
+    tab.eval_main("window.scrollTo(0, 1900);");
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            log.needs_begin_frame.get(&child_sink) == Some(&true)
+                && log.frame_counts.get(&child_sink).copied().unwrap_or(0) > frames_before_scroll
+                && log.latest_frames.get(&child_sink).is_some_and(|(_, f)| {
+                    f.root_pass().is_some_and(|p| {
+                        p.output_rect.width == 200.0 && p.output_rect.height == 150.0
+                    })
+                })
+        })
+    });
+    tab.shutdown();
+}
+
+#[test]
+fn oopif_offscreen_throttling_pauses_begin_frame_and_scroll_in_resumes_in_process() {
+    run_oopif_offscreen_throttling(in_process_launcher());
+}
+
+#[test]
+fn oopif_offscreen_throttling_pauses_begin_frame_and_scroll_in_resumes_multi_process() {
+    run_oopif_offscreen_throttling(as_a_process());
+}
+
+/// A cross-process subframe swap (`Remote -> Remote`) immediately unregisters
+/// and invalidates the old child sink without cross-origin fallback content,
+/// registers the new child sink hierarchy, and updates the parent's surface.
+#[test]
+fn oopif_remote_to_remote_swap_revokes_old_sink_and_hierarchy_immediately() {
+    let srv_b = server(&[(
+        "/b",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>body { background: red; }</style>",
+        ),
+    )]);
+    let srv_c = server(&[(
+        "/c",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>body { background: blue; }</style>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/b");
+    let c_url = srv_c.url_for_host("c.test", "/c");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0 }}</style>\
+                 <iframe id='f' style='display: block; width: 180px; height: 100px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(as_a_process(), true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_url.as_str()) && !tree.has_speculative(c))
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let parent_sink = tab.contents.frame_tree().frame_sink_id(root).unwrap();
+    let sink_b = tab.contents.frame_tree().frame_sink_id(child).unwrap();
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            log.hierarchy.contains(&(parent_sink, sink_b))
+                && log.latest_frames.contains_key(&sink_b)
+        })
+    });
+
+    // Navigate the remote iframe to c.test (`Remote -> Remote`).
+    tab.eval_main(&format!("document.getElementById('f').src = '{c_url}';"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(c_url.as_str()) && !tree.has_speculative(child)
+    });
+    let sink_c = tab.contents.frame_tree().frame_sink_id(child).unwrap();
+    assert_ne!(sink_b, sink_c);
+
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            !log.hierarchy.contains(&(parent_sink, sink_b))
+                && log.unregistered_hierarchy.contains(&(parent_sink, sink_b))
+                && log.invalidated_sinks.contains(&sink_b)
+                && log.hierarchy.contains(&(parent_sink, sink_c))
+                && log.latest_frames.get(&parent_sink).is_some_and(|(_, f)| {
+                    let s = embedded_surfaces(f);
+                    s.len() == 1 && s[0].0.frame_sink_id == sink_c && s[0].1.is_none()
+                })
+                && log.latest_frames.get(&sink_c).is_some_and(|(_, f)| {
+                    f.root_pass().is_some_and(|p| {
+                        p.output_rect.width == 180.0 && p.output_rect.height == 100.0
+                    })
+                })
+        })
+    });
+    tab.shutdown();
+}
+
+/// Crashing an OOPIF revokes its hierarchy and sink, causes the live parent to
+/// stop embedding it (painting the local sad frame instead), and navigating the
+/// crashed iframe to another site restores live `Material::Surface` embedding.
+#[test]
+fn oopif_child_crash_revokes_hierarchy_paints_sad_frame_and_recovers_multi_process() {
+    let srv_b = server(&[(
+        "/b",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>body { background: red; }</style>",
+        ),
+    )]);
+    let srv_c = server(&[(
+        "/c",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>body { background: lime; }</style>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/b");
+    let c_url = srv_c.url_for_host("c.test", "/c");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0 }}</style>\
+                 <iframe id='f' style='display: block; width: 160px; height: 120px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(as_a_process(), true);
+    tab.navigate(a_url);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root())
+            .first()
+            .is_some_and(|&c| tree.url(c) == Some(b_url.as_str()) && !tree.has_speculative(c))
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let parent_sink = tab.contents.frame_tree().frame_sink_id(root).unwrap();
+    let sink_b = tab.contents.frame_tree().frame_sink_id(child).unwrap();
+    let r_b = tab.contents.frame_tree().renderer_id(child).unwrap();
+
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            log.latest_frames
+                .get(&parent_sink)
+                .is_some_and(|(_, f)| embedded_surfaces(f).len() == 1)
+        })
+    });
+
+    // Kill the child process: parent stays alive, hierarchy is revoked, and
+    // parent submits a new frame with zero Material::Surface quads (sad frame).
+    tab.contents
+        .received_bad_message_from(&mut tab.hosts, r_b, BadMessageReason::Channel);
+    assert!(tab.contents.frame_tree().is_crashed(child));
+    assert!(!tab.contents.is_crashed());
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            !log.hierarchy.contains(&(parent_sink, sink_b))
+                && log.unregistered_hierarchy.contains(&(parent_sink, sink_b))
+                && log.invalidated_sinks.contains(&sink_b)
+                && log
+                    .latest_frames
+                    .get(&parent_sink)
+                    .is_some_and(|(_, f)| embedded_surfaces(f).is_empty())
+        })
+    });
+
+    // Recover by navigating the crashed iframe to c.test.
+    tab.eval_main(&format!("document.getElementById('f').src = '{c_url}';"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        !tree.is_crashed(child)
+            && tree.url(child) == Some(c_url.as_str())
+            && !tree.has_speculative(child)
+    });
+    let sink_c = tab.contents.frame_tree().frame_sink_id(child).unwrap();
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            log.hierarchy.contains(&(parent_sink, sink_c))
+                && log.latest_frames.get(&parent_sink).is_some_and(|(_, f)| {
+                    let s = embedded_surfaces(f);
+                    s.len() == 1 && s[0].0.frame_sink_id == sink_c
+                })
+                && log.latest_frames.get(&sink_c).is_some_and(|(_, f)| {
+                    f.root_pass().is_some_and(|p| {
+                        p.output_rect.width == 160.0 && p.output_rect.height == 120.0
+                    })
+                })
+        })
+    });
     tab.shutdown();
 }

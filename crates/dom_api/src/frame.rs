@@ -14,6 +14,7 @@
 use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, TargetRoot, names};
 
 pub use protocol::renderer::{FrameReplicationState, ReplicatedOrigin};
+pub use protocol::viz::SurfaceId;
 pub use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
 
 use crate::ScriptHost;

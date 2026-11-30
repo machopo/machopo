@@ -12,13 +12,14 @@ use std::sync::Arc;
 use compositor::{
     ClipNode, ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerId, LayerProperties,
     PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId, ScrollTreeNode,
-    StickyPositionConstraint, StickyRegions, TextureLayer, TransformNode, TransformNodeId,
+    StickyPositionConstraint, StickyRegions, SurfaceLayer, TextureLayer, TransformNode,
+    TransformNodeId,
 };
 use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::{Color, SizeF};
 use layout::{StickyConstraints, StickyKey};
 use paint::{PaintArtifact, PaintedLayer};
-use protocol::viz::BlendMode;
+use protocol::viz::{BlendMode, SurfaceId};
 
 /// Which layer is which from one paint to the next: what moves it (its
 /// container and sticky box, or none for the document's own) and how many
@@ -46,6 +47,9 @@ pub(crate) struct PaintArtifactCompositor {
     /// The canvases that are layers, by element: each keeps its layer's id
     /// while it is one.
     canvases: HashMap<gfx::NodeId, LayerId>,
+    /// The remote frames that are surface layers, by `<iframe>` element: each
+    /// keeps its layer's id while it is one.
+    remote_frames: HashMap<gfx::NodeId, LayerId>,
     /// The biggest canvas that is a layer of its own: the texture Viz
     /// takes (smaller in tests).
     max_texture_size: u32,
@@ -64,6 +68,7 @@ impl Default for PaintArtifactCompositor {
         Self {
             layers: HashMap::new(),
             canvases: HashMap::new(),
+            remote_frames: HashMap::new(),
             max_texture_size: protocol::viz::MAX_TEXTURE_SIZE,
             masks: HashMap::new(),
         }
@@ -73,6 +78,10 @@ impl Default for PaintArtifactCompositor {
 /// A canvas's bitmap as a layer shows it: its snapshot, and whether it is
 /// opaque (`alpha: false`); `None` if it shows nothing.
 pub(crate) type CanvasSnapshot<'a> = &'a dyn Fn(gfx::NodeId) -> Option<(gfx::ImageData, bool)>;
+
+/// An attached remote `<iframe>`'s Viz [`SurfaceId`], or `None` if no live
+/// surface is currently bound.
+pub(crate) type RemoteFrameSurface<'a> = &'a dyn Fn(gfx::NodeId) -> Option<SurfaceId>;
 
 impl PaintArtifactCompositor {
     /// The layers of `artifact` (painted with the composited containers
@@ -99,7 +108,9 @@ impl PaintArtifactCompositor {
         region: &paint::ScrollHitTestRegion,
         attribution: &paint::FrameAttributionRegion,
         sticky: &StickyBoxes,
+        is_main_frame: bool,
         canvases: CanvasSnapshot<'_>,
+        remote_frames: RemoteFrameSurface<'_>,
     ) -> (Vec<Layer>, PropertyTrees) {
         let pending =
             paint::layerize_with(artifact, trees, document, self.max_texture_size, composited);
@@ -111,6 +122,7 @@ impl PaintArtifactCompositor {
         let mut seen: HashMap<(Option<gfx::NodeId>, Option<StickyKey>), usize> = HashMap::new();
         let mut last = std::mem::take(&mut self.layers);
         let mut last_canvases = std::mem::take(&mut self.canvases);
+        let mut last_remote_frames = std::mem::take(&mut self.remote_frames);
         let mut last_masks = std::mem::take(&mut self.masks);
         let mut layers = Vec::with_capacity(pending.len());
         for (index, layer) in pending.iter().enumerate() {
@@ -135,6 +147,21 @@ impl PaintArtifactCompositor {
                         bounds: SizeF::new(bounds.width, bounds.height),
                         snapshot,
                         contents_opaque: opaque,
+                        properties,
+                    }));
+                }
+                if let Some(remote) = layer.remote_frame {
+                    let surface_id = remote_frames(remote.element)?;
+                    let id = last_remote_frames
+                        .remove(&remote.element)
+                        .unwrap_or_else(LayerId::next);
+                    self.remote_frames.insert(remote.element, id);
+                    return Some(Layer::Surface(SurfaceLayer {
+                        id,
+                        bounds: SizeF::new(bounds.width, bounds.height),
+                        surface_id,
+                        fallback_surface_id: None,
+                        background_color: Color::TRANSPARENT,
                         properties,
                     }));
                 }
@@ -177,10 +204,15 @@ impl PaintArtifactCompositor {
                     invalidation,
                     bounds: SizeF::new(bounds.width, bounds.height),
                     display_list,
-                    // Only the bottom layer has the document's background;
-                    // the others show what is under them.
-                    contents_opaque: first,
-                    background_color: Color::WHITE,
+                    // Only a main frame's bottom layer has an opaque white
+                    // document canvas; an out-of-process subframe root stays
+                    // transparent so the embedder's background shows through.
+                    contents_opaque: first && is_main_frame,
+                    background_color: if is_main_frame {
+                        Color::WHITE
+                    } else {
+                        Color::TRANSPARENT
+                    },
                     properties,
                 }))
             })();
@@ -289,6 +321,12 @@ impl PaintArtifactCompositor {
     /// The layer the canvas `element` is, if the last update made it one.
     pub(crate) fn canvas_layer(&self, element: gfx::NodeId) -> Option<LayerId> {
         self.canvases.get(&element).copied()
+    }
+
+    /// The surface layer the remote `<iframe>` `element` is, if the last
+    /// update made it one.
+    pub(crate) fn remote_frame_layer(&self, element: gfx::NodeId) -> Option<LayerId> {
+        self.remote_frames.get(&element).copied()
     }
 }
 
@@ -781,7 +819,9 @@ mod tests {
             &region,
             &attribution,
             &sticky,
+            true,
             canvases,
+            &|_| None,
         )
     }
 
@@ -1250,5 +1290,139 @@ mod tests {
             [gfx::RectF::new(-1.0, 89.0, 52.0, 42.0)]
         );
         assert!(inner_regions.main_thread_scroll_hit_test_region.is_empty());
+    }
+
+    #[test]
+    fn subframe_root_is_transparent_and_remote_frame_becomes_surface_layer() {
+        struct RemotePainted {
+            owner: gfx::NodeId,
+        }
+        impl paint::BackgroundImages for RemotePainted {
+            fn image(&self, _: &str) -> Option<(gfx::ImageData, gfx::Size)> {
+                None
+            }
+            fn remote_frame(&self, element: gfx::NodeId) -> Option<paint::RemoteFramePaint> {
+                (element == self.owner).then_some(paint::RemoteFramePaint::Live)
+            }
+        }
+
+        let html = "<style>html, body { margin: 0 }</style>
+             <iframe style='display: block; width: 120px; height: 80px; border: 0'></iframe>";
+        let (mut tree, _) = crate::testing::box_tree(html);
+        let viewport = SizeF::new(400.0, 300.0);
+        let view = Arc::new(tree.layout(viewport));
+        let size = layout::document_size(&view);
+        let iframe = {
+            fn find_iframe(fragment: &layout::BoxFragment) -> Option<gfx::NodeId> {
+                if fragment.object_rect.is_some() {
+                    return fragment.node;
+                }
+                fragment
+                    .children
+                    .iter()
+                    .find_map(|c| find_iframe(&c.fragment))
+            }
+            find_iframe(&view).expect("iframe node")
+        };
+        let stuck = layout::StickyState::default();
+        let sticky = StickyBoxes::default();
+        let pre = paint::pre_paint_frame_tree(
+            &view,
+            &Default::default(),
+            &stuck,
+            &Default::default(),
+            1.0,
+            gfx::PointF::new(0.0, 0.0),
+            None,
+        );
+        let composited = paint::composited_scrollers(&pre.trees);
+        let artifact = Arc::new(paint::paint(
+            &view,
+            &pre,
+            size,
+            &RemotePainted { owner: iframe },
+        ));
+        let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
+        let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
+        let surface_id = SurfaceId {
+            frame_sink_id: protocol::viz::FrameSinkId {
+                client_id: 9,
+                sink_id: 2,
+            },
+            local_surface_id: protocol::viz::LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: protocol::viz::EmbedToken([0x33; 16]),
+            },
+        };
+
+        // Subframe root (`is_main_frame = false`) paints onto a transparent
+        // canvas and emits a `Layer::Surface` for the remote iframe.
+        let mut compositor = PaintArtifactCompositor::default();
+        let (layers, _) = compositor.update(
+            &artifact,
+            &pre.trees,
+            size,
+            &composited,
+            &region,
+            &attribution,
+            &sticky,
+            false,
+            &|_| None,
+            &|node| (node == iframe).then_some(surface_id),
+        );
+        let pic = layers
+            .iter()
+            .find_map(|l| match l {
+                Layer::Picture(p) => Some(p),
+                _ => None,
+            })
+            .expect("subframe root picture layer");
+        assert!(!pic.contents_opaque);
+        assert_eq!(pic.background_color, Color::TRANSPARENT);
+
+        let surface = layers
+            .iter()
+            .find_map(|l| match l {
+                Layer::Surface(s) => Some(s),
+                _ => None,
+            })
+            .expect("remote iframe surface layer");
+        assert_eq!(surface.surface_id, surface_id);
+        assert_eq!(surface.bounds, SizeF::new(120.0, 80.0));
+        assert_eq!(compositor.remote_frame_layer(iframe), Some(surface.id));
+
+        // Stable `LayerId` across a second update; main frame (`is_main_frame =
+        // true`) has an opaque white root layer.
+        let first_id = surface.id;
+        let (layers2, _) = compositor.update(
+            &artifact,
+            &pre.trees,
+            size,
+            &composited,
+            &region,
+            &attribution,
+            &sticky,
+            true,
+            &|_| None,
+            &|node| (node == iframe).then_some(surface_id),
+        );
+        let pic2 = layers2
+            .iter()
+            .find_map(|l| match l {
+                Layer::Picture(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(pic2.contents_opaque);
+        assert_eq!(pic2.background_color, Color::WHITE);
+        let surface2 = layers2
+            .iter()
+            .find_map(|l| match l {
+                Layer::Surface(s) => Some(s),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(surface2.id, first_id);
     }
 }

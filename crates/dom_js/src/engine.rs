@@ -558,6 +558,21 @@ impl ScriptEngine for V8Engine {
         self.state().frames.mark_remote_crashed(remote)
     }
 
+    fn set_remote_frame_surface(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        surface_id: Option<dom_api::SurfaceId>,
+    ) -> bool {
+        self.state().frames.set_remote_surface(remote, surface_id)
+    }
+
+    fn remote_frames_of_local_root(
+        &mut self,
+        root: FrameId,
+    ) -> Vec<dom_api::RemoteFrameAttachment> {
+        self.state().frames.remote_frames_of_local_root(root)
+    }
+
     fn remote_frame_info(
         &mut self,
         remote: dom_api::RemoteFrameToken,

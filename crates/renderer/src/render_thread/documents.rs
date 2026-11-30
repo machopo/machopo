@@ -300,7 +300,11 @@ pub(super) fn update_lifecycle_and_layers(
     }
     let host = &mut widget.layer_tree_host;
     host.set_scroll_offsets(view.compositor_scroll_offsets());
-    host.set_background_color(gfx::Color::WHITE);
+    host.set_background_color(if view.is_main_frame() {
+        gfx::Color::WHITE
+    } else {
+        gfx::Color::TRANSPARENT
+    });
     // The compositor's position, from the document's start: the offset and
     // the scroll origin (cc's scroll position).
     let (offset, origin) = (view.viewport_scroll_offset(), view.viewport_scroll_origin());
@@ -487,12 +491,13 @@ impl ActiveRoot<'_> {
                 cx.set_reloaded_past_cache(document.get(cx.gc));
             }
         });
-        let view = FrameView::new(
+        let mut view = FrameView::new(
             document.clone(),
             node,
             document_id,
             self.thread.system_colors,
         );
+        view.set_is_main_frame(self.root.is_main_frame);
         let mut lr = engine.local_root(top).expect("local root");
         match lr
             .dom_and_layout()
@@ -563,12 +568,13 @@ impl ActiveRoot<'_> {
         };
         let node = engine.dom_mut().read(|cx| cx.node_id(document.get(cx.gc)));
         let document_id = crate::frame_view::next_document_id();
-        let view = FrameView::new(
+        let mut view = FrameView::new(
             document.clone(),
             node,
             document_id,
             self.thread.system_colors,
         );
+        view.set_is_main_frame(self.root.is_main_frame);
         let Some(mut lr) = engine.local_root(top) else {
             return;
         };
@@ -741,6 +747,7 @@ impl ActiveRoot<'_> {
         // The old local child frame no longer delays its parent's `load`.
         self.finish_loads();
         self.root.frames_changed = true;
+        self.synchronize_child_visual_properties();
         self.request_main_frame();
     }
 
@@ -758,6 +765,7 @@ impl ActiveRoot<'_> {
         }) else {
             return;
         };
+        self.root.last_sent_child_visuals.remove(&remote);
         self.root.frames_changed = true;
         self.request_main_frame();
     }
@@ -2310,7 +2318,11 @@ impl ActiveRoot<'_> {
             compositor::PropertyTrees::default(),
         );
         host.set_scroll_offsets(compositor::ScrollOffsets::default());
-        host.set_background_color(gfx::Color::WHITE);
+        host.set_background_color(if self.root.is_main_frame {
+            gfx::Color::WHITE
+        } else {
+            gfx::Color::TRANSPARENT
+        });
         host.set_root_scroll_offset(gfx::PointF::new(0.0, 0.0));
         host.set_root_scroll_origin(gfx::PointF::new(0.0, 0.0));
         host.set_document_id(view.document_id());
@@ -3017,12 +3029,19 @@ impl ActiveRoot<'_> {
         // their sheets: a frame's document committed since the last frame
         // is one of them already.
         let frames = self.root.css_agent.on().then(|| self.dom_frames());
+        let remote_attachments = self
+            .engine
+            .as_mut()
+            .zip(self.root.root_frame)
+            .map(|(engine, root)| engine.remote_frames_of_local_root(root))
+            .unwrap_or_default();
         let (Some((dom, frame)), Some(next)) = (
             engine_frame(self.engine, self.root.root_frame),
             self.root.render_frames.top_document_mut(),
         ) else {
             return false;
         };
+        frame.view.sync_remote_frames(&remote_attachments);
         (next.rendered_version, next.rendered_canvas_draws) =
             dom.read(|cx| (cx.tree_version(), cx.canvas_draws_version()));
         update_lifecycle_and_layers(
@@ -3146,8 +3165,86 @@ impl ActiveRoot<'_> {
                 self.post_intersections(due);
             }
         }
+        self.synchronize_child_visual_properties();
         self.recompute_under_mouse();
         true
+    }
+
+    /// Computes content-box geometry and visible intersection slices for all
+    /// attached remote child `<iframe>`s in this local root and sends
+    /// `RendererHostMsg::SynchronizeChildVisualProperties` for each child whose
+    /// geometry, visibility, viewport-entry state, or scroll intersection
+    /// shifted past the debounce threshold (`blink::RemoteFrameView::
+    /// PropagateFrameRects`).
+    pub(super) fn synchronize_child_visual_properties(&mut self) {
+        let remotes = self
+            .engine
+            .as_mut()
+            .zip(self.root.root_frame)
+            .map(|(engine, root)| engine.remote_frames_of_local_root(root))
+            .unwrap_or_default();
+        self.root
+            .last_sent_child_visuals
+            .retain(|token, _| remotes.iter().any(|rf| rf.token == *token));
+        if remotes.is_empty() {
+            return;
+        }
+        let parent_intersection_css = if self.root.visual_properties.throttled {
+            Some(gfx::RectF::default())
+        } else {
+            self.root
+                .visual_properties
+                .viewport_intersection
+                .map(|phys| {
+                    let dsf = self
+                        .root
+                        .visual_properties
+                        .device_scale_factor
+                        .max(f32::EPSILON);
+                    gfx::RectF::new(
+                        phys.x / dsf,
+                        phys.y / dsf,
+                        phys.width / dsf,
+                        phys.height / dsf,
+                    )
+                })
+        };
+        let owners: Vec<dom::NodeId> = remotes.iter().map(|rf| rf.owner).collect();
+        let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
+            return;
+        };
+        let Some(geometries) = frame
+            .view
+            .remote_frame_geometries(parent_intersection_css, &owners)
+        else {
+            return;
+        };
+        for (attachment, geom) in remotes.iter().zip(geometries) {
+            let now = super::SentChildVisualProperties {
+                size: geom.size,
+                viewport_intersection: geom.viewport_intersection,
+                visible: geom.visible,
+            };
+            let last = self
+                .root
+                .last_sent_child_visuals
+                .get(&attachment.token)
+                .copied();
+            if super::should_send_child_visual_properties(last, now) {
+                self.root
+                    .last_sent_child_visuals
+                    .insert(attachment.token, now);
+                let _ =
+                    self.root
+                        .to_browser
+                        .send(RendererHostMsg::SynchronizeChildVisualProperties {
+                            remote: attachment.token,
+                            size: now.size,
+                            viewport_intersection: now.viewport_intersection,
+                            visible: now.visible,
+                        });
+            }
+        }
     }
 
     /// `run_scroll_steps` for the DOM's documents (HTML's "run the

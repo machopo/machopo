@@ -264,6 +264,11 @@ impl Window {
                 self.view.on_contents_event(tab, event);
             }
         }
+        // `self.pixel` draws any frame that arrived since the last iteration,
+        // which may have queued `FirstFrame` on `self.host`.
+        while let Ok((tab, event)) = self.host.try_recv() {
+            self.view.on_contents_event(tab, event);
+        }
     }
 
     /// Hands the renderer's messages to the view until `done` picks one,

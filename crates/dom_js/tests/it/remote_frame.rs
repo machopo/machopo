@@ -842,3 +842,109 @@ fn subframe_local_root_is_distinct_from_main_frame() {
         ]
     );
 }
+
+#[test]
+fn remote_frame_surface_id_updates_and_clears_on_crash() {
+    let mut engine = V8Engine::new(EngineSettings::default());
+    let page = engine.create_page();
+    let main_tok = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, main_tok, DevToolsFrameToken(main_tok.0));
+    let client = RecordingClient::default();
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_frame_client(Box::new(client.clone()));
+    let url = "https://a.test/";
+    let _doc = commit_html(&mut engine, root, url);
+    run_in(
+        &mut engine,
+        root,
+        url,
+        "const f = document.createElement('iframe'); f.id = 'f'; document.body.appendChild(f);",
+    );
+    let children = engine.child_frames(root);
+    assert_eq!(children.len(), 1);
+    let child_token = engine.frame_token(children[0]).unwrap();
+    let owner = engine
+        .frame_parent(children[0])
+        .map(|(_, owner)| engine.dom_mut().read(|cx| cx.node_id(owner.get(cx.gc))))
+        .unwrap();
+
+    let remote = RemoteFrameToken([0x42; 16]);
+    assert!(
+        engine
+            .swap_local_to_remote(child_token, remote, FrameReplicationState::default())
+            .is_some()
+    );
+    assert_eq!(
+        engine.remote_frames_of_local_root(root),
+        vec![dom_api::RemoteFrameAttachment {
+            token: remote,
+            owner,
+            surface_id: None,
+            crashed: false,
+        }]
+    );
+
+    let surface_a = dom_api::SurfaceId {
+        frame_sink_id: protocol::viz::FrameSinkId {
+            client_id: 7,
+            sink_id: 2,
+        },
+        local_surface_id: protocol::viz::LocalSurfaceId {
+            parent_sequence_number: 1,
+            child_sequence_number: 0,
+            embed_token: protocol::viz::EmbedToken([0xAA; 16]),
+        },
+    };
+    assert!(engine.set_remote_frame_surface(remote, Some(surface_a)));
+    assert_eq!(
+        engine.remote_frame_info(remote).unwrap().surface_id,
+        Some(surface_a)
+    );
+    assert_eq!(
+        engine.remote_frames_of_local_root(root),
+        vec![dom_api::RemoteFrameAttachment {
+            token: remote,
+            owner,
+            surface_id: Some(surface_a),
+            crashed: false,
+        }]
+    );
+
+    // Crashing clears the bound surface and marks crashed = true.
+    assert!(engine.child_frame_crashed(remote));
+    assert_eq!(
+        engine.remote_frames_of_local_root(root),
+        vec![dom_api::RemoteFrameAttachment {
+            token: remote,
+            owner,
+            surface_id: None,
+            crashed: true,
+        }]
+    );
+
+    // Binding a fresh surface after recovery clears crashed = false.
+    let surface_b = dom_api::SurfaceId {
+        frame_sink_id: protocol::viz::FrameSinkId {
+            client_id: 8,
+            sink_id: 1,
+        },
+        local_surface_id: protocol::viz::LocalSurfaceId {
+            parent_sequence_number: 1,
+            child_sequence_number: 0,
+            embed_token: protocol::viz::EmbedToken([0xBB; 16]),
+        },
+    };
+    assert!(engine.set_remote_frame_surface(remote, Some(surface_b)));
+    assert_eq!(
+        engine.remote_frames_of_local_root(root),
+        vec![dom_api::RemoteFrameAttachment {
+            token: remote,
+            owner,
+            surface_id: Some(surface_b),
+            crashed: false,
+        }]
+    );
+    assert!(!engine.set_remote_frame_surface(RemoteFrameToken([0xEE; 16]), Some(surface_b)));
+}

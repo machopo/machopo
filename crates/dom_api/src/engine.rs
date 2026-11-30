@@ -356,6 +356,17 @@ pub struct RemoteFrameInfo {
     pub owner: Option<NodeId>,
     pub is_main_frame: bool,
     pub replication: crate::FrameReplicationState,
+    pub surface_id: Option<protocol::viz::SurfaceId>,
+    pub crashed: bool,
+}
+
+/// Visual state of an attached `RemoteFrame` hosted inside a local root
+/// (`ScriptEngine::remote_frames_of_local_root`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteFrameAttachment {
+    pub token: crate::RemoteFrameToken,
+    pub owner: NodeId,
+    pub surface_id: Option<protocol::viz::SurfaceId>,
     pub crashed: bool,
 }
 
@@ -817,10 +828,27 @@ pub trait ScriptEngine: ParserHost {
         false
     }
 
-    /// Marks `remote` as crashed so the owner iframe knows its child process
-    /// died. Returns whether `remote` existed.
+    /// Marks `remote` as crashed (clearing its embedded surface) so the owner
+    /// iframe knows its child process died. Returns whether `remote` existed.
     fn child_frame_crashed(&mut self, _remote: crate::RemoteFrameToken) -> bool {
         false
+    }
+
+    /// Updates the Viz [`protocol::viz::SurfaceId`] embedded for `remote`.
+    /// Setting `Some(_)` also clears any crashed marker on `remote`. Returns
+    /// whether `remote` existed.
+    fn set_remote_frame_surface(
+        &mut self,
+        _remote: crate::RemoteFrameToken,
+        _surface_id: Option<protocol::viz::SurfaceId>,
+    ) -> bool {
+        false
+    }
+
+    /// Attached `RemoteFrame` proxies owned by `<iframe>` elements inside local
+    /// root `root`.
+    fn remote_frames_of_local_root(&mut self, _root: crate::FrameId) -> Vec<RemoteFrameAttachment> {
+        Vec::new()
     }
 
     /// Returns a snapshot of `remote`, if present in the engine.

@@ -135,6 +135,23 @@ pub(crate) struct FrameView {
     /// The canvases that are layers and drew since the last paint: their
     /// layers take their new snapshots without a paint.
     canvas_textures: Vec<NodeId>,
+    /// Whether this view's local root is the tab's top-level main frame (as
+    /// opposed to an out-of-process subframe local root, which paints onto a
+    /// transparent canvas).
+    is_main_frame: bool,
+    /// Attached out-of-process `<iframe>` visual states for this local root,
+    /// keyed by owner `<iframe>` element.
+    remote_frames: HashMap<NodeId, RemoteFramePaintState>,
+    /// Remote `<iframe>` elements whose `Layer::Surface` can swap to a new
+    /// [`protocol::viz::SurfaceId`] in place without repainting.
+    remote_surfaces_updated: Vec<NodeId>,
+}
+
+/// Visual state of an attached out-of-process `<iframe>` inside [`FrameView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteFramePaintState {
+    Live(Option<protocol::viz::SurfaceId>),
+    Crashed,
 }
 
 /// A frame's background images (`images`) and those of the frames below
@@ -217,6 +234,7 @@ struct FrameImages<'a> {
     device_scale_factor: f32,
     missing: RefCell<Vec<(u64, SizeF, Option<NodeId>)>>,
     canvases: &'a HashMap<NodeId, (gfx::ImageData, bool)>,
+    remote_frames: &'a HashMap<NodeId, RemoteFramePaintState>,
     /// Each frame's selected text, the tree's.
     selected: Vec<&'a HashMap<NodeId, paint::TextSelection>>,
     caret: Option<paint::Caret>,
@@ -261,6 +279,14 @@ impl paint::BackgroundImages for FrameImages<'_> {
         self.canvases
             .get(&element)
             .map(|(snapshot, _)| snapshot.clone())
+    }
+
+    fn remote_frame(&self, element: NodeId) -> Option<paint::RemoteFramePaint> {
+        match self.remote_frames.get(&element)? {
+            RemoteFramePaintState::Live(Some(_)) => Some(paint::RemoteFramePaint::Live),
+            RemoteFramePaintState::Live(None) => None,
+            RemoteFramePaintState::Crashed => Some(paint::RemoteFramePaint::Crashed),
+        }
     }
 
     fn selection(&self, text: NodeId) -> Option<paint::TextSelection> {
@@ -328,6 +354,9 @@ impl FrameView {
             pre_paints: 0,
             canvases: HashMap::new(),
             canvas_textures: Vec::new(),
+            is_main_frame: true,
+            remote_frames: HashMap::new(),
+            remote_surfaces_updated: Vec::new(),
             caret: None,
             caret_shown: true,
             caret_moved: false,
@@ -339,6 +368,82 @@ impl FrameView {
 
     pub(crate) fn document_id(&self) -> DocumentId {
         self.document_id
+    }
+
+    pub(crate) fn is_main_frame(&self) -> bool {
+        self.is_main_frame
+    }
+
+    pub(crate) fn set_is_main_frame(&mut self, is_main_frame: bool) {
+        if self.is_main_frame != is_main_frame {
+            self.is_main_frame = is_main_frame;
+            self.paint_dirty = true;
+        }
+    }
+
+    /// Synchronizes attached out-of-process `<iframe>` visual states for this
+    /// local root. When a live remote frame already has a `Layer::Surface` and
+    /// only its [`protocol::viz::SurfaceId`] changed, queues an in-place
+    /// layer swap without repainting; structural or live/crashed transitions
+    /// invalidate that `<iframe>` client for repaint.
+    pub(crate) fn sync_remote_frames(&mut self, attachments: &[dom_api::RemoteFrameAttachment]) {
+        let mut next: HashMap<NodeId, RemoteFramePaintState> =
+            HashMap::with_capacity(attachments.len());
+        for attachment in attachments {
+            let state = if attachment.crashed {
+                RemoteFramePaintState::Crashed
+            } else {
+                RemoteFramePaintState::Live(attachment.surface_id)
+            };
+            next.insert(attachment.owner, state);
+        }
+        if next == self.remote_frames {
+            return;
+        }
+        let mut invalidated = Vec::new();
+        for (&owner, &new_state) in &next {
+            match (self.remote_frames.get(&owner).copied(), new_state) {
+                (Some(old_state), new_state) if old_state == new_state => {}
+                (
+                    Some(RemoteFramePaintState::Live(Some(_))),
+                    RemoteFramePaintState::Live(Some(_)),
+                ) if !self.paint_dirty && self.compositor.remote_frame_layer(owner).is_some() => {
+                    self.remote_surfaces_updated.push(owner);
+                }
+                _ => {
+                    invalidated.push(owner);
+                }
+            }
+        }
+        for &owner in self.remote_frames.keys() {
+            if !next.contains_key(&owner) {
+                invalidated.push(owner);
+            }
+        }
+        self.remote_frames = next;
+        if !invalidated.is_empty() {
+            self.paint_controller.invalidate(invalidated);
+            self.paint_dirty = true;
+            self.remote_surfaces_updated.clear();
+        }
+    }
+
+    /// Content-box geometry and visible intersection slice for each attached
+    /// remote `<iframe>` in `owners`, from the latest `PrePaint`. Returns
+    /// `None` before the first pre-paint.
+    pub(crate) fn remote_frame_geometries(
+        &self,
+        parent_viewport_intersection: Option<RectF>,
+        owners: &[NodeId],
+    ) -> Option<Vec<paint::RemoteFrameGeometry>> {
+        let (fragment, pre) = self.pre.as_ref()?;
+        Some(paint::remote_frame_geometries(
+            fragment,
+            pre,
+            self.viewport,
+            parent_viewport_intersection,
+            owners,
+        ))
     }
 
     /// The child frames below it laid out at another size since the last
@@ -1097,6 +1202,12 @@ impl FrameView {
                     );
                 },
             );
+            swap_remote_surfaces(
+                std::mem::take(&mut self.remote_surfaces_updated),
+                &self.compositor,
+                &self.remote_frames,
+                &mut self.output,
+            );
             if self.wheel_listeners_version != Some(wheel.version) {
                 // Only the listeners changed: the same layers, with the
                 // region made again.
@@ -1149,6 +1260,7 @@ impl FrameView {
             device_scale_factor: self.device_scale_factor,
             missing: RefCell::default(),
             canvases: &self.canvases,
+            remote_frames: &self.remote_frames,
             selected: selection_tables(&self.selected, &self.children),
             caret: self.caret.filter(|_| self.caret_shown),
             system_colors: self.style.system_colors(),
@@ -1196,7 +1308,12 @@ impl FrameView {
                     &region,
                     &attribution,
                     &sticky_boxes,
+                    self.is_main_frame,
                     &|canvas| self.canvases.get(&canvas).cloned(),
+                    &|owner| match self.remote_frames.get(&owner) {
+                        Some(RemoteFramePaintState::Live(surface_id)) => *surface_id,
+                        _ => None,
+                    },
                 )
             },
         );
@@ -1216,6 +1333,7 @@ impl FrameView {
         self.composited_origins = composited_origins;
         self.paint_dirty = false;
         self.canvas_textures.clear();
+        self.remote_surfaces_updated.clear();
     }
 
     /// The canvases drawn before this frame (the renderer flushed them):
@@ -2791,6 +2909,52 @@ fn swap_canvas_textures(
     }));
 }
 
+/// Not painted again: the same layers, with the remote `<iframe>` `SurfaceLayer`s
+/// in `updated` swapped in place to their new [`protocol::viz::SurfaceId`].
+fn swap_remote_surfaces(
+    updated: Vec<NodeId>,
+    compositor: &compositing::PaintArtifactCompositor,
+    remote_frames: &HashMap<NodeId, RemoteFramePaintState>,
+    output: &mut Option<Arc<PaintOutput>>,
+) {
+    if updated.is_empty() {
+        return;
+    }
+    let Some(last) = output.clone() else {
+        return;
+    };
+    let surfaces: HashMap<compositor::LayerId, protocol::viz::SurfaceId> = updated
+        .into_iter()
+        .filter_map(|owner| {
+            let RemoteFramePaintState::Live(Some(surface_id)) = remote_frames.get(&owner)? else {
+                return None;
+            };
+            Some((compositor.remote_frame_layer(owner)?, *surface_id))
+        })
+        .collect();
+    if surfaces.is_empty() {
+        return;
+    }
+    let layers = last
+        .layers
+        .iter()
+        .map(|layer| match layer {
+            Layer::Surface(surface) => match surfaces.get(&surface.id) {
+                Some(&surface_id) => Layer::Surface(compositor::SurfaceLayer {
+                    surface_id,
+                    ..surface.clone()
+                }),
+                None => layer.clone(),
+            },
+            Layer::Picture(_) | Layer::Texture(_) => layer.clone(),
+        })
+        .collect();
+    *output = Some(Arc::new(PaintOutput {
+        layers,
+        property_trees: last.property_trees.clone(),
+    }));
+}
+
 /// What a paint gives the compositor: the document's layers (each with
 /// what to raster again, keeping its display list when nothing) and the
 /// property trees they are in, with where a wheel needs the main thread.
@@ -3886,6 +4050,92 @@ mod tests {
 
         page.view.forget_canvases(|id| id == canvas);
         assert!(page.view.canvases.is_empty());
+    }
+
+    #[test]
+    fn sync_remote_frames_swaps_surface_in_place_without_repaint() {
+        let mut page = Page::new(
+            "<style>html, body { margin: 0 }</style>\
+             <iframe id='f' style='display: block; width: 120px; height: 80px; border: 0'></iframe>",
+        );
+        let document = page.view.document.clone();
+        let iframe = page.dom.read(|cx| {
+            let node = cx.element_by_id(document.get(cx.gc), "f").unwrap();
+            cx.node_id(node)
+        });
+        let token = protocol::RemoteFrameToken([0x44; 16]);
+        let sid_1 = protocol::viz::SurfaceId {
+            frame_sink_id: protocol::viz::FrameSinkId {
+                client_id: 2,
+                sink_id: 1,
+            },
+            local_surface_id: protocol::viz::LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: protocol::viz::EmbedToken([0xAA; 16]),
+            },
+        };
+        let sid_2 = protocol::viz::SurfaceId {
+            local_surface_id: protocol::viz::LocalSurfaceId {
+                parent_sequence_number: 2,
+                ..sid_1.local_surface_id
+            },
+            ..sid_1
+        };
+
+        page.view
+            .sync_remote_frames(&[dom_api::RemoteFrameAttachment {
+                token,
+                owner: iframe,
+                surface_id: Some(sid_1),
+                crashed: false,
+            }]);
+        let first = page.update(SIZE, 1.0);
+        let surface_of = |output: &PaintOutput| {
+            output.layers.iter().find_map(|l| match l {
+                Layer::Surface(s) => Some(s.clone()),
+                _ => None,
+            })
+        };
+        let pictures_of = |output: &PaintOutput| {
+            output
+                .layers
+                .iter()
+                .filter_map(|l| l.as_picture())
+                .map(|p| p.display_list.clone())
+                .collect::<Vec<_>>()
+        };
+        let s1 = surface_of(&first).expect("surface layer built");
+        assert_eq!(s1.surface_id, sid_1);
+
+        // Updating only SurfaceId swaps the SurfaceLayer in place without repainting.
+        page.view
+            .sync_remote_frames(&[dom_api::RemoteFrameAttachment {
+                token,
+                owner: iframe,
+                surface_id: Some(sid_2),
+                crashed: false,
+            }]);
+        assert!(!page.view.paint_dirty);
+        let second = page.update(SIZE, 1.0);
+        let s2 = surface_of(&second).expect("surface layer preserved");
+        assert_eq!(s2.id, s1.id);
+        assert_eq!(s2.surface_id, sid_2);
+        let (p1, p2) = (pictures_of(&first), pictures_of(&second));
+        assert_eq!(p1.len(), p2.len());
+        assert!(p1.iter().zip(&p2).all(|(a, b)| Arc::ptr_eq(a, b)));
+
+        // Transitioning to crashed invalidates and removes the SurfaceLayer.
+        page.view
+            .sync_remote_frames(&[dom_api::RemoteFrameAttachment {
+                token,
+                owner: iframe,
+                surface_id: None,
+                crashed: true,
+            }]);
+        assert!(page.view.paint_dirty);
+        let third = page.update(SIZE, 1.0);
+        assert!(surface_of(&third).is_none());
     }
 
     /// The id of the element `id` names in `document`, then its

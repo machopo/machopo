@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use computed_style::SvgPaint;
+use computed_style::{SvgPaint, Visibility};
 use gfx::{MarginLength, Margins, NodeId, NodeIdHashMap, NodeIdHashSet, PointF, RectF, SizeF};
 use layout::{BoxFragment, SvgNode, SvgNodeKind};
 
@@ -596,4 +596,115 @@ fn inclusive_intersect(a: RectF, b: RectF) -> Option<RectF> {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));
     let (right, bottom) = (a.right().min(b.right()), a.bottom().min(b.bottom()));
     (right >= x && bottom >= y).then(|| RectF::new(x, y, right - x, bottom - y))
+}
+
+/// Content-box geometry and visible intersection slice of an attached
+/// out-of-process `<iframe>` (`blink::RemoteFrameView::PropagateFrameRects`),
+/// computed from [`PrePaint`]'s property trees.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RemoteFrameGeometry {
+    /// Content-box size in CSS pixels (`0x0` when the `<iframe>` has no box).
+    pub size: SizeF,
+    /// Visible slice of the child in the child's own CSS coordinates
+    /// (empty when offscreen, clipped out, hidden, or unboxed).
+    pub viewport_intersection: RectF,
+    /// Whether the `<iframe>` has a non-empty layout box and
+    /// `visibility: visible`.
+    pub visible: bool,
+}
+
+/// Computes content-box geometry and visible viewport intersection for each
+/// `<iframe>` element in `owners` from `layout_view` and `pre`.
+///
+/// `viewport` is this local root's viewport size in CSS pixels;
+/// `parent_viewport_intersection` is `None` for a top-level main frame or
+/// `Some(rect)` (in this local root's CSS viewport coordinates) when this
+/// local root is itself an out-of-process subframe, so nested `A -> B -> C`
+/// intersections clip transitively.
+pub fn remote_frame_geometries(
+    layout_view: &BoxFragment,
+    pre: &PrePaint,
+    viewport: SizeF,
+    parent_viewport_intersection: Option<RectF>,
+    owners: &[NodeId],
+) -> Vec<RemoteFrameGeometry> {
+    let Some(&first) = owners.first() else {
+        return Vec::new();
+    };
+    let wanted: NodeIdHashSet = owners.iter().copied().collect();
+    let mut found: NodeIdHashMap<(RectF, PropertyTreeState, bool)> = NodeIdHashMap::default();
+    collect_remote_frame_boxes(layout_view, pre, &wanted, &mut found);
+    let mapper = Mapper::new(pre, first, viewport);
+    let root_clip = match parent_viewport_intersection {
+        Some(parent_visible) => RectF::from_size(viewport).intersect(&parent_visible),
+        None => RectF::from_size(viewport),
+    };
+    let no_margin = [MarginLength::Px(0.0); 4];
+    owners
+        .iter()
+        .map(|owner| {
+            let Some(&(content_box, state, style_visible)) = found.get(owner) else {
+                return RemoteFrameGeometry::default();
+            };
+            let size = SizeF::new(content_box.width, content_box.height);
+            let visible = style_visible && size.width > 0.0 && size.height > 0.0;
+            if !visible || root_clip.is_empty() {
+                return RemoteFrameGeometry {
+                    size,
+                    viewport_intersection: RectF::default(),
+                    visible,
+                };
+            }
+            let viewport_intersection = mapper
+                .clip(content_box, state, &[], &no_margin)
+                .map(|in_viewport| in_viewport.intersect(&root_clip))
+                .filter(|visible_in_viewport| !visible_in_viewport.is_empty())
+                .and_then(|visible_in_viewport| {
+                    mapper.to_space(visible_in_viewport, state.transform)
+                })
+                .map(|in_local| {
+                    in_local
+                        .offset(-content_box.x, -content_box.y)
+                        .intersect(&RectF::from_size(size))
+                })
+                .unwrap_or_default();
+            RemoteFrameGeometry {
+                size,
+                viewport_intersection,
+                visible,
+            }
+        })
+        .collect()
+}
+
+fn collect_remote_frame_boxes(
+    fragment: &BoxFragment,
+    pre: &PrePaint,
+    wanted: &NodeIdHashSet,
+    found: &mut NodeIdHashMap<(RectF, PropertyTreeState, bool)>,
+) {
+    if let Some(node) = fragment.node
+        && wanted.contains(&node)
+    {
+        let properties = pre.properties(fragment);
+        let origin = properties.offset;
+        let b = &fragment.border;
+        let p = &fragment.padding;
+        let content_box = RectF::new(
+            origin.x + b.left + p.left,
+            origin.y + b.top + p.top,
+            (fragment.size.width - b.left - b.right - p.left - p.right).max(0.0),
+            (fragment.size.height - b.top - b.bottom - p.top - p.bottom).max(0.0),
+        );
+        let style_visible = fragment.style.visibility == Visibility::Visible;
+        found
+            .entry(node)
+            .or_insert((content_box, properties.contents, style_visible));
+    }
+    for child in &fragment.children {
+        collect_remote_frame_boxes(&child.fragment, pre, wanted, found);
+    }
+    if let Some(child) = pre.child_frame(fragment) {
+        collect_remote_frame_boxes(&child.layout_view, pre, wanted, found);
+    }
 }

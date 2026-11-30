@@ -1511,3 +1511,70 @@ fn plain_remote_frame_gets_its_own_chunk_and_layer_between_siblings() {
         "remote frame occupies its own paint chunk"
     );
 }
+
+#[test]
+fn remote_frame_geometries_computes_content_box_clips_and_nested_parent_intersection() {
+    let viewport = SizeF::new(400.0, 300.0);
+    let (view, ids) = page::lay_out(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='visible' style='display: block; margin-top: 20px; width: 200px; height: 150px; border: 5px solid black; padding: 10px'></iframe>
+         <iframe id='partial' style='position: absolute; left: 0; top: 250px; width: 100px; height: 100px; border: 0'></iframe>
+         <iframe id='offscreen' style='position: absolute; left: 0; top: 800px; width: 100px; height: 100px; border: 0'></iframe>
+         <iframe id='hidden' style='visibility: hidden; width: 100px; height: 80px; border: 0'></iframe>
+         <iframe id='none' style='display: none; width: 100px; height: 80px; border: 0'></iframe>",
+        viewport,
+    );
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let owners = [
+        ids["visible"],
+        ids["partial"],
+        ids["offscreen"],
+        ids["hidden"],
+        ids["none"],
+    ];
+
+    // Top-level main frame (no parent viewport_intersection).
+    let geoms = paint::remote_frame_geometries(&view, &pre, viewport, None, &owners);
+    assert_eq!(geoms.len(), 5);
+    // Content box excludes 5px border + 10px padding on each side.
+    assert_eq!(geoms[0].size, SizeF::new(200.0, 150.0));
+    assert!(geoms[0].visible);
+    assert_eq!(
+        geoms[0].viewport_intersection,
+        RectF::new(0.0, 0.0, 200.0, 150.0)
+    );
+    // Starts at y=250 in 300px tall viewport -> bottom 50px clipped out.
+    assert_eq!(geoms[1].size, SizeF::new(100.0, 100.0));
+    assert!(geoms[1].visible);
+    assert_eq!(
+        geoms[1].viewport_intersection,
+        RectF::new(0.0, 0.0, 100.0, 50.0)
+    );
+    // Completely below 300px viewport -> visible=true, empty intersection.
+    assert_eq!(geoms[2].size, SizeF::new(100.0, 100.0));
+    assert!(geoms[2].visible);
+    assert!(geoms[2].viewport_intersection.is_empty());
+    // visibility: hidden -> visible=false, empty intersection.
+    assert!(!geoms[3].visible);
+    assert!(geoms[3].viewport_intersection.is_empty());
+    // display: none -> unboxed, 0x0, visible=false.
+    assert_eq!(geoms[4].size, SizeF::new(0.0, 0.0));
+    assert!(!geoms[4].visible);
+    assert!(geoms[4].viewport_intersection.is_empty());
+
+    // Nested OOPIF (parent clipped to top 80px of its own viewport):
+    // `visible` content box starts at y = 20 + 5 + 10 = 35, so only 45px tall
+    // slice shows; `partial` at y = 250 becomes completely offscreen.
+    let nested = paint::remote_frame_geometries(
+        &view,
+        &pre,
+        viewport,
+        Some(RectF::new(0.0, 0.0, 400.0, 80.0)),
+        &owners[..2],
+    );
+    assert_eq!(
+        nested[0].viewport_intersection,
+        RectF::new(0.0, 0.0, 200.0, 45.0)
+    );
+    assert!(nested[1].viewport_intersection.is_empty());
+}

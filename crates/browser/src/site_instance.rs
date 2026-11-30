@@ -18,6 +18,7 @@ use std::rc::{Rc, Weak};
 use base::AtomicSequenceNumber;
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::RendererHostMsg;
+use protocol::viz::{EmbedToken, FrameSinkId};
 use protocol::{LocalFrameToken, TabId};
 
 use crate::bad_message::BadMessageReason;
@@ -323,6 +324,39 @@ impl RenderProcessHosts {
         renderer: RendererId,
     ) -> Option<&mut RenderProcessHost> {
         self.hosts.get_mut(&renderer).map(|hosted| &mut hosted.host)
+    }
+
+    /// Authorizes `parent` sink inside `renderer` to embed `child` with `token`.
+    pub(crate) fn grant_embed(
+        &self,
+        renderer: RendererId,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+        token: EmbedToken,
+    ) {
+        if let Some(host) = self.host_by_id(renderer) {
+            host.grant_embed(parent, child, token);
+        }
+    }
+
+    /// Revokes `parent` sink's authorization inside `renderer` to embed `child`.
+    pub(crate) fn revoke_embed(
+        &self,
+        renderer: RendererId,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    ) {
+        if let Some(host) = self.host_by_id(renderer) {
+            host.revoke_embed(parent, child);
+        }
+    }
+
+    /// Revokes every active child surface authorization held by `parent` inside
+    /// `renderer`.
+    pub(crate) fn revoke_all_embeds(&self, renderer: RendererId, parent: FrameSinkId) {
+        if let Some(host) = self.host_by_id(renderer) {
+            host.revoke_all_embeds(parent);
+        }
     }
 
     /// Releases `local_root` from `instance`'s host.

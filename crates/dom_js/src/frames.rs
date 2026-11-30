@@ -142,6 +142,7 @@ pub(crate) struct RemoteFrame {
     pub(crate) owner_id: Option<NodeId>,
     pub(crate) is_main_frame: bool,
     pub(crate) replication: FrameReplicationState,
+    pub(crate) surface_id: Option<dom_api::SurfaceId>,
     pub(crate) crashed: bool,
 }
 
@@ -155,6 +156,7 @@ impl RemoteFrame {
             owner: self.owner_id,
             is_main_frame: self.is_main_frame,
             replication: self.replication.clone(),
+            surface_id: self.surface_id,
             crashed: self.crashed,
         }
     }
@@ -337,6 +339,7 @@ impl Frames {
             owner_id: None,
             is_main_frame: init.is_main_frame,
             replication: init.replication,
+            surface_id: None,
             crashed: false,
         });
     }
@@ -374,7 +377,40 @@ impl Frames {
             return false;
         };
         rf.crashed = true;
+        rf.surface_id = None;
         true
+    }
+
+    pub(crate) fn set_remote_surface(
+        &mut self,
+        token: RemoteFrameToken,
+        surface_id: Option<dom_api::SurfaceId>,
+    ) -> bool {
+        let Some(rf) = self.remote_frames.iter_mut().find(|rf| rf.token == token) else {
+            return false;
+        };
+        rf.surface_id = surface_id;
+        if surface_id.is_some() {
+            rf.crashed = false;
+        }
+        true
+    }
+
+    pub(crate) fn remote_frames_of_local_root(
+        &self,
+        root: FrameId,
+    ) -> Vec<dom_api::RemoteFrameAttachment> {
+        self.remote_frames
+            .iter()
+            .filter_map(|rf| {
+                (rf.local_root == Some(root)).then_some(dom_api::RemoteFrameAttachment {
+                    token: rf.token,
+                    owner: rf.owner_id?,
+                    surface_id: rf.surface_id,
+                    crashed: rf.crashed,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn has_local_root(&self, root: FrameId) -> bool {
@@ -2084,6 +2120,7 @@ pub(crate) fn swap_local_to_remote(
         owner_id: Some(owner_id),
         is_main_frame: false,
         replication,
+        surface_id: None,
         crashed: false,
     });
     if let Some(data) = state.frames.local_root_data_mut(local_root) {

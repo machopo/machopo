@@ -791,6 +791,8 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             child_sequence_number: 1,
             ..Default::default()
         },
+        viewport_intersection: None,
+        throttled: false,
     };
 
     let handle_a = host.create_local_root(LocalRootInit {

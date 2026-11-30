@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use base::{AtomicSequenceNumber, SequenceNumber};
 use crossbeam_channel::Sender;
-use gfx::{RectF, Size};
+use gfx::{RectF, Size, SizeF};
 use ipc::TimeTicks;
 use protocol::network::{
     BlockedByResponseReason, CompletionStatus, LoadFlags, LoadResult, NetError, NetErrorCode,
@@ -30,7 +30,8 @@ use crate::bad_message::BadMessageReason;
 use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
 use crate::frame_tree::{
-    CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup, RemoteFrameProxy,
+    ChildReportedGeometry, CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup,
+    RemoteFrameProxy,
 };
 use crate::navigation_controller::{HistoryLoad, NavigationController, NavigationType};
 use crate::navigation_request::{
@@ -480,6 +481,84 @@ fn embed_token() -> EmbedToken {
     EmbedToken(random_token())
 }
 
+/// Upper bound on an out-of-process subframe's CSS or physical extent accepted
+/// from an untrusted parent renderer (`protocol::viz::MAX_TEXTURE_SIZE`).
+const MAX_SUBFRAME_EXTENT: u32 = protocol::viz::MAX_TEXTURE_SIZE;
+
+/// Sanitizes untrusted CSS-space subframe geometry reported by a parent
+/// renderer (`RendererHostMsg::SynchronizeChildVisualProperties`).
+fn sanitize_child_geometry(
+    size: SizeF,
+    viewport_intersection: RectF,
+    visible: bool,
+) -> ChildReportedGeometry {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "MAX_SUBFRAME_EXTENT is 16384 (exact in f32)"
+    )]
+    let max = MAX_SUBFRAME_EXTENT as f32;
+    let width = if size.width.is_finite() && size.width > 0.0 {
+        size.width.min(max)
+    } else {
+        0.0
+    };
+    let height = if size.height.is_finite() && size.height > 0.0 {
+        size.height.min(max)
+    } else {
+        0.0
+    };
+    let visible = visible && width > 0.0 && height > 0.0;
+    let clean_intersection = if visible
+        && viewport_intersection.x.is_finite()
+        && viewport_intersection.y.is_finite()
+        && viewport_intersection.width.is_finite()
+        && viewport_intersection.height.is_finite()
+        && viewport_intersection.width > 0.0
+        && viewport_intersection.height > 0.0
+    {
+        RectF::new(
+            viewport_intersection.x.clamp(0.0, width),
+            viewport_intersection.y.clamp(0.0, height),
+            viewport_intersection.width.clamp(0.0, width),
+            viewport_intersection.height.clamp(0.0, height),
+        )
+    } else {
+        RectF::default()
+    };
+    ChildReportedGeometry {
+        size: SizeF::new(width, height),
+        viewport_intersection: clean_intersection,
+        visible,
+    }
+}
+
+/// Converts sanitized CSS-space subframe geometry into physical pixels and
+/// throttling status at `dsf`.
+fn physical_subframe_geometry(geometry: ChildReportedGeometry, dsf: f32) -> (Size, RectF, bool) {
+    let scale = if dsf.is_finite() && dsf > 0.0 {
+        dsf
+    } else {
+        1.0
+    };
+    let to_px = |css: f32| -> u32 {
+        base::numerics::clamp_round::<u32>(f64::from(css) * f64::from(scale))
+            .min(MAX_SUBFRAME_EXTENT)
+    };
+    let size = Size::new(to_px(geometry.size.width), to_px(geometry.size.height));
+    let intersection = if geometry.visible && !geometry.viewport_intersection.is_empty() {
+        RectF::new(
+            geometry.viewport_intersection.x * scale,
+            geometry.viewport_intersection.y * scale,
+            geometry.viewport_intersection.width * scale,
+            geometry.viewport_intersection.height * scale,
+        )
+    } else {
+        RectF::default()
+    };
+    let throttled = !geometry.visible || intersection.is_empty();
+    (size, intersection, throttled)
+}
+
 /// A fresh, never-reused IPC token for a remote frame proxy instance.
 fn remote_frame_token() -> RemoteFrameToken {
     RemoteFrameToken(random_token())
@@ -649,6 +728,8 @@ impl WebContents {
                 child_sequence_number: 0,
                 embed_token: embed_token(),
             },
+            viewport_intersection: None,
+            throttled: false,
         };
         let launch = Launch {
             flags,
@@ -765,6 +846,8 @@ impl WebContents {
                 child_sequence_number: 0,
                 embed_token: embed_token(),
             },
+            viewport_intersection: None,
+            throttled: false,
         };
         let page_token = PageToken(PAGE_TOKENS.get_next());
         let devtools_frame_token = devtools_frame_token();
@@ -2227,12 +2310,14 @@ impl WebContents {
         let old_sink = old_surface.frame_sink_id;
         let old_root_host = self.frame_tree.root_host().clone();
         let remaining_proxies = self.frame_tree.all_proxies();
+        hosts.revoke_all_embeds(old_root_host.renderer_id(), old_sink);
         // Release any out-of-process child local roots before resetting the tree.
         for child_root in self.frame_tree.distinct_local_roots() {
             if child_root.local_root == old_root_host.local_root {
                 continue;
             }
             if let Some(sink) = child_root.frame_sink_id {
+                hosts.revoke_all_embeds(child_root.renderer_id(), sink);
                 let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
             }
             if let Some(released) =
@@ -2879,17 +2964,28 @@ impl WebContents {
         }
     }
 
-    /// Releases `host` (an out-of-process local root), invalidating its Viz
-    /// sink, removing it from `hosts` (unloading or abandoning if it was the
-    /// last local root on its process), and cleaning up any proxies for its
-    /// renderer if this tab no longer uses that renderer.
+    /// Releases `host` (an out-of-process local root), revoking any embedder
+    /// authorization and Viz `FrameSinkHierarchy` edge for `parent_embedder`,
+    /// invalidating its Viz sink, removing it from `hosts` (unloading or
+    /// abandoning if it was the last local root on its process), and cleaning
+    /// up any proxies for its renderer if this tab no longer uses that
+    /// renderer.
     fn release_local_root_host(
         &mut self,
         hosts: &mut RenderProcessHosts,
         host: &FrameHost,
+        parent_embedder: Option<(RendererId, FrameSinkId)>,
         abandon: bool,
     ) {
         if let Some(sink) = host.frame_sink_id {
+            hosts.revoke_all_embeds(host.renderer_id(), sink);
+            if let Some((parent_renderer, parent_sink)) = parent_embedder {
+                hosts.revoke_embed(parent_renderer, parent_sink, sink);
+                let _ = self.viz.send(VizMsg::UnregisterFrameSinkHierarchy {
+                    parent: parent_sink,
+                    child: sink,
+                });
+            }
             let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
         }
         if let Some(released) = hosts.release_local_root(&host.site_instance, host.local_root) {
@@ -2944,7 +3040,7 @@ impl WebContents {
             return;
         };
         if spec.is_local_root() {
-            self.release_local_root_host(hosts, &spec, false);
+            self.release_local_root_host(hosts, &spec, None, false);
         } else if !spec.crashed {
             // An uncommitted `SwapRemoteToLocal` had already replaced the
             // parent's remote proxy with `spec.local_token`; swap it back to a
@@ -3119,6 +3215,35 @@ impl WebContents {
             client_id: self.frame_sink_client_id,
             sink_id: self.sink_ids.get_next(),
         };
+        let dsf = self.visual_properties.device_scale_factor;
+        let spec_visual_properties = match self.frame_tree.child_reported_geometry(frame) {
+            Some(geometry) => {
+                let (viewport_size, intersection, throttled) =
+                    physical_subframe_geometry(geometry, dsf);
+                VisualProperties {
+                    viewport_size,
+                    device_scale_factor: dsf,
+                    local_surface_id: LocalSurfaceId {
+                        parent_sequence_number: 1,
+                        child_sequence_number: 0,
+                        embed_token: embed_token(),
+                    },
+                    viewport_intersection: Some(intersection),
+                    throttled,
+                }
+            }
+            None => VisualProperties {
+                viewport_size: Size::new(0, 0),
+                device_scale_factor: dsf,
+                local_surface_id: LocalSurfaceId {
+                    parent_sequence_number: 0,
+                    child_sequence_number: 0,
+                    embed_token: embed_token(),
+                },
+                viewport_intersection: None,
+                throttled: false,
+            },
+        };
         let existing = hosts.instance_for(browsing_instance, site.as_ref(), script_engine);
         let (target_instance, handle) = if let Some(existing) = existing {
             self.create_proxies_for_site_instance(hosts, frame, &existing);
@@ -3136,7 +3261,7 @@ impl WebContents {
                 parent: parent_remote,
                 replication,
                 frame_sink_id,
-                visual_properties: VisualProperties::default(),
+                visual_properties: spec_visual_properties,
                 hidden: !self.visible,
                 focused: self.focused,
             });
@@ -3165,7 +3290,7 @@ impl WebContents {
                 parent: parent_remote,
                 replication,
                 frame_sink_id,
-                visual_properties: VisualProperties::default(),
+                visual_properties: spec_visual_properties,
                 hidden: !self.visible,
                 focused: self.focused,
             });
@@ -3183,7 +3308,8 @@ impl WebContents {
             handle.clone(),
             local_root,
             frame_sink_id,
-        );
+        )
+        .with_visual_properties(spec_visual_properties);
         self.frame_tree.set_speculative_host(frame, spec_host);
         self.controller.committing_site(navigation_id, site.clone());
         let target_renderer = handle.id();
@@ -3238,10 +3364,15 @@ impl WebContents {
         node: FrameTreeNodeId,
         old_host: FrameHost,
     ) {
+        let parent_node = self.frame_tree.parent(node);
+        let parent_embedder = parent_node.and_then(|p| self.frame_tree.local_root_sink_of(p));
         let removed_children = self.frame_tree.remove_children_of(node);
         self.teardown_removed_nodes(hosts, removed_children);
         if old_host.is_local_root() {
-            self.release_local_root_host(hosts, &old_host, false);
+            // Immediately revoke old cross-process child hierarchy and sink
+            // without keeping cross-origin fallback content (matching Chromium
+            // `RenderWidgetHostViewChildFrame::TakeFallbackContentFrom`).
+            self.release_local_root_host(hosts, &old_host, parent_embedder, false);
         } else if !old_host.crashed {
             let remote = remote_frame_token();
             let replication = self.frame_tree.replication_state(node).unwrap_or_default();
@@ -3261,6 +3392,37 @@ impl WebContents {
                 remote,
                 replication,
             });
+        }
+        let Some(new_host) = self.frame_tree.host(node).cloned() else {
+            return;
+        };
+        if new_host.is_local_root() {
+            if let Some(parent_node) = parent_node
+                && let Some(parent_host) = self.frame_tree.host(parent_node).cloned()
+                && !parent_host.crashed
+                && let Some((embedder_renderer, embedder_sink)) = parent_embedder
+                && let Some(surface_id) = new_host.surface_id()
+                && let Some(proxy) = self.frame_tree.proxy(node, parent_host.renderer_id())
+            {
+                // Authorize IO thread `SinkAuth` and Viz `FrameSinkHierarchy`
+                // strictly before telling the parent to embed `surface_id`.
+                hosts.grant_embed(
+                    embedder_renderer,
+                    embedder_sink,
+                    surface_id.frame_sink_id,
+                    surface_id.local_surface_id.embed_token,
+                );
+                let _ = self.viz.send(VizMsg::RegisterFrameSinkHierarchy {
+                    parent: embedder_sink,
+                    child: surface_id.frame_sink_id,
+                });
+                parent_host.handle.send(RendererMsg::SetRemoteFrameSurface {
+                    remote: proxy.token,
+                    surface_id: Some(surface_id),
+                });
+            }
+        } else {
+            self.frame_tree.set_child_reported_geometry(node, None);
         }
     }
 
@@ -4067,6 +4229,7 @@ impl WebContents {
         {
             return;
         }
+        let dsf_changed = props.device_scale_factor != device_scale_factor;
         props.viewport_size = viewport_size;
         props.device_scale_factor = device_scale_factor;
         #[expect(
@@ -4079,6 +4242,111 @@ impl WebContents {
         let props = *props;
         self.main_handle()
             .send(RendererMsg::UpdateVisualProperties(props));
+        if dsf_changed {
+            let root = self.frame_tree.root();
+            for node in self.frame_tree.frames() {
+                if node != root {
+                    self.apply_child_visual_properties(node);
+                }
+            }
+        }
+    }
+
+    /// Processes `RendererHostMsg::SynchronizeChildVisualProperties` sent by
+    /// the parent process of a cross-process child `<iframe>`.
+    fn synchronize_child_visual_properties(
+        &mut self,
+        renderer: RendererId,
+        remote: RemoteFrameToken,
+        size: SizeF,
+        viewport_intersection: RectF,
+        visible: bool,
+    ) {
+        let Some(node) = self.frame_tree.node_of_remote(renderer, remote) else {
+            return;
+        };
+        let Some(parent) = self.frame_tree.parent(node) else {
+            return;
+        };
+        if self.frame_tree.host(parent).map(FrameHost::renderer_id) != Some(renderer) {
+            return;
+        }
+        let geometry = sanitize_child_geometry(size, viewport_intersection, visible);
+        self.frame_tree
+            .set_child_reported_geometry(node, Some(geometry));
+        self.apply_child_visual_properties(node);
+    }
+
+    /// Computes physical visual properties for `node` from its stored
+    /// `ChildReportedGeometry` and tab DSF, pushes `UpdateVisualProperties` to
+    /// any live cross-process `current` and `speculative` local roots, and
+    /// pushes `SetRemoteFrameSurface` back to `node`'s parent only when
+    /// `(viewport_size, device_scale_factor)` changed on `current`.
+    fn apply_child_visual_properties(&mut self, node: FrameTreeNodeId) {
+        let Some(geometry) = self.frame_tree.child_reported_geometry(node) else {
+            return;
+        };
+        let dsf = self.visual_properties.device_scale_factor;
+        let (physical_size, physical_intersection, throttled) =
+            physical_subframe_geometry(geometry, dsf);
+
+        let update_host =
+            |host: &mut FrameHost| -> Option<(VisualProperties, bool, Option<SurfaceId>)> {
+                if !host.is_local_root() || host.crashed {
+                    return None;
+                }
+                let vp = host.visual_properties.as_mut()?;
+                let geometry_changed = vp.viewport_size != physical_size
+                    || vp.device_scale_factor != dsf
+                    || vp.local_surface_id.parent_sequence_number == 0;
+                let intersection_changed = vp.viewport_intersection != Some(physical_intersection)
+                    || vp.throttled != throttled;
+                if !geometry_changed && !intersection_changed {
+                    return None;
+                }
+                if geometry_changed {
+                    #[expect(
+                        clippy::arithmetic_side_effects,
+                        reason = "one per subframe resize or DSF change: far fewer than u32::MAX"
+                    )]
+                    {
+                        vp.local_surface_id.parent_sequence_number += 1;
+                    }
+                }
+                vp.viewport_size = physical_size;
+                vp.device_scale_factor = dsf;
+                vp.viewport_intersection = Some(physical_intersection);
+                vp.throttled = throttled;
+                let updated = *vp;
+                let surface_id = host.surface_id();
+                Some((updated, geometry_changed, surface_id))
+            };
+
+        if let Some(current) = self.frame_tree.host_mut(node)
+            && let Some((updated, geometry_changed, surface_id)) = update_host(current)
+        {
+            current
+                .handle
+                .send(RendererMsg::UpdateVisualProperties(updated));
+            if geometry_changed
+                && let Some(surface_id) = surface_id
+                && let Some(parent) = self.frame_tree.parent(node)
+                && let Some(parent_host) = self.frame_tree.host(parent)
+                && !parent_host.crashed
+                && let Some(proxy) = self.frame_tree.proxy(node, parent_host.renderer_id())
+            {
+                parent_host.handle.send(RendererMsg::SetRemoteFrameSurface {
+                    remote: proxy.token,
+                    surface_id: Some(surface_id),
+                });
+            }
+        }
+        if let Some(spec) = self.frame_tree.speculative_host_mut(node)
+            && let Some((updated, _, _)) = update_host(spec)
+        {
+            spec.handle
+                .send(RendererMsg::UpdateVisualProperties(updated));
+        }
     }
 
     /// `RenderWidgetHostImpl::SendScreenRects`: tells every live local root
@@ -4799,6 +5067,20 @@ impl WebContents {
                     self.received_bad_message_from(hosts, renderer, reason);
                 }
             }
+            RendererHostMsg::SynchronizeChildVisualProperties {
+                remote,
+                size,
+                viewport_intersection,
+                visible,
+            } => {
+                self.synchronize_child_visual_properties(
+                    renderer,
+                    *remote,
+                    *size,
+                    *viewport_intersection,
+                    *visible,
+                );
+            }
             RendererHostMsg::DidDetachFrame { frame } => {
                 let node = match self.frame_tree.resolve_owner_child_token(
                     renderer,
@@ -4836,10 +5118,13 @@ impl WebContents {
                     });
                 }
             }
-            for host in std::iter::once(node.current).chain(node.speculative) {
-                if host.is_local_root() {
-                    self.release_local_root_host(hosts, &host, false);
-                }
+            if node.current.is_local_root() {
+                self.release_local_root_host(hosts, &node.current, node.parent_embedder, false);
+            }
+            if let Some(spec) = node.speculative
+                && spec.is_local_root()
+            {
+                self.release_local_root_host(hosts, &spec, None, false);
             }
         }
     }
@@ -4908,7 +5193,7 @@ impl WebContents {
                 if let Some(spec) = self.frame_tree.take_speculative_host(node)
                     && spec.is_local_root()
                 {
-                    self.release_local_root_host(hosts, &spec, true);
+                    self.release_local_root_host(hosts, &spec, None, true);
                 }
             }
         }
@@ -4947,6 +5232,10 @@ impl WebContents {
             }
             drop(self.frame_tree.take_any_document_load(node));
 
+            let parent_embedder = self
+                .frame_tree
+                .parent(node)
+                .and_then(|parent| self.frame_tree.local_root_sink_of(parent));
             let release = if let Some(host) = self.frame_tree.host_mut(node) {
                 host.crashed = true;
                 let sink = host.frame_sink_id.take();
@@ -4963,6 +5252,14 @@ impl WebContents {
                     self.controller.did_stop(nav_id);
                 }
                 if let Some(sink) = sink {
+                    hosts.revoke_all_embeds(renderer, sink);
+                    if let Some((parent_renderer, parent_sink)) = parent_embedder {
+                        hosts.revoke_embed(parent_renderer, parent_sink, sink);
+                        let _ = self.viz.send(VizMsg::UnregisterFrameSinkHierarchy {
+                            parent: parent_sink,
+                            child: sink,
+                        });
+                    }
                     let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
                 }
                 if is_local_root

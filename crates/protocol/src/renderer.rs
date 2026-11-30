@@ -1,7 +1,7 @@
 //! Browser <-> Renderer messages.
 
 use crate::BigBuffer;
-use gfx::{Color, RectF, Size};
+use gfx::{Color, RectF, Size, SizeF};
 use serde::{Deserialize, Serialize};
 
 use crate::input::InputEvent;
@@ -74,7 +74,7 @@ pub enum FrameLoadType {
     /// `ignoreCache`): its subresources too, until its `load`.
     ReloadBypassingCache,
 }
-use crate::viz::{BeginFrameArgs, LocalSurfaceId};
+use crate::viz::{BeginFrameArgs, LocalSurfaceId, SurfaceId};
 use crate::webdriver::{WebDriverCommand, WebDriverError, WebDriverValue};
 
 /// Widget geometry pushed from the browser (`blink::VisualProperties`).
@@ -86,6 +86,14 @@ pub struct VisualProperties {
     /// Allocated by the browser (the embedder) for every geometry change;
     /// the renderer tags the frames it produces for this geometry with it.
     pub local_surface_id: LocalSurfaceId,
+    /// Visible slice of an out-of-process subframe in its own physical pixels
+    /// (`None` for a main frame or before the embedder reports an
+    /// intersection).
+    pub viewport_intersection: Option<RectF>,
+    /// Whether an out-of-process subframe is throttled offscreen or hidden by
+    /// its embedder (`RenderWidgetHostViewChildFrame` /
+    /// `LocalFrameView::UpdateRenderThrottlingStatus`).
+    pub throttled: bool,
 }
 
 impl Default for VisualProperties {
@@ -94,6 +102,8 @@ impl Default for VisualProperties {
             viewport_size: Size::new(800, 600),
             device_scale_factor: 1.0,
             local_surface_id: LocalSurfaceId::default(),
+            viewport_intersection: None,
+            throttled: false,
         }
     }
 }
@@ -342,6 +352,14 @@ pub enum RendererMsg {
     /// represented by `remote` has crashed (Chromium's
     /// `RemoteFrame::ChildProcessGone`). Routed to the parent's `local_root`.
     ChildFrameCrashed { remote: crate::RemoteFrameToken },
+    /// Tells the parent process which Viz [`SurfaceId`] (including its 128-bit
+    /// `EmbedToken`) represents the out-of-process child frame `remote`
+    /// (`None` clears the embedded surface without marking the frame crashed).
+    /// Routed to the parent's `local_root`.
+    SetRemoteFrameSurface {
+        remote: crate::RemoteFrameToken,
+        surface_id: Option<SurfaceId>,
+    },
     /// `CommitNavigation`: the browser has the response's head and the
     /// start of its body, and frame `frame` should show it.
     CommitNavigation {
@@ -1337,6 +1355,21 @@ pub enum RendererHostMsg {
     DevToolsSessionState {
         session: String,
         state: DevToolsSessionState,
+    },
+    /// Reports an attached out-of-process child `<iframe>`'s content-box
+    /// geometry, visible intersection slice (in child CSS pixels), and
+    /// visibility from its parent renderer (`blink::RemoteFrameView::
+    /// PropagateFrameRects` -> `CrossProcessFrameConnector::
+    /// SynchronizeVisualProperties`). Routed to the parent's `local_root`.
+    SynchronizeChildVisualProperties {
+        remote: crate::RemoteFrameToken,
+        /// Content box size in CSS pixels.
+        size: SizeF,
+        /// Visible portion of the child in the child's own CSS coordinates
+        /// (empty when offscreen, clipped out, or hidden).
+        viewport_intersection: RectF,
+        /// Whether the `<iframe>` has a non-empty layout box and is visible.
+        visible: bool,
     },
     /// The renderer has gone, exited or crashed. The renderer never sends
     /// it: the browser's IO thread reports it once the renderer's channel

@@ -213,6 +213,9 @@ impl RenderThread {
                 is_main_frame: pending.is_main_frame,
                 replication: pending.replication,
             });
+            if let Some(surface_id) = pending.surface_id {
+                engine.set_remote_frame_surface(pending.token, Some(surface_id));
+            }
             if pending.crashed {
                 engine.child_frame_crashed(pending.token);
             }

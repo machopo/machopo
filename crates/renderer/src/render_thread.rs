@@ -617,6 +617,48 @@ struct LocalRootWidget {
     network_agent: Rc<network_agent::NetworkAgent>,
     log_agent: Rc<log_agent::LogAgent>,
     root_frame: Option<dom_api::FrameId>,
+    /// Last visual geometry reported to the browser for each attached remote
+    /// child `<iframe>` in this local root (for scroll-threshold debouncing).
+    last_sent_child_visuals: std::collections::HashMap<RemoteFrameToken, SentChildVisualProperties>,
+}
+
+/// Snapshot of the last `SynchronizeChildVisualProperties` sent to the browser
+/// for one attached remote `<iframe>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SentChildVisualProperties {
+    pub(super) size: gfx::SizeF,
+    pub(super) viewport_intersection: RectF,
+    pub(super) visible: bool,
+}
+
+/// Pure-scroll shift threshold (half of the compositor's 256 CSS px prepaint
+/// margin) before re-sending `SynchronizeChildVisualProperties`.
+const SCROLL_INTERSECTION_THRESHOLD_CSS: f32 = 128.0;
+
+pub(super) fn should_send_child_visual_properties(
+    last: Option<SentChildVisualProperties>,
+    now: SentChildVisualProperties,
+) -> bool {
+    let Some(prev) = last else {
+        return true;
+    };
+    if prev.size != now.size || prev.visible != now.visible {
+        return true;
+    }
+    let prev_empty = prev.viewport_intersection.is_empty();
+    let now_empty = now.viewport_intersection.is_empty();
+    if prev_empty != now_empty {
+        return true;
+    }
+    if now_empty {
+        return false;
+    }
+    let p = prev.viewport_intersection;
+    let n = now.viewport_intersection;
+    (n.x - p.x).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
+        || (n.y - p.y).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
+        || (n.right() - p.right()).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
+        || (n.bottom() - p.bottom()).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
 }
 
 /// Short-lived static split borrow of one [`LocalRootWidget`], its
@@ -639,6 +681,7 @@ pub(super) struct PendingRemoteFrame {
     pub(super) parent: Option<FrameToken>,
     pub(super) is_main_frame: bool,
     pub(super) replication: FrameReplicationState,
+    pub(super) surface_id: Option<protocol::viz::SurfaceId>,
     pub(super) crashed: bool,
 }
 
@@ -1292,6 +1335,7 @@ impl RenderThread {
             network_agent,
             log_agent,
             root_frame: None,
+            last_sent_child_visuals: std::collections::HashMap::new(),
         });
 
         if self.engine.is_some() {
@@ -1316,10 +1360,19 @@ impl RenderThread {
                         visual_properties.device_scale_factor,
                         visual_properties.local_surface_id,
                     );
+                    widget
+                        .layer_tree_host
+                        .set_viewport_intersection(visual_properties.viewport_intersection);
                 }
+            } else {
+                active.root.visual_properties.viewport_intersection =
+                    visual_properties.viewport_intersection;
+                active.root.visual_properties.throttled = visual_properties.throttled;
             }
             if hidden {
                 active.set_page_visible(false);
+            } else if active.root.visual_properties.throttled {
+                active.update_compositor_visibility();
             }
             if is_main_frame || first_local_root {
                 active.set_focus(focused);
@@ -1510,6 +1563,7 @@ impl RenderThread {
                 network_agent: opened.network_agent,
                 log_agent: opened.log_agent,
                 root_frame: Some(root_frame),
+                last_sent_child_visuals: std::collections::HashMap::new(),
             });
 
             if let Some(mut active) = self.active_root(opened.local_root) {
@@ -1533,10 +1587,15 @@ impl RenderThread {
                             opened.visual_properties.device_scale_factor,
                             opened.visual_properties.local_surface_id,
                         );
+                        widget.layer_tree_host.set_viewport_intersection(
+                            opened.visual_properties.viewport_intersection,
+                        );
                     }
                 }
                 if opened.hidden {
                     active.set_page_visible(false);
+                } else if active.root.visual_properties.throttled {
+                    active.update_compositor_visibility();
                 }
                 active.set_focus(opened.focused);
                 active.show_initial_document();
@@ -1664,6 +1723,7 @@ impl RenderThread {
             parent,
             is_main_frame,
             replication,
+            surface_id: None,
             crashed: false,
         });
     }
@@ -1673,6 +1733,14 @@ impl RenderThread {
             if engine.delete_remote_frame(remote) {
                 self.for_each_root(|active| {
                     active.forget_gone_frames();
+                    if active
+                        .root
+                        .last_sent_child_visuals
+                        .remove(&remote)
+                        .is_some()
+                    {
+                        active.request_main_frame();
+                    }
                 });
             }
             return;
@@ -1718,6 +1786,33 @@ impl RenderThread {
             .find(|rf| rf.token == remote)
         {
             pending.crashed = true;
+            pending.surface_id = None;
+        }
+    }
+
+    fn handle_set_remote_frame_surface(
+        &mut self,
+        local_root: Option<LocalFrameToken>,
+        remote: RemoteFrameToken,
+        surface_id: Option<protocol::viz::SurfaceId>,
+    ) {
+        if let Some(engine) = &mut self.engine {
+            if engine.set_remote_frame_surface(remote, surface_id)
+                && let Some(mut active) = local_root.and_then(|r| self.active_root(r))
+            {
+                active.request_main_frame();
+            }
+            return;
+        }
+        if let Some(pending) = self
+            .pending_remote_frames
+            .iter_mut()
+            .find(|rf| rf.token == remote)
+        {
+            pending.surface_id = surface_id;
+            if surface_id.is_some() {
+                pending.crashed = false;
+            }
         }
     }
 
@@ -1799,6 +1894,9 @@ impl RenderThread {
             }
             RendererMsg::ChildFrameCrashed { remote } => {
                 self.handle_child_frame_crashed(local_root, remote);
+            }
+            RendererMsg::SetRemoteFrameSurface { remote, surface_id } => {
+                self.handle_set_remote_frame_surface(local_root, remote, surface_id);
             }
             RendererMsg::CommitNavigation {
                 frame,
@@ -1948,6 +2046,8 @@ impl RenderThread {
             | RendererMsg::DedicatedWorkerScript { .. } => {}
             RendererMsg::UpdateVisualProperties(props) => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    let prev_intersection = active.root.visual_properties.viewport_intersection;
+                    let prev_throttled = active.root.visual_properties.throttled;
                     active.root.visual_properties = props;
                     active.set_viewport();
                     if let Some(widget) = active.widget_opt() {
@@ -1956,6 +2056,15 @@ impl RenderThread {
                             props.device_scale_factor,
                             props.local_surface_id,
                         );
+                        widget
+                            .layer_tree_host
+                            .set_viewport_intersection(props.viewport_intersection);
+                    }
+                    active.update_compositor_visibility();
+                    if prev_intersection != props.viewport_intersection
+                        || prev_throttled != props.throttled
+                    {
+                        active.synchronize_child_visual_properties();
                     }
                     active.request_main_frame();
                 }
@@ -2412,8 +2521,12 @@ impl ActiveRoot<'_> {
         }
     }
 
-    fn set_page_visible(&mut self, visible: bool) {
-        self.root.hidden = !visible;
+    fn effective_compositor_visible(&self) -> bool {
+        !self.root.hidden && !self.root.visual_properties.throttled
+    }
+
+    fn update_compositor_visibility(&mut self) {
+        let visible = self.effective_compositor_visible();
         if let Some(widget) = self.widget_opt() {
             widget.layer_tree_host.set_visible(visible);
         }
@@ -2425,6 +2538,11 @@ impl ActiveRoot<'_> {
                 }
             }
         }
+    }
+
+    fn set_page_visible(&mut self, visible: bool) {
+        self.root.hidden = !visible;
+        self.update_compositor_visibility();
         if !self.root.is_main_frame || self.page.page_hidden == !visible {
             return;
         }
@@ -3131,6 +3249,19 @@ mod tests {
         fn child_frame_crashed(&mut self, remote: RemoteFrameToken) -> bool {
             let existed = self.remotes.contains(&remote);
             self.record(format!("child_frame_crashed:{remote}:{existed}"));
+            existed
+        }
+
+        fn set_remote_frame_surface(
+            &mut self,
+            remote: RemoteFrameToken,
+            surface_id: Option<protocol::viz::SurfaceId>,
+        ) -> bool {
+            let existed = self.remotes.contains(&remote);
+            self.record(format!(
+                "set_remote_frame_surface:{remote}:{existed}:{}",
+                surface_id.is_some()
+            ));
             existed
         }
 
@@ -3979,5 +4110,162 @@ mod tests {
             main_msgs.get(1),
             Some(RendererHostMsg::RequestClose)
         ));
+    }
+
+    #[test]
+    fn should_send_child_visual_properties_debounces_small_scrolls_and_syncs_boundaries() {
+        let initial = SentChildVisualProperties {
+            size: gfx::SizeF::new(200.0, 400.0),
+            viewport_intersection: RectF::new(0.0, 0.0, 200.0, 300.0),
+            visible: true,
+        };
+        assert!(should_send_child_visual_properties(None, initial));
+        assert!(!should_send_child_visual_properties(Some(initial), initial));
+
+        // Pure scroll under 128 CSS px threshold is suppressed.
+        let small_scroll = SentChildVisualProperties {
+            viewport_intersection: RectF::new(0.0, 100.0, 200.0, 300.0),
+            ..initial
+        };
+        assert!(!should_send_child_visual_properties(
+            Some(initial),
+            small_scroll
+        ));
+
+        // Pure scroll at/above 128 CSS px threshold sends immediately.
+        let large_scroll = SentChildVisualProperties {
+            viewport_intersection: RectF::new(0.0, 128.0, 200.0, 300.0),
+            ..initial
+        };
+        assert!(should_send_child_visual_properties(
+            Some(initial),
+            large_scroll
+        ));
+
+        // Size change always sends immediately even with unchanged intersection.
+        let resized = SentChildVisualProperties {
+            size: gfx::SizeF::new(201.0, 400.0),
+            ..initial
+        };
+        assert!(should_send_child_visual_properties(Some(initial), resized));
+
+        // Visibility change always sends immediately.
+        let hidden = SentChildVisualProperties {
+            visible: false,
+            ..initial
+        };
+        assert!(should_send_child_visual_properties(Some(initial), hidden));
+
+        // Leaving and re-entering viewport (empty <-> non-empty) always sends.
+        let offscreen = SentChildVisualProperties {
+            viewport_intersection: RectF::default(),
+            ..initial
+        };
+        assert!(should_send_child_visual_properties(
+            Some(initial),
+            offscreen
+        ));
+        assert!(!should_send_child_visual_properties(
+            Some(offscreen),
+            offscreen
+        ));
+        assert!(should_send_child_visual_properties(
+            Some(offscreen),
+            initial
+        ));
+    }
+
+    #[test]
+    fn set_remote_frame_surface_buffers_before_engine_and_routes_after() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let page = PageToken(1);
+        let root = LocalFrameToken([0x01; 16]);
+        let remote = RemoteFrameToken([0xAA; 16]);
+        let surface = protocol::viz::SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 2,
+                sink_id: 1,
+            },
+            local_surface_id: protocol::viz::LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: protocol::viz::EmbedToken([0x55; 16]),
+            },
+        };
+
+        thread.handle_message(
+            None,
+            RendererMsg::CreateRemoteFrame {
+                page,
+                token: remote,
+                devtools_frame_token: DevToolsFrameToken([0x11; 16]),
+                parent: None,
+                is_main_frame: false,
+                replication: FrameReplicationState::default(),
+            },
+        );
+        thread.handle_message(
+            Some(root),
+            RendererMsg::SetRemoteFrameSurface {
+                remote,
+                surface_id: Some(surface),
+            },
+        );
+        assert_eq!(thread.pending_remote_frames.len(), 1);
+        assert_eq!(thread.pending_remote_frames[0].surface_id, Some(surface));
+
+        // Creating a local root and instantiating the engine replays the buffered surface.
+        thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                local_root: root,
+                devtools_frame_token: DevToolsFrameToken([0x22; 16]),
+                page,
+                is_main_frame: true,
+                parent: None,
+                replication: FrameReplicationState::default(),
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 1,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: false,
+                focused: true,
+            },
+        );
+        thread.ensure_engine(false);
+        let events = take_stub_events(&mut thread);
+        assert!(
+            events
+                .iter()
+                .any(|e| e == &format!("set_remote_frame_surface:{remote}:true:true")),
+            "buffered surface must replay into engine: {events:?}"
+        );
+
+        // Live updates after engine startup route directly to engine and request a main frame.
+        let before = thread.local_roots[0]
+            .widget
+            .as_ref()
+            .unwrap()
+            .main_frame_requests;
+        thread.handle_message(
+            Some(root),
+            RendererMsg::SetRemoteFrameSurface {
+                remote,
+                surface_id: None,
+            },
+        );
+        let after = thread.local_roots[0]
+            .widget
+            .as_ref()
+            .unwrap()
+            .main_frame_requests;
+        assert!(after > before);
+        let live_events = take_stub_events(&mut thread);
+        assert!(
+            live_events
+                .iter()
+                .any(|e| e == &format!("set_remote_frame_surface:{remote}:true:false"))
+        );
     }
 }
