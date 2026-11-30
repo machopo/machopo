@@ -1,7 +1,8 @@
 # RFC 0145：Cross-origin isolation（COEP、`crossOriginIsolated`、`SharedArrayBuffer`）
 
 - 開始日期：2026-11-30
-- 狀態：👍 已接受：2026-11-30
+- 狀態：🚧 已排程：2026-11-30
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`X`**（M3 的最後一塊），接在 `W2`（[RFC 0141](../0141-cross-origin-opener-policy/README.md)，COOP）和 [RFC 0128](../0128-orb/README.md)（CORP）之後。
