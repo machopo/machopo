@@ -71,11 +71,24 @@ pub struct PendingLayer {
     /// compositor draws from the canvas's bitmap (a texture layer), not
     /// from the item.
     pub canvas: Option<CanvasLayer>,
+    /// An out-of-process `<iframe>`'s layer: its one chunk is the remote
+    /// frame's item, which the compositor draws as a `SurfaceLayer` (Blink's
+    /// foreign layer of a `RemoteFrameView`).
+    pub remote_frame: Option<RemoteFrameLayer>,
 }
 
 /// What a canvas's layer is of: the element, and where its item is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CanvasLayer {
+    pub element: NodeId,
+    /// Its chunk's: the layer's space and clip are its own.
+    pub state: PropertyTreeState,
+}
+
+/// What a remote frame's layer is of: the `<iframe>` element, and where its
+/// item is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RemoteFrameLayer {
     pub element: NodeId,
     /// Its chunk's: the layer's space and clip are its own.
     pub state: PropertyTreeState,
@@ -139,6 +152,24 @@ fn canvas_layer(
             element: item.client?,
             state,
         })
+}
+
+/// The remote `<iframe>` whose layer `chunk` is, if it is a remote frame's
+/// chunk whose space is not flattened.
+fn remote_frame_layer(
+    artifact: &PaintArtifact,
+    trees: &PropertyTrees,
+    chunk: usize,
+) -> Option<RemoteFrameLayer> {
+    let chunk = &artifact.chunks[chunk];
+    let item = &artifact.items[chunk.items.start];
+    let state = chunk.state;
+    (item.kind == DisplayItemKind::RemoteFrame && can_be_layer(trees, state.transform)).then_some(
+        RemoteFrameLayer {
+            element: item.client?,
+            state,
+        },
+    )
 }
 
 /// For each transform node, whether it is a sticky box's translation that
@@ -253,12 +284,14 @@ pub fn layerize_with(
         effect: EffectNodeId(0),
         bounds: RectF::default(),
         canvas: None,
+        remote_frame: None,
     }];
     for (index, chunk) in artifact.chunks.iter().enumerate() {
         let scroller = scroller_of[chunk.state.transform.0];
         let sticky = sticky_of[chunk.state.transform.0];
         let fixed = trees.is_fixed(chunk.state.transform);
         let canvas = canvas_layer(artifact, trees, index, max_texture_size);
+        let remote_frame = remote_frame_layer(artifact, trees, index);
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "index < artifact.chunks.len()"
@@ -270,7 +303,9 @@ pub fn layerize_with(
                     && last.sticky == sticky
                     && last.fixed == fixed
                     && last.canvas.is_none()
-                    && canvas.is_none() =>
+                    && canvas.is_none()
+                    && last.remote_frame.is_none()
+                    && remote_frame.is_none() =>
             {
                 if last.chunks.is_empty() {
                     last.chunks.start = index;
@@ -285,6 +320,7 @@ pub fn layerize_with(
                 effect: EffectNodeId(0),
                 bounds: RectF::default(),
                 canvas,
+                remote_frame,
             }),
         }
     }
@@ -293,8 +329,9 @@ pub fn layerize_with(
     let dsf = artifact.device_scale_factor;
     let root = TransformNodeId(0);
     for (index, layer) in layers.iter_mut().enumerate() {
-        // A canvas's: its item's rect, in its own space (snapped already).
-        if layer.canvas.is_some() {
+        // A canvas's or remote frame's: its item's rect, in its own space
+        // (snapped already).
+        if layer.canvas.is_some() || layer.remote_frame.is_some() {
             layer.bounds =
                 artifact.items[artifact.chunks[layer.chunks.start].items.start].visual_rect;
             continue;
@@ -366,7 +403,7 @@ fn handed_effects(
                     Some(at) if at != index => handed[effect.0] = true,
                     Some(_) => {}
                 }
-                if layer.canvas.is_some() {
+                if layer.canvas.is_some() || layer.remote_frame.is_some() {
                     handed[effect.0] = true;
                 }
                 let node = &trees.effect[effect.0];
@@ -640,13 +677,20 @@ fn layer_effects(
                     }
                 }
             }
-            if !sure {
+            // A remote frame's `SurfaceDrawQuad` has no texture-coordinate crop,
+            // so it cannot bear a non-axis-aligned clip in layer space without
+            // shifting the child surface's origin; synthesize an axis-alignment
+            // render surface instead when no definite intermediate surface
+            // already bears the clip.
+            let layer_can_bear = layer.remote_frame.is_none();
+            if !sure && layer_can_bear {
                 bearers.push(layer_space);
             }
             let in_targets = targets
                 .iter()
                 .all(|&target| keeps_axes(trees, node.transform, target));
             let on_bearers = !node.is_rounded()
+                && (sure || layer_can_bear)
                 && bearers.iter().all(|&bearer| {
                     trees
                         .to_ancestor(bearer, node.transform)
@@ -772,12 +816,15 @@ fn snap_out(rect: RectF, grid: f32) -> RectF {
 }
 
 impl PendingLayer {
-    /// The space the layer's content is in: a canvas's own, its sticky
-    /// box's translation, its container's scroll translation, or the
-    /// root's.
+    /// The space the layer's content is in: a canvas's or remote frame's own,
+    /// its sticky box's translation, its container's scroll translation, or
+    /// the root's.
     pub fn transform(&self, trees: &PropertyTrees) -> TransformNodeId {
         if let Some(canvas) = self.canvas {
             return canvas.state.transform;
+        }
+        if let Some(remote_frame) = self.remote_frame {
+            return remote_frame.state.transform;
         }
         if let Some(sticky) = self.sticky {
             return sticky;
@@ -786,12 +833,15 @@ impl PendingLayer {
             .map_or(TransformNodeId(0), |s| trees.scroll(s).scroll_translation)
     }
 
-    /// The clip the compositor applies to the whole layer: a canvas's own
-    /// (and so all around it), the one its sticky box is under, its
-    /// container's overflow clip, or none.
+    /// The clip the compositor applies to the whole layer: a canvas's or
+    /// remote frame's own (and so all around it), the one its sticky box is
+    /// under, its container's overflow clip, or none.
     pub fn clip(&self, trees: &PropertyTrees) -> ClipNodeId {
         if let Some(canvas) = self.canvas {
             return canvas.state.clip;
+        }
+        if let Some(remote_frame) = self.remote_frame {
+            return remote_frame.state.clip;
         }
         if let Some(sticky) = self.sticky {
             return trees.transform[sticky.0]

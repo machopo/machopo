@@ -22,8 +22,8 @@ use browser::{
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
-    ClipNode, ClipNodeId, LayerId, LayerProperties, LayerTreeHost, LayerTreeSettings, PictureLayer,
-    PropertyTrees, SingleThreadProxy, SurfaceLayer, TransformNodeId,
+    ClipNode, ClipNodeId, Layer, LayerId, LayerProperties, LayerTreeHost, LayerTreeSettings,
+    PictureLayer, PropertyTrees, SingleThreadProxy, SurfaceLayer, TransformNodeId,
 };
 use crossbeam_channel::Sender;
 use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
@@ -31,7 +31,7 @@ use protocol::TabId;
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    CompositorFrameSinkSender, ContextProvider, FrameSinkId, LocalSurfaceId, VizMsg,
+    CompositorFrameSinkSender, ContextProvider, FrameSinkId, LocalSurfaceId, SurfaceId, VizMsg,
 };
 use std::sync::Arc;
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -295,6 +295,13 @@ pub struct BrowserView {
     sad_tab: SadTab,
     /// Where sad tabs were last drawn, physical px, and their corners.
     sad_drawn: Vec<(Rect, f32, sad_tab::Reason)>,
+    /// Live web views last placed as `Layer::Surface`, physical px, corners,
+    /// primary and fallback surface ids.
+    surfaces_drawn: Vec<(Rect, f32, SurfaceId, Option<SurfaceId>)>,
+    /// Viz channel for `BROWSER_FRAME_SINK`'s `FrameSinkHierarchy` updates.
+    viz: Sender<VizMsg>,
+    /// Child sinks currently registered under `BROWSER_FRAME_SINK` in Viz.
+    registered_hierarchy: HashSet<FrameSinkId>,
     /// Physical px.
     size: Size,
     scale: f32,
@@ -368,8 +375,10 @@ impl BrowserView {
             let _ = viz.send(VizMsg::RegisterFrameSinkId(BROWSER_FRAME_SINK, client));
             images
         });
-        let frame_sink =
-            ChannelLayerTreeFrameSink::new(CompositorFrameSinkSender::new(BROWSER_FRAME_SINK, viz));
+        let frame_sink = ChannelLayerTreeFrameSink::new(CompositorFrameSinkSender::new(
+            BROWSER_FRAME_SINK,
+            viz.clone(),
+        ));
         let tab = web_contents.tab();
         Self {
             tabs: TabStripModel::new(web_contents),
@@ -400,6 +409,9 @@ impl BrowserView {
             chrome_invalidation: None,
             sad_tab: SadTab::new(),
             sad_drawn: Vec::new(),
+            surfaces_drawn: Vec::new(),
+            viz,
+            registered_hierarchy: HashSet::new(),
             size: Size::new(0, 0),
             scale: 1.0,
             origin: PointF::new(0.0, 0.0),
@@ -2008,6 +2020,21 @@ impl BrowserView {
                 (view.bounds, view.radius, sad_tab::Reason::of(exit))
             })
             .collect();
+        let surfaces: Vec<(Rect, f32, SurfaceId, Option<SurfaceId>)> = self
+            .web_views
+            .iter()
+            .filter(|view| !view.bounds.is_empty() && !self.crashed(view.contents))
+            .filter_map(|view| {
+                let contents = self.contents(view.contents)?;
+                Some((
+                    view.bounds,
+                    view.radius,
+                    contents.surface_id(),
+                    contents.fallback_surface_id(),
+                ))
+            })
+            .collect();
+        self.sync_surface_hierarchy(&surfaces);
         let popup_dirty = std::mem::take(&mut self.popup_dirty);
         // The UI's tree, painted where it changed (`None`: nothing did).
         let chrome_changed = match self.chrome.tree.paint() {
@@ -2018,12 +2045,15 @@ impl BrowserView {
             }
             None => false,
         };
-        if chrome_changed || sad != self.sad_drawn || popup_dirty {
+        if chrome_changed || sad != self.sad_drawn || surfaces != self.surfaces_drawn || popup_dirty
+        {
             let mut trees = PropertyTrees::default();
             let layers_now = &self.chrome_layers;
             self.chrome_layer_ids
                 .retain(|owner, _| layers_now.iter().any(|layer| layer.owner == Some(*owner)));
-            let mut layers = Vec::new();
+            let mut layers: Vec<Layer> = Vec::new();
+            // Floating sidebar layers go after the web views in paint order.
+            let mut floating_layers: Vec<Layer> = Vec::new();
             let floating = self.chrome.floating_panel();
             for layer in &self.chrome_layers {
                 // Each list is read again only when it is a new one: the
@@ -2034,7 +2064,7 @@ impl BrowserView {
                     // The window: the web views are drawn over it where the
                     // UI lays them out, and where no op draws its tiles
                     // aren't rastered.
-                    None => layers.push(PictureLayer {
+                    None => layers.push(Layer::Picture(PictureLayer {
                         id: LayerId(1),
                         bounds: layer.size,
                         display_list,
@@ -2042,7 +2072,7 @@ impl BrowserView {
                         background_color: Color::WHITE,
                         invalidation,
                         properties: LayerProperties::default(),
-                    }),
+                    })),
                     // A view's scrolled children (`views::ScrollView`'s
                     // contents layer), moved by the offset and cut to the
                     // view; or a view painted to a layer of its own.
@@ -2060,7 +2090,14 @@ impl BrowserView {
                             radii: Default::default(),
                             paths: None,
                         });
-                        layers.push(PictureLayer {
+                        let is_floating =
+                            floating.is_some_and(|panel| self.chrome.tree.is_within(owner, panel));
+                        let target = if is_floating {
+                            &mut floating_layers
+                        } else {
+                            &mut layers
+                        };
+                        target.push(Layer::Picture(PictureLayer {
                             id,
                             bounds: layer.size,
                             display_list,
@@ -2070,13 +2107,9 @@ impl BrowserView {
                             properties: LayerProperties {
                                 origin: layer.origin,
                                 clip,
-                                // The sidebar floated over the page, and
-                                // what scrolls in it.
-                                over_surfaces: floating
-                                    .is_some_and(|panel| self.chrome.tree.is_within(owner, panel)),
                                 ..Default::default()
                             },
-                        });
+                        }));
                     }
                 }
             }
@@ -2091,7 +2124,7 @@ impl BrowserView {
                     radii: [SizeF::new(radius, radius); 4],
                     paths: None,
                 });
-                layers.push(PictureLayer {
+                layers.push(Layer::Picture(PictureLayer {
                     id: LayerId(id),
                     bounds: at.size(),
                     display_list: Arc::new(self.sad_tab.paint(
@@ -2107,12 +2140,48 @@ impl BrowserView {
                         clip,
                         ..Default::default()
                     },
-                });
+                }));
             }
-            // The dropdown, over the web views too.
+            // In the web views' order: a later one is drawn over an earlier
+            // one, as it is hit first. The compositor rounds them back to the
+            // bounds' whole pixels.
+            for (&(bounds, radius, surface_id, fallback_surface_id), id) in surfaces.iter().zip(2..)
+            {
+                let at = css(bounds);
+                let clip = if radius > 0.0 {
+                    let clip = ClipNodeId(trees.clip.len());
+                    trees.clip.push(ClipNode {
+                        parent: Some(ClipNodeId(0)),
+                        transform: TransformNodeId(0),
+                        rect: Some(at),
+                        radii: [SizeF::new(radius, radius); 4],
+                        paths: None,
+                    });
+                    clip
+                } else {
+                    ClipNodeId(0)
+                };
+                layers.push(Layer::Surface(SurfaceLayer {
+                    id: LayerId(id),
+                    bounds: at.size(),
+                    surface_id,
+                    // The page before, as another site's renderer takes the
+                    // tab's place, till that one draws.
+                    fallback_surface_id,
+                    background_color: Color::WHITE,
+                    properties: LayerProperties {
+                        origin: PointF::new(at.x, at.y),
+                        clip,
+                        ..Default::default()
+                    },
+                }));
+            }
+            // The sidebar floated over the page, and what scrolls in it.
+            layers.extend(floating_layers);
+            // The dropdown, over the web views and floating sidebar too.
             if let Some(popup) = &mut self.popup {
                 let at = popup.rect();
-                layers.push(PictureLayer {
+                layers.push(Layer::Picture(PictureLayer {
                     id: LayerId(50),
                     bounds: at.size(),
                     display_list: Arc::new(popup.paint(self.chrome.tree.text())),
@@ -2121,42 +2190,42 @@ impl BrowserView {
                     invalidation: None,
                     properties: LayerProperties {
                         origin: PointF::new(at.x, at.y),
-                        over_surfaces: true,
                         ..Default::default()
                     },
-                });
+                }));
             }
             self.compositor.set_layers(layers, trees);
             self.sad_drawn = sad;
+            self.surfaces_drawn = surfaces;
         }
-        // In the web views' order: a later one is drawn over an earlier
-        // one, as it is hit first. The compositor rounds them back to the
-        // bounds' whole pixels.
-        let surfaces = self
-            .web_views
-            .iter()
-            .zip(2..)
-            .filter(|(view, _)| !view.bounds.is_empty() && !self.crashed(view.contents))
-            .filter_map(|(view, id)| {
-                let bounds = css(view.bounds);
-                let contents = self.contents(view.contents)?;
-                Some(SurfaceLayer {
-                    id: LayerId(id),
-                    position: PointF::new(bounds.x, bounds.y),
-                    bounds: bounds.size(),
-                    surface_id: contents.surface_id(),
-                    // The page before, as another site's renderer takes the
-                    // tab's place, till that one draws.
-                    fallback_surface_id: contents.fallback_surface_id(),
-                    background_color: Color::WHITE,
-                    corner_radius: view.radius,
-                })
-            })
-            .collect();
-        self.compositor.set_surface_layers(surfaces);
         if self.compositor.needs_commit() {
             self.compositor.composite();
         }
+    }
+
+    /// Keeps Viz's `FrameSinkHierarchy` for `BROWSER_FRAME_SINK` in sync with
+    /// the primary and fallback surfaces embedded by live web views.
+    fn sync_surface_hierarchy(&mut self, surfaces: &[(Rect, f32, SurfaceId, Option<SurfaceId>)]) {
+        let mut want = HashSet::new();
+        for &(_, _, primary, fallback) in surfaces {
+            want.insert(primary.frame_sink_id);
+            if let Some(fb) = fallback {
+                want.insert(fb.frame_sink_id);
+            }
+        }
+        for &child in want.difference(&self.registered_hierarchy) {
+            let _ = self.viz.send(VizMsg::RegisterFrameSinkHierarchy {
+                parent: BROWSER_FRAME_SINK,
+                child,
+            });
+        }
+        for &child in self.registered_hierarchy.difference(&want) {
+            let _ = self.viz.send(VizMsg::UnregisterFrameSinkHierarchy {
+                parent: BROWSER_FRAME_SINK,
+                child,
+            });
+        }
+        self.registered_hierarchy = want;
     }
 
     /// The GPU was lost and Viz has a new one: the toolbar's tiles go on

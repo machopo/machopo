@@ -1,0 +1,146 @@
+timeout = 180
+test = ["cargo", "test", "-q", "-p", "protocol", "-p", "viz"]
+
+[[mutant]]
+name = "protocol: LocalSurfaceId::is_older_than ignores embed_token mismatch"
+file = "crates/protocol/src/viz.rs"
+from = '''        self.embed_token == other.embed_token
+            && (self.parent_sequence_number, self.child_sequence_number)
+                < (other.parent_sequence_number, other.child_sequence_number)'''
+to = '''        (self.parent_sequence_number, self.child_sequence_number)
+            < (other.parent_sequence_number, other.child_sequence_number)'''
+test = ["cargo", "test", "-q", "-p", "protocol", "local_surface_id_only_orders_within_the_same_embed_token"]
+
+[[mutant]]
+name = "viz: SurfaceAggregator skips primary FrameSinkHierarchy check"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''let primary_allowed = manager.allows_embed(sink, surface_id.frame_sink_id);'''
+to = '''let primary_allowed = true;'''
+test = ["cargo", "test", "-q", "-p", "viz", "unauthorized_surface_embedding_is_ignored_and_not_tracked"]
+
+[[mutant]]
+name = "viz: SurfaceManager::latest_for_token ignores embed_token"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''(surface.local_surface_id.embed_token == token).then_some(&surface.frame)'''
+to = '''{ let _ = token; Some(&surface.frame) }'''
+test = ["cargo", "test", "-q", "-p", "viz", "embed_token_mismatch_blocks_aggregation_and_rotation_accepts_reset_sequences"]
+
+[[mutant]]
+name = "viz: surface_pass key ignores embedding dimensions"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''let key = PassKey::Surface(child_sink, child_root.id, w_bits, h_bits);'''
+to = '''let key = PassKey::Surface(child_sink, child_root.id, 0, 0);'''
+test = ["cargo", "test", "-q", "-p", "viz", "surface_pass_key_distinguishes_different_embedding_sizes"]
+
+[[mutant]]
+name = "viz: merged surface still emits transparent background quad"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                    // Behind the surface's quads (the list is front to back);
+                    // skip a fully transparent background quad.
+                    if background.a != 0 {'''
+to = '''                    // Behind the surface's quads (the list is front to back);
+                    // skip a fully transparent background quad.
+                    if true {'''
+test = ["cargo", "test", "-q", "-p", "viz", "transparent_surface_background_skips_solid_color_quad"]
+
+[[mutant]]
+name = "viz: SurfaceManager::remove leaks hierarchy edges"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''    pub fn remove(&mut self, sink: FrameSinkId) {
+        self.surfaces.remove(&sink);
+        self.hierarchy.remove(&sink);'''
+to = '''    pub fn remove(&mut self, sink: FrameSinkId) {
+        self.surfaces.remove(&sink);'''
+test = ["cargo", "test", "-q", "-p", "viz", "remove_sink_clears_hierarchy_edges_as_parent_and_child"]
+
+[[mutant]]
+name = "viz: Display::register_frame_sink_hierarchy skips needs_draw"
+file = "crates/viz/src/display.rs"
+from = '''    pub fn register_frame_sink_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) {
+        if self.surfaces.register_hierarchy(parent, child) {
+            self.needs_draw = true;
+        }
+    }'''
+to = '''    pub fn register_frame_sink_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) {
+        let _ = self.surfaces.register_hierarchy(parent, child);
+    }'''
+test = ["cargo", "test", "-q", "-p", "viz", "frame_sink_hierarchy_gates_embedded_redraws"]
+
+[[mutant]]
+name = "paint: RemoteFrame not isolated into its own PaintChunk"
+file = "crates/paint/src/lib.rs"
+from = '''        let alone = matches!(
+            item.kind,
+            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame
+        );'''
+to = '''        let alone = matches!(item.kind, DisplayItemKind::Canvas);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "plain_remote_frame_gets_its_own_chunk_and_layer_between_siblings"]
+
+[[mutant]]
+name = "paint: handed_effects omits remote_frame"
+file = "crates/paint/src/layerize.rs"
+from = '''                if layer.canvas.is_some() || layer.remote_frame.is_some() {
+                    handed[effect.0] = true;
+                }'''
+to = '''                if layer.canvas.is_some() {
+                    handed[effect.0] = true;
+                }'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "borderless_remote_frame_with_own_opacity_hands_effect_to_compositor"]
+
+[[mutant]]
+name = "paint: layer_effects allows remote_frame to bear non-axis-aligned clip"
+file = "crates/paint/src/layerize.rs"
+from = '''let layer_can_bear = layer.remote_frame.is_none();'''
+to = '''let layer_can_bear = true;'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "remote_frame_under_turned_clip_synthesizes_axis_alignment_effect"]
+
+[[mutant]]
+name = "paint: sad frame draws icon even in tiny box"
+file = "crates/paint/src/lib.rs"
+from = '''if rect.width >= MIN_ICON_BOX && rect.height >= MIN_ICON_BOX {'''
+to = '''if rect.width >= 0.0 && rect.height >= 0.0 {'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "remote_frame_crashed_paints_sad_frame_and_skips_icon_when_too_small"]
+
+[[mutant]]
+name = "compositor: prepare_tiles ignores viewport_intersection"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''        let (viewport, interest) = match tree.viewport_intersection {'''
+to = '''        let (viewport, interest) = match None::<RectF> {'''
+test = ["cargo", "test", "-q", "-p", "compositor", "viewport_intersection_limits_tile_preparation_and_drops_offscreen_tiles"]
+
+[[mutant]]
+name = "compositor: damage_of_commit ignores SurfaceLayer changes"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                (LayerImpl::Surface(was), LayerImpl::Surface(is)) => {
+                    if was == is {
+                        continue;
+                    }
+                    &all
+                }'''
+to = '''                (LayerImpl::Surface(_was), LayerImpl::Surface(_is)) => {
+                    continue;
+                }'''
+test = ["cargo", "test", "-q", "-p", "compositor", "surface_layer_moves_with_scroll_and_updates_damage_on_surface_change"]
+
+[[mutant]]
+name = "shell: BrowserView skips RegisterFrameSinkHierarchy"
+file = "crates/shell/src/browser_view.rs"
+from = '''        for &child in want.difference(&self.registered_hierarchy) {
+            let _ = self.viz.send(VizMsg::RegisterFrameSinkHierarchy {
+                parent: BROWSER_FRAME_SINK,
+                child,
+            });
+        }'''
+to = '''        for &_child in want.difference(&self.registered_hierarchy) {
+        }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "browser_view::a_new_frame_from_the_tab_alone_is_drawn"]
+
+[[mutant]]
+name = "renderer: unsized tab with embed_token overrides default layout viewport"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            if visual_properties.viewport_size != gfx::Size::new(0, 0)
+                || visual_properties.local_surface_id.parent_sequence_number != 0
+                || visual_properties.local_surface_id.child_sequence_number != 0'''
+to = '''            if visual_properties.viewport_size != gfx::Size::new(0, 0)
+                || visual_properties.local_surface_id != protocol::viz::LocalSurfaceId::default()'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "navigation::links::a_click_needs_a_drawn_document"]

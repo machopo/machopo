@@ -122,7 +122,6 @@ impl PaintArtifactCompositor {
                     effect: manager.effect(effects.get(index).map_or(&[][..], |e| &e[..])),
                     origin: gfx::PointF::new(bounds.x, bounds.y),
                     fixed: layer.fixed,
-                    over_surfaces: false,
                     blend_mode: BlendMode::SrcOver,
                 };
                 if let Some(canvas) = layer.canvas {
@@ -282,7 +281,6 @@ impl PaintArtifactCompositor {
                 effect,
                 origin: gfx::PointF::new(bounds.x, bounds.y),
                 fixed: trees.is_fixed(node.transform),
-                over_surfaces: false,
                 blend_mode: BlendMode::DstIn,
             },
         })
@@ -692,7 +690,7 @@ mod tests {
             .into_iter()
             .map(|layer| match layer {
                 Layer::Picture(layer) => layer,
-                Layer::Texture(_) => panic!("no canvas shows anything here"),
+                Layer::Texture(_) | Layer::Surface(_) => panic!("no canvas or surface here"),
             })
             .collect();
         (pictures, trees)
@@ -1211,7 +1209,7 @@ mod tests {
             .into_iter()
             .map(|layer| match layer {
                 Layer::Picture(layer) => layer,
-                Layer::Texture(_) => panic!("no canvas here"),
+                Layer::Texture(_) | Layer::Surface(_) => panic!("no canvas or surface here"),
             })
             .collect();
         let sticky: Vec<(TransformNodeId, StickyPositionConstraint)> = trees

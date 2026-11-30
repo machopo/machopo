@@ -789,6 +789,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
         local_surface_id: LocalSurfaceId {
             parent_sequence_number: 1,
             child_sequence_number: 1,
+            ..Default::default()
         },
     };
 

@@ -17,8 +17,8 @@ use protocol::renderer::{
     RendererMsg, Routed, StorageKind, VisualProperties, WindowOpenDisposition,
 };
 use protocol::viz::{
-    BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg, FrameSinkId, LocalSurfaceId,
-    SurfaceId, VizMsg,
+    BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg, EmbedToken, FrameSinkId,
+    LocalSurfaceId, SurfaceId, VizMsg,
 };
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
@@ -300,10 +300,10 @@ pub struct WebContents {
     /// (`take_renderer_replaced`): what its UI keeps of the one before
     /// (its cursor, the pointer's capture, its dropdown) is that one's.
     renderer_replaced: bool,
-    /// The frame sink of the renderer before, whose last frame shows till
-    /// the tab's renderer's first does (`TakeFallbackContentFrom`): kept
-    /// from Viz's forgetting till then.
-    fallback_sink: Option<FrameSinkId>,
+    /// The surface of the renderer before (including its [`EmbedToken`]), whose
+    /// last frame shows till the tab's renderer's first does
+    /// (`TakeFallbackContentFrom`): kept from Viz's forgetting till then.
+    fallback_sink: Option<SurfaceId>,
     /// Viz has had a frame of the tab's renderer's sink
     /// (`ContentsEvent::FirstFrame`): it may stand for the page as another
     /// renderer takes its place.
@@ -474,6 +474,12 @@ fn local_frame_token() -> LocalFrameToken {
     LocalFrameToken(random_token())
 }
 
+/// An unpredictable 128-bit token for a surface allocation
+/// (`base::UnguessableToken` inside `viz::LocalSurfaceId`).
+fn embed_token() -> EmbedToken {
+    EmbedToken(random_token())
+}
+
 /// A fresh, never-reused IPC token for a remote frame proxy instance.
 fn remote_frame_token() -> RemoteFrameToken {
     RemoteFrameToken(random_token())
@@ -638,7 +644,11 @@ impl WebContents {
         let visual_properties = VisualProperties {
             viewport_size: Size::new(0, 0),
             device_scale_factor: 1.0,
-            local_surface_id: LocalSurfaceId::default(),
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 0,
+                child_sequence_number: 0,
+                embed_token: embed_token(),
+            },
         };
         let launch = Launch {
             flags,
@@ -750,7 +760,11 @@ impl WebContents {
         let visual_properties = VisualProperties {
             viewport_size: Size::new(0, 0),
             device_scale_factor: 1.0,
-            local_surface_id: LocalSurfaceId::default(),
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 0,
+                child_sequence_number: 0,
+                embed_token: embed_token(),
+            },
         };
         let page_token = PageToken(PAGE_TOKENS.get_next());
         let devtools_frame_token = devtools_frame_token();
@@ -1004,10 +1018,7 @@ impl WebContents {
     /// a renderer of another site has taken the tab's place and the page
     /// before may stay shown (`SurfaceRange`'s start).
     pub fn fallback_surface_id(&self) -> Option<SurfaceId> {
-        self.fallback_sink.map(|frame_sink_id| SurfaceId {
-            frame_sink_id,
-            local_surface_id: LocalSurfaceId::default(),
-        })
+        self.fallback_sink
     }
 
     /// The URL to show the tab at (`WebContents::GetVisibleURL`): that of
@@ -2156,6 +2167,19 @@ impl WebContents {
             .frame_tree
             .replication_state(root_node)
             .unwrap_or_default();
+        let new_visual_properties = VisualProperties {
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: u32::from(
+                    self.visual_properties
+                        .local_surface_id
+                        .parent_sequence_number
+                        != 0,
+                ),
+                child_sequence_number: 0,
+                embed_token: embed_token(),
+            },
+            ..self.visual_properties
+        };
         let init = LocalRootInit {
             local_root,
             devtools_frame_token: self.frame_tree.root_devtools_token(),
@@ -2164,7 +2188,7 @@ impl WebContents {
             parent: None,
             replication,
             frame_sink_id,
-            visual_properties: self.visual_properties,
+            visual_properties: new_visual_properties,
             hidden: !self.visible,
             focused: self.focused,
         };
@@ -2199,7 +2223,8 @@ impl WebContents {
             let instance = hosts.add(browsing_instance, process, local_root, self.tab, root_node);
             (instance, handle)
         };
-        let old_sink = self.main_frame_sink_id();
+        let old_surface = self.surface_id();
+        let old_sink = old_surface.frame_sink_id;
         let old_root_host = self.frame_tree.root_host().clone();
         let remaining_proxies = self.frame_tree.all_proxies();
         // Release any out-of-process child local roots before resetting the tree.
@@ -2233,13 +2258,14 @@ impl WebContents {
             local_root,
             frame_sink_id,
         ));
+        self.visual_properties = new_visual_properties;
         self.renderer_replaced = true;
         // One that drew nothing leaves nothing to show (Chromium's
         // `TakeFallbackContentFrom` takes none from a view showing
         // nothing): what showed in its place goes too.
         self.forget_fallback();
         if keep_drawn && self.sink_drawn {
-            self.fallback_sink = Some(old_sink);
+            self.fallback_sink = Some(old_surface);
         } else {
             let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(old_sink));
         }
@@ -3477,7 +3503,9 @@ impl WebContents {
     /// Viz forgets the sink shown in the tab's renderer's place, if one is.
     fn forget_fallback(&mut self) {
         if let Some(fallback) = self.fallback_sink.take() {
-            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(fallback));
+            let _ = self
+                .viz
+                .send(VizMsg::InvalidateFrameSinkId(fallback.frame_sink_id));
         }
     }
 

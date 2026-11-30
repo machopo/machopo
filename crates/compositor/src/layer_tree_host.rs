@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use gfx::{Color, PointF, Size};
+use gfx::{Color, PointF, RectF, Size};
 use protocol::viz::LocalSurfaceId;
 
 use crate::layer_tree_host_impl::CommitState;
-use crate::{Layer, PictureLayer, PropertyTrees, ScrollNode, ScrollOffsets, SurfaceLayer};
+use crate::{Layer, PictureLayer, PropertyTrees, ScrollNode, ScrollOffsets};
 
 /// `cc::LayerTreeSettings` (the knobs we have so far).
 #[derive(Clone)]
@@ -95,9 +95,11 @@ pub struct LayerTreeHost<P> {
     /// The offsets of the scroll containers that are layers: moved by the
     /// compositor, not painted.
     scroll_offsets: ScrollOffsets,
-    /// Drawn over the picture layers, in order (the last on top).
-    surface_layers: Vec<SurfaceLayer>,
     viewport_size: Size,
+    /// Visible slice of an out-of-process subframe in its own physical pixels
+    /// (`None` for a main frame or before the embedder reports one): limits
+    /// tile preparation to what is near the ancestor viewport.
+    viewport_intersection: Option<RectF>,
     device_scale_factor: f32,
     background_color: Color,
     local_surface_id: LocalSurfaceId,
@@ -124,8 +126,8 @@ impl<P> LayerTreeHost<P> {
             layers: Vec::new(),
             property_trees: PropertyTrees::default(),
             scroll_offsets: ScrollOffsets::default(),
-            surface_layers: Vec::new(),
             viewport_size: Size::new(0, 0),
+            viewport_intersection: None,
             device_scale_factor: 1.0,
             background_color: Color::WHITE,
             local_surface_id: LocalSurfaceId::default(),
@@ -167,11 +169,11 @@ impl<P> LayerTreeHost<P> {
         }
     }
 
-    /// The surface layers over the root layer. Commits only if they
-    /// changed: a new frame in a surface needs nothing here, Viz draws it.
-    pub fn set_surface_layers(&mut self, layers: Vec<SurfaceLayer>) {
-        if layers != self.surface_layers {
-            self.surface_layers = layers;
+    /// Sets the visible slice of an out-of-process subframe in its own
+    /// physical pixels (`None` for a main frame or full viewport).
+    pub fn set_viewport_intersection(&mut self, intersection: Option<RectF>) {
+        if intersection != self.viewport_intersection {
+            self.viewport_intersection = intersection;
             self.set_needs_commit();
         }
     }
@@ -256,8 +258,8 @@ impl<P> LayerTreeHost<P> {
             layers: self.layers.clone(),
             property_trees: self.property_trees.clone(),
             scroll_offsets: self.scroll_offsets.clone(),
-            surface_layers: self.surface_layers.clone(),
             viewport_size: self.viewport_size,
+            viewport_intersection: self.viewport_intersection,
             device_scale_factor: self.device_scale_factor,
             background_color: self.background_color,
             local_surface_id: self.local_surface_id,

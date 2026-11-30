@@ -2782,7 +2782,7 @@ fn swap_canvas_textures(
                 }),
                 None => layer.clone(),
             },
-            Layer::Picture(_) => layer.clone(),
+            Layer::Picture(_) | Layer::Surface(_) => layer.clone(),
         })
         .collect();
     *output = Some(Arc::new(PaintOutput {
@@ -3833,7 +3833,7 @@ mod tests {
         let texture = |output: &PaintOutput| {
             output.layers.iter().find_map(|layer| match layer {
                 Layer::Texture(texture) => Some(texture.snapshot.clone()),
-                Layer::Picture(_) => None,
+                Layer::Picture(_) | Layer::Surface(_) => None,
             })
         };
         let pictures = |output: &PaintOutput| {

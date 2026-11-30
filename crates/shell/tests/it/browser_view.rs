@@ -312,6 +312,13 @@ impl Window {
                 self.begin_frames
                     .add_client(*sink, Box::new(move |args| observer.on_begin_frame(args)));
             }
+            VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
+                self.display.register_frame_sink_hierarchy(*parent, *child);
+            }
+            VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
+                self.display
+                    .unregister_frame_sink_hierarchy(*parent, *child);
+            }
             _ => {}
         }
         let from = self.submit(msg);

@@ -31,8 +31,8 @@ pub(crate) struct CommitState {
     /// The offsets of the containers in the scroll tree, CSS px; one
     /// missing is at 0, 0.
     pub scroll_offsets: ScrollOffsets,
-    pub surface_layers: Vec<SurfaceLayer>,
     pub viewport_size: Size,
+    pub viewport_intersection: Option<RectF>,
     pub device_scale_factor: f32,
     pub background_color: Color,
     pub local_surface_id: LocalSurfaceId,
@@ -414,6 +414,7 @@ struct TextureLayerImpl {
 enum LayerImpl {
     Picture(PictureLayerImpl),
     Texture(TextureLayerImpl),
+    Surface(SurfaceLayer),
 }
 
 impl LayerImpl {
@@ -421,6 +422,7 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.id,
             Self::Texture(layer) => layer.layer.id,
+            Self::Surface(layer) => layer.id,
         }
     }
 
@@ -428,6 +430,7 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.bounds,
             Self::Texture(layer) => layer.layer.bounds,
+            Self::Surface(layer) => layer.bounds,
         }
     }
 
@@ -435,15 +438,18 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.properties,
             Self::Texture(layer) => layer.layer.properties,
+            Self::Surface(layer) => layer.properties,
         }
     }
 
     /// Its content's physical pixels per CSS px along each axis: its
-    /// tiles', or a snapshot's, at the device's.
+    /// tiles', or a snapshot's / surface's, at the device's.
     fn contents_scale(&self, device_scale_factor: f32) -> Vector2dF {
         match self {
             Self::Picture(layer) => layer.tiling.contents_scale,
-            Self::Texture(_) => Vector2dF::new(device_scale_factor, device_scale_factor),
+            Self::Texture(_) | Self::Surface(_) => {
+                Vector2dF::new(device_scale_factor, device_scale_factor)
+            }
         }
     }
 }
@@ -454,8 +460,8 @@ struct LayerTreeImpl {
     /// In paint order, the last on top.
     layers: Vec<LayerImpl>,
     property_trees: PropertyTrees,
-    surface_layers: Vec<SurfaceLayer>,
     viewport_size: Size,
+    viewport_intersection: Option<RectF>,
     device_scale_factor: f32,
     background_color: Color,
     local_surface_id: LocalSurfaceId,
@@ -700,6 +706,7 @@ impl LayerTreeHostImpl {
                         };
                         LayerImpl::Texture(TextureLayerImpl { layer, resource })
                     }
+                    Layer::Surface(layer) => LayerImpl::Surface(layer),
                 }
             })
             .collect();
@@ -741,8 +748,8 @@ impl LayerTreeHostImpl {
         self.pending_tree = Some(LayerTreeImpl {
             layers,
             property_trees: state.property_trees,
-            surface_layers: state.surface_layers,
             viewport_size: state.viewport_size,
+            viewport_intersection: state.viewport_intersection,
             device_scale_factor: state.device_scale_factor,
             background_color: state.background_color,
             local_surface_id: state.local_surface_id,
@@ -781,9 +788,9 @@ impl LayerTreeHostImpl {
         state: &CommitState,
     ) -> Damage {
         let same_frame = previous.viewport_size == state.viewport_size
+            && previous.viewport_intersection == state.viewport_intersection
             && previous.device_scale_factor == state.device_scale_factor
             && previous.background_color == state.background_color
-            && previous.surface_layers == state.surface_layers
             && previous.property_trees == state.property_trees
             && previous.layers.len() == layers.len()
             && previous.layers.iter().zip(layers).all(|(was, is)| {
@@ -810,6 +817,13 @@ impl LayerTreeHostImpl {
                 // A new snapshot: all of it.
                 (LayerImpl::Texture(was), LayerImpl::Texture(is)) => {
                     if was.layer.snapshot == is.layer.snapshot {
+                        continue;
+                    }
+                    &all
+                }
+                // A new embedded surface id, fallback, or background color.
+                (LayerImpl::Surface(was), LayerImpl::Surface(is)) => {
+                    if was == is {
                         continue;
                     }
                     &all
@@ -908,6 +922,7 @@ impl LayerTreeHostImpl {
                     // Its snapshot is put on the new GPU at the next
                     // `prepare_tiles`.
                     LayerImpl::Texture(layer) => layer.resource = None,
+                    LayerImpl::Surface(_) => {}
                 }
             }
         }
@@ -934,7 +949,7 @@ impl LayerTreeHostImpl {
                 .iter()
                 .filter_map(|layer| match layer {
                     LayerImpl::Picture(layer) => Some(layer),
-                    LayerImpl::Texture(_) => None,
+                    LayerImpl::Texture(_) | LayerImpl::Surface(_) => None,
                 })
                 .flat_map(|layer| layer.tiling.tiles.values())
                 .filter(|t| t.draw_info.is_some())
@@ -1239,8 +1254,26 @@ impl LayerTreeHostImpl {
         let offsets = self.drawn_offsets(tree);
         let scroll = self.scroll_offset_in_pixels(tree);
         self.tiles_prepared_for = Some((scroll, self.scroll_offsets()));
-        let viewport = RectF::from_size(tree.viewport_size.to_f32());
-        let interest = viewport.inset(-viewport.width.max(viewport.height));
+        let full_viewport = RectF::from_size(tree.viewport_size.to_f32());
+        let (viewport, interest) = match tree.viewport_intersection {
+            Some(intersection) => {
+                let visible = intersection.intersect(&full_viewport);
+                let interest = if visible.is_empty() {
+                    RectF::default()
+                } else {
+                    // 256 CSS px prepaint margin (2x the parent's 128 CSS px
+                    // scroll-update threshold) so smooth parent scrolling
+                    // never exposes unrastered tiles.
+                    let margin = 256.0 * tree.device_scale_factor;
+                    visible.inset(-margin).intersect(&full_viewport)
+                };
+                (visible, interest)
+            }
+            None => (
+                full_viewport,
+                full_viewport.inset(-full_viewport.width.max(full_viewport.height)),
+            ),
+        };
         let tile_memory_limit = self.settings.tile_memory_limit;
         let Some(tree) = self.pending_tree.as_mut().or(self.active_tree.as_mut()) else {
             return;
@@ -1342,6 +1375,7 @@ impl LayerTreeHostImpl {
                     }
                     continue;
                 }
+                LayerImpl::Surface(_) => continue,
             };
             // The interest rect in the layer's own space: its bounds there,
             // where the layer is turned. None for one not drawn.
@@ -1646,37 +1680,6 @@ impl LayerTreeHostImpl {
         let mut resources = Vec::new();
         let mut passes = Vec::new();
         let mut root = PassQuads::default();
-        // `SurfaceLayerImpl::AppendQuads`: front to back, so the last
-        // surface layer first, all of them over the root layer.
-        for layer in tree.surface_layers.iter().rev() {
-            let rect = RectF::new(
-                (layer.position.x * scale).round(),
-                (layer.position.y * scale).round(),
-                (layer.bounds.width * scale).round(),
-                (layer.bounds.height * scale).round(),
-            );
-            // Rounded corners: a state of its own, which Viz gives the
-            // surface's quads too.
-            let shared_quad_state = if layer.corner_radius > 0.0 {
-                let index = root.states.len();
-                root.states.push(SharedQuadState {
-                    rounded_clip: Some(RRectF::uniform(rect, layer.corner_radius * scale)),
-                    ..SharedQuadState::default()
-                });
-                index
-            } else {
-                0
-            };
-            root.quads.push(DrawQuad {
-                rect,
-                shared_quad_state,
-                material: Material::Surface {
-                    surface_id: layer.surface_id,
-                    fallback: layer.fallback_surface_id,
-                    default_background_color: layer.background_color,
-                },
-            });
-        }
         drawing.draw_group(
             0,
             &Target::root(scale, scroll),
@@ -1684,12 +1687,7 @@ impl LayerTreeHostImpl {
             &mut passes,
             &mut resources,
         );
-        let PassQuads {
-            mut quads,
-            mut over,
-            states,
-        } = root;
-        over.append(&mut quads);
+        let PassQuads { quads, states } = root;
         // What changed since the last frame drawn, where it is drawn now;
         // everything if anything moved.
         let drawn_at = (scroll, offsets);
@@ -1714,7 +1712,7 @@ impl LayerTreeHostImpl {
             output_rect: viewport,
             damage_rect,
             shared_quad_state_list: states,
-            quad_list: over,
+            quad_list: quads,
         });
         fit_to_limits(&mut passes);
         let token = self.frame_tokens.get_next();
@@ -1901,11 +1899,9 @@ struct Drawing<'a> {
     groups: Vec<Group>,
 }
 
-/// A pass's quads (front to back) and their states; the root's picture
-/// layers drawn over the surface layers apart.
+/// A pass's quads (front to back) and their states.
 struct PassQuads {
     quads: Vec<DrawQuad>,
-    over: Vec<DrawQuad>,
     states: Vec<SharedQuadState>,
 }
 
@@ -1913,7 +1909,6 @@ impl Default for PassQuads {
     fn default() -> Self {
         Self {
             quads: Vec::new(),
-            over: Vec::new(),
             states: vec![SharedQuadState::default()],
         }
     }
@@ -2181,7 +2176,7 @@ impl Drawing<'_> {
                     let Some(layer) = self.tree.layers.get(layer) else {
                         continue;
                     };
-                    let drawn = self.draw_layer(layer, group, target, index == 0, out, resources);
+                    let drawn = self.draw_layer(layer, group, target, out, resources);
                     if let Some((rect, clip)) = drawn {
                         add(&mut content, rect, clip);
                     }
@@ -2197,27 +2192,21 @@ impl Drawing<'_> {
         content
     }
 
-    /// Appends `layer`'s quads, drawn from `target` into `group`'s pass
-    /// (over the surface layers if `root` and it asks to be), to `out`.
-    /// What they cover in `target`'s pixels, and the scissor they are cut
-    /// to there.
+    /// Appends `layer`'s quads, drawn from `target` into `group`'s pass, to
+    /// `out`. What they cover in `target`'s pixels, and the scissor they are
+    /// cut to there.
     fn draw_layer(
         &self,
         layer: &LayerImpl,
         group: &Group,
         target: &Target,
-        root: bool,
         out: &mut PassQuads,
         resources: &mut Vec<TransferableResource>,
     ) -> Option<(RectF, Option<RectF>)> {
         let tree = self.tree;
         let scale = tree.device_scale_factor;
         let properties = layer.properties();
-        let quads = if root && properties.over_surfaces {
-            &mut out.over
-        } else {
-            &mut out.quads
-        };
+        let quads = &mut out.quads;
         let contents_scale = layer.contents_scale(scale);
         let to_document = LayerTreeHostImpl::content_to_document(
             tree,
@@ -2308,6 +2297,38 @@ impl Drawing<'_> {
                     },
                 });
                 return Some((map_rect(&to_target, drawn), clip_rect));
+            }
+            // `SurfaceLayerImpl::AppendQuads`: one `SurfaceDrawQuad` in the
+            // layer's bounds. Never crop `quad.rect` with `clips.in_layer`
+            // because `SurfaceAggregator` shifts the child by `(rect.x, rect.y)`;
+            // non-axis-aligned clips around a remote frame synthesize an
+            // `AxisAlignment` render surface in `paint::layerize` instead.
+            LayerImpl::Surface(layer) => {
+                let bounds = layer.bounds;
+                let size = SizeF::new(bounds.width * scale, bounds.height * scale);
+                let rect = if to_target.as_translation().is_some() {
+                    RectF::new(0.0, 0.0, size.width.round(), size.height.round())
+                } else {
+                    RectF::from_size(size)
+                };
+                debug_assert!(
+                    clips.in_layer.is_none(),
+                    "a surface layer cannot apply in_layer clip without shifting child origin"
+                );
+                if rect.is_empty() || rect.intersect(&visible).is_empty() {
+                    return None;
+                }
+                out.states.push(state(rect));
+                quads.push(DrawQuad {
+                    rect,
+                    shared_quad_state: index,
+                    material: Material::Surface {
+                        surface_id: layer.surface_id,
+                        fallback: layer.fallback_surface_id,
+                        default_background_color: layer.background_color,
+                    },
+                });
+                return Some((map_rect(&to_target, rect), clip_rect));
             }
         };
         let (width, height) = layer.tiling.content_size;
@@ -3488,7 +3509,7 @@ mod tests {
                         .values()
                         .filter(|t| t.draw_info.is_none())
                         .count(),
-                    LayerImpl::Texture(_) => 0,
+                    LayerImpl::Texture(_) | LayerImpl::Surface(_) => 0,
                 })
                 .sum::<usize>();
             assert_eq!(tiles, 0, "every tile has what it is drawn with");
@@ -3619,7 +3640,6 @@ mod tests {
                 clip: ClipNodeId(1),
                 origin: gfx::PointF::new(0.0, 50.0),
                 fixed: false,
-                over_surfaces: false,
                 ..Default::default()
             },
         };
@@ -4592,13 +4612,14 @@ mod tests {
         assert_eq!(gpu.alive(), 1, "the tile holds only the new one");
     }
 
-    /// A layer drawn over the surface layers (a browser's popup) comes
-    /// before their quads, front to back; the others after.
+    /// A layer placed after a `SurfaceLayer` in paint order (e.g. a browser's
+    /// popup or higher z-index DOM box) comes before its quad, front to back;
+    /// layers before it come after.
     #[test]
     fn a_layer_over_the_surfaces_is_drawn_in_front_of_them() {
         use protocol::viz::{FrameSinkId, SurfaceId};
 
-        use crate::SurfaceLayer;
+        use crate::{Layer, SurfaceLayer};
 
         let (mut host, frames) = host();
         let mut page = DisplayItemList::new();
@@ -4628,11 +4649,9 @@ mod tests {
             invalidation: None,
             properties: LayerProperties {
                 origin: gfx::PointF::new(10.0, 10.0),
-                over_surfaces: true,
                 ..Default::default()
             },
         };
-        host.set_layers([root, popup], PropertyTrees::default());
         let surface_id = SurfaceId {
             frame_sink_id: FrameSinkId {
                 client_id: 1,
@@ -4640,16 +4659,19 @@ mod tests {
             },
             local_surface_id: LocalSurfaceId::default(),
         };
-        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
-        host.set_surface_layers(vec![SurfaceLayer {
+        let surface = SurfaceLayer {
             id: LayerId(2),
-            position: gfx::PointF::new(0.0, 0.0),
             bounds: SizeF::new(100.0, 100.0),
             surface_id,
             fallback_surface_id: None,
             background_color: Color::WHITE,
-            corner_radius: 0.0,
-        }]);
+            properties: Default::default(),
+        };
+        host.set_layers(
+            [Layer::from(root), Layer::from(surface), Layer::from(popup)],
+            PropertyTrees::default(),
+        );
+        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
         host.composite();
         let frames = frames.lock().unwrap();
         let pass = frames[0].root_pass().unwrap();
@@ -4676,9 +4698,21 @@ mod tests {
     fn a_surface_layer_is_one_surface_quad_over_the_root() {
         use protocol::viz::{FrameSinkId, SurfaceId};
 
-        use crate::SurfaceLayer;
+        use crate::{Layer, SurfaceLayer};
 
-        let (mut host, frames) = tall_layer();
+        let (mut host, frames) = host();
+        let mut page = DisplayItemList::new();
+        dots(&mut page, 100.0, 100.0);
+        page.finalize();
+        let root = PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 100.0),
+            display_list: Arc::new(page),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        };
         let surface_id = SurfaceId {
             frame_sink_id: FrameSinkId {
                 client_id: 1,
@@ -4688,23 +4722,29 @@ mod tests {
         };
         let layer = SurfaceLayer {
             id: LayerId(2),
-            position: gfx::PointF::new(0.0, 20.0),
             bounds: SizeF::new(100.0, 30.0),
             surface_id,
             fallback_surface_id: None,
             background_color: Color::WHITE,
-            corner_radius: 0.0,
+            properties: LayerProperties {
+                origin: gfx::PointF::new(0.0, 20.0),
+                ..Default::default()
+            },
         };
-        host.set_viewport_rect_and_scale(Size::new(100, 100), 2.0, LocalSurfaceId::default());
-        host.set_surface_layers(vec![layer.clone()]);
+        host.set_layers(
+            [Layer::from(root), Layer::from(layer)],
+            PropertyTrees::default(),
+        );
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
         host.composite();
-        // The same layers again: nothing to commit.
-        host.set_surface_layers(vec![layer]);
-        assert!(!host.needs_commit());
         let frames = frames.lock().unwrap();
-        let quads = &frames[0].root_pass().unwrap().quad_list;
+        let pass = frames[0].root_pass().unwrap();
+        let quads = &pass.quad_list;
         // In front of the tiles, at twice the CSS px.
-        assert_eq!(quads[0].rect, RectF::new(0.0, 40.0, 200.0, 60.0));
+        assert_eq!(
+            drawn_at(pass, &quads[0]),
+            RectF::new(0.0, 40.0, 200.0, 60.0)
+        );
         assert_eq!(
             quads[0].material,
             Material::Surface {
@@ -4719,7 +4759,6 @@ mod tests {
                 .all(|q| matches!(q.material, Material::Texture { .. }))
         );
         // Square: no rounded clip.
-        let pass = frames[0].root_pass().unwrap();
         let state = pass.shared_quad_state_list[quads[0].shared_quad_state];
         assert_eq!(state.rounded_clip, None);
     }
@@ -4728,9 +4767,21 @@ mod tests {
     fn a_surface_layer_s_corners_are_its_quad_s_rounded_clip() {
         use protocol::viz::{FrameSinkId, SurfaceId};
 
-        use crate::SurfaceLayer;
+        use crate::{ClipNode, Layer, SurfaceLayer, TransformNodeId};
 
-        let (mut host, frames) = tall_layer();
+        let (mut host, frames) = host();
+        let mut page = DisplayItemList::new();
+        dots(&mut page, 100.0, 100.0);
+        page.finalize();
+        let root = PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 100.0),
+            display_list: Arc::new(page),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        };
         let surface_id = SurfaceId {
             frame_sink_id: FrameSinkId {
                 client_id: 1,
@@ -4738,16 +4789,29 @@ mod tests {
             },
             local_surface_id: LocalSurfaceId::default(),
         };
-        host.set_viewport_rect_and_scale(Size::new(100, 100), 2.0, LocalSurfaceId::default());
-        host.set_surface_layers(vec![SurfaceLayer {
+        let mut trees = PropertyTrees::default();
+        let clip = ClipNodeId(trees.clip.len());
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(0),
+            rect: Some(RectF::new(10.0, 20.0, 80.0, 30.0)),
+            radii: [SizeF::new(8.0, 8.0); 4],
+            paths: None,
+        });
+        let surface = SurfaceLayer {
             id: LayerId(2),
-            position: gfx::PointF::new(10.0, 20.0),
             bounds: SizeF::new(80.0, 30.0),
             surface_id,
             fallback_surface_id: None,
             background_color: Color::WHITE,
-            corner_radius: 8.0,
-        }]);
+            properties: LayerProperties {
+                origin: gfx::PointF::new(10.0, 20.0),
+                clip,
+                ..Default::default()
+            },
+        };
+        host.set_layers([Layer::from(root), Layer::from(surface)], trees);
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
         host.composite();
         let frames = frames.lock().unwrap();
         let pass = frames[0].root_pass().unwrap();
@@ -4762,13 +4826,131 @@ mod tests {
                 16.0
             ))
         );
-        assert_eq!((state.clip_rect, state.opacity), (None, 1.0));
+        assert_eq!(
+            (state.clip_rect, state.opacity),
+            (Some(RectF::new(20.0, 40.0, 160.0, 60.0)), 1.0)
+        );
         // The tiles under it aren't cut.
         assert!(pass.quad_list[1..].iter().all(|q| {
             pass.shared_quad_state_list[q.shared_quad_state]
                 .rounded_clip
                 .is_none()
         }));
+    }
+
+    #[test]
+    fn surface_layer_moves_with_scroll_and_updates_damage_on_surface_change() {
+        use protocol::viz::{EmbedToken, FrameSinkId, SurfaceId};
+
+        use crate::{Layer, SurfaceLayer};
+
+        let (mut host, frames) = host();
+        let first_id = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 2,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([1; 16]),
+            },
+        };
+        let second_id = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 3,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([2; 16]),
+            },
+        };
+        let make_surface = |surface_id| SurfaceLayer {
+            id: LayerId(2),
+            bounds: SizeF::new(40.0, 30.0),
+            surface_id,
+            fallback_surface_id: None,
+            background_color: Color::TRANSPARENT,
+            properties: LayerProperties {
+                origin: gfx::PointF::new(10.0, 50.0),
+                ..Default::default()
+            },
+        };
+        host.set_layers(
+            [Layer::from(make_surface(first_id))],
+            PropertyTrees::default(),
+        );
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
+        host.composite();
+        {
+            let frames = frames.lock().unwrap();
+            let pass = frames[0].root_pass().unwrap();
+            assert_eq!(
+                drawn_at(pass, &pass.quad_list[0]),
+                RectF::new(10.0, 50.0, 40.0, 30.0)
+            );
+        }
+        // Swapping only `surface_id` damages just the surface layer's rect.
+        host.set_layers(
+            [Layer::from(make_surface(second_id))],
+            PropertyTrees::default(),
+        );
+        host.composite();
+        {
+            let frames = frames.lock().unwrap();
+            let pass = frames[1].root_pass().unwrap();
+            assert_eq!(pass.damage_rect, RectF::new(10.0, 50.0, 40.0, 30.0));
+        }
+        // Scrolling the root viewport moves the embedded surface quad too.
+        host.set_root_scroll_offset(gfx::PointF::new(0.0, 20.0));
+        host.set_needs_commit();
+        host.composite();
+        {
+            let frames = frames.lock().unwrap();
+            let pass = frames[2].root_pass().unwrap();
+            assert_eq!(
+                drawn_at(pass, &pass.quad_list[0]),
+                RectF::new(10.0, 30.0, 40.0, 30.0)
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_intersection_limits_tile_preparation_and_drops_offscreen_tiles() {
+        let (mut host, _frames) = host();
+        let mut list = DisplayItemList::new();
+        dots(&mut list, 256.0, 4096.0);
+        list.finalize();
+        let tall = PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(256.0, 4096.0),
+            display_list: Arc::new(list),
+            contents_opaque: false,
+            background_color: Color::TRANSPARENT,
+            invalidation: None,
+            properties: Default::default(),
+        };
+        host.set_layers([tall], PropertyTrees::default());
+        host.set_viewport_rect_and_scale(Size::new(256, 4096), 1.0, LocalSurfaceId::default());
+        // Completely offscreen subframe: zero tiles prepared.
+        host.set_viewport_intersection(Some(RectF::default()));
+        host.composite();
+        assert_eq!(host.host_impl().resident_tiles(), 0);
+
+        // Test host uses 64px tiles (62px stride): 256px wide is 5 columns,
+        // and top 100px visible + 256px prepaint margin = 356px is 6 rows (30
+        // tiles), far fewer than the full 4096px viewport.
+        host.set_viewport_intersection(Some(RectF::new(0.0, 0.0, 256.0, 100.0)));
+        host.composite();
+        let sliced = host.host_impl().resident_tiles();
+        assert_eq!(sliced, 30);
+
+        // Clearing `viewport_intersection` restores full viewport tiling.
+        host.set_viewport_intersection(None);
+        host.composite();
+        assert!(host.host_impl().resident_tiles() > sliced * 4);
     }
 
     #[test]
@@ -5000,7 +5182,7 @@ mod tests {
     fn picture(host: &LayerTreeHost<SingleThreadProxy>, index: usize) -> &super::PictureLayerImpl {
         match &host.host_impl().active_tree.as_ref().unwrap().layers[index] {
             LayerImpl::Picture(layer) => layer,
-            LayerImpl::Texture(_) => panic!("a texture layer"),
+            LayerImpl::Texture(_) | LayerImpl::Surface(_) => panic!("not a picture layer"),
         }
     }
 
@@ -5863,7 +6045,7 @@ mod tests {
             host.composite();
             let tiles = match &host.host_impl().active_tree.as_ref().unwrap().layers[1] {
                 LayerImpl::Picture(layer) => layer.tiling.tiles.len(),
-                LayerImpl::Texture(_) => panic!("a picture layer"),
+                LayerImpl::Texture(_) | LayerImpl::Surface(_) => panic!("a picture layer"),
             };
             assert_eq!(tiles > 0, made, "sigma {sigma}");
         }

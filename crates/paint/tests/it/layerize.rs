@@ -113,6 +113,7 @@ fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
                 effect: EffectNodeId(0),
                 bounds: RectF::new(0.0, 0.0, document.width, document.height),
                 canvas: None,
+                remote_frame: None,
             }],
             "{style}"
         );
@@ -333,6 +334,7 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
             effect: EffectNodeId(0),
             bounds: RectF::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height),
             canvas: None,
+            remote_frame: None,
         }]
     );
 }
@@ -1276,5 +1278,236 @@ fn an_effects_group_is_around_its_layers_clips() {
         matches!(effects[index][..], [paint::CompositedEffect::Effect(_)]),
         "{:?}",
         effects[index]
+    );
+}
+
+struct RemoteFrames(gfx::NodeIdHashMap<paint::RemoteFramePaint>);
+
+impl paint::BackgroundImages for RemoteFrames {
+    fn image(&self, _url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
+        None
+    }
+
+    fn remote_frame(&self, element: gfx::NodeId) -> Option<paint::RemoteFramePaint> {
+        self.0.get(&element).copied()
+    }
+}
+
+fn paint_remote_frames(
+    html: &str,
+    states: &[(&str, paint::RemoteFramePaint)],
+) -> (Painted, gfx::NodeIdHashMap<paint::RemoteFramePaint>) {
+    let (view, ids) = page::lay_out(html, VIEWPORT);
+    let mut map = gfx::NodeIdHashMap::default();
+    for &(id, state) in states {
+        map.insert(ids[id], state);
+    }
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let images = RemoteFrames(map.clone());
+    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &images);
+    (
+        Painted {
+            view,
+            pre,
+            artifact,
+            ids,
+        },
+        map,
+    )
+}
+
+#[test]
+fn remote_frame_becomes_a_layer_with_inner_clip_and_handed_effects() {
+    let (p, map) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <div style='opacity: 0.5; filter: blur(2px)'>
+           <iframe id='f' style='display: block; width: 200px; height: 100px;
+                                 border: 4px solid black; padding: 6px; border-radius: 12px;
+                                 transform: rotate(15deg)'></iframe>
+         </div>",
+        &[("f", paint::RemoteFramePaint::Live)],
+    );
+    let iframe_node = *map.keys().next().unwrap();
+    let layers = layers_of(&p);
+    let remote = layers
+        .iter()
+        .find(|l| l.remote_frame.is_some())
+        .expect("a remote frame layer");
+    let rf = remote.remote_frame.unwrap();
+    assert_eq!(rf.element, iframe_node);
+    // Bounds match the snapped content box (200x100 inside border 4 + padding 6).
+    assert_eq!(remote.bounds, RectF::new(10.0, 10.0, 200.0, 100.0));
+    // Ancestor opacity + filter are handed to the compositor.
+    assert_ne!(remote.effect, EffectNodeId(0));
+    // `border-radius` on the replaced `<iframe>` creates a rounded inner clip.
+    let clip = remote.clip(&p.pre.trees);
+    assert!(
+        p.pre
+            .trees
+            .clip_chain(clip)
+            .iter()
+            .any(|c| p.pre.trees.clip[c.0].is_rounded()),
+        "remote iframe must keep its rounded InnerClip"
+    );
+}
+
+#[test]
+fn borderless_remote_frame_with_own_opacity_hands_effect_to_compositor() {
+    let (p, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='f' style='display: block; width: 100px; height: 80px; border: 0; opacity: 0.5'></iframe>",
+        &[("f", paint::RemoteFramePaint::Live)],
+    );
+    let layers = layers_of(&p);
+    let remote = layers
+        .iter()
+        .find(|l| l.remote_frame.is_some())
+        .expect("a remote frame layer");
+    // Only the remote frame layer sits under `opacity: 0.5`: `handed_effects`
+    // must still hand the effect to the compositor since a surface layer has
+    // no display list to paint opacity into.
+    assert_ne!(remote.effect, EffectNodeId(0));
+}
+
+#[test]
+fn remote_frame_under_turned_clip_synthesizes_axis_alignment_effect() {
+    let (p, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: absolute; left: 100px; top: 50px; width: 200px; height: 150px;
+                     overflow: hidden; transform: rotate(30deg)'>
+           <div style='opacity: 0.5; transform: rotate(-30deg)'>
+             <div style='height: 10px; background: yellow'></div>
+             <iframe id='f' style='display: block; width: 80px; height: 60px; border: 0;
+                                   transform: rotate(30deg)'></iframe>
+           </div>
+         </div>",
+        &[("f", paint::RemoteFramePaint::Live)],
+    );
+    let layers = layers_of(&p);
+    let index = layers
+        .iter()
+        .position(|l| l.remote_frame.is_some())
+        .expect("a remote frame layer");
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    assert!(
+        effects[index]
+            .iter()
+            .any(|e| matches!(e, paint::CompositedEffect::AxisAlignment(_))),
+        "remote frame cannot bear a non-axis-aligned clip in layer space: {:?}",
+        effects[index]
+    );
+}
+
+#[test]
+fn remote_frame_crashed_paints_sad_frame_and_skips_icon_when_too_small() {
+    let (p, map) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='big' style='display: block; width: 120px; height: 100px; border: 0'></iframe>
+         <iframe id='tiny' style='display: block; width: 40px; height: 40px; border: 0'></iframe>",
+        &[
+            ("big", paint::RemoteFramePaint::Crashed),
+            ("tiny", paint::RemoteFramePaint::Crashed),
+        ],
+    );
+    let layers = layers_of(&p);
+    assert!(
+        layers.iter().all(|l| l.remote_frame.is_none()),
+        "crashed remote frames paint into picture layers, not surface layers"
+    );
+    let big_items: Vec<_> = p
+        .artifact
+        .items
+        .iter()
+        .filter(|i| i.client == Some(p.ids["big"]) && i.kind == paint::DisplayItemKind::SadFrame)
+        .collect();
+    assert_eq!(big_items.len(), 2, "background + sad face icon");
+    assert!(matches!(
+        &big_items[0].op,
+        compositor_paint::PaintOp::DrawRect { flags, .. }
+            if flags.color == gfx::Color::rgb(248, 249, 250)
+    ));
+    assert!(matches!(
+        &big_items[1].op,
+        compositor_paint::PaintOp::DrawPath { .. }
+    ));
+
+    let tiny_items: Vec<_> = p
+        .artifact
+        .items
+        .iter()
+        .filter(|i| i.client == Some(p.ids["tiny"]) && i.kind == paint::DisplayItemKind::SadFrame)
+        .collect();
+    assert_eq!(tiny_items.len(), 1, "tiny box skips icon to avoid overflow");
+    assert!(matches!(
+        &tiny_items[0].op,
+        compositor_paint::PaintOp::DrawRect { .. }
+    ));
+    let _ = map;
+}
+
+#[test]
+fn remote_frame_live_to_crashed_updates_through_paint_controller() {
+    let (view, ids) = page::lay_out(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='f' style='display: block; width: 100px; height: 80px; border: 0'></iframe>",
+        VIEWPORT,
+    );
+    let iframe = ids["f"];
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let doc_size = layout::document_size(&view);
+    let mut controller = paint::PaintController::default();
+
+    let live = RemoteFrames(gfx::NodeIdHashMap::from_iter([(
+        iframe,
+        paint::RemoteFramePaint::Live,
+    )]));
+    let first = controller.paint(&view, &pre, doc_size, &live);
+    assert!(
+        first
+            .items
+            .iter()
+            .any(|i| i.kind == paint::DisplayItemKind::RemoteFrame)
+    );
+
+    controller.invalidate([iframe]);
+    let crashed = RemoteFrames(gfx::NodeIdHashMap::from_iter([(
+        iframe,
+        paint::RemoteFramePaint::Crashed,
+    )]));
+    let second = controller.paint(&view, &pre, doc_size, &crashed);
+    assert!(
+        second
+            .items
+            .iter()
+            .all(|i| i.kind != paint::DisplayItemKind::RemoteFrame)
+    );
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .filter(|i| i.kind == paint::DisplayItemKind::SadFrame)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn plain_remote_frame_gets_its_own_chunk_and_layer_between_siblings() {
+    let (p, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <div style='height: 20px; background: red'></div>
+         <iframe id='f' style='display: block; width: 100px; height: 80px; border: 0'></iframe>
+         <div style='position: relative; height: 20px; background: blue'></div>",
+        &[("f", paint::RemoteFramePaint::Live)],
+    );
+    let layers = layers_of(&p);
+    assert_eq!(layers.len(), 3, "before, remote frame, after: {layers:?}");
+    assert!(layers[0].remote_frame.is_none());
+    assert!(layers[1].remote_frame.is_some());
+    assert!(layers[2].remote_frame.is_none());
+    assert_eq!(
+        p.artifact.chunks[layers[1].chunks.start].items.len(),
+        1,
+        "remote frame occupies its own paint chunk"
     );
 }

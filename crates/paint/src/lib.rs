@@ -65,7 +65,9 @@ use layout::{
     TextFragment,
 };
 
-pub use background::{BackgroundImages, Caret, CaretPosition, SelectionColors, TextSelection};
+pub use background::{
+    BackgroundImages, Caret, CaretPosition, RemoteFramePaint, SelectionColors, TextSelection,
+};
 use hit_test::hittable;
 pub use hit_test::{
     AttributedFrame, AttributionRect, AttributionSpace, FrameAttributionRegion, HitTestResult,
@@ -76,7 +78,7 @@ pub use intersection::{
     IntersectionGeometry, IntersectionRequest, IntersectionRoot, Occlusion, intersections,
 };
 pub use layerize::{
-    CanvasLayer, CompositedEffect, LAYER_GRID, PendingLayer, composited_effects,
+    CanvasLayer, CompositedEffect, LAYER_GRID, PendingLayer, RemoteFrameLayer, composited_effects,
     composited_scrollers, composited_sticky, layerize, layerize_with,
 };
 pub use paint_controller::{CachedItems, PaintController, PaintId};
@@ -154,6 +156,12 @@ pub enum DisplayItemKind {
     /// A canvas's bitmap, in a chunk of its own: one that could be a layer
     /// of its own (Blink's foreign layer of a composited canvas).
     Canvas,
+    /// An out-of-process `<iframe>`'s surface, in a chunk of its own (Blink's
+    /// foreign layer of a `RemoteFrameView`).
+    RemoteFrame,
+    /// A crashed out-of-process `<iframe>`'s placeholder painted by the parent
+    /// (`ChildFrameCompositingHelper::ChildFrameGone`).
+    SadFrame,
     /// An outline or focus ring.
     Outline,
     /// An SVG shape's fill or stroke.
@@ -1896,20 +1904,26 @@ impl Painter<'_> {
 
     fn push_item(&mut self, state: PropertyTreeState, item: DisplayItem, cached: Option<usize>) {
         let index = self.artifact.items.len();
-        let alone = item.kind == DisplayItemKind::Canvas;
+        let alone = matches!(
+            item.kind,
+            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame
+        );
         self.artifact.items.push(item);
         self.cached.push(cached);
         let items = &self.artifact.items;
         let end = items.len();
         match self.artifact.chunks.last_mut() {
-            // A canvas's item is a chunk on its own, as Blink's foreign
-            // layers are.
+            // A canvas's or remote frame's item is a chunk on its own, as
+            // Blink's foreign layers are.
             Some(chunk)
                 if chunk.state == state
                     && !alone
-                    && items[chunk.items.clone()]
-                        .last()
-                        .is_some_and(|last| last.kind != DisplayItemKind::Canvas) =>
+                    && items[chunk.items.clone()].last().is_some_and(|last| {
+                        !matches!(
+                            last.kind,
+                            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame
+                        )
+                    }) =>
             {
                 chunk.items.end = end
             }
@@ -2739,6 +2753,32 @@ impl Painter<'_> {
             );
             self.document(&frame.layout_view, frame.document_size, frame.state);
             self.hit_testable = outer;
+        } else if visible
+            && let Some(node) = fragment.node
+            && let Some(remote) = self.images.remote_frame(node)
+        {
+            let snapped = snap(content, self.pre.device_scale_factor);
+            if !snapped.is_empty() {
+                match remote {
+                    RemoteFramePaint::Live => {
+                        self.push(
+                            properties.contents,
+                            DisplayItem {
+                                client: Some(node),
+                                kind: DisplayItemKind::RemoteFrame,
+                                visual_rect: snapped,
+                                op: PaintOp::DrawRect {
+                                    rect: snapped,
+                                    flags: PaintFlags::fill(Color::TRANSPARENT),
+                                },
+                            },
+                        );
+                    }
+                    RemoteFramePaint::Crashed => {
+                        self.paint_sad_frame(node, snapped, properties.contents);
+                    }
+                }
+            }
         }
         // An `<svg>`'s content, where an image would be: each shape says
         // whether it is visible.
@@ -2825,6 +2865,43 @@ impl Painter<'_> {
         };
         let item = (fragment.node, properties.contents);
         self.text_item(item, DisplayItemKind::Caret, op, rect);
+    }
+
+    /// Paints a crashed remote `<iframe>` placeholder inside `rect`: a light
+    /// gray fill and, when `rect` is large enough to hold it without
+    /// overflowing, a centered frowning face (`ChildFrameCompositingHelper::
+    /// ChildFrameGone`).
+    fn paint_sad_frame(&mut self, node: NodeId, rect: RectF, state: PropertyTreeState) {
+        const BACKGROUND: Color = Color::rgb(248, 249, 250);
+        const ICON_COLOR: Color = Color::rgb(95, 99, 104);
+        const MIN_ICON_BOX: f32 = 56.0;
+        self.push(
+            state,
+            DisplayItem {
+                client: Some(node),
+                kind: DisplayItemKind::SadFrame,
+                visual_rect: rect,
+                op: PaintOp::DrawRect {
+                    rect,
+                    flags: PaintFlags::fill(BACKGROUND),
+                },
+            },
+        );
+        if rect.width >= MIN_ICON_BOX && rect.height >= MIN_ICON_BOX {
+            let center = PointF::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+            self.push(
+                state,
+                DisplayItem {
+                    client: Some(node),
+                    kind: DisplayItemKind::SadFrame,
+                    visual_rect: rect,
+                    op: PaintOp::DrawPath {
+                        path: Path::polygons(sad_frame_face(center)),
+                        flags: PaintFlags::fill(ICON_COLOR),
+                    },
+                },
+            );
+        }
     }
 
     /// `InlineBoxPainter`: an inline element's background and border on one
@@ -4909,4 +4986,31 @@ fn relative(start: usize, end: usize, from: usize) -> Range<usize> {
 )]
 fn glyph_id(id: u32) -> u16 {
     id as u16
+}
+
+/// A frowning face around `c`, as filled polygons: a ring, two eyes, and a
+/// mouth curving down (matching the browser's sad tab icon).
+fn sad_frame_face(c: PointF) -> Vec<Vec<PointF>> {
+    use std::f32::consts::PI;
+    const STEPS: u16 = 32;
+    let arc = |radius: f32, width: f32, start: f32, sweep: f32, center: PointF| {
+        let at = |r: f32, i: u16| {
+            let a = start + sweep * f32::from(i) / f32::from(STEPS);
+            PointF::new(center.x + r * a.cos(), center.y + r * a.sin())
+        };
+        let mut band: Vec<PointF> = (0..=STEPS).map(|i| at(radius + width / 2.0, i)).collect();
+        band.extend((0..=STEPS).rev().map(|i| at(radius - width / 2.0, i)));
+        band
+    };
+    let eye = |dx: f32| {
+        let (x, y) = (c.x + dx, c.y - 6.0);
+        vec![
+            PointF::new(x - 2.5, y - 2.5),
+            PointF::new(x + 2.5, y - 2.5),
+            PointF::new(x + 2.5, y + 2.5),
+            PointF::new(x - 2.5, y + 2.5),
+        ]
+    };
+    let mouth = arc(10.0, 3.0, PI * 1.2, PI * 0.6, PointF::new(c.x, c.y + 14.0));
+    vec![arc(22.0, 3.0, 0.0, 2.0 * PI, c), eye(-8.0), eye(8.0), mouth]
 }

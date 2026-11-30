@@ -49,14 +49,33 @@ pub struct FrameSinkId {
     pub sink_id: u32,
 }
 
+/// Unpredictable 128-bit token identifying an embedding allocation
+/// (`base::UnguessableToken` inside `viz::LocalSurfaceId`).
+///
+/// Allocated by the browser for each embedded surface so a compromised
+/// embedder cannot guess another client's surface or bind to a stale
+/// generation across a frame swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct EmbedToken(pub [u8; 16]);
+
 /// `viz::LocalSurfaceId`: bumped by the embedder whenever visual properties
 /// (size, scale) change, so Viz knows which frames match the current geometry.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct LocalSurfaceId {
     pub parent_sequence_number: u32,
     pub child_sequence_number: u32,
+    pub embed_token: EmbedToken,
+}
+
+impl LocalSurfaceId {
+    /// Whether `self` is strictly older than `other` within the same
+    /// [`EmbedToken`] allocation. Different tokens belong to different
+    /// allocations and are not ordered against each other.
+    pub fn is_older_than(&self, other: &Self) -> bool {
+        self.embed_token == other.embed_token
+            && (self.parent_sequence_number, self.child_sequence_number)
+                < (other.parent_sequence_number, other.child_sequence_number)
+    }
 }
 
 /// `viz::SurfaceId`.
@@ -549,6 +568,26 @@ impl CompositorFrame {
         }
         Ok(())
     }
+
+    /// Every [`SurfaceId`] embedded by any render pass in this frame (both
+    /// primary and fallback).
+    pub fn embedded_surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
+        self.render_pass_list
+            .iter()
+            .flat_map(|pass| {
+                pass.quad_list
+                    .iter()
+                    .filter_map(|quad| match quad.material {
+                        Material::Surface {
+                            surface_id,
+                            fallback,
+                            ..
+                        } => Some(std::iter::once(surface_id).chain(fallback)),
+                        _ => None,
+                    })
+            })
+            .flatten()
+    }
 }
 
 /// Client -> Viz (`viz.mojom.CompositorFrameSink`).
@@ -769,6 +808,18 @@ pub enum VizMsg {
     /// `HostFrameSinkManager::InvalidateFrameSinkId`: the client has gone
     /// (its tab was closed). No more `BeginFrame`s, and its surface goes.
     InvalidateFrameSinkId(FrameSinkId),
+    /// `HostFrameSinkManager::RegisterFrameSinkHierarchy`: authorizes `parent`
+    /// to embed `child` via [`Material::Surface`].
+    RegisterFrameSinkHierarchy {
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    },
+    /// `HostFrameSinkManager::UnregisterFrameSinkHierarchy`: revokes
+    /// `parent`'s authorization to embed `child`.
+    UnregisterFrameSinkHierarchy {
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    },
 }
 
 /// A client's way to its `CompositorFrameSink` in Viz (a
@@ -1357,5 +1408,115 @@ mod tests {
             sender.send(CompositorFrameSinkMsg::DidNotProduceFrame),
             Err(VizGone)
         );
+    }
+
+    #[test]
+    fn local_surface_id_only_orders_within_the_same_embed_token() {
+        let token_a = EmbedToken([1; 16]);
+        let token_b = EmbedToken([2; 16]);
+        let old_a = LocalSurfaceId {
+            parent_sequence_number: 1,
+            child_sequence_number: 2,
+            embed_token: token_a,
+        };
+        let new_a = LocalSurfaceId {
+            parent_sequence_number: 2,
+            child_sequence_number: 0,
+            embed_token: token_a,
+        };
+        let child_bumped_a = LocalSurfaceId {
+            parent_sequence_number: 1,
+            child_sequence_number: 3,
+            embed_token: token_a,
+        };
+        let reset_b = LocalSurfaceId {
+            parent_sequence_number: 0,
+            child_sequence_number: 0,
+            embed_token: token_b,
+        };
+        assert!(old_a.is_older_than(&new_a));
+        assert!(old_a.is_older_than(&child_bumped_a));
+        assert!(!new_a.is_older_than(&old_a));
+        assert!(!old_a.is_older_than(&old_a));
+        // A fresh allocation with a different embed token is never considered
+        // older, even when its sequence numbers restart from zero.
+        assert!(!reset_b.is_older_than(&new_a));
+        assert!(!new_a.is_older_than(&reset_b));
+    }
+
+    #[test]
+    fn embedded_surfaces_yields_primary_and_fallback_across_all_passes() {
+        let primary = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 2,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0xaa; 16]),
+            },
+        };
+        let fallback = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 3,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0xbb; 16]),
+            },
+        };
+        let child_pass_surface = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 4,
+                sink_id: 2,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 2,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0xcc; 16]),
+            },
+        };
+        let frame = CompositorFrame {
+            metadata: CompositorFrameMetadata {
+                device_scale_factor: 1.0,
+                frame_token: 1,
+                root_background_color: Color::WHITE,
+            },
+            resource_list: Vec::new(),
+            render_pass_list: vec![
+                pass_of(
+                    2,
+                    1,
+                    vec![quad(
+                        0,
+                        Material::Surface {
+                            surface_id: child_pass_surface,
+                            fallback: None,
+                            default_background_color: Color::TRANSPARENT,
+                        },
+                    )],
+                ),
+                pass_of(
+                    1,
+                    1,
+                    vec![
+                        quad(0, solid()),
+                        quad(
+                            0,
+                            Material::Surface {
+                                surface_id: primary,
+                                fallback: Some(fallback),
+                                default_background_color: Color::WHITE,
+                            },
+                        ),
+                    ],
+                ),
+            ],
+        };
+        let embedded: Vec<_> = frame.embedded_surfaces().collect();
+        assert_eq!(embedded, vec![child_pass_surface, primary, fallback]);
     }
 }

@@ -86,6 +86,18 @@ pub enum CaretPosition {
     },
 }
 
+/// How an out-of-process `<iframe>` (`blink::RemoteFrameView`) paints in
+/// its parent document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteFramePaint {
+    /// Live child process: emits a foreign-layer `DisplayItemKind::RemoteFrame`
+    /// chunk that the compositor turns into a `SurfaceLayer`.
+    Live,
+    /// Child process crashed: parent paints a sad frame placeholder inside the
+    /// iframe's content box (`ChildFrameCompositingHelper::ChildFrameGone`).
+    Crashed,
+}
+
 /// Where paint finds the images backgrounds name, by URL (Blink's
 /// `StyleImage`, which points at the document's `ImageResourceContent`):
 /// the image and its natural size, once loaded. And what else it draws
@@ -100,6 +112,13 @@ pub trait BackgroundImages {
     /// same `ImageData` (by id) while the bitmap doesn't change. None by
     /// default: no canvas has anything.
     fn canvas(&self, element: gfx::NodeId) -> Option<ImageData> {
+        let _ = element;
+        None
+    }
+
+    /// Out-of-process `<iframe>` state for `element`, if it hosts a remote
+    /// frame (`None` for local iframes and other elements).
+    fn remote_frame(&self, element: gfx::NodeId) -> Option<RemoteFramePaint> {
         let _ = element;
         None
     }

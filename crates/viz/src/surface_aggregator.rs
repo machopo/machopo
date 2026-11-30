@@ -18,16 +18,21 @@ use std::collections::{HashMap, HashSet};
 use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
-    BlendMode, CompositorFrame, CompositorRenderPass, DrawQuad, FilterOperation, FrameSinkId,
-    LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, TransferableResource,
+    BlendMode, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken, FilterOperation,
+    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState,
+    TransferableResource,
 };
 
 use crate::display::SharedImageHandle;
 
-/// Latest frame per frame sink (`viz::SurfaceManager`, much simplified).
+/// Latest frame per frame sink and embedding hierarchy (`viz::SurfaceManager`
+/// and `viz::FrameSinkManagerImpl`'s hierarchy table, much simplified).
 #[derive(Default)]
 pub struct SurfaceManager {
     surfaces: HashMap<FrameSinkId, Surface>,
+    /// Authorized `(parent -> children)` embedding edges
+    /// (`FrameSinkManagerImpl::RegisterFrameSinkHierarchy`).
+    hierarchy: HashMap<FrameSinkId, HashSet<FrameSinkId>>,
 }
 
 struct Surface {
@@ -40,8 +45,8 @@ struct Surface {
 }
 
 impl SurfaceManager {
-    /// Stores `frame` unless a frame for a newer `LocalSurfaceId` is already
-    /// held. Returns whether the frame was accepted.
+    /// Stores `frame` unless a frame for a newer `LocalSurfaceId` of the same
+    /// [`EmbedToken`] is already held. Returns whether the frame was accepted.
     pub fn submit(
         &mut self,
         sink: FrameSinkId,
@@ -50,7 +55,7 @@ impl SurfaceManager {
         images: HashMap<ResourceId, SharedImageHandle>,
     ) -> bool {
         if let Some(current) = self.surfaces.get(&sink)
-            && local_surface_id < current.local_surface_id
+            && local_surface_id.is_older_than(&current.local_surface_id)
         {
             return false;
         }
@@ -65,8 +70,44 @@ impl SurfaceManager {
         true
     }
 
+    /// Authorizes `parent` to embed `child` via `Material::Surface`. Returns
+    /// whether the edge was newly added.
+    pub fn register_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) -> bool {
+        self.hierarchy.entry(parent).or_default().insert(child)
+    }
+
+    /// Revokes `parent`'s authorization to embed `child`. Returns whether the
+    /// edge existed.
+    pub fn unregister_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) -> bool {
+        let Some(children) = self.hierarchy.get_mut(&parent) else {
+            return false;
+        };
+        let removed = children.remove(&child);
+        if children.is_empty() {
+            self.hierarchy.remove(&parent);
+        }
+        removed
+    }
+
+    /// Whether `parent` is currently authorized to embed `child`.
+    pub fn allows_embed(&self, parent: FrameSinkId, child: FrameSinkId) -> bool {
+        self.hierarchy
+            .get(&parent)
+            .is_some_and(|children| children.contains(&child))
+    }
+
     pub fn latest(&self, sink: FrameSinkId) -> Option<&CompositorFrame> {
         self.surfaces.get(&sink).map(|surface| &surface.frame)
+    }
+
+    /// `sink`'s latest frame if its submitted [`EmbedToken`] matches `token`.
+    pub fn latest_for_token(
+        &self,
+        sink: FrameSinkId,
+        token: EmbedToken,
+    ) -> Option<&CompositorFrame> {
+        let surface = self.surfaces.get(&sink)?;
+        (surface.local_surface_id.embed_token == token).then_some(&surface.frame)
     }
 
     /// The shared image `sink`'s latest frame holds for its resource
@@ -77,6 +118,11 @@ impl SurfaceManager {
 
     pub fn remove(&mut self, sink: FrameSinkId) {
         self.surfaces.remove(&sink);
+        self.hierarchy.remove(&sink);
+        self.hierarchy.retain(|_, children| {
+            children.remove(&sink);
+            !children.is_empty()
+        });
     }
 }
 
@@ -110,6 +156,22 @@ const PASS_AREA_PER_ROOT: f32 = 8.0;
 /// merged.
 const OPACITY_EPSILON: f32 = 0.001;
 
+/// Key for stable aggregated [`RenderPassId`] assignment across frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PassKey {
+    /// A client's own render pass (root or non-root).
+    Own(FrameSinkId, RenderPassId),
+    /// An embedded surface's root pass rendered offscreen at a specific
+    /// embedding quad size (`width_bits`, `height_bits`).
+    Surface(FrameSinkId, RenderPassId, u32, u32),
+}
+
+fn size_bits(rect: RectF) -> (u32, u32) {
+    let w = if rect.width > 0.0 { rect.width } else { 0.0 };
+    let h = if rect.height > 0.0 { rect.height } else { 0.0 };
+    (w.to_bits(), h.to_bits())
+}
+
 /// The aggregator's state across frames: how resource and render pass ids
 /// are renumbered.
 pub struct SurfaceAggregator {
@@ -120,7 +182,7 @@ pub struct SurfaceAggregator {
     /// Clients' passes' ids, renumbered as resources are, and the same as
     /// long as the client's frames have the pass (Chromium's
     /// `ResolvedFrameData`): the renderer keeps a pass's texture by it.
-    pass_ids: HashMap<(FrameSinkId, RenderPassId), RenderPassId>,
+    pass_ids: HashMap<PassKey, RenderPassId>,
     pass_numbers: SequenceNumber<u64>,
 }
 
@@ -145,8 +207,8 @@ struct Output<'a> {
     /// The ids used this time; the rest are dropped after.
     used_ids: HashMap<(FrameSinkId, ResourceId), ResourceId>,
     /// The pass ids used this time: a pass copied already (its surface
-    /// embedded twice) is drawn again, not copied again.
-    used_pass_ids: HashMap<(FrameSinkId, RenderPassId), RenderPassId>,
+    /// embedded twice at the same size) is drawn again, not copied again.
+    used_pass_ids: HashMap<PassKey, RenderPassId>,
     /// The area each client's passes may still cover this time
     /// ([`PASS_AREA_PER_ROOT`]).
     budgets: HashMap<FrameSinkId, f32>,
@@ -277,7 +339,7 @@ impl SurfaceAggregator {
             &mut path,
             &mut out,
         );
-        let id = self.pass_id(root, root_pass.id, &mut out);
+        let id = self.pass_id(PassKey::Own(root, root_pass.id), &mut out);
         out.passes
             .push(into.finish(id, root_pass.output_rect, Vec::new()));
         // Ids nothing uses any more are forgotten, as a renderer drops
@@ -321,7 +383,7 @@ impl SurfaceAggregator {
         // Its passes as aggregated, by its own ids.
         let mut passes: HashMap<RenderPassId, RenderPassId> = HashMap::new();
         for pass in others {
-            if let Some(&id) = out.used_pass_ids.get(&(sink, pass.id)) {
+            if let Some(&id) = out.used_pass_ids.get(&PassKey::Own(sink, pass.id)) {
                 passes.insert(pass.id, id);
                 continue;
             }
@@ -341,7 +403,7 @@ impl SurfaceAggregator {
                 path,
                 out,
             );
-            let id = self.pass_id(sink, pass.id, out);
+            let id = self.pass_id(PassKey::Own(sink, pass.id), out);
             out.passes
                 .push(pass_out.finish(id, pass.output_rect, pass.filters.clone()));
             passes.insert(pass.id, id);
@@ -414,27 +476,41 @@ impl SurfaceAggregator {
                     default_background_color,
                 } => {
                     // The surface's frame, or else its fallback's
-                    // (`SurfaceManager::GetLatestInFlightSurface`): a frame
-                    // of either may change what is drawn.
-                    let primary = surface_id.frame_sink_id;
-                    out.embedded.insert(primary);
-                    if let Some(fallback) = fallback {
-                        out.embedded.insert(fallback.frame_sink_id);
+                    // (`SurfaceManager::GetLatestInFlightSurface`), only when
+                    // the hierarchy authorizes `sink` to embed it and its
+                    // submitted `EmbedToken` matches: a frame of either
+                    // authorized sink may change what is drawn.
+                    let primary_allowed = manager.allows_embed(sink, surface_id.frame_sink_id);
+                    if primary_allowed {
+                        out.embedded.insert(surface_id.frame_sink_id);
+                    }
+                    let fallback_allowed =
+                        fallback.filter(|fb| manager.allows_embed(sink, fb.frame_sink_id));
+                    if let Some(fb) = fallback_allowed {
+                        out.embedded.insert(fb.frame_sink_id);
                     }
                     let surface_clip =
                         intersect(quad_clip, Some(quad_to_target.map_rect(quad.rect)));
-                    let (child_sink, child) = std::iter::once(primary)
-                        .chain(fallback.map(|fallback| fallback.frame_sink_id))
-                        .find_map(|sink| {
-                            manager
-                                .latest(sink)
-                                .filter(|_| !path.contains(&sink))
-                                .map(|frame| (sink, frame))
+                    let (child_sink, child) = primary_allowed
+                        .then_some(surface_id)
+                        .into_iter()
+                        .chain(fallback_allowed)
+                        .find_map(|id| {
+                            let child_sink = id.frame_sink_id;
+                            (!path.contains(&child_sink))
+                                .then(|| {
+                                    manager.latest_for_token(
+                                        child_sink,
+                                        id.local_surface_id.embed_token,
+                                    )
+                                })
+                                .flatten()
+                                .map(|frame| (child_sink, frame))
                         })
                         .unzip();
-                    let child_sink = child_sink.unwrap_or(primary);
-                    // Without a frame (or embedding itself), the default
-                    // background.
+                    let child_sink = child_sink.unwrap_or(surface_id.frame_sink_id);
+                    // Without a frame (or unauthorized / mismatched token /
+                    // embedding itself), the default background.
                     let background = child.map_or(default_background_color, |child| {
                         child.metadata.root_background_color
                     });
@@ -495,13 +571,16 @@ impl SurfaceAggregator {
                         }
                         None => {}
                     }
-                    // Behind the surface's quads (the list is front to back).
-                    let index = push_state(into, behind);
-                    into.quads.push(DrawQuad {
-                        rect: quad.rect,
-                        shared_quad_state: index,
-                        material: Material::SolidColor { color: background },
-                    });
+                    // Behind the surface's quads (the list is front to back);
+                    // skip a fully transparent background quad.
+                    if background.a != 0 {
+                        let index = push_state(into, behind);
+                        into.quads.push(DrawQuad {
+                            rect: quad.rect,
+                            shared_quad_state: index,
+                            material: Material::SolidColor { color: background },
+                        });
+                    }
                 }
                 Material::RenderPass { render_pass_id } => {
                     let Some(&id) = passes.get(&render_pass_id) else {
@@ -579,7 +658,8 @@ impl SurfaceAggregator {
         path: &mut Vec<FrameSinkId>,
         out: &mut Output<'a>,
     ) -> Option<(RenderPassId, RectF)> {
-        let key = (child_sink, child_root.id);
+        let (w_bits, h_bits) = size_bits(rect);
+        let key = PassKey::Surface(child_sink, child_root.id, w_bits, h_bits);
         let output_rect = RectF::new(0.0, 0.0, rect.width, rect.height);
         if let Some(&id) = out.used_pass_ids.get(&key) {
             return Some((id, output_rect));
@@ -604,27 +684,22 @@ impl SurfaceAggregator {
             out,
         );
         path.pop();
-        let index = push_state(&mut pass_out, SharedQuadState::default());
-        pass_out.quads.push(DrawQuad {
-            rect: output_rect,
-            shared_quad_state: index,
-            material: Material::SolidColor { color: background },
-        });
-        let id = self.pass_id(child_sink, child_root.id, out);
+        if background.a != 0 {
+            let index = push_state(&mut pass_out, SharedQuadState::default());
+            pass_out.quads.push(DrawQuad {
+                rect: output_rect,
+                shared_quad_state: index,
+                material: Material::SolidColor { color: background },
+            });
+        }
+        let id = self.pass_id(key, out);
         out.passes
             .push(pass_out.finish(id, output_rect, Vec::new()));
         Some((id, output_rect))
     }
 
-    /// The aggregated id of `sink`'s pass `id`: the one it had last time,
-    /// or a new one.
-    fn pass_id(
-        &mut self,
-        sink: FrameSinkId,
-        id: RenderPassId,
-        out: &mut Output<'_>,
-    ) -> RenderPassId {
-        let key = (sink, id);
+    /// The aggregated id of `key`: the one it had last time, or a new one.
+    fn pass_id(&mut self, key: PassKey, out: &mut Output<'_>) -> RenderPassId {
         let aggregated = match self.pass_ids.get(&key) {
             Some(&aggregated) => aggregated,
             None => RenderPassId(self.pass_numbers.get_next()),
@@ -764,6 +839,12 @@ mod tests {
         manager.submit(sink, LocalSurfaceId::default(), frame, HashMap::new());
     }
 
+    fn manager_with_tab() -> SurfaceManager {
+        let mut manager = SurfaceManager::default();
+        manager.register_hierarchy(BROWSER, TAB);
+        manager
+    }
+
     /// The aggregated quads: where they are drawn (their rects mapped),
     /// clip, and what they draw.
     fn quads(frame: &AggregatedFrame<'_>) -> Vec<(RectF, Option<RectF>, Material)> {
@@ -816,7 +897,8 @@ mod tests {
                 embedded,
             )
         };
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
+        manager.register_hierarchy(BROWSER, BEFORE);
         embed(&mut manager);
         let (q, _) = drawn(&manager);
         assert_eq!(
@@ -859,7 +941,7 @@ mod tests {
 
     #[test]
     fn an_embedded_surface_goes_where_its_quad_is() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         // The browser: a toolbar on top, the tab under it. Both use
         // resource id 1.
         submit(
@@ -936,7 +1018,7 @@ mod tests {
     /// where the tab is, its edges on its layer still, its clip moved.
     #[test]
     fn an_embedded_surfaces_quads_keep_their_matrices_after_its_quads() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let mut browser = frame(
             vec![surface(TAB, RectF::new(1.0, 2.0, 6.0, 6.0))],
             Vec::new(),
@@ -981,7 +1063,7 @@ mod tests {
     #[test]
     fn an_embedded_surfaces_quads_keep_one_rounded_clip() {
         use gfx::{RRectF, SizeF};
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         // The browser's tab quad is cut to rounded corners.
         let tab_corners = RRectF::uniform(RectF::new(0.0, 2.0, 8.0, 6.0), 2.0);
         let mut browser = frame(
@@ -1034,7 +1116,7 @@ mod tests {
 
     #[test]
     fn a_surface_without_a_frame_shows_its_default_background() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         submit(
             &mut manager,
             BROWSER,
@@ -1062,7 +1144,7 @@ mod tests {
 
     #[test]
     fn aggregated_ids_last_as_long_as_the_resource_is_used() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let tab_frame = |ids: &[u64]| {
             frame(
                 ids.iter()
@@ -1106,6 +1188,7 @@ mod tests {
     #[test]
     fn a_surface_embedding_itself_stops() {
         let mut manager = SurfaceManager::default();
+        manager.register_hierarchy(TAB, TAB);
         submit(
             &mut manager,
             TAB,
@@ -1167,7 +1250,7 @@ mod tests {
     /// forgotten.
     #[test]
     fn a_surfaces_passes_are_passes_of_their_own_with_ids_they_keep() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let small = RectF::new(0.0, 0.0, 2.0, 2.0);
         let mut browser = frame(
             vec![
@@ -1232,7 +1315,7 @@ mod tests {
     /// `DstIn`), when copied as a pass of its own.
     #[test]
     fn a_clients_pass_keeps_its_masks() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         submit(
             &mut manager,
             BROWSER,
@@ -1273,7 +1356,7 @@ mod tests {
     /// the frame's root, have none.
     #[test]
     fn a_clients_pass_keeps_its_filters() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let mut browser = frame(
             vec![surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0))],
             vec![],
@@ -1307,7 +1390,7 @@ mod tests {
     /// quad drawing it, which has the embedding's place and clip.
     #[test]
     fn a_surface_faded_is_a_pass_of_its_own() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let mut browser = frame(
             vec![surface(TAB, RectF::new(1.0, 2.0, 6.0, 6.0))],
             vec![],
@@ -1365,7 +1448,7 @@ mod tests {
     #[test]
     fn a_surface_under_two_rounded_clips_is_a_pass_of_its_own() {
         use gfx::{RRectF, SizeF};
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let tab_corners = RRectF::uniform(RectF::new(0.0, 2.0, 8.0, 6.0), 2.0);
         let mut browser = frame(
             vec![surface(TAB, RectF::new(0.0, 2.0, 8.0, 6.0))],
@@ -1414,7 +1497,7 @@ mod tests {
     /// stay the rects they are in it, not bounds of them turned.
     #[test]
     fn a_surface_turned_is_a_pass_of_its_own() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let mut browser = frame(
             vec![surface(TAB, RectF::new(1.0, 2.0, 6.0, 6.0))],
             vec![],
@@ -1454,7 +1537,7 @@ mod tests {
     /// nothing. A surface's pass of its own is its embedder's.
     #[test]
     fn a_clients_passes_cover_eight_times_its_root_at_most() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         submit(
             &mut manager,
             BROWSER,
@@ -1491,7 +1574,7 @@ mod tests {
 
         // The browser's 2x2 root has 32 for a surface's pass: a faded 8x8
         // tab is past it, and shows its background only.
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let mut browser = frame(
             vec![surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0))],
             vec![],
@@ -1521,7 +1604,7 @@ mod tests {
     #[test]
     fn an_embedded_surface_scaled_keeps_its_quads_rounded_clips_scaled() {
         use gfx::{RRectF, SizeF};
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         let mut browser = frame(
             vec![surface(TAB, RectF::new(0.0, 0.0, 4.0, 4.0))],
             vec![],
@@ -1555,7 +1638,7 @@ mod tests {
     /// its embeddings draws.
     #[test]
     fn a_surface_embedded_twice_has_its_passes_copied_once() {
-        let mut manager = SurfaceManager::default();
+        let mut manager = manager_with_tab();
         submit(
             &mut manager,
             BROWSER,
@@ -1585,5 +1668,252 @@ mod tests {
             })
             .collect();
         assert_eq!(drawn, [tabs, tabs]);
+    }
+
+    #[test]
+    fn unauthorized_surface_embedding_is_ignored_and_not_tracked() {
+        const FALLBACK: FrameSinkId = FrameSinkId {
+            client_id: 2,
+            sink_id: 2,
+        };
+        let mut manager = SurfaceManager::default();
+        let mut quad = surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0));
+        if let Material::Surface { fallback, .. } = &mut quad.material {
+            *fallback = Some(SurfaceId {
+                frame_sink_id: FALLBACK,
+                local_surface_id: LocalSurfaceId::default(),
+            });
+        }
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(vec![quad], vec![], Color::WHITE),
+        );
+        submit(
+            &mut manager,
+            TAB,
+            frame(
+                vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                vec![],
+                GREEN,
+            ),
+        );
+        submit(
+            &mut manager,
+            FALLBACK,
+            frame(
+                vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                vec![],
+                GREEN,
+            ),
+        );
+        let mut aggregator = SurfaceAggregator::default();
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        // Neither primary nor fallback is authorized: only the default
+        // background is emitted, and neither sink enters `embedded`.
+        assert_eq!(
+            quads(&aggregated)
+                .into_iter()
+                .map(|q| q.2)
+                .collect::<Vec<_>>(),
+            [Material::SolidColor {
+                color: Color::WHITE
+            }]
+        );
+        assert!(aggregated.embedded.is_empty());
+
+        // Authorizing only the fallback lets the fallback draw while primary
+        // stays blocked.
+        manager.register_hierarchy(BROWSER, FALLBACK);
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(
+            quads(&aggregated)
+                .into_iter()
+                .map(|q| q.2)
+                .collect::<Vec<_>>(),
+            [
+                Material::SolidColor { color: RED },
+                Material::SolidColor { color: GREEN },
+            ]
+        );
+        assert_eq!(aggregated.embedded, HashSet::from([FALLBACK]));
+    }
+
+    #[test]
+    fn embed_token_mismatch_blocks_aggregation_and_rotation_accepts_reset_sequences() {
+        let token_a = EmbedToken([0x11; 16]);
+        let token_b = EmbedToken([0x22; 16]);
+        let mut manager = manager_with_tab();
+        let embed_with = |token| DrawQuad {
+            rect: RectF::new(0.0, 0.0, 8.0, 8.0),
+            shared_quad_state: 0,
+            material: Material::Surface {
+                surface_id: SurfaceId {
+                    frame_sink_id: TAB,
+                    local_surface_id: LocalSurfaceId {
+                        parent_sequence_number: 1,
+                        child_sequence_number: 0,
+                        embed_token: token,
+                    },
+                },
+                fallback: None,
+                default_background_color: Color::WHITE,
+            },
+        };
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(vec![embed_with(token_a)], vec![], Color::WHITE),
+        );
+        assert!(manager.submit(
+            TAB,
+            LocalSurfaceId {
+                parent_sequence_number: 5,
+                child_sequence_number: 0,
+                embed_token: token_b,
+            },
+            frame(
+                vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                vec![],
+                GREEN
+            ),
+            HashMap::new(),
+        ));
+        let mut aggregator = SurfaceAggregator::default();
+        // Token mismatch (`token_a` vs `token_b`): child surface is not drawn.
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(
+            quads(&aggregated)
+                .into_iter()
+                .map(|q| q.2)
+                .collect::<Vec<_>>(),
+            [Material::SolidColor {
+                color: Color::WHITE
+            }]
+        );
+        // Rotating to `token_a` with lower sequence numbers is accepted.
+        assert!(manager.submit(
+            TAB,
+            LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: token_a,
+            },
+            frame(
+                vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                vec![],
+                GREEN
+            ),
+            HashMap::new(),
+        ));
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(
+            quads(&aggregated)
+                .into_iter()
+                .map(|q| q.2)
+                .collect::<Vec<_>>(),
+            [
+                Material::SolidColor { color: RED },
+                Material::SolidColor { color: GREEN },
+            ]
+        );
+    }
+
+    #[test]
+    fn surface_pass_key_distinguishes_different_embedding_sizes() {
+        let mut manager = manager_with_tab();
+        let mut browser = frame(
+            vec![
+                surface(TAB, RectF::new(0.0, 0.0, 2.0, 2.0)),
+                surface(TAB, RectF::new(2.0, 0.0, 4.0, 4.0)),
+            ],
+            vec![],
+            Color::WHITE,
+        );
+        // Force both embeddings into offscreen `surface_pass` via opacity.
+        browser.render_pass_list[0].shared_quad_state_list[0].opacity = 0.5;
+        submit(&mut manager, BROWSER, browser);
+        submit(
+            &mut manager,
+            TAB,
+            frame(
+                vec![solid(RED, RectF::new(0.0, 0.0, 2.0, 2.0))],
+                vec![],
+                GREEN,
+            ),
+        );
+        let mut aggregator = SurfaceAggregator::default();
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        // Two distinct surface passes (2x2 and 4x4) plus the root pass.
+        assert_eq!(aggregated.render_pass_list.len(), 3);
+        let sizes: Vec<RectF> = aggregated.render_pass_list[..2]
+            .iter()
+            .map(|p| p.output_rect)
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                RectF::new(0.0, 0.0, 2.0, 2.0),
+                RectF::new(0.0, 0.0, 4.0, 4.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn transparent_surface_background_skips_solid_color_quad() {
+        let mut manager = manager_with_tab();
+        let rect = RectF::new(0.0, 0.0, 4.0, 4.0);
+        // Merged path.
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(vec![surface(TAB, rect)], vec![], Color::WHITE),
+        );
+        submit(
+            &mut manager,
+            TAB,
+            frame(
+                vec![solid(RED, RectF::new(0.0, 0.0, 2.0, 2.0))],
+                vec![],
+                Color::TRANSPARENT,
+            ),
+        );
+        let mut aggregator = SurfaceAggregator::default();
+        let merged = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(
+            quads(&merged).into_iter().map(|q| q.2).collect::<Vec<_>>(),
+            [Material::SolidColor { color: RED }]
+        );
+
+        // Offscreen `surface_pass` path (opacity < 1).
+        let mut faded = frame(vec![surface(TAB, rect)], vec![], Color::WHITE);
+        faded.render_pass_list[0].shared_quad_state_list[0].opacity = 0.5;
+        submit(&mut manager, BROWSER, faded);
+        let offscreen = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(offscreen.render_pass_list.len(), 2);
+        assert_eq!(
+            offscreen.render_pass_list[0]
+                .quad_list
+                .iter()
+                .map(|q| q.material)
+                .collect::<Vec<_>>(),
+            [Material::SolidColor { color: RED }]
+        );
+    }
+
+    #[test]
+    fn remove_sink_clears_hierarchy_edges_as_parent_and_child() {
+        const CHILD: FrameSinkId = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let mut manager = SurfaceManager::default();
+        assert!(manager.register_hierarchy(BROWSER, TAB));
+        assert!(manager.register_hierarchy(TAB, CHILD));
+        assert!(manager.allows_embed(BROWSER, TAB));
+        assert!(manager.allows_embed(TAB, CHILD));
+        manager.remove(TAB);
+        assert!(!manager.allows_embed(BROWSER, TAB));
+        assert!(!manager.allows_embed(TAB, CHILD));
     }
 }

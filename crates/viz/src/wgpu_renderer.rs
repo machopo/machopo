@@ -2282,6 +2282,8 @@ mod drawing_tests {
         let full = RectF::new(0.0, 0.0, 4.0, 4.0);
         let mut display = display(size);
         display.add_frame_sink(tab);
+        display.register_frame_sink_hierarchy(SINK, tab);
+        display.register_frame_sink_hierarchy(tab, SINK);
         let embeds = |sink| DrawQuad {
             rect: full,
             shared_quad_state: 0,
@@ -2661,6 +2663,7 @@ mod drawing_tests {
             ],
         );
         display.add_frame_sink(tab);
+        display.register_frame_sink_hierarchy(SINK, tab);
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), root);
         display.submit_compositor_frame(
             tab,
@@ -2716,6 +2719,7 @@ mod drawing_tests {
             }],
         );
         display.add_frame_sink(tab);
+        display.register_frame_sink_hierarchy(SINK, tab);
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), root);
         display.submit_compositor_frame(
             tab,
@@ -3230,6 +3234,7 @@ mod drawing_tests {
         ));
         let mut display = display(size);
         display.add_frame_sink(tab);
+        display.register_frame_sink_hierarchy(SINK, tab);
         display.submit_compositor_frame(
             tab,
             LocalSurfaceId::default(),

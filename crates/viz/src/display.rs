@@ -189,6 +189,21 @@ impl<R: DirectRenderer> Display<R> {
         self.frame_sinks.insert(sink);
     }
 
+    /// Authorizes `parent` to embed `child` (`RegisterFrameSinkHierarchy`).
+    pub fn register_frame_sink_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) {
+        if self.surfaces.register_hierarchy(parent, child) {
+            self.needs_draw = true;
+        }
+    }
+
+    /// Revokes `parent`'s authorization to embed `child`
+    /// (`UnregisterFrameSinkHierarchy`).
+    pub fn unregister_frame_sink_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) {
+        if self.surfaces.unregister_hierarchy(parent, child) {
+            self.needs_draw = true;
+        }
+    }
+
     /// The client whose surface fills the output is `sink` from now on (in
     /// headless mode, the tab's next renderer's): drawn once it has a
     /// frame.
@@ -732,6 +747,7 @@ mod tests {
             },
         });
         display.add_frame_sink(tab);
+        display.register_frame_sink_hierarchy(ROOT, tab);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), root);
         assert!(display.draw_and_swap());
         assert!(!display.needs_draw());
@@ -739,6 +755,48 @@ mod tests {
         assert!(display.needs_draw());
         assert!(display.draw_and_swap());
         assert_eq!(display.renderer().drawn, 2);
+    }
+
+    /// Without a registered hierarchy edge, a child sink's frames do not mark
+    /// the display dirty; registering and unregistering the edge redraws.
+    #[test]
+    fn frame_sink_hierarchy_gates_embedded_redraws() {
+        let tab = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let mut display = Display::new(Renderer::default(), ROOT);
+        let mut root = frame(Color::WHITE);
+        root.render_pass_list[0].quad_list.push(DrawQuad {
+            rect: RectF::new(0.0, 0.0, 2.0, 1.0),
+            shared_quad_state: 0,
+            material: Material::Surface {
+                surface_id: SurfaceId {
+                    frame_sink_id: tab,
+                    local_surface_id: LocalSurfaceId::default(),
+                },
+                fallback: None,
+                default_background_color: Color::WHITE,
+            },
+        });
+        display.add_frame_sink(tab);
+        display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), root);
+        assert!(display.draw_and_swap());
+        assert!(!display.needs_draw());
+        // Unauthorized: submitting to `tab` must not schedule a redraw.
+        display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::BLACK));
+        assert!(!display.needs_draw());
+        // Authorizing the edge schedules a redraw immediately.
+        display.register_frame_sink_hierarchy(ROOT, tab);
+        assert!(display.needs_draw());
+        assert!(display.draw_and_swap());
+        assert!(!display.needs_draw());
+        // Revoking the edge schedules a redraw and stops tracking `tab`.
+        display.unregister_frame_sink_hierarchy(ROOT, tab);
+        assert!(display.needs_draw());
+        assert!(display.draw_and_swap());
+        display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::WHITE));
+        assert!(!display.needs_draw());
     }
 
     /// A frame from a sink the root doesn't embed draws nothing, nor does
@@ -757,6 +815,7 @@ mod tests {
         let newer = LocalSurfaceId {
             parent_sequence_number: 2,
             child_sequence_number: 1,
+            ..Default::default()
         };
         display.submit_compositor_frame(ROOT, newer, frame(Color::WHITE));
         assert!(display.draw_and_swap());

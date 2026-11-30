@@ -504,6 +504,12 @@ fn drive(
                 clients.remove(&sink);
                 display.remove_frame_sink(sink);
             }
+            Ok(Event::Viz(VizMsg::RegisterFrameSinkHierarchy { parent, child })) => {
+                display.register_frame_sink_hierarchy(parent, child);
+            }
+            Ok(Event::Viz(VizMsg::UnregisterFrameSinkHierarchy { parent, child })) => {
+                display.unregister_frame_sink_hierarchy(parent, child);
+            }
             Ok(Event::Viz(VizMsg::Display(_))) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),
             Ok(Event::Bad(renderer, reason)) => {

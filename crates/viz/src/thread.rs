@@ -160,6 +160,12 @@ where
                             first_frames.remove(&sink);
                             display.remove_frame_sink(sink);
                         }
+                        VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
+                            display.register_frame_sink_hierarchy(parent, child);
+                        }
+                        VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
+                            display.unregister_frame_sink_hierarchy(parent, child);
+                        }
                     }
                     next = match rx.try_recv() {
                         Ok(m) => Some(m),

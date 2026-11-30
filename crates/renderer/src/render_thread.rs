@@ -1300,11 +1300,13 @@ impl RenderThread {
 
         if let Some(mut active) = self.active_root(local_root) {
             // A newly created tab before its first resize sends an empty
-            // `0x0` placeholder with the default `LocalSurfaceId`. Keep the
-            // layout default (`800x600`) and the compositor's empty `0x0`
-            // viewport until the browser actually sizes the widget.
+            // `0x0` placeholder with sequence 0 (its `embed_token` is already
+            // populated). Keep the layout default (`800x600`) and the
+            // compositor's empty `0x0` viewport until the browser actually
+            // sizes the widget.
             if visual_properties.viewport_size != gfx::Size::new(0, 0)
-                || visual_properties.local_surface_id != protocol::viz::LocalSurfaceId::default()
+                || visual_properties.local_surface_id.parent_sequence_number != 0
+                || visual_properties.local_surface_id.child_sequence_number != 0
             {
                 active.root.visual_properties = visual_properties;
                 active.set_viewport();
@@ -1512,8 +1514,16 @@ impl RenderThread {
 
             if let Some(mut active) = self.active_root(opened.local_root) {
                 if opened.visual_properties.viewport_size != gfx::Size::new(0, 0)
-                    || opened.visual_properties.local_surface_id
-                        != protocol::viz::LocalSurfaceId::default()
+                    || opened
+                        .visual_properties
+                        .local_surface_id
+                        .parent_sequence_number
+                        != 0
+                    || opened
+                        .visual_properties
+                        .local_surface_id
+                        .child_sequence_number
+                        != 0
                 {
                     active.root.visual_properties = opened.visual_properties;
                     active.set_viewport();

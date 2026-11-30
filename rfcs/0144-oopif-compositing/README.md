@@ -1,8 +1,9 @@
 # RFC 0144：OOPIF 正式畫面嵌合與測試多 sink 底座
 
 - 開始日期：2026-11-30
-- 狀態：👍 已接受：2026-11-30（第 1–2 段設計已定案，決策 6 待第 3 段開始前對齊 RFC 0143 合併後實碼再定）
+- 狀態：🚧 已排程：2026-11-30（第 1 段已完成，第 2 段待開始；決策 6 待第 3 段開始前對齊 RFC 0143 合併後實碼再定）
 - 細節：`details.md`
+- 進度與驗收：`progress.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`F2`**（接續已完成的 `G1` [RFC 0137](../0137-layer-transforms/README.md)、`G2` [RFC 0138](../0138-render-surfaces/README.md) 與 `F1` [RFC 0142](../0142-oopif-frame-tree/README.md)，以 `--site-per-process` 旗標保護、預設關閉）。
 

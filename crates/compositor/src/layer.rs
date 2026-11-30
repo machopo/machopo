@@ -67,11 +67,12 @@ pub struct TextureLayer {
 }
 
 /// A layer of the document, in paint order with the others (`cc::Layer`'s
-/// kinds that paint makes).
+/// kinds that paint or the browser UI makes).
 #[derive(Debug, Clone)]
 pub enum Layer {
     Picture(PictureLayer),
     Texture(TextureLayer),
+    Surface(SurfaceLayer),
 }
 
 impl Layer {
@@ -79,6 +80,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.id,
             Self::Texture(layer) => layer.id,
+            Self::Surface(layer) => layer.id,
         }
     }
 
@@ -86,6 +88,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.bounds,
             Self::Texture(layer) => layer.bounds,
+            Self::Surface(layer) => layer.bounds,
         }
     }
 
@@ -93,6 +96,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.properties,
             Self::Texture(layer) => layer.properties,
+            Self::Surface(layer) => layer.properties,
         }
     }
 
@@ -100,7 +104,7 @@ impl Layer {
     pub fn as_picture(&self) -> Option<&PictureLayer> {
         match self {
             Self::Picture(layer) => Some(layer),
-            Self::Texture(_) => None,
+            Self::Texture(_) | Self::Surface(_) => None,
         }
     }
 }
@@ -117,6 +121,12 @@ impl From<TextureLayer> for Layer {
     }
 }
 
+impl From<SurfaceLayer> for Layer {
+    fn from(layer: SurfaceLayer) -> Self {
+        Self::Surface(layer)
+    }
+}
+
 /// A layer's place in the property trees (cc's transform, clip and effect
 /// tree indices on a `Layer`), and where in its transform node's space its
 /// content's top left corner is. The default is the document's origin,
@@ -129,17 +139,11 @@ pub struct LayerProperties {
     /// its display list.
     pub effect: EffectNodeId,
     pub origin: PointF,
-    /// Whether the layer is fixed to the viewport (`position: fixed`, RFC
-    /// 0013's decision 16): it is drawn where it is however far the
-    /// viewport is scrolled, so the impl side puts the scroll offset back
-    /// into its origin. `cc` says the same with a transform node above the
-    /// viewport's scroll.
+    /// Whether the layer is fixed to the viewport (`position: fixed`): it is
+    /// drawn where it is however far the viewport is scrolled, so the impl
+    /// side puts the scroll offset back into its origin. `cc` says the same
+    /// with a transform node above the viewport's scroll.
     pub fixed: bool,
-    /// Whether the layer is drawn over the surface layers, which are
-    /// otherwise over every other layer: a browser's popup over its web
-    /// views (Chromium's browser layer tree orders a popup's layer with
-    /// the web contents' as siblings).
-    pub over_surfaces: bool,
     /// How its quads are combined with what is under them in its pass:
     /// a mask layer's keep only what it covers (cc's `Layer::blend_mode`,
     /// `SkBlendMode::kDstIn` for Blink's synthesized clip's mask layer).
@@ -147,14 +151,13 @@ pub struct LayerProperties {
 }
 
 /// `cc::SurfaceLayer`: shows another client's surface, as the browser's
-/// compositor shows the tab's. Draws as one `SurfaceDrawQuad`; Viz puts the
-/// surface's own quads there.
+/// compositor shows a tab's or a parent page embeds an out-of-process
+/// `<iframe>`. Draws as one `SurfaceDrawQuad` in paint order with the other
+/// layers; Viz puts the surface's own quads there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceLayer {
     pub id: LayerId,
-    /// Its top left corner in the viewport, CSS px. It doesn't move with
-    /// the root layer's scroll offset.
-    pub position: PointF,
+    /// Layer size in CSS px.
     pub bounds: SizeF,
     pub surface_id: SurfaceId,
     /// Shown until the surface has a frame, if it has a frame itself
@@ -162,9 +165,6 @@ pub struct SurfaceLayer {
     pub fallback_surface_id: Option<SurfaceId>,
     /// Shown until either has a frame.
     pub background_color: Color,
-    /// Its corners' radius, CSS px (0: square): the surface is cut to it,
-    /// anti-aliased (`ui::Layer::SetRoundedCornerRadius`, a rounded
-    /// `mask_filter_info` on the surface quad). A quad of the surface's
-    /// with a rounded clip of its own keeps only its own.
-    pub corner_radius: f32,
+    /// Where the layer is: its nodes in the host's property trees.
+    pub properties: LayerProperties,
 }
