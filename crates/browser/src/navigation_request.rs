@@ -8,6 +8,7 @@ use net::LoadHandle;
 use protocol::network::{CompletionStatus, NetError, NetErrorCode, ResponseHead};
 use protocol::renderer::RedirectHop;
 
+use crate::cross_origin_opener_policy::CrossOriginOpenerPolicyStatus;
 use crate::render_process_host::{CommitParams, LoadCompleter};
 
 /// A navigation loading: what the browser's navigation `id` is, the
@@ -38,6 +39,11 @@ pub(crate) struct NavigationRequest {
     /// What it commits with as its cancellation window ends, if it was
     /// ready before.
     pub(crate) held: Option<HeldCommit>,
+    /// A top-level navigation's opener policy so far, from the document it
+    /// replaces through each of its responses (Chromium's `coop_status_`):
+    /// none for a child frame's, or a page of the browser's own, which has
+    /// no response to have one.
+    pub(crate) opener_policy: Option<CrossOriginOpenerPolicyStatus>,
 }
 
 /// A navigation's commit, ready but held till its cancellation window

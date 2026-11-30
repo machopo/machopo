@@ -1400,6 +1400,10 @@ pub(crate) struct CommittedDocument {
     pub(crate) loaded: Option<NavigationLoad>,
     /// The browser's error page for `url`.
     pub(crate) error_page: bool,
+    /// Its opener policy: its response's, a top-level document's from a
+    /// secure context's response (`net::cross_origin_opener_policy::
+    /// of_response`); none for any other.
+    pub(crate) opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy,
 }
 
 impl CommittedDocument {
@@ -1414,6 +1418,7 @@ impl CommittedDocument {
             body_pipe: None,
             loaded: None,
             error_page: false,
+            opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
         }
     }
 

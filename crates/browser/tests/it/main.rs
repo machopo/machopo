@@ -10,6 +10,7 @@
 )]
 
 mod cookies;
+mod cross_origin_opener_policy;
 mod devtools_session;
 mod dom_storage;
 mod loaders;

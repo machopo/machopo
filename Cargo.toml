@@ -196,6 +196,9 @@ url = "2"
 # The public suffix list, compiled in: what a host's registrable domain is
 # (`site`). A new list is a new version of it.
 psl = "2"
+# Structured fields (RFC 9651) in a response's headers, parsed as the
+# RFC has them: `Cross-Origin-Opener-Policy` (`net`).
+sfv = "0.16"
 # SQLite, its source built in: the profile's databases (`sql`).
 rusqlite = { version = "0.43", features = ["bundled"] }
 # `data:` URLs, by the Fetch Standard's processor (`net`).

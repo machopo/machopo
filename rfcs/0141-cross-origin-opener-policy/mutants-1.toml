@@ -1,0 +1,147 @@
+# RFC 0141, Stage 1: parsing Cross-Origin-Opener-Policy, a top-level
+# document's policy and a popup's inherited one, the swap table and each
+# redirect step, a sandboxed popup refused a document with a policy.
+# The swap decision's consumers (the redirects' steps in WebContents, the
+# forced swap) are Stage 2's, tested with the swap itself: mutants-2.toml.
+timeout = 900
+
+[[mutant]]
+name = "net: same-origin parses as none"
+file = "crates/net/src/cross_origin_opener_policy.rs"
+from = '''        Some("same-origin") => CrossOriginOpenerPolicy::SameOrigin,'''
+to = '''        Some("same-origin") => CrossOriginOpenerPolicy::UnsafeNone,'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "net: several headers are the first, not a list"
+file = "crates/net/src/cross_origin_opener_policy.rs"
+from = '''        Some(second) => {
+            joined = [first, second]'''
+to = '''        Some(second) => {
+            let _ = second;
+            joined = [first]'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "net: an insecure context's response has its policy"
+file = "crates/net/src/cross_origin_opener_policy.rs"
+from = '''    if !crate::cookies::is_potentially_trustworthy(url) {'''
+to = '''    if false && !crate::cookies::is_potentially_trustworthy(url) {'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: same-origin-allow-popups' popup swaps on its first navigation"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''        (SameOriginAllowPopups, UnsafeNone) => !from_initial_empty,'''
+to = '''        (SameOriginAllowPopups, UnsafeNone) => true,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: same-origin-allow-popups to itself ignores the origin"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''        (SameOriginAllowPopups, SameOriginAllowPopups) => !same_origin,'''
+to = '''        (SameOriginAllowPopups, SameOriginAllowPopups) => false,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: noopener-allow-popups to unsafe-none swaps (HTML's, not Chromium's)"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''        (NoopenerAllowPopups, UnsafeNone) => false,'''
+to = '''        (NoopenerAllowPopups, UnsafeNone) => !from_initial_empty,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: noopener-allow-popups to itself from the initial document doesn't swap"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''        (NoopenerAllowPopups, NoopenerAllowPopups) => from_initial_empty || !same_origin,'''
+to = '''        (NoopenerAllowPopups, NoopenerAllowPopups) => !same_origin,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: same-origin ignores the destination's policy"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''        (SameOrigin, destination) => destination != SameOrigin || !same_origin,'''
+to = '''        (SameOrigin, _destination) => !same_origin,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: every origin is the same"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''    let same_origin = initiator_origin == destination_origin;'''
+to = '''    let same_origin = initiator_origin == initiator_origin;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: a step's swap forgets the steps before"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''        self.swap |= requires_swap('''
+to = '''        self.swap = requires_swap('''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: each step is compared with where the navigation started"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''        self.current = policy;'''
+to = '''        let _ = policy;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: a popup has its opener's top-level policy whatever its origin"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''    if opener_origin == top_origin {'''
+to = '''    if opener_origin == opener_origin || top_origin == top_origin {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: an unsandboxed popup is refused a policy"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''    policy != CrossOriginOpenerPolicy::UnsafeNone && sandbox != SandboxFlags::NONE'''
+to = '''    policy != CrossOriginOpenerPolicy::UnsafeNone'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: a sandboxed popup isn't refused"
+file = "crates/browser/src/cross_origin_opener_policy.rs"
+from = '''    policy != CrossOriginOpenerPolicy::UnsafeNone && sandbox != SandboxFlags::NONE'''
+to = '''    policy != policy && sandbox != SandboxFlags::NONE'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: create_new_window gives a popup no policy"
+file = "crates/browser/src/web_contents.rs"
+from = '''                cross_origin_opener_policy::popup_opener_policy(
+                    &origin.origin,
+                    top_origin,
+                    self.frame_tree.opener_policy(root),
+                )'''
+to = '''                cross_origin_opener_policy::popup_opener_policy(
+                    &origin.origin,
+                    top_origin,
+                    CrossOriginOpenerPolicy::UnsafeNone,
+                )'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: commit doesn't hand the document's policy to the frame tree"
+file = "crates/browser/src/web_contents.rs"
+from = '''            document.opener_policy,'''
+to = '''            CrossOriginOpenerPolicy::UnsafeNone,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "cross_origin_opener_policy"]
+
+[[mutant]]
+name = "browser: the frame tree doesn't keep a committed document's policy"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        node.sandbox = sandbox;
+        node.opener_policy = opener_policy;'''
+to = '''        node.sandbox = sandbox;
+        let _ = opener_policy;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "frame_tree"]
+
+[[mutant]]
+name = "browser: a popup's initial about:blank doesn't keep the policy handed it"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        node.opener_policy = opener_policy;
+        node.sandbox = node.pending_sandbox;'''
+to = '''        let _ = opener_policy;
+        node.sandbox = node.pending_sandbox;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "frame_tree"]

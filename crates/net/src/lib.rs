@@ -64,6 +64,7 @@ mod content_encoding;
 pub mod cookies;
 mod corp;
 mod cors;
+pub mod cross_origin_opener_policy;
 mod csp;
 mod data;
 mod database_thread;

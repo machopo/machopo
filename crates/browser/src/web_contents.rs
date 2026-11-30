@@ -6,8 +6,8 @@ use crossbeam_channel::Sender;
 use gfx::{RectF, Size};
 use ipc::TimeTicks;
 use protocol::network::{
-    CompletionStatus, LoadFlags, LoadResult, NetError, NetErrorCode, RedirectInfo,
-    RequestDestination, ResourceRequest, ResponseHead,
+    BlockedByResponseReason, CompletionStatus, LoadFlags, LoadResult, NetError, NetErrorCode,
+    RedirectInfo, RequestDestination, ResourceRequest, ResponseHead,
 };
 use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
@@ -21,7 +21,10 @@ use protocol::viz::{
 };
 use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken, TabId};
 
+use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
+
 use crate::bad_message::BadMessageReason;
+use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
 use crate::frame_tree::{CommittedOrigin, FrameTree, FrameTreeNodeId};
 use crate::navigation_controller::{HistoryLoad, NavigationController, NavigationType};
@@ -502,6 +505,9 @@ pub struct NewWindowParams {
     /// What its documents are sandboxed by: the opener's document's flags,
     /// unless they let its windows escape them.
     sandbox: protocol::sandbox::SandboxFlags,
+    /// Its initial `about:blank`'s opener policy: the opener's top-level
+    /// document's, if the opener is of its origin.
+    opener_policy: CrossOriginOpenerPolicy,
     /// Whether the opener's window had transient user activation.
     has_user_activation: bool,
 }
@@ -722,7 +728,7 @@ impl WebContents {
         let local_root = local_frame_token();
         let mut frame_tree = FrameTree::new(devtools_frame_token, local_root);
         frame_tree.set_main_frame_sandbox(params.sandbox);
-        frame_tree.set_initial_origin(params.initiator.clone());
+        frame_tree.set_initial_origin(params.initiator.clone(), params.opener_policy);
         let root = frame_tree.root();
         frame_tree.set_name(root, params.name.clone());
         // Register the initial `about:blank` loader before mutating `hosts`
@@ -1550,6 +1556,17 @@ impl WebContents {
         } else {
             asked.url.to_owned()
         };
+        let root = self.frame_tree.root();
+        let opener_policy = self.frame_tree.origin(root).map_or(
+            CrossOriginOpenerPolicy::UnsafeNone,
+            |top_origin| {
+                cross_origin_opener_policy::popup_opener_policy(
+                    &origin.origin,
+                    top_origin,
+                    self.frame_tree.opener_policy(root),
+                )
+            },
+        );
         self.new_windows.push(NewWindowParams {
             request_id: asked.request_id,
             opener: asked.opener,
@@ -1558,6 +1575,7 @@ impl WebContents {
             noopener,
             initiator: origin,
             sandbox: propagated_sandbox,
+            opener_policy,
             has_user_activation: asked.user_gesture,
         });
     }
@@ -2004,6 +2022,7 @@ impl WebContents {
                     end: None,
                     cancellation_window: true,
                     held: Some(HeldCommit::Page(document, origin)),
+                    opener_policy: None,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(frame, before);
@@ -2066,6 +2085,7 @@ impl WebContents {
             end: None,
             cancellation_window: asked.begin_id.is_some(),
             held: None,
+            opener_policy: main_frame.then(|| self.opener_policy_status()),
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(frame, before),
@@ -2099,6 +2119,21 @@ impl WebContents {
         if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
             navigation.load.set(load);
         }
+    }
+
+    /// The opener policy of a navigation of the main frame so far: from
+    /// the document it shows, its policy and origin, and whether it is the
+    /// frame's initial empty one (it hasn't committed a real load).
+    fn opener_policy_status(&self) -> CrossOriginOpenerPolicyStatus {
+        let root = self.frame_tree.root();
+        CrossOriginOpenerPolicyStatus::new(
+            self.frame_tree.opener_policy(root),
+            self.frame_tree
+                .origin(root)
+                .cloned()
+                .unwrap_or_else(url::Origin::new_opaque),
+            !self.frame_tree.has_committed_real_load(root),
+        )
     }
 
     /// What posts an event to the UI thread, as the network's are.
@@ -2350,8 +2385,14 @@ impl WebContents {
             self.controller.did_stop(navigation_id);
             return None;
         };
-        self.frame_tree
-            .committing(frame, navigation_id, &document.url, origin, sandbox);
+        self.frame_tree.committing(
+            frame,
+            navigation_id,
+            &document.url,
+            origin,
+            sandbox,
+            document.opener_policy,
+        );
         let before = self.frame_tree.take_any_document_load(frame);
         let place = self.controller.commit_place(navigation_id);
         params.set_history_place(place, self.entries_heard.peek());
@@ -2459,6 +2500,16 @@ impl WebContents {
     ) {
         if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
             navigation.redirects.push(RedirectHop::of(redirect));
+            // Each step of a top-level navigation's redirects is compared
+            // with the one before (Chromium's `EnforceCOOP` as it
+            // redirects).
+            if let Some(status) = navigation.opener_policy.as_mut() {
+                let (policy, origin) = cross_origin_opener_policy::of_response(
+                    &redirect.response.url,
+                    &redirect.response.headers,
+                );
+                status.response(policy, origin);
+            }
             navigation.load.follow_redirect();
         }
     }
@@ -2665,6 +2716,7 @@ impl WebContents {
             load,
             response,
             end,
+            mut opener_policy,
             ..
         } = navigation;
         let Some(response) = response else {
@@ -2706,6 +2758,45 @@ impl WebContents {
             }
             return;
         }
+        // A top-level document's opener policy, its response compared with
+        // the step before (Chromium's `EnforceCOOP`); a sandboxed popup is
+        // refused one with any, and swaps all the same.
+        let policy = match opener_policy.as_mut() {
+            Some(status) => {
+                let (policy, origin) =
+                    cross_origin_opener_policy::of_response(&head.url, &head.headers);
+                status.response(policy, origin);
+                policy
+            }
+            None => CrossOriginOpenerPolicy::UnsafeNone,
+        };
+        if let Some(status) = opener_policy.as_mut()
+            && cross_origin_opener_policy::refuses_sandboxed(commit_params.sandbox_flags(), policy)
+        {
+            status.force_swap();
+            let error = NetError::blocked_by_response(
+                BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage,
+                format!(
+                    "{}: a sandboxed popup may not navigate to a document with a Cross-Origin-Opener-Policy",
+                    head.url
+                ),
+            );
+            tracing::warn!(url = %head.url, ?policy, "a sandboxed popup's response refused");
+            drop((body, load));
+            let devtools_frame = self
+                .frame_tree
+                .devtools_token(frame)
+                .unwrap_or_else(|| self.frame_tree.root_devtools_token());
+            self.post(ContentsEvent::NavigationRefused {
+                frame: devtools_frame,
+                navigation_id,
+                error: error.clone(),
+            });
+            let document =
+                CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
+            self.commit(hosts, frame, navigation_id, commit_params, document, None);
+            return;
+        }
         let header = |name: &str| {
             head.headers
                 .iter()
@@ -2734,6 +2825,7 @@ impl WebContents {
             body_pipe: (!done).then_some(body),
             loaded: Some(loaded),
             error_page: false,
+            opener_policy: policy,
         };
         let completer = self.commit(hosts, frame, navigation_id, commit_params, document, None);
         if completer.is_some() {
@@ -2770,8 +2862,16 @@ impl WebContents {
             commit_params,
             url,
             redirects,
+            mut opener_policy,
             ..
         } = navigation;
+        // A blob's document has no opener policy (Chromium defaults it to
+        // `unsafe-none`), compared all the same.
+        if let Some(status) = opener_policy.as_mut() {
+            let origin = url::Url::parse(&url)
+                .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
+            status.response(CrossOriginOpenerPolicy::UnsafeNone, origin);
+        }
         let document = match result {
             Ok(response) => {
                 let head = response.head;
@@ -2805,6 +2905,7 @@ impl WebContents {
                     body_pipe: None,
                     loaded: Some(loaded),
                     error_page: false,
+                    opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
                 }
             }
             Err(error) => {

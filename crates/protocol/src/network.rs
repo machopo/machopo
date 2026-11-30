@@ -601,6 +601,10 @@ impl NetErrorCode {
 /// COEP, so none of CORP's defaulted by it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockedByResponseReason {
+    /// A sandboxed popup's navigation to a document with a
+    /// `Cross-Origin-Opener-Policy` (Chromium's
+    /// `kCoopSandboxedIFrameCannotNavigateToCoopPage`).
+    CoopSandboxedIframeCannotNavigateToCoopPage,
     /// `Cross-Origin-Resource-Policy: same-origin`.
     CorpNotSameOrigin,
     /// `Cross-Origin-Resource-Policy: same-site`.
@@ -612,6 +616,9 @@ impl BlockedByResponseReason {
     /// (`ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`).
     fn suffix(self) -> &'static str {
         match self {
+            Self::CoopSandboxedIframeCannotNavigateToCoopPage => {
+                "SandboxedIFrameCannotNavigateToOriginIsolatedPage"
+            }
             Self::CorpNotSameOrigin => "NotSameOrigin",
             Self::CorpNotSameSite => "NotSameSite",
         }
@@ -620,6 +627,9 @@ impl BlockedByResponseReason {
     /// DevTools' `Network.BlockedReason`.
     fn devtools_name(self) -> &'static str {
         match self {
+            Self::CoopSandboxedIframeCannotNavigateToCoopPage => {
+                "coop-sandboxed-iframe-cannot-navigate-to-coop-page"
+            }
             Self::CorpNotSameOrigin => "corp-not-same-origin",
             Self::CorpNotSameSite => "corp-not-same-site",
         }

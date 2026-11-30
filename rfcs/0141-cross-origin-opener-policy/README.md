@@ -1,7 +1,8 @@
 # RFC 0141：`Cross-Origin-Opener-Policy` 和換 `BrowsingInstance`
 
 - 開始日期：2026-11-30
-- 狀態：👍 已接受：2026-11-30
+- 狀態：🚧 已排程：2026-11-30
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`W2`**，接在 `W1`（[RFC 0139](../0139-same-site-window-open/README.md)，同網站的 `window.open`）之後。
@@ -80,16 +81,18 @@ https://a.example/        （沒有 COOP）
 
 ### Browser：記住
 
-- **最上層文件的 COOP 和 origin**：記在 `FrameTree` 的根節點上（Chromium 的 `RenderFrameHostImpl::cross_origin_opener_policy`，在 policy container 裡）。commit 時寫入。初始的空白文件是 `unsafe-none`。
-- **彈出視窗**：`WebContents::new_window_in` 建彈出視窗時，opener 的 local frame 和 opener 的最上層文件同 origin，就把 opener 的最上層文件的 COOP 給彈出視窗的初始空白文件。
+- **文件的 COOP**：記在 frame tree 的節點上（`FrameTree::opener_policy`；Chromium 的 `RenderFrameHostImpl::cross_origin_opener_policy`，在 policy container 裡），子 frame 的一律是 `unsafe-none`。
+  - 回應的 COOP 由 `CommittedDocument` 帶著，`commit` 時交給 `FrameTree::committing`，renderer 回報 commit 了（`did_commit`）才是節點的，和 origin、sandbox 旗標一樣。
+  - 初始的空白文件、Browser 自己的頁面、錯誤頁、blob 的文件是 `unsafe-none`。renderer 換掉或當掉之後節點重來，也是 `unsafe-none`。
+- **彈出視窗**：`create_new_window` 時，opener 的文件和它的最上層文件同 origin，就把最上層文件的 COOP 放進 `NewWindowParams`；`new_window_in` 交給 `FrameTree::set_initial_origin`，彈出視窗的初始空白文件就帶著它。
 
 ### Browser：判斷
 
 - **一次導覽的狀態**：`NavigationRequest` 帶著「現在的」COOP 和 origin，起點是分頁現在的文件的，加上「從初始的空白文件導覽」的旗標（`committed_real_load` 是 false 的時候），以及「要換」。對應 Chromium 的 `CrossOriginOpenerPolicyStatus`。
 - **每一步**：`on_navigation_redirected` 用 `RedirectInfo` 的 `ResponseHead`，`commit_response` 用最後的回應，各比一次，比完更新「現在的」。
 - **只看主 frame**：子 frame 的導覽不比。
-- **沒有 response head 的 commit**（錯誤頁、Browser 自己的 `about:` 頁面）：當成 `unsafe-none`。錯誤頁的 origin 是 opaque 的，所以和現在的文件不同 origin。
-- **sandbox 旗標**：最後的回應的 COOP 不是 `unsafe-none`，而且彈出視窗的 sandbox 旗標不是空的，就 commit 錯誤頁，並且照樣換。
+- **沒有回應的 commit**：Browser 自己的 `about:` 頁面不比，`NavigationRequest` 不帶狀態（Chromium 也只在回應來時比）。blob 的文件當成 `unsafe-none` 比（Chromium 把 blob 的文件的 COOP 預設成 `unsafe-none`）。載入失敗的錯誤頁要不要換，第二段照 Chromium 定。
+- **sandbox 旗標**：最後的回應的 COOP 不是 `unsafe-none`，而且這次 commit 的 sandbox 旗標（彈出視窗從 opener 繼承的）不是空的，就 commit 錯誤頁，並且照樣換。錯誤是 `ERR_BLOCKED_BY_RESPONSE`，原因是新的 `BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage`：描述的後綴照 Blink 是 `SandboxedIFrameCannotNavigateToOriginIsolatedPage`，DevTools 的 `Network.BlockedReason` 是 `coop-sandboxed-iframe-cannot-navigate-to-coop-page`。
 
 ### Browser：換
 
@@ -151,7 +154,7 @@ https://a.example/        （沒有 COOP）
 
 **HTML**：「obtain a browsing context to use for a navigation response」「check if COOP values require a browsing context group switch」「create a new browsing context and document」。
 
-照做的：值、解析、表、redirect 的每一步、sandbox 擋下、彈出視窗的繼承、清名字、Browser 發起的跨網站導覽的換（`kSecuritySwap`）。不做 `kProactiveSwap`（為了 back/forward cache，machopo 沒有）。不照做的：不做回報（已決定的事項第 1 條）；上一頁不回到原本的 `BrowsingInstance`（「缺點」）。
+照做的：值、解析、表（有一格 Chromium 和 HTML 不同：`noopener-allow-popups` 的頁面導覽到 `unsafe-none` 的、不是從初始的空白文件時，HTML 換、Chromium 不換，照 Chromium；`details.md` 的「要不要換 `BrowsingInstance`」）、redirect 的每一步、sandbox 擋下、彈出視窗的繼承、清名字、Browser 發起的跨網站導覽的換（`kSecuritySwap`）。不做 `kProactiveSwap`（為了 back/forward cache，machopo 沒有）。不照做的：不做回報（已決定的事項第 1 條）；上一頁不回到原本的 `BrowsingInstance`（「缺點」）。
 
 ## 已決定的事項
 

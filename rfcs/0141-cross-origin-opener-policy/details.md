@@ -28,6 +28,8 @@
 | `same-origin` | 換 | 換 | 不同 origin 時換 | 換 |
 | `noopener-allow-popups` | 不換 | 換 | 換 | 從初始的空白文件導覽、或不同 origin 時換 |
 
+和 HTML 的「check if COOP values require a browsing context group switch」只差一格：`noopener-allow-popups` 到 `unsafe-none`、不是從初始的空白文件導覽時，HTML 不 match，所以換；Chromium 不換。machopo 照 Chromium。
+
 `CrossOriginOpenerPolicyStatus::EnforceCOOP`：
 
 - 每一個回應（redirect 的也是）都比一次，「Any mismatch in COOP during any step of the redirect chain will result in the whole navigation requiring a BrowsingInstance swap」（`browsing_instance_swap_ |= cross_origin_policy_swap`）；比完之後「現在的」換成這個回應的 COOP、origin 和網址。
