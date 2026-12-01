@@ -1,0 +1,50 @@
+timeout = 300
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "oopif_selection_active_inactive_and_single_caret_across_a_b_a_in_process"]
+
+# Order downstream -> upstream so restoring a mutant never invalidates later ones.
+
+# --- shell ---
+
+[[mutant]]
+name = "shell: scenario::window ignores site-per-process=on"
+file = "crates/shell/src/scenario.rs"
+from = '''                "on" => settings.site_per_process = true,'''
+to = '''                "on" => settings.site_per_process = false,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "scenario::tests::window_settings"]
+
+[[mutant]]
+name = "shell: scenario::window accepts invalid site-per-process value"
+file = "crates/shell/src/scenario.rs"
+from = '''                _ => {
+                    return Err(format!(
+                        "`site-per-process` is `on` or `off`, not {value:?}"
+                    ));
+                }'''
+to = '''                _ => {
+                    let _ = value;
+                }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "scenario::tests::window_settings"]
+
+[[mutant]]
+name = "shell: windowless::browser_options drops site_per_process"
+file = "crates/shell/src/windowless.rs"
+from = '''        site_per_process: window.site_per_process,'''
+to = '''        site_per_process: false,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "windowless::tests::the_browser_window_a_scenario_asks_for"]
+
+# --- renderer (end-to-end A-B-A selection & caret pixel verification) ---
+
+[[mutant]]
+name = "renderer: FrameView::update_selection_and_caret ignores is_focused_frame_document"
+file = "crates/renderer/src/frame_view.rs"
+from = '''        let frame_focused = page && cx.is_focused_frame_document(document);'''
+to = '''        let frame_focused = page;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "oopif_selection_active_inactive_and_single_caret_across_a_b_a_in_process"]
+
+[[mutant]]
+name = "renderer: FrameView::update_selection_and_caret ignores page_focused"
+file = "crates/renderer/src/frame_view.rs"
+from = '''        let frame_focused = page && cx.is_focused_frame_document(document);'''
+to = '''        let _ = page;
+        let frame_focused = cx.is_focused_frame_document(document);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "oopif_selection_active_inactive_and_single_caret_across_a_b_a_in_process"]

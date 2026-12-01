@@ -1,0 +1,51 @@
+# Cross-site OOPIF focus, typing, keyboard scroll bubbling, and Tab / Shift+Tab
+# traversal between the parent page, a cross-site iframe, and the address field
+# under --site-per-process.
+window site-per-process=on
+navigate-site a.test pages/oopif-focus-parent.html
+wait-loaded
+
+# 1. Focus and type in the parent's first input.
+click #before
+wait-text #status "before focused"
+type "A"
+wait-text #before-val "A"
+
+# 2. Click the cross-site iframe's centered input: parent blurs with
+#    activeElement === #child-frame and hasFocus() === true, and typing goes to
+#    the OOPIF (turning its background green).
+capture before-oopif
+click #child-frame
+wait-text #status "before blurred: child-frame true"
+type "hi"
+expect-differs before-oopif #child-frame
+screenshot oopif-typed
+
+# 3. Unconsumed PageDown / PageUp in the non-scrollable OOPIF bubbles to scroll
+#    the parent document down and back up.
+key PageDown
+wait-text #scroll "scrolled"
+key PageUp
+wait-text #scroll "scroll 0"
+
+# 4. Tab exits the OOPIF to #after, immediately typing "Z"; Tab again exits the
+#    page into the address field (hasFocus() becomes false).
+key Tab
+wait-text #status "after focused"
+type "Z"
+wait-text #after-val "Z"
+key Tab
+wait-text #status "after blurred: after false"
+screenshot omnibox-focused
+
+# 5. Shift+Tab returns from the address field to #after, then back into the
+#    OOPIF (typing "!" turns it yellow), then back to #before.
+key shift+Tab
+wait-text #status "after focused"
+capture before-reverse-oopif
+key shift+Tab
+type "!"
+expect-differs before-reverse-oopif #child-frame
+screenshot oopif-reverse-tab
+key shift+Tab
+wait-text #status "before focused"

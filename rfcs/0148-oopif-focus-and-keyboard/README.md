@@ -1,7 +1,7 @@
 # RFC 0148：OOPIF 跨行程 Focus、鍵盤路由、Tab 穿梭與選取
 
 - 開始日期：2026-12-01
-- 狀態：🚧 已排程：2026-12-01
+- 狀態：✅ 已完成：2026-12-01
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -62,7 +62,7 @@
 
 給改程式碼的人（主要改動邊界）：
 
-- **`protocol::renderer` & `protocol::input`**：新增 `FocusedFrameTarget`、`RendererMsg::SetFocusedFrame`、`RendererHostMsg::DidFocusFrame`、`RendererHostMsg::FocusRemoteFrame`、`AdvanceFocusFrom`、`RendererMsg::AdvanceFocus`、`RendererHostMsg::AdvanceFocusIntoRemote`、`RendererHostMsg::DidAdvanceFocus`、`InputEvent::BubbledKeyScroll` 與 `InputEventAck` 的 `KeyScrollOutcome`；`CreateLocalRoot` 與 `CreateNewWindowReply::Created` 拆分 `page_focused` 與 `is_focused_frame`。
+- **`protocol::renderer` & `protocol::input`**：新增 `FocusedFrameTarget`、`RendererMsg::SetFocusedFrame`、`RendererHostMsg::DidFocusFrame`、`RendererHostMsg::FocusRemoteFrame`、`AdvanceFocusFrom`、`RendererMsg::AdvanceFocus`、`RendererHostMsg::AdvanceFocusIntoRemote`、`RendererHostMsg::DidAdvanceFocus`、`KeyScrollKey`、`InputEvent::BubbledKeyScroll` 與 `InputEventAck` 的 `KeyScrollBubble`；`CreateLocalRoot` 與 `CreateNewWindowReply::Created` 拆分 `page_focused` 與 `is_focused_frame`。
 - **`dom` & `dom_api` & `dom_js` & `dom_wasm` & `renderer`**：將 `DocumentData.focused_frame` 升級為三態 `FocusedFrameState::{Local, Remote, Elsewhere}`；`focus.rs` 支援跨行程切換、遠端 `<iframe>` 的 `supports_focus`／`iframe.focus()`／`navigation_order`、`AdvanceFocus` 續走與未消耗鍵盤捲動回傳；`ScriptEngine` 與 `RenderThread` 改按 `LocalRootWidget` 套用 `SetFocusedFrame` 並修正導覽後 `next_caret_blink` 殘留。
 - **`browser` & `shell`**：`FrameTree` 新增權威 `focused_frame: FrameTreeNodeId`；`WebContents` 統一協調 `set_focused_frame`、detach／crash／navigation 焦點回退、跨行程 Tab 交棒（含跳數上限與 `pending_focus_advance`）與鍵盤捲動冒泡；`InputRouter` 將 `InputEvent::Key` 導向 `focused_local_root` 並納入 `input_in_flight` 同步；`BrowserView` 僅在主框架走出整頁時接受 `TakeFocus` 回 Omnibox。
 
@@ -93,7 +93,7 @@
 - **聚焦遠端 `<iframe>` 元素**（父頁呼叫 `iframe.focus()` 或點擊遠端 `<iframe>` 邊框）：
   - `supports_focus` 納入 `cx.is_remote_frame(element)`（`focus_fixup` 同步將其視為有效焦點容器，避免在下次渲染時誤清父頁 `activeElement`）。
   - `focusing_steps_with` 偵測到 `cx.is_remote_frame(element)` 時，送出 `RendererHostMsg::FocusRemoteFrame { target: RemoteFrameToken }`；Browser 透過 `FrameTree::node_of_remote` 驗證後切換 `focused_frame` 至該遠端節點並通知目標進程 `SetFocusedFrame(Local(target_local))` 與舊進程／祖先。
-- **與 [RFC 0147](../0147-cross-process-script/README.md)（`S1`）銜接**：Browser 將上述協調收斂於單一方法 `WebContents::set_focused_frame(hosts, target_node, origin_local_root)`，日後 `S1` 的 `RouteFocus` 完成視窗啟用後直接呼叫此方法即可。
+- **與 [RFC 0147](../0147-cross-process-script/README.md)（`S1`）銜接**：Browser 將上述協調收斂於單一方法 `WebContents::set_focused_frame(target_node, origin_local_root, resync_origin)`，日後 `S1` 的 `RouteFocus` 完成視窗啟用後直接呼叫此方法即可。
 - **生命週期回退**：
   - `DidDetachFrame` 移除含 `focused_frame` 的子樹 → 回退至被移除子樹的父節點（若父亦不在則回 `root`）並同步。
   - `renderer_gone_for`（子行程崩潰）涵蓋 `focused_frame` → 回退至 `root`（或最近存活祖先）並同步，確保鍵盤立即可用。
@@ -103,7 +103,7 @@
 
 採**方案 A**（對齊 Chromium `AdvanceFocusAcrossFrames` 按需交棒協定）：
 
-- **排序**：`navigation_order` 將 `cx.is_remote_frame(node)` 與 `cx.content_document(node)` 同等視為 frame 項目（無 `tabindex` 預設為 `0`、負數排除、正數依值排序），產出 `FocusOrderItem::Element(node)` 或 `FocusOrderItem::RemoteFrame(node)`。
+- **排序**：`navigation_order` 將 `cx.is_remote_frame(node)` 與 `cx.content_document(node)` 同等視為 frame 項目（無 `tabindex` 預設為 `0`、負數排除、正數依值排序），由 `advance` 區分本機元素與遠端 `<iframe>` 並回傳 `AdvanceOutcome::{Landed, RemoteFrame(NodeId), Exited}`。
 - **進入子 OOPIF**：`advance` 走到可見的 `RemoteFrame(iframe)` 時，暫不搶先 blur 本機舊元素，直接送出 `RendererHostMsg::AdvanceFocusIntoRemote { request_id, remote: RemoteFrameToken, reverse: bool }`（等焦點實際落地於他框送回 `SetFocusedFrame`、或走出主框架回 Omnibox 送回 `SetFocus(false)` 時才由單一路徑 blur；原先草稿曾規劃在交棒前即先 blur，但實作發現穿過空或崩潰 OOPIF 回到同一父框時會多出無謂的 `blur`/`focus` 彈跳）。Browser 驗證 `(renderer, remote)` 後：
   - 若目標子節點存活且未崩潰：向子 local root 送 `RendererMsg::AdvanceFocus { request_id, from: AdvanceFocusFrom::Parent, reverse }`。
   - 若目標已崩潰（sad frame）：不送給死行程，直接請父頁從 `from: Child(remote)` 往同方向續走。
@@ -111,8 +111,8 @@
   - `WebContents` 收到**非主框架**的退出訊號時，不交給 `BrowserView`，改查 `FrameTree::parent_local_root_and_proxy` 取得父 local root 與對應 `RemoteFrameToken`，向父 local root 送 `RendererMsg::AdvanceFocus { request_id, from: AdvanceFocusFrom::Child(remote), reverse }`，讓父頁緊接在該 `<iframe>` 之後（或之前）續走。
   - 唯有**主框架**走到頭尾退出（且非 Omnibox 剛進入之空頁 `set_initial_focus`）時，才由 `WebContents` 發出 `ContentsEvent::TakeFocus` 交給 `BrowserView::take_focus` 把焦點還給 Omnibox。
 - **防迴圈與自動化決定性同步**：
-  - Browser 維護 `PendingFocusAdvance { request_id, target_root, hops, original_sender }`，單次按鍵最多交棒 `MAX_FOCUS_ADVANCE_HOPS = 64` 跳（超過即強制終止並收斂至目前安全焦點，防惡意 renderer 死迴圈）。
-  - `InputRouter`（或 `WebContents::input_in_flight()`）在 `pending_focus_advance` 進行期間保持 non-zero，直到某個 renderer 回報 `DidAdvanceFocus { landed: true }`（已聚焦並同步完畢）或走出主框架落回 Omnibox、或目標崩潰終止後才發出最終 `ContentsEvent::InputEventAck`，並將期間抵達的後續 `InputEvent::Key` 暫排於佇列尾端不亂序。
+  - Browser 維護 `PendingFocusAdvance { request_id, target_root, hops, from_initial, reverse }`，單次按鍵最多交棒 `MAX_FOCUS_ADVANCE_HOPS = 64` 跳（超過即強制終止並收斂，同時拒絕交棒進行中的未請求 `request_id: None` 防止惡意 renderer 重設 `hops`）。
+  - `InputRouter`（與 `WebContents::input_in_flight()`）在 `focus_advance_active` 期間保持 non-zero、扣留已回 ack 並將期間抵達的後續輸入暫排於佇列尾端，直到某個 renderer 回報 `DidAdvanceFocus { landed: true }` 或走出主框架落回 Omnibox、或目標崩潰終止後才釋放 ack 並依最新 `focused_local_root()` 重播排隊事件。
 
 ### 4. 選取（Selection）、Caret 閃爍與 IME／剪貼簿邊界（已決定的事項第 4 條）
 
@@ -121,7 +121,7 @@
 - 選取與 caret 完全依附三態 `FocusedFrameState`：僅 `page_focused && FocusedFrameState::Local(doc)` 繪製 active 選取與 caret；切離至 `Remote` 或 `Elsewhere` 時立即觸發重繪使舊選取轉為 inactive 並清除 caret、停止 `next_caret_blink`（保留舊 frame 的 DOM `Selection` range，與同進程模式及 Chrome 程式化焦點／Tab 行為一致）。
 - 順手修正兩處既有小缺口：
   1. `ActiveRoot::commit_document_navigation` 清空 `self.root.next_caret_blink`，且 `ActiveRoot::blink_caret` 在 `frame.view.has_caret()` 為 `false` 時不再重排 timer。
-  2. `FrameView::update_selection_and_caret` 讀取 `cx.frame_is_focused(doc)` 取代原本 `NodeRef::ptr_eq(cx.focused_frame(top), doc)`，讓同進程與跨進程共用同一套判斷。
+  2. `FrameView::update_selection_and_caret` 與 `update_document_selection` 讀取 `cx.is_focused_frame_document(doc)` 取代原本 `NodeRef::ptr_eq(cx.focused_frame(top), doc)`，讓同進程與跨進程共用同一套判斷。
 - 明確將網頁 IME（`CompositionEvent`）與網頁剪貼簿（Ctrl+C/V/X/A）保留在「不在範圍內」，待單行程實作時再接入。
 
 ### 5. 跨行程鍵盤捲動冒泡（已決定的事項第 5 條）
@@ -145,11 +145,11 @@
     5. 聚焦中的 OOPIF 被 `iframe.remove()`、子行程 `about:crash` 或跨站重導覽後，焦點自動回退且鍵盤恢復作用。
     6. 焦點在短／捲到底的 OOPIF 內按 `ArrowDown`/`Space`/`PageDown` 冒泡捲動父頁面，子頁 `keydown` `preventDefault()` 時攔截不冒泡。
 - **Mutation test**：每段完成均以 `python3 scripts/test.py mutate` 驗證上述邏輯與安全邊界（含 token 驗權、跳數上限、`preventDefault` 攔截、`A → B → A` 單一聚焦等）。
-- **情境與真視窗確認**：於 `tests/scenarios/` 補上 `--site-per-process` 下跨行程點擊聚焦打字與 `Tab`/`Shift+Tab` 進出 Omnibox 的情境，動到視窗層時跑 `test.py scenarios --window` 核對截圖。
+- **情境與真視窗確認**：於 `tests/scenarios/` 補上 `--site-per-process`（`window site-per-process=on`）下跨行程點擊聚焦打字、冒泡捲動與 `Tab`/`Shift+Tab` 進出 Omnibox 的情境（`tests/scenarios/oopif-focus-and-tab.txt`），並以 `test.py scenarios` 與 `test.py scenarios --window` 核對截圖。完整驗收項目與檢查結果見 `progress.md`。
 
 ### 分階段
 
-預計分 3 段推進（每段實作前只確認該段細部、每段做完跑完測試與 mutation test）：
+分 3 段推進（均已完成，詳細驗收與檢查紀錄見 `progress.md`）：
 
 1. **第 1 段：Browser 權威 `focused_frame`、三態同步與鍵盤路由**
    - `protocol::renderer`、`dom`、`dom_api`、`dom_js`、`dom_wasm`、`renderer`、`browser`（`FrameTree`、`WebContents`、`InputRouter`）。

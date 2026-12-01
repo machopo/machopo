@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<!-- oopif-focus-and-tab.txt's parent page (served on a.test): embeds a
+     cross-site b.test iframe between two inputs, tracks focus/blur and
+     document.hasFocus(), and has tall content so unconsumed PageDown/PageUp
+     keys in the child iframe bubble up to scroll this document. -->
+<title>oopif focus and tab</title>
+<style>
+  body {
+    margin: 16px;
+    font: 16px/1.4 sans-serif;
+    background: #ffffff;
+    color: #111111;
+  }
+  .row {
+    margin-bottom: 12px;
+  }
+  input {
+    width: 240px;
+    height: 30px;
+    padding: 4px 8px;
+    font-size: 16px;
+  }
+  #child-frame {
+    display: block;
+    width: 340px;
+    height: 110px;
+    border: 2px solid #666666;
+    margin: 12px 0;
+  }
+  .spacer {
+    height: 1200px;
+  }
+</style>
+<div class="row">
+  <input id="before" placeholder="before">
+  <span id="before-val"></span>
+</div>
+<iframe id="child-frame"></iframe>
+<script>
+  document.getElementById("child-frame").src =
+    "http://b.test:" + location.port + "/oopif-focus-child.html";
+</script>
+<div class="row">
+  <input id="after" placeholder="after">
+  <span id="after-val"></span>
+</div>
+<p id="status">init</p>
+<p id="scroll">scroll 0</p>
+<div class="spacer"></div>
+<script>
+  const status = document.getElementById("status");
+  const scrollOut = document.getElementById("scroll");
+  const before = document.getElementById("before");
+  const after = document.getElementById("after");
+  const beforeVal = document.getElementById("before-val");
+  const afterVal = document.getElementById("after-val");
+
+  let lastBlurred = "";
+  before.addEventListener("focus", () => {
+    status.textContent = "before focused";
+  });
+  before.addEventListener("blur", () => {
+    lastBlurred = "before";
+  });
+  before.addEventListener("input", () => {
+    beforeVal.textContent = before.value;
+  });
+
+  after.addEventListener("focus", () => {
+    status.textContent = "after focused";
+  });
+  after.addEventListener("blur", () => {
+    lastBlurred = "after";
+  });
+  after.addEventListener("input", () => {
+    afterVal.textContent = after.value;
+  });
+
+  window.addEventListener("blur", () => {
+    const a = document.activeElement;
+    const who = a ? (a.id || a.tagName) : "none";
+    status.textContent = lastBlurred + " blurred: " + who + " " + document.hasFocus();
+  });
+
+  window.addEventListener("scroll", () => {
+    scrollOut.textContent = window.scrollY > 0 ? "scrolled" : "scroll 0";
+  });
+</script>

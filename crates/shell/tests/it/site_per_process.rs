@@ -3570,6 +3570,23 @@ impl OopifDisplayHarness {
         self.devtools_answers.remove(&id).unwrap()["result"]["result"]["value"].clone()
     }
 
+    fn capture_rgba(&mut self) -> (u32, u32, Vec<u8>) {
+        use protocol::viz::CopyOutputRequest;
+
+        self.sync_visual_state();
+        let (tx, rx) = unbounded();
+        self.display
+            .request_copy_of_output(CopyOutputRequest::new(move |copy| {
+                let _ = tx.send(copy);
+            }));
+        assert!(self.display.draw_and_swap(), "display draws frame for copy");
+        let copy = rx
+            .recv_timeout(TIMEOUT)
+            .expect("copy output result")
+            .expect("offscreen copy succeeds");
+        (copy.size.width, copy.size.height, copy.pixels)
+    }
+
     fn shutdown(mut self) {
         self.view.shutdown();
     }
@@ -4496,4 +4513,297 @@ fn oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_p
 #[test]
 fn oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_multi_process() {
     run_oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default(multi_process());
+}
+
+/// Counts pixels in tab-relative CSS rectangle `(x0..x1, y0..y1)` matching `pred`.
+fn count_tab_pixels(
+    rgba: &[u8],
+    img_width: u32,
+    web_bounds: gfx::RectF,
+    rect: (u32, u32, u32, u32),
+    pred: impl Fn([u8; 4]) -> bool,
+) -> usize {
+    let ox = web_bounds.x as u32;
+    let oy = web_bounds.y as u32;
+    let (x0, y0, x1, y1) = rect;
+    let mut count = 0;
+    for y in (oy + y0)..(oy + y1) {
+        for x in (ox + x0)..(ox + x1) {
+            let idx = ((y * img_width + x) * 4) as usize;
+            let px = [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]];
+            if pred(px) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn is_active_selection_blue([r, g, b, _]: [u8; 4]) -> bool {
+    // `SystemColors::DEFAULT.highlight` (`rgba(0, 65, 198, 204)`) over white -> ~(51, 103, 209).
+    b > 170 && b > r.saturating_add(100) && g < 140
+}
+
+fn is_inactive_selection_gray([r, g, b, _]: [u8; 4]) -> bool {
+    // `SystemColors::DEFAULT.inactive_highlight` -> `rgb(200, 200, 200)`.
+    (190..=210).contains(&r) && (190..=210).contains(&g) && (190..=210).contains(&b)
+}
+
+fn is_magenta_caret([r, g, b, _]: [u8; 4]) -> bool {
+    // `<input>` styled with `caret-color: rgb(255, 0, 255)` over white.
+    r > 200 && g < 40 && b > 200
+}
+
+/// End-to-end visual (pixel) verification of Blink's `FrameIsFocusedAndActive`
+/// selection colors and single-caret invariant across `A -> B -> A` (two local
+/// roots in the same process separated by a cross-site OOPIF):
+/// 1. Only the currently focused frame paints active-blue document selection;
+///    all other frames (including same-process ancestor `A` when grandchild `A2`
+///    is focused) preserve their DOM `Selection` and paint inactive gray.
+/// 2. OS window focus loss turns every frame's selection inactive gray; refocus
+///    restores active blue ONLY in the focused frame.
+/// 3. At most one caret is ever painted across `A`, `B`, and `A2`; focusing
+///    another frame, the Omnibox, or navigating away removes the old caret.
+fn run_oopif_selection_active_inactive_and_single_caret_across_a_b_a(launcher: RendererLauncher) {
+    let make_row_html = |prefix: &str, text: &str, child_iframe: &str| {
+        format!(
+            "<!doctype html><style>\
+             html, body {{ margin: 0; padding: 0; background: white; overflow: hidden; }}\
+             button {{ position: absolute; left: 0; top: 10px; width: 70px; height: 36px; }}\
+             p {{ position: absolute; left: 80px; top: 10px; width: 190px; height: 40px; margin: 0; \
+                  font-size: 24px; line-height: 36px; background: white; color: black; }}\
+             input {{ position: absolute; left: 280px; top: 10px; width: 160px; height: 40px; \
+                      font-size: 24px; padding: 0 4px; border: 0; outline: none; \
+                      background: white; color: black; caret-color: rgb(255, 0, 255); }}\
+             </style>\
+             <button id='{prefix}_btn'>{prefix}</button>\
+             <p id='{prefix}_sel'>{text}</p>\
+             <input id='{prefix}_inp' value=''>\
+             {child_iframe}\
+             <script>\
+               const r = document.createRange();\
+               r.selectNodeContents(document.getElementById('{prefix}_sel'));\
+               const s = window.getSelection();\
+               s.removeAllRanges();\
+               s.addRange(r);\
+             </script>"
+        )
+    };
+
+    let srv_c = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html,body{margin:0;background:white;}</style><p>c</p>",
+        ),
+    )]);
+    let c_url = srv_c.url_for_host("c.test", "/");
+
+    let srv_a2 = server(&[(
+        "/sub",
+        Route::ok("text/html", make_row_html("a2", "MMMM", "")),
+    )]);
+    let a2_url = srv_a2.url_for_host("a.test", "/sub");
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            make_row_html(
+                "b",
+                "MMMM",
+                &format!(
+                    "<iframe id='fa2' style='position:absolute;left:0;top:70px;width:540px;height:180px;border:0' src='{a2_url}'></iframe>"
+                ),
+            ),
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+
+    // Shift A's row right by 10px (`left: 10px`) via an inner wrapper so all three
+    // rows align vertically with the `left: 10px` iframe column.
+    let a_html = format!(
+        "<!doctype html><style>\
+         html, body {{ margin: 0; padding: 0; background: white; overflow: hidden; }}\
+         #a_btn {{ position: absolute; left: 10px; top: 10px; width: 70px; height: 36px; }}\
+         #a_sel {{ position: absolute; left: 90px; top: 10px; width: 190px; height: 40px; margin: 0; \
+                   font-size: 24px; line-height: 36px; background: white; color: black; }}\
+         #a_inp {{ position: absolute; left: 290px; top: 10px; width: 160px; height: 40px; \
+                   font-size: 24px; padding: 0 4px; border: 0; outline: none; \
+                   background: white; color: black; caret-color: rgb(255, 0, 255); }}\
+         #fb {{ position: absolute; left: 10px; top: 70px; width: 560px; height: 290px; border: 0; }}\
+         </style>\
+         <button id='a_btn'>a</button>\
+         <p id='a_sel'>MMMM</p>\
+         <input id='a_inp' value=''>\
+         <iframe id='fb' src='{b_url}'></iframe>\
+         <script>\
+           const r = document.createRange();\
+           r.selectNodeContents(document.getElementById('a_sel'));\
+           const s = window.getSelection();\
+           s.removeAllRanges();\
+           s.addRange(r);\
+         </script>"
+    );
+    let srv_a = server(&[("/", Route::ok("text/html", a_html))]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut h = OopifDisplayHarness::start(launcher, Size::new(600, 480));
+    h.view.navigate(&a_url);
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 1
+            && tree.url(children[0]) == Some(b_url.as_str())
+            && !tree.has_speculative(children[0])
+            && tree.children(children[0]).first().is_some_and(|&a2| {
+                tree.url(a2) == Some(a2_url.as_str()) && !tree.has_speculative(a2)
+            })
+            && !view.web_contents().has_pending_subframe_loads()
+    });
+    let root = h.view.web_contents().frame_tree().root();
+    let child_b = h.view.web_contents().frame_tree().children(root)[0];
+    let child_a2 = h.view.web_contents().frame_tree().children(child_b)[0];
+    assert_eq!(
+        h.view.web_contents().frame_tree().renderer_id(root),
+        h.view.web_contents().frame_tree().renderer_id(child_a2),
+        "A and A2 must share a renderer process (A-B-A)"
+    );
+    assert_ne!(
+        h.view.web_contents().frame_tree().renderer_id(root),
+        h.view.web_contents().frame_tree().renderer_id(child_b),
+        "B must run in a distinct renderer process"
+    );
+
+    let bounds = h.view.web_view_bounds(TabId(0)).expect("web view bounds");
+    let sel_a = (90, 10, 280, 50);
+    let sel_b = (90, 80, 280, 120);
+    let sel_a2 = (90, 150, 280, 190);
+    let inp_a = (290, 10, 450, 50);
+    let inp_b = (290, 80, 450, 120);
+    let inp_a2 = (290, 150, 450, 190);
+
+    let assert_selection_states = |h: &mut OopifDisplayHarness, active: Option<&str>, ctx: &str| {
+        let (w, _, rgba) = h.capture_rgba();
+        for (name, rect) in [("A", sel_a), ("B", sel_b), ("A2", sel_a2)] {
+            let blue = count_tab_pixels(&rgba, w, bounds, rect, is_active_selection_blue);
+            let gray = count_tab_pixels(&rgba, w, bounds, rect, is_inactive_selection_gray);
+            if active == Some(name) {
+                assert!(
+                    blue > 50,
+                    "{ctx}: expected {name} to paint active blue selection (blue={blue}, gray={gray})"
+                );
+                assert_eq!(
+                    gray, 0,
+                    "{ctx}: expected {name} not to paint inactive gray selection"
+                );
+            } else {
+                assert_eq!(
+                    blue, 0,
+                    "{ctx}: expected {name} not to paint active blue selection (blue={blue}, gray={gray})"
+                );
+                assert!(
+                    gray > 50,
+                    "{ctx}: expected {name} to preserve inactive gray selection (blue={blue}, gray={gray})"
+                );
+            }
+        }
+    };
+
+    let assert_caret_owner = |h: &mut OopifDisplayHarness, owner: Option<&str>, ctx: &str| {
+        let (w, _, rgba) = h.capture_rgba();
+        for (name, rect) in [("A", inp_a), ("B", inp_b), ("A2", inp_a2)] {
+            let caret = count_tab_pixels(&rgba, w, bounds, rect, is_magenta_caret);
+            if owner == Some(name) {
+                assert!(
+                    caret >= 8,
+                    "{ctx}: expected {name} to paint magenta caret (caret={caret})"
+                );
+            } else {
+                assert_eq!(
+                    caret, 0,
+                    "{ctx}: expected {name} to paint NO caret (caret={caret})"
+                );
+            }
+        }
+    };
+
+    h.sync_visual_state();
+
+    // 1. Part 1: Document selection active/inactive transitions across A -> B -> A2 -> OS blur/focus.
+    h.click_tab(45.0, 28.0); // Focus A's button
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_selection_states(&mut h, Some("A"), "A focused");
+
+    h.click_tab(45.0, 98.0); // Focus B's button
+    assert_eq!(h.view.web_contents().focused_frame(), child_b);
+    assert_eq!(
+        h.eval_main("window.getSelection().toString()"),
+        "MMMM",
+        "DOM Selection in A must be preserved when focus moves to B"
+    );
+    assert_selection_states(&mut h, Some("B"), "B focused");
+
+    h.click_tab(45.0, 168.0); // Focus A2's button (same process as A!)
+    assert_eq!(h.view.web_contents().focused_frame(), child_a2);
+    assert_eq!(
+        h.eval_main("window.getSelection().toString()"),
+        "MMMM",
+        "DOM Selection in A must remain preserved when grandchild A2 focuses"
+    );
+    assert_selection_states(&mut h, Some("A2"), "A2 focused (A-B-A)");
+
+    // OS window focus loss turns ALL selections inactive gray.
+    h.view.set_window_focused(false);
+    assert_selection_states(&mut h, None, "OS window unfocused");
+
+    // OS window refocus restores active blue ONLY in A2.
+    h.view.set_window_focused(true);
+    assert_selection_states(&mut h, Some("A2"), "OS window refocused");
+
+    // 2. Part 2: Single caret invariant across A -> B -> A2 -> Omnibox -> navigation cleanup.
+    h.click_tab(320.0, 28.0); // Focus A's input
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_caret_owner(&mut h, Some("A"), "caret in A");
+
+    h.click_tab(320.0, 98.0); // Focus B's input
+    assert_eq!(h.view.web_contents().focused_frame(), child_b);
+    assert_caret_owner(&mut h, Some("B"), "caret in B");
+
+    h.click_tab(320.0, 168.0); // Focus A2's input (A-B-A same process!)
+    assert_eq!(h.view.web_contents().focused_frame(), child_a2);
+    assert_caret_owner(&mut h, Some("A2"), "caret in A2 (A-B-A)");
+
+    // Focusing the Omnibox hides the caret in every frame.
+    h.view.run(shell::browser_view::Command::FocusLocation);
+    assert!(h.view.omnibox().is_focused());
+    assert_caret_owner(&mut h, None, "Omnibox focused");
+
+    // Clicking back into A2 restores A2's caret only.
+    h.click_tab(320.0, 168.0);
+    assert!(!h.view.omnibox().is_focused());
+    assert_eq!(h.view.web_contents().focused_frame(), child_a2);
+    assert_caret_owner(&mut h, Some("A2"), "caret restored in A2");
+
+    // Navigating B (containing A2) away clears A2's caret cleanly without lingering pixels.
+    h.eval_main(&format!("document.getElementById('fb').src = '{c_url}'; 0"));
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        tree.url(child_b) == Some(c_url.as_str())
+            && !tree.has_speculative(child_b)
+            && !view.web_contents().has_pending_subframe_loads()
+    });
+    assert_caret_owner(&mut h, None, "after B navigated away");
+
+    h.shutdown();
+}
+
+#[test]
+fn oopif_selection_active_inactive_and_single_caret_across_a_b_a_in_process() {
+    run_oopif_selection_active_inactive_and_single_caret_across_a_b_a(in_process());
+}
+
+#[test]
+fn oopif_selection_active_inactive_and_single_caret_across_a_b_a_multi_process() {
+    run_oopif_selection_active_inactive_and_single_caret_across_a_b_a(multi_process());
 }
