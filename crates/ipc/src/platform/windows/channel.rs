@@ -604,20 +604,22 @@ impl Transport for Channel {
 impl Platform for Channel {
     type Memory = Mapping;
     type Waiter = IocpWaiter;
-    // No region is made for one peer to write and another to read here
-    // yet: what would go in one is copied by the end between them.
-    type Lane = std::convert::Infallible;
+    // The reader's handle, made with the region: what a handle may do is
+    // its own from its making, so it waits for nothing but its turn. It
+    // goes to the reader as any handle does, by `write` on the reader's
+    // channel, with the rights it has here.
+    type Lane = OwnedHandle;
 
     fn map(&self, handle: OwnedHandle, len: usize, writable: bool) -> Option<Mapping> {
         memory::map(&handle, len, writable)
     }
 
-    fn create_lane(&self, _: usize) -> Option<(Mapping, OwnedHandle, Self::Lane)> {
-        None
+    fn create_lane(&self, len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+        memory::create_lane(len)
     }
 
-    fn lane_reader(&self, lane: Self::Lane) -> Option<OwnedHandle> {
-        match lane {}
+    fn lane_reader(&self, lane: OwnedHandle) -> Option<OwnedHandle> {
+        Some(lane)
     }
 
     fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {

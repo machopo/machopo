@@ -629,12 +629,11 @@ fn a_lanes_region_is_one_childs_to_write_and_anothers_only_to_read() {
         let (mut writer_child, writer) = start("lane_writer").unwrap();
         let (mut reader_child, reader) = start(reader_role).unwrap();
         let Some((mine, writers, lane)) = writer.create_lane(LANE_LEN) else {
-            // A platform without lanes copies what would go in one.
             for mut child in [writer_child, reader_child] {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            return;
+            panic!("no lane was made");
         };
         let mut to_writer = Alone::new(&writer);
         let to_reader = Alone::new(&reader);

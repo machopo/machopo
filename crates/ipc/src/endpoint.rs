@@ -262,6 +262,10 @@ struct Inner<P: Platform> {
     config: Config,
     /// Which end this is, of all the process made.
     id: u64,
+    /// [`RELAYED`], of this end's messages alone: the process's counts
+    /// every end's, which whoever counts for one channel can't tell
+    /// apart.
+    relayed: AtomicU64,
 }
 
 /// How many times a message named a lane's region to its reader instead
@@ -529,6 +533,12 @@ impl<P: Platform> Place for Placing<'_, P> {
                     reason = "a count for whoever measures: nothing is decided by it, and a                               process doesn't relay 2^64 times"
                 )]
                 RELAYED.fetch_add(1, Ordering::Relaxed);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a count for whoever measures: nothing is decided by it, and an \
+                              end doesn't relay 2^64 times"
+                )]
+                self.inner.relayed.fetch_add(1, Ordering::Relaxed);
                 true
             }
             _ => false,
@@ -775,6 +785,12 @@ impl<P: Platform> Link<P> {
     /// The platform under the channel.
     pub fn platform(&self) -> &P {
         self.0.platform()
+    }
+
+    /// How many times a message of this end named a lane's region to the
+    /// peer instead of copying it: [`relayed`], of this channel alone.
+    pub fn relayed(&self) -> u64 {
+        self.0.relayed.load(Ordering::Relaxed)
     }
 
     /// Has `wake` called when this end has something for its IO thread to
@@ -1058,6 +1074,7 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
         }),
         config,
         id: NEXT_ID.get_next(),
+        relayed: AtomicU64::new(0),
     });
     let endpoint = Endpoint {
         inner: inner.clone(),

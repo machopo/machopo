@@ -530,12 +530,16 @@ fn a_region_named_again_while_its_reader_reads_is_copied() {
     writer.send(0, &names(2, 0), vec![]).unwrap();
     turn_all(&mut [&mut to_writer, &mut to_reader, &mut reader]);
     let created = to_reader.link.platform().created();
-    let relayed = endpoint::relayed();
+    // This channel's count: the process's is every test's that relays
+    // meanwhile.
+    let relayed = to_reader.link.relayed();
     for tile in to_writer.tiles.0.drain(..) {
         to_reader.link.send(0, &tile).unwrap();
     }
     assert_eq!(to_reader.link.platform().created(), created + 1);
-    assert_eq!(endpoint::relayed() - relayed, 1);
+    assert_eq!(to_reader.link.relayed() - relayed, 1);
+    // The host's channel to the writer relays nothing.
+    assert_eq!(to_writer.link.relayed(), 0);
     turn_all(&mut [&mut to_writer, &mut to_reader, &mut reader]);
     assert_eq!(reader.tiles.0.len(), 2);
     assert_eq!(to_reader.link.regions(), (TILE, 0));

@@ -6700,9 +6700,7 @@ fn oopif_message_port_carries_large_messages_in_process() {
 
 #[test]
 fn oopif_message_port_carries_large_messages_multi_process() {
-    // Where the platform makes no lanes yet, all of them are copied.
-    let lanes = cfg!(any(target_os = "linux", target_os = "macos"));
-    run_oopif_message_port_carries_large_messages(multi_process(), lanes);
+    run_oopif_message_port_carries_large_messages(multi_process(), true);
 }
 
 /// A port with large messages posted to it goes on to a frame of a third

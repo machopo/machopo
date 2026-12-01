@@ -19,7 +19,7 @@
 | 5a. 跨 renderer 的 `MessagePort`：port router（匯出、搬家、關閉、crash），內容由 Browser 複製 | 完成 | 2026-12-01 |
 | 5b. 專用 region（`ipc` 的通道）：核心、router、bridge 和 Linux 的平台層 | 完成 | 2026-12-01 |
 | 5b. macOS 的平台層 | 完成 | 2026-12-02 |
-| 5b. Windows 的平台層 | 還沒開始 | |
+| 5b. Windows 的平台層 | 完成 | 2026-12-02 |
 | （原本的 5c 併進 5b：window 的 `postMessage` 走複製一次，第 27 條） | | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
 
@@ -195,6 +195,19 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **沒照決定做完的**：第 22 條的「超過上限時送的 renderer 的 console 有一則警告」現在只有 Browser 的 log（沒有對整個 renderer 發 console 訊息的路）。記在 `docs/limitations.md`。
 - **順手修的測試**：第 2 段的 `oopif_load_is_relayed`（多 process）在這次的 100 次連跑裡失敗 1 次：它等到頁面的回報就斷言 frame 的回報已經到了，兩個回報是不同的 process 送到不同的 server 的。改成兩個都等。
 - **跑過的**：`cargo test --workspace` 5678 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`site_per_process` 的測試（95 個）一起連跑 100 次，除了上面那一次都過；預設模式的 WPT（`webmessaging`、`workers`、`html/browsers/windows`、`the-window-object`，1794 項）沒有非預期的結果。
+
+### 5b，Windows（2026-12-02，Windows 11 Home 10.0.26300，x86_64；V8 是 `machopo-v152.2.0-34`）
+
+- **平台層**（`platform/windows/memory.rs` 的 `create_lane`；`channel.rs` 的 `Lane` 是讀的那個 handle）：一個新的 section，從 kernel 給的第一個 handle 複製兩個：有 `FILE_MAP_READ | FILE_MAP_WRITE` 的給寫的 renderer，只有 `FILE_MAP_READ` 的給讀的；Browser 自己 map 成唯讀；第一個 handle 在 `create_lane` 裡就放掉。交出去時和別的 handle 一樣，由那條通道的 `write` duplicate 進對端的 process。核心、router、bridge 沒有改。和 `details.md` 原本寫的不同：讀的 handle 在 `create_lane` 就做好（和 macOS 一樣），不是等 `lane_reader` 才做（理由改寫在那裡）。
+- **K2 的實測**（同一個 section 另有可寫的 handle 在時）：讀的 handle map 成可寫、讀的 view `VirtualProtect` 成可寫、從讀的 handle `DuplicateHandle` 出可寫的、全部權限的、改清單的、取得擁有權的 handle，都失敗；同樣的呼叫對寫的那一份成功。要 section 這一型沒有的權限位元（`FILE_MAP_EXECUTE` 的 0x20、`MAXIMUM_ALLOWED`）複製得出 handle，但那些位元被拿掉，map 不出可寫的（探測過，沒有寫成測試）。copy-on-write 做得到：讀的 handle map 得成 `FILE_MAP_COPY` 的 view，讀的 view 也改得成 `PAGE_WRITECOPY`；寫進去的是讀的一方自己的複本，寫的一方和 Browser 讀不到，讀的一方沒寫過的頁照樣讀得到寫的一方之後寫的。Browser 那一份改不成可寫（`PAGE_WRITECOPY` 可以，同樣是它自己的複本）。三種 region 的 handle 都 map 不成可執行的 view，view 也改不成可執行。
+- **新的測試**：`platform::windows::memory` 4 個（通道的寫和讀，加上面那些；長度；2000 條建了又放，handle 沒有變多，留著時一條兩個；三種 region 都不能執行），`a_child_inherits_no_handle_to_a_region` 也看通道的兩個 handle。`process_channel` 的通道測試第一次在 Windows 上編、跑；三個平台都有通道了，所以平台不建通道時它改成失敗，不再什麼都不做。`shell` 的 `oopif_message_port_carries_large_messages_multi_process` 在每個平台都檢查大訊息走了通道。
+- **mutation test**（`mutants-5b-windows.toml`）：平台層 8 個，8 個抓到。讀的 handle 可寫、讀的一方拿到 kernel 的第一個 handle、寫的 handle 只能讀、Browser 那一份 map 成可寫、第一個 handle 沒放掉、不是整頁的長度也建：`platform::windows::memory` 的單元測試；`lane_reader` 不給 handle、平台不建通道：`process_channel` 的通道測試。另外單獨跑過：平台不建通道時 `shell` 的那一個測試自己也抓得到（Windows 上的大訊息真的走了通道）；讀的 handle 可寫、寫的 handle 只能讀時 `process_channel` 自己也抓得到。
+- **重複跑**：`platform::windows::memory` 300 次、`ipc` 的單元測試整組平行 50 次、`process_channel` 的通道測試 100 次、`process_channel` 整組 20 次、`shell` 的訊息相關的測試（`oopif_message`、`message_channel_with`，15 個）50 次，都過。
+- **順手修的測試**：`shell` 的 `automation_pipe::hung_renderers_take_the_limit_once` 和 `a_single_processs_hung_renderers_have_their_script_stopped` 斷言 machopo 在 4 秒內結束（上限是 2 秒）。`shell` 的整套一起跑時，在這台機器上大約一半的執行超過（4.05 到 4.70 秒），沒有這一段的改動也一樣：交錯著跑整套，沒有這一段的改動 10 次失敗 5 次，有的 5 次失敗 2 次。原因：機器忙時新啟動的 machopo 拿到 WARP（`docs/limitations.md` 的「Viz、GPU 和記憶體」），Viz 建 device、編 shader 拖到關機的時候；renderer 都在期限（約 2.0 秒）被 kill，多出來的時間在那之後。改成：第一個看 machopo 那三行 gave up 寫的時間（每個至少一個上限、最早和最晚的差不到一個上限，一個接一個地等時是一個上限一個），第二個只看沒有 gave up 的那一行；兩個都不再量 machopo 結束花了多久（`end()` 照舊最多等 30 秒）。弄壞 Browser 的關機（每個分頁各等一個上限、上限的一半就 kill）都被第一個抓到（`mutants-5b-windows.toml` 的最後兩個）。改了之後 `shell` 的整套跑 6 次都過（其中 5 次是 WARP）。同樣只留一點餘裕的時間斷言，這次沒有失敗的還有：`automation_pipe` 的 `waitForLoad`（400 ms）和第二個 signal（1500 ms）、`webdriver` 的 `a_session_with_a_hung_page_ends_in_time`（4 秒，和第一個同樣的情況）和 `pageLoadStrategy` 是 `none` 的導覽（3 秒），沒有改。
+- **修好的不穩定**：`ipc` 的 `lanes::a_region_named_again_while_its_reader_reads_is_copied` 在 Windows 上約 20 次失敗 1 次（整個 `it` 跑 40 次失敗 2 次，只跑 `lanes::` 40 次失敗 1 次）：它數 `endpoint::relayed()`，那是整個 process 的次數，同時跑的別的通道測試的轉送也算進去（在 Linux 上可能是先後剛好很少撞上）。每個端點加了自己的次數（`Link::relayed()`），數一條通道的測試改用它；process 的那一個留給 `shell` 的測試和量測（轉送在 Browser 的 IO thread 上，測試拿不到那一端）。`endpoint_fuzz` 的種子原本斷言「至少 2 次」，改成精確的之後是 3 次：每一步之後讀的一方都把拿到的讀完，第二則指到的 region 已經還回來了，照樣只轉編號（註解原本說它指到還在讀的 region；那種情況是 `lanes` 的那個測試在測），改成斷言 3 次、註解照實際寫。改了之後 `ipc` 的 `it` 連跑 60 次都過。mutation test：每個端點不數、`Link::relayed()` 回 process 的次數，2 個都抓到（加在 `mutants-5b.toml` 的最後）。
+- **不穩定、還沒查的**：`shell` 的 `remote_debugging::a_port_taken_ends_it_with_an_error` 在整套一起跑時約 20 次失敗 2 次，machopo 以 `0xc0000142`（`STATUS_DLL_INIT_FAILED`）結束、stderr 是空的：在 Windows 載入 DLL 時就失敗了，還沒進到 machopo 的程式；沒有這一段的改動時也有。這個測試連續啟動 30 次 machopo，整套一起跑時同時有很多 process 在啟動，原因沒有查。
+- **還沒跑過的**：`process_channel` 的通道測試在 Linux 上還沒編過、跑過（macOS 那一段寫的，Windows 這一半補了）。
+- **跑過的**：`cargo test -p ipc`；`cargo test -p shell --test it message_`（23 個）；`cargo fmt --check`；`sanity.py` 的 `unsafe`、`numerics`、`tests`、`docs`。整個 workspace：第一次 `cargo test --workspace` 在 `shell` 失敗兩個（上面「順手修的測試」那兩個），第二次在 `ipc` 失敗一個（上面「修好的不穩定」那一個），都修了之後 `cargo test --workspace --no-fail-fast` 5713 個通過、0 個失敗、2 個略過；`cargo clippy --workspace --all-targets -- -D warnings` 通過。
 
 ### 5b，macOS（2026-12-02，macOS 26.7.3，Apple M4；V8 是 `machopo-v152.2.0-34`）
 

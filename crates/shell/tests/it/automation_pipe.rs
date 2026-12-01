@@ -3440,24 +3440,33 @@ fn hung_renderers_take_the_limit_once() {
     assert_eq!(renderers.len(), 3, "{renderers:?}");
     let watched = Watched::new(&renderers);
     std::thread::sleep(Duration::from_millis(300));
-    let asked = Instant::now();
+    // Not how long machopo took to end: past its renderers that is the
+    // machine's too (Viz still making its device on a busy machine, on the
+    // CPU's adapter, took machopo past four seconds). Its own lines say
+    // when each renderer was given up on.
     assert!(browser.end().success());
-    let took = asked.elapsed();
-    // The limit, once, and the time to start and end; one renderer after
-    // another was five seconds each.
-    assert!(took < Duration::from_secs(4), "{took:?}");
     let said = std::fs::read_to_string(&log).unwrap();
     // Killed and reaped before machopo ended (its log says how each
     // ended). On Windows a renderer's job ends it with machopo anyway, so
     // there this sees only that none outlives it.
     assert!(!watched.any_alive(), "{renderers:?}: {said}");
-    let killed = said
+    let waited: Vec<Duration> = said
         .lines()
         .filter(|line| {
             line.starts_with(browser::shutdown::GAVE_UP) && line.contains("renderer process")
         })
-        .count();
-    assert_eq!(killed, 3, "{said}");
+        .filter_map(|line| {
+            let ms = line.rsplit_once(", after ")?.1.strip_suffix(" ms")?;
+            Some(Duration::from_millis(ms.parse().ok()?))
+        })
+        .collect();
+    assert_eq!(waited.len(), 3, "{said}");
+    // Each had the whole limit, and all the same one: one renderer after
+    // another, each would be given up on a limit after the one before.
+    let limit = browser::shutdown::LIMIT;
+    assert!(waited.iter().all(|&after| after >= limit), "{said}");
+    let (first, last) = (waited.iter().min().unwrap(), waited.iter().max().unwrap());
+    assert!(last.abs_diff(*first) < limit, "{said}");
 }
 
 /// With `--single-process` a renderer is a thread, which can't be killed:
@@ -3493,10 +3502,10 @@ fn a_single_processs_hung_renderers_have_their_script_stopped() {
         );
     }
     std::thread::sleep(Duration::from_millis(300));
-    let asked = Instant::now();
     assert!(browser.end().success());
-    let took = asked.elapsed();
-    assert!(took < Duration::from_secs(4), "{took:?}");
+    // A renderer still running at the limit would be a line (left
+    // running): that is what is measured, not how long machopo took to
+    // end, which is the machine's too.
     let said = std::fs::read_to_string(&log).unwrap();
     assert!(!said.contains(browser::shutdown::GAVE_UP), "{said}");
 }

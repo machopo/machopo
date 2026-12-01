@@ -423,3 +423,21 @@ from = '''                RendererHostMsg::PostPortMessage { from: id, message }
                 *lane,'''
 to = '''                RendererHostMsg::PostPortMessage { from: id, message },
                 None,'''
+
+# Each end's count of what it relayed, for the tests that count one
+# channel's: the process's counted every test's that relayed meanwhile
+# (found on Windows, where a lanes test failed about one run in twenty).
+
+[[mutant]]
+name = "an end doesn't count what it relays"
+test = ["cargo", "test", "-q", "-p", "ipc", "--test", "it", "--", "lanes::", "endpoint_fuzz"]
+file = "crates/ipc/src/endpoint.rs"
+from = '''                self.inner.relayed.fetch_add(1, Ordering::Relaxed);'''
+to = '''                self.inner.relayed.fetch_add(0, Ordering::Relaxed);'''
+
+[[mutant]]
+name = "an end's count is the process's"
+test = ["cargo", "test", "-q", "-p", "ipc", "--test", "it", "--", "lanes::", "endpoint_fuzz"]
+file = "crates/ipc/src/endpoint.rs"
+from = '''        self.0.relayed.load(Ordering::Relaxed)'''
+to = '''        relayed() + 0 * self.0.relayed.load(Ordering::Relaxed)'''

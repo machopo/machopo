@@ -202,18 +202,23 @@ pub fn map(handle: &OwnedHandle, len: usize, writable: bool) -> Option<Mapping> 
     })
 }
 
+/// A new section for a region of `len` bytes, the handle with every right
+/// to it: `None` when `len` isn't whole pages. The kernel makes a section
+/// of any length and maps whole pages of it: a region is made at lengths
+/// that are whole pages already, so anything else isn't a region.
+fn region(len: usize) -> Option<OwnedHandle> {
+    if len == 0 || len.checked_rem(page())? != 0 {
+        return None;
+    }
+    section(len)
+}
+
 /// Makes a region of `len` bytes (whole pages): this process's mapping of
 /// it, and the handle that gives a peer its own. With `peer_writes` the
 /// peer may write it and this process's mapping is to read; without, this
 /// process's mapping is to write and the peer's handle lets it only read.
 pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {
-    // The kernel makes a section of any length and maps whole pages of
-    // it: a region is made at lengths that are whole pages already, so
-    // anything else isn't a region.
-    if len == 0 || len.checked_rem(page())? != 0 {
-        return None;
-    }
-    let whole = section(len)?;
+    let whole = region(len)?;
     // The handle the kernel gave has every right to the section; the one
     // that leaves this function has the rights to map it and no other,
     // and the first is let go here.
@@ -228,9 +233,28 @@ pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {
     Some((mapping, with_rights(&whole, FILE_MAP_READ)?))
 }
 
+/// Makes a region of `len` bytes (whole pages) that one peer writes and
+/// another reads: this process's mapping of it (to read), the handle the
+/// peer that writes it maps it by, and the one its reader is handed. What
+/// a handle may do is its own from its making, not the section's: the
+/// reader's may only map to read, whoever has the other, and whether or
+/// not that peer mapped it yet. Each is made here, so the handle with
+/// every right is let go before this returns, as `create`'s is.
+pub fn create_lane(len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+    let whole = region(len)?;
+    // To read, and never more: this process copies out of it alone.
+    let mapping = map(&whole, len, false)?;
+    let writer = with_rights(&whole, FILE_MAP_READ | FILE_MAP_WRITE)?;
+    let reader = with_rights(&whole, FILE_MAP_READ)?;
+    Some((mapping, writer, reader))
+}
+
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{
+        FILE_MAP_ALL_ACCESS, FILE_MAP_COPY, FILE_MAP_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_WRITECOPY, VirtualProtect,
+    };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetProcessHandleCount;
 
@@ -311,6 +335,12 @@ mod tests {
 
     /// Whether the kernel lets `mapping` be made writable where it is.
     fn can_be_made_writable(mapping: &Mapping) -> bool {
+        can_be_protected(mapping, PAGE_READWRITE)
+    }
+
+    /// Whether the kernel lets `mapping` be given `protection` where it
+    /// is.
+    fn can_be_protected(mapping: &Mapping, protection: PAGE_PROTECTION_FLAGS) -> bool {
         let mut before: PAGE_PROTECTION_FLAGS = 0;
         // SAFETY: changes the protection of the test's own mapping, or
         // fails; nothing reads it meanwhile. `before` is alive for the
@@ -319,7 +349,7 @@ mod tests {
             VirtualProtect(
                 mapping.ptr().cast(),
                 mapping.len(),
-                PAGE_READWRITE,
+                protection,
                 &raw mut before,
             ) != 0
         }
@@ -340,6 +370,113 @@ mod tests {
         assert!(!can_be_made_writable(&mine));
         assert!(!can_be_made_writable(&map(&handle, LEN, false).unwrap()));
         assert!(can_be_made_writable(&map(&handle, LEN, true).unwrap()));
+    }
+
+    /// A view of the first `LEN` bytes of the section `handle` is, asked
+    /// for with `access` (`FILE_MAP_` flags) rather than as `map` asks:
+    /// `None` when the kernel refuses.
+    fn view(handle: &OwnedHandle, access: u32) -> Option<Mapping> {
+        // SAFETY: the kernel picks the address; nothing of this process's
+        // is replaced. `handle` is open for the call.
+        let view = unsafe { MapViewOfFile(handle.as_raw_handle(), access, 0, 0, LEN) };
+        (!view.Value.is_null()).then(|| Mapping {
+            address: view.Value.expose_provenance(),
+            len: LEN,
+        })
+    }
+
+    #[test]
+    fn a_lanes_region_is_its_writers_to_write_and_its_readers_only_to_read() {
+        const SECTION_ALL_ACCESS: u32 = 0xF_001F;
+        const WRITE_OWNER: u32 = 0x8_0000;
+        let page = page();
+        let (hosts, writers, readers) = create_lane(LEN).unwrap();
+        let writer = map(&writers, LEN, true).unwrap();
+        write(&writer, 0, 0x11);
+        let reader = map(&readers, LEN, false).unwrap();
+        assert_eq!(read(&reader, 0), 0x11);
+        // One memory, not copies of what it held: what is written after
+        // the reader mapped it, the reader and the host read.
+        write(&writer, LEN - 1, 0x22);
+        write(&writer, 0, 0x33);
+        assert_eq!((read(&reader, 0), read(&reader, LEN - 1)), (0x33, 0x22));
+        assert_eq!((read(&hosts, 0), read(&hosts, LEN - 1)), (0x33, 0x22));
+        // The reader has no way to write it, while the handle that may is
+        // there: not by its handle mapped to write, its mapping made
+        // writable, or another handle to the section with more rights
+        // (to write, all of them, to put itself on the section's list, to
+        // take the section).
+        assert!(map(&readers, LEN, true).is_none());
+        assert!(!can_be_made_writable(&reader));
+        for more in [
+            FILE_MAP_READ | FILE_MAP_WRITE,
+            FILE_MAP_WRITE,
+            SECTION_ALL_ACCESS,
+            WRITE_DAC,
+            WRITE_OWNER,
+        ] {
+            assert!(with_rights(&readers, more).is_none(), "{more:#x}");
+        }
+        // (Asked of the writer's, the same calls do: they are made as they
+        // should be.)
+        assert!(can_be_made_writable(&map(&writers, LEN, true).unwrap()));
+        assert!(with_rights(&writers, FILE_MAP_READ | FILE_MAP_WRITE).is_some());
+        // Copy-on-write the kernel lets it have, by a view of its own or
+        // its mapping made one: what it writes there is its own copy, which
+        // neither the writer nor the host reads, and where it wrote nothing
+        // it still reads what the writer writes.
+        let copy = view(&readers, FILE_MAP_COPY).unwrap();
+        write(&copy, page, 0x44);
+        assert!(can_be_protected(&reader, PAGE_WRITECOPY));
+        write(&reader, 2 * page, 0x55);
+        assert_eq!((read(&copy, page), read(&reader, 2 * page)), (0x44, 0x55));
+        assert_eq!((read(&writer, page), read(&writer, 2 * page)), (0, 0));
+        assert_eq!((read(&hosts, page), read(&hosts, 2 * page)), (0, 0));
+        write(&writer, LEN / 2, 0x66);
+        assert_eq!((read(&reader, LEN / 2), read(&copy, LEN / 2)), (0x66, 0x66));
+        // Nor has the host: its own mapping is to read for good.
+        assert!(!can_be_made_writable(&hosts));
+        // The writer's maps to write after the reader's was mapped too: the
+        // reader's rights are its handle's, not the section's.
+        let later = map(&writers, LEN, true).unwrap();
+        write(&later, 1, 0x77);
+        assert_eq!(read(&reader, 1), 0x77);
+        // The host's mapping, the reader's copy and all three handles
+        // gone, the peers' mappings still share the memory.
+        drop((hosts, writers, readers, copy));
+        write(&writer, 2, 0x88);
+        assert_eq!(read(&reader, 2), 0x88);
+    }
+
+    #[test]
+    fn a_lane_is_made_only_at_a_length_of_whole_pages_and_maps_no_more() {
+        assert!(create_lane(LEN + 1).is_none());
+        assert!(create_lane(1).is_none());
+        assert!(create_lane(0).is_none());
+        let (hosts, writers, readers) = create_lane(LEN).unwrap();
+        assert_eq!(hosts.len(), LEN);
+        assert!(map(&writers, LEN + 1, true).is_none());
+        assert!(map(&readers, 2 * LEN, false).is_none());
+        assert_eq!(map(&readers, LEN, false).unwrap().len(), LEN);
+    }
+
+    #[test]
+    fn no_region_is_mapped_to_run_what_is_in_it() {
+        // A peer that writes a region can't have it run by whoever reads
+        // it, nor by itself: the section is made to read and write, and no
+        // handle given has the right to map to run.
+        let (_mine, to_read) = create(LEN, false).unwrap();
+        let (_mine, to_write) = create(LEN, true).unwrap();
+        let (_hosts, writers, readers) = create_lane(LEN).unwrap();
+        for handle in [&to_read, &to_write, &writers, &readers] {
+            assert!(view(handle, FILE_MAP_READ | FILE_MAP_EXECUTE).is_none());
+            assert!(view(handle, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE).is_none());
+            let mapping = map(handle, LEN, false).unwrap();
+            assert!(!can_be_protected(&mapping, PAGE_EXECUTE_READ));
+        }
+        let mapping = map(&writers, LEN, true).unwrap();
+        assert!(!can_be_protected(&mapping, PAGE_EXECUTE_READWRITE));
+        assert!(!can_be_protected(&mapping, PAGE_EXECUTE_READ));
     }
 
     #[test]
@@ -421,8 +558,10 @@ mod tests {
     fn a_child_inherits_no_handle_to_a_region() {
         use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
 
-        for peer_writes in [false, true] {
-            let (_mine, handle) = create(LEN, peer_writes).unwrap();
+        let (_mine, to_read) = create(LEN, false).unwrap();
+        let (_mine, to_write) = create(LEN, true).unwrap();
+        let (_hosts, writers, readers) = create_lane(LEN).unwrap();
+        for handle in [to_read, to_write, writers, readers] {
             let mut flags = 0;
             // SAFETY: `handle` is open and `flags` alive for the call.
             assert!(unsafe { GetHandleInformation(handle.as_raw_handle(), &raw mut flags) } != 0);
@@ -458,6 +597,28 @@ mod tests {
         assert!(more >= 3000, "4000 regions kept are only {more} handles");
         // One each: the handle the kernel first gave isn't kept too.
         assert!(more < 5000, "4000 regions kept are {more} handles");
+        drop(kept);
+    }
+
+    #[test]
+    fn a_lane_let_go_leaves_no_handle() {
+        let _alone = super::super::counting_handles();
+        let before = handles();
+        for _ in 0..2000 {
+            let (hosts, writers, readers) = create_lane(LEN).unwrap();
+            assert!(map(&writers, LEN, true).is_some());
+            drop((hosts, readers));
+        }
+        let more = handles().saturating_sub(before);
+        assert!(more < 1000, "{more} handles more after 2000 lanes");
+        let kept: Vec<_> = (0..2000).map(|_| create_lane(LEN).unwrap()).collect();
+        let more = handles().saturating_sub(before);
+        // Two each, the writer's and the reader's: the handle the kernel
+        // first gave isn't kept too.
+        assert!(
+            (3000..5000).contains(&more),
+            "2000 lanes kept are {more} handles"
+        );
         drop(kept);
     }
 

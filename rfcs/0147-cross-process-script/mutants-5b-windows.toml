@@ -1,0 +1,96 @@
+# RFC 0147, Stage 5b (Windows): the platform's lanes. One section, two
+# handles copied from the kernel's first: one that may map to write for
+# the renderer that writes, one that may only map to read for the renderer
+# that reads; the browser's own mapping only reads. What doesn't depend on
+# the platform (the core, the router, the bridge) is `mutants-5b.toml`'s
+# and isn't run again here. On Windows:
+# `python scripts/test.py mutate rfcs/0147-cross-process-script/mutants-5b-windows.toml`.
+timeout = 900
+test = ["cmd", "/c", "cargo test -q -p ipc --lib platform::windows::memory && cargo test -q -p ipc --test it process_channel && cargo test -q -p shell --test it -- oopif_message_port_carries_large_messages_multi_process"]
+
+[[mutant]]
+name = "a lane's reader is handed a handle that may write"
+file = "crates/ipc/src/platform/windows/memory.rs"
+from = '''    let reader = with_rights(&whole, FILE_MAP_READ)?;
+    Some((mapping, writer, reader))'''
+to = '''    let reader = with_rights(&whole, FILE_MAP_READ | FILE_MAP_WRITE)?;
+    Some((mapping, writer, reader))'''
+
+[[mutant]]
+name = "a lane's reader is handed the kernel's first handle"
+file = "crates/ipc/src/platform/windows/memory.rs"
+from = '''    let reader = with_rights(&whole, FILE_MAP_READ)?;
+    Some((mapping, writer, reader))'''
+to = '''    let reader = whole;
+    Some((mapping, writer, reader))'''
+
+[[mutant]]
+name = "a lane's writer is handed a handle that only reads"
+file = "crates/ipc/src/platform/windows/memory.rs"
+from = '''    let writer = with_rights(&whole, FILE_MAP_READ | FILE_MAP_WRITE)?;'''
+to = '''    let writer = with_rights(&whole, FILE_MAP_READ)?;'''
+
+[[mutant]]
+name = "the browser maps a lane's region to write"
+file = "crates/ipc/src/platform/windows/memory.rs"
+from = '''    // To read, and never more: this process copies out of it alone.
+    let mapping = map(&whole, len, false)?;'''
+to = '''    // To read, and never more: this process copies out of it alone.
+    let mapping = map(&whole, len, true)?;'''
+
+[[mutant]]
+name = "the kernel's first handle to a lane's section is kept"
+file = "crates/ipc/src/platform/windows/memory.rs"
+from = '''    let reader = with_rights(&whole, FILE_MAP_READ)?;
+    Some((mapping, writer, reader))'''
+to = '''    let reader = with_rights(&whole, FILE_MAP_READ)?;
+    std::mem::forget(whole);
+    Some((mapping, writer, reader))'''
+
+[[mutant]]
+name = "a lane is made at any length"
+file = "crates/ipc/src/platform/windows/memory.rs"
+from = '''pub fn create_lane(len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+    let whole = region(len)?;'''
+to = '''pub fn create_lane(len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+    let whole = section(len)?;'''
+
+[[mutant]]
+name = "the platform makes no lanes"
+file = "crates/ipc/src/platform/windows/channel.rs"
+from = '''    fn create_lane(&self, len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+        memory::create_lane(len)
+    }'''
+to = '''    fn create_lane(&self, _: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+        None
+    }'''
+
+[[mutant]]
+name = "a lane's reader is handed nothing"
+file = "crates/ipc/src/platform/windows/channel.rs"
+from = '''    fn lane_reader(&self, lane: OwnedHandle) -> Option<OwnedHandle> {
+        Some(lane)
+    }'''
+to = '''    fn lane_reader(&self, _: OwnedHandle) -> Option<OwnedHandle> {
+        None
+    }'''
+
+# The hung-renderer test rewritten along the way: it reads when machopo's
+# own lines say each renderer was given up on, not how long machopo took to
+# end. Breaking the browser's end, the test catches it.
+
+[[mutant]]
+name = "each tab's renderers are waited for a limit of their own"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::hung_renderers_take_the_limit_once"]
+file = "crates/shell/src/browser_view.rs"
+from = '''            let _ = contents.wait_for_shutdown(&mut self.hosts, asked, deadline);'''
+to = '''            let _ = contents.wait_for_shutdown(&mut self.hosts, asked, std::time::Instant::now() + browser::shutdown::LIMIT + (deadline - deadline));'''
+
+[[mutant]]
+name = "renderers are killed before the limit"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::hung_renderers_take_the_limit_once"]
+file = "crates/shell/src/browser_view.rs"
+from = '''        let deadline = asked + browser::shutdown::LIMIT;
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {'''
+to = '''        let deadline = asked + browser::shutdown::LIMIT / 2;
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {'''

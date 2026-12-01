@@ -143,7 +143,6 @@ pub fn run(data: &[u8]) {
 /// `run`: how many things the host handed on to the other child, and how
 /// many of them by the shared memory they came in.
 fn run_counting(data: &[u8]) -> (usize, u64) {
-    let relayed = endpoint::relayed();
     let (host_end, child_end) = local::pair(None);
     let (host, mut endpoint) = endpoint::endpoint(
         host_end,
@@ -298,7 +297,9 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
         let (total, free) = host.regions();
         assert!(free <= total && total <= 4 * MIN_REGION_LEN);
     }
-    (counter.forwarded.len(), endpoint::relayed() - relayed)
+    // The channel's own count: the process's is every test's that relays
+    // meanwhile.
+    (counter.forwarded.len(), to_reader.link.relayed())
 }
 
 #[test]
@@ -377,14 +378,15 @@ fn seeds_run() {
         step(0, 0, &[5, 1, 2, 0x80, 0x80, 0x04]),
         step(0, 4, &control(Control::Mapped { number: 2 })),
     ];
-    // Handed on four times. Twice by the memory it came in: the first,
-    // and the one in the second lane's region. The second names a region
-    // its reader still has, the third comes when the region is the
-    // reader's no more, and the last when it was said mapped twice (the
-    // channel is over before it).
+    // Handed on four times, three by the memory it came in: the first
+    // two (each step ends with the reader having read all it was handed,
+    // so the region is free again when the second names it), and the one
+    // in the second lane's region. The third comes with its lane closed,
+    // its region the reader's no more, and is copied. (A region named
+    // again while its reader still reads is the lanes tests'.)
     let (forwarded, relayed) = run_counting(&lane.concat());
     assert_eq!(forwarded, 4);
-    assert!(relayed >= 2, "{relayed} by the memory they came in");
+    assert_eq!(relayed, 3, "by the memory they came in");
     // A region of a lane is its reader's to say read, not its writer's.
     let freed = [
         lane[..3].concat(),

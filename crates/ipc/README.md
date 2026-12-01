@@ -325,8 +325,8 @@ to_writer.close_lane(7);
 - **沒有空的 region 時**（還沒建、都還在被讀）：這則照一般的路送（host 複製），同時向 host 要一塊（`LaneWanted`），下一則用。算在 host 給這個對端寫的總量裡（`Config::peer_region_limit`）。
 - **寫的對端什麼時候能再寫一塊**：讀的對端放掉它（`Released` 給 host），host 才告訴寫的對端；host 複製走的，host 自己放掉時就告訴。
 - **關掉**：`close_lane`，或兩條通道的任何一條結束。讀的對端被告知拿掉 mapping（還在讀的那一份留到讀完），寫的對端回覆之後 host 也拿掉，額度還回去。通道的編號不重複用（要比這個端點開過的都大）。
-- `Platform::create_lane` 回 `None` 的平台（目前 Windows）沒有通道：`LaneWanted` 沒有回應，內容都走複製。
-- `endpoint::relayed()`：這個 process 用編號轉送過幾次，給測試和量測看。
+- `Platform::create_lane` 回 `None` 時（kernel 不給記憶體）`LaneWanted` 沒有回應，內容照樣走複製。
+- `endpoint::relayed()`：這個 process 用編號轉送過幾次，給量測和看不到個別通道的測試看（例如轉送發生在 Browser 的 IO thread 上的）；`Link::relayed()` 是那一端自己的次數，數一條通道的測試用它：同時跑的其他測試的轉送也算在 process 的次數裡。
 
 為什麼讀的對端換不了人、為什麼它寫不了，在 `crates/ipc/soundness.md` 的 G4、G10 和 K2。
 
@@ -521,12 +521,14 @@ let theirs = memory::map(handle.as_fd(), len, writable)?;
 
 ### `platform::windows::memory`
 
-共用記憶體是 page file 的 section：沒有名字、沒有檔案，也不能改大小。函式和 macOS 的那一組一樣（`create`、`map`、`Mapping`），region 的 handle 是 std 的 `OwnedHandle`。
+共用記憶體是 page file 的 section：沒有名字、沒有檔案，也不能改大小。函式和 macOS 的那一組一樣（`create`、`create_lane`、`map`、`Mapping`），region 的 handle 是 std 的 `OwnedHandle`。
 
 - **交出去的 handle 只有 map 的權限**：kernel 給的第一個 handle 還有別的（查詢、刪除、讀存取清單），它不離開 `create`；交出去的是用 `DuplicateHandle` 複製的，對方只能讀的那一種只有 `FILE_MAP_READ`，kernel 不讓它 map 成可寫。
 - **換不成權限更多的 handle**：要的權限比來源多時 kernel 照 section 的存取清單檢查，所以 section 建立時給一份誰都不允許的清單，其中一項不讓擁有者改清單（不寫的話擁有者不看清單就能改，而同一個使用者的 process 都是擁有者）。Chromium 的清單是空的，靠 sandbox。
 - **收到的 handle 不檢查是哪一種 section**：只有 child 收 handle，給的是 host。之後 child 也能送時，要加 Chromium 做的兩個檢查（不是 image section、權限和說的一致），交出去的 handle 也要留查詢的權限。
-- **唯讀的 mapping 一直是唯讀的**：map 成唯讀的 view 之後改不成可寫。
+- **唯讀的 mapping 一直是唯讀的**：map 成唯讀的 view 之後改不成可寫。改得成 copy-on-write（`PAGE_WRITECOPY`），只能讀的 handle 也 map 得成 copy-on-write 的 view（`FILE_MAP_COPY`），寫進去的都是那個 process 自己的複本，別人讀不到。
+- **通道的 region**（`create_lane`）：一個新的 section，從 kernel 給的第一個 handle 複製兩個：可寫的給寫的對端，只有 `FILE_MAP_READ` 的給讀的對端；host 自己 map 成唯讀。權限是每個 handle 自己的（Linux 的 seal 是整個檔案的），所以三樣一次建好，讀的那個 handle 只是等寫的對端說 map 好了才交出去。交出去的時候和別的 handle 一樣，由送的那條通道 duplicate 進讀的對端的 process。
+- **不能執行**：section 建成可讀寫的、不可執行的，交出去的 handle 也沒有執行的權限，所以能寫 region 的對方不能在裡面寫一個程式，再讓自己或讀的一方執行它。
 - **長度要是整頁**：kernel 建得出任何長度的 section，這裡不建不是整頁的。map 可以少於整塊（它的開頭），不能多；長度 0 在 kernel 是「整塊」的意思，這裡不 map。
 - 建立時就向系統預訂整塊的記憶體（commit）；訂不到時沒有 region。
 - 交出去的 handle 不被 child 繼承。
@@ -612,7 +614,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的三個 TLA+ 模型（T
 
 `src/platform/macos/message.rs` 的單元測試（同一個 process 裡自己送給自己）：幾種長度的 body 原樣到、送的人是這個 process；沒有訊息時逾時；right 照順序到、各自還是原來那一種（對它送的訊息從原來的 port 出來）；回答送到發問的人指定的 port；沒回答就丟掉時 kernel 會通知（送的人是 0）；送到死掉的 port 送不出去、帶的 right 被放掉；收到又丟掉的 right 被放掉、receive right 丟掉 port 就死了；超過緩衝區的 body、超過 16 個 right 不送，right 被放掉；比緩衝區長的訊息被拒絕並且從 port 上拿掉；佇列滿了、不等的送會被拒絕，讀走一則就有位置；排法不對的六種（太長的 body、out-of-line 的記憶體、out-of-line 的 port、send-once 的 right、太多 right、不是回一次的 reply）都被拒絕、帶來的被放掉，之後 port 照常。
 
-`src/platform/windows/memory.rs` 的單元測試（只在 Windows；同一個 process 裡把 handle 再 map 一次當成對方）：和 macOS 的那一組同樣的情況（建的一端寫的對方讀得到、是同一塊記憶體；只能讀的 handle map 成可寫會失敗；對方寫的建的一端讀得到；唯讀的 mapping 改不成可寫；有 mapping 在，放掉 handle 記憶體還在；map 超過長度失敗、少於可以、長度 0 不 map；不是整頁的長度不建；kernel 拒絕的呼叫不給 handle；不是 region 的 handle（一個檔案的）map 不了；mapping drop 就是解除；池子和表接在真的 region 上），加上：只能讀的 handle 換不成權限更多的（可寫的、全部的、改清單的都要不到），兩種 handle 都只有 map 的權限（查詢、刪除、讀清單的也要不到）；交出去的 handle 不被 child 繼承；4000 塊建了又放，process 的 handle 沒有變多，留著時一塊一個。
+`src/platform/windows/memory.rs` 的單元測試（只在 Windows；同一個 process 裡把 handle 再 map 一次當成對方）：和 macOS 的那一組同樣的情況（建的一端寫的對方讀得到、是同一塊記憶體；只能讀的 handle map 成可寫會失敗；對方寫的建的一端讀得到；唯讀的 mapping 改不成可寫；有 mapping 在，放掉 handle 記憶體還在；map 超過長度失敗、少於可以、長度 0 不 map；不是整頁的長度不建；kernel 拒絕的呼叫不給 handle；不是 region 的 handle（一個檔案的）map 不了；mapping drop 就是解除；池子和表接在真的 region 上），加上：只能讀的 handle 換不成權限更多的（可寫的、全部的、改清單的都要不到），兩種 handle 都只有 map 的權限（查詢、刪除、讀清單的也要不到）；交出去的 handle 不被 child 繼承；4000 塊建了又放，process 的 handle 沒有變多，留著時一塊一個；通道的 region：寫的對端寫的、讀的對端和 host 讀得到（讀的 map 好之後才寫的也是），同一個 section 另有可寫的 handle 在時讀的對端 map 成可寫、view 改成可寫、複製出權限更多的 handle 都失敗（同樣的呼叫對寫的那一份成功），copy-on-write 的 view 和改成 copy-on-write 的 view 寫得進去、但寫的對端和 host 讀不到，讀的對端沒寫過的地方照樣讀得到寫的對端之後寫的，host 那一份改不成可寫，寫的 handle 在讀的 map 之後照樣 map 得成可寫，host 的 mapping 和所有 handle 都放掉之後兩個對端照樣共用，不是整頁的長度不建、map 超過長度失敗，2000 條建了又放 handle 沒有變多、留著時一條兩個；三種 region 的 handle 都 map 不成可執行的 view，view 也改不成可執行。
 
 `src/platform/windows/channel.rs` 的單元測試（兩端在同一個 process 裡，各有自己的 `IocpWaiter`，host 的「child」是這個 process；每個測試自己設 10 秒的時限）：一端寫的另一端拿到；長的訊息一次只收一次寫入放得下的（host 的少一個表頭），一段一段照順序到；pipe 有空間時兩個方向各連寫 20 筆都不用等、也不在 port 留下東西；pipe 滿了才有一筆在進行，這時再寫被拒絕，對方讀走、通知取走時收到 `Writable`，沒被拒絕過的不收；交給迴圈之前的寫入被拒絕、加入時被告知、之後寫得出去；0 個位元組什麼都不寫；handle 跟著訊息、送出去之後不在寫的人手上、照順序、各是原本的權限、不被繼承、map 得到同一塊；2000 則帶 handle 的送完 process 的 handle 沒有變多；對方不在時 2000 次送不出去，handle 還在寫的人手上、child 裡一個都沒留；child 被交的 handle 被放掉、host 一個都沒收到，child 寫的像表頭的位元組（數值是 host 自己的 pipe）host 當成位元組、那個 handle 還開著；host 的三筆寫入在一次讀裡，各借出去一次；最長的寫入兩筆；一個位元組一個位元組到的表頭和內容接得起來，一筆之後跟著半筆也不掉；六種不合理的表頭都是對方不在了、之前合理的照樣借出去；打斷 20 次只報一次、之後下一件事照常、另一條 thread 打斷得了；一個 waiter 等四條通道分得出各是哪一條（加入之前就到的也收得到），一條的對方不在了只有那一條被告知，關掉的、已經加入過的加不進去；拿掉的那一端有位元組、被拒絕過、或加入前被拒絕過，都不再報；關掉的一端送不出去，對方先收到關之前送的、再被告知一次，自己那一端被取消的讀什麼都不報；值丟掉就是對方不在了；讀和寫都失敗時也只報一次；host 留的 process handle 問不到 process 的狀態；送的 thread 結束之後它還在進行的寫入照樣到；300 條通道用過放掉之後 process 的 handle 沒有變多（留著時有）；進行中的讀、進行中的寫各自讓通道的內部狀態活著、通知取走之後才釋放，當場完成的讀寫不拿著它（值丟掉就釋放）；一條通道一次讀到 1000 筆要借出去時，另一條通道的訊息最多等 9 筆就輪到，那 1000 筆的順序不亂；關掉之後 pipe 和 child 的 process handle 都不在了；pipe 的兩端不被繼承、第二個 client 連不上、每條的名字不同；變數指到的不是 pipe（空的、0、不是數字、一個開著的檔案）就沒有通道、那個檔案還開著；拿到的那一端被設回不可繼承、變數清掉，再設一次也拿不到第二次。
 `src/platform/windows/job.rs` 的單元測試（child 是 `cmd.exe`）：兩個 child 在同一個 job，job 開著時活著、關掉時都結束；job 的 handle 不被繼承；job 收不了的 child 拿到另一個，原本的留著，全部關掉時都結束；已經結束的、正在結束的 child 不是錯、結束的代碼不變、不多留 job；還在跑而放不進去的是錯誤。
@@ -621,7 +623,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的三個 TLA+ 模型（T
 
 `src/platform/macos/channel.rs` 的單元測試（兩端在同一個 process 裡，各有自己的 `PortWaiter`；每個測試自己設 10 秒的時限）：一個 `PortWaiter` 等四條通道，分得出各是哪一條的（加入之前就到的也收得到），一條的對方不在了只有那一條被告知，拿掉之後到它的 port 的不算，關掉的一端加不進去；還沒加入迴圈的一端叫醒沒有作用；一端寫的另一端整則拿到（內嵌和 out-of-line 的長度都有）；handle 跟著訊息、送出去之後不在寫的人手上、收的一端 map 得到同一塊；叫醒 20 次只報一次、之後下一件事照常；關掉的一端送不出去、對方先收到關之前送的、再被告知；一端 drop 就是對方不在了；佇列滿了回 `WouldBlock`、帶的 handle 還在、對方讀走一則就收到 `Writable`、同一個寫入成功；只有對方的 port 死了、或只有通往這一端的 right 都沒了，各自都是對方不在了；dead-name 通知多給的計數有放掉；receive right 不算 handle；right 的形狀不對、host 先走了，都建不起一端。
 
-`tests/it/process_channel.rs`（兩個真的 process 之間，不分平台：只用 `ipc::platform` 的 `spawn`、`inherited`、`child_gone` 和 `Platform` 的函式，每個平台的那一層都要原樣通過，現在是 macOS、Linux 和 Windows；host 是測試裡真的端點，child 是測試把自己再執行一次；自己動手寫位元組的 child 先等它那一端、再寫，因為有的平台在有 thread 服務之前不寫）：訊息來回；host 的大資料走它建的 region、child 的在沒有 region 時放在訊息裡、給了 region 之後走 region；3 MiB 的字串來回；700 KiB 的管道；child 自己關、host 關、child 直接結束、child 被 kill，另一端都知道，理由對；child 還沒拿它那一端就結束，host 說了 `child_gone` 之後收到對方不在了；child 先睡 1.5 秒不讀，host 連送 3000 則（超過傳輸放得下的），全部照順序回來；child 自己附 handle、送不是訊息的位元組，通道都關掉、什麼都沒交給上層；child 把 host 送的 region map 成可寫會失敗；通道的 region 在兩個 child 之間（三個 process）：寫的 child map 成可寫、寫滿之後說一聲，host 自己那一份讀得到它寫的，之後交給讀的 child 的 handle map 成唯讀讀到的一樣、map 成可寫會失敗（沒有通道的平台這一個什麼都不做）；一條 IO thread（一個迴圈）同時服務四個 child：各自的訊息照順序、大資料各走各的 region，kill 掉一個只有那一條結束，迴圈停下來時其餘的都關掉、child 各自結束。
+`tests/it/process_channel.rs`（兩個真的 process 之間，不分平台：只用 `ipc::platform` 的 `spawn`、`inherited`、`child_gone` 和 `Platform` 的函式，每個平台的那一層都要原樣通過，現在是 macOS、Linux 和 Windows；host 是測試裡真的端點，child 是測試把自己再執行一次；自己動手寫位元組的 child 先等它那一端、再寫，因為有的平台在有 thread 服務之前不寫）：訊息來回；host 的大資料走它建的 region、child 的在沒有 region 時放在訊息裡、給了 region 之後走 region；3 MiB 的字串來回；700 KiB 的管道；child 自己關、host 關、child 直接結束、child 被 kill，另一端都知道，理由對；child 還沒拿它那一端就結束，host 說了 `child_gone` 之後收到對方不在了；child 先睡 1.5 秒不讀，host 連送 3000 則（超過傳輸放得下的），全部照順序回來；child 自己附 handle、送不是訊息的位元組，通道都關掉、什麼都沒交給上層；child 把 host 送的 region map 成可寫會失敗；通道的 region 在兩個 child 之間（三個 process）：寫的 child map 成可寫、寫滿之後說一聲，host 自己那一份讀得到它寫的，之後交給讀的 child 的 handle map 成唯讀讀到的一樣、map 成可寫會失敗；一條 IO thread（一個迴圈）同時服務四個 child：各自的訊息照順序、大資料各走各的 region，kill 掉一個只有那一條結束，迴圈停下來時其餘的都關掉、child 各自結束。
 
 `tests/it/inherited_pipe.rs`（被 pipe 驅動的 process 的兩端，兩個真的 process 之間；測試把自己再執行一次當成 child，參數以 `--` 結尾，Windows 上加在最後的開關是多的一個測試名稱，不是測試框架不收的選項）：child 讀寫得到它的兩端，host 關掉輸入時 child 結束、host 兩秒內讀到結尾；問第二次是 `Taken`；child 啟動一個活得比它久的 child 之後結束，host 兩秒內讀到結尾（孫 process 沒有繼承到）；八條 thread 同時啟動八個 child，各自只聽到自己的、各自在 child 結束時讀到結尾。macOS 和 Linux 另外：shell 用 `3<&0 4>&1` 交的 pipe 和 socketpair 都收；3、4 沒開著、是 `/dev/null` 時各自回對的原因（由 shell 關掉或接上，不管測試自己開著什麼）；3、4 是空的 process（新的 pipe 就建在 3、4）照樣啟動得了有 pipe 的 child；給了 handle 的開關照樣讀寫 3、4。Windows 另外：沒有開關、不是兩個數字、指的不是 pipe、輸出那一端不是 pipe、兩端是同一個 handle，各自回對的原因；通道的 child 和 pipe 的 child 從好幾條 thread 同時啟動時，通道的 child 拿不到 pipe 的兩端（兩邊共用 `starting_a_child` 的鎖；靠撞上時序，漏抓時是測試通過，不會誤報）。
 
