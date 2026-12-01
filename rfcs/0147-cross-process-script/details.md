@@ -1,0 +1,179 @@
+# RFC 0147 的細節
+
+`README.md` 的每一節在這裡展開：現況的盤點、Chromium 的對應、訊息的欄位、每個待決定的事項的比較。
+
+## 現況
+
+2026-12-01 盤點，`main` 的 `8efbfb55`。路徑都在 `crates/` 底下。
+
+### renderer 這一側
+
+| 項目 | 現在 | 在哪裡 |
+| --- | --- | --- |
+| 遠端 `<iframe>` 的 `contentWindow`、`contentDocument` | `null`：讀的是 owner 的 content document，遠端的 owner 沒有 | `dom_api/src/frame.rs` 的 `content_window`、`content_document`；`dom/src/frame.rs` 的 `set_remote_frame` |
+| `window.length`、`frames[i]` | 跳過遠端的：`child_windows` 只算有 content document 的 iframe，後面的編號往前移 | `dom_api/src/frame.rs` 的 `child_windows` |
+| 具名的子 frame | 找不到遠端的：`named_frame` 只留有 content document 的 | `dom/src/ids.rs` 的 `named_frame`、`dom_api/src/window.rs` 的 `named_property` |
+| 在別的 process 的子文件的 `parent`、`top` | 都是自己：local root 的文件沒有 frame owner | `dom_api/src/frame.rs` 的 `frame_owner` 那幾個；`LocalRootData::remote_parent` 記著但沒有人讀（`dom_js/src/frames.rs`） |
+| `opener` | `dom::Window` 上的 GC 參照，只在同一個 renderer；local root 被拿掉、frame 換掉時 `clear_openers_to` 把兩邊都清成 `null` | `dom/src/window.rs`、`dom_js/src/frames.rs`、`dom_js/src/engine.rs` |
+| `CreateNewWindowReply::Ignored` | `window.open` 回 `null` | `protocol/src/renderer.rs` |
+| 同一個 process 裡跨源的 `Window`、`Location` | instance template 上的 access check 和具名、編號的 interceptor；`may_access` 比兩個 context 的 security token；允許的成員：`window`、`self`、`location`（讀和設）、`close`、`closed`、`focus`、`blur`、`frames`、`length`、`top`、`opener`、`parent`、`postMessage`，`Location` 只有設 `href` 和 `replace`；`then` 等回 `undefined`，其他丟 `SecurityError` | `dom_js/src/cross_origin.rs`、`dom_js/src/templates.rs`、`bindings/src/isolate_state.rs` |
+| WindowProxy 的身分 | 同一個 process 的導覽保留（`detach_global`，新的 context 用舊的 proxy）；`swap_local_to_remote` 把 realm 丟掉，`swap_remote_to_local` 建新的 proxy：互換時不保留 | `dom_js/src/engine.rs`、`dom_js/src/window.rs`、`dom_js/src/frames.rs` |
+| `window.postMessage` | 先序列化、記下 incumbent 的 window；`targetOrigin` 不合就靜靜丟掉（port 已經送走）；`Cx::post_window_message` 排進目標的 posted message 佇列；`PostedMessage::source` 是 `Member<Window>` | `dom_api/src/message.rs`、`dom/src/message.rs` |
+| `SerializedMessage` | `bytes`、`transferred`（不透明的，V8 的 backing store）、`ports: Vec<PortEnd>`、`agent_cluster`；沒有序列化 | `dom/src/message.rs` |
+| `MessagePort` 的 pipe | `PortEnd { pipe: Arc<Pipe>, side }`，`Pipe` 是一把鎖底下的兩端；每一端記著它在哪條 thread、怎麼叫醒它（closure）。送到同一個 renderer 的別的 window 或 worker 時換 home | `dom/src/message_pipe.rs`、`dom/src/message.rs` |
+| `RemoteFrame` 的表 | `token`、`devtools_token`、`page`、`local_root`、`parent`、`owner`、`is_main_frame`、`replication`（名字、origin、sandbox）、`surface_id`、`crashed`；純 Rust 的記錄，沒有 V8 的物件，script 不讀複製來的 origin | `dom_js/src/frames.rs` |
+| `<iframe>` 的 `load` | 子 window 的 `load` 之後在 owner 上觸發，再檢查父頁面能不能完成 | `dom_api/src/lifecycle.rs` 的 `end_load`、`check_parent_completed` |
+| 父頁面的 `load` 等子 frame | `children_loading` 看每個子 content document 的 `frame_navigating` 和 `load_progress`；遠端的不在裡面，所以不等；`navigate_child` 給遠端子 frame 的 begin id 被丟掉 | `dom_api/src/lifecycle.rs`、`dom_js/src/frames.rs` |
+| `<iframe loading>` | 沒有（只有 `<img>` 有） | `dom_api/src/interfaces.rs` |
+| `close()` | 只有最上層、而且是 script 開的或 history 只有一筆時送 `RequestClose` | `dom_api/src/frame.rs`、`renderer/src/render_thread/documents.rs` |
+| `focus()`、`blur()` | `focus()` 只在同一棵樹裡換 focused frame，不告訴 host；`blur()` 不做事 | `dom_api/src/focus.rs` |
+| 別的 window 的 `location` | fragment 以外的經過目標的 `FrameClient` 變成 `BeginNavigation { frame: Local(target), initiator }`；initiator 不是 local frame 時靜靜丟掉 | `dom_api/src/location.rs`、`dom_js/src/frames.rs` |
+
+### Browser 和協定
+
+| 項目 | 現在 | 在哪裡 |
+| --- | --- | --- |
+| 遠端 frame 的訊息 | `CreateRemoteFrame`、`SwapLocalToRemote`、`SwapRemoteToLocal`、`DeleteRemoteFrame`、`DidUpdateReplicationState`、`ChildFrameCrashed`、`SetRemoteFrameSurface`，都是 Browser → renderer | `protocol/src/renderer.rs` |
+| `FrameReplicationState` | `name`、`origin`（opaque 或 scheme、host、port）、`sandbox` | 同上 |
+| proxy 的範圍 | `FrameTreeNode::proxies: HashMap<RendererId, RemoteFrameProxy>`。只在兩種時候建：子 frame 在別的 process commit 時，它的祖先（到 root）在那個 process 各一個；frame 搬出一個 renderer 時，在舊的 renderer 留一個。兄弟、遠端 frame 的子孫、別的分頁都沒有 | `browser/src/frame_tree.rs`、`browser/src/web_contents.rs` 的 `create_proxies_for_site_instance` |
+| main frame 換 process | 不留 proxy：舊的 local root 放掉，樹重設 | `browser/src/web_contents.rs` |
+| opener | `WebContents` 沒有 opener 的欄位；`NewWindowParams` 只活到回答為止；shell 的 `openers` 只用來排分頁 | `browser/src/web_contents.rs`、`shell/src/browser_view.rs` |
+| `create_new_window` | `noopener`、process 的鎖不合、COOP 不准時走隔離的路（新的 `BrowsingInstance`，回 `Ignored`）；其他開在 opener 的 `SiteInstance` 裡。`--site-per-process` 下跨網站的 iframe 開的視窗在 iframe 自己的 process | 同上 |
+| 彈出視窗跨網站的導覽 | 留在同一個 `BrowsingInstance`、換 renderer；舊的 local root 放掉，renderer 清掉兩邊的 opener | `browser/src/web_contents.rs`、`browser/src/site_instance.rs` |
+| `BeginNavigation` | `frame: FrameToken`、`initiator: LocalFrameToken`。遠端的目標用 `node_of_remote(sender, token)` 找：送的人有那個 proxy 就接受。Browser 沒有「能不能導覽」和 sandbox 的檢查（只有 `GoToEntryAtOffset` 的最上層導覽那一條） | `browser/src/web_contents.rs` |
+| `DidFinishLoad` | 沒有 frame 的欄位，照 navigation id 記，不檢查是誰送的；沒有訊息告訴父頁面的 renderer 遠端的子 frame 載入完了 | `protocol/src/renderer.rs`、`browser/src/frame_tree.rs` 的 `mark_navigation_loaded`、`has_pending_subframe_loads` |
+| headless 的過渡等待 | main frame 的 `DidFinishLoad` 之後，等到 `has_pending_subframe_loads` 是 false 才要 visual state | `shell/src/headless.rs` |
+| `RequestClose` | 只收 main renderer 送的（看 renderer 的 id） | `browser/src/web_contents.rs` |
+| 訊息的路由 | `Routed { local_root, msg }`；IO thread 處理 fetch、worker、blob、storage、cookie、字型，其他轉到 UI thread；UI thread 的 `RenderProcessHosts::route` 找到 local root；token 對不上的是 bad message、結束 renderer | `protocol/src/control_channel.rs`、`browser/src/render_process_host.rs`、`browser/src/site_instance.rs` |
+| 查找 | 誰裝著 frame X：`FrameTree::renderer_id`、`host`；X 在 renderer R 的 proxy：`proxy(frame, renderer)`；反查：`lookup_local`、`node_of_remote`。都是一個分頁之內的 | `browser/src/frame_tree.rs` |
+| 訊息的大小 | 一則最多 128 MiB、16 個 handle；`BigBuffer` 64 KiB 以上放進共用記憶體，每條通道 64 MiB 的 region | `ipc/src/core/frame.rs`、`protocol/src/big_buffer.rs`、`protocol/src/control_channel.rs` |
+| handle | 只有 Browser 能附（共用記憶體、data pipe 的讀端、唯讀的檔案）；沒有「通道的一端」這種可以傳的東西，沒有 renderer 對 renderer 的通道 | `ipc/src/codec.rs`、`protocol/src/control_channel.rs` |
+| 測試 | `browser/tests/it/site_per_process.rs`（`OopifTab`，每個測試有 in-process 和 multi-process 兩種）、`shell/tests/it/site_per_process.rs`（`OopifTabs`、`render_site_per_process`）、`dom_js/tests/it/remote_frame.rs`；WPT 沒有 `--site-per-process` 的跑法 | |
+
+### rusty_v8 的 fork
+
+沒有綁 `v8::Context::NewRemoteContext` 和 `v8::FunctionTemplate::NewRemoteInstance`（V8 的 header 有：`include/v8-context.h`、`include/v8-template.h`）。V8 的說明：remote context 的 global 不能 detach，要達到同樣的效果由 access check 的 handler 什麼都不回；可以拿它回傳的 global 物件建新的 context。
+
+## Chromium 的對應
+
+| Chromium | 做什麼 | machopo（這份之後） |
+| --- | --- | --- |
+| `content::RenderFrameProxyHost` | Browser 裡一個 frame 在別的 `SiteInstanceGroup` 的代表 | `FrameTreeNode::proxies`（已經有，範圍擴大） |
+| `RenderFrameHostManager::CreateProxiesForSiteInstance`、`CreateProxiesForChildFrame`、`CreateOpenerProxies` | 樹裡的鏡像、opener 的鏈 | `web_contents.rs` 的 `create_proxies_for_site_instance`（擴大）和新的 opener 那一支 |
+| `blink::RemoteFrame`、`RemoteDOMWindow` | renderer 裡不在這個 process 的 frame 和它的 window | `dom_js::Frames` 的 `RemoteFrame`（已經有）、`dom::RemoteWindow`（新的） |
+| `blink::RemoteWindowProxy`（`v8::Context::NewRemoteContext`） | 遠端 window 在 V8 裡的 global proxy | `dom_js` 的遠端 WindowProxy |
+| `V8Window`、`V8Location` 的 cross-origin interceptor | 跨源的成員表 | `dom_js/src/cross_origin.rs`（已經有） |
+| `mojom::RemoteFrameHost::RouteMessageEvent` → `RenderFrameProxyHost::RouteMessageEvent` → `mojom::LocalFrame::PostMessageEvent` | 跨 process 的 `postMessage` | `RouteMessageEvent`、`PostMessageEvent` |
+| `RemoteFrameHost::OpenURL` | 導覽遠端的 frame | `BeginNavigation { frame: Remote(..) }`（已經有） |
+| `RemoteFrameHost::RouteCloseEvent`、`DidFocusFrame` | `close()`、`focus()` | `RouteCloseEvent`、`RouteFocus` |
+| `mojom::RemoteFrame::DidStartLoading`、`DidStopLoading`、`DispatchLoadEventForFrameOwner` | `load` 的接力 | `RemoteFrameLoading` |
+| `FrameTreeNode::opener_`、`RemoteFrameHost::DidChangeOpener`、`RemoteFrame::UpdateOpener` | Browser 記 opener、複製給 proxy | `FrameTreeNode` 的 opener、`DidChangeOpener` |
+| `blink::MessagePortDescriptor`（mojo 的 message pipe） | 跨 process 的 port | port router 的 port id |
+
+Chromium 的 `RouteMessageEvent` 在 Browser 做的事（照我對 `render_frame_proxy_host.cc` 的理解，動手前再對一次原始碼）：確認目標的 frame 還在；`target_origin` 有指定而目標現在的 origin 不合時丟掉；確認來源的 origin 是送的 process 可以代表的（不合是 bad message）；目標的 `SiteInstanceGroup` 還沒有來源的 proxy 時建（連同來源的 opener 鏈）；轉給目標的 `LocalFrame`。renderer 收到之後再比一次 `target_origin`。
+
+## 訊息（草案）
+
+renderer → Browser（`RendererHostMsg`，從來源的 local root 的通道；`Routed` 的 token 是送的 local root，來源的 frame 另外帶）：
+
+| 訊息 | 欄位 | Browser 的核對 |
+| --- | --- | --- |
+| `RouteMessageEvent` | `source: LocalFrameToken`、`target: RemoteFrameToken`、`target_origin: Option<String>`、`message`（bytes、`ArrayBuffer` 的內容、port id、是不是鎖在 agent cluster） | `source` 是送的 renderer 現在的 frame；送的 renderer 有 `target` 這個 proxy；port id 都是它的 |
+| `RouteCloseEvent` | `source`、`target` | 同上；`target` 是最上層；可以關（見下） |
+| `RouteFocus` | `source`、`target` | 同上 |
+| `DidChangeOpener` | `frame: LocalFrameToken`、`opener: Option<FrameToken>` | `frame` 是它的最上層；現在只會是清成沒有 |
+| `BeginNavigation`（已經有） | 不變 | 加上「能不能導覽」 |
+
+Browser → renderer（`RendererMsg`）：
+
+| 訊息 | 欄位 | 給誰 |
+| --- | --- | --- |
+| `PostMessageEvent` | `target: LocalFrameToken`、`source: Option<RemoteFrameToken>`、`source_origin: String`、`target_origin: Option<String>`、`message` | 目標的 local root |
+| `RemoteFrameLoading` | `remote: RemoteFrameToken`、`loading: bool`、`dispatch_load: bool` | 那個 frame 的父 frame 所在的 renderer |
+| `UpdateOpener` | `frame: FrameToken`、`opener: Option<FrameToken>` | 有那個 frame（local 或 proxy）的 renderer |
+| `CreateRemoteFrame`、`CreateLocalRoot`（已經有） | 加 `opener: Option<FrameToken>` | |
+
+`close()` 的核對（Chromium 的 `RenderFrameProxyHost::RouteCloseEvent` 和 HTML 的 `close()`）：目標是最上層的 window，而且（它是 script 開的，或它的 session history 只有一筆），而且送的人碰得到它（有它的 proxy）。sandbox 的 frame 另外看能不能導覽它。
+
+## port router
+
+草案。Browser 的 IO thread 上，每個 profile 一個表：
+
+```text
+PortId（128-bit，Browser 給的）→ Port {
+    peer: PortId,
+    home: At(RendererId) | InTransit | Closed,
+    queue: 還沒交給 home 的訊息（home 是 InTransit 時排著）,
+}
+```
+
+- **匯出**：renderer 把一個 local pipe 的一端送出 process 時，先問 Browser 要一對 port id（或用 Browser 事先給的一批），把要走的那一端記成 `InTransit`、還沒收的訊息交給 router 當它的 `queue`，留下的那一端記成 `At(自己)`；之後留下的那一端的 `postMessage` 是 `PortMessage { port, message }` 送到 IO thread。兩端都在同一個 process 的 pipe 永遠不碰 router。
+- **認領**：帶著 port id 的 `postMessage`（window 的或別的 port 的）送到之後，收的 renderer 建一個 port、送 `ClaimPort { port }`；router 把它記成 `At(那個 renderer)`、把 `queue` 照順序交出去。只有 Browser 把那個 id 交給了這個 renderer（跟著某則訊息）才能認領。
+- **搬家**：已經在 router 裡的一端再被 transfer：renderer 送 `ReleasePort { port }` 連同還沒處理的訊息，router 記回 `InTransit`。另一端不用知道。
+- **關閉**：`ClosePort { port }`，或它的 renderer 不在了（IO thread 知道通道結束）：router 把它記成 `Closed`、通知另一端的 home（`PortPeerClosed`），兩端都 `Closed` 時拿掉。`InTransit` 的 port 跟著的那則訊息沒送到（目標不在了、`target_origin` 不合被丟掉）時，router 當成它關了。
+- **順序**：一端送的訊息經過同一條通道到 IO thread、照收到的順序放進另一端的 `queue` 或直接轉，所以每個方向的順序不變。window 的 `postMessage` 走 UI thread、port 的訊息走 IO thread，兩者之間沒有順序的保證：HTML 也沒有要求（不同的 task source）；但「port 跟著 window 的訊息過去」和「之後送到那個 port 的訊息」有先後：認領之前到的排在 `queue` 裡。
+- **worker**：dedicated worker 的 port 在它的 renderer 裡照舊換 home；要出 process 時由它的 renderer 的 IO 那一側匯出。
+- 上限：每個 port 的 `queue` 的總大小有上限（待定，超過時當成壞訊息還是丟掉，動手時決定），防止 renderer 往一個沒人收的 port 灌資料。
+
+為什麼不照 mojo 留轉送的代理：mojo 沒有中心，port 搬家時舊的位置要留一個 proxy 轉送、再用 `ObserveProxy` 一路通知收掉；machopo 的訊息本來就經過 Browser，搬家只是改表裡的一格。
+
+## 待決定事項的比較
+
+### 2. 遠端 window 在 V8 裡怎麼做
+
+| | A：remote context | B：假的 realm | C：普通的物件 |
+| --- | --- | --- | --- |
+| 做法 | `NewRemoteContext` 給 global proxy，`NewRemoteInstance` 給 `Location` | 每個遠端 window 一個真的 context、一個空的 `dom::Window` 和文件，security token 給沒人有的 | `ObjectTemplate` 的實例加具名、編號的 interceptor |
+| WindowProxy 的身分（local 和 remote 互換） | 保留：proxy 物件可以交給 remote context，也可以從它建 context | 保留（照現在導覽的做法） | 不保留：互換之後之前拿著的參照是另一個物件 |
+| 每個遠端 window 的成本 | 一個 proxy 物件 | 一個 context（內建物件、global）加一份空的 DOM | 一個物件 |
+| 現有的 interceptor | 直接用（access check 一律不過） | 直接用（token 永遠不合） | 要另外接（沒有 access check，每個成員自己擋） |
+| 風險 | fork 多兩個綁定、一次 release；V8 這條路 Chrome 天天在走 | 「不在這裡的 window」有一份真的 `Window`：拿 window 的程式會把它當成真的；token 弄錯就變成可以存取 | `window.frames[0] === iframe.contentWindow` 之類的身分測試、`instanceof`、`toString` 都要自己補 |
+| Chromium | 是 | 否 | 否 |
+
+### 3. proxy 的範圍
+
+`window.length`、`frames[i]`、具名查找是同步的成員，renderer 回答時不能問 Browser，所以每個 process 都要先有整棵樹的形狀和名字。「只補祖先和兄弟」在兩層以上的巢狀（`top.frames[1].frames[0]`）就不夠；按需補做不到同步。成本是 proxy 的個數（frame 數 × process 數）和每次加、拿掉 frame 時多送幾則訊息，Chromium 就是這樣付的。
+
+### 4. `postMessage` 的路徑
+
+| | A：UI thread，origin 由 Browser 填 | B：UI thread，renderer 帶 origin、Browser 驗 | C：IO thread |
+| --- | --- | --- | --- |
+| 來源的 origin | Browser 記的最後 commit 的 origin，renderer 說不了謊 | renderer 說的；Browser 要有「這個 process 可不可以代表這個 origin」的表 | 同 A 或 B |
+| 和 commit 的先後 | renderer 先送 `DidCommitNavigation`、新文件的 script 才跑，同一條通道上順序一致 | 一樣 | frame tree 在 UI thread，IO thread 要另外有一份、還要和 commit 對齊 |
+| 延遲 | 一次 UI thread 的 task | 一樣 | 少一次 thread 之間的轉手 |
+| Chromium | 路徑一樣；origin 是 renderer 帶、Browser 驗 | 是 | 否（`RouteMessageEvent` 在 UI thread） |
+
+### 5. 跨 renderer 的 `MessagePort`
+
+| | A：IO thread 的 router | B：renderer 直連 | C：這份不做 |
+| --- | --- | --- | --- |
+| 要新做的 | router、五則訊息、local pipe 的匯出 | `ipc` 能傳通道的一端、renderer 之間的通道、sandbox 裡允許它、mojo 那一套 port 的轉送和收掉 | 無 |
+| 每則訊息 | 兩次 IPC（renderer → Browser → renderer） | 一次 | — |
+| 不可信的 renderer | 只和 Browser 說話，核對集中在一處 | 直接對另一個 renderer 送 bytes：對方的解碼成為攻擊面 | — |
+| 結果 | port 到哪裡都能用 | 一樣，高頻率時較快 | 跨網站的 iframe 收到的 port 不能用：用 `MessageChannel` 的嵌入元件壞掉 |
+
+### 6. `load` 的接力
+
+B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網站的 iframe 載入完之前觸發：`--site-per-process` 開和關時頁面看到的順序不同，WPT 和頁面裡等 `load` 之後量 iframe、截圖的程式都會受影響，headless 的過渡等待也拿不掉。
+
+沒有逾時的理由：等待由 Browser 知道的事件結束（載入完、失敗後的錯誤頁、導覽被取消、crash、frame 被拿掉、它的 process 不在了），每一種 Browser 都已經在處理（`has_pending_subframe_loads` 用的就是這些狀態）；同一個 process 的子 frame 也是等到它載入完為止。加逾時會讓慢的 iframe 在兩種模式下行為不同。
+
+### 7. flag
+
+預設模式下會碰到這份的只有一種情況：最上層的頁面換 process（跨網站的導覽）之後和有 opener 關係的頁面的連結。B 的好處是 OAuth 的彈出視窗在預設模式就能用；代價是 main frame 的 proxy、opener 的鏈、`postMessage` 的路由都在預設模式生效，沒有 flag 擋著，出問題時影響每個使用者，而且和路線圖「`T1` 驗收完才切」的決定不同。
+
+## WPT
+
+在 `--site-per-process` 下才分到不同 process 的是 `not-web-platform.test`（`get-host-info` 的 `NOTSAMESITE`）；`www1.web-platform.test` 這類只是不同 origin、同一個 process。清單裡的 `webmessaging/`、`html/browsers/windows/`、`html/cross-origin-opener-policy/` 有 15 個檔案用到跨網站的 host。要看的目錄：
+
+- `webmessaging/`（清單裡已經有 48 行）；
+- `html/browsers/windows/`、`html/browsers/the-windowproxy-exotic-object/`、`html/browsers/origin/cross-origin-objects/`（後兩個還不在清單裡，不用 flag 也可以先加）；
+- `html/cross-origin-opener-policy/` 的 `popup-*-with-cross-origin`（預期「preserved」的那幾種要有 opener）；
+- `html/browsers/browsing-the-web/` 裡等 iframe `load` 的。
+
+## 風險
+
+- **身分的互換**：V8 說 remote context 的 global 可以拿來建 context；反方向（把一個 detach 過的 global proxy 交給 `NewRemoteContext`）要在第 1 段一開始用一個小測試確認，不行的話 local → remote 那個方向的身分保不住（Blink 是保得住的，用的是同一組 API）。
+- **`dom` 裡 window 的兩種型別**：改的地方多（`source`、`opener`、`parent`、`top`、`frames`、具名查找），第 1 段先把型別改完，之後各段才不會到處補。
+- **router 的狀態機**：搬家和 crash 交錯的情況用模型測試（`ipc` 已經有的那一類）或 fuzz 守。
+- **和 `I1`、`I2` 的衝突**：`protocol/src/renderer.rs`、`browser/src/web_contents.rs`、`renderer/src/render_thread.rs` 兩邊都會加訊息和處理；每段 merge 前 rebase，`focus()` 的分工先講好。
