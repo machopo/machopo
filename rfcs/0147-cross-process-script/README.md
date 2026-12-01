@@ -175,7 +175,7 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 
 逐條確認之後搬到「已決定的事項」（編號不變）。每條先列 2026-12-01 的看法。
 
-2. **遠端 window 在 V8 裡怎麼做**。看法：A，V8 的 remote context（`NewRemoteContext`、`NewRemoteInstance`），fork 再綁兩個 API、發 release，和 Blink 一樣，身分保得住。B：每個遠端 window 一個假的 realm（不改 fork；每個多一個 context 和空的 DOM）。C：普通的物件加 interceptor（不改 fork；身分保不住）。
+2. **遠端 window 在 V8 裡怎麼做**。看法：A，V8 的 remote context（`NewRemoteContext`、`NewRemoteInstance`），fork 再綁兩個 API、發 release，和 Blink 一樣，身分保得住（2026-12-01 用暫時的綁定驗證過：local → remote → local 來回都是同一個 proxy 物件，`details.md` 的「remote context 的驗證」）。B：每個遠端 window 一個假的 realm（不改 fork；每個多一個 context 和空的 DOM）。C：普通的物件加 interceptor（不改 fork；身分保不住）。
 3. **proxy 的範圍**。看法：A，Chromium 的規則（樹裡的鏡像、opener 的鏈、訊息的來源按需補）。B：只補用得到的（祖先、兄弟），其他按需：`length` 和 `frames[i]` 是同步的，按需做不到完整。
 4. **`postMessage` 的路徑和來源的 origin**。看法：A，經過 Browser 的 UI thread，來源的 origin 由 Browser 填，`target_origin` 兩邊都比。B：信 renderer 說的 origin、Browser 只驗證（Chromium 的做法）。C：走 IO thread（快，但 frame tree 在 UI thread）。
 5. **跨 renderer 的 `MessagePort`**。看法：A，Browser 的 IO thread 上的 router（中心記著每個 port 在哪裡）。B：renderer 之間直接連（mojo 的做法；`ipc` 和 sandbox 都要大改）。C：這份不做，port 送到別的 process 時是 `DataCloneError`，另開 RFC。

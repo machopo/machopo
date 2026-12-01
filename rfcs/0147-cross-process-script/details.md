@@ -162,6 +162,23 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 
 預設模式下會碰到這份的只有一種情況：最上層的頁面換 process（跨網站的導覽）之後和有 opener 關係的頁面的連結。B 的好處是 OAuth 的彈出視窗在預設模式就能用；代價是 main frame 的 proxy、opener 的鏈、`postMessage` 的路由都在預設模式生效，沒有 flag 擋著，出問題時影響每個使用者，而且和路線圖「`T1` 驗收完才切」的決定不同。
 
+## remote context 的驗證
+
+2026-12-01，Linux（Fedora 45，x86_64），V8 152（fork 的 `c01e88b` 加上暫時的兩個綁定，本機 `ci.py v8` 編的，沒有 commit、沒有發 release）。一個暫時的 `bindings` 測試：global 的 template 有 access check（一律拒絕）和一個回答 `intercepted:<名字>` 的具名 getter，另一個 context 拿著那個 global proxy（`w`）。
+
+| 步驟 | 結果 |
+| --- | --- |
+| local（context A 的 global），從另一個 context 讀 `w.x` | `intercepted:x`（security token 不同，走 handler） |
+| local → remote：`NewRemoteContext(template, global_object = A 的 proxy)` | 回傳的就是原本的 proxy（`strict_equals`，script 裡 `w === w2`）；不用先 `DetachGlobal`（V8 自己 detach） |
+| 讀 remote 的 `w.x` | `intercepted:x`；`typeof w` 是 `object`，`String(w)` 丟 `TypeError: no access`（`Symbol.toPrimitive` 這類要由 handler 回答，現有的 `cross_origin.rs` 已經處理） |
+| remote → local：`Context::New(global_template, global_object = 那個 proxy)` | 新 context 的 global 還是同一個 proxy；新的 realm 能跑、是空的（舊 realm 的 `x` 不在） |
+| 從另一個 context 讀 local 的 `w.y` | token 不同時 `intercepted:y`，設成相同的 token 之後是 `5`（真的是那個 realm 的 global） |
+| 再 local → remote | 還是同一個 proxy；token 相同也走 handler（remote 沒有 context，一律不過 access check） |
+| 一開始就是 remote（不給 `global_object`），再 → local | 同一個 proxy |
+| `FunctionTemplate::NewRemoteInstance`（`Location` 用的） | 讀成員走 handler（`intercepted:href`） |
+
+結論：A 的做法成立，WindowProxy 的身分在 local 和 remote 之間來回都保得住，access check 的 handler 在兩種狀態下是同一組。綁定是 `binding.cc` 的兩個 glue（各一個呼叫）和 Rust 的兩個包裝，約 50 行。
+
 ## WPT
 
 在 `--site-per-process` 下才分到不同 process 的是 `not-web-platform.test`（`get-host-info` 的 `NOTSAMESITE`）；`www1.web-platform.test` 這類只是不同 origin、同一個 process。清單裡的 `webmessaging/`、`html/browsers/windows/`、`html/cross-origin-opener-policy/` 有 15 個檔案用到跨網站的 host。要看的目錄：
@@ -173,7 +190,7 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 
 ## 風險
 
-- **身分的互換**：V8 說 remote context 的 global 可以拿來建 context；反方向（把一個 detach 過的 global proxy 交給 `NewRemoteContext`）要在第 1 段一開始用一個小測試確認，不行的話 local → remote 那個方向的身分保不住（Blink 是保得住的，用的是同一組 API）。
+- **身分的互換**：2026-12-01 驗證過，見下面的「remote context 的驗證」。
 - **`dom` 裡 window 的兩種型別**：改的地方多（`source`、`opener`、`parent`、`top`、`frames`、具名查找），第 1 段先把型別改完，之後各段才不會到處補。
 - **router 的狀態機**：搬家和 crash 交錯的情況用模型測試（`ipc` 已經有的那一類）或 fuzz 守。
 - **和 `I1`、`I2` 的衝突**：`protocol/src/renderer.rs`、`browser/src/web_contents.rs`、`renderer/src/render_thread.rs` 兩邊都會加訊息和處理；每段 merge 前 rebase，`focus()` 的分工先講好。
