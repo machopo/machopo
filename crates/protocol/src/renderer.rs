@@ -302,8 +302,12 @@ pub enum RendererMsg {
         visual_properties: VisualProperties,
         /// Whether the page starts hidden (`WasHidden`).
         hidden: bool,
-        /// Whether the widget starts with system focus (`SetFocus`).
+        /// Whether the page starts with system focus (`SetFocus`).
         focused: bool,
+        /// Whether this local root starts as the tab's focused frame
+        /// (`SetFocusedFrame`): `true` for the main frame (or a newly committed
+        /// focused subframe) and `false` for newly created unfocused OOPIFs.
+        is_focused_frame: bool,
     },
     /// Destroys a local root widget in this renderer process while the
     /// process stays alive for other local roots. Process-level
@@ -692,6 +696,10 @@ pub enum RendererMsg {
     /// not, its tab was selected or not, the address field let go of the
     /// keys or took them. The renderer starts without it.
     SetFocus(bool),
+    /// `content::FrameTree::SetFocusedFrame` / `blink::FocusController::SetFocusedFrame`:
+    /// updates how the tab's single authoritative focused frame relates to this
+    /// local root's subtree (`Local`, `Remote` ancestor proxy, or `Elsewhere`).
+    SetFocusedFrame { target: FocusedFrameTarget },
     /// `blink.mojom.LocalFrame::SetInitialFocus`: Tab from the browser's
     /// toolbar moved into the page: its first focusable element takes the
     /// focus (its last, with Shift+Tab, `reverse`).
@@ -718,6 +726,19 @@ pub enum RendererMsg {
     /// ends itself abnormally as soon as it reads this. One that is the
     /// browser's threads can't, and isn't sent it.
     Crash,
+}
+
+/// How the tab's authoritative focused frame relates to a local root's
+/// subtree (`RendererMsg::SetFocusedFrame`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FocusedFrameTarget {
+    /// The focused frame is this local frame inside the receiving local root.
+    Local(crate::LocalFrameToken),
+    /// The focused frame is a descendant of this remote child proxy owned by
+    /// the receiving local root.
+    Remote(crate::RemoteFrameToken),
+    /// The focused frame is outside the receiving local root's subtree.
+    Elsewhere,
 }
 
 /// A `<select>`'s dropdown, as the renderer asks the browser to show it
@@ -1175,6 +1196,18 @@ pub enum RendererHostMsg {
     /// past its first): the browser takes the focus back.
     TakeFocus {
         reverse: bool,
+    },
+    /// `LocalFrameHost::DidFocusFrame`: a local frame inside this local root
+    /// took focus (from an uncanceled `mousedown`, `element.focus()`,
+    /// `window.focus()`, `autofocus`, or selection focusing an editing host).
+    DidFocusFrame {
+        frame: crate::LocalFrameToken,
+    },
+    /// Parent frame focused a remote `<iframe>` element (`iframe.focus()` or
+    /// clicking its border): asks the browser to move the tab's focused frame
+    /// to the remote child represented by `target`.
+    FocusRemoteFrame {
+        target: crate::RemoteFrameToken,
     },
     /// `HandleInputEvent`'s callback: the renderer has handled an input
     /// event. What it sent because of the event (a same-document

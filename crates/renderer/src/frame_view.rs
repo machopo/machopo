@@ -1394,6 +1394,9 @@ impl FrameView {
         let page = cx
             .window_of(document)
             .is_some_and(|window| cx.page_focused(window));
+        // Blink's `FrameSelection::FrameIsFocusedAndActive`: active selection
+        // colors and caret appear only in the focused frame of a focused page.
+        let frame_focused = page && cx.is_focused_frame_document(document);
         let mut selected = HashMap::new();
         let mut caret = None;
         let control = cx
@@ -1401,19 +1404,16 @@ impl FrameView {
             .filter(|control| cx.selection_applies(*control));
         if control.is_none() {
             // The document's selection, in the active colors in the
-            // focused frame of a page with the focus (Blink's
-            // `FrameSelection::FrameIsFocusedAndActive`), and its caret
+            // focused frame of a page with the focus, and its caret
             // there only.
-            let active =
-                page && dom::NodeRef::ptr_eq(cx.focused_frame(cx.top_document(document)), document);
             crate::selection::add_document(
                 cx,
                 document,
-                active,
+                frame_focused,
                 &|node| box_tree.is_rendered(node),
                 &mut selected,
             );
-            if active {
+            if frame_focused {
                 caret = crate::selection::caret(cx, token, document, box_tree, text);
             }
         }
@@ -1427,11 +1427,11 @@ impl FrameView {
                         cx.node_id(node),
                         paint::TextSelection {
                             range: selection.start..selection.end,
-                            active: page,
+                            active: frame_focused,
                         },
                     );
                 }
-            } else if page
+            } else if frame_focused
                 && cx
                     .attribute_value_by_id(control, dom::names::local::READONLY)
                     .is_none()
@@ -1475,8 +1475,7 @@ impl FrameView {
         let mut selected = HashMap::new();
         if let Some(box_tree) = self.box_tree.as_ref() {
             let document = self.document.get(cx.gc);
-            let active =
-                page && dom::NodeRef::ptr_eq(cx.focused_frame(cx.top_document(document)), document);
+            let active = page && cx.is_focused_frame_document(document);
             crate::selection::add_document(
                 cx,
                 document,
@@ -5361,5 +5360,96 @@ mod tests {
         assert!(panicked.is_err());
         let ok = shared_b.with_both(|_token, _text| true);
         assert!(ok);
+    }
+
+    /// Active selection colors and caret rendering require both `page_focused`
+    /// and `FocusedFrameState::Local(document)` (`FrameIsFocusedAndActive`);
+    /// transitioning the local root to `Elsewhere` or `Remote` hides the caret
+    /// and downgrades selection to inactive while preserving the DOM range.
+    #[test]
+    fn selection_active_and_caret_require_focused_frame_state_local() {
+        let mut page = Anchoring::new(
+            "<div id=ed contenteditable>hello</div><p id=p>world</p><iframe id=f></iframe>",
+        );
+        let ed_id = page.ids["ed"];
+        let p_id = page.ids["p"];
+        let iframe_id = page.ids["f"];
+
+        let update_selection = |page: &mut Anchoring| {
+            page.lay_out();
+            let Anchoring {
+                token,
+                text,
+                view,
+                dom,
+                ..
+            } = page;
+            dom.mutate(|cx| {
+                view.update_selection_and_caret(cx, token, text);
+            });
+        };
+
+        // Attach a focused window and place a collapsed caret in `ed`.
+        page.dom.mutate(|cx| {
+            let doc = page.view.document().get(cx.gc);
+            let win = cx.create_window(doc);
+            cx.set_page_focused(win, true);
+            let ed = cx.node_by_id(ed_id).unwrap();
+            let text = cx.first_child(ed).unwrap();
+            cx.set_focused_element(doc, Some(ed), false);
+            let selection = cx.document_selection(doc);
+            let range = cx.create_range((text, 2), (text, 2));
+            cx.set_selection(selection, Some(range), false);
+        });
+        update_selection(&mut page);
+        assert!(
+            page.view.has_caret(),
+            "Local focused document shows caret in contenteditable"
+        );
+
+        // Moving focused frame state to Elsewhere hides the caret even while page_focused == true.
+        page.dom.mutate(|cx| {
+            let doc = page.view.document().get(cx.gc);
+            cx.set_focused_frame_elsewhere(doc);
+        });
+        update_selection(&mut page);
+        assert!(
+            !page.view.has_caret(),
+            "Elsewhere local root must not paint a caret"
+        );
+
+        // Moving to Remote(iframe) also hides the caret and paints non-collapsed
+        // document selection in inactive colors without clearing the selection range.
+        page.dom.mutate(|cx| {
+            let doc = page.view.document().get(cx.gc);
+            let p = cx.node_by_id(p_id).unwrap();
+            let p_text = cx.first_child(p).unwrap();
+            let iframe = cx.node_by_id(iframe_id).unwrap();
+            cx.set_focused_element(doc, None, false);
+            let selection = cx.document_selection(doc);
+            let range = cx.create_range((p_text, 0), (p_text, 5));
+            cx.set_selection(selection, Some(range), false);
+            cx.set_remote_frame(iframe, true);
+            cx.set_focused_frame_remote(doc, iframe);
+        });
+        update_selection(&mut page);
+        assert!(!page.view.has_caret());
+        assert_eq!(page.view.selected.len(), 1);
+        assert!(
+            page.view.selected.values().all(|s| !s.active),
+            "Remote local root selection must be painted inactive"
+        );
+
+        // Restoring Local(doc) upgrades the preserved selection back to active!
+        page.dom.mutate(|cx| {
+            let doc = page.view.document().get(cx.gc);
+            cx.set_focused_frame(doc, doc);
+        });
+        update_selection(&mut page);
+        assert_eq!(page.view.selected.len(), 1);
+        assert!(
+            page.view.selected.values().all(|s| s.active),
+            "Restoring Local focused frame upgrades preserved selection to active"
+        );
     }
 }

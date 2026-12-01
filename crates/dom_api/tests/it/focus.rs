@@ -1211,3 +1211,248 @@ fn a_shadow_roots_active_element() {
     assert_eq!(shadow_active(&mut page), "DIV");
     assert_eq!(active(&mut page), "DIV", "the host, for the document");
 }
+
+/// Three-state `FocusedFrameState` (`Local`, `Remote`, `Elsewhere`) on a local
+/// root: `set_focused_frame_{remote,elsewhere,local}`, `init_focused_frame_*`,
+/// `hasFocus()`, `activeElement`, OS `set_page_focused` event filtering,
+/// `iframe.focus()` on remote `<iframe>`, `focus_fixup`, `autofocus`, and
+/// stale `handle_key` dropping.
+#[test]
+fn focused_frame_three_state_remote_and_elsewhere() {
+    let mut page = focus_page(true);
+    let iframe = page.dom.mutate(|cx| {
+        let iframe = cx.create_element(page.document.get(cx.gc), dom::QualName::html("iframe"));
+        cx.append_child(page.body.get(cx.gc), iframe).unwrap();
+        cx.set_remote_frame(iframe, true);
+        Rc::new(cx.root(iframe))
+    });
+    let iframe_id = id(&page.dom, &iframe);
+    let doc_id = id(&page.dom, &page.document);
+    fake(&page.dom, |fake| {
+        fake.boxes
+            .insert(iframe_id, crate::geometry::block_box(iframe_id));
+    });
+    let has_focus = |page: &mut Page| match crate::call(
+        &mut page.dom,
+        &page.document,
+        "Document",
+        "hasFocus",
+        MemberKind::Method,
+        &[],
+    ) {
+        Ok(Ret::Bool(focused)) => focused,
+        other => panic!("{other:?}"),
+    };
+    let take_host_log = |page: &Page| -> Vec<(&'static str, dom::NodeId)> {
+        page.dom.1.focus_host_log.borrow_mut().drain(..).collect()
+    };
+
+    // Initially Local(document), page focused -> hasFocus() is true.
+    let a = page.a.clone();
+    focus(&mut page, &a, vec![]);
+    events(&page);
+    take_host_log(&page);
+    assert!(has_focus(&mut page));
+    assert!(
+        page.dom
+            .read(|cx| cx.is_focused_frame_document(page.document.get(cx.gc)))
+    );
+
+    // 1. Browser moves focus to remote child iframe: blurs `a` and window,
+    //    sets activeElement === IFRAME and :focus-within silently, keeps hasFocus() true.
+    let top = page.document.clone();
+    with_host(&page.dom, |host| {
+        dom_api::set_focused_frame_remote(host, &top, &iframe);
+    });
+    assert_eq!(
+        events(&page),
+        [
+            "blur DIV",
+            "focusout DIV",
+            "DOMFocusOut DIV",
+            "blur #window",
+        ]
+    );
+    assert!(
+        take_host_log(&page).is_empty(),
+        "browser-driven SetFocusedFrame must not echo DidFocusFrame"
+    );
+    assert_eq!(active(&mut page), "IFRAME");
+    assert_eq!(states(&page, &iframe), (true, true, false));
+    assert!(has_focus(&mut page));
+    assert!(
+        !page
+            .dom
+            .read(|cx| cx.is_focused_frame_document(page.document.get(cx.gc)))
+    );
+
+    // While in Remote, OS set_page_focused toggles hasFocus() WITHOUT firing
+    // any focus/blur events on this non-focused local root.
+    let window = page.window.clone();
+    with_host(&page.dom, |host| {
+        dom_api::set_page_focused(host, &window, false);
+    });
+    assert!(
+        events(&page).is_empty(),
+        "Remote root must not fire blur on OS blur"
+    );
+    assert!(!has_focus(&mut page));
+    with_host(&page.dom, |host| {
+        dom_api::set_page_focused(host, &window, true);
+    });
+    assert!(
+        events(&page).is_empty(),
+        "Remote root must not fire focus on OS focus"
+    );
+    assert!(has_focus(&mut page));
+
+    // Focus fixup preserves a visible remote `<iframe>`.
+    with_host(&page.dom, |host| dom_api::focus_fixup(host, &top));
+    assert_eq!(active(&mut page), "IFRAME");
+    assert!(take_host_log(&page).is_empty());
+
+    // Calling `iframe.focus()` while already in Remote still notifies the host
+    // (so a parent can pull focus back from a nested remote grandchild to this child).
+    focus(&mut page, &iframe, vec![]);
+    assert_eq!(take_host_log(&page), vec![("remote", iframe_id)]);
+
+    // Stale key event arriving while in Remote must be dropped (not dispatched
+    // to the remote iframe owner element).
+    let mut handler = dom_api::EventHandler::default();
+    listen(
+        &mut page.dom,
+        This::Node(iframe.clone()),
+        "keydown",
+        19,
+        false,
+    );
+    press(&mut page, &mut handler, "x", 0);
+    assert!(
+        page.dom
+            .1
+            .log
+            .borrow_mut()
+            .drain(..)
+            .all(|call| call.callback != 19),
+        "key must not dispatch when local root is Remote"
+    );
+
+    // 2. Browser moves focus to a sibling OOPIF (`Elsewhere`): clears remote
+    //    iframe owner chain silently, hasFocus() becomes false, no duplicate window blur.
+    with_host(&page.dom, |host| {
+        dom_api::set_focused_frame_elsewhere(host, &top);
+    });
+    assert!(events(&page).is_empty());
+    assert_eq!(active(&mut page), "BODY");
+    assert!(!has_focus(&mut page));
+    assert!(
+        !page
+            .dom
+            .read(|cx| cx.is_focused_frame_document(page.document.get(cx.gc)))
+    );
+
+    // While Elsewhere, OS set_page_focused fires no events and hasFocus() stays false.
+    with_host(&page.dom, |host| {
+        dom_api::set_page_focused(host, &window, false);
+        dom_api::set_page_focused(host, &window, true);
+    });
+    assert!(events(&page).is_empty());
+    assert!(!has_focus(&mut page));
+
+    // While Elsewhere, `flush_autofocus_candidates` must NOT steal focus.
+    let auto = page.dom.mutate(|cx| {
+        let input = cx.create_element(page.document.get(cx.gc), dom::QualName::html("input"));
+        cx.set_attribute(input, "autofocus", "");
+        cx.append_child(page.body.get(cx.gc), input).unwrap();
+        cx.add_autofocus_candidate(page.document.get(cx.gc), input);
+        Rc::new(cx.root(input))
+    });
+    let auto_id = id(&page.dom, &auto);
+    fake(&page.dom, |fake| {
+        fake.boxes
+            .insert(auto_id, crate::geometry::block_box(auto_id));
+    });
+    with_host(&page.dom, |host| {
+        dom_api::flush_autofocus_candidates(host, &top);
+    });
+    assert_eq!(active(&mut page), "BODY");
+    assert!(take_host_log(&page).is_empty());
+
+    // 3. Focusing an element locally transitions Elsewhere -> Local(document),
+    //    fires window focus + element focus, and notifies DidFocusFrame.
+    focus(&mut page, &a, vec![]);
+    assert_eq!(
+        events(&page),
+        [
+            "focus #window",
+            "focus DIV",
+            "focusin DIV",
+            "DOMFocusIn DIV"
+        ]
+    );
+    assert_eq!(take_host_log(&page), vec![("local", doc_id)]);
+    assert!(has_focus(&mut page));
+
+    // Calling `iframe.focus()` from Local transitions Local -> Remote(iframe),
+    // blurs `a` + window, sets activeElement === IFRAME synchronously, and calls focus_remote_frame.
+    focus(&mut page, &iframe, vec![]);
+    assert_eq!(
+        events(&page),
+        [
+            "blur DIV",
+            "focusout DIV",
+            "DOMFocusOut DIV",
+            "blur #window",
+        ]
+    );
+    assert_eq!(active(&mut page), "IFRAME");
+    assert_eq!(take_host_log(&page), vec![("remote", iframe_id)]);
+
+    // Removing the remote iframe's box (e.g. display: none) makes focus_fixup
+    // move focus back to this document's viewport and notify DidFocusFrame.
+    fake(&page.dom, |fake| {
+        fake.boxes.remove(&iframe_id);
+    });
+    with_host(&page.dom, |host| dom_api::focus_fixup(host, &top));
+    assert_eq!(active(&mut page), "BODY");
+    assert_eq!(take_host_log(&page), vec![("local", doc_id)]);
+
+    // 4. Browser-driven `set_focused_frame_local` from Elsewhere restores Local
+    //    and fires `window` `focus` WITHOUT echoing `DidFocusFrame`.
+    with_host(&page.dom, |host| {
+        dom_api::set_focused_frame_elsewhere(host, &top);
+    });
+    events(&page);
+    take_host_log(&page);
+    with_host(&page.dom, |host| {
+        dom_api::set_focused_frame_local(host, &top, &top);
+    });
+    assert_eq!(events(&page), ["focus #window"]);
+    assert!(
+        take_host_log(&page).is_empty(),
+        "browser-driven set_focused_frame_local must not echo DidFocusFrame"
+    );
+    assert!(has_focus(&mut page));
+
+    // 5. Silent `init_focused_frame_*` transitions emit zero events.
+    events(&page);
+    page.dom.mutate(|cx| {
+        dom_api::init_focused_frame_elsewhere(cx, page.document.get(cx.gc));
+    });
+    assert!(!has_focus(&mut page));
+    assert!(events(&page).is_empty());
+    page.dom.mutate(|cx| {
+        dom_api::init_focused_frame_remote(cx, page.document.get(cx.gc), iframe.get(cx.gc));
+    });
+    assert_eq!(active(&mut page), "IFRAME");
+    assert!(has_focus(&mut page));
+    assert!(events(&page).is_empty());
+    page.dom.mutate(|cx| {
+        dom_api::init_focused_frame_local(cx, page.document.get(cx.gc), page.document.get(cx.gc));
+    });
+    assert!(
+        page.dom
+            .read(|cx| cx.is_focused_frame_document(page.document.get(cx.gc)))
+    );
+    assert!(events(&page).is_empty());
+}

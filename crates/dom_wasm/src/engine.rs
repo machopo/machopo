@@ -172,6 +172,15 @@ impl ScriptHost for Host<'_> {
         }
     }
 
+    fn did_focus_frame(&mut self, document: &NodeRoot) {
+        let id = self.dom().read(|cx| cx.node_id(document.get(cx.gc)));
+        if let Some(root) = self.roots.iter_mut().find(|r| r.document_id == Some(id))
+            && let Some(client) = root.frame_client.as_mut()
+        {
+            client.did_focus_frame(root.local_token);
+        }
+    }
+
     fn mutate<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
         let layouts: &Layouts = self.layouts;
@@ -1039,6 +1048,54 @@ impl ScriptEngine for WasmEngine {
         };
         dom_api::set_initial_focus(&mut self.host(), &document, reverse);
         self.perform_microtask_checkpoint();
+    }
+
+    fn local_root_set_focused_frame(&mut self, root: FrameId, target: dom_api::FocusedFrameTarget) {
+        let Some((local_token, document)) = self
+            .root(root)
+            .and_then(|r| Some((r.local_token, r.document.clone()?)))
+        else {
+            return;
+        };
+        if target == dom_api::FocusedFrameTarget::Local(local_token) {
+            dom_api::set_focused_frame_local(&mut self.host(), &document, &document);
+        } else {
+            dom_api::set_focused_frame_elsewhere(&mut self.host(), &document);
+        }
+        self.perform_microtask_checkpoint();
+    }
+
+    fn local_root_init_focused_frame(
+        &mut self,
+        root: FrameId,
+        target: dom_api::FocusedFrameTarget,
+    ) {
+        let Some((local_token, document)) = self
+            .root(root)
+            .and_then(|r| Some((r.local_token, r.document.clone()?)))
+        else {
+            return;
+        };
+        self.dom().mutate(|cx| {
+            let doc = document.get(cx.gc);
+            if target == dom_api::FocusedFrameTarget::Local(local_token) {
+                dom_api::init_focused_frame_local(cx, doc, doc);
+            } else {
+                dom_api::init_focused_frame_elsewhere(cx, doc);
+            }
+        });
+    }
+
+    fn local_root_is_locally_focused(&mut self, root: FrameId) -> bool {
+        let Some(document) = self.root_document(root) else {
+            return false;
+        };
+        self.dom().read(|cx| {
+            matches!(
+                cx.focused_frame_state(document.get(cx.gc)),
+                dom::FocusedFrameState::Local(_)
+            )
+        })
     }
 
     fn local_root_popup_menu_closed(

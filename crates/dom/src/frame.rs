@@ -166,6 +166,23 @@ pub enum FrameNavigation {
     Close,
 }
 
+pub(crate) const FOCUSED_FRAME_LOCAL: u8 = 0;
+pub(crate) const FOCUSED_FRAME_REMOTE: u8 = 1;
+pub(crate) const FOCUSED_FRAME_ELSEWHERE: u8 = 2;
+
+/// How the tab's authoritative focused frame relates to a local root's
+/// document tree (Blink's `FocusController::FocusedFrame`).
+#[derive(Debug, Clone, Copy)]
+pub enum FocusedFrameState<'gc> {
+    /// A local document inside this local root's subtree is the focused frame.
+    Local(NodeRef<'gc>),
+    /// The focused frame is a descendant of the remote `<iframe>` element
+    /// `owner` in this local root's subtree.
+    Remote(NodeRef<'gc>),
+    /// The focused frame lives outside this local root's subtree.
+    Elsewhere,
+}
+
 impl<'gc> Cx<'_, 'gc> {
     /// Whether `node` is an HTML `<iframe>`.
     pub fn is_iframe(&self, node: NodeRef<'gc>) -> bool {
@@ -624,22 +641,95 @@ impl<'gc> Cx<'_, 'gc> {
         at
     }
 
+    /// How the tab's focused frame relates to `top`'s local document tree
+    /// (Blink's `FocusController::FocusedFrame`).
+    pub fn focused_frame_state(&self, top: NodeRef<'gc>) -> FocusedFrameState<'gc> {
+        let Some(data) = self.document_data(top) else {
+            return FocusedFrameState::Local(top);
+        };
+        let data = data.into_ref();
+        match data.focused_frame_kind.get() {
+            FOCUSED_FRAME_REMOTE => data
+                .focused_frame
+                .get(self.gc)
+                .filter(|&owner| {
+                    self.is_remote_frame(owner)
+                        && self.is_connected(owner)
+                        && Gc::ptr_eq(self.top_document(self.document_of(owner)), top)
+                })
+                .map_or(FocusedFrameState::Elsewhere, FocusedFrameState::Remote),
+            FOCUSED_FRAME_ELSEWHERE => FocusedFrameState::Elsewhere,
+            _ => {
+                // One discarded, or navigated from, is no iframe's any more.
+                let document = data
+                    .focused_frame
+                    .get(self.gc)
+                    .filter(|&document| Gc::ptr_eq(self.top_document(document), top))
+                    .unwrap_or(top);
+                FocusedFrameState::Local(document)
+            }
+        }
+    }
+
     /// The document of the focused frame of `top`'s frame tree (Blink's
     /// `FocusController::FocusedFrame`): the one set last if a frame of the
     /// tree still shows it, else `top`.
     pub fn focused_frame(&self, top: NodeRef<'gc>) -> NodeRef<'gc> {
-        self.document_data(top)
-            .and_then(|data| data.into_ref().focused_frame.get(self.gc))
-            // One discarded, or navigated from, is no iframe's any more.
-            .filter(|&document| Gc::ptr_eq(self.top_document(document), top))
-            .unwrap_or(top)
+        match self.focused_frame_state(top) {
+            FocusedFrameState::Local(document) => document,
+            FocusedFrameState::Remote(_) | FocusedFrameState::Elsewhere => top,
+        }
+    }
+
+    /// Whether `document` itself is the tab's focused frame (false when the
+    /// focused frame is a remote descendant or in another local root).
+    pub fn is_focused_frame_document(&self, document: NodeRef<'gc>) -> bool {
+        let top = self.top_document(document);
+        matches!(
+            self.focused_frame_state(top),
+            FocusedFrameState::Local(focused) if Gc::ptr_eq(focused, document)
+        )
+    }
+
+    /// Whether `document` is the focused frame or an ancestor of it (HTML's
+    /// "has focus steps" focus chain, including remote descendants).
+    pub fn document_in_focus_chain(&self, document: NodeRef<'gc>) -> bool {
+        let top = self.top_document(document);
+        let mut at = match self.focused_frame_state(top) {
+            FocusedFrameState::Local(focused) => Some(focused),
+            FocusedFrameState::Remote(owner) => Some(self.document_of(owner)),
+            FocusedFrameState::Elsewhere => None,
+        };
+        while let Some(doc) = at {
+            if Gc::ptr_eq(doc, document) {
+                return true;
+            }
+            at = self.frame_owner(doc).map(|owner| self.document_of(owner));
+        }
+        false
     }
 
     /// The focused frame of `top`'s frame tree shows `document` now.
     pub fn set_focused_frame(&self, top: NodeRef<'gc>, document: NodeRef<'gc>) {
-        self.ensure_document_data(top)
-            .focused_frame
+        let data = self.ensure_document_data(top);
+        data.focused_frame_kind.set(FOCUSED_FRAME_LOCAL);
+        data.focused_frame
             .set(self.gc, (!Gc::ptr_eq(document, top)).then_some(document));
+    }
+
+    /// The focused frame of the tab is inside the remote `<iframe>` element
+    /// `owner` belonging to `top`'s local tree.
+    pub fn set_focused_frame_remote(&self, top: NodeRef<'gc>, owner: NodeRef<'gc>) {
+        let data = self.ensure_document_data(top);
+        data.focused_frame_kind.set(FOCUSED_FRAME_REMOTE);
+        data.focused_frame.set(self.gc, Some(owner));
+    }
+
+    /// The focused frame of the tab is outside `top`'s local tree.
+    pub fn set_focused_frame_elsewhere(&self, top: NodeRef<'gc>) {
+        let data = self.ensure_document_data(top);
+        data.focused_frame_kind.set(FOCUSED_FRAME_ELSEWHERE);
+        data.focused_frame.set(self.gc, None);
     }
 
     /// `element` is one of `top`'s autofocus candidates, last, unless it

@@ -174,6 +174,18 @@ pub trait FrameClient {
     /// removed, or the document it was in replaced.
     fn frame_detached(&mut self, frame: crate::FrameToken);
 
+    /// Local frame `frame` took focus in this local root (`DidFocusFrame`,
+    /// Blink's `LocalFrameHost::DidFocusFrame`). Nothing by default.
+    fn did_focus_frame(&mut self, frame: crate::LocalFrameToken) {
+        let _ = frame;
+    }
+
+    /// Parent focused remote child `target` (`FocusRemoteFrame`). Nothing by
+    /// default.
+    fn focus_remote_frame(&mut self, target: crate::RemoteFrameToken) {
+        let _ = target;
+    }
+
     /// `frame`'s document (`document`, its loader `loader`: DevTools'
     /// names for it), the top-level frame's if `top`, reached `event` of
     /// HTML's "the end", as it does (Blink's `probe::DomContentLoadedEventFired`,
@@ -616,6 +628,25 @@ impl<'a> EngineLocalRoot<'a> {
     /// Tab from the browser's toolbar into this local root.
     pub fn set_initial_focus(&mut self, reverse: bool) {
         self.engine.local_root_set_initial_focus(self.root, reverse);
+    }
+
+    /// Updates how the tab's authoritative focused frame relates to this local
+    /// root (`RendererMsg::SetFocusedFrame`), firing blur/focus events as
+    /// needed.
+    pub fn set_focused_frame(&mut self, target: crate::FocusedFrameTarget) {
+        self.engine.local_root_set_focused_frame(self.root, target);
+    }
+
+    /// Silently initializes this local root's freshly committed top document
+    /// to `target` without firing transition focus/blur events.
+    pub fn init_focused_frame(&mut self, target: crate::FocusedFrameTarget) {
+        self.engine.local_root_init_focused_frame(self.root, target);
+    }
+
+    /// Whether this local root's top document currently owns local focus
+    /// (`FocusedFrameState::Local`).
+    pub fn is_locally_focused(&mut self) -> bool {
+        self.engine.local_root_is_locally_focused(self.root)
     }
 
     /// Popup menu closed for a `<select>` in this local root.
@@ -1156,6 +1187,34 @@ pub trait ScriptEngine: ParserHost {
     /// Tab from the browser's toolbar into local root `root`
     /// (`set_initial_focus`), then a microtask checkpoint.
     fn local_root_set_initial_focus(&mut self, root: crate::FrameId, reverse: bool);
+
+    /// Updates how the tab's focused frame relates to local root `root`
+    /// (`RendererMsg::SetFocusedFrame`), firing blur/focus events and a
+    /// microtask checkpoint. Nothing by default.
+    fn local_root_set_focused_frame(
+        &mut self,
+        root: crate::FrameId,
+        target: crate::FocusedFrameTarget,
+    ) {
+        let _ = (root, target);
+    }
+
+    /// Silently initializes local root `root`'s freshly committed top document
+    /// to `target` without firing transition events. Nothing by default.
+    fn local_root_init_focused_frame(
+        &mut self,
+        root: crate::FrameId,
+        target: crate::FocusedFrameTarget,
+    ) {
+        let _ = (root, target);
+    }
+
+    /// Whether local root `root`'s top document is currently in
+    /// `FocusedFrameState::Local`. Defaults to `true`.
+    fn local_root_is_locally_focused(&mut self, root: crate::FrameId) -> bool {
+        let _ = root;
+        true
+    }
 
     /// The popup the host showed for `select` (in local root `root`) closed
     /// with `result` (`popup_menu_closed`), then a microtask checkpoint.

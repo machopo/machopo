@@ -14,7 +14,9 @@
 //! `Document::SetFocusedElement`).
 
 use dom::names::{self, NameId, event, local};
-use dom::{EventFlags, NodeKind, NodeRef, NodeRoot, TargetRef, TargetRoot, Window};
+use dom::{
+    EventFlags, FocusedFrameState, NodeKind, NodeRef, NodeRoot, TargetRef, TargetRoot, Window,
+};
 use elise::{Gc, Persistent};
 
 use crate::interfaces::{FocusEventInit, FocusOptions};
@@ -77,6 +79,7 @@ fn supports_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
         && (tabindex(cx, element).is_some()
             || focusable_by_default(cx, element)
             || cx.content_document(element).is_some()
+            || cx.is_remote_frame(element)
             || has_focus_listeners(cx, element))
 }
 
@@ -248,13 +251,16 @@ pub(crate) fn focusing_steps_with<H: ScriptHost>(
     if let Some(child) = child {
         return focusing_steps_with(host, &child, None, visible, selection);
     }
-    let (top, old) = host.read(|cx| {
-        let top = cx.top_document(document.get(cx.gc));
-        (cx.root(top), cx.root(cx.focused_frame(top)))
-    });
-    if !host.read(|cx| Gc::ptr_eq(old.get(cx.gc), document.get(cx.gc))) {
-        change_focused_frame(host, &top, &old, document);
+    if let Some(element) = element
+        && host.read(|cx| cx.is_remote_frame(element.get(cx.gc)))
+    {
+        let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
+        set_focused_frame_remote(host, &top, element);
+        host.focus_remote_frame(element);
+        return true;
     }
+    let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
+    apply_focused_frame_local(host, &top, document, true);
     set_focused_element(host, document, element, visible, selection)
 }
 
@@ -272,67 +278,224 @@ pub(crate) fn window_focus<H: ScriptHost>(
             return None;
         }
         let top = cx.top_document(document);
-        Some((
-            cx.root(top),
-            cx.root(cx.focused_frame(top)),
-            cx.root(document),
-        ))
+        Some((cx.root(top), cx.root(document)))
     });
-    let Some((top, old, new)) = frames else {
+    let Some((top, new)) = frames else {
         return Ok(());
     };
-    if !host.read(|cx| Gc::ptr_eq(old.get(cx.gc), new.get(cx.gc))) {
-        change_focused_frame(host, &top, &old, &new);
-    }
+    apply_focused_frame_local(host, &top, &new, true);
     Ok(())
 }
 
-/// The focused frame of `top`'s tree goes from `old`'s document to
-/// `new`'s (Blink's `FocusController::SetFocusedFrame`): `old`'s focused
-/// element loses the focus (`blur`, `focusout`), the iframes leading to it
-/// stop being their documents' focused elements, and those leading to
-/// `new` become them (no focus events of theirs: the page's
-/// `activeElement` is the iframe, `:focus-within` goes through it); while
-/// the page has the system's focus, `old`'s window gets `blur` and
-/// `new`'s `focus`.
-fn change_focused_frame<H: ScriptHost>(
-    host: &mut H,
-    top: &NodeRoot,
-    old: &NodeRoot,
-    new: &NodeRoot,
+/// Silently initializes `top`'s focused frame state to `Local(document)`
+/// without firing transition events (used when committing a freshly created
+/// document whose local root already knows its initial focus state).
+pub fn init_focused_frame_local<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    top: NodeRef<'gc>,
+    document: NodeRef<'gc>,
 ) {
-    if focused_element(host, old).is_some() {
+    let mut current = cx.frame_owner(document);
+    while let Some(owner) = current {
+        let parent_doc = cx.document_of(owner);
+        cx.set_focused_element(parent_doc, Some(owner), false);
+        current = cx.frame_owner(parent_doc);
+    }
+    cx.set_focused_frame(top, document);
+}
+
+/// Silently initializes `top`'s focused frame state to `Remote(owner)` without
+/// firing transition events.
+pub fn init_focused_frame_remote<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    top: NodeRef<'gc>,
+    owner: NodeRef<'gc>,
+) {
+    let owner_doc = cx.document_of(owner);
+    cx.set_focused_element(owner_doc, Some(owner), false);
+    let mut current = cx.frame_owner(owner_doc);
+    while let Some(ancestor) = current {
+        let parent_doc = cx.document_of(ancestor);
+        cx.set_focused_element(parent_doc, Some(ancestor), false);
+        current = cx.frame_owner(parent_doc);
+    }
+    cx.set_focused_frame_remote(top, owner);
+}
+
+/// Silently initializes `top`'s focused frame state to `Elsewhere` without
+/// firing transition events.
+pub fn init_focused_frame_elsewhere<'gc>(cx: &dom::Cx<'_, 'gc>, top: NodeRef<'gc>) {
+    cx.set_focused_frame_elsewhere(top);
+}
+
+/// Updates `top`'s focused frame state to `Local(document)` as directed by the
+/// browser (`RendererMsg::SetFocusedFrame`), without echoing `DidFocusFrame`.
+pub fn set_focused_frame_local<H: ScriptHost>(host: &mut H, top: &NodeRoot, document: &NodeRoot) {
+    apply_focused_frame_local(host, top, document, false);
+}
+
+/// Updates `top`'s focused frame state to `Remote(owner)` (the tab's focused
+/// frame lives inside the remote `<iframe>` element `owner`): blurs any local
+/// focused element and window in `top`, silently updates ancestor `<iframe>`
+/// `focused_element` pointers so `activeElement` and `:focus-within` follow
+/// `owner`, and does not fire focus events on `owner`.
+pub fn set_focused_frame_remote<H: ScriptHost>(host: &mut H, top: &NodeRoot, owner: &NodeRoot) {
+    let old_local = host.read(|cx| match cx.focused_frame_state(top.get(cx.gc)) {
+        FocusedFrameState::Remote(existing) if Gc::ptr_eq(existing, owner.get(cx.gc)) => Err(()),
+        FocusedFrameState::Local(old) => Ok(Some(cx.root(old))),
+        FocusedFrameState::Remote(_) | FocusedFrameState::Elsewhere => Ok(None),
+    });
+    let Ok(old_local) = old_local else {
+        return;
+    };
+    if let Some(old) = &old_local
+        && focused_element(host, old).is_some()
+    {
         set_focused_element(host, old, None, None, SelectionOnFocus::Restore);
     }
-    host.mutate(|cx| {
-        let (old, new) = (old.get(cx.gc), new.get(cx.gc));
-        for owner in frame_owners(cx, old) {
-            let document = cx.document_of(owner);
-            if cx
-                .focused_element(document)
-                .is_some_and(|focused| Gc::ptr_eq(focused, owner))
-            {
-                cx.set_focused_element(document, None, false);
-            }
-        }
+    let old_window = host.mutate(|cx| {
+        let top = top.get(cx.gc);
+        clear_owner_chain(cx, top);
+        let owner = owner.get(cx.gc);
+        set_remote_owner_chain(cx, owner);
+        cx.set_focused_frame_remote(top, owner);
+        old_local.as_ref().and_then(|old| {
+            cx.window_of(old.get(cx.gc))
+                .filter(|&window| cx.page_focused(window))
+                .map(|window| Persistent::new(cx.gc, window))
+        })
+    });
+    if let Some(window) = old_window {
+        fire_focus_event(host, event::BLUR, &TargetRoot::Window(window), None);
+    }
+}
+
+/// Updates `top`'s focused frame state to `Elsewhere` (the tab's focused frame
+/// is outside `top`'s local subtree): blurs any local focused element and
+/// window in `top` and clears any ancestor `<iframe>` owner chain.
+pub fn set_focused_frame_elsewhere<H: ScriptHost>(host: &mut H, top: &NodeRoot) {
+    let old_local = host.read(|cx| match cx.focused_frame_state(top.get(cx.gc)) {
+        FocusedFrameState::Elsewhere => Err(()),
+        FocusedFrameState::Local(old) => Ok(Some(cx.root(old))),
+        FocusedFrameState::Remote(_) => Ok(None),
+    });
+    let Ok(old_local) = old_local else {
+        return;
+    };
+    if let Some(old) = &old_local
+        && focused_element(host, old).is_some()
+    {
+        set_focused_element(host, old, None, None, SelectionOnFocus::Restore);
+    }
+    let old_window = host.mutate(|cx| {
+        let top = top.get(cx.gc);
+        clear_owner_chain(cx, top);
+        cx.set_focused_frame_elsewhere(top);
+        old_local.as_ref().and_then(|old| {
+            cx.window_of(old.get(cx.gc))
+                .filter(|&window| cx.page_focused(window))
+                .map(|window| Persistent::new(cx.gc, window))
+        })
+    });
+    if let Some(window) = old_window {
+        fire_focus_event(host, event::BLUR, &TargetRoot::Window(window), None);
+    }
+}
+
+/// Moves `top`'s focused frame state to `Local(new)` (Blink's
+/// `FocusController::SetFocusedFrame`): blurs any previous local focused
+/// element and window, updates ancestor `<iframe>` `focused_element` pointers
+/// (no focus events of theirs: the page's `activeElement` is the iframe,
+/// `:focus-within` goes through it), fires `window` `focus` on `new` while the
+/// page has system focus, and reports `DidFocusFrame` when `notify_browser` is
+/// true.
+fn apply_focused_frame_local<H: ScriptHost>(
+    host: &mut H,
+    top: &NodeRoot,
+    new: &NodeRoot,
+    notify_browser: bool,
+) {
+    let old_local = host.read(|cx| match cx.focused_frame_state(top.get(cx.gc)) {
+        FocusedFrameState::Local(old) if Gc::ptr_eq(old, new.get(cx.gc)) => Err(()),
+        FocusedFrameState::Local(old) => Ok(Some(cx.root(old))),
+        FocusedFrameState::Remote(_) | FocusedFrameState::Elsewhere => Ok(None),
+    });
+    let Ok(old_local) = old_local else {
+        return;
+    };
+    if let Some(old) = &old_local
+        && focused_element(host, old).is_some()
+    {
+        set_focused_element(host, old, None, None, SelectionOnFocus::Restore);
+    }
+    let (old_window, new_window, preserved_element) = host.mutate(|cx| {
+        let (top, new) = (top.get(cx.gc), new.get(cx.gc));
+        clear_owner_chain(cx, top);
         for owner in frame_owners(cx, new) {
             cx.set_focused_element(cx.document_of(owner), Some(owner), false);
         }
-        cx.set_focused_frame(top.get(cx.gc), new);
-    });
-    let windows = host.read(|cx| {
-        let window = |document: &NodeRoot| {
-            cx.window_of(document.get(cx.gc))
+        cx.set_focused_frame(top, new);
+        let old_window = old_local.as_ref().and_then(|old| {
+            cx.window_of(old.get(cx.gc))
                 .filter(|&window| cx.page_focused(window))
                 .map(|window| Persistent::new(cx.gc, window))
-        };
-        (window(old), window(new))
+        });
+        let new_window = cx
+            .window_of(new)
+            .filter(|&window| cx.page_focused(window))
+            .map(|window| Persistent::new(cx.gc, window));
+        let preserved = (!notify_browser && new_window.is_some())
+            .then(|| cx.focused_element(new).map(|el| cx.root(el)))
+            .flatten();
+        (old_window, new_window, preserved)
     });
-    if let Some(window) = windows.0 {
+    if let Some(window) = old_window {
         fire_focus_event(host, event::BLUR, &TargetRoot::Window(window), None);
     }
-    if let Some(window) = windows.1 {
+    if let Some(window) = new_window {
         fire_focus_event(host, event::FOCUS, &TargetRoot::Window(window), None);
+        if let Some(element) = preserved_element {
+            let target = TargetRoot::Node(element);
+            for event_type in [event::FOCUS, event::FOCUSIN, event::DOM_FOCUS_IN] {
+                fire_focus_event(host, event_type, &target, None);
+            }
+        }
+    }
+    if notify_browser {
+        host.did_focus_frame(new);
+    }
+}
+
+/// Clears the silent `focused_element` pointers on ancestor `<iframe>` elements
+/// leading to `top`'s previous focused frame (local or remote).
+fn clear_owner_chain<'gc>(cx: &ApiCx<'_, 'gc>, top: NodeRef<'gc>) {
+    let owners = match cx.focused_frame_state(top) {
+        FocusedFrameState::Local(old) => frame_owners(cx, old),
+        FocusedFrameState::Remote(owner) => {
+            let mut owners = vec![owner];
+            owners.extend(frame_owners(cx, cx.document_of(owner)));
+            owners
+        }
+        FocusedFrameState::Elsewhere => return,
+    };
+    for owner in owners {
+        let document = cx.document_of(owner);
+        if cx
+            .focused_element(document)
+            .is_some_and(|focused| Gc::ptr_eq(focused, owner))
+        {
+            cx.set_focused_element(document, None, false);
+        }
+    }
+}
+
+/// Silently marks `owner` (a remote `<iframe>`) and its ancestor `<iframe>`
+/// elements as their documents' `focused_element` (`visible = false`, no focus
+/// events).
+fn set_remote_owner_chain<'gc>(cx: &ApiCx<'_, 'gc>, owner: NodeRef<'gc>) {
+    cx.set_focused_element(cx.document_of(owner), Some(owner), false);
+    for ancestor in frame_owners(cx, cx.document_of(owner)) {
+        cx.set_focused_element(cx.document_of(ancestor), Some(ancestor), false);
     }
 }
 
@@ -455,7 +618,14 @@ pub(crate) fn focus<H: ScriptHost>(
     options: FocusOptions,
 ) -> Result<(), ApiError> {
     let document = host.mutate(|cx| cx.root(cx.document_of(this.get(cx.gc))));
-    if has_focus_now(host, &document, &this) {
+    let already_focused = host.read(|cx| {
+        let doc = document.get(cx.gc);
+        cx.is_focused_frame_document(doc)
+            && cx
+                .focused_element(doc)
+                .is_some_and(|focused| Gc::ptr_eq(focused, this.get(cx.gc)))
+    });
+    if already_focused {
         return Ok(());
     }
     if !host.mutate(|cx| is_focusable_area(cx, this.get(cx.gc))) {
@@ -545,24 +715,12 @@ pub(crate) fn active_element<'gc>(
 }
 
 /// `document.hasFocus()`: the page has the system's focus and the document
-/// is the focused frame's or one around it.
+/// is the focused frame's or one around it (including remote descendants).
 pub(crate) fn has_focus<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<bool, ApiError> {
-    if !cx
+    Ok(cx
         .window_of(this)
         .is_some_and(|window| cx.page_focused(window))
-    {
-        return Ok(false);
-    }
-    // HTML's "has focus steps": in the focus chain, the focused frame's
-    // document or one of its iframes' up.
-    let mut at = Some(cx.focused_frame(cx.top_document(this)));
-    while let Some(document) = at {
-        if Gc::ptr_eq(document, this) {
-            return Ok(true);
-        }
-        at = cx.frame_owner(document).map(|owner| cx.document_of(owner));
-    }
-    Ok(false)
+        && cx.document_in_focus_chain(this))
 }
 
 /// `new FocusEvent(type, eventInitDict)`, its init's `view` a window or
@@ -621,7 +779,9 @@ pub fn set_page_focused<H: ScriptHost>(host: &mut H, window: &Persistent<Window>
                 cx.set_page_focused(window, focused);
             }
         }
-        let frame = cx.focused_frame(top);
+        let FocusedFrameState::Local(frame) = cx.focused_frame_state(top) else {
+            return None;
+        };
         let window = cx.window_of(frame)?;
         Some((
             Persistent::new(cx.gc, window),
@@ -704,10 +864,14 @@ pub fn flush_autofocus_candidates<H: ScriptHost>(host: &mut H, top: &NodeRoot) {
         if !cx.has_autofocus_candidates(top) {
             return Vec::new();
         }
-        // Something has the focus: autofocus is over.
-        if cx.focused_element(cx.focused_frame(top)).is_some() {
-            cx.set_autofocus_processed(top);
-            return Vec::new();
+        // Something else has the focus (or this local root is not the focused
+        // frame): autofocus is over.
+        match cx.focused_frame_state(top) {
+            FocusedFrameState::Local(frame) if cx.focused_element(frame).is_none() => {}
+            _ => {
+                cx.set_autofocus_processed(top);
+                return Vec::new();
+            }
         }
         cx.take_autofocus_candidates(top)
     });
@@ -799,9 +963,12 @@ pub(crate) fn sequential_navigation<H: ScriptHost>(
 ) -> bool {
     let (top, from) = host.read(|cx| {
         let top = cx.top_document(document.get(cx.gc));
-        let from = cx
-            .focused_element(cx.focused_frame(top))
-            .map(|element| cx.root(element));
+        let from = match cx.focused_frame_state(top) {
+            FocusedFrameState::Local(frame) => {
+                cx.focused_element(frame).map(|element| cx.root(element))
+            }
+            FocusedFrameState::Remote(_) | FocusedFrameState::Elsewhere => None,
+        };
         (cx.root(top), from)
     });
     advance(host, &top, from.as_ref(), reverse)

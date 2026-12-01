@@ -14,9 +14,10 @@ use protocol::network::{
 };
 use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
-    BeginNavigationKind, CreateNewWindowReply, CursorType, DevToolsSessionState, FrameLoadType,
-    FrameReplicationState, HistoryEntryParams, NavigationLoad, RedirectHop, RendererHostMsg,
-    RendererMsg, Routed, StorageKind, VisualProperties, WindowOpenDisposition,
+    BeginNavigationKind, CreateNewWindowReply, CursorType, DevToolsSessionState,
+    FocusedFrameTarget, FrameLoadType, FrameReplicationState, HistoryEntryParams, NavigationLoad,
+    RedirectHop, RendererHostMsg, RendererMsg, Routed, StorageKind, VisualProperties,
+    WindowOpenDisposition,
 };
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
@@ -385,6 +386,10 @@ struct WebContentsInputHost<'a> {
 impl InputHost for WebContentsInputHost<'_> {
     fn main_local_root(&self) -> LocalFrameToken {
         self.frame_tree.root_local_token()
+    }
+
+    fn focused_local_root(&self) -> LocalFrameToken {
+        self.frame_tree.focused_local_root()
     }
 
     fn main_frame_sink_id(&self) -> FrameSinkId {
@@ -928,6 +933,7 @@ impl WebContents {
             visual_properties,
             hidden: false,
             focused: false,
+            is_focused_frame: true,
         });
         let site_instance = hosts.add(browsing_instance, process, local_root, tab, root);
         let frame_tree = FrameTree::new_with_host(
@@ -2512,6 +2518,7 @@ impl WebContents {
             visual_properties: new_visual_properties,
             hidden: !self.visible,
             focused: self.focused,
+            is_focused_frame: true,
         };
         // If reusing a renderer that already held remote proxies for this tab
         // (e.g. a main-frame navigation into an existing OOPIF's site), delete
@@ -3598,6 +3605,8 @@ impl WebContents {
             }
             self.discard_speculative(hosts, frame);
             let old_proxy = self.frame_tree.remove_proxy(frame, parent_renderer)?;
+            self.frame_tree
+                .retire_remote_token(parent_renderer, old_proxy.token, frame);
             let devtools_frame_token = self.frame_tree.devtools_token(frame)?;
             let new_local = local_frame_token();
             let spec_host = parent_host.child(new_local);
@@ -3705,6 +3714,7 @@ impl WebContents {
                 visual_properties: spec_visual_properties,
                 hidden: !self.visible,
                 focused: self.focused,
+                is_focused_frame: false,
             });
         if let Some(window_screen_rect) = self.window_screen_rect {
             handle.send(RendererMsg::UpdateScreenRects { window_screen_rect });
@@ -3770,6 +3780,9 @@ impl WebContents {
         node: FrameTreeNodeId,
         old_host: FrameHost,
     ) {
+        let focused_in_subtree = self
+            .frame_tree
+            .is_in_subtree(self.frame_tree.focused_frame(), node);
         let parent_node = self.frame_tree.parent(node);
         let parent_embedder = parent_node.and_then(|p| self.frame_tree.local_root_sink_of(p));
         let removed_children = self.frame_tree.remove_children_of(node);
@@ -3835,6 +3848,12 @@ impl WebContents {
             }
         } else {
             self.frame_tree.set_child_reported_geometry(node, None);
+        }
+        if focused_in_subtree {
+            // Either `node` itself swapped to a new host or its focused
+            // descendant was torn down with the outgoing document: re-sync
+            // focus onto `node`'s newly promoted host and its ancestors.
+            self.set_focused_frame(node, None, true);
         }
         self.advance_visual_states();
         self.advance_idle_frames();
@@ -4998,6 +5017,62 @@ impl WebContents {
         self.focused
     }
 
+    /// The browser-authoritative focused frame for this tab
+    /// (`FrameTree::focused_frame_tree_node_id_`).
+    pub fn focused_frame(&self) -> FrameTreeNodeId {
+        self.frame_tree.focused_frame()
+    }
+
+    /// Updates the tab's authoritative focused frame to `target` and
+    /// synchronizes every affected live local root via
+    /// `RendererMsg::SetFocusedFrame` (skipping `skip_local_root` when that
+    /// renderer already applied the transition locally).
+    pub(crate) fn set_focused_frame(
+        &mut self,
+        target: FrameTreeNodeId,
+        skip_local_root: Option<LocalFrameToken>,
+        force_sync: bool,
+    ) {
+        if !self.frame_tree.contains(target) {
+            return;
+        }
+        let live_roots = self.frame_tree.live_current_local_roots();
+        let previous: Vec<(LocalFrameToken, FocusedFrameTarget)> = if force_sync {
+            Vec::new()
+        } else {
+            live_roots
+                .iter()
+                .map(|host| {
+                    (
+                        host.local_root,
+                        self.frame_tree
+                            .focused_target_for_local_root(host.local_root),
+                    )
+                })
+                .collect()
+        };
+        if !self.frame_tree.set_focused_frame(target) {
+            return;
+        }
+        for host in live_roots {
+            if Some(host.local_root) == skip_local_root {
+                continue;
+            }
+            let next = self
+                .frame_tree
+                .focused_target_for_local_root(host.local_root);
+            let changed = force_sync
+                || previous
+                    .iter()
+                    .find(|&&(root, _)| root == host.local_root)
+                    .is_none_or(|&(_, old)| old != next);
+            if changed {
+                host.handle
+                    .send(RendererMsg::SetFocusedFrame { target: next });
+            }
+        }
+    }
+
     /// The dropdown the renderer asked for closed (Chromium's
     /// `PopupMenuHelper` answering the `PopupMenuClient`).
     pub fn popup_menu_closed(&mut self, result: protocol::renderer::PopupMenuResult) {
@@ -6148,11 +6223,96 @@ impl WebContents {
                     Ok(None) => return,
                     Err(reason) => return self.received_bad_message_from(hosts, renderer, reason),
                 };
+                let was_focused_in_subtree = self
+                    .frame_tree
+                    .is_in_subtree(self.frame_tree.focused_frame(), node);
+                let fallback = self
+                    .frame_tree
+                    .parent(node)
+                    .unwrap_or_else(|| self.frame_tree.root());
                 let removed = match self.frame_tree.remove_subtree(node) {
                     Ok(removed) => removed,
                     Err(reason) => return self.received_bad_message_from(hosts, renderer, reason),
                 };
                 self.teardown_removed_nodes(hosts, removed);
+                if was_focused_in_subtree {
+                    self.set_focused_frame(fallback, None, true);
+                }
+            }
+            RendererHostMsg::DidFocusFrame { frame } => {
+                match self.frame_tree.lookup_local(renderer, *frame) {
+                    Some(LocalLookup::Current(node)) => {
+                        let Some(host) = self.frame_tree.host(node) else {
+                            return;
+                        };
+                        if local_root.is_some_and(|routed| routed != host.local_root) {
+                            return self.received_bad_message_from(
+                                hosts,
+                                renderer,
+                                BadMessageReason::FocusUnknownFrame,
+                            );
+                        }
+                        if host.crashed {
+                            return;
+                        }
+                        let sender_root = host.local_root;
+                        self.set_focused_frame(node, Some(sender_root), false);
+                    }
+                    Some(LocalLookup::Retired) => {}
+                    Some(LocalLookup::Speculative(_)) | None => {
+                        self.received_bad_message_from(
+                            hosts,
+                            renderer,
+                            BadMessageReason::FocusUnknownFrame,
+                        );
+                    }
+                }
+            }
+            RendererHostMsg::FocusRemoteFrame { target } => {
+                let Some(node) = self.frame_tree.node_of_remote(renderer, *target) else {
+                    if self.frame_tree.is_retired_remote_token(renderer, *target) {
+                        // Late `FocusRemoteFrame` racing with `SwapRemoteToLocal`:
+                        // resync so the sender does not remain stuck in `Remote`.
+                        let focused = self.frame_tree.focused_frame();
+                        self.set_focused_frame(focused, None, true);
+                        return;
+                    }
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::FocusUnknownFrame,
+                    );
+                };
+                let Some(parent) = self.frame_tree.parent(node) else {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::FocusUnknownFrame,
+                    );
+                };
+                let Some(parent_host) = self.frame_tree.host(parent) else {
+                    return;
+                };
+                if parent_host.renderer_id() != renderer
+                    || local_root.is_some_and(|routed| routed != parent_host.local_root)
+                {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::FocusUnknownFrame,
+                    );
+                }
+                if parent_host.crashed {
+                    return;
+                }
+                let parent_local_root = parent_host.local_root;
+                if self.frame_tree.is_crashed(node) {
+                    // Target crashed; restore focus to its parent so the sender
+                    // does not remain stuck in `Remote`.
+                    self.set_focused_frame(parent, None, true);
+                } else {
+                    self.set_focused_frame(node, Some(parent_local_root), false);
+                }
             }
         }
     }
@@ -6279,6 +6439,12 @@ impl WebContents {
             })
             .collect();
 
+        let focused_before = self.frame_tree.focused_frame();
+        let focused_crashed_ancestor = crashed_roots
+            .iter()
+            .copied()
+            .find(|&crashed| self.frame_tree.is_in_subtree(focused_before, crashed));
+
         for node in crashed_roots {
             // Recursively tear down every descendant below this crashed child
             // (for example, in `A -> B -> A`, inner `A` receives
@@ -6342,6 +6508,14 @@ impl WebContents {
                 });
                 self.mark_visual_state_dirty(parent_local_root);
             }
+        }
+        if let Some(crashed) = focused_crashed_ancestor {
+            let fallback = std::iter::successors(self.frame_tree.parent(crashed), |&id| {
+                self.frame_tree.parent(id)
+            })
+            .find(|&id| !self.frame_tree.is_crashed(id))
+            .unwrap_or_else(|| self.frame_tree.root());
+            self.set_focused_frame(fallback, None, true);
         }
         self.advance_visual_states();
         self.advance_idle_frames();

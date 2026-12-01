@@ -16,7 +16,8 @@ use protocol::input::{InputEvent, Modifiers};
 use protocol::network::{LoadResult, RedirectInfo};
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
-    FrameReplicationState, HistoryEntryParams, RendererHostMsg, RendererMsg, VisualProperties,
+    FocusedFrameTarget, FrameReplicationState, HistoryEntryParams, RendererHostMsg, RendererMsg,
+    VisualProperties,
 };
 use protocol::viz::{BeginFrameArgs, CompositorFrameSinkSender, FrameSinkId};
 use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
@@ -585,6 +586,9 @@ struct LocalRootWidget {
     window_screen_rect: Option<RectF>,
     /// Whether this local root's compositor widget is hidden (draws no frames).
     hidden: bool,
+    /// Initial or latest browser-directed focus target for this local root,
+    /// kept until the first document commits (and updated by `SetFocusedFrame`).
+    initial_focused_frame: FocusedFrameTarget,
     last_main_frame: f64,
     next_caret_blink: Option<Instant>,
     new_content_due: Option<Instant>,
@@ -1227,6 +1231,7 @@ impl RenderThread {
         visual_properties: VisualProperties,
         hidden: bool,
         focused: bool,
+        is_focused_frame: bool,
     ) {
         if self.local_roots.iter().any(|r| r.token == local_root) {
             return;
@@ -1307,6 +1312,11 @@ impl RenderThread {
             visual_properties: VisualProperties::default(),
             window_screen_rect: None,
             hidden: false,
+            initial_focused_frame: if is_focused_frame {
+                FocusedFrameTarget::Local(local_root)
+            } else {
+                FocusedFrameTarget::Elsewhere
+            },
             last_main_frame: 0.0,
             next_caret_blink: None,
             new_content_due: None,
@@ -1535,6 +1545,7 @@ impl RenderThread {
                 visual_properties: VisualProperties::default(),
                 window_screen_rect: None,
                 hidden: false,
+                initial_focused_frame: FocusedFrameTarget::Local(opened.local_root),
                 last_main_frame: 0.0,
                 next_caret_blink: None,
                 new_content_due: None,
@@ -1834,6 +1845,7 @@ impl RenderThread {
                 visual_properties,
                 hidden,
                 focused,
+                is_focused_frame,
             } => {
                 self.handle_create_local_root(
                     local_root,
@@ -1846,6 +1858,7 @@ impl RenderThread {
                     visual_properties,
                     hidden,
                     focused,
+                    is_focused_frame,
                 );
             }
             RendererMsg::DestroyLocalRoot { local_root } => {
@@ -2133,8 +2146,35 @@ impl RenderThread {
                 }
             }
             RendererMsg::SetFocus(focused) => {
+                if let Some(root_token) = local_root {
+                    let page_and_changed = self.active_root(root_token).map(|mut active| {
+                        let page = active.page.token;
+                        let changed = active.set_focus(focused);
+                        (page, changed)
+                    });
+                    // When multiple local roots of the same page share this
+                    // renderer process (e.g. A-B-A), `page_focused` flips once
+                    // on the first message; request a main frame on every
+                    // sibling local root too so `:window-inactive`, selection,
+                    // and caret repaint everywhere.
+                    if let Some((page, true)) = page_and_changed {
+                        let siblings: Vec<LocalFrameToken> = self
+                            .local_roots
+                            .iter()
+                            .filter(|r| r.page == page && r.token != root_token)
+                            .map(|r| r.token)
+                            .collect();
+                        for sibling in siblings {
+                            if let Some(mut active) = self.active_root(sibling) {
+                                active.request_main_frame();
+                            }
+                        }
+                    }
+                }
+            }
+            RendererMsg::SetFocusedFrame { target } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.set_focus(focused);
+                    active.set_focused_frame(target);
                 }
             }
             RendererMsg::SetInitialFocus { reverse } => {
@@ -2723,6 +2763,10 @@ impl ActiveRoot<'_> {
             self.root.next_caret_blink = None;
             return;
         };
+        if !frame.view.has_caret() {
+            self.root.next_caret_blink = None;
+            return;
+        }
         frame.view.blink_caret();
 
         #[expect(
@@ -2738,8 +2782,8 @@ impl ActiveRoot<'_> {
         self.request_main_frame();
     }
 
-    fn set_focus(&mut self, focused: bool) {
-        self.set_page_focused(focused);
+    fn set_focus(&mut self, focused: bool) -> bool {
+        self.set_page_focused(focused)
     }
 
     fn set_initial_focus(&mut self, reverse: bool) {
@@ -3454,6 +3498,20 @@ mod tests {
             dom_api::KeyResult::Done
         }
         fn local_root_set_initial_focus(&mut self, _: dom_api::FrameId, _: bool) {}
+        fn local_root_set_focused_frame(
+            &mut self,
+            root: dom_api::FrameId,
+            target: dom_api::FocusedFrameTarget,
+        ) {
+            self.record(format!("set_focused_frame:{}:{target:?}", root.0));
+        }
+        fn local_root_init_focused_frame(
+            &mut self,
+            root: dom_api::FrameId,
+            target: dom_api::FocusedFrameTarget,
+        ) {
+            self.record(format!("init_focused_frame:{}:{target:?}", root.0));
+        }
         fn local_root_popup_menu_closed(
             &mut self,
             _: dom_api::FrameId,
@@ -3837,6 +3895,7 @@ mod tests {
                 visual_properties: VisualProperties::default(),
                 hidden: true,
                 focused: true,
+                is_focused_frame: false,
             },
         ));
         assert!(thread.engine.is_none());
@@ -4277,6 +4336,7 @@ mod tests {
                 visual_properties: VisualProperties::default(),
                 hidden: false,
                 focused: true,
+                is_focused_frame: true,
             },
         );
         thread.ensure_engine(false);
@@ -4313,5 +4373,147 @@ mod tests {
                 .iter()
                 .any(|e| e == &format!("set_remote_frame_surface:{remote}:true:false"))
         );
+    }
+
+    #[test]
+    fn focused_frame_buffers_before_commit_syncs_a_b_a_repaints_and_clears_caret_blink() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let page = PageToken(9);
+        let root_a1 = LocalFrameToken([0xA1; 16]);
+        let root_a2 = LocalFrameToken([0xA2; 16]);
+
+        // Create two local roots on the SAME page (A-B-A): A1 is initially
+        // focused, A2 is not (`is_focused_frame: false`).
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                local_root: root_a1,
+                devtools_frame_token: DevToolsFrameToken([0xB1; 16]),
+                page,
+                is_main_frame: true,
+                parent: None,
+                replication: FrameReplicationState::default(),
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 1,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: false,
+                focused: true,
+                is_focused_frame: true,
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                local_root: root_a2,
+                devtools_frame_token: DevToolsFrameToken([0xB2; 16]),
+                page,
+                is_main_frame: false,
+                parent: Some(RemoteFrameToken([0xC1; 16])),
+                replication: FrameReplicationState::default(),
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 2,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: false,
+                focused: true,
+                is_focused_frame: false,
+            },
+        ));
+
+        // Send `SetFocusedFrame(Local(root_a2))` BEFORE A2 commits its first document:
+        // it must buffer in `initial_focused_frame` and apply via `init_focused_frame` on commit.
+        assert!(thread.handle_message(
+            Some(root_a2),
+            RendererMsg::SetFocusedFrame {
+                target: FocusedFrameTarget::Local(root_a2),
+            },
+        ));
+        assert!(thread.handle_message(Some(root_a1), commit_msg(root_a1, 1, "https://a.test/"),));
+        assert!(thread.handle_message(
+            Some(root_a2),
+            commit_msg(root_a2, 2, "https://a.test/inner"),
+        ));
+        let events = take_stub_events(&mut thread);
+        assert!(
+            events.iter().any(|e| e
+                == &format!(
+                    "init_focused_frame:2:{:?}",
+                    FocusedFrameTarget::Local(root_a2)
+                )),
+            "buffered SetFocusedFrame must initialize A2 on first commit: {events:?}"
+        );
+
+        // `SetFocus(false)` arriving on A1 must request a main frame on BOTH A1 and A2
+        // (even though they share `PageState::page_focused`).
+        let a1_before = thread
+            .active_root(root_a1)
+            .unwrap()
+            .widget_opt()
+            .unwrap()
+            .main_frame_requests;
+        let a2_before = thread
+            .active_root(root_a2)
+            .unwrap()
+            .widget_opt()
+            .unwrap()
+            .main_frame_requests;
+        assert!(thread.handle_message(Some(root_a1), RendererMsg::SetFocus(false)));
+        let a1_after = thread
+            .active_root(root_a1)
+            .unwrap()
+            .widget_opt()
+            .unwrap()
+            .main_frame_requests;
+        let a2_after = thread
+            .active_root(root_a2)
+            .unwrap()
+            .widget_opt()
+            .unwrap()
+            .main_frame_requests;
+        assert!(a1_after > a1_before, "A1 must repaint on SetFocus(false)");
+        assert!(
+            a2_after > a2_before,
+            "sibling A2 on the same page must also repaint on SetFocus(false)"
+        );
+
+        // Caret blink timer cleanup:
+        // 1) `blink_caret` stops and clears `next_caret_blink` when `!has_caret()`.
+        thread.thread.caret_blink_interval = Some(Duration::from_millis(500));
+        let past = Instant::now() - Duration::from_secs(1);
+        thread.local_roots[0].next_caret_blink = Some(past);
+        {
+            let mut active = thread.active_root(root_a1).unwrap();
+            active.blink_caret();
+            assert!(
+                active.root.next_caret_blink.is_none(),
+                "blink_caret must clear timer when document has no caret"
+            );
+        }
+        // 2) `commit_document_navigation` clears any pending `next_caret_blink`.
+        thread.local_roots[0].next_caret_blink = Some(Instant::now() + Duration::from_secs(60));
+        assert!(
+            thread.handle_message(Some(root_a1), commit_msg(root_a1, 3, "https://a.test/next"),)
+        );
+        assert!(
+            thread.local_roots[0].next_caret_blink.is_none(),
+            "navigation commit must clear pending caret blink timer"
+        );
+
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DestroyLocalRoot {
+                local_root: root_a2,
+            },
+        ));
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DestroyLocalRoot {
+                local_root: root_a1,
+            },
+        ));
+        shutdown_test_thread(thread);
     }
 }

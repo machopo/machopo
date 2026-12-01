@@ -243,9 +243,7 @@ fn can_access_event<'gc>(
     input: PendingInput,
 ) -> bool {
     match input {
-        PendingInput::FocusedFrame => {
-            Gc::ptr_eq(cx.focused_frame(cx.top_document(document)), document)
-        }
+        PendingInput::FocusedFrame => cx.is_focused_frame_document(document),
         PendingInput::Document(target) => cx
             .node_by_id(target)
             .filter(|&target| {

@@ -15,7 +15,9 @@ use std::rc::Rc;
 use base::AtomicSequenceNumber;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use net::policy_container::PolicyContainer;
-use protocol::renderer::{FrameReplicationState, ReplicatedOrigin, VisualProperties};
+use protocol::renderer::{
+    FocusedFrameTarget, FrameReplicationState, ReplicatedOrigin, VisualProperties,
+};
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{FrameSinkId, SurfaceId};
 use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
@@ -380,6 +382,15 @@ pub struct FrameTree {
     /// `DidChangeFramePolicy`, `DidChangeSrcDoc`) can still resolve the live
     /// swapped child while `SwapLocalToRemote` is in flight.
     retired_child_tokens: HashMap<LocalFrameToken, (RendererId, FrameTreeNodeId)>,
+    /// Remote child proxy tokens recently removed from a still-live parent
+    /// renderer via `SwapRemoteToLocal`, so late in-flight `FocusRemoteFrame`
+    /// messages racing with `SwapRemoteToLocal` do not trigger false bad
+    /// messages.
+    retired_remote_tokens: HashMap<(RendererId, RemoteFrameToken), FrameTreeNodeId>,
+    /// Browser-authoritative focused frame for this tab (Chromium's
+    /// `FrameTree::focused_frame_tree_node_id_`). Always refers to a node in
+    /// the tree; defaults to `root`.
+    focused_frame: FrameTreeNodeId,
 }
 
 impl FrameTree {
@@ -410,6 +421,8 @@ impl FrameTree {
             by_local,
             by_remote: HashMap::new(),
             retired_child_tokens: HashMap::new(),
+            retired_remote_tokens: HashMap::new(),
+            focused_frame: root,
         }
     }
 
@@ -448,6 +461,74 @@ impl FrameTree {
     /// The main frame's node id.
     pub fn root(&self) -> FrameTreeNodeId {
         self.root
+    }
+
+    /// The tab's currently focused frame (`FrameTree::focused_frame_tree_node_id_`).
+    pub fn focused_frame(&self) -> FrameTreeNodeId {
+        self.focused_frame
+    }
+
+    /// Sets the tab's focused frame if `frame` exists in the tree.
+    pub(crate) fn set_focused_frame(&mut self, frame: FrameTreeNodeId) -> bool {
+        if !self.contains(frame) {
+            return false;
+        }
+        self.focused_frame = frame;
+        true
+    }
+
+    /// The live local root currently hosting [`Self::focused_frame`], falling
+    /// back to the main local root if the focused frame or its local root is
+    /// crashed or missing.
+    pub(crate) fn focused_local_root(&self) -> LocalFrameToken {
+        self.host(self.focused_frame)
+            .filter(|host| !host.crashed)
+            .map(|host| host.local_root)
+            .filter(|&lr| self.live_local_root_host(lr).is_some())
+            .unwrap_or_else(|| self.root_local_token())
+    }
+
+    /// Whether `node` is equal to `subtree_root` or a descendant of it.
+    pub(crate) fn is_in_subtree(
+        &self,
+        node: FrameTreeNodeId,
+        subtree_root: FrameTreeNodeId,
+    ) -> bool {
+        std::iter::successors(Some(node), |&id| self.parent(id)).any(|id| id == subtree_root)
+    }
+
+    /// Computes how [`Self::focused_frame`] relates to `local_root` (matching
+    /// `RendererMsg::SetFocusedFrame`):
+    /// - `Local(token)` if `focused_frame`'s live active host belongs to
+    ///   `local_root`;
+    /// - `Remote(proxy_token)` if `focused_frame` is inside a cross-process
+    ///   descendant embedded by a frame belonging to `local_root` (checking
+    ///   `parent.current.local_root == local_root` so A-B-A dual local roots
+    ///   in the same renderer never conflate their proxies);
+    /// - `Elsewhere` otherwise.
+    pub(crate) fn focused_target_for_local_root(
+        &self,
+        local_root: LocalFrameToken,
+    ) -> FocusedFrameTarget {
+        let focused = self.focused_frame;
+        if let Some(node) = self.node(focused)
+            && !node.current.crashed
+            && node.current.local_root == local_root
+        {
+            return FocusedFrameTarget::Local(node.current.local_token);
+        }
+        let mut child_id = focused;
+        while let Some(parent_id) = self.parent(child_id) {
+            if let Some(parent) = self.node(parent_id)
+                && !parent.current.crashed
+                && parent.current.local_root == local_root
+                && let Some(proxy) = self.proxy(child_id, parent.current.renderer_id())
+            {
+                return FocusedFrameTarget::Remote(proxy.token);
+            }
+            child_id = parent_id;
+        }
+        FocusedFrameTarget::Elsewhere
     }
 
     /// The main frame's active [`FrameHost`].
@@ -509,6 +590,15 @@ impl FrameTree {
     /// Whether `frame` has a remote proxy inside `renderer`.
     pub fn has_proxy_in(&self, frame: FrameTreeNodeId, renderer: RendererId) -> bool {
         self.proxy(frame, renderer).is_some()
+    }
+
+    /// The remote proxy token representing `frame` inside `renderer`, if any.
+    pub fn proxy_token_in(
+        &self,
+        frame: FrameTreeNodeId,
+        renderer: RendererId,
+    ) -> Option<RemoteFrameToken> {
+        self.proxy(frame, renderer).map(|proxy| proxy.token)
     }
 
     /// Installs `host` in `frame`'s `speculative` slot, replacing and
@@ -600,11 +690,35 @@ impl FrameTree {
         self.retired_child_tokens.insert(token, (renderer, node));
     }
 
+    /// Marks `(renderer, remote)` as recently removed via `SwapRemoteToLocal`
+    /// so late in-flight `FocusRemoteFrame` messages do not trigger false bad
+    /// messages.
+    pub(crate) fn retire_remote_token(
+        &mut self,
+        renderer: RendererId,
+        remote: RemoteFrameToken,
+        node: FrameTreeNodeId,
+    ) {
+        self.retired_remote_tokens.insert((renderer, remote), node);
+    }
+
+    /// Whether `(renderer, remote)` was recently retired via
+    /// `SwapRemoteToLocal`.
+    pub(crate) fn is_retired_remote_token(
+        &self,
+        renderer: RendererId,
+        remote: RemoteFrameToken,
+    ) -> bool {
+        self.retired_remote_tokens.contains_key(&(renderer, remote))
+    }
+
     /// Drops retired child tokens owned by `renderer` (e.g. when `renderer`
     /// dies).
     pub(crate) fn clear_retired_tokens_for(&mut self, renderer: RendererId) {
         self.retired_child_tokens
             .retain(|_, (owner, _)| *owner != renderer);
+        self.retired_remote_tokens
+            .retain(|&(owner, _), _| owner != renderer);
     }
 
     /// Replicated state (`name`, `origin`, `sandbox`) of `frame`.
@@ -1898,6 +2012,9 @@ impl FrameTree {
                 });
             }
         }
+        if !self.contains(self.focused_frame) {
+            self.focused_frame = self.root;
+        }
         removed
     }
 
@@ -1972,6 +2089,8 @@ impl FrameTree {
         self.by_local.clear();
         self.by_remote.clear();
         self.retired_child_tokens.clear();
+        self.retired_remote_tokens.clear();
+        self.focused_frame = self.root;
         let origin = CommittedOrigin::opaque();
         let storage_key = StorageKey::first_party(&origin.origin);
         let mut root = FrameTreeNode::new(
@@ -3149,5 +3268,228 @@ mod tests {
             ),
             Ok(None)
         );
+    }
+
+    /// `FrameTree::focused_target_for_local_root` computes the exact 3-state
+    /// `FocusedFrameTarget` across same-process children, cross-process
+    /// siblings, and A-B-A dual local roots sharing one renderer process, and
+    /// `focused_local_root` / `remove_subtree` / `reset_with_host` keep focus
+    /// valid across crashes and removals.
+    #[test]
+    fn focused_frame_tracks_targets_across_a_b_a_and_crashes() {
+        let (mut tree, root_a) = tree();
+        let lr_a = local(0);
+        let r1 = RendererId(1);
+        let r2 = RendererId(2);
+
+        // Same-process child of A (`A_sub`, local_root == lr_a).
+        let a_sub = add(&mut tree, root_a, 1, "sub", false, SandboxFlags::NONE).unwrap();
+        let tok_a_sub = local(1);
+
+        // Cross-process child B (`lr_b` in r2) with proxy in r1.
+        let child_b = add(&mut tree, root_a, 2, "b", false, SandboxFlags::NONE).unwrap();
+        let lr_b = local(20);
+        let origin_b = CommittedOrigin {
+            origin: url::Url::parse("https://b.test/").unwrap().origin(),
+            local: false,
+        };
+        assert!(
+            tree.set_speculative_host(child_b, FrameHost::detached_for_testing(2, lr_b))
+                .is_none()
+        );
+        tree.committing_on(
+            child_b,
+            lr_b,
+            1,
+            "https://b.test/",
+            origin_b,
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(child_b, lr_b, 1, "https://b.test/")
+            .unwrap();
+        let proxy_b_in_r1 = RemoteFrameToken([0xB1; 16]);
+        tree.insert_proxy(
+            child_b,
+            r1,
+            RemoteFrameProxy {
+                token: proxy_b_in_r1,
+                site_instance: SiteInstance::for_testing(r1),
+            },
+        );
+
+        // A-B-A grandchild A2 (`lr_a2` back in r1!) with proxy in r2.
+        let child_a2 = tree
+            .add_child_from(r2, lr_b, local(21), "a2", false, SandboxFlags::NONE)
+            .unwrap()
+            .unwrap();
+        let lr_a2 = local(30);
+        let origin_a = CommittedOrigin {
+            origin: url::Url::parse("https://a.test/").unwrap().origin(),
+            local: false,
+        };
+        assert!(
+            tree.set_speculative_host(child_a2, FrameHost::detached_for_testing(1, lr_a2))
+                .is_none()
+        );
+        tree.committing_on(
+            child_a2,
+            lr_a2,
+            2,
+            "https://a.test/inner",
+            origin_a,
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(child_a2, lr_a2, 2, "https://a.test/inner")
+            .unwrap();
+        let proxy_a2_in_r2 = RemoteFrameToken([0xA2; 16]);
+        tree.insert_proxy(
+            child_a2,
+            r2,
+            RemoteFrameProxy {
+                token: proxy_a2_in_r2,
+                site_instance: SiteInstance::for_testing(r2),
+            },
+        );
+
+        // Sibling OOPIF C (`lr_c` in r3) with proxy in r1.
+        let child_c = add(&mut tree, root_a, 3, "c", false, SandboxFlags::NONE).unwrap();
+        let lr_c = local(40);
+        let origin_c = CommittedOrigin {
+            origin: url::Url::parse("https://c.test/").unwrap().origin(),
+            local: false,
+        };
+        assert!(
+            tree.set_speculative_host(child_c, FrameHost::detached_for_testing(3, lr_c))
+                .is_none()
+        );
+        tree.committing_on(
+            child_c,
+            lr_c,
+            3,
+            "https://c.test/",
+            origin_c,
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(child_c, lr_c, 3, "https://c.test/")
+            .unwrap();
+        let proxy_c_in_r1 = RemoteFrameToken([0xC1; 16]);
+        tree.insert_proxy(
+            child_c,
+            r1,
+            RemoteFrameProxy {
+                token: proxy_c_in_r1,
+                site_instance: SiteInstance::for_testing(r1),
+            },
+        );
+
+        // 1. Default focused frame is root A; A2 (same r1, different local_root!) must be Elsewhere.
+        assert_eq!(tree.focused_frame(), root_a);
+        assert_eq!(tree.focused_local_root(), lr_a);
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a),
+            FocusedFrameTarget::Local(lr_a)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_b),
+            FocusedFrameTarget::Elsewhere
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a2),
+            FocusedFrameTarget::Elsewhere
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_c),
+            FocusedFrameTarget::Elsewhere
+        );
+
+        // 2. Focus same-process child A_sub: lr_a gets Local(tok_a_sub), all others Elsewhere.
+        assert!(tree.set_focused_frame(a_sub));
+        assert_eq!(tree.focused_local_root(), lr_a);
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a),
+            FocusedFrameTarget::Local(tok_a_sub)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a2),
+            FocusedFrameTarget::Elsewhere
+        );
+
+        // 3. Focus B: A gets Remote(proxy_b_in_r1), B gets Local(lr_b), A2 and C get Elsewhere.
+        assert!(tree.set_focused_frame(child_b));
+        assert_eq!(tree.focused_local_root(), lr_b);
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a),
+            FocusedFrameTarget::Remote(proxy_b_in_r1)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_b),
+            FocusedFrameTarget::Local(lr_b)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a2),
+            FocusedFrameTarget::Elsewhere
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_c),
+            FocusedFrameTarget::Elsewhere
+        );
+
+        // 4. Focus A2 (A-B-A): A gets Remote(proxy_b_in_r1), B gets Remote(proxy_a2_in_r2),
+        //    A2 gets Local(lr_a2), C gets Elsewhere.
+        assert!(tree.set_focused_frame(child_a2));
+        assert_eq!(tree.focused_local_root(), lr_a2);
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a),
+            FocusedFrameTarget::Remote(proxy_b_in_r1)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_b),
+            FocusedFrameTarget::Remote(proxy_a2_in_r2)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a2),
+            FocusedFrameTarget::Local(lr_a2)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_c),
+            FocusedFrameTarget::Elsewhere
+        );
+
+        // 5. Focus C: A gets Remote(proxy_c_in_r1), B and A2 get Elsewhere, C gets Local(lr_c).
+        assert!(tree.set_focused_frame(child_c));
+        assert_eq!(tree.focused_local_root(), lr_c);
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a),
+            FocusedFrameTarget::Remote(proxy_c_in_r1)
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_b),
+            FocusedFrameTarget::Elsewhere
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_a2),
+            FocusedFrameTarget::Elsewhere
+        );
+        assert_eq!(
+            tree.focused_target_for_local_root(lr_c),
+            FocusedFrameTarget::Local(lr_c)
+        );
+
+        // 6. If focused C crashes, `focused_local_root` falls back to root A.
+        tree.host_mut(child_c).unwrap().crashed = true;
+        assert_eq!(tree.focused_local_root(), lr_a);
+
+        // 7. Detaching focused C resets focused_frame back to root A (no dangling id).
+        assert!(tree.remove_subtree(child_c).is_ok());
+        assert_eq!(tree.focused_frame(), root_a);
+
+        // 8. `set_focused_frame` rejects unknown nodes; `reset` resets to root.
+        assert!(!tree.set_focused_frame(FrameTreeNodeId(999_999)));
+        assert!(tree.set_focused_frame(child_b));
+        tree.reset();
+        assert_eq!(tree.focused_frame(), root_a);
     }
 }

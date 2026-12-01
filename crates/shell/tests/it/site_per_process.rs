@@ -3225,3 +3225,817 @@ fn oopif_click_navigates_sibling_while_swap_in_flight_multi_process() {
         h.shutdown();
     }
 }
+
+/// Interactive multi-process / in-process harness combining `BrowserView` with
+/// an offscreen Viz `Display` so Viz generates live `AggregatedHitTestRegion`s
+/// for cross-process click routing, keyboard routing, OS focus toggling, and
+/// DevTools `Runtime.evaluate`.
+struct OopifDisplayHarness {
+    view: BrowserView,
+    display: viz::Display<viz::WgpuRenderer>,
+    viz_rx: Receiver<VizMsg>,
+    host_rx: Receiver<(Option<TabId>, ContentsEvent)>,
+    begin_frames: BeginFrameSource,
+    clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+    first_frames: std::collections::HashSet<protocol::viz::FrameSinkId>,
+    frame_time: f64,
+    next_state_id: u64,
+    next_cdp_id: i64,
+    devtools_answers: HashMap<i64, serde_json::Value>,
+}
+
+impl OopifDisplayHarness {
+    fn start(launcher: RendererLauncher, size: Size) -> Self {
+        use shell::browser_view::BROWSER_FRAME_SINK;
+        use viz::{Display, GpuSharedImages, WgpuRenderer};
+
+        let images = GpuSharedImages::new();
+        let display = Display::new(
+            WgpuRenderer::offscreen(size, images.clone()).expect("GPU adapter"),
+            BROWSER_FRAME_SINK,
+        );
+        let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+        let (host_tx, host_rx) = unbounded();
+        let partition =
+            StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
+        let mut hosts = RenderProcessHosts::new();
+        let mut factory = OopifTabs {
+            launcher,
+            flags: RendererFlags {
+                test_fonts: true,
+                web_tests: false,
+                wait_for_all_pipeline_stages_before_draw: true,
+                automation: true,
+                user_agent: browser::user_agent(),
+                system_colors: gfx::SystemColors::DEFAULT,
+                num_raster_threads: None,
+                tile_memory_limit: None,
+                caret_blink_interval: None,
+                parser_budget: Default::default(),
+                new_content_rendering_delay: Duration::ZERO,
+            },
+            viz: viz_tx.clone(),
+            host: host_tx,
+            partition,
+        };
+        let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
+        let mut view = BrowserView::new(
+            first,
+            hosts,
+            viz_tx,
+            Some(images),
+            true,
+            Box::new(NoClipboard),
+        );
+        view.set_tab_factory(Box::new(factory));
+        view.resize(size, 1.0);
+        view.contents_mut(TabId(0)).unwrap().devtools_attach("s1");
+        Self {
+            view,
+            display,
+            viz_rx,
+            host_rx,
+            begin_frames: BeginFrameSource::new(),
+            clients: HashMap::new(),
+            first_frames: std::collections::HashSet::new(),
+            frame_time: 0.0,
+            next_state_id: 1,
+            next_cdp_id: 1,
+            devtools_answers: HashMap::new(),
+        }
+    }
+
+    fn pump_viz(&mut self) {
+        use protocol::viz::CompositorFrameSinkMsg;
+
+        while let Ok(msg) = self.viz_rx.try_recv() {
+            if let VizMsg::FrameSink(sink, ref sink_msg) = msg {
+                self.begin_frames.did_receive(sink, sink_msg);
+            }
+            match msg {
+                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                    let bf = observer.clone();
+                    self.display.add_frame_sink(sink);
+                    self.begin_frames
+                        .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
+                    self.clients.insert(sink, observer);
+                }
+                VizMsg::InvalidateFrameSinkId(sink) => {
+                    self.begin_frames.remove_client(sink);
+                    self.clients.remove(&sink);
+                    self.first_frames.remove(&sink);
+                    self.display.remove_frame_sink(sink);
+                }
+                VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
+                    self.display.register_frame_sink_hierarchy(parent, child);
+                }
+                VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
+                    self.display.unregister_frame_sink_hierarchy(parent, child);
+                }
+                VizMsg::FrameSink(
+                    sink,
+                    CompositorFrameSinkMsg::CreateSharedImage {
+                        mailbox,
+                        size,
+                        pixels,
+                    },
+                ) => {
+                    self.display
+                        .create_shared_image(sink, mailbox, size, &pixels);
+                    self.display.flush_shared_images();
+                    drop(pixels);
+                    if let Some(client) = self.clients.get(&sink) {
+                        client.on_pixels_returned(mailbox);
+                    }
+                }
+                VizMsg::FrameSink(sink, CompositorFrameSinkMsg::DestroySharedImage { mailbox }) => {
+                    self.display.destroy_shared_image(sink, mailbox);
+                }
+                VizMsg::FrameSink(
+                    sink,
+                    CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
+                        frame,
+                    },
+                ) => {
+                    let token = frame.metadata.frame_token;
+                    self.display
+                        .submit_compositor_frame(sink, local_surface_id, frame);
+                    if let Some(client) = self.clients.get(&sink) {
+                        if self.first_frames.insert(sink) {
+                            client.on_first_frame();
+                        }
+                        client.on_frame_token(token);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.begin_frames.wants_begin_frame() {
+            self.begin_frames.issue(self.frame_time);
+            self.frame_time += 1000.0 / 60.0;
+        }
+        if self.display.needs_draw()
+            && self.display.draw_and_swap()
+            && let Some(regions) = self.display.hit_test_regions()
+        {
+            self.view.set_hit_test_regions(Arc::clone(regions));
+        }
+    }
+
+    fn drain_one(&mut self, timeout: Duration) -> Vec<(TabId, RendererHostMsg)> {
+        self.pump_viz();
+        if let Ok((tab, event)) = self.host_rx.recv_timeout(timeout) {
+            let delivered = self.view.on_contents_event(tab, event);
+            for (_, msg) in &delivered {
+                if let RendererHostMsg::DevToolsMessage { session, message } = msg
+                    && session == "s1"
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(message)
+                    && let Some(id) = val.get("id").and_then(serde_json::Value::as_i64)
+                {
+                    self.devtools_answers.insert(id, val);
+                }
+            }
+            delivered
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn wait_for(&mut self, mut pred: impl FnMut(&BrowserView) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !pred(&self.view) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for OopifDisplayHarness condition"
+            );
+            self.drain_one(Duration::from_millis(10));
+        }
+    }
+
+    fn sync_visual_state(&mut self) {
+        let state_id = self.next_state_id;
+        self.next_state_id += 1;
+        self.view
+            .contents_mut(TabId(0))
+            .unwrap()
+            .request_visual_state(state_id);
+        let deadline = Instant::now() + TIMEOUT;
+        let mut ready = false;
+        while !ready {
+            assert!(Instant::now() < deadline, "visual state {state_id} settles");
+            for (_, msg) in self.drain_one(Duration::from_millis(10)) {
+                if let RendererHostMsg::VisualStateReady { request_id, .. } = msg
+                    && request_id == state_id
+                {
+                    ready = true;
+                }
+            }
+        }
+        self.pump_viz();
+    }
+
+    fn click_tab(&mut self, x: f32, y: f32) {
+        use gfx::PointF;
+        use protocol::input::MouseButton;
+
+        let bounds = self
+            .view
+            .web_view_bounds(TabId(0))
+            .expect("web view bounds");
+        self.view
+            .pointer_moved(PointF::new(bounds.x + x, bounds.y + y));
+        self.view.mouse_input(MouseButton::Left, true);
+        self.view.mouse_input(MouseButton::Left, false);
+        self.wait_for(|view| view.web_contents().input_in_flight() == 0);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        use protocol::input::{InputEvent, KeyboardEvent, Modifiers};
+
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let code = if ch.is_ascii_alphabetic() {
+                format!("Key{}", ch.to_ascii_uppercase())
+            } else {
+                String::new()
+            };
+            let key_code = u16::try_from(ch as u32).unwrap_or(0);
+            self.view
+                .contents_mut(TabId(0))
+                .unwrap()
+                .forward_input_event(InputEvent::Key(KeyboardEvent {
+                    down: true,
+                    key: s.clone(),
+                    code: code.clone(),
+                    text: s,
+                    location: 0,
+                    key_code,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }));
+            self.view
+                .contents_mut(TabId(0))
+                .unwrap()
+                .forward_input_event(InputEvent::Key(KeyboardEvent {
+                    down: false,
+                    key: ch.to_string(),
+                    code,
+                    text: String::new(),
+                    location: 0,
+                    key_code,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }));
+        }
+        self.wait_for(|view| view.web_contents().input_in_flight() == 0);
+    }
+
+    fn eval_main(&mut self, expr: &str) -> serde_json::Value {
+        let id = self.next_cdp_id;
+        self.next_cdp_id += 1;
+        let msg = serde_json::json!({
+            "id": id,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": expr,
+                "returnByValue": true
+            }
+        })
+        .to_string();
+        self.view.web_contents().devtools_message("s1", msg, false);
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.devtools_answers.contains_key(&id) {
+            assert!(Instant::now() < deadline, "CDP eval timed out: {expr}");
+            self.drain_one(Duration::from_millis(10));
+        }
+        self.devtools_answers.remove(&id).unwrap()["result"]["result"]["value"].clone()
+    }
+
+    fn shutdown(mut self) {
+        self.view.shutdown();
+    }
+}
+
+/// End-to-end OOPIF click focus, cross-process keyboard routing, parent `<input>`
+/// `change`+`blur`, `activeElement`/`hasFocus()` invariants, `mousedown`
+/// `preventDefault()` keeping focus in parent, `iframe.focus()`, and OS/tab
+/// `set_window_focused(false/true)` event scoping.
+fn run_oopif_focus_click_typing_blur_has_focus_prevent_default_and_os_focus(
+    launcher: RendererLauncher,
+) {
+    let srv_b = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html,body{margin:0;width:100%;height:100%;}\
+                 #inp{position:absolute;left:10px;top:10px;width:120px;height:30px;}\
+                 #block{position:absolute;left:10px;top:60px;width:120px;height:30px;background:rgb(200,200,200);}</style>\
+                 <input id=inp value=''>\
+                 <div id=block>block</div>\
+                 <script>\
+                   const inp = document.getElementById('inp');\
+                   inp.addEventListener('input', () => { fetch('/b-val?v=' + encodeURIComponent(inp.value) + '&hf=' + document.hasFocus()); });\
+                   window.addEventListener('focus', () => { fetch('/ev?src=b&e=wfocus&hf=' + document.hasFocus()); });\
+                   window.addEventListener('blur', () => { fetch('/ev?src=b&e=wblur&hf=' + document.hasFocus()); });\
+                   document.getElementById('block').addEventListener('mousedown', e => { e.preventDefault(); fetch('/ev?src=b&e=prevented'); });\
+                 </script>",
+            ),
+        ),
+        ("/b-val", Route::ok("text/plain", "ok")),
+        ("/ev", Route::ok("text/plain", "ok")),
+    ]);
+    let srv_c = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html,body{margin:0;width:100%;height:100%;}</style>\
+                 <input id=s value=''>\
+                 <script>\
+                   window.addEventListener('keydown', e => { fetch('/ev?src=c&e=key_' + e.key); });\
+                   window.addEventListener('focus', () => { fetch('/ev?src=c&e=wfocus'); });\
+                   window.addEventListener('blur', () => { fetch('/ev?src=c&e=wblur'); });\
+                 </script>",
+            ),
+        ),
+        ("/ev", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let c_url = srv_c.url_for_host("c.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html,body{{margin:0;position:relative;}}\
+                 #p{{position:absolute;left:10px;top:10px;width:160px;height:30px;}}\
+                 #fb{{position:absolute;left:10px;top:60px;width:160px;height:110px;border:0;}}\
+                 #fc{{position:absolute;left:200px;top:60px;width:160px;height:110px;border:0;}}</style>\
+                 <input id=p value=''>\
+                 <iframe id=fb src='{b_url}'></iframe>\
+                 <iframe id=fc src='{c_url}'></iframe>\
+                 <script>\
+                   window.events = [];\
+                   const p = document.getElementById('p');\
+                   p.addEventListener('change', () => window.events.push('p:change:' + p.value));\
+                   p.addEventListener('blur', () => window.events.push('p:blur'));\
+                   window.addEventListener('focus', () => window.events.push('a:wfocus'));\
+                   window.addEventListener('blur', () => window.events.push('a:wblur'));\
+                 </script>"
+            ),
+        ),
+    )]);
+
+    let mut h = OopifDisplayHarness::start(launcher, Size::new(500, 360));
+    h.view.navigate(&srv_a.url_for_host("a.test", "/"));
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 2
+            && tree.url(children[0]) == Some(b_url.as_str())
+            && tree.url(children[1]) == Some(c_url.as_str())
+            && !tree.has_speculative(children[0])
+            && !tree.has_speculative(children[1])
+            && !view.web_contents().has_pending_subframe_loads()
+    });
+    h.sync_visual_state();
+
+    let root = h.view.web_contents().frame_tree().root();
+    let child_b = h.view.web_contents().frame_tree().children(root)[0];
+
+    // 1. Click parent `<input id=p>` at (50, 25) and type "hi".
+    h.click_tab(50.0, 25.0);
+    h.type_text("hi");
+    assert_eq!(h.eval_main("document.getElementById('p').value"), "hi");
+    assert_eq!(h.eval_main("document.hasFocus()"), true);
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+
+    // 2. Click OOPIF B's `<input id=inp>` at (10+50, 60+25) = (60, 85) and type "ok".
+    h.click_tab(60.0, 85.0);
+    h.wait_for(|view| view.web_contents().focused_frame() == child_b);
+    h.type_text("ok");
+    h.wait_for(|_| {
+        srv_b
+            .requests()
+            .iter()
+            .any(|r| r.target == "/b-val?v=ok&hf=true")
+    });
+    // Parent `<input id=p>` must have committed `change`, fired `blur`, and
+    // moved `activeElement` to `iframe#fb` while keeping `document.hasFocus() === true`.
+    assert_eq!(
+        h.eval_main("window.events.join(',')"),
+        "p:change:hi,p:blur,a:wblur"
+    );
+    assert_eq!(h.eval_main("document.activeElement.id"), "fb");
+    assert_eq!(h.eval_main("document.hasFocus()"), true);
+    assert!(
+        srv_c
+            .requests()
+            .iter()
+            .all(|r| !r.target.starts_with("/ev")),
+        "sibling C must receive no keys or focus events: {:?}",
+        srv_c.requests()
+    );
+
+    // 3. Toggle OS/tab focus while OOPIF B is focused: B fires wblur then wfocus,
+    //    parent A and sibling C fire ZERO focus/blur events, while A.hasFocus() toggles.
+    h.eval_main("window.events = []; 0");
+    let b_blurs_before = srv_b
+        .requests()
+        .iter()
+        .filter(|r| r.target.starts_with("/ev?src=b&e=wblur"))
+        .count();
+    let b_focuses_before = srv_b
+        .requests()
+        .iter()
+        .filter(|r| r.target.starts_with("/ev?src=b&e=wfocus"))
+        .count();
+
+    h.view.set_window_focused(false);
+    h.wait_for(|_| {
+        srv_b
+            .requests()
+            .iter()
+            .filter(|r| r.target.starts_with("/ev?src=b&e=wblur"))
+            .count()
+            > b_blurs_before
+    });
+    assert_eq!(h.eval_main("document.hasFocus()"), false);
+    assert_eq!(
+        h.eval_main("window.events.join(',')"),
+        "",
+        "parent A must not fire blur on OS blur while B is focused"
+    );
+
+    h.view.set_window_focused(true);
+    h.wait_for(|_| {
+        srv_b
+            .requests()
+            .iter()
+            .filter(|r| r.target.starts_with("/ev?src=b&e=wfocus"))
+            .count()
+            > b_focuses_before
+    });
+    assert_eq!(h.eval_main("document.hasFocus()"), true);
+    assert_eq!(
+        h.eval_main("window.events.join(',')"),
+        "",
+        "parent A must not fire focus on OS focus while B is focused"
+    );
+    assert!(
+        srv_c
+            .requests()
+            .iter()
+            .all(|r| !r.target.starts_with("/ev")),
+        "sibling C must not fire focus/blur on OS focus toggle"
+    );
+
+    // 4. Click back in parent `<input id=p>`, then click B's `mousedown`
+    //    `preventDefault()` div at (10+50, 60+75) = (60, 135): focus MUST stay
+    //    in parent A and typing "Z" goes to parent A.
+    h.click_tab(50.0, 25.0);
+    h.wait_for(|view| view.web_contents().focused_frame() == root);
+    h.click_tab(60.0, 135.0);
+    h.wait_for(|_| {
+        srv_b
+            .requests()
+            .iter()
+            .any(|r| r.target == "/ev?src=b&e=prevented")
+    });
+    assert_eq!(
+        h.view.web_contents().focused_frame(),
+        root,
+        "preventDefault() on subframe mousedown must keep focus in parent"
+    );
+    h.type_text("Z");
+    assert_eq!(h.eval_main("document.getElementById('p').value"), "hiZ");
+
+    // 5. `iframe.focus()` from parent A moves focus back to OOPIF B.
+    let b_focuses_before = srv_b
+        .requests()
+        .iter()
+        .filter(|r| r.target.starts_with("/ev?src=b&e=wfocus"))
+        .count();
+    h.eval_main("document.getElementById('fb').focus(); 0");
+    h.wait_for(|view| {
+        view.web_contents().focused_frame() == child_b
+            && srv_b
+                .requests()
+                .iter()
+                .filter(|r| r.target.starts_with("/ev?src=b&e=wfocus"))
+                .count()
+                > b_focuses_before
+    });
+    assert_eq!(h.eval_main("document.activeElement.id"), "fb");
+
+    h.shutdown();
+}
+
+#[test]
+fn oopif_focus_click_typing_blur_has_focus_prevent_default_and_os_focus_in_process() {
+    run_oopif_focus_click_typing_blur_has_focus_prevent_default_and_os_focus(in_process());
+}
+
+#[test]
+fn oopif_focus_click_typing_blur_has_focus_prevent_default_and_os_focus_multi_process() {
+    run_oopif_focus_click_typing_blur_has_focus_prevent_default_and_os_focus(multi_process());
+}
+
+/// A-B-A dual local roots sharing Process A (`a.test -> b.test -> a.test/inner`):
+/// clicking inner `A2` focuses only `A2` (`A` becomes `Remote(B)`, `B` becomes
+/// `Remote(A2)`), typing goes exclusively to `A2`, and OS focus toggling fires
+/// `blur`/`focus` ONLY on `A2` (never on outer `A`) while repainting cleanly.
+#[test]
+fn oopif_focus_a_b_a_dual_local_root_multi_process() {
+    let srv_a2 = server(&[
+        (
+            "/inner",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html,body{margin:0;width:100%;height:100%;background:rgb(255,255,0);}\
+                 #a2in{position:absolute;left:5px;top:5px;width:90px;height:28px;}</style>\
+                 <input id=a2in value=''>\
+                 <script>\
+                   const inp = document.getElementById('a2in');\
+                   inp.addEventListener('input', () => { fetch('/a2?v=' + encodeURIComponent(inp.value)); });\
+                   window.addEventListener('blur', () => { fetch('/a2?e=wblur'); });\
+                   window.addEventListener('focus', () => { fetch('/a2?e=wfocus'); });\
+                 </script>",
+            ),
+        ),
+        ("/a2", Route::ok("text/plain", "ok")),
+    ]);
+    let a2_url = srv_a2.url_for_host("a.test", "/inner");
+    let srv_b = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><style>html,body{{margin:0;width:100%;height:100%;background:rgb(0,200,0);}}\
+                     #fa2{{position:absolute;left:20px;top:20px;width:120px;height:60px;border:0;}}</style>\
+                     <iframe id=fa2 src='{a2_url}'></iframe>\
+                     <script>\
+                       window.addEventListener('blur', () => {{ fetch('/b?e=wblur'); }});\
+                       window.addEventListener('focus', () => {{ fetch('/b?e=wfocus'); }});\
+                     </script>"
+                ),
+            ),
+        ),
+        ("/b", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html,body{{margin:0;position:relative;}}\
+                 #a1in{{position:absolute;left:10px;top:10px;width:120px;height:28px;}}\
+                 #fb{{position:absolute;left:20px;top:60px;width:180px;height:110px;border:0;}}</style>\
+                 <input id=a1in value='outer'>\
+                 <iframe id=fb src='{b_url}'></iframe>\
+                 <script>\
+                   window.outerEvents = [];\
+                   window.addEventListener('blur', () => window.outerEvents.push('a1:wblur'));\
+                   window.addEventListener('focus', () => window.outerEvents.push('a1:wfocus'));\
+                 </script>"
+            ),
+        ),
+    )]);
+
+    let mut h = OopifDisplayHarness::start(multi_process(), Size::new(400, 320));
+    h.view.navigate(&srv_a.url_for_host("a.test", "/"));
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        let b_nodes = tree.children(tree.root());
+        b_nodes.len() == 1
+            && tree.children(b_nodes[0]).len() == 1
+            && tree.url(tree.children(b_nodes[0])[0]) == Some(a2_url.as_str())
+            && !tree.has_speculative(b_nodes[0])
+            && !tree.has_speculative(tree.children(b_nodes[0])[0])
+            && !view.web_contents().has_pending_subframe_loads()
+    });
+    h.sync_visual_state();
+
+    let root_a1 = h.view.web_contents().frame_tree().root();
+    let node_b = h.view.web_contents().frame_tree().children(root_a1)[0];
+    let node_a2 = h.view.web_contents().frame_tree().children(node_b)[0];
+    assert_eq!(
+        h.view.web_contents().frame_tree().renderer_id(root_a1),
+        h.view.web_contents().frame_tree().renderer_id(node_a2),
+        "A1 and A2 must share Process A"
+    );
+
+    // Click A1's input, then click A2's input at (20+20+30, 60+20+18) = (70, 98).
+    h.click_tab(40.0, 20.0);
+    h.click_tab(70.0, 98.0);
+    h.wait_for(|view| view.web_contents().focused_frame() == node_a2);
+
+    // Typing goes ONLY to A2, never to A1.
+    h.type_text("aba");
+    h.wait_for(|_| srv_a2.requests().iter().any(|r| r.target == "/a2?v=aba"));
+    assert_eq!(
+        h.eval_main("document.getElementById('a1in').value"),
+        "outer"
+    );
+    assert_eq!(h.eval_main("document.activeElement.id"), "fb");
+    assert_eq!(h.eval_main("document.hasFocus()"), true);
+
+    // OS focus toggle: fires blur/focus ONLY on A2, NEVER on outer A1 (same process!) or middle B.
+    h.eval_main("window.outerEvents = []; 0");
+    let a2_blurs = srv_a2
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/a2?e=wblur")
+        .count();
+    let a2_focuses = srv_a2
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/a2?e=wfocus")
+        .count();
+    h.view.set_window_focused(false);
+    h.wait_for(|_| {
+        srv_a2
+            .requests()
+            .iter()
+            .filter(|r| r.target == "/a2?e=wblur")
+            .count()
+            > a2_blurs
+    });
+    assert_eq!(h.eval_main("document.hasFocus()"), false);
+    assert_eq!(h.eval_main("window.outerEvents.join(',')"), "");
+
+    h.view.set_window_focused(true);
+    h.wait_for(|_| {
+        srv_a2
+            .requests()
+            .iter()
+            .filter(|r| r.target == "/a2?e=wfocus")
+            .count()
+            > a2_focuses
+    });
+    assert_eq!(h.eval_main("document.hasFocus()"), true);
+    assert_eq!(h.eval_main("window.outerEvents.join(',')"), "");
+    assert!(
+        srv_b.requests().iter().all(|r| !r.target.starts_with("/b")),
+        "middle B must fire zero blur/focus events on OS focus toggle"
+    );
+
+    h.shutdown();
+}
+
+/// Real `machopo --remote-debugging-pipe --headless --site-per-process`:
+/// CDP `Input.dispatchMouseEvent` clicks an OOPIF `<input>` and
+/// `Input.dispatchKeyEvent` types into it across real sandboxed renderer processes.
+#[test]
+fn oopif_automation_pipe_click_and_type_multi_process() {
+    use crate::automation_pipe::{Browser, pixel, png, renderer_pids};
+
+    let srv_b = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html,body{margin:0;width:100%;height:100%;background:rgb(0,180,0);}\
+                 #inp{position:absolute;left:10px;top:10px;width:120px;height:30px;}</style>\
+                 <input id=inp value=''>\
+                 <script>\
+                   const inp = document.getElementById('inp');\
+                   inp.addEventListener('input', () => {\
+                     if (inp.value === 'hi') { document.body.style.background = 'rgb(0,0,220)'; fetch('/typed'); }\
+                   });\
+                 </script>",
+            ),
+        ),
+        ("/typed", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html,body{{margin:0;background:rgb(200,0,0);}}</style>\
+                 <iframe style='position:absolute;left:40px;top:40px;width:200px;height:120px;border:0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut browser = Browser::start_in(
+        &[
+            "--process-per-tab",
+            "--site-per-process",
+            "--host-resolver-rules=MAP *.test 127.0.0.1",
+        ],
+        &[],
+        Stdio::null(),
+    );
+    let session = browser.attach();
+    browser.navigate(&session, &a_url);
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "OOPIF renders initial green frame"
+        );
+        if renderer_pids(&mut browser).len() >= 2 && !srv_b.requests().is_empty() {
+            let shot = browser
+                .call(
+                    Some(&session),
+                    "Page.captureScreenshot",
+                    serde_json::json!({}),
+                )
+                .expect("initial screenshot");
+            let ((width, _), pixels) = png(shot["data"].as_str().expect("base64 png"));
+            if pixel(&pixels, width, 160, 120) == [0, 180, 0] {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Click OOPIF's `<input id=inp>` at (40+50, 40+25) = (90, 65).
+    browser
+        .call(
+            Some(&session),
+            "Input.dispatchMouseEvent",
+            serde_json::json!({
+                "type": "mouseMoved",
+                "x": 90,
+                "y": 65
+            }),
+        )
+        .expect("mouseMoved");
+    for kind in ["mousePressed", "mouseReleased"] {
+        browser
+            .call(
+                Some(&session),
+                "Input.dispatchMouseEvent",
+                serde_json::json!({
+                    "type": kind,
+                    "x": 90,
+                    "y": 65,
+                    "button": "left",
+                    "clickCount": 1
+                }),
+            )
+            .expect("mouse event");
+    }
+
+    // Type "hi" via CDP `Input.dispatchKeyEvent`.
+    for (ch, code, vk) in [("h", "KeyH", 72), ("i", "KeyI", 73)] {
+        browser
+            .call(
+                Some(&session),
+                "Input.dispatchKeyEvent",
+                serde_json::json!({
+                    "type": "keyDown",
+                    "key": ch,
+                    "code": code,
+                    "text": ch,
+                    "windowsVirtualKeyCode": vk
+                }),
+            )
+            .expect("keyDown");
+        browser
+            .call(
+                Some(&session),
+                "Input.dispatchKeyEvent",
+                serde_json::json!({
+                    "type": "keyUp",
+                    "key": ch,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk
+                }),
+            )
+            .expect("keyUp");
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    while !srv_b.requests().iter().any(|r| r.target == "/typed") {
+        assert!(
+            Instant::now() < deadline,
+            "OOPIF input must receive typed 'hi'"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let shot = browser
+        .call(
+            Some(&session),
+            "Page.captureScreenshot",
+            serde_json::json!({}),
+        )
+        .expect("post-type screenshot");
+    let ((width, _), pixels) = png(shot["data"].as_str().expect("base64 png"));
+    assert_eq!(
+        pixel(&pixels, width, 160, 120),
+        [0, 0, 220],
+        "OOPIF background turned blue after receiving typed text"
+    );
+    assert!(browser.end().success());
+}

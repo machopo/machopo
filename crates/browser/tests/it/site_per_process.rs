@@ -206,8 +206,12 @@ impl OopifTab {
                 HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
                     if self.contents.has_renderer(renderer) =>
                 {
-                    self.contents
-                        .on_renderer_message_from(&mut self.hosts, renderer, &msg);
+                    self.contents.on_renderer_message_for_root(
+                        &mut self.hosts,
+                        renderer,
+                        local_root,
+                        &msg,
+                    );
                     if let RendererHostMsg::DevToolsMessage { session, message } = &msg
                         && session == "s1"
                         && let Ok(val) = serde_json::from_str::<Value>(message)
@@ -2642,4 +2646,475 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
     drop(hosts);
     drop(viz_tx);
     pump_thread.join().unwrap();
+}
+
+/// Spoofed `DidFocusFrame` and `FocusRemoteFrame` kill only the offending
+/// renderer (`BadMessageReason::FocusUnknownFrame`), while retired local
+/// tokens and crashed targets are handled cleanly without crashing the sender.
+#[test]
+fn oopif_focus_bad_messages_and_retired_token_races() {
+    use protocol::RemoteFrameToken;
+
+    let grand_srv = server(&[(
+        "/grand",
+        Route::ok("text/html", "<title>grand</title><p>d</p>"),
+    )]);
+    let grand_url = grand_srv.url_for_host("d.test", "/grand");
+    let srv = server(&[
+        ("/one", Route::ok("text/html", "<title>one</title><p>b</p>")),
+        (
+            "/one-recover",
+            Route::ok("text/html", "<title>one2</title><p>b2</p>"),
+        ),
+        (
+            "/two-same",
+            Route::ok("text/html", "<title>two-same</title><p>a</p>"),
+        ),
+        (
+            "/two-c",
+            Route::ok(
+                "text/html",
+                format!("<title>two-c</title><iframe name=grand src='{grand_url}'></iframe>"),
+            ),
+        ),
+    ]);
+    let one_url = srv.url_for_host("b.test", "/one");
+    let one_recover_url = srv.url_for_host("b.test", "/one-recover");
+    let two_same_url = srv.url_for_host("a.test", "/two-same");
+    let two_c_url = srv.url_for_host("c.test", "/two-c");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><title>top</title>\
+                 <iframe name=one src='{one_url}'></iframe>\
+                 <iframe name=two src='{two_same_url}'></iframe>"
+            ),
+        ),
+    )]);
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.contents.set_focus(true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 2
+            && tree.url(children[0]) == Some(one_url.as_str())
+            && tree.url(children[1]) == Some(two_same_url.as_str())
+            && !tree.has_speculative(children[0])
+            && !tab.contents.has_pending_subframe_loads()
+    });
+
+    let root = tab.contents.frame_tree().root();
+    let child_one = tab.contents.frame_tree().children(root)[0];
+    let child_two = tab.contents.frame_tree().children(root)[1];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let r_b = tab.contents.frame_tree().renderer_id(child_one).unwrap();
+    let root_token = tab.contents.frame_tree().local_token(root).unwrap();
+    let one_token = tab.contents.frame_tree().local_token(child_one).unwrap();
+    let old_local_two = tab.contents.frame_tree().local_token(child_two).unwrap();
+    assert_ne!(r_a, r_b);
+
+    // Move `two` to c.test so `old_local_two` becomes retired in r_a.
+    tab.eval_main(&format!(
+        "document.querySelector('[name=two]').src = '{two_c_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child_two) == Some(two_c_url.as_str())
+            && !tree.has_speculative(child_two)
+            && !tab.contents.has_pending_subframe_loads()
+            && tree
+                .renderer_id(child_two)
+                .is_some_and(|r| r != r_a && r != r_b)
+    });
+    let r_c = tab.contents.frame_tree().renderer_id(child_two).unwrap();
+
+    // 1. Late `DidFocusFrame` on retired local token is silently ignored without crashing r_a.
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_a,
+        Some(root_token),
+        &RendererHostMsg::DidFocusFrame {
+            frame: old_local_two,
+        },
+    );
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(tab.contents.focused_frame(), root);
+
+    // 2. Spoofed `DidFocusFrame` from r_b naming root's token kills ONLY r_b.
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_b,
+        Some(one_token),
+        &RendererHostMsg::DidFocusFrame { frame: root_token },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child_one));
+    assert!(!tab.contents.is_crashed());
+    assert!(!tab.contents.frame_tree().is_crashed(child_two));
+
+    // 3. Re-navigate `one` to recover b.test, then test mismatched `local_root` on DidFocusFrame.
+    tab.eval_main(&format!(
+        "document.querySelector('[name=one]').src = '{one_recover_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        !tree.is_crashed(child_one)
+            && tree.url(child_one) == Some(one_recover_url.as_str())
+            && !tree.has_speculative(child_one)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    let r_b2 = tab.contents.frame_tree().renderer_id(child_one).unwrap();
+    let one_token2 = tab.contents.frame_tree().local_token(child_one).unwrap();
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_b2,
+        Some(LocalFrameToken([0xEE; 16])),
+        &RendererHostMsg::DidFocusFrame { frame: one_token2 },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child_one));
+    assert!(!tab.contents.is_crashed());
+
+    // 4. `FocusRemoteFrame` from grandchild r_d naming its parent `two`'s
+    //    ancestor proxy (whose parent is root in r_a, not r_d) kills ONLY r_d;
+    //    then `FocusRemoteFrame` from r_c with a wrong `local_root` kills ONLY r_c.
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(child_two)
+            .first()
+            .is_some_and(|&g| tree.url(g) == Some(grand_url.as_str()) && !tree.has_speculative(g))
+    });
+    let grandchild = tab.contents.frame_tree().children(child_two)[0];
+    let r_d = tab.contents.frame_tree().renderer_id(grandchild).unwrap();
+    let grand_token = tab.contents.frame_tree().local_token(grandchild).unwrap();
+    let proxy_two_in_d = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(child_two, r_d)
+        .expect("r_d holds ancestor proxy for child_two");
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_d,
+        Some(grand_token),
+        &RendererHostMsg::FocusRemoteFrame {
+            target: proxy_two_in_d,
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(grandchild));
+    assert!(!tab.contents.frame_tree().is_crashed(child_two));
+    assert!(!tab.contents.is_crashed());
+
+    let proxy_grand_in_c = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(grandchild, r_c)
+        .expect("r_c holds child proxy for grandchild");
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_c,
+        Some(LocalFrameToken([0xCC; 16])),
+        &RendererHostMsg::FocusRemoteFrame {
+            target: proxy_grand_in_c,
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child_two));
+    assert!(!tab.contents.is_crashed());
+
+    // 5. Recover `two` to c.test, then test bogus RemoteFrameToken kills ONLY r_c2.
+    tab.eval_main(&format!(
+        "document.querySelector('[name=two]').src = '{two_c_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        !tree.is_crashed(child_two)
+            && tree.url(child_two) == Some(two_c_url.as_str())
+            && !tree.has_speculative(child_two)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    let r_c2 = tab.contents.frame_tree().renderer_id(child_two).unwrap();
+    let two_token2 = tab.contents.frame_tree().local_token(child_two).unwrap();
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_c2,
+        Some(two_token2),
+        &RendererHostMsg::FocusRemoteFrame {
+            target: RemoteFrameToken([0xDD; 16]),
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child_two));
+    assert!(!tab.contents.is_crashed());
+
+    // 6. `iframe.focus()` from r_a targeting crashed child `one` does NOT crash r_a
+    //    and recovers focus back to root.
+    tab.eval_main("document.querySelector('[name=one]').focus(); 0");
+    let deadline = Instant::now() + TIMEOUT;
+    while tab.eval_main("document.activeElement.tagName") != json!("BODY") {
+        assert!(
+            Instant::now() < deadline,
+            "crashed target focus must recover activeElement back to BODY"
+        );
+        let _ = tab.step(Duration::from_millis(20));
+    }
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(tab.contents.focused_frame(), root);
+
+    // 7. Recover `two` to c.test, then navigate it back to a.test (`SwapRemoteToLocal`):
+    //    a late `FocusRemoteFrame` from r_a naming the retired proxy token must NOT
+    //    kill r_a (race tolerance).
+    tab.eval_main(&format!(
+        "document.querySelector('[name=two]').src = '{two_c_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        !tree.is_crashed(child_two)
+            && tree.url(child_two) == Some(two_c_url.as_str())
+            && !tree.has_speculative(child_two)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    let retired_proxy_two_in_a = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(child_two, r_a)
+        .expect("r_a holds remote proxy for child_two");
+    tab.eval_main(&format!(
+        "document.querySelector('[name=two]').src = '{two_same_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child_two) == Some(two_same_url.as_str())
+            && tree.renderer_id(child_two) == Some(r_a)
+            && !tree.has_speculative(child_two)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_a,
+        Some(root_token),
+        &RendererHostMsg::FocusRemoteFrame {
+            target: retired_proxy_two_in_a,
+        },
+    );
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(tab.contents.focused_frame(), root);
+
+    tab.shutdown();
+}
+
+/// Lifecycle focus fallbacks in Browser + Renderer:
+/// - `iframe.focus()` routes keyboard events to the OOPIF;
+/// - cross-process navigation (`b.test -> d.test`) and `SwapRemoteToLocal`
+///   (`d.test -> a.test`) preserve focus on the navigating node and re-sync the
+///   new host;
+/// - crashing an unfocused sibling does not disturb focus, whereas crashing the
+///   focused OOPIF falls back to the parent and restores parent keyboard input;
+/// - detaching the focused OOPIF falls back to the parent and restores parent
+///   keyboard input.
+#[test]
+fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
+    use protocol::input::{InputEvent, KeyboardEvent, Modifiers};
+
+    let key_char = |ch: &str| {
+        let code_pt = u16::try_from(ch.chars().next().unwrap() as u32).unwrap();
+        [
+            InputEvent::Key(KeyboardEvent {
+                down: true,
+                key: ch.to_owned(),
+                code: format!("Key{}", ch.to_ascii_uppercase()),
+                text: ch.to_owned(),
+                location: 0,
+                key_code: code_pt,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }),
+            InputEvent::Key(KeyboardEvent {
+                down: false,
+                key: ch.to_owned(),
+                code: format!("Key{}", ch.to_ascii_uppercase()),
+                text: String::new(),
+                location: 0,
+                key_code: code_pt,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }),
+        ]
+    };
+
+    let key_logger = |tag: &str| {
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><script>\
+                 window.addEventListener('keydown', e => {{ fetch('/key?src={tag}&k=' + e.key); }});\
+                 </script><p>{tag}</p>"
+            ),
+        )
+    };
+    let srv = server(&[
+        ("/b", key_logger("b")),
+        ("/c", key_logger("c")),
+        ("/d", key_logger("d")),
+        ("/alocal", key_logger("alocal")),
+        ("/key", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let c_url = srv.url_for_host("c.test", "/c");
+    let d_url = srv.url_for_host("d.test", "/d");
+    let a_local_url = srv.url_for_host("a.test", "/alocal");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><title>top</title>\
+                 <iframe id=f1 src='{b_url}'></iframe>\
+                 <iframe id=f2 src='{c_url}'></iframe>\
+                 <script>\
+                   window.parentKeys = '';\
+                   window.addEventListener('keydown', e => {{ window.parentKeys += e.key; }});\
+                 </script>"
+            ),
+        ),
+    )]);
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.contents.set_focus(true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 2
+            && tree.url(children[0]) == Some(b_url.as_str())
+            && tree.url(children[1]) == Some(c_url.as_str())
+            && !tree.has_speculative(children[0])
+            && !tree.has_speculative(children[1])
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    let root = tab.contents.frame_tree().root();
+    let child1 = tab.contents.frame_tree().children(root)[0];
+    let child2 = tab.contents.frame_tree().children(root)[1];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+
+    // 1. Focus f1 (b.test) via `iframe.focus()` and type 'x'.
+    tab.eval_main("document.getElementById('f1').focus(); 0");
+    tab.wait_for(|tab| tab.contents.focused_frame() == child1);
+    for ev in key_char("x") {
+        tab.contents.forward_input_event(ev);
+    }
+    tab.wait_for(|tab| {
+        tab.contents.input_in_flight() == 0
+            && srv.requests().iter().any(|r| r.target == "/key?src=b&k=x")
+    });
+    assert_eq!(tab.eval_main("window.parentKeys"), "");
+
+    // 2. Cross-process navigation of focused f1 (`b.test -> d.test`): focus
+    //    follows the promoted host so 'y' arrives at d.test.
+    tab.eval_main(&format!("document.getElementById('f1').src = '{d_url}'; 0"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child1) == Some(d_url.as_str())
+            && !tree.has_speculative(child1)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    assert_eq!(tab.contents.focused_frame(), child1);
+    for ev in key_char("y") {
+        tab.contents.forward_input_event(ev);
+    }
+    tab.wait_for(|tab| {
+        tab.contents.input_in_flight() == 0
+            && srv.requests().iter().any(|r| r.target == "/key?src=d&k=y")
+    });
+
+    // 3. SwapRemoteToLocal of focused f1 (`d.test -> a.test/alocal`): focus
+    //    syncs to the restored same-process local child so 'z' arrives at alocal.
+    tab.eval_main(&format!(
+        "document.getElementById('f1').src = '{a_local_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child1) == Some(a_local_url.as_str())
+            && tree.renderer_id(child1) == Some(r_a)
+            && !tree.has_speculative(child1)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    assert_eq!(tab.contents.focused_frame(), child1);
+    for ev in key_char("z") {
+        tab.contents.forward_input_event(ev);
+    }
+    tab.wait_for(|tab| {
+        tab.contents.input_in_flight() == 0
+            && srv
+                .requests()
+                .iter()
+                .any(|r| r.target == "/key?src=alocal&k=z")
+    });
+
+    // 4. Move f1 back to b.test, focus sibling f2 (c.test), then crash f1 (b.test):
+    //    crashing an unfocused sibling must NOT steal focus from f2!
+    tab.eval_main(&format!("document.getElementById('f1').src = '{b_url}'; 0"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child1) == Some(b_url.as_str())
+            && tree.renderer_id(child1).is_some_and(|r| r != r_a)
+            && !tree.has_speculative(child1)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    tab.eval_main("document.getElementById('f2').focus(); 0");
+    tab.wait_for(|tab| tab.contents.focused_frame() == child2);
+    let r_b = tab.contents.frame_tree().renderer_id(child1).unwrap();
+    let r_c = tab.contents.frame_tree().renderer_id(child2).unwrap();
+    tab.contents.received_bad_message_from(
+        &mut tab.hosts,
+        r_b,
+        BadMessageReason::ProcessLockMismatch,
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child1));
+    assert_eq!(tab.contents.focused_frame(), child2);
+    for ev in key_char("k") {
+        tab.contents.forward_input_event(ev);
+    }
+    tab.wait_for(|tab| {
+        tab.contents.input_in_flight() == 0
+            && srv.requests().iter().any(|r| r.target == "/key?src=c&k=k")
+    });
+
+    // 5. Crash the focused OOPIF f2 (c.test): focus falls back to root A and
+    //    parent A immediately receives subsequent keys.
+    tab.contents.received_bad_message_from(
+        &mut tab.hosts,
+        r_c,
+        BadMessageReason::ProcessLockMismatch,
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child2));
+    assert_eq!(tab.contents.focused_frame(), root);
+    for ev in key_char("m") {
+        tab.contents.forward_input_event(ev);
+    }
+    tab.wait_for(|tab| tab.contents.input_in_flight() == 0);
+    assert_eq!(tab.eval_main("window.parentKeys"), "m");
+    assert_eq!(tab.eval_main("document.activeElement.tagName"), "BODY");
+
+    // 6. Recover f2, focus it, then detach f2: focus falls back to root A and
+    //    parent A receives 'q'.
+    tab.eval_main(&format!("document.getElementById('f2').src = '{c_url}'; 0"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        !tree.is_crashed(child2)
+            && tree.url(child2) == Some(c_url.as_str())
+            && !tree.has_speculative(child2)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    tab.eval_main("document.getElementById('f2').focus(); 0");
+    tab.wait_for(|tab| tab.contents.focused_frame() == child2);
+    tab.eval_main("document.getElementById('f2').remove(); 0");
+    tab.wait_for(|tab| tab.contents.frame_tree().children(root).len() == 1);
+    assert_eq!(tab.contents.focused_frame(), root);
+    for ev in key_char("q") {
+        tab.contents.forward_input_event(ev);
+    }
+    tab.wait_for(|tab| tab.contents.input_in_flight() == 0);
+    assert_eq!(tab.eval_main("window.parentKeys"), "mq");
+
+    tab.shutdown();
 }

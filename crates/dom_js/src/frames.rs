@@ -577,6 +577,32 @@ impl Frames {
             .map(|frame| frame.id)
     }
 
+    /// The active document of the local frame with `token` inside local root
+    /// `root`, if it exists in that local root's subtree.
+    pub(crate) fn document_of_token_in(
+        &self,
+        root: FrameId,
+        token: LocalFrameToken,
+    ) -> Option<NodeRoot> {
+        self.frames
+            .iter()
+            .find(|frame| frame.local_root == root && frame.token == token)
+            .map(|frame| frame.document.clone())
+    }
+
+    /// The owner `<iframe>` element of the remote frame `token` attached inside
+    /// local root `root`, if any.
+    pub(crate) fn remote_owner_of_token_in(
+        &self,
+        root: FrameId,
+        token: RemoteFrameToken,
+    ) -> Option<NodeRoot> {
+        self.remote_frames
+            .iter()
+            .find(|rf| rf.local_root == Some(root) && rf.token == token)
+            .and_then(|rf| rf.owner.clone())
+    }
+
     /// All frames across all local roots, in creation order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Frame> {
         self.frames.iter()
@@ -2307,6 +2333,49 @@ pub(crate) fn delete_remote_frame(
         data.changed = true;
     }
     true
+}
+
+/// Reports that the local frame showing `document` took focus in its local
+/// root (`FrameClient::did_focus_frame`, Blink's
+/// `LocalFrameHost::DidFocusFrame`).
+pub(crate) fn did_focus_frame(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot) {
+    let (state, _) = scope.state_mut();
+    let doc_id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
+    let Some((local_root, token)) = state
+        .frames
+        .of_document(doc_id)
+        .map(|frame| (frame.local_root, frame.token))
+    else {
+        return;
+    };
+    if let Some(client) = state
+        .frames
+        .local_root_data_mut(local_root)
+        .and_then(|data| data.client.as_mut())
+    {
+        client.did_focus_frame(token);
+    }
+}
+
+/// Reports that the parent focused remote child `<iframe>` `owner`
+/// (`FrameClient::focus_remote_frame`).
+pub(crate) fn focus_remote_frame(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) {
+    let (state, _) = scope.state_mut();
+    let owner_id = state.dom.read(|cx| cx.node_id(owner.get(cx.gc)));
+    let Some((local_root, token)) = state
+        .frames
+        .remote_of_owner(owner_id)
+        .and_then(|rf| Some((rf.local_root?, rf.token)))
+    else {
+        return;
+    };
+    if let Some(client) = state
+        .frames
+        .local_root_data_mut(local_root)
+        .and_then(|data| data.client.as_mut())
+    {
+        client.focus_remote_frame(token);
+    }
 }
 
 /// A realm's V8 security token: its document's origin, so that realms of

@@ -42,6 +42,9 @@ pub enum BadMessageReason {
     /// A scroll restoration mode (`UpdateState`) of a frame the tab
     /// doesn't have (Chromium's comes from the frame's own host).
     StateOfUnknownFrame,
+    /// A focus notification (`DidFocusFrame` or `FocusRemoteFrame`) naming a
+    /// frame token this renderer does not own.
+    FocusUnknownFrame,
     /// A commit of a navigation the browser didn't send the frame to commit
     /// (or has heard of), or the renderer's own of something but a child
     /// frame's `javascript:` URL (Chromium's

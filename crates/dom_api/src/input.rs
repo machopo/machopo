@@ -469,9 +469,22 @@ impl EventHandler {
         if let Some(last) = &mut self.last_mouse {
             last.modifiers = input.modifiers;
         }
-        // The focused frame's (Blink's `FocusController::FocusedFrame`).
+        // The focused frame's (Blink's `FocusController::FocusedFrame`). If
+        // this local root is not currently the focused frame (focus moved to a
+        // remote frame), drop any stale key event rather than dispatching to
+        // an unfocused document or ancestor remote `<iframe>`.
         let top = document;
-        let document = &host.read(|cx| cx.root(cx.focused_frame(cx.top_document(top.get(cx.gc)))));
+        let Some(focused_doc) =
+            host.read(
+                |cx| match cx.focused_frame_state(cx.top_document(top.get(cx.gc))) {
+                    dom::FocusedFrameState::Local(frame) => Some(cx.root(frame)),
+                    dom::FocusedFrameState::Remote(_) | dom::FocusedFrameState::Elsewhere => None,
+                },
+            )
+        else {
+            return KeyResult::Done;
+        };
+        let document = &focused_doc;
         if input.down {
             crate::focus::key_shows_rings(host, document);
         }

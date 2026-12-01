@@ -127,6 +127,9 @@ pub struct Listeners {
     pub current_worker: Rc<RefCell<Option<elise::Persistent<dom::WorkerGlobalScope>>>>,
     /// The dedicated workers' hosts and what they were asked.
     pub workers: Rc<RefCell<WorkerLog>>,
+    /// Frame focus callbacks recorded by `TestHost` (`did_focus_frame` and
+    /// `focus_remote_frame`, as `("local", doc_id)` / `("remote", owner_id)`).
+    pub focus_host_log: Rc<RefCell<Vec<(&'static str, dom::NodeId)>>>,
 }
 
 /// What the tests' dedicated workers' hosts (`WorkerHost`,
@@ -610,6 +613,22 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
             );
             listeners.reported.borrow_mut().push(reported);
         }
+    }
+
+    fn did_focus_frame(&mut self, document: &NodeRoot) {
+        let id = self.dom.borrow().read(|cx| cx.node_id(document.get(cx.gc)));
+        self.listeners
+            .focus_host_log
+            .borrow_mut()
+            .push(("local", id));
+    }
+
+    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
+        let id = self.dom.borrow().read(|cx| cx.node_id(owner.get(cx.gc)));
+        self.listeners
+            .focus_host_log
+            .borrow_mut()
+            .push(("remote", id));
     }
 }
 
@@ -1213,6 +1232,24 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
     fn perform_microtask_checkpoint(&mut self) {
         let checkpoints = &self.0.listeners.checkpoints;
         checkpoints.set(checkpoints.get() + 1);
+    }
+
+    fn did_focus_frame(&mut self, document: &NodeRoot) {
+        let id = self.read(|cx| cx.node_id(document.get(cx.gc)));
+        self.0
+            .listeners
+            .focus_host_log
+            .borrow_mut()
+            .push(("local", id));
+    }
+
+    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
+        let id = self.read(|cx| cx.node_id(owner.get(cx.gc)));
+        self.0
+            .listeners
+            .focus_host_log
+            .borrow_mut()
+            .push(("remote", id));
     }
 
     fn call_mutation_callback(

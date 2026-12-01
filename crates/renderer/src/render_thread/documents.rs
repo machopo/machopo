@@ -365,6 +365,24 @@ impl ActiveRoot<'_> {
             .root
             .root_frame
             .expect("CreateLocalRoot and ensure_engine before CommitNavigation");
+        // Drop any caret blink scheduled for the outgoing document so it does
+        // not keep firing after the new document commits without a caret.
+        self.root.next_caret_blink = None;
+        let initial_focus_target = if had_document {
+            let was_local = self
+                .engine
+                .as_mut()
+                .and_then(|engine| engine.local_root(top))
+                .is_some_and(|mut lr| lr.is_locally_focused());
+            if was_local {
+                protocol::renderer::FocusedFrameTarget::Local(self.root.token)
+            } else {
+                protocol::renderer::FocusedFrameTarget::Elsewhere
+            }
+        } else {
+            self.root.initial_focused_frame
+        };
+        self.root.initial_focused_frame = initial_focus_target;
         let page = self.page.page_id.expect("page");
         let engine = self.engine.as_mut().expect("engine ensured before commit");
         // The system's focus may have come before the first document (and
@@ -426,6 +444,9 @@ impl ActiveRoot<'_> {
                 cross_origin_isolated,
             )
             .expect("the top-level frame is the engine's");
+        if let Some(mut lr) = engine.local_root(top) {
+            lr.init_focused_frame(initial_focus_target);
+        }
         // Carry the browser's `FrameTreeNode` name across a process swap (when
         // this local root has not shown a document yet). Same-process
         // navigations preserve `window.name` in the engine directly so a
@@ -3070,11 +3091,12 @@ impl ActiveRoot<'_> {
     /// on the DOM: the engine keeps it for each window and fires the
     /// focus events (the render thread keeps it too, for an engine not made
     /// yet); what `:focus` matches is drawn with the next frame.
-    pub(super) fn set_page_focused(&mut self, focused: bool) {
+    /// Returns whether `page_focused` changed.
+    pub(super) fn set_page_focused(&mut self, focused: bool) -> bool {
         // Kept for the first document, which may come later.
         let changed = std::mem::replace(&mut self.page.page_focused, focused) != focused;
         let (Some(engine), Some(page)) = (self.engine.as_mut(), self.page.page_id) else {
-            return;
+            return changed;
         };
         engine.set_page_focused(page, focused);
         // `:window-inactive` may match otherwise: style looks at the next
@@ -3082,6 +3104,28 @@ impl ActiveRoot<'_> {
         if changed {
             self.request_main_frame();
         }
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+        changed
+    }
+
+    /// Updates how the tab's focused frame relates to this local root
+    /// (`RendererMsg::SetFocusedFrame`). Buffered in `initial_focused_frame`
+    /// if the first document has not committed yet.
+    pub(super) fn set_focused_frame(&mut self, target: protocol::renderer::FocusedFrameTarget) {
+        self.root.initial_focused_frame = target;
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        if self.root.render_frames.top_document().is_none() {
+            return;
+        }
+        if let Some(mut lr) = engine.local_root(root) {
+            lr.set_focused_frame(target);
+        }
+        // Selection active/inactive colors and caret visibility depend on
+        // `FocusedFrameState` even without DOM mutations.
+        self.request_main_frame();
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
     }
@@ -4223,6 +4267,18 @@ impl dom_api::FrameClient for RendererFrameClient {
     fn child_document_created(&mut self, frame: DevToolsFrameToken, document: dom::NodeId) {
         self.page_agent
             .child_document_created(&frame.to_string(), u64::from(document.get()));
+    }
+
+    fn did_focus_frame(&mut self, frame: LocalFrameToken) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::DidFocusFrame { frame });
+    }
+
+    fn focus_remote_frame(&mut self, target: protocol::RemoteFrameToken) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::FocusRemoteFrame { target });
     }
 
     /// What goes to the browser of script's navigation, sent as it is

@@ -1182,6 +1182,89 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
+    fn local_root_set_focused_frame(&mut self, root: FrameId, target: dom_api::FocusedFrameTarget) {
+        let Some((context, top)) = self.frame_context_and_document(root) else {
+            return;
+        };
+        enum Resolved {
+            Local(NodeRoot),
+            Remote(NodeRoot),
+            Elsewhere,
+        }
+        let resolved = match target {
+            dom_api::FocusedFrameTarget::Local(token) => {
+                match self.state().frames.document_of_token_in(root, token) {
+                    Some(doc) => Resolved::Local(doc),
+                    None => return,
+                }
+            }
+            dom_api::FocusedFrameTarget::Remote(token) => {
+                match self.state().frames.remote_owner_of_token_in(root, token) {
+                    Some(owner) => Resolved::Remote(owner),
+                    None => Resolved::Elsewhere,
+                }
+            }
+            dom_api::FocusedFrameTarget::Elsewhere => Resolved::Elsewhere,
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            let mut host = Host { scope: &mut scope };
+            match resolved {
+                Resolved::Local(doc) => dom_api::set_focused_frame_local(&mut host, &top, &doc),
+                Resolved::Remote(owner) => {
+                    dom_api::set_focused_frame_remote(&mut host, &top, &owner)
+                }
+                Resolved::Elsewhere => dom_api::set_focused_frame_elsewhere(&mut host, &top),
+            }
+            state::report(&mut scope);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn local_root_init_focused_frame(
+        &mut self,
+        root: FrameId,
+        target: dom_api::FocusedFrameTarget,
+    ) {
+        let Some((_, top)) = self.frame_context_and_document(root) else {
+            return;
+        };
+        let local_doc = match target {
+            dom_api::FocusedFrameTarget::Local(token) => {
+                self.state().frames.document_of_token_in(root, token)
+            }
+            _ => None,
+        };
+        let remote_owner = match target {
+            dom_api::FocusedFrameTarget::Remote(token) => {
+                self.state().frames.remote_owner_of_token_in(root, token)
+            }
+            _ => None,
+        };
+        self.state().dom.mutate(|cx| {
+            let top = top.get(cx.gc);
+            if let Some(doc) = &local_doc {
+                dom_api::init_focused_frame_local(cx, top, doc.get(cx.gc));
+            } else if let Some(owner) = &remote_owner {
+                dom_api::init_focused_frame_remote(cx, top, owner.get(cx.gc));
+            } else {
+                dom_api::init_focused_frame_elsewhere(cx, top);
+            }
+        });
+    }
+
+    fn local_root_is_locally_focused(&mut self, root: FrameId) -> bool {
+        let Some((_, top)) = self.frame_context_and_document(root) else {
+            return false;
+        };
+        self.state().dom.read(|cx| {
+            matches!(
+                cx.focused_frame_state(top.get(cx.gc)),
+                dom::FocusedFrameState::Local(_)
+            )
+        })
+    }
+
     fn local_root_has_animation_frames(&mut self, root: FrameId) -> bool {
         let State { dom, frames, .. } = self.state();
         dom.read(|cx| {

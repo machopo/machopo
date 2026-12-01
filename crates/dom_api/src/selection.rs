@@ -183,7 +183,7 @@ fn focus_host<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> Option<Focu
             .flatten()
     })?;
     let document = cx.selection_document(this);
-    let focused_frame = Gc::ptr_eq(cx.focused_frame(cx.top_document(document)), document);
+    let focused_frame = cx.is_focused_frame_document(document);
     let has_focus = cx
         .focused_element(document)
         .is_some_and(|focused| Gc::ptr_eq(focused, host));

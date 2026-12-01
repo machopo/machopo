@@ -2338,6 +2338,18 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         });
     }
 
+    fn did_focus_frame(&mut self, document: &dom::NodeRoot) {
+        self.info.with_scope(|mut scope, _| {
+            crate::frames::did_focus_frame(&mut scope, document);
+        });
+    }
+
+    fn focus_remote_frame(&mut self, owner: &dom::NodeRoot) {
+        self.info.with_scope(|mut scope, _| {
+            crate::frames::focus_remote_frame(&mut scope, owner);
+        });
+    }
+
     fn resolve_when_defined(
         &mut self,
         pending: &[u64],

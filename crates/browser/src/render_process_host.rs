@@ -365,6 +365,7 @@ pub struct LocalRootInit {
     pub visual_properties: VisualProperties,
     pub hidden: bool,
     pub focused: bool,
+    pub is_focused_frame: bool,
 }
 
 /// Lightweight handle bound to one local root hosted inside a
@@ -1088,6 +1089,7 @@ impl RenderProcessHost {
             visual_properties: init.visual_properties,
             hidden: init.hidden,
             focused: init.focused,
+            is_focused_frame: init.is_focused_frame,
         });
         handle
     }

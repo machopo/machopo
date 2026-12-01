@@ -36,6 +36,7 @@ const SCROLL_EPSILON: f32 = 1e-3;
 /// (and to a lightweight fake in unit tests).
 pub(crate) trait InputHost {
     fn main_local_root(&self) -> LocalFrameToken;
+    fn focused_local_root(&self) -> LocalFrameToken;
     fn main_frame_sink_id(&self) -> FrameSinkId;
     fn is_main_crashed(&self) -> bool;
     fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken>;
@@ -569,7 +570,12 @@ impl InputRouter {
     fn route_event(&mut self, host: &mut impl InputHost, event: InputEvent, now: Instant) {
         let main_root = host.main_local_root();
         match &event {
-            InputEvent::Key(_) | InputEvent::BubbledScroll { .. } => {
+            InputEvent::Key(_) => {
+                let target = host.focused_local_root();
+                self.send_tracked(host, target, event, false, None);
+                return;
+            }
+            InputEvent::BubbledScroll { .. } => {
                 self.send_tracked(host, main_root, event, false, None);
                 return;
             }
@@ -903,6 +909,7 @@ mod tests {
 
     struct FakeHost {
         main_root: LocalFrameToken,
+        focused_root: LocalFrameToken,
         main_sink: FrameSinkId,
         main_crashed: bool,
         live_roots: HashSet<LocalFrameToken>,
@@ -919,6 +926,7 @@ mod tests {
         fn new() -> Self {
             let mut host = Self {
                 main_root: ROOT_A,
+                focused_root: ROOT_A,
                 main_sink: SINK_A,
                 main_crashed: false,
                 live_roots: HashSet::new(),
@@ -944,6 +952,10 @@ mod tests {
             self.parents.insert(child, parent);
         }
 
+        fn set_focused_root(&mut self, root: LocalFrameToken) {
+            self.focused_root = root;
+        }
+
         fn kill_root(&mut self, root: LocalFrameToken) {
             self.live_roots.remove(&root);
             if let Some(sink) = self.root_to_sink.remove(&root) {
@@ -967,6 +979,14 @@ mod tests {
     impl InputHost for FakeHost {
         fn main_local_root(&self) -> LocalFrameToken {
             self.main_root
+        }
+
+        fn focused_local_root(&self) -> LocalFrameToken {
+            if self.live_roots.contains(&self.focused_root) {
+                self.focused_root
+            } else {
+                self.main_root
+            }
         }
 
         fn main_frame_sink_id(&self) -> FrameSinkId {
@@ -1955,5 +1975,50 @@ mod tests {
         router.on_local_root_gone(&mut host, ROOT_B, t0);
         assert_eq!(router.input_in_flight(), 0);
         assert_eq!(host.posted_acks, vec![(None, false)]);
+    }
+
+    #[test]
+    fn key_events_route_to_focused_local_root_and_fall_back_on_crash() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        let mut router = InputRouter::default();
+        let t0 = Instant::now();
+        let key_a = InputEvent::Key(protocol::input::KeyboardEvent {
+            down: true,
+            key: "a".to_owned(),
+            code: "KeyA".to_owned(),
+            text: "a".to_owned(),
+            location: 0,
+            key_code: 65,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+
+        // Default focused root is main root A.
+        router.forward_input_event(&mut host, key_a.clone(), t0);
+        assert_eq!(host.sent_input, vec![(ROOT_A, key_a.clone())]);
+        assert_eq!(router.input_in_flight(), 1);
+        router.on_input_event_ack(&mut host, ROOT_A, Some(1), None);
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(host.posted_acks, vec![(Some(1), false)]);
+
+        // Move focus to OOPIF B -> key routes to ROOT_B and acks against ROOT_B.
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        host.set_focused_root(ROOT_B);
+        router.forward_input_event(&mut host, key_a.clone(), t0);
+        assert_eq!(host.sent_input, vec![(ROOT_B, key_a.clone())]);
+        assert_eq!(router.input_in_flight(), 1);
+        router.on_input_event_ack(&mut host, ROOT_B, Some(9), None);
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(host.posted_acks, vec![(None, false)]);
+
+        // If focused OOPIF B dies, subsequent keys fall back cleanly to ROOT_A.
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        host.kill_root(ROOT_B);
+        router.on_local_root_gone(&mut host, ROOT_B, t0);
+        router.forward_input_event(&mut host, key_a.clone(), t0);
+        assert_eq!(host.sent_input, vec![(ROOT_A, key_a)]);
     }
 }

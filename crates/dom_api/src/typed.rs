@@ -613,6 +613,18 @@ pub trait ScriptFront: Front {
     /// Blink makes an iframe's frame, and runs a script, as it is
     /// inserted. Nothing by default: a front end with neither.
     fn update_elements(&mut self) {}
+
+    /// `ScriptHost::did_focus_frame`, for `el.focus()` and `window.focus()`.
+    /// Nothing by default: a front end with no frames.
+    fn did_focus_frame(&mut self, document: &NodeRoot) {
+        let _ = document;
+    }
+
+    /// `ScriptHost::focus_remote_frame`, for `iframe.focus()` on a remote
+    /// frame owner. Nothing by default: a front end with no remote frames.
+    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
+        let _ = owner;
+    }
 }
 
 pub trait Front: DictFront {
@@ -2158,6 +2170,20 @@ pub trait ScriptHost {
         let _ = (owner, sandbox);
     }
 
+    /// `document` took focus in this local root (uncanceled `mousedown`,
+    /// `element.focus()`, `window.focus()`, `autofocus`, or selection): its
+    /// host notifies the browser (`DidFocusFrame`). Nothing by default.
+    fn did_focus_frame(&mut self, document: &dom::NodeRoot) {
+        let _ = document;
+    }
+
+    /// Script or mouse focused a remote `<iframe>` element `owner`: its host
+    /// asks the browser (`FocusRemoteFrame`) to focus that remote child.
+    /// Nothing by default.
+    fn focus_remote_frame(&mut self, owner: &dom::NodeRoot) {
+        let _ = owner;
+    }
+
     /// `owner`'s browsing context is to navigate to `navigation`: its host
     /// loads the document. Nothing by default.
     fn navigate_child(&mut self, owner: &dom::NodeRoot, navigation: crate::ChildNavigation) {
@@ -2630,6 +2656,14 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
 
     fn reject_promise_with_reason(&mut self, promise: u64, signal: &Persistent<EventTargetImpl>) {
         self.0.reject_promise_with_reason(promise, signal);
+    }
+
+    fn did_focus_frame(&mut self, document: &NodeRoot) {
+        self.0.did_focus_frame(document);
+    }
+
+    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
+        self.0.focus_remote_frame(owner);
     }
 }
 

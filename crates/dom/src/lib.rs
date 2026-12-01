@@ -159,6 +159,7 @@ pub use file_reader::{
 };
 pub use flat::FlatChildren;
 pub use form::{FormAssociation, FormItem, PastNames, RadioList, disabled_walks, form_walks};
+pub use frame::FocusedFrameState;
 pub use frame::{
     BlobUrlRequest, DocumentLoader, ElementChange, FrameNavigation, FrameOwnerChange,
     NavigationInitiator, NavigationRequest, SubresourceCacheMode,
@@ -497,9 +498,14 @@ pub struct DocumentData {
     /// Scripting is disabled for it, sandboxed so (the sandboxed scripts
     /// flag): its lazy images aren't (`frame`, `image`).
     pub(crate) scripts_sandboxed: Cell<bool>,
-    /// A top-level document's: the document of its frame tree's focused
-    /// frame (`frame`; none: its own).
+    /// A top-level document's: the document (when local) or remote `<iframe>`
+    /// owner (when remote) of its frame tree's focused frame (`frame`; none
+    /// means `top` itself when `focused_frame_kind` is local, or elsewhere).
     pub(crate) focused_frame: Member<Node>,
+    /// Discriminant for [`FocusedFrameState`] on a local root's top document
+    /// (`FOCUSED_FRAME_LOCAL`, `FOCUSED_FRAME_REMOTE`, or
+    /// `FOCUSED_FRAME_ELSEWHERE`).
+    pub(crate) focused_frame_kind: Cell<u8>,
     /// Its live ranges, those whose start is in it, and its node
     /// iterators, those whose root is, weakly (`range`, `traversal`).
     pub(crate) live_ranges: Member<HeapVector<range::LiveRangeRef>>,

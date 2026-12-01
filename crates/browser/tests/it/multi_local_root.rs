@@ -807,6 +807,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
         visual_properties: props,
         hidden: false,
         focused: true,
+        is_focused_frame: true,
     });
     let handle_b = host.create_local_root(LocalRootInit {
         local_root: root_b,
@@ -819,6 +820,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
         visual_properties: props,
         hidden: false,
         focused: false,
+        is_focused_frame: false,
     });
 
     // Register both FrameSinkIds with Viz so both receive BeginFrames.

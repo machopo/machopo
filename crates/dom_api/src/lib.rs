@@ -167,7 +167,11 @@ pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
 pub use exception::{ApiError, DomException, ExceptionName, LEGACY_CODES, legacy_code};
 pub use fetch::{FetchedResponse, did_receive_response};
-pub use focus::{flush_autofocus_candidates, focus_fixup, set_initial_focus, set_page_focused};
+pub use focus::{
+    flush_autofocus_candidates, focus_fixup, init_focused_frame_elsewhere,
+    init_focused_frame_local, init_focused_frame_remote, set_focused_frame_elsewhere,
+    set_focused_frame_local, set_focused_frame_remote, set_initial_focus, set_page_focused,
+};
 pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
     LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, RemoteFrameToken,
@@ -208,6 +212,8 @@ pub use performance::RANDOMIZED_TRIGGER_RATE;
 /// What a DevTools session has on, as an engine is given it with its attach
 /// (`DevToolsQueued::Attach`).
 pub use protocol::renderer::DevToolsSessionState;
+/// Which frame owns tab focus relative to a local root (`SetFocusedFrame`).
+pub use protocol::renderer::FocusedFrameTarget;
 /// A document's and a frame's sandbox flags, as the browser has them
 /// (`protocol`'s): what an engine reads of them.
 pub use protocol::sandbox::SandboxFlags;
