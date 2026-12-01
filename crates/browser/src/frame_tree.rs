@@ -2835,7 +2835,7 @@ mod tests {
             "https://b.test/",
             b_origin,
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            PolicyContainer::default(),
         );
         let replaced = tree
             .did_commit_on(child, spec_token, 42, "https://b.test/")
@@ -2861,7 +2861,7 @@ mod tests {
             "https://c.test/",
             c_origin,
             SandboxFlags::NONE,
-            CrossOriginOpenerPolicy::UnsafeNone,
+            PolicyContainer::default(),
         );
         tree.did_commit_on(child, spec_token, 43, "https://c.test/")
             .unwrap();

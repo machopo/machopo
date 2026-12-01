@@ -287,6 +287,7 @@ pub(crate) async fn load(
             transport,
             request,
             crate::http_cache::transaction::Hop {
+                credentials,
                 method: &method,
                 url: &url,
                 accept,

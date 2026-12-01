@@ -507,10 +507,11 @@ fn url_escape(text: &str) -> String {
 }
 
 /// A dedicated worker has its own embedder policy, from its script's
-/// response (its owner's for a blob URL's script), and its loads go by it:
-/// a page of `require-corp` gets an `error` for a worker without one; a
-/// worker of `require-corp`'s loads of another origin need that origin's
-/// say, whatever its page's policy.
+/// response (for a blob URL's script, what made the URL's: a page's of
+/// none with a worker of the URL its `require-corp` child frame made, the
+/// child's), and its loads go by it: a page of `require-corp` gets an
+/// `error` for a worker without one; a worker of `require-corp`'s loads of
+/// another origin need that origin's say, whatever its page's policy.
 #[test]
 fn a_worker_has_its_own_embedder_policy() {
     let other = server(&[("/plain", net::test_server::Route::ok("text/plain", "plain"))]);
@@ -552,12 +553,35 @@ fn a_worker_has_its_own_embedder_policy() {
         ("/own", html(page("new Worker('/require-corp.js')"), None)),
         ("/blob", html(page(&blob), Some("require-corp"))),
         ("/open", html(page("new Worker('/none.js')"), None)),
+        (
+            "/maker",
+            html(
+                format!(
+                    "<script>parent.postMessage(URL.createObjectURL(\
+                     new Blob([\"{load}\"], {{type: 'text/javascript'}})), '*')</script>"
+                ),
+                Some("require-corp"),
+            ),
+        ),
+        (
+            "/made-elsewhere",
+            html(
+                format!(
+                    "<iframe src=/maker></iframe><script>onmessage = (e) => {{ {} }};</script>",
+                    page("new Worker(e.data)")
+                        .trim_start_matches("<script>")
+                        .trim_end_matches("</script>")
+                ),
+                None,
+            ),
+        ),
     ]);
     for (path, expected) in [
         ("/refused", "worker error"),
         ("/own", "worker blocked"),
         ("/blob", "worker blocked"),
         ("/open", "worker loaded"),
+        ("/made-elsewhere", "worker blocked"),
     ] {
         let (mut web_contents, host_rx) = crate::navigation::tab_in(crate::dom_storage::partition(
             &browser::Profile::in_memory(),

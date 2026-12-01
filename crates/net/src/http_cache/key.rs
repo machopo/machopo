@@ -6,9 +6,13 @@
 //!
 //! The key is Chromium's string: `1/0/_dk_`, then `s_` for a child frame's
 //! document and `cn_` for a main frame's navigation another site started,
-//! then the two sites and the URL, each after a space. `1/` is "credentials
-//! may be sent" (Chromium splits on it only behind a feature that isn't on
-//! by default), `0/` no upload (only `GET`s and `HEAD`s are read from it).
+//! then the two sites and the URL, each after a space. The first field is
+//! whether the hop sends credentials, `1/` or `0/` (Chromium's
+//! `SplitCacheByIncludeCredentials`, behind a feature it doesn't turn on by
+//! default; machopo does): what a request without them gets mustn't be
+//! what one with them stored, a page of `Cross-Origin-Embedder-Policy:
+//! credentialless` the user's own answer from another origin. The second
+//! is `0/`, no upload (only `GET`s and `HEAD`s are read from it).
 //! A navigation's sites are its URL's at each hop: a main frame's both, a
 //! child frame's its own.
 
@@ -16,11 +20,11 @@ use protocol::network::{RequestDestination, ResourceRequest};
 use site::Site;
 use url::Url;
 
-/// The key of `request`'s hop to `url`; `None` when it has no site to be
-/// kept under (an opaque top-level frame or frame, or a request the
-/// browser gave no trusted params): such a load goes past the cache, as
-/// Chromium's transient keys do.
-pub(crate) fn cache_key(request: &ResourceRequest, url: &Url) -> Option<String> {
+/// The key of `request`'s hop to `url`, sent with credentials or without;
+/// `None` when it has no site to be kept under (an opaque top-level frame
+/// or frame, or a request the browser gave no trusted params): such a load
+/// goes past the cache, as Chromium's transient keys do.
+pub(crate) fn cache_key(request: &ResourceRequest, url: &Url, credentials: bool) -> Option<String> {
     let trusted = request.trusted.as_ref()?;
     let url_site = Site::of_url(url);
     if url_site.is_opaque() {
@@ -48,7 +52,8 @@ pub(crate) fn cache_key(request: &ResourceRequest, url: &Url) -> Option<String> 
     let _ = spec.set_username("");
     let _ = spec.set_password(None);
     Some(format!(
-        "1/0/_dk_{}{}{top} {frame} {spec}",
+        "{}/0/_dk_{}{}{top} {frame} {spec}",
+        u8::from(credentials),
         if subframe_document { "s_" } else { "" },
         if cross_site_navigation { "cn_" } else { "" },
     ))
@@ -92,7 +97,7 @@ mod tests {
             subresource("https://a.example", "https://x.example"),
         );
         assert_eq!(
-            cache_key(&image, &url("https://img.c.example/i.png")).as_deref(),
+            cache_key(&image, &url("https://img.c.example/i.png"), true).as_deref(),
             Some("1/0/_dk_https://a.example https://x.example https://img.c.example/i.png")
         );
         // Another frame site, another entry.
@@ -101,8 +106,8 @@ mod tests {
             subresource("https://a.example", "https://y.example"),
         );
         assert_ne!(
-            cache_key(&image, &url("https://c.example/i.png")),
-            cache_key(&other, &url("https://c.example/i.png"))
+            cache_key(&image, &url("https://c.example/i.png"), true),
+            cache_key(&other, &url("https://c.example/i.png"), true)
         );
     }
 
@@ -113,8 +118,8 @@ mod tests {
             subresource("https://a.example", "https://a.example"),
         );
         assert_eq!(
-            cache_key(&script, &url("https://u:p@c.example/s.js#top")),
-            cache_key(&script, &url("https://c.example/s.js"))
+            cache_key(&script, &url("https://u:p@c.example/s.js#top"), true),
+            cache_key(&script, &url("https://c.example/s.js"), true)
         );
     }
 
@@ -122,7 +127,7 @@ mod tests {
     fn no_site_no_key() {
         let url = url("https://c.example/i.png");
         assert_eq!(
-            cache_key(&request(RequestDestination::Image, None), &url),
+            cache_key(&request(RequestDestination::Image, None), &url, true),
             None
         );
         let opaque_top = TrustedParams {
@@ -130,7 +135,11 @@ mod tests {
             ..TrustedParams::default()
         };
         assert_eq!(
-            cache_key(&request(RequestDestination::Image, Some(opaque_top)), &url),
+            cache_key(
+                &request(RequestDestination::Image, Some(opaque_top)),
+                &url,
+                true
+            ),
             None
         );
         let opaque_frame = TrustedParams {
@@ -140,9 +149,29 @@ mod tests {
         assert_eq!(
             cache_key(
                 &request(RequestDestination::Image, Some(opaque_frame)),
-                &url
+                &url,
+                true
             ),
             None
+        );
+    }
+
+    /// A hop without credentials is kept apart from one with them: `0/`
+    /// for it, `1/` for the other.
+    #[test]
+    fn a_hop_without_credentials_is_kept_apart() {
+        let image = request(
+            RequestDestination::Image,
+            subresource("https://a.example", "https://a.example"),
+        );
+        let url = url("https://c.example/i.png");
+        assert_eq!(
+            cache_key(&image, &url, false).as_deref(),
+            Some("0/0/_dk_https://a.example https://a.example https://c.example/i.png")
+        );
+        assert_eq!(
+            cache_key(&image, &url, true).as_deref(),
+            Some("1/0/_dk_https://a.example https://a.example https://c.example/i.png")
         );
     }
 
@@ -162,16 +191,16 @@ mod tests {
         let to = url("https://www.c.example/page");
         let expected = "https://c.example https://c.example https://www.c.example/page";
         assert_eq!(
-            cache_key(&navigation(None), &to),
+            cache_key(&navigation(None), &to, true),
             Some(format!("1/0/_dk_{expected}"))
         );
         assert_eq!(
-            cache_key(&navigation(Some("https://c.example")), &to),
+            cache_key(&navigation(Some("https://c.example")), &to, true),
             Some(format!("1/0/_dk_{expected}"))
         );
         for other in ["https://a.example", "http://c.example", "null"] {
             assert_eq!(
-                cache_key(&navigation(Some(other)), &to),
+                cache_key(&navigation(Some(other)), &to, true),
                 Some(format!("1/0/_dk_cn_{expected}")),
                 "{other}"
             );
@@ -189,7 +218,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            cache_key(&iframe, &url("https://x.example/f.html")).as_deref(),
+            cache_key(&iframe, &url("https://x.example/f.html"), true).as_deref(),
             Some("1/0/_dk_s_https://a.example https://x.example https://x.example/f.html")
         );
     }

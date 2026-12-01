@@ -122,6 +122,14 @@ html/browsers/windows/browsing-context-names/
 # `Cross-Origin-Opener-Policy`: the whole directory but for its reports
 # (`reporting/`, `disabled`: no Reporting API).
 html/cross-origin-opener-policy/
+# `Cross-Origin-Embedder-Policy` and cross-origin isolation: the whole
+# directory, what needs what machopo doesn't have (reports, service and
+# shared workers, Cache Storage, `BroadcastChannel`, `<iframe
+# credentialless>`, an iframe's `allow`) expected to fail, or `disabled`
+# where it would time out.
+html/cross-origin-embedder-policy/
+# `SharedArrayBuffer`s posted within an agent cluster and across one.
+html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/
 # The base URL of an `about:blank` or srcdoc document: its creator's, its
 # initiator's, its container's.
 html/infrastructure/urls/base-url/

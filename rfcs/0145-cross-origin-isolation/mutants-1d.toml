@@ -19,8 +19,8 @@ to = '''            .compatible_with_cross_origin_isolation()
 [[mutant]]
 name = "a local scheme's worker has its response's policy"
 file = "crates/browser/src/render_process_host.rs"
-from = '''        let policy = if local {'''
-to = '''        let policy = if false && local {'''
+from = '''        } else if matches!(scheme.as_deref(), Ok("about" | "data")) {'''
+to = '''        } else if false && matches!(scheme.as_deref(), Ok("about" | "data")) {'''
 
 [[mutant]]
 name = "an insecure context's worker has its response's policy"

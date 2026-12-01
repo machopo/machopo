@@ -45,6 +45,9 @@ use crate::url_loader::local_timing;
 /// What a hop sends: its request's method, URL, `Accept` (unless the
 /// headers have one), headers and body.
 pub(crate) struct Hop<'a> {
+    /// Whether it sends credentials (Fetch's includeCredentials): its
+    /// cache entries are apart from those of a hop that doesn't.
+    pub(crate) credentials: bool,
     pub(crate) method: &'a str,
     pub(crate) url: &'a Url,
     pub(crate) accept: &'a str,
@@ -80,7 +83,7 @@ pub(crate) async fn send(
         ))
     };
     let key = (!flags.disable_cache)
-        .then(|| cache_key(request, hop.url))
+        .then(|| cache_key(request, hop.url, hop.credentials))
         .flatten();
     let Some(key) = key else {
         return if flags.only_from_cache {

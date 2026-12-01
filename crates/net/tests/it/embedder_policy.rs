@@ -279,3 +279,50 @@ fn require_corp_blocks_another_origins_response_without_the_header() {
         None
     );
 }
+
+/// A response a request with credentials stored in the HTTP cache isn't
+/// what a `credentialless` document's request without them gets (the
+/// cache split by whether a request sends credentials, as Chromium's
+/// `SplitCacheByIncludeCredentials`): it goes to the server, and what it
+/// stores is what the next one without them gets.
+#[test]
+fn credentialless_gets_nothing_a_credentialed_request_cached() {
+    let network = network();
+    let server = TestServer::start(routes(vec![(
+        "/cacheable",
+        Route::ok("text/plain", "for whom it may concern")
+            .with_header("Cache-Control", "max-age=3600")
+            .with_header("Cross-Origin-Resource-Policy", "cross-origin"),
+    )]))
+    .unwrap();
+    let a = |path: &str| server.url_for_host("a.localhost", path);
+    let origin_a = a("/").trim_end_matches('/').to_owned();
+    let origin_sub = server
+        .url_for_host("sub.a.localhost", "/")
+        .trim_end_matches('/')
+        .to_owned();
+    let site = "http://a.localhost";
+    let set = no_cors(
+        a("/set"),
+        document(&origin_a, site, CrossOriginEmbedderPolicy::UnsafeNone),
+    );
+    assert_eq!(load(&network, set), None);
+    let asked = || {
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.target == "/cacheable")
+            .count()
+    };
+    for (embedder, expected, sent_cookies) in [
+        (CrossOriginEmbedderPolicy::UnsafeNone, 1, "lax none"),
+        (CrossOriginEmbedderPolicy::UnsafeNone, 1, "lax none"),
+        (CrossOriginEmbedderPolicy::Credentialless, 2, ""),
+        (CrossOriginEmbedderPolicy::Credentialless, 2, ""),
+    ] {
+        let request = no_cors(a("/cacheable"), document(&origin_sub, site, embedder));
+        assert_eq!(load(&network, request), None);
+        assert_eq!(asked(), expected, "{embedder:?}");
+        assert_eq!(sent(&server, "/cacheable"), sent_cookies, "{embedder:?}");
+    }
+}

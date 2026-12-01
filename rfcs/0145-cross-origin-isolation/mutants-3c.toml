@@ -1,0 +1,39 @@
+# RFC 0145, Stage 3c: what the WPT import found: a blob URL worker's
+# embedder policy is its maker's, and the HTTP cache keeps requests without
+# credentials apart from those with them.
+timeout = 2400
+test = ["sh", "-c", "cargo test -q -p browser --lib render_process_host && cargo test -q -p browser --test it cross_origin_embedder_policy::a_worker_has_its_own && cargo test -q -p net --lib http_cache::key && cargo test -q -p net --test it embedder_policy"]
+
+[[mutant]]
+name = "a blob URL worker's policy is its owner's"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            self.blob_maker.unwrap_or(self.owner).embedder_policy'''
+to = '''            self.owner.embedder_policy'''
+
+[[mutant]]
+name = "the IO thread finds no blob URL's maker"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                            .then(|| self.network.blob_url_policy_container(&request.url));'''
+to = '''                            .then(|| self.network.blob_url_policy_container(&request.url))
+                            .filter(|_| false);'''
+
+[[mutant]]
+name = "the cache key doesn't tell credentials"
+file = "crates/net/src/http_cache/key.rs"
+from = '''        u8::from(credentials),'''
+to = '''        u8::from(credentials || true),'''
+
+[[mutant]]
+name = "every hop is cached as credentialed"
+file = "crates/net/src/url_loader.rs"
+from = '''                credentials,
+                method: &method,'''
+to = '''                credentials: true,
+                method: &method,'''
+
+[[mutant]]
+name = "a blob URL worker's script isn't checked"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let _ = to_renderer.send(None, load.answer(checked(result)));'''
+to = '''        let _ = &checked;
+        let _ = to_renderer.send(None, load.answer(result));'''

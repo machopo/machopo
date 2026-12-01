@@ -639,9 +639,11 @@ impl Worker {
 
 /// What a dedicated worker's main script is checked by as its response
 /// comes: its owner's policy container (the loader's it was made with),
+/// the policy container of what made its `blob:` URL (none for another),
 /// and where the worker's embedder policy goes.
 struct WorkerScriptCheck {
     owner: net::policy_container::PolicyContainer,
+    blob_maker: Option<net::policy_container::PolicyContainer>,
     embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
 }
 
@@ -650,15 +652,19 @@ impl WorkerScriptCheck {
     /// policy compatible with cross-origin isolation where its owner has
     /// (HTML's "check a global object's embedder policy"; Chromium's
     /// `DedicatedWorkerHost::CheckCOEP`, which fails the script's load):
-    /// else the worker's policy kept. The worker's is its owner's for a
-    /// script of a local scheme (`blob:`, `data:`), else its response's in
-    /// a secure context, its owner's (HTML's "run a worker").
+    /// else the worker's policy kept. The worker's is what made its
+    /// script's URL's for a `blob:` one (HTML's "create a policy container
+    /// from a fetch response": the blob URL entry's environment's, not the
+    /// owner's), its owner's for another of a local scheme (`about:`,
+    /// `data:`), else its response's in a secure context, its owner's
+    /// (HTML's "run a worker").
     fn check(&self, result: LoadResult) -> LoadResult {
         use protocol::network::CrossOriginEmbedderPolicy;
         let response = result?;
-        let local = url::Url::parse(&response.head.url)
-            .is_ok_and(|url| matches!(url.scheme(), "about" | "blob" | "data"));
-        let policy = if local {
+        let scheme = url::Url::parse(&response.head.url).map(|url| url.scheme().to_owned());
+        let policy = if scheme.as_deref() == Ok("blob") {
+            self.blob_maker.unwrap_or(self.owner).embedder_policy
+        } else if matches!(scheme.as_deref(), Ok("about" | "data")) {
             self.owner.embedder_policy
         } else if self.owner.is_web_secure_context {
             net::cross_origin_embedder_policy::parse(&response.head.headers)
@@ -2017,7 +2023,10 @@ impl IoThreadHost {
                             || request.initiator.as_deref() == Some("null");
                         request.trusted = trusted;
                         let known = Worker::new(loader, opaque);
+                        let blob_maker = is_blob_url(&request.url)
+                            .then(|| self.network.blob_url_policy_container(&request.url));
                         let check = WorkerScriptCheck {
+                            blob_maker,
                             owner: self
                                 .loaders
                                 .lock()
@@ -2508,7 +2517,8 @@ pub(crate) mod tests {
     /// A dedicated worker's main script, as its response comes: refused
     /// for a worker without the embedder policy its owner requires; else
     /// the worker's kept: its response's in a secure context, its owner's
-    /// for a script of a local scheme, none in an insecure context.
+    /// for a `data:` script, what made it's for a `blob:` one (not its
+    /// owner's, either way), none in an insecure context.
     #[test]
     fn a_workers_script_is_checked_by_its_owners_embedder_policy() {
         use net::policy_container::PolicyContainer;
@@ -2543,9 +2553,13 @@ pub(crate) mod tests {
             ..PolicyContainer::default()
         };
         // What the worker's policy is, or why its script is refused.
-        let checked = |owner: PolicyContainer, url: &str, coep: Option<&str>| {
+        let checked_by = |owner: PolicyContainer,
+                          blob_maker: Option<PolicyContainer>,
+                          url: &str,
+                          coep: Option<&str>| {
             let check = WorkerScriptCheck {
                 owner,
+                blob_maker,
                 embedder_policy: Arc::new(OnceLock::new()),
             };
             check
@@ -2553,6 +2567,7 @@ pub(crate) mod tests {
                 .map(|_| *check.embedder_policy.get().expect("kept"))
                 .map_err(|error| error.blocked_by_response)
         };
+        let checked = |owner, url: &str, coep| checked_by(owner, None, url, coep);
         let script = "https://a.example/worker.js";
         assert_eq!(
             checked(owner(Coep::RequireCorp, true), script, None),
@@ -2578,13 +2593,38 @@ pub(crate) mod tests {
             Ok(Coep::UnsafeNone),
             "none in an insecure context"
         );
-        for local in ["blob:https://a.example/0f5c", "data:text/javascript,"] {
-            assert_eq!(
-                checked(owner(Coep::RequireCorp, true), local, None),
-                Ok(Coep::RequireCorp),
-                "{local}: its owner's"
-            );
-        }
+        assert_eq!(
+            checked(
+                owner(Coep::RequireCorp, true),
+                "data:text/javascript,",
+                None
+            ),
+            Ok(Coep::RequireCorp),
+            "data: its owner's"
+        );
+        let blob = "blob:https://a.example/0f5c";
+        assert_eq!(
+            checked_by(
+                owner(Coep::UnsafeNone, true),
+                Some(owner(Coep::RequireCorp, true)),
+                blob,
+                None
+            ),
+            Ok(Coep::RequireCorp),
+            "blob: its maker's, not its owner's"
+        );
+        assert_eq!(
+            checked_by(
+                owner(Coep::RequireCorp, true),
+                Some(owner(Coep::UnsafeNone, true)),
+                blob,
+                None
+            ),
+            Err(Some(
+                protocol::network::BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader
+            )),
+            "blob: a maker's of none, which its owner refuses"
+        );
     }
 
     /// Script's cookies through a loader: of a URL of the loader's origin,

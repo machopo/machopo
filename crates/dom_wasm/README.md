@@ -57,7 +57,7 @@ set.with(index, |mut cx| {
 ```
 
 - **用 wasmtime-wasi 的 p3，除了 monotonic clock**（`src/wasi.rs`）：wasmtime-wasi 的等待用 tokio 的 timer，而跑 guest 的 thread 沒有 tokio 的 runtime。這裡的 `wait-for`、`wait-until` 只在 Store 的 `GuestClock` 記一個期限；embedder 讀最早的期限（`next_deadline`）、到時候再跑這個 Store 一輪，那一輪開始前呼叫 `wake_due`。期限用 embedder 給的時間，不是 DOM 的 timer。
-- **guest 讀到的時鐘降到 100 µs**（`CLOCK_RESOLUTION`，和 `performance.now()` 一樣不給更細的）；等待的期限照原本的時間算。
+- **guest 讀到的時鐘降到 100 µs**（`CLOCK_RESOLUTION`，和不是 cross-origin isolated 的 realm 的 `performance.now()` 一樣不給更細的）；等待的期限照原本的時間算。
 - **stdout、stderr 一行一行交給 sink**（不含換行），寫的當下就給，不等待；最後沒有換行的一行在輸出關閉時（Store 丟掉）才給：WASI 的 stream 沒有 flush。沒有檔案、socket、引數和環境變數（interface 接上了，guest 拿不到東西）。
 - **一輪**（`poll_until_idle`，`src/turn.rs`）：Store 只在有事要做時借出來，`run_concurrent` 的 future poll 到做完、或 pending 而且上一次 poll 沒有叫醒 waker 為止，然後丟掉。guest 的 task 和 host 函式的 future 留在 Store 裡，下一輪接著跑。這一輪的 waker 跟著丟掉，所以 guest 等的東西到了要由 embedder 自己排下一輪；`GuestClock` 留著的是 wasmtime 給 host 函式的 future 的 waker（叫醒它，下一輪才會 poll 那個 future）。
 - **guest 只能在 async 的 export 裡等待**：不是 async 的 export 回傳之前等待會 trap（Component Model 的規定）。
