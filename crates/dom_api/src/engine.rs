@@ -1043,6 +1043,28 @@ pub trait ScriptEngine: ParserHost {
     /// so the caller can drop it cleanly.
     fn destroy_local_root(&mut self, root: crate::FrameId) -> Option<Box<dyn FrameLayout>>;
 
+    /// `destroy_local_root` for a main frame whose document goes to another
+    /// process while windows here still reach it (Blink's `Frame::Swap` of
+    /// a local main frame for a `RemoteFrame`, as `Unload` asks with a
+    /// proxy's token): its browsing context's global proxy stays the same
+    /// object, the window of the proxy `init` describes, and the windows
+    /// whose `opener` it was have that one as theirs. As
+    /// `destroy_local_root` for an engine with no remote windows.
+    fn swap_local_root_to_remote(
+        &mut self,
+        root: crate::FrameId,
+        _init: RemoteFrameInit,
+    ) -> Option<Box<dyn FrameLayout>> {
+        self.destroy_local_root(root)
+    }
+
+    /// The frame that opened `frame`'s browsing context is `opener` now, as
+    /// the browser tells (Blink's `Frame::SetOpener`; none: it has none, or
+    /// was disowned), both named as this engine knows them: a local root
+    /// (its window's `opener` once its first document commits, or at once
+    /// if one has) or a proxy.
+    fn set_frame_opener(&mut self, _frame: crate::FrameToken, _opener: Option<crate::FrameToken>) {}
+
     /// Whether `root` is a currently live local root in this engine.
     fn has_local_root(&mut self, root: crate::FrameId) -> bool;
 

@@ -75,5 +75,5 @@ pub use storage_partition::StoragePartition;
 pub use user_agent::user_agent;
 pub use web_contents::{
     ContentsEvent, ContentsEventCallback, InitiatedElsewhere, InitiatorState, MAX_TITLE_CHARS,
-    NavigationStarted, NewWindowParams, OpenUrlParams, WebContents,
+    NavigationStarted, NewWindowParams, OpenUrlParams, Peers, WebContents,
 };

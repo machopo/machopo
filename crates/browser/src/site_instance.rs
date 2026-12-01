@@ -372,6 +372,34 @@ impl RenderProcessHosts {
         instance: &Rc<SiteInstance>,
         local_root: LocalFrameToken,
     ) -> Option<RenderProcessHost> {
+        self.release_local_root_swapping(instance, local_root, None)
+    }
+
+    /// Whether `instance`'s renderer hosts a local root other than
+    /// `local_root` (Chromium's `SiteInstanceGroup::active_frame_count`
+    /// above one): a frame that leaves it may still be reached from there.
+    pub(crate) fn has_other_local_roots(
+        &self,
+        instance: &Rc<SiteInstance>,
+        local_root: LocalFrameToken,
+    ) -> bool {
+        self.hosts.get(&instance.renderer).is_some_and(|hosted| {
+            hosted
+                .local_roots
+                .iter()
+                .any(|entry| entry.local_root != local_root)
+        })
+    }
+
+    /// `release_local_root`, of a main frame whose document went to another
+    /// renderer: where its renderer stays for other local roots, `swap` is
+    /// the proxy it leaves there (none: nothing there is to reach it).
+    pub(crate) fn release_local_root_swapping(
+        &mut self,
+        instance: &Rc<SiteInstance>,
+        local_root: LocalFrameToken,
+        swap: Option<protocol::renderer::RemoteMainFrame>,
+    ) -> Option<RenderProcessHost> {
         let hosted = self.hosts.get_mut(&instance.renderer)?;
         let before = hosted.local_roots.len();
         hosted
@@ -381,7 +409,7 @@ impl RenderProcessHosts {
         if !hosted.local_roots.is_empty() {
             if removed {
                 hosted.retired_roots.insert(local_root);
-                hosted.host.destroy_local_root(local_root);
+                hosted.host.destroy_local_root(local_root, swap);
             }
             return None;
         }

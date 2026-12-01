@@ -804,6 +804,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
         parent: None,
         replication: protocol::renderer::FrameReplicationState::default(),
         replaces: None,
+        opener: None,
         frame_sink_id: sink_a,
         visual_properties: props,
         hidden: false,
@@ -818,6 +819,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
         parent: None,
         replication: protocol::renderer::FrameReplicationState::default(),
         replaces: None,
+        opener: None,
         frame_sink_id: sink_b,
         visual_properties: props,
         hidden: false,
@@ -904,7 +906,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
     assert_eq!(viz.color(sink_b), Some([0, 0, 255, 255]));
 
     // Destroy root_b while keeping the shared PageToken and root_a alive.
-    host.destroy_local_root(root_b);
+    host.destroy_local_root(root_b, None);
     let _ = viz.tx.send(VizMsg::InvalidateFrameSinkId(sink_b));
 
     let frames_before = viz.frames(sink_a);

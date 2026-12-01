@@ -512,7 +512,7 @@ fn window_opener_preserves_and_retargets_across_navigations_and_null_disowns() {
             .window_opener(cx.window_of(popup_doc.get(cx.gc)).unwrap())
             .expect("popup still has an opener");
         assert!(
-            elise::Gc::ptr_eq(actual, expected),
+            actual.ptr_eq(expected.into()),
             "popup's dom::Window.opener must point to the navigated opener Window"
         );
     });

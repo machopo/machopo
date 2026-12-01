@@ -1,0 +1,278 @@
+# RFC 0147, Stage 4a: a window's opener across processes (the browser's
+# record of who opened a tab, the proxies up the opener chain, a main frame
+# swapped for a proxy in the renderer it leaves and back, messages and
+# navigations between tabs of a browsing instance).
+timeout = 3000
+# Not here, equivalent: `remote_opener` without its check that the window
+# is detached. Detaching a remote window clears its opener
+# (`Cx::detach_remote_window`), so the check never decides; it stays for
+# the reader.
+test = ["sh", "-c", "cargo test -q -p dom_js --test it remote_opener && cargo test -q -p shell --test it -- oopif_popup oopif_opener oopif_frame_in"]
+
+[[mutant]]
+name = "a local root forgets the opener told before its document"
+file = "crates/dom_js/src/frames.rs"
+from = '''        data.opener = opener;
+    }
+    let target = window_of_token(state, frame);'''
+to = '''        let _ = data;
+    }
+    let target = window_of_token(state, frame);'''
+
+[[mutant]]
+name = "a proxy's opener isn't set"
+file = "crates/dom_js/src/frames.rs"
+from = '''            Some(dom::DomWindow::Remote(window)) => cx.set_remote_window_opener(window, opener),
+            None => {}'''
+to = '''            Some(dom::DomWindow::Remote(_)) => {}
+            None => {}'''
+
+[[mutant]]
+name = "a committed window's opener isn't changed by the browser's word"
+file = "crates/dom_js/src/frames.rs"
+from = '''            Some(dom::DomWindow::Local(window)) => cx.set_window_opener(window, opener),
+            Some(dom::DomWindow::Remote(window))'''
+to = '''            Some(dom::DomWindow::Local(_)) => {}
+            Some(dom::DomWindow::Remote(window))'''
+
+[[mutant]]
+name = "windows here keep the old window as opener when it changes"
+file = "crates/dom_js/src/frames.rs"
+from = '''                cx.set_window_opener(top, Some(after));
+            }
+        }
+        for remote in &remotes {
+            let remote = remote.get(cx.gc);
+            if cx
+                .remote_window_opener(remote)'''
+to = '''                let _ = top;
+            }
+        }
+        for remote in &remotes {
+            let remote = remote.get(cx.gc);
+            if cx
+                .remote_window_opener(remote)'''
+
+[[mutant]]
+name = "a main frame swapped for a proxy gets a new global proxy"
+file = "crates/dom_js/src/engine.rs"
+from = '''            crate::window::create_remote_window_proxy(scope, &window, Some(proxy));
+        }
+        self.state().frames.push_remote('''
+to = '''            let _ = proxy;
+            crate::window::create_remote_window_proxy(scope, &window, None);
+        }
+        self.state().frames.push_remote('''
+
+[[mutant]]
+name = "what a main frame opened loses it as it is swapped for a proxy"
+file = "crates/dom_js/src/engine.rs"
+from = '''            crate::frames::retarget_openers(
+                state,
+                &crate::frames::WindowRoot::Local(before),
+                &crate::frames::WindowRoot::Remote(window.clone()),
+            );'''
+to = '''            let _ = before;'''
+
+[[mutant]]
+name = "a local root's first window takes no opener"
+file = "crates/dom_js/src/engine.rs"
+from = '''                if let Some(opener) = opener {
+                    state.dom.mutate(|cx| {
+                        if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                            cx.set_window_opener(window, opener.get(cx));'''
+to = '''                if let Some(opener) = opener.filter(|_| false) {
+                    state.dom.mutate(|cx| {
+                        if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                            cx.set_window_opener(window, opener.get(cx));'''
+
+[[mutant]]
+name = "what a proxy opened loses it as a local root replaces it"
+file = "crates/dom_js/src/engine.rs"
+from = '''                if let Some(replaced) = &replaced {
+                    crate::frames::retarget_openers('''
+to = '''                if let Some(replaced) = replaced.as_ref().filter(|_| false) {
+                    crate::frames::retarget_openers('''
+
+[[mutant]]
+name = "a remote window's opener is its parent"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''                        "opener" => dom_api::remote_opener(cx, window),'''
+to = '''                        "opener" => dom_api::remote_parent(cx, window),'''
+
+[[mutant]]
+name = "the renderer forgets a new proxy's opener"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                engine.set_frame_opener(FrameToken::Remote(token), opener);
+            }
+            return;'''
+to = '''                let _ = opener;
+            }
+            return;'''
+
+[[mutant]]
+name = "the renderer forgets a new local root's opener"
+file = "crates/renderer/src/render_thread/devtools.rs"
+from = '''        if root.opener.is_some() {
+            engine.set_frame_opener(FrameToken::Local(root.token), root.opener);
+        }'''
+to = '''        if root.opener.is_some() && false {
+            engine.set_frame_opener(FrameToken::Local(root.token), root.opener);
+        }'''
+
+[[mutant]]
+name = "the renderer destroys a main frame told to leave a proxy"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            (Some(engine), Some(root_frame), Some(swap)) if let Some(page_id) = page_id => {'''
+to = '''            (Some(engine), Some(root_frame), Some(swap)) if let Some(page_id) = page_id.filter(|_| false) => {'''
+
+[[mutant]]
+name = "the renderer forgets the opener of the proxy a main frame leaves"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                engine.set_frame_opener(FrameToken::Remote(token), opener);
+                self.sync_devtools_wants();'''
+to = '''                let _ = (token, opener);
+                self.sync_devtools_wants();'''
+
+[[mutant]]
+name = "a tab opened by script has no opener in the browser"
+file = "crates/browser/src/web_contents.rs"
+from = '''            opener: Some(opened_by),'''
+to = '''            opener: None,'''
+
+[[mutant]]
+name = "no renderer swap keeps the tab among its windows"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let related = self.site_per_process
+            && browsing_instance == self.main_site_instance().browsing_instance();'''
+to = '''        let related = false && self.site_per_process
+            && browsing_instance == self.main_site_instance().browsing_instance();'''
+
+[[mutant]]
+name = "a swap to another browsing instance keeps the tab among its windows"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let related = self.site_per_process
+            && browsing_instance == self.main_site_instance().browsing_instance();'''
+to = '''        let related = self.site_per_process;'''
+
+[[mutant]]
+name = "a main frame's proxy in the renderer it comes to isn't replaced"
+file = "crates/browser/src/web_contents.rs"
+from = '''            if related {
+                init.replaces = self'''
+to = '''            if related && false {
+                init.replaces = self'''
+
+[[mutant]]
+name = "the new renderer gets no proxies of the opener chain"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.create_opener_proxies(hosts, peers, &new_instance);
+            init.opener = self.opener_token_in(peers, new_renderer);'''
+to = '''            init.opener = self.opener_token_in(peers, new_renderer);'''
+
+[[mutant]]
+name = "the new local root isn't told its opener"
+file = "crates/browser/src/web_contents.rs"
+from = '''            init.opener = self.opener_token_in(peers, new_renderer);'''
+to = '''            init.opener = None;'''
+
+[[mutant]]
+name = "a main frame leaves no proxy in the renderer it leaves"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let swap = (related
+            && !old_root_host.crashed'''
+to = '''        let swap = (false
+            && !old_root_host.crashed'''
+
+[[mutant]]
+name = "the proxy a main frame leaves has no opener"
+file = "crates/browser/src/web_contents.rs"
+from = '''            opener: self.opener_token_in(peers, old_renderer),'''
+to = '''            opener: None,'''
+
+[[mutant]]
+name = "a main frame's proxies elsewhere go as it changes renderer"
+file = "crates/browser/src/web_contents.rs"
+from = '''            if renderer != new_renderer {
+                self.frame_tree.insert_proxy(root_node, renderer, proxy);
+            }'''
+to = '''            if renderer != new_renderer && false {
+                self.frame_tree.insert_proxy(root_node, renderer, proxy);
+            }'''
+
+[[mutant]]
+name = "the proxy a main frame leaves isn't recorded"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if let Some(token) = swapped.filter(|_| replaced.is_none()) {'''
+to = '''        if let Some(token) = swapped.filter(|_| replaced.is_none() && false) {'''
+
+[[mutant]]
+name = "a subframe's new renderer gets no proxies of the opener chain"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.create_opener_proxies(hosts, peers, &instance);
+            let root_opener = self.opener_token_in(peers, target_renderer);'''
+to = '''            let root_opener = self.opener_token_in(peers, target_renderer);'''
+
+[[mutant]]
+name = "a subframe's new renderer's main frame proxy has no opener"
+file = "crates/browser/src/web_contents.rs"
+from = '''            let root_opener = self.opener_token_in(peers, target_renderer);
+            self.create_proxies_for_site_instance(hosts, &instance, root_opener);'''
+to = '''            let root_opener = None;
+            self.create_proxies_for_site_instance(hosts, &instance, root_opener);'''
+
+[[mutant]]
+name = "a message for a frame of another tab is dropped"
+file = "crates/browser/src/web_contents.rs"
+from = '''                peers.tabs.iter().find_map(|contents| {
+                    let node = contents.frame_tree.node_of_remote(renderer, target)?;
+                    Some((&contents.frame_tree, node))
+                })'''
+to = '''                peers.tabs.iter().filter(|_| false).find_map(|contents| {
+                    let node = contents.frame_tree.node_of_remote(renderer, target)?;
+                    Some((&contents.frame_tree, node))
+                })'''
+
+[[mutant]]
+name = "a navigation of a frame of another tab is dropped"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    return self.begin_navigation_of_peer(
+                        hosts,'''
+to = '''                    return;
+                    #[expect(unreachable_code, reason = "the mutant")]
+                    self.begin_navigation_of_peer(
+                        hosts,'''
+
+[[mutant]]
+name = "the end of the cancellation window of another tab's navigation is lost"
+file = "crates/browser/src/web_contents.rs"
+from = '''                if let Some(at) = peer {
+                    self.with_peer(peers, at, |peer, peers| {
+                        peer.cancellation_windows_ended(hosts, peers, renderer, &[id]);'''
+to = '''                if let Some(at) = peer.filter(|_| false) {
+                    self.with_peer(peers, at, |peer, peers| {
+                        peer.cancellation_windows_ended(hosts, peers, renderer, &[id]);'''
+
+[[mutant]]
+name = "a tab acted on for another isn't lent that other"
+file = "crates/browser/src/web_contents.rs"
+from = '''        others.push(self);
+        Some(act(peer, &mut Peers::new(others)))'''
+to = '''        let _ = &self;
+        Some(act(peer, &mut Peers::new(others)))'''
+
+[[mutant]]
+name = "a tab's opener chain stops at its opener"
+file = "crates/browser/src/web_contents.rs"
+from = '''            chain.push(at);
+            opener = peers.tabs.get(at).and_then(|contents| contents.opener);'''
+to = '''            chain.push(at);
+            opener = None;'''
+
+[[mutant]]
+name = "an opener that is gone is still the opener"
+file = "crates/dom_api/src/frame.rs"
+from = '''        .window_opener(this)
+        .filter(|&opener| !is_gone(cx, opener)))'''
+to = '''        .window_opener(this)
+        .filter(|&opener| !is_gone(cx, opener) || true))'''

@@ -399,8 +399,8 @@ fn remote_location<'s>(
 /// realm for the member's own path to run in, and only these members
 /// (Blink's `RemoteDOMWindow` has no more than `DOMWindow`'s cross-origin
 /// ones). What needs the other process isn't done yet: `close()` and
-/// `focus()` do nothing, and `opener` is null (`postMessage` and what
-/// navigates it are `CrossOriginMember::call`'s).
+/// `focus()` do nothing (`postMessage` and what navigates it are
+/// `CrossOriginMember::call`'s).
 fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) {
     let this = info.args().this();
     info.with_scope(|mut scope, mut rv| match (M::NAME, M::KIND) {
@@ -408,15 +408,15 @@ fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) {
         ("length", MemberKind::Getter) => {
             rv.set_uint32(child_window_count(&mut scope, this));
         }
-        ("parent" | "top", MemberKind::Getter) => {
+        ("parent" | "top" | "opener", MemberKind::Getter) => {
             let found = {
                 let (state, mut no_gc) = scope.state();
                 state.dom.read(|cx| {
                     let window = no_gc.unwrap::<RemoteWindow>(cx.gc, this)?;
-                    let found = if M::NAME == "top" {
-                        dom_api::remote_top(cx, window)
-                    } else {
-                        dom_api::remote_parent(cx, window)
+                    let found = match M::NAME {
+                        "top" => dom_api::remote_top(cx, window),
+                        "opener" => dom_api::remote_opener(cx, window),
+                        _ => dom_api::remote_parent(cx, window),
                     }?;
                     no_gc.wrapper(cx.object_wrapper_edge(found.into()))
                 })
@@ -426,7 +426,6 @@ fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) {
                 None => rv.set_null(),
             }
         }
-        ("opener", MemberKind::Getter) => rv.set_null(),
         ("closed", MemberKind::Getter) => {
             let closed = {
                 let (state, mut no_gc) = scope.state();

@@ -243,6 +243,35 @@ pub struct NavigationStarted {
 /// renderer events pass `None`; tab-scoped events pass `Some(tab)`.
 pub type ContentsEventCallback = Box<dyn Fn(Option<TabId>, ContentsEvent) + Send>;
 
+/// The other tabs of a tab's browsing instance, lent to it while it handles
+/// a renderer's message or a navigation's step: the tabs its frames' script
+/// may reach (the one that opened it, the ones it opened), whose frame
+/// trees it reads and adds proxies to as one of them changes renderer.
+/// Chromium's `FrameTreeNode` points at its opener's, in whatever
+/// `WebContents`; here each tab owns its tree, and whoever owns the tabs
+/// lends them.
+pub struct Peers<'a> {
+    tabs: Vec<&'a mut WebContents>,
+}
+
+impl<'a> Peers<'a> {
+    /// No other tab: what a tab with no opener and no window of its own
+    /// is handled with.
+    pub fn none() -> Self {
+        Self { tabs: Vec::new() }
+    }
+
+    /// `tabs`: every other tab of the browsing instance.
+    pub fn new(tabs: Vec<&'a mut WebContents>) -> Self {
+        Self { tabs }
+    }
+
+    /// Where the tab `tab` is among them.
+    fn position(&self, tab: TabId) -> Option<usize> {
+        self.tabs.iter().position(|contents| contents.tab == tab)
+    }
+}
+
 /// `content::WebContents`: one tab.
 pub struct WebContents {
     tab: TabId,
@@ -336,6 +365,12 @@ pub struct WebContents {
     /// (`take_renderer_replaced`): what its UI keeps of the one before
     /// (its cursor, the pointer's capture, its dropdown) is that one's.
     renderer_replaced: bool,
+    /// The frame whose script opened this tab (`FrameTreeNode::opener` of
+    /// its main frame): a frame of another tab of its browsing instance,
+    /// while the tab is in it (a swap to another instance severs it) and
+    /// script hasn't disowned it. That tab or that frame may be gone since:
+    /// whoever reads it looks.
+    opener: Option<(TabId, FrameTreeNodeId)>,
     /// The surface of the renderer before (including its [`EmbedToken`]), whose
     /// last frame shows till the tab's renderer's first does
     /// (`TakeFallbackContentFrom`): kept from Viz's forgetting till then.
@@ -961,6 +996,7 @@ impl WebContents {
             parent: None,
             replication: FrameReplicationState::default(),
             replaces: None,
+            opener: None,
             frame_sink_id,
             visual_properties,
             hidden: false,
@@ -1004,6 +1040,7 @@ impl WebContents {
             input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
             renderer_replaced: false,
+            opener: None,
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
@@ -1073,15 +1110,18 @@ impl WebContents {
         let devtools_frame_token = devtools_frame_token();
         let local_root = local_frame_token();
         let root = FrameTreeNodeId::new();
-        let opener_site = opener
+        let opener_node = opener
             .frame_tree
             .lookup_local(params.opener_renderer, params.opener)
             .and_then(|lookup| match lookup {
-                LocalLookup::Current(node) => opener.frame_tree.host(node),
+                LocalLookup::Current(node) => Some(node),
                 LocalLookup::Speculative(_) | LocalLookup::Retired => None,
-            })
+            });
+        let opener_site = opener_node
+            .and_then(|node| opener.frame_tree.host(node))
             .map(|host| &host.site_instance)
             .unwrap_or_else(|| opener.main_site_instance());
+        let opened_by = (opener.tab, opener_node.unwrap_or(opener.frame_tree.root()));
         // Build the initial `about:blank` origin and loader params before
         // mutating `hosts` so a process lock mismatch leaves `hosts` untouched.
         let initial_sandbox = params.sandbox;
@@ -1170,6 +1210,7 @@ impl WebContents {
             input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
             renderer_replaced: false,
+            opener: Some(opened_by),
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
@@ -1415,6 +1456,7 @@ impl WebContents {
     /// A debug URL (`about:gpucrash`) is handled instead, and nothing is
     /// navigated.
     pub fn navigate(&mut self, hosts: &mut RenderProcessHosts, url: impl Into<String>) {
+        let peers = &mut Peers::none();
         let url = url.into();
         match debug_url(&url) {
             Some(DebugUrl::GpuCrash) => {
@@ -1436,7 +1478,13 @@ impl WebContents {
                 }
                 self.renderer_gone(hosts);
             }
-            None => self.begin_navigation(hosts, url, NavigationType::NewEntry, Asked::default()),
+            None => self.begin_navigation(
+                hosts,
+                peers,
+                url,
+                NavigationType::NewEntry,
+                Asked::default(),
+            ),
         }
     }
 
@@ -1445,9 +1493,11 @@ impl WebContents {
     /// asked, its document's origin the initiator. The tab's own renderer
     /// asked for nothing: it goes on if that one goes.
     pub fn navigate_opened(&mut self, hosts: &mut RenderProcessHosts, params: &OpenUrlParams) {
+        let peers = &mut Peers::none();
         self.frame_tree.set_main_frame_sandbox(params.sandbox);
         self.begin_navigation(
             hosts,
+            peers,
             params.url.clone(),
             NavigationType::NewEntry,
             Asked {
@@ -1467,23 +1517,33 @@ impl WebContents {
     /// no going back to it. What starts a tab that something drives (`machopo
     /// --remote-debugging-pipe`), as Chrome's new tab has its `about:blank`.
     pub fn navigate_initial(&mut self, hosts: &mut RenderProcessHosts, url: impl Into<String>) {
-        self.begin_navigation(hosts, url.into(), NavigationType::Initial, Asked::default());
+        let peers = &mut Peers::none();
+        self.begin_navigation(
+            hosts,
+            peers,
+            url.into(),
+            NavigationType::Initial,
+            Asked::default(),
+        );
     }
 
     /// `NavigationController::GoBack`. False if there is nothing back.
     pub fn go_back(&mut self, hosts: &mut RenderProcessHosts) -> bool {
-        self.go_to_offset(hosts, -1)
+        let peers = &mut Peers::none();
+        self.go_to_offset_with(hosts, peers, -1)
     }
 
     /// `NavigationController::GoForward`. False if there is nothing
     /// forward.
     pub fn go_forward(&mut self, hosts: &mut RenderProcessHosts) -> bool {
-        self.go_to_offset(hosts, 1)
+        let peers = &mut Peers::none();
+        self.go_to_offset_with(hosts, peers, 1)
     }
 
     /// `NavigationController::Reload`: loads the entry shown again.
     pub fn reload(&mut self, hosts: &mut RenderProcessHosts) {
-        self.reload_as(hosts, Asked::default());
+        let peers = &mut Peers::none();
+        self.reload_as(hosts, peers, Asked::default());
     }
 
     /// DevTools has the HTTP cache disabled for the tab, or not
@@ -1497,8 +1557,10 @@ impl WebContents {
     /// the entry shown again past the HTTP cache, its subresources too until
     /// its `load`.
     pub fn reload_bypassing_cache(&mut self, hosts: &mut RenderProcessHosts) {
+        let peers = &mut Peers::none();
         self.reload_as(
             hosts,
+            peers,
             Asked {
                 bypass_cache: true,
                 ..Asked::default()
@@ -1506,11 +1568,11 @@ impl WebContents {
         );
     }
 
-    fn reload_as(&mut self, hosts: &mut RenderProcessHosts, asked: Asked) {
+    fn reload_as(&mut self, hosts: &mut RenderProcessHosts, peers: &mut Peers<'_>, asked: Asked) {
         let current = self.controller.current_index();
         if let Some(entry) = current.and_then(|current| self.controller.entry(current)) {
             let url = entry.url().to_owned();
-            self.begin_navigation(hosts, url, NavigationType::Reload, asked);
+            self.begin_navigation(hosts, peers, url, NavigationType::Reload, asked);
         }
     }
 
@@ -1526,8 +1588,13 @@ impl WebContents {
     /// commits), every frame stops loading and nothing else happens
     /// (Chromium's `NavigateToExistingPendingEntry` drops it so). After a
     /// crash, the main frame loads it. False if there is no such entry.
-    pub fn go_to_offset(&mut self, hosts: &mut RenderProcessHosts, offset: isize) -> bool {
-        self.traverse(hosts, offset, false, false, None)
+    pub fn go_to_offset_with(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        offset: isize,
+    ) -> bool {
+        self.traverse(hosts, peers, offset, false, false, None)
     }
 
     /// [`go_to_offset`](Self::go_to_offset), as the page asked if
@@ -1535,6 +1602,7 @@ impl WebContents {
     fn traverse(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         offset: isize,
         renderer_initiated: bool,
         has_user_activation: bool,
@@ -1585,7 +1653,7 @@ impl WebContents {
                     has_user_activation,
                     ..Asked::default()
                 };
-                self.history_load(hosts, frame, index, url, asked);
+                self.history_load(hosts, peers, frame, index, url, asked);
                 continue;
             }
             let Some((local_frame, target_handle)) = self
@@ -1617,6 +1685,7 @@ impl WebContents {
     fn history_load(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         index: usize,
         url: String,
@@ -1624,13 +1693,14 @@ impl WebContents {
     ) {
         let kind = NavigationType::HistoryIndex(index);
         if frame == self.frame_tree.root() {
-            return self.begin_navigation(hosts, url, kind, asked);
+            return self.begin_navigation(hosts, peers, url, kind, asked);
         }
         let navigation_id = self.navigation_ids.get_next();
         let history = self.controller.entry_params(&self.frame_tree, frame, kind);
         self.controller.did_start(navigation_id, frame, kind);
         self.start_navigation(
             hosts,
+            peers,
             frame,
             navigation_id,
             url,
@@ -1648,6 +1718,89 @@ impl WebContents {
     /// (`page_may_navigate_to`), and a child frame's reload before the
     /// browser loaded it anything, go nowhere: the renderer hears it is
     /// dropped (`NavigationDropped`).
+    /// `begin_renderer_navigation` of a frame of another tab of this one's
+    /// browsing instance, whose proxy `remote` the asking renderer has
+    /// (script navigates what opened its window, or a window it opened,
+    /// whose document is in another process): begun there as a frame of
+    /// this tab's asked, with what the browser has of that frame. Nowhere
+    /// if no such tab has that proxy, or the asking frame is no more.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the renderer's `BeginNavigation` has that many parts"
+    )]
+    fn begin_navigation_of_peer(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        renderer: RendererId,
+        remote: RemoteFrameToken,
+        initiator: LocalFrameToken,
+        id: u64,
+        kind: &BeginNavigationKind,
+        devtools_initiator: Option<&str>,
+        load_flags: LoadFlags,
+        has_user_activation: bool,
+    ) {
+        let Some(LocalLookup::Current(initiator_node)) =
+            self.frame_tree.lookup_local(renderer, initiator)
+        else {
+            return;
+        };
+        let (Some(state), Some(handle)) = (
+            self.initiator_state(initiator),
+            self.frame_tree
+                .host(initiator_node)
+                .map(|host| host.handle.clone()),
+        ) else {
+            return;
+        };
+        let Some((at, node)) = peers.tabs.iter().enumerate().find_map(|(at, contents)| {
+            let node = contents.frame_tree.node_of_remote(renderer, remote)?;
+            Some((at, node))
+        }) else {
+            return;
+        };
+        let begin = BeginSource {
+            renderer,
+            frame: FrameToken::Remote(remote),
+            id,
+            handle,
+        };
+        self.with_peer(peers, at, |peer, peers| {
+            peer.begin_initiated_navigation(
+                hosts,
+                peers,
+                node,
+                Initiator::Elsewhere(state),
+                begin,
+                kind,
+                devtools_initiator,
+                false,
+                load_flags,
+                has_user_activation,
+            );
+        });
+    }
+
+    /// Does `act` to the tab at `at` among `peers`, lending it the tabs it
+    /// reaches in turn: the others, and this one.
+    fn with_peer<R>(
+        &mut self,
+        peers: &mut Peers<'_>,
+        at: usize,
+        act: impl FnOnce(&mut WebContents, &mut Peers<'_>) -> R,
+    ) -> Option<R> {
+        let (before, rest) = peers.tabs.split_at_mut(at);
+        let (peer, after) = rest.split_first_mut()?;
+        let mut others: Vec<&mut WebContents> = before
+            .iter_mut()
+            .chain(after.iter_mut())
+            .map(|contents| &mut **contents)
+            .collect();
+        others.push(self);
+        Some(act(peer, &mut Peers::new(others)))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the renderer's `BeginNavigation` has that many parts"
@@ -1655,6 +1808,7 @@ impl WebContents {
     fn begin_renderer_navigation(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         renderer: RendererId,
         frame_token: FrameToken,
         initiator: LocalFrameToken,
@@ -1701,7 +1855,18 @@ impl WebContents {
             // the renderer they were given to.
             FrameToken::Remote(remote) => {
                 let Some(node) = self.frame_tree.node_of_remote(renderer, remote) else {
-                    return;
+                    return self.begin_navigation_of_peer(
+                        hosts,
+                        peers,
+                        renderer,
+                        remote,
+                        initiator,
+                        id,
+                        kind,
+                        devtools_initiator,
+                        load_flags,
+                        has_user_activation,
+                    );
                 };
                 node
             }
@@ -1760,6 +1925,7 @@ impl WebContents {
         };
         self.begin_initiated_navigation(
             hosts,
+            peers,
             frame,
             Initiator::Here(initiator_node),
             begin,
@@ -1793,9 +1959,10 @@ impl WebContents {
     /// that the embedder found initiated, of `initiator`: begun as if
     /// asked by a frame of this tab's. None: the embedder found no such
     /// frame (its tab closed since), and it goes nowhere.
-    pub fn begin_initiated_elsewhere(
+    pub fn begin_initiated_elsewhere_with(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         navigation: InitiatedElsewhere,
         initiator: Option<InitiatorState>,
     ) {
@@ -1840,6 +2007,7 @@ impl WebContents {
         }
         self.begin_initiated_navigation(
             hosts,
+            peers,
             frame,
             Initiator::Elsewhere(initiator),
             begin,
@@ -1858,6 +2026,7 @@ impl WebContents {
     fn begin_initiated_navigation(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         initiator: Initiator,
         begin: BeginSource,
@@ -1904,7 +2073,7 @@ impl WebContents {
                 })
                 .map(|(index, item)| (index, item.url.clone()));
             if let Some((index, url)) = restored {
-                return self.history_load(hosts, frame, index, url, asked);
+                return self.history_load(hosts, peers, frame, index, url, asked);
             }
         }
         let (url, navigation_type) = match kind {
@@ -1915,7 +2084,9 @@ impl WebContents {
                 }
                 (url.clone(), FrameLoadType::Standard)
             }
-            BeginNavigationKind::Reload if main_frame => return self.reload_as(hosts, asked),
+            BeginNavigationKind::Reload if main_frame => {
+                return self.reload_as(hosts, peers, asked);
+            }
             BeginNavigationKind::Reload => match self.frame_tree.url(frame) {
                 Some(url) => (url.to_owned(), FrameLoadType::Reload),
                 None => return self.dropped(&begin),
@@ -1926,7 +2097,7 @@ impl WebContents {
                 BeginNavigationKind::To { replace: true, .. } => NavigationType::Replace,
                 _ => NavigationType::NewEntry,
             };
-            return self.begin_navigation(hosts, url, kind, asked);
+            return self.begin_navigation(hosts, peers, url, kind, asked);
         }
         // A child frame's next document is a new entry, but in place of
         // the document it replaces if asked, and of its first: its initial
@@ -1950,6 +2121,7 @@ impl WebContents {
         self.controller.did_start(navigation_id, frame, kind);
         self.start_navigation(
             hosts,
+            peers,
             frame,
             navigation_id,
             url,
@@ -1966,12 +2138,26 @@ impl WebContents {
     fn cancellation_windows_ended(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         renderer: RendererId,
         ids: &[u64],
     ) {
         for &id in ids {
             let Some((frame, navigation_id)) = self.frame_tree.navigation_of_begin_id(renderer, id)
             else {
+                // One this renderer's script asked of a frame of another
+                // tab (its opener's, or a window it opened): that tab's.
+                let peer = peers.tabs.iter().position(|contents| {
+                    contents
+                        .frame_tree
+                        .navigation_of_begin_id(renderer, id)
+                        .is_some()
+                });
+                if let Some(at) = peer {
+                    self.with_peer(peers, at, |peer, peers| {
+                        peer.cancellation_windows_ended(hosts, peers, renderer, &[id]);
+                    });
+                }
                 continue;
             };
             let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
@@ -1980,14 +2166,22 @@ impl WebContents {
             navigation.cancellation_window = false;
             match navigation.held.take() {
                 None => {}
-                Some(HeldCommit::Response) => self.commit_response(hosts, frame, navigation_id),
+                Some(HeldCommit::Response) => {
+                    self.commit_response(hosts, peers, frame, navigation_id)
+                }
                 Some(HeldCommit::Failed) => {
                     if let Some(status) = navigation.end.take() {
-                        self.on_navigation_completed(hosts, frame, navigation_id, status);
+                        self.on_navigation_completed_with(
+                            hosts,
+                            peers,
+                            frame,
+                            navigation_id,
+                            status,
+                        );
                     }
                 }
                 Some(HeldCommit::Blob(result)) => {
-                    self.on_navigation_blob_loaded(hosts, frame, navigation_id, result);
+                    self.on_navigation_blob_loaded_with(hosts, peers, frame, navigation_id, result);
                 }
                 Some(HeldCommit::Page(document, origin)) => {
                     if let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id)
@@ -1998,6 +2192,7 @@ impl WebContents {
                         };
                         self.commit(
                             hosts,
+                            peers,
                             frame,
                             navigation_id,
                             navigation.commit_params,
@@ -2454,11 +2649,13 @@ impl WebContents {
     /// for: it may hang) is dropped: an answer to a `BeginFrame`, or that
     /// it wants none, would otherwise stand for the new one's. Viz hears of
     /// the new sink before the new renderer hears anything.
-    fn relaunch(&mut self, hosts: &mut RenderProcessHosts) {
+    fn relaunch(&mut self, hosts: &mut RenderProcessHosts, peers: &mut Peers<'_>) {
         // The frame tree is the main frame alone already: it was reset as
         // the renderer before went. The new one tells of its frames.
         let browsing_instance = self.main_site_instance().browsing_instance();
-        if let Some(Some(gone)) = self.replace_renderer(hosts, None, false, browsing_instance) {
+        if let Some(Some(gone)) =
+            self.replace_renderer(hosts, peers, None, false, browsing_instance)
+        {
             gone.abandon();
         }
     }
@@ -2492,11 +2689,13 @@ impl WebContents {
     fn swap_renderer(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         target: Option<Rc<SiteInstance>>,
         paint_holding: bool,
         browsing_instance: BrowsingInstanceId,
     ) -> bool {
-        let Some(replaced) = self.replace_renderer(hosts, target, paint_holding, browsing_instance)
+        let Some(replaced) =
+            self.replace_renderer(hosts, peers, target, paint_holding, browsing_instance)
         else {
             return false;
         };
@@ -2519,6 +2718,7 @@ impl WebContents {
     fn replace_renderer(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         target: Option<Rc<SiteInstance>>,
         keep_drawn: bool,
         browsing_instance: BrowsingInstanceId,
@@ -2529,6 +2729,20 @@ impl WebContents {
         };
         let local_root = local_frame_token();
         let root_node = self.frame_tree.root();
+        // Whether the tab stays among the windows that reach it: a renderer
+        // swap within its browsing instance, where each frame's document
+        // has a process of its own (`RenderFrameHostManager::CommitPending`
+        // keeps the main frame's proxies, leaves one in the renderer it
+        // leaves if another frame is there, and gives the new one the
+        // opener chain's). Otherwise every reference to it goes, as its
+        // opener does: another browsing instance's windows don't reach it,
+        // and without site isolation a window that changes renderer is
+        // closed to those it leaves.
+        let related = self.site_per_process
+            && browsing_instance == self.main_site_instance().browsing_instance();
+        if !related {
+            self.opener = None;
+        }
         let replication = self
             .frame_tree
             .replication_state(root_node)
@@ -2546,14 +2760,15 @@ impl WebContents {
             },
             ..self.visual_properties
         };
-        let init = LocalRootInit {
+        let mut init = LocalRootInit {
             local_root,
             devtools_frame_token: self.frame_tree.root_devtools_token(),
             page: self.page_token,
             is_main_frame: true,
             parent: None,
-            replication,
+            replication: replication.clone(),
             replaces: None,
+            opener: None,
             frame_sink_id,
             visual_properties: new_visual_properties,
             hidden: !self.visible,
@@ -2562,11 +2777,19 @@ impl WebContents {
         };
         // If reusing a renderer that already held remote proxies for this tab
         // (e.g. a main-frame navigation into an existing OOPIF's site), delete
-        // those stale proxies before creating the new main-frame local root.
+        // those stale proxies before creating the new main-frame local root:
+        // but for the main frame's own, which the local root takes the place
+        // of (the window that renderer's frames hold of it stays the same).
         if let Some(existing) = &target
             && let Some(target_rph) = hosts.host(existing)
         {
             let target_renderer = target_rph.id();
+            if related {
+                init.replaces = self
+                    .frame_tree
+                    .remove_proxy(root_node, target_renderer)
+                    .map(|proxy| proxy.token);
+            }
             for proxy in self.frame_tree.remove_all_proxies_for(target_renderer) {
                 target_rph.send_process(RendererMsg::DeleteRemoteFrame {
                     remote: proxy.token,
@@ -2588,10 +2811,31 @@ impl WebContents {
             hosts.add(browsing_instance, process, local_root, self.tab, root_node)
         };
         let handle = hosts.host(&new_instance)?.handle_for(local_root);
+        let new_renderer = handle.id();
+        if related {
+            self.create_opener_proxies(hosts, peers, &new_instance);
+            init.opener = self.opener_token_in(peers, new_renderer);
+        }
         let old_surface = self.surface_id();
         let old_sink = old_surface.frame_sink_id;
         let old_root_host = self.frame_tree.root_host().clone();
-        let remaining_proxies = self.frame_tree.all_proxies();
+        // The main frame's proxies stay with it, in the renderers that go
+        // on reaching it; its document's frames' go with them.
+        let kept_proxies = if related {
+            self.frame_tree.proxies(root_node)
+        } else {
+            Vec::new()
+        };
+        let remaining_proxies: Vec<_> = self
+            .frame_tree
+            .all_proxies()
+            .into_iter()
+            .filter(|(_, proxy)| {
+                kept_proxies
+                    .iter()
+                    .all(|(_, kept)| kept.token != proxy.token)
+            })
+            .collect();
         hosts.revoke_all_embeds(old_root_host.renderer_id(), old_sink);
         // Release any out-of-process child local roots before resetting the tree.
         for child_root in self.frame_tree.distinct_local_roots() {
@@ -2608,8 +2852,26 @@ impl WebContents {
                 released.unload();
             }
         }
-        let replaced =
-            hosts.release_local_root(&old_root_host.site_instance, old_root_host.local_root);
+        // The renderer it leaves, if other frames stay there (what opened
+        // it, what it opened, a frame of another tab's that holds its
+        // window): its main frame is a proxy there from now on.
+        let old_renderer = old_root_host.renderer_id();
+        let swap = (related
+            && !old_root_host.crashed
+            && old_renderer != new_renderer
+            && hosts.has_other_local_roots(&old_root_host.site_instance, old_root_host.local_root))
+        .then(|| protocol::renderer::RemoteMainFrame {
+            token: remote_frame_token(),
+            devtools_frame_token: self.frame_tree.root_devtools_token(),
+            replication,
+            opener: self.opener_token_in(peers, old_renderer),
+        });
+        let swapped = swap.as_ref().map(|swap| swap.token);
+        let replaced = hosts.release_local_root_swapping(
+            &old_root_host.site_instance,
+            old_root_host.local_root,
+            swap,
+        );
         // Clean up any remaining proxies held in renderers that stayed alive
         // for other tabs.
         for (proxy_renderer, proxy) in remaining_proxies {
@@ -2625,6 +2887,22 @@ impl WebContents {
             local_root,
             frame_sink_id,
         ));
+        for (renderer, proxy) in kept_proxies {
+            if renderer != new_renderer {
+                self.frame_tree.insert_proxy(root_node, renderer, proxy);
+            }
+        }
+        // Where the renderer it left is gone with it, no proxy was made.
+        if let Some(token) = swapped.filter(|_| replaced.is_none()) {
+            self.frame_tree.insert_proxy(
+                root_node,
+                old_renderer,
+                RemoteFrameProxy {
+                    token,
+                    site_instance: Rc::clone(&old_root_host.site_instance),
+                },
+            );
+        }
         self.visual_properties = new_visual_properties;
         self.renderer_replaced = true;
         // Pending visual states targeted the replaced renderer, which is
@@ -2674,6 +2952,7 @@ impl WebContents {
     fn begin_navigation(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         url: String,
         kind: NavigationType,
         asked: Asked,
@@ -2681,7 +2960,7 @@ impl WebContents {
         // The new document's time origin (HR-Time), whatever starts it.
         let navigation_start = ipc::TimeTicks::now();
         if self.is_crashed() {
-            self.relaunch(hosts);
+            self.relaunch(hosts, peers);
         }
         let navigation_id = self.navigation_ids.get_next();
         self.document_navigation_id = navigation_id;
@@ -2708,6 +2987,7 @@ impl WebContents {
         };
         self.start_navigation(
             hosts,
+            peers,
             self.frame_tree.root(),
             navigation_id,
             url,
@@ -2730,6 +3010,7 @@ impl WebContents {
     fn start_navigation(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         url: String,
@@ -2830,6 +3111,7 @@ impl WebContents {
             }
             self.commit(
                 hosts,
+                peers,
                 frame,
                 navigation_id,
                 commit_params,
@@ -3060,6 +3342,7 @@ impl WebContents {
     fn commit_refused(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         commit_params: CommitParams,
@@ -3079,6 +3362,7 @@ impl WebContents {
         let document = CommittedDocument::error_page(url, crate::loader::error_page(&error));
         self.commit(
             hosts,
+            peers,
             frame,
             navigation_id,
             commit_params,
@@ -3256,6 +3540,7 @@ impl WebContents {
     fn prepare_main_frame_commit(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         navigation_id: u64,
         params: &mut CommitParams,
         document: &CommittedDocument,
@@ -3299,7 +3584,7 @@ impl WebContents {
             if let Some(swap) = swap {
                 tracing::info!(?swap, url = %document.url, "a new browsing instance");
             }
-            if !self.swap_renderer(hosts, shared, paint_holding, browsing_instance) {
+            if !self.swap_renderer(hosts, peers, shared, paint_holding, browsing_instance) {
                 self.controller.did_stop(navigation_id);
                 return false;
             }
@@ -3383,6 +3668,7 @@ impl WebContents {
         hosts: &RenderProcessHosts,
         frame: FrameTreeNodeId,
         target_instance: &Rc<SiteInstance>,
+        opener: Option<FrameToken>,
     ) {
         let Some(target_rph) = hosts.host(target_instance) else {
             return;
@@ -3412,6 +3698,7 @@ impl WebContents {
             previous_sibling,
             is_main_frame: frame == self.frame_tree.root(),
             replication,
+            opener,
         });
         self.frame_tree.insert_proxy(
             frame,
@@ -3429,15 +3716,74 @@ impl WebContents {
     /// reaches any frame from any other (`top.frames[1].frames[0]`) and
     /// counts and names them with no round trip to the browser. In tree
     /// order: each after its parent and the siblings before it.
+    /// `root_opener` is what that renderer knows the main frame's opener
+    /// by, for its proxy there.
     fn create_proxies_for_site_instance(
         &mut self,
         hosts: &RenderProcessHosts,
         target_instance: &Rc<SiteInstance>,
+        root_opener: Option<FrameToken>,
     ) {
-        let mut stack = vec![self.frame_tree.root()];
+        let root = self.frame_tree.root();
+        let mut stack = vec![root];
         while let Some(frame) = stack.pop() {
-            self.ensure_proxy(hosts, frame, target_instance);
+            let opener = root_opener.filter(|_| frame == root);
+            self.ensure_proxy(hosts, frame, target_instance, opener);
             stack.extend(self.frame_tree.children(frame).iter().rev().copied());
+        }
+    }
+
+    /// What `renderer` knows the frame that opened this tab by, if it
+    /// knows it (`RenderFrameHostManager::GetOpenerFrameToken`): its local
+    /// frame there, or its proxy.
+    fn opener_token_in(&self, peers: &Peers<'_>, renderer: RendererId) -> Option<FrameToken> {
+        let (tab, node) = self.opener?;
+        peers
+            .tabs
+            .iter()
+            .find(|contents| contents.tab == tab)?
+            .token_in(node, renderer)
+    }
+
+    /// `RenderFrameHostManager::CreateOpenerProxies`: `target_instance`'s
+    /// renderer, which a frame of this tab goes to, mirrors the tree of
+    /// the tab that opened this one, and of the one that opened that, and
+    /// so on up: this tab's script reaches each (`opener`, `opener.top`,
+    /// `opener.opener`, any frame of theirs). The furthest first, so each
+    /// main frame's proxy is made knowing its own opener's. A chain that
+    /// comes back to a tab it passed ends there (Chromium tells those
+    /// their openers after, which nothing here needs yet: no script reads
+    /// an opener's opener's back link before it is one of this renderer's
+    /// own frames).
+    fn create_opener_proxies(
+        &self,
+        hosts: &RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        target_instance: &Rc<SiteInstance>,
+    ) {
+        let Some(renderer) = hosts.host(target_instance).map(RenderProcessHost::id) else {
+            return;
+        };
+        let mut chain = Vec::new();
+        let mut opener = self.opener;
+        while let Some((tab, _)) = opener {
+            let Some(at) = peers.position(tab) else {
+                break;
+            };
+            if chain.contains(&at) {
+                break;
+            }
+            chain.push(at);
+            opener = peers.tabs.get(at).and_then(|contents| contents.opener);
+        }
+        for &at in chain.iter().rev() {
+            let opener = peers
+                .tabs
+                .get(at)
+                .and_then(|contents| contents.opener_token_in(peers, renderer));
+            if let Some(contents) = peers.tabs.get_mut(at) {
+                contents.create_proxies_for_site_instance(hosts, target_instance, opener);
+            }
         }
     }
 
@@ -3452,7 +3798,7 @@ impl WebContents {
             return;
         };
         for (_, proxy) in self.frame_tree.proxies(parent) {
-            self.ensure_proxy(hosts, frame, &proxy.site_instance);
+            self.ensure_proxy(hosts, frame, &proxy.site_instance, None);
         }
     }
 
@@ -3581,6 +3927,7 @@ impl WebContents {
     fn prepare_subframe_commit(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         params: &mut CommitParams,
@@ -3747,8 +4094,10 @@ impl WebContents {
         };
         let existing = hosts.instance_for(browsing_instance, site.as_ref(), script_engine);
         let (target_instance, parent_remote, replaces) = if let Some(existing) = existing {
-            self.create_proxies_for_site_instance(hosts, &existing);
             let target_renderer = hosts.host(&existing)?.id();
+            self.create_opener_proxies(hosts, peers, &existing);
+            let root_opener = self.opener_token_in(peers, target_renderer);
+            self.create_proxies_for_site_instance(hosts, &existing, root_opener);
             let parent_remote = self
                 .frame_tree
                 .proxy(parent, target_renderer)
@@ -3769,8 +4118,12 @@ impl WebContents {
                 }
             };
             let instance = hosts.add(browsing_instance, process, local_root, self.tab, frame);
-            self.create_proxies_for_site_instance(hosts, &instance);
             let target_renderer = hosts.host(&instance)?.id();
+            // The frame's script reaches what opened its tab too
+            // (`top.opener`): the new renderer mirrors those trees first.
+            self.create_opener_proxies(hosts, peers, &instance);
+            let root_opener = self.opener_token_in(peers, target_renderer);
+            self.create_proxies_for_site_instance(hosts, &instance, root_opener);
             let parent_remote = self
                 .frame_tree
                 .proxy(parent, target_renderer)
@@ -3799,6 +4152,7 @@ impl WebContents {
                 parent: parent_remote,
                 replication,
                 replaces,
+                opener: None,
                 frame_sink_id,
                 visual_properties: spec_visual_properties,
                 hidden: !self.visible,
@@ -3895,7 +4249,7 @@ impl WebContents {
             // Still with frames in the tree, the renderer it left mirrors
             // it: a proxy where its local root was.
             if self.frame_tree.has_renderer(old_host.renderer_id()) {
-                self.ensure_proxy(hosts, node, &old_host.site_instance);
+                self.ensure_proxy(hosts, node, &old_host.site_instance, None);
             }
         } else if !old_host.crashed {
             let remote = remote_frame_token();
@@ -3991,6 +4345,7 @@ impl WebContents {
     fn commit(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         mut params: CommitParams,
@@ -3999,7 +4354,7 @@ impl WebContents {
         source: CommitSource,
     ) -> Option<crate::render_process_host::LoadCompleter> {
         if self.is_crashed() {
-            self.relaunch(hosts);
+            self.relaunch(hosts, peers);
         }
         let origin = origin.unwrap_or_else(|| document.origin());
         // Sandboxed so, its origin is a new opaque one (Chromium's
@@ -4040,6 +4395,7 @@ impl WebContents {
         let (target_site, target_handle, local_frame) = if frame == self.frame_tree.root() {
             if !self.prepare_main_frame_commit(
                 hosts,
+                peers,
                 navigation_id,
                 &mut params,
                 &document,
@@ -4056,6 +4412,7 @@ impl WebContents {
         } else if self.site_per_process {
             self.prepare_subframe_commit(
                 hosts,
+                peers,
                 frame,
                 navigation_id,
                 &mut params,
@@ -4189,12 +4546,22 @@ impl WebContents {
     /// One of a navigation's events (its redirect, response, body's data,
     /// end, or a blob URL's whole), on the UI thread, to the method that
     /// takes it; any other is no navigation's, and is left.
-    pub fn on_navigation_event(&mut self, hosts: &mut RenderProcessHosts, event: ContentsEvent) {
-        self.handle_navigation_event(hosts, event);
+    pub fn on_navigation_event_with(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        event: ContentsEvent,
+    ) {
+        self.handle_navigation_event(hosts, peers, event);
         self.sync_remote_frame_loading();
     }
 
-    fn handle_navigation_event(&mut self, hosts: &mut RenderProcessHosts, event: ContentsEvent) {
+    fn handle_navigation_event(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        event: ContentsEvent,
+    ) {
         match event {
             ContentsEvent::NavigationRedirected {
                 frame,
@@ -4208,23 +4575,30 @@ impl WebContents {
                 head,
                 body,
                 ..
-            } => self.on_navigation_response_started(hosts, frame, navigation_id, head, body),
+            } => self.on_navigation_response_started_with(
+                hosts,
+                peers,
+                frame,
+                navigation_id,
+                head,
+                body,
+            ),
             ContentsEvent::NavigationBodyReadable {
                 frame,
                 navigation_id,
-            } => self.on_navigation_body_readable(hosts, frame, navigation_id),
+            } => self.on_navigation_body_readable_with(hosts, peers, frame, navigation_id),
             ContentsEvent::NavigationCompleted {
                 frame,
                 navigation_id,
                 status,
                 ..
-            } => self.on_navigation_completed(hosts, frame, navigation_id, status),
+            } => self.on_navigation_completed_with(hosts, peers, frame, navigation_id, status),
             ContentsEvent::NavigationBlobLoaded {
                 frame,
                 navigation_id,
                 result,
                 ..
-            } => self.on_navigation_blob_loaded(hosts, frame, navigation_id, result),
+            } => self.on_navigation_blob_loaded_with(hosts, peers, frame, navigation_id, result),
             ContentsEvent::FirstFrame(sink) => self.first_frame(sink),
             ContentsEvent::FrameTokenChanged(sink, token) => {
                 self.on_frame_token_changed(sink, token);
@@ -4350,9 +4724,10 @@ impl WebContents {
     /// commits once it has the body's first bytes, or all of a shorter
     /// one, unless another navigation has replaced it (its load was
     /// cancelled then), or its frame went.
-    pub fn on_navigation_response_started(
+    pub fn on_navigation_response_started_with(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         head: ResponseHead,
@@ -4375,18 +4750,19 @@ impl WebContents {
             start_length: 0,
             done: false,
         });
-        self.read_body_start(hosts, frame, navigation_id);
+        self.read_body_start(hosts, peers, frame, navigation_id);
     }
 
     /// More of the body of navigation `navigation_id` of `frame` may be
     /// read: it commits if it has its start now.
-    pub fn on_navigation_body_readable(
+    pub fn on_navigation_body_readable_with(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
     ) {
-        self.read_body_start(hosts, frame, navigation_id);
+        self.read_body_start(hosts, peers, frame, navigation_id);
     }
 
     /// Reads the start of the body of navigation `navigation_id` of
@@ -4394,6 +4770,7 @@ impl WebContents {
     fn read_body_start(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
     ) {
@@ -4416,7 +4793,7 @@ impl WebContents {
                 ipc::data_pipe::Read::Done => response.done = true,
             }
         }
-        self.commit_response(hosts, frame, navigation_id);
+        self.commit_response(hosts, peers, frame, navigation_id);
     }
 
     /// The load of navigation `navigation_id` of `frame` ended: without a
@@ -4425,9 +4802,10 @@ impl WebContents {
     /// what came; after, the renderer hears how it ended. Unless another
     /// navigation has replaced it, another document has committed in the
     /// frame since, or its frame went.
-    pub fn on_navigation_completed(
+    pub fn on_navigation_completed_with(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         status: CompletionStatus,
@@ -4443,7 +4821,7 @@ impl WebContents {
             // The body is all in its pipe by now: read the rest of its
             // start.
             navigation.end = Some(status);
-            self.read_body_start(hosts, frame, navigation_id);
+            self.read_body_start(hosts, peers, frame, navigation_id);
             return;
         }
         if navigation.cancellation_window {
@@ -4475,6 +4853,7 @@ impl WebContents {
         };
         self.commit(
             hosts,
+            peers,
             frame,
             navigation_id,
             navigation.commit_params,
@@ -4545,6 +4924,7 @@ impl WebContents {
     fn commit_response(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
     ) {
@@ -4613,6 +4993,7 @@ impl WebContents {
             drop((body, load));
             self.commit_refused(
                 hosts,
+                peers,
                 frame,
                 navigation_id,
                 commit_params,
@@ -4646,6 +5027,7 @@ impl WebContents {
             if self
                 .commit(
                     hosts,
+                    peers,
                     frame,
                     navigation_id,
                     commit_params,
@@ -4699,6 +5081,7 @@ impl WebContents {
                 CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
             self.commit(
                 hosts,
+                peers,
                 frame,
                 navigation_id,
                 commit_params,
@@ -4751,6 +5134,7 @@ impl WebContents {
         );
         let completer = self.commit(
             hosts,
+            peers,
             frame,
             navigation_id,
             commit_params,
@@ -4772,9 +5156,10 @@ impl WebContents {
     /// Navigation `navigation_id` of `frame` to a blob URL has its blob,
     /// whole, or failed (on the UI thread): it commits, unless another
     /// navigation has replaced it, or its frame went.
-    pub fn on_navigation_blob_loaded(
+    pub fn on_navigation_blob_loaded_with(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         result: LoadResult,
@@ -4833,6 +5218,7 @@ impl WebContents {
             tracing::warn!(%url, ?reason, "a frame's blob refused");
             self.commit_refused(
                 hosts,
+                peers,
                 frame,
                 navigation_id,
                 commit_params,
@@ -4892,6 +5278,7 @@ impl WebContents {
         };
         self.commit(
             hosts,
+            peers,
             frame,
             navigation_id,
             commit_params,
@@ -5940,9 +6327,10 @@ impl WebContents {
 
     /// Applies a message from this tab's main renderer to browser-side state.
     pub fn on_renderer_message(&mut self, hosts: &mut RenderProcessHosts, msg: &RendererHostMsg) {
+        let peers = &mut Peers::none();
         let renderer = self.renderer_id();
         let main_root = self.frame_tree.root_local_token();
-        self.on_renderer_message_for_root(hosts, renderer, Some(main_root), msg);
+        self.on_renderer_message_for_root_with(hosts, peers, renderer, Some(main_root), msg);
     }
 
     /// Applies a message from `renderer` to browser-side state, validating
@@ -5953,19 +6341,21 @@ impl WebContents {
         renderer: RendererId,
         msg: &RendererHostMsg,
     ) {
-        self.on_renderer_message_for_root(hosts, renderer, None, msg);
+        let peers = &mut Peers::none();
+        self.on_renderer_message_for_root_with(hosts, peers, renderer, None, msg);
     }
 
     /// Applies a message from `renderer` scoped to `local_root` (when known
     /// from [`RenderProcessHosts::route`]) to browser-side state.
-    pub fn on_renderer_message_for_root(
+    pub fn on_renderer_message_for_root_with(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         renderer: RendererId,
         local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
     ) {
-        self.handle_renderer_message_for_root(hosts, renderer, local_root, msg);
+        self.handle_renderer_message_for_root(hosts, peers, renderer, local_root, msg);
         self.sync_remote_frame_loading();
     }
 
@@ -5995,6 +6385,7 @@ impl WebContents {
     fn route_message_event(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         renderer: RendererId,
         source: Option<LocalFrameToken>,
         source_origin: &str,
@@ -6023,20 +6414,27 @@ impl WebContents {
                 BadMessageReason::PostMessageInvalidSourceOrigin,
             );
         }
-        let Some(node) = self.frame_tree.node_of_remote(renderer, target) else {
-            return;
-        };
-        let Some(host) = self
+        // The frame it is for: one of this tab's, or of another tab of its
+        // browsing instance (what opened it, what it opened), whose proxy
+        // the poster's renderer has.
+        let Some((tree, node)) = self
             .frame_tree
-            .host(node)
-            .filter(|host| !host.crashed)
-            .cloned()
+            .node_of_remote(renderer, target)
+            .map(|node| (&self.frame_tree, node))
+            .or_else(|| {
+                peers.tabs.iter().find_map(|contents| {
+                    let node = contents.frame_tree.node_of_remote(renderer, target)?;
+                    Some((&contents.frame_tree, node))
+                })
+            })
         else {
             return;
         };
+        let Some(host) = tree.host(node).filter(|host| !host.crashed).cloned() else {
+            return;
+        };
         if target_origin.is_some_and(|target_origin| {
-            self.frame_tree
-                .origin(node)
+            tree.origin(node)
                 .is_none_or(|origin| crate::frame_tree::serialize_origin(origin) != target_origin)
         }) {
             return;
@@ -6083,6 +6481,7 @@ impl WebContents {
     fn handle_renderer_message_for_root(
         &mut self,
         hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
         renderer: RendererId,
         local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
@@ -6204,7 +6603,7 @@ impl WebContents {
                     Some((frame, index, item.url.clone()))
                 });
                 if let Some((frame, index, url)) = load {
-                    self.history_load(hosts, frame, index, url, Asked::default());
+                    self.history_load(hosts, peers, frame, index, url, Asked::default());
                 }
             }
             RendererHostMsg::GoToEntryAtOffset {
@@ -6233,6 +6632,7 @@ impl WebContents {
                     .contains(protocol::sandbox::SandboxFlags::TOP_NAVIGATION);
                 self.traverse(
                     hosts,
+                    peers,
                     *offset as isize,
                     true,
                     *has_user_activation,
@@ -6240,7 +6640,7 @@ impl WebContents {
                 );
             }
             RendererHostMsg::NavigationCancellationWindowEnded { ids } => {
-                self.cancellation_windows_ended(hosts, renderer, ids);
+                self.cancellation_windows_ended(hosts, peers, renderer, ids);
             }
             RendererHostMsg::DidChangeName { frame, name } => {
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
@@ -6296,6 +6696,7 @@ impl WebContents {
                 has_user_activation,
             } => self.begin_renderer_navigation(
                 hosts,
+                peers,
                 renderer,
                 *frame,
                 *initiator,
@@ -6589,6 +6990,7 @@ impl WebContents {
                 message,
             } => self.route_message_event(
                 hosts,
+                peers,
                 renderer,
                 *source,
                 source_origin,
@@ -7208,6 +7610,100 @@ fn navigation_load_flags(load_type: FrameLoadType) -> LoadFlags {
     flags
 }
 
+/// The entries a tab with no related tabs is driven by: each as its
+/// `_with`, reaching no other tab.
+impl WebContents {
+    /// `go_to_offset_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn go_to_offset(&mut self, hosts: &mut RenderProcessHosts, offset: isize) -> bool {
+        self.go_to_offset_with(hosts, &mut Peers::none(), offset)
+    }
+
+    /// `on_navigation_blob_loaded_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn on_navigation_blob_loaded(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        result: LoadResult,
+    ) {
+        self.on_navigation_blob_loaded_with(hosts, &mut Peers::none(), frame, navigation_id, result)
+    }
+
+    /// `on_navigation_body_readable_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn on_navigation_body_readable(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+    ) {
+        self.on_navigation_body_readable_with(hosts, &mut Peers::none(), frame, navigation_id)
+    }
+
+    /// `on_navigation_completed_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn on_navigation_completed(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        status: CompletionStatus,
+    ) {
+        self.on_navigation_completed_with(hosts, &mut Peers::none(), frame, navigation_id, status)
+    }
+
+    /// `on_navigation_response_started_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn on_navigation_response_started(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        head: ResponseHead,
+        body: ipc::data_pipe::Consumer,
+    ) {
+        self.on_navigation_response_started_with(
+            hosts,
+            &mut Peers::none(),
+            frame,
+            navigation_id,
+            head,
+            body,
+        )
+    }
+
+    /// `on_renderer_message_for_root_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn on_renderer_message_for_root(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        msg: &RendererHostMsg,
+    ) {
+        self.on_renderer_message_for_root_with(hosts, &mut Peers::none(), renderer, local_root, msg)
+    }
+
+    /// `on_navigation_event_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn on_navigation_event(&mut self, hosts: &mut RenderProcessHosts, event: ContentsEvent) {
+        self.on_navigation_event_with(hosts, &mut Peers::none(), event)
+    }
+
+    /// `begin_initiated_elsewhere_with`, for a tab with no others of its browsing instance to
+    /// reach.
+    pub fn begin_initiated_elsewhere(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        navigation: InitiatedElsewhere,
+        initiator: Option<InitiatorState>,
+    ) {
+        self.begin_initiated_elsewhere_with(hosts, &mut Peers::none(), navigation, initiator)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7311,7 +7807,7 @@ mod tests {
 
         // 1. `replace_renderer` with a fresh process.
         let bi = contents.browsing_instance();
-        let _ = contents.replace_renderer(&mut hosts, None, false, bi);
+        let _ = contents.replace_renderer(&mut hosts, &mut Peers::none(), None, false, bi);
         let sink_after_fresh_replace = contents.frame_sink_id();
         assert_ne!(sink_after_fresh_replace, initial_sink);
 
@@ -7340,6 +7836,7 @@ mod tests {
         let (b_instance, _, _) = contents
             .prepare_subframe_commit(
                 &mut hosts,
+                &mut Peers::none(),
                 child1,
                 1,
                 &mut params1,
@@ -7371,6 +7868,7 @@ mod tests {
         let (b_instance_2, _, _) = contents
             .prepare_subframe_commit(
                 &mut hosts,
+                &mut Peers::none(),
                 child2,
                 2,
                 &mut params2,
@@ -7389,7 +7887,8 @@ mod tests {
         );
 
         // 4. `replace_renderer` reusing warm b.example process.
-        let _ = contents.replace_renderer(&mut hosts, Some(b_instance), false, bi);
+        let _ =
+            contents.replace_renderer(&mut hosts, &mut Peers::none(), Some(b_instance), false, bi);
         let sink_after_warm_replace = contents.frame_sink_id();
         assert_ne!(sink_after_warm_replace, sink_after_fresh_replace);
 

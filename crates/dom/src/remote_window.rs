@@ -36,6 +36,11 @@ pub struct RemoteWindow {
     /// till it does, and for an opaque one): for what is said of it (a
     /// console message), never compared.
     origin: LocalExternal<Cell<String>>,
+    /// The window of the browsing context that opened its own, as the
+    /// browser told (a window of this process, or another remote one):
+    /// what another origin may read of it.
+    opener: Member<crate::Window>,
+    remote_opener: Member<RemoteWindow>,
     /// Its frame is gone: it has no browsing context (its members answer
     /// as a discarded document's window's).
     detached: Cell<bool>,
@@ -129,6 +134,8 @@ impl<'gc> Cx<'_, 'gc> {
                 children: None,
                 name: LocalExternal::new(Cell::new(name)),
                 origin: LocalExternal::new(Cell::new("null".to_owned())),
+                opener: None,
+                remote_opener: None,
                 detached: Cell::new(false),
                 loading: Cell::new(matches!(parent, RemoteWindowParent::Owner(_))),
                 wrapper: (),
@@ -203,6 +210,32 @@ impl<'gc> Cx<'_, 'gc> {
                     .is_some_and(|window| self.remote_window_loading(window));
         });
         loading
+    }
+
+    /// The window of the browsing context that opened `window`'s, as the
+    /// browser last told: one that has gone since is still it, for the
+    /// caller to see it discarded.
+    pub fn remote_window_opener(&self, window: Gc<'gc, RemoteWindow>) -> Option<DomWindow<'gc>> {
+        match window.opener.get(self.gc) {
+            Some(opener) => Some(opener.into()),
+            None => window.remote_opener.get(self.gc).map(Into::into),
+        }
+    }
+
+    /// `window`'s opener is `opener` now (none: it has none, or was
+    /// disowned).
+    pub fn set_remote_window_opener(
+        &self,
+        window: Gc<'gc, RemoteWindow>,
+        opener: Option<DomWindow<'gc>>,
+    ) {
+        let (local, remote) = match opener {
+            Some(DomWindow::Local(opener)) => (Some(opener), None),
+            Some(DomWindow::Remote(opener)) => (None, Some(opener)),
+            None => (None, None),
+        };
+        window.opener.set(self.gc, local);
+        window.remote_opener.set(self.gc, remote);
     }
 
     /// Whether `window`'s frame is gone.
@@ -347,6 +380,8 @@ impl<'gc> Cx<'_, 'gc> {
         self.drop_child_windows(window);
         window.parent.set(self.gc, None);
         window.owner.set(self.gc, None);
+        window.opener.set(self.gc, None);
+        window.remote_opener.set(self.gc, None);
     }
 
     /// The remote window of `owner`'s (an `<iframe>`'s) browsing context,

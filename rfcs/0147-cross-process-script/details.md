@@ -254,6 +254,29 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 - 具名的導覽（`window.open(url, name)`、`<a target>`）找到遠端的 frame 時一樣。
 - `sandbox_allows_navigation` 拿 `DomWindow`；Browser 補第 15 條列的核對。
 
+## 第 4 段的設計
+
+2026-12-01。對照 Chromium 的 `render_frame_host_manager.cc`（`CreateOpenerProxies`、`CollectOpenerFrameTrees`、`CreateOpenerProxiesForFrameTree`）、`render_frame_proxy_host.cc`（`RouteMessageEvent`、`RouteCloseEvent`）和 Blink 的 `dom_window.cc`（`Close`）。
+
+**Browser 記 opener**：`WebContents::opener`（哪個分頁的哪個 `FrameTreeNodeId`），`create_window_tab` 時設。Chromium 每個節點都可以有 opener（`window.open(url, 既有 frame 的名字)` 會把那個 frame 的 opener 改成呼叫的人），machopo 只有 main frame 有。
+
+**跨分頁**（第 16 條）：`browser::Peers` 是同一個 `BrowsingInstance` 的其他分頁的可變借用，`BrowserView` 在兩個入口建好傳進去：renderer 的訊息（`on_renderer_message_for_root_with`）和導覽的事件（`on_navigation_event_with`）。它從入口一路傳到換 renderer 的地方（`replace_renderer`、`prepare_subframe_commit`）和轉送的地方（`route_message_event`、`begin_renderer_navigation`、`cancellation_windows_ended`）。其他 public 的入口（`navigate`、`reload`、`go_back`……）沒有借到別的分頁：它們當場就 commit、又換 renderer 的情況（`about:blank`）不帶 opener，記成限制。替別的分頁做事時（`with_peer`）借給它的是「其他的加上自己」。
+
+**main frame 換 renderer**（`replace_renderer`）：`related` = 開了 `--site-per-process` 而且 `BrowsingInstance` 沒換。
+
+| | `related` | 不是 |
+| --- | --- | --- |
+| 新的 renderer | 先 `create_opener_proxies`（沿 `opener` 往上收集分頁，最遠的先 `create_proxies_for_site_instance`，root 的 proxy 帶它自己的 opener 的 token），`CreateLocalRoot` 帶 `opener`；原本有這個 main frame 的 proxy 的話是 `replaces` | 什麼都不帶 |
+| 離開的 renderer | 還有別的 local root（Chromium 的 `active_frame_count() > 1`）時 `DestroyLocalRoot { swap }`：原地換成 proxy，Browser 記下那個 proxy；沒有別的 local root 時那個 process 結束 | `DestroyLocalRoot`，window 對別人是 `closed` |
+| 其他 renderer 的 proxy | main frame 的留著，文件裡的 frame 的刪掉 | 全部刪掉 |
+| `opener` | 留著 | 清掉 |
+
+**renderer**：`CreateLocalRoot` 和 `CreateRemoteFrame` 多 `opener: Option<FrameToken>`，引擎用 `set_frame_opener`（local root 還沒有文件時存著，第一份文件 commit 時設到 window）。`swap_local_root_to_remote`：先建 `RemoteWindow`、把以舊 window 為 opener 的都改指它（`retarget_openers`：這裡的最上層 window 和每個 proxy），再照 `destroy_local_root` 放掉，最後用舊的 global proxy 建 remote context。反方向（local root 取代 proxy）在 commit 時做同一個改指。
+
+**和 Chromium 不同的**：back link（opener 的環）Chromium 建完 proxy 之後用 `UpdateOpener` 補，machopo 遇到已經走過的分頁就停；Chromium 的 `CollectOpenerFrameTrees` 看每個節點的 opener，machopo 只看 main frame 的。
+
+**4b 要做的**：`opener = null` 告訴 Browser、`UpdateOpener`；`close()`（第 17 條：`opened_by_script` 和 history 的長度複製給有 main frame proxy 的 renderer）、`focus()`（第 8 條）；訊息來源的 proxy 按需補（第 18 條）；用名字找別的 process 的最上層 window。
+
 ## remote context 的驗證
 
 2026-12-01，Linux（Fedora 45，x86_64），V8 152（fork 的 `c01e88b` 加上暫時的兩個綁定，本機 `ci.py v8` 編的，沒有 commit、沒有發 release）。一個暫時的 `bindings` 測試：global 的 template 有 access check（一律拒絕）和一個回答 `intercepted:<名字>` 的具名 getter，另一個 context 拿著那個 global proxy（`w`）。

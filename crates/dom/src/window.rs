@@ -78,6 +78,9 @@ pub struct Window {
     /// one script set `opener` to null on, or one no page opened. The
     /// engine moves it on as either navigates (`Cx::set_window_opener`).
     opener: Member<Window>,
+    /// Its opener, if that is a window of another process (then `opener`
+    /// is none: it has one or the other).
+    remote_opener: Member<crate::RemoteWindow>,
     /// The remote window its browsing context is the child of, for a local
     /// root under a parent in another process (`remote_window`); the engine
     /// moves it on as it navigates.
@@ -355,6 +358,7 @@ impl<'gc> Cx<'_, 'gc> {
                 page_hidden: Cell::new(false),
                 last_activation: Cell::new(f64::INFINITY),
                 opener: None,
+                remote_opener: None,
                 remote_parent: None,
                 name: LocalExternal::new(Cell::new(String::new())),
                 opened_by_script: Cell::new(false),
@@ -393,14 +397,27 @@ impl<'gc> Cx<'_, 'gc> {
     /// The window of the browsing context that opened `window`'s, as
     /// last set: one that has gone since (its page closed, its iframe
     /// removed) is still it, for the caller to see it discarded.
-    pub fn window_opener(&self, window: Gc<'gc, Window>) -> Option<Gc<'gc, Window>> {
-        window.opener.get(self.gc)
+    pub fn window_opener(&self, window: Gc<'gc, Window>) -> Option<crate::DomWindow<'gc>> {
+        match window.opener.get(self.gc) {
+            Some(opener) => Some(opener.into()),
+            None => window.remote_opener.get(self.gc).map(Into::into),
+        }
     }
 
     /// `window`'s opener is `opener` now (a new window's; none: HTML's
     /// disowning, `opener = null`).
-    pub fn set_window_opener(&self, window: Gc<'gc, Window>, opener: Option<Gc<'gc, Window>>) {
-        window.opener.set(self.gc, opener);
+    pub fn set_window_opener(
+        &self,
+        window: Gc<'gc, Window>,
+        opener: Option<crate::DomWindow<'gc>>,
+    ) {
+        let (local, remote) = match opener {
+            Some(crate::DomWindow::Local(opener)) => (Some(opener), None),
+            Some(crate::DomWindow::Remote(opener)) => (None, Some(opener)),
+            None => (None, None),
+        };
+        window.opener.set(self.gc, local);
+        window.remote_opener.set(self.gc, remote);
     }
 
     /// `window`'s browsing context's name (`window.name`).

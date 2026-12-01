@@ -14,7 +14,8 @@
 | 2. `load` 的接力：`RemoteFrameLoading`、`DispatchLoadEventForFrameOwner`、父頁面的 `load` 等遠端的子 frame、`<iframe onload>`；拿掉 headless 的過渡等待 | 完成 | 2026-12-01 |
 | 3a. `postMessage`：`RouteMessageEvent`、`PostMessageEvent`、transfer 的 `ArrayBuffer`、`event.source` | 完成 | 2026-12-01 |
 | 3b. 導覽：遠端的 `location`、具名的導覽、「能不能導覽」 | 完成 | 2026-12-01 |
-| 4. 跨網站彈出視窗的 `opener`：Browser 記 opener、main frame 的 proxy、opener 的鏈、`close()`、`closed`、`focus()` | 還沒開始 | |
+| 4a. 跨網站彈出視窗的 `opener`：Browser 記 opener、跨分頁的借用、main frame 的 proxy、opener 的鏈 | 完成 | 2026-12-01 |
+| 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 還沒開始 | |
 | 5. 跨 renderer 的 `MessagePort`：port router（開始前再確認一次） | 還沒開始 | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
 
@@ -141,3 +142,13 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **順手改的既有行為**：sandbox 的 frame 判斷目標是不是最上層時，別的 process 的 parent 底下的 local root 不算（以前沒有 owner 就算）。沒有獨立的測試，記在 `docs/test-gaps.md`。
 - **和 Chrome 不同的**（`docs/limitations.md`）：用名字找 frame 時這個 process 的先找、別的 process 的後找，不是照樹的順序一起找。
 - **跑過的**：`cargo test --workspace` 5545 個通過（加上之後補的 `browser` 那一個）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試一起連跑 40 次都過。
+
+### 4a（2026-12-01，Linux，Fedora 45，x86_64；V8 是 `machopo-v152.2.0-34`）
+
+- **新的測試**：`dom_js` 的 `remote_opener`（3 個：local root 的 `opener` 是 Browser 說的 proxy、proxy 自己的 opener、`set_frame_opener` 在文件 commit 前後、opener 的 frame 不在了；main frame 的文件離開時對它開的 window 是同一個物件、回來時也是；彈出視窗離開時對開它的頁面是同一個物件、關掉之後 `closed`）。`shell` 的 `site_per_process` 多 16 個（8 個情境，in-process 和多 process 各一）：彈出視窗去別的網站後兩邊互傳訊息、被導覽回來還是同一個 window；開它的頁面自己離開；彈出視窗和開它的分頁各自關掉；彈出視窗裡別的網站的 frame 用 `top.opener`；彈出視窗再去第三個網站；Browser 把彈出視窗帶到別的網站（換 `BrowsingInstance`）；彈出視窗開的彈出視窗（`opener.opener`，進一個已經在跑的 process）；被導覽到 `about:blank`（當場 commit）。
+- **mutation test**（`mutants-4a.toml`）：31 個，31 個抓到；另有 1 個等價的記在 spec 裡（`remote_opener` 的「已經 detach」的檢查：detach 時就清掉 opener 了）。第一輪有 3 個沒抓到，補了測試：建在已經有引擎的 renderer 裡的 proxy 的 opener（原本的測試都進新的 process，走的是引擎還沒建時暫存的那條路）、替別的分頁做事時要把自己借給它（只有當場 commit 的導覽才分得出來，補了 `about:blank` 的測試）、opener 的鏈走超過一層。
+- **找到的 bug**：開它的頁面把彈出視窗導覽走時，`NavigationCancellationWindowEnded` 送到發起的分頁，導覽卻在彈出視窗的分頁上，Browser 一直握著 commit（端到端測試逾時才看到）。現在在送的分頁找不到時到同一個 `BrowsingInstance` 的其他分頁找。
+- **新測試自己的競爭**（修掉了，不是程式的問題）：頁面自己會接著做下一步，測試在兩步中間斷言兩個分頁的 process 不同，60 次失敗 18 次；改成在 Browser 的事件之間記下看到的狀態。回報的請求不保證照順序到 server：等所有要斷言的回報都到。
+- **沒做、記成限制的**（`docs/limitations.md`）：`event.source` 在收的 process 沒有來源的 proxy 時是 `null`（第 18 條，4b）；用名字找不到別的 process 的最上層 window（4b）；Browser 自己發起、當場 commit 的導覽不帶 opener；opener 的環只認第一圈；別的 process 的 script 把 window 導覽到 `about:blank` 時 script 那一側把它當成別的 origin（renderer 靠「這個 process 裡問的那份文件」決定 origin，問的和 commit 的不是同一個 local root 時找不到；這個在 3b 就有，這次寫測試才看到）。
+- **留著沒清的**：別的分頁的樹裡，給一個已經結束的 renderer 的 proxy 記錄不會馬上拿掉（送訊息時找不到那個 host 就跳過）；renderer 裡只剩 main frame 的 proxy 的 page，proxy 刪掉之後 page 的記錄留著。兩個都很小，4b 一起整理。
+- **跑過的**：`cargo test --workspace` 5617 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試（58 個）一起連跑 80 次都過。

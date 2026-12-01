@@ -259,6 +259,17 @@ pub struct FrameReplicationState {
     pub sandbox: crate::sandbox::SandboxFlags,
 }
 
+/// The proxy a main frame leaves in a renderer process as its document
+/// goes to another (`RendererMsg::DestroyLocalRoot`'s `swap`): of the
+/// local root's page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMainFrame {
+    pub token: crate::RemoteFrameToken,
+    pub devtools_frame_token: crate::DevToolsFrameToken,
+    pub replication: FrameReplicationState,
+    pub opener: Option<crate::FrameToken>,
+}
+
 /// A `postMessage`'s message as it crosses processes (Blink's
 /// `TransferableMessage`): its serialization, the contents of each
 /// `ArrayBuffer` it transfers, how many ports it ships (no pipe follows
@@ -319,6 +330,11 @@ pub enum RendererMsg {
         /// children, and its window's global proxy. Until then the proxy
         /// stands; a local root destroyed before leaves it.
         replaces: Option<crate::RemoteFrameToken>,
+        /// The frame that opened this one's browsing context, as this
+        /// renderer process knows it (Chromium's
+        /// `CreateFrameParams::opener_frame_token`): its window's `opener`.
+        /// None for a subframe, and for a main frame with none here.
+        opener: Option<crate::FrameToken>,
         /// Viz frame sink bound to this local root.
         frame_sink_id: crate::viz::FrameSinkId,
         visual_properties: VisualProperties,
@@ -332,9 +348,16 @@ pub enum RendererMsg {
         is_focused_frame: bool,
     },
     /// Destroys a local root widget in this renderer process while the
-    /// process stays alive for other local roots. Process-level
+    /// process stays alive for other local roots. With `swap`, a main
+    /// frame whose document went to another process leaves that proxy in
+    /// its place (Chromium's `LocalFrame::Unload` with a
+    /// `new_remote_frame_token`): the windows here that reach it (what it
+    /// opened, what opened it) keep the same window. Process-level
     /// (`local_root: None`).
-    DestroyLocalRoot { local_root: crate::LocalFrameToken },
+    DestroyLocalRoot {
+        local_root: crate::LocalFrameToken,
+        swap: Option<Box<RemoteMainFrame>>,
+    },
     /// Creates a remote frame proxy in this renderer process for a frame
     /// whose active document lives in another process (Chromium's
     /// `AgentSchedulingGroup::CreateRemoteMainFrame` /
@@ -353,6 +376,10 @@ pub enum RendererMsg {
         previous_sibling: Option<crate::FrameToken>,
         is_main_frame: bool,
         replication: FrameReplicationState,
+        /// The frame that opened its browsing context, as this renderer
+        /// process knows it (Chromium's `opener_frame_token`): what its
+        /// window's `opener` answers. None for a child frame's.
+        opener: Option<crate::FrameToken>,
     },
     /// Replaces a local frame in this local root with a remote frame proxy
     /// without destroying its owning `<iframe>` element (Blink's

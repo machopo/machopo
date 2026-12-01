@@ -47,6 +47,10 @@ pub(crate) struct LocalRootData {
     /// This frame's proxy in this renderer, which the local root takes the
     /// place of as its first document commits (taken then).
     pub(crate) replaces: Option<RemoteFrameToken>,
+    /// The frame that opened this one's browsing context, as the browser
+    /// told before its first document committed (taken then: the window's
+    /// `opener` has it from there on).
+    pub(crate) opener: Option<FrameToken>,
     pub(crate) context_group: i32,
     /// This local root's mouse/hover/pointer state (reset on local-root commit).
     pub(crate) event_handler: dom_api::EventHandler,
@@ -288,6 +292,7 @@ impl Frames {
             is_main_frame: true,
             remote_parent: None,
             replaces: None,
+            opener: None,
             replication: FrameReplicationState::default(),
             context_group,
             event_handler: dom_api::EventHandler::default(),
@@ -300,6 +305,11 @@ impl Frames {
             changed: false,
         });
         id
+    }
+
+    /// A proxy `remote` joins the engine's.
+    pub(crate) fn push_remote(&mut self, remote: RemoteFrame) {
+        self.remote_frames.push(remote);
     }
 
     pub(crate) fn configure_local_root(
@@ -1176,7 +1186,7 @@ pub(crate) fn open_window(
         cx.set_initial_about_blank(doc);
         cx.set_origin_source(doc, opener.get(cx.gc));
         dom_api::set_document_sandbox(cx, doc, sandbox);
-        cx.set_window_opener(window, cx.window_of(opener.get(cx.gc)));
+        cx.set_window_opener(window, cx.window_of(opener.get(cx.gc)).map(Into::into));
         cx.set_window_name(window, asked.name.to_owned());
         cx.set_window_opened_by_script(window, true);
         if let Some(loader) = initial_loader {
@@ -1998,6 +2008,112 @@ pub(crate) fn terminate_workers<'a>(
     });
 }
 
+/// A window of this engine, rooted: one of a frame here, or a proxy's.
+pub(crate) enum WindowRoot {
+    Local(NodeRoot),
+    Remote(Persistent<dom::RemoteWindow>),
+}
+
+impl WindowRoot {
+    pub(crate) fn get<'gc>(&self, cx: &dom::Cx<'_, 'gc>) -> Option<dom::DomWindow<'gc>> {
+        match self {
+            Self::Local(document) => cx.window_of(document.get(cx.gc)).map(Into::into),
+            Self::Remote(window) => Some(window.get(cx.gc).into()),
+        }
+    }
+}
+
+/// The window of the frame the browser names `token` here, if it has one.
+pub(crate) fn window_of_token(
+    state: &crate::state::State,
+    token: FrameToken,
+) -> Option<WindowRoot> {
+    match token {
+        FrameToken::Local(local) => state
+            .frames
+            .of_token(local)
+            .and_then(|id| state.frames.get(id))
+            .map(|frame| WindowRoot::Local(frame.document.clone())),
+        FrameToken::Remote(remote) => state
+            .frames
+            .remote(remote)
+            .map(|rf| WindowRoot::Remote(rf.window.clone())),
+    }
+}
+
+/// Every window whose `opener` is `before` has `after` as it instead (a
+/// browsing context's window changed: its document went to another
+/// process, or came from one): the top-level windows here, and the
+/// proxies'.
+pub(crate) fn retarget_openers(
+    state: &mut crate::state::State,
+    before: &WindowRoot,
+    after: &WindowRoot,
+) {
+    let tops: Vec<NodeRoot> = state
+        .frames
+        .iter()
+        .filter(|existing| state.frames.is_main_frame(existing.id))
+        .map(|existing| existing.document.clone())
+        .collect();
+    let remotes: Vec<Persistent<dom::RemoteWindow>> = state
+        .frames
+        .remote_frames
+        .iter()
+        .map(|rf| rf.window.clone())
+        .collect();
+    state.dom.mutate(|cx| {
+        let (Some(before), Some(after)) = (before.get(cx), after.get(cx)) else {
+            return;
+        };
+        for top in &tops {
+            if let Some(top) = cx.window_of(top.get(cx.gc))
+                && cx
+                    .window_opener(top)
+                    .is_some_and(|opener| opener.ptr_eq(before))
+            {
+                cx.set_window_opener(top, Some(after));
+            }
+        }
+        for remote in &remotes {
+            let remote = remote.get(cx.gc);
+            if cx
+                .remote_window_opener(remote)
+                .is_some_and(|opener| opener.ptr_eq(before))
+            {
+                cx.set_remote_window_opener(remote, Some(after));
+            }
+        }
+    });
+}
+
+/// `Frame::SetOpener`, as the browser tells: `frame`'s opener is `opener`
+/// (`ScriptEngine::set_frame_opener`).
+pub(crate) fn set_frame_opener(
+    state: &mut crate::state::State,
+    frame: FrameToken,
+    opener: Option<FrameToken>,
+) {
+    // A local root with no document yet: its first one's window takes it.
+    if let FrameToken::Local(local) = frame
+        && let Some(id) = state.frames.of_token(local)
+        && state.frames.get(id).is_none_or(|frame| frame.initial)
+        && let Some(data) = state.frames.local_root_data_mut(id)
+    {
+        data.opener = opener;
+    }
+    let target = window_of_token(state, frame);
+    let opener = opener.and_then(|opener| window_of_token(state, opener));
+    state.dom.mutate(|cx| {
+        let opener = opener.as_ref().and_then(|opener| opener.get(cx));
+        match target.as_ref().and_then(|target| target.get(cx)) {
+            Some(dom::DomWindow::Local(window)) => cx.set_window_opener(window, opener),
+            Some(dom::DomWindow::Remote(window)) => cx.set_remote_window_opener(window, opener),
+            None => {}
+        }
+    });
+}
+
 /// Clears `opener` on surviving top-level windows whose `opener` pointed at
 /// any of the removed `documents`' windows, and clears `opener` on the removed
 /// windows themselves, so discarded windows and documents are not kept alive
@@ -2011,6 +2127,12 @@ pub(crate) fn clear_openers_to<'a>(
         .iter()
         .filter(|existing| state.frames.is_main_frame(existing.id))
         .map(|existing| existing.document.clone())
+        .collect();
+    let remotes: Vec<Persistent<dom::RemoteWindow>> = state
+        .frames
+        .remote_frames
+        .iter()
+        .map(|rf| rf.window.clone())
         .collect();
     state.dom.mutate(|cx| {
         let removed_windows: Vec<_> = documents
@@ -2028,10 +2150,20 @@ pub(crate) fn clear_openers_to<'a>(
                 && cx.window_opener(top).is_some_and(|opener| {
                     removed_windows
                         .iter()
-                        .any(|&gone| elise::Gc::ptr_eq(opener, gone))
+                        .any(|&gone| opener.ptr_eq(gone.into()))
                 })
             {
                 cx.set_window_opener(top, None);
+            }
+        }
+        for remote in &remotes {
+            let remote = remote.get(cx.gc);
+            if cx.remote_window_opener(remote).is_some_and(|opener| {
+                removed_windows
+                    .iter()
+                    .any(|&gone| opener.ptr_eq(gone.into()))
+            }) {
+                cx.set_remote_window_opener(remote, None);
             }
         }
     });

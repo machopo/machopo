@@ -755,6 +755,78 @@ impl ScriptEngine for V8Engine {
         self.state().layouts.remove(root)
     }
 
+    fn swap_local_root_to_remote(
+        &mut self,
+        root: FrameId,
+        init: dom_api::RemoteFrameInit,
+    ) -> Option<Box<dyn dom_api::FrameLayout>> {
+        // Its browsing context's global proxy and its document, before
+        // the local root goes.
+        let (proxy, before) = {
+            let state = self.state();
+            let frame = state.frames.get(root)?;
+            (frame.context.clone(), frame.document.clone())
+        };
+        let proxy = {
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, &proxy);
+            let global = context.global(scope);
+            v8::Global::new(scope, global)
+        };
+        let window = {
+            let state = self.state();
+            let name = init.replication.name.clone();
+            let origin = crate::frames::replicated_origin(&init.replication);
+            let window = state.dom.mutate(|cx| {
+                let window =
+                    cx.create_remote_window(init.token.0, name, dom::RemoteWindowParent::None);
+                cx.set_remote_window_origin(window, origin);
+                Persistent::new(cx.gc, window)
+            });
+            // What opened through it keeps it as its opener: before the
+            // local root's windows' are cleared with it.
+            crate::frames::retarget_openers(
+                state,
+                &crate::frames::WindowRoot::Local(before),
+                &crate::frames::WindowRoot::Remote(window.clone()),
+            );
+            window
+        };
+        let layout = self.destroy_local_root(root);
+        {
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let bootstrap = v8::Local::new(scope, &self.bootstrap);
+            let scope = &mut v8::ContextScope::new(scope, bootstrap);
+            let proxy = v8::Local::new(scope, &proxy);
+            crate::window::create_remote_window_proxy(scope, &window, Some(proxy));
+        }
+        self.state().frames.push_remote(crate::frames::RemoteFrame {
+            token: init.token,
+            devtools_token: init.devtools_token,
+            page: init.page,
+            local_root: None,
+            parent: None,
+            owner: None,
+            owner_id: None,
+            is_main_frame: true,
+            replication: init.replication,
+            surface_id: None,
+            crashed: false,
+            window,
+        });
+        layout
+    }
+
+    fn set_frame_opener(
+        &mut self,
+        frame: dom_api::FrameToken,
+        opener: Option<dom_api::FrameToken>,
+    ) {
+        crate::frames::set_frame_opener(self.state(), frame, opener);
+    }
+
     fn has_local_root(&mut self, root: FrameId) -> bool {
         self.state().frames.has_local_root(root)
     }
@@ -2596,9 +2668,9 @@ impl V8Engine {
                         if let Some(top) = cx.window_of(top.get(cx.gc))
                             && cx
                                 .window_opener(top)
-                                .is_some_and(|opener| elise::Gc::ptr_eq(opener, before))
+                                .is_some_and(|opener| opener.ptr_eq(before.into()))
                         {
-                            cx.set_window_opener(top, Some(after));
+                            cx.set_window_opener(top, Some(after.into()));
                         }
                     }
                 });
@@ -2614,6 +2686,31 @@ impl V8Engine {
                         cx.set_window_name(window, replicated_name);
                     }
                 });
+            }
+            // A local root's first document: its window's opener is the
+            // one the browser told of (a popup's document came to this
+            // process); and what the proxy it replaces opened has the new
+            // window as its opener.
+            if is_root && before_document.is_none() {
+                let opener = state
+                    .frames
+                    .local_root_data_mut(local_root)
+                    .and_then(|data| data.opener.take())
+                    .and_then(|opener| crate::frames::window_of_token(state, opener));
+                if let Some(opener) = opener {
+                    state.dom.mutate(|cx| {
+                        if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                            cx.set_window_opener(window, opener.get(cx));
+                        }
+                    });
+                }
+                if let Some(replaced) = &replaced {
+                    crate::frames::retarget_openers(
+                        state,
+                        &crate::frames::WindowRoot::Remote(replaced.clone()),
+                        &crate::frames::WindowRoot::Local(document.clone()),
+                    );
+                }
             }
             // A local root under a parent in another process: its window is
             // that parent's child, the new one in the old one's place (its

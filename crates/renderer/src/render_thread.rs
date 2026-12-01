@@ -580,6 +580,9 @@ struct LocalRootWidget {
     /// This frame's proxy in this renderer, which the local root takes the
     /// place of as it commits.
     replaces: Option<RemoteFrameToken>,
+    /// The frame that opened its browsing context, as the browser told
+    /// with it: the engine's once it has the local root.
+    opener: Option<FrameToken>,
     /// Browser sender bound to `self.token`.
     to_browser: BrowserSender,
     /// The widget created on `CreateLocalRoot`, until this local root's first
@@ -693,6 +696,7 @@ pub(super) struct PendingRemoteFrame {
     pub(super) previous_sibling: Option<FrameToken>,
     pub(super) is_main_frame: bool,
     pub(super) replication: FrameReplicationState,
+    pub(super) opener: Option<FrameToken>,
     pub(super) surface_id: Option<protocol::viz::SurfaceId>,
     pub(super) crashed: bool,
 }
@@ -1232,6 +1236,7 @@ impl RenderThread {
         parent: Option<RemoteFrameToken>,
         replication: FrameReplicationState,
         replaces: Option<RemoteFrameToken>,
+        opener: Option<FrameToken>,
         frame_sink_id: FrameSinkId,
         visual_properties: VisualProperties,
         hidden: bool,
@@ -1313,6 +1318,7 @@ impl RenderThread {
             parent,
             replication,
             replaces,
+            opener,
             to_browser: bound,
             widget,
             visual_properties: VisualProperties::default(),
@@ -1547,6 +1553,9 @@ impl RenderThread {
                 parent: None,
                 replication: FrameReplicationState::default(),
                 replaces: None,
+                // Script of this process opened it: the engine has its
+                // opener from the open.
+                opener: None,
                 to_browser: opened.to_browser,
                 widget,
                 visual_properties: VisualProperties::default(),
@@ -1627,7 +1636,13 @@ impl RenderThread {
 
     /// Destroys a single `LocalRootWidget` while keeping the renderer process
     /// and any other local roots alive.
-    fn handle_destroy_local_root(&mut self, local_root: LocalFrameToken) {
+    /// `DestroyLocalRoot`. With `swap`, a main frame's proxy takes its
+    /// place: its page stays, with that for its main frame.
+    fn handle_destroy_local_root(
+        &mut self,
+        local_root: LocalFrameToken,
+        swap: Option<protocol::renderer::RemoteMainFrame>,
+    ) {
         let Some(index) = self.local_roots.iter().position(|r| r.token == local_root) else {
             return;
         };
@@ -1672,8 +1687,51 @@ impl RenderThread {
         // Drop `RenderFrames` (`NodeRoot`s) and any uncommitted `FrameWidget`
         // before destroying the engine local root.
         drop(removed);
-        if let (Some(engine), Some(root_frame)) = (&mut self.engine, root_frame) {
-            engine.destroy_local_root(root_frame);
+        let page_id = self
+            .pages
+            .iter()
+            .find(|p| p.token == page_token)
+            .and_then(|p| p.page_id);
+        match (&mut self.engine, root_frame, swap) {
+            (Some(engine), Some(root_frame), Some(swap)) if let Some(page_id) = page_id => {
+                let opener = swap.opener;
+                let token = swap.token;
+                drop(engine.swap_local_root_to_remote(
+                    root_frame,
+                    dom_api::RemoteFrameInit {
+                        token,
+                        devtools_token: swap.devtools_frame_token,
+                        page: page_id,
+                        parent: None,
+                        previous_sibling: None,
+                        is_main_frame: true,
+                        replication: swap.replication,
+                    },
+                ));
+                engine.set_frame_opener(FrameToken::Remote(token), opener);
+                self.sync_devtools_wants();
+                return;
+            }
+            (Some(engine), Some(root_frame), _) => {
+                engine.destroy_local_root(root_frame);
+            }
+            // No window was made of it for anything to hold: the proxy is
+            // one of the page's like any the browser makes.
+            (_, _, Some(swap)) => {
+                self.handle_create_remote_frame(
+                    page_token,
+                    swap.token,
+                    swap.devtools_frame_token,
+                    None,
+                    None,
+                    true,
+                    swap.replication,
+                    swap.opener,
+                );
+                self.sync_devtools_wants();
+                return;
+            }
+            _ => {}
         }
         if !self.local_roots.iter().any(|r| r.page == page_token)
             && let Some(pos) = self.pages.iter().position(|p| p.token == page_token)
@@ -1701,6 +1759,7 @@ impl RenderThread {
         previous_sibling: Option<FrameToken>,
         is_main_frame: bool,
         replication: FrameReplicationState,
+        opener: Option<FrameToken>,
     ) {
         if !self.pages.iter().any(|p| p.token == page) {
             self.pages.push(PageState {
@@ -1728,6 +1787,7 @@ impl RenderThread {
                     is_main_frame,
                     replication,
                 });
+                engine.set_frame_opener(FrameToken::Remote(token), opener);
             }
             return;
         }
@@ -1742,6 +1802,7 @@ impl RenderThread {
             existing.previous_sibling = previous_sibling;
             existing.is_main_frame = is_main_frame;
             existing.replication = replication;
+            existing.opener = opener;
             existing.crashed = false;
             return;
         }
@@ -1753,6 +1814,7 @@ impl RenderThread {
             previous_sibling,
             is_main_frame,
             replication,
+            opener,
             surface_id: None,
             crashed: false,
         });
@@ -1857,6 +1919,7 @@ impl RenderThread {
                 parent,
                 replication,
                 replaces,
+                opener,
                 frame_sink_id,
                 visual_properties,
                 hidden,
@@ -1871,6 +1934,7 @@ impl RenderThread {
                     parent,
                     replication,
                     replaces,
+                    opener,
                     frame_sink_id,
                     visual_properties,
                     hidden,
@@ -1878,8 +1942,8 @@ impl RenderThread {
                     is_focused_frame,
                 );
             }
-            RendererMsg::DestroyLocalRoot { local_root } => {
-                self.handle_destroy_local_root(local_root);
+            RendererMsg::DestroyLocalRoot { local_root, swap } => {
+                self.handle_destroy_local_root(local_root, swap.map(|swap| *swap));
             }
             RendererMsg::CreateRemoteFrame {
                 page,
@@ -1889,6 +1953,7 @@ impl RenderThread {
                 previous_sibling,
                 is_main_frame,
                 replication,
+                opener,
             } => {
                 self.handle_create_remote_frame(
                     page,
@@ -1898,6 +1963,7 @@ impl RenderThread {
                     previous_sibling,
                     is_main_frame,
                     replication,
+                    opener,
                 );
             }
             RendererMsg::SwapLocalToRemote {
@@ -3909,6 +3975,7 @@ mod tests {
         assert!(thread.handle_message(
             None,
             RendererMsg::CreateRemoteFrame {
+                opener: None,
                 page,
                 token: parent_remote,
                 devtools_frame_token: DevToolsFrameToken([0xA1; 16]),
@@ -3940,6 +4007,7 @@ mod tests {
         assert!(thread.handle_message(
             None,
             RendererMsg::CreateRemoteFrame {
+                opener: None,
                 page,
                 token: dropped_remote,
                 devtools_frame_token: DevToolsFrameToken([0xA2; 16]),
@@ -3968,6 +4036,7 @@ mod tests {
         assert!(thread.handle_message(
             None,
             RendererMsg::CreateLocalRoot {
+                opener: None,
                 local_root: sub_local,
                 devtools_frame_token: DevToolsFrameToken([0xB3; 16]),
                 page,
@@ -4130,6 +4199,7 @@ mod tests {
             None,
             RendererMsg::DestroyLocalRoot {
                 local_root: sub_local,
+                swap: None,
             },
         ));
 
@@ -4391,6 +4461,7 @@ mod tests {
         thread.handle_message(
             None,
             RendererMsg::CreateRemoteFrame {
+                opener: None,
                 page,
                 token: remote,
                 devtools_frame_token: DevToolsFrameToken([0x11; 16]),
@@ -4414,6 +4485,7 @@ mod tests {
         thread.handle_message(
             None,
             RendererMsg::CreateLocalRoot {
+                opener: None,
                 local_root: root,
                 devtools_frame_token: DevToolsFrameToken([0x22; 16]),
                 page,

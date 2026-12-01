@@ -844,7 +844,10 @@ impl RendererSender {
                     false,
                 );
             }
-            RendererMsg::DestroyLocalRoot { local_root: root } => {
+            RendererMsg::DestroyLocalRoot {
+                local_root: root,
+                swap,
+            } => {
                 // Unblock any sync call waiting on this local root and any
                 // DevTools pause held by its sessions, without disturbing
                 // other local roots sharing this process.
@@ -860,7 +863,10 @@ impl RendererSender {
                     TaskQueue::Browser,
                     MainThreadTask::Browser {
                         local_root: None,
-                        msg: Box::new(RendererMsg::DestroyLocalRoot { local_root: root }),
+                        msg: Box::new(RendererMsg::DestroyLocalRoot {
+                            local_root: root,
+                            swap,
+                        }),
                     },
                     false,
                 );
@@ -1270,7 +1276,13 @@ mod tests {
                 scheduler.sync_call_of(Some(root_a), |_| {
                     std::thread::spawn(move || {
                         sender
-                            .send(None, RendererMsg::DestroyLocalRoot { local_root: root_a })
+                            .send(
+                                None,
+                                RendererMsg::DestroyLocalRoot {
+                                    local_root: root_a,
+                                    swap: None,
+                                },
+                            )
                             .unwrap();
                         destroyed.send(()).unwrap();
                     });

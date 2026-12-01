@@ -886,7 +886,7 @@ crate::declare! {
         attribute top: Option<WindowProxy>, get = frame::top;
         #[replaceable]
         #[cross_origin]
-        attribute opener: Option<Window>, get = frame::opener;
+        attribute opener: Option<WindowProxy>, get = frame::opener;
         attribute name: DomString, get = frame::name, set = frame::set_name;
         #[calls_script]
         method open(url?: WindowOpenUrl, target?: OptionalString, features?: EmptyStringDefault) -> Option<WindowProxy> = frame::open;

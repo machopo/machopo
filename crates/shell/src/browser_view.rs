@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use base::SequenceNumber;
 use browser::{
-    BadMessageReason, ContentsEvent, InitiatedElsewhere, NewWindowParams, OpenUrlParams,
+    BadMessageReason, ContentsEvent, InitiatedElsewhere, NewWindowParams, OpenUrlParams, Peers,
     RenderProcessHosts, RendererId, Route, WebContents,
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
@@ -525,6 +525,28 @@ impl BrowserView {
         Some((contents, &mut self.hosts))
     }
 
+    /// `tab`'s contents with the other tabs of its browsing instance lent
+    /// to it (the tab that opened it, the ones it opened): what a
+    /// renderer's message or a navigation's step is handled with, as one
+    /// of them may change renderer and the others' frames go on reaching
+    /// it.
+    fn contents_peers_and_hosts_mut(
+        &mut self,
+        tab: TabId,
+    ) -> Option<(&mut WebContents, Peers<'_>, &mut RenderProcessHosts)> {
+        let browsing_instance = self.contents(tab)?.browsing_instance();
+        let mut found = None;
+        let mut peers = Vec::new();
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {
+            if contents.tab() == tab {
+                found = Some(contents);
+            } else if contents.browsing_instance() == browsing_instance {
+                peers.push(contents);
+            }
+        }
+        Some((found?, Peers::new(peers), &mut self.hosts))
+    }
+
     /// Does `act` to the web contents of `tab` (any tab, not only the
     /// active one), then shows what changed, as the view's own commands
     /// do; `None` if there is no such tab.
@@ -724,8 +746,15 @@ impl BrowserView {
             });
         match found {
             Some((owner_renderer, state)) if owner_renderer == sender_renderer => {
-                if let Some((contents, hosts)) = self.contents_and_hosts_mut(target) {
-                    contents.begin_initiated_elsewhere(hosts, elsewhere, Some(state));
+                if let Some((contents, mut peers, hosts)) =
+                    self.contents_peers_and_hosts_mut(target)
+                {
+                    contents.begin_initiated_elsewhere_with(
+                        hosts,
+                        &mut peers,
+                        elsewhere,
+                        Some(state),
+                    );
                 }
             }
             Some(_) => {
@@ -1825,8 +1854,8 @@ impl BrowserView {
                 let Some(tab) = tab else {
                     return Vec::new();
                 };
-                if let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) {
-                    contents.on_navigation_event(hosts, event);
+                if let Some((contents, mut peers, hosts)) = self.contents_peers_and_hosts_mut(tab) {
+                    contents.on_navigation_event_with(hosts, &mut peers, event);
                 }
                 self.forget_replaced_renderer(tab);
                 Vec::new()
@@ -1913,10 +1942,11 @@ impl BrowserView {
         local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
     ) {
-        let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) else {
+        let Some((contents, mut peers, hosts)) = self.contents_peers_and_hosts_mut(tab) else {
             return;
         };
-        contents.on_renderer_message_for_root(hosts, renderer, local_root, msg);
+        contents.on_renderer_message_for_root_with(hosts, &mut peers, renderer, local_root, msg);
+        drop(peers);
         let opened = contents.take_opened();
         let new_windows = contents.take_new_windows();
         let initiated_elsewhere = contents.take_initiated_elsewhere();

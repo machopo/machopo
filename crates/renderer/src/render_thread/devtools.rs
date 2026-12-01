@@ -12,9 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dom_api::{DevToolsQueued, EngineSettings, ScriptEngine};
-use protocol::LocalFrameToken;
 use protocol::control_channel::BrowserSender;
 use protocol::renderer::{DevToolsSessionState, RendererHostMsg, RendererMsg};
+use protocol::{FrameToken, LocalFrameToken};
 use url::Url;
 
 use super::page_agent::FrameInfo;
@@ -196,7 +196,12 @@ impl RenderThread {
             engine.set_page_focused(id, page.page_focused);
             engine.set_page_visible(id, !page.page_hidden);
         }
+        // Each frame's opener, once every frame it may be is made.
+        let mut openers = Vec::new();
         for pending in self.pending_remote_frames.drain(..) {
+            if pending.opener.is_some() {
+                openers.push((FrameToken::Remote(pending.token), pending.opener));
+            }
             let Some(page_id) = self
                 .pages
                 .iter()
@@ -237,11 +242,17 @@ impl RenderThread {
                 root.replication.clone(),
                 root.replaces,
             );
+            if root.opener.is_some() {
+                openers.push((FrameToken::Local(root.token), root.opener));
+            }
             root.root_frame = Some(root_frame);
             self.thread
                 .devtools_views
                 .set_root_frame(root.token, root_frame);
             bind_local_root_on(&mut *engine, root, page, &self.thread, root_frame);
+        }
+        for (frame, opener) in openers {
+            engine.set_frame_opener(frame, opener);
         }
         self.engine = Some(engine);
         self.sync_devtools_wants();
@@ -276,6 +287,9 @@ impl RenderThread {
             root.replication.clone(),
             root.replaces,
         );
+        if root.opener.is_some() {
+            engine.set_frame_opener(FrameToken::Local(root.token), root.opener);
+        }
         root.root_frame = Some(root_frame);
         self.thread
             .devtools_views

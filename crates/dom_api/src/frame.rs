@@ -536,7 +536,7 @@ pub(crate) fn top_of<'gc>(
 }
 
 /// Whether `window`'s document was discarded: it has no browsing context.
-fn is_discarded<'gc>(cx: &crate::ApiCx<'_, 'gc>, window: elise::Gc<'gc, dom::Window>) -> bool {
+fn is_discarded<'gc>(cx: &dom::Cx<'_, 'gc>, window: elise::Gc<'gc, dom::Window>) -> bool {
     cx.is_discarded(cx.window_document(window))
 }
 
@@ -1001,13 +1001,35 @@ pub(crate) fn closed<'gc>(
 pub(crate) fn opener<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::Window>,
-) -> Result<Option<elise::Gc<'gc, dom::Window>>, crate::ApiError> {
+) -> Result<Option<dom::DomWindow<'gc>>, crate::ApiError> {
     if is_discarded(cx, this) {
         return Ok(None);
     }
     Ok(cx
         .window_opener(this)
-        .filter(|&opener| !is_discarded(cx, opener)))
+        .filter(|&opener| !is_gone(cx, opener)))
+}
+
+/// Whether `window`'s browsing context is gone: a discarded document's
+/// window, or a remote one whose frame is.
+fn is_gone<'gc>(cx: &dom::Cx<'_, 'gc>, window: dom::DomWindow<'gc>) -> bool {
+    match window {
+        dom::DomWindow::Local(window) => is_discarded(cx, window),
+        dom::DomWindow::Remote(window) => cx.remote_window_detached(window),
+    }
+}
+
+/// A remote window's `opener`, as the browser told of it: none once its
+/// frame is gone, or its opener's is.
+pub fn remote_opener<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Option<dom::DomWindow<'gc>> {
+    if cx.remote_window_detached(window) {
+        return None;
+    }
+    cx.remote_window_opener(window)
+        .filter(|&opener| !is_gone(cx, opener))
 }
 
 /// `blur()`: HTML's does nothing.

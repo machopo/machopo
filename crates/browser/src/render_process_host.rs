@@ -364,6 +364,9 @@ pub struct LocalRootInit {
     /// The frame's proxy in that renderer, which the local root takes the
     /// place of as it commits.
     pub replaces: Option<RemoteFrameToken>,
+    /// The frame that opened its browsing context, as that renderer knows
+    /// it (a main frame's; none for one nothing there opened).
+    pub opener: Option<protocol::FrameToken>,
     pub frame_sink_id: FrameSinkId,
     pub visual_properties: VisualProperties,
     pub hidden: bool,
@@ -1089,6 +1092,7 @@ impl RenderProcessHost {
             parent: init.parent,
             replication: init.replication,
             replaces: init.replaces,
+            opener: init.opener,
             frame_sink_id: init.frame_sink_id,
             visual_properties: init.visual_properties,
             hidden: init.hidden,
@@ -1162,9 +1166,17 @@ impl RenderProcessHost {
     }
 
     /// Tells the renderer to destroy `local_root` while the process stays
-    /// alive for other local roots.
-    pub fn destroy_local_root(&self, local_root: LocalFrameToken) {
-        self.send_process(RendererMsg::DestroyLocalRoot { local_root });
+    /// alive for other local roots: with `swap`, a main frame's, which
+    /// leaves that proxy in its place.
+    pub fn destroy_local_root(
+        &self,
+        local_root: LocalFrameToken,
+        swap: Option<protocol::renderer::RemoteMainFrame>,
+    ) {
+        self.send_process(RendererMsg::DestroyLocalRoot {
+            local_root,
+            swap: swap.map(Box::new),
+        });
     }
 
     /// Sends a process-level message (`local_root: None`) to the renderer.
