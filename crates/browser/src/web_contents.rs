@@ -1626,7 +1626,22 @@ impl WebContents {
         let frame = match frame_token {
             FrameToken::Local(local) => match self.frame_tree.lookup_local(renderer, local) {
                 Some(LocalLookup::Current(node)) => node,
-                Some(LocalLookup::Retired) => return,
+                Some(LocalLookup::Retired) => {
+                    // A parent's `iframe.src = ...` (`BeginNavigationKind::To`)
+                    // can race an in-flight `SwapLocalToRemote` while `renderer`
+                    // still addresses the child by its retired local token.
+                    // Resolve the live swapped child node here; self-navigations
+                    // by the retired child document itself are still dropped
+                    // below when `initiator` resolves as `Retired`, and `Reload`
+                    // stays dropped because the old local document is gone.
+                    if !matches!(kind, BeginNavigationKind::To { .. }) {
+                        return;
+                    }
+                    let Some(node) = self.frame_tree.live_swapped_child(renderer, local) else {
+                        return;
+                    };
+                    node
+                }
                 Some(LocalLookup::Speculative(_)) | None => {
                     return self.received_bad_message_from(
                         hosts,
@@ -2511,12 +2526,10 @@ impl WebContents {
                 });
             }
         }
-        let (new_instance, handle) = if let Some(existing) = target
+        let new_instance = if let Some(existing) = target
             && let Some(shared) = hosts.share(&existing, local_root, self.tab, root_node)
-            && let Some(host) = hosts.host(&shared)
         {
-            let handle = host.create_local_root(init);
-            (shared, handle)
+            shared
         } else {
             let process = match self.launch.process(&self.viz, &self.partition) {
                 Ok(process) => process,
@@ -2525,10 +2538,9 @@ impl WebContents {
                     return None;
                 }
             };
-            let handle = process.create_local_root(init);
-            let instance = hosts.add(browsing_instance, process, local_root, self.tab, root_node);
-            (instance, handle)
+            hosts.add(browsing_instance, process, local_root, self.tab, root_node)
         };
+        let handle = hosts.host(&new_instance)?.handle_for(local_root);
         let old_surface = self.surface_id();
         let old_sink = old_surface.frame_sink_id;
         let old_root_host = self.frame_tree.root_host().clone();
@@ -2561,7 +2573,7 @@ impl WebContents {
             }
         }
         self.frame_tree.reset_with_host(FrameHost::new_local_root(
-            new_instance,
+            Rc::clone(&new_instance),
             handle,
             local_root,
             frame_sink_id,
@@ -2582,10 +2594,17 @@ impl WebContents {
             let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(old_sink));
         }
         self.sink_drawn = false;
+        // Register the new sink with Viz strictly after invalidating the old
+        // sink and strictly before `CreateLocalRoot` so the renderer's first
+        // `SetNeedsBeginFrame` or `SubmitCompositorFrame` can never beat
+        // `RegisterFrameSinkId` and be dropped by Viz.
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             frame_sink_id,
             self.begin_frame_observer(),
         ));
+        if let Some(host) = hosts.host(&new_instance) {
+            let _ = host.create_local_root(init);
+        }
         self.entries_heard.clear();
         if let Some(window_screen_rect) = self.window_screen_rect {
             self.main_handle()
@@ -3448,7 +3467,7 @@ impl WebContents {
                 },
             );
             self.frame_tree
-                .retire_child_token(spec_renderer, spec.local_token);
+                .retire_child_token(spec_renderer, spec.local_token, frame);
             spec.handle.send(RendererMsg::SwapLocalToRemote {
                 frame: spec.local_token,
                 remote,
@@ -3638,7 +3657,7 @@ impl WebContents {
             },
         };
         let existing = hosts.instance_for(browsing_instance, site.as_ref(), script_engine);
-        let (target_instance, handle) = if let Some(existing) = existing {
+        let (target_instance, parent_remote) = if let Some(existing) = existing {
             self.create_proxies_for_site_instance(hosts, frame, &existing);
             let target_renderer = hosts.host(&existing)?.id();
             let parent_remote = self
@@ -3646,19 +3665,7 @@ impl WebContents {
                 .proxy(parent, target_renderer)
                 .map(|proxy| proxy.token);
             let shared = hosts.share(&existing, local_root, self.tab, frame)?;
-            let handle = hosts.host(&shared)?.create_local_root(LocalRootInit {
-                local_root,
-                devtools_frame_token,
-                page: self.page_token,
-                is_main_frame: false,
-                parent: parent_remote,
-                replication,
-                frame_sink_id,
-                visual_properties: spec_visual_properties,
-                hidden: !self.visible,
-                focused: self.focused,
-            });
-            (shared, handle)
+            (shared, parent_remote)
         } else {
             let process = match self.launch.process(&self.viz, &self.partition) {
                 Ok(process) => process,
@@ -3675,7 +3682,19 @@ impl WebContents {
                 .frame_tree
                 .proxy(parent, target_renderer)
                 .map(|proxy| proxy.token);
-            let handle = hosts.host(&instance)?.create_local_root(LocalRootInit {
+            (instance, parent_remote)
+        };
+        let handle = hosts.host(&target_instance)?.handle_for(local_root);
+        // Register the subframe sink with Viz strictly before `CreateLocalRoot`
+        // so the renderer's first `SetNeedsBeginFrame` or `SubmitCompositorFrame`
+        // can never beat `RegisterFrameSinkId` and be dropped by Viz.
+        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+            frame_sink_id,
+            self.begin_frame_observer_for(&handle, frame_sink_id),
+        ));
+        let handle = hosts
+            .host(&target_instance)?
+            .create_local_root(LocalRootInit {
                 local_root,
                 devtools_frame_token,
                 page: self.page_token,
@@ -3687,12 +3706,6 @@ impl WebContents {
                 hidden: !self.visible,
                 focused: self.focused,
             });
-            (instance, handle)
-        };
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-            frame_sink_id,
-            self.begin_frame_observer_for(&handle, frame_sink_id),
-        ));
         if let Some(window_screen_rect) = self.window_screen_rect {
             handle.send(RendererMsg::UpdateScreenRects { window_screen_rect });
         }
@@ -3779,7 +3792,7 @@ impl WebContents {
                 },
             );
             self.frame_tree
-                .retire_child_token(old_renderer, old_host.local_token);
+                .retire_child_token(old_renderer, old_host.local_token, node);
             old_host.handle.send(RendererMsg::SwapLocalToRemote {
                 frame: old_host.local_token,
                 remote,
@@ -6524,4 +6537,300 @@ fn navigation_load_flags(load_type: FrameLoadType) -> LoadFlags {
         FrameLoadType::BackForward => flags.skip_cache_validation = true,
     }
     flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_process_host::CreateLocalRootObserverGuard;
+    use protocol::sandbox::SandboxFlags;
+
+    fn test_flags() -> RendererFlags {
+        RendererFlags {
+            test_fonts: true,
+            web_tests: false,
+            wait_for_all_pipeline_stages_before_draw: false,
+            automation: false,
+            user_agent: crate::user_agent(),
+            system_colors: gfx::SystemColors::DEFAULT,
+            num_raster_threads: None,
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: Default::default(),
+            new_content_rendering_delay: Duration::ZERO,
+        }
+    }
+
+    fn test_partition() -> StoragePartition {
+        StoragePartition::new(
+            &crate::Profile::in_memory(),
+            crate::NetworkContextParams::default(),
+        )
+        .unwrap()
+    }
+
+    fn test_commit_params() -> CommitParams {
+        CommitParams::new(
+            None,
+            HistoryEntryParams {
+                state: None,
+                manual_scroll_restoration: false,
+                index: 0,
+                length: 1,
+                entries_heard: 0,
+            },
+            TimeTicks::now(),
+            FrameLoadType::Standard,
+            SandboxFlags::NONE,
+        )
+    }
+
+    /// Deterministically verifies that both `replace_renderer` (fresh and
+    /// warm-reused) and `prepare_subframe_commit` (fresh and warm-reused)
+    /// enqueue `VizMsg::RegisterFrameSinkId` strictly before calling
+    /// `create_local_root`, and that `replace_renderer` invalidates the old
+    /// sink before registering the new one.
+    #[test]
+    fn register_frame_sink_id_enqueued_before_create_local_root() {
+        let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx.clone(),
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        contents.set_site_per_process(true);
+        let initial_sink = contents.frame_sink_id();
+        let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
+            initial_sink,
+            contents.begin_frame_observer(),
+        ));
+        contents.resize(Size::new(640, 480), 1.0);
+
+        let registered = Arc::new(Mutex::new(HashSet::<FrameSinkId>::new()));
+        let viz_events = Arc::new(Mutex::new(Vec::<(bool, FrameSinkId)>::new()));
+        let observed = Arc::new(Mutex::new(Vec::<(FrameSinkId, bool)>::new()));
+        let registered_cb = Arc::clone(&registered);
+        let events_cb = Arc::clone(&viz_events);
+        let observed_cb = Arc::clone(&observed);
+        let _guard = CreateLocalRootObserverGuard::install(move |sink| {
+            let mut reg = registered_cb.lock().unwrap();
+            let mut ev = events_cb.lock().unwrap();
+            for msg in viz_rx.try_iter() {
+                match msg {
+                    VizMsg::RegisterFrameSinkId(id, _) => {
+                        reg.insert(id);
+                        ev.push((true, id));
+                    }
+                    VizMsg::InvalidateFrameSinkId(id) => {
+                        ev.push((false, id));
+                    }
+                    _ => {}
+                }
+            }
+            observed_cb
+                .lock()
+                .unwrap()
+                .push((sink, reg.contains(&sink)));
+        });
+
+        // 1. `replace_renderer` with a fresh process.
+        let bi = contents.browsing_instance();
+        let _ = contents.replace_renderer(&mut hosts, None, false, bi);
+        let sink_after_fresh_replace = contents.frame_sink_id();
+        assert_ne!(sink_after_fresh_replace, initial_sink);
+
+        // 2. `prepare_subframe_commit` launching a fresh OOPIF process for b.example.
+        let root_renderer = contents.frame_tree.root_host().renderer_id();
+        let root_token = contents.frame_tree.root_host().local_token;
+        let child1 = contents
+            .frame_tree
+            .add_child_from(
+                root_renderer,
+                root_token,
+                local_frame_token(),
+                "one",
+                false,
+                SandboxFlags::NONE,
+            )
+            .unwrap()
+            .unwrap();
+        let origin_b = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        let doc_b1 =
+            CommittedDocument::page("https://b.example/one".to_owned(), "<p>one</p>".to_owned());
+        let mut params1 = test_commit_params();
+        let (b_instance, _, _) = contents
+            .prepare_subframe_commit(
+                &mut hosts,
+                child1,
+                1,
+                &mut params1,
+                &doc_b1,
+                &origin_b,
+                CommitSource {
+                    begin_renderer: None,
+                    initiator_renderer: None,
+                },
+            )
+            .expect("fresh subframe OOPIF");
+
+        // 3. `prepare_subframe_commit` reusing warm b.example process.
+        let child2 = contents
+            .frame_tree
+            .add_child_from(
+                root_renderer,
+                root_token,
+                local_frame_token(),
+                "two",
+                false,
+                SandboxFlags::NONE,
+            )
+            .unwrap()
+            .unwrap();
+        let doc_b2 =
+            CommittedDocument::page("https://b.example/two".to_owned(), "<p>two</p>".to_owned());
+        let mut params2 = test_commit_params();
+        let (b_instance_2, _, _) = contents
+            .prepare_subframe_commit(
+                &mut hosts,
+                child2,
+                2,
+                &mut params2,
+                &doc_b2,
+                &origin_b,
+                CommitSource {
+                    begin_renderer: None,
+                    initiator_renderer: None,
+                },
+            )
+            .expect("warm subframe OOPIF");
+        assert_eq!(
+            hosts.host(&b_instance).unwrap().id(),
+            hosts.host(&b_instance_2).unwrap().id(),
+            "second b.example subframe must reuse warm host"
+        );
+
+        // 4. `replace_renderer` reusing warm b.example process.
+        let _ = contents.replace_renderer(&mut hosts, Some(b_instance), false, bi);
+        let sink_after_warm_replace = contents.frame_sink_id();
+        assert_ne!(sink_after_warm_replace, sink_after_fresh_replace);
+
+        let seen = observed.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4, "expected 4 create_local_root calls");
+        for (sink, registered_before) in &seen {
+            assert!(
+                *registered_before,
+                "RegisterFrameSinkId for {sink:?} was not enqueued before create_local_root"
+            );
+        }
+
+        let events = viz_events.lock().unwrap().clone();
+        let inv_initial = events
+            .iter()
+            .position(|&(reg, id)| !reg && id == initial_sink)
+            .expect("initial sink invalidated");
+        let reg_fresh = events
+            .iter()
+            .position(|&(reg, id)| reg && id == sink_after_fresh_replace)
+            .expect("fresh replace sink registered");
+        assert!(inv_initial < reg_fresh);
+
+        let inv_fresh = events
+            .iter()
+            .position(|&(reg, id)| !reg && id == sink_after_fresh_replace)
+            .expect("fresh replace sink invalidated");
+        let reg_warm = events
+            .iter()
+            .position(|&(reg, id)| reg && id == sink_after_warm_replace)
+            .expect("warm replace sink registered");
+        assert!(inv_fresh < reg_warm);
+
+        contents.shutdown(&mut hosts);
+    }
+
+    /// Discarding an uncommitted `SwapRemoteToLocal` speculative child host
+    /// retires its `LocalFrameToken` with the child's `FrameTreeNodeId` so
+    /// racing parent operations still resolve the child while `SwapLocalToRemote`
+    /// is in flight.
+    #[test]
+    fn discard_speculative_retires_child_token_with_live_node() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        contents.set_site_per_process(true);
+
+        let parent_host = contents.frame_tree.root_host().clone();
+        let r_parent = parent_host.renderer_id();
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                r_parent,
+                parent_host.local_token,
+                local_frame_token(),
+                "child",
+                false,
+                SandboxFlags::NONE,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Promote `child` into a remote process `r_remote`.
+        let remote_token = local_frame_token();
+        let remote_host = FrameHost::detached_for_testing(r_parent.0 + 1, remote_token);
+        let _ = contents.frame_tree.set_speculative_host(child, remote_host);
+        let b_origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        contents.frame_tree.committing_on(
+            child,
+            remote_token,
+            1,
+            "https://b.example/",
+            b_origin,
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, remote_token, 1, "https://b.example/")
+            .unwrap();
+
+        // Simulate an uncommitted `SwapRemoteToLocal` speculative host in the
+        // parent renderer, then discard it.
+        let spec_token = local_frame_token();
+        let spec_host = parent_host.child(spec_token);
+        let _ = contents.frame_tree.set_speculative_host(child, spec_host);
+        contents.discard_speculative(&mut hosts, child);
+
+        assert_eq!(
+            contents.frame_tree.lookup_local(r_parent, spec_token),
+            Some(LocalLookup::Retired)
+        );
+        assert_eq!(
+            contents.frame_tree.live_swapped_child(r_parent, spec_token),
+            Some(child)
+        );
+
+        contents.shutdown(&mut hosts);
+    }
 }

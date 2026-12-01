@@ -1074,6 +1074,8 @@ impl RenderProcessHost {
     /// `RendererMsg::CreateLocalRoot`, and returns a [`RendererHandle`] bound
     /// to `init.local_root`.
     pub fn create_local_root(&self, init: LocalRootInit) -> RendererHandle {
+        #[cfg(test)]
+        notify_create_local_root_for_testing(init.frame_sink_id);
         let handle = self.add_local_root_sink(init.local_root, init.frame_sink_id);
         self.send_process(RendererMsg::CreateLocalRoot {
             local_root: init.local_root,
@@ -3879,5 +3881,50 @@ pub(crate) mod tests {
             panic!("simulated renderer thread panic");
         }));
         assert!(!panicked_host.shutdown(), "panicked thread returns false");
+    }
+}
+
+#[cfg(test)]
+type CreateLocalRootObserver = Box<dyn FnMut(FrameSinkId)>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_CREATE_LOCAL_ROOT_FOR_TESTING: std::cell::RefCell<Option<CreateLocalRootObserver>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn notify_create_local_root_for_testing(sink: FrameSinkId) {
+    ON_CREATE_LOCAL_ROOT_FOR_TESTING.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut()
+            && let Some(cb) = guard.as_mut()
+        {
+            cb(sink);
+        }
+    });
+}
+
+/// Thread-local observer fired immediately before [`RenderProcessHost::create_local_root`]
+/// sends `RendererMsg::CreateLocalRoot`, allowing unit tests to verify causal
+/// ordering against prior `VizMsg` sends without timing races.
+#[cfg(test)]
+pub(crate) struct CreateLocalRootObserverGuard;
+
+#[cfg(test)]
+impl CreateLocalRootObserverGuard {
+    pub(crate) fn install(cb: impl FnMut(FrameSinkId) + 'static) -> Self {
+        ON_CREATE_LOCAL_ROOT_FOR_TESTING.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(cb));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for CreateLocalRootObserverGuard {
+    fn drop(&mut self) {
+        ON_CREATE_LOCAL_ROOT_FOR_TESTING.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
     }
 }

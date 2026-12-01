@@ -3154,3 +3154,74 @@ fn oopif_automation_pipe_wheel_and_bubble_multi_process() {
     );
     assert!(browser.end().success());
 }
+
+/// Multi-process regression test for clicking the main page to navigate a
+/// cross-process sibling iframe as soon as the first sibling commits (while
+/// the second sibling's `SwapLocalToRemote` may still be in flight to the
+/// parent renderer). The navigation must never be silently dropped as
+/// `LocalLookup::Retired`.
+#[test]
+fn oopif_click_navigates_sibling_while_swap_in_flight_multi_process() {
+    use gfx::PointF;
+    use protocol::input::MouseButton;
+
+    for iter in 0..10 {
+        let srv = server(&[
+            (
+                "/one",
+                Route::ok(
+                    "text/html",
+                    "<!doctype html><title>one</title><script>new Image().src = '/report?one=ok';</script>",
+                ),
+            ),
+            (
+                "/two",
+                Route::ok("text/html", "<!doctype html><title>two-c</title>"),
+            ),
+            (
+                "/two-b",
+                Route::ok(
+                    "text/html",
+                    "<!doctype html><title>two-b</title><script>new Image().src = '/report?two=b';</script>",
+                ),
+            ),
+            ("/report", Route::ok("image/png", "")),
+        ]);
+        let two_b_url = srv.url_for_host("b.test", "/two-b");
+        let page = format!(
+            "<!doctype html><title>top</title>\
+             <iframe name=one src='{}'></iframe><iframe name=two src='{}'></iframe>\
+             <script>\
+               const two = document.querySelector('[name=two]');\
+               document.addEventListener('click', () => {{ two.src = '{}'; }}, {{ once: true }});\
+             </script>",
+            srv.url_for_host("b.test", "/one"),
+            srv.url_for_host("c.test", "/two"),
+            two_b_url,
+        );
+        let top_srv = server(&[("/", Route::ok("text/html", page))]);
+
+        let mut h = Harness::start(multi_process());
+        h.view.navigate(&top_srv.url_for_host("a.test", "/"));
+        // Intentionally wait only for `one` (not `two`) so clicking immediately
+        // exercises the `SwapLocalToRemote` vs `BeginNavigation` race window.
+        h.until(|_| srv.requests().iter().any(|r| r.target == "/report?one=ok"));
+
+        let bounds = h.view.web_view_bounds(TabId(0)).expect("web view bounds");
+        h.view
+            .pointer_moved(PointF::new(bounds.x + 50.0, bounds.y + 220.0));
+        h.view.mouse_input(MouseButton::Left, true);
+        h.view.mouse_input(MouseButton::Left, false);
+
+        h.until(|_| srv.requests().iter().any(|r| r.target == "/report?two=b"));
+        let root = h.view.web_contents().frame_tree().root();
+        let children = h.view.web_contents().frame_tree().children(root);
+        assert_eq!(children.len(), 2, "iter {iter}: both iframes remain live");
+        assert_eq!(
+            h.view.web_contents().frame_tree().url(children[1]),
+            Some(two_b_url.as_str()),
+            "iter {iter}: second iframe navigated to two-b"
+        );
+        h.shutdown();
+    }
+}

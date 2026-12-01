@@ -374,9 +374,12 @@ pub struct FrameTree {
     /// Reverse index from `(renderer, RemoteFrameToken)` to the proxied node.
     by_remote: HashMap<(RendererId, RemoteFrameToken), FrameTreeNodeId>,
     /// Local child tokens recently swapped out from a still-live renderer via
-    /// `SwapLocalToRemote`: late in-flight messages from that renderer are
-    /// ignored cleanly rather than triggering a false bad message.
-    retired_child_tokens: HashMap<LocalFrameToken, RendererId>,
+    /// `SwapLocalToRemote`, paired with the owning renderer and child node:
+    /// late in-flight messages from that renderer avoid false bad messages, and
+    /// parent-initiated child operations (`BeginNavigation`, `DidDetachFrame`,
+    /// `DidChangeFramePolicy`, `DidChangeSrcDoc`) can still resolve the live
+    /// swapped child while `SwapLocalToRemote` is in flight.
+    retired_child_tokens: HashMap<LocalFrameToken, (RendererId, FrameTreeNodeId)>,
 }
 
 impl FrameTree {
@@ -584,18 +587,24 @@ impl FrameTree {
         Some(old)
     }
 
-    /// Marks `token` (belonging to `renderer`) as recently swapped out via
-    /// `SwapLocalToRemote` so racing in-flight messages from `renderer` are
-    /// ignored rather than treated as bad messages.
-    pub(crate) fn retire_child_token(&mut self, renderer: RendererId, token: LocalFrameToken) {
-        self.retired_child_tokens.insert(token, renderer);
+    /// Marks `token` (belonging to `renderer` for `node`) as recently swapped
+    /// out via `SwapLocalToRemote` so racing in-flight messages from `renderer`
+    /// do not trigger bad messages and live parent-owned child operations can
+    /// still resolve `node` until `SwapLocalToRemote` takes effect.
+    pub(crate) fn retire_child_token(
+        &mut self,
+        renderer: RendererId,
+        token: LocalFrameToken,
+        node: FrameTreeNodeId,
+    ) {
+        self.retired_child_tokens.insert(token, (renderer, node));
     }
 
     /// Drops retired child tokens owned by `renderer` (e.g. when `renderer`
     /// dies).
     pub(crate) fn clear_retired_tokens_for(&mut self, renderer: RendererId) {
         self.retired_child_tokens
-            .retain(|_, owner| *owner != renderer);
+            .retain(|_, (owner, _)| *owner != renderer);
     }
 
     /// Replicated state (`name`, `origin`, `sandbox`) of `frame`.
@@ -857,10 +866,39 @@ impl FrameTree {
                     .then_some(LocalLookup::Speculative(node_id));
             }
         }
-        if self.retired_child_tokens.get(&local) == Some(&renderer) {
+        if self
+            .retired_child_tokens
+            .get(&local)
+            .is_some_and(|&(owner, _)| owner == renderer)
+        {
             return Some(LocalLookup::Retired);
         }
         None
+    }
+
+    /// Resolves a retired child `LocalFrameToken` owned by `renderer` to its
+    /// still-live `FrameTreeNodeId` iff `renderer` still owns the node's parent
+    /// frame (`current`) and still holds a remote proxy for that node (the
+    /// transient window after `SwapLocalToRemote` is sent and before `renderer`
+    /// processes it). Returns `None` once the node is detached, its parent
+    /// leaves `renderer`, or the child swaps back to a local frame in
+    /// `renderer`.
+    pub(crate) fn live_swapped_child(
+        &self,
+        renderer: RendererId,
+        local: LocalFrameToken,
+    ) -> Option<FrameTreeNodeId> {
+        let &(owner, node_id) = self.retired_child_tokens.get(&local)?;
+        if owner != renderer {
+            return None;
+        }
+        let node = self.node(node_id)?;
+        let parent_id = node.parent?;
+        let parent = self.node(parent_id)?;
+        if parent.current.renderer_id() != renderer {
+            return None;
+        }
+        node.proxies.contains_key(&renderer).then_some(node_id)
     }
 
     /// Resolves a `RemoteFrameToken` sent by `renderer` to the proxied node.
@@ -875,9 +913,11 @@ impl FrameTree {
     /// Resolves `token` sent by `renderer` for owner-only child operations
     /// (`DidChangeFramePolicy`, `DidChangeSrcDoc`, `DidDetachFrame`):
     ///
-    /// - `Local`: accepts `Current` owned by `renderer` (silently returning
-    ///   `Ok(None)` for `Retired` racing messages), rejecting unknown or
-    ///   spoofed tokens with `unknown_reason`.
+    /// - `Local`: accepts `Current` owned by `renderer`, or a `Retired` token
+    ///   still aliasing a live swapped-out child owned by `renderer`
+    ///   ([`Self::live_swapped_child`]; silently returning `Ok(None)` once the
+    ///   child is detached or no longer proxied in `renderer`), rejecting
+    ///   unknown or spoofed tokens with `unknown_reason`.
     /// - `Remote`: accepts only when `(renderer, remote)` is a valid proxy
     ///   AND `renderer` is the `current` owner of the node's parent frame.
     pub(crate) fn resolve_owner_child_token(
@@ -889,7 +929,7 @@ impl FrameTree {
         match token {
             FrameToken::Local(local) => match self.lookup_local(renderer, local) {
                 Some(LocalLookup::Current(node)) => Ok(Some(node)),
-                Some(LocalLookup::Retired) => Ok(None),
+                Some(LocalLookup::Retired) => Ok(self.live_swapped_child(renderer, local)),
                 Some(LocalLookup::Speculative(_)) | None => Err(unknown_reason),
             },
             FrameToken::Remote(remote) => {
@@ -2732,7 +2772,7 @@ mod tests {
         // Retiring old child token lets r1's racing messages resolve as Retired,
         // rejects reusing the retired token for a new child, and still rejects
         // r2 spoofing l1.
-        tree.retire_child_token(r1, l1);
+        tree.retire_child_token(r1, l1, child);
         assert_eq!(tree.lookup_local(r1, l1), Some(LocalLookup::Retired));
         assert_eq!(tree.lookup_local(r2, l1), None);
         assert_eq!(
@@ -2975,5 +3015,139 @@ mod tests {
         tree.host_mut(child).unwrap().crashed = true;
         assert!(!tree.has_pending_subframe_loads());
         let _ = grandchild;
+    }
+
+    /// A retired child `LocalFrameToken` continues to resolve to its live
+    /// swapped-out child node for parent-owned operations while `SwapLocalToRemote`
+    /// is in flight, and stops resolving once the child is detached, swaps back
+    /// to local in the parent's renderer, or its parent moves to another renderer.
+    #[test]
+    fn retired_child_token_resolves_live_swapped_child_until_detached_or_reclaimed() {
+        let (mut tree, root) = tree();
+        let r1 = RendererId(1);
+        let r2 = RendererId(2);
+        let l1 = local(1);
+        let child = add(&mut tree, root, 1, "two", false, SandboxFlags::NONE).unwrap();
+        let grandchild = add(&mut tree, child, 2, "gc", false, SandboxFlags::NONE).unwrap();
+        let l_gc = local(2);
+
+        // Promote `child` to r2, install r1's remote proxy, and retire l1.
+        let l2 = local(10);
+        let spec_b = FrameHost::detached_for_testing(2, l2);
+        assert!(tree.set_speculative_host(child, spec_b).is_none());
+        let b_origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        tree.committing_on(
+            child,
+            l2,
+            1,
+            "https://b.example/",
+            b_origin.clone(),
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(child, l2, 1, "https://b.example/")
+            .unwrap();
+        tree.insert_proxy(
+            child,
+            r1,
+            RemoteFrameProxy {
+                token: RemoteFrameToken([0x21; 16]),
+                site_instance: SiteInstance::for_testing(r1),
+            },
+        );
+        tree.retire_child_token(r1, l1, child);
+
+        // Parent r1 still resolves the swapped child via its retired local token.
+        assert_eq!(tree.live_swapped_child(r1, l1), Some(child));
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r1,
+                FrameToken::Local(l1),
+                BadMessageReason::DetachUnknownFrame,
+            ),
+            Ok(Some(child))
+        );
+        // Cross-renderer spoofing of l1 is still rejected, and r1 cannot resolve
+        // a retired token owned by r2 even though r1 owns `child`'s parent and
+        // holds a remote proxy for `child`.
+        assert_eq!(tree.live_swapped_child(r2, l1), None);
+        let l_r2 = local(99);
+        tree.retire_child_token(r2, l_r2, child);
+        assert_eq!(tree.live_swapped_child(r1, l_r2), None);
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r2,
+                FrameToken::Local(l1),
+                BadMessageReason::DetachUnknownFrame,
+            ),
+            Err(BadMessageReason::DetachUnknownFrame)
+        );
+
+        // Once r1's proxy is removed (e.g. `SwapRemoteToLocal` back into r1),
+        // l1 no longer aliases `child` and resolves as cleanly ignored `Ok(None)`.
+        let removed_proxy = tree.remove_proxy(child, r1).expect("r1 proxy");
+        assert_eq!(tree.live_swapped_child(r1, l1), None);
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r1,
+                FrameToken::Local(l1),
+                BadMessageReason::DetachUnknownFrame,
+            ),
+            Ok(None)
+        );
+
+        // Re-install r1's proxy on `child`, promote `grandchild` to r3, and
+        // check that a retired token for `grandchild` whose parent (`child`)
+        // is now in r2 (not r1) does NOT resolve even if r1 holds a proxy for
+        // `grandchild`.
+        tree.insert_proxy(child, r1, removed_proxy);
+        let l_gc_new = local(11);
+        let spec_gc = FrameHost::detached_for_testing(3, l_gc_new);
+        assert!(tree.set_speculative_host(grandchild, spec_gc).is_none());
+        tree.committing_on(
+            grandchild,
+            l_gc_new,
+            2,
+            "https://c.example/",
+            b_origin,
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(grandchild, l_gc_new, 2, "https://c.example/")
+            .unwrap();
+        tree.insert_proxy(
+            grandchild,
+            r1,
+            RemoteFrameProxy {
+                token: RemoteFrameToken([0x22; 16]),
+                site_instance: SiteInstance::for_testing(r1),
+            },
+        );
+        tree.retire_child_token(r1, l_gc, grandchild);
+        assert_eq!(tree.live_swapped_child(r1, l_gc), None);
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r1,
+                FrameToken::Local(l_gc),
+                BadMessageReason::DetachUnknownFrame,
+            ),
+            Ok(None)
+        );
+
+        // Detaching `child` stops l1 from resolving, while keeping it ignored
+        // (`Ok(None)`) rather than raising a bad message.
+        let _ = tree.remove_subtree(child);
+        assert_eq!(tree.live_swapped_child(r1, l1), None);
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r1,
+                FrameToken::Local(l1),
+                BadMessageReason::DetachUnknownFrame,
+            ),
+            Ok(None)
+        );
     }
 }

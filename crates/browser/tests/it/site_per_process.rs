@@ -2176,3 +2176,470 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
 
     contents.shutdown(&mut hosts);
 }
+
+/// Parent-initiated child navigation (`BeginNavigationKind::To`) and owner
+/// mutations (`DidChangeFramePolicy`, `DidDetachFrame`) arriving with a
+/// retired child `LocalFrameToken` while `SwapLocalToRemote` is still in
+/// flight must resolve to the live swapped child instead of being silently
+/// dropped, while self-navigation from the retired child document and `Reload`
+/// stay dropped.
+#[test]
+fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_in_flight() {
+    let srv = server(&[
+        ("/two-c", Route::ok("text/html", "<title>two-c</title>")),
+        ("/two-b", Route::ok("text/html", "<title>two-b</title>")),
+        ("/nope", Route::ok("text/html", "<title>nope</title>")),
+    ]);
+    let two_c_url = srv.url_for_host("c.test", "/two-c");
+    let two_b_url = srv.url_for_host("b.test", "/two-b");
+    let nope_url = srv.url_for_host("b.test", "/nope");
+    let top_srv = server(&[(
+        "/",
+        Route::ok("text/html", "<title>top</title><iframe name=two></iframe>"),
+    )]);
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).len() == 1
+    });
+
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let root_token = tab.contents.frame_tree().local_token(root).unwrap();
+    let old_local_two = tab.contents.frame_tree().local_token(child).unwrap();
+    assert_eq!(tab.contents.frame_tree().renderer_id(child), Some(r_a));
+
+    // Move `two` to c.test so `old_local_two` is retired and replaced by a
+    // remote proxy in Process A (`r_a`).
+    tab.eval_main(&format!(
+        "document.querySelector('[name=two]').src = '{two_c_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(two_c_url.as_str())
+            && !tree.has_speculative(child)
+            && !tab.contents.has_pending_subframe_loads()
+            && tree.renderer_id(child).is_some_and(|r| r != r_a)
+    });
+    let r_c = tab.contents.frame_tree().renderer_id(child).unwrap();
+    assert_ne!(r_c, r_a);
+
+    // 1. Self-navigation initiated by the retired child document itself must
+    //    be dropped without crashing `r_a`.
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::BeginNavigation {
+            frame: FrameToken::Local(old_local_two),
+            initiator: old_local_two,
+            id: 9001,
+            kind: BeginNavigationKind::To {
+                url: nope_url.clone(),
+                replace: false,
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: false,
+        },
+    );
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![9001] },
+    );
+    assert!(!tab.contents.is_crashed());
+    assert!(
+        !tab.contents.has_pending_subframe_loads(),
+        "retired child self-navigation must be dropped"
+    );
+    assert!(
+        !srv.requests().iter().any(|r| r.target == "/nope"),
+        "retired child self-navigation must be dropped"
+    );
+
+    // 2. Parent `Reload` targeting the retired child local token must also stay
+    //    dropped (the old local document is gone).
+    let two_c_requests_before = srv
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/two-c")
+        .count();
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::BeginNavigation {
+            frame: FrameToken::Local(old_local_two),
+            initiator: root_token,
+            id: 9002,
+            kind: BeginNavigationKind::Reload,
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: false,
+        },
+    );
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![9002] },
+    );
+    assert!(!tab.contents.is_crashed());
+    assert!(
+        !tab.contents.has_pending_subframe_loads(),
+        "Reload via retired local token must be dropped"
+    );
+    assert_eq!(
+        srv.requests()
+            .iter()
+            .filter(|r| r.target == "/two-c")
+            .count(),
+        two_c_requests_before,
+        "Reload via retired local token must be dropped"
+    );
+
+    // 3. Parent `DidChangeFramePolicy` using `old_local_two` updates `child`'s
+    //    pending sandbox flags (effective on the next navigation below).
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::DidChangeFramePolicy {
+            frame: FrameToken::Local(old_local_two),
+            sandbox: SandboxFlags::SCRIPTS,
+        },
+    );
+
+    // 4. Parent-initiated `To` navigation (`iframe.src = two_b_url`) using
+    //    `old_local_two` must resolve the live swapped child, commit in b.test,
+    //    and apply the sandbox flags set in step 3.
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::BeginNavigation {
+            frame: FrameToken::Local(old_local_two),
+            initiator: root_token,
+            id: 9003,
+            kind: BeginNavigationKind::To {
+                url: two_b_url.clone(),
+                replace: false,
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: false,
+        },
+    );
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![9003] },
+    );
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(two_b_url.as_str())
+            && !tree.has_speculative(child)
+            && tree
+                .renderer_id(child)
+                .is_some_and(|r| r != r_a && r != r_c)
+    });
+    assert_eq!(
+        tab.contents.frame_tree().sandbox(child),
+        SandboxFlags::SCRIPTS
+    );
+
+    // 5. Parent `DidDetachFrame` using `old_local_two` detaches `child`, and a
+    //    duplicate detach afterwards is cleanly ignored without crashing `r_a`.
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::DidDetachFrame {
+            frame: FrameToken::Local(old_local_two),
+        },
+    );
+    assert!(tab.contents.frame_tree().children(root).is_empty());
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::DidDetachFrame {
+            frame: FrameToken::Local(old_local_two),
+        },
+    );
+    assert!(!tab.contents.is_crashed());
+
+    tab.shutdown();
+}
+
+/// Both `replace_renderer` (including reusing a warm site-locked process) and
+/// `prepare_subframe_commit` must enqueue `VizMsg::RegisterFrameSinkId`
+/// strictly before sending `CreateLocalRoot` so the renderer's first
+/// `SetNeedsBeginFrame` / `SubmitCompositorFrame` can never beat registration
+/// and be dropped by `BeginFrameSource`, and interactive (`automation: false`)
+/// clicks work immediately after a main-frame swap.
+#[test]
+fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
+    let srv = server(&[
+        ("/one", Route::ok("text/html", "<title>one</title><p>b</p>")),
+        ("/two", Route::ok("text/html", "<title>two</title><p>c</p>")),
+        (
+            "/two-b",
+            Route::ok("text/html", "<title>two-b</title><p>b2</p>"),
+        ),
+        (
+            "/main-b",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>main-b</title>\
+                 <style>html,body{margin:0;width:100%;height:100%;}</style>\
+                 <script>document.addEventListener('click', () => { document.title = 'clicked-b'; });</script>",
+            ),
+        ),
+    ]);
+    let one_url = srv.url_for_host("b.test", "/one");
+    let two_url = srv.url_for_host("c.test", "/two");
+    let two_b_url = srv.url_for_host("b.test", "/two-b");
+    let main_b_url = srv.url_for_host("b.test", "/main-b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><title>top</title>\
+                 <style>html,body{{margin:0;width:100%;height:100%;}}</style>\
+                 <iframe name=one src='{one_url}'></iframe>\
+                 <iframe name=two src='{two_url}'></iframe>\
+                 <script>document.addEventListener('click', () => {{ \
+                 document.querySelector('[name=two]').src = '{two_b_url}'; \
+                 }}, {{ once: true }});</script>"
+            ),
+        ),
+    )]);
+
+    // Use a rendezvous (`bounded(0)`) Viz channel so the pump can verify
+    // `RegisterFrameSinkId` arrives strictly before any `FrameSink` message
+    // for every newly created local root (subframe and replaced main frame).
+    let (viz_tx, viz_rx) = crossbeam_channel::bounded::<VizMsg>(0);
+    let premature = Arc::new(Mutex::new(Vec::<(FrameSinkId, String)>::new()));
+    let drawn_sinks = Arc::new(Mutex::new(HashSet::<FrameSinkId>::new()));
+    let viz_events = Arc::new(Mutex::new(Vec::<(bool, FrameSinkId)>::new()));
+    let premature_pump = Arc::clone(&premature);
+    let drawn_pump = Arc::clone(&drawn_sinks);
+    let events_pump = Arc::clone(&viz_events);
+    let pump_thread = std::thread::spawn(move || {
+        let mut begin_frames = BeginFrameSource::new();
+        let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
+        let mut registered: HashSet<FrameSinkId> = HashSet::new();
+        let mut invalidated: HashSet<FrameSinkId> = HashSet::new();
+        let mut frame_time = 0.0;
+        loop {
+            if begin_frames.wants_begin_frame() {
+                begin_frames.issue(frame_time);
+                frame_time += 1000.0 / 60.0;
+            }
+            match viz_rx.recv() {
+                Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                    registered.insert(sink);
+                    events_pump.lock().unwrap().push((true, sink));
+                    let bf = observer.clone();
+                    begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
+                    clients.insert(sink, observer);
+                }
+                Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
+                    invalidated.insert(sink);
+                    events_pump.lock().unwrap().push((false, sink));
+                    begin_frames.remove_client(sink);
+                    clients.remove(&sink);
+                }
+                Ok(VizMsg::FrameSink(sink, msg)) => {
+                    if !registered.contains(&sink) && !invalidated.contains(&sink) {
+                        premature_pump
+                            .lock()
+                            .unwrap()
+                            .push((sink, format!("{msg:?}")));
+                    }
+                    begin_frames.did_receive(sink, &msg);
+                    if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
+                        drawn_pump.lock().unwrap().insert(sink);
+                        if let Some(client) = clients.get(&sink) {
+                            client.on_frame_token(frame.metadata.frame_token);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (events_tx, events_rx) = unbounded();
+    let mut hosts = RenderProcessHosts::new();
+    let mut contents = WebContents::new(
+        TabId(0),
+        &mut hosts,
+        RendererFlags {
+            test_fonts: true,
+            web_tests: false,
+            wait_for_all_pipeline_stages_before_draw: true,
+            automation: false,
+            user_agent: browser::user_agent(),
+            system_colors: gfx::SystemColors::DEFAULT,
+            num_raster_threads: None,
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: Default::default(),
+            new_content_rendering_delay: Duration::ZERO,
+        },
+        in_process_launcher(),
+        viz_tx.clone(),
+        None,
+        site_partition(),
+        Box::new(move |tab, ev| {
+            let _ = events_tx.send((tab, ev));
+        }),
+    )
+    .expect("tab starts");
+    contents.set_site_per_process(true);
+    let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
+        contents.frame_sink_id(),
+        contents.begin_frame_observer(),
+    ));
+    contents.resize(Size::new(640, 480), 1.0);
+    contents.set_focus(true);
+    contents.navigate(&mut hosts, top_srv.url_for_host("a.test", "/"));
+
+    fn drive_until(
+        events_rx: &Receiver<(Option<TabId>, ContentsEvent)>,
+        contents: &mut WebContents,
+        hosts: &mut RenderProcessHosts,
+        mut pred: impl FnMut(&WebContents) -> bool,
+    ) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !pred(contents) {
+            assert!(Instant::now() < deadline, "timed out waiting for tab state");
+            if let Ok((_, ev)) = events_rx.recv_timeout(Duration::from_millis(20)) {
+                match ev {
+                    ContentsEvent::Renderer {
+                        renderer,
+                        local_root,
+                        msg,
+                    } => match hosts.route(renderer, local_root, &msg) {
+                        HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                            if contents.has_renderer(renderer) =>
+                        {
+                            contents
+                                .on_renderer_message_for_root(hosts, renderer, local_root, &msg);
+                        }
+                        _ => {}
+                    },
+                    ContentsEvent::BadMessage { renderer, reason } => {
+                        if contents.has_renderer(renderer) {
+                            contents.received_bad_message_from(hosts, renderer, reason);
+                        }
+                    }
+                    event => contents.on_navigation_event(hosts, event),
+                }
+            }
+        }
+    }
+
+    // Wait until a.test and both OOPIFs (`b.test` and `c.test`) commit and draw.
+    drive_until(&events_rx, &mut contents, &mut hosts, |c| {
+        let tree = c.frame_tree();
+        let children = tree.children(tree.root());
+        drawn_sinks.lock().unwrap().contains(&c.frame_sink_id())
+            && children.len() == 2
+            && tree.url(children[0]) == Some(one_url.as_str())
+            && tree.url(children[1]) == Some(two_url.as_str())
+            && !tree.has_speculative(children[0])
+            && !tree.has_speculative(children[1])
+            && tree
+                .frame_sink_id(children[0])
+                .is_some_and(|s| drawn_sinks.lock().unwrap().contains(&s))
+            && tree
+                .frame_sink_id(children[1])
+                .is_some_and(|s| drawn_sinks.lock().unwrap().contains(&s))
+    });
+
+    // Move `two` into warm Process B (`prepare_subframe_commit` reusing existing
+    // host) via a real click below the two iframes on `a.test`.
+    let root = contents.frame_tree().root();
+    let child_two = contents.frame_tree().children(root)[1];
+    contents.forward_input_event(protocol::input::InputEvent::mouse_down(
+        50.0,
+        220.0,
+        protocol::input::MouseButton::Left,
+        protocol::input::Modifiers::NONE,
+    ));
+    contents.forward_input_event(protocol::input::InputEvent::mouse_up(
+        50.0,
+        220.0,
+        protocol::input::MouseButton::Left,
+        protocol::input::Modifiers::NONE,
+    ));
+    drive_until(&events_rx, &mut contents, &mut hosts, |c| {
+        let tree = c.frame_tree();
+        tree.url(child_two) == Some(two_b_url.as_str())
+            && !tree.has_speculative(child_two)
+            && tree
+                .frame_sink_id(child_two)
+                .is_some_and(|s| drawn_sinks.lock().unwrap().contains(&s))
+    });
+
+    // Swap main frame into warm Process B (`replace_renderer` reusing existing host).
+    let old_main_sink = contents.frame_sink_id();
+    contents.navigate(&mut hosts, &main_b_url);
+    drive_until(&events_rx, &mut contents, &mut hosts, |c| {
+        c.last_committed_url() == Some(main_b_url.as_str())
+            && drawn_sinks.lock().unwrap().contains(&c.frame_sink_id())
+    });
+    let new_main_sink = contents.frame_sink_id();
+    assert_ne!(new_main_sink, old_main_sink);
+
+    // With `automation: false`, a click on the swapped page must NOT be dropped
+    // as stale (proving the new sink received BeginFrames and drew its document).
+    contents.forward_input_event(protocol::input::InputEvent::mouse_down(
+        50.0,
+        50.0,
+        protocol::input::MouseButton::Left,
+        protocol::input::Modifiers::NONE,
+    ));
+    contents.forward_input_event(protocol::input::InputEvent::mouse_up(
+        50.0,
+        50.0,
+        protocol::input::MouseButton::Left,
+        protocol::input::Modifiers::NONE,
+    ));
+    drive_until(&events_rx, &mut contents, &mut hosts, |c| {
+        c.title() == "clicked-b"
+    });
+
+    // No sink message may ever arrive before its `RegisterFrameSinkId`, and on
+    // `replace_renderer` the old main sink is invalidated before the new sink is
+    // registered.
+    assert!(
+        premature.lock().unwrap().is_empty(),
+        "FrameSink messages arrived before RegisterFrameSinkId: {:?}",
+        *premature.lock().unwrap()
+    );
+    let events = viz_events.lock().unwrap().clone();
+    let old_inv = events
+        .iter()
+        .position(|&(reg, s)| !reg && s == old_main_sink)
+        .expect("old main sink invalidated");
+    let new_reg = events
+        .iter()
+        .position(|&(reg, s)| reg && s == new_main_sink)
+        .expect("new main sink registered");
+    assert!(
+        old_inv < new_reg,
+        "old main sink must be invalidated before new main sink is registered"
+    );
+
+    contents.shutdown(&mut hosts);
+    drop(contents);
+    drop(hosts);
+    drop(viz_tx);
+    pump_thread.join().unwrap();
+}
