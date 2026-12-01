@@ -33,6 +33,7 @@
 )]
 
 mod bad_message;
+mod content_settings;
 mod cross_origin_opener_policy;
 mod debug_urls;
 mod dom_storage;
@@ -55,6 +56,7 @@ mod user_agent;
 mod web_contents;
 
 pub use bad_message::BadMessageReason;
+pub use content_settings::ContentSettings;
 pub use dom_storage::{CommitOptions, DomStorageContext, ToRenderer};
 pub use frame_tree::{FrameTree, FrameTreeNodeId};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
@@ -75,6 +77,7 @@ pub use site_instance::{BrowsingInstanceId, RenderProcessHosts, Route, SiteInsta
 pub use storage_partition::StoragePartition;
 pub use user_agent::user_agent;
 pub use web_contents::{
-    ContentsEvent, ContentsEventCallback, InitiatedElsewhere, InitiatorState, MAX_TITLE_CHARS,
-    NavigationStarted, NewWindowParams, OpenUrlParams, Peers, WebContents,
+    BlockedPopup, ContentsEvent, ContentsEventCallback, InitiatedElsewhere, InitiatorState,
+    MAX_BLOCKED_POPUPS, MAX_TITLE_CHARS, NavigationStarted, NewWindowParams, OpenUrlParams, Peers,
+    WebContents,
 };

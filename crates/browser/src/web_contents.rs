@@ -334,6 +334,22 @@ pub struct WebContents {
     /// (`set_opens_windows`): one that doesn't (no tab strip) has every
     /// one blocked.
     opens_windows: bool,
+    /// Per-tab override for popup blocking (`Some(true)` blocks unprompted
+    /// popups even under automation; `Some(false)` allows them; `None`
+    /// follows `!self.launch.flags.automation`).
+    block_popups_override: Option<bool>,
+    /// Popups blocked on the current main-frame document, capped at
+    /// [`MAX_BLOCKED_POPUPS`]. Cleared on main-frame document navigation or
+    /// main renderer crash.
+    blocked_popups: Vec<BlockedPopup>,
+    /// Total popups blocked on the current main-frame document (saturating),
+    /// including those dropped beyond [`MAX_BLOCKED_POPUPS`], minus any
+    /// reopened via [`take_blocked_popup`](Self::take_blocked_popup).
+    blocked_popup_total: u32,
+    /// Whether unprompted popups were allowed by site permission on the
+    /// current main-frame document, or the user enabled popups for this
+    /// page's origin while on this document.
+    popup_allowed_on_page: bool,
     /// Script called `window.close()` on this tab (`RendererHostMsg::RequestClose`):
     /// the embedder closes it (`take_close_requested`).
     close_requested: bool,
@@ -902,6 +918,23 @@ impl NewWindowParams {
     }
 }
 
+/// Maximum blocked popups retained per main-frame document for the popup
+/// blocker UI (Chromium's `blocked_content::kMaximumNumberOfPopups`).
+pub const MAX_BLOCKED_POPUPS: usize = 25;
+
+/// A popup blocked by the popup blocker on the current main-frame document
+/// (Chromium's `PopupBlockerTabHelper` entry), retained so the embedder can
+/// list it and reopen it on demand as a foreground tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedPopup {
+    /// Display string shown by the popup blocker UI (the pre-validated target
+    /// URL, or `"about:blank"` when empty or disallowed).
+    pub display_url: String,
+    /// Pre-validated parameters ready for
+    /// [`WebContents::navigate_opened`] when the user chooses to open it.
+    pub open_params: OpenUrlParams,
+}
+
 /// The longest title a tab takes, in characters (Chromium's
 /// `kMaxTitleChars`, in UTF-16 code units there): a page can make its
 /// title as long as it likes.
@@ -1043,6 +1076,10 @@ impl WebContents {
             new_windows: Vec::new(),
             initiated_elsewhere: Vec::new(),
             opens_windows: false,
+            block_popups_override: None,
+            blocked_popups: Vec::new(),
+            blocked_popup_total: 0,
+            popup_allowed_on_page: false,
             close_requested: false,
             visible: true,
             focused: false,
@@ -1216,6 +1253,10 @@ impl WebContents {
             new_windows: Vec::new(),
             initiated_elsewhere: Vec::new(),
             opens_windows: opener.opens_windows,
+            block_popups_override: opener.block_popups_override,
+            blocked_popups: Vec::new(),
+            blocked_popup_total: 0,
+            popup_allowed_on_page: false,
             close_requested: false,
             visible: true,
             focused: false,
@@ -2367,7 +2408,7 @@ impl WebContents {
                 BadMessageReason::NewTabOfSandboxedFrame,
             );
         }
-        if !self.opens_windows || !(asked.user_gesture || self.launch.flags.automation) {
+        if !self.opens_windows {
             opener_handle.send(RendererMsg::NewWindowCreated {
                 request_id: asked.request_id,
                 reply: CreateNewWindowReply::Blocked,
@@ -2380,6 +2421,45 @@ impl WebContents {
             } else {
                 SandboxFlags::NONE
             };
+        let root = self.frame_tree.root();
+        let top = self
+            .frame_tree
+            .origin(root)
+            .map(|top_origin| (top_origin, self.frame_tree.opener_policy(root)));
+        // A `same-origin` page's frames of another origin open their windows
+        // with no opener and no name.
+        let suppressed = top.is_some_and(|(top_origin, top_policy)| {
+            cross_origin_opener_policy::suppresses_opener(&origin.origin, top_origin, top_policy)
+        });
+        let opener_policy = top.map_or(
+            CrossOriginOpenerPolicy::UnsafeNone,
+            |(top_origin, top_policy)| {
+                cross_origin_opener_policy::popup_opener_policy(
+                    &origin.origin,
+                    top_origin,
+                    top_policy,
+                )
+            },
+        );
+        let policy_container = net::policy_container::PolicyContainer {
+            opener_policy,
+            ..self.frame_tree.policy_container(opener_node)
+        };
+        let allows_unprompted = self
+            .block_popups_override
+            .map_or(self.launch.flags.automation, |block| !block);
+        if !asked.user_gesture && !allows_unprompted {
+            if self.is_popup_allowed_for_top_origin() {
+                self.popup_allowed_on_page = true;
+            } else {
+                opener_handle.send(RendererMsg::NewWindowCreated {
+                    request_id: asked.request_id,
+                    reply: CreateNewWindowReply::Blocked,
+                });
+                self.record_blocked_popup(asked.url, origin, propagated_sandbox, policy_container);
+                return;
+            }
+        }
         let initial_origin = if propagated_sandbox.contains(SandboxFlags::ORIGIN) {
             url::Origin::new_opaque()
         } else {
@@ -2395,16 +2475,6 @@ impl WebContents {
                 site_info::allows(host.site_info(), initial_top_site.as_deref())
             }
         });
-        let root = self.frame_tree.root();
-        let top = self
-            .frame_tree
-            .origin(root)
-            .map(|top_origin| (top_origin, self.frame_tree.opener_policy(root)));
-        // A `same-origin` page's frames of another origin open their windows
-        // with no opener and no name.
-        let suppressed = top.is_some_and(|(top_origin, top_policy)| {
-            cross_origin_opener_policy::suppresses_opener(&origin.origin, top_origin, top_policy)
-        });
         let noopener = asked.noopener || !lock_allows || suppressed;
         // A noopener window's navigation is the browser's: one a page may
         // not make goes nowhere, the window staying at its `about:blank`.
@@ -2417,20 +2487,6 @@ impl WebContents {
             String::new()
         } else {
             asked.url.to_owned()
-        };
-        let opener_policy = top.map_or(
-            CrossOriginOpenerPolicy::UnsafeNone,
-            |(top_origin, top_policy)| {
-                cross_origin_opener_policy::popup_opener_policy(
-                    &origin.origin,
-                    top_origin,
-                    top_policy,
-                )
-            },
-        );
-        let policy_container = net::policy_container::PolicyContainer {
-            opener_policy,
-            ..self.frame_tree.policy_container(opener_node)
         };
         self.new_windows.push(NewWindowParams {
             request_id: asked.request_id,
@@ -2448,6 +2504,46 @@ impl WebContents {
             policy_container,
             has_user_activation: asked.user_gesture,
         });
+    }
+
+    fn record_blocked_popup(
+        &mut self,
+        asked_url: &str,
+        initiator: CommittedOrigin,
+        sandbox: protocol::sandbox::SandboxFlags,
+        policy_container: net::policy_container::PolicyContainer,
+    ) {
+        self.blocked_popup_total = self.blocked_popup_total.saturating_add(1);
+        if self.blocked_popups.len() >= MAX_BLOCKED_POPUPS {
+            return;
+        }
+        // Validate before storing so the popup blocker UI never displays or
+        // later opens a URL a page may not navigate to (matching `noopener`).
+        let url = if asked_url.is_empty() {
+            "about:blank".to_owned()
+        } else if let Err(why) = self.page_may_navigate_to(asked_url, true, initiator.local) {
+            tracing::warn!(url = asked_url, why, "a page's blocked popup goes nowhere");
+            "about:blank".to_owned()
+        } else {
+            asked_url.to_owned()
+        };
+        self.blocked_popups.push(BlockedPopup {
+            display_url: url.clone(),
+            open_params: OpenUrlParams {
+                url,
+                disposition: WindowOpenDisposition::NewForegroundTab,
+                initiator,
+                sandbox,
+                policy_container,
+                has_user_activation: true,
+            },
+        });
+    }
+
+    fn clear_blocked_popups(&mut self) {
+        self.blocked_popups.clear();
+        self.blocked_popup_total = 0;
+        self.popup_allowed_on_page = false;
     }
 
     fn answer_new_window(&self, params: &NewWindowParams, reply: CreateNewWindowReply) {
@@ -2469,6 +2565,79 @@ impl WebContents {
     /// it takes (`take_new_windows`); else every one is blocked.
     pub fn set_opens_windows(&mut self, opens: bool) {
         self.opens_windows = opens;
+    }
+
+    /// Overrides popup blocking for this tab (`Some(true)` enforces blocking
+    /// even under automation; `Some(false)` allows unprompted popups; `None`
+    /// restores the default `!flags.automation`).
+    pub fn set_block_popups_override(&mut self, block: Option<bool>) {
+        self.block_popups_override = block;
+    }
+
+    /// Popups blocked on the current main-frame document, in order, capped at
+    /// [`MAX_BLOCKED_POPUPS`].
+    pub fn blocked_popups(&self) -> &[BlockedPopup] {
+        &self.blocked_popups
+    }
+
+    /// Total popups blocked on the current main-frame document (including
+    /// those beyond [`MAX_BLOCKED_POPUPS`], minus any already removed via
+    /// [`take_blocked_popup`](Self::take_blocked_popup)).
+    pub fn blocked_popup_total(&self) -> u32 {
+        self.blocked_popup_total
+    }
+
+    /// Whether unprompted popups were allowed on the current main-frame
+    /// document via the profile's [`ContentSettings`](crate::ContentSettings)
+    /// or toggled on while on this document.
+    pub fn popup_allowed_on_page(&self) -> bool {
+        self.popup_allowed_on_page
+    }
+
+    /// Serialized origin of the main frame's current document when it is a
+    /// tuple origin eligible for persisted popup permission, or `None` for
+    /// opaque origins (`file:`, `data:`, `about:blank`, sandboxed).
+    pub fn top_popup_permission_origin(&self) -> Option<String> {
+        let origin = self.frame_tree.origin(self.frame_tree.root())?;
+        origin.is_tuple().then(|| origin.ascii_serialization())
+    }
+
+    /// Whether the profile's [`ContentSettings`](crate::ContentSettings)
+    /// currently allows unprompted popups for the main frame's origin.
+    pub fn is_popup_allowed_for_top_origin(&self) -> bool {
+        self.frame_tree
+            .origin(self.frame_tree.root())
+            .is_some_and(|origin| self.partition.content_settings().is_popup_allowed(origin))
+    }
+
+    /// Updates the profile's [`ContentSettings`](crate::ContentSettings) for
+    /// the main frame's current origin and synchronizes
+    /// [`popup_allowed_on_page`](Self::popup_allowed_on_page). Returns `false`
+    /// without mutating state if the main frame has an opaque origin.
+    pub fn set_popup_allowed_for_top_origin(&mut self, allowed: bool) -> bool {
+        let Some(origin) = self.frame_tree.origin(self.frame_tree.root()).cloned() else {
+            return false;
+        };
+        if !self
+            .partition
+            .content_settings()
+            .set_popup_allowed(&origin, allowed)
+        {
+            return false;
+        }
+        self.popup_allowed_on_page = allowed;
+        true
+    }
+
+    /// Removes and returns the blocked popup at `index` so the embedder can
+    /// open it via [`navigate_opened`](Self::navigate_opened). Returns `None`
+    /// if `index` is out of bounds.
+    pub fn take_blocked_popup(&mut self, index: usize) -> Option<OpenUrlParams> {
+        if index >= self.blocked_popups.len() {
+            return None;
+        }
+        self.blocked_popup_total = self.blocked_popup_total.saturating_sub(1);
+        Some(self.blocked_popups.remove(index).open_params)
     }
 
     /// The new windows script asked for since last asked, in order, for
@@ -6674,6 +6843,7 @@ impl WebContents {
                     self.committed_url = Some(url.clone());
                     // The new document's window has no activation yet.
                     self.main_frame_activated = false;
+                    self.clear_blocked_popups();
                 }
                 self.broadcast_replication_state(hosts, node);
                 self.controller
@@ -7649,6 +7819,7 @@ impl WebContents {
         self.advance_idle_frames();
         // The sad tab shows in its place, not the page before.
         self.forget_fallback();
+        self.clear_blocked_popups();
         if self
             .frame_tree
             .navigation(root)

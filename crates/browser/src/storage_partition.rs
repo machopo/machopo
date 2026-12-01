@@ -1,12 +1,12 @@
 //! A profile's storage, which each of its tabs shares (Chromium's
-//! `StoragePartition`): its network context (the cookies, the blob URLs)
-//! and its `localStorage`.
+//! `StoragePartition`): its network context (the cookies, the blob URLs),
+//! its `localStorage`, and its per-origin content settings.
 
 use std::time::Instant;
 
 use net::{NetworkContext, NetworkContextParams};
 
-use crate::{DomStorageContext, Profile, shutdown};
+use crate::{ContentSettings, DomStorageContext, Profile, shutdown};
 
 /// The HTTP cache's folder in the profile's cache folder (Chromium's
 /// `chrome::kCacheDirname`).
@@ -18,6 +18,7 @@ pub struct StoragePartition {
     dom_storage: DomStorageContext,
     /// The router of the message pipes between its renderers.
     ports: crate::port_router::PortRouting,
+    content_settings: ContentSettings,
 }
 
 impl StoragePartition {
@@ -34,6 +35,7 @@ impl StoragePartition {
             })?,
             dom_storage: DomStorageContext::new(profile)?,
             ports: crate::port_router::PortRouting::default(),
+            content_settings: ContentSettings::new(profile)?,
         })
     }
 
@@ -47,6 +49,10 @@ impl StoragePartition {
 
     pub(crate) fn ports(&self) -> &crate::port_router::PortRouting {
         &self.ports
+    }
+
+    pub fn content_settings(&self) -> &ContentSettings {
+        &self.content_settings
     }
 
     /// Closes the profile's databases as machopo ends, whichever handles
@@ -67,11 +73,15 @@ impl StoragePartition {
             reason = "seconds from now: within any clock's range"
         )]
         let deadline = start + shutdown::PROFILE_LIMIT;
+        self.content_settings.close();
         self.dom_storage.close();
         self.network.close();
         let mut late = self.network.closed_by(deadline);
         if !self.dom_storage.closed_by(deadline) {
             late.push("the localStorage database");
+        }
+        if !self.content_settings.closed_by(deadline) {
+            late.push("the content settings database");
         }
         for what in late {
             shutdown::gave_up(what, "being written", start.elapsed());
