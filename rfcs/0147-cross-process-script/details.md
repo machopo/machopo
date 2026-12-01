@@ -1,6 +1,6 @@
 # RFC 0147 的細節
 
-`README.md` 的每一節在這裡展開：現況的盤點、Chromium 的對應、訊息的欄位、每個待決定的事項的比較。
+`README.md` 的每一節在這裡展開：現況的盤點、Chromium 的對應、訊息的欄位、草稿的每個待決定的事項的比較（都在 2026-12-01 確認了，結果在 `README.md` 的「已決定的事項」）。
 
 ## 現況
 
@@ -70,7 +70,18 @@
 | `FrameTreeNode::opener_`、`RemoteFrameHost::DidChangeOpener`、`RemoteFrame::UpdateOpener` | Browser 記 opener、複製給 proxy | `FrameTreeNode` 的 opener、`DidChangeOpener` |
 | `blink::MessagePortDescriptor`（mojo 的 message pipe） | 跨 process 的 port | port router 的 port id |
 
-Chromium 的 `RouteMessageEvent` 在 Browser 做的事（照我對 `render_frame_proxy_host.cc` 的理解，動手前再對一次原始碼）：確認目標的 frame 還在；`target_origin` 有指定而目標現在的 origin 不合時丟掉；確認來源的 origin 是送的 process 可以代表的（不合是 bad message）；目標的 `SiteInstanceGroup` 還沒有來源的 proxy 時建（連同來源的 opener 鏈）；轉給目標的 `LocalFrame`。renderer 收到之後再比一次 `target_origin`。
+Chromium 的 `RenderFrameProxyHost::RouteMessageEvent` 在 Browser（UI thread）做的事（2026-12-01 對過 `content/browser/renderer_host/render_frame_proxy_host.cc`）：
+
+- 來源的 frame 用送的 process 加上 renderer 給的 `source_frame_token` 找，所以只能是那個 process 自己的 frame；
+- 目標的 frame 不在了：靜靜丟掉；
+- `target_origin` 有指定、而目標最後 commit 的 origin 不同源：靜靜丟掉（註解：renderer 也會比，Browser 再比一次是防被攻破的 renderer，和「這段時間目標導覽到別的 origin」）；
+- `source_origin` 是 renderer 給的，Browser 用 `ChildProcessSecurityPolicy::HostsOrigin(送的 process, source_origin)` 驗證（那個 process 能不能代表這個 origin，是 process 層級的，不是和來源 frame 的 origin 比）；不過是 bad message，結束 renderer；
+- 來源和目標不在同一個 `BrowsingInstance`（`IsRelatedSiteInstanceGroup`）：靜靜丟掉；
+- 來源的 proxy：同一棵 frame tree 裡的本來就有；不同樹時（「彈出視窗送訊息給開它的頁面裡的子 frame，那個子 frame 之前沒有彈出視窗的參照」）對來源的那棵樹呼叫 `CreateOpenerProxies(目標的 group)` 按需補；
+- 目標是來源的子孫時，先把還沒送的 visual properties（大小）送給目標，再送訊息（網站會依賴這個順序）；
+- 最後 `target_rfh->PostMessageEvent(來源在目標那邊的 proxy 的 token, source_origin, target_origin, message)`，renderer 收到之後再比一次 `target_origin`。
+
+`RouteCloseEvent`：目標不是最外層的 main frame 是 bad message；送的人和它在同一個 `BrowsingInstance` 才 `ClosePage`（「是不是 script 可以關的」在 renderer 的 `DOMWindow::Close` 檢查）。`DidFocusFrame`：目標的 frame 不是 active 的、或不在同一個 `BrowsingInstance` 時不理；否則把它設成那棵樹的 focused frame。
 
 ## 訊息（草案）
 
@@ -78,7 +89,7 @@ renderer → Browser（`RendererHostMsg`，從來源的 local root 的通道；`
 
 | 訊息 | 欄位 | Browser 的核對 |
 | --- | --- | --- |
-| `RouteMessageEvent` | `source: LocalFrameToken`、`target: RemoteFrameToken`、`target_origin: Option<String>`、`message`（bytes、`ArrayBuffer` 的內容、port id、是不是鎖在 agent cluster） | `source` 是送的 renderer 現在的 frame；送的 renderer 有 `target` 這個 proxy；port id 都是它的 |
+| `RouteMessageEvent` | `source: Option<LocalFrameToken>`、`source_origin: String`、`target: RemoteFrameToken`、`target_origin: Option<String>`、`message`（bytes、`ArrayBuffer` 的內容、port id、是不是鎖在 agent cluster） | `source` 有的話是送的 renderer 的 frame（已經不在的當成沒有，不是 bad message）；`source_origin` 是送的 process 的鎖准的；送的 renderer 有 `target` 這個 proxy；port id 都是它的 |
 | `RouteCloseEvent` | `source`、`target` | 同上；`target` 是最上層；可以關（見下） |
 | `RouteFocus` | `source`、`target` | 同上 |
 | `DidChangeOpener` | `frame: LocalFrameToken`、`opener: Option<FrameToken>` | `frame` 是它的最上層；現在只會是清成沒有 |
@@ -89,7 +100,8 @@ Browser → renderer（`RendererMsg`）：
 | 訊息 | 欄位 | 給誰 |
 | --- | --- | --- |
 | `PostMessageEvent` | `target: LocalFrameToken`、`source: Option<RemoteFrameToken>`、`source_origin: String`、`target_origin: Option<String>`、`message` | 目標的 local root |
-| `RemoteFrameLoading` | `remote: RemoteFrameToken`、`loading: bool`、`dispatch_load: bool` | 那個 frame 的父 frame 所在的 renderer |
+| `RemoteFrameLoading` | `remote: RemoteFrameToken`、`loading: bool` | 每個有那個 proxy 的 renderer |
+| `DispatchLoadEventForFrameOwner` | `remote: RemoteFrameToken` | 那個 frame 的父 frame 所在的 renderer |
 | `UpdateOpener` | `frame: FrameToken`、`opener: Option<FrameToken>` | 有那個 frame（local 或 proxy）的 renderer |
 | `CreateRemoteFrame`、`CreateLocalRoot`（已經有） | 加 `opener: Option<FrameToken>` | |
 
@@ -138,21 +150,42 @@ PortId（128-bit，Browser 給的）→ Port {
 
 | | A：UI thread，origin 由 Browser 填 | B：UI thread，renderer 帶 origin、Browser 驗 | C：IO thread |
 | --- | --- | --- | --- |
-| 來源的 origin | Browser 記的最後 commit 的 origin，renderer 說不了謊 | renderer 說的；Browser 要有「這個 process 可不可以代表這個 origin」的表 | 同 A 或 B |
-| 和 commit 的先後 | renderer 先送 `DidCommitNavigation`、新文件的 script 才跑，同一條通道上順序一致 | 一樣 | frame tree 在 UI thread，IO thread 要另外有一份、還要和 commit 對齊 |
+| 來源的 origin | Browser 記的「來源 frame 最後 commit 的 origin」 | renderer 在 `postMessage` 被呼叫的當下記下的；Browser 用 process 的鎖驗（`site_info::allows_origin`，已經有） | 同 A 或 B |
+| 訊息是哪份文件送的 | Browser 只知道 frame，不知道是它的哪一份文件：舊文件在 `pagehide` 裡送的、轉送晚於 commit 的，會被填成新文件的 origin；來源的 frame 已經拿掉的查不到 | origin 跟著訊息走，和 frame 之後怎麼了無關 | 同 A 或 B |
+| 對被攻破的 renderer | 只能說自己 process 裡某個 frame 現在的 origin | 只能說自己 process 的鎖准的 origin | 同 A 或 B |
 | 延遲 | 一次 UI thread 的 task | 一樣 | 少一次 thread 之間的轉手 |
-| Chromium | 路徑一樣；origin 是 renderer 帶、Browser 驗 | 是 | 否（`RouteMessageEvent` 在 UI thread） |
+| Chromium | 否 | 是（`HostsOrigin`） | 否（`RouteMessageEvent` 在 UI thread） |
+
+A 和 B 對被攻破的 renderer 擋住的東西實際上一樣：process 裡有 origin X 的 frame，它就能以 X 的身分跑 script、送訊息；process 的鎖不准的 origin，兩種都擋。A 多出來的只有「process 的鎖准、但現在沒有那個 origin 的 frame」這一格，而那個 renderer 可以自己導覽一個 frame 過去。
+
+Chromium 為什麼是 B（2026-12-01 看原始碼，前兩點是看到的，第三點是推論）：
+
+- Browser 記的 origin 原本就是 renderer 在 commit 時回報的（`RenderFrameHostImpl::DidNavigate` 的 `SetLastCommittedOrigin(params.origin)`），Browser 只驗 process 能不能 commit 它；Browser 自己算的 origin（`NavigationRequest::GetOriginToCommit`）是後來加的，現在兩者不一樣是 bad message，`DidCommitParams` 的 `origin` 還有 TODO 要拿掉。所以「由 Browser 填」在當時不比「renderer 帶、Browser 驗」多保證什麼。
+- 訊息的 origin 是「呼叫 `postMessage` 的那份文件當時的 origin」：Blink 在呼叫時記下 `source_origin`，轉送在之後的 task（`RemoteDOMWindow::SchedulePostMessage`，為了和同 process 時的順序一致），那時來源的 frame 可能已經沒有了（`source_frame_token` 是 optional，Browser 找不到來源時照送、`event.source` 是 `null`）。
+- site isolation 保證的單位是 process，不是 frame。
+
+### 4 之一. `postMessage` 的轉送時機
+
+Blink 不在呼叫的當下送 IPC，而是排一個 task（`kInternalPostMessageForwarding`）：呼叫之後同一段 script 送的其他 IPC 先到 Browser，和同 process 時「訊息在之後的 task 才送達」一致。machopo 照做，動手時在第 3 段決定排在哪個 task source。
 
 ### 5. 跨 renderer 的 `MessagePort`
 
 | | A：IO thread 的 router | B：renderer 直連 | C：這份不做 |
 | --- | --- | --- | --- |
-| 要新做的 | router、五則訊息、local pipe 的匯出 | `ipc` 能傳通道的一端、renderer 之間的通道、sandbox 裡允許它、mojo 那一套 port 的轉送和收掉 | 無 |
+| 要新做的 | router、五則訊息、local pipe 的匯出 | `ipc` 多一種可以附的 handle（通道的一端，三個平台各做一次：現在只有共用記憶體、data pipe 的讀端、唯讀的檔案），由 Browser 建好通道、兩端各給一個 renderer（方向還是 Browser → renderer，不用讓 renderer 附 handle）；renderer 這一側「對方不可信」的端點設定（現在 child 在幾處信任 host）；port 再轉手時，renderer 手上的那一端要嘛交回 Browser（renderer 要能附 handle：Windows 上要由 Browser 從 renderer 的 process 複製出來，不能看 renderer 寫的數值），要嘛照 mojo 留轉送的代理再收掉。sandbox 要不要改沒有查過 | 無 |
 | 每則訊息 | 兩次 IPC（renderer → Browser → renderer） | 一次 | — |
 | 不可信的 renderer | 只和 Browser 說話，核對集中在一處 | 直接對另一個 renderer 送 bytes：對方的解碼成為攻擊面 | — |
 | 結果 | port 到哪裡都能用 | 一樣，高頻率時較快 | 跨網站的 iframe 收到的 port 不能用：用 `MessageChannel` 的嵌入元件壞掉 |
 
 ### 6. `load` 的接力
+
+Chromium 的做法（2026-12-01 對過 `third_party/blink/renderer/core/frame/remote_frame.cc` 和 `core/dom/document.cc`）：
+
+- 每個 proxy 有自己的「正在載入」：Browser 把一個 frame 的 `DidStartLoading`、`DidStopLoading` 送給每個有它的 proxy 的 renderer（`RemoteFrame::DidStartLoading` 的註解：proxy 是替一個還沒載入完的 frame 建的時候也要標成載入中）。
+- 文件能不能完成看**所有子孫**（`Document::ShouldComplete` 的 `AllDescendantsAreComplete`：走遍子樹，任何一個 `IsLoading()` 就還不行），遠端的也算。所以隔著一層遠端 frame 的孫 frame 也擋著（local A → 遠端 B → 遠端 C，B 早就載入完、A 還在等 C）。
+- `RemoteFrame::DidStopLoading` 之後叫這個 process 裡最近的 local 祖先重新檢查能不能完成。
+- `<iframe>` 的 `load` 事件是另一則訊息（`DispatchLoadEventForFrameOwner`），由 Browser 在子 frame 的文件 `load` 之後送給父 frame 的 renderer。
+- 沒有逾時。
 
 B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網站的 iframe 載入完之前觸發：`--site-per-process` 開和關時頁面看到的順序不同，WPT 和頁面裡等 `load` 之後量 iframe、截圖的程式都會受影響，headless 的過渡等待也拿不掉。
 
