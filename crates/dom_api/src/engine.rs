@@ -597,6 +597,12 @@ impl<'a> EngineLocalRoot<'a> {
         self.engine.local_root_recompute_under_mouse(self.root)
     }
 
+    /// Pointer left this local root's viewport: dispatches `mouseout`/
+    /// `mouseleave` and clears `:hover` and cached pointer position.
+    pub fn mouse_leave(&mut self) {
+        self.engine.local_root_mouse_leave(self.root);
+    }
+
     /// Wheel input on this local root's subtree.
     pub fn handle_wheel(&mut self, input: &WheelInput) -> bool {
         self.engine.local_root_handle_wheel(self.root, input)
@@ -1131,6 +1137,11 @@ pub trait ScriptEngine: ParserHost {
         &mut self,
         root: crate::FrameId,
     ) -> Option<crate::CursorKeyword>;
+
+    /// The pointer left local root `root`'s viewport
+    /// (`EventHandler::mouse_leave`): dispatches boundary leave events and
+    /// clears hover and cached pointer state.
+    fn local_root_mouse_leave(&mut self, root: crate::FrameId);
 
     /// The user's wheel `input` on local root `root`'s document
     /// (`EventHandler::handle_wheel`), then a microtask checkpoint: whether

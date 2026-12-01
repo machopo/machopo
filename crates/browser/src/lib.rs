@@ -39,6 +39,7 @@ mod dom_storage;
 mod font_data_service;
 mod frame_tree;
 mod gpu_memory;
+mod input_router;
 pub mod loader;
 mod navigation_controller;
 mod navigation_request;

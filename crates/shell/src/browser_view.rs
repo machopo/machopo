@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 use base::SequenceNumber;
 use browser::{
@@ -27,13 +29,13 @@ use compositor::{
 };
 use crossbeam_channel::Sender;
 use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
-use protocol::TabId;
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    CompositorFrameSinkSender, ContextProvider, FrameSinkId, LocalSurfaceId, SurfaceId, VizMsg,
+    AggregatedHitTestRegion, CompositorFrameSinkSender, ContextProvider, FrameSinkId,
+    LocalSurfaceId, SurfaceId, VizMsg,
 };
-use std::sync::Arc;
+use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 
 use crate::browser_view_layout::tab_strip_height;
@@ -256,9 +258,13 @@ pub struct BrowserView {
     factory: Option<Box<dyn TabFactory>>,
     /// The first shows the active tab.
     web_views: Vec<WebView>,
-    /// The cursor each renderer last asked for (each
-    /// `RenderWidgetHostView`'s).
-    cursors: HashMap<TabId, CursorType>,
+    /// Latest Viz aggregated hit-test snapshot, propagated to all live tabs
+    /// and any newly created tabs.
+    hit_test_regions: Arc<[AggregatedHitTestRegion]>,
+    /// The web view the pointer was last over, so leaving it for browser
+    /// chrome, a popup, another tab, or outside the window triggers
+    /// `WebContents::pointer_left`.
+    hovered_web_view: Option<TabId>,
     /// The tab each tab opened from a link was opened from, while both are
     /// open (`TabStripModel`'s openers).
     openers: HashMap<TabId, TabId>,
@@ -387,7 +393,8 @@ impl BrowserView {
             factory: None,
             // Where the UI lays them out, once the window has a size.
             web_views: Vec::new(),
-            cursors: HashMap::new(),
+            hit_test_regions: Arc::from([]),
+            hovered_web_view: None,
             openers: HashMap::new(),
             next_tab: 0,
             close_requested: false,
@@ -573,6 +580,7 @@ impl BrowserView {
             }
         };
         contents.set_opens_windows(true);
+        contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         contents.navigate(&mut self.hosts, "about:blank");
         let index = self.tabs.append(contents);
         self.activate_tab(index);
@@ -739,10 +747,11 @@ impl BrowserView {
     /// Inserts `contents`, opened from `opener`, into the tab strip right of
     /// `opener` and any tabs `opener` opened before
     /// (`TabStripModel::AddWebContents`), activating it if `foreground`.
-    fn add_opened(&mut self, opener: TabId, contents: WebContents, foreground: bool) {
+    fn add_opened(&mut self, opener: TabId, mut contents: WebContents, foreground: bool) {
         let Some(opener_index) = self.tabs.position(|c| c.tab() == opener) else {
             return;
         };
+        contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         let tab = contents.tab();
         #[expect(
             clippy::arithmetic_side_effects,
@@ -803,6 +812,7 @@ impl BrowserView {
             }
         };
         contents.set_opens_windows(true);
+        contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         // Hidden before it shows anything, as `open_from`'s.
         if background {
             contents.was_hidden();
@@ -859,7 +869,9 @@ impl BrowserView {
             return;
         };
         let tab = contents.tab();
-        self.cursors.remove(&tab);
+        if self.hovered_web_view == Some(tab) {
+            self.hovered_web_view = None;
+        }
         // Back to the tab it was opened from, if it still is
         // (`DetermineNewSelectedIndex`); the tabs it opened forget it.
         let opener = self.openers.remove(&tab);
@@ -960,7 +972,8 @@ impl BrowserView {
     /// Shows `web_contents` too, in a web view of its own after the others.
     /// Its frames go to Viz like the tab's: the caller has Viz send it
     /// `BeginFrame`s.
-    pub fn add_web_view(&mut self, web_contents: WebContents) {
+    pub fn add_web_view(&mut self, mut web_contents: WebContents) {
+        web_contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         self.others.push(web_contents);
         self.relayout();
         self.update();
@@ -972,7 +985,9 @@ impl BrowserView {
     pub fn remove_web_view(&mut self, tab: TabId) -> Option<WebContents> {
         let index = self.others.iter().position(|c| c.tab() == tab)?;
         let contents = self.others.remove(index);
-        self.cursors.remove(&tab);
+        if self.hovered_web_view == Some(tab) {
+            self.hovered_web_view = None;
+        }
         if self.captured == Some(Target::WebView(tab)) {
             self.captured = None;
         }
@@ -1050,6 +1065,11 @@ impl BrowserView {
             && self.web_view(tab).is_none()
         {
             self.captured = None;
+        }
+        if let Some(tab) = self.hovered_web_view
+            && self.web_view(tab).is_none()
+        {
+            self.leave_hovered_web_view(None);
         }
     }
 
@@ -1205,6 +1225,7 @@ impl BrowserView {
             if popup.mouse_move(point) {
                 self.popup_dirty = true;
             }
+            self.leave_hovered_web_view(None);
             self.update();
             return;
         }
@@ -1214,6 +1235,7 @@ impl BrowserView {
         }
         match target {
             Some((Target::Chrome, p)) => {
+                self.leave_hovered_web_view(None);
                 let modifiers = self.ui_modifiers();
                 self.chrome.tree.pointer(ui::PointerEvent::Move {
                     position: p,
@@ -1222,6 +1244,8 @@ impl BrowserView {
                 self.handle_ui_messages();
             }
             Some((Target::WebView(tab), p)) => {
+                self.leave_hovered_web_view(Some(tab));
+                self.hovered_web_view = Some(tab);
                 let (buttons, modifiers) = (self.buttons, self.page_modifiers());
                 if let Some(contents) = self.contents_mut(tab).filter(|c| !c.is_crashed()) {
                     contents.forward_input_event(InputEvent::MouseMove {
@@ -1232,7 +1256,9 @@ impl BrowserView {
                     });
                 }
             }
-            None => {}
+            None => {
+                self.leave_hovered_web_view(None);
+            }
         }
         self.update();
     }
@@ -1299,16 +1325,15 @@ impl BrowserView {
                 self.close_popup(PopupMenuResult::Canceled { by_press: true });
             }
         }
-        let hit = match (pressed, self.captured) {
-            (false, Some(_)) => self.pointer_target(),
-            _ => self.hit_test(self.pointer),
+        let hit = if self.captured.is_some() {
+            self.pointer_target()
+        } else {
+            self.hit_test(self.pointer)
         };
-        if button == MouseButton::Left {
-            self.captured = if pressed {
-                hit.map(|(target, _)| target)
-            } else {
-                None
-            };
+        if pressed && self.captured.is_none() {
+            self.captured = hit.map(|(target, _)| target);
+        } else if !pressed && self.buttons == 0 {
+            self.captured = None;
         }
         match hit {
             None => {}
@@ -1332,6 +1357,8 @@ impl BrowserView {
                 self.handle_ui_messages();
             }
             Some((Target::WebView(tab), p)) => {
+                self.leave_hovered_web_view(Some(tab));
+                self.hovered_web_view = Some(tab);
                 // A press in a web view gives it the focus, from the
                 // address field too.
                 if pressed {
@@ -1674,16 +1701,23 @@ impl BrowserView {
                         .contents(tab)
                         .is_some_and(|contents| contents.has_renderer(renderer))
                     {
-                        self.on_renderer_message_from(tab, renderer, &msg);
+                        self.on_renderer_message_for_root(tab, renderer, Some(routed_root), &msg);
                         self.forget_replaced_renderer(tab);
                         // Forward main local-root messages plus frame commit
                         // updates (which carry explicit `LocalFrameToken`s);
                         // keep subframe local-root `DidFinishLoad` /
                         // `ReftestWaitEnded` from resolving tab-level load
-                        // waits, and fold raw `VisualStateReady` replies into
-                        // `ContentsEvent::VisualStateReady` once Viz confirms
-                        // every participating sink's frame token.
-                        if matches!(msg, RendererHostMsg::VisualStateReady { .. }) {
+                        // waits, and fold raw `VisualStateReady`,
+                        // `InputEventAck`, `IdleFrameReady`, and internal
+                        // `HitTestResult` replies into `WebContents`'s
+                        // aggregated `ContentsEvent`s.
+                        if matches!(
+                            msg,
+                            RendererHostMsg::VisualStateReady { .. }
+                                | RendererHostMsg::InputEventAck { .. }
+                                | RendererHostMsg::IdleFrameReady { .. }
+                                | RendererHostMsg::HitTestResult { .. }
+                        ) {
                             Vec::new()
                         } else if is_main_root
                             || matches!(
@@ -1748,6 +1782,20 @@ impl BrowserView {
                     )]
                 })
                 .unwrap_or_default(),
+            // Aggregated input acknowledgment across all local roots (including
+            // coalesced moves, synthetic MouseLeave, and crash/detach drains).
+            ContentsEvent::InputEventAck { frame_token, .. } => tab
+                .map(|tab| vec![(tab, RendererHostMsg::InputEventAck { frame_token })])
+                .unwrap_or_default(),
+            // Aggregated idle frame across all live unthrottled local roots.
+            ContentsEvent::IdleFrameReady { frame_token } => tab
+                .map(|tab| vec![(tab, RendererHostMsg::IdleFrameReady { frame_token })])
+                .unwrap_or_default(),
+            // Latest Viz aggregated hit-test snapshot for cross-process routing.
+            ContentsEvent::HitTestRegions(regions) => {
+                self.set_hit_test_regions(regions);
+                Vec::new()
+            }
             // A navigation's (or FirstFrame / FrameTokenChanged): its commit
             // may be in another renderer.
             event => {
@@ -1773,9 +1821,11 @@ impl BrowserView {
             {
                 contents.received_bad_message_from(hosts, renderer, reason);
                 if contents.is_crashed() {
-                    self.cursors.remove(&tab);
                     if self.captured == Some(Target::WebView(tab)) {
                         self.captured = None;
+                    }
+                    if self.hovered_web_view == Some(tab) {
+                        self.hovered_web_view = None;
                     }
                 }
                 any = true;
@@ -1798,7 +1848,6 @@ impl BrowserView {
         {
             return;
         }
-        self.cursors.remove(&tab);
         if self.captured == Some(Target::WebView(tab)) {
             self.captured = None;
         }
@@ -1817,7 +1866,10 @@ impl BrowserView {
         let Some(renderer) = self.contents(tab).map(WebContents::renderer_id) else {
             return;
         };
-        self.on_renderer_message_from(tab, renderer, msg);
+        let main_root = self
+            .contents(tab)
+            .map(|contents| contents.frame_tree().root_local_token());
+        self.on_renderer_message_for_root(tab, renderer, main_root, msg);
     }
 
     /// A message from `renderer` belonging to `tab`, on the UI thread.
@@ -1827,10 +1879,21 @@ impl BrowserView {
         renderer: RendererId,
         msg: &RendererHostMsg,
     ) {
+        self.on_renderer_message_for_root(tab, renderer, None, msg);
+    }
+
+    /// A message from `renderer` scoped to `local_root` belonging to `tab`.
+    pub fn on_renderer_message_for_root(
+        &mut self,
+        tab: TabId,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        msg: &RendererHostMsg,
+    ) {
         let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) else {
             return;
         };
-        contents.on_renderer_message_from(hosts, renderer, msg);
+        contents.on_renderer_message_for_root(hosts, renderer, local_root, msg);
         let opened = contents.take_opened();
         let new_windows = contents.take_new_windows();
         let initiated_elsewhere = contents.take_initiated_elsewhere();
@@ -1852,9 +1915,6 @@ impl BrowserView {
             .contents(tab)
             .is_some_and(|contents| contents.renderer_id() == renderer);
         match msg {
-            RendererHostMsg::SetCursor(cursor) if is_main_renderer => {
-                self.cursors.insert(tab, *cursor);
-            }
             RendererHostMsg::TakeFocus { .. } if is_main_renderer => self.take_focus(tab),
             // Only the tab shown has one, over its web view.
             RendererHostMsg::ShowPopupMenu(menu) if is_main_renderer => {
@@ -1887,9 +1947,11 @@ impl BrowserView {
             // The tab stays, with its sad tab (only if its main renderer went),
             // until a navigation launches another renderer.
             RendererHostMsg::RendererGone if self.crashed(tab) => {
-                self.cursors.remove(&tab);
                 if self.captured == Some(Target::WebView(tab)) {
                     self.captured = None;
+                }
+                if self.hovered_web_view == Some(tab) {
+                    self.hovered_web_view = None;
                 }
             }
             _ => {}
@@ -1956,11 +2018,53 @@ impl BrowserView {
             || (self.sidebar_floating && self.chrome.tree.captured().is_some())
     }
 
+    /// Propagates a fresh Viz aggregated hit-test snapshot to every live tab.
+    pub fn set_hit_test_regions(&mut self, regions: Arc<[AggregatedHitTestRegion]>) {
+        self.hit_test_regions = Arc::clone(&regions);
+        for contents in self.tabs.iter_mut() {
+            contents.set_hit_test_regions(Arc::clone(&regions));
+        }
+        for contents in &mut self.others {
+            contents.set_hit_test_regions(Arc::clone(&regions));
+        }
+    }
+
+    /// Expires any overdue interactive `ASK` hit-test round-trips across all tabs.
+    pub fn tick_input_routers(&mut self) {
+        for contents in self.tabs.iter_mut() {
+            contents.tick_input_router();
+        }
+        for contents in &mut self.others {
+            contents.tick_input_router();
+        }
+    }
+
+    /// Earliest active `ASK` timeout deadline across all tabs, if any.
+    pub fn next_ask_deadline(&self) -> Option<Instant> {
+        self.tabs
+            .iter()
+            .chain(self.others.iter())
+            .filter_map(WebContents::next_ask_deadline)
+            .min()
+    }
+
+    fn leave_hovered_web_view(&mut self, except: Option<TabId>) {
+        if let Some(old) = self.hovered_web_view
+            && Some(old) != except
+        {
+            self.hovered_web_view = None;
+            if let Some(contents) = self.contents_mut(old).filter(|c| !c.is_crashed()) {
+                contents.pointer_left();
+            }
+        }
+    }
+
     /// The pointer left the window: nothing in it is under the pointer,
     /// and the floating sidebar goes (unless its field has the keys).
     pub fn pointer_left_window(&mut self) {
         self.pointer_in_window = false;
         self.chrome.tree.pointer_left();
+        self.leave_hovered_web_view(None);
         self.update();
     }
 
@@ -1972,8 +2076,8 @@ impl BrowserView {
     }
 
     /// What the pointer should look like where it is: over a page, what
-    /// its renderer last asked for (`RenderWidgetHostViewAura::
-    /// UpdateCursor`); over the address field, the I-beam.
+    /// its active local root last asked for (`CursorManager` inside
+    /// `WebContents`); over the address field, the I-beam.
     pub fn cursor(&self) -> CursorType {
         match self.pointer_target() {
             Some((Target::Chrome, p)) => match self.chrome.tree.cursor(p) {
@@ -1982,9 +2086,8 @@ impl BrowserView {
                 ui::Cursor::Default => CursorType::Pointer,
             },
             Some((Target::WebView(tab), _)) => self
-                .cursors
-                .get(&tab)
-                .copied()
+                .contents(tab)
+                .map(WebContents::cursor)
                 .unwrap_or(CursorType::Pointer),
             None => CursorType::Pointer,
         }

@@ -45,6 +45,11 @@ pub enum InputEvent {
         buttons: u16,
         modifiers: Modifiers,
     },
+    /// `WebMouseEvent` of type `kMouseLeave`: the pointer left this local
+    /// root's viewport (into a child OOPIF, its parent, browser chrome, or
+    /// outside the window). Clears `:hover`, `under_mouse`, and cached pointer
+    /// position without dispatching a move or stealing the active cursor.
+    MouseLeave,
     /// A key went down or up (`WebKeyboardEvent`); the page gets it unless
     /// it is one of the browser's shortcuts.
     Key(KeyboardEvent),

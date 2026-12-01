@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use browser::{
-    ContentsEventCallback, NetworkContextParams, RenderProcessHosts, RendererFlags,
+    ContentsEvent, ContentsEventCallback, NetworkContextParams, RenderProcessHosts, RendererFlags,
     StoragePartition, WebContents,
 };
 use crossbeam_channel::Sender;
@@ -124,11 +124,16 @@ impl BrowserWindow {
         // The browser's own frame is the root; it embeds the active tab's.
         // Each tab's renderer asks Viz for `BeginFrame`s; the browser's UI
         // submits frames on its own.
-        let viz_thread = viz::spawn_viz_compositor_thread(
+        let on_hit_test = Arc::clone(&tabs.on_message);
+        let viz_thread = viz::spawn_viz_compositor_thread_with_hit_test(
             viz_rx,
             BROWSER_FRAME_SINK,
             viz::BeginFrameSource::new(),
             shared_image_limits,
+            Some(Arc::new(move |regions| {
+                let on_message = on_hit_test.lock().unwrap_or_else(|e| e.into_inner());
+                on_message(None, ContentsEvent::HitTestRegions(regions));
+            })),
             make_renderer,
         )
         .map_err(|e| format!("spawn viz thread: {e}"))?;
@@ -234,6 +239,9 @@ impl TabFactory for WindowTabs {
         )
         .map_err(|e| format!("failed to start renderer: {e}"))?;
         contents.set_site_per_process(self.site_per_process);
+        if !self.flags.automation {
+            contents.enable_interactive_ask_timeout();
+        }
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.begin_frame_observer(),
@@ -249,7 +257,7 @@ impl TabFactory for WindowTabs {
         params: &browser::NewWindowParams,
     ) -> Result<(WebContents, u64), String> {
         let on_message = self.on_message.clone();
-        let (contents, initial_loader) = WebContents::new_window_in(
+        let (mut contents, initial_loader) = WebContents::new_window_in(
             hosts,
             tab,
             opener,
@@ -263,6 +271,9 @@ impl TabFactory for WindowTabs {
             }),
         )
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
+        if !self.flags.automation {
+            contents.enable_interactive_ask_timeout();
+        }
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.begin_frame_observer(),

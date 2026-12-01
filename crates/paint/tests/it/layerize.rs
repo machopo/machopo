@@ -1719,3 +1719,92 @@ fn remote_frame_overlay_and_mover_rules_for_ask() {
         "non-fixed stacking context painted after fixed iframe triggers ASK"
     );
 }
+
+#[test]
+fn hit_test_remote_frame_checks_content_box_clips_overlays_and_transforms() {
+    let (p, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: relative; width: 400px; height: 400px'>
+           <iframe id='bordered' style='position: absolute; left: 10px; top: 10px; width: 100px; height: 80px; border: 10px solid black; padding: 10px'></iframe>
+           <div style='position: absolute; left: 80px; top: 10px; width: 60px; height: 120px'></div>
+
+           <iframe id='rounded' style='position: absolute; left: 200px; top: 10px; width: 100px; height: 100px; border: 0; border-radius: 50%'></iframe>
+           <iframe id='rounded_padded' style='position: absolute; left: 200px; top: 280px; width: 100px; height: 100px; border: 0; padding: 10px; border-radius: 40px; box-sizing: content-box'></iframe>
+           <iframe id='tri' style='position: absolute; left: 10px; top: 160px; width: 100px; height: 100px; border: 0; clip-path: polygon(0 0, 100% 0, 50% 100%)'></iframe>
+           <iframe id='none' style='position: absolute; left: 200px; top: 160px; width: 100px; height: 100px; border: 0; pointer-events: none'></iframe>
+         </div>",
+        &[
+            ("bordered", paint::RemoteFramePaint::Live),
+            ("rounded", paint::RemoteFramePaint::Live),
+            ("rounded_padded", paint::RemoteFramePaint::Live),
+            ("tri", paint::RemoteFramePaint::Live),
+            ("none", paint::RemoteFramePaint::Live),
+        ],
+    );
+    let owners: gfx::NodeIdHashSet = ["bordered", "rounded", "rounded_padded", "tri", "none"]
+        .into_iter()
+        .map(|id| p.ids[id])
+        .collect();
+
+    // `bordered` content box starts at (10+10+10, 10+10+10) = (30, 30), size 100x80.
+    // Border (15, 50) and padding (25, 50) return None (local iframe element).
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(15.0, 50.0), &owners),
+        None
+    );
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(25.0, 50.0), &owners),
+        None
+    );
+    // Uncovered content box (50, 60) -> child (20, 30).
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(50.0, 60.0), &owners),
+        Some((p.ids["bordered"], gfx::PointF::new(20.0, 30.0)))
+    );
+    // Transparent overlay covers x=80..140 -> returns None.
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(90.0, 60.0), &owners),
+        None
+    );
+
+    // `rounded` circle at (200..300, 10..110): corner (203, 13) outside curve -> None,
+    // center (250, 60) inside -> child (50, 50).
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(203.0, 13.0), &owners),
+        None
+    );
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(250.0, 60.0), &owners),
+        Some((p.ids["rounded"], gfx::PointF::new(50.0, 50.0)))
+    );
+
+    // `tri` triangle (0,0)-(100,0)-(50,100) at (10, 160): bottom-left corner (15, 250) outside -> None,
+    // upper center (60, 180) inside -> child (50, 20).
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(15.0, 250.0), &owners),
+        None
+    );
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(60.0, 180.0), &owners),
+        Some((p.ids["tri"], gfx::PointF::new(50.0, 20.0)))
+    );
+
+    // `pointer-events: none` iframe never hits remote frame.
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(250.0, 210.0), &owners),
+        None
+    );
+
+    // `rounded_padded` at (200, 280), outer 120x120 (radius 40), content box
+    // (210..310, 290..390) with inner radius 30 (`InnerClip` on `contents`):
+    // (212, 292) is inside both outer radius and rectangular content box yet
+    // outside `InnerClip` -> must return None; center (260, 340) -> (50, 50).
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(212.0, 292.0), &owners),
+        None
+    );
+    assert_eq!(
+        paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(260.0, 340.0), &owners),
+        Some((p.ids["rounded_padded"], gfx::PointF::new(50.0, 50.0)))
+    );
+}

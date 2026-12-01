@@ -1,0 +1,1494 @@
+//! Browser-side cross-process input routing and cursor management
+//! (`content::RenderWidgetHostInputEventRouter` and `content::CursorManager`).
+//!
+//! Routes pointer and wheel events across the main frame and out-of-process
+//! subframes using Viz's aggregated hit-test snapshot ([`viz::HitTestQuery`]),
+//! resolves ambiguous `ASK` regions asynchronously via `RendererMsg::HitTestAt`
+//! while preserving FIFO input ordering, tracks per-local-root in-flight acks,
+//! synthesizes `InputEvent::MouseLeave` on cross-process hover transitions, and
+//! maintains per-local-root cursor state.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gfx::{PointF, Transform};
+use protocol::input::InputEvent;
+use protocol::renderer::{CursorType, RemoteHitTestResult};
+use protocol::viz::{AggregatedHitTestRegion, FrameSinkId};
+use protocol::{LocalFrameToken, RemoteFrameToken};
+
+/// Timeout for an `ASK` hit-test round-trip in interactive window mode before
+/// falling back to the queried local root. Headless and automation modes leave
+/// `ask_timeout` disabled (`None`) for deterministic synchronization.
+pub(crate) const INTERACTIVE_ASK_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Maximum recursive `ASK` hops (`A -> B -> C -> ...`) for a single event,
+/// guarding against cyclic or self-referential tokens from a misbehaving
+/// renderer.
+const MAX_ASK_HOPS: u8 = 16;
+
+/// Host interface connecting [`InputRouter`] to `WebContents` / `FrameTree`
+/// (and to a lightweight fake in unit tests).
+pub(crate) trait InputHost {
+    fn main_local_root(&self) -> LocalFrameToken;
+    fn main_frame_sink_id(&self) -> FrameSinkId;
+    fn is_main_crashed(&self) -> bool;
+    fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken>;
+    fn frame_sink_for_local_root(&self, root: LocalFrameToken) -> Option<FrameSinkId>;
+    fn is_local_root_live(&self, root: LocalFrameToken) -> bool;
+    fn remote_child_local_root(
+        &self,
+        parent_root: LocalFrameToken,
+        remote: RemoteFrameToken,
+    ) -> Option<LocalFrameToken>;
+    fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent);
+    fn send_hit_test_at(&mut self, root: LocalFrameToken, request_id: u64, point: PointF);
+    fn post_input_ack(&mut self, frame_token: Option<u64>, synthetic: bool);
+}
+
+/// Per-local-root cursor cache (`content::CursorManager`).
+///
+/// Each local root reports its own cursor (`SetCursor`) independently; only
+/// the currently active target's cached cursor is exposed to the windowing
+/// layer so background or previously-hovered OOPIFs cannot steal the cursor.
+#[derive(Debug, Default)]
+struct CursorManager {
+    cursors: HashMap<LocalFrameToken, CursorType>,
+}
+
+impl CursorManager {
+    fn on_set_cursor(&mut self, root: LocalFrameToken, cursor: CursorType) {
+        self.cursors.insert(root, cursor);
+    }
+
+    fn cursor_for(&self, root: LocalFrameToken) -> CursorType {
+        self.cursors
+            .get(&root)
+            .copied()
+            .unwrap_or(CursorType::Pointer)
+    }
+
+    fn remove(&mut self, root: LocalFrameToken) {
+        self.cursors.remove(&root);
+    }
+
+    fn clear(&mut self) {
+        self.cursors.clear();
+    }
+}
+
+/// Active mouse button capture target locked on `MouseDown` until all buttons
+/// are released (`MouseUp` with `buttons == 0`).
+#[derive(Debug, Clone, Copy)]
+struct MouseCapture {
+    target: LocalFrameToken,
+    /// Last known `tab_css -> target_css` affine transform, used as fallback
+    /// while dragging if `target`'s sink is temporarily missing from the
+    /// latest Viz hit-test snapshot.
+    cached_transform: Transform,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InFlightEvent {
+    /// `true` for browser-synthesized `InputEvent::MouseLeave` (still counted
+    /// in `input_in_flight()`, but marked synthetic so callers tracking
+    /// user-dispatched event counts do not double-count it).
+    synthetic: bool,
+}
+
+#[derive(Debug, Clone)]
+enum QueuedEvent {
+    Input(InputEvent),
+    SyntheticLeave,
+}
+
+#[derive(Debug)]
+struct PendingAsk {
+    request_id: u64,
+    queried_root: LocalFrameToken,
+    queried_point: PointF,
+    queried_tab_to_target: Transform,
+    sent_at: Instant,
+    events: VecDeque<QueuedEvent>,
+    hops: u8,
+}
+
+/// Routes tab input events across local roots, resolves `ASK` regions, tracks
+/// per-root in-flight acks, and manages per-root cursor state.
+#[derive(Debug)]
+pub(crate) struct InputRouter {
+    hit_test: viz::HitTestQuery,
+    hovered_target: Option<LocalFrameToken>,
+    mouse_capture: Option<MouseCapture>,
+    in_flight: HashMap<LocalFrameToken, VecDeque<InFlightEvent>>,
+    pending_ask: Option<PendingAsk>,
+    ask_timeout: Option<Duration>,
+    next_hit_test_id: u64,
+    cursor: CursorManager,
+}
+
+impl Default for InputRouter {
+    fn default() -> Self {
+        Self {
+            hit_test: viz::HitTestQuery::default(),
+            hovered_target: None,
+            mouse_capture: None,
+            in_flight: HashMap::new(),
+            pending_ask: None,
+            ask_timeout: None,
+            next_hit_test_id: 1,
+            cursor: CursorManager::default(),
+        }
+    }
+}
+
+impl InputRouter {
+    /// Replaces the Viz aggregated hit-test snapshot.
+    pub(crate) fn set_hit_test_regions(&mut self, regions: Arc<[AggregatedHitTestRegion]>) {
+        self.hit_test.set_regions(regions);
+    }
+
+    /// Configures the optional timeout for `ASK` hit-test round-trips.
+    pub(crate) fn set_ask_timeout(&mut self, timeout: Option<Duration>) {
+        self.ask_timeout = timeout;
+    }
+
+    /// Deadline of the active `ASK` round-trip when a timeout is configured.
+    pub(crate) fn next_ask_deadline(&self) -> Option<Instant> {
+        let limit = self.ask_timeout?;
+        self.pending_ask
+            .as_ref()
+            .and_then(|ask| ask.sent_at.checked_add(limit))
+    }
+
+    /// Total events currently in flight across all local roots plus any events
+    /// queued behind an unresolved `ASK` round-trip.
+    pub(crate) fn input_in_flight(&self) -> u32 {
+        let dispatched: usize = self
+            .in_flight
+            .values()
+            .fold(0usize, |acc, q| acc.saturating_add(q.len()));
+        let queued = self.pending_ask.as_ref().map_or(0usize, |ask| {
+            ask.events
+                .iter()
+                .filter(|ev| matches!(ev, QueuedEvent::Input(_)))
+                .count()
+        });
+        u32::try_from(dispatched.saturating_add(queued)).unwrap_or(u32::MAX)
+    }
+
+    /// Current cursor to display for this tab: the captured local root's
+    /// cursor while dragging, otherwise the hovered local root's cursor,
+    /// falling back to `main_root`.
+    pub(crate) fn cursor(&self, main_root: LocalFrameToken) -> CursorType {
+        let active = self
+            .mouse_capture
+            .as_ref()
+            .map(|capture| capture.target)
+            .or(self.hovered_target)
+            .unwrap_or(main_root);
+        self.cursor.cursor_for(active)
+    }
+
+    /// Records `RendererHostMsg::SetCursor` reported by `sender_root`.
+    pub(crate) fn on_set_cursor(&mut self, sender_root: LocalFrameToken, cursor: CursorType) {
+        self.cursor.on_set_cursor(sender_root, cursor);
+    }
+
+    /// Routes an input event from the tab's CSS coordinate space.
+    pub(crate) fn forward_input_event(
+        &mut self,
+        host: &mut impl InputHost,
+        event: InputEvent,
+        now: Instant,
+    ) {
+        if host.is_main_crashed() {
+            host.post_input_ack(None, false);
+            return;
+        }
+        self.tick_timeout(host, now);
+        if let Some(ask) = &mut self.pending_ask {
+            // Coalesce adjacent trailing `MouseMove` events behind the head
+            // event (`events[0]`, which owns the active `HitTestAt` query) so
+            // slow `ASK` round-trips do not build an unbounded move backlog.
+            if ask.events.len() >= 2
+                && let Some(QueuedEvent::Input(back)) = ask.events.back_mut()
+                && is_coalesceable_move(back, &event)
+            {
+                *back = event;
+                host.post_input_ack(None, false);
+                return;
+            }
+            ask.events.push_back(QueuedEvent::Input(event));
+            return;
+        }
+        self.route_event(host, event, now);
+    }
+
+    /// Notifies the router that the pointer left the tab's web view (into
+    /// browser chrome, a popup, another tab, or outside the OS window).
+    pub(crate) fn pointer_left(&mut self, host: &mut impl InputHost) {
+        if host.is_main_crashed() {
+            self.hovered_target = None;
+            return;
+        }
+        if let Some(ask) = &mut self.pending_ask {
+            if !matches!(ask.events.back(), Some(QueuedEvent::SyntheticLeave)) {
+                ask.events.push_back(QueuedEvent::SyntheticLeave);
+            }
+            return;
+        }
+        self.send_synthetic_leave(host);
+    }
+
+    /// Handles `RendererHostMsg::HitTestResult` from `sender_root`.
+    pub(crate) fn on_hit_test_result(
+        &mut self,
+        host: &mut impl InputHost,
+        sender_root: LocalFrameToken,
+        request_id: u64,
+        result: RemoteHitTestResult,
+        now: Instant,
+    ) {
+        let matches_pending = self
+            .pending_ask
+            .as_ref()
+            .is_some_and(|ask| ask.request_id == request_id && ask.queried_root == sender_root);
+        if !matches_pending {
+            return;
+        }
+        let Some(mut ask) = self.pending_ask.take() else {
+            return;
+        };
+        if host.is_main_crashed() {
+            drain_queued_as_acked(host, ask.events);
+            return;
+        }
+        let main_sink = host.main_frame_sink_id();
+        match result {
+            RemoteHitTestResult::Local => {
+                self.dispatch_ask_head(
+                    host,
+                    &mut ask.events,
+                    ask.queried_root,
+                    ask.queried_point,
+                    ask.queried_tab_to_target,
+                );
+                self.replay_queued(host, ask.events, now);
+            }
+            RemoteHitTestResult::Remote { remote, point } => {
+                let child = (point.x.is_finite() && point.y.is_finite())
+                    .then(|| host.remote_child_local_root(sender_root, remote))
+                    .flatten();
+                let Some(child_root) = child else {
+                    self.dispatch_ask_head(
+                        host,
+                        &mut ask.events,
+                        ask.queried_root,
+                        ask.queried_point,
+                        ask.queried_tab_to_target,
+                    );
+                    self.replay_queued(host, ask.events, now);
+                    return;
+                };
+                let child_sink = host.frame_sink_for_local_root(child_root);
+                if let Some(sub_target) =
+                    child_sink.and_then(|sink| self.hit_test.find_target_for_location(sink, point))
+                {
+                    let tab_to_sub = self
+                        .hit_test
+                        .transform_to_target(main_sink, sub_target.frame_sink_id)
+                        .unwrap_or(sub_target.tab_css_to_target_css);
+                    if sub_target.ask
+                        && ask.hops < MAX_ASK_HOPS
+                        && let Some(next_root) = host.local_root_for_sink(sub_target.frame_sink_id)
+                    {
+                        let next_id = self.next_request_id();
+                        let hops = ask.hops.saturating_add(1);
+                        self.pending_ask = Some(PendingAsk {
+                            request_id: next_id,
+                            queried_root: next_root,
+                            queried_point: sub_target.local_css_point,
+                            queried_tab_to_target: tab_to_sub,
+                            sent_at: now,
+                            events: ask.events,
+                            hops,
+                        });
+                        host.send_hit_test_at(next_root, next_id, sub_target.local_css_point);
+                        return;
+                    }
+                    let final_root = host
+                        .local_root_for_sink(sub_target.frame_sink_id)
+                        .unwrap_or(child_root);
+                    self.dispatch_ask_head(
+                        host,
+                        &mut ask.events,
+                        final_root,
+                        sub_target.local_css_point,
+                        tab_to_sub,
+                    );
+                } else {
+                    let tab_to_child = child_sink
+                        .and_then(|sink| self.hit_test.transform_to_target(main_sink, sink))
+                        .unwrap_or(Transform::IDENTITY);
+                    self.dispatch_ask_head(host, &mut ask.events, child_root, point, tab_to_child);
+                }
+                self.replay_queued(host, ask.events, now);
+            }
+        }
+    }
+
+    /// Expires an overdue `ASK` round-trip in interactive mode by falling back
+    /// to the queried local root.
+    pub(crate) fn tick_timeout(&mut self, host: &mut impl InputHost, now: Instant) {
+        let Some(limit) = self.ask_timeout else {
+            return;
+        };
+        let expired = self
+            .pending_ask
+            .as_ref()
+            .is_some_and(|ask| now.saturating_duration_since(ask.sent_at) >= limit);
+        if !expired {
+            return;
+        }
+        let Some(mut ask) = self.pending_ask.take() else {
+            return;
+        };
+        if host.is_main_crashed() {
+            drain_queued_as_acked(host, ask.events);
+            return;
+        }
+        self.dispatch_ask_head(
+            host,
+            &mut ask.events,
+            ask.queried_root,
+            ask.queried_point,
+            ask.queried_tab_to_target,
+        );
+        self.replay_queued(host, ask.events, now);
+    }
+
+    /// Records `RendererHostMsg::InputEventAck` from `sender_root`, validating
+    /// that `sender_root` actually has an event in flight. Only the main local
+    /// root's `frame_token` is propagated to `ContentsEvent::InputEventAck`.
+    pub(crate) fn on_input_event_ack(
+        &mut self,
+        host: &mut impl InputHost,
+        sender_root: LocalFrameToken,
+        frame_token: Option<u64>,
+    ) {
+        let entry = match self.in_flight.get_mut(&sender_root) {
+            Some(queue) => {
+                let entry = queue.pop_front();
+                if queue.is_empty() {
+                    self.in_flight.remove(&sender_root);
+                }
+                entry
+            }
+            None => None,
+        };
+        let Some(entry) = entry else {
+            // Unsolicited ack from a renderer with nothing in flight: ignore.
+            return;
+        };
+        let main_frame_token = (sender_root == host.main_local_root())
+            .then_some(frame_token)
+            .flatten();
+        host.post_input_ack(main_frame_token, entry.synthetic);
+    }
+
+    /// Cleans up routing state for a local root that crashed, detached, or was
+    /// swapped out, draining its in-flight acks and canceling any pending `ASK`
+    /// waiting on it.
+    pub(crate) fn on_local_root_gone(
+        &mut self,
+        host: &mut impl InputHost,
+        dead: LocalFrameToken,
+        now: Instant,
+    ) {
+        if self
+            .mouse_capture
+            .as_ref()
+            .is_some_and(|capture| capture.target == dead)
+        {
+            self.mouse_capture = None;
+        }
+        if self.hovered_target == Some(dead) {
+            self.hovered_target = None;
+        }
+        self.cursor.remove(dead);
+        if let Some(queue) = self.in_flight.remove(&dead) {
+            for entry in queue {
+                host.post_input_ack(None, entry.synthetic);
+            }
+        }
+        if self
+            .pending_ask
+            .as_ref()
+            .is_some_and(|ask| ask.queried_root == dead)
+            && let Some(mut ask) = self.pending_ask.take()
+        {
+            if host.is_main_crashed() || dead == host.main_local_root() {
+                drain_queued_as_acked(host, ask.events);
+            } else {
+                if let Some(QueuedEvent::Input(_)) = ask.events.pop_front() {
+                    host.post_input_ack(None, false);
+                }
+                self.replay_queued(host, ask.events, now);
+            }
+        }
+    }
+
+    /// Cleans up all routing state when the tab's main renderer crashes or is
+    /// swapped out wholesale.
+    pub(crate) fn on_all_local_roots_gone(&mut self, host: &mut impl InputHost) {
+        self.mouse_capture = None;
+        self.hovered_target = None;
+        self.cursor.clear();
+        let drained: Vec<InFlightEvent> = self
+            .in_flight
+            .drain()
+            .flat_map(|(_, queue)| queue)
+            .collect();
+        for entry in drained {
+            host.post_input_ack(None, entry.synthetic);
+        }
+        if let Some(ask) = self.pending_ask.take() {
+            drain_queued_as_acked(host, ask.events);
+        }
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        let id = self.next_hit_test_id;
+        self.next_hit_test_id = id.wrapping_add(1);
+        if self.next_hit_test_id == 0 {
+            self.next_hit_test_id = 1;
+        }
+        id
+    }
+
+    fn send_tracked(
+        &mut self,
+        host: &mut impl InputHost,
+        target: LocalFrameToken,
+        event: InputEvent,
+        synthetic: bool,
+    ) {
+        self.in_flight
+            .entry(target)
+            .or_default()
+            .push_back(InFlightEvent { synthetic });
+        host.send_input_event(target, event);
+    }
+
+    fn send_synthetic_leave(&mut self, host: &mut impl InputHost) {
+        if let Some(old) = self.hovered_target.take()
+            && host.is_local_root_live(old)
+        {
+            self.send_tracked(host, old, InputEvent::MouseLeave, true);
+        }
+    }
+
+    fn update_hover(&mut self, host: &mut impl InputHost, target: LocalFrameToken) {
+        if let Some(old) = self.hovered_target
+            && old != target
+            && host.is_local_root_live(old)
+        {
+            self.send_tracked(host, old, InputEvent::MouseLeave, true);
+        }
+        self.hovered_target = Some(target);
+    }
+
+    fn route_event(&mut self, host: &mut impl InputHost, event: InputEvent, now: Instant) {
+        let main_root = host.main_local_root();
+        match &event {
+            InputEvent::Key(_) => {
+                self.send_tracked(host, main_root, event, false);
+                return;
+            }
+            InputEvent::MouseLeave => {
+                let target = self
+                    .hovered_target
+                    .take()
+                    .filter(|&root| host.is_local_root_live(root))
+                    .unwrap_or(main_root);
+                self.send_tracked(host, target, event, false);
+                return;
+            }
+            InputEvent::MouseMove { .. }
+            | InputEvent::MouseDown { .. }
+            | InputEvent::MouseUp { .. }
+            | InputEvent::MouseWheel { .. } => {}
+        }
+
+        let Some(tab_pt) = event_point(&event) else {
+            self.send_tracked(host, main_root, event, false);
+            return;
+        };
+
+        let is_mouse = matches!(
+            event,
+            InputEvent::MouseMove { .. }
+                | InputEvent::MouseDown { .. }
+                | InputEvent::MouseUp { .. }
+        );
+        if is_mouse && let Some(capture) = self.mouse_capture.as_mut() {
+            let target = capture.target;
+            if host.is_local_root_live(target) {
+                let live_tx = host.frame_sink_for_local_root(target).and_then(|sink| {
+                    self.hit_test
+                        .transform_to_target(host.main_frame_sink_id(), sink)
+                });
+                if let Some(tx) = live_tx {
+                    capture.cached_transform = tx;
+                }
+                let local_pt = capture.cached_transform.map_point(tab_pt);
+                if matches!(event, InputEvent::MouseUp { buttons: 0, .. }) {
+                    self.mouse_capture = None;
+                }
+                self.send_tracked(host, target, with_point(event, local_pt), false);
+                return;
+            }
+            self.mouse_capture = None;
+        }
+
+        let main_sink = host.main_frame_sink_id();
+        if let Some(target) = self.hit_test.find_target_for_location(main_sink, tab_pt) {
+            if target.ask
+                && let Some(queried_root) = host.local_root_for_sink(target.frame_sink_id)
+            {
+                let request_id = self.next_request_id();
+                let mut events = VecDeque::new();
+                events.push_back(QueuedEvent::Input(event));
+                self.pending_ask = Some(PendingAsk {
+                    request_id,
+                    queried_root,
+                    queried_point: target.local_css_point,
+                    queried_tab_to_target: target.tab_css_to_target_css,
+                    sent_at: now,
+                    events,
+                    hops: 0,
+                });
+                host.send_hit_test_at(queried_root, request_id, target.local_css_point);
+                return;
+            }
+            if let Some(target_root) = host.local_root_for_sink(target.frame_sink_id) {
+                self.dispatch_resolved_pointer(
+                    host,
+                    event,
+                    target_root,
+                    target.local_css_point,
+                    target.tab_css_to_target_css,
+                );
+                return;
+            }
+        }
+
+        self.dispatch_resolved_pointer(host, event, main_root, tab_pt, Transform::IDENTITY);
+    }
+
+    fn dispatch_resolved_pointer(
+        &mut self,
+        host: &mut impl InputHost,
+        event: InputEvent,
+        target: LocalFrameToken,
+        local_pt: PointF,
+        tab_to_target: Transform,
+    ) {
+        match event {
+            InputEvent::MouseMove { .. } => {
+                self.update_hover(host, target);
+            }
+            InputEvent::MouseDown { .. } => {
+                self.update_hover(host, target);
+                if self.mouse_capture.is_none() {
+                    self.mouse_capture = Some(MouseCapture {
+                        target,
+                        cached_transform: tab_to_target,
+                    });
+                }
+            }
+            InputEvent::MouseUp { buttons, .. } => {
+                self.update_hover(host, target);
+                if buttons == 0 {
+                    self.mouse_capture = None;
+                }
+            }
+            InputEvent::MouseWheel { .. } | InputEvent::MouseLeave | InputEvent::Key(_) => {}
+        }
+        self.send_tracked(host, target, with_point(event, local_pt), false);
+    }
+
+    fn dispatch_ask_head(
+        &mut self,
+        host: &mut impl InputHost,
+        events: &mut VecDeque<QueuedEvent>,
+        target: LocalFrameToken,
+        local_pt: PointF,
+        tab_to_target: Transform,
+    ) {
+        let Some(head) = events.pop_front() else {
+            return;
+        };
+        match head {
+            QueuedEvent::SyntheticLeave => self.send_synthetic_leave(host),
+            QueuedEvent::Input(event) => {
+                if host.is_local_root_live(target) {
+                    self.dispatch_resolved_pointer(host, event, target, local_pt, tab_to_target);
+                } else {
+                    let main_root = host.main_local_root();
+                    let tab_pt = event_point(&event).unwrap_or(local_pt);
+                    self.dispatch_resolved_pointer(
+                        host,
+                        event,
+                        main_root,
+                        tab_pt,
+                        Transform::IDENTITY,
+                    );
+                }
+            }
+        }
+    }
+
+    fn replay_queued(
+        &mut self,
+        host: &mut impl InputHost,
+        mut events: VecDeque<QueuedEvent>,
+        now: Instant,
+    ) {
+        while let Some(queued) = events.pop_front() {
+            match queued {
+                QueuedEvent::Input(event) => self.forward_input_event(host, event, now),
+                QueuedEvent::SyntheticLeave => self.pointer_left(host),
+            }
+        }
+    }
+}
+
+fn drain_queued_as_acked(host: &mut impl InputHost, events: VecDeque<QueuedEvent>) {
+    for queued in events {
+        if matches!(queued, QueuedEvent::Input(_)) {
+            host.post_input_ack(None, false);
+        }
+    }
+}
+
+fn event_point(event: &InputEvent) -> Option<PointF> {
+    match *event {
+        InputEvent::MouseMove { x, y, .. }
+        | InputEvent::MouseDown { x, y, .. }
+        | InputEvent::MouseUp { x, y, .. }
+        | InputEvent::MouseWheel { x, y, .. } => Some(PointF::new(x, y)),
+        InputEvent::MouseLeave | InputEvent::Key(_) => None,
+    }
+}
+
+fn with_point(event: InputEvent, pt: PointF) -> InputEvent {
+    match event {
+        InputEvent::MouseMove {
+            buttons, modifiers, ..
+        } => InputEvent::MouseMove {
+            x: pt.x,
+            y: pt.y,
+            buttons,
+            modifiers,
+        },
+        InputEvent::MouseDown {
+            button,
+            buttons,
+            modifiers,
+            click_count,
+            ..
+        } => InputEvent::MouseDown {
+            x: pt.x,
+            y: pt.y,
+            button,
+            buttons,
+            modifiers,
+            click_count,
+        },
+        InputEvent::MouseUp {
+            button,
+            buttons,
+            modifiers,
+            click_count,
+            ..
+        } => InputEvent::MouseUp {
+            x: pt.x,
+            y: pt.y,
+            button,
+            buttons,
+            modifiers,
+            click_count,
+        },
+        InputEvent::MouseWheel {
+            delta,
+            buttons,
+            modifiers,
+            ..
+        } => InputEvent::MouseWheel {
+            x: pt.x,
+            y: pt.y,
+            delta,
+            buttons,
+            modifiers,
+        },
+        other @ (InputEvent::MouseLeave | InputEvent::Key(_)) => other,
+    }
+}
+
+fn is_coalesceable_move(a: &InputEvent, b: &InputEvent) -> bool {
+    matches!(
+        (a, b),
+        (
+            InputEvent::MouseMove {
+                buttons: b1,
+                modifiers: m1,
+                ..
+            },
+            InputEvent::MouseMove {
+                buttons: b2,
+                modifiers: m2,
+                ..
+            }
+        ) if b1 == b2 && m1 == m2
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use gfx::RectF;
+    use protocol::input::{Modifiers, MouseButton, ScrollDelta};
+    use protocol::viz::HitTestFlags;
+
+    use super::*;
+
+    const ROOT_A: LocalFrameToken = LocalFrameToken([1; 16]);
+    const ROOT_B: LocalFrameToken = LocalFrameToken([2; 16]);
+    const ROOT_C: LocalFrameToken = LocalFrameToken([3; 16]);
+    const REMOTE_B: RemoteFrameToken = RemoteFrameToken([11; 16]);
+    const REMOTE_C: RemoteFrameToken = RemoteFrameToken([12; 16]);
+
+    const SINK_A: FrameSinkId = FrameSinkId {
+        client_id: 1,
+        sink_id: 1,
+    };
+    const SINK_B: FrameSinkId = FrameSinkId {
+        client_id: 2,
+        sink_id: 1,
+    };
+    const SINK_C: FrameSinkId = FrameSinkId {
+        client_id: 3,
+        sink_id: 1,
+    };
+
+    struct FakeHost {
+        main_root: LocalFrameToken,
+        main_sink: FrameSinkId,
+        main_crashed: bool,
+        live_roots: HashSet<LocalFrameToken>,
+        sink_to_root: HashMap<FrameSinkId, LocalFrameToken>,
+        root_to_sink: HashMap<LocalFrameToken, FrameSinkId>,
+        remotes: HashMap<(LocalFrameToken, RemoteFrameToken), LocalFrameToken>,
+        sent_input: Vec<(LocalFrameToken, InputEvent)>,
+        sent_hit_tests: Vec<(LocalFrameToken, u64, PointF)>,
+        posted_acks: Vec<(Option<u64>, bool)>,
+    }
+
+    impl FakeHost {
+        fn new() -> Self {
+            let mut host = Self {
+                main_root: ROOT_A,
+                main_sink: SINK_A,
+                main_crashed: false,
+                live_roots: HashSet::new(),
+                sink_to_root: HashMap::new(),
+                root_to_sink: HashMap::new(),
+                remotes: HashMap::new(),
+                sent_input: Vec::new(),
+                sent_hit_tests: Vec::new(),
+                posted_acks: Vec::new(),
+            };
+            host.add_root(ROOT_A, SINK_A);
+            host
+        }
+
+        fn add_root(&mut self, root: LocalFrameToken, sink: FrameSinkId) {
+            self.live_roots.insert(root);
+            self.sink_to_root.insert(sink, root);
+            self.root_to_sink.insert(root, sink);
+        }
+
+        fn kill_root(&mut self, root: LocalFrameToken) {
+            self.live_roots.remove(&root);
+            if let Some(sink) = self.root_to_sink.remove(&root) {
+                self.sink_to_root.remove(&sink);
+            }
+            if root == self.main_root {
+                self.main_crashed = true;
+            }
+        }
+
+        fn add_remote(
+            &mut self,
+            parent: LocalFrameToken,
+            token: RemoteFrameToken,
+            child: LocalFrameToken,
+        ) {
+            self.remotes.insert((parent, token), child);
+        }
+    }
+
+    impl InputHost for FakeHost {
+        fn main_local_root(&self) -> LocalFrameToken {
+            self.main_root
+        }
+
+        fn main_frame_sink_id(&self) -> FrameSinkId {
+            self.main_sink
+        }
+
+        fn is_main_crashed(&self) -> bool {
+            self.main_crashed
+        }
+
+        fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken> {
+            self.sink_to_root
+                .get(&sink)
+                .copied()
+                .filter(|r| self.live_roots.contains(r))
+        }
+
+        fn frame_sink_for_local_root(&self, root: LocalFrameToken) -> Option<FrameSinkId> {
+            self.live_roots
+                .contains(&root)
+                .then(|| self.root_to_sink.get(&root).copied())
+                .flatten()
+        }
+
+        fn is_local_root_live(&self, root: LocalFrameToken) -> bool {
+            self.live_roots.contains(&root)
+        }
+
+        fn remote_child_local_root(
+            &self,
+            parent_root: LocalFrameToken,
+            remote: RemoteFrameToken,
+        ) -> Option<LocalFrameToken> {
+            self.remotes
+                .get(&(parent_root, remote))
+                .copied()
+                .filter(|child| self.live_roots.contains(child))
+        }
+
+        fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) {
+            self.sent_input.push((root, event));
+        }
+
+        fn send_hit_test_at(&mut self, root: LocalFrameToken, request_id: u64, point: PointF) {
+            self.sent_hit_tests.push((root, request_id, point));
+        }
+
+        fn post_input_ack(&mut self, frame_token: Option<u64>, synthetic: bool) {
+            self.posted_acks.push((frame_token, synthetic));
+        }
+    }
+
+    fn region(
+        sink: FrameSinkId,
+        flags: HitTestFlags,
+        rect: RectF,
+        transform: Transform,
+        child_count: u32,
+    ) -> AggregatedHitTestRegion {
+        AggregatedHitTestRegion {
+            frame_sink_id: sink,
+            flags,
+            rect,
+            child_count,
+            transform,
+            device_scale_factor: 1.0,
+        }
+    }
+
+    fn snapshot_a_b(b_flags: HitTestFlags) -> Arc<[AggregatedHitTestRegion]> {
+        Arc::from([
+            region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 400.0, 300.0),
+                Transform::IDENTITY,
+                1,
+            ),
+            region(
+                SINK_B,
+                b_flags,
+                RectF::new(0.0, 0.0, 100.0, 100.0),
+                Transform::translate(50.0, 40.0),
+                0,
+            ),
+        ])
+    }
+
+    #[test]
+    fn fast_path_routes_synthesizes_mouse_leave_and_manages_cursors() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE));
+        let t0 = Instant::now();
+
+        router.on_set_cursor(ROOT_A, CursorType::Hand);
+        router.on_set_cursor(ROOT_B, CursorType::IBeam);
+        assert_eq!(router.cursor(ROOT_A), CursorType::Hand);
+
+        // Move in A -> routes to A, cursor stays Hand.
+        router.forward_input_event(&mut host, InputEvent::mouse_move(10.0, 10.0), t0);
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_A, InputEvent::mouse_move(10.0, 10.0))]
+        );
+        assert_eq!(router.cursor(ROOT_A), CursorType::Hand);
+        assert_eq!(router.input_in_flight(), 1);
+
+        // Move into B -> synthesizes MouseLeave to A, translates coordinates for B, cursor switches to IBeam.
+        host.sent_input.clear();
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 65.0), t0);
+        assert_eq!(
+            host.sent_input,
+            vec![
+                (ROOT_A, InputEvent::MouseLeave),
+                (ROOT_B, InputEvent::mouse_move(20.0, 25.0)),
+            ]
+        );
+        assert_eq!(router.cursor(ROOT_A), CursorType::IBeam);
+        assert_eq!(router.input_in_flight(), 3);
+
+        // Stale SetCursor from A does not steal B's displayed cursor.
+        router.on_set_cursor(ROOT_A, CursorType::Cross);
+        assert_eq!(router.cursor(ROOT_A), CursorType::IBeam);
+
+        // Move back into A -> synthesizes MouseLeave to B, immediately restores A's cached Crosshair.
+        host.sent_input.clear();
+        router.forward_input_event(&mut host, InputEvent::mouse_move(5.0, 5.0), t0);
+        assert_eq!(
+            host.sent_input,
+            vec![
+                (ROOT_B, InputEvent::MouseLeave),
+                (ROOT_A, InputEvent::mouse_move(5.0, 5.0)),
+            ]
+        );
+        assert_eq!(router.cursor(ROOT_A), CursorType::Cross);
+
+        // Pointer leaves web view -> synthetic MouseLeave to A.
+        host.sent_input.clear();
+        router.pointer_left(&mut host);
+        assert_eq!(host.sent_input, vec![(ROOT_A, InputEvent::MouseLeave)]);
+    }
+
+    #[test]
+    fn pointer_capture_uses_live_and_cached_fallback_transform_and_releases_on_zero_buttons() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE));
+        router.on_set_cursor(ROOT_A, CursorType::Pointer);
+        router.on_set_cursor(ROOT_B, CursorType::Grabbing);
+        let t0 = Instant::now();
+
+        // Press left button inside B -> captures B.
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_down(60.0, 50.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_B,
+                InputEvent::mouse_down(10.0, 10.0, MouseButton::Left, Modifiers::NONE)
+            )]
+        );
+        assert_eq!(router.cursor(ROOT_A), CursorType::Grabbing);
+
+        // Drag outside B onto A -> still goes to B with negative child coordinates, cursor stays B's.
+        host.sent_input.clear();
+        router.forward_input_event(
+            &mut host,
+            InputEvent::MouseMove {
+                x: 10.0,
+                y: 15.0,
+                buttons: MouseButton::Left.buttons_bit(),
+                modifiers: Modifiers::NONE,
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_B,
+                InputEvent::MouseMove {
+                    x: -40.0,
+                    y: -25.0,
+                    buttons: MouseButton::Left.buttons_bit(),
+                    modifiers: Modifiers::NONE,
+                }
+            )]
+        );
+        assert_eq!(router.cursor(ROOT_A), CursorType::Grabbing);
+
+        // Remove B from snapshot temporarily -> cached_transform fallback keeps mapping to B!
+        router.set_hit_test_regions(Arc::from([region(
+            SINK_A,
+            HitTestFlags::MINE,
+            RectF::new(0.0, 0.0, 400.0, 300.0),
+            Transform::IDENTITY,
+            0,
+        )]));
+        host.sent_input.clear();
+        // Chorded right-up leaving left held (`buttons != 0`) keeps capture.
+        router.forward_input_event(
+            &mut host,
+            InputEvent::MouseUp {
+                x: 20.0,
+                y: 10.0,
+                button: MouseButton::Right,
+                buttons: MouseButton::Left.buttons_bit(),
+                modifiers: Modifiers::NONE,
+                click_count: 1,
+            },
+            t0,
+        );
+        assert_eq!(host.sent_input.len(), 1);
+        assert_eq!(host.sent_input[0].0, ROOT_B);
+        assert!(router.mouse_capture.is_some());
+
+        // Dragging out of the web view clears hovered_target via pointer_left(),
+        // yet active mouse_capture must keep B's Grabbing cursor until release.
+        router.pointer_left(&mut host);
+        assert_eq!(router.cursor(ROOT_A), CursorType::Grabbing);
+
+        // Final release (`buttons == 0`) routes to B via cached transform and releases capture.
+        host.sent_input.clear();
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_up(25.0, 20.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_B,
+                InputEvent::mouse_up(-25.0, -20.0, MouseButton::Left, Modifiers::NONE)
+            )]
+        );
+        assert!(router.mouse_capture.is_none());
+    }
+
+    #[test]
+    fn ask_queues_fifo_coalesces_trailing_moves_and_resolves_recursive_a_b_c() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_root(ROOT_C, SINK_C);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        host.add_remote(ROOT_B, REMOTE_C, ROOT_C);
+
+        // A -> B (ASK) -> C (ASK)
+        let snapshot: Arc<[AggregatedHitTestRegion]> = Arc::from([
+            region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 400.0, 300.0),
+                Transform::IDENTITY,
+                2,
+            ),
+            region(
+                SINK_B,
+                HitTestFlags::MINE.union(HitTestFlags::ASK),
+                RectF::new(0.0, 0.0, 150.0, 150.0),
+                Transform::translate(50.0, 40.0),
+                1,
+            ),
+            region(
+                SINK_C,
+                HitTestFlags::MINE.union(HitTestFlags::ASK),
+                RectF::new(0.0, 0.0, 60.0, 60.0),
+                Transform::translate(20.0, 10.0),
+                0,
+            ),
+        ]);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot);
+        let t0 = Instant::now();
+
+        // Event 0: MouseDown over C triggers ASK to A.
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_down(80.0, 60.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        assert_eq!(
+            host.sent_hit_tests,
+            vec![(ROOT_A, 1, PointF::new(80.0, 60.0))]
+        );
+        assert!(host.sent_input.is_empty());
+        assert_eq!(router.input_in_flight(), 1);
+
+        // While ASK is pending: 2 MouseMoves with same buttons/modifiers coalesce (second replaces first and posts 1 ack),
+        // followed by a MouseUp.
+        router.forward_input_event(
+            &mut host,
+            InputEvent::MouseMove {
+                x: 82.0,
+                y: 61.0,
+                buttons: 1,
+                modifiers: Modifiers::NONE,
+            },
+            t0,
+        );
+        router.forward_input_event(
+            &mut host,
+            InputEvent::MouseMove {
+                x: 90.0,
+                y: 65.0,
+                buttons: 1,
+                modifiers: Modifiers::NONE,
+            },
+            t0,
+        );
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_up(90.0, 65.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        // 1 move was coalesced and acked immediately; 3 remain queued (down, coalesced move, up).
+        assert_eq!(host.posted_acks, vec![(None, false)]);
+        assert_eq!(router.input_in_flight(), 3);
+
+        // A replies Remote(B) at (30, 20) -> B's child C has ASK, so router sends HitTestAt to B!
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            1,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: PointF::new(30.0, 20.0),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_hit_tests,
+            vec![
+                (ROOT_A, 1, PointF::new(80.0, 60.0)),
+                (ROOT_B, 2, PointF::new(30.0, 20.0)),
+            ]
+        );
+        assert!(host.sent_input.is_empty());
+
+        // B replies Remote(C) at (10, 10) -> dispatches MouseDown to C (capturing C!),
+        // then immediately drains coalesced MouseMove and MouseUp straight to C via capture!
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_B,
+            2,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_C,
+                point: PointF::new(10.0, 10.0),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![
+                (
+                    ROOT_C,
+                    InputEvent::mouse_down(10.0, 10.0, MouseButton::Left, Modifiers::NONE)
+                ),
+                (
+                    ROOT_C,
+                    InputEvent::MouseMove {
+                        x: 20.0,
+                        y: 15.0,
+                        buttons: 1,
+                        modifiers: Modifiers::NONE,
+                    }
+                ),
+                (
+                    ROOT_C,
+                    InputEvent::mouse_up(20.0, 15.0, MouseButton::Left, Modifiers::NONE)
+                ),
+            ]
+        );
+        assert_eq!(router.input_in_flight(), 3);
+    }
+
+    #[test]
+    fn ask_timeout_falls_back_only_when_configured() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE.union(HitTestFlags::ASK)));
+        let t0 = Instant::now();
+
+        // Disabled by default (headless/automation): never times out.
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 60.0), t0);
+        router.tick_timeout(&mut host, t0 + Duration::from_secs(10));
+        assert!(host.sent_input.is_empty());
+
+        // Enable 200ms interactive timeout: below 200ms stays waiting, at 200ms falls back to A.
+        router.set_ask_timeout(Some(INTERACTIVE_ASK_TIMEOUT));
+        router.tick_timeout(&mut host, t0 + Duration::from_millis(199));
+        assert!(host.sent_input.is_empty());
+
+        router.tick_timeout(&mut host, t0 + Duration::from_millis(200));
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_A, InputEvent::mouse_move(70.0, 60.0))]
+        );
+    }
+
+    #[test]
+    fn ack_validation_suppresses_child_frame_tokens_and_drains_on_crash() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE));
+        let t0 = Instant::now();
+
+        // Unsolicited ack from B is ignored.
+        router.on_input_event_ack(&mut host, ROOT_B, Some(99));
+        assert!(host.posted_acks.is_empty());
+
+        // Send wheel to A and wheel to B.
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(10.0, 10.0, ScrollDelta::Pixels { x: 0.0, y: 10.0 }),
+            t0,
+        );
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(70.0, 60.0, ScrollDelta::Pixels { x: 0.0, y: 10.0 }),
+            t0,
+        );
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_down(70.0, 60.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        assert_eq!(router.input_in_flight(), 3);
+
+        // Main root ack preserves frame_token; child root ack suppresses frame_token.
+        router.on_input_event_ack(&mut host, ROOT_A, Some(42));
+        router.on_input_event_ack(&mut host, ROOT_B, Some(77));
+        assert_eq!(host.posted_acks, vec![(Some(42), false), (None, false)]);
+        assert_eq!(router.input_in_flight(), 1);
+
+        // Child B crashes with 1 event still in flight and mouse_capture active:
+        // capture clears and remaining in-flight event drains immediately!
+        host.kill_root(ROOT_B);
+        router.on_local_root_gone(&mut host, ROOT_B, t0);
+        assert_eq!(router.input_in_flight(), 0);
+        assert!(router.mouse_capture.is_none());
+        assert_eq!(
+            host.posted_acks,
+            vec![(Some(42), false), (None, false), (None, false)]
+        );
+    }
+
+    #[test]
+    fn child_crash_during_pending_ask_drops_head_and_replays_remaining() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_root(ROOT_C, SINK_C);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+
+        let snapshot: Arc<[AggregatedHitTestRegion]> = Arc::from([
+            region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 400.0, 300.0),
+                Transform::IDENTITY,
+                2,
+            ),
+            region(
+                SINK_B,
+                HitTestFlags::MINE.union(HitTestFlags::ASK),
+                RectF::new(0.0, 0.0, 100.0, 100.0),
+                Transform::translate(50.0, 40.0),
+                1,
+            ),
+            region(
+                SINK_C,
+                HitTestFlags::MINE.union(HitTestFlags::ASK),
+                RectF::new(0.0, 0.0, 40.0, 40.0),
+                Transform::translate(10.0, 10.0),
+                0,
+            ),
+        ]);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot);
+        let t0 = Instant::now();
+
+        // Start ASK on A, enqueue a second move over A (10, 10), resolve A -> B (now ASK is on B).
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 60.0), t0);
+        router.forward_input_event(&mut host, InputEvent::mouse_move(10.0, 10.0), t0);
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            1,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: PointF::new(20.0, 20.0),
+            },
+            t0,
+        );
+        assert_eq!(host.sent_hit_tests.len(), 2);
+        assert_eq!(host.sent_hit_tests[1].0, ROOT_B);
+
+        // B crashes while HitTestAt is in flight: head event is acked/dropped, queued move (10, 10) routes to A!
+        host.kill_root(ROOT_B);
+        router.on_local_root_gone(&mut host, ROOT_B, t0);
+        assert_eq!(host.posted_acks, vec![(None, false)]);
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_A, InputEvent::mouse_move(10.0, 10.0))]
+        );
+        assert_eq!(router.input_in_flight(), 1);
+    }
+
+    #[test]
+    fn ask_rejects_stale_spoofed_and_cyclic_replies_and_preserves_pointer_left_order() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE.union(HitTestFlags::ASK)));
+        let t0 = Instant::now();
+
+        // Trigger ASK on A and immediately call pointer_left() while ASK is in flight.
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 60.0), t0);
+        router.pointer_left(&mut host);
+        assert_eq!(host.sent_hit_tests.len(), 1);
+        assert!(host.sent_input.is_empty());
+
+        // Stale request_id and wrong sender are ignored.
+        router.on_hit_test_result(&mut host, ROOT_A, 999, RemoteHitTestResult::Local, t0);
+        router.on_hit_test_result(&mut host, ROOT_B, 1, RemoteHitTestResult::Local, t0);
+        assert!(host.sent_input.is_empty());
+
+        // Valid reply Remote(B) dispatches move to B, then queued SyntheticLeave sends MouseLeave to B in FIFO order!
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            1,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: PointF::new(20.0, 20.0),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![
+                (ROOT_B, InputEvent::mouse_move(20.0, 20.0)),
+                (ROOT_B, InputEvent::MouseLeave),
+            ]
+        );
+        assert_eq!(router.input_in_flight(), 2);
+
+        // Spoofed/unknown remote token falls back safely to queried root A.
+        host.sent_input.clear();
+        host.sent_hit_tests.clear();
+        router.forward_input_event(&mut host, InputEvent::mouse_move(75.0, 65.0), t0);
+        let req_id = host.sent_hit_tests[0].1;
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            req_id,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_C,
+                point: PointF::new(5.0, 5.0),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_A, InputEvent::mouse_move(75.0, 65.0))]
+        );
+
+        // Local reply dispatches to queried root A.
+        host.sent_input.clear();
+        host.sent_hit_tests.clear();
+        router.forward_input_event(&mut host, InputEvent::mouse_move(76.0, 66.0), t0);
+        let req_id = host.sent_hit_tests[0].1;
+        router.on_hit_test_result(&mut host, ROOT_A, req_id, RemoteHitTestResult::Local, t0);
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_A, InputEvent::mouse_move(76.0, 66.0))]
+        );
+    }
+
+    #[test]
+    fn cursor_manager_separates_same_process_local_roots_and_all_gone_drains() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_root(ROOT_C, SINK_C);
+
+        // A1 (outer) -> B -> A2 (inner, distinct LocalFrameToken ROOT_C)
+        let snapshot: Arc<[AggregatedHitTestRegion]> = Arc::from([
+            region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 400.0, 300.0),
+                Transform::IDENTITY,
+                2,
+            ),
+            region(
+                SINK_B,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 200.0, 200.0),
+                Transform::translate(50.0, 50.0),
+                1,
+            ),
+            region(
+                SINK_C,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 80.0, 80.0),
+                Transform::translate(20.0, 20.0),
+                0,
+            ),
+        ]);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot);
+        let t0 = Instant::now();
+
+        router.on_set_cursor(ROOT_A, CursorType::Hand);
+        router.on_set_cursor(ROOT_B, CursorType::IBeam);
+        router.on_set_cursor(ROOT_C, CursorType::Cross);
+
+        router.forward_input_event(&mut host, InputEvent::mouse_move(10.0, 10.0), t0);
+        assert_eq!(router.cursor(ROOT_A), CursorType::Hand);
+
+        router.forward_input_event(&mut host, InputEvent::mouse_move(60.0, 60.0), t0);
+        assert_eq!(router.cursor(ROOT_A), CursorType::IBeam);
+
+        router.forward_input_event(&mut host, InputEvent::mouse_move(90.0, 90.0), t0);
+        assert_eq!(router.cursor(ROOT_A), CursorType::Cross);
+
+        // Returning to outer A1 restores Hand (not inner A2's Cross).
+        router.forward_input_event(&mut host, InputEvent::mouse_move(10.0, 10.0), t0);
+        assert_eq!(router.cursor(ROOT_A), CursorType::Hand);
+        assert!(router.input_in_flight() > 0);
+
+        // Whole-tab crash/swap drains every in-flight event and resets cursor to default Pointer.
+        let before = router.input_in_flight() as usize;
+        host.posted_acks.clear();
+        router.on_all_local_roots_gone(&mut host);
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(host.posted_acks.len(), before);
+        assert_eq!(router.cursor(ROOT_A), CursorType::Pointer);
+    }
+}

@@ -2630,6 +2630,10 @@ impl ActiveRoot<'_> {
                 buttons,
                 modifiers,
             ),
+            InputEvent::MouseLeave => {
+                self.handle_mouse_leave();
+                return;
+            }
             InputEvent::MouseWheel { .. } | InputEvent::Key(_) => return,
         };
         // A press on the page closes the popup (the browser hands it on
@@ -2663,6 +2667,84 @@ impl ActiveRoot<'_> {
         self.set_cursor(cursor_type(cursor));
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
+    }
+
+    /// Handles `InputEvent::MouseLeave`: clears `under_mouse_pre_paints` so
+    /// subsequent layout/animation updates never resurrect `:hover` or emit
+    /// stale cursors, then dispatches `mouseout`/`mouseleave` in the DOM.
+    fn handle_mouse_leave(&mut self) {
+        self.root.under_mouse_pre_paints = None;
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        let Some(mut lr) = engine.local_root(root) else {
+            return;
+        };
+        lr.mouse_leave();
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
+    /// Performs an exact main-thread hit test (`RendererMsg::HitTestAt`) at
+    /// `point` (viewport CSS px) and replies with `RendererHostMsg::HitTestResult`.
+    pub(super) fn run_hit_test_at(&mut self, request_id: u64, point: PointF) {
+        let result = self.hit_test_remote_at(point);
+        let _ = self
+            .root
+            .to_browser
+            .send(RendererHostMsg::HitTestResult { request_id, result });
+    }
+
+    fn hit_test_remote_at(&mut self, point: PointF) -> protocol::renderer::RemoteHitTestResult {
+        use protocol::renderer::RemoteHitTestResult;
+
+        if !(point.x.is_finite() && point.y.is_finite()) {
+            return RemoteHitTestResult::Local;
+        }
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return RemoteHitTestResult::Local;
+        };
+        let remotes: Vec<_> = engine
+            .remote_frames_of_local_root(root)
+            .into_iter()
+            .filter(|rf| !rf.crashed && rf.surface_id.is_some())
+            .collect();
+        if remotes.is_empty() {
+            return RemoteHitTestResult::Local;
+        }
+        let owners: gfx::NodeIdHashSet = remotes.iter().map(|rf| rf.owner).collect();
+        let Some(mut lr) = engine.local_root(root) else {
+            return RemoteHitTestResult::Local;
+        };
+        let (dom, layout) = lr.dom_and_layout();
+        let Some(layout) = layout else {
+            return RemoteHitTestResult::Local;
+        };
+        let hit = dom.read(|cx| {
+            layout.update_style_and_layout(cx);
+            let frame = layout
+                .as_any_mut()
+                .downcast_mut::<crate::frame_view::Frame>()?;
+            let viewport = crate::frame_view::Frame::viewport_size(frame);
+            if !((0.0..viewport.width).contains(&point.x)
+                && (0.0..viewport.height).contains(&point.y))
+            {
+                return None;
+            }
+            frame.hit_test_remote_frame(point, &owners)
+        });
+        let Some((owner, child_point)) = hit else {
+            return RemoteHitTestResult::Local;
+        };
+        remotes
+            .into_iter()
+            .find(|rf| rf.owner == owner)
+            .map_or(RemoteHitTestResult::Local, |rf| {
+                RemoteHitTestResult::Remote {
+                    remote: rf.token,
+                    point: child_point,
+                }
+            })
     }
 
     /// What is under the pointer was just found, as the top-level view is

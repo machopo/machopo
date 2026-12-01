@@ -1386,7 +1386,10 @@ impl AutomationSession {
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::FirstFrame(_)
             | ContentsEvent::FrameTokenChanged(_, _)
-            | ContentsEvent::VisualStateReady { .. } => {}
+            | ContentsEvent::VisualStateReady { .. }
+            | ContentsEvent::InputEventAck { .. }
+            | ContentsEvent::IdleFrameReady { .. }
+            | ContentsEvent::HitTestRegions(_) => {}
             // The main frame's as the session sees its loader change
             // (`changes`), in order with what started it.
             ContentsEvent::NavigationStarted(started) if started.main_frame => {}

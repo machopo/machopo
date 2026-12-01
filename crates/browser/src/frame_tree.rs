@@ -729,6 +729,90 @@ impl FrameTree {
         roots
     }
 
+    /// Every non-crashed `current` local root in this tree (excluding
+    /// uncommitted speculative hosts).
+    pub(crate) fn live_current_local_roots(&self) -> Vec<FrameHost> {
+        self.all_nodes()
+            .filter(|(_, node)| node.current.is_local_root() && !node.current.crashed)
+            .map(|(_, node)| node.current.clone())
+            .collect()
+    }
+
+    /// Returns the live `current` [`FrameHost`] for `local_root`, if it is a
+    /// non-crashed local root in this tree.
+    pub(crate) fn live_local_root_host(&self, local_root: LocalFrameToken) -> Option<&FrameHost> {
+        let node_id = *self.by_local.get(&local_root)?;
+        let node = self.node(node_id)?;
+        (node.current.local_token == local_root
+            && node.current.is_local_root()
+            && !node.current.crashed)
+            .then_some(&node.current)
+    }
+
+    /// Maps a Viz `FrameSinkId` to its owning live `current` local root.
+    pub(crate) fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken> {
+        self.all_nodes().find_map(|(_, node)| {
+            (node.current.is_local_root()
+                && !node.current.crashed
+                && node.current.frame_sink_id == Some(sink))
+            .then_some(node.current.local_root)
+        })
+    }
+
+    /// Resolves `remote` reported by `parent_local_root` (e.g. from
+    /// `RendererHostMsg::HitTestResult`) to the child's live local root,
+    /// verifying that `parent_local_root` actually hosts the child's parent
+    /// frame (blocking cross-local-root token spoofing).
+    pub(crate) fn remote_child_local_root(
+        &self,
+        parent_local_root: LocalFrameToken,
+        remote: RemoteFrameToken,
+    ) -> Option<LocalFrameToken> {
+        let parent_renderer = self.live_local_root_host(parent_local_root)?.renderer_id();
+        let child_id = self.node_of_remote(parent_renderer, remote)?;
+        let child = self.node(child_id)?;
+        let owner_parent = self.node(child.parent?)?;
+        if owner_parent.current.local_root != parent_local_root || owner_parent.current.crashed {
+            return None;
+        }
+        (child.current.is_local_root() && !child.current.crashed)
+            .then_some(child.current.local_root)
+    }
+
+    /// Resolves the sending local root for a message from `renderer`. When
+    /// `routed_root` is provided, verifies it is a live current local root
+    /// owned by `renderer`. When `None` (direct single-root callers), falls
+    /// back to the main local root if owned by `renderer`, or the unique live
+    /// local root owned by `renderer`.
+    pub(crate) fn resolve_sender_local_root(
+        &self,
+        renderer: RendererId,
+        routed_root: Option<LocalFrameToken>,
+    ) -> Option<LocalFrameToken> {
+        if let Some(root) = routed_root {
+            return self
+                .live_local_root_host(root)
+                .filter(|host| host.renderer_id() == renderer)
+                .map(|host| host.local_root);
+        }
+        if !self.root_host().crashed && self.root_host().renderer_id() == renderer {
+            return Some(self.root_local_token());
+        }
+        let mut found = None;
+        for (_, node) in self.all_nodes() {
+            if node.current.is_local_root()
+                && !node.current.crashed
+                && node.current.renderer_id() == renderer
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(node.current.local_root);
+            }
+        }
+        found
+    }
+
     /// Looks up `local` verifying that `renderer` owns that local frame (or
     /// owned it before a recent `SwapLocalToRemote`). Returns `None` if the
     /// token is unknown or belongs to a different renderer (spoofing).

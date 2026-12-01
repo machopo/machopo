@@ -1002,6 +1002,13 @@ impl ScriptEngine for WasmEngine {
         cursor
     }
 
+    fn local_root_mouse_leave(&mut self, root: FrameId) {
+        let _ = self.with_event_handler(root, |host, handler, document| {
+            handler.mouse_leave(host, document);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     fn local_root_handle_wheel(&mut self, root: FrameId, input: &dom_api::WheelInput) -> bool {
         let Some(not_canceled) = self.with_event_handler(root, |host, handler, document| {
             handler.handle_wheel(host, document, input)

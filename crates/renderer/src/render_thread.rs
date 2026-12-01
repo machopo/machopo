@@ -2148,6 +2148,11 @@ impl RenderThread {
                     active.send_harness_results();
                 }
             }
+            RendererMsg::HitTestAt { request_id, point } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.run_hit_test_at(request_id, point);
+                }
+            }
             // The sender puts it aside for the call waiting for it.
             RendererMsg::StorageAreaOpened { .. }
             | RendererMsg::Cookies { .. }
@@ -2751,7 +2756,7 @@ impl ActiveRoot<'_> {
         // Chrome with `--allow-pre-commit-input`): its input is meant for
         // the document it found loaded, which may not be drawn yet.
         let stale = (document.is_none() || document != current) && !self.thread.automation;
-        if stale && !matches!(event, InputEvent::MouseMove { .. }) {
+        if stale && !matches!(event, InputEvent::MouseMove { .. } | InputEvent::MouseLeave) {
             self.dispatch_mouse_move();
             tracing::debug!(
                 ?event,
@@ -3412,6 +3417,7 @@ mod tests {
         ) -> Option<dom_api::CursorKeyword> {
             None
         }
+        fn local_root_mouse_leave(&mut self, _: dom_api::FrameId) {}
         fn local_root_handle_wheel(
             &mut self,
             _: dom_api::FrameId,

@@ -1562,3 +1562,1012 @@ fn oopif_automation_pipe_capture_screenshot_multi_process() {
     );
     assert!(browser.end().success());
 }
+
+/// Real multi-process fast-path OOPIF pointer routing:
+/// - Border + padding hits stay in parent A; content box hits route to B with
+///   exact local coordinates at both 1x and 2x HiDPI.
+/// - Clean CSS transform (`translate + scale(2) + rotate(45deg)`) inversely
+///   maps tab coordinates into B's local CSS space.
+/// - `opacity: 0` OOPIF still intercepts hits (no pass-through to parent).
+/// - `pointer-events: none` OOPIF passes hits straight through to parent.
+#[test]
+fn oopif_input_fast_path_click_border_padding_transform_opacity_zero_and_pointer_events_none_multi_process()
+ {
+    use protocol::input::{InputEvent, Modifiers, MouseButton};
+
+    let click = |x: f32, y: f32| {
+        [
+            InputEvent::mouse_move(x, y),
+            InputEvent::mouse_down(x, y, MouseButton::Left, Modifiers::NONE),
+            InputEvent::mouse_up(x, y, MouseButton::Left, Modifiers::NONE),
+        ]
+    };
+
+    // Part 1: border + padding + content box at 1x and 2x HiDPI.
+    let srv_b1 = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 200, 0); }</style>\
+             <script>document.addEventListener('click', e => {\
+               const ok = Math.abs(e.clientX - 40) <= 2 && Math.abs(e.clientY - 30) <= 2;\
+               document.body.style.background = ok ? 'rgb(0, 200, 200)' : 'rgb(255, 0, 255)';\
+             });</script>",
+        ),
+    )]);
+    let b1_url = srv_b1.url_for_host("b.test", "/");
+    let srv_a1 = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(255, 255, 255); }}\
+                 #badge {{ position: absolute; left: 0; top: 0; width: 16px; height: 16px; background: rgb(128, 128, 128); }}</style>\
+                 <div id='badge'></div>\
+                 <iframe style='display: block; position: absolute; left: 20px; top: 20px; \
+                 border: 10px solid rgb(0, 0, 255); padding: 10px; background: rgb(255, 255, 0); \
+                 width: 120px; height: 80px; box-sizing: content-box;' src='{b1_url}'></iframe>\
+                 <script>document.addEventListener('click', () => {{\
+                   document.getElementById('badge').style.background = 'rgb(200, 0, 0)';\
+                 }});</script>"
+            ),
+        ),
+    )]);
+    let a1_url = srv_a1.url_for_host("a.test", "/");
+
+    // Clicking border (25, 25) and padding (35, 35) hits parent A, not child B.
+    for (label, pt) in [("border", (25.0, 25.0)), ("padding", (35.0, 35.0))] {
+        let frame = shell::headless::render_site_per_process_after_input(
+            &a1_url,
+            Size::new(300, 200),
+            1.0,
+            true,
+            &click(pt.0, pt.1),
+            site_network(),
+            Some(multi_process()),
+        )
+        .expect("headless renders after border/padding click");
+        assert_eq!(
+            frame_pixel(&frame, 8, 8),
+            [200, 0, 0, 255],
+            "{label} click hits parent A"
+        );
+        assert_eq!(
+            frame_pixel(&frame, 80, 70),
+            [0, 200, 0, 255],
+            "{label} click does not hit child B"
+        );
+    }
+
+    // Clicking content box (80, 70) -> child local (40, 30) at both 1x and 2x HiDPI.
+    for scale in [1.0_f32, 2.0_f32] {
+        let physical = Size::new((300.0 * scale) as u32, (200.0 * scale) as u32);
+        let frame = shell::headless::render_site_per_process_after_input(
+            &a1_url,
+            physical,
+            scale,
+            true,
+            &click(80.0, 70.0),
+            site_network(),
+            Some(multi_process()),
+        )
+        .expect("headless renders after OOPIF content click");
+        let px = |cx: f32, cy: f32| frame_pixel(&frame, (cx * scale) as u32, (cy * scale) as u32);
+        assert_eq!(
+            px(8.0, 8.0),
+            [128, 128, 128, 255],
+            "parent badge untouched @{scale}x"
+        );
+        assert_eq!(
+            px(80.0, 70.0),
+            [0, 200, 200, 255],
+            "child B received exact local (40, 30) click @{scale}x"
+        );
+    }
+
+    // Part 2: clean transform scale(2) rotate(45deg), opacity: 0, pointer-events: none.
+    let srv_b2 = server(&[
+        (
+            "/rot",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 120, 0); }</style>\
+                 <script>document.addEventListener('click', e => {\
+                   const ok = Math.abs(e.clientX - 25) <= 2 && Math.abs(e.clientY - 25) <= 2;\
+                   document.body.style.background = ok ? 'rgb(0, 240, 0)' : 'rgb(255, 0, 255)';\
+                 });</script>",
+            ),
+        ),
+        (
+            "/op0",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 0, 255); }</style>\
+                 <script>document.addEventListener('click', () => { fetch('/hit-op0'); });</script>",
+            ),
+        ),
+        ("/hit-op0", Route::ok("text/plain", "ok")),
+        (
+            "/none",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: transparent; }</style>\
+                 <script>document.addEventListener('click', () => { document.body.style.background = 'rgb(255, 0, 0)'; });</script>",
+            ),
+        ),
+    ]);
+    let rot_url = srv_b2.url_for_host("b.test", "/rot");
+    let op0_url = srv_b2.url_for_host("b.test", "/op0");
+    let none_url = srv_b2.url_for_host("b.test", "/none");
+    let srv_a2 = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(255, 255, 255); }}</style>\
+                 <iframe style='position: absolute; left: 40px; top: 40px; width: 50px; height: 50px; border: 0; \
+                   transform-origin: 0 0; transform: translate(60px, 20px) scale(2) rotate(45deg);' src='{rot_url}'></iframe>\
+                 <div id='under-op0' style='position: absolute; left: 220px; top: 20px; width: 80px; height: 80px; background: rgb(240, 240, 240);'></div>\
+                 <iframe style='position: absolute; left: 220px; top: 20px; width: 80px; height: 80px; border: 0; opacity: 0;' src='{op0_url}'></iframe>\
+                 <div id='under-none' style='position: absolute; left: 220px; top: 140px; width: 80px; height: 80px; background: rgb(100, 100, 100);'></div>\
+                 <iframe style='position: absolute; left: 220px; top: 140px; width: 80px; height: 80px; border: 0; pointer-events: none;' src='{none_url}'></iframe>\
+                 <script>\
+                   document.getElementById('under-op0').addEventListener('click', e => {{ e.target.style.background = 'rgb(255, 0, 0)'; }});\
+                   document.getElementById('under-none').addEventListener('click', e => {{ e.target.style.background = 'rgb(240, 220, 0)'; }});\
+                 </script>"
+            ),
+        ),
+    )]);
+    let a2_url = srv_a2.url_for_host("a.test", "/");
+
+    let mut inputs = Vec::new();
+    // Transformed center of `rot` is (100, 130.71).
+    inputs.extend(click(100.0, 131.0));
+    // Over `opacity: 0` iframe -> hits b.test/op0, NOT #under-op0.
+    inputs.extend(click(260.0, 60.0));
+    // Over `pointer-events: none` iframe -> passes through to #under-none.
+    inputs.extend(click(260.0, 180.0));
+
+    let frame = shell::headless::render_site_per_process_after_input(
+        &a2_url,
+        Size::new(400, 300),
+        1.0,
+        true,
+        &inputs,
+        site_network(),
+        Some(multi_process()),
+    )
+    .expect("headless renders transformed + opacity:0 + pointer-events:none clicks");
+
+    assert_eq!(
+        frame_pixel(&frame, 100, 131),
+        [0, 240, 0, 255],
+        "rotated+scaled OOPIF received inverse-mapped (25, 25) click"
+    );
+    assert_eq!(
+        frame_pixel(&frame, 260, 60),
+        [240, 240, 240, 255],
+        "opacity:0 OOPIF intercepted click without leaking to parent"
+    );
+    assert_eq!(
+        frame_pixel(&frame, 260, 180),
+        [240, 220, 0, 255],
+        "pointer-events:none OOPIF passed click through to parent"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv_b2.requests().iter().any(|r| r.target == "/hit-op0") {
+        assert!(
+            Instant::now() < deadline,
+            "opacity:0 OOPIF must have received click and fetched /hit-op0"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Async `ASK` exact hit testing:
+/// - Transparent backgroundless `<div>` overlapping left half of an OOPIF.
+/// - `<iframe style="border-radius: 50%">` without `overflow: hidden`.
+/// - `<iframe style="clip-path: polygon(...)">`.
+fn run_oopif_input_ask_exact_overlay_border_radius_and_clip_path(launcher: RendererLauncher) {
+    use protocol::input::{InputEvent, Modifiers, MouseButton};
+
+    let click = |x: f32, y: f32| {
+        [
+            InputEvent::mouse_move(x, y),
+            InputEvent::mouse_down(x, y, MouseButton::Left, Modifiers::NONE),
+            InputEvent::mouse_up(x, y, MouseButton::Left, Modifiers::NONE),
+        ]
+    };
+
+    let child_page = |hit_color: &str| {
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; width: 100%; height: 100%; background: rgb(0, 180, 0); }}</style>\
+                 <script>document.addEventListener('click', () => {{ document.body.style.background = '{hit_color}'; }});</script>"
+            ),
+        )
+    };
+    let srv_b = server(&[
+        ("/1", child_page("rgb(0, 0, 220)")),
+        ("/2", child_page("rgb(0, 200, 200)")),
+        ("/3", child_page("rgb(200, 0, 200)")),
+    ]);
+    let b1 = srv_b.url_for_host("b.test", "/1");
+    let b2 = srv_b.url_for_host("b.test", "/2");
+    let b3 = srv_b.url_for_host("b.test", "/3");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; width: 100%; height: 100%; background: rgb(255, 255, 255); }}\
+                 .badge {{ position: absolute; top: 0; width: 16px; height: 16px; background: rgb(128, 128, 128); }}</style>\
+                 <div id='b1' class='badge' style='left: 0'></div>\
+                 <div id='b2' class='badge' style='left: 20px'></div>\
+                 <iframe style='position: absolute; left: 20px; top: 40px; width: 100px; height: 100px; border: 0;' src='{b1}'></iframe>\
+                 <div id='ov' style='position: absolute; left: 20px; top: 40px; width: 50px; height: 100px;'></div>\
+                 <iframe style='position: absolute; left: 150px; top: 40px; width: 100px; height: 100px; border: 0; border-radius: 50%;' src='{b2}'></iframe>\
+                 <iframe style='position: absolute; left: 280px; top: 40px; width: 100px; height: 100px; border: 0; clip-path: polygon(50% 0%, 100% 100%, 0% 100%);' src='{b3}'></iframe>\
+                 <script>\
+                   document.getElementById('ov').addEventListener('click', e => {{ e.stopPropagation(); document.getElementById('b1').style.background = 'rgb(220, 0, 0)'; }});\
+                   document.addEventListener('click', () => {{ document.getElementById('b2').style.background = 'rgb(220, 0, 0)'; }});\
+                 </script>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    // Case 1: clicks on transparent overlay, clipped border-radius corner, and clipped polygon corner all stay in parent A.
+    let mut miss_inputs = Vec::new();
+    miss_inputs.extend(click(40.0, 90.0)); // transparent overlay over left half of if1
+    miss_inputs.extend(click(155.0, 45.0)); // rounded-off top-left corner of if2
+    miss_inputs.extend(click(290.0, 50.0)); // outside triangle polygon of if3
+    let miss_frame = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(420, 200),
+        1.0,
+        true,
+        &miss_inputs,
+        site_network(),
+        Some(launcher.clone()),
+    )
+    .expect("ASK miss cases render");
+    assert_eq!(
+        frame_pixel(&miss_frame, 8, 8),
+        [220, 0, 0, 255],
+        "transparent overlay hit A"
+    );
+    assert_eq!(
+        frame_pixel(&miss_frame, 28, 8),
+        [220, 0, 0, 255],
+        "clipped corners hit A"
+    );
+    assert_eq!(
+        frame_pixel(&miss_frame, 95, 90),
+        [0, 180, 0, 255],
+        "if1 stayed green"
+    );
+    assert_eq!(
+        frame_pixel(&miss_frame, 200, 90),
+        [0, 180, 0, 255],
+        "if2 stayed green"
+    );
+    assert_eq!(
+        frame_pixel(&miss_frame, 330, 120),
+        [0, 180, 0, 255],
+        "if3 stayed green"
+    );
+
+    // Case 2: clicks on uncovered right half of if1, center of border-radius circle, and inside polygon hit OOPIFs!
+    let mut hit_inputs = Vec::new();
+    hit_inputs.extend(click(95.0, 90.0)); // uncovered right half of if1
+    hit_inputs.extend(click(200.0, 90.0)); // center of border-radius circle if2
+    hit_inputs.extend(click(330.0, 120.0)); // inside triangle polygon if3
+    let hit_frame = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(420, 200),
+        1.0,
+        true,
+        &hit_inputs,
+        site_network(),
+        Some(launcher),
+    )
+    .expect("ASK hit cases render");
+    assert_eq!(
+        frame_pixel(&hit_frame, 8, 8),
+        [128, 128, 128, 255],
+        "overlay not hit"
+    );
+    assert_eq!(
+        frame_pixel(&hit_frame, 28, 8),
+        [128, 128, 128, 255],
+        "parent not hit"
+    );
+    assert_eq!(
+        frame_pixel(&hit_frame, 95, 90),
+        [0, 0, 220, 255],
+        "if1 resolved Remote and turned blue"
+    );
+    assert_eq!(
+        frame_pixel(&hit_frame, 200, 90),
+        [0, 200, 200, 255],
+        "if2 resolved Remote and turned cyan"
+    );
+    assert_eq!(
+        frame_pixel(&hit_frame, 330, 120),
+        [200, 0, 200, 255],
+        "if3 resolved Remote and turned magenta"
+    );
+}
+
+#[test]
+fn oopif_input_ask_exact_overlay_border_radius_and_clip_path_in_process() {
+    run_oopif_input_ask_exact_overlay_border_radius_and_clip_path(in_process());
+}
+
+#[test]
+fn oopif_input_ask_exact_overlay_border_radius_and_clip_path_multi_process() {
+    run_oopif_input_ask_exact_overlay_border_radius_and_clip_path(multi_process());
+}
+
+/// Synthetic `MouseLeave`:
+/// - Moving A -> B clears `:hover` and fires `mouseleave` in A.
+/// - Moving B -> A clears `:hover`, `last_mouse`, and `under_mouse_pre_paints`
+///   in B so subsequent layout mutations inside B do NOT resurrect `:hover`.
+fn run_oopif_input_mouse_leave_clears_hover_and_blocks_recompute_resurrection(
+    launcher: RendererLauncher,
+) {
+    use protocol::input::InputEvent;
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>\
+             html, body { margin: 0; width: 100%; height: 100%; }\
+             #bbox { position: absolute; left: 0; top: 0; width: 120px; height: 90px; background: rgb(0, 160, 0); }\
+             #bbox:hover { background: rgb(0, 220, 220); }\
+             #bleave { position: absolute; left: 0; top: 90px; width: 120px; height: 30px; background: rgb(60, 60, 60); }\
+             #spacer { height: 0px; }\
+             </style>\
+             <div id='bbox'></div><div id='bleave'></div><div id='spacer'></div>\
+             <script>\
+               document.getElementById('bbox').addEventListener('mouseleave', () => {\
+                 document.getElementById('bleave').style.background = 'rgb(200, 0, 200)';\
+                 requestAnimationFrame(() => { document.getElementById('spacer').style.height = '20px'; });\
+               });\
+             </script>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>\
+                 html, body {{ margin: 0; background: rgb(255, 255, 255); }}\
+                 #abox {{ position: absolute; left: 10px; top: 10px; width: 80px; height: 80px; background: rgb(100, 100, 100); }}\
+                 #abox:hover {{ background: rgb(240, 220, 0); }}\
+                 #aleave {{ position: absolute; left: 10px; top: 100px; width: 80px; height: 30px; background: rgb(60, 60, 60); }}\
+                 </style>\
+                 <div id='abox'></div><div id='aleave'></div>\
+                 <iframe style='position: absolute; left: 120px; top: 10px; width: 120px; height: 120px; border: 0;' src='{b_url}'></iframe>\
+                 <script>\
+                   document.getElementById('abox').addEventListener('mouseleave', () => {{\
+                     document.getElementById('aleave').style.background = 'rgb(0, 0, 220)';\
+                   }});\
+                 </script>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    // Sequence 1: A -> B clears A's :hover and fires mouseleave on A, hovers B.
+    let a_to_b = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 180),
+        1.0,
+        true,
+        &[
+            InputEvent::mouse_move(50.0, 50.0),
+            InputEvent::mouse_move(160.0, 50.0),
+        ],
+        site_network(),
+        Some(launcher.clone()),
+    )
+    .expect("A -> B hover transition renders");
+    assert_eq!(
+        frame_pixel(&a_to_b, 50, 50),
+        [100, 100, 100, 255],
+        "A :hover cleared"
+    );
+    assert_eq!(
+        frame_pixel(&a_to_b, 50, 115),
+        [0, 0, 220, 255],
+        "A fired mouseleave"
+    );
+    assert_eq!(
+        frame_pixel(&a_to_b, 160, 50),
+        [0, 220, 220, 255],
+        "B :hover active"
+    );
+
+    // Sequence 2: B -> A clears B's :hover even after B's rAF layout mutation runs recompute_under_mouse.
+    let b_to_a = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 180),
+        1.0,
+        true,
+        &[
+            InputEvent::mouse_move(160.0, 50.0),
+            InputEvent::mouse_move(50.0, 50.0),
+        ],
+        site_network(),
+        Some(launcher),
+    )
+    .expect("B -> A hover transition renders");
+    assert_eq!(
+        frame_pixel(&b_to_a, 160, 50),
+        [0, 160, 0, 255],
+        "B :hover stayed cleared after rAF relayout"
+    );
+    assert_eq!(
+        frame_pixel(&b_to_a, 160, 115),
+        [200, 0, 200, 255],
+        "B fired mouseleave"
+    );
+    assert_eq!(
+        frame_pixel(&b_to_a, 50, 50),
+        [240, 220, 0, 255],
+        "A :hover active"
+    );
+}
+
+#[test]
+fn oopif_input_mouse_leave_clears_hover_and_blocks_recompute_resurrection_in_process() {
+    run_oopif_input_mouse_leave_clears_hover_and_blocks_recompute_resurrection(in_process());
+}
+
+#[test]
+fn oopif_input_mouse_leave_clears_hover_and_blocks_recompute_resurrection_multi_process() {
+    run_oopif_input_mouse_leave_clears_hover_and_blocks_recompute_resurrection(multi_process());
+}
+
+/// Pointer capture across OOPIF boundaries for both primary and non-primary
+/// mouse buttons: `MouseDown` inside B captures drags and `MouseUp` outside
+/// B's viewport without leaking to parent A.
+fn run_oopif_input_pointer_capture_drag_out_of_iframe(launcher: RendererLauncher) {
+    use protocol::input::{InputEvent, Modifiers, MouseButton};
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 180, 0); }</style>\
+             <script>\
+               let sawDown = false, sawOutMove = false, sawOutUp = false;\
+               const update = () => {\
+                 if (sawDown && sawOutMove && sawOutUp) document.body.style.background = 'rgb(0, 200, 200)';\
+               };\
+               document.addEventListener('mousedown', e => { if (e.clientX > 0 && e.clientY > 0) sawDown = true; update(); });\
+               document.addEventListener('mousemove', e => { if (e.clientX < 0 && e.clientY < 0) sawOutMove = true; update(); });\
+               document.addEventListener('mouseup', e => { if (e.clientX < 0 && e.clientY < 0) sawOutUp = true; update(); });\
+             </script>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; width: 100%; height: 100%; background: rgb(255, 255, 255); }}</style>\
+                 <iframe style='position: absolute; left: 100px; top: 50px; width: 100px; height: 100px; border: 0;' src='{b_url}'></iframe>\
+                 <script>\
+                   const fail = () => {{ document.body.style.background = 'rgb(220, 0, 0)'; }};\
+                   document.addEventListener('mousemove', fail);\
+                   document.addEventListener('mouseup', fail);\
+                 </script>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    for button in [MouseButton::Left, MouseButton::Middle] {
+        let drag = [
+            InputEvent::mouse_down(120.0, 70.0, button, Modifiers::NONE),
+            InputEvent::MouseMove {
+                x: 10.0,
+                y: 10.0,
+                buttons: button.buttons_bit(),
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::mouse_up(10.0, 10.0, button, Modifiers::NONE),
+        ];
+        let frame = shell::headless::render_site_per_process_after_input(
+            &a_url,
+            Size::new(300, 200),
+            1.0,
+            true,
+            &drag,
+            site_network(),
+            Some(launcher.clone()),
+        )
+        .expect("drag capture renders");
+        assert_eq!(
+            frame_pixel(&frame, 20, 20),
+            [255, 255, 255, 255],
+            "{button:?} drag did not leak to parent A"
+        );
+        assert_eq!(
+            frame_pixel(&frame, 150, 100),
+            [0, 200, 200, 255],
+            "{button:?} drag delivered out-of-viewport move+up to captured B"
+        );
+    }
+}
+
+#[test]
+fn oopif_input_pointer_capture_drag_out_of_iframe_in_process() {
+    run_oopif_input_pointer_capture_drag_out_of_iframe(in_process());
+}
+
+#[test]
+fn oopif_input_pointer_capture_drag_out_of_iframe_multi_process() {
+    run_oopif_input_pointer_capture_drag_out_of_iframe(multi_process());
+}
+
+/// Real multi-process `BrowserView` + `CursorManager` test across 3-level
+/// `A1 (Hand) -> B (IBeam) -> A2 (Cross)` where `A1` and `A2` share Process A
+/// under distinct `LocalFrameToken`s, plus `pointer_left_window()`.
+#[test]
+fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
+    use gfx::PointF;
+    use protocol::renderer::CursorType;
+    use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId};
+    use shell::browser_view::BROWSER_FRAME_SINK;
+    use viz::{Display, GpuSharedImages, WgpuRenderer};
+
+    let srv_a = server(&[(
+        "/inner",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; cursor: crosshair; background: rgb(0, 0, 200); }</style>",
+        ),
+    )]);
+    let inner_a_url = srv_a.url_for_host("a.test", "/inner");
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; width: 100%; height: 100%; cursor: text; background: rgb(0, 200, 0); }}</style>\
+                 <iframe style='position: absolute; left: 40px; top: 40px; width: 80px; height: 80px; border: 0;' src='{inner_a_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_top = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; width: 100%; height: 100%; cursor: pointer; background: rgb(200, 0, 0); }}</style>\
+                 <iframe style='position: absolute; left: 40px; top: 40px; width: 180px; height: 180px; border: 0;' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let top_url = srv_top.url_for_host("a.test", "/");
+
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (host_tx, host_rx) = unbounded();
+    let partition = StoragePartition::new(&Profile::in_memory(), site_network()).unwrap();
+    let flags = RendererFlags {
+        test_fonts: true,
+        web_tests: false,
+        wait_for_all_pipeline_stages_before_draw: false,
+        automation: true,
+        user_agent: browser::user_agent(),
+        system_colors: gfx::SystemColors::DEFAULT,
+        num_raster_threads: None,
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
+    };
+    let mut tabs = OopifTabs {
+        launcher: multi_process(),
+        flags,
+        viz: viz_tx.clone(),
+        host: host_tx,
+        partition,
+    };
+    let mut hosts = RenderProcessHosts::new();
+    let web_contents = tabs.create(&mut hosts, TabId(0)).unwrap();
+    let win_size = Size::new(400, 400);
+    let images = GpuSharedImages::new();
+    let mut display = Display::new(
+        WgpuRenderer::offscreen(win_size, images.clone()).expect("GPU adapter"),
+        BROWSER_FRAME_SINK,
+    );
+    let mut view = BrowserView::new(
+        web_contents,
+        hosts,
+        viz_tx,
+        Some(images),
+        true,
+        Box::new(NoClipboard),
+    );
+    view.set_tab_factory(Box::new(tabs));
+    view.resize(win_size, 1.0);
+    let top = view.web_view_bounds(TabId(0)).expect("web view bounds").y;
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
+    let mut first_frames = std::collections::HashSet::new();
+    let mut frame_time = 0.0_f64;
+
+    let pump_viz = |view: &mut BrowserView,
+                    display: &mut Display<WgpuRenderer>,
+                    begin_frames: &mut BeginFrameSource,
+                    clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                    first_frames: &mut std::collections::HashSet<FrameSinkId>,
+                    frame_time: &mut f64| {
+        while let Ok(msg) = viz_rx.try_recv() {
+            if let VizMsg::FrameSink(sink, ref fmsg) = msg {
+                begin_frames.did_receive(sink, fmsg);
+            }
+            match msg {
+                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                    display.add_frame_sink(sink);
+                    let bf = observer.clone();
+                    begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
+                    clients.insert(sink, observer);
+                }
+                VizMsg::InvalidateFrameSinkId(sink) => {
+                    begin_frames.remove_client(sink);
+                    clients.remove(&sink);
+                    first_frames.remove(&sink);
+                    display.remove_frame_sink(sink);
+                }
+                VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
+                    display.register_frame_sink_hierarchy(parent, child);
+                }
+                VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
+                    display.unregister_frame_sink_hierarchy(parent, child);
+                }
+                VizMsg::FrameSink(
+                    sink,
+                    CompositorFrameSinkMsg::CreateSharedImage {
+                        mailbox,
+                        size,
+                        pixels,
+                    },
+                ) => {
+                    display.create_shared_image(sink, mailbox, size, &pixels);
+                    display.flush_shared_images();
+                    drop(pixels);
+                    if let Some(client) = clients.get(&sink) {
+                        client.on_pixels_returned(mailbox);
+                    }
+                }
+                VizMsg::FrameSink(sink, CompositorFrameSinkMsg::DestroySharedImage { mailbox }) => {
+                    display.destroy_shared_image(sink, mailbox);
+                }
+                VizMsg::FrameSink(
+                    sink,
+                    CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
+                        frame,
+                    },
+                ) => {
+                    let token = frame.metadata.frame_token;
+                    display.submit_compositor_frame(sink, local_surface_id, frame);
+                    if let Some(client) = clients.get(&sink) {
+                        if first_frames.insert(sink) {
+                            client.on_first_frame();
+                        }
+                        client.on_frame_token(token);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if begin_frames.wants_begin_frame() {
+            begin_frames.issue(*frame_time);
+            *frame_time += 1000.0 / 60.0;
+        }
+        if display.needs_draw()
+            && display.draw_and_swap()
+            && let Some(regions) = display.hit_test_regions()
+        {
+            view.set_hit_test_regions(Arc::clone(regions));
+        }
+    };
+
+    view.navigate(&top_url);
+    let main_nav_id = view.web_contents().latest_navigation_id();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut main_loaded = false;
+    while !main_loaded || view.web_contents().has_pending_subframe_loads() {
+        assert!(Instant::now() < deadline, "A1 -> B -> A2 finishes loading");
+        pump_viz(
+            &mut view,
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+        );
+        if let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(10)) {
+            for (_, msg) in view.on_contents_event(tab, event) {
+                if let RendererHostMsg::DidFinishLoad { navigation_id, .. } = msg
+                    && navigation_id == main_nav_id
+                {
+                    main_loaded = true;
+                }
+            }
+        }
+    }
+    // Wait for visual state convergence so Viz has the complete A1 -> B -> A2 hit-test snapshot.
+    view.contents_mut(TabId(0)).unwrap().request_visual_state(1);
+    let deadline = Instant::now() + TIMEOUT;
+    let mut synced = false;
+    while !synced {
+        assert!(Instant::now() < deadline, "visual state converges");
+        pump_viz(
+            &mut view,
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+        );
+        if let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(10)) {
+            for (_, msg) in view.on_contents_event(tab, event) {
+                if matches!(msg, RendererHostMsg::VisualStateReady { request_id: 1, .. }) {
+                    synced = true;
+                }
+            }
+        }
+    }
+    // Confirm A1 and A2 share Process A (2 distinct hosts total: Process A + Process B).
+    assert_eq!(view.hosts().len(), 2, "A1 and A2 share Process A");
+
+    let wait_input_idle =
+        |view: &mut BrowserView,
+         display: &mut Display<WgpuRenderer>,
+         begin_frames: &mut BeginFrameSource,
+         clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+         first_frames: &mut std::collections::HashSet<FrameSinkId>,
+         frame_time: &mut f64| {
+            let deadline = Instant::now() + TIMEOUT;
+            while view.web_contents().input_in_flight() > 0 {
+                assert!(Instant::now() < deadline, "input settles");
+                pump_viz(
+                    view,
+                    display,
+                    begin_frames,
+                    clients,
+                    first_frames,
+                    frame_time,
+                );
+                if let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(10)) {
+                    let _ = view.on_contents_event(tab, event);
+                }
+            }
+            // Drain any SetCursor messages queued right alongside InputEventAck.
+            for _ in 0..5 {
+                pump_viz(
+                    view,
+                    display,
+                    begin_frames,
+                    clients,
+                    first_frames,
+                    frame_time,
+                );
+                while let Ok((tab, event)) = host_rx.try_recv() {
+                    let _ = view.on_contents_event(tab, event);
+                }
+            }
+        };
+
+    // A1 (outer, Hand) -> B (IBeam) -> A2 (inner, Cross) -> B (IBeam) -> A1 (Hand)
+    view.pointer_moved(PointF::new(15.0, top + 15.0));
+    wait_input_idle(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+    );
+    assert_eq!(
+        view.cursor(),
+        CursorType::Hand,
+        "cursor in outer A1 is Hand"
+    );
+
+    view.pointer_moved(PointF::new(60.0, top + 60.0));
+    wait_input_idle(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+    );
+    assert_eq!(
+        view.cursor(),
+        CursorType::IBeam,
+        "cursor in OOPIF B is IBeam"
+    );
+
+    view.pointer_moved(PointF::new(110.0, top + 110.0));
+    wait_input_idle(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+    );
+    assert_eq!(
+        view.cursor(),
+        CursorType::Cross,
+        "cursor in inner A2 (same process as A1) is Cross"
+    );
+
+    view.pointer_moved(PointF::new(60.0, top + 60.0));
+    wait_input_idle(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+    );
+    assert_eq!(
+        view.cursor(),
+        CursorType::IBeam,
+        "cursor returns to B's IBeam"
+    );
+
+    view.pointer_moved(PointF::new(15.0, top + 15.0));
+    wait_input_idle(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+    );
+    assert_eq!(
+        view.cursor(),
+        CursorType::Hand,
+        "cursor returns to outer A1's Hand (not A2's Cross)"
+    );
+
+    // Leaving window sends synthetic MouseLeave and settles cleanly to 0 in-flight.
+    view.pointer_left_window();
+    wait_input_idle(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+    );
+    assert_eq!(view.web_contents().input_in_flight(), 0);
+
+    view.shutdown();
+}
+
+/// Real `machopo --remote-debugging-pipe --headless --site-per-process`:
+/// CDP `Input.dispatchMouseEvent` clicks inside a cross-process OOPIF and
+/// `Page.captureScreenshot` observes the child's updated pixels.
+#[test]
+fn oopif_automation_pipe_click_inside_oopif_multi_process() {
+    use crate::automation_pipe::{Browser, pixel, png, renderer_pids};
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 200, 0); }</style>\
+             <script>document.addEventListener('click', () => { document.body.style.background = 'rgb(0, 0, 220)'; });</script>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(255, 0, 0); }}</style>\
+                 <iframe style='position: absolute; left: 40px; top: 40px; width: 160px; height: 120px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut browser = Browser::start_in(
+        &[
+            "--process-per-tab",
+            "--site-per-process",
+            "--host-resolver-rules=MAP *.test 127.0.0.1",
+        ],
+        &[],
+        Stdio::null(),
+    );
+    let session = browser.attach();
+    browser.navigate(&session, &a_url);
+
+    // Wait until Process B has spawned and rendered its initial green frame
+    // (which also guarantees Viz has pushed the aggregated hit-test snapshot).
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "OOPIF renders initial green frame"
+        );
+        if renderer_pids(&mut browser).len() >= 2 && !srv_b.requests().is_empty() {
+            let shot = browser
+                .call(
+                    Some(&session),
+                    "Page.captureScreenshot",
+                    serde_json::json!({}),
+                )
+                .expect("initial screenshot");
+            let ((width, _), pixels) = png(shot["data"].as_str().expect("base64 png"));
+            if pixel(&pixels, width, 100, 100) == [0, 200, 0] {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Click inside the OOPIF via CDP Input.dispatchMouseEvent.
+    browser
+        .call(
+            Some(&session),
+            "Input.dispatchMouseEvent",
+            serde_json::json!({ "type": "mouseMoved", "x": 100, "y": 100 }),
+        )
+        .expect("mouseMoved");
+    browser
+        .call(
+            Some(&session),
+            "Input.dispatchMouseEvent",
+            serde_json::json!({ "type": "mousePressed", "x": 100, "y": 100, "button": "left", "buttons": 1, "clickCount": 1 }),
+        )
+        .expect("mousePressed");
+    browser
+        .call(
+            Some(&session),
+            "Input.dispatchMouseEvent",
+            serde_json::json!({ "type": "mouseReleased", "x": 100, "y": 100, "button": "left", "clickCount": 1 }),
+        )
+        .expect("mouseReleased");
+
+    let shot = browser
+        .call(
+            Some(&session),
+            "Page.captureScreenshot",
+            serde_json::json!({}),
+        )
+        .expect("post-click screenshot");
+    let ((width, _), pixels) = png(shot["data"].as_str().expect("base64 png"));
+    assert_eq!(
+        pixel(&pixels, width, 10, 10),
+        [255, 0, 0],
+        "parent stays red"
+    );
+    assert_eq!(
+        pixel(&pixels, width, 100, 100),
+        [0, 0, 220],
+        "CDP click routed to OOPIF Process B and turned it blue"
+    );
+    assert!(browser.end().success());
+}

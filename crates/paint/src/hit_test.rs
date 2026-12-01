@@ -1088,6 +1088,63 @@ pub fn hit_test(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> Hit
     .unwrap_or_default()
 }
 
+/// Performs an exact hit test at `point` (root document CSS px) and returns
+/// `(owner, child_css_point)` if and only if the topmost hit target is one of
+/// the live remote `<iframe>` elements in `remote_owners` AND `point` falls
+/// inside that `<iframe>`'s content box and `properties.contents` clip chain
+/// (including `border-radius` `InnerClip` and `clip-path`, excluding borders
+/// and padding).
+pub fn hit_test_remote_frame(
+    layout_view: &BoxFragment,
+    pre: &PrePaint,
+    point: PointF,
+    remote_owners: &NodeIdHashSet,
+) -> Option<(NodeId, PointF)> {
+    if remote_owners.is_empty() {
+        return None;
+    }
+    let hit = hit_test(layout_view, pre, point);
+    let owner = hit.node.filter(|n| remote_owners.contains(n))?;
+    let fragment = find_element_fragment(layout_view, pre, owner)?;
+    let properties = pre.properties(fragment);
+    let from_root: Vec<Option<Transform>> =
+        pre.trees.to_root().iter().map(Transform::inverse).collect();
+    let local_pt = point_in_state(pre, &from_root, point, properties.contents)?;
+    let origin = properties.offset;
+    let (b, p) = (&fragment.border, &fragment.padding);
+    let content = RectF::new(
+        origin.x + b.left + p.left,
+        origin.y + b.top + p.top,
+        (fragment.size.width - b.left - b.right - p.left - p.right).max(0.0),
+        (fragment.size.height - b.top - b.bottom - p.top - p.bottom).max(0.0),
+    );
+    if !content.contains(local_pt) {
+        return None;
+    }
+    Some((
+        owner,
+        PointF::new(local_pt.x - content.x, local_pt.y - content.y),
+    ))
+}
+
+fn find_element_fragment<'a>(
+    layout_view: &'a BoxFragment,
+    pre: &'a PrePaint,
+    element: NodeId,
+) -> Option<&'a BoxFragment> {
+    let mut stack = vec![layout_view];
+    while let Some(fragment) = stack.pop() {
+        if fragment.node == Some(element) && fragment.pseudo.is_none() {
+            return Some(fragment);
+        }
+        if let Some(frame) = pre.child_frame(fragment) {
+            stack.push(&frame.layout_view);
+        }
+        stack.extend(fragment.children.iter().rev().map(|child| &*child.fragment));
+    }
+    None
+}
+
 /// Every element at `point` (in the root space, as for [`hit_test`]), the
 /// topmost first, each once: what is under the topmost too (Blink's
 /// list-based, penetrating hit test, `elementsFromPoint`'s). An element by
@@ -1346,45 +1403,52 @@ fn overlaps(corners: [PointF; 4], rect: RectF) -> bool {
     })
 }
 
+/// Maps `point` (in root document coordinates) into `state`'s transform space
+/// if every clip in `state.clip` (including rounded corners and `clip-path`)
+/// contains it.
+fn point_in_state(
+    pre: &PrePaint,
+    from_root: &[Option<Transform>],
+    point: PointF,
+    state: PropertyTreeState,
+) -> Option<PointF> {
+    let trees = &pre.trees;
+    let scroll = pre.viewport_scroll;
+    // A box fixed to the main frame's viewport is painted at its
+    // layout position, which is where it shows: the point comes in
+    // the document's coordinates, so take the scroll back off it.
+    let point = if trees.is_fixed(state.transform) {
+        PointF::new(point.x - scroll.x, point.y - scroll.y)
+    } else {
+        point
+    };
+    let at = |transform: TransformNodeId| from_root[transform.0].map(|m| m.map_point(point));
+    let unclipped = trees.clip_chain(state.clip).iter().all(|clip| {
+        let clip = &trees.clip[clip.0];
+        // Inside its rounded corners too (Blink's
+        // `FloatRoundedRect::IntersectsQuad`), and inside one of
+        // its paths (`ClipPathClipper::HitTest`).
+        match (clip.rrect(), at(clip.transform)) {
+            (Some(rrect), Some(p)) => {
+                rrect.contains(p)
+                    && clip.paths.as_ref().is_none_or(|paths| {
+                        paths.iter().any(|path| path.contains(p, path.fill_rule()))
+                    })
+            }
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    });
+    if unclipped { at(state.transform) } else { None }
+}
+
 /// Whether a target is at `point` (in the root space): in its rect, or
 /// on an SVG shape, in its transform space, and not clipped away.
 fn hits_at(pre: &PrePaint, point: PointF) -> impl Fn(&Target<'_>) -> bool + '_ {
     let from_root: Vec<Option<Transform>> =
         pre.trees.to_root().iter().map(Transform::inverse).collect();
-    let trees = &pre.trees;
-    let scroll = pre.viewport_scroll;
     move |target: &Target<'_>| {
-        // The point in `state`'s transform space, if no clip there cuts
-        // it away.
-        let in_state = |state: PropertyTreeState| -> Option<PointF> {
-            // A box fixed to the main frame's viewport is painted at its
-            // layout position, which is where it shows: the point comes in
-            // the document's coordinates, so take the scroll back off it.
-            let point = if trees.is_fixed(state.transform) {
-                PointF::new(point.x - scroll.x, point.y - scroll.y)
-            } else {
-                point
-            };
-            let at =
-                |transform: TransformNodeId| from_root[transform.0].map(|m| m.map_point(point));
-            let unclipped = trees.clip_chain(state.clip).iter().all(|clip| {
-                let clip = &trees.clip[clip.0];
-                // Inside its rounded corners too (Blink's
-                // `FloatRoundedRect::IntersectsQuad`), and inside one of
-                // its paths (`ClipPathClipper::HitTest`).
-                match (clip.rrect(), at(clip.transform)) {
-                    (Some(rrect), Some(p)) => {
-                        rrect.contains(p)
-                            && clip.paths.as_ref().is_none_or(|paths| {
-                                paths.iter().any(|path| path.contains(p, path.fill_rule()))
-                            })
-                    }
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                }
-            });
-            if unclipped { at(state.transform) } else { None }
-        };
+        let in_state = |state: PropertyTreeState| point_in_state(pre, &from_root, point, state);
         match (target.svg, target.cell) {
             (Some(node), Some(cell)) => in_state(pre.svg_states[&(node as *const SvgNode)])
                 .is_some_and(|p| text_cell_hit(cell, p)),

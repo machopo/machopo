@@ -224,6 +224,39 @@ impl EventHandler {
         Some(self.mouse(host, document, &input, false))
     }
 
+    /// The pointer left this local root's viewport (Blink's
+    /// `EventHandler::HandleMouseLeaveEvent`): fires `mouseout` and
+    /// `mouseleave` on every frame in this local root's tree that currently
+    /// holds an `under_mouse` chain (deepest frame first), clears `:hover`,
+    /// `last_mouse`, and `last_point`, and does not trigger a cursor update.
+    pub fn mouse_leave<H: ScriptHost>(&mut self, host: &mut H, document: &NodeRoot) {
+        self.forget_gone_frames(host, document);
+        let last = self.last_mouse.take();
+        for index in (0..self.frames.len()).rev() {
+            if self.frames[index].1.under_mouse.is_empty() {
+                self.frames[index].1.last_point = None;
+                continue;
+            }
+            let left = self.frames[index].0.clone();
+            let point = last
+                .as_ref()
+                .and_then(|input| point_in_frame(host, document, &left, input.point))
+                .or(self.frames[index].1.last_point)
+                .unwrap_or(PointF::new(0.0, 0.0));
+            let synthetic = MouseInput {
+                action: MouseAction::Move,
+                point,
+                buttons: 0,
+                modifiers: last.map_or(0, |input| input.modifiers),
+            };
+            let info = event_info(&synthetic, 0, 0);
+            self.frames[index]
+                .1
+                .update_under_mouse(host, &left, None, &info);
+            self.frames[index].1.last_point = None;
+        }
+    }
+
     /// `handle_mouse`, its `mousemove` only if `moves` (not when what is
     /// under a pointer that stays is found again).
     fn mouse<H: ScriptHost>(

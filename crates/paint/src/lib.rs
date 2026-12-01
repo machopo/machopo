@@ -72,8 +72,8 @@ use hit_test::hittable;
 pub use hit_test::{
     AttributedFrame, AttributionRect, AttributionSpace, FrameAttributionRegion, HitTestResult,
     ScrollHitTestRegion, element_bounds, frame_attribution_region, hit_test, hit_test_all,
-    main_thread_scroll_hit_test_region, paint_offset, remote_frame_hit_test_ask,
-    wheel_event_handler_region,
+    hit_test_remote_frame, main_thread_scroll_hit_test_region, paint_offset,
+    remote_frame_hit_test_ask, wheel_event_handler_region,
 };
 pub use intersection::{
     IntersectionGeometry, IntersectionRequest, IntersectionRoot, Occlusion, RemoteFrameGeometry,

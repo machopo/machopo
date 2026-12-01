@@ -33,11 +33,11 @@ sql.workspace = true
 crossbeam-channel.workspace = true
 # A tab's DevTools id, which a page can't guess.
 getrandom.workspace = true
+# Hit-test queries over Viz's aggregated hit-test snapshots (`InputRouter`).
+viz.workspace = true
 
 [dev-dependencies]
 # The tests pick the renderer's script engine.
 dom_js.workspace = true
-# The tests send the renderer its `BeginFrame`s.
-viz.workspace = true
 # DevTools' messages, which the tests read and write.
 serde_json.workspace = true

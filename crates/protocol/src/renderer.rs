@@ -1,7 +1,7 @@
 //! Browser <-> Renderer messages.
 
 use crate::BigBuffer;
-use gfx::{Color, RectF, Size, SizeF};
+use gfx::{Color, PointF, RectF, Size, SizeF};
 use serde::{Deserialize, Serialize};
 
 use crate::input::InputEvent;
@@ -695,6 +695,11 @@ pub enum RendererMsg {
     /// the dropdown the renderer asked for (`RendererHostMsg::
     /// ShowPopupMenu`) closed, with its result.
     PopupMenuClosed(PopupMenuResult),
+    /// Asks this local root to perform an exact `paint::hit_test` at `point`
+    /// (in its viewport CSS px) because the compositor's `HitTestRegion` had
+    /// `HitTestFlags::ASK` set (irregular clip or overlapping local content).
+    /// Answered with `RendererHostMsg::HitTestResult`.
+    HitTestAt { request_id: u64, point: PointF },
     /// Orderly shutdown of the renderer main thread.
     Shutdown,
     /// The tab's next document commits in another renderer (a navigation
@@ -766,6 +771,23 @@ pub enum PopupMenuResult {
     /// page and doesn't open the same list again (Blink's
     /// `WebViewImpl::HandleMouseDown`).
     Canceled { by_press: bool },
+}
+
+/// Result of an exact main-thread hit test (`RendererMsg::HitTestAt`) when a
+/// compositor hit-test region carried `HitTestFlags::ASK`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum RemoteHitTestResult {
+    /// The point landed on local content of the queried frame (for example an
+    /// overlapping DOM overlay, a clipped-out corner of a rounded or
+    /// `clip-path` iframe, or an `<iframe>`'s border or padding).
+    Local,
+    /// The point landed inside the content box of the live out-of-process
+    /// child `<iframe>` identified by `remote`, at `point` in that child's CSS
+    /// pixel space.
+    Remote {
+        remote: crate::RemoteFrameToken,
+        point: PointF,
+    },
 }
 
 /// An element found by `RendererMsg::QueryElement`.
@@ -1322,6 +1344,11 @@ pub enum RendererHostMsg {
     TestharnessResults {
         navigation_id: u64,
         results: String,
+    },
+    /// Answer to `RendererMsg::HitTestAt`.
+    HitTestResult {
+        request_id: u64,
+        result: RemoteHitTestResult,
     },
     /// The answer to `RendererMsg::QueryElement`: `None` if no element
     /// matched, there is no document, or `selector` isn't a valid selector

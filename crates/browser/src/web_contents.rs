@@ -1,24 +1,26 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base::{AtomicSequenceNumber, SequenceNumber};
 use crossbeam_channel::Sender;
-use gfx::{RectF, Size, SizeF};
+use gfx::{PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
+use protocol::input::InputEvent;
 use protocol::network::{
     BlockedByResponseReason, CompletionStatus, LoadFlags, LoadResult, NetError, NetErrorCode,
     RedirectInfo, RequestDestination, ResourceRequest, ResponseHead,
 };
 use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
-    BeginNavigationKind, CreateNewWindowReply, DevToolsSessionState, FrameLoadType,
+    BeginNavigationKind, CreateNewWindowReply, CursorType, DevToolsSessionState, FrameLoadType,
     FrameReplicationState, HistoryEntryParams, NavigationLoad, RedirectHop, RendererHostMsg,
     RendererMsg, Routed, StorageKind, VisualProperties, WindowOpenDisposition,
 };
 use protocol::viz::{
-    BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg, EmbedToken, FrameSinkId,
-    LocalSurfaceId, SurfaceId, VizMsg,
+    AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
+    EmbedToken, FrameSinkId, LocalSurfaceId, SurfaceId, VizMsg,
 };
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
@@ -33,6 +35,7 @@ use crate::frame_tree::{
     ChildReportedGeometry, CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup,
     RemoteFrameProxy,
 };
+use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter};
 use crate::navigation_controller::{HistoryLoad, NavigationController, NavigationType};
 use crate::navigation_request::{
     BeginSource, DocumentLoad, HeldCommit, Loading, NavigationRequest, NavigationResponse,
@@ -148,6 +151,22 @@ pub enum ContentsEvent {
         request_id: u64,
         frame_token: Option<u64>,
     },
+    /// An input event routed by [`WebContents::forward_input_event`] (or a
+    /// browser-synthesized `InputEvent::MouseLeave` when `synthetic` is true)
+    /// has been acknowledged by its target local root, coalesced, or drained
+    /// when its target crashed/detached/swapped. `frame_token` is populated
+    /// only when the acknowledgment came from the tab's main local root.
+    InputEventAck {
+        frame_token: Option<u64>,
+        synthetic: bool,
+    },
+    /// A [`WebContents::request_idle_frame`] call has settled across every
+    /// live unthrottled local root in the tab; `frame_token` is the main local
+    /// root's idle frame token, if any.
+    IdleFrameReady { frame_token: Option<u64> },
+    /// Viz published a fresh aggregated hit-test snapshot for the display tree
+    /// (`Display::set_hit_test_observer`).
+    HitTestRegions(Arc<[AggregatedHitTestRegion]>),
 }
 
 /// A navigation's load's client (`NavigationURLLoaderImpl`), on the network
@@ -300,9 +319,9 @@ pub struct WebContents {
     entries_heard: HashMap<RendererId, u64>,
     /// How to launch a renderer, again after one has gone.
     launch: Launch,
-    /// Input events handed to the renderer that it (or its compositor) has
-    /// yet to acknowledge (`RenderWidgetHostImpl::in_flight_event_count_`).
-    input_in_flight: u32,
+    /// Cross-process input router, `ASK` hit-test coordinator, per-root
+    /// in-flight ack tracker, and per-root cursor cache.
+    input_router: InputRouter,
     /// The browser's DevTools sessions attached to the tab, in order, and
     /// what each has on in the renderer, as it last told
     /// (`RenderFrameDevToolsAgentHost`'s sessions and their state
@@ -337,6 +356,96 @@ pub struct WebContents {
     /// converging across live unthrottled local roots and waiting for Viz
     /// `FrameTokenChanged` confirmation.
     visual_states: Vec<PendingVisualState>,
+    /// In-flight [`request_idle_frame`](Self::request_idle_frame) calls
+    /// aggregating `IdleFrameReady` across every live unthrottled local root.
+    idle_frames: Vec<PendingIdleFrame>,
+}
+
+/// One in-flight [`WebContents::request_idle_frame`] aggregation across every
+/// live unthrottled local root in the tab.
+struct PendingIdleFrame {
+    waiting: Vec<IdleFrameWait>,
+    main_frame_token: Option<u64>,
+}
+
+struct IdleFrameWait {
+    local_root: LocalFrameToken,
+    is_main: bool,
+}
+
+/// Stack-allocated [`InputHost`] adapter bridging [`InputRouter`] to
+/// `WebContents`'s [`FrameTree`] and UI event callback without cloning.
+struct WebContentsInputHost<'a> {
+    tab: TabId,
+    frame_sink_client_id: u32,
+    frame_tree: &'a FrameTree,
+    on_event: &'a Mutex<ContentsEventCallback>,
+}
+
+impl InputHost for WebContentsInputHost<'_> {
+    fn main_local_root(&self) -> LocalFrameToken {
+        self.frame_tree.root_local_token()
+    }
+
+    fn main_frame_sink_id(&self) -> FrameSinkId {
+        self.frame_tree
+            .root_host()
+            .frame_sink_id
+            .unwrap_or(FrameSinkId {
+                client_id: self.frame_sink_client_id,
+                sink_id: 0,
+            })
+    }
+
+    fn is_main_crashed(&self) -> bool {
+        self.frame_tree.root_host().crashed
+    }
+
+    fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken> {
+        self.frame_tree.local_root_for_sink(sink)
+    }
+
+    fn frame_sink_for_local_root(&self, root: LocalFrameToken) -> Option<FrameSinkId> {
+        self.frame_tree
+            .live_local_root_host(root)
+            .and_then(|host| host.frame_sink_id)
+    }
+
+    fn is_local_root_live(&self, root: LocalFrameToken) -> bool {
+        self.frame_tree.live_local_root_host(root).is_some()
+    }
+
+    fn remote_child_local_root(
+        &self,
+        parent_root: LocalFrameToken,
+        remote: RemoteFrameToken,
+    ) -> Option<LocalFrameToken> {
+        self.frame_tree.remote_child_local_root(parent_root, remote)
+    }
+
+    fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) {
+        if let Some(host) = self.frame_tree.live_local_root_host(root) {
+            host.handle.send_input_event(event);
+        }
+    }
+
+    fn send_hit_test_at(&mut self, root: LocalFrameToken, request_id: u64, point: PointF) {
+        if let Some(host) = self.frame_tree.live_local_root_host(root) {
+            host.handle
+                .send(RendererMsg::HitTestAt { request_id, point });
+        }
+    }
+
+    fn post_input_ack(&mut self, frame_token: Option<u64>, synthetic: bool) {
+        let on_event = self.on_event.lock().unwrap_or_else(|e| e.into_inner());
+        on_event(
+            Some(self.tab),
+            ContentsEvent::InputEventAck {
+                frame_token,
+                synthetic,
+            },
+        );
+    }
 }
 
 /// One in-flight [`WebContents::request_visual_state`] synchronization.
@@ -847,7 +956,7 @@ impl WebContents {
             cache_disabled: false,
             entries_heard: HashMap::new(),
             launch,
-            input_in_flight: 0,
+            input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
             renderer_replaced: false,
             fallback_sink: None,
@@ -856,6 +965,7 @@ impl WebContents {
             viz_frame_tokens: HashMap::new(),
             visual_state_ids: SequenceNumber::starting_at(1 << 62),
             visual_states: Vec::new(),
+            idle_frames: Vec::new(),
         })
     }
 
@@ -1009,7 +1119,7 @@ impl WebContents {
             cache_disabled: false,
             entries_heard: HashMap::new(),
             launch,
-            input_in_flight: 0,
+            input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
             renderer_replaced: false,
             fallback_sink: None,
@@ -1018,6 +1128,7 @@ impl WebContents {
             viz_frame_tokens: HashMap::new(),
             visual_state_ids: SequenceNumber::starting_at(1 << 62),
             visual_states: Vec::new(),
+            idle_frames: Vec::new(),
         };
         Some((contents, initial_loader))
     }
@@ -2325,7 +2436,8 @@ impl WebContents {
             replaced.unload();
         }
         // What it was handed it will never acknowledge.
-        self.input_in_flight = 0;
+        self.reset_input_router();
+        self.cancel_idle_frames();
         true
     }
 
@@ -3256,6 +3368,8 @@ impl WebContents {
             self.viz_frame_tokens.remove(&sink);
         }
         self.drop_visual_state_waits_for_local_root(host.local_root);
+        self.drop_idle_frame_waits_for_local_root(host.local_root);
+        self.on_local_root_gone(host.local_root);
         if let Some(released) = hosts.release_local_root(&host.site_instance, host.local_root) {
             if abandon {
                 released.abandon();
@@ -3700,6 +3814,7 @@ impl WebContents {
             self.frame_tree.set_child_reported_geometry(node, None);
         }
         self.advance_visual_states();
+        self.advance_idle_frames();
     }
 
     /// `frame` commits `document`, navigation `navigation_id`'s, with
@@ -3962,7 +4077,10 @@ impl WebContents {
             ContentsEvent::FrameTokenChanged(sink, token) => {
                 self.on_frame_token_changed(sink, token);
             }
+            ContentsEvent::HitTestRegions(regions) => self.set_hit_test_regions(regions),
             ContentsEvent::VisualStateReady { .. }
+            | ContentsEvent::InputEventAck { .. }
+            | ContentsEvent::IdleFrameReady { .. }
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
@@ -4756,6 +4874,7 @@ impl WebContents {
                 || updated.viewport_size.height == 0
             {
                 self.drop_visual_state_waits_for_local_root(child_local_root);
+                self.drop_idle_frame_waits_for_local_root(child_local_root);
                 visual_state_changed = true;
             } else if geometry_changed || was_throttled {
                 self.mark_visual_state_dirty(child_local_root);
@@ -4783,6 +4902,7 @@ impl WebContents {
         }
         if visual_state_changed {
             self.advance_visual_states();
+            self.advance_idle_frames();
         }
     }
 
@@ -4863,26 +4983,104 @@ impl WebContents {
         self.visual_properties.viewport_size
     }
 
-    /// `RenderWidgetHostImpl::ForwardWheelEvent` / `ForwardKeyboardEvent`:
-    /// hands an input event to the renderer, whose compositor thread gets
-    /// it first. In flight until acknowledged (`input_in_flight`).
-    pub fn forward_input_event(&mut self, event: protocol::input::InputEvent) {
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "one per event in flight, each acknowledged before long: far fewer than u32::MAX"
-        )]
-        {
-            self.input_in_flight += 1;
-        }
-        self.main_handle().send_input_event(event);
+    /// Updates the latest Viz aggregated hit-test snapshot used by the
+    /// browser's cross-process input router.
+    pub fn set_hit_test_regions(&mut self, regions: Arc<[AggregatedHitTestRegion]>) {
+        self.input_router.set_hit_test_regions(regions);
     }
 
-    /// How many input events the renderer has yet to acknowledge. One that
-    /// changed the page is acknowledged with the frame that shows the
-    /// change, so at 0 what the renderer says about its last frame (where
-    /// an element is) takes the input in.
+    /// Configures the `ASK` hit-test round-trip timeout (`None` disables the
+    /// timeout, as used in headless and automation modes).
+    pub fn set_ask_timeout(&mut self, timeout: Option<Duration>) {
+        self.input_router.set_ask_timeout(timeout);
+    }
+
+    /// Enables the default interactive `ASK` hit-test timeout (200 ms) so a
+    /// hung renderer cannot stall interactive window input indefinitely.
+    pub fn enable_interactive_ask_timeout(&mut self) {
+        self.input_router
+            .set_ask_timeout(Some(INTERACTIVE_ASK_TIMEOUT));
+    }
+
+    /// Expires any overdue `ASK` hit-test round-trip (interactive window mode).
+    pub fn tick_input_router(&mut self) {
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        self.input_router.tick_timeout(&mut host, Instant::now());
+    }
+
+    /// Deadline of the active `ASK` hit-test round-trip when a timeout is
+    /// configured, so interactive event loops can wake up when it expires.
+    pub fn next_ask_deadline(&self) -> Option<Instant> {
+        self.input_router.next_ask_deadline()
+    }
+
+    /// Notifies this tab that the pointer left its web view (into browser
+    /// chrome, a popup, another tab, or outside the OS window), synthesizing
+    /// `InputEvent::MouseLeave` for whichever local root was hovered.
+    pub fn pointer_left(&mut self) {
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        self.input_router.pointer_left(&mut host);
+    }
+
+    /// The cursor currently active for this tab, managed per local root
+    /// (`content::CursorManager`).
+    pub fn cursor(&self) -> CursorType {
+        if self.is_crashed() {
+            return CursorType::Pointer;
+        }
+        self.input_router.cursor(self.frame_tree.root_local_token())
+    }
+
+    /// `RenderWidgetHostInputEventRouter` / `RenderWidgetHostImpl`: routes an
+    /// input event from tab CSS coordinates to the target local root (via
+    /// Viz's hit-test snapshot or an async `HitTestAt` round-trip when `ASK`
+    /// is set). In flight until acknowledged (`input_in_flight`).
+    pub fn forward_input_event(&mut self, event: InputEvent) {
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        self.input_router
+            .forward_input_event(&mut host, event, Instant::now());
+    }
+
+    /// How many input events across all local roots (including events queued
+    /// behind an unresolved `ASK` query) have yet to be acknowledged.
     pub fn input_in_flight(&self) -> u32 {
-        self.input_in_flight
+        self.input_router.input_in_flight()
+    }
+
+    fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        self.input_router
+            .on_local_root_gone(&mut host, dead, Instant::now());
+    }
+
+    fn reset_input_router(&mut self) {
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        self.input_router.on_all_local_roots_gone(&mut host);
     }
 
     /// Asks the renderer for the first element of the document shown that
@@ -5185,11 +5383,108 @@ impl WebContents {
         }
     }
 
-    /// Asks the renderer, with `RendererFlags::web_tests`, for a frame once
-    /// it has no task and wants no frame, answered with
-    /// `RendererHostMsg::IdleFrameReady` (the test harness's, after input).
-    pub fn request_idle_frame(&self) {
-        self.main_handle().send(RendererMsg::RequestIdleFrame);
+    /// Asks every live unthrottled local root in this tab (with
+    /// `RendererFlags::web_tests`) for a frame once it has no task and wants
+    /// no frame; posts [`ContentsEvent::IdleFrameReady`] once every
+    /// participating local root has settled (the test harness's, after input).
+    pub fn request_idle_frame(&mut self) {
+        if self.is_crashed() {
+            self.post(ContentsEvent::IdleFrameReady { frame_token: None });
+            return;
+        }
+        let main_root = self.frame_tree.root_local_token();
+        let mut waiting = Vec::new();
+        for host in self.frame_tree.live_current_local_roots() {
+            let is_main = host.local_root == main_root;
+            if !is_main {
+                let Some(vp) = host.visual_properties else {
+                    continue;
+                };
+                if vp.throttled || vp.viewport_size.width == 0 || vp.viewport_size.height == 0 {
+                    continue;
+                }
+            }
+            host.handle.send(RendererMsg::RequestIdleFrame);
+            waiting.push(IdleFrameWait {
+                local_root: host.local_root,
+                is_main,
+            });
+        }
+        if waiting.is_empty() {
+            self.post(ContentsEvent::IdleFrameReady { frame_token: None });
+            return;
+        }
+        self.idle_frames.push(PendingIdleFrame {
+            waiting,
+            main_frame_token: None,
+        });
+    }
+
+    fn on_renderer_idle_frame_ready(
+        &mut self,
+        sender_root: LocalFrameToken,
+        frame_token: Option<u64>,
+    ) {
+        let mut matched = false;
+        for pending in &mut self.idle_frames {
+            if let Some(pos) = pending
+                .waiting
+                .iter()
+                .position(|wait| wait.local_root == sender_root)
+            {
+                let wait = pending.waiting.remove(pos);
+                if wait.is_main {
+                    pending.main_frame_token = frame_token;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            self.advance_idle_frames();
+        }
+    }
+
+    fn drop_idle_frame_waits_for_local_root(&mut self, local_root: LocalFrameToken) {
+        for pending in &mut self.idle_frames {
+            pending.waiting.retain(|wait| wait.local_root != local_root);
+        }
+    }
+
+    fn advance_idle_frames(&mut self) {
+        if self.idle_frames.is_empty() {
+            return;
+        }
+        let main_crashed = self.is_crashed();
+        let mut completed = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.idle_frames.len() {
+            let done = self
+                .idle_frames
+                .get(idx)
+                .is_some_and(|pending| main_crashed || pending.waiting.is_empty());
+            if done {
+                let pending = self.idle_frames.remove(idx);
+                let token = if main_crashed {
+                    None
+                } else {
+                    pending.main_frame_token
+                };
+                completed.push(token);
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
+        for frame_token in completed {
+            self.post(ContentsEvent::IdleFrameReady { frame_token });
+        }
+    }
+
+    fn cancel_idle_frames(&mut self) {
+        let drained = std::mem::take(&mut self.idle_frames);
+        for _ in drained {
+            self.post(ContentsEvent::IdleFrameReady { frame_token: None });
+        }
     }
 
     /// Tells every live local root in this tab where the current entry is and
@@ -5327,7 +5622,8 @@ impl WebContents {
     /// Applies a message from this tab's main renderer to browser-side state.
     pub fn on_renderer_message(&mut self, hosts: &mut RenderProcessHosts, msg: &RendererHostMsg) {
         let renderer = self.renderer_id();
-        self.on_renderer_message_from(hosts, renderer, msg);
+        let main_root = self.frame_tree.root_local_token();
+        self.on_renderer_message_for_root(hosts, renderer, Some(main_root), msg);
     }
 
     /// Applies a message from `renderer` to browser-side state, validating
@@ -5336,6 +5632,18 @@ impl WebContents {
         &mut self,
         hosts: &mut RenderProcessHosts,
         renderer: RendererId,
+        msg: &RendererHostMsg,
+    ) {
+        self.on_renderer_message_for_root(hosts, renderer, None, msg);
+    }
+
+    /// Applies a message from `renderer` scoped to `local_root` (when known
+    /// from [`RenderProcessHosts::route`]) to browser-side state.
+    pub fn on_renderer_message_for_root(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
     ) {
         match msg {
@@ -5596,13 +5904,52 @@ impl WebContents {
                     self.close_requested = true;
                 }
             }
+            RendererHostMsg::SetCursor(cursor) => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    self.input_router.on_set_cursor(sender_root, *cursor);
+                }
+            }
             // The embedder shows it.
-            RendererHostMsg::SetCursor(_)
-            | RendererHostMsg::TakeFocus { .. }
+            RendererHostMsg::TakeFocus { .. }
             | RendererHostMsg::ShowPopupMenu(_)
             | RendererHostMsg::HidePopupMenu => {}
-            RendererHostMsg::InputEventAck { .. } => {
-                self.input_in_flight = self.input_in_flight.saturating_sub(1);
+            RendererHostMsg::InputEventAck { frame_token } => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    let mut host = WebContentsInputHost {
+                        tab: self.tab,
+                        frame_sink_client_id: self.frame_sink_client_id,
+                        frame_tree: &self.frame_tree,
+                        on_event: &self.launch.on_event,
+                    };
+                    self.input_router
+                        .on_input_event_ack(&mut host, sender_root, *frame_token);
+                }
+            }
+            RendererHostMsg::HitTestResult { request_id, result } => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    let mut host = WebContentsInputHost {
+                        tab: self.tab,
+                        frame_sink_client_id: self.frame_sink_client_id,
+                        frame_tree: &self.frame_tree,
+                        on_event: &self.launch.on_event,
+                    };
+                    self.input_router.on_hit_test_result(
+                        &mut host,
+                        sender_root,
+                        *request_id,
+                        *result,
+                        Instant::now(),
+                    );
+                }
             }
             // The IO thread answers these itself.
             RendererHostMsg::FetchResource { .. }
@@ -5647,11 +5994,18 @@ impl WebContents {
             } => {
                 self.on_renderer_visual_state_ready(renderer, *request_id, *frame_token);
             }
+            RendererHostMsg::IdleFrameReady { frame_token } => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    self.on_renderer_idle_frame_ready(sender_root, *frame_token);
+                }
+            }
             // For the test harness, and for automated checks.
             RendererHostMsg::ReftestWaitEnded { .. }
             | RendererHostMsg::TestharnessResults { .. }
             | RendererHostMsg::QueryElementResult { .. }
-            | RendererHostMsg::IdleFrameReady { .. }
             | RendererHostMsg::WebDriverReply { .. }
             | RendererHostMsg::DevToolsMessage { .. } => {}
             // What was in flight will never be acknowledged; the next
@@ -5787,6 +6141,7 @@ impl WebContents {
             }
         }
         self.advance_visual_states();
+        self.advance_idle_frames();
     }
 
     /// The main renderer sent what the browser can't take
@@ -5924,6 +6279,8 @@ impl WebContents {
                     self.viz_frame_tokens.remove(&sink);
                 }
                 self.drop_visual_state_waits_for_local_root(local_root);
+                self.drop_idle_frame_waits_for_local_root(local_root);
+                self.on_local_root_gone(local_root);
                 if is_local_root
                     && let Some(gone) = hosts.release_local_root(&site_instance, local_root)
                 {
@@ -5943,6 +6300,7 @@ impl WebContents {
             }
         }
         self.advance_visual_states();
+        self.advance_idle_frames();
     }
 
     /// The main renderer has gone, crashed or ended (`RenderFrameHostImpl::
@@ -5986,9 +6344,10 @@ impl WebContents {
             }
         }
         self.frame_tree.root_host_mut().crashed = true;
-        self.input_in_flight = 0;
+        self.reset_input_router();
         self.viz_frame_tokens.clear();
         self.advance_visual_states();
+        self.advance_idle_frames();
         // The sad tab shows in its place, not the page before.
         self.forget_fallback();
         if self

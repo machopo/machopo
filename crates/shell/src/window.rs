@@ -871,6 +871,19 @@ impl ApplicationHandler<ShellEvent> for App {
         running.apply();
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        running.browser.view_mut().tick_input_routers();
+        running.apply();
+        if let Some(deadline) = running.browser.view().next_ask_deadline() {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        }
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(mut running) = self.running.take() {
             running.shutdown();

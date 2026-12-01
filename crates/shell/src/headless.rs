@@ -82,6 +82,17 @@ enum Event {
         request_id: u64,
         frame_token: Option<u64>,
     },
+    /// An input event routed by `WebContents` was acknowledged, coalesced, or
+    /// drained on crash/detach/swap.
+    InputEventAck {
+        frame_token: Option<u64>,
+        synthetic: bool,
+    },
+    /// A `WebContents::request_idle_frame` call settled across every live
+    /// unthrottled local root.
+    IdleFrameReady {
+        frame_token: Option<u64>,
+    },
     /// What headless doesn't look at.
     Other,
 }
@@ -369,7 +380,19 @@ fn drive(
                     request_id,
                     frame_token,
                 },
-                ContentsEvent::NavigationStarted(_) => Event::Other,
+                ContentsEvent::InputEventAck {
+                    frame_token,
+                    synthetic,
+                } => Event::InputEventAck {
+                    frame_token,
+                    synthetic,
+                },
+                ContentsEvent::IdleFrameReady { frame_token } => {
+                    Event::IdleFrameReady { frame_token }
+                }
+                ContentsEvent::NavigationStarted(_) | ContentsEvent::HitTestRegions(_) => {
+                    Event::Other
+                }
                 event => Event::Navigation(Box::new(event)),
             });
         }),
@@ -482,6 +505,7 @@ fn drive(
             // A wait for results goes on after the input.
             if deadline.is_none()
                 && acks == input.len()
+                && web_contents.input_in_flight() == 0
                 && acked_frame.is_none_or(|acked| drawn >= acked)
             {
                 if input.is_empty() {
@@ -565,6 +589,9 @@ fn drive(
                 }
                 if sink == web_contents.frame_sink_id() {
                     if display.needs_draw() && display.draw_and_swap() {
+                        if let Some(regions) = display.hit_test_regions() {
+                            web_contents.set_hit_test_regions(Arc::clone(regions));
+                        }
                         drawn_token = Some(token);
                         drawn_tokens.push(token);
                         first_drawn_after.get_or_insert_with(|| started.elapsed());
@@ -573,9 +600,14 @@ fn drive(
                     }
                 } else if display.needs_draw() {
                     // Draw embedded child updates so `Display` keeps
-                    // multi-level embedded sets (`A -> B -> C`) current
-                    // without disturbing main-frame `drawn_token` counts.
-                    display.draw_and_swap();
+                    // multi-level embedded sets (`A -> B -> C`) and hit-test
+                    // snapshots current without disturbing main-frame
+                    // `drawn_token` counts.
+                    if display.draw_and_swap()
+                        && let Some(regions) = display.hit_test_regions()
+                    {
+                        web_contents.set_hit_test_regions(Arc::clone(regions));
+                    }
                 }
             }
             Ok(Event::Viz(VizMsg::FrameSink(
@@ -649,6 +681,19 @@ fn drive(
                     post_input_synced = true;
                 }
             }
+            Ok(Event::InputEventAck {
+                frame_token,
+                synthetic,
+            }) => {
+                if !synthetic {
+                    // Only compared with the caller-dispatched inputs sent.
+                    acks = usize::saturating_add(acks, 1);
+                }
+                acked_frame = acked_frame.max(frame_token);
+            }
+            Ok(Event::IdleFrameReady { frame_token }) => {
+                idle_frame = Some(frame_token);
+            }
             Ok(Event::Bad(renderer, reason)) => {
                 if web_contents.has_renderer(renderer) {
                     web_contents.received_bad_message_from(&mut hosts, renderer, reason);
@@ -666,17 +711,9 @@ fn drive(
                     _ => continue,
                 }
                 let is_main = local_root == Some(web_contents.frame_tree().root_local_token());
-                web_contents.on_renderer_message_from(&mut hosts, renderer, &msg);
+                web_contents.on_renderer_message_for_root(&mut hosts, renderer, local_root, &msg);
                 match msg {
                     RendererHostMsg::UpdateTitle(t) if is_main => title = Some(t),
-                    RendererHostMsg::IdleFrameReady { frame_token } if is_main => {
-                        idle_frame = Some(frame_token);
-                    }
-                    RendererHostMsg::InputEventAck { frame_token } if is_main => {
-                        // Only compared with the inputs sent.
-                        acks = usize::saturating_add(acks, 1);
-                        acked_frame = acked_frame.max(frame_token);
-                    }
                     RendererHostMsg::DidFinishLoad {
                         navigation_id,
                         failed_subresources: failed,

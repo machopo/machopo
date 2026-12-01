@@ -1330,6 +1330,94 @@ fn what_is_under_a_still_pointer_is_found_again() {
     assert!(events(&dom).is_empty());
 }
 
+#[test]
+fn mouse_leave_clears_hover_and_local_capture_drags_outside_viewport() {
+    let (mut dom, nodes) = mouse_page();
+    let [document, _, _, _, b, _] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let b_id = id(&dom, b);
+    let mut handler = EventHandler::default();
+
+    // Hover `b`, then leave the local root's viewport.
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(b_id),
+        input(MouseAction::Move, 3.0, 4.0, 0),
+    );
+    events(&dom);
+    with_host(&dom, |host| handler.mouse_leave(host, document));
+    assert_eq!(
+        events(&dom),
+        [
+            "mouseout P",
+            "mouseleave P",
+            "mouseleave SECTION",
+            "mouseleave BODY",
+            "mouseleave HTML",
+            "mouseleave #document",
+        ]
+    );
+    let hovered = dom.read(|cx| cx.hover_element(document.get(cx.gc)).is_some());
+    assert!(!hovered, ":hover cleared by mouse_leave");
+    assert_eq!(
+        with_host(&dom, |host| handler.recompute_under_mouse(host, document)),
+        None,
+        "mouse_leave clears last_mouse so recompute_under_mouse does not resurrect :hover"
+    );
+
+    // Press inside `b`, then drag and release outside the viewport (`at = None`):
+    // local_capture must route mousemove and mouseup to the document root (`HTML`).
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(b_id),
+        input(
+            MouseAction::Down {
+                button: MouseButton::Primary,
+                click_count: 1,
+            },
+            3.0,
+            4.0,
+            1,
+        ),
+    );
+    events(&dom);
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        None,
+        input(MouseAction::Move, -10.0, -10.0, 1),
+    );
+    assert!(
+        events(&dom).iter().any(|ev| ev == "mousemove HTML"),
+        "out-of-viewport drag mousemove falls back to documentElement"
+    );
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        None,
+        input(
+            MouseAction::Up {
+                button: MouseButton::Primary,
+                click_count: 1,
+            },
+            -10.0,
+            -10.0,
+            0,
+        ),
+    );
+    assert!(
+        events(&dom).iter().any(|ev| ev == "mouseup HTML"),
+        "out-of-viewport drag mouseup falls back to documentElement"
+    );
+}
+
 /// A scrolling key nobody took scrolls from the focused element out (its
 /// ancestors and its document: the layout's chain), else from what the
 /// mouse last went down on, else from the document; not one canceled,

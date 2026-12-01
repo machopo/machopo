@@ -1125,6 +1125,12 @@ impl ScriptEngine for V8Engine {
         })
     }
 
+    fn local_root_mouse_leave(&mut self, root: FrameId) {
+        self.with_event_handler(root, (), |handler, host, document| {
+            handler.mouse_leave(host, document);
+        });
+    }
+
     fn local_root_handle_key(
         &mut self,
         root: FrameId,

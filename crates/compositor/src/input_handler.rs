@@ -35,6 +35,7 @@ pub(crate) fn handle_input_event(
         InputEvent::MouseMove { .. }
         | InputEvent::MouseDown { .. }
         | InputEvent::MouseUp { .. }
+        | InputEvent::MouseLeave
         | InputEvent::Key(_) => {
             return EventDisposition::DidNotHandle { cancelable: true };
         }

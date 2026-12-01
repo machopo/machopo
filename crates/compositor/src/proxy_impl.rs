@@ -66,6 +66,7 @@ impl InputAttribution {
     pub(crate) fn of(event: &InputEvent, host_impl: &LayerTreeHostImpl) -> Self {
         match *event {
             InputEvent::Key(_) => Self::FocusedFrame,
+            InputEvent::MouseLeave => Self::Unknown,
             InputEvent::MouseMove { x, y, .. }
             | InputEvent::MouseDown { x, y, .. }
             | InputEvent::MouseUp { x, y, .. }

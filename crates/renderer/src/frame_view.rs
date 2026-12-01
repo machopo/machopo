@@ -1810,6 +1810,44 @@ impl FrameView {
         }
     }
 
+    /// Exact hit test for `RendererMsg::HitTestAt`: returns `(owner, child_point)`
+    /// iff `point` (viewport CSS px) hits the content box of one of the live
+    /// remote `<iframe>` owners in `remote_owners`, respecting `border-radius`
+    /// `InnerClip`, `clip-path`, CSS transforms, and overlapping local content.
+    pub(crate) fn hit_test_remote_frame(
+        &mut self,
+        point: PointF,
+        remote_owners: &gfx::NodeIdHashSet,
+    ) -> Option<(NodeId, PointF)> {
+        if self.fragment.is_none() || remote_owners.is_empty() {
+            return None;
+        }
+        self.update_pre_paint();
+        let (fragment, pre) = self.pre.as_ref()?;
+        let viewport = self.scroll.viewport;
+        let doc_point = PointF::new(point.x + viewport.x, point.y + viewport.y);
+        let hit = if self.children.is_empty() {
+            paint::hit_test_remote_frame(fragment, pre, doc_point, remote_owners)
+        } else {
+            let mut candidates = remote_owners.clone();
+            for child in &self.children {
+                if let Some((owner, _)) = child.owner {
+                    candidates.insert(owner);
+                }
+            }
+            paint::hit_test_remote_frame(fragment, pre, doc_point, &candidates)
+        };
+        let (owner, child_point) = hit?;
+        if remote_owners.contains(&owner) {
+            return Some((owner, child_point));
+        }
+        let child = self
+            .children
+            .iter_mut()
+            .find(|child| child.owner.is_some_and(|(id, _)| id == owner))?;
+        child.hit_test_remote_frame(child_point, remote_owners)
+    }
+
     /// A wheel at `point` (CSS px of the viewport) scrolling by `delta` on
     /// the main thread (the compositor sent it here: a container under it
     /// isn't a layer, or a listener there may have canceled it):
@@ -2461,6 +2499,16 @@ impl Frame {
     /// the frames in it: pre-painted first.
     pub(crate) fn hit_test_in_top(&mut self, point: PointF) -> dom_api::Hit {
         self.view.hit_test(point)
+    }
+
+    /// Exact remote-iframe hit test at `point` (CSS px of the top-level
+    /// frame's viewport), pre-painted first.
+    pub(crate) fn hit_test_remote_frame(
+        &mut self,
+        point: PointF,
+        remote_owners: &gfx::NodeIdHashSet,
+    ) -> Option<(NodeId, PointF)> {
+        self.view.hit_test_remote_frame(point, remote_owners)
     }
 
     /// The top-level frame's viewport's scroll offset.
