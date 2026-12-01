@@ -3214,6 +3214,14 @@ fn oopif_click_navigates_sibling_while_swap_in_flight_multi_process() {
         h.view.mouse_input(MouseButton::Left, false);
 
         h.until(|_| srv.requests().iter().any(|r| r.target == "/report?two=b"));
+        // The page reports as it runs, which may be before the browser has
+        // the renderer's word of its commit: the tree is read once it has.
+        h.until(|view| {
+            let tree = view.web_contents().frame_tree();
+            tree.children(tree.root())
+                .get(1)
+                .is_some_and(|&child| tree.url(child) == Some(two_b_url.as_str()))
+        });
         let root = h.view.web_contents().frame_tree().root();
         let children = h.view.web_contents().frame_tree().children(root);
         assert_eq!(children.len(), 2, "iter {iter}: both iframes remain live");
@@ -5017,7 +5025,7 @@ fn run_oopif_remote_window_comes_to_its_siblings_process(launcher: RendererLaunc
          <iframe name=one src='{}'></iframe><iframe name=two src='{}'></iframe>\
          <script>const two = document.querySelector('[name=two]'); \
          const when = (count, act) => {{ let ready = false; \
-         try {{ ready = frames[0].length === count && two.contentDocument === null; }} catch (e) {{}} \
+         try {{ ready = frames[0].length === count; }} catch (e) {{}} \
          if (ready) act(); else setTimeout(when, 10, count, act); }}; \
          when(1, () => {{ two.src = '{}'; when(2, () => two.remove()); }});</script>",
         srv.url_for_host("b.test", "/one"),
