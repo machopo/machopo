@@ -1,0 +1,55 @@
+# RFC 0147, Stage 4b, after: window.focus() of a window of this process
+# brings its tab to the front when the window that opened it calls
+# (decision 8's same-process half).
+# Not here, equivalent: the caller isn't the window itself. A window whose
+# opener is itself doesn't exist, so the opener check alone refuses it.
+timeout = 3000
+test = ["sh", "-c", "cargo test -q -p dom_js --test it remote_opener && cargo test -q -p shell --test it -- opener_brings_its"]
+
+[[mutant]]
+name = "any caller brings a window of this process to the front"
+file = "crates/dom_api/src/focus.rs"
+from = '''                    .is_some_and(|opener| opener.ptr_eq(caller.into()))
+        });
+        if by_opener'''
+to = '''                    .is_some_and(|opener| opener.ptr_eq(caller.into()) || true)
+        });
+        if by_opener'''
+
+[[mutant]]
+name = "the opener's focus() of a local window asks nothing"
+file = "crates/dom_api/src/focus.rs"
+from = '''            cx.request_navigation(document, dom::FrameNavigation::Focus);'''
+to = '''            let _ = document;'''
+
+[[mutant]]
+name = "focus() doesn't learn its caller"
+file = "crates/dom_api/src/focus.rs"
+from = '''        Ok(Caller(
+            op.incumbent_context(cx)'''
+to = '''        Ok(Caller(
+            None::<Gc<'gc, dom::ExecutionContext>>'''
+
+[[mutant]]
+name = "the renderer doesn't send a focus request"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                if asked.top && self.is_main_frame {
+                    let _ = self.to_browser.send(RendererHostMsg::RequestFocus);'''
+to = '''                if asked.top && self.is_main_frame && false {
+                    let _ = self.to_browser.send(RendererHostMsg::RequestFocus);'''
+
+[[mutant]]
+name = "the browser drops a focus request"
+file = "crates/browser/src/web_contents.rs"
+from = '''                if renderer == self.main_handle().id() {
+                    self.focus_requested = true;'''
+to = '''                if renderer == self.main_handle().id() && false {
+                    self.focus_requested = true;'''
+
+[[mutant]]
+name = "the shell doesn't raise the tab that asked"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if focus_requested {
+            self.activate(tab);
+        }'''
+to = '''        let _ = focus_requested;'''

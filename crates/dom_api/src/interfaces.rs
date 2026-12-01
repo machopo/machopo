@@ -6,6 +6,7 @@ use dom::DomString;
 use dom::names::event as event_type;
 use dom::names::local;
 
+use crate::focus::FocusCaller;
 use crate::frame::WindowOpenUrl;
 use crate::history::{HistoryState, SerializedState};
 use crate::message::{PortMessage, WindowMessage};
@@ -892,7 +893,7 @@ crate::declare! {
         method open(url?: WindowOpenUrl, target?: OptionalString, features?: EmptyStringDefault) -> Option<WindowProxy> = frame::open;
         #[calls_script]
         #[cross_origin]
-        method focus() = focus::window_focus;
+        method focus(caller?: FocusCaller) = focus::window_focus;
         // HTML's: does nothing.
         #[cross_origin]
         method blur() = frame::blur;

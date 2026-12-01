@@ -4531,6 +4531,12 @@ impl dom_api::FrameClient for RendererFrameClient {
                 }
                 return None;
             }
+            FrameNavigation::Focus => {
+                if asked.top && self.is_main_frame {
+                    let _ = self.to_browser.send(RendererHostMsg::RequestFocus);
+                }
+                return None;
+            }
             FrameNavigation::Disown => {
                 if let Some(frame) = asked.frame.filter(|_| asked.top && self.is_main_frame) {
                     let _ = self

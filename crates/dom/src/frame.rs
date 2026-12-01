@@ -198,6 +198,9 @@ pub enum FrameNavigation {
     /// Script called `window.close()` on a script-closable top-level
     /// browsing context: the browser closes its tab.
     Close,
+    /// The window that opened a top-level one called its `focus()`: the
+    /// browser brings its tab to the front.
+    Focus,
     /// Script set a top-level window's `opener` to null (HTML's disowning
     /// its opener): the browser forgets who opened its tab, and tells the
     /// other processes that have it.

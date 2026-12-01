@@ -15,7 +15,7 @@
 | 3a. `postMessage`：`RouteMessageEvent`、`PostMessageEvent`、transfer 的 `ArrayBuffer`、`event.source` | 完成 | 2026-12-01 |
 | 3b. 導覽：遠端的 `location`、具名的導覽、「能不能導覽」 | 完成 | 2026-12-01 |
 | 4a. 跨網站彈出視窗的 `opener`：Browser 記 opener、跨分頁的借用、main frame 的 proxy、opener 的鏈 | 完成 | 2026-12-01 |
-| 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 完成（同一個 process 的 `focus()` 帶到前面沒做） | 2026-12-01 |
+| 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 完成 | 2026-12-01 |
 | 5. 跨 renderer 的 `MessagePort`：port router（開始前再確認一次） | 還沒開始 | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
 
@@ -175,3 +175,9 @@ host 的 IO thread 處理一則花的時間（µs）：
   - `cross-origin-top-navigation-*` 3 個：從逾時變成失敗。它們測的是「跨 origin 的 iframe 沒有 user activation 不能導覽 top」，machopo 不擋；以前 top 去了別的網站就沒有 opener、沒人回報所以逾時，現在回報得回來，測試聽到的是 `Allowed`。這是既有的缺口（不擋），不是這次的。
   - `iframe_sandbox_allow_top_navigation_by_user_activation_with_user_gesture`：一樣從逾時變成失敗，剩下的是沒有 `beforeunload`。
   - `sandbox-inherit-to-blank-document-unsandboxed`：第 1 段就記過的過期預期，順便更新了。
+
+### 同一個 process 的 `focus()`（2026-12-01，第 8 條的另一半）
+
+- **改動**：`window.focus()` 的宣告多一個 script 看不到的可省略參數（`FocusCaller`），交給函式 incumbent realm 的 window；是目標的 opener 時 `FrameNavigation::Focus` → `RequestFocus` → Browser 的 `focus_requested` → `BrowserView` 把分頁帶到前面。
+- **新的測試**：`dom_js` 的 `remote_opener` 多 1 個（開它的 window 叫才送、自己叫和它開的 window 叫不送、不是 opener 的 window 拿著它叫不送、多給的參數不理、`focus.length` 是 0、`opener = null` 之後不送）；`shell` 多 3 個（同網站的彈出視窗，in-process、多 process、預設模式）。
+- **mutation test**（`mutants-4b-focus.toml`）：6 個，6 個抓到（第一輪 1 個沒抓到：「誰叫都帶到前面」只在目標有 opener 時才分得出來，補了第三個 window 的情況）；1 個等價的記在 spec 裡。

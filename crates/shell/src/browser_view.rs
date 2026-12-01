@@ -1951,6 +1951,8 @@ impl BrowserView {
         let new_windows = contents.take_new_windows();
         let initiated_elsewhere = contents.take_initiated_elsewhere();
         let close_requested = contents.take_close_requested();
+        let focus_requested =
+            matches!(msg, RendererHostMsg::RequestFocus) && contents.take_focus_requested();
         for params in opened {
             self.open_from(tab, params);
         }
@@ -1990,6 +1992,9 @@ impl BrowserView {
         if close_requested {
             self.close(tab);
             return;
+        }
+        if focus_requested {
+            self.activate(tab);
         }
         let is_main_renderer = self
             .contents(tab)

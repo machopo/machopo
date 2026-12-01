@@ -1437,6 +1437,8 @@ fn a_member_that_needs_a_scope_is_given_the_info_and_makes_it() {
         ("(window.postMessage('m', '*'), 'posted')", "posted"),
         // The realm's window found for it.
         ("blob.text() instanceof Promise", "true"),
+        // The incumbent realm's: who calls, which may be what opened it.
+        ("(window.focus(), 'focused')", "focused"),
     ] {
         let before = crate::env::info_scopes();
         let found = report(&mut engine, source);
@@ -1452,7 +1454,7 @@ fn a_member_that_needs_a_scope_is_given_the_info_and_makes_it() {
         ("(document.location === location)", "true"),
         ("window.closed", "false"),
         ("window.length", "0"),
-        ("(window.focus(), 'focused')", "focused"),
+        ("(window.blur(), 'blurred')", "blurred"),
     ] {
         let before = crate::env::info_scopes();
         assert_eq!(report(&mut engine, source), value, "{source}");

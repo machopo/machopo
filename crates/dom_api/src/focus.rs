@@ -264,14 +264,79 @@ pub(crate) fn focusing_steps_with<H: ScriptHost>(
     set_focused_element(host, document, element, visible, selection)
 }
 
+/// Who calls `window.focus()`: no argument of script's (the member takes
+/// none), but the incumbent realm's window as the call starts, which
+/// taking an argument is when a front end can still find it. What script
+/// passes is ignored, as any argument past a member's last is.
+pub struct FocusCaller;
+
+/// `FocusCaller` in the call: the incumbent realm's window, if it is one.
+pub struct Caller<'gc>(Option<Gc<'gc, Window>>);
+
+impl crate::typed::ArgType for FocusCaller {
+    const DESC: crate::declare::TypeDesc = crate::declare::TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: crate::typed::FrontTypes> = ();
+    type Param<'a, 'gc, T: crate::typed::FrontTypes + 'a> = Caller<'gc>;
+
+    fn take<F: crate::typed::Front>(front: &mut F, _: usize) -> Option<()> {
+        front.prepare_incumbent_window();
+        Some(())
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        (): &'a (),
+        _: usize,
+    ) -> Result<Caller<'gc>, ApiError> {
+        Ok(Caller(
+            op.incumbent_context(cx)
+                .and_then(|context| cx.context_document_id(context))
+                .and_then(|document| cx.node_by_id(document))
+                .and_then(|document| cx.window_of(document)),
+        ))
+    }
+}
+
+impl<'gc> crate::typed::Root<'gc> for Caller<'gc> {
+    type Rooted = Option<Persistent<Window>>;
+
+    fn root(self, cx: &ApiCx<'_, 'gc>) -> Option<Persistent<Window>> {
+        self.0.map(|window| Persistent::new(cx.gc, window))
+    }
+}
+
 /// `window.focus()` (HTML's focusing steps for its navigable): its
 /// document's frame the focused one of its tree, its focused element kept
 /// (Chrome's `FocusController::FocusDocumentView`); nothing without a
-/// browsing context. A top-level one's browser window isn't raised.
+/// browsing context. A top-level one's tab comes to the front if `caller`
+/// (the incumbent realm's window) is the window that opened it (Blink's
+/// `DOMWindow::focus`: "allow focus if the request is coming from our
+/// opener window"), as a window of another process's does.
 pub(crate) fn window_focus<H: ScriptHost>(
     host: &mut H,
     this: Persistent<Window>,
+    caller: Option<Persistent<Window>>,
 ) -> Result<(), ApiError> {
+    host.mutate(|cx| {
+        let this = this.get(cx.gc);
+        let document = cx.window_document(this);
+        let by_opener = caller.as_ref().is_some_and(|caller| {
+            let caller = caller.get(cx.gc);
+            !Gc::ptr_eq(caller, this)
+                && cx
+                    .window_opener(this)
+                    .is_some_and(|opener| opener.ptr_eq(caller.into()))
+        });
+        if by_opener
+            && !cx.is_discarded(document)
+            && cx.frame_owner(document).is_none()
+            && cx.window_remote_parent(this).is_none()
+        {
+            cx.request_navigation(document, dom::FrameNavigation::Focus);
+        }
+    });
     let frames = host.read(|cx| {
         let document = cx.window_document(this.get(cx.gc));
         if cx.is_discarded(document) {

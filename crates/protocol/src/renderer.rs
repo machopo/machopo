@@ -1296,6 +1296,10 @@ pub enum RendererHostMsg {
     /// script-closable top-level window. Routed by `local_root` to the tab
     /// to close.
     RequestClose,
+    /// The window that opened this tab's, a frame of this renderer too,
+    /// called its `focus()` (Blink's `ChromeClient::Focus` of a local main
+    /// frame's page): the browser brings the tab to the front.
+    RequestFocus,
     /// `FrameHost::CreateChildFrame`: the renderer made child frame `frame`
     /// of `parent` (an iframe inserted), at once and on its own, as script
     /// reads its window next. The browser's frame tree takes it. `name`:

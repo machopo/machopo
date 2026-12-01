@@ -227,8 +227,10 @@ impl dom_api::FrameClient for Asks {
     fn child_document_created(&mut self, _: DevToolsFrameToken, _: dom::NodeId) {}
     fn frame_detached(&mut self, _: FrameToken) {}
     fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
-        if matches!(asked.navigation, dom::FrameNavigation::Disown) {
-            self.0.borrow_mut().push("disown".to_owned());
+        match asked.navigation {
+            dom::FrameNavigation::Disown => self.0.borrow_mut().push("disown".to_owned()),
+            dom::FrameNavigation::Focus => self.0.borrow_mut().push("focus".to_owned()),
+            _ => {}
         }
         None
     }
@@ -400,4 +402,72 @@ fn a_name_finds_a_top_level_window_of_another_process() {
         eval(&mut engine, root, "(mine.close(), open('', 'opener'))"),
         "null"
     );
+}
+
+/// A main frame with a client that keeps what it asks, its document at
+/// `url` committed.
+fn asking_main_frame(
+    engine: &mut V8Engine,
+    url: &str,
+    opener: Option<FrameToken>,
+) -> (FrameId, LocalFrameToken, Asks) {
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    engine.configure_local_root(root, true, None, replication("", "b.test"), None);
+    if opener.is_some() {
+        engine.set_frame_opener(FrameToken::Local(token), opener);
+    }
+    let asks = Asks::default();
+    engine
+        .local_root(root)
+        .expect("the local root")
+        .set_frame_client(Box::new(asks.clone()));
+    engine
+        .create_window(root, url, Instant::now())
+        .expect("a window");
+    (root, token, asks)
+}
+
+#[test]
+fn only_what_opened_a_window_of_this_process_brings_it_to_the_front() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let (opener, opener_token, opener_asks) =
+        asking_main_frame(&mut engine, "https://b.test/opener", None);
+    let (popup, popup_token, popup_asks) = asking_main_frame(
+        &mut engine,
+        "https://b.test/popup",
+        Some(FrameToken::Local(opener_token)),
+    );
+    assert_eq!(eval(&mut engine, popup, "(opener.popup = window, 0)"), "0");
+    // A window the popup opened holds it too, and isn't what opened it.
+    let (third, _, third_asks) = asking_main_frame(
+        &mut engine,
+        "https://b.test/third",
+        Some(FrameToken::Local(popup_token)),
+    );
+    assert_eq!(eval(&mut engine, third, "(opener.focus(), 0)"), "0");
+    assert!(popup_asks.take().is_empty());
+    assert!(third_asks.take().is_empty());
+    assert_eq!(eval(&mut engine, opener, "popup.focus.length"), "0");
+    // The window that opened it: its tab is to come to the front.
+    assert_eq!(eval(&mut engine, opener, "(popup.focus(), 0)"), "0");
+    assert_eq!(popup_asks.take(), ["focus"]);
+    assert!(opener_asks.take().is_empty());
+    // Itself, or the window it opened asking of its opener: nothing.
+    assert_eq!(
+        eval(&mut engine, popup, "(focus(), opener.focus(), 0)"),
+        "0"
+    );
+    assert_eq!(eval(&mut engine, opener, "(focus(), 0)"), "0");
+    assert!(popup_asks.take().is_empty());
+    assert!(opener_asks.take().is_empty());
+    // An argument is no argument of its: ignored.
+    assert_eq!(eval(&mut engine, opener, "(popup.focus({}), 0)"), "0");
+    assert_eq!(popup_asks.take(), ["focus"]);
+    // Disowned: no longer its opener.
+    assert_eq!(eval(&mut engine, popup, "(opener = null, 0)"), "0");
+    assert_eq!(popup_asks.take(), ["disown"]);
+    assert_eq!(eval(&mut engine, opener, "(popup.focus(), 0)"), "0");
+    assert!(popup_asks.take().is_empty());
 }

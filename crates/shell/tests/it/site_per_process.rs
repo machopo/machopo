@@ -6494,3 +6494,58 @@ fn popup_at_another_site_is_found_by_its_name_in_default_mode() {
 fn popup_at_another_site_closes_itself_in_default_mode() {
     in_default_mode(|| run_oopif_popup_at_another_site_closes_itself(multi_process()));
 }
+
+/// The same of a window that stays at the page's own site, in its process:
+/// it can't bring the page that opened it to the front, and the page
+/// brings it.
+fn run_opener_brings_its_same_site_popup_to_the_front(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>top</title><script>const w = open('/popup', 'pop'); \
+                 document.addEventListener('visibilitychange', () => { \
+                   if (!document.hidden) w.focus(); });</script>",
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} let count = 0; \
+                     setInterval(() => {{ opener.focus(); say('tick' + count++, 1); }}, 20);\
+                     </script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "tick5").is_some());
+    let popup = h.view.active_tab_index();
+    assert_eq!(h.view.web_contents().tab(), TabId(1));
+    assert_eq!(h.view.hosts().len(), 1);
+    assert!(h.view.activate(TabId(0)));
+    assert_ne!(h.view.active_tab_index(), popup);
+    h.until(|view| view.active_tab_index() == popup);
+    assert_eq!(h.view.web_contents().tab(), TabId(1));
+    h.shutdown();
+}
+
+#[test]
+fn opener_brings_its_same_site_popup_to_the_front_in_process() {
+    run_opener_brings_its_same_site_popup_to_the_front(in_process());
+}
+
+#[test]
+fn opener_brings_its_same_site_popup_to_the_front_multi_process() {
+    run_opener_brings_its_same_site_popup_to_the_front(multi_process());
+}
+
+#[test]
+fn opener_brings_its_same_site_popup_to_the_front_in_default_mode() {
+    in_default_mode(|| run_opener_brings_its_same_site_popup_to_the_front(multi_process()));
+}

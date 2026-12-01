@@ -6863,6 +6863,11 @@ impl WebContents {
                     self.close_requested = true;
                 }
             }
+            RendererHostMsg::RequestFocus => {
+                if renderer == self.main_handle().id() {
+                    self.focus_requested = true;
+                }
+            }
             // `FrameTreeNode::SetOpener(nullptr)`, and `UpdateOpener` to
             // the renderers that have the main frame's proxy: its window's
             // `opener` reads null there too.
