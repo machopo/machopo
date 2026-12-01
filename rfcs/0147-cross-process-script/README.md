@@ -1,7 +1,8 @@
 # RFC 0147：跨 process 的 script 和生命週期（遠端 window、`postMessage`、`MessagePort`、`load` 接力）
 
 - 開始日期：2026-12-01
-- 狀態：👍 已接受：2026-12-01
+- 狀態：🚧 已排程：2026-12-01
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`S1`**，接在 `F1`（[RFC 0142](../0142-oopif-frame-tree/README.md)，跨 process 的 frame tree 和 `RemoteFrame` 的骨架）和 `W1`（[RFC 0139](../0139-same-site-window-open/README.md)，同網站的 `window.open`）之後，和 `I1`（[RFC 0146](../0146-oopif-hit-test-and-input/README.md)）平行做。
@@ -139,7 +140,7 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 2. **`load` 的接力**：`RemoteFrameLoading`、父頁面的 `load` 等遠端的子 frame、`<iframe onload>`；拿掉 headless 的過渡等待。放在前面是因為之後每一段的測試都要等跨網站的 iframe 載入完。
 3. **`postMessage` 和導覽**：`RouteMessageEvent`、`PostMessageEvent`、來源 proxy 按需補、`ArrayBuffer`、`SharedArrayBuffer` 的 `messageerror`；遠端的 `location`、具名的導覽、Browser 的「能不能導覽」。
 4. **跨網站彈出視窗的 `opener`**：Browser 記 opener、main frame 的 proxy、opener 的鏈、`opener = null`、`close()`、`closed`、`focus()` 的請求。
-5. **跨 renderer 的 `MessagePort`**：port router、匯出和認領、搬家、關閉和 crash。
+5. **跨 renderer 的 `MessagePort`**：port router、匯出和認領、搬家、關閉和 crash。開始前先再確認一次（「待決定」）。
 6. **收尾**：WPT、文件、限制。
 
 ## 缺點
@@ -184,6 +185,7 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 草稿的九條都確認了（「已決定的事項」）。留到之後的：
 
 - **彈出視窗的 opener 要不要在預設模式提早打開**：第 4 段結束、有兩種模式下的測試結果時問（第 7 條）。
+- **port router（第 5 段）開始前整個再確認一次**（2026-12-01 的要求）：第 5 條定的是方向；動手前把 router 的設計（`details.md` 的「port router」）、和直連的比較、量得到的延遲重新列出來確認，沒有確認不開始第 5 段。
 - 每一段開始前，那一段自己要決定的事（「分階段」）。
 
 ## 之後的可能
