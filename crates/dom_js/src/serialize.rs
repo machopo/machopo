@@ -120,6 +120,55 @@ struct Transferred {
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
 }
 
+/// `payload` as it crosses to another process: the contents of the
+/// buffers it transfers copied out of their backing stores (which this
+/// process then drops: the buffers are detached here), its ports' ends
+/// dropped (no pipe follows them there), and marked if it shares memory
+/// (which nothing outside its agent cluster may read).
+pub(crate) fn into_transferable(payload: SerializedMessage) -> dom_api::TransferableMessage {
+    let (buffers, shared) = payload
+        .transferred
+        .and_then(|transferred| transferred.downcast::<Transferred>().ok())
+        .map_or_else(
+            || (Vec::new(), Vec::new()),
+            |transferred| (transferred.buffers, transferred.shared),
+        );
+    dom_api::TransferableMessage {
+        data: payload.bytes,
+        array_buffers: buffers
+            .iter()
+            .map(|store| store.iter().map(Cell::get).collect())
+            .collect(),
+        ports: payload.ports.len(),
+        locked_to_agent_cluster: !shared.is_empty() || payload.agent_cluster.is_some(),
+    }
+}
+
+/// A message from another process, as this one's: a backing store of each
+/// buffer it transfers, its ports' ends closed ones, and, if it shares
+/// memory, an agent cluster no realm is of (its deserialization fails:
+/// `messageerror`).
+pub(crate) fn from_transferable(message: dom_api::TransferableMessage) -> SerializedMessage {
+    let buffers: Vec<_> = message
+        .array_buffers
+        .into_iter()
+        .map(|bytes| v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared())
+        .collect();
+    SerializedMessage {
+        bytes: message.data,
+        transferred: (!buffers.is_empty()).then(|| {
+            Box::new(Transferred {
+                buffers,
+                shared: Vec::new(),
+            }) as Box<dyn std::any::Any + Send>
+        }),
+        ports: (0..message.ports).map(|_| dom::PortEnd::closed()).collect(),
+        agent_cluster: message
+            .locked_to_agent_cluster
+            .then(|| Box::new(dom::AgentCluster::new(0, url::Origin::new_opaque()))),
+    }
+}
+
 /// The agent cluster of `context`'s realm (`Cx::context_agent_cluster`):
 /// one of its own for a context whose global isn't the DOM's.
 fn agent_cluster_of(

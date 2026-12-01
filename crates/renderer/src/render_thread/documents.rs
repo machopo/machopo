@@ -4318,6 +4318,28 @@ impl dom_api::FrameClient for RendererFrameClient {
             .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
     }
 
+    fn route_message_event(&mut self, message: dom_api::RoutedMessage) {
+        let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
+            source: message.source,
+            source_origin: message.source_origin,
+            target: message.target,
+            target_origin: message.target_origin,
+            message: protocol::renderer::TransferableMessage {
+                data: message.message.data.into(),
+                array_buffers: message
+                    .message
+                    .array_buffers
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                // More ports than the number holds: none any process could
+                // make (each is an object of the poster's).
+                ports: u32::try_from(message.message.ports).unwrap_or(u32::MAX),
+                locked_to_agent_cluster: message.message.locked_to_agent_cluster,
+            },
+        });
+    }
+
     fn frame_detached(&mut self, frame: protocol::FrameToken) {
         let _ = self
             .to_browser

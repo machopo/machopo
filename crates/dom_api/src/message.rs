@@ -199,6 +199,87 @@ pub(crate) fn window_post_message<'gc>(
     Ok(())
 }
 
+/// `postMessage` of a window of another process (`this`): as
+/// `window_post_message`, but who it is for is the browser's and its own
+/// renderer's to check (the target origin goes with it), and it goes in a
+/// task of the poster's window (`Cx::post_remote_window_message`). Lost
+/// with no poster's window: a realm that isn't one holds no window.
+pub(crate) fn remote_window_post_message<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    window: Option<Gc<'gc, dom::Window>>,
+    this: Gc<'gc, dom::RemoteWindow>,
+    message: MessageParam<'_, 'gc>,
+) -> Result<(), ApiError> {
+    let incumbent = window.and_then(|window| cx.document_origin(cx.window_document(window)));
+    let serialize = |origin: &url::Origin| match origin {
+        origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
+        url::Origin::Opaque(_) => "null".to_owned(),
+    };
+    let target_origin = match message.target_origin.unwrap_or("/") {
+        "*" => None,
+        "/" => Some(
+            incumbent
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), serialize),
+        ),
+        url => Some(serialize(
+            &url::Url::parse(url)
+                .map_err(|_| {
+                    ApiError::Dom(DomException {
+                        name: ExceptionName::Syntax,
+                        message: format!(
+                            "Invalid target origin '{url}' in a call to 'postMessage'."
+                        ),
+                    })
+                })?
+                .origin(),
+        )),
+    };
+    let Some(payload) = message.ship(cx) else {
+        return Ok(());
+    };
+    let Some(window) = window else {
+        return Ok(());
+    };
+    let origin = incumbent
+        .as_ref()
+        .map_or_else(|| "null".to_owned(), serialize);
+    cx.post_remote_window_message(
+        window,
+        this,
+        payload,
+        DomString::new(&origin),
+        target_origin,
+    );
+    Ok(())
+}
+
+/// A remote window's `postMessage`, called through `front` (whose `this`
+/// is the remote window): what the table's expansion of `Window`'s is,
+/// with that receiver.
+pub fn call_remote_window_post_message<F: crate::typed::Front>(front: &mut F) {
+    if !front.has_args("postMessage", 1) {
+        return;
+    }
+    front.prepare_window();
+    let Some(message) = <WindowMessage as ArgType>::take(front, 0) else {
+        return;
+    };
+    let result = front.mutate(|cx, op| {
+        let this = op
+            .this_as::<dom::RemoteWindow>(cx)
+            .expect("the caller's check: `this` is a remote window");
+        let message = <WindowMessage as ArgType>::param(op, cx, &message, 0)?;
+        let window = <F as crate::typed::Front>::op_window(op, cx);
+        remote_window_post_message(cx, window, this, message)
+    });
+    crate::typed::release(message);
+    match result {
+        Ok(()) => front.finish(),
+        Err(error) => front.throw(error),
+    }
+}
+
 /// A port's `postMessage(message, transfer)`: the ports transferred are
 /// shipped, and the message goes to the port this one is entangled with
 /// (lost if none).
@@ -273,6 +354,7 @@ pub(crate) fn construct_message_event<'gc, O: OpFront>(
         },
         op.current_context(cx),
         Init {
+            remote_source: None,
             origin: DomString::new(&init.origin),
             last_event_id: DomString::new(&init.lastEventId),
             source: None,
@@ -319,8 +401,14 @@ pub(crate) fn last_event_id<'gc>(
 pub(crate) fn source<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Event>,
-) -> Result<Option<TargetRef<'gc>>, ApiError> {
-    Ok(cx.message_source(message_data(cx, this)))
+) -> Result<Option<crate::typed::MessageSource<'gc>>, ApiError> {
+    let data = message_data(cx, this);
+    Ok(match cx.message_remote_source(data) {
+        Some(remote) => Some(crate::typed::MessageSource::Remote(remote)),
+        None => cx
+            .message_source(data)
+            .map(crate::typed::MessageSource::Target),
+    })
 }
 
 pub(crate) fn ports<'gc>(
@@ -357,6 +445,7 @@ pub(crate) fn init_message_event<'gc, O: OpFront>(
     cx.set_message_event_data(
         this,
         Init {
+            remote_source: None,
             origin: DomString::new(origin),
             last_event_id: DomString::new(last_event_id),
             source: source.map(TargetRef::Window),
@@ -393,12 +482,35 @@ pub(crate) fn run_posted_message<H: ScriptHost>(
                 taken.payload,
                 taken.origin,
                 taken.source.map(|source| Persistent::new(cx.gc, source)),
+                taken
+                    .remote_source
+                    .map(|source| Persistent::new(cx.gc, source)),
+                taken
+                    .forward
+                    .map(|(to, target_origin)| (Persistent::new(cx.gc, to), target_origin)),
                 ports,
             ))
         });
-        let Some((target, payload, origin, source, ports)) = taken else {
+        let Some((target, payload, origin, source, remote_source, forward, ports)) = taken else {
             return false;
         };
+        // For a window of another process: the host's to send on, from
+        // its poster's window if that still has a browsing context.
+        if let Some((to, target_origin)) = forward {
+            if let Some(payload) = payload {
+                let source = source.filter(|source| {
+                    host.read(|cx| !cx.is_discarded(cx.window_document(source.get(cx.gc))))
+                });
+                host.forward_window_message(crate::typed::RemoteWindowMessage {
+                    source,
+                    target: to,
+                    origin: origin.to_string(),
+                    target_origin,
+                    payload,
+                });
+            }
+            return true;
+        }
         // For a `Worker` terminated meanwhile: dropped (HTML's
         // `terminate()` empties its port's message queue); not for one whose
         // worker closed itself after posting it.
@@ -426,6 +538,7 @@ pub(crate) fn run_posted_message<H: ScriptHost>(
                 },
                 Some(cx.global_context(global.get(cx.gc))),
                 Init {
+                    remote_source: remote_source.as_ref().map(|source| source.get(cx.gc)),
                     origin,
                     last_event_id: DomString::new(""),
                     source: source.map(|source| TargetRef::Window(source.get(cx.gc))),

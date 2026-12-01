@@ -317,7 +317,24 @@ pub(crate) struct CrossOriginMember<M>(PhantomData<M>);
 /// script can tell.
 impl<M: TypedMember> bindings::StateInfoMethod<State> for CrossOriginMember<M> {
     fn call(mut info: bindings::StateInfo<'_, State>) {
-        if remote_call::<M>(&mut info) {
+        let this = info.args().this();
+        let remote = {
+            let (state, mut no_gc) = info.state();
+            state
+                .dom
+                .read(|cx| no_gc.unwrap::<RemoteWindow>(cx.gc, this).is_some())
+        };
+        // A window of another process has no realm for the member's own
+        // path to run in. Its `postMessage` takes the same arguments as a
+        // window's of this process, through the same front end.
+        if remote && M::KIND == MemberKind::Method && M::NAME == "postMessage" {
+            let mut front = crate::info_front::InfoFront::<crate::info_front::Method>::new(info);
+            dom_api::call_remote_window_post_message(&mut front);
+            front.report();
+            return;
+        }
+        if remote {
+            remote_call::<M>(&mut info);
             return;
         }
         let mut front = crate::info_front::InfoFront::<crate::info_front::Method>::new(info);
@@ -329,23 +346,14 @@ impl<M: TypedMember> bindings::StateInfoMethod<State> for CrossOriginMember<M> {
     }
 }
 
-/// Whether the receiver is a window in another process, whose member `M`
-/// this then answered: it has no realm for the member's own path to run
-/// in, and only these members (Blink's `RemoteDOMWindow` has no more than
-/// `DOMWindow`'s cross-origin ones). What needs the other process isn't
-/// done yet: `postMessage`, `close()` and `focus()` do nothing, `opener` is
-/// null, and `location` is refused.
-fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) -> bool {
+/// Member `M` of the receiver, a window in another process: it has no
+/// realm for the member's own path to run in, and only these members
+/// (Blink's `RemoteDOMWindow` has no more than `DOMWindow`'s cross-origin
+/// ones). What needs the other process isn't done yet: `close()` and
+/// `focus()` do nothing, `opener` is null, and `location` is refused
+/// (`postMessage` is `CrossOriginMember::call`'s).
+fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) {
     let this = info.args().this();
-    let remote = {
-        let (state, mut no_gc) = info.state();
-        state
-            .dom
-            .read(|cx| no_gc.unwrap::<RemoteWindow>(cx.gc, this).is_some())
-    };
-    if !remote {
-        return false;
-    }
     info.with_scope(|mut scope, mut rv| match (M::NAME, M::KIND) {
         ("window" | "self" | "frames", MemberKind::Getter) => rv.set(this.into()),
         ("length", MemberKind::Getter) => {
@@ -386,7 +394,6 @@ fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) -> boo
         }
         _ => {}
     });
-    true
 }
 
 /// A `SecurityError` for an access of `name` refused.

@@ -114,6 +114,10 @@ pub enum BadMessageReason {
     /// failing, which kill the process): the browser's own mistake, or
     /// what a renderer's messages made it work out. Nothing is given.
     ProcessLockMismatch,
+    /// A `postMessage` routed with a source origin the renderer's lock
+    /// doesn't let it speak for, or one that is no origin's serialization
+    /// (Chromium's `RFPH_POST_MESSAGE_INVALID_SOURCE_ORIGIN`).
+    PostMessageInvalidSourceOrigin,
     /// A DevTools session's state over `DevToolsSessionState::MAX_BYTES`:
     /// more than the renderer's agents and V8 ever write.
     DevToolsSessionStateTooLarge,

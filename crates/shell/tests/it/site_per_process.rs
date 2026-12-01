@@ -5160,3 +5160,110 @@ fn oopif_load_is_relayed_in_process() {
 fn oopif_load_is_relayed_multi_process() {
     run_oopif_load_is_relayed(multi_process());
 }
+
+/// Frames of three processes message each other: a frame to its parent,
+/// the parent back through the event's `source` with a buffer transferred,
+/// a frame to its sibling through `parent[1]` and the sibling back. Each
+/// event's `source` is the window the receiver knows the poster by, its
+/// `origin` the poster's; a message for another origin than the receiver's
+/// isn't delivered. One server answers for both frames' hosts, so a frame
+/// knows the other's origin by its own; the page's it is told in its URL.
+fn run_oopif_post_message(launcher: RendererLauncher) {
+    let common = "const report = (who, log) => { new Image().src = '/report?' + who + '=' + \
+                  encodeURIComponent(log.join(';')); }; \
+                  const origin_of = host => location.origin.replace(location.hostname, host); \
+                  const log = [];";
+    let one = format!(
+        "<!doctype html><title>one</title><script>{common} \
+         addEventListener('message', e => {{ \
+         if (e.data.reply) {{ \
+           log.push(['reply', e.source === parent, e.source === top, e.origin === new URLSearchParams(location.search).get('top'), \
+             new Uint8Array(e.data.buffer).join('/')].join()); \
+           parent[1].postMessage('for two', '*'); \
+         }} else if (e.data === 'back from two') {{ \
+           log.push(['two', e.source === parent[1], e.source === parent, \
+             e.origin === origin_of('c.test')].join()); \
+           report('one', log); \
+         }} else log.push('unexpected ' + JSON.stringify(e.data)); }}); \
+         parent.postMessage({{hello: 'one'}}, '*');</script>"
+    );
+    let two = format!(
+        "<!doctype html><title>two</title><script>{common} \
+         addEventListener('message', e => {{ \
+         log.push([e.data, e.source === parent[0], e.source === parent, \
+           e.origin === origin_of('b.test')].join()); \
+         e.source.postMessage('back from two', e.origin); report('two', log); }}); \
+         parent.postMessage({{hello: 'two'}}, '*');</script>"
+    );
+    let srv = server(&[
+        ("/one", Route::ok("text/html", one)),
+        ("/two", Route::ok("text/html", two)),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+    // The page answers a frame's hello once both said theirs: first with a
+    // message for another origin (lost), then one for the frame's own, a
+    // buffer transferred with it.
+    let page = format!(
+        "<!doctype html><title>top</title><script>{common} const hello = new Set(); \
+         addEventListener('message', e => {{ \
+         const index = [0, 1].findIndex(i => frames[i] === e.source); \
+         log.push([e.data.hello, index, e.origin === new URL(document.querySelectorAll('iframe')[index].src).origin, \
+           e.ports.length].join()); \
+         hello.add(e.data.hello); \
+         if (hello.size < 2) return; \
+         frames[0].postMessage({{reply: 'wrong origin'}}, 'https://wrong.test'); \
+         const buffer = new Uint8Array([1, 2, 3]).buffer; \
+         frames[0].postMessage({{reply: true, buffer}}, new URL(document.querySelector('iframe').src).origin, [buffer]); \
+         log.push('sent ' + buffer.byteLength); report('top', log); }}); \
+         for (const [name, src] of [['one', '{}'], ['two', '{}']]) {{ \
+         const f = document.createElement('iframe'); f.name = name; \
+         f.src = src + '?top=' + encodeURIComponent(location.origin); \
+         document.documentElement.appendChild(f); }}</script>",
+        srv.url_for_host("b.test", "/one"),
+        srv.url_for_host("c.test", "/two"),
+    );
+    let top_srv = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&top_srv.url_for_host("a.test", "/"));
+    let reports = |srv: &TestServer| -> Vec<String> {
+        srv.requests()
+            .into_iter()
+            .filter_map(|request| request.target.strip_prefix("/report?").map(str::to_owned))
+            .collect()
+    };
+    h.until(|_| reports(&srv).len() == 2 && reports(&top_srv).len() == 1);
+    let mut frames = reports(&srv);
+    frames.sort();
+    assert_eq!(
+        frames,
+        [
+            // The page's reply (not the one for another origin), then the
+            // sibling's answer.
+            "one=reply%2Ctrue%2Ctrue%2Ctrue%2C1%2F2%2F3%3Btwo%2Ctrue%2Cfalse%2Ctrue",
+            "two=for%20two%2Ctrue%2Cfalse%2Ctrue",
+        ]
+    );
+    // The two hellos, in either order, each from the frame it says and of
+    // that frame's origin; the buffer detached as it was sent.
+    let top = reports(&top_srv);
+    let top = top[0].strip_prefix("top=").expect("the page's report");
+    let mut events: Vec<&str> = top.split("%3B").collect();
+    assert_eq!(events.pop(), Some("sent%200"));
+    events.sort_unstable();
+    assert_eq!(events, ["one%2C0%2Ctrue%2C0", "two%2C1%2Ctrue%2C0"]);
+    h.shutdown();
+}
+
+#[test]
+fn oopif_post_message_in_process() {
+    run_oopif_post_message(in_process());
+}
+
+#[test]
+fn oopif_post_message_multi_process() {
+    run_oopif_post_message(multi_process());
+}

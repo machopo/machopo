@@ -23,23 +23,24 @@ use crate::typed::{
     IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
     KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
     MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
-    MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names, NamespaceObject,
-    NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement, NewImageData,
-    NewNodeLikeThis, NewObject, NoObject, NoPositionObject, NodesOrStrings, NullableBody,
-    NullableElementOrLong, NullableU32, NumberIfNumber, Numbers, ObservableArray, OptionOrOptGroup,
-    OptionalClampedI64, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
-    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingPromise, PerformanceEntryObject,
-    PerformanceMarkObject, PerformanceMeasureObject, PerformanceNavigationObject,
-    PerformanceObject, PerformanceObserverCallback, PerformanceTimingObject, PopStateEventObject,
-    PositionCallback, PositionErrorCallback, ProgressEventObject, Promise, PromiseOfAnimation,
-    PromiseOfAny, PromiseOfArrayBuffer, PromiseOfJson, PromiseOfString, PromiseOfUint8Array,
-    PromiseOfUndefined, PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement,
-    ReaderResult, Records, RelatedTarget, RequestInfo, ResizeObserverCallback, Rest,
-    RoundRectRadii, Sequence, Serialized, SignalMember, SignalObject, Slottables,
-    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
-    Strings, TargetObject, TextEventObject, TimelineArg, TimerHandler, TransitionEventObject,
-    U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject,
-    WakeLockSentinelObject, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
+    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
+    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
+    NewImageData, NewNodeLikeThis, NewObject, NoObject, NoPositionObject, NodesOrStrings,
+    NullableBody, NullableElementOrLong, NullableU32, NumberIfNumber, Numbers, ObservableArray,
+    OptionOrOptGroup, OptionalClampedI64, OptionalPath2dOrString, OptionalString,
+    OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingPromise,
+    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
+    PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
+    PerformanceTimingObject, PopStateEventObject, PositionCallback, PositionErrorCallback,
+    ProgressEventObject, Promise, PromiseOfAnimation, PromiseOfAny, PromiseOfArrayBuffer,
+    PromiseOfJson, PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined,
+    PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderResult,
+    Records, RelatedTarget, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence,
+    Serialized, SignalMember, SignalObject, Slottables, StaticRangeInitArg, StorageAreaObject,
+    StorageEventObject, StringOrNumber, StringPairs, Strings, TargetObject, TextEventObject,
+    TimelineArg, TimerHandler, TransitionEventObject, U16Default302, UiEventObject,
+    Uint8ClampedArray, UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WhatToShow,
+    WheelEventObject, WindowProxy, WorkerObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -188,7 +189,7 @@ crate::declare! {
         attribute data: AnyOrNull, get = message::data;
         attribute origin: DomString, get = message::origin;
         attribute lastEventId: DomString, get = message::last_event_id;
-        attribute source: Option<EventTarget>, get = message::source;
+        attribute source: Option<MessageEventSource>, get = message::source;
         attribute ports: FrozenArray<MessagePort>, get = message::ports;
         // Legacy. Its `source` a window (Blink's `MessageEventSource`, a
         // port too).

@@ -5966,6 +5966,98 @@ impl WebContents {
         self.sync_remote_frame_loading();
     }
 
+    /// `renderer` posts `message` to the window of the frame it knows as
+    /// `target`, from its frame `source` of `source_origin`, for
+    /// `target_origin` (`RenderFrameProxyHost::RouteMessageEvent`): sent on
+    /// to the frame's renderer, unless
+    ///
+    /// - `source_origin` isn't one `renderer` may speak for (its process
+    ///   lock's site, or opaque): a bad message. The origin is the poster's
+    ///   as it posted, which only its renderer knows (its document may have
+    ///   gone since); the lock is what the browser holds it to;
+    /// - `renderer` has no such proxy, or the frame's renderer is gone:
+    ///   dropped;
+    /// - the frame's document isn't of `target_origin` now: dropped, not to
+    ///   show another origin's renderer what wasn't for it (the frame's
+    ///   renderer compares again: it may have navigated since).
+    ///
+    /// The poster is told to the frame's renderer as its proxy there (every
+    /// renderer of a tree has one of each frame); none for a poster whose
+    /// frame is no more (`LocalLookup::Retired`, or unknown: its message
+    /// was on its way as it went).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the message's fields, with the renderer it came from"
+    )]
+    fn route_message_event(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        source: Option<LocalFrameToken>,
+        source_origin: &str,
+        target: RemoteFrameToken,
+        target_origin: Option<&str>,
+        message: &protocol::renderer::TransferableMessage,
+    ) {
+        let origin = if source_origin == "null" {
+            Some(url::Origin::new_opaque())
+        } else {
+            url::Url::parse(source_origin)
+                .ok()
+                .map(|url| url.origin())
+                .filter(|origin| origin.ascii_serialization() == source_origin)
+        };
+        let allowed = origin.is_some_and(|origin| {
+            crate::site_info::allows_origin(
+                hosts.host_by_id(renderer).and_then(|host| host.site_info()),
+                &origin,
+            )
+        });
+        if !allowed {
+            return self.received_bad_message_from(
+                hosts,
+                renderer,
+                BadMessageReason::PostMessageInvalidSourceOrigin,
+            );
+        }
+        let Some(node) = self.frame_tree.node_of_remote(renderer, target) else {
+            return;
+        };
+        let Some(host) = self
+            .frame_tree
+            .host(node)
+            .filter(|host| !host.crashed)
+            .cloned()
+        else {
+            return;
+        };
+        if target_origin.is_some_and(|target_origin| {
+            self.frame_tree
+                .origin(node)
+                .is_none_or(|origin| crate::frame_tree::serialize_origin(origin) != target_origin)
+        }) {
+            return;
+        }
+        let source = source
+            .and_then(
+                |source| match self.frame_tree.lookup_local(renderer, source) {
+                    Some(LocalLookup::Current(source)) => Some(source),
+                    _ => None,
+                },
+            )
+            .and_then(|source| match self.token_in(source, host.renderer_id()) {
+                Some(FrameToken::Remote(proxy)) => Some(proxy),
+                _ => None,
+            });
+        host.handle.send(RendererMsg::PostMessageEvent {
+            target: host.local_token,
+            source,
+            source_origin: source_origin.to_owned(),
+            target_origin: target_origin.map(str::to_owned),
+            message: message.clone(),
+        });
+    }
+
     /// Each child frame's loading, told to its parent's renderer where that
     /// isn't its own and what it was last told is no longer so
     /// (`FrameTreeNode::DidStartLoading`, `DidStopLoading` to the proxies):
@@ -6486,6 +6578,21 @@ impl WebContents {
                     *scrolling_disabled,
                 );
             }
+            RendererHostMsg::RouteMessageEvent {
+                source,
+                source_origin,
+                target,
+                target_origin,
+                message,
+            } => self.route_message_event(
+                hosts,
+                renderer,
+                *source,
+                source_origin,
+                *target,
+                target_origin.as_deref(),
+                message,
+            ),
             RendererHostMsg::DidDetachFrame { frame } => {
                 let node = match self.frame_tree.resolve_owner_child_token(
                     renderer,

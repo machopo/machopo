@@ -228,6 +228,7 @@ pub(crate) fn create_event<'gc>(
         CreatedEvent::Message => cx.set_message_event_data(
             event,
             dom::MessageEventInit {
+                remote_source: None,
                 origin: dom::DomString::new(""),
                 last_event_id: dom::DomString::new(""),
                 source: None,

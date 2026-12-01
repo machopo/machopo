@@ -2217,6 +2217,14 @@ pub trait ScriptHost {
         let _ = owner;
     }
 
+    /// A message posted to a window of another process, as its task in
+    /// its poster's queue runs: the host's to send on to that process
+    /// (Blink's `RemoteDOMWindow::ForwardPostMessage`). Dropped by default:
+    /// a host with no frames of other processes.
+    fn forward_window_message(&mut self, message: RemoteWindowMessage) {
+        let _ = message;
+    }
+
     /// A message's serialization deserialized in `window`'s realm (HTML's
     /// `StructuredDeserializeWithTransfer`), its ports `ports`' objects:
     /// the value, or none if it can't be (then `messageerror`). None by
@@ -5611,6 +5619,49 @@ impl RetType for Option<WindowProxy> {
             }
         }
     }
+}
+
+/// A `MessageEvent`'s `source` (HTML's `MessageEventSource`): an event
+/// target of this process (a window, a port), or a window of another.
+pub struct MessageEventSource;
+
+/// What a member giving a `MessageEventSource` gives.
+pub enum MessageSource<'gc> {
+    Target(dom::TargetRef<'gc>),
+    Remote(Gc<'gc, dom::RemoteWindow>),
+}
+
+impl RetType for Option<MessageEventSource> {
+    const DESC: TypeDesc = TypeDesc::NullableNode("EventTarget");
+    type Ret<'gc> = Option<MessageSource<'gc>>;
+    pending!(PendingObject, finish_object);
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Self::Pending<O> {
+        match value {
+            Some(MessageSource::Target(target)) => op.ret_object(cx, target.into()),
+            Some(MessageSource::Remote(remote)) => op.ret_object(cx, remote.into()),
+            None => {
+                op.ret_null();
+                None
+            }
+        }
+    }
+}
+
+/// A message for a window of another process, taken from its poster's
+/// queue (`ScriptHost::forward_window_message`): its poster's window (none
+/// if that has no browsing context any more) and origin, the window it is
+/// for, the origin it is for (none: any), and the message.
+pub struct RemoteWindowMessage {
+    pub source: Option<Persistent<dom::Window>>,
+    pub target: Persistent<dom::RemoteWindow>,
+    pub origin: String,
+    pub target_origin: Option<String>,
+    pub payload: dom::SerializedMessage,
 }
 
 /// `HTMLOptionsCollection`'s objects: selects' `options`.

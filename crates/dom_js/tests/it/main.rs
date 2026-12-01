@@ -58,6 +58,7 @@ mod performance;
 mod queries;
 mod ranges;
 mod remote_frame;
+mod remote_message;
 mod remote_window;
 mod resize_observers;
 mod script_members;

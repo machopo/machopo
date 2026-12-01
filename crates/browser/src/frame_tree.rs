@@ -609,7 +609,7 @@ impl FrameTree {
         self.proxy(frame, renderer).is_some()
     }
 
-    /// The remote proxy token representing `frame` inside `renderer`, if any.
+    /// What `renderer` knows `frame` by, if it has a proxy of it.
     pub fn proxy_token_in(
         &self,
         frame: FrameTreeNodeId,

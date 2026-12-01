@@ -1934,6 +1934,34 @@ impl RenderThread {
             RendererMsg::SetRemoteFrameSurface { remote, surface_id } => {
                 self.handle_set_remote_frame_surface(local_root, remote, surface_id);
             }
+            // A window is posted to once its document is here: there is an
+            // engine by then.
+            RendererMsg::PostMessageEvent {
+                target,
+                source,
+                source_origin,
+                target_origin,
+                message,
+            } => {
+                if let Some(engine) = &mut self.engine {
+                    engine.post_message_event(
+                        target,
+                        source,
+                        source_origin,
+                        target_origin,
+                        dom_api::TransferableMessage {
+                            data: message.data.to_vec(),
+                            array_buffers: message
+                                .array_buffers
+                                .iter()
+                                .map(|buffer| buffer.to_vec())
+                                .collect(),
+                            ports: usize::try_from(message.ports).unwrap_or(usize::MAX),
+                            locked_to_agent_cluster: message.locked_to_agent_cluster,
+                        },
+                    );
+                }
+            }
             // A proxy on an `<iframe>` is made by the engine's swap: before
             // there is an engine there is none to tell of.
             RendererMsg::RemoteFrameLoading { remote, loading } => {

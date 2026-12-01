@@ -586,6 +586,57 @@ impl ScriptEngine for V8Engine {
         self.state().frames.mark_remote_crashed(remote)
     }
 
+    fn post_message_event(
+        &mut self,
+        target: dom_api::LocalFrameToken,
+        source: Option<dom_api::RemoteFrameToken>,
+        source_origin: String,
+        target_origin: Option<String>,
+        message: dom_api::TransferableMessage,
+    ) -> bool {
+        let state = self.state();
+        let Some(document) = state
+            .frames
+            .of_token(target)
+            .and_then(|frame| state.frames.get(frame))
+            .map(|frame| frame.document.clone())
+        else {
+            return false;
+        };
+        let source = source
+            .and_then(|source| state.frames.remote(source))
+            .map(|source| source.window.clone());
+        let payload = crate::serialize::from_transferable(message);
+        state.dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            let Some(window) = cx.window_of(document) else {
+                return;
+            };
+            // Not of that origin any more (it navigated since the browser
+            // looked, or the browser's renderer isn't to be believed):
+            // the message is lost, and the ports with it.
+            if let Some(target_origin) = &target_origin {
+                let origin = dom_api::origin(cx, document).map_or_else(
+                    || "null".to_owned(),
+                    |origin| match origin {
+                        origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
+                        url::Origin::Opaque(_) => "null".to_owned(),
+                    },
+                );
+                if origin != *target_origin {
+                    return;
+                }
+            }
+            cx.post_window_message_from_remote(
+                window,
+                payload,
+                dom::DomString::new(&source_origin),
+                source.as_ref().map(|source| source.get(cx.gc)),
+            );
+        });
+        true
+    }
+
     fn set_remote_frame_loading(
         &mut self,
         remote: dom_api::RemoteFrameToken,

@@ -173,7 +173,7 @@ Blink 不在呼叫的當下送 IPC，而是排一個 task（`kInternalPostMessag
 | | A：IO thread 的 router | B：renderer 直連 | C：這份不做 |
 | --- | --- | --- | --- |
 | 要新做的 | router、五則訊息、local pipe 的匯出 | `ipc` 多一種可以附的 handle（通道的一端，三個平台各做一次：現在只有共用記憶體、data pipe 的讀端、唯讀的檔案），由 Browser 建好通道、兩端各給一個 renderer（方向還是 Browser → renderer，不用讓 renderer 附 handle）；renderer 這一側「對方不可信」的端點設定（現在 child 在幾處信任 host）；port 再轉手時，renderer 手上的那一端要嘛交回 Browser（renderer 要能附 handle：Windows 上要由 Browser 從 renderer 的 process 複製出來，不能看 renderer 寫的數值），要嘛照 mojo 留轉送的代理再收掉。sandbox 要不要改沒有查過 | 無 |
-| 每則訊息 | 兩次 IPC（renderer → Browser → renderer） | 一次 | — |
+| 每則訊息 | 兩次 IPC（renderer → Browser → renderer）；延遲見 `progress.md` 的「port router 的延遲」 | 一次 | — |
 | 不可信的 renderer | 只和 Browser 說話，核對集中在一處 | 直接對另一個 renderer 送 bytes：對方的解碼成為攻擊面 | — |
 | 結果 | port 到哪裡都能用 | 一樣，高頻率時較快 | 跨網站的 iframe 收到的 port 不能用：用 `MessageChannel` 的嵌入元件壞掉 |
 
@@ -226,6 +226,33 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 - `CreateLocalRoot` 加 `replaces`（Chromium 的 `previous_frame_token`）：鏡像讓目標的 renderer 先有這個 frame 自己的 proxy，local root 在第一份文件 commit 時取代它：接手它在 parent 底下的位置和它的 global proxy（別的 frame 拿著的那個 window 變成 local 的，同源就讀得到）。commit 之前 proxy 照舊；local root 沒 commit 就被丟掉時 proxy 留著。Browser 在升格（`finish_speculative_promotion`）時把那個 proxy 從表裡拿掉，不送訊息：renderer 已經用掉了。local root 所以不用「前一個兄弟」。
 - 子 frame 的節點建立時名字就是容器的 `name`（`FrameTreeNode` 的 `frame_name`）：之前要等 renderer 回報改名才有，別的 renderer 的 proxy 用名字找不到它。
 - local root 被拿掉（`DestroyLocalRoot`）時，它的 window 從遠端 parent 的子 window 裡拿掉。
+
+## 第 3 段的設計
+
+照「已決定的事項」第 4、13、14、15 條。3a 是 `postMessage`，3b 是導覽。
+
+**3a：送的一方**
+
+- 遠端 window 的 `postMessage` 和 local 的走同一套參數（`WindowMessage`：訊息、`targetOrigin` 或 options、transfer list），所以序列化、port 的 ship、`ArrayBuffer` 的 detach 都在呼叫的當下做完（HTML 的順序）。成員的呼叫是 `dom_api` 手寫的一個（表的巨集替每個成員產生的那一種，接收者換成 `RemoteWindow`），`dom_js` 的 `remote_call` 在成員是 `postMessage` 時交給它。
+- 呼叫的當下記下來源的 window（incumbent）和它的 origin，把訊息排進**來源的 window 自己的** posted message 佇列，標著「給哪個遠端 window」和 `targetOrigin`：那個 task 跑的時候不 dispatch，交給 host 轉送（Blink 的 `RemoteDOMWindow::SchedulePostMessage`：IPC 在之後的 task 才送，呼叫之後同一段 script 送的其他 IPC 先到 Browser）。來源的 window 那時已經沒有 browsing context 的話，來源是沒有。
+- host（engine）把 `SerializedMessage` 換成能過 process 的樣子（`dom_api::TransferableMessage`：位元組、每個 transfer 的 `ArrayBuffer` 的內容、port 的個數、是不是鎖在 agent cluster），交給來源的 local root 的 `FrameClient::route_message_event`；renderer 送 `RouteMessageEvent`。
+
+**3a：Browser**
+
+- 核對：`source` 是送的 renderer 的 frame（已經不在的當成沒有）；`source_origin` 是那個 renderer 的鎖准的（`site_info::allows_origin`，不准是 bad message）；送的 renderer 有 `target` 這個 proxy；`target_origin` 有指定而目標最後 commit 的 origin 不同源時靜靜丟掉。
+- 來源在目標的 renderer 的 token：同一棵樹裡一定有（鏡像），是它的 proxy 的。
+- 送 `PostMessageEvent { target: LocalFrameToken, source, source_origin, target_origin, message }` 給目標的 local root。內容的那一塊 Browser 不看，照原樣轉（現有的大資料路徑）。
+
+**3a：收的一方**
+
+- 找到 `target` 的 window，再比一次 `target_origin`；建 `SerializedMessage`（位元組、新的 backing store、死的 port、鎖著的給一個沒有人在的 agent cluster，所以 `messageerror`），排進那個 window 的 posted message 佇列，`source` 是來源的 `RemoteWindow`。
+- `MessageEvent.source` 可以是遠端的 window（`PostedMessage` 和 `MessageEventData` 多記一種來源）。
+
+**3b：導覽**
+
+- 遠端 window 的 `location`：一個遠端的 `Location`（`FunctionTemplate::new_remote_instance`），只有設 `href` 和 `replace()`；兩者都是導覽那個 frame，交給來源的 `FrameClient`（`BeginNavigation { frame: Remote(..) }`，已經有）。
+- 具名的導覽（`window.open(url, name)`、`<a target>`）找到遠端的 frame 時一樣。
+- `sandbox_allows_navigation` 拿 `DomWindow`；Browser 補第 15 條列的核對。
 
 ## remote context 的驗證
 

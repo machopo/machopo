@@ -12,7 +12,8 @@
 | 1b. renderer：`dom::RemoteWindow`、`DomWindow`、遠端的 WindowProxy；`contentWindow`、`parent`、`top`、`frames[i]`、`length`、具名、`closed` | 完成 | 2026-12-01 |
 | 1c. Browser 的 proxy 補成整棵樹的鏡像（`previous_sibling`、`replaces`）；整合測試 | 完成 | 2026-12-01 |
 | 2. `load` 的接力：`RemoteFrameLoading`、`DispatchLoadEventForFrameOwner`、父頁面的 `load` 等遠端的子 frame、`<iframe onload>`；拿掉 headless 的過渡等待 | 完成 | 2026-12-01 |
-| 3. `postMessage` 和導覽：`RouteMessageEvent`、`PostMessageEvent`、來源 proxy 按需補；遠端的 `location`、具名的導覽 | 還沒開始 | |
+| 3a. `postMessage`：`RouteMessageEvent`、`PostMessageEvent`、transfer 的 `ArrayBuffer`、`event.source` | 完成 | 2026-12-01 |
+| 3b. 導覽：遠端的 `location`、具名的導覽、「能不能導覽」 | 還沒開始 | |
 | 4. 跨網站彈出視窗的 `opener`：Browser 記 opener、main frame 的 proxy、opener 的鏈、`close()`、`closed`、`focus()` | 還沒開始 | |
 | 5. 跨 renderer 的 `MessagePort`：port router（開始前再確認一次） | 還沒開始 | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
@@ -29,7 +30,72 @@
 ### 排程之前（2026-12-01，Linux，Fedora 45，x86_64）
 
 - remote context 的身分互換用暫時的綁定實測過（`details.md` 的「remote context 的驗證」）；綁定和測試都還原了。
-- 還沒驗證的：舊文件在 `pagehide` 送的訊息和來源 frame 已經拿掉時的行為（第 4 條的理由是從程式的結構推的）；router 每則訊息兩次 IPC 的延遲。
+- 還沒驗證的：舊文件在 `pagehide` 送的訊息和來源 frame 已經拿掉時的行為（第 4 條的理由是從程式的結構推的）。router 每則訊息兩次 IPC 的延遲在 macOS 和 Linux 上量過（下一段），Windows 還沒量。
+
+### port router 的延遲
+
+2026-12-01，macOS 26.6.2，Apple M4（4 顆效能核心、6 顆節能核心），release build，機器閒著。量的是 router 比直連多付多少；用的是一個暫時的 `ipc` 整合測試（`#[ignore]`，在 `0147-ipc-latency` 這個不 merge 的 branch 上：`crates/ipc/tests/it/latency.rs`），只用現有的平台通道、`IoLoop` 和 `SharedBuffer`，region 的上限和 `protocol` 一樣（64 MiB）：
+
+- 三個 process：host（測試本身，一條 IO thread 服務所有通道，像 Browser）、child A（在自己的 IO thread 上送一則、等它回來再送下一則，每次來回各自計時）、child B（送回去）。收到內容的一方都先複製出來（像 renderer 解序列化），訊息的內容是 `SharedBuffer`。
+- **一跳**：host 的 IO thread 自己把 A 的訊息送回去（A → host → A），同一套平台通道和迴圈，每個方向一跳。分兩種：有 region（64 KiB 以上走 host 建的 region，等於 renderer 之間直連、Browser 給那條通道 region），和兩邊都沒有 region（64 KiB 以上放在訊息裡，macOS 上走 out-of-line；region 只有 Browser 建，屬於 Browser 和一個 renderer 之間的通道，所以直連而不另外給 region 就是這樣）。
+- **兩跳**：host 的 IO thread 把 A 的訊息轉給 B，B 的回答再轉給 A（A → host → B → host → A），代表 router。分三種：host 把 region 裡的內容先複製到自己的記憶體、再複製進給下一條通道的 region（兩次，直接解碼成位元組再送就是這樣）；從 A 的 region 直接複製進 B 的（一次，`take_region` 加 `copy_to`）；64 KiB 以上放在一塊只裝 A 給 B 的內容的 region（B 給 A 的另一塊），host 不碰內容，只轉送長度和讀的一方的「讀完了」（專用 region；測試裡用 POSIX 的共用記憶體代替 Browser 會建的 region，host 只建、不 map）。
+- 10 輪，五種輪流跑，每輪一組新的 process；每種大小先跑一批不計時的。下表是 10 輪的中位數取中位數。
+
+來回（µs）：
+
+| 大小 | 一跳，有 region | 一跳，沒有 region | 兩跳，複製兩次 | 兩跳，複製一次 | 兩跳，專用 region |
+| --- | --- | --- | --- | --- | --- |
+| 64 B | 5.8 | 6.6 | 12.1 | 12.8 | 12.6 |
+| 1 KiB | 6.4 | 7.4 | 13.6 | 14.1 | 14.0 |
+| 16 KiB | 9.2 | 9.2 | 18.5 | 18.5 | 18.3 |
+| 64 KiB | 10.9 | 28.6 | 31.5 | 23.5 | 20.2 |
+| 256 KiB | 25.8 | 83.0 | 55.0 | 49.8 | 35.3 |
+| 1 MiB | 96.0 | 304.9 | 213.8 | 152.7 | 103.2 |
+| 4 MiB | 397.0 | 1097.3 | 836.8 | 583.8 | 401.4 |
+
+host 的 IO thread 處理一則花的時間（µs；一跳是它送回去，兩跳是它轉送）：
+
+| 大小 | 一跳，有 region | 一跳，沒有 region | 兩跳，複製兩次 | 兩跳，複製一次 | 兩跳，專用 region |
+| --- | --- | --- | --- | --- | --- |
+| 64 KiB | 3.8 | 9.2 | 5.0 | 3.0 | 1.0 |
+| 256 KiB | 11.7 | 33.9 | 11.8 | 6.5 | 1.0 |
+| 1 MiB | 49.5 | 142.8 | 53.0 | 20.2 | 1.0 |
+| 4 MiB | 192.9 | 534.9 | 203.7 | 90.9 | 0.9 |
+
+- **小的訊息**（64 KiB 以下各種一跳、各種兩跳走的都是同一條路）：單程多約 2～4 µs。同樣的量法跑了五次，一跳的中位數每次落在約 5 或約 6.5 µs（可能是排到哪種核心，沒有確認），兩跳在 11～14 µs，多出來的在 2.3 到 4.4 µs 之間。
+- **專用 region**：每一種大小都只比「一跳，有 region」多 2～5 µs（單程），也就是只多一跳；host 每則約 1 µs，和大小無關。
+- **複製兩次、一次**：大的訊息隨大小多付（1 MiB 單程多 59 或 28 µs），Browser 的 IO thread 每 MiB 花 53 或 20 µs。這條 thread 是所有 renderer 共用的：轉大訊息的時間其他通道的訊息都在等。
+- **直連而沒有 region**：64 KiB 以上比每一種 router 都慢（1 MiB 來回 305 µs）。macOS 上 out-of-line 的訊息每 MiB 每則多花約 100 µs（比走 region），原因沒有細查。
+- p99 的順序和中位數一樣（1 MiB：119、386、267、191、127 µs）。64 KiB 以上的數字，同一種做法在不同次的執行之間差到三成（收到的一方怎麼複製出來不同）；上表五種是同一次執行，互相比較。
+- 沒有量到的：renderer 的 IO thread 把訊息交給 main thread 的那一段（每種做法都要付）；Browser 的 IO thread 同時忙別的通道時的排隊（這裡它閒著）；Linux 和 Windows（Linux 上沒有 region 的大訊息走 socket，是另一種成本）。
+
+**Linux**（2026-12-01，Fedora 45，kernel 7.3.3，AMD Ryzen AI 9 HX 370（24 個 thread），release build；同一個測試、同樣 10 輪，機器上沒有別的工作在跑）。
+
+來回（µs）：
+
+| 大小 | 一跳，有 region | 一跳，沒有 region | 兩跳，複製兩次 | 兩跳，複製一次 | 兩跳，專用 region |
+| --- | --- | --- | --- | --- | --- |
+| 64 B | 7.0 | 6.6 | 15.4 | 15.4 | 14.8 |
+| 1 KiB | 4.5 | 4.5 | 15.4 | 10.9 | 11.1 |
+| 16 KiB | 8.7 | 8.4 | 22.1 | 17.9 | 17.7 |
+| 64 KiB | 13.6 | 17.3 | 28.8 | 25.9 | 18.0 |
+| 256 KiB | 32.5 | 67.2 | 64.5 | 51.5 | 37.2 |
+| 1 MiB | 119.2 | 258.9 | 242.6 | 177.4 | 130.1 |
+| 4 MiB | 594.5 | 1912.8 | 1539.4 | 1031.3 | 590.8 |
+
+host 的 IO thread 處理一則花的時間（µs）：
+
+| 大小 | 一跳，有 region | 一跳，沒有 region | 兩跳，複製兩次 | 兩跳，複製一次 | 兩跳，專用 region |
+| --- | --- | --- | --- | --- | --- |
+| 64 KiB | 5.3 | 5.7 | 5.8 | 4.1 | 0.9 |
+| 256 KiB | 13.8 | 24.9 | 13.9 | 8.1 | 0.8 |
+| 1 MiB | 56.3 | 82.9 | 56.5 | 25.1 | 0.7 |
+| 4 MiB | 268.9 | 823.2 | 314.5 | 141.6 | 1.0 |
+
+- 結論的方向和 macOS 一樣：小訊息的 router 單程多約 3～5 µs（64 B：(15.4 − 7.0) / 2；1 KiB 的三種兩跳走同一條路卻量到 10.9 到 15.4，是每輪之間的雜訊，64 B 的一跳十輪的中位數從 3.7 到 7.9）；專用 region 在 64 KiB 以上每種大小都貼著「一跳，有 region」（1 MiB 來回 130 對 119 µs），host 每則約 1 µs；複製兩次、一次隨大小多付（1 MiB 來回多 123、58 µs），host 的 IO thread 每 MiB 花 56、25 µs。
+- 直連而沒有 region 在 Linux 上 64 KiB 以上也比專用 region 的 router 慢，1 MiB 以上比每一種 router 都慢（大訊息走 socket：4 MiB 來回 1.9 ms，host 每則 0.8 ms）。
+- p99（1 MiB，同樣的順序）：170、416、286、237、165 µs。
+- Windows 還沒量。
 
 ### 1a、1b（2026-12-01，Linux，Fedora 45，x86_64；V8 是本機從 fork 的 `6914da8` 編的，release 還沒出來）
 
@@ -55,3 +121,12 @@
 - **和草稿不同的**：Browser 只告訴父 frame 的 renderer、文件只看直接的子 frame（「已決定的事項」第 6 條和「`load` 的接力」那一節改寫了，附理由）。
 - **不穩定的測試**：第 1 段那個 frame 搬家的測試在這一段的修改之後又失敗一次，才查到真正的原因（見上面 1c 的那一條，改過了）。修完之後 `oopif_` 的所有測試一起連跑 80 次都過。
 - **跑過的**：`cargo test --workspace` 5525 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；WPT（預設模式）`html/semantics/embedded-content/the-iframe-element`、`html/browsers/windows`、`html/browsers/the-window-object`：只有第 1 段記的那個過期的預期。
+
+### 3a（2026-12-01，Linux，Fedora 45，x86_64；V8 是 `machopo-v152.2.0-34`）
+
+- **新的測試**：`dom_js` 的 `remote_message`（6 個：送給遠端 window 的訊息在 script 之後的 task 才交給 host，帶著送的 frame、它的 origin、目標的 proxy、`targetOrigin`（任何、指定的 origin 的序列化、`/` 和預設是送的自己的）；參數的檢查和 local 的一樣；transfer 的 `ArrayBuffer` 的內容跟著走、送的一方 detach、port 算個數；收到的是 `message` 事件，`source` 是那個遠端 window、`origin` 是 Browser 給的，`targetOrigin` 不合的丟掉、來源不在了是沒有 source、不是這裡的 frame 回 false；buffer 的內容和死的 port；共用記憶體是 `messageerror`）。`browser` 的 `site_per_process` 多 2 個（轉送的訊息的來源 origin：自己網站的、`null`、不存在的 proxy 都不結束 renderer；別的網站的、不是 origin 的寫法會）。`shell` 的 `site_per_process` 多 2 個（in-process 和多 process）：三個 process 的 frame 互相送、用 `event.source` 回、經過 `parent[1]` 給兄弟、transfer 一個 buffer、`targetOrigin` 不合的沒到。
+- **mutation test**（`mutants-3a.toml`）：14 個，14 個抓到。
+- **測試守不住的**（`docs/test-gaps.md`）：Browser 那一次 `targetOrigin` 的比對（renderer 會再比一次）；送出去的訊息帶共用記憶體時的標記。
+- **沒有做的**（`docs/limitations.md`）：目標是來源的子孫時先送還沒送的大小（Chromium 的順序）；port 在對面是死的（第 13 條）。
+- **寫測試時碰到、沒有查的**：別的 process 的 frame 裡 `document.referrer` 是空的（測試原本用它知道上層的 origin，改成用網址參數傳）。沒有確認是不是只在 `--site-per-process` 下，也沒有修。
+- **跑過的**：`cargo test --workspace` 5535 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試一起連跑 40 次都過；WPT（預設模式）`webmessaging` 沒有非預期的結果。

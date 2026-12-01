@@ -3509,3 +3509,109 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
     assert_mirrored(&tab);
     tab.shutdown();
 }
+
+/// A `postMessage` a renderer asks the browser to route: for a proxy it
+/// doesn't have, nothing happens; of an origin its process may speak for
+/// (its site's, or opaque), it goes on; of another's, or of what is no
+/// origin, the renderer is ended (`RFPH_POST_MESSAGE_INVALID_SOURCE_ORIGIN`).
+#[test]
+fn a_message_routed_of_an_origin_its_renderer_doesnt_host_ends_the_renderer() {
+    let srv = server(&[("/b", Route::ok("text/html", "<p>b</p>"))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let b_origin = b_url.trim_end_matches("/b").to_owned();
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str()) && !tree.has_speculative(child)
+        })
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let renderer = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let source = tab.contents.frame_tree().local_token(child);
+    let top = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(root, renderer)
+        .expect("the frame's renderer has a proxy of the page");
+    let route = |source_origin: &str, target| RendererHostMsg::RouteMessageEvent {
+        source,
+        source_origin: source_origin.to_owned(),
+        target,
+        target_origin: None,
+        message: protocol::renderer::TransferableMessage::default(),
+    };
+    for message in [
+        route(&b_origin, top),
+        route("null", top),
+        // A proxy it doesn't have: one deleted as the message was on its way.
+        route(&b_origin, protocol::RemoteFrameToken([0xEE; 16])),
+    ] {
+        tab.contents
+            .on_renderer_message_from(&mut tab.hosts, renderer, &message);
+        assert!(!tab.contents.frame_tree().is_crashed(child));
+        assert_eq!(tab.hosts.len(), 2);
+    }
+    // The page's origin isn't the frame's process's to speak for.
+    let a_origin = top_srv
+        .url_for_host("a.test", "/")
+        .trim_end_matches('/')
+        .to_owned();
+    tab.contents
+        .on_renderer_message_from(&mut tab.hosts, renderer, &route(&a_origin, top));
+    tab.wait_for(|tab| tab.contents.frame_tree().is_crashed(child));
+    tab.shutdown();
+}
+
+/// What is no origin's serialization ends the renderer too.
+#[test]
+fn a_message_routed_of_no_origin_ends_the_renderer() {
+    let srv = server(&[("/b", Route::ok("text/html", "<p>b</p>"))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str()) && !tree.has_speculative(child)
+        })
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let renderer = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let top = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(root, renderer)
+        .expect("the frame's renderer has a proxy of the page");
+    // The frame's own origin, with a path: not how an origin is written.
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        renderer,
+        &RendererHostMsg::RouteMessageEvent {
+            source: None,
+            source_origin: b_url.clone(),
+            target: top,
+            target_origin: None,
+            message: protocol::renderer::TransferableMessage::default(),
+        },
+    );
+    tab.wait_for(|tab| tab.contents.frame_tree().is_crashed(child));
+    tab.shutdown();
+}

@@ -239,6 +239,13 @@ pub trait FrameClient {
         let _ = title;
     }
 
+    /// A message posted to a window of another process, as its task runs:
+    /// the browser's to route (Blink's `RemoteFrameHost::RouteMessageEvent`).
+    /// Dropped by default.
+    fn route_message_event(&mut self, message: RoutedMessage) {
+        let _ = message;
+    }
+
     /// Script's navigation of a frame, `asked`, as the operation that
     /// asked for it ends (Blink's `LocalFrameClient::BeginNavigation`,
     /// called from the setter): what goes to the browser goes now, before
@@ -371,6 +378,34 @@ pub struct ChildNavigationAsked<'a> {
     /// (HTML's `has transient activation`, read without consuming), for
     /// Fetch Metadata's `Sec-Fetch-User`.
     pub has_user_activation: bool,
+}
+
+/// A message as it crosses to another process (Blink's
+/// `TransferableMessage`): its serialization, the contents of each
+/// `ArrayBuffer` it transfers (in the order the serialization numbers
+/// them), how many ports it ships (which no pipe follows there yet: the
+/// other side makes as many, entangled with nothing), and whether it holds
+/// what only its own agent cluster may deserialize (a `SharedArrayBuffer`:
+/// `messageerror` anywhere else).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferableMessage {
+    pub data: Vec<u8>,
+    pub array_buffers: Vec<Vec<u8>>,
+    pub ports: usize,
+    pub locked_to_agent_cluster: bool,
+}
+
+/// A `postMessage` to a window of another process, for the browser to
+/// route (`FrameClient::route_message_event`): its poster's frame (none if
+/// that has no browsing context any more) and origin as it posted, the
+/// proxy it is for, the origin it is for (none: any), and the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedMessage {
+    pub source: Option<crate::LocalFrameToken>,
+    pub source_origin: String,
+    pub target: crate::RemoteFrameToken,
+    pub target_origin: Option<String>,
+    pub message: TransferableMessage,
 }
 
 /// Parameters for creating an out-of-process `RemoteFrame` proxy inside the
@@ -918,6 +953,23 @@ pub trait ScriptEngine: ParserHost {
     /// Marks `remote` as crashed (clearing its embedded surface) so the owner
     /// iframe knows its child process died. Returns whether `remote` existed.
     fn child_frame_crashed(&mut self, _remote: crate::RemoteFrameToken) -> bool {
+        false
+    }
+
+    /// A message from a window of another process (`source`, the proxy
+    /// here of its frame; none if that is no more) of `source_origin`, for
+    /// frame `target`'s window (Blink's `LocalFrame::PostMessageEvent`):
+    /// a task of that window's posted message task source, unless the
+    /// window isn't of `target_origin` (none: any) any more. Returns
+    /// whether `target` is a frame here.
+    fn post_message_event(
+        &mut self,
+        _target: crate::LocalFrameToken,
+        _source: Option<crate::RemoteFrameToken>,
+        _source_origin: String,
+        _target_origin: Option<String>,
+        _message: TransferableMessage,
+    ) -> bool {
         false
     }
 

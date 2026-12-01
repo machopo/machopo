@@ -1,0 +1,121 @@
+# RFC 0147, Stage 3a: postMessage to and from a window of another process
+# (routed in a task of the poster's, with its frame and origin, the target
+# origin and the message as it crosses; the browser's check of the source
+# origin; a message event whose source is the remote window).
+timeout = 3000
+test = ["sh", "-c", "cargo test -q -p dom_js --test it remote_message && cargo test -q -p browser --test it a_message_routed && cargo test -q -p shell --test it oopif_post_message"]
+
+[[mutant]]
+name = "a message for the poster's own origin is for any"
+file = "crates/dom_api/src/message.rs"
+from = '''        "/" => Some(
+            incumbent
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), serialize),
+        ),'''
+to = '''        "/" => None,'''
+
+[[mutant]]
+name = "the target origin doesn't go with the message"
+file = "crates/dom_api/src/message.rs"
+from = '''        target_origin,
+    );
+    Ok(())
+}
+
+/// A remote window's `postMessage`, called'''
+to = '''        None,
+    );
+    Ok(())
+}
+
+/// A remote window's `postMessage`, called'''
+
+[[mutant]]
+name = "a message for a remote window is dispatched at its poster"
+file = "crates/dom/src/message.rs"
+from = '''        message.forward_to.set(self.gc, Some(target));'''
+to = '''        let _ = target;'''
+
+[[mutant]]
+name = "a message from a remote window has no source"
+file = "crates/dom/src/message.rs"
+from = '''        message.remote_source.set(self.gc, source);'''
+to = '''        let _ = source;'''
+
+[[mutant]]
+name = "a forwarded message's ports are taken from it"
+file = "crates/dom/src/message.rs"
+from = '''        let ends = if forward.is_some() {'''
+to = '''        let ends = if forward.is_some() && false {'''
+
+[[mutant]]
+name = "a forwarded message isn't handed to the host"
+file = "crates/dom_api/src/message.rs"
+from = '''                host.forward_window_message(crate::typed::RemoteWindowMessage {
+                    source,'''
+to = '''                drop(crate::typed::RemoteWindowMessage {
+                    source,'''
+
+[[mutant]]
+name = "shared memory from another process deserializes"
+file = "crates/dom_js/src/serialize.rs"
+from = '''        agent_cluster: message
+            .locked_to_agent_cluster
+            .then('''
+to = '''        agent_cluster: (message.locked_to_agent_cluster && false)
+            .then('''
+
+[[mutant]]
+name = "a renderer delivers a message for another origin"
+file = "crates/dom_js/src/engine.rs"
+from = '''                if origin != *target_origin {
+                    return;
+                }'''
+to = '''                if origin != *target_origin && false {
+                    return;
+                }'''
+
+[[mutant]]
+name = "a routed message names no poster"
+file = "crates/dom_js/src/listeners.rs"
+from = '''            source: source.map(|(token, _)| token),'''
+to = '''            source: source.and_then(|_| None),'''
+
+[[mutant]]
+name = "a remote window's postMessage does nothing"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''        if remote && M::KIND == MemberKind::Method && M::NAME == "postMessage" {'''
+to = '''        if remote && M::KIND == MemberKind::Method && M::NAME == "postMessage" && false {'''
+
+[[mutant]]
+name = "the browser routes a message of any origin"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if !allowed {
+            return self.received_bad_message_from('''
+to = '''        if !allowed && false {
+            return self.received_bad_message_from('''
+
+[[mutant]]
+name = "the browser takes what isn't an origin's serialization"
+file = "crates/browser/src/web_contents.rs"
+from = '''                .filter(|origin| origin.ascii_serialization() == source_origin)'''
+to = '''                .filter(|_| true)'''
+
+[[mutant]]
+name = "the browser tells the receiver of no source"
+file = "crates/browser/src/web_contents.rs"
+from = '''                Some(FrameToken::Remote(proxy)) => Some(proxy),
+                _ => None,
+            });
+        host.handle.send(RendererMsg::PostMessageEvent {'''
+to = '''                Some(FrameToken::Remote(_)) => None,
+                _ => None,
+            });
+        host.handle.send(RendererMsg::PostMessageEvent {'''
+
+[[mutant]]
+name = "a message from another process brings no ports"
+file = "crates/dom_js/src/serialize.rs"
+from = '''        ports: (0..message.ports).map(|_| dom::PortEnd::closed()).collect(),'''
+to = '''        ports: Vec::new(),'''

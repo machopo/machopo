@@ -259,6 +259,21 @@ pub struct FrameReplicationState {
     pub sandbox: crate::sandbox::SandboxFlags,
 }
 
+/// A `postMessage`'s message as it crosses processes (Blink's
+/// `TransferableMessage`): its serialization, the contents of each
+/// `ArrayBuffer` it transfers, how many ports it ships (no pipe follows
+/// them yet: the receiver makes as many, entangled with nothing), and
+/// whether only its own agent cluster may deserialize it (it shares
+/// memory: `messageerror` elsewhere). The browser routes it without
+/// looking inside: what it checks is beside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferableMessage {
+    pub data: crate::big_buffer::BigBuffer,
+    pub array_buffers: Vec<crate::big_buffer::BigBuffer>,
+    pub ports: u32,
+    pub locked_to_agent_cluster: bool,
+}
+
 /// A message routed to or from a single local root instance inside a
 /// renderer process (`Some(token)`), or belonging to the renderer process
 /// itself (`None`): the routing envelope over the fixed 2-destination
@@ -373,6 +388,21 @@ pub enum RendererMsg {
     /// represented by `remote` has crashed (Chromium's
     /// `RemoteFrame::ChildProcessGone`). Routed to the parent's `local_root`.
     ChildFrameCrashed { remote: crate::RemoteFrameToken },
+    /// A `postMessage` from a window of another process, for frame
+    /// `target`'s window (Chromium's `LocalFrame::PostMessageEvent`):
+    /// `source` is the poster's frame's proxy in this renderer process
+    /// (none if the frame is no more), `source_origin` the poster's origin
+    /// as it posted, which the browser checked its process may speak for;
+    /// `target_origin` the origin it is for (none: any), which the browser
+    /// compared with the frame's as it routed and the renderer compares
+    /// again. Routed to the target's `local_root`.
+    PostMessageEvent {
+        target: crate::LocalFrameToken,
+        source: Option<crate::RemoteFrameToken>,
+        source_origin: String,
+        target_origin: Option<String>,
+        message: TransferableMessage,
+    },
     /// Tells the parent process that the out-of-process child frame `remote`
     /// is loading, or no longer (Chromium's `RemoteFrame::DidStartLoading`
     /// and `DidStopLoading`): while it is, the document its `<iframe>` is in
@@ -1227,6 +1257,20 @@ pub enum RendererHostMsg {
     DidChangeSrcDoc {
         frame: crate::FrameToken,
         srcdoc: String,
+    },
+    /// `postMessage` to a window of another process, for the browser to
+    /// route (Chromium's `RemoteFrameHost::RouteMessageEvent`): `source` is
+    /// the poster's frame in this renderer (none if it has no browsing
+    /// context any more), `source_origin` its origin as it posted, `target`
+    /// this renderer's proxy of the frame it is for, `target_origin` the
+    /// origin it is for (none: any). Sent in a task after the script that
+    /// posted (Blink's `RemoteDOMWindow::SchedulePostMessage`).
+    RouteMessageEvent {
+        source: Option<crate::LocalFrameToken>,
+        source_origin: String,
+        target: crate::RemoteFrameToken,
+        target_origin: Option<String>,
+        message: TransferableMessage,
     },
     /// `FrameHost::Detach`: child frame `frame` has gone, and the frames in
     /// it with it: its iframe was removed, or the document it was in was

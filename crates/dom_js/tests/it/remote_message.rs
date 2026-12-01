@@ -1,0 +1,350 @@
+//! `postMessage` to and from a window of another process: what the engine
+//! hands its host to route (the poster's frame and origin, the proxy it is
+//! for, the target origin, the message as it crosses), when (a task of the
+//! poster's, after the script that posted), and what it makes of one the
+//! host brings (a `message` event whose `source` is the remote window).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use dom_api::{
+    ClassicScript, DevToolsFrameToken, EngineSettings, FrameClient, FrameId, FrameReplicationState,
+    FrameToken, LocalFrameToken, RemoteFrameInit, RemoteFrameToken, ReplicatedOrigin,
+    RoutedMessage, SandboxFlags, ScriptEngine, TransferableMessage,
+};
+
+/// A client that keeps what it is given to route.
+#[derive(Clone, Default)]
+struct Router(Rc<RefCell<Vec<RoutedMessage>>>);
+
+impl FrameClient for Router {
+    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+    fn child_document_created(&mut self, _: DevToolsFrameToken, _: dom::NodeId) {}
+    fn frame_detached(&mut self, _: FrameToken) {}
+    fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+        None
+    }
+    fn navigate_child(
+        &mut self,
+        _: &dom_api::ChildNavigationAsked<'_>,
+        _: &dom::Dom,
+    ) -> Option<u64> {
+        None
+    }
+    fn route_message_event(&mut self, message: RoutedMessage) {
+        self.0.borrow_mut().push(message);
+    }
+}
+
+fn eval(engine: &mut crate::TestEngine, frame: FrameId, expr: &str) -> String {
+    let source = format!(
+        "testRunner.reportHarnessResults((() => {{ try {{ return String({expr}) }} catch (e) {{ return 'threw ' + e.name }} }})())"
+    );
+    engine.run_classic_script(
+        frame,
+        &ClassicScript {
+            source: &source,
+            url: "https://b.test/frame",
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+        },
+    );
+    engine.perform_microtask_checkpoint();
+    engine.take_harness_results().expect("reported")
+}
+
+const TOP: RemoteFrameToken = RemoteFrameToken([0x10; 16]);
+const SIBLING: RemoteFrameToken = RemoteFrameToken([0x20; 16]);
+
+/// A frame of `b.test` under a top-level page of another process, with a
+/// sibling of another process before it: the engine, the frame, its token,
+/// and what it is given to route.
+fn subframe() -> (crate::TestEngine, FrameId, LocalFrameToken, Router) {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    let page = engine.page_of(top).expect("a page");
+    for (token, parent, name) in [(TOP, None, ""), (SIBLING, Some(TOP), "sibling")] {
+        engine.create_remote_frame(RemoteFrameInit {
+            token,
+            devtools_token: DevToolsFrameToken(token.0),
+            page,
+            parent: parent.map(FrameToken::Remote),
+            previous_sibling: None,
+            is_main_frame: parent.is_none(),
+            replication: FrameReplicationState {
+                name: name.to_owned(),
+                origin: ReplicatedOrigin::Opaque,
+                sandbox: SandboxFlags::NONE,
+            },
+        });
+    }
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    engine.configure_local_root(
+        root,
+        false,
+        Some(TOP),
+        FrameReplicationState::default(),
+        None,
+    );
+    let router = Router::default();
+    engine
+        .local_root(root)
+        .expect("the local root")
+        .set_frame_client(Box::new(router.clone()));
+    engine
+        .create_window(root, "https://b.test/frame", Instant::now())
+        .expect("a window");
+    (engine, root, token, router)
+}
+
+#[test]
+fn a_message_to_a_remote_window_is_routed_in_a_task_after_the_script() {
+    let (mut engine, root, token, router) = subframe();
+    // Posted, with what script does after it: nothing is routed while the
+    // script runs, nor till the poster's task does.
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(parent.postMessage({a: 1}, '*'), parent[0].postMessage('two', 'https://a.test/path'), \
+             parent.postMessage('three', '/'), parent.postMessage('four'), 'posted')"
+        ),
+        "posted"
+    );
+    assert!(router.0.borrow().is_empty());
+    engine.run_all_due_tasks();
+    let routed = std::mem::take(&mut *router.0.borrow_mut());
+    assert_eq!(routed.len(), 4);
+    for message in &routed {
+        assert_eq!(message.source, Some(token));
+        assert_eq!(message.source_origin, "https://b.test");
+        assert_eq!(message.message.ports, 0);
+        assert!(message.message.array_buffers.is_empty());
+        assert!(!message.message.locked_to_agent_cluster);
+        assert!(!message.message.data.is_empty());
+    }
+    // In the order posted: whom each is for, and the origin it is for (any;
+    // an origin's serialization; the poster's own for `/` and by default).
+    let whom: Vec<_> = routed
+        .iter()
+        .map(|message| (message.target, message.target_origin.as_deref()))
+        .collect();
+    assert_eq!(
+        whom,
+        [
+            (TOP, None),
+            (SIBLING, Some("https://a.test")),
+            (TOP, Some("https://b.test")),
+            (TOP, Some("https://b.test")),
+        ]
+    );
+}
+
+#[test]
+fn a_remote_windows_post_message_checks_its_arguments_as_a_windows() {
+    let (mut engine, root, _, router) = subframe();
+    assert_eq!(
+        eval(&mut engine, root, "parent.postMessage()"),
+        "threw TypeError"
+    );
+    assert_eq!(
+        eval(&mut engine, root, "parent.postMessage('x', 'not a url')"),
+        "threw SyntaxError"
+    );
+    assert_eq!(
+        eval(&mut engine, root, "parent.postMessage(() => 1, '*')"),
+        "threw DataCloneError"
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "parent.postMessage('x', {targetOrigin: '*'})"
+        ),
+        "undefined"
+    );
+    engine.run_all_due_tasks();
+    let routed = std::mem::take(&mut *router.0.borrow_mut());
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].target_origin, None);
+}
+
+#[test]
+fn a_buffer_transferred_to_a_remote_window_goes_with_the_message_and_is_detached() {
+    let (mut engine, root, _, router) = subframe();
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(globalThis.buffer = new Uint8Array([1, 2, 3]).buffer, \
+             globalThis.channel = new MessageChannel(), \
+             parent.postMessage({buffer}, '*', [buffer, channel.port2]), buffer.byteLength)"
+        ),
+        "0"
+    );
+    engine.run_all_due_tasks();
+    let routed = std::mem::take(&mut *router.0.borrow_mut());
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].message.array_buffers, [vec![1, 2, 3]]);
+    // Its port is shipped: no pipe follows it to the other process.
+    assert_eq!(routed[0].message.ports, 1);
+}
+
+/// A message `root` posts to its parent, as the host would bring it back.
+fn posted(
+    engine: &mut crate::TestEngine,
+    root: FrameId,
+    router: &Router,
+    script: &str,
+) -> TransferableMessage {
+    assert_eq!(eval(engine, root, &format!("({script}, 0)")), "0");
+    engine.run_all_due_tasks();
+    router.0.borrow_mut().pop().expect("routed").message
+}
+
+#[test]
+fn a_message_from_a_remote_window_is_a_message_event_of_that_source() {
+    let (mut engine, root, token, router) = subframe();
+    let message = posted(
+        &mut engine,
+        root,
+        &router,
+        "parent.postMessage({text: 'hi', buffer: new Uint8Array([7, 8]).buffer}, '*')",
+    );
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('message', e => log.push([e.data.text, \
+         new Uint8Array(e.data.buffer).join('/'), e.origin, e.source === parent[0], \
+         e.source === parent, e.ports.length, e.isTrusted].join())), \
+         addEventListener('messageerror', e => log.push('error ' + e.origin)), 0)",
+    );
+    assert!(engine.post_message_event(
+        token,
+        Some(SIBLING),
+        "https://a.test".to_owned(),
+        None,
+        message.clone(),
+    ));
+    // A task of its own: not while the host's call is on the stack.
+    assert_eq!(eval(&mut engine, root, "log.length"), "0");
+    engine.run_all_due_tasks();
+    assert_eq!(
+        eval(&mut engine, root, "log.join(';')"),
+        "hi,7/8,https://a.test,true,false,0,true"
+    );
+    // For this window's origin, and for another's: the second is lost.
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        Some("https://b.test".to_owned()),
+        message.clone(),
+    ));
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        Some("https://c.test".to_owned()),
+        message.clone(),
+    ));
+    engine.run_all_due_tasks();
+    assert_eq!(
+        eval(&mut engine, root, "log.slice(1).join(';')"),
+        "hi,7/8,https://a.test,false,true,0,true"
+    );
+    // Of a frame that is no more: no source. For a frame that isn't here:
+    // nothing.
+    assert!(engine.post_message_event(token, None, "null".to_owned(), None, message.clone(),));
+    assert!(!engine.post_message_event(
+        dom_api::new_frame_token(),
+        Some(TOP),
+        "https://a.test".to_owned(),
+        None,
+        message,
+    ));
+    engine.run_all_due_tasks();
+    assert_eq!(eval(&mut engine, root, "log.length"), "3");
+    assert_eq!(
+        eval(&mut engine, root, "log[2]"),
+        "hi,7/8,null,false,false,0,true"
+    );
+}
+
+#[test]
+fn a_message_from_another_process_brings_its_buffers_and_dead_ports() {
+    let (mut engine, root, token, router) = subframe();
+    let message = posted(
+        &mut engine,
+        root,
+        &router,
+        "globalThis.b = new Uint8Array([4, 5, 6]).buffer, globalThis.c = new MessageChannel(), \
+         parent.postMessage({b, port: c.port1}, '*', [b, c.port1])",
+    );
+    assert_eq!(message.array_buffers, [vec![4, 5, 6]]);
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('message', e => { globalThis.got = e; \
+         log.push([new Uint8Array(e.data.b).join('/'), e.ports.length, \
+         e.ports[0] === e.data.port, e.ports[0] instanceof MessagePort].join()); }), 0)",
+    );
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        None,
+        message
+    ));
+    engine.run_all_due_tasks();
+    assert_eq!(
+        eval(&mut engine, root, "log.join(';')"),
+        "4/5/6,1,true,true"
+    );
+    // The port is entangled with nothing: posting through it does nothing.
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(got.ports[0].postMessage('lost'), got.ports[0].start(), 'ok')"
+        ),
+        "ok"
+    );
+    engine.run_all_due_tasks();
+    assert_eq!(eval(&mut engine, root, "log.length"), "1");
+}
+
+#[test]
+fn memory_shared_in_a_message_from_another_process_is_a_messageerror() {
+    let (mut engine, root, token, router) = subframe();
+    let mut message = posted(
+        &mut engine,
+        root,
+        &router,
+        "parent.postMessage('plain', '*')",
+    );
+    message.locked_to_agent_cluster = true;
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('message', e => log.push('message')), \
+         addEventListener('messageerror', e => log.push(['error', e.data, e.origin, \
+         e.source === parent].join())), 0)",
+    );
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        None,
+        message
+    ));
+    engine.run_all_due_tasks();
+    assert_eq!(
+        eval(&mut engine, root, "log.join(';')"),
+        "error,,https://a.test,true"
+    );
+}

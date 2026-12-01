@@ -160,8 +160,8 @@ pub use engine::{
     ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
     DevToolsSend, DocumentLifecycle, EngineKeyResult, EngineLocalRoot, EngineSettings, FetchOrigin,
     FrameClient, LoadFrame, LoadSink, NavigationAsked, NewWindow, NewWindowAsked, OpenedPage,
-    PageId, RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, ScriptEngine, WasmScript,
-    WorkerEngine, WorkerGlobalParams,
+    PageId, RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, RoutedMessage, ScriptEngine,
+    TransferableMessage, WasmScript, WorkerEngine, WorkerGlobalParams,
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
@@ -209,6 +209,7 @@ pub use media_query_list::report_media_query_changes;
 pub use menu_list::{
     PopupItem, PopupItemKind, PopupResult, can_keep_popup, popup_items, popup_menu_closed,
 };
+pub use message::call_remote_window_post_message;
 pub use mutation_observer::deliver_mutations;
 pub use navigator::{InputMonitor, PendingInput};
 pub use performance::RANDOMIZED_TRIGGER_RATE;
@@ -235,6 +236,7 @@ pub use script::{
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};
 pub use time_clamper::{clamp_time, coarsen_since};
 pub use timer::{Reported, next_due, report_exception, run_task, until_next_due};
+pub use typed::RemoteWindowMessage;
 pub use typed::{
     Any, AnyArg, AnyOrNull, ArgType, Callback, ConstructorInfo, Created, DictFront, DictMember,
     DictOrBool, Dictionary, DomStr, EmptyStringDefault, ErrorEventObject, Front, FrontHost,

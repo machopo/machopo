@@ -112,6 +112,45 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         call_function(self.scope, |scope| call_timer(scope, global, timer));
     }
 
+    /// To the browser, through the client of the poster's local root (of
+    /// the engine's first, for a poster with no frame any more: the
+    /// message still goes, of no source).
+    fn forward_window_message(&mut self, message: dom_api::RemoteWindowMessage) {
+        let (state, _) = self.scope.state_mut();
+        let (target, source) = state.dom.read(|cx| {
+            (
+                cx.remote_window_token(message.target.get(cx.gc)),
+                message
+                    .source
+                    .as_ref()
+                    .map(|source| cx.node_id(cx.window_document(source.get(cx.gc)))),
+            )
+        });
+        let source = source
+            .and_then(|document| state.frames.of_document(document))
+            .map(|frame| (frame.token, frame.local_root));
+        let Some(local_root) = source
+            .map(|(_, local_root)| local_root)
+            .or_else(|| state.frames.first_local_root())
+        else {
+            return;
+        };
+        let routed = dom_api::RoutedMessage {
+            source: source.map(|(token, _)| token),
+            source_origin: message.origin,
+            target: dom_api::RemoteFrameToken(target),
+            target_origin: message.target_origin,
+            message: crate::serialize::into_transferable(message.payload),
+        };
+        if let Some(client) = state
+            .frames
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.route_message_event(routed);
+        }
+    }
+
     /// In the realm of the frame showing a window's document (the current
     /// one's for a window no frame shows, and a worker's global's: its
     /// isolate's one realm), its ports' wrappers made there.

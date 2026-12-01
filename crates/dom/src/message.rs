@@ -50,6 +50,14 @@ pub struct PostedMessage {
     origin: LocalExternal<DomString>,
     /// The poster's window (a `MessageEvent`'s `source`); none for a port's.
     source: Member<Window>,
+    /// The poster's window, of another process: the `source` instead.
+    remote_source: Member<crate::RemoteWindow>,
+    /// The window of another process it is for, with the target origin its
+    /// poster gave (none: any): one waiting in its poster's own queue, to
+    /// be handed to the host as its task runs, not dispatched here (Blink's
+    /// `RemoteDOMWindow::SchedulePostMessage`).
+    forward_to: Member<crate::RemoteWindow>,
+    target_origin: LocalExternal<Cell<Option<String>>>,
     /// The `Worker` it is for, from its worker; none: for the global of the
     /// execution context whose queue it is in.
     target: Member<EventTargetImpl>,
@@ -104,6 +112,8 @@ pub struct MessageEventInit<'gc> {
     pub origin: DomString,
     pub last_event_id: DomString,
     pub source: Option<TargetRef<'gc>>,
+    /// Its `source`, a window of another process: instead of `source`.
+    pub remote_source: Option<Gc<'gc, crate::RemoteWindow>>,
     pub ports: Vec<Gc<'gc, EventTargetImpl>>,
 }
 
@@ -132,7 +142,10 @@ impl<'gc> Cx<'_, 'gc> {
                 data: (),
                 origin: LocalExternal::new(init.origin),
                 last_event_id: LocalExternal::new(init.last_event_id),
-                source: init.source.map(TargetRef::erase),
+                source: match init.remote_source {
+                    Some(remote) => Some(remote.erase()),
+                    None => init.source.map(TargetRef::erase),
+                },
                 ports: Some(ports),
             },
         );
@@ -169,8 +182,21 @@ impl<'gc> Cx<'_, 'gc> {
         data.into_ref().last_event_id.get()
     }
 
+    /// Its `source`, unless that is a window of another process
+    /// (`message_remote_source`).
     pub fn message_source(&self, data: Gc<'gc, MessageEventData>) -> Option<TargetRef<'gc>> {
-        data.source.get(self.gc).map(TargetRef::from_erased)
+        data.source
+            .get(self.gc)
+            .filter(|source| source.downcast::<crate::RemoteWindow>().is_none())
+            .map(TargetRef::from_erased)
+    }
+
+    /// Its `source`, if that is a window of another process.
+    pub fn message_remote_source(
+        &self,
+        data: Gc<'gc, MessageEventData>,
+    ) -> Option<Gc<'gc, crate::RemoteWindow>> {
+        data.source.get(self.gc)?.downcast::<crate::RemoteWindow>()
     }
 
     pub fn message_ports(&self, data: Gc<'gc, MessageEventData>) -> Vec<Gc<'gc, EventTargetImpl>> {
@@ -400,6 +426,38 @@ impl<'gc> Cx<'_, 'gc> {
         self.queue_posted_message(self.window_context(window), message);
     }
 
+    /// A message posted to `window` by a window of another process, `source`
+    /// (none: its frame is no more) of `origin`: as `post_window_message`.
+    pub fn post_window_message_from_remote(
+        &self,
+        window: Gc<'gc, Window>,
+        payload: SerializedMessage,
+        origin: DomString,
+        source: Option<Gc<'gc, crate::RemoteWindow>>,
+    ) {
+        let message = self.posted_message(payload, origin, None);
+        message.remote_source.set(self.gc, source);
+        self.queue_posted_message(self.window_context(window), message);
+    }
+
+    /// A message posted by `source` (of `origin`) to `target`, a window of
+    /// another process, for `target_origin` (none: any): a task of
+    /// `source`'s own posted message task source, which hands it to the
+    /// host (`TakenMessage::forward`).
+    pub fn post_remote_window_message(
+        &self,
+        source: Gc<'gc, Window>,
+        target: Gc<'gc, crate::RemoteWindow>,
+        payload: SerializedMessage,
+        origin: DomString,
+        target_origin: Option<String>,
+    ) {
+        let message = self.posted_message(payload, origin, Some(source));
+        message.forward_to.set(self.gc, Some(target));
+        message.target_origin.set(target_origin);
+        self.queue_posted_message(self.window_context(source), message);
+    }
+
     /// A message posted to the worker's global `global` by its `Worker`
     /// (HTML's dedicated worker's implicit port): a task of its posted
     /// message task source, of no origin and no source.
@@ -458,6 +516,9 @@ impl<'gc> Cx<'_, 'gc> {
                 payload: External::new(Cell::new(Some(payload))),
                 origin: LocalExternal::new(origin),
                 source,
+                remote_source: None,
+                forward_to: None,
+                target_origin: LocalExternal::new(Cell::new(None)),
                 target: None,
                 queued: Cell::new(queued),
                 number: Cell::new(number),
@@ -513,6 +574,8 @@ impl<'gc> Cx<'_, 'gc> {
         number: u64,
     ) -> Option<TakenMessage<'gc>> {
         let port = self.find_message(context, number)?;
+        let mut remote_source = None;
+        let mut forward = None;
         let (mut payload, origin, source, target) = match port {
             None => {
                 let queue = context.posted_messages.get(self.gc)?;
@@ -522,6 +585,11 @@ impl<'gc> Cx<'_, 'gc> {
                         .is_some_and(|message| message.number.get() == number)
                 })?;
                 let message = queue.remove(self.gc, index);
+                remote_source = message.remote_source.get(self.gc);
+                forward = message
+                    .forward_to
+                    .get(self.gc)
+                    .map(|to| (to, message.target_origin.take()));
                 let target = match message.target.get(self.gc) {
                     Some(worker) => TargetRef::EventTarget(worker),
                     None => self.context_target(context),
@@ -550,15 +618,22 @@ impl<'gc> Cx<'_, 'gc> {
                 )
             }
         };
-        let ends = payload
-            .as_mut()
-            .map(|payload| std::mem::take(&mut payload.ports))
-            .unwrap_or_default();
+        // One to hand on keeps its ports' ends: they go with it.
+        let ends = if forward.is_some() {
+            Vec::new()
+        } else {
+            payload
+                .as_mut()
+                .map(|payload| std::mem::take(&mut payload.ports))
+                .unwrap_or_default()
+        };
         Some(TakenMessage {
             target,
             payload,
             origin,
             source,
+            remote_source,
+            forward,
             ports: self.receive_message_ports(context, ends),
         })
     }
@@ -640,6 +715,11 @@ pub struct TakenMessage<'gc> {
     pub payload: Option<SerializedMessage>,
     pub origin: DomString,
     pub source: Option<Gc<'gc, Window>>,
+    /// The poster's window of another process: the `source` instead.
+    pub remote_source: Option<Gc<'gc, crate::RemoteWindow>>,
+    /// The window of another process it is for and its target origin: to
+    /// be handed to the host, not dispatched (`source` is its poster).
+    pub forward: Option<(Gc<'gc, crate::RemoteWindow>, Option<String>)>,
     pub ports: Vec<Gc<'gc, EventTargetImpl>>,
 }
 

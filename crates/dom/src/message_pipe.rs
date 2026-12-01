@@ -93,6 +93,15 @@ impl PortEnd {
         )
     }
 
+    /// An end of a pipe whose other end is closed already: a port that
+    /// gets no message, and whose messages go nowhere (one that came with
+    /// a message from another process, which its pipe doesn't reach).
+    pub fn closed() -> Self {
+        let (end, other) = Self::pair();
+        drop(other);
+        end
+    }
+
     fn lock(&self) -> MutexGuard<'_, [EndState; 2]> {
         self.pipe
             .ends
