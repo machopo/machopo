@@ -37,6 +37,7 @@ pub mod header_list;
 pub mod input;
 pub mod network;
 pub mod prescan;
+mod relay_buffer;
 pub mod renderer;
 pub mod sandbox;
 pub mod viz;
@@ -44,6 +45,7 @@ pub mod webdriver;
 
 pub use big_buffer::BigBuffer;
 pub use ipc::shared_buffer::{SharedBuffer, Writer as SharedBufferWriter};
+pub use relay_buffer::RelayBuffer;
 use serde::{Deserialize, Serialize};
 
 /// Identifies one tab in the browser (`WebContents`).

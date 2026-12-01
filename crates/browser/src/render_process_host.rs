@@ -1999,6 +1999,10 @@ impl IoThreadHost {
             RendererHostMsg::PortReleaseDone { port, pending } => {
                 return self.route_port(|router| router.release_done(renderer, port, pending));
             }
+            // Of whatever port: the telling's number says what it answers.
+            RendererHostMsg::PortLaneLeft { serial, .. } => {
+                return self.route_port(|router| router.lane_left(renderer, serial));
+            }
             RendererHostMsg::ClosePort { port } => {
                 return self.route_port(|router| router.close(renderer, port));
             }

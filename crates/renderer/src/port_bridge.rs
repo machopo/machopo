@@ -29,6 +29,13 @@ struct Bridged {
     /// Not the map's lock: converting a message may export the ports it
     /// ships.
     sending: Mutex<()>,
+    /// The lane what is posted through it is sent in: shared memory the
+    /// renderer the other end is with reads. Held for each send, and as
+    /// the lane is taken away and the router answered: nothing is sent
+    /// in a lane after the answer that says nothing more will be. (Not
+    /// `sending`: whoever tells the lane doesn't wait for a message to be
+    /// serialized.)
+    lane: Mutex<Option<u32>>,
 }
 
 #[derive(Default)]
@@ -55,6 +62,10 @@ pub(crate) struct PortBridge {
     ports: Mutex<Ports>,
     /// Itself, for the wakers it gives its ends.
     this: Weak<PortBridge>,
+    /// The lane each port's message was sent in, in order (a test's: a
+    /// browser in this process takes no lane).
+    #[cfg(test)]
+    sent_in: Mutex<Vec<Option<u32>>>,
 }
 
 /// A message as the engine has it outside the process, for the channel.
@@ -90,6 +101,8 @@ impl PortBridge {
             codec: OnceLock::new(),
             ports: Mutex::new(Ports::default()),
             this: this.clone(),
+            #[cfg(test)]
+            sent_in: Mutex::new(Vec::new()),
         })
     }
 
@@ -103,6 +116,14 @@ impl PortBridge {
     }
 
     fn send(&self, msg: RendererHostMsg) {
+        self.send_in_lane(msg, None);
+    }
+
+    fn send_in_lane(&self, msg: RendererHostMsg, lane: Option<u32>) {
+        #[cfg(test)]
+        if matches!(msg, RendererHostMsg::PostPortMessage { .. }) {
+            self.sent_in.lock().unwrap().push(lane);
+        }
         let to_browser = self
             .to_browser
             .lock()
@@ -111,7 +132,7 @@ impl PortBridge {
         // The browser gone, or this renderer over: so is every port's
         // other end.
         if let Some(to_browser) = to_browser {
-            let _ = to_browser.send(msg);
+            let _ = to_browser.send_in_lane(msg, lane);
         }
     }
 
@@ -148,6 +169,7 @@ impl PortBridge {
             Arc::new(Bridged {
                 end,
                 sending: Mutex::new(()),
+                lane: Mutex::new(None),
             }),
         );
         // Dropped once the lock is let go: an end dropped wakes its pipe's
@@ -193,7 +215,11 @@ impl PortBridge {
         let closed = bridged.end.is_peer_closed();
         for message in bridged.end.drain() {
             let message = to_protocol(codec.encode(message, self));
-            self.send(RendererHostMsg::PostPortMessage { from: id, message });
+            let lane = bridged.lane.lock().unwrap_or_else(PoisonError::into_inner);
+            self.send_in_lane(
+                RendererHostMsg::PostPortMessage { from: id, message },
+                *lane,
+            );
         }
         closed
     }
@@ -217,7 +243,9 @@ impl PortBridge {
     /// router's.
     pub(crate) fn on_message(&self, msg: &RendererMsg) -> bool {
         match msg {
-            RendererMsg::PortMessage { to, message } => self.on_port_message(*to, message),
+            RendererMsg::PortMessage { to, message } => {
+                self.on_port_message(*to, message.clone());
+            }
             RendererMsg::PortClosed { port } => {
                 let (bridged, arriving) = {
                     let mut ports = self.lock();
@@ -227,6 +255,28 @@ impl PortBridge {
                 // dropped; one no message brought yet goes with it.
                 drop(bridged);
                 drop(arriving);
+            }
+            RendererMsg::PortLane { port, lane, serial } => {
+                let bridged = self.lock().bridged.get(port).cloned();
+                let held = bridged
+                    .as_ref()
+                    .map(|bridged| bridged.lane.lock().unwrap_or_else(PoisonError::into_inner));
+                match (held, lane) {
+                    (Some(mut held), Some(_)) => *held = *lane,
+                    // Answered with the lane's lock held: whatever was
+                    // sent in the lane was sent before. A port that isn't
+                    // here any more (closed, or given back) sends nothing.
+                    (mut held, None) => {
+                        if let Some(held) = held.as_mut() {
+                            **held = None;
+                        }
+                        self.send(RendererHostMsg::PortLaneLeft {
+                            port: *port,
+                            serial: *serial,
+                        });
+                    }
+                    (None, Some(_)) => {}
+                }
             }
             RendererMsg::PortReleased { port } => {
                 let pending = self.lock().releasing.remove(port);
@@ -242,13 +292,19 @@ impl PortBridge {
         true
     }
 
-    fn on_port_message(&self, to: PortId, message: &TransferableMessage) {
+    /// The router's message for the end bridged as `to`, as it arrives.
+    /// The message is let go before the port's thread is woken: its bytes
+    /// are in memory the renderer that posted it writes again once this
+    /// one has read them, and that one is told before it can be answered
+    /// (or it would find that memory still taken, and send its next by
+    /// the slower way).
+    pub(crate) fn on_port_message(&self, to: PortId, message: TransferableMessage) {
         // Sent before the router heard this renderer gave the port back:
         // it goes back with the rest, the ports it ships with it.
         {
             let mut ports = self.lock();
             if let Some(pending) = ports.releasing.get_mut(&to) {
-                pending.push(message.clone());
+                pending.push(message);
                 return;
             }
         }
@@ -262,7 +318,9 @@ impl PortBridge {
             return;
         };
         self.expect(&message.ports);
-        let message = codec.decode(from_protocol(message), self);
+        let read = from_protocol(&message);
+        drop(message);
+        let message = codec.decode(read, self);
         // Its port closed: the message is dropped, and the ends of the
         // ports it ships with it (which the bridge then closes).
         drop(bridged.end.post_from_bridge(message));
@@ -373,7 +431,7 @@ mod tests {
 
     fn wire(text: &str, ports: &[PortId]) -> TransferableMessage {
         TransferableMessage {
-            data: protocol::BigBuffer::copy_from_slice(text.as_bytes()),
+            data: protocol::RelayBuffer::copy_from_slice(text.as_bytes()),
             array_buffers: Vec::new(),
             ports: ports.to_vec(),
             locked_to_agent_cluster: false,
@@ -628,5 +686,88 @@ mod tests {
         assert!(!bridge.on_message(&RendererMsg::DeleteRemoteFrame {
             remote: protocol::RemoteFrameToken([1; 16]),
         }));
+    }
+
+    /// The lanes the port's messages were sent in since last asked.
+    fn lanes(bridge: &PortBridge) -> Vec<Option<u32>> {
+        std::mem::take(&mut bridge.sent_in.lock().unwrap())
+    }
+
+    fn lane(port: PortId, lane: Option<u32>, serial: u64) -> RendererMsg {
+        RendererMsg::PortLane { port, lane, serial }
+    }
+
+    #[test]
+    fn what_is_posted_goes_in_the_lane_the_router_told_till_it_takes_it_away() {
+        let (bridge, to_browser) = bridge();
+        let (stays, _port, peer) = exported(&bridge, &to_browser);
+        let post = |text: &str| {
+            stays
+                .post_from_bridge(posted(text, Vec::new()))
+                .ok()
+                .unwrap();
+        };
+        post("none yet");
+        assert_eq!(lanes(&bridge), [None]);
+        assert!(bridge.on_message(&lane(peer, Some(4), 1)));
+        post("in the lane");
+        post("and this");
+        assert_eq!(lanes(&bridge), [Some(4), Some(4)]);
+        assert_eq!(
+            sent(&to_browser).len(),
+            3,
+            "a lane told is answered by nothing"
+        );
+        // Taken away: answered, with the telling's number, and nothing
+        // goes in it after.
+        assert!(bridge.on_message(&lane(peer, None, 2)));
+        let answered = sent(&to_browser);
+        let [RendererHostMsg::PortLaneLeft { port, serial: 2 }] = answered[..] else {
+            panic!("the answer, alone: {answered:?}");
+        };
+        assert_eq!(port, peer);
+        post("after");
+        assert_eq!(lanes(&bridge), [None]);
+        // Another lane, for where the other end went.
+        assert!(bridge.on_message(&lane(peer, Some(9), 3)));
+        post("on");
+        assert_eq!(lanes(&bridge), [Some(9)]);
+    }
+
+    #[test]
+    fn a_lane_is_one_ports_and_a_port_that_isnt_here_still_answers() {
+        let (bridge, to_browser) = bridge();
+        let (first, _, one) = exported(&bridge, &to_browser);
+        let (second, _, two) = exported(&bridge, &to_browser);
+        assert!(bridge.on_message(&lane(one, Some(4), 1)));
+        second
+            .post_from_bridge(posted("other", Vec::new()))
+            .ok()
+            .unwrap();
+        first
+            .post_from_bridge(posted("this", Vec::new()))
+            .ok()
+            .unwrap();
+        assert_eq!(lanes(&bridge), [None, Some(4)]);
+        let _ = sent(&to_browser);
+        // A port the bridge doesn't have (closed, or given back since):
+        // told a lane, nothing; told none, the router still waits for the
+        // answer.
+        let unknown = dom_api::new_port_id();
+        assert!(bridge.on_message(&lane(unknown, Some(5), 2)));
+        assert!(sent(&to_browser).is_empty());
+        assert!(bridge.on_message(&lane(unknown, None, 3)));
+        let answered = sent(&to_browser);
+        let [RendererHostMsg::PortLaneLeft { port, serial: 3 }] = answered[..] else {
+            panic!("the answer, alone: {answered:?}");
+        };
+        assert_eq!(port, unknown);
+        // The other port's lane is as it was.
+        let _ = two;
+        first
+            .post_from_bridge(posted("still", Vec::new()))
+            .ok()
+            .unwrap();
+        assert_eq!(lanes(&bridge), [Some(4)]);
     }
 }

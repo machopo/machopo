@@ -6614,6 +6614,173 @@ fn oopif_message_channel_multi_process() {
     run_oopif_message_channel(multi_process());
 }
 
+/// Script that makes `make(n, salt)` bytes and `sum`s bytes, as
+/// `bytes_sum` does here.
+const BYTES: &str = "const make = (n, salt) => { const b = new Uint8Array(n); \
+                     for (let i = 0; i < n; i++) b[i] = (i * 7 + salt) & 255; return b; }; \
+                     const sum = b => { let s = 0; \
+                     for (let i = 0; i < b.length; i++) s = (s * 31 + b[i]) >>> 0; return s; };";
+
+/// `n:sum` of `make(n, salt)`, each byte xored with `xor`.
+fn bytes_sum(n: u32, salt: u32, xor: u8) -> String {
+    let sum = (0..n).fold(0u32, |sum, i| {
+        let byte = (i.wrapping_mul(7).wrapping_add(salt) & 255) as u8 ^ xor;
+        sum.wrapping_mul(31).wrapping_add(u32::from(byte))
+    });
+    format!("{n}:{sum}")
+}
+
+/// Messages too large for a channel's message itself cross a port between
+/// two sites, both ways, as what was posted: cloned bytes one way,
+/// transferred buffers back. Between two renderer processes, all but the
+/// first each way cross in memory the two share, which the browser hands
+/// on without copying.
+fn run_oopif_message_port_carries_large_messages(launcher: RendererLauncher, lanes: bool) {
+    const ROUNDS: u32 = 6;
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} {BYTES} \
+                     const frame = document.createElement('iframe'); \
+                     frame.src = other('b.test') + '/inner'; \
+                     frame.onload = () => {{ \
+                       const {{ port1, port2 }} = new MessageChannel(); const got = []; let i = 0; \
+                       port1.onmessage = e => {{ \
+                         got.push(e.data.byteLength + ':' + sum(new Uint8Array(e.data))); \
+                         if (++i < {ROUNDS}) port1.postMessage(make(300000 + i, i)); \
+                         else say('page', got.join()); }}; \
+                       frame.contentWindow.postMessage('take', '*', [port2]); \
+                       port1.postMessage(make(300000, 0)); }}; \
+                     document.documentElement.appendChild(frame);</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/inner",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>inner</title><script>\
+                 addEventListener('message', e => { const port = e.ports[0]; \
+                   port.onmessage = ev => { const back = new Uint8Array(ev.data.length); \
+                     for (let i = 0; i < back.length; i++) back[i] = ev.data[i] ^ 255; \
+                     port.postMessage(back.buffer, [back.buffer]); }; });</script>",
+            ),
+        ),
+    ]);
+    let relayed = ipc::endpoint::relayed();
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "page").is_some());
+    let expected: Vec<String> = (0..ROUNDS)
+        .map(|i| bytes_sum(300_000 + i, i, 255).replace(':', "%3A"))
+        .collect();
+    assert_eq!(reported(&srv, "page").unwrap(), expected.join("%2C"));
+    if lanes {
+        // Each way, one finds no shared memory yet and asks for it, and
+        // the one before it may have been posted before the renderer
+        // heard where the port's other end is (the page posts its first
+        // as the port leaves).
+        let relayed = ipc::endpoint::relayed() - relayed;
+        assert!(
+            relayed >= u64::from(2 * (ROUNDS - 2)),
+            "{relayed} messages crossed without a copy by the browser"
+        );
+    }
+    h.shutdown();
+}
+
+#[test]
+fn oopif_message_port_carries_large_messages_in_process() {
+    run_oopif_message_port_carries_large_messages(in_process(), false);
+}
+
+#[test]
+fn oopif_message_port_carries_large_messages_multi_process() {
+    run_oopif_message_port_carries_large_messages(multi_process(), cfg!(target_os = "linux"));
+}
+
+/// A port with large messages posted to it goes on to a frame of a third
+/// site before the frame it was given to took any: each reaches the third
+/// frame as it was posted, in order, with what is posted after the port
+/// arrived there.
+fn run_oopif_message_port_moves_on_with_large_messages(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} {BYTES} \
+                     const add = (host, path, then) => {{ \
+                       const frame = document.createElement('iframe'); \
+                       frame.src = other(host) + path; frame.onload = then; \
+                       document.documentElement.appendChild(frame); return frame; }}; \
+                     add('c.test', '/sums', () => {{ const relay = add('b.test', '/relay', () => {{ \
+                       const {{ port1, port2 }} = new MessageChannel(); const got = []; \
+                       port1.onmessage = e => {{ got.push(e.data); \
+                         if (e.data === 'ready') port1.postMessage(make(200003, 3)); \
+                         if (got.length === 4) {{ port1.postMessage(make(200004, 4)); \
+                           port1.postMessage(make(200005, 5)); }} \
+                         if (got.length === 6) say('page', got.join()); }}; \
+                       relay.contentWindow.postMessage('pass it on', '*', [port2]); \
+                       port1.postMessage(make(200001, 1)); \
+                       port1.postMessage(make(200002, 2)); }}); }});</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/sums",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>sums</title><script>{BYTES} \
+                     addEventListener('message', e => {{ const port = e.ports[0]; \
+                       port.onmessage = ev => port.postMessage(ev.data.length + ':' + sum(ev.data)); \
+                       port.postMessage('ready'); }});</script>"
+                ),
+            ),
+        ),
+        (
+            "/relay",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>relay</title><script>\
+                 addEventListener('message', e => { \
+                   setTimeout(() => parent[0].postMessage(e.data, '*', [e.ports[0]]), 50); });</script>",
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "page").is_some());
+    let page = reported(&srv, "page").unwrap();
+    let mut got: Vec<&str> = page.split("%2C").collect();
+    assert_eq!(
+        got.remove(got.iter().position(|&m| m == "ready").unwrap()),
+        "ready"
+    );
+    let expected: Vec<String> = (1..=5)
+        .map(|i| bytes_sum(200_000 + i, i, 0).replace(':', "%3A"))
+        .collect();
+    assert_eq!(got, expected);
+    h.shutdown();
+}
+
+#[test]
+fn oopif_message_port_moves_on_with_large_messages_in_process() {
+    run_oopif_message_port_moves_on_with_large_messages(in_process());
+}
+
+#[test]
+fn oopif_message_port_moves_on_with_large_messages_multi_process() {
+    run_oopif_message_port_moves_on_with_large_messages(multi_process());
+}
+
 /// A frame of another site that answers each message of the port it is
 /// given, on that port (`echo <data>`), and says it has the port.
 const ECHO_FRAME: &str = "<!doctype html><title>echo</title><script>\

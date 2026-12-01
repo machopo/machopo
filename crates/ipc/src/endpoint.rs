@@ -18,8 +18,10 @@
 //! own. It is the one that sends open files too.
 
 use std::fs::File;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use base::AtomicSequenceNumber;
 use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -32,7 +34,7 @@ use crate::core::frame::{BadMessage, Message};
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
 use crate::core::region::{Memory, Pool, Table, class_len};
 use crate::data_pipe::{self, Consumer, Producer, Read, ReadObserver, TryWriteError};
-use crate::shared_buffer::{self, Mapped, Owner, Writer};
+use crate::shared_buffer::{self, Mapped, Owner, Relayed, Writer};
 
 /// What there is for an endpoint to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,10 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// What an IO thread waits on this platform's channels with.
     type Waiter: Waiter<Self>;
 
+    /// A lane's region between its making and its reader's being handed
+    /// it: what the reader's handle is made of.
+    type Lane: Send + 'static;
+
     /// Maps `len` bytes of the region a handle from the peer is, to write
     /// when `writable`. `None` when the handle isn't such a region.
     fn map(&self, handle: Self::Handle, len: usize, writable: bool) -> Option<Self::Memory>;
@@ -83,6 +89,21 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// handle that gives the peer its own, to write when `peer_writes` and
     /// only to read otherwise.
     fn create(&self, len: usize, peer_writes: bool) -> Option<(Self::Memory, Self::Handle)>;
+
+    /// Makes a region of `len` bytes for the peer to write and the peer
+    /// of another channel to read: this end's mapping of it (to read),
+    /// the handle that gives the peer its own to write, and what the
+    /// reader's handle is made of once the peer has mapped it. `None`
+    /// when the platform has no such regions: what would go in one is
+    /// copied by this end instead.
+    fn create_lane(&self, len: usize) -> Option<(Self::Memory, Self::Handle, Self::Lane)>;
+
+    /// The handle that gives this channel's peer its own mapping of a
+    /// lane's region, only to read, however the peer holds it. Called
+    /// once the peer that writes the region said it mapped it: where
+    /// reading only is the object's and not the handle's, nothing maps it
+    /// to write after this.
+    fn lane_reader(&self, lane: Self::Lane) -> Option<Self::Handle>;
 
     /// The handle that takes `file` to the peer. `None` when files don't
     /// cross on this platform.
@@ -195,13 +216,67 @@ struct Out<P: Platform> {
     to_grant: Vec<usize>,
     /// Where a message is put together, kept from one to the next.
     scratch: Vec<u8>,
+    /// The regions of the lanes this end writes in: what the peer made
+    /// for this end to write and one other peer of its own to read.
+    lanes: Vec<LanePool<P>>,
+    /// The regions of lanes that lead to this end's peer, by their
+    /// numbers here: this end made them for peers of other channels to
+    /// write.
+    relays: Vec<Relay>,
+    /// Lanes to open and to close, for the IO thread.
+    lane_ops: Vec<LaneOp<P>>,
+}
+
+/// The regions of one lane, at the end that writes them.
+struct LanePool<P: Platform> {
+    lane: u32,
+    pool: Pool<Arc<P::Memory>>,
+    /// The lane is over: nothing more is placed in it, and its regions
+    /// go as they are given back.
+    closed: bool,
+}
+
+/// A region of a lane that leads to this end's peer.
+struct Relay {
+    /// Its number in this channel.
+    number: u32,
+    /// The end whose peer writes it, and its number there.
+    source: (u64, u32),
+    /// A message of this channel names it, and the peer hasn't said it
+    /// read it: what keeps its writer from writing it again.
+    kept: Option<Relayed>,
+    /// Its lane is over: no message names it again, and it goes when the
+    /// peer has read it.
+    withdrawn: bool,
+}
+
+/// What the layer above asks of the lanes this end's peer writes in.
+enum LaneOp<P: Platform> {
+    Open { lane: u32, reader: Weak<Inner<P>> },
+    Close { lane: u32 },
 }
 
 struct Inner<P: Platform> {
     sender: Sender<P>,
     out: Mutex<Out<P>>,
     config: Config,
+    /// Which end this is, of all the process made.
+    id: u64,
 }
+
+/// How many times a message named a lane's region to its reader instead
+/// of copying it, in this process.
+static RELAYED: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a message of this process's named a lane's region to
+/// its reader, where it would have copied bytes of no lane: for whoever
+/// measures, or checks that what crosses in lanes does.
+pub fn relayed() -> u64 {
+    RELAYED.load(Ordering::Relaxed)
+}
+
+/// The next end's `id`.
+static NEXT_ID: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::starting_at(1);
 
 impl<P: Platform> Inner<P> {
     fn out(&self) -> MutexGuard<'_, Out<P>> {
@@ -225,13 +300,61 @@ impl<P: Platform> Inner<P> {
 
 impl<P: Platform> Owner for Inner<P> {
     fn give_back(&self, number: u32) {
-        self.out().pool.give_back(number);
+        self.out().give_back(number);
     }
 
     fn read(&self, number: u32) {
         // To a channel that is over there is nobody to tell.
         let _ = self.control(&Control::Released(vec![number]), Vec::new());
     }
+
+    fn unique(&self) -> u64 {
+        self.id
+    }
+}
+
+impl<P: Platform> Out<P> {
+    /// A region of this end's that was out is free again, whichever pool
+    /// it is of. A lane that is over lets go of it.
+    fn give_back(&mut self, number: u32) -> bool {
+        if self.pool.give_back(number) {
+            return true;
+        }
+        let Some(i) = self
+            .lanes
+            .iter_mut()
+            .position(|lane| lane.pool.give_back(number))
+        else {
+            return false;
+        };
+        if let Some(lane) = self.lanes.get_mut(i)
+            && lane.closed
+        {
+            lane.pool.remove(number);
+            if lane.pool.total() == 0 {
+                self.lanes.swap_remove(i);
+            }
+        }
+        true
+    }
+}
+
+/// Takes the region `number` of a lane that leads to `reader`'s peer
+/// from it: no message names it after, and the peer unmaps it.
+fn withdraw<P: Platform>(reader: &Inner<P>, number: u32) {
+    let mut out = reader.out();
+    let Some(i) = out.relays.iter().position(|relay| relay.number == number) else {
+        return;
+    };
+    match out.relays.get_mut(i) {
+        // The peer has yet to say it read it.
+        Some(relay) if relay.kept.is_some() => relay.withdrawn = true,
+        _ => {
+            out.relays.swap_remove(i);
+        }
+    }
+    // With the lock held: after every message that names it.
+    let _ = reader.control(&Control::Withdrawn { number }, Vec::new());
 }
 
 /// Which end `inner` is, as a region's taker knows its owner
@@ -254,6 +377,12 @@ struct Placing<'a, P: Platform> {
     piped: Vec<u32>,
     /// The handles of the files in it, which go with it.
     handles: Vec<P::Handle>,
+    /// The lane the message's large bytes are for, and its regions here.
+    lane: Option<u32>,
+    lanes: &'a mut Vec<LanePool<P>>,
+    relays: &'a mut Vec<Relay>,
+    /// What this message named of the regions of lanes to the peer.
+    relayed: Vec<u32>,
 }
 
 /// Opens a pipe to the peer that holds at most `capacity` unread bytes,
@@ -308,19 +437,25 @@ impl<P: Platform> Placing<'_, P> {
     }
 }
 
-impl<P: Platform> Place for Placing<'_, P> {
-    fn place(&mut self, bytes: &[u8]) -> Option<u32> {
-        let number = match self.pool.put(bytes) {
+impl<P: Platform> Placing<'_, P> {
+    /// `put` (as `place` does) with a region made, or asked for, when
+    /// none is free for `len` bytes.
+    fn place_with(
+        &mut self,
+        len: usize,
+        put: impl Fn(&mut Pool<Arc<P::Memory>>) -> Option<u32>,
+    ) -> Option<u32> {
+        let number = match put(self.pool) {
             Some(number) => number,
             None if self.inner.config.may_attach => {
-                self.grow(bytes.len())?;
-                self.pool.put(bytes)?
+                self.grow(len)?;
+                put(self.pool)?
             }
             None => {
                 // These go in the message. The end that makes regions is
                 // told there was none free for them: it may grant one
                 // more, for the next that long. Nothing waits for it.
-                if let Ok(len) = u32::try_from(bytes.len()) {
+                if let Ok(len) = u32::try_from(len) {
                     let _ = self.inner.control(&Control::Wanted { len }, Vec::new());
                 }
                 return None;
@@ -330,9 +465,93 @@ impl<P: Platform> Place for Placing<'_, P> {
         Some(number)
     }
 
+    /// `bytes` in a free region of the message's lane. With none, the
+    /// end that makes them is asked for one, for the next that long.
+    fn place_in_lane(&mut self, bytes: &[u8]) -> Option<u32> {
+        let lane = self.lane?;
+        let pool = self
+            .lanes
+            .iter_mut()
+            .find(|pool| pool.lane == lane && !pool.closed);
+        if let Some(number) = pool.and_then(|pool| pool.pool.put(bytes)) {
+            self.placed.push(number);
+            return Some(number);
+        }
+        if let Ok(len) = u32::try_from(bytes.len()) {
+            let _ = self
+                .inner
+                .control(&Control::LaneWanted { len, lane }, Vec::new());
+        }
+        None
+    }
+
+    fn give_back(&mut self, number: u32) {
+        if self.pool.give_back(number) {
+            return;
+        }
+        for lane in self.lanes.iter_mut() {
+            if lane.pool.give_back(number) {
+                return;
+            }
+        }
+    }
+}
+
+impl<P: Platform> Place for Placing<'_, P> {
+    fn place(&mut self, bytes: &[u8]) -> Option<u32> {
+        // What has no region of its lane goes as bytes of no lane do: the
+        // end that reads them copies them on.
+        self.place_in_lane(bytes)
+            .or_else(|| self.place_with(bytes.len(), |pool| pool.put(bytes)))
+    }
+
     fn unplace(&mut self, number: u32) {
-        self.pool.give_back(number);
+        self.give_back(number);
         self.placed.retain(|placed| *placed != number);
+    }
+
+    fn relay(&mut self, to: u64, number: u32, kept: &Relayed) -> bool {
+        if to != self.inner.id {
+            return false;
+        }
+        let relay = self.relays.iter_mut().find(|relay| relay.number == number);
+        match relay {
+            // The region its reader was handed for what this peer wrote,
+            // and no other; one a message names already is still being
+            // read, and its writer wasn't to write it again.
+            Some(relay)
+                if relay.source == kept.source() && relay.kept.is_none() && !relay.withdrawn =>
+            {
+                relay.kept = Some(kept.clone());
+                self.relayed.push(number);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a count for whoever measures: nothing is decided by it, and a                               process doesn't relay 2^64 times"
+                )]
+                RELAYED.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn unrelay(&mut self, number: u32) {
+        self.relayed.retain(|relayed| *relayed != number);
+        let Some(i) = self.relays.iter().position(|relay| relay.number == number) else {
+            return;
+        };
+        let withdrawn = self.relays.get_mut(i).is_some_and(|relay| {
+            relay.kept = None;
+            relay.withdrawn
+        });
+        if withdrawn {
+            self.relays.swap_remove(i);
+        }
+    }
+
+    fn place_from(&mut self, source: &Relayed) -> Option<u32> {
+        let (memory, len) = (source.memory(), source.len());
+        self.place_with(len, |pool| pool.put_from(&**memory, len))
     }
 
     fn lend(&mut self, owner: usize, number: u32) -> bool {
@@ -399,6 +618,31 @@ impl<P: Platform> Link<P> {
         destination: u32,
         message: &T,
     ) -> Result<(), SendError> {
+        self.send_in(destination, message, None)
+    }
+
+    /// [`send`](Self::send), with the message's large bytes in the
+    /// regions of `lane`: what the peer made for this end to write and
+    /// one other peer of its own to read, to whom it then hands the bytes
+    /// without copying them. For a message to that reader and nobody
+    /// else: whatever is written in a lane's region, its reader can read.
+    /// With no free region of the lane, the bytes go as `send`'s do, and
+    /// the peer is asked for one more.
+    pub fn send_in_lane<T: Serialize + ?Sized>(
+        &self,
+        destination: u32,
+        message: &T,
+        lane: u32,
+    ) -> Result<(), SendError> {
+        self.send_in(destination, message, Some(lane))
+    }
+
+    fn send_in<T: Serialize + ?Sized>(
+        &self,
+        destination: u32,
+        message: &T,
+        lane: Option<u32>,
+    ) -> Result<(), SendError> {
         let mut out = self.0.out();
         let Out {
             pool,
@@ -406,6 +650,8 @@ impl<P: Platform> Link<P> {
             pipes,
             feeding,
             scratch,
+            lanes,
+            relays,
             ..
         } = &mut *out;
         scratch.clear();
@@ -418,6 +664,10 @@ impl<P: Platform> Link<P> {
             placed: Vec::new(),
             piped: Vec::new(),
             handles: Vec::new(),
+            lane,
+            lanes,
+            relays,
+            relayed: Vec::new(),
         };
         codec::encode(message, &mut placing, scratch).map_err(|_| SendError::Refused)?;
         let handles = std::mem::take(&mut placing.handles);
@@ -432,8 +682,31 @@ impl<P: Platform> Link<P> {
             for number in std::mem::take(&mut placing.piped) {
                 placing.unpipe(number);
             }
+            for number in std::mem::take(&mut placing.relayed) {
+                placing.unrelay(number);
+            }
         }
         Ok(sent?)
+    }
+
+    /// Opens `lane`: the peer may ask for regions it writes and
+    /// `reader`'s peer reads, for what it sends in the lane
+    /// ([`send_in_lane`](Self::send_in_lane)). Only for the end that
+    /// makes regions, as `reader` is too. A lane's number is higher than
+    /// any this end opened one by before: one that isn't opens nothing.
+    pub fn open_lane(&self, lane: u32, reader: &Self) {
+        self.0.out().lane_ops.push(LaneOp::Open {
+            lane,
+            reader: Arc::downgrade(&reader.0),
+        });
+        self.0.sender.wake();
+    }
+
+    /// Closes `lane` (its reader is gone, or will read no more of it):
+    /// its regions are nobody's from now, and are never another reader's.
+    pub fn close_lane(&self, lane: u32) {
+        self.0.out().lane_ops.push(LaneOp::Close { lane });
+        self.0.sender.wake();
     }
 
     /// Opens a pipe to the peer that holds at most `capacity` unread
@@ -482,6 +755,21 @@ impl<P: Platform> Link<P> {
     pub fn regions(&self) -> (usize, usize) {
         let out = self.0.out();
         (out.pool.total(), out.pool.free().map(|(_, len)| len).sum())
+    }
+
+    /// The bytes of the regions of `lane` this end writes into, and how
+    /// many of them are free.
+    pub fn lane_regions(&self, lane: u32) -> (usize, usize) {
+        let out = self.0.out();
+        out.lanes
+            .iter()
+            .find(|pool| pool.lane == lane)
+            .map_or((0, 0), |pool| {
+                (
+                    pool.pool.total(),
+                    pool.pool.free().map(|(_, len)| len).sum(),
+                )
+            })
     }
 
     /// The platform under the channel.
@@ -541,6 +829,7 @@ pub struct Received<'a, P: Platform> {
     payload: &'a [u8],
     inner: &'a Arc<Inner<P>>,
     table: &'a mut Table<Arc<P::Memory>>,
+    lanes: &'a Lanes<P>,
     arrived: &'a mut Vec<(u32, Consumer)>,
     /// The handles that came with it, until its value takes them. Those
     /// it doesn't take go with it.
@@ -564,6 +853,7 @@ impl<P: Platform> Received<'_, P> {
             &mut Arriving {
                 inner: self.inner,
                 table: self.table,
+                lanes: self.lanes,
                 arrived: self.arrived,
                 handles: &mut self.handles,
             },
@@ -588,6 +878,7 @@ impl<P: Platform> Received<'_, P> {
 struct Arriving<'a, P: Platform> {
     inner: &'a Arc<Inner<P>>,
     table: &'a mut Table<Arc<P::Memory>>,
+    lanes: &'a Lanes<P>,
     arrived: &'a mut Vec<(u32, Consumer)>,
     handles: &'a mut [Option<P::Handle>],
 }
@@ -600,7 +891,8 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
     fn hold(&mut self, number: u32, len: u32) -> Result<(), BadMessage> {
         let memory: Mapped = self.table.named(number, len)?.clone();
         let len = usize::try_from(len).map_err(|_| BadMessage::OutsideRegion { number, len })?;
-        shared_buffer::set_arriving(memory, number, len, self.inner.clone());
+        let relay = self.lanes.reader_of(number);
+        shared_buffer::set_arriving(memory, number, len, self.inner.clone(), relay);
         Ok(())
     }
 
@@ -659,6 +951,84 @@ pub struct Endpoint<P: Platform> {
     /// The reading ends of pipes the peer opened, until a message names
     /// them.
     arrived: Vec<(u32, Consumer)>,
+    /// The lanes the peer writes in.
+    lanes: Lanes<P>,
+}
+
+/// A lane the peer writes in, at the end that makes its regions.
+struct LaneTo<P: Platform> {
+    lane: u32,
+    /// The end whose peer reads it. Not kept by this: two ends may have
+    /// lanes to each other.
+    reader: Weak<Inner<P>>,
+    reader_id: u64,
+    /// The peer was told it is over, and hasn't answered: till then a
+    /// message of its may name the lane's regions.
+    closing: bool,
+}
+
+/// A region of a lane the peer writes in.
+struct LaneRegion<P: Platform> {
+    number: u32,
+    lane: u32,
+    len: usize,
+    /// What its reader's handle is made of, till the peer mapped it.
+    pending: Option<P::Lane>,
+    /// Its number in its reader's channel, once the reader was handed
+    /// it.
+    reader_number: Option<u32>,
+}
+
+/// The lanes an end's peer writes in, and their regions: the IO thread's.
+struct Lanes<P: Platform> {
+    lanes: Vec<LaneTo<P>>,
+    regions: Vec<LaneRegion<P>>,
+    /// Regions the peer asked for: made at the end of the turn.
+    wanted: Vec<(u32, usize)>,
+    /// The highest number a lane was opened by. A lane's number is used
+    /// once: the peer may still hold regions of one that is over.
+    last: Option<u32>,
+}
+
+impl<P: Platform> Lanes<P> {
+    const fn new() -> Self {
+        Self {
+            lanes: Vec::new(),
+            regions: Vec::new(),
+            wanted: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// The end the region `number` is relayed to and its number there, if
+    /// it is a lane's and its reader was handed it.
+    fn reader_of(&self, number: u32) -> Option<(u64, u32)> {
+        let region = self.regions.iter().find(|region| region.number == number)?;
+        let lane = self.lanes.iter().find(|lane| lane.lane == region.lane)?;
+        Some((lane.reader_id, region.reader_number?))
+    }
+
+    /// Takes every region of `lane` (all of them with `None`) from its
+    /// reader.
+    fn withdraw(&mut self, lane: Option<u32>) {
+        for region in &mut self.regions {
+            if lane.is_some_and(|lane| lane != region.lane) {
+                continue;
+            }
+            region.pending = None;
+            let Some(number) = region.reader_number.take() else {
+                continue;
+            };
+            let reader = self
+                .lanes
+                .iter()
+                .find(|lane| lane.lane == region.lane)
+                .and_then(|lane| lane.reader.upgrade());
+            if let Some(reader) = reader {
+                withdraw(&reader, number);
+            }
+        }
+    }
 }
 
 /// An endpoint over `platform`: its sending side, for any thread, and its
@@ -682,8 +1052,12 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
             feeding: Vec::new(),
             to_grant: Vec::new(),
             scratch: Vec::new(),
+            lanes: Vec::new(),
+            relays: Vec::new(),
+            lane_ops: Vec::new(),
         }),
         config,
+        id: NEXT_ID.get_next(),
     });
     let endpoint = Endpoint {
         inner: inner.clone(),
@@ -692,6 +1066,7 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
         granted: 0,
         incoming: Incoming::new(),
         arrived: Vec::new(),
+        lanes: Lanes::new(),
     };
     (Link(inner), endpoint)
 }
@@ -700,6 +1075,12 @@ impl<P: Platform> Endpoint<P> {
     /// The platform's end this endpoint is over.
     pub fn platform(&self) -> &P {
         self.inner.platform()
+    }
+
+    /// How many regions the peer writes (or wrote, for another peer) this
+    /// end has mapped.
+    pub const fn mapped_regions(&self) -> usize {
+        self.table.len()
     }
 
     /// Closes the channel at this end, for a loop that stops with the
@@ -728,7 +1109,9 @@ impl<P: Platform> Endpoint<P> {
             self.over();
             return gone;
         }
+        self.lane_ops();
         self.grant();
+        self.grant_lanes();
         self.feed_pipes();
         self.inner.sender.flush();
         None
@@ -745,7 +1128,20 @@ impl<P: Platform> Endpoint<P> {
         // keeps the host of a renderer that went until it is loaded
         // again).
         out.pool = Pool::new(self.inner.config.region_limit);
+        out.lanes.clear();
+        out.lane_ops.clear();
+        // What the peer was to read of other peers' regions it reads no
+        // more: their writers are told they may write them again (not
+        // with this end's lock held).
+        let relays = std::mem::take(&mut out.relays);
         drop(out);
+        drop(relays);
+        // And the regions the peer wrote for the peers of other channels
+        // are theirs no more.
+        self.lanes.withdraw(None);
+        self.lanes.lanes.clear();
+        self.lanes.regions.clear();
+        self.lanes.wanted.clear();
         self.inner.platform().shut();
     }
 
@@ -761,11 +1157,13 @@ impl<P: Platform> Endpoint<P> {
             table,
             incoming,
             arrived,
+            lanes,
+            granted,
             ..
         } = self;
         let gone = receiver.feed(bytes, handles.drain(..), |message| {
             if message.destination == CONTROL_DESTINATION {
-                return control(inner, table, incoming, arrived, message);
+                return control(inner, table, incoming, arrived, lanes, granted, message);
             }
             // Whether it may come with any is the core's to say: only from
             // a peer that may attach them.
@@ -774,6 +1172,7 @@ impl<P: Platform> Endpoint<P> {
                 payload: message.payload,
                 inner,
                 table,
+                lanes,
                 arrived,
                 handles: message.handles.into_iter().map(Some).collect(),
             })
@@ -826,6 +1225,100 @@ impl<P: Platform> Endpoint<P> {
         };
         // Sent with the lock held: no message of another thread's is
         // numbered between a region's making and its telling.
+        self.inner.control(&granted, vec![handle]).ok()
+    }
+
+    /// Opens and closes the lanes the layer above asked for.
+    fn lane_ops(&mut self) {
+        let ops = std::mem::take(&mut self.inner.out().lane_ops);
+        if !self.inner.config.may_attach {
+            return;
+        }
+        for op in ops {
+            match op {
+                LaneOp::Open { lane, reader } => {
+                    if self.lanes.last.is_some_and(|last| lane <= last) {
+                        continue;
+                    }
+                    let Some(reader_id) = reader.upgrade().map(|reader| reader.id) else {
+                        continue;
+                    };
+                    self.lanes.last = Some(lane);
+                    self.lanes.lanes.push(LaneTo {
+                        lane,
+                        reader,
+                        reader_id,
+                        closing: false,
+                    });
+                }
+                LaneOp::Close { lane } => {
+                    let Some(known) = self
+                        .lanes
+                        .lanes
+                        .iter_mut()
+                        .find(|known| known.lane == lane && !known.closing)
+                    else {
+                        continue;
+                    };
+                    known.closing = true;
+                    self.lanes.wanted.retain(|(wanted, _)| *wanted != lane);
+                    self.lanes.withdraw(Some(lane));
+                    // The peer names the lane's regions till it answers:
+                    // they stay this end's to read till then.
+                    let _ = self
+                        .inner
+                        .control(&Control::LaneClosed { lane }, Vec::new());
+                }
+            }
+        }
+    }
+
+    /// Makes the lanes' regions the peer asked for.
+    fn grant_lanes(&mut self) {
+        for (lane, len) in std::mem::take(&mut self.lanes.wanted) {
+            let _ = self.grant_lane(lane, len);
+        }
+    }
+
+    fn grant_lane(&mut self, lane: u32, len: usize) -> Option<()> {
+        let open = self
+            .lanes
+            .lanes
+            .iter()
+            .any(|known| known.lane == lane && !known.closing);
+        if !open {
+            return None;
+        }
+        let class = class_len(len)?;
+        let granted_len = u32::try_from(class).ok()?;
+        // Out of what the peer has for all it writes: one that asks
+        // without end is given no more.
+        let granted = self.granted.checked_add(class)?;
+        if granted > self.inner.config.peer_region_limit {
+            return None;
+        }
+        let mut out = self.inner.out();
+        let number = out.next_region;
+        let after = number.checked_add(1)?;
+        let (memory, handle, pending) = self.inner.platform().create_lane(class)?;
+        if !self.table.insert(number, Arc::new(memory)) {
+            return None;
+        }
+        self.granted = granted;
+        out.next_region = after;
+        self.lanes.regions.push(LaneRegion {
+            number,
+            lane,
+            len: class,
+            pending: Some(pending),
+            reader_number: None,
+        });
+        let granted = Control::LaneGranted {
+            number,
+            len: granted_len,
+            lane,
+        };
+        // With the lock held, as any region's telling.
         self.inner.control(&granted, vec![handle]).ok()
     }
 
@@ -1063,6 +1556,8 @@ fn control<P: Platform>(
     table: &mut Table<Arc<P::Memory>>,
     incoming: &mut Incoming<Producer>,
     arrived: &mut Vec<(u32, Consumer)>,
+    lanes: &mut Lanes<P>,
+    granted: &mut usize,
     mut message: Message<'_, P::Handle>,
 ) -> Result<(), BadMessage> {
     let control = Control::decode(message.payload)?;
@@ -1071,10 +1566,187 @@ fn control<P: Platform>(
     }
     match control {
         Control::Released(numbers) => {
+            // What kept the regions of other peers from being written
+            // goes after the lock: their writers are told.
+            let mut read = Vec::new();
             let mut out = inner.out();
-            numbers
-                .into_iter()
-                .try_for_each(|number| out.pool.released(number))
+            let released = numbers.into_iter().try_for_each(|number| {
+                let Some(i) = out.relays.iter().position(|relay| relay.number == number) else {
+                    return match out.pool.released(number) {
+                        Err(BadMessage::UnknownRegion { .. }) if out.give_back(number) => Ok(()),
+                        released => released,
+                    };
+                };
+                let relay = out
+                    .relays
+                    .get_mut(i)
+                    .ok_or(BadMessage::UnknownRegion { number })?;
+                let kept = relay
+                    .kept
+                    .take()
+                    .ok_or(BadMessage::RegionNotOut { number })?;
+                read.push(kept);
+                if relay.withdrawn {
+                    out.relays.swap_remove(i);
+                }
+                Ok(())
+            });
+            drop(out);
+            drop(read);
+            released
+        }
+        Control::LaneGranted { number, len, lane } => {
+            // The end that makes the regions is handed none.
+            if inner.config.may_attach {
+                return Err(BadMessage::Rejected);
+            }
+            let handle = message.handles.pop().ok_or(BadMessage::Rejected)?;
+            let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
+            let memory = inner
+                .platform()
+                .map(handle, len, true)
+                .ok_or(BadMessage::Rejected)?;
+            let mut out = inner.out();
+            let limit = inner.config.region_limit;
+            let i = out
+                .lanes
+                .iter()
+                .position(|pool| pool.lane == lane)
+                .unwrap_or_else(|| {
+                    out.lanes.push(LanePool {
+                        lane,
+                        pool: Pool::new(limit),
+                        closed: false,
+                    });
+                    out.lanes.len().saturating_sub(1)
+                });
+            let pool = out.lanes.get_mut(i).ok_or(BadMessage::Rejected)?;
+            // One of a lane that is over meanwhile is let go: nothing is
+            // written there.
+            if !pool.closed {
+                pool.pool
+                    .add(number, Arc::new(memory))
+                    .map_err(|_| BadMessage::Rejected)?;
+            }
+            // Mapped: its reader may be handed it. With the lock held, so
+            // before any message that names it.
+            let _ = inner.control(&Control::Mapped { number }, Vec::new());
+            Ok(())
+        }
+        Control::LaneWanted { len, lane } => {
+            if !inner.config.may_attach {
+                return Err(BadMessage::Rejected);
+            }
+            // Made at the end of this turn, if the lane is open (it may
+            // have been closed since the peer asked) and the peer may
+            // have more.
+            let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
+            lanes.wanted.push((lane, len));
+            Ok(())
+        }
+        Control::Mapped { number } => {
+            if !inner.config.may_attach {
+                return Err(BadMessage::Rejected);
+            }
+            let region = lanes
+                .regions
+                .iter_mut()
+                .find(|region| region.number == number)
+                .ok_or(BadMessage::UnknownRegion { number })?;
+            // Said once of each: a second would hand its reader nothing.
+            let pending = region.pending.take();
+            let reader = lanes
+                .lanes
+                .iter()
+                .find(|lane| lane.lane == region.lane && !lane.closing)
+                .and_then(|lane| lane.reader.upgrade());
+            let (Some(pending), Some(reader)) = (pending, reader) else {
+                // Its lane is over, or its reader gone: it is nobody's.
+                return if region.reader_number.is_some() {
+                    Err(BadMessage::Rejected)
+                } else {
+                    Ok(())
+                };
+            };
+            let Ok(len) = u32::try_from(region.len) else {
+                return Ok(());
+            };
+            let mut out = reader.out();
+            let reader_number = out.next_region;
+            let Some(after) = reader_number.checked_add(1) else {
+                return Ok(());
+            };
+            let Some(handle) = reader.platform().lane_reader(pending) else {
+                return Ok(());
+            };
+            out.next_region = after;
+            out.relays.push(Relay {
+                number: reader_number,
+                source: (inner.id, number),
+                kept: None,
+                withdrawn: false,
+            });
+            region.reader_number = Some(reader_number);
+            let granted = Control::Granted {
+                number: reader_number,
+                len,
+                writable: false,
+            };
+            // With the reader's lock held, as any region's telling.
+            let _ = reader.control(&granted, vec![handle]);
+            Ok(())
+        }
+        Control::LaneClosed { lane } if inner.config.may_attach => {
+            // The peer's answer: no message of its names the lane's
+            // regions after it.
+            let i = lanes
+                .lanes
+                .iter()
+                .position(|known| known.lane == lane && known.closing)
+                .ok_or(BadMessage::Rejected)?;
+            lanes.lanes.swap_remove(i);
+            lanes.regions.retain(|region| {
+                if region.lane != lane {
+                    return true;
+                }
+                table.remove(region.number);
+                *granted = granted.saturating_sub(region.len);
+                false
+            });
+            Ok(())
+        }
+        Control::LaneClosed { lane } => {
+            let mut out = inner.out();
+            if let Some(i) = out.lanes.iter().position(|pool| pool.lane == lane) {
+                let gone = out.lanes.get_mut(i).is_some_and(|pool| {
+                    pool.closed = true;
+                    // What a message names goes when the peer says it was
+                    // read.
+                    let free: Vec<u32> = pool.pool.free().map(|(number, _)| number).collect();
+                    for number in free {
+                        pool.pool.remove(number);
+                    }
+                    pool.pool.total() == 0
+                });
+                if gone {
+                    out.lanes.swap_remove(i);
+                }
+            }
+            // With the lock held: after every message that names a region
+            // of the lane.
+            let _ = inner.control(&Control::LaneClosed { lane }, Vec::new());
+            Ok(())
+        }
+        Control::Withdrawn { number } => {
+            if inner.config.may_attach {
+                return Err(BadMessage::Rejected);
+            }
+            // Whoever holds what a message brought in it keeps its
+            // mapping till they are done.
+            table
+                .remove(number)
+                .map(drop)
+                .ok_or(BadMessage::UnknownRegion { number })
         }
         Control::Granted {
             number,

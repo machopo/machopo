@@ -279,8 +279,8 @@ pub struct RemoteMainFrame {
 /// looking inside: what it checks is beside it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferableMessage {
-    pub data: crate::big_buffer::BigBuffer,
-    pub array_buffers: Vec<crate::big_buffer::BigBuffer>,
+    pub data: crate::RelayBuffer,
+    pub array_buffers: Vec<crate::RelayBuffer>,
     /// The ports it ships, by the ends the router knows: each one its
     /// sender exported (`ExportPort`) or released (`ReleasePort`) just
     /// before, the receiver's once the message reaches it.
@@ -434,6 +434,18 @@ pub enum RendererMsg {
     /// (`ReleasePort`): those that came before this did, which it gives
     /// back (`PortReleaseDone`). Process-level (`local_root: None`).
     PortReleased { port: crate::PortId },
+    /// What this renderer posts through the port whose end here is `port`
+    /// goes in `lane` from now on (`BrowserSender::send_in_lane`): shared
+    /// memory the renderer the other end is with reads, and nobody else.
+    /// None: in no lane (that end is leaving its renderer, or is with
+    /// none), which the renderer answers (`PortLaneLeft`, with `serial`)
+    /// once nothing more of its goes in the lane it had. Process-level
+    /// (`local_root: None`).
+    PortLane {
+        port: crate::PortId,
+        lane: Option<u32>,
+        serial: u64,
+    },
     /// The frame that opened `frame`'s browsing context is `opener` now
     /// (Chromium's `RemoteFrame::UpdateOpener`; none: script disowned it),
     /// both as this renderer process knows them. Process-level
@@ -1239,6 +1251,12 @@ pub enum RendererHostMsg {
     ReleasePort {
         port: crate::PortId,
     },
+    /// The answer to `PortLane` with no lane and this `serial`: whatever
+    /// this renderer posts through `port` after this goes in no lane.
+    PortLaneLeft {
+        port: crate::PortId,
+        serial: u64,
+    },
     /// What `PortReleased` asks for: `port`'s messages that reached this
     /// renderer and no script took, in order. They wait in the router,
     /// before any that came since, for the renderer the port goes to.
@@ -1762,6 +1780,7 @@ impl RendererHostMsg {
                 | Self::PostPortMessage { .. }
                 | Self::ReleasePort { .. }
                 | Self::PortReleaseDone { .. }
+                | Self::PortLaneLeft { .. }
                 | Self::ClosePort { .. }
         )
     }

@@ -27,6 +27,21 @@ pub enum Control<'a> {
     /// The sender had no free region for `len` bytes and would have one
     /// more: for the end that makes regions, which grants it or doesn't.
     Wanted { len: u32 },
+    /// A region of a lane, with its handle: `len` bytes the receiver
+    /// writes for one other peer of the sender's to read (the sender made
+    /// it, and reads none of it but to copy it on). The receiver maps it
+    /// and says so (`Mapped`) before the sender hands it to that reader.
+    LaneGranted { number: u32, len: u32, lane: u32 },
+    /// `Wanted`, for a lane's region.
+    LaneWanted { len: u32, lane: u32 },
+    /// The lane's region `number` is mapped by the end that writes it.
+    Mapped { number: u32 },
+    /// The lane is over (its reader is gone): its regions are nobody's.
+    LaneClosed { lane: u32 },
+    /// The region `number`, which the receiver reads, is no more (it was
+    /// of a lane that is over): the receiver unmaps it, and no message
+    /// names it after.
+    Withdrawn { number: u32 },
     /// A pipe the sender will write: the receiver holds at most `capacity`
     /// of its bytes unread.
     PipeOpened { pipe: u32, capacity: u32 },
@@ -49,6 +64,11 @@ const PIPE_READ: u8 = 4;
 const PIPE_ENDED: u8 = 5;
 const PIPE_CANCELLED: u8 = 6;
 const WANTED: u8 = 7;
+const LANE_GRANTED: u8 = 8;
+const LANE_WANTED: u8 = 9;
+const MAPPED: u8 = 10;
+const LANE_CLOSED: u8 = 11;
+const WITHDRAWN: u8 = 12;
 
 fn word(bytes: &[u8]) -> Result<u32, BadMessage> {
     bytes
@@ -81,6 +101,29 @@ impl<'a> Control<'a> {
                 out.push(WANTED);
                 out.extend_from_slice(&len.to_le_bytes());
             }
+            Self::LaneGranted { number, len, lane } => {
+                out.push(LANE_GRANTED);
+                out.extend_from_slice(&number.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&lane.to_le_bytes());
+            }
+            Self::LaneWanted { len, lane } => {
+                out.push(LANE_WANTED);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&lane.to_le_bytes());
+            }
+            Self::Mapped { number } => {
+                out.push(MAPPED);
+                out.extend_from_slice(&number.to_le_bytes());
+            }
+            Self::LaneClosed { lane } => {
+                out.push(LANE_CLOSED);
+                out.extend_from_slice(&lane.to_le_bytes());
+            }
+            Self::Withdrawn { number } => {
+                out.push(WITHDRAWN);
+                out.extend_from_slice(&number.to_le_bytes());
+            }
             Self::PipeOpened { pipe, capacity } => {
                 out.push(PIPE_OPENED);
                 out.extend_from_slice(&pipe.to_le_bytes());
@@ -110,7 +153,7 @@ impl<'a> Control<'a> {
     /// How many handles come with the message.
     pub const fn handles(&self) -> usize {
         match self {
-            Self::Granted { .. } => 1,
+            Self::Granted { .. } | Self::LaneGranted { .. } => 1,
             _ => 0,
         }
     }
@@ -150,6 +193,18 @@ impl<'a> Control<'a> {
                     .map_err(|_| BadMessage::Rejected)?,
             }),
             (WANTED, []) => Ok(Self::Wanted { len: first }),
+            (LANE_GRANTED, &[a, b, c, d, e, f, g, h]) => Ok(Self::LaneGranted {
+                number: first,
+                len: u32::from_le_bytes([a, b, c, d]),
+                lane: u32::from_le_bytes([e, f, g, h]),
+            }),
+            (LANE_WANTED, &[a, b, c, d]) => Ok(Self::LaneWanted {
+                len: first,
+                lane: u32::from_le_bytes([a, b, c, d]),
+            }),
+            (MAPPED, []) => Ok(Self::Mapped { number: first }),
+            (LANE_CLOSED, []) => Ok(Self::LaneClosed { lane: first }),
+            (WITHDRAWN, []) => Ok(Self::Withdrawn { number: first }),
             (PIPE_ENDED, []) => Ok(Self::PipeEnded { pipe: first }),
             (PIPE_CANCELLED, []) => Ok(Self::PipeCancelled { pipe: first }),
             _ => Err(BadMessage::Rejected),
@@ -178,6 +233,24 @@ mod tests {
             },
             Control::Wanted { len: 0 },
             Control::Wanted { len: u32::MAX },
+            Control::LaneGranted {
+                number: 9,
+                len: 1 << 16,
+                lane: 1,
+            },
+            Control::LaneGranted {
+                number: u32::MAX,
+                len: 1 << 30,
+                lane: u32::MAX,
+            },
+            Control::LaneWanted {
+                len: 1 << 20,
+                lane: 0x0102_0304,
+            },
+            Control::Mapped { number: 0 },
+            Control::Mapped { number: u32::MAX },
+            Control::LaneClosed { lane: 7 },
+            Control::Withdrawn { number: 8 },
             Control::PipeOpened {
                 pipe: 3,
                 capacity: 512 << 10,
@@ -204,7 +277,10 @@ mod tests {
             assert_eq!(Control::decode(&payload).as_ref(), Ok(control));
             assert_eq!(
                 control.handles(),
-                usize::from(matches!(control, Control::Granted { .. }))
+                usize::from(matches!(
+                    control,
+                    Control::Granted { .. } | Control::LaneGranted { .. }
+                ))
             );
         }
         // No two kinds are written alike.
@@ -216,7 +292,12 @@ mod tests {
                 payload[0]
             })
             .collect();
-        assert_eq!(tags, [0, 0, 1, 1, 7, 7, 2, 3, 3, 4, 4, 5, 6]);
+        assert_eq!(
+            tags,
+            [
+                0, 0, 1, 1, 7, 7, 8, 8, 9, 10, 10, 11, 12, 2, 3, 3, 4, 4, 5, 6
+            ]
+        );
     }
 
     #[test]

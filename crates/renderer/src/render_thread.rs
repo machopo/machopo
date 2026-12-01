@@ -2018,7 +2018,8 @@ impl RenderThread {
             // none reaches the main thread.
             RendererMsg::PortMessage { .. }
             | RendererMsg::PortClosed { .. }
-            | RendererMsg::PortReleased { .. } => {}
+            | RendererMsg::PortReleased { .. }
+            | RendererMsg::PortLane { .. } => {}
             RendererMsg::UpdateOpener { frame, opener } => {
                 if let Some(engine) = &mut self.engine {
                     engine.set_frame_opener(frame, opener);

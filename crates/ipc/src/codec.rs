@@ -32,7 +32,7 @@ use crate::core::frame::BadMessage;
 use crate::core::region::{MIN_REGION_LEN, Memory, Pool, Table};
 use crate::data_pipe::{self, CONSUMER_NAME, Consumer};
 use crate::file::{self as open_file, FILE_NAME};
-use crate::shared_buffer::{self, BUFFER_NAME, LENT_NAME};
+use crate::shared_buffer::{self, BUFFER_NAME, HELD_NAME, LENT_NAME, Relayed};
 
 /// How deep a value read from a peer may nest: every sequence, map,
 /// struct, tuple, enum, option and newtype is a level. machopo's messages
@@ -56,6 +56,28 @@ pub trait Place {
     fn lend(&mut self, owner: usize, number: u32) -> bool {
         let _ = (owner, number);
         false
+    }
+
+    /// The message names a region the peer of another channel wrote,
+    /// which is of a lane to this channel's peer: `number` here, with
+    /// `kept` kept till this channel's peer read it. `false` when it
+    /// isn't such a region of this end's, free to be named.
+    fn relay(&mut self, to: u64, number: u32, kept: &Relayed) -> bool {
+        let _ = (to, number, kept);
+        false
+    }
+
+    /// The message the region `number` was relayed for isn't going: what
+    /// was kept for it goes.
+    fn unrelay(&mut self, number: u32) {
+        let _ = number;
+    }
+
+    /// `place`, of what the peer of another channel wrote in `source`:
+    /// copied from that region to one of this end's.
+    fn place_from(&mut self, source: &Relayed) -> Option<u32> {
+        let _ = source;
+        None
     }
 
     /// Opens a pipe to the peer fed from `source`: its number. `None`
@@ -169,6 +191,7 @@ pub fn encode<T: Serialize + ?Sized>(
         regions,
         placed: Vec::new(),
         piped: Vec::new(),
+        relayed: Vec::new(),
     });
     let wrapped = Wrapped {
         value,
@@ -179,8 +202,12 @@ pub fn encode<T: Serialize + ?Sized>(
         regions,
         placed,
         piped,
+        relayed,
     } = placing.into_inner();
     if written.is_err() {
+        for number in relayed {
+            regions.unrelay(number);
+        }
         for number in placed {
             regions.unplace(number);
         }
@@ -237,6 +264,7 @@ struct Placing<'r> {
     regions: &'r mut dyn Place,
     placed: Vec<u32>,
     piped: Vec<u32>,
+    relayed: Vec<u32>,
 }
 
 // A `RefCell`, not `&mut`: serde hands a nested value to
@@ -369,6 +397,44 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
             };
             placing.placed.push(number);
             drop(placing);
+            let mut region = self
+                .inner
+                .serialize_tuple_variant(NAME, REGION, "Region", 2)?;
+            ser::SerializeTupleVariant::serialize_field(&mut region, &number)?;
+            ser::SerializeTupleVariant::serialize_field(&mut region, &len)?;
+            return ser::SerializeTupleVariant::end(region);
+        }
+        // A region the peer of another channel wrote, which left itself
+        // beside the value: named by its number here if its lane is to
+        // this channel's peer, copied to a region of this end's if not,
+        // and into the message when there is none free.
+        if name == HELD_NAME {
+            let relaying = shared_buffer::take_relaying()
+                .ok_or_else(|| ser::Error::custom("no region to send on"))?;
+            let len = u32::try_from(relaying.len())
+                .map_err(|_| ser::Error::custom("a region too long"))?;
+            let mut placing = self.placing.borrow_mut();
+            let number = match relaying.lane() {
+                Some((to, number)) if placing.regions.relay(to, number, &relaying) => {
+                    placing.relayed.push(number);
+                    Some(number)
+                }
+                _ => {
+                    let placed = placing.regions.place_from(&relaying);
+                    placing.placed.extend(placed);
+                    placed
+                }
+            };
+            drop(placing);
+            let Some(number) = number else {
+                let mut bytes = vec![0; relaying.len()];
+                if !crate::core::region::copy_out(&**relaying.memory(), 0, &mut bytes) {
+                    return Err(ser::Error::custom("a region shorter than it said"));
+                }
+                return self
+                    .inner
+                    .serialize_newtype_variant(NAME, INLINE, "Inline", &Raw(&bytes));
+            };
             let mut region = self
                 .inner
                 .serialize_tuple_variant(NAME, REGION, "Region", 2)?;

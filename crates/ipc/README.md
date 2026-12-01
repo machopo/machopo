@@ -154,6 +154,11 @@ let memory = table.named(number, len)?;     // 只檢查、不讀：之後由拿
 | `Released` | 一串 region 的編號 | 這些讀完了，可以再寫（一批一則） |
 | `Granted` | 編號、長度、給對方寫的或讀的 | 一塊新的 region，handle 跟著這一則 |
 | `Wanted` | 長度 | 送的一端沒有空的 region 放這麼長的資料，想多一塊（給建 region 的那一端；給不給由它決定） |
+| `LaneGranted` | 編號、長度、通道 | 一條通道的一塊新 region，給收的一端寫，handle 跟著這一則 |
+| `LaneWanted` | 長度、通道 | `Wanted`，要的是某條通道的 |
+| `Mapped` | 編號 | 通道的那一塊，寫的一端 map 好了（建它的一端這時才交給讀的對端） |
+| `LaneClosed` | 通道 | 這條通道結束了；寫的一端收到後回同一則，表示之後的訊息不再提它的 region |
+| `Withdrawn` | 編號 | 這塊（收的一端只讀的）沒有了，拿掉 mapping |
 | `PipeOpened` | 管道的編號、容量 | 送的一端要寫的一條新管道 |
 | `PipeData` | 管道的編號、位元組 | 管道接下來的一段 |
 | `PipeRead` | 管道的編號、數量 | 讀的一端又讀了這麼多 |
@@ -291,13 +296,39 @@ drop(tile);                                     // 這時才告訴對方「可�
 
 - **`SharedBuffer` 是訊息裡的欄位型別**，有三種內容：這個 process 自己的位元組（`From<Bytes>`，和一般的位元組一樣序列化，夠長就複製進 region）、這一端寫好的 region（`From<Writer>`）、對方寫的 region（解碼出來的）。同一個 process 裡不經過 codec 時，它就是那些 `Bytes`。
 - **收的一端拿到的一律是 region 本身**（訊息說在 region 裡時）：不管送的一端是直接畫在裡面，還是把自己的位元組複製進去的。前者整條路不複製，後者送的一端複製一次。
-- **一塊 region 只過去一次、只經過它自己的通道**：同一個 `SharedBuffer`（或它的 clone）送第二次、交給別的通道、交給不是 codec 的序列化器都被拒絕；後兩種 region 還是它的。對方寫的 region 不能再轉送出去。
+- **一塊 region 只過去一次、只經過它自己的通道**：同一個 `SharedBuffer`（或它的 clone）送第二次、交給別的通道、交給不是 codec 的序列化器都被拒絕；後兩種 region 還是它的。對方寫的 region 可以放進**別條通道**的訊息再送出去（Browser 轉送 renderer 的訊息）：那條通道的對端如果就是這塊 region 的通道的讀者，訊息只帶編號，不複製；不是的話從這塊複製到那條通道自己的 region（一次，沒有空的就放在訊息裡）。
 - **還回去的時機**：`Writer` 或沒送出去的 `SharedBuffer` 被 drop 時，region 回到池子；送出去之後由對方決定（它那一份 `SharedBuffer` 的最後一個 clone 被 drop 時送 `Released`）。訊息沒送成（通道結束、佇列滿）時當場還。
 - **活得比通道久**：`Writer` 和 `SharedBuffer` 自己拿著 mapping，通道結束之後還讀得到、寫得到；還回去時沒有人收，mapping 在它們 drop 時解除。
 - **`chunks` 是給 GPU 的 mapped 緩衝區用的**：那種記憶體只能寫（wgpu 的 `WriteOnly`），拿不到可以複製進去的 `&mut [u8]`，只收「值」。一段一段以 `[u8; N]` 交出去，量起來和一次 `memcpy` 一樣快（256 KiB 約 5 µs）。
 - `local::shared_buffer(bytes)`、`local::writer(len)`：沒有通道的版本，給用它們的程式的測試。
 
 為什麼 `&mut [u8]` 成立、對方太早說「讀完了」會怎樣，在 `crates/ipc/soundness.md` 的 I10。
+
+### 通道（lane）：一個對端寫、另一個對端讀
+
+一個 host 有好幾個 child 時，child 之間的大內容可以不經過 host 的記憶體：
+
+```rust
+// host：writer 那條通道的對端可以寫給 reader 那條通道的對端讀，通道叫 7
+to_writer.open_lane(7, &to_reader);
+// writer 這個 child：這則訊息的大內容寫進通道 7 的 region
+link.send_in_lane(destination, &message, 7)?;
+// host：收到的訊息（欄位是 SharedBuffer）照樣送給 reader 就好
+let message: Message = received.decode()?;
+to_reader.send(destination, &message)?;        // 只帶編號，不複製
+// host：reader 不在了
+to_writer.close_lane(7);
+```
+
+- **一塊 region 從建立起只屬於一條通道**，也就是一對對端：host 建、自己 map 成唯讀，可寫的 handle 給寫的對端，它回 `Mapped` 之後唯讀的 handle 才給讀的對端（Linux 上唯讀是整個檔案的，要等寫的先 map 好才能封）。讀的對端看它和 host 給的任何 region 一樣。
+- **host 轉送時自己判斷**：訊息裡的 region 的通道通向這條通道的對端就只帶編號，不然複製（上面那一條）。所以上層寫錯通道、對端換了，都只是多複製一次，不會把內容給錯人。但**寫進一條通道的內容，那條通道的讀者隨時看得到**：只有本來就要給它的訊息才能用 `send_in_lane` 指明那條通道，這一點是上層的責任。
+- **沒有空的 region 時**（還沒建、都還在被讀）：這則照一般的路送（host 複製），同時向 host 要一塊（`LaneWanted`），下一則用。算在 host 給這個對端寫的總量裡（`Config::peer_region_limit`）。
+- **寫的對端什麼時候能再寫一塊**：讀的對端放掉它（`Released` 給 host），host 才告訴寫的對端；host 複製走的，host 自己放掉時就告訴。
+- **關掉**：`close_lane`，或兩條通道的任何一條結束。讀的對端被告知拿掉 mapping（還在讀的那一份留到讀完），寫的對端回覆之後 host 也拿掉，額度還回去。通道的編號不重複用（要比這個端點開過的都大）。
+- `Platform::create_lane` 回 `None` 的平台（目前 macOS、Windows）沒有通道：`LaneWanted` 沒有回應，內容都走複製。
+- `endpoint::relayed()`：這個 process 用編號轉送過幾次，給測試和量測看。
+
+為什麼讀的對端換不了人、為什麼它寫不了，在 `crates/ipc/soundness.md` 的 G4、G10 和 K2。
 
 ## `file`
 
@@ -482,6 +513,7 @@ let theirs = memory::map(handle.as_fd(), len, writable)?;
 - **只能讀的 handle** 靠 `F_SEAL_FUTURE_WRITE`：建的一端先 map 好自己可寫的那一份，再封；之後這個檔案不管經過哪個 fd（對方收到的、經過 `/proc/self/fd` 重新開的）都 map 不成可寫、`write` 不進去，唯讀的 mapping 也 `mprotect` 不成可寫。這個 seal 要 Linux 5.1；更舊的 kernel 上 `create(_, false)` 回 `None`。Chromium 交出去的是重新開成唯讀的 fd，靠 sandbox 不讓 renderer 碰 `/proc`；這裡不靠 sandbox。
 - **不能執行**（`MFD_NOEXEC_SEAL`，Linux 6.3）：能寫 region 的對方不能在裡面寫一個程式再執行它。kernel 不認得這個旗標（回 `EINVAL`）時不帶它再建一次；不記住，region 很少建。
 - **`map` 只 map「不能縮短」的檔案**，並且先確認它夠長（memmap2 給了長度就不看檔案的大小）：先看 seal、再量長度，量到的就不會再變短。所以不管 fd 是誰給的，`map` 不會留下會讓 process 結束的 mapping。長度 0 不 map。
+- **通道的 region**（`create_lane`、`seal_for_reader`）：建好時只封長度，host map 一份唯讀的，同一個檔案的 fd 給寫的對端 map 成可寫；它說 map 好了之後才封 `F_SEAL_FUTURE_WRITE`，再把 fd 交給讀的對端。封之前 map 的照舊可寫，之後誰都 map 不成可寫。
 - `mmap` 和 `munmap` 經過 memmap2 的 `MmapRaw`（安全的 API，drop 時解除）；其餘是 rustix 的安全呼叫。這一份自己的 `unsafe` 只有 `Mapping` 的 `Memory`。
 
 ### `platform::windows::memory`
@@ -569,7 +601,7 @@ python3 scripts/test.py ipc verus    # core/fit.rs 的證明（cargo verus verif
 python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的三個 TLA+ 模型（TLC）
 ```
 
-`tla/Channel.tla`（通道的一端：佇列的上限、結束只報告一次、理由是第一個、之後不交出訊息、沒有東西留著等）、`tla/Regions.tla`（region 給哪個 peer、先告知再提到、寫進去、對方真的讀到那則訊息時才還、peer 不在了之後不轉給別人）、`tla/Pipe.tla`（管道的額度、回報的門檻、結尾和取消在路上交錯、亂回報的讀的一端、不會卡住）。`tla/check.py` 用 TLC 檢查每個模型成立，再把每一部分拿掉（模型的 `Mutation`），確認 TLC 找得到列出來的那個反例。TLC 的 jar 第一次跑時下載（釘住版本和 SHA-256，放在 `target/tla/`），要有 Java。
+`tla/Channel.tla`（通道的一端：佇列的上限、結束只報告一次、理由是第一個、之後不交出訊息、沒有東西留著等）、`tla/Regions.tla`（region 給哪個 peer、先告知再提到、寫進去、對方真的讀到那則訊息時才還、peer 不在了之後不轉給別人）、`tla/Lanes.tla`（通道：region 只屬於一個讀者、寫的對端只在被告知的通道裡寫、port 的另一端離開前要等寫的對端回覆、回覆帶序號）、`tla/Pipe.tla`（管道的額度、回報的門檻、結尾和取消在路上交錯、亂回報的讀的一端、不會卡住）。`tla/check.py` 用 TLC 檢查每個模型成立，再把每一部分拿掉（模型的 `Mutation`），確認 TLC 找得到列出來的那個反例。TLC 的 jar 第一次跑時下載（釘住版本和 SHA-256，放在 `target/tla/`），要有 Java。
 
 `src/platform/macos/memory.rs` 的單元測試（只在 macOS；同一個 process 裡把 handle 再 map 一次當成對方）：建的一端寫的、對方讀得到，而且是同一塊記憶體、不是當時的複本（handle 建好、map 好之後才寫的也看得到）；只能讀的 handle map 成可寫會失敗；對方寫的、建的一端讀得到；唯讀的 mapping 改不成可寫（對方的、建的一端對「對方寫」那一塊的、可寫的 region 唯讀 map 的）；有 mapping 在，放掉 handle 記憶體還在；map 超過長度失敗、少於可以；不是整頁的長度不建；kernel 拒絕的呼叫不給 handle；不是 region 的 port map 不了；handle drop 就是放掉 right、`into_raw` 之後不放；mapping drop 就是解除（map 又 drop 4 GiB，位址空間沒有長大；留著的時候有長大）；池子和表接在真的 region 上。這一組重複跑 300 次、整組單元測試平行跑 50 次都過。
 

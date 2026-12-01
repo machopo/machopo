@@ -201,6 +201,7 @@ impl Transport for Local {
 impl Platform for Local {
     type Memory = Region;
     type Waiter = LocalWaiter;
+    type Lane = Region;
 
     fn map(&self, handle: Handle, len: usize, _writable: bool) -> Option<Region> {
         match handle {
@@ -216,6 +217,15 @@ impl Platform for Local {
         drop(sides);
         let region = Arc::new(HeapMemory::new(len));
         Some((region.clone(), Handle::Region(region)))
+    }
+
+    fn create_lane(&self, len: usize) -> Option<(Region, Handle, Region)> {
+        let (region, handle) = self.create(len, true)?;
+        Some((region.clone(), handle, region))
+    }
+
+    fn lane_reader(&self, lane: Region) -> Option<Handle> {
+        Some(Handle::Region(lane))
     }
 
     fn send_file(&self, file: File) -> Option<Handle> {
@@ -366,6 +376,10 @@ impl Owner for NoChannel {
     fn give_back(&self, _: u32) {}
 
     fn read(&self, _: u32) {}
+
+    fn unique(&self) -> u64 {
+        0
+    }
 }
 
 /// `bytes` as a buffer a message brought in a region its sender wrote,
@@ -384,6 +398,7 @@ pub fn shared_buffer(bytes: &[u8]) -> Option<SharedBuffer> {
         0,
         bytes.len(),
         Arc::new(NoChannel),
+        None,
     ))
 }
 

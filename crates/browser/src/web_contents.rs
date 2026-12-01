@@ -6894,6 +6894,7 @@ impl WebContents {
             | RendererHostMsg::PostPortMessage { .. }
             | RendererHostMsg::ReleasePort { .. }
             | RendererHostMsg::PortReleaseDone { .. }
+            | RendererHostMsg::PortLaneLeft { .. }
             | RendererHostMsg::ClosePort { .. } => {}
             RendererHostMsg::RequestFocus => {
                 if renderer == self.main_handle().id() {

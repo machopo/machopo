@@ -118,6 +118,14 @@ impl BrowserSender {
 
     /// Fails once the browser's end has gone; the message is dropped.
     pub fn send(&self, msg: RendererHostMsg) -> Result<(), BrowserGone> {
+        self.send_in_lane(msg, None)
+    }
+
+    /// [`send`](Self::send), with the message's large bytes in the shared
+    /// memory of `lane`, which one other renderer reads: for a message
+    /// that is for that renderer and nobody else (the browser says which
+    /// lane a port's messages go in: `RendererMsg::PortLane`).
+    pub fn send_in_lane(&self, msg: RendererHostMsg, lane: Option<u32>) -> Result<(), BrowserGone> {
         let routed = Routed {
             local_root: self.local_root,
             msg,
@@ -125,7 +133,7 @@ impl BrowserSender {
         match &self.way {
             Way::Local(sender) => sender.send(routed).map_err(|_| BrowserGone),
             Way::Channel(link) => {
-                send_over(link, to_browser::HOST, &routed).map_err(|_| BrowserGone)
+                send_over_in_lane(link, to_browser::HOST, &routed, lane).map_err(|_| BrowserGone)
             }
         }
     }
@@ -164,7 +172,22 @@ pub fn send_over<T: serde::Serialize>(
     destination: u32,
     msg: &T,
 ) -> Result<(), ChannelGone> {
-    match link.send(destination, msg) {
+    send_over_in_lane(link, destination, msg, None)
+}
+
+/// [`send_over`], with the message's large bytes in the shared memory of
+/// `lane` (`Link::send_in_lane`).
+pub fn send_over_in_lane<T: serde::Serialize>(
+    link: &ChannelLink,
+    destination: u32,
+    msg: &T,
+    lane: Option<u32>,
+) -> Result<(), ChannelGone> {
+    let sent = match lane {
+        Some(lane) => link.send_in_lane(destination, msg, lane),
+        None => link.send(destination, msg),
+    };
+    match sent {
         Ok(()) => Ok(()),
         Err(SendError::Gone(_)) => Err(ChannelGone),
         Err(SendError::Refused) => {

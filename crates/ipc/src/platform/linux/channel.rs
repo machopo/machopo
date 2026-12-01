@@ -273,6 +273,9 @@ impl Transport for Channel {
 impl Platform for Channel {
     type Memory = Mapping;
     type Waiter = EpollWaiter;
+    // The region's descriptor, kept till the peer that writes it mapped
+    // it.
+    type Lane = OwnedFd;
 
     fn map(&self, handle: OwnedFd, len: usize, writable: bool) -> Option<Mapping> {
         // The mapping keeps the memory; the descriptor is closed here.
@@ -281,6 +284,14 @@ impl Platform for Channel {
 
     fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, OwnedFd)> {
         memory::create(len, peer_writes)
+    }
+
+    fn create_lane(&self, len: usize) -> Option<(Mapping, OwnedFd, OwnedFd)> {
+        memory::create_lane(len)
+    }
+
+    fn lane_reader(&self, lane: OwnedFd) -> Option<OwnedFd> {
+        memory::seal_for_reader(lane)
     }
 
     // A descriptor crosses as it is: the peer is given its own of the

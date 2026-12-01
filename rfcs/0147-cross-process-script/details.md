@@ -310,6 +310,53 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 
 **還沒做的**：帶 `SharedArrayBuffer` 的訊息經過跨 process 的 port 是 `messageerror`；port 回到原本的 process 時不會接回本地的 pipe（訊息繞經 Browser）；router 的模型測試或 fuzz（現在是單元測試和 mutation test）。
 
+## 第 5b 段的設計
+
+2026-12-01。決定在 README 的第 24、26、27 條；這裡是實際做成的樣子，和給 macOS、Windows 接手時要做的事。
+
+**三層**：
+
+| 層 | 做什麼 | 不分平台嗎 |
+| --- | --- | --- |
+| `ipc` 的通道（lane） | 一塊共用記憶體從建立起屬於一對對端：Browser 建，可寫的 handle 給寫的 renderer，它說 map 好了之後唯讀的 handle 才給讀的 renderer。Browser 收到提到這塊的訊息、要送給那個讀的 renderer 時只帶編號；送給別人時複製到那條通道自己的 region | 是，除了 `Platform::create_lane`、`lane_reader` |
+| Browser 的 port router | 決定哪個 port 的訊息進哪條通道，告訴寫的 renderer；port 的另一端離開前先收回、等回覆 | 是 |
+| renderer 的 port bridge | 照 router 說的通道送；被收回時回覆 | 是 |
+
+**`ipc` 的訊息**（核心自己的，`core/control.rs`）：`LaneWanted { len, lane }`（renderer 要一塊）、`LaneGranted { number, len, lane }` 加 handle（Browser 給）、`Mapped { number }`（renderer map 好了）、讀的 renderer 那邊是一般的 `Granted`（它不知道這塊是別的 renderer 寫的）、`Released`（讀完；Browser 轉告寫的 renderer）、`LaneClosed { lane }`（Browser 關；renderer 回同一則）、`Withdrawn { number }`（叫讀的 renderer 拿掉 mapping）。
+
+**Browser 轉送時的判斷在 `ipc` 裡，不在 router**：訊息的欄位是 `protocol::RelayBuffer`（包著 `ipc::SharedBuffer`），Browser 解碼時不複製、拿著 renderer 寫的那塊；再序列化進另一條通道的訊息時，codec 問那條通道「這塊是不是通向你的對端的通道的」（`Placing::relay`），是就寫編號，不是就複製（`place_from`，region 對 region，一次）。所以 router 完全不用知道內容在哪裡；它弄錯通道、另一端剛換 renderer、訊息在 router 排過隊，結果都只是多複製一次。window 的 `postMessage`（UI thread 轉送）走同一段程式，沒有通道，所以是複製一次（原本是兩次：先複製進 Browser 的記憶體，再複製進收的 renderer 的 region）。
+
+**router 的協定**（TLA+：`crates/ipc/tla/Lanes.tla`）：
+
+| 訊息 | 意思 |
+| --- | --- |
+| `PortLane { port, lane: Some(n), serial }` | Browser → renderer：經過 `port` 送的訊息從現在起寫進通道 `n`。port 兩端各在一個（不同的）renderer 手上、都不在歸還中時，兩邊各告訴一次 |
+| `PortLane { port, lane: None, serial }` | 別再用通道。renderer 回 `PortLaneLeft { port, serial }` |
+| `PortLaneLeft { port, serial }` | renderer → Browser：之後經過 `port` 送的不在通道裡 |
+
+port 的一端 P（在 renderer R）要離開時（`ReleasePort`）：另一端在 W 手上而且 W 被告知過寫給 R，router 就先送 W `PortLane { None, serial }`，記下 P 在等 `(W, serial)`，這時**還不回 `PortReleased`**；W 回覆之前到的訊息照舊交給 R（W 可能已經把它寫在 R 讀得到的地方），R 的 bridge 本來就會把 `ReleasePort` 之後到的收起來、之後還回去。W 回覆（序號要對；別的 renderer 的、別的序號的都不算）、W 結束、或 W 關掉它那一端時，才回 R `PortReleased`，接下來和 5a 一樣。W 沒被告知過（它那一端在路上、兩端同一個 renderer）就直接回。**序號**是模型找到的：讀的 renderer 結束時也會告訴 W「別再用」，那一則不等回覆；沒有序號的話，W 對它的回覆晚到，會被當成下一輪的。
+
+renderer 這一側：bridge 的每個 port 有一把只管通道的鎖（`Bridged::lane`），送每則訊息時拿著（讀通道、送出），收回通道時也拿著（清掉、送回覆）。所以回覆之後不會有訊息寫進舊的通道。這把鎖不是排順序用的那一把（那一把在序列化時也拿著；告訴通道的是收訊息的 thread，不該等序列化）。
+
+收訊的 renderer 先放掉訊息（告訴 Browser 讀完了）再叫醒 port 的 thread：反過來的話，回覆可能比「讀完了」先到，對方的下一則發現那塊還被佔著，就退回複製。
+
+**通道的生命週期**：`PortRouting` 記每一對 (寫的, 讀的) 的通道編號，第一次要告訴時開（`Link::open_lane`），兩個 renderer 有一個結束時關。編號整個 router 遞增，不重複用。一對 renderer 之間所有的 port 共用一條通道。region 是 renderer 第一次發現通道裡沒有空的時才要的（那一則走複製），之後留著，算在那個 renderer 的 region 額度裡。
+
+**還沒做的**：region 的額度不回收（第 28 條）。一個 renderer 寫的 region 合計 64 MiB（`REGION_LIMIT`，一般的和所有通道的一起算；大小是 2 的次方，所以一則 33 MiB 的訊息就佔滿），建了就留著，只有通道關掉（兩個 renderer 之一結束）才還。之後可以做的兩件：一對 renderer 之間最後一個 port 關掉時關通道（router 數每條通道有幾個 port 被告知，`close_lane` 和回覆都已經有）；額度不夠時先收回這個 renderer 其他通道裡空著的 region（要多一則收回單一 region 的控制訊息，和模型）。window 的 `postMessage` 沒有通道；router 的 fuzz。
+
+### macOS、Windows 接手時要做的
+
+只有平台層的兩個函式，和守它們的測試。核心、router、bridge 不用動；`Platform::create_lane` 回 `None` 時一切照舊走複製，所以可以一個平台一個平台做。
+
+1. **`Platform::create_lane(len) -> Option<(Memory, Handle, Lane)>`**：建一塊共用記憶體；回 Browser 自己的 mapping（只讀就好）、給寫的 renderer 的 handle（要能 map 成可寫；這條通道的 `map(handle, len, true)` 要成功）、和 `Lane`（之後做讀的那個 handle 要用的東西，`Send`）。
+2. **`Platform::lane_reader(lane) -> Option<Handle>`**：在**讀的 renderer 的那條通道**上呼叫，時間點是寫的 renderer 回報 map 好了之後。回給讀的 renderer 的 handle，它用 `map(handle, len, false)`。**這個 handle 無論如何寫不了那塊記憶體**是整件事的根基：
+   - macOS：同一個 memory object 做兩個 memory entry，一個有寫入權限、一個沒有（`mach_make_memory_entry_64` 帶不同的 `VM_PROT`；現有的 `create(len, false)` 已經做了「自己可寫、給對方唯讀」）。`Lane` 可以就是那個唯讀的 send right（或做它要用的東西）。要確認的假設：唯讀的 entry 不能被拿來 map 成可寫，也不能拿它再做出可寫的 entry（K2 的 macOS 欄已經有同類的測試，補一個「同一塊另有可寫的 entry 存在時」的）。
+   - Windows：handle 是送的一方 duplicate 進收的 process 的，所以 `create_lane` 用寫的那條通道的對端 process 做 `FILE_MAP_WRITE` 的，`lane_reader` 用讀的那條通道的對端 process 做只有 `FILE_MAP_READ` 的；`Lane` 帶著 section 的 handle。要確認的假設：只有 `FILE_MAP_READ` 的 handle 不能 `DuplicateHandle` 出更大的權限、不能重開（K2 的 Windows 欄有同類的測試）。
+   - 兩個平台的唯讀都是 handle 的，不是整個物件的，所以不需要 Linux 那個「等寫的先 map」的順序；但核心一律等 `Mapped`，不用為此分支。
+3. **測試**：平台的單元測試照 Linux 的兩個寫（`a_lanes_region_is_written_by_whoever_mapped_it_before_its_reader_had_it`：寫的寫了讀的讀得到、讀的各種方式都寫不了）；`crates/ipc/tests/it/process_channel.rs` 加一個跨 process 的（三個 process：host、寫的 child、讀的 child；現有的 `a_child_cant_map_to_write_what_the_host_sends_it` 是兩個 process 的版本）。`crates/shell/tests/it/site_per_process.rs` 的 `oopif_message_port_carries_large_messages_multi_process` 現在只在 Linux 上檢查「真的走了通道」（`cfg!(target_os = "linux")`），做好的平台加進去。
+4. **文件**：`crates/ipc/soundness.md` 的 K2 那一列自己平台的欄（現在寫「還沒做」）、「還守不住的」裡「通道只在 Linux 上有」那一條；`crates/ipc/README.md` 的平台那一節；`docs/limitations.md` 的 `MessageChannel` 那一條（「macOS 和 Windows 上還全部是這樣」）。
+5. **檢查**：那個平台的 `cargo test -p ipc`、`cargo test -p shell --test it message_`、mutation test（`mutants-5b.toml` 裡平台無關的不用重跑；替自己的平台層加幾個）。
+
 ## remote context 的驗證
 
 2026-12-01，Linux（Fedora 45，x86_64），V8 152（fork 的 `c01e88b` 加上暫時的兩個綁定，本機 `ci.py v8` 編的，沒有 commit、沒有發 release）。一個暫時的 `bindings` 測試：global 的 template 有 access check（一律拒絕）和一個回答 `intercepted:<名字>` 的具名 getter，另一個 context 拿著那個 global proxy（`w`）。

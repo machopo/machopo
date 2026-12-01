@@ -303,10 +303,12 @@ PROTOCOL_ALLOWED = {
 
 # In `protocol`, bytes that aren't a `BigBuffer`: every run of bytes in a
 # message is one, so that a large one can leave the message for shared
-# memory without each field having to ask. `big_buffer.rs` itself is
-# skipped. Lines (trimmed) allowed, by file, with why.
+# memory without each field having to ask (or a `RelayBuffer`, where the
+# browser hands the bytes of one renderer on to another without reading
+# them). The files of those two types themselves are skipped. Lines
+# (trimmed) allowed, by file, with why.
 PROTOCOL_RAW_BYTES = re.compile(r"\bVec<u8>|\[u8\]>|\bBytes\b")
-PROTOCOL_BIG_BUFFER = "crates/protocol/src/big_buffer.rs"
+PROTOCOL_BIG_BUFFER = ("crates/protocol/src/big_buffer.rs", "crates/protocol/src/relay_buffer.rs")
 PROTOCOL_BYTES_ALLOWED = {
     "crates/protocol/src/viz.rs": {
         "pub pixels: Vec<u8>,": "`CopyOutputResult`'s: Viz to the browser, in one process",
@@ -458,7 +460,7 @@ def cmd_boundary(args: argparse.Namespace) -> int:
     seen = set()
     for path in sorted((ROOT / "crates" / "protocol" / "src").rglob("*.rs")):
         rel = path.relative_to(ROOT).as_posix()
-        if rel == PROTOCOL_BIG_BUFFER:
+        if rel in PROTOCOL_BIG_BUFFER:
             continue
         allowed = PROTOCOL_BYTES_ALLOWED.get(rel, {})
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):

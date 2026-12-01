@@ -265,16 +265,27 @@ fn a_region_crosses_once_and_only_its_own_channel() {
     // read: only the host's letting go frees it.
     drop(tile);
     assert_eq!(child.regions(), (TILE, 0));
-    // What the host read isn't sent on.
+    // What the host read is sent on as a copy of it, in a region of the
+    // host's own, and only by a channel: the child's region is the
+    // child's again when the host lets go, whoever reads the copy.
     let back = Tile {
         name: 2,
         pixels: host.tiles.0[0].pixels.clone(),
     };
-    assert_eq!(host.link.send(0, &back), Err(SendError::Refused));
+    assert!(postcard::to_allocvec(&back).is_err());
+    let created = host.link.platform().created();
+    host.link.send(0, &back).unwrap();
+    assert_eq!(host.link.platform().created(), created + 1);
     drop(back);
     host.tiles.0.clear();
     settle(&mut host, &mut child);
     assert_eq!(child.regions(), (TILE, TILE));
+    let copy = child.tiles.0.pop().unwrap();
+    assert_eq!(read(&copy.pixels), pattern(TILE, 1));
+    assert_eq!(host.regions(), (TILE, 0));
+    drop(copy);
+    settle(&mut host, &mut child);
+    assert_eq!(host.regions(), (TILE, TILE));
     // Read and free, the region is another taker's: the buffer that was
     // sent in it doesn't take it to a second message from under them.
     let sent = Tile {

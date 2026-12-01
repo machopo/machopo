@@ -36,6 +36,11 @@ pub(crate) trait Owner: Send + Sync {
     /// What the peer wrote in its region `number` was read: the peer is
     /// told.
     fn read(&self, number: u32);
+
+    /// Which end this is, among all the process ever made: what a lane's
+    /// region is matched to its reader's end by (an address would come
+    /// back with another end).
+    fn unique(&self) -> u64;
 }
 
 /// Which end an owner is: the address of what it shares.
@@ -110,6 +115,38 @@ struct Held {
     number: u32,
     len: usize,
     owner: Arc<dyn Owner>,
+    /// A lane's region: the end its lane's reader is the peer of, and
+    /// the region's number there. A message of that end's channel names
+    /// the region instead of copying it.
+    relay: Option<(u64, u32)>,
+}
+
+/// A region of a peer's a message brought, on its way into another
+/// channel's message: kept by the end that names it there for as long as
+/// its reader reads, and the peer that wrote it is told it may write
+/// again when the last of these goes.
+#[derive(Clone)]
+pub struct Relayed(Arc<Held>);
+
+impl Relayed {
+    /// The end the region's lane leads to, and the region's number
+    /// there: none for a region of no lane.
+    pub(crate) fn lane(&self) -> Option<(u64, u32)> {
+        self.0.relay
+    }
+
+    /// The end whose peer wrote it, and its number there.
+    pub(crate) fn source(&self) -> (u64, u32) {
+        (self.0.owner.unique(), self.0.number)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len
+    }
+
+    pub(crate) fn memory(&self) -> &Mapped {
+        &self.0.memory
+    }
 }
 
 impl Drop for Held {
@@ -273,6 +310,7 @@ impl fmt::Debug for SharedBuffer {
 /// crate's codec knows one, in a value of any type.
 pub(crate) const LENT_NAME: &str = "$ipc::shared_buffer::Lent";
 pub(crate) const BUFFER_NAME: &str = "$ipc::shared_buffer::SharedBuffer";
+pub(crate) const HELD_NAME: &str = "$ipc::shared_buffer::Held";
 
 /// A region on its way into a message: whose it is, its number, and how
 /// many of its bytes.
@@ -285,6 +323,14 @@ thread_local! {
     /// for the length of one call on the one thread making it.
     static LENDING: Cell<Option<Lending>> = const { Cell::new(None) };
     static ARRIVING: RefCell<Option<SharedBuffer>> = const { RefCell::new(None) };
+    /// A region the peer of one channel wrote, for the codec of the
+    /// channel whose message it goes on in.
+    static RELAYING: RefCell<Option<Relayed>> = const { RefCell::new(None) };
+}
+
+/// The region a peer wrote that a value being serialized takes on.
+pub(crate) fn take_relaying() -> Option<Relayed> {
+    RELAYING.with(|relaying| relaying.borrow_mut().take())
 }
 
 /// The region a value being serialized is giving to its message.
@@ -301,21 +347,34 @@ pub(crate) fn set_lending(lending: Lending) {
 impl SharedBuffer {
     /// The first `len` bytes of the peer's region `number`, as a message
     /// brought them: `owner` hears when the buffer goes.
-    pub(crate) fn held(memory: Mapped, number: u32, len: usize, owner: Arc<dyn Owner>) -> Self {
+    pub(crate) fn held(
+        memory: Mapped,
+        number: u32,
+        len: usize,
+        owner: Arc<dyn Owner>,
+        relay: Option<(u64, u32)>,
+    ) -> Self {
         debug_assert!(len <= memory.len());
         Self(Repr::Held(Arc::new(Held {
             memory,
             number,
             len,
             owner,
+            relay,
         })))
     }
 }
 
 /// The peer's region `number` as the buffer a message brought, for the
 /// value the codec is about to hand its visitor.
-pub(crate) fn set_arriving(memory: Mapped, number: u32, len: usize, owner: Arc<dyn Owner>) {
-    let buffer = SharedBuffer::held(memory, number, len, owner);
+pub(crate) fn set_arriving(
+    memory: Mapped,
+    number: u32,
+    len: usize,
+    owner: Arc<dyn Owner>,
+    relay: Option<(u64, u32)>,
+) {
+    let buffer = SharedBuffer::held(memory, number, len, owner, relay);
     ARRIVING.with(|arriving| *arriving.borrow_mut() = Some(buffer));
 }
 
@@ -348,14 +407,25 @@ impl Serialize for Raw<'_> {
 /// end wrote goes to the message of its own channel that takes it, once:
 /// any other serializer, another channel and a second message are
 /// refused, and the first two leave the region the buffer's. A region
-/// the peer wrote isn't sent on.
+/// a peer wrote goes on in a message of another channel, as often as it
+/// is sent: by its number when it is of a lane to that channel's peer,
+/// and copied to a region of that channel's when it isn't.
 impl Serialize for SharedBuffer {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let lent = match &self.0 {
             Repr::Own(bytes) => return Raw(bytes).serialize(serializer),
             Repr::Lent(lent) => lent,
-            Repr::Held(_) => {
-                return Err(ser::Error::custom("a region of the peer's isn't sent on"));
+            // A region a peer wrote goes on in a message of another
+            // channel: named by its number there if it is of a lane to
+            // that channel's peer, copied otherwise. Only a channel's
+            // codec takes it; what it leaves is dropped here.
+            Repr::Held(held) => {
+                RELAYING.with(|relaying| {
+                    *relaying.borrow_mut() = Some(Relayed(held.clone()));
+                });
+                let written = serializer.serialize_newtype_struct(HELD_NAME, &OnlyInAMessage);
+                drop(take_relaying());
+                return written;
             }
         };
         if lent.sent.swap(true, Ordering::AcqRel) {

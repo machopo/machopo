@@ -17,8 +17,10 @@
 | 4a. 跨網站彈出視窗的 `opener`：Browser 記 opener、跨分頁的借用、main frame 的 proxy、opener 的鏈 | 完成 | 2026-12-01 |
 | 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 完成 | 2026-12-01 |
 | 5a. 跨 renderer 的 `MessagePort`：port router（匯出、搬家、關閉、crash），內容由 Browser 複製 | 完成 | 2026-12-01 |
-| 5b. 專用 region（`ipc`） | 還沒開始 | |
-| 5c. window 的 `postMessage` 換到專用 region | 還沒開始 | |
+| 5b. 專用 region（`ipc` 的通道）：核心、router、bridge 和 Linux 的平台層 | 完成 | 2026-12-01 |
+| 5b. macOS 的平台層 | 還沒開始 | |
+| 5b. Windows 的平台層 | 還沒開始 | |
+| （原本的 5c 併進 5b：window 的 `postMessage` 走複製一次，第 27 條） | | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
 
 ## 驗收
@@ -193,3 +195,14 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **沒照決定做完的**：第 22 條的「超過上限時送的 renderer 的 console 有一則警告」現在只有 Browser 的 log（沒有對整個 renderer 發 console 訊息的路）。記在 `docs/limitations.md`。
 - **順手修的測試**：第 2 段的 `oopif_load_is_relayed`（多 process）在這次的 100 次連跑裡失敗 1 次：它等到頁面的回報就斷言 frame 的回報已經到了，兩個回報是不同的 process 送到不同的 server 的。改成兩個都等。
 - **跑過的**：`cargo test --workspace` 5678 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`site_per_process` 的測試（95 個）一起連跑 100 次，除了上面那一次都過；預設模式的 WPT（`webmessaging`、`workers`、`html/browsers/windows`、`the-window-object`，1794 項）沒有非預期的結果。
+
+### 5b，Linux（2026-12-01 到 12-02，Fedora 45，x86_64；V8 是 `machopo-v152.2.0-34`）
+
+- **TLA+ 的模型先於程式**（`crates/ipc/tla/Lanes.tla`）：兩個讀的、兩塊 region、三則訊息、另一端到達兩次，1079 萬個狀態，七條性質成立；八個 mutation 各自違反對應的性質。第一版不成立：讀的 renderer 結束時叫寫的一方停用通道，它的回覆晚到，被當成下一個讀者那一輪轉手的確認。加了序號（第 26 條）。
+- **新的測試**：`ipc` 的 `lanes` 整合測試 12 個（一個 host、一個寫的、兩個讀的，都在同一個 process 的平台上：不經 host 複製、給別人時複製、沒開的通道、額度、關掉之後、訊息在路上時關掉、讀的或寫的結束、要等 `Mapped`、不是我們的寫的一方或讀的一方或 host、同一塊被提兩次）；`core::region` 的 `put_from` 1 個、`core::control` 的來回補了五則；Linux 的 memfd 2 個（封之前 map 的照舊可寫、之後讀的一方怎麼拿都寫不了）；`endpoint` fuzzer 多一個我們的讀者和一條通道（讀的那條通道不能斷、讀到的要是 host 轉的），種子 2 組。`browser` 的 `port_router` 5 個（兩端都有主才告知、等回覆才歸還、沒人寫給它的直接歸還、該回覆的不在了、歸還期間到的訊息帶的 port），既有的 11 個改成不看通道的告知；`renderer` 的 `port_bridge` 2 個。`shell` 的 `site_per_process` 4 個（大訊息來回 6 輪；帶著大訊息的 port 轉給第三個 process；各有同 process 和多 process 的）。
+- **端到端確認走了通道**：多 process 的那個測試數 `ipc::endpoint::relayed()`：12 則大訊息裡至少 8 則是 Browser 只轉編號的（每個方向最多兩則不是：頁面在 port 送出去的同時送的第一則，那時還沒被告知通道；和發現通道裡沒有 region、去要一塊的那一則）。
+- **mutation test**（`mutants-5b.toml`）：51 個，51 個抓到。第一輪 1 個沒抓到：`Placing::relay` 檢查「目的地是不是這條通道」和「登記的來源是不是這一塊」，各拿掉一個都被另一個擋住。測試加了「兩個讀者那邊的編號相同」的情況，mutant 改成兩個一起拿掉。不列的五類寫在那個檔案的開頭。
+- **`ipc` 的本機檢查**：`test.py ipc tla`（四個模型）、`verus`、`miri`（核心 53 個；端點的 23 個；`lanes` 的 12 個加進清單，在 Miri 下跑 71 分鐘）、`models`（loom 3 個、shuttle 2 個）、`fuzz`（四個 target 各 3 分鐘，沒有 crash）。
+- **找到的問題**：收訊的 renderer 在叫醒 port 的 thread 之後才放掉訊息時，回覆偶爾比「讀完了」先到 Browser，對方的下一則發現那塊還被佔著而退回複製（連跑時一半的機率少一則走通道）。改成先放掉再叫醒。另外，Linux 上 host 自己那份 mapping（封之前 map 成唯讀的）host 做得到 `mprotect` 成可寫：靠 host 的程式不做，寫進 `crates/ipc/soundness.md` 的 K2。
+- **和原本想的不同的**：Browser 轉送時「只轉編號還是複製」的判斷做在 `ipc` 的 codec 裡，不在 router（router 弄錯通道只會多複製一次，不會給錯人）；window 的 `postMessage` 因此也從複製兩次變成一次，原本的 5c 併進來（第 27 條）；region 的額度不回收（第 28 條）。
+- **跑過的**：`cargo test --workspace` 5704 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；訊息相關的 `site_per_process` 測試（17 個）連跑 150 次都過；預設模式的 WPT（`webmessaging`、`workers`、`html/browsers/windows`、`the-window-object`，1794 項）沒有非預期的結果。

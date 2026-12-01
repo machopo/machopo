@@ -307,6 +307,29 @@ impl<M: Memory> Pool<M> {
     }
 
     /// The memory of a region of this pool.
+    /// `put`, of the first `len` bytes of `source`, a region the peer of
+    /// another channel writes: copied from the one mapping to the other,
+    /// with no stop in memory of this process's own between. `None` when
+    /// no free region is that long, or `source` isn't.
+    pub fn put_from<S: Memory + ?Sized>(&mut self, source: &S, len: usize) -> Option<u32> {
+        if len > source.len() {
+            return None;
+        }
+        let i = best_fit(&self.slots, len)?;
+        let (number, memory) = self.regions.get(i)?;
+        debug_assert!(len <= memory.len());
+        // SAFETY: `best_fit` returns a slot whose length, the region's, is
+        // at least `len` (proved), and the region is writable for its
+        // length; `len` was checked against `source`'s, which is readable
+        // for its length. They are two mappings of two objects (one this
+        // end made for itself to write, one a peer writes), so they don't
+        // overlap. The peer may be writing `source` meanwhile: what is
+        // read is bytes, of no type with an invariant, as in `copy_out`.
+        unsafe { std::ptr::copy_nonoverlapping(source.ptr().cast_const(), memory.ptr(), len) };
+        self.slots.get_mut(i)?.out = true;
+        Some(*number)
+    }
+
     pub fn memory(&self, number: u32) -> Option<&M> {
         Some(&self.regions.get(self.index(number)?)?.1)
     }
@@ -438,6 +461,15 @@ impl<M: Memory> Table<M> {
     }
 
     /// The regions read since the last call, in the order read.
+    /// How many regions there are.
+    pub const fn len(&self) -> usize {
+        self.regions.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
     pub fn take_read(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.read)
     }
@@ -472,6 +504,47 @@ mod tests {
         (0..len)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(salt))
             .collect()
+    }
+
+    #[test]
+    fn a_region_is_copied_to_one_of_another_pool_with_nothing_between() {
+        // What a peer wrote, in its table here; and the pool of another
+        // channel, with one region of 64 KiB.
+        let (mut theirs, table) = ends();
+        let written = pattern(100 * KIB, 5);
+        assert_eq!(theirs.put(&written), Some(2));
+        let source = table.named(2, 0).unwrap();
+        let mut pool = Pool::new(1 << 20);
+        let (short, long) = (
+            Arc::new(HeapMemory::new(64 * KIB)),
+            Arc::new(HeapMemory::new(256 * KIB)),
+        );
+        pool.add(7, short.clone()).unwrap();
+        // None free that long.
+        assert_eq!(pool.put_from(&**source, 100 * KIB), None);
+        assert_eq!(pool.free().count(), 1);
+        pool.add(8, long.clone()).unwrap();
+        // More than the source has.
+        assert_eq!(pool.put_from(&**source, 256 * KIB + 1), None);
+        assert_eq!(pool.put_from(&*short, 64 * KIB + 1), None);
+        assert_eq!(pool.free().count(), 2);
+        // The first so many bytes of it, in the region that fits best,
+        // which is out as one bytes were put in.
+        assert_eq!(pool.put_from(&**source, 100 * KIB), Some(8));
+        let mut read = vec![0; 100 * KIB];
+        assert!(copy_out(&*long, 0, &mut read));
+        assert_eq!(read, written);
+        assert_eq!(
+            pool.free().map(|(number, _)| number).collect::<Vec<_>>(),
+            [7]
+        );
+        assert_eq!(pool.put_from(&**source, 10), Some(7));
+        let mut read = vec![0; 10];
+        assert!(copy_out(&*short, 0, &mut read));
+        assert_eq!(read, written[..10]);
+        assert_eq!(pool.put_from(&**source, 10), None);
+        assert!(pool.give_back(8));
+        assert_eq!(pool.put_from(&**source, 0), Some(8));
     }
 
     #[test]

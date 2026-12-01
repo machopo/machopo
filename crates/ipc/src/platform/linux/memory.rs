@@ -106,6 +106,28 @@ pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedFd)> {
     Some((mapping, fd))
 }
 
+/// Makes a region of `len` bytes that one peer writes and another reads:
+/// this process's mapping of it (to read), the descriptor the peer that
+/// writes it maps it by, and the one its reader is handed once that peer
+/// has mapped it ([`seal_for_reader`]).
+pub fn create_lane(len: usize) -> Option<(Mapping, OwnedFd, OwnedFd)> {
+    let fd = memfd(|flags| Ok(rustix::fs::memfd_create("machopo-lane", flags)?)).ok()?;
+    ftruncate(&fd, u64::try_from(len).ok()?).ok()?;
+    fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).ok()?;
+    let mapping = map(fd.as_fd(), len, false)?;
+    let writer = fd.try_clone().ok()?;
+    Some((mapping, writer, fd))
+}
+
+/// A lane's region, for its reader: sealed against being mapped to write
+/// from now, by anyone and through any descriptor of it. The mapping the
+/// peer that writes it made before stays as it is; a peer that hadn't
+/// mapped it when it said it had writes nothing.
+pub fn seal_for_reader(lane: OwnedFd) -> Option<OwnedFd> {
+    fcntl_add_seals(&lane, SealFlags::FUTURE_WRITE | SealFlags::SEAL).ok()?;
+    Some(lane)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -137,6 +159,10 @@ mod tests {
 
     /// The same file opened anew to read and write, as whoever holds a
     /// descriptor for it can through `/proc`.
+    fn seals(handle: &OwnedFd) -> SealFlags {
+        fcntl_get_seals(handle).unwrap()
+    }
+
     fn reopened(handle: &OwnedFd) -> io::Result<OwnedFd> {
         let path = format!("/proc/self/fd/{}", handle.as_raw_fd());
         Ok(open(path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?)
@@ -158,6 +184,51 @@ mod tests {
         write(&mine, 0, 0x33);
         assert_eq!(read(&theirs, LEN - 1), 0x22);
         assert_eq!(read(&theirs, 0), 0x33);
+    }
+
+    #[test]
+    fn a_lanes_region_is_written_by_whoever_mapped_it_before_its_reader_had_it() {
+        let (hosts, writers, lane) = create_lane(LEN).unwrap();
+        let writer = peer(&writers, true).unwrap();
+        write(&writer, 0, 0x11);
+        let readers = seal_for_reader(lane).unwrap();
+        let reader = peer(&readers, false).unwrap();
+        assert_eq!(read(&reader, 0), 0x11);
+        // The mapping made before stays the writer's to write, and what
+        // it writes after is what its reader and the host read.
+        write(&writer, LEN - 1, 0x22);
+        write(&writer, 0, 0x33);
+        assert_eq!((read(&reader, 0), read(&reader, LEN - 1)), (0x33, 0x22));
+        assert_eq!((read(&hosts, 0), read(&hosts, LEN - 1)), (0x33, 0x22));
+        // Its reader has no way to write it: not by its descriptor, by
+        // one opened anew, by a mapping, or by its mapping made writable.
+        assert!(peer(&readers, true).is_none());
+        assert_eq!(rustix::io::write(&readers, b"x"), Err(Errno::PERM));
+        if let Ok(again) = reopened(&readers) {
+            assert_eq!(rustix::io::write(&again, b"x"), Err(Errno::PERM));
+            assert!(map(again.as_fd(), LEN, true).is_none());
+        }
+        // (The host's own mapping, made before the seal as the writer's
+        // was, is one the host could make writable: it is the host's not
+        // to.)
+        assert!(!can_be_made_writable(&reader));
+        // Nor has the writer another: one that said it had mapped it
+        // when it hadn't writes nothing, and the seals stay.
+        assert!(peer(&writers, true).is_none());
+        assert!(peer(&writers, false).is_some());
+        let none = SealFlags::empty();
+        assert_eq!(fcntl_add_seals(&writers, none), Err(Errno::PERM));
+        assert_eq!(read(&reader, 0), 0x33);
+    }
+
+    #[test]
+    fn a_lanes_region_is_sealed_for_its_reader_and_not_before() {
+        let (_hosts, _writers, lane) = create_lane(LEN).unwrap();
+        assert!(seals(&lane).contains(SealFlags::SHRINK | SealFlags::GROW));
+        assert!(!seals(&lane).contains(SealFlags::FUTURE_WRITE));
+        let readers = seal_for_reader(lane).unwrap();
+        let all = SealFlags::SHRINK | SealFlags::GROW | SealFlags::FUTURE_WRITE | SealFlags::SEAL;
+        assert!(seals(&readers).contains(all));
     }
 
     #[test]

@@ -3,10 +3,12 @@
 //! and a child's end that sends whatever the input says, as frames the
 //! channel takes: to any destination, the core's own among them, with
 //! handles or without, while the host sends large bytes, opens pipes and
-//! grants regions of its own accord. Whatever comes, the host doesn't
-//! panic or read outside a region (the fuzzer runs with ASan), and once
-//! it says the channel is over it hands nothing more up and sends
-//! nothing. The tests here replay `fuzz/regressions/endpoint/`.
+//! grants regions of its own accord, and hands what the child sends in
+//! shared memory on to another child, one of ours, to which the child
+//! has a lane. Whatever comes, the host doesn't panic or read outside a
+//! region (the fuzzer runs with ASan), once it says the channel is over
+//! it hands nothing more up and sends nothing, and the channel to the
+//! other child goes on: what it reads is what the host handed on. The tests here replay `fuzz/regressions/endpoint/`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +19,9 @@ use ipc::core::control::CONTROL_DESTINATION;
 use ipc::core::frame::BadMessage;
 use ipc::core::region::{HeapMemory, MIN_REGION_LEN};
 use ipc::data_pipe::{self, Consumer};
-use ipc::endpoint::{self, Config, Event, Handler, Received, SendError};
+use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
 use ipc::local::{self, Local};
+use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,11 +35,85 @@ enum Msg {
     /// A pipe as a value: what a child writes for one is a number of no
     /// pipe of its own (it may open none).
     Piped(Consumer),
+    /// Bytes the host hands on to the other child as they are, in shared
+    /// memory when they came in it.
+    Shared(SharedBuffer),
 }
 
 #[derive(Default)]
 struct Counter {
     handed_up: usize,
+    /// The way to the other child, and how many bytes it was sent.
+    forward: Option<Link<Local>>,
+    forwarded: Vec<usize>,
+}
+
+/// The other child: what it was handed, read as far as it says it goes.
+#[derive(Default)]
+struct Reader(Vec<usize>);
+
+impl Handler<Local> for Reader {
+    fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+        if let Msg::Shared(buffer) = message.decode::<Msg>()? {
+            let mut bytes = vec![0; buffer.len()];
+            assert!(buffer.copy_to(0, &mut bytes));
+            self.0.push(bytes.len());
+        }
+        Ok(())
+    }
+}
+
+/// An end of ours turned by hand, for its wakes too.
+struct Ours<H> {
+    link: Link<Local>,
+    endpoint: Endpoint<Local>,
+    woken: Arc<AtomicBool>,
+    handler: H,
+}
+
+impl<H: Handler<Local>> Ours<H> {
+    fn new(end: Local, host: bool, handler: H) -> Self {
+        let (link, endpoint) = endpoint::endpoint(
+            end,
+            Config {
+                destinations: 3,
+                may_attach: host,
+                peer_may_attach: !host,
+                peer_may_open_pipes: false,
+                region_limit: 4 * MIN_REGION_LEN,
+                peer_region_limit: 4 * MIN_REGION_LEN,
+                queue_limit: MAX_QUEUED_BYTES,
+            },
+        );
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = woken.clone();
+        link.on_wake(Arc::new(move || flag.store(true, Ordering::SeqCst)));
+        Self {
+            link,
+            endpoint,
+            woken,
+            handler,
+        }
+    }
+
+    /// Does what there is to do, if anything. The channel is never over:
+    /// both its ends are ours.
+    fn turn(&mut self) -> bool {
+        let mut read = Vec::new();
+        let mut handles = Vec::new();
+        let event = match self.woken.swap(false, Ordering::SeqCst) {
+            true => Event::Woken,
+            false => match self.link.platform().poll(&mut read, &mut handles) {
+                Some(event) => event,
+                None => return false,
+            },
+        };
+        let gone = self
+            .endpoint
+            .turn(event, &read, &mut handles, &mut self.handler);
+        assert_eq!(gone, None, "the channel between two ends of ours");
+        true
+    }
 }
 
 impl Handler<Local> for Counter {
@@ -46,6 +123,12 @@ impl Handler<Local> for Counter {
         if let Msg::Stream { pipe } = msg {
             message.take_pipe(pipe).ok_or(BadMessage::Rejected)?;
         }
+        if let (Msg::Shared(buffer), Some(forward)) = (&msg, &self.forward) {
+            self.forwarded.push(buffer.len());
+            forward
+                .send(0, &msg)
+                .expect("the channel between two ends of ours");
+        }
         self.handed_up += 1;
         Ok(())
     }
@@ -54,6 +137,13 @@ impl Handler<Local> for Counter {
 /// One input: steps of an operation, an argument, a length and that many
 /// bytes.
 pub fn run(data: &[u8]) {
+    run_counting(data);
+}
+
+/// `run`: how many things the host handed on to the other child, and how
+/// many of them by the shared memory they came in.
+fn run_counting(data: &[u8]) -> (usize, u64) {
+    let relayed = endpoint::relayed();
     let (host_end, child_end) = local::pair(None);
     let (host, mut endpoint) = endpoint::endpoint(
         host_end,
@@ -83,7 +173,16 @@ pub fn run(data: &[u8]) {
             queue_limit: MAX_QUEUED_BYTES,
         },
     );
-    let mut counter = Counter::default();
+    // Another child, of ours, and the host's end to it: the first child
+    // has a lane to it.
+    let (to_reader, reader) = local::pair(None);
+    let mut to_reader = Ours::new(to_reader, true, Counter::default());
+    let mut reader = Ours::new(reader, false, Reader::default());
+    host.open_lane(0, &to_reader.link);
+    let mut counter = Counter {
+        forward: Some(to_reader.link.clone()),
+        ..Counter::default()
+    };
     let mut gone: Option<Gone> = None;
     let mut handed_up_when_gone = 0;
     let mut sources = Vec::new();
@@ -154,7 +253,16 @@ pub fn run(data: &[u8]) {
                 }
             }
             6 => host.grant_to_peer(usize::from(*arg) * 1024),
-            _ => sources.clear(),
+            _ => {
+                sources.clear();
+                // The lane is closed under whatever the child does with
+                // it, or another opened.
+                match arg % 8 {
+                    6 => host.close_lane(u32::from(arg >> 3)),
+                    7 => host.open_lane(u32::from(arg >> 3), &to_reader.link),
+                    _ => {}
+                }
+            }
         }
         // The host's IO thread does all there is to do.
         let mut read = Vec::new();
@@ -175,7 +283,12 @@ pub fn run(data: &[u8]) {
             }
             read.clear();
             handles.clear();
+            // And so do the other child and the host's end to it.
+            while to_reader.turn() | reader.turn() {}
         }
+        // The other child read each thing the host handed on, as long as
+        // the host said it was.
+        assert_eq!(reader.handler.0, counter.forwarded);
         if gone.is_some() {
             assert_eq!(
                 counter.handed_up, handed_up_when_gone,
@@ -185,6 +298,7 @@ pub fn run(data: &[u8]) {
         let (total, free) = host.regions();
         assert!(free <= total && total <= 4 * MIN_REGION_LEN);
     }
+    (counter.forwarded.len(), endpoint::relayed() - relayed)
 }
 
 #[test]
@@ -223,6 +337,74 @@ fn seeds_run() {
         step(7, 0, &[]),
     ];
     run(&good.concat());
+    // A child that uses its lane as one of ours does: a region asked for
+    // and mapped, a message that names it, another asked for meanwhile,
+    // the lane closed under it and answered; then what only a host says,
+    // and what was said already.
+    let lane = [
+        step(
+            0,
+            4,
+            &control(Control::LaneWanted {
+                len: 1 << 16,
+                lane: 0,
+            }),
+        ),
+        step(0, 4, &control(Control::Mapped { number: 0 })),
+        step(0, 0, &[5, 1, 0, 0x80, 0x80, 0x04]),
+        step(0, 0, &[5, 1, 0, 0x80, 0x80, 0x04]),
+        step(
+            0,
+            4,
+            &control(Control::LaneWanted {
+                len: 1 << 17,
+                lane: 0,
+            }),
+        ),
+        step(7, 6, &[]),
+        step(0, 0, &[5, 1, 0, 0x80, 0x80, 0x04]),
+        step(0, 4, &control(Control::LaneClosed { lane: 0 })),
+        step(7, 15, &[]),
+        step(
+            0,
+            4,
+            &control(Control::LaneWanted {
+                len: 1 << 16,
+                lane: 1,
+            }),
+        ),
+        step(0, 4, &control(Control::Mapped { number: 2 })),
+        step(0, 0, &[5, 1, 2, 0x80, 0x80, 0x04]),
+        step(0, 4, &control(Control::Mapped { number: 2 })),
+    ];
+    // Handed on four times. Twice by the memory it came in: the first,
+    // and the one in the second lane's region. The second names a region
+    // its reader still has, the third comes when the region is the
+    // reader's no more, and the last when it was said mapped twice (the
+    // channel is over before it).
+    let (forwarded, relayed) = run_counting(&lane.concat());
+    assert_eq!(forwarded, 4);
+    assert!(relayed >= 2, "{relayed} by the memory they came in");
+    // A region of a lane is its reader's to say read, not its writer's.
+    let freed = [
+        lane[..3].concat(),
+        step(0, 4, &control(Control::Released(vec![0]))),
+        step(0, 0, &[5, 1, 0, 0x80, 0x80, 0x04]),
+    ];
+    assert_eq!(run_counting(&freed.concat()).0, 1);
+    for said in [
+        Control::Mapped { number: 9 },
+        Control::LaneClosed { lane: 0 },
+        Control::Withdrawn { number: 0 },
+        Control::LaneGranted {
+            number: 0,
+            len: 1 << 16,
+            lane: 0,
+        },
+    ] {
+        run(&step(0, 4, &control(said.clone())));
+        run(&[lane[..2].concat(), step(0, 4, &control(said))].concat());
+    }
     let wrong = [
         step(0, 3, &message(&Msg::Text("no such destination".into()))),
         step(0, 0x40, &message(&Msg::Text("with a handle".into()))),

@@ -33,6 +33,8 @@ TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 CHANNEL = ["TypeOK", "QueueBound", "ToldOnce", "ToldFirstReason", "ReasonStays", "NoLateDelivery",
            "NothingWaitsWhenOver", "NoLateSend"]
 REGIONS = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OnePeerEver", "TableIsOwn"]
+LANES = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OneReaderEver", "SeesOnlyItsOwn",
+         "ToldWhileThere"]
 PIPE = ["TypeOK", "WindowBound", "NoFalseBad", "Accounted", "Conserved", "NotStuck", "CancelHeard"]
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
@@ -72,6 +74,29 @@ MODELS = {
             ("regrant_after_peer_gone", {}, ["OnePeerEver"], "OnePeerEver",
              "a gone peer's region, what it held still in it, made another's"),
             ("grant_to_two", {}, ["OnePeerEver"], "OnePeerEver", "one region in two peers' hands at once"),
+        ],
+    },
+    "Lanes": {
+        "sizes": [
+            {"Readers": "{p1, p2}", "Regions": "{r1, r2}", "MaxData": "3", "MaxMoves": "2"},
+        ],
+        "checks": [
+            ("none", {}, LANES, None, "the lanes' protocol"),
+            ("write_any_region", {}, ["SeesOnlyItsOwn"], "SeesOnlyItsOwn",
+             "a piece written in a region of a lane the writer wasn't told to use: its reader sees what is another's"),
+            ("move_without_ack", {}, ["ToldWhileThere"], "ToldWhileThere",
+             "the port's end given up before the writer said it uses the lane no more"),
+            ("any_ack", {}, ["ToldWhileThere"], "ToldWhileThere",
+             "the writer's answer to an earlier telling taken for the one the Browser waits for"),
+            ("relay_to_other", {}, ["ToldBeforeNamed"], "ToldBeforeNamed",
+             "a message relayed by its region's number to a reader the region isn't of"),
+            ("reuse_without_release", {}, ["ReadsWhatWasSent"], "ReadsWhatWasSent",
+             "a region written again before its reader read the first piece"),
+            ("release_on_relay", {}, ["ReadsWhatWasSent"], "ReadsWhatWasSent",
+             "given back to the writer as it is relayed, written again before the reader got to it"),
+            ("regrant_after_reader_gone", {}, ["OneReaderEver"], "OneReaderEver",
+             "a gone reader's region, which it may still map, made another's"),
+            ("grant_to_two", {}, ["OneReaderEver"], "OneReaderEver", "one region in two readers' hands"),
         ],
     },
     "Pipe": {

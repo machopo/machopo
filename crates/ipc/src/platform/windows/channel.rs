@@ -604,9 +604,20 @@ impl Transport for Channel {
 impl Platform for Channel {
     type Memory = Mapping;
     type Waiter = IocpWaiter;
+    // No region is made for one peer to write and another to read here
+    // yet: what would go in one is copied by the end between them.
+    type Lane = std::convert::Infallible;
 
     fn map(&self, handle: OwnedHandle, len: usize, writable: bool) -> Option<Mapping> {
         memory::map(&handle, len, writable)
+    }
+
+    fn create_lane(&self, _: usize) -> Option<(Mapping, OwnedHandle, Self::Lane)> {
+        None
+    }
+
+    fn lane_reader(&self, lane: Self::Lane) -> Option<OwnedHandle> {
+        match lane {}
     }
 
     fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {

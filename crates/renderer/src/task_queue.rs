@@ -788,6 +788,27 @@ impl RendererSender {
         Self(Way::Channel(link))
     }
 
+    /// Opens `lane` from this renderer to `reader`: shared memory this
+    /// one writes and that one reads, for what it posts through a port
+    /// whose other end is there. False when either is in the browser's
+    /// process, where nothing crosses by shared memory.
+    pub fn open_lane(&self, lane: u32, reader: &Self) -> bool {
+        match (&self.0, &reader.0) {
+            (Way::Channel(writer), Way::Channel(reader)) => {
+                writer.open_lane(lane, reader);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Closes `lane` from this renderer: its reader is gone.
+    pub fn close_lane(&self, lane: u32) {
+        if let Way::Channel(writer) = &self.0 {
+            writer.close_lane(lane);
+        }
+    }
+
     /// Fails once the main thread has gone, or the way to it; the message
     /// is dropped.
     pub fn send(
@@ -805,7 +826,17 @@ impl RendererSender {
         // The port router's: the bridge's, here and now. A window's
         // message that ships ports: the bridge makes their pipes before
         // the router's next message for one of them can come.
-        if let Some(bridge) = scheduler.port_bridge() {
+        let bridge = scheduler.port_bridge();
+        // A port's message is the bridge's to let go of as soon as it has
+        // read it.
+        let msg = match (msg, &bridge) {
+            (RendererMsg::PortMessage { to, message }, Some(bridge)) => {
+                bridge.on_port_message(to, message);
+                return Ok(());
+            }
+            (msg, _) => msg,
+        };
+        if let Some(bridge) = bridge {
             if bridge.on_message(&msg) {
                 return Ok(());
             }
