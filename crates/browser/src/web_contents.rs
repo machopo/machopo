@@ -2754,16 +2754,14 @@ impl WebContents {
         let local_root = local_frame_token();
         let root_node = self.frame_tree.root();
         // Whether the tab stays among the windows that reach it: a renderer
-        // swap within its browsing instance, where each frame's document
-        // has a process of its own (`RenderFrameHostManager::CommitPending`
-        // keeps the main frame's proxies, leaves one in the renderer it
-        // leaves if another frame is there, and gives the new one the
-        // opener chain's). Otherwise every reference to it goes, as its
-        // opener does: another browsing instance's windows don't reach it,
-        // and without site isolation a window that changes renderer is
-        // closed to those it leaves.
-        let related = self.site_per_process
-            && browsing_instance == self.main_site_instance().browsing_instance();
+        // swap within its browsing instance (`RenderFrameHostManager::
+        // CommitPending` keeps the main frame's proxies, leaves one in the
+        // renderer it leaves if another frame is there, and gives the new
+        // one the opener chain's), with site isolation or without (a
+        // window that goes to another site changes renderer either way).
+        // Otherwise every reference to it goes, as its opener does:
+        // another browsing instance's windows don't reach it.
+        let related = browsing_instance == self.main_site_instance().browsing_instance();
         if !related {
             self.opener = None;
         }

@@ -163,3 +163,15 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **寫測試時看到、沒有查的**：這個 process 自己的 `close()` 讀的 session history 長度在同一個 task 裡的 `pushState` 之後還是舊的（`pushState(); close()` 關得掉不是 script 開的視窗）。不是這一段改的，沒有確認是不是和 Chrome 不同。
 - **整理**：main frame 離開的 renderer 跟著結束時，其他分頁的樹裡給它的 proxy 記錄一起拿掉。renderer 裡只剩 proxy 的 page 的記錄還是沒清。
 - **跑過的**：`cargo test --workspace` 5634 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試（70 個）一起連跑 120 次都過。
+
+### 預設模式也保留彈出視窗的 opener（2026-12-01，第 19 條）
+
+- **改動**：`replace_renderer` 的 `related` 不再要求 `--site-per-process`（一行）。
+- **新的測試**：`shell` 的 `site_per_process` 多 11 個 `*_in_default_mode`：第 4 段的彈出視窗情境在不隔離網站的分頁上各跑一次（多 process）。測試的分頁開不開隔離是每個測試 thread 自己的設定（`in_default_mode`）。
+- **`cargo test --workspace`**：改之前的測試沒有一個因此失敗（沒有測試釘著「預設模式下 opener 是 null」）。
+- **WPT（預設模式）**：`html/browsers`、`html/cross-origin-opener-policy`、`webmessaging`、`html/semantics/embedded-content/the-iframe-element`，2648 項。沒有退步；17 個測試的結果變了，全部是變好或變得有訊息，預期結果更新了（17 個 `.ini`，刪 177 行、加 4 行）：
+  - 12 個 `.ini` 整個刪掉（全部通過）：COOP 的 `popup-*-with-cross-origin` 5 個、`closed-attribute.window.js`、`cross-origin-top-navigation-with-user-activation`、`same-origin-top-navigation-without-user-activation`、`navigate-to-unparseable-url` 等。
+  - COOP 的 `iframe-popup-*-to-unsafe-none` 2 個：跨 origin 彈出視窗的子測試通過了。
+  - `cross-origin-top-navigation-*` 3 個：從逾時變成失敗。它們測的是「跨 origin 的 iframe 沒有 user activation 不能導覽 top」，machopo 不擋；以前 top 去了別的網站就沒有 opener、沒人回報所以逾時，現在回報得回來，測試聽到的是 `Allowed`。這是既有的缺口（不擋），不是這次的。
+  - `iframe_sandbox_allow_top_navigation_by_user_activation_with_user_gesture`：一樣從逾時變成失敗，剩下的是沒有 `beforeunload`。
+  - `sandbox-inherit-to-blank-document-unsandboxed`：第 1 段就記過的過期預期，順便更新了。

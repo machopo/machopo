@@ -62,8 +62,23 @@ fn multi_process() -> RendererLauncher {
     }
 }
 
+thread_local! {
+    /// Whether this test's tabs isolate sites (each test runs on a thread
+    /// of its own): off for the tests of what the default mode does too.
+    static SITE_PER_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Runs `test` with tabs that don't isolate sites: every frame of a tab
+/// in its main frame's process, as without `--site-per-process`.
+fn in_default_mode(test: impl FnOnce()) {
+    SITE_PER_PROCESS.set(false);
+    test();
+    SITE_PER_PROCESS.set(true);
+}
+
 struct OopifTabs {
     launcher: RendererLauncher,
+    site_per_process: bool,
     flags: RendererFlags,
     viz: Sender<VizMsg>,
     host: Sender<(Option<TabId>, ContentsEvent)>,
@@ -90,7 +105,7 @@ impl TabFactory for OopifTabs {
             }),
         )
         .map_err(|e| format!("failed to start renderer: {e}"))?;
-        contents.set_site_per_process(true);
+        contents.set_site_per_process(self.site_per_process);
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.begin_frame_observer(),
@@ -162,6 +177,7 @@ impl Harness {
         let mut hosts = RenderProcessHosts::new();
         let mut factory = OopifTabs {
             launcher,
+            site_per_process: SITE_PER_PROCESS.get(),
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,
@@ -1174,6 +1190,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
     let partition = StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
     let mut hosts = RenderProcessHosts::new();
     let mut factory = OopifTabs {
+        site_per_process: true,
         launcher: multi_process(),
         flags: RendererFlags {
             test_fonts: true,
@@ -2178,6 +2195,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
         new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
     };
     let mut tabs = OopifTabs {
+        site_per_process: true,
         launcher: multi_process(),
         flags,
         viz: viz_tx.clone(),
@@ -6417,4 +6435,62 @@ fn oopif_popup_at_another_site_is_found_by_its_name_in_process() {
 #[test]
 fn oopif_popup_at_another_site_is_found_by_its_name_multi_process() {
     run_oopif_popup_at_another_site_is_found_by_its_name(multi_process());
+}
+
+/// What a window and the page that opened it have of each other across
+/// processes holds without site isolation too: a window that goes to
+/// another site changes process in either mode.
+#[test]
+fn popup_keeps_its_opener_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_keeps_its_opener(multi_process()));
+}
+
+#[test]
+fn opener_that_leaves_stays_the_opener_in_default_mode() {
+    in_default_mode(|| run_oopif_opener_that_leaves_stays_the_opener(multi_process()));
+}
+
+#[test]
+fn popup_and_opener_close_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_and_opener_close(multi_process()));
+}
+
+#[test]
+fn popup_goes_on_to_a_third_site_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_goes_on_to_a_third_site(multi_process()));
+}
+
+#[test]
+fn popup_the_browser_navigates_leaves_its_opener_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_the_browser_navigates_leaves_its_opener(multi_process()));
+}
+
+#[test]
+fn popup_of_a_popup_reaches_up_the_chain_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_of_a_popup_reaches_up_the_chain(multi_process()));
+}
+
+#[test]
+fn script_closes_a_window_of_another_process_in_default_mode() {
+    in_default_mode(|| run_oopif_script_closes_a_window_of_another_process(multi_process()));
+}
+
+#[test]
+fn popup_disowns_its_opener_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_disowns_its_opener(multi_process()));
+}
+
+#[test]
+fn opener_brings_its_popup_to_the_front_in_default_mode() {
+    in_default_mode(|| run_oopif_opener_brings_its_popup_to_the_front(multi_process()));
+}
+
+#[test]
+fn popup_at_another_site_is_found_by_its_name_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_at_another_site_is_found_by_its_name(multi_process()));
+}
+
+#[test]
+fn popup_at_another_site_closes_itself_in_default_mode() {
+    in_default_mode(|| run_oopif_popup_at_another_site_closes_itself(multi_process()));
 }
