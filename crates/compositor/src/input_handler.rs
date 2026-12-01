@@ -7,18 +7,23 @@
 
 use gfx::PointF;
 use protocol::input::InputEvent;
+use protocol::renderer::WheelScrollOutcome;
 
 use crate::LayerTreeHostImpl;
 use crate::property_trees::ScrollHitTest;
 use crate::scroll_utils::wheel_scroll_delta;
 
 /// `InputHandlerProxy::EventDisposition`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum EventDisposition {
     /// Scrolled here: acknowledged with the next frame drawn.
-    DidHandle,
+    DidHandle {
+        wheel_outcome: Option<WheelScrollOutcome>,
+    },
     /// Nothing to do: acknowledged at once.
-    DropEvent,
+    DropEvent {
+        wheel_outcome: Option<WheelScrollOutcome>,
+    },
     /// For the main thread; a wheel's `wheel` event `cancelable` there
     /// (in the wheel event handler region).
     DidNotHandle { cancelable: bool },
@@ -45,24 +50,44 @@ pub(crate) fn handle_input_event(
         // thread picks the scroller and scrolls it; it also hit tests the
         // same point, so a document it no longer shows drops it.
         InputEvent::MouseWheel { x, y, delta, .. } => {
+            let delta = wheel_scroll_delta(delta);
             if host_impl.scrollable_viewport().is_none() {
-                return EventDisposition::DropEvent;
+                return EventDisposition::DropEvent {
+                    wheel_outcome: Some(WheelScrollOutcome::from_remaining(delta)),
+                };
             }
-            match host_impl.scroll_hit_test(PointF::new(x, y)) {
+            match host_impl.scroll_hit_test(PointF::new(x, y), false) {
                 ScrollHitTest::MainThread { blocking } => {
                     return EventDisposition::DidNotHandle {
                         cancelable: blocking,
                     };
                 }
-                ScrollHitTest::Scroll(from) => (from, wheel_scroll_delta(delta)),
+                ScrollHitTest::Scroll(from) => (from, delta),
+            }
+        }
+        // Unconsumed wheel delta bubbled from an out-of-process child: skips
+        // ancestor `wheel_event_handler_region` so ancestor DOM `wheel`
+        // listeners never run, while still routing non-composited ancestor
+        // scroll containers to the main thread (`cancelable: false`).
+        InputEvent::BubbledScroll { x, y, delta } => {
+            if host_impl.scrollable_viewport().is_none() {
+                return EventDisposition::DropEvent {
+                    wheel_outcome: Some(WheelScrollOutcome::from_remaining(delta)),
+                };
+            }
+            match host_impl.scroll_hit_test(PointF::new(x, y), true) {
+                ScrollHitTest::MainThread { .. } => {
+                    return EventDisposition::DidNotHandle { cancelable: false };
+                }
+                ScrollHitTest::Scroll(from) => (from, delta),
             }
         }
     };
-    // Nothing moving (at the end, `overflow: hidden`, too short to scroll)
-    // is nothing for the main thread either: it has no wheel events yet.
-    if host_impl.scroll_from(from, delta) {
-        EventDisposition::DidHandle
+    let result = host_impl.scroll_from(from, delta);
+    let wheel_outcome = Some(WheelScrollOutcome::from_remaining(result.remaining));
+    if result.moved {
+        EventDisposition::DidHandle { wheel_outcome }
     } else {
-        EventDisposition::DropEvent
+        EventDisposition::DropEvent { wheel_outcome }
     }
 }

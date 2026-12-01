@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gfx::{PointF, Transform};
 use protocol::input::InputEvent;
-use protocol::renderer::{CursorType, RemoteHitTestResult};
+use protocol::renderer::{CursorType, RemoteHitTestResult, WheelScrollOutcome};
 use protocol::viz::{AggregatedHitTestRegion, FrameSinkId};
 use protocol::{LocalFrameToken, RemoteFrameToken};
 
@@ -28,6 +28,10 @@ pub(crate) const INTERACTIVE_ASK_TIMEOUT: Duration = Duration::from_millis(200);
 /// renderer.
 const MAX_ASK_HOPS: u8 = 16;
 
+/// Minimum CSS-pixel scroll delta considered non-zero when deciding whether
+/// to bubble unconsumed wheel deltas across processes.
+const SCROLL_EPSILON: f32 = 1e-3;
+
 /// Host interface connecting [`InputRouter`] to `WebContents` / `FrameTree`
 /// (and to a lightweight fake in unit tests).
 pub(crate) trait InputHost {
@@ -37,6 +41,7 @@ pub(crate) trait InputHost {
     fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken>;
     fn frame_sink_for_local_root(&self, root: LocalFrameToken) -> Option<FrameSinkId>;
     fn is_local_root_live(&self, root: LocalFrameToken) -> bool;
+    fn parent_local_root(&self, child_root: LocalFrameToken) -> Option<LocalFrameToken>;
     fn remote_child_local_root(
         &self,
         parent_root: LocalFrameToken,
@@ -89,12 +94,26 @@ struct MouseCapture {
     cached_transform: Transform,
 }
 
+/// State carried across cross-process wheel scroll bubbling hops (`C -> B -> A`).
+#[derive(Debug, Clone, Copy)]
+struct BubbleContext {
+    /// Original wheel position in tab CSS coordinates (main local root space).
+    tab_point: PointF,
+    /// Remaining signed CSS-pixel delta allowed to bubble upward. Validated
+    /// monotonically against untrusted child-reported `remaining` deltas so a
+    /// compromised renderer cannot invert or amplify ancestor scrolling.
+    remaining_budget: PointF,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct InFlightEvent {
     /// `true` for browser-synthesized `InputEvent::MouseLeave` (still counted
     /// in `input_in_flight()`, but marked synthetic so callers tracking
     /// user-dispatched event counts do not double-count it).
     synthetic: bool,
+    /// Present for wheel events whose unconsumed delta may bubble to an
+    /// ancestor local root.
+    bubble: Option<BubbleContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -370,13 +389,18 @@ impl InputRouter {
     }
 
     /// Records `RendererHostMsg::InputEventAck` from `sender_root`, validating
-    /// that `sender_root` actually has an event in flight. Only the main local
+    /// that `sender_root` actually has an event in flight. When an OOPIF
+    /// reports `WheelScrollOutcome::Unconsumed { remaining }`, clamps the
+    /// remaining delta against the browser's tracked budget and bubbles an
+    /// `InputEvent::BubbledScroll` up to `parent_local_root` while keeping the
+    /// single in-flight entry live until the chain settles. Only the main local
     /// root's `frame_token` is propagated to `ContentsEvent::InputEventAck`.
     pub(crate) fn on_input_event_ack(
         &mut self,
         host: &mut impl InputHost,
         sender_root: LocalFrameToken,
         frame_token: Option<u64>,
+        wheel_outcome: Option<WheelScrollOutcome>,
     ) {
         let entry = match self.in_flight.get_mut(&sender_root) {
             Some(queue) => {
@@ -392,10 +416,51 @@ impl InputRouter {
             // Unsolicited ack from a renderer with nothing in flight: ignore.
             return;
         };
+        if !host.is_main_crashed()
+            && let Some(ctx) = entry.bubble
+            && let Some(WheelScrollOutcome::Unconsumed { remaining }) = wheel_outcome
+            && let Some(clean_delta) = sanitize_bubbled_remaining(remaining, ctx.remaining_budget)
+            && let Some(parent_root) = host.parent_local_root(sender_root)
+            && let Some(parent_pt) = self.tab_point_in_local_root(host, parent_root, ctx.tab_point)
+        {
+            self.send_tracked(
+                host,
+                parent_root,
+                InputEvent::BubbledScroll {
+                    x: parent_pt.x,
+                    y: parent_pt.y,
+                    delta: clean_delta,
+                },
+                entry.synthetic,
+                Some(BubbleContext {
+                    tab_point: ctx.tab_point,
+                    remaining_budget: clean_delta,
+                }),
+            );
+            return;
+        }
         let main_frame_token = (sender_root == host.main_local_root())
             .then_some(frame_token)
             .flatten();
         host.post_input_ack(main_frame_token, entry.synthetic);
+    }
+
+    fn tab_point_in_local_root(
+        &self,
+        host: &impl InputHost,
+        root: LocalFrameToken,
+        tab_pt: PointF,
+    ) -> Option<PointF> {
+        let pt = if root == host.main_local_root() {
+            tab_pt
+        } else {
+            let sink = host.frame_sink_for_local_root(root)?;
+            let tx = self
+                .hit_test
+                .transform_to_target(host.main_frame_sink_id(), sink)?;
+            tx.map_point(tab_pt)
+        };
+        (pt.x.is_finite() && pt.y.is_finite()).then_some(pt)
     }
 
     /// Cleans up routing state for a local root that crashed, detached, or was
@@ -474,11 +539,12 @@ impl InputRouter {
         target: LocalFrameToken,
         event: InputEvent,
         synthetic: bool,
+        bubble: Option<BubbleContext>,
     ) {
         self.in_flight
             .entry(target)
             .or_default()
-            .push_back(InFlightEvent { synthetic });
+            .push_back(InFlightEvent { synthetic, bubble });
         host.send_input_event(target, event);
     }
 
@@ -486,7 +552,7 @@ impl InputRouter {
         if let Some(old) = self.hovered_target.take()
             && host.is_local_root_live(old)
         {
-            self.send_tracked(host, old, InputEvent::MouseLeave, true);
+            self.send_tracked(host, old, InputEvent::MouseLeave, true, None);
         }
     }
 
@@ -495,7 +561,7 @@ impl InputRouter {
             && old != target
             && host.is_local_root_live(old)
         {
-            self.send_tracked(host, old, InputEvent::MouseLeave, true);
+            self.send_tracked(host, old, InputEvent::MouseLeave, true, None);
         }
         self.hovered_target = Some(target);
     }
@@ -503,8 +569,8 @@ impl InputRouter {
     fn route_event(&mut self, host: &mut impl InputHost, event: InputEvent, now: Instant) {
         let main_root = host.main_local_root();
         match &event {
-            InputEvent::Key(_) => {
-                self.send_tracked(host, main_root, event, false);
+            InputEvent::Key(_) | InputEvent::BubbledScroll { .. } => {
+                self.send_tracked(host, main_root, event, false, None);
                 return;
             }
             InputEvent::MouseLeave => {
@@ -513,7 +579,7 @@ impl InputRouter {
                     .take()
                     .filter(|&root| host.is_local_root_live(root))
                     .unwrap_or(main_root);
-                self.send_tracked(host, target, event, false);
+                self.send_tracked(host, target, event, false, None);
                 return;
             }
             InputEvent::MouseMove { .. }
@@ -523,7 +589,7 @@ impl InputRouter {
         }
 
         let Some(tab_pt) = event_point(&event) else {
-            self.send_tracked(host, main_root, event, false);
+            self.send_tracked(host, main_root, event, false, None);
             return;
         };
 
@@ -547,7 +613,7 @@ impl InputRouter {
                 if matches!(event, InputEvent::MouseUp { buttons: 0, .. }) {
                     self.mouse_capture = None;
                 }
-                self.send_tracked(host, target, with_point(event, local_pt), false);
+                self.send_tracked(host, target, with_point(event, local_pt), false, None);
                 return;
             }
             self.mouse_capture = None;
@@ -596,6 +662,27 @@ impl InputRouter {
         local_pt: PointF,
         tab_to_target: Transform,
     ) {
+        let bubble = match event {
+            InputEvent::MouseWheel { x, y, delta, .. } => {
+                let raw = delta.to_pixels();
+                let budget = PointF::new(
+                    if raw.x.is_finite() { raw.x } else { 0.0 },
+                    if raw.y.is_finite() { raw.y } else { 0.0 },
+                );
+                (budget.x.abs() > SCROLL_EPSILON || budget.y.abs() > SCROLL_EPSILON).then_some(
+                    BubbleContext {
+                        tab_point: PointF::new(x, y),
+                        remaining_budget: budget,
+                    },
+                )
+            }
+            InputEvent::MouseMove { .. }
+            | InputEvent::MouseDown { .. }
+            | InputEvent::MouseUp { .. }
+            | InputEvent::BubbledScroll { .. }
+            | InputEvent::MouseLeave
+            | InputEvent::Key(_) => None,
+        };
         match event {
             InputEvent::MouseMove { .. } => {
                 self.update_hover(host, target);
@@ -615,9 +702,12 @@ impl InputRouter {
                     self.mouse_capture = None;
                 }
             }
-            InputEvent::MouseWheel { .. } | InputEvent::MouseLeave | InputEvent::Key(_) => {}
+            InputEvent::MouseWheel { .. }
+            | InputEvent::BubbledScroll { .. }
+            | InputEvent::MouseLeave
+            | InputEvent::Key(_) => {}
         }
-        self.send_tracked(host, target, with_point(event, local_pt), false);
+        self.send_tracked(host, target, with_point(event, local_pt), false, bubble);
     }
 
     fn dispatch_ask_head(
@@ -674,12 +764,33 @@ fn drain_queued_as_acked(host: &mut impl InputHost, events: VecDeque<QueuedEvent
     }
 }
 
+/// Validates and clamps an untrusted child renderer's reported unconsumed
+/// wheel delta against the browser's remaining budget so a compromised child
+/// cannot inject non-finite values, invert direction, or amplify parent scroll.
+fn sanitize_bubbled_remaining(remaining: PointF, budget: PointF) -> Option<PointF> {
+    let axis = |reported: f32, allowed: f32| -> f32 {
+        if !reported.is_finite() || !allowed.is_finite() {
+            return 0.0;
+        }
+        if allowed > SCROLL_EPSILON && reported > SCROLL_EPSILON {
+            reported.min(allowed)
+        } else if allowed < -SCROLL_EPSILON && reported < -SCROLL_EPSILON {
+            reported.max(allowed)
+        } else {
+            0.0
+        }
+    };
+    let clean = PointF::new(axis(remaining.x, budget.x), axis(remaining.y, budget.y));
+    (clean.x.abs() > SCROLL_EPSILON || clean.y.abs() > SCROLL_EPSILON).then_some(clean)
+}
+
 fn event_point(event: &InputEvent) -> Option<PointF> {
     match *event {
         InputEvent::MouseMove { x, y, .. }
         | InputEvent::MouseDown { x, y, .. }
         | InputEvent::MouseUp { x, y, .. }
-        | InputEvent::MouseWheel { x, y, .. } => Some(PointF::new(x, y)),
+        | InputEvent::MouseWheel { x, y, .. }
+        | InputEvent::BubbledScroll { x, y, .. } => Some(PointF::new(x, y)),
         InputEvent::MouseLeave | InputEvent::Key(_) => None,
     }
 }
@@ -733,6 +844,11 @@ fn with_point(event: InputEvent, pt: PointF) -> InputEvent {
             delta,
             buttons,
             modifiers,
+        },
+        InputEvent::BubbledScroll { delta, .. } => InputEvent::BubbledScroll {
+            x: pt.x,
+            y: pt.y,
+            delta,
         },
         other @ (InputEvent::MouseLeave | InputEvent::Key(_)) => other,
     }
@@ -792,6 +908,7 @@ mod tests {
         live_roots: HashSet<LocalFrameToken>,
         sink_to_root: HashMap<FrameSinkId, LocalFrameToken>,
         root_to_sink: HashMap<LocalFrameToken, FrameSinkId>,
+        parents: HashMap<LocalFrameToken, LocalFrameToken>,
         remotes: HashMap<(LocalFrameToken, RemoteFrameToken), LocalFrameToken>,
         sent_input: Vec<(LocalFrameToken, InputEvent)>,
         sent_hit_tests: Vec<(LocalFrameToken, u64, PointF)>,
@@ -807,6 +924,7 @@ mod tests {
                 live_roots: HashSet::new(),
                 sink_to_root: HashMap::new(),
                 root_to_sink: HashMap::new(),
+                parents: HashMap::new(),
                 remotes: HashMap::new(),
                 sent_input: Vec::new(),
                 sent_hit_tests: Vec::new(),
@@ -820,6 +938,10 @@ mod tests {
             self.live_roots.insert(root);
             self.sink_to_root.insert(sink, root);
             self.root_to_sink.insert(root, sink);
+        }
+
+        fn set_parent(&mut self, child: LocalFrameToken, parent: LocalFrameToken) {
+            self.parents.insert(child, parent);
         }
 
         fn kill_root(&mut self, root: LocalFrameToken) {
@@ -871,6 +993,13 @@ mod tests {
 
         fn is_local_root_live(&self, root: LocalFrameToken) -> bool {
             self.live_roots.contains(&root)
+        }
+
+        fn parent_local_root(&self, child_root: LocalFrameToken) -> Option<LocalFrameToken> {
+            self.parents
+                .get(&child_root)
+                .copied()
+                .filter(|parent| self.live_roots.contains(parent))
         }
 
         fn remote_child_local_root(
@@ -1259,7 +1388,7 @@ mod tests {
         let t0 = Instant::now();
 
         // Unsolicited ack from B is ignored.
-        router.on_input_event_ack(&mut host, ROOT_B, Some(99));
+        router.on_input_event_ack(&mut host, ROOT_B, Some(99), None);
         assert!(host.posted_acks.is_empty());
 
         // Send wheel to A and wheel to B.
@@ -1281,8 +1410,18 @@ mod tests {
         assert_eq!(router.input_in_flight(), 3);
 
         // Main root ack preserves frame_token; child root ack suppresses frame_token.
-        router.on_input_event_ack(&mut host, ROOT_A, Some(42));
-        router.on_input_event_ack(&mut host, ROOT_B, Some(77));
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_A,
+            Some(42),
+            Some(WheelScrollOutcome::Consumed),
+        );
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_B,
+            Some(77),
+            Some(WheelScrollOutcome::Consumed),
+        );
         assert_eq!(host.posted_acks, vec![(Some(42), false), (None, false)]);
         assert_eq!(router.input_in_flight(), 1);
 
@@ -1490,5 +1629,331 @@ mod tests {
         assert_eq!(router.input_in_flight(), 0);
         assert_eq!(host.posted_acks.len(), before);
         assert_eq!(router.cursor(ROOT_A), CursorType::Pointer);
+    }
+
+    #[test]
+    fn wheel_scroll_bubbles_three_levels_with_single_ack_and_continuous_in_flight() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_root(ROOT_C, SINK_C);
+        host.set_parent(ROOT_B, ROOT_A);
+        host.set_parent(ROOT_C, ROOT_B);
+
+        // A -> B (at 50, 40) -> C (at 20, 10 inside B => tab 70, 50)
+        let snapshot: Arc<[AggregatedHitTestRegion]> = Arc::from([
+            region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 400.0, 300.0),
+                Transform::IDENTITY,
+                2,
+            ),
+            region(
+                SINK_B,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 160.0, 160.0),
+                Transform::translate(50.0, 40.0),
+                1,
+            ),
+            region(
+                SINK_C,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 60.0, 60.0),
+                Transform::translate(20.0, 10.0),
+                0,
+            ),
+        ]);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot);
+        let t0 = Instant::now();
+
+        // 3 lines = 120 CSS px at tab (85, 65) => local (15, 15) in C.
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(85.0, 65.0, ScrollDelta::Lines { x: 0.0, y: 3.0 }),
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_C,
+                InputEvent::wheel(15.0, 15.0, ScrollDelta::Lines { x: 0.0, y: 3.0 })
+            )]
+        );
+        assert_eq!(router.input_in_flight(), 1);
+        assert!(host.posted_acks.is_empty());
+
+        // C consumes 40px, bubbles 80px to B at B-local (35, 25).
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_C,
+            Some(10),
+            Some(WheelScrollOutcome::Unconsumed {
+                remaining: PointF::new(0.0, 80.0),
+            }),
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_B,
+                InputEvent::BubbledScroll {
+                    x: 35.0,
+                    y: 25.0,
+                    delta: PointF::new(0.0, 80.0),
+                }
+            )]
+        );
+        assert_eq!(router.input_in_flight(), 1);
+        assert!(host.posted_acks.is_empty());
+
+        // B consumes 50px, bubbles 30px to A at tab (85, 65).
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_B,
+            Some(20),
+            Some(WheelScrollOutcome::Unconsumed {
+                remaining: PointF::new(0.0, 30.0),
+            }),
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_A,
+                InputEvent::BubbledScroll {
+                    x: 85.0,
+                    y: 65.0,
+                    delta: PointF::new(0.0, 30.0),
+                }
+            )]
+        );
+        assert_eq!(router.input_in_flight(), 1);
+        assert!(host.posted_acks.is_empty());
+
+        // A consumes remainder and commits frame_token 77 -> single ack with A's frame_token!
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_A,
+            Some(77),
+            Some(WheelScrollOutcome::Consumed),
+        );
+        assert!(host.sent_input.is_empty());
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(host.posted_acks, vec![(Some(77), false)]);
+
+        // Monotonic multi-hop budget: C leaves 50 of 120; compromised B cannot re-inflate to 100.
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(85.0, 65.0, ScrollDelta::Lines { x: 0.0, y: 3.0 }),
+            t0,
+        );
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_C,
+            None,
+            Some(WheelScrollOutcome::Unconsumed {
+                remaining: PointF::new(0.0, 50.0),
+            }),
+        );
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_B,
+            None,
+            Some(WheelScrollOutcome::Unconsumed {
+                remaining: PointF::new(0.0, 100.0),
+            }),
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_A,
+                InputEvent::BubbledScroll {
+                    x: 85.0,
+                    y: 65.0,
+                    delta: PointF::new(0.0, 50.0),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn wheel_consumed_stops_bubbling_and_malicious_remaining_is_clamped_or_rejected() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.set_parent(ROOT_B, ROOT_A);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE));
+        let t0 = Instant::now();
+
+        // 1. Consumed (e.g. preventDefault or full scroll) never bubbles to A.
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(70.0, 60.0, ScrollDelta::Pixels { x: 0.0, y: 100.0 }),
+            t0,
+        );
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_B,
+            Some(1),
+            Some(WheelScrollOutcome::Consumed),
+        );
+        assert!(host.sent_input.is_empty());
+        assert_eq!(host.posted_acks, vec![(None, false)]);
+        assert_eq!(router.input_in_flight(), 0);
+
+        // 2. Amplified + fabricated-axis remaining from compromised child is clamped to original budget.
+        host.posted_acks.clear();
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(70.0, 60.0, ScrollDelta::Pixels { x: 0.0, y: 100.0 }),
+            t0,
+        );
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_B,
+            None,
+            Some(WheelScrollOutcome::Unconsumed {
+                remaining: PointF::new(500.0, 9999.0),
+            }),
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_A,
+                InputEvent::BubbledScroll {
+                    x: 70.0,
+                    y: 60.0,
+                    delta: PointF::new(0.0, 100.0),
+                }
+            )]
+        );
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_A,
+            Some(5),
+            Some(WheelScrollOutcome::Consumed),
+        );
+        assert_eq!(host.posted_acks, vec![(Some(5), false)]);
+
+        // 3. Sign-inverted or non-finite remaining is rejected cleanly without bubbling.
+        for bad in [
+            PointF::new(0.0, -50.0),
+            PointF::new(f32::NAN, f32::INFINITY),
+            PointF::new(20.0, 0.0),
+        ] {
+            host.sent_input.clear();
+            host.posted_acks.clear();
+            router.forward_input_event(
+                &mut host,
+                InputEvent::wheel(70.0, 60.0, ScrollDelta::Pixels { x: 0.0, y: 100.0 }),
+                t0,
+            );
+            host.sent_input.clear();
+            router.on_input_event_ack(
+                &mut host,
+                ROOT_B,
+                None,
+                Some(WheelScrollOutcome::Unconsumed { remaining: bad }),
+            );
+            assert!(
+                host.sent_input.is_empty(),
+                "bad remaining {bad:?} must not bubble"
+            );
+            assert_eq!(host.posted_acks, vec![(None, false)]);
+            assert_eq!(router.input_in_flight(), 0);
+        }
+
+        // 4. Negative (upward) wheel clamps upward amplification to original negative budget.
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(70.0, 60.0, ScrollDelta::Pixels { x: 0.0, y: -60.0 }),
+            t0,
+        );
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_B,
+            None,
+            Some(WheelScrollOutcome::Unconsumed {
+                remaining: PointF::new(0.0, -250.0),
+            }),
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_A,
+                InputEvent::BubbledScroll {
+                    x: 70.0,
+                    y: 60.0,
+                    delta: PointF::new(0.0, -60.0),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn wheel_bubbling_drains_cleanly_when_intermediate_parent_crashes() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_root(ROOT_C, SINK_C);
+        host.set_parent(ROOT_B, ROOT_A);
+        host.set_parent(ROOT_C, ROOT_B);
+        let snapshot: Arc<[AggregatedHitTestRegion]> = Arc::from([
+            region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 400.0, 300.0),
+                Transform::IDENTITY,
+                2,
+            ),
+            region(
+                SINK_B,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 160.0, 160.0),
+                Transform::translate(50.0, 40.0),
+                1,
+            ),
+            region(
+                SINK_C,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 60.0, 60.0),
+                Transform::translate(20.0, 10.0),
+                0,
+            ),
+        ]);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot);
+        let t0 = Instant::now();
+
+        router.forward_input_event(
+            &mut host,
+            InputEvent::wheel(85.0, 65.0, ScrollDelta::Pixels { x: 0.0, y: 80.0 }),
+            t0,
+        );
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_C,
+            None,
+            Some(WheelScrollOutcome::Unconsumed {
+                remaining: PointF::new(0.0, 80.0),
+            }),
+        );
+        assert_eq!(router.input_in_flight(), 1);
+        assert!(host.posted_acks.is_empty());
+
+        // B crashes while BubbledScroll is in flight on B -> drains cleanly with 1 ack.
+        host.kill_root(ROOT_B);
+        router.on_local_root_gone(&mut host, ROOT_B, t0);
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(host.posted_acks, vec![(None, false)]);
     }
 }

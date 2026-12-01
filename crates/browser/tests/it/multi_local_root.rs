@@ -793,6 +793,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
         },
         viewport_intersection: None,
         throttled: false,
+        scrolling_disabled: false,
     };
 
     let handle_a = host.create_local_root(LocalRootInit {

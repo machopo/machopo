@@ -518,17 +518,25 @@ impl PropertyTrees {
     /// the innermost container whose border box, cut by its clips, is
     /// there. Those that are layers don't overlap but where one is in
     /// another, or a region covers the overlap.
-    pub(crate) fn scroll_hit_test(&self, at: PointF, offsets: &ScrollOffsets) -> ScrollHitTest {
+    pub(crate) fn scroll_hit_test(
+        &self,
+        at: PointF,
+        offsets: &ScrollOffsets,
+        ignore_wheel_handlers: bool,
+    ) -> ScrollHitTest {
         let in_region = |region: &[RectF], at: PointF| region.iter().any(|rect| rect.contains(at));
         let mut main_thread = in_region(&self.main_thread_scroll_hit_test_region, at);
-        let mut blocking = in_region(&self.wheel_event_handler_region, at);
+        let mut blocking =
+            !ignore_wheel_handlers && in_region(&self.wheel_event_handler_region, at);
         let mut innermost = None;
         for (index, node) in self.scroll.iter().enumerate() {
             let Some(inside) = self.picked(node, at, offsets) else {
                 continue;
             };
             main_thread |= in_region(&node.main_thread_scroll_hit_test_region, inside);
-            blocking |= in_region(&node.wheel_event_handler_region, inside);
+            if !ignore_wheel_handlers {
+                blocking |= in_region(&node.wheel_event_handler_region, inside);
+            }
             // Parents come first: the last is the innermost.
             innermost = Some(ScrollNodeId(index));
         }
@@ -537,7 +545,9 @@ impl PropertyTrees {
                 continue;
             };
             main_thread |= in_region(&sticky.main_thread_scroll_hit_test_region, inside);
-            blocking |= in_region(&sticky.wheel_event_handler_region, inside);
+            if !ignore_wheel_handlers {
+                blocking |= in_region(&sticky.wheel_event_handler_region, inside);
+            }
         }
         if main_thread || blocking {
             return ScrollHitTest::MainThread { blocking };
@@ -830,7 +840,7 @@ mod tests {
     }
 
     fn hit(trees: &PropertyTrees, x: f32, y: f32, offsets: &ScrollOffsets) -> ScrollHitTest {
-        trees.scroll_hit_test(PointF::new(x, y), offsets)
+        trees.scroll_hit_test(PointF::new(x, y), offsets, false)
     }
 
     const CONTAINER: ScrollHitTest = ScrollHitTest::Scroll(Some(ScrollNodeId(0)));

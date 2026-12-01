@@ -300,6 +300,7 @@ impl ScrollState {
     /// main frame's; a container in a child frame (or its viewport) is
     /// `child_frame`'s to scroll, by its iframe and element, taking what
     /// it can of the rest; whether it moved.
+    #[cfg(test)]
     pub(crate) fn wheel(
         &mut self,
         pre: &PrePaint,
@@ -308,6 +309,20 @@ impl ScrollState {
         delta: PointF,
         child_frame: &mut dyn FnMut(NodeId, NodeId, &Scroller, &mut PointF) -> bool,
     ) -> Scrolled {
+        self.wheel_with_remaining(pre, view, point, delta, child_frame)
+            .0
+    }
+
+    /// Like [`Self::wheel`], also returning the unconsumed CSS-pixel delta for
+    /// cross-process scroll bubbling.
+    pub(crate) fn wheel_with_remaining(
+        &mut self,
+        pre: &PrePaint,
+        view: &BoxFragment,
+        point: PointF,
+        delta: PointF,
+        child_frame: &mut dyn FnMut(NodeId, NodeId, &Scroller, &mut PointF) -> bool,
+    ) -> (Scrolled, PointF) {
         let mut scrolled = Scrolled::default();
         let mut rest = delta;
         // Hit testing is in the document's space: add the viewport's
@@ -330,7 +345,7 @@ impl ScrollState {
         if let Some(viewport) = self.viewport_node {
             scrolled.viewport |= self.scroll_by(None, &viewport, &mut rest);
         }
-        scrolled
+        (scrolled, rest)
     }
 
     /// A scrolling key (Blink's `ScrollManager::LogicalScroll`): from the

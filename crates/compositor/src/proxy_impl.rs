@@ -66,7 +66,7 @@ impl InputAttribution {
     pub(crate) fn of(event: &InputEvent, host_impl: &LayerTreeHostImpl) -> Self {
         match *event {
             InputEvent::Key(_) => Self::FocusedFrame,
-            InputEvent::MouseLeave => Self::Unknown,
+            InputEvent::MouseLeave | InputEvent::BubbledScroll { .. } => Self::Unknown,
             InputEvent::MouseMove { x, y, .. }
             | InputEvent::MouseDown { x, y, .. }
             | InputEvent::MouseUp { x, y, .. }
@@ -284,31 +284,41 @@ impl ProxyImpl {
         // it goes to the main thread, which knows whose it is (a person's
         // was aimed at the page on the screen, and goes nowhere;
         // automation's is the new document's).
-        if matches!(event, InputEvent::MouseWheel { .. }) && self.document_not_drawn() {
-            self.post_input(event, InputDispatch::Blocking { cancelable: true });
+        if matches!(
+            event,
+            InputEvent::MouseWheel { .. } | InputEvent::BubbledScroll { .. }
+        ) && self.document_not_drawn()
+        {
+            let cancelable = matches!(event, InputEvent::MouseWheel { .. });
+            self.post_input(event, InputDispatch::Blocking { cancelable });
             return;
         }
         let disposition = input_handler::handle_input_event(&mut self.host_impl, &event);
         // A wheel the compositor scrolled or dropped still goes to the page's
-        // listeners, if it may have some, which can't cancel it.
+        // listeners, if it may have some, which can't cancel it. Bubbled
+        // scrolls never dispatch ancestor DOM `wheel` listeners.
         let non_blocking = matches!(event, InputEvent::MouseWheel { .. })
             && !matches!(disposition, EventDisposition::DidNotHandle { .. })
             && self.host_impl.wheel_event_listeners();
         let forwarded = non_blocking.then(|| event.clone());
         match disposition {
-            EventDisposition::DidHandle => {
+            EventDisposition::DidHandle { wheel_outcome } => {
                 self.did_scroll();
                 let to_browser = self.to_browser.clone();
                 self.host_impl
                     .queue_swap_promise(SwapPromise::input_ack(move |frame_token| {
-                        let _ = to_browser.send(RendererHostMsg::InputEventAck { frame_token });
+                        let _ = to_browser.send(RendererHostMsg::InputEventAck {
+                            frame_token,
+                            wheel_outcome,
+                        });
                     }));
                 self.break_input_acks_if_hidden();
             }
-            EventDisposition::DropEvent => {
-                let _ = self
-                    .to_browser
-                    .send(RendererHostMsg::InputEventAck { frame_token: None });
+            EventDisposition::DropEvent { wheel_outcome } => {
+                let _ = self.to_browser.send(RendererHostMsg::InputEventAck {
+                    frame_token: None,
+                    wheel_outcome,
+                });
             }
             EventDisposition::DidNotHandle { cancelable } => {
                 self.post_input(event, InputDispatch::Blocking { cancelable });
@@ -363,7 +373,7 @@ impl ProxyImpl {
         let Some(node) = self.host_impl.scroll_node_of(element) else {
             return false;
         };
-        if !self.host_impl.scroll_from(Some(node), delta) {
+        if !self.host_impl.scroll_from(Some(node), delta).moved {
             return false;
         }
         self.did_scroll();
@@ -1655,7 +1665,7 @@ mod tests {
         s.to_browser
             .try_iter()
             .map(|routed| match routed.msg {
-                RendererHostMsg::InputEventAck { frame_token } => frame_token,
+                RendererHostMsg::InputEventAck { frame_token, .. } => frame_token,
                 other => panic!("not an ack: {other:?}"),
             })
             .collect()
@@ -2240,6 +2250,140 @@ mod tests {
             s.to_main.lock().unwrap().len(),
             2,
             "no other main frame while one is out"
+        );
+    }
+
+    #[test]
+    fn wheel_ack_reports_consumed_and_partial_remaining_delta() {
+        let mut s = drawn();
+        let ack_outcomes = |s: &Setup| -> Vec<Option<protocol::renderer::WheelScrollOutcome>> {
+            s.to_browser
+                .try_iter()
+                .map(|routed| match routed.msg {
+                    RendererHostMsg::InputEventAck { wheel_outcome, .. } => wheel_outcome,
+                    other => panic!("not an ack: {other:?}"),
+                })
+                .collect()
+        };
+
+        // 1. Fully consumed wheel (80 of 200 available): ack carries Consumed once drawn.
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 80.0));
+        s.proxy.begin_frame(args(2));
+        main_commits_at(&mut s, 80.0);
+        assert_eq!(
+            ack_outcomes(&s),
+            vec![Some(protocol::renderer::WheelScrollOutcome::Consumed)]
+        );
+
+        // 2. Partially consumed wheel (150 requested, 120 left): reports 30 remaining.
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 150.0));
+        s.proxy.begin_frame(args(3));
+        main_commits_at(&mut s, 200.0);
+        assert_eq!(
+            ack_outcomes(&s),
+            vec![Some(protocol::renderer::WheelScrollOutcome::Unconsumed {
+                remaining: gfx::PointF::new(0.0, 30.0),
+            })]
+        );
+
+        // 3. At bottom (0 left): dropped immediately with full 50 remaining.
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 50.0));
+        assert_eq!(
+            ack_outcomes(&s),
+            vec![Some(protocol::renderer::WheelScrollOutcome::Unconsumed {
+                remaining: gfx::PointF::new(0.0, 50.0),
+            })]
+        );
+    }
+
+    #[test]
+    fn bubbled_scroll_skips_wheel_handlers_and_passive_listeners_but_honors_main_thread_scroll_region()
+     {
+        let mut s = setup();
+        s.host.set_layers(
+            vec![layer(display_list(Color::rgb(255, 0, 0)))],
+            PropertyTrees {
+                wheel_event_handler_region: Arc::from([RectF::new(0.0, 0.0, 100.0, 50.0)]),
+                main_thread_scroll_hit_test_region: Arc::from([RectF::new(0.0, 60.0, 100.0, 40.0)]),
+                wheel_event_listeners: true,
+                ..PropertyTrees::default()
+            },
+        );
+        s.host.set_document_id(DocumentId(1));
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame(args(1));
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+        s.to_main.lock().unwrap().clear();
+
+        // Regular MouseWheel over wheel_event_handler_region goes blocking to main thread.
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 40.0));
+        assert!(
+            matches!(
+                s.to_main.lock().unwrap().as_slice(),
+                [ToMainThread::Input {
+                    event: InputEvent::MouseWheel { .. },
+                    dispatch: InputDispatch::Blocking { cancelable: true },
+                    ..
+                }]
+            ),
+            "regular wheel hits blocking wheel handler region"
+        );
+        s.to_main.lock().unwrap().clear();
+
+        // BubbledScroll over wheel_event_handler_region skips wheel handlers AND passive
+        // non-blocking wheel notifications, scrolling directly on the compositor fast path.
+        s.proxy.handle_input_event(InputEvent::BubbledScroll {
+            x: 10.0,
+            y: 10.0,
+            delta: gfx::PointF::new(0.0, 40.0),
+        });
+        assert!(
+            !s.to_main
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|task| matches!(task, ToMainThread::Input { .. })),
+            "BubbledScroll must not dispatch blocking or passive wheel input to main thread: {:?}",
+            s.to_main.lock().unwrap()
+        );
+        s.proxy.begin_frame(args(2));
+        main_commits_at(&mut s, 40.0);
+        let outcomes: Vec<_> = s
+            .to_browser
+            .try_iter()
+            .map(|r| match r.msg {
+                RendererHostMsg::InputEventAck { wheel_outcome, .. } => wheel_outcome,
+                other => panic!("unexpected: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![Some(protocol::renderer::WheelScrollOutcome::Consumed)]
+        );
+        s.to_main.lock().unwrap().clear();
+
+        // BubbledScroll over main_thread_scroll_hit_test_region (now at viewport y=30 because
+        // document scrolled down 40px: 30 + 40 = 70 in document space) still routes to main thread
+        // with cancelable: false.
+        s.proxy.handle_input_event(InputEvent::BubbledScroll {
+            x: 10.0,
+            y: 30.0,
+            delta: gfx::PointF::new(0.0, 25.0),
+        });
+        assert!(
+            matches!(
+                s.to_main.lock().unwrap().as_slice(),
+                [ToMainThread::Input {
+                    event: InputEvent::BubbledScroll { .. },
+                    dispatch: InputDispatch::Blocking { cancelable: false },
+                    ..
+                }]
+            ),
+            "BubbledScroll hits non-composited main_thread_scroll_hit_test_region: {:?}",
+            s.to_main.lock().unwrap()
         );
     }
 

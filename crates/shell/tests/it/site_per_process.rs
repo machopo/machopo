@@ -2571,3 +2571,586 @@ fn oopif_automation_pipe_click_inside_oopif_multi_process() {
     );
     assert!(browser.end().success());
 }
+
+/// Cross-process wheel scrolling and 3-level scroll bubbling (`A -> B -> C`):
+/// - Partial wheel inside C scrolls only C on the compositor fast path.
+/// - Overshooting wheel inside C consumes C's remainder (60px), bubbles 180px
+///   to B (consumes 120px to reach B's bottom), and bubbles the exact remaining
+///   60px to A without firing A's blocking DOM `wheel` listener.
+fn run_oopif_wheel_compositor_scroll_and_three_level_bubble(launcher: RendererLauncher) {
+    use protocol::input::{InputEvent, ScrollDelta};
+
+    let srv_c = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; }</style>\
+             <div style='height: 80px; background: rgb(0, 0, 200)'></div>\
+             <div style='height: 60px; background: rgb(255, 140, 0)'></div>",
+        ),
+    )]);
+    let c_url = srv_c.url_for_host("c.test", "/");
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; position: relative; }}</style>\
+                 <div style='height: 140px; background: rgb(0, 180, 0)'></div>\
+                 <div style='height: 120px; background: rgb(0, 210, 210)'></div>\
+                 <iframe style='position: absolute; left: 20px; top: 10px; width: 160px; height: 80px; border: 0' src='{c_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; position: relative; }}</style>\
+                 <div id='awheel' style='position: fixed; left: 0; top: 0; width: 24px; height: 24px; background: rgb(0, 160, 0); z-index: 10'></div>\
+                 <div style='height: 200px; background: rgb(200, 0, 0)'></div>\
+                 <div style='height: 300px; background: rgb(240, 220, 0)'></div>\
+                 <iframe style='position: absolute; left: 40px; top: 20px; width: 220px; height: 140px; border: 0' src='{b_url}'></iframe>\
+                 <script>\
+                   window.addEventListener('wheel', () => {{\
+                     document.getElementById('awheel').style.background = 'rgb(220, 0, 220)';\
+                   }}, {{ passive: false }});\
+                 </script>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    // 1. Wheel 40px inside C: only C scrolls (no bubble to B or A).
+    let partial = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            100.0,
+            60.0,
+            ScrollDelta::Pixels { x: 0.0, y: 40.0 },
+        )],
+        site_network(),
+        Some(launcher.clone()),
+    )
+    .expect("partial wheel inside C renders");
+    assert_eq!(
+        frame_pixel(&partial, 100, 40),
+        [0, 0, 200, 255],
+        "C top half still blue after 40px scroll"
+    );
+    assert_eq!(
+        frame_pixel(&partial, 100, 95),
+        [255, 140, 0, 255],
+        "C bottom half scrolled into orange"
+    );
+    assert_eq!(
+        frame_pixel(&partial, 240, 140),
+        [0, 180, 0, 255],
+        "B did not scroll"
+    );
+    assert_eq!(
+        frame_pixel(&partial, 15, 180),
+        [200, 0, 0, 255],
+        "A did not scroll"
+    );
+    assert_eq!(
+        frame_pixel(&partial, 10, 10),
+        [0, 160, 0, 255],
+        "A wheel listener did not fire"
+    );
+
+    // 2. Single 240px wheel inside C: C consumes 60px -> B consumes 120px -> A consumes remaining 60px.
+    let bubbled = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            100.0,
+            60.0,
+            ScrollDelta::Pixels { x: 0.0, y: 240.0 },
+        )],
+        site_network(),
+        Some(launcher),
+    )
+    .expect("3-level bubbled wheel renders");
+    assert_eq!(
+        frame_pixel(&bubbled, 10, 10),
+        [0, 160, 0, 255],
+        "bubbled scroll must NOT fire ancestor A DOM wheel listener"
+    );
+    assert_eq!(
+        frame_pixel(&bubbled, 15, 170),
+        [240, 220, 0, 255],
+        "A scrolled down into yellow band"
+    );
+    assert_eq!(
+        frame_pixel(&bubbled, 15, 120),
+        [200, 0, 0, 255],
+        "A only scrolled the 60px remainder (not the full 240px)"
+    );
+    assert_eq!(
+        frame_pixel(&bubbled, 100, 60),
+        [0, 210, 210, 255],
+        "B scrolled to its cyan bottom before bubbling to A"
+    );
+}
+
+#[test]
+fn oopif_wheel_compositor_scroll_and_three_level_bubble_in_process() {
+    run_oopif_wheel_compositor_scroll_and_three_level_bubble(in_process());
+}
+
+#[test]
+fn oopif_wheel_compositor_scroll_and_three_level_bubble_multi_process() {
+    run_oopif_wheel_compositor_scroll_and_three_level_bubble(multi_process());
+}
+
+/// Bubbled scroll from an OOPIF inside an ancestor non-composited `overflow: auto`
+/// container scrolls that ancestor container first (via main-thread scroll hit
+/// test) without firing ancestor DOM `wheel` listeners and without scrolling
+/// the ancestor viewport when the container consumes the delta.
+fn run_oopif_wheel_ancestor_container_receives_bubbled_scroll(launcher: RendererLauncher) {
+    use protocol::input::{InputEvent, ScrollDelta};
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 180, 0); }</style>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; }}</style>\
+                 <div id='badge' style='position: fixed; left: 0; top: 0; width: 20px; height: 20px; background: rgb(0, 160, 0); z-index: 10'></div>\
+                 <div style='height: 200px; background: rgb(200, 0, 0); position: relative'>\
+                   <div id='box' style='position: absolute; left: 30px; top: 20px; width: 220px; height: 120px; overflow: auto; border-radius: 16px; background: rgb(80, 80, 80)'>\
+                     <iframe style='display: block; width: 180px; height: 80px; border: 0' src='{b_url}'></iframe>\
+                     <div style='height: 160px; background: rgb(0, 210, 210)'></div>\
+                   </div>\
+                   <div style='position: absolute; left: 230px; top: 120px; width: 16px; height: 16px; background: rgb(40, 40, 40)'></div>\
+                 </div>\
+                 <div style='height: 300px; background: rgb(240, 220, 0)'></div>\
+                 <script>\
+                   const mark = () => {{ document.getElementById('badge').style.background = 'rgb(220, 0, 220)'; }};\
+                   document.getElementById('box').addEventListener('wheel', mark, {{ passive: false }});\
+                   window.addEventListener('wheel', mark, {{ passive: false }});\
+                 </script>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let frame = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            100.0,
+            60.0,
+            ScrollDelta::Pixels { x: 0.0, y: 80.0 },
+        )],
+        site_network(),
+        Some(launcher),
+    )
+    .expect("ancestor container bubbled scroll renders");
+
+    assert_eq!(
+        frame_pixel(&frame, 10, 10),
+        [0, 160, 0, 255],
+        "ancestor container and window DOM wheel listeners did not fire"
+    );
+    assert_eq!(
+        frame_pixel(&frame, 100, 60),
+        [0, 210, 210, 255],
+        "ancestor overflow:auto container scrolled down to cyan"
+    );
+    assert_eq!(
+        frame_pixel(&frame, 10, 190),
+        [200, 0, 0, 255],
+        "A viewport did not scroll because ancestor container consumed the 80px"
+    );
+}
+
+#[test]
+fn oopif_wheel_ancestor_container_receives_bubbled_scroll_in_process() {
+    run_oopif_wheel_ancestor_container_receives_bubbled_scroll(in_process());
+}
+
+#[test]
+fn oopif_wheel_ancestor_container_receives_bubbled_scroll_multi_process() {
+    run_oopif_wheel_ancestor_container_receives_bubbled_scroll(multi_process());
+}
+
+/// Wheel event handler interaction with cross-process scroll bubbling:
+/// - Blocking `{ passive: false }` calling `preventDefault()` blocks bubbling.
+/// - Blocking `{ passive: false }` not calling `preventDefault()` bubbles.
+/// - Passive `{ passive: true }` runs listener and bubbles unconsumed delta.
+fn run_oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles(launcher: RendererLauncher) {
+    use protocol::input::{InputEvent, ScrollDelta};
+
+    let srv_b = server(&[
+        (
+            "/prevent",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 180, 0); }</style>\
+                 <script>window.addEventListener('wheel', e => { e.preventDefault(); document.body.style.background = 'rgb(0, 0, 220)'; }, { passive: false });</script>",
+            ),
+        ),
+        (
+            "/allow",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 180, 0); }</style>\
+                 <script>window.addEventListener('wheel', () => { document.body.style.background = 'rgb(0, 210, 210)'; }, { passive: false });</script>",
+            ),
+        ),
+        (
+            "/passive",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 180, 0); }</style>\
+                 <script>window.addEventListener('wheel', () => { document.body.style.background = 'rgb(255, 140, 0)'; }, { passive: true });</script>",
+            ),
+        ),
+    ]);
+    let prevent_url = srv_b.url_for_host("b.test", "/prevent");
+    let allow_url = srv_b.url_for_host("b.test", "/allow");
+    let passive_url = srv_b.url_for_host("b.test", "/passive");
+
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; position: relative; }}</style>\
+                 <div style='height: 200px; background: rgb(200, 0, 0)'></div>\
+                 <div style='height: 300px; background: rgb(240, 220, 0)'></div>\
+                 <iframe style='position: absolute; left: 10px; top: 120px; width: 80px; height: 60px; border: 0' src='{prevent_url}'></iframe>\
+                 <iframe style='position: absolute; left: 100px; top: 120px; width: 80px; height: 60px; border: 0' src='{allow_url}'></iframe>\
+                 <iframe style='position: absolute; left: 190px; top: 120px; width: 80px; height: 60px; border: 0' src='{passive_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    // 1. preventDefault() in B1 prevents bubbling to A.
+    let prevented = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            50.0,
+            150.0,
+            ScrollDelta::Pixels { x: 0.0, y: 80.0 },
+        )],
+        site_network(),
+        Some(launcher.clone()),
+    )
+    .expect("preventDefault wheel renders");
+    assert_eq!(
+        frame_pixel(&prevented, 50, 150),
+        [0, 0, 220, 255],
+        "B1 wheel listener ran and turned blue"
+    );
+    assert_eq!(
+        frame_pixel(&prevented, 10, 190),
+        [200, 0, 0, 255],
+        "preventDefault() blocked scroll bubbling to A"
+    );
+
+    // 2. Non-canceling blocking wheel in B2 runs listener and bubbles 80px to A.
+    let allowed = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            140.0,
+            150.0,
+            ScrollDelta::Pixels { x: 0.0, y: 80.0 },
+        )],
+        site_network(),
+        Some(launcher.clone()),
+    )
+    .expect("non-canceling blocking wheel renders");
+    assert_eq!(
+        frame_pixel(&allowed, 140, 70),
+        [0, 210, 210, 255],
+        "B2 listener ran and B2 shifted up with A"
+    );
+    assert_eq!(
+        frame_pixel(&allowed, 10, 190),
+        [240, 220, 0, 255],
+        "unconsumed wheel bubbled to A"
+    );
+
+    // 3. Passive wheel in B3 runs listener and bubbles 80px to A.
+    let passive = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            230.0,
+            150.0,
+            ScrollDelta::Pixels { x: 0.0, y: 80.0 },
+        )],
+        site_network(),
+        Some(launcher),
+    )
+    .expect("passive wheel renders");
+    assert_eq!(
+        frame_pixel(&passive, 230, 70),
+        [255, 140, 0, 255],
+        "B3 passive listener ran and B3 shifted up with A"
+    );
+    assert_eq!(
+        frame_pixel(&passive, 10, 190),
+        [240, 220, 0, 255],
+        "passive unconsumed wheel bubbled to A"
+    );
+}
+
+#[test]
+fn oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles_in_process() {
+    run_oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles(in_process());
+}
+
+#[test]
+fn oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles_multi_process() {
+    run_oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles(multi_process());
+}
+
+/// `<iframe scrolling="no">` disables user scrolling on the OOPIF's root
+/// viewport (bubbling full delta to parent A), while still allowing internal
+/// `overflow: auto` containers inside the OOPIF to scroll before bubbling the
+/// remainder to A.
+fn run_oopif_wheel_scrolling_no_bubbles_to_parent(launcher: RendererLauncher) {
+    use protocol::input::{InputEvent, ScrollDelta};
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; position: relative; }</style>\
+             <div style='height: 90px; background: rgb(0, 180, 0)'></div>\
+             <div style='height: 310px; background: rgb(220, 0, 220)'></div>\
+             <div style='position: absolute; left: 10px; top: 10px; width: 80px; height: 50px; overflow: auto'>\
+               <div style='height: 50px; background: rgb(0, 0, 200)'></div>\
+               <div style='height: 40px; background: rgb(0, 210, 210)'></div>\
+             </div>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; position: relative; }}</style>\
+                 <div style='height: 200px; background: rgb(200, 0, 0)'></div>\
+                 <div style='height: 300px; background: rgb(240, 220, 0)'></div>\
+                 <iframe scrolling='no' style='position: absolute; left: 40px; top: 100px; width: 200px; height: 90px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    // 1. Wheel over B outside inner container: B viewport does NOT scroll, full 80px bubbles to A.
+    let direct = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            180.0,
+            150.0,
+            ScrollDelta::Pixels { x: 0.0, y: 80.0 },
+        )],
+        site_network(),
+        Some(launcher.clone()),
+    )
+    .expect("scrolling=no direct bubble renders");
+    assert_eq!(
+        frame_pixel(&direct, 180, 70),
+        [0, 180, 0, 255],
+        "B viewport stayed at top (green, not magenta)"
+    );
+    assert_eq!(
+        frame_pixel(&direct, 10, 170),
+        [240, 220, 0, 255],
+        "full 80px bubbled to A"
+    );
+
+    // 2. Wheel over inner container inside B: inner container consumes 40px, B viewport stays at 0,
+    //    and remaining 40px bubbles to A.
+    let inner = shell::headless::render_site_per_process_after_input(
+        &a_url,
+        Size::new(300, 200),
+        1.0,
+        true,
+        &[InputEvent::wheel(
+            80.0,
+            130.0,
+            ScrollDelta::Pixels { x: 0.0, y: 80.0 },
+        )],
+        site_network(),
+        Some(launcher),
+    )
+    .expect("scrolling=no inner container wheel renders");
+    assert_eq!(
+        frame_pixel(&inner, 80, 100),
+        [0, 210, 210, 255],
+        "inner overflow:auto container inside scrolling=no OOPIF still scrolled to cyan"
+    );
+    assert_eq!(
+        frame_pixel(&inner, 180, 100),
+        [0, 180, 0, 255],
+        "B viewport still did not scroll (remained green)"
+    );
+    assert_eq!(
+        frame_pixel(&inner, 10, 180),
+        [240, 220, 0, 255],
+        "remaining 40px bubbled to A"
+    );
+    assert_eq!(
+        frame_pixel(&inner, 10, 140),
+        [200, 0, 0, 255],
+        "A only scrolled 40px (not 80px)"
+    );
+}
+
+#[test]
+fn oopif_wheel_scrolling_no_bubbles_to_parent_in_process() {
+    run_oopif_wheel_scrolling_no_bubbles_to_parent(in_process());
+}
+
+#[test]
+fn oopif_wheel_scrolling_no_bubbles_to_parent_multi_process() {
+    run_oopif_wheel_scrolling_no_bubbles_to_parent(multi_process());
+}
+
+/// Real `machopo --remote-debugging-pipe --headless --site-per-process`:
+/// CDP `Input.dispatchMouseEvent` (`mouseWheel`) inside OOPIF B scrolls B to
+/// its bottom and bubbles the unconsumed delta to parent A.
+#[test]
+fn oopif_automation_pipe_wheel_and_bubble_multi_process() {
+    use crate::automation_pipe::{Browser, pixel, png, renderer_pids};
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; }</style>\
+             <div style='height: 100px; background: rgb(0, 180, 0)'></div>\
+             <div style='height: 60px; background: rgb(0, 210, 210)'></div>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; position: relative; }}</style>\
+                 <div style='height: 400px; background: rgb(200, 0, 0)'></div>\
+                 <div style='height: 800px; background: rgb(240, 220, 0)'></div>\
+                 <iframe style='position: absolute; left: 40px; top: 200px; width: 200px; height: 100px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let mut browser = Browser::start_in(
+        &[
+            "--process-per-tab",
+            "--site-per-process",
+            "--host-resolver-rules=MAP *.test 127.0.0.1",
+        ],
+        &[],
+        Stdio::null(),
+    );
+    let session = browser.attach();
+    browser.navigate(&session, &a_url);
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "OOPIF renders initial green frame"
+        );
+        if renderer_pids(&mut browser).len() >= 2 && !srv_b.requests().is_empty() {
+            let shot = browser
+                .call(
+                    Some(&session),
+                    "Page.captureScreenshot",
+                    serde_json::json!({}),
+                )
+                .expect("initial screenshot");
+            let ((width, _), pixels) = png(shot["data"].as_str().expect("base64 png"));
+            if pixel(&pixels, width, 100, 250) == [0, 180, 0] {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Dispatch single 160px mouseWheel inside OOPIF B: B consumes 60px, bubbles 100px to A.
+    browser
+        .call(
+            Some(&session),
+            "Input.dispatchMouseEvent",
+            serde_json::json!({
+                "type": "mouseWheel",
+                "x": 100,
+                "y": 250,
+                "deltaX": 0,
+                "deltaY": 160
+            }),
+        )
+        .expect("mouseWheel");
+
+    let shot = browser
+        .call(
+            Some(&session),
+            "Page.captureScreenshot",
+            serde_json::json!({}),
+        )
+        .expect("post-wheel screenshot");
+    let ((width, _), pixels) = png(shot["data"].as_str().expect("base64 png"));
+    assert_eq!(
+        pixel(&pixels, width, 10, 350),
+        [240, 220, 0],
+        "A scrolled down into yellow band"
+    );
+    assert_eq!(
+        pixel(&pixels, width, 10, 250),
+        [200, 0, 0],
+        "A only scrolled the 100px remainder (not the full 160px)"
+    );
+    assert_eq!(
+        pixel(&pixels, width, 100, 170),
+        [0, 210, 210],
+        "OOPIF B scrolled to its cyan bottom"
+    );
+    assert!(browser.end().success());
+}

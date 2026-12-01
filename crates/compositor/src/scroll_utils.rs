@@ -3,25 +3,18 @@
 //! pixels). Shared by the main thread and the compositor.
 
 use gfx::PointF;
-use protocol::input::ScrollDelta;
+use protocol::input::{PIXELS_PER_LINE, ScrollDelta};
 
 use crate::ScrollNode;
-
-/// How far a wheel line, or an arrow key, scrolls (Chromium's
-/// `kPixelsPerLineStep`).
-const PIXELS_PER_LINE: f32 = 40.0;
 
 /// How much of the port a page scrolls (Chromium's
 /// `kMinFractionToStepWhenPaging`).
 const PAGE_FRACTION: f32 = 0.875;
 
 /// A wheel's delta in CSS px: a touchpad's already is; a wheel's lines
-/// are `PIXELS_PER_LINE` each.
+/// are [`PIXELS_PER_LINE`] each.
 pub fn wheel_scroll_delta(delta: ScrollDelta) -> PointF {
-    match delta {
-        ScrollDelta::Pixels { x, y } => PointF::new(x, y),
-        ScrollDelta::Lines { x, y } => PointF::new(x * PIXELS_PER_LINE, y * PIXELS_PER_LINE),
-    }
+    delta.to_pixels()
 }
 
 /// A key that scrolls, when nothing else takes it (Blink's

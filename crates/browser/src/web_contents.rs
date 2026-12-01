@@ -415,6 +415,10 @@ impl InputHost for WebContentsInputHost<'_> {
         self.frame_tree.live_local_root_host(root).is_some()
     }
 
+    fn parent_local_root(&self, child_root: LocalFrameToken) -> Option<LocalFrameToken> {
+        self.frame_tree.parent_local_root(child_root)
+    }
+
     fn remote_child_local_root(
         &self,
         parent_root: LocalFrameToken,
@@ -654,6 +658,7 @@ fn sanitize_child_geometry(
     size: SizeF,
     viewport_intersection: RectF,
     visible: bool,
+    scrolling_disabled: bool,
 ) -> ChildReportedGeometry {
     #[expect(
         clippy::cast_precision_loss,
@@ -692,6 +697,7 @@ fn sanitize_child_geometry(
         size: SizeF::new(width, height),
         viewport_intersection: clean_intersection,
         visible,
+        scrolling_disabled,
     }
 }
 
@@ -898,6 +904,7 @@ impl WebContents {
             },
             viewport_intersection: None,
             throttled: false,
+            scrolling_disabled: false,
         };
         let launch = Launch {
             flags,
@@ -1020,6 +1027,7 @@ impl WebContents {
             },
             viewport_intersection: None,
             throttled: false,
+            scrolling_disabled: false,
         };
         let page_token = PageToken(PAGE_TOKENS.get_next());
         let devtools_frame_token = devtools_frame_token();
@@ -3613,6 +3621,7 @@ impl WebContents {
                     },
                     viewport_intersection: Some(intersection),
                     throttled,
+                    scrolling_disabled: geometry.scrolling_disabled,
                 }
             }
             None => VisualProperties {
@@ -3625,6 +3634,7 @@ impl WebContents {
                 },
                 viewport_intersection: None,
                 throttled: false,
+                scrolling_disabled: false,
             },
         };
         let existing = hosts.instance_for(browsing_instance, site.as_ref(), script_engine);
@@ -4788,6 +4798,7 @@ impl WebContents {
         size: SizeF,
         viewport_intersection: RectF,
         visible: bool,
+        scrolling_disabled: bool,
     ) {
         let Some(node) = self.frame_tree.node_of_remote(renderer, remote) else {
             return;
@@ -4798,7 +4809,8 @@ impl WebContents {
         if self.frame_tree.host(parent).map(FrameHost::renderer_id) != Some(renderer) {
             return;
         }
-        let geometry = sanitize_child_geometry(size, viewport_intersection, visible);
+        let geometry =
+            sanitize_child_geometry(size, viewport_intersection, visible, scrolling_disabled);
         self.frame_tree
             .set_child_reported_geometry(node, Some(geometry));
         self.apply_child_visual_properties(node);
@@ -4821,6 +4833,7 @@ impl WebContents {
             VisualProperties,
             bool,
             bool,
+            bool,
             Option<SurfaceId>,
             LocalFrameToken,
         )> {
@@ -4834,7 +4847,8 @@ impl WebContents {
                 || vp.local_surface_id.parent_sequence_number == 0;
             let intersection_changed = vp.viewport_intersection != Some(physical_intersection)
                 || vp.throttled != throttled;
-            if !geometry_changed && !intersection_changed {
+            let scrolling_changed = vp.scrolling_disabled != geometry.scrolling_disabled;
+            if !geometry_changed && !intersection_changed && !scrolling_changed {
                 return None;
             }
             if geometry_changed {
@@ -4850,12 +4864,14 @@ impl WebContents {
             vp.device_scale_factor = dsf;
             vp.viewport_intersection = Some(physical_intersection);
             vp.throttled = throttled;
+            vp.scrolling_disabled = geometry.scrolling_disabled;
             let updated = *vp;
             let surface_id = host.surface_id();
             Some((
                 updated,
                 geometry_changed,
                 was_throttled,
+                scrolling_changed,
                 surface_id,
                 host.local_root,
             ))
@@ -4863,8 +4879,14 @@ impl WebContents {
 
         let mut visual_state_changed = false;
         if let Some(current) = self.frame_tree.host_mut(node)
-            && let Some((updated, geometry_changed, was_throttled, surface_id, child_local_root)) =
-                update_host(current)
+            && let Some((
+                updated,
+                geometry_changed,
+                was_throttled,
+                scrolling_changed,
+                surface_id,
+                child_local_root,
+            )) = update_host(current)
         {
             current
                 .handle
@@ -4876,7 +4898,7 @@ impl WebContents {
                 self.drop_visual_state_waits_for_local_root(child_local_root);
                 self.drop_idle_frame_waits_for_local_root(child_local_root);
                 visual_state_changed = true;
-            } else if geometry_changed || was_throttled {
+            } else if geometry_changed || was_throttled || scrolling_changed {
                 self.mark_visual_state_dirty(child_local_root);
             }
             if geometry_changed
@@ -4895,7 +4917,7 @@ impl WebContents {
             }
         }
         if let Some(spec) = self.frame_tree.speculative_host_mut(node)
-            && let Some((updated, _, _, _, _)) = update_host(spec)
+            && let Some((updated, _, _, _, _, _)) = update_host(spec)
         {
             spec.handle
                 .send(RendererMsg::UpdateVisualProperties(updated));
@@ -5916,7 +5938,10 @@ impl WebContents {
             RendererHostMsg::TakeFocus { .. }
             | RendererHostMsg::ShowPopupMenu(_)
             | RendererHostMsg::HidePopupMenu => {}
-            RendererHostMsg::InputEventAck { frame_token } => {
+            RendererHostMsg::InputEventAck {
+                frame_token,
+                wheel_outcome,
+            } => {
                 if let Some(sender_root) = self
                     .frame_tree
                     .resolve_sender_local_root(renderer, local_root)
@@ -5927,8 +5952,12 @@ impl WebContents {
                         frame_tree: &self.frame_tree,
                         on_event: &self.launch.on_event,
                     };
-                    self.input_router
-                        .on_input_event_ack(&mut host, sender_root, *frame_token);
+                    self.input_router.on_input_event_ack(
+                        &mut host,
+                        sender_root,
+                        *frame_token,
+                        *wheel_outcome,
+                    );
                 }
             }
             RendererHostMsg::HitTestResult { request_id, result } => {
@@ -6085,6 +6114,7 @@ impl WebContents {
                 size,
                 viewport_intersection,
                 visible,
+                scrolling_disabled,
             } => {
                 self.synchronize_child_visual_properties(
                     renderer,
@@ -6092,6 +6122,7 @@ impl WebContents {
                     *size,
                     *viewport_intersection,
                     *visible,
+                    *scrolling_disabled,
                 );
             }
             RendererHostMsg::DidDetachFrame { frame } => {

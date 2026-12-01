@@ -2634,7 +2634,9 @@ impl ActiveRoot<'_> {
                 self.handle_mouse_leave();
                 return;
             }
-            InputEvent::MouseWheel { .. } | InputEvent::Key(_) => return,
+            InputEvent::MouseWheel { .. }
+            | InputEvent::BubbledScroll { .. }
+            | InputEvent::Key(_) => return,
         };
         // A press on the page closes the popup (the browser hands it on
         // from outside the list), before it is dispatched; the press
@@ -2801,47 +2803,83 @@ impl ActiveRoot<'_> {
         }
     }
 
-    /// A wheel for the DOM's document: its `wheel` event
+    /// A wheel (or bubbled scroll from a cross-process child) for the DOM's
+    /// document: for `MouseWheel`, dispatches its DOM `wheel` event
     /// (`ScriptEngine::handle_wheel`, cancelable if the compositor waits for
     /// it), then, if `scroll` (the compositor left it to the main thread)
-    /// and nothing canceled it, the scroll the main thread does
-    /// (`Frame::wheel`); a frame asked for if anything moved or the DOM
-    /// changed.
-    pub(super) fn handle_wheel(&mut self, event: &InputEvent, cancelable: bool, scroll: bool) {
-        let InputEvent::MouseWheel {
-            x,
-            y,
-            delta,
-            buttons,
-            modifiers,
-        } = *event
-        else {
-            return;
-        };
-        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
-            return;
-        };
-        let Some(mut lr) = engine.local_root(root) else {
-            return;
-        };
-        let point = PointF::new(x, y);
-        let step = compositor::wheel_scroll_delta(delta);
-        let not_canceled = lr.handle_wheel(&WheelInput {
-            point,
-            delta: step,
-            buttons,
-            modifiers: dom_modifiers(modifiers),
-            cancelable,
-        });
-        if scroll
-            && not_canceled
-            && let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame)
-            && frame.wheel(dom, point, step)
-        {
-            self.request_main_frame();
+    /// and nothing canceled it, scrolls via `Frame::wheel_with_remaining`.
+    /// For `BubbledScroll`, skips DOM `wheel` completely and scrolls directly
+    /// so ancestor documents never fire duplicate `wheel` events.
+    pub(super) fn handle_wheel(
+        &mut self,
+        event: &InputEvent,
+        cancelable: bool,
+        scroll: bool,
+    ) -> Option<protocol::renderer::WheelScrollOutcome> {
+        use protocol::renderer::WheelScrollOutcome;
+
+        match *event {
+            InputEvent::MouseWheel {
+                x,
+                y,
+                delta,
+                buttons,
+                modifiers,
+            } => {
+                let point = PointF::new(x, y);
+                let step = compositor::wheel_scroll_delta(delta);
+                let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
+                else {
+                    return scroll.then(|| WheelScrollOutcome::from_remaining(step));
+                };
+                let Some(mut lr) = engine.local_root(root) else {
+                    return scroll.then(|| WheelScrollOutcome::from_remaining(step));
+                };
+                let not_canceled = lr.handle_wheel(&WheelInput {
+                    point,
+                    delta: step,
+                    buttons,
+                    modifiers: dom_modifiers(modifiers),
+                    cancelable,
+                });
+                let outcome = if !scroll {
+                    None
+                } else if !not_canceled {
+                    Some(WheelScrollOutcome::Consumed)
+                } else if let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) {
+                    let (moved, remaining) = frame.wheel_with_remaining(dom, point, step);
+                    if moved {
+                        self.request_main_frame();
+                    }
+                    Some(WheelScrollOutcome::from_remaining(remaining))
+                } else {
+                    Some(WheelScrollOutcome::from_remaining(step))
+                };
+                self.request_next_frame_if_dom_changed();
+                self.send_harness_results();
+                outcome
+            }
+            InputEvent::BubbledScroll { x, y, delta } => {
+                if !scroll {
+                    return None;
+                }
+                let point = PointF::new(x, y);
+                let outcome =
+                    if let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) {
+                        let (moved, remaining) = frame.wheel_with_remaining(dom, point, delta);
+                        if moved {
+                            self.request_main_frame();
+                        }
+                        WheelScrollOutcome::from_remaining(remaining)
+                    } else {
+                        WheelScrollOutcome::from_remaining(delta)
+                    };
+                self.request_next_frame_if_dom_changed();
+                self.send_harness_results();
+                Some(outcome)
+            }
+            _ => None,
         }
-        self.request_next_frame_if_dom_changed();
-        self.send_harness_results();
     }
 
     /// Whether the DOM's window has an animation frame callback: a
@@ -3133,11 +3171,13 @@ impl ActiveRoot<'_> {
     /// next frame. The browser window's rect on the screen with them.
     pub(super) fn set_viewport(&mut self) {
         let (viewport, dsf) = super::viewport(&self.root.visual_properties);
+        let scrolling_disabled = self.root.visual_properties.scrolling_disabled;
         let window = self.root.window_screen_rect;
         let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
         let changed = frame.set_viewport(viewport, dsf);
+        frame.set_scrolling_disabled(scrolling_disabled);
         frame.set_window_screen_rect(window);
         // Its `<img>`s with `srcset` or in a `<picture>` select again.
         if changed && let (Some(engine), Some(top)) = (self.engine.as_mut(), self.root.root_frame) {
@@ -3341,20 +3381,36 @@ impl ActiveRoot<'_> {
                 })
         };
         let owners: Vec<dom::NodeId> = remotes.iter().map(|rf| rf.owner).collect();
-        let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
+        let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
+        let scrolling_disabled_flags: Vec<bool> = dom.read(|cx| {
+            owners
+                .iter()
+                .map(|&owner| {
+                    cx.node_by_id(owner).is_some_and(|iframe| {
+                        cx.attribute_value_ns(iframe, None, "scrolling")
+                            .is_some_and(|value| {
+                                crate::frame_view::scrolling_off(&value.borrow().to_str())
+                            })
+                    })
+                })
+                .collect()
+        });
         let Some(geometries) = frame
             .view
             .remote_frame_geometries(parent_intersection_css, &owners)
         else {
             return;
         };
-        for (attachment, geom) in remotes.iter().zip(geometries) {
+        for ((attachment, geom), scrolling_disabled) in
+            remotes.iter().zip(geometries).zip(scrolling_disabled_flags)
+        {
             let now = super::SentChildVisualProperties {
                 size: geom.size,
                 viewport_intersection: geom.viewport_intersection,
                 visible: geom.visible,
+                scrolling_disabled,
             };
             let last = self
                 .root
@@ -3373,6 +3429,7 @@ impl ActiveRoot<'_> {
                             size: now.size,
                             viewport_intersection: now.viewport_intersection,
                             visible: now.visible,
+                            scrolling_disabled: now.scrolling_disabled,
                         });
             }
         }

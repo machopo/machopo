@@ -94,6 +94,10 @@ pub struct VisualProperties {
     /// its embedder (`RenderWidgetHostViewChildFrame` /
     /// `LocalFrameView::UpdateRenderThrottlingStatus`).
     pub throttled: bool,
+    /// Whether the embedder's `<iframe>` disables user scrolling (e.g.
+    /// `scrolling="no"` / `"noscroll"` / `"off"`), leaving the subframe
+    /// viewport non-user-scrollable so wheel deltas bubble to the parent.
+    pub scrolling_disabled: bool,
 }
 
 impl Default for VisualProperties {
@@ -104,6 +108,7 @@ impl Default for VisualProperties {
             local_surface_id: LocalSurfaceId::default(),
             viewport_intersection: None,
             throttled: false,
+            scrolling_disabled: false,
         }
     }
 }
@@ -773,6 +778,44 @@ pub enum PopupMenuResult {
     Canceled { by_press: bool },
 }
 
+/// Outcome of a `MouseWheel` or `BubbledScroll` event reported in
+/// [`RendererHostMsg::InputEventAck`], driving cross-process scroll bubbling
+/// (`CrossProcessFrameConnector::BubbleScrollEvent`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum WheelScrollOutcome {
+    /// Fully consumed (scrolled the entire delta, or canceled by a blocking
+    /// `wheel` listener's `preventDefault()`): do not bubble to parent.
+    Consumed,
+    /// Some or all of the scroll delta (CSS px) was not consumed in this local
+    /// root and may bubble up to the parent local root.
+    Unconsumed { remaining: PointF },
+}
+
+impl WheelScrollOutcome {
+    /// Converts a remaining CSS-pixel scroll delta into [`Self::Consumed`]
+    /// (when effectively zero) or [`Self::Unconsumed`].
+    pub fn from_remaining(remaining: PointF) -> Self {
+        const EPSILON: f32 = 1e-3;
+        let rx = if remaining.x.is_finite() && remaining.x.abs() > EPSILON {
+            remaining.x
+        } else {
+            0.0
+        };
+        let ry = if remaining.y.is_finite() && remaining.y.abs() > EPSILON {
+            remaining.y
+        } else {
+            0.0
+        };
+        if rx == 0.0 && ry == 0.0 {
+            Self::Consumed
+        } else {
+            Self::Unconsumed {
+                remaining: PointF::new(rx, ry),
+            }
+        }
+    }
+}
+
 /// Result of an exact main-thread hit test (`RendererMsg::HitTestAt`) when a
 /// compositor hit-test region carried `HitTestFlags::ASK`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1143,6 +1186,7 @@ pub enum RendererHostMsg {
     /// caller knows which frame to look at.
     InputEventAck {
         frame_token: Option<u64>,
+        wheel_outcome: Option<WheelScrollOutcome>,
     },
     /// The top-level document has sticky activation, the user having
     /// acted on it or a frame in it (Chromium's
@@ -1404,6 +1448,9 @@ pub enum RendererHostMsg {
         viewport_intersection: RectF,
         /// Whether the `<iframe>` has a non-empty layout box and is visible.
         visible: bool,
+        /// Whether the `<iframe>`'s `scrolling` attribute disables user
+        /// scrolling (`"no"` / `"noscroll"` / `"off"`).
+        scrolling_disabled: bool,
     },
     /// The renderer has gone, exited or crashed. The renderer never sends
     /// it: the browser's IO thread reports it once the renderer's channel

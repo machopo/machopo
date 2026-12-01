@@ -3123,7 +3123,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         let (mut acks, mut others) = (Vec::new(), Vec::new());
         viz.run_until(web_contents, host_rx, "the acks", |_, msg| {
             match msg {
-                Some(RendererHostMsg::InputEventAck { frame_token }) => acks.push(*frame_token),
+                Some(RendererHostMsg::InputEventAck { frame_token, .. }) => acks.push(*frame_token),
                 Some(other) => others.push(other.clone()),
                 None => {}
             }
@@ -3752,7 +3752,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         let far = server.url("/far");
         let mut acks = Vec::new();
         viz.run_until(&mut web_contents, &host_rx, "the far link", |_, msg| {
-            if let Some(RendererHostMsg::InputEventAck { frame_token }) = msg {
+            if let Some(RendererHostMsg::InputEventAck { frame_token, .. }) = msg {
                 acks.push(*frame_token);
             }
             msg.and_then(asked_url) == Some(far.as_str())

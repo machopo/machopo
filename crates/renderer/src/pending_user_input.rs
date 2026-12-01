@@ -55,7 +55,9 @@ impl Pending {
     ) -> Option<Self> {
         let continuous = matches!(
             event,
-            InputEvent::MouseMove { .. } | InputEvent::MouseWheel { .. }
+            InputEvent::MouseMove { .. }
+                | InputEvent::MouseWheel { .. }
+                | InputEvent::BubbledScroll { .. }
         );
         Some(Self {
             target: PendingTarget::of(attribution, document)?,

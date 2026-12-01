@@ -1,7 +1,7 @@
 # RFC 0146：OOPIF 跨行程 Hit Test 與指標／捲動分派
 
 - 開始日期：2026-12-01
-- 狀態：🚧 已排程：2026-12-01（第 1 段進行中）
+- 狀態：✅ 已完成：2026-12-01（驗收結果見 `progress.md`）
 - 細節：`details.md`
 - 進度與驗收：`progress.md`
 
@@ -56,102 +56,36 @@
 
 給改程式碼的人（主要改動邊界）：
 
-- **`protocol::viz`、`protocol::input`、`protocol::renderer`**：新增 `HitTestRegionList` / `HitTestRegion` / `AggregatedHitTestRegion`（含上限與檢查）、`InputEvent::MouseLeave`、`RendererMsg::HitTestAt` / `RendererHostMsg::HitTestResult`、`VisualProperties::scrolling_disabled`，以及擴充 `RendererHostMsg::InputEventAck` 攜帶 `WheelScrollOutcome`。
-- **`paint` & `compositor`**：補齊遠端 `<iframe>` 的 `replaced` `InnerClip` 與 `hittable`／遮擋／非規則裁切 `ASK` 標記；`LayerTreeHostImpl` 從 `LayerTreeImpl` + `PropertyTrees` 隨幀建構 `HitTestRegionList`（含 `opacity: 0`、即時捲動與 sticky）並讓 `scroll_from` 回傳剩餘未消耗 `PointF`。
-- **`viz`**：新增 `HitTestAggregator` 與 `HitTestQuery`，於 `Display` 依 `FrameSinkHierarchy` 與 `EmbedToken` 聚合前序命中樹並推送快照給 Browser UI 執行緒。
-- **`dom_api` & `renderer`**：`EventHandler` 支援 `MouseAction::Leave`（清空 `under_mouse`、`last_mouse` 與 `under_mouse_pre_paints`），`RenderThread` 實作 `HitTestAt`、`scrolling_disabled` 與 `ScrollState::wheel` 回傳剩餘 `PointF` 及 `preventDefault()` 結果。
-- **`browser` & `shell`**：新增 `browser::input_router`（同步快路徑＋非同步 `ASK` 佇列＋pointer capture＋`MouseLeave`＋`CursorManager`＋跨行程滾輪冒泡＋per-`LocalFrameToken` `input_in_flight`）；IO thread `SinkAuth` 驗證 `HitTestRegionList` 授權；`BrowserView` 補齊離開視窗／移入 Chrome 通知與多 local root 游標／ack 路由；`headless.rs` 改用聚合 `ContentsEvent::InputEventAck` 與多 root idle/visual state 同步。
+- **`protocol::viz`、`protocol::input`、`protocol::renderer`**：新增 `HitTestRegionList` / `HitTestRegion` / `AggregatedHitTestRegion`（含上限與檢查）、`InputEvent::{MouseLeave, BubbledScroll}`、`RendererMsg::HitTestAt` / `RendererHostMsg::HitTestResult`、`VisualProperties::scrolling_disabled`，以及擴充 `RendererHostMsg::InputEventAck` 攜帶 `WheelScrollOutcome`。
+- **`paint` & `compositor`**：補齊遠端 `<iframe>` 的 `replaced` `InnerClip` 與 `hittable`／遮擋／非規則裁切 `ASK` 標記，並提供 `paint::hit_test_remote_frame` 精確解析；`LayerTreeHostImpl` 從 `LayerTreeImpl` + `PropertyTrees` 隨幀建構 `HitTestRegionList`（含 `opacity: 0`、即時捲動與 sticky），讓 `scroll_from` 回傳剩餘未消耗 `PointF`，並對 `BubbledScroll` 跳過 `wheel_event_handler_region` 與被動非阻塞 DOM `wheel`。
+- **`viz`**：新增 `HitTestAggregator` 與 `HitTestQuery`，於 `Display::draw_and_swap` 依 `FrameSinkHierarchy` 與 `EmbedToken` 聚合前序命中樹，有變動時推送快照給 Browser UI 執行緒。
+- **`dom_api` & `renderer`**：`EventHandler` 支援 `MouseAction::Leave`（清空 `under_mouse`、`last_mouse` 與 `under_mouse_pre_paints`），`RenderThread` 實作 `HitTestAt`、`scrolling_disabled`、`BubbledScroll`（跳過祖先 DOM `wheel`）與 `ScrollState::wheel_with_remaining` 回傳剩餘 `PointF` 及 `preventDefault()` 結果。
+- **`browser` & `shell`**：新增 `browser::input_router`（同步快路徑＋非同步 `ASK` 佇列＋全鍵 pointer capture＋`MouseLeave`＋`CursorManager`＋跨行程多層 `BubbledScroll` 冒泡與單調剩餘量驗證＋per-`LocalFrameToken` `input_in_flight`）；IO thread `SinkAuth` 驗證 `HitTestRegionList` 授權；`BrowserView` 補齊離開視窗／移入 Chrome 通知與多 local root 游標／ack 路由，`window.rs` 驅動互動模式 200 ms `ASK` 逾時；`headless.rs` 同步 `display.hit_test_regions()` 並改用聚合 `ContentsEvent::{InputEventAck, IdleFrameReady}` 與多 root `request_visual_state` 收斂。
 
 ## 詳細設計
 
-以下列出 `I1` 的 5 項核心設計選擇（含方案比較、效能／成本考量、Chromium 對照與 2026-12-01 的看法），待確認後寫入「已決定的事項」並分段開工；更細的檔案符號對照、既有陷阱與事件狀態機見 `details.md`。
+以下整理 `I1` 定案採行的 5 項核心設計（設計選項比較與最終取捨見「已決定的事項」，逐檔符號與狀態機細節見 `details.md`，實測與突變測試驗收結果見 `progress.md`）：
 
-### 決策 1：跨行程 Hit Test 資料的產生位置與結構
+1. **Hit Test 資料管線與 Viz 聚合（`compositor` → IO thread `SinkAuth` → `viz::HitTestAggregator` → Browser `HitTestQuery`）**：
+   - `paint` 於 `PrePaint::walk` 補齊遠端 `<iframe>` 的 `replaced` `InnerClip` 與 `hittable` 標記，並由 `remote_frame_hit_test_ask` 判定圓角／`clip-path`／相對旋轉裁切、繪製在其後的重疊可命中元素（含透明 `<div>`）與不同 compositor mover（`position: fixed`／重疊 scroller），於需要精確解析時設 `ASK`。
+   - `compositor::LayerTreeHostImpl::build_hit_test_data` 於 `generate_compositor_frame` 直接由 `LayerTreeImpl` + `PropertyTrees`（含即時捲動、sticky，且不受 `opacity == 0` 繪製剔除影響）組出物理像素 `Option<HitTestRegionList>`（無可命中子 surface 時為 `None`，零額外開銷）；濾除 `pointer-events: none` 與奇異矩陣、前至後排序、左上裁切同時保留子原點。
+   - Browser IO thread 透過 `CompositorFrameSinkMsg::check`（`MAX_HIT_TEST_REGIONS` 上限、有限值／非負尺寸／未知 flag）與 `SinkAuth` 雙重核對 `hit_test_surfaces()`（與 `SurfaceDrawQuad` 共用 `active`/`revoked` 授權表）。
+   - `viz::Display::draw_and_swap` 完成後以 `HitTestAggregator` 依 `FrameSinkHierarchy` + `EmbedToken` + fallback + 環路防護聚合成前序 `AggregatedHitTestRegion`（追蹤含 `opacity: 0` 的子 sink），僅在變動時推送 `Arc<[AggregatedHitTestRegion]>` 給 Browser；`HitTestQuery` 統一支援 3 層視窗與 2 層 headless 以 `tab_sink` 為起點做 2D 反投影查詢與 `transform_to_target`。
+2. **非同步 `ASK` 精確解析（`RendererMsg::HitTestAt` → `RendererHostMsg::HitTestResult`）**：
+   - 僅在 `HitTestQuery` 命中 `ASK` 區域時，Browser `InputRouter` 將事件入列保序並向該 local root 發出 `HitTestAt { request_id, point }`；renderer 以 `paint::hit_test_remote_frame` 精確檢查 content box、圓角 `InnerClip`、`clip-path`、遮擋與 CSS 變換（並經 `FrameView::hit_test_remote_frame` 遞迴支援同源子 frame 內的遠端 `<iframe>`）。
+   - Browser 驗證 `FrameTree::remote_child_local_root` 歸屬後分派（若目標子 frame 亦帶 `ASK` 則遞迴問下一層，受 `MAX_ASK_HOPS = 16` 防環路保護）；排隊期間合併尾端相鄰 `MouseMove` 並即時補 ack、維持 `SyntheticLeave` FIFO 順序；視窗互動模式設 200 ms 逾時回退（自動化／headless 停用短逾時）；目標崩潰／detach／swap 立即中止並重播後續佇列。
+3. **Pointer Capture、`MouseLeave` 與 `CursorManager`**：
+   - 統一由 `browser::input_router` 管理 pointer capture（`MouseDown` 鎖定至 `MouseUp { buttons: 0 }`，優先用即時反矩陣並以 `cached_transform` 作後備，涵蓋視窗、`Machopo`、CDP 與 `headless`；`BrowserView` 同步放寬 capture 至全部按鍵）、跨 local root 與離開視窗／移入 Chrome 之合成 `InputEvent::MouseLeave`（renderer 端 `EventHandler::mouse_leave` 清空 `under_mouse`、`last_mouse`、`last_point` 與 `under_mouse_pre_paints`，根治 `recompute_under_mouse` 復活過期 `:hover` 或搶奪游標），以及 per-`LocalFrameToken` `CursorManager`（僅當前 capture／hover 目標生效，徹底修正 `A → B → A` 錯判與游標去重卡住）。
+4. **跨行程滾輪分派、Scroll Bubbling 與 `<iframe scrolling="no">`**：
+   - 擴充 `RendererHostMsg::InputEventAck` 攜帶 `wheel_outcome: Option<WheelScrollOutcome>`（`Consumed` 或 `Unconsumed { remaining: PointF }`），由 `compositor::LayerTreeHostImpl::scroll_from` 與 `renderer::ScrollState::wheel_with_remaining` 回傳剩餘 CSS 像素量；子頁 blocking `wheel` 呼叫 `preventDefault()` 回報 `Consumed` 嚴格阻止冒泡，passive `wheel` 仍照常觸發並冒泡未消耗量。
+   - `InputRouter` 驗證並單調夾緊子端回報的 `remaining`（防 `NaN`/無限大、防反向與防放大），沿 `FrameTree::parent_local_root` 逐層（`C → B → A` 與 `A → A_child → B`）送出專屬 `InputEvent::BubbledScroll { x, y, delta }`；祖先端跳過 `wheel_event_handler_region`、被動非阻塞 `wheel` 與 DOM `wheel` 派發，直接走祖先 compositor 快速捲動（非合成容器與同源子 frame 則轉祖先主執行緒捲動），同時維持單一 in-flight 記錄直到整條鏈結算。
+   - 透過 `SynchronizeChildVisualProperties::scrolling_disabled` → `VisualProperties::scrolling_disabled` → OOPIF root `FrameView::scrolling_off` 同步 `<iframe scrolling="no"|"noscroll"|"off">`，停用子 root viewport 使用者捲動（直接冒泡父頁），同時保留子頁內部 `overflow: auto` 容器與 script `scrollTo()`。
+5. **Per-`LocalFrameToken` `input_in_flight` 與多 Sink Ack**：
+   - `InputRouter` 按 `LocalFrameToken` 追蹤每筆 in-flight 事件（涵蓋 `ASK` 排隊、合成 `MouseLeave` 與 `BubbledScroll` 移轉），拒絕未登記的偽造 ack，僅轉出主 root 的 `frame_token`，子崩潰／detach／swap 立即排空並發出聚合 `ContentsEvent::InputEventAck`；`WebContents::request_idle_frame()` 覆蓋主 root 與收過輸入的活著未節流子 root 後發出聚合 `ContentsEvent::IdleFrameReady`。
 
-| 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
-| --- | --- | --- | --- | --- |
-| **A（2026-12-01 的看法）** | **採 `compositor::LayerTreeHostImpl` 產出 `HitTestRegionList` → IO thread `SinkAuth` 驗權 → `viz::HitTestAggregator` 聚合扁平前序 `AggregatedHitTestRegion` 快照 → Browser UI 執行緒 `HitTestQuery` 查詢**：`paint` 僅提供遠端 `<iframe>` 的 `hittable` 與遮擋／非規則裁切 `ASK` 摘要（複用 `HitTestData`）；`LayerTreeHostImpl` 在 `generate_compositor_frame` 時直接由 `LayerTreeImpl` + `PropertyTrees`（含即時捲動與 sticky，不受 `opacity == 0` 剔除影響）組出物理像素 `HitTestRegionList`；Viz 依 `FrameSinkHierarchy` + `EmbedToken` 遞迴展開並推快照給 Browser，支援視窗 3 層與 headless 2 層統一以 `tab_sink` 為起點查詢 | 完全對齊 Chromium Viz HitTest v2 架構；高速 compositor-only 捲動下 hit-test 座標與畫面幀零失步；天然正確處理 `opacity: 0`、`pointer-events: none`、透明遮罩、`scale`/`rotate`/`skew` 與任意深度 `A → B → C`；與 `SinkAuth` / `FrameSinkHierarchy` 共用單一安全真相來源；預設未開 `--site-per-process` 且無子 surface 時不送 list 零開銷 | 需在 `protocol::viz` 與 `viz` 新增 `HitTestRegionList`、`HitTestAggregator`、`HitTestQuery` 及 `Display` 快照回呼 | 每幀只在含跨行程子 frame 時多送幾筆小型 struct（每筆 ~48 bytes）；查詢為 O(子 frame 數) 記憶體線性掃描（< 1 µs），快路徑零跨行程 IPC |
-| **B** | **由父端 main thread 透過既有 `SynchronizeChildVisualProperties` 上報子 frame 矩形與矩陣給 Browser 直接查詢，不動 `viz`** | 少動 `protocol::viz` 與 `viz` | 父端 compositor 捲動與 sticky 移動不經過 main thread，高速捲動時點擊／滾輪目標與畫面嚴重漂移；無法共享 Viz `SurfaceManager` 的 primary/fallback 與 `FrameSinkHierarchy` 狀態；日後 `I2`/`T1` 仍得重寫 | 省一次 `viz` 實作，但捲動命中正確性有結構性缺陷 |
+### 驗收與測試
 
-**對照 Chromium**：Chromium `cc::LayerTreeHostImpl::BuildHitTestData` 產出 `viz::HitTestRegionList` 隨 `SubmitCompositorFrame` 送往 Viz，由 `viz::HitTestAggregator` 聚合成扁平前序 `viz::AggregatedHitTestRegion` 並經 `HostFrameSinkManager::OnAggregatedHitTestRegionListUpdated` 推送給 Browser 的 `viz::HitTestQuery`。
-
----
-
-### 決策 2：`ASK`（非規則裁切／局部遮擋）時的精確解析方式
-
-當 `HitTestQuery` 命中的區域帶有 `ASK` 旗標（例如遠端 `<iframe>` 帶 `border-radius` 或 `clip-path`，或在繪製順序之後存在與其相交的 `hittable` 透明／不規則元素）：
-
-| 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
-| --- | --- | --- | --- | --- |
-| **A（2026-12-01 的看法）** | **非同步精確詢問（`RendererMsg::HitTestAt` → `RendererHostMsg::HitTestResult`，對齊 Chromium `InputTargetClient::FrameSinkIdAt`）**：Browser `InputRouter` 僅在 `HitTestQuery` 回報 `ASK` 時將該事件入列並向該 local root main thread 發出 `HitTestAt { request_id, point }`；renderer 直接以現有精確 `paint::hit_test`（完整支援 `RRectF`、`clip-path`、SVG 形狀、`pointer-events` 與透明 `<div>`）回答命中自身或特定 `RemoteFrameToken`；Browser 驗證 `FrameTree::node_of_remote` 歸屬後分派（若目標子 frame 自己又帶 `ASK` 則遞迴問下一層），期間新來的事件排隊保序 | 100% 精確覆蓋任意 `border-radius`、`clip-path: polygon()`、SVG 遮罩與局部覆蓋浮動元素，且完全複用既有 `paint::hit_test` 不重複寫兩套幾何引擎；未帶 `ASK` 的 95%+ 正常 OOPIF 仍走零往返同步快路徑 | `InputRouter` 需維護一個小型 pending-targeting 佇列，並於目標崩潰／逾時時回退不卡死 | 快路徑 0 次 IPC；僅落入非規則裁切／重疊區域時多 1 次本機 main-thread 往返（同 Chromium `RenderWidgetTargeter`） |
-| **B** | **不做 `HitTestAt` 非同步詢問，嘗試把所有遮擋矩形靜態塞進 `HitTestRegionList`** | 無排隊狀態機、全同步分派 | 無法精確表現 `clip-path`、圓角邊角、SVG 形狀與複雜重疊，容易點錯對象或撐爆 `MAX_HIT_TEST_REGIONS` | 實作較短但正確性有明確漏洞 |
-
-**對照 Chromium**：Chromium `content::RenderWidgetTargeter` 遇 `kHitTestAsk` 時排隊保序，呼叫 `viz::mojom::InputTargetClient::FrameSinkIdAt` 問 renderer 精確結果（並支援多層巢狀遞迴查詢與崩潰／逾時回退）。
-
----
-
-### 決策 3：Pointer Capture、Hover／`MouseLeave` 與游標管理（`CursorManager`）
-
-| 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
-| --- | --- | --- | --- | --- |
-| **A（2026-12-01 的看法）** | **在 `browser` 建立 `InputRouter` 與 `CursorManager` 統一管理，並新增 `InputEvent::MouseLeave`**：(1) pointer capture 放進 `WebContents`/`InputRouter`（同時涵蓋視窗、`Machopo` 與 CDP `Input.dispatchMouseEvent`），快取目標矩陣供拖出框時換算超界座標；`BrowserView` 同步放寬 capture 至任一按鍵按住（`buttons != 0`）；(2) 新增 `InputEvent::MouseLeave` / `MouseAction::Leave`，指標切換 local root、移入 Chrome UI 或離開視窗時送出，renderer 端清空 `under_mouse`、`last_mouse` 與 `under_mouse_pre_paints` 防止 `recompute_under_mouse` 復活過期 hover／搶游標；(3) `CursorManager` 按 `LocalFrameToken` 快取各 root 最後回報游標，僅當前 hover／capture 目標生效，切換目標立刻套用快取游標（徹底修掉 `A → B → A` 誤判與去重卡死） | 視窗、自動化與 headless 共用同一套狀態機，零行為分歧；根治跨行程 `:hover` 殘留、`recompute_under_mouse` 洩漏與游標競態；子崩潰／detach／swap 集中在一處清理 | 需在 `protocol::input` 新增 `MouseLeave` 並微調 `BrowserView` 改從 `WebContents::cursor()` 取游標 | 每次事件只查小型 `HashMap`（幾筆 local root），幾乎零成本 |
-| **B** | **保留 capture 與 cursor 在 `BrowserView`，僅在 `WebContents` 做座標轉送** | 少改 `BrowserView` 介面 | CDP `Input.dispatchMouseEvent` 與 `headless` 無法享有跨行程 capture／cursor；`A → B → A` 與過期 `recompute_under_mouse` 洩漏仍會發生 | 技術債會立刻在自動化測試引爆 |
-
-**細項 3a（指標從父 A 進入子 OOPIF B 時，父 A 的 `<iframe>` `:hover` 處理）**：
-
-- **3a-i（2026-12-01 的看法）**：指標由父 A 進入子 B 時，Browser 對父 A 送 `InputEvent::MouseLeave`、對子 B 送 `MouseMove`（完全對齊 Chromium `RenderWidgetHostInputEventRouter` 的跨行程實際行為：先送 `kMouseLeave` 清掉父端舊元素 `:hover`，不新增額外父端「偽 hover `<iframe>`」通道，實作最乾淨且與 Chrome 實機表現一致）。
-- **3a-ii**：另新增 `RendererMsg::SetRemoteFrameHovered(Option<RemoteFrameToken>)`，讓父頁 CSS `iframe:hover` 在指標位於 OOPIF 內容區內時也保持生效（同進程 iframe 規範上 `iframe:hover` 會匹配，但多一則跨行程狀態同步訊息與清理邏輯）。
-
-**對照 Chromium**：Chromium `RenderWidgetHostInputEventRouter` 在指標切換 `RenderWidgetHostViewBase` 時送 `kMouseLeave` 給離開的 view、`kMouseMove` 給進入的 view，並以 `content::CursorManager` 按 view 快取游標。
-
----
-
-### 決策 4：跨行程滾輪分派、Scroll Bubbling 與 `InputEventAck` 擴充
-
-| 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
-| --- | --- | --- | --- | --- |
-| **A（2026-12-01 的看法）** | **擴充 `RendererHostMsg::InputEventAck` 攜帶 `Option<WheelScrollOutcome>`（`Consumed` vs `Unconsumed { remaining: PointF }`），由 `InputRouter` 沿 `FrameTree::parent` 逐層冒泡**：`compositor::scroll_from` 與 `renderer::ScrollState::wheel` 直接回傳原本已算出的剩餘 `rest: PointF`；被 `wheel` listener `preventDefault()` 取消者回報 `Consumed` 阻止冒泡；未消耗的 `remaining` 轉成 `ScrollDelta::Pixels` 送交父 local root 執行「僅捲動、不重發父端 DOM `wheel`」的冒泡捲動（支援 `C → B → A` 多層嵌套）；並於 `VisualProperties` 同步 `<iframe scrolling="no">` | 完整支援子頁捲到底平滑接力父頁（包含部分消耗剩餘量）、嚴格遵守 `preventDefault()` 不冒泡與不誤發父端 DOM `wheel`、支援多層嵌套與 `scrolling="no"`；複用現有 `rest` 計算 | `CompositorMsg::HandleInputEvent` 需標記該筆 wheel 是否為 bubbled scroll（跳過父端 DOM `wheel` 與避免再命中子 OOPIF） | `InputEventAck` 只多一個小型 `Option`（~12 bytes）；一般未觸底捲動零額外 IPC，觸底才往上一層多 1 次本機轉送 |
-| **B** | **僅回傳 `consumed: bool`，只在子頁完全沒移動時把整筆原始 delta 轉給父頁** | 省下 2 個 `f32` | 子頁離底剩 10 px 時一次 100 px 滾輪會丟掉剩餘 90 px，手感卡頓；與 A 實作成本幾乎相同 | 無明顯成本優勢 |
-
-**細項 4a（是否於 `I1` 加入滑鼠滾輪時間窗 latching）**：
-
-- **4a-i（2026-12-01 的看法）**：**暫不加計時器 latching**，每次離散 `MouseWheel` 依當下指標位置命中並向上冒泡（與 machopo 現有單進程 compositor／main thread 滾輪行為完全一致，免除無 `ScrollEnd` 訊號的逾時猜測與自動化測試競態；日後引進觸控板 `GestureScroll` 序列時再一併加入 latching）。
-- **4a-ii**：在 Browser 端為離散 `MouseWheel` 加 500 ms 時間窗 latching，鎖定目標 local root。
-
-**對照 Chromium**：Chromium 由 `RenderWidgetHostViewChildFrame::BubbleScrollEvent` 透過 `CrossProcessFrameConnector` 把未消耗的 `GestureScrollUpdate`（非 DOM `wheel`）沿 frame tree 向上冒泡給父 `RenderWidgetHostView`。
-
----
-
-### 決策 5：Per-`LocalFrameToken` `input_in_flight` 追蹤與 `headless.rs` 多 Sink Ack
-
-| 選項 | 做法 | 優點 | 缺點 | 效能／成本 |
-| --- | --- | --- | --- | --- |
-| **A（2026-12-01 的看法）** | **由 `WebContents` / `InputRouter` 按 `LocalFrameToken` 追蹤所有 in-flight 輸入（含 `ASK` 排隊與滾輪冒泡接力），結算後發出聚合的 `ContentsEvent::InputEventAck { sink, frame_token }`**：(1) 驗證每個 `RendererHostMsg::InputEventAck` 確屬該 `local_root`（防惡意子行程偽造 ack 提前歸零）；(2) 子 local root 崩潰／detach／swap 時立刻結算其名下所有 pending input 並發出 `ContentsEvent::InputEventAck`，永不掛死自動化；(3) 滾輪冒泡移轉至父 local root 時維持 in-flight 不中斷；(4) `BrowserView` 折疊原始 ack 轉出聚合事件，`headless.rs` 以聚合 ack 計數並改用既有多 root `request_visual_state` 收斂（不再拿子 sink token 比主 sink `drawn_token`），同時讓 `request_idle_frame()` 涵蓋收過輸入的活著子 local root | 徹底根治子崩潰掛死、跨 sink token 誤比、`headless.rs` 漏計子 ack 與惡意偽造 ack 四個結構性問題；與 RFC 0144 第 3 段的 `ContentsEvent::VisualStateReady` 模式完全一致 | 需更新 `headless.rs` 與少數直接收 `RendererHostMsg::InputEventAck` 的測試骨架 | 僅維護小型 `VecDeque`/`HashMap`（平常僅 0–2 筆），零熱路徑負擔 |
-| **B** | **維持 `WebContents::input_in_flight: u32`，僅在 `headless.rs` 拿掉 `if is_main`** | 改動行數較少 | 無法解決子崩潰掛死、冒泡雙計數、惡意偽造 ack 與跨 sink `frame_token` 不可比問題 | 會在多行程測試與自動化中產生必現 hang |
-
-**對照 Chromium**：Chromium 每個 `RenderWidgetHostImpl` 各有獨立的 `InputRouterImpl` 追蹤自身 in-flight 事件並在 `RenderProcessGone`／view 銷毀時回收，再由上層 `RenderWidgetHostInputEventRouter` 統一協調。
-
----
-
-### 測試
-
-- **第 1 段（`paint`、`compositor`、`protocol::viz`、`viz`、`browser` 單元與安全測試 + mutation test）**：
-  - `PrePaint::walk` 驗證無 `overflow: hidden` 的圓角遠端 `<iframe>` 產生 `InnerClip`；`paint` 驗證 `pointer-events: none`、透明上層遮罩、圓角／`clip-path` 的 `ASK` 標記；
-  - `compositor::LayerTreeHostImpl` 驗證 `opacity: 0` 仍產出 `HitTestRegion`、即時捲動與 sticky 更新座標；
-  - `protocol::viz` 與 Browser IO thread `SinkAuth` 驗證 `MAX_HIT_TEST_REGIONS` 上限與拒絕未授權 `FrameSinkId`（`BadMessage` 終結父行程）、放行剛撤銷在途幀；
-  - `viz::HitTestAggregator` + `HitTestQuery` 驗證 2 層（headless）與 3 層（`BrowserView`）聚合、`scale`/`rotate`/`skew` 2D 反矩陣、奇異矩陣 `scale(0)` 不 panic、多層嵌套 `A → B → C` 與 `A → B → A`、fallback surface 與 `ASK` 旗標傳遞。
-- **第 2 段（`dom_api`、`renderer`、`browser`、`shell` 雙模式整合測試 + mutation test）**：
-  - In-process + 真實 multi-process 雙模式：跨站 `<iframe>` 點擊、雙擊、右鍵、中鍵開新分頁、`scale(2)` / `rotate(45deg)` / `opacity: 0` / `overflow: auto` 捲動後點擊；
-  - `ASK` 精確解析：`border-radius: 50%` 邊角外命中父頁、內命中 OOPIF；`clip-path` 與透明上層按鈕精確分派；`<iframe style="pointer-events: none">` 與 `<div style="pointer-events: none">` 穿透；
-  - Hover 與 `MouseLeave`：父 A ↔ 子 B ↔ 兄弟 B2 與離開視窗正確觸發 `mouseout`/`mouseleave`、`recompute_under_mouse` 不再復活過期 `:hover` 或搶游標；
-  - Pointer capture：OOPIF 內按下左／右鍵拖出 `<iframe>` 與視窗邊界仍送給原 OOPIF（含負座標），放開即釋放；
-  - `CursorManager`：父／子／`A → B → A` 孫子游標即時切換、同游標回切不因去重卡住、背景導覽不搶游標；
-  - 韌性：子 OOPIF 於 `ASK` 查詢中或事件 in-flight 期間崩潰／detach／swap，自動化與 `input_in_flight` 立刻結算不掛死，惡意子行程偽造 `InputEventAck` 不影響主行程。
-- **第 3 段（跨行程滾輪冒泡、全體回歸與真視窗情境 + mutation test）**：
-  - OOPIF 內滾輪捲動（compositor 快速路徑與主執行緒慢速路徑）→ 捲到底平滑接力捲動父頁（含部分消耗剩餘量與 `C → B → A` 三層冒泡）；
-  - 子頁 blocking `wheel` `preventDefault()` 嚴格阻止冒泡，passive `wheel` 照常捲動與冒泡；`<iframe scrolling="no">` 直接冒泡父頁；確認父頁不會因冒泡被錯誤觸發 DOM `wheel` 事件；
-  - CDP `Input.dispatchMouseEvent`（真實 `machopo --remote-debugging-pipe --headless --site-per-process`）點擊與滾輪 OOPIF；
-  - 預設模式全體 `cargo test --workspace`、`reftest`、`scenarios`、真視窗 `scenarios --window` 零回歸。
+分三階段完成並通過全體單元測試、in-process／真實 multi-process／`--remote-debugging-pipe` 端對端整合測試、55/55 突變測試、全體 workspace 回歸與 7 項 `sanity.py` 檢查；詳細驗收表與檢查紀錄見 `progress.md`，尚未涵蓋的已知限制記於 `docs/limitations.md`，僅靠審查項目記於 `docs/test-gaps.md`。
 
 ### 分階段
 

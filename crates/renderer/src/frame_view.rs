@@ -1137,12 +1137,17 @@ impl FrameView {
         let fragment = box_tree.layout(viewport);
         self.document_size = layout::document_size(&fragment);
         // What can be scrolled may have changed.
+        let mut viewport_scroll = scroll::viewport_scroll_node(
+            viewport,
+            self.document_size,
+            box_tree.viewport_overflow(),
+        );
+        if self.scrolling_off {
+            viewport_scroll.user_scrollable_horizontal = false;
+            viewport_scroll.user_scrollable_vertical = false;
+        }
         self.scroll.viewport_node = Some(scroll::Scroller {
-            node: scroll::viewport_scroll_node(
-                viewport,
-                self.document_size,
-                box_tree.viewport_overflow(),
-            ),
+            node: viewport_scroll,
             origin: layout::document_origin(&fragment),
         });
         self.scroll.clamp(&fragment);
@@ -1848,6 +1853,28 @@ impl FrameView {
         child.hit_test_remote_frame(child_point, remote_owners)
     }
 
+    /// Sets whether user scrolling of this local root's viewport is disabled by
+    /// an embedding `<iframe scrolling="no">` (`VisualProperties::scrolling_disabled`).
+    pub(crate) fn set_scrolling_disabled(&mut self, disabled: bool) {
+        if self.scrolling_off == disabled {
+            return;
+        }
+        self.scrolling_off = disabled;
+        if let Some(viewport) = &mut self.scroll.viewport_node {
+            if disabled {
+                viewport.node.user_scrollable_horizontal = false;
+                viewport.node.user_scrollable_vertical = false;
+            } else if let Some(box_tree) = &self.box_tree {
+                viewport.node = scroll::viewport_scroll_node(
+                    self.viewport,
+                    self.document_size,
+                    box_tree.viewport_overflow(),
+                );
+            }
+        }
+        self.pre = None;
+    }
+
     /// A wheel at `point` (CSS px of the viewport) scrolling by `delta` on
     /// the main thread (the compositor sent it here: a container under it
     /// isn't a layer, or a listener there may have canceled it):
@@ -1856,17 +1883,24 @@ impl FrameView {
     /// frames' viewports out to their iframes' frames, then the viewport.
     /// Whether anything moved; a container that isn't a layer is painted
     /// where it scrolled to.
+    #[cfg(test)]
     pub(crate) fn wheel(&mut self, point: PointF, delta: PointF) -> bool {
+        self.wheel_with_remaining(point, delta).0
+    }
+
+    /// Like `wheel`, also returning the unconsumed CSS-pixel delta for
+    /// cross-process scroll bubbling.
+    pub(crate) fn wheel_with_remaining(&mut self, point: PointF, delta: PointF) -> (bool, PointF) {
         if self.fragment.is_none() {
-            return false;
+            return (false, delta);
         }
         self.update_pre_paint();
         let Some((fragment, pre)) = &self.pre else {
-            return false;
+            return (false, delta);
         };
         let before = self.scroll_offsets();
         let children = &mut self.children;
-        let scrolled = self.scroll.wheel(
+        let (scrolled, remaining) = self.scroll.wheel_with_remaining(
             pre,
             fragment,
             point,
@@ -1880,7 +1914,7 @@ impl FrameView {
             },
         );
         let moved = self.containers_moved(&before);
-        scrolled.viewport || moved
+        (scrolled.viewport || moved, remaining)
     }
 
     /// A scrolling key (`ScrollState::keyboard`) from the boxes around
@@ -2549,11 +2583,22 @@ impl Frame {
         )
     }
 
-    /// `FrameView::wheel`, style and layout brought up to date first
-    /// (the `wheel` event's listeners may have changed the DOM).
-    pub(crate) fn wheel(&mut self, dom: &mut Dom, point: PointF, delta: PointF) -> bool {
+    /// Sets whether user scrolling of this local root's viewport is disabled by
+    /// an embedding `<iframe scrolling="no">`.
+    pub(crate) fn set_scrolling_disabled(&mut self, disabled: bool) {
+        self.view.set_scrolling_disabled(disabled);
+    }
+
+    /// `FrameView::wheel_with_remaining`, style and layout brought up to date
+    /// first (the `wheel` event's listeners may have changed the DOM).
+    pub(crate) fn wheel_with_remaining(
+        &mut self,
+        dom: &mut Dom,
+        point: PointF,
+        delta: PointF,
+    ) -> (bool, PointF) {
         dom.mutate(|cx| dom_api::FrameLayout::update_style_and_layout(self, cx));
-        self.view.wheel(point, delta)
+        self.view.wheel_with_remaining(point, delta)
     }
 }
 
@@ -3034,7 +3079,7 @@ pub(crate) fn composited_sticky_keys(
 /// Whether an iframe's `scrolling` keeps the user from scrolling its child
 /// frame (Blink's `HTMLFrameElementBase::ScrollbarMode`): script and
 /// fragments still scroll it.
-fn scrolling_off(scrolling: &str) -> bool {
+pub(crate) fn scrolling_off(scrolling: &str) -> bool {
     ["no", "noscroll", "off"]
         .iter()
         .any(|off| scrolling.eq_ignore_ascii_case(off))
@@ -4367,6 +4412,50 @@ mod tests {
             (frame.user_scrollable_x, frame.user_scrollable_y),
             (true, true)
         );
+    }
+
+    #[test]
+    fn scrolling_disabled_blocks_viewport_wheel_while_keeping_inner_container_scrollable() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div id='box' style='width: 100px; height: 50px; overflow: auto'>\
+               <div style='height: 90px'></div>\
+             </div>\
+             <div style='height: 400px'></div>",
+        );
+        page.update(SIZE, 1.0);
+        page.view.set_scrolling_disabled(true);
+
+        // Viewport scroll node marks both axes non-user-scrollable for compositor + main thread.
+        let vp = page.view.viewport_scroll_node().expect("viewport node");
+        assert!(!vp.user_scrollable_horizontal);
+        assert!(!vp.user_scrollable_vertical);
+
+        // Wheel outside inner container moves nothing and returns full unconsumed delta.
+        let (moved, remaining) = page
+            .view
+            .wheel_with_remaining(PointF::new(10.0, 80.0), PointF::new(0.0, 100.0));
+        assert!(!moved);
+        assert_eq!(remaining, PointF::new(0.0, 100.0));
+        assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 0.0));
+
+        // Wheel over inner container (40px scrollable range) consumes 40px and returns 60px
+        // without scrolling the disabled viewport.
+        let (moved, remaining) = page
+            .view
+            .wheel_with_remaining(PointF::new(10.0, 10.0), PointF::new(0.0, 100.0));
+        assert!(moved);
+        assert_eq!(remaining, PointF::new(0.0, 60.0));
+        assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 0.0));
+
+        // Re-enabling scrolling restores viewport wheel scrolling.
+        page.view.set_scrolling_disabled(false);
+        let (moved, remaining) = page
+            .view
+            .wheel_with_remaining(PointF::new(10.0, 80.0), PointF::new(0.0, 60.0));
+        assert!(moved);
+        assert_eq!(remaining, PointF::new(0.0, 0.0));
+        assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 60.0));
     }
 
     /// A hit test says whether what it hit is a run of the element's text

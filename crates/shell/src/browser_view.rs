@@ -1785,7 +1785,15 @@ impl BrowserView {
             // Aggregated input acknowledgment across all local roots (including
             // coalesced moves, synthetic MouseLeave, and crash/detach drains).
             ContentsEvent::InputEventAck { frame_token, .. } => tab
-                .map(|tab| vec![(tab, RendererHostMsg::InputEventAck { frame_token })])
+                .map(|tab| {
+                    vec![(
+                        tab,
+                        RendererHostMsg::InputEventAck {
+                            frame_token,
+                            wheel_outcome: None,
+                        },
+                    )]
+                })
                 .unwrap_or_default(),
             // Aggregated idle frame across all live unthrottled local roots.
             ContentsEvent::IdleFrameReady { frame_token } => tab

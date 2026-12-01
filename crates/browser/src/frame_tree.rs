@@ -127,13 +127,15 @@ impl FrameHost {
     }
 }
 
-/// Latest CSS-space content-box geometry and visible intersection slice
-/// reported by the parent renderer for a cross-process child `<iframe>`.
+/// Latest CSS-space content-box geometry, visible intersection slice, and
+/// `scrolling="no"` state reported by the parent renderer for a cross-process
+/// child `<iframe>`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ChildReportedGeometry {
     pub(crate) size: gfx::SizeF,
     pub(crate) viewport_intersection: gfx::RectF,
     pub(crate) visible: bool,
+    pub(crate) scrolling_disabled: bool,
 }
 
 /// A remote proxy for a [`FrameTreeNode`] hosted inside another renderer
@@ -757,6 +759,26 @@ impl FrameTree {
                 && node.current.frame_sink_id == Some(sink))
             .then_some(node.current.local_root)
         })
+    }
+
+    /// Returns the live parent local root embedding `child_root`, used to
+    /// bubble unconsumed wheel scroll deltas up the frame tree (`C -> B -> A`,
+    /// or `B -> A` when embedded inside a same-origin child of `A`). Returns
+    /// `None` for the main local root or when the parent local root is not live.
+    pub(crate) fn parent_local_root(&self, child_root: LocalFrameToken) -> Option<LocalFrameToken> {
+        let node_id = *self.by_local.get(&child_root)?;
+        let node = self.node(node_id)?;
+        if node.current.local_token != child_root || !node.current.is_local_root() {
+            return None;
+        }
+        let parent_id = node.parent?;
+        let parent = self.node(parent_id)?;
+        if parent.current.crashed {
+            return None;
+        }
+        let parent_root = parent.current.local_root;
+        (parent_root != child_root && self.live_local_root_host(parent_root).is_some())
+            .then_some(parent_root)
     }
 
     /// Resolves `remote` reported by `parent_local_root` (e.g. from

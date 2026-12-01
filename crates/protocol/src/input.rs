@@ -2,6 +2,7 @@
 //! through `blink.mojom.WidgetInputHandler`). Coordinates are the web
 //! contents' CSS px.
 
+use gfx::PointF;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +46,12 @@ pub enum InputEvent {
         buttons: u16,
         modifiers: Modifiers,
     },
+    /// Unconsumed wheel scroll delta bubbled from a cross-process child local
+    /// root to its ancestor (`CrossProcessFrameConnector::BubbleScrollEvent`).
+    /// Skips ancestor `wheel` event listeners and `wheel_event_handler_region`,
+    /// scrolling ancestor containers and the viewport on the compositor fast
+    /// path (or main thread for non-composited containers).
+    BubbledScroll { x: f32, y: f32, delta: PointF },
     /// `WebMouseEvent` of type `kMouseLeave`: the pointer left this local
     /// root's viewport (into a child OOPIF, its parent, browser chrome, or
     /// outside the window). Clears `:hover`, `under_mouse`, and cached pointer
@@ -173,6 +180,20 @@ impl MouseButton {
 pub enum ScrollDelta {
     /// CSS px (touchpads).
     Pixels { x: f32, y: f32 },
-    /// Lines (wheels); the renderer decides how far a line is.
+    /// Lines (wheels); converted via [`PIXELS_PER_LINE`].
     Lines { x: f32, y: f32 },
+}
+
+/// How far a wheel line, or an arrow key, scrolls (Chromium's
+/// `kPixelsPerLineStep`).
+pub const PIXELS_PER_LINE: f32 = 40.0;
+
+impl ScrollDelta {
+    /// Resolves this delta to CSS pixels.
+    pub fn to_pixels(self) -> PointF {
+        match self {
+            Self::Pixels { x, y } => PointF::new(x, y),
+            Self::Lines { x, y } => PointF::new(x * PIXELS_PER_LINE, y * PIXELS_PER_LINE),
+        }
+    }
 }

@@ -629,6 +629,7 @@ pub(super) struct SentChildVisualProperties {
     pub(super) size: gfx::SizeF,
     pub(super) viewport_intersection: RectF,
     pub(super) visible: bool,
+    pub(super) scrolling_disabled: bool,
 }
 
 /// Pure-scroll shift threshold (half of the compositor's 256 CSS px prepaint
@@ -642,7 +643,10 @@ pub(super) fn should_send_child_visual_properties(
     let Some(prev) = last else {
         return true;
     };
-    if prev.size != now.size || prev.visible != now.visible {
+    if prev.size != now.size
+        || prev.visible != now.visible
+        || prev.scrolling_disabled != now.scrolling_disabled
+    {
         return true;
     }
     let prev_empty = prev.viewport_intersection.is_empty();
@@ -2764,15 +2768,20 @@ impl ActiveRoot<'_> {
                 ?current,
                 "dropping input aimed at another document"
             );
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::InputEventAck { frame_token: None });
+            let wheel_outcome = matches!(
+                event,
+                InputEvent::MouseWheel { .. } | InputEvent::BubbledScroll { .. }
+            )
+            .then_some(protocol::renderer::WheelScrollOutcome::Consumed);
+            let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
+                frame_token: None,
+                wheel_outcome,
+            });
             return;
         }
         let requests = self.widget().main_frame_requests;
         let is_move = matches!(event, InputEvent::MouseMove { .. });
-        self.handle_input_event(event, cancelable);
+        let wheel_outcome = self.handle_input_event(event, cancelable);
         if is_move && self.root.pending_mouse_move.is_some() {
             #[expect(
                 clippy::arithmetic_side_effects,
@@ -2788,21 +2797,28 @@ impl ActiveRoot<'_> {
         if self.widget().main_frame_requests == requests
             || !self.widget().layer_tree_host.is_visible()
         {
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::InputEventAck { frame_token: None });
+            let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
+                frame_token: None,
+                wheel_outcome,
+            });
             return;
         }
         let to_browser = self.root.to_browser.clone();
         self.widget()
             .pending_input_acks
             .push(SwapPromise::input_ack(move |frame_token| {
-                let _ = to_browser.send(RendererHostMsg::InputEventAck { frame_token });
+                let _ = to_browser.send(RendererHostMsg::InputEventAck {
+                    frame_token,
+                    wheel_outcome,
+                });
             }));
     }
 
-    fn handle_input_event(&mut self, event: InputEvent, cancelable: bool) {
+    fn handle_input_event(
+        &mut self,
+        event: InputEvent,
+        cancelable: bool,
+    ) -> Option<protocol::renderer::WheelScrollOutcome> {
         if let InputEvent::MouseMove {
             x,
             y,
@@ -2818,12 +2834,17 @@ impl ActiveRoot<'_> {
             if !self.widget().layer_tree_host.is_visible() {
                 self.dispatch_mouse_move();
             }
-            return;
+            return None;
         }
         self.dispatch_mouse_move();
         match event {
-            InputEvent::MouseWheel { .. } => self.handle_wheel(&event, cancelable, true),
-            _ => self.handle_input(&event),
+            InputEvent::MouseWheel { .. } | InputEvent::BubbledScroll { .. } => {
+                self.handle_wheel(&event, cancelable, true)
+            }
+            _ => {
+                self.handle_input(&event);
+                None
+            }
         }
     }
 
@@ -2838,7 +2859,7 @@ impl ActiveRoot<'_> {
             return;
         }
         self.dispatch_mouse_move();
-        self.handle_wheel(&event, false, false);
+        let _ = self.handle_wheel(&event, false, false);
     }
 
     fn dispatch_mouse_move(&mut self) {
@@ -2855,10 +2876,10 @@ impl ActiveRoot<'_> {
             .dequeue(self.root.pending_move_input.take());
         self.dispatch_pending_mouse_move(point, buttons, modifiers);
         for _ in 0..std::mem::take(&mut self.root.mouse_move_acks) {
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::InputEventAck { frame_token: None });
+            let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
+                frame_token: None,
+                wheel_outcome: None,
+            });
         }
     }
 
@@ -4132,6 +4153,7 @@ mod tests {
             size: gfx::SizeF::new(200.0, 400.0),
             viewport_intersection: RectF::new(0.0, 0.0, 200.0, 300.0),
             visible: true,
+            scrolling_disabled: false,
         };
         assert!(should_send_child_visual_properties(None, initial));
         assert!(!should_send_child_visual_properties(Some(initial), initial));
@@ -4186,6 +4208,16 @@ mod tests {
         assert!(should_send_child_visual_properties(
             Some(offscreen),
             initial
+        ));
+
+        // Toggling `scrolling="no"` always sends immediately.
+        let scrolling_disabled = SentChildVisualProperties {
+            scrolling_disabled: true,
+            ..initial
+        };
+        assert!(should_send_child_visual_properties(
+            Some(initial),
+            scrolling_disabled
         ));
     }
 

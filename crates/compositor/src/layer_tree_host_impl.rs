@@ -23,6 +23,14 @@ use crate::{
     ScrollOffsets, SurfaceLayer, SwapPromise, TextureLayer,
 };
 
+/// Outcome of [`LayerTreeHostImpl::scroll_from`]: whether any scroller moved
+/// and how much delta (CSS px) remained unconsumed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScrollResult {
+    pub moved: bool,
+    pub remaining: PointF,
+}
+
 /// Everything the main thread hands over at commit
 /// (`LayerTreeHost::FinishCommitOnImplThread`'s input).
 pub(crate) struct CommitState {
@@ -981,10 +989,19 @@ impl LayerTreeHostImpl {
     /// The impl side scrolls by `delta` (CSS px), as far as it goes
     /// (`LayerTreeHostImpl::ScrollUpdate`): from the container `from`, each
     /// takes what it can and the one around it the rest, then the viewport
-    /// (scroll chaining, as the main thread does). Whether anything moved.
-    pub(crate) fn scroll_from(&mut self, from: Option<ScrollNodeId>, delta: PointF) -> bool {
+    /// (scroll chaining, as the main thread does). Returns whether anything
+    /// moved together with the unconsumed remainder for cross-process scroll
+    /// bubbling.
+    pub(crate) fn scroll_from(
+        &mut self,
+        from: Option<ScrollNodeId>,
+        delta: PointF,
+    ) -> ScrollResult {
         let Some(tree) = self.scrollable_tree() else {
-            return false;
+            return ScrollResult {
+                moved: false,
+                remaining: delta,
+            };
         };
         let mut chain = Vec::new();
         let mut next = from;
@@ -1004,13 +1021,16 @@ impl LayerTreeHostImpl {
         if let Some(viewport) = viewport {
             moved |= self.scroll.scroll_by(&viewport, &mut rest);
         }
-        moved
+        ScrollResult {
+            moved,
+            remaining: rest,
+        }
     }
 
     /// Scrolls the viewport alone, as keys do.
     #[cfg(test)]
     pub(crate) fn scroll_viewport(&mut self, delta: PointF) -> bool {
-        self.scroll_from(None, delta)
+        self.scroll_from(None, delta).moved
     }
 
     #[cfg(test)]
@@ -1037,15 +1057,23 @@ impl LayerTreeHostImpl {
     /// What a wheel at `point` (viewport CSS px) is for, in the active
     /// tree, with everything where it is drawn now: the viewport unrounded,
     /// the containers as drawn, unsent scrolling included (where the main
-    /// thread's will be once it has it all).
-    pub(crate) fn scroll_hit_test(&self, point: PointF) -> ScrollHitTest {
+    /// thread's will be once it has it all). When `ignore_wheel_handlers` is
+    /// true (bubbled scrolls), `wheel_event_handler_region` is ignored so
+    /// ancestor DOM `wheel` listeners never intercept a bubbled scroll.
+    pub(crate) fn scroll_hit_test(
+        &self,
+        point: PointF,
+        ignore_wheel_handlers: bool,
+    ) -> ScrollHitTest {
         let Some(tree) = self.active_tree.as_ref() else {
-            return ScrollHitTest::MainThread { blocking: true };
+            return ScrollHitTest::MainThread {
+                blocking: !ignore_wheel_handlers,
+            };
         };
         let offset = Self::viewport_offset(self.scroll.current(), tree);
         let at = PointF::new(point.x + offset.x, point.y + offset.y);
         tree.property_trees
-            .scroll_hit_test(at, &self.drawn_offsets(tree))
+            .scroll_hit_test(at, &self.drawn_offsets(tree), ignore_wheel_handlers)
     }
 
     /// Which frame input at `point` (viewport CSS px) is for, in the active
