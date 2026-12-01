@@ -3491,6 +3491,64 @@ impl OopifDisplayHarness {
         self.wait_for(|view| view.web_contents().input_in_flight() == 0);
     }
 
+    fn press_tab(&mut self, shift: bool) {
+        use shell::keyboard::KeyInput;
+        use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+        self.view.set_modifiers(if shift {
+            ModifiersState::SHIFT
+        } else {
+            ModifiersState::empty()
+        });
+        let down = KeyInput::press(Key::Named(NamedKey::Tab), None);
+        let up = down.release();
+        self.view.key(&down);
+        self.view.key(&up);
+        self.view.set_modifiers(ModifiersState::empty());
+        self.wait_for(|view| view.web_contents().input_in_flight() == 0);
+    }
+
+    fn press_scroll_key(&mut self, key: &str, shift: bool) {
+        use protocol::input::{InputEvent, KeyboardEvent, Modifiers};
+
+        let modifiers = Modifiers {
+            shift,
+            ..Modifiers::NONE
+        };
+        let text = if key == " " {
+            " ".to_owned()
+        } else {
+            String::new()
+        };
+        self.view
+            .contents_mut(TabId(0))
+            .unwrap()
+            .forward_input_event(InputEvent::Key(KeyboardEvent {
+                down: true,
+                key: key.to_owned(),
+                code: String::new(),
+                text,
+                location: 0,
+                key_code: 0,
+                repeat: false,
+                modifiers,
+            }));
+        self.view
+            .contents_mut(TabId(0))
+            .unwrap()
+            .forward_input_event(InputEvent::Key(KeyboardEvent {
+                down: false,
+                key: key.to_owned(),
+                code: String::new(),
+                text: String::new(),
+                location: 0,
+                key_code: 0,
+                repeat: false,
+                modifiers,
+            }));
+        self.wait_for(|view| view.web_contents().input_in_flight() == 0);
+    }
+
     fn eval_main(&mut self, expr: &str) -> serde_json::Value {
         let id = self.next_cdp_id;
         self.next_cdp_id += 1;
@@ -4038,4 +4096,404 @@ fn oopif_automation_pipe_click_and_type_multi_process() {
         "OOPIF background turned blue after receiving typed text"
     );
     assert!(browser.end().success());
+}
+
+/// End-to-end cross-process Tab / Shift+Tab sequential focus traversal:
+/// `Omnibox <-> A (tabindex=1 -> a1) <-> empty OOPIF (pass-through) <->
+///  tabindex=-1 OOPIF (skipped) <-> B (b1) <-> A-B-A grandchild A2 (a2in) <->
+///  B (b2) <-> A (a_last) <-> Omnibox`, plus deterministic `input_in_flight`
+/// typing right after `Tab` and skipping a crashed sad-frame OOPIF.
+fn run_oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a(
+    launcher: RendererLauncher,
+) {
+    let srv_empty = server(&[("/", Route::ok("text/html", "<!doctype html><p>empty</p>"))]);
+    let srv_neg = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><button id=neg>neg</button>\
+             <script>document.getElementById('neg').addEventListener('focus', () => fetch('/neg-hit'));</script>",
+            ),
+        ),
+        ("/neg-hit", Route::ok("text/plain", "ok")),
+    ]);
+    let srv_a2 = server(&[
+        (
+            "/inner",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html,body{margin:0;}</style>\
+                 <input id=a2in value=''>\
+                 <script>\
+                   const el = document.getElementById('a2in');\
+                   el.addEventListener('focus', () => fetch('/ev?t=a2focus'));\
+                   el.addEventListener('input', () => fetch('/ev?t=a2val&v=' + encodeURIComponent(el.value)));\
+                 </script>",
+            ),
+        ),
+        ("/ev", Route::ok("text/plain", "ok")),
+    ]);
+    let a2_url = srv_a2.url_for_host("a.test", "/inner");
+    let srv_b = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><style>html,body{{margin:0;}}iframe{{width:100px;height:40px;border:0;}}</style>\
+                     <input id=b1 value=''>\
+                     <iframe id=fa2 src='{a2_url}'></iframe>\
+                     <button id=b2>b2</button>\
+                     <script>\
+                       const b1 = document.getElementById('b1');\
+                       b1.addEventListener('focus', () => fetch('/ev?t=b1focus'));\
+                       b1.addEventListener('input', () => fetch('/ev?t=b1val&v=' + encodeURIComponent(b1.value)));\
+                       document.getElementById('b2').addEventListener('focus', () => fetch('/ev?t=b2focus'));\
+                     </script>"
+                ),
+            ),
+        ),
+        ("/ev", Route::ok("text/plain", "ok")),
+    ]);
+    let empty_url = srv_empty.url_for_host("empty.test", "/");
+    let neg_url = srv_neg.url_for_host("neg.test", "/");
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html,body{{margin:0;}}iframe{{width:160px;height:90px;border:0;}}</style>\
+                 <button id=a1>a1</button>\
+                 <iframe id=f_empty src='{empty_url}'></iframe>\
+                 <iframe id=f_neg tabindex=-1 src='{neg_url}'></iframe>\
+                 <iframe id=f_b src='{b_url}'></iframe>\
+                 <button id=a_last>last</button>\
+                 <button id=a_pos tabindex=1>pos</button>"
+            ),
+        ),
+    )]);
+
+    let mut h = OopifDisplayHarness::start(launcher, Size::new(500, 380));
+    h.view.navigate(&srv_a.url_for_host("a.test", "/"));
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 3
+            && tree.url(children[0]) == Some(empty_url.as_str())
+            && tree.url(children[1]) == Some(neg_url.as_str())
+            && tree.url(children[2]) == Some(b_url.as_str())
+            && !tree.has_speculative(children[0])
+            && !tree.has_speculative(children[1])
+            && !tree.has_speculative(children[2])
+            && tree.children(children[2]).first().is_some_and(|&a2| {
+                tree.url(a2) == Some(a2_url.as_str()) && !tree.has_speculative(a2)
+            })
+            && !view.web_contents().has_pending_subframe_loads()
+    });
+    h.sync_visual_state();
+
+    let root = h.view.web_contents().frame_tree().root();
+    let child_b = h.view.web_contents().frame_tree().children(root)[2];
+    let child_a2 = h.view.web_contents().frame_tree().children(child_b)[0];
+
+    // Start in Omnibox.
+    h.view.run(shell::browser_view::Command::FocusLocation);
+    assert!(h.view.omnibox().is_focused());
+
+    // 1. Forward Tab: Omnibox -> a_pos (tabindex=1) -> a1 -> (skip empty + neg) -> b1 -> a2in -> b2 -> a_last -> Omnibox.
+    h.press_tab(false);
+    assert!(!h.view.omnibox().is_focused());
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_eq!(h.eval_main("document.activeElement.id"), "a_pos");
+
+    h.press_tab(false);
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_eq!(h.eval_main("document.activeElement.id"), "a1");
+
+    // Tab passes through empty OOPIF and skips tabindex=-1 OOPIF, landing on `b1` in B.
+    // Immediately type "hi" without any extra wait: `input_in_flight() == 0` guarantees B is focused!
+    h.press_tab(false);
+    assert_eq!(h.view.web_contents().focused_frame(), child_b);
+    assert_eq!(h.eval_main("document.activeElement.id"), "f_b");
+    h.type_text("hi");
+    h.wait_for(|_| {
+        srv_b
+            .requests()
+            .iter()
+            .any(|r| r.target == "/ev?t=b1val&v=hi")
+    });
+
+    // Tab enters A-B-A grandchild A2 (`a2in`); immediately type "ok"!
+    h.press_tab(false);
+    assert_eq!(h.view.web_contents().focused_frame(), child_a2);
+    h.type_text("ok");
+    h.wait_for(|_| {
+        srv_a2
+            .requests()
+            .iter()
+            .any(|r| r.target == "/ev?t=a2val&v=ok")
+    });
+
+    // Tab exits A2 back to B's `b2`.
+    let b2_before = srv_b
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/ev?t=b2focus")
+        .count();
+    h.press_tab(false);
+    assert_eq!(h.view.web_contents().focused_frame(), child_b);
+    h.wait_for(|_| {
+        srv_b
+            .requests()
+            .iter()
+            .filter(|r| r.target == "/ev?t=b2focus")
+            .count()
+            > b2_before
+    });
+
+    // Tab exits B back to A's `a_last`.
+    h.press_tab(false);
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_eq!(h.eval_main("document.activeElement.id"), "a_last");
+
+    // Tab exits A back to Omnibox!
+    h.press_tab(false);
+    h.wait_for(|view| view.omnibox().is_focused());
+    assert!(h.view.omnibox().is_focused());
+
+    // 2. Reverse Shift+Tab: Omnibox -> a_last -> b2 -> a2in -> b1 -> (skip neg + empty) -> a1 -> a_pos -> Omnibox.
+    h.press_tab(true);
+    assert!(!h.view.omnibox().is_focused());
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_eq!(h.eval_main("document.activeElement.id"), "a_last");
+
+    h.press_tab(true);
+    assert_eq!(h.view.web_contents().focused_frame(), child_b);
+
+    h.press_tab(true);
+    assert_eq!(h.view.web_contents().focused_frame(), child_a2);
+
+    h.press_tab(true);
+    assert_eq!(h.view.web_contents().focused_frame(), child_b);
+
+    h.press_tab(true);
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_eq!(h.eval_main("document.activeElement.id"), "a1");
+
+    h.press_tab(true);
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_eq!(h.eval_main("document.activeElement.id"), "a_pos");
+
+    h.press_tab(true);
+    h.wait_for(|view| view.omnibox().is_focused());
+
+    assert!(
+        srv_neg.requests().iter().all(|r| r.target != "/neg-hit"),
+        "tabindex=-1 OOPIF must never be visited by Tab/Shift+Tab"
+    );
+
+    // 2b. With `a_last` disabled so OOPIF B is the trailing focusable subtree,
+    //     Shift+Tab from Omnibox enters B directly, and Tab from B's last
+    //     element bubbles through A's empty tail back to Omnibox.
+    h.eval_main("document.getElementById('a_last').disabled = true; 0");
+    h.press_tab(true);
+    assert!(!h.view.omnibox().is_focused());
+    assert_eq!(h.view.web_contents().focused_frame(), child_b);
+    h.press_tab(false);
+    h.wait_for(|view| view.omnibox().is_focused());
+    assert!(h.view.omnibox().is_focused());
+    h.eval_main("document.getElementById('a_last').disabled = false; 0");
+
+    // 3. Crash OOPIF B while focus is on `a1`, then press Tab: skips crashed sad frame B -> `a_last`!
+    h.press_tab(false); // a_pos
+    h.press_tab(false); // a1
+    assert_eq!(h.eval_main("document.activeElement.id"), "a1");
+    let r_b = h
+        .view
+        .web_contents()
+        .frame_tree()
+        .renderer_id(child_b)
+        .unwrap();
+    h.view.update_contents(TabId(0), |contents, hosts| {
+        contents.received_bad_message_from(
+            hosts,
+            r_b,
+            browser::BadMessageReason::ProcessLockMismatch,
+        );
+    });
+    assert!(h.view.web_contents().frame_tree().is_crashed(child_b));
+    h.press_tab(false);
+    assert_eq!(h.view.web_contents().focused_frame(), root);
+    assert_eq!(h.eval_main("document.activeElement.id"), "a_last");
+
+    h.shutdown();
+}
+
+#[test]
+fn oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process() {
+    run_oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a(in_process());
+}
+
+#[test]
+fn oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_multi_process() {
+    run_oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a(multi_process());
+}
+
+/// End-to-end 3-level cross-process keyboard scroll bubbling (`C -> B -> A`):
+/// - unconsumed `ArrowDown` / `PageDown` / `Space` in short OOPIF C bubbles
+///   through non-scrollable B to parent A, scrolling A's enclosing
+///   `overflow: auto` container FIRST and then A's viewport once the container
+///   hits bottom;
+/// - ancestor documents never fire DOM `keydown` events;
+/// - calling `e.preventDefault()` on `keydown` in C blocks bubbling completely.
+fn run_oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default(
+    launcher: RendererLauncher,
+) {
+    let srv_c = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html,body{margin:0;width:100%;height:100%;}</style>\
+                 <div id=c tabindex=0 style='width:80px;height:40px;'>c</div>\
+                 <button id=tog style='position:absolute;left:0;top:45px;width:80px;height:30px;'>tog</button>\
+                 <script>\
+                   window.block = false;\
+                   document.getElementById('tog').addEventListener('click', () => { window.block = true; fetch('/c-block'); });\
+                   window.addEventListener('keydown', e => { if (window.block) { e.preventDefault(); fetch('/c-prevented'); } });\
+                 </script>",
+            ),
+        ),
+        ("/c-block", Route::ok("text/plain", "ok")),
+        ("/c-prevented", Route::ok("text/plain", "ok")),
+    ]);
+    let c_url = srv_c.url_for_host("c.test", "/");
+    let srv_b = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><style>html,body{{margin:0;width:100%;height:100%;overflow:hidden;}}</style>\
+                     <iframe id=fc style='position:absolute;left:10px;top:10px;width:100px;height:90px;border:0;' src='{c_url}'></iframe>\
+                     <script>window.addEventListener('keydown', () => fetch('/b-key'));</script>"
+                ),
+            ),
+        ),
+        ("/b-key", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html,body{{margin:0;}}\
+                 #box{{position:absolute;left:10px;top:10px;width:200px;height:140px;overflow:auto;}}\
+                 #fb{{display:block;width:140px;height:110px;border:0;}}</style>\
+                 <div id=box>\
+                   <iframe id=fb src='{b_url}'></iframe>\
+                   <div style='height:120px'>container-tail</div>\
+                 </div>\
+                 <div style='height:1600px'>page-tail</div>\
+                 <script>\
+                   window.parentKeydowns = 0;\
+                   window.addEventListener('keydown', () => {{ window.parentKeydowns++; }});\
+                 </script>"
+            ),
+        ),
+    )]);
+
+    let mut h = OopifDisplayHarness::start(launcher, Size::new(400, 320));
+    h.view.navigate(&srv_a.url_for_host("a.test", "/"));
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 1
+            && tree.url(children[0]) == Some(b_url.as_str())
+            && !tree.has_speculative(children[0])
+            && tree
+                .children(children[0])
+                .first()
+                .is_some_and(|&c| tree.url(c) == Some(c_url.as_str()) && !tree.has_speculative(c))
+            && !view.web_contents().has_pending_subframe_loads()
+    });
+    h.sync_visual_state();
+
+    let root = h.view.web_contents().frame_tree().root();
+    let child_b = h.view.web_contents().frame_tree().children(root)[0];
+    let child_c = h.view.web_contents().frame_tree().children(child_b)[0];
+
+    // 1. Click `#c` inside grandchild OOPIF C at (10+10+20, 10+10+20) = (40, 40).
+    h.click_tab(40.0, 40.0);
+    h.wait_for(|view| view.web_contents().focused_frame() == child_c);
+
+    // 2. Press ArrowDown: C & B cannot scroll -> bubbles to A, scrolling enclosing `#box` FIRST!
+    assert_eq!(h.eval_main("document.getElementById('box').scrollTop"), 0);
+    assert_eq!(h.eval_main("window.scrollY"), 0);
+    h.press_scroll_key("ArrowDown", false);
+    let box_scroll_1 = h
+        .eval_main("document.getElementById('box').scrollTop")
+        .as_f64()
+        .unwrap();
+    assert!(
+        box_scroll_1 > 0.0,
+        "enclosing overflow:auto container must scroll first: {box_scroll_1}"
+    );
+    assert_eq!(
+        h.eval_main("window.scrollY").as_f64().unwrap(),
+        0.0,
+        "parent viewport must not scroll while enclosing container still has room"
+    );
+
+    // 3. Press End (or PageDown repeatedly) to exhaust `#box`, then Space to scroll parent viewport!
+    h.press_scroll_key("End", false);
+    h.press_scroll_key(" ", false);
+    let win_scroll_1 = h.eval_main("window.scrollY").as_f64().unwrap();
+    assert!(
+        win_scroll_1 > 0.0,
+        "once enclosing container is at bottom, bubbled Space must scroll parent viewport: {win_scroll_1}"
+    );
+
+    // Neither A nor B may ever fire DOM `keydown` from bubbled keyboard scroll!
+    assert_eq!(h.eval_main("window.parentKeydowns"), 0);
+    assert!(
+        srv_b.requests().iter().all(|r| r.target != "/b-key"),
+        "intermediate ancestor B must not receive DOM keydown on bubbled scroll"
+    );
+
+    // 4. Enable `preventDefault()` on `keydown` in C, then press Space: must NOT scroll A!
+    //    First scroll parent back to top so C's button `#tog` is back at (40, 75).
+    h.eval_main("window.scrollTo(0, 0); document.getElementById('box').scrollTop = 0; 0");
+    h.sync_visual_state();
+    h.click_tab(40.0, 75.0);
+    h.wait_for(|_| srv_c.requests().iter().any(|r| r.target == "/c-block"));
+    let y_before = h.eval_main("window.scrollY").as_f64().unwrap();
+    let box_before = h
+        .eval_main("document.getElementById('box').scrollTop")
+        .as_f64()
+        .unwrap();
+    h.press_scroll_key("ArrowDown", false);
+    h.wait_for(|_| srv_c.requests().iter().any(|r| r.target == "/c-prevented"));
+    assert_eq!(h.eval_main("window.scrollY").as_f64().unwrap(), y_before);
+    assert_eq!(
+        h.eval_main("document.getElementById('box').scrollTop")
+            .as_f64()
+            .unwrap(),
+        box_before
+    );
+
+    h.shutdown();
+}
+
+#[test]
+fn oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process() {
+    run_oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default(in_process());
+}
+
+#[test]
+fn oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_multi_process() {
+    run_oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default(multi_process());
 }

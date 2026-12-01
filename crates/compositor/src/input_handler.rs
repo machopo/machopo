@@ -41,7 +41,8 @@ pub(crate) fn handle_input_event(
         | InputEvent::MouseDown { .. }
         | InputEvent::MouseUp { .. }
         | InputEvent::MouseLeave
-        | InputEvent::Key(_) => {
+        | InputEvent::Key(_)
+        | InputEvent::BubbledKeyScroll { .. } => {
             return EventDisposition::DidNotHandle { cancelable: true };
         }
         // The innermost container that is a layer under the pointer, and

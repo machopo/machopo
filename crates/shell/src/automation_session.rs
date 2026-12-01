@@ -1389,7 +1389,8 @@ impl AutomationSession {
             | ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
-            | ContentsEvent::HitTestRegions(_) => {}
+            | ContentsEvent::HitTestRegions(_)
+            | ContentsEvent::TakeFocus { .. } => {}
             // The main frame's as the session sees its loader change
             // (`changes`), in order with what started it.
             ContentsEvent::NavigationStarted(started) if started.main_frame => {}

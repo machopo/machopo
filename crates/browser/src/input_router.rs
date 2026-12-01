@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gfx::{PointF, Transform};
-use protocol::input::InputEvent;
-use protocol::renderer::{CursorType, RemoteHitTestResult, WheelScrollOutcome};
+use protocol::input::{InputEvent, KeyScrollKey};
+use protocol::renderer::{CursorType, KeyScrollBubble, RemoteHitTestResult, WheelScrollOutcome};
 use protocol::viz::{AggregatedHitTestRegion, FrameSinkId};
 use protocol::{LocalFrameToken, RemoteFrameToken};
 
@@ -43,6 +43,10 @@ pub(crate) trait InputHost {
     fn frame_sink_for_local_root(&self, root: LocalFrameToken) -> Option<FrameSinkId>;
     fn is_local_root_live(&self, root: LocalFrameToken) -> bool;
     fn parent_local_root(&self, child_root: LocalFrameToken) -> Option<LocalFrameToken>;
+    fn parent_local_root_and_proxy(
+        &self,
+        child_root: LocalFrameToken,
+    ) -> Option<(LocalFrameToken, RemoteFrameToken)>;
     fn remote_child_local_root(
         &self,
         parent_root: LocalFrameToken,
@@ -95,15 +99,23 @@ struct MouseCapture {
     cached_transform: Transform,
 }
 
-/// State carried across cross-process wheel scroll bubbling hops (`C -> B -> A`).
+/// State carried across cross-process scroll bubbling hops (`C -> B -> A`).
 #[derive(Debug, Clone, Copy)]
-struct BubbleContext {
-    /// Original wheel position in tab CSS coordinates (main local root space).
-    tab_point: PointF,
-    /// Remaining signed CSS-pixel delta allowed to bubble upward. Validated
-    /// monotonically against untrusted child-reported `remaining` deltas so a
-    /// compromised renderer cannot invert or amplify ancestor scrolling.
-    remaining_budget: PointF,
+enum BubbleContext {
+    Wheel {
+        /// Original wheel position in tab CSS coordinates (main local root space).
+        tab_point: PointF,
+        /// Remaining signed CSS-pixel delta allowed to bubble upward. Validated
+        /// monotonically against untrusted child-reported `remaining` deltas so a
+        /// compromised renderer cannot invert or amplify ancestor scrolling.
+        remaining_budget: PointF,
+    },
+    KeyScroll {
+        /// Scrolling key the user actually pressed (validated against any
+        /// untrusted child-reported `KeyScrollBubble`).
+        expected_key: KeyScrollKey,
+        expected_shift: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,6 +158,13 @@ pub(crate) struct InputRouter {
     ask_timeout: Option<Duration>,
     next_hit_test_id: u64,
     cursor: CursorManager,
+    /// `true` while a cross-process sequential focus handoff (`AdvanceFocus`)
+    /// is unresolved: keeps `input_in_flight() > 0`, holds acks, and queues
+    /// subsequent inputs so typing immediately after `Tab` lands in the new
+    /// focused local root deterministically.
+    focus_advance_active: bool,
+    focus_advance_held_acks: Vec<(Option<u64>, bool)>,
+    focus_advance_queue: VecDeque<QueuedEvent>,
 }
 
 impl Default for InputRouter {
@@ -159,6 +178,9 @@ impl Default for InputRouter {
             ask_timeout: None,
             next_hit_test_id: 1,
             cursor: CursorManager::default(),
+            focus_advance_active: false,
+            focus_advance_held_acks: Vec::new(),
+            focus_advance_queue: VecDeque::new(),
         }
     }
 }
@@ -182,20 +204,61 @@ impl InputRouter {
             .and_then(|ask| ask.sent_at.checked_add(limit))
     }
 
+    /// Marks the start of a cross-process sequential focus handoff so
+    /// subsequent inputs queue behind it and `input_in_flight()` stays
+    /// non-zero until `end_focus_advance`.
+    pub(crate) fn begin_focus_advance(&mut self) {
+        self.focus_advance_active = true;
+    }
+
+    /// Marks the end of a cross-process sequential focus handoff, releasing
+    /// any held input acks and replaying queued events against the updated
+    /// `focused_local_root()`.
+    pub(crate) fn end_focus_advance(&mut self, host: &mut impl InputHost, now: Instant) {
+        if !self.focus_advance_active {
+            return;
+        }
+        self.focus_advance_active = false;
+        for (frame_token, synthetic) in self.focus_advance_held_acks.drain(..) {
+            host.post_input_ack(frame_token, synthetic);
+        }
+        let queued = std::mem::take(&mut self.focus_advance_queue);
+        if host.is_main_crashed() {
+            drain_queued_as_acked(host, queued);
+        } else {
+            self.replay_queued(host, queued, now);
+        }
+    }
+
     /// Total events currently in flight across all local roots plus any events
-    /// queued behind an unresolved `ASK` round-trip.
+    /// queued behind an unresolved `ASK` round-trip or `AdvanceFocus` handoff.
     pub(crate) fn input_in_flight(&self) -> u32 {
         let dispatched: usize = self
             .in_flight
             .values()
             .fold(0usize, |acc, q| acc.saturating_add(q.len()));
-        let queued = self.pending_ask.as_ref().map_or(0usize, |ask| {
+        let queued_ask = self.pending_ask.as_ref().map_or(0usize, |ask| {
             ask.events
                 .iter()
                 .filter(|ev| matches!(ev, QueuedEvent::Input(_)))
                 .count()
         });
-        u32::try_from(dispatched.saturating_add(queued)).unwrap_or(u32::MAX)
+        let queued_focus = self
+            .focus_advance_queue
+            .iter()
+            .filter(|ev| matches!(ev, QueuedEvent::Input(_)))
+            .count();
+        let active_focus = self
+            .focus_advance_held_acks
+            .len()
+            .max(usize::from(self.focus_advance_active));
+        u32::try_from(
+            dispatched
+                .saturating_add(queued_ask)
+                .saturating_add(queued_focus)
+                .saturating_add(active_focus),
+        )
+        .unwrap_or(u32::MAX)
     }
 
     /// Current cursor to display for this tab: the captured local root's
@@ -243,6 +306,11 @@ impl InputRouter {
             ask.events.push_back(QueuedEvent::Input(event));
             return;
         }
+        if self.focus_advance_active {
+            self.focus_advance_queue
+                .push_back(QueuedEvent::Input(event));
+            return;
+        }
         self.route_event(host, event, now);
     }
 
@@ -256,6 +324,16 @@ impl InputRouter {
         if let Some(ask) = &mut self.pending_ask {
             if !matches!(ask.events.back(), Some(QueuedEvent::SyntheticLeave)) {
                 ask.events.push_back(QueuedEvent::SyntheticLeave);
+            }
+            return;
+        }
+        if self.focus_advance_active {
+            if !matches!(
+                self.focus_advance_queue.back(),
+                Some(QueuedEvent::SyntheticLeave)
+            ) {
+                self.focus_advance_queue
+                    .push_back(QueuedEvent::SyntheticLeave);
             }
             return;
         }
@@ -402,6 +480,7 @@ impl InputRouter {
         sender_root: LocalFrameToken,
         frame_token: Option<u64>,
         wheel_outcome: Option<WheelScrollOutcome>,
+        key_scroll: Option<KeyScrollBubble>,
     ) {
         let entry = match self.in_flight.get_mut(&sender_root) {
             Some(queue) => {
@@ -417,32 +496,74 @@ impl InputRouter {
             // Unsolicited ack from a renderer with nothing in flight: ignore.
             return;
         };
-        if !host.is_main_crashed()
-            && let Some(ctx) = entry.bubble
-            && let Some(WheelScrollOutcome::Unconsumed { remaining }) = wheel_outcome
-            && let Some(clean_delta) = sanitize_bubbled_remaining(remaining, ctx.remaining_budget)
-            && let Some(parent_root) = host.parent_local_root(sender_root)
-            && let Some(parent_pt) = self.tab_point_in_local_root(host, parent_root, ctx.tab_point)
-        {
-            self.send_tracked(
-                host,
-                parent_root,
-                InputEvent::BubbledScroll {
-                    x: parent_pt.x,
-                    y: parent_pt.y,
-                    delta: clean_delta,
-                },
-                entry.synthetic,
-                Some(BubbleContext {
-                    tab_point: ctx.tab_point,
-                    remaining_budget: clean_delta,
-                }),
-            );
-            return;
+        if !host.is_main_crashed() {
+            match entry.bubble {
+                Some(BubbleContext::Wheel {
+                    tab_point,
+                    remaining_budget,
+                }) => {
+                    if let Some(WheelScrollOutcome::Unconsumed { remaining }) = wheel_outcome
+                        && let Some(clean_delta) =
+                            sanitize_bubbled_remaining(remaining, remaining_budget)
+                        && let Some(parent_root) = host.parent_local_root(sender_root)
+                        && let Some(parent_pt) =
+                            self.tab_point_in_local_root(host, parent_root, tab_point)
+                    {
+                        self.send_tracked(
+                            host,
+                            parent_root,
+                            InputEvent::BubbledScroll {
+                                x: parent_pt.x,
+                                y: parent_pt.y,
+                                delta: clean_delta,
+                            },
+                            entry.synthetic,
+                            Some(BubbleContext::Wheel {
+                                tab_point,
+                                remaining_budget: clean_delta,
+                            }),
+                        );
+                        return;
+                    }
+                }
+                Some(BubbleContext::KeyScroll {
+                    expected_key,
+                    expected_shift,
+                }) => {
+                    if let Some(bubble) = key_scroll
+                        && bubble.key == expected_key
+                        && bubble.shift == expected_shift
+                        && let Some((parent_root, source)) =
+                            host.parent_local_root_and_proxy(sender_root)
+                    {
+                        self.send_tracked(
+                            host,
+                            parent_root,
+                            InputEvent::BubbledKeyScroll {
+                                source,
+                                key: expected_key,
+                                shift: expected_shift,
+                            },
+                            entry.synthetic,
+                            Some(BubbleContext::KeyScroll {
+                                expected_key,
+                                expected_shift,
+                            }),
+                        );
+                        return;
+                    }
+                }
+                None => {}
+            }
         }
         let main_frame_token = (sender_root == host.main_local_root())
             .then_some(frame_token)
             .flatten();
+        if self.focus_advance_active {
+            self.focus_advance_held_acks
+                .push((main_frame_token, entry.synthetic));
+            return;
+        }
         host.post_input_ack(main_frame_token, entry.synthetic);
     }
 
@@ -486,7 +607,11 @@ impl InputRouter {
         self.cursor.remove(dead);
         if let Some(queue) = self.in_flight.remove(&dead) {
             for entry in queue {
-                host.post_input_ack(None, entry.synthetic);
+                if self.focus_advance_active {
+                    self.focus_advance_held_acks.push((None, entry.synthetic));
+                } else {
+                    host.post_input_ack(None, entry.synthetic);
+                }
             }
         }
         if self
@@ -512,6 +637,10 @@ impl InputRouter {
         self.mouse_capture = None;
         self.hovered_target = None;
         self.cursor.clear();
+        self.focus_advance_active = false;
+        for (frame_token, synthetic) in self.focus_advance_held_acks.drain(..) {
+            host.post_input_ack(frame_token, synthetic);
+        }
         let drained: Vec<InFlightEvent> = self
             .in_flight
             .drain()
@@ -523,6 +652,8 @@ impl InputRouter {
         if let Some(ask) = self.pending_ask.take() {
             drain_queued_as_acked(host, ask.events);
         }
+        let queued = std::mem::take(&mut self.focus_advance_queue);
+        drain_queued_as_acked(host, queued);
     }
 
     fn next_request_id(&mut self) -> u64 {
@@ -570,12 +701,20 @@ impl InputRouter {
     fn route_event(&mut self, host: &mut impl InputHost, event: InputEvent, now: Instant) {
         let main_root = host.main_local_root();
         match &event {
-            InputEvent::Key(_) => {
+            InputEvent::Key(key) => {
+                let shortcut = key.modifiers.ctrl || key.modifiers.alt || key.modifiers.meta;
+                let bubble = (key.down && !shortcut)
+                    .then(|| KeyScrollKey::from_dom_key(&key.key))
+                    .flatten()
+                    .map(|expected_key| BubbleContext::KeyScroll {
+                        expected_key,
+                        expected_shift: key.modifiers.shift,
+                    });
                 let target = host.focused_local_root();
-                self.send_tracked(host, target, event, false, None);
+                self.send_tracked(host, target, event, false, bubble);
                 return;
             }
-            InputEvent::BubbledScroll { .. } => {
+            InputEvent::BubbledScroll { .. } | InputEvent::BubbledKeyScroll { .. } => {
                 self.send_tracked(host, main_root, event, false, None);
                 return;
             }
@@ -676,7 +815,7 @@ impl InputRouter {
                     if raw.y.is_finite() { raw.y } else { 0.0 },
                 );
                 (budget.x.abs() > SCROLL_EPSILON || budget.y.abs() > SCROLL_EPSILON).then_some(
-                    BubbleContext {
+                    BubbleContext::Wheel {
                         tab_point: PointF::new(x, y),
                         remaining_budget: budget,
                     },
@@ -686,6 +825,7 @@ impl InputRouter {
             | InputEvent::MouseDown { .. }
             | InputEvent::MouseUp { .. }
             | InputEvent::BubbledScroll { .. }
+            | InputEvent::BubbledKeyScroll { .. }
             | InputEvent::MouseLeave
             | InputEvent::Key(_) => None,
         };
@@ -710,6 +850,7 @@ impl InputRouter {
             }
             InputEvent::MouseWheel { .. }
             | InputEvent::BubbledScroll { .. }
+            | InputEvent::BubbledKeyScroll { .. }
             | InputEvent::MouseLeave
             | InputEvent::Key(_) => {}
         }
@@ -797,7 +938,7 @@ fn event_point(event: &InputEvent) -> Option<PointF> {
         | InputEvent::MouseUp { x, y, .. }
         | InputEvent::MouseWheel { x, y, .. }
         | InputEvent::BubbledScroll { x, y, .. } => Some(PointF::new(x, y)),
-        InputEvent::MouseLeave | InputEvent::Key(_) => None,
+        InputEvent::MouseLeave | InputEvent::Key(_) | InputEvent::BubbledKeyScroll { .. } => None,
     }
 }
 
@@ -856,7 +997,9 @@ fn with_point(event: InputEvent, pt: PointF) -> InputEvent {
             y: pt.y,
             delta,
         },
-        other @ (InputEvent::MouseLeave | InputEvent::Key(_)) => other,
+        other @ (InputEvent::MouseLeave
+        | InputEvent::Key(_)
+        | InputEvent::BubbledKeyScroll { .. }) => other,
     }
 }
 
@@ -1020,6 +1163,19 @@ mod tests {
                 .get(&child_root)
                 .copied()
                 .filter(|parent| self.live_roots.contains(parent))
+        }
+
+        fn parent_local_root_and_proxy(
+            &self,
+            child_root: LocalFrameToken,
+        ) -> Option<(LocalFrameToken, RemoteFrameToken)> {
+            let parent = self.parent_local_root(child_root)?;
+            let proxy = self
+                .remotes
+                .iter()
+                .find_map(|(&(p, tok), &c)| (p == parent && c == child_root).then_some(tok))
+                .unwrap_or(RemoteFrameToken(child_root.0));
+            Some((parent, proxy))
         }
 
         fn remote_child_local_root(
@@ -1408,7 +1564,7 @@ mod tests {
         let t0 = Instant::now();
 
         // Unsolicited ack from B is ignored.
-        router.on_input_event_ack(&mut host, ROOT_B, Some(99), None);
+        router.on_input_event_ack(&mut host, ROOT_B, Some(99), None, None);
         assert!(host.posted_acks.is_empty());
 
         // Send wheel to A and wheel to B.
@@ -1435,12 +1591,14 @@ mod tests {
             ROOT_A,
             Some(42),
             Some(WheelScrollOutcome::Consumed),
+            None,
         );
         router.on_input_event_ack(
             &mut host,
             ROOT_B,
             Some(77),
             Some(WheelScrollOutcome::Consumed),
+            None,
         );
         assert_eq!(host.posted_acks, vec![(Some(42), false), (None, false)]);
         assert_eq!(router.input_in_flight(), 1);
@@ -1712,6 +1870,7 @@ mod tests {
             Some(WheelScrollOutcome::Unconsumed {
                 remaining: PointF::new(0.0, 80.0),
             }),
+            None,
         );
         assert_eq!(
             host.sent_input,
@@ -1736,6 +1895,7 @@ mod tests {
             Some(WheelScrollOutcome::Unconsumed {
                 remaining: PointF::new(0.0, 30.0),
             }),
+            None,
         );
         assert_eq!(
             host.sent_input,
@@ -1758,6 +1918,7 @@ mod tests {
             ROOT_A,
             Some(77),
             Some(WheelScrollOutcome::Consumed),
+            None,
         );
         assert!(host.sent_input.is_empty());
         assert_eq!(router.input_in_flight(), 0);
@@ -1778,6 +1939,7 @@ mod tests {
             Some(WheelScrollOutcome::Unconsumed {
                 remaining: PointF::new(0.0, 50.0),
             }),
+            None,
         );
         host.sent_input.clear();
         router.on_input_event_ack(
@@ -1787,6 +1949,7 @@ mod tests {
             Some(WheelScrollOutcome::Unconsumed {
                 remaining: PointF::new(0.0, 100.0),
             }),
+            None,
         );
         assert_eq!(
             host.sent_input,
@@ -1822,6 +1985,7 @@ mod tests {
             ROOT_B,
             Some(1),
             Some(WheelScrollOutcome::Consumed),
+            None,
         );
         assert!(host.sent_input.is_empty());
         assert_eq!(host.posted_acks, vec![(None, false)]);
@@ -1842,6 +2006,7 @@ mod tests {
             Some(WheelScrollOutcome::Unconsumed {
                 remaining: PointF::new(500.0, 9999.0),
             }),
+            None,
         );
         assert_eq!(
             host.sent_input,
@@ -1859,6 +2024,7 @@ mod tests {
             ROOT_A,
             Some(5),
             Some(WheelScrollOutcome::Consumed),
+            None,
         );
         assert_eq!(host.posted_acks, vec![(Some(5), false)]);
 
@@ -1881,6 +2047,7 @@ mod tests {
                 ROOT_B,
                 None,
                 Some(WheelScrollOutcome::Unconsumed { remaining: bad }),
+                None,
             );
             assert!(
                 host.sent_input.is_empty(),
@@ -1906,6 +2073,7 @@ mod tests {
             Some(WheelScrollOutcome::Unconsumed {
                 remaining: PointF::new(0.0, -250.0),
             }),
+            None,
         );
         assert_eq!(
             host.sent_input,
@@ -1966,6 +2134,7 @@ mod tests {
             Some(WheelScrollOutcome::Unconsumed {
                 remaining: PointF::new(0.0, 80.0),
             }),
+            None,
         );
         assert_eq!(router.input_in_flight(), 1);
         assert!(host.posted_acks.is_empty());
@@ -1998,7 +2167,7 @@ mod tests {
         router.forward_input_event(&mut host, key_a.clone(), t0);
         assert_eq!(host.sent_input, vec![(ROOT_A, key_a.clone())]);
         assert_eq!(router.input_in_flight(), 1);
-        router.on_input_event_ack(&mut host, ROOT_A, Some(1), None);
+        router.on_input_event_ack(&mut host, ROOT_A, Some(1), None, None);
         assert_eq!(router.input_in_flight(), 0);
         assert_eq!(host.posted_acks, vec![(Some(1), false)]);
 
@@ -2009,7 +2178,7 @@ mod tests {
         router.forward_input_event(&mut host, key_a.clone(), t0);
         assert_eq!(host.sent_input, vec![(ROOT_B, key_a.clone())]);
         assert_eq!(router.input_in_flight(), 1);
-        router.on_input_event_ack(&mut host, ROOT_B, Some(9), None);
+        router.on_input_event_ack(&mut host, ROOT_B, Some(9), None, None);
         assert_eq!(router.input_in_flight(), 0);
         assert_eq!(host.posted_acks, vec![(None, false)]);
 
@@ -2020,5 +2189,185 @@ mod tests {
         router.on_local_root_gone(&mut host, ROOT_B, t0);
         router.forward_input_event(&mut host, key_a.clone(), t0);
         assert_eq!(host.sent_input, vec![(ROOT_A, key_a)]);
+    }
+
+    #[test]
+    fn key_scroll_bubbling_validation_and_focus_advance_queue_synchronization() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_root(ROOT_C, SINK_C);
+        host.set_parent(ROOT_B, ROOT_A);
+        host.set_parent(ROOT_C, ROOT_B);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        host.add_remote(ROOT_B, REMOTE_C, ROOT_C);
+        host.set_focused_root(ROOT_C);
+        let mut router = InputRouter::default();
+        let t0 = Instant::now();
+
+        let make_key = |down: bool, key: &str, modifiers: Modifiers| {
+            InputEvent::Key(protocol::input::KeyboardEvent {
+                down,
+                key: key.to_owned(),
+                code: String::new(),
+                text: String::new(),
+                location: 0,
+                key_code: 0,
+                repeat: false,
+                modifiers,
+            })
+        };
+
+        // 1. Multi-hop C -> B -> A BubbledKeyScroll carries exact RemoteFrameToken
+        //    sources and keeps input_in_flight == 1 until A consumes.
+        router.forward_input_event(&mut host, make_key(true, "ArrowDown", Modifiers::NONE), t0);
+        assert_eq!(host.sent_input.len(), 1);
+        assert_eq!(host.sent_input[0].0, ROOT_C);
+        assert_eq!(router.input_in_flight(), 1);
+
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_C,
+            Some(10),
+            None,
+            Some(KeyScrollBubble {
+                key: KeyScrollKey::ArrowDown,
+                shift: false,
+            }),
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_B,
+                InputEvent::BubbledKeyScroll {
+                    source: REMOTE_C,
+                    key: KeyScrollKey::ArrowDown,
+                    shift: false,
+                }
+            )]
+        );
+        assert_eq!(router.input_in_flight(), 1);
+        assert!(host.posted_acks.is_empty());
+
+        host.sent_input.clear();
+        router.on_input_event_ack(
+            &mut host,
+            ROOT_B,
+            Some(20),
+            None,
+            Some(KeyScrollBubble {
+                key: KeyScrollKey::ArrowDown,
+                shift: false,
+            }),
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(
+                ROOT_A,
+                InputEvent::BubbledKeyScroll {
+                    source: REMOTE_B,
+                    key: KeyScrollKey::ArrowDown,
+                    shift: false,
+                }
+            )]
+        );
+        assert_eq!(router.input_in_flight(), 1);
+        assert!(host.posted_acks.is_empty());
+
+        host.sent_input.clear();
+        router.on_input_event_ack(&mut host, ROOT_A, Some(55), None, None);
+        assert!(host.sent_input.is_empty());
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(host.posted_acks, vec![(Some(55), false)]);
+
+        // 2. Malicious/forged KeyScrollBubble rejected (wrong key, wrong shift, keyup, Ctrl, non-scroll).
+        for (ev, forged) in [
+            (
+                make_key(true, "ArrowDown", Modifiers::NONE),
+                KeyScrollBubble {
+                    key: KeyScrollKey::ArrowUp,
+                    shift: false,
+                },
+            ),
+            (
+                make_key(true, " ", Modifiers::NONE),
+                KeyScrollBubble {
+                    key: KeyScrollKey::Space,
+                    shift: true,
+                },
+            ),
+            (
+                make_key(false, "ArrowDown", Modifiers::NONE),
+                KeyScrollBubble {
+                    key: KeyScrollKey::ArrowDown,
+                    shift: false,
+                },
+            ),
+            (
+                make_key(
+                    true,
+                    "ArrowDown",
+                    Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    },
+                ),
+                KeyScrollBubble {
+                    key: KeyScrollKey::ArrowDown,
+                    shift: false,
+                },
+            ),
+            (
+                make_key(true, "a", Modifiers::NONE),
+                KeyScrollBubble {
+                    key: KeyScrollKey::PageDown,
+                    shift: false,
+                },
+            ),
+        ] {
+            host.sent_input.clear();
+            host.posted_acks.clear();
+            router.forward_input_event(&mut host, ev, t0);
+            host.sent_input.clear();
+            router.on_input_event_ack(&mut host, ROOT_C, None, None, Some(forged));
+            assert!(
+                host.sent_input.is_empty(),
+                "forged KeyScrollBubble {forged:?} must never bubble to parent"
+            );
+            assert_eq!(host.posted_acks, vec![(None, false)]);
+            assert_eq!(router.input_in_flight(), 0);
+        }
+
+        // 3. Focus advance queue holds acks, keeps input_in_flight > 0, and
+        //    replays queued keys to the NEW focused_local_root after handoff.
+        host.set_focused_root(ROOT_A);
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        router.forward_input_event(&mut host, make_key(true, "Tab", Modifiers::NONE), t0);
+        assert_eq!(host.sent_input.len(), 1);
+        assert_eq!(host.sent_input[0].0, ROOT_A);
+        host.sent_input.clear();
+
+        router.begin_focus_advance();
+        // Ack for Tab arrives while handoff is still in progress: held!
+        router.on_input_event_ack(&mut host, ROOT_A, Some(100), None, None);
+        assert!(host.posted_acks.is_empty());
+        assert!(router.input_in_flight() > 0);
+
+        // User/automation immediately types "x" before handoff completes: queued, NOT sent to ROOT_A!
+        let key_x = make_key(true, "x", Modifiers::NONE);
+        router.forward_input_event(&mut host, key_x.clone(), t0);
+        assert!(host.sent_input.is_empty());
+        assert!(router.input_in_flight() >= 2);
+
+        // Handoff settles on ROOT_B: Tab ack releases and queued "x" routes directly to ROOT_B!
+        host.set_focused_root(ROOT_B);
+        router.end_focus_advance(&mut host, t0);
+        assert_eq!(host.posted_acks, vec![(Some(100), false)]);
+        assert_eq!(host.sent_input, vec![(ROOT_B, key_x)]);
+        assert_eq!(router.input_in_flight(), 1);
+        router.on_input_event_ack(&mut host, ROOT_B, Some(7), None, None);
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(host.posted_acks, vec![(Some(100), false), (None, false)]);
     }
 }

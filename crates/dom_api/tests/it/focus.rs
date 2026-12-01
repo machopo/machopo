@@ -33,6 +33,7 @@ struct Page {
     plain: Rc<NodeRoot>,
     window: elise::Persistent<dom::Window>,
     window_object: Rc<ObjectRoot>,
+    layout_log: crate::geometry::Log,
     /// Last: fields drop in order, and the roots above go before its heap.
     dom: TestDom,
 }
@@ -41,7 +42,7 @@ struct Page {
 /// `focused`, the focus events listened to at the document (capturing:
 /// `focus` and `blur` don't bubble) and the window.
 fn focus_page(focused: bool) -> Page {
-    let (mut dom, nodes, _) = page(false, &["div", "div", "a", "div"]);
+    let (mut dom, nodes, layout_log) = page(false, &["div", "div", "a", "div"]);
     let [document, _, body, a, b, link, plain] = nodes.as_slice() else {
         unreachable!()
     };
@@ -90,6 +91,7 @@ fn focus_page(focused: bool) -> Page {
         plain: plain.clone(),
         window,
         window_object,
+        layout_log,
     }
 }
 
@@ -1455,4 +1457,237 @@ fn focused_frame_three_state_remote_and_elsewhere() {
             .read(|cx| cx.is_focused_frame_document(page.document.get(cx.gc)))
     );
     assert!(events(&page).is_empty());
+}
+
+/// Remote `<iframe>` sequential Tab navigation (`navigation_order`, deferred
+/// blur on `AdvanceIntoRemote`, positive/negative `tabindex`, hidden remote
+/// iframe skip, `advance_focus_from_{parent,child}`) and unconsumed / bubbled
+/// keyboard scrolling (`KeyResult::UnconsumedScroll`, `handle_bubbled_key_scroll`).
+#[test]
+fn remote_iframe_tab_navigation_and_bubbled_key_scroll() {
+    let mut page = focus_page(true);
+    let (wrapper, f_vis, f_neg, f_hidden, after, f_pos) = page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let body = page.body.get(cx.gc);
+
+        // Visible remote iframe with default tabindex=0 inside a wrapper div,
+        // placed after `a` and `link`.
+        let wrapper = cx.create_element(doc, dom::QualName::html("div"));
+        let f_vis = cx.create_element(doc, dom::QualName::html("iframe"));
+        cx.set_remote_frame(f_vis, true);
+        cx.append_child(wrapper, f_vis).unwrap();
+        cx.append_child(body, wrapper).unwrap();
+
+        // Negative tabindex remote iframe must be excluded from Tab order.
+        let f_neg = cx.create_element(doc, dom::QualName::html("iframe"));
+        cx.set_attribute(f_neg, "tabindex", "-1");
+        cx.set_remote_frame(f_neg, true);
+        cx.append_child(body, f_neg).unwrap();
+
+        // Hidden remote iframe (no layout box) must be skipped without handoff.
+        let f_hidden = cx.create_element(doc, dom::QualName::html("iframe"));
+        cx.set_remote_frame(f_hidden, true);
+        cx.append_child(body, f_hidden).unwrap();
+
+        // Focusable element after the remote iframes.
+        let after = cx.create_element(doc, dom::QualName::html("div"));
+        cx.set_attribute(after, "tabindex", "0");
+        cx.append_child(body, after).unwrap();
+
+        // Remote iframe with positive tabindex=1 goes before tabindex=0 elements
+        // even though it is last in tree order.
+        let f_pos = cx.create_element(doc, dom::QualName::html("iframe"));
+        cx.set_attribute(f_pos, "tabindex", "1");
+        cx.set_remote_frame(f_pos, true);
+        cx.append_child(body, f_pos).unwrap();
+
+        (
+            Rc::new(cx.root(wrapper)),
+            Rc::new(cx.root(f_vis)),
+            Rc::new(cx.root(f_neg)),
+            Rc::new(cx.root(f_hidden)),
+            Rc::new(cx.root(after)),
+            Rc::new(cx.root(f_pos)),
+        )
+    });
+    let f_pos_id = id(&page.dom, &f_pos);
+    let f_vis_id = id(&page.dom, &f_vis);
+    let f_neg_id = id(&page.dom, &f_neg);
+    let after_id = id(&page.dom, &after);
+    let wrapper_id = id(&page.dom, &wrapper);
+    let doc_id = id(&page.dom, &page.document);
+    let body_id = id(&page.dom, &page.body);
+    let html_id = page
+        .dom
+        .read(|cx| cx.node_id(cx.first_child(page.document.get(cx.gc)).unwrap()));
+    fake(&page.dom, |fake| {
+        fake.boxes
+            .insert(f_pos_id, crate::geometry::block_box(f_pos_id));
+        fake.boxes
+            .insert(f_vis_id, crate::geometry::block_box(f_vis_id));
+        fake.boxes
+            .insert(f_neg_id, crate::geometry::block_box(f_neg_id));
+        fake.boxes
+            .insert(after_id, crate::geometry::block_box(after_id));
+        // `f_hidden` intentionally has no box!
+    });
+    let _ = f_hidden;
+
+    // 1. `advance_focus_from_parent(false)` starts at `f_pos` (tabindex=1).
+    let top = page.document.clone();
+    assert_eq!(
+        with_host(&page.dom, |host| {
+            dom_api::advance_focus_from_parent(host, &top, false)
+        }),
+        dom_api::AdvanceOutcome::RemoteFrame(f_pos_id)
+    );
+    // Continuing past `f_pos` lands on `a` (first tabindex=0 element).
+    assert_eq!(
+        with_host(&page.dom, |host| {
+            dom_api::advance_focus_from_child(host, &top, &f_pos, false)
+        }),
+        dom_api::AdvanceOutcome::Landed
+    );
+    assert!(page.dom.read(|cx| {
+        cx.focused_element(page.document.get(cx.gc))
+            .is_some_and(|el| elise::Gc::ptr_eq(el, page.a.get(cx.gc)))
+    }));
+    // Tab from `a` lands on `link`.
+    let mut handler = dom_api::EventHandler::default();
+    assert_eq!(
+        press(&mut page, &mut handler, "Tab", 0),
+        dom_api::KeyResult::Done
+    );
+    assert!(page.dom.read(|cx| {
+        cx.focused_element(page.document.get(cx.gc))
+            .is_some_and(|el| elise::Gc::ptr_eq(el, page.link.get(cx.gc)))
+    }));
+    events(&page);
+
+    // 2. Pressing Tab from `link` reaches `f_vis` WITHOUT blurring `link` eagerly.
+    assert_eq!(
+        press(&mut page, &mut handler, "Tab", 0),
+        dom_api::KeyResult::AdvanceIntoRemote {
+            owner: f_vis_id,
+            reverse: false,
+        }
+    );
+    assert!(
+        events(&page).is_empty(),
+        "deferred blur must not fire blur before target frame lands"
+    );
+    assert!(page.dom.read(|cx| {
+        cx.focused_element(page.document.get(cx.gc))
+            .is_some_and(|el| elise::Gc::ptr_eq(el, page.link.get(cx.gc)))
+    }));
+
+    // 3. Resuming past `f_vis` skips `f_neg` (tabindex=-1) and `f_hidden` (no box),
+    //    landing on `after`.
+    assert_eq!(
+        with_host(&page.dom, |host| {
+            dom_api::advance_focus_from_child(host, &top, &f_vis, false)
+        }),
+        dom_api::AdvanceOutcome::Landed
+    );
+    assert!(page.dom.read(|cx| {
+        cx.focused_element(page.document.get(cx.gc))
+            .is_some_and(|el| elise::Gc::ptr_eq(el, after.get(cx.gc)))
+    }));
+
+    // 4. Reverse (`Shift+Tab`) from `after` reaches `f_vis`, and resuming before `f_vis`
+    //    lands on `link`.
+    assert_eq!(
+        press(&mut page, &mut handler, "Tab", dom::modifiers::SHIFT),
+        dom_api::KeyResult::AdvanceIntoRemote {
+            owner: f_vis_id,
+            reverse: true,
+        }
+    );
+    assert_eq!(
+        with_host(&page.dom, |host| {
+            dom_api::advance_focus_from_child(host, &top, &f_vis, true)
+        }),
+        dom_api::AdvanceOutcome::Landed
+    );
+    assert!(page.dom.read(|cx| {
+        cx.focused_element(page.document.get(cx.gc))
+            .is_some_and(|el| elise::Gc::ptr_eq(el, page.link.get(cx.gc)))
+    }));
+    // Resuming before `f_pos` exits cleanly.
+    assert_eq!(
+        with_host(&page.dom, |host| {
+            dom_api::advance_focus_from_child(host, &top, &f_pos, true)
+        }),
+        dom_api::AdvanceOutcome::Exited
+    );
+
+    // 5. Unconsumed keyboard scroll returns `KeyResult::UnconsumedScroll` only when
+    //    layout did not move and the key was not canceled or modified by Ctrl.
+    fake(&page.dom, |fake| fake.key_scrolls = false);
+    assert_eq!(
+        press(&mut page, &mut handler, "ArrowDown", 0),
+        dom_api::KeyResult::UnconsumedScroll {
+            key: dom_api::KeyScrollKey::ArrowDown,
+            shift: false,
+        }
+    );
+    assert_eq!(
+        press(&mut page, &mut handler, " ", dom::modifiers::SHIFT),
+        dom_api::KeyResult::UnconsumedScroll {
+            key: dom_api::KeyScrollKey::Space,
+            shift: true,
+        }
+    );
+    assert_eq!(
+        press(&mut page, &mut handler, "ArrowDown", dom::modifiers::CTRL),
+        dom_api::KeyResult::Done
+    );
+    fake(&page.dom, |fake| fake.key_scrolls = true);
+    assert_eq!(
+        press(&mut page, &mut handler, "ArrowDown", 0),
+        dom_api::KeyResult::Done
+    );
+
+    // 6. `handle_bubbled_key_scroll` starts from the remote `<iframe>` owner,
+    //    walks through enclosing `wrapper`, and never dispatches DOM `keydown`.
+    listen(
+        &mut page.dom,
+        This::Node(page.document.clone()),
+        "keydown",
+        42,
+        false,
+    );
+    page.dom.1.log.borrow_mut().clear();
+    page.layout_log.borrow_mut().clear();
+    fake(&page.dom, |fake| fake.key_scrolls = true);
+    let moved = with_host(&page.dom, |host| {
+        dom_api::handle_bubbled_key_scroll(
+            host,
+            &top,
+            &f_vis,
+            dom_api::KeyScrollKey::PageDown,
+            false,
+        )
+    });
+    assert!(moved);
+    assert!(
+        page.dom.1.log.borrow().is_empty(),
+        "bubbled key scroll must not dispatch ancestor DOM keydown"
+    );
+    let expected_chain = [
+        f_vis_id.get(),
+        wrapper_id.get(),
+        body_id.get(),
+        html_id.get(),
+        doc_id.get(),
+    ]
+    .map(|n| n.to_string())
+    .join(",");
+    assert_eq!(
+        page.layout_log.borrow().as_slice(),
+        &[
+            "layout".to_owned(),
+            format!("key PageDown false {expected_chain}")
+        ]
+    );
 }

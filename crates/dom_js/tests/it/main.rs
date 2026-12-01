@@ -220,7 +220,7 @@ impl TestEngine {
             .handle_wheel(input)
     }
 
-    pub(crate) fn handle_key(&mut self, input: &dom_api::KeyInput) -> dom_api::KeyResult {
+    pub(crate) fn handle_key(&mut self, input: &dom_api::KeyInput) -> dom_api::EngineKeyResult {
         dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
             .expect("local root")
             .handle_key(input)
@@ -229,7 +229,7 @@ impl TestEngine {
     pub(crate) fn set_initial_focus(&mut self, reverse: bool) {
         dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
             .expect("local root")
-            .set_initial_focus(reverse);
+            .advance_focus(dom_api::AdvanceFocusFrom::Parent, reverse);
     }
 
     pub(crate) fn popup_menu_closed(&mut self, select: dom::NodeId, result: dom_api::PopupResult) {

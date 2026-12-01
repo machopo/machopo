@@ -9,10 +9,37 @@ use std::time::Instant;
 use dom::{Dom, NodeId, NodeRoot};
 
 use crate::{
-    DocumentReadiness, FrameLayout, KeyInput, KeyResult, MouseInput, ParserHost,
-    WebDriverActionError, WebDriverAnswer, WebDriverQuery, WebDriverQueryError,
-    WebDriverScriptError, WebDriverValue, WheelInput,
+    DocumentReadiness, FrameLayout, KeyInput, MouseInput, ParserHost, WebDriverActionError,
+    WebDriverAnswer, WebDriverQuery, WebDriverQueryError, WebDriverScriptError, WebDriverValue,
+    WheelInput,
 };
+
+/// Result of handling a key event at the engine / local-root boundary, with
+/// any remote `<iframe>` target already resolved to its [`crate::RemoteFrameToken`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineKeyResult {
+    Done,
+    TakeFocus {
+        reverse: bool,
+    },
+    AdvanceIntoRemote {
+        remote: crate::RemoteFrameToken,
+        reverse: bool,
+    },
+    UnconsumedScroll {
+        key: crate::KeyScrollKey,
+        shift: bool,
+    },
+}
+
+/// Result of browser-driven sequential focus navigation (`RendererMsg::AdvanceFocus`)
+/// on a local root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceFocusResult {
+    Landed,
+    RemoteFrame(crate::RemoteFrameToken),
+    Exited,
+}
 
 /// A `console` message for the host to print: its text, and the script and
 /// line it came from (empty and 0 when unknown).
@@ -621,13 +648,29 @@ impl<'a> EngineLocalRoot<'a> {
     }
 
     /// Key input on this local root's subtree.
-    pub fn handle_key(&mut self, input: &KeyInput) -> KeyResult {
+    pub fn handle_key(&mut self, input: &KeyInput) -> EngineKeyResult {
         self.engine.local_root_handle_key(self.root, input)
     }
 
-    /// Tab from the browser's toolbar into this local root.
-    pub fn set_initial_focus(&mut self, reverse: bool) {
-        self.engine.local_root_set_initial_focus(self.root, reverse);
+    /// Unconsumed keyboard scroll bubbled from a cross-process child `<iframe>`.
+    pub fn handle_bubbled_key_scroll(
+        &mut self,
+        source: crate::RemoteFrameToken,
+        key: crate::KeyScrollKey,
+        shift: bool,
+    ) -> bool {
+        self.engine
+            .local_root_handle_bubbled_key_scroll(self.root, source, key, shift)
+    }
+
+    /// Browser-driven sequential focus traversal (`RendererMsg::AdvanceFocus`).
+    pub fn advance_focus(
+        &mut self,
+        from: crate::AdvanceFocusFrom,
+        reverse: bool,
+    ) -> AdvanceFocusResult {
+        self.engine
+            .local_root_advance_focus(self.root, from, reverse)
     }
 
     /// Updates how the tab's authoritative focused frame relates to this local
@@ -1182,11 +1225,31 @@ pub trait ScriptEngine: ParserHost {
     /// A key going down or up on local root `root`'s document
     /// (`EventHandler::handle_key`), then a microtask checkpoint: what it
     /// left the host to do.
-    fn local_root_handle_key(&mut self, root: crate::FrameId, input: &KeyInput) -> KeyResult;
+    fn local_root_handle_key(&mut self, root: crate::FrameId, input: &KeyInput) -> EngineKeyResult;
 
-    /// Tab from the browser's toolbar into local root `root`
-    /// (`set_initial_focus`), then a microtask checkpoint.
-    fn local_root_set_initial_focus(&mut self, root: crate::FrameId, reverse: bool);
+    /// Unconsumed keyboard scroll bubbled from the cross-process child
+    /// `<iframe>` identified by `source` in local root `root`. Returns whether
+    /// anything scrolled. Defaults to `false`.
+    fn local_root_handle_bubbled_key_scroll(
+        &mut self,
+        root: crate::FrameId,
+        source: crate::RemoteFrameToken,
+        key: crate::KeyScrollKey,
+        shift: bool,
+    ) -> bool {
+        let _ = (root, source, key, shift);
+        false
+    }
+
+    /// Browser-driven sequential focus navigation into or resuming within
+    /// local root `root` (`RendererMsg::AdvanceFocus`), then a microtask
+    /// checkpoint.
+    fn local_root_advance_focus(
+        &mut self,
+        root: crate::FrameId,
+        from: crate::AdvanceFocusFrom,
+        reverse: bool,
+    ) -> AdvanceFocusResult;
 
     /// Updates how the tab's focused frame relates to local root `root`
     /// (`RendererMsg::SetFocusedFrame`), firing blur/focus events and a

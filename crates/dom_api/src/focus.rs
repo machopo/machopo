@@ -917,6 +917,23 @@ fn focusable_by_default<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool
 /// in tree order; none with a negative one. An iframe showing a document
 /// (0 without a `tabindex`) stands for that document's order (Blink's
 /// `FocusNavigation` scopes).
+/// Outcome of advancing sequential focus navigation (`Tab` / `Shift+Tab`)
+/// within a local root's document tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    /// Focus landed on a local element in this local root.
+    Landed,
+    /// Traversal reached a visible remote `<iframe>` element (`owner`): the
+    /// browser should continue traversal into that child OOPIF. The current
+    /// local focused element is deliberately left blurred only once focus
+    /// actually lands in another frame (or the browser takes focus), so
+    /// probing an empty or crashed OOPIF never causes spurious blur/focus.
+    RemoteFrame(dom::NodeId),
+    /// Traversal ran past the end (or start, if `reverse`) of this local root
+    /// without finding a focusable element or remote `<iframe>`.
+    Exited,
+}
+
 fn navigation_order<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
     let mut entries: Vec<(i32, NodeRef<'gc>)> = Vec::new();
     let mut stack: Vec<NodeRef<'gc>> =
@@ -924,7 +941,7 @@ fn navigation_order<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Vec<Nod
     stack.reverse();
     while let Some(node) = stack.pop() {
         if cx.kind(node) == NodeKind::Element {
-            let frame = cx.content_document(node).is_some();
+            let frame = cx.content_document(node).is_some() || cx.is_remote_frame(node);
             let index = tabindex(cx, node)
                 .or_else(|| (frame || focusable_by_default(cx, node)).then_some(0));
             if let Some(index) = index.filter(|&index| index >= 0) {
@@ -954,13 +971,13 @@ fn navigation_order<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Vec<Nod
 /// AdvanceFocus`): from the focused frame's focused element (with none, or
 /// one not in the order, the start, the end if `reverse`), the next
 /// element in the top-level document's order that can take the focus
-/// takes it, in its document, shown with a ring. Whether there was one: if
-/// not, the browser takes the focus back.
+/// takes it, in its document, shown with a ring; or reports a visible remote
+/// `<iframe>` to hand off to, or exits the local root.
 pub(crate) fn sequential_navigation<H: ScriptHost>(
     host: &mut H,
     document: &NodeRoot,
     reverse: bool,
-) -> bool {
+) -> AdvanceOutcome {
     let (top, from) = host.read(|cx| {
         let top = cx.top_document(document.get(cx.gc));
         let from = match cx.focused_frame_state(top) {
@@ -974,12 +991,36 @@ pub(crate) fn sequential_navigation<H: ScriptHost>(
     advance(host, &top, from.as_ref(), reverse)
 }
 
+/// `SetInitialFocus` / `AdvanceFocus(Parent)` (Blink's
+/// `WebViewImpl::SetInitialFocus`): Tab from the browser's toolbar or a parent
+/// frame enters `document`'s local root from its start (or end if `reverse`).
+pub fn advance_focus_from_parent<H: ScriptHost>(
+    host: &mut H,
+    document: &NodeRoot,
+    reverse: bool,
+) -> AdvanceOutcome {
+    let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
+    advance(host, &top, None, reverse)
+}
+
+/// `AdvanceFocus(Child(remote))`: resumes sequential focus traversal in
+/// `document`'s local root immediately after (or before if `reverse`) the
+/// remote `<iframe>` element `remote_owner`.
+pub fn advance_focus_from_child<H: ScriptHost>(
+    host: &mut H,
+    document: &NodeRoot,
+    remote_owner: &NodeRoot,
+    reverse: bool,
+) -> AdvanceOutcome {
+    let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
+    advance(host, &top, Some(remote_owner), reverse)
+}
+
 /// `SetInitialFocus` (Blink's `WebViewImpl::SetInitialFocus`): Tab from
 /// the browser's toolbar: the first element that can take the focus takes
 /// it (its last, `reverse`), as if nothing had it.
 pub fn set_initial_focus<H: ScriptHost>(host: &mut H, document: &NodeRoot, reverse: bool) -> bool {
-    let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
-    advance(host, &top, None, reverse)
+    advance_focus_from_parent(host, document, reverse) == AdvanceOutcome::Landed
 }
 
 fn advance<H: ScriptHost>(
@@ -987,8 +1028,13 @@ fn advance<H: ScriptHost>(
     document: &NodeRoot,
     from: Option<&NodeRoot>,
     reverse: bool,
-) -> bool {
-    let candidate = host.mutate(|cx| {
+) -> AdvanceOutcome {
+    enum Pick {
+        Local(NodeRoot),
+        Remote(dom::NodeId),
+        None,
+    }
+    let pick = host.mutate(|cx| {
         let mut order = navigation_order(cx, document.get(cx.gc));
         if reverse {
             order.reverse();
@@ -998,14 +1044,20 @@ fn advance<H: ScriptHost>(
             .and_then(|from| order.iter().position(|&element| Gc::ptr_eq(element, from)))
             // Past it: `index` < `order.len()`, so this is at most the length.
             .map_or(0, |index| index.saturating_add(1));
-        order[start.min(order.len())..]
+        match order[start.min(order.len())..]
             .iter()
             .copied()
             .find(|&element| is_focusable_area(cx, element))
-            .map(|element| cx.root(element))
+        {
+            Some(element) if cx.is_remote_frame(element) => Pick::Remote(cx.node_id(element)),
+            Some(element) => Pick::Local(cx.root(element)),
+            None => Pick::None,
+        }
     });
-    let Some(candidate) = candidate else {
-        return false;
+    let candidate = match pick {
+        Pick::Local(candidate) => candidate,
+        Pick::Remote(owner) => return AdvanceOutcome::RemoteFrame(owner),
+        Pick::None => return AdvanceOutcome::Exited,
     };
     // In its own document, a child frame's maybe.
     let document = host.mutate(|cx| {
@@ -1016,7 +1068,7 @@ fn advance<H: ScriptHost>(
         cx.root(document)
     });
     focusing_steps(host, &document, Some(&candidate), Some(true));
-    true
+    AdvanceOutcome::Landed
 }
 
 /// What a press of the mouse does to the focus (Blink's `MouseEventManager::

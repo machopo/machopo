@@ -1717,6 +1717,9 @@ impl BrowserView {
                                 | RendererHostMsg::InputEventAck { .. }
                                 | RendererHostMsg::IdleFrameReady { .. }
                                 | RendererHostMsg::HitTestResult { .. }
+                                | RendererHostMsg::TakeFocus { .. }
+                                | RendererHostMsg::AdvanceFocusIntoRemote { .. }
+                                | RendererHostMsg::DidAdvanceFocus { .. }
                         ) {
                             Vec::new()
                         } else if is_main_root
@@ -1791,6 +1794,7 @@ impl BrowserView {
                         RendererHostMsg::InputEventAck {
                             frame_token,
                             wheel_outcome: None,
+                            key_scroll: None,
                         },
                     )]
                 })
@@ -1802,6 +1806,17 @@ impl BrowserView {
             // Latest Viz aggregated hit-test snapshot for cross-process routing.
             ContentsEvent::HitTestRegions(regions) => {
                 self.set_hit_test_regions(regions);
+                Vec::new()
+            }
+            // Sequential focus traversal exited the entire tab's frame tree
+            // (directly from main frame or bubbled out of an OOPIF).
+            ContentsEvent::TakeFocus { reverse } => {
+                if let Some(tab) = tab {
+                    self.take_focus(tab);
+                    self.sync_ui();
+                    self.update();
+                    return vec![(tab, RendererHostMsg::TakeFocus { reverse })];
+                }
                 Vec::new()
             }
             // A navigation's (or FirstFrame / FrameTokenChanged): its commit
@@ -1923,7 +1938,6 @@ impl BrowserView {
             .contents(tab)
             .is_some_and(|contents| contents.renderer_id() == renderer);
         match msg {
-            RendererHostMsg::TakeFocus { .. } if is_main_renderer => self.take_focus(tab),
             // Only the tab shown has one, over its web view.
             RendererHostMsg::ShowPopupMenu(menu) if is_main_renderer => {
                 let anchor = self.web_view_to_window(tab, menu.bounds);

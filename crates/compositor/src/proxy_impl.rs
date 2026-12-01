@@ -65,7 +65,7 @@ impl InputAttribution {
     /// under them, as `host_impl` finds it.
     pub(crate) fn of(event: &InputEvent, host_impl: &LayerTreeHostImpl) -> Self {
         match *event {
-            InputEvent::Key(_) => Self::FocusedFrame,
+            InputEvent::Key(_) | InputEvent::BubbledKeyScroll { .. } => Self::FocusedFrame,
             InputEvent::MouseLeave | InputEvent::BubbledScroll { .. } => Self::Unknown,
             InputEvent::MouseMove { x, y, .. }
             | InputEvent::MouseDown { x, y, .. }
@@ -310,6 +310,7 @@ impl ProxyImpl {
                         let _ = to_browser.send(RendererHostMsg::InputEventAck {
                             frame_token,
                             wheel_outcome,
+                            key_scroll: None,
                         });
                     }));
                 self.break_input_acks_if_hidden();
@@ -318,6 +319,7 @@ impl ProxyImpl {
                 let _ = self.to_browser.send(RendererHostMsg::InputEventAck {
                     frame_token: None,
                     wheel_outcome,
+                    key_scroll: None,
                 });
             }
             EventDisposition::DidNotHandle { cancelable } => {

@@ -5,6 +5,8 @@
 use gfx::PointF;
 use protocol::input::{PIXELS_PER_LINE, ScrollDelta};
 
+pub use protocol::input::KeyScrollKey as Key;
+
 use crate::ScrollNode;
 
 /// How much of the port a page scrolls (Chromium's
@@ -15,39 +17,6 @@ const PAGE_FRACTION: f32 = 0.875;
 /// are [`PIXELS_PER_LINE`] each.
 pub fn wheel_scroll_delta(delta: ScrollDelta) -> PointF {
     delta.to_pixels()
-}
-
-/// A key that scrolls, when nothing else takes it (Blink's
-/// `KeyboardEventManager::DefaultKeyboardEventHandler`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    ArrowUp,
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
-    PageUp,
-    PageDown,
-    Space,
-    Home,
-    End,
-}
-
-impl Key {
-    /// The scrolling key of a DOM `key`, if it is one.
-    pub fn from_dom_key(key: &str) -> Option<Self> {
-        Some(match key {
-            "ArrowUp" => Self::ArrowUp,
-            "ArrowDown" => Self::ArrowDown,
-            "ArrowLeft" => Self::ArrowLeft,
-            "ArrowRight" => Self::ArrowRight,
-            "PageUp" => Self::PageUp,
-            "PageDown" => Self::PageDown,
-            " " => Self::Space,
-            "Home" => Self::Home,
-            "End" => Self::End,
-            _ => return None,
-        })
-    }
 }
 
 /// How far `key` scrolls `node`: a line for the arrows, a page for Page

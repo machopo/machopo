@@ -156,11 +156,11 @@ pub use document::{document_title, set_page_visible};
 pub use document_loader::DocumentLoader;
 pub use dom_api_macros::declare;
 pub use engine::{
-    ChildFrameMade, ChildNavigationAsked, ClassicScript, ConsoleMessage, ConsoleSink,
-    DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
-    DevToolsSend, DocumentLifecycle, EngineLocalRoot, EngineSettings, FetchOrigin, FrameClient,
-    LoadFrame, LoadSink, NavigationAsked, NewWindow, NewWindowAsked, OpenedPage, PageId,
-    RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, ScriptEngine, WasmScript,
+    AdvanceFocusResult, ChildFrameMade, ChildNavigationAsked, ClassicScript, ConsoleMessage,
+    ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
+    DevToolsSend, DocumentLifecycle, EngineKeyResult, EngineLocalRoot, EngineSettings, FetchOrigin,
+    FrameClient, LoadFrame, LoadSink, NavigationAsked, NewWindow, NewWindowAsked, OpenedPage,
+    PageId, RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, ScriptEngine, WasmScript,
     WorkerEngine, WorkerGlobalParams,
 };
 pub use event::cancel as cancel_event;
@@ -168,6 +168,7 @@ pub use event_target::{dispatch, fire_event};
 pub use exception::{ApiError, DomException, ExceptionName, LEGACY_CODES, legacy_code};
 pub use fetch::{FetchedResponse, did_receive_response};
 pub use focus::{
+    AdvanceOutcome, advance_focus_from_child, advance_focus_from_parent,
     flush_autofocus_candidates, focus_fixup, init_focused_frame_elsewhere,
     init_focused_frame_local, init_focused_frame_remote, set_focused_frame_elsewhere,
     set_focused_frame_local, set_focused_frame_remote, set_initial_focus, set_page_focused,
@@ -191,6 +192,7 @@ pub use image::{
 };
 pub use input::{
     EventHandler, KeyInput, KeyResult, MouseAction, MouseButton, MouseInput, WheelInput,
+    handle_bubbled_key_scroll,
 };
 pub use interfaces::{CALLBACK_INTERFACES, INTERFACES};
 pub use intersection_observer::{
@@ -211,6 +213,10 @@ pub use navigator::{InputMonitor, PendingInput};
 pub use performance::RANDOMIZED_TRIGGER_RATE;
 /// What a DevTools session has on, as an engine is given it with its attach
 /// (`DevToolsQueued::Attach`).
+/// A keyboard scrolling key shared with `protocol` and `compositor`.
+pub use protocol::input::KeyScrollKey;
+/// Where sequential focus traversal enters or resumes in a local root (`AdvanceFocus`).
+pub use protocol::renderer::AdvanceFocusFrom;
 pub use protocol::renderer::DevToolsSessionState;
 /// Which frame owns tab focus relative to a local root (`SetFocusedFrame`).
 pub use protocol::renderer::FocusedFrameTarget;

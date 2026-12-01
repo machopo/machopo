@@ -700,10 +700,16 @@ pub enum RendererMsg {
     /// updates how the tab's single authoritative focused frame relates to this
     /// local root's subtree (`Local`, `Remote` ancestor proxy, or `Elsewhere`).
     SetFocusedFrame { target: FocusedFrameTarget },
-    /// `blink.mojom.LocalFrame::SetInitialFocus`: Tab from the browser's
-    /// toolbar moved into the page: its first focusable element takes the
-    /// focus (its last, with Shift+Tab, `reverse`).
-    SetInitialFocus { reverse: bool },
+    /// `blink.mojom.LocalFrame::AdvanceFocus` / `SetInitialFocus`: sequential
+    /// focus traversal (`Tab` / `Shift+Tab`) entering this local root from
+    /// its parent/browser chrome (`Parent`) or resuming past/before a remote
+    /// child (`Child(remote)`). Answered with `RendererHostMsg::DidAdvanceFocus`
+    /// or `RendererHostMsg::AdvanceFocusIntoRemote`.
+    AdvanceFocus {
+        request_id: u64,
+        from: AdvanceFocusFrom,
+        reverse: bool,
+    },
     /// `blink.mojom.PopupMenuClient`'s `DidAcceptIndices` and `DidCancel`:
     /// the dropdown the renderer asked for (`RendererHostMsg::
     /// ShowPopupMenu`) closed, with its result.
@@ -797,6 +803,27 @@ pub enum PopupMenuResult {
     /// page and doesn't open the same list again (Blink's
     /// `WebViewImpl::HandleMouseDown`).
     Canceled { by_press: bool },
+}
+
+/// Where cross-process sequential focus navigation (`RendererMsg::AdvanceFocus`)
+/// enters or resumes in a local root (Blink's `FocusController::AdvanceFocus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdvanceFocusFrom {
+    /// Entering from the browser toolbar or a parent frame: start at the first
+    /// focusable element (or last if `reverse`).
+    Parent,
+    /// Returning from a remote child `<iframe>` represented by this token:
+    /// continue immediately after (or before if `reverse`) that `<iframe>`.
+    Child(crate::RemoteFrameToken),
+}
+
+/// Unconsumed keyboard scroll reported in [`RendererHostMsg::InputEventAck`]
+/// so the browser can bubble [`InputEvent::BubbledKeyScroll`] up to the parent
+/// local root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyScrollBubble {
+    pub key: crate::input::KeyScrollKey,
+    pub shift: bool,
 }
 
 /// Outcome of a `MouseWheel` or `BubbledScroll` event reported in
@@ -1209,6 +1236,22 @@ pub enum RendererHostMsg {
     FocusRemoteFrame {
         target: crate::RemoteFrameToken,
     },
+    /// Sequential focus traversal (`Tab` / `Shift+Tab`) reached a visible
+    /// remote `<iframe>` element (`blink.mojom.RemoteFrameHost::AdvanceFocus`).
+    /// `request_id` is `Some` when continuing a browser-driven `AdvanceFocus`,
+    /// or `None` when initiated locally by `InputEvent::Key(Tab)`.
+    AdvanceFocusIntoRemote {
+        request_id: Option<u64>,
+        remote: crate::RemoteFrameToken,
+        reverse: bool,
+    },
+    /// Response to [`RendererMsg::AdvanceFocus`]: `landed == true` when focus
+    /// landed on a local element (following `DidFocusFrame`), or `false` when
+    /// traversal ran off the end of this local root.
+    DidAdvanceFocus {
+        request_id: u64,
+        landed: bool,
+    },
     /// `HandleInputEvent`'s callback: the renderer has handled an input
     /// event. What it sent because of the event (a same-document
     /// navigation, a link to open) came before. `frame_token` is the first
@@ -1220,6 +1263,7 @@ pub enum RendererHostMsg {
     InputEventAck {
         frame_token: Option<u64>,
         wheel_outcome: Option<WheelScrollOutcome>,
+        key_scroll: Option<KeyScrollBubble>,
     },
     /// The top-level document has sticky activation, the user having
     /// acted on it or a frame in it (Chromium's

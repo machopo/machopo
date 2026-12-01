@@ -2177,9 +2177,13 @@ impl RenderThread {
                     active.set_focused_frame(target);
                 }
             }
-            RendererMsg::SetInitialFocus { reverse } => {
+            RendererMsg::AdvanceFocus {
+                request_id,
+                from,
+                reverse,
+            } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.set_initial_focus(reverse);
+                    active.advance_focus(request_id, from, reverse);
                 }
             }
             RendererMsg::PopupMenuClosed(result) => {
@@ -2786,8 +2790,13 @@ impl ActiveRoot<'_> {
         self.set_page_focused(focused)
     }
 
-    fn set_initial_focus(&mut self, reverse: bool) {
-        self.set_document_initial_focus(reverse);
+    fn advance_focus(
+        &mut self,
+        request_id: u64,
+        from: protocol::renderer::AdvanceFocusFrom,
+        reverse: bool,
+    ) {
+        self.advance_focus_in_document(request_id, from, reverse);
     }
 
     fn handle_forwarded_input(
@@ -2820,12 +2829,13 @@ impl ActiveRoot<'_> {
             let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
                 frame_token: None,
                 wheel_outcome,
+                key_scroll: None,
             });
             return;
         }
         let requests = self.widget().main_frame_requests;
         let is_move = matches!(event, InputEvent::MouseMove { .. });
-        let wheel_outcome = self.handle_input_event(event, cancelable);
+        let (wheel_outcome, key_scroll) = self.handle_input_event(event, cancelable);
         if is_move && self.root.pending_mouse_move.is_some() {
             #[expect(
                 clippy::arithmetic_side_effects,
@@ -2844,6 +2854,7 @@ impl ActiveRoot<'_> {
             let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
                 frame_token: None,
                 wheel_outcome,
+                key_scroll,
             });
             return;
         }
@@ -2854,6 +2865,7 @@ impl ActiveRoot<'_> {
                 let _ = to_browser.send(RendererHostMsg::InputEventAck {
                     frame_token,
                     wheel_outcome,
+                    key_scroll,
                 });
             }));
     }
@@ -2862,7 +2874,10 @@ impl ActiveRoot<'_> {
         &mut self,
         event: InputEvent,
         cancelable: bool,
-    ) -> Option<protocol::renderer::WheelScrollOutcome> {
+    ) -> (
+        Option<protocol::renderer::WheelScrollOutcome>,
+        Option<protocol::renderer::KeyScrollBubble>,
+    ) {
         if let InputEvent::MouseMove {
             x,
             y,
@@ -2878,16 +2893,19 @@ impl ActiveRoot<'_> {
             if !self.widget().layer_tree_host.is_visible() {
                 self.dispatch_mouse_move();
             }
-            return None;
+            return (None, None);
         }
         self.dispatch_mouse_move();
         match event {
             InputEvent::MouseWheel { .. } | InputEvent::BubbledScroll { .. } => {
-                self.handle_wheel(&event, cancelable, true)
+                (self.handle_wheel(&event, cancelable, true), None)
+            }
+            InputEvent::Key(_) | InputEvent::BubbledKeyScroll { .. } => {
+                (None, self.handle_key_or_bubbled_scroll(&event))
             }
             _ => {
                 self.handle_input(&event);
-                None
+                (None, None)
             }
         }
     }
@@ -2923,6 +2941,7 @@ impl ActiveRoot<'_> {
             let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
                 frame_token: None,
                 wheel_outcome: None,
+                key_scroll: None,
             });
         }
     }
@@ -3494,10 +3513,18 @@ mod tests {
             &mut self,
             _: dom_api::FrameId,
             _: &dom_api::KeyInput,
-        ) -> dom_api::KeyResult {
-            dom_api::KeyResult::Done
+        ) -> dom_api::EngineKeyResult {
+            dom_api::EngineKeyResult::Done
         }
-        fn local_root_set_initial_focus(&mut self, _: dom_api::FrameId, _: bool) {}
+        fn local_root_advance_focus(
+            &mut self,
+            root: dom_api::FrameId,
+            from: dom_api::AdvanceFocusFrom,
+            reverse: bool,
+        ) -> dom_api::AdvanceFocusResult {
+            self.record(format!("advance_focus:{}:{from:?}:{reverse}", root.0));
+            dom_api::AdvanceFocusResult::Exited
+        }
         fn local_root_set_focused_frame(
             &mut self,
             root: dom_api::FrameId,

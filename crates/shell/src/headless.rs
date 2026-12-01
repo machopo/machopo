@@ -390,9 +390,9 @@ fn drive(
                 ContentsEvent::IdleFrameReady { frame_token } => {
                     Event::IdleFrameReady { frame_token }
                 }
-                ContentsEvent::NavigationStarted(_) | ContentsEvent::HitTestRegions(_) => {
-                    Event::Other
-                }
+                ContentsEvent::NavigationStarted(_)
+                | ContentsEvent::HitTestRegions(_)
+                | ContentsEvent::TakeFocus { .. } => Event::Other,
                 event => Event::Navigation(Box::new(event)),
             });
         }),

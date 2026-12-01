@@ -111,8 +111,8 @@
   - `RendererHostMsg::DidAdvanceFocus { request_id: u64, landed: bool }`（當 `AdvanceFocus` 成功聚焦元素時回 `landed: true`；走到底無元素時回 `landed: false`，由 Browser 續推父端或交給 Omnibox）
 - `protocol::input`（若決定 5 採 A）：
   - `pub enum KeyScrollKey { ArrowUp, ArrowDown, ArrowLeft, ArrowRight, PageUp, PageDown, Space, Home, End }`
-  - `InputEvent::BubbledKeyScroll { key: KeyScrollKey, shift: bool }`
-  - `RendererHostMsg::InputEventAck` 擴充 `key_scroll: Option<KeyScrollBubble>`（或與 `wheel_outcome` 合併為 `ScrollBubbleOutcome`）。
+  - `InputEvent::BubbledKeyScroll { source: RemoteFrameToken, key: KeyScrollKey, shift: bool }`
+  - `RendererHostMsg::InputEventAck` 擴充 `key_scroll: Option<KeyScrollBubble>`。
 
 ### 2. Browser 端安全驗證規則
 

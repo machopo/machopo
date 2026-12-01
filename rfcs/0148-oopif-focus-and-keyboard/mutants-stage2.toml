@@ -1,0 +1,325 @@
+timeout = 300
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_security_hop_limit_and_crashed_skip"]
+
+# Order downstream -> upstream so mtime updates after restoring a mutant
+# never invalidate downstream crates needed by later mutants.
+
+# --- shell ---
+
+[[mutant]]
+name = "shell: BrowserView skips take_focus on ContentsEvent::TakeFocus"
+file = "crates/shell/src/browser_view.rs"
+from = '''            ContentsEvent::TakeFocus { reverse } => {
+                if let Some(tab) = tab {
+                    self.take_focus(tab);'''
+to = '''            ContentsEvent::TakeFocus { reverse } => {
+                if let Some(tab) = tab {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+# --- browser ---
+
+[[mutant]]
+name = "browser: MAX_FOCUS_ADVANCE_HOPS raised past cycle bound"
+file = "crates/browser/src/web_contents.rs"
+from = '''const MAX_FOCUS_ADVANCE_HOPS: u8 = 64;'''
+to = '''const MAX_FOCUS_ADVANCE_HOPS: u8 = 250;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_security_hop_limit_and_crashed_skip"]
+
+[[mutant]]
+name = "browser: AdvanceFocusIntoRemote skips retired remote token race guard"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    if self.frame_tree.is_retired_remote_token(renderer, *remote) {'''
+to = '''                    if false && self.frame_tree.is_retired_remote_token(renderer, *remote) {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_security_hop_limit_and_crashed_skip"]
+
+[[mutant]]
+name = "browser: AdvanceFocusIntoRemote skips parent ownership and local_root check"
+file = "crates/browser/src/web_contents.rs"
+from = '''                if parent_host.renderer_id() != renderer
+                    || local_root.is_some_and(|routed| routed != parent_host.local_root)
+                {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::FocusUnknownFrame,
+                    );
+                }
+                if parent_host.crashed {
+                    return;
+                }
+                let parent_local_root = parent_host.local_root;
+                let (hops, from_initial) = match *request_id {'''
+to = '''                let _ = (parent_host.renderer_id(), local_root);
+                if parent_host.crashed {
+                    return;
+                }
+                let parent_local_root = parent_host.local_root;
+                let (hops, from_initial) = match *request_id {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_security_hop_limit_and_crashed_skip"]
+
+[[mutant]]
+name = "browser: AdvanceFocusIntoRemote allows unsolicited request_id None during active handoff"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    None => {
+                        if self.pending_focus_advance.is_some() {
+                            return;
+                        }
+                        (0, false)
+                    }'''
+to = '''                    None => (0, false),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_security_hop_limit_and_crashed_skip"]
+
+[[mutant]]
+name = "browser: AdvanceFocusIntoRemote skips crashed child sad-frame bypass"
+file = "crates/browser/src/web_contents.rs"
+from = '''                if let Some(child_host) = self.frame_tree.host(node)
+                    && !child_host.crashed
+                {
+                    let child_root = child_host.local_root;
+                    self.start_or_continue_focus_advance('''
+to = '''                if let Some(child_host) = self.frame_tree.host(node) {
+                    let child_root = child_host.local_root;
+                    self.start_or_continue_focus_advance('''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_security_hop_limit_and_crashed_skip"]
+
+[[mutant]]
+name = "browser: DidAdvanceFocus skips request_id and target_root match check"
+file = "crates/browser/src/web_contents.rs"
+from = '''                if pending.request_id != *request_id || pending.target_root != sender_root {
+                    return;
+                }'''
+to = '''                let _ = (pending.request_id, *request_id, pending.target_root, sender_root);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_security_hop_limit_and_crashed_skip"]
+
+[[mutant]]
+name = "browser: TakeFocus from non-main OOPIF skips advance_focus_up_from"
+file = "crates/browser/src/web_contents.rs"
+from = '''                } else if self.pending_focus_advance.is_none() {
+                    self.advance_focus_up_from(sender_root, *reverse, 0, false);
+                }'''
+to = '''                } else if self.pending_focus_advance.is_none() {
+                    self.post(ContentsEvent::TakeFocus { reverse: *reverse });
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+[[mutant]]
+name = "browser: advance_focus_up_from drops ContentsEvent::TakeFocus at main local root"
+file = "crates/browser/src/web_contents.rs"
+from = '''            if !from_initial {
+                self.post(ContentsEvent::TakeFocus { reverse });
+            }'''
+to = '''            let _ = (from_initial, reverse);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+[[mutant]]
+name = "browser: InputRouter drops BubbleContext::KeyScroll on InputEvent::Key"
+file = "crates/browser/src/input_router.rs"
+from = '''                let target = host.focused_local_root();
+                self.send_tracked(host, target, event, false, bubble);'''
+to = '''                let _ = bubble;
+                let target = host.focused_local_root();
+                self.send_tracked(host, target, event, false, None);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "key_scroll_bubbling_validation_and_focus_advance_queue_synchronization"]
+
+[[mutant]]
+name = "browser: InputRouter ignores key.down and shortcut check for KeyScroll bubble context"
+file = "crates/browser/src/input_router.rs"
+from = '''                let bubble = (key.down && !shortcut)
+                    .then(|| KeyScrollKey::from_dom_key(&key.key))'''
+to = '''                let _ = shortcut;
+                let bubble = true
+                    .then(|| KeyScrollKey::from_dom_key(&key.key))'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "key_scroll_bubbling_validation_and_focus_advance_queue_synchronization"]
+
+[[mutant]]
+name = "browser: InputRouter skips key/shift validation on KeyScrollBubble ack"
+file = "crates/browser/src/input_router.rs"
+from = '''                    if let Some(bubble) = key_scroll
+                        && bubble.key == expected_key
+                        && bubble.shift == expected_shift
+                        && let Some((parent_root, source)) ='''
+to = '''                    if let Some(bubble) = key_scroll
+                        && (bubble.key == expected_key || true)
+                        && (bubble.shift == expected_shift || true)
+                        && let Some((parent_root, source)) ='''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "key_scroll_bubbling_validation_and_focus_advance_queue_synchronization"]
+
+[[mutant]]
+name = "browser: InputRouter skips queueing events while focus_advance_active"
+file = "crates/browser/src/input_router.rs"
+from = '''        if self.focus_advance_active {
+            self.focus_advance_queue
+                .push_back(QueuedEvent::Input(event));
+            return;
+        }'''
+to = '''        if false && self.focus_advance_active {
+            self.focus_advance_queue
+                .push_back(QueuedEvent::Input(event));
+            return;
+        }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "key_scroll_bubbling_validation_and_focus_advance_queue_synchronization"]
+
+[[mutant]]
+name = "browser: InputRouter skips holding input acks while focus_advance_active"
+file = "crates/browser/src/input_router.rs"
+from = '''        if self.focus_advance_active {
+            self.focus_advance_held_acks
+                .push((main_frame_token, entry.synthetic));
+            return;
+        }'''
+to = '''        if false && self.focus_advance_active {
+            self.focus_advance_held_acks
+                .push((main_frame_token, entry.synthetic));
+            return;
+        }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "key_scroll_bubbling_validation_and_focus_advance_queue_synchronization"]
+
+[[mutant]]
+name = "browser: FrameTree::parent_local_root_and_proxy returns None"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        Some((parent_root, proxy.token))'''
+to = '''        let _ = (parent_root, proxy);
+        None'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process"]
+
+# --- renderer ---
+
+[[mutant]]
+name = "renderer: handle_key_or_bubbled_scroll drops EngineKeyResult::AdvanceIntoRemote"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    EngineKeyResult::AdvanceIntoRemote { remote, reverse } => {
+                        let _ =
+                            self.root
+                                .to_browser
+                                .send(RendererHostMsg::AdvanceFocusIntoRemote {
+                                    request_id: None,
+                                    remote,
+                                    reverse,
+                                });
+                        None
+                    }'''
+to = '''                    EngineKeyResult::AdvanceIntoRemote { .. } => None,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+[[mutant]]
+name = "renderer: handle_key_or_bubbled_scroll drops EngineKeyResult::UnconsumedScroll"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    EngineKeyResult::UnconsumedScroll { key, shift } => {
+                        Some(KeyScrollBubble { key, shift })
+                    }'''
+to = '''                    EngineKeyResult::UnconsumedScroll { .. } => None,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process"]
+
+[[mutant]]
+name = "renderer: handle_key_or_bubbled_scroll stops bubbling unconsumed BubbledKeyScroll"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                if moved {
+                    self.request_main_frame();
+                    None
+                } else {
+                    Some(KeyScrollBubble {
+                        key: *key,
+                        shift: *shift,
+                    })
+                }'''
+to = '''                if moved {
+                    self.request_main_frame();
+                }
+                let _ = (key, shift);
+                None'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process"]
+
+[[mutant]]
+name = "renderer: advance_focus_in_document drops DidAdvanceFocus(landed: false) on Exited"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            AdvanceFocusResult::Exited => {
+                let _ = self.root.to_browser.send(RendererHostMsg::DidAdvanceFocus {
+                    request_id,
+                    landed: false,
+                });
+            }'''
+to = '''            AdvanceFocusResult::Exited => {
+                let _ = request_id;
+            }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+# --- compositor ---
+
+[[mutant]]
+name = "compositor: input_handler drops InputEvent::BubbledKeyScroll instead of routing to main thread"
+file = "crates/compositor/src/input_handler.rs"
+from = '''        | InputEvent::Key(_)
+        | InputEvent::BubbledKeyScroll { .. } => {
+            return EventDisposition::DidNotHandle { cancelable: true };
+        }'''
+to = '''        | InputEvent::Key(_) => {
+            return EventDisposition::DidNotHandle { cancelable: true };
+        }
+        InputEvent::BubbledKeyScroll { .. } => {
+            return EventDisposition::DropEvent {
+                wheel_outcome: None,
+            };
+        }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process"]
+
+# --- dom_js ---
+
+[[mutant]]
+name = "dom_js: local_root_handle_bubbled_key_scroll returns false without scrolling"
+file = "crates/dom_js/src/engine.rs"
+from = '''            moved = dom_api::handle_bubbled_key_scroll(&mut host, &document, &owner, key, shift);'''
+to = '''            let _ = (&mut host, &document, &owner, key, shift);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process"]
+
+[[mutant]]
+name = "dom_js: local_root_advance_focus ignores child_owner and restarts from parent"
+file = "crates/dom_js/src/engine.rs"
+from = '''                Some(owner) => {
+                    dom_api::advance_focus_from_child(&mut host, &document, owner, reverse)
+                }'''
+to = '''                Some(_) => dom_api::advance_focus_from_parent(&mut host, &document, reverse),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+# --- dom_api ---
+
+[[mutant]]
+name = "dom_api: navigation_order omits remote iframes"
+file = "crates/dom_api/src/focus.rs"
+from = '''            let frame = cx.content_document(node).is_some() || cx.is_remote_frame(node);'''
+to = '''            let frame = cx.content_document(node).is_some();'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+[[mutant]]
+name = "dom_api: advance treats remote iframe as local instead of returning RemoteFrame"
+file = "crates/dom_api/src/focus.rs"
+from = '''            Some(element) if cx.is_remote_frame(element) => Pick::Remote(cx.node_id(element)),'''
+to = '''            Some(element) if false && cx.is_remote_frame(element) => Pick::Remote(cx.node_id(element)),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+[[mutant]]
+name = "dom_api: advance_focus_from_child passes None instead of Some(remote_owner)"
+file = "crates/dom_api/src/focus.rs"
+from = '''    let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
+    advance(host, &top, Some(remote_owner), reverse)'''
+to = '''    let _ = remote_owner;
+    let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
+    advance(host, &top, None, reverse)'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_process"]
+
+[[mutant]]
+name = "dom_api: handle_key drops UnconsumedScroll"
+file = "crates/dom_api/src/input.rs"
+from = '''        if scrolls && let Some((key, shift)) = self.keyboard_scroll(host, top, document, input) {
+            return KeyResult::UnconsumedScroll { key, shift };
+        }'''
+to = '''        if scrolls {
+            let _ = self.keyboard_scroll(host, top, document, input);
+        }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process"]
+
+[[mutant]]
+name = "dom_api: handle_bubbled_key_scroll starts from document instead of remote owner"
+file = "crates/dom_api/src/input.rs"
+from = '''        keyboard_scroll_chain(cx, top_doc, owner_doc, Some(owner), key, shift)'''
+to = '''        keyboard_scroll_chain(cx, top_doc, owner_doc, None, key, shift)'''
+test = ["cargo", "test", "-q", "-p", "renderer", "-p", "browser", "-p", "shell", "--", "oopif_keyboard_scroll_bubbling_three_level_container_and_prevent_default_in_process"]

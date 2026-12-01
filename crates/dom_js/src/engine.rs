@@ -1135,10 +1135,51 @@ impl ScriptEngine for V8Engine {
         &mut self,
         root: FrameId,
         input: &dom_api::KeyInput,
-    ) -> dom_api::KeyResult {
-        self.with_event_handler(root, dom_api::KeyResult::Done, |handler, host, document| {
-            handler.handle_key(host, document, input)
-        })
+    ) -> dom_api::EngineKeyResult {
+        let result =
+            self.with_event_handler(root, dom_api::KeyResult::Done, |handler, host, document| {
+                handler.handle_key(host, document, input)
+            });
+        match result {
+            dom_api::KeyResult::Done => dom_api::EngineKeyResult::Done,
+            dom_api::KeyResult::TakeFocus { reverse } => {
+                dom_api::EngineKeyResult::TakeFocus { reverse }
+            }
+            dom_api::KeyResult::AdvanceIntoRemote { owner, reverse } => {
+                self.state().frames.remote_of_owner(owner).map_or(
+                    dom_api::EngineKeyResult::Done,
+                    |rf| dom_api::EngineKeyResult::AdvanceIntoRemote {
+                        remote: rf.token,
+                        reverse,
+                    },
+                )
+            }
+            dom_api::KeyResult::UnconsumedScroll { key, shift } => {
+                dom_api::EngineKeyResult::UnconsumedScroll { key, shift }
+            }
+        }
+    }
+
+    fn local_root_handle_bubbled_key_scroll(
+        &mut self,
+        root: FrameId,
+        source: dom_api::RemoteFrameToken,
+        key: dom_api::KeyScrollKey,
+        shift: bool,
+    ) -> bool {
+        let Some((context, document)) = self.frame_context_and_document(root) else {
+            return false;
+        };
+        let Some(owner) = self.state().frames.remote_owner_of_token_in(root, source) else {
+            return false;
+        };
+        let mut moved = false;
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            let mut host = Host { scope: &mut scope };
+            moved = dom_api::handle_bubbled_key_scroll(&mut host, &document, &owner, key, shift);
+        });
+        moved
     }
 
     fn local_root_popup_menu_closed(
@@ -1167,19 +1208,52 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
-    fn local_root_set_initial_focus(&mut self, root: FrameId, reverse: bool) {
+    fn local_root_advance_focus(
+        &mut self,
+        root: FrameId,
+        from: dom_api::AdvanceFocusFrom,
+        reverse: bool,
+    ) -> dom_api::AdvanceFocusResult {
         let Some((context, document)) = self.frame_context_and_document(root) else {
-            return;
+            return dom_api::AdvanceFocusResult::Exited;
         };
-        {
+        let child_owner = match from {
+            dom_api::AdvanceFocusFrom::Parent => None,
+            dom_api::AdvanceFocusFrom::Child(remote) => {
+                match self.state().frames.remote_owner_of_token_in(root, remote) {
+                    Some(owner) => Some(owner),
+                    None => return dom_api::AdvanceFocusResult::Exited,
+                }
+            }
+        };
+        let outcome = {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             let mut scope = state::scope(scope).expect("the engine's DOM");
-            dom_api::set_initial_focus(&mut Host { scope: &mut scope }, &document, reverse);
-        }
+            let mut host = Host { scope: &mut scope };
+            let outcome = match child_owner.as_ref() {
+                None => dom_api::advance_focus_from_parent(&mut host, &document, reverse),
+                Some(owner) => {
+                    dom_api::advance_focus_from_child(&mut host, &document, owner, reverse)
+                }
+            };
+            state::report(&mut scope);
+            outcome
+        };
         self.perform_microtask_checkpoint();
+        match outcome {
+            dom_api::AdvanceOutcome::Landed => dom_api::AdvanceFocusResult::Landed,
+            dom_api::AdvanceOutcome::RemoteFrame(owner) => self
+                .state()
+                .frames
+                .remote_of_owner(owner)
+                .map_or(dom_api::AdvanceFocusResult::Exited, |rf| {
+                    dom_api::AdvanceFocusResult::RemoteFrame(rf.token)
+                }),
+            dom_api::AdvanceOutcome::Exited => dom_api::AdvanceFocusResult::Exited,
+        }
     }
 
     fn local_root_set_focused_frame(&mut self, root: FrameId, target: dom_api::FocusedFrameTarget) {

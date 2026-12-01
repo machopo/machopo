@@ -14,7 +14,7 @@ use protocol::network::{
 };
 use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
-    BeginNavigationKind, CreateNewWindowReply, CursorType, DevToolsSessionState,
+    AdvanceFocusFrom, BeginNavigationKind, CreateNewWindowReply, CursorType, DevToolsSessionState,
     FocusedFrameTarget, FrameLoadType, FrameReplicationState, HistoryEntryParams, NavigationLoad,
     RedirectHop, RendererHostMsg, RendererMsg, Routed, StorageKind, VisualProperties,
     WindowOpenDisposition,
@@ -168,6 +168,10 @@ pub enum ContentsEvent {
     /// Viz published a fresh aggregated hit-test snapshot for the display tree
     /// (`Display::set_hit_test_observer`).
     HitTestRegions(Arc<[AggregatedHitTestRegion]>),
+    /// Sequential focus traversal (`Tab` / `Shift+Tab`) ran past the last (or
+    /// first, `reverse`) focusable element of the entire tab's frame tree:
+    /// the embedder should return focus to browser chrome (`TakeFocus`).
+    TakeFocus { reverse: bool },
 }
 
 /// A navigation's load's client (`NavigationURLLoaderImpl`), on the network
@@ -360,6 +364,26 @@ pub struct WebContents {
     /// In-flight [`request_idle_frame`](Self::request_idle_frame) calls
     /// aggregating `IdleFrameReady` across every live unthrottled local root.
     idle_frames: Vec<PendingIdleFrame>,
+    /// Monotonic request ids for cross-process `RendererMsg::AdvanceFocus`.
+    focus_advance_ids: SequenceNumber<u64>,
+    /// Active cross-process sequential focus handoff (`Tab` / `Shift+Tab`),
+    /// guarding hop limits and keeping `InputRouter` synchronized until the
+    /// traversal lands or exits the page.
+    pending_focus_advance: Option<PendingFocusAdvance>,
+}
+
+/// Maximum cross-process sequential focus handoffs (`AdvanceFocus`) allowed
+/// for a single `Tab` / `Shift+Tab` traversal, bounding cycles or abusive
+/// child renderers.
+const MAX_FOCUS_ADVANCE_HOPS: u8 = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingFocusAdvance {
+    request_id: u64,
+    target_root: LocalFrameToken,
+    hops: u8,
+    from_initial: bool,
+    reverse: bool,
 }
 
 /// One in-flight [`WebContents::request_idle_frame`] aggregation across every
@@ -422,6 +446,13 @@ impl InputHost for WebContentsInputHost<'_> {
 
     fn parent_local_root(&self, child_root: LocalFrameToken) -> Option<LocalFrameToken> {
         self.frame_tree.parent_local_root(child_root)
+    }
+
+    fn parent_local_root_and_proxy(
+        &self,
+        child_root: LocalFrameToken,
+    ) -> Option<(LocalFrameToken, RemoteFrameToken)> {
+        self.frame_tree.parent_local_root_and_proxy(child_root)
     }
 
     fn remote_child_local_root(
@@ -979,6 +1010,8 @@ impl WebContents {
             visual_state_ids: SequenceNumber::starting_at(1 << 62),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
+            focus_advance_ids: SequenceNumber::starting_at(1),
+            pending_focus_advance: None,
         })
     }
 
@@ -1143,6 +1176,8 @@ impl WebContents {
             visual_state_ids: SequenceNumber::starting_at(1 << 62),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
+            focus_advance_ids: SequenceNumber::starting_at(1),
+            pending_focus_advance: None,
         };
         Some((contents, initial_loader))
     }
@@ -4123,6 +4158,7 @@ impl WebContents {
             ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
+            | ContentsEvent::TakeFocus { .. }
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
@@ -5082,10 +5118,88 @@ impl WebContents {
 
     /// `WebContentsImpl::FocusThroughTabTraversal`: Tab from the toolbar
     /// moved into the page: its first (last, `reverse`) focusable element
-    /// takes the focus.
+    /// takes the focus, traversing across out-of-process subframes if needed.
     pub fn set_initial_focus(&mut self, reverse: bool) {
-        self.main_handle()
-            .send(RendererMsg::SetInitialFocus { reverse });
+        if self.is_crashed() {
+            return;
+        }
+        let main_root = self.frame_tree.root_local_token();
+        self.start_or_continue_focus_advance(main_root, AdvanceFocusFrom::Parent, reverse, 0, true);
+    }
+
+    fn start_or_continue_focus_advance(
+        &mut self,
+        target_root: LocalFrameToken,
+        from: AdvanceFocusFrom,
+        reverse: bool,
+        hops: u8,
+        from_initial: bool,
+    ) {
+        if hops >= MAX_FOCUS_ADVANCE_HOPS {
+            self.finish_focus_advance();
+            return;
+        }
+        let Some(host) = self.frame_tree.live_local_root_host(target_root) else {
+            self.finish_focus_advance();
+            return;
+        };
+        let handle = host.handle.clone();
+        let request_id = self.focus_advance_ids.get_next();
+        self.pending_focus_advance = Some(PendingFocusAdvance {
+            request_id,
+            target_root,
+            hops,
+            from_initial,
+            reverse,
+        });
+        self.input_router.begin_focus_advance();
+        handle.send(RendererMsg::AdvanceFocus {
+            request_id,
+            from,
+            reverse,
+        });
+    }
+
+    fn finish_focus_advance(&mut self) {
+        self.pending_focus_advance = None;
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        self.input_router
+            .end_focus_advance(&mut host, Instant::now());
+    }
+
+    fn advance_focus_up_from(
+        &mut self,
+        child_root: LocalFrameToken,
+        reverse: bool,
+        hops: u8,
+        from_initial: bool,
+    ) {
+        if child_root == self.frame_tree.root_local_token() {
+            self.finish_focus_advance();
+            if !from_initial {
+                self.post(ContentsEvent::TakeFocus { reverse });
+            }
+            return;
+        }
+        if hops < MAX_FOCUS_ADVANCE_HOPS
+            && let Some((parent_root, proxy)) =
+                self.frame_tree.parent_local_root_and_proxy(child_root)
+        {
+            self.start_or_continue_focus_advance(
+                parent_root,
+                AdvanceFocusFrom::Child(proxy),
+                reverse,
+                hops.saturating_add(1),
+                from_initial,
+            );
+        } else {
+            self.finish_focus_advance();
+        }
     }
 
     /// The size the renderer was last told, physical px.
@@ -5173,17 +5287,37 @@ impl WebContents {
     }
 
     fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
-        let mut host = WebContentsInputHost {
-            tab: self.tab,
-            frame_sink_client_id: self.frame_sink_client_id,
-            frame_tree: &self.frame_tree,
-            on_event: &self.launch.on_event,
-        };
-        self.input_router
-            .on_local_root_gone(&mut host, dead, Instant::now());
+        {
+            let mut host = WebContentsInputHost {
+                tab: self.tab,
+                frame_sink_client_id: self.frame_sink_client_id,
+                frame_tree: &self.frame_tree,
+                on_event: &self.launch.on_event,
+            };
+            self.input_router
+                .on_local_root_gone(&mut host, dead, Instant::now());
+        }
+        if let Some(pending) = self.pending_focus_advance
+            && pending.target_root == dead
+        {
+            if dead != self.frame_tree.root_local_token()
+                && self.frame_tree.parent_local_root_and_proxy(dead).is_some()
+                && pending.hops < MAX_FOCUS_ADVANCE_HOPS
+            {
+                self.advance_focus_up_from(
+                    dead,
+                    pending.reverse,
+                    pending.hops,
+                    pending.from_initial,
+                );
+            } else {
+                self.finish_focus_advance();
+            }
+        }
     }
 
     fn reset_input_router(&mut self) {
+        self.pending_focus_advance = None;
         let mut host = WebContentsInputHost {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
@@ -6022,13 +6156,29 @@ impl WebContents {
                     self.input_router.on_set_cursor(sender_root, *cursor);
                 }
             }
-            // The embedder shows it.
-            RendererHostMsg::TakeFocus { .. }
-            | RendererHostMsg::ShowPopupMenu(_)
-            | RendererHostMsg::HidePopupMenu => {}
+            // The embedder shows popups.
+            RendererHostMsg::ShowPopupMenu(_) | RendererHostMsg::HidePopupMenu => {}
+            RendererHostMsg::TakeFocus { reverse } => {
+                let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                else {
+                    return;
+                };
+                if self.frame_tree.live_local_root_host(sender_root).is_none() {
+                    return;
+                }
+                if sender_root == self.frame_tree.root_local_token() {
+                    self.finish_focus_advance();
+                    self.post(ContentsEvent::TakeFocus { reverse: *reverse });
+                } else if self.pending_focus_advance.is_none() {
+                    self.advance_focus_up_from(sender_root, *reverse, 0, false);
+                }
+            }
             RendererHostMsg::InputEventAck {
                 frame_token,
                 wheel_outcome,
+                key_scroll,
             } => {
                 if let Some(sender_root) = self
                     .frame_tree
@@ -6045,6 +6195,7 @@ impl WebContents {
                         sender_root,
                         *frame_token,
                         *wheel_outcome,
+                        *key_scroll,
                     );
                 }
             }
@@ -6312,6 +6463,118 @@ impl WebContents {
                     self.set_focused_frame(parent, None, true);
                 } else {
                     self.set_focused_frame(node, Some(parent_local_root), false);
+                }
+            }
+            RendererHostMsg::AdvanceFocusIntoRemote {
+                request_id,
+                remote,
+                reverse,
+            } => {
+                let Some(node) = self.frame_tree.node_of_remote(renderer, *remote) else {
+                    if self.frame_tree.is_retired_remote_token(renderer, *remote) {
+                        if let Some(id) = *request_id
+                            && self
+                                .pending_focus_advance
+                                .is_some_and(|pending| pending.request_id == id)
+                        {
+                            self.finish_focus_advance();
+                        }
+                        return;
+                    }
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::FocusUnknownFrame,
+                    );
+                };
+                let Some(parent) = self.frame_tree.parent(node) else {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::FocusUnknownFrame,
+                    );
+                };
+                let Some(parent_host) = self.frame_tree.host(parent) else {
+                    return;
+                };
+                if parent_host.renderer_id() != renderer
+                    || local_root.is_some_and(|routed| routed != parent_host.local_root)
+                {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::FocusUnknownFrame,
+                    );
+                }
+                if parent_host.crashed {
+                    return;
+                }
+                let parent_local_root = parent_host.local_root;
+                let (hops, from_initial) = match *request_id {
+                    Some(id) => {
+                        let Some(pending) = self.pending_focus_advance else {
+                            return;
+                        };
+                        if pending.request_id != id || pending.target_root != parent_local_root {
+                            return;
+                        }
+                        (pending.hops, pending.from_initial)
+                    }
+                    None => {
+                        if self.pending_focus_advance.is_some() {
+                            return;
+                        }
+                        (0, false)
+                    }
+                };
+                if hops >= MAX_FOCUS_ADVANCE_HOPS {
+                    self.finish_focus_advance();
+                    return;
+                }
+                if let Some(child_host) = self.frame_tree.host(node)
+                    && !child_host.crashed
+                {
+                    let child_root = child_host.local_root;
+                    self.start_or_continue_focus_advance(
+                        child_root,
+                        AdvanceFocusFrom::Parent,
+                        *reverse,
+                        hops.saturating_add(1),
+                        from_initial,
+                    );
+                } else {
+                    // Crashed sad frame: skip directly past it in the parent.
+                    self.start_or_continue_focus_advance(
+                        parent_local_root,
+                        AdvanceFocusFrom::Child(*remote),
+                        *reverse,
+                        hops.saturating_add(1),
+                        from_initial,
+                    );
+                }
+            }
+            RendererHostMsg::DidAdvanceFocus { request_id, landed } => {
+                let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                else {
+                    return;
+                };
+                let Some(pending) = self.pending_focus_advance else {
+                    return;
+                };
+                if pending.request_id != *request_id || pending.target_root != sender_root {
+                    return;
+                }
+                if *landed {
+                    self.finish_focus_advance();
+                } else {
+                    self.advance_focus_up_from(
+                        sender_root,
+                        pending.reverse,
+                        pending.hops,
+                        pending.from_initial,
+                    );
                 }
             }
         }

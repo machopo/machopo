@@ -3118,3 +3118,283 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
 
     tab.shutdown();
 }
+
+/// Security and resilience of cross-process `AdvanceFocus` handoffs:
+/// - `AdvanceFocusIntoRemote` with a spoofed remote token, non-parent renderer,
+///   or mismatched `local_root` terminates ONLY the offending child renderer;
+/// - `AdvanceFocusIntoRemote` on a retired remote token (`SwapRemoteToLocal`)
+///   recovers without killing the parent and drains `input_in_flight`;
+/// - `MAX_FOCUS_ADVANCE_HOPS` (64) breaks cyclic handoffs without hanging
+///   `input_in_flight`;
+/// - stale/mismatched `DidAdvanceFocus` replies are safely ignored;
+/// - crashing a target child skips the sad frame and lands on the next sibling.
+#[test]
+fn oopif_tab_security_hop_limit_and_crashed_skip() {
+    use protocol::RemoteFrameToken;
+
+    let grand_srv = server(&[(
+        "/grand",
+        Route::ok("text/html", "<button id=g>grand</button>"),
+    )]);
+    let grand_url = grand_srv.url_for_host("d.test", "/grand");
+    let srv = server(&[
+        ("/b", Route::ok("text/html", "<button id=b>b</button>")),
+        (
+            "/c",
+            Route::ok(
+                "text/html",
+                format!("<iframe name=grand src='{grand_url}'></iframe>"),
+            ),
+        ),
+        ("/a-local", Route::ok("text/html", "<p>local</p>")),
+    ]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let c_url = srv.url_for_host("c.test", "/c");
+    let a_local_url = srv.url_for_host("a.test", "/a-local");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>iframe{{width:120px;height:60px;}}</style>\
+                 <button id=a1>a1</button>\
+                 <iframe id=fb src='{b_url}'></iframe>\
+                 <iframe id=fc src='{c_url}'></iframe>\
+                 <button id=a2>a2</button>"
+            ),
+        ),
+    )]);
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.contents.set_focus(true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 2
+            && tree.url(children[0]) == Some(b_url.as_str())
+            && tree.url(children[1]) == Some(c_url.as_str())
+            && !tree.has_speculative(children[0])
+            && !tree.has_speculative(children[1])
+            && tree.children(children[1]).first().is_some_and(|&g| {
+                tree.url(g) == Some(grand_url.as_str()) && !tree.has_speculative(g)
+            })
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    let root = tab.contents.frame_tree().root();
+    let child_b = tab.contents.frame_tree().children(root)[0];
+    let child_c = tab.contents.frame_tree().children(root)[1];
+    let grandchild = tab.contents.frame_tree().children(child_c)[0];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let r_b = tab.contents.frame_tree().renderer_id(child_b).unwrap();
+    let r_c = tab.contents.frame_tree().renderer_id(child_c).unwrap();
+    let r_d = tab.contents.frame_tree().renderer_id(grandchild).unwrap();
+    let root_token = tab.contents.frame_tree().local_token(root).unwrap();
+    let grand_token = tab.contents.frame_tree().local_token(grandchild).unwrap();
+    let proxy_c_in_d = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(child_c, r_d)
+        .unwrap();
+    let proxy_grand_in_c = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(grandchild, r_c)
+        .unwrap();
+
+    // 1. Grandchild r_d spoofing `AdvanceFocusIntoRemote` on ancestor proxy `c` kills ONLY r_d.
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_d,
+        Some(grand_token),
+        &RendererHostMsg::AdvanceFocusIntoRemote {
+            request_id: None,
+            remote: proxy_c_in_d,
+            reverse: false,
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(grandchild));
+    assert!(!tab.contents.frame_tree().is_crashed(child_c));
+    assert!(!tab.contents.is_crashed());
+
+    // 2. Child r_c sending `AdvanceFocusIntoRemote` with mismatched `local_root` kills ONLY r_c.
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_c,
+        Some(LocalFrameToken([0xCC; 16])),
+        &RendererHostMsg::AdvanceFocusIntoRemote {
+            request_id: None,
+            remote: proxy_grand_in_c,
+            reverse: false,
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child_c));
+    assert!(!tab.contents.is_crashed());
+
+    // 3. Stale/bogus `DidAdvanceFocus` from r_b is safely ignored without crashing r_b or stalling.
+    let b_token = tab.contents.frame_tree().local_token(child_b).unwrap();
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_b,
+        Some(b_token),
+        &RendererHostMsg::DidAdvanceFocus {
+            request_id: 999_999,
+            landed: true,
+        },
+    );
+    assert!(!tab.contents.frame_tree().is_crashed(child_b));
+    assert_eq!(tab.contents.input_in_flight(), 0);
+
+    // 4. `AdvanceFocusIntoRemote` on a retired remote token (`SwapRemoteToLocal`)
+    //    recovers without crashing parent r_a.
+    let proxy_c_in_a = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(child_c, r_a)
+        .unwrap();
+    tab.eval_main(&format!(
+        "document.getElementById('fc').src = '{a_local_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child_c) == Some(a_local_url.as_str())
+            && tree.renderer_id(child_c) == Some(r_a)
+            && !tree.has_speculative(child_c)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_a,
+        Some(root_token),
+        &RendererHostMsg::AdvanceFocusIntoRemote {
+            request_id: None,
+            remote: proxy_c_in_a,
+            reverse: false,
+        },
+    );
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(tab.contents.input_in_flight(), 0);
+
+    // 5. Bogus RemoteFrameToken from r_b kills ONLY r_b (turning `fb` into a sad frame).
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_b,
+        Some(b_token),
+        &RendererHostMsg::AdvanceFocusIntoRemote {
+            request_id: None,
+            remote: RemoteFrameToken([0xFA; 16]),
+            reverse: false,
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child_b));
+    assert!(!tab.contents.is_crashed());
+
+    // 6. `AdvanceFocusIntoRemote` targeting crashed sad frame `fb` skips it and
+    //    lands directly on `#a2` in parent A!
+    let proxy_b_in_a = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(child_b, r_a)
+        .unwrap();
+    tab.eval_main("document.getElementById('a1').focus(); 0");
+    assert_eq!(tab.eval_main("document.activeElement.id"), "a1");
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_a,
+        Some(root_token),
+        &RendererHostMsg::AdvanceFocusIntoRemote {
+            request_id: None,
+            remote: proxy_b_in_a,
+            reverse: false,
+        },
+    );
+    tab.wait_for(|tab| tab.contents.input_in_flight() == 0);
+    assert_eq!(tab.eval_main("document.activeElement.id"), "a2");
+
+    // 7. `MAX_FOCUS_ADVANCE_HOPS` (64) terminates cyclic `AdvanceFocusIntoRemote`
+    //    bouncing cleanly and drains `input_in_flight` to 0!
+    //    Re-navigate `fb` back to live b.test, then feed 70 chained hops from r_a
+    //    referencing the current `request_id` (simulating a cyclic/misbehaving loop).
+    tab.eval_main(&format!("document.getElementById('fb').src = '{b_url}'; 0"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        !tree.is_crashed(child_b)
+            && tree.url(child_b) == Some(b_url.as_str())
+            && !tree.has_speculative(child_b)
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    let r_b2 = tab.contents.frame_tree().renderer_id(child_b).unwrap();
+    tab.contents.received_bad_message_from(
+        &mut tab.hosts,
+        r_b2,
+        BadMessageReason::ProcessLockMismatch,
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child_b));
+    let proxy_b_in_a2 = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(child_b, r_a)
+        .unwrap();
+    // Each AdvanceFocusIntoRemote on crashed `fb` sends AdvanceFocus back to `root_token`
+    // with the next sequential request_id. Start one, then repeatedly reply on `root_token`
+    // with the same crashed proxy: the 64-hop limit must force termination and drain!
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_a,
+        Some(root_token),
+        &RendererHostMsg::AdvanceFocusIntoRemote {
+            request_id: None,
+            remote: proxy_b_in_a2,
+            reverse: false,
+        },
+    );
+    assert!(tab.contents.input_in_flight() > 0);
+    // A mismatched `DidAdvanceFocus` while a handoff is active must be ignored
+    // rather than finishing the handoff prematurely.
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        r_a,
+        Some(root_token),
+        &RendererHostMsg::DidAdvanceFocus {
+            request_id: 999_999,
+            landed: true,
+        },
+    );
+    assert!(
+        tab.contents.input_in_flight() > 0,
+        "stale DidAdvanceFocus must not clear an active focus advance"
+    );
+    for id in 1..=200 {
+        if tab.contents.input_in_flight() > 0 {
+            // An unsolicited `request_id: None` while a handoff is already active
+            // must be ignored so a malicious renderer cannot reset `hops = 0`.
+            tab.contents.on_renderer_message_for_root(
+                &mut tab.hosts,
+                r_a,
+                Some(root_token),
+                &RendererHostMsg::AdvanceFocusIntoRemote {
+                    request_id: None,
+                    remote: proxy_b_in_a2,
+                    reverse: false,
+                },
+            );
+        }
+        tab.contents.on_renderer_message_for_root(
+            &mut tab.hosts,
+            r_a,
+            Some(root_token),
+            &RendererHostMsg::AdvanceFocusIntoRemote {
+                request_id: Some(id),
+                remote: proxy_b_in_a2,
+                reverse: false,
+            },
+        );
+    }
+    assert_eq!(
+        tab.contents.input_in_flight(),
+        0,
+        "MAX_FOCUS_ADVANCE_HOPS must bound cyclic handoffs and release input_in_flight"
+    );
+
+    tab.shutdown();
+}

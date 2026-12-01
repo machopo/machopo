@@ -104,12 +104,12 @@
 採**方案 A**（對齊 Chromium `AdvanceFocusAcrossFrames` 按需交棒協定）：
 
 - **排序**：`navigation_order` 將 `cx.is_remote_frame(node)` 與 `cx.content_document(node)` 同等視為 frame 項目（無 `tabindex` 預設為 `0`、負數排除、正數依值排序），產出 `FocusOrderItem::Element(node)` 或 `FocusOrderItem::RemoteFrame(node)`。
-- **進入子 OOPIF**：`advance` 走到可見的 `RemoteFrame(iframe)` 時，若本機有舊聚焦元素先 blur 之，並送出 `RendererHostMsg::AdvanceFocusIntoRemote { remote: RemoteFrameToken, reverse: bool }`。Browser 驗證 `(renderer, remote)` 後：
+- **進入子 OOPIF**：`advance` 走到可見的 `RemoteFrame(iframe)` 時，暫不搶先 blur 本機舊元素，直接送出 `RendererHostMsg::AdvanceFocusIntoRemote { request_id, remote: RemoteFrameToken, reverse: bool }`（等焦點實際落地於他框送回 `SetFocusedFrame`、或走出主框架回 Omnibox 送回 `SetFocus(false)` 時才由單一路徑 blur；原先草稿曾規劃在交棒前即先 blur，但實作發現穿過空或崩潰 OOPIF 回到同一父框時會多出無謂的 `blur`/`focus` 彈跳）。Browser 驗證 `(renderer, remote)` 後：
   - 若目標子節點存活且未崩潰：向子 local root 送 `RendererMsg::AdvanceFocus { request_id, from: AdvanceFocusFrom::Parent, reverse }`。
   - 若目標已崩潰（sad frame）：不送給死行程，直接請父頁從 `from: Child(remote)` 往同方向續走。
-- **走出 OOPIF**：子 local root 的 `advance` 找不到下一個可聚焦元素時，blur 最後元素並送出 `RendererHostMsg::TakeFocus { reverse }`（或於 `AdvanceFocus` 回覆 `DidAdvanceFocus { request_id, landed: false }`）。
-  - `WebContents` 收到**非主框架**的退出訊號時，不交給 `BrowserView`，改查 `FrameTree::parent_local_root` 與該子節點在父端對應的 `RemoteFrameToken`，向父 local root 送 `RendererMsg::AdvanceFocus { request_id, from: AdvanceFocusFrom::Child(remote), reverse }`，讓父頁緊接在該 `<iframe>` 之後（或之前）續走。
-  - 唯有**主框架**走到頭尾退出時，才交給 `BrowserView::take_focus` 把焦點還給 Omnibox。
+- **走出 OOPIF**：子 local root 的 `advance` 找不到下一個可聚焦元素時，不預先 blur 最後元素，直接送出 `RendererHostMsg::TakeFocus { reverse }`（或於 `AdvanceFocus` 回覆 `DidAdvanceFocus { request_id, landed: false }`）。
+  - `WebContents` 收到**非主框架**的退出訊號時，不交給 `BrowserView`，改查 `FrameTree::parent_local_root_and_proxy` 取得父 local root 與對應 `RemoteFrameToken`，向父 local root 送 `RendererMsg::AdvanceFocus { request_id, from: AdvanceFocusFrom::Child(remote), reverse }`，讓父頁緊接在該 `<iframe>` 之後（或之前）續走。
+  - 唯有**主框架**走到頭尾退出（且非 Omnibox 剛進入之空頁 `set_initial_focus`）時，才由 `WebContents` 發出 `ContentsEvent::TakeFocus` 交給 `BrowserView::take_focus` 把焦點還給 Omnibox。
 - **防迴圈與自動化決定性同步**：
   - Browser 維護 `PendingFocusAdvance { request_id, target_root, hops, original_sender }`，單次按鍵最多交棒 `MAX_FOCUS_ADVANCE_HOPS = 64` 跳（超過即強制終止並收斂至目前安全焦點，防惡意 renderer 死迴圈）。
   - `InputRouter`（或 `WebContents::input_in_flight()`）在 `pending_focus_advance` 進行期間保持 non-zero，直到某個 renderer 回報 `DidAdvanceFocus { landed: true }`（已聚焦並同步完畢）或走出主框架落回 Omnibox、或目標崩潰終止後才發出最終 `ContentsEvent::InputEventAck`，並將期間抵達的後續 `InputEvent::Key` 暫排於佇列尾端不亂序。
@@ -129,7 +129,7 @@
 採**方案 A**（比照 [RFC 0146](../0146-oopif-hit-test-and-input/README.md) 的跨行程滾輪冒泡）：
 
 - `EventHandler::handle_key` 在觸發 `keyboard_scroll` 且本機 `layout.keyboard_scroll` 未捲動任何距離（`moved == false`）時，回傳 `KeyResult::UnconsumedScroll { key, shift }`。
-- `RendererHostMsg::InputEventAck` 擴充攜帶未消耗鍵盤捲動資訊；`InputRouter` 驗明 `in_flight` 佇列頭確為非主 local root 的 `Key`／`BubbledKeyScroll` 後，沿 `FrameTree::parent_local_root` 送出 `InputEvent::BubbledKeyScroll { key, shift }` 給父 local root（父端直接執行 `FrameView::keyboard_scroll`，跳過祖先 DOM `keydown`，與同行程 iframe 行為一致），並保持 `in_flight` 直到冒泡結束。
+- `RendererHostMsg::InputEventAck` 擴充攜帶未消耗鍵盤捲動資訊（`key_scroll: Option<KeyScrollBubble>`）；`InputRouter` 驗明 `in_flight` 佇列頭確為相符按鍵且來源為非主 local root 後，沿 `FrameTree::parent_local_root_and_proxy` 送出 `InputEvent::BubbledKeyScroll { source, key, shift }` 給父 local root（父端從 `source` 對應的遠端 `<iframe>` 沿祖先鏈先捲動外層 `overflow: auto` 容器再捲動父頁 viewport，完全跳過祖先 DOM `keydown`，與同行程 iframe 行為一致），並保持 `in_flight` 直到冒泡結束。
 
 ### 測試
 

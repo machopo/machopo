@@ -131,6 +131,20 @@ pub enum KeyResult {
     TakeFocus {
         reverse: bool,
     },
+    /// Tab reached a visible remote `<iframe>` element (`owner`): the host
+    /// resolves its `RemoteFrameToken` and asks the browser to continue
+    /// traversal inside that child OOPIF.
+    AdvanceIntoRemote {
+        owner: dom::NodeId,
+        reverse: bool,
+    },
+    /// A scrolling key was not canceled or consumed by any control or
+    /// scrollable container/viewport in this local root: may bubble to a
+    /// cross-process parent local root.
+    UnconsumedScroll {
+        key: crate::KeyScrollKey,
+        shift: bool,
+    },
 }
 
 /// Whether the secondary button opens the context menu as it goes down,
@@ -517,10 +531,13 @@ impl EventHandler {
             != 0;
         if input.down && not_canceled && input.key == "Tab" && !shortcut {
             let reverse = input.modifiers & dom::modifiers::SHIFT != 0;
-            if !crate::focus::sequential_navigation(host, top, reverse) {
-                return KeyResult::TakeFocus { reverse };
-            }
-            return KeyResult::Done;
+            return match crate::focus::sequential_navigation(host, top, reverse) {
+                crate::focus::AdvanceOutcome::Landed => KeyResult::Done,
+                crate::focus::AdvanceOutcome::RemoteFrame(owner) => {
+                    KeyResult::AdvanceIntoRemote { owner, reverse }
+                }
+                crate::focus::AdvanceOutcome::Exited => KeyResult::TakeFocus { reverse },
+            };
         }
         // A select's: Alt+↓ and Alt+↑, Ctrl's too.
         if input.down
@@ -613,8 +630,8 @@ impl EventHandler {
                 });
             scrolls &= !handled;
         }
-        if scrolls {
-            self.keyboard_scroll(host, top, document, input);
+        if scrolls && let Some((key, shift)) = self.keyboard_scroll(host, top, document, input) {
+            return KeyResult::UnconsumedScroll { key, shift };
         }
         KeyResult::Done
     }
@@ -624,20 +641,22 @@ impl EventHandler {
     /// the focused element of `document` (the focused frame's), else what
     /// the mouse last went down on there, else the document, out through
     /// the frames around it (`FrameLayout::keyboard_scroll`, the frame
-    /// tree's layout of `top`). Not a scrolling key: nothing moves.
+    /// tree's layout of `top`). Returns `Some((key, shift))` if `input` was
+    /// a scrolling key and nothing in this local root moved.
     fn keyboard_scroll<H: ScriptHost>(
         &mut self,
         host: &mut H,
         top: &NodeRoot,
         document: &NodeRoot,
         input: &KeyInput,
-    ) {
+    ) -> Option<(crate::KeyScrollKey, bool)> {
+        let scroll_key = crate::KeyScrollKey::from_dom_key(&input.key)?;
         let index = self.frame_index(host, document);
         let pressed = self.frames[index].1.press_node.clone();
         let shift = input.modifiers & dom::modifiers::SHIFT != 0;
-        host.mutate(|cx| {
-            let mut document = document.get(cx.gc);
-            let mut start = cx.focused_element(document).or_else(|| {
+        let moved = host.mutate(|cx| {
+            let document = document.get(cx.gc);
+            let start = cx.focused_element(document).or_else(|| {
                 pressed
                     .as_ref()
                     .map(|pressed| pressed.get(cx.gc))
@@ -645,29 +664,75 @@ impl EventHandler {
                         cx.is_connected(pressed) && Gc::ptr_eq(cx.document_of(pressed), document)
                     })
             });
-            // Each node out to the top-level document, each document too:
-            // its viewport's scroll node is its own.
-            let mut chain = Vec::new();
-            loop {
-                let from = start.take().unwrap_or(document);
-                chain.extend(
-                    std::iter::successors(Some(from), |&node| cx.flat_tree_parent(node))
-                        .map(|node| cx.node_id(node)),
-                );
-                if chain.last() != Some(&cx.node_id(document)) {
-                    chain.push(cx.node_id(document));
-                }
-                let Some(owner) = cx.frame_owner(document) else {
-                    break;
-                };
-                document = cx.document_of(owner);
-                start = Some(owner);
-            }
-            cx.with_layout(cx.top_document(top.get(cx.gc)), |layout| {
-                layout.keyboard_scroll(&chain, &input.key, shift)
-            })
+            keyboard_scroll_chain(
+                cx,
+                cx.top_document(top.get(cx.gc)),
+                document,
+                start,
+                scroll_key,
+                shift,
+            )
         });
+        (!moved).then_some((scroll_key, shift))
     }
+}
+
+/// Handles an unconsumed keyboard scroll bubbled from a cross-process child
+/// `<iframe>` element `remote_owner` inside `top`'s local root: skips DOM
+/// `keydown` and scrolls along the ancestor chain starting at `remote_owner`
+/// (trying any enclosing scroll containers before the parent document's
+/// viewport). Returns whether anything scrolled.
+pub fn handle_bubbled_key_scroll<H: ScriptHost>(
+    host: &mut H,
+    top: &NodeRoot,
+    remote_owner: &NodeRoot,
+    key: crate::KeyScrollKey,
+    shift: bool,
+) -> bool {
+    host.mutate(|cx| {
+        let owner = remote_owner.get(cx.gc);
+        if !cx.is_connected(owner) {
+            return false;
+        }
+        let owner_doc = cx.document_of(owner);
+        let top_doc = cx.top_document(top.get(cx.gc));
+        if !Gc::ptr_eq(cx.top_document(owner_doc), top_doc) {
+            return false;
+        }
+        keyboard_scroll_chain(cx, top_doc, owner_doc, Some(owner), key, shift)
+    })
+}
+
+fn keyboard_scroll_chain<'gc>(
+    cx: &crate::ApiCx<'_, 'gc>,
+    top: NodeRef<'gc>,
+    mut document: NodeRef<'gc>,
+    mut start: Option<NodeRef<'gc>>,
+    key: crate::KeyScrollKey,
+    shift: bool,
+) -> bool {
+    // Each node out to the top-level document, each document too:
+    // its viewport's scroll node is its own.
+    let mut chain = Vec::new();
+    loop {
+        let from = start.take().unwrap_or(document);
+        chain.extend(
+            std::iter::successors(Some(from), |&node| cx.flat_tree_parent(node))
+                .map(|node| cx.node_id(node)),
+        );
+        if chain.last() != Some(&cx.node_id(document)) {
+            chain.push(cx.node_id(document));
+        }
+        let Some(owner) = cx.frame_owner(document) else {
+            break;
+        };
+        document = cx.document_of(owner);
+        start = Some(owner);
+    }
+    cx.with_layout(top, |layout| {
+        layout.keyboard_scroll(&chain, key.as_dom_key(), shift)
+    })
+    .unwrap_or(false)
 }
 
 impl FrameMouse {

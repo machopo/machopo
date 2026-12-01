@@ -18,8 +18,8 @@ use dom::{Dom, NodeRoot};
 use dom_api::FrameLayout as _;
 use dom_api::document_loader::ParseOutcome;
 use dom_api::{
-    ChildNavigation, FrameId, FrameRequest, KeyInput, KeyResult, MouseAction, MouseInput,
-    ScriptEngine, WheelInput,
+    AdvanceFocusResult, ChildNavigation, EngineKeyResult, FrameId, FrameRequest, KeyInput,
+    MouseAction, MouseInput, ScriptEngine, WheelInput,
 };
 use gfx::PointF;
 use protocol::control_channel::BrowserSender;
@@ -2585,33 +2585,6 @@ impl ActiveRoot<'_> {
                 _ => {}
             }
         }
-        if let InputEvent::Key(key) = event {
-            let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
-                return;
-            };
-            let Some(mut lr) = engine.local_root(root) else {
-                return;
-            };
-            let result = lr.handle_key(&KeyInput {
-                down: key.down,
-                key: key.key.clone(),
-                code: key.code.clone(),
-                key_code: key.key_code.into(),
-                text: key.text.clone(),
-                location: key.location.into(),
-                repeat: key.repeat,
-                modifiers: dom_modifiers(key.modifiers),
-            });
-            if let KeyResult::TakeFocus { reverse } = result {
-                let _ = self
-                    .root
-                    .to_browser
-                    .send(RendererHostMsg::TakeFocus { reverse });
-            }
-            self.request_next_frame_if_dom_changed();
-            self.send_harness_results();
-            return;
-        }
         let (point, action, buttons, modifiers) = match *event {
             InputEvent::MouseMove {
                 x,
@@ -2657,7 +2630,8 @@ impl ActiveRoot<'_> {
             }
             InputEvent::MouseWheel { .. }
             | InputEvent::BubbledScroll { .. }
-            | InputEvent::Key(_) => return,
+            | InputEvent::Key(_)
+            | InputEvent::BubbledKeyScroll { .. } => return,
         };
         // A press on the page closes the popup (the browser hands it on
         // from outside the list), before it is dispatched; the press
@@ -3130,14 +3104,129 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
-    /// `RendererMsg::SetInitialFocus` on the DOM: Tab from the toolbar
-    /// into the page (`ScriptEngine::set_initial_focus`).
-    pub(super) fn set_document_initial_focus(&mut self, reverse: bool) {
+    /// Handles `InputEvent::Key` or `InputEvent::BubbledKeyScroll` on this
+    /// local root, returning `Some(KeyScrollBubble)` when a scrolling key was
+    /// not consumed locally and may bubble up to a cross-process parent.
+    pub(super) fn handle_key_or_bubbled_scroll(
+        &mut self,
+        event: &InputEvent,
+    ) -> Option<protocol::renderer::KeyScrollBubble> {
+        use protocol::renderer::KeyScrollBubble;
+
         let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
-            return;
+            return match *event {
+                InputEvent::BubbledKeyScroll { key, shift, .. } => {
+                    Some(KeyScrollBubble { key, shift })
+                }
+                _ => None,
+            };
         };
-        if let Some(mut lr) = engine.local_root(root) {
-            lr.set_initial_focus(reverse);
+        let Some(mut lr) = engine.local_root(root) else {
+            return match *event {
+                InputEvent::BubbledKeyScroll { key, shift, .. } => {
+                    Some(KeyScrollBubble { key, shift })
+                }
+                _ => None,
+            };
+        };
+        let bubble = match event {
+            InputEvent::Key(key) => {
+                let result = lr.handle_key(&KeyInput {
+                    down: key.down,
+                    key: key.key.clone(),
+                    code: key.code.clone(),
+                    key_code: key.key_code.into(),
+                    text: key.text.clone(),
+                    location: key.location.into(),
+                    repeat: key.repeat,
+                    modifiers: dom_modifiers(key.modifiers),
+                });
+                match result {
+                    EngineKeyResult::Done => None,
+                    EngineKeyResult::TakeFocus { reverse } => {
+                        let _ = self
+                            .root
+                            .to_browser
+                            .send(RendererHostMsg::TakeFocus { reverse });
+                        None
+                    }
+                    EngineKeyResult::AdvanceIntoRemote { remote, reverse } => {
+                        let _ =
+                            self.root
+                                .to_browser
+                                .send(RendererHostMsg::AdvanceFocusIntoRemote {
+                                    request_id: None,
+                                    remote,
+                                    reverse,
+                                });
+                        None
+                    }
+                    EngineKeyResult::UnconsumedScroll { key, shift } => {
+                        Some(KeyScrollBubble { key, shift })
+                    }
+                }
+            }
+            InputEvent::BubbledKeyScroll { source, key, shift } => {
+                let moved = lr.handle_bubbled_key_scroll(*source, *key, *shift);
+                if moved {
+                    self.request_main_frame();
+                    None
+                } else {
+                    Some(KeyScrollBubble {
+                        key: *key,
+                        shift: *shift,
+                    })
+                }
+            }
+            _ => None,
+        };
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+        bubble
+    }
+
+    /// `RendererMsg::AdvanceFocus` on the DOM: sequential focus navigation
+    /// entering from a parent/toolbar (`Parent`) or resuming past a remote
+    /// child (`Child(remote)`). Always answers with `DidAdvanceFocus` or
+    /// `AdvanceFocusIntoRemote` so the browser's focus handoff never stalls.
+    pub(super) fn advance_focus_in_document(
+        &mut self,
+        request_id: u64,
+        from: protocol::renderer::AdvanceFocusFrom,
+        reverse: bool,
+    ) {
+        let outcome = if self.root.render_frames.top_document().is_some()
+            && let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            lr.advance_focus(from, reverse)
+        } else {
+            AdvanceFocusResult::Exited
+        };
+        match outcome {
+            AdvanceFocusResult::Landed => {
+                let _ = self.root.to_browser.send(RendererHostMsg::DidAdvanceFocus {
+                    request_id,
+                    landed: true,
+                });
+                self.request_main_frame();
+            }
+            AdvanceFocusResult::RemoteFrame(remote) => {
+                let _ = self
+                    .root
+                    .to_browser
+                    .send(RendererHostMsg::AdvanceFocusIntoRemote {
+                        request_id: Some(request_id),
+                        remote,
+                        reverse,
+                    });
+            }
+            AdvanceFocusResult::Exited => {
+                let _ = self.root.to_browser.send(RendererHostMsg::DidAdvanceFocus {
+                    request_id,
+                    landed: false,
+                });
+            }
         }
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();

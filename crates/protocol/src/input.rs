@@ -60,6 +60,63 @@ pub enum InputEvent {
     /// A key went down or up (`WebKeyboardEvent`); the page gets it unless
     /// it is one of the browser's shortcuts.
     Key(KeyboardEvent),
+    /// Unconsumed keyboard scroll bubbled from a cross-process child local
+    /// root to its ancestor (`CrossProcessFrameConnector::BubbleScrollEvent`).
+    /// Skips ancestor DOM `keydown` and scrolls along the ancestor chain
+    /// starting at the remote `<iframe>` identified by `source`.
+    BubbledKeyScroll {
+        source: crate::RemoteFrameToken,
+        key: KeyScrollKey,
+        shift: bool,
+    },
+}
+
+/// A scrolling key when nothing else consumes it (Blink's
+/// `KeyboardEventManager::DefaultKeyboardEventHandler`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyScrollKey {
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    PageUp,
+    PageDown,
+    Space,
+    Home,
+    End,
+}
+
+impl KeyScrollKey {
+    /// The scrolling key of a DOM `KeyboardEvent.key`, if it is one.
+    pub fn from_dom_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "ArrowUp" => Self::ArrowUp,
+            "ArrowDown" => Self::ArrowDown,
+            "ArrowLeft" => Self::ArrowLeft,
+            "ArrowRight" => Self::ArrowRight,
+            "PageUp" => Self::PageUp,
+            "PageDown" => Self::PageDown,
+            " " => Self::Space,
+            "Home" => Self::Home,
+            "End" => Self::End,
+            _ => return None,
+        })
+    }
+
+    /// The DOM `KeyboardEvent.key` string corresponding to this scrolling key.
+    pub fn as_dom_key(self) -> &'static str {
+        match self {
+            Self::ArrowUp => "ArrowUp",
+            Self::ArrowDown => "ArrowDown",
+            Self::ArrowLeft => "ArrowLeft",
+            Self::ArrowRight => "ArrowRight",
+            Self::PageUp => "PageUp",
+            Self::PageDown => "PageDown",
+            Self::Space => " ",
+            Self::Home => "Home",
+            Self::End => "End",
+        }
+    }
 }
 
 impl InputEvent {

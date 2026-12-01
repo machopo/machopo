@@ -904,6 +904,31 @@ impl FrameTree {
             .then_some(parent_root)
     }
 
+    /// The live parent local root and the `RemoteFrameToken` representing
+    /// `child_root` inside that parent's renderer, if `child_root` is a
+    /// non-main local root whose parent frame is live and uncrashed.
+    pub(crate) fn parent_local_root_and_proxy(
+        &self,
+        child_root: LocalFrameToken,
+    ) -> Option<(LocalFrameToken, RemoteFrameToken)> {
+        let node_id = *self.by_local.get(&child_root)?;
+        let node = self.node(node_id)?;
+        if node.current.local_token != child_root || !node.current.is_local_root() {
+            return None;
+        }
+        let parent_id = node.parent?;
+        let parent = self.node(parent_id)?;
+        if parent.current.crashed {
+            return None;
+        }
+        let parent_root = parent.current.local_root;
+        if parent_root == child_root || self.live_local_root_host(parent_root).is_none() {
+            return None;
+        }
+        let proxy = self.proxy(node_id, parent.current.renderer_id())?;
+        Some((parent_root, proxy.token))
+    }
+
     /// Resolves `remote` reported by `parent_local_root` (e.g. from
     /// `RendererHostMsg::HitTestResult`) to the child's live local root,
     /// verifying that `parent_local_root` actually hosts the child's parent

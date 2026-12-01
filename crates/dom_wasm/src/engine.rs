@@ -1032,22 +1032,47 @@ impl ScriptEngine for WasmEngine {
         &mut self,
         root: FrameId,
         input: &dom_api::KeyInput,
-    ) -> dom_api::KeyResult {
+    ) -> dom_api::EngineKeyResult {
         let Some(result) = self.with_event_handler(root, |host, handler, document| {
             handler.handle_key(host, document, input)
         }) else {
-            return dom_api::KeyResult::Done;
+            return dom_api::EngineKeyResult::Done;
         };
         self.perform_microtask_checkpoint();
-        result
+        match result {
+            dom_api::KeyResult::Done => dom_api::EngineKeyResult::Done,
+            dom_api::KeyResult::TakeFocus { reverse } => {
+                dom_api::EngineKeyResult::TakeFocus { reverse }
+            }
+            dom_api::KeyResult::AdvanceIntoRemote { .. } => dom_api::EngineKeyResult::Done,
+            dom_api::KeyResult::UnconsumedScroll { key, shift } => {
+                dom_api::EngineKeyResult::UnconsumedScroll { key, shift }
+            }
+        }
     }
 
-    fn local_root_set_initial_focus(&mut self, root: FrameId, reverse: bool) {
+    fn local_root_advance_focus(
+        &mut self,
+        root: FrameId,
+        from: dom_api::AdvanceFocusFrom,
+        reverse: bool,
+    ) -> dom_api::AdvanceFocusResult {
         let Some(document) = self.root_document(root) else {
-            return;
+            return dom_api::AdvanceFocusResult::Exited;
         };
-        dom_api::set_initial_focus(&mut self.host(), &document, reverse);
+        let outcome = match from {
+            dom_api::AdvanceFocusFrom::Parent => {
+                dom_api::advance_focus_from_parent(&mut self.host(), &document, reverse)
+            }
+            dom_api::AdvanceFocusFrom::Child(_) => dom_api::AdvanceOutcome::Exited,
+        };
         self.perform_microtask_checkpoint();
+        match outcome {
+            dom_api::AdvanceOutcome::Landed => dom_api::AdvanceFocusResult::Landed,
+            dom_api::AdvanceOutcome::RemoteFrame(_) | dom_api::AdvanceOutcome::Exited => {
+                dom_api::AdvanceFocusResult::Exited
+            }
+        }
     }
 
     fn local_root_set_focused_frame(&mut self, root: FrameId, target: dom_api::FocusedFrameTarget) {
