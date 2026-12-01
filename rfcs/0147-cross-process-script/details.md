@@ -195,6 +195,38 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 
 預設模式下會碰到這份的只有一種情況：最上層的頁面換 process（跨網站的導覽）之後和有 opener 關係的頁面的連結。B 的好處是 OAuth 的彈出視窗在預設模式就能用；代價是 main frame 的 proxy、opener 的鏈、`postMessage` 的路由都在預設模式生效，沒有 flag 擋著，出問題時影響每個使用者，而且和路線圖「`T1` 驗收完才切」的決定不同。
 
+## 第 1 段的設計
+
+照「已決定的事項」第 10 條（遠端 frame 的樹在 `dom`）。1b 是 renderer 這一側，1c 是 Browser 和協定。
+
+**`dom`**
+
+- `RemoteWindow`（GC 物件，Blink 的 `RemoteDOMWindow` 加上 `RemoteFrame` 在樹裡的位置）：token（16 個位元組，`dom` 不認得協定的型別）、`parent`（parent 也是遠端時）、`owner`（parent 是 local 時它的 `<iframe>`）、`children`（它自己是 parent 時的子 window，照 Browser 給的順序，每一項是遠端的或這個 process 的 local root 的 window）、名字（複製來的）、`detached`（被拿掉之後：成員照沒有 browsing context 的 window 回答）、wrapper（engine 的 proxy）。
+- `<iframe>` 的 `remote_frame: bool` 換成指向 `RemoteWindow` 的參照；local root 的 `Window` 多一個 `remote_parent`，local root 導覽、換 window 時由 engine 搬過去（和 `opener` 一樣），同時換掉 parent 的 `children` 裡那一格。
+- `DomWindow<'gc>`：`Local(Gc<Window>)` 或 `Remote(Gc<RemoteWindow>)`；`ObjectRef::RemoteWindow`。
+
+**`dom_api`**
+
+- 回傳 window 的成員改回傳 `DomWindow`：`parent`、`top`、`frames[i]`、具名的子 window、`contentWindow`（`opener`、`event.source`、`window.open` 在第 3、4 段）。
+- local 的 window：子 window 是樹的順序裡每個 `<iframe>` 的內容文件的 window 或它的 `RemoteWindow`；`parent` 沒有 owner 時看 `remote_parent`；`top` 一路往上，過了 local root 接著走遠端的 parent。
+- 接收者是 `RemoteWindow` 的成員（跨源允許的那幾個）另外一組函式：`window`、`self`、`frames`（自己）、`length`、`frames[i]`、具名、`parent`、`top`、`closed`；`opener`、`location`、`postMessage`、`close()`、`focus()` 在之後的段落，在那之前 `location` 丟 `SecurityError`、其他的不做事。
+- 遠端 parent 的子 window 的順序是 Browser 建立它們的順序（`CreateRemoteFrame`、`CreateLocalRoot` 帶「前一個兄弟」，Chromium 的 `previous_sibling_frame_token`），不是文件裡的順序：那份文件不在這個 process。
+
+**`dom_js`**
+
+- 遠端的 WindowProxy：`Context::new_remote(Window 的 instance template, 原本的 proxy 或沒有)`，wrap 成 `RemoteWindow`。建 `RemoteFrame` 時就建（不等第一次被問到：互換時要有地方接原本的 proxy）。
+- 跨源的 interceptor（`cross_origin.rs`）的接收者可以是 `RemoteWindow`；成員的 callback（`CrossOriginMember`）在接收者是遠端的時候走 `dom_api` 的那一組。
+- 互換：local → remote 把那個 frame 的 context 的 global proxy 交給 `new_remote`；remote → local 用它建新的 realm（`create_window_realm` 的 `proxy`）。
+- `RemoteFrame` 的記錄拿著 `RemoteWindow`。Browser 說的 parent 的 token 還留在記錄裡，只用來找「一個 local frame 走的時候要一起拿掉的 proxy」；script 看到的樹只有 `dom` 那一份。
+
+**Browser 和協定（1c）**
+
+- proxy 補成整棵樹的鏡像（「已決定的事項」第 3 條）：`create_proxies_for_site_instance` 照樹的順序走整棵樹，`ensure_proxy` 替一個 frame 在一個 renderer 建 proxy（已經是它的、已經有的不建），帶 parent 和前一個兄弟在那個 renderer 的 token（local 的或 proxy 的）；新的子 frame（`DidCreateChildFrame`）在每個有它的 parent 的 proxy 的 renderer 補一個；local root 離開、而它的 renderer 在樹裡還有別的 frame 時，在那裡補一個。
+- `CreateRemoteFrame` 加 `previous_sibling`（Chromium 的 `previous_sibling_frame_token`；沒有是第一個）。
+- `CreateLocalRoot` 加 `replaces`（Chromium 的 `previous_frame_token`）：鏡像讓目標的 renderer 先有這個 frame 自己的 proxy，local root 在第一份文件 commit 時取代它：接手它在 parent 底下的位置和它的 global proxy（別的 frame 拿著的那個 window 變成 local 的，同源就讀得到）。commit 之前 proxy 照舊；local root 沒 commit 就被丟掉時 proxy 留著。Browser 在升格（`finish_speculative_promotion`）時把那個 proxy 從表裡拿掉，不送訊息：renderer 已經用掉了。local root 所以不用「前一個兄弟」。
+- 子 frame 的節點建立時名字就是容器的 `name`（`FrameTreeNode` 的 `frame_name`）：之前要等 renderer 回報改名才有，別的 renderer 的 proxy 用名字找不到它。
+- local root 被拿掉（`DestroyLocalRoot`）時，它的 window 從遠端 parent 的子 window 裡拿掉。
+
 ## remote context 的驗證
 
 2026-12-01，Linux（Fedora 45，x86_64），V8 152（fork 的 `c01e88b` 加上暫時的兩個綁定，本機 `ci.py v8` 編的，沒有 commit、沒有發 release）。一個暫時的 `bindings` 測試：global 的 template 有 access check（一律拒絕）和一個回答 `intercepted:<名字>` 的具名 getter，另一個 context 拿著那個 global proxy（`w`）。

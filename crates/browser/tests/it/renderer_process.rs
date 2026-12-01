@@ -203,6 +203,7 @@ fn rogue_on_local_root(
                     msg:
                         RendererMsg::CreateLocalRoot {
                             local_root,
+                            replaces: None,
                             frame_sink_id,
                             ..
                         },

@@ -340,7 +340,9 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
                 if !cx.is_remote_frame(owner) {
                     return None;
                 }
-                cx.set_remote_frame(owner, false);
+                if let Some(remote) = cx.remote_window(owner) {
+                    cx.detach_remote_window(remote);
+                }
                 Some(cx.root(cx.document_of(owner)))
             });
             if let Some(parent) = parent {
@@ -477,24 +479,57 @@ pub(crate) fn content_document<'gc>(
         .filter(|&document| same_origin(cx, document, cx.document_of(this))))
 }
 
-/// `contentWindow`: its content document's window.
+/// The window of `iframe`'s browsing context: its content document's, or
+/// the remote one of a document in another process.
+pub(crate) fn iframe_window<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    iframe: dom::NodeRef<'gc>,
+) -> Option<dom::DomWindow<'gc>> {
+    match cx.content_document(iframe) {
+        Some(document) => cx.window_of(document).map(Into::into),
+        None => cx.remote_window(iframe).map(Into::into),
+    }
+}
+
+/// `contentWindow`: its browsing context's window.
 pub(crate) fn content_window<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: dom::NodeRef<'gc>,
-) -> Result<Option<elise::Gc<'gc, dom::Window>>, crate::ApiError> {
-    Ok(cx
-        .content_document(this)
-        .and_then(|document| cx.window_of(document)))
+) -> Result<Option<dom::DomWindow<'gc>>, crate::ApiError> {
+    Ok(iframe_window(cx, this))
 }
 
 /// The window of the browsing context `window`'s is the child of: its
-/// iframe's document's.
+/// iframe's document's, or for a local root under a parent in another
+/// process, that parent's remote window.
 fn parent_window<'gc>(
-    cx: &crate::ApiCx<'_, 'gc>,
+    cx: &dom::Cx<'_, 'gc>,
     window: elise::Gc<'gc, dom::Window>,
-) -> Option<elise::Gc<'gc, dom::Window>> {
-    let owner = cx.frame_owner(cx.window_document(window))?;
-    cx.window_of(cx.document_of(owner))
+) -> Option<dom::DomWindow<'gc>> {
+    match cx.frame_owner(cx.window_document(window)) {
+        Some(owner) => cx.window_of(cx.document_of(owner)).map(Into::into),
+        None => cx.window_remote_parent(window).map(Into::into),
+    }
+}
+
+/// The window of the browsing context `window`'s is the child of, wherever
+/// either is.
+fn parent_of<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: dom::DomWindow<'gc>,
+) -> Option<dom::DomWindow<'gc>> {
+    match window {
+        dom::DomWindow::Local(window) => parent_window(cx, window),
+        dom::DomWindow::Remote(window) => cx.remote_window_parent(window),
+    }
+}
+
+/// The top-level browsing context's window, up the parents from `window`.
+fn top_of<'gc>(cx: &dom::Cx<'_, 'gc>, mut window: dom::DomWindow<'gc>) -> dom::DomWindow<'gc> {
+    while let Some(parent) = parent_of(cx, window) {
+        window = parent;
+    }
+    window
 }
 
 /// Whether `window`'s document was discarded: it has no browsing context.
@@ -507,11 +542,11 @@ fn is_discarded<'gc>(cx: &crate::ApiCx<'_, 'gc>, window: elise::Gc<'gc, dom::Win
 pub(crate) fn parent<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::Window>,
-) -> Result<Option<elise::Gc<'gc, dom::Window>>, crate::ApiError> {
+) -> Result<Option<dom::DomWindow<'gc>>, crate::ApiError> {
     if is_discarded(cx, this) {
         return Ok(None);
     }
-    Ok(Some(parent_window(cx, this).unwrap_or(this)))
+    Ok(Some(parent_window(cx, this).unwrap_or(this.into())))
 }
 
 /// `top`: the top-level browsing context's window, up the parents; none
@@ -519,15 +554,11 @@ pub(crate) fn parent<'gc>(
 pub(crate) fn top<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::Window>,
-) -> Result<Option<elise::Gc<'gc, dom::Window>>, crate::ApiError> {
+) -> Result<Option<dom::DomWindow<'gc>>, crate::ApiError> {
     if is_discarded(cx, this) {
         return Ok(None);
     }
-    let mut window = this;
-    while let Some(parent) = parent_window(cx, window) {
-        window = parent;
-    }
-    Ok(Some(window))
+    Ok(Some(top_of(cx, this.into())))
 }
 
 /// `frameElement`: the iframe whose browsing context's window it is; none
@@ -963,29 +994,40 @@ pub(crate) fn blur<'gc>(
     Ok(())
 }
 
-/// The windows of `window`'s document-tree child browsing contexts: its
-/// document's iframes' that have one, in tree order (not in shadow trees).
-pub fn child_windows<'gc>(
+/// `window`'s document-tree child browsing contexts: its document's
+/// iframes that have one, each with its window (its content document's, or
+/// the remote one), in tree order (not in shadow trees).
+fn child_frames<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     window: elise::Gc<'gc, dom::Window>,
-) -> Vec<elise::Gc<'gc, dom::Window>> {
-    let mut windows = Vec::new();
+) -> Vec<(dom::NodeRef<'gc>, dom::DomWindow<'gc>)> {
+    let mut frames = Vec::new();
     let mut stack: Vec<_> = cx
         .first_child(cx.window_document(window))
         .into_iter()
         .collect();
     while let Some(node) = stack.pop() {
         if cx.is_iframe(node)
-            && let Some(child) = cx
-                .content_document(node)
-                .and_then(|document| cx.window_of(document))
+            && let Some(child) = iframe_window(cx, node)
         {
-            windows.push(child);
+            frames.push((node, child));
         }
         stack.extend(cx.next_sibling(node));
         stack.extend(cx.first_child(node));
     }
-    windows
+    frames
+}
+
+/// The windows of `window`'s document-tree child browsing contexts, in
+/// tree order: those of documents in another process too.
+pub fn child_windows<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::Window>,
+) -> Vec<dom::DomWindow<'gc>> {
+    child_frames(cx, window)
+        .into_iter()
+        .map(|(_, child)| child)
+        .collect()
 }
 
 /// The names of `window`'s child windows (HTML's document-tree child
@@ -995,12 +1037,9 @@ pub fn child_windows<'gc>(
 pub fn named_child_windows<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     window: elise::Gc<'gc, dom::Window>,
-) -> Vec<(String, elise::Gc<'gc, dom::Window>)> {
-    let mut named: Vec<(String, elise::Gc<'gc, dom::Window>)> = Vec::new();
-    for child in child_windows(cx, window) {
-        let Some(owner) = cx.frame_owner(cx.window_document(child)) else {
-            continue;
-        };
+) -> Vec<(String, dom::DomWindow<'gc>)> {
+    let mut named: Vec<(String, dom::DomWindow<'gc>)> = Vec::new();
+    for (owner, child) in child_frames(cx, window) {
         let Some(name) = cx.attribute_value_by_id(owner, names::local::NAME) else {
             continue;
         };
@@ -1010,6 +1049,69 @@ pub fn named_child_windows<'gc>(
         }
     }
     named
+}
+
+/// A remote window's child windows, in the browser's order: none once its
+/// frame is gone.
+pub fn remote_child_windows<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Vec<dom::DomWindow<'gc>> {
+    cx.remote_window_children(window)
+}
+
+/// The names of a remote window's child windows, each once, in the
+/// browser's order, none empty, with the first window of each: a child's
+/// name is its browsing context's, as the browser tells it (the parent's
+/// document, whose iframes' `name`s HTML reads, is in another process;
+/// Blink's `FrameTree::ScopedChild` reads the frame's name too).
+pub fn remote_named_child_windows<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Vec<(String, dom::DomWindow<'gc>)> {
+    let mut named: Vec<(String, dom::DomWindow<'gc>)> = Vec::new();
+    for child in cx.remote_window_children(window) {
+        let name = match child {
+            dom::DomWindow::Local(child) => cx.window_name(child),
+            dom::DomWindow::Remote(child) => cx.remote_window_name(child),
+        };
+        if !name.is_empty() && !named.iter().any(|(other, _)| *other == name) {
+            named.push((name, child));
+        }
+    }
+    named
+}
+
+/// A remote window's `parent`: the parent browsing context's window; a
+/// top-level one's is itself; none once its frame is gone.
+pub fn remote_parent<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Option<dom::DomWindow<'gc>> {
+    if cx.remote_window_detached(window) {
+        return None;
+    }
+    Some(cx.remote_window_parent(window).unwrap_or(window.into()))
+}
+
+/// A remote window's `top`: the top-level browsing context's window, up
+/// the parents; none once its frame is gone.
+pub fn remote_top<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Option<dom::DomWindow<'gc>> {
+    if cx.remote_window_detached(window) {
+        return None;
+    }
+    Some(top_of(cx, window.into()))
+}
+
+/// A remote window's `closed`: its frame is gone.
+pub fn remote_closed<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+) -> bool {
+    cx.remote_window_detached(window)
 }
 
 /// `length`: how many child browsing contexts its document has.
@@ -1026,7 +1128,7 @@ pub(crate) fn child_window<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::Window>,
     index: u32,
-) -> Result<Option<elise::Gc<'gc, dom::Window>>, crate::ApiError> {
+) -> Result<Option<dom::DomWindow<'gc>>, crate::ApiError> {
     Ok(child_windows(cx, this).get(index as usize).copied())
 }
 

@@ -438,11 +438,11 @@ pub struct ElementData {
     pub(crate) svg_class_name: Member<crate::SvgAnimatedString>,
     /// An `<iframe>`'s content document (`frame`).
     pub(crate) content_document: Member<Node>,
-    /// Whether this `<iframe>` currently hosts an out-of-process `RemoteFrame`
-    /// proxy (mutually exclusive with `content_document`; `contentDocument`
-    /// remains `null` while attribute changes and removal still notify the
-    /// frame client).
-    pub(crate) remote_frame: Cell<bool>,
+    /// An `<iframe>`'s browsing context's window, while its document is in
+    /// another process (`remote_window`; never with a `content_document`:
+    /// `contentDocument` is null, while attribute changes and removal still
+    /// tell the frame client).
+    pub(crate) remote_window: Member<crate::RemoteWindow>,
     /// A script element's external script waiting for its turn, if it
     /// waits for no parser (`script`).
     pub(crate) script: Member<crate::script::PendingScript>,
@@ -515,7 +515,7 @@ impl<'gc> Cx<'_, 'gc> {
                 style_declaration: None,
                 svg_class_name: None,
                 content_document: None,
-                remote_frame: Cell::new(false),
+                remote_window: None,
                 attr_nodes: None,
                 attribute_map: None,
                 inline_style: External::new(Cell::new(None)),

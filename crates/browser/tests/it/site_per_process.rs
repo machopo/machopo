@@ -2962,6 +2962,52 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
     let c_url = srv.url_for_host("c.test", "/c");
     let d_url = srv.url_for_host("d.test", "/d");
     let a_local_url = srv.url_for_host("a.test", "/alocal");
+/// Every frame of the tree is, in each renderer that has one of its frames,
+/// either that renderer's or proxied there (`CreateProxiesForSiteInstance`,
+/// `CreateProxiesForChildFrame`): not its ancestors alone.
+fn assert_mirrored(tab: &OopifTab) {
+    let tree = tab.contents.frame_tree();
+    let mut frames = vec![tree.root()];
+    let mut at = 0;
+    while let Some(&frame) = frames.get(at) {
+        frames.extend(tree.children(frame).iter().copied());
+        at += 1;
+    }
+    let renderers: std::collections::BTreeSet<_> = frames
+        .iter()
+        .filter_map(|&frame| tree.renderer_id(frame))
+        .collect();
+    for &frame in &frames {
+        for &renderer in &renderers {
+            let local = tree.renderer_id(frame) == Some(renderer);
+            assert_ne!(
+                local,
+                tree.has_proxy_in(frame, renderer),
+                "frame {frame:?} in renderer {renderer:?}: its own ({local}) or a proxy, not both"
+            );
+        }
+    }
+}
+
+/// A page with frames of two other sites, one with a frame of a third
+/// inside: each of the four renderers mirrors the whole tree, as each frame
+/// commits, as a frame is made later, as one moves to another's process and
+/// as one goes.
+#[test]
+fn every_renderer_of_a_tree_mirrors_all_of_it() {
+    let srv = server(&[
+        ("/b", Route::ok("text/html", "<p>b</p>")),
+        ("/b2", Route::ok("text/html", "<p>b2</p>")),
+        ("/d", Route::ok("text/html", "<p>d</p>")),
+    ]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let b2_url = srv.url_for_host("b.test", "/b2");
+    let d_url = srv.url_for_host("d.test", "/d");
+    let c_srv = server(&[(
+        "/c",
+        Route::ok("text/html", format!("<iframe src=\"{d_url}\"></iframe>")),
+    )]);
+    let c_url = c_srv.url_for_host("c.test", "/c");
     let top_srv = server(&[(
         "/",
         Route::ok(
@@ -2980,6 +3026,17 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
 
     let mut tab = OopifTab::start(in_process_launcher(), true);
     tab.contents.set_focus(true);
+                "<title>top</title><iframe id=one src=\"{b_url}\"></iframe>\
+                 <iframe id=two src=\"{c_url}\"></iframe>"
+            ),
+        ),
+    )]);
+    let committed = |tab: &OopifTab, frame, url: &str| {
+        let tree = tab.contents.frame_tree();
+        tree.url(frame) == Some(url) && !tree.has_speculative(frame)
+    };
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -3396,5 +3453,59 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         "MAX_FOCUS_ADVANCE_HOPS must bound cyclic handoffs and release input_in_flight"
     );
 
+            && committed(tab, children[0], &b_url)
+            && committed(tab, children[1], &c_url)
+            && tree
+                .children(children[1])
+                .first()
+                .is_some_and(|&inner| committed(tab, inner, &d_url))
+    });
+    let root = tab.contents.frame_tree().root();
+    let children = tab.contents.frame_tree().children(root).to_vec();
+    let inner = tab.contents.frame_tree().children(children[1])[0];
+    assert_eq!(tab.hosts.len(), 4);
+    assert_mirrored(&tab);
+    // The frame of `b.test` has a proxy of the one inside its sibling, which
+    // is no ancestor of it.
+    let r_b = tab.contents.frame_tree().renderer_id(children[0]).unwrap();
+    assert!(tab.contents.frame_tree().has_proxy_in(inner, r_b));
+
+    // A frame made later is proxied in the three other renderers.
+    tab.eval_main("const f = document.createElement('iframe'); f.id = 'three'; document.body.appendChild(f); 0");
+    tab.wait_for(|tab| tab.contents.frame_tree().children(root).len() == 3);
+    assert_mirrored(&tab);
+
+    // It goes to its sibling's process: that renderer's proxy of it is no
+    // more (the frame took its place), the others keep theirs.
+    let third = tab.contents.frame_tree().children(root)[2];
+    tab.eval_main(&format!(
+        "document.getElementById('three').src = '{b2_url}'; 0"
+    ));
+    tab.wait_for(|tab| committed(tab, third, &b2_url));
+    assert_eq!(tab.contents.frame_tree().renderer_id(third), Some(r_b));
+    assert_eq!(tab.hosts.len(), 4);
+    assert_mirrored(&tab);
+
+    // The first frame goes to the innermost one's process: the renderer it
+    // leaves, which has the third frame still, has a proxy where its local
+    // root was.
+    tab.eval_main(&format!(
+        "document.getElementById('one').src = '{d_url}'; 0"
+    ));
+    tab.wait_for(|tab| committed(tab, children[0], &d_url));
+    assert_eq!(
+        tab.contents.frame_tree().renderer_id(children[0]),
+        tab.contents.frame_tree().renderer_id(inner)
+    );
+    assert!(tab.contents.frame_tree().has_proxy_in(children[0], r_b));
+    assert_eq!(tab.hosts.len(), 4);
+    assert_mirrored(&tab);
+
+    // The frame with one inside goes: its renderer goes with it, and what
+    // is left mirrors what is left.
+    tab.eval_main("document.getElementById('two').remove(); 0");
+    tab.wait_for(|tab| tab.hosts.len() == 3);
+    assert_eq!(tab.contents.frame_tree().children(root).len(), 2);
+    assert_mirrored(&tab);
     tab.shutdown();
 }

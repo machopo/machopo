@@ -1,0 +1,170 @@
+# RFC 0147, Stage 1b: the windows of frames in other processes on the
+# renderer's side (`dom::RemoteWindow` and its place among the windows,
+# the members of a remote receiver, the global proxy kept as a frame's
+# document goes to another process and comes back).
+timeout = 2400
+test = ["sh", "-c", "cargo test -q -p dom --test it frames:: && cargo test -q -p dom_js --test it remote_"]
+
+[[mutant]]
+name = "a child told to follow another goes before it"
+file = "crates/dom/src/remote_window.rs"
+from = '''                .map_or(existing.len(), |index| index.saturating_add(1)),'''
+to = '''                .map_or(existing.len(), |index| index),'''
+
+[[mutant]]
+name = "a child with no sibling before it goes last"
+file = "crates/dom/src/remote_window.rs"
+from = '''            None => 0,'''
+to = '''            None => existing.len(),'''
+
+[[mutant]]
+name = "a detached window stays among its parent's children"
+file = "crates/dom/src/remote_window.rs"
+from = '''            self.remove_child_window(parent, window.into());'''
+to = '''            let _ = parent;'''
+
+[[mutant]]
+name = "a detached window's remote children stay"
+file = "crates/dom/src/remote_window.rs"
+from = '''                DomWindow::Remote(child) => self.detach_remote_window(child),'''
+to = '''                DomWindow::Remote(_) => {}'''
+
+[[mutant]]
+name = "a detached window's local child keeps it as its parent"
+file = "crates/dom/src/remote_window.rs"
+from = '''                DomWindow::Local(child) => child.remote_parent.set(self.gc, None),'''
+to = '''                DomWindow::Local(_) => {}'''
+
+[[mutant]]
+name = "a navigated local root's old window stays in its parent's children"
+file = "crates/dom/src/remote_window.rs"
+from = '''                child.local.set(self.gc, Some(after));'''
+to = '''                let _ = after;'''
+
+[[mutant]]
+name = "a navigated local root's new window has no remote parent"
+file = "crates/dom/src/remote_window.rs"
+from = '''        after.remote_parent.set(self.gc, Some(parent));'''
+to = '''        let _ = after;'''
+
+[[mutant]]
+name = "a discarded document's remote iframes keep their windows"
+file = "crates/dom/src/frame.rs"
+from = '''                    self.detach_remote_window(remote);'''
+to = '''                    let _ = remote;'''
+
+[[mutant]]
+name = "a named iframe of another process isn't found"
+file = "crates/dom/src/ids.rs"
+from = '''            self.content_document(iframe).is_some() || self.is_remote_frame(iframe)'''
+to = '''            self.content_document(iframe).is_some()'''
+
+[[mutant]]
+name = "an iframe of another process has no window"
+file = "crates/dom_api/src/frame.rs"
+from = '''        None => cx.remote_window(iframe).map(Into::into),'''
+to = '''        None => None,'''
+
+[[mutant]]
+name = "a local root has no remote parent"
+file = "crates/dom_api/src/frame.rs"
+from = '''        None => cx.window_remote_parent(window).map(Into::into),'''
+to = '''        None => None,'''
+
+[[mutant]]
+name = "a top-level remote window has no parent"
+file = "crates/dom_api/src/frame.rs"
+from = '''    Some(cx.remote_window_parent(window).unwrap_or(window.into()))'''
+to = '''    cx.remote_window_parent(window)'''
+
+[[mutant]]
+name = "a remote window is its own top"
+file = "crates/dom_api/src/frame.rs"
+from = '''    Some(top_of(cx, window.into()))'''
+to = '''    Some(window.into())'''
+
+[[mutant]]
+name = "a remote child has no name"
+file = "crates/dom_api/src/frame.rs"
+from = '''            dom::DomWindow::Remote(child) => cx.remote_window_name(child),'''
+to = '''            dom::DomWindow::Remote(_) => String::new(),'''
+
+[[mutant]]
+name = "a local child of a remote window has no name"
+file = "crates/dom_api/src/frame.rs"
+from = '''            dom::DomWindow::Local(child) => cx.window_name(child),'''
+to = '''            dom::DomWindow::Local(_) => String::new(),'''
+
+[[mutant]]
+name = "a removed iframe's remote window isn't detached"
+file = "crates/dom_api/src/frame.rs"
+from = '''                    cx.detach_remote_window(remote);'''
+to = '''                    let _ = remote;'''
+
+[[mutant]]
+name = "a frame swapped to remote gets a new proxy"
+file = "crates/dom_js/src/frames.rs"
+from = '''    crate::window::create_remote_window_proxy(scope.scope(), &window, Some(proxy));'''
+to = '''    crate::window::create_remote_window_proxy(scope.scope(), &window, None::<v8::Local<v8::Object>>.or(Some(proxy)).filter(|_| false));'''
+
+[[mutant]]
+name = "a frame swapped back gets a new proxy"
+file = "crates/dom_js/src/frames.rs"
+from = '''    let context = create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);'''
+to = '''    let context = create_window_realm(scope.scope(), "about:blank", proxy.filter(|_| false), cross_origin_isolated);'''
+
+[[mutant]]
+name = "a proxy told of again keeps its old name"
+file = "crates/dom_js/src/frames.rs"
+from = '''            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));'''
+to = '''            .mutate(|cx| drop((window.get(cx.gc), name)));'''
+
+[[mutant]]
+name = "a proxy's new replicated name isn't its window's"
+file = "crates/dom_js/src/engine.rs"
+from = '''            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));'''
+to = '''            .mutate(|cx| drop((window.get(cx.gc), name)));'''
+
+[[mutant]]
+name = "a deleted proxy's window isn't detached"
+file = "crates/dom_js/src/frames.rs"
+from = '''        .mutate(|cx| cx.detach_remote_window(removed.window.get(cx.gc)));'''
+to = '''        .mutate(|cx| drop(removed.window.get(cx.gc)));'''
+
+[[mutant]]
+name = "a local root isn't put under its remote parent"
+file = "crates/dom_js/src/engine.rs"
+from = '''                            cx.set_window_remote_parent(after, parent, last);'''
+to = '''                            let _ = (after, parent, last);'''
+
+[[mutant]]
+name = "a local root is first under its remote parent"
+file = "crates/dom_js/src/engine.rs"
+from = '''                            let last = cx.remote_window_children(parent).last().copied();'''
+to = '''                            let last = None;'''
+
+[[mutant]]
+name = "a navigated local root isn't moved under its parent"
+file = "crates/dom_js/src/engine.rs"
+from = '''                        (Some(before), _) => cx.move_window_remote_parent(before, after),'''
+to = '''                        (Some(_), _) => {}'''
+
+[[mutant]]
+name = "a remote window's window is null"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''        ("window" | "self" | "frames", MemberKind::Getter) => rv.set(this.into()),'''
+to = '''        ("window" | "self" | "frames", MemberKind::Getter) => rv.set_null(),'''
+
+[[mutant]]
+name = "a remote window's top is its parent"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''                    let found = if M::NAME == "top" {'''
+to = '''                    let found = if M::NAME == "top" && false {'''
+
+[[mutant]]
+name = "a remote window is never closed"
+file = "crates/dom_api/src/frame.rs"
+from = '''    cx.remote_window_detached(window)
+}'''
+to = '''    cx.remote_window_detached(window) && false
+}'''

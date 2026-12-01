@@ -4807,3 +4807,249 @@ fn oopif_selection_active_inactive_and_single_caret_across_a_b_a_in_process() {
 fn oopif_selection_active_inactive_and_single_caret_across_a_b_a_multi_process() {
     run_oopif_selection_active_inactive_and_single_caret_across_a_b_a(multi_process());
 }
+
+/// A page's script that reports `expression`'s value once `ready` holds,
+/// polled (a frame of another process arrives when the browser says so):
+/// a request to `/report?<who>=<value>`, or `<who>=timeout:<value>` if
+/// `ready` never held.
+fn report_when(who: &str, ready: &str, expression: &str) -> String {
+    format!(
+        "<script>(() => {{ let tries = 0; const poll = () => {{ \
+         let ready = false; try {{ ready = !!({ready}); }} catch (e) {{}} \
+         if (!ready && ++tries < 1000) {{ setTimeout(poll, 10); return; }} \
+         let value; try {{ value = String({expression}); }} catch (e) {{ value = 'threw ' + e.name; }} \
+         new Image().src = '/report?{who}=' + encodeURIComponent((ready ? '' : 'timeout:') + value); \
+         }}; poll(); }})()</script>"
+    )
+}
+
+/// `name` thrown reading `expression`, or `read`.
+fn refused(expression: &str) -> String {
+    format!("(() => {{ try {{ {expression}; return 'read' }} catch (e) {{ return e.name }} }})()")
+}
+
+/// A page of `a.test` with three frames, of `b.test`, `c.test` and
+/// `b.test` again: each frame's script reaches the others through its
+/// parent's window, those of its own process as any window and those of
+/// another through the cross-origin members alone, in the tree's order and
+/// by their names; and the page reaches its frames, each window the one it
+/// held before the frame's document went to another process.
+fn run_oopif_remote_windows(launcher: RendererLauncher) {
+    let one = format!(
+        "<!doctype html><title>one</title>{}",
+        report_when(
+            "one",
+            "parent.length === 3 && parent[2].document.readyState === 'complete' \
+             && parent[2].document.title === 'three'",
+            &format!(
+                "[parent !== window, top === parent, parent.length, parent[0] === window, \
+                 parent.one === window, parent[1].parent === parent, parent.two === parent[1], \
+                 parent[1].top === top, parent[1].length, {}, parent[2] === parent.three, \
+                 parent[2].document.title, {}, typeof parent.postMessage, parent.closed]",
+                refused("parent[1].document"),
+                refused("parent.document"),
+            ),
+        )
+    );
+    let two = format!(
+        "<!doctype html><title>two</title>{}",
+        report_when(
+            "two",
+            "parent.length === 3",
+            &format!(
+                "[top === parent, parent.length, parent[1] === window, parent.two === window, \
+                 parent[0] !== parent[2], parent[0].parent === parent, parent.one === parent[0], \
+                 parent.three === parent[2], {}, {}]",
+                refused("parent[0].document"),
+                refused("parent[2].document"),
+            ),
+        )
+    );
+    let three = format!(
+        "<!doctype html><title>three</title>{}",
+        report_when(
+            "three",
+            "parent.length === 3 && parent[0].document.title === 'one'",
+            "[parent[2] === window, parent.three === window, parent[0].document.title, \
+             parent[0].parent === parent]",
+        )
+    );
+    let srv = server(&[
+        ("/one", Route::ok("text/html", one)),
+        ("/two", Route::ok("text/html", two)),
+        ("/three", Route::ok("text/html", three)),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+    let page = format!(
+        "<!doctype html><title>top</title>\
+         <iframe name=one src='{}'></iframe><iframe name=two src='{}'></iframe>\
+         <iframe name=three src='{}'></iframe>\
+         <script>const frame = [...document.querySelectorAll('iframe')]; \
+         const before = frame.map(f => f.contentWindow);</script>{}",
+        srv.url_for_host("b.test", "/one"),
+        srv.url_for_host("c.test", "/two"),
+        srv.url_for_host("b.test", "/three"),
+        report_when(
+            "top",
+            // Each frame's document is of another process: none is read.
+            &format!(
+                "frame.every(f => f.contentDocument === null) && {} === 'SecurityError' \
+                 && {} === 'SecurityError' && {} === 'SecurityError'",
+                refused("frames[0].document"),
+                refused("frames[1].document"),
+                refused("frames[2].document"),
+            ),
+            "[length, frame.every((f, i) => f.contentWindow === before[i]), \
+             frame.every((f, i) => frames[i] === before[i]), window.one === before[0], \
+             window.two === before[1], window.three === before[2], \
+             before.every(w => w.parent === window && w.top === window), \
+             before.map(w => w.closed).join('/'), before.map(w => w.length).join('/')]",
+        ),
+    );
+    let top_srv = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&top_srv.url_for_host("a.test", "/"));
+    let reports = |srv: &TestServer| -> Vec<String> {
+        srv.requests()
+            .into_iter()
+            .filter_map(|request| request.target.strip_prefix("/report?").map(str::to_owned))
+            .collect()
+    };
+    h.until(|_| reports(&srv).len() == 3 && reports(&top_srv).len() == 1);
+    let mut frames = reports(&srv);
+    frames.sort();
+    assert_eq!(
+        frames,
+        [
+            "one=true%2Ctrue%2C3%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2C0%2CSecurityError%2Ctrue\
+             %2Cthree%2CSecurityError%2Cfunction%2Cfalse",
+            "three=true%2Ctrue%2Cone%2Ctrue",
+            "two=true%2C3%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2CSecurityError%2CSecurityError",
+        ]
+    );
+    assert_eq!(
+        reports(&top_srv),
+        ["top=3%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2Ctrue%2Cfalse%2Ffalse%2Ffalse%2C0%2F0%2F0"]
+    );
+    h.shutdown();
+}
+
+#[test]
+fn oopif_remote_windows_in_process() {
+    run_oopif_remote_windows(in_process());
+}
+
+#[test]
+fn oopif_remote_windows_multi_process() {
+    run_oopif_remote_windows(multi_process());
+}
+
+/// A frame's document goes from a process of its own to its sibling's, and
+/// then its iframe is removed: the window the sibling held of it is the same
+/// object throughout, first reached through the cross-origin members alone,
+/// then its own process's, then closed. The sibling tells the page to move
+/// on by making a frame of its own, which the page counts through the
+/// sibling's remote window (`frames[0].length`: the frames can't message it
+/// yet), so the page's renderer has a proxy of a frame made later too.
+fn run_oopif_remote_window_comes_to_its_siblings_process(launcher: RendererLauncher) {
+    let step = |who: &str, ready: &str, expression: &str, then: &str| {
+        format!(
+            "const {who} = (tries = 0) => {{ let ready = false; \
+             try {{ ready = !!({ready}); }} catch (e) {{}} \
+             if (!ready && tries < 1000) {{ setTimeout({who}, 10, tries + 1); return; }} \
+             let value; try {{ value = String({expression}); }} catch (e) {{ value = 'threw ' + e.name; }} \
+             new Image().src = '/report?{who}=' + encodeURIComponent((ready ? '' : 'timeout:') + value); \
+             {then} }};"
+        )
+    };
+    let signal = "document.body.appendChild(document.createElement('iframe'));";
+    let one = format!(
+        "<!doctype html><title>one</title><body><script>let held; {}{}{} held_();</script>",
+        step(
+            "held_",
+            &format!(
+                "parent.length === 2 && {} === 'SecurityError'",
+                refused("parent[1].document")
+            ),
+            "(held = parent[1], [held === parent.two, held.closed])",
+            &format!("{signal} moved();"),
+        ),
+        step(
+            "moved",
+            "held.document.title === 'two-b' && held.document.readyState === 'complete'",
+            "[held === parent[1], held === parent.two, parent.length, held.parent === parent, \
+             held.top === top, held.closed]",
+            &format!("{signal} dropped();"),
+        ),
+        step(
+            "dropped",
+            "parent.length === 1",
+            &format!(
+                "[held.closed, held.parent === null, parent[0] === window, {}]",
+                refused("parent.two")
+            ),
+            "",
+        ),
+    );
+    let srv = server(&[
+        ("/one", Route::ok("text/html", one)),
+        (
+            "/two",
+            Route::ok("text/html", "<!doctype html><title>two-c</title>"),
+        ),
+        (
+            "/two-b",
+            Route::ok("text/html", "<!doctype html><title>two-b</title>"),
+        ),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+    let page = format!(
+        "<!doctype html><title>top</title>\
+         <iframe name=one src='{}'></iframe><iframe name=two src='{}'></iframe>\
+         <script>const two = document.querySelector('[name=two]'); \
+         const when = (count, act) => {{ let ready = false; \
+         try {{ ready = frames[0].length === count; }} catch (e) {{}} \
+         if (ready) act(); else setTimeout(when, 10, count, act); }}; \
+         when(1, () => {{ two.src = '{}'; when(2, () => two.remove()); }});</script>",
+        srv.url_for_host("b.test", "/one"),
+        srv.url_for_host("c.test", "/two"),
+        srv.url_for_host("b.test", "/two-b"),
+    );
+    let top_srv = server(&[("/", Route::ok("text/html", page))]);
+
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&top_srv.url_for_host("a.test", "/"));
+    let report = |name: &str| -> Option<String> {
+        srv.requests().into_iter().find_map(|request| {
+            request
+                .target
+                .strip_prefix(&format!("/report?{name}="))
+                .map(str::to_owned)
+        })
+    };
+    h.until(|_| report("dropped").is_some());
+    assert_eq!(report("held_").as_deref(), Some("true%2Cfalse"));
+    assert_eq!(
+        report("moved").as_deref(),
+        Some("true%2Ctrue%2C2%2Ctrue%2Ctrue%2Cfalse")
+    );
+    assert_eq!(
+        report("dropped").as_deref(),
+        Some("true%2Ctrue%2Ctrue%2CSecurityError")
+    );
+    h.shutdown();
+}
+
+#[test]
+fn oopif_remote_window_comes_to_its_siblings_process_in_process() {
+    run_oopif_remote_window_comes_to_its_siblings_process(in_process());
+}
+
+#[test]
+fn oopif_remote_window_comes_to_its_siblings_process_multi_process() {
+    run_oopif_remote_window_comes_to_its_siblings_process(multi_process());
+}

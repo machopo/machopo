@@ -64,11 +64,9 @@ pub fn named_property<'gc>(
     let document = cx.window_document(window);
     match cx.window_named(document, name) {
         WindowNamed::None => NamedProperty::None,
-        WindowNamed::Frame(iframe) => cx
-            .content_document(iframe)
-            .and_then(|child| cx.window_of(child))
+        WindowNamed::Frame(iframe) => crate::frame::iframe_window(cx, iframe)
             .map_or(NamedProperty::None, |child| {
-                NamedProperty::Object(ObjectRef::Window(child))
+                NamedProperty::Object(child.into())
             }),
         WindowNamed::One(element) => NamedProperty::Object(ObjectRef::Node(element)),
         WindowNamed::Several => NamedProperty::Several,

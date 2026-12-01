@@ -1481,6 +1481,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::Event(event) => event.erase(),
         ObjectRef::EventTarget(target) => target.erase(),
         ObjectRef::Window(window) => window.erase(),
+        ObjectRef::RemoteWindow(window) => window.erase(),
         ObjectRef::WorkerGlobal(global) => global.erase(),
         ObjectRef::Location(location) => location.erase(),
         ObjectRef::History(history) => history.erase(),

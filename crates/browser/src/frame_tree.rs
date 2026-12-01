@@ -1883,6 +1883,10 @@ impl FrameTree {
             origin,
             storage_key,
         );
+        // Its browsing context's name is its container's `name` as it is
+        // made (`FrameTreeNode`'s `frame_name`): what the other renderers'
+        // proxies of it are found by, before its renderer tells of another.
+        name.clone_into(&mut child.name);
         child.pending_sandbox = sandbox;
         child.sandbox = sandbox;
         child.policy_container = policy_container;
@@ -2903,7 +2907,8 @@ mod tests {
         assert_eq!(
             tree.replication_state(child),
             Some(FrameReplicationState {
-                name: String::new(),
+                // Its container's `name`, as it was made.
+                name: "sub".to_owned(),
                 origin: ReplicatedOrigin::Tuple {
                     scheme: "https".to_owned(),
                     host: "b.example".to_owned(),

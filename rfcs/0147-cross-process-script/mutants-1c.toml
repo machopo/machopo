@@ -1,0 +1,96 @@
+# RFC 0147, Stage 1c: the browser mirrors a tree's frames in every renderer
+# with one of them (proxies in tree order, each naming the sibling before
+# it; a frame made later; a local root in its proxy's place; the renderer a
+# local root left), and the engine puts them where the browser says.
+timeout = 3000
+test = ["sh", "-c", "cargo test -q -p dom_js --test it remote_ && cargo test -q -p browser --test it every_renderer_of_a_tree && cargo test -q -p shell --test it oopif_remote_window"]
+
+[[mutant]]
+name = "a renderer mirrors the root alone"
+file = "crates/browser/src/web_contents.rs"
+from = '''            stack.extend(self.frame_tree.children(frame).iter().rev().copied());'''
+to = '''            let _ = frame;'''
+
+[[mutant]]
+name = "a proxy names no sibling before it"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.token_in(before, target_renderer)'''
+to = '''            self.token_in(before, target_renderer).filter(|_| false)'''
+
+[[mutant]]
+name = "a frame made later is proxied nowhere"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.ensure_proxy(hosts, frame, &proxy.site_instance);'''
+to = '''            let _ = proxy;'''
+
+[[mutant]]
+name = "a renderer a local root left has no proxy of it"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.ensure_proxy(hosts, node, &old_host.site_instance);'''
+to = '''                let _ = node;'''
+
+[[mutant]]
+name = "a frame that came to a renderer keeps its proxy there"
+file = "crates/browser/src/web_contents.rs"
+from = '''            let _ = self.frame_tree.remove_proxy(node, new_renderer);'''
+to = '''            let _ = new_renderer;'''
+
+[[mutant]]
+name = "a local root replaces no proxy"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            replaces: init.replaces,'''
+to = '''            replaces: init.replaces.filter(|_| false),'''
+
+[[mutant]]
+name = "a new child frame has no name"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        name.clone_into(&mut child.name);'''
+to = '''        let _ = name;'''
+
+[[mutant]]
+name = "a proxy after a remote sibling goes first"
+file = "crates/dom_js/src/frames.rs"
+from = '''                    (Some(previous), _) => Some(previous.get(cx.gc).into()),'''
+to = '''                    (Some(_), _) => None,'''
+
+[[mutant]]
+name = "a proxy after a local root goes first"
+file = "crates/dom_js/src/frames.rs"
+from = '''                    (None, Some(previous)) => cx.window_of(previous.get(cx.gc)).map(Into::into),'''
+to = '''                    (None, Some(_)) => None,'''
+
+[[mutant]]
+name = "a local root isn't put in its proxy's place"
+file = "crates/dom_js/src/engine.rs"
+from = '''                        cx.replace_remote_window(replaced.get(cx.gc), after);'''
+to = '''                        let _ = replaced;'''
+
+[[mutant]]
+name = "a local root that replaces a proxy gets a new window proxy"
+file = "crates/dom_js/src/engine.rs"
+from = '''            let replaced = replaced.as_ref()?;'''
+to = '''            let replaced = replaced.as_ref().filter(|_| false)?;'''
+
+[[mutant]]
+name = "a replaced proxy's slot has no window"
+file = "crates/dom/src/remote_window.rs"
+from = '''                        child.local.set(self.gc, Some(window));'''
+to = '''                        let _ = window;'''
+
+[[mutant]]
+name = "a replaced proxy stays in its slot"
+file = "crates/dom/src/remote_window.rs"
+from = '''                        child.remote.set(self.gc, None);'''
+to = '''                        let _ = child;'''
+
+[[mutant]]
+name = "a destroyed local root stays among its parent's children"
+file = "crates/dom/src/remote_window.rs"
+from = '''            self.remove_child_window(parent, DomWindow::Local(window));'''
+to = '''            let _ = parent;'''
+
+[[mutant]]
+name = "a destroyed local root's window isn't unlinked"
+file = "crates/dom_js/src/engine.rs"
+from = '''                        cx.clear_window_remote_parent(window);'''
+to = '''                        let _ = window;'''

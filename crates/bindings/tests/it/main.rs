@@ -21,6 +21,7 @@ mod isolate_state;
 mod modules;
 mod out_of_memory;
 mod promise_resolvers;
+mod remote_context;
 mod stack_traces;
 mod termination;
 mod unified_heap;

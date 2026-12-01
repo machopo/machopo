@@ -577,6 +577,9 @@ struct LocalRootWidget {
     is_main_frame: bool,
     parent: Option<RemoteFrameToken>,
     replication: FrameReplicationState,
+    /// This frame's proxy in this renderer, which the local root takes the
+    /// place of as it commits.
+    replaces: Option<RemoteFrameToken>,
     /// Browser sender bound to `self.token`.
     to_browser: BrowserSender,
     /// The widget created on `CreateLocalRoot`, until this local root's first
@@ -687,6 +690,7 @@ pub(super) struct PendingRemoteFrame {
     pub(super) token: RemoteFrameToken,
     pub(super) devtools_frame_token: DevToolsFrameToken,
     pub(super) parent: Option<FrameToken>,
+    pub(super) previous_sibling: Option<FrameToken>,
     pub(super) is_main_frame: bool,
     pub(super) replication: FrameReplicationState,
     pub(super) surface_id: Option<protocol::viz::SurfaceId>,
@@ -1227,6 +1231,7 @@ impl RenderThread {
         is_main_frame: bool,
         parent: Option<RemoteFrameToken>,
         replication: FrameReplicationState,
+        replaces: Option<RemoteFrameToken>,
         frame_sink_id: FrameSinkId,
         visual_properties: VisualProperties,
         hidden: bool,
@@ -1307,6 +1312,7 @@ impl RenderThread {
             is_main_frame,
             parent,
             replication,
+            replaces,
             to_browser: bound,
             widget,
             visual_properties: VisualProperties::default(),
@@ -1540,6 +1546,7 @@ impl RenderThread {
                 is_main_frame: true,
                 parent: None,
                 replication: FrameReplicationState::default(),
+                replaces: None,
                 to_browser: opened.to_browser,
                 widget,
                 visual_properties: VisualProperties::default(),
@@ -1681,12 +1688,17 @@ impl RenderThread {
         self.sync_devtools_wants();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the message's fields, as `handle_create_local_root` takes its own"
+    )]
     fn handle_create_remote_frame(
         &mut self,
         page: PageToken,
         token: RemoteFrameToken,
         devtools_frame_token: DevToolsFrameToken,
         parent: Option<FrameToken>,
+        previous_sibling: Option<FrameToken>,
         is_main_frame: bool,
         replication: FrameReplicationState,
     ) {
@@ -1712,6 +1724,7 @@ impl RenderThread {
                     devtools_token: devtools_frame_token,
                     page: page_id,
                     parent,
+                    previous_sibling,
                     is_main_frame,
                     replication,
                 });
@@ -1726,6 +1739,7 @@ impl RenderThread {
             existing.page = page;
             existing.devtools_frame_token = devtools_frame_token;
             existing.parent = parent;
+            existing.previous_sibling = previous_sibling;
             existing.is_main_frame = is_main_frame;
             existing.replication = replication;
             existing.crashed = false;
@@ -1736,6 +1750,7 @@ impl RenderThread {
             token,
             devtools_frame_token,
             parent,
+            previous_sibling,
             is_main_frame,
             replication,
             surface_id: None,
@@ -1841,6 +1856,7 @@ impl RenderThread {
                 is_main_frame,
                 parent,
                 replication,
+                replaces,
                 frame_sink_id,
                 visual_properties,
                 hidden,
@@ -1854,6 +1870,7 @@ impl RenderThread {
                     is_main_frame,
                     parent,
                     replication,
+                    replaces,
                     frame_sink_id,
                     visual_properties,
                     hidden,
@@ -1869,6 +1886,7 @@ impl RenderThread {
                 token,
                 devtools_frame_token,
                 parent,
+                previous_sibling,
                 is_main_frame,
                 replication,
             } => {
@@ -1877,6 +1895,7 @@ impl RenderThread {
                     token,
                     devtools_frame_token,
                     parent,
+                    previous_sibling,
                     is_main_frame,
                     replication,
                 );
@@ -3265,6 +3284,7 @@ mod tests {
             is_main_frame: bool,
             parent: Option<RemoteFrameToken>,
             replication: FrameReplicationState,
+            _replaces: Option<RemoteFrameToken>,
         ) {
             if let Some(entry) = self.roots.get_mut(&root) {
                 entry.is_main_frame = is_main_frame;
@@ -3853,6 +3873,7 @@ mod tests {
                 token: parent_remote,
                 devtools_frame_token: DevToolsFrameToken([0xA1; 16]),
                 parent: None,
+                previous_sibling: None,
                 is_main_frame: true,
                 replication: FrameReplicationState {
                     name: "initial".to_owned(),
@@ -3883,6 +3904,7 @@ mod tests {
                 token: dropped_remote,
                 devtools_frame_token: DevToolsFrameToken([0xA2; 16]),
                 parent: Some(FrameToken::Remote(parent_remote)),
+                previous_sibling: None,
                 is_main_frame: false,
                 replication: FrameReplicationState::default(),
             },
@@ -3915,6 +3937,7 @@ mod tests {
                     name: "oopif-child".to_owned(),
                     ..FrameReplicationState::default()
                 },
+                replaces: None,
                 frame_sink_id: FrameSinkId {
                     client_id: 1,
                     sink_id: 2,
@@ -4332,6 +4355,7 @@ mod tests {
                 token: remote,
                 devtools_frame_token: DevToolsFrameToken([0x11; 16]),
                 parent: None,
+                previous_sibling: None,
                 is_main_frame: false,
                 replication: FrameReplicationState::default(),
             },
@@ -4356,6 +4380,7 @@ mod tests {
                 is_main_frame: true,
                 parent: None,
                 replication: FrameReplicationState::default(),
+                replaces: None,
                 frame_sink_id: FrameSinkId {
                     client_id: 1,
                     sink_id: 1,

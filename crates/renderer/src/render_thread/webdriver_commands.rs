@@ -339,8 +339,15 @@ impl ActiveRoot<'_> {
                     .read(|cx| {
                         let window = cx.window_of(document.get(cx.gc))?;
                         let child = *dom_api::child_windows(cx, window).get(usize::from(index))?;
-                        cx.frame_owner(cx.window_document(child))
-                            .map(|owner| cx.node_id(owner))
+                        // One of a document in another process counts
+                        // too: its iframe, which has no document here.
+                        match child {
+                            dom::DomWindow::Local(child) => {
+                                cx.frame_owner(cx.window_document(child))
+                            }
+                            dom::DomWindow::Remote(child) => cx.remote_window_owner(child),
+                        }
+                        .map(|owner| cx.node_id(owner))
                     })
                     .ok_or_else(no_frame)?
             }

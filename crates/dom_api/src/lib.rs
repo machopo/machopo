@@ -179,7 +179,8 @@ pub use frame::{
     ReplicatedOrigin, SurfaceId, WindowOpen, child_navigation_here, child_windows,
     document_cross_origin_isolated, document_sandbox, documents_in_tree_order,
     fill_initial_about_blank, frame_tree_walks_for_testing, iframe_sandbox, named_child_windows,
-    navigate_child_to_fragment, new_frame_token, note_blocked_script, origin, same_origin,
+    navigate_child_to_fragment, new_frame_token, note_blocked_script, origin, remote_child_windows,
+    remote_closed, remote_named_child_windows, remote_parent, remote_top, same_origin,
     scripting_disabled, set_document_cross_origin_isolated, set_document_sandbox, update_elements,
 };
 pub use history::{

@@ -361,6 +361,9 @@ pub struct LocalRootInit {
     pub is_main_frame: bool,
     pub parent: Option<RemoteFrameToken>,
     pub replication: FrameReplicationState,
+    /// The frame's proxy in that renderer, which the local root takes the
+    /// place of as it commits.
+    pub replaces: Option<RemoteFrameToken>,
     pub frame_sink_id: FrameSinkId,
     pub visual_properties: VisualProperties,
     pub hidden: bool,
@@ -1085,6 +1088,7 @@ impl RenderProcessHost {
             is_main_frame: init.is_main_frame,
             parent: init.parent,
             replication: init.replication,
+            replaces: init.replaces,
             frame_sink_id: init.frame_sink_id,
             visual_properties: init.visual_properties,
             hidden: init.hidden,

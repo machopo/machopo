@@ -381,6 +381,9 @@ pub struct RemoteFrameInit {
     pub token: crate::RemoteFrameToken,
     pub devtools_token: crate::DevToolsFrameToken,
     pub parent: Option<crate::FrameToken>,
+    /// The frame before it among its parent's children (none: the first),
+    /// when its parent is a proxy too.
+    pub previous_sibling: Option<crate::FrameToken>,
     pub is_main_frame: bool,
     pub replication: crate::FrameReplicationState,
 }
@@ -843,13 +846,17 @@ pub trait ScriptEngine: ParserHost {
 
     /// Configures main-frame vs subframe local-root metadata (`is_main_frame`,
     /// remote parent proxy, and initial replicated state) on a freshly created
-    /// local root. Defaults to a no-op for engines that only host main frames.
+    /// local root. `replaces` is the frame's proxy in this engine, which the
+    /// local root takes the place of as its first document commits (its
+    /// place among its parent's children, and its window's global proxy).
+    /// Defaults to a no-op for engines that only host main frames.
     fn configure_local_root(
         &mut self,
         _root: crate::FrameId,
         _is_main_frame: bool,
         _parent: Option<crate::RemoteFrameToken>,
         _replication: crate::FrameReplicationState,
+        _replaces: Option<crate::RemoteFrameToken>,
     ) {
     }
 

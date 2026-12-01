@@ -8,9 +8,10 @@
 
 use dom::ElementChange::Frame;
 use dom::{
-    Cx, Dom, FrameOwnerChange, NodeRef, QualName, ShadowRootInit, ShadowRootMode,
-    SlotAssignmentMode,
+    Cx, Dom, DomWindow, FrameOwnerChange, NodeRef, QualName, RemoteWindowParent, ShadowRootInit,
+    ShadowRootMode, SlotAssignmentMode,
 };
+use elise::Gc;
 
 /// A document with a window and a `<body>`: the `<body>`.
 fn page<'gc>(cx: &Cx<'_, 'gc>) -> NodeRef<'gc> {
@@ -293,13 +294,16 @@ fn a_documents_load_says_how_its_subresources_use_the_cache() {
 }
 
 #[test]
-fn remote_frame_flag_is_mutually_exclusive_with_content_document_and_cleared_on_discard() {
+fn an_iframes_remote_window_is_never_with_a_content_document_and_goes_with_its_container() {
     let mut dom = Dom::new();
     dom.mutate(|cx| {
         let body = page(cx);
         let top = cx.document_of(body);
         let iframe = cx.create_element(top, QualName::html("iframe"));
         cx.append_child(body, iframe).unwrap();
+        let remote = |owner| {
+            cx.create_remote_window([7; 16], String::new(), RemoteWindowParent::Owner(owner))
+        };
 
         assert!(!cx.is_remote_frame(iframe));
         let child = cx.document_of(page(cx));
@@ -307,13 +311,21 @@ fn remote_frame_flag_is_mutually_exclusive_with_content_document_and_cleared_on_
         assert!(!cx.is_remote_frame(iframe));
         assert_eq!(id(cx, cx.content_document(iframe)), Some(cx.node_id(child)));
 
-        // Setting remote detaches the local content_document link.
-        cx.set_remote_frame(iframe, true);
+        // A remote window unlinks the content document.
+        let window = remote(iframe);
         assert!(cx.is_remote_frame(iframe));
+        assert!(
+            cx.remote_window(iframe)
+                .is_some_and(|w| Gc::ptr_eq(w, window))
+        );
+        assert!(
+            cx.remote_window_owner(window)
+                .is_some_and(|o| Gc::ptr_eq(o, iframe))
+        );
         assert_eq!(id(cx, cx.content_document(iframe)), None);
         assert_eq!(id(cx, cx.frame_owner(child)), None);
 
-        // Setting a new content_document clears the remote flag.
+        // A new content document takes the remote window's place.
         let restored = cx.document_of(page(cx));
         cx.set_content_document(iframe, Some(restored));
         assert!(!cx.is_remote_frame(iframe));
@@ -322,13 +334,18 @@ fn remote_frame_flag_is_mutually_exclusive_with_content_document_and_cleared_on_
             Some(cx.node_id(restored))
         );
 
-        // Setting remote=false clears the flag without allocating or panicking.
-        cx.set_remote_frame(iframe, true);
+        // Detached, it is its iframe's no more, and has no parent.
+        let window = remote(iframe);
         assert!(cx.is_remote_frame(iframe));
-        cx.set_remote_frame(iframe, false);
+        assert!(cx.remote_window_parent(window).is_some());
+        cx.detach_remote_window(window);
         assert!(!cx.is_remote_frame(iframe));
+        assert!(cx.remote_window_detached(window));
+        assert!(cx.remote_window_parent(window).is_none());
+        // Once more does nothing.
+        cx.detach_remote_window(window);
 
-        // Discarding the parent document clears remote flags on nested iframes.
+        // A discarded document's iframes' remote windows are detached.
         let outer_body = page(cx);
         let outer = cx.document_of(outer_body);
         let outer_iframe = cx.create_element(outer, QualName::html("iframe"));
@@ -338,9 +355,110 @@ fn remote_frame_flag_is_mutually_exclusive_with_content_document_and_cleared_on_
         let remote_leaf = cx.create_element(inner, QualName::html("iframe"));
         cx.append_child(inner_body, remote_leaf).unwrap();
         cx.set_content_document(outer_iframe, Some(inner));
-        cx.set_remote_frame(remote_leaf, true);
+        let leaf = remote(remote_leaf);
         assert!(cx.is_remote_frame(remote_leaf));
         let _ = cx.discard_content_document(outer_iframe);
         assert!(!cx.is_remote_frame(remote_leaf));
+        assert!(cx.remote_window_detached(leaf));
+    });
+}
+
+/// `children`'s tokens' first bytes, a local window's as 0.
+fn tokens<'gc>(cx: &Cx<'_, 'gc>, parent: Gc<'gc, dom::RemoteWindow>) -> Vec<u8> {
+    cx.remote_window_children(parent)
+        .into_iter()
+        .map(|child| match child {
+            DomWindow::Remote(child) => cx.remote_window_token(child)[0],
+            DomWindow::Local(_) => 0,
+        })
+        .collect()
+}
+
+#[test]
+fn a_remote_windows_children_are_in_the_order_they_are_put() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let top = cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::None);
+        assert!(cx.remote_window_parent(top).is_none());
+        let child = |token: u8, previous| {
+            cx.create_remote_window(
+                [token; 16],
+                format!("n{token}"),
+                RemoteWindowParent::Remote {
+                    parent: top,
+                    previous,
+                },
+            )
+        };
+        // First, then after it, then first again, then between.
+        let a = child(2, None);
+        let b = child(3, Some(a.into()));
+        assert_eq!(tokens(cx, top), [2, 3]);
+        let c = child(4, None);
+        assert_eq!(tokens(cx, top), [4, 2, 3]);
+        let d = child(5, Some(a.into()));
+        assert_eq!(tokens(cx, top), [4, 2, 5, 3]);
+        // One told to follow a window that isn't a child goes last.
+        let stray = cx.create_remote_window([9; 16], String::new(), RemoteWindowParent::None);
+        let e = child(6, Some(stray.into()));
+        assert_eq!(tokens(cx, top), [4, 2, 5, 3, 6]);
+        for window in [a, b, c, d, e] {
+            assert!(
+                cx.remote_window_parent(window)
+                    .is_some_and(|parent| parent.ptr_eq(top.into()))
+            );
+        }
+        assert_eq!(cx.remote_window_name(d), "n5");
+        cx.set_remote_window_name(d, "renamed".to_owned());
+        assert_eq!(cx.remote_window_name(d), "renamed");
+        cx.set_remote_window_token(d, [8; 16]);
+        assert_eq!(tokens(cx, top), [4, 2, 8, 3, 6]);
+
+        // A local root's window among them, and the one after it navigates
+        // in its place.
+        let before = cx.window_of(cx.document_of(page(cx))).unwrap();
+        cx.set_window_remote_parent(before, top, Some(c.into()));
+        assert_eq!(tokens(cx, top), [4, 0, 2, 8, 3, 6]);
+        assert!(
+            cx.window_remote_parent(before)
+                .is_some_and(|p| Gc::ptr_eq(p, top))
+        );
+        let after = cx.window_of(cx.document_of(page(cx))).unwrap();
+        cx.move_window_remote_parent(before, after);
+        assert!(cx.window_remote_parent(before).is_none());
+        assert!(
+            cx.window_remote_parent(after)
+                .is_some_and(|p| Gc::ptr_eq(p, top))
+        );
+        let children = cx.remote_window_children(top);
+        assert!(children[1].ptr_eq(after.into()));
+        assert_eq!(children.len(), 6);
+        // Put elsewhere, it is there once.
+        cx.set_window_remote_parent(after, top, Some(e.into()));
+        assert_eq!(tokens(cx, top), [4, 2, 8, 3, 6, 0]);
+
+        // One detached leaves the others in order; its own children go too,
+        // a local root among them left with no parent.
+        let grandchild = cx.create_remote_window(
+            [7; 16],
+            String::new(),
+            RemoteWindowParent::Remote {
+                parent: a,
+                previous: None,
+            },
+        );
+        let under = cx.window_of(cx.document_of(page(cx))).unwrap();
+        cx.set_window_remote_parent(under, a, None);
+        cx.detach_remote_window(a);
+        assert_eq!(tokens(cx, top), [4, 8, 3, 6, 0]);
+        assert!(cx.remote_window_detached(a));
+        assert!(cx.remote_window_detached(grandchild));
+        assert!(cx.remote_window_children(a).is_empty());
+        assert!(cx.window_remote_parent(under).is_none());
+        // The top one detached takes them all.
+        cx.detach_remote_window(top);
+        assert!(cx.remote_window_children(top).is_empty());
+        assert!(cx.remote_window_detached(b));
+        assert!(cx.window_remote_parent(after).is_none());
     });
 }

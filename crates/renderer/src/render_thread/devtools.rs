@@ -210,6 +210,7 @@ impl RenderThread {
                 devtools_token: pending.devtools_frame_token,
                 page: page_id,
                 parent: pending.parent,
+                previous_sibling: pending.previous_sibling,
                 is_main_frame: pending.is_main_frame,
                 replication: pending.replication,
             });
@@ -234,6 +235,7 @@ impl RenderThread {
                 root.is_main_frame,
                 root.parent,
                 root.replication.clone(),
+                root.replaces,
             );
             root.root_frame = Some(root_frame);
             self.thread
@@ -272,6 +274,7 @@ impl RenderThread {
             root.is_main_frame,
             root.parent,
             root.replication.clone(),
+            root.replaces,
         );
         root.root_frame = Some(root_frame);
         self.thread

@@ -960,6 +960,7 @@ impl WebContents {
             is_main_frame: true,
             parent: None,
             replication: FrameReplicationState::default(),
+            replaces: None,
             frame_sink_id,
             visual_properties,
             hidden: false,
@@ -2549,6 +2550,7 @@ impl WebContents {
             is_main_frame: true,
             parent: None,
             replication,
+            replaces: None,
             frame_sink_id,
             visual_properties: new_visual_properties,
             hidden: !self.visible,
@@ -3346,10 +3348,34 @@ impl WebContents {
         true
     }
 
-    /// Creates remote proxies inside `target_instance`'s renderer for every
-    /// ancestor of `frame` (root down to `frame`'s parent) that is not already
-    /// local or proxied in that renderer (`CreateProxiesForSiteInstance`).
-    fn create_proxies_for_site_instance(
+    /// What `renderer` knows `frame` by: its local frame there (its current
+    /// document's, or a child's swapped back into its parent's process and
+    /// not committed yet), or its proxy.
+    fn token_in(&self, frame: FrameTreeNodeId, renderer: RendererId) -> Option<FrameToken> {
+        if let Some(host) = self
+            .frame_tree
+            .host(frame)
+            .filter(|host| host.renderer_id() == renderer)
+        {
+            return Some(FrameToken::Local(host.local_token));
+        }
+        if let Some(proxy) = self.frame_tree.proxy(frame, renderer) {
+            return Some(FrameToken::Remote(proxy.token));
+        }
+        self.frame_tree
+            .speculative_host(frame)
+            .filter(|spec| !spec.is_local_root() && spec.renderer_id() == renderer)
+            .map(|spec| FrameToken::Local(spec.local_token))
+    }
+
+    /// A proxy for `frame` in `target_instance`'s renderer, unless the frame
+    /// is of that renderer or has one there already
+    /// (`RenderFrameHostManager::CreateRenderFrameProxy`): told with its
+    /// parent and the sibling before it as that renderer knows them, so the
+    /// frames a remote window's script counts (`length`, `frames[i]`, named)
+    /// are in the tree's order there too. Its parent and the siblings before
+    /// it are to have theirs first.
+    fn ensure_proxy(
         &mut self,
         hosts: &RenderProcessHosts,
         frame: FrameTreeNodeId,
@@ -3359,55 +3385,71 @@ impl WebContents {
             return;
         };
         let target_renderer = target_rph.id();
-        let root = self.frame_tree.root();
-        for ancestor in self.frame_tree.ancestors_top_down(frame) {
-            if self
-                .frame_tree
-                .host(ancestor)
-                .is_some_and(|host| host.renderer_id() == target_renderer)
-            {
-                continue;
-            }
-            if self.frame_tree.proxy(ancestor, target_renderer).is_some() {
-                continue;
-            }
-            let parent_token = self.frame_tree.parent(ancestor).and_then(|parent| {
-                if let Some(parent_host) = self
-                    .frame_tree
-                    .host(parent)
-                    .filter(|host| host.renderer_id() == target_renderer)
-                {
-                    Some(FrameToken::Local(parent_host.local_token))
-                } else {
-                    self.frame_tree
-                        .proxy(parent, target_renderer)
-                        .map(|proxy| FrameToken::Remote(proxy.token))
-                }
-            });
-            let Some(devtools_frame_token) = self.frame_tree.devtools_token(ancestor) else {
-                continue;
-            };
-            let replication = self
-                .frame_tree
-                .replication_state(ancestor)
-                .unwrap_or_default();
-            let token = remote_frame_token();
-            target_rph.send_process(RendererMsg::CreateRemoteFrame {
-                page: self.page_token,
+        if self.token_in(frame, target_renderer).is_some() {
+            return;
+        }
+        let parent = self.frame_tree.parent(frame);
+        let parent_token = parent.and_then(|parent| self.token_in(parent, target_renderer));
+        let previous_sibling = parent.and_then(|parent| {
+            let siblings = self.frame_tree.children(parent);
+            let at = siblings.iter().position(|&sibling| sibling == frame)?;
+            let before = *siblings.get(at.checked_sub(1)?)?;
+            self.token_in(before, target_renderer)
+        });
+        let Some(devtools_frame_token) = self.frame_tree.devtools_token(frame) else {
+            return;
+        };
+        let replication = self.frame_tree.replication_state(frame).unwrap_or_default();
+        let token = remote_frame_token();
+        target_rph.send_process(RendererMsg::CreateRemoteFrame {
+            page: self.page_token,
+            token,
+            devtools_frame_token,
+            parent: parent_token,
+            previous_sibling,
+            is_main_frame: frame == self.frame_tree.root(),
+            replication,
+        });
+        self.frame_tree.insert_proxy(
+            frame,
+            target_renderer,
+            RemoteFrameProxy {
                 token,
-                devtools_frame_token,
-                parent: parent_token,
-                is_main_frame: ancestor == root,
-                replication,
-            });
-            self.frame_tree.insert_proxy(
-                ancestor,
-                target_renderer,
-                RemoteFrameProxy {
-                    token,
-                    site_instance: Rc::clone(target_instance),
-                },
-            );
+                site_instance: Rc::clone(target_instance),
+            },
+        );
+    }
+
+    /// Proxies inside `target_instance`'s renderer for every frame of the
+    /// tree that isn't of that renderer (`CreateProxiesForSiteInstance`): a
+    /// renderer with a frame in the tree mirrors all of it, since script
+    /// reaches any frame from any other (`top.frames[1].frames[0]`) and
+    /// counts and names them with no round trip to the browser. In tree
+    /// order: each after its parent and the siblings before it.
+    fn create_proxies_for_site_instance(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        target_instance: &Rc<SiteInstance>,
+    ) {
+        let mut stack = vec![self.frame_tree.root()];
+        while let Some(frame) = stack.pop() {
+            self.ensure_proxy(hosts, frame, target_instance);
+            stack.extend(self.frame_tree.children(frame).iter().rev().copied());
+        }
+    }
+
+    /// A proxy for `frame`, new in the tree, in every renderer that mirrors
+    /// it (`CreateProxiesForChildFrame`): those with a proxy of its parent.
+    fn create_proxies_for_child_frame(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        frame: FrameTreeNodeId,
+    ) {
+        let Some(parent) = self.frame_tree.parent(frame) else {
+            return;
+        };
+        for (_, proxy) in self.frame_tree.proxies(parent) {
+            self.ensure_proxy(hosts, frame, &proxy.site_instance);
         }
     }
 
@@ -3701,15 +3743,19 @@ impl WebContents {
             },
         };
         let existing = hosts.instance_for(browsing_instance, site.as_ref(), script_engine);
-        let (target_instance, parent_remote) = if let Some(existing) = existing {
-            self.create_proxies_for_site_instance(hosts, frame, &existing);
+        let (target_instance, parent_remote, replaces) = if let Some(existing) = existing {
+            self.create_proxies_for_site_instance(hosts, &existing);
             let target_renderer = hosts.host(&existing)?.id();
             let parent_remote = self
                 .frame_tree
                 .proxy(parent, target_renderer)
                 .map(|proxy| proxy.token);
+            let replaces = self
+                .frame_tree
+                .proxy(frame, target_renderer)
+                .map(|proxy| proxy.token);
             let shared = hosts.share(&existing, local_root, self.tab, frame)?;
-            (shared, parent_remote)
+            (shared, parent_remote, replaces)
         } else {
             let process = match self.launch.process(&self.viz, &self.partition) {
                 Ok(process) => process,
@@ -3720,13 +3766,17 @@ impl WebContents {
                 }
             };
             let instance = hosts.add(browsing_instance, process, local_root, self.tab, frame);
-            self.create_proxies_for_site_instance(hosts, frame, &instance);
+            self.create_proxies_for_site_instance(hosts, &instance);
             let target_renderer = hosts.host(&instance)?.id();
             let parent_remote = self
                 .frame_tree
                 .proxy(parent, target_renderer)
                 .map(|proxy| proxy.token);
-            (instance, parent_remote)
+            let replaces = self
+                .frame_tree
+                .proxy(frame, target_renderer)
+                .map(|proxy| proxy.token);
+            (instance, parent_remote, replaces)
         };
         let handle = hosts.host(&target_instance)?.handle_for(local_root);
         // Register the subframe sink with Viz strictly before `CreateLocalRoot`
@@ -3745,6 +3795,7 @@ impl WebContents {
                 is_main_frame: false,
                 parent: parent_remote,
                 replication,
+                replaces,
                 frame_sink_id,
                 visual_properties: spec_visual_properties,
                 hidden: !self.visible,
@@ -3822,11 +3873,27 @@ impl WebContents {
         let parent_embedder = parent_node.and_then(|p| self.frame_tree.local_root_sink_of(p));
         let removed_children = self.frame_tree.remove_children_of(node);
         self.teardown_removed_nodes(hosts, removed_children);
+        // The renderer it is of now took its proxy's place as it committed
+        // (`CreateLocalRoot`'s `replaces`): the proxy is no more, with no
+        // word to the renderer.
+        if let Some(new_renderer) = self
+            .frame_tree
+            .host(node)
+            .filter(|host| host.is_local_root())
+            .map(FrameHost::renderer_id)
+        {
+            let _ = self.frame_tree.remove_proxy(node, new_renderer);
+        }
         if old_host.is_local_root() {
             // Immediately revoke old cross-process child hierarchy and sink
             // without keeping cross-origin fallback content (matching Chromium
             // `RenderWidgetHostViewChildFrame::TakeFallbackContentFrom`).
             self.release_local_root_host(hosts, &old_host, parent_embedder, false);
+            // Still with frames in the tree, the renderer it left mirrors
+            // it: a proxy where its local root was.
+            if self.frame_tree.has_renderer(old_host.renderer_id()) {
+                self.ensure_proxy(hosts, node, &old_host.site_instance);
+            }
         } else if !old_host.crashed {
             let remote = remote_frame_token();
             let replication = self.frame_tree.replication_state(node).unwrap_or_default();
@@ -6309,7 +6376,7 @@ impl WebContents {
                 created_by_script,
                 sandbox,
             } => {
-                if let Err(reason) = self.frame_tree.add_child_from(
+                match self.frame_tree.add_child_from(
                     renderer,
                     *parent,
                     *frame,
@@ -6317,7 +6384,9 @@ impl WebContents {
                     *created_by_script,
                     *sandbox,
                 ) {
-                    self.received_bad_message_from(hosts, renderer, reason);
+                    Ok(Some(node)) => self.create_proxies_for_child_frame(hosts, node),
+                    Ok(None) => {}
+                    Err(reason) => self.received_bad_message_from(hosts, renderer, reason),
                 }
             }
             RendererHostMsg::DidChangeFramePolicy { frame, sandbox } => {

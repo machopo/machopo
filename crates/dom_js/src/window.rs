@@ -67,6 +67,44 @@ pub fn create_window_realm<'s>(
     context
 }
 
+/// The global proxy of `window`, a window in another process (Blink's
+/// `RemoteWindowProxy`): V8's remote context of the `Window` interface's
+/// global template, which has no realm behind it, so every access goes to
+/// the cross-origin interceptors (`cross_origin`). `proxy` is the global
+/// proxy its browsing context had while its document was in this process,
+/// if it did: V8 detaches it from that realm and it stays the same object
+/// (HTML's `WindowProxy` is its browsing context's, wherever the document
+/// is). It wraps `window`.
+///
+/// # Panics
+///
+/// If V8 makes no remote context: the template is the one every window's
+/// realm is made of, whose access check handlers are set.
+pub(crate) fn create_remote_window_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    window: &Persistent<dom::RemoteWindow>,
+    proxy: Option<v8::Local<'s, v8::Object>>,
+) -> v8::Local<'s, v8::Object> {
+    state::install(scope, templates::GlobalKind::Window);
+    let index = dom_api::INTERFACES
+        .iter()
+        .position(|interface| interface.name == "Window")
+        .expect("the table's Window");
+    let template = {
+        let mut scope = state::scope(scope).expect("installed");
+        templates::template(&mut scope, index)
+    };
+    let global = template.instance_template(scope);
+    let proxy = v8::Context::new_remote(scope, global, proxy.map(Into::into))
+        .expect("a remote context of the window's template");
+    let mut scope = state::scope(scope).expect("installed");
+    let (state, mut no_gc) = scope.state_mut();
+    state
+        .dom
+        .mutate(|cx| wrap_new_object(&mut no_gc, cx, proxy, window.get(cx.gc).into()));
+    proxy
+}
+
 /// The accessors whose values V8 reads from a private property of the
 /// global once it has one (Blink's `[CachedAccessor]`,
 /// `V8PrivateProperty::CachedAccessor`): V8's inline caches can't keep an

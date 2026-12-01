@@ -180,6 +180,12 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 8. **`focus()`：這份做請求的路由和「把視窗帶到前面」，focused frame 留給 `I2`**（A，2026-12-01）：Blink 的 `DOMWindow::focus` 做兩件事：目標是最上層的 window、呼叫的是它的 opener 時把視窗帶到前面（`FocusPage`）；之後一律換 focused frame（目標在別的 process 時 `DidFocusFrame` 到 Browser，Browser 把它設成那棵樹的 focused frame，目標不是 active 的或不在同一個 `BrowsingInstance` 時不理）。這份做：遠端 window 的 `focus()` 送 `RouteFocus`、Browser 照上面核對、第一件事（同一個 process 的情況一起補）。`I2` 做：跨 process 的 focused frame（`iframe.contentWindow.focus()` 之後哪個 frame 收鍵盤、`focus`／`blur` 事件、`document.activeElement`）；它落地之前對子 frame 的 `RouteFocus` 核對完不做事，記成限制。`blur()` 不做事（Blink 也是）。兩邊改的地方不重疊：這份動訊息和分頁的啟用，`I2` 動 Browser 的 focused frame。不選這份只送請求、Browser 什麼都不做（B）：opener 呼叫 `w.focus()` 把彈出視窗帶到前面和鍵盤的 focus 無關，卻要等 `I2`。不選這份把 focused frame 也做完（C）：和 `I2` 重疊。
 9. **WPT 在 `--site-per-process` 下只在本機跑，結果記在 `progress.md`**（A，2026-12-01）：`test.py wpt` 加 `--site-per-process`（照 `--single-process` 的寫法：一個環境變數，wptrunner 的 product 看到就加上參數）。每段做完用它跑相關的目錄，和預設模式的結果比；差異逐個看，這份該修的修，屬於 `I1`、`I2`、`T1` 的記在 `progress.md`。不另外記一套預期，`.ini` 還是預設模式的。WPT 裡真的分到不同 process 的只有用 `not-web-platform.test` 的測試（相關目錄裡 15 個檔案），所以跨 process 的路主要靠自己的整合測試守，WPT 看的是「開了 flag 之後原本會過的沒有壞」。不選現在就記 flag 下的預期、CI 也跑（B）：`I1`、`I2` 還沒做完，flag 下有一批和這份無關的失敗要先標成預期失敗；那是路線圖分給 `T1` 的工作。不選不跑 WPT（C）：路線圖給這份的驗收沒有依據。
 
+第 1 段開始前定的：
+
+10. **遠端 frame 的樹放進 `dom`，做成 GC 物件**（A，2026-12-01）：`dom::RemoteWindow`（token、parent、照順序的子 window、名字、`closed`、它的 proxy），iframe 的遠端位置（現在是一個 `bool`）和 local root 的遠端 parent 指向它；`DomWindow`（local 或 remote，Blink 的 `DOMWindow`、`LocalDOMWindow`、`RemoteDOMWindow`）是回傳 window 的成員的型別。`dom_api` 一處算完 `length`、`frames[i]`、`parent`、`top`、具名查找，和 engine 無關：現有的 Window 成員都在那裡，`dom_wasm` 之後直接用；這些成員是跨源存取的邊界，不寫兩份。`dom_js` 的 `RemoteFrame` 改成拿著那個物件、不再自己記 parent，拓樸不多一份。不選留在 `dom_js` 的表、`dom_api` 經過 host 問（B）：同一個成員的 local 和 remote 兩半分在兩個 crate，`cx` 的 closure 裡的讀取要改寫，另一個 engine 要再寫一遍。不選現在就把整棵 frame 樹搬進 `dom`（C）：它的形狀要等 `dom_wasm` 的 iframe 怎麼做定了才知道，排成路線圖的 `E2`。
+11. **fork 的綁定測過就 push、發 release**（2026-12-01）：`Context::new_remote`、`FunctionTemplate::new_remote_instance`，fork 的 `061f216` 和 `6914da8`（第 12 條），tag `machopo-v152.2.0-34`（`-33` 被它取代，沒有用到）；release 出來之前用本機編的 V8（`RUSTY_V8_ARCHIVE`）。第 1 段切成 1a（fork 和 `bindings` 的測試）、1b（renderer 這一側）、1c（Browser 的鏡像和整合測試）。
+12. **沿用的 proxy 接的舊 window，在 fork 的 glue 裡清掉**（B，2026-12-01）：`bindings::wrap` 只接「還沒接任何東西」的 wrapper（`crates/bindings/soundness.md` 的 I14：`unwrap` 用 tag 認型別，靠的是這一條）。proxy 交給一般的 context 時 V8 會重設它，交給 remote context 時不會（實測：還接著舊的 `Window`），所以 `RemoteWindow` 接不上去。`Context::new_remote` 的 glue 在拿到既有的 proxy 時把它接的清掉（`v8::Object::Wrap` 一個 null，Blink 的 `V8DOMWrapper::ClearNativeInfo` 是同一個動作），兩條路交回來的 proxy 都是空的；Rust 這一側的規則和論證不動，沒有新的 `unsafe`。不選在 `bindings` 開一個可以覆寫的入口（A，Blink 的結構：`SetNativeInfo` 直接覆寫，Blink 沒有「先要是空的」這條規則）：I14 要改成有例外。Blink 把 window 同時寫在 proxy 和它的 hidden prototype 上（`SetNativeInfoForGlobal`），machopo 只寫 proxy，目前沒有碰到需要後者的情況。
+
 ## 待決定
 
 草稿的九條都確認了（「已決定的事項」）。留到之後的：
@@ -195,3 +201,4 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 - `BroadcastChannel`（同一個 storage key 的頁面，跨 process 時也經過 Browser）、shared worker。
 - user activation 跨 process 的同步（Chromium 在 Browser 也記一份）。
 - `postMessage` 的 `includeUserActivation`、`delegate`。
+- frame 的樹整個搬到和 engine 無關的地方、兩個 engine 共用（路線圖的 `E2`，等 `dom_wasm` 的 iframe 怎麼做定了再做）。這份只加遠端 window 需要的（第 10 條），不為它預先多做。

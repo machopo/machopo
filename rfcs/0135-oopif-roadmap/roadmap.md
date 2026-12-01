@@ -52,6 +52,15 @@
 - **M3 剩餘**（`R1` + `W1` + `W2` + `G` + `X`）：約 **2.4–2.8**（原 0122 估 2.5，其中 `R1` 已預先吸收部分原 M4 的多 widget 改造成本）。
 - **M4 完整**（`G1` + `G2` + `F1` + `F2` + `I1` + `I2` + `S1` + `T1` + `G3`）：約 **5.0–6.0**（與 RFC 0134 實測修正吻合，且無任何 XL 巨石）。
 
+### 軌道 D：M4 之後（wasm 文件的 frame，engine 共用的 frame 樹）
+
+2026-12-01 加的，不屬於 M4、不擋 `T1`。規模還沒估：先要定下面「每一份開始時要定的」那一條。
+
+| 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 對應原 0122 代號 | 里程碑 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **E1** | `dom_wasm` 的 iframe：wasm 文件的子文件（現在只有最上層的 frame，iframe 沒有子文件；JS 頁面的 iframe 載入 wasm 文件時它的 script 不執行）。草稿先定 engine 是每個 renderer 一個還是每個 frame 一個 | 待定 | S1 | `dom_wasm`、`dom_api`、`browser`、`renderer` | 無 | M4 之後 |
+| **E2** | engine 共用的 frame 樹：把 `dom_js` 的 frame 表（page、local root、frame、遠端 frame 的記錄和 parent／owner 的關係，約 570 行；`dom_wasm` 沒有對應）搬到和 engine 無關的地方，`dom_js` 只留每個 frame 的 V8 資料（`FrameId` 對回去），`dom_wasm` 改用同一份。不改行為。照 `E1` 定的形狀搬，可以併進 `E1` | **M**（做到底、連 `dom` 隱含的 iframe ↔ 文件也換成 frame 物件是 **L**） | E1 的草稿定案、S1、I2 | `dom`、`dom_api`、`dom_js`、`dom_wasm` | 無 | M4 之後 |
+
 ## 相依圖與雙軌平行規劃
 
 ```
@@ -101,6 +110,8 @@
 - **`I2`**：`document.hasFocus()` 與 `window` `focus`/`blur` 事件跨 process 順序；Tab 鍵在父子 process 間進入／退出的邊界協定；剪貼簿與選取互斥。
 - **`S1`**：`RemoteDOMWindow` 在 V8 的跨源 access check / named property interceptor 實作（對照 Blink `RemoteWindowProxy`）；`postMessage` 序列化大小上限與 structured clone 邊界；跨 renderer `MessagePort` 的 `ipc` channel/pipe 轉接與 entangled port 遷移；父 `window.onload` 等待遠端 `DidFinishLoad` 的超時與取消處理。
 - **`T1`**：DevTools `Target.setAutoAttach` 的 OOPIF target 命名與扁平 session 路由；WebDriver `SwitchToFrame` 跨 process 轉發與 stale element 處理；`--site-per-process` 切換為預設後的舊路徑清理清單。
+- **`E1`**：engine 是每個 renderer 一個（現在的做法，process 的鎖裡有 engine 的種類：JS 頁面裡的 wasm iframe 就是另一個 process 的 frame，走 `S1` 的遠端 window，`dom_wasm` 自己的 renderer 裡只要 wasm 嵌 wasm 的樹）還是每個 frame 一個（同一棵樹裡兩種 engine 的 frame）。這決定 `E2` 的表長什麼樣。
+- **`E2`**：`E1` 定了才開始：先搬會照 `dom_js` 的需要猜 `dom_wasm` 的，搬完再改一次。規模是 2026-12-01 從行數和使用處估的，沒有試做（`FrameId` 留著當編號，`renderer` 經過 `ScriptEngine` 用它的 217 處大多不動；`ScriptEngine` 拿 `FrameId` 的方法 63 個，兩個 engine 各實作一份；`dom` 隱含樹的存取約 200 處，只有做到底才動）。
 - **`G3`**：`SurfaceManager` 每個 sink 保留的舊 `LocalSurfaceId` 數量上限；4 幀 deadline 的實測體驗調整；是否將 `LocalSurfaceId` 分配下放給父 renderer（`ParentLocalSurfaceIdAllocator`）。
 
 ## 達成 M4 後仍殘餘的已知邊界

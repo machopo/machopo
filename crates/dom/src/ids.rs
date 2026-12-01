@@ -335,18 +335,20 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// The first `iframe` in tree order in `document` named by `key` that
-    /// has a content document.
+    /// has a browsing context: a content document, or one in another
+    /// process.
     fn named_frame(&self, document: NodeRef<'gc>, key: usize) -> Option<NodeRef<'gc>> {
         let known = self.with_ids(document, |tables| {
             tables.tables[Table::Frames as usize]
                 .get(&key)
                 .map(|entry| entry.first)
         })??;
-        // One with the name: it, if it has a document.
+        let has_context = |iframe: NodeRef<'gc>| {
+            self.content_document(iframe).is_some() || self.is_remote_frame(iframe)
+        };
+        // One with the name: it, if it has a browsing context.
         if let Some(first) = known {
-            return self
-                .node_by_id(first)
-                .filter(|iframe| self.content_document(*iframe).is_some());
+            return self.node_by_id(first).filter(|&iframe| has_context(iframe));
         }
         // Several: not kept, as which has a document changes unseen.
         let mut found = None;
@@ -354,7 +356,7 @@ impl<'gc> Cx<'_, 'gc> {
             if found.is_none()
                 && self.kind(node) == NodeKind::Element
                 && self.key_in(node, Table::Frames) == Some(key)
-                && self.content_document(node).is_some()
+                && has_context(node)
             {
                 found = Some(node);
             }

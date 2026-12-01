@@ -11,6 +11,7 @@ use dom_api::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
     LocalFrameToken, PageId, RemoteFrameInfo, RemoteFrameInit, RemoteFrameToken,
 };
+use elise::Persistent;
 
 use crate::state::Scope;
 use crate::window::create_window_realm;
@@ -43,6 +44,9 @@ pub(crate) struct LocalRootData {
     pub(crate) remote_parent: Option<RemoteFrameToken>,
     /// Initial replicated state delivered with `CreateLocalRoot`.
     pub(crate) replication: FrameReplicationState,
+    /// This frame's proxy in this renderer, which the local root takes the
+    /// place of as its first document commits (taken then).
+    pub(crate) replaces: Option<RemoteFrameToken>,
     pub(crate) context_group: i32,
     /// This local root's mouse/hover/pointer state (reset on local-root commit).
     pub(crate) event_handler: dom_api::EventHandler,
@@ -144,6 +148,10 @@ pub(crate) struct RemoteFrame {
     pub(crate) replication: FrameReplicationState,
     pub(crate) surface_id: Option<dom_api::SurfaceId>,
     pub(crate) crashed: bool,
+    /// Its window, which script reaches (`dom::RemoteWindow`): where it is
+    /// among the windows is the DOM's to tell, `parent` above only names
+    /// what the browser said, for the proxies that go with a local frame.
+    pub(crate) window: Persistent<dom::RemoteWindow>,
 }
 
 impl RemoteFrame {
@@ -279,6 +287,7 @@ impl Frames {
             devtools_token,
             is_main_frame: true,
             remote_parent: None,
+            replaces: None,
             replication: FrameReplicationState::default(),
             context_group,
             event_handler: dom_api::EventHandler::default(),
@@ -299,11 +308,13 @@ impl Frames {
         is_main_frame: bool,
         remote_parent: Option<RemoteFrameToken>,
         replication: FrameReplicationState,
+        replaces: Option<RemoteFrameToken>,
     ) {
         if let Some(data) = self.local_root_data_mut(root) {
             data.is_main_frame = is_main_frame;
             data.remote_parent = remote_parent;
             data.replication = replication;
+            data.replaces = replaces;
         }
     }
 
@@ -315,33 +326,23 @@ impl Frames {
             .is_some_and(|data| data.is_main_frame)
     }
 
-    pub(crate) fn create_remote_frame(&mut self, init: RemoteFrameInit) {
-        if let Some(existing) = self
+    /// The proxy `init` tells of again, if there is one already: what the
+    /// browser says of it now. Its window, for its name.
+    fn update_remote_frame(
+        &mut self,
+        init: &RemoteFrameInit,
+    ) -> Option<Persistent<dom::RemoteWindow>> {
+        let existing = self
             .remote_frames
             .iter_mut()
-            .find(|rf| rf.token == init.token)
-        {
-            existing.devtools_token = init.devtools_token;
-            existing.page = init.page;
-            existing.parent = init.parent;
-            existing.is_main_frame = init.is_main_frame;
-            existing.replication = init.replication;
-            existing.crashed = false;
-            return;
-        }
-        self.remote_frames.push(RemoteFrame {
-            token: init.token,
-            devtools_token: init.devtools_token,
-            page: init.page,
-            local_root: None,
-            parent: init.parent,
-            owner: None,
-            owner_id: None,
-            is_main_frame: init.is_main_frame,
-            replication: init.replication,
-            surface_id: None,
-            crashed: false,
-        });
+            .find(|rf| rf.token == init.token)?;
+        existing.devtools_token = init.devtools_token;
+        existing.page = init.page;
+        existing.parent = init.parent;
+        existing.is_main_frame = init.is_main_frame;
+        existing.replication = init.replication.clone();
+        existing.crashed = false;
+        Some(existing.window.clone())
     }
 
     pub(crate) fn remote(&self, token: RemoteFrameToken) -> Option<&RemoteFrame> {
@@ -363,13 +364,11 @@ impl Frames {
         &mut self,
         token: RemoteFrameToken,
         replication: FrameReplicationState,
-    ) -> bool {
-        let Some(rf) = self.remote_frames.iter_mut().find(|rf| rf.token == token) else {
-            return false;
-        };
+    ) -> Option<Persistent<dom::RemoteWindow>> {
+        let rf = self.remote_frames.iter_mut().find(|rf| rf.token == token)?;
         rf.replication = replication;
         rf.crashed = false;
-        true
+        Some(rf.window.clone())
     }
 
     pub(crate) fn mark_remote_crashed(&mut self, token: RemoteFrameToken) -> bool {
@@ -1925,9 +1924,7 @@ pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot) 
     let removed_remotes = state.frames.remove_remote_children_of(&removed_tokens);
     state.dom.mutate(|cx| {
         for rf in &removed_remotes {
-            if let Some(owner) = &rf.owner {
-                cx.set_remote_frame(owner.get(cx.gc), false);
-            }
+            cx.detach_remote_window(rf.window.get(cx.gc));
         }
     });
     terminate_workers(state, removed.iter().map(|frame| &frame.document));
@@ -2057,9 +2054,7 @@ pub(crate) fn discard_descendants(scope: &mut Scope<'_, '_, '_>, frame: FrameId)
     let removed_remotes = state.frames.remove_remote_children_of(&parent_tokens);
     state.dom.mutate(|cx| {
         for rf in &removed_remotes {
-            if let Some(owner) = &rf.owner {
-                cx.set_remote_frame(owner.get(cx.gc), false);
-            }
+            cx.detach_remote_window(rf.window.get(cx.gc));
         }
     });
     let direct_remotes: Vec<RemoteFrameToken> = frame_token
@@ -2090,6 +2085,74 @@ pub(crate) fn discard_descendants(scope: &mut Scope<'_, '_, '_>, frame: FrameId)
     }
 }
 
+/// A proxy for a frame of another process the browser tells of
+/// (`CreateRemoteFrame`; Blink's `RemoteFrame` made by
+/// `WebRemoteFrameImpl::CreateForPortalOrFencedFrame` and its kin): its
+/// window, a child of its parent's if that is a proxy too (after the
+/// sibling the browser names, first if none), and its global proxy. One it
+/// told of before only takes what it says now.
+pub(crate) fn create_remote_frame(scope: &mut Scope<'_, '_, '_>, init: RemoteFrameInit) {
+    let (state, _) = scope.state_mut();
+    if let Some(window) = state.frames.update_remote_frame(&init) {
+        let name = init.replication.name.clone();
+        state
+            .dom
+            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));
+        return;
+    }
+    let parent = match init.parent {
+        Some(FrameToken::Remote(parent)) => state.frames.remote(parent).map(|rf| rf.window.clone()),
+        _ => None,
+    };
+    // The sibling before it: a proxy's window, or a local root's document's.
+    let previous_remote = match init.previous_sibling {
+        Some(FrameToken::Remote(previous)) => {
+            state.frames.remote(previous).map(|rf| rf.window.clone())
+        }
+        _ => None,
+    };
+    let previous_local = match init.previous_sibling {
+        Some(FrameToken::Local(previous)) => state
+            .frames
+            .of_token(previous)
+            .and_then(|id| state.frames.get(id))
+            .map(|frame| frame.document.clone()),
+        _ => None,
+    };
+    let window = state.dom.mutate(|cx| {
+        let parent = match &parent {
+            Some(parent) => {
+                let parent = parent.get(cx.gc);
+                let previous = match (&previous_remote, &previous_local) {
+                    (Some(previous), _) => Some(previous.get(cx.gc).into()),
+                    (None, Some(previous)) => cx.window_of(previous.get(cx.gc)).map(Into::into),
+                    (None, None) => None,
+                };
+                dom::RemoteWindowParent::Remote { parent, previous }
+            }
+            None => dom::RemoteWindowParent::None,
+        };
+        let window = cx.create_remote_window(init.token.0, init.replication.name.clone(), parent);
+        Persistent::new(cx.gc, window)
+    });
+    crate::window::create_remote_window_proxy(scope.scope(), &window, None);
+    let (state, _) = scope.state_mut();
+    state.frames.remote_frames.push(RemoteFrame {
+        token: init.token,
+        devtools_token: init.devtools_token,
+        page: init.page,
+        local_root: None,
+        parent: init.parent,
+        owner: None,
+        owner_id: None,
+        is_main_frame: init.is_main_frame,
+        replication: init.replication,
+        surface_id: None,
+        crashed: false,
+        window,
+    });
+}
+
 /// Swaps an existing local child frame `local_token` in place into a
 /// `RemoteFrame` proxy `remote_token` (Chromium's `LocalFrame::Swap` ->
 /// `RemoteFrame`), preserving the owner `<iframe>` element, unloading and
@@ -2115,7 +2178,7 @@ pub(crate) fn swap_local_to_remote(
 
     let (state, _) = scope.state_mut();
     // Re-check after unload handlers ran (script may have removed the iframe).
-    let (local_root, page, parent_id, owner, devtools_token) = {
+    let (local_root, page, parent_id, owner, devtools_token, context) = {
         let frame = state.frames.get(frame_id)?;
         (
             frame.local_root,
@@ -2123,22 +2186,30 @@ pub(crate) fn swap_local_to_remote(
             frame.parent?,
             frame.owner.clone()?,
             frame.devtools_token,
+            frame.context.clone(),
         )
     };
+    // Its browsing context's global proxy, which stays its window's as the
+    // document goes to another process (HTML's `WindowProxy`; Blink's
+    // `LocalFrame::Swap` hands the global proxies on to the `RemoteFrame`).
+    let proxy = v8::Local::new(scope.scope(), &context).global(scope.scope());
+    let (state, _) = scope.state_mut();
     let parent_token = state.frames.token(parent_id)?;
     let removed = state.frames.remove(frame_id);
     let removed_tokens: Vec<LocalFrameToken> = removed.iter().map(|f| f.token).collect();
     let removed_remotes = state.frames.remove_remote_children_of(&removed_tokens);
-    let owner_id = state.dom.mutate(|cx| {
+    let (owner_id, window) = state.dom.mutate(|cx| {
         for rf in &removed_remotes {
-            if let Some(rf_owner) = &rf.owner {
-                cx.set_remote_frame(rf_owner.get(cx.gc), false);
-            }
+            cx.detach_remote_window(rf.window.get(cx.gc));
         }
         let owner_ref = owner.get(cx.gc);
         let _ = cx.discard_content_document(owner_ref);
-        cx.set_remote_frame(owner_ref, true);
-        cx.node_id(owner_ref)
+        let window = cx.create_remote_window(
+            remote_token.0,
+            replication.name.clone(),
+            dom::RemoteWindowParent::Owner(owner_ref),
+        );
+        (cx.node_id(owner_ref), Persistent::new(cx.gc, window))
     });
     terminate_workers(state, removed.iter().map(|f| &f.document));
     clear_openers_to(state, removed.iter().map(|f| &f.document));
@@ -2158,6 +2229,7 @@ pub(crate) fn swap_local_to_remote(
     for removed in &removed {
         crate::devtools::realm_destroyed(scope.scope(), &removed.context);
     }
+    crate::window::create_remote_window_proxy(scope.scope(), &window, Some(proxy));
 
     let (state, _) = scope.state_mut();
     state.frames.remote_frames.push(RemoteFrame {
@@ -2172,6 +2244,7 @@ pub(crate) fn swap_local_to_remote(
         replication,
         surface_id: None,
         crashed: false,
+        window,
     });
     if let Some(data) = state.frames.local_root_data_mut(local_root) {
         data.changed = true;
@@ -2190,10 +2263,11 @@ pub(crate) fn swap_remote_to_local(
     devtools_token: DevToolsFrameToken,
     sandbox: dom_api::SandboxFlags,
 ) -> Option<FrameId> {
-    let (owner, page, local_root, parent_id, context_group, replicated_name) = {
-        let (state, _) = scope.state_mut();
+    let (owner, page, local_root, parent_id, context_group, replicated_name, proxy) = {
+        let (state, mut no_gc) = scope.state_mut();
         let existing = state.frames.remote(remote_token)?;
         let owner = existing.owner.clone()?;
+        let window = existing.window.clone();
         let (connected, owner_doc_id) = state.dom.read(|cx| {
             let owner = owner.get(cx.gc);
             (cx.is_connected(owner), cx.node_id(cx.document_of(owner)))
@@ -2202,7 +2276,7 @@ pub(crate) fn swap_remote_to_local(
             let _ = state.frames.remove_remote(remote_token);
             state
                 .dom
-                .mutate(|cx| cx.set_remote_frame(owner.get(cx.gc), false));
+                .mutate(|cx| cx.detach_remote_window(window.get(cx.gc)));
             return None;
         }
         let parent_frame = state.frames.of_document(owner_doc_id)?;
@@ -2211,9 +2285,15 @@ pub(crate) fn swap_remote_to_local(
         let page = parent_frame.page;
         let context_group = state.frames.local_root_data(local_root)?.context_group;
         let removed = state.frames.remove_remote(remote_token)?;
-        state
-            .dom
-            .mutate(|cx| cx.set_remote_frame(owner.get(cx.gc), false));
+        // Its global proxy, which the new realm is made with: the window
+        // the page holds stays the same object as its document comes back
+        // to this process.
+        let proxy = state.dom.mutate(|cx| {
+            let window = window.get(cx.gc);
+            let proxy = no_gc.wrapper(cx.object_wrapper_edge(window.into()));
+            cx.detach_remote_window(window);
+            proxy
+        });
         (
             owner,
             page,
@@ -2221,6 +2301,7 @@ pub(crate) fn swap_remote_to_local(
             parent_id,
             context_group,
             removed.replication.name,
+            proxy,
         )
     };
 
@@ -2231,7 +2312,7 @@ pub(crate) fn swap_remote_to_local(
             dom_api::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)))
         })
     };
-    let context = create_window_realm(scope.scope(), "about:blank", None, cross_origin_isolated);
+    let context = create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);
     let combined_sandbox = {
         let (state, _) = scope.state();
         state
@@ -2322,11 +2403,9 @@ pub(crate) fn delete_remote_frame(
     let Some(removed) = state.frames.remove_remote(remote_token) else {
         return false;
     };
-    if let Some(owner) = &removed.owner {
-        state
-            .dom
-            .mutate(|cx| cx.set_remote_frame(owner.get(cx.gc), false));
-    }
+    state
+        .dom
+        .mutate(|cx| cx.detach_remote_window(removed.window.get(cx.gc)));
     if let Some(local_root) = removed.local_root
         && let Some(data) = state.frames.local_root_data_mut(local_root)
     {

@@ -502,10 +502,15 @@ impl ScriptEngine for V8Engine {
         is_main_frame: bool,
         parent: Option<dom_api::RemoteFrameToken>,
         replication: dom_api::FrameReplicationState,
+        replaces: Option<dom_api::RemoteFrameToken>,
     ) {
-        self.state()
-            .frames
-            .configure_local_root(root, is_main_frame, parent, replication);
+        self.state().frames.configure_local_root(
+            root,
+            is_main_frame,
+            parent,
+            replication,
+            replaces,
+        );
     }
 
     fn is_main_frame_root(&mut self, root: FrameId) -> bool {
@@ -513,7 +518,12 @@ impl ScriptEngine for V8Engine {
     }
 
     fn create_remote_frame(&mut self, init: dom_api::RemoteFrameInit) {
-        self.state().frames.create_remote_frame(init);
+        let isolate = self.data.isolate();
+        v8::scope!(let scope, isolate);
+        let bootstrap = v8::Local::new(scope, &self.bootstrap);
+        let scope = &mut v8::ContextScope::new(scope, bootstrap);
+        let mut scope = state::scope(scope).expect("the engine's DOM");
+        crate::frames::create_remote_frame(&mut scope, init);
     }
 
     fn swap_local_to_remote(
@@ -560,9 +570,16 @@ impl ScriptEngine for V8Engine {
         remote: dom_api::RemoteFrameToken,
         replication: dom_api::FrameReplicationState,
     ) -> bool {
-        self.state()
-            .frames
-            .update_replication_state(remote, replication)
+        let state = self.state();
+        let name = replication.name.clone();
+        let Some(window) = state.frames.update_replication_state(remote, replication) else {
+            return false;
+        };
+        // Its name is what its parent's window finds it by.
+        state
+            .dom
+            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));
+        true
     }
 
     fn child_frame_crashed(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
@@ -609,7 +626,13 @@ impl ScriptEngine for V8Engine {
             crate::frames::terminate_workers(state, &documents);
             state.dom.mutate(|cx| {
                 for document in &documents {
-                    cx.discard_document(document.get(cx.gc));
+                    let document = document.get(cx.gc);
+                    // The root's window leaves its remote parent's children
+                    // (the others' have no remote parent).
+                    if let Some(window) = cx.window_of(document) {
+                        cx.clear_window_remote_parent(window);
+                    }
+                    cx.discard_document(document);
                 }
             });
             crate::frames::clear_openers_to(state, &documents);
@@ -2314,6 +2337,30 @@ impl V8Engine {
             context.detach_global();
             proxy
         });
+        // A local root's first document, where its frame was a proxy
+        // (`configure_local_root`'s `replaces`): the proxy goes, and its
+        // global proxy is the new realm's, as a child frame's is when its
+        // document comes back to its parent's process.
+        let replaced = if is_root && before.is_none() {
+            let mut state_scope = state::scope(scope).expect("the engine's DOM");
+            let (state, _) = state_scope.state_mut();
+            state
+                .frames
+                .local_root_data_mut(frame)
+                .and_then(|data| data.replaces.take())
+                .and_then(|replaced| state.frames.remove_remote(replaced))
+                .map(|replaced| replaced.window)
+        } else {
+            None
+        };
+        let proxy = proxy.or_else(|| {
+            let replaced = replaced.as_ref()?;
+            let mut state_scope = state::scope(scope).expect("the engine's DOM");
+            let (state, mut no_gc) = state_scope.state();
+            state
+                .dom
+                .read(|cx| no_gc.wrapper(cx.object_wrapper_edge(replaced.get(cx.gc).into())))
+        });
         // A local root navigates: clear ONLY this local root's context group
         // before reporting the new realm.
         if is_root && before.is_some() {
@@ -2461,6 +2508,40 @@ impl V8Engine {
                 state.dom.mutate(|cx| {
                     if let Some(window) = cx.window_of(document.get(cx.gc)) {
                         cx.set_window_name(window, replicated_name);
+                    }
+                });
+            }
+            // A local root under a parent in another process: its window is
+            // that parent's child, the new one in the old one's place (its
+            // `parent` and `top`, and the parent's `frames`, are its
+            // browsing context's, as its name is).
+            if is_root {
+                let parent = state
+                    .frames
+                    .local_root_data(local_root)
+                    .and_then(|data| data.remote_parent)
+                    .and_then(|parent| state.frames.remote(parent))
+                    .map(|parent| parent.window.clone());
+                state.dom.mutate(|cx| {
+                    let Some(after) = cx.window_of(document.get(cx.gc)) else {
+                        return;
+                    };
+                    let before = before_document
+                        .as_ref()
+                        .and_then(|before| cx.window_of(before.get(cx.gc)))
+                        .filter(|&before| cx.window_remote_parent(before).is_some());
+                    if let Some(replaced) = &replaced {
+                        cx.replace_remote_window(replaced.get(cx.gc), after);
+                        return;
+                    }
+                    match (before, &parent) {
+                        (Some(before), _) => cx.move_window_remote_parent(before, after),
+                        (None, Some(parent)) => {
+                            let parent = parent.get(cx.gc);
+                            let last = cx.remote_window_children(parent).last().copied();
+                            cx.set_window_remote_parent(after, parent, last);
+                        }
+                        (None, None) => {}
                     }
                 });
             }

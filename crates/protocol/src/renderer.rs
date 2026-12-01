@@ -297,6 +297,13 @@ pub enum RendererMsg {
         /// Initial replicated state (`name`, `origin`, `sandbox`) for this
         /// local root.
         replication: FrameReplicationState,
+        /// The proxy of this frame in this renderer process, which the local
+        /// root takes the place of as its first document commits (Chromium's
+        /// `CreateFrameParams::previous_frame_token`: a provisional frame
+        /// swaps in for its `RemoteFrame`): its place among its parent's
+        /// children, and its window's global proxy. Until then the proxy
+        /// stands; a local root destroyed before leaves it.
+        replaces: Option<crate::RemoteFrameToken>,
         /// Viz frame sink bound to this local root.
         frame_sink_id: crate::viz::FrameSinkId,
         visual_properties: VisualProperties,
@@ -324,6 +331,11 @@ pub enum RendererMsg {
         /// Parent frame in this renderer process (`None` for the tab's main
         /// frame).
         parent: Option<crate::FrameToken>,
+        /// The frame before it among its parent's children, in this renderer
+        /// process (Chromium's `previous_sibling_frame_token`); `None` for
+        /// the first. What `window.frames` of the parent's proxy orders by:
+        /// the parent's document isn't here to give its tree's order.
+        previous_sibling: Option<crate::FrameToken>,
         is_main_frame: bool,
         replication: FrameReplicationState,
     },

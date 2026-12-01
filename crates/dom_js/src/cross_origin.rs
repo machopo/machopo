@@ -32,7 +32,7 @@
 
 use std::marker::PhantomData;
 
-use dom::{ObjectRef, Window};
+use dom::{DomWindow, RemoteWindow, Window};
 use dom_api::{INTERFACES, MemberKind, TypedMember, TypedVisitor};
 
 use crate::exception;
@@ -207,11 +207,14 @@ fn named_child_window<'s>(
 ) -> Option<v8::Local<'s, v8::Object>> {
     let (state, mut no_gc) = scope.state();
     state.dom.read(|cx| {
-        let window = no_gc.unwrap::<Window>(cx.gc, this)?;
-        let (_, child) = dom_api::named_child_windows(cx, window)
+        let named = match receiver(&mut no_gc, cx, this)? {
+            DomWindow::Local(window) => dom_api::named_child_windows(cx, window),
+            DomWindow::Remote(window) => dom_api::remote_named_child_windows(cx, window),
+        };
+        let (_, child) = named
             .into_iter()
             .find(|(child_name, _)| child_name == name)?;
-        no_gc.wrapper(cx.object_wrapper_edge(ObjectRef::Window(child)))
+        no_gc.wrapper(cx.object_wrapper_edge(child.into()))
     })
 }
 
@@ -313,7 +316,10 @@ pub(crate) struct CrossOriginMember<M>(PhantomData<M>);
 /// in its own realm whichever is current, and none of them throws, so no
 /// script can tell.
 impl<M: TypedMember> bindings::StateInfoMethod<State> for CrossOriginMember<M> {
-    fn call(info: bindings::StateInfo<'_, State>) {
+    fn call(mut info: bindings::StateInfo<'_, State>) {
+        if remote_call::<M>(&mut info) {
+            return;
+        }
         let mut front = crate::info_front::InfoFront::<crate::info_front::Method>::new(info);
         crate::templates::census_label::<M>();
         M::call(&mut front);
@@ -323,18 +329,105 @@ impl<M: TypedMember> bindings::StateInfoMethod<State> for CrossOriginMember<M> {
     }
 }
 
+/// Whether the receiver is a window in another process, whose member `M`
+/// this then answered: it has no realm for the member's own path to run
+/// in, and only these members (Blink's `RemoteDOMWindow` has no more than
+/// `DOMWindow`'s cross-origin ones). What needs the other process isn't
+/// done yet: `postMessage`, `close()` and `focus()` do nothing, `opener` is
+/// null, and `location` is refused.
+fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) -> bool {
+    let this = info.args().this();
+    let remote = {
+        let (state, mut no_gc) = info.state();
+        state
+            .dom
+            .read(|cx| no_gc.unwrap::<RemoteWindow>(cx.gc, this).is_some())
+    };
+    if !remote {
+        return false;
+    }
+    info.with_scope(|mut scope, mut rv| match (M::NAME, M::KIND) {
+        ("window" | "self" | "frames", MemberKind::Getter) => rv.set(this.into()),
+        ("length", MemberKind::Getter) => {
+            rv.set_uint32(child_window_count(&mut scope, this));
+        }
+        ("parent" | "top", MemberKind::Getter) => {
+            let found = {
+                let (state, mut no_gc) = scope.state();
+                state.dom.read(|cx| {
+                    let window = no_gc.unwrap::<RemoteWindow>(cx.gc, this)?;
+                    let found = if M::NAME == "top" {
+                        dom_api::remote_top(cx, window)
+                    } else {
+                        dom_api::remote_parent(cx, window)
+                    }?;
+                    no_gc.wrapper(cx.object_wrapper_edge(found.into()))
+                })
+            };
+            match found {
+                Some(found) => rv.set(found.into()),
+                None => rv.set_null(),
+            }
+        }
+        ("opener", MemberKind::Getter) => rv.set_null(),
+        ("closed", MemberKind::Getter) => {
+            let closed = {
+                let (state, mut no_gc) = scope.state();
+                state.dom.read(|cx| {
+                    no_gc
+                        .unwrap::<RemoteWindow>(cx.gc, this)
+                        .is_none_or(|window| dom_api::remote_closed(cx, window))
+                })
+            };
+            rv.set_bool(closed);
+        }
+        ("location", _) => {
+            refuse_name(&mut scope, "location");
+        }
+        _ => {}
+    });
+    true
+}
+
 /// A `SecurityError` for an access of `name` refused.
 fn refuse(scope: &mut Scope<'_, '_, '_>, key: bindings::PropertyKey<'_>) -> v8::Intercepted {
     let name = match key {
         bindings::PropertyKey::Name(name) => name.to_rust_string_lossy(scope.scope()),
         bindings::PropertyKey::Index(index) => index.to_string(),
     };
+    refuse_name(scope, &name);
+    v8::Intercepted::kYes
+}
+
+/// A `SecurityError` for an access of the member `name` refused.
+fn refuse_name(scope: &mut Scope<'_, '_, '_>, name: &str) {
     exception::throw_dom_exception(
         scope,
         "SecurityError",
         &format!("Blocked a frame from accessing '{name}' of a cross-origin object."),
     );
-    v8::Intercepted::kYes
+}
+
+/// The window `this` is the global proxy of, of this process or another;
+/// none if it is no window's (a `Location`).
+fn receiver<'gc>(
+    no_gc: &mut bindings::NoGc<'_, '_, '_>,
+    cx: &dom::Cx<'_, 'gc>,
+    this: v8::Local<'_, v8::Object>,
+) -> Option<DomWindow<'gc>> {
+    match no_gc.unwrap::<Window>(cx.gc, this) {
+        Some(window) => Some(window.into()),
+        None => no_gc.unwrap::<RemoteWindow>(cx.gc, this).map(Into::into),
+    }
+}
+
+/// `window`'s child windows: its document's iframes', or what the browser
+/// told of a remote one's.
+fn child_windows<'gc>(cx: &dom::Cx<'_, 'gc>, window: DomWindow<'gc>) -> Vec<DomWindow<'gc>> {
+    match window {
+        DomWindow::Local(window) => dom_api::child_windows(cx, window),
+        DomWindow::Remote(window) => dom_api::remote_child_windows(cx, window),
+    }
 }
 
 /// The window's `index`th child window's proxy, if the receiver is a
@@ -346,9 +439,9 @@ fn child_window<'s>(
 ) -> Option<v8::Local<'s, v8::Object>> {
     let (state, mut no_gc) = scope.state();
     state.dom.read(|cx| {
-        let window = no_gc.unwrap::<Window>(cx.gc, this)?;
-        let child = *dom_api::child_windows(cx, window).get(usize::try_from(index).ok()?)?;
-        no_gc.wrapper(cx.object_wrapper_edge(ObjectRef::Window(child)))
+        let window = receiver(&mut no_gc, cx, this)?;
+        let child = *child_windows(cx, window).get(usize::try_from(index).ok()?)?;
+        no_gc.wrapper(cx.object_wrapper_edge(child.into()))
     })
 }
 
@@ -356,8 +449,8 @@ fn child_window<'s>(
 fn child_window_count(scope: &mut Scope<'_, '_, '_>, this: v8::Local<'_, v8::Object>) -> u32 {
     let (state, mut no_gc) = scope.state();
     state.dom.read(|cx| {
-        no_gc.unwrap::<Window>(cx.gc, this).map_or(0, |window| {
-            u32::try_from(dom_api::child_windows(cx, window).len()).unwrap_or(u32::MAX)
+        receiver(&mut no_gc, cx, this).map_or(0, |window| {
+            u32::try_from(child_windows(cx, window).len()).unwrap_or(u32::MAX)
         })
     })
 }

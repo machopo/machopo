@@ -39,7 +39,7 @@ use crate::typed::{
     StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
     Strings, TargetObject, TextEventObject, TimelineArg, TimerHandler, TransitionEventObject,
     U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject,
-    WakeLockSentinelObject, WhatToShow, WheelEventObject, WorkerObject,
+    WakeLockSentinelObject, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -879,10 +879,10 @@ crate::declare! {
         #[cross_origin]
         attribute length: u32, get = frame::length;
         #[indexed(getter)]
-        method indexedGetter(index: u32) -> Option<Window> = frame::child_window;
+        method indexedGetter(index: u32) -> Option<WindowProxy> = frame::child_window;
         #[unforgeable]
         #[cross_origin]
-        attribute top: Option<Window>, get = frame::top;
+        attribute top: Option<WindowProxy>, get = frame::top;
         #[replaceable]
         #[cross_origin]
         attribute opener: Option<Window>, get = frame::opener;
@@ -897,7 +897,7 @@ crate::declare! {
         method blur() = frame::blur;
         #[replaceable]
         #[cross_origin]
-        attribute parent: Option<Window>, get = frame::parent;
+        attribute parent: Option<WindowProxy>, get = frame::parent;
         attribute frameElement: Option<Element>, get = frame::frame_element;
         // HTML's legacy current event.
         #[replaceable]
@@ -3241,7 +3241,7 @@ crate::declare! {
         #[ce_reactions]
         attribute referrerPolicy: DomString, get = image::referrer_policy, set = reflect::set_string::<{ local::REFERRERPOLICY }>;
         attribute contentDocument: Option<Document>, get = frame::content_document;
-        attribute contentWindow: Option<Window>, get = frame::content_window;
+        attribute contentWindow: Option<WindowProxy>, get = frame::content_window;
     }
 
     interface HTMLImageElement : HTMLElement [element html img] {

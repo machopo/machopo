@@ -5588,6 +5588,31 @@ impl RetType for Option<HTMLCollectionOrElement> {
     }
 }
 
+/// HTML's `WindowProxy?`: a browsing context's window, of this process or
+/// of another (Blink's `DOMWindow`, a `LocalDOMWindow` or a
+/// `RemoteDOMWindow`), where a member can give either.
+pub struct WindowProxy;
+
+impl RetType for Option<WindowProxy> {
+    const DESC: TypeDesc = TypeDesc::NullableNode("Window");
+    type Ret<'gc> = Option<dom::DomWindow<'gc>>;
+    pending!(PendingObject, finish_object);
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Self::Pending<O> {
+        match value {
+            Some(window) => op.ret_object(cx, window.into()),
+            None => {
+                op.ret_null();
+                None
+            }
+        }
+    }
+}
+
 /// `HTMLOptionsCollection`'s objects: selects' `options`.
 pub struct OptionsCollectionObject;
 
@@ -7270,7 +7295,10 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(_) => const { crate::declare::interface_index("EventTarget") },
         ObjectRef::MessageChannel(_) => const { crate::declare::interface_index("MessageChannel") },
-        ObjectRef::Window(_) => const { crate::declare::interface_index("Window") },
+        // A remote window's proxy is of the same template as a window's.
+        ObjectRef::Window(_) | ObjectRef::RemoteWindow(_) => {
+            const { crate::declare::interface_index("Window") }
+        }
         // Its realm's global object, which the engine makes with the realm
         // as a window's.
         ObjectRef::WorkerGlobal(_) => {

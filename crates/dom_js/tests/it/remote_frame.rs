@@ -318,6 +318,7 @@ fn create_update_crash_delete_and_close_page_for_remote_frames() {
         devtools_token: devtools_a,
         page: page_a,
         parent: None,
+        previous_sibling: None,
         is_main_frame: true,
         replication: replication("main-a", "a.test", SandboxFlags::NONE),
     });
@@ -326,6 +327,7 @@ fn create_update_crash_delete_and_close_page_for_remote_frames() {
         devtools_token: devtools_b,
         page: page_b,
         parent: Some(FrameToken::Remote(remote_a)),
+        previous_sibling: None,
         is_main_frame: false,
         replication: replication("child-b", "b.test", SandboxFlags::ORIGIN),
     });
@@ -750,6 +752,7 @@ fn subframe_local_root_is_distinct_from_main_frame() {
         devtools_token: DevToolsFrameToken([0x67; 16]),
         page,
         parent: None,
+        previous_sibling: None,
         is_main_frame: true,
         replication: replication("", "a.test", SandboxFlags::NONE),
     });
@@ -758,6 +761,7 @@ fn subframe_local_root_is_distinct_from_main_frame() {
         false,
         Some(parent_proxy),
         replication("oopif-sub", "b.test", SandboxFlags::NONE),
+        None,
     );
 
     assert!(engine.is_main_frame_root(main_root));

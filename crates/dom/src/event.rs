@@ -316,6 +316,8 @@ pub enum ObjectRef<'gc> {
     Window(Gc<'gc, Window>),
     WorkerGlobal(Gc<'gc, crate::WorkerGlobalScope>),
     Location(Gc<'gc, Location>),
+    /// A window in another process: Blink's `RemoteDOMWindow`.
+    RemoteWindow(Gc<'gc, crate::RemoteWindow>),
     History(Gc<'gc, crate::History>),
     Navigator(Gc<'gc, crate::Navigator>),
     UserActivation(Gc<'gc, crate::UserActivation>),
@@ -389,6 +391,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::Window(object) => object.erase(),
             Self::WorkerGlobal(object) => object.erase(),
             Self::Location(object) => object.erase(),
+            Self::RemoteWindow(object) => object.erase(),
             Self::History(object) => object.erase(),
             Self::Navigator(object) => object.erase(),
             Self::UserActivation(object) => object.erase(),
@@ -486,6 +489,21 @@ impl<'gc> From<TargetRef<'gc>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, Window>> for ObjectRef<'gc> {
     fn from(window: Gc<'gc, Window>) -> Self {
         Self::Window(window)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::RemoteWindow>> for ObjectRef<'gc> {
+    fn from(window: Gc<'gc, crate::RemoteWindow>) -> Self {
+        Self::RemoteWindow(window)
+    }
+}
+
+impl<'gc> From<crate::DomWindow<'gc>> for ObjectRef<'gc> {
+    fn from(window: crate::DomWindow<'gc>) -> Self {
+        match window {
+            crate::DomWindow::Local(window) => Self::Window(window),
+            crate::DomWindow::Remote(window) => Self::RemoteWindow(window),
+        }
     }
 }
 
@@ -858,6 +876,7 @@ pub enum ObjectRoot {
     Window(Persistent<Window>),
     WorkerGlobal(Persistent<crate::WorkerGlobalScope>),
     Location(Persistent<Location>),
+    RemoteWindow(Persistent<crate::RemoteWindow>),
     History(Persistent<crate::History>),
     Navigator(Persistent<crate::Navigator>),
     UserActivation(Persistent<crate::UserActivation>),
@@ -930,6 +949,7 @@ impl ObjectRoot {
             Self::Window(root) => ObjectRef::Window(root.get(cx)),
             Self::WorkerGlobal(root) => ObjectRef::WorkerGlobal(root.get(cx)),
             Self::Location(root) => ObjectRef::Location(root.get(cx)),
+            Self::RemoteWindow(root) => ObjectRef::RemoteWindow(root.get(cx)),
             Self::History(root) => ObjectRef::History(root.get(cx)),
             Self::Navigator(root) => ObjectRef::Navigator(root.get(cx)),
             Self::UserActivation(root) => ObjectRef::UserActivation(root.get(cx)),
@@ -2126,6 +2146,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::Window(window) => self.window_wrapper_edge(window),
             ObjectRef::WorkerGlobal(global) => self.worker_global_wrapper_edge(global),
             ObjectRef::Location(location) => self.location_wrapper_edge(location),
+            ObjectRef::RemoteWindow(window) => self.remote_window_wrapper_edge(window),
             ObjectRef::History(history) => self.history_wrapper_edge(history),
             ObjectRef::Navigator(navigator) => self.navigator_wrapper_edge(navigator),
             ObjectRef::UserActivation(activation) => self.user_activation_wrapper_edge(activation),
@@ -2221,6 +2242,9 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::Window(window) => ObjectRoot::Window(Persistent::new(self.gc, window)),
             ObjectRef::WorkerGlobal(global) => {
                 ObjectRoot::WorkerGlobal(Persistent::new(self.gc, global))
+            }
+            ObjectRef::RemoteWindow(window) => {
+                ObjectRoot::RemoteWindow(Persistent::new(self.gc, window))
             }
             ObjectRef::Location(location) => {
                 ObjectRoot::Location(Persistent::new(self.gc, location))
