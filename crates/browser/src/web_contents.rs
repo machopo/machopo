@@ -6484,60 +6484,85 @@ impl WebContents {
                 BadMessageReason::PostMessageInvalidSourceOrigin,
             );
         }
-        // The frame it is for: one of this tab's, or of another tab of its
-        // browsing instance (what opened it, what it opened), whose proxy
-        // the poster's renderer has.
-        let here = self.frame_tree.node_of_remote(renderer, target);
-        let Some((tree, node)) = here.map(|node| (&self.frame_tree, node)).or_else(|| {
-            peers.tabs.iter().find_map(|contents| {
-                let node = contents.frame_tree.node_of_remote(renderer, target)?;
-                Some((&contents.frame_tree, node))
-            })
-        }) else {
-            return;
-        };
-        let Some(host) = tree.host(node).filter(|host| !host.crashed).cloned() else {
-            return;
-        };
-        if target_origin.is_some_and(|target_origin| {
-            tree.origin(node)
-                .is_none_or(|origin| crate::frame_tree::serialize_origin(origin) != target_origin)
-        }) {
-            return;
-        }
-        let source =
-            source.and_then(
-                |source| match self.frame_tree.lookup_local(renderer, source) {
-                    Some(LocalLookup::Current(source)) => Some(source),
-                    _ => None,
-                },
+        // The ports it ships are the poster's to ship (each just exported,
+        // or given back), or the renderer isn't to be believed.
+        let ports = self.partition.ports().clone();
+        if !ports.ships(renderer, &message.ports) {
+            return self.received_bad_message_from(
+                hosts,
+                renderer,
+                BadMessageReason::InvalidPortMessage,
             );
-        // The receiver's renderer is to have the poster's frame, for
-        // `event.source` and its answer. Frames of one tree all have each
-        // other; a frame of another tab may never have heard of this one
-        // (a popup posting to a frame inside the page that opened it, or to
-        // that page once it went to another site), so its renderer mirrors
-        // this tab now, and what opened it (`RouteMessageEvent` creates the
-        // source's proxy and its opener chain on demand).
-        if here.is_none()
-            && let Some(source) = source
-            && self.token_in(source, host.renderer_id()).is_none()
-        {
-            self.create_opener_proxies(hosts, peers, &host.site_instance);
-            let root_opener = self.opener_token_in(peers, host.renderer_id());
-            self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);
         }
-        let source = source.and_then(|source| match self.token_in(source, host.renderer_id()) {
-            Some(FrameToken::Remote(proxy)) => Some(proxy),
-            _ => None,
-        });
-        host.handle.send(RendererMsg::PostMessageEvent {
-            target: host.local_token,
-            source,
-            source_origin: source_origin.to_owned(),
-            target_origin: target_origin.map(str::to_owned),
-            message: message.clone(),
-        });
+        // Where it is delivered: none if it is dropped.
+        let delivered = 'deliver: {
+            // The frame it is for: one of this tab's, or of another tab of its
+            // browsing instance (what opened it, what it opened), whose proxy
+            // the poster's renderer has.
+            let here = self.frame_tree.node_of_remote(renderer, target);
+            let Some((tree, node)) = here.map(|node| (&self.frame_tree, node)).or_else(|| {
+                peers.tabs.iter().find_map(|contents| {
+                    let node = contents.frame_tree.node_of_remote(renderer, target)?;
+                    Some((&contents.frame_tree, node))
+                })
+            }) else {
+                break 'deliver None;
+            };
+            let Some(host) = tree.host(node).filter(|host| !host.crashed).cloned() else {
+                break 'deliver None;
+            };
+            if target_origin.is_some_and(|target_origin| {
+                tree.origin(node).is_none_or(|origin| {
+                    crate::frame_tree::serialize_origin(origin) != target_origin
+                })
+            }) {
+                break 'deliver None;
+            }
+            let source =
+                source.and_then(
+                    |source| match self.frame_tree.lookup_local(renderer, source) {
+                        Some(LocalLookup::Current(source)) => Some(source),
+                        _ => None,
+                    },
+                );
+            // The receiver's renderer is to have the poster's frame, for
+            // `event.source` and its answer. Frames of one tree all have each
+            // other; a frame of another tab may never have heard of this one
+            // (a popup posting to a frame inside the page that opened it, or to
+            // that page once it went to another site), so its renderer mirrors
+            // this tab now, and what opened it (`RouteMessageEvent` creates the
+            // source's proxy and its opener chain on demand).
+            if here.is_none()
+                && let Some(source) = source
+                && self.token_in(source, host.renderer_id()).is_none()
+            {
+                self.create_opener_proxies(hosts, peers, &host.site_instance);
+                let root_opener = self.opener_token_in(peers, host.renderer_id());
+                self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);
+            }
+            let source =
+                source.and_then(|source| match self.token_in(source, host.renderer_id()) {
+                    Some(FrameToken::Remote(proxy)) => Some(proxy),
+                    _ => None,
+                });
+            host.handle.send(RendererMsg::PostMessageEvent {
+                target: host.local_token,
+                source,
+                source_origin: source_origin.to_owned(),
+                target_origin: target_origin.map(str::to_owned),
+                message: message.clone(),
+            });
+            Some(host.renderer_id())
+        };
+        // The ports are the receiver's from here on, each getting what was
+        // posted to it meanwhile, after the message that brings it; one
+        // whose message went nowhere is closed.
+        if !message.ports.is_empty() {
+            ports.route(|router| match delivered {
+                Some(to) => router.arrived_at(to, &message.ports),
+                None => router.dropped(&message.ports),
+            });
+        }
     }
 
     /// `RenderFrameProxyHost::RouteCloseEvent`, `FocusPage`: `act` on the
@@ -6863,6 +6888,13 @@ impl WebContents {
                     self.close_requested = true;
                 }
             }
+            // The port router's: stopped on the IO side of the renderer's
+            // host (`IoThreadHost::on_message`).
+            RendererHostMsg::ExportPort { .. }
+            | RendererHostMsg::PostPortMessage { .. }
+            | RendererHostMsg::ReleasePort { .. }
+            | RendererHostMsg::PortReleaseDone { .. }
+            | RendererHostMsg::ClosePort { .. } => {}
             RendererHostMsg::RequestFocus => {
                 if renderer == self.main_handle().id() {
                     self.focus_requested = true;

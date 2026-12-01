@@ -190,6 +190,14 @@ impl RenderThread {
         }
         self.thread.engine_is_wasm = wasm;
         let mut engine = make_engine(&self.thread);
+        // The engine's ports leave and enter the process through the
+        // renderer's bridge, which passes their messages on with its codec.
+        if let (Some(bridge), Some(codec)) =
+            (self.thread.scheduler.port_bridge(), engine.message_codec())
+        {
+            bridge.set_codec(codec);
+            engine.set_port_bridge(bridge.clone());
+        }
         for page in &mut self.pages {
             let id = engine.create_page();
             page.page_id = Some(id);

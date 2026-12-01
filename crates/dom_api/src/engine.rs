@@ -418,8 +418,59 @@ pub struct ChildNavigationAsked<'a> {
 pub struct TransferableMessage {
     pub data: Vec<u8>,
     pub array_buffers: Vec<Vec<u8>>,
-    pub ports: usize,
+    /// The ports it ships, by the ids their ends have outside this
+    /// process (`PortBridge`).
+    pub ports: Vec<crate::PortId>,
     pub locked_to_agent_cluster: bool,
+}
+
+/// What takes the ends of message pipes out of this process and brings
+/// them in (the host's, which talks to the browser's port router): a port
+/// shipped in a message to another process goes through `export`, one
+/// that came in a message from one through `import`. Called on whichever
+/// thread serializes or deserializes the message: a window's, a worker's,
+/// or the bridge's own as it passes a port's messages on.
+pub trait PortBridge: Send + Sync {
+    /// `end` leaves this process: the id the message ships it by. The
+    /// bridge keeps the pipe going: what is posted to that end goes to
+    /// wherever the id ends up, and what comes from there to the end
+    /// `end` is entangled with.
+    fn export(&self, end: dom::PortEnd) -> crate::PortId;
+    /// The end of the port `id`, which came in a message: one of a new
+    /// pipe the bridge holds the other end of. A closed one for an id it
+    /// wasn't told of.
+    fn import(&self, id: crate::PortId) -> dom::PortEnd;
+}
+
+/// The bridge of a host with no other process: a port that leaves is
+/// closed, and one that comes is too.
+pub struct NoPortBridge;
+
+impl PortBridge for NoPortBridge {
+    fn export(&self, end: dom::PortEnd) -> crate::PortId {
+        drop(end);
+        crate::new_port_id()
+    }
+
+    fn import(&self, _: crate::PortId) -> dom::PortEnd {
+        dom::PortEnd::closed()
+    }
+}
+
+/// An engine's messages to and from their form outside the process, for
+/// the bridge to pass a port's on (it holds no engine, and may be on any
+/// thread): what the engine itself does for a window's.
+pub trait MessageCodec: Send + Sync {
+    fn encode(
+        &self,
+        message: dom::SerializedMessage,
+        bridge: &dyn PortBridge,
+    ) -> TransferableMessage;
+    fn decode(
+        &self,
+        message: TransferableMessage,
+        bridge: &dyn PortBridge,
+    ) -> dom::SerializedMessage;
 }
 
 /// A `postMessage` to a window of another process, for the browser to
@@ -1067,6 +1118,16 @@ pub trait ScriptEngine: ParserHost {
         _init: RemoteFrameInit,
     ) -> Option<Box<dyn FrameLayout>> {
         self.destroy_local_root(root)
+    }
+
+    /// The engine's ports leave and enter the process through `bridge`
+    /// from now on (by default they don't: `NoPortBridge`).
+    fn set_port_bridge(&mut self, _bridge: std::sync::Arc<dyn PortBridge>) {}
+
+    /// What converts the engine's messages for the bridge: none for an
+    /// engine whose ports don't leave the process.
+    fn message_codec(&self) -> Option<std::sync::Arc<dyn MessageCodec>> {
+        None
     }
 
     /// Script opened local root `root`'s page, as the browser tells of a

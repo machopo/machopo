@@ -608,7 +608,7 @@ impl ScriptEngine for V8Engine {
         let source = source
             .and_then(|source| state.frames.remote(source))
             .map(|source| source.window.clone());
-        let payload = crate::serialize::from_transferable(message);
+        let payload = crate::serialize::from_transferable(message, &*state.port_bridge);
         state.dom.mutate(|cx| {
             let document = document.get(cx.gc);
             let Some(window) = cx.window_of(document) else {
@@ -825,6 +825,14 @@ impl ScriptEngine for V8Engine {
         opener: Option<dom_api::FrameToken>,
     ) {
         crate::frames::set_frame_opener(self.state(), frame, opener);
+    }
+
+    fn set_port_bridge(&mut self, bridge: std::sync::Arc<dyn dom_api::PortBridge>) {
+        self.state().port_bridge = bridge;
+    }
+
+    fn message_codec(&self) -> Option<std::sync::Arc<dyn dom_api::MessageCodec>> {
+        Some(std::sync::Arc::new(crate::serialize::Codec))
     }
 
     fn set_opened_by_script(&mut self, root: FrameId) {

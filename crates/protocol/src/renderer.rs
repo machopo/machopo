@@ -281,8 +281,23 @@ pub struct RemoteMainFrame {
 pub struct TransferableMessage {
     pub data: crate::big_buffer::BigBuffer,
     pub array_buffers: Vec<crate::big_buffer::BigBuffer>,
-    pub ports: u32,
+    /// The ports it ships, by the ends the router knows: each one its
+    /// sender exported (`ExportPort`) or released (`ReleasePort`) just
+    /// before, the receiver's once the message reaches it.
+    pub ports: Vec<crate::PortId>,
     pub locked_to_agent_cluster: bool,
+}
+
+impl TransferableMessage {
+    /// How much of the browser's memory it holds while it waits in the
+    /// port router: its contents (not its few fixed fields).
+    pub fn size(&self) -> usize {
+        self.array_buffers
+            .iter()
+            .fold(self.data.len(), |size, buffer| {
+                size.saturating_add(buffer.len())
+            })
+    }
 }
 
 /// A message routed to or from a single local root instance inside a
@@ -403,6 +418,22 @@ pub enum RendererMsg {
         devtools_frame_token: crate::DevToolsFrameToken,
         sandbox: crate::sandbox::SandboxFlags,
     },
+    /// A message for the port whose end here is `to`, from the port it is
+    /// entangled with in another process: the port router's. The ports it
+    /// ships are this renderer's from now on. Process-level
+    /// (`local_root: None`).
+    PortMessage {
+        to: crate::PortId,
+        message: TransferableMessage,
+    },
+    /// The port entangled with the one whose end here is `port` is closed
+    /// (its renderer gone, or the pipe over its limit): no message comes
+    /// again. Process-level (`local_root: None`).
+    PortClosed { port: crate::PortId },
+    /// The router sends this renderer no more of `port`'s messages
+    /// (`ReleasePort`): those that came before this did, which it gives
+    /// back (`PortReleaseDone`). Process-level (`local_root: None`).
+    PortReleased { port: crate::PortId },
     /// The frame that opened `frame`'s browsing context is `opener` now
     /// (Chromium's `RemoteFrame::UpdateOpener`; none: script disowned it),
     /// both as this renderer process knows them. Process-level
@@ -1186,6 +1217,40 @@ pub enum RendererHostMsg {
     NavigationCancellationWindowEnded {
         ids: Vec<u64>,
     },
+    /// An end of a message pipe leaves this renderer process for the first
+    /// time, in the message this renderer sends next: `port` is that end,
+    /// in transit; `peer` the end that stays, whose messages come here
+    /// from now on. Both ids are this renderer's to draw, new to the
+    /// router (one it knows already ends the renderer). The port router's,
+    /// on the IO thread.
+    ExportPort {
+        port: crate::PortId,
+        peer: crate::PortId,
+    },
+    /// `message`, posted through the port whose end here is `from`, for
+    /// the port it is entangled with, wherever that is. The port router's.
+    PostPortMessage {
+        from: crate::PortId,
+        message: TransferableMessage,
+    },
+    /// The port whose end here is `port` leaves this renderer again, in
+    /// the message it sends next: the router is to send it no more
+    /// (`PortReleased` answers, after whatever it had sent).
+    ReleasePort {
+        port: crate::PortId,
+    },
+    /// What `PortReleased` asks for: `port`'s messages that reached this
+    /// renderer and no script took, in order. They wait in the router,
+    /// before any that came since, for the renderer the port goes to.
+    PortReleaseDone {
+        port: crate::PortId,
+        pending: Vec<TransferableMessage>,
+    },
+    /// The port whose end here is `port` is closed (`close()`, collected,
+    /// its document gone): the port it is entangled with is told.
+    ClosePort {
+        port: crate::PortId,
+    },
     /// `FrameHost::DidChangeOpener` with no opener: script in main frame
     /// `frame` set its window's `opener` to null. The browser forgets who
     /// opened the tab and tells the renderers that have its proxy.
@@ -1690,7 +1755,14 @@ impl RendererHostMsg {
     pub fn is_process_level(&self) -> bool {
         matches!(
             self,
-            Self::RendererReady | Self::RendererGone | Self::RevokeBlobUrl { .. }
+            Self::RendererReady
+                | Self::RendererGone
+                | Self::RevokeBlobUrl { .. }
+                | Self::ExportPort { .. }
+                | Self::PostPortMessage { .. }
+                | Self::ReleasePort { .. }
+                | Self::PortReleaseDone { .. }
+                | Self::ClosePort { .. }
         )
     }
 

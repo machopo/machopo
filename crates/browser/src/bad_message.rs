@@ -118,6 +118,10 @@ pub enum BadMessageReason {
     /// doesn't let it speak for, or one that is no origin's serialization
     /// (Chromium's `RFPH_POST_MESSAGE_INVALID_SOURCE_ORIGIN`).
     PostMessageInvalidSourceOrigin,
+    /// What the port router refuses: an id it has already, a message
+    /// through or about a port that isn't with the renderer, a port
+    /// shipped that isn't its to ship.
+    InvalidPortMessage,
     /// A window's close or focus routed through the proxy of a frame that
     /// isn't a main frame: the renderer only asks of one (Chromium's
     /// `RFPH_WINDOW_CLOSE_ON_NON_OUTERMOST_FRAME`).

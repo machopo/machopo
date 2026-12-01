@@ -5148,7 +5148,9 @@ fn run_oopif_load_is_relayed(launcher: RendererLauncher) {
             .filter_map(|request| request.target.strip_prefix("/report?").map(str::to_owned))
             .collect()
     };
-    h.until(|_| !reports(&top_srv).is_empty());
+    // Both reports: the frame's is made first, by another process, to
+    // another server, and may reach it after the page's reaches its own.
+    h.until(|_| !reports(&top_srv).is_empty() && !reports(&srv).is_empty());
     // The frame in the middle fired `load` after its own frame's iframe did
     // and its slow script ran.
     assert_eq!(
@@ -6548,4 +6550,315 @@ fn opener_brings_its_same_site_popup_to_the_front_multi_process() {
 #[test]
 fn opener_brings_its_same_site_popup_to_the_front_in_default_mode() {
     in_default_mode(|| run_opener_brings_its_same_site_popup_to_the_front(multi_process()));
+}
+
+/// A page gives a frame of another site one end of a `MessageChannel`: the
+/// two ports talk across processes, each way, in order, what was posted
+/// before the port left included.
+fn run_oopif_message_channel(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} \
+                     const frame = document.createElement('iframe'); \
+                     frame.src = other('b.test') + '/inner'; \
+                     frame.onload = () => {{ \
+                       const {{ port1, port2 }} = new MessageChannel(); const got = []; \
+                       port1.onmessage = e => {{ got.push(e.data); \
+                         if (e.data === 'hello') {{ port1.postMessage('one'); port1.postMessage('two'); }} \
+                         if (got.length === 4) say('page', got.join()); }}; \
+                       port1.postMessage('early'); \
+                       frame.contentWindow.postMessage('take', '*', [port2]); }}; \
+                     document.documentElement.appendChild(frame);</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/inner",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>inner</title><script>{SAY} \
+                     addEventListener('message', e => {{ const port = e.ports[0]; const got = []; \
+                       say('inner', [e.data, e.ports.length, port instanceof MessagePort].join()); \
+                       port.onmessage = ev => {{ got.push(ev.data); \
+                         if (ev.data === 'early') port.postMessage('hello'); \
+                         else port.postMessage('echo ' + ev.data); \
+                         if (got.length === 3) port.postMessage(got.join('+')); }}; }});</script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "page").is_some() && reported(&srv, "inner").is_some());
+    assert_eq!(reported(&srv, "inner").as_deref(), Some("take%2C1%2Ctrue"));
+    assert_eq!(
+        reported(&srv, "page").as_deref(),
+        Some("hello%2Cecho%20one%2Cecho%20two%2Cearly%2Bone%2Btwo")
+    );
+    h.shutdown();
+}
+
+#[test]
+fn oopif_message_channel_in_process() {
+    run_oopif_message_channel(in_process());
+}
+
+#[test]
+fn oopif_message_channel_multi_process() {
+    run_oopif_message_channel(multi_process());
+}
+
+/// A frame of another site that answers each message of the port it is
+/// given, on that port (`echo <data>`), and says it has the port.
+const ECHO_FRAME: &str = "<!doctype html><title>echo</title><script>\
+    addEventListener('message', e => { const port = e.ports[0]; \
+      port.onmessage = ev => port.postMessage('echo ' + ev.data); \
+      port.postMessage('ready'); });</script>";
+
+/// A port a frame was given goes on to a frame of a third site, before the
+/// first frame took anything from it: what the page posted meanwhile
+/// reaches the third frame, in order, and the two talk from then on.
+fn run_oopif_message_port_moves_on(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} \
+                     const add = (host, path, then) => {{ \
+                       const frame = document.createElement('iframe'); \
+                       frame.src = other(host) + path; frame.onload = then; \
+                       document.documentElement.appendChild(frame); return frame; }}; \
+                     add('c.test', '/echo', () => {{ const relay = add('b.test', '/relay', () => {{ \
+                       const {{ port1, port2 }} = new MessageChannel(); const got = []; \
+                       port1.onmessage = e => {{ got.push(e.data); \
+                         if (e.data === 'ready') port1.postMessage('three'); \
+                         if (got.length === 4) say('page', got.join()); }}; \
+                       relay.contentWindow.postMessage('pass it on', '*', [port2]); \
+                       port1.postMessage('one'); port1.postMessage('two'); }}); }});</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        ("/echo", Route::ok("text/html", ECHO_FRAME)),
+        (
+            "/relay",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>relay</title><script>\
+                 addEventListener('message', e => { \
+                   setTimeout(() => parent[0].postMessage(e.data, '*', [e.ports[0]]), 50); });</script>",
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "page").is_some());
+    // `ready` is posted as the port arrives, before its first message is
+    // dispatched there: the order each side posted is the order received.
+    let page = reported(&srv, "page").unwrap();
+    let mut got: Vec<&str> = page.split("%2C").collect();
+    assert_eq!(
+        got.remove(got.iter().position(|&m| m == "ready").unwrap()),
+        "ready"
+    );
+    assert_eq!(got, ["echo%20one", "echo%20two", "echo%20three"]);
+    h.shutdown();
+}
+
+#[test]
+fn oopif_message_port_moves_on_in_process() {
+    run_oopif_message_port_moves_on(in_process());
+}
+
+#[test]
+fn oopif_message_port_moves_on_multi_process() {
+    run_oopif_message_port_moves_on(multi_process());
+}
+
+/// A frame gives the port it was given to a worker of its own: the worker
+/// talks with the page of another process.
+fn run_oopif_message_port_goes_to_a_worker(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} \
+                     const frame = document.createElement('iframe'); \
+                     frame.src = other('b.test') + '/inner'; \
+                     frame.onload = () => {{ \
+                       const {{ port1, port2 }} = new MessageChannel(); const got = []; \
+                       port1.onmessage = e => {{ got.push(e.data); \
+                         if (e.data === 'worker ready') port1.postMessage('ping'); \
+                         if (got.length === 2) say('page', got.join()); }}; \
+                       frame.contentWindow.postMessage('take', '*', [port2]); }}; \
+                     document.documentElement.appendChild(frame);</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/inner",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>inner</title><script>\
+                 const worker = new Worker('/worker.js'); \
+                 addEventListener('message', e => worker.postMessage('take', [e.ports[0]]));</script>",
+            ),
+        ),
+        (
+            "/worker.js",
+            Route::ok(
+                "text/javascript",
+                "onmessage = e => { const port = e.ports[0]; \
+                   port.onmessage = ev => port.postMessage('worker ' + ev.data); \
+                   port.postMessage('worker ready'); };",
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "page").is_some());
+    assert_eq!(
+        reported(&srv, "page").as_deref(),
+        Some("worker%20ready%2Cworker%20ping")
+    );
+    h.shutdown();
+}
+
+#[test]
+fn oopif_message_port_goes_to_a_worker_in_process() {
+    run_oopif_message_port_goes_to_a_worker(in_process());
+}
+
+#[test]
+fn oopif_message_port_goes_to_a_worker_multi_process() {
+    run_oopif_message_port_goes_to_a_worker(multi_process());
+}
+
+/// A port shipped through a port across processes, and a large buffer
+/// transferred through that one: its bytes arrive, and it is detached
+/// where it came from.
+fn run_oopif_message_port_ships_a_port_and_a_buffer(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} \
+                     const frame = document.createElement('iframe'); \
+                     frame.src = other('b.test') + '/inner'; \
+                     frame.onload = () => {{ \
+                       const first = new MessageChannel(), second = new MessageChannel(); \
+                       frame.contentWindow.postMessage('take', '*', [first.port2]); \
+                       first.port1.postMessage('another', [second.port2]); \
+                       const bytes = new Uint8Array(300000); bytes[0] = 7; bytes[299999] = 9; \
+                       second.port1.onmessage = e => say('page', [e.data, bytes.byteLength].join()); \
+                       second.port1.postMessage(bytes.buffer, [bytes.buffer]); }}; \
+                     document.documentElement.appendChild(frame);</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/inner",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>inner</title><script>\
+                 addEventListener('message', e => { e.ports[0].onmessage = ev => { \
+                   const port = ev.ports[0]; \
+                   port.onmessage = last => { const bytes = new Uint8Array(last.data); \
+                     port.postMessage([ev.data, bytes.length, bytes[0], bytes[299999]].join('/')); }; \
+                 }; });</script>",
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "page").is_some());
+    assert_eq!(
+        reported(&srv, "page").as_deref(),
+        Some("another%2F300000%2F7%2F9%2C0")
+    );
+    h.shutdown();
+}
+
+#[test]
+fn oopif_message_port_ships_a_port_and_a_buffer_in_process() {
+    run_oopif_message_port_ships_a_port_and_a_buffer(in_process());
+}
+
+#[test]
+fn oopif_message_port_ships_a_port_and_a_buffer_multi_process() {
+    run_oopif_message_port_ships_a_port_and_a_buffer(multi_process());
+}
+
+/// A page and the window it opened, at another site, talk through a
+/// `MessageChannel` the page made.
+fn run_oopif_message_channel_with_a_popup(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} const w = open('/popup', 'pop'); \
+                     addEventListener('message', () => {{ \
+                       const {{ port1, port2 }} = new MessageChannel(); const got = []; \
+                       port1.onmessage = e => {{ got.push(e.data); \
+                         if (e.data === 'ready') port1.postMessage('hi'); \
+                         if (got.length === 2) say('page', got.join()); }}; \
+                       w.postMessage('take', '*', [port2]); }}, {{ once: true }});</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!("{ECHO_FRAME}<script>opener.postMessage('landed', '*');</script>"),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "page").is_some());
+    assert_eq!(reported(&srv, "page").as_deref(), Some("ready%2Cecho%20hi"));
+    h.shutdown();
+}
+
+#[test]
+fn oopif_message_channel_with_a_popup_in_process() {
+    run_oopif_message_channel_with_a_popup(in_process());
+}
+
+#[test]
+fn oopif_message_channel_with_a_popup_multi_process() {
+    run_oopif_message_channel_with_a_popup(multi_process());
+}
+
+#[test]
+fn message_channel_with_a_popup_in_default_mode() {
+    in_default_mode(|| run_oopif_message_channel_with_a_popup(multi_process()));
 }

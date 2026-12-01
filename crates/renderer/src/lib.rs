@@ -45,6 +45,7 @@ mod initiator;
 mod loader;
 mod navigation_timing;
 mod pending_user_input;
+mod port_bridge;
 mod render_thread;
 mod scroll;
 mod scroll_anchor;

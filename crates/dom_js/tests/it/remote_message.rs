@@ -142,7 +142,7 @@ fn a_message_to_a_remote_window_is_routed_in_a_task_after_the_script() {
     for message in &routed {
         assert_eq!(message.source, Some(token));
         assert_eq!(message.source_origin, "https://b.test");
-        assert_eq!(message.message.ports, 0);
+        assert_eq!(message.message.ports.len(), 0);
         assert!(message.message.array_buffers.is_empty());
         assert!(!message.message.locked_to_agent_cluster);
         assert!(!message.message.data.is_empty());
@@ -211,7 +211,7 @@ fn a_buffer_transferred_to_a_remote_window_goes_with_the_message_and_is_detached
     assert_eq!(routed.len(), 1);
     assert_eq!(routed[0].message.array_buffers, [vec![1, 2, 3]]);
     // Its port is shipped: no pipe follows it to the other process.
-    assert_eq!(routed[0].message.ports, 1);
+    assert_eq!(routed[0].message.ports.len(), 1);
 }
 
 /// A message `root` posts to its parent, as the host would bring it back.

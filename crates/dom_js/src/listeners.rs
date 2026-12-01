@@ -208,7 +208,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             source_origin: message.origin,
             target: dom_api::RemoteFrameToken(target),
             target_origin: message.target_origin,
-            message: crate::serialize::into_transferable(message.payload),
+            message: crate::serialize::into_transferable(message.payload, &*state.port_bridge),
         };
         if let Some(client) = state
             .frames

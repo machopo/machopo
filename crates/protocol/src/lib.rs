@@ -69,6 +69,22 @@ pub struct LocalFrameToken(pub [u8; 16]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RemoteFrameToken(pub [u8; 16]);
 
+/// One end of a message pipe that crosses renderer processes, as the
+/// browser's port router knows it (what Mojo's port name is to its node):
+/// 128 random bits its renderer draws as the end first leaves its process.
+/// No capability: the router acts on one only for the renderer its table
+/// has it with.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PortId(pub [u8; 16]);
+
+impl std::fmt::Debug for PortId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PortId(")?;
+        fmt_hex_token(&self.0, f)?;
+        write!(f, ")")
+    }
+}
+
 /// Identifies either a local frame or a remote frame proxy within a renderer
 /// process (Chromium's `blink::FrameToken`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

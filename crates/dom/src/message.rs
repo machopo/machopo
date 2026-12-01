@@ -207,7 +207,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// (`Dom::set_port_waker`).
     fn port_home(&self) -> Home {
         Home {
-            thread: std::thread::current().id(),
+            thread: Some(std::thread::current().id()),
             waker: self.changes.port_waker.clone(),
         }
     }

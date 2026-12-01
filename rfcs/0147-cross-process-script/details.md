@@ -284,6 +284,32 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 - 用名字找：`ScriptHost::related_remote_windows`（這個 renderer 裡別的 page 的 main frame 的 proxy），`chosen` 最後找它們。
 - 手寫的成員呼叫要自己 `prepare_incumbent_window()`：宣告表展開的成員是靠參數的型別在 `take` 時準備的，沒有參數的 `close()`、`focus()` 不準備就拿不到呼叫的人（第一版的測試就是這樣全部不動）。
 
+## 第 5a 段的設計
+
+2026-12-01。草案的「port router」那一節是開工前寫的；實際做的和它不同的地方以這裡為準。
+
+**訊息**（renderer → Browser 的五個都是 process-level，在 host 的 IO 側就處理）：
+
+| 訊息 | 意思 |
+| --- | --- |
+| `ExportPort { port, peer }` | pipe 的一端第一次離開：`port` 在路上（接下來那則訊息帶著），`peer` 留下、歸送的 renderer。兩個 id 是 renderer 抽的（第 21 條），已經在表裡就是壞訊息 |
+| `PostPortMessage { from, message }` | 經過 `from` 送的訊息，給和它相連的那一端 |
+| `ReleasePort { port }` → `PortReleased { port }` → `PortReleaseDone { port, pending }` | 一個已經歸這個 renderer 的 port 再離開。草案只有一則 `ReleasePort` 帶著還沒處理的訊息；那樣 router 在收到之前已經送出的訊息會掉，所以改成三步：router 先停、回 `PortReleased`（同一條通道，排在它之前送的訊息後面），renderer 再把到了卻沒被拿走的（包含這段期間到的）還回去，router 把它們排在這段期間新來的前面 |
+| `ClosePort { port }` | 這一端關了 |
+| `PortMessage { to, message }`、`PortClosed { port }` | Browser → renderer |
+
+**沒有「認領」**：草案的 `ClaimPort` 拿掉了。帶著 port 的訊息是 Browser 自己送到某個 renderer 的（router 轉 port 的訊息，或 UI thread 轉 window 的訊息），送出的當下它就知道 port 歸誰，不用等 renderer 說。renderer 這邊在訊息到達的那條 thread 上就替每個 id 建好 pipe（`PortBridge::expect`），router 之後的訊息有地方放；main thread 反序列化時才把頁面的那一端拿走（`import`）。
+
+**router 的表**（`PortRouter`）：每一端記 `peer`、`home`（歸哪個 renderer）、`carrier`（在路上時誰可以帶它）、`held`（誰正在歸還）、`peer_gone`、排著的訊息。它是純邏輯的：每個呼叫回傳要送什麼、誰該被結束（`Action`），由 `PortRouting`（一個 `Mutex`，IO 側的每個 host 和 UI thread 共用）照做；送出在鎖裡面做，兩條 thread 替同一個 renderer 轉的訊息順序才是 router 決定的那個。
+
+**權限**：renderer 只能對 `home` 是它、而且不在歸還中的 port 送訊息和歸還；只能帶 `carrier` 是它的 port；只能關和它有關的。不合的是壞訊息。表裡沒有的 id（另一端的 renderer 剛結束，這邊還沒聽說）不是壞訊息，丟掉。
+
+**bridge**（`renderer::port_bridge`，第 23 條）：沒有自己的 thread。pipe 被寫入時叫醒它的是寫的那條 thread，它在那裡把訊息轉成 `TransferableMessage` 送出（每個 port 一把鎖，兩條 thread 經過同一個 port 送時照寫入的順序）；Browser 來的訊息在到達的那條 thread 上放進 pipe。它活得比 main thread 久（送訊息給 renderer 的人拿著 scheduler，scheduler 拿著它），所以 main thread 結束時（panic 也算，用 guard）要 `close()`：放掉它送給 Browser 的那一端，Browser 才等得到通道關閉。
+
+**上限**（第 22 條）：每個 port 64 MiB、每個 renderer 256 MiB。超過時現在只有 Browser 的 log 有一行；頁面的 console 沒有（還沒有「Browser 對整個 renderer 發 console 訊息」的路），記成限制。
+
+**還沒做的**：帶 `SharedArrayBuffer` 的訊息經過跨 process 的 port 是 `messageerror`；port 回到原本的 process 時不會接回本地的 pipe（訊息繞經 Browser）；router 的模型測試或 fuzz（現在是單元測試和 mutation test）。
+
 ## remote context 的驗證
 
 2026-12-01，Linux（Fedora 45，x86_64），V8 152（fork 的 `c01e88b` 加上暫時的兩個綁定，本機 `ci.py v8` 編的，沒有 commit、沒有發 release）。一個暫時的 `bindings` 測試：global 的 template 有 access check（一律拒絕）和一個回答 `intercepted:<名字>` 的具名 getter，另一個 context 拿著那個 global proxy（`w`）。

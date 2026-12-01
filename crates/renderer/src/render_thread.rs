@@ -265,6 +265,7 @@ pub fn spawn_renderer_main_thread(
         scheduler,
         compositor,
     } = from_browser;
+    scheduler.set_port_bridge(crate::port_bridge::PortBridge::new(to_browser.clone()));
     std::thread::Builder::new()
         .name("CrRendererMain".into())
         // As a renderer's main thread has on Linux (8 MiB, Chrome's): style,
@@ -273,6 +274,20 @@ pub fn spawn_renderer_main_thread(
         // default of 2 MiB overflows there.
         .stack_size(8 << 20)
         .spawn(move || {
+            // The port bridge's sender to the browser goes as this thread
+            // ends, however it ends (a panic too: the browser waits for
+            // the channel to close): the bridge is the scheduler's, which
+            // those who send this renderer messages keep. Declared first,
+            // so dropped after the thread's state.
+            struct CloseBridge(Arc<MainThreadScheduler>);
+            impl Drop for CloseBridge {
+                fn drop(&mut self) {
+                    if let Some(bridge) = self.0.port_bridge() {
+                        bridge.close();
+                    }
+                }
+            }
+            let _close_bridge = CloseBridge(scheduler.clone());
             let mut thread = RenderThread::new(
                 to_browser,
                 viz,
@@ -1999,6 +2014,11 @@ impl RenderThread {
             RendererMsg::DeleteRemoteFrame { remote } => {
                 self.handle_delete_remote_frame(remote);
             }
+            // The port bridge's, taken as they arrive (`RendererSender`):
+            // none reaches the main thread.
+            RendererMsg::PortMessage { .. }
+            | RendererMsg::PortClosed { .. }
+            | RendererMsg::PortReleased { .. } => {}
             RendererMsg::UpdateOpener { frame, opener } => {
                 if let Some(engine) = &mut self.engine {
                     engine.set_frame_opener(frame, opener);
@@ -2057,16 +2077,7 @@ impl RenderThread {
                         source,
                         source_origin,
                         target_origin,
-                        dom_api::TransferableMessage {
-                            data: message.data.to_vec(),
-                            array_buffers: message
-                                .array_buffers
-                                .iter()
-                                .map(|buffer| buffer.to_vec())
-                                .collect(),
-                            ports: usize::try_from(message.ports).unwrap_or(usize::MAX),
-                            locked_to_agent_cluster: message.locked_to_agent_cluster,
-                        },
+                        crate::port_bridge::from_protocol(&message),
                     );
                 }
             }

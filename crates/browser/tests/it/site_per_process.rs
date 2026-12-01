@@ -3667,3 +3667,53 @@ fn a_navigation_of_a_proxy_that_is_gone_is_dropped() {
     );
     tab.shutdown();
 }
+
+/// A window's message that ships a port its renderer never exported (or
+/// has no say over) ends the renderer: the browser hands no renderer a
+/// port another didn't give up.
+#[test]
+fn a_message_routed_with_a_port_that_isnt_its_renderers_ends_the_renderer() {
+    let srv = server(&[("/b", Route::ok("text/html", "<p>b</p>"))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let b_origin = b_url.trim_end_matches("/b").to_owned();
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str()) && !tree.has_speculative(child)
+        })
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let renderer = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let top = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(root, renderer)
+        .expect("the frame's renderer has a proxy of the page");
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        renderer,
+        &RendererHostMsg::RouteMessageEvent {
+            source: tab.contents.frame_tree().local_token(child),
+            source_origin: b_origin,
+            target: top,
+            target_origin: None,
+            message: protocol::renderer::TransferableMessage {
+                ports: vec![protocol::PortId([0xAB; 16])],
+                ..Default::default()
+            },
+        },
+    );
+    tab.wait_for(|tab| tab.contents.frame_tree().is_crashed(child));
+    assert!(!tab.contents.is_crashed());
+    tab.shutdown();
+}

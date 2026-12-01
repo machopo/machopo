@@ -914,10 +914,13 @@ impl RenderProcessHost {
         // without going through the UI thread. The renderer is gone once
         // its channel is over (Chromium's `OnChannelError`), whether it
         // exited or crashed: nothing it sent can come after that.
+        let ports = partition.ports().clone();
         let host = |to_renderer: RendererSender| {
             let forwarding = forwarding.clone();
             let forward_cb = forward_cb.clone();
+            ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
             IoThreadHost {
+                ports: ports.clone(),
                 renderer_id,
                 network,
                 dom_storage,
@@ -1931,6 +1934,9 @@ struct IoThreadHost {
     file_access: Arc<AtomicBool>,
     /// The loaders the browser gave the renderer's documents.
     loaders: Arc<Mutex<Loaders>>,
+    /// The router of the message pipes between renderers, which the
+    /// renderer's port messages stop at (no hop to the UI thread).
+    ports: crate::port_router::PortRouting,
     /// To the UI thread: a message, or why one was bad.
     forward: Box<dyn Fn(Result<Routed<RendererHostMsg>, BadMessageReason>) + Send>,
     /// The renderer's loads still loading.
@@ -1979,6 +1985,25 @@ impl IoThreadHost {
     /// A message from the renderer.
     fn on_message(&mut self, routed: Routed<RendererHostMsg>) {
         let Routed { local_root, msg } = routed;
+        let renderer = RendererId(self.renderer_id);
+        let msg = match msg {
+            RendererHostMsg::ExportPort { port, peer } => {
+                return self.route_port(|router| router.export(renderer, port, peer));
+            }
+            RendererHostMsg::PostPortMessage { from, message } => {
+                return self.route_port(|router| router.post(renderer, from, message));
+            }
+            RendererHostMsg::ReleasePort { port } => {
+                return self.route_port(|router| router.release(renderer, port));
+            }
+            RendererHostMsg::PortReleaseDone { port, pending } => {
+                return self.route_port(|router| router.release_done(renderer, port, pending));
+            }
+            RendererHostMsg::ClosePort { port } => {
+                return self.route_port(|router| router.close(renderer, port));
+            }
+            msg => msg,
+        };
         match msg {
             RendererHostMsg::FetchResource {
                 request_id,
@@ -2274,7 +2299,19 @@ impl IoThreadHost {
 
     /// The renderer's channel closed (Chromium's `OnChannelError`): its
     /// loads go with it (its `URLLoader`s close), and its blob URLs.
+    /// What the renderer asks of the port router: done, or the renderer
+    /// ended for it.
+    fn route_port(
+        &self,
+        call: impl FnOnce(&mut crate::port_router::PortRouter) -> Vec<crate::port_router::Action>,
+    ) {
+        if !self.ports.route(call) {
+            (self.forward)(Err(BadMessageReason::InvalidPortMessage));
+        }
+    }
+
     fn on_channel_closed(self) {
+        self.ports.renderer_gone(RendererId(self.renderer_id));
         for (_, load) in self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             load.cancel();
         }
@@ -2693,10 +2730,24 @@ pub(crate) mod tests {
         crossbeam_channel::Receiver<Result<Routed<RendererHostMsg>, BadMessageReason>>,
         renderer::RendererReceiver,
     ) {
+        io_thread_host_of(7, crate::port_router::PortRouting::default())
+    }
+
+    /// The IO-side host of renderer `renderer_id`, its ports `ports`'s.
+    fn io_thread_host_of(
+        renderer_id: u64,
+        ports: crate::port_router::PortRouting,
+    ) -> (
+        IoThreadHost,
+        crossbeam_channel::Receiver<Result<Routed<RendererHostMsg>, BadMessageReason>>,
+        renderer::RendererReceiver,
+    ) {
         let (to_renderer, _to_compositor, from_browser) = renderer::channel();
         let (forward, forwarded) = crossbeam_channel::unbounded();
+        ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
         let host = IoThreadHost {
-            renderer_id: 7,
+            ports,
+            renderer_id,
             network: NetworkContext::start(net::NetworkContextParams::default()).unwrap(),
             dom_storage: crate::dom_storage::DomStorageContext::new(&crate::Profile::in_memory())
                 .unwrap(),
@@ -2733,6 +2784,84 @@ pub(crate) mod tests {
             mime_type: "text/plain".to_owned(),
             bytes: b"blob".into(),
         }
+    }
+
+    /// A renderer's port messages stop at its host's IO side, at the
+    /// router its partition's renderers share: none goes on to the UI
+    /// thread, but why one was bad; and a renderer that is gone takes its
+    /// ports with it.
+    #[test]
+    fn the_io_thread_routes_port_messages_and_refuses_what_isnt_the_renderers() {
+        use protocol::PortId;
+        let ports = crate::port_router::PortRouting::default();
+        let (mut one, one_forwarded, _one_renderer) = io_thread_host_of(1, ports.clone());
+        let (mut two, two_forwarded, _two_renderer) = io_thread_host_of(2, ports.clone());
+        let id = |byte: u8| PortId([byte; 16]);
+        let message = |ports: &[PortId]| protocol::renderer::TransferableMessage {
+            ports: ports.to_vec(),
+            ..Default::default()
+        };
+        one.on_message(routed(RendererHostMsg::ExportPort {
+            port: id(2),
+            peer: id(1),
+        }));
+        one.on_message(routed(RendererHostMsg::PostPortMessage {
+            from: id(1),
+            message: message(&[]),
+        }));
+        assert!(one_forwarded.try_recv().is_err());
+        // The UI thread forwards the window's message that ships it: the
+        // port is the receiver's.
+        assert!(ports.ships(RendererId(1), &[id(2)]));
+        assert!(!ports.ships(RendererId(2), &[id(2)]));
+        assert!(ports.route(|router| router.arrived_at(RendererId(2), &[id(2)])));
+        two.on_message(routed(RendererHostMsg::PostPortMessage {
+            from: id(2),
+            message: message(&[]),
+        }));
+        assert!(two_forwarded.try_recv().is_err());
+        // What isn't the renderer's: each is the reason it is ended for.
+        for bad in [
+            RendererHostMsg::ExportPort {
+                port: id(1),
+                peer: id(9),
+            },
+            RendererHostMsg::PostPortMessage {
+                from: id(1),
+                message: message(&[]),
+            },
+            RendererHostMsg::PostPortMessage {
+                from: id(2),
+                message: message(&[id(1)]),
+            },
+            RendererHostMsg::ReleasePort { port: id(1) },
+            RendererHostMsg::PortReleaseDone {
+                port: id(2),
+                pending: Vec::new(),
+            },
+            RendererHostMsg::ClosePort { port: id(1) },
+        ] {
+            two.on_message(routed(bad));
+            assert_eq!(
+                two_forwarded.try_recv().unwrap().err(),
+                Some(BadMessageReason::InvalidPortMessage)
+            );
+        }
+        assert!(one_forwarded.try_recv().is_err());
+        // The first renderer goes: its end is closed, and its id nobody's.
+        one.on_channel_closed();
+        assert!(matches!(
+            one_forwarded.try_recv(),
+            Ok(Ok(Routed {
+                msg: RendererHostMsg::RendererGone,
+                ..
+            }))
+        ));
+        two.on_message(routed(RendererHostMsg::ExportPort {
+            port: id(1),
+            peer: id(8),
+        }));
+        assert!(two_forwarded.try_recv().is_err());
     }
 
     /// The host takes each message by its one way in, with no thread or

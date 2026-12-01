@@ -16,7 +16,9 @@
 | 3b. 導覽：遠端的 `location`、具名的導覽、「能不能導覽」 | 完成 | 2026-12-01 |
 | 4a. 跨網站彈出視窗的 `opener`：Browser 記 opener、跨分頁的借用、main frame 的 proxy、opener 的鏈 | 完成 | 2026-12-01 |
 | 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 完成 | 2026-12-01 |
-| 5. 跨 renderer 的 `MessagePort`：port router（開始前再確認一次） | 還沒開始 | |
+| 5a. 跨 renderer 的 `MessagePort`：port router（匯出、搬家、關閉、crash），內容由 Browser 複製 | 完成 | 2026-12-01 |
+| 5b. 專用 region（`ipc`） | 還沒開始 | |
+| 5c. window 的 `postMessage` 換到專用 region | 還沒開始 | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
 
 ## 驗收
@@ -181,3 +183,13 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **改動**：`window.focus()` 的宣告多一個 script 看不到的可省略參數（`FocusCaller`），交給函式 incumbent realm 的 window；是目標的 opener 時 `FrameNavigation::Focus` → `RequestFocus` → Browser 的 `focus_requested` → `BrowserView` 把分頁帶到前面。
 - **新的測試**：`dom_js` 的 `remote_opener` 多 1 個（開它的 window 叫才送、自己叫和它開的 window 叫不送、不是 opener 的 window 拿著它叫不送、多給的參數不理、`focus.length` 是 0、`opener = null` 之後不送）；`shell` 多 3 個（同網站的彈出視窗，in-process、多 process、預設模式）。
 - **mutation test**（`mutants-4b-focus.toml`）：6 個，6 個抓到（第一輪 1 個沒抓到：「誰叫都帶到前面」只在目標有 opener 時才分得出來，補了第三個 window 的情況）；1 個等價的記在 spec 裡。
+
+### 5a（2026-12-01，Linux，Fedora 45，x86_64；V8 是 `machopo-v152.2.0-34`）
+
+- **新的測試**：`browser` 的 `port_router` 單元測試 11 個（轉送、在路上時排著、權限、port 經過 port、搬家時到了的和之後來的順序、先歸還再送到、歸還的訊息裡帶的 port、關閉、路上關閉、renderer 結束、上限）；IO 側的接線 1 個（兩個 renderer 共用一個 router，六種不該做的事各是壞訊息，renderer 結束之後它的 id 沒有人的）；`browser` 的 `site_per_process` 1 個（window 的訊息帶著送的 renderer 帶不了的 port：renderer 被結束）。`renderer` 的 `port_bridge` 單元測試 5 個（匯出和順序、兩邊的關閉、訊息帶來的 port、再離開時的歸還、renderer 結束）。`shell` 的 `site_per_process` 13 個：`MessageChannel` 的一端給別的 process 的 iframe；port 再轉給第三個 process；轉給 worker；port 經過 port 加 300 KB 的 `ArrayBuffer` transfer；給彈出視窗（in-process、多 process、預設模式）。
+- **mutation test**（`mutants-5a.toml`）：51 個，51 個抓到。第一輪 54 個裡 4 個沒抓到、1 個卡住、1 個編不過：2 個是多餘的條件（`ships` 同時看「沒有 renderer」和「有人帶」，後者已經包含前者；`post` 的「正在歸還」已經被「不歸它」包含），拿掉了；2 個補了 router 的測試（別的 renderer 替人完成歸還、關掉的一端排著的訊息帶的 port）；卡住的那個 mutant 換了寫法；編不過的那個是「bridge 先看關了沒、再拿走訊息」的順序，測試分不出來，移到 `docs/test-gaps.md`。
+- **找到的 bug**：bridge 拿著送給 Browser 的通道，而送訊息給 renderer 的人拿著 scheduler、scheduler 拿著 bridge：renderer 結束之後通道關不掉，Browser 的 IO thread 一直等（測試結束不了）。main thread 結束時關掉 bridge；第一版只處理了正常結束，`browser` 的一個測 renderer panic 的測試還是卡住，改成 guard。
+- **和草案不同的**（`details.md` 的「第 5a 段的設計」）：歸還 port 是三步（草案的一步會掉 router 已經送出的訊息）；沒有「認領」；port id 是 renderer 抽的（第 21 條）。
+- **沒照決定做完的**：第 22 條的「超過上限時送的 renderer 的 console 有一則警告」現在只有 Browser 的 log（沒有對整個 renderer 發 console 訊息的路）。記在 `docs/limitations.md`。
+- **順手修的測試**：第 2 段的 `oopif_load_is_relayed`（多 process）在這次的 100 次連跑裡失敗 1 次：它等到頁面的回報就斷言 frame 的回報已經到了，兩個回報是不同的 process 送到不同的 server 的。改成兩個都等。
+- **跑過的**：`cargo test --workspace` 5678 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`site_per_process` 的測試（95 個）一起連跑 100 次，除了上面那一次都過；預設模式的 WPT（`webmessaging`、`workers`、`html/browsers/windows`、`the-window-object`，1794 項）沒有非預期的結果。

@@ -159,9 +159,10 @@ pub use engine::{
     AdvanceFocusResult, ChildFrameMade, ChildNavigationAsked, ClassicScript, ConsoleMessage,
     ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
     DevToolsSend, DocumentLifecycle, EngineKeyResult, EngineLocalRoot, EngineSettings, FetchOrigin,
-    FrameClient, LoadFrame, LoadSink, NavigationAsked, NewWindow, NewWindowAsked, OpenedPage,
-    PageId, RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, RoutedMessage, ScriptEngine,
-    TransferableMessage, WasmScript, WorkerEngine, WorkerGlobalParams,
+    FrameClient, LoadFrame, LoadSink, MessageCodec, NavigationAsked, NewWindow, NewWindowAsked,
+    NoPortBridge, OpenedPage, PageId, PortBridge, RemoteFrameAttachment, RemoteFrameInfo,
+    RemoteFrameInit, RoutedMessage, ScriptEngine, TransferableMessage, WasmScript, WorkerEngine,
+    WorkerGlobalParams,
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
@@ -173,10 +174,9 @@ pub use focus::{
     init_focused_frame_local, init_focused_frame_remote, set_focused_frame_elsewhere,
     set_focused_frame_local, set_focused_frame_remote, set_initial_focus, set_page_focused,
 };
-pub use frame::call_remote_window_ask;
 pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
-    LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, RemoteFrameToken,
+    LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, PortId, RemoteFrameToken,
     ReplicatedOrigin, SurfaceId, WindowOpen, child_navigation_here, child_windows,
     document_cross_origin_isolated, document_sandbox, documents_in_tree_order,
     fill_initial_about_blank, frame_tree_walks_for_testing, iframe_sandbox, named_child_windows,
@@ -185,6 +185,7 @@ pub use frame::{
     same_origin, scripting_disabled, set_document_cross_origin_isolated, set_document_sandbox,
     update_elements,
 };
+pub use frame::{call_remote_window_ask, new_port_id};
 pub use history::{
     can_have_url_rewritten, fragment_target, indicated_element, restore_history,
     traverse_within_document, update_target_element,

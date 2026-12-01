@@ -15,7 +15,7 @@ use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, Targe
 
 pub use protocol::renderer::{FrameReplicationState, ReplicatedOrigin};
 pub use protocol::viz::SurfaceId;
-pub use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
+pub use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PortId, RemoteFrameToken};
 
 use crate::ScriptHost;
 use elise::Persistent;
@@ -35,6 +35,11 @@ pub fn new_frame_token() -> LocalFrameToken {
     // Chromium can't go on without them either (BoringSSL aborts).
     getrandom::fill(&mut bytes).expect("the operating system gives random numbers");
     LocalFrameToken(bytes)
+}
+
+/// A new port id: 128 random bits, as a frame token's.
+pub fn new_port_id() -> PortId {
+    PortId(new_frame_token().0)
 }
 
 /// What a child browsing context navigates to (HTML's "process the iframe

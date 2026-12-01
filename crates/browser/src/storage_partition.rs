@@ -16,6 +16,8 @@ const CACHE_DIRNAME: &str = "Cache";
 pub struct StoragePartition {
     network: NetworkContext,
     dom_storage: DomStorageContext,
+    /// The router of the message pipes between its renderers.
+    ports: crate::port_router::PortRouting,
 }
 
 impl StoragePartition {
@@ -31,6 +33,7 @@ impl StoragePartition {
                 ..network
             })?,
             dom_storage: DomStorageContext::new(profile)?,
+            ports: crate::port_router::PortRouting::default(),
         })
     }
 
@@ -40,6 +43,10 @@ impl StoragePartition {
 
     pub fn dom_storage(&self) -> &DomStorageContext {
         &self.dom_storage
+    }
+
+    pub(crate) fn ports(&self) -> &crate::port_router::PortRouting {
+        &self.ports
     }
 
     /// Closes the profile's databases as machopo ends, whichever handles

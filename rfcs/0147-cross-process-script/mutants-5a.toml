@@ -1,0 +1,405 @@
+# RFC 0147, Stage 5a: message ports across processes (the browser's port
+# router, the renderer's bridge, a window's message that ships ports).
+# A mutant that hangs a renderer's shutdown is cut off by `timeout`.
+# Not here: the bridge looks at whether its port here is closed before it
+# takes what was posted (`PortBridge::flush_bridged`). The other order
+# loses a message only if the port posts and closes between the two, on
+# another thread: no test makes that happen (the document of what tests
+# don't guard has it).
+timeout = 400
+test = ["sh", "-c", "cargo test -q -p browser --lib -- port_router the_io_thread_routes && cargo test -q -p renderer --lib port_bridge && cargo test -q -p browser --test it a_message_routed_with && timeout 200 cargo test -q -p shell --test it -- oopif_message message_channel_with"]
+
+[[mutant]]
+name = "an id the router has is exported again"
+file = "crates/browser/src/port_router.rs"
+from = '''        if port == peer || self.ports.contains_key(&port) || self.ports.contains_key(&peer) {'''
+to = '''        if port == peer || self.ports.contains_key(&peer) {'''
+
+[[mutant]]
+name = "a pipe's two ends may have one id"
+file = "crates/browser/src/port_router.rs"
+from = '''        if port == peer || self.ports.contains_key(&port) || self.ports.contains_key(&peer) {'''
+to = '''        if self.ports.contains_key(&port) || self.ports.contains_key(&peer) {'''
+
+[[mutant]]
+name = "the end that stays has no renderer"
+file = "crates/browser/src/port_router.rs"
+from = '''        staying.home = Some(renderer);'''
+to = ''''''
+
+[[mutant]]
+name = "a port is shipped twice in one message"
+file = "crates/browser/src/port_router.rs"
+from = '''                && !ports.iter().take(at).any(|before| before == id)'''
+to = ''''''
+
+[[mutant]]
+name = "a message is sent to an end being given back"
+file = "crates/browser/src/port_router.rs"
+from = '''        if let Some(home) = port.home.filter(|_| port.held.is_none()) {
+            let shipped = message.ports.clone();'''
+to = '''        if let Some(home) = port.home {
+            let shipped = message.ports.clone();'''
+
+[[mutant]]
+name = "a port a routed message ships isn't its receiver's"
+file = "crates/browser/src/port_router.rs"
+from = '''            actions.push(Action::Message(home, to, message));
+            self.arrived(home, &shipped, actions);
+            return;'''
+to = '''            actions.push(Action::Message(home, to, message));
+            let _ = shipped;
+            return;'''
+
+[[mutant]]
+name = "no limit on one port's queue"
+file = "crates/browser/src/port_router.rs"
+from = '''        if port.queued.saturating_add(size) > self.port_limit
+            || by_sender'''
+to = '''        if false
+            || by_sender'''
+
+[[mutant]]
+name = "no limit on one renderer's queued messages"
+file = "crates/browser/src/port_router.rs"
+from = '''            || by_sender.saturating_add(size) > self.sender_limit'''
+to = ''''''
+
+[[mutant]]
+name = "an end that arrives doesn't get what waited"
+file = "crates/browser/src/port_router.rs"
+from = '''            if port.held.is_none() {
+                self.flush(id, actions);
+            }
+        }
+    }'''
+to = '''            let _ = &port;
+        }
+    }'''
+
+[[mutant]]
+name = "an end that arrives while given back gets what waited at once"
+file = "crates/browser/src/port_router.rs"
+from = '''            if port.held.is_none() {
+                self.flush(id, actions);
+            }
+        }
+    }'''
+to = '''            self.flush(id, actions);
+        }
+    }'''
+
+[[mutant]]
+name = "an end closed on its way isn't told to who receives it"
+file = "crates/browser/src/port_router.rs"
+from = '''                actions.push(Action::Closed(renderer, id));
+                continue;'''
+to = '''                continue;'''
+
+[[mutant]]
+name = "what waited isn't uncounted as it is sent"
+file = "crates/browser/src/port_router.rs"
+from = '''            self.unqueue(sender, message.size());
+            let shipped = message.ports.clone();
+            actions.push(Action::Message(home, id, message));'''
+to = '''            let _ = sender;
+            let shipped = message.ports.clone();
+            actions.push(Action::Message(home, id, message));'''
+
+[[mutant]]
+name = "an arriving end isn't told its other end closed"
+file = "crates/browser/src/port_router.rs"
+from = '''        if peer_gone {
+            actions.push(Action::Closed(home, id));
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "any renderer gives a port back"
+file = "crates/browser/src/port_router.rs"
+from = '''        if found.home != Some(renderer) || found.held.is_some() {
+            return vec![Action::Bad(renderer)];
+        }
+        found.home = None;'''
+to = '''        if found.held.is_some() {
+            return vec![Action::Bad(renderer)];
+        }
+        found.home = None;'''
+
+[[mutant]]
+name = "a port given back isn't held"
+file = "crates/browser/src/port_router.rs"
+from = '''        found.held = Some(renderer);
+        vec![Action::Released(renderer, port)]'''
+to = '''        vec![Action::Released(renderer, port)]'''
+
+[[mutant]]
+name = "any renderer finishes giving a port back"
+file = "crates/browser/src/port_router.rs"
+from = '''        if found.held != Some(renderer) || !owned {'''
+to = '''        if found.held.is_none() || !owned {'''
+
+[[mutant]]
+name = "what is given back ships ports that aren't the renderer's"
+file = "crates/browser/src/port_router.rs"
+from = '''        if found.held != Some(renderer) || !owned {'''
+to = '''        if found.held != Some(renderer) {'''
+
+[[mutant]]
+name = "what is given back goes after what came since"
+file = "crates/browser/src/port_router.rs"
+from = '''            found.queue.push_front(Queued {
+                message,
+                sender: renderer,
+            });'''
+to = '''            found.queue.push_back(Queued {
+                message,
+                sender: renderer,
+            });'''
+
+[[mutant]]
+name = "a port in a message given back stays the renderer's"
+file = "crates/browser/src/port_router.rs"
+from = '''                nested.home = None;
+                nested.carrier = None;'''
+to = '''                nested.carrier = None;'''
+
+[[mutant]]
+name = "any renderer closes a port"
+file = "crates/browser/src/port_router.rs"
+from = '''        if !found.concerns(renderer) {
+            return vec![Action::Bad(renderer)];
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "a renderer that goes leaves its ports"
+file = "crates/browser/src/port_router.rs"
+from = '''            .filter(|(_, port)| port.concerns(renderer))'''
+to = '''            .filter(|(_, port)| port.concerns(renderer) && false)'''
+
+[[mutant]]
+name = "a closed end's waiting messages keep their ports"
+file = "crates/browser/src/port_router.rs"
+from = '''            self.unqueue(sender, message.size());
+            self.close_all(&message.ports, actions);'''
+to = '''            self.unqueue(sender, message.size());'''
+
+[[mutant]]
+name = "the other end isn't told of a close"
+file = "crates/browser/src/port_router.rs"
+from = '''        if let Some(home) = peer.home.filter(|_| peer.held.is_none()) {
+            actions.push(Action::Closed(home, port.peer));
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "the IO side forwards a bad port message as fine"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if !self.ports.route(call) {
+            (self.forward)(Err(BadMessageReason::InvalidPortMessage));
+        }'''
+to = '''        let _ = self.ports.route(call);'''
+
+[[mutant]]
+name = "a renderer that goes isn't told to the router"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        self.ports.renderer_gone(RendererId(self.renderer_id));'''
+to = ''''''
+
+[[mutant]]
+name = "the UI thread forwards ports its renderer can't ship"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if !ports.ships(renderer, &message.ports) {
+            return self.received_bad_message_from('''
+to = '''        if !ports.ships(renderer, &message.ports) && false {
+            return self.received_bad_message_from('''
+
+[[mutant]]
+name = "a window message's ports never arrive"
+file = "crates/browser/src/web_contents.rs"
+from = '''                Some(to) => router.arrived_at(to, &message.ports),
+                None => router.dropped(&message.ports),'''
+to = '''                Some(_) | None => router.dropped(&message.ports),'''
+
+[[mutant]]
+name = "what waited in an exported end isn't sent"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''        // What was posted to it before it left.
+        self.flush(peer);
+        port'''
+to = '''        port'''
+
+[[mutant]]
+name = "an exported end isn't told to the router"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''        self.send(RendererHostMsg::ExportPort { port, peer });
+        self.hold(peer, end);'''
+to = '''        self.hold(peer, end);'''
+
+[[mutant]]
+name = "a port closed here isn't told to the router"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''        if removed.is_some() {
+            self.send(RendererHostMsg::ClosePort { port: id });
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "a port the router closed stays open here"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''                    (ports.bridged.remove(port), ports.arriving.remove(port))'''
+to = '''                    (None::<Arc<Bridged>>, ports.arriving.remove(port))'''
+
+[[mutant]]
+name = "what reached a released port isn't given back"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''                    self.send(RendererHostMsg::PortReleaseDone {
+                        port: *port,
+                        pending,
+                    });'''
+to = '''                    let _ = pending;'''
+
+[[mutant]]
+name = "a message that crossed a release is lost"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''            if let Some(pending) = ports.releasing.get_mut(&to) {
+                pending.push(message.clone());
+                return;
+            }'''
+to = '''            if ports.releasing.contains_key(&to) {
+                return;
+            }'''
+
+[[mutant]]
+name = "a message for no port leaves its ports open"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''            for &port in &message.ports {
+                self.send(RendererHostMsg::ClosePort { port });
+            }
+            return;'''
+to = '''            return;'''
+
+[[mutant]]
+name = "a port message's ports aren't made pipes"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''        self.expect(&message.ports);
+        let message = codec.decode(from_protocol(message), self);'''
+to = '''        let message = codec.decode(from_protocol(message), self);'''
+
+[[mutant]]
+name = "a port that leaves again is exported as new"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''            id.and_then(|id| Some((id, ports.bridged.remove(&id)?)))'''
+to = '''            id.and_then(|id| Some((id, ports.bridged.remove(&id)?))).filter(|_| false)'''
+
+[[mutant]]
+name = "a port that leaves again isn't released"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''            self.send(RendererHostMsg::ReleasePort { port: id });'''
+to = ''''''
+
+[[mutant]]
+name = "a port that leaves again loses what reached it"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''                Some(codec) => end
+                    .drain()
+                    .into_iter()
+                    .map(|message| to_protocol(codec.encode(message, self)))
+                    .collect(),'''
+to = '''                Some(_) => Vec::new(),'''
+
+[[mutant]]
+name = "the bridge keeps its sender after the renderer ends"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''            .take();
+        drop(to_browser);'''
+to = '''            .clone();
+        drop(to_browser);'''
+
+[[mutant]]
+name = "the router's messages go to the main thread"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            if bridge.on_message(&msg) {
+                return Ok(());
+            }'''
+to = ''''''
+
+[[mutant]]
+name = "a window message's ports get no pipes"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            if let RendererMsg::PostMessageEvent { message, .. } = &msg {
+                bridge.expect(&message.ports);
+            }'''
+to = ''''''
+
+[[mutant]]
+name = "the engine isn't given the bridge"
+file = "crates/renderer/src/render_thread/devtools.rs"
+from = '''            bridge.set_codec(codec);
+            engine.set_port_bridge(bridge.clone());'''
+to = '''            bridge.set_codec(codec);'''
+
+[[mutant]]
+name = "the bridge isn't given the codec"
+file = "crates/renderer/src/render_thread/devtools.rs"
+from = '''            bridge.set_codec(codec);
+            engine.set_port_bridge(bridge.clone());'''
+to = '''            let _ = codec;
+            engine.set_port_bridge(bridge.clone());'''
+
+[[mutant]]
+name = "a window message's ports are dropped as it leaves"
+file = "crates/dom_js/src/listeners.rs"
+from = '''            message: crate::serialize::into_transferable(message.payload, &*state.port_bridge),'''
+to = '''            message: crate::serialize::into_transferable(message.payload, &dom_api::NoPortBridge),'''
+
+[[mutant]]
+name = "a window message's ports are closed as it arrives"
+file = "crates/dom_js/src/engine.rs"
+from = '''        let payload = crate::serialize::from_transferable(message, &*state.port_bridge);'''
+to = '''        let payload = crate::serialize::from_transferable(message, &dom_api::NoPortBridge);'''
+
+[[mutant]]
+name = "a bridge end isn't woken by its own thread's posts"
+file = "crates/dom/src/message_pipe.rs"
+from = '''        self.move_to(Some(Home {
+            thread: None,'''
+to = '''        self.move_to(Some(Home {
+            thread: Some(std::thread::current().id()),'''
+
+[[mutant]]
+name = "a queued message isn't counted"
+file = "crates/browser/src/port_router.rs"
+from = '''        port.queue.push_back(Queued { message, sender });
+        self.queued_by
+            .insert(sender, by_sender.saturating_add(size));'''
+to = '''        port.queue.push_back(Queued { message, sender });
+        let _ = by_sender;'''
+
+[[mutant]]
+name = "any renderer ships a port on its way"
+file = "crates/browser/src/port_router.rs"
+from = '''                .is_some_and(|port| port.carrier == Some(renderer))'''
+to = '''                .is_some_and(|port| port.carrier.is_some())'''
+
+[[mutant]]
+name = "any renderer posts through a port"
+file = "crates/browser/src/port_router.rs"
+from = '''        if port.home != Some(renderer) || !self.ships(renderer, &message.ports) {'''
+to = '''        if !self.ships(renderer, &message.ports) {'''
+
+[[mutant]]
+name = "a port through a port ships what isn't the renderer's"
+file = "crates/browser/src/port_router.rs"
+from = '''        if port.home != Some(renderer) || !self.ships(renderer, &message.ports) {'''
+to = '''        if port.home != Some(renderer) {'''
+
+[[mutant]]
+name = "a port that came in a message is closed here"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''        let arriving = self.lock().arriving.remove(&id);
+        arriving.unwrap_or_else(PortEnd::closed)'''
+to = '''        let arriving = self.lock().arriving.remove(&id);
+        drop(arriving);
+        PortEnd::closed()'''

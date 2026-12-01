@@ -4361,19 +4361,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             source_origin: message.source_origin,
             target: message.target,
             target_origin: message.target_origin,
-            message: protocol::renderer::TransferableMessage {
-                data: message.message.data.into(),
-                array_buffers: message
-                    .message
-                    .array_buffers
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-                // More ports than the number holds: none any process could
-                // make (each is an object of the poster's).
-                ports: u32::try_from(message.message.ports).unwrap_or(u32::MAX),
-                locked_to_agent_cluster: message.message.locked_to_agent_cluster,
-            },
+            message: crate::port_bridge::to_protocol(message.message),
         });
     }
 

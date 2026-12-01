@@ -120,12 +120,38 @@ struct Transferred {
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
 }
 
+/// The engine's messages for the host's port bridge
+/// (`dom_api::MessageCodec`): neither way needs an isolate, so it works on
+/// whichever thread the bridge passes a port's message on.
+pub(crate) struct Codec;
+
+impl dom_api::MessageCodec for Codec {
+    fn encode(
+        &self,
+        message: SerializedMessage,
+        bridge: &dyn dom_api::PortBridge,
+    ) -> dom_api::TransferableMessage {
+        into_transferable(message, bridge)
+    }
+
+    fn decode(
+        &self,
+        message: dom_api::TransferableMessage,
+        bridge: &dyn dom_api::PortBridge,
+    ) -> SerializedMessage {
+        from_transferable(message, bridge)
+    }
+}
+
 /// `payload` as it crosses to another process: the contents of the
 /// buffers it transfers copied out of their backing stores (which this
 /// process then drops: the buffers are detached here), its ports' ends
-/// dropped (no pipe follows them there), and marked if it shares memory
-/// (which nothing outside its agent cluster may read).
-pub(crate) fn into_transferable(payload: SerializedMessage) -> dom_api::TransferableMessage {
+/// the bridge's (which ships each by an id), and marked if it shares
+/// memory (which nothing outside its agent cluster may read).
+pub(crate) fn into_transferable(
+    payload: SerializedMessage,
+    bridge: &dyn dom_api::PortBridge,
+) -> dom_api::TransferableMessage {
     let (buffers, shared) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
@@ -139,16 +165,24 @@ pub(crate) fn into_transferable(payload: SerializedMessage) -> dom_api::Transfer
             .iter()
             .map(|store| store.iter().map(Cell::get).collect())
             .collect(),
-        ports: payload.ports.len(),
+        ports: payload
+            .ports
+            .into_iter()
+            .map(|end| bridge.export(end))
+            .collect(),
         locked_to_agent_cluster: !shared.is_empty() || payload.agent_cluster.is_some(),
     }
 }
 
 /// A message from another process, as this one's: a backing store of each
-/// buffer it transfers, its ports' ends closed ones, and, if it shares
+/// buffer it transfers, its ports' ends the bridge's (the pipes it keeps
+/// to them), and, if it shares
 /// memory, an agent cluster no realm is of (its deserialization fails:
 /// `messageerror`).
-pub(crate) fn from_transferable(message: dom_api::TransferableMessage) -> SerializedMessage {
+pub(crate) fn from_transferable(
+    message: dom_api::TransferableMessage,
+    bridge: &dyn dom_api::PortBridge,
+) -> SerializedMessage {
     let buffers: Vec<_> = message
         .array_buffers
         .into_iter()
@@ -162,7 +196,11 @@ pub(crate) fn from_transferable(message: dom_api::TransferableMessage) -> Serial
                 shared: Vec::new(),
             }) as Box<dyn std::any::Any + Send>
         }),
-        ports: (0..message.ports).map(|_| dom::PortEnd::closed()).collect(),
+        ports: message
+            .ports
+            .into_iter()
+            .map(|id| bridge.import(id))
+            .collect(),
         agent_cluster: message
             .locked_to_agent_cluster
             .then(|| Box::new(dom::AgentCluster::new(0, url::Origin::new_opaque()))),

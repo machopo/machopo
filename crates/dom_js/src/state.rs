@@ -35,6 +35,10 @@ pub(crate) struct State {
     /// the next report, past `REPORT_BYTES` from these, tells it the size
     /// since).
     reported: usize,
+    /// What takes this engine's ports out of the process and brings them
+    /// in (the host's; a bridge that closes them till it gives one): shared
+    /// with whichever thread passes a port's messages on, so counted.
+    pub(crate) port_bridge: std::sync::Arc<dyn dom_api::PortBridge>,
     /// What a member's operation reads (a borrow of it alone, beside the
     /// DOM's: `info_front::InfoOp`).
     pub(crate) caches: Caches,
@@ -250,6 +254,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
                 bindings::gc_platform(),
             ),
             reported: 0,
+            port_bridge: std::sync::Arc::new(dom_api::NoPortBridge),
             kind,
             caches: Caches {
                 strings: StringCache::new(),

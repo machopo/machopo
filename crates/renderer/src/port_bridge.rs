@@ -1,0 +1,632 @@
+//! The renderer's side of the message pipes that cross processes: what
+//! stands, in this process, for a `MessagePort` in another. A pipe here
+//! has two ends as any does; when one leaves the process in a message,
+//! the bridge takes its place (`dom_api::PortBridge::export`), sends the
+//! browser's port router what is posted to it, and posts what the router
+//! sends for it to the end that stayed. A port that comes in a message
+//! is a new pipe, one end the page's and the other the bridge's (`import`).
+//!
+//! No thread is the bridge's own. What a port posts wakes it on the
+//! poster's thread (a window's, a worker's), which converts the message
+//! and sends it; what the router sends arrives on the thread the
+//! browser's messages do, before the main thread sees any. So a worker's
+//! port doesn't wait on the main thread, as Blink's (each `MessagePort`
+//! bound to its own thread's pipe) doesn't.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+use dom::PortEnd;
+use dom_api::{MessageCodec, PortId};
+use protocol::control_channel::BrowserSender;
+use protocol::renderer::{RendererHostMsg, RendererMsg, TransferableMessage};
+
+/// An end the bridge holds for a port in another process.
+struct Bridged {
+    end: PortEnd,
+    /// Held while what is posted to it is taken and sent, so that two
+    /// threads posting through one port send in the order they posted.
+    /// Not the map's lock: converting a message may export the ports it
+    /// ships.
+    sending: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Ports {
+    /// By the id the router has each with this renderer.
+    bridged: HashMap<PortId, Arc<Bridged>>,
+    /// The page's ends of the ports a message just brought, till the
+    /// message is deserialized (`import`).
+    arriving: HashMap<PortId, PortEnd>,
+    /// The ports this renderer is giving back (`ReleasePort`), with what
+    /// reached each and no script took, and what the router had sent
+    /// before it heard.
+    releasing: HashMap<PortId, Vec<TransferableMessage>>,
+}
+
+pub(crate) struct PortBridge {
+    /// None once the renderer has ended (`close`): the browser hears the
+    /// renderer is gone as the last sender to it is dropped, and the
+    /// bridge outlives the main thread (whoever sends the renderer
+    /// messages holds its scheduler, which holds the bridge).
+    to_browser: Mutex<Option<BrowserSender>>,
+    /// The engine's, once there is one: no port exists before.
+    codec: OnceLock<Arc<dyn MessageCodec>>,
+    ports: Mutex<Ports>,
+    /// Itself, for the wakers it gives its ends.
+    this: Weak<PortBridge>,
+}
+
+/// A message as the engine has it outside the process, for the channel.
+pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> TransferableMessage {
+    TransferableMessage {
+        data: message.data.into(),
+        array_buffers: message.array_buffers.into_iter().map(Into::into).collect(),
+        ports: message.ports,
+        locked_to_agent_cluster: message.locked_to_agent_cluster,
+    }
+}
+
+/// A message from the channel, for the engine.
+pub(crate) fn from_protocol(message: &TransferableMessage) -> dom_api::TransferableMessage {
+    dom_api::TransferableMessage {
+        data: message.data.to_vec(),
+        array_buffers: message
+            .array_buffers
+            .iter()
+            .map(|buffer| buffer.to_vec())
+            .collect(),
+        ports: message.ports.clone(),
+        locked_to_agent_cluster: message.locked_to_agent_cluster,
+    }
+}
+
+impl PortBridge {
+    /// `to_browser`: the renderer's own way to the browser (bound to no
+    /// local root: the router's messages are the process's).
+    pub(crate) fn new(to_browser: BrowserSender) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            to_browser: Mutex::new(Some(to_browser)),
+            codec: OnceLock::new(),
+            ports: Mutex::new(Ports::default()),
+            this: this.clone(),
+        })
+    }
+
+    /// The engine's codec, as the engine is made.
+    pub(crate) fn set_codec(&self, codec: Arc<dyn MessageCodec>) {
+        let _ = self.codec.set(codec);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ports> {
+        self.ports.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, msg: RendererHostMsg) {
+        let to_browser = self
+            .to_browser
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // The browser gone, or this renderer over: so is every port's
+        // other end.
+        if let Some(to_browser) = to_browser {
+            let _ = to_browser.send(msg);
+        }
+    }
+
+    /// The renderer has ended: nothing more is sent, and the ends the
+    /// bridge held are let go.
+    pub(crate) fn close(&self) {
+        let to_browser = self
+            .to_browser
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(to_browser);
+        let ports = std::mem::take(&mut *self.lock());
+        // Dropped once the lock is let go: an end dropped wakes the other.
+        drop(ports);
+    }
+
+    /// What wakes the bridge for the end bridged as `id`.
+    fn waker(&self, id: PortId) -> dom::PortWaker {
+        let this = self.this.clone();
+        Arc::new(move || {
+            if let Some(this) = this.upgrade() {
+                this.flush(id);
+            }
+        })
+    }
+
+    /// `end` is the bridge's, for the port the router has with this
+    /// renderer as `id`.
+    fn hold(&self, id: PortId, end: PortEnd) {
+        end.bridge(self.waker(id));
+        let replaced = self.lock().bridged.insert(
+            id,
+            Arc::new(Bridged {
+                end,
+                sending: Mutex::new(()),
+            }),
+        );
+        // Dropped once the lock is let go: an end dropped wakes its pipe's
+        // other end, which may be the bridge's.
+        drop(replaced);
+    }
+
+    /// What was posted to the end bridged as `id` is sent to the router,
+    /// in order; and that the end is closed, once the port it is entangled
+    /// with here is (and nothing more can be posted).
+    fn flush(&self, id: PortId) {
+        let Some(bridged) = self.lock().bridged.get(&id).cloned() else {
+            return;
+        };
+        if !self.flush_bridged(id, &bridged) {
+            return;
+        }
+        let removed = {
+            let mut ports = self.lock();
+            ports
+                .bridged
+                .get(&id)
+                .is_some_and(|held| Arc::ptr_eq(held, &bridged))
+                .then(|| ports.bridged.remove(&id))
+        };
+        if removed.is_some() {
+            self.send(RendererHostMsg::ClosePort { port: id });
+        }
+        // Dropped once the lock is let go: an end dropped wakes the other.
+        drop(removed);
+    }
+
+    /// `flush`'s sending. Whether the port here is closed: seen before
+    /// what was posted is taken, so everything it posted has been sent.
+    fn flush_bridged(&self, id: PortId, bridged: &Bridged) -> bool {
+        let Some(codec) = self.codec.get() else {
+            return false;
+        };
+        let _sending = bridged
+            .sending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let closed = bridged.end.is_peer_closed();
+        for message in bridged.end.drain() {
+            let message = to_protocol(codec.encode(message, self));
+            self.send(RendererHostMsg::PostPortMessage { from: id, message });
+        }
+        closed
+    }
+
+    /// A message that ships `ports` arrived: each is this renderer's from
+    /// now on, a new pipe whose page's end waits for the message to be
+    /// deserialized.
+    pub(crate) fn expect(&self, ports: &[PortId]) {
+        for &id in ports {
+            if self.lock().bridged.contains_key(&id) {
+                continue;
+            }
+            let (page, bridge) = PortEnd::pair();
+            self.hold(id, bridge);
+            let replaced = self.lock().arriving.insert(id, page);
+            drop(replaced);
+        }
+    }
+
+    /// The router's message, as it arrives. False for one that isn't the
+    /// router's.
+    pub(crate) fn on_message(&self, msg: &RendererMsg) -> bool {
+        match msg {
+            RendererMsg::PortMessage { to, message } => self.on_port_message(*to, message),
+            RendererMsg::PortClosed { port } => {
+                let (bridged, arriving) = {
+                    let mut ports = self.lock();
+                    (ports.bridged.remove(port), ports.arriving.remove(port))
+                };
+                // The page's end sees the other closed as the bridge's is
+                // dropped; one no message brought yet goes with it.
+                drop(bridged);
+                drop(arriving);
+            }
+            RendererMsg::PortReleased { port } => {
+                let pending = self.lock().releasing.remove(port);
+                if let Some(pending) = pending {
+                    self.send(RendererHostMsg::PortReleaseDone {
+                        port: *port,
+                        pending,
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_port_message(&self, to: PortId, message: &TransferableMessage) {
+        // Sent before the router heard this renderer gave the port back:
+        // it goes back with the rest, the ports it ships with it.
+        {
+            let mut ports = self.lock();
+            if let Some(pending) = ports.releasing.get_mut(&to) {
+                pending.push(message.clone());
+                return;
+            }
+        }
+        let bridged = self.lock().bridged.get(&to).cloned();
+        let (Some(bridged), Some(codec)) = (bridged, self.codec.get()) else {
+            // No such port here (closed as the message was on its way):
+            // the ports it ships are nobody's.
+            for &port in &message.ports {
+                self.send(RendererHostMsg::ClosePort { port });
+            }
+            return;
+        };
+        self.expect(&message.ports);
+        let message = codec.decode(from_protocol(message), self);
+        // Its port closed: the message is dropped, and the ends of the
+        // ports it ships with it (which the bridge then closes).
+        drop(bridged.end.post_from_bridge(message));
+    }
+}
+
+impl dom_api::PortBridge for PortBridge {
+    fn export(&self, end: PortEnd) -> PortId {
+        // An end whose pipe the bridge has the other end of: a port that
+        // came from another process, leaving again. The router is to send
+        // no more of its messages here; those that reached it go back.
+        let moving = {
+            let mut ports = self.lock();
+            let id = ports
+                .bridged
+                .iter()
+                .find(|(_, bridged)| bridged.end.is_entangled_with(&end))
+                .map(|(&id, _)| id);
+            id.and_then(|id| Some((id, ports.bridged.remove(&id)?)))
+        };
+        if let Some((id, bridged)) = moving {
+            // What its port posted and wasn't sent yet goes first.
+            self.flush_bridged(id, &bridged);
+            let pending: Vec<_> = match self.codec.get() {
+                Some(codec) => end
+                    .drain()
+                    .into_iter()
+                    .map(|message| to_protocol(codec.encode(message, self)))
+                    .collect(),
+                None => Vec::new(),
+            };
+            self.lock().releasing.insert(id, pending);
+            self.send(RendererHostMsg::ReleasePort { port: id });
+            drop(end);
+            drop(bridged);
+            return id;
+        }
+        let (port, peer) = (dom_api::new_port_id(), dom_api::new_port_id());
+        self.send(RendererHostMsg::ExportPort { port, peer });
+        self.hold(peer, end);
+        // What was posted to it before it left.
+        self.flush(peer);
+        port
+    }
+
+    fn import(&self, id: PortId) -> PortEnd {
+        let arriving = self.lock().arriving.remove(&id);
+        arriving.unwrap_or_else(PortEnd::closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dom::SerializedMessage;
+    use dom_api::PortBridge as _;
+    use protocol::renderer::Routed;
+
+    use super::*;
+
+    /// Messages as bytes and the ports they ship: what an engine's codec
+    /// does, with nothing of an engine's.
+    struct Bytes;
+
+    impl MessageCodec for Bytes {
+        fn encode(
+            &self,
+            message: SerializedMessage,
+            bridge: &dyn dom_api::PortBridge,
+        ) -> dom_api::TransferableMessage {
+            dom_api::TransferableMessage {
+                data: message.bytes,
+                array_buffers: Vec::new(),
+                ports: message
+                    .ports
+                    .into_iter()
+                    .map(|end| bridge.export(end))
+                    .collect(),
+                locked_to_agent_cluster: false,
+            }
+        }
+
+        fn decode(
+            &self,
+            message: dom_api::TransferableMessage,
+            bridge: &dyn dom_api::PortBridge,
+        ) -> SerializedMessage {
+            SerializedMessage {
+                bytes: message.data,
+                transferred: None,
+                ports: message
+                    .ports
+                    .into_iter()
+                    .map(|id| bridge.import(id))
+                    .collect(),
+                agent_cluster: None,
+            }
+        }
+    }
+
+    fn posted(text: &str, ports: Vec<PortEnd>) -> SerializedMessage {
+        SerializedMessage {
+            bytes: text.as_bytes().to_vec(),
+            transferred: None,
+            ports,
+            agent_cluster: None,
+        }
+    }
+
+    fn wire(text: &str, ports: &[PortId]) -> TransferableMessage {
+        TransferableMessage {
+            data: protocol::BigBuffer::copy_from_slice(text.as_bytes()),
+            array_buffers: Vec::new(),
+            ports: ports.to_vec(),
+            locked_to_agent_cluster: false,
+        }
+    }
+
+    /// What `end` got, as text.
+    fn got(end: &PortEnd) -> Vec<String> {
+        end.drain()
+            .into_iter()
+            .map(|message| String::from_utf8(message.bytes).unwrap())
+            .collect()
+    }
+
+    type Sent = crossbeam_channel::Receiver<Routed<RendererHostMsg>>;
+
+    fn bridge() -> (Arc<PortBridge>, Sent) {
+        let (to_browser, sent) = crossbeam_channel::unbounded();
+        let bridge = PortBridge::new(to_browser.into());
+        bridge.set_codec(Arc::new(Bytes));
+        (bridge, sent)
+    }
+
+    /// What the bridge sent the browser since last asked, each process-level.
+    fn sent(sent: &Sent) -> Vec<RendererHostMsg> {
+        sent.try_iter()
+            .map(|routed| {
+                assert_eq!(routed.local_root, None);
+                routed.msg
+            })
+            .collect()
+    }
+
+    /// A pipe one end of which left the process: the end that stayed, the
+    /// ids the bridge drew (of the end that left, and of the one that
+    /// stayed), after what it sent for that.
+    fn exported(bridge: &PortBridge, sent_to_browser: &Sent) -> (PortEnd, PortId, PortId) {
+        let (stays, leaves) = PortEnd::pair();
+        let port = bridge.export(leaves);
+        let [RendererHostMsg::ExportPort { port: told, peer }] = sent(sent_to_browser)[..] else {
+            panic!("an export, alone");
+        };
+        assert_eq!(told, port);
+        assert_ne!(port, peer);
+        (stays, port, peer)
+    }
+
+    #[test]
+    fn what_is_posted_to_an_end_that_left_goes_to_the_router_in_order() {
+        let (bridge, to_browser) = bridge();
+        let (stays, leaves) = PortEnd::pair();
+        // Posted before it left.
+        stays
+            .post_from_bridge(posted("early", Vec::new()))
+            .ok()
+            .unwrap();
+        let port = bridge.export(leaves);
+        let after = sent(&to_browser);
+        let [
+            RendererHostMsg::ExportPort { port: told, peer },
+            RendererHostMsg::PostPortMessage {
+                from,
+                message: early,
+            },
+        ] = &after[..]
+        else {
+            panic!("the export, then what waited: {after:?}");
+        };
+        assert_eq!((*told, from), (port, peer));
+        assert_eq!(*early, wire("early", &[]));
+        let peer = *peer;
+        stays
+            .post_from_bridge(posted("one", Vec::new()))
+            .ok()
+            .unwrap();
+        stays
+            .post_from_bridge(posted("two", Vec::new()))
+            .ok()
+            .unwrap();
+        let after = sent(&to_browser);
+        assert_eq!(after.len(), 2);
+        for (msg, text) in after.iter().zip(["one", "two"]) {
+            let RendererHostMsg::PostPortMessage { from, message } = msg else {
+                panic!("a message: {msg:?}");
+            };
+            assert_eq!((*from, message), (peer, &wire(text, &[])));
+        }
+        // What the router sends for it reaches the end that stayed.
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: peer,
+            message: wire("back", &[]),
+        }));
+        assert_eq!(got(&stays), ["back"]);
+        assert!(sent(&to_browser).is_empty());
+    }
+
+    #[test]
+    fn a_port_closed_here_or_there_closes_the_other() {
+        let (bridge, to_browser) = bridge();
+        // Here: what it posted last is sent first, then that it is closed,
+        // once.
+        let (stays, _, peer) = exported(&bridge, &to_browser);
+        stays
+            .post_from_bridge(posted("last", Vec::new()))
+            .ok()
+            .unwrap();
+        drop(stays);
+        let after = sent(&to_browser);
+        let [
+            RendererHostMsg::PostPortMessage { from, .. },
+            RendererHostMsg::ClosePort { port },
+        ] = &after[..]
+        else {
+            panic!("the last message, then the close: {after:?}");
+        };
+        assert_eq!((*from, *port), (peer, peer));
+        // Nothing is its any more: a message for it has its ports closed.
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: peer,
+            message: wire("late", &[PortId([9; 16])]),
+        }));
+        let after = sent(&to_browser);
+        let [RendererHostMsg::ClosePort { port }] = &after[..] else {
+            panic!("the shipped port closed: {after:?}");
+        };
+        assert_eq!(*port, PortId([9; 16]));
+        // There: the end that stayed sees its other end closed.
+        let (stays, _, peer) = exported(&bridge, &to_browser);
+        assert!(!stays.is_peer_closed());
+        assert!(bridge.on_message(&RendererMsg::PortClosed { port: peer }));
+        assert!(stays.is_peer_closed());
+        // The bridge says nothing of an end the router closed.
+        drop(stays);
+        assert!(sent(&to_browser).is_empty());
+    }
+
+    #[test]
+    fn a_port_that_came_in_a_message_is_a_pipe_to_the_router() {
+        let (bridge, to_browser) = bridge();
+        let id = PortId([3; 16]);
+        // Not told of it: a closed end.
+        assert!(bridge.import(PortId([4; 16])).is_peer_closed());
+        bridge.expect(&[id]);
+        // What the router sends before the message is deserialized waits
+        // in the pipe.
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("first", &[]),
+        }));
+        let page = bridge.import(id);
+        assert!(!page.is_peer_closed());
+        assert_eq!(got(&page), ["first"]);
+        page.post_from_bridge(posted("answer", Vec::new()))
+            .ok()
+            .unwrap();
+        let after = sent(&to_browser);
+        let [RendererHostMsg::PostPortMessage { from, message }] = &after[..] else {
+            panic!("the answer: {after:?}");
+        };
+        assert_eq!((*from, message), (id, &wire("answer", &[])));
+        // Taken once.
+        assert!(bridge.import(id).is_peer_closed());
+        // A message that ships a port through it: the port is a pipe too.
+        let nested = PortId([5; 16]);
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("carrier", &[nested]),
+        }));
+        let mut carried = page.drain();
+        let carrier = carried.pop().unwrap();
+        assert_eq!(carrier.bytes, b"carrier");
+        let [inner] = &carrier.ports[..] else {
+            panic!("one port");
+        };
+        assert!(!inner.is_peer_closed());
+        inner
+            .post_from_bridge(posted("in", Vec::new()))
+            .ok()
+            .unwrap();
+        let after = sent(&to_browser);
+        let [RendererHostMsg::PostPortMessage { from, .. }] = &after[..] else {
+            panic!("through the shipped port: {after:?}");
+        };
+        assert_eq!(*from, nested);
+    }
+
+    #[test]
+    fn a_port_that_leaves_again_gives_back_what_no_script_took() {
+        let (bridge, to_browser) = bridge();
+        let id = PortId([3; 16]);
+        bridge.expect(&[id]);
+        let page = bridge.import(id);
+        // Reached it, untaken; and posted by it, not sent yet when it left
+        // (the bridge sends as it is posted, so nothing waits: sent first).
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("untaken", &[]),
+        }));
+        page.post_from_bridge(posted("mine", Vec::new()))
+            .ok()
+            .unwrap();
+        let _ = sent(&to_browser);
+        // It leaves again, by the same id.
+        assert_eq!(bridge.export(page), id);
+        let after = sent(&to_browser);
+        let [RendererHostMsg::ReleasePort { port }] = &after[..] else {
+            panic!("given back: {after:?}");
+        };
+        assert_eq!(*port, id);
+        // What the router had sent before it heard goes back too, after.
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("crossed", &[PortId([8; 16])]),
+        }));
+        assert!(sent(&to_browser).is_empty());
+        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
+        let after = sent(&to_browser);
+        let [RendererHostMsg::PortReleaseDone { port, pending }] = &after[..] else {
+            panic!("what it had: {after:?}");
+        };
+        assert_eq!(*port, id);
+        assert_eq!(
+            *pending,
+            [wire("untaken", &[]), wire("crossed", &[PortId([8; 16])])]
+        );
+        // Done once; and it is no port of this renderer's now.
+        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
+        assert!(sent(&to_browser).is_empty());
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("stray", &[]),
+        }));
+        assert!(sent(&to_browser).is_empty());
+    }
+
+    #[test]
+    fn a_renderer_that_ended_sends_nothing_and_holds_nothing() {
+        let (bridge, to_browser) = bridge();
+        let (stays, _, _) = exported(&bridge, &to_browser);
+        bridge.close();
+        // Its sender is gone: the browser's end hears the channel close.
+        assert!(matches!(
+            to_browser.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
+        assert!(stays.is_peer_closed());
+        stays
+            .post_from_bridge(posted("x", Vec::new()))
+            .err()
+            .unwrap();
+        // What isn't the router's is nobody's here.
+        assert!(!bridge.on_message(&RendererMsg::DeleteRemoteFrame {
+            remote: protocol::RemoteFrameToken([1; 16]),
+        }));
+    }
+}

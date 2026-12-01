@@ -234,6 +234,10 @@ pub struct MainThreadScheduler {
     /// The engine's, which has its thread take what interrupts script: set
     /// once, as the engine is made.
     interrupter: OnceLock<DevToolsInterrupter>,
+    /// What stands for the ports of other processes here: set once, as
+    /// the renderer starts. The router's messages go to it as they arrive,
+    /// on whichever thread that is, not through the main thread.
+    ports: OnceLock<Arc<crate::port_bridge::PortBridge>>,
     /// The dedicated workers' threads, by number, while they run: what the
     /// browser answers one (its script, its loads) goes there, not through
     /// the main thread (Chromium gives each worker its own pipes to the
@@ -685,6 +689,14 @@ impl MainThreadScheduler {
     }
 
     /// The engine's (`ScriptEngine::set_devtools_queue`): the first one given.
+    pub(crate) fn set_port_bridge(&self, bridge: Arc<crate::port_bridge::PortBridge>) {
+        let _ = self.ports.set(bridge);
+    }
+
+    pub(crate) fn port_bridge(&self) -> Option<&Arc<crate::port_bridge::PortBridge>> {
+        self.ports.get()
+    }
+
     pub(crate) fn set_interrupter(&self, interrupter: DevToolsInterrupter) {
         if self.interrupter.set(interrupter).is_err() {
             tracing::warn!("the scheduler has an interrupter already");
@@ -790,6 +802,17 @@ impl RendererSender {
                     .map_err(|_| RendererGone);
             }
         };
+        // The port router's: the bridge's, here and now. A window's
+        // message that ships ports: the bridge makes their pipes before
+        // the router's next message for one of them can come.
+        if let Some(bridge) = scheduler.port_bridge() {
+            if bridge.on_message(&msg) {
+                return Ok(());
+            }
+            if let RendererMsg::PostMessageEvent { message, .. } = &msg {
+                bridge.expect(&message.ports);
+            }
+        }
         // A dedicated worker's: to its thread.
         if let RendererMsg::ReceivedRedirect {
             worker: Some(worker),

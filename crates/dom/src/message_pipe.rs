@@ -65,22 +65,24 @@ struct EndState {
 }
 
 /// Where an end's port is: its DOM's thread, and what wakes it (none for a
-/// DOM no other thread posts to).
+/// DOM no other thread posts to). An end whose port is in another process
+/// has no thread: its host's bridge takes what is posted to it, woken
+/// whichever thread posts (`PortEnd::bridge`).
 #[derive(Clone)]
 pub(crate) struct Home {
-    pub(crate) thread: ThreadId,
+    pub(crate) thread: Option<ThreadId>,
     pub(crate) waker: Option<PortWaker>,
 }
 
 impl Home {
     fn is_current(&self) -> bool {
-        self.thread == std::thread::current().id()
+        self.thread == Some(std::thread::current().id())
     }
 }
 
 impl PortEnd {
     /// A new pipe's two ends.
-    pub(crate) fn pair() -> (Self, Self) {
+    pub fn pair() -> (Self, Self) {
         let pipe = Arc::new(Pipe {
             ends: Mutex::new([EndState::default(), EndState::default()]),
         });
@@ -102,6 +104,55 @@ impl PortEnd {
         end
     }
 
+    /// This end stands for a port in another process: `waker` is called,
+    /// on whichever thread, each time a message is posted to it or the end
+    /// it is entangled with closes, for its host to take them (`drain`,
+    /// `is_done`) and send them on.
+    pub fn bridge(&self, waker: PortWaker) {
+        self.move_to(Some(Home {
+            thread: None,
+            waker: Some(waker),
+        }));
+    }
+
+    /// Every message that waits for it, in order, taken: a bridge's (what
+    /// its port's process is to get), or an end's that leaves the process
+    /// again (what reached it and no script took).
+    pub fn drain(&self) -> Vec<SerializedMessage> {
+        let mut ends = self.lock();
+        let end = &mut ends[self.side];
+        let mut messages: Vec<_> = std::mem::take(&mut end.ready)
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect();
+        messages.extend(std::mem::take(&mut end.incoming));
+        messages
+    }
+
+    /// `message`, from the port in another process this end stands for,
+    /// posted to the end it is entangled with: left for its thread, which
+    /// is woken. Given back, to be dropped, if that end is closed.
+    pub fn post_from_bridge(&self, message: SerializedMessage) -> Result<(), SerializedMessage> {
+        let waker = {
+            let mut ends = self.lock();
+            let other = &mut ends[self.other()];
+            if other.closed {
+                return Err(message);
+            }
+            other.incoming.push_back(message);
+            other.home.as_ref().and_then(|home| home.waker.clone())
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+        Ok(())
+    }
+
+    /// Whether the end it is entangled with is closed.
+    pub fn is_peer_closed(&self) -> bool {
+        self.lock()[self.other()].closed
+    }
+
     fn lock(&self) -> MutexGuard<'_, [EndState; 2]> {
         self.pipe
             .ends
@@ -114,7 +165,7 @@ impl PortEnd {
     }
 
     /// Whether `other` is the end this one is entangled with.
-    pub(crate) fn is_entangled_with(&self, other: &Self) -> bool {
+    pub fn is_entangled_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pipe, &other.pipe) && self.side != other.side
     }
 
