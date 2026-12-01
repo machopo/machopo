@@ -19,6 +19,9 @@ mod frame_fuzz;
 // Wherever there is a platform's pipe to be driven through.
 #[cfg(any(unix, windows))]
 mod inherited_pipe;
+// An experiment: one hop against two between real processes.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod latency;
 #[cfg(target_os = "linux")]
 mod linux_channel;
 #[cfg(target_os = "macos")]

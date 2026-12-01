@@ -173,7 +173,7 @@ Blink 不在呼叫的當下送 IPC，而是排一個 task（`kInternalPostMessag
 | | A：IO thread 的 router | B：renderer 直連 | C：這份不做 |
 | --- | --- | --- | --- |
 | 要新做的 | router、五則訊息、local pipe 的匯出 | `ipc` 多一種可以附的 handle（通道的一端，三個平台各做一次：現在只有共用記憶體、data pipe 的讀端、唯讀的檔案），由 Browser 建好通道、兩端各給一個 renderer（方向還是 Browser → renderer，不用讓 renderer 附 handle）；renderer 這一側「對方不可信」的端點設定（現在 child 在幾處信任 host）；port 再轉手時，renderer 手上的那一端要嘛交回 Browser（renderer 要能附 handle：Windows 上要由 Browser 從 renderer 的 process 複製出來，不能看 renderer 寫的數值），要嘛照 mojo 留轉送的代理再收掉。sandbox 要不要改沒有查過 | 無 |
-| 每則訊息 | 兩次 IPC（renderer → Browser → renderer） | 一次 | — |
+| 每則訊息 | 兩次 IPC（renderer → Browser → renderer）；延遲見 `progress.md` 的「port router 的延遲」 | 一次 | — |
 | 不可信的 renderer | 只和 Browser 說話，核對集中在一處 | 直接對另一個 renderer 送 bytes：對方的解碼成為攻擊面 | — |
 | 結果 | port 到哪裡都能用 | 一樣，高頻率時較快 | 跨網站的 iframe 收到的 port 不能用：用 `MessageChannel` 的嵌入元件壞掉 |
 
