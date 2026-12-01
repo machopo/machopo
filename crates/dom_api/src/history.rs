@@ -673,6 +673,13 @@ pub(crate) fn run_hash_change<H: ScriptHost>(
 /// fragment's `popstate` fires, then the host is told (`ScriptHost::
 /// navigate`).
 pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
+    // Those of frames of other processes: the host's to send on.
+    for request in host.mutate(|cx| cx.take_remote_navigation_requests()) {
+        let initiator = host.read(|cx| cx.node_by_id(request.initiator).map(|node| cx.root(node)));
+        if let Some(initiator) = initiator {
+            host.navigate_remote(request.target, &initiator, &request.url, request.replace);
+        }
+    }
     for request in host.mutate(|cx| cx.take_navigation_requests()) {
         let Some((document, initiator, window)) = host.read(|cx| {
             let document = cx.node_by_id(request.document)?;

@@ -239,6 +239,22 @@ pub trait FrameClient {
         let _ = title;
     }
 
+    /// Script's navigation of the frame of another process `target` (this
+    /// renderer's proxy of it) to `url`, as frame `initiator` asked, as the
+    /// operation that asked for it ends (Blink's
+    /// `RemoteFrameHost::OpenURL`): the browser's to begin. Nothing by
+    /// default.
+    fn navigate_remote(
+        &mut self,
+        target: crate::RemoteFrameToken,
+        initiator: crate::LocalFrameToken,
+        url: &str,
+        replace: bool,
+        has_user_activation: bool,
+    ) {
+        let _ = (target, initiator, url, replace, has_user_activation);
+    }
+
     /// A message posted to a window of another process, as its task runs:
     /// the browser's to route (Blink's `RemoteFrameHost::RouteMessageEvent`).
     /// Dropped by default.

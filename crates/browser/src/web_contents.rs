@@ -1692,13 +1692,16 @@ impl WebContents {
                     );
                 }
             },
+            // A proxy the renderer doesn't have (any more): the browser
+            // may have deleted it as the navigation was on its way (script
+            // navigates any window it holds: a sibling's, gone since), so
+            // it is dropped, as a message on a `RemoteFrameHost` whose
+            // proxy is gone is in Chromium. No renderer names another's
+            // proxy: the tokens aren't to be guessed, and are looked up by
+            // the renderer they were given to.
             FrameToken::Remote(remote) => {
                 let Some(node) = self.frame_tree.node_of_remote(renderer, remote) else {
-                    return self.received_bad_message_from(
-                        hosts,
-                        renderer,
-                        BadMessageReason::NavigationOfUnknownFrame,
-                    );
+                    return;
                 };
                 node
             }

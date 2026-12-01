@@ -14,9 +14,17 @@ use dom_api::{
     RoutedMessage, SandboxFlags, ScriptEngine, TransferableMessage,
 };
 
-/// A client that keeps what it is given to route.
+/// A navigation of a frame of another process a client was asked for: the
+/// proxy, the frame that asked, the URL, and whether it replaces.
+pub(crate) type RemoteNavigation = (RemoteFrameToken, LocalFrameToken, String, bool);
+
+/// A client that keeps what it is given to route, and the navigations of
+/// frames of other processes it is asked for.
 #[derive(Clone, Default)]
-struct Router(Rc<RefCell<Vec<RoutedMessage>>>);
+pub(crate) struct Router(
+    pub(crate) Rc<RefCell<Vec<RoutedMessage>>>,
+    pub(crate) Rc<RefCell<Vec<RemoteNavigation>>>,
+);
 
 impl FrameClient for Router {
     fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
@@ -35,9 +43,21 @@ impl FrameClient for Router {
     fn route_message_event(&mut self, message: RoutedMessage) {
         self.0.borrow_mut().push(message);
     }
+    fn navigate_remote(
+        &mut self,
+        target: RemoteFrameToken,
+        initiator: LocalFrameToken,
+        url: &str,
+        replace: bool,
+        _: bool,
+    ) {
+        self.1
+            .borrow_mut()
+            .push((target, initiator, url.to_owned(), replace));
+    }
 }
 
-fn eval(engine: &mut crate::TestEngine, frame: FrameId, expr: &str) -> String {
+pub(crate) fn eval(engine: &mut crate::TestEngine, frame: FrameId, expr: &str) -> String {
     let source = format!(
         "testRunner.reportHarnessResults((() => {{ try {{ return String({expr}) }} catch (e) {{ return 'threw ' + e.name }} }})())"
     );
@@ -56,13 +76,13 @@ fn eval(engine: &mut crate::TestEngine, frame: FrameId, expr: &str) -> String {
     engine.take_harness_results().expect("reported")
 }
 
-const TOP: RemoteFrameToken = RemoteFrameToken([0x10; 16]);
-const SIBLING: RemoteFrameToken = RemoteFrameToken([0x20; 16]);
+pub(crate) const TOP: RemoteFrameToken = RemoteFrameToken([0x10; 16]);
+pub(crate) const SIBLING: RemoteFrameToken = RemoteFrameToken([0x20; 16]);
 
 /// A frame of `b.test` under a top-level page of another process, with a
 /// sibling of another process before it: the engine, the frame, its token,
 /// and what it is given to route.
-fn subframe() -> (crate::TestEngine, FrameId, LocalFrameToken, Router) {
+pub(crate) fn subframe() -> (crate::TestEngine, FrameId, LocalFrameToken, Router) {
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
     let top = engine.top_frame();
     let page = engine.page_of(top).expect("a page");

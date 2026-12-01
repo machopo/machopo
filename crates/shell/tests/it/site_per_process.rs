@@ -5267,3 +5267,79 @@ fn oopif_post_message_in_process() {
 fn oopif_post_message_multi_process() {
     run_oopif_post_message(multi_process());
 }
+
+/// A frame navigates its sibling of another process by setting its
+/// window's `location` (the sibling's document comes to the frame's own
+/// process, as it is of its site, and the window the frame held is that
+/// document's), then the top-level frame by `window.open` with `_top`.
+fn run_oopif_remote_navigation(launcher: RendererLauncher) {
+    let one = "<!doctype html><title>one</title><script>\
+               const step = (ready, act) => { let ok = false; try { ok = !!ready(); } catch (e) {} \
+               if (ok) act(); else setTimeout(step, 10, ready, act); }; \
+               step(() => parent.length === 2, () => { \
+                 const held = parent[1]; held.location = location.origin + '/landed'; \
+                 step(() => held.document.title === 'landed', () => { \
+                   new Image().src = '/report?one=' + encodeURIComponent([held === parent[1], \
+                     held === parent.two, held.location.pathname, parent.length].join()); \
+                   const opened = open(location.origin + '/final', '_top'); \
+                   new Image().src = '/report?opened=' + (opened === top); }); });</script>";
+    let srv = server(&[
+        ("/one", Route::ok("text/html", one)),
+        (
+            "/two",
+            Route::ok("text/html", "<!doctype html><title>two</title>"),
+        ),
+        (
+            "/landed",
+            Route::ok("text/html", "<!doctype html><title>landed</title>"),
+        ),
+        (
+            "/final",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>final</title><script>\
+                 new Image().src = '/report?final=' + (top === self) + ',' + length;</script>",
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+    let page = format!(
+        "<!doctype html><title>top</title>\
+         <iframe name=one src='{}'></iframe><iframe name=two src='{}'></iframe>",
+        srv.url_for_host("b.test", "/one"),
+        srv.url_for_host("c.test", "/two"),
+    );
+    let top_srv = server(&[("/", Route::ok("text/html", page))]);
+    let final_url = srv.url_for_host("b.test", "/final");
+
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&top_srv.url_for_host("a.test", "/"));
+    let report = |name: &str| -> Option<String> {
+        srv.requests().into_iter().find_map(|request| {
+            request
+                .target
+                .strip_prefix(&format!("/report?{name}="))
+                .map(str::to_owned)
+        })
+    };
+    h.until(|_| report("final").is_some());
+    assert_eq!(
+        report("one").as_deref(),
+        Some("true%2Ctrue%2C%2Flanded%2C2")
+    );
+    assert_eq!(report("opened").as_deref(), Some("true"));
+    // The page the frame sent the tab to: the top-level one, with no frames.
+    assert_eq!(report("final").as_deref(), Some("true,0"));
+    h.until(|view| view.web_contents().visible_url() == Some(final_url.as_str()));
+    h.shutdown();
+}
+
+#[test]
+fn oopif_remote_navigation_in_process() {
+    run_oopif_remote_navigation(in_process());
+}
+
+#[test]
+fn oopif_remote_navigation_multi_process() {
+    run_oopif_remote_navigation(multi_process());
+}

@@ -3615,3 +3615,55 @@ fn a_message_routed_of_no_origin_ends_the_renderer() {
     tab.wait_for(|tab| tab.contents.frame_tree().is_crashed(child));
     tab.shutdown();
 }
+
+/// A navigation asked of a proxy its renderer doesn't have (the browser
+/// deleted it as the request was on its way) is dropped: the renderer isn't
+/// ended for it.
+#[test]
+fn a_navigation_of_a_proxy_that_is_gone_is_dropped() {
+    let srv = server(&[("/b", Route::ok("text/html", "<p>b</p>"))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str()) && !tree.has_speculative(child)
+        })
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let renderer = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let initiator = tab.contents.frame_tree().local_token(child).unwrap();
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        renderer,
+        &RendererHostMsg::BeginNavigation {
+            frame: protocol::FrameToken::Remote(protocol::RemoteFrameToken([0xEE; 16])),
+            initiator,
+            id: 77,
+            kind: protocol::renderer::BeginNavigationKind::To {
+                url: b_url.clone(),
+                replace: false,
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation: false,
+        },
+    );
+    assert!(!tab.contents.frame_tree().is_crashed(child));
+    assert_eq!(tab.hosts.len(), 2);
+    assert_eq!(
+        tab.contents.frame_tree().url(root),
+        Some(top_srv.url_for_host("a.test", "/").as_str())
+    );
+    tab.shutdown();
+}

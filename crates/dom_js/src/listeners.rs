@@ -112,6 +112,45 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         call_function(self.scope, |scope| call_timer(scope, global, timer));
     }
 
+    /// To the browser, through the client of the asking frame's local root.
+    fn navigate_remote(
+        &mut self,
+        target: [u8; 16],
+        initiator: &dom::NodeRoot,
+        url: &str,
+        replace: bool,
+    ) {
+        let (state, _) = self.scope.state_mut();
+        let (document, has_user_activation) = state.dom.read(|cx| {
+            let initiator = initiator.get(cx.gc);
+            (
+                cx.node_id(initiator),
+                cx.window_of(initiator)
+                    .is_some_and(|window| cx.has_transient_activation(window)),
+            )
+        });
+        let Some((token, local_root)) = state
+            .frames
+            .of_document(document)
+            .map(|frame| (frame.token, frame.local_root))
+        else {
+            return;
+        };
+        if let Some(client) = state
+            .frames
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.navigate_remote(
+                dom_api::RemoteFrameToken(target),
+                token,
+                url,
+                replace,
+                has_user_activation,
+            );
+        }
+    }
+
     /// To the browser, through the client of the poster's local root (of
     /// the engine's first, for a poster with no frame any more: the
     /// message still goes, of no source).

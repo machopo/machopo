@@ -58,6 +58,7 @@ pub enum FrameOwnerChange {
 pub(crate) struct FrameState {
     changes: Cell<Vec<ElementChange>>,
     navigations: Cell<Vec<NavigationRequest>>,
+    remote_navigations: Cell<Vec<RemoteNavigationRequest>>,
     blob_urls: Cell<Vec<BlobUrlRequest>>,
     /// `fetch()`s to start and to cancel, in order (`fetch`).
     pub(crate) fetches: Cell<Vec<crate::FetchHostRequest>>,
@@ -88,6 +89,17 @@ pub struct NavigationRequest {
     pub document: NodeId,
     pub initiator: NodeId,
     pub navigation: FrameNavigation,
+}
+
+/// A navigation of a frame of another process to `url`, asked for by
+/// `initiator`'s document (script that set its window's `location`): the
+/// frame by its remote window's token, as the DOM has no document of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteNavigationRequest {
+    pub target: [u8; 16],
+    pub initiator: NodeId,
+    pub url: String,
+    pub replace: bool,
 }
 
 /// Who asked for a navigation (HTML's source document): a document (a
@@ -358,6 +370,36 @@ impl<'gc> Cx<'_, 'gc> {
         self.changes
             .microtasks
             .set(self.changes.microtasks.get() | Microtasks::ELEMENTS);
+    }
+
+    /// The frame of `target`, a window of another process, is to navigate
+    /// to `url`, as `initiator`'s document asked: recorded for the engine,
+    /// as `request_navigation`.
+    pub fn request_remote_navigation(
+        &self,
+        target: Gc<'gc, crate::RemoteWindow>,
+        initiator: NodeRef<'gc>,
+        url: String,
+        replace: bool,
+    ) {
+        let state = &self.changes.frames;
+        let mut navigations = state.remote_navigations.take();
+        navigations.push(RemoteNavigationRequest {
+            target: self.remote_window_token(target),
+            initiator: self.node_id(initiator),
+            url,
+            replace,
+        });
+        state.remote_navigations.set(navigations);
+        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | Microtasks::ELEMENTS);
+    }
+
+    /// The navigations of frames of other processes asked for since the
+    /// last time, in order, taken.
+    pub fn take_remote_navigation_requests(&self) -> Vec<RemoteNavigationRequest> {
+        self.changes.frames.remote_navigations.take()
     }
 
     /// A blob URL registered or revoked: the host told after the call.

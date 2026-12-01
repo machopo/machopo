@@ -174,6 +174,86 @@ pub(crate) fn replace<'gc, O: OpFront>(
     Ok(())
 }
 
+/// Setting the `location` of `this`, a window of another process, or its
+/// `Location`'s `href`, and that `Location`'s `replace(url)`: its frame
+/// navigates to `url`, resolved against the entry realm's document's URL,
+/// as the incumbent realm's document asked (Blink's
+/// `Location::SetLocation` with a `RemoteDOMWindow`). Nothing once its
+/// frame is gone, or asked by a realm that isn't a window's. A
+/// `SecurityError` for a `javascript:` URL (another origin's window never
+/// runs one), and where the asker's sandbox doesn't let it navigate that
+/// frame.
+pub(crate) fn remote_navigate<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, dom::RemoteWindow>,
+    url: &str,
+    replace: bool,
+) -> Result<(), ApiError> {
+    if cx.remote_window_detached(this) {
+        return Ok(());
+    }
+    let Some(initiator) = op
+        .incumbent_context(cx)
+        .and_then(|context| cx.context_document_id(context))
+        .and_then(|document| cx.node_by_id(document))
+    else {
+        return Ok(());
+    };
+    let base = op
+        .current_context(cx)
+        .and_then(|entry| cx.context_base_url(entry))
+        .or_else(|| cx.document_base_url(initiator));
+    let parsed = match &base {
+        Some(base) => base.join(url),
+        None => Url::parse(url),
+    }
+    .map_err(|_| {
+        ApiError::Dom(DomException {
+            name: ExceptionName::Syntax,
+            message: format!("'{url}' is not a valid URL."),
+        })
+    })?;
+    if parsed.scheme() == "javascript"
+        || !crate::frame::sandbox_allows_remote_navigation(cx, initiator, this)
+    {
+        return Err(ApiError::Dom(DomException {
+            name: ExceptionName::Security,
+            message: format!(
+                "The current window does not have permission to navigate the target frame to '{parsed}'."
+            ),
+        }));
+    }
+    cx.request_remote_navigation(this, initiator, parsed.into(), replace);
+    Ok(())
+}
+
+/// A remote window's `location` setter, its `Location`'s `href` setter
+/// (`method` false) or `replace(url)` (`method`), called through `front`,
+/// whose `this` wraps the remote window: what the table's expansion of
+/// the member is, with that receiver.
+pub fn call_remote_navigate<F: crate::typed::Front>(front: &mut F, method: bool, replace: bool) {
+    use crate::typed::ArgType;
+    if method && !front.has_args("replace", 1) {
+        return;
+    }
+    let Some(url) = <crate::window::NavigationUrl as ArgType>::take(front, 0) else {
+        return;
+    };
+    let result = front.mutate(|cx, op| {
+        let this = op
+            .this_as::<dom::RemoteWindow>(cx)
+            .expect("the caller's check: `this` wraps a remote window");
+        let url = <crate::window::NavigationUrl as ArgType>::param(op, cx, &url, 0)?;
+        remote_navigate(op, cx, this, url, replace)
+    });
+    crate::typed::release(url);
+    match result {
+        Ok(()) => front.finish(),
+        Err(error) => front.throw(error),
+    }
+}
+
 /// `reload()`.
 pub(crate) fn reload<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Location>) -> Result<(), ApiError> {
     if let Some(document) = relevant_document(cx, this) {

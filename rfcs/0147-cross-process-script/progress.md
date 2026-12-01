@@ -13,7 +13,7 @@
 | 1c. Browser 的 proxy 補成整棵樹的鏡像（`previous_sibling`、`replaces`）；整合測試 | 完成 | 2026-12-01 |
 | 2. `load` 的接力：`RemoteFrameLoading`、`DispatchLoadEventForFrameOwner`、父頁面的 `load` 等遠端的子 frame、`<iframe onload>`；拿掉 headless 的過渡等待 | 完成 | 2026-12-01 |
 | 3a. `postMessage`：`RouteMessageEvent`、`PostMessageEvent`、transfer 的 `ArrayBuffer`、`event.source` | 完成 | 2026-12-01 |
-| 3b. 導覽：遠端的 `location`、具名的導覽、「能不能導覽」 | 還沒開始 | |
+| 3b. 導覽：遠端的 `location`、具名的導覽、「能不能導覽」 | 完成 | 2026-12-01 |
 | 4. 跨網站彈出視窗的 `opener`：Browser 記 opener、main frame 的 proxy、opener 的鏈、`close()`、`closed`、`focus()` | 還沒開始 | |
 | 5. 跨 renderer 的 `MessagePort`：port router（開始前再確認一次） | 還沒開始 | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
@@ -130,3 +130,12 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **沒有做的**（`docs/limitations.md`）：目標是來源的子孫時先送還沒送的大小（Chromium 的順序）；port 在對面是死的（第 13 條）。
 - **寫測試時碰到、沒有查的**：別的 process 的 frame 裡 `document.referrer` 是空的（測試原本用它知道上層的 origin，改成用網址參數傳）。沒有確認是不是只在 `--site-per-process` 下，也沒有修。
 - **跑過的**：`cargo test --workspace` 5535 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試一起連跑 40 次都過；WPT（預設模式）`webmessaging` 沒有非預期的結果。
+
+### 3b（2026-12-01，Linux，Fedora 45，x86_64；V8 是 `machopo-v152.2.0-34`）
+
+- **新的測試**：`dom_js` 的 `remote_navigation`（8 個：設遠端 window 的 `location`、它的 `location.href`、`replace()` 交給 host 的是哪個 frame、誰問的、解析過的網址、是不是 replace；遠端的 `Location` 每次是同一個物件、只給設 `href` 和 `replace`，其他是 `SecurityError`；`javascript:`、解析不了的網址、frame 已經不在；sandbox 的 frame 只導覽得了它底下的，有 `allow-top-navigation` 才導覽得了最上層；`window.open` 的 `_parent`、`_top`、名字、沒有網址、`noopener`；連結的 `target`；sandbox 的 frame 的連結和 `window.open` 不導覽它不准的）。`browser` 的 `site_per_process` 多 1 個（導覽一個已經沒有的 proxy：丟掉，renderer 不結束）。`shell` 的 `site_per_process` 多 2 個（in-process 和多 process）：一個 frame 設兄弟的 `location`，兄弟的文件來到它的 process、它拿著的 window 是同一個；再用 `open(url, '_top')` 把分頁導到別的網站。
+- **mutation test**（`mutants-3b.toml`）：15 個，15 個抓到。
+- **找到的 bug**：renderer 發起遠端的導覽之後沒有結束「取消的時間窗」（`end_cancellation_window_after_task`），Browser 握著 commit 不放（端到端測試逾時才看到）。renderer 要導覽它已經沒有的 proxy 時 Browser 當成壞訊息結束它：以前只有 iframe 自己的 `src` 走這條路，現在 script 導覽任何它拿著的 window，Browser 在請求送來的路上刪掉 proxy 就會誤殺；改成丟掉（Chromium 的訊息在 proxy 的介面上，proxy 沒了就丟掉）。
+- **順手改的既有行為**：sandbox 的 frame 判斷目標是不是最上層時，別的 process 的 parent 底下的 local root 不算（以前沒有 owner 就算）。沒有獨立的測試，記在 `docs/test-gaps.md`。
+- **和 Chrome 不同的**（`docs/limitations.md`）：用名字找 frame 時這個 process 的先找、別的 process 的後找，不是照樹的順序一起找。
+- **跑過的**：`cargo test --workspace` 5545 個通過（加上之後補的 `browser` 那一個）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試一起連跑 40 次都過。

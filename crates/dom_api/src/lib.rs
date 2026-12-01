@@ -205,6 +205,7 @@ pub use lifecycle::{
     remote_frame_loading, report_unhandled_rejection, unload_document,
 };
 pub use link_style::send_sheet_fetches;
+pub use location::call_remote_navigate;
 pub use media_query_list::report_media_query_changes;
 pub use menu_list::{
     PopupItem, PopupItemKind, PopupResult, can_keep_popup, popup_items, popup_menu_closed,

@@ -525,7 +525,10 @@ fn parent_of<'gc>(
 }
 
 /// The top-level browsing context's window, up the parents from `window`.
-fn top_of<'gc>(cx: &dom::Cx<'_, 'gc>, mut window: dom::DomWindow<'gc>) -> dom::DomWindow<'gc> {
+pub(crate) fn top_of<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    mut window: dom::DomWindow<'gc>,
+) -> dom::DomWindow<'gc> {
     while let Some(parent) = parent_of(cx, window) {
         window = parent;
     }
@@ -672,7 +675,7 @@ pub(crate) fn open<H: ScriptHost>(
     url: OpenUrl,
     target: Option<String>,
     features: String,
-) -> Result<Option<Persistent<dom::Window>>, crate::ApiError> {
+) -> Result<Option<crate::typed::DomWindowRoot>, crate::ApiError> {
     let OpenUrl {
         url,
         entry_base_url,
@@ -702,10 +705,13 @@ pub(crate) fn open<H: ScriptHost>(
             })?)
         };
         let related: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
-        let chosen = crate::hyperlink::chosen_document(cx, document, target, &related);
+        let chosen = crate::hyperlink::chosen(cx, document, target, &related);
         let user_gesture = cx.has_transient_activation(window);
         Ok(Some((
-            chosen.map(|chosen| cx.root(chosen)),
+            chosen.map(|chosen| match chosen {
+                crate::hyperlink::Chosen::Document(chosen) => Ok(cx.root(chosen)),
+                crate::hyperlink::Chosen::Remote(remote) => Err(Persistent::new(cx.gc, remote)),
+            }),
             url,
             user_gesture,
         )))
@@ -722,15 +728,32 @@ pub(crate) fn open<H: ScriptHost>(
             || target.eq_ignore_ascii_case("_self")
             || target.eq_ignore_ascii_case("_parent")
             || target.eq_ignore_ascii_case("_top");
-        return Ok(host.mutate(|cx| {
-            let chosen = chosen.get(cx.gc);
-            if let Some(url) = url {
-                let by = dom::NavigationInitiator::Document(document.get(cx.gc));
-                crate::history::navigate(cx, chosen, url, false, by);
+        return Ok(host.mutate(|cx| match &chosen {
+            Ok(chosen) => {
+                let chosen = chosen.get(cx.gc);
+                if let Some(url) = url {
+                    let by = dom::NavigationInitiator::Document(document.get(cx.gc));
+                    crate::history::navigate(cx, chosen, url, false, by);
+                }
+                cx.window_of(chosen)
+                    .filter(|_| !noopener || special)
+                    .map(|window| {
+                        crate::typed::DomWindowRoot::Local(elise::Persistent::new(cx.gc, window))
+                    })
             }
-            cx.window_of(chosen)
-                .filter(|_| !noopener || special)
-                .map(|window| elise::Persistent::new(cx.gc, window))
+            // A frame of another process: the browser navigates it.
+            Err(remote) => {
+                if let Some(url) = url {
+                    crate::hyperlink::navigate_chosen_remote(
+                        cx,
+                        document.get(cx.gc),
+                        remote.get(cx.gc),
+                        url,
+                        false,
+                    );
+                }
+                (!noopener || special).then(|| crate::typed::DomWindowRoot::Remote(remote.clone()))
+            }
         }));
     }
     let name = if target.eq_ignore_ascii_case("_blank") {
@@ -746,7 +769,8 @@ pub(crate) fn open<H: ScriptHost>(
         user_gesture,
         noopener,
         entry_base_url,
-    ))
+    )
+    .map(crate::typed::DomWindowRoot::Local))
 }
 
 /// HTML's window open steps' new top-level traversable for `opener` (a
@@ -1312,7 +1336,62 @@ pub(crate) fn sandbox_allows_navigation<'gc>(
     if below {
         return true;
     }
-    let top = cx.frame_owner(target).is_none();
+    // A local root under a parent of another process isn't the top-level
+    // frame, though it has no owner here.
+    let top = cx.frame_owner(target).is_none()
+        && cx
+            .window_of(target)
+            .is_none_or(|window| cx.window_remote_parent(window).is_none());
+    let target_origin = cx
+        .document_origin(target)
+        .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
+    refuse_sandboxed_navigation(cx, source, flags, top, target_origin)
+}
+
+/// Whether `source`'s frame may navigate the frame of `target`, a window
+/// of another process, as `source`'s sandbox has it: as
+/// `sandbox_allows_navigation`, by where the frame is in the tree this
+/// process mirrors (Blink's `Frame::CanNavigate` with a `RemoteFrame`).
+pub(crate) fn sandbox_allows_remote_navigation<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    source: dom::NodeRef<'gc>,
+    target: elise::Gc<'gc, dom::RemoteWindow>,
+) -> bool {
+    use protocol::sandbox::SandboxFlags;
+    let flags = document_sandbox(cx, source);
+    if !flags.contains(SandboxFlags::NAVIGATION) {
+        return true;
+    }
+    // Below it: its own window on the way up from the target's.
+    let source_window = cx.window_of(source);
+    let mut at = dom::DomWindow::Remote(target);
+    // A frame tree is fewer than u16::MAX deep.
+    for _ in 0..u16::MAX {
+        let Some(parent) = parent_of(cx, at) else {
+            break;
+        };
+        if source_window.is_some_and(|window| parent.ptr_eq(window.into())) {
+            return true;
+        }
+        at = parent;
+    }
+    let top = cx.remote_window_parent(target).is_none();
+    refuse_sandboxed_navigation(cx, source, flags, top, cx.remote_window_origin(target))
+}
+
+/// Whether a navigation by `source`'s sandboxed frame (`flags`) of a frame
+/// that is neither its own nor below it goes: only the top-level one's
+/// (`top`), with `allow-top-navigation` (or `-by-user-activation` and the
+/// user's activation). What doesn't the console is told of, with the
+/// origin of the frame it was for.
+fn refuse_sandboxed_navigation<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    source: dom::NodeRef<'gc>,
+    flags: protocol::sandbox::SandboxFlags,
+    top: bool,
+    target_origin: String,
+) -> bool {
+    use protocol::sandbox::SandboxFlags;
     let reason = if !top {
         "The frame attempting navigation is sandboxed, and is therefore disallowed from navigating its ancestors."
     } else if flags.contains(SandboxFlags::TOP_NAVIGATION)
@@ -1332,9 +1411,6 @@ pub(crate) fn sandbox_allows_navigation<'gc>(
         .document_url(source)
         .map(|url| url.to_string())
         .unwrap_or_default();
-    let target_origin = cx
-        .document_origin(target)
-        .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
     cx.add_console_note_at_script(dom::ConsoleNote {
         document: Some(cx.node_id(source)),
         source: dom::ConsoleSource::JavaScript,

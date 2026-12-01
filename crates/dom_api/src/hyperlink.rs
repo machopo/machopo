@@ -293,6 +293,88 @@ fn link_href<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> Option<dom::StrRef
 /// The XLink namespace, of SVG 1.1's `xlink:href`.
 const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
 
+/// What a `target` names, from `document`'s frame: a frame of this
+/// process, by its document, or one of another process, by its window.
+pub(crate) enum Chosen<'gc> {
+    Document(NodeRef<'gc>),
+    Remote(elise::Gc<'gc, dom::RemoteWindow>),
+}
+
+/// `chosen_document`, with the frames of other processes this one mirrors
+/// (Blink's `FrameTree::FindFrameForNavigation` walks local and remote
+/// frames alike): `_parent` and `_top` of a frame whose parent or top is in
+/// another process; and a name no frame of this process has, by the name
+/// the browser told of each (its iframe's, or its `window.name`), in tree
+/// order from the top. A frame of this process is found before one of
+/// another with the same name, wherever each is in the tree.
+pub(crate) fn chosen<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    target: &str,
+    related: &[NodeRef<'gc>],
+) -> Option<Chosen<'gc>> {
+    let window = cx.window_of(document);
+    if target.eq_ignore_ascii_case("_parent")
+        && cx.frame_owner(document).is_none()
+        && let Some(parent) = window.and_then(|window| cx.window_remote_parent(window))
+    {
+        return Some(Chosen::Remote(parent));
+    }
+    let top = window.map(|window| crate::frame::top_of(cx, window.into()));
+    if target.eq_ignore_ascii_case("_top")
+        && let Some(dom::DomWindow::Remote(top)) = top
+    {
+        return Some(Chosen::Remote(top));
+    }
+    if let Some(document) = chosen_document(cx, document, target, related) {
+        return Some(Chosen::Document(document));
+    }
+    if target.is_empty() || target.starts_with('_') && is_target_keyword(target) {
+        return None;
+    }
+    let mut stack = vec![top?];
+    while let Some(at) = stack.pop() {
+        let mut children = match at {
+            dom::DomWindow::Local(window) => crate::frame::child_windows(cx, window),
+            dom::DomWindow::Remote(remote) => {
+                if cx.remote_window_name(remote) == target {
+                    return Some(Chosen::Remote(remote));
+                }
+                cx.remote_window_children(remote)
+            }
+        };
+        children.reverse();
+        stack.extend(children);
+    }
+    None
+}
+
+/// Whether `target` is one of HTML's navigable target keywords.
+fn is_target_keyword(target: &str) -> bool {
+    ["_self", "_parent", "_top", "_blank"]
+        .iter()
+        .any(|keyword| target.eq_ignore_ascii_case(keyword))
+}
+
+/// The frame of `remote`, a window of another process a `target` named,
+/// navigates to `url` as `document`'s frame asked, unless it may not (a
+/// `javascript:` URL, or `document`'s sandbox: nothing then, as a link to
+/// a frame of this process it may not navigate does nothing).
+pub(crate) fn navigate_chosen_remote<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    remote: elise::Gc<'gc, dom::RemoteWindow>,
+    url: Url,
+    replace: bool,
+) {
+    if url.scheme() != "javascript"
+        && !cx.remote_window_detached(remote)
+        && crate::frame::sandbox_allows_remote_navigation(cx, document, remote)
+    {
+        cx.request_remote_navigation(remote, document, url.into(), replace);
+    }
+}
+
 /// The frame a hyperlink's `target` names, from `document`'s (HTML's
 /// rules for choosing a navigable), its page's or one of `related`'s
 /// (the top-level documents of the pages related to it,
@@ -425,7 +507,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
             }
         });
         let related: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
-        let chosen = chosen_document(cx, document, &target, &related);
+        let chosen = chosen(cx, document, &target, &related);
         match (by_keys, chosen) {
             (Some(background), _) => {
                 cx.request_navigation(
@@ -438,10 +520,14 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
                 );
                 None
             }
-            (None, Some(chosen)) => {
+            (None, Some(Chosen::Document(chosen))) => {
                 let replace = !trusted && !cx.is_completely_loaded(chosen);
                 let by = dom::NavigationInitiator::Document(document);
                 crate::history::navigate(cx, chosen, url, replace, by);
+                None
+            }
+            (None, Some(Chosen::Remote(remote))) => {
+                navigate_chosen_remote(cx, document, remote, url, false);
                 None
             }
             (None, None) => {

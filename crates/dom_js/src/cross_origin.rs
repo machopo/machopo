@@ -333,6 +333,21 @@ impl<M: TypedMember> bindings::StateInfoMethod<State> for CrossOriginMember<M> {
             front.report();
             return;
         }
+        // What navigates its frame: its `location` set, and its `Location`'s
+        // `href` set or `replace()` called (the receiver is that `Location`,
+        // which wraps the remote window too).
+        let navigates = match (INTERFACES[M::INTERFACE].name, M::NAME, M::KIND) {
+            ("Window", "location", MemberKind::Setter)
+            | ("Location", "href", MemberKind::Setter) => Some((false, false)),
+            ("Location", "replace", MemberKind::Method) => Some((true, true)),
+            _ => None,
+        };
+        if remote && let Some((method, replace)) = navigates {
+            let mut front = crate::info_front::InfoFront::<crate::info_front::Method>::new(info);
+            dom_api::call_remote_navigate(&mut front, method, replace);
+            front.report();
+            return;
+        }
         if remote {
             remote_call::<M>(&mut info);
             return;
@@ -346,12 +361,46 @@ impl<M: TypedMember> bindings::StateInfoMethod<State> for CrossOriginMember<M> {
     }
 }
 
+/// The `Location` of the window in another process that `this` is the
+/// global proxy of (Blink's `RemoteDOMWindow::location`): a remote
+/// instance of the `Location` interface (V8's `NewRemoteInstance`: no
+/// object of a realm, every access to it goes to the cross-origin
+/// interceptors), made at the first ask and wrapping the remote window, as
+/// what navigates it needs no more.
+fn remote_location<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    this: v8::Local<'s, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let have = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let window = no_gc.unwrap::<RemoteWindow>(cx.gc, this)?;
+            no_gc.wrapper(cx.remote_location_edge(window))
+        })
+    };
+    if have.is_some() {
+        return have;
+    }
+    let index = INTERFACES
+        .iter()
+        .position(|interface| interface.name == "Location")?;
+    let template = templates::template(scope, index);
+    let location = template.new_remote_instance(scope.scope())?;
+    let (state, mut no_gc) = scope.state_mut();
+    state.dom.mutate(|cx| {
+        let window = no_gc.unwrap::<RemoteWindow>(cx.gc, this)?;
+        no_gc.wrap(cx.gc, location, window);
+        no_gc.set_wrapper(cx.remote_location_edge(window), location);
+        Some(location)
+    })
+}
+
 /// Member `M` of the receiver, a window in another process: it has no
 /// realm for the member's own path to run in, and only these members
 /// (Blink's `RemoteDOMWindow` has no more than `DOMWindow`'s cross-origin
 /// ones). What needs the other process isn't done yet: `close()` and
-/// `focus()` do nothing, `opener` is null, and `location` is refused
-/// (`postMessage` is `CrossOriginMember::call`'s).
+/// `focus()` do nothing, and `opener` is null (`postMessage` and what
+/// navigates it are `CrossOriginMember::call`'s).
 fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) {
     let this = info.args().this();
     info.with_scope(|mut scope, mut rv| match (M::NAME, M::KIND) {
@@ -389,8 +438,10 @@ fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) {
             };
             rv.set_bool(closed);
         }
-        ("location", _) => {
-            refuse_name(&mut scope, "location");
+        ("location", MemberKind::Getter) => {
+            if let Some(location) = remote_location(&mut scope, this) {
+                rv.set(location.into());
+            }
         }
         _ => {}
     });

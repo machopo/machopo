@@ -4318,6 +4318,33 @@ impl dom_api::FrameClient for RendererFrameClient {
             .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
     }
 
+    fn navigate_remote(
+        &mut self,
+        target: protocol::RemoteFrameToken,
+        initiator: LocalFrameToken,
+        url: &str,
+        replace: bool,
+        has_user_activation: bool,
+    ) {
+        let id = crate::loader::next_begin_navigation_id();
+        let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
+            frame: protocol::FrameToken::Remote(target),
+            initiator,
+            id,
+            kind: protocol::renderer::BeginNavigationKind::To {
+                url: url.to_owned(),
+                replace,
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation,
+        });
+        // As a navigation of a frame of its own: the browser holds the
+        // commit till the task that asked is over.
+        self.end_cancellation_window_after_task(id);
+    }
+
     fn route_message_event(&mut self, message: dom_api::RoutedMessage) {
         let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
             source: message.source,

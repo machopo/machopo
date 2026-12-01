@@ -572,13 +572,15 @@ impl ScriptEngine for V8Engine {
     ) -> bool {
         let state = self.state();
         let name = replication.name.clone();
+        let origin = crate::frames::replicated_origin(&replication);
         let Some(window) = state.frames.update_replication_state(remote, replication) else {
             return false;
         };
         // Its name is what its parent's window finds it by.
-        state
-            .dom
-            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));
+        state.dom.mutate(|cx| {
+            cx.set_remote_window_name(window.get(cx.gc), name);
+            cx.set_remote_window_origin(window.get(cx.gc), origin);
+        });
         true
     }
 

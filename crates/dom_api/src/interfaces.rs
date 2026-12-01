@@ -889,7 +889,7 @@ crate::declare! {
         attribute opener: Option<Window>, get = frame::opener;
         attribute name: DomString, get = frame::name, set = frame::set_name;
         #[calls_script]
-        method open(url?: WindowOpenUrl, target?: OptionalString, features?: EmptyStringDefault) -> Option<Window> = frame::open;
+        method open(url?: WindowOpenUrl, target?: OptionalString, features?: EmptyStringDefault) -> Option<WindowProxy> = frame::open;
         #[calls_script]
         #[cross_origin]
         method focus() = focus::window_focus;

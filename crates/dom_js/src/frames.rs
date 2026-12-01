@@ -2085,6 +2085,20 @@ pub(crate) fn discard_descendants(scope: &mut Scope<'_, '_, '_>, frame: FrameId)
     }
 }
 
+/// A replicated origin as its serialization: `null` for an opaque one, or
+/// one that isn't an origin's parts.
+pub(crate) fn replicated_origin(replication: &FrameReplicationState) -> String {
+    match &replication.origin {
+        dom_api::ReplicatedOrigin::Opaque => "null".to_owned(),
+        dom_api::ReplicatedOrigin::Tuple { scheme, host, port } => {
+            match url::Url::parse(&format!("{scheme}://{host}:{port}")).map(|url| url.origin()) {
+                Ok(origin @ url::Origin::Tuple(..)) => origin.ascii_serialization(),
+                _ => "null".to_owned(),
+            }
+        }
+    }
+}
+
 /// A proxy for a frame of another process the browser tells of
 /// (`CreateRemoteFrame`; Blink's `RemoteFrame` made by
 /// `WebRemoteFrameImpl::CreateForPortalOrFencedFrame` and its kin): its
@@ -2095,9 +2109,11 @@ pub(crate) fn create_remote_frame(scope: &mut Scope<'_, '_, '_>, init: RemoteFra
     let (state, _) = scope.state_mut();
     if let Some(window) = state.frames.update_remote_frame(&init) {
         let name = init.replication.name.clone();
-        state
-            .dom
-            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));
+        let origin = replicated_origin(&init.replication);
+        state.dom.mutate(|cx| {
+            cx.set_remote_window_name(window.get(cx.gc), name);
+            cx.set_remote_window_origin(window.get(cx.gc), origin);
+        });
         return;
     }
     let parent = match init.parent {
@@ -2133,6 +2149,7 @@ pub(crate) fn create_remote_frame(scope: &mut Scope<'_, '_, '_>, init: RemoteFra
             None => dom::RemoteWindowParent::None,
         };
         let window = cx.create_remote_window(init.token.0, init.replication.name.clone(), parent);
+        cx.set_remote_window_origin(window, replicated_origin(&init.replication));
         Persistent::new(cx.gc, window)
     });
     crate::window::create_remote_window_proxy(scope.scope(), &window, None);
@@ -2209,6 +2226,7 @@ pub(crate) fn swap_local_to_remote(
             replication.name.clone(),
             dom::RemoteWindowParent::Owner(owner_ref),
         );
+        cx.set_remote_window_origin(window, replicated_origin(&replication));
         (cx.node_id(owner_ref), Persistent::new(cx.gc, window))
     });
     terminate_workers(state, removed.iter().map(|f| &f.document));

@@ -2217,6 +2217,20 @@ pub trait ScriptHost {
         let _ = owner;
     }
 
+    /// The frame of the remote window whose token is `target` is to
+    /// navigate to `url` (its entry replacing the current one if
+    /// `replace`), as the frame showing `initiator` asked: its host told
+    /// (Blink's `RemoteFrame::Navigate`). Nothing by default.
+    fn navigate_remote(
+        &mut self,
+        target: [u8; 16],
+        initiator: &dom::NodeRoot,
+        url: &str,
+        replace: bool,
+    ) {
+        let _ = (target, initiator, url, replace);
+    }
+
     /// A message posted to a window of another process, as its task in
     /// its poster's queue runs: the host's to send on to that process
     /// (Blink's `RemoteDOMWindow::ForwardPostMessage`). Dropped by default:
@@ -2729,6 +2743,21 @@ impl<'gc> Unroot<'gc, Option<NodeRef<'gc>>> for Option<NodeRoot> {
 impl<'gc> Unroot<'gc, Option<Gc<'gc, dom::Storage>>> for Option<Persistent<dom::Storage>> {
     fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<Gc<'gc, dom::Storage>> {
         self.map(|storage| storage.get(cx.gc))
+    }
+}
+
+/// A window, of this process or of another, as its root.
+pub enum DomWindowRoot {
+    Local(Persistent<dom::Window>),
+    Remote(Persistent<dom::RemoteWindow>),
+}
+
+impl<'gc> Unroot<'gc, Option<dom::DomWindow<'gc>>> for Option<DomWindowRoot> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<dom::DomWindow<'gc>> {
+        self.map(|window| match window {
+            DomWindowRoot::Local(window) => window.get(cx.gc).into(),
+            DomWindowRoot::Remote(window) => window.get(cx.gc).into(),
+        })
     }
 }
 

@@ -32,6 +32,10 @@ pub struct RemoteWindow {
     children: Member<HeapVector<ChildWindow>>,
     /// Its browsing context's name, as the browser last told.
     name: LocalExternal<Cell<String>>,
+    /// Its document's origin, serialized, as the browser last told (`null`
+    /// till it does, and for an opaque one): for what is said of it (a
+    /// console message), never compared.
+    origin: LocalExternal<Cell<String>>,
     /// Its frame is gone: it has no browsing context (its members answer
     /// as a discarded document's window's).
     detached: Cell<bool>,
@@ -44,6 +48,8 @@ pub struct RemoteWindow {
     /// The global proxy (V8's): the engine's reference, which the DOM never
     /// reads.
     wrapper: JsEdge,
+    /// Its `Location` object, once script asked for it: the engine's too.
+    location_wrapper: JsEdge,
 }
 
 /// A remote window's child: a remote one, or a local root's window.
@@ -122,9 +128,11 @@ impl<'gc> Cx<'_, 'gc> {
                 owner: None,
                 children: None,
                 name: LocalExternal::new(Cell::new(name)),
+                origin: LocalExternal::new(Cell::new("null".to_owned())),
                 detached: Cell::new(false),
                 loading: Cell::new(matches!(parent, RemoteWindowParent::Owner(_))),
                 wrapper: (),
+                location_wrapper: (),
             },
         );
         match parent {
@@ -158,6 +166,17 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn set_remote_window_name(&self, window: Gc<'gc, RemoteWindow>, name: String) {
         window.name.set(name);
+    }
+
+    /// `window`'s document's origin, serialized, as the browser last told.
+    pub fn remote_window_origin(&self, window: Gc<'gc, RemoteWindow>) -> String {
+        let origin = window.origin.take();
+        window.origin.set(origin.clone());
+        origin
+    }
+
+    pub fn set_remote_window_origin(&self, window: Gc<'gc, RemoteWindow>, origin: String) {
+        window.origin.set(origin);
     }
 
     /// Whether `window`'s frame is loading, as the browser last told; not
@@ -443,6 +462,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
         self.drop_child_windows(remote);
         remote.parent.set(self.gc, None);
+    }
+
+    /// A remote window's reference to its `Location` object, which only the
+    /// JS engine reads and writes.
+    pub fn remote_location_edge(&self, window: Gc<'gc, RemoteWindow>) -> &'gc JsEdge {
+        &window.into_ref().location_wrapper
     }
 
     pub(crate) fn remote_window_wrapper_edge(&self, window: Gc<'gc, RemoteWindow>) -> &'gc JsEdge {

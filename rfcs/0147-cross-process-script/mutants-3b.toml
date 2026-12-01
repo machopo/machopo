@@ -1,0 +1,124 @@
+# RFC 0147, Stage 3b: navigating a frame of another process (its window's
+# location set, its Location's href set and replace(), a link's or
+# window.open's target that names it; the sandbox's say; the renderer's
+# BeginNavigation of a proxy).
+timeout = 3000
+test = ["sh", "-c", "cargo test -q -p dom_js --test it remote_navigation && cargo test -q -p shell --test it oopif_remote_navigation"]
+
+[[mutant]]
+name = "a remote window whose frame is gone is navigated"
+file = "crates/dom_api/src/location.rs"
+from = '''    if cx.remote_window_detached(this) {
+        return Ok(());
+    }'''
+to = '''    if cx.remote_window_detached(this) && false {
+        return Ok(());
+    }'''
+
+[[mutant]]
+name = "a remote frame is navigated to a javascript: URL"
+file = "crates/dom_api/src/location.rs"
+from = '''    if parsed.scheme() == "javascript"
+        || !crate::frame::sandbox_allows_remote_navigation(cx, initiator, this)'''
+to = '''    if (parsed.scheme() == "javascript" && false)
+        || !crate::frame::sandbox_allows_remote_navigation(cx, initiator, this)'''
+
+[[mutant]]
+name = "a sandboxed frame sets any remote window's location"
+file = "crates/dom_api/src/location.rs"
+from = '''        || !crate::frame::sandbox_allows_remote_navigation(cx, initiator, this)
+    {
+        return Err('''
+to = '''        || (!crate::frame::sandbox_allows_remote_navigation(cx, initiator, this) && false)
+    {
+        return Err('''
+
+[[mutant]]
+name = "a remote navigation never replaces"
+file = "crates/dom_api/src/location.rs"
+from = '''    cx.request_remote_navigation(this, initiator, parsed.into(), replace);'''
+to = '''    cx.request_remote_navigation(this, initiator, parsed.into(), replace && false);'''
+
+[[mutant]]
+name = "a sandboxed frame may not navigate a remote frame below it"
+file = "crates/dom_api/src/frame.rs"
+from = '''        if source_window.is_some_and(|window| parent.ptr_eq(window.into())) {
+            return true;'''
+to = '''        if source_window.is_some_and(|window| parent.ptr_eq(window.into())) && false {
+            return true;'''
+
+[[mutant]]
+name = "every remote frame is the top one to a sandboxed frame"
+file = "crates/dom_api/src/frame.rs"
+from = '''    let top = cx.remote_window_parent(target).is_none();
+    refuse_sandboxed_navigation(cx, source, flags, top, cx.remote_window_origin(target))'''
+to = '''    let top = true;
+    refuse_sandboxed_navigation(cx, source, flags, top, cx.remote_window_origin(target))'''
+
+[[mutant]]
+name = "_parent doesn't name a remote parent"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''        return Some(Chosen::Remote(parent));'''
+to = '''        return None;'''
+
+[[mutant]]
+name = "_top doesn't name a remote top"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''        return Some(Chosen::Remote(top));'''
+to = '''        return None;'''
+
+[[mutant]]
+name = "no remote frame is found by its name"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''                if cx.remote_window_name(remote) == target {'''
+to = '''                if cx.remote_window_name(remote) == target && false {'''
+
+[[mutant]]
+name = "a link navigates a remote frame to a javascript: URL"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''    if url.scheme() != "javascript"
+        && !cx.remote_window_detached(remote)'''
+to = '''    if (url.scheme() != "javascript" || true)
+        && !cx.remote_window_detached(remote)'''
+
+[[mutant]]
+name = "a sandboxed frame's link navigates any remote frame"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''        && crate::frame::sandbox_allows_remote_navigation(cx, document, remote)
+    {
+        cx.request_remote_navigation'''
+to = '''        && (crate::frame::sandbox_allows_remote_navigation(cx, document, remote) || true)
+    {
+        cx.request_remote_navigation'''
+
+[[mutant]]
+name = "window.open with noopener gives the remote window"
+file = "crates/dom_api/src/frame.rs"
+from = '''                (!noopener || special).then(|| crate::typed::DomWindowRoot::Remote(remote.clone()))'''
+to = '''                (!noopener || special || true).then(|| crate::typed::DomWindowRoot::Remote(remote.clone()))'''
+
+[[mutant]]
+name = "a remote Location's replace() doesn't replace"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''            ("Location", "replace", MemberKind::Method) => Some((true, true)),'''
+to = '''            ("Location", "replace", MemberKind::Method) => Some((true, false)),'''
+
+[[mutant]]
+name = "a remote window's Location is another object each time"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''    if have.is_some() {
+        return have;
+    }
+    let index = INTERFACES'''
+to = '''    if have.is_some() && false {
+        return have;
+    }
+    let index = INTERFACES'''
+
+[[mutant]]
+name = "the renderer leaves a remote navigation's cancellation window open"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        // commit till the task that asked is over.
+        self.end_cancellation_window_after_task(id);'''
+to = '''        // commit till the task that asked is over.
+        let _ = id;'''
