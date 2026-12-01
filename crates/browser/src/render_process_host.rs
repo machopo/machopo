@@ -222,7 +222,7 @@ impl SinkAuth {
         if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
             let mut referenced_revoked: Vec<(FrameSinkId, EmbedToken)> = Vec::new();
             let entry = self.embeds.get(&frame_sink_id);
-            for surface in frame.embedded_surfaces() {
+            for surface in frame.embedded_surfaces().chain(frame.hit_test_surfaces()) {
                 let child = surface.frame_sink_id;
                 let token = surface.local_surface_id.embed_token;
                 let active_ok = entry.is_some_and(|e| e.active.get(&child) == Some(&token));
@@ -3474,6 +3474,7 @@ pub(crate) mod tests {
                             material,
                         }],
                     }],
+                    hit_test: None,
                 },
             }
         };
@@ -3615,6 +3616,182 @@ pub(crate) mod tests {
                 ToSink {
                     frame_sink_id: parent,
                     msg: frame_with(Some((child, token_b))),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::EmbedsSurface
+            ))
+        );
+    }
+
+    #[test]
+    fn sink_auth_validates_hit_test_region_surfaces_and_limits() {
+        use protocol::viz::{
+            CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HitTestFlags,
+            HitTestRegion, HitTestRegionList, LocalSurfaceId, MAX_HIT_TEST_REGIONS, Material,
+            RenderPassId, SharedQuadState, SurfaceId,
+        };
+
+        let parent = FrameSinkId {
+            client_id: 7,
+            sink_id: 1,
+        };
+        let child = FrameSinkId {
+            client_id: 8,
+            sink_id: 1,
+        };
+        let spoofed = FrameSinkId {
+            client_id: 99,
+            sink_id: 1,
+        };
+        let token_a = EmbedToken([0x41; 16]);
+        let wrong_token = EmbedToken([0x99; 16]);
+
+        let frame_with_hit_test = |regions: Vec<HitTestRegion>| {
+            let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: CompositorFrame {
+                    metadata: CompositorFrameMetadata {
+                        device_scale_factor: 1.0,
+                        frame_token: 1,
+                        root_background_color: gfx::Color::WHITE,
+                    },
+                    resource_list: Vec::new(),
+                    render_pass_list: vec![CompositorRenderPass {
+                        filters: Vec::new(),
+                        id: RenderPassId(1),
+                        output_rect: area,
+                        damage_rect: area,
+                        shared_quad_state_list: vec![SharedQuadState::default()],
+                        quad_list: vec![DrawQuad {
+                            rect: area,
+                            shared_quad_state: 0,
+                            material: Material::SolidColor {
+                                color: gfx::Color::WHITE,
+                            },
+                        }],
+                    }],
+                    hit_test: Some(Box::new(HitTestRegionList {
+                        flags: HitTestFlags::MINE,
+                        bounds: area,
+                        regions,
+                    })),
+                },
+            }
+        };
+        let region_for = |sink: FrameSinkId, token: EmbedToken| HitTestRegion {
+            surface_id: SurfaceId {
+                frame_sink_id: sink,
+                local_surface_id: LocalSurfaceId {
+                    parent_sequence_number: 1,
+                    child_sequence_number: 0,
+                    embed_token: token,
+                },
+            },
+            fallback: None,
+            flags: HitTestFlags::CHILD_SURFACE,
+            rect: gfx::RectF::new(0.0, 0.0, 50.0, 50.0),
+            transform: gfx::Transform::IDENTITY,
+        };
+
+        let mut auth = SinkAuth::default();
+        auth.add_owned(parent);
+        auth.grant_embed(parent, child, token_a);
+        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
+
+        // Authorized hit-test region without a Material::Surface (e.g. opacity: 0) succeeds.
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_hit_test(vec![region_for(child, token_a)]),
+                }
+            )
+            .is_ok()
+        );
+
+        // Unauthorized child FrameSinkId in hit_test is rejected with BadMessage.
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_hit_test(vec![region_for(spoofed, token_a)]),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::EmbedsSurface
+            ))
+        );
+
+        // Wrong EmbedToken in hit_test is rejected with BadMessage.
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_hit_test(vec![region_for(child, wrong_token)]),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::EmbedsSurface
+            ))
+        );
+
+        // Oversized hit_test list is rejected before reaching Viz.
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_hit_test(vec![
+                        region_for(child, token_a);
+                        MAX_HIT_TEST_REGIONS + 1
+                    ]),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::HitTestRegions
+            ))
+        );
+
+        // Revoked child stays permitted for in-flight hit_test frames, then pruned.
+        sinks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revoke_embed(parent, child);
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_hit_test(vec![region_for(child, token_a)]),
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_hit_test(Vec::new()),
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_hit_test(vec![region_for(child, token_a)]),
                 }
             )
             .err(),

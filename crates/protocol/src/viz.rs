@@ -344,12 +344,106 @@ pub struct CompositorFrameMetadata {
     pub root_background_color: Color,
 }
 
+/// The most hit-test regions a single [`CompositorFrame`] may carry
+/// (Chromium's `kMaxHitTestRegionsPerFrame`). Prevents a compromised renderer
+/// from flooding Viz or the browser UI thread with unbounded hit-test entries.
+pub const MAX_HIT_TEST_REGIONS: usize = 1024;
+
+/// Bitmask of hit-test flags (`viz::HitTestRegionFlags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub struct HitTestFlags(u8);
+
+impl HitTestFlags {
+    pub const NONE: Self = Self(0);
+    /// Events hitting this region belong to the surface itself (`kHitTestMine`).
+    pub const MINE: Self = Self(1 << 0);
+    /// This region embeds a child surface (`kHitTestChildSurface`).
+    pub const CHILD_SURFACE: Self = Self(1 << 1);
+    /// Hit test cannot be resolved purely from compositor geometry; ask the
+    /// owning renderer for an exact hit test (`kHitTestAsk`).
+    pub const ASK: Self = Self(1 << 2);
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    pub const fn has_unknown_bits(self) -> bool {
+        (self.0 & !(Self::MINE.0 | Self::CHILD_SURFACE.0 | Self::ASK.0)) != 0
+    }
+}
+
+/// One embedded child surface hit-test region submitted by a client
+/// (`viz::HitTestRegion`).
+///
+/// `rect` is the visible (clipped) area of the child surface in the child
+/// surface's own physical pixel space (so a top-left clip shifts `rect.x`/
+/// `rect.y` while keeping the child's `(0, 0)` origin intact). `transform`
+/// maps points from the child surface's physical pixel space into the parent
+/// surface's physical pixel space (same direction as
+/// [`SharedQuadState::quad_to_target_transform`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HitTestRegion {
+    pub surface_id: SurfaceId,
+    /// Fallback surface active while `surface_id` has not yet submitted a
+    /// matching frame (same semantics as [`Material::Surface::fallback`]).
+    pub fallback: Option<SurfaceId>,
+    pub flags: HitTestFlags,
+    pub rect: RectF,
+    pub transform: Transform,
+}
+
+/// Per-frame hit-test data submitted alongside a [`CompositorFrame`]
+/// (`viz::HitTestRegionList`).
+///
+/// `regions` are ordered front-to-back (topmost child surface first). Omitted
+/// (`None` on [`CompositorFrame`]) when the frame has no hittable child
+/// surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitTestRegionList {
+    pub flags: HitTestFlags,
+    /// Bounds of this surface in its own physical pixel space.
+    pub bounds: RectF,
+    pub regions: Vec<HitTestRegion>,
+}
+
+/// One node in Viz's flattened pre-order hit-test tree
+/// (`viz::AggregatedHitTestRegion`).
+///
+/// Children immediately follow their parent in front-to-back order;
+/// `child_count` is the total number of descendants (direct and indirect) in
+/// this subtree, so skipping a subtree advances by `1 + child_count`.
+///
+/// `rect` is this region's visible area in its own physical pixel space;
+/// `transform` maps this region's physical pixel space to its immediate
+/// parent's physical pixel space (`Transform::IDENTITY` for the root).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AggregatedHitTestRegion {
+    pub frame_sink_id: FrameSinkId,
+    pub flags: HitTestFlags,
+    pub rect: RectF,
+    pub child_count: u32,
+    pub transform: Transform,
+    pub device_scale_factor: f32,
+}
+
 /// `viz::CompositorFrame`. The last render pass is the root.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositorFrame {
     pub metadata: CompositorFrameMetadata,
     pub resource_list: Vec<TransferableResource>,
     pub render_pass_list: Vec<CompositorRenderPass>,
+    /// Optional per-frame hit-test regions for embedded child surfaces; `None`
+    /// when the frame embeds no hittable child surfaces. Boxed so frames
+    /// without embedded surfaces pay only a single pointer width.
+    pub hit_test: Option<Box<HitTestRegionList>>,
 }
 
 impl CompositorFrame {
@@ -467,6 +561,22 @@ pub enum InvalidFrameSinkMsg {
     /// A `CreateSharedImage` of no size, or pixels that aren't those of a
     /// texture of its size Viz can make.
     SharedImagePixels,
+    /// A `HitTestRegionList` exceeding [`MAX_HIT_TEST_REGIONS`], containing
+    /// unknown flags, or containing non-finite or negative-size geometry.
+    HitTestRegions,
+}
+
+fn rect_is_finite_non_negative(r: RectF) -> bool {
+    r.x.is_finite()
+        && r.y.is_finite()
+        && r.width.is_finite()
+        && r.height.is_finite()
+        && r.width >= 0.0
+        && r.height >= 0.0
+}
+
+fn transform_is_finite(t: Transform) -> bool {
+    t.0.iter().all(|v| v.is_finite())
 }
 
 /// Whether `pixels` bytes are the pixels of an RGBA8 texture of `size`
@@ -566,6 +676,25 @@ impl CompositorFrame {
                 return Err(InvalidFrameSinkMsg::DuplicateRenderPass);
             }
         }
+        if let Some(hit_test) = &self.hit_test {
+            if hit_test.regions.len() > MAX_HIT_TEST_REGIONS
+                || hit_test.flags.has_unknown_bits()
+                || !rect_is_finite_non_negative(hit_test.bounds)
+            {
+                return Err(InvalidFrameSinkMsg::HitTestRegions);
+            }
+            for region in &hit_test.regions {
+                if region.flags.has_unknown_bits()
+                    || !rect_is_finite_non_negative(region.rect)
+                    || !transform_is_finite(region.transform)
+                {
+                    return Err(InvalidFrameSinkMsg::HitTestRegions);
+                }
+            }
+            if !may_embed && !hit_test.regions.is_empty() {
+                return Err(InvalidFrameSinkMsg::EmbedsSurface);
+            }
+        }
         Ok(())
     }
 
@@ -587,6 +716,15 @@ impl CompositorFrame {
                     })
             })
             .flatten()
+    }
+
+    /// Every [`SurfaceId`] referenced by [`Self::hit_test`] (both primary and
+    /// fallback).
+    pub fn hit_test_surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
+        self.hit_test
+            .iter()
+            .flat_map(|list| list.regions.iter())
+            .flat_map(|region| std::iter::once(region.surface_id).chain(region.fallback))
     }
 }
 
@@ -1053,6 +1191,7 @@ mod tests {
                     quad(0, solid()),
                 ],
             )],
+            hit_test: None,
         }
     }
 
@@ -1535,8 +1674,121 @@ mod tests {
                     ],
                 ),
             ],
+            hit_test: None,
         };
         let embedded: Vec<_> = frame.embedded_surfaces().collect();
         assert_eq!(embedded, vec![child_pass_surface, primary, fallback]);
+    }
+
+    #[test]
+    fn hit_test_regions_validation_and_surfaces() {
+        let primary = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 2,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0x11; 16]),
+            },
+        };
+        let fallback = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 3,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0x22; 16]),
+            },
+        };
+        let valid_region = HitTestRegion {
+            surface_id: primary,
+            fallback: Some(fallback),
+            flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
+            rect: RectF::new(0.0, 10.0, 100.0, 80.0),
+            transform: Transform::translate(50.0, 20.0),
+        };
+        let mut frame = page();
+        frame.hit_test = Some(Box::new(HitTestRegionList {
+            flags: HitTestFlags::MINE,
+            bounds: RectF::new(0.0, 0.0, 800.0, 600.0),
+            regions: vec![valid_region],
+        }));
+        assert_eq!(frame.check(false), Err(InvalidFrameSinkMsg::EmbedsSurface));
+        assert_eq!(frame.check(true), Ok(()));
+        assert_eq!(
+            frame.hit_test_surfaces().collect::<Vec<_>>(),
+            vec![primary, fallback]
+        );
+
+        // Exceeding MAX_HIT_TEST_REGIONS is rejected even with may_embed = true.
+        let mut too_many = page();
+        too_many.hit_test = Some(Box::new(HitTestRegionList {
+            flags: HitTestFlags::MINE,
+            bounds: RectF::new(0.0, 0.0, 800.0, 600.0),
+            regions: vec![valid_region; MAX_HIT_TEST_REGIONS + 1],
+        }));
+        refused(&too_many, InvalidFrameSinkMsg::HitTestRegions);
+
+        // Exactly MAX_HIT_TEST_REGIONS is allowed when may_embed = true.
+        too_many.hit_test.as_mut().unwrap().regions.pop();
+        assert_eq!(too_many.check(true), Ok(()));
+
+        // Non-finite or negative bounds / rect / transform are rejected.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let mut bad_bounds = page();
+            bad_bounds.hit_test = Some(Box::new(HitTestRegionList {
+                flags: HitTestFlags::MINE,
+                bounds: RectF::new(0.0, 0.0, bad, 10.0),
+                regions: vec![valid_region],
+            }));
+            refused(&bad_bounds, InvalidFrameSinkMsg::HitTestRegions);
+
+            let mut bad_rect = page();
+            bad_rect.hit_test = Some(Box::new(HitTestRegionList {
+                flags: HitTestFlags::MINE,
+                bounds: RectF::new(0.0, 0.0, 10.0, 10.0),
+                regions: vec![HitTestRegion {
+                    rect: RectF::new(0.0, 0.0, 10.0, bad),
+                    ..valid_region
+                }],
+            }));
+            refused(&bad_rect, InvalidFrameSinkMsg::HitTestRegions);
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_x = page();
+            bad_x.hit_test = Some(Box::new(HitTestRegionList {
+                flags: HitTestFlags::MINE,
+                bounds: RectF::new(0.0, 0.0, 10.0, 10.0),
+                regions: vec![HitTestRegion {
+                    rect: RectF::new(bad, 0.0, 10.0, 10.0),
+                    ..valid_region
+                }],
+            }));
+            refused(&bad_x, InvalidFrameSinkMsg::HitTestRegions);
+
+            let mut bad_tx = page();
+            bad_tx.hit_test = Some(Box::new(HitTestRegionList {
+                flags: HitTestFlags::MINE,
+                bounds: RectF::new(0.0, 0.0, 10.0, 10.0),
+                regions: vec![HitTestRegion {
+                    transform: Transform([bad, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                    ..valid_region
+                }],
+            }));
+            refused(&bad_tx, InvalidFrameSinkMsg::HitTestRegions);
+        }
+
+        // Unknown flag bits are rejected.
+        let mut bad_flags = page();
+        bad_flags.hit_test = Some(Box::new(HitTestRegionList {
+            flags: HitTestFlags(0x80),
+            bounds: RectF::new(0.0, 0.0, 10.0, 10.0),
+            regions: vec![valid_region],
+        }));
+        refused(&bad_flags, InvalidFrameSinkMsg::HitTestRegions);
     }
 }

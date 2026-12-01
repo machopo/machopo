@@ -2196,6 +2196,8 @@ impl BrowserView {
                         clip,
                         ..Default::default()
                     },
+                    hit_testable: true,
+                    hit_test_ask: false,
                 }));
             }
             // The sidebar floated over the page, and what scrolls in it.

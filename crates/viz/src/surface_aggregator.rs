@@ -832,6 +832,7 @@ mod tests {
                 shared_quad_state_list: vec![SharedQuadState::default()],
                 quad_list: quads,
             }],
+            hit_test: None,
         }
     }
 

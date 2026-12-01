@@ -85,13 +85,16 @@ pub struct CanvasLayer {
     pub state: PropertyTreeState,
 }
 
-/// What a remote frame's layer is of: the `<iframe>` element, and where its
-/// item is.
+/// What a remote frame's layer is of: the `<iframe>` element, where its item
+/// is, and whether hit testing may enter it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RemoteFrameLayer {
     pub element: NodeId,
     /// Its chunk's: the layer's space and clip are its own.
     pub state: PropertyTreeState,
+    /// Whether hit testing may target this remote frame (`pointer-events` is
+    /// not `none` on the iframe or on an enclosing local iframe).
+    pub hittable: bool,
 }
 
 /// Whether content under `transform` can be a layer of its own: its space
@@ -164,12 +167,14 @@ fn remote_frame_layer(
     let chunk = &artifact.chunks[chunk];
     let item = &artifact.items[chunk.items.start];
     let state = chunk.state;
-    (item.kind == DisplayItemKind::RemoteFrame && can_be_layer(trees, state.transform)).then_some(
-        RemoteFrameLayer {
-            element: item.client?,
-            state,
-        },
-    )
+    let DisplayItemKind::RemoteFrame { hittable } = item.kind else {
+        return None;
+    };
+    can_be_layer(trees, state.transform).then_some(RemoteFrameLayer {
+        element: item.client?,
+        state,
+        hittable,
+    })
 }
 
 /// For each transform node, whether it is a sticky box's translation that

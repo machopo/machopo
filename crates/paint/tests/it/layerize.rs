@@ -1462,12 +1462,10 @@ fn remote_frame_live_to_crashed_updates_through_paint_controller() {
         paint::RemoteFramePaint::Live,
     )]));
     let first = controller.paint(&view, &pre, doc_size, &live);
-    assert!(
-        first
-            .items
-            .iter()
-            .any(|i| i.kind == paint::DisplayItemKind::RemoteFrame)
-    );
+    assert!(first.items.iter().any(|i| matches!(
+        i.kind,
+        paint::DisplayItemKind::RemoteFrame { hittable: true }
+    )));
 
     controller.invalidate([iframe]);
     let crashed = RemoteFrames(gfx::NodeIdHashMap::from_iter([(
@@ -1479,7 +1477,7 @@ fn remote_frame_live_to_crashed_updates_through_paint_controller() {
         second
             .items
             .iter()
-            .all(|i| i.kind != paint::DisplayItemKind::RemoteFrame)
+            .all(|i| !matches!(i.kind, paint::DisplayItemKind::RemoteFrame { .. }))
     );
     assert_eq!(
         second
@@ -1577,4 +1575,147 @@ fn remote_frame_geometries_computes_content_box_clips_and_nested_parent_intersec
         RectF::new(0.0, 0.0, 200.0, 45.0)
     );
     assert!(nested[1].viewport_intersection.is_empty());
+}
+
+fn remote_ask_of(p: &Painted) -> gfx::NodeIdHashSet {
+    let composited = paint::composited_scrollers(&p.pre.trees);
+    paint::remote_frame_hit_test_ask(&p.view, &p.artifact, &p.pre, &composited)
+}
+
+#[test]
+fn remote_frame_hittable_and_opacity_zero() {
+    let (p, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='plain' style='display: block; width: 100px; height: 80px; border: 0'></iframe>
+         <iframe id='none' style='display: block; width: 100px; height: 80px; border: 0; pointer-events: none'></iframe>
+         <iframe id='zero' style='display: block; width: 100px; height: 80px; border: 0; opacity: 0'></iframe>",
+        &[
+            ("plain", paint::RemoteFramePaint::Live),
+            ("none", paint::RemoteFramePaint::Live),
+            ("zero", paint::RemoteFramePaint::Live),
+        ],
+    );
+    let layers = layers_of(&p);
+    let remote = |id: &str| {
+        let node = p.ids[id];
+        layers
+            .iter()
+            .find_map(|l| l.remote_frame.filter(|rf| rf.element == node))
+            .expect("remote frame layer")
+    };
+    assert!(remote("plain").hittable);
+    assert!(!remote("none").hittable);
+    assert!(remote("zero").hittable);
+    assert!(remote_ask_of(&p).is_empty());
+}
+
+#[test]
+fn remote_frame_irregular_clips_set_ask_and_clean_rotation_stays_fast() {
+    let (p, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='rounded' style='display: block; width: 100px; height: 80px; border: 0; border-radius: 30px'></iframe>
+         <iframe id='clipped' style='display: block; width: 100px; height: 80px; border: 0; clip-path: polygon(0 0, 100% 0, 50% 100%)'></iframe>
+         <iframe id='rotated' style='display: block; margin-top: 120px; width: 100px; height: 80px; border: 0; transform: rotate(45deg) scale(2)'></iframe>
+         <div style='overflow: hidden; width: 60px; height: 60px; margin-top: 160px'>
+           <iframe id='rot_cut' style='display: block; width: 100px; height: 80px; border: 0; transform: rotate(45deg)'></iframe>
+         </div>
+         <div style='transform: rotate(30deg); overflow: hidden; width: 80px; height: 60px; margin-top: 160px'>
+           <iframe id='same_rot_clip' style='display: block; width: 120px; height: 80px; border: 0'></iframe>
+         </div>",
+        &[
+            ("rounded", paint::RemoteFramePaint::Live),
+            ("clipped", paint::RemoteFramePaint::Live),
+            ("rotated", paint::RemoteFramePaint::Live),
+            ("rot_cut", paint::RemoteFramePaint::Live),
+            ("same_rot_clip", paint::RemoteFramePaint::Live),
+        ],
+    );
+    let layers = layers_of(&p);
+    let rounded_rf = layers
+        .iter()
+        .find_map(|l| l.remote_frame.filter(|rf| rf.element == p.ids["rounded"]))
+        .expect("rounded layer");
+    assert!(
+        p.pre
+            .trees
+            .clip_chain(rounded_rf.state.clip)
+            .iter()
+            .any(|c| p.pre.trees.clip[c.0].is_rounded()),
+        "border-radius on remote iframe produces a rounded InnerClip without overflow: hidden"
+    );
+
+    let ask = remote_ask_of(&p);
+    assert!(ask.contains(&p.ids["rounded"]), "border-radius needs ASK");
+    assert!(ask.contains(&p.ids["clipped"]), "clip-path needs ASK");
+    assert!(
+        !ask.contains(&p.ids["rotated"]),
+        "clean rotated iframe stays on fast path"
+    );
+    assert!(
+        ask.contains(&p.ids["rot_cut"]),
+        "axis-aligned ancestor clip cutting a rotated iframe needs ASK"
+    );
+    assert!(
+        !ask.contains(&p.ids["same_rot_clip"]),
+        "clip in the same rotated space as iframe stays on fast path"
+    );
+}
+
+#[test]
+fn remote_frame_overlay_and_mover_rules_for_ask() {
+    let (p, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: relative; width: 400px; height: 400px'>
+           <div style='position: absolute; left: 0; top: 0; width: 100px; height: 80px; background: red'></div>
+           <iframe id='clean' style='position: absolute; left: 0; top: 0; width: 100px; height: 80px; border: 0'></iframe>
+           <div style='position: absolute; left: 0; top: 0; width: 50px; height: 50px; pointer-events: none'></div>
+           <div style='position: absolute; left: 150px; top: 0; width: 50px; height: 50px'></div>
+
+           <iframe id='covered' style='position: absolute; left: 0; top: 120px; width: 100px; height: 80px; border: 0'></iframe>
+           <div style='position: absolute; left: 50px; top: 120px; width: 60px; height: 60px'></div>
+
+           <div style='position: absolute; left: 220px; top: 0; width: 80px; height: 80px; overflow: auto'>
+             <div style='height: 300px'></div>
+           </div>
+         </div>",
+        &[
+            ("clean", paint::RemoteFramePaint::Live),
+            ("covered", paint::RemoteFramePaint::Live),
+        ],
+    );
+    let ask = remote_ask_of(&p);
+    assert!(
+        !ask.contains(&p.ids["clean"]),
+        "behind element, pointer-events: none overlay, disjoint sibling, and disjoint scroller do not trigger ASK"
+    );
+    assert!(
+        ask.contains(&p.ids["covered"]),
+        "transparent backgroundless div painted after iframe overlapping it triggers ASK"
+    );
+
+    // A later position: fixed element can overlap the iframe when the viewport
+    // scrolls in the compositor without a repaint.
+    let (p_fixed, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='f' style='display: block; margin-top: 200px; width: 100px; height: 80px; border: 0'></iframe>
+         <div style='position: fixed; left: 0; top: 0; width: 100%; height: 40px'></div>",
+        &[("f", paint::RemoteFramePaint::Live)],
+    );
+    assert!(
+        remote_ask_of(&p_fixed).contains(&p_fixed.ids["f"]),
+        "position: fixed overlay painted after iframe triggers ASK"
+    );
+
+    // Symmetrically, a fixed iframe with a non-fixed later stacking context can
+    // also overlap when the viewport scrolls.
+    let (p_fixed_iframe, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <iframe id='f' style='position: fixed; left: 0; top: 0; width: 100px; height: 80px; border: 0'></iframe>
+         <div style='position: relative; margin-top: 200px; width: 100px; height: 40px'></div>",
+        &[("f", paint::RemoteFramePaint::Live)],
+    );
+    assert!(
+        remote_ask_of(&p_fixed_iframe).contains(&p_fixed_iframe.ids["f"]),
+        "non-fixed stacking context painted after fixed iframe triggers ASK"
+    );
 }

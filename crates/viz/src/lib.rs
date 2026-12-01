@@ -43,13 +43,15 @@ mod begin_frame_source;
 mod display;
 mod filters;
 pub mod gpu_context;
+pub mod hit_test;
 mod rounded_corner;
 pub mod surface_aggregator;
 mod thread;
 mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
-pub use display::{CopyFailure, DirectRenderer, Display, Pixels};
+pub use display::{CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels};
+pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
 pub use surface_aggregator::AggregatedFrame;
-pub use thread::spawn_viz_compositor_thread;
+pub use thread::{spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_hit_test};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};

@@ -17,9 +17,9 @@ use layout::{BoxFragment, BoxRole, SvgNode, SvgNodeKind, SvgTextCell};
 use crate::layerize::{composited_scroller_of, composited_sticky_of};
 use crate::svg::{shape_bounds, shape_hit, text_cell_hit};
 use crate::{
-    ClipNodeId, EffectNodeId, EmbeddedFrame, HitTestData, LinePart, PaintArtifact, PrePaint,
-    PropertyTreeState, PropertyTrees, ScrollNode, ScrollNodeId, TransformNodeId, children_on_lines,
-    composited_sticky, line_parts, paints_children_whole, stacking_children,
+    ClipNodeId, DisplayItemKind, EffectNodeId, EmbeddedFrame, HitTestData, LinePart, PaintArtifact,
+    PrePaint, PropertyTreeState, PropertyTrees, ScrollNode, ScrollNodeId, TransformNodeId,
+    children_on_lines, composited_sticky, line_parts, paints_children_whole, stacking_children,
 };
 
 /// What [`hit_test`] found (`blink::HitTestResult`).
@@ -530,6 +530,281 @@ pub fn frame_attribution_region(
     }
     region.rects = rects;
     region
+}
+
+/// The remote `<iframe>` elements in `artifact` that require exact main-thread
+/// hit testing (`ASK`) rather than the compositor fast-path hit-test region.
+///
+/// A hittable remote `<iframe>` needs `ASK` when:
+/// - any clip in its clip chain is rounded (`border-radius`), has a `clip-path`,
+///   or has a rectangular clip whose axes are not aligned with the iframe's own
+///   transform space (and either moves independently or cuts the iframe); or
+/// - any hittable target painted strictly after the iframe overlaps it, or is
+///   moved by a different compositor scroller / sticky / fixed layer whose clip
+///   does not rule out an overlap.
+///
+/// Returns an empty set without walking the fragment tree when `artifact` has
+/// no hittable remote frames.
+pub fn remote_frame_hit_test_ask(
+    layout_view: &BoxFragment,
+    artifact: &PaintArtifact,
+    pre: &PrePaint,
+    composited: &[bool],
+) -> NodeIdHashSet {
+    let mut raw: Vec<(NodeId, PropertyTreeState, RectF)> = Vec::new();
+    for chunk in &artifact.chunks {
+        let Some(item) = artifact.items.get(chunk.items.start) else {
+            continue;
+        };
+        if let DisplayItemKind::RemoteFrame { hittable: true } = item.kind
+            && let Some(element) = item.client
+        {
+            raw.push((element, chunk.state, item.visual_rect));
+        }
+    }
+    if raw.is_empty() {
+        return NodeIdHashSet::default();
+    }
+
+    let trees = &pre.trees;
+    let to_root = trees.to_root();
+    let (mover_of, _) = movers(trees, composited);
+
+    struct Candidate {
+        element: NodeId,
+        state: PropertyTreeState,
+        mover: (Mover, bool),
+        self_rect: RectF,
+        doc_clip: Option<RectF>,
+        ask: bool,
+        reached: bool,
+    }
+
+    let mut candidates: Vec<Candidate> = raw
+        .into_iter()
+        .map(|(element, state, rect)| {
+            let rf_mover = mover_key(trees, &mover_of, state.transform);
+            let rf_to_root = to_root[state.transform.0];
+            let irregular_clip = !rf_to_root.is_invertible()
+                || trees.clip_chain(state.clip).iter().any(|&clip_id| {
+                    let clip = &trees.clip[clip_id.0];
+                    if clip.is_rounded() || clip.paths.is_some() {
+                        return true;
+                    }
+                    let Some(clip_rect) = clip.rect else {
+                        return false;
+                    };
+                    if clip.transform == state.transform {
+                        return false;
+                    }
+                    let rf_to_clip =
+                        trees
+                            .to_ancestor(state.transform, clip.transform)
+                            .or_else(|| {
+                                to_root[clip.transform.0]
+                                    .inverse()
+                                    .map(|clip_from_root| clip_from_root.then(&rf_to_root))
+                            });
+                    let Some(rf_to_clip) = rf_to_clip else {
+                        return true;
+                    };
+                    if rf_to_clip.preserves_2d_axis_alignment() {
+                        return false;
+                    }
+                    // When the clip is rotated or skewed relative to the iframe,
+                    // check whether it could actually cut the iframe.
+                    if mover_key(trees, &mover_of, clip.transform) != rf_mover {
+                        return true;
+                    }
+                    let corners = [
+                        PointF::new(rect.x, rect.y),
+                        PointF::new(rect.right(), rect.y),
+                        PointF::new(rect.right(), rect.bottom()),
+                        PointF::new(rect.x, rect.bottom()),
+                    ];
+                    !corners.iter().all(|&p| {
+                        let mapped = rf_to_clip.map_point(p);
+                        mapped.x >= clip_rect.x
+                            && mapped.x <= clip_rect.right()
+                            && mapped.y >= clip_rect.y
+                            && mapped.y <= clip_rect.bottom()
+                    })
+                });
+
+            let mut self_rect = bounds(&in_document(pre, &to_root, state.transform, rect));
+            if let Some(clip) = clip_bounds_in_mover(pre, &to_root, &mover_of, state.clip, rf_mover)
+            {
+                self_rect = self_rect.intersect(&clip);
+            }
+            let doc_clip = clip_bounds_in_mover(
+                pre,
+                &to_root,
+                &mover_of,
+                state.clip,
+                (Mover::Document, false),
+            );
+            Candidate {
+                element,
+                state,
+                mover: rf_mover,
+                self_rect,
+                doc_clip,
+                ask: irregular_clip,
+                reached: false,
+            }
+        })
+        .collect();
+
+    if candidates.iter().any(|c| !c.ask) {
+        struct RemoteAskVisitor<'a> {
+            pre: &'a PrePaint,
+            to_root: &'a [Transform],
+            mover_of: &'a [Mover],
+            candidates: &'a mut [Candidate],
+        }
+
+        impl WalkVisitor for RemoteAskVisitor<'_> {
+            fn visit(&mut self, target: &Target<'_>) -> bool {
+                let target_mover =
+                    mover_key(&self.pre.trees, self.mover_of, target.state.transform);
+                let mut target_self_rect = bounds(&in_document(
+                    self.pre,
+                    self.to_root,
+                    target.state.transform,
+                    target.rect.rect,
+                ));
+                if let Some(clip) = clip_bounds_in_mover(
+                    self.pre,
+                    self.to_root,
+                    self.mover_of,
+                    target.state.clip,
+                    target_mover,
+                ) {
+                    target_self_rect = target_self_rect.intersect(&clip);
+                }
+                if target_self_rect.is_empty() {
+                    return false;
+                }
+                let mut target_doc_clip: Option<Option<RectF>> = None;
+                for c in self.candidates.iter_mut() {
+                    if c.ask || c.reached || c.self_rect.is_empty() {
+                        continue;
+                    }
+                    if target_mover == c.mover {
+                        if !c.self_rect.intersect(&target_self_rect).is_empty() {
+                            c.ask = true;
+                        }
+                        continue;
+                    }
+                    // Different compositor movers: check whether stationary clips
+                    // prove the two can never overlap at any scroll offset.
+                    if let Some(clip) = clip_bounds_in_mover(
+                        self.pre,
+                        self.to_root,
+                        self.mover_of,
+                        target.state.clip,
+                        c.mover,
+                    ) && clip.intersect(&c.self_rect).is_empty()
+                    {
+                        continue;
+                    }
+                    if let Some(clip) = clip_bounds_in_mover(
+                        self.pre,
+                        self.to_root,
+                        self.mover_of,
+                        c.state.clip,
+                        target_mover,
+                    ) && clip.intersect(&target_self_rect).is_empty()
+                    {
+                        continue;
+                    }
+                    if let Some(rf_doc_clip) = c.doc_clip {
+                        let t_doc = *target_doc_clip.get_or_insert_with(|| {
+                            clip_bounds_in_mover(
+                                self.pre,
+                                self.to_root,
+                                self.mover_of,
+                                target.state.clip,
+                                (Mover::Document, false),
+                            )
+                        });
+                        if let Some(t_doc) = t_doc
+                            && t_doc.intersect(&rf_doc_clip).is_empty()
+                        {
+                            continue;
+                        }
+                    }
+                    c.ask = true;
+                }
+                self.candidates.iter().all(|c| c.ask || c.reached)
+            }
+
+            fn remote_frame(&mut self, node: NodeId) -> bool {
+                for c in self.candidates.iter_mut() {
+                    if c.element == node {
+                        c.reached = true;
+                    }
+                }
+                self.candidates.iter().all(|c| c.ask || c.reached)
+            }
+        }
+
+        Walker {
+            pre,
+            pointer_events_none: false,
+            visit: RemoteAskVisitor {
+                pre,
+                to_root: &to_root,
+                mover_of: &mover_of,
+                candidates: &mut candidates,
+            },
+        }
+        .stacking_context(layout_view, None);
+    }
+
+    candidates
+        .into_iter()
+        .filter(|c| c.ask)
+        .map(|c| c.element)
+        .collect()
+}
+
+/// Compositor movement group for `transform`: both its scroll/sticky mover and
+/// whether it is fixed to the viewport.
+fn mover_key(trees: &PropertyTrees, mover_of: &[Mover], t: TransformNodeId) -> (Mover, bool) {
+    (mover_of[t.0], trees.is_fixed(t))
+}
+
+/// Intersection of all clips in `clip`'s chain whose transform moves with
+/// `target_mover`, expressed in document coordinates.
+fn clip_bounds_in_mover(
+    pre: &PrePaint,
+    to_root: &[Transform],
+    mover_of: &[Mover],
+    clip: ClipNodeId,
+    target_mover: (Mover, bool),
+) -> Option<RectF> {
+    let trees = &pre.trees;
+    trees
+        .clip_chain(clip)
+        .iter()
+        .filter_map(|clip_id| {
+            let node = &trees.clip[clip_id.0];
+            if mover_key(trees, mover_of, node.transform) != target_mover {
+                return None;
+            }
+            let mut rect = node.rect?;
+            if let Some(paths) = &node.paths {
+                let shape = paths
+                    .iter()
+                    .filter_map(gfx::Path::bounds)
+                    .reduce(|a, b| a.union(&b))
+                    .unwrap_or_default();
+                rect = rect.intersect(&shape);
+            }
+            Some(bounds(&in_document(pre, to_root, node.transform, rect)))
+        })
+        .reduce(|a, b| a.intersect(&b))
 }
 
 /// The index of the child frame in `iframe`.
@@ -1261,6 +1536,23 @@ struct Target<'a> {
     wheel: bool,
 }
 
+/// Callback passed to [`Walker`]: receives every hittable target in reverse
+/// paint order, and optionally the line-phase position of elements without a
+/// local child frame or SVG (used to locate remote `<iframe>`s in paint order).
+trait WalkVisitor {
+    fn visit(&mut self, target: &Target<'_>) -> bool;
+
+    fn remote_frame(&mut self, _node: NodeId) -> bool {
+        false
+    }
+}
+
+impl<F: FnMut(&Target<'_>) -> bool> WalkVisitor for F {
+    fn visit(&mut self, target: &Target<'_>) -> bool {
+        self(target)
+    }
+}
+
 /// Walks what hit testing can find in the reverse of paint order, until
 /// `visit` says it is the one.
 struct Walker<'a, V> {
@@ -1271,7 +1563,7 @@ struct Walker<'a, V> {
     visit: V,
 }
 
-impl<V: FnMut(&Target<'_>) -> bool> Walker<'_, V> {
+impl<V: WalkVisitor> Walker<'_, V> {
     /// Whether what a box or a run with `style` paints is found:
     /// [`hittable`], or only visible if `pointer_events_none`.
     fn finds(&self, style: &computed_style::ComputedStyle) -> bool {
@@ -1283,7 +1575,7 @@ impl<V: FnMut(&Target<'_>) -> bool> Walker<'_, V> {
     }
 
     fn found(&mut self, target: Target<'_>) -> Option<HitTestResult> {
-        (self.visit)(&target).then_some(HitTestResult {
+        self.visit.visit(&target).then_some(HitTestResult {
             node: target.node,
             text: target.text,
             scroll: target.scroll,
@@ -1379,6 +1671,11 @@ impl<V: FnMut(&Target<'_>) -> bool> Walker<'_, V> {
                 return None;
             }
             return self.child_frame(frame);
+        } else if let Some(node) = fragment.node
+            && fragment.svg.is_none()
+            && self.visit.remote_frame(node)
+        {
+            return Some(HitTestResult::default());
         }
         if fragment.lines.is_empty() {
             return None;

@@ -107,6 +107,7 @@ impl PaintArtifactCompositor {
         composited: &[bool],
         region: &paint::ScrollHitTestRegion,
         attribution: &paint::FrameAttributionRegion,
+        remote_ask: &gfx::NodeIdHashSet,
         sticky: &StickyBoxes,
         is_main_frame: bool,
         canvases: CanvasSnapshot<'_>,
@@ -163,6 +164,8 @@ impl PaintArtifactCompositor {
                         fallback_surface_id: None,
                         background_color: Color::TRANSPARENT,
                         properties,
+                        hit_testable: remote.hittable,
+                        hit_test_ask: remote.hittable && remote_ask.contains(&remote.element),
                     }));
                 }
                 let scroller = layer.scroller.map(|s| trees.scroll(s).element);
@@ -811,6 +814,7 @@ mod tests {
         let artifact = Arc::new(paint::paint(&view, &pre, size, &Painted(painted)));
         let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
         let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
+        let remote_ask = paint::remote_frame_hit_test_ask(&view, &artifact, &pre, &composited);
         compositor.update(
             &artifact,
             &pre.trees,
@@ -818,6 +822,7 @@ mod tests {
             &composited,
             &region,
             &attribution,
+            &remote_ask,
             &sticky,
             true,
             canvases,
@@ -1344,6 +1349,7 @@ mod tests {
         ));
         let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
         let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
+        let remote_ask = paint::remote_frame_hit_test_ask(&view, &artifact, &pre, &composited);
         let surface_id = SurfaceId {
             frame_sink_id: protocol::viz::FrameSinkId {
                 client_id: 9,
@@ -1366,6 +1372,7 @@ mod tests {
             &composited,
             &region,
             &attribution,
+            &remote_ask,
             &sticky,
             false,
             &|_| None,
@@ -1402,6 +1409,7 @@ mod tests {
             &composited,
             &region,
             &attribution,
+            &remote_ask,
             &sticky,
             true,
             &|_| None,

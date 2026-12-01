@@ -7,9 +7,9 @@
 ### 1.1 `crates/paint/`
 - **`HitTestData`（`crates/paint/src/lib.rs`）**：`Painter::push_hit` 在 `self.hit_testable` 為真時記錄每個 `hittable`（`style.is_visible() && style.pointer_events != PointerEvents::None`，不排除 `opacity == 0`）元素的 border box、行內 run 與本地子 frame 的 `document_canvas`。Debug build 的 `hit_test::assert_recorded` 確保 `HitTestData` 與 `Walker`（逆繪製序精確走訪）完全一致。
 - **`frame_attribution_region`（`crates/paint/src/hit_test.rs`）**：目前只涵蓋 `pre.child_frames`（本地子 frame），對處於圓角 clip、`clip-path` 或非軸對齊 transform/clip 下的子 frame 已有標記 `masked = true` 的現成邏輯，且已實作「找出繪製在子 frame 之後、覆蓋到其外框的外層元素」走訪——這套模式可直接擴充／複用來替 `RemoteFrame` 標記 `ASK`（`kIrregularClip`／`kOverlappingRegion`）。
-- **盤點發現的既有缺口**：
-  - `PrePaint::walk`（`crates/paint/src/lib.rs`）判斷 `replaced` 時只檢查 `object_rect.is_some() || svg.is_some() || context.child_frames.contains_key(&n)`，未包含遠端 `<iframe>`；當 `<iframe style="border-radius: 30px">` 未額外寫 `overflow: hidden` 時不會產生 `NodeRole::InnerClip`。在 `PrePaintContext` 傳入遠端 frame 集合即可同時修好圓角裁切與標記 `HitTestData`。
-  - `Painter::contents` 發出 `DisplayItemKind::RemoteFrame` 時只看 `style.is_visible()`，未記錄 `hittable`（`pointer-events: none`）；`HitTestRegionList` 必須檢查 `hittable` 避免將事件送進 `pointer-events: none` 的跨站 `<iframe>`。
+- **盤點發現與實測確認**：
+  - `PrePaint::walk`（`crates/paint/src/lib.rs`）判斷 `replaced` 時檢查 `object_rect.is_some()`，而 `layout` 已對所有 `<iframe>` 設 `Replaced::iframe()` 產出 `object_rect = Some(content)`，因此 `<iframe style="border-radius: 30px">` 即使未額外寫 `overflow: hidden` 亦已自動產生 `NodeRole::InnerClip`（階段一已補上專測鎖定此保證）。
+  - `Painter::contents` 發出 `DisplayItemKind::RemoteFrame` 時原本只看 `style.is_visible()`，未記錄 `hittable`（`pointer-events: none`）；階段一已改為 `DisplayItemKind::RemoteFrame { hittable: bool }` 並於 `HitTestRegionList` 過濾不可命中的遠端 `<iframe>`。
   - `paint::hit_test` 遇到 `RemoteFrame` 時因 `pre.child_frame` 為 `None` 而落回父頁 `<iframe>` 元素。
 
 ### 1.2 `crates/compositor/`

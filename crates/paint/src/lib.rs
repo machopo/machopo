@@ -72,7 +72,8 @@ use hit_test::hittable;
 pub use hit_test::{
     AttributedFrame, AttributionRect, AttributionSpace, FrameAttributionRegion, HitTestResult,
     ScrollHitTestRegion, element_bounds, frame_attribution_region, hit_test, hit_test_all,
-    main_thread_scroll_hit_test_region, paint_offset, wheel_event_handler_region,
+    main_thread_scroll_hit_test_region, paint_offset, remote_frame_hit_test_ask,
+    wheel_event_handler_region,
 };
 pub use intersection::{
     IntersectionGeometry, IntersectionRequest, IntersectionRoot, Occlusion, RemoteFrameGeometry,
@@ -158,8 +159,12 @@ pub enum DisplayItemKind {
     /// of its own (Blink's foreign layer of a composited canvas).
     Canvas,
     /// An out-of-process `<iframe>`'s surface, in a chunk of its own (Blink's
-    /// foreign layer of a `RemoteFrameView`).
-    RemoteFrame,
+    /// foreign layer of a `RemoteFrameView`). `hittable` records whether hit
+    /// testing may enter this iframe (neither `pointer-events: none` nor
+    /// inside an ancestor local iframe with `pointer-events: none`).
+    RemoteFrame {
+        hittable: bool,
+    },
     /// A crashed out-of-process `<iframe>`'s placeholder painted by the parent
     /// (`ChildFrameCompositingHelper::ChildFrameGone`).
     SadFrame,
@@ -1907,7 +1912,7 @@ impl Painter<'_> {
         let index = self.artifact.items.len();
         let alone = matches!(
             item.kind,
-            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame
+            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame { .. }
         );
         self.artifact.items.push(item);
         self.cached.push(cached);
@@ -1922,7 +1927,7 @@ impl Painter<'_> {
                     && items[chunk.items.clone()].last().is_some_and(|last| {
                         !matches!(
                             last.kind,
-                            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame
+                            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame { .. }
                         )
                     }) =>
             {
@@ -2766,7 +2771,9 @@ impl Painter<'_> {
                             properties.contents,
                             DisplayItem {
                                 client: Some(node),
-                                kind: DisplayItemKind::RemoteFrame,
+                                kind: DisplayItemKind::RemoteFrame {
+                                    hittable: self.hit_testable && hittable(&fragment.style),
+                                },
                                 visual_rect: snapped,
                                 op: PaintOp::DrawRect {
                                     rect: snapped,

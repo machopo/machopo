@@ -5,8 +5,8 @@ use std::sync::Arc;
 use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::viz::{
-    CompositorFrame, CopyOutputRequest, CopyOutputResult, FrameSinkId, LocalSurfaceId, Mailbox,
-    SharedImageLimits, pixels_fit,
+    AggregatedHitTestRegion, CompositorFrame, CopyOutputRequest, CopyOutputResult, FrameSinkId,
+    LocalSurfaceId, Mailbox, SharedImageLimits, pixels_fit,
 };
 
 /// A shared image as its renderer keeps it (its texture): what Viz's table
@@ -14,6 +14,11 @@ use protocol::viz::{
 /// is behind it; it never leaves Viz.
 pub type SharedImageHandle = Arc<dyn Any + Send + Sync>;
 
+/// Callback invoked on the Viz thread whenever [`Display::draw_and_swap`]
+/// produces a changed [`AggregatedHitTestRegion`] snapshot.
+pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + Sync>;
+
+use crate::hit_test::HitTestAggregator;
 use crate::surface_aggregator::{AggregatedFrame, SurfaceAggregator, SurfaceManager};
 
 /// `viz::DirectRenderer`: draws an aggregated frame to some output.
@@ -155,6 +160,10 @@ pub struct Display<R: DirectRenderer> {
     needs_draw: bool,
     /// Answered by the next draw.
     copy_requests: Vec<CopyOutputRequest>,
+    /// Latest aggregated hit-test snapshot emitted by [`Self::draw_and_swap`].
+    hit_test_regions: Option<Arc<[AggregatedHitTestRegion]>>,
+    /// Optional observer notified whenever [`Self::hit_test_regions`] changes.
+    hit_test_observer: Option<HitTestObserver>,
 }
 
 impl<R: DirectRenderer> Display<R> {
@@ -175,7 +184,21 @@ impl<R: DirectRenderer> Display<R> {
             shared_images_made: false,
             needs_draw: false,
             copy_requests: Vec::new(),
+            hit_test_regions: None,
+            hit_test_observer: None,
         }
+    }
+
+    /// Registers an observer invoked whenever [`Self::draw_and_swap`] produces
+    /// a changed [`AggregatedHitTestRegion`] snapshot.
+    pub fn set_hit_test_observer(&mut self, observer: HitTestObserver) {
+        self.hit_test_observer = Some(observer);
+    }
+
+    /// Returns the most recent aggregated hit-test snapshot produced by
+    /// [`Self::draw_and_swap`], if any.
+    pub fn hit_test_regions(&self) -> Option<&Arc<[AggregatedHitTestRegion]>> {
+        self.hit_test_regions.as_ref()
     }
 
     /// How much of the GPU's memory clients' shared images may take from
@@ -406,6 +429,7 @@ impl<R: DirectRenderer> Display<R> {
                         Err(CopyFailure::Unsupported) => None,
                         Err(CopyFailure::NotDrawn) => {
                             self.embedded = frame.embedded;
+                            self.update_hit_test();
                             return true;
                         }
                     };
@@ -414,6 +438,7 @@ impl<R: DirectRenderer> Display<R> {
                     }
                 }
                 self.embedded = frame.embedded;
+                self.update_hit_test();
                 // Each client's frame that was in what was drawn, with
                 // the client's "frame submitted" of the same token: how
                 // long a frame takes to the screen.
@@ -443,6 +468,23 @@ impl<R: DirectRenderer> Display<R> {
 
     pub fn renderer_mut(&mut self) -> &mut R {
         &mut self.renderer
+    }
+
+    fn update_hit_test(&mut self) {
+        let (regions, hit_test_embedded) =
+            HitTestAggregator::aggregate(&self.surfaces, self.root_frame_sink);
+        self.embedded.extend(hit_test_embedded);
+        let changed = self
+            .hit_test_regions
+            .as_deref()
+            .is_none_or(|prev| prev != regions.as_slice());
+        if changed {
+            let shared: Arc<[AggregatedHitTestRegion]> = Arc::from(regions);
+            if let Some(observer) = &self.hit_test_observer {
+                observer(Arc::clone(&shared));
+            }
+            self.hit_test_regions = Some(shared);
+        }
     }
 }
 
@@ -570,6 +612,7 @@ mod tests {
                     material: Material::SolidColor { color },
                 }],
             }],
+            hit_test: None,
         }
     }
 
@@ -1012,5 +1055,93 @@ mod tests {
         display.create_shared_image(ROOT, Mailbox(3), PIXEL, &[0; 4]);
         assert_eq!(display.shared_image_count(ROOT), 3);
         assert_eq!(display.renderer().made.len(), 7);
+    }
+
+    #[test]
+    fn hit_test_observer_fires_only_on_change_and_tracks_opacity_zero_children() {
+        use gfx::Transform;
+        use protocol::viz::{
+            EmbedToken, HitTestFlags, HitTestRegion, HitTestRegionList, SurfaceId,
+        };
+
+        let child = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let grandchild = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let child_sid = SurfaceId {
+            frame_sink_id: child,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0x11; 16]),
+            },
+        };
+        let grandchild_sid = SurfaceId {
+            frame_sink_id: grandchild,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0x22; 16]),
+            },
+        };
+
+        let snapshots: Arc<Mutex<Vec<Arc<[AggregatedHitTestRegion]>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&snapshots);
+        let mut display = Display::new(Images::default(), ROOT);
+        display.set_hit_test_observer(Arc::new(move |regions| {
+            seen.lock().unwrap().push(regions);
+        }));
+        display.add_frame_sink(child);
+        display.add_frame_sink(grandchild);
+        display.register_frame_sink_hierarchy(ROOT, child);
+        display.register_frame_sink_hierarchy(child, grandchild);
+
+        // Root references `child` ONLY in hit_test (simulating opacity: 0), not in quads.
+        let mut root_frame = frame(Color::WHITE);
+        root_frame.hit_test = Some(Box::new(HitTestRegionList {
+            flags: HitTestFlags::MINE,
+            bounds: RectF::new(0.0, 0.0, 200.0, 200.0),
+            regions: vec![HitTestRegion {
+                surface_id: child_sid,
+                fallback: None,
+                flags: HitTestFlags::CHILD_SURFACE,
+                rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                transform: Transform::translate(10.0, 20.0),
+            }],
+        }));
+        display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), root_frame.clone());
+        assert!(display.draw_and_swap());
+        assert_eq!(snapshots.lock().unwrap().len(), 1);
+        assert_eq!(display.hit_test_regions().unwrap().len(), 2);
+
+        // Redrawing with an identical frame does NOT notify observer again.
+        display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), root_frame);
+        assert!(display.draw_and_swap());
+        assert_eq!(snapshots.lock().unwrap().len(), 1);
+
+        // Submitting a new frame from the opacity: 0 child (embedding grandchild)
+        // marks display needs_draw and pushes the updated snapshot.
+        let mut child_frame = frame(Color::WHITE);
+        child_frame.hit_test = Some(Box::new(HitTestRegionList {
+            flags: HitTestFlags::MINE,
+            bounds: RectF::new(0.0, 0.0, 100.0, 100.0),
+            regions: vec![HitTestRegion {
+                surface_id: grandchild_sid,
+                fallback: None,
+                flags: HitTestFlags::CHILD_SURFACE,
+                rect: RectF::new(0.0, 0.0, 40.0, 40.0),
+                transform: Transform::translate(5.0, 5.0),
+            }],
+        }));
+        display.submit_compositor_frame(child, child_sid.local_surface_id, child_frame);
+        assert!(display.needs_draw());
+        assert!(display.draw_and_swap());
+        assert_eq!(snapshots.lock().unwrap().len(), 2);
+        assert_eq!(display.hit_test_regions().unwrap().len(), 3);
     }
 }

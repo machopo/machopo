@@ -1296,6 +1296,10 @@ impl FrameView {
             trace_event::trace_event!("paint::frame_attribution_region"),
             || paint::frame_attribution_region(&artifact, pre, &layers),
         );
+        let remote_ask = trace_event::in_scope(
+            trace_event::trace_event!("paint::remote_frame_hit_test_ask"),
+            || paint::remote_frame_hit_test_ask(fragment, &artifact, pre, &layers),
+        );
         let sticky_boxes = self.sticky_boxes();
         let (painted_layers, mut property_trees) = trace_event::in_scope(
             trace_event::trace_event!("PaintArtifactCompositor::Update"),
@@ -1307,6 +1311,7 @@ impl FrameView {
                     &layers,
                     &region,
                     &attribution,
+                    &remote_ask,
                     &sticky_boxes,
                     self.is_main_frame,
                     &|canvas| self.canvases.get(&canvas).cloned(),

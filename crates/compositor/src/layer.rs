@@ -167,4 +167,12 @@ pub struct SurfaceLayer {
     pub background_color: Color,
     /// Where the layer is: its nodes in the host's property trees.
     pub properties: LayerProperties,
+    /// Whether pointer/wheel hit testing may enter this child surface (false
+    /// for `pointer-events: none` or inside a `pointer-events: none` local
+    /// iframe).
+    pub hit_testable: bool,
+    /// Whether hit testing over this surface must ask the parent renderer for
+    /// an exact hit test (rounded / `clip-path` / non-axis-aligned clip, or a
+    /// hittable overlay painted after the surface).
+    pub hit_test_ask: bool,
 }

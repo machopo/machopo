@@ -363,6 +363,7 @@ fn frame_sink_msg(role: &str) -> CompositorFrameSinkMsg {
                     material,
                 }],
             }],
+            hit_test: None,
         },
     }
 }

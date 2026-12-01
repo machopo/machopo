@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use protocol::viz::{CompositorFrameSinkMsg, DisplayMsg, FrameSinkId, VizMsg};
 
-use crate::{BeginFrameSource, DirectRenderer, Display};
+use crate::{BeginFrameSource, DirectRenderer, Display, HitTestObserver};
 
 /// How often `BeginFrame`s go out: 60 per second, the display rate we
 /// assume (there is no vsync signal to follow yet).
@@ -36,8 +36,33 @@ fn after(instant: Instant, by: Duration) -> Instant {
 pub fn spawn_viz_compositor_thread<R, F>(
     rx: Receiver<VizMsg>,
     root_frame_sink: FrameSinkId,
+    begin_frames: BeginFrameSource,
+    shared_image_limits: protocol::viz::SharedImageLimits,
+    make_renderer: F,
+) -> std::io::Result<JoinHandle<()>>
+where
+    R: DirectRenderer,
+    F: FnOnce() -> Result<R, String> + Send + 'static,
+{
+    spawn_viz_compositor_thread_with_hit_test(
+        rx,
+        root_frame_sink,
+        begin_frames,
+        shared_image_limits,
+        None,
+        make_renderer,
+    )
+}
+
+/// Like [`spawn_viz_compositor_thread`], also notifying `hit_test_observer`
+/// whenever [`Display::draw_and_swap`] emits a changed aggregated hit-test
+/// snapshot.
+pub fn spawn_viz_compositor_thread_with_hit_test<R, F>(
+    rx: Receiver<VizMsg>,
+    root_frame_sink: FrameSinkId,
     mut begin_frames: BeginFrameSource,
     shared_image_limits: protocol::viz::SharedImageLimits,
+    hit_test_observer: Option<HitTestObserver>,
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
 where
@@ -56,6 +81,9 @@ where
             };
             let mut display = Display::new(renderer, root_frame_sink);
             display.set_shared_image_limits(shared_image_limits);
+            if let Some(observer) = hit_test_observer {
+                display.set_hit_test_observer(observer);
+            }
             // The clients, for what Viz tells each besides its
             // `BeginFrame`s.
             let mut clients: std::collections::HashMap<
@@ -518,6 +546,7 @@ mod tests {
                 shared_quad_state_list: vec![SharedQuadState::default()],
                 quad_list: Vec::new(),
             }],
+            hit_test: None,
         };
         tx.send(VizMsg::FrameSink(
             root,
@@ -584,6 +613,7 @@ mod tests {
                             shared_quad_state_list: vec![SharedQuadState::default()],
                             quad_list: Vec::new(),
                         }],
+                        hit_test: None,
                     },
                 },
             ))

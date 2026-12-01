@@ -7,8 +7,9 @@ use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
 use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
-    FilterOperation, LocalSurfaceId, Material, RenderPassId, ResourceFormat, ResourceId,
-    SharedQuadState, TransferableResource,
+    FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
+    MAX_HIT_TEST_REGIONS, Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState,
+    TransferableResource,
 };
 use raster::PlaybackParams;
 
@@ -1688,6 +1689,7 @@ impl LayerTreeHostImpl {
             &mut resources,
         );
         let PassQuads { quads, states } = root;
+        let hit_test = Self::build_hit_test_data(tree, viewport, scroll, &offsets);
         // What changed since the last frame drawn, where it is drawn now;
         // everything if anything moved.
         let drawn_at = (scroll, offsets);
@@ -1724,6 +1726,7 @@ impl LayerTreeHostImpl {
             },
             resource_list: resources,
             render_pass_list: passes,
+            hit_test,
         };
         // What Viz takes: a frame that can't be right is the renderer's bad
         // message, which ends it. Only the browser's own UI embeds others'
@@ -1734,6 +1737,127 @@ impl LayerTreeHostImpl {
             "a quad or clip nowhere: {frame:?}"
         );
         Some(frame)
+    }
+
+    /// Builds a physical-pixel [`HitTestRegionList`] directly from `tree` and
+    /// live scroll/sticky `offsets` (`cc::LayerTreeHostImpl::BuildHitTestData`).
+    ///
+    /// Iterates `tree.layers` rather than rendered quads so `opacity: 0` child
+    /// surfaces remain hit-testable, in reverse paint order (topmost first).
+    /// Returns `None` when the tree has no visible hittable child surfaces.
+    fn build_hit_test_data(
+        tree: &LayerTreeImpl,
+        viewport: RectF,
+        scroll: PointF,
+        offsets: &ScrollOffsets,
+    ) -> Option<Box<HitTestRegionList>> {
+        let scale = tree.device_scale_factor;
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let mut regions = Vec::new();
+        for layer in tree.layers.iter().rev() {
+            let LayerImpl::Surface(surface) = layer else {
+                continue;
+            };
+            if !surface.hit_testable {
+                continue;
+            }
+            if regions.len() >= MAX_HIT_TEST_REGIONS {
+                break;
+            }
+            let contents_scale = layer.contents_scale(scale);
+            let to_document = Self::content_to_document(
+                tree,
+                offsets,
+                &surface.properties,
+                scroll,
+                contents_scale,
+            );
+            let to_surface = Transform::translate(-scroll.x, -scroll.y).then(&to_document);
+            if !to_surface.0.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let Some(from_surface) = to_surface.inverse() else {
+                continue;
+            };
+            let size = SizeF::new(surface.bounds.width * scale, surface.bounds.height * scale);
+            let mut rect = if to_surface.as_translation().is_some() {
+                RectF::new(0.0, 0.0, size.width.round(), size.height.round())
+            } else {
+                RectF::from_size(size)
+            };
+            if rect.is_empty() {
+                continue;
+            }
+            // Clip to the parent surface's viewport in child physical space.
+            rect = rect.intersect(&map_rect(&from_surface, viewport));
+            if rect.is_empty() {
+                continue;
+            }
+            // Intersect with every ancestor clip node along the layer's clip chain.
+            // Mapping each clip into child physical space preserves the child's
+            // (0, 0) origin even when the top or left side is clipped away.
+            let clip_shift = if surface.properties.fixed {
+                PointF::new(0.0, 0.0)
+            } else {
+                PointF::new(-scroll.x, -scroll.y)
+            };
+            let mut clip_id = surface.properties.clip;
+            while clip_id != ClipNodeId(0) {
+                let Some(node) = tree.property_trees.clip.get(clip_id.0) else {
+                    break;
+                };
+                if let Some(clip_rect_css) = node.rect {
+                    let clip_to_doc = tree.property_trees.to_document(node.transform, offsets);
+                    let clip_to_surface = match clip_to_doc.as_translation() {
+                        Some(at) => Transform::translate(
+                            (at.x * scale).round() + clip_shift.x,
+                            (at.y * scale).round() + clip_shift.y,
+                        )
+                        .then(&Transform::scale(scale, scale)),
+                        None => Transform::translate(clip_shift.x, clip_shift.y)
+                            .then(&Transform::scale(scale, scale))
+                            .then(&clip_to_doc),
+                    };
+                    let clip_to_child = from_surface.then(&clip_to_surface);
+                    rect = rect.intersect(&map_rect(&clip_to_child, clip_rect_css));
+                    if rect.is_empty() {
+                        break;
+                    }
+                }
+                match node.parent {
+                    Some(parent) => clip_id = parent,
+                    None => break,
+                }
+            }
+            if rect.is_empty()
+                || !rect.x.is_finite()
+                || !rect.y.is_finite()
+                || !rect.width.is_finite()
+                || !rect.height.is_finite()
+            {
+                continue;
+            }
+            let mut flags = HitTestFlags::CHILD_SURFACE;
+            if surface.hit_test_ask {
+                flags = flags.union(HitTestFlags::ASK);
+            }
+            regions.push(HitTestRegion {
+                surface_id: surface.surface_id,
+                fallback: surface.fallback_surface_id,
+                flags,
+                rect,
+                transform: to_surface,
+            });
+        }
+        (!regions.is_empty()).then(|| {
+            Box::new(HitTestRegionList {
+                flags: HitTestFlags::MINE,
+                bounds: viewport,
+                regions,
+            })
+        })
     }
 }
 
@@ -3024,6 +3148,7 @@ mod tests {
                 shared_quad_state_list: states,
                 quad_list: quads,
             }],
+            hit_test: None,
         };
         assert_eq!(frame.check(false), Ok(()));
 
@@ -4666,6 +4791,8 @@ mod tests {
             fallback_surface_id: None,
             background_color: Color::WHITE,
             properties: Default::default(),
+            hit_testable: true,
+            hit_test_ask: false,
         };
         host.set_layers(
             [Layer::from(root), Layer::from(surface), Layer::from(popup)],
@@ -4730,6 +4857,8 @@ mod tests {
                 origin: gfx::PointF::new(0.0, 20.0),
                 ..Default::default()
             },
+            hit_testable: true,
+            hit_test_ask: false,
         };
         host.set_layers(
             [Layer::from(root), Layer::from(layer)],
@@ -4809,6 +4938,8 @@ mod tests {
                 clip,
                 ..Default::default()
             },
+            hit_testable: true,
+            hit_test_ask: false,
         };
         host.set_layers([Layer::from(root), Layer::from(surface)], trees);
         host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
@@ -4877,6 +5008,8 @@ mod tests {
                 origin: gfx::PointF::new(10.0, 50.0),
                 ..Default::default()
             },
+            hit_testable: true,
+            hit_test_ask: false,
         };
         host.set_layers(
             [Layer::from(make_surface(first_id))],
@@ -6482,5 +6615,266 @@ mod tests {
         super::fit_to_limits(&mut passes);
         assert_eq!(passes[0].quad_list.len(), 10);
         assert_eq!(passes[1].quad_list.len(), MAX_QUADS - 10);
+    }
+
+    #[test]
+    fn hit_test_data_omitted_without_hittable_surfaces_and_includes_opacity_zero() {
+        use gfx::{PointF, Transform};
+        use protocol::viz::{EmbedToken, FrameSinkId, HitTestFlags, SurfaceId};
+
+        use crate::{EffectNode, EffectNodeId, Layer, SurfaceLayer, TransformNodeId};
+
+        let (mut host, frames) = host();
+        let mut page = DisplayItemList::new();
+        dots(&mut page, 100.0, 100.0);
+        page.finalize();
+        let root = PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 100.0),
+            display_list: Arc::new(page),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        };
+        host.set_layers([Layer::from(root.clone())], PropertyTrees::default());
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
+        host.composite();
+        assert!(
+            frames.lock().unwrap()[0].hit_test.is_none(),
+            "frames with no surface layers omit hit_test"
+        );
+
+        let make_sid = |client_id: u32, tok: u8| SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([tok; 16]),
+            },
+        };
+        let zero_opacity_sid = make_sid(2, 0x11);
+        let fallback_sid = make_sid(3, 0x22);
+        let non_hittable_sid = make_sid(4, 0x33);
+        let top_ask_sid = make_sid(5, 0x44);
+        let singular_sid = make_sid(6, 0x55);
+
+        let mut trees = PropertyTrees::default();
+        let zero_effect = EffectNodeId(trees.effect.len());
+        trees.effect.push(EffectNode {
+            parent: Some(EffectNodeId(0)),
+            transform: TransformNodeId(0),
+            clip: ClipNodeId(0),
+            opacity: 0.0,
+            filter: None,
+            render_surface_reason: None,
+        });
+        let singular_tx = TransformNodeId(trees.transform.len());
+        trees.transform.push(crate::TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::scale(0.0, 1.0),
+            scroll: None,
+            sticky: None,
+        });
+
+        let zero_layer = SurfaceLayer {
+            id: LayerId(2),
+            bounds: SizeF::new(50.0, 40.0),
+            surface_id: zero_opacity_sid,
+            fallback_surface_id: Some(fallback_sid),
+            background_color: Color::TRANSPARENT,
+            properties: LayerProperties {
+                origin: PointF::new(10.0, 20.0),
+                effect: zero_effect,
+                ..Default::default()
+            },
+            hit_testable: true,
+            hit_test_ask: false,
+        };
+        let non_hittable_layer = SurfaceLayer {
+            id: LayerId(3),
+            bounds: SizeF::new(50.0, 40.0),
+            surface_id: non_hittable_sid,
+            fallback_surface_id: None,
+            background_color: Color::TRANSPARENT,
+            properties: Default::default(),
+            hit_testable: false,
+            hit_test_ask: true,
+        };
+        let singular_layer = SurfaceLayer {
+            id: LayerId(4),
+            bounds: SizeF::new(50.0, 40.0),
+            surface_id: singular_sid,
+            fallback_surface_id: None,
+            background_color: Color::TRANSPARENT,
+            properties: LayerProperties {
+                transform: singular_tx,
+                ..Default::default()
+            },
+            hit_testable: true,
+            hit_test_ask: false,
+        };
+        let top_layer = SurfaceLayer {
+            id: LayerId(5),
+            bounds: SizeF::new(30.0, 20.0),
+            surface_id: top_ask_sid,
+            fallback_surface_id: None,
+            background_color: Color::TRANSPARENT,
+            properties: LayerProperties {
+                origin: PointF::new(5.0, 15.0),
+                ..Default::default()
+            },
+            hit_testable: true,
+            hit_test_ask: true,
+        };
+        host.set_layers(
+            [
+                Layer::from(root),
+                Layer::from(zero_layer),
+                Layer::from(non_hittable_layer),
+                Layer::from(singular_layer),
+                Layer::from(top_layer),
+            ],
+            trees,
+        );
+        host.composite();
+
+        let frames = frames.lock().unwrap();
+        let frame = frames.last().unwrap();
+        // `opacity: 0` surface is skipped from drawn quads, yet present in hit_test;
+        // `pointer-events: none` (`non_hittable_sid`) is drawn, yet omitted from hit_test.
+        let drawn_surfaces: Vec<_> = frame.embedded_surfaces().collect();
+        assert_eq!(drawn_surfaces, vec![top_ask_sid, non_hittable_sid]);
+
+        let list = frame.hit_test.as_ref().expect("hit_test present");
+        assert_eq!(list.flags, HitTestFlags::MINE);
+        assert_eq!(list.bounds, RectF::new(0.0, 0.0, 200.0, 200.0));
+        // Front-to-back order: top_ask_sid first, then opacity: 0 zero_opacity_sid.
+        assert_eq!(list.regions.len(), 2);
+        assert_eq!(list.regions[0].surface_id, top_ask_sid);
+        assert_eq!(
+            list.regions[0].flags,
+            HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK)
+        );
+        assert_eq!(list.regions[0].rect, RectF::new(0.0, 0.0, 60.0, 40.0));
+        assert_eq!(list.regions[0].transform, Transform::translate(10.0, 30.0));
+
+        assert_eq!(list.regions[1].surface_id, zero_opacity_sid);
+        assert_eq!(list.regions[1].fallback, Some(fallback_sid));
+        assert_eq!(list.regions[1].flags, HitTestFlags::CHILD_SURFACE);
+        assert_eq!(list.regions[1].rect, RectF::new(0.0, 0.0, 100.0, 80.0));
+        assert_eq!(list.regions[1].transform, Transform::translate(20.0, 40.0));
+    }
+
+    #[test]
+    fn hit_test_data_tracks_live_scroll_top_left_clip_and_transform() {
+        use gfx::{PointF, Transform};
+        use protocol::viz::{EmbedToken, FrameSinkId, SurfaceId};
+
+        use crate::{
+            ClipNode, ElementId, Layer, ScrollNode, ScrollOffsets, ScrollTreeNode, SurfaceLayer,
+            TransformNode, TransformNodeId,
+        };
+
+        let (mut host, frames) = host();
+        let sid = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 9,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0x77; 16]),
+            },
+        };
+        let scroller_el = ElementId(42);
+        let mut trees = PropertyTrees::default();
+        let clip_id = ClipNodeId(trees.clip.len());
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(0),
+            rect: Some(RectF::new(10.0, 20.0, 100.0, 100.0)),
+            radii: [SizeF::new(0.0, 0.0); 4],
+            paths: None,
+        });
+        let scroll_tx = TransformNodeId(trees.transform.len());
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::IDENTITY,
+            scroll: Some(scroller_el),
+            sticky: None,
+        });
+        trees.scroll.push(ScrollTreeNode {
+            parent: None,
+            element: scroller_el,
+            scroller: ScrollNode {
+                container_bounds: SizeF::new(100.0, 100.0),
+                bounds: SizeF::new(100.0, 400.0),
+                user_scrollable_horizontal: false,
+                user_scrollable_vertical: true,
+            },
+            transform: TransformNodeId(0),
+            border_box: RectF::new(10.0, 20.0, 100.0, 100.0),
+            clip: ClipNodeId(0),
+            scroll_translation: scroll_tx,
+            main_thread_scroll_hit_test_region: Arc::from([]),
+            wheel_event_handler_region: Arc::from([]),
+        });
+        let surface = SurfaceLayer {
+            id: LayerId(2),
+            bounds: SizeF::new(100.0, 100.0),
+            surface_id: sid,
+            fallback_surface_id: None,
+            background_color: Color::TRANSPARENT,
+            properties: LayerProperties {
+                transform: scroll_tx,
+                clip: clip_id,
+                origin: PointF::new(10.0, 20.0),
+                ..Default::default()
+            },
+            hit_testable: true,
+            hit_test_ask: false,
+        };
+        host.set_layers([Layer::from(surface)], trees);
+        host.set_viewport_scroll_node(Some(ScrollNode {
+            container_bounds: SizeF::new(200.0, 200.0),
+            bounds: SizeF::new(200.0, 600.0),
+            user_scrollable_horizontal: false,
+            user_scrollable_vertical: true,
+        }));
+        host.set_scroll_offsets(ScrollOffsets::from([(scroller_el, PointF::new(0.0, 15.0))]));
+        host.set_viewport_rect_and_scale(Size::new(400, 400), 2.0, LocalSurfaceId::default());
+        host.set_root_scroll_offset(PointF::new(0.0, 5.0));
+        host.composite();
+
+        let frames = frames.lock().unwrap();
+        let list = frames.last().unwrap().hit_test.as_ref().expect("hit_test");
+        assert_eq!(list.regions.len(), 1);
+        let region = list.regions[0];
+        // Child origin in parent surface space: x = 10*2 = 20, y = (20 - 15 - 5)*2 = 0.
+        assert_eq!(region.transform, Transform::translate(20.0, 0.0));
+        // Top 15 CSS px (= 30 physical px) are clipped off by the container clip,
+        // preserving the child's (0, 0) origin while clipping rect.y to 30.
+        assert_eq!(region.rect, RectF::new(0.0, 30.0, 200.0, 170.0));
+        // Container top is at (20 - 5)*2 = 30 physical px; click at screen y = 40
+        // lands at child physical y = 40 (inside visible rect [30, 200)).
+        let child_pt = region
+            .transform
+            .inverse()
+            .unwrap()
+            .map_point(PointF::new(50.0, 40.0));
+        assert_eq!(child_pt, PointF::new(30.0, 40.0));
+        assert!(region.rect.contains(child_pt));
+        // Click above container top (screen y = 20) lands at child y = 20 < 30 -> missed.
+        let clipped_pt = region
+            .transform
+            .inverse()
+            .unwrap()
+            .map_point(PointF::new(50.0, 20.0));
+        assert!(!region.rect.contains(clipped_pt));
     }
 }
