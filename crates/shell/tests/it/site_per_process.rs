@@ -5279,7 +5279,9 @@ fn oopif_post_message_multi_process() {
 /// A frame navigates its sibling of another process by setting its
 /// window's `location` (the sibling's document comes to the frame's own
 /// process, as it is of its site, and the window the frame held is that
-/// document's), then the top-level frame by `window.open` with `_top`.
+/// document's), then the top-level frame by `window.open` with `_top`
+/// (once each report it makes has been answered: a request made as its
+/// page is navigated away may never leave).
 fn run_oopif_remote_navigation(launcher: RendererLauncher) {
     let one = "<!doctype html><title>one</title><script>\
                const step = (ready, act) => { let ok = false; try { ok = !!ready(); } catch (e) {} \
@@ -5287,10 +5289,12 @@ fn run_oopif_remote_navigation(launcher: RendererLauncher) {
                step(() => parent.length === 2, () => { \
                  const held = parent[1]; held.location = location.origin + '/landed'; \
                  step(() => held.document.title === 'landed', () => { \
-                   new Image().src = '/report?one=' + encodeURIComponent([held === parent[1], \
-                     held === parent.two, held.location.pathname, parent.length].join()); \
-                   const opened = open(location.origin + '/final', '_top'); \
-                   new Image().src = '/report?opened=' + (opened === top); }); });</script>";
+                   const told = (what, then) => { const image = new Image(); \
+                     image.onload = image.onerror = then; image.src = '/report?' + what; }; \
+                   told('one=' + encodeURIComponent([held === parent[1], \
+                     held === parent.two, held.location.pathname, parent.length].join()), \
+                     () => told('opened=' + (open('', '_top') === top), \
+                       () => open(location.origin + '/final', '_top'))); }); });</script>";
     let srv = server(&[
         ("/one", Route::ok("text/html", one)),
         (
@@ -5487,7 +5491,7 @@ fn reported(srv: &TestServer, who: &str) -> Option<String> {
 
 /// The page that opened a window goes to another site: to the window it is
 /// the same `opener`, of another origin now, and a message to it reaches
-/// the page it went to.
+/// the page it went to, which answers the popup as the message's source.
 fn run_oopif_opener_that_leaves_stays_the_opener(launcher: RendererLauncher) {
     let srv = server(&[
         (
@@ -5525,9 +5529,11 @@ fn run_oopif_opener_that_leaves_stays_the_opener(launcher: RendererLauncher) {
                 "text/html",
                 format!(
                     "<!doctype html><title>away</title><script>{SAY} \
-                     addEventListener('message', e => {{ say('away', [e.data, String(opener)].join()); \
-                       for (const frame of [e.source].filter(Boolean)) frame.postMessage('in', '*'); \
-                     }});</script>"
+                     let said = false; \
+                     addEventListener('message', e => {{ if (said) return; said = true; \
+                       say('away', [e.data, String(opener), e.source !== null, e.source.closed, \
+                         refused(() => e.source.document)].join()); \
+                       e.source.postMessage('in', '*'); }});</script>"
                 ),
             ),
         ),
@@ -5535,8 +5541,17 @@ fn run_oopif_opener_that_leaves_stays_the_opener(launcher: RendererLauncher) {
     let away = srv.url_for_host("b.test", "/away");
     let mut h = Harness::start(launcher);
     h.view.navigate(&srv.url_for_host("a.test", "/"));
-    h.until(|_| reported(&srv, "away").is_some());
-    assert_eq!(reported(&srv, "away").as_deref(), Some("knock%2Cnull"));
+    h.until(|_| reported(&srv, "away").is_some() && reported(&srv, "popup").is_some());
+    // The page it went to never heard of the popup: its process is told of
+    // it as the popup's message comes, and answers its source.
+    assert_eq!(
+        reported(&srv, "away").as_deref(),
+        Some("knock%2Cnull%2Ctrue%2Cfalse%2CSecurityError")
+    );
+    assert_eq!(
+        reported(&srv, "popup").as_deref(),
+        Some("in%2Ctrue%2Cfalse%2CSecurityError%2C0")
+    );
     {
         let opener = h.view.contents(TabId(0)).unwrap();
         let popup = h.view.contents(TabId(1)).unwrap();
@@ -5972,4 +5987,434 @@ fn oopif_popup_taken_to_about_blank_keeps_its_opener_in_process() {
 #[test]
 fn oopif_popup_taken_to_about_blank_keeps_its_opener_multi_process() {
     run_oopif_popup_taken_to_about_blank_keeps_its_opener(multi_process());
+}
+
+/// A window that went to another site posts to a frame of a third site
+/// inside the page that opened it: that frame's process, which never had
+/// the window, has it as the message's source (and the page as the
+/// window's opener), and answers it.
+fn run_oopif_popup_posts_to_a_frame_of_its_opener(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} \
+                     const frame = document.createElement('iframe'); \
+                     frame.src = other('c.test') + '/inner'; \
+                     frame.onload = () => open('/popup', 'pop'); \
+                     document.documentElement.appendChild(frame);</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/inner",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>inner</title><script>{SAY} \
+                     addEventListener('message', e => {{ \
+                       say('inner', [e.data, e.source !== null, e.source.closed, \
+                         e.source.opener === parent, e.origin === other('b.test')].join()); \
+                       e.source.postMessage('answer', '*'); }});</script>"
+                ),
+            ),
+        ),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script>{SAY} \
+                     addEventListener('message', e => say('landed', [e.data, \
+                       e.source === opener[0], e.origin === other('c.test')].join())); \
+                     opener[0].postMessage('question', '*');</script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "inner").is_some() && reported(&srv, "landed").is_some());
+    assert_eq!(
+        reported(&srv, "inner").as_deref(),
+        Some("question%2Ctrue%2Cfalse%2Ctrue%2Ctrue")
+    );
+    assert_eq!(
+        reported(&srv, "landed").as_deref(),
+        Some("answer%2Ctrue%2Ctrue")
+    );
+    h.shutdown();
+}
+
+#[test]
+fn oopif_popup_posts_to_a_frame_of_its_opener_in_process() {
+    run_oopif_popup_posts_to_a_frame_of_its_opener(in_process());
+}
+
+#[test]
+fn oopif_popup_posts_to_a_frame_of_its_opener_multi_process() {
+    run_oopif_popup_posts_to_a_frame_of_its_opener(multi_process());
+}
+
+/// A window at another site may not close the page that opened it once
+/// that page has more than one entry of history (which its process hears
+/// of as the page makes the entry, the window's proxy long made); the page
+/// closes the window it opened, whatever that window's history, sees it
+/// closed at once, and its tab goes.
+fn run_oopif_script_closes_a_window_of_another_process(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} const w = open('/popup', 'pop'); \
+                     addEventListener('message', e => {{ \
+                       if (e.data === 'landed') {{ history.pushState(0, '', '#two'); \
+                         w.postMessage('try', '*'); }} \
+                       else {{ say('refused', e.data); w.close(); say('closing', w.closed); }} \
+                     }});</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script>{SAY} \
+                     history.pushState(0, '', '#more'); history.pushState(0, '', '#still'); \
+                     addEventListener('message', () => {{ \
+                       opener.close(); opener.postMessage(String(opener.closed), '*'); }}); \
+                     opener.postMessage('landed', '*');</script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|view| {
+        reported(&srv, "refused").is_some()
+            && reported(&srv, "closing").is_some()
+            && view.tab_count() == 1
+    });
+    assert_eq!(reported(&srv, "refused").as_deref(), Some("false"));
+    assert_eq!(reported(&srv, "closing").as_deref(), Some("true"));
+    assert!(h.view.contents(TabId(0)).is_some());
+    h.shutdown();
+}
+
+#[test]
+fn oopif_script_closes_a_window_of_another_process_in_process() {
+    run_oopif_script_closes_a_window_of_another_process(in_process());
+}
+
+#[test]
+fn oopif_script_closes_a_window_of_another_process_multi_process() {
+    run_oopif_script_closes_a_window_of_another_process(multi_process());
+}
+
+/// A window script opened closes itself at another site, whatever its
+/// history (each goes on to another document there first, a new entry the
+/// browser tells its process of): its new process is told script opened
+/// it. Two of them, one after the other: the first starts that process
+/// and stays, the second comes to it running and closes itself.
+fn run_oopif_popup_at_another_site_closes_itself(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><iframe name=keeper></iframe><script>{SAY} \
+                     const one = open('/popup?one', 'one'); \
+                     addEventListener('message', e => {{ \
+                       open('/popup?two', 'two'); }});</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     addEventListener('load', () => setTimeout(() => {{ \
+                       location = other('b.test') + '/landed' + location.search; }}));</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script>{SAY} \
+                     const who = location.search.slice(1, 4); \
+                     if (!location.search.endsWith('again')) {{ \
+                       addEventListener('load', () => setTimeout(() => {{ \
+                         location = location.href + '&again'; }})); \
+                     }} else {{ \
+                       if (who === 'one') {{ say('landedone', history.length > 1); \
+                         opener.postMessage('next', '*'); \
+                       }} else if (history.length > 1) close(); }}</script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    // The second is seen open, at the other site, then gone (it reports
+    // nothing: a request made as its page closes may never leave).
+    let landed_two = srv.url_for_host("b.test", "/landed?two&again");
+    let seen = std::cell::Cell::new(false);
+    h.until(|view| {
+        if view
+            .contents(TabId(2))
+            .is_some_and(|two| two.last_committed_url() == Some(landed_two.as_str()))
+        {
+            seen.set(true);
+        }
+        seen.get() && view.tab_count() == 2
+    });
+    assert_eq!(reported(&srv, "landedone").as_deref(), Some("true"));
+    // The first stays (it keeps the process running for the second).
+    assert!(h.view.contents(TabId(1)).is_some());
+    assert!(h.view.contents(TabId(2)).is_none());
+    h.shutdown();
+}
+
+#[test]
+fn oopif_popup_at_another_site_closes_itself_in_process() {
+    run_oopif_popup_at_another_site_closes_itself(in_process());
+}
+
+#[test]
+fn oopif_popup_at_another_site_closes_itself_multi_process() {
+    run_oopif_popup_at_another_site_closes_itself(multi_process());
+}
+
+/// A window at another site disowns its opener: the page that opened it
+/// reads null of its `opener` too, and the window's next document, at a
+/// third site, has none.
+fn run_oopif_popup_disowns_its_opener(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} const w = open('/popup', 'pop'); \
+                     addEventListener('message', () => {{ say('before', w.opener === window); \
+                       step(() => w.opener === null, () => say('after', [String(w.opener), \
+                         w.closed].join())); }});</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script>{SAY} \
+                     opener.postMessage('landed', '*'); \
+                     setTimeout(() => {{ opener = null; \
+                       setTimeout(() => {{ location = other('c.test') + '/third'; }}, 100); }}, 100);\
+                     </script>"
+                ),
+            ),
+        ),
+        (
+            "/third",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>third</title><script>{SAY} \
+                     say('third', String(opener));</script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| {
+        ["before", "after", "third"]
+            .iter()
+            .all(|who| reported(&srv, who).is_some())
+    });
+    assert_eq!(reported(&srv, "before").as_deref(), Some("true"));
+    assert_eq!(reported(&srv, "after").as_deref(), Some("null%2Cfalse"));
+    assert_eq!(reported(&srv, "third").as_deref(), Some("null"));
+    h.shutdown();
+}
+
+#[test]
+fn oopif_popup_disowns_its_opener_in_process() {
+    run_oopif_popup_disowns_its_opener(in_process());
+}
+
+#[test]
+fn oopif_popup_disowns_its_opener_multi_process() {
+    run_oopif_popup_disowns_its_opener(multi_process());
+}
+
+/// A window at another site can't bring the page that opened it to the
+/// front; the page brings the window it opened to the front.
+fn run_oopif_opener_brings_its_popup_to_the_front(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>top</title><script>const w = open('/popup', 'pop'); \
+                 document.addEventListener('visibilitychange', () => { \
+                   if (!document.hidden) w.focus(); });</script>",
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script>{SAY} let count = 0; \
+                     setInterval(() => {{ opener.focus(); say('tick' + count++, 1); }}, 20);\
+                     </script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    // The popup shows, and stays shown as it asks for its opener's focus.
+    h.until(|_| reported(&srv, "tick5").is_some());
+    let popup = h.view.active_tab_index();
+    assert_eq!(h.view.web_contents().tab(), TabId(1));
+    // The page shown again asks for its popup's.
+    assert!(h.view.activate(TabId(0)));
+    assert_ne!(h.view.active_tab_index(), popup);
+    h.until(|view| view.active_tab_index() == popup);
+    assert_eq!(h.view.web_contents().tab(), TabId(1));
+    h.shutdown();
+}
+
+#[test]
+fn oopif_opener_brings_its_popup_to_the_front_in_process() {
+    run_oopif_opener_brings_its_popup_to_the_front(in_process());
+}
+
+#[test]
+fn oopif_opener_brings_its_popup_to_the_front_multi_process() {
+    run_oopif_opener_brings_its_popup_to_the_front(multi_process());
+}
+
+/// The page that opened a window, now at another site, finds it again by
+/// its name: no new window opens, and a URL given navigates it.
+fn run_oopif_popup_at_another_site_is_found_by_its_name(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} const w = open('/popup', 'pop'); \
+                     addEventListener('message', e => {{ \
+                       if (e.data === 'landed') {{ \
+                         say('found', [open('', 'pop') === w, \
+                           open(other('c.test') + '/third', 'pop') === w].join()); \
+                       }} else say('third', [e.source === w, w.closed].join()); }});</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>landed</title><script>\
+                 opener.postMessage('landed', '*');</script>",
+            ),
+        ),
+        (
+            "/third",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>third</title><script>\
+                 opener.postMessage('third', '*');</script>",
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "found").is_some() && reported(&srv, "third").is_some());
+    assert_eq!(reported(&srv, "found").as_deref(), Some("true%2Ctrue"));
+    assert_eq!(reported(&srv, "third").as_deref(), Some("true%2Cfalse"));
+    assert_eq!(h.view.tab_count(), 2);
+    h.shutdown();
+}
+
+#[test]
+fn oopif_popup_at_another_site_is_found_by_its_name_in_process() {
+    run_oopif_popup_at_another_site_is_found_by_its_name(in_process());
+}
+
+#[test]
+fn oopif_popup_at_another_site_is_found_by_its_name_multi_process() {
+    run_oopif_popup_at_another_site_is_found_by_its_name(multi_process());
 }

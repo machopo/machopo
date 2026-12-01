@@ -113,6 +113,35 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     }
 
     /// To the browser, through the client of the asking frame's local root.
+    fn ask_remote_window(
+        &mut self,
+        target: [u8; 16],
+        initiator: &dom::NodeRoot,
+        ask: dom::RemoteWindowAsk,
+    ) {
+        let (state, _) = self.scope.state_mut();
+        let document = state.dom.read(|cx| cx.node_id(initiator.get(cx.gc)));
+        let Some(local_root) = state
+            .frames
+            .of_document(document)
+            .map(|frame| frame.local_root)
+        else {
+            return;
+        };
+        if let Some(client) = state
+            .frames
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            let target = dom_api::RemoteFrameToken(target);
+            match ask {
+                dom::RemoteWindowAsk::Close => client.route_close_event(target),
+                dom::RemoteWindowAsk::Focus => client.focus_page(target),
+            }
+        }
+    }
+
+    /// To the browser, through the client of the asking frame's local root.
     fn navigate_remote(
         &mut self,
         target: [u8; 16],
@@ -286,6 +315,13 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
 
     fn related_top_documents(&mut self, document: &dom::NodeRoot) -> Vec<dom::NodeRoot> {
         crate::frames::related_top_documents(self.scope, document)
+    }
+
+    fn related_remote_windows(
+        &mut self,
+        document: &dom::NodeRoot,
+    ) -> Vec<elise::Persistent<dom::RemoteWindow>> {
+        crate::frames::related_remote_windows(self.scope, document)
     }
 
     fn open_window(

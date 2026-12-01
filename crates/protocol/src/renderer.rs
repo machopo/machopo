@@ -335,6 +335,10 @@ pub enum RendererMsg {
         /// `CreateFrameParams::opener_frame_token`): its window's `opener`.
         /// None for a subframe, and for a main frame with none here.
         opener: Option<crate::FrameToken>,
+        /// Whether script opened its page (Chromium's
+        /// `window_was_opened_by_another_window`): a main frame's window
+        /// that script may close whatever its session history's length.
+        opened_by_script: bool,
         /// Viz frame sink bound to this local root.
         frame_sink_id: crate::viz::FrameSinkId,
         visual_properties: VisualProperties,
@@ -398,6 +402,25 @@ pub enum RendererMsg {
         new_local: crate::LocalFrameToken,
         devtools_frame_token: crate::DevToolsFrameToken,
         sandbox: crate::sandbox::SandboxFlags,
+    },
+    /// The frame that opened `frame`'s browsing context is `opener` now
+    /// (Chromium's `RemoteFrame::UpdateOpener`; none: script disowned it),
+    /// both as this renderer process knows them. Process-level
+    /// (`local_root: None`).
+    UpdateOpener {
+        frame: crate::FrameToken,
+        opener: Option<crate::FrameToken>,
+    },
+    /// Of the page whose main frame is proxy `remote` here: whether script
+    /// opened it, and how long its session history is (what Chromium gives
+    /// every `blink::Page` of a tab: `SetOpenedByDOM`, and
+    /// `SetHistoryOffsetAndLength` to each of its views). Script here
+    /// decides by them whether it may close that window. Process-level
+    /// (`local_root: None`).
+    RemoteMainFrameState {
+        remote: crate::RemoteFrameToken,
+        opened_by_script: bool,
+        history_length: u32,
     },
     /// Removes a remote frame proxy from this renderer process when the
     /// frame is detached or this process no longer needs the proxy.
@@ -1162,6 +1185,26 @@ pub enum RendererHostMsg {
     /// never commits.
     NavigationCancellationWindowEnded {
         ids: Vec<u64>,
+    },
+    /// `FrameHost::DidChangeOpener` with no opener: script in main frame
+    /// `frame` set its window's `opener` to null. The browser forgets who
+    /// opened the tab and tells the renderers that have its proxy.
+    DidChangeOpener {
+        frame: crate::LocalFrameToken,
+    },
+    /// `RemoteMainFrameHost::RouteCloseEvent`: script closed the window of
+    /// another process whose proxy here is `target`, a main frame's, which
+    /// it found it may close. The browser closes that tab if the sender is
+    /// of its browsing instance.
+    RouteCloseEvent {
+        target: crate::RemoteFrameToken,
+    },
+    /// `RemoteMainFrameHost::FocusPage`: script that opened the window of
+    /// another process whose proxy here is `target`, a main frame's,
+    /// called its `focus()`. The browser brings that tab to the front if
+    /// the sender is of its browsing instance.
+    FocusPage {
+        target: crate::RemoteFrameToken,
     },
     /// `FrameHost::DidChangeName`: script in `frame` set its browsing
     /// context's name (`window.name`), which the browser keeps for its

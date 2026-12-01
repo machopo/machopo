@@ -1,0 +1,291 @@
+# RFC 0147, Stage 4b: a window of another process closed, focused and
+# disowned (the renderer decides a close by the page state the browser
+# replicates; the browser closes or raises the tab), a cross-tab message's
+# source proxied on demand, and a top-level window of another process
+# found by its name.
+timeout = 3000
+test = ["sh", "-c", "cargo test -q -p dom_js --test it remote_opener && cargo test -q -p shell --test it -- oopif_popup oopif_opener oopif_script"]
+
+[[mutant]]
+name = "a remote window script closed isn't closed till the browser says"
+file = "crates/dom_api/src/frame.rs"
+from = '''    cx.remote_window_detached(window) || cx.remote_window_closing(window)'''
+to = '''    cx.remote_window_detached(window)'''
+
+[[mutant]]
+name = "script closes a child browsing context of another process"
+file = "crates/dom_api/src/frame.rs"
+from = '''    if remote_closed(cx, this) || cx.remote_window_parent(this).is_some() {
+        return Ok(());
+    }
+    let Some(initiator) = incumbent_document(op, cx) else {
+        return Ok(());
+    };
+    if !sandbox_allows_remote_navigation'''
+to = '''    if remote_closed(cx, this) {
+        return Ok(());
+    }
+    let Some(initiator) = incumbent_document(op, cx) else {
+        return Ok(());
+    };
+    if !sandbox_allows_remote_navigation'''
+
+[[mutant]]
+name = "script closes any remote window whatever its history"
+file = "crates/dom_api/src/frame.rs"
+from = '''    if !opened_by_script && history_length > 1 {'''
+to = '''    if !opened_by_script && history_length > 1 && false {'''
+
+[[mutant]]
+name = "a remote window script opened isn't closable with history"
+file = "crates/dom_api/src/frame.rs"
+from = '''    if !opened_by_script && history_length > 1 {'''
+to = '''    if history_length > 1 {'''
+
+[[mutant]]
+name = "a remote window with one entry of history isn't closable"
+file = "crates/dom_api/src/frame.rs"
+from = '''    if !opened_by_script && history_length > 1 {'''
+to = '''    if !opened_by_script && history_length >= 1 {'''
+
+[[mutant]]
+name = "a remote close isn't sent to the browser"
+file = "crates/dom_api/src/frame.rs"
+from = '''    cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::Close);'''
+to = '''    let _ = initiator;'''
+
+[[mutant]]
+name = "anyone brings a remote window to the front"
+file = "crates/dom_api/src/frame.rs"
+from = '''    if by_opener {
+        cx.request_of_remote_window'''
+to = '''    if by_opener || true {
+        cx.request_of_remote_window'''
+
+[[mutant]]
+name = "a remote focus is a close"
+file = "crates/dom_api/src/frame.rs"
+from = '''        cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::Focus);'''
+to = '''        cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::Close);'''
+
+[[mutant]]
+name = "a remote window's close() does nothing"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''            && matches!(M::NAME, "close" | "focus")'''
+to = '''            && matches!(M::NAME, "focus")'''
+
+[[mutant]]
+name = "a remote window's focus() does nothing"
+file = "crates/dom_js/src/cross_origin.rs"
+from = '''            && matches!(M::NAME, "close" | "focus")'''
+to = '''            && matches!(M::NAME, "close")'''
+
+[[mutant]]
+name = "disowning the opener isn't told"
+file = "crates/dom_js/src/templates.rs"
+from = '''                if had {
+                    cx.request_navigation('''
+to = '''                if had && false {
+                    cx.request_navigation('''
+
+[[mutant]]
+name = "disowning with no opener is told too"
+file = "crates/dom_js/src/templates.rs"
+from = '''                if had {
+                    cx.request_navigation('''
+to = '''                if had || true {
+                    cx.request_navigation('''
+
+[[mutant]]
+name = "the engine routes a close as a focus"
+file = "crates/dom_js/src/listeners.rs"
+from = '''                dom::RemoteWindowAsk::Close => client.route_close_event(target),'''
+to = '''                dom::RemoteWindowAsk::Close => client.focus_page(target),'''
+
+[[mutant]]
+name = "a local root told script opened it forgets"
+file = "crates/dom_js/src/engine.rs"
+from = '''                if state
+                    .frames
+                    .local_root_data(local_root)
+                    .is_some_and(|data| data.opened_by_script)'''
+to = '''                if state
+                    .frames
+                    .local_root_data(local_root)
+                    .is_some_and(|data| data.opened_by_script && false)'''
+
+[[mutant]]
+name = "the renderer doesn't tell the engine script opened a local root"
+file = "crates/renderer/src/render_thread/devtools.rs"
+from = '''        if root.opened_by_script {
+            engine.set_opened_by_script(root_frame);
+        }
+        root.root_frame = Some(root_frame);
+        self.thread
+            .devtools_views
+            .set_root_frame(root.token, root_frame);
+        bind_local_root_on(&mut **engine'''
+to = '''        if root.opened_by_script && false {
+            engine.set_opened_by_script(root_frame);
+        }
+        root.root_frame = Some(root_frame);
+        self.thread
+            .devtools_views
+            .set_root_frame(root.token, root_frame);
+        bind_local_root_on(&mut **engine'''
+
+[[mutant]]
+name = "the renderer drops the browser's word of a disowned opener"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                if let Some(engine) = &mut self.engine {
+                    engine.set_frame_opener(frame, opener);
+                } else if'''
+to = '''                if let Some(engine) = self.engine.as_mut().filter(|_| false) {
+                    engine.set_frame_opener(frame, opener);
+                } else if'''
+
+[[mutant]]
+name = "the renderer drops a remote page's state"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                if let Some(engine) = &mut self.engine {
+                    engine.set_remote_page_state(remote, opened_by_script, history_length);'''
+to = '''                if let Some(engine) = self.engine.as_mut().filter(|_| false) {
+                    engine.set_remote_page_state(remote, opened_by_script, history_length);'''
+
+[[mutant]]
+name = "the renderer doesn't send a disowned opener"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                if let Some(frame) = asked.frame.filter(|_| asked.top && self.is_main_frame) {
+                    let _ = self
+                        .to_browser
+                        .send(RendererHostMsg::DidChangeOpener { frame });'''
+to = '''                if let Some(frame) = asked.frame.filter(|_| false) {
+                    let _ = self
+                        .to_browser
+                        .send(RendererHostMsg::DidChangeOpener { frame });'''
+
+[[mutant]]
+name = "the browser keeps a disowned opener"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    self.opener = None;
+                    for (proxy_renderer, proxy) in self.frame_tree.proxies(root) {'''
+to = '''                    for (proxy_renderer, proxy) in self.frame_tree.proxies(root) {'''
+
+[[mutant]]
+name = "the browser doesn't tell the proxies of a disowned opener"
+file = "crates/browser/src/web_contents.rs"
+from = '''                            host.send_process(RendererMsg::UpdateOpener {
+                                frame: FrameToken::Remote(proxy.token),
+                                opener: None,
+                            });'''
+to = '''                            let _ = (host, proxy);'''
+
+[[mutant]]
+name = "a routed close doesn't close the tab"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.route_to_main_frame(hosts, peers, renderer, *target, |contents| {
+                    contents.close_requested = true;
+                });'''
+to = '''                self.route_to_main_frame(hosts, peers, renderer, *target, |_| {});'''
+
+[[mutant]]
+name = "a routed focus doesn't raise the tab"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.route_to_main_frame(hosts, peers, renderer, *target, |contents| {
+                    contents.focus_requested = true;
+                });'''
+to = '''                self.route_to_main_frame(hosts, peers, renderer, *target, |_| {});'''
+
+[[mutant]]
+name = "a tab script opened isn't recorded as such"
+file = "crates/browser/src/web_contents.rs"
+from = '''            opened_by_script: true,
+            focus_requested: false,'''
+to = '''            opened_by_script: false,
+            focus_requested: false,'''
+
+[[mutant]]
+name = "a new main-frame proxy isn't told its page's state"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if frame == self.frame_tree.root() {
+            self.send_remote_main_frame_state(hosts, Some(target_renderer));
+        }'''
+to = '''        if frame == self.frame_tree.root() && false {
+            self.send_remote_main_frame_state(hosts, Some(target_renderer));
+        }'''
+
+[[mutant]]
+name = "the proxies aren't told as the history's length changes"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if length != self.told_history_length {
+            self.told_history_length = length;
+            self.send_remote_main_frame_state(hosts, None);'''
+to = '''        if length != self.told_history_length {
+            self.told_history_length = length;'''
+
+[[mutant]]
+name = "a cross-tab message's source gets no proxy on demand"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if here.is_none()
+            && let Some(source) = source
+            && self.token_in(source, host.renderer_id()).is_none()
+        {'''
+to = '''        if false
+            && here.is_none()
+            && let Some(source) = source
+            && self.token_in(source, host.renderer_id()).is_none()
+        {'''
+
+[[mutant]]
+name = "the on-demand source proxy has no opener"
+file = "crates/browser/src/web_contents.rs"
+from = '''            let root_opener = self.opener_token_in(peers, host.renderer_id());
+            self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);'''
+to = '''            let root_opener = None;
+            self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);'''
+
+[[mutant]]
+name = "no top-level window of another process is found by name"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''            !crate::frame::remote_closed(cx, remote) && cx.remote_window_name(remote) == target'''
+to = '''            !crate::frame::remote_closed(cx, remote) && cx.remote_window_name(remote) == target && false'''
+
+[[mutant]]
+name = "a closed remote window is found by name"
+file = "crates/dom_api/src/hyperlink.rs"
+from = '''            !crate::frame::remote_closed(cx, remote) && cx.remote_window_name(remote) == target'''
+to = '''            cx.remote_window_name(remote) == target'''
+
+[[mutant]]
+name = "the shell ignores what was asked of another tab"
+file = "crates/shell/src/browser_view.rs"
+from = '''                if close {
+                    self.close(other);
+                } else if focus {
+                    self.activate(other);
+                }'''
+to = '''                let _ = (close, focus);'''
+
+[[mutant]]
+name = "the new local root isn't told script opened its tab"
+file = "crates/browser/src/web_contents.rs"
+from = '''            opener: None,
+            opened_by_script: self.opened_by_script,'''
+to = '''            opener: None,
+            opened_by_script: false,'''
+
+[[mutant]]
+name = "a main-frame proxy's page is never one script opened"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    opened_by_script: self.opened_by_script,
+                    history_length: length,'''
+to = '''                    opened_by_script: false,
+                    history_length: length,'''
+
+[[mutant]]
+name = "a main-frame proxy's page always has one entry of history"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    opened_by_script: self.opened_by_script,
+                    history_length: length,'''
+to = '''                    opened_by_script: self.opened_by_script,
+                    history_length: 1,'''

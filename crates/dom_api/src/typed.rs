@@ -553,6 +553,16 @@ pub trait ScriptFront: Front {
         Vec::new()
     }
 
+    /// `ScriptHost::related_remote_windows`, for `window.open`: none of a
+    /// front end with no pages.
+    fn related_remote_windows(
+        &mut self,
+        document: &NodeRoot,
+    ) -> Vec<Persistent<dom::RemoteWindow>> {
+        let _ = document;
+        Vec::new()
+    }
+
     /// `ScriptHost::open_window`, for `window.open`: blocked by a front
     /// end with no pages.
     fn open_window(
@@ -2084,6 +2094,19 @@ pub trait ScriptHost {
         Vec::new()
     }
 
+    /// The top-level windows of other pages whose documents are in other
+    /// processes, which a name `document`'s may find too (Blink's
+    /// `Page::RelatedPages` has pages whose main frame is remote): the
+    /// main frames' proxies this process has, but its own page's. None by
+    /// default.
+    fn related_remote_windows(
+        &mut self,
+        document: &dom::NodeRoot,
+    ) -> Vec<Persistent<dom::RemoteWindow>> {
+        let _ = document;
+        Vec::new()
+    }
+
     /// HTML's window open steps' new top-level traversable, which script
     /// of `opener` (a document) asks for (`window.open` with a target no
     /// window has): the host asks its browser (Blink's `CreateNewWindow`)
@@ -2229,6 +2252,19 @@ pub trait ScriptHost {
         replace: bool,
     ) {
         let _ = (target, initiator, url, replace);
+    }
+
+    /// `ask` of the top-level window of another process whose token is
+    /// `target`, as the frame showing `initiator` asked (its `close()` or
+    /// `focus()`, which this process found it may): its host tells the
+    /// browser. Nothing by default.
+    fn ask_remote_window(
+        &mut self,
+        target: [u8; 16],
+        initiator: &dom::NodeRoot,
+        ask: dom::RemoteWindowAsk,
+    ) {
+        let _ = (target, initiator, ask);
     }
 
     /// A message posted to a window of another process, as its task in
@@ -2665,6 +2701,13 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
 
     fn related_top_documents(&mut self, document: &NodeRoot) -> Vec<NodeRoot> {
         self.0.related_top_documents(document)
+    }
+
+    fn related_remote_windows(
+        &mut self,
+        document: &NodeRoot,
+    ) -> Vec<Persistent<dom::RemoteWindow>> {
+        self.0.related_remote_windows(document)
     }
 
     fn cookie_call(

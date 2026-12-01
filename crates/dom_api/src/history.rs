@@ -680,6 +680,12 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
             host.navigate_remote(request.target, &initiator, &request.url, request.replace);
         }
     }
+    for request in host.mutate(|cx| cx.take_remote_window_requests()) {
+        let initiator = host.read(|cx| cx.node_by_id(request.initiator).map(|node| cx.root(node)));
+        if let Some(initiator) = initiator {
+            host.ask_remote_window(request.target, &initiator, request.ask);
+        }
+    }
     for request in host.mutate(|cx| cx.take_navigation_requests()) {
         let Some((document, initiator, window)) = host.read(|cx| {
             let document = cx.node_by_id(request.document)?;

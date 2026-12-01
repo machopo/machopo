@@ -306,12 +306,15 @@ pub(crate) enum Chosen<'gc> {
 /// another process; and a name no frame of this process has, by the name
 /// the browser told of each (its iframe's, or its `window.name`), in tree
 /// order from the top. A frame of this process is found before one of
-/// another with the same name, wherever each is in the tree.
+/// another with the same name, wherever each is in the tree. Last, the
+/// top-level windows of other pages that are of other processes
+/// (`related_remote`, `ScriptHost::related_remote_windows`).
 pub(crate) fn chosen<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
     target: &str,
     related: &[NodeRef<'gc>],
+    related_remote: &[elise::Gc<'gc, dom::RemoteWindow>],
 ) -> Option<Chosen<'gc>> {
     let window = cx.window_of(document);
     if target.eq_ignore_ascii_case("_parent")
@@ -346,7 +349,15 @@ pub(crate) fn chosen<'gc>(
         children.reverse();
         stack.extend(children);
     }
-    None
+    // The top-level windows of the other pages whose documents are in
+    // other processes, by the name the browser told of each.
+    related_remote
+        .iter()
+        .copied()
+        .find(|&remote| {
+            !crate::frame::remote_closed(cx, remote) && cx.remote_window_name(remote) == target
+        })
+        .map(Chosen::Remote)
 }
 
 /// Whether `target` is one of HTML's navigable target keywords.
@@ -472,6 +483,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
 ) {
     let document = host.read(|cx| cx.root(cx.document_of(element.get(cx.gc))));
     let related = host.related_top_documents(&document);
+    let related_remote = host.related_remote_windows(&document);
     let new_window = host.mutate(|cx| {
         let element = element.get(cx.gc);
         let document = document.get(cx.gc);
@@ -507,7 +519,8 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
             }
         });
         let related: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
-        let chosen = chosen(cx, document, &target, &related);
+        let related_remote: Vec<_> = related_remote.iter().map(|top| top.get(cx.gc)).collect();
+        let chosen = chosen(cx, document, &target, &related, &related_remote);
         match (by_keys, chosen) {
             (Some(background), _) => {
                 cx.request_navigation(

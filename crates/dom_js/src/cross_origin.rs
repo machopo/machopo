@@ -348,6 +348,18 @@ impl<M: TypedMember> bindings::StateInfoMethod<State> for CrossOriginMember<M> {
             front.report();
             return;
         }
+        // Its `close()` and `focus()`, which the browser does if this
+        // process finds the caller may.
+        if remote
+            && INTERFACES[M::INTERFACE].name == "Window"
+            && M::KIND == MemberKind::Method
+            && matches!(M::NAME, "close" | "focus")
+        {
+            let mut front = crate::info_front::InfoFront::<crate::info_front::Method>::new(info);
+            dom_api::call_remote_window_ask(&mut front, M::NAME == "close");
+            front.report();
+            return;
+        }
         if remote {
             remote_call::<M>(&mut info);
             return;
@@ -398,9 +410,8 @@ fn remote_location<'s>(
 /// Member `M` of the receiver, a window in another process: it has no
 /// realm for the member's own path to run in, and only these members
 /// (Blink's `RemoteDOMWindow` has no more than `DOMWindow`'s cross-origin
-/// ones). What needs the other process isn't done yet: `close()` and
-/// `focus()` do nothing (`postMessage` and what navigates it are
-/// `CrossOriginMember::call`'s).
+/// ones). `blur()` does nothing (`postMessage`, `close()`, `focus()` and
+/// what navigates it are `CrossOriginMember::call`'s).
 fn remote_call<M: TypedMember>(info: &mut bindings::StateInfo<'_, State>) {
     let this = info.args().this();
     info.with_scope(|mut scope, mut rv| match (M::NAME, M::KIND) {

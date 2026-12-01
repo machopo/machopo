@@ -163,7 +163,8 @@ pub use form::{FormAssociation, FormItem, PastNames, RadioList, disabled_walks, 
 pub use frame::FocusedFrameState;
 pub use frame::{
     BlobUrlRequest, DocumentLoader, ElementChange, FrameNavigation, FrameOwnerChange,
-    NavigationInitiator, NavigationRequest, RemoteNavigationRequest, SubresourceCacheMode,
+    NavigationInitiator, NavigationRequest, RemoteNavigationRequest, RemoteWindowAsk,
+    RemoteWindowRequest, SubresourceCacheMode,
 };
 pub use geolocation::{GeoRequest, Geolocation, GeolocationPositionError, GeolocationStep};
 pub use headers::{Headers, HeadersGuard};

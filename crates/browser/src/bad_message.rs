@@ -118,6 +118,10 @@ pub enum BadMessageReason {
     /// doesn't let it speak for, or one that is no origin's serialization
     /// (Chromium's `RFPH_POST_MESSAGE_INVALID_SOURCE_ORIGIN`).
     PostMessageInvalidSourceOrigin,
+    /// A window's close or focus routed through the proxy of a frame that
+    /// isn't a main frame: the renderer only asks of one (Chromium's
+    /// `RFPH_WINDOW_CLOSE_ON_NON_OUTERMOST_FRAME`).
+    RemoteMainFrameRequestOfSubframe,
     /// A DevTools session's state over `DevToolsSessionState::MAX_BYTES`:
     /// more than the renderer's agents and V8 ever write.
     DevToolsSessionStateTooLarge,

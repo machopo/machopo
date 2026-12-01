@@ -51,6 +51,9 @@ pub(crate) struct LocalRootData {
     /// told before its first document committed (taken then: the window's
     /// `opener` has it from there on).
     pub(crate) opener: Option<FrameToken>,
+    /// Script opened its page, as the browser told before its first
+    /// document committed: that document's window is one script may close.
+    pub(crate) opened_by_script: bool,
     pub(crate) context_group: i32,
     /// This local root's mouse/hover/pointer state (reset on local-root commit).
     pub(crate) event_handler: dom_api::EventHandler,
@@ -293,6 +296,7 @@ impl Frames {
             remote_parent: None,
             replaces: None,
             opener: None,
+            opened_by_script: false,
             replication: FrameReplicationState::default(),
             context_group,
             event_handler: dom_api::EventHandler::default(),
@@ -1043,6 +1047,25 @@ pub(crate) fn related_top_documents(
     let (state, _) = scope.state();
     let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
     state.frames.related_top_documents(id)
+}
+
+/// The windows of the main frames that are proxies here
+/// (`ScriptHost::related_remote_windows`): each renderer serves one
+/// browsing instance, so every page it knows is related to any document's.
+/// A document's own page's is among them, which a name finds in its tree
+/// first.
+pub(crate) fn related_remote_windows(
+    scope: &mut Scope<'_, '_, '_>,
+    _document: &NodeRoot,
+) -> Vec<Persistent<dom::RemoteWindow>> {
+    let (state, _) = scope.state();
+    state
+        .frames
+        .remote_frames
+        .iter()
+        .filter(|rf| rf.is_main_frame)
+        .map(|rf| rf.window.clone())
+        .collect()
 }
 
 /// HTML's window open steps' new top-level traversable, which script of

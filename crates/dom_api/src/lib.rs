@@ -173,6 +173,7 @@ pub use focus::{
     init_focused_frame_local, init_focused_frame_remote, set_focused_frame_elsewhere,
     set_focused_frame_local, set_focused_frame_remote, set_initial_focus, set_page_focused,
 };
+pub use frame::call_remote_window_ask;
 pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
     LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, RemoteFrameToken,

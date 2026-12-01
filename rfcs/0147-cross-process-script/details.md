@@ -275,7 +275,14 @@ B（只觸發 `<iframe onload>`）比較省，但 `window.onload` 會在跨網�
 
 **和 Chromium 不同的**：back link（opener 的環）Chromium 建完 proxy 之後用 `UpdateOpener` 補，machopo 遇到已經走過的分頁就停；Chromium 的 `CollectOpenerFrameTrees` 看每個節點的 opener，machopo 只看 main frame 的。
 
-**4b 要做的**：`opener = null` 告訴 Browser、`UpdateOpener`；`close()`（第 17 條：`opened_by_script` 和 history 的長度複製給有 main frame proxy 的 renderer）、`focus()`（第 8 條）；訊息來源的 proxy 按需補（第 18 條）；用名字找別的 process 的最上層 window。
+**4b**（2026-12-01）：
+
+- `opener = null`：`FrameNavigation::Disown` → `DidChangeOpener { frame }` → Browser 清掉 `opener`，對每個有 main frame 的 proxy 的 renderer 送 `UpdateOpener { frame, opener: None }`。只在原本有 opener 時送。
+- `close()`（第 17 條）：`RemoteWindow` 多 `closing`、`opened_by_script`、`history_length`；Browser 用 `RemoteMainFrameState` 給後兩個（建 main frame 的 proxy 時、長度變了時）。`dom_api` 的 `remote_close` 照 `DOMWindow::Close` 判斷，過了就標 closing、送 `RouteCloseEvent`。Browser 的 `route_to_main_frame` 在自己的樹和借來的分頁裡找那個 proxy，不是 main frame 是壞訊息，是的話設那個分頁的 `close_requested`，`BrowserView` 處理完訊息後把它關掉。`CreateLocalRoot` 多 `opened_by_script`，換了 process 的彈出視窗的 `close()` 照樣可以（這個在預設模式也生效）。
+- `focus()`（第 8 條）：`remote_focus` 只在呼叫的是目標的 opener 時送 `FocusPage`（Blink 另外准有 window interaction 權限的，machopo 沒有那個概念）；Browser 設 `focus_requested`，`BrowserView` 把分頁帶到前面。**同一個 process 的情況沒有做**：`window.focus()` 的宣告拿不到 incumbent realm（它沒有參數可以掛「先記下呼叫的人」），要改宣告的形式；記成限制。
+- 訊息來源的 proxy 按需補（第 18 條）：`route_message_event` 在目標是別的分頁的 frame、來源在目標的 renderer 沒有 token 時，先 `create_opener_proxies` 再 `create_proxies_for_site_instance`。
+- 用名字找：`ScriptHost::related_remote_windows`（這個 renderer 裡別的 page 的 main frame 的 proxy），`chosen` 最後找它們。
+- 手寫的成員呼叫要自己 `prepare_incumbent_window()`：宣告表展開的成員是靠參數的型別在 `take` 時準備的，沒有參數的 `close()`、`focus()` 不準備就拿不到呼叫的人（第一版的測試就是這樣全部不動）。
 
 ## remote context 的驗證
 

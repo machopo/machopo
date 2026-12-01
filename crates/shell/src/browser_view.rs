@@ -1960,6 +1960,33 @@ impl BrowserView {
         for elsewhere in initiated_elsewhere {
             self.begin_initiated_elsewhere(tab, elsewhere);
         }
+        // What its script asked of another tab's window (what opened it,
+        // or one it opened): that tab closes, or comes to the front.
+        if matches!(
+            msg,
+            RendererHostMsg::RouteCloseEvent { .. } | RendererHostMsg::FocusPage { .. }
+        ) {
+            let others: Vec<TabId> = self
+                .tabs
+                .iter()
+                .map(WebContents::tab)
+                .filter(|&other| other != tab)
+                .collect();
+            for other in others {
+                let Some(contents) = self.contents_mut(other) else {
+                    continue;
+                };
+                let (close, focus) = (
+                    contents.take_close_requested(),
+                    contents.take_focus_requested(),
+                );
+                if close {
+                    self.close(other);
+                } else if focus {
+                    self.activate(other);
+                }
+            }
+        }
         if close_requested {
             self.close(tab);
             return;

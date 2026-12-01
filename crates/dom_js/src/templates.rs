@@ -472,7 +472,13 @@ fn replace(
         let (state, mut no_gc) = state_scope.state_mut();
         state.dom.mutate(|cx| {
             if let Some(window) = no_gc.unwrap::<dom::Window>(cx.gc, this) {
+                // The browser is told of one it had: what opened the tab
+                // is no longer what the other processes know it by.
+                let had = cx.window_opener(window).is_some();
                 cx.set_window_opener(window, None);
+                if had {
+                    cx.request_navigation(cx.window_document(window), dom::FrameNavigation::Disown);
+                }
             }
         });
         return;

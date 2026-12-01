@@ -4345,6 +4345,16 @@ impl dom_api::FrameClient for RendererFrameClient {
         self.end_cancellation_window_after_task(id);
     }
 
+    fn route_close_event(&mut self, target: protocol::RemoteFrameToken) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::RouteCloseEvent { target });
+    }
+
+    fn focus_page(&mut self, target: protocol::RemoteFrameToken) {
+        let _ = self.to_browser.send(RendererHostMsg::FocusPage { target });
+    }
+
     fn route_message_event(&mut self, message: dom_api::RoutedMessage) {
         let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
             source: message.source,
@@ -4518,6 +4528,14 @@ impl dom_api::FrameClient for RendererFrameClient {
             FrameNavigation::Close => {
                 if asked.top && self.is_main_frame {
                     let _ = self.to_browser.send(RendererHostMsg::RequestClose);
+                }
+                return None;
+            }
+            FrameNavigation::Disown => {
+                if let Some(frame) = asked.frame.filter(|_| asked.top && self.is_main_frame) {
+                    let _ = self
+                        .to_browser
+                        .send(RendererHostMsg::DidChangeOpener { frame });
                 }
                 return None;
             }

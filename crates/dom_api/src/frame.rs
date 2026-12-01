@@ -687,6 +687,7 @@ pub(crate) fn open<H: ScriptHost>(
     let target = target.as_deref().unwrap_or("_blank");
     let document = host.read(|cx| cx.root(cx.window_document(this.get(cx.gc))));
     let related = host.related_top_documents(&document);
+    let related_remote = host.related_remote_windows(&document);
     // The window it is chosen from, and what it navigates to.
     let chosen = host.read(|cx| {
         let window = this.get(cx.gc);
@@ -705,7 +706,8 @@ pub(crate) fn open<H: ScriptHost>(
             })?)
         };
         let related: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
-        let chosen = crate::hyperlink::chosen(cx, document, target, &related);
+        let related_remote: Vec<_> = related_remote.iter().map(|top| top.get(cx.gc)).collect();
+        let chosen = crate::hyperlink::chosen(cx, document, target, &related, &related_remote);
         let user_gesture = cx.has_transient_activation(window);
         Ok(Some((
             chosen.map(|chosen| match chosen {
@@ -1152,12 +1154,105 @@ pub fn remote_top<'gc>(
     Some(top_of(cx, window.into()))
 }
 
-/// A remote window's `closed`: its frame is gone.
+/// A remote window's `closed`: its frame is gone, or script here closed
+/// it and the browser hasn't taken it away yet.
 pub fn remote_closed<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     window: elise::Gc<'gc, dom::RemoteWindow>,
 ) -> bool {
-    cx.remote_window_detached(window)
+    cx.remote_window_detached(window) || cx.remote_window_closing(window)
+}
+
+/// The document of the incumbent realm, whose script calls a member of a
+/// window of another process: none for a realm that isn't a window's.
+fn incumbent_document<'gc, O: crate::typed::OpFront>(
+    op: &mut O,
+    cx: &crate::ApiCx<'_, 'gc>,
+) -> Option<dom::NodeRef<'gc>> {
+    op.incumbent_context(cx)
+        .and_then(|context| cx.context_document_id(context))
+        .and_then(|document| cx.node_by_id(document))
+}
+
+/// A remote window's `close()` (Blink's `DOMWindow::Close`, which decides
+/// here and has the browser do it): nothing for a child browsing context,
+/// one gone or closing, or one the caller's sandbox doesn't let it
+/// navigate. One script didn't open, whose page's session history has more
+/// than one entry, isn't script-closable: the caller's console is told.
+/// Else it is `closed` from now on, and the browser closes its tab.
+pub(crate) fn remote_close<'gc, O: crate::typed::OpFront>(
+    op: &mut O,
+    cx: &crate::ApiCx<'_, 'gc>,
+    this: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Result<(), crate::ApiError> {
+    if remote_closed(cx, this) || cx.remote_window_parent(this).is_some() {
+        return Ok(());
+    }
+    let Some(initiator) = incumbent_document(op, cx) else {
+        return Ok(());
+    };
+    if !sandbox_allows_remote_navigation(cx, initiator, this) {
+        return Ok(());
+    }
+    let (opened_by_script, history_length) = cx.remote_window_page_state(this);
+    if !opened_by_script && history_length > 1 {
+        cx.warn_console(
+            Some(cx.node_id(initiator)),
+            "Scripts may close only the windows that were opened by them.".to_owned(),
+        );
+        return Ok(());
+    }
+    cx.set_remote_window_closing(this);
+    cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::Close);
+    Ok(())
+}
+
+/// A remote window's `focus()` (Blink's `DOMWindow::focus`, of a remote
+/// main frame): the browser brings its tab to the front if the caller is
+/// what opened it. Nothing else: which frame of a tree has the focus isn't
+/// told across processes.
+pub(crate) fn remote_focus<'gc, O: crate::typed::OpFront>(
+    op: &mut O,
+    cx: &crate::ApiCx<'_, 'gc>,
+    this: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Result<(), crate::ApiError> {
+    if remote_closed(cx, this) || cx.remote_window_parent(this).is_some() {
+        return Ok(());
+    }
+    let Some(initiator) = incumbent_document(op, cx) else {
+        return Ok(());
+    };
+    let by_opener = cx.window_of(initiator).is_some_and(|window| {
+        cx.remote_window_opener(this)
+            .is_some_and(|opener| opener.ptr_eq(window.into()))
+    });
+    if by_opener {
+        cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::Focus);
+    }
+    Ok(())
+}
+
+/// A remote window's `close()` (`close`) or `focus()`, called through
+/// `front`, whose `this` wraps the remote window: what the table's
+/// expansion of the member is, with that receiver.
+pub fn call_remote_window_ask<F: crate::typed::Front>(front: &mut F, close: bool) {
+    use crate::typed::OpFront as _;
+    // The incumbent realm's window: whose script asks.
+    front.prepare_incumbent_window();
+    let result = front.mutate(|cx, op| {
+        let this = op
+            .this_as::<dom::RemoteWindow>(cx)
+            .expect("the caller's check: `this` wraps a remote window");
+        if close {
+            remote_close(op, cx, this)
+        } else {
+            remote_focus(op, cx, this)
+        }
+    });
+    match result {
+        Ok(()) => front.finish(),
+        Err(error) => front.throw(error),
+    }
 }
 
 /// `length`: how many child browsing contexts its document has.

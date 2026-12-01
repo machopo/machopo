@@ -210,3 +210,194 @@ fn a_popup_whose_document_leaves_is_the_same_window_to_its_opener() {
     assert_eq!(eval(&mut engine, opener, "popup.opener"), "null");
     let _ = popup_token;
 }
+
+/// What a local root's script asked the browser of other windows, and of
+/// its own opener.
+#[derive(Clone, Default)]
+struct Asks(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+impl Asks {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
+impl dom_api::FrameClient for Asks {
+    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+    fn child_document_created(&mut self, _: DevToolsFrameToken, _: dom::NodeId) {}
+    fn frame_detached(&mut self, _: FrameToken) {}
+    fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+        if matches!(asked.navigation, dom::FrameNavigation::Disown) {
+            self.0.borrow_mut().push("disown".to_owned());
+        }
+        None
+    }
+    fn navigate_child(
+        &mut self,
+        _: &dom_api::ChildNavigationAsked<'_>,
+        _: &dom::Dom,
+    ) -> Option<u64> {
+        None
+    }
+    fn route_close_event(&mut self, target: RemoteFrameToken) {
+        self.0
+            .borrow_mut()
+            .push(format!("close {:02x}", target.0[0]));
+    }
+    fn focus_page(&mut self, target: RemoteFrameToken) {
+        self.0
+            .borrow_mut()
+            .push(format!("focus {:02x}", target.0[0]));
+    }
+}
+
+/// A main frame of a page of its own whose window the proxies `OPENER`
+/// (which opened it) and `GRAND` (which it holds as `other`: a window it
+/// didn't open, nor that opened it) stand beside, and what it asks.
+fn between_two_windows() -> (V8Engine, FrameId, LocalFrameToken, Asks) {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    engine.create_remote_frame(init(page, OPENER, "opener"));
+    engine.create_remote_frame(init(page, GRAND, "other"));
+    let own = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(own, token, DevToolsFrameToken(token.0));
+    engine.configure_local_root(root, true, None, replication("", "b.test"), None);
+    engine.set_frame_opener(FrameToken::Local(token), Some(FrameToken::Remote(OPENER)));
+    let asks = Asks::default();
+    engine
+        .local_root(root)
+        .expect("the local root")
+        .set_frame_client(Box::new(asks.clone()));
+    engine
+        .create_window(root, "https://b.test/popup", Instant::now())
+        .expect("a window");
+    // `GRAND` as a window this one opened.
+    engine.set_frame_opener(FrameToken::Remote(GRAND), Some(FrameToken::Local(token)));
+    assert_eq!(
+        eval(&mut engine, root, "(globalThis.mine = opener, 0)"),
+        "0"
+    );
+    (engine, root, token, asks)
+}
+
+#[test]
+fn script_closes_a_remote_window_it_may_and_sees_it_closed_at_once() {
+    let (mut engine, root, _, asks) = between_two_windows();
+    // Not opened by script, with a session history of two entries: not
+    // script-closable.
+    engine.set_remote_page_state(OPENER, false, 2);
+    assert_eq!(
+        eval(&mut engine, root, "(opener.close(), opener.closed)"),
+        "false"
+    );
+    assert!(asks.take().is_empty());
+    // One entry: closable. `closed` at once, the browser asked once.
+    engine.set_remote_page_state(OPENER, false, 1);
+    assert_eq!(
+        eval(&mut engine, root, "(opener.close(), opener.closed)"),
+        "true"
+    );
+    assert_eq!(asks.take(), ["close 40"]);
+    assert_eq!(
+        eval(&mut engine, root, "(mine.close(), mine.closed)"),
+        "true"
+    );
+    assert!(asks.take().is_empty());
+}
+
+#[test]
+fn script_closes_a_remote_window_script_opened_whatever_its_history() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    engine.create_remote_frame(init(page, OPENER, "opener"));
+    let mut child = init(page, GRAND, "child");
+    child.parent = Some(FrameToken::Remote(OPENER));
+    child.is_main_frame = false;
+    engine.create_remote_frame(child);
+    let own = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(own, token, DevToolsFrameToken(token.0));
+    engine.configure_local_root(root, true, None, replication("", "b.test"), None);
+    engine.set_frame_opener(FrameToken::Local(token), Some(FrameToken::Remote(OPENER)));
+    let asks = Asks::default();
+    engine
+        .local_root(root)
+        .expect("the local root")
+        .set_frame_client(Box::new(asks.clone()));
+    engine
+        .create_window(root, "https://b.test/popup", Instant::now())
+        .expect("a window");
+    engine.set_remote_page_state(OPENER, true, 7);
+    // A child browsing context is never closed by script.
+    assert_eq!(
+        eval(&mut engine, root, "(opener[0].close(), opener[0].closed)"),
+        "false"
+    );
+    assert!(asks.take().is_empty());
+    assert_eq!(
+        eval(&mut engine, root, "(opener.close(), opener.closed)"),
+        "true"
+    );
+    assert_eq!(asks.take(), ["close 40"]);
+}
+
+#[test]
+fn only_what_opened_a_remote_window_brings_it_to_the_front() {
+    let (mut engine, root, _, asks) = between_two_windows();
+    // The window that opened this one isn't one this one opened.
+    assert_eq!(eval(&mut engine, root, "(opener.focus(), 0)"), "0");
+    assert!(asks.take().is_empty());
+    // `GRAND`'s opener is this window: reached through a name it has here.
+    engine.set_frame_opener(FrameToken::Remote(OPENER), Some(FrameToken::Remote(GRAND)));
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(opener.opener.focus(), opener.opener.blur(), 0)"
+        ),
+        "0"
+    );
+    assert_eq!(asks.take(), ["focus 50"]);
+}
+
+#[test]
+fn a_window_that_disowns_its_opener_tells_the_browser_once() {
+    let (mut engine, root, token, asks) = between_two_windows();
+    assert_eq!(eval(&mut engine, root, "(opener = null, opener)"), "null");
+    assert_eq!(asks.take(), ["disown"]);
+    assert_eq!(eval(&mut engine, root, "(opener = null, opener)"), "null");
+    assert!(asks.take().is_empty());
+    // The window it held is still that window.
+    assert_eq!(eval(&mut engine, root, "mine.closed"), "false");
+    // The browser tells the other processes' proxies: here, one's.
+    engine.set_frame_opener(FrameToken::Remote(GRAND), None);
+    let _ = token;
+}
+
+#[test]
+fn a_name_finds_a_top_level_window_of_another_process() {
+    let (mut engine, root, _, asks) = between_two_windows();
+    // By the name the browser told of it: the window, with no navigation.
+    assert_eq!(
+        eval(&mut engine, root, "open('', 'opener') === mine"),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "open('', 'other') !== mine && open('', 'other') === open('', 'other')"
+        ),
+        "true"
+    );
+    assert!(asks.take().is_empty());
+    // Not one that is gone, nor one script here closed.
+    engine.delete_remote_frame(GRAND);
+    assert_eq!(eval(&mut engine, root, "open('', 'other')"), "null");
+    engine.set_remote_page_state(OPENER, true, 3);
+    assert_eq!(
+        eval(&mut engine, root, "(mine.close(), open('', 'opener'))"),
+        "null"
+    );
+}

@@ -219,6 +219,9 @@ impl RenderThread {
                 is_main_frame: pending.is_main_frame,
                 replication: pending.replication,
             });
+            if let Some((opened_by_script, history_length)) = pending.page_state {
+                engine.set_remote_page_state(pending.token, opened_by_script, history_length);
+            }
             if let Some(surface_id) = pending.surface_id {
                 engine.set_remote_frame_surface(pending.token, Some(surface_id));
             }
@@ -244,6 +247,9 @@ impl RenderThread {
             );
             if root.opener.is_some() {
                 openers.push((FrameToken::Local(root.token), root.opener));
+            }
+            if root.opened_by_script {
+                engine.set_opened_by_script(root_frame);
             }
             root.root_frame = Some(root_frame);
             self.thread
@@ -289,6 +295,9 @@ impl RenderThread {
         );
         if root.opener.is_some() {
             engine.set_frame_opener(FrameToken::Local(root.token), root.opener);
+        }
+        if root.opened_by_script {
+            engine.set_opened_by_script(root_frame);
         }
         root.root_frame = Some(root_frame);
         self.thread

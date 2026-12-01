@@ -2304,6 +2304,14 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
             .with_scope(|mut scope, _| crate::frames::related_top_documents(&mut scope, document))
     }
 
+    fn related_remote_windows(
+        &mut self,
+        document: &dom::NodeRoot,
+    ) -> Vec<elise::Persistent<dom::RemoteWindow>> {
+        self.info
+            .with_scope(|mut scope, _| crate::frames::related_remote_windows(&mut scope, document))
+    }
+
     fn open_window(
         &mut self,
         opener: &dom::NodeRoot,

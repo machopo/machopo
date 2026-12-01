@@ -371,6 +371,17 @@ pub struct WebContents {
     /// script hasn't disowned it. That tab or that frame may be gone since:
     /// whoever reads it looks.
     opener: Option<(TabId, FrameTreeNodeId)>,
+    /// Script opened the tab (`WebContentsImpl::opened_by_another_window_`):
+    /// script may close it whatever its session history's length, in
+    /// whichever renderer its documents are, opener or none.
+    opened_by_script: bool,
+    /// Script of another tab that opened this one called its window's
+    /// `focus()` (`RendererHostMsg::FocusPage`): the embedder brings the
+    /// tab to the front (`take_focus_requested`).
+    focus_requested: bool,
+    /// The session history's length the renderers with the main frame's
+    /// proxy were last told (`send_remote_main_frame_state`).
+    told_history_length: u32,
     /// The surface of the renderer before (including its [`EmbedToken`]), whose
     /// last frame shows till the tab's renderer's first does
     /// (`TakeFallbackContentFrom`): kept from Viz's forgetting till then.
@@ -997,6 +1008,7 @@ impl WebContents {
             replication: FrameReplicationState::default(),
             replaces: None,
             opener: None,
+            opened_by_script: false,
             frame_sink_id,
             visual_properties,
             hidden: false,
@@ -1041,6 +1053,9 @@ impl WebContents {
             devtools_sessions: Vec::new(),
             renderer_replaced: false,
             opener: None,
+            opened_by_script: false,
+            focus_requested: false,
+            told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
@@ -1211,6 +1226,9 @@ impl WebContents {
             devtools_sessions: Vec::new(),
             renderer_replaced: false,
             opener: Some(opened_by),
+            opened_by_script: true,
+            focus_requested: false,
+            told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
@@ -2542,6 +2560,12 @@ impl WebContents {
         std::mem::take(&mut self.opened)
     }
 
+    /// Whether what opened this tab asked to bring it to the front
+    /// (`RendererHostMsg::FocusPage`) since last asked.
+    pub fn take_focus_requested(&mut self) -> bool {
+        std::mem::take(&mut self.focus_requested)
+    }
+
     /// Whether script asked to close this tab (`RendererHostMsg::RequestClose`)
     /// since last asked.
     pub fn take_close_requested(&mut self) -> bool {
@@ -2769,6 +2793,7 @@ impl WebContents {
             replication: replication.clone(),
             replaces: None,
             opener: None,
+            opened_by_script: self.opened_by_script,
             frame_sink_id,
             visual_properties: new_visual_properties,
             hidden: !self.visible,
@@ -2872,6 +2897,13 @@ impl WebContents {
             old_root_host.local_root,
             swap,
         );
+        // The renderer it left ended with it: the other tabs' trees have
+        // no proxies there any more.
+        if replaced.is_some() {
+            for contents in &mut peers.tabs {
+                drop(contents.frame_tree.remove_all_proxies_for(old_renderer));
+            }
+        }
         // Clean up any remaining proxies held in renderers that stayed alive
         // for other tabs.
         for (proxy_renderer, proxy) in remaining_proxies {
@@ -2902,6 +2934,7 @@ impl WebContents {
                     site_instance: Rc::clone(&old_root_host.site_instance),
                 },
             );
+            self.send_remote_main_frame_state(hosts, Some(old_renderer));
         }
         self.visual_properties = new_visual_properties;
         self.renderer_replaced = true;
@@ -3708,6 +3741,9 @@ impl WebContents {
                 site_instance: Rc::clone(target_instance),
             },
         );
+        if frame == self.frame_tree.root() {
+            self.send_remote_main_frame_state(hosts, Some(target_renderer));
+        }
     }
 
     /// Proxies inside `target_instance`'s renderer for every frame of the
@@ -3730,6 +3766,39 @@ impl WebContents {
             let opener = root_opener.filter(|_| frame == root);
             self.ensure_proxy(hosts, frame, target_instance, opener);
             stack.extend(self.frame_tree.children(frame).iter().rev().copied());
+        }
+    }
+
+    /// Each renderer that has the main frame's proxy told what its script
+    /// decides a `close()` of that window by: whether script opened the
+    /// tab, and its session history's length (Chromium gives every
+    /// `blink::Page` of a tab these: `SetOpenedByDOM`, and the history
+    /// length to each of its views). To `only`, or to all of them.
+    fn send_remote_main_frame_state(&self, hosts: &RenderProcessHosts, only: Option<RendererId>) {
+        let (_, length) = self.controller.offset_and_length();
+        for (renderer, proxy) in self.frame_tree.proxies(self.frame_tree.root()) {
+            if only.is_some_and(|only| only != renderer) {
+                continue;
+            }
+            if let Some(host) = hosts.host_by_id(renderer) {
+                host.send_process(RendererMsg::RemoteMainFrameState {
+                    remote: proxy.token,
+                    opened_by_script: self.opened_by_script,
+                    history_length: length,
+                });
+            }
+        }
+    }
+
+    /// `send_remote_main_frame_state` to every renderer with the main
+    /// frame's proxy, if the session history's length isn't what they were
+    /// last told: after whatever may have changed it (a renderer's
+    /// message, a navigation's step).
+    fn sync_remote_main_frame_state(&mut self, hosts: &RenderProcessHosts) {
+        let (_, length) = self.controller.offset_and_length();
+        if length != self.told_history_length {
+            self.told_history_length = length;
+            self.send_remote_main_frame_state(hosts, None);
         }
     }
 
@@ -4153,6 +4222,7 @@ impl WebContents {
                 replication,
                 replaces,
                 opener: None,
+                opened_by_script: false,
                 frame_sink_id,
                 visual_properties: spec_visual_properties,
                 hidden: !self.visible,
@@ -4554,6 +4624,7 @@ impl WebContents {
     ) {
         self.handle_navigation_event(hosts, peers, event);
         self.sync_remote_frame_loading();
+        self.sync_remote_main_frame_state(hosts);
     }
 
     fn handle_navigation_event(
@@ -6357,6 +6428,7 @@ impl WebContents {
     ) {
         self.handle_renderer_message_for_root(hosts, peers, renderer, local_root, msg);
         self.sync_remote_frame_loading();
+        self.sync_remote_main_frame_state(hosts);
     }
 
     /// `renderer` posts `message` to the window of the frame it knows as
@@ -6417,17 +6489,13 @@ impl WebContents {
         // The frame it is for: one of this tab's, or of another tab of its
         // browsing instance (what opened it, what it opened), whose proxy
         // the poster's renderer has.
-        let Some((tree, node)) = self
-            .frame_tree
-            .node_of_remote(renderer, target)
-            .map(|node| (&self.frame_tree, node))
-            .or_else(|| {
-                peers.tabs.iter().find_map(|contents| {
-                    let node = contents.frame_tree.node_of_remote(renderer, target)?;
-                    Some((&contents.frame_tree, node))
-                })
+        let here = self.frame_tree.node_of_remote(renderer, target);
+        let Some((tree, node)) = here.map(|node| (&self.frame_tree, node)).or_else(|| {
+            peers.tabs.iter().find_map(|contents| {
+                let node = contents.frame_tree.node_of_remote(renderer, target)?;
+                Some((&contents.frame_tree, node))
             })
-        else {
+        }) else {
             return;
         };
         let Some(host) = tree.host(node).filter(|host| !host.crashed).cloned() else {
@@ -6439,17 +6507,32 @@ impl WebContents {
         }) {
             return;
         }
-        let source = source
-            .and_then(
+        let source =
+            source.and_then(
                 |source| match self.frame_tree.lookup_local(renderer, source) {
                     Some(LocalLookup::Current(source)) => Some(source),
                     _ => None,
                 },
-            )
-            .and_then(|source| match self.token_in(source, host.renderer_id()) {
-                Some(FrameToken::Remote(proxy)) => Some(proxy),
-                _ => None,
-            });
+            );
+        // The receiver's renderer is to have the poster's frame, for
+        // `event.source` and its answer. Frames of one tree all have each
+        // other; a frame of another tab may never have heard of this one
+        // (a popup posting to a frame inside the page that opened it, or to
+        // that page once it went to another site), so its renderer mirrors
+        // this tab now, and what opened it (`RouteMessageEvent` creates the
+        // source's proxy and its opener chain on demand).
+        if here.is_none()
+            && let Some(source) = source
+            && self.token_in(source, host.renderer_id()).is_none()
+        {
+            self.create_opener_proxies(hosts, peers, &host.site_instance);
+            let root_opener = self.opener_token_in(peers, host.renderer_id());
+            self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);
+        }
+        let source = source.and_then(|source| match self.token_in(source, host.renderer_id()) {
+            Some(FrameToken::Remote(proxy)) => Some(proxy),
+            _ => None,
+        });
         host.handle.send(RendererMsg::PostMessageEvent {
             target: host.local_token,
             source,
@@ -6457,6 +6540,42 @@ impl WebContents {
             target_origin: target_origin.map(str::to_owned),
             message: message.clone(),
         });
+    }
+
+    /// `RenderFrameProxyHost::RouteCloseEvent`, `FocusPage`: `act` on the
+    /// tab whose main frame `renderer` knows by proxy `target`, this one or
+    /// another of its browsing instance (only those are looked in:
+    /// "different BrowsingInstances should not be able to close each
+    /// other's windows"). The renderer checked it is a main frame: one
+    /// that asks of another frame is ended. A proxy it no longer has is
+    /// nothing (the tab went as the request was on its way).
+    fn route_to_main_frame(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        renderer: RendererId,
+        target: RemoteFrameToken,
+        act: impl FnOnce(&mut WebContents),
+    ) {
+        let found = if let Some(node) = self.frame_tree.node_of_remote(renderer, target) {
+            Some((&mut *self, node))
+        } else {
+            peers.tabs.iter_mut().find_map(|contents| {
+                let node = contents.frame_tree.node_of_remote(renderer, target)?;
+                Some((&mut **contents, node))
+            })
+        };
+        let Some((contents, node)) = found else {
+            return;
+        };
+        if node != contents.frame_tree.root() {
+            return self.received_bad_message_from(
+                hosts,
+                renderer,
+                BadMessageReason::RemoteMainFrameRequestOfSubframe,
+            );
+        }
+        act(contents);
     }
 
     /// Each child frame's loading, told to its parent's renderer where that
@@ -6745,6 +6864,35 @@ impl WebContents {
                 if renderer == self.main_handle().id() {
                     self.close_requested = true;
                 }
+            }
+            // `FrameTreeNode::SetOpener(nullptr)`, and `UpdateOpener` to
+            // the renderers that have the main frame's proxy: its window's
+            // `opener` reads null there too.
+            RendererHostMsg::DidChangeOpener { frame } => {
+                let root = self.frame_tree.root();
+                if self.frame_tree.lookup_local(renderer, *frame)
+                    == Some(LocalLookup::Current(root))
+                {
+                    self.opener = None;
+                    for (proxy_renderer, proxy) in self.frame_tree.proxies(root) {
+                        if let Some(host) = hosts.host_by_id(proxy_renderer) {
+                            host.send_process(RendererMsg::UpdateOpener {
+                                frame: FrameToken::Remote(proxy.token),
+                                opener: None,
+                            });
+                        }
+                    }
+                }
+            }
+            RendererHostMsg::RouteCloseEvent { target } => {
+                self.route_to_main_frame(hosts, peers, renderer, *target, |contents| {
+                    contents.close_requested = true;
+                });
+            }
+            RendererHostMsg::FocusPage { target } => {
+                self.route_to_main_frame(hosts, peers, renderer, *target, |contents| {
+                    contents.focus_requested = true;
+                });
             }
             RendererHostMsg::SetCursor(cursor) => {
                 if let Some(sender_root) = self

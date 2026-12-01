@@ -255,6 +255,17 @@ pub trait FrameClient {
         let _ = (target, initiator, url, replace, has_user_activation);
     }
 
+    /// Script of frame `initiator` closed the window of another process
+    /// whose proxy is `target`, a main frame's it may close (Blink's
+    /// `RemoteMainFrameHost::RouteCloseEvent`), or, as what opened it,
+    /// focused it (`FocusPage`): the browser's to do. Nothing by default.
+    fn route_close_event(&mut self, target: crate::RemoteFrameToken) {
+        let _ = target;
+    }
+    fn focus_page(&mut self, target: crate::RemoteFrameToken) {
+        let _ = target;
+    }
+
     /// A message posted to a window of another process, as its task runs:
     /// the browser's to route (Blink's `RemoteFrameHost::RouteMessageEvent`).
     /// Dropped by default.
@@ -1056,6 +1067,22 @@ pub trait ScriptEngine: ParserHost {
         _init: RemoteFrameInit,
     ) -> Option<Box<dyn FrameLayout>> {
         self.destroy_local_root(root)
+    }
+
+    /// Script opened local root `root`'s page, as the browser tells of a
+    /// main frame whose document came to this process (Blink's
+    /// `Page::SetOpenedByDOM`): its window is one script may close.
+    fn set_opened_by_script(&mut self, _root: crate::FrameId) {}
+
+    /// Of the page whose main frame is proxy `remote`: whether script
+    /// opened it, and its session history's length, as the browser tells
+    /// (what a remote window's `close()` decides by).
+    fn set_remote_page_state(
+        &mut self,
+        _remote: crate::RemoteFrameToken,
+        _opened_by_script: bool,
+        _history_length: u32,
+    ) {
     }
 
     /// The frame that opened `frame`'s browsing context is `opener` now, as

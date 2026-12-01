@@ -583,6 +583,8 @@ struct LocalRootWidget {
     /// The frame that opened its browsing context, as the browser told
     /// with it: the engine's once it has the local root.
     opener: Option<FrameToken>,
+    /// Script opened its page, as the browser told with it.
+    opened_by_script: bool,
     /// Browser sender bound to `self.token`.
     to_browser: BrowserSender,
     /// The widget created on `CreateLocalRoot`, until this local root's first
@@ -697,6 +699,9 @@ pub(super) struct PendingRemoteFrame {
     pub(super) is_main_frame: bool,
     pub(super) replication: FrameReplicationState,
     pub(super) opener: Option<FrameToken>,
+    /// Its page's state, for a main frame's, as the browser last told
+    /// (`RemoteMainFrameState`).
+    pub(super) page_state: Option<(bool, u32)>,
     pub(super) surface_id: Option<protocol::viz::SurfaceId>,
     pub(super) crashed: bool,
 }
@@ -1237,6 +1242,7 @@ impl RenderThread {
         replication: FrameReplicationState,
         replaces: Option<RemoteFrameToken>,
         opener: Option<FrameToken>,
+        opened_by_script: bool,
         frame_sink_id: FrameSinkId,
         visual_properties: VisualProperties,
         hidden: bool,
@@ -1319,6 +1325,7 @@ impl RenderThread {
             replication,
             replaces,
             opener,
+            opened_by_script,
             to_browser: bound,
             widget,
             visual_properties: VisualProperties::default(),
@@ -1556,6 +1563,7 @@ impl RenderThread {
                 // Script of this process opened it: the engine has its
                 // opener from the open.
                 opener: None,
+                opened_by_script: false,
                 to_browser: opened.to_browser,
                 widget,
                 visual_properties: VisualProperties::default(),
@@ -1815,6 +1823,7 @@ impl RenderThread {
             is_main_frame,
             replication,
             opener,
+            page_state: None,
             surface_id: None,
             crashed: false,
         });
@@ -1920,6 +1929,7 @@ impl RenderThread {
                 replication,
                 replaces,
                 opener,
+                opened_by_script,
                 frame_sink_id,
                 visual_properties,
                 hidden,
@@ -1935,6 +1945,7 @@ impl RenderThread {
                     replication,
                     replaces,
                     opener,
+                    opened_by_script,
                     frame_sink_id,
                     visual_properties,
                     hidden,
@@ -1987,6 +1998,37 @@ impl RenderThread {
             }
             RendererMsg::DeleteRemoteFrame { remote } => {
                 self.handle_delete_remote_frame(remote);
+            }
+            RendererMsg::UpdateOpener { frame, opener } => {
+                if let Some(engine) = &mut self.engine {
+                    engine.set_frame_opener(frame, opener);
+                } else if let FrameToken::Remote(remote) = frame
+                    && let Some(pending) = self
+                        .pending_remote_frames
+                        .iter_mut()
+                        .find(|rf| rf.token == remote)
+                {
+                    pending.opener = opener;
+                } else if let FrameToken::Local(local) = frame
+                    && let Some(root) = self.local_roots.iter_mut().find(|r| r.token == local)
+                {
+                    root.opener = opener;
+                }
+            }
+            RendererMsg::RemoteMainFrameState {
+                remote,
+                opened_by_script,
+                history_length,
+            } => {
+                if let Some(engine) = &mut self.engine {
+                    engine.set_remote_page_state(remote, opened_by_script, history_length);
+                } else if let Some(pending) = self
+                    .pending_remote_frames
+                    .iter_mut()
+                    .find(|rf| rf.token == remote)
+                {
+                    pending.page_state = Some((opened_by_script, history_length));
+                }
             }
             RendererMsg::DidUpdateReplicationState {
                 remote,
@@ -4036,6 +4078,7 @@ mod tests {
         assert!(thread.handle_message(
             None,
             RendererMsg::CreateLocalRoot {
+                opened_by_script: false,
                 opener: None,
                 local_root: sub_local,
                 devtools_frame_token: DevToolsFrameToken([0xB3; 16]),
@@ -4485,6 +4528,7 @@ mod tests {
         thread.handle_message(
             None,
             RendererMsg::CreateLocalRoot {
+                opened_by_script: false,
                 opener: None,
                 local_root: root,
                 devtools_frame_token: DevToolsFrameToken([0x22; 16]),

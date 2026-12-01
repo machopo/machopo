@@ -44,6 +44,15 @@ pub struct RemoteWindow {
     /// Its frame is gone: it has no browsing context (its members answer
     /// as a discarded document's window's).
     detached: Cell<bool>,
+    /// Script here closed it (`close()`): `closed` from then on, before
+    /// the browser has taken its frame away (Blink's `window_is_closing_`).
+    closing: Cell<bool>,
+    /// Whether script opened its page, and how long that page's session
+    /// history is, as the browser last told of a top-level one (Blink's
+    /// `Page::OpenedByDOM` and `BackForwardLength` of a remote main
+    /// frame's page): whether script may close it.
+    opened_by_script: Cell<bool>,
+    history_length: Cell<u32>,
     /// Its frame is loading, as the browser last told (Blink's
     /// `RemoteFrame::IsLoading`): it delays the `load` of the document its
     /// `<iframe>` is in, as a child frame of this process does. One made
@@ -137,6 +146,9 @@ impl<'gc> Cx<'_, 'gc> {
                 opener: None,
                 remote_opener: None,
                 detached: Cell::new(false),
+                closing: Cell::new(false),
+                opened_by_script: Cell::new(false),
+                history_length: Cell::new(0),
                 loading: Cell::new(matches!(parent, RemoteWindowParent::Owner(_))),
                 wrapper: (),
                 location_wrapper: (),
@@ -236,6 +248,34 @@ impl<'gc> Cx<'_, 'gc> {
         };
         window.opener.set(self.gc, local);
         window.remote_opener.set(self.gc, remote);
+    }
+
+    /// Whether script here closed `window`.
+    pub fn remote_window_closing(&self, window: Gc<'gc, RemoteWindow>) -> bool {
+        window.closing.get()
+    }
+
+    /// Script here closed `window`.
+    pub fn set_remote_window_closing(&self, window: Gc<'gc, RemoteWindow>) {
+        window.closing.set(true);
+    }
+
+    /// Whether script opened `window`'s page, and how long its session
+    /// history is, as the browser last told.
+    pub fn remote_window_page_state(&self, window: Gc<'gc, RemoteWindow>) -> (bool, u32) {
+        (window.opened_by_script.get(), window.history_length.get())
+    }
+
+    /// `window`'s page was opened by script or not, and its session
+    /// history is `history_length` long, as the browser tells.
+    pub fn set_remote_window_page_state(
+        &self,
+        window: Gc<'gc, RemoteWindow>,
+        opened_by_script: bool,
+        history_length: u32,
+    ) {
+        window.opened_by_script.set(opened_by_script);
+        window.history_length.set(history_length);
     }
 
     /// Whether `window`'s frame is gone.

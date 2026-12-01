@@ -827,6 +827,39 @@ impl ScriptEngine for V8Engine {
         crate::frames::set_frame_opener(self.state(), frame, opener);
     }
 
+    fn set_opened_by_script(&mut self, root: FrameId) {
+        let state = self.state();
+        if let Some(data) = state.frames.local_root_data_mut(root) {
+            data.opened_by_script = true;
+        }
+        // One whose document has committed: its window's.
+        if let Some(document) = state.frames.get(root).map(|frame| frame.document.clone()) {
+            state.dom.mutate(|cx| {
+                if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                    cx.set_window_opened_by_script(window, true);
+                }
+            });
+        }
+    }
+
+    fn set_remote_page_state(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        opened_by_script: bool,
+        history_length: u32,
+    ) {
+        let state = self.state();
+        if let Some(window) = state.frames.remote(remote).map(|rf| rf.window.clone()) {
+            state.dom.mutate(|cx| {
+                cx.set_remote_window_page_state(
+                    window.get(cx.gc),
+                    opened_by_script,
+                    history_length,
+                );
+            });
+        }
+    }
+
     fn has_local_root(&mut self, root: FrameId) -> bool {
         self.state().frames.has_local_root(root)
     }
@@ -2701,6 +2734,17 @@ impl V8Engine {
                     state.dom.mutate(|cx| {
                         if let Some(window) = cx.window_of(document.get(cx.gc)) {
                             cx.set_window_opener(window, opener.get(cx));
+                        }
+                    });
+                }
+                if state
+                    .frames
+                    .local_root_data(local_root)
+                    .is_some_and(|data| data.opened_by_script)
+                {
+                    state.dom.mutate(|cx| {
+                        if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                            cx.set_window_opened_by_script(window, true);
                         }
                     });
                 }

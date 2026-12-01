@@ -59,6 +59,9 @@ pub(crate) struct FrameState {
     changes: Cell<Vec<ElementChange>>,
     navigations: Cell<Vec<NavigationRequest>>,
     remote_navigations: Cell<Vec<RemoteNavigationRequest>>,
+    /// What script asked of windows of other processes since the engine
+    /// last took them.
+    remote_window_requests: Cell<Vec<RemoteWindowRequest>>,
     blob_urls: Cell<Vec<BlobUrlRequest>>,
     /// `fetch()`s to start and to cancel, in order (`fetch`).
     pub(crate) fetches: Cell<Vec<crate::FetchHostRequest>>,
@@ -100,6 +103,25 @@ pub struct RemoteNavigationRequest {
     pub initiator: NodeId,
     pub url: String,
     pub replace: bool,
+}
+
+/// What script asks of a top-level window of another process, which the
+/// browser does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteWindowAsk {
+    /// `close()`: its tab closes.
+    Close,
+    /// `focus()`: its tab comes to the front.
+    Focus,
+}
+
+/// `ask` of the window of another process whose token is `target`, by
+/// `initiator`'s document's script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWindowRequest {
+    pub target: [u8; 16],
+    pub initiator: NodeId,
+    pub ask: RemoteWindowAsk,
 }
 
 /// Who asked for a navigation (HTML's source document): a document (a
@@ -176,6 +198,10 @@ pub enum FrameNavigation {
     /// Script called `window.close()` on a script-closable top-level
     /// browsing context: the browser closes its tab.
     Close,
+    /// Script set a top-level window's `opener` to null (HTML's disowning
+    /// its opener): the browser forgets who opened its tab, and tells the
+    /// other processes that have it.
+    Disown,
 }
 
 pub(crate) const FOCUSED_FRAME_LOCAL: u8 = 0;
@@ -394,6 +420,34 @@ impl<'gc> Cx<'_, 'gc> {
         self.changes
             .microtasks
             .set(self.changes.microtasks.get() | Microtasks::ELEMENTS);
+    }
+
+    /// `ask` of `target`, a window of another process, as `initiator`'s
+    /// document's script asked: recorded for the engine, as
+    /// `request_navigation`.
+    pub fn request_of_remote_window(
+        &self,
+        target: Gc<'gc, crate::RemoteWindow>,
+        initiator: NodeRef<'gc>,
+        ask: RemoteWindowAsk,
+    ) {
+        let state = &self.changes.frames;
+        let mut requests = state.remote_window_requests.take();
+        requests.push(RemoteWindowRequest {
+            target: self.remote_window_token(target),
+            initiator: self.node_id(initiator),
+            ask,
+        });
+        state.remote_window_requests.set(requests);
+        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | Microtasks::ELEMENTS);
+    }
+
+    /// What was asked of windows of other processes since the last time,
+    /// in order, taken.
+    pub fn take_remote_window_requests(&self) -> Vec<RemoteWindowRequest> {
+        self.changes.frames.remote_window_requests.take()
     }
 
     /// The navigations of frames of other processes asked for since the

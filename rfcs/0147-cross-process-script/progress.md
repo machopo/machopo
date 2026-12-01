@@ -15,7 +15,7 @@
 | 3a. `postMessage`：`RouteMessageEvent`、`PostMessageEvent`、transfer 的 `ArrayBuffer`、`event.source` | 完成 | 2026-12-01 |
 | 3b. 導覽：遠端的 `location`、具名的導覽、「能不能導覽」 | 完成 | 2026-12-01 |
 | 4a. 跨網站彈出視窗的 `opener`：Browser 記 opener、跨分頁的借用、main frame 的 proxy、opener 的鏈 | 完成 | 2026-12-01 |
-| 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 還沒開始 | |
+| 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 完成（同一個 process 的 `focus()` 帶到前面沒做） | 2026-12-01 |
 | 5. 跨 renderer 的 `MessagePort`：port router（開始前再確認一次） | 還沒開始 | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
 
@@ -152,3 +152,14 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **沒做、記成限制的**（`docs/limitations.md`）：`event.source` 在收的 process 沒有來源的 proxy 時是 `null`（第 18 條，4b）；用名字找不到別的 process 的最上層 window（4b）；Browser 自己發起、當場 commit 的導覽不帶 opener；opener 的環只認第一圈；別的 process 的 script 把 window 導覽到 `about:blank` 時 script 那一側把它當成別的 origin（renderer 靠「這個 process 裡問的那份文件」決定 origin，問的和 commit 的不是同一個 local root 時找不到；這個在 3b 就有，這次寫測試才看到）。
 - **留著沒清的**：別的分頁的樹裡，給一個已經結束的 renderer 的 proxy 記錄不會馬上拿掉（送訊息時找不到那個 host 就跳過）；renderer 裡只剩 main frame 的 proxy 的 page，proxy 刪掉之後 page 的記錄留著。兩個都很小，4b 一起整理。
 - **跑過的**：`cargo test --workspace` 5617 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試（58 個）一起連跑 80 次都過。
+
+### 4b（2026-12-01，Linux，Fedora 45，x86_64；V8 是 `machopo-v152.2.0-34`）
+
+- **新的測試**：`dom_js` 的 `remote_opener` 多 5 個（遠端 window 的 `close()`：history 兩筆不是 script 開的不關、一筆的關、script 開的不管幾筆都關、子 browsing context 不關、關過的不再送、`closed` 當下是 `true`；`focus()` 只有開它的人送；`opener = null` 只告訴 Browser 一次；用名字找到別的 process 的最上層 window，不在了或關了的找不到）。`shell` 的 `site_per_process` 多 12 個（6 個情境，in-process 和多 process 各一）：跨 process 關視窗（先被拒絕、再關掉）；彈出視窗跨網站後自己關（兩個，第二個進已經在跑的 process）；`opener = null`；開它的頁面把彈出視窗帶到前面、反過來不行；彈出視窗送訊息給開它的頁面裡別的網站的 iframe（來源按需補）；用名字找。4a 的「開它的頁面自己離開」多斷言回覆到得了來源。
+- **mutation test**（`mutants-4b.toml`）：33 個，33 個抓到。第一輪 6 個沒抓到：1 個是多餘的條件（`related_remote_windows` 排除自己的 page 的 main frame：名字在自己的樹裡會先找到它），拿掉了；5 個補了測試，都是原本的情境裡預設值剛好也會過（遠端 page 的狀態沒送到時是「不是 script 開的、history 0 筆」，照樣關得掉；彈出視窗進新的 process 走的是引擎還沒建時的那條路）：讓被關的那一邊先有兩筆以上的 history、在 proxy 建好之後才加 entry、第二個彈出視窗進已經在跑的 process。
+- **找到的 bug**：手寫的成員呼叫（`close()`、`focus()`）沒有先 `prepare_incumbent_window()`，拿不到呼叫的 realm，整個不動（引擎測試抓到；第一個斷言還因此「對了」）。宣告表展開的成員是參數的型別在取參數時準備的，沒有參數的要自己來。
+- **新測試自己的競爭**（修掉了）：頁面在 `say(...)` 之後馬上被關掉或被導覽走時，回報的請求有時送不出去（80 次裡 5 次；3b 的 `oopif_remote_navigation` 也是，100 次 1 次）。改成由不會被關的那一頁回報、用分頁的出現和消失判斷，或等回報的請求有回應才做下一步。同樣的：`postMessage` 之後馬上 `close()` 自己，訊息不一定送得出去（Chrome 的 `close()` 是之後的 task 才關，訊息先走；machopo 沒有查是不是真的不同，測試避開了）。
+- **沒照決定做完的**：第 8 條的「同一個 process 的情況一起補」沒有做（彈出視窗和開它的頁面在同一個 process 時 `w.focus()` 不把分頁帶到前面）：`window.focus()` 的宣告是 host 形式的、沒有參數，拿不到 incumbent realm，要改宣告的形式。記在 `docs/limitations.md`。
+- **寫測試時看到、沒有查的**：這個 process 自己的 `close()` 讀的 session history 長度在同一個 task 裡的 `pushState` 之後還是舊的（`pushState(); close()` 關得掉不是 script 開的視窗）。不是這一段改的，沒有確認是不是和 Chrome 不同。
+- **整理**：main frame 離開的 renderer 跟著結束時，其他分頁的樹裡給它的 proxy 記錄一起拿掉。renderer 裡只剩 proxy 的 page 的記錄還是沒清。
+- **跑過的**：`cargo test --workspace` 5634 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`oopif_` 的測試（70 個）一起連跑 120 次都過。

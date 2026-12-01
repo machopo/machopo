@@ -367,6 +367,8 @@ pub struct LocalRootInit {
     /// The frame that opened its browsing context, as that renderer knows
     /// it (a main frame's; none for one nothing there opened).
     pub opener: Option<protocol::FrameToken>,
+    /// Whether script opened its page (a main frame's).
+    pub opened_by_script: bool,
     pub frame_sink_id: FrameSinkId,
     pub visual_properties: VisualProperties,
     pub hidden: bool,
@@ -1093,6 +1095,7 @@ impl RenderProcessHost {
             replication: init.replication,
             replaces: init.replaces,
             opener: init.opener,
+            opened_by_script: init.opened_by_script,
             frame_sink_id: init.frame_sink_id,
             visual_properties: init.visual_properties,
             hidden: init.hidden,
