@@ -325,7 +325,7 @@ to_writer.close_lane(7);
 - **沒有空的 region 時**（還沒建、都還在被讀）：這則照一般的路送（host 複製），同時向 host 要一塊（`LaneWanted`），下一則用。算在 host 給這個對端寫的總量裡（`Config::peer_region_limit`）。
 - **寫的對端什麼時候能再寫一塊**：讀的對端放掉它（`Released` 給 host），host 才告訴寫的對端；host 複製走的，host 自己放掉時就告訴。
 - **關掉**：`close_lane`，或兩條通道的任何一條結束。讀的對端被告知拿掉 mapping（還在讀的那一份留到讀完），寫的對端回覆之後 host 也拿掉，額度還回去。通道的編號不重複用（要比這個端點開過的都大）。
-- `Platform::create_lane` 回 `None` 的平台（目前 macOS、Windows）沒有通道：`LaneWanted` 沒有回應，內容都走複製。
+- `Platform::create_lane` 回 `None` 的平台（目前 Windows）沒有通道：`LaneWanted` 沒有回應，內容都走複製。
 - `endpoint::relayed()`：這個 process 用編號轉送過幾次，給測試和量測看。
 
 為什麼讀的對端換不了人、為什麼它寫不了，在 `crates/ipc/soundness.md` 的 G4、G10 和 K2。
@@ -394,13 +394,16 @@ let channel = ipc::platform::inherited()?;
 let (mine, handle) = memory::create(len, false)?;   // mine 可寫；handle 只有讀的權限
 // 對方寫（Chromium 的 UnsafeSharedMemoryRegion）
 let (mine, handle) = memory::create(len, true)?;    // mine 只 map 成唯讀；handle 可寫
+// 一個對端寫、另一個對端讀（通道）
+let (mine, writers, readers) = memory::create_lane(len)?;  // mine 唯讀；writers 可寫；readers 只有讀的權限
 // 收到 handle 的一端
 let theirs = memory::map(&handle, len, writable)?;
 ```
 
-- 只有這兩種。Chromium 的第三種（可寫、能轉成唯讀一次）不做：只有 Browser 建 region，沒有那種轉手。
+- 一般的 region 只有前兩種。Chromium 的第三種（可寫、能轉成唯讀一次）不做：只有 Browser 建 region，沒有那種轉手。
 - **只能讀的 handle** 是對建的一端自己的 mapping 另建的、只有讀權限的 entry；kernel 不讓它 map 成可寫。能寫的那個 right 不離開 `create`。
 - **唯讀的 mapping 一直是唯讀的**：map 時最大的保護就是現在的保護，之後改不成可寫。
+- **通道的 region**（`create_lane`）：一塊新的記憶體，可寫的 entry 給寫的對端，host 自己 map 成唯讀，從那一份另建只有讀權限的 entry 給讀的對端。權限是每個 entry 自己的（Linux 的 seal 是整個檔案的），所以三樣一次建好，讀的那個 entry 只是等寫的對端說 map 好了才交出去；host 的那一份和讀的對端的一樣，之後改不成可寫。
 - **長度要是整頁**（region 的那幾種長度都是）：kernel 會把長度進位，進位過的不是要的那一塊，不建。map 可以少於整塊（它的開頭），不能多。
 - `Mapping`：drop 時解除，實作 `Memory`。region 的 handle 是一個 `SendRight`（下面）。
 
@@ -603,7 +606,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的三個 TLA+ 模型（T
 
 `tla/Channel.tla`（通道的一端：佇列的上限、結束只報告一次、理由是第一個、之後不交出訊息、沒有東西留著等）、`tla/Regions.tla`（region 給哪個 peer、先告知再提到、寫進去、對方真的讀到那則訊息時才還、peer 不在了之後不轉給別人）、`tla/Lanes.tla`（通道：region 只屬於一個讀者、寫的對端只在被告知的通道裡寫、port 的另一端離開前要等寫的對端回覆、回覆帶序號）、`tla/Pipe.tla`（管道的額度、回報的門檻、結尾和取消在路上交錯、亂回報的讀的一端、不會卡住）。`tla/check.py` 用 TLC 檢查每個模型成立，再把每一部分拿掉（模型的 `Mutation`），確認 TLC 找得到列出來的那個反例。TLC 的 jar 第一次跑時下載（釘住版本和 SHA-256，放在 `target/tla/`），要有 Java。
 
-`src/platform/macos/memory.rs` 的單元測試（只在 macOS；同一個 process 裡把 handle 再 map 一次當成對方）：建的一端寫的、對方讀得到，而且是同一塊記憶體、不是當時的複本（handle 建好、map 好之後才寫的也看得到）；只能讀的 handle map 成可寫會失敗；對方寫的、建的一端讀得到；唯讀的 mapping 改不成可寫（對方的、建的一端對「對方寫」那一塊的、可寫的 region 唯讀 map 的）；有 mapping 在，放掉 handle 記憶體還在；map 超過長度失敗、少於可以；不是整頁的長度不建；kernel 拒絕的呼叫不給 handle；不是 region 的 port map 不了；handle drop 就是放掉 right、`into_raw` 之後不放；mapping drop 就是解除（map 又 drop 4 GiB，位址空間沒有長大；留著的時候有長大）；池子和表接在真的 region 上。這一組重複跑 300 次、整組單元測試平行跑 50 次都過。
+`src/platform/macos/memory.rs` 的單元測試（只在 macOS；同一個 process 裡把 handle 再 map 一次當成對方）：建的一端寫的、對方讀得到，而且是同一塊記憶體、不是當時的複本（handle 建好、map 好之後才寫的也看得到）；只能讀的 handle map 成可寫會失敗；對方寫的、建的一端讀得到；唯讀的 mapping 改不成可寫（對方的、建的一端對「對方寫」那一塊的、可寫的 region 唯讀 map 的）；有 mapping 在，放掉 handle 記憶體還在；map 超過長度失敗、少於可以；不是整頁的長度不建；kernel 拒絕的呼叫不給 handle；不是 region 的 port map 不了；handle drop 就是放掉 right、`into_raw` 之後不放；mapping drop 就是解除（map 又 drop 4 GiB，位址空間沒有長大；留著的時候有長大）；池子和表接在真的 region 上；通道的 region：寫的對端寫的、讀的對端和 host 讀得到（讀的 map 好之後才寫的也是），同一塊另有可寫的 entry 在時讀的對端用 handle map 成可寫、mapping 改成可寫、remap 之後改成可寫、從它的 mapping 或 entry 建可寫的 entry 都失敗（同樣的呼叫對寫的那一份成功），host 那一份改不成可寫，寫的 entry 在讀的 map 之後照樣 map 得成可寫，host 的 mapping 和兩個 handle 都放掉之後兩個對端照樣共用，不是整頁的長度不建、map 超過長度失敗。這一組重複跑 300 次、整組單元測試平行跑 50 次都過。
 
 `src/platform/linux/memory.rs` 的單元測試（只在 Linux；同一個 process 裡把 handle 再 map 一次當成對方）：建的一端寫的、對方讀得到，而且是同一塊記憶體；只能讀的 handle map 成可寫會失敗，`write` 不進去，經過 `/proc/self/fd` 重新開成可寫的也一樣；對方唯讀的 mapping `mprotect` 不成可寫；兩端各自只把自己寫的那一種 map 成可寫（看 `/proc/self/maps`）；對方寫的、建的一端讀得到；兩種 region 都不能縮短、加長、再加 seal，seal 就是該有的那幾個；kernel 有 `MFD_NOEXEC_SEAL` 時 region 不能改成可執行；kernel 不認得旗標時不帶它再問一次，別的拒絕不再問，認得的只問一次（用假的 `memfd_create`）；有 mapping 在，放掉 handle 記憶體還在；map 超過長度和長度 0 失敗、少於可以；還能縮短的檔案、`/dev/null`、socket 都不 map；mapping drop 就是解除（數 `/proc/self/maps` 裡這個 memfd 的 mapping）；池子和表接在真的 region 上。
 
@@ -618,7 +621,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的三個 TLA+ 模型（T
 
 `src/platform/macos/channel.rs` 的單元測試（兩端在同一個 process 裡，各有自己的 `PortWaiter`；每個測試自己設 10 秒的時限）：一個 `PortWaiter` 等四條通道，分得出各是哪一條的（加入之前就到的也收得到），一條的對方不在了只有那一條被告知，拿掉之後到它的 port 的不算，關掉的一端加不進去；還沒加入迴圈的一端叫醒沒有作用；一端寫的另一端整則拿到（內嵌和 out-of-line 的長度都有）；handle 跟著訊息、送出去之後不在寫的人手上、收的一端 map 得到同一塊；叫醒 20 次只報一次、之後下一件事照常；關掉的一端送不出去、對方先收到關之前送的、再被告知；一端 drop 就是對方不在了；佇列滿了回 `WouldBlock`、帶的 handle 還在、對方讀走一則就收到 `Writable`、同一個寫入成功；只有對方的 port 死了、或只有通往這一端的 right 都沒了，各自都是對方不在了；dead-name 通知多給的計數有放掉；receive right 不算 handle；right 的形狀不對、host 先走了，都建不起一端。
 
-`tests/it/process_channel.rs`（兩個真的 process 之間，不分平台：只用 `ipc::platform` 的 `spawn`、`inherited`、`child_gone` 和 `Platform` 的函式，每個平台的那一層都要原樣通過，現在是 macOS、Linux 和 Windows；host 是測試裡真的端點，child 是測試把自己再執行一次；自己動手寫位元組的 child 先等它那一端、再寫，因為有的平台在有 thread 服務之前不寫）：訊息來回；host 的大資料走它建的 region、child 的在沒有 region 時放在訊息裡、給了 region 之後走 region；3 MiB 的字串來回；700 KiB 的管道；child 自己關、host 關、child 直接結束、child 被 kill，另一端都知道，理由對；child 還沒拿它那一端就結束，host 說了 `child_gone` 之後收到對方不在了；child 先睡 1.5 秒不讀，host 連送 3000 則（超過傳輸放得下的），全部照順序回來；child 自己附 handle、送不是訊息的位元組，通道都關掉、什麼都沒交給上層；child 把 host 送的 region map 成可寫會失敗；一條 IO thread（一個迴圈）同時服務四個 child：各自的訊息照順序、大資料各走各的 region，kill 掉一個只有那一條結束，迴圈停下來時其餘的都關掉、child 各自結束。
+`tests/it/process_channel.rs`（兩個真的 process 之間，不分平台：只用 `ipc::platform` 的 `spawn`、`inherited`、`child_gone` 和 `Platform` 的函式，每個平台的那一層都要原樣通過，現在是 macOS、Linux 和 Windows；host 是測試裡真的端點，child 是測試把自己再執行一次；自己動手寫位元組的 child 先等它那一端、再寫，因為有的平台在有 thread 服務之前不寫）：訊息來回；host 的大資料走它建的 region、child 的在沒有 region 時放在訊息裡、給了 region 之後走 region；3 MiB 的字串來回；700 KiB 的管道；child 自己關、host 關、child 直接結束、child 被 kill，另一端都知道，理由對；child 還沒拿它那一端就結束，host 說了 `child_gone` 之後收到對方不在了；child 先睡 1.5 秒不讀，host 連送 3000 則（超過傳輸放得下的），全部照順序回來；child 自己附 handle、送不是訊息的位元組，通道都關掉、什麼都沒交給上層；child 把 host 送的 region map 成可寫會失敗；通道的 region 在兩個 child 之間（三個 process）：寫的 child map 成可寫、寫滿之後說一聲，host 自己那一份讀得到它寫的，之後交給讀的 child 的 handle map 成唯讀讀到的一樣、map 成可寫會失敗（沒有通道的平台這一個什麼都不做）；一條 IO thread（一個迴圈）同時服務四個 child：各自的訊息照順序、大資料各走各的 region，kill 掉一個只有那一條結束，迴圈停下來時其餘的都關掉、child 各自結束。
 
 `tests/it/inherited_pipe.rs`（被 pipe 驅動的 process 的兩端，兩個真的 process 之間；測試把自己再執行一次當成 child，參數以 `--` 結尾，Windows 上加在最後的開關是多的一個測試名稱，不是測試框架不收的選項）：child 讀寫得到它的兩端，host 關掉輸入時 child 結束、host 兩秒內讀到結尾；問第二次是 `Taken`；child 啟動一個活得比它久的 child 之後結束，host 兩秒內讀到結尾（孫 process 沒有繼承到）；八條 thread 同時啟動八個 child，各自只聽到自己的、各自在 child 結束時讀到結尾。macOS 和 Linux 另外：shell 用 `3<&0 4>&1` 交的 pipe 和 socketpair 都收；3、4 沒開著、是 `/dev/null` 時各自回對的原因（由 shell 關掉或接上，不管測試自己開著什麼）；3、4 是空的 process（新的 pipe 就建在 3、4）照樣啟動得了有 pipe 的 child；給了 handle 的開關照樣讀寫 3、4。Windows 另外：沒有開關、不是兩個數字、指的不是 pipe、輸出那一端不是 pipe、兩端是同一個 handle，各自回對的原因；通道的 child 和 pipe 的 child 從好幾條 thread 同時啟動時，通道的 child 拿不到 pipe 的兩端（兩邊共用 `starting_a_child` 的鎖；靠撞上時序，漏抓時是測試通過，不會誤報）。
 

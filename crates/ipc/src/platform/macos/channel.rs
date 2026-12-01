@@ -214,20 +214,20 @@ impl Transport for Channel {
 impl Platform for Channel {
     type Memory = Mapping;
     type Waiter = PortWaiter;
-    // No region is made for one peer to write and another to read here
-    // yet: what would go in one is copied by the end between them.
-    type Lane = std::convert::Infallible;
+    // The reader's entry, made with the region: what an entry may do is
+    // its own from its making, so it waits for nothing but its turn.
+    type Lane = SendRight;
 
     fn map(&self, handle: SendRight, len: usize, writable: bool) -> Option<Mapping> {
         memory::map(&handle, len, writable)
     }
 
-    fn create_lane(&self, _: usize) -> Option<(Mapping, SendRight, Self::Lane)> {
-        None
+    fn create_lane(&self, len: usize) -> Option<(Mapping, SendRight, SendRight)> {
+        memory::create_lane(len)
     }
 
-    fn lane_reader(&self, lane: Self::Lane) -> Option<SendRight> {
-        match lane {}
+    fn lane_reader(&self, lane: SendRight) -> Option<SendRight> {
+        Some(lane)
     }
 
     fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, SendRight)> {

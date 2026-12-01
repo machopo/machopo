@@ -148,6 +148,20 @@ pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, SendRight)> {
     Some((mapping, read_only))
 }
 
+/// Makes a region of `len` bytes (whole pages) that one peer writes and
+/// another reads: this task's mapping of it (to read), the handle the
+/// peer that writes it maps it by, and the one its reader is handed. An
+/// entry's permission is its own, not the memory's: the reader's may only
+/// read from its making, whoever has the other, and whether or not that
+/// peer mapped it yet.
+pub fn create_lane(len: usize) -> Option<(Mapping, SendRight, SendRight)> {
+    let whole = entry(len, None, VM_PROT_READ | VM_PROT_WRITE)?;
+    // To read, and never more: this task copies out of it alone.
+    let mapping = map(&whole, len, false)?;
+    let reader = entry(len, Some(mapping.address), VM_PROT_READ)?;
+    Some((mapping, whole, reader))
+}
+
 #[cfg(test)]
 mod tests {
     use mach2::mach_port::mach_port_deallocate;
@@ -235,6 +249,119 @@ mod tests {
         assert!(!can_be_made_writable(&mine));
         assert!(!can_be_made_writable(&map(&handle, LEN, false).unwrap()));
         assert!(can_be_made_writable(&map(&handle, LEN, true).unwrap()));
+    }
+
+    /// An entry for the memory `parent` is, made from the entry rather
+    /// than from a mapping, with `permission`: `None` when the kernel
+    /// refuses.
+    fn entry_within(parent: &SendRight, len: usize, permission: vm_prot_t) -> Option<SendRight> {
+        let mut size = len as u64;
+        let mut name = MACH_PORT_NULL;
+        // SAFETY: the call reads `size` and writes it and `name`, both
+        // alive for the call; `parent` is a right of this task's.
+        let result = unsafe {
+            mach_make_memory_entry_64(
+                mach_task_self(),
+                &raw mut size,
+                0,
+                permission,
+                &raw mut name,
+                parent.name(),
+            )
+        };
+        if result != KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: the call succeeded: `name` is a new send right, the
+        // test's alone.
+        Some(unsafe { SendRight::from_raw(name) })
+    }
+
+    /// `mapping`'s memory mapped again at another address, shared and not
+    /// copied, with the protection the kernel gives it.
+    fn remapped(mapping: &Mapping) -> Option<Mapping> {
+        let mut address = 0u64;
+        let (mut current, mut most) = (0, 0);
+        // SAFETY: the kernel picks the address (`VM_FLAGS_ANYWHERE`) and
+        // writes it and the two protections, all alive for the call;
+        // nothing of this task's is replaced.
+        let result = unsafe {
+            mach2::vm::mach_vm_remap(
+                mach_task_self(),
+                &raw mut address,
+                mapping.len as u64,
+                0,
+                VM_FLAGS_ANYWHERE,
+                mach_task_self(),
+                mapping.address,
+                0,
+                &raw mut current,
+                &raw mut most,
+                VM_INHERIT_NONE,
+            )
+        };
+        (result == KERN_SUCCESS).then_some(Mapping {
+            address,
+            len: mapping.len,
+        })
+    }
+
+    #[test]
+    fn a_lanes_region_is_its_writers_to_write_and_its_readers_only_to_read() {
+        let (hosts, writers, readers) = create_lane(LEN).unwrap();
+        let writer = map(&writers, LEN, true).unwrap();
+        write(&writer, 0, 0x11);
+        let reader = map(&readers, LEN, false).unwrap();
+        assert_eq!(read(&reader, 0), 0x11);
+        // One memory, not copies of what it held: what is written after
+        // the reader mapped it, the reader and the host read.
+        write(&writer, LEN - 1, 0x22);
+        write(&writer, 0, 0x33);
+        assert_eq!((read(&reader, 0), read(&reader, LEN - 1)), (0x33, 0x22));
+        assert_eq!((read(&hosts, 0), read(&hosts, LEN - 1)), (0x33, 0x22));
+        // The reader has no way to write it, while the entry that may is
+        // there: not by its handle mapped to write, its mapping made
+        // writable, mapped again and made writable, or an entry that may
+        // write made from either.
+        assert!(map(&readers, LEN, true).is_none());
+        assert!(!can_be_made_writable(&reader));
+        let again = remapped(&reader).unwrap();
+        assert_eq!(read(&again, 0), 0x33);
+        assert!(!can_be_made_writable(&again));
+        let both = VM_PROT_READ | VM_PROT_WRITE;
+        assert!(entry(LEN, Some(reader.address), both).is_none());
+        assert!(entry_within(&readers, LEN, both).is_none());
+        // (Asked of what may write, the same calls do: they are made as
+        // they should be.)
+        assert!(can_be_made_writable(&remapped(&writer).unwrap()));
+        assert!(entry(LEN, Some(writer.address), both).is_some());
+        assert!(entry_within(&writers, LEN, both).is_some());
+        assert!(entry_within(&readers, LEN, VM_PROT_READ).is_some());
+        // Nor has the host: its own mapping is to read for good.
+        assert!(!can_be_made_writable(&hosts));
+        assert!(entry(LEN, Some(hosts.address), both).is_none());
+        // The writer's maps to write after the reader's was mapped too:
+        // the reader's permission is its entry's, not the memory's.
+        let later = map(&writers, LEN, true).unwrap();
+        write(&later, 1, 0x44);
+        assert_eq!(read(&reader, 1), 0x44);
+        // The host's mapping and both handles gone, the peers' mappings
+        // still share the memory.
+        drop((hosts, writers, readers));
+        write(&writer, 2, 0x55);
+        assert_eq!(read(&reader, 2), 0x55);
+    }
+
+    #[test]
+    fn a_lane_is_made_only_at_a_length_of_whole_pages_and_maps_no_more() {
+        assert!(create_lane(LEN + 1).is_none());
+        assert!(create_lane(1).is_none());
+        assert!(create_lane(0).is_none());
+        let (hosts, writers, readers) = create_lane(LEN).unwrap();
+        assert_eq!(hosts.len(), LEN);
+        assert!(map(&writers, LEN + 1, true).is_none());
+        assert!(map(&readers, 2 * LEN, false).is_none());
+        assert_eq!(map(&readers, LEN, false).unwrap().len(), LEN);
     }
 
     #[test]

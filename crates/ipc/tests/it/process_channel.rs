@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ipc::core::channel::{Gone, MAX_QUEUED_BYTES, Transport};
 use ipc::core::frame::{BadMessage, Encoder};
+use ipc::core::region::{Pool, Table};
 use ipc::data_pipe::{self, Read, TryWriteError};
 use ipc::endpoint::{
     self, Config, Event, Handler, IoLoop, Link, LoopHandle, Platform, Received, Waited, Waiter,
@@ -65,6 +66,12 @@ const BAD_MESSAGE: i32 = 22;
 pub(crate) const OTHER: i32 = 23;
 pub(crate) const SETUP: i32 = 24;
 const WRITABLE: i32 = 31;
+const MISMATCH: i32 = 32;
+
+/// A lane's region between two children: as long as what the child that
+/// tries to map to write maps, so that a refusal is the permission's.
+const LANE_LEN: usize = 256 * KIB;
+const LANE_SALT: u8 = 5;
 
 fn gone_code(gone: Gone) -> i32 {
     match gone {
@@ -158,17 +165,32 @@ impl<'a> Alone<'a> {
     /// The next event, with the handle a read came with mapped to write
     /// if `map` says to: whether it could be.
     fn next(&mut self, map: Option<usize>) -> (Event, Option<bool>) {
-        let channel = self.channel;
+        let (event, handle) = self.next_with_handle();
+        let mapped = handle
+            .zip(map)
+            .map(|(handle, len)| self.channel.map(handle, len, true).is_some());
+        (event, mapped)
+    }
+
+    /// The next event, and the handle a read came with.
+    fn next_with_handle(&mut self) -> (Event, Option<<Channel as Transport>::Handle>) {
         self.waiter.wait(|waited| match waited {
             Waited::Interrupted => (Event::Woken, None),
-            Waited::Channel { event, handles, .. } => {
-                let mapped = handles
-                    .pop()
-                    .zip(map)
-                    .map(|(handle, len)| channel.map(handle, len, true).is_some());
-                (event, mapped)
-            }
+            Waited::Channel { event, handles, .. } => (event, handles.pop()),
         })
+    }
+
+    /// The handle the next read comes with: `Err` with what the child
+    /// exits with when none comes.
+    fn handle(&mut self) -> Result<<Channel as Transport>::Handle, i32> {
+        for _ in 0..100 {
+            match self.next_with_handle() {
+                (Event::Read, Some(handle)) => return Ok(handle),
+                (Event::PeerGone, _) => return Err(OTHER),
+                _ => {}
+            }
+        }
+        Err(SETUP)
     }
 }
 
@@ -253,7 +275,7 @@ fn rogue(role: &str, channel: &Channel) -> i32 {
         "map" => {
             let mut alone = Alone::new(channel);
             for _ in 0..100 {
-                match alone.next(Some(256 * KIB)) {
+                match alone.next(Some(LANE_LEN)) {
                     (Event::Read, Some(true)) => return WRITABLE,
                     (Event::Read, Some(false)) => return 0,
                     (Event::PeerGone, _) => return OTHER,
@@ -261,6 +283,46 @@ fn rogue(role: &str, channel: &Channel) -> i32 {
                 }
             }
             SETUP
+        }
+        // The host sends a lane's region to write: written whole, said
+        // so, and kept mapped till the host goes.
+        "lane_writer" => {
+            let mut alone = Alone::new(channel);
+            let mapping = match alone.handle() {
+                Ok(handle) => channel.map(handle, LANE_LEN, true),
+                Err(code) => return code,
+            };
+            let mut pool = Pool::new(LANE_LEN);
+            if mapping.is_none_or(|mapping| pool.add(0, mapping).is_err()) {
+                return SETUP;
+            }
+            if pool.put(&pattern(LANE_LEN, LANE_SALT)).is_none() {
+                return SETUP;
+            }
+            let written = frame(&mut Encoder::new(), 0, &text("written"), 0);
+            channel.write(&written, &mut Vec::new()).unwrap();
+            alone.until_the_host_goes()
+        }
+        // The host sends the same region to read: whether what is in it is
+        // what the other child wrote.
+        "lane_reader" => {
+            let mut alone = Alone::new(channel);
+            let mapping = match alone.handle() {
+                Ok(handle) => channel.map(handle, LANE_LEN, false),
+                Err(code) => return code,
+            };
+            let mut table = Table::new();
+            let mut got = Vec::new();
+            if mapping.is_none_or(|mapping| !table.insert(0, mapping))
+                || table.read(0, LANE_LEN as u32, &mut got).is_err()
+            {
+                return SETUP;
+            }
+            if got[..] == pattern(LANE_LEN, LANE_SALT)[..] {
+                0
+            } else {
+                MISMATCH
+            }
         }
         _ => SETUP,
     }
@@ -540,6 +602,73 @@ fn a_child_cant_map_to_write_what_the_host_sends_it() {
     let _ = host.link.send(0, &Msg::Body(pattern(200 * KIB, 3)));
     let (_, code) = host.end();
     assert_eq!(code, 0, "{WRITABLE}: mapped to write");
+}
+
+/// What a child exits with, waited for: one that doesn't exit is a
+/// failure, not a wait for ever.
+fn exit_code(child: &mut Child) -> i32 {
+    let waited = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code().unwrap_or(-1);
+        }
+        if waited.elapsed() > SOON {
+            let _ = child.kill();
+            panic!("the child never exited");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_lanes_region_is_one_childs_to_write_and_anothers_only_to_read() {
+    // Twice, a handle being mapped once: the reader maps it to read, and
+    // then one maps it to write.
+    for reader_role in ["lane_reader", "map"] {
+        let start = |role: &str| platform::spawn(&mut command("process_channel::child", role));
+        let (mut writer_child, writer) = start("lane_writer").unwrap();
+        let (mut reader_child, reader) = start(reader_role).unwrap();
+        let Some((mine, writers, lane)) = writer.create_lane(LANE_LEN) else {
+            // A platform without lanes copies what would go in one.
+            for mut child in [writer_child, reader_child] {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return;
+        };
+        let mut to_writer = Alone::new(&writer);
+        let to_reader = Alone::new(&reader);
+        let handing = frame(&mut Encoder::new(), 0, &text("lane"), 1);
+        writer.write(&handing, &mut vec![writers]).unwrap();
+        // The reader's handle once the writer said it mapped its own, as
+        // the host's endpoint does: where reading only is the memory's
+        // and not the handle's, nobody maps it to write after that.
+        let said = (0..100).any(|_| match to_writer.next(None).0 {
+            Event::Read => true,
+            Event::PeerGone => panic!("the writer exited {}", exit_code(&mut writer_child)),
+            _ => false,
+        });
+        assert!(said, "the writer never said it wrote");
+        // What it wrote is in the host's mapping too.
+        let mut table = Table::new();
+        assert!(table.insert(0, mine));
+        let mut got = Vec::new();
+        table.read(0, LANE_LEN as u32, &mut got).unwrap();
+        assert!(got[..] == pattern(LANE_LEN, LANE_SALT)[..]);
+        let readers = reader.lane_reader(lane).unwrap();
+        reader.write(&handing, &mut vec![readers]).unwrap();
+        assert_eq!(
+            exit_code(&mut reader_child),
+            0,
+            "as {reader_role}: {WRITABLE} is mapped to write, {MISMATCH} read something else"
+        );
+        drop(to_reader);
+        drop(reader);
+        // The writer, its host gone, goes too.
+        drop(to_writer);
+        drop(writer);
+        assert_eq!(exit_code(&mut writer_child), PEER_CLOSED);
+    }
 }
 
 #[test]

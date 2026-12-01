@@ -18,7 +18,7 @@
 | 4b. `opener = null`、`close()`、`closed`、`focus()`、訊息來源的 proxy 按需補、用名字找別的 process 的最上層 window | 完成 | 2026-12-01 |
 | 5a. 跨 renderer 的 `MessagePort`：port router（匯出、搬家、關閉、crash），內容由 Browser 複製 | 完成 | 2026-12-01 |
 | 5b. 專用 region（`ipc` 的通道）：核心、router、bridge 和 Linux 的平台層 | 完成 | 2026-12-01 |
-| 5b. macOS 的平台層 | 還沒開始 | |
+| 5b. macOS 的平台層 | 完成 | 2026-12-02 |
 | 5b. Windows 的平台層 | 還沒開始 | |
 | （原本的 5c 併進 5b：window 的 `postMessage` 走複製一次，第 27 條） | | |
 | 6. 收尾：WPT、文件、限制 | 還沒開始 | |
@@ -195,6 +195,16 @@ host 的 IO thread 處理一則花的時間（µs）：
 - **沒照決定做完的**：第 22 條的「超過上限時送的 renderer 的 console 有一則警告」現在只有 Browser 的 log（沒有對整個 renderer 發 console 訊息的路）。記在 `docs/limitations.md`。
 - **順手修的測試**：第 2 段的 `oopif_load_is_relayed`（多 process）在這次的 100 次連跑裡失敗 1 次：它等到頁面的回報就斷言 frame 的回報已經到了，兩個回報是不同的 process 送到不同的 server 的。改成兩個都等。
 - **跑過的**：`cargo test --workspace` 5678 個通過；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`site_per_process` 的測試（95 個）一起連跑 100 次，除了上面那一次都過；預設模式的 WPT（`webmessaging`、`workers`、`html/browsers/windows`、`the-window-object`，1794 項）沒有非預期的結果。
+
+### 5b，macOS（2026-12-02，macOS 26.7.3，Apple M4；V8 是 `machopo-v152.2.0-34`）
+
+- **平台層**（`platform/macos/memory.rs` 的 `create_lane`；`channel.rs` 的 `Lane` 是讀的那個 entry 的 send right）：一塊新的記憶體做一個可寫的 memory entry 給寫的 renderer；Browser 自己 map 成唯讀，從那一份另建只有讀權限的 entry，等 `Mapped` 之後原樣交給讀的 renderer。權限是 entry 的、不是記憶體的，所以不像 Linux 要先 map 再封（核心照樣等 `Mapped`，不為平台分支）；Browser 那一份 map 時最大的保護就是讀，Linux 上 Browser 做得到的「把自己那一份改成可寫」這裡 kernel 也擋。核心、router、bridge 沒有改。
+- **K2 的實測**（`details.md` 的「macOS、Windows 接手時要做的」要補的那一種：同一塊另有可寫的 entry 在時）：讀的 entry map 成可寫、讀的 mapping `mach_vm_protect` 成可寫、`mach_vm_remap`（共用、不複製）之後改成可寫、從讀的 mapping 或以讀的 entry 為 parent 建可寫的 entry，都失敗；同樣的呼叫對寫的那一份都成功（呼叫本身沒寫錯）。從唯讀的 mapping 建的 entry 是同一塊記憶體、不是當時的複本（讀的 map 好之後才寫的照樣讀得到）：文件沒有寫，是實測。
+- **新的測試**：`platform::macos::memory` 2 個（上面那些；長度：不是整頁的不建、map 超過的失敗）；`process_channel` 1 個（三個 process：寫的 child 把 handle map 成可寫、寫滿、說一聲；Browser 自己那一份讀到的一樣；讀的 child 一次 map 成唯讀、讀到的一樣，一次 map 成可寫、失敗）。它不分平台：Linux 上也跑，Windows 沒有通道時什麼都不做。測試裡的 `Alone` 多了拿 handle 的 `next_with_handle`、`handle`（三個平台共用）。`shell` 的 `oopif_message_port_carries_large_messages_multi_process` 在 macOS 上也檢查大訊息走了通道。
+- **mutation test**（`mutants-5b-macos.toml`；平台無關的 `mutants-5b.toml` 沒有重跑）：5 個，5 個抓到。讀的 renderer 拿到可寫的 entry、Browser 那一份 map 成可寫、讀的 renderer 拿到的 entry 是當時的複本（`MAP_MEM_VM_COPY`）：`platform::macos::memory` 的單元測試；`lane_reader` 不給 handle：`process_channel` 的通道測試；平台不建通道：`shell` 的 `oopif_message_port_carries_large_messages_multi_process`（`ipc` 的單元測試直接測 `memory::create_lane`，跨 process 的那一個在平台沒有通道時什麼都不做，所以只有這一個抓得到）。
+- **重複跑**：`platform::macos::memory` 300 次、`ipc` 的單元測試整組平行 50 次，都過。`process_channel` 的通道測試連跑 100 次、`process_channel` 整組 20 次，都過；`shell` 的訊息相關的測試（`oopif_message`、`message_channel_with`，15 個）連跑 50 次都過。
+- **還沒跑過的**：新的 `process_channel` 測試和改過的 `Alone` 在 Linux、Windows 上還沒編過、跑過。
+- **跑過的**：`cargo test -p ipc`（234 個）；`cargo test -p shell --test it message_`（23 個）；`cargo fmt --check`；`cargo clippy -p ipc -p shell --all-targets -- -D warnings`；`sanity.py` 的 `unsafe`、`numerics`、`tests`、`docs`、`deps`。`cargo test --workspace` 沒有跑（第 5b 段三個平台做完時跑）。
 
 ### 5b，Linux（2026-12-01 到 12-02，Fedora 45，x86_64；V8 是 `machopo-v152.2.0-34`）
 
