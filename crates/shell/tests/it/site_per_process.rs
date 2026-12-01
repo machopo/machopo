@@ -4955,6 +4955,11 @@ fn oopif_remote_windows_multi_process() {
 /// on by making a frame of its own, which the page counts through the
 /// sibling's remote window (`frames[0].length`: the frames can't message it
 /// yet), so the page's renderer has a proxy of a frame made later too.
+/// The page moves the frame only once the frame's first document is of
+/// another process here too (`contentDocument` is null): a navigation asked
+/// of a frame whose document was swapped out meanwhile is dropped, as in
+/// Chromium (only an active document starts one), and the sibling has a
+/// proxy of the frame from before it commits anywhere.
 fn run_oopif_remote_window_comes_to_its_siblings_process(launcher: RendererLauncher) {
     let step = |who: &str, ready: &str, expression: &str, then: &str| {
         format!(
@@ -5012,7 +5017,7 @@ fn run_oopif_remote_window_comes_to_its_siblings_process(launcher: RendererLaunc
          <iframe name=one src='{}'></iframe><iframe name=two src='{}'></iframe>\
          <script>const two = document.querySelector('[name=two]'); \
          const when = (count, act) => {{ let ready = false; \
-         try {{ ready = frames[0].length === count; }} catch (e) {{}} \
+         try {{ ready = frames[0].length === count && two.contentDocument === null; }} catch (e) {{}} \
          if (ready) act(); else setTimeout(when, 10, count, act); }}; \
          when(1, () => {{ two.src = '{}'; when(2, () => two.remove()); }});</script>",
         srv.url_for_host("b.test", "/one"),
@@ -5052,4 +5057,106 @@ fn oopif_remote_window_comes_to_its_siblings_process_in_process() {
 #[test]
 fn oopif_remote_window_comes_to_its_siblings_process_multi_process() {
     run_oopif_remote_window_comes_to_its_siblings_process(multi_process());
+}
+
+/// A page's `load` waits for its frames of other processes, and each such
+/// frame's `<iframe>` fires `load` before it: a frame with a slow script and
+/// a frame of a third process inside, a frame whose load fails (an error
+/// page is a load), and a frame of the page's own process among them. The
+/// frame in the middle waits for its own in the same way.
+fn run_oopif_load_is_relayed(launcher: RendererLauncher) {
+    let gone = net::test_server::refused_port();
+    let report_load = |who: &str, frames: &str| {
+        format!(
+            "<script>const log = []; \
+             for (const f of document.querySelectorAll('iframe')) \
+             f.addEventListener('load', () => log.push('iframe ' + f.name)); \
+             addEventListener('load', () => {{ log.push('window'); \
+             new Image().src = '/report?{who}=' + encodeURIComponent(\
+             log.join() + ';' + document.readyState + ';' + {frames}); }});</script>"
+        )
+    };
+    let inner_srv = server(&[(
+        "/inner",
+        Route::ok("text/html", "<!doctype html><title>inner</title>")
+            .with_delay(Duration::from_millis(200)),
+    )]);
+    let middle = format!(
+        "<!doctype html><title>middle</title><iframe name=inner src='{}'></iframe>\
+         <script async src='/slow.js'></script>{}",
+        inner_srv.url_for_host("c.test", "/inner"),
+        report_load("middle", "window.slow"),
+    );
+    let srv = server(&[
+        ("/middle", Route::ok("text/html", middle)),
+        (
+            "/slow.js",
+            Route::ok("application/javascript", "window.slow = 'slow ran';")
+                .with_delay(Duration::from_millis(250)),
+        ),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+    let page = format!(
+        "<!doctype html><title>top</title>\
+         <iframe name=middle src='{}'></iframe>\
+         <iframe name=failed src='http://d.test:{}/'></iframe>\
+         <iframe name=own src='/own'></iframe>{}",
+        srv.url_for_host("b.test", "/middle"),
+        gone.port(),
+        report_load("top", "frames.length"),
+    );
+    let top_srv = server(&[
+        ("/", Route::ok("text/html", page)),
+        (
+            "/own",
+            Route::ok("text/html", "<!doctype html><title>own</title>"),
+        ),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&top_srv.url_for_host("a.test", "/"));
+    let reports = |srv: &TestServer| -> Vec<String> {
+        srv.requests()
+            .into_iter()
+            .filter_map(|request| request.target.strip_prefix("/report?").map(str::to_owned))
+            .collect()
+    };
+    h.until(|_| !reports(&top_srv).is_empty());
+    // The frame in the middle fired `load` after its own frame's iframe did
+    // and its slow script ran.
+    assert_eq!(
+        reports(&srv),
+        ["middle=iframe%20inner%2Cwindow%3Bcomplete%3Bslow%20ran"]
+    );
+    // The page's: each iframe's `load` once, in the order they loaded, then
+    // the window's.
+    let top = reports(&top_srv);
+    assert_eq!(top.len(), 1);
+    let top = top[0].strip_prefix("top=").expect("the page's report");
+    let (log, rest) = top.split_once("%3B").expect("its log");
+    let mut events: Vec<&str> = log.split("%2C").collect();
+    assert_eq!(
+        events.pop(),
+        Some("window"),
+        "the window's load is last: {log}"
+    );
+    events.sort_unstable();
+    assert_eq!(
+        events,
+        ["iframe%20failed", "iframe%20middle", "iframe%20own"],
+        "each iframe's load, once: {log}"
+    );
+    assert_eq!(rest, "complete%3B3");
+    h.shutdown();
+}
+
+#[test]
+fn oopif_load_is_relayed_in_process() {
+    run_oopif_load_is_relayed(in_process());
+}
+
+#[test]
+fn oopif_load_is_relayed_multi_process() {
+    run_oopif_load_is_relayed(multi_process());
 }

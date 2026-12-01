@@ -1,0 +1,107 @@
+# RFC 0147, Stage 2: the load relay (a remote frame's loading delays the
+# document its iframe is in; its iframe fires load when its window did in
+# its own process; the browser tells the parent's renderer of both).
+timeout = 3000
+test = ["sh", "-c", "cargo test -q -p dom_js --test it remote_window::a_page && cargo test -q -p browser --lib frame_tree && cargo test -q -p shell --test it oopif_load_is_relayed && cargo test -q -p shell --test it oopif_headless_waits"]
+
+[[mutant]]
+name = "a frame swapped out doesn't start as loading"
+file = "crates/dom/src/remote_window.rs"
+from = '''                loading: Cell::new(matches!(parent, RemoteWindowParent::Owner(_))),'''
+to = '''                loading: Cell::new(false),'''
+
+[[mutant]]
+name = "a document doesn't wait for its remote frames"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''        || cx.remote_children_loading(document)'''
+to = '''        || (cx.remote_children_loading(document) && false)'''
+
+[[mutant]]
+name = "the browser's word of a frame's loading isn't kept"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''        cx.set_remote_window_loading(window, loading);'''
+to = '''        let _ = (window, loading);'''
+
+[[mutant]]
+name = "a frame that stopped loading doesn't recheck its parent"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''    if let Some(parent) = parent {
+        crate::frame::check_parent_completed(host, &parent);'''
+to = '''    if let Some(parent) = parent {
+        let _ = (&host, &parent);'''
+
+[[mutant]]
+name = "a remote frame's iframe fires no load"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''        fire_event(host, &TargetRoot::Node(owner), event::LOAD, false, false);'''
+to = '''        let _ = (&host, owner);'''
+
+[[mutant]]
+name = "the renderer drops the iframe's load"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    engine.dispatch_remote_frame_load(remote);'''
+to = '''                    let _ = (&engine, remote);'''
+
+[[mutant]]
+name = "the renderer drops a frame's loading state"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    engine.set_remote_frame_loading(remote, loading);'''
+to = '''                    let _ = (&engine, remote, loading);'''
+
+[[mutant]]
+name = "the browser tells no parent of its frames' loading"
+file = "crates/browser/src/web_contents.rs"
+from = '''        for (parent, remote, loading) in self.frame_tree.take_untold_loading() {
+            if !parent.crashed {'''
+to = '''        for (parent, remote, loading) in self.frame_tree.take_untold_loading() {
+            if !parent.crashed && false {'''
+
+[[mutant]]
+name = "any renderer's word marks a frame loaded"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        if node.current.renderer_id() != renderer {
+            return None;
+        }
+        node.finished_load = true;'''
+to = '''        if node.current.renderer_id() != renderer && false {
+            return None;
+        }
+        node.finished_load = true;'''
+
+[[mutant]]
+name = "a crashed frame is loading"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        if self.current.crashed {
+            return false;
+        }
+        self.navigation.is_some()'''
+to = '''        if self.current.crashed && false {
+            return false;
+        }
+        self.navigation.is_some()'''
+
+[[mutant]]
+name = "a committed frame not yet loaded isn't loading"
+file = "crates/browser/src/frame_tree.rs"
+from = '''                && self.last_committed_navigation_id.is_some()
+                && !self.finished_load)
+    }
+
+    fn replication_state'''
+to = '''                && self.last_committed_navigation_id.is_some()
+                && !self.finished_load
+                && false)
+    }
+
+    fn replication_state'''
+
+[[mutant]]
+name = "the browser sends no iframe load"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    && let Some(proxy) = self.frame_tree.proxy(node, parent.renderer_id())
+                {
+                    parent'''
+to = '''                    && let Some(proxy) = self.frame_tree.proxy(node, parent.renderer_id())
+                    && false
+                {
+                    parent'''

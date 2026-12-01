@@ -4187,6 +4187,11 @@ impl WebContents {
     /// end, or a blob URL's whole), on the UI thread, to the method that
     /// takes it; any other is no navigation's, and is left.
     pub fn on_navigation_event(&mut self, hosts: &mut RenderProcessHosts, event: ContentsEvent) {
+        self.handle_navigation_event(hosts, event);
+        self.sync_remote_frame_loading();
+    }
+
+    fn handle_navigation_event(&mut self, hosts: &mut RenderProcessHosts, event: ContentsEvent) {
         match event {
             ContentsEvent::NavigationRedirected {
                 frame,
@@ -5957,6 +5962,36 @@ impl WebContents {
         local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
     ) {
+        self.handle_renderer_message_for_root(hosts, renderer, local_root, msg);
+        self.sync_remote_frame_loading();
+    }
+
+    /// Each child frame's loading, told to its parent's renderer where that
+    /// isn't its own and what it was last told is no longer so
+    /// (`FrameTreeNode::DidStartLoading`, `DidStopLoading` to the proxies):
+    /// the parent's document waits for it to fire `load`, as it does for a
+    /// frame of its own process. After whatever may have changed it (a
+    /// renderer's message, a navigation's step): what ends a frame's
+    /// loading is all the browser's to know (loaded, failed to an error
+    /// page, cancelled, its renderer gone, the frame removed), so the
+    /// parent never waits on a timer.
+    fn sync_remote_frame_loading(&mut self) {
+        for (parent, remote, loading) in self.frame_tree.take_untold_loading() {
+            if !parent.crashed {
+                parent
+                    .handle
+                    .send(RendererMsg::RemoteFrameLoading { remote, loading });
+            }
+        }
+    }
+
+    fn handle_renderer_message_for_root(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        msg: &RendererHostMsg,
+    ) {
         match msg {
             RendererHostMsg::DidReceiveUserActivation => {
                 if renderer == self.main_handle().id() {
@@ -6318,7 +6353,25 @@ impl WebContents {
                 failed_subresources,
                 ..
             } => {
-                self.frame_tree.mark_navigation_loaded(*navigation_id);
+                // A frame under a parent of another renderer: its iframe
+                // fires `load` there, before that renderer hears it stopped
+                // loading (so the parent's own `load` comes after).
+                if let Some(node) = self
+                    .frame_tree
+                    .mark_navigation_loaded(renderer, *navigation_id)
+                    && let Some(parent) = self
+                        .frame_tree
+                        .parent(node)
+                        .and_then(|parent| self.frame_tree.host(parent))
+                        .cloned()
+                    && let Some(proxy) = self.frame_tree.proxy(node, parent.renderer_id())
+                {
+                    parent
+                        .handle
+                        .send(RendererMsg::DispatchLoadEventForFrameOwner {
+                            remote: proxy.token,
+                        });
+                }
                 for url in failed_subresources {
                     tracing::warn!(%url, "subresource failed to load");
                 }

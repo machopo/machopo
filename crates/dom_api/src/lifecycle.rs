@@ -71,11 +71,56 @@ pub fn check_completed<'gc>(
 /// Whether a child frame of `document`'s delays its `load` (HTML: an
 /// iframe delays its document's load event; Blink's
 /// `AllDescendantsAreComplete`): its navigation on its way, or its
-/// document not loaded.
+/// document not loaded; one of another process, while the browser says it
+/// is loading (`remote_frame_loading`).
 fn children_loading<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
     cx.child_content_documents(document)
         .into_iter()
         .any(|child| cx.frame_navigating(child) || cx.load_progress(child) != LoadProgress::Loaded)
+        || cx.remote_children_loading(document)
+}
+
+/// The browser says the frame of `window` is loading or no longer
+/// (`RemoteFrame::DidStartLoading`, `DidStopLoading`): once it isn't, the
+/// document its `<iframe>` is in may have loaded.
+pub fn remote_frame_loading<H: ScriptHost>(
+    host: &mut H,
+    window: &elise::Persistent<dom::RemoteWindow>,
+    loading: bool,
+) {
+    let parent = host.mutate(|cx| {
+        let window = window.get(cx.gc);
+        cx.set_remote_window_loading(window, loading);
+        if loading {
+            return None;
+        }
+        let owner = cx.remote_window_owner(window)?;
+        Some(cx.root(cx.document_of(owner)))
+    });
+    if let Some(parent) = parent {
+        crate::frame::check_parent_completed(host, &parent);
+    }
+}
+
+/// The frame of `window` fired its window's `load` in its own process:
+/// its `<iframe>` fires `load` here (HTML's iframe load event steps, as
+/// `end_load` for a child frame of this process;
+/// `RemoteFrame::DispatchLoadEventForFrameOwner`), if it is its frame's
+/// still.
+pub fn dispatch_remote_frame_load<H: ScriptHost>(
+    host: &mut H,
+    window: &elise::Persistent<dom::RemoteWindow>,
+) {
+    let owner = host.read(|cx| {
+        let window = window.get(cx.gc);
+        let owner = cx.remote_window_owner(window)?;
+        cx.remote_window(owner)
+            .is_some_and(|current| elise::Gc::ptr_eq(current, window))
+            .then(|| cx.root(owner))
+    });
+    if let Some(owner) = owner {
+        fire_event(host, &TargetRoot::Node(owner), event::LOAD, false, false);
+    }
 }
 
 /// Where a document's loading is (`document_ready`).

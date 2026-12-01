@@ -373,6 +373,23 @@ pub enum RendererMsg {
     /// represented by `remote` has crashed (Chromium's
     /// `RemoteFrame::ChildProcessGone`). Routed to the parent's `local_root`.
     ChildFrameCrashed { remote: crate::RemoteFrameToken },
+    /// Tells the parent process that the out-of-process child frame `remote`
+    /// is loading, or no longer (Chromium's `RemoteFrame::DidStartLoading`
+    /// and `DidStopLoading`): while it is, the document its `<iframe>` is in
+    /// doesn't fire `load`. A proxy swapped in for a local frame starts as
+    /// loading; the browser tells whenever what it last told is no longer
+    /// so. Routed to the parent's `local_root`.
+    RemoteFrameLoading {
+        remote: crate::RemoteFrameToken,
+        loading: bool,
+    },
+    /// The out-of-process child frame `remote` fired its window's `load`:
+    /// its `<iframe>` fires `load` in the parent process (Chromium's
+    /// `RemoteFrame::DispatchLoadEventForFrameOwner`). Sent before the
+    /// `RemoteFrameLoading` that says it stopped loading, so the parent's
+    /// own `load` comes after its iframe's. Routed to the parent's
+    /// `local_root`.
+    DispatchLoadEventForFrameOwner { remote: crate::RemoteFrameToken },
     /// Tells the parent process which Viz [`SurfaceId`] (including its 128-bit
     /// `EmbedToken`) represents the out-of-process child frame `remote`
     /// (`None` clears the embedded surface without marking the frame crashed).

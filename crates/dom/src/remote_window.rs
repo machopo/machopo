@@ -35,6 +35,12 @@ pub struct RemoteWindow {
     /// Its frame is gone: it has no browsing context (its members answer
     /// as a discarded document's window's).
     detached: Cell<bool>,
+    /// Its frame is loading, as the browser last told (Blink's
+    /// `RemoteFrame::IsLoading`): it delays the `load` of the document its
+    /// `<iframe>` is in, as a child frame of this process does. One made
+    /// for an `<iframe>` starts so: its document went to another process
+    /// to load there, and the browser tells when it has.
+    loading: Cell<bool>,
     /// The global proxy (V8's): the engine's reference, which the DOM never
     /// reads.
     wrapper: JsEdge,
@@ -117,6 +123,7 @@ impl<'gc> Cx<'_, 'gc> {
                 children: None,
                 name: LocalExternal::new(Cell::new(name)),
                 detached: Cell::new(false),
+                loading: Cell::new(matches!(parent, RemoteWindowParent::Owner(_))),
                 wrapper: (),
             },
         );
@@ -151,6 +158,32 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn set_remote_window_name(&self, window: Gc<'gc, RemoteWindow>, name: String) {
         window.name.set(name);
+    }
+
+    /// Whether `window`'s frame is loading, as the browser last told; not
+    /// once it is gone.
+    pub fn remote_window_loading(&self, window: Gc<'gc, RemoteWindow>) -> bool {
+        window.loading.get() && !window.detached.get()
+    }
+
+    pub fn set_remote_window_loading(&self, window: Gc<'gc, RemoteWindow>, loading: bool) {
+        window.loading.set(loading);
+    }
+
+    /// Whether a frame of another process in one of `document`'s iframes
+    /// is loading.
+    pub fn remote_children_loading(&self, document: NodeRef<'gc>) -> bool {
+        if !self.has_seen_iframes() {
+            return false;
+        }
+        let mut loading = false;
+        self.for_each_shadow_including_inclusive_descendant(document, |node, _| {
+            loading = loading
+                || self
+                    .remote_window(node)
+                    .is_some_and(|window| self.remote_window_loading(window));
+        });
+        loading
     }
 
     /// Whether `window`'s frame is gone.

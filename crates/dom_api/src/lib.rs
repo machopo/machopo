@@ -201,8 +201,8 @@ pub use intersection_observer::{
 };
 pub use layout::{FrameLayout, Hit, LayoutCell, Layouts};
 pub use lifecycle::{
-    DocumentReadiness, LoadCheck, check_completed, document_ready, report_unhandled_rejection,
-    unload_document,
+    DocumentReadiness, LoadCheck, check_completed, dispatch_remote_frame_load, document_ready,
+    remote_frame_loading, report_unhandled_rejection, unload_document,
 };
 pub use link_style::send_sheet_fetches;
 pub use media_query_list::report_media_query_changes;

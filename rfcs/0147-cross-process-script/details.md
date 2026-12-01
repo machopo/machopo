@@ -100,7 +100,7 @@ Browser → renderer（`RendererMsg`）：
 | 訊息 | 欄位 | 給誰 |
 | --- | --- | --- |
 | `PostMessageEvent` | `target: LocalFrameToken`、`source: Option<RemoteFrameToken>`、`source_origin: String`、`target_origin: Option<String>`、`message` | 目標的 local root |
-| `RemoteFrameLoading` | `remote: RemoteFrameToken`、`loading: bool` | 每個有那個 proxy 的 renderer |
+| `RemoteFrameLoading` | `remote: RemoteFrameToken`、`loading: bool` | 那個 frame 的父 frame 所在的 renderer |
 | `DispatchLoadEventForFrameOwner` | `remote: RemoteFrameToken` | 那個 frame 的父 frame 所在的 renderer |
 | `UpdateOpener` | `frame: FrameToken`、`opener: Option<FrameToken>` | 有那個 frame（local 或 proxy）的 renderer |
 | `CreateRemoteFrame`、`CreateLocalRoot`（已經有） | 加 `opener: Option<FrameToken>` | |

@@ -241,6 +241,28 @@ fn page_with_child() -> (V8Engine, FrameId, dom_api::LocalFrameToken) {
     let page = engine.create_page();
     let token = dom_api::new_frame_token();
     let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    let child = add_child(&mut engine, root).0;
+    (engine, root, child)
+}
+
+/// `page_with_child`, in an engine whose tasks the test runs
+/// (`TestEngine::run_due_tasks`), and the page's document.
+fn page_with_child_and_tasks() -> (
+    crate::TestEngine,
+    FrameId,
+    dom_api::LocalFrameToken,
+    dom::NodeRoot,
+) {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let root = engine.top_frame();
+    let (child, document) = add_child(&mut engine, root);
+    (engine, root, child, document)
+}
+
+/// `root`'s document committed, with an `<iframe id=f name=sub>` whose
+/// window script holds as `before`: the iframe's frame's token, and the
+/// document.
+fn add_child(engine: &mut V8Engine, root: FrameId) -> (dom_api::LocalFrameToken, dom::NodeRoot) {
     let document = engine
         .create_window(root, "https://a.test/", Instant::now())
         .expect("a window");
@@ -252,7 +274,7 @@ fn page_with_child() -> (V8Engine, FrameId, dom_api::LocalFrameToken) {
         cx.append_child(document, html).unwrap();
     });
     eval(
-        &mut engine,
+        engine,
         root,
         "(() => { const f = document.createElement('iframe'); f.id = 'f'; f.name = 'sub'; \
          document.body.appendChild(f); globalThis.before = f.contentWindow; \
@@ -260,7 +282,7 @@ fn page_with_child() -> (V8Engine, FrameId, dom_api::LocalFrameToken) {
     );
     let child = engine.child_frames(root)[0];
     let child_token = engine.frame_token(child).expect("the child's token");
-    (engine, root, child_token)
+    (child_token, document)
 }
 
 const CHILD: RemoteFrameToken = RemoteFrameToken([0x40; 16]);
@@ -501,4 +523,68 @@ fn a_local_root_destroyed_leaves_its_remote_parents_children() {
     );
     assert_eq!(eval(&mut engine, root, "held.closed"), "true");
     assert_eq!(eval(&mut engine, root, "held.parent"), "null");
+}
+
+#[test]
+fn a_page_waits_for_its_frame_of_another_process_to_load() {
+    let (mut engine, root, child, document) = page_with_child_and_tasks();
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('load', () => log.push('window')), \
+         f.addEventListener('load', () => log.push('iframe')), 0)",
+    );
+    engine
+        .swap_local_to_remote(child, CHILD, replication("sub", "b.test"))
+        .expect("swapped");
+    // Parsed, with nothing of its own to wait for: the frame, loading in
+    // its process, delays its `load`.
+    let waits = engine.dom_mut().mutate(|cx| {
+        let document = document.get(cx.gc);
+        cx.set_content_loaded(document);
+        dom_api::check_completed(cx, None, document)
+    });
+    assert_eq!(waits, dom_api::LoadCheck::Waits);
+    assert!(!engine.run_due_tasks());
+    assert_eq!(eval(&mut engine, root, "log.join()"), "");
+    // The browser says so again: nothing changes.
+    assert!(engine.set_remote_frame_loading(CHILD, true));
+    assert!(!engine.run_due_tasks());
+    // The frame's window fired `load` there: its iframe does here, and the
+    // page still waits for the browser to say the frame stopped loading.
+    assert!(engine.dispatch_remote_frame_load(CHILD));
+    assert_eq!(eval(&mut engine, root, "log.join()"), "iframe");
+    assert!(!engine.run_due_tasks());
+    assert!(engine.set_remote_frame_loading(CHILD, false));
+    assert!(engine.run_due_tasks());
+    assert_eq!(eval(&mut engine, root, "log.join()"), "iframe,window");
+    // A frame the engine doesn't know.
+    let unknown = RemoteFrameToken([0x77; 16]);
+    assert!(!engine.set_remote_frame_loading(unknown, false));
+    assert!(!engine.dispatch_remote_frame_load(unknown));
+}
+
+#[test]
+fn a_page_waits_no_more_for_a_frame_that_is_gone() {
+    let (mut engine, root, child, document) = page_with_child_and_tasks();
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('load', () => log.push('window')), 0)",
+    );
+    engine
+        .swap_local_to_remote(child, CHILD, replication("sub", "b.test"))
+        .expect("swapped");
+    engine.dom_mut().mutate(|cx| {
+        let document = document.get(cx.gc);
+        cx.set_content_loaded(document);
+        assert_eq!(
+            dom_api::check_completed(cx, None, document),
+            dom_api::LoadCheck::Waits
+        );
+    });
+    // Its iframe removed, loading still: the page has nothing to wait for.
+    eval(&mut engine, root, "(f.remove(), 0)");
+    assert!(engine.run_due_tasks());
+    assert_eq!(eval(&mut engine, root, "log.join()"), "window");
 }

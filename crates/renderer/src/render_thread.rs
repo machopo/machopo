@@ -1934,6 +1934,18 @@ impl RenderThread {
             RendererMsg::SetRemoteFrameSurface { remote, surface_id } => {
                 self.handle_set_remote_frame_surface(local_root, remote, surface_id);
             }
+            // A proxy on an `<iframe>` is made by the engine's swap: before
+            // there is an engine there is none to tell of.
+            RendererMsg::RemoteFrameLoading { remote, loading } => {
+                if let Some(engine) = &mut self.engine {
+                    engine.set_remote_frame_loading(remote, loading);
+                }
+            }
+            RendererMsg::DispatchLoadEventForFrameOwner { remote } => {
+                if let Some(engine) = &mut self.engine {
+                    engine.dispatch_remote_frame_load(remote);
+                }
+            }
             RendererMsg::CommitNavigation {
                 frame,
                 loader,

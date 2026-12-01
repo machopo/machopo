@@ -434,12 +434,6 @@ fn drive(
     // navigation, which request, and whether `reftest-wait` is still on.
     let mut visual_states = SequenceNumber::<u64>::starting_at(1);
     let mut load_frame_asked: Option<(u64, u64, bool)> = None;
-    // Transitional `--site-per-process` wait: until cross-process `load`
-    // propagation lands, main `DidFinishLoad` does not wait for cross-process
-    // subframes. Hold requesting the initial visual state until every pending
-    // subframe navigation / child local-root `DidFinishLoad` settles (or
-    // crashes). Removable once cross-process `DidFinishLoad` relay lands.
-    let mut awaiting_subframes: Option<(u64, bool)> = None;
     // While the loaded page waits for `reftest-wait` to go: the
     // `BeginFrame`s sent since (an animation that never removes it would
     // run forever), and when its time runs out (a page that stops asking
@@ -480,16 +474,6 @@ fn drive(
                 "reftest-wait was still on after {} s",
                 reftest_wait_timeout.as_secs_f32()
             ));
-        }
-        if let Some((navigation_id, reftest_wait)) = awaiting_subframes
-            && (!site_per_process || !web_contents.has_pending_subframe_loads())
-        {
-            awaiting_subframes = None;
-            if navigation_id == web_contents.latest_navigation_id() {
-                let request_id = visual_states.get_next();
-                web_contents.request_visual_state(request_id);
-                load_frame_asked = Some((navigation_id, request_id, reftest_wait));
-            }
         }
         // Loaded and drawn, unless a newer navigation has started since.
         if let (Some((navigation_id, loaded)), Some(drawn)) = (loaded, drawn_token)
@@ -724,13 +708,11 @@ fn drive(
                             reftest_waiting =
                                 Some((0, crate::automation::deadline(reftest_wait_timeout)));
                         }
-                        if site_per_process && web_contents.has_pending_subframe_loads() {
-                            awaiting_subframes = Some((navigation_id, reftest_wait));
-                        } else {
-                            let request_id = visual_states.get_next();
-                            web_contents.request_visual_state(request_id);
-                            load_frame_asked = Some((navigation_id, request_id, reftest_wait));
-                        }
+                        // The page's `load` waited for its frames, those
+                        // of other processes too.
+                        let request_id = visual_states.get_next();
+                        web_contents.request_visual_state(request_id);
+                        load_frame_asked = Some((navigation_id, request_id, reftest_wait));
                     }
                     RendererHostMsg::ReftestWaitEnded {
                         navigation_id,

@@ -586,6 +586,57 @@ impl ScriptEngine for V8Engine {
         self.state().frames.mark_remote_crashed(remote)
     }
 
+    fn set_remote_frame_loading(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        loading: bool,
+    ) -> bool {
+        let Some(window) = self
+            .state()
+            .frames
+            .remote(remote)
+            .map(|rf| rf.window.clone())
+        else {
+            return false;
+        };
+        let isolate = self.data.isolate();
+        v8::scope!(let scope, isolate);
+        let bootstrap = v8::Local::new(scope, &self.bootstrap);
+        let scope = &mut v8::ContextScope::new(scope, bootstrap);
+        let mut scope = state::scope(scope).expect("the engine's DOM");
+        dom_api::remote_frame_loading(
+            &mut crate::listeners::Host { scope: &mut scope },
+            &window,
+            loading,
+        );
+        true
+    }
+
+    fn dispatch_remote_frame_load(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
+        let Some(window) = self
+            .state()
+            .frames
+            .remote(remote)
+            .map(|rf| rf.window.clone())
+        else {
+            return false;
+        };
+        {
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let bootstrap = v8::Local::new(scope, &self.bootstrap);
+            let scope = &mut v8::ContextScope::new(scope, bootstrap);
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::dispatch_remote_frame_load(
+                &mut crate::listeners::Host { scope: &mut scope },
+                &window,
+            );
+        }
+        // The event is a task's.
+        self.perform_microtask_checkpoint();
+        true
+    }
+
     fn set_remote_frame_surface(
         &mut self,
         remote: dom_api::RemoteFrameToken,

@@ -271,6 +271,10 @@ struct FrameTreeNode {
     /// Whether `DidFinishLoad` has been observed for
     /// `last_committed_navigation_id`.
     finished_load: bool,
+    /// What its parent's renderer was last told of its loading
+    /// (`RemoteFrameLoading`), for which proxy: none while it has no proxy
+    /// there, or since a new one was made (which starts as loading there).
+    told_loading: Option<(RemoteFrameToken, bool)>,
 }
 
 /// A navigation sent to commit: which host (`local_token`) it was sent to,
@@ -350,7 +354,20 @@ impl FrameTreeNode {
             child_reported_geometry: None,
             last_committed_navigation_id: None,
             finished_load: false,
+            told_loading: None,
         }
+    }
+
+    fn is_loading(&self) -> bool {
+        if self.current.crashed {
+            return false;
+        }
+        self.navigation.is_some()
+            || !self.committing.is_empty()
+            || self.speculative.is_some()
+            || (self.current.is_local_root()
+                && self.last_committed_navigation_id.is_some()
+                && !self.finished_load)
     }
 
     fn replication_state(&self) -> FrameReplicationState {
@@ -1115,17 +1132,68 @@ impl FrameTree {
 
     /// Records that `DidFinishLoad` arrived for `navigation_id`, marking the
     /// matching frame's latest committed document as loaded.
-    pub(crate) fn mark_navigation_loaded(&mut self, navigation_id: u64) {
-        if self.root_node.last_committed_navigation_id == Some(navigation_id) {
-            self.root_node.finished_load = true;
-            return;
+    /// The frame it is, if `renderer` has that document: another's word of
+    /// it (a renderer the frame left since, or one that never had it) marks
+    /// nothing.
+    pub(crate) fn mark_navigation_loaded(
+        &mut self,
+        renderer: RendererId,
+        navigation_id: u64,
+    ) -> Option<FrameTreeNodeId> {
+        let root = self.root;
+        let (id, node) = std::iter::once((root, &mut self.root_node))
+            .chain(self.descendants.iter_mut().map(|(&id, node)| (id, node)))
+            .find(|(_, node)| node.last_committed_navigation_id == Some(navigation_id))?;
+        if node.current.renderer_id() != renderer {
+            return None;
         }
-        for node in self.descendants.values_mut() {
-            if node.last_committed_navigation_id == Some(navigation_id) {
-                node.finished_load = true;
-                return;
+        node.finished_load = true;
+        Some(id)
+    }
+
+    /// Whether `frame` is loading (Chromium's `FrameTreeNode::IsLoading`):
+    /// a navigation of it on its way, or its document committed and not
+    /// loaded yet (a local root's: a child frame in its parent's process
+    /// isn't told of here, its parent's document waits for it itself). Not
+    /// one whose renderer is gone.
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self, frame: FrameTreeNodeId) -> bool {
+        self.node(frame).is_some_and(FrameTreeNode::is_loading)
+    }
+
+    /// The proxy of each child frame in its parent's renderer whose
+    /// loading that renderer hasn't been told as it is now, with it: marked
+    /// told.
+    pub(crate) fn take_untold_loading(&mut self) -> Vec<(FrameHost, RemoteFrameToken, bool)> {
+        let mut untold = Vec::new();
+        let ids: Vec<FrameTreeNodeId> = self.descendants.keys().copied().collect();
+        for id in ids {
+            let Some(parent) = self
+                .node(id)
+                .and_then(|node| node.parent)
+                .and_then(|parent| self.host(parent))
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(node) = self.descendants.get_mut(&id) else {
+                continue;
+            };
+            let Some(proxy) = node
+                .proxies
+                .get(&parent.renderer_id())
+                .map(|proxy| proxy.token)
+            else {
+                node.told_loading = None;
+                continue;
+            };
+            let now = (proxy, node.is_loading());
+            if node.told_loading != Some(now) {
+                node.told_loading = Some(now);
+                untold.push((parent, now.0, now.1));
             }
         }
+        untold
     }
 
     /// Maximum depth of the frame tree (0 when only the main frame exists).
@@ -1148,17 +1216,7 @@ impl FrameTree {
     /// uncommitted/speculative commit, or a committed out-of-process document
     /// awaiting its `DidFinishLoad`.
     pub(crate) fn has_pending_subframe_loads(&self) -> bool {
-        self.descendants.values().any(|node| {
-            if node.current.crashed {
-                return false;
-            }
-            node.navigation.is_some()
-                || !node.committing.is_empty()
-                || node.speculative.is_some()
-                || (node.current.is_local_root()
-                    && node.last_committed_navigation_id.is_some()
-                    && !node.finished_load)
-        })
+        self.descendants.values().any(FrameTreeNode::is_loading)
     }
 
     /// Whether `frame` is one of the tree's.
@@ -3138,10 +3196,19 @@ mod tests {
         assert!(replaced.is_some());
         assert!(tree.has_pending_subframe_loads());
 
-        // Another navigation id does not resolve it; matching id does.
-        tree.mark_navigation_loaded(99);
+        // Another navigation id does not resolve it, nor does the word of
+        // a renderer that isn't the frame's; the matching id from its own
+        // does.
+        let its_renderer = tree.renderer_id(child).unwrap();
+        assert!(tree.is_loading(child));
+        assert_eq!(tree.mark_navigation_loaded(its_renderer, 99), None);
         assert!(tree.has_pending_subframe_loads());
-        tree.mark_navigation_loaded(42);
+        let another = tree.renderer_id(tree.root()).unwrap();
+        assert_ne!(another, its_renderer);
+        assert_eq!(tree.mark_navigation_loaded(another, 42), None);
+        assert!(tree.is_loading(child));
+        assert_eq!(tree.mark_navigation_loaded(its_renderer, 42), Some(child));
+        assert!(!tree.is_loading(child));
         assert!(!tree.has_pending_subframe_loads());
 
         // A crashed child local root with an unfinished load does not block.

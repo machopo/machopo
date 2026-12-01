@@ -921,6 +921,26 @@ pub trait ScriptEngine: ParserHost {
         false
     }
 
+    /// The browser says `remote`'s frame is loading, or no longer
+    /// (`RemoteFrame::DidStartLoading`, `DidStopLoading`): while it is, the
+    /// document its `<iframe>` is in doesn't fire `load`; once it isn't,
+    /// that document may have loaded (its `load` queued here). Returns
+    /// whether `remote` existed.
+    fn set_remote_frame_loading(
+        &mut self,
+        _remote: crate::RemoteFrameToken,
+        _loading: bool,
+    ) -> bool {
+        false
+    }
+
+    /// `remote`'s frame fired its window's `load` in its own process: its
+    /// `<iframe>` fires `load` (`RemoteFrame::DispatchLoadEventForFrameOwner`).
+    /// Returns whether `remote` existed.
+    fn dispatch_remote_frame_load(&mut self, _remote: crate::RemoteFrameToken) -> bool {
+        false
+    }
+
     /// Updates the Viz [`protocol::viz::SurfaceId`] embedded for `remote`.
     /// Setting `Some(_)` also clears any crashed marker on `remote`. Returns
     /// whether `remote` existed.
