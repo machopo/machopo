@@ -137,6 +137,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             match ask {
                 dom::RemoteWindowAsk::Close => client.route_close_event(target),
                 dom::RemoteWindowAsk::Focus => client.focus_page(target),
+                dom::RemoteWindowAsk::FocusFrame => client.focus_remote_window(target),
             }
         }
     }
@@ -411,6 +412,10 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
 
     fn focus_remote_frame(&mut self, owner: &dom::NodeRoot) {
         crate::frames::focus_remote_frame(self.scope, owner);
+    }
+
+    fn notify_user_activation(&mut self, document: &dom::NodeRoot) {
+        crate::frames::notify_user_activation(self.scope, document);
     }
 
     fn perform_microtask_checkpoint(&mut self) {

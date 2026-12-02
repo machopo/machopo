@@ -58,7 +58,7 @@ pub struct BlockBox {
 
 /// Where scrolling an element into view puts it on an axis
 /// (CSSOM View's `ScrollLogicalPosition`, Blink's `ScrollAlignment`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ScrollAlignment {
     /// Its start edge at the scrolling box's.
     Start,
@@ -77,7 +77,7 @@ pub enum ScrollAlignment {
 /// What `scrollIntoView` asks of each scrolling box (Blink's
 /// `ScrollIntoViewParams`): machopo's text is horizontal, so the block axis
 /// is vertical and the inline axis horizontal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScrollIntoViewParams {
     pub block: ScrollAlignment,
     pub inline: ScrollAlignment,

@@ -4133,3 +4133,272 @@ fn webdriver_takes_the_asked_renderers_answer_alone() {
     assert!(tab.contents.take_webdriver_replies().is_empty());
     tab.shutdown();
 }
+
+/// Script's `focus()` on the window of a frame in another renderer makes
+/// that frame the focused one of the tree, as the browser tells every
+/// renderer of it: the page's active element is the iframe then; and the
+/// frame's script calling its parent's gives the focus back.
+fn run_script_focuses_a_window_of_another_renderer(launcher: RendererLauncher) {
+    let (mut tab, _top, _srv) = a_embedding_b(launcher, CHILD_B);
+    let tree = tab.contents.frame_tree();
+    let (root, child) = (tree.root(), tree.children(tree.root())[0]);
+    let id = tree.devtools_token(child).unwrap().to_string();
+    assert_eq!(tree.focused_frame(), root);
+    let active = "return document.activeElement && document.activeElement.id";
+    assert_eq!(
+        tab.script(1, None, active, vec![]),
+        Ok(WebDriverValue::String(String::new()))
+    );
+
+    tab.script(2, None, "frames[0].focus()", vec![]).unwrap();
+    tab.wait_for(|tab| tab.contents.frame_tree().focused_frame() == child);
+    // The page's renderer hears of it from the browser.
+    let deadline = Instant::now() + TIMEOUT;
+    let mut request = 10;
+    loop {
+        request += 1;
+        if tab.script(request, None, active, vec![]) == Ok(WebDriverValue::String("f".into())) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the iframe isn't the active element"
+        );
+    }
+
+    tab.script(3, Some(&id), "parent.focus()", vec![]).unwrap();
+    tab.wait_for(|tab| tab.contents.frame_tree().focused_frame() == root);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        request += 1;
+        if tab.script(request, None, active, vec![]) == Ok(WebDriverValue::String(String::new())) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the iframe is the active element still"
+        );
+    }
+    assert!(!tab.contents.is_crashed());
+    tab.shutdown();
+}
+
+#[test]
+fn script_focuses_a_window_of_another_renderer_in_process() {
+    run_script_focuses_a_window_of_another_renderer(in_process_launcher());
+}
+
+#[test]
+fn script_focuses_a_window_of_another_renderer_multi_process() {
+    run_script_focuses_a_window_of_another_renderer(as_a_process());
+}
+
+/// An observer with no root of its own, in a frame of another renderer:
+/// its root is the top-level viewport, which that renderer hasn't, so
+/// what of its frame shows there is what the page's renderer says. A
+/// target in a frame below the window doesn't intersect, and is told so
+/// though the frame, out of view, draws nothing; once the page is scrolled
+/// to the frame, it does, with no root bounds for a page of another site.
+fn run_an_observer_in_a_frame_of_another_renderer(launcher: RendererLauncher) {
+    let child = "<body style=\"margin:0\"><div id=\"t\" style=\"height:50px\"></div><script>\
+        var log = []; new IntersectionObserver(entries => { for (const e of entries) \
+        log.push(e.isIntersecting + ' ' + e.rootBounds + ' ' + e.intersectionRect.height); \
+        }).observe(document.getElementById('t'));</script>";
+    let srv = server(&[("/b", Route::ok("text/html", child))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<body style=\"margin:0\"><div style=\"height:1000px\"></div>\
+                 <iframe id=\"f\" src=\"{b_url}\" style=\"display:block;width:300px;height:200px;\
+                 border:0\"></iframe><div style=\"height:1000px\"></div>"
+            ),
+        ),
+    )]);
+    let mut tab = OopifTab::start(launcher);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str())
+                && tree.renderer_id(child) != tree.renderer_id(tree.root())
+        }) && !tab.contents.has_pending_subframe_loads()
+    });
+    let tree = tab.contents.frame_tree();
+    let id = tree
+        .devtools_token(tree.children(tree.root())[0])
+        .unwrap()
+        .to_string();
+    let mut request = 0;
+    let mut log_is = |tab: &mut OopifTab, wanted: &[&str]| {
+        let wanted = WebDriverValue::Array(
+            wanted
+                .iter()
+                .map(|entry| WebDriverValue::String((*entry).to_owned()))
+                .collect(),
+        );
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            request += 1;
+            let log = tab.script(request, Some(&id), "return log", vec![]);
+            if log.as_ref() == Ok(&wanted) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the log is {log:?}, not {wanted:?}"
+            );
+            let _ = tab.step(Duration::from_millis(20));
+        }
+    };
+    // 1000px down a window 480 high: nothing of the frame shows.
+    log_is(&mut tab, &["false null 0"]);
+    // A target observed now, with the frame out of view and no frame of
+    // it to be drawn: the observer hears of it all the same.
+    tab.script(
+        999,
+        Some(&id),
+        "window.late = new IntersectionObserver(entries => { \
+         log = ['late ' + entries[0].isIntersecting]; }); late.observe(document.body)",
+        vec![],
+    )
+    .unwrap();
+    log_is(&mut tab, &["late false"]);
+    tab.script(
+        998,
+        Some(&id),
+        "late.disconnect(); log = ['false null 0']",
+        vec![],
+    )
+    .unwrap();
+    // Its top 100px show at the window's bottom: the target's 50 are in it.
+    tab.script(1000, None, "scrollTo(0, 620)", vec![]).unwrap();
+    log_is(&mut tab, &["false null 0", "true null 50"]);
+    // Only the frame's last 30px, below the target, at the window's top.
+    tab.script(1001, None, "scrollTo(0, 1170)", vec![]).unwrap();
+    log_is(&mut tab, &["false null 0", "true null 50", "false null 0"]);
+    tab.shutdown();
+}
+
+#[test]
+fn an_observer_in_a_frame_of_another_renderer_in_process() {
+    run_an_observer_in_a_frame_of_another_renderer(in_process_launcher());
+}
+
+#[test]
+fn an_observer_in_a_frame_of_another_renderer_multi_process() {
+    run_an_observer_in_a_frame_of_another_renderer(as_a_process());
+}
+
+/// Scrolling into view goes on past the frame's own renderer: the frame
+/// scrolls what it can, then the page's renderer scrolls that part of the
+/// iframe into view. Script's `scrollIntoView`, and an automated click's
+/// scroll, whose point is then in the window.
+fn run_scrolling_into_view_goes_on_in_the_embedding_renderer(launcher: RendererLauncher) {
+    let child = "<body style=\"margin:0\"><div style=\"height:600px\"></div>\
+        <div id=\"t\" style=\"width:40px;height:40px\"></div>";
+    let srv = server(&[("/b", Route::ok("text/html", child))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<body style=\"margin:0\"><div style=\"height:1500px\"></div>\
+                 <iframe id=\"f\" src=\"{b_url}\" style=\"display:block;width:300px;height:200px;\
+                 border:0\"></iframe><div style=\"height:1500px\"></div>"
+            ),
+        ),
+    )]);
+    let mut tab = OopifTab::start(launcher);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str())
+                && tree.renderer_id(child) != tree.renderer_id(tree.root())
+        }) && !tab.contents.has_pending_subframe_loads()
+    });
+    let tree = tab.contents.frame_tree();
+    let id = tree
+        .devtools_token(tree.children(tree.root())[0])
+        .unwrap()
+        .to_string();
+    let frame = Some(id.as_str());
+    let mut request = 100;
+    let mut page_scrolled_to = |tab: &mut OopifTab, wanted: f64| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            request += 1;
+            let at = tab.script(request, None, "return scrollY", vec![]);
+            if at == Ok(WebDriverValue::Number(wanted)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the page is at {at:?}, not {wanted}"
+            );
+            let _ = tab.step(Duration::from_millis(20));
+        }
+    };
+    // The frame has its iframe's size once the page's renderer has laid
+    // out and the browser passed it on: after its load, on a busy machine.
+    let deadline = Instant::now() + TIMEOUT;
+    let mut sized = 50;
+    loop {
+        sized += 1;
+        let height = tab.script(sized, frame, "return innerHeight", vec![]);
+        if height == Ok(WebDriverValue::Number(200.0)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the frame is {height:?} high");
+        let _ = tab.step(Duration::from_millis(20));
+    }
+    // The target is 600 down a frame 200 high, whose document is 640: the
+    // frame scrolls by 440, the target then 160 down it. The frame is 1500
+    // down the page: the target's top at the window's is 1660.
+    tab.script(
+        1,
+        frame,
+        "document.getElementById('t').scrollIntoView()",
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        tab.script(2, frame, "return scrollY", vec![]),
+        Ok(WebDriverValue::Number(440.0))
+    );
+    page_scrolled_to(&mut tab, 1660.0);
+
+    // An automated click's point: the target's bottom at the frame's, the
+    // frame's at the window's (480 high), so the frame is 280 down it and
+    // the target's middle 180 down the frame.
+    tab.script(3, None, "scrollTo(0, 0)", vec![]).unwrap();
+    tab.script(4, frame, "scrollTo(0, 0)", vec![]).unwrap();
+    let target = tab.element(5, frame, "#t");
+    assert_eq!(
+        tab.webdriver(
+            6,
+            frame,
+            WebDriverCommand::ElementClickPoint {
+                element: target,
+                in_view_center_only: false,
+            },
+        ),
+        Ok(place(20.0, 460.0, None))
+    );
+    page_scrolled_to(&mut tab, 1220.0);
+    tab.shutdown();
+}
+
+#[test]
+fn scrolling_into_view_goes_on_in_the_embedding_renderer_in_process() {
+    run_scrolling_into_view_goes_on_in_the_embedding_renderer(in_process_launcher());
+}
+
+#[test]
+fn scrolling_into_view_goes_on_in_the_embedding_renderer_multi_process() {
+    run_scrolling_into_view_goes_on_in_the_embedding_renderer(as_a_process());
+}

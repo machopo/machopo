@@ -207,6 +207,12 @@ pub trait FrameClient {
         let _ = frame;
     }
 
+    /// User input activated a frame of this local root (HTML's activation
+    /// notification steps ran here): the frames around it in other
+    /// processes are the browser's to tell (Blink's
+    /// `LocalFrameHost::UpdateUserActivationState`). Nothing by default.
+    fn did_notify_user_activation(&mut self) {}
+
     /// Parent focused remote child `target` (`FocusRemoteFrame`). Nothing by
     /// default.
     fn focus_remote_frame(&mut self, target: crate::RemoteFrameToken) {
@@ -263,6 +269,14 @@ pub trait FrameClient {
         let _ = target;
     }
     fn focus_page(&mut self, target: crate::RemoteFrameToken) {
+        let _ = target;
+    }
+
+    /// Script called `focus()` on the window of another process whose
+    /// proxy is `target`: the browser's to make the focused frame of its
+    /// tree, if that is this frame's (Blink's
+    /// `RemoteFrameHost::DidFocusFrame`). Nothing by default.
+    fn focus_remote_window(&mut self, target: crate::RemoteFrameToken) {
         let _ = target;
     }
 

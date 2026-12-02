@@ -107,6 +107,10 @@ pub struct ResourceRequest {
     /// load ask for (they only touch its own entries); a navigation's are
     /// the browser's, by the kind of navigation.
     pub load_flags: LoadFlags,
+    /// Fetch's keepalive flag (`fetch()`'s `keepalive`): the browser goes
+    /// on with the request though the renderer that asked goes first (a
+    /// page's last word as it unloads; Chromium's `KeepAliveURLLoader`).
+    pub keepalive: bool,
     /// What only the browser gives a request (Chromium's
     /// `ResourceRequest::TrustedParams`): none from a renderer, whose
     /// requests the browser gives their document's loader's (one a
@@ -196,6 +200,7 @@ impl ResourceRequest {
             body: None,
             redirect: RedirectMode::Follow,
             load_flags: LoadFlags::default(),
+            keepalive: false,
             trusted: None,
         }
     }

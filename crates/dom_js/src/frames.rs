@@ -2614,6 +2614,27 @@ pub(crate) fn did_focus_frame(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot
     }
 }
 
+/// Reports that user input activated the frame showing `document`
+/// (`FrameClient::did_notify_user_activation`), to its local root's client.
+pub(crate) fn notify_user_activation(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot) {
+    let (state, _) = scope.state_mut();
+    let doc_id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
+    let Some(local_root) = state
+        .frames
+        .of_document(doc_id)
+        .map(|frame| frame.local_root)
+    else {
+        return;
+    };
+    if let Some(client) = state
+        .frames
+        .local_root_data_mut(local_root)
+        .and_then(|data| data.client.as_mut())
+    {
+        client.did_notify_user_activation();
+    }
+}
+
 /// Reports that the parent focused remote child `<iframe>` `owner`
 /// (`FrameClient::focus_remote_frame`).
 pub(crate) fn focus_remote_frame(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) {

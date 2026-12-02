@@ -496,6 +496,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// Whether `window`'s activation was consumed since it was last
+    /// activated.
+    pub fn activation_consumed(&self, window: Gc<'gc, Window>) -> bool {
+        window.last_activation.get() == f64::NEG_INFINITY
+    }
+
     /// `window`'s time origin as a Unix time, in milliseconds (HR-Time's
     /// `timeOrigin`, not coarsened).
     pub fn window_unix_time_origin(&self, window: Gc<'gc, Window>) -> f64 {

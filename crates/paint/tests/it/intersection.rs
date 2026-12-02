@@ -40,6 +40,18 @@ impl Frames {
         pre: &PrePaint,
         requests: &[IntersectionRequest],
     ) -> Vec<IntersectionGeometry> {
+        self.intersections_in(view, pre, paint::ImplicitRoot::Viewport, requests)
+    }
+
+    /// [`Self::intersections`] with `implicit` for an observer with no
+    /// root of its own.
+    fn intersections_in(
+        &self,
+        view: &Arc<BoxFragment>,
+        pre: &PrePaint,
+        implicit: paint::ImplicitRoot,
+        requests: &[IntersectionRequest],
+    ) -> Vec<IntersectionGeometry> {
         let artifact = paint::paint(view, pre, layout::document_size(view), &());
         let contains = |target, node| self.contains(target, node);
         paint::intersections(
@@ -47,6 +59,7 @@ impl Frames {
             pre,
             self.document(view),
             VIEWPORT,
+            implicit,
             requests,
             Some(&paint::Occlusion {
                 artifact: &artifact,
@@ -162,6 +175,49 @@ fn the_viewport_as_the_root() {
 /// The root's margin grows (or shrinks) its rect, percentages of its
 /// height and width; a target in a document it doesn't apply to gets the
 /// rect as it is.
+/// A frame tree embedded by a frame of another process, which has the
+/// top-level viewport: the implicit root is the part of this tree's
+/// viewport that shows there, and nothing intersects while none does.
+#[test]
+fn the_part_shown_by_an_embedder_as_the_root() {
+    let page = Page::new(
+        "<style>body { margin: 0 } div { height: 100px }</style>\
+         <div id=a></div><div id=b></div><div id=c></div>",
+        PointF::new(0.0, 0.0),
+        &[],
+    );
+    let implicit = |target: &str, shown| {
+        page.frames.intersections_in(
+            &page.view,
+            &page.pre,
+            paint::ImplicitRoot::Shown(shown),
+            &[request(page.id(target), IntersectionRoot::Implicit)],
+        )[0]
+    };
+    // The embedder shows the tree's 50..150 down: half of `a`, half of
+    // `b`, none of `c`.
+    let shown = rect(0.0, 50.0, VIEWPORT.width, 100.0);
+    let a = implicit("a", shown);
+    assert_eq!(a.root, shown);
+    assert_eq!(a.target, rect(0.0, 0.0, VIEWPORT.width, 100.0));
+    assert_eq!(a.intersection, rect(0.0, 50.0, VIEWPORT.width, 50.0));
+    assert_eq!(
+        implicit("b", shown).intersection,
+        rect(0.0, 100.0, VIEWPORT.width, 50.0)
+    );
+    assert_eq!(implicit("c", shown).intersection, None);
+    // All of it in the tree's own viewport still.
+    assert_eq!(
+        page.implicit("c").intersection,
+        rect(0.0, 200.0, VIEWPORT.width, 100.0)
+    );
+    // None of the tree shows: `a`, at its viewport's corner, meets nothing.
+    let hidden = implicit("a", None);
+    assert_eq!(hidden.root, None);
+    assert_eq!(hidden.intersection, None);
+    assert_eq!(hidden.target, rect(0.0, 0.0, VIEWPORT.width, 100.0));
+}
+
 #[test]
 fn the_roots_margin() {
     let page = Page::new(

@@ -106,6 +106,12 @@ pub(crate) struct FrameView {
     /// (`take_scrolled_by_script`): the next frame paints or commits it (no
     /// DOM changed).
     scrolled_by_script: bool,
+    /// What was last scrolled into view through this view, the root of its
+    /// frame tree, by every scrolling box around it (not `nearest_only`):
+    /// where it is in this viewport now, for the frame that embeds this
+    /// tree, if one of another process does, to go on
+    /// (`take_scroll_to_embedder`).
+    scroll_to_embedder: Option<(RectF, gfx::ScrollIntoViewParams)>,
     /// The elements to scroll into view in their containers once laid out
     /// (a list box's option), by container.
     container_scrolls: Vec<(NodeId, NodeId)>,
@@ -345,6 +351,7 @@ impl FrameView {
             painted_sticky: paint::StickyOffsets::default(),
             wheel_listeners_version: None,
             scroll_target: None,
+            scroll_to_embedder: None,
             scrolled_by_script: false,
             container_scrolls: Vec::new(),
             selected: HashMap::new(),
@@ -714,6 +721,18 @@ impl FrameView {
         std::mem::take(&mut self.scrolled_by_script)
     }
 
+    /// What was scrolled into view since last asked, as its embedder is to
+    /// go on with it: its rect in this viewport, and how.
+    pub(crate) fn take_scroll_to_embedder(&mut self) -> Option<(RectF, gfx::ScrollIntoViewParams)> {
+        self.scroll_to_embedder.take()
+    }
+
+    /// `rect` of this viewport is to be in view in the frames around this
+    /// tree, as `params` say.
+    pub(crate) fn scroll_to_embedder(&mut self, rect: RectF, params: gfx::ScrollIntoViewParams) {
+        self.scroll_to_embedder = Some((rect, params));
+    }
+
     /// Script scrolls `target` (a scroll container of the frame showing
     /// `document`, or `document` for its viewport) to `offset` (CSS px),
     /// clamped to what it can scroll as last laid out
@@ -760,6 +779,7 @@ impl FrameView {
     ) {
         let before = self.scroll_offsets();
         let mut moved = false;
+        let mut reached = None;
         let (mut target, mut inner) = (element, inner);
         while let Some(frame) = document_of(target).and_then(|document| self.view_of_mut(document))
         {
@@ -776,8 +796,16 @@ impl FrameView {
             moved |= frame.scroll.viewport != viewport;
             match frame.owner {
                 Some((iframe, _)) if !params.nearest_only => (target, inner) = (iframe, Some(rect)),
+                // The root of the tree: its embedder's from here.
+                None if !params.nearest_only => {
+                    reached = Some(rect);
+                    break;
+                }
                 _ => break,
             }
+        }
+        if let Some(rect) = reached {
+            self.scroll_to_embedder = Some((rect, params));
         }
         if self.containers_moved(&before) || moved {
             self.scrolled_by_script = true;
@@ -800,11 +828,13 @@ impl FrameView {
 
     /// Each request's intersection (`paint::intersections`), as the frame's
     /// last pre-paint placed its document: none before the first, and no
-    /// target visible before the first paint. `contains`: whether the
-    /// second node is the first or in it, in the flat tree.
+    /// target visible before the first paint. `implicit`: what an observer
+    /// with no root has for one. `contains`: whether the second node is the
+    /// first or in it, in the flat tree.
     pub(crate) fn intersections(
         &self,
         document: NodeId,
+        implicit: paint::ImplicitRoot,
         requests: &[paint::IntersectionRequest],
         contains: &dyn Fn(NodeId, NodeId) -> bool,
     ) -> Vec<paint::IntersectionGeometry> {
@@ -820,6 +850,7 @@ impl FrameView {
             pre,
             document,
             self.viewport,
+            implicit,
             requests,
             occlusion.as_ref(),
         )
@@ -936,12 +967,18 @@ impl FrameView {
             }
             Some(target)
                 if let Some(fragment) = &self.fragment
-                    && self
-                        .scroll
-                        .scroll_into_view(fragment, target, None, scroll::FRAGMENT_ANCHOR)
-                        .is_some() =>
+                    && let Some(rect) = self.scroll.scroll_into_view(
+                        fragment,
+                        target,
+                        None,
+                        scroll::FRAGMENT_ANCHOR,
+                    ) =>
             {
                 self.paint_dirty = true;
+                // The root of the tree: its embedder's from here.
+                if self.owner.is_none() {
+                    self.scroll_to_embedder = Some((rect, scroll::FRAGMENT_ANCHOR));
+                }
             }
             _ => {}
         }

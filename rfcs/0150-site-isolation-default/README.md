@@ -172,6 +172,8 @@ Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame
 
 6. **情境測試在頁面裡找元素改走 WebDriver 的指令**（B，2026-12-02）：`frame <selector>` 用「找元素」加 Switch To Frame 拿 frame id，`wait-text`、`click`、`scroll-to` 帶著 frame id，由第 5 項的路由送到對的 renderer、位置用同一套往上加。讀元素的位置和文字、捲進可見範圍加成兩個 renderer 原生做的 WebDriver 指令（情境也跑在 wasm 的文件上，那裡不執行 WebDriver 的 script）。`QueryElement` 和 `ScrollIntoViewIfNeeded` 這兩條訊息和「用選擇器一路往下進 frame」的程式拿掉：「在頁面裡找元素、進 frame」只剩一條路。不選照 WebDriver 的路由再做一份給 `QueryElement`（兩條平行的路，這一段只修到一條就是這樣來的）。不選先不做（之後幾段補的缺口要在視窗裡看得到）。情境執行器其餘的指令是視窗層的（對整個視窗的輸入、網址列、游標、視窗的截圖），不動。iframe 被換掉重建時執行器重新用選擇器找一次，保持現有情境的行為。
 
+7. **第 3 段補六個缺口，兩個記成限制**（2026-12-02，照當時列的建議）。補：`IntersectionObserver` 在別的 renderer 的 iframe 裡用上層說的露出範圍；keepalive 的請求在 renderer 收掉之後由 Browser 送完（查到的原因：`keepalive` 只在 DOM 的 `Request` 裡，沒傳給 Browser，請求都跟著 renderer 結束；頂層頁面跨網站導覽換 renderer 時一樣）；user activation 由 Browser 記一份、通知上層的 frame；對別的 renderer 的子 frame 的 window 呼叫 `focus()`；`document.referrer` 在別的 renderer 的 iframe 裡（這一段開始前試出來是 `null`）；把別的 renderer 的 iframe 本身捲進可見範圍（第 2 段留下的）。每一項照 Chromium 的做法。做的時候拿掉一項：`document.referrer` 不是切換造成的，machopo 沒有這個屬性（頂層頁面也是 `undefined`；開始前只在 iframe 裡試就當成缺口，錯了），是沒做的 DOM API，不在這份的範圍，記進 `docs/limitations.md`。不補：遠端 parent 的子 window 的順序（只有 `frames[i]` 的編號在少數情況不同）；`SharedArrayBuffer` 經過跨 renderer 的 port（量大，要 cross-origin isolated 的頁面才遇得到）。
+
 路線圖已經定、這份照做的（[RFC 0135](../0135-oopif-roadmap/README.md) 的「已決定的事項」）：切換之後清掉舊的分支（第 4 條的後半）；`G3` 不擋 `T1`（第 6 條）。
 
 ## 待決定

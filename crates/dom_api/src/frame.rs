@@ -1212,25 +1212,30 @@ pub(crate) fn remote_close<'gc, O: crate::typed::OpFront>(
     Ok(())
 }
 
-/// A remote window's `focus()` (Blink's `DOMWindow::focus`, of a remote
-/// main frame): the browser brings its tab to the front if the caller is
-/// what opened it. Nothing else: which frame of a tree has the focus isn't
-/// told across processes.
+/// A remote window's `focus()` (Blink's `DOMWindow::focus`). Its frame
+/// becomes the focused frame of its tree, if that is the caller's tree (a
+/// child frame's window, or `parent` and `top`): the browser, the one to
+/// know every renderer's part of the tree, tells each of them (Blink's
+/// `RemoteFrame::Focus`, `RemoteFrameHost::DidFocusFrame`), this process
+/// too, which changes nothing of its own till then. A main frame's tab
+/// comes to the front besides, if the caller is what opened it.
 pub(crate) fn remote_focus<'gc, O: crate::typed::OpFront>(
     op: &mut O,
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::RemoteWindow>,
 ) -> Result<(), crate::ApiError> {
-    if remote_closed(cx, this) || cx.remote_window_parent(this).is_some() {
+    if remote_closed(cx, this) {
         return Ok(());
     }
     let Some(initiator) = incumbent_document(op, cx) else {
         return Ok(());
     };
-    let by_opener = cx.window_of(initiator).is_some_and(|window| {
-        cx.remote_window_opener(this)
-            .is_some_and(|opener| opener.ptr_eq(window.into()))
-    });
+    cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::FocusFrame);
+    let by_opener = cx.remote_window_parent(this).is_none()
+        && cx.window_of(initiator).is_some_and(|window| {
+            cx.remote_window_opener(this)
+                .is_some_and(|opener| opener.ptr_eq(window.into()))
+        });
     if by_opener {
         cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::Focus);
     }

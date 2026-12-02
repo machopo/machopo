@@ -105,14 +105,17 @@ pub struct RemoteNavigationRequest {
     pub replace: bool,
 }
 
-/// What script asks of a top-level window of another process, which the
-/// browser does.
+/// What script asks of a window of another process, which the browser
+/// does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteWindowAsk {
-    /// `close()`: its tab closes.
+    /// A top-level one's `close()`: its tab closes.
     Close,
-    /// `focus()`: its tab comes to the front.
+    /// A top-level one's `focus()`: its tab comes to the front.
     Focus,
+    /// `focus()`: its frame is the focused one of its tree, if that is the
+    /// tree of the frame that asks.
+    FocusFrame,
 }
 
 /// `ask` of the window of another process whose token is `target`, by

@@ -510,9 +510,11 @@ impl GlobalHost {
         if answered.is_some() {
             return answered;
         }
-        let _ = self
-            .to_browser
-            .send(RendererHostMsg::CancelResource { request_id, worker });
+        let _ = self.to_browser.send(RendererHostMsg::CancelResource {
+            request_id,
+            worker,
+            client_gone: false,
+        });
         None
     }
 
@@ -623,6 +625,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         let _ = self.to_browser.send(RendererHostMsg::CancelResource {
             request_id,
             worker: Some(self.id),
+            client_gone: false,
         });
     }
 

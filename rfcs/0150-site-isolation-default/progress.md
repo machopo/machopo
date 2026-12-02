@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1. 切換和清理：別的 renderer 的 iframe 裡 `<select>` 的下拉選單；拿掉旗標和只為「關」存在的分支；測試、腳本；已知的差異記進預期結果和限制 | 完成 | 2026-12-02 |
 | 2. WebDriver 進別的 renderer 的 frame，連同情境測試的指令 | 完成 | 2026-12-02 |
-| 3. 網頁行為的缺口 | 還沒開始 | |
+| 3. 網頁行為的缺口 | 完成 | 2026-12-02 |
 | 4. DevTools 的 target | 還沒開始 | |
 | 5. 收尾：mutation 清單、量測工具、文件 | 還沒開始 | |
 
@@ -63,3 +63,22 @@
 - **測試**：新情境 `oopif-frame`（別的網站的 iframe 裡：找元素、讀文字、點兩下、捲到下面的元素）；`browser` 的 `navigation::query_element` 那一組（40 處查詢、8 處捲動）的輔助函式改成送 WebDriver 的指令，測試本身沒動；`shell` 的 `automation` 單元測試改成看執行器每次查詢先找 frame；`site_per_process::webdriver_works_in_a_frame_of_another_renderer` 的位置檢查照舊。
 - **mutation test**（`mutants-2.toml` 加 9 個，共 32 個）：9 個都抓到。
 - **整段做完跑過的**：`cargo test --workspace`（5743 個通過，2 個忽略）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`test.py scenarios`（108 個，0 失敗）；`test.py browser fuzz`（241222 次，沒有發現）；`test.py wdspec` 的 frame、點擊、滾輪那幾個目錄（236 項，0 個非預期）；`test.py wpt dom/events`（1069 項，0 個非預期：確認 WPT 的整條路沒壞）。
+
+### 第 3 段（2026-12-02，同一台機器）
+
+已決定的事項 7 的五項（`document.referrer` 拿掉，理由在那一條）。
+
+- **對別的 renderer 的 frame 的 window 呼叫 `focus()`**：`dom_api` 的 `remote_focus` 對任何遠端的 window 都請 Browser 設 focused frame（`RemoteWindowAsk::FocusFrame` → `RendererHostMsg::DidFocusRemoteFrame`），Browser 找得到（是這個分頁的樹的 frame）才設，通知每個 renderer，呼叫的那個也是。`parent.focus()`、`top.focus()` 一樣。開它的頁面叫它的分頁到前面照舊。測試：`browser` 的 `site_per_process::script_focuses_a_window_of_another_renderer`（兩種模式）。
+- **`IntersectionObserver`**：`paint::ImplicitRoot`（自己的 viewport，或嵌它的一方說露出的那一塊，沒有露出時是沒有 root）；`renderer` 從 `visual_properties.viewport_intersection` 算，`rootBounds` 對被嵌的 frame 一律是 `null`。節流的 frame 不出畫面，另外排 task 算（`update_throttled_intersections`），露出的範圍一變當場算（`update_intersections_now`）。
+  - 試過又拿掉的兩個做法：「script 一 `observe()` 就當場算」（WPT 的 `cross-origin-iframe.sub.html` 的第一步反而每次失敗：算得太早，frame 還沒拿到尺寸）；「嵌它的一方還沒說之前不算」（`scroll-margin-propagation.html` 逾時：有的 frame 一直沒被告知）。留下的是「還沒說之前當作沒有露出」。
+  - WPT `intersection-observer`（570 項）：第 1 段記成失敗的 10 項全部通過，巢狀的 `nested-cross-origin-iframe.sub.html` 通過，另外兩項原本就失敗的（`scroll-margin-propagation.html`）也通過；連跑 8 次每次都是這 13 項。五個 `.ini` 拿掉，兩個改回切換前的內容。
+  - `v2/delay-test.html` 偶發失敗是既有的：修改前整個目錄跑 10 次失敗 1 次（單獨跑 15 次 0 次），修改後大約兩次一次（單獨跑 15 次 0 次）。讀程式的推論：通知的遞送是排進佇列的 task，下一個畫面的 `BeginFrame` 如果已經到了會先跑，測試在那個畫面的 rAF 裡看不到通知；機器越忙越容易。這次的修改沒有動到 main frame 的路，變多應該是同時跑的跨網站測試現在做的事變多。沒有實際追。標成 `[PASS, FAIL]`，註解寫了原因。
+  - 測試：`paint` 的 `the_part_shown_by_an_embedder_as_the_root`；`browser` 的 `site_per_process::an_observer_in_a_frame_of_another_renderer`（兩種模式：frame 在畫面外、畫面外時才開始觀察的目標、捲進來、再捲出去）。
+- **user activation**：`dom_api` 的 `notify_activation` 之後呼叫 `ScriptHost::notify_user_activation`（分派事件之前），renderer 送 `UpdateUserActivationState(Notify)`；用掉是 renderer 在 task 之後看 local root 的 top window（`tell_activation_consumed`）。Browser 的 `WebContents::update_user_activation` 轉告。第 1 段釘成現況的 `navigator::the_user_activation_goes_through_the_frame_tree` 改回規範的結果；新測試 `navigator::an_activation_consumed_in_another_renderer_is_consumed_in_the_page`。沒做：同 origin、隔著別的網站的子孫（`docs/limitations.md`）。
+- **keepalive**：原因是 `keepalive` 沒傳到 Browser、請求都跟著 renderer 結束（開始前查到的）。`ResourceRequest::keepalive`、`net::LoadHandle::detach`、`browser` 的 `HeldLoad::client_gone`、`CancelResource` 的 `client_gone`。第一版只改了 Browser（renderer 的通道關掉時不取消），WPT 沒有變：renderer 在文件丟棄時自己送取消，所以加了 `client_gone` 分開「script 中止」和「文件走了」。WPT `fetch/api/basic/keepalive.any.js` 14 項全過，連跑 6 次；原本偶發的 worker 那一項也是（worker 走了時同一條路）。`.ini` 拿掉。測試：`net` 的 `a_detached_load_follows_its_redirects_itself`、`browser` 的 `a_keepalive_request_outlives_its_client`。沒做：64 KiB 的上限、逾時、`redirect` 不是 `follow` 的（`docs/limitations.md`）。
+- **把別的 renderer 的 iframe 捲進可見範圍**：`FrameView` 的根在 `scroll_rect_into_view` 和排版之後的捲動記下目標在自己 viewport 的位置（`scroll_to_embedder`），renderer 送 `ScrollRectToVisibleInParent`，Browser 轉成 `ScrollRectToVisible` 給嵌它的 renderer。WebDriver 的指令在回覆之前先送。情境的「元素在 frame 裡看得到、frame 本身在畫面外」也請上層捲（`IF_NEEDED`）。測試：`browser` 的 `site_per_process::scrolling_into_view_goes_on_in_the_embedding_renderer`（兩種模式：script 的 `scrollIntoView`、自動化點擊的點）；情境 `oopif-frame-below`。
+  - 這個測試第一次進 mutation 的基準時失敗（單獨跑通過）：子 frame 的尺寸是嵌它的 renderer 排版後經 Browser 傳來的，機器忙時比 load 晚，測試當時還是預設的 600 高。改成等 `innerHeight` 對了才開始。
+- **既有的不穩定測試**（不是這一段造成的，量過）：`browser` 的 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder`（關掉分頁後馬上再開同一個 profile 資料夾，`Profile::open` 失敗）、`cookies::a_profiles_http_cache_outlasts_its_storage`、`window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap`。整個 `cargo test -p browser --test it` 跑 12 次：這一段的修改之前失敗 6 次（前兩個，5 次和 1 次），之後 2 次。mutation 的基準因此失敗過兩次，清單的指令跳過這三個。原因沒有查。
+- **mutation test**（`mutants-3.toml`）：22 個，22 個抓到。第一輪 12 個裡 2 個沒抓到：「節流的 frame 的觀察不算」（測試沒有在 frame 畫面外時才開始觀察的目標：補了）；「節流時用上次說的範圍」是等價的（Browser 說節流就是說露出的範圍是空的），那個分支拿掉了。清單開頭列了沒有 cargo 測試走到的（keepalive 從 `fetch()` 到 Browser 那一段），記進 `docs/test-gaps.md`。
+- **整段做完跑過的**：`cargo test --workspace`（5753 個通過，2 個忽略）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`test.py browser fuzz`（225646 次，沒有發現）；`test.py scenarios`（109 個，0 失敗）；`test.py reftest`（168 個，0 個非預期）；`test.py wpt` 的 `intersection-observer`、`fetch/api/basic`、`html/cross-origin-opener-policy`、`webstorage`、`the-iframe-element`、`shared-array-buffers`、`navigating-across-documents`、`dom/events`、`html/interaction/focus`（5553 項，0 個非預期）；`test.py wdspec` 的 frame、點擊、滾輪、script 那幾個目錄（366 項，0 個非預期）。
+- **第 1 段記成預期失敗的 42 項 WPT 現在剩下的**：`shared-array-buffers/window-iframe-messagechannel.https.html`（決定不補）。其餘的不是變好（24 項）就是這一段修好了（`intersection-observer` 10 項、keepalive 4 項）；`iframe_sandbox_allow_top_navigation_by_user_activation_with_user_gesture.html` 在第 2 段回到切換前的狀態。

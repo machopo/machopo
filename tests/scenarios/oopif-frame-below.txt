@@ -1,0 +1,19 @@
+# A click at an element of a cross-site iframe that is itself far below the
+# window: the element is scrolled into view in its frame, and the page,
+# in another renderer, scrolls the iframe into view, so the click lands.
+navigate-site a.test pages/oopif-frame-below-parent.html
+wait-loaded
+wait-text #top "top"
+
+frame #child-frame
+wait-text #count "not clicked"
+click #count
+wait-text #count "clicked 1"
+
+# The line far down the frame's document, in a frame scrolled away again.
+frame top
+scroll-to #top
+frame #child-frame
+click #far
+wait-text #far "far scrolled"
+screenshot oopif-frame-below

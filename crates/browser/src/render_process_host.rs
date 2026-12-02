@@ -1899,7 +1899,27 @@ impl LoadKey {
 
 /// A renderer's loads in flight, which the IO thread and the
 /// `NetworkService` thread (taking out one that is over) share.
-type Loads = Arc<Mutex<HashMap<LoadKey, LoadHandle>>>;
+type Loads = Arc<Mutex<HashMap<LoadKey, HeldLoad>>>;
+
+/// A load in flight, and what becomes of it as its client goes.
+struct HeldLoad {
+    handle: LoadHandle,
+    /// A keepalive request that follows redirects: it goes on, following
+    /// them, when the renderer or the worker that asked has gone (one whose
+    /// redirects script is to see or to refuse has no one to show them).
+    outlives_client: bool,
+}
+
+impl HeldLoad {
+    /// Its client has gone: stopped, or left to go on.
+    fn client_gone(self) {
+        if self.outlives_client {
+            self.handle.detach();
+        } else {
+            self.handle.cancel();
+        }
+    }
+}
 
 /// What the browser does with one renderer's messages before any reaches
 /// the UI thread (Chromium's `RenderProcessHostImpl::IOThreadHostImpl` and
@@ -2112,7 +2132,7 @@ impl IoThreadHost {
                     .collect();
                 for load in ended {
                     if let Some(load) = loads.remove(&load) {
-                        load.cancel();
+                        load.client_gone();
                     }
                 }
             }
@@ -2272,17 +2292,23 @@ impl IoThreadHost {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&LoadKey::Resource { worker, request_id })
                 {
-                    load.follow_redirect();
+                    load.handle.follow_redirect();
                 }
             }
-            RendererHostMsg::CancelResource { request_id, worker } => {
+            RendererHostMsg::CancelResource {
+                request_id,
+                worker,
+                client_gone,
+            } => {
                 let load = self
                     .loads
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&LoadKey::Resource { worker, request_id });
-                if let Some(load) = load {
-                    load.cancel();
+                match load {
+                    Some(load) if client_gone => load.client_gone(),
+                    Some(load) => load.handle.cancel(),
+                    None => {}
                 }
             }
             msg => self.forward_on(Routed { local_root, msg }),
@@ -2305,7 +2331,7 @@ impl IoThreadHost {
     fn on_channel_closed(self) {
         self.ports.renderer_gone(RendererId(self.renderer_id));
         for (_, load) in self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain() {
-            load.cancel();
+            load.client_gone();
         }
         self.network.revoke_blob_urls_of(self.renderer_id);
         self.dom_storage.forget(self.renderer_id);
@@ -2348,6 +2374,8 @@ fn fetch_for_renderer(
     }
     // Held while the load starts, so one that is over at once finds its
     // entry to take out.
+    let outlives_client =
+        request.keepalive && request.redirect == protocol::network::RedirectMode::Follow;
     let mut held = loads.lock().unwrap_or_else(|e| e.into_inner());
     let over = loads.clone();
     let answered = to_renderer.clone();
@@ -2375,7 +2403,13 @@ fn fetch_for_renderer(
         }
         LoadKey::WorkerScript(_) => network.fetch(request, done),
     };
-    held.insert(load, handle);
+    held.insert(
+        load,
+        HeldLoad {
+            handle,
+            outlives_client,
+        },
+    );
 }
 
 pub(crate) fn is_file_url(url: &str) -> bool {
@@ -2776,6 +2810,81 @@ pub(crate) mod tests {
             mime_type: "text/plain".to_owned(),
             bytes: b"blob".into(),
         }
+    }
+
+    /// A keepalive request goes on when its client goes (its document, as
+    /// the renderer says of each load it lets go of, or its renderer): the
+    /// browser follows the redirects the renderer would have. One script
+    /// aborts stops, as one that isn't keepalive does with its client.
+    #[test]
+    fn a_keepalive_request_outlives_its_client() {
+        use net::test_server::{Route, TestServer};
+        let hop = |n: u8| {
+            [
+                (format!("/a{n}"), Route::redirect(302, &format!("/b{n}"))),
+                (format!("/b{n}"), Route::ok("text/plain", "b")),
+            ]
+        };
+        let server =
+            TestServer::start((1..=4).flat_map(hop).collect()).expect("test server starts");
+        let asked = |path: &str| server.requests().iter().any(|r| r.target == path);
+        let until = |path: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !asked(path) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{path} wasn't asked for"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let (mut host, _forwarded, _renderer) = io_thread_host();
+        let start = |host: &IoThreadHost, n: u8, keepalive: bool| {
+            let mut request =
+                ResourceRequest::new(server.url(&format!("/a{n}")), RequestDestination::Empty);
+            request.keepalive = keepalive;
+            fetch_for_renderer(
+                &host.network,
+                host.renderer_id,
+                &host.file_access,
+                &host.to_renderer,
+                &host.loads,
+                LoadKey::Resource {
+                    worker: None,
+                    request_id: u64::from(n),
+                },
+                request,
+                None,
+            );
+        };
+        let cancel = |n: u8, client_gone| {
+            routed(RendererHostMsg::CancelResource {
+                request_id: u64::from(n),
+                worker: None,
+                client_gone,
+            })
+        };
+        // Each waits at its redirect, which no renderer follows.
+        start(&host, 1, true);
+        start(&host, 2, false);
+        start(&host, 3, true);
+        start(&host, 4, true);
+        for n in 1..=4 {
+            until(&format!("/a{n}"));
+        }
+        // Script aborted the first; the second's document went, and it
+        // isn't keepalive: both stop where they are.
+        host.on_message(cancel(1, false));
+        host.on_message(cancel(2, true));
+        // The third's document went: it goes on.
+        host.on_message(cancel(3, true));
+        until("/b3");
+        // The fourth's renderer went: its partition's network service
+        // stays (here, held as the partition holds it).
+        let _network = host.network.clone();
+        host.on_channel_closed();
+        until("/b4");
+        assert!(!asked("/b1") && !asked("/b2"));
     }
 
     /// A renderer's port messages stop at its host's IO side, at the

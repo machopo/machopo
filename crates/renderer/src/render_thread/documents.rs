@@ -645,6 +645,148 @@ impl ActiveRoot<'_> {
         self.request_main_frame();
     }
 
+    /// What this local root scrolled into view since last told, for the
+    /// frame that embeds it in another renderer to go on with (Blink's
+    /// `ScrollRectToVisibleInParentFrame`): where it is in this viewport
+    /// now. The main frame's has no frame around it.
+    pub(super) fn tell_scroll_to_embedder(&mut self) {
+        let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
+            return;
+        };
+        let Some((rect, params)) = frame.view.take_scroll_to_embedder() else {
+            return;
+        };
+        if !self.root.is_main_frame {
+            let _ = self
+                .root
+                .to_browser
+                .send(RendererHostMsg::ScrollRectToVisibleInParent { rect, params });
+        }
+    }
+
+    /// `RendererMsg::ScrollRectToVisible`: a child frame in another
+    /// renderer scrolled something into view, at `rect` of its viewport:
+    /// that part of its iframe is scrolled into view here, laid out first,
+    /// through the frames around it, and on to this local root's embedder.
+    pub(super) fn scroll_remote_frames_rect_to_visible(
+        &mut self,
+        remote: protocol::RemoteFrameToken,
+        rect: gfx::RectF,
+        params: gfx::ScrollIntoViewParams,
+    ) {
+        if ![rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return;
+        }
+        let Some(owner) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.remote_frame_info(remote)?.owner)
+        else {
+            return;
+        };
+        let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) else {
+            return;
+        };
+        dom.mutate(|cx| {
+            frame.update_lifecycle_to_pre_paint(cx);
+            let document_of = |node: gfx::NodeId| {
+                cx.node_by_id(node)
+                    .map(|node| cx.node_id(cx.document_of(node)))
+            };
+            frame
+                .view
+                .scroll_rect_into_view(owner, Some(rect), &document_of, params);
+        });
+        self.request_next_frame_if_dom_changed();
+    }
+
+    /// Tells the browser the page's activation was consumed in this local
+    /// root (script opened a window, a picker), once for each time: the
+    /// windows of the page's other renderers lose their transient
+    /// activation too. Read from this local root's top window, which is
+    /// activated with any frame below it and consumed with all of them.
+    pub(super) fn tell_activation_consumed(&mut self) {
+        let Some(consumed) = self.root_activation_consumed() else {
+            return;
+        };
+        if consumed && !self.root.consumption_told {
+            let _ = self
+                .root
+                .to_browser
+                .send(RendererHostMsg::UpdateUserActivationState(
+                    protocol::renderer::UserActivationUpdate::Consume,
+                ));
+        }
+        self.root.consumption_told = consumed;
+    }
+
+    fn root_activation_consumed(&mut self) -> Option<bool> {
+        let document = self
+            .root
+            .render_frames
+            .top_document()
+            .map(|top| top.document.clone())?;
+        let engine = self.engine.as_mut()?;
+        engine.dom_mut().read(|cx| {
+            cx.window_of(document.get(cx.gc))
+                .map(|window| cx.activation_consumed(window))
+        })
+    }
+
+    /// `RendererMsg::UpdateUserActivationState`: what user input did in a
+    /// frame of another renderer's. `Notify`: `frame`'s window alone is
+    /// activated (the browser names each frame the steps reach). `Consume`:
+    /// every window under this local root loses its transient activation.
+    /// Neither is told back to the browser.
+    pub(super) fn update_user_activation(
+        &mut self,
+        frame: Option<protocol::LocalFrameToken>,
+        update: protocol::renderer::UserActivationUpdate,
+    ) {
+        use protocol::renderer::UserActivationUpdate;
+        let documents: Vec<NodeRoot> = match update {
+            UserActivationUpdate::Notify => frame
+                .and_then(|token| self.frame_of_token(token))
+                .and_then(|frame| self.engine_document(frame))
+                .into_iter()
+                .collect(),
+            UserActivationUpdate::Consume => {
+                let frames = self
+                    .engine
+                    .as_mut()
+                    .zip(self.root.root_frame)
+                    .and_then(|(engine, root)| engine.local_root(root))
+                    .map(|mut lr| lr.frames_in_tree_order())
+                    .unwrap_or_default();
+                frames
+                    .into_iter()
+                    .filter_map(|frame| self.engine_document(frame))
+                    .collect()
+            }
+        };
+        if let Some(engine) = self.engine.as_mut() {
+            engine.dom_mut().mutate(|cx| {
+                for document in &documents {
+                    let Some(window) = cx.window_of(document.get(cx.gc)) else {
+                        continue;
+                    };
+                    match update {
+                        UserActivationUpdate::Notify => cx.notify_activation(window),
+                        UserActivationUpdate::Consume => cx.consume_activation(window),
+                    }
+                }
+            });
+        }
+        if let Some(consumed) = self.root_activation_consumed() {
+            self.root.consumption_told = consumed;
+        }
+        // The main frame's sticky activation is the browser's to know.
+        self.tell_user_activation();
+    }
+
     /// Tells the browser once the top-level document's window has sticky
     /// activation (Chromium's `UpdateUserActivationState`).
     pub(super) fn tell_user_activation(&mut self) {
@@ -698,6 +840,7 @@ impl ActiveRoot<'_> {
                 &self.root.network_agent,
                 &self.thread.request_urls,
                 request_id,
+                true,
             );
         }
     }
@@ -3296,6 +3439,8 @@ impl ActiveRoot<'_> {
         } else if observed || scrolled {
             self.request_main_frame();
         }
+        self.tell_activation_consumed();
+        self.tell_scroll_to_embedder();
     }
 
     /// The window's size and scale given the DOM's frame as soon as
@@ -3428,6 +3573,19 @@ impl ActiveRoot<'_> {
         // The intersections this frame's pre-paint makes (Blink computes
         // them in `RunPostLifecycleSteps`), the entries queued now, the
         // task that delivers them run between tasks.
+        self.update_intersections();
+        self.synchronize_child_visual_properties();
+        self.recompute_under_mouse();
+        // What the layout scrolled into view (a fragment, an automated
+        // check's element).
+        self.tell_scroll_to_embedder();
+        true
+    }
+
+    /// The observers' intersections as the last pre-paint placed things
+    /// (`compute_intersections`), and when the first one held back by its
+    /// observer's delay is due.
+    pub(super) fn update_intersections(&mut self) {
         // The child frames' documents whose rendering is blocked, as the
         // engine has them.
         let top = self.root.render_frames.top();
@@ -3454,6 +3612,35 @@ impl ActiveRoot<'_> {
             .and_then(|(engine, root)| engine.local_root(root))
             .map(|mut lr| lr.documents_in_tree_order())
             .unwrap_or_default();
+        // A frame of another renderer's has the top-level viewport: what
+        // of this one shows in it is what the browser passed on from the
+        // frame that embeds it; none of it till it has said (Blink's
+        // `ViewportIntersectionState` starts empty), or a target of a
+        // frame out of view would intersect at first. (Not "nothing
+        // computed till then": a frame may never be told, and its
+        // observers still hear their targets don't intersect.)
+        // (A throttled frame is one told that none of it shows.)
+        let implicit = if self.root.is_main_frame {
+            paint::ImplicitRoot::Viewport
+        } else {
+            match self.root.visual_properties.viewport_intersection {
+                None => paint::ImplicitRoot::Shown(None),
+                Some(physical) => {
+                    let dsf = self
+                        .root
+                        .visual_properties
+                        .device_scale_factor
+                        .max(f32::EPSILON);
+                    let shown = gfx::RectF::new(
+                        physical.x / dsf,
+                        physical.y / dsf,
+                        physical.width / dsf,
+                        physical.height / dsf,
+                    );
+                    paint::ImplicitRoot::Shown((!shown.is_empty()).then_some(shown))
+                }
+            }
+        };
         if let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) {
             let _span =
                 trace_event::trace_event!("LocalFrameView::UpdateViewportIntersectionsForSubtree");
@@ -3462,6 +3649,7 @@ impl ActiveRoot<'_> {
                 frame,
                 &documents,
                 &blocked,
+                implicit,
                 &mut self.root.intersections_computed,
             );
             self.root.intersections_due = due.map(|wait| self.thread.clock.now() + wait);
@@ -3469,9 +3657,37 @@ impl ActiveRoot<'_> {
                 self.post_intersections(due);
             }
         }
-        self.synchronize_child_visual_properties();
-        self.recompute_under_mouse();
-        true
+    }
+
+    /// A throttled frame (none of it shows in the page that embeds it)
+    /// draws nothing, so no rendering update computes its observers'
+    /// intersections: they are computed here, laid out and pre-painted
+    /// first, with nothing painted and no animation frame run (Blink's
+    /// throttling skips the paint, not `UpdateViewportIntersectionsForSubtree`):
+    /// an observer hears its target doesn't intersect, and of a target
+    /// observed meanwhile. Nothing for a frame with no observer.
+    pub(super) fn update_throttled_intersections(&mut self) {
+        if self.root.hidden || !self.root.visual_properties.throttled {
+            return;
+        }
+        self.update_intersections_now();
+    }
+
+    /// The observers' intersections now, laid out and pre-painted first,
+    /// outside a rendering update: as a throttled frame's are, and as the
+    /// embedder says another part of this frame shows, so that what the
+    /// page that embeds it does next (a message after it scrolled) finds
+    /// the observers told, whenever the next frame comes. Nothing for a
+    /// frame with no observer.
+    pub(super) fn update_intersections_now(&mut self) {
+        let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) else {
+            return;
+        };
+        if dom.read(|cx| cx.intersection_version()) == 0 {
+            return;
+        }
+        dom.mutate(|cx| frame.update_lifecycle_to_pre_paint(cx));
+        self.update_intersections();
     }
 
     /// Computes content-box geometry and visible intersection slices for all
@@ -3798,6 +4014,7 @@ impl ActiveRoot<'_> {
                 &self.root.network_agent,
                 &self.thread.request_urls,
                 request_id,
+                true,
             );
         }
     }
@@ -4355,6 +4572,12 @@ impl dom_api::FrameClient for RendererFrameClient {
         let _ = self.to_browser.send(RendererHostMsg::FocusPage { target });
     }
 
+    fn focus_remote_window(&mut self, target: protocol::RemoteFrameToken) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::DidFocusRemoteFrame { target });
+    }
+
     fn route_message_event(&mut self, message: dom_api::RoutedMessage) {
         let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
             source: message.source,
@@ -4415,6 +4638,14 @@ impl dom_api::FrameClient for RendererFrameClient {
         let _ = self
             .to_browser
             .send(RendererHostMsg::FocusRemoteFrame { target });
+    }
+
+    fn did_notify_user_activation(&mut self) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::UpdateUserActivationState(
+                protocol::renderer::UserActivationUpdate::Notify,
+            ));
     }
 
     /// What goes to the browser of script's navigation, sent as it is
@@ -4902,6 +5133,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             &self.network_agent,
             &self.request_urls,
             request_id,
+            false,
         );
     }
 
@@ -5002,18 +5234,21 @@ impl dom_api::LoadSink for RendererLoadSink {
 }
 
 /// The renderer's request `request_id` cancelled: DevTools told, the
-/// browser's load stopped.
+/// browser's load stopped; or, its document gone (`client_gone`), left to
+/// the browser, which goes on with a keepalive request.
 fn cancel_request(
     to_browser: &BrowserSender,
     network_agent: &super::network_agent::NetworkAgent,
     request_urls: &crate::loader::RequestUrls,
     request_id: u64,
+    client_gone: bool,
 ) {
     request_urls.cancelled(request_id);
     network_agent.did_cancel(request_id);
     let _ = to_browser.send(RendererHostMsg::CancelResource {
         request_id,
         worker: None,
+        client_gone,
     });
 }
 
@@ -5223,27 +5458,34 @@ fn dom_modifiers(modifiers: Modifiers) -> u16 {
 /// in the top-level frame's viewport) unless its observer's `delay` holds
 /// it back, the results handed to `dom_api::update_intersections` by
 /// window.
-/// Nothing is done again while the frame's pre-paint, the observations
-/// and (for one that tracks visibility) the paint are what they were last
-/// time (`computed`). In how many milliseconds the first held back is
+/// Nothing is done again while the frame's pre-paint, the observations,
+/// the implicit root (`implicit`) and (for one that tracks visibility) the
+/// paint are what they were last time (`computed`). In how many milliseconds the first held back is
 /// due. The entries' task is the DOM's to queue (`Cx::queue_intersection_entry`).
+/// What [`compute_intersections`] last computed from: the pre-paint, the
+/// observations, the paint (if a visibility is tracked) and the implicit
+/// root.
+pub(super) type IntersectionsComputed = (u64, u64, Option<paint::PaintId>, paint::ImplicitRoot);
+
 fn compute_intersections(
     dom: &mut Dom,
     frame: &mut Frame,
     documents: &[gfx::NodeId],
     blocked: &[NodeRoot],
-    computed: &mut Option<(u64, u64, Option<paint::PaintId>)>,
+    implicit: paint::ImplicitRoot,
+    computed: &mut Option<IntersectionsComputed>,
 ) -> Option<f64> {
     let view = &frame.view;
     let document = view.document().clone();
     dom.mutate(|cx| {
         let top = document.get(cx.gc);
         cx.window_of(top)?;
-        let tracked = computed.is_some_and(|(.., paint)| paint.is_some());
+        let tracked = computed.is_some_and(|(.., paint, _)| paint.is_some());
         let state = (
             view.pre_paints(),
             cx.intersection_version(),
             view.last_paint().filter(|_| tracked),
+            implicit,
         );
         if *computed == Some(state) {
             return None;
@@ -5311,15 +5553,23 @@ fn compute_intersections(
                     // The top-level viewport's rect and margin aren't given
                     // to a target of another origin (Intersection Observer's
                     // `rootBounds` null, the margin not applied).
+                    // The top-level document is another renderer's when
+                    // this tree is embedded by one: another site's.
                     let other = matches!(root, paint::IntersectionRoot::Implicit)
-                        && !dom_api::same_origin(cx, cx.document_of(observation.target), top);
+                        && (implicit != paint::ImplicitRoot::Viewport
+                            || !dom_api::same_origin(cx, cx.document_of(observation.target), top));
                     observations.push((index, observer, observation.target, root, options, other));
                 }
             }
         }
-        *computed = due
-            .is_none()
-            .then(|| (state.0, state.1, view.last_paint().filter(|_| tracking)));
+        *computed = due.is_none().then(|| {
+            (
+                state.0,
+                state.1,
+                view.last_paint().filter(|_| tracking),
+                implicit,
+            )
+        });
         if observations.is_empty() {
             return due;
         }
@@ -5354,7 +5604,7 @@ fn compute_intersections(
             }
             false
         };
-        let geometry = view.intersections(cx.node_id(top), &requests, &contains);
+        let geometry = view.intersections(cx.node_id(top), implicit, &requests, &contains);
         let mut by_window: Vec<Vec<dom_api::ComputedIntersection<'_>>> =
             documents.iter().map(|_| Vec::new()).collect();
         for (&(index, observer, target, .., other), geometry) in observations.iter().zip(geometry) {

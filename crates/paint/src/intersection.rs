@@ -33,6 +33,20 @@ pub enum IntersectionRoot {
     Document(NodeId),
 }
 
+/// What an observer with no root of its own has for one (the spec's
+/// "implicit root", the top-level document's viewport).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImplicitRoot {
+    /// The frame tree's own viewport: it is the top-level document's.
+    Viewport,
+    /// The frame tree is embedded by a frame of another process, which
+    /// has the top-level viewport: the part of this tree's viewport that
+    /// shows in that one, as the embedder says (Blink's
+    /// `ViewportIntersectionState`, of a `RemoteFrame`'s child); `None`
+    /// while none of it does, when nothing intersects.
+    Shown(Option<RectF>),
+}
+
 /// What finding out whether a target is visible takes besides the trees:
 /// what was painted, and the DOM.
 pub struct Occlusion<'a> {
@@ -104,12 +118,14 @@ struct Found {
 
 /// Each request's geometry, from the frame tree `layout_view` shows as
 /// `pre` placed it; `document` is the main frame's, `viewport` its
-/// viewport's size; `occlusion` what a request for visibility takes.
+/// viewport's size, `implicit` what an observer with no root has for one;
+/// `occlusion` what a request for visibility takes.
 pub fn intersections(
     layout_view: &BoxFragment,
     pre: &PrePaint,
     document: NodeId,
     viewport: SizeF,
+    implicit: ImplicitRoot,
     requests: &[IntersectionRequest],
     occlusion: Option<&Occlusion<'_>>,
 ) -> Vec<IntersectionGeometry> {
@@ -134,7 +150,8 @@ pub fn intersections(
         around: Vec::new(),
     };
     walk.fragment(layout_view, None);
-    let mapper = Mapper::new(pre, document, viewport);
+    let mut mapper = Mapper::new(pre, document, viewport);
+    mapper.implicit = implicit;
     // How far each element's paint reaches, once, if any request asks.
     let visibility = occlusion
         .filter(|_| requests.iter().any(|r| r.visibility))
@@ -295,6 +312,7 @@ struct Mapper<'a> {
     /// The main frame's document, and its viewport's size.
     document: NodeId,
     viewport: SizeF,
+    implicit: ImplicitRoot,
     to_root: Vec<gfx::Transform>,
     /// The clips that are scroll containers' (the viewports of child
     /// frames' too): what a scroll margin grows.
@@ -307,6 +325,7 @@ impl<'a> Mapper<'a> {
             pre,
             document,
             viewport,
+            implicit: ImplicitRoot::Viewport,
             to_root: pre.trees.to_root(),
             scroll_clips: pre
                 .trees
@@ -391,7 +410,10 @@ impl<'a> Mapper<'a> {
         let target = found.get(&request.target).filter(|t| !t.boxes.is_empty());
         let (root, outside, root_frame, descendant) = match request.root {
             IntersectionRoot::Implicit => (
-                Some(RectF::from_size(self.viewport)),
+                match self.implicit {
+                    ImplicitRoot::Viewport => Some(RectF::from_size(self.viewport)),
+                    ImplicitRoot::Shown(shown) => shown,
+                },
                 Vec::new(),
                 None,
                 true,

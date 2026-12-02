@@ -617,7 +617,10 @@ struct LocalRootWidget {
     new_content_due: Option<Instant>,
     empty_frame_wanted: bool,
     activation_told: bool,
-    intersections_computed: Option<(u64, u64, Option<paint::PaintId>)>,
+    /// The browser knows this local root's top window's activation was
+    /// consumed since it was last activated (`tell_activation_consumed`).
+    consumption_told: bool,
+    intersections_computed: Option<documents::IntersectionsComputed>,
     intersections_due: Option<f64>,
     resize_loop_error: bool,
     animations_running: bool,
@@ -1231,6 +1234,7 @@ impl RenderThread {
                                 }
                             }
                             active.tell_user_activation();
+                            active.tell_activation_consumed();
                         }
                         ToMainThread::RasterFailed { message, count } => active.log_raster_failure(
                             log_agent::RasterFailed::Tile,
@@ -1356,6 +1360,7 @@ impl RenderThread {
             new_content_due: None,
             empty_frame_wanted: false,
             activation_told: false,
+            consumption_told: false,
             intersections_computed: None,
             intersections_due: None,
             resize_loop_error: false,
@@ -1590,6 +1595,7 @@ impl RenderThread {
                 new_content_due: None,
                 empty_frame_wanted: false,
                 activation_told: false,
+                consumption_told: false,
                 intersections_computed: None,
                 intersections_due: None,
                 resize_loop_error: false,
@@ -1690,6 +1696,7 @@ impl RenderThread {
                     .send(RendererHostMsg::CancelResource {
                         request_id,
                         worker: None,
+                        client_gone: true,
                     });
             }
             let sessions = active.root.devtools_sessions.clone();
@@ -2259,12 +2266,16 @@ impl RenderThread {
                             .set_viewport_intersection(props.viewport_intersection);
                     }
                     active.update_compositor_visibility();
-                    if prev_intersection != props.viewport_intersection
-                        || prev_throttled != props.throttled
-                    {
+                    let shown_changed = prev_intersection != props.viewport_intersection
+                        || prev_throttled != props.throttled;
+                    if shown_changed {
                         active.synchronize_child_visual_properties();
                     }
                     active.request_main_frame();
+                    // The implicit root of this frame's observers changed.
+                    if shown_changed && !active.root.is_main_frame && !active.root.hidden {
+                        active.update_intersections_now();
+                    }
                 }
             }
             RendererMsg::UpdateScreenRects { window_screen_rect } => {
@@ -2335,6 +2346,20 @@ impl RenderThread {
                             }
                         }
                     }
+                }
+            }
+            RendererMsg::ScrollRectToVisible {
+                remote,
+                rect,
+                params,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.scroll_remote_frames_rect_to_visible(remote, rect, params);
+                }
+            }
+            RendererMsg::UpdateUserActivationState { frame, update } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.update_user_activation(frame, update);
                 }
             }
             RendererMsg::SetFocusedFrame { target } => {
@@ -2558,6 +2583,16 @@ impl ActiveRoot<'_> {
     pub(super) fn request_main_frame(&mut self) {
         if let Some(widget) = self.widget_opt() {
             widget.schedule_frame();
+        }
+        // No frame comes while throttled: what one would have computed of
+        // the observers' intersections is computed in a task of its own.
+        if !self.root.hidden
+            && self.root.visual_properties.throttled
+            && self.root.intersections_due.is_none()
+        {
+            let now = self.thread.clock.now();
+            self.root.intersections_due = Some(now);
+            self.post_intersections(now);
         }
     }
 
@@ -2855,7 +2890,11 @@ impl ActiveRoot<'_> {
             return;
         }
         self.root.intersections_due = None;
-        self.request_main_frame();
+        if !self.root.hidden && self.root.visual_properties.throttled {
+            self.update_throttled_intersections();
+        } else {
+            self.request_main_frame();
+        }
     }
 
     pub(super) fn post_intersections(&mut self, due: f64) {

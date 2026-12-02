@@ -2352,6 +2352,12 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         });
     }
 
+    fn notify_user_activation(&mut self, document: &dom::NodeRoot) {
+        self.info.with_scope(|mut scope, _| {
+            crate::frames::notify_user_activation(&mut scope, document);
+        });
+    }
+
     fn focus_remote_frame(&mut self, owner: &dom::NodeRoot) {
         self.info.with_scope(|mut scope, _| {
             crate::frames::focus_remote_frame(&mut scope, owner);

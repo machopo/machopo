@@ -207,3 +207,42 @@ fn a_load_that_follows_by_itself_tells_of_no_redirect() {
     assert_eq!(&response.body[..], b"b");
     assert_eq!(paths(&server), ["/a", "/b"]);
 }
+
+/// A load detached goes on by itself: past the redirect it waits at and
+/// those after, to its end, with no one following them.
+#[test]
+fn a_detached_load_follows_its_redirects_itself() {
+    let server = server(&[
+        ("/a", Route::redirect(302, "/b")),
+        ("/b", Route::redirect(302, "/c")),
+        ("/c", Route::ok("text/plain", "c")),
+    ]);
+    let network = network();
+    let load = start(&network, get(&server.url("/a")));
+    load.next_redirect();
+    std::thread::sleep(QUIET);
+    assert_eq!(paths(&server), ["/a"], "waiting at the first");
+    let Load { handle, done, .. } = load;
+    handle.detach();
+    let result = done
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the load ends");
+    assert_eq!(paths(&server), ["/a", "/b", "/c"]);
+    assert_eq!(result.unwrap().body.as_ref(), b"c");
+
+    // Detached before it reaches any.
+    let server = server_of_two();
+    let Load { handle, done, .. } = start(&network, get(&server.url("/a")));
+    handle.detach();
+    done.recv_timeout(Duration::from_secs(30))
+        .expect("the load ends")
+        .unwrap();
+    assert_eq!(paths(&server), ["/a", "/b"]);
+}
+
+fn server_of_two() -> TestServer {
+    server(&[
+        ("/a", Route::redirect(302, "/b")),
+        ("/b", Route::ok("text/plain", "b")),
+    ])
+}

@@ -635,6 +635,12 @@ pub trait ScriptFront: Front {
     fn focus_remote_frame(&mut self, owner: &NodeRoot) {
         let _ = owner;
     }
+
+    /// `ScriptHost::notify_user_activation`. Nothing by default: a front
+    /// end with no frames of other processes.
+    fn notify_user_activation(&mut self, document: &NodeRoot) {
+        let _ = document;
+    }
 }
 
 pub trait Front: DictFront {
@@ -2207,6 +2213,13 @@ pub trait ScriptHost {
         let _ = owner;
     }
 
+    /// HTML's activation notification steps ran for user input in
+    /// `document`: its host tells the browser, which tells the frames
+    /// around it that are in other processes. Nothing by default.
+    fn notify_user_activation(&mut self, document: &dom::NodeRoot) {
+        let _ = document;
+    }
+
     /// `owner`'s browsing context is to navigate to `navigation`: its host
     /// loads the document. Nothing by default.
     fn navigate_child(&mut self, owner: &dom::NodeRoot, navigation: crate::ChildNavigation) {
@@ -2729,6 +2742,10 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
 
     fn focus_remote_frame(&mut self, owner: &NodeRoot) {
         self.0.focus_remote_frame(owner);
+    }
+
+    fn notify_user_activation(&mut self, document: &NodeRoot) {
+        self.0.notify_user_activation(document);
     }
 }
 

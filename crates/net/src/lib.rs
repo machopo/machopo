@@ -179,6 +179,8 @@ struct LoadState {
     task: Option<AbortHandle>,
     /// While the load waits at a redirect: what lets it go on.
     follow: Option<oneshot::Sender<()>>,
+    /// Its handle was detached: it waits at no redirect.
+    detached: bool,
 }
 
 /// Where a load that waits at redirects tells of one.
@@ -191,8 +193,15 @@ impl Redirects<'_> {
     /// Tells of `redirect` and waits until the load's handle follows it.
     async fn wait_at(&mut self, redirect: RedirectInfo) {
         let (follow, followed) = oneshot::channel();
-        // Before telling, so a follow that comes at once finds it.
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).follow = Some(follow);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // No one is there to follow it: it goes on.
+            if state.detached {
+                return;
+            }
+            // Before telling, so a follow that comes at once finds it.
+            state.follow = Some(follow);
+        }
         (self.tell)(redirect);
         // The state keeps the sender until the handle follows: this only
         // ends when it does (or the task is aborted).
@@ -218,6 +227,18 @@ impl LoadHandle {
             .follow
             .take();
         if let Some(follow) = follow {
+            let _ = follow.send(());
+        }
+    }
+
+    /// Leaves the load to go on with no one to hear of it or to follow its
+    /// redirects, which it follows itself from here (the one it waits at
+    /// too): a keepalive request whose client has gone (Chromium's
+    /// `KeepAliveURLLoader` taking over as its renderer disconnects).
+    pub fn detach(self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.detached = true;
+        if let Some(follow) = state.follow.take() {
             let _ = follow.send(());
         }
     }

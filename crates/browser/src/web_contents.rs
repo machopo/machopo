@@ -6281,6 +6281,54 @@ impl WebContents {
         });
     }
 
+    /// A local root's `UpdateUserActivationState`, passed on to the rest of
+    /// the frame tree, which that renderer can't reach (Chromium's
+    /// `FrameTreeNode::UpdateUserActivationState`, which keeps the state
+    /// and replicates it; here each renderer keeps its windows' own).
+    /// `Notify`: each frame above the local root's, in the renderer it is
+    /// in, is activated (HTML's activation notification steps reach every
+    /// ancestor, whatever its origin). `Consume`: every other local root
+    /// of the tab loses its transient activation.
+    fn update_user_activation(
+        &mut self,
+        sender_root: LocalFrameToken,
+        update: protocol::renderer::UserActivationUpdate,
+    ) {
+        use protocol::renderer::UserActivationUpdate;
+        match update {
+            UserActivationUpdate::Notify => {
+                let Some(node) = self.frame_tree.node_of_local(sender_root) else {
+                    return;
+                };
+                for ancestor in self.frame_tree.ancestors_top_down(node) {
+                    let Some(host) = self.frame_tree.host(ancestor) else {
+                        continue;
+                    };
+                    if host.crashed || host.local_root == sender_root {
+                        continue;
+                    }
+                    let frame = host.local_token;
+                    if let Some(root) = self.frame_tree.live_local_root_host(host.local_root) {
+                        root.handle.send(RendererMsg::UpdateUserActivationState {
+                            frame: Some(frame),
+                            update,
+                        });
+                    }
+                }
+            }
+            UserActivationUpdate::Consume => {
+                for host in self.frame_tree.live_current_local_roots() {
+                    if host.local_root != sender_root {
+                        host.handle.send(RendererMsg::UpdateUserActivationState {
+                            frame: None,
+                            update,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     /// Asks every live unthrottled local root in this tab to commit a frame
     /// showing its current document state and waits until Viz confirms
     /// receiving each participating frame (`ContentsEvent::FrameTokenChanged`),
@@ -6972,6 +7020,30 @@ impl WebContents {
                     self.main_frame_activated = true;
                 }
             }
+            // To the renderer of the frame that embeds the sender's, which
+            // knows the sender's frame by its proxy there.
+            RendererHostMsg::ScrollRectToVisibleInParent { rect, params } => {
+                if let Some((parent_root, proxy)) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                    .and_then(|sender| self.frame_tree.parent_local_root_and_proxy(sender))
+                    && let Some(host) = self.frame_tree.live_local_root_host(parent_root)
+                {
+                    host.handle.send(RendererMsg::ScrollRectToVisible {
+                        remote: proxy,
+                        rect: *rect,
+                        params: *params,
+                    });
+                }
+            }
+            RendererHostMsg::UpdateUserActivationState(update) => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    self.update_user_activation(sender_root, *update);
+                }
+            }
             RendererHostMsg::UpdateTitle(title) => {
                 if renderer == self.main_handle().id() {
                     let title = truncated_title(title);
@@ -7268,6 +7340,16 @@ impl WebContents {
                 self.route_to_main_frame(hosts, peers, renderer, *target, |contents| {
                     contents.focus_requested = true;
                 });
+            }
+            // A proxy the sender has of a frame of this tree (one of
+            // another tab's, a window it opened, isn't known here, nor is
+            // one retired meanwhile). A crashed frame takes no focus.
+            RendererHostMsg::DidFocusRemoteFrame { target } => {
+                if let Some(node) = self.frame_tree.node_of_remote(renderer, *target)
+                    && !self.frame_tree.is_crashed(node)
+                {
+                    self.set_focused_frame(node, None, false);
+                }
             }
             RendererHostMsg::SetCursor(cursor) => {
                 if let Some(sender_root) = self

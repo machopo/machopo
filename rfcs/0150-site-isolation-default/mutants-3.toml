@@ -1,0 +1,192 @@
+# RFC 0150, Stage 3: the web behaviour gaps of a frame in a renderer of its
+# own.
+# Not here:
+# - `fetch()`'s `keepalive` reaching the browser's request
+#   (`renderer`'s `fetch_resource_request`), and the renderer saying which
+#   of its cancels are its document going (`client_gone` at the three
+#   places a document's or a local root's loads are let go of): no cargo
+#   test sends a keepalive fetch from a page that unloads; WPT's
+#   `fetch/api/basic/keepalive.any.js` does (its four unload subtests fail
+#   without either).
+timeout = 1500
+# Three tests of the browser crate that fail now and then whatever is
+# changed (profile folders opened again at once, measured before this
+# stage) are left out of the run.
+test = ["sh", "-c", "cargo test -q -p browser -- --skip a_pages_local_storage_lasts_in_the_profiles_folder --skip a_profiles_http_cache_outlasts_its_storage --skip new_window_in_shares_host_sets_initial_loader && cargo test -q -p paint -p renderer && timeout 900 cargo test -q -p shell --test it -- navigator:: && cargo test -q -p net --test it redirects && timeout 600 python3 scripts/test.py scenarios oopif-frame-below"]
+
+[[mutant]]
+name = "focus() on a window of another renderer's frame asks nothing of the browser"
+file = "crates/dom_api/src/frame.rs"
+from = '''    cx.request_of_remote_window(this, initiator, dom::RemoteWindowAsk::FocusFrame);
+    let by_opener'''
+to = '''    let by_opener'''
+
+[[mutant]]
+name = "the renderer that asked isn't told the frame is focused"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    && !self.frame_tree.is_crashed(node)
+                {
+                    self.set_focused_frame(node, None, false);'''
+to = '''                    && !self.frame_tree.is_crashed(node)
+                {
+                    self.set_focused_frame(node, local_root, false);'''
+
+[[mutant]]
+name = "an embedded frame's observers take its whole viewport for the root"
+file = "crates/paint/src/intersection.rs"
+from = '''                    ImplicitRoot::Shown(shown) => shown,'''
+to = '''                    ImplicitRoot::Shown(_) => Some(RectF::from_size(self.viewport)),'''
+
+[[mutant]]
+name = "a throttled frame's observers aren't told"
+file = "crates/renderer/src/render_thread.rs"
+from = '''        if !self.root.hidden && self.root.visual_properties.throttled {
+            self.update_throttled_intersections();
+        } else {'''
+to = '''        if false {
+            self.update_throttled_intersections();
+        } else {'''
+
+[[mutant]]
+name = "the root's bounds are given to an embedded frame's observers"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                        && (implicit != paint::ImplicitRoot::Viewport
+                            || !dom_api::same_origin('''
+to = '''                        && (false
+                            || !dom_api::same_origin('''
+
+[[mutant]]
+name = "what the embedder says shows isn't scaled to CSS px"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    paint::ImplicitRoot::Shown((!shown.is_empty()).then_some(shown))'''
+to = '''                    let _ = shown;
+                    paint::ImplicitRoot::Shown(None)'''
+
+[[mutant]]
+name = "the browser isn't told a frame was activated"
+file = "crates/dom_api/src/input.rs"
+from = '''    host.notify_user_activation(&document);'''
+to = '''    let _ = document;'''
+
+[[mutant]]
+name = "the frames above an activated one, in other renderers, aren't told"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    if host.crashed || host.local_root == sender_root {
+                        continue;
+                    }
+                    let frame = host.local_token;'''
+to = '''                    if true {
+                        continue;
+                    }
+                    let frame = host.local_token;'''
+
+[[mutant]]
+name = "a consumed activation isn't told the browser"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        if consumed && !self.root.consumption_told {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "the other renderers of the page keep their transient activation"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    if host.local_root != sender_root {
+                        host.handle.send(RendererMsg::UpdateUserActivationState {'''
+to = '''                    if false {
+                        host.handle.send(RendererMsg::UpdateUserActivationState {'''
+
+[[mutant]]
+name = "an activation told by the browser is of no window"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                        UserActivationUpdate::Notify => cx.notify_activation(window),'''
+to = '''                        UserActivationUpdate::Notify => {}'''
+
+[[mutant]]
+name = "a detached load waits at its redirects"
+file = "crates/net/src/lib.rs"
+from = '''            if state.detached {
+                return;
+            }'''
+to = '''            if false {
+                return;
+            }'''
+
+[[mutant]]
+name = "a load detached at a redirect stays there"
+file = "crates/net/src/lib.rs"
+from = '''        state.detached = true;
+        if let Some(follow) = state.follow.take() {
+            let _ = follow.send(());
+        }'''
+to = '''        state.detached = true;'''
+
+[[mutant]]
+name = "a keepalive request stops with its client"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if self.outlives_client {
+            self.handle.detach();'''
+to = '''        if false {
+            self.handle.detach();'''
+
+[[mutant]]
+name = "any request outlives its client"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        request.keepalive && request.redirect == protocol::network::RedirectMode::Follow;'''
+to = '''        request.redirect == protocol::network::RedirectMode::Follow;'''
+
+[[mutant]]
+name = "a keepalive request script aborts goes on"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    Some(load) if client_gone => load.client_gone(),
+                    Some(load) => load.handle.cancel(),'''
+to = '''                    Some(load) => load.client_gone(),'''
+
+[[mutant]]
+name = "a request whose document went is stopped as an aborted one"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    Some(load) if client_gone => load.client_gone(),
+                    Some(load) => load.handle.cancel(),'''
+to = '''                    Some(load) => load.handle.cancel(),'''
+
+[[mutant]]
+name = "what a frame tree's root scrolled into view isn't kept for its embedder"
+file = "crates/renderer/src/frame_view.rs"
+from = '''                None if !params.nearest_only => {
+                    reached = Some(rect);
+                    break;
+                }'''
+to = '''                None if !params.nearest_only => {
+                    break;
+                }'''
+
+[[mutant]]
+name = "the browser doesn't pass a scroll on to the embedding renderer"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    && let Some(host) = self.frame_tree.live_local_root_host(parent_root)
+                {
+                    host.handle.send(RendererMsg::ScrollRectToVisible {'''
+to = '''                    && let Some(host) = self.frame_tree.live_local_root_host(parent_root)
+                    && false
+                {
+                    host.handle.send(RendererMsg::ScrollRectToVisible {'''
+
+[[mutant]]
+name = "an automated command's scroll is told its embedder after its answer"
+file = "crates/renderer/src/render_thread/webdriver_commands.rs"
+from = '''        self.tell_scroll_to_embedder();
+        match result {'''
+to = '''        match result {'''
+
+[[mutant]]
+name = "an element in view in a frame out of view isn't its embedder's to show"
+file = "crates/renderer/src/render_thread/webdriver_commands.rs"
+from = '''            next.view.scroll_to_embedder(rect, IF_NEEDED);
+            return;'''
+to = '''            return;'''
+
+[[mutant]]
+name = "what the layout scrolled into view isn't its embedder's to show"
+file = "crates/renderer/src/frame_view.rs"
+from = '''                if self.owner.is_none() {
+                    self.scroll_to_embedder = Some((rect, scroll::FRAGMENT_ANCHOR));
+                }'''
+to = '''                let _ = rect;'''

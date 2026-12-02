@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<!-- A page of a.test with a cross-site b.test iframe 1500px down it, far below
+     the window, for a `click` at an element of a frame of another renderer
+     that is itself out of view: the page scrolls the iframe into it. -->
+<title>oopif frame parent</title>
+<style>
+  html, body { margin: 0 }
+  #top { height: 1500px; margin: 0 }
+  #child-frame { display: block; width: 400px; height: 200px; border: 0; margin-left: 50px }
+</style>
+<p id="top">top</p>
+<iframe id="child-frame"></iframe>
+<script>
+  document.getElementById("child-frame").src =
+    "http://b.test:" + location.port + "/oopif-frame-child.html";
+</script>

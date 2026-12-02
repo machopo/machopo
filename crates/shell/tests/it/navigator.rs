@@ -97,10 +97,9 @@ onmousedown = () => {
 /// activates its same-origin child, not one of another origin;
 /// `showPicker()` then consumes the page's transient activation, every
 /// window's, keeping the sticky one. A click in the child of another
-/// origin is to activate the frames above it, not its sibling: it doesn't
-/// while that child is of another site, whose document is in a renderer of
-/// its own (the activation isn't carried between renderers yet), which is
-/// what the last line pins till it is.
+/// origin activates the frames above it, not its sibling: that child is of
+/// another site, whose document is in a renderer of its own, and the
+/// browser tells the page's renderer.
 #[test]
 fn the_user_activation_goes_through_the_frame_tree() {
     use protocol::input::{InputEvent, Modifiers, MouseButton};
@@ -160,10 +159,66 @@ onmousedown = () => parent.postMessage('down', '*');
         "clicked: top true true, same true true / other false false / \
          consumed: top true false, same true false / other false false"
     );
-    // HTML's: "top true true". The child's renderer doesn't tell the
-    // page's.
+    // The child is in a renderer of its own, which tells the browser, which
+    // tells the page's: before the child's `mousedown` listener's message.
     assert_eq!(
         run(60.0, 60.0),
-        "the child clicked: top false false, same false false"
+        "the child clicked: top true true, same false false"
     );
+}
+
+/// The page's activation consumed in a frame of another renderer is
+/// consumed in the page's too: the user clicks in the child, which activates
+/// the page (its ancestor); the child's script opens a picker, which
+/// consumes the activation of every window of the page; the page's has
+/// been active, and is no more.
+#[test]
+fn an_activation_consumed_in_another_renderer_is_consumed_in_the_page() {
+    use protocol::input::{InputEvent, Modifiers, MouseButton};
+    let page = r#"<!DOCTYPE html>
+<body style="margin: 0">
+<iframe id=other style="position: absolute; left: 0; top: 0; width: 80px; height: 80px; border: 0"></iframe>
+<script>
+other.src = location.href.replace('127.0.0.1', 'localhost') + 'child.html';
+const state = () => [navigator.userActivation.hasBeenActive, navigator.userActivation.isActive].join(' ');
+const log = [];
+onmessage = e => {
+  log.push(e.data + ': ' + state());
+  if (e.data == 'consumed') testRunner.reportHarnessResults(log.join(' / '));
+};
+</script>"#;
+    // Each message after the task before it: what that task did has gone
+    // to the browser by then.
+    let child = r#"<!DOCTYPE html>
+<select id=s><option>a</select>
+<script>
+onmousedown = () => {
+  parent.postMessage('down', '*');
+  setTimeout(() => {
+    s.showPicker();
+    setTimeout(() => parent.postMessage('consumed', '*'));
+  });
+};
+</script>"#;
+    let server = TestServer::start(HashMap::from([
+        ("/".to_string(), Route::ok("text/html", page)),
+        ("/child.html".to_string(), Route::ok("text/html", child)),
+    ]))
+    .expect("test server starts");
+    let down = InputEvent::MouseDown {
+        x: 60.0,
+        y: 60.0,
+        button: MouseButton::Left,
+        buttons: MouseButton::Left.buttons_bit(),
+        modifiers: Modifiers::NONE,
+        click_count: 1,
+    };
+    let reported = headless::run_testharness_after_input(
+        &server.url("/"),
+        gfx::Size::new(100, 100),
+        &[down],
+        Duration::from_secs(30),
+    )
+    .expect("the page reports");
+    assert_eq!(reported, "down: true true / consumed: true false");
 }

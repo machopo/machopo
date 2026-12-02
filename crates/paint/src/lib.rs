@@ -76,8 +76,8 @@ pub use hit_test::{
     remote_frame_hit_test_ask, wheel_event_handler_region,
 };
 pub use intersection::{
-    IntersectionGeometry, IntersectionRequest, IntersectionRoot, Occlusion, RemoteFrameGeometry,
-    intersections, remote_frame_box, remote_frame_geometries,
+    ImplicitRoot, IntersectionGeometry, IntersectionRequest, IntersectionRoot, Occlusion,
+    RemoteFrameGeometry, intersections, remote_frame_box, remote_frame_geometries,
 };
 pub use layerize::{
     CanvasLayer, CompositedEffect, LAYER_GRID, PendingLayer, RemoteFrameLayer, composited_effects,

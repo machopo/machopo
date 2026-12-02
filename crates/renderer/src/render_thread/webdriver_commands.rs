@@ -33,6 +33,14 @@ use super::webdriver::{BOOLEAN_ATTRIBUTES, error, stale};
 /// the iframe's rect in the top-level viewport.
 type ProbedFrame = (FrameId, NodeId, Option<RectF>);
 
+/// How a frame is asked to show what a frame it embeds has in view
+/// already: scrolled only if it isn't all in view.
+const IF_NEEDED: gfx::ScrollIntoViewParams = gfx::ScrollIntoViewParams {
+    block: gfx::ScrollAlignment::CenterIfNeeded,
+    inline: gfx::ScrollAlignment::CenterIfNeeded,
+    nearest_only: false,
+};
+
 /// A query's failure as WebDriver's error.
 fn query_error(failure: WebDriverQueryError) -> WebDriverError {
     match failure {
@@ -103,6 +111,10 @@ impl ActiveRoot<'_> {
         command: WebDriverCommand,
     ) {
         let result = self.webdriver_command(request_id, frame, command);
+        // What the command scrolled into view, to the frame that embeds
+        // this one, before its answer: the browser, asking where this
+        // frame is for the answer's place, asks after that frame scrolled.
+        self.tell_scroll_to_embedder();
         match result {
             Ok(None) => {}
             Ok(Some(value)) => self.reply_webdriver(request_id, Ok(value)),
@@ -641,6 +653,9 @@ impl ActiveRoot<'_> {
                 .iter()
                 .all(|&(_, _, iframe)| iframe.is_some_and(inside))
         {
+            // In view here: whether this frame is in view where another
+            // renderer's frame embeds it is that one's to see to.
+            next.view.scroll_to_embedder(rect, IF_NEEDED);
             return;
         }
         // The element in its frame, then each iframe in the frame around.

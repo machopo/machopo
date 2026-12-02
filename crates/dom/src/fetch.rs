@@ -221,6 +221,9 @@ pub struct FetchRequest {
     /// The fetching global's origin, serialized (`null` for an opaque
     /// one).
     pub initiator: String,
+    /// Fetch's keepalive flag: the request is to be sent though its
+    /// document goes first.
+    pub keepalive: bool,
 }
 
 /// What the host is to do with `fetch()`'s requests, in order: the DOM's

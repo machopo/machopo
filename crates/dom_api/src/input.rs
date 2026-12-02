@@ -1154,7 +1154,15 @@ fn select_cursor<H: ScriptHost>(
 /// its event is dispatched: its document's window activated, and those of
 /// the frames around it (`frame::notify_activation`).
 fn notify_activation<H: ScriptHost>(host: &mut H, target: &NodeRoot) {
-    host.mutate(|cx| crate::frame::notify_activation(cx, cx.document_of(target.get(cx.gc))));
+    let document = host.mutate(|cx| {
+        let document = cx.document_of(target.get(cx.gc));
+        crate::frame::notify_activation(cx, document);
+        cx.root(document)
+    });
+    // The frames around it in other processes hear of it from the browser,
+    // told before the event is dispatched: what a listener sends them next
+    // finds them activated.
+    host.notify_user_activation(&document);
 }
 
 /// A trusted mouse event of `event_type` at `target` with no position or

@@ -273,6 +273,7 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
         dom::RequestCredentials::Include => CredentialsMode::Include,
     };
     resource.load_flags = cache_load_flags(request.cache);
+    resource.keepalive = request.keepalive;
     resource
 }
 

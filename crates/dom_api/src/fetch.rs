@@ -146,6 +146,7 @@ fn start<'gc, O: OpFront>(
         redirect: data.redirect,
         cache: data.cache,
         initiator,
+        keepalive: data.keepalive,
     }));
     Ok(promise)
 }

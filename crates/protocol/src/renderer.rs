@@ -824,6 +824,25 @@ pub enum RendererMsg {
     /// not, its tab was selected or not, the address field let go of the
     /// keys or took them. The renderer starts without it.
     SetFocus(bool),
+    /// `blink.mojom.RemoteFrame::ScrollRectToVisible`: the frame whose
+    /// proxy here is `remote`, a child's of this local root, scrolled
+    /// something into view, which is at `rect` of its viewport (CSS px)
+    /// now. That part of its iframe is scrolled into view here as `params`
+    /// say, and on in the frames around (this local root's embedder too).
+    ScrollRectToVisible {
+        remote: crate::RemoteFrameToken,
+        rect: RectF,
+        params: gfx::ScrollIntoViewParams,
+    },
+    /// `blink.mojom.RemoteFrame::UpdateUserActivationState`, for the frames
+    /// of this local root: what user input did in a frame of another
+    /// renderer's. `Notify`: `frame`'s window is activated (the browser
+    /// names each frame around the one the user acted in). `Consume`: every
+    /// window under this local root loses its transient activation.
+    UpdateUserActivationState {
+        frame: Option<crate::LocalFrameToken>,
+        update: UserActivationUpdate,
+    },
     /// `content::FrameTree::SetFocusedFrame` / `blink::FocusController::SetFocusedFrame`:
     /// updates how the tab's single authoritative focused frame relates to this
     /// local root's subtree (`Local`, `Remote` ancestor proxy, or `Elsewhere`).
@@ -1007,6 +1026,13 @@ pub enum RemoteHitTestResult {
         remote: crate::RemoteFrameToken,
         point: PointF,
     },
+}
+
+/// Blink's `UserActivationUpdateType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UserActivationUpdate {
+    Notify,
+    Consume,
 }
 
 /// What a renderer's navigation is (`BeginNavigation`).
@@ -1255,6 +1281,15 @@ pub enum RendererHostMsg {
     FocusPage {
         target: crate::RemoteFrameToken,
     },
+    /// `RemoteFrameHost::DidFocusFrame`: script called `focus()` on the
+    /// window of another process whose proxy here is `target`. If it is a
+    /// frame of the sender's tab (a child frame, `parent`, `top`), the
+    /// browser makes it the focused frame of the tree and tells every
+    /// renderer of the tree, the sender too, which has changed nothing of
+    /// its own; a window of another tab isn't this tree's to focus.
+    DidFocusRemoteFrame {
+        target: crate::RemoteFrameToken,
+    },
     /// `FrameHost::DidChangeName`: script in `frame` set its browsing
     /// context's name (`window.name`), which the browser keeps for its
     /// next documents, in this renderer or another
@@ -1461,6 +1496,23 @@ pub enum RendererHostMsg {
         wheel_outcome: Option<WheelScrollOutcome>,
         key_scroll: Option<KeyScrollBubble>,
     },
+    /// `LocalFrameHost::ScrollRectToVisibleInParentFrame`: this local root
+    /// scrolled something into view, which is at `rect` of its viewport
+    /// (CSS px) now; the frame that embeds it, in another renderer, is to
+    /// scroll that part of its iframe into view as `params` say (script's
+    /// `scrollIntoView`, `focus()`, an automated click's scroll). The
+    /// browser passes it on.
+    ScrollRectToVisibleInParent {
+        rect: RectF,
+        params: gfx::ScrollIntoViewParams,
+    },
+    /// `LocalFrameHost::UpdateUserActivationState`: user input activated a
+    /// frame of this local root (`Notify`: HTML's activation notification
+    /// steps, which reach the frames around it, some in other renderers),
+    /// or script consumed the page's activation (`Consume`: every window
+    /// of the page loses its transient activation). The browser passes it
+    /// on to the other renderers of the frame tree.
+    UpdateUserActivationState(UserActivationUpdate),
     /// The top-level document has sticky activation, the user having
     /// acted on it or a frame in it (Chromium's
     /// `UpdateUserActivationState` with `kNotifyActivation`): once for
@@ -1489,10 +1541,14 @@ pub enum RendererHostMsg {
     },
     /// Closing the `URLLoader` of a `FetchResource` still loading (an
     /// aborted `fetch()`, a discarded document's): no answer comes. Handled
-    /// on the IO thread too.
+    /// on the IO thread too. `client_gone`: the document that asked has
+    /// gone, as against script aborting the fetch; a keepalive request goes
+    /// on then (the browser's to decide: Chromium's `KeepAliveURLLoader`
+    /// outlives the disconnect, not an abort).
     CancelResource {
         request_id: u64,
         worker: Option<u64>,
+        client_gone: bool,
     },
     /// `URLLoader::FollowRedirect`: the load of a `FetchResource` waiting
     /// at the redirect it told of (`RendererMsg::ReceivedRedirect`) goes
