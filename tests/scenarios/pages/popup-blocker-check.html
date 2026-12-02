@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Popup Blocker Check</title>
+<style>
+  body {
+    font-family: sans-serif;
+    margin: 24px;
+    background: #eef6ff;
+    color: #1f2328;
+  }
+</style>
+<h1>Popup Blocker Check</h1>
+<p id="status">pending</p>
+<script>
+  const opened = window.open("popup-target.html?from=allowed");
+  document.getElementById("status").textContent = opened ? "opened" : "blocked";
+</script>

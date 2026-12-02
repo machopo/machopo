@@ -4111,3 +4111,80 @@ fn click_calling_window_close_settles_wait_for_input_handled() {
     }
     assert!(browser.end().success());
 }
+
+/// `Machopo.setBlockPopups` overrides popup blocking across existing tabs and
+/// newly opened tabs, and can be switched back off in the same window.
+#[test]
+fn set_block_popups_applies_to_existing_and_new_tabs() {
+    let opener = r#"<!DOCTYPE html>
+<title>host</title>
+<p id="out">pending</p>
+<script>
+  const opened = window.open('/child');
+  document.getElementById('out').textContent = opened ? 'opened' : 'blocked';
+</script>"#;
+    let child = "<!DOCTYPE html><title>child</title><p>child</p>";
+    let server = server(&[
+        ("/", Route::ok("text/html", opener)),
+        ("/child", Route::ok("text/html", child)),
+    ]);
+    let mut browser = Browser::start();
+    let session = browser.attach();
+
+    // Enable popup blocking: unprompted `window.open` on the existing tab is
+    // blocked without opening a second tab.
+    browser
+        .call(None, "Machopo.setBlockPopups", json!({ "enabled": true }))
+        .unwrap();
+    browser.navigate(&session, &server.url("/"));
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.query("#out")["element"]["text"] != "blocked" {
+        assert!(
+            Instant::now() < deadline,
+            "existing tab did not report blocked"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(browser.targets().len(), 1, "unprompted popup was blocked");
+
+    // A newly opened tab inherits the window-wide popup blocking override.
+    let second_target = browser
+        .call(
+            None,
+            "Target.createTarget",
+            json!({ "url": server.url("/") }),
+        )
+        .unwrap()["targetId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_session = browser.attach_to(&second_target);
+    browser
+        .call(None, "Machopo.waitForLoad", json!({}))
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.query("#out")["element"]["text"] != "blocked" {
+        assert!(Instant::now() < deadline, "new tab did not report blocked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        browser.targets().len(),
+        2,
+        "newly opened tab also blocked unprompted popup"
+    );
+
+    // Turning the override off allows unprompted popups again.
+    browser
+        .call(None, "Machopo.setBlockPopups", json!({ "enabled": false }))
+        .unwrap();
+    browser.navigate(&second_session, &server.url("/"));
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.targets().len() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "unprompted popup did not open once disabled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(browser.end().success());
+}

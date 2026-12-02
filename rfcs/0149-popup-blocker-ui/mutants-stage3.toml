@@ -1,0 +1,127 @@
+timeout = 180
+test = ["cargo", "test", "-p", "shell", "--test", "it", "set_block_popups_applies_to_existing_and_new_tabs"]
+
+[[mutant]]
+name = "protocol_from_name_drops_set_block_popups"
+file = "crates/protocol/src/automation.rs"
+from = '"Machopo.setBlockPopups" => Method::MachopoSetBlockPopups(typed(params)?),'
+to = ''
+test = ["cargo", "test", "-p", "protocol", "--test", "it", "automation::commands_go_both_ways"]
+
+[[mutant]]
+name = "protocol_name_wrong_set_block_popups"
+file = "crates/protocol/src/automation.rs"
+from = 'Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",'
+to = 'Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopup",'
+test = ["cargo", "test", "-p", "protocol", "--test", "it", "automation::commands_go_both_ways"]
+
+[[mutant]]
+name = "scenario_block_popups_on_inverts"
+file = "crates/shell/src/scenario.rs"
+from = '''            "block-popups" => match value {
+                "on" => settings.block_popups = Some(true),
+                "off" => settings.block_popups = Some(false),'''
+to = '''            "block-popups" => match value {
+                "on" => settings.block_popups = Some(false),
+                "off" => settings.block_popups = Some(false),'''
+test = ["cargo", "test", "-p", "shell", "--lib", "scenario::tests::window_settings"]
+
+[[mutant]]
+name = "scenario_block_popups_off_inverts"
+file = "crates/shell/src/scenario.rs"
+from = '''            "block-popups" => match value {
+                "on" => settings.block_popups = Some(true),
+                "off" => settings.block_popups = Some(false),'''
+to = '''            "block-popups" => match value {
+                "on" => settings.block_popups = Some(true),
+                "off" => settings.block_popups = Some(true),'''
+test = ["cargo", "test", "-p", "shell", "--lib", "scenario::tests::window_settings"]
+
+[[mutant]]
+name = "automation_run_skips_set_block_popups"
+file = "crates/shell/src/automation.rs"
+from = "    if let Some(enabled) = context.block_popups {"
+to = "    if let Some(enabled) = Option::<bool>::None {"
+test = ["cargo", "test", "-p", "shell", "--lib", "automation::tests::block_popups_override_is_sent_before_steps"]
+
+[[mutant]]
+name = "automation_run_inverts_enabled"
+file = "crates/shell/src/automation.rs"
+from = "Method::MachopoSetBlockPopups(SetBlockPopups { enabled }),"
+to = "Method::MachopoSetBlockPopups(SetBlockPopups { enabled: !enabled }),"
+test = ["cargo", "test", "-p", "shell", "--lib", "automation::tests::block_popups_override_is_sent_before_steps"]
+
+[[mutant]]
+name = "windowless_drops_scenario_block_popups"
+file = "crates/shell/src/windowless.rs"
+from = "block_popups: context.block_popups.or(scenario.window.block_popups),"
+to = "block_popups: None,"
+test = ["cargo", "test", "-p", "shell", "--test", "it", "window_block_popups_setting_controls_unprompted_popups"]
+
+[[mutant]]
+name = "session_dispatch_ignores_set_block_popups"
+file = "crates/shell/src/automation_session.rs"
+from = '''            Method::MachopoSetBlockPopups(params) => {
+                browser
+                    .view_mut()
+                    .set_block_popups_override(Some(params.enabled));
+                Dispatched::Now(Ok(json!({})))
+            }'''
+to = '''            Method::MachopoSetBlockPopups(_params) => {
+                Dispatched::Now(Ok(json!({})))
+            }'''
+
+[[mutant]]
+name = "session_dispatch_inverts_set_block_popups"
+file = "crates/shell/src/automation_session.rs"
+from = '''            Method::MachopoSetBlockPopups(params) => {
+                browser
+                    .view_mut()
+                    .set_block_popups_override(Some(params.enabled));
+                Dispatched::Now(Ok(json!({})))
+            }'''
+to = '''            Method::MachopoSetBlockPopups(params) => {
+                browser
+                    .view_mut()
+                    .set_block_popups_override(Some(!params.enabled));
+                Dispatched::Now(Ok(json!({})))
+            }'''
+
+[[mutant]]
+name = "bv_set_block_popups_skips_existing_tabs"
+file = "crates/shell/src/browser_view.rs"
+from = '''    pub fn set_block_popups_override(&mut self, block: Option<bool>) {
+        self.block_popups_override = block;
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {
+            contents.set_block_popups_override(block);
+        }
+    }'''
+to = '''    pub fn set_block_popups_override(&mut self, block: Option<bool>) {
+        self.block_popups_override = block;
+    }'''
+
+[[mutant]]
+name = "bv_set_block_popups_forgets_override_field"
+file = "crates/shell/src/browser_view.rs"
+from = '''    pub fn set_block_popups_override(&mut self, block: Option<bool>) {
+        self.block_popups_override = block;
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {
+            contents.set_block_popups_override(block);
+        }
+    }'''
+to = '''    pub fn set_block_popups_override(&mut self, block: Option<bool>) {
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {
+            contents.set_block_popups_override(block);
+        }
+    }'''
+
+[[mutant]]
+name = "bv_open_tab_skips_override"
+file = "crates/shell/src/browser_view.rs"
+from = '''        contents.set_opens_windows(true);
+        contents.set_block_popups_override(self.block_popups_override);
+        contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
+        // Hidden before it shows anything, as `open_from`'s.'''
+to = '''        contents.set_opens_windows(true);
+        contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
+        // Hidden before it shows anything, as `open_from`'s.'''

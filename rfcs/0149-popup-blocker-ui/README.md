@@ -1,7 +1,7 @@
 # RFC 0149：Popup Blocker 提示與手動放行 UI
 
 - 開始日期：2026-12-01
-- 狀態：🚧 已排程：2026-12-01
+- 狀態：✅ 已完成：2026-12-02
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -115,30 +115,28 @@
 ### 3. `Omnibox` 內嵌圖示按鈕（已決定的事項第 2 條）
 
 - 新增 `PopupBlockedButton`（`ui::View`），尺寸 `24×24`，畫出「視窗框＋右下角紅叉（封鎖態）」或「視窗框（本頁已允許態）」向量路徑（`gfx::Path` + `PaintOp::DrawPath`）。
-- `Omnibox` 透過 `OmniboxProps` 接收 `popup_indicator: PopupIndicator`（`Hidden` / `Blocked(u32)` / `Allowed`），由 `chrome::horizontal()` 與 `chrome::sidebar()` 在非 `Hidden` 時將 `PopupBlockedButton` 掛為 `Omnibox` 的唯一子節點：
-  - `Omnibox` 採 `FlexDirection::Row, JustifyContent::FlexEnd, AlignItems::Center, padding.right: 3.0`。
-  - `Omnibox::text_area()` 右緣扣除 `trailing_inset`（有圖示時 `28.0` px，無圖示時 `0.0`），文字繪製裁切與滑鼠點擊選字皆受此邊界保護。
-  - 依 `crates/ui` `hit_test_in` 順序，點擊圖示先命中 `PopupBlockedButton` 並回 `Handled::Yes` 消費事件、送出 `UiMessage::TogglePopupBlockerBubble`，不會冒泡進 `Omnibox`（不誤觸焦點或文字全選），游標為 `Default`。
-- `theme.rs` 新增語意 `ColorToken`（`PopupBlockedBadge`、`BubbleBackground`、`BubbleBorder`、`BubbleText`、`BubbleMutedText`、`BubbleLink`、`BubbleRowHover`、`BubbleControlBorder`、`BubbleRadioActive` 等）並同步定義 Light 與 Dark 值。
+- `Omnibox` 透過 `OmniboxProps` 接收 `trailing_inset: f32`（`PopupIndicator` 非 `Hidden` 時為 `OmniboxActionButton + OmniboxActionInset = 28.0` px，否則 `0.0`），並由 `chrome::omnibox_element()` 在 `PopupIndicator::{Blocked, Allowed}` 時將 `PopupBlockedButton` 掛為 `Omnibox` 的唯一子節點（Horizontal 與 Sidebar 共用）：
+  - `Omnibox` 採 `FlexDirection::Row, JustifyContent::FLEX_END, AlignItems::CENTER, padding.right: OmniboxActionInset (4.0)`。
+  - `Omnibox::text_area()` 右緣扣除 `trailing_inset`，文字繪製裁切與滑鼠點擊選字皆受此邊界保護。
+  - 依 `crates/ui` `hit_test_in` 順序，點擊圖示先命中 `PopupBlockedButton` 並回 `Handled::Yes` 消費事件、送出 `UiMessage::TogglePopupBubble`，不會冒泡進 `Omnibox`（不誤觸焦點或文字全選），游標為 `Default`。
+- `theme.rs` 新增語意 `ColorToken`（`PopupBadge`、`PopupBadgeGlyph`、`BubbleBackground`、`BubbleBorder`、`BubbleText`、`BubbleMutedText`、`BubbleLink`、`BubbleRowHover`、`BubbleDivider`、`BubbleRadioBorder`、`BubbleRadioActive`）與 `SizeToken`（`OmniboxActionButton`、`OmniboxActionInset`），並同步定義 Light 與 Dark 值。
 
 ### 4. `crates/ui` `Position::Absolute` 與 `ViewTree` 內浮動氣泡（已決定的事項第 3 條）
 
 - **`crates/ui` 擴充（`crates/ui/src/tree.rs`）**：
-  - 於 `Node` 增補 `absolute: Vec<taffy::NodeId>`（供 taffy out-of-flow 收集），替 `LayoutPass` 實作 `taffy::LayoutContainingBlock`，並於 Flex／Grid 容器完成一般排版後對收集到的 `Position::Absolute` 子節點執行 `compute_oof_layout`。
-  - `paint`、`hit_test_in` 與 `absolute_bounds` 原生依 `node.bounds` 運作，不需特判；外層加透明 `padding: 12px` 的 `paints_to_layer` 容器即可完整容納卡片 `DrawShadow` 不被 `FrameLayer` 裁切。
+  - 於 `Node` 增補 `hoisted: Vec<taffy::NodeId>`、`containing_block: Option<taffy::NodeId>` 與 `grid_info: Option<taffy::GridItemInfo>`，替 `LayoutPass` 實作 `taffy::LayoutContainingBlock`，並於 Flex／Grid 容器（及 root 初始 containing block fallback）完成一般排版後對收集到的 `Position::Absolute` 子節點執行 `compute_oof_layout`。
+  - `absolute_origin`、`paint`、`hit_test_in` 與 `detach` 皆依 `containing_block` 與 `hoisted` 處理（out-of-flow 子節點畫於與命中於同層 in-flow 子節點之上，移除時即時清理 `hoisted`）；外層加透明 `padding: 12px`（`SHADOW_MARGIN`）的 `paints_to_layer` 容器即可完整容納卡片 `DrawShadow` 不被 `FrameLayer` 裁切。
 - **氣泡元件（`shell::popup_bubble`）**：
-  - 根節點為 `PopupBubbleLayer`（`paints_to_layer() == true`，置於 `Chrome` 根層級，採 `Position::Absolute` + `inset: { left, top }` 錨定至視窗座標），內部為標準 `ui::Element` 樹：
+  - 根節點為 `PopupBubble`（`paints_to_layer() == true`，置於 `Chrome` 根層級，採 `Position::Absolute` + `inset: { left, top }` 錨定至視窗座標），內部為標準 `ui::Element` 樹：
     - 卡片背景（圓角 `8px`、`DrawShadow`、`BubbleBackground`、`BubbleBorder`）
     - 標題列（粗體 `"Pop-ups blocked"` / `"Pop-ups allowed"` + 關閉鈕 `×`）
-    - （當 `top_origin.is_some()`）兩個 `PopupRadioRow` 元件（`Always allow pop-ups from <origin>`／`Continue blocking pop-ups from <origin>`）
-    - 分隔線 ＋ 內建 `ui::ScrollView` 裝載 `PopupItemRow` 清單（長網址裁切淡出，最多顯示 25 筆，超過則附 `"+N more blocked"` 提示）
-  - **雙版面定位**（卡片寬 `320px`，窄視窗縮至 `window_width - 16px`，最大高 `320px`）：
-    - 開啟時由 `chrome.popup_indicator_rect()` 取得圖示按鈕在視窗中的 rect 並算好 `(left, top)` 存入 `BrowserView` 狀態交給 `UiState`：
-      - **Horizontal**：圖示下方 `4px`，右緣對齊圖示右緣並水平夾入 `[8.0, window_width - 8.0]`。
-      - **Sidebar**：圖示下方 `4px`，左緣對齊側邊欄左緣（`8.0`）並向右延伸覆蓋於網頁上方，同樣夾入視窗範圍。
+    - （當 `origin.is_some()`）兩個 `RadioRow` 元件（`Always allow pop-ups from <origin>`／`Continue blocking pop-ups from <origin>`）
+    - 分隔線 ＋ 內建 `ui::ScrollView` 裝載 `PopupLinkRow` 清單（長網址裁切淡出，最多顯示 25 筆，超過則附 `"+N more blocked"` 提示）
+  - **雙版面定位**（卡片寬 `320px`，最大高 `320px`）：
+    - 開啟時由 `chrome.popup_indicator_rect()` 取得圖示按鈕在視窗中的 rect（收合側邊欄隱藏時回傳 `None`），透過 `anchor_card_origin()` 算好 `(card_origin, card_max_height)` 存入 `BrowserView` 狀態交給 `UiState`：圖示下方 `4px`，優先右緣對齊圖示右緣並夾入視窗安全邊界 `[8.0, window_width - 8.0]`（窄側邊欄自然靠左對齊 `8.0` 並向右延伸覆蓋於網頁卡片上方）。
 - **`BrowserView` 層抽取與事件整合**：
-  - `BrowserView::update()` 透過 `chrome.popup_bubble_view()` 與既有 `tree.is_within(owner, bubble)` 將氣泡與其內部 `ScrollView` 抽到 `overlay_layers`，排在所有網頁 `Layer::Surface` 與浮出 `Sidebar` 之上（與 `<select>` `PopupMenu` 互斥）。
-  - `BrowserView::hit_test()` 在 `floating_sidebar()` 與 `web_views` 之前先檢查 `chrome.popup_bubble_rect()` 命中即回 `Target::Chrome`。
+  - `BrowserView::update()` 透過 `chrome.popup_bubble_view()` 與既有 `tree.is_within(owner, bubble)` 將氣泡與其內部 `ScrollView` 抽到 `bubble_layers`，排在所有網頁 `Layer::Surface` 與浮出 `Sidebar` 之上（與 `<select>` `PopupMenu` 互斥）。
+  - `BrowserView::hit_test()` 在 `floating_sidebar()` 與 `web_views` 之前先檢查 `point_in_popup_bubble(point)` 命中即回 `Target::Chrome`。
   - `BrowserView::mouse_input_with_count()`：點擊氣泡卡片外時自動關閉氣泡；若點擊剛好落在圖示按鈕 rect 內，於 `Down` 直接關閉氣泡並吞掉該次事件，避免按鈕於 `Up` 立刻重開。
   - `BrowserView::key()`：氣泡開啟時最優先攔截 `Escape`（關閉氣泡），不漏進網頁。
   - `BrowserView::sidebar_floats()`：納入 `|| self.popup_bubble.is_some()`，防止收合浮出側邊欄中指標移進延伸於網頁上方的氣泡時側邊欄瞬間縮回。
@@ -204,10 +202,6 @@
 2. **封鎖提示圖示置於 `Omnibox` pill 內部右側作為 trailing 子 view**（方案 A，2026-12-01）：`Omnibox` 以 Flex Row 在右側掛可選 `24×24` `PopupBlockedButton` 並扣除 `text_area()` 的 `trailing_inset`，Horizontal 與 Sidebar 共用同一元件且不誤觸 `Omnibox` 聚焦或改動焦點環。不選置於 `Omnibox` 外部或移至上方按鈕列（方案 B1／B2：雙版面分歧或壓縮窄側邊欄網址列）。
 3. **擴充 `crates/ui` 支援 `Position::Absolute`，浮動氣泡以標準 `ui::Element`＋`ui::ScrollView`＋`paints_to_layer` 納入 `Chrome` `ViewTree`**（方案 B，2026-12-01）：於 `crates/ui` 實作 taffy `LayoutContainingBlock`／`compute_oof_layout`，讓氣泡直接複用宣告式 Flex 排版、`ui::ScrollView`、共用 `TextContexts`、`BrowserTheme` 深淺色與 `paints_to_layer`／`tree.is_within` 浮動層抽取（置於網頁 `Layer::Surface` 與浮出 `Sidebar` 之上，收合側邊欄期間 `sidebar_floats()` 維持 `true` 防縮回），並成為日後其他 Chrome 浮動 UI 的通用底座。不選仿 `PopupMenu` 獨立於 `ViewTree` 手刻排版與滾輪（方案 A：後續每個 Chrome 氣泡皆須重複手寫）。
 4. **每頁保留上限 25 筆 ＋ 入清單前先跑 `page_may_navigate_to` 過濾 ＋ `window block-popups=on|off` 情境開關**（方案 A，2026-12-01）：對齊 Chromium `kMaximumNumberOfPopups = 25`（超過時飽和計數顯示 `"+N more blocked"`）；先過 `page_may_navigate_to` 攔下 `about:crash`、`data:`、無權限 `file:`；維持自動化模式預設放行零回歸，並透過內部 `Machopo.setBlockPopups` 命令支援 `tests/scenarios/` 的 headless 與 `--window` 真視窗截圖驗收（不污染 `machopo --help` CLI）。不選缺少真視窗情境驗證的做法（方案 B）。
-
-## 待決定
-
-草稿的四項頂層設計選擇皆已確認（見「已決定的事項」）；各階段實作前的細部項目（若有）將於該階段開始前確認。
 
 ## 之後的可能
 

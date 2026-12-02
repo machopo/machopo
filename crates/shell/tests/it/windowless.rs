@@ -53,6 +53,7 @@ fn run_with_options(
         base: dir.to_owned(),
         out: Some(dir.join("out")),
         mac,
+        block_popups: None,
     };
     windowless::run(&scenario, &context, options)
 }
@@ -1214,4 +1215,31 @@ fn a_scenario() {
     )
     .unwrap_err();
     assert!(failure.message.contains("#out"), "{failure:?}");
+}
+
+/// `window block-popups=on` enables popup blocking in windowless scenarios and
+/// `window block-popups=off` keeps unprompted popups allowed.
+#[test]
+fn window_block_popups_setting_controls_unprompted_popups() {
+    let page = "<!DOCTYPE html><title>host</title><p id=out>pending</p><script>\
+        const opened = window.open('child.html');\
+        document.getElementById('out').textContent = opened ? 'opened' : 'blocked';\
+        </script>";
+    let child = "<!DOCTYPE html><title>child</title><p id=child>ok</p>";
+    let dir = pages(
+        "block-popups",
+        &[("page.html", page), ("child.html", child)],
+    );
+    run_in(
+        &dir,
+        "window block-popups=on\nnavigate-site a.test page.html\nwait-loaded\n\
+         wait-title \"host\"\nwait-text #out \"blocked\"",
+    )
+    .unwrap();
+    run_in(
+        &dir,
+        "window block-popups=off\nnavigate-site a.test page.html\n\
+         wait-title \"child\"\nwait-text #child \"ok\"",
+    )
+    .unwrap();
 }

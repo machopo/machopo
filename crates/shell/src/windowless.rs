@@ -69,6 +69,7 @@ pub fn run_file(
         base: path.parent().unwrap_or(Path::new(".")).to_owned(),
         out: out.map(Path::to_owned),
         mac,
+        block_popups: None,
     };
     run(&scenario, &context, options)
 }
@@ -180,13 +181,17 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
     let mut session = AutomationSession::new(&browser, outbox);
     let (command_tx, commands) = unbounded::<Read>();
     let (done_tx, done) = unbounded();
+    let context = Context {
+        block_popups: context.block_popups.or(scenario.window.block_popups),
+        ..context.clone()
+    };
     let ended = std::thread::scope(|scope| {
         scope.spawn(move || {
             let client = Client::new(
                 Box::new(move |command| command_tx.send(Ok(command)).is_ok()),
                 messages,
             );
-            let _ = done_tx.send(automation::run(&scenario.steps, context, &client));
+            let _ = done_tx.send(automation::run(&scenario.steps, &context, &client));
         });
         let ended = drive(
             &mut browser,

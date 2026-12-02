@@ -44,6 +44,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 
 收起來的 `<select>` 的下拉清單（Browser 畫在視窗的最上面，網頁和工具列之上）開著時：游標在它上面時 hover 那一列，在一列上放開主按鍵選它（在選單上按下、拖到清單裡放開也是）；按鍵都給它：↑、↓、PageUp、PageDown、Home、End 移動，Enter、Tab、F4、Alt+↑、Alt+↓ 選它，Esc 關上不選；在它上面的滾輪捲它的列，別處的滾輪、在網頁以外（工具列、分頁列）按下、視窗大小改變、切換分頁、視窗失去 focus 都關上它；在網頁上按下由 renderer 關上（按下照樣送到網頁）。
 
+網址列右側的 popup blocker 圖示與浮動氣泡（網頁沒有使用者手勢而開窗被擋下，或當頁已切換為「一律允許」時出現，Horizontal 與 Sidebar 共用）：點擊圖示開啟或收合氣泡（不搶走網址列輸入焦點，游標維持箭頭）；氣泡開著時點連結以獨立前景分頁重開並自清單移除（上限 25 筆，超過以滾輪捲動並顯示其餘筆數）、可為頂層 tuple origin 切換「一律允許／繼續封鎖」（寫入 profile 的 `ContentSettings` 資料庫；opaque origin 隱藏切換選項）；按 Esc、點擊氣泡外區域、切換或關閉分頁、切換版面、視窗改大小或失去 focus、主框架跨文件導覽、開啟 `<select>` 下拉清單或 renderer 當掉時關閉；收合側邊欄浮出期間指標移進氣泡不會讓側邊欄縮回。
+
 **網址列**（有 focus 時）
 
 | 動作 | macOS | Windows、Linux |
@@ -131,6 +133,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.queryElement` | `selector`（和 iframe 的 selector 路徑 `frames`）找到的元素：視窗座標的框（沒有框是 `null`）和 `textContent`，以及網頁 view 在視窗裡的位置、視窗的 scale |
 | `Machopo.scrollIntoViewIfNeeded` | 把元素捲進畫面，畫出捲完的 frame 之後回答 |
 | `Machopo.captureWindow` | 下一個顯示了目前狀態的 frame（`now: true` 是下一個畫出來的），整個視窗：寬、高（physical px）和 base64 的 RGBA |
+| `Machopo.setBlockPopups` | 覆寫整個視窗（現有與之後開啟的分頁）是否封鎖無手勢彈出視窗（`enabled`），供自動化情境驗證 popup blocker |
 | `Machopo.executeScript` | session 的分頁的 top-level 文件（或 `frame` 的文件）裡，`script` 當成 async 函式的本體，用 `args`（WebDriver 的 JSON，參照換回元素和 window）呼叫；`async: true` 時最後多一個函式，第一次被呼叫時 settle。settle 之後回答 JSON clone 的值，reject 是 `javascript error` |
 | `Machopo.findElements` | `using`（`css selector`、`tag name`）和 `value` 找到的元素，從文件或 `element` 開始，照樹的順序；`querySelectorAll` 的 selector 錯了是 `invalid selector`，`link text`、`partial link text`、`xpath` 是 `unsupported operation`，不認得的方式是 `invalid argument` |
 | `Machopo.getElementRect`、`Machopo.getElementTagName` | 元素的 `getBoundingClientRect()` 加上捲動的位移（CSS px）；qualified name（不轉大寫） |

@@ -29,7 +29,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use gfx::{PointF, RectF, Size};
 use protocol::automation::{
     self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, Error, Message,
-    Method, Navigate, QueryElement, QueryResult, SetWindowBounds, WindowInput,
+    Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetWindowBounds, WindowInput,
 };
 use protocol::viz::CopyOutputResult;
 use serde_json::Value;
@@ -168,6 +168,9 @@ pub struct Context {
     /// The window uses macOS's keyboard shortcuts: `primary` is Cmd, and
     /// `platform mac` blocks run (`platform other` ones otherwise).
     pub mac: bool,
+    /// Optional popup blocker override (`Machopo.setBlockPopups`) applied
+    /// before stepping (`None` leaves automation's default: allowed).
+    pub block_popups: Option<bool>,
 }
 
 /// The scenario's half: runs `steps`, through `client`. Blocks until done.
@@ -182,6 +185,14 @@ pub fn run(steps: &[Step], context: &Context, client: &Client) -> Result<(), Fai
         servers: Vec::new(),
         site: None,
     };
+    if let Some(enabled) = context.block_popups {
+        runner
+            .call(
+                Method::MachopoSetBlockPopups(SetBlockPopups { enabled }),
+                "the window didn't apply block-popups",
+            )
+            .map_err(|message| Failure { line: 0, message })?;
+    }
     // The steps that run here, with this platform's shortcuts.
     let mut platform = Platform::All;
     let runs: Vec<&Step> = steps
@@ -1117,5 +1128,66 @@ mod tests {
         let failure = run(&steps, &Context::default(), &slow(false)).expect_err("no change");
         assert_eq!(failure.message, "the window still looks as it did at \"a\"");
         run(&steps, &Context::default(), &slow(true)).expect("the change shows");
+    }
+
+    /// When `Context::block_popups` is set, `Machopo.setBlockPopups` is sent
+    /// before any scenario step; when `None`, it is not sent.
+    #[test]
+    fn block_popups_override_is_sent_before_steps() {
+        use std::sync::{Arc, Mutex};
+
+        use crossbeam_channel::unbounded;
+        use protocol::automation::Response;
+        use serde_json::json;
+
+        let run_with_setting = |block_popups: Option<bool>| -> Vec<Method> {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_clone = Arc::clone(&seen);
+            let (answers, answers_rx) = unbounded();
+            let client = Client::new(
+                Box::new(move |command| {
+                    seen_clone.lock().unwrap().push(command.method.clone());
+                    let result = match command.method {
+                        Method::MachopoSetBlockPopups(_) => Ok(json!({})),
+                        Method::MachopoGetTitle => Ok(json!({ "title": "done" })),
+                        other => panic!("unexpected method: {other:?}"),
+                    };
+                    answers
+                        .send(Message::Response(Response {
+                            id: command.id,
+                            session_id: None,
+                            result,
+                        }))
+                        .is_ok()
+                }),
+                answers_rx,
+            );
+            let steps = [Step {
+                line: 1,
+                command: Command::WaitTitle("done".into()),
+            }];
+            let context = Context {
+                block_popups,
+                ..Context::default()
+            };
+            run(&steps, &context, &client).expect("runs cleanly");
+            seen.lock().unwrap().clone()
+        };
+
+        assert_eq!(
+            run_with_setting(Some(true)),
+            vec![
+                Method::MachopoSetBlockPopups(SetBlockPopups { enabled: true }),
+                Method::MachopoGetTitle,
+            ]
+        );
+        assert_eq!(
+            run_with_setting(Some(false)),
+            vec![
+                Method::MachopoSetBlockPopups(SetBlockPopups { enabled: false }),
+                Method::MachopoGetTitle,
+            ]
+        );
+        assert_eq!(run_with_setting(None), vec![Method::MachopoGetTitle]);
     }
 }

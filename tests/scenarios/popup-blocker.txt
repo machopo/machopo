@@ -1,0 +1,56 @@
+# Popup blocker omnibox indicator, floating bubble (horizontal and sidebar
+# layouts), single-item reopen in a foreground tab, and per-origin "Always
+# allow" permission persisting across same-origin navigations while keeping
+# other origins blocked.
+window size=800x600 block-popups=on
+navigate-site a.test pages/popup-blocker.html
+wait-loaded
+wait-title "Popup Blocker Host"
+wait-text #status "blocked"
+# Hovering the address field's text area shows the I-beam cursor; moving onto
+# the trailing 24x24 popup indicator at (778, 54) switches back to the arrow.
+hover-at 400 54
+wait-cursor text
+hover-at 778 54
+wait-cursor default
+capture before-bubble
+click-at 778 54
+expect-differs before-bubble
+screenshot bubble-horizontal
+# Switch to the sidebar layout (closes the bubble), open the bubble from the
+# sidebar omnibox indicator at (236, 59) so it spans cleanly over the page
+# card, capture it, then return to the horizontal layout.
+key primary+shift+,
+capture sidebar-before-bubble
+click-at 236 59
+expect-differs sidebar-before-bubble
+screenshot bubble-sidebar
+key primary+shift+,
+# Open the bubble again in the horizontal layout and click the first blocked
+# link row at (550, 199) to reopen it in a foreground tab.
+click-at 778 54
+click-at 550 199
+wait-title "Popup Target"
+wait-text #out "?from=first"
+# Close the reopened tab to return to the host tab, open the bubble, and pick
+# "Always allow pop-ups from ..." at (550, 127) for a.test.
+key primary+w
+wait-title "Popup Blocker Host"
+click-at 778 54
+click-at 550 127
+screenshot bubble-allowed
+key Escape
+# A subsequent unprompted window.open on the same origin (a.test) succeeds
+# automatically without user activation.
+navigate-site a.test pages/popup-blocker-check.html
+wait-title "Popup Target"
+wait-text #out "?from=allowed"
+# Close the allowed popup tab; the check page on a.test saw it open.
+key primary+w
+wait-title "Popup Blocker Check"
+wait-text #status "opened"
+# Another origin (b.test) is still blocked.
+navigate-site b.test pages/popup-blocker.html
+wait-loaded
+wait-title "Popup Blocker Host"
+wait-text #status "blocked"

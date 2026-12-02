@@ -196,6 +196,9 @@ pub enum Method {
     /// `Machopo.captureWindow`: the whole window as Viz draws it next (`now`),
     /// or once it shows what the tab shown has changed so far.
     MachopoCaptureWindow(CaptureWindow),
+    /// `Machopo.setBlockPopups`: overrides popup blocking for every tab in
+    /// the window (existing and opened later), even in automation mode.
+    MachopoSetBlockPopups(SetBlockPopups),
     /// `Machopo.executeScript`: WebDriver's Execute (Async) Script in the
     /// session's tab; `{value}` once the script settles.
     MachopoExecuteScript(ExecuteScript),
@@ -280,6 +283,7 @@ impl Method {
             Method::MachopoGetTitle => "Machopo.getTitle",
             Method::MachopoGetCursor => "Machopo.getCursor",
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
+            Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
             Method::MachopoExecuteScript(_) => "Machopo.executeScript",
             Method::MachopoFindElements(_) => "Machopo.findElements",
             Method::MachopoGetElementRect(_) => "Machopo.getElementRect",
@@ -325,6 +329,7 @@ impl Method {
                 serde_json::to_value(p)
             }
             Method::MachopoCaptureWindow(p) => serde_json::to_value(p),
+            Method::MachopoSetBlockPopups(p) => serde_json::to_value(p),
             Method::MachopoExecuteScript(p) => serde_json::to_value(p),
             Method::MachopoFindElements(p) => serde_json::to_value(p),
             Method::MachopoGetElementRect(p)
@@ -392,6 +397,7 @@ impl Method {
             "Machopo.getTitle" => none(params, Method::MachopoGetTitle)?,
             "Machopo.getCursor" => none(params, Method::MachopoGetCursor)?,
             "Machopo.captureWindow" => Method::MachopoCaptureWindow(typed(params)?),
+            "Machopo.setBlockPopups" => Method::MachopoSetBlockPopups(typed(params)?),
             "Machopo.executeScript" => Method::MachopoExecuteScript(typed(params)?),
             "Machopo.findElements" => Method::MachopoFindElements(typed(params)?),
             "Machopo.getElementRect" => Method::MachopoGetElementRect(typed(params)?),
@@ -672,6 +678,14 @@ pub struct QueryElement {
 pub struct CaptureWindow {
     #[serde(default)]
     pub now: bool,
+}
+
+/// `Machopo.setBlockPopups`'s: whether unprompted popups are blocked in this
+/// window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetBlockPopups {
+    pub enabled: bool,
 }
 
 /// `Machopo.executeScript`'s: WebDriver's `script` and `args` (its JSON, with

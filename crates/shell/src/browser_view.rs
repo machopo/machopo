@@ -351,6 +351,9 @@ pub struct BrowserView {
     /// Open popup blocker bubble's anchored card top-left and clamped max
     /// height (window CSS px), or `None` when closed.
     popup_bubble: Option<(PointF, f32)>,
+    /// Window-wide popup blocker override set by automation
+    /// (`Machopo.setBlockPopups`), applied to existing and newly opened tabs.
+    block_popups_override: Option<bool>,
 }
 
 impl BrowserView {
@@ -442,6 +445,7 @@ impl BrowserView {
             popup_dirty: false,
             pressed_in_popup: false,
             popup_bubble: None,
+            block_popups_override: None,
         }
     }
 
@@ -538,6 +542,15 @@ impl BrowserView {
     pub fn set_mac(&mut self, mac: bool) {
         self.mac = mac;
         self.sync_ui();
+    }
+
+    /// Overrides popup blocking across every tab in this window (existing and
+    /// opened later). `None` restores each tab's default (`!automation`).
+    pub fn set_block_popups_override(&mut self, block: Option<bool>) {
+        self.block_popups_override = block;
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {
+            contents.set_block_popups_override(block);
+        }
     }
 
     /// Where new tabs come from.
@@ -680,6 +693,7 @@ impl BrowserView {
             }
         };
         contents.set_opens_windows(true);
+        contents.set_block_popups_override(self.block_popups_override);
         contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         contents.navigate(&mut self.hosts, "about:blank");
         let index = self.tabs.append(contents);
@@ -735,6 +749,7 @@ impl BrowserView {
             }
         };
         contents.set_opens_windows(true);
+        contents.set_block_popups_override(self.block_popups_override);
         // A tab opened behind is hidden before it shows anything
         // (Chromium's `WebContents::CreateParams::initially_hidden`): its
         // first document starts hidden.
@@ -773,6 +788,7 @@ impl BrowserView {
                 }
             };
             contents.set_opens_windows(true);
+            contents.set_block_popups_override(self.block_popups_override);
             contents.navigate_opened(&mut self.hosts, &params.open_url_params());
             if let Some(opener) = self.contents(opener) {
                 opener.window_ignored(&params);
@@ -800,6 +816,7 @@ impl BrowserView {
             }
         };
         contents.set_opens_windows(true);
+        contents.set_block_popups_override(self.block_popups_override);
         // Reply before `add_opened`: activating the new tab sends `Resize`,
         // `WasShown`, and `SetFocus` to its local root, which must arrive
         // after `NewWindowCreated` unblocks the renderer and creates the root.
@@ -920,6 +937,7 @@ impl BrowserView {
             }
         };
         contents.set_opens_windows(true);
+        contents.set_block_popups_override(self.block_popups_override);
         contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         // Hidden before it shows anything, as `open_from`'s.
         if background {
@@ -1083,6 +1101,7 @@ impl BrowserView {
     /// Its frames go to Viz like the tab's: the caller has Viz send it
     /// `BeginFrame`s.
     pub fn add_web_view(&mut self, mut web_contents: WebContents) {
+        web_contents.set_block_popups_override(self.block_popups_override);
         web_contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         self.others.push(web_contents);
         self.relayout();

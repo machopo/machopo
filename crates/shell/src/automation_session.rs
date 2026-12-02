@@ -2609,6 +2609,12 @@ impl AutomationSession {
                 self.sent_to(contents, RendererRequest::VisualState(state));
                 Dispatched::Later
             }
+            Method::MachopoSetBlockPopups(params) => {
+                browser
+                    .view_mut()
+                    .set_block_popups_override(Some(params.enabled));
+                Dispatched::Now(Ok(json!({})))
+            }
             other => unreachable!("not the Machopo domain's: {}", other.name()),
         }
     }

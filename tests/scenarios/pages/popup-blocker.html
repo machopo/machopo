@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Popup Blocker Host</title>
+<style>
+  body {
+    font-family: sans-serif;
+    margin: 24px;
+    background: #eef6ff;
+    color: #1f2328;
+  }
+</style>
+<h1>Popup Blocker Host</h1>
+<p id="status">pending</p>
+<script>
+  const first = window.open("popup-target.html?from=first");
+  const second = window.open("popup-target.html?from=second");
+  document.getElementById("status").textContent =
+    !first && !second ? "blocked" : "opened";
+</script>

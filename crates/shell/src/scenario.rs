@@ -37,6 +37,9 @@ pub struct WindowSettings {
     /// Cross-site iframes run in dedicated site-locked processes
     /// (`site-per-process=on|off`).
     pub site_per_process: bool,
+    /// Whether unprompted popups are blocked (`block-popups=on|off`); `None`
+    /// keeps automation's default (allowed).
+    pub block_popups: Option<bool>,
 }
 
 impl Scenario {
@@ -203,7 +206,7 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
 }
 
 /// `window` settings: `scale=<n>`, `size=<w>x<h>`, `caret-blink=<ms>`,
-/// `site-per-process=on|off`.
+/// `site-per-process=on|off`, `block-popups=on|off`.
 fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
     if rest.is_empty() {
         return Err("`window` needs settings, like `scale=2`".into());
@@ -239,9 +242,16 @@ fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
                     ));
                 }
             },
+            "block-popups" => match value {
+                "on" => settings.block_popups = Some(true),
+                "off" => settings.block_popups = Some(false),
+                _ => {
+                    return Err(format!("`block-popups` is `on` or `off`, not {value:?}"));
+                }
+            },
             _ => {
                 return Err(format!(
-                    "unknown setting `{name}`: scale, size, caret-blink or site-per-process"
+                    "unknown setting `{name}`: scale, size, caret-blink, site-per-process or block-popups"
                 ));
             }
         }
@@ -1057,7 +1067,7 @@ mod tests {
     #[test]
     fn window_settings() {
         let scenario = parse(
-            "# first\nwindow scale=2\nwindow size=640x480.5 caret-blink=250 site-per-process=on\nwait-loaded",
+            "# first\nwindow scale=2\nwindow size=640x480.5 caret-blink=250 site-per-process=on block-popups=on\nwait-loaded",
         )
         .unwrap();
         assert_eq!(
@@ -1067,6 +1077,7 @@ mod tests {
                 size: Some((640.0, 480.5)),
                 caret_blink: Some(std::time::Duration::from_millis(250)),
                 site_per_process: true,
+                block_popups: Some(true),
             }
         );
         assert!(
@@ -1074,6 +1085,13 @@ mod tests {
                 .unwrap()
                 .window
                 .site_per_process
+        );
+        assert_eq!(
+            parse("window block-popups=on\nwindow block-popups=off")
+                .unwrap()
+                .window
+                .block_popups,
+            Some(false)
         );
         assert_eq!(scenario.steps.len(), 1);
         assert_eq!(
@@ -1092,6 +1110,8 @@ mod tests {
             "window size=0x10",
             "window site-per-process",
             "window site-per-process=yes",
+            "window block-popups",
+            "window block-popups=yes",
             "window colour=red",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
