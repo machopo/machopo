@@ -182,7 +182,7 @@ Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame
   | `IntersectionObserver` 在別的 process 的 iframe 裡 | 補 | 懶載入、廣告的可見度都靠它，6 個 WPT 測試 |
   | 卸載時的 keepalive `fetch` | 先查原因再定 | 可能是既有的不穩定 |
   | 對別的 process 的子 frame 的 window 呼叫 `focus()` | 補 | 小，`I2` 的機制已經在 |
-  | user activation 不跨 process 同步 | 不補，記成限制 | iframe 自己被點、自己開視窗是通的；跨 frame 的情況少，Chromium 的做法是 Browser 記一份，量不小 |
+  | user activation 不跨 process 同步 | 重新考慮（原本：不補） | 第 1 段發現它有既有的測試（`shell` 的 `navigator::the_user_activation_goes_through_the_frame_tree`）：切換前通過、切換後最後一行退步，先照現況記下。iframe 自己被點、自己開視窗是通的；Chromium 的做法是 Browser 記一份，量不小 |
   | 遠端 parent 的子 window 的順序 | 不補 | 只有 `frames[i]` 的編號在少數情況不同 |
   | `SharedArrayBuffer` 經過跨 process 的 port | 不補 | 已經是記著的限制，要 cross-origin isolated 的頁面才遇得到 |
 - **第 4 段**：DevTools 在這份做到哪。

@@ -1,7 +1,6 @@
 # Cross-site OOPIF focus, typing, keyboard scroll bubbling, and Tab / Shift+Tab
-# traversal between the parent page, a cross-site iframe, and the address field
-# under --site-per-process.
-window site-per-process=on
+# traversal between the parent page, a cross-site iframe (in a renderer of its
+# site's own), and the address field.
 navigate-site a.test pages/oopif-focus-parent.html
 wait-loaded
 

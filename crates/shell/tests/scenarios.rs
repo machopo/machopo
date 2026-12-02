@@ -277,12 +277,6 @@ fn run_in_window(scenario: &scenario::Scenario, path: &Path, out: &Path) -> Resu
         // (`test.py scenarios --window --single-process`); by default it
         // is a process of its own.
         .args(std::env::var_os("MACHOPO_SINGLE_PROCESS").map(|_| "--single-process"))
-        .args(
-            scenario
-                .window
-                .site_per_process
-                .then_some("--site-per-process"),
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);

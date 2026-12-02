@@ -128,7 +128,6 @@ paint 的快取另外由測試的 harness 守著（`paint` 的 `paint_controller
 | `MACHOPO_UPDATE_EXPECTATIONS` | `test.py wpt`、`reftest`、`wdspec` | 設了（任何值）就把跑出來的結果寫成預期結果：wptrunner 的 `.ini`（WPT 的在 `tests/wpt/metadata/`，machopo 自己的 reftest 的在 `tests/reftests/` 的 `metadata` 目錄，全部通過的刪掉），別的平台的條件、`disabled` 和註解留著。之後檢查 diff。 |
 | `MACHOPO_WPT_TIMEOUT_MULTIPLIER` | `test.py wpt`、`reftest`、`wdspec` | 正數：每個測試的逾時乘上它（wptrunner 的 `--timeout-multiplier`），慢的機器用。 |
 | `MACHOPO_SINGLE_PROCESS` | `test.py wpt`、`reftest`、`wdspec`、`scenarios --window` 的 `--single-process` 設的；`shell` 的 pipe 測試（`cargo test -p shell --test it -- automation_pipe`）也看它 | 設了：`machopo` 加 `--single-process`，每個分頁的 renderer 在 `machopo` 自己的 process 裡，不是預設的自己一個 process。每天的 CI 不設；手動開始那個 workflow 時可以選 |
-| `MACHOPO_SITE_PER_PROCESS` | `test.py wpt` 的 `--site-per-process` 設的 | 設了：`machopo` 加 `--site-per-process`，跨網站的 iframe 在它的網站自己的 renderer process 裡（WPT 裡是 `not-web-platform.test` 的頁面；`www1.web-platform.test` 這類是同網站）。預期結果還是預設模式的：只在本機用來和不設時的結果比，CI 不設 |
 | `MACHOPO_SITE_REPO` | `metrics.py serve`、`publish` | 獨立站點 repo 的本機路徑（預設為 `../machopo.org`），可被 `--site-repo` 覆蓋。 |
 | `MACHOPO_UPDATE_GOLDEN` | `dom_wasm` 的 `wit` | 設了就用目前的宣告表重寫 `crates/dom_wasm/wit/machopo-dom.wit`，之後檢查 diff（`crates/dom_wasm/README.md`）。 |
 | `MACHOPO_SLOW_TESTS` | `shell` 的 `scenarios` | 設了才跑情境；`test.py scenarios` 會設，`cargo test --workspace` 不跑它們。 |

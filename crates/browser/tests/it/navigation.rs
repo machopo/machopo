@@ -357,7 +357,21 @@ pub(crate) fn renderer_message(
             msg,
         } => match web_contents.hosts.route(renderer, local_root, &msg) {
             HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) => {
-                if !web_contents.is_current_renderer(renderer) {
+                // A frame of another site is in a renderer of its own (and
+                // a renderer may have more local roots than the main
+                // frame's): its messages are the tab's too, handed over
+                // here as its own. What the tests wait on is the main
+                // frame's.
+                let main_root = web_contents.frame_tree().root_local_token();
+                let of_main_frame = web_contents.is_current_renderer(renderer)
+                    && local_root.is_none_or(|root| root == main_root);
+                if !of_main_frame {
+                    if web_contents.has_renderer(renderer) {
+                        let TestTab {
+                            contents, hosts, ..
+                        } = web_contents;
+                        contents.on_renderer_message_for_root(hosts, renderer, local_root, &msg);
+                    }
                     return None;
                 }
                 if matches!(msg, RendererHostMsg::VisualStateReady { .. }) {

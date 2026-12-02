@@ -1260,25 +1260,13 @@ impl RenderProcessHost {
 
     /// A loader for a document about to commit, with `params`: its number,
     /// which the commit carries (`CommitNavigation`'s `loader`). `Err` if
-    /// the renderer's process lock refuses it: under `--site-per-process`
-    /// (`site_per_process == true`) checked against the frame's own origin
-    /// (`site_info::allows_origin`), else against the tab's top-level site
-    /// (`site_info::allows`); and against its browsing instance's
-    /// isolation, under either (a renderer holds documents of one isolated
-    /// group, or of none).
-    pub(crate) fn register_loader(
-        &self,
-        params: LoaderParams,
-        site_per_process: bool,
-    ) -> Result<u64, ProcessLockMismatch> {
-        let allowed = if site_per_process {
-            crate::site_info::allows_origin(self.site_info.as_ref(), &params.origin)
-        } else {
-            crate::site_info::allows(
-                self.site_info.as_ref(),
-                params.trusted.top_frame_site.as_deref(),
-            )
-        };
+    /// the renderer's process lock refuses it: checked against the
+    /// frame's own origin (`site_info::allows_origin`: a renderer holds
+    /// documents of its own site, wherever in a tab they are), and against
+    /// its browsing instance's isolation (a renderer holds documents of one
+    /// isolated group, or of none).
+    pub(crate) fn register_loader(&self, params: LoaderParams) -> Result<u64, ProcessLockMismatch> {
+        let allowed = crate::site_info::allows_origin(self.site_info.as_ref(), &params.origin);
         let isolation_allowed = self
             .site_info
             .as_ref()
@@ -3078,8 +3066,7 @@ pub(crate) mod tests {
 
     /// A renderer locked to a cross-origin isolated group's site takes
     /// loaders of that group alone, and one locked to a site that isn't
-    /// isolated none of a group's: by the top-level site, and by the
-    /// frame's origin under `--site-per-process`.
+    /// isolated none of a group's.
     #[test]
     fn a_renderer_takes_loaders_of_its_isolation_alone() {
         let a = url::Url::parse("https://a.example/").unwrap().origin();
@@ -3100,39 +3087,29 @@ pub(crate) mod tests {
             origin: a.clone(),
             ..loader_of(Some("https://a.example"))
         };
-        for site_per_process in [false, true] {
-            let mut isolated = detached();
-            assert_eq!(isolated.set_site_info(site(Some(&a))), Ok(()));
-            assert!(
-                isolated
-                    .register_loader(loader(Some(&a)), site_per_process)
-                    .is_ok()
-            );
-            for other in [None, Some(&b)] {
-                assert_eq!(
-                    isolated.register_loader(loader(other), site_per_process),
-                    Err(ProcessLockMismatch),
-                    "{other:?}"
-                );
-            }
-            let mut plain = detached();
-            assert_eq!(plain.set_site_info(site(None)), Ok(()));
-            assert!(
-                plain
-                    .register_loader(loader(None), site_per_process)
-                    .is_ok()
-            );
+        let mut isolated = detached();
+        assert_eq!(isolated.set_site_info(site(Some(&a))), Ok(()));
+        assert!(isolated.register_loader(loader(Some(&a))).is_ok());
+        for other in [None, Some(&b)] {
             assert_eq!(
-                plain.register_loader(loader(Some(&a)), site_per_process),
-                Err(ProcessLockMismatch)
+                isolated.register_loader(loader(other)),
+                Err(ProcessLockMismatch),
+                "{other:?}"
             );
         }
+        let mut plain = detached();
+        assert_eq!(plain.set_site_info(site(None)), Ok(()));
+        assert!(plain.register_loader(loader(None)).is_ok());
+        assert_eq!(
+            plain.register_loader(loader(Some(&a))),
+            Err(ProcessLockMismatch)
+        );
     }
 
     /// The first document of a site a renderer commits locks it to that
     /// site, for good: another's is refused, the same one's taken. Before
-    /// it is locked it is given loaders of an opaque top-level site alone;
-    /// after, of its site's too, of another's never.
+    /// it is locked it is given loaders of an opaque origin's documents
+    /// alone; after, of its site's too, of another's never.
     #[test]
     fn a_renderer_is_locked_to_its_first_site() {
         let site = |url: &str| {
@@ -3145,12 +3122,18 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
+        let of = |url: Option<&str>| LoaderParams {
+            origin: url.map_or_else(url::Origin::new_opaque, |url| {
+                url::Url::parse(url).unwrap().origin()
+            }),
+            ..loader_of(None)
+        };
         let mut host = detached();
         assert_eq!(
-            host.register_loader(loader_of(Some("https://a.example")), false),
+            host.register_loader(of(Some("https://a.example/"))),
             Err(ProcessLockMismatch)
         );
-        assert!(host.register_loader(loader_of(None), false).is_ok());
+        assert!(host.register_loader(of(None)).is_ok());
         assert_eq!(host.set_site_info(site("https://a.example/")), Ok(()));
         assert_eq!(host.set_site_info(site("https://www.a.example/")), Ok(()));
         assert_eq!(
@@ -3158,25 +3141,22 @@ pub(crate) mod tests {
             Err(Box::new(site("https://a.example/")))
         );
         assert_eq!(host.site_info(), Some(&site("https://a.example/")));
-        assert!(
-            host.register_loader(loader_of(Some("https://a.example")), false)
-                .is_ok()
-        );
-        assert!(host.register_loader(loader_of(None), false).is_ok());
+        assert!(host.register_loader(of(Some("https://a.example/"))).is_ok());
+        assert!(host.register_loader(of(None)).is_ok());
         assert_eq!(
-            host.register_loader(loader_of(Some("https://b.example")), false),
+            host.register_loader(of(Some("https://b.example/"))),
             Err(ProcessLockMismatch)
         );
         host.kill();
     }
 
-    /// Under `--site-per-process`, `register_loader` checks the frame's own
-    /// origin against the process lock (and optional origin keying) rather
-    /// than `top_frame_site`: a subframe hosted in `b.example` under top-level
+    /// `register_loader` checks the frame's own origin against the process
+    /// lock (and optional origin keying), not the tab's top-level site
+    /// (`top_frame_site`): a subframe hosted in `b.example` under top-level
     /// `a.example` is allowed in `b.example`'s process and refused in
     /// `a.example`'s.
     #[test]
-    fn site_per_process_loader_lock_checks_frame_origin_not_top_frame() {
+    fn the_loader_lock_checks_the_frames_origin_not_the_top_frame() {
         let loader_for = |frame_url: Option<&str>, top: Option<&str>| LoaderParams {
             isolation: None,
             origin: frame_url.map_or_else(url::Origin::new_opaque, |u| {
@@ -3203,29 +3183,29 @@ pub(crate) mod tests {
         let mut host = detached();
         // Unlocked host refuses tuple frame origin even with opaque top site.
         assert_eq!(
-            host.register_loader(loader_for(Some("https://b.example/"), None), true),
+            host.register_loader(loader_for(Some("https://b.example/"), None)),
             Err(ProcessLockMismatch)
         );
         // Unlocked host admits opaque frame origin.
         assert!(
-            host.register_loader(loader_for(None, Some("https://a.example")), true)
+            host.register_loader(loader_for(None, Some("https://a.example")))
                 .is_ok()
         );
         assert_eq!(host.set_site_info(b_site), Ok(()));
         // Frame of b.example embedded in top-level a.example: allowed in b.example's process.
         assert!(
-            host.register_loader(
-                loader_for(Some("https://sub.b.example/x"), Some("https://a.example")),
-                true,
-            )
+            host.register_loader(loader_for(
+                Some("https://sub.b.example/x"),
+                Some("https://a.example")
+            ))
             .is_ok()
         );
         // Frame of a.example trying to get a loader in b.example's process: refused.
         assert_eq!(
-            host.register_loader(
-                loader_for(Some("https://a.example/"), Some("https://a.example")),
-                true,
-            ),
+            host.register_loader(loader_for(
+                Some("https://a.example/"),
+                Some("https://a.example")
+            )),
             Err(ProcessLockMismatch)
         );
         host.kill();
@@ -3239,17 +3219,17 @@ pub(crate) mod tests {
         );
         assert!(
             origin_host
-                .register_loader(
-                    loader_for(Some("https://sub.b.example/x"), Some("https://a.example")),
-                    true,
-                )
+                .register_loader(loader_for(
+                    Some("https://sub.b.example/x"),
+                    Some("https://a.example")
+                ))
                 .is_ok()
         );
         assert_eq!(
-            origin_host.register_loader(
-                loader_for(Some("https://b.example/x"), Some("https://a.example")),
-                true,
-            ),
+            origin_host.register_loader(loader_for(
+                Some("https://b.example/x"),
+                Some("https://a.example")
+            )),
             Err(ProcessLockMismatch)
         );
         origin_host.kill();

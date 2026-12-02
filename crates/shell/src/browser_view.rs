@@ -2141,39 +2141,43 @@ impl BrowserView {
         if focus_requested {
             self.activate(tab);
         }
-        let is_main_renderer = self
-            .contents(tab)
-            .is_some_and(|contents| contents.renderer_id() == renderer);
-        match msg {
+        // A select's dropdown, whichever renderer its frame is in: the
+        // contents placed its box in the tab's viewport. Hidden first: a
+        // dropdown of another frame gives way to the one asked for now.
+        let (hidden, menu) = self.contents_mut(tab).map_or((false, None), |contents| {
+            (
+                contents.take_popup_menu_hidden(),
+                contents.take_popup_menu(),
+            )
+        });
+        if hidden && self.popup.as_ref().is_some_and(|p| p.tab() == tab) {
+            self.popup = None;
+            self.pressed_in_popup = false;
+            self.popup_dirty = true;
+        }
+        if let Some(menu) = menu {
             // Only the tab shown has one, over its web view.
-            RendererHostMsg::ShowPopupMenu(menu) if is_main_renderer => {
-                let anchor = self.web_view_to_window(tab, menu.bounds);
-                if let Some(anchor) = anchor.filter(|_| tab == self.tabs.active().tab()) {
-                    self.close_popup_bubble();
-                    let window = SizeF::new(
-                        self.size.width as f32 / self.scale,
-                        self.size.height as f32 / self.scale,
-                    );
-                    self.popup = Some(PopupMenu::new(
-                        tab,
-                        menu.clone(),
-                        anchor,
-                        window,
-                        self.chrome.tree.text(),
-                    ));
-                    self.pressed_in_popup = false;
-                    self.popup_dirty = true;
-                } else if let Some(contents) = self.contents_mut(tab) {
-                    contents.popup_menu_closed(PopupMenuResult::Canceled { by_press: false });
-                }
+            let anchor = self.web_view_to_window(tab, menu.bounds);
+            if let Some(anchor) = anchor.filter(|_| tab == self.tabs.active().tab()) {
+                self.close_popup_bubble();
+                let window = SizeF::new(
+                    self.size.width as f32 / self.scale,
+                    self.size.height as f32 / self.scale,
+                );
+                self.popup = Some(PopupMenu::new(
+                    tab,
+                    menu,
+                    anchor,
+                    window,
+                    self.chrome.tree.text(),
+                ));
+                self.pressed_in_popup = false;
+                self.popup_dirty = true;
+            } else if let Some(contents) = self.contents_mut(tab) {
+                contents.popup_menu_closed(PopupMenuResult::Canceled { by_press: false });
             }
-            RendererHostMsg::HidePopupMenu if is_main_renderer => {
-                if self.popup.as_ref().is_some_and(|p| p.tab() == tab) {
-                    self.popup = None;
-                    self.pressed_in_popup = false;
-                    self.popup_dirty = true;
-                }
-            }
+        }
+        match msg {
             RendererHostMsg::DidCommitNavigation { frame, .. }
                 if tab == self.tabs.active().tab()
                     && self

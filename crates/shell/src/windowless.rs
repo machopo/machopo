@@ -139,7 +139,6 @@ fn browser_options(window: &scenario::WindowSettings) -> browser_window::Options
     browser_window::Options {
         test_fonts: true,
         automation: true,
-        site_per_process: window.site_per_process,
         caret_blink_interval: window.caret_blink,
         // `navigate-site`'s names, as `--window`'s machopo has them.
         network: browser::NetworkContextParams {
@@ -424,14 +423,12 @@ mod tests {
     /// script language and caret.
     #[test]
     fn the_browser_window_a_scenario_asks_for() {
-        assert!(!browser_options(&scenario::WindowSettings::default()).site_per_process);
         let window = scenario::WindowSettings {
             caret_blink: Some(Duration::from_millis(500)),
-            site_per_process: true,
             ..Default::default()
         };
         let browser = browser_options(&window);
-        assert!(browser.test_fonts && browser.automation && browser.site_per_process);
+        assert!(browser.test_fonts && browser.automation);
         assert_eq!(
             browser.caret_blink_interval,
             Some(Duration::from_millis(500))

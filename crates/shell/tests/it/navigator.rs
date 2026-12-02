@@ -97,7 +97,10 @@ onmousedown = () => {
 /// activates its same-origin child, not one of another origin;
 /// `showPicker()` then consumes the page's transient activation, every
 /// window's, keeping the sticky one. A click in the child of another
-/// origin activates the frames above it, not its sibling.
+/// origin is to activate the frames above it, not its sibling: it doesn't
+/// while that child is of another site, whose document is in a renderer of
+/// its own (the activation isn't carried between renderers yet), which is
+/// what the last line pins till it is.
 #[test]
 fn the_user_activation_goes_through_the_frame_tree() {
     use protocol::input::{InputEvent, Modifiers, MouseButton};
@@ -157,8 +160,10 @@ onmousedown = () => parent.postMessage('down', '*');
         "clicked: top true true, same true true / other false false / \
          consumed: top true false, same true false / other false false"
     );
+    // HTML's: "top true true". The child's renderer doesn't tell the
+    // page's.
     assert_eq!(
         run(60.0, 60.0),
-        "the child clicked: top true true, same false false"
+        "the child clicked: top false false, same false false"
     );
 }

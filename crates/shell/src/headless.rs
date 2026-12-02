@@ -141,16 +141,15 @@ pub fn render_with_reftest_wait_timeout(
         REFTEST_WAIT_TIMEOUT.min(reftest_wait_timeout),
         NetworkContextParams::default(),
         None,
-        false,
         None,
     )
     .map(|(frame, _)| frame)
 }
 
-/// Like [`render`], with `--site-per-process` enabled (cross-site `<iframe>`s
-/// isolated in separate renderers via `launcher`, defaulting to in-process
-/// renderer threads when `None`) and custom `network` settings.
-pub fn render_site_per_process(
+/// Like [`render`], with custom `network` settings and its renderers (the
+/// page's, and one for each site of its cross-site `<iframe>`s) started by
+/// `launcher`: in-process renderer threads when `None`.
+pub fn render_with(
     url: &str,
     viewport_size: Size,
     device_scale_factor: f32,
@@ -158,7 +157,7 @@ pub fn render_site_per_process(
     network: NetworkContextParams,
     launcher: Option<browser::RendererLauncher>,
 ) -> Result<Frame, String> {
-    render_site_per_process_after_input(
+    render_after_input_with(
         url,
         viewport_size,
         device_scale_factor,
@@ -169,9 +168,9 @@ pub fn render_site_per_process(
     )
 }
 
-/// Like [`render_after_input`], with `--site-per-process` enabled and custom
-/// `network` / `launcher` settings.
-pub fn render_site_per_process_after_input(
+/// Like [`render_after_input`], with custom `network` / `launcher`
+/// settings.
+pub fn render_after_input_with(
     url: &str,
     viewport_size: Size,
     device_scale_factor: f32,
@@ -191,7 +190,6 @@ pub fn render_site_per_process_after_input(
         REFTEST_WAIT_TIMEOUT,
         network,
         None,
-        true,
         launcher,
     )
     .map(|(frame, _)| frame)
@@ -222,7 +220,6 @@ pub fn render_after_input(
         REFTEST_WAIT_TIMEOUT,
         NetworkContextParams::default(),
         None,
-        false,
         None,
     )
     .map(|(frame, _)| frame)
@@ -249,7 +246,6 @@ pub fn run_testharness(
         REFTEST_WAIT_TIMEOUT,
         network,
         None,
-        false,
         None,
     )?;
     Ok(results.expect("waited for the results"))
@@ -280,10 +276,26 @@ pub fn run_testharness_after_input(
         REFTEST_WAIT_TIMEOUT,
         NetworkContextParams::default(),
         None,
-        false,
         None,
     )?;
     Ok(results.expect("waited for the results"))
+}
+
+/// Whether `web_contents` has a frame whose document is in another renderer
+/// than its main frame's (a frame of another site): then a frame the main
+/// renderer drew doesn't show the whole page, and the others' are waited
+/// for too.
+fn frames_in_other_renderers(web_contents: &browser::WebContents) -> bool {
+    let tree = web_contents.frame_tree();
+    let main = tree.renderer_id(tree.root());
+    let mut frames = vec![tree.root()];
+    while let Some(frame) = frames.pop() {
+        if tree.renderer_id(frame) != main {
+            return true;
+        }
+        frames.extend(tree.children(frame).iter().copied());
+    }
+    false
 }
 
 /// The pipeline, driven until the page has loaded, drawn and handled
@@ -303,7 +315,6 @@ fn drive(
     reftest_wait_timeout: Duration,
     network: NetworkContextParams,
     num_raster_threads: Option<usize>,
-    site_per_process: bool,
     launcher: Option<browser::RendererLauncher>,
 ) -> Result<(Frame, Option<String>), String> {
     let deadline = testharness.map(crate::automation::deadline);
@@ -399,7 +410,6 @@ fn drive(
     )
     .map_err(|e| format!("failed to start renderer: {e}"))?;
 
-    web_contents.set_site_per_process(site_per_process);
     web_contents.resize(viewport_size, device_scale_factor);
     // As in Chrome's headless mode, the page has the focus.
     web_contents.set_focus(true);
@@ -459,10 +469,10 @@ fn drive(
     // navigation), and its answer: the frame it names, if one went.
     let mut idle_frame_asked = None;
     let mut idle_frame: Option<Option<u64>> = None;
-    // Under `--site-per-process`, run one final multi-root visual state after
-    // input settles so any newly scrolled-in or resized OOPIFs converge too.
+    // One final multi-root visual state after input settles, so frames of
+    // other renderers the input scrolled in or resized converge too.
     let mut post_input_state_asked: Option<u64> = None;
-    let mut post_input_synced = !site_per_process;
+    let mut post_input_synced = false;
     let result = loop {
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
@@ -504,7 +514,9 @@ fn drive(
                     idle_frame = None;
                 }
                 if idle_frame.is_some_and(|frame| frame.is_none_or(|frame| drawn >= frame)) {
-                    if post_input_synced {
+                    // A page all in one renderer has nothing more to
+                    // converge.
+                    if post_input_synced || !frames_in_other_renderers(&web_contents) {
                         break Ok(());
                     }
                     if post_input_state_asked.is_none() {
@@ -654,7 +666,9 @@ fn drive(
                     let Some(token) = frame_token else {
                         break Err("the renderer drew no frame for the loaded page".into());
                     };
-                    load_token = Some(token);
+                    // The first frame that shows it loaded: the one asked for
+                    // as `reftest-wait` went isn't the load's.
+                    load_token.get_or_insert(token);
                     if !reftest_wait {
                         loaded = Some((navigation_id, token));
                     }
@@ -719,7 +733,9 @@ fn drive(
                         frame_token: Some(token),
                     } if is_main => {
                         reftest_waiting = None;
-                        if site_per_process {
+                        if frames_in_other_renderers(&web_contents) {
+                            // Of every local root, as after a load: the
+                            // frames of other renderers too.
                             let request_id = visual_states.get_next();
                             web_contents.request_visual_state(request_id);
                             load_frame_asked = Some((navigation_id, request_id, false));

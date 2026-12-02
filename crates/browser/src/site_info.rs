@@ -1,8 +1,9 @@
-//! Which site a renderer holds, and whether a main frame's navigation
-//! commits in the renderer the tab has or in a new one (Chromium's
-//! `SiteInfo` and the part of `RenderFrameHostManager::
-//! ShouldSwapBrowsingInstancesForNavigation` a tab without openers or
-//! out-of-process frames needs).
+//! Which site a renderer holds, whether a main frame's navigation commits
+//! in the renderer the tab has or in a new one, and which renderer a
+//! subframe's document goes in: a frame of another site than its parent's
+//! is in a renderer of its site's own (Chromium's `SiteInfo`, the part of
+//! `RenderFrameHostManager::ShouldSwapBrowsingInstancesForNavigation` a
+//! main frame needs, and its process lock).
 
 use site::Site;
 
@@ -105,9 +106,8 @@ impl SiteInfo {
         Self::of_url(url)
     }
 
-    /// The site of a child-frame document at `url`, committed with `origin`,
-    /// under `--site-per-process` (Chromium's `ShouldAssignSiteForURL` for
-    /// subframes):
+    /// The site of a child-frame document at `url`, committed with `origin`
+    /// (Chromium's `ShouldAssignSiteForURL` for subframes):
     ///
     /// - `about:srcdoc` stays in its parent's `SiteInstance` (`None`).
     /// - `about:blank` follows its committed origin (initial: parent's;
@@ -182,31 +182,10 @@ pub(crate) fn admits(lock: Option<&SiteInfo>, site: Option<&SiteInfo>) -> bool {
     }
 }
 
-/// Whether a renderer locked to `lock` may be given what goes by the
-/// top-level site `top` (serialized; none for an opaque one): a loader's,
-/// a storage area's (Chromium's process lock's jail check, by the
-/// top-level site while out-of-process frames are off). An opaque one's
-/// any renderer may: under it there are no cookies (no site for cookies)
-/// and its frames' storage is under that opaque site alone, no other
-/// renderer's. Else the renderer's lock is to be that site: not a local
-/// file's or a page of the browser's own (whose documents are opaque), nor
-/// none yet (Chromium's citadel check: every renderer is locked by the
-/// first document with a site it commits, before it loads it).
-pub(crate) fn allows(lock: Option<&SiteInfo>, top: Option<&str>) -> bool {
-    let Some(top) = top else {
-        return true;
-    };
-    matches!(
-        lock,
-        Some(SiteInfo::Web { site, .. }) if !site.is_opaque() && site.serialize() == top
-    )
-}
-
 /// Whether a renderer locked to `lock` may access data (subresource loader,
 /// cookies, storage area, same-process popup) for a frame whose own document
 /// origin is `origin` (Chromium's
-/// `ChildProcessSecurityPolicyImpl::CanAccessDataForOrigin` under
-/// `--site-per-process`).
+/// `ChildProcessSecurityPolicyImpl::CanAccessDataForOrigin`).
 ///
 /// - An opaque origin is allowed in any renderer (no cookies; storage is
 ///   partitioned under that unique opaque nonce).
@@ -323,35 +302,6 @@ mod tests {
     fn an_error_page_is_its_urls() {
         let error = SiteInfo::of_document("https://b.example/x", &CommittedOrigin::opaque());
         assert_eq!(error, site("https://b.example/"));
-    }
-
-    /// What goes by an opaque top-level site any renderer is given; by a
-    /// web site's, only one locked to that site, not one locked to none,
-    /// to another, to the local files or to a page of the browser's.
-    #[test]
-    fn a_renderer_is_given_only_its_top_level_sites() {
-        let a = site("https://a.example/");
-        for lock in [
-            None,
-            a.as_ref(),
-            Some(&SiteInfo::File),
-            site("data:,").as_ref(),
-        ] {
-            assert!(allows(lock, None), "{lock:?}");
-        }
-        assert!(allows(a.as_ref(), Some("https://a.example")));
-        for lock in [
-            None,
-            site("https://b.example/").as_ref(),
-            site("http://a.example/").as_ref(),
-            Some(&SiteInfo::File),
-            site("about:demo").as_ref(),
-            site("data:,").as_ref(),
-        ] {
-            assert!(!allows(lock, Some("https://a.example")), "{lock:?}");
-        }
-        // An opaque lock's serialization is no site's.
-        assert!(!allows(site("data:,").as_ref(), Some("null")));
     }
 
     /// A cross-origin isolated group's site is another than the same site

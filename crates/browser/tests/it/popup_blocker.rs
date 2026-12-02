@@ -674,7 +674,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
     }
 }
 
-/// Under `--site-per-process`, an unprompted popup from a cross-site OOPIF is
+/// An unprompted popup from a cross-site OOPIF is
 /// recorded on the top-level `WebContents` and checked against the top-level
 /// document's origin rather than the iframe's origin.
 #[test]
@@ -713,7 +713,6 @@ fn oopif_unprompted_popup_checks_top_level_origin_permission() {
         gfx::SystemColors::DEFAULT,
         partition.clone(),
     );
-    tab.set_site_per_process(true);
     tab.set_opens_windows(true);
     tab.navigate(top_url.clone());
 

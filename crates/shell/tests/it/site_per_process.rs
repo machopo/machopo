@@ -62,23 +62,8 @@ fn multi_process() -> RendererLauncher {
     }
 }
 
-thread_local! {
-    /// Whether this test's tabs isolate sites (each test runs on a thread
-    /// of its own): off for the tests of what the default mode does too.
-    static SITE_PER_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// Runs `test` with tabs that don't isolate sites: every frame of a tab
-/// in its main frame's process, as without `--site-per-process`.
-fn in_default_mode(test: impl FnOnce()) {
-    SITE_PER_PROCESS.set(false);
-    test();
-    SITE_PER_PROCESS.set(true);
-}
-
 struct OopifTabs {
     launcher: RendererLauncher,
-    site_per_process: bool,
     flags: RendererFlags,
     viz: Sender<VizMsg>,
     host: Sender<(Option<TabId>, ContentsEvent)>,
@@ -92,7 +77,7 @@ impl TabFactory for OopifTabs {
         tab: TabId,
     ) -> Result<WebContents, String> {
         let host = self.host.clone();
-        let mut contents = WebContents::new(
+        let contents = WebContents::new(
             tab,
             hosts,
             self.flags.clone(),
@@ -105,7 +90,6 @@ impl TabFactory for OopifTabs {
             }),
         )
         .map_err(|e| format!("failed to start renderer: {e}"))?;
-        contents.set_site_per_process(self.site_per_process);
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.begin_frame_observer(),
@@ -177,7 +161,6 @@ impl Harness {
         let mut hosts = RenderProcessHosts::new();
         let mut factory = OopifTabs {
             launcher,
-            site_per_process: SITE_PER_PROCESS.get(),
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,
@@ -360,7 +343,7 @@ fn oopif_window_open_multi_process() {
     run_oopif_window_open(multi_process(), true);
 }
 
-/// Under `BrowserView` with `--site-per-process`:
+/// Under `BrowserView`, with a cross-site iframe in its own renderer:
 /// - Main tab finishes loading cleanly (`DidFinishLoad` only forwarded for the
 ///   main local root, never prematurely by a subframe local root).
 /// - A child OOPIF crash does NOT mark the main tab crashed and does NOT
@@ -522,7 +505,7 @@ fn run_oopif_pixel_basic_border_padding_and_hidpi(launcher: RendererLauncher) {
 
     for scale in [1.0_f32, 2.0_f32] {
         let physical = Size::new((300.0 * scale) as u32, (200.0 * scale) as u32);
-        let frame = shell::headless::render_site_per_process(
+        let frame = shell::headless::render_with(
             &a_url,
             physical,
             scale,
@@ -577,7 +560,7 @@ fn oopif_pixel_basic_border_padding_and_hidpi_multi_process() {
     run_oopif_pixel_basic_border_padding_and_hidpi(multi_process());
 }
 
-/// Headless `--site-per-process` waits for slow cross-process subframes to
+/// Headless rendering waits for slow cross-process subframes to
 /// finish loading (including subresources fetched after cross-process commit,
 /// once the parent has already swapped to a `RemoteFrame` and fired its own
 /// `DidFinishLoad`) before requesting the final visual-state snapshot.
@@ -614,7 +597,7 @@ fn oopif_headless_waits_for_delayed_subframe_load() {
             ),
         ),
     )]);
-    let frame = shell::headless::render_site_per_process(
+    let frame = shell::headless::render_with(
         &srv_a.url_for_host("a.test", "/"),
         Size::new(200, 150),
         1.0,
@@ -673,7 +656,7 @@ fn oopif_pixel_scroll_overflow_fixed_and_offscreen_unthrottle() {
             ),
         ),
     )]);
-    let frame = shell::headless::render_site_per_process(
+    let frame = shell::headless::render_with(
         &srv_overflow.url_for_host("a.test", "/"),
         Size::new(300, 200),
         1.0,
@@ -704,7 +687,7 @@ fn oopif_pixel_scroll_overflow_fixed_and_offscreen_unthrottle() {
             ),
         ),
     )]);
-    let frame = shell::headless::render_site_per_process(
+    let frame = shell::headless::render_with(
         &srv_fixed.url_for_host("a.test", "/"),
         Size::new(300, 200),
         1.0,
@@ -737,7 +720,7 @@ fn oopif_pixel_scroll_overflow_fixed_and_offscreen_unthrottle() {
             ),
         ),
     )]);
-    let frame = shell::headless::render_site_per_process_after_input(
+    let frame = shell::headless::render_after_input_with(
         &srv_wheel.url_for_host("a.test", "/"),
         Size::new(300, 200),
         1.0,
@@ -789,7 +772,7 @@ fn oopif_pixel_scroll_overflow_fixed_and_offscreen_unthrottle() {
             ),
         ),
     )]);
-    let frame = shell::headless::render_site_per_process_after_input(
+    let frame = shell::headless::render_after_input_with(
         &srv_resize_parent.url_for_host("a.test", "/"),
         Size::new(300, 200),
         1.0,
@@ -838,7 +821,7 @@ fn oopif_pixel_z_index_interleaving_and_transparent_background() {
             ),
         ),
     )]);
-    let frame = shell::headless::render_site_per_process(
+    let frame = shell::headless::render_with(
         &srv_z.url_for_host("a.test", "/"),
         Size::new(240, 160),
         1.0,
@@ -878,7 +861,7 @@ fn oopif_pixel_z_index_interleaving_and_transparent_background() {
             ),
         ),
     )]);
-    let frame = shell::headless::render_site_per_process(
+    let frame = shell::headless::render_with(
         &srv_parent.url_for_host("a.test", "/"),
         Size::new(200, 200),
         1.0,
@@ -947,7 +930,7 @@ fn oopif_pixel_css_effects_matrix() {
         ),
     )]);
 
-    let frame = shell::headless::render_site_per_process(
+    let frame = shell::headless::render_with(
         &srv_a.url_for_host("a.test", "/"),
         Size::new(400, 240),
         1.0,
@@ -1090,7 +1073,7 @@ fn oopif_pixel_nested_a_b_c_and_a_b_a_multi_process() {
     ]);
 
     // A (red) -> B (green) -> C (blue).
-    let abc = shell::headless::render_site_per_process(
+    let abc = shell::headless::render_with(
         &srv_a.url_for_host("a.test", "/abc"),
         Size::new(240, 180),
         1.0,
@@ -1116,7 +1099,7 @@ fn oopif_pixel_nested_a_b_c_and_a_b_a_multi_process() {
     );
 
     // A (red) -> B (green) -> A/inner (yellow, sharing Process A).
-    let aba = shell::headless::render_site_per_process(
+    let aba = shell::headless::render_with(
         &srv_a.url_for_host("a.test", "/aba"),
         Size::new(240, 180),
         1.0,
@@ -1190,7 +1173,6 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
     let partition = StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
     let mut hosts = RenderProcessHosts::new();
     let mut factory = OopifTabs {
-        site_per_process: true,
         launcher: multi_process(),
         flags: RendererFlags {
             test_fonts: true,
@@ -1501,7 +1483,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
     view.shutdown();
 }
 
-/// Real `machopo --remote-debugging-pipe --headless --site-per-process`
+/// Real `machopo --remote-debugging-pipe --headless`, a cross-site iframe in its own process
 /// multi-process `Page.captureScreenshot`: verifies 2 renderer OS PIDs and
 /// exact parent + child OOPIF pixels in the returned PNG.
 #[test]
@@ -1531,7 +1513,6 @@ fn oopif_automation_pipe_capture_screenshot_multi_process() {
     let mut browser = Browser::start_in(
         &[
             "--process-per-tab",
-            "--site-per-process",
             "--host-resolver-rules=MAP *.test 127.0.0.1",
         ],
         &[],
@@ -1634,7 +1615,7 @@ fn oopif_input_fast_path_click_border_padding_transform_opacity_zero_and_pointer
 
     // Clicking border (25, 25) and padding (35, 35) hits parent A, not child B.
     for (label, pt) in [("border", (25.0, 25.0)), ("padding", (35.0, 35.0))] {
-        let frame = shell::headless::render_site_per_process_after_input(
+        let frame = shell::headless::render_after_input_with(
             &a1_url,
             Size::new(300, 200),
             1.0,
@@ -1659,7 +1640,7 @@ fn oopif_input_fast_path_click_border_padding_transform_opacity_zero_and_pointer
     // Clicking content box (80, 70) -> child local (40, 30) at both 1x and 2x HiDPI.
     for scale in [1.0_f32, 2.0_f32] {
         let physical = Size::new((300.0 * scale) as u32, (200.0 * scale) as u32);
-        let frame = shell::headless::render_site_per_process_after_input(
+        let frame = shell::headless::render_after_input_with(
             &a1_url,
             physical,
             scale,
@@ -1745,7 +1726,7 @@ fn oopif_input_fast_path_click_border_padding_transform_opacity_zero_and_pointer
     // Over `pointer-events: none` iframe -> passes through to #under-none.
     inputs.extend(click(260.0, 180.0));
 
-    let frame = shell::headless::render_site_per_process_after_input(
+    let frame = shell::headless::render_after_input_with(
         &a2_url,
         Size::new(400, 300),
         1.0,
@@ -1840,7 +1821,7 @@ fn run_oopif_input_ask_exact_overlay_border_radius_and_clip_path(launcher: Rende
     miss_inputs.extend(click(40.0, 90.0)); // transparent overlay over left half of if1
     miss_inputs.extend(click(155.0, 45.0)); // rounded-off top-left corner of if2
     miss_inputs.extend(click(290.0, 50.0)); // outside triangle polygon of if3
-    let miss_frame = shell::headless::render_site_per_process_after_input(
+    let miss_frame = shell::headless::render_after_input_with(
         &a_url,
         Size::new(420, 200),
         1.0,
@@ -1881,7 +1862,7 @@ fn run_oopif_input_ask_exact_overlay_border_radius_and_clip_path(launcher: Rende
     hit_inputs.extend(click(95.0, 90.0)); // uncovered right half of if1
     hit_inputs.extend(click(200.0, 90.0)); // center of border-radius circle if2
     hit_inputs.extend(click(330.0, 120.0)); // inside triangle polygon if3
-    let hit_frame = shell::headless::render_site_per_process_after_input(
+    let hit_frame = shell::headless::render_after_input_with(
         &a_url,
         Size::new(420, 200),
         1.0,
@@ -1982,7 +1963,7 @@ fn run_oopif_input_mouse_leave_clears_hover_and_blocks_recompute_resurrection(
     let a_url = srv_a.url_for_host("a.test", "/");
 
     // Sequence 1: A -> B clears A's :hover and fires mouseleave on A, hovers B.
-    let a_to_b = shell::headless::render_site_per_process_after_input(
+    let a_to_b = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 180),
         1.0,
@@ -2012,7 +1993,7 @@ fn run_oopif_input_mouse_leave_clears_hover_and_blocks_recompute_resurrection(
     );
 
     // Sequence 2: B -> A clears B's :hover even after B's rAF layout mutation runs recompute_under_mouse.
-    let b_to_a = shell::headless::render_site_per_process_after_input(
+    let b_to_a = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 180),
         1.0,
@@ -2103,7 +2084,7 @@ fn run_oopif_input_pointer_capture_drag_out_of_iframe(launcher: RendererLauncher
             },
             InputEvent::mouse_up(10.0, 10.0, button, Modifiers::NONE),
         ];
-        let frame = shell::headless::render_site_per_process_after_input(
+        let frame = shell::headless::render_after_input_with(
             &a_url,
             Size::new(300, 200),
             1.0,
@@ -2195,7 +2176,6 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
         new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
     };
     let mut tabs = OopifTabs {
-        site_per_process: true,
         launcher: multi_process(),
         flags,
         viz: viz_tx.clone(),
@@ -2482,7 +2462,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
     view.shutdown();
 }
 
-/// Real `machopo --remote-debugging-pipe --headless --site-per-process`:
+/// Real `machopo --remote-debugging-pipe --headless`, a cross-site iframe in its own process:
 /// CDP `Input.dispatchMouseEvent` clicks inside a cross-process OOPIF and
 /// `Page.captureScreenshot` observes the child's updated pixels.
 #[test]
@@ -2513,7 +2493,6 @@ fn oopif_automation_pipe_click_inside_oopif_multi_process() {
     let mut browser = Browser::start_in(
         &[
             "--process-per-tab",
-            "--site-per-process",
             "--host-resolver-rules=MAP *.test 127.0.0.1",
         ],
         &[],
@@ -2644,7 +2623,7 @@ fn run_oopif_wheel_compositor_scroll_and_three_level_bubble(launcher: RendererLa
     let a_url = srv_a.url_for_host("a.test", "/");
 
     // 1. Wheel 40px inside C: only C scrolls (no bubble to B or A).
-    let partial = shell::headless::render_site_per_process_after_input(
+    let partial = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -2685,7 +2664,7 @@ fn run_oopif_wheel_compositor_scroll_and_three_level_bubble(launcher: RendererLa
     );
 
     // 2. Single 240px wheel inside C: C consumes 60px -> B consumes 120px -> A consumes remaining 60px.
-    let bubbled = shell::headless::render_site_per_process_after_input(
+    let bubbled = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -2772,7 +2751,7 @@ fn run_oopif_wheel_ancestor_container_receives_bubbled_scroll(launcher: Renderer
     )]);
     let a_url = srv_a.url_for_host("a.test", "/");
 
-    let frame = shell::headless::render_site_per_process_after_input(
+    let frame = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -2868,7 +2847,7 @@ fn run_oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles(launcher:
     let a_url = srv_a.url_for_host("a.test", "/");
 
     // 1. preventDefault() in B1 prevents bubbling to A.
-    let prevented = shell::headless::render_site_per_process_after_input(
+    let prevented = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -2894,7 +2873,7 @@ fn run_oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles(launcher:
     );
 
     // 2. Non-canceling blocking wheel in B2 runs listener and bubbles 80px to A.
-    let allowed = shell::headless::render_site_per_process_after_input(
+    let allowed = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -2920,7 +2899,7 @@ fn run_oopif_wheel_prevent_default_blocks_bubbling_and_passive_bubbles(launcher:
     );
 
     // 3. Passive wheel in B3 runs listener and bubbles 80px to A.
-    let passive = shell::headless::render_site_per_process_after_input(
+    let passive = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -2993,7 +2972,7 @@ fn run_oopif_wheel_scrolling_no_bubbles_to_parent(launcher: RendererLauncher) {
     let a_url = srv_a.url_for_host("a.test", "/");
 
     // 1. Wheel over B outside inner container: B viewport does NOT scroll, full 80px bubbles to A.
-    let direct = shell::headless::render_site_per_process_after_input(
+    let direct = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -3020,7 +2999,7 @@ fn run_oopif_wheel_scrolling_no_bubbles_to_parent(launcher: RendererLauncher) {
 
     // 2. Wheel over inner container inside B: inner container consumes 40px, B viewport stays at 0,
     //    and remaining 40px bubbles to A.
-    let inner = shell::headless::render_site_per_process_after_input(
+    let inner = shell::headless::render_after_input_with(
         &a_url,
         Size::new(300, 200),
         1.0,
@@ -3066,7 +3045,7 @@ fn oopif_wheel_scrolling_no_bubbles_to_parent_multi_process() {
     run_oopif_wheel_scrolling_no_bubbles_to_parent(multi_process());
 }
 
-/// Real `machopo --remote-debugging-pipe --headless --site-per-process`:
+/// Real `machopo --remote-debugging-pipe --headless`, a cross-site iframe in its own process:
 /// CDP `Input.dispatchMouseEvent` (`mouseWheel`) inside OOPIF B scrolls B to
 /// its bottom and bubbles the unconsumed delta to parent A.
 #[test]
@@ -3101,7 +3080,6 @@ fn oopif_automation_pipe_wheel_and_bubble_multi_process() {
     let mut browser = Browser::start_in(
         &[
             "--process-per-tab",
-            "--site-per-process",
             "--host-resolver-rules=MAP *.test 127.0.0.1",
         ],
         &[],
@@ -3287,7 +3265,6 @@ impl OopifDisplayHarness {
         let mut hosts = RenderProcessHosts::new();
         let mut factory = OopifTabs {
             launcher,
-            site_per_process: true,
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,
@@ -3989,7 +3966,7 @@ fn oopif_focus_a_b_a_dual_local_root_multi_process() {
     h.shutdown();
 }
 
-/// Real `machopo --remote-debugging-pipe --headless --site-per-process`:
+/// Real `machopo --remote-debugging-pipe --headless`, a cross-site iframe in its own process:
 /// CDP `Input.dispatchMouseEvent` clicks an OOPIF `<input>` and
 /// `Input.dispatchKeyEvent` types into it across real sandboxed renderer processes.
 #[test]
@@ -4030,7 +4007,6 @@ fn oopif_automation_pipe_click_and_type_multi_process() {
     let mut browser = Browser::start_in(
         &[
             "--process-per-tab",
-            "--site-per-process",
             "--host-resolver-rules=MAP *.test 127.0.0.1",
         ],
         &[],
@@ -6440,64 +6416,6 @@ fn oopif_popup_at_another_site_is_found_by_its_name_multi_process() {
     run_oopif_popup_at_another_site_is_found_by_its_name(multi_process());
 }
 
-/// What a window and the page that opened it have of each other across
-/// processes holds without site isolation too: a window that goes to
-/// another site changes process in either mode.
-#[test]
-fn popup_keeps_its_opener_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_keeps_its_opener(multi_process()));
-}
-
-#[test]
-fn opener_that_leaves_stays_the_opener_in_default_mode() {
-    in_default_mode(|| run_oopif_opener_that_leaves_stays_the_opener(multi_process()));
-}
-
-#[test]
-fn popup_and_opener_close_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_and_opener_close(multi_process()));
-}
-
-#[test]
-fn popup_goes_on_to_a_third_site_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_goes_on_to_a_third_site(multi_process()));
-}
-
-#[test]
-fn popup_the_browser_navigates_leaves_its_opener_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_the_browser_navigates_leaves_its_opener(multi_process()));
-}
-
-#[test]
-fn popup_of_a_popup_reaches_up_the_chain_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_of_a_popup_reaches_up_the_chain(multi_process()));
-}
-
-#[test]
-fn script_closes_a_window_of_another_process_in_default_mode() {
-    in_default_mode(|| run_oopif_script_closes_a_window_of_another_process(multi_process()));
-}
-
-#[test]
-fn popup_disowns_its_opener_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_disowns_its_opener(multi_process()));
-}
-
-#[test]
-fn opener_brings_its_popup_to_the_front_in_default_mode() {
-    in_default_mode(|| run_oopif_opener_brings_its_popup_to_the_front(multi_process()));
-}
-
-#[test]
-fn popup_at_another_site_is_found_by_its_name_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_at_another_site_is_found_by_its_name(multi_process()));
-}
-
-#[test]
-fn popup_at_another_site_closes_itself_in_default_mode() {
-    in_default_mode(|| run_oopif_popup_at_another_site_closes_itself(multi_process()));
-}
-
 /// The same of a window that stays at the page's own site, in its process:
 /// it can't bring the page that opened it to the front, and the page
 /// brings it.
@@ -6546,11 +6464,6 @@ fn opener_brings_its_same_site_popup_to_the_front_in_process() {
 #[test]
 fn opener_brings_its_same_site_popup_to_the_front_multi_process() {
     run_opener_brings_its_same_site_popup_to_the_front(multi_process());
-}
-
-#[test]
-fn opener_brings_its_same_site_popup_to_the_front_in_default_mode() {
-    in_default_mode(|| run_opener_brings_its_same_site_popup_to_the_front(multi_process()));
 }
 
 /// A page gives a frame of another site one end of a `MessageChannel`: the
@@ -6680,6 +6593,99 @@ fn oopif_a_function_of_a_document_that_left_finds_its_own_named_elements_in_proc
 #[test]
 fn oopif_a_function_of_a_document_that_left_finds_its_own_named_elements_multi_process() {
     run_oopif_a_function_of_a_document_that_left_finds_its_own_named_elements(multi_process());
+}
+
+/// A select in a frame of another site opens its dropdown over the page
+/// where the select is drawn (its box is in its own frame's viewport, which
+/// the tab's isn't), the option picked reaches that frame's select, and the
+/// dropdown goes with the frame.
+fn run_oopif_select_dropdown_opens_where_its_frame_is(launcher: RendererLauncher) {
+    use gfx::PointF;
+    use protocol::input::MouseButton;
+
+    let srv_b = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!doctype html><style>html,body{margin:0}\
+                 select{position:absolute;left:20px;top:10px;width:100px;height:24px}</style>\
+                 <select id=s><option>one<option>two<option>three</select>\
+                 <script>const s = document.getElementById('s'); \
+                 s.onchange = () => fetch('/chose?v=' + s.value);</script>",
+            ),
+        ),
+        ("/chose", Route::ok("text/plain", "ok")),
+    ]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html,body{{margin:0}}\
+                 #fb{{position:absolute;left:40px;top:70px;width:200px;height:120px;border:0}}\
+                 </style><iframe id=fb src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let mut h = OopifDisplayHarness::start(launcher, Size::new(500, 380));
+    h.view.navigate(&srv_a.url_for_host("a.test", "/"));
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 1
+            && tree.url(children[0]) == Some(b_url.as_str())
+            && !tree.has_speculative(children[0])
+            && !view.web_contents().has_pending_subframe_loads()
+    });
+    h.sync_visual_state();
+    let web_view = h.view.web_view_bounds(TabId(0)).expect("web view bounds");
+
+    // On the select: the frame is at (40, 70), the select at (20, 10) in it.
+    h.click_tab(70.0, 90.0);
+    h.wait_for(|view| view.popup_menu().is_some());
+    let (rect, row) = {
+        let popup = h.view.popup_menu().unwrap();
+        (popup.rect(), popup.row_height_px())
+    };
+    // Below the select's box as the tab has it: (60, 80), 100 by 24.
+    assert!(
+        (rect.x - (web_view.x + 60.0)).abs() < 1.0 && (rect.y - (web_view.y + 104.0)).abs() < 1.0,
+        "the dropdown is at {rect:?}, the web view at {web_view:?}"
+    );
+    // The second row.
+    let second = PointF::new(rect.x + 10.0, rect.y + row * 1.5);
+    h.view.pointer_moved(second);
+    h.view.mouse_input(MouseButton::Left, true);
+    h.view.mouse_input(MouseButton::Left, false);
+    h.wait_for(|view| view.popup_menu().is_none());
+    h.wait_for(|_| srv_b.requests().iter().any(|r| r.target == "/chose?v=two"));
+    assert_eq!(
+        srv_b
+            .requests()
+            .iter()
+            .filter(|r| r.target.starts_with("/chose"))
+            .count(),
+        1
+    );
+
+    // Open again, and the frame goes: so does its dropdown.
+    h.click_tab(70.0, 90.0);
+    h.wait_for(|view| view.popup_menu().is_some());
+    h.eval_main("document.getElementById('fb').remove(); 0");
+    h.wait_for(|view| view.popup_menu().is_none());
+    h.shutdown();
+}
+
+#[test]
+fn oopif_select_dropdown_opens_where_its_frame_is_in_process() {
+    run_oopif_select_dropdown_opens_where_its_frame_is(in_process());
+}
+
+#[test]
+fn oopif_select_dropdown_opens_where_its_frame_is_multi_process() {
+    run_oopif_select_dropdown_opens_where_its_frame_is(multi_process());
 }
 
 /// Script that makes `make(n, salt)` bytes and `sum`s bytes, as
@@ -7091,9 +7097,4 @@ fn oopif_message_channel_with_a_popup_in_process() {
 #[test]
 fn oopif_message_channel_with_a_popup_multi_process() {
     run_oopif_message_channel_with_a_popup(multi_process());
-}
-
-#[test]
-fn message_channel_with_a_popup_in_default_mode() {
-    in_default_mode(|| run_oopif_message_channel_with_a_popup(multi_process()));
 }

@@ -1,4 +1,4 @@
-//! Cross-process `FrameTree`, sender `RendererId` validation, `--site-per-process`
+//! Cross-process `FrameTree`, sender `RendererId` validation, site isolation
 //! per-frame `ProcessLock`, and dual-mode (in-process + multi-process OS PID)
 //! OOPIF end-to-end tests.
 
@@ -58,7 +58,7 @@ struct VizLog {
     needs_begin_frame: HashMap<FrameSinkId, bool>,
 }
 
-/// Multi-sink Viz pump + single-tab harness supporting `--site-per-process`,
+/// Multi-sink Viz pump + single-tab harness for frames in renderers of their own,
 /// DevTools `Runtime.evaluate`, and both in-process and multi-process modes.
 struct OopifTab {
     contents: WebContents,
@@ -71,7 +71,7 @@ struct OopifTab {
 }
 
 impl OopifTab {
-    fn start(launcher: RendererLauncher, site_per_process: bool) -> Self {
+    fn start(launcher: RendererLauncher) -> Self {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
         let viz_log = Arc::new(Mutex::new(VizLog::default()));
         let pump_log = Arc::clone(&viz_log);
@@ -169,7 +169,6 @@ impl OopifTab {
             }),
         )
         .expect("tab starts");
-        contents.set_site_per_process(site_per_process);
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.begin_frame_observer(),
@@ -456,46 +455,36 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
     tab.shutdown();
 }
 
-/// Under `--site-per-process`, `OpenStorageArea` enforces `allows_origin` against
-/// the frame's own origin rather than the tab's `top_frame_site`.
+/// A frame's storage area is its renderer's alone: the page's renderer
+/// asking for that of a frame of another site, which isn't in it, is ended
+/// (the frame isn't its; were it, its lock is checked against the frame's
+/// own origin, not the tab's top-level site, which a frame in its site's
+/// renderer always passes).
 #[test]
-fn site_per_process_flag_switches_storage_area_lock_to_frame_origin() {
+fn a_storage_area_is_its_frames_renderers_alone() {
     let child_srv = server(&[("/child", Route::ok("text/html", "<title>child</title>"))]);
     let cross_site_child = child_srv.url_for_host("localhost", "/child");
     let page_html = format!("<title>top</title><iframe src=\"{cross_site_child}\"></iframe>");
     let srv = server(&[("/", Route::ok("text/html", page_html))]);
 
-    let (mut tab, rx) = tab_launched(
-        RendererLauncher::InProcess(SCRIPT_ENGINES),
-        false,
-        gfx::SystemColors::DEFAULT,
-        in_memory(),
-    );
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(srv.url("/"));
-    wait_loaded(&mut tab, &rx);
-    assert!(!tab.is_crashed());
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(cross_site_child.as_str()) && !tree.has_speculative(child)
+        })
+    });
+    assert!(!tab.contents.is_crashed());
 
-    let main_renderer = tab.renderer_id();
-    let root = tab.frame_tree().root();
-    let child = tab.frame_tree().children(root)[0];
-    let child_token = tab.frame_tree().local_token(child).unwrap();
-
-    // Default (`site_per_process == false`): top_frame_site matches `127.0.0.1`,
-    // so the cross-site iframe's `OpenStorageArea` succeeds without crashing.
-    tab.contents.on_renderer_message_from(
-        &mut tab.hosts,
-        main_renderer,
-        &RendererHostMsg::OpenStorageArea {
-            frame: child_token,
-            kind: StorageKind::Local,
-            request_id: 1,
-        },
+    let main_renderer = tab.contents.renderer_id();
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let child_token = tab.contents.frame_tree().local_token(child).unwrap();
+    assert_ne!(
+        tab.contents.frame_tree().renderer_id(child),
+        Some(main_renderer)
     );
-    assert!(!tab.is_crashed());
-
-    // Enabled (`site_per_process == true`): the frame's own origin (`localhost`)
-    // conflicts with the host's `127.0.0.1` lock -> `ProcessLockMismatch`.
-    tab.contents.set_site_per_process(true);
     tab.contents.on_renderer_message_from(
         &mut tab.hosts,
         main_renderer,
@@ -505,15 +494,14 @@ fn site_per_process_flag_switches_storage_area_lock_to_frame_origin() {
             request_id: 2,
         },
     );
-    assert!(tab.is_crashed());
+    assert!(tab.contents.is_crashed());
     tab.shutdown();
 }
 
-/// `A -> B`: with `--site-per-process` off, the cross-site iframe stays in the
-/// parent's process; with `--site-per-process` on, it isolates into a dedicated
-/// site-locked process (distinct `RendererId` and distinct OS PID in
-/// multi-process mode), runs JS + `localStorage` under its own lock, and leaves
-/// zero processes after tab close.
+/// `A -> B`: the cross-site iframe is in a dedicated site-locked renderer
+/// (a distinct `RendererId`, and a distinct OS PID as processes), runs JS and
+/// `localStorage` under its own lock, and leaves zero processes after the tab
+/// closes.
 fn run_a_to_b_isolation(launcher: RendererLauncher, multi_process: bool) {
     let srv = server(&[
         (
@@ -535,41 +523,10 @@ fn run_a_to_b_isolation(launcher: RendererLauncher, multi_process: bool) {
     )]);
     let a_url = top_srv.url_for_host("a.test", "/");
 
-    // Flag OFF: cross-site iframe shares the main process.
-    let mut default_tab = OopifTab::start(launcher.clone(), false);
-    default_tab.navigate(a_url.clone());
-    default_tab.wait_for(|tab| {
-        let root = tab.contents.frame_tree().root();
-        tab.contents
-            .frame_tree()
-            .children(root)
-            .first()
-            .is_some_and(|&child| tab.contents.frame_tree().url(child) == Some(b_url.as_str()))
-            && srv.requests().iter().any(|r| r.target == "/ls?v=v")
-    });
-    let root = default_tab.contents.frame_tree().root();
-    let child = default_tab.contents.frame_tree().children(root)[0];
-    assert_eq!(default_tab.hosts.len(), 1);
-    assert_eq!(
-        default_tab.contents.frame_tree().renderer_id(root),
-        default_tab.contents.frame_tree().renderer_id(child)
-    );
-    if multi_process {
-        assert_eq!(
-            default_tab.contents.frame_pid(&default_tab.hosts, root),
-            default_tab.contents.frame_pid(&default_tab.hosts, child)
-        );
-    }
-    default_tab.shutdown();
+    let ls_before = 0;
 
-    let ls_before = srv
-        .requests()
-        .iter()
-        .filter(|r| r.target == "/ls?v=v")
-        .count();
-
-    // Flag ON: cross-site iframe isolates into its own `b.test` process.
-    let mut tab = OopifTab::start(launcher, true);
+    // The cross-site iframe is in its own `b.test` renderer.
+    let mut tab = OopifTab::start(launcher);
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let root = tab.contents.frame_tree().root();
@@ -639,7 +596,7 @@ fn run_two_same_site_iframes_share_process(launcher: RendererLauncher, multi_pro
     )]);
     let a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(launcher, true);
+    let mut tab = OopifTab::start(launcher);
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let root = tab.contents.frame_tree().root();
@@ -704,7 +661,7 @@ fn run_nested_a_b_a_reuses_outer_process(launcher: RendererLauncher, multi_proce
     )]);
     let outer_a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(launcher, true);
+    let mut tab = OopifTab::start(launcher);
     tab.navigate(outer_a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -781,7 +738,7 @@ fn run_remote_transitions_and_detach(launcher: RendererLauncher, multi_process: 
     let a_url = top_srv.url_for_host("a.test", "/");
     let a_back_url = top_srv.url_for_host("a.test", "/back");
 
-    let mut tab = OopifTab::start(launcher, true);
+    let mut tab = OopifTab::start(launcher);
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -876,7 +833,7 @@ fn remote_transitions_and_detach_multi_process() {
     run_remote_transitions_and_detach(as_a_process(), true);
 }
 
-/// Subframe special-URL process assignment under `--site-per-process`:
+/// Subframe special-URL process assignment:
 /// initial `about:blank`, `about:srcdoc`, and `data:` stay in parent;
 /// sandboxed cross-site iframes and cross-site error pages isolate into their
 /// URL's site process; setting `srcdoc` on a remote iframe swaps back to parent.
@@ -902,7 +859,7 @@ fn subframe_special_urls_follow_assignment_rules() {
     )]);
     let a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -975,7 +932,7 @@ fn run_child_crash_nested_teardown_and_recovery(launcher: RendererLauncher, mult
     )]);
     let outer_a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(launcher, true);
+    let mut tab = OopifTab::start(launcher);
     tab.navigate(outer_a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1061,7 +1018,7 @@ fn speculative_child_crash_leaves_current_document_intact() {
     )]);
     let a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1180,7 +1137,7 @@ fn cross_process_subframe_history_back_and_forward() {
     )]);
     let a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1268,7 +1225,7 @@ fn main_navigation_to_existing_oopif_site_cleans_up_proxies() {
     )]);
     let a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1297,7 +1254,7 @@ fn unlocked_about_blank_parent_isolates_cross_site_iframe() {
     let srv = server(&[("/b", Route::ok("text/html", "<p>b</p>"))]);
     let b_url = srv.url_for_host("b.test", "/b");
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate("about:blank");
     tab.wait_for(|tab| tab.contents.last_committed_url() == Some("about:blank"));
     let root = tab.contents.frame_tree().root();
@@ -1362,7 +1319,7 @@ fn run_oopif_compositing_and_resize(launcher: RendererLauncher) {
     )]);
     let a_url = top_srv.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(launcher, true);
+    let mut tab = OopifTab::start(launcher);
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1515,7 +1472,7 @@ fn oopif_nested_a_b_c_and_a_b_a_compositing_hierarchy_multi_process() {
     )]);
     let a_url = srv_a.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(as_a_process(), true);
+    let mut tab = OopifTab::start(as_a_process());
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1608,7 +1565,7 @@ fn run_oopif_offscreen_throttling(launcher: RendererLauncher) {
     )]);
     let a_url = srv_a.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(launcher, true);
+    let mut tab = OopifTab::start(launcher);
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1689,7 +1646,7 @@ fn oopif_remote_to_remote_swap_revokes_old_sink_and_hierarchy_immediately() {
     )]);
     let a_url = srv_a.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(as_a_process(), true);
+    let mut tab = OopifTab::start(as_a_process());
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1770,7 +1727,7 @@ fn oopif_child_crash_revokes_hierarchy_paints_sad_frame_and_recovers_multi_proce
     )]);
     let a_url = srv_a.url_for_host("a.test", "/");
 
-    let mut tab = OopifTab::start(as_a_process(), true);
+    let mut tab = OopifTab::start(as_a_process());
     tab.navigate(a_url);
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -1914,7 +1871,6 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
         }),
     )
     .expect("tab starts");
-    contents.set_site_per_process(true);
     let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
         contents.begin_frame_observer(),
@@ -2202,7 +2158,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
         Route::ok("text/html", "<title>top</title><iframe name=two></iframe>"),
     )]);
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -2504,7 +2460,6 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
         }),
     )
     .expect("tab starts");
-    contents.set_site_per_process(true);
     let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
         contents.begin_frame_observer(),
@@ -2694,7 +2649,7 @@ fn oopif_focus_bad_messages_and_retired_token_races() {
         ),
     )]);
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.contents.set_focus(true);
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
@@ -2978,7 +2933,7 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
         ),
     )]);
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.contents.set_focus(true);
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
@@ -3165,7 +3120,7 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         ),
     )]);
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.contents.set_focus(true);
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
@@ -3460,7 +3415,7 @@ fn every_renderer_of_a_tree_mirrors_all_of_it() {
         tree.url(frame) == Some(url) && !tree.has_speculative(frame)
     };
 
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -3539,7 +3494,7 @@ fn a_message_routed_of_an_origin_its_renderer_doesnt_host_ends_the_renderer() {
             format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
         ),
     )]);
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -3597,7 +3552,7 @@ fn a_message_routed_of_no_origin_ends_the_renderer() {
             format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
         ),
     )]);
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -3643,7 +3598,7 @@ fn a_navigation_of_a_proxy_that_is_gone_is_dropped() {
             format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
         ),
     )]);
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -3696,7 +3651,7 @@ fn a_message_routed_with_a_port_that_isnt_its_renderers_ends_the_renderer() {
             format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
         ),
     )]);
-    let mut tab = OopifTab::start(in_process_launcher(), true);
+    let mut tab = OopifTab::start(in_process_launcher());
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();

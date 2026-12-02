@@ -286,10 +286,6 @@ pub struct WebContents {
     frame_sink_client_id: u32,
     /// Numbers this tab's frame sinks from 1.
     sink_ids: SequenceNumber<u32>,
-    /// Whether `--site-per-process` is enabled for this tab: cross-site
-    /// subframes commit in separate processes and `ProcessLock` checks each
-    /// frame's own site/origin.
-    site_per_process: bool,
     /// The profile's storage: its network context and its `localStorage`.
     partition: StoragePartition,
     /// For the debug URLs that act on Viz.
@@ -395,6 +391,15 @@ pub struct WebContents {
     /// `focus()` (`RendererHostMsg::FocusPage`): the embedder brings the
     /// tab to the front (`take_focus_requested`).
     focus_requested: bool,
+    /// The local root whose select has a dropdown open (Chromium's
+    /// `PopupMenuHelper` is its frame's): where its result goes back.
+    popup_root: Option<LocalFrameToken>,
+    /// A dropdown a local root asked for, placed in the tab's viewport,
+    /// for the embedder to show (`take_popup_menu`).
+    popup_menu: Option<protocol::renderer::PopupMenu>,
+    /// The dropdown that was shown is to go (its select did, or its local
+    /// root): for the embedder (`take_popup_menu_hidden`).
+    popup_menu_hidden: bool,
     /// The session history's length the renderers with the main frame's
     /// proxy were last told (`send_remote_main_frame_state`).
     told_history_length: u32,
@@ -1060,7 +1065,6 @@ impl WebContents {
             frame_tree,
             frame_sink_client_id: client_id,
             sink_ids,
-            site_per_process: false,
             partition,
             viz,
             navigation_ids: SequenceNumber::starting_at(1),
@@ -1092,6 +1096,9 @@ impl WebContents {
             opener: None,
             opened_by_script: false,
             focus_requested: false,
+            popup_root: None,
+            popup_menu: None,
+            popup_menu_hidden: false,
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
@@ -1206,7 +1213,7 @@ impl WebContents {
         };
         let initial_loader = hosts
             .host(opener_site)?
-            .register_loader(loader_params, opener.site_per_process)
+            .register_loader(loader_params)
             .ok()?;
         let site_instance = hosts.share(opener_site, local_root, tab, root)?;
         let handle = hosts
@@ -1237,7 +1244,6 @@ impl WebContents {
             frame_tree,
             frame_sink_client_id: client_id,
             sink_ids,
-            site_per_process: opener.site_per_process,
             partition,
             viz,
             navigation_ids: SequenceNumber::starting_at(1),
@@ -1269,6 +1275,9 @@ impl WebContents {
             opener: Some(opened_by),
             opened_by_script: true,
             focus_requested: false,
+            popup_root: None,
+            popup_menu: None,
+            popup_menu_hidden: false,
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
@@ -1299,17 +1308,6 @@ impl WebContents {
                 client_id: self.frame_sink_client_id,
                 sink_id: 0,
             })
-    }
-
-    /// Enables or disables `--site-per-process` (per-frame `ProcessLock` and
-    /// cross-process subframe isolation) for this tab.
-    pub fn set_site_per_process(&mut self, enabled: bool) {
-        self.site_per_process = enabled;
-    }
-
-    /// Whether `--site-per-process` is enabled for this tab.
-    pub fn site_per_process(&self) -> bool {
-        self.site_per_process
     }
 
     pub fn tab(&self) -> TabId {
@@ -2465,16 +2463,9 @@ impl WebContents {
         } else {
             origin.origin.clone()
         };
-        let lock_allows = hosts.host(&opener_site).is_some_and(|host| {
-            if self.site_per_process {
-                site_info::allows_origin(host.site_info(), &initial_origin)
-            } else {
-                let initial_site = site::Site::of(&initial_origin);
-                let initial_top_site =
-                    (!initial_site.is_opaque()).then(|| initial_site.serialize());
-                site_info::allows(host.site_info(), initial_top_site.as_deref())
-            }
-        });
+        let lock_allows = hosts
+            .host(&opener_site)
+            .is_some_and(|host| site_info::allows_origin(host.site_info(), &initial_origin));
         let noopener = asked.noopener || !lock_allows || suppressed;
         // A noopener window's navigation is the browser's: one a page may
         // not make goes nowhere, the window staying at its `about:blank`.
@@ -2733,6 +2724,19 @@ impl WebContents {
     /// (`RendererHostMsg::FocusPage`) since last asked.
     pub fn take_focus_requested(&mut self) -> bool {
         std::mem::take(&mut self.focus_requested)
+    }
+
+    /// The dropdown a select of this tab asked for since last asked, with
+    /// its select's box in the tab's viewport whichever renderer its frame
+    /// is in. The embedder shows it and says how it closed
+    /// (`popup_menu_closed`).
+    pub fn take_popup_menu(&mut self) -> Option<protocol::renderer::PopupMenu> {
+        self.popup_menu.take()
+    }
+
+    /// Whether the dropdown the embedder shows is to go, since last asked.
+    pub fn take_popup_menu_hidden(&mut self) -> bool {
+        std::mem::take(&mut self.popup_menu_hidden)
     }
 
     /// Whether script asked to close this tab (`RendererHostMsg::RequestClose`)
@@ -4146,7 +4150,7 @@ impl WebContents {
     }
 
     /// Prepares the target `(SiteInstance, RendererHandle, LocalFrameToken)`
-    /// for a subframe commit when `--site-per-process` is enabled:
+    /// for a subframe commit:
     ///
     /// - Commits in place on `current` when `current` is live and already
     ///   matches the subframe's assigned site and script engine.
@@ -4571,9 +4575,8 @@ impl WebContents {
     /// or what its history entry committed as: `site_info::admits`) or
     /// its script engine (`ScriptEngineKind::of_document`,
     /// `admits_script_engine`); its site and script engine lock a renderer
-    /// that has none yet. When `--site-per-process` is enabled, subframes
-    /// likewise isolate into per-site processes via `speculative` hosts and
-    /// remote proxies. A document or loader the lock refuses ends the
+    /// that has none yet. Subframes likewise isolate into per-site
+    /// renderers via `speculative` hosts and remote proxies. A document or loader the lock refuses ends the
     /// renderer as for a bad message, and nothing commits.
     #[expect(
         clippy::too_many_arguments,
@@ -4646,7 +4649,7 @@ impl WebContents {
                 root.handle.clone(),
                 root.local_token,
             )
-        } else if self.site_per_process {
+        } else {
             self.prepare_subframe_commit(
                 hosts,
                 peers,
@@ -4657,18 +4660,6 @@ impl WebContents {
                 &origin,
                 source,
             )?
-        } else {
-            let Some(target) = self.frame_tree.host(frame).map(|host| {
-                (
-                    Rc::clone(&host.site_instance),
-                    host.handle.clone(),
-                    host.local_token,
-                )
-            }) else {
-                self.controller.did_stop(navigation_id);
-                return None;
-            };
-            target
         };
         if frame == self.frame_tree.root()
             && let Some(name) = self.frame_tree.name(frame)
@@ -4700,18 +4691,10 @@ impl WebContents {
                     .all(|(_, ancestor)| *ancestor == origin.origin),
         );
         loader_params.policy_container = document.policy_container;
-        let requested_label = if self.site_per_process {
-            crate::frame_tree::serialize_origin(&loader_params.origin)
-        } else {
-            loader_params
-                .trusted
-                .top_frame_site
-                .clone()
-                .unwrap_or_else(|| "null".to_owned())
-        };
+        let requested_label = crate::frame_tree::serialize_origin(&loader_params.origin);
         let loader = match hosts
             .host(&target_site)
-            .map(|host| host.register_loader(loader_params, self.site_per_process))
+            .map(|host| host.register_loader(loader_params))
         {
             Some(Ok(loader)) => loader,
             _ => {
@@ -5812,8 +5795,13 @@ impl WebContents {
     /// The dropdown the renderer asked for closed (Chromium's
     /// `PopupMenuHelper` answering the `PopupMenuClient`).
     pub fn popup_menu_closed(&mut self, result: protocol::renderer::PopupMenuResult) {
-        self.main_handle()
-            .send(RendererMsg::PopupMenuClosed(result));
+        // To the local root that asked: one that went since asked nothing
+        // any more.
+        if let Some(root) = self.popup_root.take()
+            && let Some(host) = self.frame_tree.live_local_root_host(root)
+        {
+            host.handle.send(RendererMsg::PopupMenuClosed(result));
+        }
     }
 
     /// `WebContentsImpl::FocusThroughTabTraversal`: Tab from the toolbar
@@ -5987,6 +5975,12 @@ impl WebContents {
     }
 
     fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
+        // Its select's dropdown goes with it.
+        if self.popup_root == Some(dead) {
+            self.popup_root = None;
+            self.popup_menu = None;
+            self.popup_menu_hidden = true;
+        }
         {
             let mut host = WebContentsInputHost {
                 tab: self.tab,
@@ -6536,19 +6530,10 @@ impl WebContents {
         let lock = hosts
             .host(&site_instance)
             .and_then(RenderProcessHost::site_info);
-        let (allowed, requested_label) = if self.site_per_process {
-            (
-                site_info::allows_origin(lock, key.origin()),
-                crate::frame_tree::serialize_origin(key.origin()),
-            )
-        } else {
-            let top = key.top_level_site();
-            let top = (!top.is_opaque()).then(|| top.serialize());
-            (
-                site_info::allows(lock, top.as_deref()),
-                top.unwrap_or_else(|| "null".to_owned()),
-            )
-        };
+        let (allowed, requested_label) = (
+            site_info::allows_origin(lock, key.origin()),
+            crate::frame_tree::serialize_origin(key.origin()),
+        );
         if !allowed {
             let lock = lock.cloned();
             return self.lock_mismatch(hosts, renderer, &lock, &requested_label, "a storage area");
@@ -7108,8 +7093,57 @@ impl WebContents {
                     self.input_router.on_set_cursor(sender_root, *cursor);
                 }
             }
-            // The embedder shows popups.
-            RendererHostMsg::ShowPopupMenu(_) | RendererHostMsg::HidePopupMenu => {}
+            // The embedder shows the dropdown, over the page: the select's
+            // box is in its own local root's viewport, which the tab's
+            // isn't when its frame is in another renderer.
+            RendererHostMsg::ShowPopupMenu(menu) => {
+                let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                else {
+                    return;
+                };
+                // One dropdown a tab: another root's gives way.
+                if self.popup_root.is_some_and(|open| open != sender_root) {
+                    self.popup_menu_closed(protocol::renderer::PopupMenuResult::Canceled {
+                        by_press: false,
+                    });
+                    self.popup_menu_hidden = true;
+                }
+                self.popup_root = Some(sender_root);
+                let bounds = {
+                    let host = WebContentsInputHost {
+                        tab: self.tab,
+                        frame_sink_client_id: self.frame_sink_client_id,
+                        frame_tree: &self.frame_tree,
+                        on_event: &self.launch.on_event,
+                    };
+                    self.input_router
+                        .local_root_rect_in_tab(&host, sender_root, menu.bounds)
+                };
+                match bounds {
+                    Some(bounds) => {
+                        self.popup_menu = Some(protocol::renderer::PopupMenu {
+                            bounds,
+                            ..menu.clone()
+                        });
+                    }
+                    // Nowhere to put it: the select hears it was dismissed.
+                    None => self.popup_menu_closed(protocol::renderer::PopupMenuResult::Canceled {
+                        by_press: false,
+                    }),
+                }
+            }
+            RendererHostMsg::HidePopupMenu => {
+                let sender_root = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root);
+                if sender_root.is_some() && sender_root == self.popup_root {
+                    self.popup_root = None;
+                    self.popup_menu = None;
+                    self.popup_menu_hidden = true;
+                }
+            }
             RendererHostMsg::TakeFocus { reverse } => {
                 let Some(sender_root) = self
                     .frame_tree
@@ -8125,7 +8159,6 @@ mod tests {
             Box::new(|_, _| {}),
         )
         .unwrap();
-        contents.set_site_per_process(true);
         let initial_sink = contents.frame_sink_id();
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             initial_sink,
@@ -8299,7 +8332,6 @@ mod tests {
             Box::new(|_, _| {}),
         )
         .unwrap();
-        contents.set_site_per_process(true);
 
         let parent_host = contents.frame_tree.root_host().clone();
         let r_parent = parent_host.renderer_id();

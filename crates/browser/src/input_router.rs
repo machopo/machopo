@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gfx::{PointF, Transform};
+use gfx::{PointF, RectF, Transform};
 use protocol::input::{InputEvent, KeyScrollKey};
 use protocol::renderer::{CursorType, KeyScrollBubble, RemoteHitTestResult, WheelScrollOutcome};
 use protocol::viz::{AggregatedHitTestRegion, FrameSinkId};
@@ -583,6 +583,31 @@ impl InputRouter {
             tx.map_point(tab_pt)
         };
         (pt.x.is_finite() && pt.y.is_finite()).then_some(pt)
+    }
+
+    /// `rect` of `root`'s viewport (CSS px) in the tab's: where the embedder
+    /// puts what a frame asks it to show over the page (a select's dropdown;
+    /// Chromium's `RenderWidgetHostViewChildFrame::TransformPointToRootCoordSpace`).
+    /// `None` while Viz has drawn nothing of `root` to say where it is.
+    pub(crate) fn local_root_rect_in_tab(
+        &self,
+        host: &impl InputHost,
+        root: LocalFrameToken,
+        rect: RectF,
+    ) -> Option<RectF> {
+        let mapped = if root == host.main_local_root() {
+            rect
+        } else {
+            let sink = host.frame_sink_for_local_root(root)?;
+            self.hit_test
+                .transform_to_target(host.main_frame_sink_id(), sink)?
+                .inverse()?
+                .map_rect(rect)
+        };
+        [mapped.x, mapped.y, mapped.width, mapped.height]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(mapped)
     }
 
     /// Cleans up routing state for a local root that crashed, detached, or was

@@ -32,9 +32,6 @@ pub struct Options {
     pub num_raster_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
-    /// Cross-site iframes run in dedicated site-locked processes
-    /// (`--site-per-process`).
-    pub site_per_process: bool,
     /// `RendererFlags::caret_blink_interval`.
     pub caret_blink_interval: Option<std::time::Duration>,
     /// The network service's: the user agent is the browser's whatever it
@@ -97,7 +94,6 @@ impl BrowserWindow {
         tracing::debug!(tile_memory_limit, ?shared_image_limits, "the GPU's memory");
         let mut tabs = WindowTabs {
             launcher: crate::renderer_launcher(options.process_per_tab, options.test_fonts),
-            site_per_process: options.site_per_process,
             flags: RendererFlags {
                 test_fonts: options.test_fonts,
                 web_tests: false,
@@ -206,7 +202,6 @@ impl Drop for BrowserWindow {
 /// (`HostFrameSinkManager`).
 struct WindowTabs {
     launcher: browser::RendererLauncher,
-    site_per_process: bool,
     flags: RendererFlags,
     viz: Sender<VizMsg>,
     gpu: Option<Arc<dyn ContextProvider>>,
@@ -238,7 +233,6 @@ impl TabFactory for WindowTabs {
             }),
         )
         .map_err(|e| format!("failed to start renderer: {e}"))?;
-        contents.set_site_per_process(self.site_per_process);
         if !self.flags.automation {
             contents.enable_interactive_ask_timeout();
         }
@@ -301,7 +295,6 @@ mod tests {
         let (viz, viz_rx) = crossbeam_channel::unbounded();
         let mut tabs = WindowTabs {
             launcher: crate::renderer_launcher(false, true),
-            site_per_process: false,
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,

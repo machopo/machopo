@@ -82,10 +82,12 @@ fn hand_on(
                 _ => Vec::new(),
             };
             for id in ids {
+                // Any renderer with a frame of the tab's: a frame of
+                // another site is in one of its own.
                 if let Some(contents) = tabs.iter_mut().find(|c| c.tab() == id)
-                    && contents.is_current_renderer(renderer)
+                    && contents.has_renderer(renderer)
                 {
-                    contents.on_renderer_message(hosts, &msg);
+                    contents.on_renderer_message_for_root(hosts, renderer, local_root, &msg);
                 }
             }
         }

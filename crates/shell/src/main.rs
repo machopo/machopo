@@ -55,13 +55,13 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 const USAGE: &str = "\
 usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts]
            [--num-raster-threads N] [--user-data-dir DIR]
-           [--single-process | --process-per-tab] [--site-per-process] [--no-sandbox]
+           [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless] [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
            [--num-raster-threads N] [--user-data-dir DIR]
-           [--single-process | --process-per-tab] [--site-per-process] [--no-sandbox]
+           [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
 Options that take a value take it as --name VALUE or --name=VALUE.";
@@ -99,15 +99,13 @@ Options:
                       every generic family, as the reftests do.
   --process-per-tab   Each tab's renderer is a process of its own (machopo
                       started again with --type=renderer), which a page
-                      that crashes takes down alone. The default.
-  --single-process    Every tab's renderer is threads of machopo's own
-                      process, as Chromium's switch. They are then outside
-                      the operating system's sandbox.
-  --site-per-process  Enforces per-frame site isolation (Chromium's switch):
-                      each cross-site iframe runs in a site-locked renderer
-                      of its own (separate in-process renderer threads when
-                      combined with --single-process, without an OS sandbox).
-                      Off by default.
+                      that crashes takes down alone, and so is that of
+                      each site its page has an iframe of. The default.
+  --single-process    Every renderer is threads of machopo's own process,
+                      as Chromium's switch: a tab's, and the one each site
+                      of its iframes has. They are then outside the
+                      operating system's sandbox, and no site is kept from
+                      another's memory.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, as Chromium's switch: a page that
                       takes over its renderer then has what machopo has.
@@ -260,9 +258,6 @@ struct Args {
     /// Not `--single-process`: each tab's renderer is a process of its
     /// own.
     process_per_tab: bool,
-    /// `--site-per-process`: cross-site iframes run in dedicated site-locked
-    /// renderers and `ProcessLock` checks each frame's own site/origin.
-    site_per_process: bool,
     /// `--no-sandbox`: the renderer processes aren't put in a sandbox.
     no_sandbox: bool,
     /// `--allow-third-party-modules`: a renderer process may load DLLs
@@ -317,7 +312,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut num_raster_threads = None;
     let mut single_process = false;
     let mut process_per_tab = false;
-    let mut site_per_process = false;
     let mut no_sandbox = false;
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
@@ -375,7 +369,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             }
             "--single-process" => single_process = true,
             "--process-per-tab" => process_per_tab = true,
-            "--site-per-process" => site_per_process = true,
             "--no-sandbox" => no_sandbox = true,
             "--allow-third-party-modules" => allow_third_party_modules = true,
             "--remote-debugging-pipe" => pipe = true,
@@ -487,7 +480,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         test_fonts,
         num_raster_threads,
         process_per_tab,
-        site_per_process,
         no_sandbox,
         allow_third_party_modules,
         remote_debugging,
@@ -779,7 +771,6 @@ fn main() -> ExitCode {
                 test_fonts: args.test_fonts,
                 num_raster_threads: args.num_raster_threads,
                 process_per_tab: args.process_per_tab,
-                site_per_process: args.site_per_process,
                 pipe: Some((network, pipe)),
                 remote_debugging: args.remote_debugging,
                 profile,
@@ -793,7 +784,6 @@ fn main() -> ExitCode {
                     network,
                     num_raster_threads: args.num_raster_threads,
                     process_per_tab: args.process_per_tab,
-                    site_per_process: args.site_per_process,
                     remote_debugging: args.remote_debugging,
                     profile,
                     ..Default::default()
@@ -811,7 +801,6 @@ fn main() -> ExitCode {
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
             process_per_tab: args.process_per_tab,
-            site_per_process: args.site_per_process,
             pipe: None,
             remote_debugging: args.remote_debugging,
             profile,
@@ -967,32 +956,16 @@ mod tests {
         assert!(!args.test_fonts);
         assert_eq!(args.num_raster_threads, None);
         assert!(args.process_per_tab);
-        assert!(!args.site_per_process);
         assert_eq!(parse(&["x", "--help"]), Ok(Command::Help));
         assert_eq!(parse(&["-h"]), Ok(Command::Help));
     }
 
+    /// The switch that put a cross-site iframe in a renderer of its own
+    /// is gone with the mode it switched from: it is no option now.
     #[test]
-    fn site_per_process_is_orthogonal_to_process_model() {
-        let default = run(&["about:blank"]);
-        assert!(default.process_per_tab);
-        assert!(!default.site_per_process);
-
-        let multi = run(&["--site-per-process", "about:blank"]);
-        assert!(multi.process_per_tab);
-        assert!(multi.site_per_process);
-
-        let single = run(&["--single-process", "--site-per-process", "about:blank"]);
-        assert!(!single.process_per_tab);
-        assert!(single.site_per_process);
-
-        let piped = run(&[
-            "--remote-debugging-pipe",
-            "--headless",
-            "--site-per-process",
-        ]);
-        assert!(piped.process_per_tab);
-        assert!(piped.site_per_process);
+    fn a_cross_site_iframes_renderer_is_no_option() {
+        assert!(parse(&["--site-per-process", "about:blank"]).is_err());
+        assert!(!help().contains("--site-per-process"));
     }
 
     /// `--user-data-dir` names a folder, in a window or with the pipe;
@@ -1240,7 +1213,6 @@ mod tests {
             "--additional-trust-anchors",
             "--num-raster-threads",
             "--user-data-dir",
-            "--site-per-process",
             "--no-sandbox",
             "--allow-third-party-modules",
             "--help",

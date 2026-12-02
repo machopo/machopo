@@ -33,7 +33,12 @@ fn wait_loaded(tab: &mut TestTab, rx: &Receiver<ContentsEvent>) {
                     tab.hosts.route(renderer, local_root, &msg),
                     HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
                 ) {
-                    tab.on_renderer_message(&msg);
+                    // Of whichever renderer of the tab's: a frame of
+                    // another site is in one of its own.
+                    let TestTab {
+                        contents, hosts, ..
+                    } = tab;
+                    contents.on_renderer_message_for_root(hosts, renderer, local_root, &msg);
                     if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
                         return;
                     }
@@ -210,13 +215,12 @@ fn create_new_window_without_allow_popups_kills_renderer() {
     tab.shutdown();
 }
 
-/// Before OOPIF, a cross-site iframe shares its parent's site-locked renderer
-/// process. When that iframe calls `window.open()` without `noopener`, the
-/// browser enforces `ProcessLock` by forcing `params.noopener = true` so the
-/// new window cannot inherit the cross-site origin inside the parent's locked
-/// process.
+/// A cross-site iframe is in its own site's renderer, so the window it
+/// opens keeps its opener: its initial document, of the iframe's origin,
+/// goes in the iframe's renderer, whose lock allows it (a frame of another
+/// site in its parent's renderer would have had to open it `noopener`).
 #[test]
-fn create_new_window_from_cross_site_iframe_enforces_process_lock() {
+fn a_cross_site_iframes_window_keeps_its_opener() {
     let b_server = server(&[("/child", Route::ok("text/html", "<p>b</p>"))]);
     let b_url = b_server.url("/child").replace("127.0.0.1", "localhost");
     let a_server = server(&[(
@@ -231,7 +235,16 @@ fn create_new_window_from_cross_site_iframe_enforces_process_lock() {
     );
     tab.set_opens_windows(true);
     tab.navigate(a_server.url("/"));
-    wait_loaded(&mut tab, &rx);
+    // Till the child committed in its renderer.
+    let committed = |tab: &TestTab| {
+        let tree = tab.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str()) && !tree.has_speculative(child)
+        })
+    };
+    while !committed(&tab) {
+        wait_loaded(&mut tab, &rx);
+    }
 
     let root = tab.frame_tree().root();
     let child_node = tab.frame_tree().children(root)[0];
@@ -239,36 +252,28 @@ fn create_new_window_from_cross_site_iframe_enforces_process_lock() {
         .frame_tree()
         .local_token(child_node)
         .expect("child token");
+    let child_renderer = tab.frame_tree().renderer_id(child_node).unwrap();
+    assert_ne!(child_renderer, tab.renderer_id());
 
-    // The child frame committed on `localhost` while the process is locked to `127.0.0.1`.
-    tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
-        request_id: 11,
-        opener: child,
-        url: b_url.clone(),
-        name: "cross".into(),
-        user_gesture: true,
-        noopener: false,
-    });
+    let TestTab {
+        contents, hosts, ..
+    } = &mut tab;
+    contents.on_renderer_message_for_root(
+        hosts,
+        child_renderer,
+        Some(child),
+        &RendererHostMsg::CreateNewWindow {
+            request_id: 11,
+            opener: child,
+            url: b_url.clone(),
+            name: "cross".into(),
+            user_gesture: true,
+            noopener: false,
+        },
+    );
     let [params] = <[_; 1]>::try_from(tab.take_new_windows()).expect("one new window");
-    assert!(
-        params.noopener,
-        "cross-site iframe must be forced to noopener instead of weakening ProcessLock"
-    );
+    assert!(!params.noopener, "the iframe's renderer holds its origin");
     assert_eq!(params.url, b_url);
-
-    // `new_window_in` refuses any `noopener` params.
-    let (viz_tx, _viz_rx) = unbounded::<VizMsg>();
-    let created = WebContents::new_window_in(
-        &mut tab.hosts,
-        TabId(1),
-        &tab.contents,
-        &params,
-        flags(false),
-        RendererLauncher::InProcess(SCRIPT_ENGINES),
-        viz_tx,
-        Box::new(|_, _| {}),
-    );
-    assert!(created.is_none());
     tab.window_ignored(&params);
     tab.shutdown();
 }

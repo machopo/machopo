@@ -161,8 +161,15 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
     let page = load(&mut web_contents, &host_rx, &server.url("/"));
     let root = web_contents.frame_tree().root();
     let child_node = web_contents.frame_tree().children(root)[0];
-    let main_local = web_contents.frame_tree().root_local_token();
     let child_local = web_contents.frame_tree().local_token(child_node).unwrap();
+    // The child is in its site's renderer, which has the main frame as a
+    // proxy.
+    let child_renderer = web_contents.frame_tree().renderer_id(child_node).unwrap();
+    assert_ne!(child_renderer, page);
+    let main_proxy = web_contents
+        .frame_tree()
+        .proxy_token_in(root, child_renderer)
+        .expect("the child's renderer has the main frame's proxy");
     let child_origin = url::Url::parse(&server.url_for_host("localhost", "/"))
         .unwrap()
         .origin();
@@ -170,9 +177,16 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
         web_contents.frame_tree().origin(child_node),
         Some(&child_origin)
     );
-    // The renderer's, as the child frame's `top.location = 'about:blank'`.
-    web_contents.on_renderer_message(&RendererHostMsg::BeginNavigation {
-        frame: protocol::FrameToken::Local(main_local),
+    // The child's renderer's, as the child frame's
+    // `top.location = 'about:blank'`.
+    let from_child = |web_contents: &mut TestTab, msg: &RendererHostMsg| {
+        let TestTab {
+            contents, hosts, ..
+        } = web_contents;
+        contents.on_renderer_message_for_root(hosts, child_renderer, Some(child_local), msg);
+    };
+    let begin = RendererHostMsg::BeginNavigation {
+        frame: protocol::FrameToken::Remote(main_proxy),
         initiator: child_local,
         id: 1,
         kind: protocol::renderer::BeginNavigationKind::To {
@@ -183,10 +197,13 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
         history_in_new_child_frame: false,
         load_flags: Default::default(),
         has_user_activation: false,
-    });
+    };
+    from_child(&mut web_contents, &begin);
     // Its task is over: the browser may commit it.
-    web_contents
-        .on_renderer_message(&RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![1] });
+    from_child(
+        &mut web_contents,
+        &RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![1] },
+    );
     let blank = wait_for_load(&mut web_contents, &host_rx);
     assert_ne!(blank, page);
     assert_eq!(web_contents.frame_tree().origin(root), Some(&child_origin));
