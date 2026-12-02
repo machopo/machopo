@@ -130,8 +130,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.waitForInputHandled` | 給目前的分頁的輸入都處理完（ack）才回答；分頁換了 renderer（導覽到別的網站）或輸入處理期間分頁關閉（例如 `click` 呼叫 `window.close()`）時，不再繼續等待並立即回答 |
 | `Machopo.getTitle` | 目前的分頁的標題，分頁列上顯示的（`title`） |
 | `Machopo.getCursor` | 滑鼠所在的地方的游標，用 CSS 的關鍵字（`cursor`：`default` 是箭頭、`pointer` 是手指、`text` 是 I 形；`all-scroll` 和 `move` 一樣）：網頁上是 renderer 要的，工具列上是工具列的 |
-| `Machopo.queryElement` | `selector`（和 iframe 的 selector 路徑 `frames`）找到的元素：視窗座標的框（沒有框是 `null`）和 `textContent`，以及網頁 view 在視窗裡的位置、視窗的 scale |
-| `Machopo.scrollIntoViewIfNeeded` | 把元素捲進畫面，畫出捲完的 frame 之後回答 |
+| `Machopo.queryElement` | `selector` 在 `frame`（frame 的 id，沒給是頁面自己）的文件裡找到的元素：視窗座標的框（沒有框是 `null`）和 `textContent`，以及網頁 view 在視窗裡的位置、視窗的 scale。在 renderer 裡是 WebDriver 的一個原生指令（不跑頁面的 script），和 WebDriver 的方法走同一條路送到 frame 的文件所在的 renderer |
+| `Machopo.scrollIntoViewIfNeeded` | 把 `frame` 裡的元素捲進畫面（在它的 frame 裡，再把外面每一層 iframe 捲進來，到它的 renderer 最上面那一層為止），畫出捲完的 frame 之後回答 |
 | `Machopo.captureWindow` | 下一個顯示了目前狀態的 frame（`now: true` 是下一個畫出來的），整個視窗：寬、高（physical px）和 base64 的 RGBA |
 | `Machopo.setBlockPopups` | 覆寫整個視窗（現有與之後開啟的分頁）是否封鎖無手勢彈出視窗（`enabled`），供自動化情境驗證 popup blocker |
 | `Machopo.executeScript` | session 的分頁的 top-level 文件（或 `frame` 的文件）裡，`script` 當成 async 函式的本體，用 `args`（WebDriver 的 JSON，參照換回元素和 window）呼叫；`async: true` 時最後多一個函式，第一次被呼叫時 settle。settle 之後回答 JSON clone 的值，reject 是 `javascript error` |

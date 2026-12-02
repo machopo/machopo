@@ -195,21 +195,11 @@ struct SentToRenderer {
 
 /// What [`SentToRenderer`] sends.
 enum RendererRequest {
-    /// `Machopo.queryElement`'s, by query id.
-    Query {
-        id: u64,
-        frames: Vec<String>,
-        selector: String,
-    },
-    /// A visual state (`Machopo.captureWindow`, a page's capture), by id.
+    /// A visual state (`Machopo.captureWindow`, a page's capture, the one
+    /// after `Machopo.scrollIntoViewIfNeeded`'s scroll), by id.
     VisualState(u64),
-    /// `Machopo.scrollIntoViewIfNeeded`'s scroll, and its visual state.
-    Scroll {
-        id: u64,
-        frames: Vec<String>,
-        selector: String,
-    },
-    /// A WebDriver method's, by request id.
+    /// A WebDriver method's, by request id: an automated check's query and
+    /// scroll are WebDriver's work in the renderer too.
     WebDriver {
         id: u64,
         frame: Option<String>,
@@ -221,8 +211,7 @@ impl RendererRequest {
     /// Which answer it waits for: its kind of id, and the id.
     fn answer(&self) -> (Answer, u64) {
         match self {
-            Self::Query { id, .. } => (Answer::Query, *id),
-            Self::VisualState(id) | Self::Scroll { id, .. } => (Answer::VisualState, *id),
+            Self::VisualState(id) => (Answer::VisualState, *id),
             Self::WebDriver { id, .. } => (Answer::WebDriver, *id),
         }
     }
@@ -232,7 +221,6 @@ impl RendererRequest {
 /// of its own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
-    Query,
     VisualState,
     WebDriver,
 }
@@ -433,10 +421,12 @@ pub struct AutomationSession {
     /// ends: one that fails after is the renderer's to tell of (its
     /// document committed).
     responded: std::collections::HashSet<(TabId, u64)>,
-    /// From 1.
-    query_ids: SequenceNumber<u64>,
-    /// `Machopo.queryElement`s, by query id.
-    queries: HashMap<u64, (TabId, Reply)>,
+    /// The WebDriver requests that are `Machopo.queryElement`'s: answered
+    /// with the element in the window.
+    probes: HashSet<u64>,
+    /// Those that are `Machopo.scrollIntoViewIfNeeded`'s scroll: answered
+    /// once a visual state after it is.
+    scrolling: HashSet<u64>,
     /// From 1.
     visual_states: SequenceNumber<u64>,
     /// `Machopo.captureWindow`s waiting for their visual state.
@@ -631,8 +621,8 @@ impl AutomationSession {
             loads: Vec::new(),
             navigates: Vec::new(),
             responded: std::collections::HashSet::new(),
-            query_ids: SequenceNumber::starting_at(1),
-            queries: HashMap::new(),
+            probes: HashSet::new(),
+            scrolling: HashSet::new(),
             visual_states: SequenceNumber::starting_at(1),
             copies: HashMap::new(),
             page_captures: HashMap::new(),
@@ -1087,25 +1077,6 @@ impl AutomationSession {
                     },
                 );
             }
-            RendererHostMsg::QueryElementResult { query_id, element } => {
-                self.answered(Answer::Query, *query_id);
-                let Some((_, reply)) = self.queries.remove(query_id) else {
-                    return;
-                };
-                let view = browser.view();
-                let result = QueryResult {
-                    element: element.as_ref().map(|element| QueriedElement {
-                        rect: element
-                            .rect
-                            .and_then(|r| view.web_view_to_window(tab, r))
-                            .map(rect),
-                        text: element.text.clone(),
-                    }),
-                    page: view.web_view_bounds(tab).map(rect),
-                    scale: view.scale(),
-                };
-                reply.answer(Ok(serde_json::to_value(result).expect("serializes")));
-            }
             // The view has counted it.
             RendererHostMsg::InputEventAck { .. } => {
                 if browser
@@ -1214,10 +1185,6 @@ impl AutomationSession {
     ) {
         let other = || Err(Error::new(SERVER_ERROR, other_error));
         self.sent.retain(|sent| sent.tab != tab);
-        let (queries, kept) = std::mem::take(&mut self.queries)
-            .into_iter()
-            .partition(|(_, (of, _))| *of == tab);
-        self.queries = kept;
         let (copies, kept) = std::mem::take(&mut self.copies)
             .into_iter()
             .partition(|(_, (of, _))| *of == tab);
@@ -1249,7 +1216,7 @@ impl AutomationSession {
                 .reply
                 .answer(Err(Error::new(SERVER_ERROR, forwarded_error)));
         }
-        let gone_by_id: Vec<Reply> = [queries, copies, captures, scrolls, webdriver]
+        let gone_by_id: Vec<Reply> = [copies, captures, scrolls, webdriver]
             .into_iter()
             .flat_map(|map: HashMap<u64, (TabId, Reply)>| map.into_values())
             .map(|(_, reply)| reply)
@@ -1922,6 +1889,52 @@ impl AutomationSession {
             self.capture_page(browser, tab, reply, Some(clip));
             return;
         }
+        if self.probes.remove(&request_id) {
+            let view = browser.view();
+            // No element where there is no document to have one (none
+            // yet, or its frame gone since): the page's place still.
+            let found = result.unwrap_or(WebDriverValue::Null);
+            return reply.answer(Ok({
+                let properties = match &found {
+                    WebDriverValue::Object(properties) => Some(properties),
+                    _ => None,
+                };
+                let result = QueryResult {
+                    element: properties.map(|properties| QueriedElement {
+                        rect: rect_of(&found)
+                            .and_then(|r| view.web_view_to_window(tab, r))
+                            .map(rect),
+                        text: properties
+                            .iter()
+                            .find_map(|(name, value)| match value {
+                                WebDriverValue::String(text) if name == "text" => {
+                                    Some(text.clone())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default(),
+                    }),
+                    page: view.web_view_bounds(tab).map(rect),
+                    scale: view.scale(),
+                };
+                serde_json::to_value(result).expect("serializes")
+            }));
+        }
+        // The visual state asked for after the scroll comes with the frame
+        // that shows it, if there is one to draw.
+        if self.scrolling.remove(&request_id) {
+            if let Err(e) = result {
+                return reply.answer(Err(e.into()));
+            }
+            let Some(contents) = browser.view_mut().contents_mut(tab) else {
+                return reply.answer(Err(no_target()));
+            };
+            let state = self.visual_states.get_next();
+            self.scrolls.insert(state, (tab, reply));
+            contents.request_visual_state(state);
+            self.sent_to(contents, RendererRequest::VisualState(state));
+            return;
+        }
         let window = self.target_id(tab).unwrap_or_default();
         reply.answer(
             result
@@ -1962,6 +1975,8 @@ impl AutomationSession {
         if let Err(e) = failed {
             self.answered(Answer::WebDriver, request_id);
             self.element_captures.remove(&request_id);
+            self.probes.remove(&request_id);
+            self.scrolling.remove(&request_id);
             if let Some((_, reply)) = self.webdriver.remove(&request_id) {
                 reply.answer(Err(e));
             }
@@ -1990,20 +2005,7 @@ impl AutomationSession {
             }
             sent.renderer = renderer;
             match &sent.request {
-                RendererRequest::Query {
-                    id,
-                    frames,
-                    selector,
-                } => contents.query_element(*id, frames, selector),
                 RendererRequest::VisualState(id) => contents.request_visual_state(*id),
-                RendererRequest::Scroll {
-                    id,
-                    frames,
-                    selector,
-                } => {
-                    contents.scroll_into_view_if_needed(frames, selector);
-                    contents.request_visual_state(*id);
-                }
                 RendererRequest::WebDriver { id, command, .. } if changes_page(command) => {
                     failed.push(*id);
                 }
@@ -2018,6 +2020,8 @@ impl AutomationSession {
         for (id, e) in gone {
             self.answered(Answer::WebDriver, id);
             self.element_captures.remove(&id);
+            self.probes.remove(&id);
+            self.scrolling.remove(&id);
             if let Some((_, reply)) = self.webdriver.remove(&id) {
                 reply.answer(Err(e.into()));
             }
@@ -2025,6 +2029,8 @@ impl AutomationSession {
         for id in failed {
             self.answered(Answer::WebDriver, id);
             self.element_captures.remove(&id);
+            self.probes.remove(&id);
+            self.scrolling.remove(&id);
             if let Some((_, reply)) = self.webdriver.remove(&id) {
                 reply.answer(Err(Error::new(SERVER_ERROR, TARGET_CLOSED)));
             }
@@ -2648,38 +2654,47 @@ impl AutomationSession {
                 self.input_handled.push((tab, self.reply(client, command)));
                 Dispatched::Later
             }
-            Method::MachopoQueryElement(params) => {
-                let query = self.query_ids.get_next();
-                self.queries
-                    .insert(query, (tab, self.reply(client, command)));
-                contents.query_element(query, &params.frames, &params.selector);
-                self.sent_to(
-                    contents,
-                    RendererRequest::Query {
-                        id: query,
-                        frames: params.frames.clone(),
-                        selector: params.selector.clone(),
-                    },
-                );
-                Dispatched::Later
-            }
-            // The visual state asked for after the scroll comes with the
-            // frame that shows it, if there is one to draw.
-            Method::MachopoScrollIntoViewIfNeeded(params) => {
-                let state = self.visual_states.get_next();
-                let reply = self.reply(client, command);
+            // An automated check's query and scroll: WebDriver's work in
+            // the renderer the frame's document is in.
+            Method::MachopoQueryElement(params) | Method::MachopoScrollIntoViewIfNeeded(params) => {
+                let scroll = matches!(command.method, Method::MachopoScrollIntoViewIfNeeded(_));
+                let selector = params.selector.clone();
+                let request = if scroll {
+                    WebDriverCommand::ScrollIntoViewIfNeeded { selector }
+                } else {
+                    WebDriverCommand::Probe { selector }
+                };
                 let Some(contents) = browser.view_mut().contents_mut(tab) else {
                     return Dispatched::Now(Err(no_target()));
                 };
-                contents.scroll_into_view_if_needed(&params.frames, &params.selector);
-                self.scrolls.insert(state, (tab, reply));
-                contents.request_visual_state(state);
+                let id = self.webdriver_ids.get_next();
+                // The frame has gone: nothing was sent, and a query finds
+                // no element in it.
+                if let Err(e) = contents.webdriver(id, params.frame.as_deref(), request.clone()) {
+                    if scroll {
+                        return Dispatched::Now(Err(e.into()));
+                    }
+                    let view = browser.view();
+                    let nothing = QueryResult {
+                        element: None,
+                        page: view.web_view_bounds(tab).map(rect),
+                        scale: view.scale(),
+                    };
+                    return Dispatched::Now(Ok(serde_json::to_value(nothing).expect("serializes")));
+                }
+                self.webdriver
+                    .insert(id, (tab, self.reply(client, command)));
+                if scroll {
+                    self.scrolling.insert(id);
+                } else {
+                    self.probes.insert(id);
+                }
                 self.sent_to(
                     contents,
-                    RendererRequest::Scroll {
-                        id: state,
-                        frames: params.frames.clone(),
-                        selector: params.selector.clone(),
+                    RendererRequest::WebDriver {
+                        id,
+                        frame: params.frame.clone(),
+                        command: request,
                     },
                 );
                 Dispatched::Later
@@ -2718,17 +2733,30 @@ impl AutomationSession {
         webdriver: Result<WebDriverRequest, WebDriverError>,
         browser: &mut BrowserWindow,
     ) -> Dispatched {
-        let Some(session) = &command.session_id else {
-            return Dispatched::Now(Err(Error::new(
-                METHOD_NOT_FOUND,
-                format!("'{}' wasn't found", command.method.name()),
-            )));
-        };
-        let Some(tab) = self
-            .session_of(client, session)
-            .map(|attached| attached.tab)
-        else {
-            return Dispatched::Now(Err(no_session()));
+        // A page session's tab (machopodriver's window). Without one, the
+        // tab shown, for the scenario runner's finding of a frame alone
+        // (its queries are the `Machopo` domain's own): the rest are a
+        // page's, that isn't there.
+        let tab = match &command.session_id {
+            Some(session) => {
+                let Some(attached) = self.session_of(client, session) else {
+                    return Dispatched::Now(Err(no_session()));
+                };
+                attached.tab
+            }
+            None if matches!(
+                command.method,
+                Method::MachopoFindElements(_) | Method::MachopoSwitchToFrame(_)
+            ) =>
+            {
+                browser.view().web_contents().tab()
+            }
+            None => {
+                return Dispatched::Now(Err(Error::new(
+                    METHOD_NOT_FOUND,
+                    format!("'{}' wasn't found", command.method.name()),
+                )));
+            }
         };
         let Some(contents) = browser.view_mut().contents_mut(tab) else {
             return Dispatched::Now(Err(no_target()));

@@ -1,0 +1,23 @@
+# `frame` picks in a cross-site iframe, whose document is in a renderer of
+# its site's own: its elements are found, their text read, and a click at
+# one lands on it, where the tab shows the frame.
+navigate-site a.test pages/oopif-frame-parent.html
+wait-loaded
+wait-text #top "top"
+
+# The page has no #count: the frame's document does.
+frame #child-frame
+wait-text #count "not clicked"
+click #count
+wait-text #count "clicked 1"
+click #count
+wait-text #count "clicked 2"
+
+# An element far down the frame's document is scrolled to in the frame.
+scroll-to #far
+wait-text #far "far scrolled"
+screenshot oopif-frame-scrolled
+
+# Back in the page.
+frame top
+wait-text #top "top"

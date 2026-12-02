@@ -2003,7 +2003,8 @@ fn elements_are_found_and_read() {
 }
 
 /// Without a session, the WebDriver methods are a page's that aren't
-/// there.
+/// there: but for finding an element and switching to a frame, of the tab
+/// shown, by which a scenario finds the frame its queries are of.
 #[test]
 fn webdriver_methods_need_a_session() {
     let mut browser = Browser::start();
@@ -2015,6 +2016,18 @@ fn webdriver_methods_need_a_session() {
         )
         .unwrap_err();
     assert_eq!(error.code, METHOD_NOT_FOUND);
+    let found = browser
+        .call(
+            None,
+            "Machopo.findElements",
+            json!({ "using": "css selector", "value": "iframe" }),
+        )
+        .unwrap();
+    assert_eq!(found, json!({ "value": [] }));
+    let top = browser
+        .call(None, "Machopo.switchToFrame", json!({}))
+        .unwrap();
+    assert_eq!(top, json!({ "value": null }));
     assert!(browser.end().success());
 }
 

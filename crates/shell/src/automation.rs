@@ -28,10 +28,12 @@ use base64::Engine;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use gfx::{PointF, RectF, Size};
 use protocol::automation::{
-    self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, Error, Message,
-    Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetWindowBounds, WindowInput,
+    self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, Error, FindElements,
+    Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetWindowBounds,
+    SwitchToFrame, WindowInput,
 };
 use protocol::viz::CopyOutputResult;
+use protocol::webdriver::ELEMENT_KEY;
 use serde_json::Value;
 use winit::keyboard::ModifiersState;
 
@@ -271,6 +273,9 @@ fn mime_type(path: &std::path::Path) -> &'static str {
         _ => "text/plain",
     }
 }
+
+/// A selector no element matches (no element's parent is itself).
+const NO_ELEMENT: &str = ":root > :root";
 
 struct Runner<'a> {
     client: &'a Client,
@@ -604,16 +609,68 @@ impl Runner<'_> {
         .map(drop)
     }
 
+    /// The id of the frame `frames` pick, each the first iframe matching in
+    /// the document picked before it: `Some(None)` for the page's own, and
+    /// `None` while one of them isn't there (not yet, or not an iframe).
+    /// Found anew each time, as an element is: the iframe a selector picks
+    /// may be another by now. By WebDriver's Find Element and Switch To
+    /// Frame, which reach a frame whose document is in another renderer.
+    fn frame(&self, busy: &str) -> Result<Option<Option<String>>, String> {
+        let mut frame = None;
+        for iframe in &self.frames {
+            let found = Method::MachopoFindElements(FindElements {
+                frame: frame.clone(),
+                using: "css selector".into(),
+                value: iframe.clone(),
+                element: None,
+            });
+            let Some(found) = self.asked(found, busy)? else {
+                return Ok(None);
+            };
+            let Some(element) = found["value"][0][ELEMENT_KEY].as_str() else {
+                return Ok(None);
+            };
+            let switched = Method::MachopoSwitchToFrame(SwitchToFrame {
+                frame,
+                index: None,
+                element: Some(element.to_owned()),
+            });
+            let Some(switched) = self.asked(switched, busy)? else {
+                return Ok(None);
+            };
+            let Some(id) = switched["value"].as_str() else {
+                return Ok(None);
+            };
+            frame = Some(id.to_owned());
+        }
+        Ok(Some(frame))
+    }
+
+    /// `method`'s result, or `None` if the page says no (a frame or an
+    /// element that went meanwhile): `busy` if it doesn't answer.
+    fn asked(&self, method: Method, busy: &str) -> Result<Option<Value>, String> {
+        match self.client.call(method, self.timeout) {
+            Ok(value) => Ok(Some(value)),
+            Err(CallError::Failed(_)) => Ok(None),
+            Err(CallError::TimedOut) => Err(busy.to_owned()),
+            Err(CallError::Gone) => Err("the window has gone".into()),
+        }
+    }
+
     fn query(&self, selector: &str) -> Result<QueryReply, String> {
         self.input_handled()?;
+        let busy = format!("no answer about {selector}: the page is busy, or gone");
+        // Nothing of a frame that isn't there; the page's place still.
+        let Some(frame) = self.frame(&busy)? else {
+            return self.query_nothing(&busy);
+        };
         let method = Method::MachopoQueryElement(QueryElement {
             selector: selector.to_owned(),
-            frames: self.frames.clone(),
+            frame,
         });
-        let value = self.call(
-            method,
-            &format!("no answer about {selector}: the page is busy, or gone"),
-        )?;
+        let Some(value) = self.asked(method, &busy)? else {
+            return self.query_nothing(&busy);
+        };
         let result: QueryResult =
             serde_json::from_value(value).map_err(|e| format!("Machopo.queryElement: {e}"))?;
         Ok(QueryReply {
@@ -626,19 +683,37 @@ impl Runner<'_> {
         })
     }
 
+    /// What a query answers while the frame it is of isn't there: no
+    /// element, in the page as it is.
+    fn query_nothing(&self, busy: &str) -> Result<QueryReply, String> {
+        let method = Method::MachopoQueryElement(QueryElement {
+            selector: NO_ELEMENT.to_owned(),
+            frame: None,
+        });
+        let value = self.call(method, busy)?;
+        let result: QueryResult =
+            serde_json::from_value(value).map_err(|e| format!("Machopo.queryElement: {e}"))?;
+        Ok(QueryReply {
+            element: None,
+            page: result.page.map(rect),
+            scale: result.scale,
+        })
+    }
+
     /// Scrolls `selector`'s element into view if its center is out of it,
     /// once it has a box, and waits until that is drawn.
     fn scroll_into_view(&self, selector: &str) -> Result<(), String> {
         self.element_rect(selector)?;
+        let busy = format!("{selector} wasn't scrolled into view: the page is busy, or gone");
+        // Its frame went since its rect was read: nothing to scroll.
+        let Some(frame) = self.frame(&busy)? else {
+            return Ok(());
+        };
         let method = Method::MachopoScrollIntoViewIfNeeded(QueryElement {
             selector: selector.to_owned(),
-            frames: self.frames.clone(),
+            frame,
         });
-        self.call(
-            method,
-            &format!("{selector} wasn't scrolled into view: the page is busy, or gone"),
-        )
-        .map(drop)
+        self.asked(method, &busy).map(drop)
     }
 
     /// The active tab's title, as its tab shows it: the browser's, so it
@@ -656,7 +731,7 @@ impl Runner<'_> {
     fn busy(&self) -> Result<bool, String> {
         let method = Method::MachopoQueryElement(QueryElement {
             selector: "html".into(),
-            frames: Vec::new(),
+            frame: None,
         });
         match self.client.call(method, BUSY) {
             Ok(_) => Ok(false),
@@ -926,8 +1001,18 @@ mod tests {
             for command in commands {
                 let result = match &command.method {
                     Method::MachopoWaitForInputHandled => json!({}),
+                    // A frame's id is its iframe's selector after the id
+                    // of the frame around it.
+                    Method::MachopoFindElements(find) => {
+                        asked.push(format!("find {} in {:?}", find.value, find.frame));
+                        json!({ "value": [{ ELEMENT_KEY: find.value }] })
+                    }
+                    Method::MachopoSwitchToFrame(switch) => {
+                        let around = switch.frame.clone().unwrap_or_default();
+                        json!({ "value": format!("{around}{}", switch.element.as_ref().unwrap()) })
+                    }
                     Method::MachopoQueryElement(query) => {
-                        asked.push(format!("query {:?}", query.frames));
+                        asked.push(format!("query {:?}", query.frame));
                         json!({
                             "element": { "rect": { "x": 10.0, "y": 20.0, "width": 10.0, "height": 10.0 }, "text": "" },
                             "page": { "x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0 },
@@ -935,7 +1020,7 @@ mod tests {
                         })
                     }
                     Method::MachopoScrollIntoViewIfNeeded(query) => {
-                        asked.push(format!("scroll {:?}", query.frames));
+                        asked.push(format!("scroll {:?}", query.frame));
                         json!({})
                     }
                     Method::MachopoDispatchWindowInput(input) => {
@@ -965,18 +1050,29 @@ mod tests {
         ];
         run(&steps, &Context::default(), &client).expect("runs");
         drop(client);
-        let path = r##"["#a", "#b"]"##;
+        // Each query finds its frame anew: the iframe of the page, then
+        // the one in that frame.
+        let path = [
+            "find #a in None".to_owned(),
+            r##"find #b in Some("#a")"##.to_owned(),
+        ];
+        let frame = r##"Some("#a#b")"##;
+        let in_frame = |what: &str| {
+            let mut asked = path.to_vec();
+            asked.push(format!("{what} {frame}"));
+            asked
+        };
         assert_eq!(
             browser.join().unwrap(),
             [
-                format!("query {path}"),
-                format!("scroll {path}"),
-                format!("query {path}"),
-                format!("query {path}"),
-                "click 15 25".into(),
-                "query []".into(),
-                "scroll []".into(),
+                in_frame("query"),
+                in_frame("scroll"),
+                in_frame("query"),
+                in_frame("query"),
+                vec!["click 15 25".to_owned()],
+                vec!["query None".to_owned(), "scroll None".to_owned()],
             ]
+            .concat()
         );
     }
 

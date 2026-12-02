@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 切換和清理：別的 renderer 的 iframe 裡 `<select>` 的下拉選單；拿掉旗標和只為「關」存在的分支；測試、腳本；已知的差異記進預期結果和限制 | 完成 | 2026-12-02 |
-| 2. WebDriver 進別的 renderer 的 frame，連同情境測試的指令 | 做到一半：WebDriver 完成，情境測試的指令還沒做 | |
+| 2. WebDriver 進別的 renderer 的 frame，連同情境測試的指令 | 完成 | 2026-12-02 |
 | 3. 網頁行為的缺口 | 還沒開始 | |
 | 4. DevTools 的 target | 還沒開始 | |
 | 5. 收尾：mutation 清單、量測工具、文件 | 還沒開始 | |
@@ -51,4 +51,15 @@
 - **wdspec**：第 1 段記成預期失敗的 7 項都通過，四個 `.ini` 拿掉；`execute_script/arguments.py` 等相關目錄 350 項沒有非預期。testdriver 的那個 WPT 不再出錯，`.ini` 改回切換前的內容（還是因為沒有 `beforeunload` 而失敗）。
 - **mutation test**（`mutants-2.toml`）：23 個，23 個抓到。清單開頭列了四處沒有測試走到的，記進 `docs/test-gaps.md`。
 - **跑過的**：`cargo test` 的 `browser`、`shell`、`renderer`、`paint`、`protocol`、`viz`、`dom_api`、`dom_js`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 七項；`test.py browser fuzz`（279085 次，沒有發現）；`test.py wdspec`（上面那幾個目錄）。整個 workspace 的測試等這一段做完再跑。
-- **還沒做**：情境測試的 `frame`、`wait-text`、`click` 進別的 renderer 的 frame（走的是 `QueryElement`，不是 WebDriver）。
+
+### 第 2 段的情境測試的指令（2026-12-02，同一台機器）
+
+- **改走 WebDriver 的指令**（已決定的事項 6）：renderer 多兩個原生的 WebDriver 指令，`Probe`（選擇器找到的第一個元素的文字和框，不跑頁面的 script）和 `ScrollIntoViewIfNeeded`；`Machopo.queryElement`、`Machopo.scrollIntoViewIfNeeded` 的參數從一串 iframe 的選擇器（`frames`）改成 frame 的 id（`frame`），在 `AutomationSession` 裡變成這兩個指令，經 `WebContents::webdriver` 送。情境執行器的 `frame <selector>` 每次查詢前用 `Machopo.findElements` 加 `Machopo.switchToFrame` 重新找一次 frame（和以前每次重走選擇器一樣：iframe 被換掉也跟得上）。
+- **拿掉的**：`RendererMsg::QueryElement`、`RendererMsg::ScrollIntoViewIfNeeded`、`RendererHostMsg::QueryElementResult`、`protocol::renderer::QueriedElement`、`WebContents::query_element` 和 `scroll_into_view_if_needed`、renderer 裡用選擇器一路往下進 frame 的 `probe`、automation 的 `RendererRequest::Query` 和 `Scroll`。「在頁面裡找元素、進 frame」只剩 WebDriver 一條路。
+- **Browser 換位置時留著答案的其他欄位**：`Probe` 的答案除了框還有文字，原本的做法（照位置重建一個物件）會丟掉它；`Placing` 改成帶著整個答案，只改 `x`、`y`（`webdriver_router::placed_at`）。
+- **沒有 session 的 WebDriver 方法**：情境執行器沒有 page session。只開放 `Machopo.findElements` 和 `Machopo.switchToFrame`（對顯示中的分頁），其他照舊是 `method not found`；`automation_pipe::webdriver_methods_need_a_session` 加了這兩個。
+- **做的時候發現的**：`streaming` 情境失敗（「the tab has no document」）：`Probe` 在分頁還沒有文件時是 WebDriver 的錯誤，舊的 `QueryElement` 是「沒有元素」。`Machopo.queryElement` 對 renderer 的錯誤（還沒有文件、frame 在路上不見了）和送不出去（frame 已經不在）都回答「沒有元素」，和以前一樣。
+- **renderer 的捲動**：從指令所在的 frame 往上找每一層 iframe（`child_parent`），取代原本順著選擇器往下記的；iframe 的框用新的 `WebDriverQuery::Box`。只到這個 renderer 最外面那一層：別的網站的 iframe 本身不在頁面可見範圍時不會被捲進來（記在 `docs/limitations.md`，第 3 段的缺口）。
+- **測試**：新情境 `oopif-frame`（別的網站的 iframe 裡：找元素、讀文字、點兩下、捲到下面的元素）；`browser` 的 `navigation::query_element` 那一組（40 處查詢、8 處捲動）的輔助函式改成送 WebDriver 的指令，測試本身沒動；`shell` 的 `automation` 單元測試改成看執行器每次查詢先找 frame；`site_per_process::webdriver_works_in_a_frame_of_another_renderer` 的位置檢查照舊。
+- **mutation test**（`mutants-2.toml` 加 9 個，共 32 個）：9 個都抓到。
+- **整段做完跑過的**：`cargo test --workspace`（5743 個通過，2 個忽略）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`test.py scenarios`（108 個，0 失敗）；`test.py browser fuzz`（241222 次，沒有發現）；`test.py wdspec` 的 frame、點擊、滾輪那幾個目錄（236 項，0 個非預期）；`test.py wpt dom/events`（1069 項，0 個非預期：確認 WPT 的整條路沒壞）。

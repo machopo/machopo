@@ -50,10 +50,12 @@ pub(crate) struct AskedOf {
 
 /// A place on its way up the frames: the browser asked the renderer of
 /// the frame embedding it where the frame it is in is.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Placing {
-    /// The driver's command it answers.
+    /// The driver's command it answers, and the answer whose place this
+    /// is.
     pub(crate) request_id: u64,
+    pub(crate) value: WebDriverValue,
     pub(crate) placed: Placed,
     /// In the viewport of the frame asked about.
     pub(crate) place: RectF,
@@ -100,6 +102,8 @@ pub(crate) fn placed(command: &WebDriverCommand) -> Placed {
         WebDriverCommand::ElementScreenshotRect { .. } | WebDriverCommand::FrameViewport => {
             Placed::Rect
         }
+        // The element's box, if it has one, beside its text.
+        WebDriverCommand::Probe { .. } => Placed::Rect,
         _ => Placed::Nothing,
     }
 }
@@ -265,13 +269,18 @@ pub(crate) fn place_of(value: &WebDriverValue, placed: Placed) -> Option<RectF> 
     Some(RectF::new(x, y, width, height))
 }
 
-/// `rect` as the value `placed` says the command answers with.
-pub(crate) fn place_value(rect: RectF, placed: Placed) -> WebDriverValue {
-    let n = |v: f32| WebDriverValue::Number(f64::from(v));
-    let mut properties = vec![("x".to_owned(), n(rect.x)), ("y".to_owned(), n(rect.y))];
-    if placed == Placed::Rect {
-        properties.push(("width".to_owned(), n(rect.width)));
-        properties.push(("height".to_owned(), n(rect.height)));
+/// `value`, an answer with a place, with the place at `rect`'s origin: its
+/// other members (the size, an element's text) as they were.
+pub(crate) fn placed_at(value: WebDriverValue, rect: RectF) -> WebDriverValue {
+    let WebDriverValue::Object(mut properties) = value else {
+        return value;
+    };
+    for (name, value) in &mut properties {
+        match name.as_str() {
+            "x" => *value = WebDriverValue::Number(f64::from(rect.x)),
+            "y" => *value = WebDriverValue::Number(f64::from(rect.y)),
+            _ => {}
+        }
     }
     WebDriverValue::Object(properties)
 }

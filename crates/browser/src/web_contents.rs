@@ -6068,19 +6068,6 @@ impl WebContents {
         self.input_router.on_all_local_roots_gone(&mut host);
     }
 
-    /// Asks the renderer for the first element of the document shown that
-    /// matches `selector`, which it answers with
-    /// `RendererHostMsg::QueryElementResult` and the same `query_id`; only
-    /// with `RendererFlags::automation`. With `frames`, of the child frame
-    /// of the first iframe matching each in turn.
-    pub fn query_element(&self, query_id: u64, frames: &[String], selector: &str) {
-        self.main_handle().send(RendererMsg::QueryElement {
-            query_id,
-            frames: frames.to_vec(),
-            selector: selector.to_owned(),
-        });
-    }
-
     /// Hands WebDriver's `command` to the renderer the document of the
     /// frame `frame` is in (the frame's id, as `take_webdriver_replies`
     /// gives one; the main frame if none); only with
@@ -6173,6 +6160,7 @@ impl WebContents {
             match frame {
                 Ok(frame) => self.webdriver_place(
                     placing.request_id,
+                    placing.value,
                     placing.placed,
                     placing.place.offset(frame.x, frame.y),
                     asked.root,
@@ -6184,31 +6172,37 @@ impl WebContents {
         let result = result
             .clone()
             .and_then(|value| webdriver_router::value_out(&self.frame_tree, &asked, value));
-        match result
+        // The main frame's places are the tab's already.
+        let place = result
             .as_ref()
             .ok()
-            .filter(|_| asked.placed != Placed::Nothing)
-            .and_then(|value| webdriver_router::place_of(value, asked.placed))
-        {
-            Some(place) => self.webdriver_place(request_id, asked.placed, place, asked.root),
-            None => self.webdriver_replies.push((request_id, result)),
+            .filter(|_| {
+                asked.placed != Placed::Nothing && asked.root != self.frame_tree.root_local_token()
+            })
+            .and_then(|value| webdriver_router::place_of(value, asked.placed));
+        match (place, result) {
+            (Some(place), Ok(value)) => {
+                self.webdriver_place(request_id, value, asked.placed, place, asked.root);
+            }
+            (_, result) => self.webdriver_replies.push((request_id, result)),
         }
     }
 
-    /// `place`, in local root `root`'s viewport, is `request_id`'s answer
-    /// once in the tab's: there already for the main frame's; else the
-    /// renderer of the frame embedding `root`'s is asked where that frame
-    /// is, and the place goes on from its answer.
+    /// `value` is `request_id`'s answer once its place `place`, in local
+    /// root `root`'s viewport, is in the tab's: there for the main frame's;
+    /// else the renderer of the frame embedding `root`'s is asked where
+    /// that frame is, and the place goes on from its answer.
     fn webdriver_place(
         &mut self,
         request_id: u64,
+        value: WebDriverValue,
         placed: Placed,
         place: RectF,
         root: LocalFrameToken,
     ) {
         if root == self.frame_tree.root_local_token() {
             self.webdriver_replies
-                .push((request_id, Ok(webdriver_router::place_value(place, placed))));
+                .push((request_id, Ok(webdriver_router::placed_at(value, place))));
             return;
         }
         let Some((parent_root, proxy, host)) = self
@@ -6248,6 +6242,7 @@ impl WebContents {
             own_id,
             Placing {
                 request_id,
+                value,
                 placed,
                 place,
             },
@@ -6284,20 +6279,6 @@ impl WebContents {
             message,
             interrupt,
         });
-    }
-
-    /// Asks the renderer to scroll the first element of the document shown
-    /// that matches `selector` into view if its center is out of it, at its
-    /// next main frame (`DOM.scrollIntoViewIfNeeded`); a
-    /// `request_visual_state` after it is answered once that is drawn. Only
-    /// with `RendererFlags::automation`. With `frames`, of the child frame
-    /// of the first iframe matching each in turn.
-    pub fn scroll_into_view_if_needed(&self, frames: &[String], selector: &str) {
-        self.main_handle()
-            .send(RendererMsg::ScrollIntoViewIfNeeded {
-                frames: frames.to_vec(),
-                selector: selector.to_owned(),
-            });
     }
 
     /// Asks every live unthrottled local root in this tab to commit a frame
@@ -7480,7 +7461,6 @@ impl WebContents {
             // For the test harness, and for automated checks.
             RendererHostMsg::ReftestWaitEnded { .. }
             | RendererHostMsg::TestharnessResults { .. }
-            | RendererHostMsg::QueryElementResult { .. }
             | RendererHostMsg::DevToolsMessage { .. } => {}
             RendererHostMsg::WebDriverReply { request_id, result } => {
                 if let Some(sender_root) = self

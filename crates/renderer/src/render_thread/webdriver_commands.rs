@@ -23,7 +23,6 @@ use dom_api::{
     ElementLocator, FrameLayout, Probed, WebDriverAnswer, WebDriverQuery, WebDriverQueryError,
 };
 use gfx::{PointF, RectF};
-use protocol::renderer::{QueriedElement, RendererHostMsg};
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 
 use super::ActiveRoot;
@@ -247,6 +246,27 @@ impl ActiveRoot<'_> {
                     unreachable!("Viewport answers with a rect")
                 };
                 rect_value(rect.x, rect.y, rect.width, rect.height)
+            }
+            WebDriverCommand::Probe { selector } => {
+                match self.query(cx.frame, &WebDriverQuery::Probe(&selector))? {
+                    WebDriverAnswer::Probed(None) => WebDriverValue::Null,
+                    WebDriverAnswer::Probed(Some(probed)) => {
+                        let mut found =
+                            vec![("text".to_owned(), WebDriverValue::String(probed.text))];
+                        if let Some(rect) = probed.rect
+                            && let WebDriverValue::Object(place) =
+                                rect_value(rect.x, rect.y, rect.width, rect.height)
+                        {
+                            found.extend(place);
+                        }
+                        WebDriverValue::Object(found)
+                    }
+                    other => unreachable!("Probe answers with what it found, not {other:?}"),
+                }
+            }
+            WebDriverCommand::ScrollIntoViewIfNeeded { selector } => {
+                self.scroll_into_view_if_needed(cx, &selector);
+                WebDriverValue::Null
             }
             WebDriverCommand::RemoteFrameViewport { remote } => {
                 let no_frame = || error(ErrorKind::NoSuchFrame, format!("no frame {remote:?}"));
@@ -573,40 +593,40 @@ impl ActiveRoot<'_> {
         })
     }
 
-    /// `RendererMsg::QueryElement` for the DOM's document: its first
-    /// element matching `selector`, in the child frame `frames` pick
-    /// (`probe`), its rect in the top-level viewport and its text.
-    pub(super) fn run_query_element(&mut self, query_id: u64, frames: &[String], selector: &str) {
-        let element = self
-            .probe(frames, selector)
-            .map(|(_, probed)| QueriedElement {
-                rect: probed.rect,
-                text: probed.text,
-            });
-        let _ = self
-            .root
-            .to_browser
-            .send(RendererHostMsg::QueryElementResult { query_id, element });
-    }
-
-    /// `RendererMsg::ScrollIntoViewIfNeeded` for the DOM's document:
-    /// if the element's box's center is out of the top-level viewport, or
-    /// out of the box of an iframe around it (its frame's viewport hides
-    /// it), it is scrolled into view once next laid out, at the next main
-    /// frame: in its frame, then each iframe around it in the frame around
-    /// that, out to the top-level one.
-    pub(super) fn run_scroll_into_view_if_needed(&mut self, frames: &[String], selector: &str) {
-        let Some((
-            owners,
-            Probed {
-                element,
-                rect: Some(rect),
-                ..
-            },
-        )) = self.probe(frames, selector)
+    /// An automated check's scroll: if the box of the first element matching
+    /// `selector` in `cx`'s frame has its center out of the top-level
+    /// viewport, or out of the box of an iframe around it (its frame's
+    /// viewport hides it), it is scrolled into view once next laid out, at
+    /// the next main frame: in its frame, then each iframe around it in
+    /// the frame around that, out to the top-level one.
+    fn scroll_into_view_if_needed(&mut self, cx: Context, selector: &str) {
+        let Ok(WebDriverAnswer::Probed(Some(Probed {
+            element,
+            rect: Some(rect),
+            ..
+        }))) = self.query(cx.frame, &WebDriverQuery::Probe(selector))
         else {
             return;
         };
+        // The frames around it and their iframes (with the iframes' rects
+        // in the top-level viewport), the innermost first.
+        let mut owners: Vec<ProbedFrame> = Vec::new();
+        let mut frame = cx.frame;
+        while frame != cx.top {
+            let Some((parent, owner)) = self.child_parent(frame) else {
+                return;
+            };
+            let Some(engine) = self.engine.as_mut() else {
+                return;
+            };
+            let owner = engine.dom_mut().read(|cx| cx.node_id(owner.get(cx.gc)));
+            let shown = match self.query(parent, &WebDriverQuery::Box(owner)) {
+                Ok(WebDriverAnswer::Rect(rect)) => Some(rect),
+                _ => None,
+            };
+            owners.push((frame, owner, shown));
+            frame = parent;
+        }
         let Some((_, next)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
@@ -623,9 +643,9 @@ impl ActiveRoot<'_> {
         {
             return;
         }
-        // The element in its frame, then each iframe in the frame before.
+        // The element in its frame, then each iframe in the frame around.
         let mut target = element;
-        for &(frame, owner, _) in owners.iter().rev() {
+        for &(frame, owner, _) in &owners {
             if let Some(view) = next.view.child_mut(frame) {
                 view.scroll_into_view_after_layout(target);
             }
@@ -633,29 +653,6 @@ impl ActiveRoot<'_> {
         }
         next.view.scroll_into_view_after_layout(target);
         self.request_main_frame();
-    }
-
-    /// An automated check's element: the first matching `selector` in the
-    /// child frame of the first iframe matching each of `frames` in turn,
-    /// from the top-level frame; with those frames and their iframes (and
-    /// the iframes' rects in the top-level viewport), the outermost first.
-    fn probe(&mut self, frames: &[String], selector: &str) -> Option<(Vec<ProbedFrame>, Probed)> {
-        let mut frame = self.root.root_frame?;
-        let mut owners = Vec::with_capacity(frames.len());
-        for iframe in frames {
-            let WebDriverAnswer::Probed(Some(found)) =
-                self.query(frame, &WebDriverQuery::Probe(iframe)).ok()?
-            else {
-                return None;
-            };
-            let (_, next) = engine_frame(self.engine, self.root.root_frame)?;
-            frame = next.view.frame_owned_by(found.element)?;
-            owners.push((frame, found.element, found.rect));
-        }
-        match self.query(frame, &WebDriverQuery::Probe(selector)).ok()? {
-            WebDriverAnswer::Probed(found) => Some((owners, found?)),
-            other => unreachable!("Probe answers with what it found, not {other:?}"),
-        }
     }
 
     /// Answers scripts belonging to this local root that settled, deferring

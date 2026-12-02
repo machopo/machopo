@@ -170,6 +170,8 @@ Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame
 
 5. **WebDriver 的 frame 編號是 Browser 認得的那個代號，由 Browser 照 frame 把指令送到對的 renderer**（A，2026-12-02，第 2 段開始前）：編號是 `FrameTreeNode` 上的 `DevToolsFrameToken`（跟著 frame，不跟著 process：切進去之後 frame 導覽到別的網站還是同一個，規範要的；Chromium 的 frame id 也是它；第 4 段 DevTools 的 `targetId` 也用它）。Browser 用它在 frame tree 找到 frame 現在的 renderer 和 local root，指令送過去，回覆只認被問的那個 renderer 的。「frame 在哪個 renderer」只有 Browser 的 frame tree 這一份，誰知道就由誰送。不選編號加 renderer 的前綴（frame 的文件一換 process 舊編號就失效）。不選 chromedriver 的做法（每個別的 process 的 frame 一個 DevTools target，driver 對它開 session）：chromedriver 的指令是 driver 拼 CDP 做的，瀏覽器不認得 WebDriver，session 是它唯一的路；machopodriver 的指令是 Browser 和 renderer 原生認得的（`Machopo.*`），走 session 等於 driver 靠 target 的事件維護一份「frame 在哪」的副本，Browser 收到之後還是得用自己那份對回去，副本在 frame 換 process 的瞬間一定落後。Firefox 的 Marionette 是這裡選的形狀。代價：Browser 多一條 WebDriver 的路由，和第 4 段 session 的路由平行；兩條共用同一個查找（代號到 frame tree）。照慣例做的：座標由 Browser 加上那個 frame 在頁面裡的位置（第 1 段替下拉選單寫的換算）；元素參照照舊是發它的 renderer 的，文件換了 process 就是 `stale element reference`；`Element Send Keys` 先 focus 再照 `I2` 的路由；情境測試的指令走同一條路。
 
+6. **情境測試在頁面裡找元素改走 WebDriver 的指令**（B，2026-12-02）：`frame <selector>` 用「找元素」加 Switch To Frame 拿 frame id，`wait-text`、`click`、`scroll-to` 帶著 frame id，由第 5 項的路由送到對的 renderer、位置用同一套往上加。讀元素的位置和文字、捲進可見範圍加成兩個 renderer 原生做的 WebDriver 指令（情境也跑在 wasm 的文件上，那裡不執行 WebDriver 的 script）。`QueryElement` 和 `ScrollIntoViewIfNeeded` 這兩條訊息和「用選擇器一路往下進 frame」的程式拿掉：「在頁面裡找元素、進 frame」只剩一條路。不選照 WebDriver 的路由再做一份給 `QueryElement`（兩條平行的路，這一段只修到一條就是這樣來的）。不選先不做（之後幾段補的缺口要在視窗裡看得到）。情境執行器其餘的指令是視窗層的（對整個視窗的輸入、網址列、游標、視窗的截圖），不動。iframe 被換掉重建時執行器重新用選擇器找一次，保持現有情境的行為。
+
 路線圖已經定、這份照做的（[RFC 0135](../0135-oopif-roadmap/README.md) 的「已決定的事項」）：切換之後清掉舊的分支（第 4 條的後半）；`G3` 不擋 `T1`（第 6 條）。
 
 ## 待決定

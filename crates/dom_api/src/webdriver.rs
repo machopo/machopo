@@ -83,8 +83,12 @@ pub enum WebDriverQuery<'a> {
     /// Perform Actions' viewport: the frame's, where it is in the top-level
     /// one and its size.
     Viewport,
-    /// An automated check's (a scenario's `RendererMsg::QueryElement` and
-    /// `ScrollIntoViewIfNeeded`; DevTools' `DOM.querySelector` and
+    /// The union of the element's border boxes, laid out first, in the
+    /// top-level frame's viewport: an iframe's, for what it shows of the
+    /// frame in it.
+    Box(NodeId),
+    /// An automated check's (a scenario's element query and scroll into
+    /// view; DevTools' `DOM.querySelector` and
     /// `DOM.getBoxModel`): the document's first element matching a
     /// selector, its box in the top-level frame's viewport; none for a
     /// selector that doesn't parse.
@@ -255,6 +259,15 @@ pub fn answer<'gc>(
                 size.width,
                 size.height,
             )))
+        }
+        WebDriverQuery::Box(id) => {
+            let element = element(cx, document, id)?;
+            let rects = crate::geometry::client_rects_of(cx, element);
+            (!rects.is_empty())
+                .then(|| crate::geometry::bounding_rect(&rects))
+                .and_then(|rect| rect_in_top(cx, document, rect))
+                .map(WebDriverAnswer::Rect)
+                .ok_or(WebDriverQueryError::NotShown)
         }
         WebDriverQuery::Probe(selector) => {
             let found = crate::query::query_selector(cx, document, selector)

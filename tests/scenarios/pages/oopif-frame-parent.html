@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<!-- A page of a.test with a cross-site b.test iframe 300px down it, below
+     the window's first 200px of text, for `frame`, `wait-text`, `click`
+     and `scroll-to` picking in a frame of another renderer. -->
+<title>oopif frame parent</title>
+<style>
+  html, body { margin: 0 }
+  #top { height: 300px; margin: 0 }
+  #child-frame { display: block; width: 400px; height: 200px; border: 0; margin-left: 50px }
+</style>
+<p id="top">top</p>
+<iframe id="child-frame"></iframe>
+<script>
+  document.getElementById("child-frame").src =
+    "http://b.test:" + location.port + "/oopif-frame-child.html";
+</script>

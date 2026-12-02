@@ -667,10 +667,10 @@ pub const SHIFT: u8 = 8;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueryElement {
     pub selector: String,
-    /// The iframes, one in each child frame from the document shown,
-    /// whose document `selector` picks in.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub frames: Vec<String>,
+    /// The frame whose document `selector` picks in, by its id
+    /// (`Machopo.switchToFrame`'s); the page's own if none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

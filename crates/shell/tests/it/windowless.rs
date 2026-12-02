@@ -821,7 +821,7 @@ fn a_renderer_gone_fails_what_waits_for_it() {
     );
     let query = || QueryElement {
         selector: "#b".into(),
-        frames: Vec::new(),
+        frame: None,
     };
     // None of them answered: the renderer's messages aren't given to the
     // session.

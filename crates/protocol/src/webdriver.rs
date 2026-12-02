@@ -119,6 +119,21 @@ pub enum WebDriverCommand {
     /// page took it (a non-typeable control's value set to it); "unsupported
     /// operation" for a file input (machopo has no files).
     ElementSendKeys { element: String, text: String },
+    /// An automated check's (a scenario's; DevTools' `DOM.querySelector`
+    /// and `DOM.getBoxModel`): the frame's document's first element
+    /// matching `selector`, as `{text}` (its `textContent`) with `{x, y,
+    /// width, height}`, the union of its border boxes in the top-level
+    /// viewport (CSS px), if it has a box; `null` for none, or a selector
+    /// that doesn't parse. Runs no script of the page's.
+    Probe { selector: String },
+    /// An automated check's: if the first element matching `selector` has
+    /// a box whose center is out of the viewport, or out of an iframe
+    /// around it, it is scrolled into view at the next main frame, as a
+    /// link to `#fragment` does (DevTools' `DOM.scrollIntoViewIfNeeded`):
+    /// in its frame, then each iframe around it in the frame around that,
+    /// out to its renderer's top one. `null`: a `RequestVisualState` after
+    /// it is answered once the frame showing the scroll has gone to Viz.
+    ScrollIntoViewIfNeeded { selector: String },
     /// The browser's own, of the renderer a frame of another's is embedded
     /// in: `{x, y, width, height}`, where the viewport of the frame its
     /// proxy `remote` stands for is in this renderer's top one (CSS px),

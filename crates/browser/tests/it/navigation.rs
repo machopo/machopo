@@ -7200,21 +7200,109 @@ document.querySelector('base').setAttribute('href', '/later/');
 }
 
 mod query_element {
-    //! `QueryElement`, for automated checks of a browser window: which
-    //! element a selector picks, its text, and where it is in the viewport.
+    //! An automated check's element query (WebDriver's `Probe`), of a
+    //! browser window: which element a selector picks, its text, and where
+    //! it is in the viewport; and its scroll into view.
 
+    use base::AtomicSequenceNumber;
     use gfx::RectF;
     use protocol::input::{InputEvent, MouseButton};
-    use protocol::renderer::{CursorType, QueriedElement};
+    use protocol::renderer::CursorType;
+    use protocol::webdriver::{Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 
     use super::*;
+
+    /// What a probe found.
+    #[derive(Debug, Clone, PartialEq)]
+    struct QueriedElement {
+        /// `None` if it has no box.
+        rect: Option<RectF>,
+        text: String,
+    }
+
+    static REQUESTS: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
+
+    /// WebDriver's `command` in `frame`, and its answer.
+    fn webdriver(
+        web_contents: &mut TestTab,
+        host_rx: &Receiver<ContentsEvent>,
+        frame: Option<&str>,
+        command: WebDriverCommand,
+    ) -> Result<WebDriverValue, WebDriverError> {
+        let id = REQUESTS.get_next();
+        web_contents.webdriver(id, frame, command)?;
+        loop {
+            let msg = next_message(web_contents, host_rx, TIMEOUT).expect("renderer answers");
+            web_contents.on_renderer_message(&msg);
+            if let Some((_, result)) = web_contents
+                .take_webdriver_replies()
+                .into_iter()
+                .find(|(of, _)| *of == id)
+            {
+                return result;
+            }
+        }
+    }
+
+    /// The id of the child frame of the first iframe matching each of
+    /// `frames` in turn (none for the page's own); `Err` if one isn't there.
+    fn frame_id(
+        web_contents: &mut TestTab,
+        host_rx: &Receiver<ContentsEvent>,
+        frames: &[&str],
+    ) -> Result<Option<String>, ()> {
+        let mut frame: Option<String> = None;
+        for iframe in frames {
+            let found = webdriver(
+                web_contents,
+                host_rx,
+                frame.as_deref(),
+                WebDriverCommand::FindElements {
+                    using: Locator::Css,
+                    value: (*iframe).to_owned(),
+                    from: None,
+                },
+            );
+            let Ok(WebDriverValue::Array(found)) = found else {
+                return Err(());
+            };
+            let Some(WebDriverValue::Element(element)) = found.first() else {
+                return Err(());
+            };
+            let switched = webdriver(
+                web_contents,
+                host_rx,
+                frame.as_deref(),
+                WebDriverCommand::SwitchToFrame {
+                    index: None,
+                    element: Some(element.clone()),
+                },
+            );
+            let Ok(WebDriverValue::Frame(id)) = switched else {
+                return Err(());
+            };
+            frame = Some(id);
+        }
+        Ok(frame)
+    }
+
+    /// Asks for `selector`'s element of the page to be scrolled into view;
+    /// a visual state after it shows it.
+    fn scroll_to(web_contents: &mut TestTab, selector: &str) {
+        let command = WebDriverCommand::ScrollIntoViewIfNeeded {
+            selector: selector.to_owned(),
+        };
+        web_contents
+            .webdriver(REQUESTS.get_next(), None, command)
+            .expect("sent");
+    }
 
     fn wait_until_loaded(web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>) {
         let latest = web_contents.latest_navigation_id();
         loop {
             let msg = next_message(web_contents, host_rx, TIMEOUT).expect("renderer answers");
             web_contents.on_renderer_message(&msg);
-            if let RendererHostMsg::QueryElementResult { .. }
+            if let RendererHostMsg::WebDriverReply { .. }
             | RendererHostMsg::VisualStateReady { .. } = msg
             {
                 panic!("an answer to an automation request: {msg:?}");
@@ -7244,20 +7332,36 @@ mod query_element {
         frames: &[&str],
         selector: &str,
     ) -> Option<QueriedElement> {
-        let frames: Vec<String> = frames.iter().map(|f| f.to_string()).collect();
-        web_contents.query_element(query_id, &frames, selector);
-        loop {
-            let msg = next_message(web_contents, host_rx, TIMEOUT).expect("renderer answers");
-            web_contents.on_renderer_message(&msg);
-            if let RendererHostMsg::QueryElementResult {
-                query_id: id,
-                element,
-            } = msg
-            {
-                assert_eq!(id, query_id);
-                return element;
-            }
-        }
+        let _ = query_id;
+        let frame = frame_id(web_contents, host_rx, frames).ok()?;
+        let command = WebDriverCommand::Probe {
+            selector: selector.to_owned(),
+        };
+        let found = webdriver(web_contents, host_rx, frame.as_deref(), command).ok()?;
+        let WebDriverValue::Object(properties) = found else {
+            return None;
+        };
+        let get = |key: &str| {
+            properties.iter().find_map(|(name, value)| match value {
+                WebDriverValue::Number(n) if name == key => Some(*n as f32),
+                _ => None,
+            })
+        };
+        let text = properties.iter().find_map(|(name, value)| match value {
+            WebDriverValue::String(text) if name == "text" => Some(text.clone()),
+            _ => None,
+        });
+        Some(QueriedElement {
+            rect: (|| {
+                Some(RectF::new(
+                    get("x")?,
+                    get("y")?,
+                    get("width")?,
+                    get("height")?,
+                ))
+            })(),
+            text: text.unwrap_or_default(),
+        })
     }
 
     const PAGE: &str = "<!DOCTYPE html><style>html, body { margin: 0 }</style>\
@@ -7813,9 +7917,14 @@ mod query_element {
         let mut viz = DrivenViz::new(viz_rx, begin_frames);
         web_contents.navigate(server.url("/"));
         viz.until_loaded(&mut web_contents, &host_rx);
-        let frames = |frame: &str| vec![frame.to_owned()];
-        let mut scroll = |web_contents: &mut TestTab, frame: &str, selector, id| {
-            web_contents.scroll_into_view_if_needed(&frames(frame), selector);
+        let mut scroll = |web_contents: &mut TestTab, frame: &str, selector: &str, id| {
+            let frame = frame_id(web_contents, &host_rx, &[frame]).expect("the frame");
+            let command = WebDriverCommand::ScrollIntoViewIfNeeded {
+                selector: selector.to_owned(),
+            };
+            web_contents
+                .webdriver(REQUESTS.get_next(), frame.as_deref(), command)
+                .expect("sent");
             web_contents.request_visual_state(id);
             viz.run_until(web_contents, &host_rx, "the visual state", |_, msg| {
                 matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id)
@@ -8006,15 +8115,15 @@ mod query_element {
         viz.until_loaded(&mut web_contents, &host_rx);
         let ready = |id: u64| move |_: &DrivenViz, msg: Option<&RendererHostMsg>| matches!(msg, Some(RendererHostMsg::VisualStateReady { request_id, .. }) if *request_id == id);
 
-        web_contents.scroll_into_view_if_needed(&[], "#a");
-        web_contents.scroll_into_view_if_needed(&[], "#none");
+        scroll_to(&mut web_contents, "#a");
+        scroll_to(&mut web_contents, "#none");
         web_contents.request_visual_state(1);
         viz.run_until(&mut web_contents, &host_rx, "the visual state", ready(1));
         let a = query(&mut web_contents, &host_rx, 2, "#a").expect("found");
         assert_eq!(a.rect.map(|r| r.y), Some(20.0), "in view already");
 
         let frames = viz.frames.len();
-        web_contents.scroll_into_view_if_needed(&[], "#far");
+        scroll_to(&mut web_contents, "#far");
         web_contents.request_visual_state(3);
         viz.run_until(&mut web_contents, &host_rx, "the visual state", ready(3));
         assert!(viz.frames.len() > frames, "a frame shows the scroll");
@@ -8044,7 +8153,7 @@ mod query_element {
 
         let inner = query(&mut web_contents, &host_rx, 1, "#inner").expect("found");
         assert_eq!(inner.rect.map(|r| r.y), Some(300.0));
-        web_contents.scroll_into_view_if_needed(&[], "#inner");
+        scroll_to(&mut web_contents, "#inner");
         web_contents.request_visual_state(2);
         viz.run_until(&mut web_contents, &host_rx, "the visual state", ready(2));
         let inner = query(&mut web_contents, &host_rx, 3, "#inner").expect("found");
@@ -8052,7 +8161,7 @@ mod query_element {
 
         let right = query(&mut web_contents, &host_rx, 4, "#right").expect("found");
         assert_eq!(right.rect.map(|r| (r.x, r.y)), Some((600.0, 100.0)));
-        web_contents.scroll_into_view_if_needed(&[], "#right");
+        scroll_to(&mut web_contents, "#right");
         web_contents.request_visual_state(5);
         viz.run_until(&mut web_contents, &host_rx, "the visual state", ready(5));
         let right = query(&mut web_contents, &host_rx, 6, "#right").expect("found");
@@ -8076,7 +8185,7 @@ mod query_element {
         web_contents.navigate(server.url("/"));
         viz.until_loaded(&mut web_contents, &host_rx);
 
-        web_contents.scroll_into_view_if_needed(&[], "#far");
+        scroll_to(&mut web_contents, "#far");
         // A resize goes to the main thread after the request, and its main
         // frame would scroll too: once that is drawn, so would the scroll.
         let frames = viz.frames.len();
@@ -8123,8 +8232,11 @@ mod query_element {
         let (mut web_contents, host_rx) = tab_for(false);
         web_contents.navigate(server.url("/"));
         wait_until_loaded(&mut web_contents, &host_rx);
-        web_contents.query_element(1, &[], "#a");
-        web_contents.scroll_into_view_if_needed(&[], "#far");
+        let probe = WebDriverCommand::Probe {
+            selector: "#a".into(),
+        };
+        web_contents.webdriver(1, None, probe).expect("sent");
+        scroll_to(&mut web_contents, "#far");
         web_contents.navigate(server.url("/"));
         wait_until_loaded(&mut web_contents, &host_rx);
         web_contents.shutdown();

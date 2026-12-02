@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<!-- The b.test page oopif-frame-parent.html embeds: a button that counts
+     its clicks, and a line far down its own document. -->
+<title>oopif frame child</title>
+<style>
+  html, body { margin: 0 }
+  #count { display: block; width: 120px; height: 40px; margin: 20px }
+  #far { margin: 600px 0 0 }
+</style>
+<button id="count" onclick="this.textContent = 'clicked ' + (++n)">not clicked</button>
+<p id="far">far</p>
+<script>
+  let n = 0;
+  addEventListener("scroll", () => {
+    document.getElementById("far").textContent = "far scrolled";
+  });
+</script>

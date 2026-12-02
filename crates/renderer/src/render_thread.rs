@@ -2273,20 +2273,6 @@ impl RenderThread {
                     active.set_viewport();
                 }
             }
-            RendererMsg::QueryElement {
-                query_id,
-                frames,
-                selector,
-            } => {
-                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.query_element(query_id, &frames, &selector);
-                }
-            }
-            RendererMsg::ScrollIntoViewIfNeeded { frames, selector } => {
-                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.scroll_into_view_if_needed(&frames, &selector);
-                }
-            }
             RendererMsg::RequestVisualState { request_id } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.request_visual_state(request_id);
@@ -2788,22 +2774,6 @@ impl ActiveRoot<'_> {
             engine.set_page_visible(page, visible);
             self.request_next_frame_if_dom_changed();
         }
-    }
-
-    fn query_element(&mut self, query_id: u64, frames: &[String], selector: &str) {
-        if !self.thread.automation {
-            tracing::warn!("QueryElement without RendererFlags::automation; ignored");
-            return;
-        }
-        self.run_query_element(query_id, frames, selector);
-    }
-
-    fn scroll_into_view_if_needed(&mut self, frames: &[String], selector: &str) {
-        if !self.thread.automation {
-            tracing::warn!("ScrollIntoViewIfNeeded without RendererFlags::automation; ignored");
-            return;
-        }
-        self.run_scroll_into_view_if_needed(frames, selector);
     }
 
     fn request_visual_state(&mut self, request_id: u64) {

@@ -214,21 +214,40 @@ impl Window {
     fn out_of(&mut self, tab: TabId) -> String {
         static QUERIES: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
         let id = QUERIES.get_next();
+        let probe = protocol::webdriver::WebDriverCommand::Probe {
+            selector: "#out".into(),
+        };
         self.view
-            .contents(tab)
+            .contents_mut(tab)
             .unwrap()
-            .query_element(id, &[], "#out");
-        let mut text = String::new();
-        self.until_from(|from, msg| match msg {
-            RendererHostMsg::QueryElementResult { query_id, element }
-                if from == tab && *query_id == id =>
+            .webdriver(id, None, probe)
+            .expect("sent");
+        let mut text = None;
+        while text.is_none() {
+            self.until_from(|from, msg| {
+                from == tab && matches!(msg, RendererHostMsg::WebDriverReply { request_id, .. } if *request_id == id)
+            });
+            for (of, result) in self
+                .view
+                .contents_mut(tab)
+                .unwrap()
+                .take_webdriver_replies()
             {
-                text = element.as_ref().expect("#out").text.clone();
-                true
+                if of == id
+                    && let Ok(protocol::webdriver::WebDriverValue::Object(properties)) = result
+                {
+                    text = properties
+                        .into_iter()
+                        .find_map(|(name, value)| match value {
+                            protocol::webdriver::WebDriverValue::String(text) if name == "text" => {
+                                Some(text)
+                            }
+                            _ => None,
+                        });
+                }
             }
-            _ => false,
-        });
-        text
+        }
+        text.expect("#out")
     }
 
     /// Until `tab`'s `#out` says `expected`.

@@ -766,30 +766,6 @@ pub enum RendererMsg {
     /// `window_screen_rect`, in DIPs), which `outerWidth` and `outerHeight`
     /// answer for every frame of the tab.
     UpdateScreenRects { window_screen_rect: RectF },
-    /// With `RendererFlags::automation`: the first element of the document
-    /// shown that matches `selector`, answered with `QueryElementResult`
-    /// (DevTools' `DOM.querySelector` and `DOM.getBoxModel`). Ignored
-    /// otherwise, so no page can learn of it. With `frames`, of the child
-    /// frame of the first iframe matching each in turn (DevTools'
-    /// `DOM.describeNode` of an iframe's `contentDocument`); its box is
-    /// still in the viewport of the document shown.
-    QueryElement {
-        query_id: u64,
-        frames: Vec<String>,
-        selector: String,
-    },
-    /// With `RendererFlags::automation`: if the first element matching
-    /// `selector` has a box whose center is out of the viewport, scroll it
-    /// into view at the next main frame, as a link to `#fragment` does
-    /// (DevTools' `DOM.scrollIntoViewIfNeeded`, which ChromeDriver uses
-    /// before a click). Not answered: a `RequestVisualState` after it is
-    /// answered once the frame showing the scroll has gone to Viz. With
-    /// `frames`, of a child frame as `QueryElement`'s: it scrolls in its
-    /// frame, and so does each iframe around it, out to the document shown.
-    ScrollIntoViewIfNeeded {
-        frames: Vec<String>,
-        selector: String,
-    },
     /// Answer with `VisualStateReady` once a frame showing what the
     /// document has changed so far has gone to Viz (Chromium's
     /// `VisualStateRequest`: whoever in the browser asks, an automation's
@@ -808,7 +784,7 @@ pub enum RendererMsg {
     /// With `RendererFlags::automation`: WebDriver's work in a frame of the
     /// tab (`frame`, a frame id `WebDriverCommand::SwitchToFrame` gave; the
     /// top-level one if none), answered with `WebDriverReply` (a script
-    /// once it settles). Ignored otherwise, as `QueryElement` is.
+    /// once it settles). Ignored otherwise, so no page can learn of it.
     WebDriver {
         request_id: u64,
         frame: Option<String>,
@@ -1031,16 +1007,6 @@ pub enum RemoteHitTestResult {
         remote: crate::RemoteFrameToken,
         point: PointF,
     },
-}
-
-/// An element found by `RendererMsg::QueryElement`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QueriedElement {
-    /// The union of its border boxes as last laid out, in the viewport's
-    /// CSS px (as `getBoundingClientRect`); `None` if it has no box.
-    pub rect: Option<RectF>,
-    /// Its `textContent` now.
-    pub text: String,
 }
 
 /// What a renderer's navigation is (`BeginNavigation`).
@@ -1700,13 +1666,6 @@ pub enum RendererHostMsg {
     HitTestResult {
         request_id: u64,
         result: RemoteHitTestResult,
-    },
-    /// The answer to `RendererMsg::QueryElement`: `None` if no element
-    /// matched, there is no document, or `selector` isn't a valid selector
-    /// list.
-    QueryElementResult {
-        query_id: u64,
-        element: Option<QueriedElement>,
     },
     /// The answer to `RendererMsg::RequestIdleFrame`: the frame that went
     /// to Viz, if one did (its token, as an input's ack names its frame).

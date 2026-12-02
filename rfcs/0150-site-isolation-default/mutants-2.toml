@@ -19,7 +19,7 @@
 #   `webdriver_dropped`): the contents giving it back is tested; no driver
 #   test has a command on its way as the frame goes.
 timeout = 1500
-test = ["sh", "-c", "cargo test -q -p browser && timeout 900 cargo test -q -p shell --test it -- webdriver::frames_ webdriver::elements_are_clicked webdriver::actions_"]
+test = ["sh", "-c", "cargo test -q -p browser && timeout 900 cargo test -q -p shell --lib automation && timeout 900 cargo test -q -p shell --test it -- webdriver::frames_ webdriver::elements_are_clicked webdriver::actions_ automation_pipe:: windowless:: && timeout 600 python3 scripts/test.py scenarios oopif-frame frames"]
 
 [[mutant]]
 name = "a command for a frame goes to the page's renderer"
@@ -192,3 +192,82 @@ from = '''                if node == tree.root() {
                     Some(WebDriverValue::Window)'''
 to = '''                if false {
                     Some(WebDriverValue::Window)'''
+
+# The scenario's element query and scroll as WebDriver's commands.
+
+[[mutant]]
+name = "a probe's box in a frame stays in the frame's viewport"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''        WebDriverCommand::Probe { .. } => Placed::Rect,'''
+to = '''        WebDriverCommand::Probe { .. } => Placed::Nothing,'''
+
+[[mutant]]
+name = "a moved place loses where it went"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''            "y" => *value = WebDriverValue::Number(f64::from(rect.y)),'''
+to = '''            "y" => {}'''
+
+[[mutant]]
+name = "a probe says nothing of an element's box"
+file = "crates/renderer/src/render_thread/webdriver_commands.rs"
+from = '''                        if let Some(rect) = probed.rect
+                            && let WebDriverValue::Object(place) ='''
+to = '''                        if let Some(rect) = probed.rect.filter(|_| false)
+                            && let WebDriverValue::Object(place) ='''
+
+[[mutant]]
+name = "the scroll into view doesn't scroll the iframes around the element"
+file = "crates/renderer/src/render_thread/webdriver_commands.rs"
+from = '''            owners.push((frame, owner, shown));
+            frame = parent;'''
+to = '''            let _ = (owner, shown);
+            frame = parent;'''
+
+[[mutant]]
+name = "an element in view in a frame out of view isn't scrolled to"
+file = "crates/renderer/src/render_thread/webdriver_commands.rs"
+from = '''                .all(|&(_, _, iframe)| iframe.is_some_and(inside))'''
+to = '''                .all(|&(_, _, iframe)| iframe.is_none_or(|_| true))'''
+
+[[mutant]]
+name = "a scenario's query is of the page whatever frame it picked"
+file = "crates/shell/src/automation.rs"
+from = '''        let method = Method::MachopoQueryElement(QueryElement {
+            selector: selector.to_owned(),
+            frame,
+        });
+        let Some(value) = self.asked(method, &busy)? else {'''
+to = '''        let _ = frame;
+        let method = Method::MachopoQueryElement(QueryElement {
+            selector: selector.to_owned(),
+            frame: None,
+        });
+        let Some(value) = self.asked(method, &busy)? else {'''
+
+[[mutant]]
+name = "a scenario's query in a frame that isn't there is of the page"
+file = "crates/shell/src/automation.rs"
+from = '''        let Some(frame) = self.frame(&busy)? else {
+            return self.query_nothing(&busy);
+        };'''
+to = '''        let frame = self.frame(&busy)?.unwrap_or_default();'''
+
+[[mutant]]
+name = "the scroll's answer doesn't wait for the frame that shows it"
+file = "crates/shell/src/automation_session.rs"
+from = '''            self.scrolls.insert(state, (tab, reply));
+            contents.request_visual_state(state);
+            self.sent_to(contents, RendererRequest::VisualState(state));
+            return;'''
+to = '''            let _ = (contents, state);
+            reply.done();
+            return;'''
+
+[[mutant]]
+name = "any WebDriver method works without a session"
+file = "crates/shell/src/automation_session.rs"
+from = '''            None if matches!(
+                command.method,
+                Method::MachopoFindElements(_) | Method::MachopoSwitchToFrame(_)
+            ) =>'''
+to = '''            None if true =>'''
