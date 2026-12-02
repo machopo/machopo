@@ -40,11 +40,19 @@ tell('origin', self.origin == location.origin);
 const times = [];
 for (let i = 0; i < 2000; i++) times.push(performance.now());
 tell('fine', times.some((time) => Math.round(time * 1000) % 100 != 0));
-requestIdleCallback((deadline) => {{
+const checkIdle = (deadline) => {{
   const left = [];
   for (let i = 0; i < 2000; i++) left.push(deadline.timeRemaining());
+  // On a busy runner the idle period may already be nearly over (returning 0,
+  // a multiple of 100 µs regardless of resolution): wait for a period with
+  // time remaining so the loop samples across ticks.
+  if (left[0] < 1) {{
+    requestIdleCallback(checkIdle);
+    return;
+  }}
   tell('idle', left.some((time) => Math.round(time * 1000) % 100 != 0));
-}});
+}};
+requestIdleCallback(checkIdle);
 try {{
   Atomics.wait(new Int32Array(new WebAssembly.Memory({{initial: 1, maximum: 1, shared: true}}).buffer), 0, 0, 0);
   tell('wait', 'waited');

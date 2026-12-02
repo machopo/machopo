@@ -184,20 +184,23 @@ const state = () => [navigator.userActivation.hasBeenActive, navigator.userActiv
 const log = [];
 onmessage = e => {
   log.push(e.data + ': ' + state());
+  if (e.data == 'down') other.contentWindow.postMessage('consume', '*');
   if (e.data == 'consumed') testRunner.reportHarnessResults(log.join(' / '));
 };
 </script>"#;
-    // Each message after the task before it: what that task did has gone
-    // to the browser by then.
+    // Wait for the page to observe the activation from `down` before the child
+    // consumes it (`UpdateUserActivationState` runs on arrival while
+    // `PostMessageEvent` queues a DOM task, so consuming immediately can
+    // overtake `down`), then wait a task after `showPicker()` so the consume
+    // notification precedes `consumed`.
     let child = r#"<!DOCTYPE html>
 <select id=s><option>a</select>
 <script>
-onmousedown = () => {
-  parent.postMessage('down', '*');
-  setTimeout(() => {
-    s.showPicker();
-    setTimeout(() => parent.postMessage('consumed', '*'));
-  });
+onmousedown = () => parent.postMessage('down', '*');
+onmessage = e => {
+  if (e.data != 'consume') return;
+  s.showPicker();
+  setTimeout(() => parent.postMessage('consumed', '*'));
 };
 </script>"#;
     let server = TestServer::start(HashMap::from([

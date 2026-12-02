@@ -12,10 +12,10 @@ navigate pages/turned.html
 wait-loaded
 click #stall
 wait-busy
+capture first now
 # A second is far more than the compositor takes, and far less than the
 # 3 seconds the main thread is busy for.
 timeout 1
-capture first now
 wheel-at 351 285 0 50
 expect-differs first
 timeout 10

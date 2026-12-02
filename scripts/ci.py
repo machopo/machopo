@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -195,11 +196,16 @@ def third_party_pins() -> dict[str, Pin]:
 
 # What a folder downloaded from an archive holds of the commit it is of.
 ARCHIVE_REV = ".machopo-rev"
-# gitiles' tarballs now and then come back cut short (seen on CI's
-# runners, where another job's download of the same one was whole): an
-# archive is downloaded again, a few seconds apart, before giving up.
-ARCHIVE_ATTEMPTS = 3
+# gitiles' tarballs now and then come back cut short or fail with HTTP 503 /
+# 429 when several CI jobs fetch the same archive at once: retry with
+# exponential backoff and jitter so parallel jobs spread out.
+ARCHIVE_ATTEMPTS = 5
 ARCHIVE_RETRY_SECONDS = 5
+
+
+def archive_retry_delay(attempt: int) -> float:
+    base = ARCHIVE_RETRY_SECONDS * (2 ** (attempt - 1))
+    return base * random.uniform(0.5, 1.5)
 
 
 def sync_archive(name: str, path: Path, pin: Pin) -> list[str]:
@@ -239,8 +245,9 @@ def sync_archive(name: str, path: Path, pin: Pin) -> list[str]:
             break
         except urllib.error.HTTPError as error:
             # Asked for what isn't there (a wrong `rev` or folder):
-            # asking again wouldn't change the answer.
-            if error.code < 500:
+            # asking again wouldn't change the answer. Rate-limit (429)
+            # and server errors (5xx) are transient.
+            if error.code < 500 and error.code != 429:
                 return [f"{name}: couldn't download {url}: {error}"]
             failure: Exception = error
         except (OSError, EOFError, tarfile.TarError, http.client.HTTPException, zlib.error) as error:
@@ -248,8 +255,9 @@ def sync_archive(name: str, path: Path, pin: Pin) -> list[str]:
         shutil.rmtree(fresh, ignore_errors=True)
         if attempt == ARCHIVE_ATTEMPTS:
             return [f"{name}: couldn't download {url} in {attempt} tries: {failure}"]
-        print(f"{name}: download {attempt} of {ARCHIVE_ATTEMPTS} failed ({failure}); trying again in {ARCHIVE_RETRY_SECONDS}s")
-        time.sleep(ARCHIVE_RETRY_SECONDS)
+        delay = archive_retry_delay(attempt)
+        print(f"{name}: download {attempt} of {ARCHIVE_ATTEMPTS} failed ({failure}); trying again in {delay:.1f}s")
+        time.sleep(delay)
     (fresh / ARCHIVE_REV).write_text(pin.ref + "\n", encoding="utf-8", newline="\n")
     if path.exists():
         shutil.rmtree(path)

@@ -15,8 +15,10 @@ import io
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -226,6 +228,96 @@ class Commands(unittest.TestCase):
             code, out = self.run_command(ci.cmd_third_party)
         self.assertEqual(code, 1)
         self.assertIn("ci.py patches fork", out)
+
+
+def make_tar_gz(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class FakeResponse:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def __enter__(self) -> FakeResponse:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._data
+
+
+class SyncArchive(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(scratch.cleanup)
+        self.dest = Path(scratch.name) / "blink_perf"
+        self.pin = ci.Pin("https://example.test/repo", "a" * 40, archive="dir")
+
+    def http_error(self, code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("https://example.test", code, "err", {}, None)
+
+    def test_retries_503_and_429_with_exponential_backoff_and_jitter(self) -> None:
+        archive = make_tar_gz({"hello.txt": b"ok\n"})
+        responses = [
+            self.http_error(503),
+            self.http_error(429),
+            self.http_error(503),
+            FakeResponse(archive),
+        ]
+        sleeps: list[float] = []
+        out = io.StringIO()
+        with (
+            mock.patch.object(ci.urllib.request, "urlopen", side_effect=responses),
+            mock.patch.object(ci.random, "uniform", side_effect=[0.6, 1.2, 0.8]),
+            mock.patch.object(ci.time, "sleep", side_effect=sleeps.append),
+            contextlib.redirect_stdout(out),
+        ):
+            problems = ci.sync_archive("blink_perf", self.dest, self.pin)
+        self.assertEqual(problems, [])
+        self.assertEqual((self.dest / "hello.txt").read_bytes(), b"ok\n")
+        self.assertEqual((self.dest / ci.ARCHIVE_REV).read_text(encoding="utf-8"), self.pin.ref + "\n")
+        base = ci.ARCHIVE_RETRY_SECONDS
+        self.assertEqual(sleeps, [base * 0.6, base * 2 * 1.2, base * 4 * 0.8])
+
+    def test_does_not_retry_404(self) -> None:
+        sleeps: list[float] = []
+        out = io.StringIO()
+        with (
+            mock.patch.object(ci.urllib.request, "urlopen", side_effect=self.http_error(404)),
+            mock.patch.object(ci.time, "sleep", side_effect=sleeps.append),
+            contextlib.redirect_stdout(out),
+        ):
+            problems = ci.sync_archive("blink_perf", self.dest, self.pin)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("404", problems[0])
+        self.assertEqual(sleeps, [])
+
+    def test_gives_up_after_archive_attempts(self) -> None:
+        sleeps: list[float] = []
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                ci.urllib.request,
+                "urlopen",
+                side_effect=[self.http_error(503) for _ in range(ci.ARCHIVE_ATTEMPTS)],
+            ),
+            mock.patch.object(ci.random, "uniform", return_value=1.0),
+            mock.patch.object(ci.time, "sleep", side_effect=sleeps.append),
+            contextlib.redirect_stdout(out),
+        ):
+            problems = ci.sync_archive("blink_perf", self.dest, self.pin)
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"in {ci.ARCHIVE_ATTEMPTS} tries", problems[0])
+        expected = [ci.ARCHIVE_RETRY_SECONDS * (2**i) for i in range(ci.ARCHIVE_ATTEMPTS - 1)]
+        self.assertEqual(sleeps, expected)
 
 
 if __name__ == "__main__":
