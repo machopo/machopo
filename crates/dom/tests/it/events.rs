@@ -38,7 +38,8 @@ fn an_event_has_its_type_flags_and_time() {
         assert_eq!(cx.event_type(made), cx.event_type(again));
         assert_ne!(cx.event_type(made), cx.event_type(event));
     });
-    // Times count from the DOM's making, in milliseconds.
+    // Times count from the DOM's making, in milliseconds, coarsened to 100 µs
+    // ticks: each timestamp and the origin can move by at most one 0.1 ms tick.
     std::thread::sleep(std::time::Duration::from_millis(2));
     let first = dom.mutate(|cx| {
         cx.event_time_stamp(cx.create_event(dom::names::intern("a"), EventFlags::default(), None))
@@ -47,8 +48,8 @@ fn an_event_has_its_type_flags_and_time() {
     let later = dom.mutate(|cx| {
         cx.event_time_stamp(cx.create_event(dom::names::intern("b"), EventFlags::default(), None))
     });
-    assert!(first >= 2.0, "{first}");
-    assert!(later >= first + 2.0, "{first} then {later}");
+    assert!(first >= 1.89, "{first}");
+    assert!(later >= first + 1.89, "{first} then {later}");
 }
 
 /// Each object has its own wrapper edge, and a root keeps it, of its

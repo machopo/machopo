@@ -30,8 +30,8 @@ pub struct Event {
     /// `AtomicString`s: equal types are one string.
     event_type: Cell<NameId>,
     /// When it was made, in milliseconds since its relevant global's time
-    /// origin (the DOM's start with none), at full precision: `timeStamp`
-    /// coarsens it.
+    /// origin (the DOM's start with none), coarsened on the DOM's clock at
+    /// creation (`time_clamper::coarsen_in`).
     time_stamp: Cell<f64>,
     /// Its flags (`BUBBLES` and the others), and its phase.
     flags: Cell<u16>,
@@ -198,9 +198,6 @@ const PHASE_MASK: u16 = 0b11 << PHASE_SHIFT;
 /// DOM's "initialized flag": unset only for `createEvent`'s events, until
 /// an `init*Event` (a dispatch of one is an `InvalidStateError`).
 const INITIALIZED: u16 = 1 << 11;
-/// Its relevant global's realm had the cross-origin isolated capability as
-/// it was made: its `timeStamp`'s resolution.
-const CROSS_ORIGIN_ISOLATED: u16 = 1 << 12;
 
 /// `Listener::type_and_flags`: its type below, its flags above.
 const LISTENER_TYPE: u32 = (1 << names::NAME_BITS) - 1;
@@ -1033,20 +1030,18 @@ impl<'gc> Cx<'_, 'gc> {
         flags: EventFlags,
         context: Option<Gc<'gc, crate::ExecutionContext>>,
     ) -> Gc<'gc, Event> {
+        let time_stamp = match context {
+            Some(context) => {
+                crate::time_clamper::coarsen_in(self, context, self.now_in(Some(context)))
+            }
+            None => crate::time_clamper::coarsen_since(0.0, self.now_in(None), false),
+        };
         self.gc.alloc_in(
             &sites::OTHER,
             EventInit {
                 event_type: Cell::new(event_type),
-                time_stamp: Cell::new(self.now_in(context)),
-                flags: Cell::new(
-                    flag_bits(flags)
-                        | INITIALIZED
-                        | if context.is_some_and(|context| context.cross_origin_isolated.get()) {
-                            CROSS_ORIGIN_ISOLATED
-                        } else {
-                            0
-                        },
-                ),
+                time_stamp: Cell::new(time_stamp),
+                flags: Cell::new(flag_bits(flags) | INITIALIZED),
                 target: None,
                 current_target: None,
                 path: None,
@@ -1504,15 +1499,10 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// When `event` was made, in milliseconds since its relevant global's
-    /// time origin (the DOM's start with none), at full precision.
+    /// time origin (the DOM's start with none), coarsened on the DOM's clock
+    /// (`time_clamper::coarsen_in`).
     pub fn event_time_stamp(&self, event: Gc<'gc, Event>) -> f64 {
         event.time_stamp.get()
-    }
-
-    /// Whether `event`'s relevant global's realm had the cross-origin
-    /// isolated capability as it was made: its `timeStamp`'s resolution.
-    pub fn event_cross_origin_isolated(&self, event: Gc<'gc, Event>) -> bool {
-        event.flags.get() & CROSS_ORIGIN_ISOLATED != 0
     }
 
     /// `target`, made by `new EventTarget()`, of `context`'s script.

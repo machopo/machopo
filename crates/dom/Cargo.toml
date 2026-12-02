@@ -20,6 +20,8 @@ canvas.workspace = true
 # A `srcset` density's natural size, rounded (`image`).
 base.workspace = true
 elise.workspace = true
+# Per-process jitter secret for `TimeClamper` (`time_clamper`).
+getrandom.workspace = true
 # The navigation timing's milestones in machopo's trace, as Chrome's
 # `blink.user_timing` (`performance`).
 tracing.workspace = true

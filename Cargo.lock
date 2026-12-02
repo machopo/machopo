@@ -1193,6 +1193,7 @@ dependencies = [
  "computed_style",
  "css",
  "elise",
+ "getrandom 0.3.4",
  "gfx",
  "icu_properties",
  "rustc-hash 2.1.3",

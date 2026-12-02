@@ -128,7 +128,7 @@ mod svg;
 mod svg_geometry;
 mod table;
 mod text_control;
-mod time_clamper;
+pub(crate) use dom::time_clamper;
 mod timer;
 mod token_list;
 mod traversal;

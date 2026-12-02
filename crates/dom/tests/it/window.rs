@@ -86,7 +86,11 @@ fn times_count_from_a_windows_time_origin() {
     });
     assert!(origin >= 3.0, "{origin}");
     assert!(since_window < since_dom && since_dom - since_window >= origin - 0.001);
-    assert!(event_time >= 0.0 && event_time <= since_window + 0.001);
+    assert!(
+        event_time >= 0.0
+            && event_time <= dom::time_clamper::coarsen_since(origin, since_window, false),
+        "{event_time} vs {since_window}"
+    );
 }
 
 /// A window is an event target of its own: its listeners, read back from

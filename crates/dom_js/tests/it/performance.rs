@@ -238,3 +238,51 @@ fn the_navigation_entry_and_the_legacy_timing() {
         "navigation true true true true 1 0 0 true 1 0 1 3"
     );
 }
+
+/// `Event.timeStamp` is coarsened against the same clamped time origin as
+/// `performance.now()`: whatever the window's time origin offset modulo 100 µs,
+/// `before <= event.timeStamp <= after` holds monotonically.
+#[test]
+fn event_time_stamp_is_monotonic_with_performance_now() {
+    use std::time::{Duration, Instant};
+
+    use dom_api::{ClassicScript, EngineSettings};
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    for shift in (0..100).step_by(5) {
+        let started = Instant::now()
+            .checked_sub(Duration::from_micros(500_000 + shift))
+            .expect("a monotonic clock past half a second");
+        drop(
+            engine
+                .create_window(top, "https://example.test/", started)
+                .expect("a window"),
+        );
+        engine.run_classic_script(
+            top,
+            &ClassicScript {
+                source: "let bad = null; \
+                         for (let i = 0; i < 400; i++) { \
+                           const before = performance.now(); \
+                           const e = new Event('x'); \
+                           const after = performance.now(); \
+                           if (e.timeStamp < before || e.timeStamp > after) { \
+                             bad = `${before} <= ${e.timeStamp} <= ${after}`; \
+                             break; \
+                           } \
+                         } \
+                         testRunner.reportHarnessResults(bad ?? 'ok');",
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+            },
+        );
+        assert_eq!(
+            engine.take_harness_results().as_deref(),
+            Some("ok"),
+            "shift {shift} us"
+        );
+    }
+}

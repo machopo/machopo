@@ -11,8 +11,9 @@ use std::num::NonZeroU64;
 use std::sync::OnceLock;
 
 use base::numerics::saturated_cast;
-use dom::ExecutionContext;
 use elise::Gc;
+
+use crate::{Cx, ExecutionContext};
 
 const FINE_RESOLUTION_MICROSECONDS: NonZeroU64 = NonZeroU64::new(5).expect("not zero");
 const COARSE_RESOLUTION_MICROSECONDS: NonZeroU64 = NonZeroU64::new(100).expect("not zero");
@@ -61,7 +62,7 @@ fn resolution(cross_origin_isolated: bool) -> NonZeroU64 {
 
 /// `ms`, a time left (none below 0), down to a multiple of the resolution
 /// in whole microseconds, without the jitter: never more than what is left.
-pub(crate) fn floor_remaining(ms: f64, cross_origin_isolated: bool) -> f64 {
+pub fn floor_remaining(ms: f64, cross_origin_isolated: bool) -> f64 {
     let microseconds: u64 = saturated_cast(ms * 1000.0);
     let resolution = resolution(cross_origin_isolated);
     // The remainder is at most `microseconds`.
@@ -106,8 +107,8 @@ fn milliseconds(microseconds: i64) -> f64 {
 /// resolution time"): the time and the time origin each clamped on the
 /// DOM's clock, one taken from the other (Blink's `Performance::
 /// MonotonicTimeToDOMHighResTimeStamp`).
-pub(crate) fn coarsen_in<'gc>(
-    cx: &dom::Cx<'_, 'gc>,
+pub fn coarsen_in<'gc>(
+    cx: &Cx<'_, 'gc>,
     context: Gc<'gc, ExecutionContext>,
     since_origin: f64,
 ) -> f64 {

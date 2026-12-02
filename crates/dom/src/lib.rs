@@ -105,6 +105,7 @@ mod svg_use;
 mod task_tokens;
 mod tasks;
 mod text_control;
+pub mod time_clamper;
 mod traversal;
 mod tree;
 mod ua_shadow;

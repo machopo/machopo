@@ -356,15 +356,11 @@ pub(crate) fn init_custom_event<'gc, O: crate::OpFront>(
 }
 
 /// `timeStamp`: when it was made, relative to its relevant global's time
-/// origin, clamped for that realm (`time_clamper`). Blink clamps it and
-/// its realm's time origin each on the monotonic clock; an event keeps no
-/// more than its realm's capability, so this clamps the time since the
-/// origin: as fine, as jittered, never running back.
+/// origin, already coarsened on the DOM's clock at creation
+/// (`dom::time_clamper::coarsen_in`): monotonic with `performance.now()`
+/// across every time origin without adding a field to `dom::Event`.
 pub(crate) fn time_stamp<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(crate::time_clamper::clamp_time(
-        cx.event_time_stamp(this),
-        cx.event_cross_origin_isolated(this),
-    ))
+    Ok(cx.event_time_stamp(this))
 }
 
 /// An `ErrorEvent`'s data, which its `this` has (the front end's checks).
