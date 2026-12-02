@@ -306,7 +306,6 @@ impl<M: Memory> Pool<M> {
         Some(*number)
     }
 
-    /// The memory of a region of this pool.
     /// `put`, of the first `len` bytes of `source`, a region the peer of
     /// another channel writes: copied from the one mapping to the other,
     /// with no stop in memory of this process's own between. `None` when
@@ -330,6 +329,7 @@ impl<M: Memory> Pool<M> {
         Some(*number)
     }
 
+    /// The memory of a region of this pool.
     pub fn memory(&self, number: u32) -> Option<&M> {
         Some(&self.regions.get(self.index(number)?)?.1)
     }

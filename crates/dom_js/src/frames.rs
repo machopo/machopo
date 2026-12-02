@@ -2361,6 +2361,11 @@ pub(crate) fn swap_local_to_remote(
             frame.context.clone(),
         )
     };
+    // What the realm's script finds by name stays its own window's, as
+    // when its frame navigates on within the process: a function of the
+    // document that left still finds that document's elements.
+    let leaving = v8::Local::new(scope.scope(), &context);
+    crate::window_properties::detached(scope, leaving);
     // Its browsing context's global proxy, which stays its window's as the
     // document goes to another process (HTML's `WindowProxy`; Blink's
     // `LocalFrame::Swap` hands the global proxies on to the `RemoteFrame`).

@@ -6614,6 +6614,73 @@ fn oopif_message_channel_multi_process() {
     run_oopif_message_channel(multi_process());
 }
 
+/// A function of a document whose frame went to another process still
+/// finds that document's elements by name (HTML's: a `Window`'s named
+/// objects are its associated `Document`'s), in a child frame and in a
+/// window opened; the window the frame has now gives its names to nobody
+/// of another origin.
+fn run_oopif_a_function_of_a_document_that_left_finds_its_own_named_elements(
+    launcher: RendererLauncher,
+) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} \
+                     const frame = document.createElement('iframe'); frame.src = '/named'; \
+                     frame.onload = () => {{ const f = frame.contentWindow.f, was = f(); \
+                       frame.onload = () => say('frame', [f() === was, was.localName, \
+                         refused(() => frame.contentWindow.abc)].join()); \
+                       frame.src = other('b.test') + '/else'; }}; \
+                     document.documentElement.appendChild(frame); \
+                     const w = open('/named', 'pop'); \
+                     w.onload = () => {{ const g = w.f, had = g(); \
+                       addEventListener('message', e => {{ if (e.data === 'popup') \
+                         say('popup', [g() === had, had.localName].join()); }}); \
+                       w.location = other('b.test') + '/else'; }};</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/named",
+            Route::ok(
+                "text/html",
+                "<!doctype html><script>function f() { return abc }</script><div id=abc></div>",
+            ),
+        ),
+        (
+            "/else",
+            Route::ok(
+                "text/html",
+                "<!doctype html><span id=abc></span><script>\
+                 if (opener) opener.postMessage('popup', '*');</script>",
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "frame").is_some() && reported(&srv, "popup").is_some());
+    assert_eq!(
+        reported(&srv, "frame").as_deref(),
+        Some("true%2Cdiv%2CSecurityError")
+    );
+    assert_eq!(reported(&srv, "popup").as_deref(), Some("true%2Cdiv"));
+    h.shutdown();
+}
+
+#[test]
+fn oopif_a_function_of_a_document_that_left_finds_its_own_named_elements_in_process() {
+    run_oopif_a_function_of_a_document_that_left_finds_its_own_named_elements(in_process());
+}
+
+#[test]
+fn oopif_a_function_of_a_document_that_left_finds_its_own_named_elements_multi_process() {
+    run_oopif_a_function_of_a_document_that_left_finds_its_own_named_elements(multi_process());
+}
+
 /// Script that makes `make(n, salt)` bytes and `sum`s bytes, as
 /// `bytes_sum` does here.
 const BYTES: &str = "const make = (n, salt) => { const b = new Uint8Array(n); \

@@ -42,7 +42,7 @@ pub(crate) enum Action {
     /// The renderer asked what it may not: it is ended.
     Bad(RendererId),
     /// The renderer's messages filled a pipe nobody reads, which is
-    /// closed: its console is told.
+    /// closed: the browser's log says so.
     OverLimit(RendererId),
 }
 

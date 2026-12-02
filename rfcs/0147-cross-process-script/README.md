@@ -1,7 +1,7 @@
 # RFC 0147：跨 process 的 script 和生命週期（遠端 window、`postMessage`、`MessagePort`、`load` 接力）
 
 - 開始日期：2026-12-01
-- 狀態：🚧 已排程：2026-12-01
+- 狀態：✅ 已完成：2026-12-02
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 
@@ -11,7 +11,7 @@
 
 讓 script 碰得到在別的 process 的 window：遠端的 `<iframe>` 的 `contentWindow`、`parent`、`top`、`frames[i]`、`length`、具名查找，和跨網站彈出視窗的 `opener`，都是一個遠端 window 的代理（Blink 的 `RemoteDOMWindow` 和 `RemoteWindowProxy`），只給 HTML 允許跨源的那幾個成員。`postMessage` 經過 Browser 送到對方的 process；`location` 的設定、`close()`、`focus()` 也經過 Browser。`MessagePort` 可以跨 renderer。父頁面的 `load` 等遠端的子 frame，`<iframe>` 的 `load` 事件由 Browser 接力。
 
-遠端 window 用 V8 的 remote context（rusty_v8 的 fork 再綁兩個 API，「已決定的事項」第 2 條）。Browser 把每棵樹的每個 frame 在樹裡的每個 process 都建 proxy（Chromium 的做法，第 3 條）。`postMessage` 走 Browser 的 UI thread，來源的 origin 由 renderer 帶、Browser 用 process 的鎖驗（第 4 條）。`MessagePort` 走 Browser 的 IO thread 上的 router（第 5 條）。`load` 照 Chromium 把「正在載入」複製到 proxy，沒有逾時（第 6 條）。全部放在 `--site-per-process` 後面（第 7 條）。
+遠端 window 用 V8 的 remote context（rusty_v8 的 fork 再綁兩個 API，「已決定的事項」第 2 條）。Browser 把每棵樹的每個 frame 在樹裡的每個 process 都建 proxy（Chromium 的做法，第 3 條）。`postMessage` 走 Browser 的 UI thread，來源的 origin 由 renderer 帶、Browser 用 process 的鎖驗（第 4 條）。`MessagePort` 走 Browser 的 IO thread 上的 router（第 5 條），大的內容寫在兩個 renderer 共用的記憶體裡，Browser 只轉編號（第 26 條）。`load` 照 Chromium 把「正在載入」複製到 proxy，沒有逾時（第 6 條）。跨網站的 iframe 那一半在 `--site-per-process` 後面（第 7 條）；彈出視窗的 `opener` 在預設模式也通（第 19 條）。
 
 ## 動機
 
@@ -51,7 +51,7 @@
 
 ## 設計概要
 
-給網頁的作者（`--site-per-process` 下；預設模式見「已決定的事項」第 7 條）：
+給網頁的作者（iframe 的幾條在 `--site-per-process` 下；彈出視窗的那一條預設模式也成立，「已決定的事項」第 7、19 條）：
 
 - `a.example` 的頁面嵌了 `b.example` 的 `<iframe>`：`iframe.contentWindow` 是一個 window，`frames.length` 算得到它；`iframe.contentWindow.postMessage(data, "https://b.example")` 送得到，iframe 裡的 `event.source` 是嵌它的頁面的 window、`event.origin` 是 `https://a.example`，`event.source.postMessage(…)` 回得來。iframe 裡 `top !== self`、`parent.postMessage(…)` 都對。
 - 這些 window 只能做跨源允許的事（`postMessage`、`location.href = …`、`location.replace()`、`close()`、`focus()`、`closed`、`frames`、`length`、`parent`、`top`、`opener`），讀 `contentWindow.document` 丟 `SecurityError`，和現在同一個 process 裡跨源的 window 一樣。
@@ -68,7 +68,7 @@
 
 ## 詳細設計
 
-每一塊的現況（檔案和行號）、Chromium 的對應、訊息的欄位和沒選的做法在 `details.md`。下面每一節照「已決定的事項」寫。
+開工前每一塊的狀況、Chromium 的對應、訊息的欄位和沒選的做法在 `details.md`，各段實際做成的樣子也在那裡（「第 N 段的設計」）。下面每一節是最後的設計。
 
 ### 遠端 window（renderer）
 
@@ -95,24 +95,26 @@ renderer → Browser → renderer，兩則訊息（Chromium 的 `RemoteFrameHost
 - 送的一方照舊先序列化、檢查 transfer list；對遠端 window 記下來源的 window 和它當下的 origin，排一個 task，在那個 task 裡送出 `RouteMessageEvent { source: Option<LocalFrameToken>, source_origin, target: RemoteFrameToken, target_origin, message }`（從送的那個 local root 的通道；來源的 frame 那時已經不在的話 `source` 是沒有）。
 - Browser（UI thread）：核對送的 renderer 真的有 `target` 這個 proxy、來源的 frame 是它的；來源的 origin 是 renderer 在 `postMessage` 被呼叫的當下記下的，Browser 用送的 process 的鎖驗（`site_info::allows_origin`，Chromium 的 `HostsOrigin`），不過是 bad message；來源的 frame 已經不在時照送、`source` 是沒有；來源和目標不在同一個 `BrowsingInstance` 的丟掉；目標是來源的子孫時先把還沒送的大小送給它；`target_origin` 有指定而對方現在的 origin 不合時在這裡就丟掉（不把訊息送進不該看到它的 process），對方的 renderer 再比一次；確保對方的 process 有來源的 proxy；送 `PostMessageEvent { source: Option<RemoteFrameToken>, source_origin, target_origin, message }` 給對方的 local root。
 - 收的一方排進那個 window 的 posted message 佇列，`source` 是來源的 `RemoteWindow`。同一對來源和目標的訊息順序不變（同一條通道、Browser 照收到的順序轉）。
-- 訊息的內容：V8 的 bytes（`BigBuffer`，大的走共用記憶體）；transfer 的 `ArrayBuffer` 的內容跟著訊息複製過去（原本的照舊 detach）；`SharedArrayBuffer` 過不去，訊息帶著「鎖在送出端的 agent cluster」，收的一方是 `messageerror`；`MessagePort` 見下一節。超過通道上限的訊息在送的一方丟 `DataCloneError`。
+- 訊息的內容：V8 的 bytes（`protocol::RelayBuffer`：大的在共用記憶體裡，Browser 解碼時不複製出來，轉給對方時從送的 renderer 的那一塊複製到收的 renderer 的那一塊，一次；第 27 條）；transfer 的 `ArrayBuffer` 的內容跟著訊息複製過去（原本的照舊 detach）；`SharedArrayBuffer` 過不去，訊息帶著「鎖在送出端的 agent cluster」，收的一方是 `messageerror`；`MessagePort` 見下一節。超過通道上限的訊息在送的一方丟 `DataCloneError`。
 
 ### 跨 renderer 的 `MessagePort`
 
-Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router」）：
+Browser 的 IO thread 上一個 port 的 router（`browser::port_router`；實際的訊息和狀態在 `details.md` 的「第 5a 段的設計」「第 5b 段的設計」，草案在「port router」）：
 
 - 兩端都在同一個 renderer 的 pipe 照舊（共用記憶體，不經過 Browser）。
-- port 要離開它的 process 時（放在送給遠端 window 的訊息的 transfer list）：renderer 把那一端「匯出」：向 Browser 登記一個 128-bit 的 port id，把那一端還沒收的訊息交給 router；留在原地的另一端從此經過 router 送。對方的 renderer 收到訊息時「認領」那個 id，router 把排著的訊息交給它。
-- router 記每個 port id 現在在哪個 renderer（或正在路上）、還沒送到的訊息、另一端是誰。port 再搬家時只改 router 的記錄，不留一串轉送的代理（Chromium 的 mojo 用 proxy 轉送再收掉，那是因為它沒有中心）。
-- 一端 `close()`、它的 renderer 結束或 crash 時，router 通知另一端（現有的「另一端關了」的語意）。
-- renderer 不可信：只能送、認領、關閉 Browser 交給它的 port id。
+- port 第一次離開它的 process 時（放在送給遠端 window 或另一個 port 的訊息的 transfer list）：renderer 抽兩個 128-bit 的 port id（第 21 條），告訴 Browser 走的那一端在路上、留下的那一端歸它（`ExportPort`）；留下的那一端從此經過 router 送（`PostPortMessage`）。帶著 port 的訊息是 Browser 自己送到某個 renderer 的，送出的當下 port 就歸那個 renderer，不用它再認領。
+- router 記每個 port id 現在在哪個 renderer（或正在路上、誰可以帶它）、還沒送到的訊息、另一端是誰。在路上時到的訊息排在 router，有上限（每個 port 64 MiB、每個 renderer 256 MiB，超過就關掉那條 pipe；第 22 條）。port 再搬家時只改 router 的記錄，不留一串轉送的代理（Chromium 的 mojo 用 proxy 轉送再收掉，那是因為它沒有中心）；renderer 分三步歸還（`ReleasePort`、`PortReleased`、`PortReleaseDone`），已經到了卻還沒被 script 拿走的訊息還回 router，排在這段期間新來的前面。
+- 一端 `close()`、它的 renderer 結束或 crash 時，router 通知另一端。
+- renderer 不可信：只能對 Browser 記在它名下的 port 送訊息、歸還、關閉，只能帶正在路上而且是它帶的 port；不合的是壞訊息。
+- renderer 這一側是 `renderer::port_bridge`（第 23 條）：跨 process 的 port 在 process 裡還是一條普通的 pipe，另一端由 bridge 拿著，在寫入或訊息到達的那條 thread 上轉換，不經過 main thread。
+- **大的內容不經過 Browser 的記憶體**（第 24 到 28 條）：`ipc` 的「通道」（lane）是 Browser 建的共用記憶體，一個 renderer 可寫、另一個唯讀，從建立起只屬於這一對。router 在 port 兩端各有主之後告訴兩邊「這個 port 用哪條通道」；renderer 把經過那個 port 的大內容寫進去，Browser 轉送時只換編號。內容不在對的通道裡時（另一端在路上或剛換 renderer、通道裡沒有空的、window 的 `postMessage`）Browser 複製一次。port 的一端要離開時，router 先叫另一端的 renderer 停用通道、等它回覆（帶序號）才算離開，那之前的訊息交給原來的 renderer：所以一個 renderer 在通道裡讀得到的，都是 port 還算在它手上時送的。協定先用 TLA+ 檢查過（`crates/ipc/tla/Lanes.tla`），安全的論證在 `crates/ipc/soundness.md`（G4、G10、K2）。
 
 ### `location`、具名的導覽、`close()`、`focus()`
 
 - **`location.href = …`、`location.replace()`**：`BeginNavigation { frame: Remote(token), initiator }` 已經有；現在只有「父頁面導覽遠端的子 frame」會走到，改成任何遠端 window 都走（`parent`、`top`、兄弟、`opener`、彈出視窗）。Browser 補上「能不能導覽」的檢查（HTML 的 allowed to navigate：sandbox 的旗標、對最上層的導覽），renderer 這一側照舊先擋一次。
 - **具名的導覽**：`window.open(url, name)`、`<a target=name>`、`<form target>` 的查找算進遠端 frame 複製過來的名字，找到的是遠端的就照上面導覽它。
 - **`close()`**：對遠端的最上層 window，`RouteCloseEvent { target }`；呼叫的 renderer 判斷能不能關（「已決定的事項」第 17 條），Browser 核對目標是最外層的 main frame、送的和它在同一個 `BrowsingInstance` 才關。`closed`：Browser 拿掉 proxy（frame 不在了、分頁關了）時 renderer 把 `RemoteWindow` 標成不在了。
-- **`focus()`**：`RouteFocus { source, target }`；Browser 照 Chromium 的 `DidFocusFrame` 核對（同一個 `BrowsingInstance`、目標的 frame 是 active 的，不合就不理）。目標是最上層的 window、呼叫的是它的 opener 時把那個分頁帶到前面（Blink 的 `DOMWindow::focus` 的 `FocusPage`；同一個 process 的情況一起補，兩種模式才一致）。換 focused frame 屬於 `I2`：它落地之前，對子 frame 的請求核對完不做事（「已決定的事項」第 8 條）。
+- **`focus()`**：目標是最上層的 window、呼叫的是開它的那一個時，把那個分頁帶到前面（Blink 的 `DOMWindow::focus` 的 `FocusPage`）：別的 process 的經過 `FocusPage { target }`，Browser 核對目標是最外層的 main frame、送的和它在同一個 `BrowsingInstance`；同一個 process 的經過 `RequestFocus`（兩種模式才一致）。換 focused frame 屬於 `I2`：對子 frame 的 `focus()` 不做事（「已決定的事項」第 8 條）。`opener = null` 用 `DidChangeOpener` 告訴 Browser，Browser 用 `UpdateOpener` 告訴其他有它的 proxy 的 renderer。
 
 ### `load` 的接力
 
@@ -128,20 +130,20 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 - `dom_js`：遠端 window 的成員表（允許的、`SecurityError` 的、`then` 這類回 `undefined` 的）；`length`、`frames[i]`、具名查找算進遠端的；local 和 remote 互換時 WindowProxy 是同一個物件；`RemoteWindow` 不在了之後 `closed`。
 - `browser`（`site_per_process` 的 harness，in-process 和 multi-process 兩種）：proxy 的鏡像（A 嵌 B、C：B 的 process 有 C 的 proxy；巢狀 A→B→A；新的子 frame；frame 拿掉）；`RouteMessageEvent` 的核對（沒有的 proxy、別人的 frame、`target_origin` 不合時不送）、來源 proxy 按需補；`load` 的接力（慢的子 frame、取消、crash、拿掉）；opener 的鏈；port router（搬家、路上的訊息、關閉、crash）。
 - `shell`（整條路，multi-process）：父子互傳訊息來回、`event.source`、`event.origin`；彈出視窗導覽到別的網站之後和 opener 互傳；`MessageChannel` 跨 process；頁面的 `load` 等跨網站的 iframe。
-- `ipc`、Browser 處理 renderer 訊息的 fuzz：新的訊息加進去。
-- WPT：`webmessaging/`、`html/browsers/windows/`、`html/browsers/origin/cross-origin-objects/`、`html/browsers/the-windowproxy-exotic-object/`、COOP 的 `popup-*-with-cross-origin` 在 `--site-per-process` 下跑（WPT 的跨網站 host 是 `not-web-platform.test`；`www1.web-platform.test` 是同網站、同一個 process）。`test.py wpt` 加這個模式，只在本機跑、結果記在 `progress.md`（「已決定的事項」第 9 條）。
+- `ipc`：通道的整合測試、fuzzer（多一個我們的讀者和一條通道）、Miri、TLA+ 的模型；Browser 處理 renderer 訊息的 fuzz 照跑。
+- WPT：`webmessaging/`、`html/browsers/windows/`、`html/browsers/origin/cross-origin-objects/`、`html/browsers/the-windowproxy-exotic-object/`、COOP 的 `popup-*-with-cross-origin` 在 `--site-per-process` 下跑（WPT 的跨網站 host 是 `not-web-platform.test`；`www1.web-platform.test` 是同網站、同一個 process）。`test.py wpt --site-per-process`，只在本機跑、結果記在 `progress.md`（「已決定的事項」第 9 條）。
 - mutation test：每一段的核對（proxy 的歸屬、origin、`target_origin`、能不能導覽、能不能關）、鏡像的建和拆、router 的狀態、`load` 的旗標。
 
 ### 分階段
 
-每一段在 `--site-per-process` 後面，做完各自 merge 回 `main`（`rfcs/README.md` 的「階段的 merge」），減少和 `I1`、`I2` 的衝突：
+照下面的順序做完，全部在 `0147` 這個 branch 上（中途 rebase 過一次 `main`，沒有分段 merge）。各段的細分和日期在 `progress.md`：
 
 1. **遠端 window 和 proxy 的鏡像**：fork 的綁定和 release；`dom::RemoteWindow`；遠端的 WindowProxy（成員表、身分在互換時保留）；Browser 的 proxy 補成整棵樹的鏡像；`contentWindow`、`parent`、`top`、`frames[i]`、`length`、具名、`closed`。動作（`postMessage` 等）還不通。
 2. **`load` 的接力**：`RemoteFrameLoading`、父頁面的 `load` 等遠端的子 frame、`<iframe onload>`；拿掉 headless 的過渡等待。放在前面是因為之後每一段的測試都要等跨網站的 iframe 載入完。
 3. **`postMessage` 和導覽**：`RouteMessageEvent`、`PostMessageEvent`、來源 proxy 按需補、`ArrayBuffer`、`SharedArrayBuffer` 的 `messageerror`；遠端的 `location`、具名的導覽、Browser 的「能不能導覽」。
 4. **跨網站彈出視窗的 `opener`**：Browser 記 opener、main frame 的 proxy、opener 的鏈、`opener = null`、`close()`、`closed`、`focus()` 的請求。
-5. **跨 renderer 的 `MessagePort`**：port router、匯出和認領、搬家、關閉和 crash。開始前先再確認一次（「待決定」）。
-6. **收尾**：WPT、文件、限制。
+5. **跨 renderer 的 `MessagePort`**：5a 是 port router（匯出、搬家、關閉和 crash），內容由 Browser 複製；5b 是 `ipc` 的通道，Linux、macOS、Windows 各一個 commit（第 20、24 條；原本的 5c 併進 5b，第 27 條）。
+6. **收尾**：`test.py wpt --site-per-process`、它找到的一個問題、多兩個 WPT 目錄、文件、限制。
 
 ## 缺點
 
@@ -149,7 +151,8 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 - **proxy 變多**：整棵樹的鏡像是「frame 數 × process 數」個 proxy 和同樣多的建立、刪除訊息；一般頁面是個位數的 process，可以接受，廣告很多的頁面會多。
 - **`postMessage` 多繞一圈**：跨 process 的訊息經過 Browser 的 UI thread，比同一個 process 多兩次 IPC；`MessagePort` 經過 IO thread，多一次。高頻率的 `postMessage`（遊戲、編輯器和它的 iframe）會比現在在同一個 process 時慢。
 - **`dom` 裡「window」分成兩種**：拿 window 的地方（`source`、`opener`、`parent`…）都要處理遠端的那一種，漏了就是把遠端的當成沒有。
-- **port router 是新的一塊有狀態的程式**，在 Browser 的 IO thread 上面對不可信的 renderer：搬家和 crash 的順序容易錯，要靠模型測試或 fuzz 守。
+- **port router 是新的一塊有狀態的程式**，在 Browser 的 IO thread 上面對不可信的 renderer：搬家和 crash 的順序容易錯。通道的協定有 TLA+ 的模型，router 的程式本身只有單元測試和 mutation test，沒有 fuzz（`docs/test-gaps.md`）。
+- **`ipc` 多了一種共用記憶體**（兩個 renderer 之間的通道）：`ipc` 是能寫 `unsafe` 的兩個 crate 之一，「一塊記憶體只屬於一對 renderer」多了一整組要守的性質和每個平台各一條 kernel 的假設。
 - **和 `I1`、`I2` 同時改 `protocol`、`browser`、`renderer`**：每一段 merge 前都要 rebase。
 
 ## 理由和其他做法
@@ -207,10 +210,7 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 
 ## 待決定
 
-草稿的九條都確認了（「已決定的事項」）。留到之後的：
-
-- **port router（第 5 段）開始前整個再確認一次**（2026-12-01 的要求；量到的延遲在 `progress.md` 的「port router 的延遲」，它多出一個當初沒有的選擇：router 轉大訊息時複製兩次、一次，還是用 Browser 不碰內容的專用 region）：第 5 條定的是方向；動手前把 router 的設計（`details.md` 的「port router」）、和直連的比較、量得到的延遲重新列出來確認，沒有確認不開始第 5 段。
-- 每一段開始前，那一段自己要決定的事（「分階段」）。
+沒有。草稿的九條、每一段開始前各自的事，和第 5 段開始前整個再確認的那一次（量到的延遲在 `progress.md` 的「port router 的延遲」），都在「已決定的事項」。
 
 ## 之後的可能
 
@@ -220,4 +220,8 @@ Browser 的 IO thread 上一個 port 的 router（`details.md` 的「port router
 - user activation 跨 process 的同步（Chromium 在 Browser 也記一份）。
 - `postMessage` 的 `includeUserActivation`、`delegate`。
 - Browser 也查一次「sandbox 的 frame 能不能導覽這個目標」（第 15 條的 B）：擋被攻破的 sandbox iframe 把最上層導走。
+- region 額度的回收：一對 renderer 之間最後一個 port 關掉時關通道；額度不夠時收回別的通道空著的 region（第 28 條）。
+- window 的 `postMessage` 也用通道（第 27 條）；port 回到原本的 process 時接回本地的 pipe；帶 `SharedArrayBuffer` 的訊息經過跨 process 的 port。
+- port router 的 fuzz（對著模型）。
+- 預設模式下同一個 process 裡跨源的 window：第二個同源的觀察者拿跨源函式時不穩定（`cross-origin-objects.html` 標成已知不穩定的那幾個子測試），和這份 RFC 加進清單、還沒過的 WindowProxy 的 prototype 那一組。
 - frame 的樹整個搬到和 engine 無關的地方、兩個 engine 共用（路線圖的 `E2`，等 `dom_wasm` 的 iframe 怎麼做定了再做）。這份只加遠端 window 需要的（第 10 條），不為它預先多做。

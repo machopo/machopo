@@ -383,6 +383,8 @@ renderer 這一側：bridge 的每個 port 有一把只管通道的鎖（`Bridge
 - `html/cross-origin-opener-policy/` 的 `popup-*-with-cross-origin`（預期「preserved」的那幾種要有 opener）；
 - `html/browsers/browsing-the-web/` 裡等 iframe `load` 的。
 
+實際跑的結果（2026-12-02）在 `progress.md`：這幾個目錄加上 `workers/` 和 iframe 的，在 `--site-per-process` 下和預設模式比；兩個還不在清單裡的目錄加進去了。
+
 ## 風險
 
 - **身分的互換**：2026-12-01 驗證過，見下面的「remote context 的驗證」。

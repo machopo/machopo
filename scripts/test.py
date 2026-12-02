@@ -1126,6 +1126,11 @@ def processes_for_gpu(machopo: Path) -> list[str]:
 # wptrunner product and shell's scenarios in a window add the switch when
 # they see it.
 SINGLE_PROCESS_ENV = "MACHOPO_SINGLE_PROCESS"
+# Set for a run with `machopo --site-per-process` (a cross-site iframe in a
+# renderer process of its site's own): the wptrunner product adds the
+# switch when it sees it. The expectations are the default mode's: a run
+# with it is for comparing with one without.
+SITE_PER_PROCESS_ENV = "MACHOPO_SITE_PER_PROCESS"
 
 
 @dataclass
@@ -1139,6 +1144,8 @@ class Build:
     build: bool = True
     # Each tab's renderer in machopo's own process, not one of its own.
     single_process: bool = False
+    # Cross-site iframes in renderer processes of their sites' own.
+    site_per_process: bool = False
 
     def binaries(self) -> Path:
         # Cargo's directory for a profile is its name, but `dev`'s.
@@ -1146,7 +1153,12 @@ class Build:
 
     @staticmethod
     def of(args: argparse.Namespace) -> Build:
-        return Build(args.profile, not args.no_build, args.single_process)
+        return Build(
+            args.profile,
+            not args.no_build,
+            args.single_process,
+            getattr(args, "site_per_process", False),
+        )
 
 
 def run_wptrunner(
@@ -1244,6 +1256,8 @@ def run_wptrunner(
     env.setdefault("RUST_LOG", "warn")
     if build.single_process:
         env[SINGLE_PROCESS_ENV] = "1"
+    if build.site_per_process:
+        env[SITE_PER_PROCESS_ENV] = "1"
     status = subprocess.run(cmd, cwd=WPTRUNNER, env=env).returncode
     if not checkout_untouched():
         return 1
@@ -1672,7 +1686,8 @@ def cmd_ipc(args: argparse.Namespace) -> int:
     `verus --version` names.
 
     `tla`: the TLA+ models of its protocols (`crates/ipc/tla/`: one end of
-    a channel, the regions, a data pipe), checked with TLC as they are and
+    a channel, the regions, the lanes between two peers, a data pipe),
+    checked with TLC as they are and
     with each part taken out (`crates/ipc/tla/check.py`, whose `-h` says
     where TLC and Java come from: it downloads TLC's jar once, pinned, into
     target/tla/).
@@ -2059,6 +2074,13 @@ def main() -> int:
         help="run the I-th of N chunks of the list (by directory), leaving the checks of the whole list to wpt-check",
     )
     build_arguments(wpt)
+    wpt.add_argument(
+        "--site-per-process",
+        action="store_true",
+        help="run machopo with --site-per-process: a cross-site iframe in a renderer process of its "
+        "site's own (in WPT, the pages of not-web-platform.test). The expectations stay the default "
+        "mode's: compare the unexpected results with a run without it",
+    )
 
     wpt_check = command("wpt-check", cmd_wpt_check, "the checks of a wpt run of the whole list, over its chunks' logs")
     wpt_check.add_argument("raw_logs", nargs="+", type=Path, metavar="RAW_LOG", help="each chunk's raw.log")

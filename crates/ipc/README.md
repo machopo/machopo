@@ -263,7 +263,7 @@ impl Handler<P> for MyHandler {
 ```
 
 - **平台的介面是兩個角色**，裡面都沒有判斷：
-  - `Platform`（每條通道一個）：`write`（`Transport`）、`map`（對方給的 handle 變成記憶體）、`create`（建一塊 region：這一端的 mapping 和給對方的 handle）、`send_file` 和 `file`（開著的檔案和 handle 之間；不交檔案的平台回 `None`）、`shut`（通道結束時關掉傳輸，對方的平台才知道）。
+  - `Platform`（每條通道一個）：`write`（`Transport`）、`map`（對方給的 handle 變成記憶體）、`create`（建一塊 region：這一端的 mapping 和給對方的 handle）、`create_lane` 和 `lane_reader`（一個對端寫、另一條通道的對端讀的 region：建它，和寫的一方 map 好之後給讀的一方的 handle；沒有的平台回 `None`）、`send_file` 和 `file`（開著的檔案和 handle 之間；不交檔案的平台回 `None`）、`shut`（通道結束時關掉傳輸，對方的平台才知道）。
   - `Waiter`（每條 IO thread 一個）：`add` 和 `remove`（哪些通道要等）、`interrupter`（別的 thread 打斷它的等待用的）、`wait`（等到有事做：哪一條通道讀到位元組和 handle、又有空間、對方不在了，或是被打斷）。位元組是「借」出來的，平台自己記憶體裡有的（例如 out-of-line 的訊息）不用再複製一次。
 - **一個 process 一條 IO thread**：`IoLoop` 等這個 process 所有的通道，來了什麼就推那一條通道的端點一步。Browser 只開一個，所有 renderer 的端點都交給它；child 開一個，裡面只有它那一條。型別不擋一個 process 開兩個（測試會這樣扮演兩端），這是用法上的規定。
 - **通道被叫醒**（佇列有東西要寫、管道有資料要送、別的 thread 關了它）：迴圈在端點交給它時把 callback 裝到通道上（核心的 `Sender::on_wake`），callback 記下是哪一條、打斷那條 thread 的等待，迴圈推它一步。這一段不經過平台。還沒交給迴圈的通道叫醒沒有作用；交給迴圈時先推一步，所以之前排著的不會掉。「通道被叫醒」（`Event::Woken`）和「等待被打斷」（`Waited::Interrupted`）是兩件事：後者只是迴圈自己有事（有通道被叫醒、有端點交進來、要停）。
@@ -594,23 +594,23 @@ python3 scripts/test.py ipc verus    # core/fit.rs 的證明（cargo verus verif
 
 `tests/it/region_fuzz.rs`：fuzzer 跑的另一段檢查（`fuzz/fuzz_targets/region.rs`）。輸入當成三樣東西：一則提到 region 的訊息的內容（不管它寫什麼編號和長度，讀都留在 region 裡面，ASan 看著；解得出來的值再寫、再讀要一樣）、一則 `Control`（解得出來的再寫要是同樣的位元組）、一串對池子和表的操作（加、放、拿、交給訊息、還、對方還、拿掉、讀），每一步都對著一個簡單的模型：結果一樣、放進的是最短的放得下的、出去了的那一塊的內容沒有變、被拿著還沒交給訊息的那一塊對方還不了、總量不超過上限。重播 `fuzz/regressions/region/`。
 
-`src/core/control.rs` 的單元測試：八種訊息都讀得回來、種類的位元組各不相同、每個欄位在哪裡；沒有人會寫的 22 種內容都是壞訊息。
+`src/core/control.rs` 的單元測試：十三種訊息都讀得回來、種類的位元組各不相同、每個欄位在哪裡；沒有人會寫的 22 種內容都是壞訊息。
 
-`tests/it/shared_buffer.rs`（兩端經過同一個 process 裡的平台，手動推）：拿一塊 region 直接寫、送出去，對方讀到的就是寫的，訊息裡沒有那些位元組、也沒有為它新建 region；對方拿到的不是自己的記憶體（`as_bytes` 是 `None`），任何一段都複製得出來、以值一段一段拿也一樣，超過訊息說的長度的不行（region 比它長也不行）；對方（和它的 clone）還拿著時送的一端不能再寫那一塊，放掉之後才能；拿了沒送的、變成 `SharedBuffer` 沒送的都回到池子；一塊 region 只過去一次、只經過自己的通道（純 postcard、別的通道、送第二次、clone 都被拒絕，前兩種之後還送得出去），對方寫的不能轉送；訊息沒送成時 region 當場還、之後 `SharedBuffer` 被丟掉不會再還一次（那時已經是別人拿著）；通道結束之後 region 都放掉、訊息被拒絕；自己的位元組夠長時複製進 region、對方拿到的是 region，短的留在訊息裡，Browser 那一端送的也一樣，對方放掉才再用；`Writer` 和 `SharedBuffer` 活得比通道久；child 沒有空的 region 時大的位元組放在訊息裡、同時要一塊，要到的照長度的種類算、加上 host 自己給的不超過上限，有空的或太短的不要，不是我們的 host 送 `Wanted` 是壞訊息；不是我們的 host 在 child 還拿著一塊 region 寫的時候說「讀完了」是壞訊息，訊息提過之後才可以、說兩次也是壞訊息；不是我們的 child 的訊息提到的 region 超過長度、不是給它的，都是壞訊息；沒有通道的 `local::shared_buffer`、`local::writer`。
+`tests/it/shared_buffer.rs`（兩端經過同一個 process 裡的平台，手動推）：拿一塊 region 直接寫、送出去，對方讀到的就是寫的，訊息裡沒有那些位元組、也沒有為它新建 region；對方拿到的不是自己的記憶體（`as_bytes` 是 `None`），任何一段都複製得出來、以值一段一段拿也一樣，超過訊息說的長度的不行（region 比它長也不行）；對方（和它的 clone）還拿著時送的一端不能再寫那一塊，放掉之後才能；拿了沒送的、變成 `SharedBuffer` 沒送的都回到池子；一塊 region 只過去一次、只經過自己的通道（純 postcard、別的通道、送第二次、clone 都被拒絕，前兩種之後還送得出去），對方寫的可以再送出去、是複製一份到這條通道自己的 region；訊息沒送成時 region 當場還、之後 `SharedBuffer` 被丟掉不會再還一次（那時已經是別人拿著）；通道結束之後 region 都放掉、訊息被拒絕；自己的位元組夠長時複製進 region、對方拿到的是 region，短的留在訊息裡，Browser 那一端送的也一樣，對方放掉才再用；`Writer` 和 `SharedBuffer` 活得比通道久；child 沒有空的 region 時大的位元組放在訊息裡、同時要一塊，要到的照長度的種類算、加上 host 自己給的不超過上限，有空的或太短的不要，不是我們的 host 送 `Wanted` 是壞訊息；不是我們的 host 在 child 還拿著一塊 region 寫的時候說「讀完了」是壞訊息，訊息提過之後才可以、說兩次也是壞訊息；不是我們的 child 的訊息提到的 region 超過長度、不是給它的，都是壞訊息；沒有通道的 `local::shared_buffer`、`local::writer`。
 
 `src/core/pipe.rs` 的單元測試：送的不超過空間、被拒絕的不算數；回報的比送的多是壞訊息；一則最多一個 chunk，容量 0 的管道放得下一個位元組；每條管道有自己的編號和額度；給結束的管道的回報和取消丟掉、給沒開過的是壞訊息；讀的一端每讀一半回報一次（奇數的容量、最小的幾種）；六種容量乘六種讀法，寫的一端額度用完之後一定等得到回報；讀的一端分得出結束的和沒開過的；編號不重開。
 
 `tests/it/pipe_fuzz.rs`：fuzzer 跑的第三段檢查（`fuzz/fuzz_targets/pipe.rs`）。寫的一端、讀的一端（真的 `data_pipe`）和中間編成位元組的訊息，照輸入的步驟走：送、結尾、把一則交給對方、讀、取消、和輸入編出來的回報。照規矩的讀的一端：手上不超過容量、讀到的就是寫的、照順序、兩端都不把對方當成壞的，最後一定讀得完。編出來的回報：寫的一端只接受不超過它送的。重播 `fuzz/regressions/pipe/`。
 
 ```sh
-python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的三個 TLA+ 模型（TLC）
+python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的四個 TLA+ 模型（TLC）
 ```
 
 `tla/Channel.tla`（通道的一端：佇列的上限、結束只報告一次、理由是第一個、之後不交出訊息、沒有東西留著等）、`tla/Regions.tla`（region 給哪個 peer、先告知再提到、寫進去、對方真的讀到那則訊息時才還、peer 不在了之後不轉給別人）、`tla/Lanes.tla`（通道：region 只屬於一個讀者、寫的對端只在被告知的通道裡寫、port 的另一端離開前要等寫的對端回覆、回覆帶序號）、`tla/Pipe.tla`（管道的額度、回報的門檻、結尾和取消在路上交錯、亂回報的讀的一端、不會卡住）。`tla/check.py` 用 TLC 檢查每個模型成立，再把每一部分拿掉（模型的 `Mutation`），確認 TLC 找得到列出來的那個反例。TLC 的 jar 第一次跑時下載（釘住版本和 SHA-256，放在 `target/tla/`），要有 Java。
 
 `src/platform/macos/memory.rs` 的單元測試（只在 macOS；同一個 process 裡把 handle 再 map 一次當成對方）：建的一端寫的、對方讀得到，而且是同一塊記憶體、不是當時的複本（handle 建好、map 好之後才寫的也看得到）；只能讀的 handle map 成可寫會失敗；對方寫的、建的一端讀得到；唯讀的 mapping 改不成可寫（對方的、建的一端對「對方寫」那一塊的、可寫的 region 唯讀 map 的）；有 mapping 在，放掉 handle 記憶體還在；map 超過長度失敗、少於可以；不是整頁的長度不建；kernel 拒絕的呼叫不給 handle；不是 region 的 port map 不了；handle drop 就是放掉 right、`into_raw` 之後不放；mapping drop 就是解除（map 又 drop 4 GiB，位址空間沒有長大；留著的時候有長大）；池子和表接在真的 region 上；通道的 region：寫的對端寫的、讀的對端和 host 讀得到（讀的 map 好之後才寫的也是），同一塊另有可寫的 entry 在時讀的對端用 handle map 成可寫、mapping 改成可寫、remap 之後改成可寫、從它的 mapping 或 entry 建可寫的 entry 都失敗（同樣的呼叫對寫的那一份成功），host 那一份改不成可寫，寫的 entry 在讀的 map 之後照樣 map 得成可寫，host 的 mapping 和兩個 handle 都放掉之後兩個對端照樣共用，不是整頁的長度不建、map 超過長度失敗。這一組重複跑 300 次、整組單元測試平行跑 50 次都過。
 
-`src/platform/linux/memory.rs` 的單元測試（只在 Linux；同一個 process 裡把 handle 再 map 一次當成對方）：建的一端寫的、對方讀得到，而且是同一塊記憶體；只能讀的 handle map 成可寫會失敗，`write` 不進去，經過 `/proc/self/fd` 重新開成可寫的也一樣；對方唯讀的 mapping `mprotect` 不成可寫；兩端各自只把自己寫的那一種 map 成可寫（看 `/proc/self/maps`）；對方寫的、建的一端讀得到；兩種 region 都不能縮短、加長、再加 seal，seal 就是該有的那幾個；kernel 有 `MFD_NOEXEC_SEAL` 時 region 不能改成可執行；kernel 不認得旗標時不帶它再問一次，別的拒絕不再問，認得的只問一次（用假的 `memfd_create`）；有 mapping 在，放掉 handle 記憶體還在；map 超過長度和長度 0 失敗、少於可以；還能縮短的檔案、`/dev/null`、socket 都不 map；mapping drop 就是解除（數 `/proc/self/maps` 裡這個 memfd 的 mapping）；池子和表接在真的 region 上。
+`src/platform/linux/memory.rs` 的單元測試（只在 Linux；同一個 process 裡把 handle 再 map 一次當成對方）：通道的 region 在封住之前 map 的照舊可寫、它寫的讀的一方讀得到，讀的一方怎麼拿都寫不了，交給讀的一方之前沒封、之後 seal 齊全；建的一端寫的、對方讀得到，而且是同一塊記憶體；只能讀的 handle map 成可寫會失敗，`write` 不進去，經過 `/proc/self/fd` 重新開成可寫的也一樣；對方唯讀的 mapping `mprotect` 不成可寫；兩端各自只把自己寫的那一種 map 成可寫（看 `/proc/self/maps`）；對方寫的、建的一端讀得到；兩種 region 都不能縮短、加長、再加 seal，seal 就是該有的那幾個；kernel 有 `MFD_NOEXEC_SEAL` 時 region 不能改成可執行；kernel 不認得旗標時不帶它再問一次，別的拒絕不再問，認得的只問一次（用假的 `memfd_create`）；有 mapping 在，放掉 handle 記憶體還在；map 超過長度和長度 0 失敗、少於可以；還能縮短的檔案、`/dev/null`、socket 都不 map；mapping drop 就是解除（數 `/proc/self/maps` 裡這個 memfd 的 mapping）；池子和表接在真的 region 上。
 
 `src/platform/macos/message.rs` 的單元測試（同一個 process 裡自己送給自己）：幾種長度的 body 原樣到、送的人是這個 process；沒有訊息時逾時；right 照順序到、各自還是原來那一種（對它送的訊息從原來的 port 出來）；回答送到發問的人指定的 port；沒回答就丟掉時 kernel 會通知（送的人是 0）；送到死掉的 port 送不出去、帶的 right 被放掉；收到又丟掉的 right 被放掉、receive right 丟掉 port 就死了；超過緩衝區的 body、超過 16 個 right 不送，right 被放掉；比緩衝區長的訊息被拒絕並且從 port 上拿掉；佇列滿了、不等的送會被拒絕，讀走一則就有位置；排法不對的六種（太長的 body、out-of-line 的記憶體、out-of-line 的 port、send-once 的 right、太多 right、不是回一次的 reply）都被拒絕、帶來的被放掉，之後 port 照常。
 

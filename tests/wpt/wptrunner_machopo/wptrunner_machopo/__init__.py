@@ -43,6 +43,10 @@ def machopo_args(ca_cert_path):
     # is a process of its own.
     if os.environ.get("MACHOPO_SINGLE_PROCESS"):
         args.append("--single-process")
+    # And with cross-site iframes in renderer processes of their sites'
+    # own (`test.py wpt --site-per-process`).
+    if os.environ.get("MACHOPO_SITE_PER_PROCESS"):
+        args.append("--site-per-process")
     return [part for arg in args for part in ("--binary-arg", arg)]
 
 

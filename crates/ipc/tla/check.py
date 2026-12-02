@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Model-check ipc's protocols with TLC: Channel.tla (one end of a channel:
 its queue's limit, its end told once), Regions.tla (regions made for a
-peer, written, read and given back) and Pipe.tla (a data pipe's credit).
+peer, written, read and given back), Lanes.tla (regions one peer writes
+and one other reads, and when a port's end is given back) and Pipe.tla (a
+data pipe's credit).
 Each is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.

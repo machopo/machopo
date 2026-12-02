@@ -771,6 +771,13 @@ impl ScriptEngine for V8Engine {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
             let context = v8::Local::new(scope, &proxy);
+            // What its script finds by name stays its own window's.
+            {
+                let scope = &mut v8::ContextScope::new(scope, context);
+                if let Some(mut state_scope) = state::scope(scope) {
+                    crate::window_properties::detached(&mut state_scope, context);
+                }
+            }
             let global = context.global(scope);
             v8::Global::new(scope, global)
         };
