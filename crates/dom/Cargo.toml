@@ -36,5 +36,7 @@ icu_properties.workspace = true
 # The tables of names and attribute values hash short strings no attacker
 # chooses the hash of (FxHash, as `dom`'s).
 rustc-hash.workspace = true
+# Site computation for site-keyed agent clusters (`agent_cluster`).
+site.workspace = true
 # An `<img>`'s `src` resolved against its document's URL (`image`).
 url.workspace = true

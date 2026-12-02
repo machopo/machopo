@@ -50,11 +50,10 @@ pub(crate) fn create_document<'gc>(
             NameContext::Element,
         )?)
     };
+    let source = cx.dom_implementation_document(this);
     let document = cx.create_document(false);
-    cx.set_document_relevant_window(
-        document,
-        cx.document_relevant_window(cx.dom_implementation_document(this)),
-    );
+    cx.set_document_relevant_window(document, cx.document_relevant_window(source));
+    cx.set_origin_source(document, source);
     cx.set_xml_document_interface(document);
     cx.set_document_content_type(
         document,
@@ -82,11 +81,10 @@ pub(crate) fn create_html_document<'gc>(
     this: Gc<'gc, DomImplementation>,
     title: Option<&str>,
 ) -> Result<NodeRef<'gc>, ApiError> {
+    let source = cx.dom_implementation_document(this);
     let document = cx.create_document(true);
-    cx.set_document_relevant_window(
-        document,
-        cx.document_relevant_window(cx.dom_implementation_document(this)),
-    );
+    cx.set_document_relevant_window(document, cx.document_relevant_window(source));
+    cx.set_origin_source(document, source);
     let doctype = cx.create_doctype(document, "html", "", "");
     cx.insert(document, doctype, None);
     let element = |local| {

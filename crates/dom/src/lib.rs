@@ -499,6 +499,12 @@ pub struct DocumentData {
     /// Its origin is a new opaque one, whatever its URL (HTML's sandboxed
     /// origin browsing context flag): no other document's (`frame`).
     pub(crate) opaque_origin: Cell<bool>,
+    /// Whether this document's agent cluster is origin-keyed
+    /// (`window.originAgentCluster`; Blink's
+    /// `GetAgentClusterKey().IsOriginKeyed()`). Defaults to `true` (matching
+    /// Chrome's secure-context and opaque-origin default); Browser-committed
+    /// documents set it from `CommitNavigation.origin_agent_cluster`.
+    pub(crate) origin_agent_cluster: Cell<bool>,
     /// Scripting is disabled for it, sandboxed so (the sandboxed scripts
     /// flag): its lazy images aren't (`frame`, `image`).
     pub(crate) scripts_sandboxed: Cell<bool>,

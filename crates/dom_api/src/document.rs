@@ -36,6 +36,20 @@ pub(crate) fn url<'gc>(
     ))
 }
 
+/// `Document.domain` getter (HTML; Blink's `Document::domain`): the
+/// serialized effective domain of this document's origin, or the empty string
+/// for an opaque origin.
+pub(crate) fn domain<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<crate::typed::DomStr<'gc>, ApiError> {
+    let serialized = match cx.document_origin(this) {
+        Some(url::Origin::Tuple(_, host, _)) => host.to_string(),
+        _ => String::new(),
+    };
+    Ok(crate::typed::DomStr::fresh(serialized))
+}
+
 /// `defaultView`: its browsing context's window, if it has one.
 pub(crate) fn default_view<'gc>(
     cx: &ApiCx<'_, 'gc>,
@@ -396,10 +410,11 @@ pub(crate) fn construct_document<'gc>(
     cx: &ApiCx<'_, 'gc>,
     window: Option<Gc<'gc, dom::Window>>,
 ) -> Result<NodeRef<'gc>, ApiError> {
-    crate::character_data::realm_document(cx, window)?;
+    let realm_doc = crate::character_data::realm_document(cx, window)?;
     let document = cx.create_document(false);
     cx.set_document_relevant_window(document, window);
     cx.set_document_url(document, "about:blank");
+    cx.set_origin_source(document, realm_doc);
     Ok(document)
 }
 

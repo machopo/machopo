@@ -3535,10 +3535,13 @@ impl WebContents {
             .and_then(RenderProcessHost::site_info);
         // A document of no site (an opaque `about:blank`) is of the same
         // site as any (Chromium's `IsSameSite`: "about:blank URLs should
-        // always be considered same site").
+        // always be considered same site"). Compare site and isolation group
+        // ignoring origin-keyed process narrowing so same-site navigations to
+        // or from an `Origin-Agent-Cluster: ?1` origin keep their browsing
+        // instance.
         let cross_site = current
             .zip(site)
-            .is_some_and(|(current, site)| current != site);
+            .is_some_and(|(current, site)| !current.is_same_site(site));
         (params.browser_initiated()
             && params.navigation_type() == FrameLoadType::Standard
             && !document.error_page
@@ -3844,19 +3847,34 @@ impl WebContents {
         params.set_script_engine(script_engine);
         // A reload's or a traversal's to the same URL, the site its
         // entry's document committed as (a `data:` URL's opaque one).
-        let site = self
+        let isolation = self.isolation_of(root, document, origin);
+        let base_site = self
             .controller
             .kept_site(&self.frame_tree, root, navigation_id, &document.url)
             .or_else(|| SiteInfo::of_document(&document.url, origin))
-            .map(|site| site.isolated(self.isolation_of(root, document, origin)));
+            .map(|site| site.isolated(isolation.clone()));
         let main_site = Rc::clone(self.main_site_instance());
         // In a browsing instance of its own, it is in a renderer of its
         // own: `instance_for` finds none of a new one's.
-        let swap = self.browsing_instance_swap(hosts, params, document, site.as_ref());
+        let swap = self.browsing_instance_swap(hosts, params, document, base_site.as_ref());
         let browsing_instance = if swap.is_some() {
             BrowsingInstanceId::new()
         } else {
             main_site.browsing_instance()
+        };
+        let oac = hosts.resolve_origin_agent_cluster(
+            browsing_instance,
+            &origin.origin,
+            isolation.is_some(),
+            document.origin_agent_cluster_header,
+        );
+        params.set_origin_agent_cluster(oac.is_origin_keyed());
+        let site = match base_site {
+            Some(_) if oac.isolates_process() => {
+                Some(SiteInfo::for_origin(origin.origin.clone()).isolated(isolation))
+            }
+            Some(site) => Some(site.with_origin(None)),
+            None => None,
         };
         let shared = hosts
             .instance_for(browsing_instance, site.as_ref(), script_engine)
@@ -4267,13 +4285,28 @@ impl WebContents {
             self.launch.launcher.has_wasm_engine(),
         );
         params.set_script_engine(script_engine);
-        let site = self
+        let isolation = self.isolation_of(frame, document, origin);
+        let base_site = self
             .controller
             .kept_site(&self.frame_tree, frame, navigation_id, &document.url)
             .or_else(|| SiteInfo::of_subframe(&document.url, origin))
-            .map(|site| site.isolated(self.isolation_of(frame, document, origin)));
+            .map(|site| site.isolated(isolation.clone()));
         let about_srcdoc = crate::loader::about_path(&document.url) == Some("srcdoc");
         let browsing_instance = self.browsing_instance();
+        let oac = hosts.resolve_origin_agent_cluster(
+            browsing_instance,
+            &origin.origin,
+            isolation.is_some(),
+            document.origin_agent_cluster_header,
+        );
+        params.set_origin_agent_cluster(oac.is_origin_keyed());
+        let site = match base_site {
+            Some(_) if oac.isolates_process() => {
+                Some(SiteInfo::for_origin(origin.origin.clone()).isolated(isolation))
+            }
+            Some(site) => Some(site.with_origin(None)),
+            None => None,
+        };
 
         // 1. Check whether `current_host` can commit this document in place.
         let can_stay_in_current = !current_host.crashed
@@ -5418,6 +5451,11 @@ impl WebContents {
                 embedder_policy: document_embedder_policy,
                 ..Default::default()
             });
+        let origin_agent_cluster_header = if inherited_policy_container.is_some() {
+            net::origin_agent_cluster::OriginAgentClusterValue::Absent
+        } else {
+            net::origin_agent_cluster::parse(&head.headers)
+        };
         let document = CommittedDocument {
             url: head.url,
             mime_type: head.mime_type,
@@ -5428,6 +5466,7 @@ impl WebContents {
             loaded: Some(loaded),
             error_page: false,
             policy_container,
+            origin_agent_cluster_header,
         };
         commit_params.set_opener_policy_swap(
             opener_policy
@@ -5571,6 +5610,8 @@ impl WebContents {
                         },
                         ..blob_policy_container
                     },
+                    origin_agent_cluster_header:
+                        net::origin_agent_cluster::OriginAgentClusterValue::Absent,
                 }
             }
             Err(error) => {

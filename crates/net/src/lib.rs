@@ -76,6 +76,7 @@ mod http;
 mod http_cache;
 mod mime;
 mod orb;
+pub mod origin_agent_cluster;
 pub mod policy_container;
 mod sec_fetch;
 pub mod test_server;

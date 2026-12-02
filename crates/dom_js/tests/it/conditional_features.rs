@@ -22,6 +22,7 @@ pub(crate) fn page(isolated: bool) -> crate::TestEngine {
             Instant::now(),
             dom_api::SandboxFlags::NONE,
             isolated,
+            true,
         )
         .expect("a window");
     run(
@@ -98,6 +99,7 @@ fn a_document_taking_an_initial_window_gains_with_its_capability() {
             "https://example.test/a/child.html",
             Instant::now(),
             dom_api::SandboxFlags::NONE,
+            true,
             true,
         )
         .expect("its frame");

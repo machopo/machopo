@@ -1128,7 +1128,7 @@ mod tests {
             owner_loader: None,
             module: None,
             owner_cross_origin_isolated: false,
-            owner_agent_cluster: Box::new(dom::AgentCluster::new(0, url::Origin::new_opaque())),
+            owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));

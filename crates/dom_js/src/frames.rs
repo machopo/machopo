@@ -988,12 +988,17 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         let doc = document.get(cx.gc);
         cx.set_document_page(doc, page.0);
         let window = cx.window_of(doc).expect("a realm's window");
-        let parent = cx.window_of(cx.document_of(owner.get(cx.gc)));
+        let parent_doc = cx.document_of(owner.get(cx.gc));
+        let parent = cx.window_of(parent_doc);
         let focused = parent.is_some_and(|parent| cx.page_focused(parent));
         cx.set_page_focused(window, focused);
         cx.set_page_hidden(window, parent.is_some_and(|parent| cx.page_hidden(parent)));
         cx.set_initial_about_blank(doc);
         dom_api::set_document_sandbox(cx, doc, sandbox);
+        cx.set_document_origin_agent_cluster(
+            doc,
+            opaque || cx.document_origin_agent_cluster(parent_doc),
+        );
         // Its browsing context's name: its iframe's `name` attribute as made.
         let name = cx
             .attribute_value_by_id(owner.get(cx.gc), dom::names::local::NAME)
@@ -1207,8 +1212,14 @@ pub(crate) fn open_window(
         cx.set_page_focused(window, focused);
         cx.set_page_hidden(window, hidden);
         cx.set_initial_about_blank(doc);
-        cx.set_origin_source(doc, opener.get(cx.gc));
+        let opener_doc = opener.get(cx.gc);
+        cx.set_origin_source(doc, opener_doc);
         dom_api::set_document_sandbox(cx, doc, sandbox);
+        cx.set_document_origin_agent_cluster(
+            doc,
+            sandbox.contains(dom_api::SandboxFlags::ORIGIN)
+                || cx.document_origin_agent_cluster(opener_doc),
+        );
         cx.set_window_opener(window, cx.window_of(opener.get(cx.gc)).map(Into::into));
         cx.set_window_name(window, asked.name.to_owned());
         cx.set_window_opened_by_script(window, true);
@@ -2544,6 +2555,10 @@ pub(crate) fn swap_remote_to_local(
         cx.set_page_hidden(window, parent_win.is_some_and(|w| cx.page_hidden(w)));
         cx.set_initial_about_blank(doc);
         dom_api::set_document_sandbox(cx, doc, combined_sandbox);
+        cx.set_document_origin_agent_cluster(
+            doc,
+            opaque || cx.document_origin_agent_cluster(parent_doc),
+        );
         cx.set_window_name(window, replicated_name);
         dom_api::fill_initial_about_blank(cx, doc);
         cx.set_content_document(owner_ref, Some(doc));

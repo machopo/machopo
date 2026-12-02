@@ -865,6 +865,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,
             cross_origin_isolated: false,
+            origin_agent_cluster: true,
             origin_source: None,
         });
     };

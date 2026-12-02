@@ -606,6 +606,11 @@ pub enum RendererMsg {
         /// feature's default allowlist, `self`: it and each frame above it
         /// are of the top-level document's origin).
         cross_origin_isolated: bool,
+        /// The document's agent cluster is origin-keyed (`window.originAgentCluster`;
+        /// HTML's `originAgentCluster`, Blink's `GetAgentClusterKey().IsOriginKeyed()`),
+        /// as the browser decided for its browsing instance from its origin,
+        /// cross-origin isolation, and `Origin-Agent-Cluster` response header.
+        origin_agent_cluster: bool,
         /// An `about:blank`'s: the frame of this renderer whose script
         /// asked for it, whose document's origin it has (HTML's: its
         /// initiator's). The browser says, for a commit in a renderer that

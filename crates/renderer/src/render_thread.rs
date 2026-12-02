@@ -2072,6 +2072,7 @@ impl RenderThread {
                 script_engine,
                 frame_name,
                 cross_origin_isolated,
+                origin_agent_cluster,
                 origin_source,
             } => {
                 let Some(target) = local_root else {
@@ -2113,6 +2114,7 @@ impl RenderThread {
                     paint_holding,
                     sandbox_flags,
                     cross_origin_isolated,
+                    origin_agent_cluster,
                     script_engine,
                     frame_name,
                 };
@@ -2640,6 +2642,7 @@ impl ActiveRoot<'_> {
             paint_holding,
             sandbox_flags,
             cross_origin_isolated,
+            origin_agent_cluster,
             script_engine,
             frame_name,
         } = commit;
@@ -2697,6 +2700,7 @@ impl ActiveRoot<'_> {
                 bypass_cache,
                 sandbox_flags,
                 cross_origin_isolated,
+                origin_agent_cluster,
                 script_engine,
                 frame_name.as_deref(),
             )
@@ -2725,6 +2729,7 @@ impl ActiveRoot<'_> {
                     loader,
                     sandbox: sandbox_flags,
                     cross_origin_isolated,
+                    origin_agent_cluster,
                 },
             )
         };
@@ -2799,6 +2804,7 @@ impl ActiveRoot<'_> {
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
+        origin_agent_cluster: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
     ) -> bool {
@@ -2829,6 +2835,7 @@ impl ActiveRoot<'_> {
             bypass_cache,
             sandbox,
             cross_origin_isolated,
+            origin_agent_cluster,
             script_engine,
             frame_name,
         );
@@ -3987,6 +3994,7 @@ mod tests {
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,
             cross_origin_isolated: false,
+            origin_agent_cluster: true,
             origin_source: None,
         }
     }

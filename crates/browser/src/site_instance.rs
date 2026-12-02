@@ -162,11 +162,54 @@ pub enum Route {
     Gone,
 }
 
+/// The Origin-Agent-Cluster isolation state decided for a tuple origin inside
+/// a [`BrowsingInstanceId`] (Chromium's `OriginAgentClusterIsolationState` and
+/// `ChildProcessSecurityPolicyImpl::DetermineOriginAgentClusterIsolation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OriginAgentClusterState {
+    /// Explicitly opted into origin-keyed clustering (`?1`): origin-keyed agent
+    /// cluster and dedicated origin-keyed renderer process
+    /// (`SiteInfo::for_origin`), matching Chrome desktop's
+    /// `IsProcessIsolationForOriginAgentClusterEnabled`.
+    OriginKeyedProcess,
+    /// Logically origin-keyed agent cluster (`window.originAgentCluster` is
+    /// `true`, `document.domain` is a no-op) while staying in a site-keyed
+    /// process: default without a header in a secure context
+    /// (`kOriginAgentClusterDefaultEnabled`), cross-origin isolated browsing
+    /// context groups without `?1`, and opaque origins.
+    OriginKeyedLogical,
+    /// Site-keyed agent cluster (`window.originAgentCluster` is `false`,
+    /// `document.domain` may relax within the site): explicit `?0` opt-out or
+    /// non-potentially-trustworthy origins (`http:` non-loopback).
+    SiteKeyed,
+}
+
+impl OriginAgentClusterState {
+    /// Whether the document's agent cluster is keyed by origin
+    /// (`window.originAgentCluster`).
+    pub(crate) fn is_origin_keyed(self) -> bool {
+        matches!(self, Self::OriginKeyedProcess | Self::OriginKeyedLogical)
+    }
+
+    /// Whether the origin gets its own origin-keyed renderer process
+    /// (`SiteInfo::for_origin`).
+    pub(crate) fn isolates_process(self) -> bool {
+        self == Self::OriginKeyedProcess
+    }
+}
+
 /// The browser-wide table of live [`RenderProcessHost`]s, keyed by
 /// [`RendererId`]. Every tab of the embedder shares the same table.
 #[derive(Default)]
 pub struct RenderProcessHosts {
     hosts: HashMap<RendererId, Hosted>,
+    /// Per-`BrowsingInstance` historical agent cluster keying map (HTML's
+    /// historical agent cluster key map; Chromium's
+    /// `ChildProcessSecurityPolicyImpl::BrowsingInstanceState`): shared across
+    /// all tabs in the same browsing instance (including `window.open` popups)
+    /// and pruned when no live `SiteInstance` remains for a browsing instance.
+    origin_agent_clusters:
+        HashMap<BrowsingInstanceId, HashMap<url::Origin, OriginAgentClusterState>>,
 }
 
 impl RenderProcessHosts {
@@ -205,7 +248,88 @@ impl RenderProcessHosts {
                 retired_roots: HashSet::new(),
             },
         );
+        self.prune_origin_agent_clusters();
         instance
+    }
+
+    /// Resolves and records the [`OriginAgentClusterState`] for `origin` in
+    /// `browsing_instance` (HTML's historical agent cluster key map;
+    /// Chromium's `ChildProcessSecurityPolicyImpl::
+    /// DetermineOriginAgentClusterIsolation`).
+    ///
+    /// - Opaque origins are never recorded and are always logically
+    ///   origin-keyed (`OriginKeyedLogical`).
+    /// - Cross-origin isolated browsing context groups are always origin-keyed,
+    ///   overriding `?0`; an explicit `?1` on a potentially trustworthy
+    ///   `http:`/`https:` origin still gets an origin-keyed process
+    ///   (`OriginKeyedProcess`).
+    /// - Non-potentially-trustworthy tuple origins (e.g. non-loopback `http:`)
+    ///   are always `SiteKeyed`, ignoring any header.
+    /// - Otherwise, the first decision for `(browsing_instance, origin)` wins
+    ///   for every subsequent document of that origin in the same browsing
+    ///   instance (`?1` -> `OriginKeyedProcess`, `?0` -> `SiteKeyed`,
+    ///   `Absent` -> `OriginKeyedLogical`).
+    pub(crate) fn resolve_origin_agent_cluster(
+        &mut self,
+        browsing_instance: BrowsingInstanceId,
+        origin: &url::Origin,
+        cross_origin_isolated_group: bool,
+        header: net::origin_agent_cluster::OriginAgentClusterValue,
+    ) -> OriginAgentClusterState {
+        use net::origin_agent_cluster::{
+            OriginAgentClusterValue, is_potentially_trustworthy_origin,
+        };
+        if !origin.is_tuple() {
+            return OriginAgentClusterState::OriginKeyedLogical;
+        }
+        let trustworthy = is_potentially_trustworthy_origin(origin);
+        if !trustworthy && !cross_origin_isolated_group {
+            return OriginAgentClusterState::SiteKeyed;
+        }
+        let table = self
+            .origin_agent_clusters
+            .entry(browsing_instance)
+            .or_default();
+        if let Some(&existing) = table.get(origin) {
+            return existing;
+        }
+        let decided = if cross_origin_isolated_group {
+            if trustworthy && header == OriginAgentClusterValue::True {
+                OriginAgentClusterState::OriginKeyedProcess
+            } else {
+                OriginAgentClusterState::OriginKeyedLogical
+            }
+        } else {
+            match header {
+                OriginAgentClusterValue::True => OriginAgentClusterState::OriginKeyedProcess,
+                OriginAgentClusterValue::False => OriginAgentClusterState::SiteKeyed,
+                OriginAgentClusterValue::Absent => OriginAgentClusterState::OriginKeyedLogical,
+            }
+        };
+        table.insert(origin.clone(), decided);
+        decided
+    }
+
+    /// Drops OAC maps for browsing instances no longer referenced by any live
+    /// `SiteInstance` in `self.hosts`.
+    fn prune_origin_agent_clusters(&mut self) {
+        if self.origin_agent_clusters.is_empty() {
+            return;
+        }
+        let live: HashSet<BrowsingInstanceId> = self
+            .hosts
+            .values()
+            .flat_map(|hosted| hosted.site_instances.iter())
+            .filter_map(Weak::upgrade)
+            .map(|instance| instance.browsing_instance)
+            .collect();
+        self.origin_agent_clusters
+            .retain(|browsing_instance, _| live.contains(browsing_instance));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn origin_agent_cluster_browsing_instances(&self) -> usize {
+        self.origin_agent_clusters.len()
     }
 
     /// Attaches a new [`SiteInstance`] (for `browsing_instance`) to an
@@ -413,9 +537,12 @@ impl RenderProcessHosts {
             }
             return None;
         }
-        self.hosts
+        let removed = self
+            .hosts
             .remove(&instance.renderer)
-            .map(|hosted| hosted.host)
+            .map(|hosted| hosted.host);
+        self.prune_origin_agent_clusters();
+        removed
     }
 
     /// Routes a message from `renderer` (envelope `local_root`, payload `msg`).
@@ -786,5 +913,158 @@ mod tests {
         assert_eq!(hosts.len(), 2);
         assert!(hosts.host(&kept).is_some());
         assert!(hosts.host(&next).is_some());
+    }
+
+    #[test]
+    fn oac_three_states_sticky_per_browsing_instance_and_isolated_overrides() {
+        use net::origin_agent_cluster::OriginAgentClusterValue::{Absent, False, True};
+
+        let origin = |url: &str| url::Url::parse(url).unwrap().origin();
+        let a = origin("https://a.example/");
+        let b = origin("https://b.example/");
+        let c = origin("https://c.example/");
+        let http_insecure = origin("http://a.example/");
+        let http_local = origin("http://localhost:8000/");
+
+        let mut hosts = RenderProcessHosts::new();
+        let bi1 = BrowsingInstanceId::new();
+        let bi2 = BrowsingInstanceId::new();
+
+        // Explicit ?1 -> OriginKeyedProcess; sticks even if later header is ?0 or Absent.
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &a, false, True),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &a, false, False),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &a, false, Absent),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
+
+        // Explicit ?0 -> SiteKeyed; sticks even if later header is ?1 or Absent.
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &b, false, False),
+            OriginAgentClusterState::SiteKeyed
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &b, false, True),
+            OriginAgentClusterState::SiteKeyed
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &b, false, Absent),
+            OriginAgentClusterState::SiteKeyed
+        );
+
+        // Absent (Chrome default) -> OriginKeyedLogical; sticks even if later ?0 or ?1.
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &c, false, Absent),
+            OriginAgentClusterState::OriginKeyedLogical
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &c, false, False),
+            OriginAgentClusterState::OriginKeyedLogical
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &c, false, True),
+            OriginAgentClusterState::OriginKeyedLogical
+        );
+
+        // Another browsing instance starts fresh for the same origins.
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi2, &a, false, False),
+            OriginAgentClusterState::SiteKeyed
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi2, &b, false, True),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
+
+        // Cross-origin isolated group overrides ?0 to OriginKeyedLogical, while
+        // explicit ?1 still gets OriginKeyedProcess.
+        let bi_coi = BrowsingInstanceId::new();
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi_coi, &a, true, False),
+            OriginAgentClusterState::OriginKeyedLogical
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi_coi, &b, true, True),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi_coi, &c, true, Absent),
+            OriginAgentClusterState::OriginKeyedLogical
+        );
+
+        // Non-potentially-trustworthy HTTP is always SiteKeyed (ignores ?1),
+        // while loopback http://localhost is trustworthy.
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &http_insecure, false, True),
+            OriginAgentClusterState::SiteKeyed
+        );
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &http_local, false, True),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
+
+        // Opaque origins are always OriginKeyedLogical and never stored in the map.
+        let bi_opaque = BrowsingInstanceId::new();
+        let before = hosts.origin_agent_cluster_browsing_instances();
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi_opaque, &url::Origin::new_opaque(), false, False),
+            OriginAgentClusterState::OriginKeyedLogical
+        );
+        assert_eq!(hosts.origin_agent_cluster_browsing_instances(), before);
+    }
+
+    #[test]
+    fn oac_browsing_instance_tables_are_pruned_when_last_host_leaves() {
+        use net::origin_agent_cluster::OriginAgentClusterValue::{False, True};
+
+        let a = url::Url::parse("https://a.example/").unwrap().origin();
+        let mut hosts = RenderProcessHosts::new();
+
+        // Resolving for a new BI immediately before `add` must survive `add`'s prune.
+        let bi1 = BrowsingInstanceId::new();
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &a, false, True),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
+        let inst1_a = hosts.add(bi1, detached(), ROOT_A, TabId(1), FrameTreeNodeId::new());
+        assert_eq!(hosts.origin_agent_cluster_browsing_instances(), 1);
+
+        // Adding a second host in the same BI keeps the table when the first is released.
+        let inst1_b = hosts.add(bi1, detached(), ROOT_B, TabId(2), FrameTreeNodeId::new());
+        assert!(hosts.release_local_root(&inst1_a, ROOT_A).is_some());
+        drop(inst1_a);
+        assert_eq!(hosts.origin_agent_cluster_browsing_instances(), 1);
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi1, &a, false, False),
+            OriginAgentClusterState::OriginKeyedProcess,
+            "BI1 entry must remain while another host in BI1 is live"
+        );
+
+        // Releasing the last host in BI1 prunes BI1's OAC table.
+        assert!(hosts.release_local_root(&inst1_b, ROOT_B).is_some());
+        drop(inst1_b);
+        assert_eq!(hosts.origin_agent_cluster_browsing_instances(), 0);
+
+        // A dead BI whose SiteInstance was dropped without explicit release is
+        // pruned when the next host is added, while the new BI's pre-resolved
+        // entry is kept.
+        let bi2 = BrowsingInstanceId::new();
+        hosts.resolve_origin_agent_cluster(bi2, &a, false, False);
+        let inst2 = hosts.add(bi2, detached(), ROOT_A, TabId(3), FrameTreeNodeId::new());
+        drop(inst2);
+        let bi3 = BrowsingInstanceId::new();
+        hosts.resolve_origin_agent_cluster(bi3, &a, false, True);
+        let _inst3 = hosts.add(bi3, detached(), ROOT_C, TabId(4), FrameTreeNodeId::new());
+        assert_eq!(hosts.origin_agent_cluster_browsing_instances(), 1);
+        assert_eq!(
+            hosts.resolve_origin_agent_cluster(bi3, &a, false, False),
+            OriginAgentClusterState::OriginKeyedProcess
+        );
     }
 }

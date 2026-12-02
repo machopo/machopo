@@ -1287,12 +1287,15 @@ pub trait ScriptEngine: ParserHost {
         time_origin: Instant,
         flags: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
+        origin_agent_cluster: bool,
     ) -> Option<NodeRoot> {
         let document = self.create_window(frame, url, time_origin)?;
+        let opaque = flags.contains(protocol::sandbox::SandboxFlags::ORIGIN);
         self.dom_mut().mutate(|cx| {
             let document = document.get(cx.gc);
             crate::frame::set_document_sandbox(cx, document, flags);
             crate::frame::set_document_cross_origin_isolated(cx, document, cross_origin_isolated);
+            cx.set_document_origin_agent_cluster(document, origin_agent_cluster || opaque);
         });
         Some(document)
     }
@@ -1304,8 +1307,15 @@ pub trait ScriptEngine: ParserHost {
     /// (V8's security tokens) has them follow.
     fn inherit_origin(&mut self, frame: crate::FrameId, document: &NodeRoot, source: &NodeRoot) {
         let _ = frame;
-        self.dom_mut()
-            .mutate(|cx| cx.set_origin_source(document.get(cx.gc), source.get(cx.gc)));
+        self.dom_mut().mutate(|cx| {
+            let doc = document.get(cx.gc);
+            if cx.has_opaque_origin(doc) {
+                return;
+            }
+            let src = source.get(cx.gc);
+            cx.set_origin_source(doc, src);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(src));
+        });
     }
 
     /// What the engine asks the host to do for local root `root`'s frames

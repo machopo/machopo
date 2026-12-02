@@ -572,6 +572,26 @@ impl<'gc> Cx<'_, 'gc> {
             .map(|url| url.origin())
     }
 
+    /// Sets whether `document`'s agent cluster is origin-keyed
+    /// (`window.originAgentCluster`).
+    pub fn set_document_origin_agent_cluster(&self, document: NodeRef<'gc>, origin_keyed: bool) {
+        self.ensure_document_data(document)
+            .origin_agent_cluster
+            .set(origin_keyed);
+    }
+
+    /// Whether `document`'s agent cluster is origin-keyed
+    /// (`window.originAgentCluster`; Blink's
+    /// `LocalDOMWindow::originAgentCluster`). Opaque origins are always
+    /// origin-keyed.
+    pub fn document_origin_agent_cluster(&self, document: NodeRef<'gc>) -> bool {
+        if self.has_opaque_origin(document) {
+            return true;
+        }
+        self.document_data(document)
+            .is_none_or(|data| data.origin_agent_cluster.get())
+    }
+
     /// `document`'s loader is `loader`, as its host committed it.
     pub fn set_document_loader(&self, document: NodeRef<'gc>, loader: DocumentLoader) {
         let data = self.ensure_document_data(document);

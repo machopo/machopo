@@ -1013,12 +1013,15 @@ impl ScriptEngine for V8Engine {
         time_origin: Instant,
         flags: dom_api::SandboxFlags,
         cross_origin_isolated: bool,
+        origin_agent_cluster: bool,
     ) -> Option<NodeRoot> {
         let opaque = flags.contains(dom_api::SandboxFlags::ORIGIN);
         let document =
             self.create_window_reusing(frame, url, time_origin, !opaque, cross_origin_isolated)?;
         self.state().dom.mutate(|cx| {
-            dom_api::set_document_sandbox(cx, document.get(cx.gc), flags);
+            let doc = document.get(cx.gc);
+            dom_api::set_document_sandbox(cx, doc, flags);
+            cx.set_document_origin_agent_cluster(doc, origin_agent_cluster || opaque);
         });
         if opaque {
             self.give_opaque_token(frame);
@@ -1039,8 +1042,11 @@ impl ScriptEngine for V8Engine {
         }
         let state = self.state();
         let (origin_document, origin) = state.dom.mutate(|cx| {
-            cx.set_origin_source(document.get(cx.gc), source.get(cx.gc));
-            let origin_document = cx.origin_document(source.get(cx.gc));
+            let doc = document.get(cx.gc);
+            let src = source.get(cx.gc);
+            cx.set_origin_source(doc, src);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(src));
+            let origin_document = cx.origin_document(src);
             (
                 cx.node_id(origin_document),
                 cx.document_origin(origin_document),

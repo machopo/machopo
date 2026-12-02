@@ -38,6 +38,9 @@ pub(super) struct NavigationCommit {
     /// Its realm has the cross-origin isolated capability, as the browser
     /// worked it out.
     pub(super) cross_origin_isolated: bool,
+    /// Its agent cluster is origin-keyed, as the browser decided for its
+    /// browsing instance.
+    pub(super) origin_agent_cluster: bool,
     /// The script engine the browser selected for this document.
     pub(super) script_engine: ScriptEngineKind,
     /// Target name (`window.name`) carried from the browser's `FrameTreeNode`

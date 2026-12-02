@@ -546,6 +546,7 @@ impl RendererHandle {
             script_engine: params.script_engine,
             frame_name: params.frame_name,
             cross_origin_isolated: params.cross_origin_isolated,
+            origin_agent_cluster: params.origin_agent_cluster,
             origin_source,
         });
         completer
@@ -1695,6 +1696,9 @@ pub(crate) struct CommitParams {
     /// The document's realm is cross-origin isolated
     /// (`CommitNavigation`'s `cross_origin_isolated`).
     cross_origin_isolated: bool,
+    /// The document's agent cluster is origin-keyed
+    /// (`CommitNavigation`'s `origin_agent_cluster`).
+    origin_agent_cluster: bool,
     /// What the document is sandboxed by: its frame's pending flags as the
     /// navigation started (Chromium's `commit_params_->frame_policy`).
     sandbox_flags: protocol::sandbox::SandboxFlags,
@@ -1735,6 +1739,9 @@ pub(crate) struct CommittedDocument {
     /// in a secure context), or the one it inherits (`about:blank`,
     /// `about:srcdoc`, a blob URL's); an empty one for an error page.
     pub(crate) policy_container: net::policy_container::PolicyContainer,
+    /// Parsed `Origin-Agent-Cluster` header of the final HTTP response
+    /// (`Absent` for local schemes, blobs, built-ins, and error pages).
+    pub(crate) origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue,
 }
 
 impl CommittedDocument {
@@ -1750,6 +1757,7 @@ impl CommittedDocument {
             loaded: None,
             error_page: false,
             policy_container: net::policy_container::PolicyContainer::default(),
+            origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue::Absent,
         }
     }
 
@@ -1784,6 +1792,12 @@ impl CommitParams {
         self.cross_origin_isolated = cross_origin_isolated;
     }
 
+    /// Whether the document's agent cluster is origin-keyed, as the browser
+    /// decided for its browsing instance as it commits.
+    pub(crate) fn set_origin_agent_cluster(&mut self, origin_agent_cluster: bool) {
+        self.origin_agent_cluster = origin_agent_cluster;
+    }
+
     /// Whether the page before may stay shown till it is drawn, as the
     /// browser decided as it commits.
     pub(crate) fn set_paint_holding(&mut self, paint_holding: bool) {
@@ -1812,6 +1826,7 @@ impl CommitParams {
             navigation_type,
             paint_holding: true,
             cross_origin_isolated: false,
+            origin_agent_cluster: true,
             sandbox_flags,
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,

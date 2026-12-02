@@ -54,6 +54,7 @@ mod navigations;
 mod navigator;
 mod navigator_apis;
 mod node_tree;
+mod origin_agent_cluster;
 mod performance;
 mod queries;
 mod ranges;

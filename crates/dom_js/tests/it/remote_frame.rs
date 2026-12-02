@@ -603,6 +603,7 @@ fn swap_remote_to_local_restores_local_child_in_place_without_create_notificatio
             Instant::now(),
             SandboxFlags::FORMS | SandboxFlags::ORIGIN,
             false,
+            true,
         )
         .expect("commit in restored local child");
     assert!(engine.dom_mut().read(|cx| {
@@ -629,7 +630,14 @@ fn a_child_made_local_again_has_its_parents_capability() {
             .set_frame_client(Box::new(RecordingClient::default()));
         let url = "https://a.test/";
         engine
-            .create_sandboxed_window(root, url, Instant::now(), SandboxFlags::NONE, isolated)
+            .create_sandboxed_window(
+                root,
+                url,
+                Instant::now(),
+                SandboxFlags::NONE,
+                isolated,
+                true,
+            )
             .expect("the parent's window");
         run_in(
             &mut engine,

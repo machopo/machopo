@@ -311,7 +311,14 @@ fn a_new_windows_initial_about_blank_has_its_openers_capability() {
         let url = "https://example.test/dir/page";
         let (mut engine, root, _, _) = setup(url, OpenMode::Allow);
         engine
-            .create_sandboxed_window(root, url, Instant::now(), SandboxFlags::NONE, isolated)
+            .create_sandboxed_window(
+                root,
+                url,
+                Instant::now(),
+                SandboxFlags::NONE,
+                isolated,
+                true,
+            )
             .expect("the opener's window");
         let result = eval_in(
             &mut engine,
@@ -866,6 +873,7 @@ fn sandbox_without_allow_popups_blocks_window_open_without_calling_host() {
             Instant::now(),
             SandboxFlags::POPUPS,
             false,
+            true,
         )
         .unwrap();
     let got = eval_in(

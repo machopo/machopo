@@ -203,7 +203,7 @@ pub(crate) fn from_transferable(
             .collect(),
         agent_cluster: message
             .locked_to_agent_cluster
-            .then(|| Box::new(dom::AgentCluster::new(0, url::Origin::new_opaque()))),
+            .then(|| Box::new(dom::AgentCluster::unique())),
     }
 }
 
@@ -213,7 +213,7 @@ fn agent_cluster_of(
     scope: &mut v8::PinScope<'_, '_>,
     context: v8::Local<'_, v8::Context>,
 ) -> dom::AgentCluster {
-    let own = || dom::AgentCluster::new(0, url::Origin::new_opaque());
+    let own = dom::AgentCluster::unique;
     let Some(mut scope) = state::scope(scope) else {
         return own();
     };

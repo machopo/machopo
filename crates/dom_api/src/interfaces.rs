@@ -1171,6 +1171,7 @@ crate::declare! {
         #[replaceable]
         attribute origin: DomString, get = window_or_worker_global_scope::origin;
         attribute crossOriginIsolated: bool, get = window_or_worker_global_scope::cross_origin_isolated;
+        attribute originAgentCluster: bool, get = window_or_worker_global_scope::origin_agent_cluster;
         // HTML's `Window.prototype.close` / `closed` (cross-origin accessible).
         #[cross_origin]
         method close() = frame::close;
@@ -1931,6 +1932,7 @@ crate::declare! {
         attribute implementation: DOMImplementation, get = document::implementation;
         attribute URL: DomString, get = document::url;
         attribute documentURI: DomString, get = document::url;
+        attribute domain: DomString, get = document::domain;
         attribute compatMode: DomString, get = document::compat_mode;
         attribute defaultView: Option<Window>, get = document::default_view;
         // Its window's, `[PutForwards=href]`; none without one.

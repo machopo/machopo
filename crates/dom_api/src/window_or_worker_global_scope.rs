@@ -75,6 +75,16 @@ pub(crate) fn cross_origin_isolated<'gc>(
     Ok(cx.context_cross_origin_isolated(cx.window_context(this)))
 }
 
+/// `Window.originAgentCluster` (HTML; Blink's
+/// `LocalDOMWindow::originAgentCluster`): whether the window's surrounding
+/// agent cluster is keyed by origin. Exposed on `Window` only, not workers.
+pub(crate) fn origin_agent_cluster<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+) -> Result<bool, ApiError> {
+    Ok(cx.document_origin_agent_cluster(cx.window_document(this)))
+}
+
 /// A worker's global's `crossOriginIsolated`: its owner's, as it was made.
 pub(crate) fn worker_cross_origin_isolated<'gc>(
     cx: &ApiCx<'_, 'gc>,

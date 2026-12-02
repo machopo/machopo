@@ -185,6 +185,9 @@ pub(super) struct ChildCommit<'a> {
     /// Its realm has the cross-origin isolated capability, as the browser
     /// worked it out.
     pub(super) cross_origin_isolated: bool,
+    /// Its agent cluster is origin-keyed, as the browser decided for its
+    /// browsing instance.
+    pub(super) origin_agent_cluster: bool,
 }
 
 /// A committed document's content type (its MIME type's essence: the
@@ -405,6 +408,7 @@ impl ActiveRoot<'_> {
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
+        origin_agent_cluster: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
     ) {
@@ -495,6 +499,7 @@ impl ActiveRoot<'_> {
                 origin,
                 sandbox,
                 cross_origin_isolated,
+                origin_agent_cluster,
             )
             .expect("the top-level frame is the engine's");
         if let Some(mut lr) = engine.local_root(top) {
@@ -1097,6 +1102,20 @@ impl ActiveRoot<'_> {
             .read(|cx| dom_api::document_sandbox(cx, document.get(cx.gc)))
     }
 
+    /// Whether `owner`'s current content document is origin-keyed (inherited
+    /// by a renderer-committed `javascript:` URL document replacing it,
+    /// including before `ensure_child_document` has run for an initial
+    /// `about:blank`).
+    fn child_origin_agent_cluster(&mut self, owner: &NodeRoot) -> bool {
+        let Some(engine) = self.engine.as_mut() else {
+            return true;
+        };
+        engine.dom_mut().read(|cx| {
+            cx.content_document(owner.get(cx.gc))
+                .is_none_or(|doc| cx.document_origin_agent_cluster(doc))
+        })
+    }
+
     /// The top-level frame's document's URL (`document_url`).
     fn top_document_url(&mut self) -> Option<Url> {
         let top = self.root.render_frames.top()?;
@@ -1554,6 +1573,12 @@ impl ActiveRoot<'_> {
         let cross_origin_isolated = navigation
             .as_ref()
             .is_some_and(|navigation| navigation.cross_origin_isolated);
+        // Its agent cluster keying: the browser's say, or inherited from the
+        // previous document for a renderer-committed `javascript:` URL.
+        let origin_agent_cluster = match &navigation {
+            Some(navigation) => navigation.origin_agent_cluster,
+            None => self.child_origin_agent_cluster(&owner),
+        };
         let document_id = crate::frame_view::next_document_id();
         let (now, time_origin, timing) = match &navigation {
             Some(navigation) => (
@@ -1621,6 +1646,7 @@ impl ActiveRoot<'_> {
             now,
             sandbox,
             cross_origin_isolated,
+            origin_agent_cluster,
         ) else {
             return;
         };

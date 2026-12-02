@@ -42,13 +42,6 @@ pub(crate) enum SiteInfo {
 impl SiteInfo {
     /// An origin-keyed web `SiteInfo` for `origin` (when `origin` is a tuple
     /// origin; an opaque origin is already unique by its opaque `Site`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "origin-keyed SiteInfo reserved for Origin-Agent-Cluster ?1"
-        )
-    )]
     pub(crate) fn for_origin(origin: url::Origin) -> Self {
         let site = Site::of(&origin);
         let origin = origin.is_tuple().then_some(origin);
@@ -56,6 +49,49 @@ impl SiteInfo {
             site,
             origin,
             isolation: None,
+        }
+    }
+
+    /// Narrows or widens a web `SiteInfo`'s origin lock while keeping its
+    /// `site` and `isolation`: `Some(tuple)` for an origin-keyed process
+    /// (`Origin-Agent-Cluster: ?1`), `None` for a site-keyed process. Non-web
+    /// sites and opaque origins leave `self` unchanged.
+    pub(crate) fn with_origin(self, origin: Option<url::Origin>) -> Self {
+        match self {
+            Self::Web {
+                site, isolation, ..
+            } => Self::Web {
+                site,
+                origin: origin.filter(url::Origin::is_tuple),
+                isolation,
+            },
+            other => other,
+        }
+    }
+
+    /// Whether `self` and `other` are of the same site and cross-origin
+    /// isolation group, ignoring origin-keyed process narrowing (`origin`):
+    /// used for browser-initiated cross-site browsing-instance swaps
+    /// (`kSecuritySwap`, Chromium's `IsSameSite`), so same-site navigations to
+    /// or from an `Origin-Agent-Cluster: ?1` origin stay in the same browsing
+    /// instance.
+    pub(crate) fn is_same_site(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Web {
+                    site: a,
+                    isolation: iso_a,
+                    ..
+                },
+                Self::Web {
+                    site: b,
+                    isolation: iso_b,
+                    ..
+                },
+            ) => a == b && iso_a == iso_b,
+            (Self::File, Self::File) => true,
+            (Self::BuiltIn(a), Self::BuiltIn(b)) => a == b,
+            _ => false,
         }
     }
 
@@ -436,6 +472,69 @@ mod tests {
         assert_eq!(
             SiteInfo::of_subframe("about:demo", &opaque),
             Some(SiteInfo::BuiltIn("demo".to_owned()))
+        );
+    }
+
+    #[test]
+    fn is_same_site_ignores_origin_narrowing_but_keeps_site_and_isolation() {
+        let a_origin = url::Url::parse("https://a.example.com/").unwrap().origin();
+        let b_origin = url::Url::parse("https://b.example.com/").unwrap().origin();
+        let other_origin = url::Url::parse("https://other.test/").unwrap().origin();
+
+        let site_keyed = site("https://a.example.com/").unwrap();
+        let a_keyed = SiteInfo::for_origin(a_origin.clone());
+        let b_keyed = SiteInfo::for_origin(b_origin.clone());
+        let other = site("https://other.test/").unwrap();
+
+        assert!(site_keyed.is_same_site(&a_keyed));
+        assert!(a_keyed.is_same_site(&site_keyed));
+        assert!(a_keyed.is_same_site(&b_keyed));
+        assert!(!a_keyed.is_same_site(&other));
+        assert!(!a_keyed.is_same_site(&SiteInfo::File));
+        assert!(SiteInfo::File.is_same_site(&SiteInfo::File));
+        assert!(
+            SiteInfo::BuiltIn("demo".to_owned())
+                .is_same_site(&SiteInfo::BuiltIn("demo".to_owned()))
+        );
+        assert!(
+            !SiteInfo::BuiltIn("demo".to_owned())
+                .is_same_site(&SiteInfo::BuiltIn("other".to_owned()))
+        );
+
+        let a_iso = a_keyed.clone().isolated(Some(a_origin.clone()));
+        let b_iso = b_keyed.clone().isolated(Some(a_origin.clone()));
+        let other_iso = a_keyed.clone().isolated(Some(other_origin));
+        assert!(a_iso.is_same_site(&b_iso));
+        assert!(!a_iso.is_same_site(&a_keyed));
+        assert!(!a_iso.is_same_site(&other_iso));
+    }
+
+    #[test]
+    fn with_origin_narrows_widens_and_ignores_opaque_or_non_web() {
+        let a_origin = url::Url::parse("https://a.example/").unwrap().origin();
+        let iso = Some(a_origin.clone());
+        let base = site("https://a.example/").unwrap().isolated(iso.clone());
+
+        let narrowed = base.clone().with_origin(Some(a_origin.clone()));
+        assert_eq!(narrowed, SiteInfo::for_origin(a_origin).isolated(iso));
+
+        let widened = narrowed.clone().with_origin(None);
+        assert_eq!(widened, base);
+
+        let opaque_ignored = narrowed.with_origin(Some(url::Origin::new_opaque()));
+        assert_eq!(opaque_ignored, base);
+
+        assert_eq!(
+            SiteInfo::File.with_origin(Some(
+                url::Url::parse("https://a.example/").unwrap().origin()
+            )),
+            SiteInfo::File
+        );
+        assert_eq!(
+            SiteInfo::BuiltIn("demo".to_owned()).with_origin(Some(
+                url::Url::parse("https://a.example/").unwrap().origin()
+            )),
+            SiteInfo::BuiltIn("demo".to_owned())
         );
     }
 }

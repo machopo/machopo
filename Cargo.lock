@@ -1197,6 +1197,7 @@ dependencies = [
  "gfx",
  "icu_properties",
  "rustc-hash 2.1.3",
+ "site",
  "tracing",
  "url",
 ]

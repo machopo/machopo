@@ -18,6 +18,7 @@ mod dom_storage;
 mod loaders;
 mod multi_local_root;
 mod navigation;
+mod origin_agent_cluster;
 mod popup_blocker;
 mod process_swap;
 mod profile;
