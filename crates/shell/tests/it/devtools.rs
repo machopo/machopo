@@ -1799,7 +1799,7 @@ fn page_with_a_frame_of_another_site(page: &mut Client, routes: &[(&str, Route)]
 /// on its way to the renderer before isn't answered there.
 #[test]
 fn a_frame_targets_session_goes_on_in_its_next_renderer() {
-    let machopo = Machopo::start();
+    let machopo = Machopo::start_with(&["--host-resolver-rules", "MAP *.localhost 127.0.0.1"]);
     let (mut page, _target) = page(&machopo);
     page.call(
         None,
@@ -1891,7 +1891,7 @@ fn a_frame_targets_session_goes_on_in_its_next_renderer() {
 /// page's.
 #[test]
 fn a_frame_in_a_frame_is_attached_by_the_frame_around_it() {
-    let machopo = Machopo::start();
+    let machopo = Machopo::start_with(&["--host-resolver-rules", "MAP *.localhost 127.0.0.1"]);
     let (mut page, _target) = page(&machopo);
     let child_url = page_with_a_frame_of_another_site(
         &mut page,
