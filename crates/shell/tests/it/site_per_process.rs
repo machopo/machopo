@@ -3287,6 +3287,7 @@ impl OopifDisplayHarness {
         let mut hosts = RenderProcessHosts::new();
         let mut factory = OopifTabs {
             launcher,
+            site_per_process: true,
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,

@@ -4621,6 +4621,9 @@ mod tests {
                 hidden: false,
                 focused: true,
                 is_focused_frame: true,
+                replaces: None,
+                opener: None,
+                opened_by_script: false,
             },
         ));
         assert!(thread.handle_message(
@@ -4640,6 +4643,9 @@ mod tests {
                 hidden: false,
                 focused: true,
                 is_focused_frame: false,
+                replaces: None,
+                opener: None,
+                opened_by_script: false,
             },
         ));
 
@@ -4726,12 +4732,14 @@ mod tests {
             None,
             RendererMsg::DestroyLocalRoot {
                 local_root: root_a2,
+                swap: None,
             },
         ));
         assert!(thread.handle_message(
             None,
             RendererMsg::DestroyLocalRoot {
                 local_root: root_a1,
+                swap: None,
             },
         ));
         shutdown_test_thread(thread);

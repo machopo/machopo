@@ -157,6 +157,7 @@
   - macOS（5b）：`cargo test -p ipc`（234 個）；`cargo test -p shell --test it message_`（23 個）；`cargo fmt --check`；`cargo clippy -p ipc -p shell --all-targets -- -D warnings`；`sanity.py` 的 `unsafe`、`numerics`、`tests`、`docs`、`deps`。`cargo test --workspace` 沒有跑。
   - Windows（5b）：`cargo test -p ipc`；`cargo test -p shell --test it message_`（23 個）；`cargo fmt --check`；`sanity.py` 的 `unsafe`、`numerics`、`tests`、`docs`。整個 workspace：第一次 `cargo test --workspace` 在 `shell` 失敗兩個（`automation_pipe` 的那兩個），第二次在 `ipc` 失敗一個（`lanes` 的那一個），都修了之後 `cargo test --workspace --no-fail-fast` 5713 個通過、0 個失敗、2 個略過；`cargo clippy --workspace --all-targets -- -D warnings` 通過。
 - **最後的檢查**（2026-12-02，Linux，Fedora 45，x86_64，三個平台的 commit 都拉下來之後）：`cargo test --workspace` 5707 個通過（macOS、Windows 那兩段寫的 `process_channel` 和 `lanes` 的測試在 Linux 上也編過、跑過了）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`test.py browser fuzz` 5 分鐘（25 萬次）沒有 crash；現況文件裡關於這份 RFC 的敘述對著程式核對過一次（唯讀的 agent：改了 8 處過期的，多半是通道只有 Linux 時寫的句子和「三個模型」）。
+- **merge 前的 rebase**（2026-12-02）：`main` 多了 `I2`（跨 process 的 focus 和鍵盤）和它之後的 5 個 commit。文字的衝突之外有三處要改才編得過，都在 `main` 新加的測試裡：把 iframe 標成遠端改成建一個遠端 window（`set_remote_frame` 在這份的第 1 段換掉了）；`CreateLocalRoot`、`DestroyLocalRoot` 補上這份加的欄位；`shell` 的測試用的 `OopifTabs` 補 `site_per_process`。這三處放在 rebase 之後的一個 commit，所以 rebase 過的那 16 個 commit 單獨拿出來不一定編得過，最後的狀態才是檢查過的：`cargo test --workspace` 5727 個通過、`cargo fmt --check`、clippy、`sanity.py` 七項。
 
 ### 排程之前（2026-12-01，Linux，Fedora 45，x86_64）
 

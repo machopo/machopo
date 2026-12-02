@@ -2962,52 +2962,6 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
     let c_url = srv.url_for_host("c.test", "/c");
     let d_url = srv.url_for_host("d.test", "/d");
     let a_local_url = srv.url_for_host("a.test", "/alocal");
-/// Every frame of the tree is, in each renderer that has one of its frames,
-/// either that renderer's or proxied there (`CreateProxiesForSiteInstance`,
-/// `CreateProxiesForChildFrame`): not its ancestors alone.
-fn assert_mirrored(tab: &OopifTab) {
-    let tree = tab.contents.frame_tree();
-    let mut frames = vec![tree.root()];
-    let mut at = 0;
-    while let Some(&frame) = frames.get(at) {
-        frames.extend(tree.children(frame).iter().copied());
-        at += 1;
-    }
-    let renderers: std::collections::BTreeSet<_> = frames
-        .iter()
-        .filter_map(|&frame| tree.renderer_id(frame))
-        .collect();
-    for &frame in &frames {
-        for &renderer in &renderers {
-            let local = tree.renderer_id(frame) == Some(renderer);
-            assert_ne!(
-                local,
-                tree.has_proxy_in(frame, renderer),
-                "frame {frame:?} in renderer {renderer:?}: its own ({local}) or a proxy, not both"
-            );
-        }
-    }
-}
-
-/// A page with frames of two other sites, one with a frame of a third
-/// inside: each of the four renderers mirrors the whole tree, as each frame
-/// commits, as a frame is made later, as one moves to another's process and
-/// as one goes.
-#[test]
-fn every_renderer_of_a_tree_mirrors_all_of_it() {
-    let srv = server(&[
-        ("/b", Route::ok("text/html", "<p>b</p>")),
-        ("/b2", Route::ok("text/html", "<p>b2</p>")),
-        ("/d", Route::ok("text/html", "<p>d</p>")),
-    ]);
-    let b_url = srv.url_for_host("b.test", "/b");
-    let b2_url = srv.url_for_host("b.test", "/b2");
-    let d_url = srv.url_for_host("d.test", "/d");
-    let c_srv = server(&[(
-        "/c",
-        Route::ok("text/html", format!("<iframe src=\"{d_url}\"></iframe>")),
-    )]);
-    let c_url = c_srv.url_for_host("c.test", "/c");
     let top_srv = server(&[(
         "/",
         Route::ok(
@@ -3026,17 +2980,6 @@ fn every_renderer_of_a_tree_mirrors_all_of_it() {
 
     let mut tab = OopifTab::start(in_process_launcher(), true);
     tab.contents.set_focus(true);
-                "<title>top</title><iframe id=one src=\"{b_url}\"></iframe>\
-                 <iframe id=two src=\"{c_url}\"></iframe>"
-            ),
-        ),
-    )]);
-    let committed = |tab: &OopifTab, frame, url: &str| {
-        let tree = tab.contents.frame_tree();
-        tree.url(frame) == Some(url) && !tree.has_speculative(frame)
-    };
-
-    let mut tab = OopifTab::start(in_process_launcher(), true);
     tab.navigate(top_srv.url_for_host("a.test", "/"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -3453,6 +3396,76 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         "MAX_FOCUS_ADVANCE_HOPS must bound cyclic handoffs and release input_in_flight"
     );
 
+    tab.shutdown();
+}
+
+/// Every frame of the tree is, in each renderer that has one of its frames,
+/// either that renderer's or proxied there (`CreateProxiesForSiteInstance`,
+/// `CreateProxiesForChildFrame`): not its ancestors alone.
+fn assert_mirrored(tab: &OopifTab) {
+    let tree = tab.contents.frame_tree();
+    let mut frames = vec![tree.root()];
+    let mut at = 0;
+    while let Some(&frame) = frames.get(at) {
+        frames.extend(tree.children(frame).iter().copied());
+        at += 1;
+    }
+    let renderers: std::collections::BTreeSet<_> = frames
+        .iter()
+        .filter_map(|&frame| tree.renderer_id(frame))
+        .collect();
+    for &frame in &frames {
+        for &renderer in &renderers {
+            let local = tree.renderer_id(frame) == Some(renderer);
+            assert_ne!(
+                local,
+                tree.has_proxy_in(frame, renderer),
+                "frame {frame:?} in renderer {renderer:?}: its own ({local}) or a proxy, not both"
+            );
+        }
+    }
+}
+
+/// A page with frames of two other sites, one with a frame of a third
+/// inside: each of the four renderers mirrors the whole tree, as each frame
+/// commits, as a frame is made later, as one moves to another's process and
+/// as one goes.
+#[test]
+fn every_renderer_of_a_tree_mirrors_all_of_it() {
+    let srv = server(&[
+        ("/b", Route::ok("text/html", "<p>b</p>")),
+        ("/b2", Route::ok("text/html", "<p>b2</p>")),
+        ("/d", Route::ok("text/html", "<p>d</p>")),
+    ]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let b2_url = srv.url_for_host("b.test", "/b2");
+    let d_url = srv.url_for_host("d.test", "/d");
+    let c_srv = server(&[(
+        "/c",
+        Route::ok("text/html", format!("<iframe src=\"{d_url}\"></iframe>")),
+    )]);
+    let c_url = c_srv.url_for_host("c.test", "/c");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<title>top</title><iframe id=one src=\"{b_url}\"></iframe>\
+                 <iframe id=two src=\"{c_url}\"></iframe>"
+            ),
+        ),
+    )]);
+    let committed = |tab: &OopifTab, frame, url: &str| {
+        let tree = tab.contents.frame_tree();
+        tree.url(frame) == Some(url) && !tree.has_speculative(frame)
+    };
+
+    let mut tab = OopifTab::start(in_process_launcher(), true);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == 2
             && committed(tab, children[0], &b_url)
             && committed(tab, children[1], &c_url)
             && tree

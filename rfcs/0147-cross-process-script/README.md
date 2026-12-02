@@ -220,6 +220,7 @@ Browser 的 IO thread 上一個 port 的 router（`browser::port_router`；實�
 - user activation 跨 process 的同步（Chromium 在 Browser 也記一份）。
 - `postMessage` 的 `includeUserActivation`、`delegate`。
 - Browser 也查一次「sandbox 的 frame 能不能導覽這個目標」（第 15 條的 B）：擋被攻破的 sandbox iframe 把最上層導走。
+- 對遠端的子 frame 的 window 呼叫 `focus()` 換 focused frame：`I2`（[RFC 0148](../0148-oopif-focus-and-keyboard/README.md)）在這份 rebase 之前進了 `main`，它的 `FocusRemoteFrame` 現在只有 `<iframe>` 元素的 `focus()`、點擊和 Tab 會送；第 8 條留下的這一半可以接上去。
 - region 額度的回收：一對 renderer 之間最後一個 port 關掉時關通道；額度不夠時收回別的通道空著的 region（第 28 條）。
 - window 的 `postMessage` 也用通道（第 27 條）；port 回到原本的 process 時接回本地的 pipe；帶 `SharedArrayBuffer` 的訊息經過跨 process 的 port。
 - port router 的 fuzz（對著模型）。

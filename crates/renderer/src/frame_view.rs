@@ -5429,7 +5429,11 @@ mod tests {
             let selection = cx.document_selection(doc);
             let range = cx.create_range((p_text, 0), (p_text, 5));
             cx.set_selection(selection, Some(range), false);
-            cx.set_remote_frame(iframe, true);
+            cx.create_remote_window(
+                [46; 16],
+                String::new(),
+                dom::RemoteWindowParent::Owner(iframe),
+            );
             cx.set_focused_frame_remote(doc, iframe);
         });
         update_selection(&mut page);

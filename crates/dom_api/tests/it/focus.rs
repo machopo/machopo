@@ -1225,7 +1225,11 @@ fn focused_frame_three_state_remote_and_elsewhere() {
     let iframe = page.dom.mutate(|cx| {
         let iframe = cx.create_element(page.document.get(cx.gc), dom::QualName::html("iframe"));
         cx.append_child(page.body.get(cx.gc), iframe).unwrap();
-        cx.set_remote_frame(iframe, true);
+        cx.create_remote_window(
+            [41; 16],
+            String::new(),
+            dom::RemoteWindowParent::Owner(iframe),
+        );
         Rc::new(cx.root(iframe))
     });
     let iframe_id = id(&page.dom, &iframe);
@@ -1474,19 +1478,31 @@ fn remote_iframe_tab_navigation_and_bubbled_key_scroll() {
         // placed after `a` and `link`.
         let wrapper = cx.create_element(doc, dom::QualName::html("div"));
         let f_vis = cx.create_element(doc, dom::QualName::html("iframe"));
-        cx.set_remote_frame(f_vis, true);
+        cx.create_remote_window(
+            [42; 16],
+            String::new(),
+            dom::RemoteWindowParent::Owner(f_vis),
+        );
         cx.append_child(wrapper, f_vis).unwrap();
         cx.append_child(body, wrapper).unwrap();
 
         // Negative tabindex remote iframe must be excluded from Tab order.
         let f_neg = cx.create_element(doc, dom::QualName::html("iframe"));
         cx.set_attribute(f_neg, "tabindex", "-1");
-        cx.set_remote_frame(f_neg, true);
+        cx.create_remote_window(
+            [43; 16],
+            String::new(),
+            dom::RemoteWindowParent::Owner(f_neg),
+        );
         cx.append_child(body, f_neg).unwrap();
 
         // Hidden remote iframe (no layout box) must be skipped without handoff.
         let f_hidden = cx.create_element(doc, dom::QualName::html("iframe"));
-        cx.set_remote_frame(f_hidden, true);
+        cx.create_remote_window(
+            [44; 16],
+            String::new(),
+            dom::RemoteWindowParent::Owner(f_hidden),
+        );
         cx.append_child(body, f_hidden).unwrap();
 
         // Focusable element after the remote iframes.
@@ -1498,7 +1514,11 @@ fn remote_iframe_tab_navigation_and_bubbled_key_scroll() {
         // even though it is last in tree order.
         let f_pos = cx.create_element(doc, dom::QualName::html("iframe"));
         cx.set_attribute(f_pos, "tabindex", "1");
-        cx.set_remote_frame(f_pos, true);
+        cx.create_remote_window(
+            [45; 16],
+            String::new(),
+            dom::RemoteWindowParent::Owner(f_pos),
+        );
         cx.append_child(body, f_pos).unwrap();
 
         (
