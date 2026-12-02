@@ -143,17 +143,14 @@ to = '''            opener: None,'''
 [[mutant]]
 name = "no renderer swap keeps the tab among its windows"
 file = "crates/browser/src/web_contents.rs"
-from = '''        let related = self.site_per_process
-            && browsing_instance == self.main_site_instance().browsing_instance();'''
-to = '''        let related = false && self.site_per_process
-            && browsing_instance == self.main_site_instance().browsing_instance();'''
+from = '''        let related = browsing_instance == self.main_site_instance().browsing_instance();'''
+to = '''        let related = false && browsing_instance == self.main_site_instance().browsing_instance();'''
 
 [[mutant]]
 name = "a swap to another browsing instance keeps the tab among its windows"
 file = "crates/browser/src/web_contents.rs"
-from = '''        let related = self.site_per_process
-            && browsing_instance == self.main_site_instance().browsing_instance();'''
-to = '''        let related = self.site_per_process;'''
+from = '''        let related = browsing_instance == self.main_site_instance().browsing_instance();'''
+to = '''        let related = true || browsing_instance == self.main_site_instance().browsing_instance();'''
 
 [[mutant]]
 name = "a main frame's proxy in the renderer it comes to isn't replaced"

@@ -116,14 +116,20 @@ to = '''    let context = create_window_realm(scope.scope(), "about:blank", prox
 [[mutant]]
 name = "a proxy told of again keeps its old name"
 file = "crates/dom_js/src/frames.rs"
-from = '''            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));'''
-to = '''            .mutate(|cx| drop((window.get(cx.gc), name)));'''
+from = '''            cx.set_remote_window_name(window.get(cx.gc), name);
+            cx.set_remote_window_origin(window.get(cx.gc), origin);
+        });
+        return;'''
+to = '''            let _ = name;
+            cx.set_remote_window_origin(window.get(cx.gc), origin);
+        });
+        return;'''
 
 [[mutant]]
 name = "a proxy's new replicated name isn't its window's"
 file = "crates/dom_js/src/engine.rs"
-from = '''            .mutate(|cx| cx.set_remote_window_name(window.get(cx.gc), name));'''
-to = '''            .mutate(|cx| drop((window.get(cx.gc), name)));'''
+from = '''            cx.set_remote_window_name(window.get(cx.gc), name);'''
+to = '''            let _ = name;'''
 
 [[mutant]]
 name = "a deleted proxy's window isn't detached"
@@ -158,13 +164,12 @@ to = '''        ("window" | "self" | "frames", MemberKind::Getter) => rv.set_nul
 [[mutant]]
 name = "a remote window's top is its parent"
 file = "crates/dom_js/src/cross_origin.rs"
-from = '''                    let found = if M::NAME == "top" {'''
-to = '''                    let found = if M::NAME == "top" && false {'''
+from = '''                        "top" => dom_api::remote_top(cx, window),'''
+to = '''                        "top" => dom_api::remote_parent(cx, window),'''
 
 [[mutant]]
 name = "a remote window is never closed"
 file = "crates/dom_api/src/frame.rs"
-from = '''    cx.remote_window_detached(window)
-}'''
-to = '''    cx.remote_window_detached(window) && false
-}'''
+from = '''    cx.remote_window_detached(window) || cx.remote_window_closing(window)'''
+to = '''    let _ = (cx, window);
+    false'''

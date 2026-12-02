@@ -226,23 +226,23 @@ to = '''        if length != self.told_history_length {
 [[mutant]]
 name = "a cross-tab message's source gets no proxy on demand"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if here.is_none()
-            && let Some(source) = source
-            && self.token_in(source, host.renderer_id()).is_none()
-        {'''
-to = '''        if false
-            && here.is_none()
-            && let Some(source) = source
-            && self.token_in(source, host.renderer_id()).is_none()
-        {'''
+from = '''            if here.is_none()
+                && let Some(source) = source
+                && self.token_in(source, host.renderer_id()).is_none()
+            {'''
+to = '''            if false
+                && here.is_none()
+                && let Some(source) = source
+                && self.token_in(source, host.renderer_id()).is_none()
+            {'''
 
 [[mutant]]
 name = "the on-demand source proxy has no opener"
 file = "crates/browser/src/web_contents.rs"
-from = '''            let root_opener = self.opener_token_in(peers, host.renderer_id());
-            self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);'''
-to = '''            let root_opener = None;
-            self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);'''
+from = '''                let root_opener = self.opener_token_in(peers, host.renderer_id());
+                self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);'''
+to = '''                let root_opener = None;
+                self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);'''
 
 [[mutant]]
 name = "no top-level window of another process is found by name"

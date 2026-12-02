@@ -36,10 +36,12 @@ to = ''''''
 [[mutant]]
 name = "a message is sent to an end being given back"
 file = "crates/browser/src/port_router.rs"
-from = '''        if let Some(home) = port.home.filter(|_| port.held.is_none()) {
-            let shipped = message.ports.clone();'''
-to = '''        if let Some(home) = port.home {
-            let shipped = message.ports.clone();'''
+from = '''            None => port.home.filter(|_| port.held.is_none()),
+        };
+        if let Some(home) = with {'''
+to = '''            None => port.home,
+        };
+        if let Some(home) = with {'''
 
 [[mutant]]
 name = "a port a routed message ships isn't its receiver's"
@@ -71,11 +73,9 @@ file = "crates/browser/src/port_router.rs"
 from = '''            if port.held.is_none() {
                 self.flush(id, actions);
             }
-        }
-    }'''
+            self.tell(id, actions);'''
 to = '''            let _ = &port;
-        }
-    }'''
+            self.tell(id, actions);'''
 
 [[mutant]]
 name = "an end that arrives while given back gets what waited at once"
@@ -83,11 +83,9 @@ file = "crates/browser/src/port_router.rs"
 from = '''            if port.held.is_none() {
                 self.flush(id, actions);
             }
-        }
-    }'''
+            self.tell(id, actions);'''
 to = '''            self.flush(id, actions);
-        }
-    }'''
+            self.tell(id, actions);'''
 
 [[mutant]]
 name = "an end closed on its way isn't told to who receives it"
@@ -130,20 +128,20 @@ to = '''        if found.held.is_some() {
 name = "a port given back isn't held"
 file = "crates/browser/src/port_router.rs"
 from = '''        found.held = Some(renderer);
-        vec![Action::Released(renderer, port)]'''
-to = '''        vec![Action::Released(renderer, port)]'''
+        // What it wrote for the other end's renderer it writes no more:'''
+to = '''        // What it wrote for the other end's renderer it writes no more:'''
 
 [[mutant]]
 name = "any renderer finishes giving a port back"
 file = "crates/browser/src/port_router.rs"
-from = '''        if found.held != Some(renderer) || !owned {'''
-to = '''        if found.held.is_none() || !owned {'''
+from = '''        if found.held != Some(renderer) || found.leaving.is_some() || !owned {'''
+to = '''        if found.held.is_none() || found.leaving.is_some() || !owned {'''
 
 [[mutant]]
 name = "what is given back ships ports that aren't the renderer's"
 file = "crates/browser/src/port_router.rs"
-from = '''        if found.held != Some(renderer) || !owned {'''
-to = '''        if found.held != Some(renderer) {'''
+from = '''        if found.held != Some(renderer) || found.leaving.is_some() || !owned {'''
+to = '''        if found.held != Some(renderer) || found.leaving.is_some() {'''
 
 [[mutant]]
 name = "what is given back goes after what came since"
@@ -264,7 +262,7 @@ to = '''                    let _ = pending;'''
 name = "a message that crossed a release is lost"
 file = "crates/renderer/src/port_bridge.rs"
 from = '''            if let Some(pending) = ports.releasing.get_mut(&to) {
-                pending.push(message.clone());
+                pending.push(message);
                 return;
             }'''
 to = '''            if ports.releasing.contains_key(&to) {
@@ -284,8 +282,8 @@ to = '''            return;'''
 name = "a port message's ports aren't made pipes"
 file = "crates/renderer/src/port_bridge.rs"
 from = '''        self.expect(&message.ports);
-        let message = codec.decode(from_protocol(message), self);'''
-to = '''        let message = codec.decode(from_protocol(message), self);'''
+        let read = from_protocol(&message);'''
+to = '''        let read = from_protocol(&message);'''
 
 [[mutant]]
 name = "a port that leaves again is exported as new"

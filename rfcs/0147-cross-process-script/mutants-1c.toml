@@ -20,13 +20,13 @@ to = '''            self.token_in(before, target_renderer).filter(|_| false)'''
 [[mutant]]
 name = "a frame made later is proxied nowhere"
 file = "crates/browser/src/web_contents.rs"
-from = '''            self.ensure_proxy(hosts, frame, &proxy.site_instance);'''
+from = '''            self.ensure_proxy(hosts, frame, &proxy.site_instance, None);'''
 to = '''            let _ = proxy;'''
 
 [[mutant]]
 name = "a renderer a local root left has no proxy of it"
 file = "crates/browser/src/web_contents.rs"
-from = '''                self.ensure_proxy(hosts, node, &old_host.site_instance);'''
+from = '''                self.ensure_proxy(hosts, node, &old_host.site_instance, None);'''
 to = '''                let _ = node;'''
 
 [[mutant]]

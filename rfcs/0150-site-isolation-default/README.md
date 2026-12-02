@@ -1,7 +1,7 @@
 # RFC 0150：跨網站的 iframe 預設放在自己的 process（WebDriver 和 DevTools 的多 process、切換預設、清掉舊的路徑）
 
 - 開始日期：2026-12-02
-- 狀態：🚧 已排程：2026-12-02
+- 狀態：✅ 已完成：2026-12-02
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 
@@ -9,13 +9,13 @@
 
 ## 摘要
 
-把 `--site-per-process` 的行為變成唯一的做法：跨網站的 `<iframe>` 有自己的 renderer（multi process 下是它的網站自己的 process，single process 下是自己的一組 renderer thread），旗標和只為「關」存在的程式拿掉。**先切換**（第 1 段），再補現在完全看不到別的 renderer 的 frame 的兩塊工具（WebDriver 切進去、在裡面找元素和執行 script；DevTools 把它當成一個自己的 target）和只在這個做法下才有的網頁行為缺口。
+把 `--site-per-process` 的行為變成唯一的做法：跨網站的 `<iframe>` 有自己的 renderer（multi process 下是它的網站自己的 process，single process 下是自己的一組 renderer thread），旗標和只為「關」存在的程式拿掉。**先切換**，再補上原本完全看不到別的 renderer 的 frame 的兩塊工具（WebDriver 切進去、在裡面找元素和執行 script；DevTools 把它當成一個自己的 target）和只在這個做法下才有的網頁行為缺口。
 
-順序、模式和驗收的方式定了（「已決定的事項」）；每一段裡面的做法在那一段開始前決定，下面標「2026-12-02 的看法」的都還沒確認。
+做完的樣子：WebDriver 和情境測試在跨網站的 iframe 裡和在頁面裡一樣用；DevTools 裡它是一個 `iframe` target；切換時量到會變差的 18 項 WPT 剩 1 項（決定不補的）。留下的差別在 `docs/limitations.md`。
 
 ## 動機
 
-現況（2026-12-02 盤點，數字和出處在 `details.md` 的「現況」）：
+開始之前的情況（2026-12-02 盤點，數字和出處在 `details.md` 的「現況」）：
 
 - **網頁的行為已經很接近**。整套 WPT（309,477 項）用同樣的跑法在兩種模式下各跑一次，結果相減：只在 `--site-per-process` 下才有的差異是 42 項，其中 24 項是變好（預設模式下跨網站的 iframe 開的視窗沒有 `opener`、分區的 storage），18 項是變差，分布在 9 個測試、4 個原因：`IntersectionObserver` 在別的 process 的 iframe 裡（6 個測試）、頁面卸載時的 keepalive `fetch`（1 個）、testdriver 切不進別的 process 的 frame（1 個）、帶 `SharedArrayBuffer` 的訊息經過跨 process 的 port（1 個，已知的限制）。reftest 168 個兩種模式結果相同。wdspec（3,073 項）只在旗標下失敗的有 7 項，全部是跨源 iframe 的（`switch_to_frame/cross_origin.py`、`get_current_url` 和 `get_title` 的 `iframe.py`、`perform_actions/wheel_frame.py`）。
 - **工具完全看不到別的 process 的 frame**。WebDriver 和 DevTools 的每個指令都只送到分頁的主 renderer（`WebContents::webdriver`、`devtools_attach`、`devtools_message` 都是 `main_handle()`）：
@@ -23,13 +23,13 @@
   - DevTools 的 `Page.getFrameTree` 沒有那個 frame，`DOM.getDocument` 裡它的 `<iframe>` 沒有 `frameId` 和內容文件，`Runtime.evaluate` 到不了。`Target.setAutoAttach` 回成功但什麼都不接。截圖和 `Input.dispatch*` 是通的（它們經過 Browser 和 Viz）。
   - 情境測試的指令（找元素、等文字、點擊）走同一條路，看不進跨網站的 iframe。
 - **兩條路徑並存**。旗標在五六處分流，都是「process 的鎖比對什麼」（關：最上層的網站；開：frame 自己的 origin），加上 headless 的兩處。每個動到這幾處的改動都要顧兩邊，`browser` 和 `shell` 的 `site_per_process` 測試多半是 in-process 和多 process、開和關的組合。
-- **切換之後才會被所有人遇到的缺口**（現在只有加旗標的人遇到）：上面 WPT 的那幾項之外，還有 user activation 不跨 process 同步、別的 process 的 iframe 裡的 `<select>` 下拉選單、對別的 process 的子 frame 的 window 呼叫 `focus()` 不換 focused frame、遠端 parent 的子 window 的順序。哪些在這份補、哪些記成限制，在各段開始前決定（「待決定」）。
+- **切換之後才會被所有人遇到的缺口**（現在只有加旗標的人遇到）：上面 WPT 的那幾項之外，還有 user activation 不跨 process 同步、別的 process 的 iframe 裡的 `<select>` 下拉選單、對別的 process 的子 frame 的 window 呼叫 `focus()` 不換 focused frame、遠端 parent 的子 window 的順序。哪些在這份補、哪些記成限制：「已決定的事項」第 7 條。
 
 目標：
 
 1. WebDriver 對文件在別的 process 的 frame 和對本地的一樣：`Switch To Frame`（用元素、用編號）、`Switch To Parent Frame`、在裡面 `Find Element`、`Execute Script`、元素的指令、`Element Click`（座標換算到最上層）、`Element Send Keys`，元素參照過期和 frame 不在了時回對的錯誤。情境測試的指令跟著通。
-2. DevTools 看得到別的 process 的 frame：做到哪裡在第 4 段開始前決定（「待決定」）。
-3. 補上決定要補的網頁行為缺口（第 3 段開始前決定，「待決定」）。
+2. DevTools 看得到別的 process 的 frame：照 Chromium 的 target 模型，做到 `Runtime`、`Page`、`DOM` 能用（「已決定的事項」第 8 條）。
+3. 補上決定要補的網頁行為缺口（「已決定的事項」第 7 條）。
 4. `--site-per-process` 的行為變成唯一的做法（第 1 段就做）；拿掉旗標、`WebContents` 的那個狀態、只為「關」存在的分支和測試；`test.py`、wptrunner 的 product、CI、量測工具跟著改。
 5. 文件：`docs/limitations.md` 裡只在「關」的時候成立的限制刪掉，只在「開」的時候成立而決定不補的寫成一般的限制；`docs/architecture.md` 的 process 模型；`docs/test-gaps.md` 裡「一個分頁只有一個 renderer」這類前提。
 
@@ -38,7 +38,7 @@
 - 「iframe」的「跨網站的 iframe 在預設模式下和頁面在同一個 renderer，只靠 security token 擋住互相存取…」整條（括號裡「WebDriver 跨行程支援尚未完成，因此該旗標目前預設關閉」跟著消失）；
 - 「跨源的 window…」那一條裡「跨網站 `<iframe>` 在預設模式下呼叫 `window.open`…回傳 `null`」；
 - 「名稱表和屬性值的表在同一個 renderer 裡共用」「timer 的 handle 計數器」「子資源的 blob URL 照登記它的 renderer 找」這三條裡關於跨網站 iframe 的部分（同網站、不同 origin 的 iframe 還在同一個 renderer，那一半留著）；
-- 「WebDriver 和自動化」的 `Target.setAutoAttach` 那一條（看第 4 段做到哪）。
+- 「WebDriver 和自動化」的 `Target.setAutoAttach` 那一條。
 
 不在範圍內：
 
@@ -62,47 +62,50 @@ driver.find_element(By.ID, "pay").click()
 driver.switch_to.parent_frame()
 ```
 
-情境測試的 `frame <selector>`、`wait-text`、`click` 對跨網站的 iframe 也能用（第 2 段之後）。`test.py` 的 `--site-per-process` 和 `MACHOPO_SITE_PER_PROCESS` 拿掉（沒有另一種模式了）。
+情境測試的 `frame <selector>`、`wait-text`、`click`、`scroll-to` 對跨網站的 iframe 也能用。`test.py` 的 `--site-per-process` 和 `MACHOPO_SITE_PER_PROCESS` 拿掉（沒有另一種模式了）。
 
-給用 DevTools 協定的人（看法，第 4 段）：和 Chrome 一樣，別的 process 的 frame 是一個自己的 target（`type: "iframe"`），`Target.setAutoAttach` 之後收到 `Target.attachedToTarget`，用它的 `sessionId` 對那個 frame 下指令。
+給用 DevTools 協定的人：和 Chrome 一樣，別的 process 的 frame 是一個自己的 target（`type: "iframe"`），`Target.setAutoAttach` 之後收到 `Target.attachedToTarget`，用它的 `sessionId` 對那個 frame 下指令。
 
 給改 machopo 的人：`WebContents` 沒有 `site_per_process` 了，`site_info::allows`（照最上層網站比對鎖）沒有了，鎖一律照 frame 的 origin。自動化的指令不再假設「分頁只有一個 renderer」：Browser 照 frame 找到它現在在哪個 renderer 再送。
 
 ## 詳細設計
 
-每一塊的現況（檔案和行號）、Chromium 的對應在 `details.md`。下面是各段的方向；每一段自己要決定的事在那一段開始前列出來（「分階段」）。
+每一塊開始前的情況（檔案和行號）、Chromium 的對應在 `details.md`。下面是做成的樣子；現在的行為的說明在 `docs/architecture.md` 的「Process 的邊界」前後那幾段。
 
 ### WebDriver 進別的 process 的 frame
 
-2026-12-02 的看法（第 1 段開始前確認）：
+- **frame 的編號是 Browser 認得的**：每個 frame 在 Browser 的 `FrameTreeNode` 上的 `DevToolsFrameToken`。它跟著 frame 走，文件換 process 時不變（Chromium 的 frame id 也是這個）。
+- **Browser 照 frame 送**（`browser` 的 `webdriver_router`、`WebContents::webdriver`）：用編號找到節點、它現在的 renderer 和 local root，指令送過去。renderer 那邊照舊用自己的名字（local root 沒有 id、底下的 frame 是 `LocalFrameToken`、文件在別處的子 frame 是 proxy 的 `RemoteFrameToken`），來回由 Browser 換。回覆只認被問的那個 renderer 的；別人的、晚到的丟掉（被換掉的 renderer 晚到的回覆是正常的，所以不當壞訊息）。
+- **frame 的文件離開被問的 renderer 時**，還沒回覆的指令交還給 embedder，照 main frame 換 renderer 的規則：會改頁面的回錯誤，其他的重送到 frame 現在的地方。
+- **元素參照**照舊是發它的 renderer 的：文件換了 process 之後是 `stale element reference`。
+- **位置**：renderer 回的是它自己 local root 的 viewport 裡的。Browser 往上一層層問嵌著它的 frame 的 renderer「這個子 frame 在你的 viewport 的哪裡」（`WebDriverCommand::RemoteFrameViewport`，當場排版），加起來。原本打算用 Viz 的 hit test 資料，做了才發現頁面剛載入、iframe 還沒畫出來時沒有資料（wdspec 的 `wheel_frame.py` 因此失敗）；chromedriver 也是把各層的位移加起來。
+- **Viz 還沒畫出來的 frame 靠問 renderer 找**：同一個原因，滑鼠和滾輪事件會落到外面那一層。`InputRouter` 在「上層說這個 iframe 有框、在可見範圍（或還沒說），而 Viz 的資料裡沒有它」時改問 renderer（既有的 `HitTestAt`，Chromium 的 slow path）。這一項不只影響 WebDriver，使用者的輸入也走它。
+- **捲進可見範圍**跨 renderer 接力（第 3 段做的），WebDriver 的指令在回覆之前先送，Browser 問位置時上層已經捲好了。
+- **情境測試的指令走同一條路**（「已決定的事項」第 6 條）：`Probe` 和 `ScrollIntoViewIfNeeded` 兩個 renderer 原生的 WebDriver 指令取代原本的兩條訊息；執行器每次查詢前用「找元素」加 Switch To Frame 找 frame。
 
-- **frame 的編號換成 Browser 認得的**。現在 machopodriver 的 frame 堆疊裡放的是 renderer 自己的 `LocalFrameToken`，Browser 完全不解讀。改成每個 frame 在 Browser 的 `FrameTreeNode` 上本來就有的 `DevToolsFrameToken`：它跟著 frame 走，文件換 process 時不變（Chromium 的 frame id 也是這個）。
-- **Browser 照 frame 送**：`WebContents::webdriver(request_id, frame, command)` 用編號找到 `FrameTreeNode`、它現在的 host 和 local root，把指令送到那個 renderer 的那個 local root；renderer 那一側照舊在它的 local root 底下找到那個 frame 的文件。找不到（frame 拿掉了、正在換 process）回 `no such window`／`no such frame`。
-- **切進遠端的 iframe**：renderer 的 `switch_to_frame` 找到的 `<iframe>` 的文件不在這裡時，回它的 `RemoteFrameToken`；Browser 把（送的 renderer、那個 token）對到 `FrameTreeNode`（和 `RouteMessageEvent` 核對 proxy 是同一張表），回它的 `DevToolsFrameToken`。
-- **元素參照**照舊是發它的 renderer 的（前綴是 renderer thread 的）：frame 的文件換了 process 之後，舊的參照是 `stale element reference`（規範本來就是：文件換了就過期）。
-- **座標**：`Element Click`、`Actions` 要的是最上層 viewport 的 CSS px。子 frame 的 renderer 只知道自己 local root 裡的位置，Browser 加上那個 frame 在最上層的位置（`F2` 的 hit test 資料已經有每個嵌入的 surface 的變換）。
-- **`Element Send Keys`**：先 focus 目標元素（在它的 renderer），鍵盤事件照 `I2` 的路由到 focused frame。
-
-Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame 的 target 開一個扁平的 session，切 frame 之後的指令送到那個 session。machopodriver 的指令不是 CDP 的（`Machopo.*`），由 Browser 直接照 frame 送比較短，也不依賴 DevTools 那一段先做完。
+Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame 的 target 開一個扁平的 session。不選的理由在「已決定的事項」第 5 條。
 
 ### DevTools 的 target
 
-2026-12-02 的看法（第 4 段開始前確認）：照 Chromium 的模型，做自動化用得到的那一部分。
+- 文件在自己的 renderer 裡的 frame（不是 main frame 的 local root）是一個 target：`type: "iframe"`，`targetId` 是它的 `DevToolsFrameToken`，`parentFrameId` 是它上一層的 frame。`Target.getTargets` 列出來，`Target.targetCreated`／`targetDestroyed` 跟著 frame tree。
+- `Target.setAutoAttach { autoAttach, flatten: true }`：設在一個 session 上，它的 target 正下面一層的 `iframe` target（現有的和之後的）各接上一個 session，在這個 session 上發 `Target.attachedToTarget`。巢狀的 frame 由它上一層的 session 接。`Target.attachToTarget` 也接得上。
+- session 的指令送到那個 frame 的 local root 的 renderer。renderer 這一側的 session 本來就掛在 local root 上，agent 的結構沒有改；改了兩處（`Page` agent 的 top frame 的 origin 用文件的；`DOM` agent 給遠端的 `<iframe>` 節點 `frameId`）。Browser 自己回答的、屬於分頁的方法在 frame 的 session 上是 `method not found`。
+- frame 的文件換到別的 renderer 而仍然是 target 時，session 帶著狀態接過去；不再是 target 時 session 結束（`Target.detachedFromTarget`）。
+- 沒做的（`docs/limitations.md`）：`waitForDebuggerOnStart`、`Target.targetInfoChanged`、分頁的方法在 frame 的 session 上。
 
-- 文件在別的 process 的 frame（一個 local root）是一個 target：`type: "iframe"`，`targetId` 是它的 `DevToolsFrameToken`，`Target.getTargets` 列出來，`Target.targetCreated`／`targetDestroyed`／`targetInfoChanged` 跟著 frame tree。
-- `Target.setAutoAttach { autoAttach, flatten: true }`：對一個 page 的 session 設了之後，它底下每個（現有的和之後建的）iframe target 自動接上一個 child session，`Target.attachedToTarget { sessionId, targetInfo, waitingForDebugger: false }`。`waitForDebuggerOnStart` 不做（現在對 page 也不做）。
-- child session 的指令送到那個 local root 所在的 renderer。renderer 這一側的 session 本來就是掛在 local root 上的（`render_thread/devtools.rs` 的 `sessions: HashMap<String, LocalFrameToken>`），agent 不用改結構；要看的是每個 agent 在「local root 不是 main frame」時對不對。
-- 每個 session 的 `Page.getFrameTree` 只有它那個 renderer 裡的 frame（Chromium 也是，client 自己拼）；父頁面的 `DOM` 裡遠端的 `<iframe>` 帶 `frameId`、沒有 `contentDocument`。
-- frame 的文件換 process（local 換 remote、換回來）時 target 跟著出現和消失，child session 結束（`Target.detachedFromTarget`）。
+### 只在這個做法才有的網頁行為缺口
 
-### 只在這個模式才有的網頁行為缺口
+補了五項（「已決定的事項」第 7 條），每一項都是「renderer 告訴 Browser、Browser 轉給別的 renderer」：
 
-哪些在這份補，第 3 段開始前決定。已經知道怎麼回事的兩個：
+- **`IntersectionObserver`**：沒有指定 root 時，root 是嵌它的一方說露出的那一塊（上層本來就在送，`SynchronizeChildVisualProperties`）。被捲出去的 frame 不出畫面，觀察另外排 task 算；露出的範圍一變當場算。
+- **keepalive 的請求**：旗標跟著請求到 Browser；renderer 放掉請求時說明是 script 中止的還是文件走了；文件、worker 或 renderer 走了時 Browser 讓它跑完、自己跟轉址。
+- **user activation**：啟動時（分派事件之前）和用掉時告訴 Browser，Browser 通知上面每一層、用掉時通知整頁。
+- **`focus()`**：對別的 renderer 的 frame 的 window 呼叫時，Browser 設 focused frame、通知每個 renderer。
+- **捲進可見範圍**：frame 樹的根捲完之後，請嵌它的 renderer 把 iframe 的那一塊捲進來，再往上。
 
-- **`IntersectionObserver` 在別的 process 的 iframe 裡**：implicit root（最上層的 viewport）時，iframe 不知道自己在父頁面露出多少，現在等於用自己的整個 viewport 算。Chromium 由嵌它的一方每次 layout 之後把「這個 iframe 在最上層 viewport 裡看得見的範圍、它的變換、有沒有被蓋住」送給子 frame（`RemoteFrame::SetViewportIntersection`），子 frame 的觀察拿它當 root 的範圍。machopo 的父頁面在 `F2` 已經算了嵌入的 surface 的位置，要多一則 Browser 轉送的訊息。
-- **頁面卸載時的 keepalive `fetch`**：`pagehide`／`unload` 裡送的 keepalive 請求在這個模式下沒送到；原因還沒查（預設模式的同一個測試在 CI 上也不穩）。
+做的時候另外修了一個切換造成、盤點沒列到的：別的網站的 frame 把另一個 frame 導覽到 `about:blank`，那份文件搬到發起者的 renderer 時 origin 是不透明的。Browser 在 commit 時告訴 renderer 是哪個 frame 發起的（`CommitNavigation` 的 `origin_source`）。
 
-其他的（user activation、`<select>` 的下拉選單、遠端的 `focus()`、子 window 的順序、`SharedArrayBuffer` 經過 port）現況和選項在 `details.md` 的「只在新模式才有的缺口」。
+`document.referrer` 原本列在這裡，做的時候拿掉：machopo 沒有這個屬性，不是切換造成的。
 
 ### 切換和清理
 
@@ -132,7 +135,7 @@ Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame
 4. **DevTools 的 target**。
 5. **收尾**：RFC 0147 留下的過期 mutation 清單連同這份各段的一起重跑、量測工具、文件。
 
-每一段做完可以先 merge（`rfcs/README.md` 的「階段的 merge」）。第 1 段 merge 之後到第 2、4 段做完之前，`main` 上 WebDriver 切不進跨網站的 iframe、DevTools 看不到它的內容：寫在 `docs/limitations.md`。
+五段在同一個 branch 上做完，一起 merge。
 
 ## 缺點
 
@@ -180,31 +183,17 @@ Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame
 
 ## 待決定
 
-接受這份草稿要定的三件（驗收的方式、模式、順序）都定了。剩下的是各段自己的，在那一段開始前列出選項、確認之後寫進「已決定的事項」：
-
-- **第 3 段**：只在新做法才有的缺口，哪些在這份補。2026-12-02 的看法：
-
-  | 缺口 | 看法 | 理由 |
-  | --- | --- | --- |
-  | `IntersectionObserver` 在別的 process 的 iframe 裡 | 補 | 懶載入、廣告的可見度都靠它，6 個 WPT 測試 |
-  | 卸載時的 keepalive `fetch` | 先查原因再定 | 可能是既有的不穩定 |
-  | 對別的 process 的子 frame 的 window 呼叫 `focus()` | 補 | 小，`I2` 的機制已經在 |
-  | user activation 不跨 process 同步 | 重新考慮（原本：不補） | 第 1 段發現它有既有的測試（`shell` 的 `navigator::the_user_activation_goes_through_the_frame_tree`）：切換前通過、切換後最後一行退步，先照現況記下。iframe 自己被點、自己開視窗是通的；Chromium 的做法是 Browser 記一份，量不小 |
-  | 遠端 parent 的子 window 的順序 | 不補 | 只有 `frames[i]` 的編號在少數情況不同 |
-  | `SharedArrayBuffer` 經過跨 process 的 port | 不補 | 已經是記著的限制，要 cross-origin isolated 的頁面才遇得到 |
-- **第 4 段**：DevTools 在這份做到哪。
-  - A：照 Chromium 的模型（`iframe` target、auto-attach、child session），做到 `Runtime`、`Page`、`DOM` 在別的 process 的 frame 上能用，其他 agent（`CSS`、`Overlay`、`Network`、`Log`）跟著 session 接上、各看一次對不對，不對的記成限制。
-  - B：A 加上每個 agent 都對（含 `Overlay` 的 highlight 跨 process 的座標、`Network` 的請求歸到對的 frame）。
-  - C：這份不做，另一份 RFC。
-  - 2026-12-02 的看法：A。
-
-還沒查的：keepalive 失敗的原因；情境測試在新做法下的結果（第 1 段會跑到）。
+沒有了。各段開始前決定的事都在「已決定的事項」（第 4 到 8 條）。
 
 ## 之後的可能
 
 - `G3`：resize 時畫面的同步。
 - process 的上限和重用；記憶體的量測。
-- user activation 跨 process 的同步（如果這份不補）。
-- DevTools 其餘的 agent 在多 process 下的正確性（如果選 A）；`waitForDebuggerOnStart`。
+- DevTools：`waitForDebuggerOnStart`（frame 一開始的事件）、`Target.targetInfoChanged`、分頁的方法（導覽、截圖、輸入）在 `iframe` 的 session 上、其餘 agent 在多 process 下逐項驗證。
+- user activation：同 origin、隔著別的網站的子孫 frame；Browser 自己記一份狀態（現在只轉送）。
+- keepalive：Fetch 的 64 KiB 上限、逾時、`redirect` 不是 `follow` 的請求。
+- `document.referrer`（沒有這個屬性）。
+- 遠端 parent 的子 window 的順序；`SharedArrayBuffer` 經過跨 process 的 port。
 - origin 層級的隔離（`Origin-Agent-Cluster`）。
+- 做的時候遇到、和這份無關的不穩定測試（`progress.md` 的「不穩定的測試」）。
 - RFC 0147 留下的：region 額度的回收、window 的 `postMessage` 用通道、port router 的 fuzz。

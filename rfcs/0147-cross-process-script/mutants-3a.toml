@@ -105,17 +105,24 @@ to = '''                .filter(|_| true)'''
 [[mutant]]
 name = "the browser tells the receiver of no source"
 file = "crates/browser/src/web_contents.rs"
-from = '''                Some(FrameToken::Remote(proxy)) => Some(proxy),
-                _ => None,
-            });
-        host.handle.send(RendererMsg::PostMessageEvent {'''
-to = '''                Some(FrameToken::Remote(_)) => None,
-                _ => None,
-            });
-        host.handle.send(RendererMsg::PostMessageEvent {'''
+from = '''                    Some(FrameToken::Remote(proxy)) => Some(proxy),
+                    _ => None,
+                });
+            host.handle.send(RendererMsg::PostMessageEvent {'''
+to = '''                    Some(FrameToken::Remote(_)) => None,
+                    _ => None,
+                });
+            host.handle.send(RendererMsg::PostMessageEvent {'''
 
 [[mutant]]
 name = "a message from another process brings no ports"
 file = "crates/dom_js/src/serialize.rs"
-from = '''        ports: (0..message.ports).map(|_| dom::PortEnd::closed()).collect(),'''
-to = '''        ports: Vec::new(),'''
+from = '''        ports: message
+            .ports
+            .into_iter()
+            .map(|id| bridge.import(id))
+            .collect(),'''
+to = '''        ports: {
+            let _ = (&message.ports, &bridge);
+            Vec::new()
+        },'''
