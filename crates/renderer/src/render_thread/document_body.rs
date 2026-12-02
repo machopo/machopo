@@ -17,6 +17,10 @@ pub(super) struct NavigationCommit {
     pub(super) loader: u64,
     pub(super) navigation_id: u64,
     pub(super) begin_id: Option<u64>,
+    /// An `about:blank`'s: the document whose origin it has, as the
+    /// browser named its frame, for a commit this renderer has no record
+    /// of asking for.
+    pub(super) origin_document: Option<dom::NodeRoot>,
     pub(super) url: String,
     pub(super) error_page: bool,
     pub(super) mime_type: String,

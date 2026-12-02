@@ -81,7 +81,11 @@ pub(crate) fn pseudo_of_backend_id(id: u64) -> Option<(NodeId, PseudoId)> {
 const MAX_TEXT_SIZE: usize = 10_000;
 
 /// A frame as the `DOM` agent knows it: what DevTools calls it, its
-/// document, and its iframe (none for the top-level one).
+/// document, and its iframe (none for the top-level one). One whose
+/// document is in another process (its iframe has a `frameId` and no
+/// `contentDocument`: a target of its own has it) has its iframe for
+/// `document`, which is no document's node, so it is found by its owner
+/// alone, and counts as another frame's once its document is here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DomFrame {
     pub(crate) id: String,

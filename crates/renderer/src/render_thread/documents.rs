@@ -2124,14 +2124,17 @@ impl ActiveRoot<'_> {
         let top_document = self
             .doc(self.root.render_frames.top()?)
             .map(|doc| doc.document.clone());
-        let cross_origin_isolated =
-            top_document
-                .zip(self.engine.as_mut())
-                .is_some_and(|(document, engine)| {
-                    engine
-                        .dom_mut()
-                        .read(|cx| dom_api::document_cross_origin_isolated(cx, document.get(cx.gc)))
-                });
+        let (cross_origin_isolated, document_origin) = top_document
+            .zip(self.engine.as_mut())
+            .map_or((false, None), |(document, engine)| {
+                engine.dom_mut().read(|cx| {
+                    let document = document.get(cx.gc);
+                    (
+                        dom_api::document_cross_origin_isolated(cx, document),
+                        dom_api::origin(cx, document),
+                    )
+                })
+            });
         let next = self.root.render_frames.top_document()?;
         main_frame_info(
             self.root.render_frames.top_devtools_token(),
@@ -2142,6 +2145,19 @@ impl ActiveRoot<'_> {
             &next.resources,
             cross_origin_isolated,
         )
+        .map(|mut info| {
+            // The document's, which isn't its URL's for an `about:blank`
+            // (its initiator's: a frame another site's script navigated
+            // there is that site's, in that site's renderer).
+            match document_origin {
+                Some(origin @ url::Origin::Tuple(..)) => {
+                    info.origin = origin.ascii_serialization();
+                }
+                Some(url::Origin::Opaque(_)) => info.origin = "://".to_owned(),
+                None => {}
+            }
+            info
+        })
     }
 
     /// `frame`'s document reached `name` at `at` (`Page.lifecycleEvent`),
@@ -2240,12 +2256,32 @@ impl ActiveRoot<'_> {
         let Some(engine) = self.engine.as_mut() else {
             return Vec::new();
         };
+        // The frames whose documents are in other processes, by their
+        // iframes here.
+        let remote: Vec<(dom::NodeId, String)> = top_frame
+            .map(|frame| engine.remote_frames_of_local_root(frame))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|attached| {
+                let info = engine.remote_frame_info(attached.token)?;
+                Some((attached.owner, info.devtools_token.to_string()))
+            })
+            .collect();
         engine.dom_mut().read(|cx| {
             let mut frames = vec![super::dom_agent::DomFrame {
                 id: main,
                 document: cx.node_id(top.get(cx.gc)),
                 owner: None,
             }];
+            frames.extend(
+                remote
+                    .into_iter()
+                    .map(|(owner, id)| super::dom_agent::DomFrame {
+                        id,
+                        document: owner,
+                        owner: Some(owner),
+                    }),
+            );
             for ((_, owner), id) in children.iter().zip(ids) {
                 let owner = owner.get(cx.gc);
                 if let Some(document) = cx.content_document(owner) {

@@ -181,8 +181,19 @@ fn messages_go_both_ways() {
         url: "about:blank".into(),
         attached: true,
         can_access_opener: false,
+        parent_frame_id: None,
+    };
+    let frame = TargetInfo {
+        target_id: "F".into(),
+        kind: "iframe".into(),
+        title: "https://b.example/".into(),
+        url: "https://b.example/".into(),
+        attached: false,
+        can_access_opener: false,
+        parent_frame_id: Some("T".into()),
     };
     let events = [
+        EventKind::TargetCreated { target_info: frame },
         EventKind::TargetCreated { target_info: info },
         EventKind::TargetDestroyed {
             target_id: "T".into(),

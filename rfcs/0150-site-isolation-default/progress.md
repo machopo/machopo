@@ -11,7 +11,7 @@
 | 1. 切換和清理：別的 renderer 的 iframe 裡 `<select>` 的下拉選單；拿掉旗標和只為「關」存在的分支；測試、腳本；已知的差異記進預期結果和限制 | 完成 | 2026-12-02 |
 | 2. WebDriver 進別的 renderer 的 frame，連同情境測試的指令 | 完成 | 2026-12-02 |
 | 3. 網頁行為的缺口 | 完成 | 2026-12-02 |
-| 4. DevTools 的 target | 還沒開始 | |
+| 4. DevTools 的 target | 完成 | 2026-12-02 |
 | 5. 收尾：mutation 清單、量測工具、文件 | 還沒開始 | |
 
 ## 驗收
@@ -82,3 +82,18 @@
 - **mutation test**（`mutants-3.toml`）：22 個，22 個抓到。第一輪 12 個裡 2 個沒抓到：「節流的 frame 的觀察不算」（測試沒有在 frame 畫面外時才開始觀察的目標：補了）；「節流時用上次說的範圍」是等價的（Browser 說節流就是說露出的範圍是空的），那個分支拿掉了。清單開頭列了沒有 cargo 測試走到的（keepalive 從 `fetch()` 到 Browser 那一段），記進 `docs/test-gaps.md`。
 - **整段做完跑過的**：`cargo test --workspace`（5753 個通過，2 個忽略）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`test.py browser fuzz`（225646 次，沒有發現）；`test.py scenarios`（109 個，0 失敗）；`test.py reftest`（168 個，0 個非預期）；`test.py wpt` 的 `intersection-observer`、`fetch/api/basic`、`html/cross-origin-opener-policy`、`webstorage`、`the-iframe-element`、`shared-array-buffers`、`navigating-across-documents`、`dom/events`、`html/interaction/focus`（5553 項，0 個非預期）；`test.py wdspec` 的 frame、點擊、滾輪、script 那幾個目錄（366 項，0 個非預期）。
 - **第 1 段記成預期失敗的 42 項 WPT 現在剩下的**：`shared-array-buffers/window-iframe-messagechannel.https.html`（決定不補）。其餘的不是變好（24 項）就是這一段修好了（`intersection-observer` 10 項、keepalive 4 項）；`iframe_sandbox_allow_top_navigation_by_user_activation_with_user_gesture.html` 在第 2 段回到切換前的狀態。
+
+### 第 4 段（2026-12-02，同一台機器）
+
+已決定的事項 8（A）。
+
+- **Browser**：`WebContents::frame_targets`（不是 main frame 的 local root，各帶最近的上層 target 和上一層 frame）、`devtools_attach_frame`、session 記著它接在哪個 local root（`DevToolsSession`）、指令照 session 送（`devtools_handle`）、`devtools_session_is_at`（只有 session 所在的 renderer 說的才轉出去）、local root 走了之後 session 接到 frame 現在的 local root 或結束（`devtools_sessions_after`）。
+- **`shell`**：`AutomationSession` 的 `sync_frame_targets`（每次 `changes()`）、`attach_frame`、`set_auto_attach`、`dispatch_frame`；`Target.getTargets`、`attachToTarget` 認得 `iframe` target；`BrowserView` 把非 main 的 local root 的 `DevToolsMessage` 轉出去（先問 `devtools_session_is_at`）。`TargetInfo` 多 `parentFrameId`。
+- **renderer**：agent 的結構沒改。改了兩處：`Page` agent 的 top frame 的 origin 用文件的（原本用網址算，`about:blank` 是空的）；`DOM` agent 的 frame 清單加進文件在別的 process 的 frame（它的 `<iframe>` 節點有 `frameId`）。
+- **做的時候發現、順手修的一個切換造成的退步**（先前沒列到）：別的網站的 frame 把另一個 frame 導覽到 `about:blank` 時，那份文件搬到發起者的 renderer，origin 是不透明的（`self.origin` 是 `null`），應該是發起者的。原因：繼承 origin 靠 renderer 自己記的「誰發起的」，而 commit 的那個 renderer 沒有這個 frame 的發起紀錄（frame 原本在別的 renderer）。Browser 本來就記著發起的 frame（`Asked::initiator`），現在在 commit 時告訴 renderer（`CommitNavigation` 的 `origin_source`，只在 `about:blank`、commit 在發起者的 renderer 時），renderer 找到那個 frame 的文件繼承。Chromium 是 Browser 直接給 origin。第 1 段忽略的 `devtools::an_about_blank_of_its_initiators_origin_is_told_so` 是靠這個才恢復的（改成用 auto-attach 的 session 的 frame tree 看，再加 script 自己看到的 `self.origin`）。
+- **其他 agent 各看一次的結果**（`devtools::a_frame_targets_other_agents_answer_for_it` 釘住的）：`Network`（請求的事件帶 frame 的 id）、console、`CSS`（style sheet、computed style）、`DOM.getBoxModel`（frame 自己的 viewport 的座標，和 Chrome 一樣）、`Overlay.highlightNode` 回答成功。沒有發現不對的；沒驗的（highlight 實際畫出來的樣子、斷點跟著 frame 換 renderer）記在 `docs/limitations.md` 和 `docs/test-gaps.md`。
+- **第 1 段動過的另一個測試**：`devtools::a_child_frames_document_is_told_before_its_script` 的跨網站案例沒有放回去。它驗的是「文件的事件在它的 script 之前」，在 target 的模型裡要 `waitForDebuggerOnStart` 才看得到 frame 一開始的事件，這份沒有做（記成限制）。
+- **測試**：`shell` 的 `devtools::a_frame_of_another_site_is_a_target_of_its_own`、`a_frame_targets_session_goes_on_in_its_next_renderer`、`a_frame_in_a_frame_is_attached_by_the_frame_around_it`、`a_frame_targets_other_agents_answer_for_it`、恢復的 `an_about_blank_of_its_initiators_origin_is_told_so`；`protocol` 的 `messages_go_both_ways` 加 `iframe` 的 `TargetInfo`。
+- **偶發的既有測試**：`shell` 的 `script::an_idle_deadline_is_the_callbacks` 在整個 crate 一起跑時失敗一次（`parent true false false`，期待最後是 `true`：idle 的 deadline 還有沒有剩），單獨跑 5 次都過。和這一段無關（沒動 idle callback），沒有查。
+- **mutation test**（`mutants-4.toml`）：19 個，19 個抓到。第一輪 1 個沒抓到（auto-attach 的 session 結束時通知發在哪個 session）：巢狀的測試補了斷言。清單開頭列了兩處沒有測試走到的，記進 `docs/test-gaps.md`。
+- **整段做完跑過的**：`cargo test --workspace`（5758 個通過，1 個忽略）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`test.py browser fuzz`（224001 次，沒有發現）；`test.py scenarios`（109 個，0 失敗）；量測工具的測試四個（`speedometer_test.py`、`blink_perf_test.py`、`raster_test.py`、`census_test.py`：動了自動化的 CDP 方法）；`test.py wpt` 的 `navigating-across-documents`、`html/browsers/windows`、`html/cross-origin-opener-policy`、`dom/events`、`intersection-observer`、`fetch/api/basic`（3688 項，1 個非預期：`dom/events/Event-timestamp-high-resolution.html` 的子測試，比事件的時間戳和 `performance.now()` 的。它本來就不穩：單獨跑 12 次，這一段的修改之前和之後都是 6 次有非預期的結果。和這一段無關，原因沒有查，`.ini` 沒有動）；`test.py wdspec` 的 frame、session、點擊那幾個目錄（576 項，0 個非預期）。

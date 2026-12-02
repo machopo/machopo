@@ -1378,10 +1378,10 @@ fn a_child_frames_document_is_told_before_its_script() {
             &["context", "navigated", "console"][..],
         ),
         // One of another site isn't here: its document is in a renderer
-        // of its own, which the page's session doesn't reach (it is to be
-        // a target of its own). Then: `f.src = location.href.replace(
-        // '127.0.0.1', 'localhost') + 'child'`, told as `["context",
-        // "navigated", "context", "console"]`.
+        // of its own, a target of its own, whose session is attached once
+        // the frame is there (`a_frame_of_another_site_is_a_target_of_its_own`):
+        // what it does before isn't told (Chrome holds the frame for the
+        // session with `waitForDebuggerOnStart`, which machopo hasn't).
         (
             "f.src = 'javascript:1'",
             "javascript:1".to_owned(),
@@ -1590,11 +1590,10 @@ fn a_frame_gone_is_told_after_the_frames_in_it() {
 }
 
 /// An `about:blank` that another origin's document navigated a frame to
-/// has that document's origin, not its parent's: told so as it commits,
-/// as the frame tree has it after.
+/// has that document's origin, not its parent's. That origin being another
+/// site's here, the frame is in that site's renderer from then: a target of
+/// its own, whose session's frame tree says so.
 #[test]
-#[ignore = "the frame that navigates is of another site, in a renderer of its own, which the \
-            page's session doesn't reach yet: it is to be a target of its own"]
 fn an_about_blank_of_its_initiators_origin_is_told_so() {
     let server = server(&[
         ("/", Route::ok("text/html", "<!DOCTYPE html><body></body>")),
@@ -1609,8 +1608,7 @@ fn an_about_blank_of_its_initiators_origin_is_told_so() {
     let machopo = Machopo::start();
     let (mut page, _target) = page(&machopo);
     load(&mut page, &server.url("/"));
-    page.call(None, "Page.enable", json!({}));
-    page.take_events("");
+    page.call(None, "Target.setAutoAttach", auto_attach());
     evaluate(
         &mut page,
         "var f = document.body.appendChild(document.createElement('iframe'));
@@ -1621,23 +1619,340 @@ fn an_about_blank_of_its_initiators_origin_is_told_so() {
     );
     let other = server.url("/").replace("127.0.0.1", "localhost");
     let other = other.trim_end_matches('/');
+    // The frame that was navigated is the other site's now, in its
+    // renderer: a target, whose session has its frame tree. (The one that
+    // navigated it is another.)
     let blank = loop {
-        let event = page.event("Page.frameNavigated");
-        if event["params"]["frame"]["url"] == "about:blank" {
-            break event["params"]["frame"].clone();
+        let attached = page.event("Target.attachedToTarget");
+        let session = attached["params"]["sessionId"].as_str().unwrap().to_owned();
+        let tree = page.call(Some(&session), "Page.getFrameTree", json!({}));
+        let frame = tree["result"]["frameTree"]["frame"].clone();
+        if frame["url"] == "about:blank" {
+            // Script there sees that origin too.
+            let origin = page.call(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({ "expression": "self.origin", "returnByValue": true }),
+            );
+            assert_eq!(
+                origin["result"]["result"]["value"],
+                json!(other),
+                "{origin}"
+            );
+            break frame;
         }
     };
     assert_eq!(blank["securityOrigin"], json!(other), "{blank}");
-    let tree = page.call(None, "Page.getFrameTree", json!({}));
-    let child = tree["result"]["frameTree"]["childFrames"]
+}
+
+/// `Target.setAutoAttach`'s parameters for a flat session.
+fn auto_attach() -> Value {
+    json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })
+}
+
+/// A frame of another site, whose document is in a renderer of its own, is
+/// a target of its own (Chrome's `iframe`): listed, with the frame it is a
+/// child of; a session that auto-attaches is given a session of it, whose
+/// `Runtime`, `Page` and `DOM` are that frame's; the page's own session
+/// doesn't see into it; the browser's methods of a tab aren't its; and its
+/// session ends as the frame goes.
+#[test]
+fn a_frame_of_another_site_is_a_target_of_its_own() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Top</title><iframe id=f></iframe><script>\
+                 f.src = location.href.replace('127.0.0.1', 'localhost') + 'child'</script>",
+            ),
+        ),
+        (
+            "/child",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Child</title><p id=c>child</p>",
+            ),
+        ),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, target) = page(&machopo);
+    load(&mut page, &server.url("/"));
+    let child_url = server.url("/child").replace("127.0.0.1", "localhost");
+    let other = server.url("/").replace("127.0.0.1", "localhost");
+    let other = other.trim_end_matches('/');
+
+    let iframes = |page: &mut Client| -> Vec<Value> {
+        let targets = page.call(None, "Target.getTargets", json!({}));
+        targets["result"]["targetInfos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|info| info["type"] == "iframe")
+            .cloned()
+            .collect()
+    };
+    let listed = iframes(&mut page);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["url"], json!(child_url));
+    assert_eq!(listed[0]["parentFrameId"], json!(target));
+    assert_eq!(listed[0]["attached"], false);
+    let frame_id = listed[0]["targetId"].clone();
+
+    page.call(None, "Target.setAutoAttach", auto_attach());
+    let attached = page.event("Target.attachedToTarget");
+    let info = &attached["params"]["targetInfo"];
+    assert_eq!(info["type"], "iframe", "{attached}");
+    assert_eq!(info["targetId"], frame_id, "{attached}");
+    assert_eq!(attached["params"]["waitingForDebugger"], false);
+    let session = attached["params"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(iframes(&mut page)[0]["attached"], true);
+    // Asked again, it isn't attached again.
+    page.call(None, "Target.setAutoAttach", auto_attach());
+    evaluate(&mut page, "0", None);
+    assert_eq!(
+        page.take_events("Target.attachedToTarget"),
+        Vec::<Value>::new()
+    );
+
+    // The frame's own agents.
+    let value = |answer: &Value| answer["result"]["result"]["value"].clone();
+    let evaluated = page.call(
+        Some(&session),
+        "Runtime.evaluate",
+        json!({ "expression": "document.title + ' ' + location.hostname", "returnByValue": true }),
+    );
+    assert_eq!(value(&evaluated), "Child localhost", "{evaluated}");
+    assert_eq!(evaluated["sessionId"], json!(session), "{evaluated}");
+    let tree = page.call(Some(&session), "Page.getFrameTree", json!({}));
+    let frame = &tree["result"]["frameTree"]["frame"];
+    assert_eq!(frame["id"], frame_id, "{tree}");
+    assert_eq!(frame["url"], json!(child_url), "{tree}");
+    assert_eq!(frame["securityOrigin"], json!(other), "{tree}");
+    let document = page.call(Some(&session), "DOM.getDocument", json!({}));
+    let root = document["result"]["root"]["nodeId"].clone();
+    let found = page.call(
+        Some(&session),
+        "DOM.querySelector",
+        json!({ "nodeId": root, "selector": "#c" }),
+    );
+    assert!(
+        found["result"]["nodeId"].as_i64().is_some_and(|id| id > 0),
+        "{found}"
+    );
+    // The page's session has its own document, with no way into the frame.
+    assert_eq!(evaluate(&mut page, "document.title", None), "Top");
+    let page_tree = page.call(None, "Page.getFrameTree", json!({}));
+    assert_eq!(
+        page_tree["result"]["frameTree"]["frame"]["id"],
+        json!(target),
+        "{page_tree}"
+    );
+    // A tab's navigation isn't a frame's session's.
+    let navigated = page.call(
+        Some(&session),
+        "Page.navigate",
+        json!({ "url": "about:blank" }),
+    );
+    assert_eq!(navigated["error"]["code"], -32601, "{navigated}");
+
+    // The frame goes: its session with it, and its target.
+    evaluate(&mut page, "f.remove(); 0", None);
+    let detached = page.event("Target.detachedFromTarget");
+    assert_eq!(
+        detached["params"]["sessionId"],
+        json!(session),
+        "{detached}"
+    );
+    assert_eq!(detached["params"]["targetId"], frame_id, "{detached}");
+    assert_eq!(iframes(&mut page), Vec::<Value>::new());
+    let gone = page.call(
+        Some(&session),
+        "Runtime.evaluate",
+        json!({ "expression": "1" }),
+    );
+    assert!(gone.get("error").is_some(), "{gone}");
+}
+
+/// A page whose iframe is of another site (`localhost` for `127.0.0.1`),
+/// showing `/child`; the child's URL.
+fn page_with_a_frame_of_another_site(page: &mut Client, routes: &[(&str, Route)]) -> String {
+    let mut all = vec![(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!DOCTYPE html><title>Top</title><iframe id=f></iframe><script>\
+             f.src = location.href.replace('127.0.0.1', 'localhost') + 'child'</script>",
+        ),
+    )];
+    all.extend(routes.iter().cloned());
+    // Kept for the test: its pages go on loading from it.
+    let server = Box::leak(Box::new(server(&all)));
+    load(page, &server.url("/"));
+    server.url("/child").replace("127.0.0.1", "localhost")
+}
+
+/// The frame targets are told as they come and go to a client that asked
+/// (`Target.setDiscoverTargets`), and one is attached to by its id as a
+/// page is; its session goes on when the frame's document is another
+/// site's, in another renderer, the target being the same frame's; what was
+/// on its way to the renderer before isn't answered there.
+#[test]
+fn a_frame_targets_session_goes_on_in_its_next_renderer() {
+    let machopo = Machopo::start();
+    let (mut page, _target) = page(&machopo);
+    page.call(
+        None,
+        "Target.setDiscoverTargets",
+        json!({ "discover": true }),
+    );
+    let child_url = page_with_a_frame_of_another_site(
+        &mut page,
+        &[
+            (
+                "/child",
+                Route::ok("text/html", "<!DOCTYPE html><title>Child</title>"),
+            ),
+            (
+                "/other",
+                Route::ok("text/html", "<!DOCTYPE html><title>Other</title>"),
+            ),
+        ],
+    );
+    let created = loop {
+        let event = page.event("Target.targetCreated");
+        if event["params"]["targetInfo"]["type"] == "iframe" {
+            break event["params"]["targetInfo"].clone();
+        }
+    };
+    assert_eq!(created["url"], json!(child_url), "{created}");
+    let frame_id = created["targetId"].clone();
+    let attached = page.call(
+        None,
+        "Target.attachToTarget",
+        json!({ "targetId": frame_id, "flatten": true }),
+    );
+    let session = attached["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{attached}"))
+        .to_owned();
+    let title = |page: &mut Client| {
+        let answer = page.call(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({ "expression": "document.title", "returnByValue": true }),
+        );
+        answer["result"]["result"]["value"].clone()
+    };
+    assert_eq!(title(&mut page), "Child");
+
+    // To a third site: the same frame, in another renderer.
+    let other_url = child_url
+        .replace("localhost", "other.localhost")
+        .replace("/child", "/other");
+    evaluate(&mut page, &format!("f.src = '{other_url}'; 0"), None);
+    let start = Instant::now();
+    while title(&mut page) != "Other" {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the session didn't go on"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let listed = page.call(None, "Target.getTargets", json!({}));
+    let frames: Vec<&Value> = listed["result"]["targetInfos"]
         .as_array()
-        .and_then(|children| {
-            children
-                .iter()
-                .find(|child| child["frame"]["id"] == blank["id"])
-        })
-        .unwrap_or_else(|| panic!("{tree}"));
-    assert_eq!(child["frame"]["securityOrigin"], json!(other), "{tree}");
+        .unwrap()
+        .iter()
+        .filter(|info| info["type"] == "iframe")
+        .collect();
+    assert_eq!(frames.len(), 1, "{listed}");
+    assert_eq!(frames[0]["targetId"], frame_id, "{listed}");
+    assert_eq!(
+        page.take_events("Target.detachedFromTarget"),
+        Vec::<Value>::new()
+    );
+
+    // Gone: told, its session's end on the browser's session (it was
+    // attached there), then the target's.
+    evaluate(&mut page, "f.remove(); 0", None);
+    let detached = page.event("Target.detachedFromTarget");
+    assert_eq!(
+        detached["params"]["sessionId"],
+        json!(session),
+        "{detached}"
+    );
+    let destroyed = page.event("Target.targetDestroyed");
+    assert_eq!(destroyed["params"]["targetId"], frame_id, "{destroyed}");
+}
+
+/// Auto-attach goes by the target right above: a frame of a third site in
+/// the frame of another site is that frame's session's to attach, not the
+/// page's.
+#[test]
+fn a_frame_in_a_frame_is_attached_by_the_frame_around_it() {
+    let machopo = Machopo::start();
+    let (mut page, _target) = page(&machopo);
+    let child_url = page_with_a_frame_of_another_site(
+        &mut page,
+        &[
+            (
+                "/child",
+                Route::ok(
+                    "text/html",
+                    "<!DOCTYPE html><title>Child</title><iframe id=g></iframe><script>\
+                     g.src = location.href.replace('localhost', 'other.localhost')\
+                     .replace('/child', '/grand')</script>",
+                ),
+            ),
+            (
+                "/grand",
+                Route::ok("text/html", "<!DOCTYPE html><title>Grand</title>"),
+            ),
+        ],
+    );
+    page.call(None, "Target.setAutoAttach", auto_attach());
+    let child = page.event("Target.attachedToTarget");
+    assert_eq!(
+        child["params"]["targetInfo"]["url"],
+        json!(child_url),
+        "{child}"
+    );
+    let child_session = child["params"]["sessionId"].as_str().unwrap().to_owned();
+    // The page's session is given the frame right below it alone.
+    evaluate(&mut page, "0", None);
+    assert_eq!(
+        page.take_events("Target.attachedToTarget"),
+        Vec::<Value>::new()
+    );
+    page.call(Some(&child_session), "Target.setAutoAttach", auto_attach());
+    let grand = page.event("Target.attachedToTarget");
+    assert_eq!(grand["sessionId"], json!(child_session), "{grand}");
+    assert_eq!(
+        grand["params"]["targetInfo"]["parentFrameId"], child["params"]["targetInfo"]["targetId"],
+        "{grand}"
+    );
+    let grand_session = grand["params"]["sessionId"].as_str().unwrap().to_owned();
+    let answer = page.call(
+        Some(&grand_session),
+        "Runtime.evaluate",
+        json!({ "expression": "document.title", "returnByValue": true }),
+    );
+    assert_eq!(answer["result"]["result"]["value"], "Grand", "{answer}");
+    // Its end is told where its attaching was: on the session of the
+    // frame around it.
+    page.call(
+        Some(&child_session),
+        "Runtime.evaluate",
+        json!({ "expression": "g.remove(); 0" }),
+    );
+    let detached = page.event("Target.detachedFromTarget");
+    assert_eq!(detached["sessionId"], json!(child_session), "{detached}");
+    assert_eq!(
+        detached["params"]["sessionId"],
+        json!(grand_session),
+        "{detached}"
+    );
 }
 
 /// An iframe made and removed in one task is told as both, as Chrome
@@ -2017,4 +2332,115 @@ fn a_failed_navigation_commits_its_error_page_once_its_task_is_over() {
         }
     };
     assert_eq!(navigated, json!("chrome-error://chromewebdata/"));
+}
+
+/// The agents of a frame target's session other than `Runtime`, `Page`
+/// and `DOM` answer for the frame too, each looked at once: its requests
+/// (`Network`), its console, its style sheets and an element's computed
+/// style (`CSS`), an element's box in the frame's own viewport, as Chrome
+/// gives an out-of-process frame's (`DOM.getBoxModel`), and a highlight
+/// (`Overlay`). The page's own `DOM` has the frame's iframe with its frame
+/// id and no document.
+#[test]
+fn a_frame_targets_other_agents_answer_for_it() {
+    let machopo = Machopo::start();
+    let (mut page, _target) = page(&machopo);
+    page_with_a_frame_of_another_site(
+        &mut page,
+        &[
+            (
+                "/child",
+                Route::ok(
+                    "text/html",
+                    "<!DOCTYPE html><style>body { margin: 0 } p { margin: 0; height: 20px }</style>\
+                     <p id=c>c</p>",
+                ),
+            ),
+            ("/data", Route::ok("text/plain", "data")),
+        ],
+    );
+    page.call(None, "Target.setAutoAttach", auto_attach());
+    let attached = page.event("Target.attachedToTarget");
+    let session = attached["params"]["sessionId"].as_str().unwrap().to_owned();
+    let frame_id = attached["params"]["targetInfo"]["targetId"].clone();
+    for domain in ["Network", "Log", "Page", "Runtime", "DOM", "CSS", "Overlay"] {
+        let enabled = page.call(Some(&session), &format!("{domain}.enable"), json!({}));
+        assert_eq!(enabled["result"], json!({}), "{domain}: {enabled}");
+    }
+    let fetched = page.call(
+        Some(&session),
+        "Runtime.evaluate",
+        json!({
+            "expression": "console.log('hello'); fetch('/data').then(r => r.text())",
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+    assert_eq!(fetched["result"]["result"]["value"], "data", "{fetched}");
+    let of_session = |event: &Value| {
+        assert_eq!(event["sessionId"], json!(session), "{event}");
+    };
+    let request = loop {
+        let event = page.event("Network.requestWillBeSent");
+        if event["params"]["request"]["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/data"))
+        {
+            break event;
+        }
+    };
+    of_session(&request);
+    assert_eq!(request["params"]["frameId"], frame_id, "{request}");
+    let console = page.event("Runtime.consoleAPICalled");
+    of_session(&console);
+    assert_eq!(console["params"]["args"][0]["value"], "hello", "{console}");
+    let sheet = page.event("CSS.styleSheetAdded");
+    of_session(&sheet);
+    assert_eq!(sheet["params"]["header"]["frameId"], frame_id, "{sheet}");
+
+    let document = page.call(Some(&session), "DOM.getDocument", json!({}));
+    let root = document["result"]["root"]["nodeId"].clone();
+    let found = page.call(
+        Some(&session),
+        "DOM.querySelector",
+        json!({ "nodeId": root, "selector": "#c" }),
+    );
+    let node = found["result"]["nodeId"].clone();
+    let computed = page.call(
+        Some(&session),
+        "CSS.getComputedStyleForNode",
+        json!({ "nodeId": node }),
+    );
+    let height = computed["result"]["computedStyle"]
+        .as_array()
+        .and_then(|style| style.iter().find(|property| property["name"] == "height"))
+        .unwrap_or_else(|| panic!("{computed}"));
+    assert_eq!(height["value"], "20px", "{computed}");
+    // In the frame's viewport: its iframe is further down the page's.
+    let model = page.call(Some(&session), "DOM.getBoxModel", json!({ "nodeId": node }));
+    assert_eq!(model["result"]["model"]["height"], 20.0, "{model}");
+    assert_eq!(model["result"]["model"]["content"][1], 0.0, "{model}");
+    let highlighted = page.call(
+        Some(&session),
+        "Overlay.highlightNode",
+        json!({ "nodeId": node, "highlightConfig": {} }),
+    );
+    assert_eq!(highlighted["result"], json!({}), "{highlighted}");
+
+    // The page's own: the iframe, by its frame's id, with no document.
+    page.call(None, "DOM.enable", json!({}));
+    let whole = page.call(
+        None,
+        "DOM.getDocument",
+        json!({ "depth": -1, "pierce": true }),
+    );
+    fn iframe(node: &Value) -> Option<&Value> {
+        if node["nodeName"] == "IFRAME" {
+            return Some(node);
+        }
+        node["children"].as_array()?.iter().find_map(iframe)
+    }
+    let iframe = iframe(&whole["result"]["root"]).unwrap_or_else(|| panic!("{whole}"));
+    assert_eq!(iframe["frameId"], frame_id, "{iframe}");
+    assert!(iframe.get("contentDocument").is_none(), "{iframe}");
 }

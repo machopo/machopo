@@ -2122,6 +2122,7 @@ impl RenderThread {
                 script_engine,
                 frame_name,
                 cross_origin_isolated,
+                origin_source,
             } => {
                 let Some(target) = local_root else {
                     return true;
@@ -2134,11 +2135,22 @@ impl RenderThread {
                 if self.engine.is_none() {
                     self.ensure_engine(wasm);
                 }
+                // The frame the browser names, of whichever local root.
+                let origin_document = origin_source.and_then(|token| {
+                    let roots: Vec<LocalFrameToken> =
+                        self.local_roots.iter().map(|root| root.token).collect();
+                    roots.into_iter().find_map(|root| {
+                        let mut active = self.active_root(root)?;
+                        let frame = active.frame_of_token(token)?;
+                        active.engine_document(frame)
+                    })
+                });
                 let commit = document_body::NavigationCommit {
                     frame,
                     loader,
                     navigation_id,
                     begin_id,
+                    origin_document,
                     url,
                     error_page,
                     mime_type,
@@ -2665,6 +2677,7 @@ impl ActiveRoot<'_> {
             loader,
             navigation_id,
             begin_id,
+            origin_document,
             url,
             error_page,
             mime_type,
@@ -2716,7 +2729,8 @@ impl ActiveRoot<'_> {
                 .zip(self.root.render_frames.top())
                 .zip(self.engine.as_mut())
                 .and_then(|((id, top), engine)| engine.take_navigation(top, Some(id)))
-                .and_then(|asked| asked.origin_source);
+                .and_then(|asked| asked.origin_source)
+                .or(origin_document);
             self.commit_navigation(
                 navigation_id,
                 document_url,
@@ -4023,6 +4037,7 @@ mod tests {
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,
             cross_origin_isolated: false,
+            origin_source: None,
         }
     }
 

@@ -78,7 +78,7 @@ pub use site_instance::{BrowsingInstanceId, RenderProcessHosts, Route, SiteInsta
 pub use storage_partition::StoragePartition;
 pub use user_agent::user_agent;
 pub use web_contents::{
-    BlockedPopup, ContentsEvent, ContentsEventCallback, InitiatedElsewhere, InitiatorState,
-    MAX_BLOCKED_POPUPS, MAX_TITLE_CHARS, NavigationStarted, NewWindowParams, OpenUrlParams, Peers,
-    WebContents,
+    BlockedPopup, ContentsEvent, ContentsEventCallback, FrameTarget, InitiatedElsewhere,
+    InitiatorState, MAX_BLOCKED_POPUPS, MAX_TITLE_CHARS, NavigationStarted, NewWindowParams,
+    OpenUrlParams, Peers, WebContents,
 };

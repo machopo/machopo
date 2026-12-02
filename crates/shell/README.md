@@ -108,12 +108,12 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `SystemInfo.getInfo` | 畫圖用的 GPU，照 Chrome 的格式：`gpu.devices` 列裝置的名稱和驅動，machopo 的 adapter 類型（`Cpu` 是 CPU adapter）和 backend 在 `gpu.auxAttributes`；Viz 建好 renderer 之前 `devices` 是空的 |
 | `SystemInfo.getProcessInfo` | machopo 的 process，照 Chrome 的 `{processInfo: [{type, id}]}`：先是 Browser 的（`browser`），再來是每個活著的 renderer process（`renderer`，包含主框架與跨行程子 frame，pid 由小到大且去重；renderer 在 Browser 的 process 裡的不列）。量測工具用它找 renderer 的 process。沒有 Chrome 的 `cpuTime`：讀別的 process 的 CPU 時間要平台的呼叫，machopo 只在 `ipc` 裡做那種事 |
 | `Browser.close` | 回答之後結束 |
-| `Target.getTargets`、`Target.getTargetInfo` | 分頁的 `TargetInfo`（標題、網址、有沒有 session） |
-| `Target.attachToTarget` | 分頁的 session |
+| `Target.getTargets`、`Target.getTargetInfo` | 分頁的 `TargetInfo`（標題、網址、有沒有 session）；`getTargets` 也列出文件在自己的 renderer 裡的 frame（`type: "iframe"`，`targetId` 是 frame 的 id，`parentFrameId` 是它的上一層 frame） |
+| `Target.attachToTarget` | 分頁的 session，或 `iframe` target 的（指令送到那個 frame 的 renderer 的 agent；Browser 自己回答的分頁的方法在它上面是 `method not found`） |
 | `Target.createTarget` | 新的分頁，在其他分頁之後，顯示 `url`（`about:blank` 是 initial entry）；`background: true` 時不顯示（一樣在最後）。回答 `targetId`。沒有 `newWindow`（machopo 只有一個視窗） |
 | `Target.closeTarget`、`Target.activateTarget` | 關掉分頁（最後一個關掉視窗，machopo 結束；回答 `success: true`）；顯示分頁 |
 | `Target.setDiscoverTargets` | 打開時先告訴現有的分頁，之後有 `targetCreated`、`targetDestroyed`、`targetCrashed`（renderer 當掉，或 `about:crash`；分頁還在，顯示 sad tab） |
-| `Target.setAutoAttach` | 回答成功：沒有會自己接上的 target（iframe 都在分頁的 renderer 裡，dedicated worker 沒有自己的 target），browser 層級的也不接上分頁（Chrome 會） |
+| `Target.setAutoAttach` | 在一個 session 上打開（只收 `flatten: true`）：它的 target 正下面一層的 `iframe` target，現有的和之後出現的，各接上一個 session，在這個 session 上發 `Target.attachedToTarget`（`waitingForDebugger` 一律是 `false`）；frame 不再是 target 時發 `Target.detachedFromTarget`。巢狀的 frame 由它上一層的 session 接（對那個 session 再設一次）。browser 層級的不接上分頁（Chrome 會），dedicated worker 沒有自己的 target |
 | `Target.detachFromTarget` | 拿掉 client 自己的 flat session（`sessionId`，或舊的 `targetId`），送 `Target.detachedFromTarget`（`sessionId`、`targetId`）；分頁關掉時，連在它上面的 flat session 也收到它（直接連到分頁的連線收到 `Inspector.detached`） |
 | `Page.enable` | 之後有 `Page.frameStartedNavigating`（載入一份文件的導覽開始了，不管是誰開始的：命令、連結、`location`，子 frame 的也是；`navigationType` 是 `differentDocument`、`reload` 或 `historyDifferentDocument`，子 frame 的一律是 `differentDocument`）和 `Page.navigatedWithinDocument`（`fragment`、`historyApi`，上一頁、下一頁是 `other`；子 frame 的也是，browser 發，Chrome 是 renderer 發） |
 | `Page.setLifecycleEventsEnabled` | 記下來之後轉給 renderer 的 `Page` agent（下一節），由它送 `Page.lifecycleEvent`；renderer 換了（當掉重開）時，新的 renderer 照 session 的狀態接著開著（下一節） |

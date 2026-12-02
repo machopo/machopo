@@ -504,6 +504,12 @@ impl RendererHandle {
             frame,
             navigation_id,
         };
+        // Only an `about:blank` has its initiator's origin, and only this
+        // renderer's frames are known here.
+        let origin_source = params
+            .initiator
+            .filter(|(renderer, _)| *renderer == self.id() && document.url == "about:blank")
+            .map(|(_, frame)| frame);
         self.send(RendererMsg::CommitNavigation {
             frame,
             loader,
@@ -525,6 +531,7 @@ impl RendererHandle {
             script_engine: params.script_engine,
             frame_name: params.frame_name,
             cross_origin_isolated: params.cross_origin_isolated,
+            origin_source,
         });
         completer
     }
@@ -1676,6 +1683,9 @@ pub(crate) struct CommitParams {
     /// Its opener policy, step by step, requires a browsing instance of
     /// its own (its `CrossOriginOpenerPolicyStatus`'s).
     opener_policy_swap: bool,
+    /// The frame that asked for it, and its renderer: an `about:blank`
+    /// that commits there has that frame's document's origin.
+    initiator: Option<(RendererId, LocalFrameToken)>,
 }
 
 /// A navigation's document as it commits.
@@ -1781,7 +1791,13 @@ impl CommitParams {
             frame_name: None,
             browser_initiated: false,
             opener_policy_swap: false,
+            initiator: None,
         }
+    }
+
+    /// The frame that asked for it, in the renderer it is in.
+    pub(crate) fn set_initiator(&mut self, renderer: RendererId, frame: LocalFrameToken) {
+        self.initiator = Some((renderer, frame));
     }
 
     /// The browser started it, not a page.

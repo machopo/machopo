@@ -374,7 +374,7 @@ pub struct WebContents {
     /// what each has on in the renderer, as it last told
     /// (`RenderFrameDevToolsAgentHost`'s sessions and their state
     /// cookies): attached to every renderer the tab has, going on from it.
-    devtools_sessions: Vec<(String, Option<DevToolsSessionState>)>,
+    devtools_sessions: Vec<DevToolsSession>,
     /// Another renderer took the tab's place since the embedder last asked
     /// (`take_renderer_replaced`): what its UI keeps of the one before
     /// (its cursor, the pointer's capture, its dropdown) is that one's.
@@ -415,6 +415,8 @@ pub struct WebContents {
     /// Those a frame's renderer will never answer, the frame's documents
     /// having left it (`take_webdriver_dropped`).
     webdriver_dropped: Vec<u64>,
+    /// The frames' DevTools sessions that ended (`take_devtools_ended`).
+    devtools_ended: Vec<String>,
     /// The session history's length the renderers with the main frame's
     /// proxy were last told (`send_remote_main_frame_state`).
     told_history_length: u32,
@@ -823,6 +825,31 @@ fn sanitize_child_geometry(
     }
 }
 
+/// A DevTools session of the browser's attached to the tab, or to a frame
+/// of it whose document is in a renderer of its own (Chromium's
+/// `RenderFrameDevToolsAgentHost` is one for each local root).
+struct DevToolsSession {
+    id: String,
+    /// The frame it is of, and the local root it was last attached at; the
+    /// page's own if none.
+    frame: Option<(FrameTreeNodeId, LocalFrameToken)>,
+    /// What it has on in the renderer, as that last told.
+    state: Option<DevToolsSessionState>,
+}
+
+/// A frame of the tab's whose document is in a renderer of its own: a
+/// DevTools target (Chrome's `iframe`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameTarget {
+    /// The frame's id (its `DevToolsFrameToken`), which is the target's.
+    pub id: String,
+    /// The nearest frame above it that is a target too; the page if none.
+    pub parent: Option<String>,
+    /// The frame it is a child of (CDP's `parentFrameId`).
+    pub parent_frame: Option<String>,
+    pub url: String,
+}
+
 /// Converts sanitized CSS-space subframe geometry into physical pixels and
 /// throttling status at `dsf`.
 fn physical_subframe_geometry(geometry: ChildReportedGeometry, dsf: f32) -> (Size, RectF, bool) {
@@ -1123,6 +1150,7 @@ impl WebContents {
             webdriver_own_ids: SequenceNumber::starting_at(webdriver_router::OWN_IDS),
             webdriver_replies: Vec::new(),
             webdriver_dropped: Vec::new(),
+            devtools_ended: Vec::new(),
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
@@ -1307,6 +1335,7 @@ impl WebContents {
             webdriver_own_ids: SequenceNumber::starting_at(webdriver_router::OWN_IDS),
             webdriver_replies: Vec::new(),
             webdriver_dropped: Vec::new(),
+            devtools_ended: Vec::new(),
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
@@ -3171,10 +3200,10 @@ impl WebContents {
         // The DevTools sessions, before anything the new renderer loads
         // (Chromium reattaches them as the navigation is ready to commit,
         // `RenderFrameDevToolsAgentHost::UpdateFrameHost`).
-        for (session, state) in &self.devtools_sessions {
+        for session in self.devtools_sessions.iter().filter(|s| s.frame.is_none()) {
             self.main_handle().send(RendererMsg::DevToolsAttach {
-                session: session.clone(),
-                state: state.clone(),
+                session: session.id.clone(),
+                state: session.state.clone(),
             });
         }
         Some(replaced)
@@ -3308,6 +3337,9 @@ impl WebContents {
             sandbox,
         );
         commit_params.set_browser_initiated(!asked.renderer_initiated && asked.elsewhere.is_none());
+        if let Some(host) = asked.initiator.and_then(|node| self.frame_tree.host(node)) {
+            commit_params.set_initiator(host.renderer_id(), host.local_token);
+        }
         let renderer_initiated = asked.renderer_initiated;
         let initiator_renderer = asked
             .initiator
@@ -6004,6 +6036,7 @@ impl WebContents {
     }
 
     fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
+        self.devtools_sessions_after(dead);
         // What WebDriver asked it goes unanswered. The main frame's the
         // embedder sends again as it sees the renderer replaced.
         let main = dead == self.frame_tree.root_local_token();
@@ -6254,31 +6287,187 @@ impl WebContents {
     /// there, in this renderer and each one after, which goes on where the
     /// one before was.
     pub fn devtools_attach(&mut self, session: &str) {
-        self.devtools_sessions.retain(|(known, _)| known != session);
-        self.devtools_sessions.push((session.to_owned(), None));
+        self.devtools_sessions.retain(|known| known.id != session);
+        self.devtools_sessions.push(DevToolsSession {
+            id: session.to_owned(),
+            frame: None,
+            state: None,
+        });
         self.main_handle().send(RendererMsg::DevToolsAttach {
             session: session.to_owned(),
             state: None,
         });
     }
 
-    /// The session has gone.
-    pub fn devtools_detach(&mut self, session: &str) {
-        self.devtools_sessions.retain(|(known, _)| known != session);
-        self.main_handle().send(RendererMsg::DevToolsDetach {
-            session: session.to_owned(),
-        });
+    /// The frames of the tab that are DevTools targets of their own: each
+    /// whose document is in another renderer than its parent's (a local
+    /// root that isn't the main frame's), parents before their children.
+    pub fn frame_targets(&self) -> Vec<FrameTarget> {
+        let tree = &self.frame_tree;
+        let is_target = |node: FrameTreeNodeId| {
+            node != tree.root()
+                && tree
+                    .host(node)
+                    .is_some_and(|host| host.is_local_root() && !host.crashed)
+        };
+        let id_of = |node| tree.devtools_token(node).map(|token| token.to_string());
+        let mut targets = Vec::new();
+        let mut below = vec![tree.root()];
+        while let Some(node) = below.pop() {
+            below.extend(tree.children(node).iter().rev().copied());
+            if !is_target(node) {
+                continue;
+            }
+            let parent = std::iter::successors(tree.parent(node), |&at| tree.parent(at))
+                .find(|&above| is_target(above))
+                .and_then(id_of);
+            if let Some(id) = id_of(node) {
+                targets.push(FrameTarget {
+                    id,
+                    parent,
+                    parent_frame: tree.parent(node).and_then(id_of),
+                    url: tree.url(node).unwrap_or("about:blank").to_owned(),
+                });
+            }
+        }
+        targets
     }
 
-    /// A DevTools command (JSON) for the page's `session`, which the
-    /// renderer answers with `RendererHostMsg::DevToolsMessage`; with
-    /// `interrupt`, while its script runs.
-    pub fn devtools_message(&self, session: &str, message: String, interrupt: bool) {
-        self.main_handle().send(RendererMsg::DevToolsMessage {
-            session: session.to_owned(),
-            message,
-            interrupt,
+    /// Attaches a DevTools session to the frame `frame` (a
+    /// [`FrameTarget`]'s id), in the renderer its document is in: `false`
+    /// if it is no such frame now. It goes on in the frame's next renderer
+    /// while the frame is a target, and ends when it isn't
+    /// ([`Self::take_devtools_ended`]).
+    pub fn devtools_attach_frame(&mut self, session: &str, frame: &str) -> bool {
+        let Some((node, root)) = DevToolsFrameToken::parse(frame)
+            .and_then(|token| self.frame_tree.node_of_devtools(token))
+            .filter(|&node| node != self.frame_tree.root())
+            .and_then(|node| {
+                let host = self.frame_tree.host(node)?;
+                (host.is_local_root() && !host.crashed).then_some((node, host.local_root))
+            })
+        else {
+            return false;
+        };
+        self.devtools_sessions.retain(|known| known.id != session);
+        self.devtools_sessions.push(DevToolsSession {
+            id: session.to_owned(),
+            frame: Some((node, root)),
+            state: None,
         });
+        if let Some(host) = self.frame_tree.live_local_root_host(root) {
+            host.handle.send(RendererMsg::DevToolsAttach {
+                session: session.to_owned(),
+                state: None,
+            });
+        }
+        true
+    }
+
+    /// Where `session`'s renderer is: the main frame's, or its frame's
+    /// local root's.
+    fn devtools_handle(&self, session: &str) -> Option<&RendererHandle> {
+        let known = self.devtools_sessions.iter().find(|s| s.id == session)?;
+        match known.frame {
+            None => Some(self.main_handle()),
+            Some((_, root)) => self
+                .frame_tree
+                .live_local_root_host(root)
+                .map(|host| &host.handle),
+        }
+    }
+
+    /// The session has gone.
+    pub fn devtools_detach(&mut self, session: &str) {
+        if let Some(handle) = self.devtools_handle(session) {
+            handle.send(RendererMsg::DevToolsDetach {
+                session: session.to_owned(),
+            });
+        }
+        self.devtools_sessions.retain(|known| known.id != session);
+    }
+
+    /// A DevTools command (JSON) for `session`, which its renderer answers
+    /// with `RendererHostMsg::DevToolsMessage`; with `interrupt`, while its
+    /// script runs.
+    pub fn devtools_message(&self, session: &str, message: String, interrupt: bool) {
+        if let Some(handle) = self.devtools_handle(session) {
+            handle.send(RendererMsg::DevToolsMessage {
+                session: session.to_owned(),
+                message,
+                interrupt,
+            });
+        }
+    }
+
+    /// Whether `renderer`'s local root `local_root` is where `session` is
+    /// attached: what such a renderer says of the session is the session's
+    /// (another's isn't passed on).
+    pub fn devtools_session_is_at(
+        &self,
+        session: &str,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+    ) -> bool {
+        let Some(sender) = self
+            .frame_tree
+            .resolve_sender_local_root(renderer, local_root)
+        else {
+            return false;
+        };
+        self.devtools_sessions
+            .iter()
+            .find(|known| known.id == session)
+            .is_some_and(|known| match known.frame {
+                None => sender == self.frame_tree.root_local_token(),
+                Some((_, root)) => sender == root,
+            })
+    }
+
+    /// The renderer `session` is attached in: its commands on their way
+    /// there are that renderer's to answer.
+    pub fn devtools_session_renderer(&self, session: &str) -> Option<RendererId> {
+        self.devtools_handle(session).map(RendererHandle::id)
+    }
+
+    /// The frames' sessions that ended since last asked: their frame is no
+    /// target any more (it went, or its document is in its parent's
+    /// renderer now).
+    pub fn take_devtools_ended(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.devtools_ended)
+    }
+
+    /// A local root has gone: a session of its frame goes on at the local
+    /// root the frame has now, if it is still a frame of a renderer of its
+    /// own (Chromium's agent host stays with the frame tree node as its
+    /// frame host changes), and ends if not.
+    fn devtools_sessions_after(&mut self, dead: LocalFrameToken) {
+        let mut ended = Vec::new();
+        for session in &mut self.devtools_sessions {
+            let Some((node, root)) = session.frame else {
+                continue;
+            };
+            if root != dead {
+                continue;
+            }
+            let next = self
+                .frame_tree
+                .host(node)
+                .filter(|host| host.is_local_root() && !host.crashed && host.local_root != dead);
+            match next {
+                Some(host) => {
+                    session.frame = Some((node, host.local_root));
+                    host.handle.send(RendererMsg::DevToolsAttach {
+                        session: session.id.clone(),
+                        state: session.state.clone(),
+                    });
+                }
+                None => ended.push(session.id.clone()),
+            }
+        }
+        self.devtools_sessions
+            .retain(|session| !ended.contains(&session.id));
+        self.devtools_ended.extend(ended);
     }
 
     /// A local root's `UpdateUserActivationState`, passed on to the rest of
@@ -7569,12 +7758,12 @@ impl WebContents {
                     );
                 }
                 // One detached since is the renderer's no more.
-                if let Some((_, kept)) = self
+                if let Some(kept) = self
                     .devtools_sessions
                     .iter_mut()
-                    .find(|(known, _)| known == session)
+                    .find(|known| known.id == *session)
                 {
-                    *kept = Some(state.clone());
+                    kept.state = Some(state.clone());
                 }
             }
             RendererHostMsg::RendererReady => {}

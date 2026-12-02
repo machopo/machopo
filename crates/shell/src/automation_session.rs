@@ -154,6 +154,16 @@ struct Attached {
     /// Whose session it is: only that client's commands use it.
     client: ClientId,
     tab: TabId,
+    /// The frame of `tab` it is of (an `iframe` target's id), whose
+    /// document is in a renderer of its own; the page's own if none.
+    frame: Option<String>,
+    /// The session whose `Target.setAutoAttach` made it: what is told of
+    /// it (`Target.attachedToTarget`, `detachedFromTarget`) goes on that
+    /// session; on the browser's if none.
+    parent: Option<String>,
+    /// `Target.setAutoAttach`: a frame that becomes a target right below
+    /// this one's is given a session of its own, told on this one.
+    auto_attach: bool,
     /// `Page.enable`.
     page: bool,
     /// `Page.setLifecycleEventsEnabled`, which the renderer answers: noted
@@ -289,6 +299,8 @@ struct Client {
     discover: bool,
     /// The tabs as last told, for `targetCreated` and `targetDestroyed`.
     told: Vec<TabId>,
+    /// The `iframe` targets as last told, by id.
+    told_frames: Vec<String>,
     /// The session of the tab the client connected straight to
     /// (`/devtools/page/<id>`): its commands without a session are that
     /// tab's, and what the session sends it goes without the session's id,
@@ -394,6 +406,9 @@ pub struct AutomationSession {
     /// Automation mode: the `Machopo` domain is there.
     automation: bool,
     sessions: HashMap<String, Attached>,
+    /// The frames that are targets of their own (their document in a
+    /// renderer of its own), as last seen, each with its tab.
+    frame_targets: Vec<(TabId, browser::FrameTarget)>,
     /// From 1.
     session_ids: SequenceNumber<u64>,
     /// Each tab's target id, from when the session first saw it.
@@ -610,6 +625,7 @@ impl AutomationSession {
             driver: None,
             automation: false,
             sessions: HashMap::new(),
+            frame_targets: Vec::new(),
             session_ids: SequenceNumber::starting_at(1),
             targets: HashMap::new(),
             tabs: Vec::new(),
@@ -663,6 +679,7 @@ impl AutomationSession {
                 outbox,
                 discover: false,
                 told: Vec::new(),
+                told_frames: Vec::new(),
                 page_session,
             },
         );
@@ -707,13 +724,14 @@ impl AutomationSession {
     /// `Target.detachedFromTarget`, and its commands' answers have no one
     /// to go to.
     fn detach(&mut self, browser: &mut BrowserWindow, client: ClientId, session: &str, tab: TabId) {
-        self.sessions.remove(session);
+        let was = self.sessions.remove(session);
         if let Some(contents) = browser.view_mut().contents_mut(tab) {
             contents.devtools_detach(session);
         }
         self.update_cache_disabled(browser, tab);
         self.forwarded.retain(|(of, _), _| of != session);
-        self.detached_from_target(client, session, tab);
+        let (frame, parent) = was.map_or((None, None), |was| (was.frame, was.parent));
+        self.detached_from(client, session, tab, frame, parent);
     }
 
     /// Tells `tab`'s web contents whether a session of it has the HTTP cache
@@ -733,19 +751,338 @@ impl AutomationSession {
     /// Tells `client` its session `session` of `tab` has gone
     /// (`Target.detachedFromTarget`, on the browser's session).
     fn detached_from_target(&self, client: ClientId, session: &str, tab: TabId) {
+        self.detached_from(client, session, tab, None, None);
+    }
+
+    /// [`Self::detached_from_target`], of a session that was of `tab`'s
+    /// frame `frame` (the page's if none), told on the session `parent`
+    /// that attached it by itself (the browser's if none).
+    fn detached_from(
+        &self,
+        client: ClientId,
+        session: &str,
+        tab: TabId,
+        frame: Option<String>,
+        parent: Option<String>,
+    ) {
+        let target = frame.unwrap_or_else(|| self.target_id(tab).unwrap_or_default());
         let mut object = serde_json::Map::new();
         object.insert("method".into(), "Target.detachedFromTarget".into());
         object.insert(
             "params".into(),
-            json!({ "sessionId": session, "targetId": self.target_id(tab).unwrap_or_default() }),
+            json!({ "sessionId": session, "targetId": target }),
         );
         self.send(
             client,
             Message::Raw {
-                session_id: None,
+                session_id: parent,
                 object,
             },
         );
+    }
+
+    /// `target`, a frame of `tab` that is a target of its own, as CDP
+    /// tells of it.
+    fn frame_target_info(&self, target: &browser::FrameTarget) -> TargetInfo {
+        TargetInfo {
+            target_id: target.id.clone(),
+            kind: "iframe".into(),
+            // Chrome's is the frame's URL too, till its document has a title.
+            title: target.url.clone(),
+            url: target.url.clone(),
+            attached: self
+                .sessions
+                .values()
+                .any(|attached| attached.frame.as_deref() == Some(target.id.as_str())),
+            can_access_opener: false,
+            parent_frame_id: target.parent_frame.clone(),
+        }
+    }
+
+    /// A session of `client` for `target`, a frame of `tab`, attached in
+    /// the frame's renderer; `None` if it is no target any more. Told on
+    /// `parent` if that session's auto-attach made it.
+    fn attach_frame(
+        &mut self,
+        browser: &mut BrowserWindow,
+        client: ClientId,
+        tab: TabId,
+        target: &browser::FrameTarget,
+        parent: Option<String>,
+    ) -> Option<String> {
+        let session_id = self.new_session_id();
+        let attached = browser
+            .view_mut()
+            .contents_mut(tab)
+            .is_some_and(|contents| contents.devtools_attach_frame(&session_id, &target.id));
+        if !attached {
+            return None;
+        }
+        self.sessions.insert(
+            session_id.clone(),
+            Attached {
+                client,
+                tab,
+                frame: Some(target.id.clone()),
+                parent: parent.clone(),
+                auto_attach: false,
+                page: false,
+                lifecycle: false,
+                network: false,
+                cache_disabled: false,
+                log: false,
+            },
+        );
+        if parent.is_some() {
+            let mut object = serde_json::Map::new();
+            object.insert("method".into(), "Target.attachedToTarget".into());
+            object.insert(
+                "params".into(),
+                json!({
+                    "sessionId": session_id,
+                    "targetInfo": self.frame_target_info(target),
+                    "waitingForDebugger": false,
+                }),
+            );
+            self.send(
+                client,
+                Message::Raw {
+                    session_id: parent,
+                    object,
+                },
+            );
+        }
+        Some(session_id)
+    }
+
+    /// The frames that are targets now against those last seen (Chromium's
+    /// `FrameAutoAttacher` and the target handler's observers): a frame
+    /// that isn't one any more ends its sessions; one that became one is
+    /// told of, and given a session by each session of the target right
+    /// above it that auto-attaches. A session whose frame's document went
+    /// to another renderer goes on there, but what was on its way to the
+    /// one before isn't answered.
+    fn sync_frame_targets(&mut self, browser: &mut BrowserWindow) {
+        let now: Vec<(TabId, browser::FrameTarget)> = browser
+            .view()
+            .tabs()
+            .flat_map(|contents| {
+                let tab = contents.tab();
+                contents
+                    .frame_targets()
+                    .into_iter()
+                    .map(move |target| (tab, target))
+            })
+            .collect();
+        let is_now = |id: &str| now.iter().any(|(_, target)| target.id == id);
+        let discovering = self.discovering();
+        // Gone: its sessions, then the target.
+        let ended: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, attached)| attached.frame.as_deref().is_some_and(|id| !is_now(id)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for session in ended {
+            let Some(was) = self.sessions.remove(&session) else {
+                continue;
+            };
+            if let Some(contents) = browser.view_mut().contents_mut(was.tab) {
+                contents.devtools_detach(&session);
+            }
+            self.fail_forwarded_of(&session);
+            self.detached_from(was.client, &session, was.tab, was.frame, was.parent);
+        }
+        let gone: Vec<String> = self
+            .frame_targets
+            .iter()
+            .filter(|(_, target)| !is_now(&target.id))
+            .map(|(_, target)| target.id.clone())
+            .collect();
+        for client in &discovering {
+            for id in &gone {
+                if self.clients[client].told_frames.contains(id) {
+                    self.send(
+                        *client,
+                        Message::Event(Event {
+                            session_id: None,
+                            event: EventKind::TargetDestroyed {
+                                target_id: id.clone(),
+                            },
+                        }),
+                    );
+                }
+            }
+        }
+        // A session that goes on in its frame's next renderer.
+        let moved: Vec<String> = self
+            .forwarded
+            .iter()
+            .filter(|((session, _), forwarded)| {
+                self.sessions
+                    .get(session)
+                    .is_some_and(|attached| attached.frame.is_some())
+                    && browser
+                        .view()
+                        .contents(forwarded.tab)
+                        .and_then(|contents| contents.devtools_session_renderer(session))
+                        != Some(forwarded.renderer)
+            })
+            .map(|((session, _), _)| session.clone())
+            .collect();
+        for session in moved {
+            self.fail_forwarded_of(&session);
+        }
+        // New: told, and attached by those that asked.
+        let new: Vec<(TabId, browser::FrameTarget)> = now
+            .iter()
+            .filter(|(_, target)| {
+                !self
+                    .frame_targets
+                    .iter()
+                    .any(|(_, was)| was.id == target.id)
+            })
+            .cloned()
+            .collect();
+        self.frame_targets = now;
+        for (tab, target) in new {
+            self.auto_attach_to(browser, tab, &target);
+        }
+        for client in discovering {
+            let told = self.clients[&client].told_frames.clone();
+            let mut all = Vec::new();
+            for (_, target) in self.frame_targets.clone() {
+                if !told.contains(&target.id) {
+                    self.send(
+                        client,
+                        Message::Event(Event {
+                            session_id: None,
+                            event: EventKind::TargetCreated {
+                                target_info: self.frame_target_info(&target),
+                            },
+                        }),
+                    );
+                }
+                all.push(target.id);
+            }
+            if let Some(known) = self.clients.get_mut(&client) {
+                known.told_frames = all;
+            }
+        }
+    }
+
+    /// The sessions that auto-attach and are of the target right above
+    /// `target` each get a session of it.
+    fn auto_attach_to(
+        &mut self,
+        browser: &mut BrowserWindow,
+        tab: TabId,
+        target: &browser::FrameTarget,
+    ) {
+        let mut parents: Vec<(String, ClientId)> = self
+            .sessions
+            .iter()
+            .filter(|(_, attached)| {
+                attached.auto_attach && attached.tab == tab && attached.frame == target.parent
+            })
+            .map(|(id, attached)| (id.clone(), attached.client))
+            .collect();
+        parents.sort();
+        for (parent, client) in parents {
+            let has = self.sessions.values().any(|attached| {
+                attached.parent.as_deref() == Some(parent.as_str())
+                    && attached.frame.as_deref() == Some(target.id.as_str())
+            });
+            if !has {
+                self.attach_frame(browser, client, tab, target, Some(parent));
+            }
+        }
+    }
+
+    /// The commands of `session` on their way to a renderer that won't
+    /// answer them fail, as a page's whose renderer was replaced do.
+    fn fail_forwarded_of(&mut self, session: &str) {
+        let keys: Vec<(String, i32)> = self
+            .forwarded
+            .keys()
+            .filter(|(of, _)| of == session)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(forwarded) = self.forwarded.remove(&key) {
+                forwarded
+                    .reply
+                    .answer(Err(Error::new(SERVER_ERROR, TARGET_CLOSED)));
+            }
+        }
+    }
+
+    /// `Target.setAutoAttach` on a session: noted, and the targets right
+    /// below its own that are there already are attached at once
+    /// (Chromium's `TargetAutoAttacher::UpdateAutoAttach`). Only flat
+    /// sessions; `waitForDebuggerOnStart` isn't done, as for pages.
+    fn set_auto_attach(
+        &mut self,
+        client: ClientId,
+        command: &Command,
+        params: &protocol::automation::SetAutoAttach,
+        browser: &mut BrowserWindow,
+    ) -> Dispatched {
+        // The browser's own: nothing of it attaches by itself.
+        let Some(session) = &command.session_id else {
+            return Dispatched::Now(Ok(json!({})));
+        };
+        if params.auto_attach && params.flatten != Some(true) {
+            return Dispatched::Now(Err(invalid("only flat sessions (flatten: true)")));
+        }
+        let Some(attached) = self
+            .sessions
+            .get_mut(session)
+            .filter(|attached| attached.client == client)
+        else {
+            return Dispatched::Now(Err(no_session()));
+        };
+        attached.auto_attach = params.auto_attach;
+        let tab = attached.tab;
+        if params.auto_attach {
+            self.sync_frame_targets(browser);
+            let below: Vec<browser::FrameTarget> = self
+                .frame_targets
+                .iter()
+                .filter(|(of, _)| *of == tab)
+                .map(|(_, target)| target.clone())
+                .collect();
+            for target in below {
+                self.auto_attach_to(browser, tab, &target);
+            }
+        }
+        Dispatched::Now(Ok(json!({})))
+    }
+
+    /// A command of a frame's session (an `iframe` target's): the methods
+    /// of the renderer's agents go to the frame's renderer; the browser's
+    /// own, which are of a tab (its navigation, its input, its capture),
+    /// aren't a frame's.
+    fn dispatch_frame(
+        &mut self,
+        client: ClientId,
+        command: &Command,
+        browser: &mut BrowserWindow,
+    ) -> Dispatched {
+        match &command.method {
+            Method::TargetSetAutoAttach(params) => {
+                self.set_auto_attach(client, command, params, browser)
+            }
+            Method::Other { name, params } => self.forward(client, command, name, params, browser),
+            // The renderer's agents answer these of a page's session too.
+            method @ (Method::PageEnable | Method::PageSetLifecycleEventsEnabled(_)) => {
+                self.forward(client, command, method.name(), &method.params(), browser)
+            }
+            method => Dispatched::Now(Err(Error::new(
+                METHOD_NOT_FOUND,
+                format!("'{}' wasn't found", method.name()),
+            ))),
+        }
     }
 
     /// The client has gone: its sessions with it, in the renderers too.
@@ -863,6 +1200,7 @@ impl AutomationSession {
             url: contents.visible_url().unwrap_or("about:blank").to_owned(),
             attached: self.attached(contents.tab()),
             can_access_opener: false,
+            parent_frame_id: None,
         }
     }
 
@@ -898,6 +1236,9 @@ impl AutomationSession {
             Attached {
                 client,
                 tab,
+                frame: None,
+                parent: None,
+                auto_attach: false,
                 page: false,
                 lifecycle: false,
                 network: false,
@@ -1579,6 +1920,7 @@ impl AutomationSession {
     /// loaders started.
     fn changes(&mut self, browser: &mut BrowserWindow) {
         self.webdriver_answers(browser);
+        self.sync_frame_targets(browser);
         let view = browser.view();
         let now: Vec<TabId> = view.tabs().map(WebContents::tab).collect();
         for contents in view.tabs() {
@@ -1800,6 +2142,13 @@ impl AutomationSession {
             .forwarded
             .iter()
             .filter(|(_, forwarded)| forwarded.tab == tab && forwarded.renderer != renderer)
+            // A frame's session's are its frame's renderer's
+            // (`sync_frame_targets`).
+            .filter(|((session, _), _)| {
+                self.sessions
+                    .get(session)
+                    .is_none_or(|attached| attached.frame.is_none())
+            })
             .map(|(key, forwarded)| (forwarded.order, key.clone()))
             .collect();
         waiting.sort_unstable();
@@ -2080,6 +2429,14 @@ impl AutomationSession {
         if !self.automation && command.method.name().starts_with("Machopo.") {
             return not_found();
         }
+        if command
+            .session_id
+            .as_ref()
+            .and_then(|session| self.session_of(client, session))
+            .is_some_and(|attached| attached.frame.is_some())
+        {
+            return self.dispatch_frame(client, command, browser);
+        }
         // The browser's methods, which no session has.
         match &command.method {
             Method::BrowserGetVersion => {
@@ -2205,6 +2562,11 @@ impl AutomationSession {
                     .view()
                     .tabs()
                     .map(|contents| self.target_info(contents))
+                    .chain(
+                        self.frame_targets
+                            .iter()
+                            .map(|(_, target)| self.frame_target_info(target)),
+                    )
                     .collect();
                 return Dispatched::Now(Ok(json!({ "targetInfos": infos })));
             }
@@ -2228,7 +2590,19 @@ impl AutomationSession {
                     return Dispatched::Now(Err(invalid("only flat sessions (flatten: true)")));
                 }
                 let Some(tab) = self.tab_of(&params.target_id) else {
-                    return Dispatched::Now(Err(no_target()));
+                    // A frame that is a target of its own.
+                    let frame = self
+                        .frame_targets
+                        .iter()
+                        .find(|(_, target)| target.id == params.target_id)
+                        .cloned();
+                    let session = frame.and_then(|(tab, target)| {
+                        self.attach_frame(browser, client, tab, &target, None)
+                    });
+                    return Dispatched::Now(match session {
+                        Some(session_id) => Ok(json!({ "sessionId": session_id })),
+                        None => Err(no_target()),
+                    });
                 };
                 let session_id = self.new_session_id();
                 self.attach(browser, client, tab, session_id.clone());
@@ -2257,9 +2631,9 @@ impl AutomationSession {
                     },
                 );
             }
-            // Nothing attaches on its own: machopo's iframes are in the tab's
-            // renderer, and it has no workers.
-            Method::TargetSetAutoAttach(_) => return Dispatched::Now(Ok(json!({}))),
+            Method::TargetSetAutoAttach(params) => {
+                return self.set_auto_attach(client, command, params, browser);
+            }
             Method::TargetDetachFromTarget(params) => {
                 let session = match (&params.session_id, &params.target_id) {
                     (Some(session), _) => Some(session.clone()),
@@ -2476,7 +2850,10 @@ impl AutomationSession {
         let forwarded = Forwarded {
             reply: self.reply(client, command),
             tab,
-            renderer: contents.renderer_id(),
+            // A frame's session's is its frame's renderer.
+            renderer: contents
+                .devtools_session_renderer(session)
+                .unwrap_or_else(|| contents.renderer_id()),
             method: name.to_owned(),
             message,
             interrupt,

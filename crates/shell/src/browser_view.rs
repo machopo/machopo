@@ -1899,6 +1899,19 @@ impl BrowserView {
                                 RendererHostMsg::DidCommitNavigation { .. }
                                     | RendererHostMsg::DidCommitSameDocumentNavigation { .. }
                             )
+                            // What the renderer of a frame's session says
+                            // of it: no other renderer's is passed on.
+                            || matches!(
+                                &msg,
+                                RendererHostMsg::DevToolsMessage { session, .. }
+                                    if self.contents(tab).is_some_and(|contents| {
+                                        contents.devtools_session_is_at(
+                                            session,
+                                            renderer,
+                                            Some(routed_root),
+                                        )
+                                    })
+                            )
                         {
                             vec![(tab, msg)]
                         } else {

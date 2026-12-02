@@ -1,0 +1,184 @@
+# RFC 0150, Stage 4: a frame whose document is in a renderer of its own is
+# a DevTools target (`iframe`), with sessions of its own.
+# Not here:
+# - a frame's session's commands on their way as its frame's document goes
+#   to another renderer fail (`sync_frame_targets`' `moved`): the test of a
+#   session going on sends none while the frame moves.
+# - a crashed frame is no target (`frame_targets`' and
+#   `devtools_attach_frame`'s `!host.crashed`): no test crashes a frame's
+#   renderer with DevTools attached.
+timeout = 1500
+test = ["sh", "-c", "cargo test -q -p protocol && timeout 900 cargo test -q -p shell --test it -- devtools::a_frame devtools::an_about_blank remote_debugging:: automation_pipe::"]
+
+[[mutant]]
+name = "the main frame is a frame target"
+file = "crates/browser/src/web_contents.rs"
+from = '''            node != tree.root()
+                && tree
+                    .host(node)
+                    .is_some_and(|host| host.is_local_root() && !host.crashed)'''
+to = '''            tree
+                    .host(node)
+                    .is_some_and(|host| host.is_local_root() && !host.crashed)'''
+
+[[mutant]]
+name = "every frame is a target, whichever renderer its document is in"
+file = "crates/browser/src/web_contents.rs"
+from = '''            node != tree.root()
+                && tree
+                    .host(node)
+                    .is_some_and(|host| host.is_local_root() && !host.crashed)'''
+to = '''            node != tree.root()
+                && tree
+                    .host(node)
+                    .is_some_and(|host| !host.crashed)'''
+
+[[mutant]]
+name = "a frame target's parent is the page whatever is around it"
+file = "crates/browser/src/web_contents.rs"
+from = '''                .find(|&above| is_target(above))
+                .and_then(id_of);'''
+to = '''                .find(|_| false)
+                .and_then(id_of);'''
+
+[[mutant]]
+name = "a frame's session's commands go to the page's renderer"
+file = "crates/browser/src/web_contents.rs"
+from = '''        match known.frame {
+            None => Some(self.main_handle()),
+            Some((_, root)) => self
+                .frame_tree
+                .live_local_root_host(root)
+                .map(|host| &host.handle),
+        }'''
+to = '''        let _ = known;
+        Some(self.main_handle())'''
+
+[[mutant]]
+name = "a frame's session ends with the renderer its frame leaves"
+file = "crates/browser/src/web_contents.rs"
+from = '''                .filter(|host| host.is_local_root() && !host.crashed && host.local_root != dead);'''
+to = '''                .filter(|_| false);'''
+
+[[mutant]]
+name = "what a frame's renderer says of its session isn't passed on"
+file = "crates/browser/src/web_contents.rs"
+from = '''                Some((_, root)) => sender == root,
+            })'''
+to = '''                Some(_) => false,
+            })'''
+
+[[mutant]]
+name = "a frame target isn't listed"
+file = "crates/shell/src/automation_session.rs"
+from = '''                    .chain(
+                        self.frame_targets
+                            .iter()
+                            .map(|(_, target)| self.frame_target_info(target)),
+                    )'''
+to = '''                    .chain(
+                        self.frame_targets
+                            .iter()
+                            .filter(|_| false)
+                            .map(|(_, target)| self.frame_target_info(target)),
+                    )'''
+
+[[mutant]]
+name = "a frame target is told as a page"
+file = "crates/shell/src/automation_session.rs"
+from = '''            kind: "iframe".into(),'''
+to = '''            kind: "page".into(),'''
+
+[[mutant]]
+name = "a frame target has no parent frame"
+file = "crates/shell/src/automation_session.rs"
+from = '''            parent_frame_id: target.parent_frame.clone(),'''
+to = '''            parent_frame_id: None,'''
+
+[[mutant]]
+name = "an auto-attached session isn't told"
+file = "crates/shell/src/automation_session.rs"
+from = '''        if parent.is_some() {
+            let mut object = serde_json::Map::new();
+            object.insert("method".into(), "Target.attachedToTarget".into());'''
+to = '''        if false {
+            let mut object = serde_json::Map::new();
+            object.insert("method".into(), "Target.attachedToTarget".into());'''
+
+[[mutant]]
+name = "a session auto-attaches frames further down than right below its own"
+file = "crates/shell/src/automation_session.rs"
+from = '''                attached.auto_attach && attached.tab == tab && attached.frame == target.parent'''
+to = '''                attached.auto_attach && attached.tab == tab'''
+
+[[mutant]]
+name = "a frame is attached again each time auto-attach is asked"
+file = "crates/shell/src/automation_session.rs"
+from = '''            if !has {
+                self.attach_frame(browser, client, tab, target, Some(parent));
+            }'''
+to = '''            let _ = has;
+            self.attach_frame(browser, client, tab, target, Some(parent));'''
+
+[[mutant]]
+name = "the frames there already aren't attached as auto-attach is turned on"
+file = "crates/shell/src/automation_session.rs"
+from = '''            for target in below {
+                self.auto_attach_to(browser, tab, &target);
+            }'''
+to = '''            let _ = below;'''
+
+[[mutant]]
+name = "a frame gone leaves its sessions"
+file = "crates/shell/src/automation_session.rs"
+from = '''            .filter(|(_, attached)| attached.frame.as_deref().is_some_and(|id| !is_now(id)))'''
+to = '''            .filter(|(_, attached)| attached.frame.as_deref().is_some_and(|_| false))'''
+
+[[mutant]]
+name = "a frame's session's end is told on the browser's session"
+file = "crates/shell/src/automation_session.rs"
+from = '''            Message::Raw {
+                session_id: parent,
+                object,
+            },
+        );
+    }
+
+    /// `target`, a frame of `tab` that is a target of its own'''
+to = '''            Message::Raw {
+                session_id: parent.filter(|_| false),
+                object,
+            },
+        );
+    }
+
+    /// `target`, a frame of `tab` that is a target of its own'''
+
+[[mutant]]
+name = "a frame target gone isn't told"
+file = "crates/shell/src/automation_session.rs"
+from = '''                if self.clients[client].told_frames.contains(id) {'''
+to = '''                if false {'''
+
+[[mutant]]
+name = "a tab's own methods are a frame's session's"
+file = "crates/shell/src/automation_session.rs"
+from = '''            .is_some_and(|attached| attached.frame.is_some())
+        {
+            return self.dispatch_frame(client, command, browser);'''
+to = '''            .is_some_and(|_| false)
+        {
+            return self.dispatch_frame(client, command, browser);'''
+
+[[mutant]]
+name = "an about:blank's origin isn't its initiator's in the renderer it goes to"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            .filter(|(renderer, _)| *renderer == self.id() && document.url == "about:blank")'''
+to = '''            .filter(|_| false)'''
+
+[[mutant]]
+name = "a remote iframe's node has no frame id"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                Some((attached.owner, info.devtools_token.to_string()))'''
+to = '''                let _ = info;
+                None'''

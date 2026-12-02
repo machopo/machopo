@@ -299,7 +299,8 @@ impl Method {
         }
     }
 
-    fn params(&self) -> Value {
+    /// Its parameters, as CDP has them.
+    pub fn params(&self) -> Value {
         let value = match self {
             Method::TargetGetTargetInfo(p) => serde_json::to_value(p),
             Method::TargetAttachToTarget(p) => serde_json::to_value(p),
@@ -822,7 +823,8 @@ pub struct CaptureResult {
 #[serde(rename_all = "camelCase")]
 pub struct TargetInfo {
     pub target_id: String,
-    /// Always `"page"`: a tab.
+    /// `"page"`: a tab; `"iframe"`: a frame whose document is in a
+    /// renderer of its own (Chrome's out-of-process iframe).
     #[serde(rename = "type")]
     pub kind: String,
     pub title: String,
@@ -830,6 +832,10 @@ pub struct TargetInfo {
     /// Whether a session is attached to it.
     pub attached: bool,
     pub can_access_opener: bool,
+    /// An `iframe`'s: the frame it is a child of (its own frame's id is
+    /// its target id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_frame_id: Option<String>,
 }
 
 /// `Page.navigate`'s result, as the navigation is about to commit:

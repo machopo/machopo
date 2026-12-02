@@ -604,6 +604,13 @@ pub enum RendererMsg {
         /// feature's default allowlist, `self`: it and each frame above it
         /// are of the top-level document's origin).
         cross_origin_isolated: bool,
+        /// An `about:blank`'s: the frame of this renderer whose script
+        /// asked for it, whose document's origin it has (HTML's: its
+        /// initiator's). The browser says, for a commit in a renderer that
+        /// didn't ask for the navigation of this frame itself (the frame
+        /// was another renderer's till now) and so has no record of who
+        /// did; Chromium's browser gives the origin to commit.
+        origin_source: Option<crate::LocalFrameToken>,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it
