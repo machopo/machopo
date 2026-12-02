@@ -14,6 +14,9 @@
 # - the router closes a lane as its reader goes (`close_lane`): the
 #   reader's end withdraws its regions itself, so this only gives the
 #   writer its memory back sooner.
+# - the router leaves the lane tellings out of what it sends a renderer
+#   that is gone (`renderer_gone`'s filter): closing its ends tells
+#   nobody a lane today, so nothing reaches the clause.
 # - the bridge lets a message's memory go before it wakes the port's
 #   thread: a matter of which message finds a region free.
 timeout = 600
@@ -364,13 +367,6 @@ from = '''        // What it wrote for the other end's renderer it writes no mor
         // it posts nothing through an end it gave back.
         found.told = None;'''
 to = ''''''
-
-[[mutant]]
-name = "a renderer that is gone is told a lane"
-file = "crates/browser/src/port_router.rs"
-from = '''                    | Action::Lane(to, ..)
-                    if *to == renderer'''
-to = '''                    if *to == renderer'''
 
 [[mutant]]
 name = "no renderer is given a lane"
