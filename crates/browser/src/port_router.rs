@@ -580,6 +580,24 @@ impl PortRouting {
         routing.act(actions)
     }
 
+    /// Sends a window message carrying `ports` to `to` (`deliver`) and hands
+    /// `ports` to `to` under the router's lock: `deliver` runs before any
+    /// queued `PortMessage`, `PortLane`, or `PortClosed` goes to `to`, and
+    /// holding the lock across both keeps `to`'s IO thread from routing a
+    /// reply on one of those ports before `arrived_at` has recorded `to` as
+    /// its home.
+    pub(crate) fn deliver_and_arrive(
+        &self,
+        to: RendererId,
+        ports: &[PortId],
+        deliver: impl FnOnce(),
+    ) -> bool {
+        let mut routing = self.lock();
+        deliver();
+        let actions = routing.router.arrived_at(to, ports);
+        routing.act(actions)
+    }
+
     /// Whether `renderer` may ship `ports` in a message (`PortRouter::ships`).
     pub(crate) fn ships(&self, renderer: RendererId, ports: &[PortId]) -> bool {
         self.lock().router.ships(renderer, ports)
@@ -1164,5 +1182,67 @@ mod tests {
             [sent(C, id(2), "carrier", &[id(4)])]
         );
         assert_eq!(router.ports[&id(4)].home, Some(C));
+    }
+
+    #[test]
+    fn delivering_ports_under_the_lock_keeps_an_immediate_reply_valid() {
+        let routing = PortRouting::default();
+        let (a_sender, _a_compositor, a_rx) = renderer::channel();
+        let (b_sender, _b_compositor, b_rx) = renderer::channel();
+        routing.renderer_started(A, a_sender);
+        routing.renderer_started(B, b_sender);
+        assert!(routing.route(|router| router.export(A, id(2), id(1))));
+        // Queue a message for `id(2)` while it is in transit, so `arrived_at`
+        // has a `PortMessage` to flush to B.
+        assert!(routing.route(|router| router.post(A, id(1), message("buffered", &[]))));
+        // Simulate B's IO thread routing a `PostPortMessage` as soon as
+        // `deliver` sends `PostMessageEvent` to B, before `deliver` returns:
+        // the lock must hold B's `post` until `arrived_at` records B as
+        // `id(2)`'s home, and `deliver` must run before queued port messages
+        // are flushed to B.
+        let reply_routing = routing.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let reply = std::thread::spawn(move || {
+            started_rx.recv().unwrap();
+            let ok = reply_routing.route(|router| router.post(B, id(2), message("ready", &[])));
+            reply_tx.send(ok).unwrap();
+        });
+        assert!(routing.deliver_and_arrive(B, &[id(2)], || {
+            assert!(
+                b_rx.drain_browser_messages_for_testing().is_empty(),
+                "queued port messages must not be flushed before deliver runs"
+            );
+            started_tx.send(()).unwrap();
+            assert!(
+                reply_rx
+                    .recv_timeout(std::time::Duration::from_millis(30))
+                    .is_err(),
+                "reply must wait for arrived_at under the router lock"
+            );
+        }));
+        assert!(
+            reply_rx.recv().unwrap(),
+            "immediate reply from B must be accepted once arrived_at finishes"
+        );
+        reply.join().unwrap();
+        let b_msgs = b_rx.drain_browser_messages_for_testing();
+        assert!(
+            b_msgs.iter().any(|(_, msg)| matches!(
+                msg,
+                RendererMsg::PortMessage { to, message: body }
+                    if *to == id(2) && *body == message("buffered", &[])
+            )),
+            "buffered port message must be flushed to B after deliver: {b_msgs:?}"
+        );
+        let a_msgs = a_rx.drain_browser_messages_for_testing();
+        assert!(
+            a_msgs.iter().any(|(_, msg)| matches!(
+                msg,
+                RendererMsg::PortMessage { to, message: body }
+                    if *to == id(1) && *body == message("ready", &[])
+            )),
+            "B's immediate reply must reach A: {a_msgs:?}"
+        );
     }
 }

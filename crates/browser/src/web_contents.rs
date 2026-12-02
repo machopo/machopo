@@ -7189,23 +7189,36 @@ impl WebContents {
                     Some(FrameToken::Remote(proxy)) => Some(proxy),
                     _ => None,
                 });
-            host.handle.send(RendererMsg::PostMessageEvent {
-                target: host.local_token,
-                source,
-                source_origin: source_origin.to_owned(),
-                target_origin: target_origin.map(str::to_owned),
-                message: message.clone(),
-            });
-            Some(host.renderer_id())
+            Some((host, source))
         };
-        // The ports are the receiver's from here on, each getting what was
-        // posted to it meanwhile, after the message that brings it; one
-        // whose message went nowhere is closed.
-        if !message.ports.is_empty() {
-            ports.route(|router| match delivered {
-                Some(to) => router.arrived_at(to, &message.ports),
-                None => router.dropped(&message.ports),
-            });
+        match delivered {
+            Some((host, source)) => {
+                let send = || {
+                    host.handle.send(RendererMsg::PostMessageEvent {
+                        target: host.local_token,
+                        source,
+                        source_origin: source_origin.to_owned(),
+                        target_origin: target_origin.map(str::to_owned),
+                        message: message.clone(),
+                    });
+                };
+                if message.ports.is_empty() {
+                    send();
+                } else {
+                    // The ports are the receiver's from here on, each getting
+                    // what was posted to it meanwhile, after the message that
+                    // brings it; delivering under the router's lock keeps the
+                    // receiver from posting through a port before `arrived_at`
+                    // moves it there.
+                    ports.deliver_and_arrive(host.renderer_id(), &message.ports, send);
+                }
+            }
+            None => {
+                // One whose message went nowhere is closed.
+                if !message.ports.is_empty() {
+                    ports.route(|router| router.dropped(&message.ports));
+                }
+            }
         }
     }
 
