@@ -1551,3 +1551,285 @@ fn a_view_painted_to_a_layer_in_a_scroll_view_moves_with_it() {
     assert_eq!(layer.origin, PointF::new(40.0, -10.0));
     assert_eq!(layer.clip, Some(RectF::new(40.0, 0.0, 100.0, 50.0)));
 }
+
+#[test]
+fn position_absolute_does_not_affect_in_flow_siblings_and_paints_and_hits_over_them() {
+    let mut tree = tree();
+    tree.set_size(SizeF::new(400.0, 300.0));
+    tree.set_style(tree.root(), row());
+
+    let first = tree.insert(Swatch::new("first", 100.0, 50.0));
+    let abs = tree.insert(Swatch::new("abs", 80.0, 40.0));
+    let second = tree.insert(Swatch::new("second", 100.0, 50.0));
+    tree.set_style(
+        abs,
+        Style {
+            position: taffy::Position::Absolute,
+            inset: taffy::Rect {
+                left: length(20.0),
+                top: length(10.0),
+                right: auto(),
+                bottom: auto(),
+            },
+            ..Style::default()
+        },
+    );
+    // Placed BEFORE `second` in the tree: because it is out-of-flow, it
+    // neither pushes `second` right nor paints under `second`.
+    tree.append_child(tree.root(), first);
+    tree.append_child(tree.root(), abs);
+    tree.append_child(tree.root(), second);
+
+    let frame = tree.paint().unwrap();
+    assert_eq!(tree.bounds(first), Some(RectF::new(0.0, 0.0, 100.0, 50.0)));
+    assert_eq!(
+        tree.bounds(second),
+        Some(RectF::new(100.0, 0.0, 100.0, 50.0))
+    );
+    assert_eq!(tree.bounds(abs), Some(RectF::new(20.0, 10.0, 80.0, 40.0)));
+    assert_eq!(
+        tree.absolute_bounds(abs),
+        Some(RectF::new(20.0, 10.0, 80.0, 40.0))
+    );
+    // Hit test prefers the out-of-flow view over `first` where they overlap.
+    assert_eq!(
+        tree.hit_test(PointF::new(30.0, 20.0)),
+        Some((abs.any(), PointF::new(10.0, 10.0)))
+    );
+    assert_eq!(
+        tree.hit_test(PointF::new(5.0, 5.0)),
+        Some((first.any(), PointF::new(5.0, 5.0)))
+    );
+    // Paint order: `first`, `second`, then `abs` last (on top).
+    let draws: Vec<RectF> = frame.layers[0]
+        .display_list
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            PaintOp::DrawRect { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(draws.len(), 3);
+    assert_eq!(draws[2], RectF::new(0.0, 0.0, 80.0, 40.0));
+    assert_fresh(&mut tree);
+}
+
+#[test]
+fn position_absolute_uses_nearest_positioned_ancestor_or_hoists_to_root() {
+    let mut tree = tree();
+    tree.set_size(SizeF::new(400.0, 300.0));
+    tree.set_style(tree.root(), row());
+
+    // A static wrapper shifted right by a leading spacer: an absolute child
+    // inside it must hoist to the root without double-counting the wrapper's x.
+    let spacer = tree.insert(Swatch::new("spacer", 50.0, 40.0));
+    let static_wrap = tree.insert(crate::Container);
+    tree.set_style(static_wrap, sized_row(60.0, 40.0));
+    let hoisted = tree.insert(Swatch::new("hoisted", 30.0, 20.0));
+    tree.set_style(
+        hoisted,
+        Style {
+            position: taffy::Position::Absolute,
+            inset: taffy::Rect {
+                left: auto(),
+                right: length(10.0),
+                top: length(15.0),
+                bottom: auto(),
+            },
+            ..Style::default()
+        },
+    );
+    tree.append_child(static_wrap, hoisted);
+
+    // A `Position::Relative` ancestor claims its own absolute child, which may
+    // extend outside the ancestor's bounds and remain hit-testable there.
+    let rel = tree.insert(crate::Container);
+    tree.set_style(
+        rel,
+        Style {
+            position: taffy::Position::Relative,
+            ..sized_row(80.0, 30.0)
+        },
+    );
+    let popover = tree.insert(Swatch::new("popover", 100.0, 50.0));
+    tree.set_style(
+        popover,
+        Style {
+            position: taffy::Position::Absolute,
+            inset: taffy::Rect {
+                left: length(5.0),
+                top: length(35.0),
+                right: auto(),
+                bottom: auto(),
+            },
+            ..Style::default()
+        },
+    );
+    tree.append_child(rel, popover);
+
+    tree.append_child(tree.root(), spacer);
+    tree.append_child(tree.root(), static_wrap);
+    tree.append_child(tree.root(), rel);
+    tree.paint();
+
+    // `hoisted` resolved against the 400x300 root (`right: 10` => x = 360).
+    assert_eq!(
+        tree.absolute_bounds(hoisted),
+        Some(RectF::new(360.0, 15.0, 30.0, 20.0))
+    );
+    assert_eq!(
+        tree.hit_test(PointF::new(370.0, 25.0)),
+        Some((hoisted.any(), PointF::new(10.0, 10.0)))
+    );
+
+    // `rel` starts at x = 50 + 60 = 110; `popover` sits at (115, 35) below `rel`'s 30px height.
+    assert_eq!(
+        tree.absolute_bounds(popover),
+        Some(RectF::new(115.0, 35.0, 100.0, 50.0))
+    );
+    assert_eq!(
+        tree.hit_test(PointF::new(150.0, 60.0)),
+        Some((popover.any(), PointF::new(35.0, 25.0)))
+    );
+
+    // Moving `hoisted` into a hidden container detaches it from root's hoisted
+    // list immediately (even before the next layout pass).
+    let hidden = tree.insert(crate::Container);
+    tree.set_style(
+        hidden,
+        Style {
+            display: taffy::Display::None,
+            ..Style::default()
+        },
+    );
+    tree.append_child(tree.root(), hidden);
+    tree.append_child(hidden, hoisted);
+    assert_eq!(tree.hit_test(PointF::new(370.0, 25.0)), None);
+
+    // Removing `static_wrap` cleans everything cleanly on the next paint.
+    tree.remove(static_wrap);
+    tree.paint();
+    assert_eq!(tree.hit_test(PointF::new(370.0, 25.0)), None);
+    assert_fresh(&mut tree);
+}
+
+#[test]
+fn position_absolute_layered_bubble_with_scroll_view_moves_and_hides_cleanly() {
+    let mut tree = tree();
+    tree.set_size(SizeF::new(500.0, 400.0));
+    tree.set_style(
+        tree.root(),
+        Style {
+            display: taffy::Display::Grid,
+            grid_template_columns: vec![taffy::prelude::minmax(
+                length(0.0),
+                taffy::prelude::fr(1.0),
+            )],
+            grid_template_rows: vec![taffy::prelude::minmax(length(0.0), taffy::prelude::fr(1.0))],
+            ..Style::default()
+        },
+    );
+
+    let bg = tree.insert(Swatch::new("bg", 500.0, 400.0));
+    tree.append_child(tree.root(), bg);
+
+    let bubble = tree.insert(Layered { on: true });
+    let bubble_style = |x: f32, y: f32, display: taffy::Display| Style {
+        display,
+        position: taffy::Position::Absolute,
+        flex_direction: FlexDirection::Column,
+        inset: taffy::Rect {
+            left: length(x),
+            top: length(y),
+            right: auto(),
+            bottom: auto(),
+        },
+        size: Size {
+            width: length(200.0),
+            height: auto(),
+        },
+        max_size: Size {
+            width: auto(),
+            height: length(80.0),
+        },
+        ..Style::default()
+    };
+    tree.set_style(bubble, bubble_style(120.0, 40.0, taffy::Display::Flex));
+    tree.append_child(tree.root(), bubble);
+
+    let scroll = tree.insert(ScrollView::default());
+    tree.set_style(
+        scroll,
+        Style {
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 1.0,
+            min_size: Size {
+                width: length(0.0),
+                height: length(0.0),
+            },
+            overflow: taffy::Point {
+                x: taffy::Overflow::Visible,
+                y: taffy::Overflow::Scroll,
+            },
+            ..Style::default()
+        },
+    );
+    tree.append_child(bubble, scroll);
+
+    let mut rows = Vec::new();
+    for i in 0..5 {
+        let row = tree.insert(Swatch::new("row", 200.0, 30.0).passive());
+        tree.set_style(
+            row,
+            Style {
+                flex_shrink: 0.0,
+                size: Size {
+                    width: length(200.0),
+                    height: length(30.0),
+                },
+                ..Style::default()
+            },
+        );
+        tree.append_child(scroll, row);
+        rows.push((i, row));
+    }
+
+    let frame = tree.paint().unwrap();
+    assert_eq!(frame.layers.len(), 3);
+    assert_eq!(frame.layers[1].owner, Some(bubble.any()));
+    assert_eq!(frame.layers[1].origin, PointF::new(120.0, 40.0));
+    assert_eq!(frame.layers[1].size, SizeF::new(200.0, 80.0));
+    assert_eq!(frame.layers[2].owner, Some(scroll.any()));
+    assert_eq!(
+        frame.layers[2].clip,
+        Some(RectF::new(120.0, 40.0, 200.0, 80.0))
+    );
+    assert!(tree.is_within(scroll, bubble));
+
+    // Wheel over the bubble scrolls its `ScrollView` without hitting `bg`.
+    tree.pointer(PointerEvent::Wheel {
+        position: PointF::new(150.0, 60.0),
+        delta: PointF::new(0.0, 30.0),
+        modifiers: Modifiers::NONE,
+    });
+    assert_eq!(
+        tree.hit_test(PointF::new(150.0, 50.0)).map(|(id, _)| id),
+        Some(rows[1].1.any())
+    );
+    // Moving the bubble updates both layer origins cleanly.
+    tree.set_style(bubble, bubble_style(200.0, 70.0, taffy::Display::Flex));
+    let moved = tree.paint().unwrap();
+    assert_eq!(moved.layers[1].origin, PointF::new(200.0, 70.0));
+    assert_eq!(moved.layers[2].origin, PointF::new(200.0, 40.0));
+
+    // Hiding the bubble removes its layers and stops hit-testing it.
+    tree.set_style(bubble, bubble_style(200.0, 70.0, taffy::Display::None));
+    let hidden = tree.paint().unwrap();
+    assert_eq!(hidden.layers.len(), 1);
+    assert_eq!(
+        tree.hit_test(PointF::new(210.0, 80.0)).map(|(id, _)| id),
+        Some(bg.any())
+    );
+    assert_fresh(&mut tree);
+}

@@ -43,6 +43,7 @@ use crate::chrome::{Chrome, CustomLayout, UiLayout, UiMessage, UiState};
 use crate::keyboard::{self, KeyInput};
 use crate::omnibox::Clipboard;
 use crate::omnibox::Omnibox;
+use crate::popup_bubble::{PopupBubbleState, PopupIndicator, anchor_card_origin};
 use crate::popup_menu::{KeyOutcome, PopupMenu};
 use crate::sad_tab::{self, SadTab};
 use crate::tab_strip::TabStrip;
@@ -347,6 +348,9 @@ pub struct BrowserView {
     /// The primary button went down in the dropdown: its up is the
     /// dropdown's too.
     pressed_in_popup: bool,
+    /// Open popup blocker bubble's anchored card top-left and clamped max
+    /// height (window CSS px), or `None` when closed.
+    popup_bubble: Option<(PointF, f32)>,
 }
 
 impl BrowserView {
@@ -437,12 +441,83 @@ impl BrowserView {
             popup: None,
             popup_dirty: false,
             pressed_in_popup: false,
+            popup_bubble: None,
         }
     }
 
     /// The dropdown shown, if any.
     pub fn popup_menu(&self) -> Option<&PopupMenu> {
         self.popup.as_ref()
+    }
+
+    /// State of the trailing popup blocker icon in the address field.
+    pub fn popup_indicator(&self) -> PopupIndicator {
+        let active = self.tabs.active();
+        if active.is_crashed() {
+            return PopupIndicator::Hidden;
+        }
+        let has_blocked = !active.blocked_popups().is_empty();
+        if active.is_popup_allowed_for_top_origin()
+            && (active.popup_allowed_on_page() || has_blocked)
+        {
+            PopupIndicator::Allowed
+        } else if has_blocked {
+            PopupIndicator::Blocked
+        } else {
+            PopupIndicator::Hidden
+        }
+    }
+
+    /// Whether the popup blocker bubble is currently open.
+    pub fn is_popup_bubble_open(&self) -> bool {
+        self.popup_bubble.is_some()
+    }
+
+    /// The trailing popup blocker button's rect in window CSS px, while shown.
+    pub fn popup_indicator_rect(&self) -> Option<RectF> {
+        self.chrome.popup_indicator_rect()
+    }
+
+    /// The open popup blocker bubble's visible card rect in window CSS px.
+    pub fn popup_bubble_rect(&self) -> Option<RectF> {
+        self.popup_bubble
+            .and_then(|_| self.chrome.popup_bubble_card_rect())
+    }
+
+    fn point_in_popup_bubble(&self, point: PointF) -> bool {
+        self.popup_bubble_rect()
+            .is_some_and(|rect| rect.contains(point))
+    }
+
+    fn point_in_popup_indicator(&self, point: PointF) -> bool {
+        self.popup_indicator_rect()
+            .is_some_and(|rect| rect.contains(point))
+    }
+
+    fn close_popup_bubble(&mut self) {
+        self.popup_bubble = None;
+    }
+
+    fn toggle_popup_bubble(&mut self) {
+        if self.popup_bubble.is_some() {
+            self.close_popup_bubble();
+            return;
+        }
+        if self.popup_indicator() == PopupIndicator::Hidden {
+            return;
+        }
+        self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        self.chrome.blur_omnibox();
+        self.chrome.tree.layout();
+        let anchor = self
+            .chrome
+            .popup_indicator_rect()
+            .unwrap_or_else(|| self.omnibox_rect());
+        let window = SizeF::new(
+            self.size.width as f32 / self.scale,
+            self.size.height as f32 / self.scale,
+        );
+        self.popup_bubble = Some(anchor_card_origin(anchor, window));
     }
 
     /// Closes the dropdown, if one is shown, and tells its renderer how
@@ -557,6 +632,9 @@ impl BrowserView {
     ) -> Option<R> {
         let (contents, hosts) = self.contents_and_hosts_mut(tab)?;
         let result = act(contents, hosts);
+        if tab == self.tabs.active().tab() && self.crashed(tab) {
+            self.close_popup_bubble();
+        }
         self.sync_ui();
         // A debug URL may have changed what the tab shows (`about:crash`).
         self.update();
@@ -626,6 +704,7 @@ impl BrowserView {
     /// active tab, which has the keys; the address field follows it.
     fn show_active_tab(&mut self) {
         self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        self.close_popup_bubble();
         let tab = self.tabs.active().tab();
         self.tabs.active_mut().was_shown();
         self.focused = tab;
@@ -889,6 +968,7 @@ impl BrowserView {
     /// `TabStripModel::CloseWebContentsAt`: the last tab closes the window
     /// instead.
     fn close_tab(&mut self, index: usize) {
+        self.close_popup_bubble();
         if self.tabs.count() == 1 {
             self.close_requested = true;
             return;
@@ -979,6 +1059,7 @@ impl BrowserView {
 
     /// Lays the UI out `layout` from now on.
     pub fn set_ui_layout(&mut self, layout: UiLayout) {
+        self.close_popup_bubble();
         self.ui_layout = layout;
         self.relayout();
         self.update();
@@ -1031,6 +1112,7 @@ impl BrowserView {
     /// In the active tab, as if typed in the address field: the field
     /// lets go of the keys and shows where the tab goes.
     pub fn navigate(&mut self, url: &str) {
+        self.close_popup_bubble();
         self.tabs.active_mut().navigate(&mut self.hosts, url);
         self.chrome.blur_omnibox();
         self.sync_ui();
@@ -1046,6 +1128,7 @@ impl BrowserView {
         self.size = size;
         self.scale = scale;
         self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        self.close_popup_bubble();
         self.relayout();
         #[expect(
             clippy::arithmetic_side_effects,
@@ -1141,6 +1224,11 @@ impl BrowserView {
     /// the web views from the top one down, then the UI (aura's
     /// `WindowTargeter`).
     fn hit_test(&self, point: PointF) -> Option<(Target, PointF)> {
+        // The open popup blocker bubble sits above both web views and the
+        // floating sidebar.
+        if self.point_in_popup_bubble(point) {
+            return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
+        }
         // The sidebar floated over the page is over it.
         if self
             .floating_sidebar()
@@ -1228,6 +1316,7 @@ impl BrowserView {
         self.window_focused = focused;
         if !focused {
             self.close_popup(PopupMenuResult::Canceled { by_press: false });
+            self.close_popup_bubble();
         }
         self.update();
     }
@@ -1354,6 +1443,15 @@ impl BrowserView {
                 self.close_popup(PopupMenuResult::Canceled { by_press: true });
             }
         }
+        if pressed && self.popup_bubble.is_some() && !self.point_in_popup_bubble(self.pointer) {
+            let on_indicator = self.point_in_popup_indicator(self.pointer);
+            self.close_popup_bubble();
+            self.sync_ui();
+            if on_indicator {
+                self.update();
+                return;
+            }
+        }
         let hit = if self.captured.is_some() {
             self.pointer_target()
         } else {
@@ -1447,6 +1545,7 @@ impl BrowserView {
     fn resize_sidebar(&mut self, width: f32) {
         let width = self.sidebar_width_in_window(width);
         if width != self.sidebar_width {
+            self.close_popup_bubble();
             self.sidebar_width = width;
             self.relayout();
         }
@@ -1500,6 +1599,20 @@ impl BrowserView {
                     if let Some(url) = fixup_url(&typed, &self.cwd) {
                         self.chrome.blur_omnibox();
                         self.navigate(&url);
+                    }
+                }
+                UiMessage::TogglePopupBubble => self.toggle_popup_bubble(),
+                UiMessage::ClosePopupBubble => self.close_popup_bubble(),
+                UiMessage::SetPopupAllowed(allow) => {
+                    self.tabs
+                        .active_mut()
+                        .set_popup_allowed_for_top_origin(allow);
+                }
+                UiMessage::OpenBlockedPopup(index) => {
+                    self.close_popup_bubble();
+                    let opener = self.tabs.active().tab();
+                    if let Some(params) = self.tabs.active_mut().take_blocked_popup(index) {
+                        self.open_from(opener, params);
                     }
                 }
             }
@@ -1581,6 +1694,14 @@ impl BrowserView {
                 KeyOutcome::Open => self.popup_dirty = true,
                 KeyOutcome::Closed(result) => self.close_popup(result),
             }
+            self.update();
+            return;
+        }
+        if input.pressed
+            && self.popup_bubble.is_some()
+            && input.logical == Key::Named(NamedKey::Escape)
+        {
+            self.close_popup_bubble();
             self.update();
             return;
         }
@@ -1687,6 +1808,7 @@ impl BrowserView {
             Command::SelectTab(index) => self.activate_tab(index),
             Command::SelectLastTab => self.activate_tab(self.tabs.last_index()),
             Command::ToggleSidebar => {
+                self.close_popup_bubble();
                 self.ui_layout = match self.ui_layout {
                     UiLayout::Horizontal => UiLayout::Sidebar,
                     UiLayout::Sidebar => UiLayout::Horizontal,
@@ -1695,6 +1817,7 @@ impl BrowserView {
             }
             // Nothing to collapse across the top.
             Command::ToggleSidebarCollapsed if self.ui_layout == UiLayout::Sidebar => {
+                self.close_popup_bubble();
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.relayout();
             }
@@ -1879,6 +2002,9 @@ impl BrowserView {
                     if self.hovered_web_view == Some(tab) {
                         self.hovered_web_view = None;
                     }
+                    if tab == self.tabs.active().tab() {
+                        self.close_popup_bubble();
+                    }
                 }
                 any = true;
             }
@@ -2004,6 +2130,7 @@ impl BrowserView {
             RendererHostMsg::ShowPopupMenu(menu) if is_main_renderer => {
                 let anchor = self.web_view_to_window(tab, menu.bounds);
                 if let Some(anchor) = anchor.filter(|_| tab == self.tabs.active().tab()) {
+                    self.close_popup_bubble();
                     let window = SizeF::new(
                         self.size.width as f32 / self.scale,
                         self.size.height as f32 / self.scale,
@@ -2028,6 +2155,14 @@ impl BrowserView {
                     self.popup_dirty = true;
                 }
             }
+            RendererHostMsg::DidCommitNavigation { frame, .. }
+                if tab == self.tabs.active().tab()
+                    && self
+                        .contents(tab)
+                        .is_some_and(|c| c.frame_tree().root_local_token() == *frame) =>
+            {
+                self.close_popup_bubble();
+            }
             // The tab stays, with its sad tab (only if its main renderer went),
             // until a navigation launches another renderer.
             RendererHostMsg::RendererGone if self.crashed(tab) => {
@@ -2036,6 +2171,9 @@ impl BrowserView {
                 }
                 if self.hovered_web_view == Some(tab) {
                     self.hovered_web_view = None;
+                }
+                if tab == self.tabs.active().tab() {
+                    self.close_popup_bubble();
                 }
             }
             _ => {}
@@ -2047,16 +2185,25 @@ impl BrowserView {
     /// What the UI shows of the browser now: every tab's title, the active
     /// tab's URL and history, the window's width.
     fn ui_state(&self) -> UiState {
-        let controller = self.tabs.active().controller();
+        let active = self.tabs.active();
+        let controller = active.controller();
+        let popup_indicator = self.popup_indicator();
+        let popup_bubble = self.popup_bubble.map(|(card_origin, card_max_height)| {
+            let blocked = active.blocked_popups();
+            let shown_count = u32::try_from(blocked.len()).unwrap_or(u32::MAX);
+            PopupBubbleState {
+                origin: active.top_popup_permission_origin(),
+                allowed: active.is_popup_allowed_for_top_origin(),
+                urls: blocked.iter().map(|p| p.display_url.clone()).collect(),
+                extra_blocked: active.blocked_popup_total().saturating_sub(shown_count),
+                card_origin,
+                card_max_height,
+            }
+        });
         UiState {
             titles: self.tabs.iter().map(tab_title).collect(),
             active: self.tabs.active_index(),
-            url: self
-                .tabs
-                .active()
-                .visible_url()
-                .unwrap_or_default()
-                .to_owned(),
+            url: active.visible_url().unwrap_or_default().to_owned(),
             can_go_back: controller.can_go_back(),
             can_go_forward: controller.can_go_forward(),
             mac: self.mac,
@@ -2069,9 +2216,11 @@ impl BrowserView {
             sidebar_width: self.sidebar_width_in_window(self.sidebar_width),
             sidebar_collapsed: self.sidebar_collapsed,
             sidebar_floating: self.sidebar_floats(),
+            popup_indicator,
+            popup_bubble,
             layout: self.ui_layout,
             tabs: self.tabs.iter().map(WebContents::tab).collect(),
-            shown: std::iter::once(self.tabs.active().tab())
+            shown: std::iter::once(active.tab())
                 .chain(self.others.iter().map(WebContents::tab))
                 .collect(),
         }
@@ -2099,6 +2248,7 @@ impl BrowserView {
         let over = self.sidebar_floating && p.x < self.sidebar_width_in_window(self.sidebar_width);
         (in_window && (p.x < edge || over))
             || self.chrome.omnibox_focused()
+            || self.popup_bubble.is_some()
             || (self.sidebar_floating && self.chrome.tree.captured().is_some())
     }
 
@@ -2261,9 +2411,12 @@ impl BrowserView {
             self.chrome_layer_ids
                 .retain(|owner, _| layers_now.iter().any(|layer| layer.owner == Some(*owner)));
             let mut layers: Vec<Layer> = Vec::new();
-            // Floating sidebar layers go after the web views in paint order.
+            // Floating sidebar layers and the popup blocker bubble go after
+            // the web views in paint order.
             let mut floating_layers: Vec<Layer> = Vec::new();
+            let mut bubble_layers: Vec<Layer> = Vec::new();
             let floating = self.chrome.floating_panel();
+            let bubble = self.chrome.popup_bubble_view();
             for layer in &self.chrome_layers {
                 // Each list is read again only when it is a new one: the
                 // same one keeps its tiles.
@@ -2299,9 +2452,13 @@ impl BrowserView {
                             radii: Default::default(),
                             paths: None,
                         });
+                        let is_bubble =
+                            bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b));
                         let is_floating =
                             floating.is_some_and(|panel| self.chrome.tree.is_within(owner, panel));
-                        let target = if is_floating {
+                        let target = if is_bubble {
+                            &mut bubble_layers
+                        } else if is_floating {
                             &mut floating_layers
                         } else {
                             &mut layers
@@ -2389,6 +2546,9 @@ impl BrowserView {
             }
             // The sidebar floated over the page, and what scrolls in it.
             layers.extend(floating_layers);
+            // The popup blocker bubble and its scrolled list, above web views
+            // and any floating sidebar.
+            layers.extend(bubble_layers);
             // The dropdown, over the web views and floating sidebar too.
             if let Some(popup) = &mut self.popup {
                 let at = popup.rect();

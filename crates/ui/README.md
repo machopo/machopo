@@ -6,7 +6,7 @@ machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是�
 
 - **樹**：`ViewTree<A>` 把 view 存在一個 arena（`Vec`）裡，用帶世代的 id 指：`ViewId<T>` 拿到的就是 `T`（插入時就定了型別），`AnyViewId` 是不管型別的。拿掉的 view 的 id 查不到東西，那一格給新的 view 重用時也查不到。父、子、焦點、收住指標的 view 都只是 id。
 - **App**：`A: App` 帶兩個型別：view 送出的訊息（`Message`）和畫的時候用的主題（`Theme`）。
-- **排版**：每個節點有一個 taffy 的 `Style`。樹實作 taffy 的低階 trait（和 `layout` crate 的 `BoxTree` 同樣的做法）：有子節點的是 flex 或 grid 容器，沒有子節點的是葉子，由 view 的 `measure` 量；結果在整棵樹上快取。bounds 是 f32 的 CSS px，相對於父 view。
+- **排版**：每個節點有一個 taffy 的 `Style`。樹實作 taffy 的低階 trait（和 `layout` crate 的 `BoxTree` 同樣的做法）：有子節點的是 flex 或 grid 容器，沒有子節點的是葉子，由 view 的 `measure` 量；`position: absolute` 的節點透過 `LayoutContainingBlock` 交給最近的已定位祖先（或根節點）排在 in-flow 子節點之上，不影響周圍版面；結果在整棵樹上快取。bounds 是 f32 的 CSS px，相對於它的 containing block（in-flow 節點即父 view）。
 - **畫**：每個 view 錄自己的 display list（自己的座標，不含子 view），留到它要求重畫或大小變了為止。整棵樹組成一個 layer（`Frame` 的第一個），附上變了的範圍：重畫的 view 的舊位置和新位置、搬動的 view 的兩個位置、拿掉和隱藏的 view 原本的位置，夾在 layer 裡。使用的一方交給 compositor，只重 raster 碰到的 tile。
 - **捲動**：`View::scroll_offset` 回傳 `Some` 的 view（`ScrollView`）的子 view 畫在另一個 layer：layer 有內容的大小、畫在哪裡（樹的座標，已經扣掉位移）和裁切的範圍（那個 view 的範圍，再和外層的裁切取交集），變了的範圍算在那個 layer 自己的座標裡。捲動只改位移：沒有 view 重畫，只給一個新的 `Frame`，每個 layer 變了的範圍是空的。hit test、`absolute_bounds` 和事件的座標都扣掉位移。版面排完之後，大小或內容的大小變了的 view 收到 `on_layout`，`ScrollView` 在那裡把位移夾回範圍裡。
 - **自己的 layer**：`View::paints_to_layer` 回傳 `true` 的 view 和它的子 view 畫在另一個 layer（它自己的大小和位置），使用的一方可以把它放在別的東西上面（瀏覽器把浮出的側邊欄放在網頁上面）；`ViewTree::is_within` 判斷一個 layer 的 view 在不在它裡面。
@@ -60,7 +60,7 @@ if let Some(frame) = tree.paint() { /* frame.layers[0].display_list、invalidati
 
 ## 還沒有的
 
-- 排版：block 的容器、`position: absolute`（taffy 的 fork 把 out-of-flow 的子節點交給包含它的區塊排，要實作它的 `LayoutContainingBlock`）、自己寫排法的容器（排版時 view 要能叫子 view 排）。
+- 排版：block 的容器、自己寫排法的容器（排版時 view 要能叫子 view 排）。
 - 動畫；畫在 `ScrollView` 或 `paints_to_layer` 的 view 之後、和它重疊的 view（後面的兄弟）在樹的 layer 裡，被它的 layer 蓋住。捲軸、平滑捲動、捲動的動畫。
 - 焦點的走訪（Tab 鍵）、無障礙、動畫、拖放。
 

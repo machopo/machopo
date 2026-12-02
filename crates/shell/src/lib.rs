@@ -26,6 +26,7 @@ pub mod headless;
 pub mod keyboard;
 pub mod mouse;
 pub mod omnibox;
+pub mod popup_bubble;
 pub mod popup_menu;
 pub mod renderer_sandbox;
 pub mod sad_tab;

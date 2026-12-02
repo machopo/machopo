@@ -12,10 +12,12 @@ use std::sync::Arc;
 use compositor_paint::DisplayItemList;
 use gfx::{PointF, RectF, SizeF};
 use taffy::{
-    AvailableSpace, Cache, CacheTree, Display, Layout, LayoutFlexboxContainer, LayoutGridContainer,
-    LayoutInput, LayoutOutput, LayoutPartialTree, Line, NodeId, RequestedAxis, RunMode, SizingMode,
-    Style, TraversePartialTree, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_leaf_layout,
+    AvailableSpace, Cache, CacheTree, ContainingBlockClaims, DetailedGridInfo, DetailedLayoutInfo,
+    Display, Layout, LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer,
+    LayoutInput, LayoutOutput, LayoutPartialTree, Line, NodeId, OofPositioningArea, RequestedAxis,
+    RunMode, SizingMode, Style, TraversePartialTree, compute_cached_layout, compute_flexbox_layout,
+    compute_grid_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout,
+    compute_oof_layout_for_area,
 };
 
 use crate::element::{AnyProps, Element, ElementKey};
@@ -37,12 +39,22 @@ struct Node {
     parent: Option<AnyViewId>,
     /// In paint order: a later child is over an earlier one.
     children: Vec<AnyViewId>,
+    /// Out-of-flow descendants (`position: absolute` / `fixed`) whose
+    /// containing block is this node, in paint order (over in-flow children).
+    hoisted: Vec<AnyViewId>,
+    /// The containing block that claimed this out-of-flow node during layout;
+    /// `None` for in-flow nodes, which are positioned in `parent`'s coordinates.
+    containing_block: Option<AnyViewId>,
     style: Style,
-    /// Where taffy put the node, in its parent's coordinates.
+    /// Where taffy put the node, in its containing block's coordinates (its
+    /// parent's for in-flow nodes).
     layout: Layout,
     cache: Cache,
-    /// Its bounds as last laid out, in its parent's coordinates (unmoved
-    /// by its parent's scroll offset).
+    /// Grid track positions saved by `compute_grid_layout` for positioning
+    /// out-of-flow children in grid containers.
+    grid_info: DetailedLayoutInfo<String>,
+    /// Its bounds as last laid out, in its containing block's coordinates
+    /// (unmoved by its scroll offset).
     bounds: RectF,
     /// How far its children reach, as last laid out (the far edges of
     /// taffy's scrollable overflow).
@@ -274,9 +286,12 @@ impl<A: App> ViewTree<A> {
         let node = Node {
             parent: None,
             children: Vec::new(),
+            hoisted: Vec::new(),
+            containing_block: None,
             style: Style::default(),
             layout: Layout::default(),
             cache: Cache::new(),
+            grid_info: DetailedLayoutInfo::None,
             bounds: RectF::default(),
             content_size: SizeF::default(),
             needs_paint: true,
@@ -390,6 +405,28 @@ impl<A: App> ViewTree<A> {
         let Some(parent) = self.parent(id) else {
             return;
         };
+        // Detach any out-of-flow links pointing to containing blocks outside
+        // the removed subtree so no stale id remains in a `hoisted` list.
+        let mut stack = vec![id];
+        let mut invalidated_cbs = Vec::new();
+        while let Some(desc) = stack.pop() {
+            let Some(node) = self.node(desc) else {
+                continue;
+            };
+            let cb = node.containing_block;
+            stack.extend(node.children.iter().copied());
+            if let Some(cb) = cb
+                && !self.is_ancestor(id, cb)
+            {
+                if let Some(cb_node) = self.node_mut(cb) {
+                    cb_node.hoisted.retain(|&h| h != desc);
+                }
+                if let Some(desc_node) = self.node_mut(desc) {
+                    desc_node.containing_block = None;
+                }
+                invalidated_cbs.push(cb);
+            }
+        }
         if let Some(node) = self.node_mut(parent) {
             node.children.retain(|&child| child != id);
         }
@@ -398,6 +435,9 @@ impl<A: App> ViewTree<A> {
         }
         self.forget_painted(id);
         self.mark_layout(parent);
+        for cb in invalidated_cbs {
+            self.mark_layout(cb);
+        }
     }
 
     /// What `id` and the views under it drew is damage, and is drawn no
@@ -480,7 +520,7 @@ impl<A: App> ViewTree<A> {
             let node = self.node(id)?;
             origin.x += node.bounds.x;
             origin.y += node.bounds.y;
-            match node.parent {
+            match node.containing_block.or(node.parent) {
                 Some(parent) => {
                     if let Some(offset) = self.scroll_offset(parent) {
                         origin.x -= offset.x;
@@ -753,6 +793,7 @@ impl<A: App> ViewTree<A> {
         let root = self.root;
         {
             let mut pass = LayoutPass {
+                root: node_id(root),
                 views: &mut self.views,
                 slots: &mut self.slots,
                 shared: &mut self.shared,
@@ -922,13 +963,31 @@ impl<A: App> ViewTree<A> {
                 }
                 None => (origin, layer),
             };
-            // Later children over earlier ones: pushed so the first pops
-            // first.
+            // Out-of-flow descendants claimed by this containing block paint
+            // over its in-flow children (pushed first onto the LIFO stack so
+            // they pop last); in-flow children claimed by an ancestor are
+            // painted by that containing block instead.
+            let hoisted = node.hoisted.clone();
+            let in_flow: Vec<AnyViewId> = node
+                .children
+                .iter()
+                .copied()
+                .filter(|&child| {
+                    self.node(child)
+                        .is_some_and(|child| child.containing_block.is_none())
+                })
+                .collect();
             stack.extend(
-                node.children
-                    .iter()
+                hoisted
+                    .into_iter()
                     .rev()
-                    .map(|&child| (child, child_origin, child_layer)),
+                    .map(|child| (child, child_origin, child_layer)),
+            );
+            stack.extend(
+                in_flow
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, child_origin, child_layer)),
             );
         }
         let places: Vec<LayerPlace> = layers.iter().map(|layer| layer.place).collect();
@@ -1060,13 +1119,32 @@ impl<A: App> ViewTree<A> {
             return None;
         }
         let local = PointF::new(point.x - node.bounds.x, point.y - node.bounds.y);
-        if !RectF::from_size(node.bounds.size()).contains(local) {
+        let in_bounds = RectF::from_size(node.bounds.size()).contains(local);
+        let scroll = self.scroll_offset(id);
+        // A scroll container clips everything inside it, including hoisted
+        // out-of-flow descendants; a non-scrolling containing block allows
+        // out-of-flow descendants to extend past its bounds.
+        if scroll.is_some() && !in_bounds {
             return None;
         }
         // Its children where it has scrolled them.
-        let offset = self.scroll_offset(id).unwrap_or_default();
+        let offset = scroll.unwrap_or_default();
         let in_children = PointF::new(local.x + offset.x, local.y + offset.y);
+        for &child in node.hoisted.iter().rev() {
+            if let Some(hit) = self.hit_test_in(child, in_children) {
+                return Some(hit);
+            }
+        }
+        if !in_bounds {
+            return None;
+        }
         for &child in node.children.iter().rev() {
+            if self
+                .node(child)
+                .is_some_and(|child| child.containing_block.is_some())
+            {
+                continue;
+            }
             if let Some(hit) = self.hit_test_in(child, in_children) {
                 return Some(hit);
             }
@@ -1254,12 +1332,21 @@ fn slot_of(id: NodeId) -> usize {
 /// The tree as taffy sees it while laying out: its nodes by slot, the views
 /// (which measure the leaves) and what they share, borrowed apart.
 struct LayoutPass<'a, A: App> {
+    root: NodeId,
     views: &'a mut [Option<Box<dyn View<A>>>],
     slots: &'a mut [Slot],
     shared: &'a mut Shared<A>,
 }
 
 impl<A: App> LayoutPass<'_, A> {
+    fn any_id(&self, id: NodeId) -> AnyViewId {
+        let slot = slot_of(id);
+        AnyViewId {
+            index: u32::try_from(slot).expect("fewer than u32::MAX views at once"),
+            generation: self.slots[slot].generation,
+        }
+    }
+
     fn node(&self, id: NodeId) -> &Node {
         self.slots[slot_of(id)]
             .node
@@ -1280,11 +1367,11 @@ impl<A: App> LayoutPass<'_, A> {
         let has_children = !node.children.is_empty();
         // Under a hidden view, every view is hidden too, whatever its own
         // display (as `TaffyTree` does).
-        if inputs.run_mode == RunMode::PerformHiddenLayout {
+        if inputs.run_mode == RunMode::PerformHiddenLayout || display == Display::None {
+            self.clear_hoisted_children(id);
             return compute_hidden_layout(self, id);
         }
-        match display {
-            Display::None => compute_hidden_layout(self, id),
+        let mut output = match display {
             Display::Flex if has_children => compute_flexbox_layout(self, id, inputs),
             Display::Grid if has_children => compute_grid_layout(self, id, inputs),
             // Block containers aren't laid out yet: none of the views
@@ -1318,7 +1405,31 @@ impl<A: App> LayoutPass<'_, A> {
                     },
                 )
             }
+        };
+        if inputs.run_mode == RunMode::PerformLayout {
+            compute_oof_layout(self, id, &mut output);
+            // The tree's root is the initial containing block: any out-of-flow
+            // descendants not claimed by a positioned ancestor are laid out
+            // against the root's size.
+            if id == self.root && !output.oof_candidates.is_empty() {
+                let candidates = output.oof_candidates.take();
+                let direction = self.node(id).style.direction;
+                let area = output.oof_positioning_area.unwrap_or(OofPositioningArea {
+                    size: output.size,
+                    offset: taffy::Point::ZERO,
+                });
+                let result = compute_oof_layout_for_area(
+                    self,
+                    id,
+                    candidates.as_slice(),
+                    area,
+                    direction,
+                    ContainingBlockClaims::ALL,
+                );
+                self.add_hoisted_children(id, &result.hoisted);
+            }
         }
+        output
     }
 }
 
@@ -1415,5 +1526,49 @@ impl<A: App> LayoutGridContainer for LayoutPass<'_, A> {
 
     fn get_grid_child_style(&self, id: NodeId) -> &Style {
         &self.node(id).style
+    }
+
+    fn set_detailed_grid_info(&mut self, id: NodeId, info: DetailedGridInfo<String>) {
+        self.node_mut(id).grid_info = DetailedLayoutInfo::Grid(Box::new(info));
+    }
+}
+
+impl<A: App> LayoutContainingBlock for LayoutPass<'_, A> {
+    type OofItemStyle<'b>
+        = &'b Style
+    where
+        Self: 'b;
+
+    fn get_oof_item_style(&self, id: NodeId) -> &Style {
+        &self.node(id).style
+    }
+
+    fn clear_hoisted_children(&mut self, id: NodeId) {
+        let cb = self.any_id(id);
+        let old = std::mem::take(&mut self.node_mut(id).hoisted);
+        for child in old {
+            if let Some(slot) = self.slots.get_mut(child.slot())
+                && slot.generation == child.generation
+                && let Some(node) = &mut slot.node
+                && node.containing_block == Some(cb)
+            {
+                node.containing_block = None;
+            }
+        }
+    }
+
+    fn add_hoisted_children(&mut self, id: NodeId, hoisted: &[NodeId]) {
+        let cb = self.any_id(id);
+        let children: Vec<AnyViewId> = hoisted.iter().map(|&child| self.any_id(child)).collect();
+        for &child in &children {
+            if let Some(node) = self.slots[child.slot()].node.as_mut() {
+                node.containing_block = Some(cb);
+            }
+        }
+        self.node_mut(id).hoisted.extend(children);
+    }
+
+    fn get_detailed_layout_info(&self, id: NodeId) -> &DetailedLayoutInfo<String> {
+        &self.node(id).grid_info
     }
 }

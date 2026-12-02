@@ -1,0 +1,240 @@
+timeout = 180
+test = ["cargo", "test", "-p", "shell", "--test", "it", "popup_blocker"]
+
+[[mutant]]
+name = "ui_oof_skip_compute_oof"
+file = "crates/ui/src/tree.rs"
+from = "compute_oof_layout(self, id, &mut output);"
+to = "// mutated: skip compute_oof_layout"
+test = ["cargo", "test", "-p", "ui", "position_absolute"]
+
+[[mutant]]
+name = "ui_oof_skip_root_fallback"
+file = "crates/ui/src/tree.rs"
+from = "if id == self.root && !output.oof_candidates.is_empty() {"
+to = "if false && id == self.root && !output.oof_candidates.is_empty() {"
+test = ["cargo", "test", "-p", "ui", "position_absolute"]
+
+[[mutant]]
+name = "ui_oof_absolute_origin_uses_parent"
+file = "crates/ui/src/tree.rs"
+from = "match node.containing_block.or(node.parent) {"
+to = "match node.parent {"
+test = ["cargo", "test", "-p", "ui", "position_absolute"]
+
+[[mutant]]
+name = "ui_oof_hit_test_skips_hoisted"
+file = "crates/ui/src/tree.rs"
+from = '''        for &child in node.hoisted.iter().rev() {
+            if let Some(hit) = self.hit_test_in(child, in_children) {
+                return Some(hit);
+            }
+        }'''
+to = '''        for &_child in node.hoisted.iter().rev() {
+        }'''
+test = ["cargo", "test", "-p", "ui", "position_absolute"]
+
+[[mutant]]
+name = "ui_oof_paint_hoisted_under_in_flow"
+file = "crates/ui/src/tree.rs"
+from = '''            stack.extend(
+                hoisted
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, child_origin, child_layer)),
+            );
+            stack.extend(
+                in_flow
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, child_origin, child_layer)),
+            );'''
+to = '''            stack.extend(
+                in_flow
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, child_origin, child_layer)),
+            );
+            stack.extend(
+                hoisted
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, child_origin, child_layer)),
+            );'''
+test = ["cargo", "test", "-p", "ui", "position_absolute"]
+
+[[mutant]]
+name = "ui_oof_detach_leaves_hoisted"
+file = "crates/ui/src/tree.rs"
+from = '''                if let Some(cb_node) = self.node_mut(cb) {
+                    cb_node.hoisted.retain(|&h| h != desc);
+                }'''
+to = '''                if let Some(_cb_node) = self.node_mut(cb) {
+                }'''
+test = ["cargo", "test", "-p", "ui", "position_absolute"]
+
+[[mutant]]
+name = "omnibox_ignores_trailing_inset"
+file = "crates/shell/src/omnibox.rs"
+from = "let right = padding.max(trailing_inset);"
+to = "let right = { let _ = trailing_inset; padding };"
+test = ["cargo", "test", "-p", "shell", "--lib", "trailing_inset"]
+
+[[mutant]]
+name = "bubble_anchor_no_clamp"
+file = "crates/shell/src/popup_bubble.rs"
+from = "let x = (anchor.right() - CARD_WIDTH).clamp(WINDOW_MARGIN, max_x);"
+to = "let x = { let _ = max_x; anchor.right() - CARD_WIDTH };"
+test = ["cargo", "test", "-p", "shell", "--lib", "popup_bubble"]
+
+[[mutant]]
+name = "bubble_button_always_draws_badge"
+file = "crates/shell/src/popup_bubble.rs"
+from = "if self.props.indicator == PopupIndicator::Blocked {"
+to = "if true {"
+test = ["cargo", "test", "-p", "shell", "--lib", "popup_bubble"]
+
+[[mutant]]
+name = "bubble_hit_test_includes_shadow_margin"
+file = "crates/shell/src/popup_bubble.rs"
+from = "Self::card_rect(self.size).contains(point)"
+to = "RectF::from_size(self.size).contains(point)"
+test = ["cargo", "test", "-p", "shell", "--lib", "popup_bubble"]
+
+[[mutant]]
+name = "bubble_paints_to_layer_false"
+file = "crates/shell/src/popup_bubble.rs"
+from = '''    fn paints_to_layer(&self) -> bool {
+        true
+    }'''
+to = '''    fn paints_to_layer(&self) -> bool {
+        false
+    }'''
+test = ["cargo", "test", "-p", "shell", "--lib", "popup_bubble"]
+
+[[mutant]]
+name = "bubble_opaque_still_shows_radios"
+file = "crates/shell/src/popup_bubble.rs"
+from = "if let Some(origin) = &state.origin {"
+to = '''let fallback = "null".to_owned();
+    if let Some(origin) = state.origin.as_ref().or(Some(&fallback)) {'''
+test = ["cargo", "test", "-p", "shell", "--lib", "popup_bubble"]
+
+[[mutant]]
+name = "bv_hit_test_skips_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if self.point_in_popup_bubble(point) {
+            return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
+        }'''
+to = '''        if false && self.point_in_popup_bubble(point) {
+            return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
+        }'''
+
+[[mutant]]
+name = "bv_outside_click_no_indicator_dedup"
+file = "crates/shell/src/browser_view.rs"
+from = '''            if on_indicator {
+                self.update();
+                return;
+            }'''
+to = '''            if false && on_indicator {
+                self.update();
+                return;
+            }'''
+
+[[mutant]]
+name = "bv_escape_does_not_close_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if input.pressed
+            && self.popup_bubble.is_some()
+            && input.logical == Key::Named(NamedKey::Escape)
+        {
+            self.close_popup_bubble();
+            self.update();
+            return;
+        }'''
+to = '''        if false && input.pressed
+            && self.popup_bubble.is_some()
+            && input.logical == Key::Named(NamedKey::Escape)
+        {
+            self.close_popup_bubble();
+            self.update();
+            return;
+        }'''
+
+[[mutant]]
+name = "bv_sidebar_floats_drops_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''        (in_window && (p.x < edge || over))
+            || self.chrome.omnibox_focused()
+            || self.popup_bubble.is_some()
+            || (self.sidebar_floating && self.chrome.tree.captured().is_some())'''
+to = '''        (in_window && (p.x < edge || over))
+            || self.chrome.omnibox_focused()
+            || (self.sidebar_floating && self.chrome.tree.captured().is_some())'''
+
+[[mutant]]
+name = "bv_bubble_layers_under_webview"
+file = "crates/shell/src/browser_view.rs"
+from = '''                        let target = if is_bubble {
+                            &mut bubble_layers
+                        } else if is_floating {'''
+to = '''                        let target = if is_bubble {
+                            &mut layers
+                        } else if is_floating {'''
+
+[[mutant]]
+name = "bv_show_popup_menu_keeps_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''                if let Some(anchor) = anchor.filter(|_| tab == self.tabs.active().tab()) {
+                    self.close_popup_bubble();'''
+to = '''                if let Some(anchor) = anchor.filter(|_| tab == self.tabs.active().tab()) {'''
+
+[[mutant]]
+name = "bv_resize_keeps_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''        self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        self.close_popup_bubble();
+        self.relayout();'''
+to = '''        self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        self.relayout();'''
+
+[[mutant]]
+name = "bv_blur_window_keeps_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if !focused {
+            self.close_popup(PopupMenuResult::Canceled { by_press: false });
+            self.close_popup_bubble();
+        }'''
+to = '''        if !focused {
+            self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        }'''
+
+[[mutant]]
+name = "bv_tab_switch_keeps_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''    fn show_active_tab(&mut self) {
+        self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        self.close_popup_bubble();'''
+to = '''    fn show_active_tab(&mut self) {
+        self.close_popup(PopupMenuResult::Canceled { by_press: false });'''
+
+[[mutant]]
+name = "bv_did_commit_keeps_bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''            RendererHostMsg::DidCommitNavigation { frame, .. }
+                if tab == self.tabs.active().tab()
+                    && self
+                        .contents(tab)
+                        .is_some_and(|c| c.frame_tree().root_local_token() == *frame) =>
+            {
+                self.close_popup_bubble();
+            }'''
+to = '''            RendererHostMsg::DidCommitNavigation { frame, .. }
+                if false && tab == self.tabs.active().tab()
+                    && self
+                        .contents(tab)
+                        .is_some_and(|c| c.frame_tree().root_local_token() == *frame) =>
+            {
+                self.close_popup_bubble();
+            }'''

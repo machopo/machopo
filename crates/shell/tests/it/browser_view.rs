@@ -25,6 +25,7 @@ use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory};
 use shell::browser_view_layout::{tab_strip_height, toolbar_height};
 use shell::chrome::{self, CustomLayout, UiLayout, UiState, WebViewSlot, WebViewSlotProps};
 use shell::omnibox::Clipboard;
+use shell::popup_bubble::PopupIndicator;
 use shell::sad_tab::SadTab;
 use shell::tab_strip::TabStrip;
 use shell::theme::ColorMode;
@@ -2664,5 +2665,324 @@ fn shift_reload_goes_past_the_http_cache() {
             (Some("no-cache".to_owned()), None),
         ]
     );
+    window.close();
+}
+
+/// End-to-end popup blocker indicator & floating bubble inside `BrowserView`:
+/// unprompted popups show the trailing omnibox badge without focusing the
+/// address field, the bubble composites over the green web page in Light and
+/// Dark modes, clicking the indicator again closes without bouncing back,
+/// clicking a blocked row reopens it as a foreground tab, and the radio
+/// permission toggles immediate allow/block behavior.
+#[test]
+fn popup_blocker_indicator_bubble_reopen_permission_and_pixels() {
+    let server = TestServer::start(HashMap::from([
+        (
+            "/".to_owned(),
+            Route::ok(
+                "text/html",
+                "<style>html,body{margin:0;background:#008000;height:100%}</style>\
+                 <script>\
+                   window.open('/p1');\
+                   window.open('/p2');\
+                 </script>",
+            ),
+        ),
+        (
+            "/p1".to_owned(),
+            Route::ok("text/html", "<title>popup-one</title><p>one</p>"),
+        ),
+        (
+            "/p2".to_owned(),
+            Route::ok("text/html", "<title>popup-two</title><p>two</p>"),
+        ),
+        (
+            "/p3".to_owned(),
+            Route::ok("text/html", "<title>popup-three</title><p>three</p>"),
+        ),
+    ]))
+    .expect("test server starts");
+
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    let tab0 = window.view.web_contents().tab();
+    window
+        .view
+        .update_contents(tab0, |c, _| c.set_block_popups_override(Some(true)));
+    window.load(&server.url("/"));
+    window.until_pixel(600, 200, GREEN);
+
+    assert_eq!(window.view.tab_count(), 1);
+    assert_eq!(window.view.popup_indicator(), PopupIndicator::Blocked);
+    let indicator = window
+        .view
+        .popup_indicator_rect()
+        .expect("indicator shown inside omnibox");
+    let omni = window.view.omnibox_rect();
+    assert!(indicator.x >= omni.x && indicator.right() <= omni.right());
+
+    // Hovering the indicator yields default arrow cursor, not omnibox I-beam.
+    let btn_center = PointF::new(
+        indicator.x + indicator.width / 2.0,
+        indicator.y + indicator.height / 2.0,
+    );
+    window.view.pointer_moved(btn_center);
+    assert_eq!(window.view.cursor(), CursorType::Pointer);
+
+    // Click indicator -> opens bubble without focusing omnibox.
+    window.click(btn_center.x, btn_center.y);
+    assert!(window.view.is_popup_bubble_open());
+    assert!(!window.view.omnibox().is_focused());
+    let card = window.view.popup_bubble_rect().expect("bubble card rect");
+    assert!(card.bottom() > TOP, "bubble overlaps the web view area");
+
+    // Verify bubble composites ABOVE the green web page (white card in Light mode).
+    let sample_x = (card.right() - 16.0) as u32;
+    let sample_y = (card.bottom() - 10.0) as u32;
+    assert_ne!(window.pixel(sample_x, sample_y), GREEN);
+    assert_eq!(window.pixel(sample_x, sample_y), [255, 255, 255, 255]);
+
+    // Dark mode repaints the floating bubble with the dark bubble surface color.
+    window.view.set_color_mode(ColorMode::Dark);
+    assert_eq!(window.pixel(sample_x, sample_y), [41, 42, 45, 255]);
+    window.view.set_color_mode(ColorMode::Light);
+
+    // Clicking the indicator button while open closes cleanly without toggling back open.
+    window.click(btn_center.x, btn_center.y);
+    assert!(!window.view.is_popup_bubble_open());
+
+    // Reopen bubble and click the first blocked popup row (`/p1`) -> opens foreground tab.
+    window.click(btn_center.x, btn_center.y);
+    assert!(window.view.is_popup_bubble_open());
+    let card = window.view.popup_bubble_rect().unwrap();
+    // Geometry inside card: padding 12 + header 24 + gap 8 + radios (26+2+26=54) + gap 8 + sep 1 + gap 8 = 115,
+    // first row center is at card.y + 115 + 14 = card.y + 129.
+    window.click(card.x + 80.0, card.y + 129.0);
+    assert!(!window.view.is_popup_bubble_open());
+    assert_eq!(window.view.tab_count(), 2);
+    window.until(|msg| matches!(msg, RendererHostMsg::UpdateTitle(t) if t == "popup-one"));
+
+    // Switch back to tab 0, open bubble, and click "Always allow" radio.
+    window.view.activate(tab0);
+    window.click(btn_center.x, btn_center.y);
+    assert!(window.view.is_popup_bubble_open());
+    let card = window.view.popup_bubble_rect().unwrap();
+    // Allow radio center: padding 12 + header 24 + gap 8 + 13 = card.y + 57.
+    window.click(card.x + 80.0, card.y + 57.0);
+    assert!(window.view.is_popup_bubble_open());
+    assert_eq!(window.view.popup_indicator(), PopupIndicator::Allowed);
+    assert!(window.view.web_contents().is_popup_allowed_for_top_origin());
+
+    // Subsequent unprompted popup from tab 0 now opens immediately.
+    let opener = window.view.web_contents().frame_tree().root_local_token();
+    window.view.on_renderer_message(
+        tab0,
+        &RendererHostMsg::CreateNewWindow {
+            request_id: 99,
+            opener,
+            url: server.url("/p3"),
+            name: String::new(),
+            user_gesture: false,
+            noopener: true,
+        },
+    );
+    assert_eq!(window.view.tab_count(), 3);
+    window.until(|msg| matches!(msg, RendererHostMsg::UpdateTitle(t) if t == "popup-three"));
+
+    // Back to tab 0: toggle back to "Continue blocking" via the second radio.
+    window.view.activate(tab0);
+    window.click(btn_center.x, btn_center.y);
+    let card = window.view.popup_bubble_rect().unwrap();
+    // Block radio center: card.y + 12 + 24 + 8 + 26 + 2 + 13 = card.y + 85.
+    window.click(card.x + 80.0, card.y + 85.0);
+    assert!(!window.view.web_contents().is_popup_allowed_for_top_origin());
+    assert_eq!(window.view.popup_indicator(), PopupIndicator::Blocked);
+
+    window.close();
+}
+
+/// Verifies every popup bubble close trigger (Escape, outside click, tab switch,
+/// resize, window blur, layout/sidebar toggles, main navigation/crash, and
+/// `<select>` popup menu mutual exclusion) plus collapsed floating sidebar
+/// persistence while the bubble extends over the page.
+#[test]
+fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
+    let server = TestServer::start(HashMap::from([
+        (
+            "/".to_owned(),
+            Route::ok(
+                "text/html",
+                "<style>html,body{margin:0;background:#008000;height:100%}</style>\
+                 <button id='btn' style='position:fixed;left:20px;top:20px;width:100px;height:40px'>ok</button>\
+                 <div id='out'>0</div>\
+                 <script>\
+                   let clicks = 0, escs = 0;\
+                   document.getElementById('btn').onclick = () => {\
+                     clicks++; document.getElementById('out').textContent = 'c=' + clicks + ',e=' + escs;\
+                   };\
+                   window.onkeydown = (e) => {\
+                     if (e.key === 'Escape') { escs++; document.getElementById('out').textContent = 'c=' + clicks + ',e=' + escs; }\
+                   };\
+                   window.open('/blocked');\
+                 </script>",
+            ),
+        ),
+        ("/blocked".to_owned(), Route::ok("text/html", "<p>b</p>")),
+        ("/other".to_owned(), Route::ok("text/html", "<p>other</p>")),
+    ]))
+    .expect("test server starts");
+
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    let tab0 = window.view.web_contents().tab();
+    window
+        .view
+        .update_contents(tab0, |c, _| c.set_block_popups_override(Some(true)));
+    window.load(&server.url("/"));
+    window.until_pixel(600, 200, GREEN);
+
+    let open_bubble = |window: &mut Window| {
+        let ind = window.view.popup_indicator_rect().expect("indicator");
+        window.click(ind.x + ind.width / 2.0, ind.y + ind.height / 2.0);
+        assert!(window.view.is_popup_bubble_open());
+    };
+
+    // 1. Escape closes the bubble without reaching the page.
+    open_bubble(&mut window);
+    window.key(NamedKey::Escape);
+    assert!(!window.view.is_popup_bubble_open());
+    assert_eq!(window.out_of(tab0), "0");
+
+    // 2. Clicking outside on the web page closes the bubble AND reaches `#btn`.
+    open_bubble(&mut window);
+    window.click(50.0, TOP + 35.0);
+    assert!(!window.view.is_popup_bubble_open());
+    window.until_out(tab0, "c=1,e=0");
+
+    // 3. Resize closes the bubble.
+    open_bubble(&mut window);
+    window.view.resize(Size::new(820, 600), 1.0);
+    assert!(!window.view.is_popup_bubble_open());
+    window.view.resize(Size::new(800, 600), 1.0);
+
+    // 4. Window focus loss closes the bubble.
+    open_bubble(&mut window);
+    window.view.set_window_focused(false);
+    assert!(!window.view.is_popup_bubble_open());
+    window.view.set_window_focused(true);
+
+    // 5. Layout switch (`set_ui_layout`) & `ToggleSidebar` close the bubble.
+    open_bubble(&mut window);
+    window.view.set_ui_layout(UiLayout::Sidebar);
+    assert!(!window.view.is_popup_bubble_open());
+
+    // 6. Collapsed floating Sidebar stays floated while the bubble extends past sidebar width.
+    window
+        .view
+        .run(shell::browser_view::Command::ToggleSidebarCollapsed);
+    // Bring floating sidebar out by moving pointer to left edge.
+    window.view.pointer_moved(PointF::new(1.0, 60.0));
+    let ind = window
+        .view
+        .popup_indicator_rect()
+        .expect("indicator visible in floating sidebar");
+    window.click(ind.x + ind.width / 2.0, ind.y + ind.height / 2.0);
+    assert!(window.view.is_popup_bubble_open());
+    let card = window.view.popup_bubble_rect().unwrap();
+    assert!(
+        card.right() > 260.0,
+        "bubble extends cleanly past the 260px sidebar over the page"
+    );
+    // Move pointer into the part of the bubble over the web page (`x > 260`):
+    // sidebar must remain floated and the bubble must composite above the green page.
+    window.view.pointer_moved(PointF::new(290.0, card.y + 30.0));
+    assert!(window.view.is_popup_bubble_open());
+    assert!(
+        window.view.popup_indicator_rect().is_some(),
+        "floating sidebar stays open while bubble is open"
+    );
+    assert_eq!(
+        window.pixel(40, 400),
+        SIDEBAR,
+        "floating sidebar remains rendered beneath the bubble when pointer moves onto the bubble"
+    );
+    assert_eq!(
+        window.pixel((card.right() - 12.0) as u32, (card.bottom() - 10.0) as u32),
+        [255, 255, 255, 255]
+    );
+
+    // ToggleSidebarCollapsed closes the bubble.
+    window
+        .view
+        .run(shell::browser_view::Command::ToggleSidebarCollapsed);
+    assert!(!window.view.is_popup_bubble_open());
+    window.view.set_ui_layout(UiLayout::Horizontal);
+
+    // 7. Mutual exclusion with `<select>` PopupMenu.
+    open_bubble(&mut window);
+    window.view.on_renderer_message(
+        tab0,
+        &RendererHostMsg::ShowPopupMenu(protocol::renderer::PopupMenu {
+            bounds: RectF::new(10.0, 10.0, 100.0, 24.0),
+            font_size: 13.0,
+            color: Color::BLACK,
+            selected: Some(0),
+            right_aligned: false,
+            items: vec![protocol::renderer::MenuItem {
+                label: "one".into(),
+                kind: protocol::renderer::MenuItemKind::Option,
+                enabled: true,
+                rtl: false,
+            }],
+        }),
+    );
+    assert!(!window.view.is_popup_bubble_open());
+    assert!(window.view.popup_menu().is_some());
+    // Opening the popup bubble closes an open `<select>` PopupMenu.
+    open_bubble(&mut window);
+    assert!(window.view.popup_menu().is_none());
+
+    // 8. Tab switch closes the bubble.
+    window.view.open_tab(&server.url("/other"), true);
+    assert!(window.view.is_popup_bubble_open());
+    window.view.run(shell::browser_view::Command::NextTab);
+    assert!(!window.view.is_popup_bubble_open());
+    window.view.activate(tab0);
+
+    // Same-document navigation preserves the indicator; main-frame navigation clears both.
+    let root_tok = window.view.web_contents().frame_tree().root_local_token();
+    window.view.on_renderer_message(
+        tab0,
+        &RendererHostMsg::DidCommitSameDocumentNavigation {
+            frame: root_tok,
+            url: server.url("/#frag"),
+            replace: false,
+            state: None,
+            navigation_id: None,
+        },
+    );
+    assert_eq!(window.view.popup_indicator(), PopupIndicator::Blocked);
+    open_bubble(&mut window);
+    // Navigate via `WebContents` directly (as a renderer-initiated navigation
+    // does, bypassing `BrowserView::navigate`) so `DidCommitNavigation` closes
+    // the open bubble.
+    window
+        .view
+        .update_contents(tab0, |c, hosts| c.navigate(hosts, server.url("/other")));
+    assert!(window.view.is_popup_bubble_open());
+    window.until_loaded();
+    assert!(!window.view.is_popup_bubble_open());
+    assert_eq!(window.view.popup_indicator(), PopupIndicator::Hidden);
+
+    // Opaque origin (`data:`): shows Blocked indicator and bubble without radio rows,
+    // and `about:crash` closes the bubble and hides the indicator.
+    window.load("data:text/html,<script>window.open('about:blank')</script>");
+    assert_eq!(window.view.popup_indicator(), PopupIndicator::Blocked);
+    open_bubble(&mut window);
+    let opaque_card = window.view.popup_bubble_rect().unwrap();
+    // Without the two 26px radio rows + 8px gap, a 1-item opaque bubble is compact (~105px).
+    assert!(opaque_card.height < 130.0, "height={}", opaque_card.height);
+    window.view.navigate("about:crash");
+    assert!(!window.view.is_popup_bubble_open());
+    assert_eq!(window.view.popup_indicator(), PopupIndicator::Hidden);
+
     window.close();
 }

@@ -32,12 +32,15 @@ pub enum KeyResult {
 }
 
 /// What the field shows while not editing, and how it edits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OmniboxProps {
     /// The page's URL.
     pub url: String,
     /// Editing keys as on macOS.
     pub mac: bool,
+    /// Right-side inset reserved inside the pill for trailing action icons
+    /// (CSS px; `0.0` uses the default `FieldPadding`).
+    pub trailing_inset: f32,
 }
 
 pub struct Omnibox {
@@ -51,6 +54,8 @@ pub struct Omnibox {
     selecting: bool,
     /// Editing keys as on macOS, or not.
     mac: bool,
+    /// Width reserved on the right side for trailing action icons.
+    trailing_inset: f32,
 }
 
 impl Omnibox {
@@ -65,6 +70,7 @@ impl Omnibox {
             scroll_x: 0.0,
             selecting: false,
             mac: cfg!(target_os = "macos"),
+            trailing_inset: 0.0,
         }
     }
 
@@ -388,13 +394,15 @@ fn edit<'a>(
 }
 
 /// Where the field's text goes within the field: the field without its
-/// padding.
-fn text_area(theme: &BrowserTheme, size: SizeF) -> RectF {
+/// leading padding and the wider of its trailing padding or trailing action
+/// inset.
+fn text_area(theme: &BrowserTheme, size: SizeF, trailing_inset: f32) -> RectF {
     let padding = theme.size(SizeToken::FieldPadding);
+    let right = padding.max(trailing_inset);
     RectF::new(
         padding,
         0.0,
-        (size.width - 2.0 * padding).max(0.0),
+        (size.width - padding - right).max(0.0),
         size.height,
     )
 }
@@ -405,13 +413,19 @@ impl Component<BrowserUi> for Omnibox {
     fn create(props: &OmniboxProps, ctx: &mut CreateCtx<'_, BrowserUi>) -> Self {
         let mut omnibox = Self::new(ctx.theme().size(SizeToken::FieldFontSize));
         omnibox.set_mac(props.mac);
+        omnibox.trailing_inset = props.trailing_inset;
         omnibox.set_url(ctx.text(), &props.url);
         omnibox
     }
 
     fn set_props(&mut self, props: &OmniboxProps, ctx: &mut EventCtx<'_, BrowserUi>) {
         self.set_mac(props.mac);
-        if self.set_url(ctx.text(), &props.url) {
+        let mut changed = self.set_url(ctx.text(), &props.url);
+        if self.trailing_inset != props.trailing_inset {
+            self.trailing_inset = props.trailing_inset;
+            changed = true;
+        }
+        if changed {
             ctx.request_paint();
         }
     }
@@ -438,7 +452,7 @@ impl View<BrowserUi> for Omnibox {
             theme.color(ColorToken::FieldFocused),
             theme.color(ColorToken::Field),
         );
-        let area = text_area(theme, field.size());
+        let area = text_area(theme, field.size(), self.trailing_inset);
         if self.focused {
             let ring = field.inset(-1.0);
             list.push(
@@ -465,7 +479,7 @@ impl View<BrowserUi> for Omnibox {
     }
 
     fn on_pointer(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
-        let area = text_area(ctx.theme(), ctx.size());
+        let area = text_area(ctx.theme(), ctx.size(), self.trailing_inset);
         let p = event.position();
         let in_text = PointF::new(p.x - area.x, p.y - area.y);
         match *event {
@@ -813,6 +827,21 @@ mod tests {
             list.ops()
                 .iter()
                 .any(|op| matches!(op, PaintOp::DrawGlyphs { .. }))
+        );
+    }
+
+    #[test]
+    fn trailing_inset_shrinks_text_area_without_changing_zero_inset() {
+        let theme = BrowserTheme::light();
+        let size = SizeF::new(200.0, 30.0);
+        let pad = theme.size(SizeToken::FieldPadding);
+        assert_eq!(
+            text_area(&theme, size, 0.0),
+            RectF::new(pad, 0.0, 200.0 - 2.0 * pad, 30.0)
+        );
+        assert_eq!(
+            text_area(&theme, size, 32.0),
+            RectF::new(pad, 0.0, 200.0 - pad - 32.0, 30.0)
         );
     }
 }

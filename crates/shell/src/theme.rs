@@ -41,6 +41,28 @@ ui::tokens! {
         SidebarTabActive,
         /// The line where the sidebar is dragged wider or narrower.
         SidebarEdge,
+        /// The popup blocker badge circle over the indicator icon.
+        PopupBadge,
+        /// The `×` glyph inside the popup blocker badge circle.
+        PopupBadgeGlyph,
+        /// Floating chrome bubble surface background.
+        BubbleBackground,
+        /// Floating chrome bubble border stroke.
+        BubbleBorder,
+        /// Floating chrome bubble outer drop shadow.
+        BubbleShadow,
+        /// Primary text inside a chrome bubble.
+        BubbleText,
+        /// Secondary / muted text inside a chrome bubble.
+        BubbleMutedText,
+        /// Hover highlight for clickable rows inside a chrome bubble.
+        BubbleRowHover,
+        /// Clickable URL / link text inside a chrome bubble.
+        BubbleLink,
+        /// Selected radio accent inside a chrome bubble.
+        BubbleAccent,
+        /// Divider line between bubble sections.
+        BubbleSeparator,
     }
 }
 
@@ -97,6 +119,10 @@ ui::tokens! {
         /// Around the page beside the sidebar: it is a card.
         CardGap,
         CardRadius,
+        /// Trailing page-action button inside the address field pill.
+        OmniboxActionButton,
+        /// Inset between the address field's right edge and its trailing button.
+        OmniboxActionInset,
     }
 }
 
@@ -149,6 +175,16 @@ impl BrowserTheme {
                 ColorToken::SidebarRowHover => Color::rgb(226, 229, 233),
                 ColorToken::SidebarTabActive => Color::WHITE,
                 ColorToken::SidebarEdge => Color::rgb(218, 220, 224),
+                ColorToken::PopupBadge => Color::rgb(217, 48, 37),
+                ColorToken::PopupBadgeGlyph => Color::WHITE,
+                ColorToken::BubbleBackground => Color::WHITE,
+                ColorToken::BubbleBorder => Color::rgb(218, 220, 224),
+                ColorToken::BubbleShadow => Color::rgba(0, 0, 0, 48),
+                ColorToken::BubbleText => Color::rgb(32, 33, 36),
+                ColorToken::BubbleMutedText => Color::rgb(95, 99, 104),
+                ColorToken::BubbleRowHover => Color::rgb(241, 243, 244),
+                ColorToken::BubbleLink | ColorToken::BubbleAccent => Color::rgb(26, 115, 232),
+                ColorToken::BubbleSeparator => Color::rgb(232, 234, 237),
             }),
             sizes: sizes(),
         }
@@ -199,6 +235,16 @@ impl BrowserTheme {
                 // the light theme's.
                 ColorToken::SidebarTabActive => Color::rgb(81, 82, 86),
                 ColorToken::SidebarEdge => Color::rgb(60, 64, 67),
+                ColorToken::PopupBadge => Color::rgb(242, 139, 130),
+                ColorToken::PopupBadgeGlyph => Color::rgb(32, 33, 36),
+                ColorToken::BubbleBackground => Color::rgb(41, 42, 45),
+                ColorToken::BubbleBorder => Color::rgb(74, 77, 81),
+                ColorToken::BubbleShadow => Color::rgba(0, 0, 0, 112),
+                ColorToken::BubbleText => Color::rgb(232, 234, 237),
+                ColorToken::BubbleMutedText => Color::rgb(154, 160, 166),
+                ColorToken::BubbleRowHover => Color::rgb(60, 64, 67),
+                ColorToken::BubbleLink | ColorToken::BubbleAccent => Color::rgb(138, 180, 248),
+                ColorToken::BubbleSeparator => Color::rgb(60, 64, 67),
             }),
             sizes: sizes(),
         }
@@ -245,5 +291,7 @@ fn sizes() -> TokenTable<SizeToken, f32> {
         SizeToken::SidebarFontSize => 13.0,
         SizeToken::SidebarEdgeWidth => 4.0,
         SizeToken::CardGap | SizeToken::CardRadius => 8.0,
+        SizeToken::OmniboxActionButton => 24.0,
+        SizeToken::OmniboxActionInset => 4.0,
     })
 }

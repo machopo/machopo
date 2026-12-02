@@ -7,10 +7,10 @@
 //! web views are where its [`WebViewSlot`]s are laid out.
 
 use base::numerics::{clamp_round, saturated_cast};
-use gfx::{PointF, Rect, SizeF};
+use gfx::{PointF, Rect, RectF, SizeF};
 use protocol::TabId;
 use ui::taffy::prelude::{fr, length, line, minmax, percent};
-use ui::taffy::{AlignItems, Display, FlexDirection, Overflow, Point, Size, Style};
+use ui::taffy::{AlignItems, Display, FlexDirection, JustifyContent, Overflow, Point, Size, Style};
 use ui::{
     Clipboard, Component, CreateCtx, Element, EventCtx, ScrollView, TextContexts, View, ViewId,
     ViewTree,
@@ -18,6 +18,10 @@ use ui::{
 
 use crate::browser_view::Command;
 use crate::omnibox::{Omnibox, OmniboxProps};
+use crate::popup_bubble::{
+    PopupBlockedButton, PopupBlockedButtonProps, PopupBubble, PopupBubbleState, PopupIndicator,
+    SHADOW_MARGIN, describe_bubble,
+};
 use crate::sidebar::{
     NewTabRow, SidebarBackdrop, SidebarEdge, SidebarEdgeProps, SidebarPanel, SidebarPanelProps,
     SidebarTab, SidebarTabProps,
@@ -51,6 +55,14 @@ pub enum UiMessage {
     Navigate(String),
     /// The sidebar's edge dragged: the width it would be, CSS px.
     ResizeSidebar(f32),
+    /// The address field's popup blocker icon was clicked.
+    TogglePopupBubble,
+    /// The popup blocker bubble's close button was clicked.
+    ClosePopupBubble,
+    /// A radio option inside the popup blocker bubble changed site permission.
+    SetPopupAllowed(bool),
+    /// A blocked popup row inside the bubble was clicked to reopen it.
+    OpenBlockedPopup(usize),
 }
 
 /// Which way the UI is laid out.
@@ -95,6 +107,10 @@ pub struct UiState {
     pub sidebar_collapsed: bool,
     /// Collapsed, floated over the page.
     pub sidebar_floating: bool,
+    /// State of the trailing popup blocker icon inside the address field.
+    pub popup_indicator: PopupIndicator,
+    /// Open popup blocker bubble snapshot, or `None` when closed.
+    pub popup_bubble: Option<PopupBubbleState>,
 }
 
 impl Default for UiState {
@@ -116,6 +132,8 @@ impl Default for UiState {
             sidebar_width: BrowserTheme::light().size(SizeToken::SidebarWidth),
             sidebar_collapsed: false,
             sidebar_floating: false,
+            popup_indicator: PopupIndicator::Hidden,
+            popup_bubble: None,
         }
     }
 }
@@ -163,16 +181,10 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
                 .child(button(Button::Back, "back", state.can_go_back))
                 .child(button(Button::Forward, "forward", state.can_go_forward))
                 .child(button(Button::Reload, "reload", true))
-                .child(
-                    Element::new::<Omnibox>(OmniboxProps {
-                        url: state.url.clone(),
-                        mac: state.mac,
-                    })
-                    .name("omnibox")
-                    .style(field_style(theme)),
-                ),
+                .child(omnibox_element(state, theme, field_style(theme))),
         )
         .children(first_web_view(state, None))
+        .children(state.popup_bubble.as_ref().map(describe_bubble))
 }
 
 /// The UI laid out down a sidebar on the left: back, forward and reload,
@@ -258,17 +270,14 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
             .child(button(Button::Forward, "forward", state.can_go_forward))
             .child(button(Button::Reload, "reload", true)),
     )
-    .child(
-        Element::new::<Omnibox>(OmniboxProps {
-            url: state.url.clone(),
-            mac: state.mac,
-        })
-        .name("omnibox")
-        .style(fixed(
+    .child(omnibox_element(
+        state,
+        theme,
+        fixed(
             ui::taffy::Dimension::auto(),
             length(theme.size(SizeToken::FieldHeight)),
-        )),
-    )
+        ),
+    ))
     .child(Element::new::<NewTabRow>(()).name("new-tab").style(fixed(
         ui::taffy::Dimension::auto(),
         ui::taffy::Dimension::auto(),
@@ -335,6 +344,49 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         })
         .child(page)
         .child(panel)
+        .children(state.popup_bubble.as_ref().map(describe_bubble))
+}
+
+/// The address field element shared by horizontal and sidebar layouts, with
+/// its trailing popup blocker button mounted inside the pill when active.
+fn omnibox_element(state: &UiState, theme: &BrowserTheme, mut style: Style) -> Element<BrowserUi> {
+    let show_indicator = state.popup_indicator != PopupIndicator::Hidden;
+    let button_size = theme.size(SizeToken::OmniboxActionButton);
+    let action_inset = theme.size(SizeToken::OmniboxActionInset);
+    let trailing_inset = if show_indicator {
+        button_size + action_inset + 4.0
+    } else {
+        0.0
+    };
+    if show_indicator {
+        style.flex_direction = FlexDirection::Row;
+        style.justify_content = JustifyContent::FLEX_END;
+        style.align_items = AlignItems::CENTER;
+        style.padding.right = length(action_inset);
+    }
+    let indicator = show_indicator.then(|| {
+        Element::new::<PopupBlockedButton>(PopupBlockedButtonProps {
+            indicator: state.popup_indicator,
+            active: state.popup_bubble.is_some(),
+        })
+        .name("popup-indicator")
+        .style(Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: length(button_size),
+                height: length(button_size),
+            },
+            ..Style::default()
+        })
+    });
+    Element::new::<Omnibox>(OmniboxProps {
+        url: state.url.clone(),
+        mac: state.mac,
+        trailing_inset,
+    })
+    .name("omnibox")
+    .style(style)
+    .children(indicator)
 }
 
 /// The UI as `state` says it is laid out.
@@ -611,6 +663,36 @@ impl Chrome {
             .style(panel)
             .is_some_and(|style| style.display != Display::None);
         (floating && shown).then_some(panel)
+    }
+
+    /// The trailing popup blocker icon inside the address field, while shown.
+    pub fn popup_indicator_view(&self) -> Option<ViewId<PopupBlockedButton>> {
+        self.tree.find("popup-indicator")
+    }
+
+    /// The floating popup blocker bubble root, while open.
+    pub fn popup_bubble_view(&self) -> Option<ViewId<PopupBubble>> {
+        self.tree.find("popup-bubble")
+    }
+
+    /// The trailing popup blocker icon's rect in window CSS px, while shown.
+    pub fn popup_indicator_rect(&self) -> Option<RectF> {
+        if self.state.layout == UiLayout::Sidebar
+            && self.state.sidebar_collapsed
+            && !self.state.sidebar_floating
+        {
+            return None;
+        }
+        let id = self.popup_indicator_view()?;
+        self.tree.absolute_bounds(id)
+    }
+
+    /// The open popup blocker bubble's visible card rect (excluding transparent
+    /// outer shadow padding) in window CSS px.
+    pub fn popup_bubble_card_rect(&self) -> Option<RectF> {
+        let id = self.popup_bubble_view()?;
+        let bounds = self.tree.absolute_bounds(id)?;
+        Some(bounds.inset(SHADOW_MARGIN))
     }
 
     pub fn omnibox(&self) -> &Omnibox {
