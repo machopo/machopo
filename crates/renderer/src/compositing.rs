@@ -95,9 +95,11 @@ impl Default for PaintArtifactCompositor {
 /// opaque (`alpha: false`); `None` if it shows nothing.
 pub(crate) type CanvasSnapshot<'a> = &'a dyn Fn(gfx::NodeId) -> Option<(gfx::ImageData, bool)>;
 
-/// An attached remote `<iframe>`'s Viz [`SurfaceId`], or `None` if no live
-/// surface is currently bound.
-pub(crate) type RemoteFrameSurface<'a> = &'a dyn Fn(gfx::NodeId) -> Option<SurfaceId>;
+/// An attached remote `<iframe>`'s Viz [`SurfaceId`] and optional activation
+/// synchronization deadline in frames, or `None` if no live surface is
+/// currently bound.
+pub(crate) type RemoteFrameSurface<'a> =
+    &'a dyn Fn(gfx::NodeId) -> Option<(SurfaceId, Option<u32>)>;
 
 impl PaintArtifactCompositor {
     /// The layers of `artifact` (painted with the composited containers
@@ -168,7 +170,7 @@ impl PaintArtifactCompositor {
                     }));
                 }
                 if let Some(remote) = layer.remote_frame {
-                    let surface_id = remote_frames(remote.element)?;
+                    let (surface_id, deadline_in_frames) = remote_frames(remote.element)?;
                     let id = last_remote_frames
                         .remove(&remote.element)
                         .unwrap_or_else(LayerId::next);
@@ -177,7 +179,7 @@ impl PaintArtifactCompositor {
                         id,
                         bounds: SizeF::new(bounds.width, bounds.height),
                         surface_range: same_token_surface_range(surface_id),
-                        deadline_in_frames: None,
+                        deadline_in_frames,
                         background_color: Color::TRANSPARENT,
                         properties,
                         hit_testable: remote.hittable,
@@ -1392,7 +1394,7 @@ mod tests {
             &sticky,
             false,
             &|_| None,
-            &|node| (node == iframe).then_some(surface_id),
+            &|node| (node == iframe).then_some((surface_id, None)),
         );
         let pic = layers
             .iter()
@@ -1429,7 +1431,7 @@ mod tests {
             &sticky,
             true,
             &|_| None,
-            &|node| (node == iframe).then_some(surface_id),
+            &|node| (node == iframe).then_some((surface_id, None)),
         );
         let pic2 = layers2
             .iter()

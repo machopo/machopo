@@ -83,8 +83,10 @@ pub struct VisualProperties {
     /// Viewport size in physical pixels.
     pub viewport_size: Size,
     pub device_scale_factor: f32,
-    /// Allocated by the browser (the embedder) for every geometry change;
-    /// the renderer tags the frames it produces for this geometry with it.
+    /// Allocated by the embedder (the browser for top-level frames, the parent
+    /// renderer for out-of-process subframes) for every geometry or scale
+    /// change; the renderer tags the frames it produces for this geometry with
+    /// it.
     pub local_surface_id: LocalSurfaceId,
     /// Visible slice of an out-of-process subframe in its own physical pixels
     /// (`None` for a main frame or before the embedder reports an
@@ -1764,10 +1766,11 @@ pub enum RendererHostMsg {
         state: DevToolsSessionState,
     },
     /// Reports an attached out-of-process child `<iframe>`'s content-box
-    /// geometry, visible intersection slice (in child CSS pixels), and
-    /// visibility from its parent renderer (`blink::RemoteFrameView::
-    /// PropagateFrameRects` -> `CrossProcessFrameConnector::
-    /// SynchronizeVisualProperties`). Routed to the parent's `local_root`.
+    /// geometry, visible intersection slice (in child CSS pixels), visibility,
+    /// and optional parent-allocated [`LocalSurfaceId`] from its parent
+    /// renderer (`blink::RemoteFrameView::PropagateFrameRects` ->
+    /// `CrossProcessFrameConnector::SynchronizeVisualProperties`). Routed to
+    /// the parent's `local_root`.
     SynchronizeChildVisualProperties {
         remote: crate::RemoteFrameToken,
         /// Content box size in CSS pixels.
@@ -1780,6 +1783,11 @@ pub enum RendererHostMsg {
         /// Whether the `<iframe>`'s `scrolling` attribute disables user
         /// scrolling (`"no"` / `"noscroll"` / `"off"`).
         scrolling_disabled: bool,
+        /// Parent-allocated [`LocalSurfaceId`] using the browser-minted
+        /// `EmbedToken` from [`RendererMsg::SetRemoteFrameSurface`], or `None`
+        /// when only visibility/scroll intersection changed or the parent does
+        /// not yet hold a live surface for `remote`.
+        local_surface_id: Option<LocalSurfaceId>,
     },
     /// The renderer has gone, exited or crashed. The renderer never sends
     /// it: the browser's IO thread reports it once the renderer's channel

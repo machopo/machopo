@@ -4385,18 +4385,20 @@ impl WebContents {
             sink_id: self.sink_ids.get_next(),
         };
         let dsf = self.visual_properties.device_scale_factor;
+        let mut spec_allocator = ParentLocalSurfaceIdAllocator::new(embed_token());
         let spec_visual_properties = match self.frame_tree.child_reported_geometry(frame) {
             Some(geometry) => {
                 let (viewport_size, intersection, throttled) =
                     physical_subframe_geometry(geometry, dsf);
+                let local_surface_id = if viewport_size.width > 0 && viewport_size.height > 0 {
+                    spec_allocator.generate_id()
+                } else {
+                    spec_allocator.current()
+                };
                 VisualProperties {
                     viewport_size,
                     device_scale_factor: dsf,
-                    local_surface_id: LocalSurfaceId {
-                        parent_sequence_number: 1,
-                        child_sequence_number: 0,
-                        embed_token: embed_token(),
-                    },
+                    local_surface_id,
                     viewport_intersection: Some(intersection),
                     throttled,
                     scrolling_disabled: geometry.scrolling_disabled,
@@ -4405,11 +4407,7 @@ impl WebContents {
             None => VisualProperties {
                 viewport_size: Size::new(0, 0),
                 device_scale_factor: dsf,
-                local_surface_id: LocalSurfaceId {
-                    parent_sequence_number: 0,
-                    child_sequence_number: 0,
-                    embed_token: embed_token(),
-                },
+                local_surface_id: spec_allocator.current(),
                 viewport_intersection: None,
                 throttled: false,
                 scrolling_disabled: false,
@@ -5594,6 +5592,13 @@ impl WebContents {
 
     /// `RenderWidgetHostImpl::SynchronizeVisualProperties`. Allocates a new
     /// `LocalSurfaceId` whenever size or scale actually changes.
+    ///
+    /// Device scale factor changes cascade top-down from the main local root
+    /// through each parent renderer's `ParentLocalSurfaceIdAllocator` into its
+    /// promoted out-of-process children (avoiding browser/parent dual-writes
+    /// of `parent_sequence_number`). Only unpromoted `speculative` child hosts,
+    /// whose browser-minted `EmbedToken` is not yet handed to the parent, are
+    /// updated directly here.
     pub fn resize(&mut self, viewport_size: Size, device_scale_factor: f32) {
         let props = &mut self.visual_properties;
         if props.viewport_size == viewport_size && props.device_scale_factor == device_scale_factor
@@ -5611,7 +5616,7 @@ impl WebContents {
             let root = self.frame_tree.root();
             for node in self.frame_tree.frames() {
                 if node != root {
-                    self.apply_child_visual_properties(node);
+                    self.apply_speculative_child_visual_properties(node);
                 }
             }
         }
@@ -5619,6 +5624,10 @@ impl WebContents {
 
     /// Processes `RendererHostMsg::SynchronizeChildVisualProperties` sent by
     /// the parent process of a cross-process child `<iframe>`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors RendererHostMsg::SynchronizeChildVisualProperties fields plus sender renderer"
+    )]
     fn synchronize_child_visual_properties(
         &mut self,
         renderer: RendererId,
@@ -5627,6 +5636,7 @@ impl WebContents {
         viewport_intersection: RectF,
         visible: bool,
         scrolling_disabled: bool,
+        local_surface_id: Option<LocalSurfaceId>,
     ) {
         let Some(node) = self.frame_tree.node_of_remote(renderer, remote) else {
             return;
@@ -5641,15 +5651,19 @@ impl WebContents {
             sanitize_child_geometry(size, viewport_intersection, visible, scrolling_disabled);
         self.frame_tree
             .set_child_reported_geometry(node, Some(geometry));
-        self.apply_child_visual_properties(node);
+        self.apply_child_visual_properties(node, local_surface_id);
     }
 
-    /// Computes physical visual properties for `node` from its stored
-    /// `ChildReportedGeometry` and tab DSF, pushes `UpdateVisualProperties` to
-    /// any live cross-process `current` and `speculative` local roots, and
-    /// pushes `SetRemoteFrameSurface` back to `node`'s parent only when
-    /// `(viewport_size, device_scale_factor)` changed on `current`.
-    fn apply_child_visual_properties(&mut self, node: FrameTreeNodeId) {
+    /// Validates an incoming parent-allocated `LocalSurfaceId` (token match
+    /// and monotonicity) and forwards `UpdateVisualProperties` directly to the
+    /// live cross-process `current` local root without echoing
+    /// `SetRemoteFrameSurface` back to the parent, while keeping any unpromoted
+    /// `speculative` local root updated under its own browser-minted token.
+    fn apply_child_visual_properties(
+        &mut self,
+        node: FrameTreeNodeId,
+        parent_lsid: Option<LocalSurfaceId>,
+    ) {
         let Some(geometry) = self.frame_tree.child_reported_geometry(node) else {
             return;
         };
@@ -5657,103 +5671,142 @@ impl WebContents {
         let (physical_size, physical_intersection, throttled) =
             physical_subframe_geometry(geometry, dsf);
 
-        let update_host = |host: &mut FrameHost| -> Option<(
-            VisualProperties,
-            bool,
-            bool,
-            bool,
-            Option<SurfaceId>,
-            LocalFrameToken,
-        )> {
-            if !host.is_local_root() || host.crashed {
-                return None;
-            }
-            let vp = host.visual_properties.as_mut()?;
+        let mut visual_state_changed = false;
+        if let Some(current) = self.frame_tree.host_mut(node)
+            && current.is_local_root()
+            && !current.crashed
+            && let Some(vp) = current.visual_properties.as_mut()
+        {
+            let current_lsid = vp.local_surface_id;
             let was_throttled = vp.throttled;
-            let geometry_changed = vp.viewport_size != physical_size
-                || vp.device_scale_factor != dsf
-                || vp.local_surface_id.parent_sequence_number == 0;
             let intersection_changed = vp.viewport_intersection != Some(physical_intersection)
                 || vp.throttled != throttled;
             let scrolling_changed = vp.scrolling_disabled != geometry.scrolling_disabled;
-            if !geometry_changed && !intersection_changed && !scrolling_changed {
-                return None;
-            }
-            if geometry_changed {
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "one per subframe resize or DSF change: far fewer than u32::MAX"
-                )]
-                {
-                    vp.local_surface_id.parent_sequence_number += 1;
+
+            let mut send_update = false;
+            let mut geometry_changed = false;
+            match parent_lsid {
+                Some(incoming) if incoming.embed_token != current_lsid.embed_token => {
+                    // Stale in-flight message carrying the previous child's
+                    // EmbedToken across a Remote -> Remote navigation swap:
+                    // never kill the parent; wait for its next lifecycle frame
+                    // after it processes `SetRemoteFrameSurface`.
+                }
+                Some(incoming) if incoming.is_older_than(&current_lsid) => {
+                    // Out-of-order or regressed parent_sequence_number: ignore
+                    // the regressed id (keeping monotonicity) and only forward
+                    // non-geometry visibility/intersection/scrolling updates.
+                    if intersection_changed || scrolling_changed {
+                        vp.viewport_intersection = Some(physical_intersection);
+                        vp.throttled = throttled;
+                        vp.scrolling_disabled = geometry.scrolling_disabled;
+                        send_update = true;
+                    }
+                }
+                Some(incoming) => {
+                    let mut allocator =
+                        ParentLocalSurfaceIdAllocator::from_local_surface_id(current_lsid);
+                    let sanitized_incoming = LocalSurfaceId {
+                        parent_sequence_number: incoming.parent_sequence_number,
+                        child_sequence_number: current_lsid.child_sequence_number,
+                        embed_token: current_lsid.embed_token,
+                    };
+                    let next_lsid = allocator.update_from_parent(sanitized_incoming);
+                    geometry_changed = vp.viewport_size != physical_size
+                        || vp.device_scale_factor != dsf
+                        || vp.local_surface_id != next_lsid;
+                    if geometry_changed || intersection_changed || scrolling_changed {
+                        vp.local_surface_id = next_lsid;
+                        vp.viewport_size = physical_size;
+                        vp.device_scale_factor = dsf;
+                        vp.viewport_intersection = Some(physical_intersection);
+                        vp.throttled = throttled;
+                        vp.scrolling_disabled = geometry.scrolling_disabled;
+                        send_update = true;
+                    }
+                }
+                None => {
+                    // Non-lifecycle intersection/throttling propagation (or
+                    // geometry reported before the parent received
+                    // `SetRemoteFrameSurface`): never mutate viewport_size/dsf
+                    // without a matching parent-allocated LocalSurfaceId.
+                    if intersection_changed || scrolling_changed {
+                        vp.viewport_intersection = Some(physical_intersection);
+                        vp.throttled = throttled;
+                        vp.scrolling_disabled = geometry.scrolling_disabled;
+                        send_update = true;
+                    }
                 }
             }
-            vp.viewport_size = physical_size;
-            vp.device_scale_factor = dsf;
-            vp.viewport_intersection = Some(physical_intersection);
-            vp.throttled = throttled;
-            vp.scrolling_disabled = geometry.scrolling_disabled;
-            let updated = *vp;
-            let surface_id = host.surface_id();
-            Some((
-                updated,
-                geometry_changed,
-                was_throttled,
-                scrolling_changed,
-                surface_id,
-                host.local_root,
-            ))
-        };
 
-        let mut visual_state_changed = false;
-        if let Some(current) = self.frame_tree.host_mut(node)
-            && let Some((
-                updated,
-                geometry_changed,
-                was_throttled,
-                scrolling_changed,
-                surface_id,
-                child_local_root,
-            )) = update_host(current)
-        {
-            current
-                .handle
-                .send(RendererMsg::UpdateVisualProperties(updated));
-            if updated.throttled
-                || updated.viewport_size.width == 0
-                || updated.viewport_size.height == 0
-            {
-                self.drop_visual_state_waits_for_local_root(child_local_root);
-                self.drop_idle_frame_waits_for_local_root(child_local_root);
-                visual_state_changed = true;
-            } else if geometry_changed || was_throttled || scrolling_changed {
-                self.mark_visual_state_dirty(child_local_root);
-            }
-            if geometry_changed
-                && let Some(surface_id) = surface_id
-                && let Some(parent) = self.frame_tree.parent(node)
-                && let Some(parent_host) = self.frame_tree.host(parent)
-                && !parent_host.crashed
-                && let Some(proxy) = self.frame_tree.proxy(node, parent_host.renderer_id())
-            {
-                let parent_local_root = parent_host.local_root;
-                parent_host.handle.send(RendererMsg::SetRemoteFrameSurface {
-                    remote: proxy.token,
-                    surface_id: Some(surface_id),
-                });
-                self.mark_visual_state_dirty(parent_local_root);
+            if send_update {
+                let updated = *vp;
+                let child_local_root = current.local_root;
+                current
+                    .handle
+                    .send(RendererMsg::UpdateVisualProperties(updated));
+                if updated.throttled
+                    || updated.viewport_size.width == 0
+                    || updated.viewport_size.height == 0
+                {
+                    self.drop_visual_state_waits_for_local_root(child_local_root);
+                    self.drop_idle_frame_waits_for_local_root(child_local_root);
+                    visual_state_changed = true;
+                } else if geometry_changed || was_throttled || scrolling_changed {
+                    self.mark_visual_state_dirty(child_local_root);
+                }
             }
         }
-        if let Some(spec) = self.frame_tree.speculative_host_mut(node)
-            && let Some((updated, _, _, _, _, _)) = update_host(spec)
-        {
-            spec.handle
-                .send(RendererMsg::UpdateVisualProperties(updated));
-        }
+        self.apply_speculative_child_visual_properties(node);
         if visual_state_changed {
             self.advance_visual_states();
             self.advance_idle_frames();
         }
+    }
+
+    /// Updates an unpromoted `speculative` cross-process child local root using
+    /// its own browser-minted `EmbedToken` and [`ParentLocalSurfaceIdAllocator`]
+    /// until `finish_speculative_promotion` hands allocator ownership to the
+    /// parent via `SetRemoteFrameSurface`.
+    fn apply_speculative_child_visual_properties(&mut self, node: FrameTreeNodeId) {
+        let Some(geometry) = self.frame_tree.child_reported_geometry(node) else {
+            return;
+        };
+        let dsf = self.visual_properties.device_scale_factor;
+        let (physical_size, physical_intersection, throttled) =
+            physical_subframe_geometry(geometry, dsf);
+        let Some(spec) = self.frame_tree.speculative_host_mut(node) else {
+            return;
+        };
+        if !spec.is_local_root() || spec.crashed {
+            return;
+        }
+        let Some(vp) = spec.visual_properties.as_mut() else {
+            return;
+        };
+        let physical_non_empty = physical_size.width > 0 && physical_size.height > 0;
+        let geometry_changed = vp.viewport_size != physical_size
+            || vp.device_scale_factor != dsf
+            || (vp.local_surface_id.parent_sequence_number == 0 && physical_non_empty);
+        let intersection_changed =
+            vp.viewport_intersection != Some(physical_intersection) || vp.throttled != throttled;
+        let scrolling_changed = vp.scrolling_disabled != geometry.scrolling_disabled;
+        if !geometry_changed && !intersection_changed && !scrolling_changed {
+            return;
+        }
+        if geometry_changed {
+            let mut allocator =
+                ParentLocalSurfaceIdAllocator::from_local_surface_id(vp.local_surface_id);
+            vp.local_surface_id = allocator.generate_id();
+        }
+        vp.viewport_size = physical_size;
+        vp.device_scale_factor = dsf;
+        vp.viewport_intersection = Some(physical_intersection);
+        vp.throttled = throttled;
+        vp.scrolling_disabled = geometry.scrolling_disabled;
+        let updated = *vp;
+        spec.handle
+            .send(RendererMsg::UpdateVisualProperties(updated));
     }
 
     /// `RenderWidgetHostImpl::SendScreenRects`: tells every live local root
@@ -6541,9 +6594,9 @@ impl WebContents {
     /// main frame's `frame_token` (`InsertVisualStateCallback` +
     /// `FrameTokenMessageQueue`), for whoever asks, with no flag.
     ///
-    /// Runs in converging waves so initial cross-process subframe geometry or
-    /// resizes settle both parent (`SetRemoteFrameSurface`) and child
-    /// (`UpdateVisualProperties`) frames before the callback fires.
+    /// Runs in converging waves so initial cross-process subframe promotions,
+    /// parent-allocated resizes, and nested `A -> B -> C` cascades settle every
+    /// participating local root's frame before the callback fires.
     pub fn request_visual_state(&mut self, request_id: u64) {
         if self.is_crashed() {
             self.post(ContentsEvent::VisualStateReady {
@@ -7837,6 +7890,7 @@ impl WebContents {
                 viewport_intersection,
                 visible,
                 scrolling_disabled,
+                local_surface_id,
             } => {
                 self.synchronize_child_visual_properties(
                     renderer,
@@ -7845,6 +7899,7 @@ impl WebContents {
                     *viewport_intersection,
                     *visible,
                     *scrolling_disabled,
+                    *local_surface_id,
                 );
             }
             RendererHostMsg::RouteMessageEvent {
@@ -8925,6 +8980,280 @@ mod tests {
             contents.surface_range(),
             SurfaceRange::new(Some(fallback), after_second)
         );
+
+        contents.shutdown(&mut hosts);
+    }
+
+    /// Browser validates parent-allocated `LocalSurfaceId`s (token match and
+    /// monotonicity), forwards `UpdateVisualProperties` directly to `current`
+    /// without echoing `SetRemoteFrameSurface` back to the parent, tolerates
+    /// stale cross-swap tokens without killing the parent, cascades DSF changes
+    /// only through the main root (never dual-writing promoted children), and
+    /// keeps unpromoted `speculative` hosts updated under their own tokens.
+    #[test]
+    fn synchronize_child_visual_properties_validates_parent_lsid_without_echo_and_cascades_dsf() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        contents.resize(Size::new(400, 300), 1.0);
+
+        let parent_host = contents.frame_tree.root_host().clone();
+        let r_parent = parent_host.renderer_id();
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                r_parent,
+                parent_host.local_token,
+                local_frame_token(),
+                "child",
+                false,
+                SandboxFlags::NONE,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Install a promoted cross-process `current` host with token `T_cur` at seq=1,
+        // plus a parent proxy pointing to it.
+        let tok_cur = EmbedToken([0x22; 16]);
+        let child_token = local_frame_token();
+        let (mut cur_host, cur_rx) = FrameHost::channel_for_testing(r_parent.0 + 1, child_token);
+        cur_host.visual_properties = Some(VisualProperties {
+            viewport_size: Size::new(100, 80),
+            device_scale_factor: 1.0,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: tok_cur,
+            },
+            viewport_intersection: Some(RectF::new(0.0, 0.0, 100.0, 80.0)),
+            throttled: false,
+            scrolling_disabled: false,
+        });
+        let _ = contents.frame_tree.set_speculative_host(child, cur_host);
+        let b_origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        contents.frame_tree.committing_on(
+            child,
+            child_token,
+            1,
+            "https://b.example/",
+            b_origin,
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, child_token, 1, "https://b.example/")
+            .unwrap();
+        let remote_tok = remote_frame_token();
+        contents.frame_tree.insert_proxy(
+            child,
+            r_parent,
+            RemoteFrameProxy {
+                token: remote_tok,
+                site_instance: Rc::clone(&parent_host.site_instance),
+            },
+        );
+
+        // Install a concurrent unpromoted `speculative` host with its own token `T_spec`.
+        let tok_spec = EmbedToken([0x33; 16]);
+        let spec_token = local_frame_token();
+        let (mut spec_host, spec_rx) = FrameHost::channel_for_testing(r_parent.0 + 2, spec_token);
+        spec_host.visual_properties = Some(VisualProperties {
+            viewport_size: Size::new(100, 80),
+            device_scale_factor: 1.0,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: tok_spec,
+            },
+            viewport_intersection: Some(RectF::new(0.0, 0.0, 100.0, 80.0)),
+            throttled: false,
+            scrolling_disabled: false,
+        });
+        let _ = contents.frame_tree.set_speculative_host(child, spec_host);
+
+        // Drain initial setup messages sent to parent.
+        let parent_host_entry = hosts.host(&parent_host.site_instance).unwrap();
+        let _ = parent_host_entry.drain_detached_messages_for_testing();
+        let _ = cur_rx.drain_browser_messages_for_testing();
+        let _ = spec_rx.drain_browser_messages_for_testing();
+
+        // 1. Valid parent-allocated resize (T_cur, seq=2) forwards directly to
+        //    `current` (and updates `speculative` under `T_spec`) with ZERO
+        //    `SetRemoteFrameSurface` echo back to parent.
+        contents.synchronize_child_visual_properties(
+            r_parent,
+            remote_tok,
+            SizeF::new(160.0, 120.0),
+            RectF::new(0.0, 0.0, 160.0, 120.0),
+            true,
+            false,
+            Some(LocalSurfaceId {
+                parent_sequence_number: 2,
+                child_sequence_number: 99, // untrusted child_seq must be ignored
+                embed_token: tok_cur,
+            }),
+        );
+        let parent_msgs = hosts
+            .host(&parent_host.site_instance)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(
+            !parent_msgs
+                .iter()
+                .any(|(_, m)| matches!(m, RendererMsg::SetRemoteFrameSurface { .. })),
+            "resize must not echo SetRemoteFrameSurface back to parent"
+        );
+        let cur_msgs = cur_rx.drain_browser_messages_for_testing();
+        assert_eq!(cur_msgs.len(), 1);
+        let RendererMsg::UpdateVisualProperties(cur_vp) = &cur_msgs[0].1 else {
+            panic!("expected UpdateVisualProperties for current");
+        };
+        assert_eq!(cur_vp.viewport_size, Size::new(160, 120));
+        assert_eq!(cur_vp.local_surface_id.parent_sequence_number, 2);
+        assert_eq!(cur_vp.local_surface_id.child_sequence_number, 0);
+        assert_eq!(cur_vp.local_surface_id.embed_token, tok_cur);
+
+        let spec_msgs = spec_rx.drain_browser_messages_for_testing();
+        assert_eq!(spec_msgs.len(), 1);
+        let RendererMsg::UpdateVisualProperties(spec_vp) = &spec_msgs[0].1 else {
+            panic!("expected UpdateVisualProperties for speculative");
+        };
+        assert_eq!(spec_vp.viewport_size, Size::new(160, 120));
+        assert_eq!(spec_vp.local_surface_id.embed_token, tok_spec);
+        assert_eq!(spec_vp.local_surface_id.parent_sequence_number, 2);
+
+        // 2. Stale old EmbedToken (across Remote -> Remote swap) does NOT kill
+        //    parent or mutate `current`, while still saving geometry for `speculative`.
+        let stale_tok = EmbedToken([0x99; 16]);
+        contents.synchronize_child_visual_properties(
+            r_parent,
+            remote_tok,
+            SizeF::new(180.0, 130.0),
+            RectF::new(0.0, 0.0, 180.0, 130.0),
+            true,
+            false,
+            Some(LocalSurfaceId {
+                parent_sequence_number: 9,
+                child_sequence_number: 0,
+                embed_token: stale_tok,
+            }),
+        );
+        assert!(!contents.is_crashed());
+        assert!(
+            cur_rx.drain_browser_messages_for_testing().is_empty(),
+            "stale EmbedToken must not mutate current"
+        );
+        assert_eq!(
+            contents
+                .frame_tree
+                .host(child)
+                .unwrap()
+                .visual_properties
+                .unwrap()
+                .local_surface_id
+                .parent_sequence_number,
+            2
+        );
+        assert_eq!(
+            spec_rx.drain_browser_messages_for_testing().len(),
+            1,
+            "speculative still receives updated ChildReportedGeometry"
+        );
+
+        // 3. Regressed parent_sequence_number (seq=1 < seq=2) is ignored for
+        //    geometry/lsid (strictly monotonic), never overwriting viewport_size.
+        contents.synchronize_child_visual_properties(
+            r_parent,
+            remote_tok,
+            SizeF::new(90.0, 70.0),
+            RectF::new(0.0, 0.0, 90.0, 70.0),
+            true,
+            false,
+            Some(LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: tok_cur,
+            }),
+        );
+        let cur_after_regress = contents
+            .frame_tree
+            .host(child)
+            .unwrap()
+            .visual_properties
+            .unwrap();
+        assert_eq!(cur_after_regress.local_surface_id.parent_sequence_number, 2);
+        assert_eq!(cur_after_regress.viewport_size, Size::new(160, 120));
+        let _ = cur_rx.drain_browser_messages_for_testing();
+        let _ = spec_rx.drain_browser_messages_for_testing();
+
+        // 4. `local_surface_id: None` updates only intersection/throttled/scrolling
+        //    without altering `viewport_size`, `dsf`, or `local_surface_id`.
+        contents.synchronize_child_visual_properties(
+            r_parent,
+            remote_tok,
+            SizeF::new(220.0, 150.0),
+            RectF::default(),
+            true,
+            true,
+            None,
+        );
+        let cur_after_none = contents
+            .frame_tree
+            .host(child)
+            .unwrap()
+            .visual_properties
+            .unwrap();
+        assert_eq!(cur_after_none.viewport_size, Size::new(160, 120));
+        assert_eq!(cur_after_none.local_surface_id.parent_sequence_number, 2);
+        assert!(cur_after_none.throttled);
+        assert!(cur_after_none.scrolling_disabled);
+        let _ = cur_rx.drain_browser_messages_for_testing();
+        let _ = spec_rx.drain_browser_messages_for_testing();
+
+        // 5. Top-level DSF change in `WebContents::resize` updates the main
+        //    local root and unpromoted `speculative`, but does NOT dual-write
+        //    the promoted `current` child (which receives DSF top-down from parent).
+        let _ = hosts
+            .host(&parent_host.site_instance)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        contents.resize(Size::new(800, 600), 2.0);
+        assert!(
+            cur_rx.drain_browser_messages_for_testing().is_empty(),
+            "DSF change must cascade from parent instead of dual-writing current"
+        );
+        assert_eq!(
+            contents
+                .frame_tree
+                .host(child)
+                .unwrap()
+                .visual_properties
+                .unwrap()
+                .local_surface_id
+                .parent_sequence_number,
+            2
+        );
+        let spec_dsf_msgs = spec_rx.drain_browser_messages_for_testing();
+        assert_eq!(spec_dsf_msgs.len(), 1);
+        let RendererMsg::UpdateVisualProperties(spec_dsf_vp) = &spec_dsf_msgs[0].1 else {
+            panic!("expected UpdateVisualProperties for speculative on DSF change");
+        };
+        assert_eq!(spec_dsf_vp.device_scale_factor, 2.0);
+        assert_eq!(spec_dsf_vp.local_surface_id.embed_token, tok_spec);
 
         contents.shutdown(&mut hosts);
     }

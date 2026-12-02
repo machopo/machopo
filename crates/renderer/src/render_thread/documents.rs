@@ -265,6 +265,7 @@ pub(super) fn update_lifecycle_and_layers(
     overlay_agent: &super::overlay_agent::OverlayAgent,
     css_agent: &super::css_agent::CssAgent,
     frames: Option<&[super::dom_agent::DomFrame]>,
+    sync_remote_visuals: bool,
 ) {
     let lifecycle = trace_event::trace_event!("WebFrameWidgetImpl::UpdateLifecycle");
     // What the canvases shown recorded, onto their bitmaps.
@@ -272,7 +273,7 @@ pub(super) fn update_lifecycle_and_layers(
         frame.flush_shown_canvases(dom)
     });
     frame.widget.rendered_tree_version = dom.read(|cx| cx.tree_version());
-    let output = frame.update_all_lifecycle_phases(dom);
+    let output = frame.update_all_lifecycle_phases(dom, sync_remote_visuals);
     drop(lifecycle);
     // The pseudo-elements that came and went, for DevTools' `DOM`; the
     // node its Computed pane follows, if its style changed, and the sheets,
@@ -320,6 +321,26 @@ pub(super) fn update_lifecycle_and_layers(
     host.set_document_id(view.document_id());
     host.set_viewport_scroll_node(view.viewport_scroll_node());
     drop(update_layers);
+}
+
+/// Converts a local root's physical `viewport_intersection` and `throttled`
+/// status from [`VisualProperties`] into its CSS-pixel visible slice.
+fn parent_viewport_intersection_css(
+    props: &protocol::renderer::VisualProperties,
+) -> Option<gfx::RectF> {
+    if props.throttled {
+        Some(gfx::RectF::default())
+    } else {
+        props.viewport_intersection.map(|phys| {
+            let dsf = props.device_scale_factor.max(f32::EPSILON);
+            gfx::RectF::new(
+                phys.x / dsf,
+                phys.y / dsf,
+                phys.width / dsf,
+                phys.height / dsf,
+            )
+        })
+    }
 }
 
 /// Computes the gutter fill color for a local root's
@@ -975,9 +996,17 @@ impl ActiveRoot<'_> {
         }) else {
             return;
         };
-        self.root.last_sent_child_visuals.remove(&remote);
+        self.forget_remote_frame(remote);
         self.root.frames_changed = true;
         self.request_main_frame();
+    }
+
+    /// Removes tracked remote-frame visual sync and debounce state for `remote`
+    /// from this local root's [`FrameView`]. Returns whether any state was
+    /// removed.
+    pub(super) fn forget_remote_frame(&mut self, remote: protocol::RemoteFrameToken) -> bool {
+        engine_frame(self.engine, self.root.root_frame)
+            .is_some_and(|(_, frame)| frame.view.forget_remote_frame(remote))
     }
 
     /// Whether the renderer has what it keeps of `frame`'s document, as
@@ -3553,12 +3582,17 @@ impl ActiveRoot<'_> {
             .zip(self.root.root_frame)
             .map(|(engine, root)| engine.remote_frames_of_local_root(root))
             .unwrap_or_default();
+        let parent_intersection_css =
+            parent_viewport_intersection_css(&self.root.visual_properties);
         let (Some((dom, frame)), Some(next)) = (
             engine_frame(self.engine, self.root.root_frame),
             self.root.render_frames.top_document_mut(),
         ) else {
             return false;
         };
+        frame
+            .view
+            .set_parent_viewport_intersection(parent_intersection_css);
         frame.view.sync_remote_frames(&remote_attachments);
         (next.rendered_version, next.rendered_canvas_draws) =
             dom.read(|cx| (cx.tree_version(), cx.canvas_draws_version()));
@@ -3568,7 +3602,25 @@ impl ActiveRoot<'_> {
             &self.root.overlay_agent,
             &self.root.css_agent,
             frames.as_deref(),
+            true,
         );
+        // Send parent-allocated `SynchronizeChildVisualProperties` updates
+        // produced between `PrePaint` and `Paint` before `commit()` so the
+        // browser forwards `UpdateVisualProperties` to child renderers while
+        // the parent's compositor prepares Frame #1.
+        for update in frame.view.take_pending_child_visual_sync() {
+            let _ = self
+                .root
+                .to_browser
+                .send(RendererHostMsg::SynchronizeChildVisualProperties {
+                    remote: update.remote,
+                    size: update.size,
+                    viewport_intersection: update.viewport_intersection,
+                    visible: update.visible,
+                    scrolling_disabled: update.scrolling_disabled,
+                    local_surface_id: update.local_surface_id,
+                });
+        }
         // A caret that came or moved shows, then blinks from there.
         if frame.view.take_caret_moved() {
             self.root.next_caret_blink = self
@@ -3643,7 +3695,6 @@ impl ActiveRoot<'_> {
         // them in `RunPostLifecycleSteps`), the entries queued now, the
         // task that delivers them run between tasks.
         self.update_intersections();
-        self.synchronize_child_visual_properties();
         self.recompute_under_mouse();
         // What the layout scrolled into view (a fragment, an automated
         // check's element).
@@ -3759,12 +3810,11 @@ impl ActiveRoot<'_> {
         self.update_intersections();
     }
 
-    /// Computes content-box geometry and visible intersection slices for all
-    /// attached remote child `<iframe>`s in this local root and sends
-    /// `RendererHostMsg::SynchronizeChildVisualProperties` for each child whose
-    /// geometry, visibility, viewport-entry state, or scroll intersection
-    /// shifted past the debounce threshold (`blink::RemoteFrameView::
-    /// PropagateFrameRects`).
+    /// Propagates visible intersection slices and throttling state for all
+    /// attached remote child `<iframe>`s on non-lifecycle paths (such as
+    /// receiving a parent `UpdateVisualProperties` intersection/throttled
+    /// change while paused, or `SwapLocalToRemote`). Never advances parent-side
+    /// `LocalSurfaceId` allocators (`local_surface_id: None`).
     pub(super) fn synchronize_child_visual_properties(&mut self) {
         let remotes = self
             .engine
@@ -3772,84 +3822,27 @@ impl ActiveRoot<'_> {
             .zip(self.root.root_frame)
             .map(|(engine, root)| engine.remote_frames_of_local_root(root))
             .unwrap_or_default();
-        self.root
-            .last_sent_child_visuals
-            .retain(|token, _| remotes.iter().any(|rf| rf.token == *token));
-        if remotes.is_empty() {
-            return;
-        }
-        let parent_intersection_css = if self.root.visual_properties.throttled {
-            Some(gfx::RectF::default())
-        } else {
-            self.root
-                .visual_properties
-                .viewport_intersection
-                .map(|phys| {
-                    let dsf = self
-                        .root
-                        .visual_properties
-                        .device_scale_factor
-                        .max(f32::EPSILON);
-                    gfx::RectF::new(
-                        phys.x / dsf,
-                        phys.y / dsf,
-                        phys.width / dsf,
-                        phys.height / dsf,
-                    )
-                })
-        };
-        let owners: Vec<dom::NodeId> = remotes.iter().map(|rf| rf.owner).collect();
+        let parent_intersection_css =
+            parent_viewport_intersection_css(&self.root.visual_properties);
         let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
-        let scrolling_disabled_flags: Vec<bool> = dom.read(|cx| {
-            owners
-                .iter()
-                .map(|&owner| {
-                    cx.node_by_id(owner).is_some_and(|iframe| {
-                        cx.attribute_value_ns(iframe, None, "scrolling")
-                            .is_some_and(|value| {
-                                crate::frame_view::scrolling_off(&value.borrow().to_str())
-                            })
-                    })
-                })
-                .collect()
-        });
-        let Some(geometries) = frame
-            .view
-            .remote_frame_geometries(parent_intersection_css, &owners)
-        else {
-            return;
-        };
-        for ((attachment, geom), scrolling_disabled) in
-            remotes.iter().zip(geometries).zip(scrolling_disabled_flags)
+        for update in
+            frame
+                .view
+                .propagate_remote_frame_intersections(dom, &remotes, parent_intersection_css)
         {
-            let now = super::SentChildVisualProperties {
-                size: geom.size,
-                viewport_intersection: geom.viewport_intersection,
-                visible: geom.visible,
-                scrolling_disabled,
-            };
-            let last = self
+            let _ = self
                 .root
-                .last_sent_child_visuals
-                .get(&attachment.token)
-                .copied();
-            if super::should_send_child_visual_properties(last, now) {
-                self.root
-                    .last_sent_child_visuals
-                    .insert(attachment.token, now);
-                let _ =
-                    self.root
-                        .to_browser
-                        .send(RendererHostMsg::SynchronizeChildVisualProperties {
-                            remote: attachment.token,
-                            size: now.size,
-                            viewport_intersection: now.viewport_intersection,
-                            visible: now.visible,
-                            scrolling_disabled: now.scrolling_disabled,
-                        });
-            }
+                .to_browser
+                .send(RendererHostMsg::SynchronizeChildVisualProperties {
+                    remote: update.remote,
+                    size: update.size,
+                    viewport_intersection: update.viewport_intersection,
+                    visible: update.visible,
+                    scrolling_disabled: update.scrolling_disabled,
+                    local_surface_id: update.local_surface_id,
+                });
         }
     }
 

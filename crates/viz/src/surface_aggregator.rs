@@ -83,6 +83,13 @@ struct SinkSurfaces {
     active: VecDeque<Surface>,
     /// At most one frame waiting on `activation_dependencies`.
     pending: Option<PendingSurface>,
+    /// Child `LocalSurfaceId`s whose activation deadline already expired on
+    /// this embedder sink under its current `EmbedToken`. Subsequent frames
+    /// from the embedder (e.g. compositor scrolls or animations) citing the
+    /// same or older child `LocalSurfaceId` skip waiting instead of re-stalling
+    /// every 4 frames, while a newer resize (`seq + 1`) or fresh token gets a
+    /// full deadline again.
+    expired_dependencies: HashMap<FrameSinkId, LocalSurfaceId>,
 }
 
 impl SinkSurfaces {
@@ -124,6 +131,20 @@ impl SurfaceManager {
             return Vec::new();
         }
         let deadline = frame.metadata.deadline_in_frames;
+        let same_embedder_token = self
+            .surfaces
+            .get(&sink)
+            .and_then(|entry| entry.active.back())
+            .is_some_and(|active| {
+                active.local_surface_id.embed_token == local_surface_id.embed_token
+            });
+        let expired_deps = same_embedder_token
+            .then(|| {
+                self.surfaces
+                    .get(&sink)
+                    .map(|entry| &entry.expired_dependencies)
+            })
+            .flatten();
         let unsatisfied: Vec<SurfaceId> = if deadline == 0 {
             Vec::new()
         } else {
@@ -136,6 +157,11 @@ impl SurfaceManager {
                     dep.frame_sink_id != sink
                         && self.allows_embed(sink, dep.frame_sink_id)
                         && !self.is_dependency_satisfied(*dep)
+                        && !expired_deps
+                            .and_then(|deps| deps.get(&dep.frame_sink_id))
+                            .is_some_and(|expired| {
+                                expired.is_same_or_newer_than(&dep.local_surface_id)
+                            })
                 })
                 .collect()
         };
@@ -204,6 +230,7 @@ impl SurfaceManager {
                 .filter(|&prev_tok| prev_tok != lsid.embed_token);
             if replaced_token.is_some() {
                 entry.active.clear();
+                entry.expired_dependencies.clear();
             }
             if entry
                 .active
@@ -226,6 +253,12 @@ impl SurfaceManager {
             });
             let mut unblocked = Vec::new();
             for (&other_sink, other) in &mut self.surfaces {
+                if let Some(expired) = other.expired_dependencies.get(&sink)
+                    && (lsid.is_same_or_newer_than(expired)
+                        || replaced_token == Some(expired.embed_token))
+                {
+                    other.expired_dependencies.remove(&sink);
+                }
                 let Some(pending) = &mut other.pending else {
                     continue;
                 };
@@ -274,6 +307,19 @@ impl SurfaceManager {
             if let Some(entry) = self.surfaces.get_mut(&sink)
                 && let Some(pending) = entry.pending.take()
             {
+                for dep in &pending.dependencies {
+                    entry
+                        .expired_dependencies
+                        .entry(dep.frame_sink_id)
+                        .and_modify(|prev| {
+                            if dep.local_surface_id.embed_token != prev.embed_token
+                                || dep.local_surface_id.is_same_or_newer_than(prev)
+                            {
+                                *prev = dep.local_surface_id;
+                            }
+                        })
+                        .or_insert(dep.local_surface_id);
+                }
                 to_activate.push((sink, pending.surface));
             }
         }
@@ -321,16 +367,19 @@ impl SurfaceManager {
         } else {
             false
         };
-        let activated = if let Some(entry) = self.surfaces.get_mut(&parent)
-            && let Some(pending) = &mut entry.pending
-        {
-            pending
-                .dependencies
-                .retain(|dep| dep.frame_sink_id != child);
-            if pending.dependencies.is_empty()
-                && let Some(pending) = entry.pending.take()
-            {
-                self.activate_queue(vec![(parent, pending.surface)])
+        let activated = if let Some(entry) = self.surfaces.get_mut(&parent) {
+            entry.expired_dependencies.remove(&child);
+            if let Some(pending) = &mut entry.pending {
+                pending
+                    .dependencies
+                    .retain(|dep| dep.frame_sink_id != child);
+                if pending.dependencies.is_empty()
+                    && let Some(pending) = entry.pending.take()
+                {
+                    self.activate_queue(vec![(parent, pending.surface)])
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             }
@@ -440,6 +489,7 @@ impl SurfaceManager {
         });
         let mut unblocked = Vec::new();
         for (&other_sink, entry) in &mut self.surfaces {
+            entry.expired_dependencies.remove(&sink);
             let Some(pending) = &mut entry.pending else {
                 continue;
             };
@@ -3239,5 +3289,95 @@ mod tests {
             assert_eq!(*agg.images[&tex_ids[0]].downcast_ref::<u32>().unwrap(), 101);
             assert_eq!(*agg.images[&tex_ids[1]].downcast_ref::<u32>().unwrap(), 202);
         }
+    }
+
+    #[test]
+    fn expired_dependency_does_not_re_stall_subsequent_frames_until_newer_sequence() {
+        const CHILD: FrameSinkId = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let mut manager = SurfaceManager::default();
+        manager.register_hierarchy(TAB, CHILD);
+
+        let dep_frame = |token: u64, deps: Vec<SurfaceId>, deadline: u32| {
+            let mut f = frame(vec![], vec![], Color::WHITE);
+            f.metadata.frame_token = token;
+            f.metadata.activation_dependencies = deps;
+            f.metadata.deadline_in_frames = deadline;
+            f
+        };
+
+        // Initial active surfaces for both child and parent.
+        assert_eq!(
+            manager
+                .submit(
+                    CHILD,
+                    lsid(1, 0x22),
+                    dep_frame(1, vec![], 0),
+                    HashMap::new()
+                )
+                .len(),
+            1
+        );
+        assert_eq!(
+            manager
+                .submit(TAB, lsid(1, 0x11), dep_frame(2, vec![], 0), HashMap::new())
+                .len(),
+            1
+        );
+
+        // Parent waits on hung CHILD(2) for 4 ticks, then force-activates.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(1, 0x11),
+                    dep_frame(3, vec![sid(CHILD, 2, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        for _ in 0..3 {
+            assert!(manager.tick_deadlines().is_empty());
+        }
+        let expired = manager.tick_deadlines();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].frame_token, 3);
+
+        // Subsequent animated/scrolled parent frames still citing hung CHILD(2)
+        // activate immediately in 0 frames instead of re-stalling for 4 ticks.
+        let anim = manager.submit(
+            TAB,
+            lsid(1, 0x11),
+            dep_frame(4, vec![sid(CHILD, 2, 0x22)], 4),
+            HashMap::new(),
+        );
+        assert_eq!(anim.len(), 1);
+        assert_eq!(anim[0].frame_token, 4);
+        assert!(!manager.has_pending_surfaces());
+
+        // A newer resize dependency CHILD(3) is NOT expired and waits 4 ticks.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(1, 0x11),
+                    dep_frame(5, vec![sid(CHILD, 3, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(manager.has_pending_surfaces());
+        let activated = manager.submit(
+            CHILD,
+            lsid(3, 0x22),
+            dep_frame(6, vec![], 0),
+            HashMap::new(),
+        );
+        assert_eq!(activated.len(), 2);
+        assert_eq!(activated[0].sink, CHILD);
+        assert_eq!(activated[1].sink, TAB);
+        assert_eq!(activated[1].frame_token, 5);
     }
 }

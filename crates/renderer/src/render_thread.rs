@@ -647,53 +647,10 @@ struct LocalRootWidget {
     network_agent: Rc<network_agent::NetworkAgent>,
     log_agent: Rc<log_agent::LogAgent>,
     root_frame: Option<dom_api::FrameId>,
-    /// Last visual geometry reported to the browser for each attached remote
-    /// child `<iframe>` in this local root (for scroll-threshold debouncing).
-    last_sent_child_visuals: std::collections::HashMap<RemoteFrameToken, SentChildVisualProperties>,
 }
 
-/// Snapshot of the last `SynchronizeChildVisualProperties` sent to the browser
-/// for one attached remote `<iframe>`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct SentChildVisualProperties {
-    pub(super) size: gfx::SizeF,
-    pub(super) viewport_intersection: RectF,
-    pub(super) visible: bool,
-    pub(super) scrolling_disabled: bool,
-}
-
-/// Pure-scroll shift threshold (half of the compositor's 256 CSS px prepaint
-/// margin) before re-sending `SynchronizeChildVisualProperties`.
-const SCROLL_INTERSECTION_THRESHOLD_CSS: f32 = 128.0;
-
-pub(super) fn should_send_child_visual_properties(
-    last: Option<SentChildVisualProperties>,
-    now: SentChildVisualProperties,
-) -> bool {
-    let Some(prev) = last else {
-        return true;
-    };
-    if prev.size != now.size
-        || prev.visible != now.visible
-        || prev.scrolling_disabled != now.scrolling_disabled
-    {
-        return true;
-    }
-    let prev_empty = prev.viewport_intersection.is_empty();
-    let now_empty = now.viewport_intersection.is_empty();
-    if prev_empty != now_empty {
-        return true;
-    }
-    if now_empty {
-        return false;
-    }
-    let p = prev.viewport_intersection;
-    let n = now.viewport_intersection;
-    (n.x - p.x).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
-        || (n.y - p.y).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
-        || (n.right() - p.right()).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
-        || (n.bottom() - p.bottom()).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
-}
+#[cfg(test)]
+use crate::frame_view::{SentChildVisualProperties, should_send_child_visual_properties};
 
 /// Short-lived static split borrow of one [`LocalRootWidget`], its
 /// [`PageState`], the process-wide `engine`, and [`ThreadState`].
@@ -1388,7 +1345,6 @@ impl RenderThread {
             network_agent,
             log_agent,
             root_frame: None,
-            last_sent_child_visuals: std::collections::HashMap::new(),
         });
 
         if self.engine.is_some() {
@@ -1623,7 +1579,6 @@ impl RenderThread {
                 network_agent: opened.network_agent,
                 log_agent: opened.log_agent,
                 root_frame: Some(root_frame),
-                last_sent_child_visuals: std::collections::HashMap::new(),
             });
 
             if let Some(mut active) = self.active_root(opened.local_root) {
@@ -1856,12 +1811,7 @@ impl RenderThread {
             if engine.delete_remote_frame(remote) {
                 self.for_each_root(|active| {
                     active.forget_gone_frames();
-                    if active
-                        .root
-                        .last_sent_child_visuals
-                        .remove(&remote)
-                        .is_some()
-                    {
+                    if active.forget_remote_frame(remote) {
                         active.request_main_frame();
                     }
                 });

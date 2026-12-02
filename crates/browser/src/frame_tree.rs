@@ -114,18 +114,30 @@ impl FrameHost {
 
     #[cfg(test)]
     pub(crate) fn detached_for_testing(renderer_id: u64, local_token: LocalFrameToken) -> Self {
-        Self {
-            site_instance: SiteInstance::for_testing(RendererId(renderer_id)),
-            handle: RendererHandle::detached_for_testing(renderer_id, local_token),
-            local_token,
-            local_root: local_token,
-            frame_sink_id: Some(FrameSinkId {
-                client_id: 1,
-                sink_id: 1,
-            }),
-            visual_properties: None,
-            crashed: false,
-        }
+        Self::channel_for_testing(renderer_id, local_token).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_for_testing(
+        renderer_id: u64,
+        local_token: LocalFrameToken,
+    ) -> (Self, renderer::RendererReceiver) {
+        let (handle, receiver) = RendererHandle::channel_for_testing(renderer_id, local_token);
+        (
+            Self {
+                site_instance: SiteInstance::for_testing(RendererId(renderer_id)),
+                handle,
+                local_token,
+                local_root: local_token,
+                frame_sink_id: Some(FrameSinkId {
+                    client_id: 1,
+                    sink_id: 1,
+                }),
+                visual_properties: None,
+                crashed: false,
+            },
+            receiver,
+        )
     }
 }
 

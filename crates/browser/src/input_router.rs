@@ -402,7 +402,19 @@ impl InputRouter {
                     let tab_to_sub = self
                         .hit_test
                         .transform_to_target(main_sink, sub_target.frame_sink_id)
-                        .unwrap_or(sub_target.tab_css_to_target_css);
+                        .unwrap_or_else(|| {
+                            let tab_to_child = fallback_tab_to_child(
+                                ask.queried_tab_to_target,
+                                ask.queried_point,
+                                point,
+                            );
+                            let combined = sub_target.tab_css_to_target_css.then(&tab_to_child);
+                            if combined.0.iter().all(|v| v.is_finite()) {
+                                combined
+                            } else {
+                                sub_target.tab_css_to_target_css
+                            }
+                        });
                     if sub_target.ask
                         && ask.hops < MAX_ASK_HOPS
                         && let Some(next_root) = host.local_root_for_sink(sub_target.frame_sink_id)
@@ -434,7 +446,13 @@ impl InputRouter {
                 } else {
                     let tab_to_child = child_sink
                         .and_then(|sink| self.hit_test.transform_to_target(main_sink, sink))
-                        .unwrap_or(Transform::IDENTITY);
+                        .unwrap_or_else(|| {
+                            fallback_tab_to_child(
+                                ask.queried_tab_to_target,
+                                ask.queried_point,
+                                point,
+                            )
+                        });
                     self.dispatch_ask_head(host, &mut ask.events, child_root, point, tab_to_child);
                 }
                 self.replay_queued(host, ask.events, now);
@@ -987,6 +1005,29 @@ fn sanitize_bubbled_remaining(remaining: PointF, budget: PointF) -> Option<Point
     (clean.x.abs() > SCROLL_EPSILON || clean.y.abs() > SCROLL_EPSILON).then_some(clean)
 }
 
+/// Estimates `tab_css -> child_css` from an `ASK` hop's queried point
+/// (`queried_root` CSS px) and returned child point (`child_root` CSS px) when
+/// `child_root`'s frame sink is not yet present in Viz's aggregated hit-test
+/// snapshot. Exact for pure-translation embeds and exact at the queried point
+/// for arbitrary transforms, so a `MouseDown` followed by `MouseUp` before Viz
+/// draws the child still delivers `MouseUp` to `child_point`.
+fn fallback_tab_to_child(
+    queried_tab_to_target: Transform,
+    queried_point: PointF,
+    child_point: PointF,
+) -> Transform {
+    let offset = Transform::translate(
+        child_point.x - queried_point.x,
+        child_point.y - queried_point.y,
+    );
+    let combined = offset.then(&queried_tab_to_target);
+    if combined.0.iter().all(|v| v.is_finite()) {
+        combined
+    } else {
+        Transform::IDENTITY
+    }
+}
+
 fn event_point(event: &InputEvent) -> Option<PointF> {
     match *event {
         InputEvent::MouseMove { x, y, .. }
@@ -1380,6 +1421,118 @@ mod tests {
         assert_eq!(
             host.sent_input,
             vec![(ROOT_B, InputEvent::mouse_move(20.0, 25.0))]
+        );
+    }
+
+    #[test]
+    fn mouse_capture_preserves_ask_offset_before_child_is_in_hit_test() {
+        let only_a = Arc::from([region(
+            SINK_A,
+            HitTestFlags::MINE,
+            RectF::new(0.0, 0.0, 400.0, 300.0),
+            Transform::IDENTITY,
+            0,
+        )]);
+        let t0 = Instant::now();
+
+        // Single hop: B is shown but not yet in Viz's hit-test snapshot.
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        host.shown = vec![ROOT_B];
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(only_a);
+
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_down(50.0, 70.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        let [(ROOT_A, req_id, at)] = host.sent_hit_tests[..] else {
+            panic!("expected HitTestAt to A: {:?}", host.sent_hit_tests);
+        };
+        assert_eq!(at, PointF::new(50.0, 70.0));
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            req_id,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: PointF::new(50.0, 20.0),
+            },
+            t0,
+        );
+        // Drag and release while Viz still has no entry for B: mouse capture
+        // must reuse the inferred offset instead of falling back to identity.
+        router.forward_input_event(&mut host, InputEvent::mouse_move(60.0, 80.0), t0);
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_up(50.0, 70.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![
+                (
+                    ROOT_B,
+                    InputEvent::mouse_down(50.0, 20.0, MouseButton::Left, Modifiers::NONE)
+                ),
+                (ROOT_B, InputEvent::mouse_move(60.0, 30.0)),
+                (
+                    ROOT_B,
+                    InputEvent::mouse_up(50.0, 20.0, MouseButton::Left, Modifiers::NONE)
+                ),
+            ]
+        );
+
+        // Multi-hop: A -> B is in Viz's hit-test snapshot at (50, 40), while
+        // B's child C is not yet in the snapshot. Composing the inferred B->C
+        // offset with A->B's transform keeps C's captured MouseUp exact.
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_root(ROOT_C, SINK_C);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        host.add_remote(ROOT_B, REMOTE_C, ROOT_C);
+        host.shown = vec![ROOT_B, ROOT_C];
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE));
+
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_down(90.0, 100.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        let [(ROOT_B, req_id, at)] = host.sent_hit_tests[..] else {
+            panic!("expected HitTestAt to B: {:?}", host.sent_hit_tests);
+        };
+        assert_eq!(at, PointF::new(40.0, 60.0));
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_B,
+            req_id,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_C,
+                point: PointF::new(10.0, 20.0),
+            },
+            t0,
+        );
+        router.forward_input_event(
+            &mut host,
+            InputEvent::mouse_up(90.0, 100.0, MouseButton::Left, Modifiers::NONE),
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![
+                (
+                    ROOT_C,
+                    InputEvent::mouse_down(10.0, 20.0, MouseButton::Left, Modifiers::NONE)
+                ),
+                (
+                    ROOT_C,
+                    InputEvent::mouse_up(10.0, 20.0, MouseButton::Left, Modifiers::NONE)
+                ),
+            ]
         );
     }
 

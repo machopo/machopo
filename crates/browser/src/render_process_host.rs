@@ -474,15 +474,26 @@ impl RendererHandle {
 
     #[cfg(test)]
     pub(crate) fn detached_for_testing(renderer_id: u64, local_root: LocalFrameToken) -> Self {
-        let (to_renderer, to_compositor, _from_browser) = renderer::channel();
-        Self {
-            local_root,
-            renderer_id,
-            to_renderer,
-            to_compositor,
-            file_access: Arc::new(AtomicBool::new(false)),
-            devtools_commanded: Arc::new(AtomicBool::new(false)),
-        }
+        Self::channel_for_testing(renderer_id, local_root).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_for_testing(
+        renderer_id: u64,
+        local_root: LocalFrameToken,
+    ) -> (Self, renderer::RendererReceiver) {
+        let (to_renderer, to_compositor, from_browser) = renderer::channel();
+        (
+            Self {
+                local_root,
+                renderer_id,
+                to_renderer,
+                to_compositor,
+                file_access: Arc::new(AtomicBool::new(false)),
+                devtools_commanded: Arc::new(AtomicBool::new(false)),
+            },
+            from_browser,
+        )
     }
 
     /// Asks the renderer process to shut down without waiting (whole-browser
@@ -1313,6 +1324,17 @@ impl RenderProcessHost {
         self.detached
             .as_ref()
             .and_then(|(_, receiver)| receiver.reply_for_testing(request_id))
+    }
+
+    /// Drains queued browser -> renderer messages on a detached renderer.
+    #[cfg(test)]
+    pub(crate) fn drain_detached_messages_for_testing(
+        &self,
+    ) -> Vec<(Option<LocalFrameToken>, RendererMsg)> {
+        self.detached
+            .as_ref()
+            .map(|(_, receiver)| receiver.drain_browser_messages_for_testing())
+            .unwrap_or_default()
     }
 
     /// The channel of a renderer with nothing at the other end is over,

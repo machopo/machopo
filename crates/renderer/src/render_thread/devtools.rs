@@ -971,6 +971,7 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
                     &view.overlay_agent,
                     &view.css_agent,
                     None,
+                    false,
                 );
                 let widget = &mut frame.widget;
                 let mut promises = std::mem::take(&mut widget.pending_input_acks);

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<!-- Cross-site b.test child page embedded by oopif-resize-parent.html:
+     fills its viewport with a distinct solid canvas color and inner border,
+     reporting its observed viewport dimensions back to its parent on load and
+     on every resize. -->
+<title>oopif resize child</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1b5e20;
+    color: #ffffff;
+    font: 600 18px/1.3 sans-serif;
+    box-sizing: border-box;
+    border: 4px solid #81c784;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+</style>
+<div id="badge">init</div>
+<script>
+  const badge = document.getElementById("badge");
+  const report = () => {
+    const label = window.innerWidth + "x" + window.innerHeight;
+    badge.textContent = label;
+    parent.postMessage({ type: "child-size", size: label }, "*");
+  };
+  new ResizeObserver(report).observe(document.documentElement);
+  report();
+</script>

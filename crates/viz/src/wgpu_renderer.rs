@@ -834,6 +834,22 @@ impl WgpuRenderer {
     }
 }
 
+/// Records a new physical surface size and marks the swap chain for deferred
+/// reconfiguration on the next actual draw, coalescing queued or deferred
+/// resizes into a single `surface.configure()` call (Chromium's
+/// `SkiaOutputSurfaceImplOnGpu::Reshape`).
+fn apply_surface_resize(
+    config: &mut wgpu::SurfaceConfiguration,
+    needs_reconfigure: &mut bool,
+    size: Size,
+) {
+    if config.width != size.width || config.height != size.height {
+        config.width = size.width;
+        config.height = size.height;
+        *needs_reconfigure = true;
+    }
+}
+
 impl DirectRenderer for WgpuRenderer {
     fn resize(&mut self, size: Size) {
         if size.is_empty() || self.failed {
@@ -845,14 +861,11 @@ impl DirectRenderer for WgpuRenderer {
         )]
         let output = self.output.as_mut().expect("an output");
         match output {
-            Output::Surface { config, .. } => {
-                config.width = size.width;
-                config.height = size.height;
-                // A lost device's next one is configured for it.
-                if !self.context.is_lost() {
-                    self.reconfigure();
-                }
-            }
+            Output::Surface {
+                config,
+                needs_reconfigure,
+                ..
+            } => apply_surface_resize(config, needs_reconfigure, size),
             Output::Offscreen { texture } => {
                 if Size::new(texture.width(), texture.height()) != size {
                     self.output = Some(Output::offscreen(&self.context, size));
@@ -1963,6 +1976,33 @@ mod tests {
             pass_texture_size(Size::new(99, 100), 100),
             Size::new(100, 100)
         );
+    }
+
+    /// Surface resizes update the target dimensions and coalesce swap-chain
+    /// reconfiguration onto `needs_reconfigure` instead of reconfiguring
+    /// redundantly on identical or queued sizes.
+    #[test]
+    fn surface_resize_defers_reconfigure_until_draw() {
+        let mut config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            width: 800,
+            height: 600,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: Vec::new(),
+            color_space: Default::default(),
+        };
+        let mut needs_reconfigure = false;
+        apply_surface_resize(&mut config, &mut needs_reconfigure, Size::new(800, 600));
+        assert!(!needs_reconfigure, "unchanged size must not reconfigure");
+        apply_surface_resize(&mut config, &mut needs_reconfigure, Size::new(1024, 768));
+        assert!(needs_reconfigure, "size change must mark needs_reconfigure");
+        assert_eq!((config.width, config.height), (1024, 768));
+        apply_surface_resize(&mut config, &mut needs_reconfigure, Size::new(1200, 800));
+        assert!(needs_reconfigure, "queued resize keeps needs_reconfigure");
+        assert_eq!((config.width, config.height), (1200, 800));
     }
 }
 

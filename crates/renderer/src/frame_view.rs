@@ -148,16 +148,125 @@ pub(crate) struct FrameView {
     /// Attached out-of-process `<iframe>` visual states for this local root,
     /// keyed by owner `<iframe>` element.
     remote_frames: HashMap<NodeId, RemoteFramePaintState>,
+    /// Latest attached remote frames supplied by the engine via
+    /// [`Self::sync_remote_frames`], preserved for `PrePaint -> Paint`
+    /// parent-side `LocalSurfaceId` allocation.
+    remote_attachments: Vec<dom_api::RemoteFrameAttachment>,
+    /// Parent-side `ParentLocalSurfaceIdAllocator` state per attached remote
+    /// child `<iframe>`.
+    remote_visual_sync: HashMap<protocol::RemoteFrameToken, RemoteFrameVisualSync>,
+    /// Last visual geometry reported to the browser for each attached remote
+    /// child `<iframe>` (for scroll-threshold debouncing).
+    last_sent_child_visuals: HashMap<protocol::RemoteFrameToken, SentChildVisualProperties>,
+    /// Pending `SynchronizeChildVisualProperties` updates generated between
+    /// `PrePaint` and `Paint`, drained by the render thread before `commit()`.
+    pending_child_visual_sync: Vec<ChildVisualSyncUpdate>,
+    /// Visible slice of this local root in its own CSS viewport coordinates
+    /// (empty when throttled, `None` for a top-level main frame).
+    parent_viewport_intersection: Option<RectF>,
     /// Remote `<iframe>` elements whose `Layer::Surface` can swap to a new
-    /// [`protocol::viz::SurfaceId`] in place without repainting.
+    /// [`protocol::viz::SurfaceId`] or deadline in place without repainting.
     remote_surfaces_updated: Vec<NodeId>,
+}
+
+/// Active surface binding and activation deadline for an attached remote
+/// `<iframe>` inside [`FrameView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RemoteFrameSurfaceState {
+    surface_id: protocol::viz::SurfaceId,
+    deadline_in_frames: Option<u32>,
 }
 
 /// Visual state of an attached out-of-process `<iframe>` inside [`FrameView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteFramePaintState {
-    Live(Option<protocol::viz::SurfaceId>),
+    Live(Option<RemoteFrameSurfaceState>),
     Crashed,
+}
+
+/// Parent-side `LocalSurfaceId` allocation state for one attached remote child
+/// `<iframe>` (`blink::RemoteFrameView` + `viz::ParentLocalSurfaceIdAllocator`).
+struct RemoteFrameVisualSync {
+    frame_sink_id: protocol::viz::FrameSinkId,
+    allocator: protocol::viz::ParentLocalSurfaceIdAllocator,
+    allocated_geometry: Option<(gfx::Size, f32)>,
+    force_reallocate: bool,
+    deadline_in_frames: Option<u32>,
+}
+
+/// Snapshot of the last `SynchronizeChildVisualProperties` sent to the browser
+/// for one attached remote `<iframe>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SentChildVisualProperties {
+    pub(crate) size: SizeF,
+    pub(crate) viewport_intersection: RectF,
+    pub(crate) visible: bool,
+    pub(crate) scrolling_disabled: bool,
+}
+
+/// Pending `RendererHostMsg::SynchronizeChildVisualProperties` payload produced
+/// during `PrePaint -> Paint` or non-lifecycle intersection propagation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChildVisualSyncUpdate {
+    pub(crate) remote: protocol::RemoteFrameToken,
+    pub(crate) size: SizeF,
+    pub(crate) viewport_intersection: RectF,
+    pub(crate) visible: bool,
+    pub(crate) scrolling_disabled: bool,
+    pub(crate) local_surface_id: Option<protocol::viz::LocalSurfaceId>,
+}
+
+/// Pure-scroll shift threshold (half of the compositor's 256 CSS px prepaint
+/// margin) before re-sending `SynchronizeChildVisualProperties`.
+const SCROLL_INTERSECTION_THRESHOLD_CSS: f32 = 128.0;
+
+pub(crate) fn should_send_child_visual_properties(
+    last: Option<SentChildVisualProperties>,
+    now: SentChildVisualProperties,
+) -> bool {
+    let Some(prev) = last else {
+        return true;
+    };
+    if prev.size != now.size
+        || prev.visible != now.visible
+        || prev.scrolling_disabled != now.scrolling_disabled
+    {
+        return true;
+    }
+    let prev_empty = prev.viewport_intersection.is_empty();
+    let now_empty = now.viewport_intersection.is_empty();
+    if prev_empty != now_empty {
+        return true;
+    }
+    if now_empty {
+        return false;
+    }
+    let p = prev.viewport_intersection;
+    let n = now.viewport_intersection;
+    (n.x - p.x).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
+        || (n.y - p.y).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
+        || (n.right() - p.right()).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
+        || (n.bottom() - p.bottom()).abs() >= SCROLL_INTERSECTION_THRESHOLD_CSS
+}
+
+/// Snaps a remote child `<iframe>`'s CSS content-box size into physical pixels
+/// at `dsf`, matching the browser's `physical_subframe_geometry` rounding and
+/// `MAX_TEXTURE_SIZE` cap.
+pub(crate) fn snap_subframe_physical_size(css_size: SizeF, dsf: f32) -> gfx::Size {
+    let scale = if dsf.is_finite() && dsf > 0.0 {
+        dsf
+    } else {
+        1.0
+    };
+    let to_px = |css: f32| -> u32 {
+        if css.is_finite() && css > 0.0 {
+            base::numerics::clamp_round::<u32>(f64::from(css) * f64::from(scale))
+                .min(protocol::viz::MAX_TEXTURE_SIZE)
+        } else {
+            0
+        }
+    };
+    gfx::Size::new(to_px(css_size.width), to_px(css_size.height))
 }
 
 /// A frame's background images (`images`) and those of the frames below
@@ -363,6 +472,11 @@ impl FrameView {
             canvas_textures: Vec::new(),
             is_main_frame: true,
             remote_frames: HashMap::new(),
+            remote_attachments: Vec::new(),
+            remote_visual_sync: HashMap::new(),
+            last_sent_child_visuals: HashMap::new(),
+            pending_child_visual_sync: Vec::new(),
+            parent_viewport_intersection: None,
             remote_surfaces_updated: Vec::new(),
             caret: None,
             caret_shown: true,
@@ -388,19 +502,91 @@ impl FrameView {
         }
     }
 
+    /// Sets the visible slice of this local root in its own CSS viewport
+    /// coordinates (empty when throttled, `None` for a top-level main frame).
+    pub(crate) fn set_parent_viewport_intersection(&mut self, intersection: Option<RectF>) {
+        self.parent_viewport_intersection = intersection;
+    }
+
+    /// Removes all tracked remote-frame visual sync and debounce state for
+    /// `remote` (when detached or swapped back to local). Returns whether any
+    /// state was removed.
+    pub(crate) fn forget_remote_frame(&mut self, remote: protocol::RemoteFrameToken) -> bool {
+        let had_sent = self.last_sent_child_visuals.remove(&remote).is_some();
+        let had_sync = self.remote_visual_sync.remove(&remote).is_some();
+        let before = self.remote_attachments.len();
+        self.remote_attachments.retain(|rf| rf.token != remote);
+        had_sent || had_sync || self.remote_attachments.len() != before
+    }
+
+    /// Drains `SynchronizeChildVisualProperties` updates queued during the
+    /// `PrePaint -> Paint` step of [`Self::update_all_lifecycle_phases`].
+    pub(crate) fn take_pending_child_visual_sync(&mut self) -> Vec<ChildVisualSyncUpdate> {
+        std::mem::take(&mut self.pending_child_visual_sync)
+    }
+
     /// Synchronizes attached out-of-process `<iframe>` visual states for this
-    /// local root. When a live remote frame already has a `Layer::Surface` and
-    /// only its [`protocol::viz::SurfaceId`] changed, queues an in-place
-    /// layer swap without repainting; structural or live/crashed transitions
-    /// invalidate that `<iframe>` client for repaint.
+    /// local root. Preserves parent-allocated sequence numbers within the same
+    /// `(FrameSinkId, EmbedToken)` while resetting the allocator whenever the
+    /// browser swaps in a fresh `EmbedToken` or `FrameSinkId`. When a live
+    /// remote frame already has a `Layer::Surface` and only its surface state
+    /// changed, queues an in-place layer swap without repainting; structural or
+    /// live/crashed transitions invalidate that `<iframe>` client for repaint.
     pub(crate) fn sync_remote_frames(&mut self, attachments: &[dom_api::RemoteFrameAttachment]) {
+        self.remote_attachments.clear();
+        self.remote_attachments.extend_from_slice(attachments);
+        self.remote_visual_sync
+            .retain(|token, _| attachments.iter().any(|rf| rf.token == *token));
+        self.last_sent_child_visuals
+            .retain(|token, _| attachments.iter().any(|rf| rf.token == *token));
+
         let mut next: HashMap<NodeId, RemoteFramePaintState> =
             HashMap::with_capacity(attachments.len());
         for attachment in attachments {
             let state = if attachment.crashed {
+                self.remote_visual_sync.remove(&attachment.token);
                 RemoteFramePaintState::Crashed
+            } else if let Some(sid) = attachment.surface_id {
+                let effective = match self.remote_visual_sync.get_mut(&attachment.token) {
+                    Some(sync)
+                        if sync.frame_sink_id == sid.frame_sink_id
+                            && sync.allocator.current().embed_token
+                                == sid.local_surface_id.embed_token =>
+                    {
+                        let lsid = sync.allocator.update_from_parent(sid.local_surface_id);
+                        RemoteFrameSurfaceState {
+                            surface_id: protocol::viz::SurfaceId {
+                                frame_sink_id: sync.frame_sink_id,
+                                local_surface_id: lsid,
+                            },
+                            deadline_in_frames: sync.deadline_in_frames,
+                        }
+                    }
+                    _ => {
+                        let had_previous = self.remote_visual_sync.contains_key(&attachment.token);
+                        self.remote_visual_sync.insert(
+                            attachment.token,
+                            RemoteFrameVisualSync {
+                                frame_sink_id: sid.frame_sink_id,
+                                allocator:
+                                    protocol::viz::ParentLocalSurfaceIdAllocator::from_local_surface_id(
+                                        sid.local_surface_id,
+                                    ),
+                                allocated_geometry: None,
+                                force_reallocate: had_previous,
+                                deadline_in_frames: None,
+                            },
+                        );
+                        RemoteFrameSurfaceState {
+                            surface_id: sid,
+                            deadline_in_frames: None,
+                        }
+                    }
+                };
+                RemoteFramePaintState::Live(Some(effective))
             } else {
-                RemoteFramePaintState::Live(attachment.surface_id)
+                self.remote_visual_sync.remove(&attachment.token);
+                RemoteFramePaintState::Live(None)
             };
             next.insert(attachment.owner, state);
         }
@@ -415,7 +601,9 @@ impl FrameView {
                     Some(RemoteFramePaintState::Live(Some(_))),
                     RemoteFramePaintState::Live(Some(_)),
                 ) if !self.paint_dirty && self.compositor.remote_frame_layer(owner).is_some() => {
-                    self.remote_surfaces_updated.push(owner);
+                    if !self.remote_surfaces_updated.contains(&owner) {
+                        self.remote_surfaces_updated.push(owner);
+                    }
                 }
                 _ => {
                     invalidated.push(owner);
@@ -433,6 +621,166 @@ impl FrameView {
             self.paint_dirty = true;
             self.remote_surfaces_updated.clear();
         }
+    }
+
+    /// Runs between `update_pre_paint` and `paint` (`blink::RemoteFrameView::
+    /// PropagateFrameRects`): advances each attached remote `<iframe>`'s
+    /// parent-side `ParentLocalSurfaceIdAllocator` whenever physical size or
+    /// scale changed (or a fresh browser-minted token needs its initial
+    /// non-empty allocation), updates `remote_frames` so `paint` immediately
+    /// embeds the new `SurfaceRange` and `deadline_in_frames`, and queues
+    /// `SynchronizeChildVisualProperties` updates for the render thread to send
+    /// to the browser before `commit()`.
+    fn advance_remote_frame_visuals(&mut self, dom: &Dom) {
+        if self.remote_attachments.is_empty() {
+            return;
+        }
+        let owners: Vec<NodeId> = self.remote_attachments.iter().map(|rf| rf.owner).collect();
+        let scrolling_disabled_flags = read_scrolling_disabled(dom, &owners);
+        let Some(geometries) =
+            self.remote_frame_geometries(self.parent_viewport_intersection, &owners)
+        else {
+            return;
+        };
+        let scale = if self.device_scale_factor.is_finite() && self.device_scale_factor > 0.0 {
+            self.device_scale_factor
+        } else {
+            1.0
+        };
+        for ((attachment, geom), scrolling_disabled) in self
+            .remote_attachments
+            .iter()
+            .zip(geometries)
+            .zip(scrolling_disabled_flags)
+        {
+            let physical_size = snap_subframe_physical_size(geom.size, scale);
+            let physical_non_empty = physical_size.width > 0 && physical_size.height > 0;
+            let sync_deadline =
+                geom.visible && !geom.viewport_intersection.is_empty() && physical_non_empty;
+            let mut allocated_lsid = None;
+            if !attachment.crashed
+                && let Some(sync) = self.remote_visual_sync.get_mut(&attachment.token)
+            {
+                let current_seq = sync.allocator.current().parent_sequence_number;
+                let need_allocate = if sync.force_reallocate {
+                    true
+                } else {
+                    match sync.allocated_geometry {
+                        None => current_seq == 0 && physical_non_empty,
+                        Some((prev_size, prev_dsf)) => {
+                            prev_size != physical_size
+                                || prev_dsf != scale
+                                || (current_seq == 0 && physical_non_empty)
+                        }
+                    }
+                };
+                if need_allocate {
+                    let next_lsid = sync.allocator.generate_id();
+                    sync.allocated_geometry = Some((physical_size, scale));
+                    sync.force_reallocate = false;
+                    allocated_lsid = Some(next_lsid);
+                } else if sync.allocated_geometry.is_none() && current_seq > 0 {
+                    sync.allocated_geometry = Some((physical_size, scale));
+                }
+                let deadline = (sync_deadline
+                    && sync.allocator.current().parent_sequence_number > 0)
+                    .then_some(protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES);
+                sync.deadline_in_frames = deadline;
+                let new_state = RemoteFramePaintState::Live(Some(RemoteFrameSurfaceState {
+                    surface_id: protocol::viz::SurfaceId {
+                        frame_sink_id: sync.frame_sink_id,
+                        local_surface_id: sync.allocator.current(),
+                    },
+                    deadline_in_frames: deadline,
+                }));
+                if self.remote_frames.get(&attachment.owner).copied() != Some(new_state) {
+                    self.remote_frames.insert(attachment.owner, new_state);
+                    if !self.paint_dirty {
+                        if self
+                            .compositor
+                            .remote_frame_layer(attachment.owner)
+                            .is_some()
+                        {
+                            if !self.remote_surfaces_updated.contains(&attachment.owner) {
+                                self.remote_surfaces_updated.push(attachment.owner);
+                            }
+                        } else {
+                            self.paint_controller.invalidate([attachment.owner]);
+                            self.paint_dirty = true;
+                            self.remote_surfaces_updated.clear();
+                        }
+                    }
+                }
+            }
+            let now = SentChildVisualProperties {
+                size: geom.size,
+                viewport_intersection: geom.viewport_intersection,
+                visible: geom.visible,
+                scrolling_disabled,
+            };
+            let last = self.last_sent_child_visuals.get(&attachment.token).copied();
+            if allocated_lsid.is_some() || should_send_child_visual_properties(last, now) {
+                self.last_sent_child_visuals.insert(attachment.token, now);
+                self.pending_child_visual_sync.push(ChildVisualSyncUpdate {
+                    remote: attachment.token,
+                    size: now.size,
+                    viewport_intersection: now.viewport_intersection,
+                    visible: now.visible,
+                    scrolling_disabled: now.scrolling_disabled,
+                    local_surface_id: allocated_lsid,
+                });
+            }
+        }
+    }
+
+    /// Non-lifecycle intersection / throttling propagation (for example when
+    /// this subframe local root receives a new parent `viewport_intersection`
+    /// or becomes throttled without running `BeginMainFrame`). Never advances
+    /// parent-side `LocalSurfaceId` allocators (`local_surface_id: None`).
+    pub(crate) fn propagate_remote_frame_intersections(
+        &mut self,
+        dom: &Dom,
+        attachments: &[dom_api::RemoteFrameAttachment],
+        parent_viewport_intersection: Option<RectF>,
+    ) -> Vec<ChildVisualSyncUpdate> {
+        self.parent_viewport_intersection = parent_viewport_intersection;
+        self.last_sent_child_visuals
+            .retain(|token, _| attachments.iter().any(|rf| rf.token == *token));
+        if attachments.is_empty() {
+            return Vec::new();
+        }
+        let owners: Vec<NodeId> = attachments.iter().map(|rf| rf.owner).collect();
+        let scrolling_disabled_flags = read_scrolling_disabled(dom, &owners);
+        let Some(geometries) = self.remote_frame_geometries(parent_viewport_intersection, &owners)
+        else {
+            return Vec::new();
+        };
+        let mut updates = Vec::new();
+        for ((attachment, geom), scrolling_disabled) in attachments
+            .iter()
+            .zip(geometries)
+            .zip(scrolling_disabled_flags)
+        {
+            let now = SentChildVisualProperties {
+                size: geom.size,
+                viewport_intersection: geom.viewport_intersection,
+                visible: geom.visible,
+                scrolling_disabled,
+            };
+            let last = self.last_sent_child_visuals.get(&attachment.token).copied();
+            if should_send_child_visual_properties(last, now) {
+                self.last_sent_child_visuals.insert(attachment.token, now);
+                updates.push(ChildVisualSyncUpdate {
+                    remote: attachment.token,
+                    size: now.size,
+                    viewport_intersection: now.viewport_intersection,
+                    visible: now.visible,
+                    scrolling_disabled: now.scrolling_disabled,
+                    local_surface_id: None,
+                });
+            }
+        }
+        updates
     }
 
     /// Content-box geometry and visible intersection slice for each attached
@@ -644,6 +992,14 @@ impl FrameView {
     /// Style, layout, pre-paint and paint of the document, as each is due
     /// (Blink's `LocalFrameView::UpdateAllLifecyclePhases`): what the
     /// compositor gets. Style is written while `token` is lent whole.
+    /// When `sync_remote_visuals` is `true`, advances parent-side remote child
+    /// `LocalSurfaceId` allocators between `PrePaint` and `Paint` so the
+    /// painted `SurfaceLayer`s immediately reference the new `SurfaceRange`
+    /// and activation deadline in the same frame.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lifecycle phases take DOM, shared style/text/SVG state, viewport, scale, and remote-sync toggle"
+    )]
     pub(crate) fn update_all_lifecycle_phases(
         &mut self,
         dom: &mut Dom,
@@ -652,6 +1008,7 @@ impl FrameView {
         svg: &SvgImages,
         viewport: SizeF,
         device_scale_factor: f32,
+        sync_remote_visuals: bool,
     ) -> Arc<PaintOutput> {
         let _span = trace_event::trace_event!("LocalFrameView::UpdateLifecyclePhases");
         let wheel = dom.mutate(|cx| {
@@ -664,6 +1021,9 @@ impl FrameView {
             }
         });
         self.update_pre_paint();
+        if sync_remote_visuals {
+            self.advance_remote_frame_visuals(dom);
+        }
         self.paint(&wheel, dom, token, text, svg);
         self.output.clone().expect("just painted")
     }
@@ -1371,7 +1731,9 @@ impl FrameView {
                     self.is_main_frame,
                     &|canvas| self.canvases.get(&canvas).cloned(),
                     &|owner| match self.remote_frames.get(&owner) {
-                        Some(RemoteFramePaintState::Live(surface_id)) => *surface_id,
+                        Some(RemoteFramePaintState::Live(Some(state))) => {
+                            Some((state.surface_id, state.deadline_in_frames))
+                        }
                         _ => None,
                     },
                 )
@@ -2489,7 +2851,11 @@ impl Frame {
 
     /// The frame's lifecycle (`FrameView::update_all_lifecycle_phases`)
     /// at the viewport it was last given.
-    pub(crate) fn update_all_lifecycle_phases(&mut self, dom: &mut Dom) -> Arc<PaintOutput> {
+    pub(crate) fn update_all_lifecycle_phases(
+        &mut self,
+        dom: &mut Dom,
+        sync_remote_visuals: bool,
+    ) -> Arc<PaintOutput> {
         let Self {
             view,
             shared,
@@ -2506,6 +2872,7 @@ impl Frame {
                 svg_images,
                 *viewport,
                 *device_scale_factor,
+                sync_remote_visuals,
             )
         })
     }
@@ -3058,8 +3425,24 @@ fn swap_canvas_textures(
     }));
 }
 
+/// Reads each remote `<iframe>`'s `scrolling` attribute (`"no"` / `"noscroll"` /
+/// `"off"`) from `dom`.
+fn read_scrolling_disabled(dom: &Dom, owners: &[NodeId]) -> Vec<bool> {
+    dom.read(|cx| {
+        owners
+            .iter()
+            .map(|&owner| {
+                cx.node_by_id(owner).is_some_and(|iframe| {
+                    cx.attribute_value_ns(iframe, None, "scrolling")
+                        .is_some_and(|value| scrolling_off(&value.borrow().to_str()))
+                })
+            })
+            .collect()
+    })
+}
+
 /// Not painted again: the same layers, with the remote `<iframe>` `SurfaceLayer`s
-/// in `updated` swapped in place to their new [`protocol::viz::SurfaceId`].
+/// in `updated` swapped in place to their new [`RemoteFrameSurfaceState`].
 fn swap_remote_surfaces(
     updated: Vec<NodeId>,
     compositor: &compositing::PaintArtifactCompositor,
@@ -3072,13 +3455,13 @@ fn swap_remote_surfaces(
     let Some(last) = output.clone() else {
         return;
     };
-    let surfaces: HashMap<compositor::LayerId, protocol::viz::SurfaceId> = updated
+    let surfaces: HashMap<compositor::LayerId, RemoteFrameSurfaceState> = updated
         .into_iter()
         .filter_map(|owner| {
-            let RemoteFramePaintState::Live(Some(surface_id)) = remote_frames.get(&owner)? else {
+            let RemoteFramePaintState::Live(Some(state)) = remote_frames.get(&owner)? else {
                 return None;
             };
-            Some((compositor.remote_frame_layer(owner)?, *surface_id))
+            Some((compositor.remote_frame_layer(owner)?, *state))
         })
         .collect();
     if surfaces.is_empty() {
@@ -3089,8 +3472,9 @@ fn swap_remote_surfaces(
         .iter()
         .map(|layer| match layer {
             Layer::Surface(surface) => match surfaces.get(&surface.id) {
-                Some(&surface_id) => Layer::Surface(compositor::SurfaceLayer {
-                    surface_range: compositing::same_token_surface_range(surface_id),
+                Some(&state) => Layer::Surface(compositor::SurfaceLayer {
+                    surface_range: compositing::same_token_surface_range(state.surface_id),
+                    deadline_in_frames: state.deadline_in_frames,
                     ..surface.clone()
                 }),
                 None => layer.clone(),
@@ -3231,7 +3615,7 @@ mod tests {
                 view,
                 svg,
             } = self;
-            view.update_all_lifecycle_phases(dom, token, text, svg, viewport, scale)
+            view.update_all_lifecycle_phases(dom, token, text, svg, viewport, scale, true)
         }
 
         /// The width of the `<body>`'s child `child`.
@@ -5508,6 +5892,304 @@ mod tests {
         assert!(
             page.view.selected.values().all(|s| s.active),
             "Restoring Local focused frame upgrades preserved selection to active"
+        );
+    }
+
+    /// `PrePaint -> Paint` advances each remote `<iframe>`'s parent-side
+    /// `ParentLocalSurfaceIdAllocator` inside the same frame so Frame #1
+    /// already carries `SurfaceRange` and `deadline_in_frames`, skips
+    /// activation waiting for offscreen or 0x0 iframes, advances on DSF
+    /// changes without CSS resize, reallocates on `EmbedToken` swaps, and
+    /// never regresses when `sync_remote_frames` repeats the browser's initial
+    /// sequence number.
+    #[test]
+    fn pre_paint_to_paint_allocates_remote_surface_id_in_single_frame_and_skips_offscreen_deadline()
+    {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <iframe id=vis style='display: block; width: 120px; height: 80px; border: 0'></iframe>\
+             <iframe id=empty style='display: block; width: 0px; height: 0px; border: 0'></iframe>\
+             <div style='height: 1500px'></div>\
+             <iframe id=off style='display: block; width: 100px; height: 60px; border: 0'></iframe>\
+             </body>",
+        );
+        let (vis_id, empty_id, off_id) = page.dom.read(|cx| {
+            let doc = page.view.document().get(cx.gc);
+            (
+                cx.node_id(cx.element_by_id(doc, "vis").unwrap()),
+                cx.node_id(cx.element_by_id(doc, "empty").unwrap()),
+                cx.node_id(cx.element_by_id(doc, "off").unwrap()),
+            )
+        });
+        let tok_vis = protocol::RemoteFrameToken([0x11; 16]);
+        let tok_empty = protocol::RemoteFrameToken([0x22; 16]);
+        let tok_off = protocol::RemoteFrameToken([0x33; 16]);
+        let sink_vis = protocol::viz::FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let sink_empty = protocol::viz::FrameSinkId {
+            client_id: 2,
+            sink_id: 2,
+        };
+        let sink_off = protocol::viz::FrameSinkId {
+            client_id: 2,
+            sink_id: 3,
+        };
+        let embed_vis = protocol::viz::EmbedToken([0xA1; 16]);
+        let embed_empty = protocol::viz::EmbedToken([0xA2; 16]);
+        let embed_off = protocol::viz::EmbedToken([0xA3; 16]);
+        let initial_attachments = vec![
+            dom_api::RemoteFrameAttachment {
+                token: tok_vis,
+                owner: vis_id,
+                surface_id: Some(protocol::viz::SurfaceId {
+                    frame_sink_id: sink_vis,
+                    local_surface_id: protocol::viz::LocalSurfaceId {
+                        parent_sequence_number: 0,
+                        child_sequence_number: 0,
+                        embed_token: embed_vis,
+                    },
+                }),
+                crashed: false,
+            },
+            dom_api::RemoteFrameAttachment {
+                token: tok_empty,
+                owner: empty_id,
+                surface_id: Some(protocol::viz::SurfaceId {
+                    frame_sink_id: sink_empty,
+                    local_surface_id: protocol::viz::LocalSurfaceId {
+                        parent_sequence_number: 0,
+                        child_sequence_number: 0,
+                        embed_token: embed_empty,
+                    },
+                }),
+                crashed: false,
+            },
+            dom_api::RemoteFrameAttachment {
+                token: tok_off,
+                owner: off_id,
+                surface_id: Some(protocol::viz::SurfaceId {
+                    frame_sink_id: sink_off,
+                    local_surface_id: protocol::viz::LocalSurfaceId {
+                        parent_sequence_number: 0,
+                        child_sequence_number: 0,
+                        embed_token: embed_off,
+                    },
+                }),
+                crashed: false,
+            },
+        ];
+
+        let surface_for = |output: &PaintOutput, sink: protocol::viz::FrameSinkId| {
+            output.layers.iter().find_map(|layer| match layer {
+                Layer::Surface(s) if s.surface_range.end.frame_sink_id == sink => Some(s.clone()),
+                _ => None,
+            })
+        };
+
+        // Frame #1: initial promotion (seq=0) advances visible + offscreen to seq=1
+        // in the same lifecycle pass; only visible gets a 4-frame deadline.
+        page.view.sync_remote_frames(&initial_attachments);
+        let first = page.update(SizeF::new(200.0, 150.0), 1.0);
+        let vis_layer = surface_for(&first, sink_vis).expect("visible remote layer");
+        assert_eq!(
+            vis_layer
+                .surface_range
+                .end
+                .local_surface_id
+                .parent_sequence_number,
+            1
+        );
+        assert_eq!(
+            vis_layer
+                .surface_range
+                .start
+                .expect("same-token range start")
+                .local_surface_id
+                .parent_sequence_number,
+            0
+        );
+        assert_eq!(
+            vis_layer.deadline_in_frames,
+            Some(protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES)
+        );
+        if let Some(off_layer) = surface_for(&first, sink_off) {
+            assert_eq!(
+                off_layer
+                    .surface_range
+                    .end
+                    .local_surface_id
+                    .parent_sequence_number,
+                1
+            );
+            assert_eq!(
+                off_layer.deadline_in_frames, None,
+                "offscreen throttled iframe must not declare an activation deadline"
+            );
+        }
+        assert!(
+            surface_for(&first, sink_empty).is_none_or(|s| s.deadline_in_frames.is_none()
+                && s.surface_range.end.local_surface_id.parent_sequence_number == 0),
+            "0x0 iframe must stay at seq=0 with no deadline"
+        );
+        let sync_1 = page.view.take_pending_child_visual_sync();
+        let vis_sync_1 = sync_1.iter().find(|u| u.remote == tok_vis).unwrap();
+        assert_eq!(vis_sync_1.size, SizeF::new(120.0, 80.0));
+        assert_eq!(
+            vis_sync_1
+                .local_surface_id
+                .map(|id| id.parent_sequence_number),
+            Some(1)
+        );
+        let off_sync_1 = sync_1.iter().find(|u| u.remote == tok_off).unwrap();
+        assert!(off_sync_1.viewport_intersection.is_empty());
+        assert_eq!(
+            off_sync_1
+                .local_surface_id
+                .map(|id| id.parent_sequence_number),
+            Some(1)
+        );
+        let empty_sync_1 = sync_1.iter().find(|u| u.remote == tok_empty).unwrap();
+        assert_eq!(empty_sync_1.local_surface_id, None);
+
+        // Repeating `sync_remote_frames` with the browser's original seq=0 must
+        // preserve parent-allocated seq=1 and emit no redundant IPCs.
+        page.view.sync_remote_frames(&initial_attachments);
+        let idle = page.update(SizeF::new(200.0, 150.0), 1.0);
+        assert!(Arc::ptr_eq(&first, &idle));
+        assert!(page.view.take_pending_child_visual_sync().is_empty());
+
+        // Resizing `#vis` in DOM advances seq 1 -> 2 in Frame #1 itself.
+        page.dom.mutate(|cx| {
+            let doc = page.view.document().get(cx.gc);
+            let el = cx.element_by_id(doc, "vis").unwrap();
+            cx.set_attribute(
+                el,
+                "style",
+                "display: block; width: 160px; height: 100px; border: 0",
+            );
+        });
+        page.view.sync_remote_frames(&initial_attachments);
+        let resized = page.update(SizeF::new(200.0, 150.0), 1.0);
+        let vis_layer_2 = surface_for(&resized, sink_vis).unwrap();
+        assert_eq!(
+            vis_layer_2
+                .surface_range
+                .end
+                .local_surface_id
+                .parent_sequence_number,
+            2
+        );
+        assert_eq!(
+            vis_layer_2.deadline_in_frames,
+            Some(protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES)
+        );
+        let sync_2 = page.view.take_pending_child_visual_sync();
+        assert_eq!(sync_2.len(), 1);
+        assert_eq!(sync_2[0].remote, tok_vis);
+        assert_eq!(sync_2[0].size, SizeF::new(160.0, 100.0));
+        assert_eq!(
+            sync_2[0]
+                .local_surface_id
+                .map(|id| id.parent_sequence_number),
+            Some(2)
+        );
+
+        // Changing DSF 1.0 -> 2.0 with unchanged CSS size advances seq 2 -> 3
+        // and still emits `SynchronizeChildVisualProperties` despite debounce.
+        page.view.sync_remote_frames(&initial_attachments);
+        let hidpi = page.update(SizeF::new(200.0, 150.0), 2.0);
+        let vis_layer_3 = surface_for(&hidpi, sink_vis).unwrap();
+        assert_eq!(
+            vis_layer_3
+                .surface_range
+                .end
+                .local_surface_id
+                .parent_sequence_number,
+            3
+        );
+        let sync_3 = page.view.take_pending_child_visual_sync();
+        let vis_sync_3 = sync_3.iter().find(|u| u.remote == tok_vis).unwrap();
+        assert_eq!(
+            vis_sync_3
+                .local_surface_id
+                .map(|id| id.parent_sequence_number),
+            Some(3)
+        );
+
+        // Changing DSF 2.0 -> 1.0 while doubling CSS size (160x100 @ 2x -> 320x200 @ 1x)
+        // keeps physical_size identical (320x200) yet MUST still allocate seq 3 -> 4
+        // so the child updates its device_scale_factor.
+        page.dom.mutate(|cx| {
+            let doc = page.view.document().get(cx.gc);
+            let el = cx.element_by_id(doc, "vis").unwrap();
+            cx.set_attribute(
+                el,
+                "style",
+                "display: block; width: 320px; height: 200px; border: 0",
+            );
+        });
+        page.view.sync_remote_frames(&initial_attachments);
+        let same_phys_new_dsf = page.update(SizeF::new(400.0, 300.0), 1.0);
+        let vis_layer_3b = surface_for(&same_phys_new_dsf, sink_vis).unwrap();
+        assert_eq!(
+            vis_layer_3b
+                .surface_range
+                .end
+                .local_surface_id
+                .parent_sequence_number,
+            4
+        );
+        let sync_3b = page.view.take_pending_child_visual_sync();
+        let vis_sync_3b = sync_3b.iter().find(|u| u.remote == tok_vis).unwrap();
+        assert_eq!(
+            vis_sync_3b
+                .local_surface_id
+                .map(|id| id.parent_sequence_number),
+            Some(4)
+        );
+
+        // Remote -> Remote swap (new EmbedToken at seq=1) forces reallocation
+        // to seq=2 so any concurrent resize is delivered under the fresh token.
+        let mut swapped_attachments = initial_attachments;
+        let embed_vis_new = protocol::viz::EmbedToken([0xB1; 16]);
+        let sink_vis_new = protocol::viz::FrameSinkId {
+            client_id: 2,
+            sink_id: 9,
+        };
+        swapped_attachments[0].surface_id = Some(protocol::viz::SurfaceId {
+            frame_sink_id: sink_vis_new,
+            local_surface_id: protocol::viz::LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: embed_vis_new,
+            },
+        });
+        page.view.sync_remote_frames(&swapped_attachments);
+        let swapped = page.update(SizeF::new(200.0, 150.0), 2.0);
+        let vis_layer_4 = surface_for(&swapped, sink_vis_new).unwrap();
+        assert_eq!(
+            vis_layer_4.surface_range.end.local_surface_id.embed_token,
+            embed_vis_new
+        );
+        assert_eq!(
+            vis_layer_4
+                .surface_range
+                .end
+                .local_surface_id
+                .parent_sequence_number,
+            2
+        );
+        let sync_4 = page.view.take_pending_child_visual_sync();
+        let vis_sync_4 = sync_4.iter().find(|u| u.remote == tok_vis).unwrap();
+        assert_eq!(
+            vis_sync_4.local_surface_id,
+            Some(protocol::viz::LocalSurfaceId {
+                parent_sequence_number: 2,
+                child_sequence_number: 0,
+                embed_token: embed_vis_new,
+            })
         );
     }
 }

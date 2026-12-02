@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<!-- oopif-resize.txt's parent page (served on a.test): dark-canvas page
+     embedding a cross-site b.test iframe that can be grown/shrunk by script
+     and also follows top-level window resizes. -->
+<title>oopif resize sync</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 16px;
+    background: #1e1e1e;
+    color: #f0f0f0;
+    font: 16px/1.4 sans-serif;
+    box-sizing: border-box;
+  }
+  .controls {
+    margin-bottom: 12px;
+  }
+  button {
+    padding: 6px 12px;
+    margin-right: 8px;
+    font-size: 14px;
+  }
+  #child-frame {
+    display: block;
+    width: 240px;
+    height: 120px;
+    border: 2px solid #90caf9;
+    margin-bottom: 12px;
+  }
+  #child-frame.responsive {
+    width: calc(100vw - 64px);
+    height: 180px;
+  }
+</style>
+<div class="controls">
+  <button id="grow">Grow</button>
+  <button id="shrink">Shrink</button>
+  <button id="responsive">Responsive</button>
+</div>
+<iframe id="child-frame"></iframe>
+<p id="child-size">waiting</p>
+<script>
+  const frame = document.getElementById("child-frame");
+  const out = document.getElementById("child-size");
+  window.addEventListener("message", (event) => {
+    if (event.data && event.data.type === "child-size") {
+      out.textContent = "child " + event.data.size;
+    }
+  });
+  document.getElementById("grow").addEventListener("click", () => {
+    frame.className = "";
+    frame.style.width = "420px";
+    frame.style.height = "200px";
+  });
+  document.getElementById("shrink").addEventListener("click", () => {
+    frame.className = "";
+    frame.style.width = "180px";
+    frame.style.height = "90px";
+  });
+  document.getElementById("responsive").addEventListener("click", () => {
+    frame.style.width = "";
+    frame.style.height = "";
+    frame.className = "responsive";
+  });
+  frame.src = "http://b.test:" + location.port + "/oopif-resize-child.html";
+</script>

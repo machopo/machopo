@@ -1,7 +1,7 @@
 # RFC 0151：Resize 視覺同步（`SurfaceRange`、4 幀 Deadline 與父端 `ParentLocalSurfaceIdAllocator`）
 
 - 開始日期：2026-12-02
-- 狀態：🚧 已排程：2026-12-02
+- 狀態：✅ 已完成：2026-12-02
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 
@@ -12,8 +12,8 @@
 本份補齊頂層視窗與跨行程 OOPIF 在動態 resize 時的視覺同步機制，消除放大縮小過程中的畫面撕裂與 1–2 幀透明／白底 gutter：
 
 1. **`protocol::viz` 統一原語**：新增 `SurfaceRange { start: Option<SurfaceId>, end: SurfaceId }` 與共用 `ParentLocalSurfaceIdAllocator`，取代既有分散的 `surface_id + fallback` 與三處手寫 `+= 1`；在 `CompositorFrameMetadata` 補上 `activation_dependencies`、`deadline_in_frames`（預設 4 幀，協議強制封頂）與 `gutter_color`，並納入 `CompositorFrame::check` 與 Browser IO thread `SinkAuth` 驗權。
-2. **`viz` 多版本保留、4 幀 Deadline 與 Gutter 填充**：`SurfaceManager` 改為每 `FrameSinkId` 保留有界 `active` 歷史（上限 4，同 `EmbedToken`；換 token 立即清舊）＋最多 1 個 `pending`（新 pending 取代舊 pending 時繼承剩餘 deadline，防連續拖拉餓死）；新增 `SurfaceDependencyTracker`（`has_pending_surfaces()` 主動喚醒 60Hz tick 避開無 `BeginFrame` 死鎖，sink 失效／撤銷 hierarchy／換 token 立即解鎖）；`SurfaceAggregator` 與 `HitTestAggregator` 共用 `resolve_surface_range()`，逾時退回舊版時以非拉伸 `EmitGutterQuadsIfNecessary` 僅針對右／下未覆蓋區域發送最多 2 張 `Material::SolidColor` quad（使用從 `paint` 擷取的 CSS canvas 背景色，不重疊畫在 `child_rect` 後方以避開半透明 iframe 雙重混色）；`on_frame_token`／`on_first_frame` 對齊 surface activation，`Display::resize` 於 root pending 期間延後重繪舊尺寸 root；`headless.rs` 共用同一套 activation 狀態機並以真實 16.67 ms 間隔倒數逾時。
-3. **`ParentLocalSurfaceIdAllocator` 下放父端**：落實 [RFC 0144](../0144-oopif-compositing/README.md) 決策 3，Browser 獨佔 128-bit `EmbedToken` 配發，父 renderer 在 `FrameView::update_all_lifecycle_phases` 的 `PrePaint` 與 `Paint` 之間推進子 `parent_sequence_number` 並隨 `SynchronizeChildVisualProperties` 上報，讓父端 Frame #1 直接攜帶 `SurfaceRange` 與 `activation_dependency`（僅對可見、非節流且非空子 frame 宣告），省掉 Browser → Parent 的 `SetRemoteFrameSurface` resize 回推往返，同時將 DSF 變更改為父→子逐層下推並簡化 `WebContents::request_visual_state` 補波。
+2. **`viz` 多版本保留、4 幀 Deadline 與 Gutter 填充**：`SurfaceManager` 改為每 `FrameSinkId` 保留有界 `active` 歷史（上限 4，同 `EmbedToken`；換 token 立即清舊）＋最多 1 個 `pending`（新 pending 取代舊 pending 時繼承剩餘 deadline，防連續拖拉餓死；並維護每 embedder `expired_dependencies` 防止卡死子頁讓後續捲動／動畫每 4 幀重複停頓，同時對新版 `seq + 1` 或新 token 仍給予完整 4 幀）；`Display::has_pending_surfaces()` 主動喚醒 60Hz tick 避開無 `BeginFrame` 死鎖，sink 失效／撤銷 hierarchy／換 token 立即解鎖；`SurfaceAggregator` 與 `HitTestAggregator` 共用 `resolve_surface_range_excluding()`，逾時退回舊版時以非拉伸 `emit_gutter_quads_if_necessary` 僅針對右／下未覆蓋區域發送最多 2 張 `Material::SolidColor` quad（使用從 `paint` 擷取的 CSS canvas 背景色，不重疊畫在 `child_rect` 後方以避開半透明 iframe 雙重混色）；`on_frame_token`／`on_first_frame` 對齊 surface activation，`Display::draw_and_swap` 於 root pending 匹配新 `output_size` 期間延後重繪舊尺寸 root（搭配 `BrowserWindow::resize` 先送新 root 幀再送 `DisplayMsg::Resize`）；`headless.rs` 共用同一套 activation 狀態機並以真實 16.67 ms 間隔倒數逾時。
+3. **`ParentLocalSurfaceIdAllocator` 下放父端**：落實 [RFC 0144](../0144-oopif-compositing/README.md) 決策 3，Browser 獨佔 128-bit `EmbedToken` 配發，父 renderer 的 `FrameView` 在 `FrameView::update_all_lifecycle_phases` 的 `PrePaint` 與 `Paint` 之間推進子 `parent_sequence_number`，並在 `layer_tree_host.commit()` 前送出 `SynchronizeChildVisualProperties`，讓父端 Frame #1 直接攜帶 `SurfaceRange` 與 `activation_dependency`（僅對可見、非節流且非空子 frame 宣告），省掉 Browser → Parent 的 `SetRemoteFrameSurface` resize 回推往返，同時將 DSF 變更改為父→子逐層下推並簡化 `WebContents::request_visual_state` 補波。
 
 ## 動機
 
@@ -80,7 +80,7 @@
   - 取代 `Material::Surface` 與 `HitTestRegion` 原本的 `surface_id` + `fallback` 兩欄。
   - `CompositorFrame::embedded_surfaces()` 與 `hit_test_surfaces()` 同步列舉 `end` 與 `start`（若有）。
 - **`ParentLocalSurfaceIdAllocator`**：
-  - 封裝 `current: LocalSurfaceId`，提供 `new(embed_token)`、`from_local_surface_id(lsid)`、`generate_id()`（以 `checked_add(1)` / 單調遞增，無 `#[allow]`）、`reset_with_token(embed_token)` 與 `current()`。
+  - 封裝 `current: LocalSurfaceId`，提供 `new(embed_token)`、`from_local_surface_id(lsid)`、`generate_id()`（以 `checked_add(1)` / 單調遞增，無 `#[allow]`）、`reset_with_token(embed_token)`、`update_from_parent(incoming)` 與 `current()`。
   - 嚴格不變式：`EmbedToken` 只能由 Browser 經 `getrandom` 配發；allocator 永不自行偽造或替換 `EmbedToken`。
 - **`CompositorFrameMetadata` 擴充**：
   - `activation_dependencies: Vec<SurfaceId>`：本幀啟用前須等待激活的子 `SurfaceId` 清單。
@@ -97,17 +97,17 @@
 檔案：`crates/viz/src/surface_aggregator.rs`、`crates/viz/src/display.rs`、`crates/viz/src/hit_test.rs`、`crates/viz/src/thread.rs`。
 
 - **多版本 `SurfaceManager`（已決定的事項第 1 條）**：
-  - 每個 `FrameSinkId` 對應 `SinkSurfaces { active: VecDeque<Surface>, pending: Option<PendingSurface> }`：
+  - 每個 `FrameSinkId` 對應 `SinkSurfaces { active: VecDeque<Surface>, pending: Option<PendingSurface>, expired_dependencies: HashMap<FrameSinkId, LocalSurfaceId> }`：
     - 拒絕同 `EmbedToken` 且比當前最新（active 或 pending）還舊的 `LocalSurfaceId`（`is_older_than`）。
-    - 提交幀的 `activation_dependencies` 先過濾掉「已滿足（目標 sink 已有同 token 且 `>= dep` 的 active surface）」與「目標未獲 `hierarchy` 授權」者；若剩餘依賴為空或 `deadline_in_frames == 0`，**立即啟用**。
-    - 否則存入 `pending`；若該 sink 已有舊 `pending`，新 `pending` 取代舊 `pending` 並**繼承 `old.remaining_frames`**（避免連續拖拉每拍重置 deadline 造成畫面凍結），同時立刻 drop 舊 `pending` 鎖住的 `SharedImageHandle`。
-    - 啟用時：若新幀與既有 `active` 的 `EmbedToken` 不同，清空舊 token 列表；若同 `LocalSurfaceId` 原地更新；否則推入尾端並於長度超過 `MAX_ACTIVE_SURFACES_PER_SINK = 4` 時淘汰最舊項。
-    - 任何 surface 啟用後，遞迴喚醒所有等待它的 `pending` embedder（用迭代工作佇列防止深度遞迴，處理 `BrowserView → Parent → Child` 多層連鎖啟用，並回傳本輪全部已啟用的 `(FrameSinkId, u64)` `frame_token` 清單）。
+    - 提交幀的 `activation_dependencies` 先過濾掉「已滿足（目標 sink 已有同 token 且 `>= dep` 的 active surface）」、「同 `EmbedToken` 下已記錄於 `expired_dependencies`（卡死子頁先前逾時且尚未有新版 `seq + 1` 或新 token，避免父頁後續捲動／動畫每 4 幀重複停頓）」與「目標未獲 `hierarchy` 授權」者；若剩餘依賴為空或 `deadline_in_frames == 0`，**立即啟用**。
+    - 否則存入 `pending`；若該 sink 已有舊 `pending`，新 `pending` 取代舊 `pending` 並**繼承 `old.remaining_frames.min(deadline)`**（避免連續拖拉每拍重置 deadline 造成畫面凍結），同時立刻 drop 舊 `pending` 鎖住的 `SharedImageHandle`。
+    - 啟用時：若新幀與既有 `active` 的 `EmbedToken` 不同，清空舊 token 列表與 `expired_dependencies`；若同 `LocalSurfaceId` 原地更新；否則推入尾端並於長度超過 `MAX_ACTIVE_SURFACES_PER_SINK = 4` 時淘汰最舊項。
+    - 任何 surface 啟用後，清除其他 sink 針對該子 sink 的已滿足 `expired_dependencies`，並遞迴喚醒所有等待它的 `pending` embedder（用迭代工作佇列防止深度遞迴，處理 `BrowserView → Parent → Child` 多層連鎖啟用，並回傳本輪全部已啟用的 `(FrameSinkId, u64)` `frame_token` 清單）。
 - **`SurfaceRange` 統一解析與鍵值隔離**：
-  - `SurfaceManager::resolve_surface_range(&self, embedder: FrameSinkId, range: SurfaceRange) -> Option<(FrameSinkId, &Surface)>`：
+  - `SurfaceManager::resolve_surface_range_excluding(&self, embedder: FrameSinkId, range: SurfaceRange, visited: &[FrameSinkId]) -> Option<(FrameSinkId, &Surface)>`：
     1. 檢查 `allows_embed(embedder, range.end.frame_sink_id)`；若授權，在該 sink 的 `active` 中從新到舊尋找同 `EmbedToken` 且 `<= range.end`（若 `start` 屬同 sink+token，則同時滿足 `>= start`）的最新版本。
     2. 找不到且 `range.start` 存在並屬不同 `FrameSinkId` 或 `EmbedToken`（主頁跨站 `fallback_sink`），則檢查 `allows_embed(embedder, start.frame_sink_id)` 並取其同 token 最新版本。
-  - `SurfaceAggregator` 與 `HitTestAggregator` 皆改走此函式，並同步將 `manager.image` 改由 `&Surface` 直接查表、`resource_ids` 升格為 `(SurfaceId, ResourceId)`、`PassKey` 升格納入 `SurfaceId`。
+  - `SurfaceAggregator` 與 `HitTestAggregator` 皆改走此函式，並同步將 `manager.image` 改由 `&Surface` 直接查表、`resource_ids` 升格為 `(SurfaceId, ResourceId)`（且同幀先查 `out.used_ids`）、`PassKey` 升格納入 `SurfaceId`。
 - **4 幀 Deadline 喚醒與提早解鎖（已決定的事項第 2 條）**：
   - `Display::has_pending_surfaces() -> bool` 回報是否存在任何 `pending` surface。
   - `VizCompositorThread` 主迴圈的 `wait` 與定時推進改為判斷 `begin_frames.wants_begin_frame() || display.has_pending_surfaces()`，每 `BEGIN_FRAME_INTERVAL`（16.667 ms）呼叫 `display.tick_deadlines()` 遞減各 pending 的 `remaining_frames`，歸零即強制啟用、連鎖喚醒上層並設 `needs_draw = true`。
@@ -130,19 +130,20 @@
   - `LayerTreeHostImpl::generate_compositor_frame` 掃描當幀所有可見 `LayerImpl::Surface` 收集 `activation_dependencies`（去重、不超過上限）與 `deadline_in_frames`（取各需等待 layer 的最大值，預設 4；無需等待者則為 `0`），並填寫 `gutter_color`。
 - **頂層視窗與 `headless.rs`**：
   - `BrowserView`（`crates/shell/src/browser_view.rs`）與 `WebContents`（`crates/browser/src/web_contents.rs`）主分頁均改用 `ParentLocalSurfaceIdAllocator`。
-  - `BrowserView::update` 為活著的分頁建構 `SurfaceRange`：若無跨站 `fallback_sink`，設 `start = Some(SurfaceId(tab_sink, same_token, seq=1))`、`end = tab_surface_id`（確保連續 resize 都能退回最近已激活同 token 幀）；若有跨站 `fallback_sink`，設 `start = fallback_sink`、`end = tab_surface_id`；`deadline_in_frames = Some(4)`（首次建頁未畫前亦適用，最多等 4 幀）。
-  - `headless.rs`（`crates/shell/src/headless.rs`）：沿用 `Display` 回傳的 activated token 清單觸發 `on_first_frame` / `on_frame_token` 並更新 root `drawn_token`；當 `display.has_pending_surfaces()` 時，記錄 `next_deadline_tick`（每 16.67 ms 真實時間）並將 `events.recv_timeout` 縮短至下一次 tick，不綁定在 0 ms 虛擬 `BeginFrame` 迴圈上。
+  - `WebContents::surface_range()` 為活著的分頁建構 `SurfaceRange`：若無跨站 `fallback_sink`，設 `start = Some(SurfaceId(tab_sink, same_token, seq=0))`（實作改用 `seq = 0` 而非原草稿的 `1`，因為初始頁面首次提交即帶 `seq = 0`，從 `0` 起算才能在第一次 resize 逾時時退回初始幀）、`end = tab_surface_id`；若有跨站 `fallback_sink`，設 `start = fallback_sink`、`end = tab_surface_id`。
+  - `BrowserView` 僅在「已嵌入的同 `(sink, embed_token)` 推進 `LocalSurfaceId`」（即視窗 resize、DSF 變更或側邊欄拖曳）時設 `deadline_in_frames = Some(4)`；純 chrome 重繪（例如在慢頁期間於網址列打字）與跨站換行程切換維持 `None`（0 幀等待），避免不相關的 UI 互動被慢頁卡住；`BrowserWindow::resize` 先呼叫 `BrowserView::resize` 送出新尺寸 root 幀再送 `DisplayMsg::Resize`，由 FIFO channel 因果保證 `Display::draw_and_swap` 必定看見匹配的 pending root 幀。
+  - `headless.rs`（`crates/shell/src/headless.rs`）：沿用 `Display` 回傳的 activated token 清單觸發 `on_first_frame` / `on_frame_token` 並僅於 root 實際激活時更新 `drawn_token` 與 `first_copy`；當 `display.has_pending_surfaces()` 時，記錄下一次真實 16.67 ms 間隔並將 `events.recv_timeout` 縮短至該 tick，不綁定在 0 ms 虛擬 `BeginFrame` 迴圈上。
 - **父端 `ParentLocalSurfaceIdAllocator` 下放（已決定的事項第 4 條）**：
-  - `dom_js` / `dom_api` 的 `RemoteFrame` 在收到 `SetRemoteFrameSurface { remote, surface_id: Some(id) }` 時初始化或重設其 `ParentLocalSurfaceIdAllocator`（僅當 `frame_sink_id` 或 `embed_token` 改變，或新序號大於本地時更新）。
-  - 在 `FrameView::update_all_lifecycle_phases`（`crates/renderer/src/frame_view.rs`）的 `update_pre_paint()` 之後、`paint()` 之前，呼叫父端遠端幾何同步：
-    - 計算每個 remote `<iframe>` 的物理 `(size, dsf)`、`viewport_intersection`、`visible`、`scrolling_disabled`。
-    - 若實體 `(size, dsf)` 改變（或當前序號為 `0` 且尺寸非空），父端 allocator 當場推進 `N → N+1`，立即更新該 `RemoteFrame` 的 `SurfaceId` 與是否需要 activation dependency（僅當 `visible && !viewport_intersection.is_empty() && !size.is_empty()` 才設 `deadline_in_frames = Some(4)`，離屏節流子頁設 `None` 避免拖慢父頁），並發送攜帶 `local_surface_id: Some(N+1)` 的 `RendererHostMsg::SynchronizeChildVisualProperties`。
-    - 緊接著的 `paint()` 與 `PaintArtifactCompositor::update()` 在同一拍 Frame #1 就產出含新 `SurfaceRange` 與 `activation_dependency` 的 `Layer::Surface`。
+  - 改放在 `renderer` 的 `FrameView`（`RemoteFrameSurfaceState`，以 `RemoteFrameToken` 為鍵，而非原先預想的 `dom_js`；將生命週期同步狀態集中在 `FrameView` 可讓 `dom_js` 維持引擎／DOM 單純職責，不把 compositor 同步狀態塞進 V8 層）：收到 `SetRemoteFrameSurface { remote, surface_id: Some(id) }` 時初始化或重設其 `ParentLocalSurfaceIdAllocator`（`EmbedToken` 或 `FrameSinkId` 變更時標記 `force_reallocate = true`，確保併發 resize 立即以新 token 推出；重複 `sync_remote_frames` 時保留父端已推進的序號不回退）。
+  - 在 `FrameView::update_all_lifecycle_phases(..., sync_remote_visuals: bool)`（`crates/renderer/src/frame_view.rs`）的 `update_pre_paint()` 之後、`paint()` 之前，當 `sync_remote_visuals == true`（`ActiveRoot::update_document_rendering` 傳 `true`，斷點暫停的 `devtools.rs` 重繪傳 `false`）時呼叫 `advance_remote_frame_visuals()`：
+    - 計算每個 remote `<iframe>` 的物理 `physical_size`（以 `snap_subframe_physical_size` 對齊 Browser 的 `clamp_round` 與 `MAX_TEXTURE_SIZE`）、`dsf`、`viewport_intersection`、`visible`、`scrolling_disabled`。
+    - 若實體 `(physical_size, dsf)` 改變、或 `force_reallocate` 為真、或當前序號為 `0` 且尺寸非空，父端 allocator 當場推進 `N → N+1`，立即更新該遠端 frame 的 `SurfaceId` 與是否需要 activation dependency（僅當 `visible && !viewport_intersection.is_empty() && !physical_size.is_empty()` 才設 `deadline_in_frames = Some(4)`，離屏／節流／空尺寸子頁設 `None` 避免拖慢父頁），並暫存待發的 `SynchronizeChildVisualProperties { ..., local_surface_id: Some(new_lsid) }`。
+    - 緊接著的 `paint()` 與 `PaintArtifactCompositor::update()` 在同一拍 Frame #1 就產出含新 `SurfaceRange`（同 token 下界 `seq = 0`）與 `activation_dependency` 的 `Layer::Surface`。
+    - `ActiveRoot::update_document_rendering` 在呼叫 `layer_tree_host.commit(promises)` **之前**透過 `take_pending_child_visual_sync()` 先將 `SynchronizeChildVisualProperties` 送給 Browser，讓子端儘早啟動渲染；非 lifecycle 路徑（例如僅 `UpdateVisualProperties` 變動 `viewport_intersection`/`throttled` 或 `SwapLocalToRemote`）則走 `FrameView::propagate_remote_frame_intersections()` 送出 `local_surface_id: None`。
   - Browser `WebContents::synchronize_child_visual_properties`：
-    - 驗證 `local_surface_id` 的 `embed_token == current.embed_token` 且 `parent_sequence_number >= current.parent_sequence_number`（若屬跨站切換前的舊 token，只更新 `ChildReportedGeometry`、忽略舊 `lsid` 且不誤殺父行程）；合規時直接更新 `current.visual_properties` 並轉發 `UpdateVisualProperties` 給子端，**不再回推 `SetRemoteFrameSurface` 給父端**。
-    - `WebContents::resize` 在 `dsf_changed` 時僅通知主 local root（由父→子逐層下推），避免 Browser 與父端雙寫 `parent_sequence_number`。
-    - 尚在導覽中的 `speculative` 子節點仍由 Browser 使用其獨立 `EmbedToken` 轉發最新 `ChildReportedGeometry`。
-    - `WebContents::request_visual_state` 保留既有波次收斂安全網，但因 resize 不再回推 `SetRemoteFrameSurface`，不再觸發多餘父端補波。
+    - 驗證 `local_surface_id` 的 `embed_token == current.embed_token` 且 `parent_sequence_number >= current.parent_sequence_number`（若屬跨站切換前的舊 token，只更新 `ChildReportedGeometry`、忽略舊 `lsid` 且不誤殺父行程；若序號倒退則忽略且不於舊 id 下覆寫 `viewport_size`/`dsf`；將 `child_sequence_number` 清為 `0` 並以 `ParentLocalSurfaceIdAllocator::update_from_parent` 單調合併）；合規時直接更新 `current.visual_properties` 並轉發 `UpdateVisualProperties` 給子端，**不再回推 `SetRemoteFrameSurface` 給父端**；`local_surface_id: None` 則僅更新 `viewport_intersection`／`throttled`／`scrolling_disabled`。
+    - `WebContents::resize` 在 `dsf_changed` 時僅通知主 local root（由父→子逐層下推），避免 Browser 與父端雙寫 `parent_sequence_number`；尚在導覽中的 `speculative` 子節點則由 Browser 透過 `apply_speculative_child_visual_properties` 以其獨立 `EmbedToken` 轉發最新幾何與 DSF。
+    - `WebContents::request_visual_state` 保留既有波次收斂安全網，但因 resize 不再回推 `SetRemoteFrameSurface` 且不標記父端 dirty，不再觸發多餘父端補波。
 
 ### 測試
 
@@ -160,8 +161,8 @@
     - Browser 拒收倒序／舊 token 不誤殺、不回推 `SetRemoteFrameSurface`、DSF 逐層下推、`speculative` 並存、`SinkAuth` 擋偽造 `activation_dependency`。
 - **端對端與情境測試**：
   - `shell` 雙模式（in-process + multi-process）像素測試：頂層視窗與 OOPIF 放大／縮小、深色背景與帶底色子頁逾時 gutter 驗證、連續高速 resize、`A→B→A` 嵌套與子行程崩潰恢復。
-  - `tests/scenarios/` 新增／擴充 resize 同步情境，跑 headless 與 `python3 scripts/test.py scenarios --window` 並目視檢核截圖（亦在 `resources/demo.html` 確認可展示）。
-- **只靠手動確認的部分**：真視窗高速拖拉調整大小的體感流暢度（記於 `progress.md` 與 `docs/test-gaps.md` 若適用）。
+  - `tests/scenarios/oopif-resize.txt`（搭配 `tests/scenarios/pages/oopif-resize-parent.html`、`oopif-resize-child.html`）驗證跨行程 OOPIF 動態放大與頂層視窗窄／寬縮放，並跑完 headless 與 `python3 scripts/test.py scenarios --window` 目視檢核截圖（所有驗收結果見 `progress.md`）。
+- **只靠手動確認的部分**：真視窗高速拖拉調整大小的體感流暢度（記於 `progress.md` 與 `docs/test-gaps.md`）。
 
 ### 分階段
 
@@ -230,4 +231,6 @@
 
 - **`SurfaceReference` 全圖可達性 GC（原選項 1B）**：未來若新增分頁縮圖預覽、跨作業系統視窗拖曳分頁交接、背景錄影（`FrameSinkVideoCapturer`）或 DevTools screencast（`Page.startScreencast`）等需要多個獨立 Viz embedder 跨多代長期釘住不同 `LocalSurfaceId` 的功能，可在 `SurfaceManager` 內部將上限 4 的 `active` 佇列升級為 `HashMap<SurfaceId, Surface>`＋`SurfaceReference` 參考圖 GC，協定層只需純新增參考註冊訊息，不破壞本份既有介面。
 - **`ChildLocalSurfaceIdAllocator`**：若日後引入子端自行發起的視覺屬性變化（例如行動端可伸縮網址列、子頁自發 DSF 變更），可啟用 `LocalSurfaceId::child_sequence_number` 搭配子端 allocator。
+- **`BrowserView` 60Hz 合併重繪與 `WebContents` resize 背壓**：對齊 Chromium `ui::Compositor` `BeginFrame` 節流與 `RenderWidgetHostImpl::visual_properties_ack_pending_`，在有未完成 resize 時暫緩推進下一號 `LocalSurfaceId` 並於每拍合併連續 `Resized`，讓快頁在連續拖曳視窗邊緣時維持 30–60 FPS 而非每拍被新尺寸超車落至 15 FPS（須兼顧 Windows `WM_ENTERSIZEMOVE` modal loop 與自動化 `SetBounds` 邊界，另開 RFC 處理）。
+- **Windows DirectComposition（`DXGI_SCALING_NONE`）**：以 DirectComposition visual（`wgpu::SurfaceTargetUnsafe::CompositionVisual` 搭配 `WS_EX_NOREDIRECTIONBITMAP`）取代現行 `wgpu` HWND swapchain（`DXGI_SCALING_STRETCH`），徹底消除 Windows 上 4 幀等待期間的 DWM 拉伸並為硬體 overlay 鋪路（牽涉 Win32 COM `unsafe` 邊界與 lost device 生命週期，另開獨立平台 RFC）。
 - **系統 VSync 對齊與 main thread commit deadline**：讓 `VizCompositorThread` 改由顯示器 VSync 驅動並加入 `DisplayScheduler` 繪製前 deadline，可進一步縮短 resize 端對端延遲（現有 `docs/limitations.md` 中「Compositor、layer 和 input」的對應限制）。

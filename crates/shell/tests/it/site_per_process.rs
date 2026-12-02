@@ -7142,3 +7142,1269 @@ fn oopif_message_channel_with_a_popup_in_process() {
 fn oopif_message_channel_with_a_popup_multi_process() {
     run_oopif_message_channel_with_a_popup(multi_process());
 }
+
+/// End-to-end GPU pixel verification of parent-allocated OOPIF resize sync:
+/// 1. Grow and shrink synchronize atomically in Frame #1 (parent carries
+///    `activation_dependencies` + 4-frame deadline; zero intermediate gutter
+///    while child renders, and atomic activation when child arrives).
+/// 2. Rapid continuous resize converges monotonically to the final size.
+/// 3. On 4-frame timeout, Viz emits non-overlapping right/bottom gutter quads
+///    colored by the child's CSS canvas `gutter_color` (opaque green, single-
+///    pass translucent purple with zero double-blending inside `child_rect`,
+///    and transparent pass-through showing the parent background).
+fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: RendererLauncher) {
+    use protocol::viz::{
+        CompositorFrame, CompositorFrameSinkMsg, CopyOutputRequest,
+        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkId, LocalSurfaceId,
+    };
+    use shell::browser_view::BROWSER_FRAME_SINK;
+    use viz::{Display, GpuSharedImages, WgpuRenderer};
+
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: rgb(0, 200, 0); }</style>",
+        ),
+    )]);
+    let srv_c = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: rgba(0, 0, 255, 0.5); }</style>",
+        ),
+    )]);
+    let srv_d = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; }</style>\
+             <div style='width: 40px; height: 40px; background: rgb(0, 200, 0)'></div>",
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let c_url = srv_c.url_for_host("c.test", "/");
+    let d_url = srv_d.url_for_host("d.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(255, 255, 255); }}</style>\
+                 <iframe id='f' style='position: absolute; left: 20px; top: 20px; width: 100px; height: 80px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let size = Size::new(400, 320);
+    let images = GpuSharedImages::new();
+    let mut display = Display::new(
+        WgpuRenderer::offscreen(size, images.clone()).expect("GPU adapter"),
+        BROWSER_FRAME_SINK,
+    );
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (host_tx, host_rx) = unbounded();
+    let partition = StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
+    let mut hosts = RenderProcessHosts::new();
+    let mut factory = OopifTabs {
+        launcher,
+        flags: RendererFlags {
+            test_fonts: true,
+            web_tests: false,
+            wait_for_all_pipeline_stages_before_draw: true,
+            automation: true,
+            user_agent: browser::user_agent(),
+            system_colors: gfx::SystemColors::DEFAULT,
+            num_raster_threads: None,
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: Default::default(),
+            new_content_rendering_delay: Duration::ZERO,
+        },
+        viz: viz_tx.clone(),
+        host: host_tx,
+        partition,
+    };
+    let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
+    let mut view = BrowserView::new(
+        first,
+        hosts,
+        viz_tx,
+        Some(images),
+        true,
+        Box::new(NoClipboard),
+    );
+    view.set_tab_factory(Box::new(factory));
+    view.resize(size, 1.0);
+    view.contents_mut(TabId(0)).unwrap().devtools_attach("s1");
+
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
+    let mut first_frames = std::collections::HashSet::new();
+    let mut frame_time = 0.0;
+    let mut hold_sink: Option<FrameSinkId> = None;
+    let mut held_frames: Vec<(FrameSinkId, LocalSurfaceId, CompositorFrame)> = Vec::new();
+    let mut last_parent_deps: Vec<(Vec<protocol::viz::SurfaceId>, u32)> = Vec::new();
+    let mut latest_seq: HashMap<FrameSinkId, u32> = HashMap::new();
+    let mut eval_id = 0u64;
+
+    let notify_activated = |clients: &HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                            first_frames: &mut std::collections::HashSet<FrameSinkId>,
+                            activated: Vec<viz::ActivatedSurface>| {
+        for item in activated {
+            if let Some(client) = clients.get(&item.sink) {
+                if first_frames.insert(item.sink) {
+                    client.on_first_frame();
+                }
+                client.on_frame_token(item.frame_token);
+            }
+        }
+    };
+
+    let pump_viz = |display: &mut Display<WgpuRenderer>,
+                    begin_frames: &mut BeginFrameSource,
+                    clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                    first_frames: &mut std::collections::HashSet<FrameSinkId>,
+                    frame_time: &mut f64,
+                    hold_sink: Option<FrameSinkId>,
+                    held_frames: &mut Vec<(FrameSinkId, LocalSurfaceId, CompositorFrame)>,
+                    watch_parent: Option<FrameSinkId>,
+                    last_parent_deps: &mut Vec<(Vec<protocol::viz::SurfaceId>, u32)>,
+                    latest_seq: &mut HashMap<FrameSinkId, u32>| {
+        while let Ok(msg) = viz_rx.try_recv() {
+            if let VizMsg::FrameSink(sink, ref sink_msg) = msg {
+                begin_frames.did_receive(sink, sink_msg);
+            }
+            match msg {
+                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                    let bf = observer.clone();
+                    display.add_frame_sink(sink);
+                    begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
+                    clients.insert(sink, observer);
+                }
+                VizMsg::InvalidateFrameSinkId(sink) => {
+                    begin_frames.remove_client(sink);
+                    clients.remove(&sink);
+                    first_frames.remove(&sink);
+                    let activated = display.remove_frame_sink(sink);
+                    notify_activated(clients, first_frames, activated);
+                }
+                VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
+                    display.register_frame_sink_hierarchy(parent, child);
+                }
+                VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
+                    let activated = display.unregister_frame_sink_hierarchy(parent, child);
+                    notify_activated(clients, first_frames, activated);
+                }
+                VizMsg::FrameSink(
+                    sink,
+                    CompositorFrameSinkMsg::CreateSharedImage {
+                        mailbox,
+                        size,
+                        pixels,
+                    },
+                ) => {
+                    display.create_shared_image(sink, mailbox, size, &pixels);
+                    display.flush_shared_images();
+                    drop(pixels);
+                    if let Some(client) = clients.get(&sink) {
+                        client.on_pixels_returned(mailbox);
+                    }
+                }
+                VizMsg::FrameSink(sink, CompositorFrameSinkMsg::DestroySharedImage { mailbox }) => {
+                    display.destroy_shared_image(sink, mailbox);
+                }
+                VizMsg::FrameSink(
+                    sink,
+                    CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
+                        frame,
+                    },
+                ) => {
+                    latest_seq.insert(sink, local_surface_id.parent_sequence_number);
+                    if hold_sink == Some(sink) {
+                        held_frames.push((sink, local_surface_id, frame));
+                    } else {
+                        if watch_parent == Some(sink) {
+                            last_parent_deps.push((
+                                frame.metadata.activation_dependencies.clone(),
+                                frame.metadata.deadline_in_frames,
+                            ));
+                        }
+                        let activated =
+                            display.submit_compositor_frame(sink, local_surface_id, frame);
+                        notify_activated(clients, first_frames, activated);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if begin_frames.wants_begin_frame() {
+            begin_frames.issue(*frame_time);
+            *frame_time += 1000.0 / 60.0;
+        }
+        if display.needs_draw() {
+            display.draw_and_swap();
+        }
+    };
+
+    let readback = |display: &mut Display<WgpuRenderer>| -> protocol::viz::CopyOutputResult {
+        let copy = Arc::new(std::sync::Mutex::new(None));
+        let into = copy.clone();
+        display.request_copy_of_output(CopyOutputRequest::new(move |res| {
+            *into.lock().unwrap() = res;
+        }));
+        assert!(display.draw_and_swap(), "display draws composite frame");
+        copy.lock().unwrap().take().expect("copy output result")
+    };
+
+    let px_of = |copy: &protocol::viz::CopyOutputResult, x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * copy.size.width + x) * 4) as usize;
+        copy.pixels[i..i + 4].try_into().unwrap()
+    };
+
+    let eval_js = |view: &mut BrowserView, eval_id: &mut u64, expr: &str| {
+        *eval_id += 1;
+        let msg = serde_json::json!({
+            "id": *eval_id,
+            "method": "Runtime.evaluate",
+            "params": { "expression": format!("(() => {{ {expr} }})()"), "returnByValue": true }
+        })
+        .to_string();
+        view.web_contents().devtools_message("s1", msg, false);
+    };
+
+    // Load a.test + b.test (100x80 green).
+    view.navigate(&a_url);
+    let main_nav_id = view.web_contents().latest_navigation_id();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut main_loaded = false;
+    while !main_loaded || view.web_contents().has_pending_subframe_loads() {
+        assert!(Instant::now() < deadline, "initial OOPIF load finishes");
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            hold_sink,
+            &mut held_frames,
+            None,
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        if let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(10)) {
+            for (delivered_tab, msg) in view.on_contents_event(tab, event) {
+                if delivered_tab == TabId(0)
+                    && matches!(
+                        msg,
+                        RendererHostMsg::DidFinishLoad { navigation_id, .. }
+                            if navigation_id == main_nav_id
+                    )
+                {
+                    main_loaded = true;
+                }
+            }
+        }
+    }
+
+    let sync_state = |view: &mut BrowserView,
+                      display: &mut Display<WgpuRenderer>,
+                      begin_frames: &mut BeginFrameSource,
+                      clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                      first_frames: &mut std::collections::HashSet<FrameSinkId>,
+                      frame_time: &mut f64,
+                      latest_seq: &mut HashMap<FrameSinkId, u32>,
+                      state_id: u64| {
+        view.contents_mut(TabId(0))
+            .unwrap()
+            .request_visual_state(state_id);
+        let deadline = Instant::now() + TIMEOUT;
+        let mut ready = false;
+        let mut dummy_held = Vec::new();
+        let mut dummy_deps = Vec::new();
+        while !ready {
+            assert!(Instant::now() < deadline, "visual state {state_id} settles");
+            pump_viz(
+                display,
+                begin_frames,
+                clients,
+                first_frames,
+                frame_time,
+                None,
+                &mut dummy_held,
+                None,
+                &mut dummy_deps,
+                latest_seq,
+            );
+            if let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(10)) {
+                for (_, msg) in view.on_contents_event(tab, event) {
+                    if matches!(msg, RendererHostMsg::VisualStateReady { request_id, .. } if request_id == state_id)
+                    {
+                        ready = true;
+                    }
+                }
+            }
+        }
+        pump_viz(
+            display,
+            begin_frames,
+            clients,
+            first_frames,
+            frame_time,
+            None,
+            &mut dummy_held,
+            None,
+            &mut dummy_deps,
+            latest_seq,
+        );
+    };
+
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        &mut latest_seq,
+        1,
+    );
+    let top = view
+        .web_view_bounds(TabId(0))
+        .expect("web view bounds")
+        .y
+        .round() as u32;
+    let initial = readback(&mut display);
+    assert_eq!(
+        px_of(&initial, 50, top + 50),
+        [0, 200, 0, 255],
+        "initial child green"
+    );
+    assert_eq!(
+        px_of(&initial, 150, top + 100),
+        [255, 255, 255, 255],
+        "outside white"
+    );
+
+    let parent_sink = view.web_contents().frame_sink_id();
+    let child_sink_of = |view: &BrowserView| -> FrameSinkId {
+        let tree = view.web_contents().frame_tree();
+        let child = tree.children(tree.root())[0];
+        tree.frame_sink_id(child).expect("child frame sink")
+    };
+
+    // 1. Atomic grow sync (100x80 -> 200x140): hold child frame, verify parent
+    //    Frame #1 declares activation dependency on child(seq+1) with deadline 4,
+    //    Display keeps old synced frame until child arrives (zero gutter), then
+    //    both activate atomically on child submission.
+    let b_sink = child_sink_of(&view);
+    let seq_before_grow = *latest_seq
+        .get(&b_sink)
+        .expect("child submitted initial frame");
+    hold_sink = Some(b_sink);
+    last_parent_deps.clear();
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        "const f = document.getElementById('f'); f.style.width = '200px'; f.style.height = '140px';",
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !display.has_pending_surfaces() || held_frames.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "parent submits pending Frame #1 and child produces resized frame"
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            hold_sink,
+            &mut held_frames,
+            Some(parent_sink),
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let expected_grow_seq = seq_before_grow + 1;
+    assert!(
+        last_parent_deps.iter().any(|(deps, dl)| {
+            *dl == DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES
+                && deps.iter().any(|dep| {
+                    dep.frame_sink_id == b_sink
+                        && dep.local_surface_id.parent_sequence_number == expected_grow_seq
+                })
+        }),
+        "parent Frame #1 must depend on child seq={expected_grow_seq} with deadline 4: {last_parent_deps:?}"
+    );
+    // While parent is pending, Display still shows pre-resize synced pixels (zero gutter).
+    let while_pending = readback(&mut display);
+    assert_eq!(
+        px_of(&while_pending, 150, top + 100),
+        [255, 255, 255, 255],
+        "no premature gutter while parent Frame #1 waits on child"
+    );
+
+    // Release child's held resized frame: child and parent activate atomically together.
+    let mut cascade_activated = Vec::new();
+    for (sink, lsid, frame) in held_frames.drain(..) {
+        let act = display.submit_compositor_frame(sink, lsid, frame);
+        cascade_activated.extend_from_slice(&act);
+        notify_activated(&clients, &mut first_frames, act);
+    }
+    assert!(
+        cascade_activated.iter().any(|a| a.sink == b_sink)
+            && cascade_activated.iter().any(|a| a.sink == parent_sink),
+        "releasing child must cascade-activate parent atomically: {cascade_activated:?}"
+    );
+    assert!(!display.has_pending_surfaces());
+    let after_grow = readback(&mut display);
+    assert_eq!(
+        px_of(&after_grow, 50, top + 50),
+        [0, 200, 0, 255],
+        "grown child top-left"
+    );
+    assert_eq!(
+        px_of(&after_grow, 150, top + 100),
+        [0, 200, 0, 255],
+        "grown child expanded region green immediately with zero gutter"
+    );
+    assert_eq!(
+        px_of(&after_grow, 240, top + 100),
+        [255, 255, 255, 255],
+        "outside grown child still white"
+    );
+
+    // 2. Shrink sync (200x140 -> 80x60) + rapid continuous resize convergence.
+    for (w, h) in [(120, 90), (150, 110), (180, 130), (140, 100), (80, 60)] {
+        eval_js(
+            &mut view,
+            &mut eval_id,
+            &format!(
+                "const f = document.getElementById('f'); f.style.width = '{w}px'; f.style.height = '{h}px';"
+            ),
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            None,
+            &mut held_frames,
+            None,
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+    }
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        &mut latest_seq,
+        2,
+    );
+    let after_shrink = readback(&mut display);
+    assert_eq!(
+        px_of(&after_shrink, 50, top + 50),
+        [0, 200, 0, 255],
+        "shrunk child green"
+    );
+    assert_eq!(
+        px_of(&after_shrink, 150, top + 100),
+        [255, 255, 255, 255],
+        "shrunk area restored to parent white"
+    );
+
+    // 3. 4-frame deadline timeout with opaque green OOPIF: right & bottom
+    //    gutter strips filled with child's CSS canvas `gutter_color` (green).
+    hold_sink = Some(b_sink);
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        "const f = document.getElementById('f'); f.style.width = '180px'; f.style.height = '120px';",
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !display.has_pending_surfaces() {
+        assert!(
+            Instant::now() < deadline,
+            "parent enters pending for opaque gutter test"
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            hold_sink,
+            &mut held_frames,
+            None,
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for tick in 1..DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES {
+        assert!(
+            display.tick_deadlines().is_empty(),
+            "parent stays pending on tick {tick}"
+        );
+    }
+    let expired = display.tick_deadlines();
+    assert!(
+        expired.iter().any(|a| a.sink == parent_sink),
+        "4th tick force-activates parent"
+    );
+    notify_activated(&clients, &mut first_frames, expired);
+    let opaque_gutter = readback(&mut display);
+    assert_eq!(
+        px_of(&opaque_gutter, 50, top + 50),
+        [0, 200, 0, 255],
+        "old child rect green"
+    );
+    assert_eq!(
+        px_of(&opaque_gutter, 150, top + 50),
+        [0, 200, 0, 255],
+        "right gutter filled with opaque child CSS background"
+    );
+    assert_eq!(
+        px_of(&opaque_gutter, 50, top + 100),
+        [0, 200, 0, 255],
+        "bottom gutter filled with opaque child CSS background"
+    );
+    assert_eq!(
+        px_of(&opaque_gutter, 220, top + 50),
+        [255, 255, 255, 255],
+        "outside iframe stays parent white"
+    );
+    for (sink, lsid, frame) in held_frames.drain(..) {
+        let act = display.submit_compositor_frame(sink, lsid, frame);
+        notify_activated(&clients, &mut first_frames, act);
+    }
+
+    // 4. Translucent OOPIF (`rgba(0, 0, 255, 0.5)`) on red parent: timeout
+    //    fills single-pass blended gutter with zero double-blending inside child_rect.
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        &format!(
+            "document.documentElement.style.background = 'rgb(255, 0, 0)';\
+             document.body.style.background = 'rgb(255, 0, 0)';\
+             const f = document.getElementById('f');\
+             f.style.width = '80px'; f.style.height = '60px'; f.src = '{c_url}';"
+        ),
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while {
+        let tree = view.web_contents().frame_tree();
+        let child = tree.children(tree.root())[0];
+        tree.url(child) != Some(c_url.as_str()) || view.web_contents().has_pending_subframe_loads()
+    } {
+        assert!(
+            Instant::now() < deadline,
+            "c.test translucent child commits"
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            None,
+            &mut held_frames,
+            None,
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        &mut latest_seq,
+        3,
+    );
+    let c_sink = child_sink_of(&view);
+    hold_sink = Some(c_sink);
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        "const f = document.getElementById('f'); f.style.width = '180px'; f.style.height = '120px';",
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !display.has_pending_surfaces() {
+        assert!(
+            Instant::now() < deadline,
+            "parent enters pending for translucent gutter test"
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            hold_sink,
+            &mut held_frames,
+            None,
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES {
+        let act = display.tick_deadlines();
+        notify_activated(&clients, &mut first_frames, act);
+    }
+    let translucent_gutter = readback(&mut display);
+    // 50% blue over opaque red = ~[128, 0, 128, 255]; double-blending would be ~[64, 0, 191, 255].
+    assert_rgba_near(
+        px_of(&translucent_gutter, 50, top + 50),
+        [128, 0, 128, 255],
+        4,
+        "translucent child_rect must not double-blend",
+    );
+    assert_rgba_near(
+        px_of(&translucent_gutter, 150, top + 50),
+        [128, 0, 128, 255],
+        4,
+        "translucent right gutter single-pass blend",
+    );
+    assert_rgba_near(
+        px_of(&translucent_gutter, 50, top + 100),
+        [128, 0, 128, 255],
+        4,
+        "translucent bottom gutter single-pass blend",
+    );
+    for (sink, lsid, frame) in held_frames.drain(..) {
+        let act = display.submit_compositor_frame(sink, lsid, frame);
+        notify_activated(&clients, &mut first_frames, act);
+    }
+
+    // 5. Transparent OOPIF (unset canvas background) on red parent: timeout
+    //    skips gutter quads so the parent's red shows through cleanly.
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        &format!(
+            "const f = document.getElementById('f');\
+             f.style.width = '80px'; f.style.height = '60px'; f.src = '{d_url}';"
+        ),
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while {
+        let tree = view.web_contents().frame_tree();
+        let child = tree.children(tree.root())[0];
+        tree.url(child) != Some(d_url.as_str()) || view.web_contents().has_pending_subframe_loads()
+    } {
+        assert!(
+            Instant::now() < deadline,
+            "d.test transparent child commits"
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            None,
+            &mut held_frames,
+            None,
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        &mut latest_seq,
+        4,
+    );
+    let d_sink = child_sink_of(&view);
+    hold_sink = Some(d_sink);
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        "const f = document.getElementById('f'); f.style.width = '180px'; f.style.height = '120px';",
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !display.has_pending_surfaces() {
+        assert!(
+            Instant::now() < deadline,
+            "parent enters pending for transparent gutter test"
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            hold_sink,
+            &mut held_frames,
+            None,
+            &mut last_parent_deps,
+            &mut latest_seq,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES {
+        let act = display.tick_deadlines();
+        notify_activated(&clients, &mut first_frames, act);
+    }
+    let transparent_gutter = readback(&mut display);
+    assert_eq!(
+        px_of(&transparent_gutter, 35, top + 35),
+        [0, 200, 0, 255],
+        "transparent child inner div green"
+    );
+    assert_eq!(
+        px_of(&transparent_gutter, 150, top + 50),
+        [255, 0, 0, 255],
+        "transparent child gutter shows parent red"
+    );
+
+    view.shutdown();
+}
+
+#[test]
+fn oopif_pixel_resize_sync_grow_shrink_rapid_and_gutter_timeout_in_process() {
+    run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(in_process());
+}
+
+#[test]
+fn oopif_pixel_resize_sync_grow_shrink_rapid_and_gutter_timeout_multi_process() {
+    run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(multi_process());
+}
+
+/// Dual-mode GPU pixel test verifying nested `A -> B -> A` dynamic resize
+/// propagation and immediate early-unblock (zero deadline ticks) plus Sad Frame
+/// recovery when a child crashes while its parent is pending on a resize.
+fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLauncher) {
+    use protocol::viz::{
+        CompositorFrame, CompositorFrameSinkMsg, CopyOutputRequest, FrameSinkId, LocalSurfaceId,
+    };
+    use shell::browser_view::BROWSER_FRAME_SINK;
+    use viz::{Display, GpuSharedImages, WgpuRenderer};
+
+    let srv_c = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: rgb(0, 0, 255); }</style>",
+        ),
+    )]);
+    let c_url = srv_c.url_for_host("c.test", "/");
+    let srv_a_inner = server(&[(
+        "/inner",
+        Route::ok(
+            "text/html",
+            "<!doctype html><style>html, body { margin: 0; background: rgb(255, 255, 0); }</style>",
+        ),
+    )]);
+    let a_inner_url = srv_a_inner.url_for_host("a.test", "/inner");
+    let srv_b = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(0, 200, 0); }}</style>\
+                 <iframe style='position: absolute; left: 25%; top: 25%; width: 50%; height: 50%; border: 0' src='{a_inner_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let b_url = srv_b.url_for_host("b.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!doctype html><style>html, body {{ margin: 0; background: rgb(255, 0, 0); }}</style>\
+                 <iframe id='f' style='position: absolute; left: 20px; top: 20px; width: 120px; height: 80px; border: 0' src='{b_url}'></iframe>"
+            ),
+        ),
+    )]);
+    let a_url = srv_a.url_for_host("a.test", "/");
+
+    let size = Size::new(400, 320);
+    let images = GpuSharedImages::new();
+    let mut display = Display::new(
+        WgpuRenderer::offscreen(size, images.clone()).expect("GPU adapter"),
+        BROWSER_FRAME_SINK,
+    );
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (host_tx, host_rx) = unbounded();
+    let partition = StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
+    let mut hosts = RenderProcessHosts::new();
+    let mut factory = OopifTabs {
+        launcher,
+        flags: RendererFlags {
+            test_fonts: true,
+            web_tests: false,
+            wait_for_all_pipeline_stages_before_draw: true,
+            automation: true,
+            user_agent: browser::user_agent(),
+            system_colors: gfx::SystemColors::DEFAULT,
+            num_raster_threads: None,
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: Default::default(),
+            new_content_rendering_delay: Duration::ZERO,
+        },
+        viz: viz_tx.clone(),
+        host: host_tx,
+        partition,
+    };
+    let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
+    let mut view = BrowserView::new(
+        first,
+        hosts,
+        viz_tx,
+        Some(images),
+        true,
+        Box::new(NoClipboard),
+    );
+    view.set_tab_factory(Box::new(factory));
+    view.resize(size, 1.0);
+    view.contents_mut(TabId(0)).unwrap().devtools_attach("s1");
+
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
+    let mut first_frames = std::collections::HashSet::new();
+    let mut frame_time = 0.0;
+    let mut held_frames: Vec<(FrameSinkId, LocalSurfaceId, CompositorFrame)> = Vec::new();
+    let mut eval_id = 0u64;
+
+    let notify_activated = |clients: &HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                            first_frames: &mut std::collections::HashSet<FrameSinkId>,
+                            activated: Vec<viz::ActivatedSurface>| {
+        for item in activated {
+            if let Some(client) = clients.get(&item.sink) {
+                if first_frames.insert(item.sink) {
+                    client.on_first_frame();
+                }
+                client.on_frame_token(item.frame_token);
+            }
+        }
+    };
+
+    let pump_viz =
+        |display: &mut Display<WgpuRenderer>,
+         begin_frames: &mut BeginFrameSource,
+         clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+         first_frames: &mut std::collections::HashSet<FrameSinkId>,
+         frame_time: &mut f64,
+         hold_sink: Option<FrameSinkId>,
+         held_frames: &mut Vec<(FrameSinkId, LocalSurfaceId, CompositorFrame)>| {
+            while let Ok(msg) = viz_rx.try_recv() {
+                if let VizMsg::FrameSink(sink, ref sink_msg) = msg {
+                    begin_frames.did_receive(sink, sink_msg);
+                }
+                match msg {
+                    VizMsg::RegisterFrameSinkId(sink, observer) => {
+                        let bf = observer.clone();
+                        display.add_frame_sink(sink);
+                        begin_frames
+                            .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
+                        clients.insert(sink, observer);
+                    }
+                    VizMsg::InvalidateFrameSinkId(sink) => {
+                        begin_frames.remove_client(sink);
+                        clients.remove(&sink);
+                        first_frames.remove(&sink);
+                        let activated = display.remove_frame_sink(sink);
+                        notify_activated(clients, first_frames, activated);
+                    }
+                    VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
+                        display.register_frame_sink_hierarchy(parent, child);
+                    }
+                    VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
+                        let activated = display.unregister_frame_sink_hierarchy(parent, child);
+                        notify_activated(clients, first_frames, activated);
+                    }
+                    VizMsg::FrameSink(
+                        sink,
+                        CompositorFrameSinkMsg::CreateSharedImage {
+                            mailbox,
+                            size,
+                            pixels,
+                        },
+                    ) => {
+                        display.create_shared_image(sink, mailbox, size, &pixels);
+                        display.flush_shared_images();
+                        drop(pixels);
+                        if let Some(client) = clients.get(&sink) {
+                            client.on_pixels_returned(mailbox);
+                        }
+                    }
+                    VizMsg::FrameSink(
+                        sink,
+                        CompositorFrameSinkMsg::DestroySharedImage { mailbox },
+                    ) => {
+                        display.destroy_shared_image(sink, mailbox);
+                    }
+                    VizMsg::FrameSink(
+                        sink,
+                        CompositorFrameSinkMsg::SubmitCompositorFrame {
+                            local_surface_id,
+                            frame,
+                        },
+                    ) => {
+                        if hold_sink == Some(sink) {
+                            held_frames.push((sink, local_surface_id, frame));
+                        } else {
+                            let activated =
+                                display.submit_compositor_frame(sink, local_surface_id, frame);
+                            notify_activated(clients, first_frames, activated);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if begin_frames.wants_begin_frame() {
+                begin_frames.issue(*frame_time);
+                *frame_time += 1000.0 / 60.0;
+            }
+            if display.needs_draw() {
+                display.draw_and_swap();
+            }
+        };
+
+    let readback = |display: &mut Display<WgpuRenderer>| -> protocol::viz::CopyOutputResult {
+        let copy = Arc::new(std::sync::Mutex::new(None));
+        let into = copy.clone();
+        display.request_copy_of_output(CopyOutputRequest::new(move |res| {
+            *into.lock().unwrap() = res;
+        }));
+        assert!(display.draw_and_swap(), "display draws composite frame");
+        copy.lock().unwrap().take().expect("copy output result")
+    };
+
+    let px_of = |copy: &protocol::viz::CopyOutputResult, x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * copy.size.width + x) * 4) as usize;
+        copy.pixels[i..i + 4].try_into().unwrap()
+    };
+
+    let sync_state = |view: &mut BrowserView,
+                      display: &mut Display<WgpuRenderer>,
+                      begin_frames: &mut BeginFrameSource,
+                      clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                      first_frames: &mut std::collections::HashSet<FrameSinkId>,
+                      frame_time: &mut f64,
+                      state_id: u64| {
+        view.contents_mut(TabId(0))
+            .unwrap()
+            .request_visual_state(state_id);
+        let deadline = Instant::now() + TIMEOUT;
+        let mut ready = false;
+        let mut dummy_held = Vec::new();
+        while !ready {
+            assert!(Instant::now() < deadline, "visual state {state_id} settles");
+            pump_viz(
+                display,
+                begin_frames,
+                clients,
+                first_frames,
+                frame_time,
+                None,
+                &mut dummy_held,
+            );
+            if let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(10)) {
+                for (_, msg) in view.on_contents_event(tab, event) {
+                    if matches!(msg, RendererHostMsg::VisualStateReady { request_id, .. } if request_id == state_id)
+                    {
+                        ready = true;
+                    }
+                }
+            }
+        }
+        pump_viz(
+            display,
+            begin_frames,
+            clients,
+            first_frames,
+            frame_time,
+            None,
+            &mut dummy_held,
+        );
+    };
+
+    let eval_js = |view: &mut BrowserView, eval_id: &mut u64, expr: &str| {
+        *eval_id += 1;
+        let msg = serde_json::json!({
+            "id": *eval_id,
+            "method": "Runtime.evaluate",
+            "params": { "expression": format!("(() => {{ {expr} }})()"), "returnByValue": true }
+        })
+        .to_string();
+        view.web_contents().devtools_message("s1", msg, false);
+    };
+
+    view.navigate(&a_url);
+    let main_nav_id = view.web_contents().latest_navigation_id();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut main_loaded = false;
+    while !main_loaded || view.web_contents().has_pending_subframe_loads() {
+        assert!(Instant::now() < deadline, "A -> B -> A loads");
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            None,
+            &mut held_frames,
+        );
+        if let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(10)) {
+            for (delivered_tab, msg) in view.on_contents_event(tab, event) {
+                if delivered_tab == TabId(0)
+                    && matches!(
+                        msg,
+                        RendererHostMsg::DidFinishLoad { navigation_id, .. }
+                            if navigation_id == main_nav_id
+                    )
+                {
+                    main_loaded = true;
+                }
+            }
+        }
+    }
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        1,
+    );
+    let top = view
+        .web_view_bounds(TabId(0))
+        .expect("web view bounds")
+        .y
+        .round() as u32;
+
+    // 1. Nested A -> B -> A resize (B grows from 120x80 to 240x160; inner A is
+    //    50%x50% centered inside B, so inner A moves/grows from (50..110, 40..80)
+    //    to (80..200, 60..140) in document coordinates).
+    let before = readback(&mut display);
+    assert_eq!(
+        px_of(&before, 10, top + 10),
+        [255, 0, 0, 255],
+        "outer A red"
+    );
+    assert_eq!(
+        px_of(&before, 30, top + 30),
+        [0, 200, 0, 255],
+        "middle B green"
+    );
+    assert_eq!(
+        px_of(&before, 80, top + 60),
+        [255, 255, 0, 255],
+        "inner A yellow"
+    );
+    assert_eq!(
+        px_of(&before, 160, top + 110),
+        [255, 0, 0, 255],
+        "outside B red"
+    );
+
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        "const f = document.getElementById('f'); f.style.width = '240px'; f.style.height = '160px';",
+    );
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        2,
+    );
+    let after_aba = readback(&mut display);
+    assert_eq!(
+        px_of(&after_aba, 10, top + 10),
+        [255, 0, 0, 255],
+        "outer A red after resize"
+    );
+    assert_eq!(
+        px_of(&after_aba, 240, top + 160),
+        [0, 200, 0, 255],
+        "expanded B green"
+    );
+    assert_eq!(
+        px_of(&after_aba, 160, top + 110),
+        [255, 255, 0, 255],
+        "responsive inner A (in Process A) resized inside B"
+    );
+
+    // 2. Crash B while outer A is pending on a grow resize: Viz immediately
+    //    early-unblocks outer A without waiting 4 deadline ticks, draws the
+    //    Sad Frame, and recovers cleanly when navigated to c.test (blue).
+    let (child, r_b, b_sink) = {
+        let tree = view.web_contents().frame_tree();
+        let child = tree.children(tree.root())[0];
+        (
+            child,
+            tree.renderer_id(child).unwrap(),
+            tree.frame_sink_id(child).unwrap(),
+        )
+    };
+    let hold_sink = Some(b_sink);
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        "const f = document.getElementById('f'); f.style.width = '300px'; f.style.height = '180px';",
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !display.has_pending_surfaces() {
+        assert!(
+            Instant::now() < deadline,
+            "outer A enters pending before child crash"
+        );
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            hold_sink,
+            &mut held_frames,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Crash B without calling tick_deadlines(): InvalidateFrameSinkId /
+    // UnregisterFrameSinkHierarchy must unblock outer A immediately.
+    held_frames.clear();
+    view.update_contents(TabId(0), |contents, hosts| {
+        contents.received_bad_message_from(hosts, r_b, browser::BadMessageReason::Channel);
+    });
+    assert!(view.web_contents().frame_tree().is_crashed(child));
+    pump_viz(
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        None,
+        &mut held_frames,
+    );
+    assert!(
+        !display.has_pending_surfaces(),
+        "child crash must early-unblock pending parent immediately without 4 deadline ticks"
+    );
+
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        3,
+    );
+    let crashed = readback(&mut display);
+    assert_rgba_near(
+        px_of(&crashed, 35, top + 35),
+        [248, 249, 250, 255],
+        2,
+        "sad frame gray after crash",
+    );
+
+    // Recover by navigating `#f` to c.test (blue).
+    eval_js(
+        &mut view,
+        &mut eval_id,
+        &format!("document.getElementById('f').src = '{c_url}';"),
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while {
+        let tree = view.web_contents().frame_tree();
+        let child = tree.children(tree.root())[0];
+        tree.is_crashed(child)
+            || tree.url(child) != Some(c_url.as_str())
+            || view.web_contents().has_pending_subframe_loads()
+    } {
+        assert!(Instant::now() < deadline, "c.test recovers crashed iframe");
+        pump_viz(
+            &mut display,
+            &mut begin_frames,
+            &mut clients,
+            &mut first_frames,
+            &mut frame_time,
+            None,
+            &mut held_frames,
+        );
+        while let Ok((tab, event)) = host_rx.try_recv() {
+            let _ = view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    sync_state(
+        &mut view,
+        &mut display,
+        &mut begin_frames,
+        &mut clients,
+        &mut first_frames,
+        &mut frame_time,
+        4,
+    );
+    let recovered = readback(&mut display);
+    assert_eq!(
+        px_of(&recovered, 150, top + 100),
+        [0, 0, 255, 255],
+        "recovered blue OOPIF"
+    );
+
+    view.shutdown();
+}
+
+#[test]
+fn oopif_pixel_nested_aba_resize_and_crash_early_unblock_in_process() {
+    run_oopif_nested_aba_resize_and_crash_early_unblock(in_process());
+}
+
+#[test]
+fn oopif_pixel_nested_aba_resize_and_crash_early_unblock_multi_process() {
+    run_oopif_nested_aba_resize_and_crash_early_unblock(multi_process());
+}

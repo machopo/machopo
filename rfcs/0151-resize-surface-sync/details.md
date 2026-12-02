@@ -48,6 +48,11 @@ struct SinkSurfaces {
     active: VecDeque<Surface>,
     /// At most one frame waiting on `activation_dependencies`.
     pending: Option<PendingSurface>,
+    /// Dependencies whose activation deadline already expired while this sink
+    /// was pending (keyed by child `FrameSinkId`), preventing subsequent parent
+    /// scroll/animation frames from re-stalling every 4 frames on a hung child
+    /// while still granting a full deadline to any newer `seq + 1` or fresh token.
+    expired_dependencies: HashMap<FrameSinkId, LocalSurfaceId>,
 }
 
 struct PendingSurface {
@@ -68,6 +73,7 @@ struct PendingSurface {
    - 對 `frame.metadata.activation_dependencies` 中每筆 `dep`：
      - 若 `dep.frame_sink_id == sink`（自依賴）或 `!self.allows_embed(sink, dep.frame_sink_id)`（未授權，含剛撤銷的在途幀），忽略該依賴（避免惡意或競態自鎖）。
      - 若 `self.is_dependency_satisfied(dep)` 為真（目標 sink 的 `active` 中已有同 `EmbedToken` 且 `>= dep.local_surface_id` 的幀），視為已滿足。
+     - 若該 embedder 維持相同 `EmbedToken` 且 `expired_dependencies` 中已記有對同一 `(dep.frame_sink_id, dep.embed_token)` 且 `>= dep.local_surface_id` 的逾時記錄，忽略該依賴（避免卡死子頁讓父頁後續捲動／動畫每 4 幀重停一次，而子頁若出現新版 `seq + 1` 或新 token 仍可重獲完整 4 幀等待）。
      - 其餘加入 `unsatisfied`。
 3. **立即啟用 vs 進入 `pending`**：
    - 若 `unsatisfied.is_empty()` 或 `frame.metadata.deadline_in_frames == 0`：
@@ -90,22 +96,22 @@ struct PendingSurface {
   - `remove(sink)`（`InvalidateFrameSinkId`）：清除 `sink` 的 `active`/`pending` 與 `hierarchy` 邊，並從所有其他 `pending` 的 `dependencies` 移除 `dep.frame_sink_id == sink`；歸空者立刻連鎖啟用。
   - `unregister_hierarchy(parent, child)`：若 `parent` 有 `pending` 正在等 `child`，立即移除該筆依賴；歸空者立刻啟用。
 - **`tick_deadlines()`**：
-  - 對每個有 `pending` 的 sink 執行 `remaining_frames = remaining_frames.saturating_sub(1)`；凡歸 `0` 者取出並依工作佇列啟用（子先父後或由上而下均可，啟用任一者時同樣會檢查並喚醒相依上層）。
+  - 對每個有 `pending` 的 sink 執行 `remaining_frames = remaining_frames.saturating_sub(1)`；凡歸 `0` 者取出，將其尚未滿足的依賴記進該 sink 的 `expired_dependencies`（供後續同 token 捲動／動畫略過已卡死子頁，並於子激活、父換 token、`unregister_hierarchy` 或 `remove` 時清除），並依工作佇列啟用（子先父後或由上而下均可，啟用任一者時同樣會檢查並喚醒相依上層）。
 
 ### 2.4 `SurfaceRange` 解析與多版本鍵值防碰撞
 
-- **`resolve_surface_range(embedder, range) -> Option<(FrameSinkId, &Surface)>`**：
+- **`resolve_surface_range_excluding(embedder, range, visited) -> Option<(FrameSinkId, &Surface)>`**：
   1. 若 `allows_embed(embedder, range.end.frame_sink_id)`：
      - 檢查 `range.start` 是否與 `range.end` 同 `(FrameSinkId, EmbedToken)`，記下下界 `min_lsid = start.map(|s| s.local_surface_id)`。
      - 由新到舊遍歷 `end.frame_sink_id` 的 `active`：回傳第一個同 `end.embed_token`、且 `!end.is_older_than(&s.lsid)`（即 `s.lsid <= end`）、且若同 token 下界存在則 `!s.lsid.is_older_than(&min_lsid)`（即 `s.lsid >= start`）的 `Surface`。
-     - *註*：這同時保護「子早於父」（`C(2)` 已進 `active`，`P(1)` 帶 `end = C(1)` 仍能命中 `active` 裡的 `C(1)`）與「連續 resize fallback」（`start = C(1), end = C(4)` 時就算只收到 `C(1)` 也能命中 `C(1)`）。
+     - *註*：這同時保護「子早於父」（`C(2)` 已進 `active`，`P(1)` 帶 `end = C(1)` 仍能命中 `active` 裡的 `C(1)`）與「連續 resize fallback」（`start = C(0), end = C(4)` 時就算只收到初始 `C(0)` 也能命中 `C(0)`）。
   2. 若第 1 步未命中，且 `range.start` 為 `Some(start)` 且 `(start.frame_sink_id, start.embed_token) != (end.frame_sink_id, end.embed_token)`（例如主頁跨站導覽 `fallback_sink`）：
      - 若 `allows_embed(embedder, start.frame_sink_id)`，在 `start.frame_sink_id` 的 `active` 中從新到舊取最新同 `start.embed_token` 的 `Surface`。
 - **三處鍵值升級**：
   - `SurfaceAggregator` 讀取 texture 對應 `SharedImageHandle` 時，直接查已解析 `surface.images.get(&resource_id)`，不再呼叫 `manager.image(sink, resource_id)`。
-  - `SurfaceAggregator::resource_ids` 鍵從 `(FrameSinkId, ResourceId)` 改為 `(SurfaceId, ResourceId)`；平時 `LocalSurfaceId` 不變零額外映射，resize 換版時 `WgpuRenderer::sync_resources` 對 `SharedImage` 僅做 `Arc::clone`（不重傳 GPU 紋理），同時杜絕惡意 renderer 跨版本重複 `ResourceId` 撞鍵。
+  - `SurfaceAggregator::resource_ids` 鍵從 `(FrameSinkId, ResourceId)` 改為 `(SurfaceId, ResourceId)`（且同幀內先查 `out.used_ids` 再查 `self.resource_ids`）；平時 `LocalSurfaceId` 不變零額外映射，resize 換版時 `WgpuRenderer::sync_resources` 對 `SharedImage` 僅做 `Arc::clone`（不重傳 GPU 紋理），同時杜絕惡意 renderer 跨版本重複 `ResourceId` 撞鍵。
   - `PassKey` 從 `Own(FrameSinkId, RenderPassId)` / `Surface(FrameSinkId, RenderPassId, w, h)` 升級為攜帶 `SurfaceId`，避免同幀引用同 sink 兩版本時 render pass 誤去重。
-- **`HitTestAggregator` 同步**：`crates/viz/src/hit_test.rs` 的 `append_children` 改走同一支 `manager.resolve_surface_range(sink, region.surface_range)`，確保點擊與實際繪製版本嚴格一致。
+- **`HitTestAggregator` 同步**：`crates/viz/src/hit_test.rs` 的 `append_children` 改走同一支 `manager.resolve_surface_range_excluding(sink, region.surface_range, visited)`，確保點擊與實際繪製版本嚴格一致。
 
 ---
 
@@ -147,26 +153,27 @@ struct PendingSurface {
 ```
 1. update_style_and_layout()
 2. update_pre_paint()                     ← 算出最新 remote_frame_geometries
-3. [新增] advance_remote_frame_visuals()  ← 對每個已 attached 且有 (sink, token) 的 RemoteFrame：
-     - 換算實體 physical_size = snap(css_size * dsf)
-     - 檢查 (physical_size, dsf) 是否改變，或 parent_sequence_number == 0 且 physical_size 非空
+3. [新增] advance_remote_frame_visuals()  ← 對每個已 attached 且有 (sink, token) 的 RemoteFrame（僅 sync_remote_visuals == true）：
+     - 換算實體 physical_size = snap_subframe_physical_size(css_size, dsf)
+     - 檢查 (physical_size, dsf) 是否改變、force_reallocate 為真，或 parent_sequence_number == 0 且 physical_size 非空
      - 若是：父端 ParentLocalSurfaceIdAllocator::generate_id() → N+1
      - 記錄是否需要同步等待：sync_deadline = visible && !viewport_intersection.is_empty() && !physical_size.is_empty()
-     - 立即送出 RendererHostMsg::SynchronizeChildVisualProperties { ..., local_surface_id: Some(new_lsid) }
+     - 暫存待送之 RendererHostMsg::SynchronizeChildVisualProperties { ..., local_surface_id: Some(new_lsid) }
 4. paint() + PaintArtifactCompositor::update()
      - 讀到剛剛更新的 SurfaceId(N+1) 與 sync_deadline
      - 建出 Layer::Surface {
          surface_range: SurfaceRange {
-             start: Some(SurfaceId(sink, LocalSurfaceId { parent: 1, child: 0, embed_token })),
+             start: Some(SurfaceId(sink, LocalSurfaceId { parent: 0, child: 0, embed_token })),
              end: SurfaceId(sink, new_lsid),
          },
          deadline_in_frames: sync_deadline.then_some(DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES),
          ...
        }
-5. layer_tree_host.commit(promises)       ← ★ Frame #1 直接帶 N+1 與 activation_dependency 送進 Viz！
+5. take_pending_child_visual_sync()       ← ★ commit 前立刻送出 SynchronizeChildVisualProperties 給 Browser
+6. layer_tree_host.commit(promises)       ← ★ Frame #1 直接帶 N+1 與 activation_dependency 送進 Viz！
 ```
 
-*(註：`documents.rs` 原本在 `commit()` 之後呼叫的 `synchronize_child_visual_properties()` 保留給非 lifecycle 路徑，例如收到子 `UpdateVisualProperties` 僅改 `viewport_intersection`/`throttled` 尚未重畫時向下傳遞節流狀態，這類純 intersection 變動不遞增 `parent_sequence_number`。)*
+*(註：非 lifecycle 路徑例如僅收到 `UpdateVisualProperties` 改動 `viewport_intersection`/`throttled` 或 `SwapLocalToRemote` 時，透過 `FrameView::propagate_remote_frame_intersections()` 送出 `local_surface_id: None`，不遞增 `parent_sequence_number`；DevTools 斷點暫停期間的 `devtools.rs` 重繪傳 `sync_remote_visuals = false`。)*
 
 ### 4.2 跨行程競態與安全邊界逐項檢核
 
@@ -196,12 +203,13 @@ struct PendingSurface {
 - 每次 `display.submit_compositor_frame`、`display.tick_deadlines()`、`display.remove_frame_sink`、`display.unregister_frame_sink_hierarchy` 回傳 `activated: Vec<(FrameSinkId, u64)>`：
   - 統一呼叫共用 helper `notify_activated(&clients, &mut first_frames, activated)` 觸發 `client.on_first_frame()` 與 `client.on_frame_token(token)`。
 
-### 5.2 `Display::resize` 與 Root Pending 延後重繪
+### 5.2 `Display::resize`、`BrowserWindow::resize` 與 Root Pending 延後重繪
 
-在 `crates/viz/src/display.rs`：
-- 新增 `output_size: Option<Size>`（於 `Display::resize(size)` 更新）。
+在 `crates/viz/src/display.rs`、`crates/viz/src/wgpu_renderer.rs` 與 `crates/shell/src/browser_window.rs`：
+- `BrowserWindow::resize` 改為先呼叫 `self.view.resize`（送出新尺寸且帶 `activation_dependency` 的 root 幀）再送 `DisplayMsg::Resize`，藉 FIFO channel 因果順序保證 Viz 處理 resize 時已經看見匹配的 pending root 幀。
+- `WgpuRenderer::resize` 對 `Output::Surface` 僅更新目標尺寸並設 `needs_reconfigure = true`（`apply_surface_resize`），延後至 `WgpuRenderer::draw()` 實際要繪製前才呼叫一次 `surface.configure()`，避免連續拖曳期間於跳過繪製或同批次排隊的多筆 `DisplayMsg::Resize` 上重複觸發 DX12 `ResizeBuffers` 管線停頓。
+- `Display` 新增 `output_size: Option<Size>`（於 `Display::resize(size)` 更新）。
 - 在 `draw_and_swap()` 開頭檢查：若 `self.surfaces.has_pending_for(self.root_frame_sink)` 且該 pending root 幀的 `size_in_pixels() == output_size`（代表 `BrowserView` 已提交匹配新視窗尺寸的新 root 幀，正等 4 幀內的 tab 同步），則**延後本次 `draw_and_swap()`**（保留 `needs_draw = false`，待 root 啟用時 `activate_surface` 會再設 `needs_draw = true`），避免把舊尺寸 active chrome 畫進已放大的 swapchain 造成露邊。
-- 若 `BrowserWindow::resize` 與 `BrowserView::resize` 跨兩個 batch 到達（極罕見），`Display::resize` 先保留舊 swapchain 尺寸或僅在收到匹配新尺寸的 root frame（或無 pending 時的下一次 redraw）才呈現。
 
 ### 5.3 `headless.rs` 真實時間 Deadline Tick
 

@@ -976,6 +976,20 @@ impl RendererReceiver {
             .state
             .sync_wait(request_id, |extra| extra.shutting_down)
     }
+
+    /// Drains currently queued `RendererMsg`s sent from the browser without
+    /// blocking, for tests that stand in for a renderer.
+    pub fn drain_browser_messages_for_testing(
+        &self,
+    ) -> Vec<(Option<LocalFrameToken>, RendererMsg)> {
+        let mut out = Vec::new();
+        while let Some(task) = self.scheduler.try_next(TaskQueues::ALL) {
+            if let MainThreadTask::Browser { local_root, msg } = task {
+                out.push((local_root, *msg));
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

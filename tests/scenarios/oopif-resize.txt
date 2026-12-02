@@ -1,0 +1,35 @@
+# Cross-site OOPIF resize synchronization and dark-canvas top-level window
+# resize: script-driven grow/shrink and responsive window resizes keep parent
+# and cross-site child frames synchronized.
+window size=800x600
+navigate-site a.test pages/oopif-resize-parent.html
+wait-loaded
+wait-text #child-size "child 240x120"
+
+# 1. Grow the cross-site iframe by script.
+capture before-grow
+click #grow
+wait-text #child-size "child 420x200"
+expect-differs before-grow #child-frame
+screenshot oopif-grown
+
+# 2. Shrink the cross-site iframe by script.
+capture before-shrink
+click #shrink
+wait-text #child-size "child 180x90"
+expect-differs before-shrink
+
+# 3. Switch the iframe to responsive viewport width and resize the top-level
+#    window narrow then wide.
+click #responsive
+wait-text #child-size "child 736x180"
+capture wide-before
+resize 560 520
+wait-text #child-size "child 496x180"
+expect-differs wide-before
+screenshot window-narrow
+capture narrow-before
+resize 920 620
+wait-text #child-size "child 856x180"
+expect-differs narrow-before
+screenshot window-wide
