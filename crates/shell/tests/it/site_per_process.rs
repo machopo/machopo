@@ -1229,13 +1229,27 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
                     begin_frames.remove_client(sink);
                     clients.remove(&sink);
                     first_frames.remove(&sink);
-                    display.remove_frame_sink(sink);
+                    for item in display.remove_frame_sink(sink) {
+                        if let Some(client) = clients.get(&item.sink) {
+                            if first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
+                        }
+                    }
                 }
                 VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
                     display.register_frame_sink_hierarchy(parent, child);
                 }
                 VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                    display.unregister_frame_sink_hierarchy(parent, child);
+                    for item in display.unregister_frame_sink_hierarchy(parent, child) {
+                        if let Some(client) = clients.get(&item.sink) {
+                            if first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
+                        }
+                    }
                 }
                 VizMsg::FrameSink(
                     sink,
@@ -1262,13 +1276,13 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
                         frame,
                     },
                 ) => {
-                    let token = frame.metadata.frame_token;
-                    display.submit_compositor_frame(sink, local_surface_id, frame);
-                    if let Some(client) = clients.get(&sink) {
-                        if first_frames.insert(sink) {
-                            client.on_first_frame();
+                    for item in display.submit_compositor_frame(sink, local_surface_id, frame) {
+                        if let Some(client) = clients.get(&item.sink) {
+                            if first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
                         }
-                        client.on_frame_token(token);
                     }
                 }
                 _ => {}
@@ -2227,13 +2241,27 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
                     begin_frames.remove_client(sink);
                     clients.remove(&sink);
                     first_frames.remove(&sink);
-                    display.remove_frame_sink(sink);
+                    for item in display.remove_frame_sink(sink) {
+                        if let Some(client) = clients.get(&item.sink) {
+                            if first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
+                        }
+                    }
                 }
                 VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
                     display.register_frame_sink_hierarchy(parent, child);
                 }
                 VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                    display.unregister_frame_sink_hierarchy(parent, child);
+                    for item in display.unregister_frame_sink_hierarchy(parent, child) {
+                        if let Some(client) = clients.get(&item.sink) {
+                            if first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
+                        }
+                    }
                 }
                 VizMsg::FrameSink(
                     sink,
@@ -2260,13 +2288,13 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
                         frame,
                     },
                 ) => {
-                    let token = frame.metadata.frame_token;
-                    display.submit_compositor_frame(sink, local_surface_id, frame);
-                    if let Some(client) = clients.get(&sink) {
-                        if first_frames.insert(sink) {
-                            client.on_first_frame();
+                    for item in display.submit_compositor_frame(sink, local_surface_id, frame) {
+                        if let Some(client) = clients.get(&item.sink) {
+                            if first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
                         }
-                        client.on_frame_token(token);
                     }
                 }
                 _ => {}
@@ -3328,13 +3356,27 @@ impl OopifDisplayHarness {
                     self.begin_frames.remove_client(sink);
                     self.clients.remove(&sink);
                     self.first_frames.remove(&sink);
-                    self.display.remove_frame_sink(sink);
+                    for item in self.display.remove_frame_sink(sink) {
+                        if let Some(client) = self.clients.get(&item.sink) {
+                            if self.first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
+                        }
+                    }
                 }
                 VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
                     self.display.register_frame_sink_hierarchy(parent, child);
                 }
                 VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                    self.display.unregister_frame_sink_hierarchy(parent, child);
+                    for item in self.display.unregister_frame_sink_hierarchy(parent, child) {
+                        if let Some(client) = self.clients.get(&item.sink) {
+                            if self.first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
+                        }
+                    }
                 }
                 VizMsg::FrameSink(
                     sink,
@@ -3362,14 +3404,16 @@ impl OopifDisplayHarness {
                         frame,
                     },
                 ) => {
-                    let token = frame.metadata.frame_token;
-                    self.display
-                        .submit_compositor_frame(sink, local_surface_id, frame);
-                    if let Some(client) = self.clients.get(&sink) {
-                        if self.first_frames.insert(sink) {
-                            client.on_first_frame();
+                    for item in self
+                        .display
+                        .submit_compositor_frame(sink, local_surface_id, frame)
+                    {
+                        if let Some(client) = self.clients.get(&item.sink) {
+                            if self.first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
                         }
-                        client.on_frame_token(token);
                     }
                 }
                 _ => {}

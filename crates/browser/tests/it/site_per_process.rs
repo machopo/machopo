@@ -1288,11 +1288,14 @@ fn embedded_surfaces(frame: &CompositorFrame) -> Vec<(SurfaceId, Option<SurfaceI
             pass.quad_list
                 .iter()
                 .filter_map(|quad| match quad.material {
-                    Material::Surface {
-                        surface_id,
-                        fallback,
-                        ..
-                    } => Some((surface_id, fallback)),
+                    Material::Surface { surface_range, .. } => {
+                        let cross_allocation_fallback = surface_range.start.filter(|s| {
+                            s.frame_sink_id != surface_range.end.frame_sink_id
+                                || s.local_surface_id.embed_token
+                                    != surface_range.end.local_surface_id.embed_token
+                        });
+                        Some((surface_range.end, cross_allocation_fallback))
+                    }
                     _ => None,
                 })
         })

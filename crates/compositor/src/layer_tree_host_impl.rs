@@ -9,7 +9,7 @@ use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
     FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
     MAX_HIT_TEST_REGIONS, Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState,
-    TransferableResource,
+    SurfaceId, SurfaceRange, TransferableResource,
 };
 use raster::PlaybackParams;
 
@@ -1751,6 +1751,7 @@ impl LayerTreeHostImpl {
                 device_scale_factor: tree.device_scale_factor,
                 frame_token: token,
                 root_background_color: tree.background_color,
+                ..Default::default()
             },
             resource_list: resources,
             render_pass_list: passes,
@@ -1872,8 +1873,7 @@ impl LayerTreeHostImpl {
                 flags = flags.union(HitTestFlags::ASK);
             }
             regions.push(HitTestRegion {
-                surface_id: surface.surface_id,
-                fallback: surface.fallback_surface_id,
+                surface_range: surface_range_for(surface.surface_id, surface.fallback_surface_id),
                 flags,
                 rect,
                 transform: to_surface,
@@ -1887,6 +1887,21 @@ impl LayerTreeHostImpl {
             })
         })
     }
+}
+
+/// Builds a [`SurfaceRange`] from a layer's target `surface_id` and optional
+/// explicit cross-sink `fallback`, defaulting to same-token fallback down to
+/// sequence 0 when `fallback` is `None`.
+fn surface_range_for(surface_id: SurfaceId, fallback: Option<SurfaceId>) -> SurfaceRange {
+    let start = fallback.or(Some(SurfaceId {
+        frame_sink_id: surface_id.frame_sink_id,
+        local_surface_id: LocalSurfaceId {
+            parent_sequence_number: 0,
+            child_sequence_number: 0,
+            embed_token: surface_id.local_surface_id.embed_token,
+        },
+    }));
+    SurfaceRange::new(start, surface_id)
 }
 
 /// A group of what a frame draws into one pass: the root's, or an effect's
@@ -2475,8 +2490,10 @@ impl Drawing<'_> {
                     rect,
                     shared_quad_state: index,
                     material: Material::Surface {
-                        surface_id: layer.surface_id,
-                        fallback: layer.fallback_surface_id,
+                        surface_range: surface_range_for(
+                            layer.surface_id,
+                            layer.fallback_surface_id,
+                        ),
                         default_background_color: layer.background_color,
                     },
                 });
@@ -3166,6 +3183,7 @@ mod tests {
                 device_scale_factor: 1.0,
                 frame_token: 1,
                 root_background_color: Color::WHITE,
+                ..Default::default()
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
@@ -4905,8 +4923,7 @@ mod tests {
         assert_eq!(
             quads[0].material,
             Material::Surface {
-                surface_id,
-                fallback: None,
+                surface_range: super::surface_range_for(surface_id, None),
                 default_background_color: Color::WHITE
             }
         );
@@ -6774,7 +6791,15 @@ mod tests {
         let frame = frames.last().unwrap();
         // `opacity: 0` surface is skipped from drawn quads, yet present in hit_test;
         // `pointer-events: none` (`non_hittable_sid`) is drawn, yet omitted from hit_test.
-        let drawn_surfaces: Vec<_> = frame.embedded_surfaces().collect();
+        let drawn_surfaces: Vec<_> = frame
+            .render_pass_list
+            .iter()
+            .flat_map(|pass| pass.quad_list.iter())
+            .filter_map(|quad| match quad.material {
+                Material::Surface { surface_range, .. } => Some(surface_range.end),
+                _ => None,
+            })
+            .collect();
         assert_eq!(drawn_surfaces, vec![top_ask_sid, non_hittable_sid]);
 
         let list = frame.hit_test.as_ref().expect("hit_test present");
@@ -6782,7 +6807,7 @@ mod tests {
         assert_eq!(list.bounds, RectF::new(0.0, 0.0, 200.0, 200.0));
         // Front-to-back order: top_ask_sid first, then opacity: 0 zero_opacity_sid.
         assert_eq!(list.regions.len(), 2);
-        assert_eq!(list.regions[0].surface_id, top_ask_sid);
+        assert_eq!(list.regions[0].surface_range.end, top_ask_sid);
         assert_eq!(
             list.regions[0].flags,
             HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK)
@@ -6790,8 +6815,10 @@ mod tests {
         assert_eq!(list.regions[0].rect, RectF::new(0.0, 0.0, 60.0, 40.0));
         assert_eq!(list.regions[0].transform, Transform::translate(10.0, 30.0));
 
-        assert_eq!(list.regions[1].surface_id, zero_opacity_sid);
-        assert_eq!(list.regions[1].fallback, Some(fallback_sid));
+        assert_eq!(
+            list.regions[1].surface_range,
+            protocol::viz::SurfaceRange::new(Some(fallback_sid), zero_opacity_sid)
+        );
         assert_eq!(list.regions[1].flags, HitTestFlags::CHILD_SURFACE);
         assert_eq!(list.regions[1].rect, RectF::new(0.0, 0.0, 100.0, 80.0));
         assert_eq!(list.regions[1].transform, Transform::translate(20.0, 40.0));

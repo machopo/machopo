@@ -222,7 +222,11 @@ impl SinkAuth {
         if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
             let mut referenced_revoked: Vec<(FrameSinkId, EmbedToken)> = Vec::new();
             let entry = self.embeds.get(&frame_sink_id);
-            for surface in frame.embedded_surfaces().chain(frame.hit_test_surfaces()) {
+            for surface in frame
+                .embedded_surfaces()
+                .chain(frame.hit_test_surfaces())
+                .chain(frame.activation_dependency_surfaces())
+            {
                 let child = surface.frame_sink_id;
                 let token = surface.local_surface_id.embed_token;
                 let active_ok = entry.is_some_and(|e| e.active.get(&child) == Some(&token));
@@ -3676,7 +3680,7 @@ pub(crate) mod tests {
     fn sink_auth_enforces_embed_token_and_prunes_revoked_after_clean_frame() {
         use protocol::viz::{
             CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
-            LocalSurfaceId, Material, RenderPassId, SharedQuadState, SurfaceId,
+            LocalSurfaceId, Material, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
         };
 
         let parent = FrameSinkId {
@@ -3699,15 +3703,14 @@ pub(crate) mod tests {
             let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
             let material = match embedded {
                 Some((sink, token)) => Material::Surface {
-                    surface_id: SurfaceId {
+                    surface_range: SurfaceRange::single(SurfaceId {
                         frame_sink_id: sink,
                         local_surface_id: LocalSurfaceId {
                             parent_sequence_number: 1,
                             child_sequence_number: 0,
                             embed_token: token,
                         },
-                    },
-                    fallback: None,
+                    }),
                     default_background_color: gfx::Color::TRANSPARENT,
                 },
                 None => Material::SolidColor {
@@ -3721,6 +3724,7 @@ pub(crate) mod tests {
                         device_scale_factor: 1.0,
                         frame_token: 1,
                         root_background_color: gfx::Color::WHITE,
+                        ..Default::default()
                     },
                     resource_list: Vec::new(),
                     render_pass_list: vec![CompositorRenderPass {
@@ -3891,7 +3895,7 @@ pub(crate) mod tests {
         use protocol::viz::{
             CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HitTestFlags,
             HitTestRegion, HitTestRegionList, LocalSurfaceId, MAX_HIT_TEST_REGIONS, Material,
-            RenderPassId, SharedQuadState, SurfaceId,
+            RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
         };
 
         let parent = FrameSinkId {
@@ -3918,6 +3922,7 @@ pub(crate) mod tests {
                         device_scale_factor: 1.0,
                         frame_token: 1,
                         root_background_color: gfx::Color::WHITE,
+                        ..Default::default()
                     },
                     resource_list: Vec::new(),
                     render_pass_list: vec![CompositorRenderPass {
@@ -3943,15 +3948,14 @@ pub(crate) mod tests {
             }
         };
         let region_for = |sink: FrameSinkId, token: EmbedToken| HitTestRegion {
-            surface_id: SurfaceId {
+            surface_range: SurfaceRange::single(SurfaceId {
                 frame_sink_id: sink,
                 local_surface_id: LocalSurfaceId {
                     parent_sequence_number: 1,
                     child_sequence_number: 0,
                     embed_token: token,
                 },
-            },
-            fallback: None,
+            }),
             flags: HitTestFlags::CHILD_SURFACE,
             rect: gfx::RectF::new(0.0, 0.0, 50.0, 50.0),
             transform: gfx::Transform::IDENTITY,
@@ -4053,6 +4057,202 @@ pub(crate) mod tests {
                 ToSink {
                     frame_sink_id: parent,
                     msg: frame_with_hit_test(vec![region_for(child, token_a)]),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::EmbedsSurface
+            ))
+        );
+    }
+
+    #[test]
+    fn sink_auth_validates_activation_dependencies_and_limits() {
+        use protocol::viz::{
+            CompositorFrame, CompositorFrameMetadata, CompositorRenderPass,
+            DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, DrawQuad, LocalSurfaceId,
+            MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, Material, RenderPassId,
+            SharedQuadState, SurfaceId,
+        };
+
+        let parent = FrameSinkId {
+            client_id: 11,
+            sink_id: 1,
+        };
+        let child = FrameSinkId {
+            client_id: 12,
+            sink_id: 1,
+        };
+        let spoofed = FrameSinkId {
+            client_id: 88,
+            sink_id: 1,
+        };
+        let token_a = EmbedToken([0x51; 16]);
+        let wrong_token = EmbedToken([0x52; 16]);
+
+        let dep_for = |sink: FrameSinkId, token: EmbedToken| SurfaceId {
+            frame_sink_id: sink,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 2,
+                child_sequence_number: 0,
+                embed_token: token,
+            },
+        };
+        let frame_with_deps = |deps: Vec<SurfaceId>, deadline: u32| {
+            let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: CompositorFrame {
+                    metadata: CompositorFrameMetadata {
+                        device_scale_factor: 1.0,
+                        frame_token: 1,
+                        root_background_color: gfx::Color::WHITE,
+                        activation_dependencies: deps,
+                        deadline_in_frames: deadline,
+                        ..Default::default()
+                    },
+                    resource_list: Vec::new(),
+                    render_pass_list: vec![CompositorRenderPass {
+                        filters: Vec::new(),
+                        id: RenderPassId(1),
+                        output_rect: area,
+                        damage_rect: area,
+                        shared_quad_state_list: vec![SharedQuadState::default()],
+                        quad_list: vec![DrawQuad {
+                            rect: area,
+                            shared_quad_state: 0,
+                            material: Material::SolidColor {
+                                color: gfx::Color::WHITE,
+                            },
+                        }],
+                    }],
+                    hit_test: None,
+                },
+            }
+        };
+
+        let mut auth = SinkAuth::default();
+        auth.add_owned(parent);
+        auth.grant_embed(parent, child, token_a);
+        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
+
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(
+                        vec![dep_for(child, token_a)],
+                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                    ),
+                }
+            )
+            .is_ok()
+        );
+        // Spoofed sink or wrong EmbedToken in activation_dependencies is rejected.
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(
+                        vec![dep_for(spoofed, token_a)],
+                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                    ),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::EmbedsSurface
+            ))
+        );
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(
+                        vec![dep_for(child, wrong_token)],
+                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                    ),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::EmbedsSurface
+            ))
+        );
+        // Protocol caps are enforced before SinkAuth.
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(
+                        vec![dep_for(child, token_a); MAX_ACTIVATION_DEPENDENCIES + 1],
+                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                    ),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::InvalidActivationSync
+            ))
+        );
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(
+                        vec![dep_for(child, token_a)],
+                        MAX_ACTIVATION_DEADLINE_IN_FRAMES + 1,
+                    ),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::InvalidActivationSync
+            ))
+        );
+
+        // Revoked child stays permitted for in-flight dependency frames, then pruned.
+        sinks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revoke_embed(parent, child);
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(
+                        vec![dep_for(child, token_a)],
+                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                    ),
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(Vec::new(), 0),
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with_deps(
+                        vec![dep_for(child, token_a)],
+                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                    ),
                 }
             )
             .err(),

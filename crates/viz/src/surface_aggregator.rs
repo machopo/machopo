@@ -13,29 +13,35 @@
 //! `ResolvedFrameData`'s of passes), the same way for as long as the
 //! client uses it, so a renderer can keep its upload and its texture.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken, FilterOperation,
-    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState,
-    TransferableResource,
+    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, SurfaceId,
+    SurfaceRange, TransferableResource,
 };
 
 use crate::display::SharedImageHandle;
 
-/// Latest frame per frame sink and embedding hierarchy (`viz::SurfaceManager`
-/// and `viz::FrameSinkManagerImpl`'s hierarchy table, much simplified).
-#[derive(Default)]
-pub struct SurfaceManager {
-    surfaces: HashMap<FrameSinkId, Surface>,
-    /// Authorized `(parent -> children)` embedding edges
-    /// (`FrameSinkManagerImpl::RegisterFrameSinkHierarchy`).
-    hierarchy: HashMap<FrameSinkId, HashSet<FrameSinkId>>,
+/// Maximum number of activated `LocalSurfaceId` versions kept per
+/// [`FrameSinkId`] within a single [`EmbedToken`] allocation. Bounds GPU
+/// texture retention while keeping recent versions available for `SurfaceRange`
+/// resolution when a child frame arrives ahead of its embedder.
+pub const MAX_ACTIVE_SURFACES_PER_SINK: usize = 4;
+
+/// A surface whose frame transitioned to active in [`SurfaceManager`]
+/// (Chromium's `Surface::ActivateFrame` notification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivatedSurface {
+    pub sink: FrameSinkId,
+    pub frame_token: u64,
+    pub local_surface_id: LocalSurfaceId,
 }
 
-struct Surface {
+/// One stored compositor frame and the GPU shared-image handles it locks.
+pub struct Surface {
     local_surface_id: LocalSurfaceId,
     frame: CompositorFrame,
     /// The shared images the frame's resources name, held while the frame
@@ -44,30 +50,252 @@ struct Surface {
     images: HashMap<ResourceId, SharedImageHandle>,
 }
 
+impl Surface {
+    pub fn local_surface_id(&self) -> LocalSurfaceId {
+        self.local_surface_id
+    }
+
+    pub fn frame(&self) -> &CompositorFrame {
+        &self.frame
+    }
+
+    pub(crate) fn image(&self, resource: ResourceId) -> Option<&SharedImageHandle> {
+        self.images.get(&resource)
+    }
+
+    pub(crate) fn surface_id(&self, sink: FrameSinkId) -> SurfaceId {
+        SurfaceId {
+            frame_sink_id: sink,
+            local_surface_id: self.local_surface_id,
+        }
+    }
+}
+
+struct PendingSurface {
+    surface: Surface,
+    dependencies: Vec<SurfaceId>,
+    remaining_frames: u32,
+}
+
+#[derive(Default)]
+struct SinkSurfaces {
+    /// Activated surfaces for the current [`EmbedToken`], oldest to newest.
+    active: VecDeque<Surface>,
+    /// At most one frame waiting on `activation_dependencies`.
+    pending: Option<PendingSurface>,
+}
+
+impl SinkSurfaces {
+    fn newest_local_surface_id(&self) -> Option<LocalSurfaceId> {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.surface.local_surface_id)
+            .or_else(|| self.active.back().map(|surface| surface.local_surface_id))
+    }
+}
+
+/// Multi-version surface table, activation dependency tracker, and embedding
+/// hierarchy (`viz::SurfaceManager`, `viz::SurfaceDependencyTracker`, and
+/// `viz::FrameSinkManagerImpl`'s hierarchy table).
+#[derive(Default)]
+pub struct SurfaceManager {
+    surfaces: HashMap<FrameSinkId, SinkSurfaces>,
+    /// Authorized `(parent -> children)` embedding edges
+    /// (`FrameSinkManagerImpl::RegisterFrameSinkHierarchy`).
+    hierarchy: HashMap<FrameSinkId, HashSet<FrameSinkId>>,
+}
+
 impl SurfaceManager {
-    /// Stores `frame` unless a frame for a newer `LocalSurfaceId` of the same
-    /// [`EmbedToken`] is already held. Returns whether the frame was accepted.
+    /// Queues or activates `frame` for `(sink, local_surface_id)` unless a
+    /// newer `LocalSurfaceId` of the same [`EmbedToken`] has already been
+    /// submitted. Returns every surface activated as a result (including any
+    /// embedders unblocked in a cascade).
     pub fn submit(
         &mut self,
         sink: FrameSinkId,
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
         images: HashMap<ResourceId, SharedImageHandle>,
-    ) -> bool {
-        if let Some(current) = self.surfaces.get(&sink)
-            && local_surface_id.is_older_than(&current.local_surface_id)
+    ) -> Vec<ActivatedSurface> {
+        if let Some(entry) = self.surfaces.get(&sink)
+            && let Some(newest) = entry.newest_local_surface_id()
+            && local_surface_id.is_older_than(&newest)
         {
-            return false;
+            return Vec::new();
         }
-        self.surfaces.insert(
-            sink,
-            Surface {
-                local_surface_id,
-                frame,
-                images,
-            },
-        );
-        true
+        let deadline = frame.metadata.deadline_in_frames;
+        let unsatisfied: Vec<SurfaceId> = if deadline == 0 {
+            Vec::new()
+        } else {
+            frame
+                .metadata
+                .activation_dependencies
+                .iter()
+                .copied()
+                .filter(|dep| {
+                    dep.frame_sink_id != sink
+                        && self.allows_embed(sink, dep.frame_sink_id)
+                        && !self.is_dependency_satisfied(*dep)
+                })
+                .collect()
+        };
+        let surface = Surface {
+            local_surface_id,
+            frame,
+            images,
+        };
+        if unsatisfied.is_empty() {
+            if let Some(entry) = self.surfaces.get_mut(&sink) {
+                entry.pending = None;
+            }
+            return self.activate_queue(vec![(sink, surface)]);
+        }
+        let entry = self.surfaces.entry(sink).or_default();
+        let remaining_frames = match &entry.pending {
+            // Inherit remaining deadline within the same EmbedToken so
+            // continuous drag resizes cannot starve activation indefinitely
+            // (Chromium's `DeadlinePolicy::UseExistingDeadline`).
+            Some(old)
+                if old.surface.local_surface_id.embed_token == local_surface_id.embed_token =>
+            {
+                old.remaining_frames.min(deadline)
+            }
+            _ => deadline,
+        };
+        if remaining_frames == 0 {
+            entry.pending = None;
+            return self.activate_queue(vec![(sink, surface)]);
+        }
+        entry.pending = Some(PendingSurface {
+            surface,
+            dependencies: unsatisfied,
+            remaining_frames,
+        });
+        Vec::new()
+    }
+
+    /// Whether `dep` is already satisfied by an active surface on
+    /// `dep.frame_sink_id`.
+    fn is_dependency_satisfied(&self, dep: SurfaceId) -> bool {
+        self.surfaces
+            .get(&dep.frame_sink_id)
+            .and_then(|entry| entry.active.back())
+            .is_some_and(|active| {
+                active
+                    .local_surface_id
+                    .is_same_or_newer_than(&dep.local_surface_id)
+            })
+    }
+
+    /// Activates each `(sink, surface)` in `initial` and cascades to any
+    /// pending embedders whose dependencies become satisfied (or whose awaited
+    /// old `EmbedToken` is superseded).
+    fn activate_queue(&mut self, initial: Vec<(FrameSinkId, Surface)>) -> Vec<ActivatedSurface> {
+        let mut queue: VecDeque<(FrameSinkId, Surface)> = initial.into();
+        let mut activated = Vec::new();
+        while let Some((sink, surface)) = queue.pop_front() {
+            let lsid = surface.local_surface_id;
+            let frame_token = surface.frame.metadata.frame_token;
+            let entry = self.surfaces.entry(sink).or_default();
+            let replaced_token = entry
+                .active
+                .back()
+                .map(|prev| prev.local_surface_id.embed_token)
+                .filter(|&prev_tok| prev_tok != lsid.embed_token);
+            if replaced_token.is_some() {
+                entry.active.clear();
+            }
+            if entry
+                .active
+                .back()
+                .is_some_and(|prev| prev.local_surface_id == lsid)
+            {
+                if let Some(back) = entry.active.back_mut() {
+                    *back = surface;
+                }
+            } else {
+                entry.active.push_back(surface);
+                while entry.active.len() > MAX_ACTIVE_SURFACES_PER_SINK {
+                    entry.active.pop_front();
+                }
+            }
+            activated.push(ActivatedSurface {
+                sink,
+                frame_token,
+                local_surface_id: lsid,
+            });
+            let mut unblocked = Vec::new();
+            for (&other_sink, other) in &mut self.surfaces {
+                let Some(pending) = &mut other.pending else {
+                    continue;
+                };
+                pending.dependencies.retain(|dep| {
+                    if dep.frame_sink_id != sink {
+                        return true;
+                    }
+                    if lsid.is_same_or_newer_than(&dep.local_surface_id) {
+                        return false;
+                    }
+                    if replaced_token == Some(dep.local_surface_id.embed_token) {
+                        return false;
+                    }
+                    true
+                });
+                if pending.dependencies.is_empty() {
+                    unblocked.push(other_sink);
+                }
+            }
+            for other_sink in unblocked {
+                if let Some(other) = self.surfaces.get_mut(&other_sink)
+                    && let Some(pending) = other.pending.take()
+                {
+                    queue.push_back((other_sink, pending.surface));
+                }
+            }
+        }
+        activated
+    }
+
+    /// Advances activation deadlines by one `BeginFrame` tick and forces
+    /// activation for any pending surfaces whose deadline reaches zero.
+    pub fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
+        let mut expired = Vec::new();
+        for (&sink, entry) in &mut self.surfaces {
+            let Some(pending) = &mut entry.pending else {
+                continue;
+            };
+            pending.remaining_frames = pending.remaining_frames.saturating_sub(1);
+            if pending.remaining_frames == 0 {
+                expired.push(sink);
+            }
+        }
+        let mut to_activate = Vec::with_capacity(expired.len());
+        for sink in expired {
+            if let Some(entry) = self.surfaces.get_mut(&sink)
+                && let Some(pending) = entry.pending.take()
+            {
+                to_activate.push((sink, pending.surface));
+            }
+        }
+        if to_activate.is_empty() {
+            Vec::new()
+        } else {
+            self.activate_queue(to_activate)
+        }
+    }
+
+    /// Whether any sink currently has a pending frame awaiting activation.
+    pub fn has_pending_surfaces(&self) -> bool {
+        self.surfaces.values().any(|entry| entry.pending.is_some())
+    }
+
+    /// The pixel size of `sink`'s pending frame, if one is awaiting activation.
+    pub fn pending_size(&self, sink: FrameSinkId) -> Option<Size> {
+        self.surfaces
+            .get(&sink)?
+            .pending
+            .as_ref()
+            .map(|pending| pending.surface.frame.size_in_pixels())
     }
 
     /// Authorizes `parent` to embed `child` via `Material::Surface`. Returns
@@ -76,17 +304,40 @@ impl SurfaceManager {
         self.hierarchy.entry(parent).or_default().insert(child)
     }
 
-    /// Revokes `parent`'s authorization to embed `child`. Returns whether the
-    /// edge existed.
-    pub fn unregister_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) -> bool {
-        let Some(children) = self.hierarchy.get_mut(&parent) else {
-            return false;
+    /// Revokes `parent`'s authorization to embed `child`, immediately dropping
+    /// any pending activation dependency `parent` held on `child`. Returns
+    /// whether the edge existed and any surfaces activated as a result.
+    pub fn unregister_hierarchy(
+        &mut self,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    ) -> (bool, Vec<ActivatedSurface>) {
+        let removed = if let Some(children) = self.hierarchy.get_mut(&parent) {
+            let removed = children.remove(&child);
+            if children.is_empty() {
+                self.hierarchy.remove(&parent);
+            }
+            removed
+        } else {
+            false
         };
-        let removed = children.remove(&child);
-        if children.is_empty() {
-            self.hierarchy.remove(&parent);
-        }
-        removed
+        let activated = if let Some(entry) = self.surfaces.get_mut(&parent)
+            && let Some(pending) = &mut entry.pending
+        {
+            pending
+                .dependencies
+                .retain(|dep| dep.frame_sink_id != child);
+            if pending.dependencies.is_empty()
+                && let Some(pending) = entry.pending.take()
+            {
+                self.activate_queue(vec![(parent, pending.surface)])
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        (removed, activated)
     }
 
     /// Whether `parent` is currently authorized to embed `child`.
@@ -96,33 +347,120 @@ impl SurfaceManager {
             .is_some_and(|children| children.contains(&child))
     }
 
+    /// `sink`'s newest activated frame.
     pub fn latest(&self, sink: FrameSinkId) -> Option<&CompositorFrame> {
-        self.surfaces.get(&sink).map(|surface| &surface.frame)
+        self.latest_surface(sink).map(Surface::frame)
     }
 
-    /// `sink`'s latest frame if its submitted [`EmbedToken`] matches `token`.
+    /// `sink`'s newest activated [`Surface`].
+    pub fn latest_surface(&self, sink: FrameSinkId) -> Option<&Surface> {
+        self.surfaces.get(&sink)?.active.back()
+    }
+
+    /// `sink`'s newest activated frame if its [`EmbedToken`] matches `token`.
     pub fn latest_for_token(
         &self,
         sink: FrameSinkId,
         token: EmbedToken,
     ) -> Option<&CompositorFrame> {
-        let surface = self.surfaces.get(&sink)?;
+        let surface = self.latest_surface(sink)?;
         (surface.local_surface_id.embed_token == token).then_some(&surface.frame)
     }
 
-    /// The shared image `sink`'s latest frame holds for its resource
-    /// `resource`.
-    fn image(&self, sink: FrameSinkId, resource: ResourceId) -> Option<&SharedImageHandle> {
-        self.surfaces.get(&sink)?.images.get(&resource)
+    /// Resolves `range` for `embedder` (`SurfaceManager::GetLatestInFlightSurface`),
+    /// skipping any sinks already in `excluding` (cycle protection).
+    ///
+    /// - `start == None`: exact match `lsid == end` on `end.frame_sink_id`.
+    /// - `start == Some(s)` on the same `(FrameSinkId, EmbedToken)` as `end`:
+    ///   newest active surface with `s <= lsid <= end`.
+    /// - `start == Some(s)` on a different sink or token (cross-site fallback):
+    ///   newest active on `end` with `lsid <= end`, else newest active on `s`
+    ///   with `s`'s token.
+    pub fn resolve_surface_range_excluding(
+        &self,
+        embedder: FrameSinkId,
+        range: SurfaceRange,
+        excluding: &[FrameSinkId],
+    ) -> Option<(FrameSinkId, &Surface)> {
+        let end = range.end;
+        let same_allocation_start = range.start.filter(|start| {
+            start.frame_sink_id == end.frame_sink_id
+                && start.local_surface_id.embed_token == end.local_surface_id.embed_token
+        });
+        if !excluding.contains(&end.frame_sink_id)
+            && self.allows_embed(embedder, end.frame_sink_id)
+            && let Some(entry) = self.surfaces.get(&end.frame_sink_id)
+        {
+            let matched = match (range.start, same_allocation_start) {
+                (None, _) => entry
+                    .active
+                    .iter()
+                    .rev()
+                    .find(|s| s.local_surface_id == end.local_surface_id),
+                (Some(_), Some(start)) => entry.active.iter().rev().find(|s| {
+                    let lsid = s.local_surface_id;
+                    lsid.embed_token == end.local_surface_id.embed_token
+                        && end.local_surface_id.is_same_or_newer_than(&lsid)
+                        && lsid.is_same_or_newer_than(&start.local_surface_id)
+                }),
+                (Some(_), None) => entry.active.iter().rev().find(|s| {
+                    let lsid = s.local_surface_id;
+                    lsid.embed_token == end.local_surface_id.embed_token
+                        && end.local_surface_id.is_same_or_newer_than(&lsid)
+                }),
+            };
+            if let Some(surface) = matched {
+                return Some((end.frame_sink_id, surface));
+            }
+        }
+        if let Some(start) = range.start
+            && same_allocation_start.is_none()
+            && !excluding.contains(&start.frame_sink_id)
+            && self.allows_embed(embedder, start.frame_sink_id)
+            && let Some(entry) = self.surfaces.get(&start.frame_sink_id)
+            && let Some(surface) = entry
+                .active
+                .iter()
+                .rev()
+                .find(|s| s.local_surface_id.embed_token == start.local_surface_id.embed_token)
+        {
+            return Some((start.frame_sink_id, surface));
+        }
+        None
     }
 
-    pub fn remove(&mut self, sink: FrameSinkId) {
+    /// Removes `sink`'s surfaces and hierarchy edges, immediately unblocking
+    /// any pending embedders waiting on `sink`.
+    pub fn remove(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
         self.surfaces.remove(&sink);
         self.hierarchy.remove(&sink);
         self.hierarchy.retain(|_, children| {
             children.remove(&sink);
             !children.is_empty()
         });
+        let mut unblocked = Vec::new();
+        for (&other_sink, entry) in &mut self.surfaces {
+            let Some(pending) = &mut entry.pending else {
+                continue;
+            };
+            pending.dependencies.retain(|dep| dep.frame_sink_id != sink);
+            if pending.dependencies.is_empty() {
+                unblocked.push(other_sink);
+            }
+        }
+        let mut to_activate = Vec::with_capacity(unblocked.len());
+        for other_sink in unblocked {
+            if let Some(entry) = self.surfaces.get_mut(&other_sink)
+                && let Some(pending) = entry.pending.take()
+            {
+                to_activate.push((other_sink, pending.surface));
+            }
+        }
+        if to_activate.is_empty() {
+            Vec::new()
+        } else {
+            self.activate_queue(to_activate)
+        }
     }
 }
 
@@ -157,13 +495,14 @@ const PASS_AREA_PER_ROOT: f32 = 8.0;
 const OPACITY_EPSILON: f32 = 0.001;
 
 /// Key for stable aggregated [`RenderPassId`] assignment across frames.
+/// Keyed by [`SurfaceId`] so distinct versions of the same sink never collide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PassKey {
     /// A client's own render pass (root or non-root).
-    Own(FrameSinkId, RenderPassId),
+    Own(SurfaceId, RenderPassId),
     /// An embedded surface's root pass rendered offscreen at a specific
     /// embedding quad size (`width_bits`, `height_bits`).
-    Surface(FrameSinkId, RenderPassId, u32, u32),
+    Surface(SurfaceId, RenderPassId, u32, u32),
 }
 
 fn size_bits(rect: RectF) -> (u32, u32) {
@@ -175,7 +514,7 @@ fn size_bits(rect: RectF) -> (u32, u32) {
 /// The aggregator's state across frames: how resource and render pass ids
 /// are renumbered.
 pub struct SurfaceAggregator {
-    resource_ids: HashMap<(FrameSinkId, ResourceId), ResourceId>,
+    resource_ids: HashMap<(SurfaceId, ResourceId), ResourceId>,
     /// From 1, never handed out twice: the renderer keeps what it uploaded
     /// under these.
     aggregated_ids: SequenceNumber<u64>,
@@ -205,7 +544,7 @@ struct Output<'a> {
     images: HashMap<ResourceId, &'a SharedImageHandle>,
     embedded: HashSet<FrameSinkId>,
     /// The ids used this time; the rest are dropped after.
-    used_ids: HashMap<(FrameSinkId, ResourceId), ResourceId>,
+    used_ids: HashMap<(SurfaceId, ResourceId), ResourceId>,
     /// The pass ids used this time: a pass copied already (its surface
     /// embedded twice at the same size) is drawn again, not copied again.
     used_pass_ids: HashMap<PassKey, RenderPassId>,
@@ -309,16 +648,18 @@ fn merges(pass: &CompositorRenderPass, embedding: &Embedding) -> bool {
 }
 
 impl SurfaceAggregator {
-    /// `SurfaceAggregator::Aggregate`: the root sink's latest frame, with
-    /// the surfaces it embeds (and theirs) put in. `None` until the root
-    /// has a frame.
+    /// `SurfaceAggregator::Aggregate`: the root sink's latest active frame,
+    /// with the surfaces it embeds (and theirs) put in. `None` until the root
+    /// has an active frame.
     pub fn aggregate<'a>(
         &mut self,
         manager: &'a SurfaceManager,
         root: FrameSinkId,
     ) -> Option<AggregatedFrame<'a>> {
-        let frame = manager.latest(root)?;
+        let surface = manager.latest_surface(root)?;
+        let frame = surface.frame();
         let root_pass = frame.root_pass()?;
+        let root_sid = surface.surface_id(root);
         let mut out = Output {
             passes: Vec::new(),
             resources: HashMap::new(),
@@ -333,13 +674,13 @@ impl SurfaceAggregator {
         self.copy_frame(
             manager,
             root,
-            frame,
+            surface,
             &Embedding::NONE,
             &mut into,
             &mut path,
             &mut out,
         );
-        let id = self.pass_id(PassKey::Own(root, root_pass.id), &mut out);
+        let id = self.pass_id(PassKey::Own(root_sid, root_pass.id), &mut out);
         out.passes
             .push(into.finish(id, root_pass.output_rect, Vec::new()));
         // Ids nothing uses any more are forgotten, as a renderer drops
@@ -356,7 +697,7 @@ impl SurfaceAggregator {
         })
     }
 
-    /// Copies `frame`, from `sink`: its passes but the root as passes of
+    /// Copies `surface`, from `sink`: its passes but the root as passes of
     /// their own (up to its budget, [`PASS_AREA_PER_ROOT`]), and its root
     /// pass into `into` under `embedding`. `path`: the sinks being copied,
     /// to stop a surface embedding itself.
@@ -368,12 +709,14 @@ impl SurfaceAggregator {
         &mut self,
         manager: &'a SurfaceManager,
         sink: FrameSinkId,
-        frame: &'a CompositorFrame,
+        surface: &'a Surface,
         embedding: &Embedding,
         into: &mut PassOut,
         path: &mut Vec<FrameSinkId>,
         out: &mut Output<'a>,
     ) {
+        let frame = surface.frame();
+        let surface_id = surface.surface_id(sink);
         let Some((root_pass, others)) = frame.render_pass_list.split_last() else {
             return;
         };
@@ -383,7 +726,7 @@ impl SurfaceAggregator {
         // Its passes as aggregated, by its own ids.
         let mut passes: HashMap<RenderPassId, RenderPassId> = HashMap::new();
         for pass in others {
-            if let Some(&id) = out.used_pass_ids.get(&PassKey::Own(sink, pass.id)) {
+            if let Some(&id) = out.used_pass_ids.get(&PassKey::Own(surface_id, pass.id)) {
                 passes.insert(pass.id, id);
                 continue;
             }
@@ -395,7 +738,7 @@ impl SurfaceAggregator {
             self.copy_pass(
                 manager,
                 sink,
-                frame,
+                surface,
                 pass,
                 &passes,
                 &Embedding::NONE,
@@ -403,17 +746,17 @@ impl SurfaceAggregator {
                 path,
                 out,
             );
-            let id = self.pass_id(PassKey::Own(sink, pass.id), out);
+            let id = self.pass_id(PassKey::Own(surface_id, pass.id), out);
             out.passes
                 .push(pass_out.finish(id, pass.output_rect, pass.filters.clone()));
             passes.insert(pass.id, id);
         }
         self.copy_pass(
-            manager, sink, frame, root_pass, &passes, embedding, into, path, out,
+            manager, sink, surface, root_pass, &passes, embedding, into, path, out,
         );
     }
 
-    /// Appends `pass`'s quads, of `sink`'s `frame`, to `into` under
+    /// Appends `pass`'s quads, of `sink`'s `surface`, to `into` under
     /// `embedding`; a quad drawing one of the frame's passes draws it as
     /// `passes` has it, or nothing if it isn't there.
     ///
@@ -428,7 +771,7 @@ impl SurfaceAggregator {
         &mut self,
         manager: &'a SurfaceManager,
         sink: FrameSinkId,
-        frame: &'a CompositorFrame,
+        surface: &'a Surface,
         pass: &CompositorRenderPass,
         passes: &HashMap<RenderPassId, RenderPassId>,
         embedding: &Embedding,
@@ -436,6 +779,8 @@ impl SurfaceAggregator {
         path: &mut Vec<FrameSinkId>,
         out: &mut Output<'a>,
     ) {
+        let frame = surface.frame();
+        let owner_sid = surface.surface_id(sink);
         let resources: HashMap<ResourceId, &'a TransferableResource> =
             frame.resource_list.iter().map(|r| (r.id, r)).collect();
         let to_target = &embedding.to_target;
@@ -471,49 +816,20 @@ impl SurfaceAggregator {
             };
             match quad.material {
                 Material::Surface {
-                    surface_id,
-                    fallback,
+                    surface_range,
                     default_background_color,
                 } => {
-                    // The surface's frame, or else its fallback's
-                    // (`SurfaceManager::GetLatestInFlightSurface`), only when
-                    // the hierarchy authorizes `sink` to embed it and its
-                    // submitted `EmbedToken` matches: a frame of either
-                    // authorized sink may change what is drawn.
-                    let primary_allowed = manager.allows_embed(sink, surface_id.frame_sink_id);
-                    if primary_allowed {
-                        out.embedded.insert(surface_id.frame_sink_id);
-                    }
-                    let fallback_allowed =
-                        fallback.filter(|fb| manager.allows_embed(sink, fb.frame_sink_id));
-                    if let Some(fb) = fallback_allowed {
-                        out.embedded.insert(fb.frame_sink_id);
+                    // Track every authorized sink in `surface_range` so a new
+                    // frame from either primary or fallback triggers a redraw.
+                    for id in surface_range.surface_ids() {
+                        if manager.allows_embed(sink, id.frame_sink_id) {
+                            out.embedded.insert(id.frame_sink_id);
+                        }
                     }
                     let surface_clip =
                         intersect(quad_clip, Some(quad_to_target.map_rect(quad.rect)));
-                    let (child_sink, child) = primary_allowed
-                        .then_some(surface_id)
-                        .into_iter()
-                        .chain(fallback_allowed)
-                        .find_map(|id| {
-                            let child_sink = id.frame_sink_id;
-                            (!path.contains(&child_sink))
-                                .then(|| {
-                                    manager.latest_for_token(
-                                        child_sink,
-                                        id.local_surface_id.embed_token,
-                                    )
-                                })
-                                .flatten()
-                                .map(|frame| (child_sink, frame))
-                        })
-                        .unzip();
-                    let child_sink = child_sink.unwrap_or(surface_id.frame_sink_id);
-                    // Without a frame (or unauthorized / mismatched token /
-                    // embedding itself), the default background.
-                    let background = child.map_or(default_background_color, |child| {
-                        child.metadata.root_background_color
-                    });
+                    let resolved =
+                        manager.resolve_surface_range_excluding(sink, surface_range, path);
                     let child_embedding = Embedding {
                         to_target: quad_to_target
                             .then(&Transform::translate(quad.rect.x, quad.rect.y)),
@@ -529,28 +845,54 @@ impl SurfaceAggregator {
                         opacity: quad_opacity,
                         blend_mode: BlendMode::SrcOver,
                     };
-                    let child = child.and_then(|child| Some((child, child.root_pass()?)));
+                    let child = resolved.and_then(|(child_sink, child_surface)| {
+                        Some((
+                            child_sink,
+                            child_surface,
+                            child_surface.frame().root_pass()?,
+                        ))
+                    });
                     match child {
-                        Some((child, child_root)) if merges(child_root, &child_embedding) => {
+                        Some((child_sink, child_surface, child_root))
+                            if merges(child_root, &child_embedding) =>
+                        {
                             path.push(child_sink);
                             self.copy_frame(
                                 manager,
                                 child_sink,
-                                child,
+                                child_surface,
                                 &child_embedding,
                                 into,
                                 path,
                                 out,
                             );
                             path.pop();
+                            let meta = &child_surface.frame().metadata;
+                            emit_background_and_gutter_quads(
+                                into,
+                                behind,
+                                quad.rect,
+                                child_root.output_rect,
+                                meta.root_background_color,
+                                meta.gutter_color,
+                            );
                         }
-                        Some((child, child_root)) => {
+                        Some((child_sink, child_surface, child_root)) => {
                             // A pass of its own, drawn by a quad with the
-                            // embedding: its quads and its background
+                            // embedding: its quads, backdrop, and gutter strips
                             // faded, turned and rounded together.
+                            let meta = &child_surface.frame().metadata;
                             let drawn = self.surface_pass(
-                                manager, sink, child_sink, child, child_root, quad.rect,
-                                background, path, out,
+                                manager,
+                                sink,
+                                child_sink,
+                                child_surface,
+                                child_root,
+                                quad.rect,
+                                meta.root_background_color,
+                                meta.gutter_color,
+                                path,
+                                out,
                             );
                             if let Some((id, rect)) = drawn {
                                 let index = push_state(
@@ -566,20 +908,34 @@ impl SurfaceAggregator {
                                     shared_quad_state: index,
                                     material: Material::RenderPass { render_pass_id: id },
                                 });
-                                continue;
+                            } else {
+                                let fallback_bg = if meta.gutter_color.a != 0 {
+                                    meta.gutter_color
+                                } else {
+                                    meta.root_background_color
+                                };
+                                if fallback_bg.a != 0 {
+                                    let index = push_state(into, behind);
+                                    into.quads.push(DrawQuad {
+                                        rect: quad.rect,
+                                        shared_quad_state: index,
+                                        material: Material::SolidColor { color: fallback_bg },
+                                    });
+                                }
                             }
                         }
-                        None => {}
-                    }
-                    // Behind the surface's quads (the list is front to back);
-                    // skip a fully transparent background quad.
-                    if background.a != 0 {
-                        let index = push_state(into, behind);
-                        into.quads.push(DrawQuad {
-                            rect: quad.rect,
-                            shared_quad_state: index,
-                            material: Material::SolidColor { color: background },
-                        });
+                        None => {
+                            if default_background_color.a != 0 {
+                                let index = push_state(into, behind);
+                                into.quads.push(DrawQuad {
+                                    rect: quad.rect,
+                                    shared_quad_state: index,
+                                    material: Material::SolidColor {
+                                        color: default_background_color,
+                                    },
+                                });
+                            }
+                        }
                     }
                 }
                 Material::RenderPass { render_pass_id } => {
@@ -604,9 +960,9 @@ impl SurfaceAggregator {
                         tracing::warn!(?sink, ?resource_id, "quad references a missing resource");
                         continue;
                     };
-                    let id = self.aggregated_id(sink, resource_id, out);
+                    let id = self.aggregated_id(owner_sid, resource_id, out);
                     out.resources.insert(id, resource);
-                    if let Some(image) = manager.image(sink, resource_id) {
+                    if let Some(image) = surface.image(resource_id) {
                         out.images.insert(id, image);
                     }
                     let index = *states
@@ -636,12 +992,12 @@ impl SurfaceAggregator {
         }
     }
 
-    /// `child`'s root pass (`child_root`, of `child_sink`) as a pass of its
-    /// own, as a surface quad of `rect` (`embedder`'s) shows it: what of it
-    /// is in the quad, from the quad's origin, over `background`. Its id
-    /// and output rect, unless past the embedder's budget (it is the
-    /// embedder that has it drawn offscreen); a surface embedded twice is
-    /// copied once.
+    /// `child_surface`'s root pass (`child_root`, of `child_sink`) as a pass of
+    /// its own, as a surface quad of `rect` (`embedder`'s) shows it: what of it
+    /// is in the quad, from the quad's origin, over its backdrop and right/bottom
+    /// gutter strips. Its id and output rect, unless past the embedder's budget
+    /// (it is the embedder that has it drawn offscreen); a surface embedded
+    /// twice at the same size is copied once.
     #[expect(
         clippy::too_many_arguments,
         reason = "what a copy needs, borrowed apart"
@@ -651,15 +1007,17 @@ impl SurfaceAggregator {
         manager: &'a SurfaceManager,
         embedder: FrameSinkId,
         child_sink: FrameSinkId,
-        child: &'a CompositorFrame,
+        child_surface: &'a Surface,
         child_root: &CompositorRenderPass,
         rect: RectF,
-        background: Color,
+        root_background: Color,
+        gutter_color: Color,
         path: &mut Vec<FrameSinkId>,
         out: &mut Output<'a>,
     ) -> Option<(RenderPassId, RectF)> {
         let (w_bits, h_bits) = size_bits(rect);
-        let key = PassKey::Surface(child_sink, child_root.id, w_bits, h_bits);
+        let child_sid = child_surface.surface_id(child_sink);
+        let key = PassKey::Surface(child_sid, child_root.id, w_bits, h_bits);
         let output_rect = RectF::new(0.0, 0.0, rect.width, rect.height);
         if let Some(&id) = out.used_pass_ids.get(&key) {
             return Some((id, output_rect));
@@ -677,21 +1035,21 @@ impl SurfaceAggregator {
         self.copy_frame(
             manager,
             child_sink,
-            child,
+            child_surface,
             &Embedding::NONE,
             &mut pass_out,
             path,
             out,
         );
         path.pop();
-        if background.a != 0 {
-            let index = push_state(&mut pass_out, SharedQuadState::default());
-            pass_out.quads.push(DrawQuad {
-                rect: output_rect,
-                shared_quad_state: index,
-                material: Material::SolidColor { color: background },
-            });
-        }
+        emit_background_and_gutter_quads(
+            &mut pass_out,
+            SharedQuadState::default(),
+            output_rect,
+            child_root.output_rect,
+            root_background,
+            gutter_color,
+        );
         let id = self.pass_id(key, out);
         out.passes
             .push(pass_out.finish(id, output_rect, Vec::new()));
@@ -708,21 +1066,107 @@ impl SurfaceAggregator {
         aggregated
     }
 
-    /// The aggregated id for `sink`'s `id`: the one it had last time, or a
-    /// new one.
+    /// The aggregated id for `surface_id`'s `id`: the one it had last time, or
+    /// a new one.
     fn aggregated_id(
         &mut self,
-        sink: FrameSinkId,
+        surface_id: SurfaceId,
         id: ResourceId,
         out: &mut Output<'_>,
     ) -> ResourceId {
-        let key = (sink, id);
-        let aggregated = match self.resource_ids.get(&key) {
+        let key = (surface_id, id);
+        let aggregated = match out
+            .used_ids
+            .get(&key)
+            .or_else(|| self.resource_ids.get(&key))
+        {
             Some(&aggregated) => aggregated,
             None => ResourceId(self.aggregated_ids.get_next()),
         };
         out.used_ids.insert(key, aggregated);
         aggregated
+    }
+}
+
+/// Appends the surface's backdrop (strictly inside `child_size`) and, when the
+/// embedding quad exceeds a fallback surface's size, up to two non-overlapping
+/// right/bottom gutter quads (`SurfaceAggregator::EmitGutterQuadsIfNecessary`).
+fn emit_background_and_gutter_quads(
+    into: &mut PassOut,
+    state: SharedQuadState,
+    quad_rect: RectF,
+    child_size: RectF,
+    root_background: Color,
+    gutter_color: Color,
+) {
+    if !(quad_rect.width > 0.0 && quad_rect.height > 0.0) {
+        return;
+    }
+    let child_w = if child_size.width > 0.0 {
+        child_size.width
+    } else {
+        0.0
+    };
+    let child_h = if child_size.height > 0.0 {
+        child_size.height
+    } else {
+        0.0
+    };
+    let cover_w = child_w.min(quad_rect.width);
+    let cover_h = child_h.min(quad_rect.height);
+    let gutter = if gutter_color.a != 0 {
+        gutter_color
+    } else {
+        root_background
+    };
+    if root_background.a != 0 && root_background == gutter {
+        let index = push_state(into, state);
+        into.quads.push(DrawQuad {
+            rect: quad_rect,
+            shared_quad_state: index,
+            material: Material::SolidColor {
+                color: root_background,
+            },
+        });
+        return;
+    }
+    let mut shared_index: Option<usize> = None;
+    let mut push_solid = |rect: RectF, color: Color| {
+        if color.a == 0 || !(rect.width > 0.0 && rect.height > 0.0) {
+            return;
+        }
+        let index = *shared_index.get_or_insert_with(|| push_state(into, state));
+        into.quads.push(DrawQuad {
+            rect,
+            shared_quad_state: index,
+            material: Material::SolidColor { color },
+        });
+    };
+    push_solid(
+        RectF::new(quad_rect.x, quad_rect.y, cover_w, cover_h),
+        root_background,
+    );
+    if quad_rect.width > child_w && cover_h > 0.0 {
+        push_solid(
+            RectF::new(
+                quad_rect.x + child_w,
+                quad_rect.y,
+                quad_rect.width - child_w,
+                cover_h,
+            ),
+            gutter,
+        );
+    }
+    if quad_rect.height > child_h {
+        push_solid(
+            RectF::new(
+                quad_rect.x,
+                quad_rect.y + child_h,
+                quad_rect.width,
+                quad_rect.height - child_h,
+            ),
+            gutter,
+        );
     }
 }
 
@@ -802,11 +1246,10 @@ mod tests {
             rect,
             shared_quad_state: 0,
             material: Material::Surface {
-                surface_id: SurfaceId {
+                surface_range: SurfaceRange::single(SurfaceId {
                     frame_sink_id: sink,
                     local_surface_id: LocalSurfaceId::default(),
-                },
-                fallback: None,
+                }),
                 default_background_color: Color::WHITE,
             },
         }
@@ -822,6 +1265,7 @@ mod tests {
                 device_scale_factor: 1.0,
                 frame_token: 1,
                 root_background_color: background,
+                ..Default::default()
             },
             resource_list: resources,
             render_pass_list: vec![CompositorRenderPass {
@@ -881,8 +1325,8 @@ mod tests {
         };
         let embed = |manager: &mut SurfaceManager| {
             let mut quad = surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0));
-            if let Material::Surface { fallback, .. } = &mut quad.material {
-                *fallback = Some(SurfaceId {
+            if let Material::Surface { surface_range, .. } = &mut quad.material {
+                surface_range.start = Some(SurfaceId {
                     frame_sink_id: BEFORE,
                     local_surface_id: LocalSurfaceId::default(),
                 });
@@ -1679,8 +2123,8 @@ mod tests {
         };
         let mut manager = SurfaceManager::default();
         let mut quad = surface(TAB, RectF::new(0.0, 0.0, 8.0, 8.0));
-        if let Material::Surface { fallback, .. } = &mut quad.material {
-            *fallback = Some(SurfaceId {
+        if let Material::Surface { surface_range, .. } = &mut quad.material {
+            surface_range.start = Some(SurfaceId {
                 frame_sink_id: FALLBACK,
                 local_surface_id: LocalSurfaceId::default(),
             });
@@ -1749,15 +2193,14 @@ mod tests {
             rect: RectF::new(0.0, 0.0, 8.0, 8.0),
             shared_quad_state: 0,
             material: Material::Surface {
-                surface_id: SurfaceId {
+                surface_range: SurfaceRange::single(SurfaceId {
                     frame_sink_id: TAB,
                     local_surface_id: LocalSurfaceId {
                         parent_sequence_number: 1,
                         child_sequence_number: 0,
                         embed_token: token,
                     },
-                },
-                fallback: None,
+                }),
                 default_background_color: Color::WHITE,
             },
         };
@@ -1766,20 +2209,24 @@ mod tests {
             BROWSER,
             frame(vec![embed_with(token_a)], vec![], Color::WHITE),
         );
-        assert!(manager.submit(
-            TAB,
-            LocalSurfaceId {
-                parent_sequence_number: 5,
-                child_sequence_number: 0,
-                embed_token: token_b,
-            },
-            frame(
-                vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
-                vec![],
-                GREEN
-            ),
-            HashMap::new(),
-        ));
+        assert!(
+            !manager
+                .submit(
+                    TAB,
+                    LocalSurfaceId {
+                        parent_sequence_number: 5,
+                        child_sequence_number: 0,
+                        embed_token: token_b,
+                    },
+                    frame(
+                        vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                        vec![],
+                        GREEN
+                    ),
+                    HashMap::new(),
+                )
+                .is_empty()
+        );
         let mut aggregator = SurfaceAggregator::default();
         // Token mismatch (`token_a` vs `token_b`): child surface is not drawn.
         let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
@@ -1793,20 +2240,24 @@ mod tests {
             }]
         );
         // Rotating to `token_a` with lower sequence numbers is accepted.
-        assert!(manager.submit(
-            TAB,
-            LocalSurfaceId {
-                parent_sequence_number: 1,
-                child_sequence_number: 0,
-                embed_token: token_a,
-            },
-            frame(
-                vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
-                vec![],
-                GREEN
-            ),
-            HashMap::new(),
-        ));
+        assert!(
+            !manager
+                .submit(
+                    TAB,
+                    LocalSurfaceId {
+                        parent_sequence_number: 1,
+                        child_sequence_number: 0,
+                        embed_token: token_a,
+                    },
+                    frame(
+                        vec![solid(RED, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                        vec![],
+                        GREEN
+                    ),
+                    HashMap::new(),
+                )
+                .is_empty()
+        );
         let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
         assert_eq!(
             quads(&aggregated)
@@ -1916,5 +2367,877 @@ mod tests {
         manager.remove(TAB);
         assert!(!manager.allows_embed(BROWSER, TAB));
         assert!(!manager.allows_embed(TAB, CHILD));
+    }
+
+    fn lsid(parent_seq: u32, tok: u8) -> LocalSurfaceId {
+        LocalSurfaceId {
+            parent_sequence_number: parent_seq,
+            child_sequence_number: 0,
+            embed_token: EmbedToken([tok; 16]),
+        }
+    }
+
+    fn sid(sink: FrameSinkId, parent_seq: u32, tok: u8) -> SurfaceId {
+        SurfaceId {
+            frame_sink_id: sink,
+            local_surface_id: lsid(parent_seq, tok),
+        }
+    }
+
+    fn sized_frame(
+        size: (f32, f32),
+        quads: Vec<DrawQuad>,
+        resources: Vec<TransferableResource>,
+        background: Color,
+        gutter_color: Color,
+    ) -> CompositorFrame {
+        let rect = RectF::new(0.0, 0.0, size.0, size.1);
+        CompositorFrame {
+            metadata: CompositorFrameMetadata {
+                device_scale_factor: 1.0,
+                frame_token: 1,
+                root_background_color: background,
+                gutter_color,
+                ..Default::default()
+            },
+            resource_list: resources,
+            render_pass_list: vec![CompositorRenderPass {
+                filters: Vec::new(),
+                id: RenderPassId(1),
+                output_rect: rect,
+                damage_rect: rect,
+                shared_quad_state_list: vec![SharedQuadState::default()],
+                quad_list: quads,
+            }],
+            hit_test: None,
+        }
+    }
+
+    #[test]
+    fn multi_version_retention_cap_child_ahead_of_parent_and_token_switch_eviction() {
+        let mut manager = manager_with_tab();
+        let make = |r: u8, token: u64| {
+            let mut f = frame(vec![], vec![], Color::rgb(r, 0, 0));
+            f.metadata.frame_token = token;
+            f
+        };
+
+        // Submit 4 versions under token 0x11: all MAX_ACTIVE_SURFACES_PER_SINK = 4 retained.
+        for seq in 1..=4_u32 {
+            let act = manager.submit(
+                TAB,
+                lsid(seq, 0x11),
+                make((seq * 10) as u8, u64::from(seq)),
+                HashMap::new(),
+            );
+            assert_eq!(act.len(), 1);
+            assert_eq!(act[0].local_surface_id, lsid(seq, 0x11));
+        }
+        // Child ahead of parent: parent still targeting seq=1 resolves seq=1 exactly.
+        let (_, s1) = manager
+            .resolve_surface_range_excluding(BROWSER, SurfaceRange::single(sid(TAB, 1, 0x11)), &[])
+            .expect("seq=1 retained");
+        assert_eq!(
+            s1.frame().metadata.root_background_color,
+            Color::rgb(10, 0, 0)
+        );
+
+        // Same-LSID in-place update replaces seq=4 without evicting seq=1.
+        let act = manager.submit(TAB, lsid(4, 0x11), make(44, 44), HashMap::new());
+        assert_eq!(act.len(), 1);
+        assert!(
+            manager
+                .resolve_surface_range_excluding(
+                    BROWSER,
+                    SurfaceRange::single(sid(TAB, 1, 0x11)),
+                    &[]
+                )
+                .is_some(),
+            "in-place update must not evict oldest"
+        );
+        let (_, s4) = manager
+            .resolve_surface_range_excluding(BROWSER, SurfaceRange::single(sid(TAB, 4, 0x11)), &[])
+            .unwrap();
+        assert_eq!(
+            s4.frame().metadata.root_background_color,
+            Color::rgb(44, 0, 0)
+        );
+
+        // Strictly older LSID is rejected silently and does not mutate existing seq=3.
+        let rejected = manager.submit(TAB, lsid(3, 0x11), make(99, 99), HashMap::new());
+        assert!(rejected.is_empty());
+        let (_, s3) = manager
+            .resolve_surface_range_excluding(BROWSER, SurfaceRange::single(sid(TAB, 3, 0x11)), &[])
+            .unwrap();
+        assert_eq!(
+            s3.frame().metadata.root_background_color,
+            Color::rgb(30, 0, 0)
+        );
+
+        // 5th distinct version evicts oldest (seq=1), keeping seq=2..=5.
+        manager.submit(TAB, lsid(5, 0x11), make(50, 5), HashMap::new());
+        assert!(
+            manager
+                .resolve_surface_range_excluding(
+                    BROWSER,
+                    SurfaceRange::single(sid(TAB, 1, 0x11)),
+                    &[]
+                )
+                .is_none(),
+            "seq=1 evicted past retention cap"
+        );
+        for seq in 2..=5_u32 {
+            assert!(
+                manager
+                    .resolve_surface_range_excluding(
+                        BROWSER,
+                        SurfaceRange::single(sid(TAB, seq, 0x11)),
+                        &[]
+                    )
+                    .is_some()
+            );
+        }
+
+        // Switching EmbedToken immediately clears all active versions of the old token.
+        manager.submit(TAB, lsid(1, 0x22), make(200, 6), HashMap::new());
+        for seq in 2..=5_u32 {
+            assert!(
+                manager
+                    .resolve_surface_range_excluding(
+                        BROWSER,
+                        SurfaceRange::single(sid(TAB, seq, 0x11)),
+                        &[]
+                    )
+                    .is_none(),
+                "old token active versions cleared on token switch"
+            );
+        }
+        let (_, fresh) = manager
+            .resolve_surface_range_excluding(BROWSER, SurfaceRange::single(sid(TAB, 1, 0x22)), &[])
+            .unwrap();
+        assert_eq!(
+            fresh.frame().metadata.root_background_color,
+            Color::rgb(200, 0, 0)
+        );
+
+        // Stale rejection also compares against pending LSID (not just active).
+        let mut pending_browser = make(1, 10);
+        pending_browser.metadata.activation_dependencies = vec![sid(TAB, 9, 0x22)];
+        pending_browser.metadata.deadline_in_frames = 4;
+        assert!(
+            manager
+                .submit(BROWSER, lsid(2, 0x01), pending_browser, HashMap::new())
+                .is_empty()
+        );
+        assert!(
+            manager
+                .submit(BROWSER, lsid(1, 0x01), make(2, 11), HashMap::new())
+                .is_empty()
+        );
+        assert!(manager.latest(BROWSER).is_none());
+    }
+
+    #[test]
+    fn surface_range_exact_same_allocation_and_cross_allocation_resolution() {
+        const OLD: FrameSinkId = FrameSinkId {
+            client_id: 2,
+            sink_id: 2,
+        };
+        const UNAUTH: FrameSinkId = FrameSinkId {
+            client_id: 9,
+            sink_id: 1,
+        };
+        let mut manager = manager_with_tab();
+        manager.register_hierarchy(BROWSER, OLD);
+
+        let submit_color = |manager: &mut SurfaceManager, sink, seq, tok, r| {
+            manager.submit(
+                sink,
+                lsid(seq, tok),
+                frame(vec![], vec![], Color::rgb(r, 0, 0)),
+                HashMap::new(),
+            );
+        };
+        submit_color(&mut manager, OLD, 1, 0xaa, 100);
+        submit_color(&mut manager, UNAUTH, 1, 0xbb, 111);
+        submit_color(&mut manager, TAB, 1, 0x11, 10);
+        submit_color(&mut manager, TAB, 3, 0x11, 30);
+
+        // 1. start == None: exact match only (never falls back to seq=1 or picks seq=3).
+        assert!(
+            manager
+                .resolve_surface_range_excluding(
+                    BROWSER,
+                    SurfaceRange::single(sid(TAB, 2, 0x11)),
+                    &[]
+                )
+                .is_none()
+        );
+        let (_, exact) = manager
+            .resolve_surface_range_excluding(BROWSER, SurfaceRange::single(sid(TAB, 3, 0x11)), &[])
+            .unwrap();
+        assert_eq!(exact.local_surface_id(), lsid(3, 0x11));
+
+        // 2. Same-allocation range [start, end]: newest with start <= lsid <= end.
+        let (_, capped) = manager
+            .resolve_surface_range_excluding(
+                BROWSER,
+                SurfaceRange::new(Some(sid(TAB, 1, 0x11)), sid(TAB, 2, 0x11)),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(capped.local_surface_id(), lsid(1, 0x11));
+        assert!(
+            manager
+                .resolve_surface_range_excluding(
+                    BROWSER,
+                    SurfaceRange::new(Some(sid(TAB, 2, 0x11)), sid(TAB, 2, 0x11)),
+                    &[],
+                )
+                .is_none(),
+            "seq=1 is strictly below start=2"
+        );
+        let (_, newest_in_range) = manager
+            .resolve_surface_range_excluding(
+                BROWSER,
+                SurfaceRange::new(Some(sid(TAB, 1, 0x11)), sid(TAB, 4, 0x11)),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(newest_in_range.local_surface_id(), lsid(3, 0x11));
+
+        // 3. Cross-allocation range: falls back to OLD until TAB activates under tok=0x22.
+        let (sink_hit, surf) = manager
+            .resolve_surface_range_excluding(
+                BROWSER,
+                SurfaceRange::new(Some(sid(OLD, 1, 0xaa)), sid(TAB, 1, 0x22)),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(sink_hit, OLD);
+        assert_eq!(surf.local_surface_id(), lsid(1, 0xaa));
+
+        // Unauthorized fallback is ignored.
+        assert!(
+            manager
+                .resolve_surface_range_excluding(
+                    BROWSER,
+                    SurfaceRange::new(Some(sid(UNAUTH, 1, 0xbb)), sid(TAB, 1, 0x22)),
+                    &[],
+                )
+                .is_none()
+        );
+
+        // Once TAB activates tok=0x22 seq=1 & seq=3:
+        // end=seq 2 resolves TAB seq=1 (preferring end's <= end over OLD),
+        // while end=seq 0 has no <= 0 on TAB and still falls back to OLD.
+        submit_color(&mut manager, TAB, 1, 0x22, 21);
+        submit_color(&mut manager, TAB, 3, 0x22, 23);
+        let (sink_hit, surf) = manager
+            .resolve_surface_range_excluding(
+                BROWSER,
+                SurfaceRange::new(Some(sid(OLD, 1, 0xaa)), sid(TAB, 2, 0x22)),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(sink_hit, TAB);
+        assert_eq!(surf.local_surface_id(), lsid(1, 0x22));
+        let (sink_hit, _) = manager
+            .resolve_surface_range_excluding(
+                BROWSER,
+                SurfaceRange::new(Some(sid(OLD, 1, 0xaa)), sid(TAB, 0, 0x22)),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(sink_hit, OLD);
+
+        // Excluding TAB forces fallback to OLD (cycle protection).
+        let (sink_hit, _) = manager
+            .resolve_surface_range_excluding(
+                BROWSER,
+                SurfaceRange::new(Some(sid(OLD, 1, 0xaa)), sid(TAB, 3, 0x22)),
+                &[TAB],
+            )
+            .unwrap();
+        assert_eq!(sink_hit, OLD);
+    }
+
+    #[test]
+    fn activation_dependencies_cascade_deadline_inheritance_and_early_unblock() {
+        const CHILD: FrameSinkId = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let mut manager = manager_with_tab();
+        manager.register_hierarchy(TAB, CHILD);
+
+        let dep_frame = |token: u64, deps: Vec<SurfaceId>, deadline: u32| {
+            let mut f = frame(vec![], vec![], Color::WHITE);
+            f.metadata.frame_token = token;
+            f.metadata.activation_dependencies = deps;
+            f.metadata.deadline_in_frames = deadline;
+            f
+        };
+
+        // 1. 3-level cascade: BROWSER -> TAB -> CHILD activates all three in one submit.
+        assert!(
+            manager
+                .submit(
+                    BROWSER,
+                    lsid(1, 0x01),
+                    dep_frame(10, vec![sid(TAB, 1, 0x11)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(1, 0x11),
+                    dep_frame(20, vec![sid(CHILD, 1, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(manager.has_pending_surfaces());
+        let activated = manager.submit(
+            CHILD,
+            lsid(1, 0x22),
+            dep_frame(30, vec![], 0),
+            HashMap::new(),
+        );
+        let tokens: Vec<(FrameSinkId, u64)> =
+            activated.iter().map(|a| (a.sink, a.frame_token)).collect();
+        assert_eq!(tokens, vec![(CHILD, 30), (TAB, 20), (BROWSER, 10)]);
+        assert!(!manager.has_pending_surfaces());
+
+        // 2. Continuous drag deadline inheritance within same EmbedToken.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(2, 0x11),
+                    dep_frame(21, vec![sid(CHILD, 2, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(manager.tick_deadlines().is_empty()); // remaining: 3
+        assert!(manager.tick_deadlines().is_empty()); // remaining: 2
+        // Newer same-token pending inherits min(old=2, new=4) = 2 instead of resetting to 4.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(3, 0x11),
+                    dep_frame(22, vec![sid(CHILD, 3, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(manager.tick_deadlines().is_empty()); // remaining: 1
+        let expired = manager.tick_deadlines(); // remaining: 0 -> forced activation
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].frame_token, 22);
+        assert_eq!(manager.latest(TAB).unwrap().metadata.frame_token, 22);
+
+        // Smaller new deadline tightens existing remaining_frames.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(4, 0x11),
+                    dep_frame(23, vec![sid(CHILD, 4, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(5, 0x11),
+                    dep_frame(24, vec![sid(CHILD, 5, 0x22)], 1),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        let expired = manager.tick_deadlines();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].frame_token, 24);
+
+        // Fresh EmbedToken gets a fresh deadline rather than inheriting old token's remaining=1.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(6, 0x11),
+                    dep_frame(25, vec![sid(CHILD, 6, 0x22)], 1),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(1, 0x33),
+                    dep_frame(26, vec![sid(CHILD, 7, 0x22)], 3),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(manager.tick_deadlines().is_empty()); // remaining: 2
+        assert!(manager.tick_deadlines().is_empty()); // remaining: 1
+        assert_eq!(manager.tick_deadlines()[0].frame_token, 26);
+
+        // deadline == 0 activates immediately and discards any pending frame.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(2, 0x33),
+                    dep_frame(27, vec![sid(CHILD, 8, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        let immediate = manager.submit(
+            TAB,
+            lsid(3, 0x33),
+            dep_frame(28, vec![sid(CHILD, 9, 0x22)], 0),
+            HashMap::new(),
+        );
+        assert_eq!(immediate.len(), 1);
+        assert_eq!(immediate[0].frame_token, 28);
+        assert!(!manager.has_pending_surfaces());
+
+        // 3. Self/unauthorized dependencies are ignored and activate immediately.
+        let unauth_sink = FrameSinkId {
+            client_id: 99,
+            sink_id: 1,
+        };
+        let immediate = manager.submit(
+            TAB,
+            lsid(4, 0x33),
+            dep_frame(29, vec![sid(TAB, 99, 0x33), sid(unauth_sink, 1, 0xaa)], 4),
+            HashMap::new(),
+        );
+        assert_eq!(immediate.len(), 1);
+        assert_eq!(immediate[0].frame_token, 29);
+
+        // 4. Early unblock on unregister_hierarchy and remove.
+        assert!(
+            manager
+                .submit(
+                    BROWSER,
+                    lsid(2, 0x01),
+                    dep_frame(11, vec![sid(TAB, 99, 0x33)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        let (removed, activated) = manager.unregister_hierarchy(BROWSER, TAB);
+        assert!(removed);
+        assert_eq!(activated.len(), 1);
+        assert_eq!(activated[0].frame_token, 11);
+        manager.register_hierarchy(BROWSER, TAB);
+
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(5, 0x33),
+                    dep_frame(31, vec![sid(CHILD, 99, 0x22)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        let activated = manager.remove(CHILD);
+        assert_eq!(activated.len(), 1);
+        assert_eq!(activated[0].frame_token, 31);
+
+        // 5. In-flight old-token frame must NOT falsely unblock a parent waiting on a new token,
+        // while switching away from the old token DOES unblock a waiter on that old token.
+        manager.register_hierarchy(TAB, CHILD);
+        manager.register_hierarchy(BROWSER, CHILD);
+        manager.submit(
+            CHILD,
+            lsid(1, 0x44),
+            dep_frame(40, vec![], 0),
+            HashMap::new(),
+        );
+        // TAB awaits CHILD's future token 0x55; BROWSER awaits CHILD's current token 0x44 seq=5.
+        assert!(
+            manager
+                .submit(
+                    TAB,
+                    lsid(6, 0x33),
+                    dep_frame(32, vec![sid(CHILD, 1, 0x55)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        assert!(
+            manager
+                .submit(
+                    BROWSER,
+                    lsid(3, 0x01),
+                    dep_frame(12, vec![sid(CHILD, 5, 0x44)], 4),
+                    HashMap::new()
+                )
+                .is_empty()
+        );
+        // An in-flight frame for CHILD's old token 0x44 seq=2 arrives: neither waiter unblocks!
+        let act = manager.submit(
+            CHILD,
+            lsid(2, 0x44),
+            dep_frame(41, vec![], 0),
+            HashMap::new(),
+        );
+        assert_eq!(act.len(), 1);
+        assert_eq!(act[0].sink, CHILD);
+        assert!(manager.has_pending_surfaces());
+        // Now CHILD switches to token 0x55 seq=1: TAB is satisfied AND BROWSER's superseded
+        // token 0x44 dependency is dropped.
+        let act = manager.submit(
+            CHILD,
+            lsid(1, 0x55),
+            dep_frame(42, vec![], 0),
+            HashMap::new(),
+        );
+        let sinks: HashSet<FrameSinkId> = act.iter().map(|a| a.sink).collect();
+        assert_eq!(sinks, HashSet::from([CHILD, TAB, BROWSER]));
+        assert!(!manager.has_pending_surfaces());
+    }
+
+    #[test]
+    fn emit_gutter_quads_merged_offscreen_transparent_and_shrink() {
+        let dark = Color::rgb(30, 30, 30);
+        let semi_blue = Color::rgba(0, 0, 255, 128);
+        let mut manager = manager_with_tab();
+        let mut aggregator = SurfaceAggregator::default();
+
+        // 1. Dark main frame grown from 4x4 to 10x8 at offset (10, 20):
+        // cover (WHITE) + non-overlapping right & bottom strips (DARK).
+        submit(
+            &mut manager,
+            BROWSER,
+            sized_frame(
+                (30.0, 30.0),
+                vec![surface(TAB, RectF::new(10.0, 20.0, 10.0, 8.0))],
+                vec![],
+                Color::WHITE,
+                Color::WHITE,
+            ),
+        );
+        submit(
+            &mut manager,
+            TAB,
+            sized_frame(
+                (4.0, 4.0),
+                vec![solid(RED, RectF::new(0.0, 0.0, 2.0, 2.0))],
+                vec![],
+                Color::WHITE,
+                dark,
+            ),
+        );
+        let agg = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let q: Vec<(RectF, Material)> = quads(&agg).into_iter().map(|(r, _, m)| (r, m)).collect();
+        assert_eq!(
+            q,
+            vec![
+                (
+                    RectF::new(10.0, 20.0, 2.0, 2.0),
+                    Material::SolidColor { color: RED }
+                ),
+                (
+                    RectF::new(10.0, 20.0, 4.0, 4.0),
+                    Material::SolidColor {
+                        color: Color::WHITE
+                    }
+                ),
+                (
+                    RectF::new(14.0, 20.0, 6.0, 4.0),
+                    Material::SolidColor { color: dark }
+                ),
+                (
+                    RectF::new(10.0, 24.0, 10.0, 4.0),
+                    Material::SolidColor { color: dark }
+                ),
+            ]
+        );
+        assert!(
+            q[2].0.intersect(&q[3].0).is_empty(),
+            "gutter strips never overlap"
+        );
+
+        // 2. Semi-transparent OOPIF grown from 4x4 to 10x8:
+        // zero backdrop inside child_rect (no double-blending), only right + bottom gutters.
+        submit(
+            &mut manager,
+            BROWSER,
+            sized_frame(
+                (20.0, 20.0),
+                vec![surface(TAB, RectF::new(0.0, 0.0, 10.0, 8.0))],
+                vec![],
+                Color::WHITE,
+                Color::WHITE,
+            ),
+        );
+        submit(
+            &mut manager,
+            TAB,
+            sized_frame(
+                (4.0, 4.0),
+                vec![solid(semi_blue, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                vec![],
+                Color::TRANSPARENT,
+                semi_blue,
+            ),
+        );
+        let agg = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let q: Vec<(RectF, Material)> = quads(&agg).into_iter().map(|(r, _, m)| (r, m)).collect();
+        assert_eq!(
+            q,
+            vec![
+                (
+                    RectF::new(0.0, 0.0, 4.0, 4.0),
+                    Material::SolidColor { color: semi_blue }
+                ),
+                (
+                    RectF::new(4.0, 0.0, 6.0, 4.0),
+                    Material::SolidColor { color: semi_blue }
+                ),
+                (
+                    RectF::new(0.0, 4.0, 10.0, 4.0),
+                    Material::SolidColor { color: semi_blue }
+                ),
+            ]
+        );
+
+        // 3. Fully transparent OOPIF: no cover, no gutter.
+        submit(
+            &mut manager,
+            TAB,
+            sized_frame(
+                (4.0, 4.0),
+                vec![],
+                vec![],
+                Color::TRANSPARENT,
+                Color::TRANSPARENT,
+            ),
+        );
+        let agg = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert!(quads(&agg).is_empty());
+
+        // 4. Shrunk embedding (4x4 inside 8x8 child): cover only, zero gutter.
+        submit(
+            &mut manager,
+            BROWSER,
+            sized_frame(
+                (20.0, 20.0),
+                vec![surface(TAB, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                vec![],
+                Color::WHITE,
+                Color::WHITE,
+            ),
+        );
+        submit(
+            &mut manager,
+            TAB,
+            sized_frame((8.0, 8.0), vec![], vec![], Color::WHITE, dark),
+        );
+        let agg = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let q: Vec<(RectF, Material)> = quads(&agg).into_iter().map(|(r, _, m)| (r, m)).collect();
+        assert_eq!(
+            q,
+            vec![(
+                RectF::new(0.0, 0.0, 4.0, 4.0),
+                Material::SolidColor {
+                    color: Color::WHITE
+                }
+            )]
+        );
+
+        // 5. Wider-and-shorter embedding (10x2 over 4x4 child): cover + right strip of height 2, no bottom strip.
+        submit(
+            &mut manager,
+            BROWSER,
+            sized_frame(
+                (20.0, 20.0),
+                vec![surface(TAB, RectF::new(0.0, 0.0, 10.0, 2.0))],
+                vec![],
+                Color::WHITE,
+                Color::WHITE,
+            ),
+        );
+        submit(
+            &mut manager,
+            TAB,
+            sized_frame((4.0, 4.0), vec![], vec![], Color::WHITE, dark),
+        );
+        let agg = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let q: Vec<(RectF, Material)> = quads(&agg).into_iter().map(|(r, _, m)| (r, m)).collect();
+        assert_eq!(
+            q,
+            vec![
+                (
+                    RectF::new(0.0, 0.0, 4.0, 2.0),
+                    Material::SolidColor {
+                        color: Color::WHITE
+                    }
+                ),
+                (
+                    RectF::new(4.0, 0.0, 6.0, 2.0),
+                    Material::SolidColor { color: dark }
+                ),
+            ]
+        );
+
+        // 6. Offscreen surface_pass path (opacity < 1): emits cover + right + bottom inside offscreen pass.
+        let mut faded = sized_frame(
+            (20.0, 20.0),
+            vec![surface(TAB, RectF::new(0.0, 0.0, 10.0, 8.0))],
+            vec![],
+            Color::WHITE,
+            Color::WHITE,
+        );
+        faded.render_pass_list[0].shared_quad_state_list[0].opacity = 0.5;
+        submit(&mut manager, BROWSER, faded);
+        let agg = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(agg.render_pass_list.len(), 2);
+        let offscreen = &agg.render_pass_list[0];
+        assert_eq!(offscreen.output_rect, RectF::new(0.0, 0.0, 10.0, 8.0));
+        let off_quads: Vec<(RectF, Material)> = offscreen
+            .quad_list
+            .iter()
+            .map(|quad| (quad.rect, quad.material))
+            .collect();
+        assert_eq!(
+            off_quads,
+            vec![
+                (
+                    RectF::new(0.0, 0.0, 4.0, 4.0),
+                    Material::SolidColor {
+                        color: Color::WHITE
+                    }
+                ),
+                (
+                    RectF::new(4.0, 0.0, 6.0, 4.0),
+                    Material::SolidColor { color: dark }
+                ),
+                (
+                    RectF::new(0.0, 4.0, 10.0, 4.0),
+                    Material::SolidColor { color: dark }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn surface_id_keying_isolates_resources_and_passes_across_versions() {
+        use protocol::viz::{Mailbox, SharedImage};
+        use std::sync::Arc;
+
+        let mut manager = manager_with_tab();
+        let small = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let tab_version = |color: Color, mailbox: u64| {
+            let mut f = frame(
+                vec![draws(5, small), texture(1, RectF::new(0.0, 0.0, 4.0, 4.0))],
+                vec![TransferableResource {
+                    id: ResourceId(1),
+                    size: Size::new(4, 4),
+                    format: ResourceFormat::Rgba8Premul,
+                    pixels: protocol::BigBuffer::default(),
+                    shared_image: Some(SharedImage {
+                        mailbox: Mailbox(mailbox),
+                    }),
+                }],
+                color,
+            );
+            f.render_pass_list
+                .insert(0, render_pass(5, small, vec![solid(color, small)]));
+            f
+        };
+        let mut img_v1 = HashMap::new();
+        img_v1.insert(ResourceId(1), Arc::new(101_u32) as SharedImageHandle);
+        let mut img_v2 = HashMap::new();
+        img_v2.insert(ResourceId(1), Arc::new(202_u32) as SharedImageHandle);
+        manager.submit(TAB, lsid(1, 0x11), tab_version(RED, 10), img_v1);
+        manager.submit(TAB, lsid(2, 0x11), tab_version(GREEN, 20), img_v2);
+
+        let browser = frame(
+            vec![
+                DrawQuad {
+                    rect: RectF::new(0.0, 0.0, 4.0, 4.0),
+                    shared_quad_state: 0,
+                    material: Material::Surface {
+                        surface_range: SurfaceRange::single(sid(TAB, 1, 0x11)),
+                        default_background_color: Color::WHITE,
+                    },
+                },
+                DrawQuad {
+                    rect: RectF::new(4.0, 0.0, 4.0, 4.0),
+                    shared_quad_state: 0,
+                    material: Material::Surface {
+                        surface_range: SurfaceRange::single(sid(TAB, 2, 0x11)),
+                        default_background_color: Color::WHITE,
+                    },
+                },
+            ],
+            vec![],
+            Color::WHITE,
+        );
+        submit(&mut manager, BROWSER, browser);
+
+        let mut aggregator = SurfaceAggregator::default();
+        let mut first_tex_ids = None;
+        let mut first_pass_ids = None;
+        // Aggregate twice to verify both intra-frame isolation and across-frame ID stability.
+        for _ in 0..2 {
+            let agg = aggregator.aggregate(&manager, BROWSER).unwrap();
+            // Two child passes (one per LocalSurfaceId) plus root pass.
+            assert_eq!(agg.render_pass_list.len(), 3);
+            let pass_v1 = agg.render_pass_list[0].id;
+            let pass_v2 = agg.render_pass_list[1].id;
+            assert_ne!(pass_v1, pass_v2);
+            if let Some((prev_v1, prev_v2)) = first_pass_ids {
+                assert_eq!((pass_v1, pass_v2), (prev_v1, prev_v2));
+            } else {
+                first_pass_ids = Some((pass_v1, pass_v2));
+            }
+
+            let root_quads = quads(&agg);
+            let tex_ids: Vec<ResourceId> = root_quads
+                .iter()
+                .filter_map(|(_, _, m)| match *m {
+                    Material::Texture { resource_id, .. } => Some(resource_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tex_ids.len(), 2);
+            assert_ne!(tex_ids[0], tex_ids[1]);
+            if let Some(prev) = &first_tex_ids {
+                assert_eq!(&tex_ids, prev);
+            } else {
+                first_tex_ids = Some(tex_ids.clone());
+            }
+            assert_eq!(
+                agg.resources[&tex_ids[0]].shared_image,
+                Some(SharedImage {
+                    mailbox: Mailbox(10),
+                })
+            );
+            assert_eq!(
+                agg.resources[&tex_ids[1]].shared_image,
+                Some(SharedImage {
+                    mailbox: Mailbox(20),
+                })
+            );
+            assert_eq!(*agg.images[&tex_ids[0]].downcast_ref::<u32>().unwrap(), 101);
+            assert_eq!(*agg.images[&tex_ids[1]].downcast_ref::<u32>().unwrap(), 202);
+        }
     }
 }

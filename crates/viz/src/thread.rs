@@ -95,19 +95,42 @@ where
                 std::collections::HashSet::new();
             let start = Instant::now();
             let mut next_begin_frame = start;
+            let mut deadline_tick_at: Option<Instant> = None;
             // When the last `BeginFrame` went out, and whether it has been
             // reported as unanswered: a client that never answers stops
             // every frame after it.
             let mut sent = start;
             let mut reported = false;
-            'run: loop {
-                let wait = if begin_frames.wants_begin_frame() {
-                    Some(next_begin_frame.saturating_duration_since(Instant::now()))
-                } else if begin_frames.is_pending() && !reported {
-                    Some(after(sent, UNANSWERED).saturating_duration_since(Instant::now()))
-                } else {
-                    None
+            let notify_activated =
+                |clients: &std::collections::HashMap<
+                    FrameSinkId,
+                    protocol::viz::BeginFrameObserver,
+                >,
+                 first_frames: &mut std::collections::HashSet<FrameSinkId>,
+                 activated: Vec<crate::ActivatedSurface>| {
+                    for item in activated {
+                        if let Some(client) = clients.get(&item.sink) {
+                            if first_frames.insert(item.sink) {
+                                client.on_first_frame();
+                            }
+                            client.on_frame_token(item.frame_token);
+                        }
+                    }
                 };
+            'run: loop {
+                let now = Instant::now();
+                let mut wait: Option<Duration> = None;
+                let mut cap = |d: Duration| {
+                    wait = Some(wait.map_or(d, |cur| cur.min(d)));
+                };
+                if begin_frames.wants_begin_frame() {
+                    cap(next_begin_frame.saturating_duration_since(now));
+                } else if begin_frames.is_pending() && !reported {
+                    cap(after(sent, UNANSWERED).saturating_duration_since(now));
+                }
+                if let Some(tick_at) = deadline_tick_at {
+                    cap(tick_at.saturating_duration_since(now));
+                }
                 let first = if let Some(wait) = wait {
                     match rx.recv_timeout(wait) {
                         Ok(msg) => Some(msg),
@@ -133,18 +156,9 @@ where
                                 frame,
                             },
                         ) => {
-                            let token = frame.metadata.frame_token;
-                            display.submit_compositor_frame(sink, local_surface_id, frame);
-                            if let Some(client) = clients.get(&sink) {
-                                // A client's first frame is told it (what showed
-                                // in its place may go): once.
-                                if first_frames.insert(sink) {
-                                    client.on_first_frame();
-                                }
-                                // Report every accepted frame token so the
-                                // browser's visual-state queue knows Viz has it.
-                                client.on_frame_token(token);
-                            }
+                            let activated =
+                                display.submit_compositor_frame(sink, local_surface_id, frame);
+                            notify_activated(&clients, &mut first_frames, activated);
                         }
                         VizMsg::FrameSink(_, CompositorFrameSinkMsg::SetNeedsBeginFrame(_))
                         | VizMsg::FrameSink(_, CompositorFrameSinkMsg::DidNotProduceFrame) => {}
@@ -190,13 +204,15 @@ where
                             begin_frames.remove_client(sink);
                             clients.remove(&sink);
                             first_frames.remove(&sink);
-                            display.remove_frame_sink(sink);
+                            let activated = display.remove_frame_sink(sink);
+                            notify_activated(&clients, &mut first_frames, activated);
                         }
                         VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
                             display.register_frame_sink_hierarchy(parent, child);
                         }
                         VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                            display.unregister_frame_sink_hierarchy(parent, child);
+                            let activated = display.unregister_frame_sink_hierarchy(parent, child);
+                            notify_activated(&clients, &mut first_frames, activated);
                         }
                     }
                     next = match rx.try_recv() {
@@ -206,10 +222,23 @@ where
                     };
                 }
                 display.flush_shared_images();
+                let now = Instant::now();
+                if let Some(tick_at) = deadline_tick_at
+                    && now >= tick_at
+                {
+                    let activated = display.tick_deadlines();
+                    notify_activated(&clients, &mut first_frames, activated);
+                    deadline_tick_at = display
+                        .has_pending_surfaces()
+                        .then(|| after(now, BEGIN_FRAME_INTERVAL));
+                } else if display.has_pending_surfaces() {
+                    deadline_tick_at.get_or_insert_with(|| after(now, BEGIN_FRAME_INTERVAL));
+                } else {
+                    deadline_tick_at = None;
+                }
                 if display.needs_draw() {
                     display.draw_and_swap();
                 }
-                let now = Instant::now();
                 if begin_frames.wants_begin_frame() && now >= next_begin_frame {
                     begin_frames.issue(now.saturating_duration_since(start).as_secs_f64() * 1000.0);
                     next_begin_frame = after(now, BEGIN_FRAME_INTERVAL);
@@ -536,6 +565,7 @@ mod tests {
                 device_scale_factor: 1.0,
                 frame_token: 1,
                 root_background_color: Color::BLACK,
+                ..Default::default()
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
@@ -603,6 +633,7 @@ mod tests {
                             device_scale_factor: 1.0,
                             frame_token,
                             root_background_color: Color::BLACK,
+                            ..Default::default()
                         },
                         resource_list: Vec::new(),
                         render_pass_list: vec![CompositorRenderPass {
@@ -678,6 +709,167 @@ mod tests {
                 .expect("token reported after re-register"),
             3
         );
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// Pending frames defer `on_first_frame` / `on_frame_token` until
+    /// activation, unblock immediately when dependencies arrive, and still
+    /// advance their activation deadlines when zero clients request
+    /// `BeginFrame`.
+    #[test]
+    fn viz_thread_ticks_deadlines_without_begin_frame_clients_and_notifies_on_activation() {
+        use protocol::viz::{EmbedToken, SurfaceId};
+
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let parent = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let child = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let probe = FrameSinkId {
+            client_id: 4,
+            sink_id: 1,
+        };
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            || Ok(Copying),
+        )
+        .unwrap();
+
+        let (parent_first_tx, parent_first) = unbounded();
+        let (parent_tok_tx, parent_tokens) = unbounded();
+        let (child_tok_tx, child_tokens) = unbounded();
+        let (probe_tok_tx, probe_tokens) = unbounded();
+
+        tx.send(VizMsg::RegisterFrameSinkId(
+            parent,
+            BeginFrameObserver::new(|_| {})
+                .with_first_frame(move || {
+                    let _ = parent_first_tx.send(());
+                })
+                .with_frame_token(move |t| {
+                    let _ = parent_tok_tx.send(t);
+                }),
+        ))
+        .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            child,
+            BeginFrameObserver::new(|_| {}).with_frame_token(move |t| {
+                let _ = child_tok_tx.send(t);
+            }),
+        ))
+        .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            probe,
+            BeginFrameObserver::new(|_| {}).with_frame_token(move |t| {
+                let _ = probe_tok_tx.send(t);
+            }),
+        ))
+        .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkHierarchy { parent, child })
+            .unwrap();
+
+        let lsid = |seq: u32, tok: u8| LocalSurfaceId {
+            parent_sequence_number: seq,
+            child_sequence_number: 0,
+            embed_token: EmbedToken([tok; 16]),
+        };
+        let submit = |sink, id, frame_token, deps: Vec<SurfaceId>, deadline: u32| {
+            let rect = RectF::new(0.0, 0.0, 1.0, 1.0);
+            tx.send(VizMsg::FrameSink(
+                sink,
+                CompositorFrameSinkMsg::SubmitCompositorFrame {
+                    local_surface_id: id,
+                    frame: CompositorFrame {
+                        metadata: CompositorFrameMetadata {
+                            device_scale_factor: 1.0,
+                            frame_token,
+                            root_background_color: Color::BLACK,
+                            activation_dependencies: deps,
+                            deadline_in_frames: deadline,
+                            ..Default::default()
+                        },
+                        resource_list: Vec::new(),
+                        render_pass_list: vec![CompositorRenderPass {
+                            filters: Vec::new(),
+                            id: RenderPassId(1),
+                            output_rect: rect,
+                            damage_rect: rect,
+                            shared_quad_state_list: vec![SharedQuadState::default()],
+                            quad_list: Vec::new(),
+                        }],
+                        hit_test: None,
+                    },
+                },
+            ))
+            .unwrap();
+        };
+
+        // 1. Pending frame must NOT fire on_first_frame/on_frame_token at submit time.
+        let child_v1 = SurfaceId {
+            frame_sink_id: child,
+            local_surface_id: lsid(1, 0x22),
+        };
+        submit(parent, lsid(1, 0x11), 10, vec![child_v1], 16);
+        // Causal barrier: probe is processed in-order after parent's submit.
+        submit(probe, lsid(1, 0x33), 99, vec![], 0);
+        assert_eq!(
+            probe_tokens
+                .recv_timeout(Duration::from_secs(10))
+                .expect("probe processed"),
+            99
+        );
+        assert!(
+            parent_first.try_recv().is_err(),
+            "first_frame deferred while pending"
+        );
+        assert!(
+            parent_tokens.try_recv().is_err(),
+            "frame_token deferred while pending"
+        );
+
+        // Satisfying dependency cascades immediate activation and fires callbacks.
+        submit(child, lsid(1, 0x22), 20, vec![], 0);
+        assert_eq!(
+            child_tokens
+                .recv_timeout(Duration::from_secs(10))
+                .expect("child token"),
+            20
+        );
+        parent_first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("parent first frame on activation");
+        assert_eq!(
+            parent_tokens
+                .recv_timeout(Duration::from_secs(10))
+                .expect("parent token on activation"),
+            10
+        );
+
+        // 2. Zero SetNeedsBeginFrame clients: Viz thread still ticks deadlines and forces activation.
+        let missing_child = SurfaceId {
+            frame_sink_id: child,
+            local_surface_id: lsid(2, 0x22),
+        };
+        submit(parent, lsid(2, 0x11), 11, vec![missing_child], 2);
+        assert_eq!(
+            parent_tokens
+                .recv_timeout(Duration::from_secs(10))
+                .expect("deadline tick activates pending frame without BeginFrame clients"),
+            11
+        );
+
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
     }

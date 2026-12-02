@@ -58,11 +58,6 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// What the headless loop waits on: frames for Viz, and messages from the
 /// renderer. They come on two channels; forwarding both into one keeps
 /// their order and lets one `recv` wait for either.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "every renderer message is a `Host`: boxing it would allocate for each, to save \
-              room only in the few others"
-)]
 enum Event {
     Viz(VizMsg),
     /// From a renderer: the tab's, or one it ended.
@@ -569,12 +564,14 @@ fn drive(
                 },
             ))) => {
                 let token = frame.metadata.frame_token;
-                display.submit_compositor_frame(sink, local_surface_id, frame);
-                if let Some(client) = clients.get(&sink) {
-                    if first_frames.insert(sink) {
-                        client.on_first_frame();
+                let activated = display.submit_compositor_frame(sink, local_surface_id, frame);
+                for item in &activated {
+                    if let Some(client) = clients.get(&item.sink) {
+                        if first_frames.insert(item.sink) {
+                            client.on_first_frame();
+                        }
+                        client.on_frame_token(item.frame_token);
                     }
-                    client.on_frame_token(token);
                 }
                 if frames_drawn == 0 && sink == web_contents.frame_sink_id() && display.needs_draw()
                 {
@@ -645,13 +642,27 @@ fn drive(
                 begin_frames.remove_client(sink);
                 clients.remove(&sink);
                 first_frames.remove(&sink);
-                display.remove_frame_sink(sink);
+                for item in display.remove_frame_sink(sink) {
+                    if let Some(client) = clients.get(&item.sink) {
+                        if first_frames.insert(item.sink) {
+                            client.on_first_frame();
+                        }
+                        client.on_frame_token(item.frame_token);
+                    }
+                }
             }
             Ok(Event::Viz(VizMsg::RegisterFrameSinkHierarchy { parent, child })) => {
                 display.register_frame_sink_hierarchy(parent, child);
             }
             Ok(Event::Viz(VizMsg::UnregisterFrameSinkHierarchy { parent, child })) => {
-                display.unregister_frame_sink_hierarchy(parent, child);
+                for item in display.unregister_frame_sink_hierarchy(parent, child) {
+                    if let Some(client) = clients.get(&item.sink) {
+                        if first_frames.insert(item.sink) {
+                            client.on_first_frame();
+                        }
+                        client.on_frame_token(item.frame_token);
+                    }
+                }
             }
             Ok(Event::Viz(VizMsg::Display(_))) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),

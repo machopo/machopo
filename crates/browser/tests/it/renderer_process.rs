@@ -322,14 +322,13 @@ fn frame_sink_msg(role: &str) -> CompositorFrameSinkMsg {
         },
         // The browser's UI's, say, whose sink is the first.
         "a frame that embeds another's" => Material::Surface {
-            surface_id: protocol::viz::SurfaceId {
+            surface_range: protocol::viz::SurfaceRange::single(protocol::viz::SurfaceId {
                 frame_sink_id: protocol::viz::FrameSinkId {
                     client_id: 0,
                     sink_id: 1,
                 },
                 local_surface_id: LocalSurfaceId::default(),
-            },
-            fallback: None,
+            }),
             default_background_color: gfx::Color::WHITE,
         },
         "a shared image that can't be right" => {
@@ -350,6 +349,7 @@ fn frame_sink_msg(role: &str) -> CompositorFrameSinkMsg {
                 device_scale_factor: 1.0,
                 frame_token: 1,
                 root_background_color: gfx::Color::WHITE,
+                ..Default::default()
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {

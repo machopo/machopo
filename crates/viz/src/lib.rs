@@ -52,6 +52,8 @@ mod wgpu_renderer;
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
 pub use display::{CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels};
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
-pub use surface_aggregator::AggregatedFrame;
+pub use surface_aggregator::{
+    ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, Surface,
+};
 pub use thread::{spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_hit_test};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};

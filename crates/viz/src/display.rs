@@ -19,7 +19,9 @@ pub type SharedImageHandle = Arc<dyn Any + Send + Sync>;
 pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + Sync>;
 
 use crate::hit_test::HitTestAggregator;
-use crate::surface_aggregator::{AggregatedFrame, SurfaceAggregator, SurfaceManager};
+use crate::surface_aggregator::{
+    ActivatedSurface, AggregatedFrame, SurfaceAggregator, SurfaceManager,
+};
 
 /// `viz::DirectRenderer`: draws an aggregated frame to some output.
 pub trait DirectRenderer {
@@ -158,6 +160,8 @@ pub struct Display<R: DirectRenderer> {
     /// Whether a shared image was made since the last flush.
     shared_images_made: bool,
     needs_draw: bool,
+    /// Most recent physical output size passed to [`Self::resize`].
+    output_size: Option<Size>,
     /// Answered by the next draw.
     copy_requests: Vec<CopyOutputRequest>,
     /// Latest aggregated hit-test snapshot emitted by [`Self::draw_and_swap`].
@@ -183,6 +187,7 @@ impl<R: DirectRenderer> Display<R> {
             limits: SharedImageLimits::default(),
             shared_images_made: false,
             needs_draw: false,
+            output_size: None,
             copy_requests: Vec::new(),
             hit_test_regions: None,
             hit_test_observer: None,
@@ -220,11 +225,40 @@ impl<R: DirectRenderer> Display<R> {
     }
 
     /// Revokes `parent`'s authorization to embed `child`
-    /// (`UnregisterFrameSinkHierarchy`).
-    pub fn unregister_frame_sink_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) {
-        if self.surfaces.unregister_hierarchy(parent, child) {
+    /// (`UnregisterFrameSinkHierarchy`). Returns any surfaces unblocked and
+    /// activated immediately as a result.
+    pub fn unregister_frame_sink_hierarchy(
+        &mut self,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    ) -> Vec<ActivatedSurface> {
+        let (removed, activated) = self.surfaces.unregister_hierarchy(parent, child);
+        if removed || self.should_redraw_for(&activated) {
             self.needs_draw = true;
         }
+        activated
+    }
+
+    /// Whether any sink currently holds a pending frame waiting on activation
+    /// dependencies (`SurfaceDependencyTracker`).
+    pub fn has_pending_surfaces(&self) -> bool {
+        self.surfaces.has_pending_surfaces()
+    }
+
+    /// Advances all pending activation deadlines by one `BeginFrame` tick and
+    /// returns every surface forcibly activated.
+    pub fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
+        let activated = self.surfaces.tick_deadlines();
+        if self.should_redraw_for(&activated) {
+            self.needs_draw = true;
+        }
+        activated
+    }
+
+    fn should_redraw_for(&self, activated: &[ActivatedSurface]) -> bool {
+        activated
+            .iter()
+            .any(|a| a.sink == self.root_frame_sink || self.embedded.contains(&a.sink))
     }
 
     /// The client whose surface fills the output is `sink` from now on (in
@@ -245,15 +279,18 @@ impl<R: DirectRenderer> Display<R> {
     /// comes, the renderer draws what it can of it (a state or resource the
     /// frame hasn't is the default one, or nothing), and what wgpu reports
     /// of it is caught.
+    ///
+    /// Returns every surface activated by this submission (including cascaded
+    /// embedders), empty if the frame was dropped as stale or queued pending.
     pub fn submit_compositor_frame(
         &mut self,
         sink: FrameSinkId,
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
-    ) {
+    ) -> Vec<ActivatedSurface> {
         if sink != self.root_frame_sink && !self.frame_sinks.contains(&sink) {
             tracing::debug!(?sink, "viz: dropping a frame of a sink it doesn't know");
-            return;
+            return Vec::new();
         }
         tracing::debug!(
             client_id = sink.client_id,
@@ -278,11 +315,11 @@ impl<R: DirectRenderer> Display<R> {
                 Some((resource.id, image.clone()))
             })
             .collect();
-        if self.surfaces.submit(sink, local_surface_id, frame, images)
-            && (sink == self.root_frame_sink || self.embedded.contains(&sink))
-        {
+        let activated = self.surfaces.submit(sink, local_surface_id, frame, images);
+        if self.should_redraw_for(&activated) {
             self.needs_draw = true;
         }
+        activated
     }
 
     /// `sink`'s `CreateSharedImage`: `pixels` on the GPU as its `mailbox`.
@@ -367,6 +404,7 @@ impl<R: DirectRenderer> Display<R> {
     }
 
     pub fn resize(&mut self, size: Size) {
+        self.output_size = Some(size);
         self.renderer.resize(size);
         self.needs_draw = true;
     }
@@ -392,16 +430,18 @@ impl<R: DirectRenderer> Display<R> {
         self.needs_draw = true;
     }
 
-    /// `sink` has gone: its surface goes, and the next draw shows what is
-    /// left (`SurfaceManager::InvalidateFrameSinkId`).
-    pub fn remove_frame_sink(&mut self, sink: FrameSinkId) {
+    /// `sink` has gone: its surface goes, any embedder waiting on it is
+    /// unblocked immediately, and the next draw shows what is left
+    /// (`SurfaceManager::InvalidateFrameSinkId`).
+    pub fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
         self.frame_sinks.remove(&sink);
-        self.surfaces.remove(sink);
+        let activated = self.surfaces.remove(sink);
         // Its shared images go with it (its channel to the GPU closed).
         self.shared_images.retain(|(owner, _), _| *owner != sink);
         self.usage.remove_sink(sink);
         self.embedded.remove(&sink);
         self.needs_draw = true;
+        activated
     }
 
     pub fn set_needs_draw(&mut self) {
@@ -412,8 +452,20 @@ impl<R: DirectRenderer> Display<R> {
         self.needs_draw
     }
 
-    /// `Display::DrawAndSwap`. Returns false if there was nothing to draw.
+    /// `Display::DrawAndSwap`. Returns false if there was nothing to draw (or
+    /// the draw was deferred while a resized root surface waits on its
+    /// activation deadline).
     pub fn draw_and_swap(&mut self) -> bool {
+        if let Some(output_size) = self.output_size
+            && self.surfaces.pending_size(self.root_frame_sink) == Some(output_size)
+            && self
+                .surfaces
+                .latest(self.root_frame_sink)
+                .is_some_and(|active| active.size_in_pixels() != output_size)
+        {
+            self.needs_draw = false;
+            return false;
+        }
         self.needs_draw = false;
         let _span = trace_event::trace_event!("Display::DrawAndSwap");
         match self
@@ -550,7 +602,7 @@ mod tests {
     use gfx::{Color, RectF};
     use protocol::viz::{
         CompositorFrameMetadata, CompositorRenderPass, DrawQuad, MAX_TEXTURE_SIZE, Material,
-        RenderPassId, SharedQuadState, SurfaceId,
+        RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
     };
 
     #[derive(Default)]
@@ -598,6 +650,7 @@ mod tests {
                 device_scale_factor: 1.0,
                 frame_token: 1,
                 root_background_color: color,
+                ..Default::default()
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
@@ -781,11 +834,10 @@ mod tests {
             rect: RectF::new(0.0, 0.0, 2.0, 1.0),
             shared_quad_state: 0,
             material: Material::Surface {
-                surface_id: SurfaceId {
+                surface_range: SurfaceRange::single(SurfaceId {
                     frame_sink_id: tab,
                     local_surface_id: LocalSurfaceId::default(),
-                },
-                fallback: None,
+                }),
                 default_background_color: Color::WHITE,
             },
         });
@@ -814,11 +866,10 @@ mod tests {
             rect: RectF::new(0.0, 0.0, 2.0, 1.0),
             shared_quad_state: 0,
             material: Material::Surface {
-                surface_id: SurfaceId {
+                surface_range: SurfaceRange::single(SurfaceId {
                     frame_sink_id: tab,
                     local_surface_id: LocalSurfaceId::default(),
-                },
-                fallback: None,
+                }),
                 default_background_color: Color::WHITE,
             },
         });
@@ -1107,8 +1158,7 @@ mod tests {
             flags: HitTestFlags::MINE,
             bounds: RectF::new(0.0, 0.0, 200.0, 200.0),
             regions: vec![HitTestRegion {
-                surface_id: child_sid,
-                fallback: None,
+                surface_range: SurfaceRange::single(child_sid),
                 flags: HitTestFlags::CHILD_SURFACE,
                 rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                 transform: Transform::translate(10.0, 20.0),
@@ -1131,8 +1181,7 @@ mod tests {
             flags: HitTestFlags::MINE,
             bounds: RectF::new(0.0, 0.0, 100.0, 100.0),
             regions: vec![HitTestRegion {
-                surface_id: grandchild_sid,
-                fallback: None,
+                surface_range: SurfaceRange::single(grandchild_sid),
                 flags: HitTestFlags::CHILD_SURFACE,
                 rect: RectF::new(0.0, 0.0, 40.0, 40.0),
                 transform: Transform::translate(5.0, 5.0),
@@ -1143,5 +1192,106 @@ mod tests {
         assert!(display.draw_and_swap());
         assert_eq!(snapshots.lock().unwrap().len(), 2);
         assert_eq!(display.hit_test_regions().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn display_defers_stale_root_draw_during_pending_resize_until_activation_or_deadline() {
+        use protocol::viz::{EmbedToken, SurfaceId};
+
+        let tab = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let lsid = |seq: u32, tok: u8| LocalSurfaceId {
+            parent_sequence_number: seq,
+            child_sequence_number: 0,
+            embed_token: EmbedToken([tok; 16]),
+        };
+        let sized = |w: f32, h: f32, color: Color, dep: Option<SurfaceId>, deadline: u32| {
+            let rect = RectF::new(0.0, 0.0, w, h);
+            CompositorFrame {
+                metadata: CompositorFrameMetadata {
+                    device_scale_factor: 1.0,
+                    frame_token: 1,
+                    root_background_color: color,
+                    activation_dependencies: dep.into_iter().collect(),
+                    deadline_in_frames: deadline,
+                    ..Default::default()
+                },
+                resource_list: Vec::new(),
+                render_pass_list: vec![CompositorRenderPass {
+                    filters: Vec::new(),
+                    id: RenderPassId(1),
+                    output_rect: rect,
+                    damage_rect: rect,
+                    shared_quad_state_list: vec![SharedQuadState::default()],
+                    quad_list: vec![DrawQuad {
+                        rect,
+                        shared_quad_state: 0,
+                        material: Material::SolidColor { color },
+                    }],
+                }],
+                hit_test: None,
+            }
+        };
+
+        let mut display = Display::new(Copying, ROOT);
+        display.add_frame_sink(tab);
+        display.register_frame_sink_hierarchy(ROOT, tab);
+
+        // Initial 2x1 draw establishes active root size 2x1.
+        display.resize(Size::new(2, 1));
+        display.submit_compositor_frame(ROOT, lsid(1, 1), sized(2.0, 1.0, Color::WHITE, None, 0));
+        assert!(display.draw_and_swap());
+
+        // Resize to 4x2: new root frame is pending on tab(seq=1).
+        display.resize(Size::new(4, 2));
+        let dep1 = SurfaceId {
+            frame_sink_id: tab,
+            local_surface_id: lsid(1, 2),
+        };
+        let activated = display.submit_compositor_frame(
+            ROOT,
+            lsid(2, 1),
+            sized(4.0, 2.0, Color::BLACK, Some(dep1), 4),
+        );
+        assert!(activated.is_empty());
+        assert!(display.has_pending_surfaces());
+        let copies = Copies::default();
+        display.request_copy_of_output(request(&copies));
+        // Must defer drawing stale 2x1 root frame onto 4x2 output while 4x2 root is pending.
+        assert!(!display.draw_and_swap());
+        assert!(copies.lock().unwrap().is_empty());
+
+        // Child activation cascades root 4x2 activation and unblocks draw + copy request.
+        let activated = display.submit_compositor_frame(
+            tab,
+            lsid(1, 2),
+            sized(4.0, 2.0, Color::BLACK, None, 0),
+        );
+        assert_eq!(activated.len(), 2);
+        assert!(display.needs_draw());
+        assert!(display.draw_and_swap());
+        assert_eq!(*copies.lock().unwrap(), [copy_of([0, 0, 0, 255])]);
+
+        // Second resize to 6x3 with deadline=2: stays deferred through 1 tick, draws on tick 2.
+        display.resize(Size::new(6, 3));
+        let dep2 = SurfaceId {
+            frame_sink_id: tab,
+            local_surface_id: lsid(2, 2),
+        };
+        display.submit_compositor_frame(
+            ROOT,
+            lsid(3, 1),
+            sized(6.0, 3.0, Color::WHITE, Some(dep2), 2),
+        );
+        assert!(!display.draw_and_swap());
+        assert!(display.tick_deadlines().is_empty());
+        assert!(!display.draw_and_swap());
+        let expired = display.tick_deadlines();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].sink, ROOT);
+        assert!(display.needs_draw());
+        assert!(display.draw_and_swap());
     }
 }

@@ -2045,6 +2045,7 @@ mod drawing_tests {
                 device_scale_factor: 1.0,
                 frame_token: 1,
                 root_background_color: Color::WHITE,
+                ..Default::default()
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
@@ -2289,11 +2290,10 @@ mod drawing_tests {
             rect: full,
             shared_quad_state: 0,
             material: Material::Surface {
-                surface_id: SurfaceId {
+                surface_range: protocol::viz::SurfaceRange::single(SurfaceId {
                     frame_sink_id: sink,
                     local_surface_id: LocalSurfaceId::default(),
-                },
-                fallback: None,
+                }),
                 default_background_color: Color::WHITE,
             },
         };
@@ -2653,11 +2653,10 @@ mod drawing_tests {
                     rect: RectF::new(0.0, 1.0, 4.0, 3.0),
                     shared_quad_state: 0,
                     material: Material::Surface {
-                        surface_id: SurfaceId {
+                        surface_range: protocol::viz::SurfaceRange::single(SurfaceId {
                             frame_sink_id: tab,
                             local_surface_id: LocalSurfaceId::default(),
-                        },
-                        fallback: None,
+                        }),
                         default_background_color: Color::WHITE,
                     },
                 },
@@ -2710,11 +2709,10 @@ mod drawing_tests {
                 rect: area,
                 shared_quad_state: 0,
                 material: Material::Surface {
-                    surface_id: SurfaceId {
+                    surface_range: protocol::viz::SurfaceRange::single(SurfaceId {
                         frame_sink_id: tab,
                         local_surface_id: LocalSurfaceId::default(),
-                    },
-                    fallback: None,
+                    }),
                     default_background_color: Color::WHITE,
                 },
             }],
@@ -3221,11 +3219,10 @@ mod drawing_tests {
             rect: full,
             shared_quad_state: 0,
             material: Material::Surface {
-                surface_id: SurfaceId {
+                surface_range: protocol::viz::SurfaceRange::single(SurfaceId {
                     frame_sink_id: tab,
                     local_surface_id: LocalSurfaceId::default(),
-                },
-                fallback: None,
+                }),
                 default_background_color: Color::WHITE,
             },
         }];

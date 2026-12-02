@@ -110,44 +110,27 @@ impl HitTestAggregator {
             if out.len() >= MAX_AGGREGATED_REGIONS {
                 break;
             }
-            let primary = region.surface_id;
-            let primary_allowed = manager.allows_embed(parent_sink, primary.frame_sink_id);
-            let resolved: Option<(FrameSinkId, Option<&CompositorFrame>)> = if primary_allowed {
-                embedded.insert(primary.frame_sink_id);
-                if let Some(frame) = manager
-                    .latest_for_token(primary.frame_sink_id, primary.local_surface_id.embed_token)
-                {
-                    Some((primary.frame_sink_id, Some(frame)))
-                } else if let Some(fb) = region.fallback
-                    && manager.allows_embed(parent_sink, fb.frame_sink_id)
-                {
-                    embedded.insert(fb.frame_sink_id);
-                    match manager
-                        .latest_for_token(fb.frame_sink_id, fb.local_surface_id.embed_token)
-                    {
-                        Some(fb_frame) => Some((fb.frame_sink_id, Some(fb_frame))),
-                        None => Some((primary.frame_sink_id, None)),
-                    }
-                } else {
-                    Some((primary.frame_sink_id, None))
+            for id in region.surface_range.surface_ids() {
+                if manager.allows_embed(parent_sink, id.frame_sink_id) {
+                    embedded.insert(id.frame_sink_id);
                 }
-            } else if let Some(fb) = region.fallback
-                && manager.allows_embed(parent_sink, fb.frame_sink_id)
+            }
+            let primary_sink = region.surface_range.end.frame_sink_id;
+            let resolved: Option<(FrameSinkId, Option<&CompositorFrame>)> = match manager
+                .resolve_surface_range_excluding(parent_sink, region.surface_range, visited)
             {
-                embedded.insert(fb.frame_sink_id);
-                manager
-                    .latest_for_token(fb.frame_sink_id, fb.local_surface_id.embed_token)
-                    .map(|fb_frame| (fb.frame_sink_id, Some(fb_frame)))
-            } else {
-                None
+                Some((child_sink, surface)) => Some((child_sink, Some(surface.frame()))),
+                None if manager.allows_embed(parent_sink, primary_sink)
+                    && !visited.contains(&primary_sink) =>
+                {
+                    Some((primary_sink, None))
+                }
+                None => None,
             };
 
             let Some((child_sink, child_frame)) = resolved else {
                 continue;
             };
-            if visited.contains(&child_sink) {
-                continue;
-            }
             let child_dsf =
                 child_frame.map_or(parent_dsf, |f| valid_dsf(f.metadata.device_scale_factor));
             let child_index = out.len();
@@ -401,7 +384,7 @@ mod tests {
     use protocol::viz::{
         CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, EmbedToken, FrameSinkId,
         HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId, RenderPassId,
-        SharedQuadState, SurfaceId,
+        SharedQuadState, SurfaceId, SurfaceRange,
     };
 
     use super::*;
@@ -432,6 +415,7 @@ mod tests {
                 device_scale_factor: dsf,
                 frame_token: 1,
                 root_background_color: Color::WHITE,
+                ..Default::default()
             },
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
@@ -476,8 +460,7 @@ mod tests {
                 2.0,
                 (800.0, 600.0),
                 Some(vec![HitTestRegion {
-                    surface_id: tab_sid,
-                    fallback: None,
+                    surface_range: SurfaceRange::single(tab_sid),
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 800.0, 500.0),
                     transform: Transform::translate(0.0, 100.0),
@@ -493,8 +476,7 @@ mod tests {
                 2.0,
                 (800.0, 500.0),
                 Some(vec![HitTestRegion {
-                    surface_id: child_sid,
-                    fallback: None,
+                    surface_range: SurfaceRange::single(child_sid),
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 200.0, 160.0),
                     transform: Transform::translate(40.0, 60.0),
@@ -573,8 +555,7 @@ mod tests {
                 1.0,
                 (400.0, 400.0),
                 Some(vec![HitTestRegion {
-                    surface_id: b_sid,
-                    fallback: None,
+                    surface_range: SurfaceRange::single(b_sid),
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 200.0, 200.0),
                     transform: Transform::translate(50.0, 50.0),
@@ -589,8 +570,7 @@ mod tests {
                 1.0,
                 (200.0, 200.0),
                 Some(vec![HitTestRegion {
-                    surface_id: a2_sid,
-                    fallback: None,
+                    surface_range: SurfaceRange::single(a2_sid),
                     flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
                     rect: RectF::new(0.0, 0.0, 80.0, 80.0),
                     transform: Transform::translate(20.0, 30.0),
@@ -634,8 +614,7 @@ mod tests {
                 1.0,
                 (400.0, 400.0),
                 Some(vec![HitTestRegion {
-                    surface_id: b_sid,
-                    fallback: None,
+                    surface_range: SurfaceRange::single(b_sid),
                     flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
                     rect: RectF::new(0.0, 0.0, 200.0, 200.0),
                     transform: Transform::translate(50.0, 50.0),
@@ -650,8 +629,7 @@ mod tests {
                 1.0,
                 (200.0, 200.0),
                 Some(vec![HitTestRegion {
-                    surface_id: a2_sid,
-                    fallback: None,
+                    surface_range: SurfaceRange::single(a2_sid),
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 80.0, 80.0),
                     transform: Transform::translate(20.0, 30.0),
@@ -704,22 +682,19 @@ mod tests {
                 (400.0, 400.0),
                 Some(vec![
                     HitTestRegion {
-                        surface_id: sid(singular, 1),
-                        fallback: None,
+                        surface_range: SurfaceRange::single(sid(singular, 1)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 400.0, 400.0),
                         transform: Transform::scale(0.0, 1.0),
                     },
                     HitTestRegion {
-                        surface_id: sid(top, 2),
-                        fallback: None,
+                        surface_range: SurfaceRange::single(sid(top, 2)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 30.0, 40.0, 50.0),
                         transform: Transform::translate(10.0, 0.0),
                     },
                     HitTestRegion {
-                        surface_id: sid(rotated, 3),
-                        fallback: None,
+                        surface_range: SurfaceRange::single(sid(rotated, 3)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 50.0, 50.0),
                         transform: rot_scale,
@@ -787,15 +762,13 @@ mod tests {
                 (200.0, 200.0),
                 Some(vec![
                     HitTestRegion {
-                        surface_id: sid(unauth, 1),
-                        fallback: None,
+                        surface_range: SurfaceRange::single(sid(unauth, 1)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 200.0, 200.0),
                         transform: Transform::IDENTITY,
                     },
                     HitTestRegion {
-                        surface_id: b_sid,
-                        fallback: Some(c_sid),
+                        surface_range: SurfaceRange::new(Some(c_sid), b_sid),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                         transform: Transform::translate(10.0, 10.0),
@@ -812,8 +785,7 @@ mod tests {
                 1.0,
                 (100.0, 100.0),
                 Some(vec![HitTestRegion {
-                    surface_id: sid(a, 0x00),
-                    fallback: None,
+                    surface_range: SurfaceRange::single(sid(a, 0x00)),
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                     transform: Transform::IDENTITY,
@@ -843,8 +815,7 @@ mod tests {
                 1.0,
                 (100.0, 100.0),
                 Some(vec![HitTestRegion {
-                    surface_id: sid(a, 0x00),
-                    fallback: None,
+                    surface_range: SurfaceRange::single(sid(a, 0x00)),
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                     transform: Transform::IDENTITY,
@@ -857,5 +828,117 @@ mod tests {
         assert_eq!(regions[0].frame_sink_id, a);
         assert_eq!(regions[1].frame_sink_id, b);
         assert_eq!(regions[1].child_count, 0);
+    }
+
+    #[test]
+    fn hit_test_resolves_same_allocation_surface_range_consistently() {
+        let browser = sink(0, 1);
+        let tab = sink(1, 1);
+        let child_a = sink(2, 1);
+        let child_b = sink(3, 1);
+        let tab_sid = |seq| SurfaceId {
+            frame_sink_id: tab,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: seq,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0x11; 16]),
+            },
+        };
+        let child_a_sid = sid(child_a, 0xaa);
+        let child_b_sid = sid(child_b, 0xbb);
+
+        let mut manager = SurfaceManager::default();
+        manager.register_hierarchy(browser, tab);
+        manager.register_hierarchy(tab, child_a);
+        manager.register_hierarchy(tab, child_b);
+
+        manager.submit(
+            child_a,
+            child_a_sid.local_surface_id,
+            frame_with_hit_test(1.0, (100.0, 100.0), None),
+            HashMap::new(),
+        );
+        manager.submit(
+            child_b,
+            child_b_sid.local_surface_id,
+            frame_with_hit_test(1.0, (100.0, 100.0), None),
+            HashMap::new(),
+        );
+        // Tab version 1 embeds child_a; version 2 embeds child_b.
+        manager.submit(
+            tab,
+            tab_sid(1).local_surface_id,
+            frame_with_hit_test(
+                1.0,
+                (100.0, 100.0),
+                Some(vec![HitTestRegion {
+                    surface_range: SurfaceRange::single(child_a_sid),
+                    flags: HitTestFlags::CHILD_SURFACE,
+                    rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                    transform: Transform::IDENTITY,
+                }]),
+            ),
+            HashMap::new(),
+        );
+        manager.submit(
+            tab,
+            tab_sid(2).local_surface_id,
+            frame_with_hit_test(
+                1.0,
+                (100.0, 100.0),
+                Some(vec![HitTestRegion {
+                    surface_range: SurfaceRange::single(child_b_sid),
+                    flags: HitTestFlags::CHILD_SURFACE,
+                    rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                    transform: Transform::IDENTITY,
+                }]),
+            ),
+            HashMap::new(),
+        );
+
+        let embed_range = |manager: &mut SurfaceManager, range: SurfaceRange| {
+            manager.submit(
+                browser,
+                LocalSurfaceId::default(),
+                frame_with_hit_test(
+                    1.0,
+                    (100.0, 100.0),
+                    Some(vec![HitTestRegion {
+                        surface_range: range,
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                        transform: Transform::IDENTITY,
+                    }]),
+                ),
+                HashMap::new(),
+            );
+            let (regions, _) = HitTestAggregator::aggregate(manager, browser);
+            HitTestQuery::new(Arc::from(regions))
+                .find_target_for_location(browser, PointF::new(50.0, 50.0))
+                .unwrap()
+                .frame_sink_id
+        };
+
+        // Exact [1..=1] hits child_a from version 1 even though version 2 is active.
+        assert_eq!(
+            embed_range(
+                &mut manager,
+                SurfaceRange::new(Some(tab_sid(1)), tab_sid(1))
+            ),
+            child_a
+        );
+        // Range [1..=3] falls back to version 2 (newest <= 3) and hits child_b.
+        assert_eq!(
+            embed_range(
+                &mut manager,
+                SurfaceRange::new(Some(tab_sid(1)), tab_sid(3))
+            ),
+            child_b
+        );
+        // Exact single(3) has no version 3 yet: emits authorized leaf `tab`, never downgrading to child_b.
+        assert_eq!(
+            embed_range(&mut manager, SurfaceRange::single(tab_sid(3))),
+            tab
+        );
     }
 }

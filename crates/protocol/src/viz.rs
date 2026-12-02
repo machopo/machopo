@@ -76,6 +76,14 @@ impl LocalSurfaceId {
             && (self.parent_sequence_number, self.child_sequence_number)
                 < (other.parent_sequence_number, other.child_sequence_number)
     }
+
+    /// Whether `self` is the same or newer than `other` within the same
+    /// [`EmbedToken`] allocation.
+    pub fn is_same_or_newer_than(&self, other: &Self) -> bool {
+        self.embed_token == other.embed_token
+            && (self.parent_sequence_number, self.child_sequence_number)
+                >= (other.parent_sequence_number, other.child_sequence_number)
+    }
 }
 
 /// `viz::SurfaceId`.
@@ -84,6 +92,138 @@ pub struct SurfaceId {
     pub frame_sink_id: FrameSinkId,
     pub local_surface_id: LocalSurfaceId,
 }
+
+/// `viz::SurfaceRange`: range of acceptable surfaces for an embedded
+/// `SurfaceDrawQuad` or `HitTestRegion`, from `start` (oldest fallback) to
+/// `end` (primary target).
+///
+/// When `start` and `end` share the same `(FrameSinkId, EmbedToken)`, any
+/// active surface of that allocation with `start <= lsid <= end` is acceptable
+/// (newest preferred). When `start` names a different sink or token (such as a
+/// previous site's tab renderer kept during cross-site navigation), `start`
+/// serves as fallback while `end` has no matching active frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SurfaceRange {
+    pub start: Option<SurfaceId>,
+    pub end: SurfaceId,
+}
+
+impl SurfaceRange {
+    pub const fn new(start: Option<SurfaceId>, end: SurfaceId) -> Self {
+        Self { start, end }
+    }
+
+    pub const fn single(end: SurfaceId) -> Self {
+        Self { start: None, end }
+    }
+
+    /// Whether the range's bounds are well-formed: if `start` and `end` share
+    /// the same `(FrameSinkId, EmbedToken)`, `end` must not be older than
+    /// `start`.
+    pub fn is_valid(&self) -> bool {
+        match self.start {
+            Some(start)
+                if start.frame_sink_id == self.end.frame_sink_id
+                    && start.local_surface_id.embed_token
+                        == self.end.local_surface_id.embed_token =>
+            {
+                !self
+                    .end
+                    .local_surface_id
+                    .is_older_than(&start.local_surface_id)
+            }
+            _ => true,
+        }
+    }
+
+    /// Every [`SurfaceId`] named by this range (`end`, then `start` if any).
+    pub fn surface_ids(self) -> impl Iterator<Item = SurfaceId> {
+        std::iter::once(self.end).chain(self.start)
+    }
+}
+
+/// `viz::ParentLocalSurfaceIdAllocator`: monotonically advances
+/// `parent_sequence_number` under a browser-minted [`EmbedToken`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParentLocalSurfaceIdAllocator {
+    current: LocalSurfaceId,
+}
+
+impl ParentLocalSurfaceIdAllocator {
+    /// Starts an allocation at sequence 0 under `embed_token`.
+    pub const fn new(embed_token: EmbedToken) -> Self {
+        Self {
+            current: LocalSurfaceId {
+                parent_sequence_number: 0,
+                child_sequence_number: 0,
+                embed_token,
+            },
+        }
+    }
+
+    /// Starts tracking an existing [`LocalSurfaceId`].
+    pub const fn from_local_surface_id(current: LocalSurfaceId) -> Self {
+        Self { current }
+    }
+
+    /// The most recently allocated [`LocalSurfaceId`].
+    pub const fn current(&self) -> LocalSurfaceId {
+        self.current
+    }
+
+    /// Increments `parent_sequence_number` by one (saturating at `u32::MAX`)
+    /// and returns the new [`LocalSurfaceId`].
+    pub fn generate_id(&mut self) -> LocalSurfaceId {
+        self.current.parent_sequence_number = self.current.parent_sequence_number.saturating_add(1);
+        self.current
+    }
+
+    /// Resets to a fresh browser-minted `embed_token` at `initial_parent_seq`.
+    pub fn reset_with_token(
+        &mut self,
+        embed_token: EmbedToken,
+        initial_parent_seq: u32,
+    ) -> LocalSurfaceId {
+        self.current = LocalSurfaceId {
+            parent_sequence_number: initial_parent_seq,
+            child_sequence_number: 0,
+            embed_token,
+        };
+        self.current
+    }
+
+    /// Merges an incoming [`LocalSurfaceId`] from the embedder or browser:
+    /// adopts a new `embed_token` wholesale, or advances sequence numbers
+    /// monotonically without moving backwards within the same token.
+    pub fn update_from_parent(&mut self, incoming: LocalSurfaceId) -> LocalSurfaceId {
+        if incoming.embed_token != self.current.embed_token {
+            self.current = incoming;
+        } else {
+            self.current.parent_sequence_number = self
+                .current
+                .parent_sequence_number
+                .max(incoming.parent_sequence_number);
+            self.current.child_sequence_number = self
+                .current
+                .child_sequence_number
+                .max(incoming.child_sequence_number);
+        }
+        self.current
+    }
+}
+
+/// Default `BeginFrame` deadline Viz waits for a frame's
+/// `activation_dependencies` before forcing activation (Chromium's
+/// `viz::kDefaultActivationDeadlineInFrames`).
+pub const DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES: u32 = 4;
+
+/// Maximum `deadline_in_frames` an untrusted client may request in a
+/// [`CompositorFrameMetadata`], preventing indefinite display stalls.
+pub const MAX_ACTIVATION_DEADLINE_IN_FRAMES: u32 = 16;
+
+/// Maximum number of `activation_dependencies` a single [`CompositorFrame`]
+/// may declare.
+pub const MAX_ACTIVATION_DEPENDENCIES: usize = 64;
 
 /// `viz::ResourceId`, unique per frame sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,17 +383,12 @@ pub enum Material {
         nearest_neighbor: bool,
     },
     /// `viz::SurfaceDrawQuad`: another client's surface, embedded here.
-    /// Viz's aggregator replaces it with that surface's quads, moved to
-    /// the quad's origin and clipped to it, so a `DirectRenderer` never
-    /// sees one.
+    /// Viz's aggregator replaces it with the newest active surface in
+    /// `surface_range`, moved to the quad's origin and clipped to it, so a
+    /// `DirectRenderer` never sees one.
     Surface {
-        surface_id: SurfaceId,
-        /// Drawn while `surface_id`'s sink has no frame yet, if it has one
-        /// (Chromium's `SurfaceRange`, whose start is the fallback): the
-        /// tab's renderer before, as a renderer of another site takes its
-        /// place, till the new one draws.
-        fallback: Option<SurfaceId>,
-        /// Shown while neither has a frame.
+        surface_range: SurfaceRange,
+        /// Shown while no surface in `surface_range` has an active frame.
         default_background_color: Color,
     },
     /// `viz::CompositorRenderPassDrawQuad`: what the frame's pass
@@ -342,6 +477,32 @@ pub struct CompositorFrameMetadata {
     pub frame_token: u64,
     /// Background painted behind all quads (`root_background_color`).
     pub root_background_color: Color,
+    /// Background color used for right/bottom gutter strips when an embedded
+    /// fallback surface is smaller than the embedder's quad rect (kept apart
+    /// from `root_background_color` so semi-transparent subframes do not
+    /// double-blend inside their own content rect).
+    pub gutter_color: Color,
+    /// Child surfaces that must activate at or newer than the named
+    /// `LocalSurfaceId` (within the same `EmbedToken`) before this frame
+    /// activates (`viz::CompositorFrameMetadata::activation_dependencies`).
+    pub activation_dependencies: Vec<SurfaceId>,
+    /// Maximum `BeginFrame` ticks Viz waits for `activation_dependencies`
+    /// before forcing activation (`0` activates immediately; default
+    /// [`DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES`]).
+    pub deadline_in_frames: u32,
+}
+
+impl Default for CompositorFrameMetadata {
+    fn default() -> Self {
+        Self {
+            device_scale_factor: 1.0,
+            frame_token: 0,
+            root_background_color: Color::TRANSPARENT,
+            gutter_color: Color::TRANSPARENT,
+            activation_dependencies: Vec::new(),
+            deadline_in_frames: 0,
+        }
+    }
 }
 
 /// The most hit-test regions a single [`CompositorFrame`] may carry
@@ -391,10 +552,7 @@ impl HitTestFlags {
 /// [`SharedQuadState::quad_to_target_transform`]).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HitTestRegion {
-    pub surface_id: SurfaceId,
-    /// Fallback surface active while `surface_id` has not yet submitted a
-    /// matching frame (same semantics as [`Material::Surface::fallback`]).
-    pub fallback: Option<SurfaceId>,
+    pub surface_range: SurfaceRange,
     pub flags: HitTestFlags,
     pub rect: RectF,
     pub transform: Transform,
@@ -564,6 +722,12 @@ pub enum InvalidFrameSinkMsg {
     /// A `HitTestRegionList` exceeding [`MAX_HIT_TEST_REGIONS`], containing
     /// unknown flags, or containing non-finite or negative-size geometry.
     HitTestRegions,
+    /// A `SurfaceRange` whose `end` is strictly older than `start` within the
+    /// same `(FrameSinkId, EmbedToken)`.
+    InvalidSurfaceRange,
+    /// `activation_dependencies` past [`MAX_ACTIVATION_DEPENDENCIES`] or
+    /// `deadline_in_frames` past [`MAX_ACTIVATION_DEADLINE_IN_FRAMES`].
+    InvalidActivationSync,
 }
 
 fn rect_is_finite_non_negative(r: RectF) -> bool {
@@ -665,9 +829,12 @@ impl CompositorFrame {
                             return Err(InvalidFrameSinkMsg::UnknownResource);
                         }
                     }
-                    Material::Surface { .. } => {
+                    Material::Surface { surface_range, .. } => {
                         if !may_embed {
                             return Err(InvalidFrameSinkMsg::EmbedsSurface);
+                        }
+                        if !surface_range.is_valid() {
+                            return Err(InvalidFrameSinkMsg::InvalidSurfaceRange);
                         }
                     }
                 }
@@ -675,6 +842,14 @@ impl CompositorFrame {
             if !drawn.insert(pass.id) {
                 return Err(InvalidFrameSinkMsg::DuplicateRenderPass);
             }
+        }
+        if self.metadata.activation_dependencies.len() > MAX_ACTIVATION_DEPENDENCIES
+            || self.metadata.deadline_in_frames > MAX_ACTIVATION_DEADLINE_IN_FRAMES
+        {
+            return Err(InvalidFrameSinkMsg::InvalidActivationSync);
+        }
+        if !may_embed && !self.metadata.activation_dependencies.is_empty() {
+            return Err(InvalidFrameSinkMsg::EmbedsSurface);
         }
         if let Some(hit_test) = &self.hit_test {
             if hit_test.regions.len() > MAX_HIT_TEST_REGIONS
@@ -690,6 +865,9 @@ impl CompositorFrame {
                 {
                     return Err(InvalidFrameSinkMsg::HitTestRegions);
                 }
+                if !region.surface_range.is_valid() {
+                    return Err(InvalidFrameSinkMsg::InvalidSurfaceRange);
+                }
             }
             if !may_embed && !hit_test.regions.is_empty() {
                 return Err(InvalidFrameSinkMsg::EmbedsSurface);
@@ -699,7 +877,7 @@ impl CompositorFrame {
     }
 
     /// Every [`SurfaceId`] embedded by any render pass in this frame (both
-    /// primary and fallback).
+    /// primary `end` and fallback `start`).
     pub fn embedded_surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
         self.render_pass_list
             .iter()
@@ -707,24 +885,27 @@ impl CompositorFrame {
                 pass.quad_list
                     .iter()
                     .filter_map(|quad| match quad.material {
-                        Material::Surface {
-                            surface_id,
-                            fallback,
-                            ..
-                        } => Some(std::iter::once(surface_id).chain(fallback)),
+                        Material::Surface { surface_range, .. } => {
+                            Some(surface_range.surface_ids())
+                        }
                         _ => None,
                     })
             })
             .flatten()
     }
 
-    /// Every [`SurfaceId`] referenced by [`Self::hit_test`] (both primary and
-    /// fallback).
+    /// Every [`SurfaceId`] referenced by [`Self::hit_test`] (both primary `end`
+    /// and fallback `start`).
     pub fn hit_test_surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
         self.hit_test
             .iter()
             .flat_map(|list| list.regions.iter())
-            .flat_map(|region| std::iter::once(region.surface_id).chain(region.fallback))
+            .flat_map(|region| region.surface_range.surface_ids())
+    }
+
+    /// Every [`SurfaceId`] declared in [`CompositorFrameMetadata::activation_dependencies`].
+    pub fn activation_dependency_surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
+        self.metadata.activation_dependencies.iter().copied()
     }
 }
 
@@ -1175,6 +1356,7 @@ mod tests {
                 device_scale_factor: 2.0,
                 frame_token: 1,
                 root_background_color: Color::WHITE,
+                ..Default::default()
             },
             resource_list: vec![
                 resource(1, Size::new(2, 2), 0, Some(9)),
@@ -1445,14 +1627,13 @@ mod tests {
         frame.render_pass_list[0].quad_list.push(quad(
             0,
             Material::Surface {
-                surface_id: SurfaceId {
+                surface_range: SurfaceRange::single(SurfaceId {
                     frame_sink_id: FrameSinkId {
                         client_id: 2,
                         sink_id: 1,
                     },
                     local_surface_id: LocalSurfaceId::default(),
-                },
-                fallback: None,
+                }),
                 default_background_color: Color::WHITE,
             },
         ));
@@ -1643,6 +1824,7 @@ mod tests {
                 device_scale_factor: 1.0,
                 frame_token: 1,
                 root_background_color: Color::WHITE,
+                ..Default::default()
             },
             resource_list: Vec::new(),
             render_pass_list: vec![
@@ -1652,8 +1834,7 @@ mod tests {
                     vec![quad(
                         0,
                         Material::Surface {
-                            surface_id: child_pass_surface,
-                            fallback: None,
+                            surface_range: SurfaceRange::single(child_pass_surface),
                             default_background_color: Color::TRANSPARENT,
                         },
                     )],
@@ -1666,8 +1847,7 @@ mod tests {
                         quad(
                             0,
                             Material::Surface {
-                                surface_id: primary,
-                                fallback: Some(fallback),
+                                surface_range: SurfaceRange::new(Some(fallback), primary),
                                 default_background_color: Color::WHITE,
                             },
                         ),
@@ -1705,8 +1885,7 @@ mod tests {
             },
         };
         let valid_region = HitTestRegion {
-            surface_id: primary,
-            fallback: Some(fallback),
+            surface_range: SurfaceRange::new(Some(fallback), primary),
             flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
             rect: RectF::new(0.0, 10.0, 100.0, 80.0),
             transform: Transform::translate(50.0, 20.0),
@@ -1790,5 +1969,148 @@ mod tests {
             regions: vec![valid_region],
         }));
         refused(&bad_flags, InvalidFrameSinkMsg::HitTestRegions);
+    }
+
+    #[test]
+    fn parent_local_surface_id_allocator_is_monotonic_and_resets_on_token_change() {
+        let tok_a = EmbedToken([0x10; 16]);
+        let tok_b = EmbedToken([0x20; 16]);
+        let mut alloc = ParentLocalSurfaceIdAllocator::new(tok_a);
+        assert_eq!(alloc.current().parent_sequence_number, 0);
+        assert_eq!(alloc.current().child_sequence_number, 0);
+        assert_eq!(alloc.current().embed_token, tok_a);
+
+        let id1 = alloc.generate_id();
+        assert_eq!(id1.parent_sequence_number, 1);
+        assert_eq!(id1.embed_token, tok_a);
+        let id2 = alloc.generate_id();
+        assert_eq!(id2.parent_sequence_number, 2);
+        assert!(id2.is_same_or_newer_than(&id1));
+        assert!(id2.is_same_or_newer_than(&id2));
+        assert!(!id1.is_same_or_newer_than(&id2));
+
+        // Monotonic merge within same token ignores older sequences.
+        let merged = alloc.update_from_parent(id1);
+        assert_eq!(merged, id2);
+        let jumped = LocalSurfaceId {
+            parent_sequence_number: 5,
+            child_sequence_number: 2,
+            embed_token: tok_a,
+        };
+        assert_eq!(alloc.update_from_parent(jumped), jumped);
+
+        // New token replaces wholesale, even with lower sequence numbers.
+        let reset = alloc.reset_with_token(tok_b, 1);
+        assert_eq!(reset.parent_sequence_number, 1);
+        assert_eq!(reset.child_sequence_number, 0);
+        assert_eq!(reset.embed_token, tok_b);
+        assert!(!reset.is_same_or_newer_than(&jumped));
+
+        // Saturation at u32::MAX never wraps or panics.
+        let mut at_max = ParentLocalSurfaceIdAllocator::from_local_surface_id(LocalSurfaceId {
+            parent_sequence_number: u32::MAX,
+            child_sequence_number: 0,
+            embed_token: tok_b,
+        });
+        assert_eq!(at_max.generate_id().parent_sequence_number, u32::MAX);
+    }
+
+    #[test]
+    fn surface_range_and_activation_sync_validation() {
+        let sink_a = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let sink_b = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let tok_a = EmbedToken([0x31; 16]);
+        let tok_b = EmbedToken([0x32; 16]);
+        let sid = |sink, tok, seq| SurfaceId {
+            frame_sink_id: sink,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: seq,
+                child_sequence_number: 0,
+                embed_token: tok,
+            },
+        };
+
+        // Valid ranges: single, monotonic same-token, equal same-token, cross-token, cross-sink.
+        assert!(SurfaceRange::single(sid(sink_a, tok_a, 2)).is_valid());
+        assert!(SurfaceRange::new(Some(sid(sink_a, tok_a, 1)), sid(sink_a, tok_a, 3)).is_valid());
+        assert!(SurfaceRange::new(Some(sid(sink_a, tok_a, 3)), sid(sink_a, tok_a, 3)).is_valid());
+        assert!(SurfaceRange::new(Some(sid(sink_a, tok_b, 5)), sid(sink_a, tok_a, 1)).is_valid());
+        assert!(SurfaceRange::new(Some(sid(sink_b, tok_a, 5)), sid(sink_a, tok_a, 1)).is_valid());
+
+        // Invalid range: end older than start within same (sink, token).
+        let reversed = SurfaceRange::new(Some(sid(sink_a, tok_a, 4)), sid(sink_a, tok_a, 2));
+        assert!(!reversed.is_valid());
+
+        // Rejected in Material::Surface.
+        let mut bad_quad = page();
+        bad_quad.render_pass_list[0].quad_list.push(quad(
+            0,
+            Material::Surface {
+                surface_range: reversed,
+                default_background_color: Color::WHITE,
+            },
+        ));
+        assert_eq!(
+            bad_quad.check(true),
+            Err(InvalidFrameSinkMsg::InvalidSurfaceRange)
+        );
+        assert_eq!(
+            bad_quad.check(false),
+            Err(InvalidFrameSinkMsg::EmbedsSurface)
+        );
+
+        // Rejected in HitTestRegion.
+        let mut bad_ht = page();
+        bad_ht.hit_test = Some(Box::new(HitTestRegionList {
+            flags: HitTestFlags::MINE,
+            bounds: RectF::new(0.0, 0.0, 100.0, 100.0),
+            regions: vec![HitTestRegion {
+                surface_range: reversed,
+                flags: HitTestFlags::CHILD_SURFACE,
+                rect: RectF::new(0.0, 0.0, 50.0, 50.0),
+                transform: Transform::IDENTITY,
+            }],
+        }));
+        assert_eq!(
+            bad_ht.check(true),
+            Err(InvalidFrameSinkMsg::InvalidSurfaceRange)
+        );
+
+        // Activation dependencies and deadline validation.
+        let dep = sid(sink_a, tok_a, 2);
+        let mut with_dep = page();
+        with_dep.metadata.activation_dependencies = vec![dep];
+        with_dep.metadata.deadline_in_frames = DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES;
+        assert_eq!(
+            with_dep.check(false),
+            Err(InvalidFrameSinkMsg::EmbedsSurface)
+        );
+        assert_eq!(with_dep.check(true), Ok(()));
+        assert_eq!(
+            with_dep
+                .activation_dependency_surfaces()
+                .collect::<Vec<_>>(),
+            vec![dep]
+        );
+
+        // Exact limits are accepted; one past limit is refused.
+        let mut at_limit = page();
+        at_limit.metadata.activation_dependencies = vec![dep; MAX_ACTIVATION_DEPENDENCIES];
+        at_limit.metadata.deadline_in_frames = MAX_ACTIVATION_DEADLINE_IN_FRAMES;
+        assert_eq!(at_limit.check(true), Ok(()));
+
+        let mut too_many_deps = at_limit.clone();
+        too_many_deps.metadata.activation_dependencies.push(dep);
+        refused(&too_many_deps, InvalidFrameSinkMsg::InvalidActivationSync);
+
+        let mut huge_deadline = page();
+        huge_deadline.metadata.deadline_in_frames = MAX_ACTIVATION_DEADLINE_IN_FRAMES + 1;
+        refused(&huge_deadline, InvalidFrameSinkMsg::InvalidActivationSync);
     }
 }

@@ -341,8 +341,17 @@ impl Window {
                 self.display.register_frame_sink_hierarchy(*parent, *child);
             }
             VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                self.display
-                    .unregister_frame_sink_hierarchy(*parent, *child);
+                for item in self
+                    .display
+                    .unregister_frame_sink_hierarchy(*parent, *child)
+                {
+                    if let Some(client) = self.clients.get(&item.sink) {
+                        if self.first_frames.insert(item.sink) {
+                            client.on_first_frame();
+                        }
+                        client.on_frame_token(item.frame_token);
+                    }
+                }
             }
             _ => {}
         }
@@ -460,14 +469,16 @@ impl Window {
         else {
             return None;
         };
-        let token = frame.metadata.frame_token;
-        self.display
+        let activated = self
+            .display
             .submit_compositor_frame(sink, local_surface_id, frame);
-        if let Some(client) = self.clients.get(&sink) {
-            if self.first_frames.insert(sink) {
-                client.on_first_frame();
+        for item in activated {
+            if let Some(client) = self.clients.get(&item.sink) {
+                if self.first_frames.insert(item.sink) {
+                    client.on_first_frame();
+                }
+                client.on_frame_token(item.frame_token);
             }
-            client.on_frame_token(token);
         }
         Some(sink)
     }
