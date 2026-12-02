@@ -152,11 +152,12 @@ class Pin:
 
 
 # What the fork's commits past its release tag may change: its Rust and its
-# docs, which machopo builds or reads from the checkout, and its CI, which only
-# builds the next release. Anything else (the C++ glue, `Cargo.toml`'s
+# docs, which machopo builds or reads from the checkout, its CI, which only
+# builds the next release, and what git tracks of the build's own files
+# (`.gitignore`, a `gen/*.sum` taken out of the repository). Anything else (the C++ glue, `Cargo.toml`'s
 # features, which pick the build of V8, the `v8` submodule) is in the
 # prebuilt V8, so it needs a new release.
-PAST_PREBUILT = re.compile(r"\.github/.*|.*\.(rs|md)")
+PAST_PREBUILT = re.compile(r"\.github/.*|.*\.(rs|md)|\.gitignore|gen/[^/]*\.sum")
 
 
 def third_party_pins() -> dict[str, Pin]:

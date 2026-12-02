@@ -70,9 +70,11 @@ rev = "8c07befe7a00f68ea872b741d25744f6729dee38"
 archive = "third_party/blink/perf_tests"
 
 [rusty_v8]
-# The release tag itself. Past it with changes to the fork's Rust only,
+# The release tag itself. Past it with changes to nothing the prebuilt V8 holds (the fork's Rust, its
+# docs and CI, what git tracks of the build's own files),
 # `rev` names the `machopo` branch's commit, which machopo builds from this
 # checkout; `ci.py third-party` checks that nothing the prebuilt V8 holds
 # changed since the tag (unless RUSTY_V8_ARCHIVE is set: builds link a V8
 # built locally from this checkout, `ci.py v8`). A new release moves the
 # tag and drops `rev`.
+rev = "1f582b1aae37fe60c760f51abe5dbbab31cc32aa"
