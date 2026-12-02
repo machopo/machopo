@@ -14,7 +14,9 @@
 //! handlers it was given, which run as microtasks; the engine hands it to
 //! the host (`ScriptEngine::take_webdriver_results`).
 
-use dom::{DomTokenList, HtmlCollection, Node, NodeKind, NodeList, ObjectRef, Window};
+use dom::{
+    DomTokenList, HtmlCollection, Node, NodeKind, NodeList, ObjectRef, RemoteWindow, Window,
+};
 use dom_api::{WebDriverScriptError, WebDriverValue};
 
 use crate::listeners::{have, wrap};
@@ -236,6 +238,12 @@ fn to_js<'s>(
             .into(),
         // The window of a frame showing that document: its global proxy
         // (a child frame's for a frame's reference).
+        // The host hands none in.
+        WebDriverValue::RemoteWindow(_) => {
+            return Err(Failed::Because(
+                "an argument's window is another process's".into(),
+            ));
+        }
         WebDriverValue::Window(document) => {
             let context = {
                 let (state, _) = scope.state();
@@ -256,6 +264,7 @@ fn to_js<'s>(
 enum Kind {
     Element(dom::NodeId),
     Window(dom::NodeId),
+    RemoteWindow([u8; 16]),
     Collection,
     Other,
 }
@@ -272,6 +281,11 @@ fn kind_of(scope: &mut Scope<'_, '_, '_>, object: v8::Local<'_, v8::Object>) -> 
         }
         if let Some(window) = no_gc.unwrap::<Window>(cx.gc, object) {
             return Kind::Window(cx.node_id(cx.window_document(window)));
+        }
+        // A frame's of another process: a window too, whose members a
+        // script of this one can't read to clone.
+        if let Some(window) = no_gc.unwrap::<RemoteWindow>(cx.gc, object) {
+            return Kind::RemoteWindow(cx.remote_window_token(window));
         }
         if no_gc.unwrap::<HtmlCollection>(cx.gc, object).is_some()
             || no_gc.unwrap::<NodeList>(cx.gc, object).is_some()
@@ -315,6 +329,7 @@ fn clone<'s>(
     match kind {
         Kind::Element(id) => return Ok(WebDriverValue::Element(id)),
         Kind::Window(document) => return Ok(WebDriverValue::Window(document)),
+        Kind::RemoteWindow(token) => return Ok(WebDriverValue::RemoteWindow(token)),
         Kind::Collection | Kind::Other => {}
     }
     // An own `toJSON` that can be called: what it returns.

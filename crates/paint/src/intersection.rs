@@ -677,6 +677,18 @@ pub fn remote_frame_geometries(
         .collect()
 }
 
+/// Where the content box of the out-of-process `<iframe>` `owner` is in the
+/// root space, its corners moved by the transforms around it (their bounding
+/// box): where a point of the frame it shows is in the frame that embeds it.
+/// `None` for one with no box.
+pub fn remote_frame_box(layout_view: &BoxFragment, pre: &PrePaint, owner: NodeId) -> Option<RectF> {
+    let wanted: NodeIdHashSet = std::iter::once(owner).collect();
+    let mut found: NodeIdHashMap<(RectF, PropertyTreeState, bool)> = NodeIdHashMap::default();
+    collect_remote_frame_boxes(layout_view, pre, &wanted, &mut found);
+    let &(content_box, state, _) = found.get(&owner)?;
+    Some(pre.trees.to_root()[state.transform.0].map_rect(content_box))
+}
+
 fn collect_remote_frame_boxes(
     fragment: &BoxFragment,
     pre: &PrePaint,

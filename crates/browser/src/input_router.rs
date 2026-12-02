@@ -39,6 +39,11 @@ pub(crate) trait InputHost {
     fn focused_local_root(&self) -> LocalFrameToken;
     fn main_frame_sink_id(&self) -> FrameSinkId;
     fn is_main_crashed(&self) -> bool;
+    /// The live local roots below the main frame's that should be showing
+    /// in the tab now.
+    fn shown_child_local_roots(&self) -> Vec<LocalFrameToken> {
+        Vec::new()
+    }
     fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken>;
     fn frame_sink_for_local_root(&self, root: LocalFrameToken) -> Option<FrameSinkId>;
     fn is_local_root_live(&self, root: LocalFrameToken) -> bool;
@@ -790,8 +795,34 @@ impl InputRouter {
         }
 
         let main_sink = host.main_frame_sink_id();
-        if let Some(target) = self.hit_test.find_target_for_location(main_sink, tab_pt) {
-            if target.ask
+        // A frame that shows but that Viz has drawn nothing of yet isn't in
+        // its hit test data: what that says is the frame around it, whose
+        // renderer, laid out, knows better. It is asked, as for a region
+        // Viz can't tell (Chromium's slow path hit test).
+        let behind = host.shown_child_local_roots().into_iter().any(|root| {
+            host.frame_sink_for_local_root(root)
+                .and_then(|sink| self.hit_test.transform_to_target(main_sink, sink))
+                .is_none()
+        });
+        let found = self.hit_test.find_target_for_location(main_sink, tab_pt);
+        if found.is_none() && behind {
+            let request_id = self.next_request_id();
+            let mut events = VecDeque::new();
+            events.push_back(QueuedEvent::Input(event));
+            self.pending_ask = Some(PendingAsk {
+                request_id,
+                queried_root: main_root,
+                queried_point: tab_pt,
+                queried_tab_to_target: Transform::IDENTITY,
+                sent_at: now,
+                events,
+                hops: 0,
+            });
+            host.send_hit_test_at(main_root, request_id, tab_pt);
+            return;
+        }
+        if let Some(target) = found {
+            if (target.ask || behind)
                 && let Some(queried_root) = host.local_root_for_sink(target.frame_sink_id)
             {
                 let request_id = self.next_request_id();
@@ -1088,6 +1119,8 @@ mod tests {
         sent_input: Vec<(LocalFrameToken, InputEvent)>,
         sent_hit_tests: Vec<(LocalFrameToken, u64, PointF)>,
         posted_acks: Vec<(Option<u64>, bool)>,
+        /// The child local roots the frames around them say show.
+        shown: Vec<LocalFrameToken>,
     }
 
     impl FakeHost {
@@ -1105,6 +1138,7 @@ mod tests {
                 sent_input: Vec::new(),
                 sent_hit_tests: Vec::new(),
                 posted_acks: Vec::new(),
+                shown: Vec::new(),
             };
             host.add_root(ROOT_A, SINK_A);
             host
@@ -1163,6 +1197,10 @@ mod tests {
 
         fn is_main_crashed(&self) -> bool {
             self.main_crashed
+        }
+
+        fn shown_child_local_roots(&self) -> Vec<LocalFrameToken> {
+            self.shown.clone()
         }
 
         fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken> {
@@ -1261,6 +1299,88 @@ mod tests {
                 0,
             ),
         ])
+    }
+
+    /// A frame that shows but isn't in Viz's hit test data yet (Viz has
+    /// drawn nothing of it): the renderer of the frame around it is asked
+    /// what is at the point, and its answer followed, rather than the
+    /// event going to that frame for what Viz doesn't know of.
+    #[test]
+    fn a_frame_viz_hasnt_drawn_yet_is_found_by_asking_the_one_around_it() {
+        let only_a = || -> Arc<[AggregatedHitTestRegion]> {
+            Arc::from([region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 200.0, 200.0),
+                Transform::IDENTITY,
+                0,
+            )])
+        };
+        let t0 = Instant::now();
+
+        // Nothing says B shows: Viz's answer stands.
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(only_a());
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 65.0), t0);
+        assert_eq!(host.sent_hit_tests, vec![]);
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_A, InputEvent::mouse_move(70.0, 65.0))]
+        );
+
+        // B shows: A is asked, and says the point is B's.
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        host.shown = vec![ROOT_B];
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(only_a());
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 65.0), t0);
+        assert_eq!(host.sent_input, vec![]);
+        let [(asked, request_id, at)] = host.sent_hit_tests[..] else {
+            panic!("one hit test asked: {:?}", host.sent_hit_tests);
+        };
+        assert_eq!((asked, at), (ROOT_A, PointF::new(70.0, 65.0)));
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            request_id,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: PointF::new(20.0, 25.0),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_B, InputEvent::mouse_move(20.0, 25.0))]
+        );
+
+        // With no hit test data at all, the main frame is asked.
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.shown = vec![ROOT_B];
+        let mut router = InputRouter::default();
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 65.0), t0);
+        assert_eq!(host.sent_input, vec![]);
+        assert_eq!(host.sent_hit_tests.len(), 1);
+        assert_eq!(host.sent_hit_tests[0].0, ROOT_A);
+
+        // Once Viz knows B, its data is used again.
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.shown = vec![ROOT_B];
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE));
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 65.0), t0);
+        assert_eq!(host.sent_hit_tests, vec![]);
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_B, InputEvent::mouse_move(20.0, 25.0))]
+        );
     }
 
     #[test]

@@ -446,6 +446,18 @@ impl FrameView {
         ))
     }
 
+    /// Where the viewport of the frame the out-of-process `<iframe>` `owner`
+    /// shows is in this view's (CSS px): its content box, pre-painted
+    /// first. `None` before the first layout, or for one with no box.
+    pub(crate) fn remote_frame_viewport(&mut self, owner: NodeId) -> Option<RectF> {
+        self.fragment.as_ref()?;
+        self.update_pre_paint();
+        let (fragment, pre) = self.pre.as_ref()?;
+        let at = paint::remote_frame_box(fragment, pre, owner)?;
+        let viewport = self.scroll.viewport;
+        Some(at.offset(-viewport.x, -viewport.y))
+    }
+
     /// The child frames below it laid out at another size since the last
     /// time (their first layout too), taken: HTML's environment of their
     /// documents changed.

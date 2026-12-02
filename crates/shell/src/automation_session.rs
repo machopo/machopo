@@ -1122,33 +1122,6 @@ impl AutomationSession {
                     }
                 }
             }
-            // The frame showing it is ahead of this request in Viz's queue.
-            RendererHostMsg::WebDriverReply { request_id, result } => {
-                self.answered(Answer::WebDriver, *request_id);
-                let Some((_, reply)) = self.webdriver.remove(request_id) else {
-                    return;
-                };
-                if self.element_captures.remove(request_id) {
-                    // Where the element is: captured as the next frame
-                    // shows it, scrolled into view.
-                    let clip = match result.as_ref().map(rect_of) {
-                        Ok(Some(clip)) => clip,
-                        Ok(None) => {
-                            return reply.answer(Err(Error::new(SERVER_ERROR, "no element rect")));
-                        }
-                        Err(e) => return reply.answer(Err(e.clone().into())),
-                    };
-                    self.capture_page(browser, tab, reply, Some(clip));
-                    return;
-                }
-                let window = self.target_id(tab).unwrap_or_default();
-                reply.answer(
-                    result
-                        .clone()
-                        .map(|value| json!({ "value": value.to_json(&window) }))
-                        .map_err(Error::from),
-                );
-            }
             RendererHostMsg::VisualStateReady { request_id, .. } => {
                 self.answered(Answer::VisualState, *request_id);
                 if let Some(capture) = self.page_captures.remove(request_id) {
@@ -1638,6 +1611,7 @@ impl AutomationSession {
     /// (whatever ended the renderer: it crashed, `about:crash`) or closed,
     /// loaders started.
     fn changes(&mut self, browser: &mut BrowserWindow) {
+        self.webdriver_answers(browser);
         let view = browser.view();
         let now: Vec<TabId> = view.tabs().map(WebContents::tab).collect();
         for contents in view.tabs() {
@@ -1889,6 +1863,111 @@ impl AutomationSession {
         });
     }
 
+    /// What the tabs have of WebDriver's commands since last asked: the
+    /// answers (the contents takes each from the renderer of the frame it
+    /// was for, and names frames as the driver does), and the commands a
+    /// child frame's renderer will never answer, its documents having left
+    /// it.
+    fn webdriver_answers(&mut self, browser: &mut BrowserWindow) {
+        let tabs: Vec<TabId> = browser.view().tabs().map(WebContents::tab).collect();
+        for tab in tabs {
+            let Some(contents) = browser.view_mut().contents_mut(tab) else {
+                continue;
+            };
+            let replies = contents.take_webdriver_replies();
+            let dropped = contents.take_webdriver_dropped();
+            for (request_id, result) in replies {
+                self.webdriver_answered(tab, request_id, result, browser);
+            }
+            for request_id in dropped {
+                self.webdriver_dropped(tab, request_id, browser);
+            }
+        }
+    }
+
+    /// The frame showing it is ahead of this request in Viz's queue.
+    fn webdriver_answered(
+        &mut self,
+        tab: TabId,
+        request_id: u64,
+        result: Result<WebDriverValue, WebDriverError>,
+        browser: &mut BrowserWindow,
+    ) {
+        // Switch To Frame's answer is the frame's id, null for the tab's
+        // own window.
+        let switched = self.sent.iter().any(|sent| {
+            matches!(
+                &sent.request,
+                RendererRequest::WebDriver {
+                    id,
+                    command: WebDriverCommand::SwitchToFrame { .. },
+                    ..
+                } if *id == request_id
+            )
+        });
+        self.answered(Answer::WebDriver, request_id);
+        let Some((_, reply)) = self.webdriver.remove(&request_id) else {
+            return;
+        };
+        if self.element_captures.remove(&request_id) {
+            // Where the element is: captured as the next frame
+            // shows it, scrolled into view.
+            let clip = match result.as_ref().map(rect_of) {
+                Ok(Some(clip)) => clip,
+                Ok(None) => {
+                    return reply.answer(Err(Error::new(SERVER_ERROR, "no element rect")));
+                }
+                Err(e) => return reply.answer(Err(e.clone().into())),
+            };
+            self.capture_page(browser, tab, reply, Some(clip));
+            return;
+        }
+        let window = self.target_id(tab).unwrap_or_default();
+        reply.answer(
+            result
+                .map(|value| match value {
+                    WebDriverValue::Frame(id) if switched => Value::String(id),
+                    WebDriverValue::Window if switched => Value::Null,
+                    value => value.to_json(&window),
+                })
+                .map(|value| json!({ "value": value }))
+                .map_err(Error::from),
+        );
+    }
+
+    /// A child frame's documents left the renderer `request_id` was sent
+    /// to (the frame went to another renderer, or its renderer ended): as
+    /// with a tab's renderer replaced, a command that may change the page
+    /// fails rather than act on another document, and the others go to
+    /// where the frame is now ("no such window" if it is nowhere).
+    fn webdriver_dropped(&mut self, tab: TabId, request_id: u64, browser: &mut BrowserWindow) {
+        let Some((frame, command)) = self.sent.iter().find_map(|sent| match &sent.request {
+            RendererRequest::WebDriver { id, frame, command } if *id == request_id => {
+                Some((frame.clone(), command.clone()))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let failed = if changes_page(&command) {
+            Err(Error::new(SERVER_ERROR, TARGET_CLOSED))
+        } else {
+            match browser.view_mut().contents_mut(tab) {
+                Some(contents) => contents
+                    .webdriver(request_id, frame.as_deref(), command)
+                    .map_err(Error::from),
+                None => Err(no_target()),
+            }
+        };
+        if let Err(e) = failed {
+            self.answered(Answer::WebDriver, request_id);
+            self.element_captures.remove(&request_id);
+            if let Some((_, reply)) = self.webdriver.remove(&request_id) {
+                reply.answer(Err(e));
+            }
+        }
+    }
+
     /// The renderer has answered: nothing to send again.
     fn answered(&mut self, answer: Answer, id: u64) {
         self.sent
@@ -1904,6 +1983,7 @@ impl AutomationSession {
         let tab = contents.tab();
         let renderer = contents.renderer_id();
         let mut failed = Vec::new();
+        let mut gone = Vec::new();
         for sent in &mut self.sent {
             if sent.tab != tab || sent.renderer == renderer {
                 continue;
@@ -1927,9 +2007,19 @@ impl AutomationSession {
                 RendererRequest::WebDriver { id, command, .. } if changes_page(command) => {
                     failed.push(*id);
                 }
+                // Its frame went with the renderer before.
                 RendererRequest::WebDriver { id, frame, command } => {
-                    contents.webdriver(*id, frame.clone(), command.clone());
+                    if let Err(e) = contents.webdriver(*id, frame.as_deref(), command.clone()) {
+                        gone.push((*id, e));
+                    }
                 }
+            }
+        }
+        for (id, e) in gone {
+            self.answered(Answer::WebDriver, id);
+            self.element_captures.remove(&id);
+            if let Some((_, reply)) = self.webdriver.remove(&id) {
+                reply.answer(Err(e.into()));
             }
         }
         for id in failed {
@@ -2626,7 +2716,7 @@ impl AutomationSession {
         client: ClientId,
         command: &Command,
         webdriver: Result<WebDriverRequest, WebDriverError>,
-        browser: &BrowserWindow,
+        browser: &mut BrowserWindow,
     ) -> Dispatched {
         let Some(session) = &command.session_id else {
             return Dispatched::Now(Err(Error::new(
@@ -2640,7 +2730,7 @@ impl AutomationSession {
         else {
             return Dispatched::Now(Err(no_session()));
         };
-        let Some(contents) = browser.view().contents(tab) else {
+        let Some(contents) = browser.view_mut().contents_mut(tab) else {
             return Dispatched::Now(Err(no_target()));
         };
         let request = webdriver.and_then(|request| request.command(&self.target(tab)));
@@ -2649,13 +2739,16 @@ impl AutomationSession {
             Err(e) => return Dispatched::Now(Err(e.into())),
         };
         let request_id = self.webdriver_ids.get_next();
+        let frame = webdriver_frame(&command.method);
+        // The frame has gone: nothing was sent.
+        if let Err(e) = contents.webdriver(request_id, frame.as_deref(), request.clone()) {
+            return Dispatched::Now(Err(e.into()));
+        }
         self.webdriver
             .insert(request_id, (tab, self.reply(client, command)));
         if matches!(command.method, Method::MachopoCaptureElementScreenshot(_)) {
             self.element_captures.insert(request_id);
         }
-        let frame = webdriver_frame(&command.method);
-        contents.webdriver(request_id, frame.clone(), request.clone());
         self.sent_to(
             contents,
             RendererRequest::WebDriver {

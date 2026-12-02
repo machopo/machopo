@@ -168,13 +168,14 @@ Chromium 的 chromedriver 走的是 DevTools：對每個別的 process 的 frame
 
 4. **別的 renderer 的 iframe 裡 `<select>` 的下拉選單在切換的同一段修**（A，2026-12-02，第 1 段開始前）：讀程式的結果是現在打不開（`shell` 的 `BrowserView` 只處理主 renderer 的 `ShowPopupMenu`，`WebContents::popup_menu_closed` 只回主 renderer）。切換之後每個嵌在別的網站的 iframe 裡的表單都會遇到，而沒有測試守著。選：任何 renderer 的 local root 來的請求都收，位置從那個 frame 的 viewport 換算到最上層，選完之後回給送的那個 local root（Chromium 是每個 frame 的 widget 自己開 popup，位置經過 `RenderWidgetHostViewChildFrame` 換算，同一個形狀）。不選先切換、記成限制、第 3 段再修：WebDriver 和 DevTools 的退步是工具的，這個是網頁本身的功能壞掉。第 1 段另外兩件照慣例做：切換造成的已知差異（盤點的 WPT 42 項、wdspec 7 項）記進 `.ini`，之後各段把補好的改回通過；`--site-per-process` 直接拿掉（之後傳它是不認得的選項），repo 裡用到的腳本一起改。
 
+5. **WebDriver 的 frame 編號是 Browser 認得的那個代號，由 Browser 照 frame 把指令送到對的 renderer**（A，2026-12-02，第 2 段開始前）：編號是 `FrameTreeNode` 上的 `DevToolsFrameToken`（跟著 frame，不跟著 process：切進去之後 frame 導覽到別的網站還是同一個，規範要的；Chromium 的 frame id 也是它；第 4 段 DevTools 的 `targetId` 也用它）。Browser 用它在 frame tree 找到 frame 現在的 renderer 和 local root，指令送過去，回覆只認被問的那個 renderer 的。「frame 在哪個 renderer」只有 Browser 的 frame tree 這一份，誰知道就由誰送。不選編號加 renderer 的前綴（frame 的文件一換 process 舊編號就失效）。不選 chromedriver 的做法（每個別的 process 的 frame 一個 DevTools target，driver 對它開 session）：chromedriver 的指令是 driver 拼 CDP 做的，瀏覽器不認得 WebDriver，session 是它唯一的路；machopodriver 的指令是 Browser 和 renderer 原生認得的（`Machopo.*`），走 session 等於 driver 靠 target 的事件維護一份「frame 在哪」的副本，Browser 收到之後還是得用自己那份對回去，副本在 frame 換 process 的瞬間一定落後。Firefox 的 Marionette 是這裡選的形狀。代價：Browser 多一條 WebDriver 的路由，和第 4 段 session 的路由平行；兩條共用同一個查找（代號到 frame tree）。照慣例做的：座標由 Browser 加上那個 frame 在頁面裡的位置（第 1 段替下拉選單寫的換算）；元素參照照舊是發它的 renderer 的，文件換了 process 就是 `stale element reference`；`Element Send Keys` 先 focus 再照 `I2` 的路由；情境測試的指令走同一條路。
+
 路線圖已經定、這份照做的（[RFC 0135](../0135-oopif-roadmap/README.md) 的「已決定的事項」）：切換之後清掉舊的分支（第 4 條的後半）；`G3` 不擋 `T1`（第 6 條）。
 
 ## 待決定
 
 接受這份草稿要定的三件（驗收的方式、模式、順序）都定了。剩下的是各段自己的，在那一段開始前列出選項、確認之後寫進「已決定的事項」：
 
-- **第 2 段**：frame 的編號、Browser 怎麼照 frame 送、座標的換算（「WebDriver 進別的 process 的 frame」的看法）。
 - **第 3 段**：只在新做法才有的缺口，哪些在這份補。2026-12-02 的看法：
 
   | 缺口 | 看法 | 理由 |

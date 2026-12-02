@@ -248,6 +248,20 @@ impl ActiveRoot<'_> {
                 };
                 rect_value(rect.x, rect.y, rect.width, rect.height)
             }
+            WebDriverCommand::RemoteFrameViewport { remote } => {
+                let no_frame = || error(ErrorKind::NoSuchFrame, format!("no frame {remote:?}"));
+                let owner = protocol::RemoteFrameToken::parse(&remote)
+                    .and_then(|token| self.engine.as_mut()?.remote_frame_info(token)?.owner)
+                    .ok_or_else(no_frame)?;
+                // Laid out as a query of the document is.
+                self.query(cx.top, &WebDriverQuery::Viewport)?;
+                let (_, next) =
+                    engine_frame(self.engine, self.root.root_frame).ok_or_else(no_frame)?;
+                let rect = next.view.remote_frame_viewport(owner).ok_or_else(|| {
+                    error(ErrorKind::ElementNotInteractable, "the frame has no box")
+                })?;
+                rect_value(rect.x, rect.y, rect.width, rect.height)
+            }
             WebDriverCommand::ElementSendKeys { element, text } => {
                 let element = self.element(cx, &element)?;
                 let engine = self
@@ -318,9 +332,10 @@ impl ActiveRoot<'_> {
 
     /// Switch To Frame's work in the page: the child frame of the context's
     /// frame by its index in its window's (`window[index]`) or by its iframe
-    /// (an element of the context's document), or the context's own id
-    /// (`null` for the top-level one: Switch To Parent Frame's check that
-    /// the frame it goes back to is still there). "No such frame" for none.
+    /// (an element of the context's document), or the context's own
+    /// (`Window` for this renderer's top one: Switch To Parent Frame's check
+    /// that the frame it goes back to is still there). "No such frame" for
+    /// none.
     fn switch_to_frame(
         &mut self,
         cx: Context,
@@ -353,15 +368,24 @@ impl ActiveRoot<'_> {
             }
             (None, None) => {
                 return Ok(if cx.frame == cx.top {
-                    WebDriverValue::Null
+                    WebDriverValue::Window
                 } else {
-                    WebDriverValue::String(self.frame_id(cx.frame))
+                    WebDriverValue::Frame(self.frame_id(cx.frame))
                 });
             }
         };
         let (_, next) = engine_frame(self.engine, self.root.root_frame).ok_or_else(no_frame)?;
-        let frame = next.view.frame_owned_by(owner).ok_or_else(no_frame)?;
-        Ok(WebDriverValue::String(self.frame_id(frame)))
+        if let Some(frame) = next.view.frame_owned_by(owner) {
+            return Ok(WebDriverValue::Frame(self.frame_id(frame)));
+        }
+        // Its document is in another renderer: the browser knows which
+        // frame this renderer's proxy stands for.
+        let remote = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.remote_frame_of_owner(owner))
+            .ok_or_else(no_frame)?;
+        Ok(WebDriverValue::RemoteFrame(remote.to_string()))
     }
 
     /// The document `frame` shows now.
@@ -475,6 +499,10 @@ impl ActiveRoot<'_> {
                 self.query(cx.frame, &WebDriverQuery::Element(element))?;
                 WebDriverValue::Element(self.reference(cx, element))
             }
+            // The browser knows which frame the proxy stands for.
+            Engine::RemoteWindow(token) => {
+                WebDriverValue::RemoteFrame(protocol::RemoteFrameToken(token).to_string())
+            }
             Engine::Window(document) => {
                 let gone = || {
                     error(
@@ -524,6 +552,10 @@ impl ActiveRoot<'_> {
                     .ok_or_else(|| error(ErrorKind::NoSuchWindow, "the tab has no document"))?;
                 let document = next.view.document().clone();
                 Engine::Window(dom.read(|cx| cx.node_id(document.get(cx.gc))))
+            }
+            // The browser sends none: a proxy has no window to give a script.
+            WebDriverValue::RemoteFrame(id) => {
+                return Err(error(ErrorKind::NoSuchFrame, format!("no frame {id:?}")));
             }
             WebDriverValue::Frame(id) => {
                 let no_frame = || error(ErrorKind::NoSuchFrame, format!("no frame {id:?}"));

@@ -13,7 +13,7 @@ use browser::{
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Color, Size};
-use net::test_server::{Route, refused_port};
+use net::test_server::{Route, TestServer, refused_port};
 use protocol::renderer::{
     BeginNavigationKind, RendererHostMsg, StorageKind, WindowOpenDisposition,
 };
@@ -22,6 +22,7 @@ use protocol::viz::{
     CompositorFrame, CompositorFrameSinkMsg, EmbedToken, FrameSinkId, LocalSurfaceId, Material,
     SurfaceId, VizMsg,
 };
+use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 use protocol::{FrameToken, LocalFrameToken, TabId};
 use serde_json::{Value, json};
 use viz::BeginFrameSource;
@@ -3683,5 +3684,452 @@ fn a_message_routed_with_a_port_that_isnt_its_renderers_ends_the_renderer() {
     );
     tab.wait_for(|tab| tab.contents.frame_tree().is_crashed(child));
     assert!(!tab.contents.is_crashed());
+    tab.shutdown();
+}
+
+impl OopifTab {
+    /// WebDriver's `command` in the frame the driver calls `frame`, and its
+    /// answer as the contents gives it.
+    fn webdriver(
+        &mut self,
+        id: u64,
+        frame: Option<&str>,
+        command: WebDriverCommand,
+    ) -> Result<WebDriverValue, WebDriverError> {
+        self.contents.webdriver(id, frame, command)?;
+        self.webdriver_reply(id)
+    }
+
+    fn webdriver_reply(&mut self, id: u64) -> Result<WebDriverValue, WebDriverError> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let mut replies = self.contents.take_webdriver_replies();
+            if let Some((of, result)) = replies.pop() {
+                assert!(replies.is_empty(), "one command at a time");
+                assert_eq!(of, id);
+                return result;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "no answer to WebDriver's {id}");
+            let _ = self.step(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
+    fn script(
+        &mut self,
+        id: u64,
+        frame: Option<&str>,
+        body: &str,
+        args: Vec<WebDriverValue>,
+    ) -> Result<WebDriverValue, WebDriverError> {
+        self.webdriver(
+            id,
+            frame,
+            WebDriverCommand::ExecuteScript {
+                body: body.to_owned(),
+                args,
+                is_async: false,
+            },
+        )
+    }
+
+    fn element(&mut self, id: u64, frame: Option<&str>, selector: &str) -> String {
+        let found = self
+            .webdriver(
+                id,
+                frame,
+                WebDriverCommand::FindElements {
+                    using: Locator::Css,
+                    value: selector.to_owned(),
+                    from: None,
+                },
+            )
+            .expect("found");
+        match found {
+            WebDriverValue::Array(found) => match &found[..] {
+                [WebDriverValue::Element(element)] => element.clone(),
+                other => panic!("one {selector}: {other:?}"),
+            },
+            other => panic!("elements: {other:?}"),
+        }
+    }
+}
+
+fn place(x: f64, y: f64, size: Option<(f64, f64)>) -> WebDriverValue {
+    let n = |name: &str, v: f64| (name.to_owned(), WebDriverValue::Number(v));
+    let mut properties = vec![n("x", x), n("y", y)];
+    if let Some((width, height)) = size {
+        properties.push(n("width", width));
+        properties.push(n("height", height));
+    }
+    WebDriverValue::Object(properties)
+}
+
+/// A page of `a.test` whose iframe, its content box at (110, 60) and
+/// 300x200, shows `child` of `b.test`: the servers, and the tab once both
+/// have loaded.
+fn a_embedding_b(launcher: RendererLauncher, child: &str) -> (OopifTab, TestServer, TestServer) {
+    let srv = server(&[("/b", Route::ok("text/html", child.to_owned()))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<title>top-a</title><body style=\"margin:0\"><iframe id=\"f\" src=\"{b_url}\" \
+                 style=\"position:absolute;left:100px;top:50px;width:300px;height:200px;\
+                 border:10px solid black\"></iframe><div style=\"height:3000px\"></div>"
+            ),
+        ),
+    )]);
+    let mut tab = OopifTab::start(launcher);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str())
+                && !tree.has_speculative(child)
+                && tree.renderer_id(child) != tree.renderer_id(tree.root())
+        }) && !tab.contents.has_pending_subframe_loads()
+    });
+    (tab, top_srv, srv)
+}
+
+const CHILD_B: &str = "<title>child-b</title><body style=\"margin:0\">\
+    <div id=\"t\" style=\"position:absolute;left:20px;top:30px;width:40px;height:20px\"></div>";
+
+/// WebDriver's work in a frame of another site is done by that site's
+/// renderer: the driver's id of the frame is the browser's, whichever
+/// renderer says it; a window in an answer is named by its frame's id; and
+/// a place in the frame is given in the tab's viewport.
+fn run_webdriver_works_in_a_frame_of_another_renderer(launcher: RendererLauncher) {
+    let (mut tab, _top, _srv) = a_embedding_b(launcher, CHILD_B);
+    let tree = tab.contents.frame_tree();
+    let child = tree.children(tree.root())[0];
+    let id = tree.devtools_token(child).unwrap().to_string();
+    let main_id = tree.root_devtools_token().to_string();
+    let frame = Some(id.as_str());
+
+    // Switch To Frame, by index and by its iframe: the page's renderer has
+    // only a proxy of the frame, and the browser names the frame it is of.
+    let by_index = tab.webdriver(
+        1,
+        None,
+        WebDriverCommand::SwitchToFrame {
+            index: Some(0),
+            element: None,
+        },
+    );
+    assert_eq!(by_index, Ok(WebDriverValue::Frame(id.clone())));
+    let iframe = tab.element(2, None, "#f");
+    let by_element = tab.webdriver(
+        3,
+        None,
+        WebDriverCommand::SwitchToFrame {
+            index: None,
+            element: Some(iframe),
+        },
+    );
+    assert_eq!(by_element, Ok(WebDriverValue::Frame(id.clone())));
+    // The frame itself, still there: its renderer's top one is no tab's
+    // window.
+    let still = |index, element| WebDriverCommand::SwitchToFrame { index, element };
+    assert_eq!(
+        tab.webdriver(4, frame, still(None, None)),
+        Ok(WebDriverValue::Frame(id.clone()))
+    );
+    assert_eq!(
+        tab.webdriver(5, None, still(None, None)),
+        Ok(WebDriverValue::Window)
+    );
+
+    // Script runs in the frame's document, in its renderer.
+    assert_eq!(
+        tab.script(6, frame, "return document.title", vec![]),
+        Ok(WebDriverValue::String("child-b".into()))
+    );
+    assert_eq!(
+        tab.script(7, None, "return document.title", vec![]),
+        Ok(WebDriverValue::String("top-a".into()))
+    );
+    assert_eq!(
+        tab.script(8, frame, "return [window]", vec![]),
+        Ok(WebDriverValue::Array(vec![WebDriverValue::Frame(
+            id.clone()
+        )]))
+    );
+    assert_eq!(
+        tab.script(9, None, "return window", vec![]),
+        Ok(WebDriverValue::Window)
+    );
+    // A window of another renderer's frame is a window still: the page's
+    // script gives the frame's, the frame's script the tab's.
+    assert_eq!(
+        tab.script(11, None, "return frames[0]", vec![]),
+        Ok(WebDriverValue::Frame(id.clone()))
+    );
+    assert_eq!(
+        tab.script(12, frame, "return [top, parent]", vec![]),
+        Ok(WebDriverValue::Array(vec![
+            WebDriverValue::Window,
+            WebDriverValue::Window
+        ]))
+    );
+    // A window handed to a script is one of its renderer's.
+    assert_eq!(
+        tab.script(
+            10,
+            frame,
+            "return arguments[0] === window",
+            vec![WebDriverValue::Frame(id.clone())]
+        ),
+        Ok(WebDriverValue::Bool(true))
+    );
+    for (n, (frame, arg)) in [
+        (None, WebDriverValue::Frame(id.clone())),
+        (None, WebDriverValue::Frame(main_id.clone())),
+        (frame, WebDriverValue::Window),
+        (None, WebDriverValue::RemoteFrame(id.clone())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = tab.contents.webdriver(
+            20 + n as u64,
+            frame,
+            WebDriverCommand::ExecuteScript {
+                body: "return 1".into(),
+                args: vec![WebDriverValue::Array(vec![arg.clone()])],
+                is_async: false,
+            },
+        );
+        assert_eq!(
+            refused.map_err(|e| e.kind),
+            Err(ErrorKind::NoSuchFrame),
+            "{arg:?}"
+        );
+    }
+
+    // An element of the frame's, and where it is: in the tab's viewport,
+    // the frame's content box being at (110, 60).
+    let target = tab.element(30, frame, "#t");
+    let point = |element: &str, in_view_center_only| WebDriverCommand::ElementClickPoint {
+        element: element.to_owned(),
+        in_view_center_only,
+    };
+    assert_eq!(
+        tab.webdriver(31, frame, point(&target, false)),
+        Ok(place(150.0, 100.0, None))
+    );
+    // Perform Actions' origin is in the frame's own viewport, which it
+    // gets apart.
+    assert_eq!(
+        tab.webdriver(32, frame, point(&target, true)),
+        Ok(place(40.0, 40.0, None))
+    );
+    assert_eq!(
+        tab.webdriver(33, frame, WebDriverCommand::FrameViewport),
+        Ok(place(110.0, 60.0, Some((300.0, 200.0))))
+    );
+    assert_eq!(
+        tab.webdriver(
+            34,
+            frame,
+            WebDriverCommand::ElementScreenshotRect { element: target }
+        ),
+        Ok(place(130.0, 90.0, Some((40.0, 20.0))))
+    );
+    // The page's own are where its renderer says.
+    assert_eq!(
+        tab.webdriver(35, None, WebDriverCommand::FrameViewport),
+        Ok(place(0.0, 0.0, Some((640.0, 480.0))))
+    );
+
+    // The page scrolled: the frame's renderer wasn't told, and needn't be;
+    // the page's, asked as the place goes by, says where the frame is now.
+    tab.script(36, None, "scrollTo(0, 20)", vec![]).unwrap();
+    assert_eq!(
+        tab.webdriver(37, frame, WebDriverCommand::FrameViewport),
+        Ok(place(110.0, 40.0, Some((300.0, 200.0))))
+    );
+
+    // No frame of the tab's: nothing is sent.
+    for (n, gone) in ["0123456789abcdef0123456789abcdef", "no token"]
+        .into_iter()
+        .enumerate()
+    {
+        let refused =
+            tab.contents
+                .webdriver(40 + n as u64, Some(gone), WebDriverCommand::FrameViewport);
+        assert_eq!(refused.map_err(|e| e.kind), Err(ErrorKind::NoSuchWindow));
+    }
+    // The ids of the contents' own questions aren't the embedder's.
+    let own = tab
+        .contents
+        .webdriver(1 << 63, None, WebDriverCommand::FrameViewport);
+    assert_eq!(own.map_err(|e| e.kind), Err(ErrorKind::InvalidArgument));
+    assert!(tab.contents.take_webdriver_replies().is_empty());
+    tab.shutdown();
+}
+
+#[test]
+fn webdriver_works_in_a_frame_of_another_renderer_in_process() {
+    run_webdriver_works_in_a_frame_of_another_renderer(in_process_launcher());
+}
+
+#[test]
+fn webdriver_works_in_a_frame_of_another_renderer_multi_process() {
+    run_webdriver_works_in_a_frame_of_another_renderer(as_a_process());
+}
+
+/// A place two frames down is moved by each frame around it: the browser
+/// asks the renderer of each where the next one in is.
+#[test]
+fn webdriver_places_through_each_frame_around() {
+    let c_srv = server(&[("/c", Route::ok("text/html", CHILD_B))]);
+    let c_url = c_srv.url_for_host("c.test", "/c");
+    let b = format!(
+        "<body style=\"margin:0\"><iframe src=\"{c_url}\" style=\"position:absolute;left:5px;\
+         top:7px;width:200px;height:100px;border:0\"></iframe>"
+    );
+    let (mut tab, _top, _srv) = a_embedding_b(in_process_launcher(), &b);
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let b = tree.children(tree.root())[0];
+        tree.children(b).first().is_some_and(|&c| {
+            tree.url(c) == Some(c_url.as_str()) && tree.renderer_id(c) != tree.renderer_id(b)
+        }) && !tab.contents.has_pending_subframe_loads()
+    });
+    let tree = tab.contents.frame_tree();
+    let b = tree.children(tree.root())[0];
+    let c = tree.children(b)[0];
+    assert_eq!(tab.hosts.len(), 3);
+    let id = tree.devtools_token(c).unwrap().to_string();
+    let frame = Some(id.as_str());
+    // B's renderer names C, a proxy there, as the browser does.
+    let b_id = tree.devtools_token(b).unwrap().to_string();
+    assert_eq!(
+        tab.webdriver(
+            1,
+            Some(&b_id),
+            WebDriverCommand::SwitchToFrame {
+                index: Some(0),
+                element: None,
+            },
+        ),
+        Ok(WebDriverValue::Frame(id.clone()))
+    );
+    // (110, 60) for B in A, (5, 7) for C in B.
+    assert_eq!(
+        tab.webdriver(2, frame, WebDriverCommand::FrameViewport),
+        Ok(place(115.0, 67.0, Some((200.0, 100.0))))
+    );
+    let target = tab.element(3, frame, "#t");
+    assert_eq!(
+        tab.webdriver(
+            4,
+            frame,
+            WebDriverCommand::ElementClickPoint {
+                element: target,
+                in_view_center_only: false,
+            },
+        ),
+        Ok(place(155.0, 107.0, None))
+    );
+    tab.shutdown();
+}
+
+/// Only the renderer a command went to answers it, and a command whose
+/// frame's documents leave that renderer first is given back, to be sent
+/// where the frame is then.
+#[test]
+fn webdriver_takes_the_asked_renderers_answer_alone() {
+    let (mut tab, _top, _srv) = a_embedding_b(in_process_launcher(), CHILD_B);
+    let c_srv = server(&[("/c", Route::ok("text/html", "<title>child-c</title>"))]);
+    let c_url = c_srv.url_for_host("c.test", "/c");
+    let tree = tab.contents.frame_tree();
+    let child = tree.children(tree.root())[0];
+    let id = tree.devtools_token(child).unwrap().to_string();
+    let renderer_a = tree.renderer_id(tree.root()).unwrap();
+    let renderer_b = tree.renderer_id(child).unwrap();
+    let root_a = tree.root_local_token();
+    let root_b = tree.local_token(child).unwrap();
+    // A script that never settles: nothing of the frame's renderer answers.
+    let never = || WebDriverCommand::ExecuteScript {
+        body: "".into(),
+        args: vec![],
+        is_async: true,
+    };
+    tab.contents.webdriver(1, Some(&id), never()).unwrap();
+    let answer = |request_id| RendererHostMsg::WebDriverReply {
+        request_id,
+        result: Ok(WebDriverValue::Null),
+    };
+    // The page's renderer answering for it, or the frame's renderer for a
+    // command nobody sent: neither is taken.
+    tab.contents
+        .on_renderer_message_for_root(&mut tab.hosts, renderer_a, Some(root_a), &answer(1));
+    tab.contents
+        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(2));
+    assert!(tab.contents.take_webdriver_replies().is_empty());
+    assert!(!tab.contents.is_crashed());
+    tab.contents
+        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(1));
+    assert_eq!(
+        tab.contents.take_webdriver_replies(),
+        vec![(1, Ok(WebDriverValue::Null))]
+    );
+    // Once taken, a second answer is nobody's.
+    tab.contents
+        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(1));
+    assert!(tab.contents.take_webdriver_replies().is_empty());
+    // A window the frame's renderer names is one of its own: the page's
+    // frame, another renderer's, is none it can give.
+    tab.contents.webdriver(5, Some(&id), never()).unwrap();
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        renderer_b,
+        Some(root_b),
+        &RendererHostMsg::WebDriverReply {
+            request_id: 5,
+            result: Ok(WebDriverValue::Frame(root_a.to_string())),
+        },
+    );
+    let named = tab.contents.take_webdriver_replies();
+    assert_eq!(named.len(), 1);
+    assert_eq!(
+        named[0].1.clone().map_err(|e| e.kind),
+        Err(ErrorKind::NoSuchFrame)
+    );
+
+    // The frame goes to another site's renderer with a command on its way.
+    tab.contents.webdriver(3, Some(&id), never()).unwrap();
+    assert!(tab.contents.take_webdriver_dropped().is_empty());
+    tab.eval_main(&format!("document.getElementById('f').src = '{c_url}'"));
+    let mut dropped = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while dropped.is_empty() {
+        assert!(Instant::now() < deadline, "the command wasn't given back");
+        let _ = tab.step(Duration::from_millis(20));
+        dropped = tab.contents.take_webdriver_dropped();
+    }
+    assert_eq!(dropped, vec![3]);
+    // The frame's id is the same in its new renderer.
+    tab.wait_for(|tab| {
+        tab.contents.frame_tree().url(child) == Some(c_url.as_str())
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    assert_ne!(
+        tab.contents.frame_tree().renderer_id(child),
+        Some(renderer_b)
+    );
+    assert_eq!(
+        tab.script(4, Some(&id), "return document.title", vec![]),
+        Ok(WebDriverValue::String("child-c".into()))
+    );
+    // The renderer it left answers nothing more.
+    tab.contents
+        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(3));
+    assert!(tab.contents.take_webdriver_replies().is_empty());
     tab.shutdown();
 }

@@ -143,7 +143,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.prepareSendKeys` | Element Send Keys 在網頁裡的部分（`element`、`text`）：元素不在畫面裡時捲進畫面（同 `Machopo.getElementClickPoint`）；不能取得焦點（不是 `<body>`、`<html>`）是 `element not interactable`；沒有焦點時聚焦，文字控制項的游標放到值的最後。回答 `{value: true}` 時 driver 送按鍵；不可輸入的控制項（color、日期時間那幾種、range）在這裡設值，回答 `false`（唯讀、disabled 的是 `element not interactable`）；檔案輸入是 `unsupported operation` |
 | `Machopo.clearElement` | Element Clear：不是可以編輯的控制項（唯讀、disabled、按鈕這類）是 `invalid element state`；不在畫面裡時捲進畫面（同 `Machopo.getElementClickPoint`），之後第一個框（大小是 0 也算）不在 viewport 裡是 `element not interactable`；空的不動，不然聚焦、清空、分派 `input` 和 `change`、blur |
 | `Machopo.captureElementScreenshot` | 元素不在畫面裡時捲進畫面（同 `Machopo.getElementClickPoint`），等畫出來之後截它在畫面裡的那部分，PNG 的 base64（`{value}`）；沒有任何部分在畫面裡是 `unable to capture screen` |
-| `Machopo.switchToFrame` | `frame` 裡的子 frame 的 id：`index` 是 `window[index]` 的（照樹的順序），`element` 是那個 iframe 的；沒有的話是 `no such frame`，兩個都給是 `invalid argument`。都沒給時是 `frame` 自己的 id（top-level 是 `null`），用來確認它還在 |
+| `Machopo.switchToFrame` | `frame` 裡的子 frame 的 id：`index` 是 `window[index]` 的（照樹的順序），`element` 是那個 iframe 的；沒有的話是 `no such frame`，兩個都給是 `invalid argument`。都沒給時是 `frame` 自己的 id（top-level 是 `null`），用來確認它還在。id 是 Browser 的（frame 樹上那個節點的 `DevToolsFrameToken`）：frame 的文件換了 renderer 還是同一個；帶 `frame` 的指令由 Browser 送到那個 frame 的文件現在所在的 renderer |
 
 要 renderer 回答的（`Machopo.queryElement`、`scrollIntoViewIfNeeded`、等 frame 的 `captureWindow`、`Page.captureScreenshot` 和 WebDriver 的方法）在 renderer 當掉時以 -32000 失敗；分頁的 renderer 換了時，和交給 renderer 的 DevTools 命令一樣：會跑 script 或改頁面的 WebDriver 方法（`executeScript`、`prepareSendKeys`、`clearElement`）以 `Inspected target navigated or closed` 失敗，其他的照送出的順序交給新的 renderer，回答的是新的文件（舊文件的元素參照在那裡是 `no such element`）。
 

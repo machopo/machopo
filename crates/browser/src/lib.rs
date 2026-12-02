@@ -54,6 +54,7 @@ mod storage_partition;
 mod unique_name;
 mod user_agent;
 mod web_contents;
+mod webdriver_router;
 
 pub use bad_message::BadMessageReason;
 pub use content_settings::ContentSettings;

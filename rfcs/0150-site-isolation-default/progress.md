@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 切換和清理：別的 renderer 的 iframe 裡 `<select>` 的下拉選單；拿掉旗標和只為「關」存在的分支；測試、腳本；已知的差異記進預期結果和限制 | 完成 | 2026-12-02 |
-| 2. WebDriver 進別的 renderer 的 frame，連同情境測試的指令 | 還沒開始 | |
+| 2. WebDriver 進別的 renderer 的 frame，連同情境測試的指令 | 做到一半：WebDriver 完成，情境測試的指令還沒做 | |
 | 3. 網頁行為的缺口 | 還沒開始 | |
 | 4. DevTools 的 target | 還沒開始 | |
 | 5. 收尾：mutation 清單、量測工具、文件 | 還沒開始 | |
@@ -39,3 +39,16 @@
 - **切換造成的差異和盤點的一樣**：WPT 那七個目錄（3273 項）切換後和舊的預期不同的剛好是盤點的 42 項（跑兩次，差一項 keepalive），wdspec 剛好是那 7 項；記進 `.ini`，每一項寫了是哪個缺口；記完重跑沒有非預期。keepalive 的四項標 `[FAIL, PASS]`：原因從那份 `.ini` 原有的說明推的（machopo 的請求跟著發它的 renderer 結束，別的網站的 iframe 的 renderer 跟著 frame 走），沒有追。reftest 168 個、情境 107 個沒有變。
 - **mutation test**（`mutants-1.toml`）：9 個，9 個抓到。第一輪 11 個裡 2 個沒抓到，都是走不到的：`open_storage_area` 的鎖（frame 的文件一定在它的網站的 renderer，鎖一定合；測試到的是它前面「frame 是不是這個 renderer 的」那一關）；headless 數 load 之後的 frame 時留第一個（只有頁面有別的 renderer 的 frame 加 `reftest-wait` 才走到，沒有測試在那裡數）。移到清單開頭不列的，`docs/test-gaps.md` 改了對應的一句。
 - **跑過的**：`cargo test --workspace` 5736 個通過、2 個忽略；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 七項；`test.py reftest`、`scenarios`、`wdspec`、`wpt`（上面那七個目錄）。
+
+### 第 2 段的 WebDriver（2026-12-02，Linux，Fedora 45，x86_64）
+
+- **路由**（已決定的事項 5）：`browser` 的 `webdriver_router` 和 `WebContents::webdriver`。driver 的 frame id 是 `DevToolsFrameToken`；Browser 找到節點現在的 renderer 和 local root 送過去，renderer 那邊的名字（`LocalFrameToken`、proxy 的 `RemoteFrameToken`）來回由 Browser 換；回覆只認被問的 renderer 的（別人的、晚到的都丟掉，不當壞訊息：被換掉的 renderer 晚到的回覆是正常的）；回覆經 `take_webdriver_replies` 給 embedder，`shell` 的 `AutomationSession` 不再直接讀 renderer 的 `WebDriverReply`。frame 的文件離開被問的 renderer 時還沒回覆的指令經 `take_webdriver_dropped` 交還，automation 照 main frame 換 renderer 的規則處理（會改頁面的回錯誤，其他的重送到 frame 現在的地方）。
+- **renderer**：`Switch To Frame` 的回答改成 frame 值（文件在別處的子 frame 是 `WebDriverValue::RemoteFrame`，用 `remote_frame_of_owner`）；script 回傳別的 process 的 frame 的 window 是 frame 參照（原本是 `SecurityError`：JSON clone 去讀它的 `toJSON`）。
+- **做的時候定的兩件事，原本沒列**（待使用者看過）：
+  1. **位置不用 Viz 的 hit test 資料，改問上一層的 renderer**。原本的想法是用第 1 段替下拉選單寫的換算（Viz 的資料）。做了之後 wdspec 的 `wheel_frame.py` 三項仍失敗：頁面剛載入、iframe 還沒被 Viz 畫出來，資料裡沒有它。改成 Browser 往上一層層問嵌著它的 frame 的 renderer（新的 `WebDriverCommand::RemoteFrameViewport`，renderer 當場排版後回答；`paint::remote_frame_box`、`FrameView::remote_frame_viewport`），加起來。chromedriver 也是把各層 frame 的位移加起來。代價：每層多一次來回；iframe 的 transform 只取外框。
+  2. **滑鼠和滾輪的路由加了備援**：同一個原因，事件會落到外面那一層。`InputRouter` 在「上層說這個 iframe 有框、在可見範圍（或還沒說），而 Viz 的資料裡沒有它」時改問 renderer（既有的 `HitTestAt`，Chromium 的 slow path）。`FrameTree::shown_child_local_roots` 判斷哪些 frame 算「該看得到」：隱藏或捲出去的不算，免得有隱藏的跨網站 iframe 的頁面每個滑鼠事件都多一次來回。
+- **測試**：`browser` 的 `site_per_process::webdriver_works_in_a_frame_of_another_renderer`（in-process、多 process：切 frame、script、window 的來回、參數的拒絕、四種位置、頁面捲動之後的位置、不存在的 frame、保留的 id）、`webdriver_places_through_each_frame_around`（A→B→C 三個 renderer）、`webdriver_takes_the_asked_renderers_answer_alone`（別的 renderer 的回覆、重複的回覆、說出別人的 frame、frame 換網站時交還指令、換了之後同一個 id 還能用）；`input_router` 和 `frame_tree` 的單元測試各一個；`shell` 的 `webdriver::frames_of_another_site_are_worked_in`（真的 machopodriver：切進去、找元素、script、點擊、打字、frame 換網站之後還在同一個 frame）。
+- **wdspec**：第 1 段記成預期失敗的 7 項都通過，四個 `.ini` 拿掉；`execute_script/arguments.py` 等相關目錄 350 項沒有非預期。testdriver 的那個 WPT 不再出錯，`.ini` 改回切換前的內容（還是因為沒有 `beforeunload` 而失敗）。
+- **mutation test**（`mutants-2.toml`）：23 個，23 個抓到。清單開頭列了四處沒有測試走到的，記進 `docs/test-gaps.md`。
+- **跑過的**：`cargo test` 的 `browser`、`shell`、`renderer`、`paint`、`protocol`、`viz`、`dom_api`、`dom_js`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 七項；`test.py browser fuzz`（279085 次，沒有發現）；`test.py wdspec`（上面那幾個目錄）。整個 workspace 的測試等這一段做完再跑。
+- **還沒做**：情境測試的 `frame`、`wait-text`、`click` 進別的 renderer 的 frame（走的是 `QueryElement`，不是 WebDriver）。

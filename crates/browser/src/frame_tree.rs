@@ -891,6 +891,23 @@ impl FrameTree {
             .then_some(&node.current)
     }
 
+    /// The live local roots below the main frame's that show something in
+    /// the tab now, as far as the browser was told: the frame embedding
+    /// one says its `<iframe>` has a box in view, or hasn't said yet.
+    pub(crate) fn shown_child_local_roots(&self) -> Vec<LocalFrameToken> {
+        self.descendants
+            .values()
+            .filter(|node| {
+                node.current.is_local_root()
+                    && !node.current.crashed
+                    && node.child_reported_geometry.is_none_or(|geometry| {
+                        geometry.visible && !geometry.viewport_intersection.is_empty()
+                    })
+            })
+            .map(|node| node.current.local_root)
+            .collect()
+    }
+
     /// Maps a Viz `FrameSinkId` to its owning live `current` local root.
     pub(crate) fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken> {
         self.all_nodes().find_map(|(_, node)| {
@@ -1118,6 +1135,13 @@ impl FrameTree {
     /// The tree node currently bound to `local`, if any.
     pub fn node_of_local(&self, local: LocalFrameToken) -> Option<FrameTreeNodeId> {
         self.by_local.get(&local).copied()
+    }
+
+    /// The node whose DevTools token is `token`: a frame keeps it as its
+    /// documents change renderer.
+    pub(crate) fn node_of_devtools(&self, token: DevToolsFrameToken) -> Option<FrameTreeNodeId> {
+        self.all_nodes()
+            .find_map(|(id, node)| (node.devtools_token == token).then_some(id))
     }
 
     /// The DevTools token of the tree node currently bound to `local`, if any.
@@ -3156,6 +3180,36 @@ mod tests {
         let removed = tree.remove_subtree(grandchild).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].parent_embedder, Some((RendererId(1), root_sink)));
+    }
+
+    /// The child local roots that show: those whose embedder says the
+    /// iframe has a box in view, or hasn't said yet (a frame just made);
+    /// not a frame in its parent's renderer, nor a crashed one.
+    #[test]
+    fn the_child_local_roots_that_show_are_those_with_a_box_in_view() {
+        let (mut tree, root) = tree();
+        add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        let other = add(&mut tree, root, 2, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.shown_child_local_roots(), vec![]);
+        tree.node_mut(other).unwrap().current = FrameHost::detached_for_testing(2, local(10));
+        assert_eq!(tree.shown_child_local_roots(), vec![local(10)]);
+        let said = |visible, in_view: f32| {
+            Some(ChildReportedGeometry {
+                size: gfx::SizeF::new(10.0, 10.0),
+                viewport_intersection: gfx::RectF::new(0.0, 0.0, in_view, in_view),
+                visible,
+                scrolling_disabled: false,
+            })
+        };
+        tree.set_child_reported_geometry(other, said(true, 10.0));
+        assert_eq!(tree.shown_child_local_roots(), vec![local(10)]);
+        tree.set_child_reported_geometry(other, said(false, 10.0));
+        assert_eq!(tree.shown_child_local_roots(), vec![]);
+        tree.set_child_reported_geometry(other, said(true, 0.0));
+        assert_eq!(tree.shown_child_local_roots(), vec![]);
+        tree.set_child_reported_geometry(other, None);
+        tree.node_mut(other).unwrap().current.crashed = true;
+        assert_eq!(tree.shown_child_local_roots(), vec![]);
     }
 
     #[test]

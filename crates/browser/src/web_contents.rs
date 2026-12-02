@@ -48,7 +48,9 @@ use crate::site_info::{self, SiteInfo};
 use crate::site_instance::{
     BrowsingInstanceId, BrowsingInstanceSwap, RenderProcessHosts, SiteInstance,
 };
+use crate::webdriver_router::{self, AskedOf, Placed, Placing};
 use crate::{RenderProcessHost, RendererFlags, RendererId, RendererLauncher, StoragePartition};
+use protocol::webdriver::{ErrorKind, WebDriverCommand, WebDriverError, WebDriverValue};
 
 /// What a tab's other threads have for its UI thread: the embedder posts
 /// each to the UI thread and hands it to the tab there (the renderer's
@@ -400,6 +402,19 @@ pub struct WebContents {
     /// The dropdown that was shown is to go (its select did, or its local
     /// root): for the embedder (`take_popup_menu_hidden`).
     popup_menu_hidden: bool,
+    /// WebDriver's commands on their way to a renderer, by request id: the
+    /// one that may answer each (`webdriver_router`).
+    webdriver_asked: HashMap<u64, AskedOf>,
+    /// The places the contents is asking the frames around about, by its
+    /// own question's id.
+    webdriver_placing: HashMap<u64, Placing>,
+    webdriver_own_ids: SequenceNumber<u64>,
+    /// Their answers, as the driver takes them: for the embedder
+    /// (`take_webdriver_replies`).
+    webdriver_replies: Vec<(u64, Result<WebDriverValue, WebDriverError>)>,
+    /// Those a frame's renderer will never answer, the frame's documents
+    /// having left it (`take_webdriver_dropped`).
+    webdriver_dropped: Vec<u64>,
     /// The session history's length the renderers with the main frame's
     /// proxy were last told (`send_remote_main_frame_state`).
     told_history_length: u32,
@@ -495,6 +510,10 @@ impl InputHost for WebContentsInputHost<'_> {
 
     fn is_main_crashed(&self) -> bool {
         self.frame_tree.root_host().crashed
+    }
+
+    fn shown_child_local_roots(&self) -> Vec<LocalFrameToken> {
+        self.frame_tree.shown_child_local_roots()
     }
 
     fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken> {
@@ -1099,6 +1118,11 @@ impl WebContents {
             popup_root: None,
             popup_menu: None,
             popup_menu_hidden: false,
+            webdriver_asked: HashMap::new(),
+            webdriver_placing: HashMap::new(),
+            webdriver_own_ids: SequenceNumber::starting_at(webdriver_router::OWN_IDS),
+            webdriver_replies: Vec::new(),
+            webdriver_dropped: Vec::new(),
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
@@ -1278,6 +1302,11 @@ impl WebContents {
             popup_root: None,
             popup_menu: None,
             popup_menu_hidden: false,
+            webdriver_asked: HashMap::new(),
+            webdriver_placing: HashMap::new(),
+            webdriver_own_ids: SequenceNumber::starting_at(webdriver_router::OWN_IDS),
+            webdriver_replies: Vec::new(),
+            webdriver_dropped: Vec::new(),
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
@@ -5975,6 +6004,24 @@ impl WebContents {
     }
 
     fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
+        // What WebDriver asked it goes unanswered. The main frame's the
+        // embedder sends again as it sees the renderer replaced.
+        let main = dead == self.frame_tree.root_local_token();
+        let webdriver_dropped = &mut self.webdriver_dropped;
+        let webdriver_placing = &mut self.webdriver_placing;
+        self.webdriver_asked.retain(|id, asked| {
+            if asked.root != dead {
+                return true;
+            }
+            // The contents' own question: the command it was for.
+            let id = webdriver_placing
+                .remove(id)
+                .map_or(*id, |placing| placing.request_id);
+            if !main {
+                webdriver_dropped.push(id);
+            }
+            false
+        });
         // Its select's dropdown goes with it.
         if self.popup_root == Some(dead) {
             self.popup_root = None;
@@ -6034,21 +6081,177 @@ impl WebContents {
         });
     }
 
-    /// Hands the renderer WebDriver's `command`, in the frame `frame` (an
-    /// id the renderer gave; the top-level one if none), which it answers
-    /// with `RendererHostMsg::WebDriverReply` and the same `request_id`;
-    /// only with `RendererFlags::automation`.
+    /// Hands WebDriver's `command` to the renderer the document of the
+    /// frame `frame` is in (the frame's id, as `take_webdriver_replies`
+    /// gives one; the main frame if none); only with
+    /// `RendererFlags::automation`. Its answer comes by
+    /// [`Self::take_webdriver_replies`] with the same `request_id`, or the
+    /// id by [`Self::take_webdriver_dropped`]. An error for a frame that
+    /// has gone: nothing was sent.
     pub fn webdriver(
-        &self,
+        &mut self,
         request_id: u64,
-        frame: Option<String>,
-        command: protocol::webdriver::WebDriverCommand,
-    ) {
-        self.main_handle().send(RendererMsg::WebDriver {
+        frame: Option<&str>,
+        command: WebDriverCommand,
+    ) -> Result<(), WebDriverError> {
+        if request_id >= webdriver_router::OWN_IDS {
+            return Err(WebDriverError::new(
+                ErrorKind::InvalidArgument,
+                "a request id of the contents' own",
+            ));
+        }
+        let target = webdriver_router::target(&self.frame_tree, frame)?;
+        let placed = webdriver_router::placed(&command);
+        let command = webdriver_router::command_in(&self.frame_tree, &target, command)?;
+        let handle = if target.root == self.frame_tree.root_local_token() {
+            self.main_handle()
+        } else {
+            &self
+                .frame_tree
+                .live_local_root_host(target.root)
+                .ok_or_else(|| WebDriverError::new(ErrorKind::NoSuchWindow, "the frame has gone"))?
+                .handle
+        };
+        handle.send(RendererMsg::WebDriver {
             request_id,
-            frame,
+            frame: target.frame,
             command,
         });
+        self.webdriver_asked.insert(
+            request_id,
+            AskedOf {
+                renderer: target.renderer,
+                root: target.root,
+                placed,
+            },
+        );
+        Ok(())
+    }
+
+    /// The answers to [`Self::webdriver`]'s commands since last asked,
+    /// each with its request's id.
+    pub fn take_webdriver_replies(&mut self) -> Vec<(u64, Result<WebDriverValue, WebDriverError>)> {
+        std::mem::take(&mut self.webdriver_replies)
+    }
+
+    /// The commands whose frame's documents left the renderer asked (the
+    /// frame went to another, or its renderer ended) before it answered,
+    /// since last asked: it answers nothing more. Not the main frame's,
+    /// whose renderer being replaced the embedder sees for itself.
+    pub fn take_webdriver_dropped(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.webdriver_dropped)
+    }
+
+    /// A renderer's answer to a WebDriver command: taken from the one
+    /// asked alone (one replaced since may still answer; another has no
+    /// business to), its frames named as the driver does and its place put
+    /// in the tab's viewport ([`Self::webdriver_place`]).
+    fn on_webdriver_reply(
+        &mut self,
+        renderer: RendererId,
+        sender_root: LocalFrameToken,
+        request_id: u64,
+        result: &Result<WebDriverValue, WebDriverError>,
+    ) {
+        if self
+            .webdriver_asked
+            .get(&request_id)
+            .is_none_or(|asked| asked.renderer != renderer || asked.root != sender_root)
+        {
+            return;
+        }
+        let Some(asked) = self.webdriver_asked.remove(&request_id) else {
+            return;
+        };
+        // Where a frame is in the one asked: the place goes on from there.
+        if let Some(placing) = self.webdriver_placing.remove(&request_id) {
+            let frame = result.clone().and_then(|value| {
+                webdriver_router::place_of(&value, Placed::Rect).ok_or_else(|| {
+                    WebDriverError::new(ErrorKind::ElementNotInteractable, "the frame has no box")
+                })
+            });
+            match frame {
+                Ok(frame) => self.webdriver_place(
+                    placing.request_id,
+                    placing.placed,
+                    placing.place.offset(frame.x, frame.y),
+                    asked.root,
+                ),
+                Err(e) => self.webdriver_replies.push((placing.request_id, Err(e))),
+            }
+            return;
+        }
+        let result = result
+            .clone()
+            .and_then(|value| webdriver_router::value_out(&self.frame_tree, &asked, value));
+        match result
+            .as_ref()
+            .ok()
+            .filter(|_| asked.placed != Placed::Nothing)
+            .and_then(|value| webdriver_router::place_of(value, asked.placed))
+        {
+            Some(place) => self.webdriver_place(request_id, asked.placed, place, asked.root),
+            None => self.webdriver_replies.push((request_id, result)),
+        }
+    }
+
+    /// `place`, in local root `root`'s viewport, is `request_id`'s answer
+    /// once in the tab's: there already for the main frame's; else the
+    /// renderer of the frame embedding `root`'s is asked where that frame
+    /// is, and the place goes on from its answer.
+    fn webdriver_place(
+        &mut self,
+        request_id: u64,
+        placed: Placed,
+        place: RectF,
+        root: LocalFrameToken,
+    ) {
+        if root == self.frame_tree.root_local_token() {
+            self.webdriver_replies
+                .push((request_id, Ok(webdriver_router::place_value(place, placed))));
+            return;
+        }
+        let Some((parent_root, proxy, host)) = self
+            .frame_tree
+            .parent_local_root_and_proxy(root)
+            .and_then(|(parent_root, proxy)| {
+                let host = self.frame_tree.live_local_root_host(parent_root)?;
+                Some((parent_root, proxy, host))
+            })
+        else {
+            self.webdriver_replies.push((
+                request_id,
+                Err(WebDriverError::new(
+                    ErrorKind::NoSuchWindow,
+                    "the frame has gone",
+                )),
+            ));
+            return;
+        };
+        let own_id = self.webdriver_own_ids.get_next();
+        host.handle.send(RendererMsg::WebDriver {
+            request_id: own_id,
+            frame: None,
+            command: WebDriverCommand::RemoteFrameViewport {
+                remote: proxy.to_string(),
+            },
+        });
+        self.webdriver_asked.insert(
+            own_id,
+            AskedOf {
+                renderer: host.renderer_id(),
+                root: parent_root,
+                placed: Placed::Nothing,
+            },
+        );
+        self.webdriver_placing.insert(
+            own_id,
+            Placing {
+                request_id,
+                placed,
+                place,
+            },
+        );
     }
 
     /// Attaches a DevTools session of the browser's to the page
@@ -7278,8 +7481,15 @@ impl WebContents {
             RendererHostMsg::ReftestWaitEnded { .. }
             | RendererHostMsg::TestharnessResults { .. }
             | RendererHostMsg::QueryElementResult { .. }
-            | RendererHostMsg::WebDriverReply { .. }
             | RendererHostMsg::DevToolsMessage { .. } => {}
+            RendererHostMsg::WebDriverReply { request_id, result } => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    self.on_webdriver_reply(renderer, sender_root, *request_id, result);
+                }
+            }
             // What was in flight will never be acknowledged; the next
             // renderer starts with nothing in flight.
             RendererHostMsg::RendererGone => {

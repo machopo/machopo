@@ -30,6 +30,9 @@ pub enum WebDriverValue {
     Element(NodeId),
     /// A window (its `WindowProxy`), by its document.
     Window(NodeId),
+    /// From script only: the window of a frame whose document is in another
+    /// process, by its proxy's token here.
+    RemoteWindow([u8; 16]),
 }
 
 /// Why an engine's WebDriver work failed: script threw, or the value can't

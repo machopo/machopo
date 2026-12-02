@@ -37,7 +37,7 @@ Status、New Session、Delete Session、Get / Set Timeouts、Navigate To、Get C
 - Set Window Rect 改給了的部分（`x`、`y`、`width`、`height` 各自，wdspec 的 `test_partial_input`），沒給的不變；沒有平台視窗時位置只是記下來，網頁的 `screenX`、`screenY` 照樣跟著它。沒有最小化、最大化、全螢幕。
 - Element Send Keys 不能挑檔案（machopo 沒有檔案）。
 - Perform Actions 只有 machopo 有的輸入：`pointerType` 是 `pen`、`touch`，或滑鼠的第 3、4 個按鍵（上一頁、下一頁）時回答 `unsupported operation`；同一個請求裡兩個 sequence 用同一個 id 是 `invalid argument`。
-- 元素參照是它所在的 frame 的：在別的 frame 用它是 `no such element`，同一個 frame 換了文件之後是 `stale element reference`。子 frame 的 window 是 frame 參照（`frame-075b-…`），id 是 frame 的 id。`--script wasm` 的文件不執行 WebDriver 的 script（`unsupported operation`），找元素和讀元素照樣可以，property 除外（要經過 script）。
+- 元素參照是它所在的 frame 的：在別的 frame 用它是 `no such element`，同一個 frame 換了文件之後是 `stale element reference`。子 frame 的 window 是 frame 參照（`frame-075b-…`），id 是 frame 的 id。frame 的 id 是 machopo 的 Browser 給的，文件在別的 renderer 的 frame（別的網站的 iframe）一樣切得進去、在裡面找元素、執行 script、點擊和打字；driver 不用知道 frame 在哪個 renderer（chromedriver 要替每個別的 process 的 frame 開一個 DevTools session）。`--script wasm` 的文件不執行 WebDriver 的 script（`unsupported operation`），找元素和讀元素照樣可以，property 除外（要經過 script）。
 
 ## 怎麼新增一個指令
 

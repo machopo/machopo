@@ -781,6 +781,102 @@ fn switch_frames(addr: SocketAddr) {
     session.delete();
 }
 
+/// A frame of another site, whose document is in a renderer of its own, is
+/// worked in as one of the page's is: switched to (by index, by its
+/// iframe, back to its parent), found in, run in, clicked at and typed in
+/// (the click's point is the tab's, the keys go where the focus went); its
+/// window is a frame reference; and it is the same frame once its document
+/// is another site's, in another renderer.
+#[test]
+fn frames_of_another_site_are_worked_in() {
+    let child_server = server(&[
+        (
+            "/child",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Child</title><body style='margin:0'>\
+                 <button id=b style='width:100px;height:40px' \
+                 onclick='this.textContent = \"clicked\"'>b</button><input id=i><p id=child>",
+            ),
+        ),
+        (
+            "/other",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Other</title><p id=other>",
+            ),
+        ),
+    ]);
+    let child = child_server.url_for_host("b.localhost", "/child");
+    let server = server(&[(
+        "/top",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!DOCTYPE html><title>Top</title><body style='margin:0'>\
+                 <p id=top style='height:50px;margin:0'></p>\
+                 <iframe src='{child}' style='border:0;width:300px;height:200px'></iframe>"
+            ),
+        ),
+    )]);
+    let addr = driver_with(&["--host-resolver-rules", "MAP *.localhost 127.0.0.1"]);
+    let (session, _) = Session::new(addr, json!({}));
+    ok(session.navigate(&server.url_for_host("a.localhost", "/top")));
+    let here = |selector: &str| session.find(selector).0 == 200;
+    assert!(here("#top") && !here("#child"));
+    ok(session.post("/frame", json!({ "id": 0 })));
+    assert!(here("#child") && !here("#top"));
+    assert_eq!(session.get("/title"), "Top");
+    assert_eq!(ok(session.execute("return document.title")), "Child");
+    assert_eq!(
+        ok(session.execute("return location.hostname")),
+        "b.localhost"
+    );
+    let frame = ok(session.execute("return window"));
+    assert!(
+        frame.get("frame-075b-4da1-b6ba-e579c2d3230a").is_some(),
+        "{frame}"
+    );
+    assert_eq!(
+        ok(session.post(
+            "/execute/sync",
+            json!({ "script": "return arguments[0] === window", "args": [frame] })
+        )),
+        true
+    );
+    // The button is 50px down the page, in a frame the tab shows there.
+    let button = element(&ok(session.find("#b")));
+    ok(session.call("POST", &format!("/element/{button}/click"), None));
+    let text = "return document.getElementById('b').textContent";
+    assert_eq!(ok(session.execute(text)), "clicked");
+    ok(session.send_keys("#i", "hi"));
+    assert_eq!(
+        ok(session.execute("return document.getElementById('i').value")),
+        "hi"
+    );
+    ok(session.call("POST", "/frame/parent", None));
+    assert!(here("#top") && !here("#child"));
+    let iframe = element(&ok(session.find("iframe")));
+    ok(session.post(
+        "/frame",
+        json!({ "id": { "element-6066-11e4-a52e-4f735466cecf": iframe } }),
+    ));
+    assert!(here("#child"));
+
+    // To another site, in another renderer: the frame switched to still.
+    ok(session.post("/timeouts", json!({ "implicit": 10000 })));
+    let other = child_server.url_for_host("c.localhost", "/other");
+    ok(session.execute(&format!("location.href = '{other}'")));
+    assert!(here("#other"));
+    assert_eq!(
+        ok(session.execute("return location.hostname")),
+        "c.localhost"
+    );
+    ok(session.post("/frame", json!({ "id": null })));
+    assert!(here("#top"));
+    session.delete();
+}
+
 /// Frames script inserted are documents of their own at once: a reference
 /// to an element of one isn't another's (no such element there, not a
 /// stale reference to one the frame showed).

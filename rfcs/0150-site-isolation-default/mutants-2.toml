@@ -1,0 +1,194 @@
+# RFC 0150, Stage 2: WebDriver's work in a frame whose document is in
+# another renderer: the browser sends each command to the renderer the
+# frame is in, names frames as the driver does on the way back, puts a
+# place in the tab's viewport by asking each frame around, and finds what
+# a pointer is over by asking a renderer while Viz has drawn nothing of a
+# frame.
+# Not here:
+# - a child frame whose renderer crashed is no frame to send to
+#   (`target`'s `!host.crashed`): no test asks WebDriver of a crashed
+#   child frame.
+# - a proxy's token the renderer names is looked up among the asked
+#   renderer's (`node_of_remote(asked.renderer, …)`): it takes a renderer
+#   naming another's proxy, and tokens aren't shared between renderers.
+# - the transforms around an iframe in `paint::remote_frame_box`
+#   (`map_rect(content_box)`): the tests' iframes have none, so the box is
+#   where its offset says.
+# - a command given back for a frame that left its renderer is sent again,
+#   or fails if it may change the page (the automation host's
+#   `webdriver_dropped`): the contents giving it back is tested; no driver
+#   test has a command on its way as the frame goes.
+timeout = 1500
+test = ["sh", "-c", "cargo test -q -p browser && timeout 900 cargo test -q -p shell --test it -- webdriver::frames_ webdriver::elements_are_clicked webdriver::actions_"]
+
+[[mutant]]
+name = "a command for a frame goes to the page's renderer"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let handle = if target.root == self.frame_tree.root_local_token() {
+            self.main_handle()'''
+to = '''        let handle = if target.root == target.root {
+            self.main_handle()'''
+
+[[mutant]]
+name = "a frame below its renderer's top one is named as the top one"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''        frame: (!host.is_local_root()).then(|| host.local_token.to_string()),'''
+to = '''        frame: None,'''
+
+[[mutant]]
+name = "an answer is taken from any renderer"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .is_none_or(|asked| asked.renderer != renderer || asked.root != sender_root)'''
+to = '''            .is_none_or(|_| false)'''
+
+[[mutant]]
+name = "the contents' own ids are the embedder's too"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if request_id >= webdriver_router::OWN_IDS {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "a command whose frame left its renderer isn't given back"
+file = "crates/browser/src/web_contents.rs"
+from = '''            if !main {
+                webdriver_dropped.push(id);
+            }'''
+to = '''            let _ = (main, id, &webdriver_dropped);'''
+
+[[mutant]]
+name = "a click point in a frame stays in the frame's viewport"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''            in_view_center_only: false,
+            ..
+        } => Placed::Point,'''
+to = '''            in_view_center_only: false,
+            ..
+        } => Placed::Nothing,'''
+
+[[mutant]]
+name = "a frame's viewport and a screenshot's rect stay in the frame's viewport"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''        WebDriverCommand::ElementScreenshotRect { .. } | WebDriverCommand::FrameViewport => {
+            Placed::Rect
+        }'''
+to = '''        WebDriverCommand::ElementScreenshotRect { .. } | WebDriverCommand::FrameViewport => {
+            Placed::Nothing
+        }'''
+
+[[mutant]]
+name = "a place isn't moved by where its frame is"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    placing.place.offset(frame.x, frame.y),'''
+to = '''                    placing.place.offset(0.0 * frame.x, 0.0 * frame.y),'''
+
+[[mutant]]
+name = "the tab's window is handed to a frame's renderer as its own"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''            if main.renderer != target.renderer || main.root != target.root {
+                return Err(no_frame("the tab's window"));
+            }'''
+to = '''            let _ = main;'''
+
+[[mutant]]
+name = "the tab's id passes for a frame's"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''            if main || of.renderer != target.renderer || of.root != target.root {'''
+to = '''            if of.renderer != target.renderer || of.root != target.root {'''
+
+[[mutant]]
+name = "a frame of another renderer is handed to a script"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''            if main || of.renderer != target.renderer || of.root != target.root {'''
+to = '''            if main {'''
+
+[[mutant]]
+name = "a frame's renderer's top window is the tab's"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''            if asked.root == tree.root_local_token() {
+                WebDriverValue::Window'''
+to = '''            if asked.root == asked.root {
+                WebDriverValue::Window'''
+
+[[mutant]]
+name = "a renderer names a frame of another's"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''                (host.local_token == local
+                    && host.renderer_id() == asked.renderer
+                    && host.local_root == asked.root)
+                    .then_some(node)'''
+to = '''                (host.local_token == local).then_some(node)'''
+
+[[mutant]]
+name = "an iframe whose document is in another renderer is no frame to switch to"
+file = "crates/renderer/src/render_thread/webdriver_commands.rs"
+from = '''            .and_then(|engine| engine.remote_frame_of_owner(owner))
+            .ok_or_else(no_frame)?;'''
+to = '''            .and_then(|engine| engine.remote_frame_of_owner(owner).filter(|_| false))
+            .ok_or_else(no_frame)?;'''
+
+[[mutant]]
+name = "where a frame is doesn't follow the page's scroll"
+file = "crates/renderer/src/frame_view.rs"
+from = '''        let at = paint::remote_frame_box(fragment, pre, owner)?;
+        let viewport = self.scroll.viewport;
+        Some(at.offset(-viewport.x, -viewport.y))'''
+to = '''        let at = paint::remote_frame_box(fragment, pre, owner)?;
+        Some(at)'''
+
+[[mutant]]
+name = "Switch To Frame answers with a frame reference, not its id"
+file = "crates/shell/src/automation_session.rs"
+from = '''                    WebDriverValue::Frame(id) if switched => Value::String(id),'''
+to = '''                    WebDriverValue::Frame(id) if switched && id.is_empty() => Value::String(id),'''
+
+[[mutant]]
+name = "a frame Viz hasn't drawn isn't asked about where Viz finds another"
+file = "crates/browser/src/input_router.rs"
+from = '''            if (target.ask || behind)'''
+to = '''            if target.ask'''
+
+[[mutant]]
+name = "a frame Viz hasn't drawn isn't asked about where Viz finds nothing"
+file = "crates/browser/src/input_router.rs"
+from = '''        if found.is_none() && behind {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "a frame is asked about though Viz knows it"
+file = "crates/browser/src/input_router.rs"
+from = '''                .and_then(|sink| self.hit_test.transform_to_target(main_sink, sink))
+                .is_none()
+        });'''
+to = '''                .and_then(|sink| self.hit_test.transform_to_target(main_sink, sink))
+                .is_none_or(|_| true)
+        });'''
+
+[[mutant]]
+name = "a frame with no box in view counts as showing"
+file = "crates/browser/src/frame_tree.rs"
+from = '''                        geometry.visible && !geometry.viewport_intersection.is_empty()'''
+to = '''                        geometry.visible || !geometry.viewport_intersection.is_empty()'''
+
+[[mutant]]
+name = "a crashed frame counts as showing"
+file = "crates/browser/src/frame_tree.rs"
+from = '''                node.current.is_local_root()
+                    && !node.current.crashed
+                    && node.child_reported_geometry.is_none_or(|geometry| {'''
+to = '''                node.current.is_local_root()
+                    && node.child_reported_geometry.is_none_or(|geometry| {'''
+
+[[mutant]]
+name = "a window of another renderer's frame isn't told apart from an object"
+file = "crates/dom_js/src/webdriver.rs"
+from = '''            return Kind::RemoteWindow(cx.remote_window_token(window));'''
+to = '''            let _ = window;
+            return Kind::Other;'''
+
+[[mutant]]
+name = "the main frame's window, named by a frame's renderer, is a frame's"
+file = "crates/browser/src/webdriver_router.rs"
+from = '''                if node == tree.root() {
+                    Some(WebDriverValue::Window)'''
+to = '''                if false {
+                    Some(WebDriverValue::Window)'''

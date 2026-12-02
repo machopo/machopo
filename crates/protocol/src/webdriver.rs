@@ -13,8 +13,16 @@
 //! which does, gives its handle.
 //!
 //! The work is done in a frame of the tab: the top-level one, or a child
-//! frame by its id, which the renderer gives (`SwitchToFrame`) and which
-//! stays the frame's as it navigates (Chromium's frame token).
+//! frame by its id. The driver's id of a frame is the browser's (its
+//! `DevToolsFrameToken`, Chromium's frame id), which stays the frame's as
+//! it navigates, into another renderer too: the browser finds the renderer
+//! the frame's document is in now and hands the work to it. What goes
+//! between the browser and that renderer names frames as the renderer
+//! does: the frame its documents hang from (its local root) by no id, one
+//! below by its `LocalFrameToken`, and a child whose document is in
+//! another renderer by its proxy's `RemoteFrameToken`
+//! ([`WebDriverValue::RemoteFrame`]); the browser changes each for the
+//! frame's id on the way.
 
 use base::numerics::saturated_cast;
 use serde::{Deserialize, Serialize};
@@ -46,6 +54,10 @@ pub enum WebDriverValue {
     Window,
     /// A child frame's window (a web frame reference): its frame's id.
     Frame(String),
+    /// From a renderer only: a child frame whose document is in another
+    /// renderer, by the token its proxy has in the one that says so. The
+    /// browser makes a [`WebDriverValue::Frame`] of it.
+    RemoteFrame(String),
 }
 
 /// What the renderer does for WebDriver, in a frame of the tab.
@@ -73,9 +85,10 @@ pub enum WebDriverCommand {
     ElementAttribute { element: String, name: String },
     /// Get Element Property.
     ElementProperty { element: String, name: String },
-    /// Switch To Frame: the id of the child frame `window[index]` is, or of
-    /// the iframe `element`'s; with neither, of the frame itself (`Null`
-    /// for the top-level one), for checking it is still there.
+    /// Switch To Frame: the child frame `window[index]` is, or the iframe
+    /// `element`'s, as a [`WebDriverValue::Frame`] (or `RemoteFrame`); with
+    /// neither, the frame itself (`Window` for the renderer's top one), for
+    /// checking it is still there.
     SwitchToFrame {
         index: Option<u16>,
         element: Option<String>,
@@ -106,6 +119,14 @@ pub enum WebDriverCommand {
     /// page took it (a non-typeable control's value set to it); "unsupported
     /// operation" for a file input (machopo has no files).
     ElementSendKeys { element: String, text: String },
+    /// The browser's own, of the renderer a frame of another's is embedded
+    /// in: `{x, y, width, height}`, where the viewport of the frame its
+    /// proxy `remote` stands for is in this renderer's top one (CSS px),
+    /// laid out now. "Element not interactable" for one with no box. A
+    /// place a frame's renderer gives is in its own viewport; the browser
+    /// moves it by each frame's around it (chromedriver adds up the frames'
+    /// offsets likewise).
+    RemoteFrameViewport { remote: String },
     /// Element Clear: "invalid element state" unless the element is
     /// editable; scrolled into view, "element not interactable" unless its
     /// box is in the viewport then; emptied as WebDriver's "clear a
@@ -262,7 +283,9 @@ impl WebDriverValue {
                 object.insert(WINDOW_KEY.into(), Value::String(window.to_owned()));
                 Value::Object(object)
             }
-            WebDriverValue::Frame(id) => {
+            // A proxy's token is no id of the driver's; the browser has
+            // changed each before a value gets here.
+            WebDriverValue::Frame(id) | WebDriverValue::RemoteFrame(id) => {
                 let mut object = Map::new();
                 object.insert(FRAME_KEY.into(), Value::String(id.clone()));
                 Value::Object(object)
