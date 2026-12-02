@@ -55,6 +55,11 @@ pub struct Frame {
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Real-time cadence for advancing pending surface activation deadlines in
+/// headless mode (matching `VizCompositorThread`'s 60 Hz `BeginFrame` tick so
+/// deadlines neither burn in 0 ms virtual loops nor stall forever).
+const DEADLINE_TICK_INTERVAL: Duration = Duration::from_micros(16_667);
+
 /// What the headless loop waits on: frames for Viz, and messages from the
 /// renderer. They come on two channels; forwarding both into one keeps
 /// their order and lets one `recv` wait for either.
@@ -468,6 +473,8 @@ fn drive(
     // other renderers the input scrolled in or resized converge too.
     let mut post_input_state_asked: Option<u64> = None;
     let mut post_input_synced = false;
+    let mut pending_deadline_at: Option<Instant> = None;
+    let mut last_event = Instant::now();
     let result = loop {
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
@@ -479,6 +486,30 @@ fn drive(
                 "reftest-wait was still on after {} s",
                 reftest_wait_timeout.as_secs_f32()
             ));
+        }
+        if let Some(tick_at) = pending_deadline_at {
+            let now = Instant::now();
+            if now >= tick_at {
+                let activated = display.tick_deadlines();
+                let root_sink = web_contents.frame_sink_id();
+                apply_headless_activated(
+                    activated,
+                    root_sink,
+                    &clients,
+                    &mut first_frames,
+                    &mut display,
+                    |regions| web_contents.set_hit_test_regions(regions),
+                    &mut frames_drawn,
+                    &first_copy,
+                    &mut drawn_token,
+                    &mut drawn_tokens,
+                    &mut first_drawn_after,
+                    started,
+                );
+                pending_deadline_at = display
+                    .has_pending_surfaces()
+                    .then(|| now.checked_add(DEADLINE_TICK_INTERVAL).unwrap_or(now));
+            }
         }
         // Loaded and drawn, unless a newer navigation has started since.
         if let (Some((navigation_id, loaded)), Some(drawn)) = (loaded, drawn_token)
@@ -540,13 +571,29 @@ fn drive(
                 }
             }
         }
-        let wait = [deadline, reftest_waiting.map(|(_, d)| d)]
-            .into_iter()
-            .flatten()
-            .fold(FRAME_TIMEOUT, |wait, d| {
-                wait.min(d.saturating_duration_since(Instant::now()))
+        if display.has_pending_surfaces() {
+            pending_deadline_at.get_or_insert_with(|| {
+                let now = Instant::now();
+                now.checked_add(DEADLINE_TICK_INTERVAL).unwrap_or(now)
             });
+        } else {
+            pending_deadline_at = None;
+        }
+        let frame_wait = FRAME_TIMEOUT.saturating_sub(last_event.elapsed());
+        let wait = [
+            deadline,
+            reftest_waiting.map(|(_, d)| d),
+            pending_deadline_at,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(frame_wait, |wait, d| {
+            wait.min(d.saturating_duration_since(Instant::now()))
+        });
         let event = events.recv_timeout(wait);
+        if event.is_ok() {
+            last_event = Instant::now();
+        }
         if let Ok(Event::Viz(VizMsg::FrameSink(sink, msg))) = &event {
             begin_frames.did_receive(*sink, msg);
         }
@@ -563,45 +610,22 @@ fn drive(
                     frame,
                 },
             ))) => {
-                let token = frame.metadata.frame_token;
                 let activated = display.submit_compositor_frame(sink, local_surface_id, frame);
-                for item in &activated {
-                    if let Some(client) = clients.get(&item.sink) {
-                        if first_frames.insert(item.sink) {
-                            client.on_first_frame();
-                        }
-                        client.on_frame_token(item.frame_token);
-                    }
-                }
-                if frames_drawn == 0 && sink == web_contents.frame_sink_id() && display.needs_draw()
-                {
-                    let into = first_copy.clone();
-                    display.request_copy_of_output(CopyOutputRequest::new(move |result| {
-                        *into.lock().unwrap_or_else(|e| e.into_inner()) = result;
-                    }));
-                }
-                if sink == web_contents.frame_sink_id() {
-                    if display.needs_draw() && display.draw_and_swap() {
-                        if let Some(regions) = display.hit_test_regions() {
-                            web_contents.set_hit_test_regions(Arc::clone(regions));
-                        }
-                        drawn_token = Some(token);
-                        drawn_tokens.push(token);
-                        first_drawn_after.get_or_insert_with(|| started.elapsed());
-                        // A count for tests: wrapping only miscounts.
-                        frames_drawn = usize::wrapping_add(frames_drawn, 1);
-                    }
-                } else if display.needs_draw() {
-                    // Draw embedded child updates so `Display` keeps
-                    // multi-level embedded sets (`A -> B -> C`) and hit-test
-                    // snapshots current without disturbing main-frame
-                    // `drawn_token` counts.
-                    if display.draw_and_swap()
-                        && let Some(regions) = display.hit_test_regions()
-                    {
-                        web_contents.set_hit_test_regions(Arc::clone(regions));
-                    }
-                }
+                let root_sink = web_contents.frame_sink_id();
+                apply_headless_activated(
+                    activated,
+                    root_sink,
+                    &clients,
+                    &mut first_frames,
+                    &mut display,
+                    |regions| web_contents.set_hit_test_regions(regions),
+                    &mut frames_drawn,
+                    &first_copy,
+                    &mut drawn_token,
+                    &mut drawn_tokens,
+                    &mut first_drawn_after,
+                    started,
+                );
             }
             Ok(Event::Viz(VizMsg::FrameSink(
                 sink,
@@ -642,27 +666,43 @@ fn drive(
                 begin_frames.remove_client(sink);
                 clients.remove(&sink);
                 first_frames.remove(&sink);
-                for item in display.remove_frame_sink(sink) {
-                    if let Some(client) = clients.get(&item.sink) {
-                        if first_frames.insert(item.sink) {
-                            client.on_first_frame();
-                        }
-                        client.on_frame_token(item.frame_token);
-                    }
-                }
+                let activated = display.remove_frame_sink(sink);
+                let root_sink = web_contents.frame_sink_id();
+                apply_headless_activated(
+                    activated,
+                    root_sink,
+                    &clients,
+                    &mut first_frames,
+                    &mut display,
+                    |regions| web_contents.set_hit_test_regions(regions),
+                    &mut frames_drawn,
+                    &first_copy,
+                    &mut drawn_token,
+                    &mut drawn_tokens,
+                    &mut first_drawn_after,
+                    started,
+                );
             }
             Ok(Event::Viz(VizMsg::RegisterFrameSinkHierarchy { parent, child })) => {
                 display.register_frame_sink_hierarchy(parent, child);
             }
             Ok(Event::Viz(VizMsg::UnregisterFrameSinkHierarchy { parent, child })) => {
-                for item in display.unregister_frame_sink_hierarchy(parent, child) {
-                    if let Some(client) = clients.get(&item.sink) {
-                        if first_frames.insert(item.sink) {
-                            client.on_first_frame();
-                        }
-                        client.on_frame_token(item.frame_token);
-                    }
-                }
+                let activated = display.unregister_frame_sink_hierarchy(parent, child);
+                let root_sink = web_contents.frame_sink_id();
+                apply_headless_activated(
+                    activated,
+                    root_sink,
+                    &clients,
+                    &mut first_frames,
+                    &mut display,
+                    |regions| web_contents.set_hit_test_regions(regions),
+                    &mut frames_drawn,
+                    &first_copy,
+                    &mut drawn_token,
+                    &mut drawn_tokens,
+                    &mut first_drawn_after,
+                    started,
+                );
             }
             Ok(Event::Viz(VizMsg::Display(_))) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),
@@ -780,6 +820,13 @@ fn drive(
             // A wait for `reftest-wait` ends at the top of the loop, once
             // its time is up.
             Err(e) if e.is_timeout() && reftest_waiting.is_some() => {}
+            // Real-time 16.67 ms activation deadline tick while a surface waits
+            // on dependencies: return to the top of the loop to tick deadlines
+            // unless overall inactivity has hit `FRAME_TIMEOUT`.
+            Err(e)
+                if e.is_timeout()
+                    && pending_deadline_at.is_some()
+                    && last_event.elapsed() < FRAME_TIMEOUT => {}
             Err(e) => {
                 break Err(format!(
                     "the page didn't finish loading and drawing: {e} (loaded: {loaded:?}, drawn: {drawn_token:?})"
@@ -843,6 +890,58 @@ fn drive(
     Ok((frame, results))
 }
 
+/// Delivers surface-activation callbacks, draws when `display.needs_draw()`,
+/// and advances `drawn_token` strictly when the main root sink activated.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows headless loop bookkeeping directly without extra allocation"
+)]
+fn apply_headless_activated<R: viz::DirectRenderer>(
+    activated: Vec<viz::ActivatedSurface>,
+    root_sink: protocol::viz::FrameSinkId,
+    clients: &HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+    first_frames: &mut std::collections::HashSet<protocol::viz::FrameSinkId>,
+    display: &mut Display<R>,
+    mut set_hit_test: impl FnMut(Arc<[protocol::viz::AggregatedHitTestRegion]>),
+    frames_drawn: &mut usize,
+    first_copy: &Arc<Mutex<Option<protocol::viz::CopyOutputResult>>>,
+    drawn_token: &mut Option<u64>,
+    drawn_tokens: &mut Vec<u64>,
+    first_drawn_after: &mut Option<Duration>,
+    started: Instant,
+) {
+    let mut root_activated_token = None;
+    for item in activated {
+        if item.sink == root_sink {
+            root_activated_token = Some(item.frame_token);
+        }
+        if let Some(client) = clients.get(&item.sink) {
+            if first_frames.insert(item.sink) {
+                client.on_first_frame();
+            }
+            client.on_frame_token(item.frame_token);
+        }
+    }
+    if *frames_drawn == 0 && root_activated_token.is_some() && display.needs_draw() {
+        let into = first_copy.clone();
+        display.request_copy_of_output(CopyOutputRequest::new(move |result| {
+            *into.lock().unwrap_or_else(|e| e.into_inner()) = result;
+        }));
+    }
+    if display.needs_draw() && display.draw_and_swap() {
+        if let Some(regions) = display.hit_test_regions() {
+            set_hit_test(Arc::clone(regions));
+        }
+        if let Some(token) = root_activated_token {
+            *drawn_token = Some(token);
+            drawn_tokens.push(token);
+            first_drawn_after.get_or_insert_with(|| started.elapsed());
+            // A count for tests: wrapping only miscounts.
+            *frames_drawn = usize::wrapping_add(*frames_drawn, 1);
+        }
+    }
+}
+
 /// Writes premultiplied RGBA8 as a (straight-alpha) PNG.
 pub fn write_png(path: &Path, size: Size, premul: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     encode_png(BufWriter::new(File::create(path)?), size, premul)
@@ -885,4 +984,238 @@ pub fn encode_png(
 )]
 fn transparent_len(size: Size) -> usize {
     size.width as usize * size.height as usize * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gfx::{Color, RectF};
+    use protocol::viz::{
+        BeginFrameObserver, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass,
+        CopyOutputResult, DrawQuad, EmbedToken, FrameSinkId, LocalSurfaceId, Material,
+        RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
+    };
+
+    struct CopyingRenderer {
+        draws: usize,
+    }
+
+    impl viz::DirectRenderer for CopyingRenderer {
+        fn resize(&mut self, _: Size) {}
+        fn draw_frame(&mut self, _: &viz::AggregatedFrame<'_>) {
+            self.draws = self.draws.saturating_add(1);
+        }
+        fn draw_frame_and_copy(
+            &mut self,
+            frame: &viz::AggregatedFrame<'_>,
+        ) -> Result<CopyOutputResult, viz::CopyFailure> {
+            self.draws = self.draws.saturating_add(1);
+            Ok(CopyOutputResult {
+                size: Size::new(1, 1),
+                pixels: frame.background_color.premultiplied().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn apply_headless_activated_tracks_root_activation_and_skips_pending() {
+        let root = FrameSinkId {
+            client_id: 1,
+            sink_id: 1,
+        };
+        let child = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let lsid = |seq: u32, tok: u8| LocalSurfaceId {
+            parent_sequence_number: seq,
+            child_sequence_number: 0,
+            embed_token: EmbedToken([tok; 16]),
+        };
+        let child_v1 = SurfaceId {
+            frame_sink_id: child,
+            local_surface_id: lsid(1, 0x22),
+        };
+        let make_frame =
+            |token: u64, dep: Option<SurfaceId>, deadline: u32, embed: Option<SurfaceId>| {
+                let rect = RectF::new(0.0, 0.0, 4.0, 4.0);
+                let quads = embed
+                    .map(|sid| {
+                        vec![DrawQuad {
+                            rect,
+                            shared_quad_state: 0,
+                            material: Material::Surface {
+                                surface_range: SurfaceRange::single(sid),
+                                default_background_color: Color::WHITE,
+                            },
+                        }]
+                    })
+                    .unwrap_or_default();
+                CompositorFrame {
+                    metadata: CompositorFrameMetadata {
+                        device_scale_factor: 1.0,
+                        frame_token: token,
+                        root_background_color: Color::rgb(10, 20, 30),
+                        activation_dependencies: dep.into_iter().collect(),
+                        deadline_in_frames: deadline,
+                        ..Default::default()
+                    },
+                    resource_list: Vec::new(),
+                    render_pass_list: vec![CompositorRenderPass {
+                        filters: Vec::new(),
+                        id: RenderPassId(1),
+                        output_rect: rect,
+                        damage_rect: rect,
+                        shared_quad_state_list: vec![SharedQuadState::default()],
+                        quad_list: quads,
+                    }],
+                    hit_test: None,
+                }
+            };
+
+        let mut display = Display::new(CopyingRenderer { draws: 0 }, root);
+        display.add_frame_sink(child);
+        display.register_frame_sink_hierarchy(root, child);
+
+        let root_tokens = Arc::new(Mutex::new(Vec::new()));
+        let child_tokens = Arc::new(Mutex::new(Vec::new()));
+        let root_first = Arc::new(Mutex::new(0_usize));
+        let rt = Arc::clone(&root_tokens);
+        let ct = Arc::clone(&child_tokens);
+        let rf = Arc::clone(&root_first);
+        let clients = HashMap::from([
+            (
+                root,
+                BeginFrameObserver::new(|_| {})
+                    .with_first_frame(move || *rf.lock().unwrap() += 1)
+                    .with_frame_token(move |t| rt.lock().unwrap().push(t)),
+            ),
+            (
+                child,
+                BeginFrameObserver::new(|_| {})
+                    .with_frame_token(move |t| ct.lock().unwrap().push(t)),
+            ),
+        ]);
+        let mut first_frames = std::collections::HashSet::new();
+        let mut frames_drawn = 0;
+        let first_copy = Arc::new(Mutex::new(None));
+        let mut drawn_token = None;
+        let mut drawn_tokens = Vec::new();
+        let mut first_drawn_after = None;
+        let started = Instant::now();
+
+        // 1. Root submits pending frame waiting on child_v1: even if display is
+        //    marked needs_draw, must NOT advance drawn_token, queue first_copy,
+        //    or fire callbacks before root activation.
+        let act = display.submit_compositor_frame(
+            root,
+            lsid(1, 0x11),
+            make_frame(10, Some(child_v1), 4, Some(child_v1)),
+        );
+        display.set_needs_draw();
+        let premature_copy = Arc::new(Mutex::new(None));
+        apply_headless_activated(
+            act,
+            root,
+            &clients,
+            &mut first_frames,
+            &mut display,
+            |_| {},
+            &mut frames_drawn,
+            &premature_copy,
+            &mut drawn_token,
+            &mut drawn_tokens,
+            &mut first_drawn_after,
+            started,
+        );
+        assert_eq!(drawn_token, None);
+        assert_eq!(frames_drawn, 0);
+        assert!(root_tokens.lock().unwrap().is_empty());
+        assert_eq!(*root_first.lock().unwrap(), 0);
+        assert!(premature_copy.lock().unwrap().is_none());
+
+        // 2. Child submits child_v1: cascades root activation, draws once, captures first_copy, advances drawn_token.
+        let act =
+            display.submit_compositor_frame(child, lsid(1, 0x22), make_frame(20, None, 0, None));
+        apply_headless_activated(
+            act,
+            root,
+            &clients,
+            &mut first_frames,
+            &mut display,
+            |_| {},
+            &mut frames_drawn,
+            &first_copy,
+            &mut drawn_token,
+            &mut drawn_tokens,
+            &mut first_drawn_after,
+            started,
+        );
+        assert!(
+            premature_copy.lock().unwrap().is_none(),
+            "first_copy must not have been queued before root activated"
+        );
+        assert_eq!(drawn_token, Some(10));
+        assert_eq!(drawn_tokens, vec![10]);
+        assert_eq!(frames_drawn, 1);
+        assert_eq!(*root_tokens.lock().unwrap(), vec![10]);
+        assert_eq!(*child_tokens.lock().unwrap(), vec![20]);
+        assert_eq!(*root_first.lock().unwrap(), 1);
+        assert!(first_copy.lock().unwrap().is_some());
+
+        // 3. Child submits an independent update (token 21): draws updated output, does NOT touch root drawn_token.
+        let act =
+            display.submit_compositor_frame(child, lsid(1, 0x22), make_frame(21, None, 0, None));
+        apply_headless_activated(
+            act,
+            root,
+            &clients,
+            &mut first_frames,
+            &mut display,
+            |_| {},
+            &mut frames_drawn,
+            &first_copy,
+            &mut drawn_token,
+            &mut drawn_tokens,
+            &mut first_drawn_after,
+            started,
+        );
+        assert_eq!(display.renderer().draws, 2);
+        assert_eq!(drawn_token, Some(10));
+        assert_eq!(frames_drawn, 1);
+        assert_eq!(*child_tokens.lock().unwrap(), vec![20, 21]);
+
+        // 4. Root submits pending frame (token 11, deadline 2) on missing child_v2: ticks twice -> activates & updates drawn_token.
+        let child_v2 = SurfaceId {
+            frame_sink_id: child,
+            local_surface_id: lsid(2, 0x22),
+        };
+        let act = display.submit_compositor_frame(
+            root,
+            lsid(2, 0x11),
+            make_frame(11, Some(child_v2), 2, Some(child_v2)),
+        );
+        assert!(act.is_empty());
+        assert!(display.tick_deadlines().is_empty());
+        let expired = display.tick_deadlines();
+        apply_headless_activated(
+            expired,
+            root,
+            &clients,
+            &mut first_frames,
+            &mut display,
+            |_| {},
+            &mut frames_drawn,
+            &first_copy,
+            &mut drawn_token,
+            &mut drawn_tokens,
+            &mut first_drawn_after,
+            started,
+        );
+        assert_eq!(drawn_token, Some(11));
+        assert_eq!(drawn_tokens, vec![10, 11]);
+        assert_eq!(frames_drawn, 2);
+        assert_eq!(*root_tokens.lock().unwrap(), vec![10, 11]);
+        assert_eq!(*root_first.lock().unwrap(), 1);
+    }
 }

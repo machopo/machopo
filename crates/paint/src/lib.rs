@@ -236,6 +236,9 @@ pub struct PaintArtifact {
     pub items: Vec<DisplayItem>,
     pub chunks: Vec<PaintChunk>,
     pub hit_test: HitTestData,
+    /// Document canvas background color resolved from the root element or
+    /// `<body>` (CSS Backgrounds §2.11.2), or `None` when transparent/absent.
+    pub canvas_background: Option<Color>,
     /// Device pixels per CSS px: the grid the edges were snapped to.
     pub device_scale_factor: f32,
     pub id: PaintId,
@@ -259,6 +262,7 @@ impl Default for PaintArtifact {
             items: Vec::new(),
             chunks: Vec::new(),
             hit_test: HitTestData::default(),
+            canvas_background: None,
             device_scale_factor: 1.0,
             id: PaintId::next(),
             cached: None,
@@ -1783,7 +1787,7 @@ fn paint_with(
         glyph_positions: Vec::new(),
     };
 
-    painter.document(layout_view, document_size, PropertyTreeState::ROOT);
+    painter.document(layout_view, document_size, PropertyTreeState::ROOT, true);
     tracing::debug!(
         painted = painter.painted,
         cached = painter.walked.saturating_sub(painter.painted),
@@ -1846,6 +1850,7 @@ impl Painter<'_> {
         layout_view: &Arc<BoxFragment>,
         document_size: SizeF,
         state: PropertyTreeState,
+        is_root: bool,
     ) {
         let root = layout_view
             .children
@@ -1866,6 +1871,11 @@ impl Painter<'_> {
                     || root.style.has_background_image()
             })
             .or(body.filter(|_| !contained));
+        if is_root {
+            self.artifact.canvas_background = canvas_source
+                .map(|source| source.style.resolve(source.style.background_color))
+                .filter(|color| color.a != 0);
+        }
         // A child frame's document has its own canvas, inside a document
         // whose canvas has been painted.
         let outer = self.skip_background;
@@ -2757,7 +2767,7 @@ impl Painter<'_> {
                 scroll,
                 frame.root_in_blocking_wheel(),
             );
-            self.document(&frame.layout_view, frame.document_size, frame.state);
+            self.document(&frame.layout_view, frame.document_size, frame.state, false);
             self.hit_testable = outer;
         } else if visible
             && let Some(node) = fragment.node

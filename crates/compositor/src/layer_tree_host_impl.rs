@@ -8,8 +8,8 @@ use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
     FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
-    MAX_HIT_TEST_REGIONS, Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState,
-    SurfaceId, SurfaceRange, TransferableResource,
+    MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, MAX_HIT_TEST_REGIONS, Material,
+    RenderPassId, ResourceFormat, ResourceId, SharedQuadState, SurfaceId, TransferableResource,
 };
 use raster::PlaybackParams;
 
@@ -44,6 +44,7 @@ pub(crate) struct CommitState {
     pub viewport_intersection: Option<RectF>,
     pub device_scale_factor: f32,
     pub background_color: Color,
+    pub gutter_color: Color,
     pub local_surface_id: LocalSurfaceId,
     /// Which document the layers show.
     pub document_id: DocumentId,
@@ -473,6 +474,7 @@ struct LayerTreeImpl {
     viewport_intersection: Option<RectF>,
     device_scale_factor: f32,
     background_color: Color,
+    gutter_color: Color,
     local_surface_id: LocalSurfaceId,
     document_id: DocumentId,
     viewport_scroll_node: Option<ScrollNode>,
@@ -761,6 +763,7 @@ impl LayerTreeHostImpl {
             viewport_intersection: state.viewport_intersection,
             device_scale_factor: state.device_scale_factor,
             background_color: state.background_color,
+            gutter_color: state.gutter_color,
             local_surface_id: state.local_surface_id,
             document_id: state.document_id,
             viewport_scroll_node: state.viewport_scroll_node,
@@ -800,6 +803,7 @@ impl LayerTreeHostImpl {
             && previous.viewport_intersection == state.viewport_intersection
             && previous.device_scale_factor == state.device_scale_factor
             && previous.background_color == state.background_color
+            && previous.gutter_color == state.gutter_color
             && previous.property_trees == state.property_trees
             && previous.layers.len() == layers.len()
             && previous.layers.iter().zip(layers).all(|(was, is)| {
@@ -1716,7 +1720,11 @@ impl LayerTreeHostImpl {
             &mut passes,
             &mut resources,
         );
-        let PassQuads { quads, states } = root;
+        let PassQuads {
+            quads,
+            states,
+            activation,
+        } = root;
         let hit_test = Self::build_hit_test_data(tree, viewport, scroll, &offsets);
         // What changed since the last frame drawn, where it is drawn now;
         // everything if anything moved.
@@ -1746,12 +1754,15 @@ impl LayerTreeHostImpl {
         });
         fit_to_limits(&mut passes);
         let token = self.frame_tokens.get_next();
+        let (activation_dependencies, deadline_in_frames) = activation.into_metadata();
         let frame = CompositorFrame {
             metadata: CompositorFrameMetadata {
                 device_scale_factor: tree.device_scale_factor,
                 frame_token: token,
                 root_background_color: tree.background_color,
-                ..Default::default()
+                gutter_color: tree.gutter_color,
+                activation_dependencies,
+                deadline_in_frames,
             },
             resource_list: resources,
             render_pass_list: passes,
@@ -1873,7 +1884,7 @@ impl LayerTreeHostImpl {
                 flags = flags.union(HitTestFlags::ASK);
             }
             regions.push(HitTestRegion {
-                surface_range: surface_range_for(surface.surface_id, surface.fallback_surface_id),
+                surface_range: surface.surface_range,
                 flags,
                 rect,
                 transform: to_surface,
@@ -1887,21 +1898,6 @@ impl LayerTreeHostImpl {
             })
         })
     }
-}
-
-/// Builds a [`SurfaceRange`] from a layer's target `surface_id` and optional
-/// explicit cross-sink `fallback`, defaulting to same-token fallback down to
-/// sequence 0 when `fallback` is `None`.
-fn surface_range_for(surface_id: SurfaceId, fallback: Option<SurfaceId>) -> SurfaceRange {
-    let start = fallback.or(Some(SurfaceId {
-        frame_sink_id: surface_id.frame_sink_id,
-        local_surface_id: LocalSurfaceId {
-            parent_sequence_number: 0,
-            child_sequence_number: 0,
-            embed_token: surface_id.local_surface_id.embed_token,
-        },
-    }));
-    SurfaceRange::new(start, surface_id)
 }
 
 /// A group of what a frame draws into one pass: the root's, or an effect's
@@ -2066,10 +2062,61 @@ struct Drawing<'a> {
     groups: Vec<Group>,
 }
 
-/// A pass's quads (front to back) and their states.
+/// Activation dependencies and deadline collected from drawn [`SurfaceLayer`]s.
+#[derive(Default)]
+struct ActivationSync {
+    dependencies: Vec<SurfaceId>,
+    deadline_in_frames: Option<u32>,
+}
+
+impl ActivationSync {
+    fn record(&mut self, surface_id: SurfaceId, deadline_in_frames: Option<u32>) {
+        let Some(frames) = deadline_in_frames.filter(|&frames| frames > 0) else {
+            return;
+        };
+        let clamped = frames.min(MAX_ACTIVATION_DEADLINE_IN_FRAMES);
+        if !self.dependencies.contains(&surface_id)
+            && self.dependencies.len() < MAX_ACTIVATION_DEPENDENCIES
+        {
+            self.dependencies.push(surface_id);
+        }
+        self.deadline_in_frames = Some(
+            self.deadline_in_frames
+                .map_or(clamped, |prev| prev.min(clamped)),
+        );
+    }
+
+    fn merge(&mut self, other: Self) {
+        for dep in other.dependencies {
+            if !self.dependencies.contains(&dep)
+                && self.dependencies.len() < MAX_ACTIVATION_DEPENDENCIES
+            {
+                self.dependencies.push(dep);
+            }
+        }
+        if let Some(frames) = other.deadline_in_frames {
+            self.deadline_in_frames = Some(
+                self.deadline_in_frames
+                    .map_or(frames, |prev| prev.min(frames)),
+            );
+        }
+    }
+
+    fn into_metadata(self) -> (Vec<SurfaceId>, u32) {
+        if self.dependencies.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            (self.dependencies, self.deadline_in_frames.unwrap_or(0))
+        }
+    }
+}
+
+/// A pass's quads (front to back), their states, and activation dependencies
+/// collected from drawn surface quads in the pass.
 struct PassQuads {
     quads: Vec<DrawQuad>,
     states: Vec<SharedQuadState>,
+    activation: ActivationSync,
 }
 
 impl Default for PassQuads {
@@ -2077,6 +2124,7 @@ impl Default for PassQuads {
         Self {
             quads: Vec::new(),
             states: vec![SharedQuadState::default()],
+            activation: ActivationSync::default(),
         }
     }
 }
@@ -2486,14 +2534,13 @@ impl Drawing<'_> {
                     return None;
                 }
                 out.states.push(state(rect));
+                out.activation
+                    .record(layer.surface_range.end, layer.deadline_in_frames);
                 quads.push(DrawQuad {
                     rect,
                     shared_quad_state: index,
                     material: Material::Surface {
-                        surface_range: surface_range_for(
-                            layer.surface_id,
-                            layer.fallback_surface_id,
-                        ),
+                        surface_range: layer.surface_range,
                         default_background_color: layer.background_color,
                     },
                 });
@@ -2637,6 +2684,7 @@ impl Drawing<'_> {
             shared_quad_state: index,
             material: Material::RenderPass { render_pass_id: id },
         });
+        out.activation.merge(drawn.activation);
         Some((map_rect(&to_target, rect), clip_rect))
     }
 }
@@ -4833,8 +4881,8 @@ mod tests {
         let surface = SurfaceLayer {
             id: LayerId(2),
             bounds: SizeF::new(100.0, 100.0),
-            surface_id,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(surface_id),
+            deadline_in_frames: None,
             background_color: Color::WHITE,
             properties: Default::default(),
             hit_testable: true,
@@ -4896,8 +4944,8 @@ mod tests {
         let layer = SurfaceLayer {
             id: LayerId(2),
             bounds: SizeF::new(100.0, 30.0),
-            surface_id,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(surface_id),
+            deadline_in_frames: None,
             background_color: Color::WHITE,
             properties: LayerProperties {
                 origin: gfx::PointF::new(0.0, 20.0),
@@ -4923,7 +4971,7 @@ mod tests {
         assert_eq!(
             quads[0].material,
             Material::Surface {
-                surface_range: super::surface_range_for(surface_id, None),
+                surface_range: protocol::viz::SurfaceRange::single(surface_id),
                 default_background_color: Color::WHITE
             }
         );
@@ -4975,8 +5023,8 @@ mod tests {
         let surface = SurfaceLayer {
             id: LayerId(2),
             bounds: SizeF::new(80.0, 30.0),
-            surface_id,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(surface_id),
+            deadline_in_frames: None,
             background_color: Color::WHITE,
             properties: LayerProperties {
                 origin: gfx::PointF::new(10.0, 20.0),
@@ -5046,8 +5094,8 @@ mod tests {
         let make_surface = |surface_id| SurfaceLayer {
             id: LayerId(2),
             bounds: SizeF::new(40.0, 30.0),
-            surface_id,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(surface_id),
+            deadline_in_frames: None,
             background_color: Color::TRANSPARENT,
             properties: LayerProperties {
                 origin: gfx::PointF::new(10.0, 50.0),
@@ -6728,8 +6776,8 @@ mod tests {
         let zero_layer = SurfaceLayer {
             id: LayerId(2),
             bounds: SizeF::new(50.0, 40.0),
-            surface_id: zero_opacity_sid,
-            fallback_surface_id: Some(fallback_sid),
+            surface_range: protocol::viz::SurfaceRange::new(Some(fallback_sid), zero_opacity_sid),
+            deadline_in_frames: None,
             background_color: Color::TRANSPARENT,
             properties: LayerProperties {
                 origin: PointF::new(10.0, 20.0),
@@ -6742,8 +6790,8 @@ mod tests {
         let non_hittable_layer = SurfaceLayer {
             id: LayerId(3),
             bounds: SizeF::new(50.0, 40.0),
-            surface_id: non_hittable_sid,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(non_hittable_sid),
+            deadline_in_frames: None,
             background_color: Color::TRANSPARENT,
             properties: Default::default(),
             hit_testable: false,
@@ -6752,8 +6800,8 @@ mod tests {
         let singular_layer = SurfaceLayer {
             id: LayerId(4),
             bounds: SizeF::new(50.0, 40.0),
-            surface_id: singular_sid,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(singular_sid),
+            deadline_in_frames: None,
             background_color: Color::TRANSPARENT,
             properties: LayerProperties {
                 transform: singular_tx,
@@ -6765,8 +6813,8 @@ mod tests {
         let top_layer = SurfaceLayer {
             id: LayerId(5),
             bounds: SizeF::new(30.0, 20.0),
-            surface_id: top_ask_sid,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(top_ask_sid),
+            deadline_in_frames: None,
             background_color: Color::TRANSPARENT,
             properties: LayerProperties {
                 origin: PointF::new(5.0, 15.0),
@@ -6882,8 +6930,8 @@ mod tests {
         let surface = SurfaceLayer {
             id: LayerId(2),
             bounds: SizeF::new(100.0, 100.0),
-            surface_id: sid,
-            fallback_surface_id: None,
+            surface_range: protocol::viz::SurfaceRange::single(sid),
+            deadline_in_frames: None,
             background_color: Color::TRANSPARENT,
             properties: LayerProperties {
                 transform: scroll_tx,
@@ -6931,5 +6979,172 @@ mod tests {
             .unwrap()
             .map_point(PointF::new(50.0, 20.0));
         assert!(!region.rect.contains(clipped_pt));
+    }
+
+    #[test]
+    fn surface_layer_collects_visible_activation_dependencies_and_gutter_color() {
+        use gfx::PointF;
+        use protocol::viz::{
+            DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, EmbedToken, FrameSinkId,
+            MAX_ACTIVATION_DEADLINE_IN_FRAMES, SurfaceId, SurfaceRange,
+        };
+
+        use crate::{
+            EffectNode, EffectNodeId, Layer, RenderSurfaceReason, SurfaceLayer, TransformNodeId,
+        };
+
+        let make_sid = |client_id, seq, tok| SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: seq,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([tok; 16]),
+            },
+        };
+        let visible_sid = make_sid(2, 2, 0x11);
+        let pass_sid = make_sid(3, 2, 0x22);
+        let zero_opacity_sid = make_sid(4, 2, 0x33);
+        let offscreen_sid = make_sid(5, 2, 0x44);
+        let zero_deadline_sid = make_sid(6, 2, 0x55);
+
+        let mut trees = PropertyTrees::default();
+        let zero_effect = EffectNodeId(trees.effect.len());
+        trees.effect.push(EffectNode {
+            parent: Some(EffectNodeId(0)),
+            transform: TransformNodeId(0),
+            clip: ClipNodeId(0),
+            opacity: 0.0,
+            filter: None,
+            render_surface_reason: None,
+        });
+        let pass_effect = EffectNodeId(trees.effect.len());
+        trees.effect.push(EffectNode {
+            parent: Some(EffectNodeId(0)),
+            transform: TransformNodeId(0),
+            clip: ClipNodeId(0),
+            opacity: 0.5,
+            filter: None,
+            render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
+        });
+
+        let (mut host, frames) = host();
+        let dark = Color::rgb(30, 30, 30);
+        host.set_gutter_color(dark);
+        host.set_layers(
+            [
+                Layer::from(SurfaceLayer {
+                    id: LayerId(1),
+                    bounds: SizeF::new(50.0, 50.0),
+                    surface_range: SurfaceRange::new(Some(make_sid(2, 1, 0x11)), visible_sid),
+                    deadline_in_frames: Some(DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES),
+                    background_color: Color::WHITE,
+                    properties: Default::default(),
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+                Layer::from(SurfaceLayer {
+                    id: LayerId(2),
+                    bounds: SizeF::new(40.0, 40.0),
+                    surface_range: SurfaceRange::single(pass_sid),
+                    deadline_in_frames: Some(99),
+                    background_color: Color::TRANSPARENT,
+                    properties: LayerProperties {
+                        origin: PointF::new(60.0, 0.0),
+                        effect: pass_effect,
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+                Layer::from(SurfaceLayer {
+                    id: LayerId(3),
+                    bounds: SizeF::new(40.0, 40.0),
+                    surface_range: SurfaceRange::single(zero_opacity_sid),
+                    deadline_in_frames: Some(DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES),
+                    background_color: Color::TRANSPARENT,
+                    properties: LayerProperties {
+                        effect: zero_effect,
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+                Layer::from(SurfaceLayer {
+                    id: LayerId(4),
+                    bounds: SizeF::new(40.0, 40.0),
+                    surface_range: SurfaceRange::single(offscreen_sid),
+                    deadline_in_frames: Some(DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES),
+                    background_color: Color::TRANSPARENT,
+                    properties: LayerProperties {
+                        origin: PointF::new(500.0, 500.0),
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+                Layer::from(SurfaceLayer {
+                    id: LayerId(5),
+                    bounds: SizeF::new(40.0, 40.0),
+                    surface_range: SurfaceRange::single(zero_deadline_sid),
+                    deadline_in_frames: Some(0),
+                    background_color: Color::TRANSPARENT,
+                    properties: LayerProperties {
+                        origin: PointF::new(0.0, 60.0),
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+            ],
+            trees,
+        );
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
+        host.composite();
+
+        {
+            let guard = frames.lock().unwrap();
+            let frame = guard.last().unwrap();
+            assert_eq!(frame.metadata.gutter_color, dark);
+            // Only drawn layers with deadline > 0 are collected (both root and offscreen pass).
+            assert_eq!(frame.metadata.activation_dependencies.len(), 2);
+            assert!(
+                frame
+                    .metadata
+                    .activation_dependencies
+                    .contains(&visible_sid)
+            );
+            assert!(frame.metadata.activation_dependencies.contains(&pass_sid));
+            // Min of (4, clamp(99) = 16) is 4.
+            assert_eq!(
+                frame.metadata.deadline_in_frames,
+                DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES
+            );
+        }
+
+        // Single drawn surface with oversized deadline clamps to MAX_ACTIVATION_DEADLINE_IN_FRAMES.
+        host.set_layers(
+            [Layer::from(SurfaceLayer {
+                id: LayerId(10),
+                bounds: SizeF::new(50.0, 50.0),
+                surface_range: SurfaceRange::single(visible_sid),
+                deadline_in_frames: Some(99),
+                background_color: Color::WHITE,
+                properties: Default::default(),
+                hit_testable: true,
+                hit_test_ask: false,
+            })],
+            PropertyTrees::default(),
+        );
+        host.composite();
+        let guard = frames.lock().unwrap();
+        let frame = guard.last().unwrap();
+        assert_eq!(frame.metadata.activation_dependencies, vec![visible_sid]);
+        assert_eq!(
+            frame.metadata.deadline_in_frames,
+            MAX_ACTIVATION_DEADLINE_IN_FRAMES
+        );
     }
 }

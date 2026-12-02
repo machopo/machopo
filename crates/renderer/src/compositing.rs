@@ -19,7 +19,23 @@ use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::{Color, SizeF};
 use layout::{StickyConstraints, StickyKey};
 use paint::{PaintArtifact, PaintedLayer};
-use protocol::viz::{BlendMode, SurfaceId};
+use protocol::viz::{BlendMode, LocalSurfaceId, SurfaceId, SurfaceRange};
+
+/// Builds a same-allocation [`SurfaceRange`] allowing fallback to earlier
+/// versions under the same `(FrameSinkId, EmbedToken)`.
+pub(crate) fn same_token_surface_range(surface_id: SurfaceId) -> SurfaceRange {
+    let lsid = surface_id.local_surface_id;
+    let start =
+        (lsid.parent_sequence_number > 0 || lsid.child_sequence_number > 0).then_some(SurfaceId {
+            frame_sink_id: surface_id.frame_sink_id,
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 0,
+                child_sequence_number: 0,
+                embed_token: lsid.embed_token,
+            },
+        });
+    SurfaceRange::new(start, surface_id)
+}
 
 /// Which layer is which from one paint to the next: what moves it (its
 /// container and sticky box, or none for the document's own) and how many
@@ -160,8 +176,8 @@ impl PaintArtifactCompositor {
                     return Some(Layer::Surface(SurfaceLayer {
                         id,
                         bounds: SizeF::new(bounds.width, bounds.height),
-                        surface_id,
-                        fallback_surface_id: None,
+                        surface_range: same_token_surface_range(surface_id),
+                        deadline_in_frames: None,
                         background_color: Color::TRANSPARENT,
                         properties,
                         hit_testable: remote.hittable,
@@ -1395,7 +1411,7 @@ mod tests {
                 _ => None,
             })
             .expect("remote iframe surface layer");
-        assert_eq!(surface.surface_id, surface_id);
+        assert_eq!(surface.surface_range.end, surface_id);
         assert_eq!(surface.bounds, SizeF::new(120.0, 80.0));
         assert_eq!(compositor.remote_frame_layer(iframe), Some(surface.id));
 

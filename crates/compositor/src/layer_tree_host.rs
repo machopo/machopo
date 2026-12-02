@@ -102,6 +102,9 @@ pub struct LayerTreeHost<P> {
     viewport_intersection: Option<RectF>,
     device_scale_factor: f32,
     background_color: Color,
+    /// Document canvas background color reported in
+    /// `CompositorFrameMetadata::gutter_color` for Viz gutter fills.
+    gutter_color: Color,
     local_surface_id: LocalSurfaceId,
     /// Which document the layers show (the renderer's navigation id). The
     /// impl side tags what it hands back with the document of the frame it
@@ -130,6 +133,7 @@ impl<P> LayerTreeHost<P> {
             viewport_intersection: None,
             device_scale_factor: 1.0,
             background_color: Color::WHITE,
+            gutter_color: Color::TRANSPARENT,
             local_surface_id: LocalSurfaceId::default(),
             document_id: DocumentId::default(),
             root_scroll_offset: PointF::new(0.0, 0.0),
@@ -234,6 +238,13 @@ impl<P> LayerTreeHost<P> {
         }
     }
 
+    pub fn set_gutter_color(&mut self, color: Color) {
+        if color != self.gutter_color {
+            self.gutter_color = color;
+            self.set_needs_commit();
+        }
+    }
+
     pub fn set_needs_commit(&mut self) {
         self.needs_commit = true;
     }
@@ -262,6 +273,7 @@ impl<P> LayerTreeHost<P> {
             viewport_intersection: self.viewport_intersection,
             device_scale_factor: self.device_scale_factor,
             background_color: self.background_color,
+            gutter_color: self.gutter_color,
             local_surface_id: self.local_surface_id,
             document_id: self.document_id,
             root_scroll_offset: self.root_scroll_offset,

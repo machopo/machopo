@@ -21,7 +21,8 @@ use protocol::renderer::{
 };
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
-    EmbedToken, FrameSinkId, LocalSurfaceId, SurfaceId, VizMsg,
+    EmbedToken, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
+    SurfaceRange, VizMsg,
 };
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
@@ -292,6 +293,7 @@ pub struct WebContents {
     partition: StoragePartition,
     /// For the debug URLs that act on Viz.
     viz: Sender<VizMsg>,
+    local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
     visual_properties: VisualProperties,
     /// The browser window's rect on the screen, CSS px, as the renderer
     /// was last told (`RenderWidgetHostImpl::SendScreenRects`); none yet.
@@ -1060,14 +1062,11 @@ impl WebContents {
             client_id,
             sink_id: sink_ids.get_next(),
         };
+        let local_surface_id_allocator = ParentLocalSurfaceIdAllocator::new(embed_token());
         let visual_properties = VisualProperties {
             viewport_size: Size::new(0, 0),
             device_scale_factor: 1.0,
-            local_surface_id: LocalSurfaceId {
-                parent_sequence_number: 0,
-                child_sequence_number: 0,
-                embed_token: embed_token(),
-            },
+            local_surface_id: local_surface_id_allocator.current(),
             viewport_intersection: None,
             throttled: false,
             scrolling_disabled: false,
@@ -1116,6 +1115,7 @@ impl WebContents {
             navigation_ids: SequenceNumber::starting_at(1),
             document_navigation_id: 0,
             controller: NavigationController::default(),
+            local_surface_id_allocator,
             visual_properties,
             window_screen_rect: None,
             committed_url: None,
@@ -1205,14 +1205,11 @@ impl WebContents {
             client_id,
             sink_id: sink_ids.get_next(),
         };
+        let local_surface_id_allocator = ParentLocalSurfaceIdAllocator::new(embed_token());
         let visual_properties = VisualProperties {
             viewport_size: Size::new(0, 0),
             device_scale_factor: 1.0,
-            local_surface_id: LocalSurfaceId {
-                parent_sequence_number: 0,
-                child_sequence_number: 0,
-                embed_token: embed_token(),
-            },
+            local_surface_id: local_surface_id_allocator.current(),
             viewport_intersection: None,
             throttled: false,
             scrolling_disabled: false,
@@ -1301,6 +1298,7 @@ impl WebContents {
             navigation_ids: SequenceNumber::starting_at(1),
             document_navigation_id: 0,
             controller: NavigationController::default(),
+            local_surface_id_allocator,
             visual_properties,
             window_screen_rect: None,
             committed_url: None,
@@ -1486,6 +1484,28 @@ impl WebContents {
             frame_sink_id: self.main_frame_sink_id(),
             local_surface_id: self.visual_properties.local_surface_id,
         }
+    }
+
+    /// Acceptable [`SurfaceRange`] for embedding this tab's main surface:
+    /// starts at [`fallback_surface_id`](Self::fallback_surface_id) during a
+    /// cross-site process swap, otherwise allows fallback to earlier active
+    /// versions under the same `(FrameSinkId, EmbedToken)` during resizes.
+    pub fn surface_range(&self) -> SurfaceRange {
+        let end = self.surface_id();
+        let start = self.fallback_sink.or_else(|| {
+            let lsid = end.local_surface_id;
+            (lsid.parent_sequence_number > 0 || lsid.child_sequence_number > 0).then_some(
+                SurfaceId {
+                    frame_sink_id: end.frame_sink_id,
+                    local_surface_id: LocalSurfaceId {
+                        parent_sequence_number: 0,
+                        child_sequence_number: 0,
+                        embed_token: lsid.embed_token,
+                    },
+                },
+            )
+        });
+        SurfaceRange::new(start, end)
     }
 
     /// What shows in [`surface_id`](Self::surface_id)'s place till it has
@@ -3000,17 +3020,18 @@ impl WebContents {
             .frame_tree
             .replication_state(root_node)
             .unwrap_or_default();
+        let mut next_allocator = self.local_surface_id_allocator;
+        let next_lsid = next_allocator.reset_with_token(
+            embed_token(),
+            u32::from(
+                self.visual_properties
+                    .local_surface_id
+                    .parent_sequence_number
+                    != 0,
+            ),
+        );
         let new_visual_properties = VisualProperties {
-            local_surface_id: LocalSurfaceId {
-                parent_sequence_number: u32::from(
-                    self.visual_properties
-                        .local_surface_id
-                        .parent_sequence_number
-                        != 0,
-                ),
-                child_sequence_number: 0,
-                embed_token: embed_token(),
-            },
+            local_surface_id: next_lsid,
             ..self.visual_properties
         };
         let mut init = LocalRootInit {
@@ -3165,6 +3186,7 @@ impl WebContents {
             );
             self.send_remote_main_frame_state(hosts, Some(old_renderer));
         }
+        self.local_surface_id_allocator = next_allocator;
         self.visual_properties = new_visual_properties;
         self.renderer_replaced = true;
         // Pending visual states targeted the replaced renderer, which is
@@ -5581,13 +5603,7 @@ impl WebContents {
         let dsf_changed = props.device_scale_factor != device_scale_factor;
         props.viewport_size = viewport_size;
         props.device_scale_factor = device_scale_factor;
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "one per resize or relaunch of the tab: far fewer than u32::MAX"
-        )]
-        {
-            props.local_surface_id.parent_sequence_number += 1;
-        }
+        props.local_surface_id = self.local_surface_id_allocator.generate_id();
         let props = *props;
         self.main_handle()
             .send(RendererMsg::UpdateVisualProperties(props));
@@ -8845,6 +8861,69 @@ mod tests {
         assert_eq!(
             contents.frame_tree.live_swapped_child(r_parent, spec_token),
             Some(child)
+        );
+
+        contents.shutdown(&mut hosts);
+    }
+
+    #[test]
+    fn surface_range_tracks_same_token_resize_and_cross_site_fallback() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+
+        let initial = contents.surface_id();
+        assert_eq!(initial.local_surface_id.parent_sequence_number, 0);
+        assert_eq!(contents.surface_range(), SurfaceRange::single(initial));
+
+        // First resize bumps sequence to 1 and exposes same-token fallback from seq 0.
+        contents.resize(Size::new(400, 300), 1.0);
+        let after_first = contents.surface_id();
+        assert_eq!(after_first.local_surface_id.parent_sequence_number, 1);
+        assert_eq!(
+            after_first.local_surface_id.embed_token,
+            initial.local_surface_id.embed_token
+        );
+        assert_eq!(
+            contents.surface_range(),
+            SurfaceRange::new(Some(initial), after_first)
+        );
+
+        // Second resize bumps sequence monotonically to 2 while keeping seq 0 lower bound.
+        contents.resize(Size::new(500, 400), 1.0);
+        let after_second = contents.surface_id();
+        assert_eq!(after_second.local_surface_id.parent_sequence_number, 2);
+        assert_eq!(
+            contents.surface_range(),
+            SurfaceRange::new(Some(initial), after_second)
+        );
+
+        // Cross-site paint holding fallback takes precedence over same-token lower bound.
+        let fallback = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 99,
+                sink_id: 7,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 5,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0xaa; 16]),
+            },
+        };
+        contents.fallback_sink = Some(fallback);
+        assert_eq!(
+            contents.surface_range(),
+            SurfaceRange::new(Some(fallback), after_second)
         );
 
         contents.shutdown(&mut hosts);

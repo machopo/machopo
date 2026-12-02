@@ -4768,4 +4768,33 @@ mod tests {
         ));
         shutdown_test_thread(thread);
     }
+
+    #[test]
+    fn gutter_color_for_main_and_subframe_backgrounds() {
+        use documents::gutter_color_for;
+        use gfx::Color;
+
+        // Main frames composite over opaque white.
+        assert_eq!(gutter_color_for(true, None), Color::WHITE);
+        assert_eq!(
+            gutter_color_for(true, Some(Color::rgb(30, 30, 30))),
+            Color::rgb(30, 30, 30)
+        );
+        // rgba(0, 0, 0, 128) over white -> (0*128 + 255*127 + 127)/255 = 127.
+        assert_eq!(
+            gutter_color_for(true, Some(Color::rgba(0, 0, 0, 128))),
+            Color::rgb(127, 127, 127)
+        );
+
+        // Out-of-process subframes preserve raw alpha (transparent when unset).
+        assert_eq!(gutter_color_for(false, None), Color::TRANSPARENT);
+        assert_eq!(
+            gutter_color_for(false, Some(Color::rgb(30, 30, 30))),
+            Color::rgb(30, 30, 30)
+        );
+        assert_eq!(
+            gutter_color_for(false, Some(Color::rgba(0, 0, 255, 128))),
+            Color::rgba(0, 0, 255, 128)
+        );
+    }
 }

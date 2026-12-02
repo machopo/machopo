@@ -1201,3 +1201,38 @@ fn nothing_without_a_child_frame_hit_testing_finds() {
     assert_eq!(not_hit.frames.len(), 1);
     assert!(not_hit.rects.is_empty(), "{not_hit:?}");
 }
+
+#[test]
+fn child_frame_canvas_does_not_overwrite_outer_canvas_background() {
+    let mut frames = Frames::new();
+    let page = frames.lay_out(
+        &format!(
+            "<style>body {{ margin: 0; background: #1e1e1e }}</style>\
+             <iframe id=f style='{IFRAME}'></iframe>"
+        ),
+        VIEWPORT,
+    );
+    let child = frames.lay_out(
+        "<style>body { margin: 0; background: rgb(255, 0, 0) }</style>",
+        SIZE,
+    );
+    let child_frames = ChildFrames::from_iter([(
+        frames.id("f"),
+        frames.child_frame(&child, PointF::new(0.0, 0.0)),
+    )]);
+    let pre = paint::pre_paint_frame_tree(
+        &page,
+        &Default::default(),
+        &Default::default(),
+        &child_frames,
+        1.0,
+        PointF::new(0.0, 0.0),
+        None,
+    );
+    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    assert_eq!(
+        artifact.canvas_background,
+        Some(gfx::Color::rgb(30, 30, 30)),
+        "in-process child iframe must not overwrite outer document canvas_background"
+    );
+}

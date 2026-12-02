@@ -274,7 +274,7 @@ impl Window {
     /// that come meanwhile.
     fn until_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
         let start = Instant::now();
-        while self.pixel(x, y) != color {
+        while self.try_pixel(x, y) != Some(color) {
             assert!(start.elapsed() < TIMEOUT, "({x}, {y}) turns {color:?}");
             self.send_begin_frames();
             if let Ok(msg) = self.viz.recv_timeout(Duration::from_millis(5)) {
@@ -284,7 +284,7 @@ impl Window {
                 self.view.on_contents_event(tab, event);
             }
         }
-        // `self.pixel` draws any frame that arrived since the last iteration,
+        // `self.try_pixel` draws any frame that arrived since the last iteration,
         // which may have queued `FirstFrame` on `self.host`.
         while let Ok((tab, event)) = self.host.try_recv() {
             self.view.on_contents_event(tab, event);
@@ -515,22 +515,32 @@ impl Window {
     }
 
     fn pixel(&mut self, x: u32, y: u32) -> [u8; 4] {
+        self.try_pixel(x, y).expect("a frame to draw")
+    }
+
+    fn try_pixel(&mut self, x: u32, y: u32) -> Option<[u8; 4]> {
         self.draw();
-        let copy = self.read_back();
+        let copy = self.try_read_back()?;
         let i = ((y * copy.size.width + x) * 4) as usize;
-        copy.pixels[i..i + 4].try_into().unwrap()
+        Some(copy.pixels[i..i + 4].try_into().unwrap())
     }
 
     /// What Viz shows now, drawn again and read back.
     fn read_back(&mut self) -> CopyOutputResult {
+        self.try_read_back().expect("a frame to draw")
+    }
+
+    fn try_read_back(&mut self) -> Option<CopyOutputResult> {
         let copy = Arc::new(std::sync::Mutex::new(None));
         let into = copy.clone();
         self.display
             .request_copy_of_output(CopyOutputRequest::new(move |result| {
                 *into.lock().unwrap() = result;
             }));
-        assert!(self.display.draw_and_swap(), "a frame to draw");
-        copy.lock().unwrap().take().expect("read back")
+        if !self.display.draw_and_swap() {
+            return None;
+        }
+        Some(copy.lock().unwrap().take().expect("read back"))
     }
 
     /// A primary-button click at `(x, y)`, CSS px of the window.
@@ -896,6 +906,8 @@ fn a_new_scale_factor_shows_an_image_sets_image_for_it() {
     let size = Size::new(800, 600);
     window.view.resize(size, 2.0);
     window.display.resize(size);
+    let sink = tab(&window);
+    window.until_frame_from(sink);
     // b.png, 20×40 at 2x: 10×20 CSS px.
     let start = Instant::now();
     while !shows(&mut window, 2.0, (20, 40)) {
@@ -3013,6 +3025,119 @@ fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
     window.view.navigate("about:crash");
     assert!(!window.view.is_popup_bubble_open());
     assert_eq!(window.view.popup_indicator(), PopupIndicator::Hidden);
+
+    window.close();
+}
+
+/// Resizing a browser window synchronizes the root chrome frame with the tab's
+/// new `LocalSurfaceId` (deferring stale-sized draws until the tab responds or
+/// the 4-frame deadline expires), fills deadline gutters with the page's CSS
+/// canvas background color, and keeps subsequent chrome-only redraws unblocked.
+#[test]
+fn top_level_resize_waits_for_tab_sync_and_fills_dark_gutter_on_deadline() {
+    const DARK: [u8; 4] = [30, 30, 30, 255];
+    let server = server(&[(
+        "/",
+        "<!DOCTYPE html><style>html, body { margin: 0; background: #1e1e1e }</style>",
+    )]);
+    let mut window = Window::open(Size::new(400, 300), 1.0);
+    window.load(&server.url("/"));
+    assert_eq!(window.pixel(50, TOP as u32 + 50), DARK);
+
+    let drain_browser_only = |window: &mut Window| {
+        let mut deferred = Vec::new();
+        while let Ok(msg) = window.viz.try_recv() {
+            let is_tab = matches!(
+                &msg,
+                VizMsg::FrameSink(sink, _) if *sink != BROWSER_FRAME_SINK
+            );
+            if is_tab {
+                deferred.push(msg);
+            } else {
+                window.submit(msg);
+            }
+        }
+        deferred
+    };
+
+    // 1. Growing the window makes BROWSER_FRAME_SINK pending on tab's new sequence
+    //    number and defers drawing the stale 400x300 root onto the 500x400 output.
+    let size_500 = Size::new(500, 400);
+    window.view.resize(size_500, 1.0);
+    let deferred_500 = drain_browser_only(&mut window);
+    window.display.resize(size_500);
+    assert!(
+        window.display.has_pending_surfaces(),
+        "root frame waits for tab's resized LocalSurfaceId"
+    );
+    assert!(
+        !window.display.draw_and_swap(),
+        "stale 400x300 root must not draw onto 500x400 output while pending"
+    );
+
+    // Replay any tab messages held above, then let the tab submit its resized frame:
+    // both activate together and draw cleanly.
+    let tab = window.view.web_contents().frame_sink_id();
+    for msg in deferred_500 {
+        window.viz_message(msg);
+    }
+    if window.display.has_pending_surfaces() {
+        window.until_frame_from(tab);
+    }
+    assert!(!window.display.has_pending_surfaces());
+    assert_eq!(window.pixel(450, 200), DARK);
+    assert_eq!(window.pixel(200, 360), DARK);
+
+    // 2. Growing again to 600x500 WITHOUT letting the tab produce a frame:
+    //    stays pending for 3 ticks, forces activation on the 4th tick, and fills
+    //    the newly exposed right/bottom gutter strips with the page's DARK color.
+    let size_600 = Size::new(600, 500);
+    window.view.resize(size_600, 1.0);
+    let _held_tab_msgs = drain_browser_only(&mut window);
+    window.display.resize(size_600);
+    assert!(window.display.has_pending_surfaces());
+    for tick in 1..=3 {
+        assert!(
+            window.display.tick_deadlines().is_empty(),
+            "must stay pending on tick {tick} of 4"
+        );
+        assert!(!window.display.draw_and_swap());
+    }
+    let expired = window.display.tick_deadlines();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].sink, BROWSER_FRAME_SINK);
+    assert!(!window.display.has_pending_surfaces());
+    // Read back without letting the tab frame through: right & bottom gutters are DARK!
+    let copy = window.read_back();
+    assert_eq!(copy.size, size_600);
+    let at = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * copy.size.width + x) * 4) as usize;
+        copy.pixels[i..i + 4].try_into().unwrap()
+    };
+    assert_eq!(
+        at(550, 250),
+        DARK,
+        "right gutter uses page's dark gutter_color"
+    );
+    assert_eq!(
+        at(250, 460),
+        DARK,
+        "bottom gutter uses page's dark gutter_color"
+    );
+
+    // 3. Subsequent chrome-only redraws (e.g. typing in the omnibox) while the tab is
+    //    still stalled must activate immediately (0-frame wait, no deadline stall).
+    window.view.run(shell::browser_view::Command::FocusLocation);
+    press(
+        &mut window.view,
+        Key::Character("a".into()),
+        Some("a".to_owned()),
+    );
+    let _ = drain_browser_only(&mut window);
+    assert!(
+        !window.display.has_pending_surfaces(),
+        "chrome-only redraw must not stall behind a stalled tab"
+    );
 
     window.close();
 }

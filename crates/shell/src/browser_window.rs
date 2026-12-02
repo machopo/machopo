@@ -167,8 +167,12 @@ impl BrowserWindow {
 
     /// The output is now `size` physical px, at `scale`.
     pub fn resize(&mut self, size: Size, scale: f32) {
-        let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
+        // Submit the browser's resized root frame (with its child surface
+        // activation dependency) before `DisplayMsg::Resize` on the same FIFO
+        // Viz channel so `Display::draw_and_swap` sees the matching pending
+        // root frame and defers drawing the stale root onto the resized output.
         self.view.resize(size, scale);
+        let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
     }
 
     /// Stops the tabs' renderers and the Viz thread, waiting for Viz, and

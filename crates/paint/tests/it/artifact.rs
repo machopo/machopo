@@ -2398,3 +2398,26 @@ fn a_canvas_is_clipped_to_its_rounded_content_box() {
         "under a rounded clip"
     );
 }
+
+#[test]
+fn canvas_background_extracted_from_root_or_body_without_containment() {
+    // <html> takes precedence over <body> when non-transparent.
+    let html_bg =
+        paint_html("<style>html { background: rgb(10, 20, 30) } body { background: red }</style>");
+    assert_eq!(html_bg.canvas_background, Some(Color::rgb(10, 20, 30)));
+
+    // <body> propagates when <html> is transparent.
+    let body_bg = paint_html("<body style='background: #1e1e1e'></body>");
+    assert_eq!(body_bg.canvas_background, Some(Color::rgb(30, 30, 30)));
+
+    // Semi-transparent <body> preserves alpha.
+    let semi_bg = paint_html("<body style='background: rgba(0, 0, 255, 0.5)'></body>");
+    assert_eq!(semi_bg.canvas_background, Some(Color::rgba(0, 0, 255, 128)));
+
+    // No background or transparent background reports None.
+    assert_eq!(paint_html("<body></body>").canvas_background, None);
+
+    // Containment blocks <body> background propagation to the canvas.
+    let contained = paint_html("<body style='contain: paint; background: #1e1e1e'></body>");
+    assert_eq!(contained.canvas_background, None);
+}

@@ -4,7 +4,7 @@ use base::AtomicSequenceNumber;
 use compositor_paint::DisplayItemList;
 
 use gfx::{Color, ImageData, PointF, RectF, SizeF};
-use protocol::viz::SurfaceId;
+use protocol::viz::SurfaceRange;
 
 use crate::{ClipNodeId, EffectNodeId, TransformNodeId};
 
@@ -159,11 +159,14 @@ pub struct SurfaceLayer {
     pub id: LayerId,
     /// Layer size in CSS px.
     pub bounds: SizeF,
-    pub surface_id: SurfaceId,
-    /// Shown until the surface has a frame, if it has a frame itself
-    /// (`cc::SurfaceLayer`'s oldest acceptable fallback).
-    pub fallback_surface_id: Option<SurfaceId>,
-    /// Shown until either has a frame.
+    /// Acceptable embedded surface range (`start` fallback through `end`
+    /// primary target, `cc::SurfaceLayer::surface_range`).
+    pub surface_range: SurfaceRange,
+    /// Activation deadline in `BeginFrame` ticks to wait for
+    /// `surface_range.end` before Viz forces activation (`None` or `Some(0)`
+    /// omits `surface_range.end` from `activation_dependencies`).
+    pub deadline_in_frames: Option<u32>,
+    /// Shown until some surface in `surface_range` has an active frame.
     pub background_color: Color,
     /// Where the layer is: its nodes in the host's property trees.
     pub properties: LayerProperties,

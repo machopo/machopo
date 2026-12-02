@@ -1288,6 +1288,7 @@ impl FrameView {
                 self.output = Some(Arc::new(PaintOutput {
                     layers: last.layers.clone(),
                     property_trees,
+                    canvas_background: last.canvas_background,
                 }));
             }
             return;
@@ -1386,6 +1387,7 @@ impl FrameView {
         self.output = Some(Arc::new(PaintOutput {
             layers: painted_layers,
             property_trees,
+            canvas_background: artifact.canvas_background,
         }));
         self.painted_sticky = sticky;
         self.composited = composited;
@@ -3052,6 +3054,7 @@ fn swap_canvas_textures(
     *output = Some(Arc::new(PaintOutput {
         layers,
         property_trees: last.property_trees.clone(),
+        canvas_background: last.canvas_background,
     }));
 }
 
@@ -3087,7 +3090,7 @@ fn swap_remote_surfaces(
         .map(|layer| match layer {
             Layer::Surface(surface) => match surfaces.get(&surface.id) {
                 Some(&surface_id) => Layer::Surface(compositor::SurfaceLayer {
-                    surface_id,
+                    surface_range: compositing::same_token_surface_range(surface_id),
                     ..surface.clone()
                 }),
                 None => layer.clone(),
@@ -3098,6 +3101,7 @@ fn swap_remote_surfaces(
     *output = Some(Arc::new(PaintOutput {
         layers,
         property_trees: last.property_trees.clone(),
+        canvas_background: last.canvas_background,
     }));
 }
 
@@ -3109,6 +3113,7 @@ fn swap_remote_surfaces(
 pub(crate) struct PaintOutput {
     pub(crate) layers: Vec<Layer>,
     pub(crate) property_trees: compositor::PropertyTrees,
+    pub(crate) canvas_background: Option<gfx::Color>,
 }
 
 /// The keys of the sticky boxes the compositor moves, with the
@@ -4252,7 +4257,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let s1 = surface_of(&first).expect("surface layer built");
-        assert_eq!(s1.surface_id, sid_1);
+        assert_eq!(s1.surface_range.end, sid_1);
 
         // Updating only SurfaceId swaps the SurfaceLayer in place without repainting.
         page.view
@@ -4266,7 +4271,7 @@ mod tests {
         let second = page.update(SIZE, 1.0);
         let s2 = surface_of(&second).expect("surface layer preserved");
         assert_eq!(s2.id, s1.id);
-        assert_eq!(s2.surface_id, sid_2);
+        assert_eq!(s2.surface_range.end, sid_2);
         let (p1, p2) = (pictures_of(&first), pictures_of(&second));
         assert_eq!(p1.len(), p2.len());
         assert!(p1.iter().zip(&p2).all(|(a, b)| Arc::ptr_eq(a, b)));

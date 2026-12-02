@@ -295,6 +295,7 @@ pub(super) fn update_lifecycle_and_layers(
         frame.widget.overlay_layer = layer;
     }
     let Frame { view, widget, .. } = frame;
+    let canvas_background = output.canvas_background;
     if !unchanged || overlay_changed {
         let mut layers = output.layers.clone();
         layers.extend(widget.overlay_layer.clone().map(compositor::Layer::from));
@@ -310,6 +311,7 @@ pub(super) fn update_lifecycle_and_layers(
     } else {
         gfx::Color::TRANSPARENT
     });
+    host.set_gutter_color(gutter_color_for(view.is_main_frame(), canvas_background));
     // The compositor's position, from the document's start: the offset and
     // the scroll origin (cc's scroll position).
     let (offset, origin) = (view.viewport_scroll_offset(), view.viewport_scroll_origin());
@@ -318,6 +320,36 @@ pub(super) fn update_lifecycle_and_layers(
     host.set_document_id(view.document_id());
     host.set_viewport_scroll_node(view.viewport_scroll_node());
     drop(update_layers);
+}
+
+/// Computes the gutter fill color for a local root's
+/// `CompositorFrameMetadata::gutter_color`: main frames composite their canvas
+/// background over opaque white, whereas out-of-process subframes preserve
+/// their raw canvas background (or transparent when unset) so Viz never
+/// double-blends inside the subframe or obscures transparent embeds.
+pub(super) fn gutter_color_for(
+    is_main_frame: bool,
+    canvas_background: Option<gfx::Color>,
+) -> gfx::Color {
+    if !is_main_frame {
+        return canvas_background.unwrap_or(gfx::Color::TRANSPARENT);
+    }
+    match canvas_background {
+        None => gfx::Color::WHITE,
+        Some(c) if c.a == 255 => c,
+        Some(c) => {
+            let a = u32::from(c.a);
+            let inv_a = 255_u32.saturating_sub(a);
+            let blend = |ch: u8| {
+                let num = u32::from(ch)
+                    .saturating_mul(a)
+                    .saturating_add(255_u32.saturating_mul(inv_a))
+                    .saturating_add(127);
+                u8::try_from(num / 255).unwrap_or(255)
+            };
+            gfx::Color::rgb(blend(c.r), blend(c.g), blend(c.b))
+        }
+    }
 }
 
 pub(super) fn engine_frame(
@@ -2572,6 +2604,7 @@ impl ActiveRoot<'_> {
         } else {
             gfx::Color::TRANSPARENT
         });
+        host.set_gutter_color(gutter_color_for(self.root.is_main_frame, None));
         host.set_root_scroll_offset(gfx::PointF::new(0.0, 0.0));
         host.set_root_scroll_origin(gfx::PointF::new(0.0, 0.0));
         host.set_document_id(view.document_id());

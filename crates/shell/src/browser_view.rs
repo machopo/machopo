@@ -32,8 +32,9 @@ use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    AggregatedHitTestRegion, CompositorFrameSinkSender, ContextProvider, FrameSinkId,
-    LocalSurfaceId, SurfaceId, VizMsg,
+    AggregatedHitTestRegion, CompositorFrameSinkSender, ContextProvider,
+    DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkId, ParentLocalSurfaceIdAllocator,
+    SurfaceRange, VizMsg,
 };
 use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -303,8 +304,8 @@ pub struct BrowserView {
     /// Where sad tabs were last drawn, physical px, and their corners.
     sad_drawn: Vec<(Rect, f32, sad_tab::Reason)>,
     /// Live web views last placed as `Layer::Surface`, physical px, corners,
-    /// primary and fallback surface ids.
-    surfaces_drawn: Vec<(Rect, f32, SurfaceId, Option<SurfaceId>)>,
+    /// and acceptable surface range.
+    surfaces_drawn: Vec<(Rect, f32, SurfaceRange)>,
     /// Viz channel for `BROWSER_FRAME_SINK`'s `FrameSinkHierarchy` updates.
     viz: Sender<VizMsg>,
     /// Child sinks currently registered under `BROWSER_FRAME_SINK` in Viz.
@@ -314,7 +315,7 @@ pub struct BrowserView {
     scale: f32,
     /// Where the window is on the screen, CSS px.
     origin: PointF,
-    local_surface_id: LocalSurfaceId,
+    local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
     /// CSS px of the window.
     pointer: PointF,
     /// Whether the pointer is in the window: it moved there and hasn't
@@ -429,7 +430,7 @@ impl BrowserView {
             size: Size::new(0, 0),
             scale: 1.0,
             origin: PointF::new(0.0, 0.0),
-            local_surface_id: LocalSurfaceId::default(),
+            local_surface_id_allocator: ParentLocalSurfaceIdAllocator::default(),
             pointer: PointF::new(0.0, 0.0),
             pointer_in_window: false,
             modifiers: ModifiersState::empty(),
@@ -1149,15 +1150,9 @@ impl BrowserView {
         self.close_popup(PopupMenuResult::Canceled { by_press: false });
         self.close_popup_bubble();
         self.relayout();
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "one per resize: 2^32 of them at 60 a second take two years of resizing"
-        )]
-        {
-            self.local_surface_id.parent_sequence_number += 1;
-        }
+        let local_surface_id = self.local_surface_id_allocator.generate_id();
         self.compositor
-            .set_viewport_rect_and_scale(size, scale, self.local_surface_id);
+            .set_viewport_rect_and_scale(size, scale, local_surface_id);
         self.update();
     }
 
@@ -2415,18 +2410,13 @@ impl BrowserView {
                 (view.bounds, view.radius, sad_tab::Reason::of(exit))
             })
             .collect();
-        let surfaces: Vec<(Rect, f32, SurfaceId, Option<SurfaceId>)> = self
+        let surfaces: Vec<(Rect, f32, SurfaceRange)> = self
             .web_views
             .iter()
             .filter(|view| !view.bounds.is_empty() && !self.crashed(view.contents))
             .filter_map(|view| {
                 let contents = self.contents(view.contents)?;
-                Some((
-                    view.bounds,
-                    view.radius,
-                    contents.surface_id(),
-                    contents.fallback_surface_id(),
-                ))
+                Some((view.bounds, view.radius, contents.surface_range()))
             })
             .collect();
         self.sync_surface_hierarchy(&surfaces);
@@ -2547,8 +2537,7 @@ impl BrowserView {
             // In the web views' order: a later one is drawn over an earlier
             // one, as it is hit first. The compositor rounds them back to the
             // bounds' whole pixels.
-            for (&(bounds, radius, surface_id, fallback_surface_id), id) in surfaces.iter().zip(2..)
-            {
+            for (&(bounds, radius, surface_range), id) in surfaces.iter().zip(2..) {
                 let at = css(bounds);
                 let clip = if radius > 0.0 {
                     let clip = ClipNodeId(trees.clip.len());
@@ -2563,13 +2552,22 @@ impl BrowserView {
                 } else {
                     ClipNodeId(0)
                 };
+                // Request Viz's 4-frame activation sync when an already-embedded
+                // surface advances its sequence number (window/sidebar resize or
+                // DSF change). Pure chrome redraws (typing in the omnibox) and
+                // cross-site swaps keep `None` so slow pages never stall UI.
+                let resized = self.surfaces_drawn.iter().any(|(_, _, prev)| {
+                    prev.end.frame_sink_id == surface_range.end.frame_sink_id
+                        && prev
+                            .end
+                            .local_surface_id
+                            .is_older_than(&surface_range.end.local_surface_id)
+                });
                 layers.push(Layer::Surface(SurfaceLayer {
                     id: LayerId(id),
                     bounds: at.size(),
-                    surface_id,
-                    // The page before, as another site's renderer takes the
-                    // tab's place, till that one draws.
-                    fallback_surface_id,
+                    surface_range,
+                    deadline_in_frames: resized.then_some(DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES),
                     background_color: Color::WHITE,
                     properties: LayerProperties {
                         origin: PointF::new(at.x, at.y),
@@ -2612,12 +2610,11 @@ impl BrowserView {
 
     /// Keeps Viz's `FrameSinkHierarchy` for `BROWSER_FRAME_SINK` in sync with
     /// the primary and fallback surfaces embedded by live web views.
-    fn sync_surface_hierarchy(&mut self, surfaces: &[(Rect, f32, SurfaceId, Option<SurfaceId>)]) {
+    fn sync_surface_hierarchy(&mut self, surfaces: &[(Rect, f32, SurfaceRange)]) {
         let mut want = HashSet::new();
-        for &(_, _, primary, fallback) in surfaces {
-            want.insert(primary.frame_sink_id);
-            if let Some(fb) = fallback {
-                want.insert(fb.frame_sink_id);
+        for &(_, _, range) in surfaces {
+            for sid in range.surface_ids() {
+                want.insert(sid.frame_sink_id);
             }
         }
         for &child in want.difference(&self.registered_hierarchy) {
