@@ -2933,16 +2933,19 @@ fn other_realm<'s>(
 ) -> Option<v8::Local<'s, v8::Context>> {
     let global = scope.scope().get_current_context().global(scope.scope());
     let (state, mut no_gc) = scope.state();
-    // Allocates nothing: a read.
-    let document = state.dom.read(|cx| {
+    // Allocates nothing: a read. The frame that shows its document, asked
+    // of the tree while it is open.
+    let frame = state.dom.read(|cx| {
         let document = dom_api::realm_document(cx, object(cx))?;
         let current = no_gc
             .unwrap::<dom::Window>(cx.gc, global)
             .map(|window| cx.window_document(window));
-        (!current.is_some_and(|current| elise::Gc::ptr_eq(current, document)))
-            .then(|| cx.node_id(document))
+        if current.is_some_and(|current| elise::Gc::ptr_eq(current, document)) {
+            return None;
+        }
+        crate::frame_tree::of_document(cx, document)
     })?;
-    let context = &state.frames.of_document(document)?.context;
+    let context = &state.frames.get(frame)?.context;
     Some(no_gc.local(context))
 }
 

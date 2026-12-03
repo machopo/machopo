@@ -233,7 +233,7 @@ fn take_modules(
         match realm {
             Realm::Document(document) => {
                 let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
-                let frame = state.frames.of_document_mut(id)?;
+                let frame = state.frames.of_document_mut(&state.dom, id)?;
                 (frame.context.clone(), frame.modules.take())
             }
             Realm::Worker => {
@@ -263,7 +263,7 @@ fn put_back(scope: &mut Scope<'_, '_, '_>, realm: &Realm, modules: Box<RealmModu
     match realm {
         Realm::Document(document) => {
             let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
-            if let Some(frame) = state.frames.of_document_mut(id) {
+            if let Some(frame) = state.frames.of_document_mut(&state.dom, id) {
                 frame.modules = Some(modules);
             }
         }
@@ -821,7 +821,7 @@ pub(crate) fn run_module_script(scope: &mut Scope<'_, '_, '_>, realm: &Realm, ro
                 let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
                 state
                     .frames
-                    .of_document(id)
+                    .of_document(&state.dom, id)
                     .map(|frame| (&frame.context, frame.modules.as_ref()))
             }
             Realm::Worker => state

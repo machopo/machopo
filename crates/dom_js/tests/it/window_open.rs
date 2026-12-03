@@ -738,6 +738,8 @@ fn a_popups_first_document_of_its_openers_origin_keeps_its_window() {
         .frame_of_token(client.opened_tokens()[0])
         .expect("popup frame");
     assert_eq!(engine.child_frames(popup_root).len(), 1);
+    let inner = engine.child_frames(popup_root)[0];
+    assert!(engine.all_frames().contains(&inner));
     let first = "https://example.test/first";
     engine
         .create_window(popup_root, first, Instant::now())
@@ -745,6 +747,7 @@ fn a_popups_first_document_of_its_openers_origin_keeps_its_window() {
     // The frames of the document before go with it, and its workers and
     // theirs end, as they do when a window isn't kept; the opener's run on.
     assert!(engine.child_frames(popup_root).is_empty());
+    assert!(!engine.all_frames().contains(&inner));
     let mut ended = workers.ended.borrow().clone();
     ended.sort_unstable();
     assert_eq!(ended, [2, 3]);

@@ -2240,19 +2240,19 @@ pub trait ScriptHost {
     /// load sink (`image::send_image_fetches`). Nothing by default.
     fn send_image_fetches(&mut self) {}
 
-    /// `document`, a child browsing context's, went with its iframe: the
-    /// browsing context discarded, with those in it. `gone` is the frames
-    /// the DOM took out of the tree, its own first, each parent before its
-    /// children (`Cx::detach_frame`). Nothing by default.
-    fn discard_child(&mut self, document: &dom::NodeRoot, gone: &[crate::FrameId]) {
-        let _ = (document, gone);
+    /// A child browsing context of frame `parent` went with its iframe:
+    /// the browsing context discarded, with those in it. `gone` is the
+    /// frames the DOM took out of the tree, its own first, each parent
+    /// before its children (`Cx::detach_frame`). Nothing by default.
+    fn discard_child(&mut self, parent: crate::FrameId, gone: &[crate::FrameId]) {
+        let _ = (parent, gone);
     }
 
-    /// `owner`, an `<iframe>` hosting an out-of-process `RemoteFrame`, was
-    /// removed from the DOM: drop its proxy and tell the browser. Nothing by
-    /// default.
-    fn discard_remote_child(&mut self, owner: &dom::NodeRoot) {
-        let _ = owner;
+    /// Remote frame `frame`, a child of frame `parent`, went with its
+    /// `<iframe>` (out of the DOM's tree already): drop its proxy and tell
+    /// the browser. Nothing by default.
+    fn discard_remote_child(&mut self, parent: crate::FrameId, frame: crate::FrameId) {
+        let _ = (parent, frame);
     }
 
     /// The frame of the remote window whose token is `target` is to

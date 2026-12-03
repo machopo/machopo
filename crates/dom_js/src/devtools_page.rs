@@ -103,7 +103,13 @@ fn realm_of(isolate: &mut v8::Isolate, node: NodeId) -> Option<v8::Global<v8::Co
         cx.node_by_id(node)
             .map(|node| cx.node_id(cx.document_of(node)))
     })?;
-    Some(state.frames.of_document(document)?.context.clone())
+    Some(
+        state
+            .frames
+            .of_document(&state.dom, document)?
+            .context
+            .clone(),
+    )
 }
 
 /// A realm of the shown local root (or any live frame): what an object is

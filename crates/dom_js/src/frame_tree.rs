@@ -1,0 +1,223 @@
+//! Where a frame is, read from the DOM's frame tree by its number: the
+//! engine keeps a frame's realm and what its host hangs on it, not its
+//! place among the others.
+
+use dom::{Cx, NodeRef};
+use dom_api::{FrameId, PageId};
+
+/// `frame`'s parent, if that is a frame of this process (none for a local
+/// root, whose parent, if it has one, is remote).
+pub(crate) fn local_parent(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
+    let parent = cx.frame_parent(cx.frame(frame.0)?)?;
+    (!cx.frame_is_remote(parent)).then(|| FrameId(cx.frame_id(parent)))
+}
+
+/// `frame`'s `<iframe>`.
+pub(crate) fn owner<'gc>(cx: &Cx<'_, 'gc>, frame: FrameId) -> Option<NodeRef<'gc>> {
+    cx.frame_owner_element(cx.frame(frame.0)?)
+}
+
+/// `frame`'s child frames of this process, in the order they were made.
+pub(crate) fn local_children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
+    let Some(frame) = cx.frame(frame.0) else {
+        return Vec::new();
+    };
+    cx.frame_children(frame)
+        .into_iter()
+        .filter(|&child| !cx.frame_is_remote(child))
+        .map(|child| FrameId(cx.frame_id(child)))
+        .collect()
+}
+
+/// `frame`'s child frames, of this process or not, in tree order.
+pub(crate) fn children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
+    let Some(frame) = cx.frame(frame.0) else {
+        return Vec::new();
+    };
+    cx.frame_children(frame)
+        .into_iter()
+        .map(|child| FrameId(cx.frame_id(child)))
+        .collect()
+}
+
+/// `frame` and the frames that go with it (what `Cx::detach_frame` would
+/// take out, `frame` first): those below it, of this process or not, but
+/// not what is below a remote one, which is another local root's.
+pub(crate) fn with_below(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
+    let Some(frame) = cx.frame(frame.0) else {
+        return Vec::new();
+    };
+    let mut frames = vec![frame];
+    let mut next = 0;
+    while let Some(&at) = frames.get(next) {
+        next = next.saturating_add(1);
+        if !cx.frame_is_remote(at) {
+            frames.extend(cx.frame_children(at));
+        }
+    }
+    frames
+        .into_iter()
+        .map(|frame| FrameId(cx.frame_id(frame)))
+        .collect()
+}
+
+/// The frame of remote window `window`.
+pub(crate) fn of_remote_window<'gc>(
+    cx: &Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+) -> Option<FrameId> {
+    cx.frame_of_window(window.into())
+        .map(|frame| FrameId(cx.frame_id(frame)))
+}
+
+/// The remote frame of `owner` (an `<iframe>`), if its document is in
+/// another process.
+pub(crate) fn remote_of_owner<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>) -> Option<FrameId> {
+    let frame = cx.content_frame(owner)?;
+    cx.frame_is_remote(frame)
+        .then(|| FrameId(cx.frame_id(frame)))
+}
+
+/// The local root whose part of the tree `frame`'s parent is in: the one
+/// that embeds a remote frame of an `<iframe>` here. None for a frame
+/// with no parent of this process.
+pub(crate) fn embedding_local_root(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
+    let parent = cx.frame_parent(cx.frame(frame.0)?)?;
+    local_root(cx, FrameId(cx.frame_id(parent)))
+}
+
+/// Whether `frame` is its page's main frame.
+pub(crate) fn is_main_frame(cx: &Cx<'_, '_>, frame: FrameId) -> bool {
+    cx.frame(frame.0)
+        .is_some_and(|frame| cx.frame_is_main_frame(frame))
+}
+
+/// `frame` is its page's main frame now.
+pub(crate) fn set_main_frame(cx: &Cx<'_, '_>, frame: FrameId) {
+    if let Some(frame) = cx.frame(frame.0)
+        && let Some(page) = cx.frame_page(frame)
+    {
+        cx.set_page_main_frame(page, Some(frame));
+    }
+}
+
+/// The local root `frame` is of (itself, for one).
+pub(crate) fn local_root(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
+    let frame = cx
+        .frame(frame.0)
+        .filter(|&frame| !cx.frame_is_remote(frame))?;
+    Some(FrameId(cx.frame_id(cx.frame_local_root(frame))))
+}
+
+/// The page `frame` is of.
+pub(crate) fn page(cx: &Cx<'_, '_>, frame: FrameId) -> Option<PageId> {
+    let page = cx.frame_page(cx.frame(frame.0)?)?;
+    Some(PageId(cx.page_id(page)))
+}
+
+/// The document `frame` shows.
+pub(crate) fn document<'gc>(cx: &Cx<'_, 'gc>, frame: FrameId) -> Option<NodeRef<'gc>> {
+    cx.frame_document(cx.frame(frame.0)?)
+}
+
+/// The frame that shows `document`.
+pub(crate) fn of_document<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> Option<FrameId> {
+    cx.frame_of_document(document)
+        .map(|frame| FrameId(cx.frame_id(frame)))
+}
+
+/// The frame that shows the document with id `document`.
+pub(crate) fn of_document_id(cx: &Cx<'_, '_>, document: dom::NodeId) -> Option<FrameId> {
+    of_document(cx, cx.node_by_id(document)?)
+}
+
+/// The frames of this process of local root `root`'s part of the tree,
+/// `root` first, in the order they were made.
+pub(crate) fn frames_in(cx: &Cx<'_, '_>, root: FrameId) -> Vec<FrameId> {
+    let mut frames = vec![root];
+    let mut next = 0;
+    while let Some(&at) = frames.get(next) {
+        next = next.saturating_add(1);
+        frames.extend(local_children(cx, at));
+    }
+    frames.sort_unstable();
+    frames
+}
+
+#[cfg(test)]
+mod tests {
+    use dom::{Dom, QualName, RemoteWindowParent};
+
+    use super::*;
+
+    /// A document with a `<body>`, shown by `frame`: the `<body>`.
+    fn shown<'gc>(cx: &Cx<'_, 'gc>, frame: elise::Gc<'gc, dom::Frame>) -> NodeRef<'gc> {
+        let document = cx.create_document(true);
+        cx.create_window(document);
+        let body = cx.create_element(document, QualName::html("body"));
+        cx.append_child(document, body).unwrap();
+        cx.set_frame_document(frame, document);
+        body
+    }
+
+    fn iframe<'gc>(cx: &Cx<'_, 'gc>, body: NodeRef<'gc>) -> NodeRef<'gc> {
+        let iframe = cx.create_element(cx.document_of(body), QualName::html("iframe"));
+        cx.append_child(body, iframe).unwrap();
+        iframe
+    }
+
+    /// A local root under a remote parent, with a child frame and a proxy
+    /// in its document, a proxy in the child's, and another local root
+    /// under the first proxy: where each is, as the engine asks.
+    #[test]
+    fn where_a_frame_is_stops_at_the_frames_of_other_processes() {
+        let mut dom = Dom::new();
+        dom.mutate(|cx| {
+            let id = |frame| FrameId(cx.frame_id(frame));
+            let remote = |token: u8, parent| {
+                let window = cx.create_remote_window([token; 16], String::new(), parent);
+                (window, of_remote_window(cx, window).unwrap())
+            };
+            let (top_window, top) = remote(1, RemoteWindowParent::Top(None));
+            let root_frame = cx.create_frame(None);
+            let body = shown(cx, root_frame);
+            cx.set_frame_remote_parent(root_frame, top_window, None);
+            let root = id(root_frame);
+
+            let child_frame = cx.create_child_frame(iframe(cx, body));
+            let child_body = shown(cx, child_frame);
+            let child = id(child_frame);
+            let (proxy_window, proxy) = remote(2, RemoteWindowParent::Owner(iframe(cx, body)));
+            let (_, nested) = remote(3, RemoteWindowParent::Owner(iframe(cx, child_body)));
+            let other_frame = cx.create_frame(None);
+            shown(cx, other_frame);
+            cx.set_frame_remote_parent(other_frame, proxy_window, None);
+            let other = id(other_frame);
+
+            assert_eq!(local_parent(cx, root), None);
+            assert_eq!(local_parent(cx, child), Some(root));
+            assert_eq!(local_parent(cx, proxy), Some(root));
+            assert_eq!(local_parent(cx, other), None);
+
+            assert_eq!(children(cx, root), [child, proxy]);
+            assert_eq!(local_children(cx, root), [child]);
+            assert_eq!(frames_in(cx, root), [root, child]);
+
+            let mut below = with_below(cx, root);
+            below.sort_unstable();
+            assert_eq!(below, [root, child, proxy, nested]);
+            assert_eq!(with_below(cx, proxy), [proxy]);
+
+            assert_eq!(local_root(cx, root), Some(root));
+            assert_eq!(local_root(cx, child), Some(root));
+            assert_eq!(local_root(cx, other), Some(other));
+            assert_eq!(local_root(cx, proxy), None);
+            assert_eq!(local_root(cx, top), None);
+
+            assert_eq!(embedding_local_root(cx, proxy), Some(root));
+            assert_eq!(embedding_local_root(cx, nested), Some(root));
+            assert_eq!(embedding_local_root(cx, root), None);
+            assert_eq!(embedding_local_root(cx, top), None);
+        });
+    }
+}

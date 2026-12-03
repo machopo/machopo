@@ -10,7 +10,7 @@
 | 1a. `dom` 的 page 物件：page 的 focus、visibility、browsing context group、session history 只記在它上面；`Window` 上各一份的旗標、`Dom` 裡用編號當 key 的兩張表、`dom_js` 和 `dom_wasm` 各自的 page 記錄拿掉 | 做完，等審核 | 2026-12-03 |
 | 1b. `dom` 的 frame 物件：`<iframe>` 指向 frame，文件經由 frame 找到 page；frame 的編號由 `dom` 發；iframe 和文件上各自記的內容文件、owner、page 三個欄位拿掉 | 做完，等審核 | 2026-12-03 |
 | 2a. 遠端的 frame 併進 `dom` 的 frame 樹：`RemoteWindow` 只留 window 的部分，iframe 的 `remote_window` 欄位和 window 的 `remote_parent` 欄位拿掉 | 做完，等審核 | 2026-12-03 |
-| 2b. `dom_js` 的表縮成 engine 和 host 的資料，用編號查；page 指向 main frame | 還沒開始 | |
+| 2b. `dom_js` 的表縮成 engine 和 host 的資料，用編號查；page 指向 main frame | 做完，等審核 | 2026-12-03 |
 | 3. 操作搬到 `dom_api` | 還沒開始 | |
 | 4. `dom_wasm` 改用 | 還沒開始 | |
 
@@ -28,6 +28,8 @@
 | 離開 frame 的文件沒有 page（hidden、沒有 focus），agent cluster 還是原本那個 | `cargo test -p dom --test it frame_tree:: page::` |
 | engine 的 frame 編號是 `dom` 的；拿掉子 frame、換到別的 process、local root 銷毀之後，`dom` 和 engine 都找不到那些編號 | `cargo test -p dom_js --test it remote_navigation:: multi_local_root::`、`cargo test -p dom_wasm --test it engine::` |
 | 遠端的 frame 在同一棵樹裡、有編號；遠端 frame 的小孩照 Browser 的順序；local root 掛在遠端 parent 底下、取代遠端 frame 時接手位置；遠端 parent 走了 local root 留著 | `cargo test -p dom --test it frame_tree:: frames::` |
+| page 指向它的 main frame（local 的或遠端的），frame 離開樹時沒有，local root 取代遠端的 main frame 時接手 | `cargo test -p dom --test it frame_tree::` |
+| engine 的表只放 engine 和 host 的資料、用 frame 的編號當 key；frame 在哪裡、是不是 main frame 從 `dom` 讀；proxy 離開樹時底下的 proxy 的記錄一起走 | `cargo test -p dom_js --test it remote_frame:: remote_window:: remote_navigation:: multi_local_root:: frames::` |
 | 行為沒有變 | `cargo test -p dom -p dom_api -p style -p dom_js -p dom_wasm -p renderer -p shell` |
 
 ## 做過的檢查
@@ -118,3 +120,71 @@
 **跑過的**：`cargo test -p dom -p dom_api -p style -p dom_js -p dom_wasm -p renderer -p shell`（2a 的程式寫完時；之後只加了 `dom` 的測試，再跑了 `cargo test -p dom`）。
 
 **量測**：`bench.py calls` 在 2a 開始時跑了一次當基準（`firstChild` 137、`nodeType` 109、`getAttribute` 374、`setAttribute` 872、`appendChild` 1331、`createElement` 1289、`addEventListener` 640、`dispatchEvent` 3448 個指令）。它在編的時候 `dom` 已經開始改，不保證是乾淨的 1b；2b 做完比的時候有差的話，用 worktree 重編一份再比。
+
+### 2b. engine 的表、page 的 main frame（2026-12-03，Linux x86_64）
+
+分三輪做，每一輪編過、`dom_js`、`renderer`、`shell` 的測試通過才做下一輪：
+
+1. `dom_js` 的 local frame 記錄拿掉 `local_root`、`page`、`parent`、`owner`、`document_id`（留著 realm 的文件：frame 在兩份文件之間時 engine 還要它），讀的地方改問 `dom`（新的 `frame_tree.rs`）；拿掉記錄的幾條路（local root 換文件、子 frame 導覽、`<iframe>` 拿掉、換到別的 process、local root 銷毀）改成照 `dom` 的 detach 清單，local 的和 proxy 的一起。engine 自己走樹的 `clear_children`、`remove_below`、`remove_descendants`、`remove_remote_children_of`、`tell_removed` 拿掉。
+2. proxy 的記錄拿掉 `page`、`local_root`、`parent`、`owner`、`owner_id`、`is_main_frame`，加上 frame 的編號；local root 的記錄拿掉 `page`、`is_main_frame`。`dom` 的 `Page` 加 main frame 的指標（`page_main_frame`、`set_page_main_frame`、`frame_is_main_frame`）。
+3. 三張表從 `Vec` 線性找改成 `BTreeMap<FrameId, _>`。
+
+local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第一份文件 commit 時才用的 token）：frame 在 commit 之前不在遠端 parent 的小孩裡（Blink 的 provisional frame 也不在），所以還不能是樹的一部分。
+
+**`ScriptHost` 的兩個函式換了參數**：`discard_child(parent, gone)`（原本是離開的文件和清單）、`discard_remote_child(parent, frame)`（原本是 `<iframe>`）。frame 離開樹之後 `dom` 答不出它原本在哪個 local root 底下，engine 也不再記，所以 `dom_api` 在 detach 之前記下 parent 的編號一起給。
+
+**新的測試**：
+
+- `dom` 的 `frame_tree::a_pages_main_frame_is_the_one_its_host_says`、`a_frame_in_the_remote_main_frames_place_is_the_main_frame`。
+- `dom_js` 的 `remote_frame::a_pages_first_local_root_is_its_main_frame_until_told_otherwise`、`a_local_root_in_the_main_proxys_place_is_the_main_frame`、`a_proxy_goes_with_the_proxies_below_it`。
+
+- 第一次 mutation 漏掉之後補的：`dom_js` 的 `frame_tree.rs` 裡的單元測試 `where_a_frame_is_stops_at_the_frames_of_other_processes`（不用 V8，直接在 `dom` 上排一棵有遠端 frame 的樹，問 engine 用的那幾個查詢）、`remote_frame::a_local_roots_frames_and_proxies_go_with_it`；`window_open::a_popups_first_document_of_its_openers_origin_keeps_its_window` 多查沿用 window 時舊的子 frame 的記錄不在了。
+
+**跟著改的測試**（設定給了 Browser 不會給的東西：一個 page 兩個 main frame，或小孩和 parent 不同 page）：
+
+- `dom_js` 的 `remote_frame::subframe_local_root_is_distinct_from_main_frame`：parent 的 proxy 原本標成 main frame，同一個 page 又有 local 的 main frame；改成不是 main frame。
+- `remote_frame::create_update_crash_delete_and_close_page_for_remote_frames`：第二個 proxy 原本是第一個的小孩卻在另一個 page；改成另一個 page 的 main frame。
+- `remote_opener` 的 `between_two_windows`：兩個最上層的 proxy 原本在同一個 page；各給一個 page。
+
+**mutation test**（`mutations-stage2b.toml`，49 條）：全部抓到。
+
+- 第一次漏 10 條：`frame_tree.rs` 的查詢分不出 local 和遠端的 5 條（遠端的 parent 當成 local 的、跟著 frame 走的清單走進遠端 frame 底下或只有自己、遠端的 frame 有 local root、proxy 的 embedder 回它的 parent 而不是 local root）、local root 換文件時 client 聽到不是直接小孩的 proxy、local root 銷毀時 proxy 和子 frame 的記錄留著（各一條）、被取代的 proxy 底下的記錄留著、沿用 window 時舊的子 frame 的記錄留著。前五條在只有一層 frame 的測試裡看不出來，補了上面的測試之後都抓到。
+- 記錄留著的那幾條原本看不出來，是因為 `remote_frame_info` 在 frame 離開樹之後就回沒有，不管記錄還在不在；新的測試改用 `delete_remote_frame` 的回傳值和 `all_frames` 看。
+- 照 2a 的做法在 `systemd-run` 的記憶體限制裡逐條跑（這次沒有哪一條吃光記憶體）；`dom` 的 mutant 每條約 4 分鐘（`dom`、`dom_api`、`dom_js` 都要重編），整份約一個半小時。
+
+**和原本不同的地方**：
+
+- 一個 page 只有一個 main frame（原本每個 local root、每個 proxy 各有一個旗標，可以同時好幾個是）。要取代 main frame 的 proxy 的 local root，在第一份文件 commit 之前 page 的 main frame 還是那個 proxy（Blink 的 `Page::MainFrame` 在 swap 時才換）；engine 的 `is_main_frame` 對這個 local root 照樣回是（看它要取代的 proxy），和原本一樣。
+- 新的 local root 只有在它的 page 還沒有 main frame 時當成 main frame（原本每個都預設是，到 `configure_local_root` 為止）。script 開的 page 的 local root 不經過 `configure_local_root`，靠這一條。
+- proxy 離開樹時（Browser 刪掉、page 關了、被 local root 取代、`<iframe>` 的文件回到這個 process），底下的 proxy 的記錄一起拿掉；原本留著等 Browser 一個一個刪。`delete_remote_frame` 對已經跟著走的回 false。
+- `close_page` 把 page 的 proxy 的 frame 從 `dom` 的樹拿掉（原本只丟 engine 的記錄，`dom` 的 frame 一直留著）。
+- 同一個 token 的 proxy 再被告知一次時，它的 page 和 parent 不變（原本改 engine 記錄裡的，`dom` 那一側不變，兩邊對不上）；名字、origin、是不是 main frame 照新的。
+- 子 frame 導覽時，舊文件底下的 frame 在建新的 realm 之前就離開 `dom` 的樹（`discard_descendants`，Blink 的 `FrameLoader::DetachChildren` 也在 commit 之前）；2a 是在 `set_frame_document` 時。中間沒有 script 跑。
+- `RemoteFrameInfo` 的 `parent` 從樹推回來：Browser 說 parent 是這個 process 的 frame、卻不是經過 `<iframe>` 換過去的 proxy（`create_remote_frame` 只把遠端 parent 的接上），回報沒有 parent。Browser 不會這樣給。
+- engine 的表照 frame 的編號排（原本照第一次有 realm 的先後）：`ScriptEngine::all_frames` 本來就排過，其餘只在找東西時走。
+
+**跑過的**：`cargo test --workspace`（60 個 binary，沒有失敗）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項。最後那一處 `front.rs` 的修改（下面）之後再跑了 `cargo test -p dom_js -p shell` 和 `dom_js` 的 clippy。
+
+**量測**（已決定的事項第 19 條說階段 2 做完量一次）：`bench.py calls`，和乾淨的 2a（另開 worktree 重編，量完拿掉）比。
+
+| 成員 | 2a | 2b | 差 |
+| --- | ---: | ---: | ---: |
+| `firstChild` | 141 | 134 | -7 |
+| `nodeType` | 114 | 105 | -10 |
+| `getAttribute` | 378 | 374 | -4 |
+| `setAttribute` | 872 | 869 | -4 |
+| `appendChild` | 1335 | 1330 | -4 |
+| `createElement` | 1293 | 1289 | -4 |
+| `addEventListener` | 676 | 640 | -36 |
+| `dispatchEvent` | 3451 | 3448 | -4 |
+| `classList (first)` | 2468 | 2482 | +13 |
+| `nextSibling (first)` | 1877 | 1907 | +30 |
+| `list[i] (first)` | 2302 | 2330 | +28 |
+| `list[0]` | 434 | 449 | +15 |
+| `0 in list` | 442 | 442 | 0 |
+
+- 每次呼叫都走的路沒有變慢（差距在量測的起伏裡，`list[0]` 的 +15 也是：兩次量之間它在 434 到 460 之間跳）。
+- 第一次替物件建 wrapper 的三項多 13 到 30 個指令（約 1%）：這條路要找物件的文件的 frame 的 realm（`front.rs` 的 `context_of`），原本在 engine 只有一筆的 `Vec` 裡比文件的編號，現在問 `dom` 的樹再查表。第一次量是 +72 到 +94：原因是先拿文件的編號、再開一次 `Dom::read` 用編號找回文件；改成在同一次 read 裡直接問樹之後剩下這些。
+- 照第 19 條，這個差距不到要在 `Frame` 上加 engine 的 word 當快取的程度（冷的路、約 1%）：沒有加。
+- 2a 開始時留的那份基準（上一節）不乾淨，沒有用它。
+

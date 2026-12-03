@@ -13,9 +13,9 @@
 
 use std::cell::Cell;
 
-use elise::{Gc, GcObject, Persistent};
+use elise::{Gc, GcObject, Member, Persistent};
 
-use crate::{Cx, NodeRef, SessionHistory, Window, sites};
+use crate::{Cx, Frame, NodeRef, SessionHistory, Window, sites};
 
 #[derive(GcObject)]
 pub struct Page {
@@ -30,6 +30,10 @@ pub struct Page {
     /// entries there are (`SessionHistory`).
     history_index: Cell<u32>,
     history_length: Cell<u32>,
+    /// Its main frame (Blink's `Page::MainFrame`): of this process or a
+    /// remote one, none until its host says which, or once that is out
+    /// of the tree.
+    main_frame: Member<Frame>,
 }
 
 /// The pages of a DOM, in the order they were made, and the numbers the
@@ -75,6 +79,7 @@ impl<'gc> Cx<'_, 'gc> {
                 hidden: Cell::new(hidden),
                 history_index: Cell::new(history.index),
                 history_length: Cell::new(history.length),
+                main_frame: None,
             },
         );
         pages
@@ -118,6 +123,24 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn page_id(&self, page: Gc<'gc, Page>) -> u64 {
         page.id.get()
+    }
+
+    /// `page`'s main frame, if it has one in the tree.
+    pub fn page_main_frame(&self, page: Gc<'gc, Page>) -> Option<Gc<'gc, Frame>> {
+        page.main_frame.get(self.gc)
+    }
+
+    /// `page`'s main frame is `frame` (Blink's `Page::SetMainFrame`), or it
+    /// has none.
+    pub fn set_page_main_frame(&self, page: Gc<'gc, Page>, frame: Option<Gc<'gc, Frame>>) {
+        page.main_frame.set(self.gc, frame);
+    }
+
+    /// Whether `frame` is its page's main frame.
+    pub fn frame_is_main_frame(&self, frame: Gc<'gc, Frame>) -> bool {
+        self.frame_page(frame)
+            .and_then(|page| page.main_frame.get(self.gc))
+            .is_some_and(|main| Gc::ptr_eq(main, frame))
     }
 
     /// `page`'s browsing context group's number (never 0).

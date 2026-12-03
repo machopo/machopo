@@ -280,7 +280,8 @@ impl<'gc> Cx<'_, 'gc> {
     /// root's, where the frame was a proxy; Blink's provisional frame
     /// swapped in for its `RemoteFrame`): in the remote one's place among
     /// its parent's children. The remote one is detached, with the frames
-    /// below it (those of the document that was): their numbers.
+    /// below it (those of the document that was): their numbers. Its
+    /// page's main frame, if the remote one was.
     pub fn replace_remote_frame(
         &self,
         remote: Gc<'gc, RemoteWindow>,
@@ -291,10 +292,15 @@ impl<'gc> Cx<'_, 'gc> {
         };
         let parent = old.parent.get(self.gc);
         let previous = old.previous_sibling.get(self.gc);
+        let main = self.frame_is_main_frame(old);
         let gone = self.detach_frame(old);
         if let Some(parent) = parent {
             self.unlink_frame(frame);
             self.link_frame(parent, previous, frame);
+        }
+        // The main frame it was is this one now.
+        if main && let Some(page) = frame.page.get(self.gc) {
+            self.set_page_main_frame(page, Some(frame));
         }
         gone
     }
@@ -496,6 +502,11 @@ impl<'gc> Cx<'_, 'gc> {
             }
             if let Some(window) = at.remote_window.get(self.gc) {
                 self.remote_window_frame_gone(window);
+            }
+            if self.frame_is_main_frame(at)
+                && let Some(page) = at.page.get(self.gc)
+            {
+                self.set_page_main_frame(page, None);
             }
             at.parent.set(self.gc, None);
             at.previous_sibling.set(self.gc, None);

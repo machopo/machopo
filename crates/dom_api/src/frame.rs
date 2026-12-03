@@ -344,18 +344,18 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
     let (document, frame) = match found {
         Some(Ok(found)) => found,
         Some(Err(owner)) => {
-            let parent = host.mutate(|cx| {
+            // Its frame out of the tree: what the host keeps by its
+            // number goes with it, told whose child it was.
+            let gone = host.mutate(|cx| {
                 let owner = owner.get(cx.gc);
-                if !cx.is_remote_frame(owner) {
-                    return None;
-                }
-                if let Some(remote) = cx.remote_window(owner) {
-                    cx.detach_remote_window(remote);
-                }
-                Some(cx.root(cx.document_of(owner)))
+                let frame = cx.frame_of_window(cx.remote_window(owner)?.into())?;
+                let of = FrameId(cx.frame_id(cx.frame_parent(frame)?));
+                let gone = FrameId(cx.frame_id(frame));
+                cx.detach_frame(frame);
+                Some((cx.root(cx.document_of(owner)), of, gone))
             });
-            if let Some(parent) = parent {
-                host.discard_remote_child(&owner);
+            if let Some((parent, of, gone)) = gone {
+                host.discard_remote_child(of, gone);
                 check_parent_completed(host, &parent);
             }
             return;
@@ -370,13 +370,15 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
     let gone = host.mutate(|cx| {
         let owner = cx.node_by_id(owner)?;
         let frame = cx.frame(frame)?;
+        // Whose child it was: no longer the tree's to tell once it is out.
+        let of = FrameId(cx.frame_id(cx.frame_parent(frame)?));
         let gone: Vec<FrameId> = cx.detach_frame(frame).into_iter().map(FrameId).collect();
-        Some((cx.root(cx.document_of(owner)), gone))
+        Some((cx.root(cx.document_of(owner)), of, gone))
     });
-    let Some((parent, gone)) = gone else {
+    let Some((parent, of, gone)) = gone else {
         return;
     };
-    host.discard_child(&document, &gone);
+    host.discard_child(of, &gone);
     check_parent_completed(host, &parent);
 }
 

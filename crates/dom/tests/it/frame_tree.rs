@@ -480,6 +480,82 @@ fn a_local_root_replaces_a_remote_frame_in_its_place() {
     });
 }
 
+/// A page's main frame is the one its host says (of this process or a
+/// remote one), until that frame is out of the tree.
+#[test]
+fn a_pages_main_frame_is_the_one_its_host_says() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, false, false);
+        let other = cx.create_page(None, false, false);
+        let root = cx.create_frame(Some(page));
+        let body = shown(cx, Some(root));
+        assert!(cx.page_main_frame(page).is_none());
+        assert!(!cx.frame_is_main_frame(root));
+
+        cx.set_page_main_frame(page, Some(root));
+        assert_eq!(
+            ids(cx, &[cx.page_main_frame(page).unwrap()]),
+            ids(cx, &[root])
+        );
+        assert!(cx.frame_is_main_frame(root));
+        // Its own page's only, and only that frame.
+        assert!(cx.page_main_frame(other).is_none());
+        let (_, inner, _) = child(cx, body);
+        assert!(!cx.frame_is_main_frame(inner));
+        // A frame of no page is no page's main frame.
+        assert!(!cx.frame_is_main_frame(cx.create_frame(None)));
+
+        // A frame below it out of the tree: still the page's.
+        cx.detach_frame(inner);
+        assert!(cx.frame_is_main_frame(root));
+        // Itself out: the page has none.
+        cx.detach_frame(root);
+        assert!(cx.page_main_frame(page).is_none());
+        assert!(!cx.frame_is_main_frame(root));
+
+        // A remote one, and none again as its host says.
+        let top =
+            cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(Some(page)));
+        let top_frame = cx.frame_of_window(top.into()).unwrap();
+        cx.set_page_main_frame(page, Some(top_frame));
+        assert!(cx.frame_is_main_frame(top_frame));
+        cx.set_page_main_frame(page, None);
+        assert!(!cx.frame_is_main_frame(top_frame));
+    });
+}
+
+/// A local root that takes a remote main frame's place is its page's main
+/// frame; one that takes another's place is not.
+#[test]
+fn a_frame_in_the_remote_main_frames_place_is_the_main_frame() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, false, false);
+        let top =
+            cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(Some(page)));
+        let top_frame = cx.frame_of_window(top.into()).unwrap();
+        cx.set_page_main_frame(page, Some(top_frame));
+        let below = remote_child(cx, 2, top, None);
+
+        // A child's place: the main frame stays the remote one.
+        let inner = cx.create_frame(Some(page));
+        cx.replace_remote_frame(below, inner);
+        assert!(cx.frame_is_main_frame(top_frame));
+        assert!(!cx.frame_is_main_frame(inner));
+
+        // The main frame's.
+        let root = cx.create_frame(Some(page));
+        cx.replace_remote_frame(top, root);
+        assert_eq!(
+            ids(cx, &[cx.page_main_frame(page).unwrap()]),
+            ids(cx, &[root])
+        );
+        assert!(cx.frame_is_main_frame(root));
+        assert!(!cx.frame_is_main_frame(top_frame));
+    });
+}
+
 /// A remote window whose frame is gone has no opener: it has no browsing
 /// context.
 #[test]

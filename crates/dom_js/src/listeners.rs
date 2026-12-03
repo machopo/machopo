@@ -123,8 +123,8 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         let document = state.dom.read(|cx| cx.node_id(initiator.get(cx.gc)));
         let Some(local_root) = state
             .frames
-            .of_document(document)
-            .map(|frame| frame.local_root)
+            .of_document(&state.dom, document)
+            .and_then(|frame| state.frames.local_root_of(&state.dom, frame.id))
         else {
             return;
         };
@@ -159,10 +159,16 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                     .is_some_and(|window| cx.has_transient_activation(window)),
             )
         });
-        let Some((token, local_root)) = state
-            .frames
-            .of_document(document)
-            .map(|frame| (frame.token, frame.local_root))
+        let Some((token, local_root)) =
+            state
+                .frames
+                .of_document(&state.dom, document)
+                .and_then(|frame| {
+                    Some((
+                        frame.token,
+                        state.frames.local_root_of(&state.dom, frame.id)?,
+                    ))
+                })
         else {
             return;
         };
@@ -196,8 +202,13 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             )
         });
         let source = source
-            .and_then(|document| state.frames.of_document(document))
-            .map(|frame| (frame.token, frame.local_root));
+            .and_then(|document| state.frames.of_document(&state.dom, document))
+            .and_then(|frame| {
+                Some((
+                    frame.token,
+                    state.frames.local_root_of(&state.dom, frame.id)?,
+                ))
+            });
         let Some(local_root) = source
             .map(|(_, local_root)| local_root)
             .or_else(|| state.frames.first_local_root())
@@ -237,7 +248,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                     .read(|cx| cx.node_id(cx.window_document(window.get(cx.gc))));
                 state
                     .frames
-                    .of_document(document)
+                    .of_document(&state.dom, document)
                     .map(|frame| frame.context.clone())
             }
             dom::GlobalRoot::WorkerGlobal(_) => None,
@@ -291,7 +302,11 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     fn tell_lifecycle(&mut self, document: &dom::NodeRoot, event: dom_api::DocumentLifecycle) {
         let state = self.scope.state_mut().0;
         let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
-        if let Some(frame) = state.frames.of_document(id).map(|frame| frame.id) {
+        if let Some(frame) = state
+            .frames
+            .of_document(&state.dom, id)
+            .map(|frame| frame.id)
+        {
             crate::frames::tell_lifecycle(state, frame, event);
         }
     }
@@ -398,12 +413,12 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::unload_child(self.scope, document);
     }
 
-    fn discard_child(&mut self, document: &dom::NodeRoot, gone: &[dom_api::FrameId]) {
-        crate::frames::discard_child(self.scope, document, gone);
+    fn discard_child(&mut self, parent: dom_api::FrameId, gone: &[dom_api::FrameId]) {
+        crate::frames::discard_child(self.scope, parent, gone);
     }
 
-    fn discard_remote_child(&mut self, owner: &dom::NodeRoot) {
-        crate::frames::discard_remote_child(self.scope, owner);
+    fn discard_remote_child(&mut self, parent: dom_api::FrameId, frame: dom_api::FrameId) {
+        crate::frames::discard_remote_child(self.scope, parent, frame);
     }
 
     fn did_focus_frame(&mut self, document: &dom::NodeRoot) {
@@ -1369,8 +1384,8 @@ pub(crate) fn pending_input(
             .map(|window| cx.node_id(cx.window_document(window)))
     });
     let root = doc
-        .and_then(|doc| state.frames.of_document(doc))
-        .map(|frame| frame.local_root);
+        .and_then(|doc| state.frames.of_document(&state.dom, doc))
+        .and_then(|frame| state.frames.local_root_of(&state.dom, frame.id));
     root.and_then(|root| state.frames.local_root_data(root))
         .and_then(|data| data.input_monitor.as_ref())
         .map_or_else(Vec::new, |monitor| {

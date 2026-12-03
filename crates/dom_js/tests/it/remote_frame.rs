@@ -326,10 +326,10 @@ fn create_update_crash_delete_and_close_page_for_remote_frames() {
         token: remote_b,
         devtools_token: devtools_b,
         page: page_b,
-        parent: Some(FrameToken::Remote(remote_a)),
+        parent: None,
         previous_sibling: None,
-        is_main_frame: false,
-        replication: replication("child-b", "b.test", SandboxFlags::ORIGIN),
+        is_main_frame: true,
+        replication: replication("main-b", "b.test", SandboxFlags::ORIGIN),
     });
 
     let info_a = engine.remote_frame_info(remote_a).expect("remote A exists");
@@ -761,7 +761,7 @@ fn subframe_local_root_is_distinct_from_main_frame() {
         page,
         parent: None,
         previous_sibling: None,
-        is_main_frame: true,
+        is_main_frame: false,
         replication: replication("", "a.test", SandboxFlags::NONE),
     });
     engine.configure_local_root(
@@ -1021,4 +1021,203 @@ fn remote_frame_surface_id_updates_and_clears_on_crash() {
         }]
     );
     assert!(!engine.set_remote_frame_surface(RemoteFrameToken([0xEE; 16]), Some(surface_b)));
+}
+
+fn proxy(
+    page: dom_api::PageId,
+    token: RemoteFrameToken,
+    parent: Option<RemoteFrameToken>,
+    is_main_frame: bool,
+) -> RemoteFrameInit {
+    RemoteFrameInit {
+        token,
+        devtools_token: DevToolsFrameToken(token.0),
+        page,
+        parent: parent.map(FrameToken::Remote),
+        previous_sibling: None,
+        is_main_frame,
+        replication: replication("", "a.test", SandboxFlags::NONE),
+    }
+}
+
+/// A page has one main frame: its first local root until the browser says
+/// which is.
+#[test]
+fn a_pages_first_local_root_is_its_main_frame_until_told_otherwise() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let root = |engine: &mut V8Engine| {
+        let token = dom_api::new_frame_token();
+        engine.create_local_root(page, token, DevToolsFrameToken(token.0))
+    };
+    let first = root(&mut engine);
+    assert!(engine.is_main_frame_root(first));
+    let second = root(&mut engine);
+    assert!(engine.is_main_frame_root(first));
+    assert!(!engine.is_main_frame_root(second));
+
+    // Told it is a subframe's: the page has no main frame here.
+    let about = replication("", "a.test", SandboxFlags::NONE);
+    engine.configure_local_root(first, false, None, about.clone(), None);
+    assert!(!engine.is_main_frame_root(first));
+    assert!(!engine.is_main_frame_root(second));
+    // Told again of one that is not: the other stays what it is.
+    engine.configure_local_root(second, true, None, about.clone(), None);
+    engine.configure_local_root(first, false, None, about, None);
+    assert!(engine.is_main_frame_root(second));
+    assert!(!engine.is_main_frame_root(first));
+}
+
+/// A local root that takes the place of the proxy that is its page's main
+/// frame is the main frame from when the browser says so; the proxy is the
+/// page's until the first document commits.
+#[test]
+fn a_local_root_in_the_main_proxys_place_is_the_main_frame() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let main = RemoteFrameToken([0x31; 16]);
+    let child = RemoteFrameToken([0x32; 16]);
+    engine.create_remote_frame(proxy(page, main, None, true));
+    engine.create_remote_frame(proxy(page, child, Some(main), false));
+    assert!(engine.remote_frame_info(main).unwrap().is_main_frame);
+    assert!(!engine.remote_frame_info(child).unwrap().is_main_frame);
+
+    let about = replication("", "b.test", SandboxFlags::NONE);
+    // In a child's place: not the main frame.
+    let token = dom_api::new_frame_token();
+    let inner = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    assert!(!engine.is_main_frame_root(inner));
+    engine.configure_local_root(inner, false, Some(main), about.clone(), Some(child));
+    assert!(!engine.is_main_frame_root(inner));
+
+    // In the main frame's.
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    engine.configure_local_root(root, true, None, about, Some(main));
+    assert!(engine.is_main_frame_root(root));
+    assert!(engine.remote_frame_info(main).unwrap().is_main_frame);
+
+    engine
+        .create_window(root, "https://b.test/", Instant::now())
+        .expect("a window");
+    assert!(engine.is_main_frame_root(root));
+    assert!(!engine.is_main_frame_root(inner));
+    // The proxy went, with the one below it (the document that was's).
+    assert!(engine.remote_frame_info(main).is_none());
+    assert!(engine.remote_frame_info(child).is_none());
+    assert!(!engine.delete_remote_frame(child));
+
+    // Its document goes to another process again: the proxy is the main
+    // frame.
+    let back = RemoteFrameToken([0x33; 16]);
+    engine.swap_local_root_to_remote(root, proxy(page, back, None, true));
+    assert!(!engine.is_main_frame_root(root));
+    assert!(engine.remote_frame_info(back).unwrap().is_main_frame);
+}
+
+/// Where a proxy is comes from the tree: its page, its parent, and that it
+/// goes with the proxy it is below.
+#[test]
+fn a_proxy_goes_with_the_proxies_below_it() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let other = engine.create_page();
+    let [main, child, grandchild, second, elsewhere] =
+        [0x41, 0x42, 0x43, 0x44, 0x45].map(|byte| RemoteFrameToken([byte; 16]));
+    engine.create_remote_frame(proxy(page, main, None, true));
+    engine.create_remote_frame(proxy(page, child, Some(main), false));
+    engine.create_remote_frame(proxy(page, grandchild, Some(child), false));
+    engine.create_remote_frame(proxy(page, second, Some(main), false));
+    engine.create_remote_frame(proxy(other, elsewhere, None, false));
+
+    let info = engine.remote_frame_info(grandchild).unwrap();
+    assert_eq!(info.page, page);
+    assert_eq!(info.parent, Some(FrameToken::Remote(child)));
+    assert_eq!(info.owner, None);
+    assert!(!info.is_main_frame);
+    assert_eq!(engine.remote_frame_info(main).unwrap().parent, None);
+    assert_eq!(engine.remote_frame_info(elsewhere).unwrap().page, other);
+    assert!(!engine.remote_frame_info(elsewhere).unwrap().is_main_frame);
+
+    // Told of again as the main frame: its page's now.
+    engine.create_remote_frame(proxy(other, elsewhere, None, true));
+    assert!(engine.remote_frame_info(elsewhere).unwrap().is_main_frame);
+
+    // One deleted takes what is below it, nothing else.
+    assert!(engine.delete_remote_frame(child));
+    assert!(engine.remote_frame_info(child).is_none());
+    assert!(engine.remote_frame_info(grandchild).is_none());
+    assert!(!engine.delete_remote_frame(grandchild));
+    assert!(engine.remote_frame_info(second).is_some());
+
+    // A page closed takes its proxies, at any depth, and no other page's.
+    engine.close_page(page);
+    assert!(engine.remote_frame_info(main).is_none());
+    assert!(engine.remote_frame_info(second).is_none());
+    assert!(engine.remote_frame_info(elsewhere).is_some());
+}
+
+/// A local root's records go with it: its child frames' and its proxies',
+/// at any depth. Its client hears of the frames that were its document's
+/// only as it navigates: the browser takes what is below each with it.
+#[test]
+fn a_local_roots_frames_and_proxies_go_with_it() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    let client = RecordingClient::default();
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_frame_client(Box::new(client.clone()));
+    let url = "https://a.test/";
+    let [direct, nested] = [0x61, 0x62].map(|byte| RemoteFrameToken([byte; 16]));
+    // A child frame with a proxy in its document, and a proxy of its own.
+    let fill = |engine: &mut V8Engine| {
+        run_in(
+            engine,
+            root,
+            url,
+            "const f1 = document.createElement('iframe');
+             const f2 = document.createElement('iframe');
+             document.body.append(f1, f2);
+             f1.contentDocument.body.append(f1.contentDocument.createElement('iframe'));",
+        );
+        let children = engine.child_frames(root);
+        let inner = engine.child_frames(children[0]);
+        let about = replication("", "b.test", SandboxFlags::NONE);
+        let within = engine.frame_token(inner[0]).unwrap();
+        engine.swap_local_to_remote(within, nested, about.clone());
+        let second = engine.frame_token(children[1]).unwrap();
+        engine.swap_local_to_remote(second, direct, about);
+        (children[0], engine.frame_token(children[0]).unwrap())
+    };
+
+    let _ = commit_html(&mut engine, root, url);
+    let (child, child_token) = fill(&mut engine);
+    let _ = client.take();
+    let _ = engine
+        .create_window(root, "https://a.test/next", Instant::now())
+        .unwrap();
+    assert_eq!(
+        client.take(),
+        vec![
+            ClientEvent::Detached(FrameToken::Local(child_token)),
+            ClientEvent::Detached(FrameToken::Remote(direct)),
+        ]
+    );
+    assert_eq!(engine.all_frames(), [root]);
+    assert!(!engine.all_frames().contains(&child));
+    assert!(!engine.delete_remote_frame(direct));
+    assert!(!engine.delete_remote_frame(nested));
+
+    // Destroyed with the same in it.
+    let _ = commit_html(&mut engine, root, url);
+    fill(&mut engine);
+    assert_eq!(engine.all_frames().len(), 2);
+    drop(engine.destroy_local_root(root));
+    assert!(engine.all_frames().is_empty());
+    assert!(!engine.delete_remote_frame(direct));
+    assert!(!engine.delete_remote_frame(nested));
 }

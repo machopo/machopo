@@ -258,9 +258,11 @@ impl dom_api::FrameClient for Asks {
 /// didn't open, nor that opened it) stand beside, and what it asks.
 fn between_two_windows() -> (V8Engine, FrameId, LocalFrameToken, Asks) {
     let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    // Each top-level window has its own page.
     let page = engine.create_page();
     engine.create_remote_frame(init(page, OPENER, "opener"));
-    engine.create_remote_frame(init(page, GRAND, "other"));
+    let other = engine.create_page();
+    engine.create_remote_frame(init(other, GRAND, "other"));
     let own = engine.create_page();
     let token = dom_api::new_frame_token();
     let root = engine.create_local_root(own, token, DevToolsFrameToken(token.0));

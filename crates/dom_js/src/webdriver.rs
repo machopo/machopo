@@ -249,7 +249,7 @@ fn to_js<'s>(
                 let (state, _) = scope.state();
                 state
                     .frames
-                    .of_document(*document)
+                    .of_document(&state.dom, *document)
                     .map(|frame| frame.context.clone())
             }
             .ok_or_else(|| Failed::Because("an argument's window has gone".into()))?;
