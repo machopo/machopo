@@ -2203,8 +2203,29 @@ impl BrowserView {
                 let Some(tab) = tab else {
                     return Vec::new();
                 };
+                let was_resize_pending = self
+                    .contents(tab)
+                    .is_some_and(WebContents::is_resize_ack_pending);
                 if let Some((contents, mut peers, hosts)) = self.contents_peers_and_hosts_mut(tab) {
                     contents.on_navigation_event_with(hosts, &mut peers, event);
+                }
+                let cleared_resize_ack = was_resize_pending
+                    && self
+                        .contents(tab)
+                        .is_some_and(|c| !c.is_resize_ack_pending());
+                if cleared_resize_ack
+                    && self
+                        .contents_mut(tab)
+                        .is_some_and(WebContents::flush_deferred_resize)
+                {
+                    // Pipeline the next deferred resize to the renderer
+                    // immediately when Viz activates the previous
+                    // `LocalSurfaceId` (Chromium's
+                    // `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation`
+                    // calling `SynchronizeVisualProperties`), so it arrives
+                    // before the next `BeginFrame` instead of waiting an extra
+                    // UI tick and alternating odd/even frames.
+                    self.update();
                 }
                 self.forget_replaced_renderer(tab);
                 self.update_ui_needs_begin_frame();

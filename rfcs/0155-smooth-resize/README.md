@@ -1,7 +1,7 @@
 # RFC 0155：流暢 Resize（UI `BeginFrame` 合併、Resize 背壓、Commit Deadline 與 Windows DirectComposition）
 
 - 開始日期：2026-12-03
-- 狀態：🚧 已排程：2026-12-03（第 1 段決定 `1A`、`2A-1` 已確認；第 2、3 段於開工前確認）
+- 狀態：🚧 已排程：2026-12-03（第 1–3 段已完成：決定 `1A`、`2A-1`、`3A`、`4A` 與 `FrameTokenChanged` 立即管線化、`VizCompositorThread` 固定步進排程已實作；依第 3 段錄影與 release `MACHOPO_TRACE` 分析新增第 4 段降延遲優化，待確認設計）
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 
@@ -9,11 +9,11 @@
 
 ## 摘要
 
-本份分三個階段補齊連續 resize 的節流、延遲與平台呈現瓶頸，在不新增任何 `unsafe` 程式碼的前提下，讓三個平台的連續拖曳體感從約 15 FPS 提升至 30–60 FPS，並消除 Windows 上等待同步期間的畫面拉伸：
+本份分四個階段補齊連續 resize 的節流、延遲與平台呈現瓶頸，在不新增任何 `unsafe` 程式碼的前提下，讓三個平台的連續拖曳體感從約 15 FPS 提升至 30–60 FPS，並消除 Windows 上等待同步期間的畫面拉伸：
 
 1. **UI 60Hz `BeginFrame` 合併與 `WebContents` resize 背壓**：讓 `BrowserView` 的 `BROWSER_FRAME_SINK` 透過 Viz `BeginFrame` 合併連續的視窗 `Resized`、`ScaleFactorChanged` 與側邊欄拖曳（以 `EventLoopProxy` 喚醒，確保 Windows `WM_ENTERSIZEMOVE`、macOS `NSEventTrackingRunLoopMode` 與 Linux Wayland/X11 皆正常推進），並讓 `WebContents` 在主分頁上一版 `LocalSurfaceId` 尚未啟用前暫緩推進新序號（搭配 frame-count 逾時與崩潰／換行程／隱藏重置），避免連續拖拉每拍超車 renderer 而鎖死在 4 幀 deadline（~15 FPS）。
-2. **`ProxyImpl` BeginImplFrame commit deadline**：在視窗模式（`wait_for_all_pipeline_stages_before_draw == false`）的 `CompositorRunner` 加入短 commit deadline（2026-12-03 的看法：`8 ms`，且有 compositor 捲動時切為 `IMMEDIATE` 立即出幀），讓快頁面在同一個 `BeginFrame` 內完成 commit、raster 並送出，把單頁 resize 延遲從 2 幀（~25–33 ms）縮短到 1 幀以內（並避免慢頁捲動受 Windows 15.6 ms timer 粒度拖累）。
-3. **Windows DX12 切換至 `wgpu::Dx12SwapchainKind::DxgiFromVisual`**：利用 `wgpu` 30 內建的 DirectComposition visual swapchain（零 `unsafe`、`CreateSwapChainForComposition`）取代傳統 HWND swapchain，並顯式選取 `CompositeAlphaMode::Opaque`（搭配實測決定是否開啟 `WS_EX_NOREDIRECTIONBITMAP`），消除 Windows 等待同步期間的 DWM 拉伸變形。
+2. **`ProxyImpl` BeginImplFrame commit deadline**：在視窗模式（`wait_for_all_pipeline_stages_before_draw == false`）的 `CompositorRunner` 加入短 commit deadline（`8 ms`，且有 compositor 捲動時切為 `IMMEDIATE` 立即出幀），讓快頁面在同一個 `BeginFrame` 內完成 commit、raster 並送出，把單頁 resize 延遲從 2 幀（~25–33 ms）縮短到 1 幀以內（並避免慢頁捲動受 Windows 15.6 ms timer 粒度拖累）。
+3. **Windows DX12 切換至 `wgpu::Dx12SwapchainKind::DxgiFromVisual`**：利用 `wgpu` 30 內建的 DirectComposition visual swapchain（零 `unsafe`、`CreateSwapChainForComposition`）取代傳統 HWND swapchain，顯式選取 `CompositeAlphaMode::Opaque` 並在 Windows 視窗啟用 `WS_EX_NOREDIRECTIONBITMAP`（`with_no_redirection_bitmap(true)`），消除等待同步期間的 DWM 拉伸與黑邊閃爍；另於第 3 段依據 release `MACHOPO_TRACE` 實測補齊 `FrameTokenChanged` 解除背壓當下立即管線化補送 `UpdateVisualProperties` 與 `VizCompositorThread` 固定步進排程（`advance_interval`），消除單雙拍相位鎖死與 Windows 15.625 ms timer 導致的 32 Hz 漂移。
 
 ## 動機
 
@@ -82,7 +82,7 @@
   - `WebContents` 新增互動式背壓路徑（例如 `resize_interactive` 或帶模式參數的 `resize`）：
     - 記錄 `desired_visual_properties: (Size, f32)` 與 `resize_ack_pending: Option<(LocalSurfaceId, u8)>`（待確認的主分頁 `LocalSurfaceId` 與剩餘逾時 tick）。
     - 無 pending 時立刻推進 `ParentLocalSurfaceIdAllocator` 並送 `UpdateVisualProperties`；有 pending 時僅覆寫 `desired_visual_properties`，**不推進 `LocalSurfaceId`、不發 `UpdateVisualProperties`**（`BrowserView` 該拍提交的新 chrome 幀仍嵌入舊 pending `SurfaceRange`，並在 web view 的 `bounds` 變更時維持 `deadline_in_frames = Some(4)` 繼承 Viz 剩餘等待幀數，避免因序號未推進而提早打斷 `Tab(N)` 同步；純 Chrome 重繪因 `bounds` 未變仍維持 `None`）。
-    - 當主分頁 `FrameSinkId` 的 `FrameTokenChanged` 帶回同 `EmbedToken` 且 `>= pending_lsid` 的 `LocalSurfaceId` 時解除 pending；若 `desired_visual_properties` 與已送出值不同，主動請求下一次 UI `BeginFrame` 送出最終尺寸，確保滑鼠停手後尾幀必達。
+    - 當主分頁 `FrameSinkId` 的 `FrameTokenChanged` 帶回同 `EmbedToken` 且 `>= pending_lsid` 的 `LocalSurfaceId` 時解除 pending；若 `desired_visual_properties` 與已送出值不同，`BrowserView::on_contents_event` **當下立即**呼叫 `flush_deferred_resize()` 並透過 `self.update()` 更新根幀嵌入的 `SurfaceRange`（對齊 Chromium `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation` 立即呼叫 `SynchronizeVisualProperties`），讓下一版尺寸趕在緊接而來的 `BeginFrame` 之前送達 renderer，避免單雙拍相位鎖死，同時確保滑鼠停手後尾幀必達。（第 1 段原實作先採「等到下一拍 UI `BeginFrame` 才 flush」，經 2026-12-03 Windows 11 release 錄影與 `MACHOPO_TRACE` 驗證發現連續拖拉半數分頁幀因而浪費在舊尺寸上，第 3 段改為當下立即管線化補送。）
     - **防卡死安全網**：(a) 分頁隱藏（`set_visible(false)`）、`RendererGone`、`replace_renderer` 或自動化立即 `resize` 時一律清空 pending；(b) 每個 UI `BeginFrame` 遞減 pending 剩餘 tick（上限 `MAX_RESIZE_BACKPRESSURE_FRAMES = 6`，約 100 ms，略大於 Viz 4 幀 deadline），歸零即強制放行最新目標尺寸，避免卡死或 `render_blocked()` 頁面永遠收不到最終尺寸。
     - 頂層背壓只看**主分頁** `LocalSurfaceId`，不額外阻塞於慢 OOPIF（跨站子頁沿用既有的 4 幀 deadline + gutter 獨立追趕）。
 
@@ -101,16 +101,17 @@
     3. `CompositorRunner::run` 以各 `ProxyImpl` 最早的 `commit_deadline` 作為 `self.rx.recv_timeout(wait)` 上限；超時呼叫 `proxy.on_begin_frame_deadline()` 觸發 `finish_begin_frame()`（此時 `main_frame_in_flight` 仍為真，後續 `BeginFrame` 不會重啟主幀也不會重複等待 deadline，因此即使在 Windows 15.6 ms timer 下，卡死頁面也只觸發一次超時）。
   - 保留對 `ProxyImpl` 以顯式時間參數／`on_begin_frame_deadline()` 驅動的純同步單元測試介面，不依賴真實 `sleep`。
 
-### 3. 第 3 段：Windows DX12 `DxgiFromVisual`（DirectComposition）
+### 3. 第 3 段：Windows DX12 `DxgiFromVisual`（DirectComposition）與實測節奏修補
 
-主要檔案：`crates/viz/src/gpu_context.rs`、`crates/viz/src/wgpu_renderer.rs`、`crates/shell/src/window.rs`。
+主要檔案：`crates/viz/src/gpu_context.rs`、`crates/viz/src/wgpu_renderer.rs`、`crates/viz/src/thread.rs`、`crates/shell/src/window.rs`、`crates/shell/src/browser_view.rs`。
 
-- **切換 `DxgiFromVisual`（2026-12-03 的看法：4A）**：
-  - 在 `crates/viz/src/gpu_context.rs` 的 `instance_with` 中，於 `#[cfg(windows)]` 預設設定：
-    `descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env();`
-    （保留上游 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 環境變數供除錯或 RenderDoc 切回）。
-  - 在 `crates/viz/src/wgpu_renderer.rs` 的 `Output::surface` 中，若 `caps.alpha_modes` 包含 `wgpu::CompositeAlphaMode::Opaque` 則顯式指定 `config.alpha_mode = wgpu::CompositeAlphaMode::Opaque`（避開 `wgpu-hal` DX12 visual 回報 `Auto` 為首選而傳入 `DXGI_ALPHA_MODE_UNSPECIFIED` 的問題）。
-  - `crates/shell/src/window.rs` 在 `#[cfg(windows)]` 是否開啟 `with_no_redirection_bitmap(true)`（`WS_EX_NOREDIRECTIONBITMAP`），於第 3 段開工前在 Windows 11 真視窗上實測「開 vs 不開」在淺／深色主題放大瞬間的邊緣表現、WARP（`MACHOPO_GPU_ADAPTER=cpu`）、`about:gpucrash` device lost 重建與 `scenarios --window` 讀回後定案。
+- **切換 `DxgiFromVisual` 與 `WS_EX_NOREDIRECTIONBITMAP`（已決定的事項第 4 條：`4A`）**：
+  - `crates/viz/src/gpu_context.rs` 新增 `configure_instance_descriptor`，將 `descriptor.backend_options.dx12.presentation_system` 預設為 `wgpu::Dx12SwapchainKind::DxgiFromVisual` 並尊重 `wgpu::Dx12SwapchainKind::from_env()`（保留上游 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 供除錯或 RenderDoc 切回）。
+  - `crates/viz/src/wgpu_renderer.rs` 新增 `swap_chain_alpha_mode`：於 `Output::surface` 若 `caps.alpha_modes` 包含 `wgpu::CompositeAlphaMode::Opaque` 則顯式指定 `Opaque`（避開 `wgpu-hal` DX12 visual 回報 `Auto` 為首選），否則退回 surface 首選。
+  - `crates/shell/src/window.rs` 在 `#[cfg(windows)]` 開啟 `attrs.with_no_redirection_bitmap(true)`（`WS_EX_NOREDIRECTIONBITMAP`）：`winit` 0.30 註冊視窗類別時 `hbrBackground` 為 `NULL`，關閉冗餘的 GDI redirection bitmap 可避免放大瞬間在未覆蓋邊緣露出黑色背景並節省一塊全視窗緩衝；實測同時相容 RX 7900 XTX、WARP（`MACHOPO_GPU_ADAPTER=cpu`）、`about:gpucrash` 與 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 覆寫。
+- **`VizCompositorThread` 固定步進排程（`advance_interval`）**：
+  - 2026-12-03 release `MACHOPO_TRACE` 揭露 Windows 15.625 ms 預設 timer 粒度會把 `after(now, 16_667 µs)` 每次進位至 `31.25 ms`，把 `VizCompositorThread` 的 `BeginFrame`（含閒置動畫）與 4 幀 `deadline_tick_at` 一併鎖死在 32 Hz（4 幀同步延遲拉長為 125 ms）。
+  - `crates/viz/src/thread.rs` 改以 `advance_interval(scheduled, now, BEGIN_FRAME_INTERVAL)` 沿原固定格點推進（落後超過整拍才對齊 `now + interval` 防止補發風暴），在不引入 `timeBeginPeriod(1)` 或 `unsafe` 的前提下將 Windows 閒置與連續動畫／拖拉節奏拉回 ~60 Hz。
 
 ### 測試
 
@@ -136,9 +137,12 @@
    - `LayerTreeSettings`、`ProxyImpl` 與 `CompositorRunner` 實作動態模式（`IMMEDIATE` / `REGULAR`）commit deadline 與捲動搶佔；
    - `BrowserWindow` 啟用視窗／windowless deadline；
    - 完成 `compositor` 單元測試、mutation test 與 `scenarios`／`scenarios --window` 驗證。
-3. **第 3 段（Windows DX12 `DxgiFromVisual` 實測與切換＋收尾）**：
+3. **第 3 段（Windows DX12 `DxgiFromVisual` 實測與切換＋節奏修補）**：
    - 在 Windows 11 實測 `DxgiFromVisual` 搭配／不搭配 `with_no_redirection_bitmap(true)`、WARP、`about:gpucrash` 與 `--window` 截圖；
-   - 合入定案實作與單元測試，更新 `docs/limitations.md`、`docs/architecture.md` 與 `docs/test-gaps.md`。
+   - 合入 `4A`、`FrameTokenChanged` 立即管線化補送與 `VizCompositorThread` 固定步進排程，並更新 `docs/limitations.md`、`docs/architecture.md` 與 `docs/test-gaps.md`。
+4. **第 4 段（降低端到端拖曳延遲＋最終收尾）**：
+   - 依第 3 段 Windows 11 錄影分析（DWM 拉伸已 0%，但快速拖拉仍約有 80–120 ms 邊框落後與透明空隙），追加三項低風險、零 `unsafe` 的端到端降延遲優化：(1) resize 當幀縮減同步離屏 tile 預畫區（壓低 `TileManager::PrepareTiles` 11–20 ms）；(2) swapchain `desired_maximum_frame_latency = 1`（省 1 拍 DXGI 管線排隊）；(3) 閒置首拍 resize 立即送出（消掉起拖／反轉 ~16–24 ms 相位差）。
+   - 完成單元測試、mutation test、release `MACHOPO_TRACE` 對照與最終文件收尾。
 
 ## 缺點
 
@@ -166,27 +170,28 @@
 
 ## 已決定的事項
 
-2026-12-03 確認（第 1 段全部 2 項）：
+2026-12-03 全部確認：
 
 1. **決定 1（第 1 段）：選 `1A`——`BROWSER_FRAME_SINK` 訂閱 Viz `BeginFrame` 經 `EventLoopProxy`／channel 合併 UI Resize、跨螢幕 Scale 變更與側邊欄拖曳，自動化 `SetBounds` 與初始 `0×0` 走立即 flush**（2026-12-03，使用者決定）。
    - 選什麼：讓 `BrowserView` 透過 `SingleThreadProxy::set_needs_begin_frame` 訂閱 Viz `BeginFrame`，以 `EventLoopProxy::send_event`（windowless 走 channel）喚醒 UI 執行緒合併 `(size, scale)` 與側邊欄寬度；閒置首拍由 Viz 立即派發、無工作時回覆 `DidNotProduceFrame` 並取消訂閱；純 Chrome 互動維持立即重畫；自動化 `SetBounds` 與初始建立走立即 flush。
    - 不選什麼：不選 UI 執行緒時間戳＋`ControlFlow::WaitUntil`（`1B`，在 Windows `WM_ENTERSIZEMOVE` modal loop 下不觸發 `about_to_wait`／`WaitUntil`，會造成拖拉尾幀卡死直到放手）。
    - 理由：單一跨平台機制同時相容 Windows modal loop、macOS `NSEventTrackingRunLoopMode` 與 Linux Wayland/X11，零首幀延遲、與 Viz 16.67 ms 節奏天然對齊，並直接對齊 Chromium `ui::Compositor`。
-2. **決定 2（第 1 段）：選 `2A-1`——沿用 Viz surface activation 透傳 `LocalSurfaceId` 解除 `WebContents` resize 背壓，搭配 6 幀 UI `BeginFrame` 安全逾時、尾幀自動補發與背壓期間保留 `deadline_in_frames`**（2026-12-03，使用者決定）。
-   - 選什麼：擴充既有 `BeginFrameObserver::on_frame_token` 與 `ContentsEvent::FrameTokenChanged` 一併帶回 `ActivatedSurface.local_surface_id`；互動 resize 在主分頁 `>= pending_lsid` 激活前只更新 `desired_visual_properties`、不推進序號；解除當下若仍有未送目標則主動請求下拍 UI `BeginFrame` 保證尾幀收斂；每拍遞減 6 幀安全逾時，並於 `RendererGone`／`replace_renderer`／`set_visible(false)`／自動化立即 `resize` 時清空；背壓期間若 web view `bounds` 變更則維持 `deadline_in_frames = Some(4)` 避免提早打斷 Viz 同步，純 Chrome 重繪維持 `None`。
+2. **決定 2（第 1 段，並於第 3 段補齊立即管線化）：選 `2A-1`——沿用 Viz surface activation 透傳 `LocalSurfaceId` 解除 `WebContents` resize 背壓，解除當下立即管線化補送暫存新尺寸，搭配 6 幀 UI `BeginFrame` 安全逾時與背壓期間保留 `deadline_in_frames`**（2026-12-03，使用者決定）。
+   - 選什麼：擴充既有 `BeginFrameObserver::on_frame_token` 與 `ContentsEvent::FrameTokenChanged` 一併帶回 `ActivatedSurface.local_surface_id`；互動 resize 在主分頁 `>= pending_lsid` 激活前只更新 `desired_visual_properties`、不推進序號；解除當下若仍有未送目標則在 `BrowserView::on_contents_event` 立即 `flush_deferred_resize()` 並呼叫 `self.update()` 管線化送出；每拍遞減 6 幀安全逾時，並於 `RendererGone`／`replace_renderer`／`set_visible(false)`／自動化立即 `resize` 時清空；背壓期間若 web view `bounds` 變更則維持 `deadline_in_frames = Some(4)` 避免提早打斷 Viz 同步，純 Chrome 重繪維持 `None`。
    - 不選什麼：不選 Viz submission 提早解除（`2A-2`，內嵌 OOPIF 時可能過早推 `N+1` 餓死 OOPIF 同步），不選新增 Renderer → Browser `VisualPropertiesAck` IPC（`2B`，成本高且無法反映 Viz 實際激活）。
-   - 理由：零新 IPC、與無 OOPIF 情境的 submission 同時刻觸發、保護 OOPIF 同步、具備完整防卡死安全網，並對齊 Chromium `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation`。
+   - 理由：零新 IPC、與無 OOPIF 情境的 submission 同時刻觸發、保護 OOPIF 同步、避免單雙拍相位鎖死、具備完整防卡死安全網，並對齊 Chromium `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation`。
 3. **決定 3（第 2 段）：選 `3A`——`ProxyImpl` 採動態 `IMMEDIATE` / `REGULAR`（預設 8 ms）commit deadline 並支援 compositor 捲動搶佔**（2026-12-03，使用者決定）。
    - 選什麼：`LayerTreeSettings` 新增 `begin_impl_frame_deadline: Option<Duration>`（`Default` 為 `None`，`render_thread` 在 `wait_for_all_pipeline_stages_before_draw == false` 時啟用 `DEFAULT_BEGIN_IMPL_FRAME_DEADLINE = 8 ms`）；`ProxyImpl::begin_frame_at` 僅在 `starts_main_frame && !needs_redraw` 時進入 `REGULAR` 等待，commit／abort 提前到達即同拍 `draw_and_submit()`，等待中遇 compositor 捲動／隱藏／GPU 遺失立刻升級 `IMMEDIATE` 提前回答，超時後留著 `main_frame_in_flight = true` 避免後續幀重等；`CompositorRunner::run` 以多 `ProxyImpl` 最早 deadline 做 `recv_deadline` 並在任務後補查已到期 deadline。
    - 不選什麼：不選一律等固定 deadline（`3B`，慢頁面捲動在 Windows 15.6 ms timer 粒度下會掉幀），不選完整 `CompositorTimingHistory` 歷史估算器（`3C`，複雜度高且現階段無必要）。
    - 理由：兼顧快頁面 resize／rAF 省一拍（~16.7 ms）與慢頁面捲動 60 FPS 零退步，純狀態機可決定性單元測試且直接對齊 Chromium `cc::Scheduler`。
+4. **決定 4（第 3 段）：選 `4A`——Windows DX12 預設採用 `wgpu::Dx12SwapchainKind::DxgiFromVisual`（支援 `WGPU_DX12_PRESENTATION_SYSTEM` 覆寫）、優先選 `CompositeAlphaMode::Opaque` 並啟用 `with_no_redirection_bitmap(true)`，並以 `VizCompositorThread` 固定步進排程消除 Windows 32 Hz timer 漂移**（2026-12-03，使用者決定）。
+   - 選什麼：`gpu_context::configure_instance_descriptor` 預設 DX12 使用 `DxgiFromVisual` 並允許環境變數覆寫（如 `hwnd` 供 RenderDoc 使用）；`wgpu_renderer::swap_chain_alpha_mode` 優先選 `Opaque`；`window.rs` 在 Windows 上啟用 `WS_EX_NOREDIRECTIONBITMAP`（避開 `winit` `hbrBackground = NULL` 冗餘黑色 redirection surface）；`viz::thread::advance_interval` 沿固定格點推進 `next_begin_frame` 與 `deadline_tick_at`。
+   - 不選什麼：不選自寫 Win32 DirectComposition COM（`4B`，須新增大量 `unsafe` 與 `soundness.md` 維護成本），也不引入全域 `timeBeginPeriod(1)`。
+   - 理由：零 `unsafe`、改動精簡且於 Windows 11（RX 7900 XTX、WARP、`hwnd` 覆寫與 `about:gpucrash`）真視窗實測全數通過。
 
 ## 待決定
 
-第 1、2 段已無待決定事項；第 3 段的細項留待開工前實測確認：
-
-1. **決定 4（第 3 段，Windows `DxgiFromVisual` 與 `WS_EX_NOREDIRECTIONBITMAP`）**：第 3 段開始前在 Windows 11 實測 `4A`（開／關 `with_no_redirection_bitmap(true)`、WARP、device lost 與 `--window` 截圖）後定案。
-   - 2026-12-03 的看法：`4A`。
+第 4 段三項降延遲優化的細部策略（resize 當幀 `interest` 裁切範圍、`desired_maximum_frame_latency` 平台適用範圍與閒置首拍 resize 立即送出條件）將於第 4 段開工前列選項確認。
 
 ## 之後的可能
 

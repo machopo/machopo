@@ -222,7 +222,6 @@
 
 ## Compositor、layer 和 input
 
-- 不等 main thread 的模式（視窗）沒有 deadline：main thread 的結果一律晚一個 frame 才畫出來，即使它在那個 frame 裡就 commit 了。
 - 視窗被遮住或縮小時，renderer 照樣每個 `BeginFrame` 跑 main frame，只是 Viz 不畫：CPU 照樣在用（Chromium 會把被遮住的分頁設成隱藏，`WasHidden`，停掉 `BeginFrame` 和 `requestAnimationFrame`）。
 - 視窗模式的 `BeginFrame` 照固定的 16.7 ms，不跟 vsync；headless 一回答就送下一個。
 - scheduler 沒有 rendering 的防餓死（Chrome 的 compositor 的 queue 超過 100 ms 沒有 main frame 時升到很高的優先度）：main frame 的 task 和其他 task 照排進來的先後，通道很忙時 frame 照樣來，但排在已經排著的 task 後面。
@@ -274,7 +273,6 @@
 - 一個 client 的 frame 裡 root 以外的 render pass 加起來，最多是它的 root pass 的 8 倍面積，超過的 pass 不畫（畫它的 quad 什麼都不畫）；Viz 嵌入的 surface 成為自己的 pass 時，算嵌入它的 client 的。Chromium 沒有這個上限（它的 GPU process 用完記憶體時結束、Browser 再開一個），machopo 的 GPU 在 Browser 裡，不讓一個 renderer 要它畫無限多離屏的 texture。
 - Viz 的 `clip_rect` 是浮點數的矩形（Chromium 的 `SharedQuadState::clip_rect` 是整數的 `gfx::Rect`）：嵌入 surface 時，子 surface 的 clip 平移到嵌入的位置、再和嵌入的 clip 交起來，寬和高是右邊減左邊算的；位置有小數、寬或高是整數的 clip（例如裝置比例 1.5 時），算出來可能少一個 ulp，scissor 把位置和寬高各自取整數時就少一行或一列像素。Browser 把分頁嵌在整數像素上，所以只在子 surface 的 clip 有小數時碰到；嵌入 OOPIF 的畫面時會比較常見。之後照 Chromium 讓 compositor 送整數的 clip（往外取整數），或 Viz 從左右邊各自取整數再算寬高。
 - shared image 的生命週期是兩則訊息（建立、銷毀），Viz 讓 frame 拿著它畫的那幾個；沒有 cc 的 `ReturnResources`（Viz 告訴 client 哪些 resource 沒有 frame 在用了：machopo 的 client 自己決定什麼時候銷毀，Viz 只把像素的緩衝區還回去）。Viz 照舊整個畫面重畫（damage rect 送到了，但沒用來 partial swap）。
-- 連續拖曳視窗邊緣調整大小在 Windows 上仍有最後一項限制（`BrowserView` 已由 Viz 60Hz `BeginFrame` 合併互動式視窗／側邊欄拖曳調整大小、`WebContents` 透過 Viz 啟動回報的 `LocalSurfaceId` 做單一在途 resize 背壓（最多 6 幀安全逾時），renderer compositor 端 `ProxyImpl` 亦已加入動態 8 ms BeginImplFrame commit deadline 與捲動搶佔）：Windows 上 `wgpu` 目前建的是 HWND swapchain（`DXGI_SCALING_STRETCH`、尚未採用 DirectComposition 的 `DXGI_SCALING_NONE`），Viz 延後重繪等待同步期間 DWM 會將舊尺寸畫面拉長填滿視窗，直到下一次 present。
 - `about:demo` 的 GPU 那份比活著的 texture 多約 95 MB，跟著動畫出現（每個 frame 上傳一個 tile、畫一個 frame），不會繼續長；不是 texture 建立和銷毀造成的（重用 texture 試過，省不下來），原因還沒查到。
 - tile 的記憶體預算（`browser::tile_memory_limit`）在 renderer 啟動時定：視窗移到另一個螢幕不跟著變（Chromium 也只看啟動時的 `initial_screen_size`）；headless 的是啟動時的視窗，`Browser.setWindowBounds` 之後也不變。canvas 成為 layer 時的快照不算在預算裡（Viz 的上限照樣算它）。Viz 在 `DestroySharedImage` 時就不算那張了，但 frame 畫著它時 texture 留到下一個 frame。
 - tile 和 canvas 的 texture 重用的方式和 cc 的 `ResourcePool` 不同：texture 的池子在 Viz 這一側（一個 device 一個），shared image 被銷毀、畫它的 frame 也換掉時才還回去，只照大小找；最多留 32 MB、256 張，超過時放掉最舊的，沒有閒置逾時（閒著的最多多佔 32 MB，到 device 遺失或程式結束）。Viz 自己上傳的資源（沒有 shared image、像素跟著 frame 來的）不重用。compositor 這一側另有 tile 的像素緩衝區的池子（raster 直接畫進去、交給 Viz、用完還回來）：最多留 64 塊，只照長度找，沒有閒置逾時也不照記憶體的壓力放掉（256×256 的 tile 一塊 256 KiB，最多約 16 MB）。

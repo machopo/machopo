@@ -511,6 +511,9 @@ impl Output {
             .get_default_config(&context.adapter, size.width.max(1), size.height.max(1))
             .ok_or("surface is not supported by the adapter")?;
         config.format = format;
+        if let Some(alpha_mode) = swap_chain_alpha_mode(&caps.alpha_modes) {
+            config.alpha_mode = alpha_mode;
+        }
         config.present_mode = wgpu::PresentMode::AutoVsync;
         // Only when asked: copying from the surface costs some drivers an
         // optimization (Metal's `framebufferOnly`).
@@ -1552,6 +1555,19 @@ fn swap_chain_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFor
         .or_else(|| formats.next())
 }
 
+/// Which composite alpha mode a window surface should use: `Opaque` whenever
+/// offered (DirectComposition surfaces list `Auto`, `Inherit`, `Opaque`,
+/// `PostMultiplied`, and `PreMultiplied`, and choosing `Opaque` avoids DWM
+/// alpha-blending the browser window with the desktop behind it), else the
+/// surface's own first choice.
+fn swap_chain_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> Option<wgpu::CompositeAlphaMode> {
+    modes
+        .iter()
+        .copied()
+        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)
+        .or_else(|| modes.first().copied())
+}
+
 /// A frame being copied from the surface into a buffer the CPU can map
 /// (what Skia's `readPixels` does for a `CopyOutputRequest` in Chromium).
 struct Readback {
@@ -1890,6 +1906,22 @@ mod tests {
         );
         assert_eq!(swap_chain_format(&[Bgra8UnormSrgb]), Some(Bgra8UnormSrgb));
         assert_eq!(swap_chain_format(&[]), None);
+    }
+
+    #[test]
+    fn the_swap_chain_alpha_mode_prefers_opaque() {
+        use wgpu::CompositeAlphaMode::*;
+        // DirectComposition on DX12 offers Auto and Inherit before Opaque.
+        assert_eq!(
+            swap_chain_alpha_mode(&[Auto, Inherit, Opaque, PostMultiplied, PreMultiplied]),
+            Some(Opaque)
+        );
+        // Without Opaque, fall back to the surface's first choice.
+        assert_eq!(
+            swap_chain_alpha_mode(&[PreMultiplied, PostMultiplied]),
+            Some(PreMultiplied)
+        );
+        assert_eq!(swap_chain_alpha_mode(&[]), None);
     }
 
     /// Rows lose the padding the copy needed, and BGRA becomes RGBA.

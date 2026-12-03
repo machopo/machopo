@@ -25,6 +25,21 @@ fn after(instant: Instant, by: Duration) -> Instant {
     instant + by
 }
 
+/// Advances a periodic schedule (`scheduled`) by `interval` without compounding
+/// timer overshoots (e.g. Windows' 15.625 ms default timer tick rounding a
+/// 16.667 ms wait up to 31.25 ms, which would otherwise lock a 60 Hz cadence
+/// to 32 Hz). If the schedule fell more than one interval behind `now` (such as
+/// after an idle period), snaps forward to `now + interval` so no catch-up
+/// burst fires.
+fn advance_interval(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = after(scheduled, interval);
+    if next > now {
+        next
+    } else {
+        after(now, interval)
+    }
+}
+
 /// Spawns the Viz thread. `make_renderer` runs *on* that thread, so GPU
 /// device creation and every draw happen there.
 ///
@@ -230,7 +245,7 @@ where
                     notify_activated(&clients, &mut first_frames, activated);
                     deadline_tick_at = display
                         .has_pending_surfaces()
-                        .then(|| after(now, BEGIN_FRAME_INTERVAL));
+                        .then(|| advance_interval(tick_at, now, BEGIN_FRAME_INTERVAL));
                 } else if display.has_pending_surfaces() {
                     deadline_tick_at.get_or_insert_with(|| after(now, BEGIN_FRAME_INTERVAL));
                 } else {
@@ -241,7 +256,8 @@ where
                 }
                 if begin_frames.wants_begin_frame() && now >= next_begin_frame {
                     begin_frames.issue(now.saturating_duration_since(start).as_secs_f64() * 1000.0);
-                    next_begin_frame = after(now, BEGIN_FRAME_INTERVAL);
+                    next_begin_frame =
+                        advance_interval(next_begin_frame, now, BEGIN_FRAME_INTERVAL);
                     sent = now;
                     reported = false;
                 }
@@ -872,5 +888,25 @@ mod tests {
 
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn advance_interval_absorbs_coarse_timer_overshoot_without_bursting() {
+        let interval = BEGIN_FRAME_INTERVAL;
+        let t0 = Instant::now();
+        // Simulate Windows' 15.625 ms OS clock tick rounding 16.667 ms up to
+        // 31.25 ms on the first wake: the next target stays on the fixed grid
+        // (33.334 ms, only 2.084 ms ahead) so subsequent ticks land every
+        // 15.625 ms and hold ~60 Hz instead of drifting to 32 Hz.
+        let scheduled = after(t0, interval);
+        let woke_late = after(t0, Duration::from_micros(31_250));
+        let next = advance_interval(scheduled, woke_late, interval);
+        assert_eq!(next.duration_since(t0), Duration::from_micros(33_334));
+
+        // After a long idle gap (> 1 full interval behind), snap forward to
+        // `now + interval` instead of firing a catch-up burst.
+        let after_idle = after(t0, Duration::from_millis(500));
+        let snapped = advance_interval(scheduled, after_idle, interval);
+        assert_eq!(snapped.duration_since(after_idle), interval);
     }
 }

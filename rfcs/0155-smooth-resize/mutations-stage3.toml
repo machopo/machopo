@@ -1,0 +1,114 @@
+# Stage 3 mutation test specification (DX12 DirectComposition default & env override,
+# Opaque composite alpha mode selection, Viz fixed-rate BeginFrame stepping, and
+# immediate pipelined deferred-resize flush on FrameTokenChanged).
+timeout = 180
+
+[[mutant]]
+name = "viz: configure_instance_descriptor defaults DX12 to DxgiFromHwnd instead of DxgiFromVisual"
+file = "crates/viz/src/gpu_context.rs"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "instance_descriptor_defaults_dx12_to_direct_composition_and_respects_override"]
+from = '''    descriptor.backend_options.dx12.presentation_system =
+        dx12_presentation_override.unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);'''
+to = '''    descriptor.backend_options.dx12.presentation_system =
+        dx12_presentation_override.unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromHwnd);'''
+
+[[mutant]]
+name = "viz: configure_instance_descriptor ignores explicit DX12 presentation override"
+file = "crates/viz/src/gpu_context.rs"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "instance_descriptor_defaults_dx12_to_direct_composition_and_respects_override"]
+from = '''    descriptor.backend_options.dx12.presentation_system =
+        dx12_presentation_override.unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);'''
+to = '''    let _ = dx12_presentation_override;
+    descriptor.backend_options.dx12.presentation_system =
+        wgpu::Dx12SwapchainKind::DxgiFromVisual;'''
+
+[[mutant]]
+name = "viz: swap_chain_alpha_mode does not prefer CompositeAlphaMode::Opaque"
+file = "crates/viz/src/wgpu_renderer.rs"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "the_swap_chain_alpha_mode_prefers_opaque"]
+from = '''fn swap_chain_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> Option<wgpu::CompositeAlphaMode> {
+    modes
+        .iter()
+        .copied()
+        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)
+        .or_else(|| modes.first().copied())
+}'''
+to = '''fn swap_chain_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> Option<wgpu::CompositeAlphaMode> {
+    modes.first().copied()
+}'''
+
+[[mutant]]
+name = "viz: swap_chain_alpha_mode omits fallback when Opaque is not offered"
+file = "crates/viz/src/wgpu_renderer.rs"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "the_swap_chain_alpha_mode_prefers_opaque"]
+from = '''    modes
+        .iter()
+        .copied()
+        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)
+        .or_else(|| modes.first().copied())'''
+to = '''    modes
+        .iter()
+        .copied()
+        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)'''
+
+[[mutant]]
+name = "viz: advance_interval drifts from now instead of advancing from scheduled grid"
+file = "crates/viz/src/thread.rs"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "advance_interval_absorbs_coarse_timer_overshoot_without_bursting"]
+from = '''fn advance_interval(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = after(scheduled, interval);
+    if next > now {
+        next
+    } else {
+        after(now, interval)
+    }
+}'''
+to = '''fn advance_interval(_scheduled: Instant, now: Instant, interval: Duration) -> Instant {
+    after(now, interval)
+}'''
+
+[[mutant]]
+name = "viz: advance_interval fails to snap forward after a long idle period"
+file = "crates/viz/src/thread.rs"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "advance_interval_absorbs_coarse_timer_overshoot_without_bursting"]
+from = '''fn advance_interval(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = after(scheduled, interval);
+    if next > now {
+        next
+    } else {
+        after(now, interval)
+    }
+}'''
+to = '''fn advance_interval(scheduled: Instant, _now: Instant, interval: Duration) -> Instant {
+    after(scheduled, interval)
+}'''
+
+[[mutant]]
+name = "shell: on_contents_event skips pipelined flush_deferred_resize when backpressure clears"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "interactive_resize_coalesces_until_begin_frame_and_backpressures_tab"]
+from = '''                if cleared_resize_ack
+                    && self
+                        .contents_mut(tab)
+                        .is_some_and(WebContents::flush_deferred_resize)
+                {'''
+to = '''                if false
+                    && cleared_resize_ack
+                    && self
+                        .contents_mut(tab)
+                        .is_some_and(WebContents::flush_deferred_resize)
+                {'''
+
+[[mutant]]
+name = "shell: on_contents_event skips self.update() after pipelined flush_deferred_resize"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "interactive_resize_coalesces_until_begin_frame_and_backpressures_tab"]
+from = '''                    // Pipeline the next deferred resize to the renderer
+                    // immediately when Viz activates the previous
+                    // `LocalSurfaceId` (Chromium's
+                    // `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation`
+                    // calling `SynchronizeVisualProperties`), so it arrives
+                    // before the next `BeginFrame` instead of waiting an extra
+                    // UI tick and alternating odd/even frames.
+                    self.update();'''
+to = '''                    // Mutant: omit root frame update after pipelined flush.'''

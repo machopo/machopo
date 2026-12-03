@@ -3373,17 +3373,24 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     );
 
     // 5. Replay deferred tab messages and let the tab activate `seq_after_first`:
-    //    FrameTokenChanged clears backpressure, stays subscribed for the
-    //    trailing deferred resize (`680x480`), and the next UI BeginFrame
-    //    advances the tab to `seq_after_first + 1`.
+    //    FrameTokenChanged clears backpressure and immediately pipelines the
+    //    trailing deferred resize (`680x480`, `seq_after_first + 1`) to the tab
+    //    and BROWSER root frame without waiting for an extra UI BeginFrame.
     for msg in deferred_tab {
         window.viz_message(msg);
     }
     let start = Instant::now();
-    while window.view.web_contents().is_resize_ack_pending() {
+    while window
+        .view
+        .web_contents()
+        .surface_id()
+        .local_surface_id
+        .parent_sequence_number
+        == seq_after_first
+    {
         assert!(
             start.elapsed() < TIMEOUT,
-            "tab activates first resized lsid"
+            "tab activates first resized lsid and immediately pipelines deferred resize"
         );
         window.send_begin_frames();
         if let Ok(msg) = window.viz.recv_timeout(Duration::from_millis(5)) {
@@ -3401,16 +3408,6 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
             window.view.on_contents_event(tab, event);
         }
     }
-    assert!(
-        window.view.web_contents().has_pending_resize_work(),
-        "deferred trailing resize must remain queued after activation"
-    );
-    window.send_begin_frames();
-    assert!(
-        window.ui_begin_frames.try_recv().is_ok(),
-        "BROWSER_FRAME_SINK must remain subscribed to flush deferred trailing resize"
-    );
-    assert_eq!(window.view.on_ui_begin_frame(), None);
     assert_eq!(
         window
             .view
@@ -3419,7 +3416,34 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
             .local_surface_id
             .parent_sequence_number,
         seq_after_first + 1,
-        "trailing BeginFrame must flush deferred resize to tab"
+        "FrameTokenChanged must immediately pipeline deferred resize to tab without waiting for an extra UI BeginFrame"
+    );
+    assert!(
+        window.view.web_contents().is_resize_ack_pending(),
+        "pipelined deferred resize must re-arm backpressure for the new lsid"
+    );
+    let mut saw_pipelined_browser_frame = false;
+    while let Ok(msg) = window.viz.try_recv() {
+        if let VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. }) =
+            &msg
+            && *sink == BROWSER_FRAME_SINK
+            && frame
+                .metadata
+                .activation_dependencies
+                .iter()
+                .any(|id| id.local_surface_id.parent_sequence_number == seq_after_first + 1)
+        {
+            assert_eq!(
+                frame.metadata.deadline_in_frames,
+                protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES
+            );
+            saw_pipelined_browser_frame = true;
+        }
+        window.viz_message(msg);
+    }
+    assert!(
+        saw_pipelined_browser_frame,
+        "pipelined flush on FrameTokenChanged must update BROWSER's embedded SurfaceRange immediately"
     );
 
     // 6. Once the trailing resize activates with no further work queued,

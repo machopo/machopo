@@ -299,6 +299,17 @@ impl App {
         let mut attrs = Window::default_attributes()
             .with_title("machopo")
             .with_inner_size(LogicalSize::new(1024.0, 768.0));
+        // On Windows, Viz presents via DX12 DirectComposition (`DxgiFromVisual`,
+        // or flip-model HWND when overridden). Disabling the unused GDI
+        // redirection bitmap (`WS_EX_NOREDIRECTIONBITMAP`) avoids a redundant
+        // back buffer and prevents winit's `hbrBackground = NULL` redirection
+        // surface from flashing black at uncovered edges while growing the
+        // window.
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows as _;
+            attrs = attrs.with_no_redirection_bitmap(true);
+        }
         let pipe = self.automating.as_ref().and_then(|a| a.pending.as_ref());
         let network = pipe.cloned().unwrap_or_default();
         let automation = pipe.is_some();
