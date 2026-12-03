@@ -662,8 +662,9 @@ impl Frames {
     /// Local root `root`'s child frames (both local and remote proxies owned
     /// within `root`'s documents) gone when `root` commits a new document:
     /// `root`'s client is told of its direct detached children, leaving all
-    /// other local roots untouched.
-    pub(crate) fn clear_children(&mut self, root: FrameId) {
+    /// other local roots untouched. Returns the removed local frames so the
+    /// caller can reset their detached security tokens.
+    pub(crate) fn clear_children(&mut self, root: FrameId) -> Vec<Frame> {
         let root_token = self.token(root);
         let (removed, kept): (Vec<Frame>, Vec<Frame>) = std::mem::take(&mut self.frames)
             .into_iter()
@@ -684,6 +685,7 @@ impl Frames {
             })
             .unwrap_or_default();
         self.tell_removed(root, &removed, &direct_remotes, root);
+        removed
     }
 
     /// Removes local root `root` and every frame (and owned remote proxy) in
@@ -903,19 +905,29 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         })
     };
     let opaque = sandbox.contains(dom_api::SandboxFlags::ORIGIN);
-    // Its initial `about:blank`'s origin, its parent's; a new opaque one
-    // sandboxed so.
-    let token = if opaque {
-        None
-    } else {
+    let parent_has_domain = !opaque && {
         let (state, _) = scope.state();
-        state.frames.get(parent).map(|frame| frame.context.clone())
-    }
-    .map(|parent| v8::Local::new(scope.scope(), parent).get_security_token(scope.scope()));
-    match token {
-        Some(token) => context.set_security_token(token),
-        None if opaque => set_origin_token(scope, context, None),
-        None => {}
+        state
+            .dom
+            .read(|cx| cx.has_document_domain(cx.document_of(owner.get(cx.gc))))
+    };
+    // Its initial `about:blank`'s origin, its parent's; a new opaque one
+    // sandboxed so. If the parent has set `document.domain`, keep V8's default
+    // unique token so cross-realm checks go through `same_origin_domain`.
+    if opaque {
+        set_origin_token(scope, context, None);
+    } else if parent_has_domain {
+        context.use_default_security_token();
+    } else {
+        let parent_context = {
+            let (state, _) = scope.state();
+            state.frames.get(parent).map(|frame| frame.context.clone())
+        };
+        if let Some(parent_context) = parent_context {
+            let token =
+                v8::Local::new(scope.scope(), parent_context).get_security_token(scope.scope());
+            context.set_security_token(token);
+        }
     }
     let global = v8::Global::new(scope.scope(), context);
     let (document, document_id) = window_document(scope, context);
@@ -994,6 +1006,9 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         cx.set_page_focused(window, focused);
         cx.set_page_hidden(window, parent.is_some_and(|parent| cx.page_hidden(parent)));
         cx.set_initial_about_blank(doc);
+        if !opaque {
+            cx.set_origin_source(doc, parent_doc);
+        }
         dom_api::set_document_sandbox(cx, doc, sandbox);
         cx.set_document_origin_agent_cluster(
             doc,
@@ -1174,16 +1189,26 @@ pub(crate) fn open_window(
     if sandbox.contains(dom_api::SandboxFlags::ORIGIN) {
         set_origin_token(scope, context, None);
     } else {
-        let opener_context = {
+        let opener_has_domain = {
             let (state, _) = scope.state();
             state
-                .frames
-                .get(opener_frame)
-                .map(|frame| frame.context.clone())
+                .dom
+                .read(|cx| cx.has_document_domain(opener.get(cx.gc)))
         };
-        if let Some(opener_context) = opener_context {
-            let opener_context = v8::Local::new(scope.scope(), opener_context);
-            context.set_security_token(opener_context.get_security_token(scope.scope()));
+        if opener_has_domain {
+            context.use_default_security_token();
+        } else {
+            let opener_context = {
+                let (state, _) = scope.state();
+                state
+                    .frames
+                    .get(opener_frame)
+                    .map(|frame| frame.context.clone())
+            };
+            if let Some(opener_context) = opener_context {
+                let opener_context = v8::Local::new(scope.scope(), opener_context);
+                context.set_security_token(opener_context.get_security_token(scope.scope()));
+            }
         }
     }
     let global = v8::Global::new(scope.scope(), context);
@@ -1991,6 +2016,7 @@ pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot) 
         state.layouts.restore_root(local_root, Some(layout));
     }
     // Their realms have gone for the inspector too.
+    reset_detached_tokens(scope.scope(), &removed);
     for removed in &removed {
         crate::devtools::realm_destroyed(scope.scope(), &removed.context);
     }
@@ -2246,6 +2272,7 @@ pub(crate) fn discard_descendants(scope: &mut Scope<'_, '_, '_>, frame: FrameId)
     state
         .frames
         .tell_removed(local_root, &removed, &direct_remotes, frame);
+    reset_detached_tokens(scope.scope(), &removed);
     for removed in &removed {
         crate::devtools::realm_destroyed(scope.scope(), &removed.context);
     }
@@ -2415,6 +2442,7 @@ pub(crate) fn swap_local_to_remote(
         layout.child_frame_removed(frame_id);
         state.layouts.restore_root(local_root, Some(layout));
     }
+    reset_detached_tokens(scope.scope(), &removed);
     for removed in &removed {
         crate::devtools::realm_destroyed(scope.scope(), &removed.context);
     }
@@ -2509,20 +2537,29 @@ pub(crate) fn swap_remote_to_local(
             .read(|cx| sandbox | dom_api::document_sandbox(cx, cx.document_of(owner.get(cx.gc))))
     };
     let opaque = combined_sandbox.contains(dom_api::SandboxFlags::ORIGIN);
-    let token = if opaque {
-        None
-    } else {
+    let parent_has_domain = !opaque && {
         let (state, _) = scope.state();
         state
-            .frames
-            .get(parent_id)
-            .map(|frame| frame.context.clone())
-    }
-    .map(|parent| v8::Local::new(scope.scope(), parent).get_security_token(scope.scope()));
-    match token {
-        Some(token) => context.set_security_token(token),
-        None if opaque => set_origin_token(scope, context, None),
-        None => {}
+            .dom
+            .read(|cx| cx.has_document_domain(cx.document_of(owner.get(cx.gc))))
+    };
+    if opaque {
+        set_origin_token(scope, context, None);
+    } else if parent_has_domain {
+        context.use_default_security_token();
+    } else {
+        let parent_context = {
+            let (state, _) = scope.state();
+            state
+                .frames
+                .get(parent_id)
+                .map(|frame| frame.context.clone())
+        };
+        if let Some(parent_context) = parent_context {
+            let token =
+                v8::Local::new(scope.scope(), parent_context).get_security_token(scope.scope());
+            context.set_security_token(token);
+        }
     }
     let global = v8::Global::new(scope.scope(), context);
     let (document, document_id) = window_document(scope, context);
@@ -2554,6 +2591,9 @@ pub(crate) fn swap_remote_to_local(
         cx.set_page_focused(window, parent_win.is_some_and(|w| cx.page_focused(w)));
         cx.set_page_hidden(window, parent_win.is_some_and(|w| cx.page_hidden(w)));
         cx.set_initial_about_blank(doc);
+        if !opaque {
+            cx.set_origin_source(doc, parent_doc);
+        }
         dom_api::set_document_sandbox(cx, doc, combined_sandbox);
         cx.set_document_origin_agent_cluster(
             doc,
@@ -2671,6 +2711,44 @@ pub(crate) fn focus_remote_frame(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot
     }
 }
 
+/// Resets detached frames' realms to V8's default (unique) security token once
+/// they leave `state.frames`, so a later `document.domain` change on a shared
+/// origin document never leaves a stale matching token on a detached realm.
+pub(crate) fn reset_detached_tokens(scope: &mut v8::PinScope<'_, '_>, removed: &[Frame]) {
+    for frame in removed {
+        v8::Local::new(scope, &frame.context).use_default_security_token();
+    }
+}
+
+/// Updates the V8 security token of every active realm whose origin document
+/// had `document.domain` set (Blink's `LocalWindowProxy::UpdateSecurityOrigin`):
+/// resets each to V8's default (unique) token so subsequent cross-realm checks
+/// go through `CrossOrigin::may_access` and `dom_api::same_origin_domain`.
+pub(crate) fn update_domain_tokens(scope: &mut Scope<'_, '_, '_>) {
+    let contexts: Vec<v8::Global<v8::Context>> = {
+        let (state, _) = scope.state();
+        let changed = state.dom.take_domain_changes();
+        if changed.is_empty() {
+            return;
+        }
+        state.dom.read(|cx| {
+            state
+                .frames
+                .iter()
+                .filter(|frame| {
+                    let origin_id = cx.node_id(cx.origin_document(frame.document.get(cx.gc)));
+                    changed.contains(&origin_id)
+                })
+                .map(|frame| frame.context.clone())
+                .collect()
+        })
+    };
+    let v8_scope = scope.scope();
+    for context in contexts {
+        v8::Local::new(v8_scope, &context).use_default_security_token();
+    }
+}
+
 /// A realm's V8 security token: its document's origin, so that realms of
 /// the same origin reach each other's objects and the others get a
 /// `TypeError` from V8's access check.
@@ -2679,12 +2757,17 @@ pub(crate) fn set_security_token(
     context: v8::Local<'_, v8::Context>,
     url: &str,
     parent: Option<&v8::Global<v8::Context>>,
+    parent_has_domain: bool,
 ) {
     let inherits = url.starts_with("about:");
     if inherits && let Some(parent) = parent {
-        let parent = v8::Local::new(scope.scope(), parent);
-        let token = parent.get_security_token(scope.scope());
-        context.set_security_token(token);
+        if parent_has_domain {
+            context.use_default_security_token();
+        } else {
+            let parent = v8::Local::new(scope.scope(), parent);
+            let token = parent.get_security_token(scope.scope());
+            context.set_security_token(token);
+        }
         return;
     }
     set_origin_token(

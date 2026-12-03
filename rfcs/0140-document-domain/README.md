@@ -1,7 +1,7 @@
 # RFC 0140：`Origin-Agent-Cluster` 和 `document.domain`
 
 - 開始日期：2026-11-30
-- 狀態：👍 已接受：2026-11-30（2026-12-02 依 M4 現況更新）
+- 狀態：✅ 已完成：2026-12-02（驗收結果見 `progress.md`）
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖的 **`G`**。大方向在 [RFC 0122](../0122-site-isolation/README.md) 的已決定的事項第 3 條定過：照 Chrome 現在的做法（D2），排在 process 照 site 分之後。2026-12-02 於 M4（OOPIF、COOP、COEP／`SharedArrayBuffer`、`window.open`）皆合入 `main` 後更新本 RFC，將原預留於 `SiteInfo::for_origin` 的顯式 `?1` 獨立行程、cross-origin isolated 整合、`dom::AgentCluster` 升級與 `WebAssembly.Module` structured clone 一併定案。
@@ -121,8 +121,8 @@ frames[0].postMessage(wasmMod, "*") // 同 site-keyed agent cluster，收到 mes
 
 - **`crates/dom` 依賴 `site`**（無循環依賴，`site` 只依賴 `psl` 與 `url`）：
   - `DocumentData` 新增兩個欄位：
-    - `origin_agent_cluster: Cell<bool>`：commit 時給的值；不經 Browser 的繼承 origin 文件（初始 `about:blank`、`srcdoc`、`javascript:`）透過 `origin_document` 繼承，與 `window.open` 初始 `about:blank` 一致。
-    - `domain: LocalExternal<RefCell<Option<String>>>`（或等價欄位）：記在 `origin_document` 上，共用同一個 `origin_document` 的文件（如 `about:blank`、`srcdoc`）讀寫同步生效。
+    - `origin_agent_cluster: Cell<bool>`：commit 時給的值；不經 Browser 的繼承 origin 文件（初始 `about:blank`、`srcdoc`、`javascript:`）透過 `origin_document` 繼承，與 `window.open` 初始 `about:blank` 一致。實作時發現 `<iframe src="javascript:...">` 的 `run_child_commit` 可能在 `ensure_child_document` 建立 renderer 側 `self.doc(frame)` 之前觸發，因此透過 `child_origin_agent_cluster(&owner)` 直接查詢 `cx.content_document(owner)` 確保初始 `about:blank` 轉 `javascript:` 不退回預設值。
+    - `domain: LocalExternal<RefCell<Option<String>>>`：記在 `origin_document` 上，共用同一個 `origin_document` 的文件（如 `about:blank`、`srcdoc`）讀寫同步生效。初始子 frame（`create_child`、`swap_remote_to_local`）及 `about:`／`javascript:` 導覽在非 opaque 時皆寫入 `origin_source` 指向父文件，確保 `iframe.remove()` 清除 `frame_owner` 後仍保留真實 origin 與共用 `origin_document`。
   - `dom::AgentCluster`（`crates/dom/src/agent_cluster.rs`）升級為 `{ group: u64, key: AgentClusterKey }`（已決定的事項第 5 條）：
     - `AgentClusterKey::Opaque(NodeId)`：opaque origin，以 `origin_document` 的 `NodeId` 區分（同文件／共享 `origin_document` 的 `about:blank`／dedicated worker 相等，跨 opaque 文件不相等；跨行程 `locked_to_agent_cluster` 仍給永不相等的獨立鍵）。
     - `AgentClusterKey::Origin(url::Origin)`：tuple origin 且 `origin_agent_cluster == true`（含 COI、預設、`?1`）。
@@ -150,6 +150,7 @@ frames[0].postMessage(wasmMod, "*") // 同 site-keyed agent cluster，收到 mes
 - **Token 同步切換**（已決定的事項第 1、7 條）：
   - 沒設 domain 的文件，token 照舊是 tuple origin 序列化或 `"opaque N"`；設過 domain 的來源在 `inherit_origin`／新建初始 `about:blank`／`open_window`／`swap_remote_to_local` 繼承時也需檢查來源 `origin_document` 是否已設 domain，若是則直接呼叫 `context.use_default_security_token()`。
   - `queue_microtasks`（呼叫返回 V8 前同步執行）檢查 `microtasks.domains()`：取出 `domain_changes`，遍歷 `State::frames` 中所有活躍 `Frame`，凡 `cx.origin_document(frame.document)` 命中者皆呼叫 `context.use_default_security_token()`。
+  - 凡離開 `State::frames` 的 frame（導覽 `detach_global()`、`discard_child`、`discard_descendants`、`clear_children`、`swap_local_to_remote`）一併呼叫 `use_default_security_token()`（`reset_detached_tokens`），確保已移除的 `about:blank` 在父頁日後改設 `document.domain` 時不會因保留舊共用 token 而繞過 `same_origin_domain`。
 - **`CrossOrigin::may_access`**：
   - `accessed.get_creation_context(scope)` 為 `None`（`RemoteWindow`／`RemoteLocation`）直接回 `false`。
   - 兩邊 security token `strict_equals` 相等時直接放行（未設 domain 的同源快路徑）。

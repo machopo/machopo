@@ -4,6 +4,9 @@
 //! the table's interface objects on it; and its timers run by the host's
 //! clock.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use dom::Window;
 use dom_api::ApiCx;
 use elise::Persistent;
@@ -12,6 +15,27 @@ use crate::front::wrap_new_object;
 use crate::listeners::Host;
 use crate::state::{self, Scope};
 use crate::templates;
+
+/// The `NodeId` of a window realm's current `Document`, kept in a V8 context
+/// slot so `CrossOrigin::may_access` can evaluate `same_origin_domain` even
+/// after the realm's global proxy has been detached to a later document
+/// (Blink's `LocalDOMWindow::GetSecurityOrigin` via creation context).
+///
+/// Uses `Rc` only because `rusty_v8::Context::set_slot` stores `Rc<T>`, and
+/// is only read on the cross-origin slow path.
+pub(crate) struct RealmDocument(Cell<dom::NodeId>);
+
+pub(crate) fn realm_document(context: v8::Local<'_, v8::Context>) -> Option<dom::NodeId> {
+    context.get_slot::<RealmDocument>().map(|slot| slot.0.get())
+}
+
+pub(crate) fn set_realm_document(context: v8::Local<'_, v8::Context>, id: dom::NodeId) {
+    if let Some(slot) = context.get_slot::<RealmDocument>() {
+        slot.0.set(id);
+    } else {
+        context.set_slot(Rc::new(RealmDocument(Cell::new(id))));
+    }
+}
 
 /// A new realm of the isolate whose global is a new window, of a new HTML
 /// document at `url`; its global proxy `proxy` if given (a window proxy
@@ -47,7 +71,7 @@ pub fn create_window_realm<'s>(
     );
     let scope = &mut v8::ContextScope::new(scope, context);
     let proxy = context.global(scope);
-    {
+    let doc_id = {
         let mut scope = state::scope(scope).expect("installed");
         let (state, mut no_gc) = scope.state_mut();
         state.dom.mutate(|cx| {
@@ -56,8 +80,10 @@ pub fn create_window_realm<'s>(
             let window = cx.create_window(document);
             cx.set_context_cross_origin_isolated(cx.window_context(window), cross_origin_isolated);
             wrap_new_object(&mut no_gc, cx, proxy, window.into());
-        });
-    }
+            cx.node_id(document)
+        })
+    };
+    set_realm_document(context, doc_id);
     templates::install(scope, proxy, templates::GlobalKind::Window);
     update_cached_accessors(&mut state::scope(scope).expect("installed"), proxy);
     crate::window_properties::install_in_realm(&mut state::scope(scope).expect("installed"), proxy);

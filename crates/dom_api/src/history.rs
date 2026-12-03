@@ -57,7 +57,8 @@ pub(crate) fn may_navigate<'gc>(
             .and_then(|id| cx.node_by_id(id)),
     };
     if url.scheme() == "javascript"
-        && !initiator.is_some_and(|initiator| crate::frame::same_origin(cx, initiator, document))
+        && !initiator
+            .is_some_and(|initiator| crate::frame::same_origin_domain(cx, initiator, document))
     {
         return false;
     }

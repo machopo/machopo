@@ -592,6 +592,37 @@ impl<'gc> Cx<'_, 'gc> {
             .is_none_or(|data| data.origin_agent_cluster.get())
     }
 
+    /// The relaxed domain set via `document.domain` on `document`'s
+    /// `origin_document`, if any.
+    pub fn document_domain(&self, document: NodeRef<'gc>) -> Option<String> {
+        let origin_doc = self.origin_document(document);
+        self.document_data(origin_doc)
+            .and_then(|data| data.into_ref().domain.borrow().clone())
+    }
+
+    /// Whether `document`'s `origin_document` has had `document.domain` set.
+    pub fn has_document_domain(&self, document: NodeRef<'gc>) -> bool {
+        let origin_doc = self.origin_document(document);
+        self.document_data(origin_doc)
+            .is_some_and(|data| data.into_ref().domain.borrow().is_some())
+    }
+
+    /// Sets `document`'s `origin_document`'s relaxed domain (HTML's
+    /// `document.domain` setter) and records the change in `Microtasks::DOMAINS`
+    /// so the engine updates affected realms' V8 security tokens synchronously
+    /// before returning to script.
+    pub fn set_document_domain(&self, document: NodeRef<'gc>, domain: String) {
+        let origin_doc = self.origin_document(document);
+        *self.ensure_document_data(origin_doc).domain.borrow_mut() = Some(domain);
+        self.changes
+            .domain_changes
+            .borrow_mut()
+            .push(self.node_id(origin_doc));
+        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | Microtasks::DOMAINS);
+    }
+
     /// `document`'s loader is `loader`, as its host committed it.
     pub fn set_document_loader(&self, document: NodeRef<'gc>, loader: DocumentLoader) {
         let data = self.ensure_document_data(document);

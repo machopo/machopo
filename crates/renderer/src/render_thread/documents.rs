@@ -5639,13 +5639,17 @@ fn compute_intersections(
                         continue;
                     }
                     // The top-level viewport's rect and margin aren't given
-                    // to a target of another origin (Intersection Observer's
-                    // `rootBounds` null, the margin not applied).
+                    // to a target that isn't same origin-domain (Intersection
+                    // Observer's `rootBounds` null, the margin not applied).
                     // The top-level document is another renderer's when
                     // this tree is embedded by one: another site's.
                     let other = matches!(root, paint::IntersectionRoot::Implicit)
                         && (implicit != paint::ImplicitRoot::Viewport
-                            || !dom_api::same_origin(cx, cx.document_of(observation.target), top));
+                            || !dom_api::same_origin_domain(
+                                cx,
+                                cx.document_of(observation.target),
+                                top,
+                            ));
                     observations.push((index, observer, observation.target, root, options, other));
                 }
             }

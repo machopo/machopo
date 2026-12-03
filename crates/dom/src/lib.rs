@@ -505,6 +505,10 @@ pub struct DocumentData {
     /// Chrome's secure-context and opaque-origin default); Browser-committed
     /// documents set it from `CommitNavigation.origin_agent_cluster`.
     pub(crate) origin_agent_cluster: Cell<bool>,
+    /// The relaxed domain set via `document.domain` on this `origin_document`
+    /// (`None` until mutated; shared by any document whose `origin_document`
+    /// resolves here, such as `about:blank` and `about:srcdoc`).
+    pub(crate) domain: LocalExternal<RefCell<Option<String>>>,
     /// Scripting is disabled for it, sandboxed so (the sandboxed scripts
     /// flag): its lazy images aren't (`frame`, `image`).
     pub(crate) scripts_sandboxed: Cell<bool>,
@@ -902,8 +906,11 @@ struct Changes {
     /// (`reactions`).
     reactions: reactions::ReactionStack,
     /// The microtasks the engine has yet to queue (`Microtasks`' bits),
-    /// one byte read after each call.
-    microtasks: Cell<u8>,
+    /// read after each call.
+    microtasks: Cell<u16>,
+    /// `origin_document` ids whose `document.domain` was mutated since the
+    /// engine last updated V8 security tokens (`Microtasks::DOMAINS`).
+    domain_changes: RefCell<Vec<NodeId>>,
     /// Each page's session history, keyed by `DocumentData::page_id` (`history`).
     session_history: RefCell<rustc_hash::FxHashMap<u64, history::SessionHistory>>,
     /// Each page's browsing context group, keyed as `session_history`
@@ -987,35 +994,39 @@ struct Changes {
 /// backup element queue's, and the `<img>`s' image data's
 /// (`Cx::take_image_updates`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Microtasks(u8);
+pub struct Microtasks(u16);
 
 impl Microtasks {
-    pub(crate) const MUTATIONS: u8 = 1 << 0;
-    pub(crate) const REACTIONS: u8 = 1 << 1;
-    pub(crate) const IMAGES: u8 = 1 << 2;
+    pub(crate) const MUTATIONS: u16 = 1 << 0;
+    pub(crate) const REACTIONS: u16 = 1 << 1;
+    pub(crate) const IMAGES: u16 = 1 << 2;
     /// Not a microtask: an `<iframe>` came, went, or changed its `src` or
     /// `srcdoc`, or a script element is to be prepared, and the engine has
     /// steps to run before the call returns (`Cx::take_element_changes`).
-    pub(crate) const ELEMENTS: u8 = 1 << 3;
+    pub(crate) const ELEMENTS: u16 = 1 << 3;
     /// Not a microtask either: an animation's playback settled or replaced
     /// its promises (`Cx::take_objects_with_animation_notices`), which the
     /// engine settles before the call returns.
-    pub(crate) const ANIMATIONS: u8 = 1 << 4;
+    pub(crate) const ANIMATIONS: u16 = 1 << 4;
     /// Not a microtask either: script asked for loads whose stacks the
     /// host wants (`Cx::asked_for_load`), which the engine captures before
     /// the call returns (`Dom::note_request_stacks`).
-    pub(crate) const STACKS: u8 = 1 << 5;
+    pub(crate) const STACKS: u16 = 1 << 5;
     /// Not a microtask either: `fetch()`es and their aborts asked for, which
     /// the engine hands its host before the call returns (Blink's
     /// `FetchManager` starts its loader in the call;
     /// `Cx::take_fetch_requests`).
-    pub(crate) const FETCHES: u8 = 1 << 6;
+    pub(crate) const FETCHES: u16 = 1 << 6;
     /// Not a microtask either: `localStorage` changed, or script set a
     /// cookie, which the engine hands its host before the call returns
     /// (Blink's `CachedStorageArea` tells the browser as it changes, its
     /// `CookieJar` as it sets one; `Cx::take_storage_changes`,
     /// `Cx::take_cookie_writes`).
-    pub(crate) const STORAGE: u8 = 1 << 7;
+    pub(crate) const STORAGE: u16 = 1 << 7;
+    /// Not a microtask either: `document.domain` was mutated, so the engine
+    /// updates affected realms' V8 security tokens before the call returns
+    /// (`Dom::take_domain_changes`).
+    pub(crate) const DOMAINS: u16 = 1 << 8;
 
     #[inline]
     pub fn is_empty(self) -> bool {
@@ -1052,6 +1063,10 @@ impl Microtasks {
 
     pub fn storage(self) -> bool {
         self.0 & Self::STORAGE != 0
+    }
+
+    pub fn domains(self) -> bool {
+        self.0 & Self::DOMAINS != 0
     }
 }
 
@@ -1145,7 +1160,14 @@ impl Dom {
         self.take_one(Microtasks::REACTIONS)
     }
 
-    fn take_one(&self, bit: u8) -> bool {
+    /// Documents whose `document.domain` changed since the last time, taken
+    /// (by `origin_document` ID) so the engine can update every realm
+    /// sharing that origin document to an unshared security token.
+    pub fn take_domain_changes(&self) -> Vec<NodeId> {
+        self.changes.domain_changes.borrow_mut().drain(..).collect()
+    }
+
+    fn take_one(&self, bit: u16) -> bool {
         let cell = &self.changes.microtasks;
         let bits = cell.get();
         cell.set(bits & !bit);
@@ -1300,7 +1322,7 @@ mod sites {
 impl<'gc> Cx<'_, 'gc> {
     /// The microtask `bit` (`Microtasks`') for the engine to queue.
     #[inline]
-    pub(crate) fn microtask_to_queue(&self, bit: u8) {
+    pub(crate) fn microtask_to_queue(&self, bit: u16) {
         let cell = &self.changes.microtasks;
         cell.set(cell.get() | bit);
     }

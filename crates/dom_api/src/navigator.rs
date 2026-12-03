@@ -236,7 +236,7 @@ pub(crate) fn is_input_pending<H: ScriptHost>(
 
 /// Blink's `LocalFrame::CanAccessEvent`: a key's if this document is the
 /// focused frame's; a pointer's if this document may reach the target's
-/// (its origin is the same).
+/// (same origin-domain).
 fn can_access_event<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: dom::NodeRef<'gc>,
@@ -249,7 +249,7 @@ fn can_access_event<'gc>(
             .filter(|&target| {
                 cx.kind(target) == dom::NodeKind::Document && cx.window_of(target).is_some()
             })
-            .is_some_and(|target| crate::frame::same_origin(cx, target, document)),
+            .is_some_and(|target| crate::frame::same_origin_domain(cx, target, document)),
     }
 }
 

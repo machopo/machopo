@@ -43,11 +43,139 @@ pub(crate) fn domain<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
 ) -> Result<crate::typed::DomStr<'gc>, ApiError> {
+    if let Some(domain) = cx.document_domain(this) {
+        return Ok(crate::typed::DomStr::fresh(domain));
+    }
     let serialized = match cx.document_origin(this) {
         Some(url::Origin::Tuple(_, host, _)) => host.to_string(),
         _ => String::new(),
     };
     Ok(crate::typed::DomStr::fresh(serialized))
+}
+
+/// `Document.domain` setter (HTML; Blink's `Document::setDomain`):
+/// validates browsing context, `SandboxFlags::DOCUMENT_DOMAIN`, non-opaque
+/// http(s) origin, host parsing, registrable domain suffix / public suffix
+/// (including private registries via `site::registrable_domain`), then either
+/// logs Blink's console warning and returns without mutating when cross-origin
+/// isolated or origin-keyed, or relaxes `origin_document`'s domain and marks
+/// `Microtasks::DOMAINS`.
+pub(crate) fn set_domain<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    new_domain: &str,
+) -> Result<(), ApiError> {
+    let security_error = |message: String| {
+        ApiError::Dom(crate::DomException {
+            name: ExceptionName::Security,
+            message,
+        })
+    };
+    // 1. Browsing context required.
+    if cx.window_of(this).is_none() || cx.is_discarded(this) {
+        return Err(security_error(
+            "A browsing context is required to set a domain.".to_owned(),
+        ));
+    }
+    // 2. Sandboxed `document.domain` flag.
+    if crate::frame::document_sandbox(cx, this)
+        .contains(protocol::sandbox::SandboxFlags::DOCUMENT_DOMAIN)
+    {
+        return Err(security_error(
+            "Assignment is forbidden for sandboxed iframes.".to_owned(),
+        ));
+    }
+    // 3. Non-opaque http(s) origin required.
+    let origin_doc = cx.origin_document(this);
+    if cx.has_opaque_origin(origin_doc) {
+        return Err(security_error(
+            "Assignment is forbidden for opaque origins.".to_owned(),
+        ));
+    }
+    let Some(url::Origin::Tuple(scheme, origin_host, _)) = cx.document_origin(origin_doc) else {
+        return Err(security_error(
+            "Assignment is forbidden for opaque origins.".to_owned(),
+        ));
+    };
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return Err(security_error(format!(
+            "Assignment is forbidden for the '{scheme}' scheme."
+        )));
+    }
+    // 4. Empty check and WHATWG host parsing (Blink's `CanonicalizeHost`).
+    if new_domain.is_empty() {
+        return Err(security_error("'' is an empty domain.".to_owned()));
+    }
+    let Ok(parsed_new) = url::Host::parse(new_domain) else {
+        return Err(security_error(format!(
+            "'{new_domain}' could not be parsed properly."
+        )));
+    };
+    // 5. Current effective domain (already-relaxed domain or original host).
+    let current_effective = match cx.document_domain(origin_doc) {
+        Some(current) => url::Host::parse(&current).unwrap_or(origin_host),
+        None => origin_host,
+    };
+    let current_display = current_effective.to_string();
+    let new_display = parsed_new.to_string();
+    // 6. Registrable domain suffix or equal check (HTML's "is a registrable
+    //    domain suffix of or is equal to", Blink's `OriginAccessEntry` with
+    //    `INCLUDE_PRIVATE_REGISTRIES`).
+    if parsed_new != current_effective {
+        let (url::Host::Domain(new_s), url::Host::Domain(cur_s)) =
+            (&parsed_new, &current_effective)
+        else {
+            return Err(security_error(format!(
+                "'{new_display}' is not a suffix of '{current_display}'."
+            )));
+        };
+        let is_suffix = cur_s
+            .strip_suffix(new_s.as_str())
+            .is_some_and(|prefix| prefix.ends_with('.'));
+        if !is_suffix {
+            return Err(security_error(format!(
+                "'{new_display}' is not a suffix of '{current_display}'."
+            )));
+        }
+        if new_s.starts_with('.')
+            || site::registrable_domain(&url::Host::Domain(new_s.as_str())).is_none()
+        {
+            return Err(security_error(format!(
+                "'{new_display}' is a top-level domain."
+            )));
+        }
+    }
+    // 7. Cross-origin isolated or origin-keyed agent cluster: warn and ignore.
+    let url = cx
+        .document_url(this)
+        .map(|u| u.to_str().into_owned())
+        .unwrap_or_default();
+    if crate::frame::document_cross_origin_isolated(cx, this) {
+        cx.add_console_note_at_script(dom::ConsoleNote {
+            document: Some(cx.node_id(this)),
+            source: dom::ConsoleSource::Security,
+            level: dom::ConsoleLevel::Warning,
+            text: "document.domain mutation is ignored because the surrounding agent cluster is cross-origin isolated.".to_owned(),
+            url,
+            line: None,
+        });
+        return Ok(());
+    }
+    if cx.document_origin_agent_cluster(this) {
+        cx.add_console_note_at_script(dom::ConsoleNote {
+            document: Some(cx.node_id(this)),
+            source: dom::ConsoleSource::Security,
+            level: dom::ConsoleLevel::Warning,
+            text: "document.domain mutation is ignored because the surrounding agent cluster is origin-keyed.".to_owned(),
+            url,
+            line: None,
+        });
+        return Ok(());
+    }
+    // 8. Site-keyed agent cluster: mutate `origin_document`'s domain and mark
+    //    `Microtasks::DOMAINS` for synchronous V8 token updates.
+    cx.set_document_domain(this, new_display);
+    Ok(())
 }
 
 /// `defaultView`: its browsing context's window, if it has one.

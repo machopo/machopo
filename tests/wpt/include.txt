@@ -121,6 +121,11 @@ html/browsers/the-window-object/window-opener-unconfigurable.window.js
 html/browsers/windows/browsing-context-names/
 html/browsers/the-windowproxy-exotic-object/
 html/browsers/origin/cross-origin-objects/
+# `document.domain` relaxation and `Origin-Agent-Cluster` / `window.originAgentCluster`.
+# Like Chrome, machopo defaults trustworthy origins to origin-keyed agent clusters, so
+# tests expecting site-keyed without `?0` are expected to fail in their `.ini`.
+html/browsers/origin/relaxing-the-same-origin-restriction/
+html/browsers/origin/origin-keyed-agent-clusters/
 # `Cross-Origin-Opener-Policy`: the whole directory but for its reports
 # (`reporting/`, `disabled`: no Reporting API).
 html/cross-origin-opener-policy/

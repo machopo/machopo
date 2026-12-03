@@ -1754,6 +1754,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         sandbox_flags: Cell::new(0),
         opaque_origin: Cell::new(false),
         origin_agent_cluster: Cell::new(true),
+        domain: LocalExternal::new(RefCell::new(None)),
         scripts_sandboxed: Cell::new(false),
         focused_frame: None,
         focused_frame_kind: Cell::new(crate::frame::FOCUSED_FRAME_LOCAL),

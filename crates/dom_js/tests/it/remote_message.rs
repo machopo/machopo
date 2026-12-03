@@ -368,3 +368,15 @@ fn memory_shared_in_a_message_from_another_process_is_a_messageerror() {
         "error,,https://a.test,true"
     );
 }
+
+#[test]
+fn wasm_module_posted_to_a_remote_window_is_locked_to_agent_cluster() {
+    let (mut engine, root, _, router) = subframe();
+    let message = posted(
+        &mut engine,
+        root,
+        &router,
+        "parent.postMessage(new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])), '*')",
+    );
+    assert!(message.locked_to_agent_cluster);
+}

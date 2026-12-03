@@ -1223,6 +1223,7 @@ dependencies = [
  "html",
  "icu_segmenter",
  "protocol",
+ "site",
  "style",
  "style_resolver",
  "trace_event",

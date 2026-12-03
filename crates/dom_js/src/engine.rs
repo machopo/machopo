@@ -120,21 +120,25 @@ impl V8Engine {
     }
 
     /// Whether a document at `url` replacing the initial `about:blank`
-    /// `initial` is of the origin that one has (a child frame's, its
-    /// parent's; a popup's, its opener's): one of the same tuple origin;
-    /// in a child frame, an `about:` one (`about:srcdoc`, `about:blank`) or
-    /// a `javascript:` URL's too, whose origin is the parent's. (A main
-    /// frame's `about:blank` has its origin from whoever navigated it,
-    /// which the commit says after this, if at all: it gets a window of its
-    /// own, as before.)
+    /// `initial` is same origin-domain with it (HTML's window reuse check):
+    /// one of the same tuple origin when `initial` has not set
+    /// `document.domain` (a new HTTP(S) document starts with no domain); in a
+    /// child frame, an `about:` one (`about:srcdoc`, `about:blank`) or a
+    /// `javascript:` URL's too, whose origin is the parent's. (A main frame's
+    /// `about:blank` has its origin from whoever navigated it, which the
+    /// commit says after this, if at all: it gets a window of its own, as
+    /// before.)
     fn inherits_origin(&mut self, initial: &NodeRoot, main_frame: bool, url: &str) -> bool {
         if !main_frame && (url.starts_with("about:") || url.starts_with("javascript:")) {
             return true;
         }
-        let of_initial = self
-            .state()
-            .dom
-            .read(|cx| dom_api::origin(cx, initial.get(cx.gc)));
+        let (of_initial, has_domain) = self.state().dom.read(|cx| {
+            let doc = initial.get(cx.gc);
+            (dom_api::origin(cx, doc), cx.has_document_domain(doc))
+        });
+        if has_domain {
+            return false;
+        }
         let origin = url::Url::parse(url).map(|url| url.origin());
         matches!((of_initial, origin), (Some(of_initial), Ok(origin)) if of_initial.is_tuple() && of_initial == origin)
     }
@@ -172,9 +176,14 @@ impl V8Engine {
             cx.reuse_window(window, document);
             cx.set_window_time_origin(window, time_origin);
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
-            cx.set_content_document(owner.get(cx.gc), Some(document));
+            let owner_ref = owner.get(cx.gc);
+            if url.starts_with("about:") || url.starts_with("javascript:") {
+                cx.set_origin_source(document, cx.document_of(owner_ref));
+            }
+            cx.set_content_document(owner_ref, Some(document));
             (cx.root(document), cx.node_id(document))
         });
+        crate::window::set_realm_document(local, document_id);
         state.frames.set(crate::frames::Frame::new(
             frame,
             local_root,
@@ -225,7 +234,7 @@ impl V8Engine {
             .map(|existing| existing.document.clone())
             .collect();
         crate::frames::terminate_workers(state, &gone);
-        state.frames.clear_children(local_root);
+        let removed_children = state.frames.clear_children(local_root);
         if let Some(data) = state.frames.local_root_data_mut(local_root) {
             data.event_handler = dom_api::EventHandler::default();
         }
@@ -241,6 +250,7 @@ impl V8Engine {
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
             (cx.root(document), cx.node_id(document))
         });
+        crate::window::set_realm_document(local, document_id);
         state.frames.set(crate::frames::Frame::new(
             frame,
             local_root,
@@ -254,6 +264,7 @@ impl V8Engine {
             None,
             false,
         ));
+        crate::frames::reset_detached_tokens(scope.scope(), &removed_children);
         crate::window::update_cached_accessors(&mut scope, global);
         document
     }
@@ -1041,7 +1052,7 @@ impl ScriptEngine for V8Engine {
             return;
         }
         let state = self.state();
-        let (origin_document, origin) = state.dom.mutate(|cx| {
+        let (origin_document, origin, has_domain) = state.dom.mutate(|cx| {
             let doc = document.get(cx.gc);
             let src = source.get(cx.gc);
             cx.set_origin_source(doc, src);
@@ -1050,6 +1061,7 @@ impl ScriptEngine for V8Engine {
             (
                 cx.node_id(origin_document),
                 cx.document_origin(origin_document),
+                cx.has_document_domain(origin_document),
             )
         });
         let shown = state
@@ -1060,15 +1072,19 @@ impl ScriptEngine for V8Engine {
         v8::scope!(let scope, isolate);
         let context = v8::Local::new(scope, &context);
         let scope = &mut v8::ContextScope::new(scope, context);
-        match shown {
-            Some(shown) => {
-                let shown = v8::Local::new(scope, &shown);
-                let token = shown.get_security_token(scope);
-                context.set_security_token(token);
-            }
-            None => {
-                let mut scope = state::scope(scope).expect("the engine's DOM");
-                crate::frames::set_origin_token(&mut scope, context, origin);
+        if has_domain {
+            context.use_default_security_token();
+        } else {
+            match shown {
+                Some(shown) => {
+                    let shown = v8::Local::new(scope, &shown);
+                    let token = shown.get_security_token(scope);
+                    context.set_security_token(token);
+                }
+                None => {
+                    let mut scope = state::scope(scope).expect("the engine's DOM");
+                    crate::frames::set_origin_token(&mut scope, context, origin);
+                }
             }
         }
     }
@@ -2564,6 +2580,10 @@ impl V8Engine {
                 context,
             );
             let proxy = context.global(scope);
+            // Leaving `state.frames`: reset to an unshared security token so a
+            // later `document.domain` change on a shared origin document never
+            // leaves a stale matching token on this detached realm.
+            context.use_default_security_token();
             context.detach_global();
             proxy
         });
@@ -2604,9 +2624,20 @@ impl V8Engine {
                 .and_then(|(parent, _)| *parent)
                 .and_then(|parent| {
                     let (state, _) = state_scope.state();
-                    state.frames.get(parent).map(|frame| frame.context.clone())
+                    state.frames.get(parent).map(|frame| {
+                        let has_domain = state
+                            .dom
+                            .read(|cx| cx.has_document_domain(frame.document.get(cx.gc)));
+                        (frame.context.clone(), has_domain)
+                    })
                 });
-            crate::frames::set_security_token(&mut state_scope, context, url, parent.as_ref());
+            crate::frames::set_security_token(
+                &mut state_scope,
+                context,
+                url,
+                parent.as_ref().map(|(ctx, _)| ctx),
+                parent.as_ref().is_some_and(|(_, has_domain)| *has_domain),
+            );
         }
         let global = context.global(scope);
         let (document, document_id) = {
@@ -2623,7 +2654,11 @@ impl V8Engine {
                 cx.set_document_page(document, page.0);
                 cx.set_ready_state(document, dom::DocumentReadyState::Loading);
                 if let Some((_, Some(owner))) = &place {
-                    cx.set_content_document(owner.get(cx.gc), Some(document));
+                    let owner_ref = owner.get(cx.gc);
+                    if url.starts_with("about:") || url.starts_with("javascript:") {
+                        cx.set_origin_source(document, cx.document_of(owner_ref));
+                    }
+                    cx.set_content_document(owner_ref, Some(document));
                 }
                 (cx.root(document), cx.node_id(document))
             })
@@ -2655,7 +2690,7 @@ impl V8Engine {
             }
         }
         let global_context = v8::Global::new(scope, context);
-        {
+        let removed_children = {
             let mut scope = state::scope(scope).expect("the engine's DOM");
             let (parent, owner) = place.unwrap_or((None, None));
             let state = scope.state_mut().0;
@@ -2674,12 +2709,15 @@ impl V8Engine {
                 .map(|existing| existing.document.clone())
                 .collect();
             crate::frames::terminate_workers(state, &gone);
-            if is_root {
-                state.frames.clear_children(local_root);
+            let removed_children = if is_root {
+                let removed = state.frames.clear_children(local_root);
                 if let Some(data) = state.frames.local_root_data_mut(local_root) {
                     data.event_handler = dom_api::EventHandler::default();
                 }
-            }
+                removed
+            } else {
+                Vec::new()
+            };
             state.frames.set(crate::frames::Frame::new(
                 frame,
                 local_root,
@@ -2811,6 +2849,10 @@ impl V8Engine {
                     }
                 });
             }
+            removed_children
+        };
+        if !removed_children.is_empty() {
+            crate::frames::reset_detached_tokens(scope, &removed_children);
         }
         Some(document)
     }

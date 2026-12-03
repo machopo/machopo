@@ -112,12 +112,14 @@ fn read_dom_exception<'s>(
     }
 }
 
-/// The backing stores of the `ArrayBuffer`s a message transfers and of the
-/// `SharedArrayBuffer`s it shares, each in order
-/// (`SerializedMessage::transferred`, which only this engine reads).
+/// The backing stores of the `ArrayBuffer`s a message transfers, the
+/// `SharedArrayBuffer`s it shares, and the compiled `WebAssembly.Module`s it
+/// clones, each in order (`SerializedMessage::transferred`, which only this
+/// engine reads).
 struct Transferred {
     buffers: Vec<v8::SharedRef<v8::BackingStore>>,
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
+    wasm_modules: Vec<v8::CompiledWasmModule>,
 }
 
 /// The engine's messages for the host's port bridge
@@ -152,12 +154,18 @@ pub(crate) fn into_transferable(
     payload: SerializedMessage,
     bridge: &dyn dom_api::PortBridge,
 ) -> dom_api::TransferableMessage {
-    let (buffers, shared) = payload
+    let (buffers, shared, wasm_modules) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
         .map_or_else(
-            || (Vec::new(), Vec::new()),
-            |transferred| (transferred.buffers, transferred.shared),
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |transferred| {
+                (
+                    transferred.buffers,
+                    transferred.shared,
+                    transferred.wasm_modules,
+                )
+            },
         );
     dom_api::TransferableMessage {
         data: payload.bytes,
@@ -170,7 +178,9 @@ pub(crate) fn into_transferable(
             .into_iter()
             .map(|end| bridge.export(end))
             .collect(),
-        locked_to_agent_cluster: !shared.is_empty() || payload.agent_cluster.is_some(),
+        locked_to_agent_cluster: !shared.is_empty()
+            || !wasm_modules.is_empty()
+            || payload.agent_cluster.is_some(),
     }
 }
 
@@ -194,6 +204,7 @@ pub(crate) fn from_transferable(
             Box::new(Transferred {
                 buffers,
                 shared: Vec::new(),
+                wasm_modules: Vec::new(),
             }) as Box<dyn std::any::Any + Send>
         }),
         ports: message
@@ -236,12 +247,13 @@ fn throw_data_clone_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
 /// The serializer's delegate: the ports transferred (their wrappers, in
 /// order) are written as their places; any other platform object is a
 /// `DataCloneError`, as V8's own refusals (a function) are. The
-/// `SharedArrayBuffer`s met have their backing stores put in `shared`, the
-/// caller's (the serializer owns the delegate), in the order their ids
-/// number them; none for storage, which shares no memory.
+/// `SharedArrayBuffer`s met have their backing stores put in `shared`, and
+/// `WebAssembly.Module`s put their compiled modules in `wasm_modules`, in the
+/// order their ids number them; both are `None` for storage.
 struct ForMessage<'a> {
     ports: Vec<v8::Global<v8::Object>>,
     shared: Option<&'a Cell<Vec<v8::SharedRef<v8::BackingStore>>>>,
+    wasm_modules: Option<&'a Cell<Vec<v8::CompiledWasmModule>>>,
 }
 
 impl v8::ValueSerializerImpl for ForMessage<'_> {
@@ -334,23 +346,42 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
         id
     }
 
+    /// WebAssembly JS API's serialization steps for `WebAssembly.Module`:
+    /// not for storage, and locked to the sender's agent cluster (Blink's
+    /// `V8ScriptValueSerializer::GetWasmModuleTransferId`).
     fn get_wasm_module_transfer_id(
         &self,
         scope: &mut v8::PinScope<'_, '_>,
-        _module: v8::Local<v8::WasmModuleObject>,
+        module: v8::Local<v8::WasmModuleObject>,
     ) -> Option<u32> {
-        throw_data_clone_error(scope, "WebAssembly.Module can't be cloned here.");
-        None
+        let Some(wasm_modules) = self.wasm_modules else {
+            throw_data_clone_error(
+                scope,
+                "A WebAssembly.Module can not be serialized for storage.",
+            );
+            return None;
+        };
+        let mut modules = wasm_modules.take();
+        let id = u32::try_from(modules.len()).ok();
+        if id.is_some() {
+            modules.push(module.get_compiled_module());
+        }
+        wasm_modules.set(modules);
+        if id.is_none() {
+            throw_data_clone_error(scope, "Too many WebAssembly.Module objects to clone.");
+        }
+        id
     }
 }
 
 /// The deserializer's delegate: a host object is a transferred port, read
 /// as its place among `ports` (the message's, wrapped where it is read),
-/// or a `DOMException`; a `SharedArrayBuffer`, by its id, a new one of the
-/// backing store at that place among `shared`.
+/// or a `DOMException`; a `SharedArrayBuffer` or `WebAssembly.Module`, by its
+/// id, from `shared` or `wasm_modules`.
 struct FromMessage {
     ports: Vec<v8::Global<v8::Object>>,
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
+    wasm_modules: Vec<v8::CompiledWasmModule>,
 }
 
 impl v8::ValueDeserializerImpl for FromMessage {
@@ -361,6 +392,15 @@ impl v8::ValueDeserializerImpl for FromMessage {
     ) -> Option<v8::Local<'s, v8::SharedArrayBuffer>> {
         let store = self.shared.get(usize::try_from(transfer_id).ok()?)?;
         Some(v8::SharedArrayBuffer::with_backing_store(scope, store))
+    }
+
+    fn get_wasm_module_from_id<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        clone_id: u32,
+    ) -> Option<v8::Local<'s, v8::WasmModuleObject>> {
+        let module = self.wasm_modules.get(usize::try_from(clone_id).ok()?)?;
+        v8::WasmModuleObject::from_compiled_module(scope, module)
     }
 
     fn read_host_object<'s>(
@@ -472,6 +512,7 @@ pub(crate) fn serialize_message<'s>(
 ) -> Option<(SerializedMessage, Vec<v8::Local<'s, v8::Object>>)> {
     let items = transfer_items(scope.scope(), transfer, form)?;
     let shared = Cell::new(Vec::new());
+    let wasm_modules = Cell::new(Vec::new());
     let mut ports: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
     let mut buffers: Vec<(usize, v8::Local<'s, v8::ArrayBuffer>)> = Vec::new();
     for (index, item) in items.into_iter().enumerate() {
@@ -521,6 +562,7 @@ pub(crate) fn serialize_message<'s>(
             Box::new(ForMessage {
                 ports: wrappers,
                 shared: Some(&shared),
+                wasm_modules: Some(&wasm_modules),
             }),
         );
         for (place, (_, buffer)) in buffers.iter().enumerate() {
@@ -575,18 +617,22 @@ pub(crate) fn serialize_message<'s>(
         })
         .collect();
     let shared = shared.into_inner();
-    // Memory shared: only a realm of the sender's agent cluster reads it.
-    let agent_cluster = (!shared.is_empty()).then(|| {
+    let wasm_modules = wasm_modules.into_inner();
+    // Shared memory and compiled WebAssembly modules stay within the sender's
+    // agent cluster.
+    let agent_cluster = (!shared.is_empty() || !wasm_modules.is_empty()).then(|| {
         let scope = scope.scope();
         let context = scope.get_current_context();
         Box::new(agent_cluster_of(scope, context))
     });
-    let transferred = (!stores.is_empty() || !shared.is_empty()).then(|| {
-        Box::new(Transferred {
-            buffers: stores,
-            shared,
-        }) as Box<dyn Any + Send>
-    });
+    let transferred =
+        (!stores.is_empty() || !shared.is_empty() || !wasm_modules.is_empty()).then(|| {
+            Box::new(Transferred {
+                buffers: stores,
+                shared,
+                wasm_modules,
+            }) as Box<dyn Any + Send>
+        });
     Some((
         SerializedMessage {
             bytes,
@@ -611,6 +657,7 @@ pub(crate) fn serialize_for_storage<'s>(
         Box::new(ForMessage {
             ports: Vec::new(),
             shared: None,
+            wasm_modules: None,
         }),
     );
     serializer.write_header();
@@ -658,16 +705,29 @@ pub(crate) fn deserialize_message<'s>(
     {
         return None;
     }
-    let (stores, shared) = payload
+    let (stores, shared, wasm_modules) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
         .map_or_else(
-            || (Vec::new(), Vec::new()),
-            |transferred| (transferred.buffers, transferred.shared),
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |transferred| {
+                (
+                    transferred.buffers,
+                    transferred.shared,
+                    transferred.wasm_modules,
+                )
+            },
         );
     v8::tc_scope!(let tc, scope);
-    let deserializer =
-        v8::ValueDeserializer::new(tc, Box::new(FromMessage { ports, shared }), &payload.bytes);
+    let deserializer = v8::ValueDeserializer::new(
+        tc,
+        Box::new(FromMessage {
+            ports,
+            shared,
+            wasm_modules,
+        }),
+        &payload.bytes,
+    );
     for (place, store) in stores.into_iter().enumerate() {
         let buffer = v8::ArrayBuffer::with_backing_store(tc, &store);
         deserializer.transfer_array_buffer(u32::try_from(place).unwrap_or(u32::MAX), buffer);

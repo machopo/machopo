@@ -167,7 +167,9 @@ pub fn navigate_child_to_fragment<H: ScriptHost>(host: &mut H, owner: &NodeRoot,
         if let Some(target) = crate::history::fragment_target(cx, document, url) {
             cx.lend_layout(document, |layout| layout.scroll_to_fragment(id, target));
         }
-        if cx.is_completely_loaded(document) && !same_origin(cx, document, cx.document_of(owner)) {
+        if cx.is_completely_loaded(document)
+            && !same_origin_domain(cx, document, cx.document_of(owner))
+        {
             let number = cx.next_owner_load(document);
             cx.add_native_timer(
                 owner,
@@ -477,11 +479,12 @@ pub(crate) fn content_document<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: dom::NodeRef<'gc>,
 ) -> Result<Option<dom::NodeRef<'gc>>, crate::ApiError> {
-    // HTML's: none unless of the current realm's origin (the iframe's
-    // document's: its own realm's getter is the one called).
+    // HTML's: none unless same origin-domain with the current realm's
+    // document (the iframe's document's: its own realm's getter is the one
+    // called).
     Ok(cx
         .content_document(this)
-        .filter(|&document| same_origin(cx, document, cx.document_of(this))))
+        .filter(|&document| same_origin_domain(cx, document, cx.document_of(this))))
 }
 
 /// The window of `iframe`'s browsing context: its content document's, or
@@ -575,12 +578,12 @@ pub(crate) fn frame_element<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::Window>,
 ) -> Result<Option<dom::NodeRef<'gc>>, crate::ApiError> {
-    // HTML's: none unless its document is of the current realm's origin
-    // (the window's).
+    // HTML's: none unless its document is same origin-domain with the
+    // current realm's document (the window's).
     let document = cx.window_document(this);
     Ok(cx
         .frame_owner(document)
-        .filter(|&owner| same_origin(cx, cx.document_of(owner), document)))
+        .filter(|&owner| same_origin_domain(cx, cx.document_of(owner), document)))
 }
 
 /// `window.open`'s `url` (an optional string, empty by default), with
@@ -1614,6 +1617,39 @@ pub fn same_origin<'gc>(cx: &dom::Cx<'_, 'gc>, a: dom::NodeRef<'gc>, b: dom::Nod
     }
     match (origin(cx, a), origin(cx, b)) {
         (Some(a), Some(b)) => a.is_tuple() && a == b,
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` are same origin-domain (HTML's "same origin-domain";
+/// Blink's `SecurityOrigin::IsSameOriginDomainWith`):
+/// - Same `origin_document`: always true (including shared opaque origins).
+/// - Either opaque: false.
+/// - Both have `document.domain` set: same scheme and equal domain (port ignored).
+/// - Neither has `document.domain` set: same tuple origin (scheme, host, port).
+/// - Only one has `document.domain` set: false.
+pub fn same_origin_domain<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    a: dom::NodeRef<'gc>,
+    b: dom::NodeRef<'gc>,
+) -> bool {
+    let (a, b) = (cx.origin_document(a), cx.origin_document(b));
+    if elise::Gc::ptr_eq(a, b) {
+        return true;
+    }
+    if cx.has_opaque_origin(a) || cx.has_opaque_origin(b) {
+        return false;
+    }
+    let (
+        Some(url::Origin::Tuple(scheme_a, host_a, port_a)),
+        Some(url::Origin::Tuple(scheme_b, host_b, port_b)),
+    ) = (origin(cx, a), origin(cx, b))
+    else {
+        return false;
+    };
+    match (cx.document_domain(a), cx.document_domain(b)) {
+        (Some(domain_a), Some(domain_b)) => scheme_a == scheme_b && domain_a == domain_b,
+        (None, None) => scheme_a == scheme_b && host_a == host_b && port_a == port_b,
         _ => false,
     }
 }

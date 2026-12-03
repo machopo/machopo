@@ -557,12 +557,33 @@ impl bindings::StateAccessCheck<State> for CrossOrigin {
         accessing: v8::Local<'s, v8::Context>,
         accessed: v8::Local<'s, v8::Object>,
     ) -> bool {
-        let scope = scope.scope();
-        let Some(context) = accessed.get_creation_context(scope) else {
+        let Some((accessing_doc, accessed_doc)) = ({
+            let v8_scope = scope.scope();
+            let Some(accessed_ctx) = accessed.get_creation_context(v8_scope) else {
+                return false;
+            };
+            let token = accessed_ctx.get_security_token(v8_scope);
+            if token.strict_equals(accessing.get_security_token(v8_scope)) {
+                return true;
+            }
+            let (Some(a), Some(b)) = (
+                crate::window::realm_document(accessing),
+                crate::window::realm_document(accessed_ctx),
+            ) else {
+                return false;
+            };
+            Some((a, b))
+        }) else {
             return false;
         };
-        let token = context.get_security_token(scope);
-        token.strict_equals(accessing.get_security_token(scope))
+        let (state, _) = scope.state();
+        state.dom.read(|cx| {
+            let (Some(a), Some(b)) = (cx.node_by_id(accessing_doc), cx.node_by_id(accessed_doc))
+            else {
+                return false;
+            };
+            dom_api::same_origin_domain(cx, a, b)
+        })
     }
 
     fn get<'s>(

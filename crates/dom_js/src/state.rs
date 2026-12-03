@@ -441,6 +441,12 @@ fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, microtasks: dom::Microtasks) 
     if microtasks.storage() {
         crate::frames::send_storage_changes(scope);
     }
+    // Nor `document.domain` changes: realms sharing the origin document lose
+    // their shared V8 security token before the setter returns so the next
+    // cross-frame access evaluates `same_origin_domain`.
+    if microtasks.domains() {
+        crate::frames::update_domain_tokens(scope);
+    }
 }
 
 /// The URL and 0-based line of the script running, its innermost frame's

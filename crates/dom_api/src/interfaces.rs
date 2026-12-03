@@ -1932,7 +1932,7 @@ crate::declare! {
         attribute implementation: DOMImplementation, get = document::implementation;
         attribute URL: DomString, get = document::url;
         attribute documentURI: DomString, get = document::url;
-        attribute domain: DomString, get = document::domain;
+        attribute domain: DomString, get = document::domain, set = document::set_domain;
         attribute compatMode: DomString, get = document::compat_mode;
         attribute defaultView: Option<Window>, get = document::default_view;
         // Its window's, `[PutForwards=href]`; none without one.

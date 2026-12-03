@@ -736,3 +736,139 @@ window.addEventListener('message', (e) => {
     assert!(popup.shutdown(&mut tab.hosts));
     tab.shutdown();
 }
+
+#[test]
+fn document_domain_wasm_module_and_intersection_observer_root_bounds() {
+    let wasm_child_script = |name: &str, relax: bool| {
+        let relax_js = if relax {
+            r#"
+            document.domain = 'a.localhost';
+            const obs = new IntersectionObserver((entries) => {
+              obs.disconnect();
+              parent.postMessage({ name: 'io', hasRootBounds: entries[0].rootBounds !== null }, '*');
+            });
+            obs.observe(document.getElementById('box'));
+            "#
+        } else {
+            r#"
+            document.domain = 'a.localhost';
+            parent.postMessage({ name: 'dom_' + NAME, domain: document.domain }, '*');
+            "#
+        };
+        format!(
+            r#"<!DOCTYPE html>
+<div id="box" style="width:40px;height:40px;background:green">hello-site</div>
+<script>
+const NAME = '{name}';
+window.addEventListener('message', (e) => {{
+  if (e.data instanceof WebAssembly.Module) {{
+    const inst = new WebAssembly.Instance(e.data);
+    parent.postMessage({{ name: 'wasm_' + NAME, res: 'ok:' + inst.exports.add(10, 32) }}, '*');
+  }}
+}});
+window.addEventListener('messageerror', () => {{
+  parent.postMessage({{ name: 'wasm_' + NAME, res: 'messageerror' }}, '*');
+}});
+{relax_js}
+parent.postMessage({{ name: 'ready_' + NAME }}, '*');
+</script>"#
+        )
+    };
+
+    let srv = server(&[
+        (
+            "/site",
+            Route::ok("text/html", wasm_child_script("site", true))
+                .with_header("Origin-Agent-Cluster", "?0"),
+        ),
+        (
+            "/default",
+            Route::ok("text/html", wasm_child_script("default", false)),
+        ),
+        (
+            "/optin",
+            Route::ok("text/html", wasm_child_script("optin", false))
+                .with_header("Origin-Agent-Cluster", "?1"),
+        ),
+    ]);
+    let site_url = srv.url_for_host("sub1.a.localhost", "/site");
+    let default_url = srv.url_for_host("sub2.a.localhost", "/default");
+    let optin_url = srv.url_for_host("sub3.a.localhost", "/optin");
+
+    let top_html = format!(
+        r#"<!DOCTYPE html>
+<iframe id="fSite" src="{site_url}" style="width:100px;height:100px"></iframe>
+<iframe id="fDef" src="{default_url}" style="width:100px;height:100px"></iframe>
+<iframe id="fOpt" src="{optin_url}" style="width:100px;height:100px"></iframe>
+<script>
+document.domain = 'a.localhost';
+const wasmMod = new WebAssembly.Module(new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+  0x03, 0x02, 0x01, 0x00,
+  0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+  0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+]));
+const got = {{}};
+const framesByName = {{ site: fSite, default: fDef, optin: fOpt }};
+window.addEventListener('message', (e) => {{
+  const d = e.data;
+  if (d.name && d.name.startsWith('ready_')) {{
+    const key = d.name.slice(6);
+    if (key === 'site') {{
+      got.siteDom = fSite.contentDocument ? fSite.contentDocument.getElementById('box').textContent : 'DENIED';
+    }}
+    framesByName[key].contentWindow.postMessage(wasmMod, '*');
+    return;
+  }}
+  if (d.name === 'io') {{
+    got.io = d.hasRootBounds;
+  }} else if (d.name && d.name.startsWith('wasm_')) {{
+    got[d.name] = d.res;
+  }} else if (d.name && d.name.startsWith('dom_')) {{
+    got[d.name] = d.domain;
+  }}
+  if ('siteDom' in got && 'io' in got && 'wasm_site' in got && 'wasm_default' in got
+      && 'wasm_optin' in got && 'dom_default' in got && 'dom_optin' in got) {{
+    document.title = 'STAGE2:' + JSON.stringify(got);
+  }}
+}});
+</script>"#
+    );
+    let top_srv = server(&[(
+        "/",
+        Route::ok("text/html", top_html).with_header("Origin-Agent-Cluster", "?0"),
+    )]);
+    let top_url = top_srv.url_for_host("a.localhost", "/");
+
+    let mut tab = OacTab::start(RendererLauncher::InProcess(SCRIPT_ENGINES));
+    tab.navigate(top_url);
+    let title = tab.wait_title("STAGE2:");
+    let got: Value = serde_json::from_str(title.strip_prefix("STAGE2:").unwrap()).unwrap();
+
+    assert_eq!(got["siteDom"], "hello-site");
+    assert_eq!(
+        got["io"], true,
+        "IntersectionObserver rootBounds must be non-null once same origin-domain"
+    );
+    assert_eq!(got["wasm_site"], "ok:42");
+    assert_eq!(got["wasm_default"], "messageerror");
+    assert_eq!(got["wasm_optin"], "messageerror");
+    assert_eq!(got["dom_default"], "sub2.a.localhost");
+    assert_eq!(got["dom_optin"], "sub3.a.localhost");
+
+    // Verify `sub3.a.localhost` (?1) truly ran in a separate renderer while
+    // `sub1` (?0) and `sub2` (default) stayed in top's renderer.
+    let root = tab.contents.frame_tree().root();
+    let children = tab.contents.frame_tree().children(root).to_vec();
+    let r_top = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let r_optin = children
+        .iter()
+        .copied()
+        .find(|&c| tab.contents.frame_tree().url(c) == Some(optin_url.as_str()))
+        .and_then(|c| tab.contents.frame_tree().renderer_id(c))
+        .unwrap();
+    assert_ne!(r_optin, r_top, "?1 child must run in a dedicated renderer");
+
+    tab.shutdown();
+}
