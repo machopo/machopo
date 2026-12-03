@@ -70,6 +70,19 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     /// None: no member that defines custom elements is called through it.
     type Callback = std::convert::Infallible;
     type Lifecycle = std::convert::Infallible;
+    type Engine = crate::frames::V8Frames;
+
+    fn with_frames<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::frames::Frames, &mut dom::Dom) -> R,
+    ) -> R {
+        let (state, _) = self.scope.state_mut();
+        f(&mut state.frames, &mut state.dom)
+    }
+
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+        crate::state::capture_stack(self.scope)
+    }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         let (state, _) = self.scope.state();
@@ -352,25 +365,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::open_window(self.scope, opener, asked)
     }
 
-    fn frame_policy_changed(&mut self, owner: &dom::NodeRoot, sandbox: dom_api::SandboxFlags) {
-        crate::frames::frame_policy_changed(self.scope, owner, sandbox);
-    }
-
-    fn navigate_child(&mut self, owner: &dom::NodeRoot, navigation: dom_api::ChildNavigation) {
-        if let Some(fragment) = crate::frames::navigate_child(self.scope, owner, navigation) {
-            dom_api::navigate_child_to_fragment(self, owner, &fragment);
-        }
-    }
-
-    fn navigate(
-        &mut self,
-        document: &dom::NodeRoot,
-        initiator: &dom::NodeRoot,
-        navigation: dom::FrameNavigation,
-    ) {
-        crate::frames::navigate(self.scope, document, initiator, navigation);
-    }
-
     fn register_blob_url(
         &mut self,
         document: Option<&dom::NodeRoot>,
@@ -424,27 +418,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         gone: &[dom_api::FrameId],
     ) {
         crate::frames::discard_child(self.scope, parent, token, gone);
-    }
-
-    fn discard_remote_child(
-        &mut self,
-        parent: dom_api::FrameId,
-        frame: dom_api::FrameId,
-        token: Option<dom_api::FrameToken>,
-    ) {
-        crate::frames::discard_remote_child(self.scope, parent, frame, token);
-    }
-
-    fn did_focus_frame(&mut self, document: &dom::NodeRoot) {
-        crate::frames::did_focus_frame(self.scope, document);
-    }
-
-    fn focus_remote_frame(&mut self, owner: &dom::NodeRoot) {
-        crate::frames::focus_remote_frame(self.scope, owner);
-    }
-
-    fn notify_user_activation(&mut self, document: &dom::NodeRoot) {
-        crate::frames::notify_user_activation(self.scope, document);
     }
 
     fn perform_microtask_checkpoint(&mut self) {

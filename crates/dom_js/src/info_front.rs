@@ -2193,6 +2193,20 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
     /// `disconnectedCallback`, `adoptedCallback`,
     /// `attributeChangedCallback`.
     type Lifecycle = [Option<v8::Local<'s, v8::Function>>; 4];
+    type Engine = crate::frames::V8Frames;
+
+    fn with_frames<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::frames::Frames, &mut dom::Dom) -> R,
+    ) -> R {
+        let (state, _) = self.info.state_mut();
+        f(&mut state.frames, &mut state.dom)
+    }
+
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+        self.info
+            .with_scope(|mut scope, _| crate::state::capture_stack(&mut scope))
+    }
 
     fn constructor_is_constructor(
         &mut self,
@@ -2343,24 +2357,6 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
     fn reject_promise_with_reason(&mut self, promise: u64, signal: &Persistent<EventTargetImpl>) {
         self.info.with_scope(|mut scope, _| {
             crate::listeners::reject_promise_with_reason(&mut scope, promise, signal);
-        });
-    }
-
-    fn did_focus_frame(&mut self, document: &dom::NodeRoot) {
-        self.info.with_scope(|mut scope, _| {
-            crate::frames::did_focus_frame(&mut scope, document);
-        });
-    }
-
-    fn notify_user_activation(&mut self, document: &dom::NodeRoot) {
-        self.info.with_scope(|mut scope, _| {
-            crate::frames::notify_user_activation(&mut scope, document);
-        });
-    }
-
-    fn focus_remote_frame(&mut self, owner: &dom::NodeRoot) {
-        self.info.with_scope(|mut scope, _| {
-            crate::frames::focus_remote_frame(&mut scope, owner);
         });
     }
 

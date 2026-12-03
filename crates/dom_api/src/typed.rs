@@ -411,6 +411,20 @@ pub trait DictFront: FrontTypes {
 /// reactions. A trait of its own: a front end that hands such a call to
 /// another has none of these.
 pub trait ScriptFront: Front {
+    /// `ScriptHost::Engine`.
+    type Engine: crate::FrameEngine;
+
+    /// `ScriptHost::with_frames`.
+    fn with_frames<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::Frames<Self::Engine>, &mut dom::Dom) -> R,
+    ) -> R;
+
+    /// `ScriptHost::script_stack`.
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+        None
+    }
+
     /// What `define` read off its constructor that the engine keeps: the
     /// lifecycle callbacks, handed from the reading to the storing
     /// (`read_custom_element_constructor`,
@@ -623,24 +637,6 @@ pub trait ScriptFront: Front {
     /// Blink makes an iframe's frame, and runs a script, as it is
     /// inserted. Nothing by default: a front end with neither.
     fn update_elements(&mut self) {}
-
-    /// `ScriptHost::did_focus_frame`, for `el.focus()` and `window.focus()`.
-    /// Nothing by default: a front end with no frames.
-    fn did_focus_frame(&mut self, document: &NodeRoot) {
-        let _ = document;
-    }
-
-    /// `ScriptHost::focus_remote_frame`, for `iframe.focus()` on a remote
-    /// frame owner. Nothing by default: a front end with no remote frames.
-    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
-        let _ = owner;
-    }
-
-    /// `ScriptHost::notify_user_activation`. Nothing by default: a front
-    /// end with no frames of other processes.
-    fn notify_user_activation(&mut self, document: &NodeRoot) {
-        let _ = document;
-    }
 }
 
 pub trait Front: DictFront {
@@ -1980,6 +1976,24 @@ pub struct HeadersMember(pub StringPairsArg);
 /// runs the DOM's operations between its calls: a dispatch's listeners
 /// (Blink's `JSEventListener::Invoke`), a timer's callback.
 pub trait ScriptHost {
+    /// What the engine keeps of its own in its frames' records.
+    type Engine: crate::FrameEngine;
+
+    /// The engine's records of its frames, and the DOM they are of: what
+    /// the frames' operations change together. Out of any operation of
+    /// the DOM's (`read`, `mutate`).
+    fn with_frames<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::Frames<Self::Engine>, &mut dom::Dom) -> R,
+    ) -> R;
+
+    /// The stack of the script running now, as DevTools shows a request's
+    /// initiator. None by default: no script running, or an engine that
+    /// keeps none.
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+        None
+    }
+
     /// A value of the engine's the host stores in the DOM's JS edges (an
     /// exception thrown, a promise rejected), as it holds it.
     type Value;
@@ -2165,19 +2179,6 @@ pub trait ScriptHost {
         let _ = info;
     }
 
-    /// The frame showing `document` is to navigate (or did, within the
-    /// document: `FrameNavigation`), as `initiator` asked (`document`
-    /// itself for what isn't asked by another): its host told. Nothing by
-    /// default.
-    fn navigate(
-        &mut self,
-        document: &dom::NodeRoot,
-        initiator: &dom::NodeRoot,
-        navigation: dom::FrameNavigation,
-    ) {
-        let _ = (document, initiator, navigation);
-    }
-
     /// `event`'s state (a `PopStateEvent`'s the UA fires) is `history`'s
     /// state as `history.state` gives it (the same object). Nothing by
     /// default.
@@ -2187,43 +2188,6 @@ pub trait ScriptHost {
         history: &Persistent<dom::History>,
     ) {
         let _ = (event, history);
-    }
-
-    /// `owner`'s iframe's `sandbox` flags are `sandbox` now: its browsing
-    /// context's host told, for its next navigation. Nothing by default.
-    fn frame_policy_changed(
-        &mut self,
-        owner: &dom::NodeRoot,
-        sandbox: protocol::sandbox::SandboxFlags,
-    ) {
-        let _ = (owner, sandbox);
-    }
-
-    /// `document` took focus in this local root (uncanceled `mousedown`,
-    /// `element.focus()`, `window.focus()`, `autofocus`, or selection): its
-    /// host notifies the browser (`DidFocusFrame`). Nothing by default.
-    fn did_focus_frame(&mut self, document: &dom::NodeRoot) {
-        let _ = document;
-    }
-
-    /// Script or mouse focused a remote `<iframe>` element `owner`: its host
-    /// asks the browser (`FocusRemoteFrame`) to focus that remote child.
-    /// Nothing by default.
-    fn focus_remote_frame(&mut self, owner: &dom::NodeRoot) {
-        let _ = owner;
-    }
-
-    /// HTML's activation notification steps ran for user input in
-    /// `document`: its host tells the browser, which tells the frames
-    /// around it that are in other processes. Nothing by default.
-    fn notify_user_activation(&mut self, document: &dom::NodeRoot) {
-        let _ = document;
-    }
-
-    /// `owner`'s browsing context is to navigate to `navigation`: its host
-    /// loads the document. Nothing by default.
-    fn navigate_child(&mut self, owner: &dom::NodeRoot, navigation: crate::ChildNavigation) {
-        let _ = (owner, navigation);
     }
 
     /// `document`, a child browsing context's, is going with its iframe:
@@ -2252,18 +2216,6 @@ pub trait ScriptHost {
         gone: &[crate::FrameId],
     ) {
         let _ = (parent, token, gone);
-    }
-
-    /// Remote frame `frame`, a child of frame `parent`, went with its
-    /// `<iframe>` (out of the DOM's tree already): drop its proxy and tell
-    /// the browser, which knows it by `token`. Nothing by default.
-    fn discard_remote_child(
-        &mut self,
-        parent: crate::FrameId,
-        frame: crate::FrameId,
-        token: Option<crate::FrameToken>,
-    ) {
-        let _ = (parent, frame, token);
     }
 
     /// The frame of the remote window whose token is `target` is to
@@ -2606,6 +2558,18 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
     type Value = std::convert::Infallible;
     type Callback = F::Callback;
     type Lifecycle = F::Lifecycle;
+    type Engine = F::Engine;
+
+    fn with_frames<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::Frames<Self::Engine>, &mut dom::Dom) -> R,
+    ) -> R {
+        self.0.with_frames(f)
+    }
+
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+        self.0.script_stack()
+    }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         self.0.read(|cx, _| f(cx))
@@ -2747,18 +2711,6 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
 
     fn reject_promise_with_reason(&mut self, promise: u64, signal: &Persistent<EventTargetImpl>) {
         self.0.reject_promise_with_reason(promise, signal);
-    }
-
-    fn did_focus_frame(&mut self, document: &NodeRoot) {
-        self.0.did_focus_frame(document);
-    }
-
-    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
-        self.0.focus_remote_frame(owner);
-    }
-
-    fn notify_user_activation(&mut self, document: &NodeRoot) {
-        self.0.notify_user_activation(document);
     }
 }
 
@@ -9711,8 +9663,24 @@ mod tests {
         }
     }
 
+    /// A front end of no frames.
+    struct NoFrames;
+
+    impl crate::FrameEngine for NoFrames {
+        type Frame = ();
+        type Root = ();
+    }
+
     impl super::ScriptFront for OneNode {
         type Lifecycle = ();
+        type Engine = NoFrames;
+
+        fn with_frames<R>(
+            &mut self,
+            _: impl FnOnce(&mut crate::Frames<NoFrames>, &mut dom::Dom) -> R,
+        ) -> R {
+            unreachable!("the members it binds change no frame")
+        }
     }
 
     impl Front for OneNode {

@@ -24,6 +24,7 @@ mod editing;
 mod element;
 mod event;
 mod focus;
+mod frame_ops;
 mod geometry;
 mod images;
 mod input;
@@ -73,6 +74,8 @@ impl Drop for TestDom {
         self.1.current_window.borrow_mut().take();
         self.1.current_worker.borrow_mut().take();
         self.1.action_node.borrow_mut().take();
+        // The frames' records hold their documents.
+        *self.1.frames.borrow_mut() = dom_api::Frames::new();
     }
 }
 
@@ -127,9 +130,19 @@ pub struct Listeners {
     pub current_worker: Rc<RefCell<Option<elise::Persistent<dom::WorkerGlobalScope>>>>,
     /// The dedicated workers' hosts and what they were asked.
     pub workers: Rc<RefCell<WorkerLog>>,
-    /// Frame focus callbacks recorded by `TestHost` (`did_focus_frame` and
-    /// `focus_remote_frame`, as `("local", doc_id)` / `("remote", owner_id)`).
-    pub focus_host_log: Rc<RefCell<Vec<(&'static str, dom::NodeId)>>>,
+    /// The tests' engine's records of its frames: none unless a test
+    /// makes them.
+    pub frames: Rc<RefCell<dom_api::Frames<TestFrames>>>,
+    /// The stack of the script running, as the tests' engine gives it.
+    pub script_stack: Rc<RefCell<Option<Rc<str>>>>,
+}
+
+/// The tests' engine's own in its frames' records: nothing.
+pub struct TestFrames;
+
+impl dom_api::FrameEngine for TestFrames {
+    type Frame = ();
+    type Root = ();
 }
 
 /// What the tests' dedicated workers' hosts (`WorkerHost`,
@@ -469,6 +482,21 @@ impl<'d> DictFront for TestFront<'d> {
 impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
     /// None: no test defines a custom element through it.
     type Lifecycle = std::convert::Infallible;
+    type Engine = TestFrames;
+
+    fn with_frames<R>(
+        &mut self,
+        f: impl FnOnce(&mut dom_api::Frames<TestFrames>, &mut Dom) -> R,
+    ) -> R {
+        f(
+            &mut self.listeners.frames.borrow_mut(),
+            &mut self.dom.borrow_mut(),
+        )
+    }
+
+    fn script_stack(&mut self) -> Option<Rc<str>> {
+        self.listeners.script_stack.borrow().clone()
+    }
 
     /// Logs the call, then does the callback's action.
     fn call_listener(&mut self, event: &elise::Persistent<dom::Event>, index: usize) {
@@ -613,22 +641,6 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
             );
             listeners.reported.borrow_mut().push(reported);
         }
-    }
-
-    fn did_focus_frame(&mut self, document: &NodeRoot) {
-        let id = self.dom.borrow().read(|cx| cx.node_id(document.get(cx.gc)));
-        self.listeners
-            .focus_host_log
-            .borrow_mut()
-            .push(("local", id));
-    }
-
-    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
-        let id = self.dom.borrow().read(|cx| cx.node_id(owner.get(cx.gc)));
-        self.listeners
-            .focus_host_log
-            .borrow_mut()
-            .push(("remote", id));
     }
 }
 
@@ -1208,6 +1220,18 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
     /// None: no member that defines custom elements is called through it.
     type Callback = std::convert::Infallible;
     type Lifecycle = std::convert::Infallible;
+    type Engine = TestFrames;
+
+    fn with_frames<R>(
+        &mut self,
+        f: impl FnOnce(&mut dom_api::Frames<TestFrames>, &mut Dom) -> R,
+    ) -> R {
+        dom_api::typed::ScriptFront::with_frames(self.0, f)
+    }
+
+    fn script_stack(&mut self) -> Option<Rc<str>> {
+        dom_api::typed::ScriptFront::script_stack(self.0)
+    }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         self.0.read(|cx, _| f(cx))
@@ -1232,24 +1256,6 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
     fn perform_microtask_checkpoint(&mut self) {
         let checkpoints = &self.0.listeners.checkpoints;
         checkpoints.set(checkpoints.get() + 1);
-    }
-
-    fn did_focus_frame(&mut self, document: &NodeRoot) {
-        let id = self.read(|cx| cx.node_id(document.get(cx.gc)));
-        self.0
-            .listeners
-            .focus_host_log
-            .borrow_mut()
-            .push(("local", id));
-    }
-
-    fn focus_remote_frame(&mut self, owner: &NodeRoot) {
-        let id = self.read(|cx| cx.node_id(owner.get(cx.gc)));
-        self.0
-            .listeners
-            .focus_host_log
-            .borrow_mut()
-            .push(("remote", id));
     }
 
     fn call_mutation_callback(

@@ -80,17 +80,7 @@ struct Script {
     deadline: Option<u64>,
 }
 
-/// The wasm engine's own in the frames' records: nothing (a guest's store
-/// is its script's, not its frame's). A wasm document has no child frames:
-/// each frame here is a local root.
-struct WasmFrames;
-
-impl dom_api::FrameEngine for WasmFrames {
-    type Frame = ();
-    type Root = ();
-}
-
-type Frames = dom_api::Frames<WasmFrames>;
+use crate::{Frames, WasmFrames};
 
 /// What the DOM's work calls script for, in a wasm document: the guests'
 /// listeners (a guest can't add a timer or an observer, so each of those
@@ -129,6 +119,12 @@ impl ScriptHost for Host<'_> {
     /// None: no member that defines custom elements is called through it.
     type Callback = std::convert::Infallible;
     type Lifecycle = std::convert::Infallible;
+    type Engine = WasmFrames;
+
+    fn with_frames<R>(&mut self, f: impl FnOnce(&mut Frames, &mut Dom) -> R) -> R {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        f(self.frames, dom)
+    }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
@@ -155,69 +151,10 @@ impl ScriptHost for Host<'_> {
         }
     }
 
-    fn did_focus_frame(&mut self, document: &NodeRoot) {
-        let id = self.dom().read(|cx| cx.node_id(document.get(cx.gc)));
-        let dom = self.dom.as_ref().expect("the DOM, outside a guest's turn");
-        if let Some(frame) = self.frames.of_document(dom, id).map(|frame| frame.id)
-            && let Some(token) = self.frames.token(dom, frame)
-            && let Some(client) = self
-                .frames
-                .local_root_data_mut(frame)
-                .and_then(|data| data.client.as_mut())
-        {
-            client.did_focus_frame(token);
-        }
-    }
-
     fn mutate<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
         let layouts: &Layouts = self.layouts;
         dom.mutate(|cx| f(&ApiCx::with_layouts(cx, layouts)))
-    }
-
-    /// The window's document navigated, or is to (a link followed, a form
-    /// submitted, a fragment gone to): the host told, its client at once
-    /// (`FrameClient::navigate`), then as the call ends.
-    fn navigate(&mut self, document: &NodeRoot, _: &NodeRoot, navigation: dom::FrameNavigation) {
-        let (id, has_user_activation) = self.dom().read(|cx| {
-            let document = document.get(cx.gc);
-            (
-                cx.node_id(document),
-                cx.window_of(document)
-                    .is_some_and(|window| cx.has_transient_activation(window)),
-            )
-        });
-        let dom = self.dom.as_ref().expect("the DOM, outside a guest's turn");
-        let Some(frame) = self.frames.of_document(dom, id).map(|frame| frame.id) else {
-            return;
-        };
-        let token = self.frames.token(dom, frame);
-        let asked = dom_api::NavigationAsked {
-            frame: token,
-            initiator: token,
-            top: true,
-            document,
-            navigation: &navigation,
-            has_user_activation,
-        };
-        let begin_id = self
-            .frames
-            .local_root_data_mut(frame)
-            .and_then(|data| data.client.as_mut())
-            .and_then(|client| client.navigate(&asked, dom));
-        // Booked on the frame as it went (one to another document, a reload).
-        if let Some(begin_id) = begin_id {
-            let url = match &navigation {
-                dom::FrameNavigation::To { url, .. } => Some(url.as_str()),
-                _ => None,
-            };
-            let request = dom.read(|cx| {
-                dom_api::NavigationRequest::new(cx, begin_id, None, document.get(cx.gc), url)
-            });
-            if let Some(frame) = self.frames.get_mut(frame) {
-                frame.navigation = Some(dom_api::Pending::Sent(request));
-            }
-        }
     }
 
     /// A guest's listener, through its store's `handle-event`: the DOM
@@ -244,29 +181,31 @@ impl ScriptHost for Host<'_> {
             return;
         };
         let index = script.index;
-        let called = self.wasm.lend_page(self.dom, self.layouts, || {
-            let called = set
-                .with(index, |mut cx| -> wasmtime::Result<()> {
-                    let Some(handler) = cx.data().dom.handler() else {
-                        return Ok(());
-                    };
-                    let handle = cx.data().dom.give_event(event)?;
-                    let called = match poll_until_idle(pin!(
-                        handler.call_async(&mut cx, (callback, handle))
-                    )) {
-                        Poll::Ready(called) => called,
-                        Poll::Pending => Err(wasmtime::format_err!("a listener waits")),
-                    };
-                    cx.data().dom.release_if_held(handle);
-                    called
-                })
-                .and_then(|called| called);
-            if called.is_err() {
-                // A trap ends its store (the Component Model's rule).
-                let _ = set.remove(index);
-            }
-            called
-        });
+        let called = self
+            .wasm
+            .lend_page(self.dom, self.layouts, self.frames, || {
+                let called = set
+                    .with(index, |mut cx| -> wasmtime::Result<()> {
+                        let Some(handler) = cx.data().dom.handler() else {
+                            return Ok(());
+                        };
+                        let handle = cx.data().dom.give_event(event)?;
+                        let called = match poll_until_idle(pin!(
+                            handler.call_async(&mut cx, (callback, handle))
+                        )) {
+                            Poll::Ready(called) => called,
+                            Poll::Pending => Err(wasmtime::format_err!("a listener waits")),
+                        };
+                        cx.data().dom.release_if_held(handle);
+                        called
+                    })
+                    .and_then(|called| called);
+                if called.is_err() {
+                    // A trap ends its store (the Component Model's rule).
+                    let _ = set.remove(index);
+                }
+                called
+            });
         if let Err(trap) = called {
             let url = self.scripts.remove(at).url;
             report(self.console, &url, format!("{trap:?}"), true);
@@ -514,6 +453,7 @@ impl WasmEngine {
             wasm,
             dom,
             layouts,
+            frames,
             set,
             scripts,
             ..
@@ -522,7 +462,7 @@ impl WasmEngine {
             return;
         };
         let index = script.index;
-        let ran = wasm.lend_page(dom, layouts, || {
+        let ran = wasm.lend_page(dom, layouts, frames, || {
             let ran = set
                 .with(index, |mut cx| -> wasmtime::Result<Option<u64>> {
                     cx.data_mut().guest_clock().wake_due();

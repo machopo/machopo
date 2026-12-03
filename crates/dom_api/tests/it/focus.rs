@@ -5,6 +5,7 @@
 //! the fixup, an element taken out, `tabIndex`; a form control's (not a
 //! disabled one), from a text control's `select()` and its label's click.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use dom::{NodeRoot, ObjectRef, ObjectRoot};
@@ -1231,6 +1232,38 @@ fn a_shadow_roots_active_element() {
     assert_eq!(active(&mut page), "DIV", "the host, for the document");
 }
 
+/// The token the browser knows the tests' frame by.
+const LOCAL: [u8; 16] = [7; 16];
+
+/// A frame's host that keeps the focus it was told of: `("local", token)`
+/// for a frame here, `("remote", token)` for one elsewhere.
+struct FocusClient(Rc<RefCell<Vec<Told>>>);
+
+/// Which kind of frame its host was told took focus, and its token.
+type Told = (&'static str, [u8; 16]);
+
+impl dom_api::FrameClient for FocusClient {
+    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+    fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: NodeId) {}
+    fn frame_detached(&mut self, _: dom_api::FrameToken) {}
+    fn did_focus_frame(&mut self, frame: dom_api::LocalFrameToken) {
+        self.0.borrow_mut().push(("local", frame.0));
+    }
+    fn focus_remote_frame(&mut self, target: dom_api::RemoteFrameToken) {
+        self.0.borrow_mut().push(("remote", target.0));
+    }
+    fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+        None
+    }
+    fn navigate_child(
+        &mut self,
+        _: &dom_api::ChildNavigationAsked<'_>,
+        _: &dom::Dom,
+    ) -> Option<u64> {
+        None
+    }
+}
+
 /// Three-state `FocusedFrameState` (`Local`, `Remote`, `Elsewhere`) on a local
 /// root: `set_focused_frame_{remote,elsewhere,local}`, `init_focused_frame_*`,
 /// `hasFocus()`, `activeElement`, OS `set_page_focused` event filtering,
@@ -1250,7 +1283,6 @@ fn focused_frame_three_state_remote_and_elsewhere() {
         Rc::new(cx.root(iframe))
     });
     let iframe_id = id(&page.dom, &iframe);
-    let doc_id = id(&page.dom, &page.document);
     fake(&page.dom, |fake| {
         fake.boxes
             .insert(iframe_id, crate::geometry::block_box(iframe_id));
@@ -1266,9 +1298,24 @@ fn focused_frame_three_state_remote_and_elsewhere() {
         Ok(Ret::Bool(focused)) => focused,
         other => panic!("{other:?}"),
     };
-    let take_host_log = |page: &Page| -> Vec<(&'static str, dom::NodeId)> {
-        page.dom.1.focus_host_log.borrow_mut().drain(..).collect()
-    };
+    // The page's frame as its engine knows it, and what its host hears.
+    let host_log = Rc::new(RefCell::new(Vec::new()));
+    let frames = page.dom.1.frames.clone();
+    page.dom.mutate(|cx| {
+        let id = dom_api::frame_tree::of_document(cx, page.document.get(cx.gc)).unwrap();
+        dom_api::frame_tree::set_tokens(cx, id, LOCAL, dom_api::DevToolsFrameToken(LOCAL));
+        let mut frames = frames.borrow_mut();
+        frames.create_local_root(id, ());
+        frames.set(dom_api::LocalFrame::new(
+            id,
+            (),
+            cx.root(page.document.get(cx.gc)),
+            false,
+        ));
+        frames.local_root_data_mut(id).unwrap().client =
+            Some(Box::new(FocusClient(host_log.clone())));
+    });
+    let take_host_log = |_: &Page| -> Vec<Told> { host_log.borrow_mut().drain(..).collect() };
 
     // Initially Local(document), page focused -> hasFocus() is true.
     let a = page.a.clone();
@@ -1337,7 +1384,7 @@ fn focused_frame_three_state_remote_and_elsewhere() {
     // Calling `iframe.focus()` while already in Remote still notifies the host
     // (so a parent can pull focus back from a nested remote grandchild to this child).
     focus(&mut page, &iframe, vec![]);
-    assert_eq!(take_host_log(&page), vec![("remote", iframe_id)]);
+    assert_eq!(take_host_log(&page), vec![("remote", [41; 16])]);
 
     // Stale key event arriving while in Remote must be dropped (not dispatched
     // to the remote iframe owner element).
@@ -1413,7 +1460,7 @@ fn focused_frame_three_state_remote_and_elsewhere() {
             "DOMFocusIn DIV"
         ]
     );
-    assert_eq!(take_host_log(&page), vec![("local", doc_id)]);
+    assert_eq!(take_host_log(&page), vec![("local", LOCAL)]);
     assert!(has_focus(&mut page));
 
     // Calling `iframe.focus()` from Local transitions Local -> Remote(iframe),
@@ -1429,7 +1476,7 @@ fn focused_frame_three_state_remote_and_elsewhere() {
         ]
     );
     assert_eq!(active(&mut page), "IFRAME");
-    assert_eq!(take_host_log(&page), vec![("remote", iframe_id)]);
+    assert_eq!(take_host_log(&page), vec![("remote", [41; 16])]);
 
     // Removing the remote iframe's box (e.g. display: none) makes focus_fixup
     // move focus back to this document's viewport and notify DidFocusFrame.
@@ -1438,7 +1485,7 @@ fn focused_frame_three_state_remote_and_elsewhere() {
     });
     with_host(&page.dom, |host| dom_api::focus_fixup(host, &top));
     assert_eq!(active(&mut page), "BODY");
-    assert_eq!(take_host_log(&page), vec![("local", doc_id)]);
+    assert_eq!(take_host_log(&page), vec![("local", LOCAL)]);
 
     // 4. Browser-driven `set_focused_frame_local` from Elsewhere restores Local
     //    and fires `window` `focus` WITHOUT echoing `DidFocusFrame`.

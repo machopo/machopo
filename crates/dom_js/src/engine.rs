@@ -579,7 +579,8 @@ impl ScriptEngine for V8Engine {
     }
 
     fn delete_remote_frame(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
-        crate::frames::delete_remote_frame(self.state(), remote)
+        let state = self.state();
+        state.frames.delete_remote_frame(&mut state.dom, remote)
     }
 
     fn update_replication_state(
@@ -751,7 +752,7 @@ impl ScriptEngine for V8Engine {
                     cx.detach_frame(frame);
                 }
             });
-            crate::frames::clear_openers_to(state, &documents);
+            state.frames.clear_openers_to(&mut state.dom, &documents);
             if let Some(sink) = &data.load_sink {
                 for frame in &removed {
                     sink.frame_gone(frame.id);
@@ -813,10 +814,10 @@ impl ScriptEngine for V8Engine {
             });
             // What opened through it keeps it as its opener: before the
             // local root's windows' are cleared with it.
-            crate::frames::retarget_openers(
-                state,
-                &crate::frames::WindowRoot::Local(before),
-                &crate::frames::WindowRoot::Remote(window.clone()),
+            state.frames.retarget_openers(
+                &mut state.dom,
+                &dom_api::WindowRoot::Local(before),
+                &dom_api::WindowRoot::Remote(window.clone()),
             );
             (window, id?)
         };
@@ -846,7 +847,8 @@ impl ScriptEngine for V8Engine {
         frame: dom_api::FrameToken,
         opener: Option<dom_api::FrameToken>,
     ) {
-        crate::frames::set_frame_opener(self.state(), frame, opener);
+        let state = self.state();
+        state.frames.set_frame_opener(&mut state.dom, frame, opener);
     }
 
     fn set_port_bridge(&mut self, bridge: std::sync::Arc<dyn dom_api::PortBridge>) {
@@ -2790,7 +2792,7 @@ impl V8Engine {
                     .frames
                     .local_root_data_mut(local_root)
                     .and_then(|data| data.opener.take())
-                    .and_then(|opener| crate::frames::window_of_token(state, opener));
+                    .and_then(|opener| state.frames.window_of_token(&state.dom, opener));
                 if let Some(opener) = opener {
                     state.dom.mutate(|cx| {
                         if let Some(window) = cx.window_of(document.get(cx.gc)) {
@@ -2810,10 +2812,10 @@ impl V8Engine {
                     });
                 }
                 if let Some(replaced) = &replaced {
-                    crate::frames::retarget_openers(
-                        state,
-                        &crate::frames::WindowRoot::Remote(replaced.clone()),
-                        &crate::frames::WindowRoot::Local(document.clone()),
+                    state.frames.retarget_openers(
+                        &mut state.dom,
+                        &dom_api::WindowRoot::Remote(replaced.clone()),
+                        &dom_api::WindowRoot::Local(document.clone()),
                     );
                 }
             }

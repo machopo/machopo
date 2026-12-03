@@ -987,6 +987,7 @@ where
         let mut front = WasmFront {
             dom: state.dom(),
             layouts: &state.layouts,
+            frames: &state.frames,
             tables: &state.tables,
             store: number,
             this,
@@ -1016,6 +1017,8 @@ struct WasmFront<'r, 'g, A> {
     dom: &'r RefCell<Dom>,
     /// The engine's layouts, if the DOM was lent with them.
     layouts: &'r dom_api::Layouts,
+    /// The engine's frames' records, if the DOM was lent with them.
+    frames: &'r RefCell<crate::Frames>,
     tables: &'r RefCell<Tables>,
     store: u32,
     this: u32,
@@ -1065,6 +1068,11 @@ impl<'r, 'g, A: ReadArgs> DictFront for WasmFront<'r, 'g, A> {
 impl<'r, 'g, A: ReadArgs> dom_api::typed::ScriptFront for WasmFront<'r, 'g, A> {
     /// None: a guest defines no custom element.
     type Lifecycle = std::convert::Infallible;
+    type Engine = crate::WasmFrames;
+
+    fn with_frames<R>(&mut self, f: impl FnOnce(&mut crate::Frames, &mut Dom) -> R) -> R {
+        f(&mut self.frames.borrow_mut(), &mut self.dom.borrow_mut())
+    }
 
     /// A listener of the event the member dispatched, called within the
     /// guest's call: this store's own (its `handle-event`, with a handle

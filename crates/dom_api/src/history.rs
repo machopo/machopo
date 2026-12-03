@@ -708,7 +708,9 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
             fire_pop_state(host, window);
         }
         let same_document = matches!(request.navigation, FrameNavigation::SameDocument { .. });
-        host.navigate(&document, &initiator, request.navigation);
+        host.with_frames(|frames, dom| {
+            frames.navigate(dom, &document, &initiator, request.navigation);
+        });
         // Within its document: what changed (its URL, a fragment scrolled
         // to) is drawn at the next frame.
         if same_document {

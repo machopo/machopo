@@ -1162,7 +1162,7 @@ fn notify_activation<H: ScriptHost>(host: &mut H, target: &NodeRoot) {
     // The frames around it in other processes hear of it from the browser,
     // told before the event is dispatched: what a listener sends them next
     // finds them activated.
-    host.notify_user_activation(&document);
+    host.with_frames(|frames, dom| frames.notify_user_activation(dom, &document));
 }
 
 /// A trusted mouse event of `event_type` at `target` with no position or

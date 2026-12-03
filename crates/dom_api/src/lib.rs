@@ -84,6 +84,7 @@ mod file_reader;
 mod focus;
 mod forms;
 mod frame;
+mod frame_ops;
 pub mod frame_tree;
 mod frames;
 mod geolocation;
@@ -189,6 +190,7 @@ pub use frame::{
     set_document_sandbox, update_elements,
 };
 pub use frame::{call_remote_window_ask, new_port_id};
+pub use frame_ops::{WindowRoot, navigate_child};
 pub use frames::{FrameEngine, Frames, LocalFrame, LocalRootData, Pending, RemoteFrame};
 pub use history::{
     can_have_url_rewritten, fragment_target, indicated_element, restore_history,

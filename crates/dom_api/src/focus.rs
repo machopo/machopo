@@ -256,7 +256,7 @@ pub(crate) fn focusing_steps_with<H: ScriptHost>(
     {
         let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
         set_focused_frame_remote(host, &top, element);
-        host.focus_remote_frame(element);
+        host.with_frames(|frames, dom| frames.focus_remote_frame(dom, element));
         return true;
     }
     let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
@@ -527,7 +527,7 @@ fn apply_focused_frame_local<H: ScriptHost>(
         }
     }
     if notify_browser {
-        host.did_focus_frame(new);
+        host.with_frames(|frames, dom| frames.did_focus_frame(dom, new));
     }
 }
 

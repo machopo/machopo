@@ -13,7 +13,9 @@
 | 2b. `dom_js` 的表縮成 engine 和 host 的資料，用編號查；page 指向 main frame | 完成 | 2026-12-03 |
 | 3a. frame 的 token 和複製來的狀態搬到 `dom` 的 `Frame`（已決定的事項第 20 條） | 完成 | 2026-12-03 |
 | 3b. 表搬到 `dom_api`，engine 的部分是型別參數（第 21 條） | 完成 | 2026-12-03 |
-| 3c. 操作搬到 `dom_api` | 還沒開始 | |
+| 3c-1. 沒有 V8 的操作搬到 `dom_api`，`ScriptHost` 給表（第 23、25 條） | 完成 | 2026-12-04 |
+| 3c-2. frame 走了的收尾、遠端 frame；realm 收尾和 proxy 交接的 hook | 進行中 | |
+| 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 還沒開始 | |
 | 4. `dom_wasm` 改用 | 還沒開始 | |
 
 ## 驗收
@@ -256,3 +258,31 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 - 沒補、記進 `docs/test-gaps.md` 的 3 條（都是原本就有、沒有測試守著的行為，這一段只搬了位置）：module map 留不留的兩個方向、wasm 的 local root 換 window 時滑鼠狀態重設。從清單拿掉。
 
 **跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`（60 個 binary，沒有失敗）。中途單跑 `shell` 的測試時那個偶發的 idle 測試失敗過一次，重跑就過。`bench.py calls` 沒有量：表只是換了 crate，每次呼叫 DOM 走的 `context_of` 沒有變。
+
+### 3c-1. 沒有 V8 的操作在 `dom_api`（2026-12-04，Linux x86_64）
+
+已決定的事項第 23、25 條。
+
+- `dom_api` 的 `frame_ops.rs`：不需要 engine 的操作是 `Frames` 的方法（`navigate`、`frame_policy_changed`、`discard_remote_child`、`delete_remote_frame`、`window_of_token`、`retarget_openers`、`set_frame_opener`、`clear_openers_to`、`did_focus_frame`、`notify_user_activation`、`focus_remote_frame`），收 `&Dom` 或 `&mut Dom`；`navigate_child` 要現在的 JS stack，是收 `H: ScriptHost` 的函式。`WindowRoot` 一起搬過來。
+- `ScriptHost` 和 `ScriptFront` 多了 `Engine`（engine 在記錄裡自己的型別）、`with_frames`（給表和 `Dom`，closure 的形式，和 `read`、`mutate` 一樣）、`script_stack`（預設沒有）。
+- 七個 hook 從 `ScriptHost` 拿掉（`navigate`、`navigate_child`、`frame_policy_changed`、`discard_remote_child`、`did_focus_frame`、`focus_remote_frame`、`notify_user_activation`；後三個 `ScriptFront` 也有，一起拿掉）：`frame.rs`、`history.rs`、`focus.rs`、`input.rs` 直接呼叫共用的操作。
+- `dom_js`：這些函式刪掉，`Host` 和 `InfoFront` 實作 `with_frames`。
+- `dom_wasm`：`Host` 的 `navigate`、`did_focus_frame` 刪掉。guest 的一輪借 DOM 時連 frame 的記錄一起借（`WasmDom::lend_page` 多一個參數，和 layouts 一樣換進 thread-local），`WasmFront` 才拿得到表。
+
+**第 23 條改過一次**：先選另一個 trait `FrameHost`，照著做了一半（`navigate_child` 收 `H: FrameHost`、hook 留著由各 engine 轉呼叫），查呼叫的地方時發現 hook 拿不掉，和使用者討論後改成放在 `ScriptHost` 上，理由在第 23 條。
+
+**和原訂不同**：`discard_child`、`discard_descendants` 沒有在這一段搬，它們要呼叫 frame 走了的收尾（有 V8 的步驟），跟著 3c-2。
+
+**和原本不同的行為**：
+
+- `dom_wasm` 的 guest 在自己的呼叫裡 `focus()`、觸發 user activation，host 現在聽得到（原本 `ScriptFront` 的那三個 hook 在 `WasmFront` 是預設的空實作）。
+- `dom_wasm` 的導覽走共用的 `Frames::navigate`：發起的文件沒有 frame 時不送（原本不看發起者）；是不是頂層看 page 的 main frame（原本一律當頂層）。現在每個 wasm local root 都是它的 page 的 main frame，結果一樣。
+- V8 的成員呼叫（`FrontHost`）走到 `navigate`、`navigate_child`、`frame_policy_changed`、`discard_remote_child` 時，原本是 `ScriptHost` 預設的空實作，現在會做。`dom_js` 的測試沒有因此改變結果。
+
+**新的測試**（都在 `dom_api`，不用 V8）：`frame_ops` 的五個（遠端 frame 走了它的 local root 標成 changed、proxy 的 opener 跟著 window 換和清、user activation 告訴 host、host 接下的導覽記在 frame 上而 main frame 不算 navigating 的子 frame、iframe 的導覽只在 host 要的時候帶 stack 且 `javascript:` 的在這裡 commit）。`focus::focused_frame_three_state_remote_and_elsewhere` 原本看測試 host 的 hook，改成在測試的表裡放一個記下 token 的 `FrameClient`。`frame_ops::a_key_pressed_tells_the_host_of_the_activation` 是 mutation test 之後補的。
+
+**mutation test**（`mutations-stage3c1.toml`，30 條；跑 `dom_api`、`dom_js`、`dom_wasm` 的測試）：全部抓到。
+
+- 還在用 `FrameHost` 的那一版跑過一次（23 條），漏 12 條：這些操作當時只有 `dom_js` 的測試走得到，`dom_api` 自己測不了。改成 `ScriptHost` 給表之後補了 `frame_ops` 的五個測試，清單加上呼叫端的七條和 `dom_wasm` 借表的兩條，重跑漏 1 條（使用者輸入的 activation 沒有告訴 host），補了按鍵的測試後抓到。
+
+**跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`（60 個 binary，沒有失敗）。`bench.py calls` 沒有量：`with_frames` 只在 focus、輸入、導覽和 iframe 的路上呼叫，不在每次呼叫 DOM 會走的路上。

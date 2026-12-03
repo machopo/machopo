@@ -54,6 +54,19 @@ pub use wasi::{
 use handles::Tables;
 
 /// A thread's DOM and its stores' handles.
+/// The wasm engine's own in the frames' records: nothing (a guest's store
+/// is its script's, not its frame's). A wasm document has no child frames:
+/// each frame here is a local root.
+pub struct WasmFrames;
+
+impl dom_api::FrameEngine for WasmFrames {
+    type Frame = ();
+    type Root = ();
+}
+
+/// The wasm engine's records of its frames.
+pub type Frames = dom_api::Frames<WasmFrames>;
+
 struct State {
     /// Which of the thread's `WasmDom`s it is: a store outliving its DOM
     /// leaves the next one alone.
@@ -63,6 +76,10 @@ struct State {
     /// The engine's layouts, while its DOM is lent with them (`lend_page`):
     /// what a guest's calls read boxes from, and bring up to date. Empty else.
     layouts: dom_api::Layouts,
+    /// The engine's records of its frames, while its DOM is lent with them
+    /// (`lend_page`): what a guest's calls tell the frames' host through.
+    /// Empty else.
+    frames: RefCell<Frames>,
     /// The DOM, while it is here: an engine that owns it takes it
     /// (`WasmDom::take`) and lends it for each turn of its guests
     /// (`WasmDom::lend`), as the engine's own work needs the `Dom` itself.
@@ -187,6 +204,7 @@ impl WasmDom {
                 serial: slot.made,
                 tables: RefCell::default(),
                 layouts: dom_api::Layouts::new(),
+                frames: RefCell::new(Frames::new()),
                 dom: Some(RefCell::new(Dom::new())),
             });
         });
@@ -219,11 +237,13 @@ impl WasmDom {
     /// If `dom` holds none, or the DOM is here already.
     pub fn lend<R>(&self, dom: &mut Option<Dom>, f: impl FnOnce() -> R) -> R {
         let mut empty = dom_api::Layouts::new();
-        self.lend_page(dom, &mut empty, f)
+        let mut none = Frames::new();
+        self.lend_page(dom, &mut empty, &mut none, f)
     }
 
-    /// `lend`, with the engine's layouts (swapped here and back with the
-    /// DOM): a guest's members that ask for boxes (`focus()` of what is
+    /// `lend`, with the engine's layouts and its frames' records (swapped
+    /// here and back with the DOM): what a guest's member tells the frames'
+    /// host goes through the records; a guest's members that ask for boxes (`focus()` of what is
     /// rendered, an element's geometry) find the right document's layout, as
     /// a JS document's do.
     ///
@@ -234,15 +254,21 @@ impl WasmDom {
         &self,
         dom: &mut Option<Dom>,
         layouts: &mut dom_api::Layouts,
+        frames: &mut Frames,
         f: impl FnOnce() -> R,
     ) -> R {
-        /// Hands the DOM and the layouts back as it goes.
-        struct Lent<'a>(&'a mut Option<Dom>, &'a mut dom_api::Layouts);
+        /// Hands the DOM, the layouts and the frames back as it goes.
+        struct Lent<'a>(
+            &'a mut Option<Dom>,
+            &'a mut dom_api::Layouts,
+            &'a mut Frames,
+        );
         impl Drop for Lent<'_> {
             fn drop(&mut self) {
                 let back = STATE.with_borrow_mut(|slot| {
                     let state = slot.state.as_mut()?;
                     std::mem::swap(&mut state.layouts, self.1);
+                    std::mem::swap(state.frames.get_mut(), self.2);
                     Some(state.dom.take()?.into_inner())
                 });
                 *self.0 = back;
@@ -254,8 +280,9 @@ impl WasmDom {
             assert!(state.dom.is_none(), "the DOM is here already");
             state.dom = Some(RefCell::new(lent));
             std::mem::swap(&mut state.layouts, layouts);
+            std::mem::swap(state.frames.get_mut(), frames);
         });
-        let _lent = Lent(dom, layouts);
+        let _lent = Lent(dom, layouts, frames);
         f()
     }
 

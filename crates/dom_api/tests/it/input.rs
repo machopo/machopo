@@ -573,7 +573,7 @@ fn ui_events_are_of_their_interfaces() {
     assert_eq!((ui, mouse, plain), ("UIEvent", "MouseEvent", "Event"));
 }
 
-fn key(down: bool, key: &str, text: &str, modifiers: u16) -> KeyInput {
+pub(crate) fn key(down: bool, key: &str, text: &str, modifiers: u16) -> KeyInput {
     KeyInput {
         down,
         key: key.to_owned(),

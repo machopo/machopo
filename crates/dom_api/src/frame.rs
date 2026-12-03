@@ -313,7 +313,9 @@ fn update_element_changes<H: ScriptHost>(host: &mut H) {
                         .then(|| (cx.root(owner), iframe_sandbox(cx, owner)))
                 });
                 if let Some((owner, sandbox)) = changed {
-                    host.frame_policy_changed(&owner, sandbox);
+                    host.with_frames(|frames, dom| {
+                        frames.frame_policy_changed(dom, &owner, sandbox);
+                    });
                 }
             }
         }
@@ -358,7 +360,9 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
                 Some((cx.root(cx.document_of(owner)), of, gone, token))
             });
             if let Some((parent, of, gone, token)) = gone {
-                host.discard_remote_child(of, gone, token);
+                host.with_frames(|frames, dom| {
+                    frames.discard_remote_child(dom, of, gone, token);
+                });
                 check_parent_completed(host, &parent);
             }
             return;
@@ -472,7 +476,10 @@ fn process_iframe_attributes<H: ScriptHost>(host: &mut H, owner: &NodeRoot, init
         }
         (None, _) => ChildNavigation::AboutBlank,
     };
-    host.navigate_child(owner, navigation);
+    // Within the document it shows: made here.
+    if let Some(fragment) = crate::navigate_child(host, owner, navigation) {
+        navigate_child_to_fragment(host, owner, &fragment);
+    }
 }
 
 /// URL's "matches about:blank" for `src` as written: absolute, so no base
