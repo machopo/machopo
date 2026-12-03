@@ -34,8 +34,8 @@ fn append(page: &mut Page, parent: &str, name: &str, attributes: &[(&str, &str)]
 }
 
 /// An element whose rules, parent and environment are another's takes the
-/// other's cascade. A cascade is kept once it is looked for again: one of
-/// an element alike no other isn't.
+/// other's cascade from the second element on (1st-hit admission, as Blink
+/// and Ladybird).
 #[test]
 fn an_element_like_one_styled_takes_its_cascade() {
     let mut page = Page::new(
@@ -45,14 +45,15 @@ fn an_element_like_one_styled_takes_its_cascade() {
     let kept = cache(&page).0;
     assert_eq!(
         append(&mut page, "box", "div", &[("class", "a"), ("id", "second")]),
-        0
+        1
     );
-    assert_eq!(cache(&page).0, kept + 1, "looked for again: kept");
+    assert_eq!(cache(&page).0, kept, "already cached on first sight");
     assert_eq!(
         append(&mut page, "box", "div", &[("class", "a"), ("id", "third")]),
         1
     );
-    assert_eq!(*page.style("third"), *page.style("first"));
+    assert!(Arc::ptr_eq(&page.style("first"), &page.style("second")));
+    assert!(Arc::ptr_eq(&page.style("second"), &page.style("third")));
 }
 
 /// A parent with other inherited values gives another cascade (`em`s,
@@ -120,12 +121,12 @@ fn presentational_hints_count_by_their_values() {
         append(&mut page, "box", "img", &[("width", "10"), ("id", "a")]),
         0
     );
-    assert_eq!(append(&mut page, "box", "img", &[("width", "10")]), 0);
     assert_eq!(append(&mut page, "box", "img", &[("width", "10")]), 1);
     assert_eq!(
         append(&mut page, "box", "img", &[("width", "20"), ("id", "b")]),
         0
     );
+    assert_eq!(append(&mut page, "box", "img", &[("width", "20")]), 1);
     assert_ne!(page.style("a").width, page.style("b").width);
 }
 
@@ -151,20 +152,28 @@ fn another_viewport_cascades_again() {
     assert_eq!(page.style("b").width, px(50.0));
 }
 
-/// When the document's sheets change, the cache lets go of what the old
-/// ones' rules gave: of the elements styled again (their rules changed),
-/// each looked for once, it keeps none.
+/// When the document's sheets change, the cache lets go of the old rules'
+/// cascades before restyling what the changed rules match.
 #[test]
 fn new_document_sheets_let_go_of_the_old_cascades() {
-    let mut page =
-        Page::new("<style id=sheet>.a { color: red }</style><div class=a></div><p class=a></p>");
+    let mut page = Page::new(
+        "<style id=sheet>.a { color: red }</style><div id=d class=a></div><p id=p class=a></p>",
+    );
+    let before_entries = cache(&page).0;
+    assert!(before_entries > 0);
+    let before_hits = cache(&page).1;
     page.with("sheet", |cx, sheet| {
         let text = cx.first_child(sheet).unwrap();
         cx.set_data(text, ".a { color: blue }");
     });
-    assert_eq!(cache(&page).0, 1, "the old rules'");
     page.recalc();
-    assert_eq!(cache(&page).0, 0);
+    // Only `<div class=a>` and `<p class=a>` restyled under the new rule (with
+    // distinct UA rules for `div` vs `p`): the old cache was cleared, neither
+    // hit stale entries, and only those two new cascades are kept.
+    assert_eq!(page.style("d").color, gfx::Color::rgb(0, 0, 255));
+    assert_eq!(page.style("p").color, gfx::Color::rgb(0, 0, 255));
+    assert_eq!(cache(&page).0, 2);
+    assert_eq!(cache(&page).1, before_hits);
 }
 
 /// Each shadow tree's rules are its own, though they sort alike (the same
@@ -306,4 +315,70 @@ fn attr_names_are_lowercased_in_html_documents_alone() {
     };
     assert_eq!(content("text/html"), "1");
     assert_eq!(content("application/xhtml+xml"), "");
+}
+
+/// Elements matching the same rules under parents with different inherited
+/// values (5 distinct `color`s, exceeding the 4-way bucket depth) hash to
+/// separate sets via `hash_inherited_summary` and never thrash when alternated.
+#[test]
+fn different_parents_do_not_thrash_each_other() {
+    let mut page = Page::new(
+        "<style>
+         .c1 { color: red } .c2 { color: blue } .c3 { color: green }
+         .c4 { color: orange } .c5 { color: purple } .k { padding: 1px }
+         </style>
+         <section class=c1 id=p1><p class=k></p></section>
+         <section class=c2 id=p2><p class=k></p></section>
+         <section class=c3 id=p3><p class=k></p></section>
+         <section class=c4 id=p4><p class=k></p></section>
+         <section class=c5 id=p5><p class=k></p></section>",
+    );
+    for _ in 0..3 {
+        for id in ["p1", "p2", "p3", "p4", "p5"] {
+            assert_eq!(append(&mut page, id, "p", &[("class", "k")]), 1);
+        }
+    }
+}
+
+/// Parents with different non-inherited styles (and distinct `Arc<FontDescription>`
+/// handles with equal values) still share cached child styles.
+#[test]
+fn different_parents_with_same_inherited_values_share_cache() {
+    let mut page = Page::new(
+        "<style>.p1 { margin-top: 1px; font-size: 16px } .p2 { margin-top: 2px; font-size: 16px } .k { padding: 1px }</style>
+         <div class=p1 id=p1><span class=k id=a></span></div>
+         <div class=p2 id=p2></div>",
+    );
+    assert_eq!(
+        append(&mut page, "p2", "span", &[("class", "k"), ("id", "b")]),
+        1
+    );
+    assert!(Arc::ptr_eq(&page.style("a"), &page.style("b")));
+}
+
+/// Parents sharing core inherited scalars (same hash) but differing in a
+/// rarer inherited group (`letter-spacing` in `rare_inherited`, or `fill` in
+/// `svg`) coexist in the 4-way bucket without thrashing.
+#[test]
+fn same_core_inherited_scalars_with_different_rare_or_svg_coexist() {
+    let mut page = Page::new(
+        "<style>
+         .ls1 { letter-spacing: 1px }
+         .ls2 { letter-spacing: 2px }
+         .ls3 { letter-spacing: 3px }
+         .k { padding: 1px }
+         </style>
+         <div class=ls1 id=p1><span class=k id=a></span></div>
+         <div class=ls2 id=p2><span class=k id=b></span></div>
+         <div class=ls3 id=p3><span class=k id=c></span></div>",
+    );
+    assert_ne!(
+        page.style("a").rare_inherited.letter_spacing,
+        page.style("b").rare_inherited.letter_spacing
+    );
+    for _ in 0..3 {
+        assert_eq!(append(&mut page, "p1", "span", &[("class", "k")]), 1);
+        assert_eq!(append(&mut page, "p2", "span", &[("class", "k")]), 1);
+        assert_eq!(append(&mut page, "p3", "span", &[("class", "k")]), 1);
+    }
 }

@@ -535,10 +535,7 @@ impl StyleEngine {
     /// How many cascades the matched properties cache keeps, and how many
     /// it has given so far.
     pub fn matched_properties_for_testing(&self) -> (usize, usize) {
-        (
-            self.matched_properties.entries.len(),
-            self.matched_properties.hits,
-        )
+        (self.matched_properties.len(), self.matched_properties.hits)
     }
 
     /// How many attribute values the presentation attribute cache keeps.
@@ -1000,7 +997,7 @@ impl StyleEngine {
                     .filter(|(_, _, important, _)| !important)
                     .filter_map(|(priority, _, _, source)| match source {
                         BlockSource::Rule(rule) => Some((*priority, Arc::clone(rule))),
-                        BlockSource::Hints(_) | BlockSource::Own => None,
+                        BlockSource::Hints(..) | BlockSource::Own => None,
                     })
                     .collect();
                 rules
@@ -2892,7 +2889,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     0,
                     0,
                     hints,
-                    BlockSource::Hints(*digest),
+                    BlockSource::Hints(hints, *digest),
                 );
             }
             merged_own.extend_from_slice(&matched[0]);

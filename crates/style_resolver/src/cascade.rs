@@ -259,7 +259,8 @@ pub fn cascade_blocks(
         env,
         applies,
     };
-    let found = cache.borrow_mut().find(&key);
+    let hash = MatchedPropertiesCache::hash(&key);
+    let found = cache.borrow_mut().find_hashed(&key, hash);
     match found {
         Some(style) => {
             // What the cache gives is what cascading gives, adjusted.
@@ -268,7 +269,7 @@ pub fn cascade_blocks(
         }
         None => {
             let style = styled();
-            cache.borrow_mut().add(&key, &style);
+            cache.borrow_mut().add_hashed(&key, hash, &style);
             style
         }
     }
@@ -643,9 +644,9 @@ pub type Blocks<'a> = smallvec::SmallVec<[Block<'a>; 16]>;
 pub enum BlockSource<'a> {
     /// A rule's: one rule's block is always the same.
     Rule(&'a Arc<StyleRule>),
-    /// The presentational hints, made for the element, with a digest of
-    /// the attributes they are of (`hints_digest`).
-    Hints(u64),
+    /// The presentational hints, shared as an `Arc` so caching clones only the
+    /// handle, with a digest of the attributes they are of (`hints_digest`).
+    Hints(&'a Arc<CssPropertyValueSet>, u64),
     /// A `style` attribute's, each element's own, or an animation's
     /// keyframe (what an animation cascades again isn't another
     /// element's): never kept.
@@ -678,30 +679,45 @@ pub fn push_block<'a>(
     }
 }
 
+/// Ways per set and number of sets in [`MatchedPropertiesCache`] (4,096 slots
+/// total, lazily allocated on first insert; set-associative layout with
+/// packed tags like Ladybird's `MatchedDeclarationsCache`).
+const CACHE_WAYS: usize = 4;
+const CACHE_SETS: usize = 1024;
+const CACHE_SET_MASK: usize = CACHE_SETS - 1;
+
+/// Maximum number of cascades [`MatchedPropertiesCache`] retains at once.
+pub const MATCHED_PROPERTIES_CACHE_SIZE: usize = CACHE_SETS * CACHE_WAYS;
+
+#[derive(Default)]
+struct CacheBucket {
+    /// Full 64-bit hashes of each way in MRU order (index 0 is most recent);
+    /// `0` marks an empty way so misses scan one cache line without touching
+    /// any `Box<CacheEntry>`.
+    hashes: [u64; CACHE_WAYS],
+    entries: [Option<Box<CacheEntry>>; CACHE_WAYS],
+}
+
 /// What cascading sets of declaration blocks gave (Blink's
 /// `MatchedPropertiesCache`), for an element (or a pseudo-element) whose
 /// declarations, parent's inherited values and environment are those of
 /// one cascaded before: elements alike (a list's items, each a repeated
-/// component) cascade once. As Blink's, one cascade for each hash of the
-/// declarations, the last; kept across recalcs. An entry keeps the rules
-/// it is of: no other block is at their address while it is here (their
-/// `url()`s resolved as they were parsed). It is cleared when it has too
-/// many, and when the document's sheets change (a shadow tree's sheets
-/// aren't looked at: many come and go).
+/// component) cascade once. Organized as a lazily allocated 4-way
+/// set-associative cache with MRU/LRU replacement per set and 1st-hit
+/// admission (as Blink and Ladybird), keyed on the blocks, position,
+/// root font size and the parent's core inherited scalar values so distinct
+/// parents don't thrash one slot while still sharing across parents whose
+/// inherited values match. An entry keeps the rules it is of: no other block
+/// is at their address while it is here (their `url()`s resolved as they
+/// were parsed). Cleared when the document's sheets change (a shadow tree's
+/// sheets aren't looked at: many come and go).
 #[derive(Default)]
 pub struct MatchedPropertiesCache {
-    pub entries: rustc_hash::FxHashMap<u64, CacheEntry>,
-    /// The hashes of cascades looked for once and not found: one is kept
-    /// when it is looked for again (one that never is, of an element alike
-    /// no other, isn't copied).
-    pub missed: rustc_hash::FxHashSet<u64>,
+    buckets: Vec<CacheBucket>,
+    len: usize,
     /// How many cascades it has given, so far (for tests).
     pub hits: usize,
 }
-
-/// How many entries the matched properties cache keeps before it starts
-/// again.
-pub const MATCHED_PROPERTIES_CACHE_SIZE: usize = 4096;
 
 /// What a cascade is looked for in the matched properties cache with.
 pub struct CacheKey<'k, 'a> {
@@ -716,7 +732,7 @@ pub struct CacheKey<'k, 'a> {
 
 /// A cascade the matched properties cache has: its key's, owned.
 pub struct CacheEntry {
-    pub blocks: Vec<CachedBlock>,
+    pub blocks: smallvec::SmallVec<[CachedBlock; 4]>,
     /// Of which only the inherited values count (all the cascade reads of
     /// it): the same one has them.
     pub parent: Arc<ComputedStyle>,
@@ -737,13 +753,31 @@ pub struct CachedBlock {
 }
 
 /// Whose a cached block is: a rule's (the same rule), or the
-/// presentational hints (the same declarations).
+/// presentational hints (shared by `Arc` so inserting doesn't deep-clone).
 pub enum CachedSource {
     Rule(Arc<StyleRule>),
-    Hints(CssPropertyValueSet),
+    Hints(Arc<CssPropertyValueSet>),
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "masked with CACHE_SET_MASK (10 bits), always < CACHE_SETS"
+)]
+fn set_index(hash: u64) -> usize {
+    ((hash ^ hash.wrapping_shr(32)) as usize) & CACHE_SET_MASK
 }
 
 impl MatchedPropertiesCache {
+    /// How many cached cascades are currently stored across all sets.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Whether what `blocks` give may be kept: not with a block of the
     /// element's own, nor for a menu list's inner element, whose
     /// adjustments take its select's values that aren't inherited.
@@ -764,7 +798,7 @@ impl MatchedPropertiesCache {
             important.hash(&mut hasher);
             match source {
                 BlockSource::Rule(rule) => Arc::as_ptr(rule).hash(&mut hasher),
-                BlockSource::Hints(digest) => digest.hash(&mut hasher),
+                BlockSource::Hints(_, digest) => digest.hash(&mut hasher),
                 BlockSource::Own => {}
             }
         }
@@ -787,36 +821,60 @@ impl MatchedPropertiesCache {
             pseudo,
         )
             .hash(&mut hasher);
-        hasher.finish()
+        key.parent.hash_inherited_summary(&mut hasher);
+        let root_font_bits = if key.root_font_size == 0.0 {
+            0
+        } else {
+            key.root_font_size.to_bits()
+        };
+        hasher.write_u32(root_font_bits);
+        let hash = hasher.finish();
+        // Reserve `0` for empty bucket ways.
+        if hash == 0 { 1 } else { hash }
     }
 
     pub fn find(&mut self, key: &CacheKey<'_, '_>) -> Option<Arc<ComputedStyle>> {
-        let found = self
-            .entries
-            .get(&Self::hash(key))
-            .filter(|entry| entry.matches(key))
-            .map(|entry| entry.style.clone());
-        // A statistic: wrapping only miscounts.
-        self.hits = self.hits.wrapping_add(usize::from(found.is_some()));
-        found
+        let hash = Self::hash(key);
+        self.find_hashed(key, hash)
     }
 
-    /// Keeps what `key`'s blocks gave, in place of what another cascade of
-    /// the same hash gave, but for a value taken with `inherit` of a
-    /// property that isn't inherited: then the parent's other values count
-    /// too.
+    pub fn find_hashed(&mut self, key: &CacheKey<'_, '_>, hash: u64) -> Option<Arc<ComputedStyle>> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let bucket = &mut self.buckets[set_index(hash)];
+        for way in 0..CACHE_WAYS {
+            if bucket.hashes[way] == hash
+                && let Some(entry) = bucket.entries[way].as_deref()
+                && entry.matches(key)
+            {
+                let style = entry.style.clone();
+                if way != 0 {
+                    bucket.hashes[..=way].rotate_right(1);
+                    bucket.entries[..=way].rotate_right(1);
+                }
+                // A statistic: wrapping only miscounts.
+                self.hits = self.hits.wrapping_add(1);
+                return Some(style);
+            }
+        }
+        None
+    }
+
+    /// Keeps what `key`'s blocks gave at the MRU slot of its set (evicting
+    /// the LRU slot if full), except for an explicit `inherit` of a
+    /// non-inherited property where the parent's non-inherited values count.
     pub fn add(&mut self, key: &CacheKey<'_, '_>, style: &Arc<ComputedStyle>) {
+        let hash = Self::hash(key);
+        self.add_hashed(key, hash, style);
+    }
+
+    pub fn add_hashed(&mut self, key: &CacheKey<'_, '_>, hash: u64, style: &Arc<ComputedStyle>) {
         if style.explicit_inheritance {
             return;
         }
-        let hash = Self::hash(key);
-        if !self.entries.contains_key(&hash) && self.missed.insert(hash) {
-            return;
-        }
-        if self.entries.len() >= MATCHED_PROPERTIES_CACHE_SIZE
-            || self.missed.len() >= MATCHED_PROPERTIES_CACHE_SIZE
-        {
-            self.clear();
+        if self.buckets.is_empty() {
+            self.buckets = (0..CACHE_SETS).map(|_| CacheBucket::default()).collect();
         }
         let blocks = key
             .blocks
@@ -826,32 +884,38 @@ impl MatchedPropertiesCache {
                 important: *important,
                 source: match source {
                     BlockSource::Rule(rule) => CachedSource::Rule((*rule).clone()),
-                    BlockSource::Hints(_) | BlockSource::Own => {
-                        CachedSource::Hints((*block).clone())
-                    }
+                    BlockSource::Hints(hints, _) => CachedSource::Hints((*hints).clone()),
+                    BlockSource::Own => CachedSource::Hints(Arc::new((*block).clone())),
                 },
             })
             .collect();
-        self.entries.insert(
-            hash,
-            CacheEntry {
-                blocks,
-                parent: key
-                    .shared_parent
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(key.parent.clone())),
-                position: key.position,
-                root_font_size: key.root_font_size,
-                env: key.env,
-                applies: key.applies,
-                style: style.clone(),
-            },
-        );
+        let entry = Box::new(CacheEntry {
+            blocks,
+            parent: key
+                .shared_parent
+                .cloned()
+                .unwrap_or_else(|| Arc::new(key.parent.clone())),
+            position: key.position,
+            root_font_size: key.root_font_size,
+            env: key.env,
+            applies: key.applies,
+            style: style.clone(),
+        });
+        let bucket = &mut self.buckets[set_index(hash)];
+        if bucket.entries[CACHE_WAYS - 1].is_none() {
+            self.len = self.len.saturating_add(1);
+        }
+        bucket.hashes.rotate_right(1);
+        bucket.entries.rotate_right(1);
+        bucket.hashes[0] = hash;
+        bucket.entries[0] = Some(entry);
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.missed.clear();
+        for bucket in &mut self.buckets {
+            *bucket = CacheBucket::default();
+        }
+        self.len = 0;
     }
 }
 
@@ -860,8 +924,8 @@ impl CacheEntry {
         self.blocks.len() == key.blocks.len()
             && self.position == key.position
             && self.root_font_size.to_bits() == key.root_font_size.to_bits()
-            && self.env == key.env
             && std::ptr::fn_addr_eq(self.applies, key.applies)
+            && self.env == key.env
             && self.blocks.iter().zip(key.blocks).all(
                 |(cached, (priority, block, important, source))| {
                     cached.priority == *priority
@@ -870,8 +934,8 @@ impl CacheEntry {
                             (CachedSource::Rule(cached), BlockSource::Rule(rule)) => {
                                 Arc::ptr_eq(cached, rule)
                             }
-                            (CachedSource::Hints(cached), BlockSource::Hints(_)) => {
-                                cached == *block
+                            (CachedSource::Hints(cached), BlockSource::Hints(hints, _)) => {
+                                Arc::ptr_eq(cached, hints) || **cached == **block
                             }
                             _ => false,
                         }
@@ -881,5 +945,115 @@ impl CacheEntry {
                 .shared_parent
                 .is_some_and(|parent| Arc::ptr_eq(parent, &self.parent))
                 || self.parent.same_inherited(key.parent))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_env() -> Environment {
+        Environment {
+            viewport: SizeF::new(800.0, 600.0),
+            system_colors: gfx::SystemColors::DEFAULT,
+            link_colors: css::values::TextLinkColors::DEFAULT,
+        }
+    }
+
+    fn test_position() -> Position {
+        Position {
+            is_root: false,
+            in_flex_or_grid: false,
+            in_webkit_box: false,
+            control: None,
+            blocking_wheel: false,
+            pseudo: None,
+        }
+    }
+
+    fn parent_with_letter_spacing(px: f32) -> Arc<ComputedStyle> {
+        let mut style = ComputedStyle::initial();
+        style.rare_inherited_mut().letter_spacing = Some(px);
+        Arc::new(style)
+    }
+
+    fn key_for<'a>(parent: &'a Arc<ComputedStyle>) -> CacheKey<'a, 'a> {
+        CacheKey {
+            blocks: &[],
+            parent,
+            shared_parent: Some(parent),
+            position: test_position(),
+            root_font_size: 16.0,
+            env: test_env(),
+            applies: |_| true,
+        }
+    }
+
+    #[test]
+    fn four_way_lru_evicts_least_recently_used_and_promotes_on_hit() {
+        let mut cache = MatchedPropertiesCache::default();
+        assert!(cache.is_empty());
+        let parents: Vec<Arc<ComputedStyle>> = (1..=5)
+            .map(|i| parent_with_letter_spacing(i as f32))
+            .collect();
+        // All 5 differ only in `rare_inherited.letter_spacing`, so they map to
+        // the exact same hash and share one 4-way set.
+        let hash = MatchedPropertiesCache::hash(&key_for(&parents[0]));
+        assert_ne!(hash, 0);
+        for parent in &parents[1..] {
+            assert_eq!(MatchedPropertiesCache::hash(&key_for(parent)), hash);
+        }
+
+        // Insert 4 distinct entries into the same 4-way set.
+        for parent in &parents[..4] {
+            let key = key_for(parent);
+            assert!(cache.find_hashed(&key, hash).is_none());
+            cache.add_hashed(&key, hash, parent);
+        }
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.hits, 0);
+
+        // Touch `parents[0]` (currently LRU at way 3) to promote it to MRU (way 0);
+        // `parents[1]` becomes the new LRU.
+        let hit = cache.find_hashed(&key_for(&parents[0]), hash);
+        assert!(hit.is_some_and(|s| Arc::ptr_eq(&s, &parents[0])));
+        assert_eq!(cache.hits, 1);
+
+        // Insert 5th entry: evicts `parents[1]` (LRU), keeps `parents[0]`, `[2]`, `[3]`, `[4]`.
+        cache.add_hashed(&key_for(&parents[4]), hash, &parents[4]);
+        assert_eq!(cache.len(), 4);
+        assert!(cache.find_hashed(&key_for(&parents[1]), hash).is_none());
+        for idx in [0, 2, 3, 4] {
+            let found = cache.find_hashed(&key_for(&parents[idx]), hash);
+            assert!(
+                found.is_some_and(|s| Arc::ptr_eq(&s, &parents[idx])),
+                "entry {idx} should still be cached"
+            );
+        }
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.find_hashed(&key_for(&parents[0]), hash).is_none());
+    }
+
+    #[test]
+    fn explicit_inheritance_is_not_cached() {
+        let mut cache = MatchedPropertiesCache::default();
+        let parent = Arc::new(ComputedStyle::initial());
+        let mut style = ComputedStyle::initial();
+        style.explicit_inheritance = true;
+        let style = Arc::new(style);
+        let key = key_for(&parent);
+        cache.add(&key, &style);
+        assert!(cache.is_empty());
+        assert!(cache.find(&key).is_none());
+
+        // Distinct `root_font_size` hashes separately.
+        let mut other_rem = key_for(&parent);
+        other_rem.root_font_size = 20.0;
+        assert_ne!(
+            MatchedPropertiesCache::hash(&key),
+            MatchedPropertiesCache::hash(&other_rem)
+        );
     }
 }

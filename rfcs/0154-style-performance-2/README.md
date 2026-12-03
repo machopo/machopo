@@ -97,14 +97,16 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 
 ### B. `MatchedPropertiesCache` 修正與升級
 
-改動模組：`crates/style_resolver/src/cascade.rs`。
+改動模組：`crates/computed_style/src/lib.rs`、`crates/style_resolver/src/cascade.rs`、`crates/style/src/lib.rs`。
 
-目前 `MatchedPropertiesCache`（`crates/style_resolver/src/cascade.rs`）佔 7.2 ms：其 `hash()` 只雜湊 `blocks` 與 `position`，**不含 `parent` 的繼承狀態**，在單槽 `FxHashMap<u64, CacheEntry>` 下，不同父層配到同一組規則會互相覆蓋並一直落入 `same_inherited` 逐欄比對。
+原 `MatchedPropertiesCache` 佔 7.2 ms：其 `hash()` 只雜湊 `blocks` 與 `position`、不含 `parent` 的繼承狀態，在單槽 `FxHashMap` 下不同父層配到同一組規則會互相覆蓋並一再落入 `same_inherited` 比對；此外 `find`／`add` 重複計算兩次 hash、`ComputedStyle::same_inherited` 對 `svg: Arc<SvgStyle>` 漏了 `Arc::ptr_eq`，且 `missed: FxHashSet<u64>` 的 2nd-hit 門檻導致重複 2 次的元素命中率為 0% 並於滿 4,096 筆時整表清空。
 
-| 選項 | 做法 | 優缺點 | 對照 | 2026-12-03 的看法 |
-| --- | --- | --- | --- | --- |
-| **B1** | **維持現有 `FxHashMap`，但把 `parent` 繼承摘要（或 `Arc::as_ptr`）併入 hash**，或每個 bucket 改存小陣列（如 4-way `[Option<CacheEntry>; 4]` / `SmallVec`）取代單一覆蓋 | 改動小；若納入 `Arc::as_ptr`，不同父指標即使繼承值相同會分到不同槽，用 4-way + 繼承群組指標雜湊可同時解決 thrashing 與跨父命中 | Blink `MatchedPropertiesCache`（多路）、Ladybird `MatchedDeclarationsCache`（5-way + 繼承群組指標雜湊） | **傾向 B1（4-way + 繼承群組指標雜湊）** |
-| **B2** | 進一步改成兩階段查表（先查 matched rule IDs 跳過 cascade，未中再查 cascade winners 跳過 compute） | 當不同低優先規則遮蔽相同高優先宣告時可多拿命中；需先把 `cascade_as` 拆成「選出 winners」與「套用 winners」兩步 | Ladybird `Declared::Matched` / `Declared::Picked` | 先做 B1 量命中率，若未命中主因是輸家規則不同再於第 5 段補上第二階段 |
+第 2 段採用以下設計（對應決定 5–7）：
+
+- **B1a（父繼承核心純量雜湊）**：在 `ComputedStyle` 新增 `inherited_hash(&self) -> u64`（雜湊 `color`、`font.size`/`weight`/`style`、`line_height`、`text_align`、`white_space_collapse`、`text_wrap_mode`、`text_transform`、`visibility`、`pointer_events`、`inside_blocking_wheel_event_handler`、`rare_inherited.direction`，`-0.0` 正規化為 `0`），併入 `MatchedPropertiesCache::hash`（連同 `root_font_size`），並且每次 `cascade_blocks` 只算一次 hash 同時供 `find` 與 `add` 使用；同步在 `ComputedStyle::same_inherited` 補上 `Arc::ptr_eq(&self.svg, &other.svg)`。
+- **B2b（1024 組 × 4 路懶配置組相聯快取）**：第一次寫入時配置 `1024` 個 `CacheBucket`，每組集中存放 `hashes: [u64; 4]`（單 cache line 掃描，未命中不碰 `Box<CacheEntry>`）與 `entries: [Option<Box<CacheEntry>>; 4]`，採 MRU／LRU 旋轉淘汰（無滿表斷崖清空）；`CacheEntry::blocks` 改 `SmallVec<[CachedBlock; 4]>`，`CachedSource::Hints` 改直接持有 `Arc<CssPropertyValueSet>` 避開深拷貝。
+- **B3a（1st-hit 直接寫入）**：移除 `missed: FxHashSet<u64>`，第一次未命中即寫入該組 MRU 槽位（對齊 Blink 與 Ladybird），讓重複 2 次以上的元素從第 2 個起就命中。
+- 兩階段查表（先查 matched rule IDs、未中再查 cascade winners）留待第 5 段依前四段實測決定。
 
 ---
 
@@ -273,15 +275,17 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 2. **2026-12-03（A3 選 A3a）**：`NameId` 穩定小寫字串雜湊表採 **A3a**（在 `crates/dom/build.rs` 產出編譯期 `LOWER_HASHES`、動態名稱在 `Table::add` 同步寫入 `Vec<u32>`，提供 `dom::names::lower_hash`，與 `css::selector::name_hash` 逐 bit 一致），不選在 `style` 另建懶快取的 A3b，因為固定名稱一次常數讀取零借用，且同時根治 `dom::attribute_bloom` 漂移。
 3. **2026-12-03（F1 選 F1a）**：`SelectorQuery` 子樹 bloom 修正採 **F1a**（`Node.bloom` 維持 `Cell<u32>`，僅將 `attribute_bloom` 改用 `names::lower_hash`），不選擴成 64-bit 的 F1b，因為 `dom::Node` 目前欄位已貼滿 56 bytes（含 8-byte GC header 剛好 64-byte slot，只剩 2 bytes padding），擴成 64-bit 會撐大每個 DOM 節點；64-bit 子樹 bloom 留待「之後的可能」。
 4. **2026-12-03（F2 選 F2b）**：簡單顏色快速解析採 **F2b**（在 `crates/css/src/values.rs` 實作零 heap 分配 `Copy` 的 `SimpleColor` 與純 ASCII `parse_simple_color`，由 `css::canvas::parse_canvas_color` 與 `CssPropertyValueSet::set_property_resolved` 的 11 個純顏色 longhand 共用，並於 debug build 雙入口交叉驗證），不選只寫在 Canvas 2D 的 F2a，因為 `set_property_resolved` 已先解完 `LonghandId` 與 `important`、接入只需約 10 行且對齊 Blink `CSSParserFastPaths::ParseColor`，一次做乾淨無 CSSOM 風險。
+5. **2026-12-03（第 2 段 決定 1 選 B1a）**：`MatchedPropertiesCache::hash` 採 **B1a**（納入 `parent.inherited_hash()` 核心繼承純量值與 `root_font_size`，同時修補 `ComputedStyle::same_inherited` 漏寫的 `Arc::ptr_eq(&self.svg, ...)` 與消除 `find`/`add` 重複算 hash），不選雜湊 `Arc` 群組指標的 B1b（machopo 無 `GroupCache`，指標不同會拆散原本可跨父命中的項目，而輕量事後 `Arc` 去重無法省下建構成本），也不選不含 parent 的 B1c（多父層仍會擠爆同組）。
+6. **2026-12-03（第 2 段 決定 2 選 B2b）**：`MatchedPropertiesCache` 資料結構採 **B2b**（懶配置 `1024` 組 × `4` 路固定組相聯快取，每組集中存放 `hashes: [u64; 4]` 供單 cache line 掃描，採 MRU／LRU 旋轉淘汰），不選 `FxHashMap<u64, SmallVec>` 的 B2a，因為 B2b 省去 `FxHashMap` probing 與滿表斷崖清表，且空文件零配置。
+7. **2026-12-03（第 2 段 決定 3 選 B3a）**：快取寫入時機採 **B3a**（1st-hit 直接寫入並移除 `missed: FxHashSet<u64>`，對齊 Blink 與 Ladybird，同時將 `CacheEntry::blocks` 改為 `SmallVec<[CachedBlock; 4]>`、`CachedSource::Hints` 改持 `Arc<CssPropertyValueSet>`），不選維持 2nd-hit 門檻的 B3b，因為 4-way LRU 已能自然淘汰只出現一次的冷項目，1st-hit 讓重複 2 次以上的元件立刻命中並省掉額外過濾查表。
 
 ## 待決定
 
 每段開始前只確認該段要決定的項目：
 
-1. **第 2 段（B1、B2）**：`MatchedPropertiesCache` 的路數（4-way vs 5-way）、容量與父繼承雜湊欄位（是否單純用繼承組指標還是補算核心繼承欄位），以及是否在第 5 段補第二階段 winners 查表（B2）。
-2. **第 3 段（C2、C3）**：第 3 段先只做整條 `covered`（C2a）還是連 `subject_covered` 一起做（C2b）；以及實測 C1+C2 後 `StyleBloom` L1 bitset 與 `SiblingFilter`（C3）是否仍有足夠收益。
-3. **第 4 段（D1、D2）**：確認 `SharingCache` 的容量（16 筆）、`SharingKey` 欄位清單與 `revalidation` 規則分桶策略。
-4. **第 5 段（E1、E2）**：待第 1–4 段完成重測後，依剩餘熱點決定 `cascade_as` 之外是否做靜態值預計算。
+1. **第 3 段（C2、C3）**：第 3 段先只做整條 `covered`（C2a）還是連 `subject_covered` 一起做（C2b）；以及實測 C1+C2 後 `StyleBloom` L1 bitset 與 `SiblingFilter`（C3）是否仍有足夠收益。
+2. **第 4 段（D1、D2）**：確認 `SharingCache` 的容量（16 筆）、`SharingKey` 欄位清單與 `revalidation` 規則分桶策略。
+3. **第 5 段（E1、E2、B2）**：待第 1–4 段完成重測後，依剩餘熱點決定 `cascade_as` 之外是否做靜態值預計算或兩階段 MPC（B2）。
 
 ## 之後的可能
 

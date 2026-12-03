@@ -3328,7 +3328,44 @@ impl ComputedStyle {
             && (Arc::ptr_eq(&self.font, &other.font) || self.font == other.font)
             && (Arc::ptr_eq(&self.rare_inherited, &other.rare_inherited)
                 || self.rare_inherited == other.rare_inherited)
-            && self.svg.same_inherited(&other.svg)
+            && (Arc::ptr_eq(&self.svg, &other.svg) || self.svg.same_inherited(&other.svg))
+    }
+
+    /// Feeds a compact summary of core scalar inherited properties into
+    /// `hasher` so caches keyed on a parent's inherited state separate
+    /// parents with different colors, font metrics, line-height, alignment,
+    /// visibility or direction without depending on `Arc` pointer identity.
+    /// Invariant: `a.same_inherited(b)` implies identical bytes are written.
+    #[inline]
+    pub fn hash_inherited_summary(&self, hasher: &mut impl std::hash::Hasher) {
+        #[inline]
+        fn f32_bits(value: f32) -> u32 {
+            // Normalize `-0.0` to `+0.0` so `==` implies identical bits.
+            if value == 0.0 { 0 } else { value.to_bits() }
+        }
+        let color = u32::from_ne_bytes([self.color.r, self.color.g, self.color.b, self.color.a]);
+        let font_size = f32_bits(self.font.size);
+        let font_weight = f32_bits(self.font.weight);
+        let (lh_tag, lh_val) = match self.line_height {
+            LineHeight::Normal => (0u64, 0u32),
+            LineHeight::Number(value) => (1u64, f32_bits(value)),
+            LineHeight::Px(value) => (2u64, f32_bits(value)),
+        };
+        let word1 = u64::from(color) | u64::from(font_size).wrapping_shl(32);
+        let word2 = u64::from(font_weight) | u64::from(lh_val).wrapping_shl(32);
+        let word3 = lh_tag
+            | u64::from(self.font.style as u8).wrapping_shl(4)
+            | u64::from(self.text_align as u8).wrapping_shl(8)
+            | u64::from(self.white_space_collapse as u8).wrapping_shl(12)
+            | u64::from(self.text_wrap_mode as u8).wrapping_shl(16)
+            | u64::from(self.text_transform as u8).wrapping_shl(20)
+            | u64::from(self.visibility as u8).wrapping_shl(24)
+            | u64::from(self.pointer_events as u8).wrapping_shl(28)
+            | u64::from(self.rare_inherited.direction as u8).wrapping_shl(32)
+            | u64::from(self.inside_blocking_wheel_event_handler).wrapping_shl(36);
+        hasher.write_u64(word1);
+        hasher.write_u64(word2);
+        hasher.write_u64(word3);
     }
 
     /// The style of an anonymous block box inside a box with style
@@ -3685,5 +3722,75 @@ mod tests {
         assert_eq!(BackgroundImage::None.shown(2.0), None);
         let options = set(&[("a", 1.0, None), ("b", 2.0, None)]);
         assert_eq!(options.shown_url(2.0).map(|url| &*url.url), Some("b"));
+    }
+
+    #[test]
+    fn inherited_summary_hash_respects_same_inherited_and_separates_core_fields() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+
+        let hash_of = |style: &ComputedStyle| {
+            let mut h = DefaultHasher::new();
+            style.hash_inherited_summary(&mut h);
+            h.finish()
+        };
+
+        let base = ComputedStyle::initial();
+        // Distinct `Arc<FontDescription>` with identical content still hashes identically.
+        let mut cloned_font = ComputedStyle::initial();
+        cloned_font.font_mut().size = base.font.size;
+        assert!(!Arc::ptr_eq(&base.font, &cloned_font.font));
+        assert!(base.same_inherited(&cloned_font));
+        assert_eq!(hash_of(&base), hash_of(&cloned_font));
+
+        // `-0.0` vs `+0.0` normalizes identically.
+        let mut neg_zero = ComputedStyle::initial();
+        neg_zero.line_height = LineHeight::Px(-0.0);
+        let mut pos_zero = ComputedStyle::initial();
+        pos_zero.line_height = LineHeight::Px(0.0);
+        assert!(neg_zero.same_inherited(&pos_zero));
+        assert_eq!(hash_of(&neg_zero), hash_of(&pos_zero));
+
+        // Changing any core scalar inherited property changes the summary hash.
+        let mut diff_color = ComputedStyle::initial();
+        diff_color.color = Color::rgb(1, 2, 3);
+        assert_ne!(hash_of(&base), hash_of(&diff_color));
+
+        let mut diff_size = ComputedStyle::initial();
+        diff_size.font_mut().size = 20.0;
+        assert_ne!(hash_of(&base), hash_of(&diff_size));
+
+        let mut diff_weight = ComputedStyle::initial();
+        diff_weight.font_mut().weight = 700.0;
+        assert_ne!(hash_of(&base), hash_of(&diff_weight));
+
+        let mut diff_style = ComputedStyle::initial();
+        diff_style.font_mut().style = FontStyle::Italic;
+        assert_ne!(hash_of(&base), hash_of(&diff_style));
+
+        let mut diff_lh = ComputedStyle::initial();
+        diff_lh.line_height = LineHeight::Number(1.5);
+        assert_ne!(hash_of(&base), hash_of(&diff_lh));
+
+        let mut diff_lh2 = ComputedStyle::initial();
+        diff_lh2.line_height = LineHeight::Number(2.0);
+        assert_ne!(hash_of(&diff_lh), hash_of(&diff_lh2));
+
+        let mut diff_align = ComputedStyle::initial();
+        diff_align.text_align = TextAlign::Center;
+        assert_ne!(hash_of(&base), hash_of(&diff_align));
+
+        let mut diff_vis = ComputedStyle::initial();
+        diff_vis.visibility = Visibility::Hidden;
+        assert_ne!(hash_of(&base), hash_of(&diff_vis));
+
+        let mut diff_dir = ComputedStyle::initial();
+        diff_dir.rare_inherited_mut().direction = Direction::Rtl;
+        assert_ne!(hash_of(&base), hash_of(&diff_dir));
+
+        // `same_inherited` checks SVG changes even with `Arc::ptr_eq` fast path.
+        let mut diff_svg = ComputedStyle::initial();
+        diff_svg.svg_mut().fill = SvgPaint::None;
+        assert!(!base.same_inherited(&diff_svg));
     }
 }
