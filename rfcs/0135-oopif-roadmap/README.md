@@ -1,7 +1,7 @@
 # RFC 0135：M3 後半與 M4（OOPIF）路線圖
 
 - 開始日期：2026-11-29
-- 狀態：👍 已接受：2026-11-29
+- 狀態：✅ 已完成：2026-12-03（M3 後半與完整 M4 全部達成，含可後置打磨項 W3 與 G3；軌道 D 的 E1、E2 留作獨立後續 RFC）
 - 路線圖：`roadmap.md`
 - 細節：`details.md`
 
@@ -16,6 +16,8 @@ RFC 0122 規劃的 M1、M2、Fetch Metadata（RFC 0132）、iframe `sandbox`（R
 - 從第一張底座 RFC（`R1`）就統一對齊 Chromium／Blink 的分層（`FrameTreeNodeId` ≠ 實例 token、`Page` ≠ `LocalRootWidget`、`RenderProcessHost` 不綁死單一 `SiteInstance`），讓 `window.open` 與 OOPIF 共用同一套地基、零返工；
 - 把與 process 模型無關的圖形能力（`G1` 任意矩陣、`G2` 多 `CompositorRenderPass`）獨立出來，與 `R1`/`W1` 雙軌平行推進；
 - 跨網站 `window.open` 與跨網站 `<iframe>` 統一在 `S1` 共用 `RemoteFrame` / `RemoteDOMWindow`，不再先刻 top-level 特化版。
+
+軌道 A（`G1`–`G2`）、軌道 B（`R1`、`W1`、`W2`、`W3`、`G`、`X`）與軌道 C（`F1`、`F2`、`I1`、`I2`、`S1`、`T1`、`G3`）合計 15 份子 RFC（RFC 0136–0142、0144–0151）已於 2026-11-29 至 2026-12-02 全部完成並合入 `main`，M3 後半與完整 M4（預設 site-per-process）全數達成；2026-12-01 追加的軌道 D（`E1`、`E2`，不屬於 M3/M4）留作獨立後續 RFC。
 
 ## 動機
 
@@ -135,7 +137,7 @@ RFC 0122 規劃的 M1、M2、Fetch Metadata（RFC 0132）、iframe `sandbox`（R
 
 本路線圖本身分兩步：
 0. 起草本路線圖並拍板上述 6 項決策（2026-11-29，已決定的事項第 1 至 6 條）。
-1. 更新「已決定的事項」、`rfcs/README.md` 與舊 RFC 0131 的否決狀態（2026-11-29），隨即照 `roadmap.md` 雙軌啟動 **`G1`** 與 **`R1`** 的實作 RFC。各子 RFC 開始或完成時在本路線圖的 `roadmap.md` 補上編號與完成日期。
+1. 更新「已決定的事項」、`rfcs/README.md` 與舊 RFC 0131 的否決狀態（2026-11-29），並依 `roadmap.md` 完成軌道 A、B、C 全部 15 份子 RFC（RFC 0136–0142、0144–0151，2026-11-29 至 2026-12-02），於 2026-12-03 將本路線圖標記完成；軌道 D（`E1`、`E2`）留作獨立後續 RFC。
 
 ## 缺點
 
