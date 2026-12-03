@@ -1229,13 +1229,18 @@ impl BrowserView {
 
     /// Schedules an interactive window resize (`size` physical px at `scale`).
     ///
-    /// When idle (no active resize beat and no tab awaiting resize activation),
-    /// flushes the leading-edge resize immediately so the renderer receives
+    /// When idle (no active resize beat, no tab awaiting resize activation, and
+    /// the active tab has already presented its first frame or crashed), flushes
+    /// the leading-edge resize immediately so the renderer receives
     /// `UpdateVisualProperties` before the next `BeginFrame` (mirroring
     /// Chromium's `HWNDMessageHandler::OnSize` dispatching immediately and
-    /// relying on backpressure/coalescing for subsequent bursts). Follow-up
-    /// events within the active beat coalesce into `pending_resize` until
-    /// either `FrameTokenChanged` pipelines them or the next Viz `BeginFrame`.
+    /// relying on backpressure/coalescing for subsequent bursts). Before the
+    /// first frame is presented, startup `Resized` bursts (such as Win32
+    /// replaying a transient `CW_USEDEFAULT` size before the requested inner
+    /// size) coalesce until Viz starts instead of wedging initial layout behind
+    /// a stale size. Follow-up events within an active beat coalesce into
+    /// `pending_resize` until either `FrameTokenChanged` pipelines them or the
+    /// next Viz `BeginFrame`.
     ///
     /// Initial sizing from an empty (`0x0`) window bypasses coalescing so the
     /// first frame is submitted without waiting for a `BeginFrame`.
@@ -1362,10 +1367,12 @@ impl BrowserView {
     }
 
     fn can_flush_interactive_resize_immediately(&self) -> bool {
+        let active = self.tabs.active();
         !self.resize_coalescing_active
             && self.pending_resize.is_none()
             && self.pending_sidebar_width.is_none()
             && !self.any_tab_has_pending_resize_work()
+            && (active.has_drawn_frame() || active.is_crashed())
     }
 
     fn wants_ui_begin_frame(&self) -> bool {

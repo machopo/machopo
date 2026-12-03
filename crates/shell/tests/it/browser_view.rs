@@ -3461,10 +3461,33 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         "pipelined flush on FrameTokenChanged must update BROWSER's embedded SurfaceRange immediately"
     );
 
-    // 6. Once the trailing resize activates with no further work queued,
-    //    BROWSER_FRAME_SINK unsubscribes (`SetNeedsBeginFrame(false)`) and
-    //    returns to idle so the next drag's leading-edge resize flushes
-    //    immediately again.
+    // 6. Let the trailing resize activate WITHOUT pumping `on_ui_begin_frame`:
+    //    even after the tab finishes early, `resize_coalescing_active` keeps a
+    //    follow-up resize in the same beat coalesced until `on_ui_begin_frame`
+    //    runs. Then an idle `on_ui_begin_frame` unsubscribes and returns to
+    //    idle so the next drag's leading-edge resize flushes immediately again.
+    let start = Instant::now();
+    while window.view.web_contents().has_pending_resize_work() {
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "trailing pipelined resize activates on tab"
+        );
+        window.send_begin_frames();
+        while let Ok(msg) = window.viz.try_recv() {
+            window.viz_message(msg);
+        }
+        while let Ok((tab, event)) = window.host.try_recv() {
+            window.view.on_contents_event(tab, event);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        window.view.schedule_resize(Size::new(690, 490), 2.0),
+        None,
+        "follow-up resize in the same beat after fast tab activation must coalesce until BeginFrame"
+    );
+    assert_eq!(window.view.schedule_resize(Size::new(680, 480), 2.0), None);
+
     let mut saw_needs_false = false;
     let start = Instant::now();
     while !saw_needs_false {
@@ -3603,5 +3626,73 @@ fn sidebar_drag_coalesces_until_begin_frame_and_flushes_on_mouse_up() {
     window.view.mouse_input(MouseButton::Left, false);
     assert_eq!(page_x(&window), 398.0);
 
+    window.close();
+}
+
+/// Before the initial tab has presented its first frame, transient platform
+/// startup `Resized` bursts (such as Win32 replaying `CW_USEDEFAULT` before the
+/// requested inner size) must coalesce rather than flushing immediately and
+/// locking the renderer onto a stale size.
+#[test]
+fn startup_resize_burst_before_first_frame_coalesces_without_flushing() {
+    let server = server(&[("/", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    // Drain initial startup messages WITHOUT advancing Viz to `FirstFrame`.
+    while let Ok(msg) = window.viz.try_recv() {
+        window.viz_message(msg);
+    }
+    assert!(!window.view.web_contents().has_drawn_frame());
+
+    let initial_seq = window
+        .view
+        .web_contents()
+        .surface_id()
+        .local_surface_id
+        .parent_sequence_number;
+
+    // A spurious larger startup size followed by the requested initial size
+    // cancels cleanly without submitting any browser frame or resizing the tab.
+    assert_eq!(
+        window.view.schedule_resize(Size::new(2858, 1481), 1.0),
+        None,
+        "startup resize before first frame must coalesce instead of flushing immediately"
+    );
+    assert_eq!(window.view.size(), Size::new(800, 600));
+    assert_eq!(window.view.schedule_resize(Size::new(800, 600), 1.0), None);
+    assert_eq!(
+        window
+            .view
+            .web_contents()
+            .surface_id()
+            .local_surface_id
+            .parent_sequence_number,
+        initial_seq,
+        "canceled startup resize burst must not advance tab LocalSurfaceId"
+    );
+    assert!(!window.view.web_contents().is_resize_ack_pending());
+    while let Ok(msg) = window.viz.try_recv() {
+        if matches!(
+            &msg,
+            VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SubmitCompositorFrame { .. })
+                if *sink == BROWSER_FRAME_SINK
+        ) {
+            panic!("canceled startup resize burst must not submit a browser frame");
+        }
+        window.viz_message(msg);
+    }
+
+    // Once the tab presents its first frame, idle leading-edge resize flushes
+    // immediately as usual.
+    window.load(&server.url("/"));
+    assert_eq!(window.pixel(50, TOP as u32 + 50), [0, 128, 0, 255]);
+    while let Ok((tab, event)) = window.host.try_recv() {
+        window.view.on_contents_event(tab, event);
+    }
+    assert!(window.view.web_contents().has_drawn_frame());
+    assert_eq!(
+        window.view.schedule_resize(Size::new(900, 650), 1.0),
+        Some(Size::new(900, 650)),
+        "after FirstFrame, idle leading-edge resize must flush immediately"
+    );
     window.close();
 }

@@ -1,7 +1,7 @@
 # RFC 0155：流暢 Resize（UI `BeginFrame` 合併、Resize 背壓、Commit Deadline 與 Windows DirectComposition）
 
 - 開始日期：2026-12-03
-- 狀態：🚧 已排程：2026-12-03（第 1–3 段已完成：決定 `1A`、`2A-1`、`3A`、`4A` 與 `FrameTokenChanged` 立即管線化、`VizCompositorThread` 固定步進排程已實作；依第 3 段錄影與 release `MACHOPO_TRACE` 分析新增第 4 段降延遲優化，待確認設計）
+- 狀態：✅ 已完成：2026-12-03（四段全數完成，驗收結果見 `progress.md`）
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 
@@ -13,7 +13,8 @@
 
 1. **UI 60Hz `BeginFrame` 合併與 `WebContents` resize 背壓**：讓 `BrowserView` 的 `BROWSER_FRAME_SINK` 透過 Viz `BeginFrame` 合併連續的視窗 `Resized`、`ScaleFactorChanged` 與側邊欄拖曳（以 `EventLoopProxy` 喚醒，確保 Windows `WM_ENTERSIZEMOVE`、macOS `NSEventTrackingRunLoopMode` 與 Linux Wayland/X11 皆正常推進），並讓 `WebContents` 在主分頁上一版 `LocalSurfaceId` 尚未啟用前暫緩推進新序號（搭配 frame-count 逾時與崩潰／換行程／隱藏重置），避免連續拖拉每拍超車 renderer 而鎖死在 4 幀 deadline（~15 FPS）。
 2. **`ProxyImpl` BeginImplFrame commit deadline**：在視窗模式（`wait_for_all_pipeline_stages_before_draw == false`）的 `CompositorRunner` 加入短 commit deadline（`8 ms`，且有 compositor 捲動時切為 `IMMEDIATE` 立即出幀），讓快頁面在同一個 `BeginFrame` 內完成 commit、raster 並送出，把單頁 resize 延遲從 2 幀（~25–33 ms）縮短到 1 幀以內（並避免慢頁捲動受 Windows 15.6 ms timer 粒度拖累）。
-3. **Windows DX12 切換至 `wgpu::Dx12SwapchainKind::DxgiFromVisual`**：利用 `wgpu` 30 內建的 DirectComposition visual swapchain（零 `unsafe`、`CreateSwapChainForComposition`）取代傳統 HWND swapchain，顯式選取 `CompositeAlphaMode::Opaque` 並在 Windows 視窗啟用 `WS_EX_NOREDIRECTIONBITMAP`（`with_no_redirection_bitmap(true)`），消除等待同步期間的 DWM 拉伸與黑邊閃爍；另於第 3 段依據 release `MACHOPO_TRACE` 實測補齊 `FrameTokenChanged` 解除背壓當下立即管線化補送 `UpdateVisualProperties` 與 `VizCompositorThread` 固定步進排程（`advance_interval`），消除單雙拍相位鎖死與 Windows 15.625 ms timer 導致的 32 Hz 漂移。
+3. **Windows DX12 `DxgiFromVisual`（DirectComposition）與固定步進排程**：利用 `wgpu` 30 內建的 DirectComposition visual swapchain（零 `unsafe`、`CreateSwapChainForComposition`）取代傳統 HWND swapchain，顯式選取 `CompositeAlphaMode::Opaque` 並在 Windows 視窗啟用 `WS_EX_NOREDIRECTIONBITMAP`（`with_no_redirection_bitmap(true)`），消除等待同步期間的 DWM 拉伸與黑邊閃爍；搭配 `FrameTokenChanged` 解除背壓當下立即管線化補送 `UpdateVisualProperties` 與 `VizCompositorThread` 固定步進排程（`advance_interval`），消除單雙拍相位鎖死與 Windows 15.625 ms timer 導致的 32 Hz 漂移。
+4. **端到端降延遲（Swapchain Latency 1、閒置首拍立即送出與可見區優先＋閒置分批 Prepaint）**：全平台 swapchain 設定 `desired_maximum_frame_latency = 1` 少排一幀呈現佇列；閒置且作用中分頁已畫出首幀（或已崩潰）時由首拍立即套用互動式 resize／側邊欄拖曳並於 `FrameTokenChanged` 解除背壓時連同 `pending_resize`／`pending_sidebar_width` 一起管線化送出；視窗模式 compositor 改採 `PrepareTilesMode::VisibleOnly`（`NOW`）僅同步 raster 可見區立即啟用出圖，保留完整 interest rect 既有 tile，並由 `CompositorRunner` 在閒置且無進行中主幀／deadline 時依距視口近至遠分批背景預畫 `PrepaintChunk`（`SOON`），加上視窗縮放後 64 ms 閒置防抖避免連續拖曳期間與主路徑爭搶 Viz 上傳通道。
 
 ## 動機
 
@@ -66,7 +67,7 @@
 
 ## 詳細設計
 
-完整狀態機、跨平台風險矩陣與設計選項比較見 `details.md`，以下為三個階段的核心設計與待確認點。
+完整狀態機、跨平台風險矩陣與設計選項比較見 `details.md`，以下為四個階段的最終設計與實作重點。
 
 ### 1. 第 1 段：UI 60Hz `BeginFrame` 合併與 `WebContents` Resize 背壓
 
@@ -113,6 +114,24 @@
   - 2026-12-03 release `MACHOPO_TRACE` 揭露 Windows 15.625 ms 預設 timer 粒度會把 `after(now, 16_667 µs)` 每次進位至 `31.25 ms`，把 `VizCompositorThread` 的 `BeginFrame`（含閒置動畫）與 4 幀 `deadline_tick_at` 一併鎖死在 32 Hz（4 幀同步延遲拉長為 125 ms）。
   - `crates/viz/src/thread.rs` 改以 `advance_interval(scheduled, now, BEGIN_FRAME_INTERVAL)` 沿原固定格點推進（落後超過整拍才對齊 `now + interval` 防止補發風暴），在不引入 `timeBeginPeriod(1)` 或 `unsafe` 的前提下將 Windows 閒置與連續動畫／拖拉節奏拉回 ~60 Hz。
 
+### 4. 第 4 段：降低端到端延遲（Swapchain Latency 1、閒置首拍立即送出與可見區優先＋閒置分批 Prepaint）
+
+主要檔案：`crates/viz/src/wgpu_renderer.rs`、`crates/browser/src/web_contents.rs`、`crates/shell/src/browser_view.rs`、`crates/shell/src/browser_window.rs`、`crates/shell/src/window.rs`、`crates/compositor/src/layer_tree_host_impl.rs`、`crates/compositor/src/proxy_impl.rs`、`crates/compositor/src/proxy_main.rs`。
+
+- **全平台 Swapchain 單幀排隊上限（已決定的事項第 5 條：`6A`）**：
+  - `crates/viz/src/wgpu_renderer.rs` 的 `configure_surface` 顯式將 `SurfaceConfiguration::desired_maximum_frame_latency` 設為 `SWAP_CHAIN_MAX_FRAME_LATENCY = 1`（對齊 Chromium `SwapChainPresenter` 的 `SetMaximumFrameLatency(1)`），減少一拍（~16.7 ms）呈現佇列延遲。
+- **閒置首拍立即送出與 `FrameTokenChanged` 全量管線化（已決定的事項第 6 條：`7B`）**：
+  - `BrowserView` 以純狀態機旗標 `resize_coalescing_active` 控制：當閒置、無待處理調整、無分頁背壓且作用中分頁已畫出首幀（`WebContents::has_drawn_frame()`）或已崩潰時，首筆 `schedule_resize`／`resize_sidebar` 直接套用並送出 `UpdateVisualProperties` 與 `DisplayMsg::Resize` 隨後進入合併狀態；同拍內後續高頻事件照舊合併於 `pending_resize`／`pending_sidebar_width`。
+  - 當主分頁 `FrameTokenChanged` 解除背壓時，`BrowserView::on_contents_event` 同時管線化 flush `pending_resize`、`pending_sidebar_width` 與 `WebContents::flush_deferred_resize`，並由 `BrowserWindow::on_contents_event` 同步補發 `DisplayMsg::Resize`；直到空閒 `on_ui_begin_frame` 才清除 `resize_coalescing_active` 並退訂 `BeginFrame`。
+  - **實測抓到的啟動反例**：2026-12-03 `demo-busy (window)` 穩定重現 Windows `winit` 在視窗建立後重播一筆來自 `CreateWindowExW(CW_USEDEFAULT)` 的過期 `WindowEvent::Resized(2858×1481)`、0.06 ms 後才送請求尺寸 `1536×1152`；原本缺少 `has_drawn_frame()` 守門時會把 `2858×1481` 立即送給 renderer 並卡住背壓，讓首幀以過高視口排版而無法垂直捲動。補上 `active.has_drawn_frame() || active.is_crashed()` 條件與回歸測試 `startup_resize_burst_before_first_frame_coalesces_without_flushing` 後，啟動過期 burst 會乾淨合併抵銷、完全不進 renderer 與 Viz。
+- **可見區優先啟用（`NOW`）＋可搶佔閒置分批 Prepaint（`SOON`）（已決定的事項第 7 條：`5B`）**：
+  - `LayerTreeHostImpl` 新增 `PrepareTilesMode::{FullInterest, VisibleOnly, PrepaintChunk(usize)}`：
+    - `VisibleOnly` 保留完整 `interest` 區域既有 tile（縮小視窗時不丟掉有效離屏快取），但只建立與同步 raster 與可見視口（含 filter 擴散）重疊的 tile，若離屏尚有未畫 tile 則設 `needs_prepaint = true`。
+    - `PrepaintChunk(max_jobs)` 在 `active_tree` 上依 `assign_tile_memory` 的距視口近至遠順序每次最多 raster `max_jobs`（`raster_pool.num_threads().max(4)`）塊離屏 tile，發射 `TileManager::PrepaintTiles` trace span；單色預測在 release 不消耗批次額度；全部畫完或達 `tile_memory_limit` 即清除 `needs_prepaint` 防空轉。
+  - `ProxyImpl` 在視窗模式（`!wait_for_all_pipeline_stages_before_draw`）於 `commit_at()` 改呼叫 `prepare_tiles_visible()`、捲動時呼叫 `prepare_tiles_visible_if_scrolled()`（headless／測試模式維持 `FullInterest`），並提供 `can_prepaint_at(now)`／`prepaint_ready_at()`／`prepaint_tiles_chunk()`。
+  - **實測調校（64 ms 縮放後防抖）**：首次 release `MACHOPO_TRACE` 顯示不加防抖時 `CompositorRunner` 會在 60 Hz 連續拖曳兩幀間的 ~6 ms 空檔塞入 1,219 次 `PrepaintTiles`（上傳 7,347 塊隨即作廢的離屏 tile，拖出 9.67 ms Viz staging 尖峰）；加入 `PREPAINT_AFTER_RESIZE_DELAY = 64 ms` 縮放後閒置防抖（僅在 `is_pending_viewport_resize()` 成立時套用，初次載入不延遲、捲動時立即清除防抖）後，連續拖曳期間 `PrepaintTiles` 僅在停手後補畫，單幀 `PrepareTiles` 由 11–20 ms 壓至平均 ~4.3–4.5 ms（p95 ~7.8–8.0 ms）。
+  - `CompositorRunner::run` 在 `try_recv()` 為空且無進行中 `commit_deadline` 時每次僅執行一個 `prepaint_tiles_chunk()` 切片後立刻回到迴圈頂部檢查訊息佇列，若處於防抖窗口則把 `prepaint_ready_at()` 納入 `recv_deadline` 喚醒。
+
 ### 測試
 
 - **單元與整合測試（改到的 crate 皆跑 mutation test）**：
@@ -141,8 +160,10 @@
    - 在 Windows 11 實測 `DxgiFromVisual` 搭配／不搭配 `with_no_redirection_bitmap(true)`、WARP、`about:gpucrash` 與 `--window` 截圖；
    - 合入 `4A`、`FrameTokenChanged` 立即管線化補送與 `VizCompositorThread` 固定步進排程，並更新 `docs/limitations.md`、`docs/architecture.md` 與 `docs/test-gaps.md`。
 4. **第 4 段（降低端到端拖曳延遲＋最終收尾）**：
-   - 依第 3 段 Windows 11 錄影分析（DWM 拉伸已 0%，但快速拖拉仍約有 80–120 ms 邊框落後與透明空隙），追加三項低風險、零 `unsafe` 的端到端降延遲優化：(1) resize 當幀縮減同步離屏 tile 預畫區（壓低 `TileManager::PrepareTiles` 11–20 ms）；(2) swapchain `desired_maximum_frame_latency = 1`（省 1 拍 DXGI 管線排隊）；(3) 閒置首拍 resize 立即送出（消掉起拖／反轉 ~16–24 ms 相位差）。
-   - 完成單元測試、mutation test、release `MACHOPO_TRACE` 對照與最終文件收尾。
+   - 全平台 swapchain `desired_maximum_frame_latency = 1`（`6A`）；
+   - 首幀呈現後閒置首拍 resize／側邊欄拖曳立即送出＋`FrameTokenChanged` 一併管線化 `pending_resize`／`pending_sidebar_width`（`7B`，含 Windows 啟動過期 `Resized` burst 守門）；
+   - 視窗模式 `PrepareTilesMode::VisibleOnly`（`NOW`）優先啟用＋`CompositorRunner` 可搶佔近至遠分批閒置 `PrepaintChunk`（`SOON`）與 64 ms 縮放後防抖（`5B`）；
+   - 完成單元測試、16/16 mutation test（全四段 52/52）、release `MACHOPO_TRACE` 對照、RX 7900 XTX／WARP `--window` 情境、`automation_pipe::` 與最終文件收尾。
 
 ## 缺點
 
@@ -192,18 +213,22 @@
    - 選什麼：`wgpu_renderer::configure_surface` 顯式將 `SurfaceConfiguration::desired_maximum_frame_latency` 設為 `SWAP_CHAIN_MAX_FRAME_LATENCY = 1`（由 `wgpu` 依各平台後端能力夾緊套用），取代 `get_default_config` 預設的 `2`。
    - 不選什麼：不選僅在 Windows 設定（`6B`，造成跨平台延遲行為不一致且讓 macOS／Linux 多排一拍）。
    - 理由：對齊 Chromium `SwapChainPresenter` 的 `SetMaximumFrameLatency(1)`，避免互動 resize 與輸入在 swapchain 管線多排一幀陳舊畫面（約省 16.7 ms）。
-6. **決定 7（第 4 段）：選 `7B`——閒置首拍 resize 立即送出，並於 `FrameTokenChanged` 解除背壓時一併管線化 flush `pending_resize`／`pending_sidebar_width`**（2026-12-03，使用者決定）。
-   - 選什麼：`BrowserView` 新增純狀態機旗標 `resize_coalescing_active`（零 `Instant` 依賴）；閒置無待處理 resize 且無分頁背壓時，首筆 `schedule_resize`／`resize_sidebar` 直接套用並送出 `UpdateVisualProperties` 與 `DisplayMsg::Resize` 隨後進入合併狀態，同拍內高頻事件照舊合併；當主分頁 `FrameTokenChanged` 解除背壓時，一併管線化 flush `pending_resize`／`pending_sidebar_width`（經 `BrowserWindow::on_contents_event` 補發 `DisplayMsg::Resize`）與 `WebContents::flush_deferred_resize`，直到空閒 `on_ui_begin_frame` 才清除 `resize_coalescing_active` 並退訂。
+6. **決定 7（第 4 段）：選 `7B`——閒置首拍 resize 立即送出（作用中分頁已畫出首幀或已崩潰後），並於 `FrameTokenChanged` 解除背壓時一併管線化 flush `pending_resize`／`pending_sidebar_width`**（2026-12-03，使用者決定）。
+   - 選什麼：`BrowserView` 新增純狀態機旗標 `resize_coalescing_active`（零 `Instant` 依賴）；閒置無待處理 resize、無分頁背壓且作用中分頁已呈現首幀（`WebContents::has_drawn_frame()`）或已崩潰時，首筆 `schedule_resize`／`resize_sidebar` 直接套用並送出 `UpdateVisualProperties` 與 `DisplayMsg::Resize` 隨後進入合併狀態，同拍內高頻事件（與首幀前平台重播的過期啟動尺寸）照舊合併；當主分頁 `FrameTokenChanged` 解除背壓時，一併管線化 flush `pending_resize`／`pending_sidebar_width`（經 `BrowserWindow::on_contents_event` 補發 `DisplayMsg::Resize`）與 `WebContents::flush_deferred_resize`，直到空閒 `on_ui_begin_frame` 才清除 `resize_coalescing_active` 並退訂。
    - 不選什麼：不選只做首拍立即送出而連續拖曳仍只等 `UiBeginFrame`（`7A`，快頁會在 `UiBeginFrame` 與分頁 `BeginFrame` 撞拍落回 30 FPS 交替拍）。
-   - 理由：消除起拖／反轉 ~16–24 ms 相位差、讓快頁連續拖曳對齊每一拍 60 Hz `BeginFrame`，同時仍嚴格維持每拍最多 1 次 Chrome 重畫與單筆在途背壓。
+   - 理由：消除起拖／反轉 ~16–24 ms 相位差、讓快頁連續拖曳對齊每一拍 60 Hz `BeginFrame`，同時仍嚴格維持每拍最多 1 次 Chrome 重畫與單筆在途背壓，且避免啟動過期 `WM_SIZE` 污染首幀排版。
+7. **決定 5（第 4 段）：選 `5B`——視窗模式改為僅同步 raster 可見區（`NOW`）立即啟用出圖，離屏預畫（`SOON`）改由 `CompositorRunner` 閒置分批近至遠補畫並加上 64 ms 縮放後防抖**（2026-12-03，使用者決定）。
+   - 選什麼：`LayerTreeHostImpl` 拆出 `PrepareTilesMode::{FullInterest, VisibleOnly, PrepaintChunk(usize)}`；視窗模式（`!wait_for_all_pipeline_stages_before_draw`）於 commit 與捲動走 `VisibleOnly`（保留完整 interest rect 既有 tile、只同步 raster 可見區），無任務與無 deadline 時由 `CompositorRunner` 每次執行 1 批（`num_threads.max(4)` 塊）近至遠 `PrepaintChunk` 並隨時讓位於新訊息；viewport resize commit 後加 64 ms 閒置防抖（初次載入不延遲、捲動立即清除），避免連續拖曳空檔把作廢 tile 塞滿 Viz 上傳佇列；headless 與單執行緒測試維持 `FullInterest`。
+   - 不選什麼：不選只改 resize 當幀暫時縮小 interest rect（`5A`，只在縮放當幀有效且無法把一般動畫／捲動／載入的離屏預畫從同步關鍵路徑移開）；完整非同步雙樹 pending-tree `TileManager`（`TileTaskManager`＋背景 raster＋checkerboard）留入「之後的可能」。
+   - 理由：在維持零 checkerboard、單樹記憶體預算與純安全 Rust 的前提下，把連續 resize 單幀 `TileManager::PrepareTiles` 由 11–20 ms 壓至平均 ~4.3–4.5 ms（降幅 >60%），停手或捲動後立刻在背景補齊離屏捲動緩衝。
 
 ## 待決定
 
-第 4 段剩餘一項降延遲優化（決定 5：resize 當幀 `TileManager::PrepareTiles` 離屏預畫策略）待決定 6／7 實測後確認。
+無。
 
 ## 之後的可能
 
+- **完整非同步雙樹 `TileManager`（`TileTaskManager`＋背景執行緒 raster＋checkerboard）與 GPU raster（`vello_gpu`）**：讓 pending tree 在背景非同步 raster、active tree 持續出圖（超出預算時暫畫 checkerboard／低解析度 tile），解決大面積複雜頁面或高 DPI 下單幀可見區 CPU raster 仍超過 16 ms 的上限（[RFC 0095](../0095-vello-gpu/README.md)、[RFC 0096](../0096-raster-speed/README.md)）。
 - **系統 VSync 驅動 `VizCompositorThread`**：以顯示器真實 VSync（支援 120Hz/144Hz）取代固定 16.667 ms 軟體計時器，進一步縮短相位延遲並解鎖高刷新率拖拉與捲動。
 - **`cc::CompositorTimingHistory` 動態 deadline**：依近期主執行緒與 raster 耗時自動調整 commit deadline，對剛跨過 8 ms 的中等頁面自動延長至 VSync 前緣。
-- **非同步多執行緒／GPU raster（`vello_gpu`）與 checkerboard**：解決大面積文字頁面 reflow 時單執行緒 CPU raster 超過 16 ms 的上限（[RFC 0095](../0095-vello-gpu/README.md)、[RFC 0096](../0096-raster-speed/README.md)）。
 - **Windows 高解析度 timer（`timeBeginPeriod(1)`）與多層 DirectComposition overlay**：前者改善 Windows 短 timer（包含慢主幀超時與 `setTimeout(1)`），後者供日後硬體合成與影片 overlay 使用。

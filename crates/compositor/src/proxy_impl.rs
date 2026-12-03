@@ -152,6 +152,11 @@ pub(crate) struct ProxyImpl {
     /// `REGULAR` mode. Always `None` when `!begin_frame_pending` or when
     /// `wait_for_all_pipeline_stages_before_draw` is `true`.
     commit_deadline: Option<Instant>,
+    /// Earliest instant idle prepaint may start after a viewport resize commit
+    /// (`None` when prepaint is immediately eligible, e.g. after initial load
+    /// or scroll). Prevents continuous 60 Hz drags from uploading throwaway
+    /// offscreen tiles in the few milliseconds between consecutive resizes.
+    prepaint_not_before: Option<Instant>,
     /// Something was activated, or scrolled, since the last draw.
     needs_redraw: bool,
     /// What the frame sink last told Viz (`SetNeedsBeginFrame`).
@@ -162,6 +167,12 @@ pub(crate) struct ProxyImpl {
     /// shown, as it last told (`document_committed`): none before it does.
     documents_drawn_from: Option<u64>,
 }
+
+/// Brief idle pause before starting background prepaint after a viewport resize
+/// commit (~4 frames at 60 Hz), so continuous drags do not flood Viz with
+/// throwaway offscreen tile uploads while pausing or scrolling still prepaints
+/// right away.
+const PREPAINT_AFTER_RESIZE_DELAY: Duration = Duration::from_millis(64);
 
 impl ProxyImpl {
     pub(crate) fn new(
@@ -175,6 +186,7 @@ impl ProxyImpl {
                 .wait_for_all_pipeline_stages_before_draw,
             begin_impl_frame_deadline: settings.begin_impl_frame_deadline,
             commit_deadline: None,
+            prepaint_not_before: None,
             host_impl: LayerTreeHostImpl::new(settings, frame_sink),
             post_to_main_thread,
             to_browser,
@@ -455,17 +467,74 @@ impl ProxyImpl {
     /// activated right away, then drawn for the `BeginFrame` it was for. A
     /// commit no `BeginFrame` waits for is drawn at the next.
     pub(crate) fn commit(&mut self, state: CommitState) {
+        self.commit_at(state, Instant::now());
+    }
+
+    /// Deterministic counterpart to [`Self::commit`] taking an explicit `now`
+    /// timestamp for testing post-resize prepaint deferral without sleeping.
+    pub(crate) fn commit_at(&mut self, state: CommitState, now: Instant) {
         // What it confirms of the scrolling handed over relies on this.
         debug_assert!(self.main_frame_in_flight, "a commit ends a main frame");
         self.main_frame_in_flight = false;
         self.host_impl.commit(state);
         // A main frame that started before the tab was hidden.
         self.break_input_acks_if_hidden();
-        self.host_impl.prepare_tiles();
+        if self.wait_for_all_pipeline_stages_before_draw {
+            self.host_impl.prepare_tiles();
+            self.prepaint_not_before = None;
+        } else {
+            let resized = self.host_impl.is_pending_viewport_resize();
+            // Windowed mode activates as soon as visible (`NOW`) tiles finish;
+            // offscreen prepaint (`SOON`) runs incrementally in idle slices on
+            // `CompositorRunner` so resizes and animations stay within budget.
+            self.host_impl.prepare_tiles_visible();
+            self.prepaint_not_before = resized
+                .then(|| now.checked_add(PREPAINT_AFTER_RESIZE_DELAY))
+                .flatten();
+        }
         self.host_impl.activate();
         self.needs_redraw = true;
         self.finish_begin_frame();
         self.update_needs_begin_frame();
+    }
+
+    /// Whether this local root has offscreen prepaint (`SOON`) tiles waiting
+    /// and is idle enough for `CompositorRunner` to schedule background work
+    /// without contending with an active frame.
+    pub(crate) fn can_prepaint(&self) -> bool {
+        self.visible
+            && !self.wait_for_all_pipeline_stages_before_draw
+            && !self.begin_frame_pending
+            && !self.needs_redraw
+            && !self.main_frame_in_flight
+            && self.host_impl.needs_prepaint()
+    }
+
+    /// Whether background prepaint may run at `now` (respecting any post-resize
+    /// idle debounce window).
+    pub(crate) fn can_prepaint_at(&self, now: Instant) -> bool {
+        self.can_prepaint() && self.prepaint_not_before.is_none_or(|at| at <= now)
+    }
+
+    /// Earliest instant this proxy will become eligible to prepaint if it is
+    /// currently in its post-resize debounce window.
+    pub(crate) fn prepaint_ready_at(&self) -> Option<Instant> {
+        self.can_prepaint()
+            .then_some(self.prepaint_not_before)
+            .flatten()
+    }
+
+    /// Rasters one nearest-first chunk of offscreen prepaint tiles on the
+    /// active tree (`cc::TileManager` background `SOON` work) and reports any
+    /// raster failure to the main thread.
+    pub(crate) fn prepaint_tiles_chunk(&mut self) {
+        if !self.can_prepaint() {
+            return;
+        }
+        self.prepaint_not_before = None;
+        let max_jobs = self.host_impl.prepaint_chunk_size();
+        self.host_impl.prepare_prepaint_chunk(max_jobs);
+        self.tell_raster_failure();
     }
 
     /// `BeginMainFrameAborted`: the main frame had nothing to commit.
@@ -498,7 +567,13 @@ impl ProxyImpl {
     /// and there is anything to draw, else `DidNotProduceFrame`.
     fn draw_or_answer(&mut self) {
         if std::mem::take(&mut self.needs_redraw) {
-            self.host_impl.prepare_tiles_if_scrolled();
+            if self.wait_for_all_pipeline_stages_before_draw {
+                self.host_impl.prepare_tiles_if_scrolled();
+            } else if self.host_impl.prepare_tiles_visible_if_scrolled() {
+                // Scrolling benefits immediately from prepainting upcoming rows
+                // rather than waiting out a prior resize debounce.
+                self.prepaint_not_before = None;
+            }
             self.tell_raster_failure();
             if self.host_impl.draw_and_submit().is_some() {
                 return;
@@ -2660,6 +2735,134 @@ mod tests {
         );
         s.proxy.commit(commit(&mut s.host, Vec::new()));
         assert!(matches!(s.viz.take().first(), Some(ToViz::Frame { .. })));
+        assert!(
+            !s.proxy.can_prepaint(),
+            "wait_for_all_pipeline_stages_before_draw rasters full interest inline and never queues idle prepaint"
+        );
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 8);
+    }
+
+    #[test]
+    fn windowed_proxy_activates_visible_only_gates_prepaint_and_scrolls_without_raster_stall() {
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: false,
+            begin_impl_frame_deadline: Some(Duration::from_millis(8)),
+            ..LayerTreeSettings::default()
+        });
+        s.host.set_document_id(DocumentId(1));
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        let t0 = Instant::now();
+        s.proxy.set_needs_begin_main_frame(true);
+        s.viz.take();
+
+        // 1. Commit in windowed mode rasters only the 4 visible tiles before
+        //    activating and drawing on the same BeginFrame, leaving offscreen
+        //    prepaint ready for idle slices.
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        let sent = s.viz.take();
+        assert_eq!(frame_resources(&sent).len(), 4);
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 4);
+        assert!(s.proxy.can_prepaint());
+
+        // 2. Hidden tab must not prepaint; showing it sets needs_redraw so
+        //    prepaint stays gated until redrawn.
+        s.proxy.set_visible(false);
+        assert!(!s.proxy.can_prepaint());
+        s.proxy.set_visible(true);
+        assert!(!s.proxy.can_prepaint());
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        s.viz.take();
+        assert!(s.proxy.can_prepaint());
+
+        // 3. An in-flight main frame also pauses idle prepaint even after the
+        //    BeginImplFrame deadline answered Viz (`!begin_frame_pending`).
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy
+            .begin_frame_at(args(3), t0 + Duration::from_millis(32));
+        assert!(!s.proxy.can_prepaint());
+        s.proxy.on_begin_frame_deadline();
+        assert!(
+            !s.proxy.can_prepaint(),
+            "in-flight main frame must keep prepaint paused after BeginImplFrame deadline"
+        );
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.begin_main_frame_aborted();
+        s.viz.take();
+        assert!(s.proxy.can_prepaint());
+
+        // 4. One prepaint chunk (size >= 4) completes the remaining 4 offscreen
+        //    tiles (rows 2 and 3) and clears can_prepaint.
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 8);
+        assert!(!s.proxy.can_prepaint());
+
+        // 5. Scrolling down 100 px exposes rows 1..=3 which idle prepaint
+        //    already rastered: draw needs 0 synchronous rasters and re-arms
+        //    idle prepaint for the newly-in-interest row 4.
+        assert!(s.proxy.scroll_viewport(down(100.0)));
+        s.proxy
+            .begin_frame_at(args(4), t0 + Duration::from_millis(48));
+        s.proxy.begin_main_frame_aborted();
+        let scrolled = s.viz.take();
+        assert!(!frame_resources(&scrolled).is_empty());
+        assert_eq!(
+            s.proxy.host_impl.tiles_prepared().rastered,
+            0,
+            "prepainted offscreen tiles must avoid synchronous raster stall on scroll"
+        );
+        assert!(
+            s.proxy.can_prepaint(),
+            "scrolling deeper must re-arm idle prepaint for newly-in-interest offscreen rows"
+        );
+
+        // 6. A viewport resize commit defers idle prepaint by
+        //    `PREPAINT_AFTER_RESIZE_DELAY` so continuous drags do not upload
+        //    throwaway offscreen tiles between frames, while a subsequent
+        //    scroll clears the debounce immediately.
+        let t_resize = t0 + Duration::from_millis(64);
+        s.host
+            .set_viewport_rect_and_scale(Size::new(110, 110), 1.0, LocalSurfaceId::default());
+        s.host
+            .set_root_layer(layer(display_list(Color::rgb(0, 255, 0))));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(5), t_resize);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t_resize);
+        s.viz.take();
+        assert!(s.proxy.can_prepaint());
+        assert_eq!(
+            s.proxy.prepaint_ready_at(),
+            Some(t_resize + PREPAINT_AFTER_RESIZE_DELAY)
+        );
+        assert!(
+            !s.proxy
+                .can_prepaint_at(t_resize + Duration::from_millis(16)),
+            "prepaint must stay debounced during an active 60 Hz drag gap"
+        );
+        assert!(
+            s.proxy
+                .can_prepaint_at(t_resize + PREPAINT_AFTER_RESIZE_DELAY),
+            "prepaint must become eligible once the post-resize pause elapses"
+        );
+        assert!(s.proxy.scroll_viewport(down(10.0)));
+        s.proxy
+            .begin_frame_at(args(6), t_resize + Duration::from_millis(16));
+        s.proxy.begin_main_frame_aborted();
+        s.viz.take();
+        assert_eq!(
+            s.proxy.prepaint_ready_at(),
+            None,
+            "scrolling after resize must clear the post-resize prepaint debounce"
+        );
+        assert!(
+            s.proxy
+                .can_prepaint_at(t_resize + Duration::from_millis(16)),
+            "prepaint must resume immediately after a scroll"
+        );
     }
 
     #[test]

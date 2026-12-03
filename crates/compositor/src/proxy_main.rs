@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use gfx::PointF;
 use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, send_over, to_renderer};
@@ -207,28 +207,56 @@ impl CompositorRunner {
                     }
                 }
             }
-            let next_deadline = proxies
-                .values()
-                .filter_map(ProxyImpl::commit_deadline)
-                .min();
-            let task = match next_deadline {
-                Some(deadline) => match self.rx.recv_deadline(deadline) {
-                    Ok(task) => task,
-                    Err(RecvTimeoutError::Timeout) => {
-                        let now = Instant::now().max(deadline);
-                        for proxy in proxies.values_mut() {
-                            if proxy.commit_deadline().is_some_and(|d| d <= now) {
-                                proxy.on_begin_frame_deadline();
-                            }
+            // Always prioritize queued tasks (BeginFrame, Commit, Input, etc.)
+            // over idle background prepaint.
+            let task = match self.rx.try_recv() {
+                Ok(task) => task,
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => {
+                    let next_deadline = proxies
+                        .values()
+                        .filter_map(ProxyImpl::commit_deadline)
+                        .min();
+                    if next_deadline.is_none() {
+                        let now = Instant::now();
+                        if let Some(proxy) = proxies.values_mut().find(|p| p.can_prepaint_at(now)) {
+                            proxy.prepaint_tiles_chunk();
+                            continue;
                         }
-                        continue;
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
-                None => match self.rx.recv() {
-                    Ok(task) => task,
-                    Err(_) => break,
-                },
+                    let next_prepaint = if next_deadline.is_none() {
+                        proxies
+                            .values()
+                            .filter_map(ProxyImpl::prepaint_ready_at)
+                            .min()
+                    } else {
+                        None
+                    };
+                    let wake_at = match (next_deadline, next_prepaint) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    match wake_at {
+                        Some(deadline) => match self.rx.recv_deadline(deadline) {
+                            Ok(task) => task,
+                            Err(RecvTimeoutError::Timeout) => {
+                                let now = Instant::now().max(deadline);
+                                for proxy in proxies.values_mut() {
+                                    if proxy.commit_deadline().is_some_and(|d| d <= now) {
+                                        proxy.on_begin_frame_deadline();
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match self.rx.recv() {
+                            Ok(task) => task,
+                            Err(_) => break,
+                        },
+                    }
+                }
             };
             match task {
                 CompositorTask::Initialize(token, impl_side) => {
@@ -1167,6 +1195,77 @@ mod tests {
         host_slow.commit(Vec::new());
         drop(host_slow);
         drop(host_fast);
+        assert!(handle.shutdown());
+    }
+
+    #[test]
+    fn compositor_runner_draws_visible_tiles_first_and_prepaints_offscreen_when_idle() {
+        let gpu = Arc::new(FakeGpu::default());
+        let (frame_tx, frame_rx) = unbounded::<usize>();
+        let gpu_on_submit = Arc::clone(&gpu);
+        let (main_tx, main_rx) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+
+        let root = token(42);
+        let mut host = LayerTreeHost::new_threaded(
+            root,
+            LayerTreeSettings {
+                default_tile_size: 64,
+                shared_images: Some(Arc::clone(&gpu.images)),
+                wait_for_all_pipeline_stages_before_draw: false,
+                begin_impl_frame_deadline: Some(Duration::from_millis(50)),
+                ..LayerTreeSettings::default()
+            },
+            Box::new(move |_: LocalSurfaceId, _: CompositorFrame| {
+                let _ = frame_tx.send(gpu_on_submit.made());
+            }),
+            &handle,
+            move |task| main_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+
+        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
+        host.set_root_layer(two_tone_layer(100.0, 300.0));
+        host.set_needs_begin_main_frame(true);
+
+        viz_sender
+            .send(
+                Some(root),
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 1,
+                    frame_time: 0.0,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            main_rx.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        host.commit(Vec::new());
+
+        // At the moment the frame is submitted, only the 4 visible tiles have
+        // been uploaded to the GPU.
+        let made_at_draw = frame_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(
+            made_at_draw, 4,
+            "commit must draw with only the 4 visible tiles rastered"
+        );
+
+        // With no further BeginFrames or commits, CompositorRunner's idle loop
+        // prepaints the remaining 4 offscreen interest-rect tiles automatically.
+        let start = Instant::now();
+        while gpu.made() < 8 {
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "idle CompositorRunner must prepaint remaining offscreen tiles (got {})",
+                gpu.made()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(gpu.made(), 8);
+
+        drop(host);
         assert!(handle.shutdown());
     }
 }

@@ -565,6 +565,9 @@ pub struct LayerTreeHostImpl {
     /// What the last `prepare_tiles` did: tiles rastered (of which of one
     /// color), and kept from before.
     tiles_prepared: TilesPrepared,
+    /// Whether offscreen prepaint tiles inside the active tree's interest rect
+    /// remain unrastered after a visible-only or chunked prepaint pass.
+    needs_prepaint: bool,
     /// What commits changed since the last frame drawn.
     damage: Damage,
     /// Where the viewport (physical pixels) and the containers were in the
@@ -646,6 +649,7 @@ impl LayerTreeHostImpl {
             container_scrolls: HashMap::new(),
             tiles_prepared_for: None,
             tiles_prepared: TilesPrepared::default(),
+            needs_prepaint: false,
             damage: Damage::None,
             drawn_at: None,
             resource_ids: SequenceNumber::starting_at(1),
@@ -940,6 +944,7 @@ impl LayerTreeHostImpl {
             }
         }
         self.tiles_prepared_for = None;
+        self.needs_prepaint = false;
         self.drawn_at = None;
     }
 
@@ -1281,12 +1286,71 @@ impl LayerTreeHostImpl {
     /// there is one, so it can be activated; else the active tree's. Runs
     /// inline, on whichever thread the impl side is on.
     pub(crate) fn prepare_tiles(&mut self) {
-        let Some(tree) = self.pending_tree.as_ref().or(self.active_tree.as_ref()) else {
+        self.prepare_tiles_with_mode(PrepareTilesMode::FullInterest);
+    }
+
+    /// Visible-only (`cc::TilePriorityBin::NOW`) tile preparation: rasters
+    /// only tiles intersecting the visible viewport (plus filter spread) so
+    /// activation and frame submission are never blocked by offscreen prepaint,
+    /// while retaining already-rastered tiles across the full interest rect
+    /// and marking `needs_prepaint` if offscreen tiles remain to fill when idle.
+    pub(crate) fn prepare_tiles_visible(&mut self) {
+        self.prepare_tiles_with_mode(PrepareTilesMode::VisibleOnly);
+    }
+
+    /// Incremental background prepaint (`cc::TilePriorityBin::SOON`): rasters
+    /// up to `max_jobs` nearest-to-viewport unrastered tiles on the active
+    /// tree so `CompositorRunner` can interleave prepaint with incoming frames
+    /// and input without starving active resizes or scrolls.
+    pub(crate) fn prepare_prepaint_chunk(&mut self, max_jobs: usize) {
+        self.prepare_tiles_with_mode(PrepareTilesMode::PrepaintChunk(max_jobs.max(1)));
+    }
+
+    /// Default tile batch per idle prepaint slice: one parallel wave across
+    /// the raster pool (at least 4 tiles, ~1-2 ms) before yielding back to
+    /// `CompositorRunner`'s message queue.
+    pub(crate) fn prepaint_chunk_size(&self) -> usize {
+        self.raster_pool.num_threads().max(4)
+    }
+
+    /// Whether offscreen prepaint tiles remain inside the active tree's
+    /// interest rect and within budget.
+    pub(crate) fn needs_prepaint(&self) -> bool {
+        self.needs_prepaint
+    }
+
+    /// Whether the pending tree resized or rescaled the active tree's document.
+    pub(crate) fn is_pending_viewport_resize(&self) -> bool {
+        self.pending_tree
+            .as_ref()
+            .zip(self.active_tree.as_ref())
+            .is_some_and(|(pending, active)| {
+                pending.document_id == active.document_id
+                    && (pending.viewport_size != active.viewport_size
+                        || pending.device_scale_factor != active.device_scale_factor)
+            })
+    }
+
+    fn prepare_tiles_with_mode(&mut self, mode: PrepareTilesMode) {
+        let Some(tree) = (match mode {
+            PrepareTilesMode::PrepaintChunk(_) => {
+                if self.pending_tree.is_some() {
+                    return;
+                }
+                self.active_tree.as_ref()
+            }
+            PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
+                self.pending_tree.as_ref().or(self.active_tree.as_ref())
+            }
+        }) else {
+            self.needs_prepaint = false;
             return;
         };
         let offsets = self.drawn_offsets(tree);
         let scroll = self.scroll_offset_in_pixels(tree);
-        self.tiles_prepared_for = Some((scroll, self.scroll_offsets()));
+        if !matches!(mode, PrepareTilesMode::PrepaintChunk(_)) {
+            self.tiles_prepared_for = Some((scroll, self.scroll_offsets()));
+        }
         let full_viewport = RectF::from_size(tree.viewport_size.to_f32());
         let (viewport, interest) = match tree.viewport_intersection {
             Some(intersection) => {
@@ -1308,10 +1372,23 @@ impl LayerTreeHostImpl {
             ),
         };
         let tile_memory_limit = self.settings.tile_memory_limit;
-        let Some(tree) = self.pending_tree.as_mut().or(self.active_tree.as_mut()) else {
+        let Some(tree) = (match mode {
+            PrepareTilesMode::PrepaintChunk(_) => self.active_tree.as_mut(),
+            PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
+                self.pending_tree.as_mut().or(self.active_tree.as_mut())
+            }
+        }) else {
+            self.needs_prepaint = false;
             return;
         };
-        let _span = trace_event::trace_event!("TileManager::PrepareTiles");
+        let _span = match mode {
+            PrepareTilesMode::PrepaintChunk(_) => {
+                trace_event::trace_event!("TileManager::PrepaintTiles")
+            }
+            PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
+                trace_event::trace_event!("TileManager::PrepareTiles")
+            }
+        };
         // What maps the target's pixels into each layer's content space
         // (`None`: one scaled to nothing, or in an effect not drawn).
         let drawn = drawn_effects(&tree.property_trees);
@@ -1360,11 +1437,13 @@ impl LayerTreeHostImpl {
         // The tiles to raster, in the order they are drawn: their resources
         // are numbered in that order, however many threads raster them.
         let mut jobs = Vec::new();
-        for ((layer, from_target), (_, interest)) in tree
+        let mut has_unprepared_prepaint = false;
+        for (index, ((layer, from_target), (_, interest))) in tree
             .layers
             .iter_mut()
             .zip(from_target.iter().copied())
             .zip(seen.iter().copied())
+            .enumerate()
         {
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
@@ -1413,63 +1492,158 @@ impl LayerTreeHostImpl {
             // The interest rect in the layer's own space: its bounds there,
             // where the layer is turned. None for one not drawn.
             let interest = from_target.map_or(RectF::default(), |from| map_rect(&from, interest));
-            // Only the tiles it touches exist: the others go, and those
-            // missing are made.
-            let (rows, columns) = layer.tiling.tiles_in(interest);
-            layer
-                .tiling
-                .tiles
-                .retain(|(row, column), _| rows.contains(row) && columns.contains(column));
-            for row in rows {
-                for column in columns.clone() {
-                    let (content_rect, raster_rect) = layer.tiling.tile_rects((row, column));
-                    layer.tiling.tiles.entry((row, column)).or_insert(Tile {
-                        content_rect,
-                        raster_rect,
-                        draw_info: None,
-                    });
+            // Always retain already-rastered tiles across the full interest
+            // rect so a visible-only pass (e.g. during window shrink) does not
+            // discard valid offscreen tiles.
+            let (keep_rows, keep_columns) = layer.tiling.tiles_in(interest);
+            layer.tiling.tiles.retain(|(row, column), _| {
+                keep_rows.contains(row) && keep_columns.contains(column)
+            });
+            match mode {
+                PrepareTilesMode::VisibleOnly => {
+                    let vis_rect = visible[index].unwrap_or_default();
+                    let (vis_rows, vis_columns) = layer.tiling.tiles_in(vis_rect);
+                    for row in vis_rows.clone() {
+                        for column in vis_columns.clone() {
+                            let (content_rect, raster_rect) =
+                                layer.tiling.tile_rects((row, column));
+                            layer.tiling.tiles.entry((row, column)).or_insert(Tile {
+                                content_rect,
+                                raster_rect,
+                                draw_info: None,
+                            });
+                        }
+                    }
+                    if !has_unprepared_prepaint {
+                        'check_prepaint: for row in keep_rows {
+                            for column in keep_columns.clone() {
+                                if vis_rows.contains(&row) && vis_columns.contains(&column) {
+                                    continue;
+                                }
+                                if !layer
+                                    .tiling
+                                    .tiles
+                                    .get(&(row, column))
+                                    .is_some_and(|t| t.draw_info.is_some())
+                                {
+                                    has_unprepared_prepaint = true;
+                                    break 'check_prepaint;
+                                }
+                            }
+                        }
+                    }
+                }
+                PrepareTilesMode::FullInterest | PrepareTilesMode::PrepaintChunk(_) => {
+                    for row in keep_rows {
+                        for column in keep_columns.clone() {
+                            let (content_rect, raster_rect) =
+                                layer.tiling.tile_rects((row, column));
+                            layer.tiling.tiles.entry((row, column)).or_insert(Tile {
+                                content_rect,
+                                raster_rect,
+                                draw_info: None,
+                            });
+                        }
+                    }
                 }
             }
         }
         // The tile memory, the tiles nearest the viewport first; the rest
         // aren't rastered (and let go if they were). What it plans to raster
         // it has looked at already, to tell those of one color.
-        let mut planned =
-            assign_tile_memory(&mut tree.layers, &visible, tile_memory_limit, &mut prepared);
-        for (index, layer) in tree.layers.iter_mut().enumerate() {
-            let LayerImpl::Picture(layer) = layer else {
-                continue;
-            };
-            let list = &layer.layer.display_list;
-            for (&key, tile) in layer.tiling.tiles.iter_mut() {
-                let Some(Planned {
-                    params,
-                    ops,
-                    predicted,
-                }) = planned.remove(&(index, key))
-                else {
-                    // Rastered already, or over.
-                    if tile.draw_info.is_some() {
-                        prepared.kept = prepared.kept.saturating_add(1);
-                    }
-                    continue;
-                };
-                if let Some(color) = predicted {
-                    prepared.skipped = prepared.skipped.saturating_add(1);
-                    tile.draw_info = Some(TileDrawInfo::SolidColor(color));
-                    // Debug builds raster it anyway, to check.
-                    if !cfg!(debug_assertions) {
+        let include_hidden_unrastered = !matches!(mode, PrepareTilesMode::VisibleOnly);
+        let (mut planned, order) = assign_tile_memory(
+            &mut tree.layers,
+            &visible,
+            tile_memory_limit,
+            include_hidden_unrastered,
+            &mut prepared,
+        );
+        let mut has_more_prepaint = false;
+        match mode {
+            PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
+                for (index, layer) in tree.layers.iter_mut().enumerate() {
+                    let LayerImpl::Picture(layer) = layer else {
                         continue;
+                    };
+                    let list = &layer.layer.display_list;
+                    for (&key, tile) in layer.tiling.tiles.iter_mut() {
+                        let Some(Planned {
+                            params,
+                            ops,
+                            predicted,
+                        }) = planned.remove(&(index, key))
+                        else {
+                            // Rastered already, or over.
+                            if tile.draw_info.is_some() {
+                                prepared.kept = prepared.kept.saturating_add(1);
+                            }
+                            continue;
+                        };
+                        if let Some(color) = predicted {
+                            prepared.skipped = prepared.skipped.saturating_add(1);
+                            tile.draw_info = Some(TileDrawInfo::SolidColor(color));
+                            // Debug builds raster it anyway, to check.
+                            if !cfg!(debug_assertions) {
+                                continue;
+                            }
+                        }
+                        jobs.push(RasterJob {
+                            layer: index,
+                            tile: key,
+                            list: list.clone(),
+                            params,
+                            ops,
+                            expect: predicted,
+                        });
                     }
                 }
-                jobs.push(RasterJob {
-                    layer: index,
-                    tile: key,
-                    list: list.clone(),
-                    params,
-                    ops,
-                    expect: predicted,
-                });
+            }
+            PrepareTilesMode::PrepaintChunk(max_jobs) => {
+                // Process planned tiles in `assign_tile_memory`'s nearest-to-
+                // viewport priority order so adjacent offscreen rows become
+                // ready for scrolling first, stopping once one parallel wave
+                // is queued so incoming frames/input preempt within ~1-2 ms.
+                for (index, key) in order {
+                    let Some(Planned {
+                        params,
+                        ops,
+                        predicted,
+                    }) = planned.remove(&(index, key))
+                    else {
+                        continue;
+                    };
+                    let LayerImpl::Picture(layer) = &mut tree.layers[index] else {
+                        continue;
+                    };
+                    let Some(tile) = layer.tiling.tiles.get_mut(&key) else {
+                        continue;
+                    };
+                    if let Some(color) = predicted {
+                        if !cfg!(debug_assertions) {
+                            prepared.skipped = prepared.skipped.saturating_add(1);
+                            tile.draw_info = Some(TileDrawInfo::SolidColor(color));
+                            continue;
+                        }
+                        if jobs.len() >= max_jobs {
+                            has_more_prepaint = true;
+                            break;
+                        }
+                        prepared.skipped = prepared.skipped.saturating_add(1);
+                        tile.draw_info = Some(TileDrawInfo::SolidColor(color));
+                    } else if jobs.len() >= max_jobs {
+                        has_more_prepaint = true;
+                        break;
+                    }
+                    jobs.push(RasterJob {
+                        layer: index,
+                        tile: key,
+                        list: layer.layer.display_list.clone(),
+                        params,
+                        ops,
+                        expect: predicted,
+                    });
+                }
             }
         }
 
@@ -1545,7 +1719,13 @@ impl LayerTreeHostImpl {
             None => jobs.iter().map(raster).collect(),
         };
 
-        let Some(tree) = self.pending_tree.as_mut().or(self.active_tree.as_mut()) else {
+        let Some(tree) = (match mode {
+            PrepareTilesMode::PrepaintChunk(_) => self.active_tree.as_mut(),
+            PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
+                self.pending_tree.as_mut().or(self.active_tree.as_mut())
+            }
+        }) else {
+            self.needs_prepaint = false;
             return;
         };
         for (job, result) in jobs.into_iter().zip(rastered) {
@@ -1621,6 +1801,11 @@ impl LayerTreeHostImpl {
             );
         }
         self.tiles_prepared = prepared;
+        self.needs_prepaint = match mode {
+            PrepareTilesMode::FullInterest => false,
+            PrepareTilesMode::VisibleOnly => has_unprepared_prepaint,
+            PrepareTilesMode::PrepaintChunk(_) => has_more_prepaint,
+        };
     }
 
     /// Prepares the active tree's tiles again if the impl side scrolled
@@ -1649,6 +1834,22 @@ impl LayerTreeHostImpl {
         if self.tiles_prepared_for.as_ref() != Some(&now) {
             self.prepare_tiles();
         }
+    }
+
+    /// Like [`Self::prepare_tiles_if_scrolled`], rastering only newly exposed
+    /// visible (`NOW`) tiles before drawing and leaving offscreen prepaint for
+    /// idle `PrepaintChunk` slices. Returns `true` if a scroll triggered tile
+    /// preparation.
+    pub(crate) fn prepare_tiles_visible_if_scrolled(&mut self) -> bool {
+        let Some(tree) = &self.active_tree else {
+            return false;
+        };
+        let now = (self.scroll_offset_in_pixels(tree), self.scroll_offsets());
+        if self.tiles_prepared_for.as_ref() != Some(&now) {
+            self.prepare_tiles_visible();
+            return true;
+        }
+        false
     }
 
     /// The document of the last frame submitted, if any was.
@@ -2786,6 +2987,19 @@ struct Planned {
     predicted: Option<Color>,
 }
 
+/// Scope of a tile preparation pass (`cc::TilePriorityBin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrepareTilesMode {
+    /// Raster visible and offscreen prepaint tiles across the full interest rect.
+    FullInterest,
+    /// Raster only tiles intersecting the visible viewport (plus filter spread),
+    /// retaining already-rastered tiles across the full interest rect.
+    VisibleOnly,
+    /// Raster at most this many nearest-to-viewport unrastered tiles on the
+    /// active tree during an idle background slice.
+    PrepaintChunk(usize),
+}
+
 /// `TileManager::AssignGpuMemoryToTiles`: gives `limit` bytes of tile
 /// memory to the picture layers' tiles nearest the visible rect (each
 /// layer's, in its content space: `visible`, `None` for a layer not
@@ -2797,12 +3011,15 @@ struct Planned {
 /// one not rastered yet is looked at first (its ops), so one its ops tell
 /// is of one color takes none either, rather than a tile's worth. The
 /// tiles to raster, by layer and tile, with what was looked at.
+type TileKey = (usize, (u64, u64));
+
 fn assign_tile_memory(
     layers: &mut [LayerImpl],
     visible: &[Option<RectF>],
     limit: u64,
+    include_hidden_unrastered: bool,
     prepared: &mut TilesPrepared,
-) -> HashMap<(usize, (u64, u64)), Planned> {
+) -> (HashMap<TileKey, Planned>, Vec<TileKey>) {
     let mut wanted = Vec::new();
     let mut planned = HashMap::new();
     for (index, (layer, visible)) in layers.iter().zip(visible).enumerate() {
@@ -2818,6 +3035,8 @@ fn assign_tile_memory(
         for (&key, tile) in &layer.tiling.tiles {
             // What it draws, and what it rasters (with its borders).
             let (r, raster) = (tile.content_rect, tile.raster_rect);
+            // Touching the visible rect (0 away) isn't in it.
+            let shown = !r.intersect(&visible).is_empty();
             let mut bytes = clamp_ceil::<u64>(raster.width)
                 .saturating_mul(clamp_ceil(raster.height))
                 .saturating_mul(4);
@@ -2825,6 +3044,9 @@ fn assign_tile_memory(
                 Some(TileDrawInfo::SolidColor(_)) => continue,
                 Some(TileDrawInfo::Resource(..)) => {}
                 None | Some(TileDrawInfo::OutOfMemory(_)) => {
+                    if !include_hidden_unrastered && !shown {
+                        continue;
+                    }
                     let params = PlaybackParams {
                         content_rect: raster,
                         contents_scale,
@@ -2846,8 +3068,6 @@ fn assign_tile_memory(
                     );
                 }
             }
-            // Touching the visible rect (0 away) isn't in it.
-            let shown = !r.intersect(&visible).is_empty();
             wanted.push((!shown, distance_between(r, visible), index, key, bytes));
         }
     }
@@ -2859,6 +3079,7 @@ fn assign_tile_memory(
             .then(a.2.cmp(&b.2))
             .then(a.3.cmp(&b.3))
     });
+    let mut order = Vec::new();
     let mut used = 0_u64;
     let mut full = false;
     for (hidden, _, index, key, bytes) in wanted {
@@ -2875,13 +3096,16 @@ fn assign_tile_memory(
         // its raster takes the place of its color).
         if !full || bytes == 0 {
             used = used.saturating_add(bytes);
+            if planned.contains_key(&(index, key)) {
+                order.push((index, key));
+            }
             continue;
         }
         prepared.over_budget = prepared.over_budget.saturating_add(1);
         planned.remove(&(index, key));
         tile.draw_info = (!hidden).then_some(TileDrawInfo::OutOfMemory(clear_color));
     }
-    planned
+    (planned, order)
 }
 
 /// How far apart `a` and `b` are, across and down (0 if they touch or
@@ -7145,6 +7369,147 @@ mod tests {
         assert_eq!(
             frame.metadata.deadline_in_frames,
             MAX_ACTIVATION_DEADLINE_IN_FRAMES
+        );
+    }
+
+    #[test]
+    fn visible_only_rasters_viewport_retains_offscreen_and_prepaint_chunk_fills_nearest_first() {
+        let mut host = LayerTreeHost::with_proxy(());
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 100.0, 300.0),
+            flags: PaintFlags::fill(Color::rgb(0, 0, 255)),
+        });
+        dots(&mut list, 100.0, 300.0);
+        list.finalize();
+        host.set_root_layer(PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 300.0),
+            display_list: Arc::new(list),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        });
+        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
+
+        let mut host_impl = super::LayerTreeHostImpl::new(
+            LayerTreeSettings {
+                default_tile_size: 64,
+                ..LayerTreeSettings::default()
+            },
+            Box::new(|_: LocalSurfaceId, _: CompositorFrame| {}),
+        );
+
+        // 1. VisibleOnly pass rasters only the 4 visible tiles (rows 0 and 1,
+        //    2 columns each) and marks offscreen prepaint work pending.
+        host_impl.commit(host.take_commit_state().unwrap());
+        host_impl.prepare_tiles_visible();
+        host_impl.activate();
+        assert_eq!(host_impl.tiles_prepared().rastered, 4);
+        assert_eq!(host_impl.resident_tiles(), 4);
+        assert!(host_impl.needs_prepaint());
+
+        // 2. First PrepaintChunk(2) rasters the nearest offscreen row (row 2),
+        //    leaving row 3 still queued.
+        host_impl.prepare_prepaint_chunk(2);
+        assert_eq!(host_impl.tiles_prepared().rastered, 2);
+        assert_eq!(host_impl.resident_tiles(), 6);
+        assert!(host_impl.needs_prepaint());
+        let LayerImpl::Picture(layer) = &host_impl.active_tree.as_ref().unwrap().layers[0] else {
+            panic!("expected picture layer");
+        };
+        assert!(
+            layer
+                .tiling
+                .tiles
+                .get(&(2, 0))
+                .and_then(|t| t.draw_info.as_ref())
+                .is_some()
+                && layer
+                    .tiling
+                    .tiles
+                    .get(&(2, 1))
+                    .and_then(|t| t.draw_info.as_ref())
+                    .is_some(),
+            "nearest offscreen row (row 2) must be prepainted before farther row 3"
+        );
+        assert!(
+            layer
+                .tiling
+                .tiles
+                .get(&(3, 0))
+                .and_then(|t| t.draw_info.as_ref())
+                .is_none(),
+            "row 3 should wait for the next prepaint chunk"
+        );
+
+        // 3. Second PrepaintChunk(2) finishes row 3 and clears needs_prepaint.
+        host_impl.prepare_prepaint_chunk(2);
+        assert_eq!(host_impl.tiles_prepared().rastered, 2);
+        assert_eq!(host_impl.resident_tiles(), 8);
+        assert!(!host_impl.needs_prepaint());
+
+        // 4. Shrinking the viewport via VisibleOnly keeps already-rastered
+        //    offscreen tiles within the new interest rect (rows 0..=2 -> 6 tiles)
+        //    without re-rastering anything.
+        host.set_viewport_rect_and_scale(Size::new(100, 64), 1.0, LocalSurfaceId::default());
+        host_impl.commit(host.take_commit_state().unwrap());
+        host_impl.prepare_tiles_visible();
+        host_impl.activate();
+        assert_eq!(host_impl.tiles_prepared().rastered, 0);
+        assert_eq!(host_impl.resident_tiles(), 6);
+        assert!(!host_impl.needs_prepaint());
+    }
+
+    #[test]
+    fn prepaint_chunk_stops_when_tile_memory_limit_is_full() {
+        let mut host = LayerTreeHost::with_proxy(());
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 100.0, 300.0),
+            flags: PaintFlags::fill(Color::rgb(0, 0, 255)),
+        });
+        dots(&mut list, 100.0, 300.0);
+        list.finalize();
+        host.set_root_layer(PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 300.0),
+            display_list: Arc::new(list),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        });
+        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
+
+        // Each 64x64 tile takes 64*64*4 = 16_384 bytes (smaller on right/bottom
+        // edges). Give room for 5 tiles (4 visible + 1 offscreen), not all 8.
+        let mut host_impl = super::LayerTreeHostImpl::new(
+            LayerTreeSettings {
+                default_tile_size: 64,
+                tile_memory_limit: 5 * 64 * 64 * 4,
+                ..LayerTreeSettings::default()
+            },
+            Box::new(|_: LocalSurfaceId, _: CompositorFrame| {}),
+        );
+
+        host_impl.commit(host.take_commit_state().unwrap());
+        host_impl.prepare_tiles_visible();
+        host_impl.activate();
+        assert_eq!(host_impl.resident_tiles(), 4);
+        assert!(host_impl.needs_prepaint());
+
+        host_impl.prepare_prepaint_chunk(4);
+        assert!(
+            host_impl.resident_tiles() > 4 && host_impl.resident_tiles() < 8,
+            "budget must cap resident offscreen tiles: got {}",
+            host_impl.resident_tiles()
+        );
+        assert!(host_impl.tiles_prepared().over_budget > 0);
+        assert!(
+            !host_impl.needs_prepaint(),
+            "exhausted memory budget must clear needs_prepaint so CompositorRunner does not spin"
         );
     }
 }

@@ -1,0 +1,205 @@
+# Stage 4 mutation test specification (6A: swap-chain frame latency 1;
+# 7B: leading-edge interactive resize flush + FrameTokenChanged pending_resize
+# pipelining; 5B: visible-only activation + chunked preemptible idle prepaint).
+timeout = 180
+
+[[mutant]]
+name = "viz: SWAP_CHAIN_MAX_FRAME_LATENCY stays 2 instead of 1"
+file = "crates/viz/src/wgpu_renderer.rs"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "configure_surface_sets_low_latency_opaque_vsync_policy"]
+from = '''const SWAP_CHAIN_MAX_FRAME_LATENCY: u32 = 1;'''
+to = '''const SWAP_CHAIN_MAX_FRAME_LATENCY: u32 = 2;'''
+
+[[mutant]]
+name = "shell: schedule_resize skips leading-edge immediate flush when idle"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "interactive_resize_coalesces_until_begin_frame_and_backpressures_tab"]
+from = '''        if self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = true;
+            let (output_resized, needs_update) =
+                self.apply_interactive_resize(Some((size, scale)), None);'''
+to = '''        if false && self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = true;
+            let (output_resized, needs_update) =
+                self.apply_interactive_resize(Some((size, scale)), None);'''
+
+[[mutant]]
+name = "shell: schedule_resize forgets to arm resize_coalescing_active after leading-edge flush"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "interactive_resize_coalesces_until_begin_frame_and_backpressures_tab"]
+from = '''        if self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = true;
+            let (output_resized, needs_update) =
+                self.apply_interactive_resize(Some((size, scale)), None);'''
+to = '''        if self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = false;
+            let (output_resized, needs_update) =
+                self.apply_interactive_resize(Some((size, scale)), None);'''
+
+[[mutant]]
+name = "shell: on_ui_begin_frame forgets to clear resize_coalescing_active when idle"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "interactive_resize_coalesces_until_begin_frame_and_backpressures_tab"]
+from = '''        if !needs_update && !self.any_tab_has_pending_resize_work() {
+            self.resize_coalescing_active = false;
+        }'''
+to = '''        if false && !needs_update && !self.any_tab_has_pending_resize_work() {
+            self.resize_coalescing_active = false;
+        }'''
+
+[[mutant]]
+name = "shell: resize_sidebar skips leading-edge immediate flush when idle"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "sidebar_drag_coalesces_until_begin_frame_and_flushes_on_mouse_up"]
+from = '''        if self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = true;
+            let (_, needs_update) = self.apply_interactive_resize(None, Some(width));'''
+to = '''        if false && self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = true;
+            let (_, needs_update) = self.apply_interactive_resize(None, Some(width));'''
+
+[[mutant]]
+name = "shell: on_contents_event skips pipelining pending_resize when FrameTokenChanged clears backpressure"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "interactive_resize_coalesces_until_begin_frame_and_backpressures_tab"]
+from = '''                    let pending_resize = self.pending_resize.take();
+                    let pending_sidebar = self.pending_sidebar_width.take();
+                    let (_, mut needs_update) =
+                        self.apply_interactive_resize(pending_resize, pending_sidebar);'''
+to = '''                    let (_, mut needs_update) = self.apply_interactive_resize(None, None);'''
+
+[[mutant]]
+name = "shell: can_flush_interactive_resize_immediately flushes before active tab draws its first frame"
+file = "crates/shell/src/browser_view.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "startup_resize_burst_before_first_frame_coalesces_without_flushing"]
+from = '''            && !self.any_tab_has_pending_resize_work()
+            && (active.has_drawn_frame() || active.is_crashed())'''
+to = '''            && !self.any_tab_has_pending_resize_work()
+            && { let _ = active; true }'''
+
+[[mutant]]
+name = "compositor: VisibleOnly inserts full keep_rows/keep_columns instead of visible tiles"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "visible_only_rasters_viewport_retains_offscreen_and_prepaint_chunk_fills_nearest_first"]
+from = '''                PrepareTilesMode::VisibleOnly => {
+                    let vis_rect = visible[index].unwrap_or_default();
+                    let (vis_rows, vis_columns) = layer.tiling.tiles_in(vis_rect);'''
+to = '''                PrepareTilesMode::VisibleOnly => {
+                    let (vis_rows, vis_columns) = (keep_rows.clone(), keep_columns.clone());'''
+
+[[mutant]]
+name = "compositor: VisibleOnly drops offscreen tiles in full interest rect during retain"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "visible_only_rasters_viewport_retains_offscreen_and_prepaint_chunk_fills_nearest_first"]
+from = '''            let (keep_rows, keep_columns) = layer.tiling.tiles_in(interest);
+            layer.tiling.tiles.retain(|(row, column), _| {
+                keep_rows.contains(row) && keep_columns.contains(column)
+            });'''
+to = '''            let (keep_rows, keep_columns) = layer.tiling.tiles_in(interest);
+            let retain_rect = match mode {
+                PrepareTilesMode::VisibleOnly => visible[index].unwrap_or_default(),
+                _ => interest,
+            };
+            let (ret_rows, ret_cols) = layer.tiling.tiles_in(retain_rect);
+            layer
+                .tiling
+                .tiles
+                .retain(|(row, column), _| ret_rows.contains(row) && ret_cols.contains(column));'''
+
+[[mutant]]
+name = "compositor: PrepaintChunk ignores max_jobs cap and rasters all tiles in one pass"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "visible_only_rasters_viewport_retains_offscreen_and_prepaint_chunk_fills_nearest_first"]
+from = '''                    } else if jobs.len() >= max_jobs {
+                        has_more_prepaint = true;
+                        break;
+                    }'''
+to = '''                    } else if false && jobs.len() >= max_jobs {
+                        has_more_prepaint = true;
+                        break;
+                    }'''
+
+[[mutant]]
+name = "compositor: PrepaintChunk keeps needs_prepaint true after hitting memory limit"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "prepaint_chunk_stops_when_tile_memory_limit_is_full"]
+from = '''        self.needs_prepaint = match mode {
+            PrepareTilesMode::FullInterest => false,
+            PrepareTilesMode::VisibleOnly => has_unprepared_prepaint,
+            PrepareTilesMode::PrepaintChunk(_) => has_more_prepaint,
+        };'''
+to = '''        self.needs_prepaint = match mode {
+            PrepareTilesMode::FullInterest => false,
+            PrepareTilesMode::VisibleOnly => has_unprepared_prepaint,
+            PrepareTilesMode::PrepaintChunk(_) => has_more_prepaint || prepared.over_budget > 0,
+        };'''
+
+[[mutant]]
+name = "compositor: ProxyImpl::commit rasters full interest instead of visible-only in windowed mode"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "windowed_proxy_activates_visible_only_gates_prepaint_and_scrolls_without_raster_stall"]
+from = '''        if self.wait_for_all_pipeline_stages_before_draw {
+            self.host_impl.prepare_tiles();
+            self.prepaint_not_before = None;
+        } else {
+            let resized = self.host_impl.is_pending_viewport_resize();
+            // Windowed mode activates as soon as visible (`NOW`) tiles finish;
+            // offscreen prepaint (`SOON`) runs incrementally in idle slices on
+            // `CompositorRunner` so resizes and animations stay within budget.
+            self.host_impl.prepare_tiles_visible();
+            self.prepaint_not_before = resized
+                .then(|| now.checked_add(PREPAINT_AFTER_RESIZE_DELAY))
+                .flatten();
+        }'''
+to = '''        let _ = now;
+        self.host_impl.prepare_tiles();
+        self.prepaint_not_before = None;'''
+
+[[mutant]]
+name = "compositor: ProxyImpl::commit omits post-resize prepaint debounce"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "windowed_proxy_activates_visible_only_gates_prepaint_and_scrolls_without_raster_stall"]
+from = '''            self.prepaint_not_before = resized
+                .then(|| now.checked_add(PREPAINT_AFTER_RESIZE_DELAY))
+                .flatten();'''
+to = '''            let _ = (resized, now);
+            self.prepaint_not_before = None;'''
+
+[[mutant]]
+name = "compositor: ProxyImpl::can_prepaint allows prepaint while hidden"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "windowed_proxy_activates_visible_only_gates_prepaint_and_scrolls_without_raster_stall"]
+from = '''    pub(crate) fn can_prepaint(&self) -> bool {
+        self.visible
+            && !self.wait_for_all_pipeline_stages_before_draw'''
+to = '''    pub(crate) fn can_prepaint(&self) -> bool {
+        !self.wait_for_all_pipeline_stages_before_draw'''
+
+[[mutant]]
+name = "compositor: ProxyImpl::can_prepaint allows prepaint while main_frame_in_flight"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "windowed_proxy_activates_visible_only_gates_prepaint_and_scrolls_without_raster_stall"]
+from = '''            && !self.needs_redraw
+            && !self.main_frame_in_flight
+            && self.host_impl.needs_prepaint()'''
+to = '''            && !self.needs_redraw
+            && self.host_impl.needs_prepaint()'''
+
+[[mutant]]
+name = "compositor: CompositorRunner::run skips idle prepaint_tiles_chunk"
+file = "crates/compositor/src/proxy_main.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "compositor_runner_draws_visible_tiles_first_and_prepaints_offscreen_when_idle"]
+from = '''                    if next_deadline.is_none() {
+                        let now = Instant::now();
+                        if let Some(proxy) = proxies.values_mut().find(|p| p.can_prepaint_at(now)) {
+                            proxy.prepaint_tiles_chunk();
+                            continue;
+                        }
+                    }'''
+to = '''                    if false && next_deadline.is_none() {
+                        let now = Instant::now();
+                        if let Some(proxy) = proxies.values_mut().find(|p| p.can_prepaint_at(now)) {
+                            proxy.prepaint_tiles_chunk();
+                            continue;
+                        }
+                    }'''
