@@ -2290,7 +2290,7 @@ pub(crate) fn create_remote_frame(scope: &mut Scope<'_, '_, '_>, init: RemoteFra
                 };
                 dom::RemoteWindowParent::Remote { parent, previous }
             }
-            None => dom::RemoteWindowParent::None,
+            None => dom::RemoteWindowParent::Top(cx.page(init.page.0)),
         };
         let window = cx.create_remote_window(init.token.0, init.replication.name.clone(), parent);
         cx.set_remote_window_origin(window, replicated_origin(&init.replication));

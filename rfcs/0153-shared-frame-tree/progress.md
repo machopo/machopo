@@ -9,7 +9,8 @@
 | 0. 原型（不合併，`prototype/`） | 完成 | 2026-12-03 |
 | 1a. `dom` 的 page 物件：page 的 focus、visibility、browsing context group、session history 只記在它上面；`Window` 上各一份的旗標、`Dom` 裡用編號當 key 的兩張表、`dom_js` 和 `dom_wasm` 各自的 page 記錄拿掉 | 做完，等審核 | 2026-12-03 |
 | 1b. `dom` 的 frame 物件：`<iframe>` 指向 frame，文件經由 frame 找到 page；frame 的編號由 `dom` 發；iframe 和文件上各自記的內容文件、owner、page 三個欄位拿掉 | 做完，等審核 | 2026-12-03 |
-| 2. `dom_js` 的表縮成 engine 和 host 的資料 | 還沒開始 | |
+| 2a. 遠端的 frame 併進 `dom` 的 frame 樹：`RemoteWindow` 只留 window 的部分，iframe 的 `remote_window` 欄位和 window 的 `remote_parent` 欄位拿掉 | 做完，等審核 | 2026-12-03 |
+| 2b. `dom_js` 的表縮成 engine 和 host 的資料，用編號查；page 指向 main frame | 還沒開始 | |
 | 3. 操作搬到 `dom_api` | 還沒開始 | |
 | 4. `dom_wasm` 改用 | 還沒開始 | |
 
@@ -26,6 +27,7 @@
 | `<iframe>` 的內容文件、文件的 `<iframe>`、文件的 page 都經由 frame 讀；frame 換文件、detach 時舊文件和底下的 frame 一起離開、discard | `cargo test -p dom --test it frame_tree:: frames::` |
 | 離開 frame 的文件沒有 page（hidden、沒有 focus），agent cluster 還是原本那個 | `cargo test -p dom --test it frame_tree:: page::` |
 | engine 的 frame 編號是 `dom` 的；拿掉子 frame、換到別的 process、local root 銷毀之後，`dom` 和 engine 都找不到那些編號 | `cargo test -p dom_js --test it remote_navigation:: multi_local_root::`、`cargo test -p dom_wasm --test it engine::` |
+| 遠端的 frame 在同一棵樹裡、有編號；遠端 frame 的小孩照 Browser 的順序；local root 掛在遠端 parent 底下、取代遠端 frame 時接手位置；遠端 parent 走了 local root 留著 | `cargo test -p dom --test it frame_tree:: frames::` |
 | 行為沒有變 | `cargo test -p dom -p dom_api -p style -p dom_js -p dom_wasm -p renderer -p shell` |
 
 ## 做過的檢查
@@ -92,3 +94,27 @@
 **跑過的**：`cargo test -p dom -p dom_api -p style -p dom_js -p dom_wasm -p renderer -p shell`。
 
 **階段 1（1a 和 1b）做完時跑的**：`cargo test --workspace`（60 個測試 binary，沒有失敗）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`。1a 記的那個不穩定的 `shell` 測試（`script::an_idle_deadline_is_the_callbacks`）這一段跑 `shell` 的整套六次（含 mutation test 的 baseline）沒有再失敗；原因仍然沒有找到。
+
+### 2a. 遠端的 frame 併進樹（2026-12-03，Linux x86_64）
+
+階段 2 分成兩段：2a 是 `dom` 這一側（已決定的事項第 18 條的樹），2b 是 `dom_js` 的表（第 19 條）和 page 的 main frame。分開是因為 2a 做完時每個 crate 的測試都能通過，`dom_js` 那一段動到的地方多（樹的欄位約 300 處在用），不疊在一起。
+
+**新的測試**：`dom` 的 `frame_tree::` 新增三個、改寫一個（iframe 的文件去了別的 process 之後有一個遠端的 frame、再搬回來；local root 是遠端 parent 的小孩；local root 取代遠端 frame、插在中間的和跟在別人小孩後面的；frame 沒了的遠端 window 沒有 opener）。
+
+**跟著改的測試**：`dom` 的 `frames::a_remote_windows_children_are_in_the_order_they_are_put` 裡 local root 的部分改用 frame（`set_frame_remote_parent`；導覽是同一個 frame 換文件，不再有「把新的 window 換到原位」）；`RemoteWindowParent::None` 改成 `Top(page)`。預期沒有改。
+
+**mutation test**（`mutations-stage2a.toml`，46 條）：45 條抓到，1 條等價。
+
+- 第一次漏 5 條：插在兩個兄弟中間時後面那個不知道、`previous` 是別人的小孩時照樣接在它後面、frame 沒了的遠端 window 留著 opener（local 的、遠端的各一條）、離開樹的 frame 留著後面的兄弟連結。前四條補了上面的測試之後抓到。
+- 等價的 1 條：`unlink_frame` 不清掉 frame 自己指向後一個兄弟的連結。離開 parent 的 frame 沒有函式讀它的兄弟（`frame_children` 從 parent 走），重新掛上去時會整個重寫，detach 時也會清；清掉是讓離開的 frame 不抓著別的 frame。
+- **這份 spec 不能直接用 `test.py mutate` 跑**：有一條（離開樹時前一個兄弟還指著它）會讓兄弟的連結成環，`frame_children` 的迴圈一直往 `Vec` 塞，測試吃光記憶體，連帶整個 session 被系統砍掉兩次；工具自己的逾時也停不下它。這次改成每條用 `systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 timeout -s KILL 90 cargo test -q -p dom` 跑（被砍或卡住算抓到），跑完用 `test.py mutate --restore` 確認沒有留下改壞的檔案。`ulimit -v` 不能用：elise 的 heap 先保留一大段虛擬位址，限制一開正常的測試也失敗。
+
+**和原本不同的地方**：
+
+- `<iframe>` 的文件在別的 process 時，`content_frame` 回傳它的遠端 frame（原本是沒有）；`content_document` 照樣是空的。
+- 文件 discard 時不再走訪它的 `<iframe>` 找遠端的 window：遠端的 frame 在樹裡，跟著 `detach_frame` 一起走。沒有 frame 顯示的文件（只有直接建文件的測試有）discard 時，它的 iframe 的遠端 window 不會被 detach。
+- local root 導覽時不再把新的 window 搬到舊的在遠端 parent 底下的位置：位置是 frame 的，frame 沒有換。
+
+**跑過的**：`cargo test -p dom -p dom_api -p style -p dom_js -p dom_wasm -p renderer -p shell`（2a 的程式寫完時；之後只加了 `dom` 的測試，再跑了 `cargo test -p dom`）。
+
+**量測**：`bench.py calls` 在 2a 開始時跑了一次當基準（`firstChild` 137、`nodeType` 109、`getAttribute` 374、`setAttribute` 872、`appendChild` 1331、`createElement` 1289、`addEventListener` 640、`dispatchEvent` 3448 個指令）。它在編的時候 `dom` 已經開始改，不保證是乾淨的 1b；2b 做完比的時候有差的話，用 worktree 重編一份再比。

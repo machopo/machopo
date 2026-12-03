@@ -1,9 +1,15 @@
-//! The frame tree: a frame of this process (Blink's `LocalFrame`) as an
-//! object of the heap. Where it is among the others (its parent, its
-//! siblings, its children), its `<iframe>`, its page and the document it
-//! shows. An `<iframe>` points at its frame and a document at the frame
-//! that shows it: an `<iframe>`'s content document, a document's
-//! `<iframe>` and a document's page are read through the frame.
+//! The frame tree: a frame (Blink's `Frame`) as an object of the heap.
+//! Where it is among the others (its parent, its siblings, its children),
+//! its `<iframe>`, its page, and either the document it shows (a frame of
+//! this process, Blink's `LocalFrame`) or the window script here sees of
+//! it (one whose document is in another process, Blink's `RemoteFrame`:
+//! `remote_window`). One type for both, as a node is one type for every
+//! kind: a frame whose document moves to or from another process is
+//! another object in its place, not this one changed.
+//!
+//! An `<iframe>` points at its frame and a document at the frame that
+//! shows it: an `<iframe>`'s content document, a document's `<iframe>`
+//! and a document's page are read through the frame.
 //!
 //! What the host hangs on a frame (its loads' sink, its client) and what
 //! the engine keeps for it (its realm) are not here: they are found by its
@@ -13,16 +19,18 @@
 //! (`Cx::detach_frame`): a frame is made and taken away when its host or
 //! its `<iframe>` says, not when nothing points at it.
 //!
-//! A frame whose document is in another process has no object yet (its
-//! `<iframe>` has a `RemoteWindow`): a frame without a parent here is the
-//! root of this process's part of its page's tree (a local root), whose
-//! parent may be in another process.
+//! The children of a frame of this process are in the order they were
+//! made; those of a remote one (remote ones, and the local roots of this
+//! process: frames here under a parent in another) in the order the
+//! browser tells, since the parent's document isn't here to give its
+//! tree's. A local root is the top of a part of the tree that is this
+//! process's: it stays as its remote parent goes, for its host to destroy.
 
 use std::cell::Cell;
 
 use elise::{Gc, GcObject, Member, Persistent};
 
-use crate::{Cx, Node, NodeRef, Page, sites};
+use crate::{Cx, DomWindow, Node, NodeRef, Page, RemoteWindow, RemoteWindowParent, sites};
 
 #[derive(GcObject)]
 pub struct Frame {
@@ -38,8 +46,16 @@ pub struct Frame {
     last_child: Member<Frame>,
     /// Its `<iframe>`, if its parent is a frame of this process.
     owner: Member<Node>,
-    /// The document it shows.
+    /// The document it shows, if it is a frame of this process.
     document: Member<Node>,
+    /// Its document is in another process (it has none here).
+    remote: Cell<bool>,
+    /// A remote one's window, until it is detached.
+    remote_window: Member<RemoteWindow>,
+    /// A remote one is loading, as the browser last told (Blink's
+    /// `RemoteFrame::IsLoading`): it delays the `load` of the document its
+    /// `<iframe>` is in, as a child frame of this process does.
+    loading: Cell<bool>,
 }
 
 /// The frames of a DOM that are in a tree, and the number the next one
@@ -71,6 +87,9 @@ impl<'gc> Cx<'_, 'gc> {
                 last_child: None,
                 owner: None,
                 document: None,
+                remote: Cell::new(false),
+                remote_window: None,
+                loading: Cell::new(false),
             },
         );
         frames
@@ -90,30 +109,212 @@ impl<'gc> Cx<'_, 'gc> {
     /// A new frame for `owner` (an `<iframe>`): the last child of the
     /// frame that shows `owner`'s document, of its page (Blink's
     /// `LocalFrame` made for an `HTMLFrameOwnerElement`). `owner`'s frame
-    /// is this one from now on. One it had before (an iframe its
+    /// is this one from now on. A local one it had before (an iframe its
     /// document's `unload` put back in, as it was removed) stays in the
     /// tree until whoever is taking it away detaches it, by the frame
     /// itself: no longer its `<iframe>`'s.
     pub fn create_child_frame(&self, owner: NodeRef<'gc>) -> Gc<'gc, Frame> {
+        // Its document is here now: a remote frame it had is gone.
+        if let Some(remote) = self.content_frame(owner).filter(|old| old.remote.get()) {
+            self.detach_frame(remote);
+        }
         let parent = self.frame_of_document(self.document_of(owner));
         let frame = self.new_frame(parent.and_then(|parent| parent.page.get(self.gc)));
         frame.owner.set(self.gc, Some(owner));
         if let Some(parent) = parent {
-            frame.parent.set(self.gc, Some(parent));
-            match parent.last_child.get(self.gc) {
-                Some(last) => {
-                    last.next_sibling.set(self.gc, Some(frame));
-                    frame.previous_sibling.set(self.gc, Some(last));
-                }
-                None => parent.first_child.set(self.gc, Some(frame)),
-            }
-            parent.last_child.set(self.gc, Some(frame));
+            self.link_frame(parent, parent.last_child.get(self.gc), frame);
         }
         self.element_data(owner)
             .into_ref()
             .content_frame
             .set(self.gc, Some(frame));
         frame
+    }
+
+    /// `frame` among `parent`'s children, after `previous` (first if
+    /// none). `frame` is in no tree.
+    fn link_frame(
+        &self,
+        parent: Gc<'gc, Frame>,
+        previous: Option<Gc<'gc, Frame>>,
+        frame: Gc<'gc, Frame>,
+    ) {
+        let next = match previous {
+            Some(previous) => previous.next_sibling.get(self.gc),
+            None => parent.first_child.get(self.gc),
+        };
+        frame.parent.set(self.gc, Some(parent));
+        frame.previous_sibling.set(self.gc, previous);
+        frame.next_sibling.set(self.gc, next);
+        match previous {
+            Some(previous) => previous.next_sibling.set(self.gc, Some(frame)),
+            None => parent.first_child.set(self.gc, Some(frame)),
+        }
+        match next {
+            Some(next) => next.previous_sibling.set(self.gc, Some(frame)),
+            None => parent.last_child.set(self.gc, Some(frame)),
+        }
+    }
+
+    /// `frame` out of its parent's children: it has no parent, the frames
+    /// below it stay its own.
+    fn unlink_frame(&self, frame: Gc<'gc, Frame>) {
+        let parent = frame.parent.get(self.gc);
+        let previous = frame.previous_sibling.get(self.gc);
+        let next = frame.next_sibling.get(self.gc);
+        match previous {
+            Some(previous) => previous.next_sibling.set(self.gc, next),
+            None => {
+                if let Some(parent) = parent {
+                    parent.first_child.set(self.gc, next);
+                }
+            }
+        }
+        match next {
+            Some(next) => next.previous_sibling.set(self.gc, previous),
+            None => {
+                if let Some(parent) = parent {
+                    parent.last_child.set(self.gc, previous);
+                }
+            }
+        }
+        frame.parent.set(self.gc, None);
+        frame.previous_sibling.set(self.gc, None);
+        frame.next_sibling.set(self.gc, None);
+    }
+
+    /// The frame of `window`'s browsing context, if it is in a tree.
+    pub fn frame_of_window(&self, window: DomWindow<'gc>) -> Option<Gc<'gc, Frame>> {
+        match window {
+            DomWindow::Local(window) => self.frame_of_document(self.window_document(window)),
+            DomWindow::Remote(window) => window.frame.get(self.gc),
+        }
+    }
+
+    /// The window of `frame`'s browsing context: its document's, or a
+    /// remote one's.
+    pub fn frame_window(&self, frame: Gc<'gc, Frame>) -> Option<DomWindow<'gc>> {
+        match frame.remote_window.get(self.gc) {
+            Some(remote) => Some(remote.into()),
+            None => self.window_of(frame.document.get(self.gc)?).map(Into::into),
+        }
+    }
+
+    /// `among` if it is a child of `parent`, else `parent`'s last child:
+    /// what the browser told out of order only puts the count right.
+    fn previous_among(
+        &self,
+        parent: Gc<'gc, Frame>,
+        previous: Option<DomWindow<'gc>>,
+    ) -> Option<Gc<'gc, Frame>> {
+        let previous = previous?;
+        self.frame_of_window(previous)
+            .filter(|frame| {
+                frame
+                    .parent
+                    .get(self.gc)
+                    .is_some_and(|its| Gc::ptr_eq(its, parent))
+            })
+            .or_else(|| parent.last_child.get(self.gc))
+    }
+
+    /// A new remote frame, `window` its window, at `place` (Blink's
+    /// `RemoteFrame`): for `remote_window`, which makes the window.
+    pub(crate) fn create_remote_frame(
+        &self,
+        window: Gc<'gc, RemoteWindow>,
+        place: RemoteWindowParent<'gc>,
+    ) -> Gc<'gc, Frame> {
+        let frame = match place {
+            RemoteWindowParent::Top(page) => self.new_frame(page),
+            RemoteWindowParent::Owner(owner) => {
+                // Its document went to another process: the frame that
+                // showed it here goes, with those below it.
+                if let Some(local) = self.content_frame(owner) {
+                    self.detach_frame(local);
+                }
+                let parent = self.frame_of_document(self.document_of(owner));
+                let frame = self.new_frame(parent.and_then(|parent| parent.page.get(self.gc)));
+                frame.owner.set(self.gc, Some(owner));
+                if let Some(parent) = parent {
+                    self.link_frame(parent, parent.last_child.get(self.gc), frame);
+                }
+                self.element_data(owner)
+                    .into_ref()
+                    .content_frame
+                    .set(self.gc, Some(frame));
+                // It went there to load, and the browser tells when it has.
+                frame.loading.set(true);
+                frame
+            }
+            RemoteWindowParent::Remote { parent, previous } => {
+                let parent = parent.frame.get(self.gc);
+                let frame = self.new_frame(parent.and_then(|parent| parent.page.get(self.gc)));
+                if let Some(parent) = parent {
+                    self.link_frame(parent, self.previous_among(parent, previous), frame);
+                }
+                frame
+            }
+        };
+        frame.remote.set(true);
+        frame.remote_window.set(self.gc, Some(window));
+        frame
+    }
+
+    /// `frame`, a local root's, is the child of `parent`'s frame, after
+    /// `previous` among its children (first if none).
+    pub fn set_frame_remote_parent(
+        &self,
+        frame: Gc<'gc, Frame>,
+        parent: Gc<'gc, RemoteWindow>,
+        previous: Option<DomWindow<'gc>>,
+    ) {
+        let Some(parent) = parent.frame.get(self.gc) else {
+            return;
+        };
+        self.unlink_frame(frame);
+        self.link_frame(parent, self.previous_among(parent, previous), frame);
+    }
+
+    /// `remote`'s frame is of this process now, `frame` its frame (a local
+    /// root's, where the frame was a proxy; Blink's provisional frame
+    /// swapped in for its `RemoteFrame`): in the remote one's place among
+    /// its parent's children. The remote one is detached, with the frames
+    /// below it (those of the document that was): their numbers.
+    pub fn replace_remote_frame(
+        &self,
+        remote: Gc<'gc, RemoteWindow>,
+        frame: Gc<'gc, Frame>,
+    ) -> Vec<u64> {
+        let Some(old) = remote.frame.get(self.gc) else {
+            return Vec::new();
+        };
+        let parent = old.parent.get(self.gc);
+        let previous = old.previous_sibling.get(self.gc);
+        let gone = self.detach_frame(old);
+        if let Some(parent) = parent {
+            self.unlink_frame(frame);
+            self.link_frame(parent, previous, frame);
+        }
+        gone
+    }
+
+    /// Whether `frame`'s document is in another process.
+    pub fn frame_is_remote(&self, frame: Gc<'gc, Frame>) -> bool {
+        frame.remote.get()
+    }
+
+    /// A remote frame's window, until it is detached.
+    pub fn frame_remote_window(&self, frame: Gc<'gc, Frame>) -> Option<Gc<'gc, RemoteWindow>> {
+        frame.remote_window.get(self.gc)
+    }
+
+    pub(crate) fn frame_loading(&self, frame: Gc<'gc, Frame>) -> bool {
+        frame.loading.get()
+    }
+
+    pub(crate) fn set_frame_loading(&self, frame: Gc<'gc, Frame>, loading: bool) {
+        frame.loading.set(loading);
     }
 
     /// The frame with number `id`, while it is in a tree.
@@ -140,18 +341,16 @@ impl<'gc> Cx<'_, 'gc> {
         frame.page.get(self.gc)
     }
 
-    /// `frame`'s parent, if it is a frame of this process: one with none
-    /// may still have a parent in another process, so this doesn't say
-    /// whether it is its page's main frame.
+    /// `frame`'s parent: of this process, or a remote one.
     pub fn frame_parent(&self, frame: Gc<'gc, Frame>) -> Option<Gc<'gc, Frame>> {
         frame.parent.get(self.gc)
     }
 
-    /// The root of `frame`'s tree here (its local root): itself, or its
-    /// topmost ancestor of this process.
+    /// The local root of `frame`, one of this process: itself, or its
+    /// topmost ancestor with no remote frame between.
     pub fn frame_local_root(&self, frame: Gc<'gc, Frame>) -> Gc<'gc, Frame> {
         let mut at = frame;
-        while let Some(parent) = at.parent.get(self.gc) {
+        while let Some(parent) = at.parent.get(self.gc).filter(|parent| !parent.remote.get()) {
             at = parent;
         }
         at
@@ -162,12 +361,12 @@ impl<'gc> Cx<'_, 'gc> {
         frame.owner.get(self.gc)
     }
 
-    /// The document `frame` shows.
+    /// The document `frame` shows: none for a remote one.
     pub fn frame_document(&self, frame: Gc<'gc, Frame>) -> Option<NodeRef<'gc>> {
         frame.document.get(self.gc)
     }
 
-    /// `frame`'s child frames, in the order they were made.
+    /// `frame`'s child frames, in their order.
     pub fn frame_children(&self, frame: Gc<'gc, Frame>) -> Vec<Gc<'gc, Frame>> {
         let mut children = Vec::new();
         let mut at = frame.first_child.get(self.gc);
@@ -194,8 +393,8 @@ impl<'gc> Cx<'_, 'gc> {
         self.document_data(document)?.into_ref().frame.get(self.gc)
     }
 
-    /// `owner`'s (an `<iframe>`'s) frame, if its document is in this
-    /// process (Blink's `HTMLFrameOwnerElement::ContentFrame`).
+    /// `owner`'s (an `<iframe>`'s) frame, of this process or remote
+    /// (Blink's `HTMLFrameOwnerElement::ContentFrame`).
     pub fn content_frame(&self, owner: NodeRef<'gc>) -> Option<Gc<'gc, Frame>> {
         self.existing_element_data(owner)?
             .into_ref()
@@ -213,6 +412,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// is no longer fully active; a local root's is its host's to discard.
     pub fn set_frame_document(&self, frame: Gc<'gc, Frame>, document: NodeRef<'gc>) -> Vec<u64> {
         debug_assert!(!frame.detached.get(), "a frame in its tree");
+        debug_assert!(!frame.remote.get(), "a remote frame shows no document");
         let owner = frame.owner.get(self.gc);
         let old = frame.document.get(self.gc);
         if old.is_some_and(|old| Gc::ptr_eq(old, document)) {
@@ -240,11 +440,6 @@ impl<'gc> Cx<'_, 'gc> {
             .set(self.gc, Some(frame));
         self.note_agent_group(document);
         if let Some(owner) = owner {
-            // Its document is here: no longer another process's.
-            self.element_data(owner)
-                .into_ref()
-                .remote_window
-                .set(self.gc, None);
             // A new `about:blank` takes its creator's base URL as it is now.
             self.copy_about_base_url(owner, document);
         }
@@ -254,35 +449,28 @@ impl<'gc> Cx<'_, 'gc> {
     /// `frame` out of its tree, and the frames below it (Blink's
     /// `Frame::Detach`, its tree's part: no script runs): each no longer
     /// its `<iframe>`'s nor found by its number, its document discarded
-    /// and no frame's. Their numbers, `frame`'s first, each parent before
-    /// its children: what the engine and the host keep by them goes by
-    /// this list. Nothing for one detached already.
+    /// and no frame's, a remote one's window without a browsing context.
+    /// Their numbers, `frame`'s first, each parent before its children:
+    /// what the engine and the host keep by them goes by this list. A
+    /// local root under a remote frame that goes only loses its parent:
+    /// it is its host's to destroy. Nothing for one detached already.
     pub fn detach_frame(&self, frame: Gc<'gc, Frame>) -> Vec<u64> {
         if frame.detached.get() {
             return Vec::new();
         }
-        // Out of its parent's children.
-        let parent = frame.parent.get(self.gc);
-        let previous = frame.previous_sibling.get(self.gc);
-        let next = frame.next_sibling.get(self.gc);
-        match previous {
-            Some(previous) => previous.next_sibling.set(self.gc, next),
-            None => {
-                if let Some(parent) = parent {
-                    parent.first_child.set(self.gc, next);
-                }
-            }
-        }
-        match next {
-            Some(next) => next.previous_sibling.set(self.gc, previous),
-            None => {
-                if let Some(parent) = parent {
-                    parent.last_child.set(self.gc, previous);
-                }
-            }
-        }
+        self.unlink_frame(frame);
         let mut frames = vec![frame];
-        frames.extend(self.frame_descendants(frame));
+        let mut next = 0;
+        while let Some(&at) = frames.get(next) {
+            next = next.saturating_add(1);
+            for child in self.frame_children(at) {
+                if at.remote.get() && !child.remote.get() {
+                    self.unlink_frame(child);
+                } else {
+                    frames.push(child);
+                }
+            }
+        }
         let mut gone = Vec::with_capacity(frames.len());
         for &at in &frames {
             gone.push(at.id.get());
@@ -306,6 +494,9 @@ impl<'gc> Cx<'_, 'gc> {
                     data.into_ref().frame.set(self.gc, None);
                 }
             }
+            if let Some(window) = at.remote_window.get(self.gc) {
+                self.remote_window_frame_gone(window);
+            }
             at.parent.set(self.gc, None);
             at.previous_sibling.set(self.gc, None);
             at.next_sibling.set(self.gc, None);
@@ -313,6 +504,7 @@ impl<'gc> Cx<'_, 'gc> {
             at.last_child.set(self.gc, None);
             at.owner.set(self.gc, None);
             at.document.set(self.gc, None);
+            at.remote_window.set(self.gc, None);
         }
         self.changes
             .frame_tree

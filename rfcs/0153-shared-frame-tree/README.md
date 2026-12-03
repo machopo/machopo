@@ -160,14 +160,14 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 15. **frame 的編號由 `dom` 發**，建 frame 物件時給（和 page 的一樣）。不選 engine 發、建物件時傳進來：操作搬到 `dom_api` 之後，共用的程式要為了一個數字回頭問 engine。遠端的 frame 要不要編號，階段 2 開始前定。
 16. **編號到 frame 物件的索引是 `Dom` 的一張表**（強 root，detach 時移除），兩個 engine 共用，生命週期和 page、detach 一樣是明確控制的。不選放在每個 engine 的記錄上（原型的做法：各寫一份，之後還是要搬出來）。不選照 Blink 讓 page 抓著 main frame、樹抓著其餘的、索引用弱的：main frame 在別的 process 時 page 要指向遠端的 frame，那個物件階段 2 才有，這一段只能先放一個過渡的清單再換掉。階段 2 之後要不要加上 page 指向 main frame 的連結，那時再定；這張表繼續當編號的索引。
 17. **parent 在別的 process 的 local root，這一段它的 frame 物件的 parent 是空的**；「是不是 main frame」和遠端 parent 的 token 照舊問 engine 的 local root 記錄，階段 2 遠端的 frame 有了物件才一次改成問 frame。這一段不提供「是不是 main frame」的 frame 存取函式（parent 是空的不代表是 main frame）。不選把遠端的 frame 物件提前做（風險最高的一塊和 1b 疊在一起），不選在 frame 上先記遠端 parent 的 token（過渡用的重複，那個欄位要動兩次）。
+18. **遠端的 frame 也是 `Frame`，一棵樹**（2026-12-03）：`Frame` 加「遠端」的旗標，遠端的 frame 也有編號（和 local 同一個計數器），`RemoteWindow` 只留 window 的部分（名字、origin、opener、closing、history 的長度），樹的部分（parent、owner、children 的順序、detached、loading）搬到 `Frame`。page 指向它的 main frame（Blink 的 `Page::MainFrame`，可以是遠端的），「是不是 main frame」由 `dom` 回答，第 17 條的例外到此為止。`frame_document` 對遠端的回 `None`、遠端的 window 對 local 的回 `None`。不選另一個型別 `RemoteFrame` 和 `Frame` 串成一棵樹（搬完之後兩種只差一個欄位，樹的連結卻要每條開兩個欄位或多一層節點物件，讀樹的函式每一步都要分兩種；和第 3 條、`Node` 的先例不一致），不選只把 `dom_js` 的表裡重複的欄位改成從 `RemoteWindow` 讀（仍是兩棵樹，`RemoteWindow` 繼續兼兩個角色，之後還要再動一次）。
+19. **engine 的資料用 frame 的編號查 engine 自己的表**（2026-12-03）：`dom_js` 的表從線性找改成用編號當 key，只放 engine 和 host 的資料（context、token、modules、loader、進行中的導覽、title；local root 的 client、sink 這些）；從文件找是先問 `dom` 的 `frame_of_document` 拿編號再查。記錄的生命週期照 `detach_frame` 的清單。`dom` 不知道 engine，`dom_wasm` 用同一個形狀。階段 2 做完量一次進 script 的路（和階段前比），看得出差距才在 `Frame` 上加一個 engine 的 word 當快取。不選現在就在 `Frame` 上放 engine 的 word（要處理 index 過時，還沒量到需要），不選 `Frame` 上用 `External` 直接抓著 engine 的記錄（context 的釋放變成跟著 finalizer 而不是 detach 的時間點，`dom` 的 heap 抓著 V8 的東西）。
 
 ## 待決定
 
 各階段開始前逐條列選項再定；原則是要改就一次改到底，不留兩份並存。
 
-1. **engine 的資料怎麼對回去**：`dom_js` 用 `FrameId` 查自己的表，還是 frame 物件上放一個 engine 的 edge（`Window` 和 `RemoteWindow` 的 wrapper 現在就是這樣）。原型用編號查，不需要 edge。取 context 在每次進 script 的路上，少一次查表有沒有差要量。階段 2 開始前定。
-2. **遠端的 frame 的物件**：`RemoteWindow` 怎麼拆成 window 和樹的節點、遠端的 frame 要不要編號、page 要不要指向 main frame。階段 2 開始前評估並定。
-3. **`ScriptEngine` 哪些方法改成共用的實作**：階段 4 開始前列出來。
+1. **`ScriptEngine` 哪些方法改成共用的實作**：階段 4 開始前列出來。
 
 ## 之後的可能
 

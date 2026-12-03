@@ -741,13 +741,9 @@ impl ScriptEngine for V8Engine {
             crate::frames::terminate_workers(state, &documents);
             state.dom.mutate(|cx| {
                 for document in &documents {
-                    let document = document.get(cx.gc);
-                    // The root's window leaves its remote parent's children
-                    // (the others' have no remote parent).
-                    if let Some(window) = cx.window_of(document) {
-                        cx.clear_window_remote_parent(window);
-                    }
-                    cx.discard_document(document);
+                    // The root's frame leaves its remote parent's children
+                    // as it is detached.
+                    cx.discard_document(document.get(cx.gc));
                 }
                 // One that never had a document too.
                 if let Some(frame) = cx.frame(root.0) {
@@ -801,8 +797,11 @@ impl ScriptEngine for V8Engine {
             let name = init.replication.name.clone();
             let origin = crate::frames::replicated_origin(&init.replication);
             let window = state.dom.mutate(|cx| {
-                let window =
-                    cx.create_remote_window(init.token.0, name, dom::RemoteWindowParent::None);
+                let window = cx.create_remote_window(
+                    init.token.0,
+                    name,
+                    dom::RemoteWindowParent::Top(cx.page(init.page.0)),
+                );
                 cx.set_remote_window_origin(window, origin);
                 Persistent::new(cx.gc, window)
             });
@@ -2820,10 +2819,11 @@ impl V8Engine {
                     );
                 }
             }
-            // A local root under a parent in another process: its window is
-            // that parent's child, the new one in the old one's place (its
-            // `parent` and `top`, and the parent's `frames`, are its
-            // browsing context's, as its name is).
+            // A local root under a parent in another process: its frame is
+            // that parent's child from its first document on, where the
+            // remote frame it replaces was if there is one (its `parent`
+            // and `top`, and the parent's `frames`, are its browsing
+            // context's, as its name is).
             if is_root {
                 let parent = state
                     .frames
@@ -2832,25 +2832,19 @@ impl V8Engine {
                     .and_then(|parent| state.frames.remote(parent))
                     .map(|parent| parent.window.clone());
                 state.dom.mutate(|cx| {
-                    let Some(after) = cx.window_of(document.get(cx.gc)) else {
+                    let Some(root) = cx.frame(local_root.0) else {
                         return;
                     };
-                    let before = before_document
-                        .as_ref()
-                        .and_then(|before| cx.window_of(before.get(cx.gc)))
-                        .filter(|&before| cx.window_remote_parent(before).is_some());
                     if let Some(replaced) = &replaced {
-                        cx.replace_remote_window(replaced.get(cx.gc), after);
+                        cx.replace_remote_frame(replaced.get(cx.gc), root);
                         return;
                     }
-                    match (before, &parent) {
-                        (Some(before), _) => cx.move_window_remote_parent(before, after),
-                        (None, Some(parent)) => {
-                            let parent = parent.get(cx.gc);
-                            let last = cx.remote_window_children(parent).last().copied();
-                            cx.set_window_remote_parent(after, parent, last);
-                        }
-                        (None, None) => {}
+                    if let Some(parent) = &parent
+                        && cx.frame_parent(root).is_none()
+                    {
+                        let parent = parent.get(cx.gc);
+                        let last = cx.remote_window_children(parent).last().copied();
+                        cx.set_frame_remote_parent(root, parent, last);
                     }
                 });
             }

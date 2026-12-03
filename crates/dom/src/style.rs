@@ -442,14 +442,11 @@ pub struct ElementData {
     pub(crate) style_declaration: Member<CssStyleDeclaration>,
     /// An SVG element's `className`, once script asked for it.
     pub(crate) svg_class_name: Member<crate::SvgAnimatedString>,
-    /// An `<iframe>`'s frame, if its document is in this process
-    /// (`frame_tree`): where its content document is read from.
+    /// An `<iframe>`'s frame (`frame_tree`): where its content document
+    /// is read from, or, while its document is in another process, its
+    /// browsing context's window (`contentDocument` is null then, while
+    /// attribute changes and removal still tell the frame client).
     pub(crate) content_frame: Member<crate::frame_tree::Frame>,
-    /// An `<iframe>`'s browsing context's window, while its document is in
-    /// another process (`remote_window`; never with a `content_document`:
-    /// `contentDocument` is null, while attribute changes and removal still
-    /// tell the frame client).
-    pub(crate) remote_window: Member<crate::RemoteWindow>,
     /// A script element's external script waiting for its turn, if it
     /// waits for no parser (`script`).
     pub(crate) script: Member<crate::script::PendingScript>,
@@ -522,7 +519,6 @@ impl<'gc> Cx<'_, 'gc> {
                 style_declaration: None,
                 svg_class_name: None,
                 content_frame: None,
-                remote_window: None,
                 attr_nodes: None,
                 attribute_map: None,
                 inline_style: External::new(Cell::new(None)),

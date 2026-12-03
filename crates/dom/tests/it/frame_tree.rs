@@ -5,7 +5,7 @@
 //! are read through its frame; detaching takes a frame and those below it
 //! out, their documents discarded and of no page.
 
-use dom::{Cx, Dom, Frame, NodeRef, QualName, RemoteWindowParent};
+use dom::{Cx, Dom, DomWindow, Frame, NodeRef, QualName, RemoteWindowParent};
 use elise::Gc;
 
 /// A document with a window and a `<body>`, shown by `frame` if there is
@@ -33,6 +33,20 @@ fn child<'gc>(
     cx.append_child(body, iframe).unwrap();
     let frame = cx.create_child_frame(iframe);
     (iframe, frame, shown(cx, Some(frame)))
+}
+
+/// A remote window under the remote `parent`, after `previous`.
+fn remote_child<'gc>(
+    cx: &Cx<'_, 'gc>,
+    token: u8,
+    parent: Gc<'gc, dom::RemoteWindow>,
+    previous: Option<DomWindow<'gc>>,
+) -> Gc<'gc, dom::RemoteWindow> {
+    cx.create_remote_window(
+        [token; 16],
+        String::new(),
+        RemoteWindowParent::Remote { parent, previous },
+    )
 }
 
 fn ids<'gc>(cx: &Cx<'_, 'gc>, frames: &[Gc<'gc, Frame>]) -> Vec<u64> {
@@ -271,34 +285,219 @@ fn an_iframe_given_another_frame_keeps_it_as_the_old_one_goes() {
 }
 
 #[test]
-fn an_iframe_whose_document_goes_to_another_process_loses_its_frame() {
+fn an_iframe_whose_document_goes_to_another_process_has_a_remote_frame() {
     let mut dom = Dom::new();
     dom.mutate(|cx| {
-        let root = cx.create_frame(None);
+        let page = cx.create_page(None, false, false);
+        let root = cx.create_frame(Some(page));
         let body = shown(cx, Some(root));
         let (iframe, frame, frame_body) = child(cx, body);
-        let (inner_iframe, _, _) = child(cx, frame_body);
+        let (inner_iframe, inner, _) = child(cx, frame_body);
         let inner_remote = cx.create_remote_window(
             [2; 16],
             String::new(),
             RemoteWindowParent::Owner(inner_iframe),
         );
-        cx.set_remote_window(inner_iframe, Some(inner_remote));
-        assert!(cx.content_frame(inner_iframe).is_none() && cx.is_remote_frame(inner_iframe));
+        // The frame that showed its document here is gone; a remote one
+        // is its frame, in the tree, with a number and no document.
+        assert!(cx.frame_detached(inner) && cx.is_remote_frame(inner_iframe));
+        let inner_frame = cx.content_frame(inner_iframe).unwrap();
+        assert!(cx.frame_is_remote(inner_frame) && !cx.frame_is_remote(frame));
+        assert!(cx.frame_document(inner_frame).is_none());
+        assert!(cx.content_document(inner_iframe).is_none());
+        assert!(Gc::ptr_eq(
+            cx.frame_remote_window(inner_frame).unwrap(),
+            inner_remote
+        ));
+        assert!(Gc::ptr_eq(
+            cx.frame_of_window(inner_remote.into()).unwrap(),
+            inner_frame
+        ));
+        assert!(Gc::ptr_eq(cx.frame_parent(inner_frame).unwrap(), frame));
+        assert!(Gc::ptr_eq(cx.frame_page(inner_frame).unwrap(), page));
+        assert!(Gc::ptr_eq(
+            cx.frame(cx.frame_id(inner_frame)).unwrap(),
+            inner_frame
+        ));
+        assert!(cx.frame_remote_window(frame).is_none());
+        // One made for an iframe is loading until the browser says.
+        assert!(cx.remote_window_loading(inner_remote));
+        cx.set_remote_window_loading(inner_remote, false);
+        assert!(!cx.remote_window_loading(inner_remote));
 
         let remote =
             cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Owner(iframe));
-        cx.set_remote_window(iframe, Some(remote));
-        assert!(cx.frame_detached(frame) && cx.content_frame(iframe).is_none());
-        assert!(cx.is_discarded(cx.document_of(frame_body)));
-        // The remote window in the document that went is detached with it.
-        assert!(cx.remote_window_detached(inner_remote));
+        assert!(cx.frame_detached(frame) && cx.is_discarded(cx.document_of(frame_body)));
+        // The remote frame in the document that went is detached with it:
+        // its window has no browsing context.
+        assert!(cx.frame_detached(inner_frame) && cx.remote_window_detached(inner_remote));
+        assert!(cx.frame_remote_window(inner_frame).is_none());
+        assert!(cx.frame_of_window(inner_remote.into()).is_none());
         assert!(!cx.remote_window_detached(remote));
+        let remote_frame = cx.content_frame(iframe).unwrap();
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[remote_frame]));
 
-        // And back: a frame here again, no longer remote.
+        // And back: a frame here again, the remote one gone.
         let back = cx.create_child_frame(iframe);
         cx.set_frame_document(back, cx.create_document(true));
-        assert!(!cx.is_remote_frame(iframe));
+        assert!(!cx.is_remote_frame(iframe) && cx.remote_window_detached(remote));
+        assert!(cx.frame_detached(remote_frame));
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[back]));
+    });
+}
+
+/// A local root under a remote parent: its frame is that one's child, in
+/// the browser's order; it is the root of its own part of the tree, and
+/// stays as its parent goes.
+#[test]
+fn a_local_root_is_its_remote_parents_child() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, false, false);
+        let top =
+            cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(Some(page)));
+        let top_frame = cx.frame_of_window(top.into()).unwrap();
+        assert!(cx.frame_parent(top_frame).is_none());
+        assert!(Gc::ptr_eq(cx.frame_page(top_frame).unwrap(), page));
+        let sibling = cx.create_remote_window(
+            [2; 16],
+            String::new(),
+            RemoteWindowParent::Remote {
+                parent: top,
+                previous: None,
+            },
+        );
+        let sibling_frame = cx.frame_of_window(sibling.into()).unwrap();
+        assert!(Gc::ptr_eq(cx.frame_page(sibling_frame).unwrap(), page));
+
+        let root = cx.create_frame(Some(page));
+        let body = shown(cx, Some(root));
+        let window = cx.window_of(cx.document_of(body)).unwrap();
+        assert!(cx.window_remote_parent(window).is_none());
+        cx.set_frame_remote_parent(root, top, Some(sibling.into()));
+        assert_eq!(
+            ids(cx, &cx.frame_children(top_frame)),
+            ids(cx, &[sibling_frame, root])
+        );
+        assert!(Gc::ptr_eq(cx.window_remote_parent(window).unwrap(), top));
+        assert!(Gc::ptr_eq(cx.frame_of_window(window.into()).unwrap(), root));
+        // Its own local root, and its frames'.
+        let (_, inner, _) = child(cx, body);
+        assert!(Gc::ptr_eq(cx.frame_local_root(inner), root));
+        assert!(Gc::ptr_eq(cx.frame_local_root(root), root));
+        // Moved first: there once.
+        cx.set_frame_remote_parent(root, top, None);
+        assert_eq!(
+            ids(cx, &cx.frame_children(top_frame)),
+            ids(cx, &[root, sibling_frame])
+        );
+
+        // Its parent gone: the remote frames below go, it stays, alone.
+        assert_eq!(
+            cx.detach_frame(top_frame),
+            ids(cx, &[top_frame, sibling_frame])
+        );
+        assert!(!cx.frame_detached(root) && !cx.frame_detached(inner));
+        assert!(cx.frame_parent(root).is_none() && cx.window_remote_parent(window).is_none());
+        assert!(!cx.is_discarded(cx.document_of(body)));
+        // A parent that is gone takes no child.
+        cx.set_frame_remote_parent(root, top, None);
+        assert!(cx.frame_parent(root).is_none());
+    });
+}
+
+/// A local root's frame takes the place of the remote frame it replaces
+/// (its document came to this process), the frames below that one gone.
+#[test]
+fn a_local_root_replaces_a_remote_frame_in_its_place() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let top = cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(None));
+        let top_frame = cx.frame_of_window(top.into()).unwrap();
+        let a = remote_child(cx, 2, top, None);
+        let b = remote_child(cx, 3, top, Some(a.into()));
+        let c = remote_child(cx, 4, top, Some(b.into()));
+        let below = remote_child(cx, 5, b, None);
+        let [a_frame, b_frame, c_frame, below_frame] =
+            [a, b, c, below].map(|window| cx.frame_of_window(window.into()).unwrap());
+
+        let root = cx.create_frame(None);
+        shown(cx, Some(root));
+        assert_eq!(
+            cx.replace_remote_frame(b, root),
+            ids(cx, &[b_frame, below_frame])
+        );
+        assert_eq!(
+            ids(cx, &cx.frame_children(top_frame)),
+            ids(cx, &[a_frame, root, c_frame])
+        );
+        assert!(cx.remote_window_detached(b) && cx.remote_window_detached(below));
+        assert!(cx.frame_children(root).is_empty());
+        // One gone already: nothing.
+        assert!(cx.replace_remote_frame(b, root).is_empty());
+        // The first of its parent's.
+        let first = cx.create_frame(None);
+        cx.replace_remote_frame(a, first);
+        assert_eq!(
+            ids(cx, &cx.frame_children(top_frame)),
+            ids(cx, &[first, root, c_frame])
+        );
+
+        // One put between two knows both: the one after it gone, it is
+        // still there.
+        let between = remote_child(cx, 6, top, Some(c.into()));
+        let last = remote_child(cx, 7, top, Some(c.into()));
+        let [between_frame, last_frame] =
+            [between, last].map(|window| cx.frame_of_window(window.into()).unwrap());
+        assert_eq!(
+            ids(cx, &cx.frame_children(top_frame)),
+            ids(cx, &[first, root, c_frame, last_frame, between_frame])
+        );
+        cx.detach_frame(between_frame);
+        assert_eq!(
+            ids(cx, &cx.frame_children(top_frame)),
+            ids(cx, &[first, root, c_frame, last_frame])
+        );
+        // One told to follow a child of another parent goes last.
+        let other = cx.create_remote_window([8; 16], String::new(), RemoteWindowParent::Top(None));
+        let elsewhere = remote_child(cx, 9, other, None);
+        let stray = remote_child(cx, 10, top, Some(elsewhere.into()));
+        let after_stray = remote_child(cx, 11, top, Some(elsewhere.into()));
+        let tail: Vec<u64> = cx
+            .frame_children(top_frame)
+            .iter()
+            .rev()
+            .take(2)
+            .map(|&f| cx.frame_id(f))
+            .collect();
+        assert_eq!(
+            tail,
+            ids(
+                cx,
+                &[after_stray, stray].map(|w| cx.frame_of_window(w.into()).unwrap())
+            )
+        );
+    });
+}
+
+/// A remote window whose frame is gone has no opener: it has no browsing
+/// context.
+#[test]
+fn a_remote_window_without_its_frame_has_no_opener() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let top = || cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(None));
+        let opener = top();
+        let local = cx.window_of(cx.document_of(shown(cx, None))).unwrap();
+        let (by_local, by_remote) = (top(), top());
+        cx.set_remote_window_opener(by_local, Some(local.into()));
+        cx.set_remote_window_opener(by_remote, Some(opener.into()));
+        assert!(cx.remote_window_opener(by_local).is_some());
+        assert!(cx.remote_window_opener(by_remote).is_some());
+        cx.detach_remote_window(by_local);
+        cx.detach_remote_window(by_remote);
+        assert!(cx.remote_window_opener(by_local).is_none());
+        assert!(cx.remote_window_opener(by_remote).is_none());
     });
 }
 

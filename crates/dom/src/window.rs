@@ -81,10 +81,6 @@ pub struct Window {
     /// Its opener, if that is a window of another process (then `opener`
     /// is none: it has one or the other).
     remote_opener: Member<crate::RemoteWindow>,
-    /// The remote window its browsing context is the child of, for a local
-    /// root under a parent in another process (`remote_window`); the engine
-    /// moves it on as it navigates.
-    pub(crate) remote_parent: Member<crate::RemoteWindow>,
     /// Its browsing context's name (`window.name`, HTML's navigable's
     /// target name): an iframe's `name` as it was made, a new window's as
     /// `window.open` named it, or what script set; the engine moves it on
@@ -358,7 +354,6 @@ impl<'gc> Cx<'_, 'gc> {
                 last_activation: Cell::new(f64::INFINITY),
                 opener: None,
                 remote_opener: None,
-                remote_parent: None,
                 name: LocalExternal::new(Cell::new(String::new())),
                 opened_by_script: Cell::new(false),
                 closing: Cell::new(false),

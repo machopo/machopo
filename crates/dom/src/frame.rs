@@ -883,22 +883,11 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `document` discarded: no longer fully active. The frames of its
-    /// `<iframe>`s are the caller's to detach (`detach_frame` does both);
-    /// the windows of those whose documents are in another process go
-    /// with it (they have no frame object to detach).
+    /// `<iframe>`s are the caller's to detach (`detach_frame` does both).
     pub(crate) fn discard_one_document(&self, document: NodeRef<'gc>) {
         self.changes.discarded_documents.set(true);
         self.ensure_document_data(document).discarded.set(true);
         self.release_document_images(document);
-        if !self.has_seen_iframes() {
-            return;
-        }
-        self.for_each_shadow_including_inclusive_descendant(document, |node, _| {
-            if let Some(remote) = self.remote_window(node) {
-                // Its browsing context goes with its container's.
-                self.detach_remote_window(remote);
-            }
-        });
     }
 
     /// Whether a document was ever discarded (`is_discarded`).

@@ -208,7 +208,7 @@ pub use performance::{
 };
 pub use range::{BoundaryPoint, Range};
 pub use reactions::{Callback, CallbackArgs, CeReactionsScope, Reaction, ReactionRef};
-pub use remote_window::{ChildWindow, DomWindow, RemoteWindow, RemoteWindowParent};
+pub use remote_window::{DomWindow, RemoteWindow, RemoteWindowParent};
 pub use resize::{
     BoxSize, ResizeObservationState, ResizeObserver, ResizeObserverBox, ResizeObserverEntry,
     ResizeObserverEntryValues, ResizeObserverSize,
