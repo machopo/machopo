@@ -1,10 +1,17 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use gfx::{Color, PointF, RectF, Size};
 use protocol::viz::LocalSurfaceId;
 
 use crate::layer_tree_host_impl::CommitState;
 use crate::{Layer, PictureLayer, PropertyTrees, ScrollNode, ScrollOffsets};
+
+/// Default `BeginImplFrame` commit deadline when
+/// `wait_for_all_pipeline_stages_before_draw` is `false` (cc's `Scheduler`
+/// `REGULAR` deadline mode): gives a responsive main thread 8 ms to commit or
+/// abort on the same `BeginFrame` while compositor scrolls preempt immediately.
+pub const DEFAULT_BEGIN_IMPL_FRAME_DEADLINE: Duration = Duration::from_millis(8);
 
 /// `cc::LayerTreeSettings` (the knobs we have so far).
 #[derive(Clone)]
@@ -14,10 +21,17 @@ pub struct LayerTreeSettings {
     /// A threaded host draws a `BeginFrame` only once the main frame it
     /// started has committed, so each frame has the main thread's update
     /// (headless and web tests, whose output must come out the same every
-    /// run). Off, it draws the active tree right away and the main frame's
-    /// commit at the next `BeginFrame`: a busy main thread doesn't stop the
-    /// compositor drawing what it scrolls (the window). On by default.
+    /// run). Off, it draws the active tree right away (or after
+    /// `begin_impl_frame_deadline`, if set) so a busy main thread doesn't stop
+    /// the compositor drawing what it scrolls (the window). On by default.
     pub wait_for_all_pipeline_stages_before_draw: bool,
+    /// Maximum time a threaded host with
+    /// `wait_for_all_pipeline_stages_before_draw == false` waits in `REGULAR`
+    /// deadline mode for a newly started `BeginMainFrame` to commit or abort
+    /// before drawing the active tree / answering `DidNotProduceFrame`.
+    /// `None` answers immediately without waiting; ignored when
+    /// `wait_for_all_pipeline_stages_before_draw` is `true`.
+    pub begin_impl_frame_deadline: Option<Duration>,
     /// The compositor's shared images, made by messages to Viz (cc's
     /// `RasterContextProvider` and its `SharedImageInterface`): a tile is
     /// drawn into a buffer of their pool and goes to Viz as it is, keeping
@@ -52,6 +66,7 @@ impl std::fmt::Debug for LayerTreeSettings {
                 "wait_for_all_pipeline_stages_before_draw",
                 &self.wait_for_all_pipeline_stages_before_draw,
             )
+            .field("begin_impl_frame_deadline", &self.begin_impl_frame_deadline)
             .field("shared_images", &self.shared_images.is_some())
             .field("num_raster_threads", &self.num_raster_threads)
             .field("raster_pool", &self.raster_pool.is_some())
@@ -65,6 +80,7 @@ impl Default for LayerTreeSettings {
         Self {
             default_tile_size: 256,
             wait_for_all_pipeline_stages_before_draw: true,
+            begin_impl_frame_deadline: None,
             shared_images: None,
             num_raster_threads: 1,
             raster_pool: None,

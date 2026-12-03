@@ -324,6 +324,17 @@ struct CompositorFlags {
     tile_memory_limit: Option<u64>,
 }
 
+/// Returns the `BeginImplFrame` commit deadline for a local root's threaded
+/// compositor: `None` when waiting indefinitely for all pipeline stages
+/// (headless / web tests), or `DEFAULT_BEGIN_IMPL_FRAME_DEADLINE` in window
+/// mode so responsive main threads commit on the same `BeginFrame`.
+fn begin_impl_frame_deadline_for(
+    wait_for_all_pipeline_stages_before_draw: bool,
+) -> Option<std::time::Duration> {
+    (!wait_for_all_pipeline_stages_before_draw)
+        .then_some(compositor::DEFAULT_BEGIN_IMPL_FRAME_DEADLINE)
+}
+
 /// The session history's new entries the renderer made itself and told
 /// the browser of (`DidCommitSameDocumentNavigation` neither `replace` nor
 /// a traversal: `pushState`, a fragment's navigation), counted so that a
@@ -1429,13 +1440,15 @@ impl RenderThread {
                 let defaults = LayerTreeSettings::default();
                 let to_main = self.thread.scheduler.clone();
                 let posted_input = pending_input.clone();
+                let wait = self
+                    .thread
+                    .compositor_flags
+                    .wait_for_all_pipeline_stages_before_draw;
                 let layer_tree_host = LayerTreeHost::new_threaded(
                     local_root,
                     LayerTreeSettings {
-                        wait_for_all_pipeline_stages_before_draw: self
-                            .thread
-                            .compositor_flags
-                            .wait_for_all_pipeline_stages_before_draw,
+                        wait_for_all_pipeline_stages_before_draw: wait,
+                        begin_impl_frame_deadline: begin_impl_frame_deadline_for(wait),
                         shared_images,
                         num_raster_threads: self
                             .thread
@@ -4753,6 +4766,15 @@ mod tests {
         assert_eq!(
             gutter_color_for(false, Some(Color::rgba(0, 0, 255, 128))),
             Color::rgba(0, 0, 255, 128)
+        );
+    }
+
+    #[test]
+    fn begin_impl_frame_deadline_enabled_only_when_not_waiting_for_all_stages() {
+        assert_eq!(begin_impl_frame_deadline_for(true), None);
+        assert_eq!(
+            begin_impl_frame_deadline_for(false),
+            Some(compositor::DEFAULT_BEGIN_IMPL_FRAME_DEADLINE)
         );
     }
 }

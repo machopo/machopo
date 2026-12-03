@@ -5,8 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use gfx::PointF;
 use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, send_over, to_renderer};
@@ -195,7 +196,40 @@ impl CompositorRunner {
         // silently dropped rather than buffered in `early`.
         let mut retired: HashSet<LocalFrameToken> = HashSet::new();
 
-        while let Ok(task) = self.rx.recv() {
+        loop {
+            // Fire any commit deadline that already elapsed (e.g. while
+            // draining a burst of tasks for another local root in this process).
+            if proxies.values().any(|p| p.commit_deadline().is_some()) {
+                let now = Instant::now();
+                for proxy in proxies.values_mut() {
+                    if proxy.commit_deadline().is_some_and(|d| d <= now) {
+                        proxy.on_begin_frame_deadline();
+                    }
+                }
+            }
+            let next_deadline = proxies
+                .values()
+                .filter_map(ProxyImpl::commit_deadline)
+                .min();
+            let task = match next_deadline {
+                Some(deadline) => match self.rx.recv_deadline(deadline) {
+                    Ok(task) => task,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let now = Instant::now().max(deadline);
+                        for proxy in proxies.values_mut() {
+                            if proxy.commit_deadline().is_some_and(|d| d <= now) {
+                                proxy.on_begin_frame_deadline();
+                            }
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match self.rx.recv() {
+                    Ok(task) => task,
+                    Err(_) => break,
+                },
+            };
             match task {
                 CompositorTask::Initialize(token, impl_side) => {
                     debug_assert!(
@@ -1035,6 +1069,104 @@ mod tests {
 
         drop(host_a);
         drop(host_b);
+        assert!(handle.shutdown());
+    }
+
+    #[test]
+    fn compositor_runner_fires_commit_deadline_and_draws_fast_commit_same_frame() {
+        let (viz_slow_tx, viz_slow) = unbounded();
+        let (viz_fast_tx, viz_fast) = unbounded();
+        let (main_slow_tx, main_slow) = unbounded();
+        let (main_fast_tx, main_fast) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+
+        let root_slow = token(40);
+        let root_fast = token(41);
+        let settings = LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: false,
+            begin_impl_frame_deadline: Some(Duration::from_millis(15)),
+            ..LayerTreeSettings::default()
+        };
+        let mut host_slow = LayerTreeHost::new_threaded(
+            root_slow,
+            settings.clone(),
+            Box::new(ChannelSink(viz_slow_tx)),
+            &handle,
+            move |task| main_slow_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+        let mut host_fast = LayerTreeHost::new_threaded(
+            root_fast,
+            settings,
+            Box::new(ChannelSink(viz_fast_tx)),
+            &handle,
+            move |task| main_fast_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+
+        host_slow.set_viewport_rect_and_scale(Size::new(64, 64), 1.0, LocalSurfaceId::default());
+        host_slow.set_root_layer(two_tone_layer(64.0, 64.0));
+        host_slow.set_needs_begin_main_frame(true);
+        assert_eq!(
+            viz_slow.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+
+        // 1. Slow local root never commits: CompositorRunner's recv_deadline
+        //    fires automatically and answers DidNotProduceFrame.
+        viz_sender
+            .send(
+                Some(root_slow),
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 1,
+                    frame_time: 0.0,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            main_slow.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        assert_eq!(
+            viz_slow.recv_timeout(TIMEOUT),
+            Ok(ToViz::DidNotProduceFrame),
+            "slow local root must time out via CompositorRunner deadline"
+        );
+
+        // 2. Fast local root commits right away: drawn on the SAME BeginFrame
+        //    with zero DidNotProduceFrame beforehand.
+        host_fast.set_viewport_rect_and_scale(Size::new(64, 64), 1.0, LocalSurfaceId::default());
+        host_fast.set_root_layer(two_tone_layer(64.0, 64.0));
+        host_fast.set_needs_begin_main_frame(true);
+        assert_eq!(
+            viz_fast.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        viz_sender
+            .send(
+                Some(root_fast),
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 2,
+                    frame_time: 16.0,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            main_fast.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        host_fast.commit(Vec::new());
+        assert!(
+            matches!(viz_fast.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))),
+            "fast local root must submit on the same BeginFrame within commit deadline"
+        );
+
+        // Finish root_slow's in-flight main frame cleanly before shutdown.
+        host_slow.commit(Vec::new());
+        drop(host_slow);
+        drop(host_fast);
         assert!(handle.shutdown());
     }
 }

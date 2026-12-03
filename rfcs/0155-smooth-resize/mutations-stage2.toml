@@ -1,0 +1,162 @@
+# Stage 2 mutation test specification (ProxyImpl BeginImplFrame commit deadline,
+# scroll/hide/context-lost preemption, CompositorRunner deadline loop, and renderer wiring).
+timeout = 180
+
+[[mutant]]
+name = "compositor: begin_frame_at ignores begin_impl_frame_deadline"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_draws_fast_commit_and_abort_on_same_begin_frame"]
+from = '''        } else if starts_main_frame
+            && !self.needs_redraw
+            && let Some(deadline) = self.begin_impl_frame_deadline
+        {'''
+to = '''        } else if false
+            && starts_main_frame
+            && !self.needs_redraw
+            && let Some(deadline) = self.begin_impl_frame_deadline
+        {'''
+
+[[mutant]]
+name = "compositor: begin_frame_at enters REGULAR wait even when needs_redraw is already true"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_timeout_answers_once_and_pipelines_subsequent_frames"]
+from = '''        } else if starts_main_frame
+            && !self.needs_redraw
+            && let Some(deadline) = self.begin_impl_frame_deadline'''
+to = '''        } else if starts_main_frame
+            && let Some(deadline) = self.begin_impl_frame_deadline'''
+
+[[mutant]]
+name = "compositor: on_begin_frame_deadline fails to finish_begin_frame on timeout"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_timeout_answers_once_and_pipelines_subsequent_frames"]
+from = '''    pub(crate) fn on_begin_frame_deadline(&mut self) {
+        if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
+            self.update_needs_begin_frame();
+        }
+    }'''
+to = '''    pub(crate) fn on_begin_frame_deadline(&mut self) {
+        let _ = self.commit_deadline.take();
+    }'''
+
+[[mutant]]
+name = "compositor: did_scroll fails to preempt active REGULAR commit deadline"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_preempted_by_scroll_hide_and_context_lost"]
+from = '''    fn did_scroll(&mut self) {
+        self.needs_redraw = true;
+        if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
+        }
+        self.update_needs_begin_frame();
+    }'''
+to = '''    fn did_scroll(&mut self) {
+        self.needs_redraw = true;
+        self.update_needs_begin_frame();
+    }'''
+
+[[mutant]]
+name = "compositor: handle_input_event calls did_scroll before queueing InputEventAck swap promise"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_preempted_by_scroll_hide_and_context_lost"]
+from = '''                self.host_impl
+                    .queue_swap_promise(SwapPromise::input_ack(move |frame_token| {
+                        let _ = to_browser.send(RendererHostMsg::InputEventAck {
+                            frame_token,
+                            wheel_outcome,
+                            key_scroll: None,
+                        });
+                    }));
+                self.break_input_acks_if_hidden();
+                self.did_scroll();'''
+to = '''                self.did_scroll();
+                self.host_impl
+                    .queue_swap_promise(SwapPromise::input_ack(move |frame_token| {
+                        let _ = to_browser.send(RendererHostMsg::InputEventAck {
+                            frame_token,
+                            wheel_outcome,
+                            key_scroll: None,
+                        });
+                    }));
+                self.break_input_acks_if_hidden();'''
+
+[[mutant]]
+name = "compositor: set_visible(false) fails to preempt active REGULAR commit deadline"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_preempted_by_scroll_hide_and_context_lost"]
+from = '''        if visible {
+            self.needs_redraw = true;
+        } else if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
+        }'''
+to = '''        if visible {
+            self.needs_redraw = true;
+        }'''
+
+[[mutant]]
+name = "compositor: did_lose_layer_tree_frame_sink fails to preempt active REGULAR commit deadline"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_preempted_by_scroll_hide_and_context_lost"]
+from = '''    pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
+        self.host_impl.did_lose_layer_tree_frame_sink();
+        self.needs_redraw = true;
+        if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
+        }
+        self.update_needs_begin_frame();
+    }'''
+to = '''    pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
+        self.host_impl.did_lose_layer_tree_frame_sink();
+        self.needs_redraw = true;
+        self.update_needs_begin_frame();
+    }'''
+
+[[mutant]]
+name = "compositor: finish_begin_frame fails to clear commit_deadline on early commit or abort"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "commit_deadline_draws_fast_commit_and_abort_on_same_begin_frame"]
+from = '''    fn finish_begin_frame(&mut self) {
+        self.commit_deadline = None;
+        if std::mem::take(&mut self.begin_frame_pending) {'''
+to = '''    fn finish_begin_frame(&mut self) {
+        if std::mem::take(&mut self.begin_frame_pending) {'''
+
+[[mutant]]
+name = "compositor: wait_for_all_pipeline_stages_before_draw arms commit_deadline instead of waiting indefinitely"
+file = "crates/compositor/src/proxy_impl.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "wait_for_all_pipeline_stages_ignores_commit_deadline"]
+from = '''        if starts_main_frame && self.wait_for_all_pipeline_stages_before_draw {
+            self.begin_frame_pending = true;
+            self.commit_deadline = None;
+        } else if starts_main_frame'''
+to = '''        if false && starts_main_frame && self.wait_for_all_pipeline_stages_before_draw {
+            self.begin_frame_pending = true;
+            self.commit_deadline = None;
+        } else if starts_main_frame'''
+
+[[mutant]]
+name = "compositor: CompositorRunner ignores next_deadline and blocks forever"
+file = "crates/compositor/src/proxy_main.rs"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "compositor_runner_fires_commit_deadline_and_draws_fast_commit_same_frame"]
+from = '''            let next_deadline = proxies
+                .values()
+                .filter_map(ProxyImpl::commit_deadline)
+                .min();'''
+to = '''            let next_deadline: Option<Instant> = None;'''
+
+[[mutant]]
+name = "renderer: begin_impl_frame_deadline_for returns None in window mode"
+file = "crates/renderer/src/render_thread.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "begin_impl_frame_deadline_enabled_only_when_not_waiting_for_all_stages"]
+from = '''fn begin_impl_frame_deadline_for(
+    wait_for_all_pipeline_stages_before_draw: bool,
+) -> Option<std::time::Duration> {
+    (!wait_for_all_pipeline_stages_before_draw)
+        .then_some(compositor::DEFAULT_BEGIN_IMPL_FRAME_DEADLINE)
+}'''
+to = '''fn begin_impl_frame_deadline_for(
+    _wait_for_all_pipeline_stages_before_draw: bool,
+) -> Option<std::time::Duration> {
+    None
+}'''

@@ -52,7 +52,9 @@ mod synced_scroll_offset;
 
 pub use frame_sink::LayerTreeFrameSink;
 pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer, TextureLayer};
-pub use layer_tree_host::{DocumentId, LayerTreeHost, LayerTreeSettings};
+pub use layer_tree_host::{
+    DEFAULT_BEGIN_IMPL_FRAME_DEADLINE, DocumentId, LayerTreeHost, LayerTreeSettings,
+};
 pub use layer_tree_host_impl::{LayerTreeHostImpl, RasterPool};
 pub use property_trees::{
     AttributedFrame, AttributionRect, AttributionSpace, ClipNode, ClipNodeId, EffectNode,

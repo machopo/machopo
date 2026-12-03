@@ -90,7 +90,7 @@
 
 主要檔案：`crates/compositor/src/layer_tree_host.rs`、`crates/compositor/src/proxy_impl.rs`、`crates/compositor/src/proxy_main.rs`、`crates/shell/src/browser_window.rs`。
 
-- **動態模式 Commit Deadline（2026-12-03 的看法：3A）**：
+- **動態模式 Commit Deadline（已決定的事項第 3 條：`3A`）**：
   - `LayerTreeSettings` 新增 `begin_impl_frame_deadline: Option<Duration>`（`headless` 維持 `wait_for_all_pipeline_stages_before_draw: true`；視窗與 windowless 設為 `Some(Duration::from_millis(8))`）。
   - `ProxyImpl::begin_frame` 在 `starts_main_frame && !wait_for_all_pipeline_stages_before_draw` 時：
     - 若 `self.needs_redraw` 已為真（代表 compositor 端剛捲動或已有待畫內容）或無設定 deadline：採 `IMMEDIATE`，立即 `draw_or_answer()`。
@@ -176,14 +176,16 @@
    - 選什麼：擴充既有 `BeginFrameObserver::on_frame_token` 與 `ContentsEvent::FrameTokenChanged` 一併帶回 `ActivatedSurface.local_surface_id`；互動 resize 在主分頁 `>= pending_lsid` 激活前只更新 `desired_visual_properties`、不推進序號；解除當下若仍有未送目標則主動請求下拍 UI `BeginFrame` 保證尾幀收斂；每拍遞減 6 幀安全逾時，並於 `RendererGone`／`replace_renderer`／`set_visible(false)`／自動化立即 `resize` 時清空；背壓期間若 web view `bounds` 變更則維持 `deadline_in_frames = Some(4)` 避免提早打斷 Viz 同步，純 Chrome 重繪維持 `None`。
    - 不選什麼：不選 Viz submission 提早解除（`2A-2`，內嵌 OOPIF 時可能過早推 `N+1` 餓死 OOPIF 同步），不選新增 Renderer → Browser `VisualPropertiesAck` IPC（`2B`，成本高且無法反映 Viz 實際激活）。
    - 理由：零新 IPC、與無 OOPIF 情境的 submission 同時刻觸發、保護 OOPIF 同步、具備完整防卡死安全網，並對齊 Chromium `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation`。
+3. **決定 3（第 2 段）：選 `3A`——`ProxyImpl` 採動態 `IMMEDIATE` / `REGULAR`（預設 8 ms）commit deadline 並支援 compositor 捲動搶佔**（2026-12-03，使用者決定）。
+   - 選什麼：`LayerTreeSettings` 新增 `begin_impl_frame_deadline: Option<Duration>`（`Default` 為 `None`，`render_thread` 在 `wait_for_all_pipeline_stages_before_draw == false` 時啟用 `DEFAULT_BEGIN_IMPL_FRAME_DEADLINE = 8 ms`）；`ProxyImpl::begin_frame_at` 僅在 `starts_main_frame && !needs_redraw` 時進入 `REGULAR` 等待，commit／abort 提前到達即同拍 `draw_and_submit()`，等待中遇 compositor 捲動／隱藏／GPU 遺失立刻升級 `IMMEDIATE` 提前回答，超時後留著 `main_frame_in_flight = true` 避免後續幀重等；`CompositorRunner::run` 以多 `ProxyImpl` 最早 deadline 做 `recv_deadline` 並在任務後補查已到期 deadline。
+   - 不選什麼：不選一律等固定 deadline（`3B`，慢頁面捲動在 Windows 15.6 ms timer 粒度下會掉幀），不選完整 `CompositorTimingHistory` 歷史估算器（`3C`，複雜度高且現階段無必要）。
+   - 理由：兼顧快頁面 resize／rAF 省一拍（~16.7 ms）與慢頁面捲動 60 FPS 零退步，純狀態機可決定性單元測試且直接對齊 Chromium `cc::Scheduler`。
 
 ## 待決定
 
-第 1 段已無待決定事項；第 2、3 段的細項留待各自開工前確認：
+第 1、2 段已無待決定事項；第 3 段的細項留待開工前實測確認：
 
-1. **決定 3（第 2 段，`ProxyImpl` commit deadline 策略與預設值）**：第 2 段開始前確認 `3A`（動態 `IMMEDIATE`／`REGULAR`＋捲動搶佔，預設 8 ms）vs `3B`／`3C`。
-   - 2026-12-03 的看法：`3A`。
-2. **決定 4（第 3 段，Windows `DxgiFromVisual` 與 `WS_EX_NOREDIRECTIONBITMAP`）**：第 3 段開始前在 Windows 11 實測 `4A`（開／關 `with_no_redirection_bitmap(true)`、WARP、device lost 與 `--window` 截圖）後定案。
+1. **決定 4（第 3 段，Windows `DxgiFromVisual` 與 `WS_EX_NOREDIRECTIONBITMAP`）**：第 3 段開始前在 Windows 11 實測 `4A`（開／關 `with_no_redirection_bitmap(true)`、WARP、device lost 與 `--window` 截圖）後定案。
    - 2026-12-03 的看法：`4A`。
 
 ## 之後的可能

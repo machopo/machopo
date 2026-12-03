@@ -1,6 +1,8 @@
 //! `cc::ProxyImpl`, with the part of `cc::Scheduler` machopo has so far: the impl
 //! side of a threaded `LayerTreeHost`, which lives on the compositor thread.
 
+use std::time::{Duration, Instant};
+
 use gfx::PointF;
 use protocol::input::InputEvent;
 use protocol::viz::BeginFrameArgs;
@@ -112,10 +114,13 @@ pub(crate) type PostToMainThread = Box<dyn FnMut(ToMainThread) + Send>;
 /// decides what each of Viz's `BeginFrame`s does.
 ///
 /// With `wait_for_all_pipeline_stages_before_draw` (cc's setting) it waits
-/// for the main thread: a `BeginFrame` that starts a main frame is answered
-/// once the main frame's commit, or its abort, comes back, with the frame
-/// drawn from it. Without, it answers every `BeginFrame` at once from the
-/// active tree, and a commit is drawn at the next. Raster runs inline, so a
+/// indefinitely for the main thread: a `BeginFrame` that starts a main frame is
+/// answered once the main frame's commit, or its abort, comes back, with the
+/// frame drawn from it. Without it, when `begin_impl_frame_deadline` is set and
+/// nothing is already waiting to redraw, it waits up to that short deadline in
+/// `REGULAR` mode (preempted immediately by compositor scrolls, hide, or
+/// context loss) so fast main frames commit on the same `BeginFrame` while slow
+/// main threads still leave scrolling unblocked. Raster runs inline, so a
 /// commit is activated as soon as it arrives.
 ///
 /// Plain methods, no thread: the compositor thread calls one for each task,
@@ -136,9 +141,17 @@ pub(crate) struct ProxyImpl {
     /// The `BeginFrame` that started the main frame in flight is still
     /// unanswered; Viz sends no other until it is.
     begin_frame_pending: bool,
-    /// Whether a `BeginFrame` that starts a main frame waits for its commit
-    /// before drawing (`LayerTreeSettings`).
+    /// Whether a `BeginFrame` that starts a main frame waits indefinitely for
+    /// its commit before drawing (`LayerTreeSettings`).
     wait_for_all_pipeline_stages_before_draw: bool,
+    /// Optional short commit deadline when
+    /// `wait_for_all_pipeline_stages_before_draw` is `false` (cc's
+    /// `BeginImplFrameDeadlineMode::REGULAR`).
+    begin_impl_frame_deadline: Option<Duration>,
+    /// Active deadline for the currently pending `BeginFrame`, when waiting in
+    /// `REGULAR` mode. Always `None` when `!begin_frame_pending` or when
+    /// `wait_for_all_pipeline_stages_before_draw` is `true`.
+    commit_deadline: Option<Instant>,
     /// Something was activated, or scrolled, since the last draw.
     needs_redraw: bool,
     /// What the frame sink last told Viz (`SetNeedsBeginFrame`).
@@ -160,6 +173,8 @@ impl ProxyImpl {
         Self {
             wait_for_all_pipeline_stages_before_draw: settings
                 .wait_for_all_pipeline_stages_before_draw,
+            begin_impl_frame_deadline: settings.begin_impl_frame_deadline,
+            commit_deadline: None,
             host_impl: LayerTreeHostImpl::new(settings, frame_sink),
             post_to_main_thread,
             to_browser,
@@ -179,6 +194,9 @@ impl ProxyImpl {
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
         self.host_impl.did_lose_layer_tree_frame_sink();
         self.needs_redraw = true;
+        if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
+        }
         self.update_needs_begin_frame();
     }
 
@@ -218,6 +236,8 @@ impl ProxyImpl {
         self.visible = visible;
         if visible {
             self.needs_redraw = true;
+        } else if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
         }
         self.break_input_acks_if_hidden();
         self.update_needs_begin_frame();
@@ -238,10 +258,24 @@ impl ProxyImpl {
 
     /// `OnBeginFrame`: a frame is due. Starts a main frame if the main
     /// thread wants one, or has scrolling to get or confirm, and isn't
-    /// still on the last. Waiting for the main thread, answers Viz once that
-    /// comes back; otherwise, and when no main frame starts, draws what is
-    /// new now, or answers that nothing is.
+    /// still on the last.
+    ///
+    /// - With `wait_for_all_pipeline_stages_before_draw`, waits indefinitely
+    ///   for the started main frame to commit or abort.
+    /// - Otherwise, when a new main frame starts, `needs_redraw` is false, and
+    ///   `begin_impl_frame_deadline` is configured, enters `REGULAR` mode to
+    ///   give a responsive main thread one short window to commit/abort on the
+    ///   same `BeginFrame`.
+    /// - Otherwise (including when `needs_redraw` is already set, e.g. from a
+    ///   compositor scroll or previously activated commit), uses `IMMEDIATE`
+    ///   mode and answers Viz now.
     pub(crate) fn begin_frame(&mut self, args: BeginFrameArgs) {
+        self.begin_frame_at(args, Instant::now());
+    }
+
+    /// Deterministic counterpart to [`Self::begin_frame`] taking an explicit
+    /// `now` timestamp so tests can drive deadlines without sleeping.
+    pub(crate) fn begin_frame_at(&mut self, args: BeginFrameArgs, now: Instant) {
         debug_assert!(
             !self.begin_frame_pending,
             "Viz sends no BeginFrame before the last is answered"
@@ -254,10 +288,38 @@ impl ProxyImpl {
         }
         if starts_main_frame && self.wait_for_all_pipeline_stages_before_draw {
             self.begin_frame_pending = true;
+            self.commit_deadline = None;
+        } else if starts_main_frame
+            && !self.needs_redraw
+            && let Some(deadline) = self.begin_impl_frame_deadline
+        {
+            self.begin_frame_pending = true;
+            self.commit_deadline = now.checked_add(deadline);
+            if self.commit_deadline.is_none() {
+                self.finish_begin_frame();
+            }
         } else {
             self.draw_or_answer();
         }
         self.update_needs_begin_frame();
+    }
+
+    /// When the current `REGULAR`-mode `BeginFrame` commit deadline expires, if
+    /// any (`CompositorRunner` waits up to the earliest deadline across all
+    /// local roots).
+    pub(crate) fn commit_deadline(&self) -> Option<Instant> {
+        self.commit_deadline
+    }
+
+    /// `Scheduler::OnBeginImplFrameDeadline`: the short commit deadline elapsed
+    /// before the in-flight main frame committed or aborted. Answers Viz now
+    /// while leaving `main_frame_in_flight == true` so subsequent `BeginFrame`s
+    /// do not re-enter the deadline wait while the main thread stays busy.
+    pub(crate) fn on_begin_frame_deadline(&mut self) {
+        if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
+            self.update_needs_begin_frame();
+        }
     }
 
     /// `ScheduledActionSendBeginMainFrame`: asks the main thread for a main
@@ -303,7 +365,10 @@ impl ProxyImpl {
         let forwarded = non_blocking.then(|| event.clone());
         match disposition {
             EventDisposition::DidHandle { wheel_outcome } => {
-                self.did_scroll();
+                // Queue the swap promise BEFORE `did_scroll()` because
+                // `did_scroll()` may preempt an active REGULAR commit deadline
+                // and draw immediately on this call; the ack must travel with
+                // that preempted frame.
                 let to_browser = self.to_browser.clone();
                 self.host_impl
                     .queue_swap_promise(SwapPromise::input_ack(move |frame_token| {
@@ -314,6 +379,7 @@ impl ProxyImpl {
                         });
                     }));
                 self.break_input_acks_if_hidden();
+                self.did_scroll();
             }
             EventDisposition::DropEvent { wheel_outcome } => {
                 let _ = self.to_browser.send(RendererHostMsg::InputEventAck {
@@ -348,11 +414,14 @@ impl ProxyImpl {
         });
     }
 
-    /// The impl side scrolled the viewport: drawn at the next `BeginFrame`,
-    /// and handed to the main thread with the next main frame or forwarded
-    /// input.
+    /// The impl side scrolled the viewport: drawn at the next `BeginFrame` (or
+    /// right away by preempting an active `REGULAR` commit deadline), and
+    /// handed to the main thread with the next main frame or forwarded input.
     fn did_scroll(&mut self) {
         self.needs_redraw = true;
+        if self.commit_deadline.take().is_some() {
+            self.finish_begin_frame();
+        }
         self.update_needs_begin_frame();
     }
 
@@ -419,6 +488,7 @@ impl ProxyImpl {
 
     /// Answers the `BeginFrame` the main frame was for, if it waits.
     fn finish_begin_frame(&mut self) {
+        self.commit_deadline = None;
         if std::mem::take(&mut self.begin_frame_pending) {
             self.draw_or_answer();
         }
@@ -551,16 +621,20 @@ mod tests {
     /// `setup()`, drawing each `BeginFrame` once its main frame commits
     /// (`wait`), or at once.
     fn setup_drawing(wait: bool) -> Setup {
+        setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: wait,
+            ..LayerTreeSettings::default()
+        })
+    }
+
+    fn setup_with_settings(settings: LayerTreeSettings) -> Setup {
         let viz = Viz::default();
         let to_main = Arc::new(Mutex::new(Vec::new()));
         let posted = to_main.clone();
         let (acks, to_browser) = crossbeam_channel::unbounded();
         let proxy = ProxyImpl::new(
-            LayerTreeSettings {
-                default_tile_size: 64,
-                wait_for_all_pipeline_stages_before_draw: wait,
-                ..LayerTreeSettings::default()
-            },
+            settings,
             Box::new(viz.clone()),
             Box::new(move |task| posted.lock().unwrap().push(task)),
             acks.into(),
@@ -2387,6 +2461,205 @@ mod tests {
             "BubbledScroll hits non-composited main_thread_scroll_hit_test_region: {:?}",
             s.to_main.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn commit_deadline_draws_fast_commit_and_abort_on_same_begin_frame() {
+        let deadline = Duration::from_millis(8);
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: false,
+            begin_impl_frame_deadline: Some(deadline),
+            ..LayerTreeSettings::default()
+        });
+        let t0 = Instant::now();
+        s.proxy.set_needs_begin_main_frame(true);
+        s.viz.take();
+
+        // Fast commit arrives before deadline: drawn on the SAME BeginFrame.
+        s.proxy.begin_frame_at(args(1), t0);
+        assert_eq!(*s.to_main.lock().unwrap(), [main_frame(1)]);
+        assert_eq!(s.viz.take(), [], "waiting in REGULAR mode up to deadline");
+        assert_eq!(s.proxy.commit_deadline(), Some(t0 + deadline));
+
+        let (promise, calls) = promise();
+        s.proxy.commit(commit(&mut s.host, vec![promise]));
+        assert_eq!(s.proxy.commit_deadline(), None);
+        let sent = s.viz.take();
+        let Some(ToViz::Frame { token, .. }) = sent.first() else {
+            panic!("expected same-frame submit on fast commit, got {sent:?}");
+        };
+        assert_eq!(*calls.lock().unwrap(), [Some(*token)]);
+
+        // Abort before deadline clears deadline and answers DidNotProduceFrame.
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        assert_eq!(s.proxy.commit_deadline(), Some(t1 + deadline));
+        assert_eq!(s.viz.take(), []);
+        s.proxy.begin_main_frame_aborted();
+        assert_eq!(s.proxy.commit_deadline(), None);
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+    }
+
+    #[test]
+    fn commit_deadline_timeout_answers_once_and_pipelines_subsequent_frames() {
+        let deadline = Duration::from_millis(8);
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: false,
+            begin_impl_frame_deadline: Some(deadline),
+            ..LayerTreeSettings::default()
+        });
+        let t0 = Instant::now();
+        s.proxy.set_needs_begin_main_frame(true);
+        s.viz.take();
+
+        // Beat 1: main thread is slow, deadline fires -> DidNotProduceFrame.
+        s.proxy.begin_frame_at(args(1), t0);
+        assert_eq!(s.proxy.commit_deadline(), Some(t0 + deadline));
+        assert_eq!(s.viz.take(), []);
+        s.proxy.on_begin_frame_deadline();
+        assert_eq!(s.proxy.commit_deadline(), None);
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+        // Calling on_begin_frame_deadline again is a safe no-op.
+        s.proxy.on_begin_frame_deadline();
+        assert_eq!(s.viz.take(), []);
+
+        // Beat 2: main frame #1 is still in flight -> no new main frame, no
+        // deadline wait, answers immediately.
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        assert_eq!(s.proxy.commit_deadline(), None);
+        assert_eq!(s.to_main.lock().unwrap().len(), 1);
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+
+        // Slow main frame #1 finally commits -> marks needs_redraw without drawing.
+        let (p1, calls1) = promise();
+        s.proxy.commit(commit(&mut s.host, vec![p1]));
+        assert_eq!(s.viz.take(), []);
+        assert!(calls1.lock().unwrap().is_empty());
+
+        // Beat 3: needs_redraw is already true -> starts BMF #2 AND uses
+        // IMMEDIATE mode (no deadline wait) so commit #1 draws right away.
+        let t2 = t0 + Duration::from_millis(32);
+        s.proxy.begin_frame_at(args(3), t2);
+        assert_eq!(
+            s.proxy.commit_deadline(),
+            None,
+            "existing needs_redraw must use IMMEDIATE mode instead of waiting"
+        );
+        assert_eq!(last_to_main(&s), main_frame(3));
+        let sent = s.viz.take();
+        let Some(ToViz::Frame { token, .. }) = sent.first() else {
+            panic!("expected immediate draw of activated commit, got {sent:?}");
+        };
+        assert_eq!(*calls1.lock().unwrap(), [Some(*token)]);
+    }
+
+    #[test]
+    fn commit_deadline_preempted_by_scroll_hide_and_context_lost() {
+        let deadline = Duration::from_millis(8);
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: false,
+            begin_impl_frame_deadline: Some(deadline),
+            ..LayerTreeSettings::default()
+        });
+        s.host.set_document_id(DocumentId(1));
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t0 = Instant::now();
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        s.viz.take();
+
+        // 1. Scroll preemption during active REGULAR deadline wait: draws
+        //    scrolled frame immediately AND fires InputEventAck with its token.
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        assert_eq!(s.proxy.commit_deadline(), Some(t1 + deadline));
+        assert_eq!(s.viz.take(), []);
+        s.proxy.handle_input_event(wheel_at(10.0, 10.0, 50.0));
+        assert_eq!(
+            s.proxy.commit_deadline(),
+            None,
+            "compositor scroll must preempt REGULAR commit deadline"
+        );
+        let sent = s.viz.take();
+        let Some(ToViz::Frame { token, top, .. }) = sent.first() else {
+            panic!("expected immediate scrolled frame on preemption, got {sent:?}");
+        };
+        assert_eq!(*top, -50.0);
+        assert_eq!(
+            acks(&s),
+            [Some(*token)],
+            "InputEventAck swap promise must attach to the preempted scrolled frame"
+        );
+
+        // Finish BMF #2 so we can test hide & context-lost preemption cleanly.
+        s.proxy.begin_main_frame_aborted();
+        s.proxy.set_needs_begin_main_frame(true);
+        s.viz.take();
+
+        // 2. Hide preemption: set_visible(false) answers DidNotProduceFrame
+        //    immediately instead of waiting out the deadline for a hidden tab.
+        let t2 = t0 + Duration::from_millis(32);
+        s.proxy.begin_frame_at(args(3), t2);
+        assert_eq!(s.proxy.commit_deadline(), Some(t2 + deadline));
+        s.proxy.set_visible(false);
+        assert_eq!(s.proxy.commit_deadline(), None);
+        let hidden_viz = s.viz.take();
+        assert!(
+            hidden_viz.contains(&ToViz::DidNotProduceFrame),
+            "hiding during deadline wait must answer Viz immediately: {hidden_viz:?}"
+        );
+        assert!(hidden_viz.contains(&ToViz::NeedsBeginFrame(false)));
+        s.proxy.begin_main_frame_aborted();
+
+        // Show again and flush the show redraw so needs_redraw returns to false.
+        s.proxy.set_visible(true);
+        let t3 = t0 + Duration::from_millis(48);
+        s.proxy.begin_frame_at(args(4), t3);
+        s.proxy.begin_main_frame_aborted();
+        s.viz.take();
+
+        // 3. Context-lost preemption: did_lose_layer_tree_frame_sink() draws
+        //    re-rastered frame immediately instead of stalling on main.
+        let t4 = t0 + Duration::from_millis(64);
+        s.proxy.begin_frame_at(args(5), t4);
+        assert_eq!(s.proxy.commit_deadline(), Some(t4 + deadline));
+        s.proxy.did_lose_layer_tree_frame_sink();
+        assert_eq!(s.proxy.commit_deadline(), None);
+        let lost_viz = s.viz.take();
+        assert!(
+            lost_viz.iter().any(|m| matches!(m, ToViz::Frame { .. })),
+            "context loss during deadline wait must redraw immediately: {lost_viz:?}"
+        );
+        s.proxy.begin_main_frame_aborted();
+    }
+
+    #[test]
+    fn wait_for_all_pipeline_stages_ignores_commit_deadline() {
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: true,
+            begin_impl_frame_deadline: Some(Duration::from_millis(8)),
+            ..LayerTreeSettings::default()
+        });
+        let t0 = Instant::now();
+        s.proxy.set_needs_begin_main_frame(true);
+        s.viz.take();
+
+        s.proxy.begin_frame_at(args(1), t0);
+        assert_eq!(s.proxy.commit_deadline(), None);
+        s.proxy.on_begin_frame_deadline();
+        assert_eq!(
+            s.viz.take(),
+            [],
+            "wait_for_all_pipeline_stages_before_draw must wait indefinitely"
+        );
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        assert!(matches!(s.viz.take().first(), Some(ToViz::Frame { .. })));
     }
 
     #[test]
