@@ -133,6 +133,52 @@ fn a_wasm_document_runs_no_js() {
     assert!(page.pixels == empty.pixels, "it didn't run");
 }
 
+/// A page whose `<iframe>`, the whole of the frame, shows `child`: with
+/// `head` in its head, a wasm document if that declares it.
+fn framing(head: &str, child: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html><html><head>{head}</head><body style="margin: 0"><iframe src="{child}" style="display: block; width: 200px; height: 100px; border: 0"></iframe>"#
+    )
+}
+
+/// The children the framing pages show: a wasm document whose script adds
+/// a paragraph, and the same with no script.
+fn framed_children(prefix: &str) -> (String, String) {
+    let runs = format!("{prefix}-child-runs.html");
+    let empty = format!("{prefix}-child-empty.html");
+    page(
+        &runs,
+        &document(
+            META,
+            r#"<script type="application/wasm" src="page.wasm"></script>"#,
+        ),
+    );
+    page(&empty, &document(META, ""));
+    (runs, empty)
+}
+
+/// A wasm document in a JS document's `<iframe>` runs its script: the
+/// frame's document is of the other engine, so it is in a renderer of its
+/// own, whose engine is the wasm one.
+#[test]
+fn a_wasm_document_in_a_js_documents_iframe_runs_its_script() {
+    let (runs, empty) = framed_children("in-js");
+    let ran = render(&page("in-js-runs.html", &framing("", &runs)));
+    assert_eq!(ran.failed_subresources, [""; 0]);
+    let none = render(&page("in-js-empty.html", &framing("", &empty)));
+    assert!(ran.pixels != none.pixels, "the guest's paragraph is drawn");
+}
+
+/// A wasm document's `<iframe>` has no child document: what it names
+/// isn't loaded, a wasm document whose script would draw too.
+#[test]
+fn a_wasm_documents_iframe_has_no_child_document() {
+    let (runs, empty) = framed_children("in-wasm");
+    let ran = render(&page("in-wasm-runs.html", &framing(META, &runs)));
+    let none = render(&page("in-wasm-empty.html", &framing(META, &empty)));
+    assert!(ran.pixels == none.pixels, "nothing of the child is drawn");
+}
+
 /// A page of `tests/scenarios/pages`, at 800 by 600.
 fn scenario_page(name: &str) -> Frame {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
