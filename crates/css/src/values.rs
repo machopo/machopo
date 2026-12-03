@@ -614,6 +614,208 @@ impl SystemColor {
     }
 }
 
+/// Fast-path result of parsing a simple CSS `<color>` or `currentcolor`
+/// directly from ASCII bytes (Blink's `CSSParserFastPaths::ParseColor`),
+/// without constructing a `cssparser::Parser`. `Copy` and heap-free so
+/// Canvas 2D never allocates for named colors, while CSSOM can still turn
+/// `Named` into `SpecifiedColor::Named` with its lowercase text preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SimpleColor {
+    CurrentColor,
+    Transparent,
+    Rgba(Color),
+    System(SystemColor),
+    Named {
+        /// ASCII lowercase name bytes; the longest CSS named color is
+        /// `lightgoldenrodyellow` (20 bytes).
+        bytes: [u8; 24],
+        len: u8,
+        color: Color,
+    },
+}
+
+impl SimpleColor {
+    pub(crate) fn into_specified(self) -> SpecifiedColor {
+        match self {
+            Self::CurrentColor => SpecifiedColor::CurrentColor,
+            Self::Transparent => SpecifiedColor::transparent(),
+            Self::Rgba(color) => SpecifiedColor::Rgba(color),
+            Self::System(system) => SpecifiedColor::System(system),
+            Self::Named { bytes, len, color } => {
+                let name =
+                    std::str::from_utf8(&bytes[..usize::from(len)]).expect("ASCII color name");
+                SpecifiedColor::Named(name.into(), color)
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_css_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+}
+
+#[inline]
+fn trim_css_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if !is_css_whitespace(first) {
+            break;
+        }
+        bytes = rest;
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if !is_css_whitespace(last) {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Parses a simple CSS number in `[+-]?(digits(.digits)? | .digits)` without
+/// scientific notation or comments; returns `None` for anything complex so the
+/// caller falls back to `cssparser`.
+fn parse_simple_css_number(bytes: &[u8]) -> Option<f32> {
+    let bytes = trim_css_whitespace(bytes);
+    if bytes.is_empty() || bytes.len() > 10 {
+        return None;
+    }
+    let unsigned = match bytes[0] {
+        b'+' | b'-' => &bytes[1..],
+        _ => bytes,
+    };
+    if unsigned.is_empty() {
+        return None;
+    }
+    let mut dot = false;
+    let mut digits = false;
+    let mut digits_after_dot = false;
+    for &byte in unsigned {
+        if byte.is_ascii_digit() {
+            digits = true;
+            if dot {
+                digits_after_dot = true;
+            }
+        } else if byte == b'.' && !dot {
+            dot = true;
+        } else {
+            return None;
+        }
+    }
+    if !digits || (dot && !digits_after_dot) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    text.parse::<f32>().ok().filter(|value| value.is_finite())
+}
+
+/// Parses a simple comma-separated channel in `rgb()` / `rgba()`: fast integer
+/// path for plain unsigned digits, falling back to `parse_simple_css_number`.
+fn parse_simple_rgb_channel(bytes: &[u8]) -> Option<u8> {
+    let bytes = trim_css_whitespace(bytes);
+    if !bytes.is_empty() && bytes.len() <= 9 && bytes.iter().all(u8::is_ascii_digit) {
+        let mut value = 0u32;
+        for &byte in bytes {
+            let digit = u32::from(byte.wrapping_sub(b'0'));
+            // `len <= 9`, so `value <= 999_999_999 < u32::MAX`.
+            value = value.wrapping_mul(10).wrapping_add(digit);
+        }
+        return Some(base::numerics::saturated_cast(value.min(255)));
+    }
+    let value = parse_simple_css_number(bytes)?;
+    Some(clamp_round::<u8>(value.clamp(0.0, 255.0)))
+}
+
+/// Parses a simple alpha value in `rgb()` / `rgba()`.
+fn parse_simple_rgb_alpha(bytes: &[u8]) -> Option<u8> {
+    let bytes = trim_css_whitespace(bytes);
+    if !bytes.is_empty() && bytes.len() <= 9 && bytes.iter().all(u8::is_ascii_digit) {
+        return Some(if bytes.iter().all(|&b| b == b'0') {
+            0
+        } else {
+            u8::MAX
+        });
+    }
+    let value = parse_simple_css_number(bytes)?;
+    Some(alpha(value))
+}
+
+/// Parses legacy comma-separated `rgb(r, g, b[, a])` / `rgba(r, g, b[, a])`
+/// with plain numeric arguments; anything else returns `None` for fallback.
+fn parse_simple_rgb(inner: &[u8]) -> Option<Color> {
+    let mut parts = inner.split(|&byte| byte == b',');
+    let r = parse_simple_rgb_channel(parts.next()?)?;
+    let g = parse_simple_rgb_channel(parts.next()?)?;
+    let b = parse_simple_rgb_channel(parts.next()?)?;
+    let a = match parts.next() {
+        Some(part) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            parse_simple_rgb_alpha(part)?
+        }
+        None => u8::MAX,
+    };
+    Some(Color::rgba(r, g, b, a))
+}
+
+/// Fast ASCII-only parser for common CSS `<color>` / `currentcolor` strings
+/// (Blink's `CSSParserFastPaths::ParseColor`). Returns `None` for anything
+/// complex, unknown or invalid so callers fall back to `cssparser` and keep
+/// exact CSS Syntax / CSS Color parity.
+pub(crate) fn parse_simple_color(text: &str) -> Option<SimpleColor> {
+    let bytes = trim_css_whitespace(text.as_bytes());
+    let &first = bytes.first()?;
+    if first == b'#' {
+        let (r, g, b, a) = cssparser::color::parse_hash_color(&bytes[1..]).ok()?;
+        return Some(SimpleColor::Rgba(Color::rgba(r, g, b, alpha(a))));
+    }
+    if matches!(first, b'r' | b'R')
+        && let Some(without_close) = bytes.strip_suffix(b")")
+    {
+        let inner = if without_close.len() >= 4 && without_close[..4].eq_ignore_ascii_case(b"rgb(")
+        {
+            Some(&without_close[4..])
+        } else if without_close.len() >= 5 && without_close[..5].eq_ignore_ascii_case(b"rgba(") {
+            Some(&without_close[5..])
+        } else {
+            None
+        };
+        if let Some(inner) = inner {
+            return parse_simple_rgb(inner).map(SimpleColor::Rgba);
+        }
+    }
+    if bytes.len() <= 24 && bytes.iter().all(u8::is_ascii_alphabetic) {
+        let mut buf = [0u8; 24];
+        for (dst, &src) in buf.iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII letters");
+        if lower == "currentcolor" {
+            return Some(SimpleColor::CurrentColor);
+        }
+        if lower == SpecifiedColor::TRANSPARENT {
+            return Some(SimpleColor::Transparent);
+        }
+        if let Some(system) = SystemColor::from_name(lower) {
+            return Some(SimpleColor::System(system));
+        }
+        if let Ok((r, g, b)) = cssparser::color::parse_named_color(lower) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bytes.len() <= 24 checked above"
+            )]
+            let len = bytes.len() as u8;
+            return Some(SimpleColor::Named {
+                bytes: buf,
+                len,
+                color: Color::rgb(r, g, b),
+            });
+        }
+    }
+    None
+}
+
 /// `<color>` or `currentcolor`.
 pub(crate) fn parse_style_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
     if input
@@ -1106,5 +1308,120 @@ mod tests {
             lp("calc(-3px)", false).map(|v| v.compute(&cx)),
             Some(ComputedLengthPercentage::Px(0.0))
         );
+    }
+
+    #[test]
+    fn parse_simple_color_matches_cssparser_and_declines_complex_or_invalid() {
+        let slow = |text: &str| parse(text, parse_style_color);
+        let fast_cases = [
+            "#fff",
+            " \t\n\x0c\r#AbCdEf\r\n ",
+            "#0f08",
+            "#00ff0080",
+            "rgb(0, 128, 255)",
+            "RGB( 300 , -5 , 127.5 )",
+            "rgba(54, 162, 235, 0.2)",
+            "RGBA(10, 20, 30, .5)",
+            "rgb(10, 20, 30, 0)",
+            "rgba(10, 20, 30, 000)",
+            "rgba(10, 20, 30, 001)",
+            "rgba(10, 20, 30, 1)",
+            "rgba(10, 20, 30, +0.25)",
+            "rgba(10, 20, 30, -0.5)",
+            "rgba(10, 20, 30, 2.5)",
+            "rgba(10, 20, 30)",
+            "rgb(10, 20, 30, 0.75)",
+            "black",
+            "ReBeCcApUrPlE",
+            "lightgoldenrodyellow",
+            "transparent",
+            "Transparent",
+            "currentColor",
+            "CanvasText",
+            "InactiveCaptionText",
+        ];
+        for text in fast_cases {
+            let fast = parse_simple_color(text)
+                .unwrap_or_else(|| panic!("expected fast path for {text:?}"));
+            assert_eq!(
+                Some(fast.into_specified()),
+                slow(text),
+                "fast path diverged for {text:?}"
+            );
+        }
+
+        // Complex valid syntax, CSS-wide keywords, var(), comments, system
+        // hyphenated names, and invalid strings must decline the fast path.
+        let fallback_cases = [
+            "",
+            "   ",
+            "\x0b#fff",
+            "#ff",
+            "#12345",
+            "#1234567",
+            "#123456789",
+            "#ggg",
+            "rgb(255 0 0)",
+            "rgb(0 0 255 / 50%)",
+            "rgba(100%, 0%, 0%)",
+            "rgb(255, 0, 0) /* comment */",
+            "rgb(1, 2)",
+            "rgb(1, 2, 3, 4, 5)",
+            "rgb(1, 2, 3, )",
+            "rgb(1, 2, 3, 1.)",
+            "rgb(1, 2, 3, .)",
+            "rgb(1, 2, 3, +)",
+            "rgb(1, 2, 3, -)",
+            "rgb(1, 2, 3, 1..2)",
+            "rgb(1e2, 0, 0)",
+            "rgb(12345678901, 0, 0)",
+            "rgb(0, 0, 0) + rgb(0, 0, 0)",
+            "hsl(0, 0%, 0%)",
+            "-webkit-focus-ring-color",
+            "-webkit-link",
+            "inherit",
+            "initial",
+            "unset",
+            "var(--accent)",
+            "red !important",
+            "notacolor",
+            "reddishbluegreenyellowpurple",
+        ];
+        for text in fallback_cases {
+            assert_eq!(
+                parse_simple_color(text),
+                None,
+                "expected fallback for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cssom_set_property_fast_path_for_all_simple_color_longhands() {
+        assert!(!crate::properties::LonghandId::CaretColor.is_simple_color());
+        let mut count = 0usize;
+        for id in crate::properties::LonghandId::ALL {
+            if !id.is_simple_color() {
+                continue;
+            }
+            count += 1;
+            let name = id.name();
+            let mut set = crate::CssPropertyValueSet::default();
+            assert!(set.set_property(name, "rgba(54, 162, 235, 0.2)", ""));
+            assert_eq!(set.property_value(name), "rgba(54, 162, 235, 0.2)");
+            assert!(set.set_property(name, "ReBeCcApUrPlE", "important"));
+            assert_eq!(set.property_value(name), "rebeccapurple");
+            assert_eq!(set.property_priority(name), "important");
+            // CSS-wide keyword & var() still work via fallback.
+            assert!(set.set_property(name, "inherit", ""));
+            assert_eq!(set.property_value(name), "inherit");
+            assert!(set.set_property(name, "var(--c)", ""));
+            assert_eq!(set.property_value(name), "var(--c)");
+            // Invalid values are still rejected without overwriting.
+            assert!(!set.set_property(name, "red !important", ""));
+            assert!(!set.set_property(name, "rgb(1, 2)", ""));
+            assert_eq!(set.property_value(name), "var(--c)");
+        }
+        assert_eq!(count, 11);
     }
 }

@@ -593,7 +593,7 @@ impl<'gc> Cx<'_, 'gc> {
             names.push(ClassName {
                 name,
                 lower,
-                hash: css::selector::name_hash(token),
+                hash: names::lower_hash(lower),
             });
         }
         if names.is_empty() && self.existing_element_data(element).is_none() {
@@ -1012,6 +1012,9 @@ impl<'gc> Cx<'_, 'gc> {
         else {
             return Vec::new();
         };
+        if list.is_empty() {
+            return Vec::new();
+        }
         let found: Vec<NodeRef<'gc>> = (0..list.len())
             .filter_map(|index| list.get(self.gc, index))
             .filter(|root| Gc::ptr_eq(self.document_of(*root), document))
@@ -1691,6 +1694,14 @@ impl<'gc> Cx<'_, 'gc> {
         let document = self.node_id(self.document_of(element));
         let element = self.node_id(element);
         PASSED_OVER.with(|passed| passed.borrow_mut().push((document, element, changes)));
+    }
+
+    /// Whether any changes of `document`'s elements were passed over by
+    /// `style_names` since the last recalc (the debug build's).
+    #[cfg(debug_assertions)]
+    pub fn has_passed_over_changes(&self, document: NodeRef<'gc>) -> bool {
+        let document = self.node_id(document);
+        PASSED_OVER.with(|passed| passed.borrow().iter().any(|(of, ..)| *of == document))
     }
 
     /// The changes of `document`'s elements the style names passed over

@@ -1,8 +1,9 @@
 # RFC 0154：style 的效能（第二輪）
 
 - 開始日期：2026-12-03
-- 狀態：📝 草稿
+- 狀態：🚧 已排程：2026-12-03
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 
@@ -59,7 +60,7 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 - **`RuleIndex` 的 bucket 快速過濾與短路**：每個 bucket entry 攜帶 subject bloom 與 `covered` / `subject_covered` 旗標；新增 selector 種類或 pseudo-class 時，需確認 `covered` 判斷保守（不確定的維持 `false` 走完整 `selectors::matching`）。
 - **Style Sharing Cache**：單趟 `Walk` 內快取最近算過的樣式候選；新增影響計算結果且不屬於共享 key 的元素狀態（如新的 form 狀態、adjustment 輸入或 pseudo-element 種類）時，須納入 `SharingKey` 或排除共享。
 - **`MatchedPropertiesCache`**：key 雜湊納入父樣式繼承識別並支援多路槽位；調整輸入照舊維持在 `Position` 裡。
-- **Canvas 2D 簡單顏色快速路徑**：`css::canvas::parse_canvas_color` 先嘗試無 `cssparser` 快速解析常見語法，不確定或複雜語法一律退回既有 `parse_style_color`，確保相容性零退步。
+- **簡單顏色快速路徑**：`css::values::parse_simple_color` 先嘗試無 `cssparser` 快速解析常見顏色語法，由 `css::canvas::parse_canvas_color` 與 `CssPropertyValueSet::set_property_resolved`（純顏色 longhand）共用；不確定或複雜語法一律退回既有 `cssparser` 路徑，確保相容性零退步。
 
 ## 詳細設計
 
@@ -192,18 +193,19 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 | **F1a** | 保持 `Node.bloom: Cell<u32>`（32-bit），只把 `attribute_bloom` 改用 `names::lower_hash` | 節點大小不變（0 bytes 增加），消除隨 commit 漂移的碰撞問題 | **傾向 F1a 先做**，並量 ES6-Webpack 的 `query_first` 跳過率 |
 | **F1b** | 同時把 `Node.bloom` 擴成 `Cell<u64>`（64-bit，同 Ladybird 的 64-bit 子樹 Bloom summary） | 大子樹飽和率大幅下降，未來也能直接給 style invalidation 剪枝用；但需確認是否會撐大 `dom::Node` 尺寸 | 若 `dom::Node` 有現成 padding 可放則選 F1b，否則先 F1a |
 
-#### F2. Canvas 2D 簡單顏色快速解析
+#### F2. 簡單顏色快速解析（Canvas 2D 與 CSSOM 共用）
 
-改動模組：`crates/css/src/canvas.rs`（視情況共用給 `css::values`）。
+改動模組：`crates/css/src/values.rs`、`crates/css/src/canvas.rs`、`crates/css/src/properties.rs`、`crates/css/src/property_set.rs`。
 
-- **問題**：`crates/css/src/canvas.rs` 的 `parse_canvas_color` 每次都建立 `cssparser::ParserInput` 與 `Parser`（4.3 ms，集中在 `Charts-chartjs`）。
-- **做法**：借鏡 Ladybird `libweb_rust` 的 `parse_simple_color_ascii`，在呼叫 `cssparser` 前先走純 ASCII 位元組快速路徑：
-  - 去頭尾 ASCII whitespace（注意維持 CSS whitespace 定義）；
-  - 快速處理 `#rgb`、`#rgba`、`#rrggbb`、`#rrggbbaa`；
-  - 快速處理整數／小數形式的 `rgb(r, g, b)`、`rgba(r, g, b, a)`（逗號分隔、無 `calc()`、無百分比混合、無註解）；
-  - 快速處理高頻關鍵字（如 `transparent`、`black`、`white`、`currentcolor` 等）；
-  - 任何不符合快速條件的字串（註解、空白分隔語法、百分比、system color、其他色名或非法輸入）一律退回既有 `parse_style_color`，確保 100% 語意一致。
-  - debug build 每次快速路徑回傳 `Some` 時，照樣跑原 `parse_style_color` 並 `assert_eq!` 驗證。
+- **問題**：`crates/css/src/canvas.rs` 的 `parse_canvas_color` 每次都建立 `cssparser::ParserInput` 與 `Parser`（4.3 ms，集中在 `Charts-chartjs`）；`CssPropertyValueSet::set_property_resolved` 在設定單一純顏色 longhand 時也有相同入口（對齊 Blink `CSSParserFastPaths::ParseColor`）。
+- **做法**：在 `crates/css/src/values.rs` 實作零 heap 分配的 `Copy` 中介型別 `SimpleColor` 與純 ASCII 位元組快速路徑 `parse_simple_color(&str) -> Option<SimpleColor>`，由 Canvas 2D 與 CSSOM 共用：
+  - 去頭尾 CSS ASCII whitespace（`0x09` / `0x0A` / `0x0C` / `0x0D` / `0x20`）；
+  - 快速處理 `#rgb`、`#rgba`、`#rrggbb`、`#rrggbbaa`（直接呼叫 `cssparser::color::parse_hash_color`）；
+  - 快速處理逗號分隔的 `rgb(r, g, b)`、`rgba(r, g, b, a)`（整數／簡單小數，無註解、無百分比、無科學記號、無空白分隔語法，共用 `values.rs` 的 `alpha()` 捨入）；
+  - 快速處理純 ASCII 字母識別字（stack `[u8; 24]` 轉小寫，依序查 `currentcolor`、`transparent`、`SystemColor::from_name` 與 `cssparser::color::parse_named_color`）；
+  - 任何不符合快速條件的字串（註解、空白分隔語法、百分比、CSS-wide keyword、`var()`、`-webkit-focus-ring-color` 或非法輸入）一律回 `None` 退回既有 `cssparser` 路徑；
+  - `parse_canvas_color` 直接由 `SimpleColor` 轉 `CanvasColor`（零 heap 分配）；`set_property_resolved` 對 `LonghandId::is_simple_color()` 的 11 個純顏色 longhand 轉成 `SpecifiedColor` 直設 `Declaration`；
+  - debug build 兩邊入口在快速路徑命中時皆照跑原 `cssparser` 路徑並 `assert_eq!` 交叉核對。
 
 ---
 
@@ -267,21 +269,19 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 
 ## 已決定的事項
 
-無。
+1. **2026-12-03（A1 選 A1a）**：消除 `[Blocks; 5]` 4.5 KB 堆疊搬運與 `Recascade::cascade` 重拷採 **A1a**（`Walk<'s>` 持有可重用 `matched_rules: [Vec<Block<'s>>; 5]`、`inline`/`presentation` 僅在存在時於單一 `SmallVec` 合併，`cascade_blocks` 與 `cascade_highlight` 改收已排序 `&[Block]`，`Recascade::cascade` 無 keyframe 時零重拷），不選只縮小 `SmallVec` 容量的 A1b，因為 A1a 徹底消除 8.8 ms 的主要開銷且與第 3 段免 `candidates` 複製銜接最順。
+2. **2026-12-03（A3 選 A3a）**：`NameId` 穩定小寫字串雜湊表採 **A3a**（在 `crates/dom/build.rs` 產出編譯期 `LOWER_HASHES`、動態名稱在 `Table::add` 同步寫入 `Vec<u32>`，提供 `dom::names::lower_hash`，與 `css::selector::name_hash` 逐 bit 一致），不選在 `style` 另建懶快取的 A3b，因為固定名稱一次常數讀取零借用，且同時根治 `dom::attribute_bloom` 漂移。
+3. **2026-12-03（F1 選 F1a）**：`SelectorQuery` 子樹 bloom 修正採 **F1a**（`Node.bloom` 維持 `Cell<u32>`，僅將 `attribute_bloom` 改用 `names::lower_hash`），不選擴成 64-bit 的 F1b，因為 `dom::Node` 目前欄位已貼滿 56 bytes（含 8-byte GC header 剛好 64-byte slot，只剩 2 bytes padding），擴成 64-bit 會撐大每個 DOM 節點；64-bit 子樹 bloom 留待「之後的可能」。
+4. **2026-12-03（F2 選 F2b）**：簡單顏色快速解析採 **F2b**（在 `crates/css/src/values.rs` 實作零 heap 分配 `Copy` 的 `SimpleColor` 與純 ASCII `parse_simple_color`，由 `css::canvas::parse_canvas_color` 與 `CssPropertyValueSet::set_property_resolved` 的 11 個純顏色 longhand 共用，並於 debug build 雙入口交叉驗證），不選只寫在 Canvas 2D 的 F2a，因為 `set_property_resolved` 已先解完 `LonghandId` 與 `important`、接入只需約 10 行且對齊 Blink `CSSParserFastPaths::ParseColor`，一次做乾淨無 CSSOM 風險。
 
 ## 待決定
 
 每段開始前只確認該段要決定的項目：
 
-1. **第 1 段（A1、A3、F1、F2）**：
-   - A1 採 A1a（`Walk` 內可重用 `MatchedBlocks` + `cascade_blocks` 收 `&mut [Block]`）或 A1b；
-   - A3 採 A3a（`dom::names` 編譯期＋動態 `lower_hash`）或 A3b；
-   - F1 的 `Node.bloom` 維持 32-bit（F1a）或視 `dom::Node` 記憶體對齊擴為 64-bit（F1b）；
-   - F2 快速路徑支援的顏色語法子集與是否共用到 CSS 宣告解析（或先只給 Canvas 2D）。
-2. **第 2 段（B1、B2）**：`MatchedPropertiesCache` 的路數（4-way vs 5-way）、容量與父繼承雜湊欄位（是否單純用繼承組指標還是補算核心繼承欄位），以及是否在第 5 段補第二階段 winners 查表（B2）。
-3. **第 3 段（C2、C3）**：第 3 段先只做整條 `covered`（C2a）還是連 `subject_covered` 一起做（C2b）；以及實測 C1+C2 後 `StyleBloom` L1 bitset 與 `SiblingFilter`（C3）是否仍有足夠收益。
-4. **第 4 段（D1、D2）**：確認 `SharingCache` 的容量（16 筆）、`SharingKey` 欄位清單與 `revalidation` 規則分桶策略。
-5. **第 5 段（E1、E2）**：待第 1–4 段完成重測後，依剩餘熱點決定 `cascade_as` 之外是否做靜態值預計算。
+1. **第 2 段（B1、B2）**：`MatchedPropertiesCache` 的路數（4-way vs 5-way）、容量與父繼承雜湊欄位（是否單純用繼承組指標還是補算核心繼承欄位），以及是否在第 5 段補第二階段 winners 查表（B2）。
+2. **第 3 段（C2、C3）**：第 3 段先只做整條 `covered`（C2a）還是連 `subject_covered` 一起做（C2b）；以及實測 C1+C2 後 `StyleBloom` L1 bitset 與 `SiblingFilter`（C3）是否仍有足夠收益。
+3. **第 4 段（D1、D2）**：確認 `SharingCache` 的容量（16 筆）、`SharingKey` 欄位清單與 `revalidation` 規則分桶策略。
+4. **第 5 段（E1、E2）**：待第 1–4 段完成重測後，依剩餘熱點決定 `cascade_as` 之外是否做靜態值預計算。
 
 ## 之後的可能
 

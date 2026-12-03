@@ -1,0 +1,235 @@
+# RFC 0154 Stage 1 mutation test spec (A1a, A2, A3a, F1a, F2b).
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::"]
+timeout = 180
+
+# --- A3a: dom::names::lower_hash & style::bloom::each_hash ---
+
+[[mutant]]
+name = "dom/names: lower_hash returns 0 for fixed names"
+file = "crates/dom/src/names.rs"
+from = '''None => LOWER_HASHES[usize::try_from(number).expect("a fixed number fits a usize")],'''
+to = '''None => 0,'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "names::"]
+
+[[mutant]]
+name = "dom/names: Table::add pushes 0 instead of name_hash"
+file = "crates/dom/src/names.rs"
+from = '''self.lower_hashes.push(css::selector::name_hash(name));'''
+to = '''self.lower_hashes.push(0);'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "names::"]
+
+[[mutant]]
+name = "style/bloom: each_hash skips local name hash"
+file = "crates/style/src/bloom.rs"
+from = '''f(names::lower_hash(ids.local));'''
+to = '''let _ = ids.local;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "matching::"]
+
+[[mutant]]
+name = "style/bloom: each_hash skips namespace hash"
+file = "crates/style/src/bloom.rs"
+from = '''f(names::lower_hash(ids.namespace));'''
+to = '''let _ = ids.namespace;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "cascade::"]
+
+# --- F1a: dom::attribute_bloom ---
+
+[[mutant]]
+name = "dom/bloom: attribute_bloom hashes NameId instead of lower_hash"
+file = "crates/dom/src/bloom.rs"
+from = '''bits(names::lower_hash(local).wrapping_mul(0x9E37_79B9))'''
+to = '''bits(local.wrapping_mul(0x9E37_79B9))'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "bloom::"]
+
+[[mutant]]
+name = "dom/bloom: attribute_bloom omits Fibonacci mix"
+file = "crates/dom/src/bloom.rs"
+from = '''bits(names::lower_hash(local).wrapping_mul(0x9E37_79B9))'''
+to = '''bits(names::lower_hash(local))'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "bloom::"]
+
+# --- F2b: css simple color fast path (Canvas 2D + CSSOM) ---
+
+[[mutant]]
+name = "css/values: is_css_whitespace treats vertical tab as whitespace"
+file = "crates/css/src/values.rs"
+from = '''matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')'''
+to = '''matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_css_number allows trailing dot"
+file = "crates/css/src/values.rs"
+from = '''if !digits || (dot && !digits_after_dot) {'''
+to = '''if !digits {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_css_number drops length cap"
+file = "crates/css/src/values.rs"
+from = '''if bytes.is_empty() || bytes.len() > 10 {'''
+to = '''if bytes.is_empty() {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_rgb_channel skips 255 clamp"
+file = "crates/css/src/values.rs"
+from = '''return Some(base::numerics::saturated_cast(value.min(255)));'''
+to = '''return Some((value & 255) as u8);'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_rgb_alpha treats all-zero digits as opaque"
+file = "crates/css/src/values.rs"
+from = '''return Some(if bytes.iter().all(|&b| b == b'0') {
+            0
+        } else {
+            u8::MAX
+        });'''
+to = '''return Some(u8::MAX);'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_rgb ignores 5th comma argument"
+file = "crates/css/src/values.rs"
+from = '''if parts.next().is_some() {
+                return None;
+            }'''
+to = '''let _ = parts.next();'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_color skips hex branch"
+file = "crates/css/src/values.rs"
+from = '''if first == b'#' {'''
+to = '''if false && first == b'#' {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_color skips rgb/rgba branch"
+file = "crates/css/src/values.rs"
+from = '''if matches!(first, b'r' | b'R')'''
+to = '''if false && matches!(first, b'r' | b'R')'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: parse_simple_color skips SystemColor check"
+file = "crates/css/src/values.rs"
+from = '''if let Some(system) = SystemColor::from_name(lower) {
+            return Some(SimpleColor::System(system));
+        }'''
+to = '''let _ = SystemColor::from_name(lower);'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/values: SimpleColor::into_specified maps CurrentColor to Transparent"
+file = "crates/css/src/values.rs"
+from = '''Self::CurrentColor => SpecifiedColor::CurrentColor,'''
+to = '''Self::CurrentColor => SpecifiedColor::transparent(),'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/canvas: parse_canvas_color ignores custom SystemColors"
+file = "crates/css/src/canvas.rs"
+from = '''SimpleColor::System(system) => CanvasColor::Color(system.color(system_colors)),'''
+to = '''SimpleColor::System(_) => CanvasColor::Color(Color::BLACK),'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "canvas::"]
+
+[[mutant]]
+name = "css/property_set: set_property_resolved drops important flag on fast path"
+file = "crates/css/src/property_set.rs"
+from = '''return self.set(PropertyValue {
+                declaration: PropertyDeclaration::Longhand(declaration),
+                important,
+                implicit: false,
+                shorthand: None,
+            });'''
+to = '''return self.set(PropertyValue {
+                declaration: PropertyDeclaration::Longhand(declaration),
+                important: false,
+                implicit: false,
+                shorthand: None,
+            });'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+[[mutant]]
+name = "css/properties: is_simple_color drops BackgroundColor"
+file = "crates/css/src/properties.rs"
+from = '''| Self::BackgroundColor'''
+to = '''| Self::Color'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::"]
+
+# --- A1a: matched_rules buffer & Recascade::cascade ---
+
+[[mutant]]
+name = "style_resolver/animation_style: Recascade drops keyframe block"
+file = "crates/style_resolver/src/animation_style.rs"
+from = '''let Some(block) = keyframe else {'''
+to = '''let Some(block) = Option::<&CssPropertyValueSet>::None else {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::"]
+
+[[mutant]]
+name = "style_resolver/animation_style: Recascade inserts keyframe at 0 instead of partition_point"
+file = "crates/style_resolver/src/animation_style.rs"
+from = '''let insert_at = self
+            .blocks
+            .partition_point(|(priority, ..)| *priority <= CascadePriority::ANIMATION);'''
+to = '''let insert_at = 0;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::"]
+
+[[mutant]]
+name = "style/lib: collect_rule_blocks skips sorting matched rules"
+file = "crates/style/src/lib.rs"
+from = '''if target.len() > 1 {
+                target.sort_by_key(|(priority, ..)| *priority);
+            }'''
+to = '''if false && target.len() > 1 {
+                target.sort_by_key(|(priority, ..)| *priority);
+            }'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "cascade::"]
+
+[[mutant]]
+name = "style/lib: Walk::cascade skips merging inline style"
+file = "crates/style/src/lib.rs"
+from = '''let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {'''
+to = '''let own_blocks: &[Block<'_>] = if presentation.is_some() {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::"]
+
+[[mutant]]
+name = "style/lib: Walk::cascade skips merging presentation hints"
+file = "crates/style/src/lib.rs"
+from = '''let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {'''
+to = '''let own_blocks: &[Block<'_>] = if inline.is_some() {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "hints::"]
+
+# --- A2: StyleBloom::clear & recalc_style noop early exit ---
+
+[[mutant]]
+name = "style/bloom: clear leaves hashes in BloomFilter"
+file = "crates/style/src/bloom.rs"
+from = '''for hash in self.hashes.drain(..) {
+            self.filter.remove_hash(hash);
+        }'''
+to = '''self.hashes.clear();'''
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "bloom::"]
+
+[[mutant]]
+name = "style/lib: noop early exit ignores focus_affects_style"
+file = "crates/style/src/lib.rs"
+from = '''&& !focus_affects_style'''
+to = '''&& true'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "invalidation::"]
+
+[[mutant]]
+name = "style/lib: noop early exit ignores changed style sheets"
+file = "crates/style/src/lib.rs"
+from = '''&& !cx.has_changed_style_sheets(document)'''
+to = '''&& true'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "adopted::"]
+
+[[mutant]]
+name = "style/lib: noop early exit ignores viewport_changed && viewport_used"
+file = "crates/style/src/lib.rs"
+from = '''&& !(self.viewport_changed && self.viewport_used)'''
+to = '''&& true'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "calc::"]

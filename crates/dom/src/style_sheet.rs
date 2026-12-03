@@ -283,6 +283,12 @@ impl<'gc> Cx<'_, 'gc> {
     /// The sheets `document` made whose contents or `disabled` changed
     /// since the last time, taken (its style's: it collects again the
     /// scopes it found adopting them).
+    pub fn has_changed_style_sheets(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .and_then(|data| data.changed_sheets.get(self.gc))
+            .is_some_and(|list| !list.is_empty())
+    }
+
     pub fn take_changed_style_sheets(&self, document: NodeRef<'gc>) -> Vec<Gc<'gc, CssStyleSheet>> {
         let Some(list) = self
             .document_data(document)
@@ -290,6 +296,9 @@ impl<'gc> Cx<'_, 'gc> {
         else {
             return Vec::new();
         };
+        if list.is_empty() {
+            return Vec::new();
+        }
         let taken: Vec<Gc<'gc, CssStyleSheet>> = (0..list.len())
             .filter_map(|index| list.get(self.gc, index))
             .collect();

@@ -252,10 +252,14 @@ impl<'gc> Cx<'_, 'gc> {
     /// connected to a document with a window. The host calls it before
     /// each style update.
     pub fn create_scheduled_shadow_trees(&self) {
+        let scheduled = self.changes.forms.scheduled.take();
+        if scheduled.is_empty() {
+            self.changes.forms.scheduled.set(scheduled);
+            return;
+        }
         // In the order the controls were made (ids are given in order), as
         // they were scheduled, most often.
-        let mut scheduled: Vec<crate::NodeId> =
-            self.changes.forms.scheduled.take().into_iter().collect();
+        let mut scheduled: Vec<crate::NodeId> = scheduled.into_iter().collect();
         scheduled.sort_unstable();
         for id in scheduled {
             let Some(element) = self.node_by_id(id) else {

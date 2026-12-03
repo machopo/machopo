@@ -97,8 +97,8 @@ use selectors::matching::{
 use selectors::parser::AncestorHashes;
 use style_resolver::animation_style::{self, Recascade, Restyle, StyleChange, Timeline};
 use style_resolver::cascade::{
-    BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache, cascade_highlight,
-    push_block,
+    Block, BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache,
+    cascade_highlight, push_block,
 };
 
 use crate::bloom::StyleBloom;
@@ -162,6 +162,14 @@ pub struct StyleEngine {
     preferred: Option<String>,
     /// What cascading sets of declaration blocks gave.
     matched_properties: MatchedPropertiesCache,
+    /// Immutable initial style reused as the root parent across every recalc
+    /// so each recalc avoids allocating a fresh `Arc<ComputedStyle>`.
+    initial: Arc<ComputedStyle>,
+    /// Ancestor bloom filter retained across recalcs (empty between walks) so
+    /// each recalc avoids allocating and zeroing its 8 KiB counting array.
+    bloom: Option<StyleBloom>,
+    /// Candidate selector buffer retained across recalcs.
+    candidates: Vec<RuleData>,
     /// SVG presentation attributes' declarations by attribute and value
     /// (`hints`): moved into each recalc's walk and back.
     presentation_attributes: style_resolver::PresentationAttributeCache<dom::NameId>,
@@ -332,6 +340,16 @@ impl Sheet {
     }
 }
 
+const MAX_RETAINED_CANDIDATES: usize = 2048;
+
+fn return_candidates(mut candidates: Vec<RuleData>) -> Vec<RuleData> {
+    candidates.clear();
+    if candidates.capacity() > MAX_RETAINED_CANDIDATES {
+        candidates.shrink_to(MAX_RETAINED_CANDIDATES);
+    }
+    candidates
+}
+
 thread_local! {
     /// The UA stylesheet's index, made once on a thread (its names are
     /// numbered on it) and shared by its engines.
@@ -380,6 +398,9 @@ impl StyleEngine {
             link_colors: css::values::TextLinkColors::DEFAULT,
             preferred: None,
             matched_properties: MatchedPropertiesCache::default(),
+            initial: Arc::new(ComputedStyle::initial()),
+            bloom: None,
+            candidates: Vec::new(),
             presentation_attributes: style_resolver::PresentationAttributeCache::default(),
             background_image_urls: Vec::new(),
             url_context: None,
@@ -580,6 +601,57 @@ impl StyleEngine {
         if self.document.replace(id).is_some_and(|was| was != id) {
             self.environment_changed = true;
         }
+        // The page took or lost the focus: every element `:window-inactive`
+        // may match otherwise (Blink's `StyleEngine::PageFocusChanged`
+        // restyles where a rule asks for it). Evaluated once here so the O(1)
+        // noop check and the full recalc share the same transition.
+        let focused = cx
+            .window_of(document)
+            .is_some_and(|window| cx.page_focused(window));
+        let focus_affects_style = self
+            .page_focused
+            .replace(focused)
+            .is_some_and(|was| was != focused)
+            && [
+                Some(&self.ua.features),
+                self.author.as_ref().map(|author| &author.features),
+                Some(&self.shadow.features),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|features| features.window_inactive);
+        #[cfg(debug_assertions)]
+        let has_passed_over = cx.has_passed_over_changes(document);
+        #[cfg(not(debug_assertions))]
+        let has_passed_over = false;
+        if !self.environment_changed
+            && !(self.viewport_changed && self.viewport_used)
+            && self.author.is_some()
+            && !self.names_stale
+            && !self.testing.collect_every_tree_scope
+            && self.shadow_changes.is_empty()
+            && cx.style_flags(document) == StyleFlags::CLEAN
+            && !focus_affects_style
+            && !has_passed_over
+            && !cx.has_changed_style_sheets(document)
+        {
+            self.viewport_changed = false;
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(
+                    cx.sheet_changed_roots(document)
+                        .iter()
+                        .all(|&root| !cx.is_connected(root)),
+                    "connected shadow root sheet changed without marking document style flags"
+                );
+                debug_assert_eq!(
+                    hints::text_link_colors(cx, document),
+                    self.link_colors,
+                    "body link/alink changed without marking document style flags"
+                );
+            }
+            return;
+        }
         // What the walk reads of the flat tree, made fresh first.
         cx.recalc_slot_assignments();
         // Adopted sheets whose contents or `disabled` changed: the scopes
@@ -613,7 +685,7 @@ impl StyleEngine {
         // For the walk after the first: those it applied.
         let no_shadow_changes = rustc_hash::FxHashMap::default();
         let flags = cx.style_flags(document);
-        let mut force = std::mem::take(&mut self.environment_changed);
+        let mut force = std::mem::take(&mut self.environment_changed) || focus_affects_style;
         let viewport_changed =
             std::mem::take(&mut self.viewport_changed) && self.viewport_used && !force;
         let mut change = SheetsChange::Unchanged;
@@ -635,26 +707,6 @@ impl StyleEngine {
         // (Blink marks the links only).
         let link_colors = hints::text_link_colors(cx, document);
         force |= std::mem::replace(&mut self.link_colors, link_colors) != link_colors;
-        // The page took or lost the focus: every element `:window-inactive`
-        // may match otherwise (Blink's `StyleEngine::PageFocusChanged`
-        // restyles where a rule asks for it).
-        let focused = cx
-            .window_of(document)
-            .is_some_and(|window| cx.page_focused(window));
-        if self
-            .page_focused
-            .replace(focused)
-            .is_some_and(|was| was != focused)
-        {
-            force |= [
-                Some(&self.ua.features),
-                self.author.as_ref().map(|author| &author.features),
-                Some(&self.shadow.features),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|features| features.window_inactive);
-        }
         // What the DOM didn't note since (the debug build's, checked after
         // the walk: one with nothing else to style still walks).
         #[cfg(debug_assertions)]
@@ -686,7 +738,7 @@ impl StyleEngine {
             SheetsChange::Rules(rules) if !force => Some(rules),
             _ => None,
         };
-        let initial = Arc::new(ComputedStyle::initial());
+        let initial = &self.initial;
         // What `rem` is: the initial font size for the root element
         // itself, then the root's.
         let root_font_size = cx
@@ -698,6 +750,9 @@ impl StyleEngine {
             .find_map(|node| cx.computed_style(node, token).map(|style| style.font.size))
             .unwrap_or(initial.font.size);
         let cache = RefCell::new(std::mem::take(&mut self.matched_properties));
+        let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
+        debug_assert!(bloom.is_empty());
+        let candidates = std::mem::take(&mut self.candidates);
         let mut walk = Walk {
             cx,
             serial: self.serial,
@@ -717,8 +772,9 @@ impl StyleEngine {
             },
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             cache: &cache,
-            candidates: Vec::new(),
-            bloom: StyleBloom::new(),
+            candidates,
+            matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            bloom,
             caches: SelectorCaches::default(),
             pseudo_caches: SelectorCaches::default(),
             root_font_size,
@@ -745,8 +801,8 @@ impl StyleEngine {
         };
         let mode = if force { Mode::Subtree } else { Mode::Clean };
         let parents = Parents {
-            style: &initial,
-            layout: &initial,
+            style: initial,
+            layout: initial,
             rendered: true,
             moved: false,
             changed: false,
@@ -785,7 +841,7 @@ impl StyleEngine {
             &mut walk,
             document,
             passed_over,
-            &initial,
+            initial,
             !matches!(change, SheetsChange::Unchanged),
             token,
         );
@@ -829,6 +885,10 @@ impl StyleEngine {
             }
             self.restyled = std::mem::take(&mut walk.restyled);
         }
+        debug_assert!(walk.bloom.is_empty());
+        walk.bloom.shrink_if_large();
+        self.bloom = Some(walk.bloom);
+        self.candidates = return_candidates(walk.candidates);
         self.matched_properties = cache.into_inner();
         if self.names_stale {
             self.give_names(cx, document);
@@ -852,9 +912,12 @@ impl StyleEngine {
         {
             return None;
         }
-        let initial = ComputedStyle::initial();
+        let initial = &self.initial;
         let cache = RefCell::new(MatchedPropertiesCache::default());
         let shadow_changes = rustc_hash::FxHashMap::default();
+        let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
+        debug_assert!(bloom.is_empty());
+        let candidates = std::mem::take(&mut self.candidates);
         // What only cascading reads (the environment, `rem`, animations)
         // is left as it comes: the blocks are all it asks for.
         let mut walk = Walk {
@@ -876,8 +939,9 @@ impl StyleEngine {
             },
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             cache: &cache,
-            candidates: Vec::new(),
-            bloom: StyleBloom::new(),
+            candidates,
+            matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            bloom,
             caches: SelectorCaches::default(),
             pseudo_caches: SelectorCaches::default(),
             root_font_size: initial.font.size,
@@ -920,63 +984,63 @@ impl StyleEngine {
             &mut walk.presentation,
         );
         let mut provenance = Vec::new();
-        let blocks = walk.blocks(
-            element,
-            inline.as_ref(),
-            presentation.as_ref(),
-            Some(&mut provenance),
-        );
+        walk.collect_rule_blocks(element, Some(&mut provenance));
         let matched = walk.matched_selectors.take().unwrap_or_default();
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
         // Each target's rules: the element's own, then its pseudo-elements'.
-        let mut explained = blocks.iter().enumerate().map(|(target, blocks)| {
-            // Each block once, at its normal declarations' place (its
-            // `!important` ones' is another).
-            let mut rules: Vec<(CascadePriority, Arc<css::StyleRule>)> = blocks
-                .iter()
-                .filter(|(_, _, important, _)| !important)
-                .filter_map(|(priority, _, _, source)| match source {
-                    BlockSource::Rule(rule) => Some((*priority, Arc::clone(rule))),
-                    BlockSource::Hints(_) | BlockSource::Own => None,
-                })
-                .collect();
-            rules.sort_by_key(|(priority, _)| *priority);
-            rules
-                .into_iter()
-                .map(|(priority, rule)| {
-                    let origin =
-                        if priority.level == CascadePriority::level(Origin::UserAgent, false) {
-                            Origin::UserAgent
-                        } else {
-                            Origin::Author
-                        };
-                    // The sheet it is of: where it was matched from, a
-                    // document's index's sheets or a shadow root's (its
-                    // place is the rule's, whatever it was matched for).
-                    let sheet = provenance
-                        .iter()
-                        .find(|from| from.tree == priority.tree && from.order == priority.order)
-                        .and_then(|from| self.sheet_of(from));
-                    let mut matching_selectors: Vec<usize> = matched
-                        .iter()
-                        .filter(|(matched, _, of)| *of == target && Arc::ptr_eq(matched, &rule))
-                        .map(|&(_, index, _)| index)
-                        .collect();
-                    matching_selectors.sort_unstable();
-                    matching_selectors.dedup();
-                    ExplainedRule {
-                        rule,
-                        origin,
-                        sheet,
-                        matching_selectors,
-                    }
-                })
-                .collect::<Vec<_>>()
-        });
+        let mut explained = walk
+            .matched_rules
+            .iter()
+            .enumerate()
+            .map(|(target, blocks)| {
+                // Each block once, at its normal declarations' place (its
+                // `!important` ones' is another); already sorted by priority.
+                let rules: Vec<(CascadePriority, Arc<css::StyleRule>)> = blocks
+                    .iter()
+                    .filter(|(_, _, important, _)| !important)
+                    .filter_map(|(priority, _, _, source)| match source {
+                        BlockSource::Rule(rule) => Some((*priority, Arc::clone(rule))),
+                        BlockSource::Hints(_) | BlockSource::Own => None,
+                    })
+                    .collect();
+                rules
+                    .into_iter()
+                    .map(|(priority, rule)| {
+                        let origin =
+                            if priority.level == CascadePriority::level(Origin::UserAgent, false) {
+                                Origin::UserAgent
+                            } else {
+                                Origin::Author
+                            };
+                        // The sheet it is of: where it was matched from, a
+                        // document's index's sheets or a shadow root's (its
+                        // place is the rule's, whatever it was matched for).
+                        let sheet = provenance
+                            .iter()
+                            .find(|from| from.tree == priority.tree && from.order == priority.order)
+                            .and_then(|from| self.sheet_of(from));
+                        let mut matching_selectors: Vec<usize> = matched
+                            .iter()
+                            .filter(|(matched, _, of)| *of == target && Arc::ptr_eq(matched, &rule))
+                            .map(|&(_, index, _)| index)
+                            .collect();
+                        matching_selectors.sort_unstable();
+                        matching_selectors.dedup();
+                        ExplainedRule {
+                            rule,
+                            origin,
+                            sheet,
+                            matching_selectors,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
         let rules = explained.next().unwrap_or_default();
         let pseudo = [(); 4].map(|()| explained.next().unwrap_or_default());
         drop(explained);
-        drop(blocks);
+        walk.bloom.clear();
+        self.bloom = Some(walk.bloom);
+        self.candidates = return_candidates(walk.candidates);
         Some(Explained {
             rules,
             pseudo,
@@ -1721,6 +1785,10 @@ struct Walk<'s, 'a, 'gc> {
     cache: &'s RefCell<MatchedPropertiesCache>,
     /// The candidate selectors' buffer, kept from one element to the next.
     candidates: Vec<RuleData>,
+    /// Matched rule blocks per target (`TARGETS` order), reused across every
+    /// element in this walk so cascading avoids moving `[Blocks; 5]` (~4.5 KiB)
+    /// by value on the stack.
+    matched_rules: [Vec<Block<'s>>; 5],
     bloom: StyleBloom,
     caches: SelectorCaches,
     pseudo_caches: SelectorCaches,
@@ -2725,36 +2793,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         find_keyframes(self.cx, self.shadow, self.author, element, name)
     }
 
-    /// The declaration blocks `element` cascades (Blink's
-    /// `ElementRuleCollector`'s matched rules), for itself and each
-    /// pseudo-element it has rules for, in `TARGETS`' order: its
-    /// presentational hints, the rules it matches and its `style`
-    /// attribute's (its own only), unsorted. What `cascade` cascades, and
-    /// what `StyleEngine::explain` tells DevTools: the two can't differ.
-    fn blocks<'b>(
+    /// Collects the rule declaration blocks `element` matches (Blink's
+    /// `ElementRuleCollector`'s matched rules) into `self.matched_rules` in
+    /// `TARGETS`' order, each non-empty target sorted by `CascadePriority`.
+    /// What `cascade` cascades and `StyleEngine::explain` tells DevTools: the
+    /// two can't differ.
+    fn collect_rule_blocks(
         &mut self,
         element: NodeRef<'gc>,
-        inline: Option<&'b Arc<CssPropertyValueSet>>,
-        presentation: Option<&'b (Arc<CssPropertyValueSet>, u64)>,
         mut provenance: Option<&mut Vec<Provenance<'s>>>,
-    ) -> [Blocks<'b>; 5]
-    where
-        's: 'b,
-    {
-        let mut blocks: [Blocks<'b>; 5] = Default::default();
-        // Author level, specificity 0, and before every rule: order 0 is a
-        // UA rule's at most, and those are a level below.
-        if let Some((hints, digest)) = presentation {
-            push_block(
-                &mut blocks[0],
-                Origin::Author,
-                0,
-                false,
-                0,
-                0,
-                hints,
-                BlockSource::Hints(*digest),
-            );
+    ) {
+        let mut matched_rules = std::mem::take(&mut self.matched_rules);
+        for target in &mut matched_rules {
+            target.clear();
         }
         let ua_rules = self.ua.set.rules().len();
         for source in self.sources(element) {
@@ -2782,8 +2833,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 which,
                 host,
                 |target, order, specificity, rule| {
+                    let target_blocks = &mut matched_rules[target_index(target)];
                     push_block(
-                        &mut blocks[target_index(target)],
+                        |block| target_blocks.push(block),
                         origin,
                         tree_order,
                         false,
@@ -2804,19 +2856,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 },
             );
         }
-        if let Some(inline) = inline {
-            push_block(
-                &mut blocks[0],
-                Origin::Author,
-                0,
-                true,
-                0,
-                0,
-                inline,
-                BlockSource::Own,
-            );
+        for target in &mut matched_rules {
+            if target.len() > 1 {
+                target.sort_by_key(|(priority, ..)| *priority);
+            }
         }
-        blocks
+        self.matched_rules = matched_rules;
     }
 
     /// `element`'s computed style and its pseudo-elements' (Blink's
@@ -2831,8 +2876,43 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         presentation: Option<&(Arc<CssPropertyValueSet>, u64)>,
         change: Option<StyleChangeOf<'_>>,
     ) -> (Arc<ComputedStyle>, PseudoStyles) {
-        let [own, before, after, marker, selection] =
-            self.blocks(element, inline, presentation, None);
+        self.collect_rule_blocks(element, None);
+        let matched = std::mem::take(&mut self.matched_rules);
+        let mut merged_own: Blocks<'_>;
+        let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {
+            merged_own = Blocks::with_capacity(matched[0].len().saturating_add(4));
+            // Author level, specificity 0, and before every rule: order 0 is a
+            // UA rule's at most, and those are a level below.
+            if let Some((hints, digest)) = presentation {
+                push_block(
+                    |block| merged_own.push(block),
+                    Origin::Author,
+                    0,
+                    false,
+                    0,
+                    0,
+                    hints,
+                    BlockSource::Hints(*digest),
+                );
+            }
+            merged_own.extend_from_slice(&matched[0]);
+            if let Some(inline) = inline {
+                push_block(
+                    |block| merged_own.push(block),
+                    Origin::Author,
+                    0,
+                    true,
+                    0,
+                    0,
+                    inline,
+                    BlockSource::Own,
+                );
+            }
+            merged_own.sort_by_key(|(priority, ..)| *priority);
+            &merged_own
+        } else {
+            &matched[0]
+        };
         // Its pseudo-elements inherit its own.
         let blocking_wheel = self.cx.has_own_blocking_wheel_listener(element);
         let cache = self.cache;
@@ -2845,7 +2925,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             self.root_font_size
         };
         let own_cascade = Recascade {
-            blocks: &own,
+            blocks: own_blocks,
             parent,
             layout_parent,
             is_root,
@@ -2882,6 +2962,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // has inherited); one no rule matches shares the parent's (Blink's
         // `ResolveHighlightStyles`).
         let mut style = style;
+        let selection = &matched[4];
         if !selection.is_empty() {
             let inherited = style.rare_inherited.highlight.clone();
             let (highlight, variables) =
@@ -2895,9 +2976,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let mut pseudo_styles = PseudoStyles::default();
         let list_item = style.display == Display::ListItem;
         for (pseudo, blocks) in [
-            (PseudoId::Before, before),
-            (PseudoId::After, after),
-            (PseudoId::Marker, marker),
+            (PseudoId::Before, matched[1].as_slice()),
+            (PseudoId::After, matched[2].as_slice()),
+            (PseudoId::Marker, matched[3].as_slice()),
         ] {
             let marker = pseudo == PseudoId::Marker;
             if if marker {
@@ -2920,7 +3001,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 &*style
             };
             let pseudo_cascade = Recascade {
-                blocks: &blocks,
+                blocks,
                 parent: &style,
                 layout_parent: pseudo_layout_parent,
                 is_root: false,
@@ -2996,6 +3077,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
             }
         }
+        self.matched_rules = matched;
         (style, pseudo_styles)
     }
 

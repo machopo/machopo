@@ -203,6 +203,8 @@ struct Table {
     numbers: FxHashMap<DomString, NameId>,
     /// By number less `FIXED_COUNT`.
     strings: Vec<DomString>,
+    /// Each dynamic name's `css::selector::name_hash`, parallel to `strings`.
+    lower_hashes: Vec<u32>,
     /// The fixed names' strings, made the first time asked for one
     /// (`string`), by number.
     fixed_strings: Vec<Option<DomString>>,
@@ -224,6 +226,7 @@ thread_local! {
         RefCell::new(Table {
             numbers: FxHashMap::with_hasher(FxBuildHasher),
             strings: Vec::new(),
+            lower_hashes: Vec::new(),
             fixed_strings: Vec::new(),
             node_names: FxHashMap::with_hasher(FxBuildHasher),
             qualified: Vec::new(),
@@ -258,6 +261,7 @@ impl Table {
         let string = DomString::new(name);
         self.numbers.insert(string.clone(), number);
         self.strings.push(string);
+        self.lower_hashes.push(css::selector::name_hash(name));
         number
     }
 
@@ -324,6 +328,27 @@ fn name_eq(a: &[u8], b: &[u8]) -> bool {
             a_first == b_first && a_last == b_last
         }
         _ => a.iter().zip(b).all(|(x, y)| x == y),
+    }
+}
+
+/// The name numbered `number`'s ASCII-lowercased bloom hash
+/// (`css::selector::name_hash`; Blink caches `CaseFoldingHash` on each
+/// `AtomicString`): one static table load for fixed names, one table read for
+/// dynamic ones.
+///
+/// # Panics
+///
+/// If the thread's table gave no such number.
+#[inline]
+pub fn lower_hash(number: NameId) -> u32 {
+    match dynamic_index(number) {
+        None => LOWER_HASHES[usize::try_from(number).expect("a fixed number fits a usize")],
+        Some(index) => TABLE.with_borrow(|table| {
+            *table
+                .lower_hashes
+                .get(index)
+                .expect("a name the table gave")
+        }),
     }
 }
 
@@ -607,5 +632,45 @@ impl PartialEq<str> for Name {
 impl PartialEq<&str> for Name {
     fn eq(&self, other: &&str) -> bool {
         **self == **other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_hash_matches_css_selector_name_hash_for_all_fixed_names() {
+        for (index, &text) in FIXED.iter().enumerate() {
+            let id = NameId::try_from(index).expect("fixed count fits NameId");
+            assert_eq!(
+                lower_hash(id),
+                css::selector::name_hash(text),
+                "fixed name #{id} ({text:?}) lower_hash diverged from css::selector::name_hash"
+            );
+        }
+    }
+
+    #[test]
+    fn lower_hash_matches_css_selector_name_hash_for_dynamic_and_mixed_case_names() {
+        for text in [
+            "data-id",
+            "DATA-ID",
+            "x-custom-element-test-hash",
+            "X-Custom-Element-Test-Hash",
+            "aria-custom-probe-123",
+        ] {
+            let id = intern(text);
+            assert_eq!(
+                lower_hash(id),
+                css::selector::name_hash(text),
+                "dynamic name {text:?} lower_hash diverged"
+            );
+        }
+        assert_eq!(lower_hash(intern("data-id")), lower_hash(intern("DATA-ID")));
+        assert_eq!(
+            lower_hash(intern("x-custom-element-test-hash")),
+            lower_hash(intern("X-Custom-Element-Test-Hash"))
+        );
     }
 }

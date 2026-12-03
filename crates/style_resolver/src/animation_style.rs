@@ -79,22 +79,40 @@ impl Recascade<'_, '_> {
         font_size: Option<f32>,
         keyframe: Option<&CssPropertyValueSet>,
     ) -> Arc<ComputedStyle> {
-        let mut blocks: Blocks<'_> = self.blocks.iter().cloned().collect();
-        if let Some(block) = keyframe {
-            blocks.push((CascadePriority::ANIMATION, block, false, BlockSource::Own));
-        }
+        let position = Position {
+            is_root: self.is_root,
+            in_flex_or_grid: self.layout_parent.display.blockifies_children(),
+            in_webkit_box: self.layout_parent.display.is_webkit_box(),
+            control: self.control,
+            blocking_wheel: self.blocking_wheel,
+            pseudo: self.pseudo,
+        };
+        let Some(block) = keyframe else {
+            return cascade_blocks(
+                self.blocks,
+                self.parent,
+                self.layout_parent,
+                position,
+                self.root_font_size,
+                self.env,
+                self.applies,
+                font_size,
+                self.shared_parent,
+                self.cache,
+            );
+        };
+        let mut blocks: Blocks<'_> = Blocks::with_capacity(self.blocks.len().saturating_add(1));
+        let insert_at = self
+            .blocks
+            .partition_point(|(priority, ..)| *priority <= CascadePriority::ANIMATION);
+        blocks.extend_from_slice(&self.blocks[..insert_at]);
+        blocks.push((CascadePriority::ANIMATION, block, false, BlockSource::Own));
+        blocks.extend_from_slice(&self.blocks[insert_at..]);
         cascade_blocks(
-            blocks,
+            &blocks,
             self.parent,
             self.layout_parent,
-            Position {
-                is_root: self.is_root,
-                in_flex_or_grid: self.layout_parent.display.blockifies_children(),
-                in_webkit_box: self.layout_parent.display.is_webkit_box(),
-                control: self.control,
-                blocking_wheel: self.blocking_wheel,
-                pseudo: self.pseudo,
-            },
+            position,
             self.root_font_size,
             self.env,
             self.applies,

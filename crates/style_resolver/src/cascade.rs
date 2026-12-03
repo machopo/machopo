@@ -89,20 +89,23 @@ impl CascadePriority {
 /// properties if the blocks declare some (`RareNonInherited::
 /// highlight_variables`).
 pub fn cascade_highlight(
-    mut blocks: Blocks<'_>,
+    blocks: &[Block<'_>],
     element: &ComputedStyle,
     parent: Option<&HighlightStyle>,
     root_font_size: f32,
     env: Environment,
 ) -> (HighlightStyle, Option<computed_style::StyleVariables>) {
-    blocks.sort_by_key(|(priority, ..)| *priority);
+    debug_assert!(
+        blocks.is_sorted_by_key(|(priority, ..)| *priority),
+        "cascade_highlight expects blocks sorted by CascadePriority"
+    );
     let inherited = parent.cloned().unwrap_or_else(HighlightStyle::initial);
     // What `inherit` takes: the element's style with the parent's
     // highlight's values.
     let mut from = element.clone();
     inherited.apply_to(&mut from);
     let cascaded = cascade_declarations(
-        &blocks,
+        blocks,
         &from,
         root_font_size,
         env,
@@ -175,7 +178,7 @@ pub fn cascade_highlight(
 pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> ComputedStyle {
     // No declaration uses a font size, the viewport or a system color.
     let mut style = Arc::unwrap_or_clone(cascade_blocks(
-        Blocks::new(),
+        &[],
         element,
         element,
         Position {
@@ -215,7 +218,7 @@ pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> 
 /// there (with `shared_parent`, `parent` as it is shared, if it is).
 #[allow(clippy::too_many_arguments)]
 pub fn cascade_blocks(
-    mut blocks: Blocks<'_>,
+    blocks: &[Block<'_>],
     parent: &ComputedStyle,
     layout_parent: &ComputedStyle,
     position: Position,
@@ -226,10 +229,13 @@ pub fn cascade_blocks(
     shared_parent: Option<&Arc<ComputedStyle>>,
     cache: Option<&RefCell<MatchedPropertiesCache>>,
 ) -> Arc<ComputedStyle> {
-    blocks.sort_by_key(|(priority, ..)| *priority);
+    debug_assert!(
+        blocks.is_sorted_by_key(|(priority, ..)| *priority),
+        "cascade_blocks expects blocks sorted by CascadePriority"
+    );
     let declarations = || {
         cascade_declarations(
-            &blocks,
+            blocks,
             parent,
             root_font_size,
             env,
@@ -239,13 +245,13 @@ pub fn cascade_blocks(
     };
     let styled = || Arc::new(adjust(declarations(), parent, layout_parent, position));
     let cache = cache.filter(|_| {
-        animated_font_size.is_none() && MatchedPropertiesCache::takes(&blocks, position)
+        animated_font_size.is_none() && MatchedPropertiesCache::takes(blocks, position)
     });
     let Some(cache) = cache else {
         return styled();
     };
     let key = CacheKey {
-        blocks: &blocks,
+        blocks,
         parent,
         shared_parent,
         position,
@@ -648,7 +654,7 @@ pub enum BlockSource<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn push_block<'a>(
-    blocks: &mut Blocks<'a>,
+    mut push: impl FnMut(Block<'a>),
     origin: Origin,
     tree_order: u32,
     style_attribute: bool,
@@ -668,7 +674,7 @@ pub fn push_block<'a>(
             specificity,
             order,
         };
-        blocks.push((priority, block, important, source));
+        push((priority, block, important, source));
     }
 }
 

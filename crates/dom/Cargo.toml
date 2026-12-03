@@ -40,3 +40,8 @@ rustc-hash.workspace = true
 site.workspace = true
 # An `<img>`'s `src` resolved against its document's URL (`image`).
 url.workspace = true
+
+[build-dependencies]
+# Precomputes `css::selector::name_hash` (`LOWER_HASHES`) for every fixed name
+# at compile time so `StyleBloom` and `dom::attribute_bloom` never rehash them.
+rustc-hash.workspace = true

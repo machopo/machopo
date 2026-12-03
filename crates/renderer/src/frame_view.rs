@@ -1425,22 +1425,25 @@ impl FrameView {
         // The images the backgrounds styled since show: those the list of
         // available images has drawn, the others fetched (Blink's style
         // loads its pending images), and looked for again once some came.
-        let document_id = cx.node_id(document.get(cx.gc));
-        for (element, image) in style.take_background_image_urls() {
-            let url = String::from(&*image.url);
-            if self.background_images.contains_key(&url) {
-                continue;
-            }
-            // Its stylesheet asked, for DevTools.
-            match cx.background_image(&url, document_id, image.referrer.as_ref()) {
-                Some(image) => {
-                    self.background_images.insert(url, image);
+        let background_urls = style.take_background_image_urls();
+        if !background_urls.is_empty() {
+            let document_id = cx.node_id(document.get(cx.gc));
+            for (element, image) in background_urls {
+                let url = String::from(&*image.url);
+                if self.background_images.contains_key(&url) {
+                    continue;
                 }
-                None => self
-                    .awaited_backgrounds
-                    .entry(url)
-                    .or_default()
-                    .push(element),
+                // Its stylesheet asked, for DevTools.
+                match cx.background_image(&url, document_id, image.referrer.as_ref()) {
+                    Some(image) => {
+                        self.background_images.insert(url, image);
+                    }
+                    None => self
+                        .awaited_backgrounds
+                        .entry(url)
+                        .or_default()
+                        .push(element),
+                }
             }
         }
         if std::mem::take(&mut self.images_came) {

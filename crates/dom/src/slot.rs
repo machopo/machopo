@@ -651,6 +651,10 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         };
         let roots = list.get(self.gc);
+        if roots.is_empty() {
+            self.changes.stale_slot_roots.set(Some(list));
+            return;
+        }
         let taken: Vec<NodeRef<'gc>> = (0..roots.len())
             .filter_map(|index| roots.get(self.gc, index))
             .collect();

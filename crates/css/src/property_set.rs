@@ -17,6 +17,7 @@ use crate::properties::{
 };
 use crate::serialize::{background_computed_to_css, css_wide_name, shorthand_to_css, value_text};
 use crate::stylesheet::{ParseLog, parse_declaration_list};
+use crate::values::parse_simple_color;
 
 /// One declaration of a block (Blink's `CSSPropertyValue`).
 #[derive(Debug, Clone, PartialEq)]
@@ -449,6 +450,37 @@ impl CssPropertyValueSet {
         };
         if value.is_empty() {
             return self.remove_property(name).1;
+        }
+        if let PropertyName::Longhand(id) = property
+            && id.is_simple_color()
+            && let Some(simple) = parse_simple_color(value)
+        {
+            let declaration = Declaration {
+                id,
+                value: Value::Color(simple.into_specified()),
+            };
+            #[cfg(debug_assertions)]
+            {
+                let mut input = ParserInput::new(value);
+                let mut input = Parser::new(&mut input);
+                let parsed = input
+                    .parse_entirely(|input| {
+                        parse_declaration(name, input)
+                            .map_err(|e| input.new_custom_error::<_, DeclarationError>(e))
+                    })
+                    .expect("parse_simple_color must agree with parse_declaration");
+                assert_eq!(
+                    parsed,
+                    (None, vec![(declaration.clone(), false)]),
+                    "parse_simple_color diverged from parse_declaration for {name}: {value:?}"
+                );
+            }
+            return self.set(PropertyValue {
+                declaration: PropertyDeclaration::Longhand(declaration),
+                important,
+                implicit: false,
+                shorthand: None,
+            });
         }
         let mut input = ParserInput::new(value);
         let mut input = Parser::new(&mut input);

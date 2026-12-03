@@ -137,3 +137,110 @@ fn cssoms_declarations_are_styled() {
     page.recalc();
     assert_eq!(page.style("s").color, Color::rgb(1, 2, 3));
 }
+
+#[test]
+fn explain_clears_reused_bloom_for_following_recalc() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         .outer .inner span { color: rgb(255, 0, 0) }\
+         .other span { color: rgb(0, 128, 0) }\
+         </style>\
+         <div class=outer><div class=inner><span id=a>a</span></div></div>\
+         <div id=b><span id=c>c</span></div>",
+    );
+    assert_eq!(page.style("a").color, Color::rgb(255, 0, 0));
+    // `explain` pushes `.outer` and `.inner` onto the reused `StyleBloom` and
+    // must clear them before returning it to `StyleEngine`.
+    let explained = {
+        let Page {
+            dom,
+            document,
+            engine,
+            ..
+        } = &mut page;
+        dom.read(|cx| {
+            let a = crate::find(cx, document.get(cx.gc), "a").unwrap();
+            engine.explain(cx, a)
+        })
+    };
+    assert!(explained.is_some());
+    // Follow-up recalc reuses the same bloom filter without leaking `.outer`/`.inner`.
+    page.with("b", |cx, b| cx.set_attribute(b, "class", "other"));
+    page.recalc();
+    assert_eq!(page.style("c").color, Color::rgb(0, 128, 0));
+    page.with("b", |cx, b| cx.remove_attribute(b, "class"));
+    page.recalc();
+    assert_eq!(page.style("c").color, Color::rgb(0, 0, 0));
+}
+
+#[test]
+fn noop_recalc_still_picks_up_body_link_and_adopted_sheet_changes() {
+    let mut page = Page::new("<!doctype html><body id=b><a id=a href='#'>x</a></body>");
+    // Clean noop recalc takes the fast early-exit path.
+    let before = page.style("a");
+    page.recalc();
+    assert!(Arc::ptr_eq(&before, &page.style("a")));
+
+    // Changing `<body link>` must not be skipped by the noop path.
+    page.with("b", |cx, b| cx.set_attribute(b, "link", "#00ff00"));
+    page.recalc();
+    assert_eq!(page.style("a").color, Color::rgb(0, 255, 0));
+
+    // Clean noop again, then an adopted stylesheet mutation must not be skipped.
+    let before = page.style("a");
+    page.recalc();
+    assert!(Arc::ptr_eq(&before, &page.style("a")));
+    page.with("b", |cx, b| {
+        let doc = cx.document_of(b);
+        let sheet = cx.create_style_sheet(
+            doc,
+            Arc::new(css::StyleSheetContents::parse(
+                "a { background-color: rgb(1, 2, 3) }",
+                None,
+            )),
+            "",
+            false,
+        );
+        cx.set_adopted_style_sheet(doc, 0, sheet);
+    });
+    page.recalc();
+    assert_eq!(
+        page.style("a").background_color,
+        computed_style::StyleColor::Rgba(Color::rgb(1, 2, 3))
+    );
+}
+
+#[test]
+fn cascade_merges_hints_rules_inline_and_animation_keyframe_in_order() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         @keyframes pulse { from { opacity: 0.25 } to { opacity: 0.75 } }\
+         #t { color: rgb(0, 0, 255); background-color: rgb(10, 20, 30) !important; \
+              animation: pulse 10s linear; }\
+         #t::before { content: 'hi'; color: rgb(1, 2, 3) }\
+         #t::selection { color: rgb(4, 5, 6) }\
+         </style>\
+         <table id=t bgcolor='#ff0000' style='color: rgb(0, 128, 0); background-color: rgb(99, 99, 99)'>\
+         <tr><td>x</td></tr></table>",
+    );
+    // Inline normal beats author normal; author `!important` beats inline normal
+    // and presentation `bgcolor` hint; animation keyframe cascades at animation origin.
+    let style = page.style("t");
+    assert_eq!(style.color, Color::rgb(0, 128, 0));
+    assert_eq!(
+        style.background_color,
+        computed_style::StyleColor::Rgba(Color::rgb(10, 20, 30))
+    );
+    assert!((style.opacity - 0.25).abs() < 1e-3);
+    assert_eq!(
+        style
+            .rare_inherited
+            .highlight
+            .as_ref()
+            .expect("::selection")
+            .color,
+        computed_style::StyleColor::Rgba(Color::rgb(4, 5, 6))
+    );
+    let before = page.pseudo("t").and_then(|p| p.before).expect("::before");
+    assert_eq!(before.color, Color::rgb(1, 2, 3));
+}

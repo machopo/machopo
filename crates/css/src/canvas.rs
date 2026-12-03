@@ -10,7 +10,8 @@ use gfx::Color;
 
 use crate::font::{FontShorthand, canvas_font_family_to_css, parse_font_shorthand};
 use crate::values::{
-    ComputeContext, Length, LengthUnit, SpecifiedColor, parse_style_color, write_number,
+    ComputeContext, Length, LengthUnit, SimpleColor, SpecifiedColor, parse_simple_color,
+    parse_style_color, write_number,
 };
 
 /// A canvas color as it is set: a color, or `currentcolor`, which the
@@ -25,6 +26,27 @@ pub enum CanvasColor {
 /// allowed, a system color the platform's in `system_colors`; `None` if it
 /// is anything else (the context keeps the color it has).
 pub fn parse_canvas_color(text: &str, system_colors: &gfx::SystemColors) -> Option<CanvasColor> {
+    if let Some(simple) = parse_simple_color(text) {
+        let fast = match simple {
+            SimpleColor::CurrentColor => CanvasColor::CurrentColor,
+            SimpleColor::Transparent => CanvasColor::Color(Color::TRANSPARENT),
+            SimpleColor::Rgba(color) | SimpleColor::Named { color, .. } => {
+                CanvasColor::Color(color)
+            }
+            SimpleColor::System(system) => CanvasColor::Color(system.color(system_colors)),
+        };
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            Some(fast),
+            parse_canvas_color_slow(text, system_colors),
+            "parse_simple_color diverged from cssparser for canvas color {text:?}"
+        );
+        return Some(fast);
+    }
+    parse_canvas_color_slow(text, system_colors)
+}
+
+fn parse_canvas_color_slow(text: &str, system_colors: &gfx::SystemColors) -> Option<CanvasColor> {
     let mut input = ParserInput::new(text);
     let mut parser = Parser::new(&mut input);
     let color = parse_style_color(&mut parser).ok()?;
@@ -222,6 +244,22 @@ mod tests {
         assert_eq!(
             parse_canvas_color("transparent", &gfx::SystemColors::DEFAULT),
             Some(CanvasColor::Color(Color::TRANSPARENT))
+        );
+        assert_eq!(
+            parse_canvas_color("ReBeCcApUrPlE", &gfx::SystemColors::DEFAULT),
+            Some(CanvasColor::Color(Color::rgb(102, 51, 153)))
+        );
+        let custom_system = gfx::SystemColors {
+            canvas_text: Color::rgb(12, 34, 56),
+            ..gfx::SystemColors::DEFAULT
+        };
+        assert_eq!(
+            parse_canvas_color("CanvasText", &custom_system),
+            Some(CanvasColor::Color(Color::rgb(12, 34, 56)))
+        );
+        assert_eq!(
+            parse_canvas_color("rgb(10 20 30 / 50%)", &gfx::SystemColors::DEFAULT),
+            Some(CanvasColor::Color(Color::rgba(10, 20, 30, 128)))
         );
         assert_eq!(
             parse_canvas_color("red blue", &gfx::SystemColors::DEFAULT),

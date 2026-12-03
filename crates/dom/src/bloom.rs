@@ -19,10 +19,11 @@ fn bits(hash: u32) -> u32 {
     1u32.wrapping_shl(hash.wrapping_shr(27)) | 1u32.wrapping_shl(hash.wrapping_shr(22) & 31)
 }
 
-/// An attribute name's bits, by its local name's number (the numbers are
-/// dense: spread by a Fibonacci hash).
+/// An attribute name's bits, from its stable ASCII-lowercased string hash
+/// (`names::lower_hash`), mixed so its top ten bits spread cleanly without
+/// depending on `NameId` numbering (which shifts when fixed names change).
 pub fn attribute_bloom(local: NameId) -> u32 {
-    bits(local.wrapping_mul(0x9E37_79B9))
+    bits(names::lower_hash(local).wrapping_mul(0x9E37_79B9))
 }
 
 /// A class's bits, by its text: an element's classes needn't be numbered
@@ -73,5 +74,23 @@ impl<'gc> Cx<'_, 'gc> {
             }
         }
         self.add_to_bloom(element, bits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attribute_bloom_depends_on_name_text_not_id() {
+        let lower = names::intern("data-id");
+        let upper = names::intern("DATA-ID");
+        assert_ne!(lower, upper);
+        let expected = bits(css::selector::name_hash("data-id").wrapping_mul(0x9E37_79B9));
+        assert_eq!(attribute_bloom(lower), expected);
+        assert_eq!(attribute_bloom(upper), expected);
+        // Two bits are set (or one if both 5-bit halves happen to match), never zero.
+        assert_ne!(attribute_bloom(names::ID), 0);
+        assert_ne!(attribute_bloom(names::CLASS), 0);
     }
 }

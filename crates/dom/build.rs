@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::hash::Hasher as _;
 use std::path::Path;
 
 include!("src/name_hash.rs");
@@ -314,6 +315,18 @@ fn main() {
     writeln!(out, "pub const FIXED_COUNT: usize = {};", names.len()).unwrap();
     writeln!(out, "/// The fixed names, by number.").unwrap();
     writeln!(out, "static FIXED: [&str; FIXED_COUNT] = {names:?};").unwrap();
+    let lower_hashes: Vec<u32> = names.iter().map(|name| selector_name_hash(name)).collect();
+    writeln!(
+        out,
+        "/// Each fixed name's ASCII-lowercased bloom hash (`css::selector::name_hash`),"
+    )
+    .unwrap();
+    writeln!(out, "/// by number.").unwrap();
+    writeln!(
+        out,
+        "static LOWER_HASHES: [u32; FIXED_COUNT] = {lower_hashes:?};"
+    )
+    .unwrap();
     writeln!(
         out,
         "/// Each fixed local name's uppercased one's number (its own if it isn't"
@@ -463,6 +476,24 @@ fn main() {
     writeln!(out, "}}").unwrap();
     let path = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("fixed_names.rs");
     std::fs::write(path, out).expect("the generated names");
+}
+
+/// Matches `css::selector::name_hash` bit-for-bit so `StyleBloom` and
+/// `dom::attribute_bloom` read precomputed hashes without borrowing or hashing.
+fn selector_name_hash(name: &str) -> u32 {
+    // Same 24-bit mask as `selectors::bloom::BLOOM_HASH_MASK`.
+    const BLOOM_HASH_MASK: u32 = (1 << 24) - 1;
+    let mut hasher = rustc_hash::FxHasher::default();
+    for byte in name.bytes() {
+        hasher.write_u8(byte.to_ascii_lowercase());
+    }
+    let hash = hasher.finish();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "folds the 64-bit FxHash into 32 bits, matching css::selector::name_hash"
+    )]
+    let hash = (hash ^ (hash >> 32)) as u32;
+    if hash & BLOOM_HASH_MASK == 0 { 1 } else { hash }
 }
 
 /// `name`'s number among `names`.

@@ -46,6 +46,32 @@ impl StyleBloom {
             self.filter.remove_hash(hash);
         }
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pushed.is_empty() && self.hashes.is_empty()
+    }
+
+    /// Removes every still-pushed hash so the filter can be reused across
+    /// walks without re-zeroing its 8 KiB counting array.
+    pub(crate) fn clear(&mut self) {
+        for hash in self.hashes.drain(..) {
+            self.filter.remove_hash(hash);
+        }
+        self.pushed.clear();
+        self.shrink_if_large();
+    }
+
+    /// Caps the side-table capacities retained between recalcs so a single
+    /// deep or class-heavy walk doesn't pin excess memory on the engine.
+    pub(crate) fn shrink_if_large(&mut self) {
+        const MAX_RETAINED_CAPACITY: usize = 1024;
+        if self.pushed.capacity() > MAX_RETAINED_CAPACITY {
+            self.pushed.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+        if self.hashes.capacity() > MAX_RETAINED_CAPACITY {
+            self.hashes.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+    }
 }
 
 /// Each name of `element` a selector's ancestor may name (its local name,
@@ -55,13 +81,32 @@ impl StyleBloom {
 /// in the ancestors' hashes.
 pub(crate) fn each_hash<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>, mut f: impl FnMut(u32)) {
     if let Some(name) = cx.qualified_name(element) {
-        f(name_hash(&names::get(name.local())));
-        f(name_hash(&names::get(name.namespace())));
+        let ids = name.ids();
+        f(names::lower_hash(ids.local));
+        f(names::lower_hash(ids.namespace));
     }
     if let Some(id) = cx.attribute_value_by_id(element, names::ID) {
         f(name_hash(&id.borrow().to_str()));
     }
     for class in cx.class_names(element) {
         f(class.hash);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_removes_pushed_hashes_from_filter() {
+        let mut bloom = StyleBloom::new();
+        let hash = name_hash("outer");
+        bloom.pushed.push(0);
+        bloom.filter.insert_hash(hash);
+        bloom.hashes.push(hash);
+        assert!(bloom.filter().might_contain_hash(hash));
+        bloom.clear();
+        assert!(bloom.is_empty());
+        assert!(!bloom.filter().might_contain_hash(hash));
     }
 }

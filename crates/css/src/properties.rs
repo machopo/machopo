@@ -786,6 +786,27 @@ impl LonghandId {
         MaxBlockSize,
     ];
 
+    /// Whether this longhand's entire grammar is `<color>` (plus CSS-wide
+    /// keywords / `var()`, which `parse_simple_color` declines). Must stay in
+    /// sync with the `Value::Color(parse_style_color(input)?)` arm in
+    /// `parse_longhand`.
+    pub(crate) fn is_simple_color(self) -> bool {
+        matches!(
+            self,
+            Self::BorderTopColor
+                | Self::BorderRightColor
+                | Self::BorderBottomColor
+                | Self::BorderLeftColor
+                | Self::OutlineColor
+                | Self::BackgroundColor
+                | Self::StopColor
+                | Self::TextDecorationColor
+                | Self::WebkitTextFillColor
+                | Self::WebkitTapHighlightColor
+                | Self::Color
+        )
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match_ignore_ascii_case! { name,
             "display" => Display,
