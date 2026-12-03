@@ -36,7 +36,6 @@ mimalloc.workspace = true
 compositor.workspace = true
 compositor_paint.workspace = true
 ui.workspace = true
-parley.workspace = true
 url.workspace = true
 arboard.workspace = true
 protocol.workspace = true

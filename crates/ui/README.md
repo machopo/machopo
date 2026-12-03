@@ -1,6 +1,6 @@
 # ui
 
-machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是用它做的，但它不知道瀏覽器是什麼，不依賴瀏覽器的 crate（只依賴 `base`、`gfx`、`compositor_paint`、`parley`、`taffy`，`python3 scripts/sanity.py deps` 檢查；renderer 那一側不能依賴它，`sanity.py boundary` 檢查）。位置相當於 Chromium 的 `//ui/views`，設計照 machopo 自己的目標比較（彈性、效能、成本、當成 GUI API 好不好用、好不好測、不靠 `Rc` / `RefCell`），Views 只是參考之一。瀏覽器用它的部分在 `shell` 的 `chrome.rs`。
+machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是用它做的，但它不知道瀏覽器是什麼，不依賴瀏覽器的 crate（只依賴 `base`、`gfx`、`compositor_paint`、`text`、`taffy`，`python3 scripts/sanity.py deps` 檢查；renderer 那一側不能依賴它，`sanity.py boundary` 檢查）。位置相當於 Chromium 的 `//ui/views`，設計照 machopo 自己的目標比較（彈性、效能、成本、當成 GUI API 好不好用、好不好測、不靠 `Rc` / `RefCell`），Views 只是參考之一。瀏覽器用它的部分在 `shell` 的 `chrome.rs`。
 
 ## 怎麼運作
 
@@ -14,7 +14,7 @@ machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是�
 - **宣告式的一層**：app 從它的狀態描述 UI，是一棵 `Element` 的樹（每個節點是一種 view 的 Props、它的 `Style`，可以帶 key 和名字），交給 `ViewTree::describe`。比對前一次的描述：同一種 view、同一個 key（沒有 key 的照兄弟之間的位置）的留著，Props 不相等才呼叫它的 `set_props`，換了位置的搬過去；其他的建新的，或拿掉。名字在描述裡唯一，`find::<T>(名字)` 拿到帶型別的 id，給命令式的操作（讓網址列取得焦點）和測試用；`find_all::<T>()` 照畫的順序拿到某一種 view 的全部（瀏覽器用它收集網頁的位置）。用描述管理的子 view 不要再用 `append_child` 手動加。
 - **訊息**：view 處理事件時 `ctx.submit(message)`，使用的一方在分派完之後 `take_messages()`，照順序處理。元件內部的狀態（編輯中的文字、hover 的樣子）留在 view 自己。
 - **主題**：app 用 `tokens!` 宣告 token 的 enum，`TokenTable` 是每份主題的值（用 `match` 建，少一個 token 編不過）。
-- **文字**：樹擁有一份 `TextContexts`（parley 的字型和排版暫存），view 在量測、畫、處理事件時借；樹外面要畫字的也可以借（`ViewTree::text`）。建一份 `FontContext` 就重新掃一次系統字型，所以不要每個 view 各建一份。
+- **文字**：樹擁有一份 `TextContexts`（`text` 的字型和 shaping 快取），view 在量測、畫、處理事件時借；樹外面要畫字的也可以借（`ViewTree::text`）。建一份 `FontContext` 就重新掃一次系統字型，所以不要每個 view 各建一份。單行純文字編輯狀態在 `text_editor::SingleLineEditor`（游標、選取、視覺 Bidi 方向鍵與 IME preedit）。
 
 ## 用法
 

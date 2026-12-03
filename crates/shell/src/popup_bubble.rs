@@ -9,15 +9,14 @@
 
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RRectF, RectF, SizeF};
-use parley::{FontWeight, StyleProperty};
 use ui::taffy::prelude::{auto, length};
 use ui::taffy::{
     AlignItems, AvailableSpace, FlexDirection, JustifyContent, Overflow, Point, Position, Rect,
     Size, Style,
 };
 use ui::{
-    Component, CreateCtx, Cursor, Element, EventCtx, Handled, MeasureCtx, PaintCtx, PointerButton,
-    PointerEvent, ScrollView, TextContexts, View,
+    Component, CreateCtx, Cursor, Element, EventCtx, Handled, LabelStyle, MeasureCtx, PaintCtx,
+    PointerButton, PointerEvent, ScrollView, TextContexts, TextLine, View,
 };
 
 use crate::chrome::{BrowserUi, UiMessage};
@@ -935,16 +934,8 @@ impl View<BrowserUi> for BubbleNote {
     }
 }
 
-fn bold_label(text: &mut TextContexts, content: &str, size: f32) -> parley::Layout<()> {
-    let mut builder = text
-        .layouts
-        .ranged_builder(&mut text.fonts, content, 1.0, true);
-    builder.push_default(ui::text::font_family());
-    builder.push_default(StyleProperty::FontSize(size));
-    builder.push_default(StyleProperty::FontWeight(FontWeight::BOLD));
-    let mut layout = builder.build(content);
-    layout.break_all_lines(None);
-    layout
+fn bold_label(text: &mut TextContexts, content: &str, size: f32) -> TextLine {
+    text.label_styled(content, LabelStyle::new(size).bold(true))
 }
 
 fn paint_faded_label(

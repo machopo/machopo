@@ -1,0 +1,182 @@
+# Stage 3 mutation test specification for `crates/ui` text layer,
+# `SingleLineEditor`, and `crates/shell` omnibox.
+# Run with: python scripts/test.py mutate rfcs/0152-own-text-and-inline-layout/mutations-stage3.toml
+
+test = ["cargo", "test", "-q", "-p", "ui", "-p", "shell", "--lib"]
+timeout = 180
+
+[[mutant]]
+name = "ui/text: empty TextLine loses fallback metrics"
+file = "crates/ui/src/text.rs"
+from = '''        let (ascent, descent, leading) = if shaped.runs.is_empty() {
+            (
+                fallback.ascent.round(),
+                fallback.descent.round(),
+                fallback.leading.round(),
+            )
+        } else {'''
+to = '''        let (ascent, descent, leading) = if false && shaped.runs.is_empty() {
+            (
+                fallback.ascent.round(),
+                fallback.descent.round(),
+                fallback.leading.round(),
+            )
+        } else {'''
+
+[[mutant]]
+name = "ui/text: label_styled ignores bold flag"
+file = "crates/ui/src/text.rs"
+from = '''        let weight = if style.bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        };'''
+to = '''        let weight = FontWeight::NORMAL;'''
+
+[[mutant]]
+name = "ui/text: label_styled ignores rtl flag"
+file = "crates/ui/src/text.rs"
+from = '''        let direction = if style.rtl {
+            BaseDirection::Rtl
+        } else {
+            BaseDirection::Ltr
+        };'''
+to = '''        let direction = BaseDirection::Ltr;'''
+
+[[mutant]]
+name = "ui/text: paint_glyphs drops origin.x translation"
+file = "crates/ui/src/text.rs"
+from = '''            .map(|p| PointF::new(origin.x + p.x, p.y))'''
+to = '''            .map(|p| PointF::new(p.x, p.y))'''
+
+[[mutant]]
+name = "ui/text_editor: VisualCell::left_caret ignores is_rtl"
+file = "crates/ui/src/text_editor.rs"
+from = '''    fn left_caret(self) -> (usize, Affinity) {
+        if self.is_rtl {
+            (self.byte_end, Affinity::Upstream)
+        } else {
+            (self.byte_start, Affinity::Downstream)
+        }
+    }'''
+to = '''    fn left_caret(self) -> (usize, Affinity) {
+        (self.byte_start, Affinity::Downstream)
+    }'''
+
+[[mutant]]
+name = "ui/text_editor: VisualCell::right_caret ignores is_rtl"
+file = "crates/ui/src/text_editor.rs"
+from = '''    fn right_caret(self) -> (usize, Affinity) {
+        if self.is_rtl {
+            (self.byte_start, Affinity::Downstream)
+        } else {
+            (self.byte_end, Affinity::Upstream)
+        }
+    }'''
+to = '''    fn right_caret(self) -> (usize, Affinity) {
+        (self.byte_end, Affinity::Upstream)
+    }'''
+
+[[mutant]]
+name = "ui/text_editor: backdelete deletes one char instead of grapheme cluster"
+file = "crates/ui/src/text_editor.rs"
+from = '''        let prev = prev_grapheme_boundary(&self.text, self.focus);'''
+to = '''        let prev = self.text[..self.focus]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);'''
+
+[[mutant]]
+name = "ui/text_editor: backdelete_word uses grapheme instead of word boundary"
+file = "crates/ui/src/text_editor.rs"
+from = '''        let prev = prev_word_boundary(&self.text, self.focus);'''
+to = '''        let prev = prev_grapheme_boundary(&self.text, self.focus);'''
+
+[[mutant]]
+name = "ui/text_editor: delete_word uses grapheme instead of word boundary"
+file = "crates/ui/src/text_editor.rs"
+from = '''        let next = next_word_boundary(&self.text, self.focus);'''
+to = '''        let next = next_grapheme_boundary(&self.text, self.focus);'''
+
+[[mutant]]
+name = "ui/text_editor: step_visual_grapheme skips collapsing selection on arrow without Shift"
+file = "crates/ui/src/text_editor.rs"
+from = '''        if !extend && let Some(range) = self.selection_range() {'''
+to = '''        if false && !extend && let Some(range) = self.selection_range() {'''
+
+[[mutant]]
+name = "ui/text_editor: step_visual_word ignores RTL cell direction"
+file = "crates/ui/src/text_editor.rs"
+from = '''                if cell.is_rtl {
+                    let target = prev_word_boundary(&self.text, cell.byte_end);
+                    (target, Affinity::Downstream)
+                } else {'''
+to = '''                if false && cell.is_rtl {
+                    let target = prev_word_boundary(&self.text, cell.byte_end);
+                    (target, Affinity::Downstream)
+                } else {'''
+
+[[mutant]]
+name = "ui/text_editor: replace_range ignores active IME compose range"
+file = "crates/ui/src/text_editor.rs"
+from = '''        if let Some(compose) = &self.compose {
+            compose.clone()
+        } else if let Some(sel) = self.selection_range() {'''
+to = '''        if let Some(sel) = self.selection_range() {'''
+
+[[mutant]]
+name = "ui/text_editor: clear_compose leaves preedit text in buffer"
+file = "crates/ui/src/text_editor.rs"
+from = '''        if start <= end && self.text.is_char_boundary(start) && self.text.is_char_boundary(end) {
+            self.text.replace_range(start..end, "");
+        }'''
+to = '''        if false
+            && start <= end
+            && self.text.is_char_boundary(start)
+            && self.text.is_char_boundary(end)
+        {
+            self.text.replace_range(start..end, "");
+        }'''
+
+[[mutant]]
+name = "ui/text_editor: ime_cursor_area ignores active compose bounds"
+file = "crates/ui/src/text_editor.rs"
+from = '''        if let Some(first) = compose_rects.first() {'''
+to = '''        if false && let Some(first) = compose_rects.first() {'''
+
+[[mutant]]
+name = "ui/text_editor: build_visual_cells skips subdividing ligature clusters"
+file = "crates/ui/src/text_editor.rs"
+from = '''            if count <= 1 {'''
+to = '''            if true || count <= 1 {'''
+
+[[mutant]]
+name = "ui/text_editor: visual_slot ignores Affinity::Upstream"
+file = "crates/ui/src/text_editor.rs"
+from = '''    let found = match affinity {
+        Affinity::Downstream => find_downstream().or_else(find_upstream),
+        Affinity::Upstream => find_upstream().or_else(find_downstream),
+    };'''
+to = '''    let _ = affinity;
+    let found = find_downstream().or_else(find_upstream);'''
+
+[[mutant]]
+name = "ui/text_editor: visual_hit_test always picks left edge of hit cell"
+file = "crates/ui/src/text_editor.rs"
+from = '''            return if x < mid {
+                cell.left_caret()
+            } else {
+                cell.right_caret()
+            };'''
+to = '''            let _ = mid;
+            return cell.left_caret();'''
+
+[[mutant]]
+name = "shell/omnibox: paint_text fails to scroll right for overflowing caret"
+file = "crates/shell/src/omnibox.rs"
+from = '''                if x - self.scroll_x > area.width - 1.0 {
+                    self.scroll_x = x - area.width + 1.0;
+                } else if x < self.scroll_x {'''
+to = '''                if false && x - self.scroll_x > area.width - 1.0 {
+                    self.scroll_x = x - area.width + 1.0;
+                } else if x < self.scroll_x {'''

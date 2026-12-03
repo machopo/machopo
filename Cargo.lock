@@ -4657,7 +4657,6 @@ dependencies = [
  "mimalloc",
  "net",
  "objc2-app-kit 0.3.2",
- "parley",
  "percent-encoding",
  "png",
  "protocol",
@@ -5574,8 +5573,8 @@ dependencies = [
  "base",
  "compositor_paint",
  "gfx",
- "parley",
  "taffy",
+ "text",
 ]
 
 [[package]]

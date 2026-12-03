@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：`text` crate 完整實作與對拍驗證 | 完成 | 2026-12-03 |
 | 第 2 段：網頁與 Browser 字型側整體切換（`crates/layout`＋`crates/browser`） | 完成 | 2026-12-03 |
-| 第 3 段：瀏覽器 UI 側整體切換（`crates/ui`＋`crates/shell`） | 未開始 | |
+| 第 3 段：瀏覽器 UI 側整體切換（`crates/ui`＋`crates/shell`） | 完成 | 2026-12-03 |
 | 第 4 段：移除 `parley` fork 與收尾 | 未開始 | |
 
 ## 驗收
@@ -22,6 +22,7 @@
 | 單行排版 `shape_line`（視覺重排、游標、點擊命中與混合 Bidi 分裂選取）與既有 `parley` 輸出對拍 | `tests/it/line.rs` 與 `tests/it/parley_parity.rs`（14 組涵蓋 ASCII、kerning 開關、ligature、letter/word spacing、2x 縮放、組合標記、LTR/RTL/混合 Bidi、tab、fallback 的對拍案例，寬度與 glyph 座標誤差 `< 0.01 px`）全數通過 |
 | `crates/layout`、`crates/renderer`、`crates/browser` 全面移除 `parley` 依賴並切換至 `text`（刪除重複的 `layout` 字型模組與 `renderer` 轉匯出） | `crates/layout/Cargo.toml`、`crates/renderer/Cargo.toml`、`crates/browser/Cargo.toml` 不再依賴 `parley`；`cargo test -p layout -p renderer -p browser` 與 `scripts/sanity.py` 全項通過 |
 | 自寫 Blink 式 CSS inline layout 與 `Copy` `InlineBreakToken` 拉取式斷行器（`OpenTag`/`CloseTag` 一等邊界、`tab-size`、軟連字號、hanging spaces / `break-spaces`、`overflow-wrap`、獨立對齊子樹、`FloatTrial` 與 `compute_content_widths`） | `crates/layout/src/inline.rs` 10 項單元測試、`crates/layout/tests/it/` 491 項整合測試、reftest 168 項與相關 WPT 套件全數通過 |
+| `crates/ui` 與 `crates/shell` 全面移除 `parley` 依賴，改以 `ui::text`（`LabelStyle`／`TextLine`）與 `ui::text_editor::SingleLineEditor`（視覺 Bidi 方向鍵、UAX #29 分詞、滑鼠選取與 IME preedit）驅動全部 UI 元件 | `crates/ui/Cargo.toml` 改依賴 `text`、`crates/shell/Cargo.toml` 移除 `parley` 且不直依 `text`；`cargo test -p ui -p shell`、`scenarios`（含 `--window` 截圖檢視）與 `scripts/sanity.py` 全項通過 |
 
 ## 做過的檢查
 
@@ -73,3 +74,17 @@
 - `cargo fmt --check`：通過；新舊檔案皆為純 LF。
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告通過。
 - `cargo test --workspace`：62 個測試 binary，5,890 項通過、0 失敗、2 忽略。
+
+### 第 3 段（2026-12-03，Windows 11）
+
+- `cargo test -p ui -p shell`：`ui` 60 項單元測試（含新增 `text::tests` 1 項與 `text_editor::tests` 8 項，涵蓋空行游標高度、grapheme／詞界編輯、混合 Bidi 視覺左右鍵移動與分裂選取、ligature 游標切分、滑鼠點擊／拖曳／Shift 選取與 IME preedit）與 `shell` 全部單元及整合測試（113 項單元測試＋整合測試）全數通過。
+- `python scripts/test.py scenarios`：110 輪 headless 情境全數通過（0 失敗）。
+- `python scripts/test.py scenarios --window navigation typing list-box popup-blocker sad-tab sidebar tab-strip`：9 份真視窗情境（含 `sidebar-collapse`、`sidebar-scroll`）全數通過（0 失敗）；已檢視 `target/automation-results/` 截圖（`list-box/menu-open.png`、`popup-blocker/bubble-horizontal.png`、`sad-tab/sad-tab.png`、`sidebar/sidebar.png`、`tab-strip/tab-strip.png`），確認字體排版、粗體標題、淡出裁切、下拉選單與網址列對齊皆無異常。
+- `python scripts/test.py mutate rfcs/0152-own-text-and-inline-layout/mutations-stage3.toml`：18 / 18 條全數抓到（100%），所有原始檔皆已還原：
+  - `crates/ui/src/text.rs`（4 條）：空行失去 fallback metrics、`label_styled` 忽略 `bold`／`rtl`、`paint_glyphs` 漏加 `origin.x` 位移。
+  - `crates/ui/src/text_editor.rs`（13 條）：`VisualCell::left_caret`／`right_caret` 忽略 `is_rtl`、`backdelete` 退回單字元刪除、`backdelete_word`／`delete_word` 誤用 grapheme 邊界、`step_visual_grapheme` 略過非 Shift 收合選取、`step_visual_word` 忽略 RTL cell 方向、`replace_range` 忽略 IME compose 區間、`clear_compose` 未清除 preedit、`ime_cursor_area` 忽略 compose 寬度、`build_visual_cells` 未切分 ligature、`visual_slot` 忽略 `Affinity::Upstream`、`visual_hit_test` 忽略中點判定。
+  - `crates/shell/src/omnibox.rs`（1 條）：`paint_text` 未隨游標向右捲動。
+- `scripts/sanity.py` 全套 7 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`）：全數通過。
+- `cargo fmt --check`：通過；新舊檔案皆為純 LF。
+- `cargo clippy --workspace --all-targets -- -D warnings`：零警告通過。
+- `cargo test --workspace`：62 個測試 binary，5,899 項通過、0 失敗、2 忽略。

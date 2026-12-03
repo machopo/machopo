@@ -32,6 +32,7 @@ pub mod event;
 mod id;
 mod scroll_view;
 pub mod text;
+pub mod text_editor;
 mod theme;
 mod tree;
 mod view;
@@ -44,7 +45,8 @@ pub use event::{
 pub use id::{AnyViewId, ViewId};
 pub use scroll_view::ScrollView;
 pub use taffy;
-pub use text::TextContexts;
+pub use text::{LabelStyle, TextContexts, TextLine};
+pub use text_editor::SingleLineEditor;
 pub use theme::{Token, TokenTable};
 pub use tree::{Frame, FrameLayer, ViewTree};
 pub use view::{App, Container, CreateCtx, EventCtx, MeasureCtx, PaintCtx, View};

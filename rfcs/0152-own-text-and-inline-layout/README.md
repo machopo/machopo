@@ -173,13 +173,14 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 8. **`LineBreaker` 採 Blink 式逐行拉取與不可變 `InlineBreakToken`（決策 2.1：A，2026-12-03）**：`InlineBreakToken` 為可 `Copy` 的最小斷行位置（`item_index`、`cluster_index`、`byte_offset`、`is_after_forced_break`），`LineBreaker::next_line` 每次從指定 token 產出一行；`break_beside_floats` 重試與 rewind 直接重用同一個 token、直接與 `AtomicInlines`／`FloatBands` 互動，不保留 parley 的 `state.clone()`／`revert_to()` 與 `YieldData::InlineBoxBreak` 反轉控制狀態機（不選 B）。
 9. **Inline 元素邊界以一等項目 `OpenTag`／`CloseTag` 表示（決策 2.2：A，2026-12-03）**：在自寫 inline layout 中直接以扁平項目串列表示 `Text`、`OpenTag`、`CloseTag`、`Atomic`、`OutOfFlow`、`Float`、`ForcedBreak`，由 `LineBreaker` 直接把邊界寬度計入並與相鄰內容綁定，移除原本為繞過 parley 限制加入的 0px 假 `InlineBox`（`StartEdge`/`EndEdge`）與事後位移修補（不選 B）。
 10. **第 2 段 WPT／reftest 對拍採「零退化＋合規自然變好才更新 expectation」（決策 2.3：A，2026-12-03）**：既有通過測試一旦退化一律視為 bug 修正；行高／`vertical-align`／容忍度公式對齊 Blink 與現行值避免無謂 1px 抖動；僅當原本因 parley 限制失敗的測試確認因符合 CSS 規範而轉 PASS 時才更新 `.ini` 並記錄進 `progress.md`（不選 B 刻意複製 parley 偏差）。
+11. **`SingleLineEditor` 在 Bidi 混排採視覺左右鍵移動＋邏輯選取區間（決策 3.1：A，2026-12-03）**：`ArrowLeft`／`ArrowRight` 沿 `ShapedLine::runs` 視覺順序往螢幕左／右移動一個 grapheme（對齊 Chromium `gfx::RenderText::MoveCursor`），選區仍以邏輯 `anchor..focus` 儲存並由 `ShapedLine::selection_rects` 畫出分裂選區，`Backspace`／`Delete` 依邏輯順序刪除游標前／後 grapheme；不選純邏輯移動（B：在混排 RTL 段內按右鍵會往左跳，不符 Chrome 體感）。
+12. **`ui::text` 統一封裝 UI 文字樣式與 `SingleLineEditor`，讓 `crates/shell` 脫離底層文字依賴（決策 3.2：A，2026-12-03）**：`ui` 直接呼叫 `text` 匯出的 `prev/next_{grapheme,word}_boundary`（守住 `UI_DEPENDENCIES` 不拉 `icu_segmenter`），並透過 `ui::text::LabelStyle`／`TextLine` 與 `ui::text_editor::SingleLineEditor` 封裝所有 UI 文字操作，讓 `crates/shell` 移除 `parley` 後無需直接依賴 `text`（對齊 Chromium `//chrome/browser/ui/views/` 只面向 `//ui/views`＋`//ui/gfx`）；不選讓 `shell` 各元件自行組裝 `text::ShapeStyle`（B）。
+13. **`SingleLineEditor` 按詞移動／刪除統一採用 `text` 的 UAX #29 詞界輔助函式（決策 3.3：A，2026-12-03）**：使用 `text::{prev,next}_word_boundary`（UAX #29 `WordSegmenter::new_auto`，跳過純空白段），完整對齊原 `parley::PlainEditor` 行為與既有 `omnibox` 測試並支援中／日／泰文分詞；不在第 3 段分叉 Windows／macOS 細部空白停靠差異（不選 B）。
 
 ## 待決定
 
 留待後續各階段開始前再逐段確認：
 
-- **第 3 段開始前**：
-  - `SingleLineEditor` 的 Bidi 混排左右鍵語意（邏輯順序 vs 視覺順序，比對現有 `omnibox` 測試與 Chrome 行為）與 `ui` 呼叫 grapheme／word 邊界的封裝方式。
 - **第 4 段開始前**：
   - 移除 `parley` 後 `Cargo.lock` 依賴樹去重確認（確認 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`icu_*` 皆為單一版本）與既有計數測試／文件清單核對。
 

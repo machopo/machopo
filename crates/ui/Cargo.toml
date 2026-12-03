@@ -20,5 +20,5 @@ workspace = true
 base.workspace = true
 gfx.workspace = true
 compositor_paint.workspace = true
-parley.workspace = true
+text.workspace = true
 taffy.workspace = true

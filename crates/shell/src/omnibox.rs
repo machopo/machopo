@@ -1,17 +1,16 @@
 //! The address bar's text field (`OmniboxViewViews`, a Views `Textfield`),
-//! a view of the toolbar. Editing is parley's `PlainEditor`: the caret,
+//! a view of the toolbar. Editing is [`ui::SingleLineEditor`]: the caret,
 //! selection, deleting by character or word, and IME composition. Its text
-//! is laid out with parley too, apart from Blink's, as Views uses
+//! is laid out through `ui::text`, apart from Blink's, as Views uses
 //! `gfx::RenderText`, with the fonts the tree lends.
 
-use base::numerics::f32_from_f64;
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{PointF, RRectF, RectF, SizeF};
-use parley::{Affinity, Cursor as TextCursor, PlainEditor, Selection};
 use ui::taffy::{AvailableSpace, Size};
 use ui::{
     Component, CreateCtx, Cursor, EventCtx, Handled, ImeEvent, Key, KeyEvent, MeasureCtx,
-    Modifiers, NamedKey, PaintCtx, PointerButton, PointerEvent, TextContexts, View,
+    Modifiers, NamedKey, PaintCtx, PointerButton, PointerEvent, SingleLineEditor, TextContexts,
+    View,
 };
 
 use crate::chrome::{BrowserUi, UiMessage};
@@ -44,7 +43,7 @@ pub struct OmniboxProps {
 }
 
 pub struct Omnibox {
-    editor: PlainEditor<()>,
+    editor: SingleLineEditor,
     focused: bool,
     /// The URL shown while not editing, and what Escape goes back to.
     url: String,
@@ -61,10 +60,8 @@ pub struct Omnibox {
 impl Omnibox {
     /// Its text `font_size` CSS px.
     pub fn new(font_size: f32) -> Self {
-        let mut editor = PlainEditor::new(font_size);
-        editor.edit_styles().insert(ui::text::font_family());
         Self {
-            editor,
+            editor: SingleLineEditor::new(font_size),
             focused: false,
             url: String::new(),
             scroll_x: 0.0,
@@ -75,7 +72,7 @@ impl Omnibox {
     }
 
     pub fn text(&self) -> String {
-        self.editor.text().to_string()
+        self.editor.text().to_owned()
     }
 
     pub fn is_focused(&self) -> bool {
@@ -105,24 +102,24 @@ impl Omnibox {
         true
     }
 
-    fn show_url(&mut self, text: &mut TextContexts) {
+    fn show_url(&mut self, _text: &mut TextContexts) {
         self.editor.set_text(&self.url);
-        edit(&mut self.editor, text).move_to_text_start();
+        self.editor.move_to_text_start();
         self.scroll_x = 0.0;
     }
 
     /// Focus, with everything selected (Cmd+L, or a click while
     /// unfocused), so typing replaces the URL.
-    pub fn focus(&mut self, text: &mut TextContexts) {
+    pub fn focus(&mut self, _text: &mut TextContexts) {
         self.focused = true;
-        edit(&mut self.editor, text).select_all();
+        self.editor.select_all();
     }
 
     /// Focus goes elsewhere (the page): the URL comes back.
     pub fn blur(&mut self, text: &mut TextContexts) {
         self.focused = false;
         self.selecting = false;
-        edit(&mut self.editor, text).clear_compose();
+        self.editor.clear_compose();
         self.show_url(text);
     }
 
@@ -131,11 +128,10 @@ impl Omnibox {
     /// the caret and starts selecting.
     pub fn mouse_down(&mut self, text: &mut TextContexts, point: PointF, shift: bool) {
         let x = point.x + self.scroll_x;
-        let mut driver = edit(&mut self.editor, text);
         if shift {
-            driver.shift_click_extension(x, point.y);
+            self.editor.shift_click_extension(text, x);
         } else {
-            driver.move_to_point(x, point.y);
+            self.editor.move_to_point(text, x);
         }
         self.selecting = true;
     }
@@ -143,7 +139,7 @@ impl Omnibox {
     pub fn mouse_move(&mut self, text: &mut TextContexts, point: PointF) {
         if self.selecting {
             let x = point.x + self.scroll_x;
-            edit(&mut self.editor, text).extend_selection_to_point(x, point.y);
+            self.editor.extend_selection_to_point(text, x);
         }
     }
 
@@ -170,55 +166,54 @@ impl Omnibox {
         let word = if mac { modifiers.alt } else { modifiers.ctrl };
         // To the line's end: Cmd+arrow on macOS.
         let line = mac && modifiers.meta;
-        let mut driver = edit(&mut self.editor, text);
         match key {
             Key::Named(NamedKey::Enter) => {
-                return KeyResult::Navigate(self.editor.text().to_string());
+                return KeyResult::Navigate(self.editor.text().to_owned());
             }
             Key::Named(NamedKey::Escape) => {
                 self.editor.set_text(&self.url);
-                edit(&mut self.editor, text).select_all();
+                self.editor.select_all();
             }
             Key::Named(NamedKey::Backspace) => match () {
                 _ if line => {
-                    driver.select_to_line_start();
-                    driver.delete_selection();
+                    self.editor.select_to_line_start();
+                    self.editor.delete_selection();
                 }
-                _ if word => driver.backdelete_word(),
-                _ => driver.backdelete(),
+                _ if word => self.editor.backdelete_word(),
+                _ => self.editor.backdelete(),
             },
             Key::Named(NamedKey::Delete) => match () {
                 _ if line => {
-                    driver.select_to_line_end();
-                    driver.delete_selection();
+                    self.editor.select_to_line_end();
+                    self.editor.delete_selection();
                 }
-                _ if word => driver.delete_word(),
-                _ => driver.delete(),
+                _ if word => self.editor.delete_word(),
+                _ => self.editor.delete(),
             },
             Key::Named(NamedKey::ArrowLeft) => match (shift, line, word) {
-                (true, true, _) => driver.select_to_line_start(),
-                (true, _, true) => driver.select_word_left(),
-                (true, _, _) => driver.select_left(),
-                (false, true, _) => driver.move_to_line_start(),
-                (false, _, true) => driver.move_word_left(),
-                (false, _, _) => driver.move_left(),
+                (true, true, _) => self.editor.select_to_line_start(),
+                (true, _, true) => self.editor.select_word_left(text),
+                (true, _, _) => self.editor.select_left(text),
+                (false, true, _) => self.editor.move_to_line_start(),
+                (false, _, true) => self.editor.move_word_left(text),
+                (false, _, _) => self.editor.move_left(text),
             },
             Key::Named(NamedKey::ArrowRight) => match (shift, line, word) {
-                (true, true, _) => driver.select_to_line_end(),
-                (true, _, true) => driver.select_word_right(),
-                (true, _, _) => driver.select_right(),
-                (false, true, _) => driver.move_to_line_end(),
-                (false, _, true) => driver.move_word_right(),
-                (false, _, _) => driver.move_right(),
+                (true, true, _) => self.editor.select_to_line_end(),
+                (true, _, true) => self.editor.select_word_right(text),
+                (true, _, _) => self.editor.select_right(text),
+                (false, true, _) => self.editor.move_to_line_end(),
+                (false, _, true) => self.editor.move_word_right(text),
+                (false, _, _) => self.editor.move_right(text),
             },
-            Key::Named(NamedKey::Home) if shift => driver.select_to_line_start(),
-            Key::Named(NamedKey::Home) => driver.move_to_line_start(),
-            Key::Named(NamedKey::End) if shift => driver.select_to_line_end(),
-            Key::Named(NamedKey::End) => driver.move_to_line_end(),
+            Key::Named(NamedKey::Home) if shift => self.editor.select_to_line_start(),
+            Key::Named(NamedKey::Home) => self.editor.move_to_line_start(),
+            Key::Named(NamedKey::End) if shift => self.editor.select_to_line_end(),
+            Key::Named(NamedKey::End) => self.editor.move_to_line_end(),
             // Chrome's omnibox moves through suggestions; there are none.
             Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => {}
             Key::Character(c) if primary => match c.to_lowercase().as_str() {
-                "a" => driver.select_all(),
+                "a" => self.editor.select_all(),
                 "c" => {
                     if let (Some(selected), Some(clipboard)) =
                         (self.editor.selected_text(), clipboard)
@@ -231,7 +226,7 @@ impl Omnibox {
                         (self.editor.selected_text(), clipboard)
                     {
                         clipboard.write(selected);
-                        edit(&mut self.editor, text).delete_selection();
+                        self.editor.delete_selection();
                     }
                 }
                 "v" => {
@@ -241,7 +236,7 @@ impl Omnibox {
                             .chars()
                             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
                             .collect();
-                        edit(&mut self.editor, text).insert_or_replace_selection(line.trim());
+                        self.editor.insert_or_replace_selection(line.trim());
                     }
                 }
                 _ => return KeyResult::Ignored,
@@ -253,7 +248,7 @@ impl Omnibox {
                         && !modifiers.meta
                         && !typed.chars().any(char::is_control) =>
                 {
-                    driver.insert_or_replace_selection(typed)
+                    self.editor.insert_or_replace_selection(typed);
                 }
                 _ => return KeyResult::Ignored,
             },
@@ -265,37 +260,28 @@ impl Omnibox {
     /// empty when composing stops.
     pub fn preedit(
         &mut self,
-        text: &mut TextContexts,
+        _text: &mut TextContexts,
         composed: &str,
         cursor: Option<(usize, usize)>,
     ) {
-        let mut driver = edit(&mut self.editor, text);
         if composed.is_empty() {
-            driver.clear_compose();
+            self.editor.clear_compose();
         } else {
-            driver.set_compose(composed, cursor);
+            self.editor.set_compose(composed, cursor);
         }
     }
 
     /// `Ime::Commit`: text the input method finished.
-    pub fn commit(&mut self, text: &mut TextContexts, committed: &str) {
-        let mut driver = edit(&mut self.editor, text);
-        driver.clear_compose();
-        driver.insert_or_replace_selection(committed);
+    pub fn commit(&mut self, _text: &mut TextContexts, committed: &str) {
+        self.editor.clear_compose();
+        self.editor.insert_or_replace_selection(committed);
     }
 
     /// Where the IME's candidate window should avoid, in the text's
     /// coordinates.
     pub fn ime_cursor_area(&mut self, text: &mut TextContexts) -> RectF {
-        self.editor
-            .refresh_layout(&mut text.fonts, &mut text.layouts);
-        let area = self.editor.ime_cursor_area();
-        RectF::new(
-            f32_from_f64(area.x0) - self.scroll_x,
-            f32_from_f64(area.y0),
-            f32_from_f64(area.x1 - area.x0),
-            f32_from_f64(area.y1 - area.y0),
-        )
+        let area = self.editor.ime_cursor_area(text);
+        RectF::new(area.x - self.scroll_x, area.y, area.width, area.height)
     }
 
     /// Paints the field's text into `area` (its top left is the text's
@@ -309,14 +295,13 @@ impl Omnibox {
         area: RectF,
     ) {
         let color = theme.color(ColorToken::FieldText);
-        self.editor
-            .refresh_layout(&mut text.fonts, &mut text.layouts);
+        self.editor.refresh_layout(text);
         let layout = self.editor.try_layout().expect("just laid out");
         let top = area.y + ((area.height - layout.height()) / 2.0).round();
         // Keep the caret in view.
         if self.focused {
             if let Some(caret) = self.editor.cursor_geometry(1.0) {
-                let x = f32_from_f64(caret.x0);
+                let x = caret.x;
                 if x - self.scroll_x > area.width - 1.0 {
                     self.scroll_x = x - area.width + 1.0;
                 } else if x < self.scroll_x {
@@ -327,22 +312,15 @@ impl Omnibox {
             self.scroll_x = 0.0;
         }
         let origin = PointF::new(area.x - self.scroll_x, top);
-        let at = |x0: f64, y0: f64, x1: f64, y1: f64| {
-            RectF::new(
-                origin.x + f32_from_f64(x0),
-                origin.y + f32_from_f64(y0),
-                f32_from_f64(x1 - x0),
-                f32_from_f64(y1 - y0),
-            )
-        };
+        let at = |r: RectF| RectF::new(origin.x + r.x, origin.y + r.y, r.width, r.height);
         list.push_op(PaintOp::Save);
         list.push_op(PaintOp::ClipRect {
             rect: area,
             anti_alias: false,
         });
         if self.focused {
-            for (rect, _) in self.editor.selection_geometry() {
-                let rect = at(rect.x0, rect.y0, rect.x1, rect.y1);
+            for rect in self.editor.selection_geometry() {
+                let rect = at(rect);
                 list.push(
                     PaintOp::DrawRect {
                         rect,
@@ -354,26 +332,25 @@ impl Omnibox {
         }
         ui::text::paint_glyphs(list, layout, origin, color);
         // Under the text being composed, a line.
-        if let Some(compose) = self.editor.raw_compose().clone() {
-            let composed = Selection::new(
-                TextCursor::from_byte_index(layout, compose.start, Affinity::Downstream),
-                TextCursor::from_byte_index(layout, compose.end, Affinity::Upstream),
+        for rect in self.editor.compose_geometry() {
+            let underline = RectF::new(
+                origin.x + rect.x,
+                origin.y + rect.bottom() - 1.0,
+                rect.width,
+                1.0,
             );
-            for (area, _) in composed.geometry(layout) {
-                let rect = at(area.x0, area.y1 - 1.0, area.x1, area.y1);
-                list.push(
-                    PaintOp::DrawRect {
-                        rect,
-                        flags: PaintFlags::fill(color),
-                    },
-                    Some(rect),
-                );
-            }
+            list.push(
+                PaintOp::DrawRect {
+                    rect: underline,
+                    flags: PaintFlags::fill(color),
+                },
+                Some(underline),
+            );
         }
         if self.focused
             && let Some(caret) = self.editor.cursor_geometry(1.0)
         {
-            let rect = at(caret.x0, caret.y0, caret.x1, caret.y1);
+            let rect = at(caret);
             list.push(
                 PaintOp::DrawRect {
                     rect,
@@ -384,13 +361,6 @@ impl Omnibox {
         }
         list.push_op(PaintOp::Restore);
     }
-}
-
-fn edit<'a>(
-    editor: &'a mut PlainEditor<()>,
-    text: &'a mut TextContexts,
-) -> parley::PlainEditorDriver<'a, ()> {
-    editor.driver(&mut text.fonts, &mut text.layouts)
 }
 
 /// Where the field's text goes within the field: the field without its

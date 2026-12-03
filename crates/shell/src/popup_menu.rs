@@ -10,12 +10,11 @@
 use base::numerics::{clamp_ceil, clamp_floor, saturated_cast};
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RectF, SizeF};
-use parley::StyleProperty;
 use protocol::TabId;
 use protocol::renderer::{MenuItem, MenuItemKind, PopupMenuResult};
 
-use ui::TextContexts;
 use ui::text as ui_text;
+use ui::{LabelStyle, TextContexts, TextLine};
 
 /// At most this many rows show; the rest scroll (Chrome's list picker's
 /// size).
@@ -375,24 +374,13 @@ fn pickable(item: &MenuItem) -> bool {
 
 /// An item's label on one line, a paragraph of its direction: a group's in
 /// bold.
-fn label(contexts: &mut TextContexts, item: &MenuItem, size: f32) -> parley::Layout<()> {
-    let text = &item.label;
-    let mut builder = contexts
-        .layouts
-        .ranged_builder(&mut contexts.fonts, text, 1.0, true);
-    builder.set_base_direction(if item.rtl {
-        parley::BaseDirection::Rtl
-    } else {
-        parley::BaseDirection::Ltr
-    });
-    builder.push_default(ui_text::font_family());
-    builder.push_default(StyleProperty::FontSize(size));
-    if item.kind == MenuItemKind::Group {
-        builder.push_default(StyleProperty::FontWeight(parley::FontWeight::BOLD));
-    }
-    let mut layout = builder.build(text);
-    layout.break_all_lines(None);
-    layout
+fn label(contexts: &mut TextContexts, item: &MenuItem, size: f32) -> TextLine {
+    contexts.label_styled(
+        &item.label,
+        LabelStyle::new(size)
+            .bold(item.kind == MenuItemKind::Group)
+            .rtl(item.rtl),
+    )
 }
 
 fn fill(list: &mut DisplayItemList, rect: RectF, color: Color) {
