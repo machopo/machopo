@@ -188,10 +188,18 @@
    - 選什麼：`gpu_context::configure_instance_descriptor` 預設 DX12 使用 `DxgiFromVisual` 並允許環境變數覆寫（如 `hwnd` 供 RenderDoc 使用）；`wgpu_renderer::swap_chain_alpha_mode` 優先選 `Opaque`；`window.rs` 在 Windows 上啟用 `WS_EX_NOREDIRECTIONBITMAP`（避開 `winit` `hbrBackground = NULL` 冗餘黑色 redirection surface）；`viz::thread::advance_interval` 沿固定格點推進 `next_begin_frame` 與 `deadline_tick_at`。
    - 不選什麼：不選自寫 Win32 DirectComposition COM（`4B`，須新增大量 `unsafe` 與 `soundness.md` 維護成本），也不引入全域 `timeBeginPeriod(1)`。
    - 理由：零 `unsafe`、改動精簡且於 Windows 11（RX 7900 XTX、WARP、`hwnd` 覆寫與 `about:gpucrash`）真視窗實測全數通過。
+5. **決定 6（第 4 段）：選 `6A`——全平台 swapchain 統一設定 `desired_maximum_frame_latency = 1`**（2026-12-03，使用者決定）。
+   - 選什麼：`wgpu_renderer::configure_surface` 顯式將 `SurfaceConfiguration::desired_maximum_frame_latency` 設為 `SWAP_CHAIN_MAX_FRAME_LATENCY = 1`（由 `wgpu` 依各平台後端能力夾緊套用），取代 `get_default_config` 預設的 `2`。
+   - 不選什麼：不選僅在 Windows 設定（`6B`，造成跨平台延遲行為不一致且讓 macOS／Linux 多排一拍）。
+   - 理由：對齊 Chromium `SwapChainPresenter` 的 `SetMaximumFrameLatency(1)`，避免互動 resize 與輸入在 swapchain 管線多排一幀陳舊畫面（約省 16.7 ms）。
+6. **決定 7（第 4 段）：選 `7B`——閒置首拍 resize 立即送出，並於 `FrameTokenChanged` 解除背壓時一併管線化 flush `pending_resize`／`pending_sidebar_width`**（2026-12-03，使用者決定）。
+   - 選什麼：`BrowserView` 新增純狀態機旗標 `resize_coalescing_active`（零 `Instant` 依賴）；閒置無待處理 resize 且無分頁背壓時，首筆 `schedule_resize`／`resize_sidebar` 直接套用並送出 `UpdateVisualProperties` 與 `DisplayMsg::Resize` 隨後進入合併狀態，同拍內高頻事件照舊合併；當主分頁 `FrameTokenChanged` 解除背壓時，一併管線化 flush `pending_resize`／`pending_sidebar_width`（經 `BrowserWindow::on_contents_event` 補發 `DisplayMsg::Resize`）與 `WebContents::flush_deferred_resize`，直到空閒 `on_ui_begin_frame` 才清除 `resize_coalescing_active` 並退訂。
+   - 不選什麼：不選只做首拍立即送出而連續拖曳仍只等 `UiBeginFrame`（`7A`，快頁會在 `UiBeginFrame` 與分頁 `BeginFrame` 撞拍落回 30 FPS 交替拍）。
+   - 理由：消除起拖／反轉 ~16–24 ms 相位差、讓快頁連續拖曳對齊每一拍 60 Hz `BeginFrame`，同時仍嚴格維持每拍最多 1 次 Chrome 重畫與單筆在途背壓。
 
 ## 待決定
 
-第 4 段三項降延遲優化的細部策略（resize 當幀 `interest` 裁切範圍、`desired_maximum_frame_latency` 平台適用範圍與閒置首拍 resize 立即送出條件）將於第 4 段開工前列選項確認。
+第 4 段剩餘一項降延遲優化（決定 5：resize 當幀 `TileManager::PrepareTiles` 離屏預畫策略）待決定 6／7 實測後確認。
 
 ## 之後的可能
 

@@ -321,6 +321,11 @@ pub struct BrowserView {
     /// Latest interactive sidebar width (CSS px) coalesced until the next Viz
     /// `BeginFrame` for `BROWSER_FRAME_SINK` (or mouse-up).
     pending_sidebar_width: Option<f32>,
+    /// True after a leading-edge interactive window or sidebar resize flushes
+    /// immediately while idle, keeping subsequent high-frequency events in the
+    /// same 60 Hz beat coalesced until `on_ui_begin_frame` sees no remaining
+    /// resize work.
+    resize_coalescing_active: bool,
     /// Where the window is on the screen, CSS px.
     origin: PointF,
     local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
@@ -470,6 +475,7 @@ impl BrowserView {
             scale: 1.0,
             pending_resize: None,
             pending_sidebar_width: None,
+            resize_coalescing_active: false,
             origin: PointF::new(0.0, 0.0),
             local_surface_id_allocator: ParentLocalSurfaceIdAllocator::default(),
             pointer: PointF::new(0.0, 0.0),
@@ -1187,6 +1193,7 @@ impl BrowserView {
     /// restore from empty size).
     pub fn resize(&mut self, size: Size, scale: f32) {
         self.pending_resize = None;
+        self.resize_coalescing_active = false;
         let sidebar_changed = self.pending_sidebar_width.take().is_some_and(|width| {
             let width = self.sidebar_width_in_window(width);
             if width != self.sidebar_width {
@@ -1204,9 +1211,8 @@ impl BrowserView {
             } else if !self.size.is_empty() {
                 self.place_web_views(false);
                 self.update();
-            } else {
-                self.update_ui_needs_begin_frame();
             }
+            self.update_ui_needs_begin_frame();
             return;
         }
         self.size = size;
@@ -1218,48 +1224,60 @@ impl BrowserView {
         self.compositor
             .set_viewport_rect_and_scale(size, scale, local_surface_id);
         self.update();
+        self.update_ui_needs_begin_frame();
     }
 
-    /// Schedules an interactive window resize (`size` physical px at `scale`)
-    /// to flush on the next Viz `BeginFrame`, coalescing high-frequency OS
-    /// resize and DPI-change events.
+    /// Schedules an interactive window resize (`size` physical px at `scale`).
+    ///
+    /// When idle (no active resize beat and no tab awaiting resize activation),
+    /// flushes the leading-edge resize immediately so the renderer receives
+    /// `UpdateVisualProperties` before the next `BeginFrame` (mirroring
+    /// Chromium's `HWNDMessageHandler::OnSize` dispatching immediately and
+    /// relying on backpressure/coalescing for subsequent bursts). Follow-up
+    /// events within the active beat coalesce into `pending_resize` until
+    /// either `FrameTokenChanged` pipelines them or the next Viz `BeginFrame`.
     ///
     /// Initial sizing from an empty (`0x0`) window bypasses coalescing so the
     /// first frame is submitted without waiting for a `BeginFrame`.
-    pub fn schedule_resize(&mut self, size: Size, scale: f32) {
+    ///
+    /// Returns `Some(new_size)` when the output size changed immediately so the
+    /// caller can send `DisplayMsg::Resize(new_size)` on the same FIFO Viz
+    /// channel right after the root frame.
+    pub fn schedule_resize(&mut self, size: Size, scale: f32) -> Option<Size> {
         if self.size.is_empty() {
             self.resize(size, scale);
-            return;
+            return (!size.is_empty()).then_some(size);
         }
         if (size, scale) == (self.size, self.scale) {
             self.pending_resize = None;
             self.update_ui_needs_begin_frame();
-            return;
+            return None;
+        }
+        if self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = true;
+            let (output_resized, needs_update) =
+                self.apply_interactive_resize(Some((size, scale)), None);
+            if needs_update {
+                self.update();
+            }
+            self.update_ui_needs_begin_frame();
+            return output_resized;
         }
         if self.pending_resize == Some((size, scale)) {
-            return;
+            return None;
         }
         self.pending_resize = Some((size, scale));
         self.update_ui_needs_begin_frame();
+        None
     }
 
-    /// Handles a Viz `BeginFrame` for `BROWSER_FRAME_SINK`: ticks interactive
-    /// resize backpressure deadlines, flushes coalesced window/sidebar resizes
-    /// (and any deferred per-tab resize whose backpressure cleared), and always
-    /// answers Viz with either a submitted `CompositorFrame` or
-    /// `DidNotProduceFrame`.
-    ///
-    /// Returns `Some(new_size)` if the window output size changed on this
-    /// frame so the caller can send `DisplayMsg::Resize(new_size)` on the same
-    /// FIFO Viz channel immediately after the root frame.
-    pub fn on_ui_begin_frame(&mut self) -> Option<Size> {
-        for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
-            contents.tick_resize_backpressure();
-        }
-
-        let pending_resize = self.pending_resize.take();
-        let pending_sidebar = self.pending_sidebar_width.take();
-
+    /// Applies an interactive window and/or sidebar resize, returning
+    /// `(output_resized, needs_update)`.
+    fn apply_interactive_resize(
+        &mut self,
+        pending_resize: Option<(Size, f32)>,
+        pending_sidebar: Option<f32>,
+    ) -> (Option<Size>, bool) {
         let mut output_resized = None;
         let mut needs_update = false;
 
@@ -1290,6 +1308,28 @@ impl BrowserView {
                 needs_update = true;
             }
         }
+        (output_resized, needs_update)
+    }
+
+    /// Handles a Viz `BeginFrame` for `BROWSER_FRAME_SINK`: ticks interactive
+    /// resize backpressure deadlines, flushes coalesced window/sidebar resizes
+    /// (and any deferred per-tab resize whose backpressure cleared), and always
+    /// answers Viz with either a submitted `CompositorFrame` or
+    /// `DidNotProduceFrame`.
+    ///
+    /// Returns `Some(new_size)` if the window output size changed on this
+    /// frame so the caller can send `DisplayMsg::Resize(new_size)` on the same
+    /// FIFO Viz channel immediately after the root frame.
+    pub fn on_ui_begin_frame(&mut self) -> Option<Size> {
+        for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
+            contents.tick_resize_backpressure();
+        }
+
+        let pending_resize = self.pending_resize.take();
+        let pending_sidebar = self.pending_sidebar_width.take();
+
+        let (output_resized, mut needs_update) =
+            self.apply_interactive_resize(pending_resize, pending_sidebar);
 
         let mut flushed_deferred = false;
         for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
@@ -1307,18 +1347,32 @@ impl BrowserView {
             // either a submitted frame or `DidNotProduceFrame`.
             self.compositor.did_not_produce_frame();
         }
+        if !needs_update && !self.any_tab_has_pending_resize_work() {
+            self.resize_coalescing_active = false;
+        }
         self.update_ui_needs_begin_frame();
         output_resized
     }
 
+    fn any_tab_has_pending_resize_work(&self) -> bool {
+        self.tabs
+            .iter()
+            .chain(self.others.iter())
+            .any(WebContents::has_pending_resize_work)
+    }
+
+    fn can_flush_interactive_resize_immediately(&self) -> bool {
+        !self.resize_coalescing_active
+            && self.pending_resize.is_none()
+            && self.pending_sidebar_width.is_none()
+            && !self.any_tab_has_pending_resize_work()
+    }
+
     fn wants_ui_begin_frame(&self) -> bool {
-        self.pending_resize.is_some()
+        self.resize_coalescing_active
+            || self.pending_resize.is_some()
             || self.pending_sidebar_width.is_some()
-            || self
-                .tabs
-                .iter()
-                .chain(self.others.iter())
-                .any(WebContents::has_pending_resize_work)
+            || self.any_tab_has_pending_resize_work()
     }
 
     fn update_ui_needs_begin_frame(&mut self) {
@@ -1743,17 +1797,31 @@ impl BrowserView {
                 self.sidebar_width = width;
                 self.relayout();
             }
+            if self.pending_resize.is_none() && !self.any_tab_has_pending_resize_work() {
+                self.resize_coalescing_active = false;
+            }
+            self.update_ui_needs_begin_frame();
         }
         self.update();
     }
 
     /// Schedules the sidebar `width` CSS px wide, as far as it may be in this
-    /// window (`sidebar_width_in_window`), to flush on the next Viz
-    /// `BeginFrame` (or immediately on mouse-up).
+    /// window (`sidebar_width_in_window`), flushing the leading-edge move
+    /// immediately while idle and coalescing follow-up moves onto Viz's
+    /// `BeginFrame` cadence (or mouse-up).
     fn resize_sidebar(&mut self, width: f32) {
         let width = self.sidebar_width_in_window(width);
         if width == self.sidebar_width {
             self.pending_sidebar_width = None;
+            self.update_ui_needs_begin_frame();
+            return;
+        }
+        if self.can_flush_interactive_resize_immediately() {
+            self.resize_coalescing_active = true;
+            let (_, needs_update) = self.apply_interactive_resize(None, Some(width));
+            if needs_update {
+                self.update();
+            }
             self.update_ui_needs_begin_frame();
             return;
         }
@@ -2203,29 +2271,40 @@ impl BrowserView {
                 let Some(tab) = tab else {
                     return Vec::new();
                 };
+                let is_frame_token_changed = matches!(event, ContentsEvent::FrameTokenChanged(..));
                 let was_resize_pending = self
                     .contents(tab)
                     .is_some_and(WebContents::is_resize_ack_pending);
                 if let Some((contents, mut peers, hosts)) = self.contents_peers_and_hosts_mut(tab) {
                     contents.on_navigation_event_with(hosts, &mut peers, event);
                 }
-                let cleared_resize_ack = was_resize_pending
+                let cleared_resize_ack = is_frame_token_changed
+                    && was_resize_pending
                     && self
                         .contents(tab)
                         .is_some_and(|c| !c.is_resize_ack_pending());
-                if cleared_resize_ack
-                    && self
+                if cleared_resize_ack {
+                    // Pipeline both newly coalesced window/sidebar resizes and
+                    // any per-tab deferred resize immediately when Viz
+                    // activates the previous `LocalSurfaceId` (Chromium's
+                    // `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation`
+                    // calling `SynchronizeVisualProperties`), so the next size
+                    // reaches the renderer before the upcoming `BeginFrame`
+                    // instead of colliding with it and alternating odd/even
+                    // frames.
+                    let pending_resize = self.pending_resize.take();
+                    let pending_sidebar = self.pending_sidebar_width.take();
+                    let (_, mut needs_update) =
+                        self.apply_interactive_resize(pending_resize, pending_sidebar);
+                    if self
                         .contents_mut(tab)
                         .is_some_and(WebContents::flush_deferred_resize)
-                {
-                    // Pipeline the next deferred resize to the renderer
-                    // immediately when Viz activates the previous
-                    // `LocalSurfaceId` (Chromium's
-                    // `RenderWidgetHostImpl::OnRenderFrameMetadataChangedAfterActivation`
-                    // calling `SynchronizeVisualProperties`), so it arrives
-                    // before the next `BeginFrame` instead of waiting an extra
-                    // UI tick and alternating odd/even frames.
-                    self.update();
+                    {
+                        needs_update = true;
+                    }
+                    if needs_update {
+                        self.update();
+                    }
                 }
                 self.forget_replaced_renderer(tab);
                 self.update_ui_needs_begin_frame();

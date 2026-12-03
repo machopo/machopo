@@ -700,19 +700,21 @@ impl ApplicationHandler<ShellEvent> for App {
             let viz = running.browser.viz();
             let _ = viz.send(VizMsg::Display(DisplayMsg::ForceRedraw));
         }
+        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+            // A `Resized` with the new physical size follows; both coalesce
+            // onto the active resize beat. A forced scale stays.
+            running.browser.schedule_resize(
+                size_of(running.window.inner_size()),
+                f32_from_f64(running.forced_scale.unwrap_or(scale_factor)),
+            );
+        }
         let view = running.browser.view_mut();
         match event {
             WindowEvent::CloseRequested => return self.exit(event_loop),
             // Above: they go to Viz too.
-            WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {}
-            // A `Resized` with the new physical size follows; both coalesce
-            // onto the next Viz `BeginFrame`. A forced scale stays.
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                view.schedule_resize(
-                    size_of(running.window.inner_size()),
-                    f32_from_f64(running.forced_scale.unwrap_or(scale_factor)),
-                );
-            }
+            WindowEvent::Resized(_)
+            | WindowEvent::RedrawRequested
+            | WindowEvent::ScaleFactorChanged { .. } => {}
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(scale);
                 running.pointer = PointF::new(p.x, p.y);
@@ -818,7 +820,7 @@ impl ApplicationHandler<ShellEvent> for App {
                 {
                     session.on_contents_event(tab, &event, &mut running.browser);
                 }
-                running.browser.view_mut().on_contents_event(tab, event)
+                running.browser.on_contents_event(tab, event)
             }
             ShellEvent::UiBeginFrame => {
                 running.browser.on_ui_begin_frame();
