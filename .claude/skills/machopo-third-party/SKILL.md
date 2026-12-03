@@ -1,7 +1,7 @@
 ---
 name: machopo-third-party
 description: >-
-  修改或升級 `../third_party/` 的 fork（`rusty_v8`、`parley`、`taffy`、`vello`、`wasmtime`）、
+  修改或升級 `../third_party/` 的 fork（`rusty_v8`、`taffy`、`vello`、`wasmtime`）、
   WPT、獨立專案 `elise` / `sunaba`，或調整 `third_party.toml` 與 Rust toolchain 版本時使用。
 ---
 
@@ -12,11 +12,11 @@ description: >-
 ## 共用原則
 
 - **改 fork 要盡量小**：程式裡用 `machopo:` 註解標出來，並記在該 fork 的 `README.machopo.md` 的「Local modifications」。fork 用自己 `rust-toolchain.toml` 釘住的版本也要能編（有釘的話）。
-- **不要對上游開 issue、PR 或留言**（rusty_v8、parley、taffy、web-platform-tests、html5ever……）：要回報的事先在本地寫好草稿給人審核。
+- **不要對上游開 issue、PR 或留言**（rusty_v8、taffy、vello、web-platform-tests、html5ever……）：要回報的事先在本地寫好草稿給人審核。
 - **同步 `third_party.toml` 與 push 順序**：fork 每多一個 commit（只改 `README.machopo.md` 的也算），在同一次改動裡更新 machopo 的 `third_party.toml`，**先 push fork、再 push machopo**（每台機器的 `python3 scripts/ci.py third-party` 與 `test.py` 會檢查 pin 是否對得上）。
 - **`../third_party/wpt` 是上游原樣，不要改它**：要跑哪些測試、預期結果、怎麼換 commit 都在 `tests/wpt/`（見 `tests/wpt/README.md`）。
 
-## `parley`、`taffy`、`vello`
+## `taffy`、`vello`
 
 - 緊跟上游 `main`，上游優先：fork 上每個 commit 只做一件事、帶 fork 自己的測試，寫成可以直接送上游的樣子，並在 `README.machopo.md` 的「Local modifications」標明上游狀態（只在 fork 的寫理由）。`README.machopo.md` 是最後一個、只改它的 commit。
 - 每個 commit 對應 `patches/<名稱>/` 底下的一個 patch：fork 多 commit 時更新 `third_party.toml` 的 `rev`（rebase 到上游新 commit 時連同 `upstream_rev`），再用 `python3 scripts/ci.py patches <名稱>` 匯出；`ci.py third-party` 會檢查 patch 套在 `upstream_rev` 上是否與 `rev` 一致。

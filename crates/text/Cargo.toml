@@ -30,7 +30,5 @@ tracing.workspace = true
 unicode-bidi.workspace = true
 
 [dev-dependencies]
-# Cross-check tests against existing `parley` output during migration.
-parley.workspace = true
 # Synthetic OpenType fonts with targeted GPOS/GSUB rules for word-cache tests.
 write-fonts.workspace = true

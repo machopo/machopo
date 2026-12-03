@@ -87,7 +87,7 @@ rustix = { version = "1", default-features = false, features = ["std", "time", "
 # In the tree already, through rustix and nearly everything else.
 libc = "0.2"
 # Mapping a memfd (`ipc`'s shared memory on Linux) without `unsafe` of our
-# own; in the tree already, through parley's fontique.
+# own; in the tree already, through `fontique`.
 memmap2 = "0.9"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -124,8 +124,7 @@ vello_cpu = { path = "../third_party/vello/vello_cpu", default-features = false,
 # vello_cpu's own, for Viz to plan its blur as raster's is planned.
 vello_common = { path = "../third_party/vello/vello_common", default-features = false, features = ["std"] }
 glifo = { path = "../third_party/vello/glifo", default-features = false, features = ["std"] }
-# A variable font's axis values as the coordinates Vello draws with: the
-# version parley already pulls in.
+# Font metrics and variable-font axis coordinates (`text` and Vello).
 skrifa = "0.49"
 # PNG's deflate, to read back what `png` wrote (raster's tests).
 fdeflate = "0.3"
@@ -143,11 +142,9 @@ xml5ever = "0.40"
 cssparser = "0.37"
 selectors = "0.40"
 precomputed-hash = "0.1"
-# Grapheme clusters for editing text controls: the version parley's
-# `parley_engine` already pulls in, with its built-in data.
+# UAX #14 line breaking and UAX #29 grapheme/word segmentation (`text`, editing).
 icu_segmenter = { version = "2.3", features = ["compiled_data"] }
-# Bidi classes, for HTML's `dir="auto"`: the version `parley_engine`
-# already pulls in, with its built-in data.
+# Unicode properties for bidi, script, emoji, and HTML's `dir="auto"`.
 icu_properties = { version = "2.3", features = ["compiled_data"] }
 # Unicode normalization for OpenType shaping (`text`).
 icu_normalizer = { version = "2.3", features = ["compiled_data"] }
@@ -158,12 +155,6 @@ harfrust = "0.15"
 # UAX #9 bidirectional algorithm (`text`), driven by `icu_properties` via
 # `BidiDataSource` so no duplicate Unicode bidi tables are compiled in.
 unicode-bidi = { version = "0.3", default-features = false }
-# Text layout (fontique finds fonts; DirectWrite on Windows). Our fork's
-# `machopo` branch (upstream main plus our changes), next to the repo
-# (`../third_party`, each project its own repository); see
-# ../third_party/parley/README.machopo.md; each change is a patch in
-# `patches/parley/`.
-parley = { path = "../third_party/parley/parley" }
 # SVG's own attribute syntax: path data and the `transform` attribute's
 # list (CSS values go through `cssparser`).
 svgtypes = "0.16"
@@ -174,8 +165,7 @@ kurbo = "0.13"
 # our changes, each a patch in `patches/taffy/`), next to the repo; see
 # ../third_party/taffy/README.machopo.md.
 taffy = { path = "../third_party/taffy", default-features = false, features = ["std", "block_layout", "float_layout", "flexbox", "grid", "content_size", "calc"] }
-# Only to split faces out of font collections for Skia; the version parley
-# already pulls in.
+# OpenType table reading (`text`, `layout`, and splitting font collections).
 read-fonts = "0.46"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Rust's allocator in the `machopo` executable (`shell`): mimalloc v3, built with

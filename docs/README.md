@@ -19,7 +19,7 @@
 | `crates/*/README.md` | 那個 crate 的 API、使用規則、怎麼修改、測試怎麼跑；各子系統怎麼運作也寫在這裡。`crates/shell/README.md` 另外放視窗裡的鍵盤和滑鼠操作 | 進度 |
 | `crates/bindings/soundness.md` | `bindings` 的安全論證（DOM 的 GC 的在 elise 的 `docs/`，process 的 sandbox 的在 sunaba 的 `docs/`）：假設、不變式、找到的漏洞、mutation test、人工審查清單 | API 教學 |
 | `crates/ipc/soundness.md` | `ipc` 的安全論證：要保證的性質、信任誰、對 kernel 的假設（每個平台）、不變式、每一處 `unsafe`、修改時要審查什麼 | API 和各部分怎麼運作（在它的 README） |
-| `../third_party/*/README.machopo.md` | 放在 machopo 旁邊、各自是 git repo 的第三方專案裡，上游的 fork（`machopo` 分支；`../third_party/wpt` 是上游本身、不改，沒有這個檔，見 `tests/wpt/README.md`）：上游和分支的起點、為什麼 fork、本地的修改（`machopo` 分支上的 commit；parley 和 taffy 的另外標明上游的狀態，每個也是 machopo 的 `patches/<名稱>/` 底下的 patch）、怎麼更新。用英文 | 設計理由（寫在對應的 RFC） |
+| `../third_party/*/README.machopo.md` | 放在 machopo 旁邊、各自是 git repo 的第三方專案裡，上游的 fork（`machopo` 分支；`../third_party/wpt` 是上游本身、不改，沒有這個檔，見 `tests/wpt/README.md`）：上游和分支的起點、為什麼 fork、本地的修改（`machopo` 分支上的 commit；taffy 和 vello 的另外標明上游的狀態，每個也是 machopo 的 `patches/<名稱>/` 底下的 patch）、怎麼更新。用英文 | 設計理由（寫在對應的 RFC） |
 | repo 根目錄的 `README.md` | 入口，英文：這是什麼、從哪幾份文件讀起、怎麼放第三方的專案、怎麼 build 和跑、常用的測試指令、哪些部分用哪一種授權（條文在 `LICENSE-MIT`、`LICENSE-APACHE`） | 設計、細節（寫在各自的文件） |
 | repo 根目錄的 `CLAUDE.md`、`AGENTS.md` | 給 AI 助手的常駐核心約定（先讀導覽、怎麼做決定、不要做的事、程式碼紅線）；`AGENTS.md` 直接引入 `CLAUDE.md` 供支援它的工具共用，不另存副本。在 repo 裡，`sanity.py docs` 也檢查它 | 設計、進度、特定任務的長篇操作手冊（寫在 `.claude/skills/` 或它指向的文件裡） |
 | `.claude/skills/*/SKILL.md`、`.agents/skills.json` | 按任務載入的操作手冊與檢查清單（測試、RFC 流程、soundness、第三方 fork、效能基準、新增 Web 平台功能）；`.agents/skills.json` 指向 `.claude/skills` 讓不同 AI 工具共用同一份。`sanity.py docs` 同樣檢查其中的路徑與章節引用 | 重複抄寫 `docs/` 或 `soundness.md` 的正文（只寫觸發條件與步驟、指向唯一來源） |
@@ -43,7 +43,7 @@
 
 實作常常和規劃不同。發現時就更新 RFC，不要等到做完：
 - **改原本的段落，不要在後面追加一段新的**。追加會讓舊的規劃文字和新的做法同時存在、互相矛盾。
-- **留下理由**：寫出原本打算怎麼做、為什麼改掉。例如「原本打算用 parley 的 `WhiteSpaceCollapse`，但它會在每個 span 的頭尾各自 trim，所以改成自己處理」。以後有人想改回去時，才知道那條路試過了。
+- **留下理由**：寫出原本打算怎麼做、為什麼改掉。例如「原本打算用第三方函式庫內建的空白摺疊，但它會在每個 span 的頭尾各自 trim，所以改成自己處理」。以後有人想改回去時，才知道那條路試過了。
 - **找到的 bug 或反例**，連同是哪個測試抓到的，寫進對應的設計段落。
 
 ## 完成一步時
@@ -92,7 +92,7 @@ RFC 的「分階段」裡的一步（或再細分的一段）做完時。那份 
 
 - **調整 Rust 版本**：`rust-toolchain.toml` 和 workspace 的 `rust-version` 一起調；elise 和 sunaba 釘著同樣的版本，一起調（elise 的 compile-fail 預期輸出用 `TRYBUILD=overwrite` 重新產生，並檢查 diff；兩者各自的 `rust-toolchain.toml` 和 `rust-version` 也一起調，push、等它們的 CI；之後照下面改 elise 或 sunaba 的那一條各發一版）。釘住 toolchain，測的就是 `rust-version` 宣稱支援的版本（只寫 `rust-version`、實際用 rustup 預設的 nightly 編，最低版本就從來沒驗證過）；compile-fail 的預期輸出要確認每個檔案的錯誤種類和位置沒變，只有措辭和排版不同。
 - **升級 `v8` crate**：先把 `../third_party/rusty_v8` 的 `machopo` 分支 rebase 到新的版本（見它的 `README.machopo.md`），跑 `python scripts/ci.py v8` 在本機重編 V8、設 `RUSTY_V8_ARCHIVE` 測過，再照 `crates/bindings/soundness.md` 的「需要人工審查的地方」重新確認假設；最後在 fork 推新的 release tag，把 `.cargo/config.toml` 的 `RUSTY_V8_MIRROR_TAG` 換過去、拿掉 `third_party.toml` 的 `[rusty_v8]` 的 `rev`，跑 `python scripts/ci.py third-party` 確認 `../third_party/rusty_v8` 在同一個 tag。
-- **更新 parley、taffy 或 vello 的 fork**：在 `../third_party/parley`、`../third_party/taffy` 或 `../third_party/vello` 的 `machopo` 分支 commit 並 push，在同一次改動裡把 `third_party.toml` 的 `rev` 換成那個 commit（只改 `README.machopo.md` 的也一樣；rebase 到上游的新 commit 時連同 `upstream_rev`），用 `python3 scripts/ci.py patches <名稱>` 重新匯出 `patches/<名稱>/`，先 push fork 再 push machopo。別台機器的 `ci.py third-party` 只拿得到 push 過的 commit，也檢查 patch 和 `rev` 一致。fork 的 `README.machopo.md` 的「Local modifications」跟著改，連同上游的狀態。
+- **更新 taffy 或 vello 的 fork**：在 `../third_party/taffy` 或 `../third_party/vello` 的 `machopo` 分支 commit 並 push，在同一次改動裡把 `third_party.toml` 的 `rev` 換成那個 commit（只改 `README.machopo.md` 的也一樣；rebase 到上游的新 commit 時連同 `upstream_rev`），用 `python3 scripts/ci.py patches <名稱>` 重新匯出 `patches/<名稱>/`，先 push fork 再 push machopo。別台機器的 `ci.py third-party` 只拿得到 push 過的 commit，也檢查 patch 和 `rev` 一致。fork 的 `README.machopo.md` 的「Local modifications」跟著改，連同上游的狀態。
 - **rusty_v8 的 fork 只改了 Rust**（`.rs`，和 `.md`、`.github/` 的 CI 設定）：不用發新的 release，在 `machopo` 分支 commit 並 push，把 `third_party.toml` 的 `[rusty_v8]` 的 `rev` 換成那個 commit，跑 `python scripts/ci.py third-party` 確認 tag 之後沒有改到 prebuilt 裡的東西。動到 C++、`Cargo.toml` 或 `v8` submodule 時照上一條發新的 release；release 之前可以先在本機 commit、`rev` 指過去，設 `RUSTY_V8_ARCHIVE` 連結本機編的 V8（`ci.py third-party` 這時不檢查 prebuilt），發 release 時換 tag、拿掉 `rev`。
 - **改 elise 或 sunaba**（DOM 的 GC、process 的 sandbox 的機制；machopo 用它們在 crates.io 的 release，`Cargo.lock` 釘住）：在它們的 repo（https://github.com/wusyong/elise、https://github.com/wusyong/sunaba）改，push、等它的 CI 通過。發布之前要在 machopo 裡試，照根目錄的 `README.md` 在 machopo 上一層的 `.cargo/config.toml` 用 `[patch.crates-io]` 指向旁邊的 checkout（elise 是 `elise` 和 `elise-derive` 兩個）；它作用到那一層的每個 machopo 的 checkout 和 wasmtime 的 fork，`Cargo.lock` 跟著變，不 commit。發一版：相容的改動升第三位（0.1.0 → 0.1.1），不相容的升第二位（0.1 → 0.2，workspace 的 `Cargo.toml` 一起改；elise 的連同 wasmtime 的 fork 的 `../third_party/wasmtime/crates/wasmtime/Cargo.toml`，fork 多一個 commit、更新 `third_party.toml`）；elise 先發 `elise-derive` 再發 `elise`，版本一樣。然後拿掉 patch、`cargo update -p <名稱>`，`Cargo.lock` 和用到新版的 machopo 的改動在同一次改動裡 commit。machopo 只 commit 發布了的版本，CI 照 `Cargo.lock` 拿。發布由人做。
 - **換 WPT 的 commit、加跑 WPT 的測試**：照 `tests/wpt/README.md` 的「Updating」做（commit 在 `third_party.toml`），並更新那裡的 commit 和數字。

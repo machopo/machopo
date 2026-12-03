@@ -13,9 +13,9 @@ goes to the innermost frame of its stack that says what work it is:
   builtins, the runtime), "V8 API" when machopo or Blink does; V8's GC is GC;
 - Skia's frames look outward: canvas under a canvas, else paint;
 - machopo's by crate (`dom` and `dom_api` are DOM, `dom_js` and `bindings` are
-  bindings, `layout::text` and parley text, the rest of `layout` and taffy
-  box layout...), Blink's by class name (style before text: `FontBuilder` is
-  style);
+  bindings, `layout::text`, `layout::inline` and `text` are text, the rest of
+  `layout` and taffy box layout...), Blink's by class name (style before text:
+  `FontBuilder` is style);
 - the sampling's own (V8's perf map, its GC log, the trace) is left out.
 
 A suite's share of each kind, times its time when not sampled (its median
@@ -104,7 +104,7 @@ CRATES = {
     "elise": "GC",
     "style": "style", "style_resolver": "style", "css": "style", "selectors": "style", "computed_style": "style",
     "cssparser": "style", "animation": "style",
-    "parley": "text", "parley_engine": "text", "harfrust": "text", "fontique": "text", "skrifa": "text",
+    "text": "text", "harfrust": "text", "fontique": "text", "skrifa": "text",
     "read_fonts": "text", "swash": "text", "icu_segmenter": "text", "icu_properties": "text",
     "icu_normalizer": "text", "icu_collections": "text", "unicode_bidi": "text", "unicode_segmentation": "text",
     "unicode_linebreak": "text",
@@ -129,7 +129,7 @@ def rust_kind(frame: str) -> str | None:
     if not crate:
         return None
     crate = crate.group(1)
-    if crate == "layout" and re.match(r"<?layout::(text|font|shaping|line|bidi)", frame):
+    if crate == "layout" and re.match(r"<?layout::(text|inline|font|shaping|line|bidi)", frame):
         return "text"
     if crate == "bindings" and re.match(r"<?bindings::(unified_heap|gc_platform)", frame):
         return "GC"

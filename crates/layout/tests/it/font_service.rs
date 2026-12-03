@@ -283,7 +283,7 @@ fn each_family_script_and_file_is_asked_for_once() {
 }
 
 /// The scripts whose fallback is asked for before a text is shaped: each
-/// script it has a character of; Latin for one of none (as parley shapes
+/// script it has a character of; Latin for one of none (as `text` shapes
 /// it); and Han's with the first. SVG and a canvas shape a text of their
 /// own after it (an `x` for the line height, a space for the metrics),
 /// which may ask for Latin's.
@@ -555,7 +555,7 @@ fn names_are_the_browsers_then_the_collections_own() {
 #[test]
 fn a_generic_family_is_asked_for_when_it_is_used() {
     let mut generics = vec![Vec::new(); GENERICS.len()];
-    // In parley's order: `sans-serif`, `serif`, `monospace`, `cursive`.
+    // In fontique's order: `sans-serif`, `serif`, `monospace`, `cursive`.
     generics[1] = vec![0];
     generics[2] = vec![1];
     generics[3] = vec![2];

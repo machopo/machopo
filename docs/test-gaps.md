@@ -210,10 +210,10 @@
 | machopodriver 等 `load` 時也比對分頁（`Session::wait_for_load` 的 `frame_id`，照 chromedriver） | loader 的 id 是每個分頁自己的導覽的號碼，要等的導覽還沒 `load` 時、別的分頁剛好有同號的導覽在背景載入完，才看得出差別；`load` 由 renderer 在 load 事件時送，背景的分頁也送，所以不是等價的，但要排出兩個分頁同號又同時的導覽 | 審查 | `shell` 的 `webdriver` 測試能讓背景的分頁的導覽停在指定的號碼時補（例如先在一個分頁多導覽幾次） |
 | renderer 只在 `RendererFlags::automation` 時處理自動化專用的 message（`WebDriver`：情境的查詢和捲動也是它的指令），沒有時只記 log | `renderer` 的測試沒有直接送 message 給 render thread 的工具，`shell` 的測試都帶著 automation，沒有在沒有 automation 時送這幾種的 | 審查 | `renderer` 有送 message、看回答的測試工具時，沒有 automation 的 renderer 收到這幾種 message 都不回答 |
 | 選取在 `<br>` 之後、後面沒有別的子節點時，caret 畫在那個 `<br>` 的那一行（`renderer` 的 `selection::caret`）；後面還有子節點時不照這樣畫 | 拿掉「後面沒有」這個條件沒有測試失敗：後面是空的 inline 元素或 `<img>` 這類時，machopo 本來就畫不出 caret（Chrome 畫在下一行的開頭），拿掉之後畫在上一行，兩種都和 Chrome 不同，沒有 Chrome 的值能寫進測試 | 審查 | caret 照 Blink 的 canonical position 放的時候（例如落在空的 inline 元素前面），補那個位置的測試 |
-| parley fork 判斷字型的規則和空白時，讀不懂的表當成跨過空白（`space.rs` 的 `space_reach`） | 沒有表壞掉的測試字型；改成「不碰空白」沒有測試失敗。debug build 的比對（以字為單位的和整段的）在真的遇到時會抓到 | 審查 | 現做一個表被截斷的字型時補一個 |
-| parley fork 判斷字型的規則和空白時，24-bit 的 GSUB、GPOS 格式（`space.rs`） | 測試字型沒有一個用這些格式；讀不懂的一律當成跨過空白（整段 shape），只會比較慢 | 審查 | 有了用這些格式的測試字型時補一個 |
-| parley fork 以字為單位 shaping 時，buffer 帶 safe-to-concat 旗標的照樣整段（`shape_segment` 的 `has_safe_to_concat_flags`） | parley 一律不要這些旗標，條件走不到；拿掉它沒有測試失敗 | 審查 | parley 開始要這些旗標時補一個 |
-| 選字型記住的第一個字型只算有 charmap 的（parley fork 的 `FontSelector` 的 `first_font`） | 拿掉這個條件沒有測試失敗：測試字型（Ahem、Lato）都有 charmap，沒有一個字型能測；快速路徑自己也要先拿到 charmap，所以只影響「每個字型都沒有 charmap」時改用 last-resort 字型 | 審查；條件是上游原本就有的（它只記住有沒有這樣的字型） | 有了沒有 charmap 的測試字型時（例如測 last-resort 字型）補一個 |
+| `text` 判斷字型的規則和空白時，讀不懂的表當成跨過空白（`shape/space.rs` 的 `space_reach`） | 沒有表壞掉的測試字型；改成「不碰空白」沒有測試失敗。debug build 的比對（以字為單位的和整段的）在真的遇到時會抓到 | 審查 | 現做一個表被截斷的字型時補一個 |
+| `text` 判斷字型的規則和空白時，24-bit 的 GSUB、GPOS 格式（`shape/space.rs`） | 測試字型沒有一個用這些格式；讀不懂的一律當成跨過空白（整段 shape），只會比較慢 | 審查 | 有了用這些格式的測試字型時補一個 |
+| `text` 以字為單位 shaping 時，buffer 帶 safe-to-concat 旗標的照樣整段（`shape/mod.rs` 的 `produce_unsafe_to_concat`） | 目前呼叫端一律設為 `false`，條件走不到；拿掉它沒有測試失敗 | 審查 | 有呼叫端需要這些旗標時補一個 |
+| 選字型記住的第一個字型只算有 charmap 的（`text` 的 `FontSelector` 的 `first_font`） | 拿掉這個條件沒有測試失敗：測試字型（Ahem、Lato）都有 charmap，沒有一個字型能測；快速路徑自己也要先拿到 charmap，所以只影響「每個字型都沒有 charmap」時改用 last-resort 字型 | 審查 | 有了沒有 charmap 的測試字型時（例如測 last-resort 字型）補一個 |
 | `browser` 的 `navigation::links::idle_callbacks` 偶爾失敗（整個 binary 平行跑 90 次裡 2 次）：第一個 `chain` 的 `timeRemaining()` 不在 (0, 50]；`shell` 的 `script::an_idle_deadline_is_the_callbacks` 也一樣（2026-11-30 在 `cargo test --workspace` 裡一次：parent 的 callback 的 `timeRemaining()` 不大於 0；單獨跑和整個 `shell` 的 binary 跑十次都過） | 推測有 frame 要畫時 idle period 結束在下一個 frame（renderer 的 `idle_period_deadline`），只要還沒過就開始，剩下的可能不到 1 ms，平行跑時 callback 晚一點就過了期限 | 重跑看得出來是它 | 查 Chrome 的 `IdleHelper` 會不會開這麼短的 idle period，再決定要不要設最短的長度 |
 | DOM 點連結時，修飾鍵和中鍵決定新分頁在背景或前景（`dom_api` 的 `follow_hyperlink`） | 新分頁由 browser 開，headless 的測試只看得到原本的分頁：`shell` 的 `documents::links_the_user_follows` 守著「`target=_blank` 開新分頁、原本的頁不導覽」，但看不出是哪一種新分頁；`dom_js` 的測試只能給 script 的（不 trusted）點擊 | 審查 | `shell` 的測試能看到 browser 開了哪種分頁時（例如 `automation_pipe` 的分頁清單），補 Ctrl、Shift、中鍵的點擊 |
 | transition 和 CSS animation 的時間（`shell` 的 `transitions`、`css_animations`，情境 `transitions`、`css-animations`） | renderer 的時鐘是真實的時間，測試推不動它：中途的值只能用負的 delay、很長的 duration 固定，「剛好結束」要等真的時間過去 | 負的 delay 和長的 duration；`animation`、`style_resolver` 的測試直接給時間（事件的時間和 elapsed time 也在那裡測）；短的動畫只測事件和結束的值。一起跑的測試搶 CPU 時，兩個 frame 可能隔得比一段短的動畫還久，一次 `tick` 就跳過中間的事件（`a_removed_element_cancels` 原本的 30 ms 在 Linux 上就這樣失敗）：等中途的事件的測試，動畫至少還要跑一秒左右 | 要測時間點更細的行為時，讓 renderer 的 `Clock` 可以注入（測試一步步推） |
@@ -294,7 +294,7 @@
   - DOM 的 `createElement` 用 front 預測時查到的名稱編號直接建元素（`dom_api` 的 `document::create_element`，HTML 文件裡小寫、沒有 `-` 的名稱）：不用時照樣轉小寫、intern（連 HTML 的命名空間字串一起查），結果一樣。預測本身由 `dom_js` 的 `wrappers_wasted` 計數守著（`wrappers::create_element_foresees_its_wrapper`），省掉的 intern 沒有計數。現在靠 `bench.py calls` 的 `createElement`（2026-11-04：2231 條指令，不用時約多 300）。要數：`names::intern` 查表的次數。
   - style 走訪帶下來的狀態（`style`）：`dom` 的 `forget_removed` 只看這次走訪遇到的被移除的根、`rendered` 和 `moved` 跟著走訪往下帶、不為每個元素往上走祖先。要數：每次 recalc 檢查的 `removed` 項數、往上走祖先的步數。
   - cascade 的浪費（`computed_style`、`style_resolver`）：initial style 只建一次（`thread_local`）、CSS-wide keyword 不 clone 整個 style、cascade 只走有勝出宣告的 longhand（`Declared`：改成走全部的 longhand 結果一樣，只是每個元素多跑三趟兩百多格；2026-10-21 量到 blink-perf 的 `CustomProperties*Inheritance` 差 10% 左右）。要數：`ComputedStyle::initial()` 建了幾次、整個 style 被 clone 幾次。
-  - 文字（`layout` 的 `text.rs`、parley fork）：選字型記住的第一個字型（`first_font`）、`TextSource::clusters` 從上一次的位置往後找。要數：完整的字型 query、退回二分搜尋的次數。
+  - 文字（`text` 的 `fonts.rs`、`layout` 的 `text.rs`）：選字型記住的第一個字型（`first_font`）、`TextSource::clusters` 從上一次的位置往後找。要數：完整的字型 query、退回二分搜尋的次數。
 - **DOM 的 binding 不讓結果經過記下再讀回**（`dom_js` 的 `front.rs`、`dom` 的 `DomString`）：已經是 V8 的結果（wrapper、快取裡的字串、不用配置的值）在操作裡就寫進 return value，只把要配置的記下；`DomString` 的旗標是一整格，不是 `bool`。改回全部記下、`finish` 一次讀出整個結果，或改回 `bool`，值一樣，只是分段寫、整格讀的 store forwarding 衝突回來（`firstChild` 每次呼叫 0.24 → 1.6，`getAttribute` 4.5 → 6.3）。現在靠 `bench.py calls` 的方括號和審查；要守的話在 CI 上跑 `bench.py calls` 比門檻（只在有那個事件的 CPU 上）。同一類的 `[NewObject]` 先建 wrapper（不經過 root 和第二次操作）、字串結果先查快取（`peek`，不 clone `DomString`）、名稱表記住元素的 `nodeName`（`names::node_name`，拿掉時 `intern` 照樣找到同一個，只是每次重組、轉大寫、查表）拿掉時結果也一樣，只是多做事：要數 root 的建立次數（`createElement` 應該是 0）和重組 `nodeName` 的次數。字串結果借出、不 clone 有測試（`dom_api` 的參照數）。
 - **DOM 的 binding 檢查型別和找 interface 不走表、少做的配置**（`dom_api` 的 `declare::ACCEPTED`、`NODE_INTERFACES`，`dom` 的 `names::TEMPLATE`，`dom_js` 的 和 `create_element_named`、V8 的 front 的 `has_args`、`ret_new_node` 的 `#[inline]`）：interface 接受哪些節點種類、節點的 wrapper 是哪個 interface 在編譯時算好（兩張表和逐一走 interface、parent 的定義一樣有測試），建元素時「是不是 template」比名稱的編號，一次呼叫的 callback 存在一格裡、不是每次建再丟掉的 `Vec`，幾個熱的小函式標了 inline。改回逐一走、比字串、用 `Vec`、拿掉 inline 時結果都一樣，只是變慢：第 2 段一路加上去時 `appendChild` 從 1111 個指令到 1269、`createElement` 從 2285 到 2377、`addEventListener` 多 145，改了之後是 1074、2312、926。現在靠 `bench.py calls` 和審查；要守的話在 CI 上跑 `bench.py calls` 比門檻。
 - **字串參數的結構不被「分開寫、整個搬」**（`bindings` 的 `LentString::lending`：檢查通過才建出來，不先建再透過參照改旗標；兩個旗標是一個字；`dom_js` 的 `foresee_element_words` 回傳兩個字而不是 `(Option<NameId>, usize)`）：改回去結果一樣，只是 callback 裡多幾次 CPU 不能 forward 的讀取，每次十幾個 cycle（`createElement` 每次 415 → 459 cycle，`bindings/create-element` 整頁慢 12%，帶字串參數的頁慢三到五成）。指令數看不出來（還會變少）。現在靠 `bench.py calls` 印的 store forwarding 衝突數（`createElement` 每次約 3，改回去約 8）、`bench.py blink-perf --against` 和審查；要守的話讓 `bench.py calls` 在衝突數超過記下的上限時失敗，只有數得到這個事件的 CPU 上能跑。
@@ -447,7 +447,7 @@
 - DOM 的 heap 的一步（`dom` 的 `Dom::advance_marking`、`dom_js` 的 `State` 的 `EmbedderHeapState::advance`，一路到 `bindings` 的 `StateHeap`、`Marking::advance`、V8 的 patch 的 `CppHeap::AdvanceMarking`）一律回報做完：V8 的三個呼叫的地方（增量的步驟、停頓裡的閉包、minor GC）都不看 `AdvanceMarking` 的回傳值，能不能收尾只問 `IsMarkingDone`，也就是 heap 的 marker 清空了沒有（`is_done`，有自己的測試）。回傳值之後被 V8 用到時要補測試。
 
 - `--remote-debugging-pipe` 的 reader 一次最多讀一則訊息的上限加一個 byte（`devtools_pipe_handler` 的 `take(limit)`）：拿掉它照樣讀到 NUL 或輸入結束，照樣因為超過上限而關掉 pipe，只差在太長的訊息先整則讀進記憶體。
-- `layout` 的 `InlineContent::new` 不為 `hyphens: none` 的 run shape 連字號（它的 style 在 parley 那裡是不斷行，連字號用不到）。
+- `layout` 的 `InlineContent::new` 不為 `hyphens: none` 的 run shape 連字號（它的 `SoftHyphens` 是 `NoBreak`，連字號用不到）。
 - style 的 flag 往上標時停在已經標過的祖先（不停只是多走幾步）。
 - box tree 標「要重排」時停在已經標過的祖先、`InlineContent` 在同樣的寬度不重新斷行（兩者都只省時間）。
 - `layout` 的 `compute_inline` 判斷盒子的寬度是不是由內容決定（`sized_by_content`）時不看 `aspect-ratio`：試過的情況（float、inline-block、flex 和 grid 的子項）裡，有比例的盒子的寬度都由父盒子算好傳進來，走不到這個條件。走到的話行會先在 fit-content 的寬度斷，做 fragment 時發現盒子的寬度不同再斷一次，結果一樣。
@@ -540,31 +540,27 @@
 **layout**
 
 - 從 inline 內容往上交的 out-of-flow box 的靜態位置用別的 writing mode 算內容區的起點（`layout` 的 `passed_up` 的 `content_box_origin`）：內容區的左上角在每種 writing mode 都是邊框和 padding 往內的同一點，writing mode 只決定 `block_shift` 往哪個方向移，這裡不移（`0.0`）。有移的 `content_origin` 用別的 writing mode 時有測試失敗。
-- `layout` 給 parley 的 variation 在 `font-variation-settings` 自己設了 `opsz` 時不另外加字級的 `opsz`（`font_features.rs` 的 `variations`）：設定排在後面、後面的贏，兩個都給結果一樣；照樣不加，不依賴 shaper 取哪一個。
-- parley fork 的軟連字號：新的一行把「上一個 atom 是軟連字號」重設回 `Break`（`LineState::reset`；斷在軟連字號之後，下一行從那裡的狀態開始，但一行的第一個 atom 和開頭的元素邊緣都在 x 是 0 的地方，那裡不記斷點）；連字號的前進量乘上 display scale（machopo 的排版的 scale 是 1）；`ResolvedStyle::check` 比較 `SoftHyphens`（只有 `RangedBuilder` 用它，machopo 用 ranged builder 的 `shape_line` 一律給 `Break`）；min/max-content 的量測在 `hyphens: none` 的軟連字號之後只在 `overflow-wrap: anywhere` 時斷（拿掉 `NoBreak` 的條件也不斷，`anywhere` 本來就在每個 atom 之前斷，量到的最寬的一段一樣）。
+- `layout` 給 `text` 的 variation 在 `font-variation-settings` 自己設了 `opsz` 時不另外加字級的 `opsz`（`font_features.rs` 的 `variations`）：設定排在後面、後面的贏，兩個都給結果一樣；照樣不加，不依賴 shaper 取哪一個。
+- `layout` 的 `inline.rs` 的軟連字號：min/max-content 的量測在 `hyphens: none` 的軟連字號之後只在 `overflow-wrap: anywhere` 時斷（拿掉 `NoBreak` 的條件也不斷，`anywhere` 本來就在每個 cluster 之前斷，量到的最寬的一段一樣）。
 - IFC 的 measure 在知道寬度時回傳那個寬度（taffy 的 leaf 在知道寬度時不看 measure 回傳的寬度）。
 - `layout` 的 `compute_box` 在量大小時（不是 `PerformLayout`）也呼叫 taffy 的 `compute_oof_layout`（taffy 的 block、flex、grid 只在 `PerformLayout` 時設 `oof_positioning_area`，量大小時它是 `None`，`compute_oof_layout` 直接 return；照 taffy 自己的 `TaffyTree` 只在 `PerformLayout` 呼叫）。
-- 只有 float（和 out-of-flow 盒子、會摺掉的空白）的內容也照行內內容排（`layout` 的 `set_content` 的 `only_floats`：Blink 就是在沒有行的 inline formatting context 裡放它們，位置和 taffy 的 block layout 放的一樣，交給 taffy 只省下 parley 的 layout）。
+- 只有 float（和 out-of-flow 盒子、會摺掉的空白）的內容也照行內內容排（`layout` 的 `set_content` 的 `only_floats`：Blink 就是在沒有行的 inline formatting context 裡放它們，位置和 taffy 的 block layout 放的一樣，交給 taffy 只省下 inline layout）。
 - `InlineContent` 放 float 時也用斷行的快取（`break_lines` 的 `!places`：快取的 key 是 `PerformLayout` 時包含自己的 float 的區段，下一次排版傳進來的只有外面的 float，對不上；只有大小是 0、不留區段的 float 對得上，它放不放只差在 `clear` 和「不比前面的 float 高」的邊界情況。照樣在放 float 時不用快取，意思清楚，不依賴 key 的這個細節）。
 - `layout` 的 `container_of` 找有沒有正在重建的祖先時沿 DOM 的 parent 往上（停在 shadow root、看不到 host）：只有 counter 的文字變了的元素在 shadow tree 裡、它的 host 又在同一次更新裡重建時才不同，而那時外面的盒子先重新收集（`walk` 照樹的順序記下要收集的盒子），新的盒子在舊的放掉之前就配置好，再收集一次的只是已經離開樹的舊盒子，結果一樣；照樣沿 flat tree 往上，免得依賴這個順序）。
 - table 的 collapsed 邊框算 cell 的邊框寬度時，不看邊能不能畫（`CollapsedEdge::can_paint`）只看寬度，結果一樣（`border-style` 是 `none`、`hidden` 的邊，computed 的寬度本來就是 0）。
 - `layout` 認 inner editor 時不看它沒有子元素（editing view port 也算，它裡面的 inner editor 或 placeholder 已經有一行高，結果一樣）。
-- parley 的 fork 的 `LayoutData` 的 `line_after_final_break` 的預設值（每次 build 都先 `clear()`，它在那裡設回 `true`，`Default` 的值看不到）、強制換行之後的空行只在它不是唯一的一行時拿回（`line_break.rs` 的 `len() > 1`：builder 給每個 layout 至少一個 item，沒有文字時也是，第一行一定有 item；照樣留著，layout 的第一行不會被拿回）。
 - `layout` 的 `TextFragment::for_each_glyph` 對自己存 glyph 的 run 也照數量截（`TextGlyphs::Owned` 的 `take(count)`）：自己存 glyph 的只有 `text-overflow` 的省略號，`text-overflow` 只藏行上的 run、不藏省略號，paint 問它的數量一律是全部。照樣截，兩種 run 照同樣的規則。
 - line clamp 的容器裡的盒子，隱藏的記號變了時標成要重建 fragment（`needs_fragment`）：taffy 對每個盒子先量、再用不同的 known size 排，clamp 的容器裡的盒子每次都重排、重建 fragment，記號只在 taffy 的呼叫方式改了時才用得到。
 - `-webkit-box` 的項目只在水平的 box 裡把 `auto` 的寬當成 fit-content（`webkit_box_item`）：垂直的 box 裡也這樣做結果一樣，垂直方向上 fit-content 的高度就是內容的高度。
-- parley fork 給 tab 新的前進量時，連同它的 glyph 和 run 的 advance 一起改：不改結果一樣（tab 是存在 cluster 裡、沒有位移的單一 glyph，只有存在 glyph 陣列的 glyph 才讀 glyph 的 advance，排版也不讀 `ShapedRun.advance`），照樣改，讓資料和 cluster 一致。
 - scroll anchoring 找 anchor 時，out-of-flow 的盒子在它的 containing block 那裡也照 children 的順序看（`layout` 的 `scroll_anchor.rs` 不濾掉它們）：containing block 的 children 裡 out-of-flow 的排在 in-flow 的後面，輪到它們時 in-flow 的都沒選上，和之後的後備（Blink 的 `FindAnchorInOOFs`）看的是同樣的盒子、同樣的順序，只多看一次。
 - 非換行的 column flexbox 被問寬度時只取子項貢獻的那條路（taffy 的 fork 的 `compute_preliminary`）不量子項 flex 之後的高度：子項照自己的 style 給的高度量，沒有的話高度未知。寬度會跟著給它的高度變、又不是經由 `aspect-ratio` 的子項（measure function 自己用高度算寬度的 leaf、換行的 column flexbox），結果和走完整的演算法不同；Blink 算 column 的 intrinsic 寬度時也只用子項自己的貢獻。machopo 的 replaced 元素都帶比例（不走這條路），文字的寬度不看高度，所以 machopo 的測試做不出差異，也沒有每次比對完整演算法的檢查；fork 的 `column_width` 測試守著這條路自己的行為。machopo 加了寬度看高度、卻不帶比例的盒子時，要回來看這一條。
 - flex 和 grid container 在確定的空間裡寬度未知時 shrink-to-fit 的那條路（`layout` 的 `fit_content_width`）在寬度已知、或自己的 `width` 有值時不走：走的話，taffy 量出來的 min-content、max-content 寬度就是那個寬度，夾出來的一樣，只多量兩次。
-- parley fork 以字為單位 shaping 時，選字型的樣式沒有號碼的字也逐字（`shape_segment`）：parley 的 selector 一律給號碼，只有沒有實作 `font_style` 的 selector 會沒有；照樣整段，免得用沒有號碼的 key 存字。
-- parley fork 碰到要整段 shaping 的字型、整段重來時不重設 selector（`begin_segment`）：selector 的狀態只在樣式或字型清單變了時重設，第一個字型對現在的 query 仍然成立；照樣重設，不依賴這個細節。
-- parley fork 以字為單位 shaping 時，default ignorable 開頭的字「前一個字是空白」的條件（`WordRuns::joins`）：字只在空白和 inline object 的前後切開，inline object 之後另起一個 run，所以同一個 run 裡 default ignorable 開頭的字前面一定是空白；條件只是把意思寫出來。
-- parley fork 判斷字型的規則和空白時，`kern` 的 pair 不把空白後面的 mark 算成「空白後面的 glyph」（`space.rs` 的 `in_kern`）：算進去只是多合併一些字、比較慢，HarfBuzz 的 kerning 本來就跳過 mark。照樣不算。
-- parley fork 查斷行表時，交給 ICU4X 的字一律從文字開頭看起（`line_table.rs` 不記前一個字的開頭）：ICU4X 看到的上下文只多不少，結果一樣，只是比較慢。照樣只從前一個字開始。
-- `layout` 的 `TextContext` 不關掉字的界線（`set_word_boundaries(false)`）：machopo 不讀 parley 的字的界線，只是分析比較慢；測試看不到。之後若有算分析次數或時間的計數，再補。
+- `text` 以字為單位 shaping 時，default ignorable 開頭的字「前一個字是空白」的條件（`shape/mod.rs` 的 `WordRuns::joins`）：字只在空白和 inline object 的前後切開，inline object 之後另起一個 run，所以同一個 run 裡 default ignorable 開頭的字前面一定是空白；條件只是把意思寫出來。
+- `text` 判斷字型的規則和空白時，`kern` 的 pair 不把空白後面的 mark 算成「空白後面的 glyph」（`shape/space.rs` 的 `in_kern`）：算進去只是多合併一些字、比較慢，HarfBuzz 的 kerning 本來就跳過 mark。照樣不算。
+- `text` 查斷行表時，交給 ICU4X 的字一律從文字開頭看起（`analysis/line_table.rs` 不記前一個字的開頭）：ICU4X 看到的上下文只多不少，結果一樣，只是比較慢。照樣只從前一個字開始。
+- `layout` 的分析預設把字的界線關掉（`AnalysisOptions::word_boundaries: false`）：排版不讀 `text` 的字的界線，打開只是分析比較慢；測試看不到。之後若有算分析次數或時間的計數，再補。
 - `layout` 從元素的盒子找它的 fragment 時（`BoxTree::path`）的兩個防呆：往下走時比對連結指到的 fragment 就是那個盒子的（`Arc::ptr_eq`）、往上爬的步數不超過盒子的數量。盒子一致時兩個都不會成立：每個從索引找得到、有 fragment 的盒子，在父層的 fragment 重建時都重寫了連結，放掉的盒子連結清空，連結不會成環。它們守的是盒子樹和 fragment 對不上的 bug（之前出過：containing block 空了還留著它的 out-of-flow 盒子）：那時查詢回答「沒有」，不會拿到別的盒子的位置；`Page` 的每次檢查另外比對每個 fragment 剛好被一個盒子的連結找到。
-- parley fork 判斷字型的規則和空白時，chained context 的 backtrack 不倒過來（`space.rs` 的 `chained`）：backtrack 有兩格以上時規則就有三格以上，有空白就一律當成跨過空白，順序看不出差別；只有一格時倒不倒都一樣。照樣倒過來，位置的順序和比對的順序一致。
+- `text` 判斷字型的規則和空白時，chained context 的 backtrack 不倒過來（`shape/space.rs` 的 `chained`）：backtrack 有兩格以上時規則就有三格以上，有空白就一律當成跨過空白，順序看不出差別；只有一格時倒不倒都一樣。照樣倒過來，位置的順序和比對的順序一致。
 - 行內元素的 bidi 控制字元裡，結尾的放在它的結束 tag 之前或之後（`layout` 的 `insert_bidi_controls` 的 tag 的 slot）：結果一樣，行內盒子的邊界在 bidi 重排之後照元素的方向重新擺（`place_line`），和邊界拿到的 level 無關；照 Blink 的順序（PDI 在結束 tag 之後）留著。
 - 強制換行之前關掉 embedding 的順序（`insert_bidi_controls` 的 `usize::MAX` 那一格的 `order`）：UBA 的 X8 在段落分隔字元結束所有的 embedding，關掉的字元的順序不影響任何字元；照 Blink 由內到外留著。
 - 一行只有 bidi 控制字元時不算內容（`InlineContent::holds_content`、`static_positions` 跳過控制字元的 run）：控制字元只插在一段裡有字元的元素周圍，和那些字元在同一行（換行的機會不在它們和內容之間），碰不到；留著擋之後的改動。

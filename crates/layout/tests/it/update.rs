@@ -71,7 +71,7 @@ fn set(page: &mut Page, id: &str, name: &str, value: &str) -> BoxTreeUpdate {
 
 /// An update that built `built` boxes, shaped `shaped` inline formatting
 /// contexts and restyled `restyled` boxes, whatever the font family names
-/// its shaping gave parley (`font_selection.rs` counts those).
+/// its shaping resolved (`font_selection.rs` counts those).
 fn update(built: usize, shaped: usize, restyled: usize) -> Counts {
     Counts(BoxTreeUpdate {
         full: false,

@@ -34,7 +34,7 @@
 - **不要 commit 或 push**，除非被要求；由人審核之後自己 commit。
 - **commit message 不要加 `Co-Authored-By`**（或其他署名 AI 的 trailer，例如 `Claude-Session`）：只寫改了什麼、為什麼。
 - **RFC 的實作不要做在 `main` 上**：在以編號命名的 branch（例如 `0013`）上做，審核通過且等人要求時才 fast-forward merge 回 `main`（流程見 `.claude/skills/machopo-rfc-workflow/SKILL.md`）。
-- **不要對上游開 issue、PR 或留言**（rusty_v8、parley、taffy、web-platform-tests、html5ever……）：要回報的事先在本地寫好草稿給人審核。
+- **不要對上游開 issue、PR 或留言**（rusty_v8、taffy、vello、web-platform-tests、html5ever……）：要回報的事先在本地寫好草稿給人審核。
 - **Speedometer（`bench.py speedometer`）平常不量，只在使用者要求時跑**（見 `.claude/skills/machopo-benchmarks/SKILL.md`）。
 - 這個目錄可能有別人的未提交變更：開始前看 `git status`，不是你改的不要動、不要還原。
 
@@ -58,7 +58,7 @@
 ## 第三方的 fork
 
 - **改 fork 要盡量小**，標上 `machopo:` 註解並更新 `README.machopo.md` 與 `third_party.toml`（先 push fork 再 push machopo）；`elise` 與 `sunaba` 走 crates.io release；`../third_party/wpt` 絕不修改。
-- 各 fork（`rusty_v8`、`parley`、`taffy`、`vello`、`wasmtime`）、`elise`/`sunaba` 與 toolchain 升級的完整流程見 `.claude/skills/machopo-third-party/SKILL.md`。
+- 各 fork（`rusty_v8`、`taffy`、`vello`、`wasmtime`）、`elise`/`sunaba` 與 toolchain 升級的完整流程見 `.claude/skills/machopo-third-party/SKILL.md`。
 
 ## 平台
 

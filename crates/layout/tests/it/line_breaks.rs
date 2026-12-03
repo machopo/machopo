@@ -1,13 +1,10 @@
-//! Our change to parley (the `machopo` branch of our fork; see its
-//! README.machopo.md) that looks line break opportunities up in a table for
-//! characters up to U+017F and from U+2000 to U+203F (Latin-1, Latin
-//! Extended-A and the commonest punctuation), under the default rules,
-//! giving ICU4X only the
-//! words the table can't decide (with a character outside it, or beside a
-//! quotation mark whose opportunities depend on more than its neighbour).
-//! In a debug build every text looked up is also given to ICU4X whole and
-//! compared. Here, which of a page's texts are looked up; the fork's own
-//! tests have the rest.
+//! Line break opportunity lookup table for characters up to U+017F and from
+//! U+2000 to U+203F (Latin-1, Latin Extended-A and the commonest punctuation),
+//! under the default rules, giving ICU4X only the words the table can't decide
+//! (with a character outside it, or beside a quotation mark whose opportunities
+//! depend on more than its neighbour). In a debug build every text looked up is
+//! also given to ICU4X whole and compared. Here, which of a page's texts are
+//! looked up; `crates/text`'s own tests cover the table directly.
 
 use layout::TextContext;
 

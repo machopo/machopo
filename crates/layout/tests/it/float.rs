@@ -170,7 +170,7 @@ fn a_line_that_doesnt_wrap_goes_below_a_float() {
 
 /// Beside floats, the content ends at its last line's bottom, but for a
 /// last line with nothing on it: the white space after an atomic inline
-/// too wide for any room, which parley's own height leaves out too.
+/// too wide for any room, which inline layout's own height leaves out too.
 #[test]
 fn a_last_empty_line_beside_floats_takes_no_room() {
     let laid = lay_out(&format!(
@@ -447,7 +447,7 @@ fn a_line_that_doesnt_fit_stays_without_more_room_below() {
 
 /// A box given less room than its padding has a content box 0 wide, not
 /// narrower (css-sizing 3): its lines and floats are laid out as with
-/// `width: 0`, and beside a float don't panic in parley's line breaker.
+/// `width: 0`, and beside a float don't panic in the line breaker.
 #[test]
 fn a_box_narrower_than_its_padding_has_no_room_for_lines() {
     let left = "<i style='float: left; width: 5px; height: 5px'></i>";

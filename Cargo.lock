@@ -1530,26 +1530,6 @@ dependencies = [
 
 [[package]]
 name = "fontique"
-version = "0.12.0"
-dependencies = [
- "hashbrown 0.17.1",
- "linebender_resource_handle",
- "memmap2",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-text",
- "objc2-foundation 0.3.2",
- "parlance 0.1.1",
- "read-fonts",
- "roxmltree",
- "smallvec",
- "windows",
- "windows-core",
- "yeslogic-fontconfig-sys",
-]
-
-[[package]]
-name = "fontique"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb17c03da08e75b2a84346a7548f34c038fa24d9d5cb12b1ed18c1ea8dbe86d8"
@@ -1561,7 +1541,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-text",
  "objc2-foundation 0.3.2",
- "parlance 0.1.2",
+ "parlance",
  "read-fonts",
  "roxmltree",
  "smallvec",
@@ -3398,56 +3378,9 @@ dependencies = [
 
 [[package]]
 name = "parlance"
-version = "0.1.1"
-
-[[package]]
-name = "parlance"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
-
-[[package]]
-name = "parley"
-version = "0.12.0"
-dependencies = [
- "fontique 0.12.0",
- "hashbrown 0.17.1",
- "linebender_resource_handle",
- "parlance 0.1.1",
- "parley_engine",
- "smallvec",
-]
-
-[[package]]
-name = "parley_data"
-version = "0.12.0"
-dependencies = [
- "icu_collections",
- "icu_properties",
-]
-
-[[package]]
-name = "parley_emoji"
-version = "0.12.0"
-
-[[package]]
-name = "parley_engine"
-version = "0.12.0"
-dependencies = [
- "fontique 0.12.0",
- "harfrust",
- "hashbrown 0.17.1",
- "icu_locale_core",
- "icu_normalizer",
- "icu_properties",
- "icu_provider",
- "icu_segmenter",
- "linebender_resource_handle",
- "parlance 0.1.1",
- "parley_data",
- "parley_emoji",
- "skrifa",
-]
 
 [[package]]
 name = "paste"
@@ -5156,13 +5089,12 @@ name = "text"
 version = "0.0.1"
 dependencies = [
  "base",
- "fontique 0.13.0",
+ "fontique",
  "gfx",
  "harfrust",
  "icu_normalizer",
  "icu_properties",
  "icu_segmenter",
- "parley",
  "read-fonts",
  "rustc-hash 2.1.3",
  "skrifa",

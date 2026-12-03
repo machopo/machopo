@@ -19,7 +19,6 @@ machopo builds against projects checked out next to it, in
 <some directory>/
   machopo/          this repository
   third_party/
-    parley/         our fork of parley (README.machopo.md)
     rusty_v8/       our fork of rusty_v8, its v8 submodule our fork of V8 (README.machopo.md)
     taffy/          our fork of taffy (README.machopo.md)
     vello/          our fork of vello (README.machopo.md)
@@ -36,8 +35,8 @@ python3 scripts/ci.py third-party   # clone what's missing, move the rest to the
 It leaves a checkout with work of its own alone, and says so. Every
 `test.py` command runs it first. The forks are developed on their
 `machopo` branches; a change to one pins its new commit in
-`third_party.toml` in the same change, the fork pushed first. parley's,
-taffy's and vello's commits since their upstream (`upstream_rev`) are also
+`third_party.toml` in the same change, the fork pushed first. taffy's
+and vello's commits since their upstream (`upstream_rev`) are also
 patches in `patches/<name>/`, exported with `python3 scripts/ci.py
 patches <name>`; `ci.py third-party` checks that they give the pinned
 commit.

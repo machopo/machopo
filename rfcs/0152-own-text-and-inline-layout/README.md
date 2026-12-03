@@ -1,13 +1,13 @@
 # RFC 0152：自寫文字引擎與 CSS inline layout，移除 parley 依賴
 
 - 開始日期：2026-12-03
-- 狀態：🚧 已排程：2026-12-03（接受：2026-12-03；第 1 段決定：已決定的事項第 5 至 7 條）
+- 狀態：✅ 已完成：2026-12-03（Windows 11，x86-64；四段皆已完成，驗收結果見 `progress.md`）
 - 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 ## 摘要
 
-machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四千行自寫程式碼）處理網頁的文字分析、shaping、快取、inline layout 與瀏覽器 UI／網址列文字。我們不再繼續維護 `parley` fork，而是新增一個與 DOM／CSS 無關的底層共用 `text` crate（直接建在零修改的 crates.io 上游 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`icu_*` 與 `unicode-bidi` 上），將原本 fork 裡的字詞 shaping 快取與 UAX #14 快速斷行表搬回 machopo；網頁的 CSS inline layout 改由 `crates/layout` 照 Blink 的分層自寫，瀏覽器 UI 單行文字與網址列單行編輯器亦改接 `text`（單行編輯器放在 `crates/ui`），最後將 `parley` 依賴與 `patches/parley/` 徹底移除。
+machopo 原本透過自行維護的 `parley` fork（12 個功能 patch、逾四千行自寫程式碼）處理網頁的文字分析、shaping、快取、inline layout 與瀏覽器 UI／網址列文字。我們移除了 `parley` 依賴與 `patches/parley/`，改由獨立且與 DOM／CSS 無關的底層共用 `text` crate（直接建在零修改的 crates.io 上游 `fontique` 0.13、`harfrust` 0.15、`skrifa` 0.49、`read-fonts` 0.46、`icu_*` 2.3 與 `unicode-bidi` 上）承載字型管理、跨行程字型服務、Unicode 分析、OpenType shaping 與雙層快取及單行排版；網頁的 CSS inline layout 由 `crates/layout` 照 Blink 的分層自寫（`layout::inline`），瀏覽器 UI 單行文字與網址列單行編輯器由 `crates/ui`（`ui::text`、`ui::text_editor::SingleLineEditor`）統一封裝，讓 `crates/shell` 不再直接依賴底層文字引擎。剩餘限制見 `docs/limitations.md`，完整驗收與測試結果見 `progress.md`。
 
 ## 動機
 
@@ -55,8 +55,8 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 維持 `scripts/sanity.py` 的嚴格分層（已決定的事項第 1 條）：
 - 新增 `text` crate（加入 `crates/` 與 workspace `Cargo.toml`），只依賴 `base`、`gfx`、`fontique`、`harfrust`、`skrifa`、`read-fonts`、`icu_properties`、`icu_segmenter`、`icu_normalizer`、`unicode-bidi`、`rustc-hash`、`smallvec`、`tracing`；**絕不依賴** `dom`、`css`、`computed_style`、`taffy`、`browser` 或 `ui`。
 - `scripts/sanity.py`：
-  - 第 1 至 3 段過渡期間，`UI_DEPENDENCIES` 允許同時列 `"parley"` 與 `"text"`，待第 4 段移除 `parley` 後改為 `{"base", "gfx", "compositor_paint", "text", "taffy"}`（若 `ui` 的單行編輯器需要分詞／grapheme，由 `text` 封裝轉出 grapheme／word 邊界查詢，避免 `ui` 直接拉入 `icu_segmenter`）。
-  - `text` 如同 `gfx`，同時可供 browser 側（`ui`、`shell`、`browser` 的 `FontDataService`）與 renderer 側（`layout`、`renderer`）使用。
+  - `UI_DEPENDENCIES` 為 `{"base", "gfx", "compositor_paint", "text", "taffy"}`（`ui` 的單行編輯器直接透過 `text` 封裝轉出的 `prev/next_{grapheme,word}_boundary` 查詢字界，不直接拉入 `icu_segmenter`）。
+  - `text` 如同 `gfx`，同時供 browser 側（`ui`、`browser` 的 `FontDataService`）與 renderer 側（`layout`、`renderer`）使用；`crates/shell` 僅透過 `ui::text` 與 `ui::text_editor` 操作 UI 文字，無需直接依賴 `text`（已決定的事項第 12 條）。
 
 ### 2. `text` crate 核心設計
 
@@ -86,60 +86,51 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 
 ### 3. `crates/layout` 的 CSS Inline Layout
 
-對齊 Blink 的 `core/layout/inline/`（`InlineItemsBuilder`、`LineBreaker`、`InlineLayoutAlgorithm`）：
+對齊 Blink 的 `core/layout/inline/`（實作於 `crates/layout/src/inline.rs` 與 `crates/layout/src/text.rs`）：
 
-- **輸入準備（`InlineItemsBuilder`）**：
-  - 沿用 `crates/layout/src/text.rs` 既有的空白摺疊、`text-transform`、bidi 控制字元處理，直接產出帶 `u32` 索引（無 65,536 上限，取代原 fork `0012`）的 `InlineItem` 串列：`Text`、`OpenTag`（inline 起始 margin/border/padding）、`CloseTag`（inline 結束邊緣）、`AtomicInline`（佔 `U+FFFC`、延遲排版）、`Control`（強制換行、tab）、`BidiControl`、`Float`。
+- **輸入準備（`PreparedItem`）**：
+  - 沿用 `crates/layout/src/text.rs` 既有的空白摺疊、`text-transform`、bidi 控制字元處理，直接產出帶 `u32` 索引（無 65,536 上限，取代原 fork `0012`）的扁平邏輯 `PreparedItem` 串列：`Text`、`OpenTag`（inline 起始 margin/border/padding）、`CloseTag`（inline 結束邊緣）、`Atomic`（佔 `U+FFFC`、延遲排版）、`OutOfFlow`、`Float`、`ForcedBreak`（已決定的事項第 9 條）。
   - 不再經過 `parley::TreeBuilder` 重複推送樣式與字串複製。
-- **斷行器（`LineBreaker`）**：
-  - 原生實作 CSS 斷行規則：`white-space` / `text-wrap-mode`、`word-break`、`overflow-wrap`、`tab-size` tab stops（取代原 fork `0005`）、`hyphens` 軟連字號與連字號 advance（取代原 fork `0006`）、`OpenTag`/`CloseTag` 黏附前後內容（取代原 fork `0001`）、結尾強制換行不生空行（取代原 fork `0002`）、hanging whitespace、行首縮排 `text-indent`。
-  - 直接與 `FloatBands` 協作（每行問當前可用寬度、放置 inline float），並把與 `taffy` 耦合的型別限制在 `crates/layout` 的 `compute_inline` 外層，內部用自有的寬度／浮動介面並預留 `InlineBreakToken` 位置（供未來 fragmentation 擴充）。
-  - 提供 `compute_min_max_sizes`（min-content / max-content 寬度，維持「只問寬度時不斷行」的快速路徑與既有計數）。
-- **行盒建構（`InlineLayoutAlgorithm`）**：
-  - 對每行做 UAX #9 L2 視覺重排、`text-align`（含 `justify` 與 `text-align-last`）、`vertical-align` baseline 計算與 `text-overflow: ellipsis` 截行，直接產出既有的 `LineFragment`、`TextFragment`、`InlineBoxFragment`、`AtomicInline`（下游 `paint` 與 `layout/geometry` 零結構變動）。
+- **斷行器（`LineBreaker` 與 `Copy` `InlineBreakToken`）**：
+  - 原生實作 CSS 斷行規則：`white-space` / `text-wrap-mode`、`word-break`、`overflow-wrap`、`tab-size` 動態 `tab_advance`（取代原 fork `0005`）、`hyphens` 軟連字號與連字號 advance（取代原 fork `0006`）、`OpenTag`/`CloseTag` 黏附前後內容（取代原 fork `0001`）、結尾強制換行不生空行（取代原 fork `0002`）、hanging whitespace、行首縮排 `text-indent`，並強制軟斷行落在 `is_grapheme_start()`。
+  - 透過輕量可 `Copy` 的 `InlineBreakToken` 與 `FloatTrial` 直接與 `FloatBands`／`AtomicInlines` 協作（每行查詢可用寬度、放置 inline float，重試回捲零 heap 複製；已決定的事項第 8 條），同時預留未來 fragmentation 擴充形狀。
+  - 提供 `compute_content_widths`（min-content / max-content 寬度，維持「只問寬度時不斷行」的快速路徑與既有計數）。
+- **行盒建構（`InlineLayout` / `LineBoxMetrics`）**：
+  - 對每行做 UAX #9 L2 視覺重排、`text-align`（含 `justify` 與 `text-align-last`）、CSS 2 §10.8 與 CSS Inline 3 §4.2.3 獨立對齊子樹 `vertical-align` baseline 計算與 `text-overflow: ellipsis` 截行，直接產出既有的 `LineFragment`、`TextFragment`、`InlineBoxFragment`、`AtomicInline`（下游 `paint` 與 `layout/geometry` 零結構變動）。
 
 ### 4. `crates/ui` 單行純文字編輯器與 `omnibox` 遷移
 
-取代 `crates/shell/src/omnibox.rs` 唯一用到的 `parley::PlainEditor`：
+取代 `crates/shell/src/omnibox.rs` 原本使用的 `parley::PlainEditor`：
 - 在 `crates/ui` 新增 `text_editor` 模組（`SingleLineEditor`，對齊 Chromium `gfx::RenderText` 單行編輯狀態），內部持有：
   - 單行 `String`、`anchor` / `focus` byte offset、選取文字切片、`Option<Range<usize>>` 的 IME compose 區間，以及快取的單行 `text::ShapedLine`。
-  - 操作方法完整覆蓋 `crates/shell/src/omnibox.rs` 目前呼叫的所有能力：插入／取代選取、按字元／按詞／到行首行尾移動與選取、按字元／按詞 Backspace 與 Delete、全選、滑鼠點擊定位與拖曳／Shift 擴張選取、IME `set_compose` / `clear_compose` / `raw_compose`、`cursor_geometry`、`selection_geometry`、`compose_geometry` 與 `ime_cursor_area`（含 RTL 混排的視覺選取區段）。
-- `crates/ui/src/text.rs` 的單行 `label` 與 `paint_glyphs` 改呼叫 `text::shape_line`，同步更新 `crates/shell/src/popup_menu.rs`（支援 RTL 與粗體）與 `crates/shell/src/popup_bubble.rs`（粗體標題）。
+  - 操作方法完整覆蓋 `crates/shell/src/omnibox.rs` 的全部能力：插入／取代選取、依視覺順序（Bidi 混排，已決定的事項第 11 條）按字元／按詞（UAX #29，已決定的事項第 13 條）／到行首行尾移動與選取、按邏輯順序按字元／按詞 Backspace 與 Delete、全選、滑鼠點擊定位與拖曳／Shift 擴張選取、IME `set_compose` / `clear_compose` / `raw_compose`、`cursor_geometry`、`selection_geometry`、`compose_geometry` 與 `ime_cursor_area`（含 RTL 混排的視覺選取區段與連字游標切分）。
+- `crates/ui/src/text.rs` 以 `LabelStyle`／`TextLine` 封裝單行文字量測與繪製（呼叫 `text::shape_line`），同步遷移 `crates/shell/src/popup_menu.rs`（支援 RTL 與粗體）、`popup_bubble.rs`（粗體標題）、`tab_strip.rs`、`sidebar.rs` 與 `sad_tab.rs`；`crates/shell` 脫離對底層文字 crate 的直接依賴。
 
 ### 測試
 
-- **從原 fork 搬回的專屬單元測試（放進 `text` 與 `layout` crate）**：涵蓋 `test_edges`、`test_final_break`、`test_font_without_em`、`test_tab_stops`、`test_soft_hyphens`、`test_shaped_text_sharing`、`test_shape_cache`、`test_shape_words`、`test_shape_words_space`（沿用 `write-fonts` 作為 `text` 的 dev-dependency 現場造測試字型）、`test_line_break_table`、`test_family_ids`、`builders_take_more_styles_than_a_u16_indexes`，外加新增的 Script run、Emoji 序列、Bidi fast path vs `unicode-bidi`、單行編輯器（含 RTL 與 IME compose）測試。
+完整測試、對拍與突變測試結果見 `progress.md`：
+- **從原 fork 搬回的專屬測試與黃金測試**：`crates/text/tests/it/` 涵蓋字型（`fonts.rs`、`font_service.rs`）、文字分析（`analysis.rs`）、雙層快取與 `write-fonts` 合成字型（`shape_cache.rs`、`shape_words.rs`、`shape_words_space.rs`）、單行排版與幾何（`line.rs`）及 14 組零外部依賴黃金測試（`shaping_golden.rs`，已決定的事項第 14 條）；`crates/layout/tests/it/` 保留 `line_breaks.rs`、`text_words.rs` 與既有 inline／float／table／SVG／canvas 整合測試；`crates/ui/src/text_editor.rs` 測試 Bidi 視覺移動、UAX #29 分詞、連字游標與 IME preedit。
 - **Debug 交叉檢查（延續既有防線）**：
   - `text` 的 word/layout shaping cache 在 debug build 保留整段 shaping 逐位比對；
   - UAX #14 快速斷行表在 debug build 保留與 ICU4X 整段斷行比對；
   - `FontSelector` 的 primary font fast path 在 debug build 保留與完整 query 比對。
-- **效能與工作量守門**：維持 `LayoutUpdate::lines_broken`、`lines_broken_for_fragments`、`BoxTreeUpdate::font_family_names` 與 shaping cache 命中計數測試，確保切換後工作量不退步。
-- **像素與規範回歸**：`cargo test --workspace`、`layout` 全部整合測試、machopo 自有 reftest、WPT（`css/css-text/`、`css/CSS2/linebox/`、`css/CSS2/text/`、`css/CSS2/bidi-text/`、`css/CSS2/floats/`、`css/css-writing-modes/`、`html/canvas/`、`svg/text/`）與 `scenarios`（第 3 段動到視窗層輸入／網址列時加跑 `scenarios --window` 檢查截圖）。
-- **Mutation test**：每段新增的核心模組（`FontSelector` / `em=0` 過濾、Script/Emoji/Bidi 分析、`LineBreaker`、單行編輯器）均執行 mutation test。
-- **手動確認**：第 3 段完成後，網址列在真視窗中的中文／日文 IME 預編輯與候選窗位置可搭配手動確認。
+- **效能與工作量守門**：維持 `LayoutUpdate::lines_broken`、`lines_broken_for_fragments`、`BoxTreeUpdate::font_family_names` 與 shaping cache 命中計數測試；`scripts/bench/speedometer/categories.py` 改以 `"text"` 對應 `text` crate 並將 `layout::inline` 歸入文字類（已決定的事項第 15 條）。
+- **像素、規範與視窗回歸**：`cargo test --workspace`、reftest、相關 WPT 套件、headless 與 `--window` 情境測試（含截圖檢視與真視窗手動確認），以及第 1 至 3 段各自建立的 `mutations-stage{1,2,3}.toml` 突變測試。
 
 ### 分階段
 
-分為 4 個可獨立審查並 fast-forward merge 回 `main` 的階段（每段開始前才決定該段「待決定」細節；過渡期間舊 `parley` 與新 `text` 並存，直到第 4 段移除）：
+按原規劃分 4 段實作並全數完成（實作進度與每段細節見 `progress.md`）：
 
-1. **第 1 段：`text` crate 完整實作與對拍驗證**
-   - 建立 `text` crate（上游 `fontique 0.13`＋`em=0` 過濾＋`FontService`／`SystemFontManager`／`ServedFonts`＋`FontFallbackMap` 與 Chrome 別名表＋Bidi / Script / Emoji / UAX #14 查表＋`harfrust` shaper＋搬回 `0008` 快取＋單行 `shape_line` 與 cluster 幾何查詢），並更新 `scripts/sanity.py` 將 `text` 納入兩側共用基礎層。
-   - 不在本段撰寫雙 `FontContext` 過渡膠水（已決定的事項第 5 條）；改以完整單元測試、從原 fork 搬回的 font／analysis／shaping／cache 測試、對拍現有 `parley` 的交叉比對測試與 mutation test 驗收。
-2. **第 2 段：網頁與 Browser 字型側整體切換（`crates/layout`＋`crates/browser`）**
-   - 在 `crates/layout` 實作 `InlineItemsBuilder`、`LineBreaker`（含 `InlineBreakToken` 預留形狀、edges、tabs、soft hyphens、hanging whitespace、`FloatBands`、min/max-content）與 `InlineLayoutAlgorithm`。
-   - 一次將 `crates/layout`（`TextContext`、CSS inline layout、`canvas_text.rs`、`svg_text.rs`、`font_families.rs`、`font_features.rs`、`font_service.rs`）與 `crates/browser/src/font_data_service.rs`（直接依賴 `text`）全部從 `parley` 切至 `text`，對拍全部 `layout` 測試、reftest 與 WPT，逐項檢查自然修好的 progression 並更新對應 `.ini` 與 `docs/limitations.md`。
-3. **第 3 段：瀏覽器 UI 側整體切換（`crates/ui`＋`crates/shell`）**
-   - 在 `crates/ui` 切換 `ui::text` 單行繪製並實作 `SingleLineEditor`，一次將 `crates/ui` 與 `crates/shell`（含 `omnibox.rs`、`popup_menu.rs`、`popup_bubble.rs`、`tab_strip.rs`、`sidebar.rs`、`sad_tab.rs`）全部切離 `parley`。
-   - 通過 `ui` / `omnibox` 單元測試、`scenarios`（含 `--window`）與 mutation test。
-4. **第 4 段：移除 `parley` fork 與收尾**
-   - 從 workspace 與各 crate 的 `Cargo.toml` 移除 `parley` 依賴，刪除 `patches/parley/`、`third_party.toml` 的 `[parley]` 區塊與 `scripts/sanity.py` 中的 `parley` 例外。
-   - 更新 `docs/architecture.md`、`docs/limitations.md`、`docs/testing.md` 與相關 crate README，跑完 `scripts/sanity.py` 全項、workspace 測試與收尾清理。
+1. **第 1 段：`text` crate 完整實作與對拍驗證** — 建立 `text` crate，完成字型層、文字分析、`harfrust` shaping 與雙層快取、單行 `shape_line` 及與舊 `parley` 的 14 組對拍驗證。
+2. **第 2 段：網頁與 Browser 字型側整體切換（`crates/layout`＋`crates/browser`）** — 完成 `layout::inline` 並將 `layout`、`renderer`、`browser` 切離 `parley`，完成 reftest 與相關 WPT 對拍。
+3. **第 3 段：瀏覽器 UI 側整體切換（`crates/ui`＋`crates/shell`）** — 完成 `ui::text` 與 `ui::text_editor::SingleLineEditor`，切換全部瀏覽器 UI 元件與 `omnibox`，完成 headless、`--window` 情境與手動視窗確認。
+4. **第 4 段：移除 `parley` fork 與收尾** — 將 `parley_parity` 轉為黃金測試、重新命名 `layout` 測試、徹底移除 workspace／`third_party.toml`／`patches/parley/`／`sanity.py`／`speedometer` 中的 `parley` 殘留，驗證 `Cargo.lock` 與 `crates/browser/fuzz/Cargo.lock` 單一版本去重並更新全庫文件。
 
 ## 缺點
 
-- **自有程式碼增加**：原本放在 fork 裡的約三千五百行快取與斷行表搬回 repo，加上新寫的文字分析、font fallback、`LineBreaker` 與單行編輯器，workspace 會增加約五千至六千行 Rust 程式碼（但整體跨 repo 維護的總程式碼其實變少，且消滅了 rebase 成本）。
-- **需自行維護文字細節邊界**：font fallback 的 variation selector（VS15/VS16）、default ignorable、emoji 序列與複雜腳本邊界（如阿拉伯文／天城文 cluster 切分）若遇到新邊界案例，須由我們在 `text` 裡補測試修正，無法直接等上游修好。
-- **過渡期暫時並存兩套字型／shaping 依賴**：第 1 至第 3 段期間，workspace 同時依賴舊 `parley` fork（僅給尚未遷移的呼叫端）與上游 `fontique 0.13`（給新 `text` crate），到第 4 段移除 `parley` 後才會收斂成單一依賴樹。
+- **自有程式碼增加**：原本放在 fork 裡的約三千五百行快取與斷行表搬回 repo，加上新寫的文字分析、font fallback、`LineBreaker` 與單行編輯器，workspace 增加約六千行 Rust 程式碼（但跨 repo 維護總量更少，且徹底消滅了上游 rebase 成本）。
+- **需自行維護文字細節邊界**：font fallback 的 variation selector（VS15/VS16）、default ignorable、emoji 序列與複雜腳本邊界（如阿拉伯文／天城文／高棉文 cluster 切分）若遇到新邊界案例，須由我們在 `text` 或 `layout::inline` 裡補測試修正，無法直接等上游修好。
+- **依賴樹收斂**：第 1 至第 3 段過渡期暫時並存兩套字型／shaping 依賴；第 4 段移除 `parley` 後，`Cargo.lock` 與 `crates/browser/fuzz/Cargo.lock` 已全面收斂為單一版本（`fontique 0.13.0`、`harfrust 0.15.0`、`skrifa 0.49.0`、`read-fonts 0.46.0`、`icu_* 2.3.0`、`unicode-bidi 0.3.18`）。
 
 ## 理由和其他做法
 
@@ -176,13 +167,8 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 11. **`SingleLineEditor` 在 Bidi 混排採視覺左右鍵移動＋邏輯選取區間（決策 3.1：A，2026-12-03）**：`ArrowLeft`／`ArrowRight` 沿 `ShapedLine::runs` 視覺順序往螢幕左／右移動一個 grapheme（對齊 Chromium `gfx::RenderText::MoveCursor`），選區仍以邏輯 `anchor..focus` 儲存並由 `ShapedLine::selection_rects` 畫出分裂選區，`Backspace`／`Delete` 依邏輯順序刪除游標前／後 grapheme；不選純邏輯移動（B：在混排 RTL 段內按右鍵會往左跳，不符 Chrome 體感）。
 12. **`ui::text` 統一封裝 UI 文字樣式與 `SingleLineEditor`，讓 `crates/shell` 脫離底層文字依賴（決策 3.2：A，2026-12-03）**：`ui` 直接呼叫 `text` 匯出的 `prev/next_{grapheme,word}_boundary`（守住 `UI_DEPENDENCIES` 不拉 `icu_segmenter`），並透過 `ui::text::LabelStyle`／`TextLine` 與 `ui::text_editor::SingleLineEditor` 封裝所有 UI 文字操作，讓 `crates/shell` 移除 `parley` 後無需直接依賴 `text`（對齊 Chromium `//chrome/browser/ui/views/` 只面向 `//ui/views`＋`//ui/gfx`）；不選讓 `shell` 各元件自行組裝 `text::ShapeStyle`（B）。
 13. **`SingleLineEditor` 按詞移動／刪除統一採用 `text` 的 UAX #29 詞界輔助函式（決策 3.3：A，2026-12-03）**：使用 `text::{prev,next}_word_boundary`（UAX #29 `WordSegmenter::new_auto`，跳過純空白段），完整對齊原 `parley::PlainEditor` 行為與既有 `omnibox` 測試並支援中／日／泰文分詞；不在第 3 段分叉 Windows／macOS 細部空白停靠差異（不選 B）。
-
-## 待決定
-
-留待後續各階段開始前再逐段確認：
-
-- **第 4 段開始前**：
-  - 移除 `parley` 後 `Cargo.lock` 依賴樹去重確認（確認 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`icu_*` 皆為單一版本）與既有計數測試／文件清單核對。
+14. **將 `parley_parity.rs` 轉為無外部依賴的黃金測試 `shaping_golden.rs`，並重命名 `layout` 測試檔（決策 4.1：A，2026-12-03）**：移除 `crates/text` 的 `parley` dev-dependency，改以內建 `Ahem`/`Lato` 的確定性數值斷言守護原本全部 14 組 shaping 案例（ASCII、kerning 開關、ligature、letter/word spacing、2x 縮放、組合標記、LTR/RTL/混合 Bidi、tab、fallback）；並將 `crates/layout/tests/it/parley_line_breaks.rs` 與 `parley_words.rs` 重命名為 `line_breaks.rs` 與 `text_words.rs`（不選 B 直接刪除測試案例，避免失去回歸防護）。
+15. **`scripts/bench/speedometer/categories.py` 直接以 `"text"` 取代舊 `"parley"`／`"parley_engine"` 鍵值（決策 4.2：B，2026-12-03）**：將 `CRATE_CATEGORY` 換成 `"text": "text"`、於 `layout` 文字路徑補入 `inline` 並同步更新 `speedometer_test.py`，不保留已不存在的舊 `"parley"` 鍵（不選 A）。
 
 ## 之後的可能
 

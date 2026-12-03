@@ -104,7 +104,7 @@ WASMTIME_DEPENDENCIES = {"wasmtime", "wasmtime-wasi"}
 # `ui`, machopo's own UI framework, knows nothing of the browser, so that it
 # can be used on its own: its [dependencies] are only these. Another one is
 # a decision of its own, with why, where the crate's design is recorded.
-UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "parley", "text", "taffy"}
+UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
 DEPENDENCY_SECTION = re.compile(r"^\[(?:target\.[^\]]+\.)?((?:dev-|build-)?dependencies)\]\s*$")
 
 def dependencies(manifest: Path) -> list[tuple[str, str]]:

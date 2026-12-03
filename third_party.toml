@@ -20,14 +20,6 @@
 repository = "https://github.com/wusyong/wasmtime"
 rev = "465373ec5b24249a266f80b399bb14897bac7635"
 
-[parley]
-repository = "https://github.com/wusyong/parley"
-# The `machopo` branch: upstream's main at `upstream_rev` (2026-11-08) and
-# the commits in `patches/parley/`.
-rev = "3ad4731a551b324e3d4c7869aa134a079a8e3861"
-upstream = "https://github.com/linebender/parley"
-upstream_rev = "1b67b7539616e5c7dc92d8fc79a1f7678525993c"
-
 [taffy]
 repository = "https://github.com/wusyong/taffy"
 # The `machopo` branch: upstream's main (2026-11-06) at `upstream_rev` and the

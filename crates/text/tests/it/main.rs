@@ -10,7 +10,7 @@ mod analysis;
 mod font_service;
 mod fonts;
 mod line;
-mod parley_parity;
 mod shape_cache;
 mod shape_words;
 mod shape_words_space;
+mod shaping_golden;
