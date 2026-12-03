@@ -84,7 +84,7 @@ impl V8Engine {
 
     /// `frame`'s realm, if it is one of the engine's.
     fn frame_context(&mut self, frame: FrameId) -> Option<v8::Global<v8::Context>> {
-        Some(self.state().frames.get(frame)?.context.clone())
+        Some(self.state().frames.get(frame)?.engine.context.clone())
     }
 
     fn frame_context_and_document(
@@ -92,7 +92,7 @@ impl V8Engine {
         frame: FrameId,
     ) -> Option<(v8::Global<v8::Context>, NodeRoot)> {
         let frame = self.state().frames.get(frame)?;
-        Some((frame.context.clone(), frame.document.clone()))
+        Some((frame.engine.context.clone(), frame.document.clone()))
     }
 
     /// Any live frame's realm, for isolate-level work that needs an active
@@ -102,7 +102,7 @@ impl V8Engine {
             .frames
             .iter()
             .next()
-            .map(|frame| frame.context.clone())
+            .map(|frame| frame.engine.context.clone())
     }
 
     /// The realm of the frame showing `node`'s document, falling back to any
@@ -116,7 +116,7 @@ impl V8Engine {
             .frames
             .of_document(&state.dom, document)
             .or_else(|| state.frames.iter().next())
-            .map(|frame| frame.context.clone())
+            .map(|frame| frame.engine.context.clone())
     }
 
     /// Whether a document at `url` replacing the initial `about:blank`
@@ -191,12 +191,10 @@ impl V8Engine {
             (cx.root(document), cx.node_id(document))
         });
         crate::window::set_realm_document(local, document_id);
-        state.frames.set(crate::frames::Frame::new(
-            frame,
-            context.clone(),
-            document.clone(),
-            false,
-        ));
+        crate::frames::set_frame(
+            &mut state.frames,
+            crate::frames::new_frame(frame, context.clone(), document.clone(), false),
+        );
         state
             .frames
             .tell_document_created(&state.dom, frame, document_id);
@@ -238,7 +236,7 @@ impl V8Engine {
         // the new one: their records here by its list.
         let direct = state
             .dom
-            .read(|cx| crate::frame_tree::children_tokens(cx, frame));
+            .read(|cx| dom_api::frame_tree::children_tokens(cx, frame));
         let (document, document_id, gone) = state.dom.mutate(|cx| {
             let window = no_gc
                 .unwrap::<Window>(cx.gc, global)
@@ -259,12 +257,10 @@ impl V8Engine {
         });
         let removed_children = state.frames.take_gone(local_root, &direct, &gone);
         crate::window::set_realm_document(local, document_id);
-        state.frames.set(crate::frames::Frame::new(
-            frame,
-            context.clone(),
-            document.clone(),
-            false,
-        ));
+        crate::frames::set_frame(
+            &mut state.frames,
+            crate::frames::new_frame(frame, context.clone(), document.clone(), false),
+        );
         crate::frames::reset_detached_tokens(scope.scope(), &removed_children);
         crate::window::update_cached_accessors(&mut scope, global);
         document
@@ -293,7 +289,11 @@ impl V8Engine {
                 if state.frames.local_root_of(&state.dom, frame.id) != Some(root) {
                     return None;
                 }
-                Some((frame.id, frame.context.clone(), frame.document.clone()))
+                Some((
+                    frame.id,
+                    frame.engine.context.clone(),
+                    frame.document.clone(),
+                ))
             })
             .collect()
     }
@@ -318,7 +318,13 @@ impl V8Engine {
         self.state()
             .frames
             .iter()
-            .map(|frame| (frame.id, frame.context.clone(), frame.document.clone()))
+            .map(|frame| {
+                (
+                    frame.id,
+                    frame.engine.context.clone(),
+                    frame.document.clone(),
+                )
+            })
             .collect()
     }
 
@@ -499,11 +505,16 @@ impl ScriptEngine for V8Engine {
         devtools_token: dom_api::DevToolsFrameToken,
     ) -> FrameId {
         let state = self.state();
-        let root = crate::frames::new_root_frame(&mut state.dom, page);
+        let root = state
+            .dom
+            .mutate(|cx| dom_api::frame_tree::new_root_frame(cx, page));
         state
             .dom
-            .read(|cx| crate::frame_tree::set_tokens(cx, root, local_token.0, devtools_token));
-        state.frames.create_local_root(root)
+            .read(|cx| dom_api::frame_tree::set_tokens(cx, root, local_token.0, devtools_token));
+        let context_group = state.context_groups.get_next();
+        state
+            .frames
+            .create_local_root(root, crate::frames::RootRealms { context_group })
     }
 
     fn configure_local_root(
@@ -750,7 +761,7 @@ impl ScriptEngine for V8Engine {
         }
         // Clear ONLY this local root's inspector context group (other local
         // roots' context groups stay untouched).
-        crate::devtools::realms_cleared(self.data.isolate(), data.context_group);
+        crate::devtools::realms_cleared(self.data.isolate(), data.engine.context_group);
         drop(data);
         drop(removed);
         self.state().layouts.remove(root)
@@ -766,7 +777,7 @@ impl ScriptEngine for V8Engine {
         let (proxy, before) = {
             let state = self.state();
             let frame = state.frames.get(root)?;
-            (frame.context.clone(), frame.document.clone())
+            (frame.engine.context.clone(), frame.document.clone())
         };
         let proxy = {
             let isolate = self.data.isolate();
@@ -793,10 +804,10 @@ impl ScriptEngine for V8Engine {
                     dom::RemoteWindowParent::Top(cx.page(init.page.0)),
                 );
                 cx.set_remote_window_origin(window, origin);
-                let id = crate::frame_tree::of_remote_window(cx, window);
+                let id = dom_api::frame_tree::of_remote_window(cx, window);
                 if let Some(id) = id {
-                    crate::frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
-                    crate::frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
+                    dom_api::frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
+                    dom_api::frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
                 }
                 (Persistent::new(cx.gc, window), id)
             });
@@ -813,7 +824,7 @@ impl ScriptEngine for V8Engine {
         // The page's main frame is the proxy now.
         self.state()
             .dom
-            .mutate(|cx| crate::frame_tree::set_main_frame(cx, id));
+            .mutate(|cx| dom_api::frame_tree::set_main_frame(cx, id));
         {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
@@ -909,7 +920,7 @@ impl ScriptEngine for V8Engine {
             .iter_in(&state.dom, root)
             .filter_map(|frame| {
                 let owner = state.dom.read(|cx| {
-                    crate::frame_tree::owner(cx, frame.id).map(|owner| cx.root(owner))
+                    dom_api::frame_tree::owner(cx, frame.id).map(|owner| cx.root(owner))
                 })?;
                 Some((frame.id, owner, frame.document.clone()))
             })
@@ -968,8 +979,8 @@ impl ScriptEngine for V8Engine {
     fn frame_parent(&mut self, frame: FrameId) -> Option<(FrameId, NodeRoot)> {
         self.state().dom.read(|cx| {
             Some((
-                crate::frame_tree::local_parent(cx, frame)?,
-                cx.root(crate::frame_tree::owner(cx, frame)?),
+                dom_api::frame_tree::local_parent(cx, frame)?,
+                cx.root(dom_api::frame_tree::owner(cx, frame)?),
             ))
         })
     }
@@ -977,7 +988,7 @@ impl ScriptEngine for V8Engine {
     fn child_frames(&mut self, frame: FrameId) -> Vec<FrameId> {
         self.state()
             .dom
-            .read(|cx| crate::frame_tree::local_children(cx, frame))
+            .read(|cx| dom_api::frame_tree::local_children(cx, frame))
     }
 
     fn set_navigation_timing(&mut self, frame: FrameId, timing: dom::NavigationTiming) {
@@ -1072,7 +1083,7 @@ impl ScriptEngine for V8Engine {
         let shown = state
             .frames
             .of_document(&state.dom, origin_document)
-            .map(|shown| shown.context.clone());
+            .map(|shown| shown.engine.context.clone());
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
         let context = v8::Local::new(scope, &context);
@@ -2373,7 +2384,7 @@ impl ScriptEngine for V8Engine {
             .state()
             .frames
             .local_root_data(root)
-            .map(|data| data.context_group)
+            .map(|data| data.engine.context_group)
         else {
             return;
         };
@@ -2419,7 +2430,7 @@ impl ScriptEngine for V8Engine {
         self.state()
             .frames
             .local_root_data(root)
-            .map(|data| data.context_group)
+            .map(|data| data.engine.context_group)
     }
 }
 
@@ -2460,14 +2471,14 @@ impl V8Engine {
                     // Where it is: the DOM's tree's.
                     let (local_root, owner) = state.dom.read(|cx| {
                         Some((
-                            crate::frame_tree::local_root(cx, frame)?,
-                            crate::frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
+                            dom_api::frame_tree::local_root(cx, frame)?,
+                            dom_api::frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
                         ))
                     })?;
                     Some((
                         local_root,
                         owner,
-                        known.context.clone(),
+                        known.engine.context.clone(),
                         known.document.clone(),
                     ))
                 })
@@ -2510,7 +2521,7 @@ impl V8Engine {
                     true,
                     root_data.id,
                     frames.devtools_token(dom, frame)?,
-                    root_data.context_group,
+                    root_data.engine.context_group,
                 )
             } else {
                 let existing = frames.get(frame)?;
@@ -2520,7 +2531,7 @@ impl V8Engine {
                     false,
                     local_root,
                     frames.devtools_token(dom, existing.id)?,
-                    root_data.context_group,
+                    root_data.engine.context_group,
                 )
             }
         };
@@ -2537,8 +2548,8 @@ impl V8Engine {
             state.frames.get(frame)?;
             Some(state.dom.read(|cx| {
                 (
-                    crate::frame_tree::local_parent(cx, frame),
-                    crate::frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
+                    dom_api::frame_tree::local_parent(cx, frame),
+                    dom_api::frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
                 )
             }))
         };
@@ -2549,7 +2560,7 @@ impl V8Engine {
             state
                 .frames
                 .get(frame)
-                .map(|frame| (frame.context.clone(), frame.document.clone()))
+                .map(|frame| (frame.engine.context.clone(), frame.document.clone()))
                 .unzip()
         };
         // A child frame that navigates: the frames of its document before go with it.
@@ -2621,7 +2632,7 @@ impl V8Engine {
                         let has_domain = state
                             .dom
                             .read(|cx| cx.has_document_domain(frame.document.get(cx.gc)));
-                        (frame.context.clone(), has_domain)
+                        (frame.engine.context.clone(), has_domain)
                     })
                 });
             crate::frames::set_security_token(
@@ -2640,7 +2651,7 @@ impl V8Engine {
             // shows the new one: their records here by its list.
             let direct = state
                 .dom
-                .read(|cx| crate::frame_tree::children_tokens(cx, frame));
+                .read(|cx| dom_api::frame_tree::children_tokens(cx, frame));
             state.dom.mutate(|cx| {
                 let window = no_gc
                     .unwrap::<Window>(cx.gc, global)
@@ -2719,12 +2730,10 @@ impl V8Engine {
             } else {
                 Vec::new()
             };
-            state.frames.set(crate::frames::Frame::new(
-                frame,
-                global_context,
-                document.clone(),
-                false,
-            ));
+            crate::frames::set_frame(
+                &mut state.frames,
+                crate::frames::new_frame(frame, global_context, document.clone(), false),
+            );
             // HTML's `opener`, `opened_by_script`, and `window.name` belong to
             // the browsing context: carry them onto the new window, and
             // retarget every top-level window whose `opener` pointed at the
@@ -2884,7 +2893,9 @@ impl V8Engine {
                     });
                     let group = doc_id
                         .and_then(|id| state.frames.of_document(&state.dom, id))
-                        .and_then(|frame| state.frames.context_group_of(&state.dom, frame.id))
+                        .and_then(|frame| {
+                            crate::frames::context_group_of(&state.frames, &state.dom, frame.id)
+                        })
                         .unwrap_or(0);
                     (window, group)
                 };
@@ -2958,7 +2969,7 @@ fn report_harness_results(
         let local_root = state
             .frames
             .iter()
-            .find(|frame| frame.context == context)
+            .find(|frame| frame.engine.context == context)
             .and_then(|frame| state.frames.local_root_of(&state.dom, frame.id));
         // Keep the latest report per local root.
         state.harness_results.retain(|(of, _)| *of != local_root);

@@ -107,6 +107,7 @@ fn realm_of(isolate: &mut v8::Isolate, node: NodeId) -> Option<v8::Global<v8::Co
         state
             .frames
             .of_document(&state.dom, document)?
+            .engine
             .context
             .clone(),
     )
@@ -120,7 +121,7 @@ fn top_realm(isolate: &mut v8::Isolate, root: FrameId) -> Option<v8::Global<v8::
         .frames
         .get(root)
         .or_else(|| state.frames.iter().next())
-        .map(|frame| frame.context.clone())
+        .map(|frame| frame.engine.context.clone())
 }
 
 impl DevToolsObjects for Page<'_> {

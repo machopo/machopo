@@ -613,6 +613,29 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
     );
 }
 
+/// A local root is a frame once it has a window, and goes with its own
+/// page only.
+#[test]
+fn a_local_root_is_a_frame_with_its_window_and_goes_with_its_page() {
+    let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+    let page_a = engine.create_page();
+    let page_b = engine.create_page();
+    let token_a = dom_api::new_frame_token();
+    let token_b = dom_api::new_frame_token();
+    let root_a = engine.create_local_root(page_a, token_a, dom_api::DevToolsFrameToken(token_a.0));
+    let root_b = engine.create_local_root(page_b, token_b, dom_api::DevToolsFrameToken(token_b.0));
+    assert!(engine.all_frames().is_empty());
+    engine
+        .create_window(root_b, "https://b.test/", Instant::now())
+        .unwrap();
+    assert_eq!(engine.all_frames(), [root_b]);
+
+    engine.close_page(page_a);
+    assert!(!engine.has_local_root(root_a));
+    assert!(engine.has_local_root(root_b));
+    assert_eq!(engine.all_frames(), [root_b]);
+}
+
 #[test]
 fn two_local_roots_share_one_wasm_engine_and_destroy_independently() {
     let time = Arc::new(AtomicU64::new(1_000_000_000));

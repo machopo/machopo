@@ -253,7 +253,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                 state
                     .frames
                     .of_document(&state.dom, document)
-                    .map(|frame| frame.context.clone())
+                    .map(|frame| frame.engine.context.clone())
             }
             dom::GlobalRoot::WorkerGlobal(_) => None,
         };

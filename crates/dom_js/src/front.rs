@@ -2943,9 +2943,9 @@ fn other_realm<'s>(
         if current.is_some_and(|current| elise::Gc::ptr_eq(current, document)) {
             return None;
         }
-        crate::frame_tree::of_document(cx, document)
+        dom_api::frame_tree::of_document(cx, document)
     })?;
-    let context = &state.frames.get(frame)?.context;
+    let context = &state.frames.get(frame)?.engine.context;
     Some(no_gc.local(context))
 }
 

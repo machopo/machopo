@@ -234,7 +234,7 @@ fn take_modules(
             Realm::Document(document) => {
                 let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
                 let frame = state.frames.of_document_mut(&state.dom, id)?;
-                (frame.context.clone(), frame.modules.take())
+                (frame.engine.context.clone(), frame.engine.modules.take())
             }
             Realm::Worker => {
                 let worker = state.worker_realm.as_mut()?;
@@ -264,7 +264,7 @@ fn put_back(scope: &mut Scope<'_, '_, '_>, realm: &Realm, modules: Box<RealmModu
         Realm::Document(document) => {
             let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
             if let Some(frame) = state.frames.of_document_mut(&state.dom, id) {
-                frame.modules = Some(modules);
+                frame.engine.modules = Some(modules);
             }
         }
         Realm::Worker => {
@@ -484,7 +484,7 @@ fn realm_of_context(
             state
                 .frames
                 .iter()
-                .map(|frame| (frame.context.clone(), frame.document.clone()))
+                .map(|frame| (frame.engine.context.clone(), frame.document.clone()))
                 .collect(),
             state
                 .worker_realm
@@ -791,7 +791,7 @@ pub(crate) fn module_fetched(
             _ => state
                 .frames
                 .iter()
-                .find(|frame| fetching(&frame.modules))
+                .find(|frame| fetching(&frame.engine.modules))
                 .map(|frame| Realm::Document(frame.document.clone())),
         }
     };
@@ -822,7 +822,7 @@ pub(crate) fn run_module_script(scope: &mut Scope<'_, '_, '_>, realm: &Realm, ro
                 state
                     .frames
                     .of_document(&state.dom, id)
-                    .map(|frame| (&frame.context, frame.modules.as_ref()))
+                    .map(|frame| (&frame.engine.context, frame.engine.modules.as_ref()))
             }
             Realm::Worker => state
                 .worker_realm

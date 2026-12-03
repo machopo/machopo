@@ -27,9 +27,7 @@ pub(crate) struct Queue(
 fn root_of_context_group(isolate: &mut v8::Isolate, context_group: i32) -> FrameId {
     bindings::isolate_state_mut::<crate::state::State>(isolate)
         .and_then(|state| {
-            state
-                .frames
-                .root_of_context_group(context_group)
+            crate::frames::root_of_context_group(&state.frames, context_group)
                 .or_else(|| state.frames.first_local_root())
         })
         .unwrap_or(FrameId(0))

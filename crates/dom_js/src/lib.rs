@@ -25,7 +25,6 @@ mod devtools;
 mod devtools_page;
 mod engine;
 mod exception;
-mod frame_tree;
 mod frames;
 mod front;
 mod handlers;

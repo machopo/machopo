@@ -65,7 +65,7 @@ pub(crate) fn compile_event_handler(
                 let realm = state
                     .frames
                     .of_document(&state.dom, document)
-                    .map(|frame| frame.context.clone());
+                    .map(|frame| frame.engine.context.clone());
                 (source, line, scopes, realm)
             })
         })

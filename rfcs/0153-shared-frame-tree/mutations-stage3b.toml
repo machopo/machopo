@@ -1,0 +1,105 @@
+# Stage 3b (the frames' records are dom_api's, the engine's part a type it gives; dom_wasm uses them):
+# `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-stage3b.toml`, under a memory limit
+# (see `progress.md`). `shell` is in for the wasm document's title; its idle deadline test fails now and then by itself.
+test = ["cargo", "test", "-q", "-p", "dom_api", "-p", "dom_js", "-p", "dom_wasm", "-p", "shell", "--", "--skip", "an_idle_deadline_is_the_callbacks"]
+timeout = 1800
+
+[[mutant]]
+name = "a context group's local root is another's"
+file = "crates/dom_js/src/frames.rs"
+from = '''        .find(|data| data.engine.context_group == group)'''
+to = '''        .find(|data| data.engine.context_group != group)'''
+
+[[mutant]]
+name = "a child frame has no context group"
+file = "crates/dom_js/src/frames.rs"
+from = '''    frames
+        .local_root_data(root)
+        .map(|data| data.engine.context_group)'''
+to = '''    let _ = root;
+    frames
+        .local_root_data(frame)
+        .map(|data| data.engine.context_group)'''
+
+[[mutant]]
+name = "a frame's new record drops its navigation"
+file = "crates/dom_api/src/frames.rs"
+from = '''                frame.navigation = old.navigation.take();
+                Some(std::mem::replace(old, frame).engine)'''
+to = '''                Some(std::mem::replace(old, frame).engine)'''
+
+[[mutant]]
+name = "a page's first frame is not its main frame"
+file = "crates/dom_api/src/frame_tree.rs"
+from = '''        cx.set_page_main_frame(page, Some(frame));
+    }
+    FrameId(cx.frame_id(frame))'''
+to = '''        let _ = page;
+    }
+    FrameId(cx.frame_id(frame))'''
+
+[[mutant]]
+name = "each new local root is its page's main frame"
+file = "crates/dom_api/src/frame_tree.rs"
+from = '''        && cx.page_main_frame(page).is_none()
+    {
+        cx.set_page_main_frame(page, Some(frame));'''
+to = '''        && (cx.page_main_frame(page).is_none() || true)
+    {
+        cx.set_page_main_frame(page, Some(frame));'''
+
+[[mutant]]
+name = "a wasm root has no tokens"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            dom_api::frame_tree::set_tokens(cx, id, local_token.0, devtools_token);'''
+to = '''            let _ = (cx, local_token, devtools_token);'''
+
+[[mutant]]
+name = "a wasm window's frame has no record"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames
+            .set(dom_api::LocalFrame::new(frame, (), document.clone(), false));'''
+to = '''        let _ = dom_api::LocalFrame::<WasmFrames>::new(frame, (), document.clone(), false);'''
+
+[[mutant]]
+name = "a wasm navigation is taken whatever its number"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                if begin_id.is_none_or(|id| booked.begin_id == id))'''
+to = '''                if begin_id.is_none_or(|id| booked.begin_id == id || true))'''
+
+[[mutant]]
+name = "a destroyed wasm root's records stay"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            .and_then(|dom| self.frames.remove_local_root(dom, root));'''
+to = '''            .and_then(|dom| self.frames.local_root_of(dom, root));'''
+
+[[mutant]]
+name = "a wasm page's roots are every page's"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            .map(|dom| self.frames.local_roots_of_page(dom, page))'''
+to = '''            .map(|_| self.frames.local_root_ids())'''
+
+[[mutant]]
+name = "a wasm frame is found by any token"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.of_token(self.dom.as_ref()?, token)'''
+to = '''        let _ = token;
+        self.frames.first_local_root()'''
+
+[[mutant]]
+name = "a wasm navigation is not booked"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                frame.navigation = Some(dom_api::Pending::Sent(request));'''
+to = '''                let _ = (frame, request);'''
+
+[[mutant]]
+name = "a wasm root's title is not told"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            self.frames.tell_title(root, dom);'''
+to = '''            let _ = (root, dom);'''
+
+[[mutant]]
+name = "a wasm root without a document is a frame"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.ids()'''
+to = '''        self.frames.local_root_ids()'''

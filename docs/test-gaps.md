@@ -275,6 +275,8 @@
 
 - 沒有 `shutdown` 就丟掉的 `BrowserWindow` 照樣 shutdown（`Drop`）：拿掉之後只有機率性地壞。它守的是啟動到一半失敗時（例如 `--remote-debugging-port` 被占用），Viz 還在建 GPU device、process 就 `exit` 而 crash；2026-11-24 在 CPU 的 adapter 上量，拿掉它時 1600 次啟動 crash 5 次（約 0.3%，綁 4 顆 CPU 加負載也差不多），有它時 1200 次 0 次。`remote_debugging::a_port_taken_ends_it_with_an_error` 每次啟動 30 次，碰到的機會約一成。要讓 Viz 在建 device 時停一下的 hook，才能每次重現。
 - 「拒絕連線」的 port 整個測試期間占著（`RefusedPort`）：守的是同時跑的別的測試的 server 拿不到同一個 port，一個測試裡看不出來；guard 改成 listen 有 `net` 的測試抓到（連線不再被拒絕）。macOS 上不占（它的 TCP 對 bind 了、沒有 listen 的 socket 不回 reset，連線等到 timeout），拿到就放掉，靠的是 macOS 照順序分配 port（2026-11-26 在 macOS 26.6.2 上試過：連續 bind 2000 次，剛放掉的 port 沒有回來）；在 macOS 上把「占著」改回去，`net` 用到它的測試抓到（`ERR_TIMED_OUT`）；改成每個平台都放掉，在 macOS 上和原本一樣、抓不到，在 Linux 上的差別就是上面說的同時跑的測試。Windows 照舊占著，連到這樣的 port 是不是馬上被拒絕還沒在 Windows 上確認。
+| frame 換文件時 realm 沒換（子 frame 或彈出視窗沿用初始 `about:blank` 的 window）就留著它的 module map，realm 換了就不留（`dom_js` 的 `frames::set_frame`）：兩個方向弄反都沒有測試失敗 | 要一份 module 已經載入的初始 `about:blank`，再讓它的 frame 導覽到同源的文件、之後再 import 同一個 module 看是不是同一份；現有的 module 測試都只有一份文件 | 審查 | 補一個 `dom_js` 的測試：初始 `about:blank` 裡動態 import 一個 module，frame commit 同源的文件之後再 import，比兩次的 namespace |
+| `dom_wasm` 的 local root 換 window 時滑鼠的狀態從頭開始（`WasmEngine::create_window` 重設 `EventHandler`）：拿掉時沒有測試失敗 | `dom_wasm` 的測試不送滑鼠事件到換過 window 的 root | 審查；`dom_js` 走同一個 `EventHandler` | 補一個測試：舊 window 上按下滑鼠、換 window 之後放開，新文件不該收到 `click` |
 
 ## 沒有計數守著的優化
 

@@ -12,7 +12,7 @@
 | 2a. 遠端的 frame 併進 `dom` 的 frame 樹：`RemoteWindow` 只留 window 的部分，iframe 的 `remote_window` 欄位和 window 的 `remote_parent` 欄位拿掉 | 完成 | 2026-12-03 |
 | 2b. `dom_js` 的表縮成 engine 和 host 的資料，用編號查；page 指向 main frame | 完成 | 2026-12-03 |
 | 3a. frame 的 token 和複製來的狀態搬到 `dom` 的 `Frame`（已決定的事項第 20 條） | 完成 | 2026-12-03 |
-| 3b. 表搬到 `dom_api`，engine 的部分是型別參數（第 21 條） | 進行中 | |
+| 3b. 表搬到 `dom_api`，engine 的部分是型別參數（第 21 條） | 完成 | 2026-12-03 |
 | 3c. 操作搬到 `dom_api` | 還沒開始 | |
 | 4. `dom_wasm` 改用 | 還沒開始 | |
 
@@ -33,6 +33,13 @@
 | page 指向它的 main frame（local 的或遠端的），frame 離開樹時沒有，local root 取代遠端的 main frame 時接手 | `cargo test -p dom --test it frame_tree::` |
 | engine 的表只放 engine 和 host 的資料、用 frame 的編號當 key；frame 在哪裡、是不是 main frame 從 `dom` 讀；proxy 離開樹時底下的 proxy 的記錄一起走 | `cargo test -p dom_js --test it remote_frame:: remote_window:: remote_navigation:: multi_local_root:: frames::` |
 | 行為沒有變 | `cargo test -p dom -p dom_api -p style -p dom_js -p dom_wasm -p renderer -p shell` |
+
+## 收尾時要回來看的
+
+- `cargo test --workspace` 偶爾失敗的三個測試（3a 的「跑過的」）。從程式看不出和這份 RFC 有關，收尾時再確認一次並處理：
+  - `browser` 的 `site_per_process::webdriver_places_through_each_frame_around`：測試沒等跨 process 的子 frame 收到自己的大小就問它的 viewport（位置對、大小 0×0）。該修測試的等待條件。
+  - `browser` 的 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder`：失敗的訊息沒留下；再出現時留下來再判斷。
+  - `shell` 的 `script::an_idle_deadline_is_the_callbacks`：已知偶發，這份 RFC 之前就有。
 
 ## 做過的檢查
 
@@ -222,3 +229,30 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 - 照之前的做法在 `systemd-run` 的記憶體限制裡逐條跑。
 
 **跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`。workspace 的測試跑了五次：三次全過，兩次各有一個失敗，單獨重跑都過——`shell` 的 `script::an_idle_deadline_is_the_callbacks`（已知偶發）和 `browser` 的 `site_per_process::webdriver_places_through_each_frame_around`（跨 process 的 `<iframe>` 的大小讀到 0×0；單獨跑 12 次、`site_per_process` 整組跑 25 次都沒有再出現）。另外單跑 `browser` 的 binary 8 次裡有一次 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder` 失敗。後兩個沒有和這一段之前的 commit 比過失敗率。`bench.py calls` 沒有量：這一段沒有動到每次呼叫 DOM 會走的路。
+
+### 3b. 表在 `dom_api`，`dom_wasm` 也用（2026-12-03，Linux x86_64）
+
+已決定的事項第 21、22 條。
+
+- `dom_js` 的 `frames.rs` 裡的三張表和它們的方法、`frame_tree.rs` 搬到 `dom_api`（`frames.rs`、`frame_tree`）。`Frames<E: FrameEngine>`：`E::Frame` 跟著每個 frame 的記錄，`E::Root` 跟著每個 local root 的。`dom_js` 填 `Realm`（`context`、`modules`）和 `RootRealms`（inspector 的 context group），`dom_wasm` 兩個都是 `()`。
+- V8 專屬而原本在表上的東西留在 `dom_js`：context group 和 opaque origin 的計數器移到 `State`；`root_of_context_group`、`context_group_of` 變成 `frames.rs` 的函式；「realm 沒換時 module map 留著」由 `set_frame` 做（共用的 `Frames::set` 把舊記錄的 engine 部分還回來）。
+- `dom_wasm` 的 `WasmRoot` 拿掉：local root 的 host 資料和 frame 的記錄（文件、loader、導覽）用 `Frames`，token 在 `dom` 的 frame 上，page 從樹讀。
+- 建 local root 的 frame 是共用的 `frame_tree::new_root_frame`。
+
+**和原本不同的地方**（都在 `dom_wasm`）：
+
+- page 的第一個 wasm local root 是 page 的 main frame（原本 `dom_wasm` 不設）。
+- 還沒有 window 的 local root 沒有 frame 的記錄（原本同一筆記錄、文件是空的）：`all_frames` 等照樣不含它。
+- title 的回報走共用的 `Frames::tell_title`：只對 page 的 main frame。`configure_local_root`、`is_main_frame_root` 仍是預設的空實作（階段 4），所以每個 wasm local root 目前都還是它的 page 的第一個 frame 時才回報；一個 page 有兩個 wasm local root 的情況現在沒有。
+- 送圖片和 script 的請求時「這份文件是不是別的 frame 的」改成比全部 frame 的文件（原本先扣掉自己的；自己的在前一個條件就過了，結果一樣）。
+
+**新的測試**：`dom_js` 的 `frames::tests::a_frames_context_group_is_its_local_roots`（不用 V8）、`dom_wasm` 的 `engine::a_local_root_is_a_frame_with_its_window_and_goes_with_its_page`。
+
+**mutation test**（`mutations-stage3b.toml`，14 條）：全部抓到。
+
+- 第一次 18 條、只跑 `dom_api`、`dom_js`、`dom_wasm` 的測試，漏 9 條；加上 `renderer`、`shell` 重跑那 9 條，還是漏 8 條（wasm 文件的 title 沒回報只有 `shell` 的測試看得出來，所以清單的命令加上 `shell`，略過它那個偶發的 idle 測試）。
+- 補測試的 4 條：context group 找錯 local root、子 frame 沒有 context group、wasm 的 page 關掉時別的 page 的 local root 也走、還沒有 window 的 wasm local root 算成 frame。前兩條的邏輯是搬過來的，原本就沒有測試。
+- 刪掉分支的 1 條：上面「送圖片和 script 的請求」那一處。
+- 沒補、記進 `docs/test-gaps.md` 的 3 條（都是原本就有、沒有測試守著的行為，這一段只搬了位置）：module map 留不留的兩個方向、wasm 的 local root 換 window 時滑鼠狀態重設。從清單拿掉。
+
+**跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`（60 個 binary，沒有失敗）。中途單跑 `shell` 的測試時那個偶發的 idle 測試失敗過一次，重跑就過。`bench.py calls` 沒有量：表只是換了 crate，每次呼叫 DOM 走的 `context_of` 沒有變。

@@ -121,6 +121,10 @@ pub(crate) struct State {
     /// documents, and per-local-root hosts/sinks (`frames`).
     /// Before the DOM: their roots go first.
     pub(crate) frames: crate::frames::Frames,
+    /// The inspector's context group the next local root's realms get.
+    pub(crate) context_groups: base::SequenceNumber<i32>,
+    /// The opaque origins made, numbered.
+    pub(crate) opaque_origins: u64,
     /// A worker's isolate's realm, for its modules (`modules`); none in a
     /// page's. Before the DOM, as `frames`.
     pub(crate) worker_realm: Option<crate::modules::WorkerRealm>,
@@ -289,6 +293,8 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
             cookie_host: None,
             layouts: Box::new(dom_api::Layouts::new()),
             frames: crate::frames::Frames::new(),
+            context_groups: base::SequenceNumber::starting_at(1),
+            opaque_origins: 0,
             worker_realm: None,
         },
     );

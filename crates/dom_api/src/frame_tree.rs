@@ -2,23 +2,23 @@
 //! engine keeps a frame's realm and what its host hangs on it, not its
 //! place among the others.
 
+use crate::{DevToolsFrameToken, FrameId, FrameToken, LocalFrameToken, PageId, RemoteFrameToken};
 use dom::{Cx, NodeRef};
-use dom_api::{DevToolsFrameToken, FrameId, FrameToken, LocalFrameToken, PageId, RemoteFrameToken};
 
 /// `frame`'s parent, if that is a frame of this process (none for a local
 /// root, whose parent, if it has one, is remote).
-pub(crate) fn local_parent(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
+pub fn local_parent(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
     let parent = cx.frame_parent(cx.frame(frame.0)?)?;
     (!cx.frame_is_remote(parent)).then(|| FrameId(cx.frame_id(parent)))
 }
 
 /// `frame`'s `<iframe>`.
-pub(crate) fn owner<'gc>(cx: &Cx<'_, 'gc>, frame: FrameId) -> Option<NodeRef<'gc>> {
+pub fn owner<'gc>(cx: &Cx<'_, 'gc>, frame: FrameId) -> Option<NodeRef<'gc>> {
     cx.frame_owner_element(cx.frame(frame.0)?)
 }
 
 /// `frame`'s child frames of this process, in the order they were made.
-pub(crate) fn local_children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
+pub fn local_children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
     let Some(frame) = cx.frame(frame.0) else {
         return Vec::new();
     };
@@ -30,7 +30,7 @@ pub(crate) fn local_children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
 }
 
 /// `frame`'s child frames, of this process or not, in tree order.
-pub(crate) fn children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
+pub fn children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
     let Some(frame) = cx.frame(frame.0) else {
         return Vec::new();
     };
@@ -43,7 +43,7 @@ pub(crate) fn children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
 /// `frame` and the frames that go with it (what `Cx::detach_frame` would
 /// take out, `frame` first): those below it, of this process or not, but
 /// not what is below a remote one, which is another local root's.
-pub(crate) fn with_below(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
+pub fn with_below(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
     let Some(frame) = cx.frame(frame.0) else {
         return Vec::new();
     };
@@ -62,7 +62,7 @@ pub(crate) fn with_below(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
 }
 
 /// The frame of remote window `window`.
-pub(crate) fn of_remote_window<'gc>(
+pub fn of_remote_window<'gc>(
     cx: &Cx<'_, 'gc>,
     window: elise::Gc<'gc, dom::RemoteWindow>,
 ) -> Option<FrameId> {
@@ -71,7 +71,7 @@ pub(crate) fn of_remote_window<'gc>(
 }
 
 /// What the browser knows `frame` by, a frame of this process.
-pub(crate) fn token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<LocalFrameToken> {
+pub fn token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<LocalFrameToken> {
     let frame = cx
         .frame(frame.0)
         .filter(|&frame| !cx.frame_is_remote(frame))?;
@@ -79,7 +79,7 @@ pub(crate) fn token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<LocalFrameToken> 
 }
 
 /// What the browser knows `frame` by, a remote one.
-pub(crate) fn remote_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<RemoteFrameToken> {
+pub fn remote_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<RemoteFrameToken> {
     let frame = cx
         .frame(frame.0)
         .filter(|&frame| cx.frame_is_remote(frame))?;
@@ -87,7 +87,7 @@ pub(crate) fn remote_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<RemoteFram
 }
 
 /// What the browser knows `frame` by, of this process or not.
-pub(crate) fn frame_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameToken> {
+pub fn frame_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameToken> {
     token(cx, frame)
         .map(FrameToken::Local)
         .or_else(|| remote_token(cx, frame).map(FrameToken::Remote))
@@ -95,7 +95,7 @@ pub(crate) fn frame_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameToken>
 
 /// `frame`'s children, each with what the browser knows it by: for what
 /// is told of them once the DOM has taken them out of its tree.
-pub(crate) fn children_tokens(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<(FrameId, FrameToken)> {
+pub fn children_tokens(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<(FrameId, FrameToken)> {
     children(cx, frame)
         .into_iter()
         .filter_map(|child| Some((child, frame_token(cx, child)?)))
@@ -103,13 +103,13 @@ pub(crate) fn children_tokens(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<(FrameId, 
 }
 
 /// What DevTools knows `frame` by.
-pub(crate) fn devtools_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<DevToolsFrameToken> {
+pub fn devtools_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<DevToolsFrameToken> {
     cx.frame_devtools_token(cx.frame(frame.0)?)
         .map(DevToolsFrameToken)
 }
 
 /// `frame` is known by these from now.
-pub(crate) fn set_tokens(
+pub fn set_tokens(
     cx: &Cx<'_, '_>,
     frame: FrameId,
     token: [u8; 16],
@@ -121,30 +121,26 @@ pub(crate) fn set_tokens(
 }
 
 /// Remote frame `frame`'s sandbox flags are these, as the browser told.
-pub(crate) fn set_replicated_sandbox(
-    cx: &Cx<'_, '_>,
-    frame: FrameId,
-    flags: dom_api::SandboxFlags,
-) {
+pub fn set_replicated_sandbox(cx: &Cx<'_, '_>, frame: FrameId, flags: crate::SandboxFlags) {
     if let Some(frame) = cx.frame(frame.0) {
         cx.set_frame_replicated_sandbox(frame, flags.bits());
     }
 }
 
 /// The frame of this process the browser knows by `token`.
-pub(crate) fn of_token(cx: &Cx<'_, '_>, token: LocalFrameToken) -> Option<FrameId> {
+pub fn of_token(cx: &Cx<'_, '_>, token: LocalFrameToken) -> Option<FrameId> {
     cx.frame_of_token(token.0, false)
         .map(|frame| FrameId(cx.frame_id(frame)))
 }
 
 /// The remote frame the browser knows by `token`.
-pub(crate) fn remote_of_token(cx: &Cx<'_, '_>, token: RemoteFrameToken) -> Option<FrameId> {
+pub fn remote_of_token(cx: &Cx<'_, '_>, token: RemoteFrameToken) -> Option<FrameId> {
     cx.frame_of_token(token.0, true)
         .map(|frame| FrameId(cx.frame_id(frame)))
 }
 
 /// Remote frame `frame`'s window.
-pub(crate) fn remote_window<'gc>(
+pub fn remote_window<'gc>(
     cx: &Cx<'_, 'gc>,
     frame: FrameId,
 ) -> Option<elise::Gc<'gc, dom::RemoteWindow>> {
@@ -153,7 +149,7 @@ pub(crate) fn remote_window<'gc>(
 
 /// The remote frame of `owner` (an `<iframe>`), if its document is in
 /// another process.
-pub(crate) fn remote_of_owner<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>) -> Option<FrameId> {
+pub fn remote_of_owner<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>) -> Option<FrameId> {
     let frame = cx.content_frame(owner)?;
     cx.frame_is_remote(frame)
         .then(|| FrameId(cx.frame_id(frame)))
@@ -162,19 +158,35 @@ pub(crate) fn remote_of_owner<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>) -> Opt
 /// The local root whose part of the tree `frame`'s parent is in: the one
 /// that embeds a remote frame of an `<iframe>` here. None for a frame
 /// with no parent of this process.
-pub(crate) fn embedding_local_root(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
+pub fn embedding_local_root(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
     let parent = cx.frame_parent(cx.frame(frame.0)?)?;
     local_root(cx, FrameId(cx.frame_id(parent)))
 }
 
+/// The number of a new frame of `page` with no parent here (a local
+/// root's), its main frame if it had none.
+pub fn new_root_frame(cx: &Cx<'_, '_>, page: PageId) -> FrameId {
+    let page = cx.page(page.0);
+    let frame = cx.create_frame(page);
+    // A page's first frame is its main frame until its host says which
+    // is (`Frames::configure_local_root`): a page script opened has no
+    // other.
+    if let Some(page) = page
+        && cx.page_main_frame(page).is_none()
+    {
+        cx.set_page_main_frame(page, Some(frame));
+    }
+    FrameId(cx.frame_id(frame))
+}
+
 /// Whether `frame` is its page's main frame.
-pub(crate) fn is_main_frame(cx: &Cx<'_, '_>, frame: FrameId) -> bool {
+pub fn is_main_frame(cx: &Cx<'_, '_>, frame: FrameId) -> bool {
     cx.frame(frame.0)
         .is_some_and(|frame| cx.frame_is_main_frame(frame))
 }
 
 /// `frame` is its page's main frame now.
-pub(crate) fn set_main_frame(cx: &Cx<'_, '_>, frame: FrameId) {
+pub fn set_main_frame(cx: &Cx<'_, '_>, frame: FrameId) {
     if let Some(frame) = cx.frame(frame.0)
         && let Some(page) = cx.frame_page(frame)
     {
@@ -183,7 +195,7 @@ pub(crate) fn set_main_frame(cx: &Cx<'_, '_>, frame: FrameId) {
 }
 
 /// The local root `frame` is of (itself, for one).
-pub(crate) fn local_root(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
+pub fn local_root(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
     let frame = cx
         .frame(frame.0)
         .filter(|&frame| !cx.frame_is_remote(frame))?;
@@ -191,30 +203,30 @@ pub(crate) fn local_root(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameId> {
 }
 
 /// The page `frame` is of.
-pub(crate) fn page(cx: &Cx<'_, '_>, frame: FrameId) -> Option<PageId> {
+pub fn page(cx: &Cx<'_, '_>, frame: FrameId) -> Option<PageId> {
     let page = cx.frame_page(cx.frame(frame.0)?)?;
     Some(PageId(cx.page_id(page)))
 }
 
 /// The document `frame` shows.
-pub(crate) fn document<'gc>(cx: &Cx<'_, 'gc>, frame: FrameId) -> Option<NodeRef<'gc>> {
+pub fn document<'gc>(cx: &Cx<'_, 'gc>, frame: FrameId) -> Option<NodeRef<'gc>> {
     cx.frame_document(cx.frame(frame.0)?)
 }
 
 /// The frame that shows `document`.
-pub(crate) fn of_document<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> Option<FrameId> {
+pub fn of_document<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> Option<FrameId> {
     cx.frame_of_document(document)
         .map(|frame| FrameId(cx.frame_id(frame)))
 }
 
 /// The frame that shows the document with id `document`.
-pub(crate) fn of_document_id(cx: &Cx<'_, '_>, document: dom::NodeId) -> Option<FrameId> {
+pub fn of_document_id(cx: &Cx<'_, '_>, document: dom::NodeId) -> Option<FrameId> {
     of_document(cx, cx.node_by_id(document)?)
 }
 
 /// The frames of this process of local root `root`'s part of the tree,
 /// `root` first, in the order they were made.
-pub(crate) fn frames_in(cx: &Cx<'_, '_>, root: FrameId) -> Vec<FrameId> {
+pub fn frames_in(cx: &Cx<'_, '_>, root: FrameId) -> Vec<FrameId> {
     let mut frames = vec![root];
     let mut next = 0;
     while let Some(&at) = frames.get(next) {
