@@ -111,8 +111,8 @@ fn a_discarded_content_document_takes_those_below_it() {
         cx.append_child(child, inner).unwrap();
         let grandchild = page(cx);
         let (child, grandchild) = (cx.document_of(child), cx.document_of(grandchild));
-        cx.set_content_document(iframe, Some(child));
-        cx.set_content_document(inner, Some(grandchild));
+        set_content_document(cx, iframe, child);
+        set_content_document(cx, inner, grandchild);
         assert_eq!(id(cx, cx.content_document(iframe)), Some(cx.node_id(child)));
         assert_eq!(id(cx, cx.frame_owner(child)), Some(cx.node_id(iframe)));
         assert_eq!(id(cx, cx.frame_owner(grandchild)), Some(cx.node_id(inner)));
@@ -138,10 +138,10 @@ fn a_discarded_content_document_takes_those_below_it() {
         let nested = cx.create_element(cx.document_of(first), QualName::html("iframe"));
         cx.append_child(first, nested).unwrap();
         let (first, below) = (cx.document_of(first), cx.document_of(page(cx)));
-        cx.set_content_document(iframe, Some(first));
-        cx.set_content_document(nested, Some(below));
+        set_content_document(cx, iframe, first);
+        set_content_document(cx, nested, below);
         let other = cx.document_of(page(cx));
-        cx.set_content_document(iframe, Some(other));
+        set_content_document(cx, iframe, other);
         assert_eq!(id(cx, cx.frame_owner(first)), None);
         assert!(cx.is_discarded(first));
         assert!(cx.is_discarded(below));
@@ -149,7 +149,7 @@ fn a_discarded_content_document_takes_those_below_it() {
         assert!(!cx.is_discarded(other));
         assert_eq!(id(cx, cx.frame_owner(other)), Some(cx.node_id(iframe)));
         // The same one again: nothing discarded.
-        cx.set_content_document(iframe, Some(other));
+        set_content_document(cx, iframe, other);
         assert!(!cx.is_discarded(other));
     });
 }
@@ -170,7 +170,7 @@ fn the_focused_frame_is_one_the_tree_shows() {
         let iframe = cx.create_element(top, QualName::html("iframe"));
         cx.append_child(body, iframe).unwrap();
         let child = cx.document_of(page(cx));
-        cx.set_content_document(iframe, Some(child));
+        set_content_document(cx, iframe, child);
         assert_eq!(id(cx, Some(cx.focused_frame(top))), Some(cx.node_id(top)));
         assert_eq!(id(cx, Some(cx.top_document(child))), Some(cx.node_id(top)));
         cx.set_focused_frame(top, child);
@@ -207,7 +207,7 @@ fn about_documents_base_urls() {
             let child_body = page(cx);
             let child = cx.document_of(child_body);
             cx.set_document_url(child, url);
-            cx.set_content_document(iframe, Some(child));
+            set_content_document(cx, iframe, child);
             (child, child_body)
         };
         let (blank, blank_body) = frame("about:blank");
@@ -260,7 +260,7 @@ fn a_documents_load_says_how_its_subresources_use_the_cache() {
         let iframe = cx.create_element(top, QualName::html("iframe"));
         cx.append_child(body, iframe).unwrap();
         let child = cx.document_of(page(cx));
-        cx.set_content_document(iframe, Some(child));
+        set_content_document(cx, iframe, child);
         assert_eq!(cx.subresource_cache_mode(top), Mode::Default);
         assert_eq!(cx.subresource_cache_mode(child), Mode::Default);
         // Back or forward: the child goes by its parent's.
@@ -283,7 +283,7 @@ fn a_documents_load_says_how_its_subresources_use_the_cache() {
         let iframe = cx.create_element(reloaded, QualName::html("iframe"));
         cx.append_child(body, iframe).unwrap();
         let inner = cx.document_of(page(cx));
-        cx.set_content_document(iframe, Some(inner));
+        set_content_document(cx, iframe, inner);
         bypass(reloaded);
         assert_eq!(cx.subresource_cache_mode(inner), Mode::BypassCache);
         // A reload that validates is as usual for its subresources.
@@ -307,7 +307,7 @@ fn an_iframes_remote_window_is_never_with_a_content_document_and_goes_with_its_c
 
         assert!(!cx.is_remote_frame(iframe));
         let child = cx.document_of(page(cx));
-        cx.set_content_document(iframe, Some(child));
+        set_content_document(cx, iframe, child);
         assert!(!cx.is_remote_frame(iframe));
         assert_eq!(id(cx, cx.content_document(iframe)), Some(cx.node_id(child)));
 
@@ -327,7 +327,7 @@ fn an_iframes_remote_window_is_never_with_a_content_document_and_goes_with_its_c
 
         // A new content document takes the remote window's place.
         let restored = cx.document_of(page(cx));
-        cx.set_content_document(iframe, Some(restored));
+        set_content_document(cx, iframe, restored);
         assert!(!cx.is_remote_frame(iframe));
         assert_eq!(
             id(cx, cx.content_document(iframe)),
@@ -354,7 +354,7 @@ fn an_iframes_remote_window_is_never_with_a_content_document_and_goes_with_its_c
         let inner = cx.document_of(inner_body);
         let remote_leaf = cx.create_element(inner, QualName::html("iframe"));
         cx.append_child(inner_body, remote_leaf).unwrap();
-        cx.set_content_document(outer_iframe, Some(inner));
+        set_content_document(cx, outer_iframe, inner);
         let leaf = remote(remote_leaf);
         assert!(cx.is_remote_frame(remote_leaf));
         let _ = cx.discard_content_document(outer_iframe);
@@ -461,4 +461,17 @@ fn a_remote_windows_children_are_in_the_order_they_are_put() {
         assert!(cx.remote_window_detached(b));
         assert!(cx.window_remote_parent(after).is_none());
     });
+}
+
+/// `document` is `iframe`'s content document now: its frame's (made if
+/// it has none).
+fn set_content_document<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    iframe: dom::NodeRef<'gc>,
+    document: dom::NodeRef<'gc>,
+) {
+    let frame = cx
+        .content_frame(iframe)
+        .unwrap_or_else(|| cx.create_child_frame(iframe));
+    cx.set_frame_document(frame, document);
 }

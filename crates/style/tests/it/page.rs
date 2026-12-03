@@ -319,7 +319,7 @@ pub fn focus<'gc>(
     // The window's page: a document of none has no focus.
     if cx.document_page(cx.window_document(window)).is_none() {
         let page = cx.create_page(None, false, false);
-        cx.set_document_page(cx.window_document(window), Some(page));
+        cx.set_frame_document(cx.create_frame(Some(page)), cx.window_document(window));
     }
     cx.set_page_focused(window, page_focused);
     cx.set_focused_element(document, element, visible);

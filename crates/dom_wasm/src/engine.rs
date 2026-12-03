@@ -291,7 +291,6 @@ impl ScriptHost for Host<'_> {
 
 /// wasmtime as the DOM's engine.
 pub struct WasmEngine {
-    next_frame_id: u64,
     // Roots and layouts before `dom`: their held `NodeRoot`s and
     // `FrameLayout`s drop before the DOM's GC heap.
     roots: Vec<WasmRoot>,
@@ -330,7 +329,6 @@ impl WasmEngine {
         let wasm = WasmDom::new();
         let dom = Some(wasm.take());
         Self {
-            next_frame_id: 0,
             roots: Vec::new(),
             layouts: Box::new(Layouts::new()),
             console: None,
@@ -681,8 +679,10 @@ impl ScriptEngine for WasmEngine {
         local_token: LocalFrameToken,
         devtools_token: DevToolsFrameToken,
     ) -> FrameId {
-        let id = FrameId(self.next_frame_id);
-        self.next_frame_id = self.next_frame_id.checked_add(1).expect("2^64 frames");
+        // Its frame, with no parent here: its number is the DOM's.
+        let id = self
+            .dom()
+            .mutate(|cx| FrameId(cx.frame_id(cx.create_frame(cx.page(page.0)))));
         self.roots.push(WasmRoot {
             id,
             page,
@@ -704,10 +704,15 @@ impl ScriptEngine for WasmEngine {
         self.drop_scripts_for(root);
         if let Some(pos) = self.roots.iter().position(|r| r.id == root) {
             let removed = self.roots.remove(pos);
-            if let Some(document) = removed.document {
-                self.dom()
-                    .mutate(|cx| cx.discard_document(document.get(cx.gc)));
-            }
+            self.dom().mutate(|cx| {
+                if let Some(document) = &removed.document {
+                    cx.discard_document(document.get(cx.gc));
+                }
+                // One that never had a document too.
+                if let Some(frame) = cx.frame(root.0) {
+                    cx.detach_frame(frame);
+                }
+            });
         }
         self.layouts.remove(root)
     }
@@ -809,15 +814,17 @@ impl ScriptEngine for WasmEngine {
         url: &str,
         time_origin: Instant,
     ) -> Option<NodeRoot> {
-        let page_id = self.root(frame)?.page;
+        self.root(frame)?;
         // The document before goes, its scripts and its loading with it.
         self.drop_scripts_for(frame);
         let (document, id) = self.dom().mutate(|cx| {
             let document = cx.create_document(true);
-            // Its page's focus and visibility are its window's.
-            cx.set_document_page(document, cx.page(page_id.0));
             cx.set_document_url(document, url);
             let window = cx.create_window(document);
+            // Its frame's page's focus and visibility are its window's.
+            if let Some(shown) = cx.frame(frame.0) {
+                cx.set_frame_document(shown, document);
+            }
             cx.set_window_time_origin(window, time_origin);
             // The parser's: loading until it is parsed.
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);

@@ -440,8 +440,8 @@ impl<'gc> Cx<'_, 'gc> {
         match window {
             Some(window) => {
                 debug_assert_eq!(self.kind(owner), crate::NodeKind::Element);
-                if self.content_document(owner).is_some() {
-                    self.set_content_document(owner, None);
+                if let Some(frame) = self.content_frame(owner) {
+                    self.detach_frame(frame);
                 }
                 self.element_data(owner)
                     .remote_window

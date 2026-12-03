@@ -171,7 +171,6 @@ impl V8Engine {
                 .unwrap::<Window>(cx.gc, global)
                 .expect("a realm's window");
             let document = cx.create_document(true);
-            cx.set_document_page(document, cx.page(page.0));
             cx.set_document_url(document, url);
             cx.reuse_window(window, document);
             cx.set_window_time_origin(window, time_origin);
@@ -180,7 +179,9 @@ impl V8Engine {
             if url.starts_with("about:") || url.starts_with("javascript:") {
                 cx.set_origin_source(document, cx.document_of(owner_ref));
             }
-            cx.set_content_document(owner_ref, Some(document));
+            if let Some(shown) = cx.frame(frame.0) {
+                cx.set_frame_document(shown, document);
+            }
             (cx.root(document), cx.node_id(document))
         });
         crate::window::set_realm_document(local, document_id);
@@ -243,9 +244,11 @@ impl V8Engine {
                 .unwrap::<Window>(cx.gc, global)
                 .expect("a realm's window");
             let document = cx.create_document(true);
-            cx.set_document_page(document, cx.page(page.0));
             cx.set_document_url(document, url);
             cx.reuse_window(window, document);
+            if let Some(shown) = cx.frame(frame.0) {
+                cx.set_frame_document(shown, document);
+            }
             cx.set_window_time_origin(window, time_origin);
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
             (cx.root(document), cx.node_id(document))
@@ -497,9 +500,11 @@ impl ScriptEngine for V8Engine {
         local_token: dom_api::LocalFrameToken,
         devtools_token: dom_api::DevToolsFrameToken,
     ) -> FrameId {
-        self.state()
+        let state = self.state();
+        let root = crate::frames::new_root_frame(&mut state.dom, page);
+        state
             .frames
-            .create_local_root(page, local_token, devtools_token)
+            .create_local_root(root, page, local_token, devtools_token)
     }
 
     fn configure_local_root(
@@ -743,6 +748,10 @@ impl ScriptEngine for V8Engine {
                         cx.clear_window_remote_parent(window);
                     }
                     cx.discard_document(document);
+                }
+                // One that never had a document too.
+                if let Some(frame) = cx.frame(root.0) {
+                    cx.detach_frame(frame);
                 }
             });
             crate::frames::clear_openers_to(state, &documents);
@@ -2646,14 +2655,15 @@ impl V8Engine {
                     .expect("a realm's window");
                 cx.set_window_time_origin(window, time_origin);
                 let document = cx.window_document(window);
-                cx.set_document_page(document, cx.page(page.0));
                 cx.set_ready_state(document, dom::DocumentReadyState::Loading);
                 if let Some((_, Some(owner))) = &place {
                     let owner_ref = owner.get(cx.gc);
                     if url.starts_with("about:") || url.starts_with("javascript:") {
                         cx.set_origin_source(document, cx.document_of(owner_ref));
                     }
-                    cx.set_content_document(owner_ref, Some(document));
+                }
+                if let Some(shown) = cx.frame(frame.0) {
+                    cx.set_frame_document(shown, document);
                 }
                 (cx.root(document), cx.node_id(document))
             })

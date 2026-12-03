@@ -83,7 +83,7 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 ### 分階段
 
 0. **原型**（2026-12-03 做完，不合併，在 `prototype/`）：只回答一題，結果見「已決定的事項」第 2 條。
-1. **`dom` 的 page 物件和 frame 物件**，分兩段各自測試、各自 commit。1a：page 物件，重複的 page 狀態拿掉。1b：frame 物件，建的時候就指向 page；`<iframe>` 指向 frame，`content_document` 這類存取函式改走 frame；`dom_js` 的表還在，建和丟的時候兩邊一起做。
+1. **`dom` 的 page 物件和 frame 物件**，分兩段各自測試、各自 commit。1a：page 物件，重複的 page 狀態拿掉。1b：local 的 frame 物件（「已決定的事項」第 12 到 17 條），建的時候就指向 page；`<iframe>` 指向 frame，`content_document` 這類存取函式改走 frame；`dom_js` 的表還在，建和丟的時候兩邊一起做。
 2. **`dom_js` 的表縮成 engine 和 host 的資料**：樹的關係只從 frame 物件讀；`RemoteWindow` 的位置搬到 frame 物件。
 3. **操作搬到 `dom_api`**，V8 的部分留成 hook。
 4. **`dom_wasm` 改用**：遠端 frame 的空實作拿掉，`ScriptEngine` 查樹的方法改成共用。
@@ -152,17 +152,26 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 
 第 4、5 條對 Chromium 的描述對過原始碼了（2026-12-03，`details.md` 的對照表）。
 
+階段 1b（frame 物件）開始前，2026-12-03 確認：
+
+12. **window 的 agent cluster 的 group 在它的文件拿到 page 時記在 window 上**。agent cluster 現在用到時才從文件的 page 查 group；離開樹的文件沒有 page（第 9 條），但它的 script 還能把 `SharedArrayBuffer` 傳給原本的 parent、還能建 worker，group 不能變。page 的 group 建好就不變，記在 window 上等於建 realm 時指定（HTML 和 Blink 的 `ExecutionContext::GetAgent` 都是那時指定、之後不變），不會和 page 的不一致。不選沒有 page 就算成 group 0（現在可以的事變成失敗）。整個 agent cluster 在建 window 時固定是更完整的做法，動到的是 origin 的時序，不在這份的範圍（「之後的可能」）。
+13. **frame 從樹上拿掉是 `dom` 的一個明確的操作**（`detach_frame`，Blink 的 `Frame::Detach` 裡樹的那一半）：這個 frame 和它底下的全部拿掉，文件標成 discarded、和 iframe 斷開，回傳拿掉了哪些 frame；它不跑 script。順序固定：unload（有 script）、detach、engine 照回傳的清單清自己的記錄並通知 host。現在 `dom`（沿文件裡的 iframe）和 engine（沿表裡的 parent）各走一次同一棵子樹、各自決定哪些要走，改成只走一次。不選藏在別的函式裡（原型的做法，呼叫的人看不出先後），不選 engine 走自己的表（樹的知識留在 engine，每個 engine 各寫一份）。這一段遠端的 frame 還沒有物件，detach 處理每份文件時仍然沿它的 iframe 找遠端的 window 斷開，階段 2 拿掉。
+14. **`<iframe>` 的 `content_document` 和文件的 `frame_owner` 兩個欄位這一段就拿掉**，改成從 frame 讀（Blink 的 `contentDocument` 經過 `content_frame_`）：兩個存取函式的名字和參數不變，讀的地方不用改；寫的那一側（「設定 iframe 的文件」）拆成建子 frame 和 frame 換文件兩個操作。不選先並存：同一批寫入的地方之後要再改一次，兩份也會不同步（原型就是並存才碰到先後的問題）。iframe 上指向遠端 window 的欄位留到階段 2。
+15. **frame 的編號由 `dom` 發**，建 frame 物件時給（和 page 的一樣）。不選 engine 發、建物件時傳進來：操作搬到 `dom_api` 之後，共用的程式要為了一個數字回頭問 engine。遠端的 frame 要不要編號，階段 2 開始前定。
+16. **編號到 frame 物件的索引是 `Dom` 的一張表**（強 root，detach 時移除），兩個 engine 共用，生命週期和 page、detach 一樣是明確控制的。不選放在每個 engine 的記錄上（原型的做法：各寫一份，之後還是要搬出來）。不選照 Blink 讓 page 抓著 main frame、樹抓著其餘的、索引用弱的：main frame 在別的 process 時 page 要指向遠端的 frame，那個物件階段 2 才有，這一段只能先放一個過渡的清單再換掉。階段 2 之後要不要加上 page 指向 main frame 的連結，那時再定；這張表繼續當編號的索引。
+17. **parent 在別的 process 的 local root，這一段它的 frame 物件的 parent 是空的**；「是不是 main frame」和遠端 parent 的 token 照舊問 engine 的 local root 記錄，階段 2 遠端的 frame 有了物件才一次改成問 frame。這一段不提供「是不是 main frame」的 frame 存取函式（parent 是空的不代表是 main frame）。不選把遠端的 frame 物件提前做（風險最高的一塊和 1b 疊在一起），不選在 frame 上先記遠端 parent 的 token（過渡用的重複，那個欄位要動兩次）。
+
 ## 待決定
 
 各階段開始前逐條列選項再定；原則是要改就一次改到底，不留兩份並存。
 
-1. **engine 的資料怎麼對回去**：`dom_js` 用 `FrameId` 查自己的表，還是 frame 物件上放一個 engine 的 edge（`Window` 和 `RemoteWindow` 的 wrapper 現在就是這樣）。原型用編號查，不需要 edge。取 context 在每次進 script 的路上，少一次查表有沒有差要量。
-2. **`FrameId` 到 frame 物件的索引**放在哪裡、怎麼跟著 frame 的建和丟更新。原型放在 engine 的表（每筆記錄一個 `Persistent`）。
-3. **誰把 frame 從樹上拿掉**：明確的 detach 由哪些操作呼叫、依什麼順序（`details.md` 的「原型」碰到的第 1 件事）。階段 1b 開始前定。
-4. **`ScriptEngine` 哪些方法改成共用的實作**：階段 4 開始前列出來。
+1. **engine 的資料怎麼對回去**：`dom_js` 用 `FrameId` 查自己的表，還是 frame 物件上放一個 engine 的 edge（`Window` 和 `RemoteWindow` 的 wrapper 現在就是這樣）。原型用編號查，不需要 edge。取 context 在每次進 script 的路上，少一次查表有沒有差要量。階段 2 開始前定。
+2. **遠端的 frame 的物件**：`RemoteWindow` 怎麼拆成 window 和樹的節點、遠端的 frame 要不要編號、page 要不要指向 main frame。階段 2 開始前評估並定。
+3. **`ScriptEngine` 哪些方法改成共用的實作**：階段 4 開始前列出來。
 
 ## 之後的可能
 
+- window 的 agent cluster 在建 realm 時整個固定（HTML 和 Blink 是這樣；現在 origin 或 site 那一半用到時才算）：要先弄清楚 origin 在建 window 之後才定的那些情況（sandbox、`about:blank` 繼承）。
 - wasm 文件的子 frame（路線圖的 `E1`）：這份做完之後，剩下 `dom_wasm` 的 `create_child_window` 的 hook 和每個 frame 的 Store。
 - wasm guest 的 `parent`、`postMessage`（WIT 加成員）。
 - 不在樹上還留著的 frame（bfcache）：frame 是 GC 物件之後，留著一棵子樹不用另外想誰抓著它。

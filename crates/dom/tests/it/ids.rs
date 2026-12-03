@@ -197,7 +197,7 @@ fn the_windows_names_are_kept() {
         cx.append_child(root, iframe).unwrap();
         assert!(one(cx.window_named(document, "f"), form));
         let child = cx.create_document(true);
-        cx.set_content_document(iframe, Some(child));
+        set_content_document(cx, iframe, child);
         assert!(matches!(
             cx.window_named(document, "f"),
             dom::WindowNamed::Frame(frame) if elise::Gc::ptr_eq(frame, iframe)
@@ -227,4 +227,17 @@ fn the_windows_names_are_kept() {
             dom::WindowNamed::None
         ));
     });
+}
+
+/// `document` is `iframe`'s content document now: its frame's (made if
+/// it has none).
+fn set_content_document<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    iframe: dom::NodeRef<'gc>,
+    document: dom::NodeRef<'gc>,
+) {
+    let frame = cx
+        .content_frame(iframe)
+        .unwrap_or_else(|| cx.create_child_frame(iframe));
+    cx.set_frame_document(frame, document);
 }

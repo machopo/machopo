@@ -116,8 +116,14 @@ fn changes_console_notes_and_session_history_isolate_by_document_and_page() {
         let doc_a = cx.document_of(body_a);
         let doc_b = cx.document_of(body_b);
         // Pages 1 and 2.
-        cx.set_document_page(doc_a, Some(cx.create_page(None, false, false)));
-        cx.set_document_page(doc_b, Some(cx.create_page(None, false, false)));
+        cx.set_frame_document(
+            cx.create_frame(Some(cx.create_page(None, false, false))),
+            doc_a,
+        );
+        cx.set_frame_document(
+            cx.create_frame(Some(cx.create_page(None, false, false))),
+            doc_b,
+        );
         (
             cx.node_id(doc_a),
             cx.node_id(doc_b),
@@ -199,7 +205,9 @@ fn changes_console_notes_and_session_history_isolate_by_document_and_page() {
             "its document has it still"
         );
         // A document of no page reads a new page's.
-        cx.set_document_page(cx.document_of(a), None);
+        if let Some(frame) = cx.frame_of_document(cx.document_of(a)) {
+            cx.detach_frame(frame);
+        }
         assert_eq!(
             cx.document_session_history(cx.document_of(a)),
             dom::SessionHistory::default()

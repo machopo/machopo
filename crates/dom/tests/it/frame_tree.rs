@@ -1,0 +1,405 @@
+//! The frame tree: a frame is an object of the heap, numbered by the DOM
+//! and found by its number until it is detached; a child frame hangs
+//! under the frame of its `<iframe>`'s document, of its page; an
+//! `<iframe>`'s content document, a document's `<iframe>` and its page
+//! are read through its frame; detaching takes a frame and those below it
+//! out, their documents discarded and of no page.
+
+use dom::{Cx, Dom, Frame, NodeRef, QualName, RemoteWindowParent};
+use elise::Gc;
+
+/// A document with a window and a `<body>`, shown by `frame` if there is
+/// one: the `<body>`.
+fn shown<'gc>(cx: &Cx<'_, 'gc>, frame: Option<Gc<'gc, Frame>>) -> NodeRef<'gc> {
+    let document = cx.create_document(true);
+    cx.create_window(document);
+    let html = cx.create_element(document, QualName::html("html"));
+    cx.append_child(document, html).unwrap();
+    let body = cx.create_element(document, QualName::html("body"));
+    cx.append_child(html, body).unwrap();
+    if let Some(frame) = frame {
+        cx.set_frame_document(frame, document);
+    }
+    body
+}
+
+/// An `<iframe>` in `body` with a frame that shows a new document: the
+/// iframe, its frame and the document's `<body>`.
+fn child<'gc>(
+    cx: &Cx<'_, 'gc>,
+    body: NodeRef<'gc>,
+) -> (NodeRef<'gc>, Gc<'gc, Frame>, NodeRef<'gc>) {
+    let iframe = cx.create_element(cx.document_of(body), QualName::html("iframe"));
+    cx.append_child(body, iframe).unwrap();
+    let frame = cx.create_child_frame(iframe);
+    (iframe, frame, shown(cx, Some(frame)))
+}
+
+fn ids<'gc>(cx: &Cx<'_, 'gc>, frames: &[Gc<'gc, Frame>]) -> Vec<u64> {
+    frames.iter().map(|&frame| cx.frame_id(frame)).collect()
+}
+
+#[test]
+fn frames_are_numbered_and_found_until_detached() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        assert!(cx.frame(1).is_none());
+        let page = cx.create_page(None, false, false);
+        let a = cx.create_frame(Some(page));
+        let b = cx.create_frame(None);
+        assert_eq!(ids(cx, &[a, b]), [1, 2]);
+        assert!(Gc::ptr_eq(cx.frame(1).unwrap(), a) && Gc::ptr_eq(cx.frame(2).unwrap(), b));
+        assert!(Gc::ptr_eq(cx.frame_page(a).unwrap(), page) && cx.frame_page(b).is_none());
+        // A root: no parent, no iframe, no document yet.
+        assert!(cx.frame_parent(a).is_none() && cx.frame_owner_element(a).is_none());
+        assert!(cx.frame_document(a).is_none() && !cx.frame_detached(a));
+
+        assert_eq!(cx.detach_frame(a), [1]);
+        assert!(cx.frame_detached(a) && cx.frame(1).is_none());
+        assert!(Gc::ptr_eq(cx.frame(2).unwrap(), b));
+        // Nothing for one detached already; a number is not given twice.
+        assert!(cx.detach_frame(a).is_empty());
+        assert_eq!(cx.frame_id(cx.create_frame(None)), 3);
+    });
+}
+
+#[test]
+fn a_frame_in_a_tree_is_kept_by_the_dom() {
+    let mut dom = Dom::new();
+    let id = dom.mutate(|cx| cx.frame_id(cx.create_frame(None)));
+    dom.collect();
+    dom.read(|cx| assert_eq!(cx.frame(id).map(|frame| cx.frame_id(frame)), Some(id)));
+}
+
+#[test]
+fn a_child_frame_hangs_under_its_iframes_documents_frame() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, false, false);
+        let root = cx.create_frame(Some(page));
+        let body = shown(cx, Some(root));
+        let top = cx.document_of(body);
+        let (first_iframe, first, first_body) = child(cx, body);
+        let (second_iframe, second, _) = child(cx, body);
+        let (inner_iframe, inner, inner_body) = child(cx, first_body);
+
+        // In the order they were made, each under its iframe's document's.
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[first, second]));
+        assert_eq!(ids(cx, &cx.frame_children(first)), ids(cx, &[inner]));
+        assert!(cx.frame_children(second).is_empty());
+        assert_eq!(
+            ids(cx, &cx.frame_descendants(root)),
+            ids(cx, &[first, second, inner]),
+            "each parent before its children"
+        );
+        assert!(Gc::ptr_eq(cx.frame_parent(inner).unwrap(), first));
+        assert!(Gc::ptr_eq(cx.frame_parent(second).unwrap(), root));
+        assert!(Gc::ptr_eq(cx.frame_local_root(inner), root));
+        assert!(Gc::ptr_eq(cx.frame_local_root(root), root));
+
+        // Its iframe's, both ways; of its parent's page.
+        assert!(Gc::ptr_eq(cx.content_frame(inner_iframe).unwrap(), inner));
+        assert!(Gc::ptr_eq(
+            cx.frame_owner_element(first).unwrap(),
+            first_iframe
+        ));
+        assert!(Gc::ptr_eq(cx.frame_page(inner).unwrap(), page));
+
+        // What the DOM reads through the frame.
+        let first_document = cx.document_of(first_body);
+        assert!(Gc::ptr_eq(
+            cx.frame_of_document(first_document).unwrap(),
+            first
+        ));
+        assert!(Gc::ptr_eq(
+            cx.content_document(first_iframe).unwrap(),
+            first_document
+        ));
+        assert!(Gc::ptr_eq(
+            cx.frame_owner(first_document).unwrap(),
+            first_iframe
+        ));
+        assert!(cx.frame_owner(top).is_none());
+        assert!(Gc::ptr_eq(
+            cx.document_page(cx.document_of(inner_body)).unwrap(),
+            page
+        ));
+        assert!(cx.content_frame(body).is_none());
+        let _ = second_iframe;
+    });
+}
+
+#[test]
+fn a_frame_of_a_document_no_frame_shows_has_no_parent_nor_page() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = shown(cx, None);
+        let iframe = cx.create_element(cx.document_of(body), QualName::html("iframe"));
+        cx.append_child(body, iframe).unwrap();
+        let frame = cx.create_child_frame(iframe);
+        assert!(cx.frame_parent(frame).is_none() && cx.frame_page(frame).is_none());
+        assert!(Gc::ptr_eq(cx.content_frame(iframe).unwrap(), frame));
+        assert!(cx.content_document(iframe).is_none(), "it shows none yet");
+    });
+}
+
+#[test]
+fn a_frame_that_shows_another_document_drops_the_one_before() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, false, false);
+        let root = cx.create_frame(Some(page));
+        let body = shown(cx, Some(root));
+        let (iframe, frame, old_body) = child(cx, body);
+        let (_, inner, inner_body) = child(cx, old_body);
+        let (old, inner_document) = (cx.document_of(old_body), cx.document_of(inner_body));
+
+        // The same document again: nothing.
+        assert!(cx.set_frame_document(frame, old).is_empty());
+        assert!(!cx.is_discarded(old) && !cx.frame_detached(inner));
+
+        let new = cx.create_document(true);
+        assert_eq!(cx.set_frame_document(frame, new), [cx.frame_id(inner)]);
+        assert!(Gc::ptr_eq(cx.content_document(iframe).unwrap(), new));
+        assert!(Gc::ptr_eq(cx.frame_owner(new).unwrap(), iframe));
+        // The one before is no frame's, discarded with those in it.
+        assert!(cx.frame_of_document(old).is_none() && cx.frame_owner(old).is_none());
+        assert!(cx.is_discarded(old) && cx.is_discarded(inner_document));
+        assert!(cx.frame_detached(inner) && cx.frame_children(frame).is_empty());
+        assert!(!cx.frame_detached(frame) && !cx.is_discarded(new));
+
+        // A root's old document is its host's to discard; the frames in
+        // it go all the same.
+        let top = cx.document_of(body);
+        let next = cx.create_document(true);
+        assert_eq!(cx.set_frame_document(root, next), [cx.frame_id(frame)]);
+        assert!(!cx.is_discarded(top) && cx.frame_of_document(top).is_none());
+        assert!(cx.is_discarded(new) && cx.content_frame(iframe).is_none());
+        assert!(Gc::ptr_eq(cx.document_page(next).unwrap(), page));
+    });
+}
+
+#[test]
+fn detaching_takes_a_frame_and_those_below_it_out() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, false, false);
+        let root = cx.create_frame(Some(page));
+        let body = shown(cx, Some(root));
+        let (_, before, _) = child(cx, body);
+        let (iframe, frame, frame_body) = child(cx, body);
+        let (_, after, _) = child(cx, body);
+        let (inner_iframe, inner, inner_body) = child(cx, frame_body);
+        let (deep_iframe, deep, deep_body) = child(cx, inner_body);
+        let documents = [frame_body, inner_body, deep_body].map(|body| cx.document_of(body));
+
+        assert_eq!(
+            cx.detach_frame(frame),
+            ids(cx, &[frame, inner, deep]),
+            "its own first, each parent before its children"
+        );
+        // Its siblings close up.
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[before, after]));
+        assert_eq!(
+            ids(cx, &cx.frame_descendants(root)),
+            ids(cx, &[before, after])
+        );
+        for (gone, owner) in [(frame, iframe), (inner, inner_iframe), (deep, deep_iframe)] {
+            assert!(cx.frame_detached(gone) && cx.frame(cx.frame_id(gone)).is_none());
+            assert!(cx.frame_parent(gone).is_none() && cx.frame_children(gone).is_empty());
+            assert!(cx.frame_owner_element(gone).is_none() && cx.frame_document(gone).is_none());
+            assert!(cx.content_frame(owner).is_none() && cx.content_document(owner).is_none());
+        }
+        for document in documents {
+            assert!(cx.is_discarded(document) && cx.frame_of_document(document).is_none());
+            assert!(cx.frame_owner(document).is_none() && cx.document_page(document).is_none());
+        }
+        assert!(!cx.is_discarded(cx.document_of(body)) && !cx.frame_detached(before));
+
+        // The first and the last of their parent's.
+        cx.detach_frame(before);
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[after]));
+        let (_, last, _) = child(cx, body);
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[after, last]));
+        cx.detach_frame(last);
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[after]));
+        let (_, again, _) = child(cx, body);
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[after, again]));
+        cx.detach_frame(after);
+        cx.detach_frame(again);
+        assert!(cx.frame_children(root).is_empty());
+
+        // `discard_content_document` and `discard_document` detach.
+        let (iframe, frame, frame_body) = child(cx, body);
+        let document = cx.document_of(frame_body);
+        assert!(Gc::ptr_eq(
+            cx.discard_content_document(iframe).unwrap(),
+            document
+        ));
+        assert!(cx.frame_detached(frame) && cx.discard_content_document(iframe).is_none());
+        let (_, frame, _) = child(cx, body);
+        cx.discard_document(cx.document_of(body));
+        assert!(cx.frame_detached(root) && cx.frame_detached(frame));
+        assert!(cx.is_discarded(cx.document_of(body)));
+    });
+}
+
+#[test]
+fn an_iframe_given_another_frame_keeps_it_as_the_old_one_goes() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let root = cx.create_frame(None);
+        let body = shown(cx, Some(root));
+        let (iframe, old, old_body) = child(cx, body);
+        // Put back in as its document unloads: a new frame, the old one
+        // still in the tree until its removal ends.
+        let new = cx.create_child_frame(iframe);
+        let new_document = cx.create_document(true);
+        cx.set_frame_document(new, new_document);
+        assert!(Gc::ptr_eq(cx.content_frame(iframe).unwrap(), new));
+        assert_eq!(ids(cx, &cx.frame_children(root)), ids(cx, &[old, new]));
+        assert!(!cx.frame_detached(old) && !cx.is_discarded(cx.document_of(old_body)));
+
+        assert_eq!(cx.detach_frame(old), ids(cx, &[old]));
+        assert!(Gc::ptr_eq(cx.content_frame(iframe).unwrap(), new));
+        assert!(Gc::ptr_eq(
+            cx.content_document(iframe).unwrap(),
+            new_document
+        ));
+        assert!(cx.is_discarded(cx.document_of(old_body)) && !cx.is_discarded(new_document));
+    });
+}
+
+#[test]
+fn an_iframe_whose_document_goes_to_another_process_loses_its_frame() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let root = cx.create_frame(None);
+        let body = shown(cx, Some(root));
+        let (iframe, frame, frame_body) = child(cx, body);
+        let (inner_iframe, _, _) = child(cx, frame_body);
+        let inner_remote = cx.create_remote_window(
+            [2; 16],
+            String::new(),
+            RemoteWindowParent::Owner(inner_iframe),
+        );
+        cx.set_remote_window(inner_iframe, Some(inner_remote));
+        assert!(cx.content_frame(inner_iframe).is_none() && cx.is_remote_frame(inner_iframe));
+
+        let remote =
+            cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Owner(iframe));
+        cx.set_remote_window(iframe, Some(remote));
+        assert!(cx.frame_detached(frame) && cx.content_frame(iframe).is_none());
+        assert!(cx.is_discarded(cx.document_of(frame_body)));
+        // The remote window in the document that went is detached with it.
+        assert!(cx.remote_window_detached(inner_remote));
+        assert!(!cx.remote_window_detached(remote));
+
+        // And back: a frame here again, no longer remote.
+        let back = cx.create_child_frame(iframe);
+        cx.set_frame_document(back, cx.create_document(true));
+        assert!(!cx.is_remote_frame(iframe));
+    });
+}
+
+#[test]
+fn a_document_out_of_its_frame_is_of_no_page_but_of_its_agent_cluster() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, true, false);
+        let other = cx.create_page(None, true, false);
+        let make = |page| {
+            let frame = cx.create_frame(Some(page));
+            let document = cx.create_document(true);
+            cx.set_document_url(document, "https://a.test/");
+            // A window first, then a frame; and the other way round.
+            let window = cx.create_window(document);
+            cx.set_frame_document(frame, document);
+            (frame, document, window)
+        };
+        let (frame, document, window) = make(page);
+        let (_, _, same) = make(page);
+        let (other_frame, other_document, _) = make(other);
+        assert!(cx.page_focused(window) && !cx.page_hidden(window));
+
+        cx.detach_frame(frame);
+        cx.detach_frame(other_frame);
+        // Hidden, without focus: of no page.
+        assert!(cx.document_page(document).is_none());
+        assert!(!cx.page_focused(window) && cx.page_hidden(window));
+        // Its agent cluster, asked for only now, is the one of the page it
+        // was of.
+        let cluster =
+            |document| cx.context_agent_cluster(cx.window_context(cx.window_of(document).unwrap()));
+        assert!(cluster(document) == cx.context_agent_cluster(cx.window_context(same)));
+        assert!(cluster(document) != cluster(other_document));
+
+        // A window made for a document a frame shows already; and one
+        // reused for the frame's next document.
+        let frame = cx.create_frame(Some(other));
+        let late = cx.create_document(true);
+        cx.set_document_url(late, "https://a.test/");
+        cx.set_frame_document(frame, late);
+        let late_window = cx.create_window(late);
+        let next = cx.create_document(true);
+        cx.set_document_url(next, "https://a.test/");
+        cx.set_frame_document(frame, next);
+        // A window of no page's document yet, reused for one a frame
+        // shows.
+        let blank_window = cx.create_window(cx.create_document(true));
+        cx.reuse_window(blank_window, next);
+        cx.detach_frame(frame);
+        assert!(cluster(late) == cluster(other_document));
+        assert!(cluster(next) == cluster(other_document));
+        let _ = late_window;
+    });
+}
+
+/// A document no frame shows is discarded alone.
+#[test]
+fn discarding_a_document_of_no_frame() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        cx.discard_document(document);
+        assert!(cx.is_discarded(document));
+    });
+}
+
+/// A srcdoc document's base URL is its container's; one that left its
+/// frame (detached, or its frame showing another) keeps the one it had
+/// then.
+#[test]
+fn a_srcdoc_document_out_of_its_frame_keeps_its_base_url() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let root = cx.create_frame(None);
+        let body = shown(cx, Some(root));
+        let parent = cx.document_of(body);
+        cx.set_document_url(parent, "https://example.test/a/page");
+        let base_element = cx.create_element(parent, QualName::html("base"));
+        cx.set_attribute(base_element, "href", "https://example.test/first/");
+        cx.append_child(body, base_element).unwrap();
+        let srcdoc = || {
+            let iframe = cx.create_element(parent, QualName::html("iframe"));
+            cx.append_child(body, iframe).unwrap();
+            let frame = cx.create_child_frame(iframe);
+            let document = cx.create_document(true);
+            cx.set_document_url(document, "about:srcdoc");
+            cx.set_frame_document(frame, document);
+            (frame, document)
+        };
+        let base = |document| {
+            cx.document_base_url(document)
+                .map(|url| url.to_string())
+                .unwrap_or_default()
+        };
+        let (detached_frame, detached) = srcdoc();
+        let (replaced_frame, replaced) = srcdoc();
+        cx.detach_frame(detached_frame);
+        cx.set_frame_document(replaced_frame, cx.create_document(true));
+        cx.set_attribute(base_element, "href", "https://example.test/second/");
+        assert_eq!(base(detached), "https://example.test/first/");
+        assert_eq!(base(replaced), "https://example.test/first/");
+    });
+}

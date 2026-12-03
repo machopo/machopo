@@ -168,7 +168,6 @@ pub(crate) struct Frames {
     frames: Vec<Frame>,
     remote_frames: Vec<RemoteFrame>,
     local_roots: Vec<LocalRootData>,
-    frame_ids: SequenceNumber<u64>,
     context_groups: SequenceNumber<i32>,
     /// The opaque origins made, numbered.
     opaque: u64,
@@ -180,7 +179,6 @@ impl Frames {
             frames: Vec::new(),
             remote_frames: Vec::new(),
             local_roots: Vec::new(),
-            frame_ids: SequenceNumber::starting_at(1),
             context_groups: SequenceNumber::starting_at(1),
             opaque: 0,
         }
@@ -204,13 +202,15 @@ impl Frames {
         self.remote_frames.retain(|rf| rf.page != page);
     }
 
+    /// The records of a new local root, `id` its frame's number (the
+    /// DOM's: `new_root_frame`).
     pub(crate) fn create_local_root(
         &mut self,
+        id: FrameId,
         page: PageId,
         local_token: LocalFrameToken,
         devtools_token: DevToolsFrameToken,
     ) -> FrameId {
-        let id = FrameId(self.frame_ids.get_next());
         let context_group = self.context_groups.get_next();
         self.local_roots.push(LocalRootData {
             id,
@@ -675,13 +675,14 @@ impl Frames {
         removed
     }
 
-    fn next_id(&mut self) -> FrameId {
-        FrameId(self.frame_ids.get_next())
-    }
-
-    /// `frame` and the frames in it, gone: taken out.
-    fn remove(&mut self, frame: FrameId) -> Vec<Frame> {
-        self.remove_below(frame, true)
+    /// The records of `gone` taken out: the frames the DOM took out of its
+    /// tree (`Cx::detach_frame`'s list).
+    fn remove_ids(&mut self, gone: &[FrameId]) -> Vec<Frame> {
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.frames)
+            .into_iter()
+            .partition(|frame| gone.contains(&frame.id));
+        self.frames = kept;
+        removed
     }
 
     /// The frames inside `frame`'s document, taken out (and those inside
@@ -856,7 +857,9 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
     }
     let global = v8::Global::new(scope.scope(), context);
     let (document, document_id) = window_document(scope, context);
-    let id = scope.state_mut().0.frames.next_id();
+    // Its frame, the last child of its iframe's document's: its number is
+    // what its records here go by.
+    let id = new_child_frame(scope, owner);
     let token = dom_api::new_frame_token();
     let devtools_token = DevToolsFrameToken(token.0);
     // The browser's frame tree and DevTools have it at once, before its
@@ -923,7 +926,6 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
     // parent's.
     state.dom.mutate(|cx| {
         let doc = document.get(cx.gc);
-        cx.set_document_page(doc, cx.page(page.0));
         let window = cx.window_of(doc).expect("a realm's window");
         let parent_doc = cx.document_of(owner.get(cx.gc));
         cx.set_initial_about_blank(doc);
@@ -1080,9 +1082,10 @@ pub(crate) fn open_window(
             let related = opener_page.and_then(|page| cx.page(page.0));
             PageId(cx.page_id(cx.create_page(related, focused, hidden)))
         });
+        let root = new_root_frame(&mut state.dom, page_id);
         let root = state
             .frames
-            .create_local_root(page_id, local_token, devtools_token);
+            .create_local_root(root, page_id, local_token, devtools_token);
         let context_group = state
             .frames
             .local_root_data(root)
@@ -1163,7 +1166,9 @@ pub(crate) fn open_window(
     let (state, _) = scope.state_mut();
     state.dom.mutate(|cx| {
         let doc = document.get(cx.gc);
-        cx.set_document_page(doc, cx.page(page_id.0));
+        if let Some(shown) = cx.frame(root.0) {
+            cx.set_frame_document(shown, doc);
+        }
         let window = cx.window_of(doc).expect("a realm's window");
         cx.set_initial_about_blank(doc);
         let opener_doc = opener.get(cx.gc);
@@ -1906,18 +1911,35 @@ pub(crate) fn change_unload_counter(
         .mutate(|cx| cx.change_unload_counter(document.get(cx.gc), unloading));
 }
 
-pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot) {
+/// The number of a new frame of `page` with no parent here (a local
+/// root's).
+pub(crate) fn new_root_frame(dom: &mut Dom, page: PageId) -> FrameId {
+    dom.mutate(|cx| FrameId(cx.frame_id(cx.create_frame(cx.page(page.0)))))
+}
+
+/// The number of a new frame for `owner` (an `<iframe>`), the last child
+/// of its document's.
+fn new_child_frame(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> FrameId {
     let (state, _) = scope.state_mut();
-    let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
-    let Some((frame, local_root, parent)) = state
-        .frames
-        .of_document(id)
+    state
+        .dom
+        .mutate(|cx| FrameId(cx.frame_id(cx.create_child_frame(owner.get(cx.gc)))))
+}
+
+/// `document`'s frame went with its iframe, and those below it: `gone`,
+/// the frames the DOM took out of its tree, its own first.
+pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, gone: &[FrameId]) {
+    let _ = document;
+    let (state, _) = scope.state_mut();
+    let Some((frame, local_root, parent)) = gone
+        .first()
+        .and_then(|&frame| state.frames.get(frame))
         .filter(|frame| frame.parent.is_some())
         .map(|frame| (frame.id, frame.local_root, frame.parent))
     else {
         return;
     };
-    let removed = state.frames.remove(frame);
+    let removed = state.frames.remove_ids(gone);
     let removed_tokens: Vec<LocalFrameToken> = removed.iter().map(|f| f.token).collect();
     let removed_remotes = state.frames.remove_remote_children_of(&removed_tokens);
     state.dom.mutate(|cx| {
@@ -2339,7 +2361,17 @@ pub(crate) fn swap_local_to_remote(
     let proxy = v8::Local::new(scope.scope(), &context).global(scope.scope());
     let (state, _) = scope.state_mut();
     let parent_token = state.frames.token(parent_id)?;
-    let removed = state.frames.remove(frame_id);
+    // Its frame out of the tree, with those below it: their records here
+    // go by the DOM's list.
+    let gone: Vec<FrameId> = state.dom.mutate(|cx| {
+        cx.frame(frame_id.0)
+            .map(|frame| cx.detach_frame(frame))
+            .unwrap_or_default()
+            .into_iter()
+            .map(FrameId)
+            .collect()
+    });
+    let removed = state.frames.remove_ids(&gone);
     let removed_tokens: Vec<LocalFrameToken> = removed.iter().map(|f| f.token).collect();
     let removed_remotes = state.frames.remove_remote_children_of(&removed_tokens);
     let (owner_id, window) = state.dom.mutate(|cx| {
@@ -2347,7 +2379,6 @@ pub(crate) fn swap_local_to_remote(
             cx.detach_remote_window(rf.window.get(cx.gc));
         }
         let owner_ref = owner.get(cx.gc);
-        let _ = cx.discard_content_document(owner_ref);
         let window = cx.create_remote_window(
             remote_token.0,
             replication.name.clone(),
@@ -2492,7 +2523,7 @@ pub(crate) fn swap_remote_to_local(
     }
     let global = v8::Global::new(scope.scope(), context);
     let (document, document_id) = window_document(scope, context);
-    let id = scope.state_mut().0.frames.next_id();
+    let id = new_child_frame(scope, &owner);
 
     let parent_document = {
         let (state, _) = scope.state();
@@ -2513,7 +2544,6 @@ pub(crate) fn swap_remote_to_local(
     let (parent_doc_id, owner_id) = state.dom.mutate(|cx| {
         let doc = document.get(cx.gc);
         let owner_ref = owner.get(cx.gc);
-        cx.set_document_page(doc, cx.page(page.0));
         let window = cx.window_of(doc).expect("a realm's window");
         let parent_doc = cx.document_of(owner_ref);
         cx.set_initial_about_blank(doc);
@@ -2527,7 +2557,9 @@ pub(crate) fn swap_remote_to_local(
         );
         cx.set_window_name(window, replicated_name);
         dom_api::fill_initial_about_blank(cx, doc);
-        cx.set_content_document(owner_ref, Some(doc));
+        if let Some(shown) = cx.frame(id.0) {
+            cx.set_frame_document(shown, doc);
+        }
         (cx.node_id(parent_doc), cx.node_id(owner_ref))
     });
     state.frames.set(Frame::new(

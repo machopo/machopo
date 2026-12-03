@@ -93,10 +93,12 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(document) = self.context_document(context) else {
             return AgentCluster::unique();
         };
-        // 0 for a document of no page: no page's group.
+        // Its window's, kept from when its document was a page's: a
+        // document that left its frame is of the cluster it was. 0 for one
+        // that never was a page's: no page's group.
         let group = self
-            .document_page(document)
-            .map_or(0, |page| self.page_group(page));
+            .window_of(document)
+            .map_or(0, |window| self.window_agent_group(window));
         let origin_doc = self.origin_document(document);
         match self.document_origin(origin_doc) {
             Some(origin @ url::Origin::Tuple(..)) => {
@@ -141,7 +143,7 @@ mod tests {
             let make_window = |url: &str, page: usize, origin_keyed: bool, opaque: bool| {
                 let doc = cx.create_document(true);
                 cx.set_document_url(doc, url);
-                cx.set_document_page(doc, Some(pages[page - 1]));
+                cx.set_frame_document(cx.create_frame(Some(pages[page - 1])), doc);
                 cx.set_document_origin_agent_cluster(doc, origin_keyed);
                 if opaque {
                     cx.set_sandbox(doc, 1, true, false);
@@ -203,7 +205,7 @@ mod tests {
 
             let child_blank = cx.create_document(true);
             cx.set_document_url(child_blank, "about:blank");
-            cx.set_document_page(child_blank, Some(pages[0]));
+            cx.set_frame_document(cx.create_frame(Some(pages[0])), child_blank);
             cx.set_origin_source(child_blank, op1_doc);
             let child_win = cx.create_window(child_blank);
             assert_eq!(

@@ -807,3 +807,32 @@ fn devtools_context_groups_show_root_and_destroy_local_root_isolate_cleanly() {
     engine.close_page(page_a);
     engine.close_page(page_b);
 }
+
+/// A local root's number is its frame's in the DOM, there until the root
+/// is destroyed: one that never had a document too.
+#[test]
+fn a_local_roots_frame_is_the_doms_until_it_is_destroyed() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let roots = [(); 2].map(|()| {
+        let token = dom_api::new_frame_token();
+        engine.create_local_root(page, token, DevToolsFrameToken(token.0))
+    });
+    let _document = engine
+        .create_window(roots[0], "https://a.test/", std::time::Instant::now())
+        .expect("a window");
+    let attached = |engine: &mut V8Engine| {
+        engine.dom_mut().read(|cx| {
+            roots.map(|root| {
+                cx.frame(root.0)
+                    .map(|frame| cx.frame_page(frame).map(|page| cx.page_id(page)))
+            })
+        })
+    };
+    assert_eq!(attached(&mut engine), [Some(Some(page.0)); 2]);
+    drop(engine.destroy_local_root(roots[1]));
+    assert_eq!(attached(&mut engine), [Some(Some(page.0)), None]);
+    drop(_document);
+    drop(engine.destroy_local_root(roots[0]));
+    assert_eq!(attached(&mut engine), [None, None]);
+}

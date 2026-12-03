@@ -735,3 +735,29 @@ fn two_local_roots_share_one_wasm_engine_and_destroy_independently() {
     engine.close_page(page_a);
     engine.close_page(page_b);
 }
+
+/// A local root's number is its frame's in the DOM, there until the root
+/// is destroyed: one that never had a document too.
+#[test]
+fn a_local_roots_frame_is_the_doms_until_it_is_destroyed() {
+    let mut engine = WasmEngine::with_clock(EngineSettings { web_tests: false }, Arc::new(|| 0));
+    let page = engine.create_page();
+    let roots = [(); 2].map(|()| {
+        let token = dom_api::new_frame_token();
+        engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0))
+    });
+    let document = engine
+        .create_window(roots[0], "https://a.test/", Instant::now())
+        .unwrap();
+    let attached = |engine: &mut WasmEngine| {
+        engine
+            .dom_mut()
+            .read(|cx| roots.map(|root| cx.frame(root.0).is_some()))
+    };
+    assert_eq!(attached(&mut engine), [true, true]);
+    drop(engine.destroy_local_root(roots[1]));
+    assert_eq!(attached(&mut engine), [true, false]);
+    drop(document);
+    drop(engine.destroy_local_root(roots[0]));
+    assert_eq!(attached(&mut engine), [false, false]);
+}

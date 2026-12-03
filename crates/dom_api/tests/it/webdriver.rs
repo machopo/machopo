@@ -423,7 +423,7 @@ fn a_child_frames_points_are_in_the_top_level_viewport() {
         cx.append_child(child, html).unwrap();
         let p = cx.create_element(child, QualName::html("p"));
         cx.append_child(html, p).unwrap();
-        cx.set_content_document(iframe.get(cx.gc), Some(child));
+        set_content_document(cx, iframe.get(cx.gc), child);
         (Rc::new(cx.root(child)), cx.node_id(p))
     });
     let child_id = id(&dom, &child);
@@ -469,4 +469,17 @@ fn a_child_frames_points_are_in_the_top_level_viewport() {
         ask(&mut dom, &nodes[0], &WebDriverQuery::ClickPoint(iframe_id)),
         Ok(WebDriverAnswer::Point(PointF::new(250.0, 125.0)))
     );
+}
+
+/// `document` is `iframe`'s content document now: its frame's (made if
+/// it has none).
+fn set_content_document<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    iframe: dom::NodeRef<'gc>,
+    document: dom::NodeRef<'gc>,
+) {
+    let frame = cx
+        .content_frame(iframe)
+        .unwrap_or_else(|| cx.create_child_frame(iframe));
+    cx.set_frame_document(frame, document);
 }

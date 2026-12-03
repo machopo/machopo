@@ -493,10 +493,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `owner`'s content document (an `<iframe>`'s), if it has a browsing
     /// context.
     pub fn content_document(&self, owner: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
-        self.existing_element_data(owner)?
-            .into_ref()
-            .content_document
-            .get(self.gc)
+        self.frame_document(self.content_frame(owner)?)
     }
 
     /// Whether `owner`'s (an `<iframe>`'s) browsing context's document is in
@@ -507,10 +504,7 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The `<iframe>` whose content document `document` is, if it is one.
     pub fn frame_owner(&self, document: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
-        self.document_data(document)?
-            .into_ref()
-            .frame_owner
-            .get(self.gc)
+        self.frame_owner_element(self.frame_of_document(document)?)
     }
 
     /// The document whose URL gives `document` its origin: the one it has
@@ -705,52 +699,16 @@ impl<'gc> Cx<'_, 'gc> {
         None
     }
 
-    /// `owner`'s content document is `document` now (none: its browsing
-    /// context went); the one before is no longer its. One its iframe
-    /// navigated from is discarded, with its iframes' (HTML's "unload a
-    /// document" destroys its child navigables: machopo keeps no document in a
-    /// back/forward cache), so that it is no longer fully active.
-    pub fn set_content_document(&self, owner: NodeRef<'gc>, document: Option<NodeRef<'gc>>) {
-        debug_assert_eq!(self.kind(owner), NodeKind::Element);
-        let data = self.element_data(owner);
-        if let Some(old) = data.content_document.get(self.gc) {
-            self.keep_about_base_url(old);
-            if let Some(old_data) = self.document_data(old) {
-                old_data.frame_owner.set(self.gc, None);
-            }
-            if let Some(document) = document
-                && !Gc::ptr_eq(old, document)
-            {
-                self.discard_document_tree(old);
-            }
-        }
-        let new = document.filter(|&document| {
-            data.content_document
-                .get(self.gc)
-                .is_none_or(|old| !Gc::ptr_eq(old, document))
-        });
-        data.content_document.set(self.gc, document);
-        if let Some(document) = document {
-            data.remote_window.set(self.gc, None);
-            self.ensure_document_data(document)
-                .frame_owner
-                .set(self.gc, Some(owner));
-        }
-        // A new `about:blank` takes its creator's base URL as it is now.
-        if let Some(document) = new {
-            self.copy_about_base_url(owner, document);
-        }
-    }
-
     /// HTML's "destroy a child navigable" for `owner`, as it is removed:
-    /// its content document discarded, and those of the iframes in it, down
-    /// (shadow trees too), each no longer its iframe's. Its content
-    /// document, if it had one.
+    /// its frame out of the tree with those below it (`detach_frame`),
+    /// their documents discarded. Its content document, if it had one.
+    /// (Their numbers are `detach_frame`'s to give: this is for a caller
+    /// that keeps nothing by them.)
     pub fn discard_content_document(&self, owner: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
-        let document = self.content_document(owner)?;
-        self.set_content_document(owner, None);
-        self.discard_document_tree(document);
-        Some(document)
+        let frame = self.content_frame(owner)?;
+        let document = self.frame_document(frame);
+        self.detach_frame(frame);
+        document
     }
 
     /// The content documents of the iframes in `document`, in
@@ -912,30 +870,35 @@ impl<'gc> Cx<'_, 'gc> {
         data.autofocus_candidates.set(Vec::new());
     }
 
-    /// Discards `document` and every child iframe's content document below it
-    /// (called when a local root is destroyed or torn down).
+    /// Discards `document` and every child frame's document below it
+    /// (called when a local root is destroyed or torn down): its frame out
+    /// of the tree, with those below it.
     pub fn discard_document(&self, document: NodeRef<'gc>) {
-        self.discard_document_tree(document);
+        match self.frame_of_document(document) {
+            Some(frame) => {
+                self.detach_frame(frame);
+            }
+            None => self.discard_one_document(document),
+        }
     }
 
-    /// `document` discarded, and the content documents of the iframes in
-    /// it, down (shadow trees too), each no longer its iframe's.
-    fn discard_document_tree(&self, document: NodeRef<'gc>) {
+    /// `document` discarded: no longer fully active. The frames of its
+    /// `<iframe>`s are the caller's to detach (`detach_frame` does both);
+    /// the windows of those whose documents are in another process go
+    /// with it (they have no frame object to detach).
+    pub(crate) fn discard_one_document(&self, document: NodeRef<'gc>) {
         self.changes.discarded_documents.set(true);
-        let mut documents = vec![document];
-        while let Some(at) = documents.pop() {
-            self.ensure_document_data(at).discarded.set(true);
-            self.release_document_images(at);
-            self.for_each_shadow_including_inclusive_descendant(at, |node, _| {
-                if let Some(inner) = self.content_document(node) {
-                    self.set_content_document(node, None);
-                    documents.push(inner);
-                } else if let Some(remote) = self.remote_window(node) {
-                    // Its browsing context goes with its container's.
-                    self.detach_remote_window(remote);
-                }
-            });
+        self.ensure_document_data(document).discarded.set(true);
+        self.release_document_images(document);
+        if !self.has_seen_iframes() {
+            return;
         }
+        self.for_each_shadow_including_inclusive_descendant(document, |node, _| {
+            if let Some(remote) = self.remote_window(node) {
+                // Its browsing context goes with its container's.
+                self.detach_remote_window(remote);
+            }
+        });
     }
 
     /// Whether a document was ever discarded (`is_discarded`).

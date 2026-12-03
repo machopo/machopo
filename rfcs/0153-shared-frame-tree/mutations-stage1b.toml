@@ -1,0 +1,292 @@
+# Stage 1b (the frame object, in `dom`): `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-stage1b.toml`
+test = ["cargo", "test", "-q", "-p", "dom"]
+timeout = 900
+
+[[mutant]]
+name = "a child frame is of no page"
+file = "crates/dom/src/frame_tree.rs"
+from = '''parent.and_then(|parent| parent.page.get(self.gc))'''
+to = '''None'''
+
+[[mutant]]
+name = "a child frame has no parent"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            frame.parent.set(self.gc, Some(parent));'''
+to = '''            frame.parent.set(self.gc, None);'''
+
+[[mutant]]
+name = "a child frame has no iframe"
+file = "crates/dom/src/frame_tree.rs"
+from = '''        frame.owner.set(self.gc, Some(owner));'''
+to = '''        frame.owner.set(self.gc, None);'''
+
+[[mutant]]
+name = "an iframe doesn't get its frame"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            .content_frame
+            .set(self.gc, Some(frame));'''
+to = '''            .content_frame
+            .set(self.gc, None);'''
+
+[[mutant]]
+name = "a later child is not after the last"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                    last.next_sibling.set(self.gc, Some(frame));'''
+to = '''                    last.next_sibling.set(self.gc, None);'''
+
+[[mutant]]
+name = "a later child has no previous sibling"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                    frame.previous_sibling.set(self.gc, Some(last));'''
+to = '''                    frame.previous_sibling.set(self.gc, None);'''
+
+[[mutant]]
+name = "a first child is not its parent's first"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                None => parent.first_child.set(self.gc, Some(frame)),'''
+to = '''                None => {}'''
+
+[[mutant]]
+name = "a new child is not its parent's last"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            parent.last_child.set(self.gc, Some(frame));'''
+to = '''            parent.last_child.set(self.gc, None);'''
+
+[[mutant]]
+name = "a frame is found by another's number"
+file = "crates/dom/src/frame_tree.rs"
+from = '''.find(|(attached, _)| *attached == id)'''
+to = '''.find(|(attached, _)| *attached != id)'''
+
+[[mutant]]
+name = "a local root is its parent"
+file = "crates/dom/src/frame_tree.rs"
+from = '''        while let Some(parent) = at.parent.get(self.gc) {
+            at = parent;
+        }'''
+to = '''        if let Some(parent) = at.parent.get(self.gc) {
+            at = parent;
+        }'''
+
+[[mutant]]
+name = "the frames below stop at the children"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            below.extend(self.frame_children(next));'''
+to = '''            let _ = next;'''
+
+[[mutant]]
+name = "showing the same document again drops it"
+file = "crates/dom/src/frame_tree.rs"
+from = '''        if old.is_some_and(|old| Gc::ptr_eq(old, document)) {'''
+to = '''        if false && old.is_some_and(|old| Gc::ptr_eq(old, document)) {'''
+
+[[mutant]]
+name = "a frame's next document keeps the frames of the one before"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                gone.extend(self.detach_frame(child));'''
+to = '''                let _ = child;'''
+
+[[mutant]]
+name = "a child frame's old document is not discarded"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            if owner.is_some() {
+                self.discard_one_document(old);'''
+to = '''            if false {
+                self.discard_one_document(old);'''
+
+[[mutant]]
+name = "a root's old document is discarded"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            if owner.is_some() {
+                self.discard_one_document(old);'''
+to = '''            if true {
+                self.discard_one_document(old);'''
+
+[[mutant]]
+name = "a frame's old document is still its"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            if let Some(data) = self.document_data(old) {'''
+to = '''            if let Some(data) = self.document_data(old).filter(|_| false) {'''
+
+[[mutant]]
+name = "an iframe with a document here is still remote"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                .remote_window
+                .set(self.gc, None);'''
+to = '''                .remote_window
+                .get(self.gc);'''
+
+[[mutant]]
+name = "a document shown by a frame doesn't note its agent group"
+file = "crates/dom/src/frame_tree.rs"
+from = '''        self.note_agent_group(document);
+        if let Some(owner) = owner {'''
+to = '''        if let Some(owner) = owner {'''
+
+[[mutant]]
+name = "a new about:blank doesn't take its creator's base URL"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            self.copy_about_base_url(owner, document);'''
+to = '''            let _ = document;'''
+
+[[mutant]]
+name = "a detached frame is detached again"
+file = "crates/dom/src/frame_tree.rs"
+from = '''        if frame.detached.get() {
+            return Vec::new();'''
+to = '''        if false {
+            return Vec::new();'''
+
+[[mutant]]
+name = "the sibling before keeps a detached frame after it"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            Some(previous) => previous.next_sibling.set(self.gc, next),'''
+to = '''            Some(_) => {}'''
+
+[[mutant]]
+name = "a detached first child stays its parent's first"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                    parent.first_child.set(self.gc, next);'''
+to = '''                    let _ = parent;'''
+
+[[mutant]]
+name = "the sibling after keeps a detached frame before it"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            Some(next) => next.previous_sibling.set(self.gc, previous),'''
+to = '''            Some(_) => {}'''
+
+[[mutant]]
+name = "a detached last child stays its parent's last"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                    parent.last_child.set(self.gc, previous);'''
+to = '''                    let _ = parent;'''
+
+[[mutant]]
+name = "the frames below a detached one stay"
+file = "crates/dom/src/frame_tree.rs"
+from = '''        frames.extend(self.frame_descendants(frame));'''
+to = '''        frames.extend(Vec::<Gc<'gc, Frame>>::new());'''
+
+[[mutant]]
+name = "a detached frame doesn't say so"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            at.detached.set(true);'''
+to = '''            at.detached.set(false);'''
+
+[[mutant]]
+name = "detaching clears its iframe's other frame"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                    .is_some_and(|its| Gc::ptr_eq(its, at))'''
+to = '''                    .is_some()'''
+
+[[mutant]]
+name = "a detached frame is still its iframe's"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                data.into_ref().content_frame.set(self.gc, None);'''
+to = '''                let _ = data;'''
+
+[[mutant]]
+name = "a detached srcdoc document forgets its base URL"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                if at.owner.get(self.gc).is_some() {
+                    self.keep_about_base_url(document);'''
+to = '''                if false {
+                    self.keep_about_base_url(document);'''
+
+[[mutant]]
+name = "a detached frame's document is not discarded"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                self.discard_one_document(document);
+                if let Some(data) = self.document_data(document) {'''
+to = '''                if let Some(data) = self.document_data(document) {'''
+
+[[mutant]]
+name = "a detached frame's document is still its"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                if let Some(data) = self.document_data(document) {'''
+to = '''                if let Some(data) = self.document_data(document).filter(|_| false) {'''
+
+[[mutant]]
+name = "a detached frame keeps its parent"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            at.parent.set(self.gc, None);'''
+to = '''            let _ = at;'''
+
+[[mutant]]
+name = "a detached frame keeps its children"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            at.first_child.set(self.gc, None);'''
+to = '''            let _ = at;'''
+
+[[mutant]]
+name = "a detached frame keeps its iframe"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            at.owner.set(self.gc, None);'''
+to = '''            let _ = at;'''
+
+[[mutant]]
+name = "a detached frame keeps its document"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            at.document.set(self.gc, None);'''
+to = '''            let _ = at;'''
+
+[[mutant]]
+name = "a detached frame is still found by its number"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            .retain(|(id, _)| !gone.contains(id));'''
+to = '''            .retain(|_| true);'''
+
+[[mutant]]
+name = "a document of no frame is not discarded"
+file = "crates/dom/src/frame.rs"
+from = '''            None => self.discard_one_document(document),'''
+to = '''            None => {}'''
+
+[[mutant]]
+name = "a discarded document keeps its remote windows"
+file = "crates/dom/src/frame.rs"
+from = '''                // Its browsing context goes with its container's.
+                self.detach_remote_window(remote);'''
+to = '''                let _ = remote;'''
+
+[[mutant]]
+name = "an iframe gone remote keeps its frame"
+file = "crates/dom/src/remote_window.rs"
+from = '''                if let Some(frame) = self.content_frame(owner) {
+                    self.detach_frame(frame);'''
+to = '''                if let Some(frame) = self.content_frame(owner) {
+                    let _ = frame;'''
+
+[[mutant]]
+name = "a window made for a shown document notes no agent group"
+file = "crates/dom/src/window.rs"
+from = '''        self.note_agent_group(document);
+        self.set_context_global(context, window);'''
+to = '''        self.set_context_global(context, window);'''
+
+[[mutant]]
+name = "a reused window notes no agent group"
+file = "crates/dom/src/window.rs"
+from = '''        self.note_agent_group(document);
+        // The new document's entry has its own state.'''
+to = '''        // The new document's entry has its own state.'''
+
+[[mutant]]
+name = "an agent cluster is of no group"
+file = "crates/dom/src/agent_cluster.rs"
+from = '''            .map_or(0, |window| self.window_agent_group(window));'''
+to = '''            .map_or(0, |_| 0);'''
+
+[[mutant]]
+name = "a document's page is not its frame's"
+file = "crates/dom/src/page.rs"
+from = '''        self.frame_page(self.frame_of_document(document)?)'''
+to = '''        self.frame_page(self.frame_of_document(document)?).filter(|_| false)'''
+
+[[mutant]]
+name = "a replaced srcdoc document forgets its base URL"
+file = "crates/dom/src/frame_tree.rs"
+from = '''            if owner.is_some() {
+                self.keep_about_base_url(old);'''
+to = '''            if false {
+                self.keep_about_base_url(old);'''

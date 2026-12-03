@@ -54,7 +54,9 @@ fn a_windows_page_state_is_its_documents_pages() {
         let page = cx.create_page(None, false, false);
         let make = |of: Option<_>| {
             let document = cx.create_document(true);
-            cx.set_document_page(document, of);
+            if of.is_some() {
+                cx.set_frame_document(cx.create_frame(of), document);
+            }
             (document, cx.create_window(document))
         };
         let (first, first_window) = make(Some(page));
@@ -79,7 +81,9 @@ fn a_windows_page_state_is_its_documents_pages() {
         assert!(!cx.page_hidden(second_window) && cx.page_hidden(alone_window));
 
         // A document that leaves its page reads no page's.
-        cx.set_document_page(first, None);
+        if let Some(frame) = cx.frame_of_document(first) {
+            cx.detach_frame(frame);
+        }
         assert!(cx.page_hidden(first_window) && !cx.page_focused(first_window));
         assert!(cx.page_focused(second_window));
     });
@@ -91,7 +95,7 @@ fn the_pages_focus_moves_its_documents_focus_states() {
     dom.mutate(|cx| {
         let page = cx.create_page(None, false, false);
         let document = cx.create_document(true);
-        cx.set_document_page(document, Some(page));
+        cx.set_frame_document(cx.create_frame(Some(page)), document);
         let window = cx.create_window(document);
         let html = cx.create_element(document, QualName::html("html"));
         cx.append_child(document, html).unwrap();
@@ -130,7 +134,7 @@ fn a_pages_session_history_is_its_own() {
         assert_eq!(cx.page_session_history(a), new);
         assert_eq!(cx.document_session_history(document), new);
 
-        cx.set_document_page(document, Some(a));
+        cx.set_frame_document(cx.create_frame(Some(a)), document);
         cx.set_page_session_history(
             a,
             SessionHistory {
@@ -180,7 +184,7 @@ fn a_closed_page_lives_while_a_document_is_of_it() {
     let document = dom.mutate(|cx| {
         let page = cx.create_page(None, true, false);
         let document = cx.create_document(true);
-        cx.set_document_page(document, Some(page));
+        cx.set_frame_document(cx.create_frame(Some(page)), document);
         cx.close_page(cx.page_id(page));
         cx.root(document)
     });

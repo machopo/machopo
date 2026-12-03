@@ -54,7 +54,7 @@ fn focus_page(focused: bool) -> Page {
         // The window's page: a document of none has no focus.
         if cx.document_page(cx.window_document(window)).is_none() {
             let page = cx.create_page(None, false, false);
-            cx.set_document_page(cx.window_document(window), Some(page));
+            cx.set_frame_document(cx.create_frame(Some(page)), cx.window_document(window));
         }
         cx.set_page_focused(window, focused);
         (
@@ -875,7 +875,7 @@ fn tab_goes_through_form_controls() {
         // The window's page: a document of none has no focus.
         if cx.document_page(cx.window_document(window)).is_none() {
             let page = cx.create_page(None, false, false);
-            cx.set_document_page(cx.window_document(window), Some(page));
+            cx.set_frame_document(cx.create_frame(Some(page)), cx.window_document(window));
         }
         cx.set_page_focused(window, true);
     });
@@ -916,7 +916,7 @@ fn the_mouse_focuses_a_text_control_through_its_tree() {
         // The window's page: a document of none has no focus.
         if cx.document_page(cx.window_document(window)).is_none() {
             let page = cx.create_page(None, false, false);
-            cx.set_document_page(cx.window_document(window), Some(page));
+            cx.set_frame_document(cx.create_frame(Some(page)), cx.window_document(window));
         }
         cx.set_page_focused(window, true);
         let field = field.get(cx.gc);
@@ -960,9 +960,9 @@ fn frame_page(page: &mut Page) -> [Rc<NodeRoot>; 4] {
     let (child, c, d, window) = page.dom.mutate(|cx| {
         let child = cx.create_document(true);
         let window = cx.create_window(child);
-        // The child's document is of its parent's page.
-        let parent = cx.document_of(iframe.get(cx.gc));
-        cx.set_document_page(child, cx.document_page(parent));
+        // The child's document is its iframe's frame's, of its parent's
+        // page.
+        set_content_document(cx, iframe.get(cx.gc), child);
         cx.set_page_focused(window, true);
         let html = cx.create_element(child, dom::QualName::html("html"));
         cx.append_child(child, html).unwrap();
@@ -974,7 +974,6 @@ fn frame_page(page: &mut Page) -> [Rc<NodeRoot>; 4] {
         let d = cx.create_element(child, dom::QualName::html("div"));
         cx.set_attribute(d, "tabindex", "-1");
         cx.append_child(body, d).unwrap();
-        cx.set_content_document(iframe.get(cx.gc), Some(child));
         (
             Rc::new(cx.root(child)),
             Rc::new(cx.root(c)),
@@ -1728,4 +1727,17 @@ fn remote_iframe_tab_navigation_and_bubbled_key_scroll() {
             format!("key PageDown false {expected_chain}")
         ]
     );
+}
+
+/// `document` is `iframe`'s content document now: its frame's (made if
+/// it has none).
+fn set_content_document<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    iframe: dom::NodeRef<'gc>,
+    document: dom::NodeRef<'gc>,
+) {
+    let frame = cx
+        .content_frame(iframe)
+        .unwrap_or_else(|| cx.create_child_frame(iframe));
+    cx.set_frame_document(frame, document);
 }

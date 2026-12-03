@@ -398,8 +398,8 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::unload_child(self.scope, document);
     }
 
-    fn discard_child(&mut self, document: &dom::NodeRoot) {
-        crate::frames::discard_child(self.scope, document);
+    fn discard_child(&mut self, document: &dom::NodeRoot, gone: &[dom_api::FrameId]) {
+        crate::frames::discard_child(self.scope, document, gone);
     }
 
     fn discard_remote_child(&mut self, owner: &dom::NodeRoot) {

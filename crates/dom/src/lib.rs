@@ -65,6 +65,7 @@ mod flat;
 mod form;
 mod form_state;
 mod frame;
+mod frame_tree;
 mod geolocation;
 mod headers;
 mod history;
@@ -168,6 +169,7 @@ pub use frame::{
     NavigationInitiator, NavigationRequest, RemoteNavigationRequest, RemoteWindowAsk,
     RemoteWindowRequest, SubresourceCacheMode,
 };
+pub use frame_tree::Frame;
 pub use geolocation::{GeoRequest, Geolocation, GeolocationPositionError, GeolocationStep};
 pub use headers::{Headers, HeadersGuard};
 pub use history::{HashChangeEventData, History, PopStateEventData, SessionHistory};
@@ -422,8 +424,9 @@ pub struct DocumentData {
     current_script: Member<Node>,
     /// `DocumentReadyState` as a number.
     ready_state: Cell<u8>,
-    /// The page it is of (`page`): none for one that no frame shows.
-    pub(crate) page: Member<page::Page>,
+    /// The frame that shows it (`frame_tree`): where its page and its
+    /// `<iframe>` are read from.
+    pub(crate) frame: Member<frame_tree::Frame>,
     /// Its tree's elements by id (`ids`).
     ids: External<ids::IdTableCell>,
     /// The elements at the bottom of its `:hover` and `:active` chains
@@ -488,8 +491,6 @@ pub struct DocumentData {
     /// The fonts its canvases were given, parsed (`canvas`'s
     /// `CanvasFontCache`); taken and put back, none until the first.
     pub(crate) canvas_fonts: External<Cell<Option<Box<canvas::CanvasFontCache>>>>,
-    /// The `<iframe>` whose content document it is (`frame`).
-    pub(crate) frame_owner: Member<Node>,
     /// The document it has its origin from, if not its URL or its iframe's
     /// (`frame`'s `set_origin_source`).
     pub(crate) origin_source: Member<Node>,
@@ -916,6 +917,8 @@ struct Changes {
     domain_changes: RefCell<Vec<NodeId>>,
     /// The open pages (`page`).
     pages: page::Pages,
+    /// The frames in a tree (`frame_tree`).
+    frame_tree: frame_tree::Frames,
     /// Whether a form was seen, and the elements `form` attributes name
     /// forms by (`form`).
     forms: form::FormState,

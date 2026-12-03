@@ -904,7 +904,7 @@ fn frame_page() -> (TestDom, [Rc<NodeRoot>; 4]) {
         cx.append_child(html, body).unwrap();
         let p = cx.create_element(child, dom::QualName::html("p"));
         cx.append_child(body, p).unwrap();
-        cx.set_content_document(iframe.get(cx.gc), Some(child));
+        set_content_document(cx, iframe.get(cx.gc), child);
         (Rc::new(cx.root(child)), Rc::new(cx.root(p)))
     });
     for (index, &event_type) in TYPES.iter().enumerate() {
@@ -1566,4 +1566,17 @@ fn a_key_scrolls_from_where_the_mouse_went_down() {
             .collect::<Vec<_>>(),
         [&format!("key ArrowDown false {}", chain.join(","))]
     );
+}
+
+/// `document` is `iframe`'s content document now: its frame's (made if
+/// it has none).
+fn set_content_document<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    iframe: dom::NodeRef<'gc>,
+    document: dom::NodeRef<'gc>,
+) {
+    let frame = cx
+        .content_frame(iframe)
+        .unwrap_or_else(|| cx.create_child_frame(iframe));
+    cx.set_frame_document(frame, document);
 }

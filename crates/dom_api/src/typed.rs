@@ -2241,9 +2241,11 @@ pub trait ScriptHost {
     fn send_image_fetches(&mut self) {}
 
     /// `document`, a child browsing context's, went with its iframe: the
-    /// browsing context discarded, with those in it. Nothing by default.
-    fn discard_child(&mut self, document: &dom::NodeRoot) {
-        let _ = document;
+    /// browsing context discarded, with those in it. `gone` is the frames
+    /// the DOM took out of the tree, its own first, each parent before its
+    /// children (`Cx::detach_frame`). Nothing by default.
+    fn discard_child(&mut self, document: &dom::NodeRoot, gone: &[crate::FrameId]) {
+        let _ = (document, gone);
     }
 
     /// `owner`, an `<iframe>` hosting an out-of-process `RemoteFrame`, was

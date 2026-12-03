@@ -289,3 +289,34 @@ fn a_sandboxed_frames_link_to_a_frame_it_may_not_navigate_does_nothing() {
     );
     assert!(router.1.borrow().is_empty());
 }
+
+/// A frame whose document goes to another process takes the frames in it
+/// along: neither the engine nor the DOM keeps anything by their numbers.
+#[test]
+fn a_frame_swapped_out_takes_the_frames_in_it() {
+    let (mut engine, root, _, _router) = subframe();
+    eval(
+        &mut engine,
+        root,
+        "((document.documentElement || document.appendChild(document.createElement('html'))) \
+         .appendChild(document.createElement('iframe')), \
+         frames[0].document.documentElement.appendChild( \
+           frames[0].document.createElement('iframe')), 0)",
+    );
+    let child = engine.child_frames(root)[0];
+    let inner = engine.child_frames(child)[0];
+    let attached = |engine: &mut crate::TestEngine| {
+        engine
+            .dom_mut()
+            .read(|cx| [child, inner].map(|frame| cx.frame(frame.0).is_some()))
+    };
+    assert_eq!(attached(&mut engine), [true, true]);
+    assert!(engine.frame_token(inner).is_some());
+    let token = engine.frame_token(child).expect("the child's token");
+    engine
+        .swap_local_to_remote(token, CHILD, dom_api::FrameReplicationState::default())
+        .expect("swapped");
+    assert_eq!(attached(&mut engine), [false, false]);
+    assert!(engine.frame_token(child).is_none() && engine.frame_token(inner).is_none());
+    assert!(engine.child_frames(child).is_empty() && engine.child_frames(root).is_empty());
+}

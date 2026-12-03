@@ -173,18 +173,10 @@ impl<'gc> Cx<'_, 'gc> {
         page.history_length.set(history.length);
     }
 
-    /// The page `document` is of: none for a document that no frame shows
-    /// (Blink's `Document::GetPage`).
+    /// The page `document` is of, its frame's: none for a document that
+    /// no frame shows (Blink's `Document::GetPage`).
     pub fn document_page(&self, document: NodeRef<'gc>) -> Option<Gc<'gc, Page>> {
-        self.document_data(document)?.into_ref().page.get(self.gc)
-    }
-
-    /// `document` is of `page`: a frame of it shows it.
-    pub fn set_document_page(&self, document: NodeRef<'gc>, page: Option<Gc<'gc, Page>>) {
-        self.ensure_document_data(document)
-            .into_ref()
-            .page
-            .set(self.gc, page);
+        self.frame_page(self.frame_of_document(document)?)
     }
 
     /// `document`'s page's session history; a new page's for a document of

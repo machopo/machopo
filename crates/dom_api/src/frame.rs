@@ -331,16 +331,18 @@ fn update_element_changes<H: ScriptHost>(host: &mut H) {
 fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
     let found = host.read(|cx| {
         let owner = cx.node_by_id(owner)?;
-        if let Some(document) = cx.content_document(owner) {
-            Some(Ok(cx.root(document)))
+        if let Some(frame) = cx.content_frame(owner)
+            && let Some(document) = cx.frame_document(frame)
+        {
+            Some(Ok((cx.root(document), cx.frame_id(frame))))
         } else if cx.is_remote_frame(owner) {
             Some(Err(cx.root(owner)))
         } else {
             None
         }
     });
-    let document = match found {
-        Some(Ok(document)) => document,
+    let (document, frame) = match found {
+        Some(Ok(found)) => found,
         Some(Err(owner)) => {
             let parent = host.mutate(|cx| {
                 let owner = owner.get(cx.gc);
@@ -361,19 +363,20 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
         None => return,
     };
     host.unload_child(&document);
+    // Its frame out of the tree, with those below it: what the host keeps
+    // by their numbers goes by this list. The frame that unloaded, found
+    // by its number: its iframe, put back in by an `unload` handler, has
+    // another by now, which stays.
     let gone = host.mutate(|cx| {
         let owner = cx.node_by_id(owner)?;
-        let current = cx.content_document(owner)?;
-        if !elise::Gc::ptr_eq(current, document.get(cx.gc)) {
-            return None;
-        }
-        cx.discard_content_document(owner)?;
-        Some(cx.root(cx.document_of(owner)))
+        let frame = cx.frame(frame)?;
+        let gone: Vec<FrameId> = cx.detach_frame(frame).into_iter().map(FrameId).collect();
+        Some((cx.root(cx.document_of(owner)), gone))
     });
-    let Some(parent) = gone else {
+    let Some((parent, gone)) = gone else {
         return;
     };
-    host.discard_child(&document);
+    host.discard_child(&document, &gone);
     check_parent_completed(host, &parent);
 }
 
@@ -414,7 +417,14 @@ fn create_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) -> Option
     host.mutate(|cx| {
         let document = document.get(cx.gc);
         fill_initial_about_blank(cx, document);
-        cx.set_content_document(owner.get(cx.gc), Some(document));
+        // Its frame is its host's, made with its realm (which leaves
+        // showing the document to here); a host that keeps no frames has
+        // it made here.
+        let owner = owner.get(cx.gc);
+        let frame = cx
+            .content_frame(owner)
+            .unwrap_or_else(|| cx.create_child_frame(owner));
+        cx.set_frame_document(frame, document);
     });
     Some(owner)
 }

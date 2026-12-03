@@ -63,6 +63,11 @@ pub struct Window {
     /// Whether a focus from script shows a ring (`:focus-visible`): the
     /// host's, which it gives each window.
     focus_visible: Cell<bool>,
+    /// Its agent cluster's browsing context group: its page's, kept from
+    /// when its document was first a page's (HTML assigns a realm's agent
+    /// as it is made, for good: a document that left its frame, whose
+    /// script still runs, is of the agent cluster it was). 0 before.
+    agent_group: Cell<u64>,
     /// HTML's last activation timestamp (`now_since`'s milliseconds):
     /// positive infinity until user input activates it, negative infinity
     /// once its transient activation is consumed.
@@ -349,6 +354,7 @@ impl<'gc> Cx<'_, 'gc> {
                 pending_images: None,
                 last_idle_callback: Cell::new(0),
                 focus_visible: Cell::new(true),
+                agent_group: Cell::new(0),
                 last_activation: Cell::new(f64::INFINITY),
                 opener: None,
                 remote_opener: None,
@@ -362,6 +368,7 @@ impl<'gc> Cx<'_, 'gc> {
             },
         );
         data.window.set(self.gc, Some(window));
+        self.note_agent_group(document);
         self.set_context_global(context, window);
         window
     }
@@ -383,6 +390,7 @@ impl<'gc> Cx<'_, 'gc> {
         );
         window.document.set(self.gc, Some(document));
         data.window.set(self.gc, Some(window));
+        self.note_agent_group(document);
         // The new document's entry has its own state.
         self.set_window_history_state(window, None);
     }
@@ -1411,6 +1419,22 @@ impl<'gc> Cx<'_, 'gc> {
         frame
     }
 
+    /// `document`'s window's agent cluster is of its page's browsing
+    /// context group, from now on: called as a document gets a page or a
+    /// window, whichever is last.
+    pub(crate) fn note_agent_group(&self, document: NodeRef<'gc>) {
+        if let (Some(window), Some(page)) = (self.window_of(document), self.document_page(document))
+        {
+            window.agent_group.set(self.page_group(page));
+        }
+    }
+
+    /// The browsing context group `window`'s agent cluster is of (0: its
+    /// document was never a page's).
+    pub(crate) fn window_agent_group(&self, window: Gc<'gc, Window>) -> u64 {
+        window.agent_group.get()
+    }
+
     /// Whether a focus from script shows a ring (until the mouse gives
     /// one).
     pub fn focus_visible(&self, window: Gc<'gc, Window>) -> bool {
@@ -1697,7 +1721,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         character_set: LocalExternal::new(RefCell::new(DomString::new(""))),
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),
-        page: None,
+        frame: None,
         ids: elise::External::new(std::cell::Cell::new(None)),
         hover: None,
         active: None,
@@ -1722,7 +1746,6 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         lazy_load_observer: None,
         auto_sizes_observer: None,
         canvas_fonts: elise::External::new(Cell::new(None)),
-        frame_owner: None,
         origin_source: None,
         discarded: Cell::new(false),
         sandbox_flags: Cell::new(0),
