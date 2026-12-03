@@ -251,9 +251,12 @@ fn a_documents_metadata_and_visibility() {
                 ",rtl,ltr",
             ),
             ("html.setAttribute('dir', 'sideways'); document.dir", ""),
+            // This realm is a window of no page (no engine made it one):
+            // hidden, as a document no frame shows is. A page's document
+            // is visible: `frames::the_pages_visibility_reaches_every_frame`.
             (
                 "[document.hidden, document.visibilityState, document.prerendering].join()",
-                "false,visible,false",
+                "true,hidden,false",
             ),
             // One no window shows is hidden (HTML's visibility state starts
             // hidden; Blink's `IsPageVisible` is false without a frame).

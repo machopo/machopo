@@ -336,6 +336,61 @@ fn a_new_windows_initial_about_blank_has_its_openers_capability() {
     }
 }
 
+/// A window script opens is of its new page: visible as the host made
+/// it, where a document of no page is hidden.
+#[test]
+fn an_opened_windows_document_is_of_its_new_page() {
+    let url = "https://example.test/dir/page";
+    let (mut engine, root, _, _) = setup(url, OpenMode::Allow);
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root,
+            url,
+            "(() => { const w = window.open(); \
+             return [w.document.visibilityState, w.document.hidden].join('|'); })()",
+        ),
+        "visible|false"
+    );
+}
+
+/// A name is looked for among the pages of the opener's browsing context
+/// group alone: a window of that name in a page that isn't related is not
+/// found, and a new one is asked for.
+#[test]
+fn a_named_window_of_an_unrelated_page_is_not_found() {
+    let url = "https://example.test/opener";
+    let (mut engine, opener_root, _, client) = setup(url, OpenMode::Allow);
+    // Another page, not opened from this one, its window named.
+    let other_page = engine.create_page();
+    let other_token = dom_api::new_frame_token();
+    let other_root =
+        engine.create_local_root(other_page, other_token, DevToolsFrameToken(other_token.0));
+    engine
+        .create_window(other_root, "https://example.test/other", Instant::now())
+        .expect("window created");
+    run(
+        &mut engine,
+        other_root,
+        "https://example.test/other",
+        "window.name = 'lonely';",
+    );
+    let doc = engine.local_root(opener_root).unwrap().document().unwrap();
+    engine.dom_mut().mutate(|cx| {
+        let w = cx.window_of(doc.get(cx.gc)).expect("window");
+        cx.notify_activation(w);
+    });
+    run(
+        &mut engine,
+        opener_root,
+        url,
+        "window.open('/next', 'lonely');",
+    );
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1, "not found: a new window is asked for");
+    assert_eq!(opens[0].name, "lonely");
+}
+
 #[test]
 fn window_open_rejects_invalid_url_with_syntax_error_without_calling_host() {
     let (mut engine, root, _, client) = setup("https://example.test/page", OpenMode::Allow);

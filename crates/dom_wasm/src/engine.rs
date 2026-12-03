@@ -80,13 +80,6 @@ struct Script {
     deadline: Option<u64>,
 }
 
-/// Page-level state (`blink::Page`): shared by all local roots on that page.
-struct WasmPage {
-    id: PageId,
-    focused: bool,
-    hidden: bool,
-}
-
 /// One local root inside a [`WasmEngine`]: a wasm document has no child
 /// frames.
 struct WasmRoot {
@@ -298,9 +291,7 @@ impl ScriptHost for Host<'_> {
 
 /// wasmtime as the DOM's engine.
 pub struct WasmEngine {
-    next_page_id: u64,
     next_frame_id: u64,
-    pages: Vec<WasmPage>,
     // Roots and layouts before `dom`: their held `NodeRoot`s and
     // `FrameLayout`s drop before the DOM's GC heap.
     roots: Vec<WasmRoot>,
@@ -339,9 +330,7 @@ impl WasmEngine {
         let wasm = WasmDom::new();
         let dom = Some(wasm.take());
         Self {
-            next_page_id: 0,
             next_frame_id: 0,
-            pages: Vec::new(),
             roots: Vec::new(),
             layouts: Box::new(Layouts::new()),
             console: None,
@@ -374,14 +363,6 @@ impl WasmEngine {
 
     fn root_document(&self, frame: FrameId) -> Option<NodeRoot> {
         self.root(frame).and_then(|r| r.document.clone())
-    }
-
-    fn page(&self, page: PageId) -> Option<&WasmPage> {
-        self.pages.iter().find(|p| p.id == page)
-    }
-
-    fn page_mut(&mut self, page: PageId) -> Option<&mut WasmPage> {
-        self.pages.iter_mut().find(|p| p.id == page)
     }
 
     /// The DOM's side of a call of `dom_api`'s.
@@ -677,14 +658,8 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn create_page(&mut self) -> PageId {
-        let id = PageId(self.next_page_id);
-        self.next_page_id = self.next_page_id.checked_add(1).expect("2^64 pages");
-        self.pages.push(WasmPage {
-            id,
-            focused: false,
-            hidden: false,
-        });
-        id
+        self.dom()
+            .mutate(|cx| PageId(cx.page_id(cx.create_page(None, false, false))))
     }
 
     fn close_page(&mut self, page: PageId) {
@@ -697,8 +672,7 @@ impl ScriptEngine for WasmEngine {
         for root in roots {
             let _ = self.destroy_local_root(root);
         }
-        self.pages.retain(|p| p.id != page);
-        self.dom().read(|cx| cx.remove_page_session_history(page.0));
+        self.dom().read(|cx| cx.close_page(page.0));
     }
 
     fn create_local_root(
@@ -838,18 +812,13 @@ impl ScriptEngine for WasmEngine {
         let page_id = self.root(frame)?.page;
         // The document before goes, its scripts and its loading with it.
         self.drop_scripts_for(frame);
-        let (page_focused, page_hidden) = self
-            .page(page_id)
-            .map_or((false, false), |p| (p.focused, p.hidden));
         let (document, id) = self.dom().mutate(|cx| {
             let document = cx.create_document(true);
-            cx.set_document_page(document, page_id.0);
+            // Its page's focus and visibility are its window's.
+            cx.set_document_page(document, cx.page(page_id.0));
             cx.set_document_url(document, url);
             let window = cx.create_window(document);
             cx.set_window_time_origin(window, time_origin);
-            // No element has the focus yet: no events.
-            cx.set_page_focused(window, page_focused);
-            cx.set_page_hidden(window, page_hidden);
             // The parser's: loading until it is parsed.
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
             (cx.root(document), cx.node_id(document))
@@ -1199,8 +1168,13 @@ impl ScriptEngine for WasmEngine {
     fn local_root_run_animation_frames(&mut self, _root: FrameId, _: Instant) {}
 
     fn set_page_focused(&mut self, page: PageId, focused: bool) {
-        if let Some(p) = self.page_mut(page) {
-            p.focused = focused;
+        // The page knows once; each of its local roots here follows.
+        let changed = self.dom().read(|cx| {
+            cx.page(page.0)
+                .is_some_and(|known| cx.set_page_is_focused(known, focused))
+        });
+        if !changed {
+            return;
         }
         let roots: Vec<FrameId> = self
             .roots
@@ -1210,15 +1184,20 @@ impl ScriptEngine for WasmEngine {
             .collect();
         for root in roots {
             if let Some(window) = self.window_of(root) {
-                dom_api::set_page_focused(&mut self.host(), &window, focused);
+                dom_api::page_focus_changed(&mut self.host(), &window, focused);
                 self.perform_microtask_checkpoint();
             }
         }
     }
 
     fn set_page_visible(&mut self, page: PageId, visible: bool) {
-        if let Some(p) = self.page_mut(page) {
-            p.hidden = !visible;
+        // The page knows once; each of its local roots here follows.
+        let changed = self.dom().read(|cx| {
+            cx.page(page.0)
+                .is_some_and(|known| cx.set_page_is_hidden(known, !visible))
+        });
+        if !changed {
+            return;
         }
         let roots: Vec<FrameId> = self
             .roots
@@ -1228,7 +1207,7 @@ impl ScriptEngine for WasmEngine {
             .collect();
         for root in roots {
             if let Some(document) = self.root_document(root) {
-                dom_api::set_page_visible(&mut self.host(), &document, visible);
+                dom_api::page_visibility_changed(&mut self.host(), &document, visible);
                 self.perform_microtask_checkpoint();
             }
         }
@@ -1377,8 +1356,11 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn set_session_history(&mut self, page: PageId, history: dom::SessionHistory) {
-        self.dom()
-            .read(|cx| cx.set_session_history_of(page.0, history));
+        self.dom().read(|cx| {
+            if let Some(page) = cx.page(page.0) {
+                cx.set_page_session_history(page, history);
+            }
+        });
     }
 
     fn traverse_within_document(

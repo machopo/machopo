@@ -82,16 +82,6 @@ impl AgentCluster {
 }
 
 impl<'gc> Cx<'_, 'gc> {
-    /// `page` is of browsing context group `group`: its related pages'.
-    pub fn set_page_group(&self, page: u64, group: u64) {
-        self.changes.page_groups.borrow_mut().insert(page, group);
-    }
-
-    /// Forgets `page`'s group as it closes.
-    pub fn remove_page_group(&self, page: u64) {
-        self.changes.page_groups.borrow_mut().remove(&page);
-    }
-
     /// The agent cluster `context`'s realm is in: a dedicated worker's
     /// owner's, as it was given; a window's, its page's group and its
     /// document's origin/site/opaque key as they are now.
@@ -103,15 +93,10 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(document) = self.context_document(context) else {
             return AgentCluster::unique();
         };
-        let group = {
-            let page = self.document_page(document);
-            self.changes
-                .page_groups
-                .borrow()
-                .get(&page)
-                .copied()
-                .unwrap_or(0)
-        };
+        // 0 for a document of no page: no page's group.
+        let group = self
+            .document_page(document)
+            .map_or(0, |page| self.page_group(page));
         let origin_doc = self.origin_document(document);
         match self.document_origin(origin_doc) {
             Some(origin @ url::Origin::Tuple(..)) => {
@@ -146,10 +131,17 @@ mod tests {
     fn context_agent_cluster_distinguishes_origin_site_and_opaque_keys() {
         let mut dom = Dom::new();
         dom.mutate(|cx| {
-            let make_window = |url: &str, page: u64, origin_keyed: bool, opaque: bool| {
+            // Pages 1 and 2 of one browsing context group, 3 of another.
+            let first = cx.create_page(None, false, false);
+            let pages = [
+                first,
+                cx.create_page(Some(first), false, false),
+                cx.create_page(None, false, false),
+            ];
+            let make_window = |url: &str, page: usize, origin_keyed: bool, opaque: bool| {
                 let doc = cx.create_document(true);
                 cx.set_document_url(doc, url);
-                cx.set_document_page(doc, page);
+                cx.set_document_page(doc, Some(pages[page - 1]));
                 cx.set_document_origin_agent_cluster(doc, origin_keyed);
                 if opaque {
                     cx.set_sandbox(doc, 1, true, false);
@@ -157,10 +149,6 @@ mod tests {
                 let win = cx.create_window(doc);
                 (doc, cx.window_context(win))
             };
-
-            cx.set_page_group(1, 10);
-            cx.set_page_group(2, 10);
-            cx.set_page_group(3, 20);
 
             // Origin-keyed: same origin in same group matches; different subdomain does not.
             let (_, a_ok) = make_window("https://a.example.com/", 1, true, false);
@@ -215,7 +203,7 @@ mod tests {
 
             let child_blank = cx.create_document(true);
             cx.set_document_url(child_blank, "about:blank");
-            cx.set_document_page(child_blank, 1);
+            cx.set_document_page(child_blank, Some(pages[0]));
             cx.set_origin_source(child_blank, op1_doc);
             let child_win = cx.create_window(child_blank);
             assert_eq!(

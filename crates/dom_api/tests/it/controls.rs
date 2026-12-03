@@ -49,6 +49,11 @@ fn controls_page(types: &[&str]) -> Page {
             }
         }
         let window = cx.create_window(document.get(cx.gc));
+        // The window's page: a document of none has no focus.
+        if cx.document_page(cx.window_document(window)).is_none() {
+            let page = cx.create_page(None, false, false);
+            cx.set_document_page(cx.window_document(window), Some(page));
+        }
         cx.set_page_focused(window, true);
         for control in &controls {
             cx.ensure_shadow_tree(control.get(cx.gc));

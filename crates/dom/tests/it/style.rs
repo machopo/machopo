@@ -501,6 +501,9 @@ fn the_focus_chain() {
             "no system focus"
         );
         cx.set_page_focused(window, true);
+        assert!(!cx.is_focused(span), "a window of no page has no focus");
+        cx.set_document_page(document, Some(cx.create_page(None, false, false)));
+        cx.set_page_focused(window, true);
         assert!(cx.is_focused(span) && cx.is_focus_visible(span) && !cx.is_focused(div));
         assert!(
             [html, body, div, span]

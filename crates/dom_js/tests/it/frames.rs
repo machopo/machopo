@@ -885,6 +885,28 @@ fn a_childs_initial_window_has_the_page_focus() {
     assert_eq!(log(&mut engine), "true / focus / blur");
 }
 
+/// The page's system focus taken and lost: the window hears once each
+/// time it changes, not when it is told what it already is.
+#[test]
+fn the_pages_focus_is_told_when_it_changes() {
+    let mut engine = engine();
+    engine.set_page_focused(false);
+    run(
+        &mut engine,
+        "addEventListener('focus', () => log.push('focus'));
+         addEventListener('blur', () => log.push('blur'));",
+    );
+    assert_eq!(log(&mut engine), "");
+    engine.set_page_focused(true);
+    assert_eq!(log(&mut engine), "focus");
+    engine.set_page_focused(true);
+    assert_eq!(log(&mut engine), "");
+    engine.set_page_focused(false);
+    assert_eq!(log(&mut engine), "blur");
+    engine.set_page_focused(false);
+    assert_eq!(log(&mut engine), "");
+}
+
 /// The page hidden and shown (the browser's `WasHidden`, `WasShown`):
 /// every document of the frame tree takes the state, then
 /// `visibilitychange` fires at each in tree order (nothing if it was
@@ -892,6 +914,11 @@ fn a_childs_initial_window_has_the_page_focus() {
 #[test]
 fn the_pages_visibility_reaches_every_frame() {
     let mut engine = engine();
+    run(
+        &mut engine,
+        "log.push([document.hidden, document.visibilityState].join());",
+    );
+    assert_eq!(log(&mut engine), "false,visible", "a new page is visible");
     run(
         &mut engine,
         "var f = document.body.appendChild(document.createElement('iframe'));

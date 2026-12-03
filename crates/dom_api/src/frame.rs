@@ -981,9 +981,7 @@ pub(crate) fn close<'gc>(
     if cx.frame_owner(document).is_some() {
         return Ok(());
     }
-    if !cx.window_opened_by_script(this)
-        && cx.session_history_of(cx.document_page(document)).length > 1
-    {
+    if !cx.window_opened_by_script(this) && cx.document_session_history(document).length > 1 {
         cx.warn_console(
             Some(cx.node_id(document)),
             "Scripts may close only the windows that were opened by them.".to_owned(),

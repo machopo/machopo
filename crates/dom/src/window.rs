@@ -60,14 +60,9 @@ pub struct Window {
     /// `ImageLoader::HasPendingActivity`.
     pub(crate) pending_images: Member<HeapVector<crate::Node>>,
     pub(crate) last_idle_callback: Cell<u32>,
-    /// Whether its page has the system's focus, and whether a focus from
-    /// script shows a ring (`:focus-visible`): the host's, which it gives
-    /// each window (Blink's `FocusController`), here for its members.
-    page_focused: Cell<bool>,
+    /// Whether a focus from script shows a ring (`:focus-visible`): the
+    /// host's, which it gives each window.
     focus_visible: Cell<bool>,
-    /// Whether its page is hidden (HTML's visibility state, the host's,
-    /// which it gives each window).
-    page_hidden: Cell<bool>,
     /// HTML's last activation timestamp (`now_since`'s milliseconds):
     /// positive infinity until user input activates it, negative infinity
     /// once its transient activation is consumed.
@@ -353,9 +348,7 @@ impl<'gc> Cx<'_, 'gc> {
                 idle_callbacks: None,
                 pending_images: None,
                 last_idle_callback: Cell::new(0),
-                page_focused: Cell::new(false),
                 focus_visible: Cell::new(true),
-                page_hidden: Cell::new(false),
                 last_activation: Cell::new(f64::INFINITY),
                 opener: None,
                 remote_opener: None,
@@ -1418,29 +1411,10 @@ impl<'gc> Cx<'_, 'gc> {
         frame
     }
 
-    /// Whether `window`'s page has the system's focus.
-    pub fn page_focused(&self, window: Gc<'gc, Window>) -> bool {
-        window.page_focused.get()
-    }
-
     /// Whether a focus from script shows a ring (until the mouse gives
     /// one).
     pub fn focus_visible(&self, window: Gc<'gc, Window>) -> bool {
         window.focus_visible.get()
-    }
-
-    /// Whether `window`'s page is hidden (its document's visibility state
-    /// `hidden`).
-    pub fn page_hidden(&self, window: Gc<'gc, Window>) -> bool {
-        window.page_hidden.get()
-    }
-
-    pub fn set_page_hidden(&self, window: Gc<'gc, Window>, hidden: bool) {
-        window.page_hidden.set(hidden);
-    }
-
-    pub(crate) fn set_window_page_focused(&self, window: Gc<'gc, Window>, focused: bool) {
-        window.page_focused.set(focused);
     }
 
     pub fn set_focus_visible(&self, window: Gc<'gc, Window>, visible: bool) {
@@ -1723,7 +1697,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         character_set: LocalExternal::new(RefCell::new(DomString::new(""))),
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),
-        page_id: Cell::new(0),
+        page: None,
         ids: elise::External::new(std::cell::Cell::new(None)),
         hover: None,
         active: None,

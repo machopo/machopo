@@ -106,7 +106,11 @@ B 用得到的現有機制：
 | iframe 指向 frame | `Member<Frame> content_frame_` | `core/html/html_frame_owner_element.h` |
 | `contentDocument` 經過 frame | `DynamicTo<LocalFrame>(content_frame_.Get())`，是的話回 `GetDocument()`，不是回 `nullptr`；`contentWindow` 回 `content_frame_->DomWindow()` | `core/html/html_frame_owner_element.cc` |
 | `Page` 是 GC 物件、持有 main frame | `class CORE_EXPORT Page final : public GarbageCollected<Page>, …`、`Member<Frame> main_frame_` | `core/page/page.h` |
-| focus 和 visibility 在 page 上 | `const Member<FocusController> focus_controller_`、`SetVisibilityState`、`RelatedPages()` | 同上 |
+| page 有沒有 focus 在 page 上 | `const Member<FocusController> focus_controller_`；`FocusController` 的 `bool is_active_`、`bool is_focused_`、`Member<Frame> focused_frame_` | `core/page/page.h`、`core/page/focus_controller.h` |
+| visibility 在 page 上 | `SetVisibilityState`、`GetVisibilityState`、`IsPageVisible`（存在 `mojom::blink::PageLifecycleStatePtr lifecycle_state_` 裡：header 只看得到這個欄位，沒有對 `.cc`） | `core/page/page.h` |
+| browsing context group 在 page 上 | `Member<Page> next_related_page_`、`prev_related_page_`（相關的 page 的環狀串列）、`HeapVector<Member<Page>> RelatedPages()`、`base::UnguessableToken browsing_context_group_token_` | 同上 |
+| 文件經由 frame 找到 page | `Document::GetPage` 回 `GetFrame() ? GetFrame()->GetPage() : nullptr`；`Document::IsPageVisible` 在沒有 frame 或沒有 page 時回 `false`（這兩段是工具摘要出來的，不是逐字） | `core/dom/document.cc` |
+| session history 的位置和長度不在 page 上 | `page.h` 裡沒有；`int32_t history_list_index_`、`history_list_length_`、`IncreaseHistoryListFromNavigation` 在 `WebViewImpl`；`History::length` 回 `DomWindow()->GetFrame()->Client()->BackForwardLength()`（client 怎麼接到 `WebViewImpl` 沒有對） | `core/exported/web_view_impl.h`、`core/frame/history.cc` |
 | page 由 `WebViewImpl` 抓著 | `Persistent<Page> page_` | `core/exported/web_view_impl.h` |
 | client 是另一個物件，也在 heap 上 | `class CORE_EXPORT FrameClient : public GarbageCollected<FrameClient>`、`class CORE_EXPORT LocalFrameClient : public FrameClient` | `core/frame/frame_client.h`、`core/frame/local_frame_client.h` |
 | local root 的 widget 不是 frame 的一部分 | `FrameWidget* GetWidgetForLocalRoot()`（它的說明：這個 frame 的，或最近的是 local root 的祖先的） | `core/frame/local_frame.h` |

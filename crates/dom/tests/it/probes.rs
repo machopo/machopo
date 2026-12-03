@@ -115,8 +115,9 @@ fn changes_console_notes_and_session_history_isolate_by_document_and_page() {
         let body_b = page(cx);
         let doc_a = cx.document_of(body_a);
         let doc_b = cx.document_of(body_b);
-        cx.set_document_page(doc_a, 1);
-        cx.set_document_page(doc_b, 2);
+        // Pages 1 and 2.
+        cx.set_document_page(doc_a, Some(cx.create_page(None, false, false)));
+        cx.set_document_page(doc_b, Some(cx.create_page(None, false, false)));
         (
             cx.node_id(doc_a),
             cx.node_id(doc_b),
@@ -133,21 +134,22 @@ fn changes_console_notes_and_session_history_isolate_by_document_and_page() {
         cx.set_attribute(b, "data-side", "b");
         cx.warn_console(Some(doc_a), "note-a".to_owned());
         cx.warn_console(Some(doc_b), "note-b".to_owned());
-        cx.set_session_history_of(
-            1,
+        let (first, second) = (cx.page(1).unwrap(), cx.page(2).unwrap());
+        cx.set_page_session_history(
+            first,
             dom::SessionHistory {
                 index: 2,
                 length: 5,
             },
         );
-        cx.set_session_history_of(
-            2,
+        cx.set_page_session_history(
+            second,
             dom::SessionHistory {
                 index: 0,
                 length: 1,
             },
         );
-        cx.push_session_history_entry_of(2);
+        cx.push_page_session_history_entry(second);
     });
 
     let changes_a = dom.take_dom_changes_for(|doc| doc == doc_a);
@@ -165,22 +167,43 @@ fn changes_console_notes_and_session_history_isolate_by_document_and_page() {
     assert!(dom.take_console_notes().is_empty());
 
     dom.read(|cx| {
+        let (a, b) = (body_a.get(cx.gc), body_b.get(cx.gc));
         assert_eq!(
-            cx.session_history_of(1),
+            cx.document_session_history(cx.document_of(a)),
             dom::SessionHistory {
                 index: 2,
                 length: 5
             }
         );
         assert_eq!(
-            cx.session_history_of(2),
+            cx.document_session_history(cx.document_of(b)),
             dom::SessionHistory {
                 index: 1,
                 length: 2
             }
         );
-        cx.remove_page_session_history(1);
-        assert_eq!(cx.session_history_of(1), dom::SessionHistory::default());
+        // A closed page is no longer found by its number; a document of
+        // it that is still held keeps it.
+        cx.close_page(1);
+        assert!(cx.page(1).is_none() && cx.page(2).is_some());
+        assert_eq!(
+            cx.pages()
+                .iter()
+                .map(|&p| cx.page_id(p))
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(
+            cx.document_session_history(cx.document_of(a)).length,
+            5,
+            "its document has it still"
+        );
+        // A document of no page reads a new page's.
+        cx.set_document_page(cx.document_of(a), None);
+        assert_eq!(
+            cx.document_session_history(cx.document_of(a)),
+            dom::SessionHistory::default()
+        );
     });
     drop(body_a);
     drop(body_b);

@@ -544,6 +544,11 @@ fn a_list_boxs_multi_select_focus() {
         let window = cx
             .window_of(document)
             .unwrap_or_else(|| cx.create_window(document));
+        // The window's page: a document of none has no focus.
+        if cx.document_page(cx.window_document(window)).is_none() {
+            let page = cx.create_page(None, false, false);
+            cx.set_document_page(cx.window_document(window), Some(page));
+        }
         cx.set_page_focused(window, true);
         cx.set_focused_element(document, Some(s), true);
     });

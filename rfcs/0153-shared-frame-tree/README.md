@@ -142,7 +142,15 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 5. **session history 的位置和長度放在 page 物件，刻意和 Chromium 不同**。Chromium 放在 `Page` 外面 embedder 那一層的 `WebViewImpl`，Blink 核心透過 client 問；machopo 沒有對應的一層，放在 heap 外面的 host 再繞一圈 client 換來的只有位置相同：這兩個數字每個 page 一份、script 同步讀、`pushState` 同步改。真正的 session history 和 Chromium 一樣在 Browser。
 6. **各一份 RFC，不開路線圖**：這份是 `E2`，wasm 文件的子 frame（`E1`）之後另一份。
 
-1a 開始前要先看的兩件事（不是決定，是第 4 條的前提）：不在任何 frame 裡的文件現在也有 page 編號，有沒有程式依賴它；page 已經沒有 frame 之後 session history 還有沒有被讀（有的話 page 物件要靠索引撐著）。第 4、5 條對 Chromium 的描述在 1a 開始前對著原始碼再確認一次，結果寫進 `details.md` 的對照表。
+階段 1a（page 物件）開始前，2026-12-03 確認：
+
+7. **1a 期間文件直接指向 page，1b 改成經由 frame**。1a 做完時 frame 物件還不存在，不管哪個順序中間都有一個過渡的連結；這個過渡的欄位藏在 `document_page` 這個存取函式後面，呼叫端只改一次。不選 1a 和 1b 併成一段：兩個改動疊在一起，出錯時分不出是哪一邊。不選先做 frame：page 的讀法之後還要再改一次。
+8. **page 物件由 `Dom` 自己的一張表抓著**（編號到 page 的強 root），取代用編號當 key 的 session history 和 group 兩張表；建和關由 engine 明確呼叫，兩個 engine 共用。不選每個 engine 各一張：建和關要各寫一份。不選弱的 root、靠 frame 撐著：page 比它的第一個 frame 早建、可能比最後一個晚關，生命週期是 Browser 明確控制的（Blink 的 `WebViewImpl` 用 `Persistent<Page>` 抓著）。
+9. **沒有 page 的文件讀到 hidden、沒有 focus**（Blink 的 `Document::IsPageVisible` 在沒有 frame 時回 `false`）。從來沒有 window 的文件現在就是這樣；有 window、已經不在樹上的文件現在回離開時的值，1b 做完會變成 hidden、沒有 focus，這是這份唯一刻意改的行為：改之前先寫測試記下現在的值，改完確認只有這一種變了。不選 `Window` 留一份離開時的值（要拿掉的重複又留下來），不選文件離開樹之後仍然指著 page（文件要另外記著 page）。agent cluster 的 group 現在也從文件的 page 即時查，離開樹的文件怎麼辦在 1b 開始前另外定。
+10. **browsing context group 是 page 物件上的一個編號**，編號由 `dom` 發。對應 Blink 的 `browsing_context_group_token_`；不做 Blink 那個相關 page 的環狀串列（它是為了不掃全部的 page，machopo 的 page 索引是一張小表），不把 group 做成物件（它現在沒有自己的狀態）。
+11. **沒有預設的 page**：三個對編號 0 操作、沒有人呼叫的 session history 函式刪掉；找 page 的存取函式回 `Option`，沒有 page 時讀到預設值、寫入不做事（Blink 的 `GetPage()` 可以是 null）。不選「fully active 的文件沒有 page 就是 bug」：第 9 條已經讓沒有 page 是合法的狀態，`dom` 和 `dom_api` 的單元測試也直接建沒有 page 的文件。
+
+第 4、5 條對 Chromium 的描述對過原始碼了（2026-12-03，`details.md` 的對照表）。
 
 ## 待決定
 

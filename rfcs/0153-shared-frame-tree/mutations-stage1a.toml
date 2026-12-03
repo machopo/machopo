@@ -1,0 +1,172 @@
+# Stage 1a (the page object): `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-stage1a.toml`
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it"]
+timeout = 900
+
+[[mutant]]
+name = "an opened page is of a new group"
+file = "crates/dom/src/page.rs"
+from = '''            Some(related) => related.group.get(),'''
+to = '''            Some(_) => next(&pages.groups_made),'''
+
+[[mutant]]
+name = "closing a page closes the others"
+file = "crates/dom/src/page.rs"
+from = '''            .retain(|(open, _)| *open != id);'''
+to = '''            .retain(|(open, _)| *open == id);'''
+
+[[mutant]]
+name = "a window of no page is visible"
+file = "crates/dom/src/page.rs"
+from = '''            .is_none_or(|page| page.hidden.get())'''
+to = '''            .is_some_and(|page| page.hidden.get())'''
+
+[[mutant]]
+name = "a window of no page has the focus"
+file = "crates/dom/src/page.rs"
+from = '''            .is_some_and(|page| page.focused.get())'''
+to = '''            .is_none_or(|page| page.focused.get())'''
+
+[[mutant]]
+name = "a session history shorter than its index"
+file = "crates/dom/src/page.rs"
+from = '''            .set(history.length.max(history.index.saturating_add(1)));'''
+to = '''            .set(history.length);'''
+
+[[mutant]]
+name = "a new entry is not counted"
+file = "crates/dom/src/page.rs"
+from = '''        let history = self.page_session_history(page).after_new_entries(1);'''
+to = '''        let history = self.page_session_history(page).after_new_entries(0);'''
+
+[[mutant]]
+name = "a document of a page reads a new page's history"
+file = "crates/dom/src/page.rs"
+from = '''            .map(|page| self.page_session_history(page))
+            .unwrap_or_default()'''
+to = '''            .map(|_| SessionHistory::default())
+            .unwrap_or_default()'''
+
+[[mutant]]
+name = "the focus flag's change is not told"
+file = "crates/dom/src/page.rs"
+from = '''        page.focused.replace(focused) != focused'''
+to = '''        page.focused.replace(focused) != focused || true'''
+
+[[mutant]]
+name = "the page's focus is the window's alone"
+file = "crates/dom/src/user_action.rs"
+from = '''        if self.set_page_is_focused(page, focused) {'''
+to = '''        if self.page_is_focused(page) != focused {'''
+
+[[mutant]]
+name = "a document's agent cluster is of no group"
+file = "crates/dom/src/agent_cluster.rs"
+from = '''            .map_or(0, |page| self.page_group(page));'''
+to = '''            .map_or(0, |_| 0);'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "agent_cluster"]
+
+[[mutant]]
+name = "dom_api: the page's focus told when it is the same"
+file = "crates/dom_api/src/focus.rs"
+from = '''            .is_some_and(|page| cx.set_page_is_focused(page, focused))'''
+to = '''            .is_some_and(|page| cx.set_page_is_focused(page, focused) || true)'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "focus::"]
+
+[[mutant]]
+name = "dom_api: the frame tree's focus states don't follow"
+file = "crates/dom_api/src/focus.rs"
+from = '''                cx.page_focus_changed(window, focused);'''
+to = '''                let _ = window;'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "focus::"]
+
+[[mutant]]
+name = "dom_js: the page's focus told when it is the same"
+file = "crates/dom_js/src/engine.rs"
+from = '''                    .is_some_and(|known| cx.set_page_is_focused(known, focused))'''
+to = '''                    .is_some_and(|known| cx.set_page_is_focused(known, focused) || true)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_js: the page's visibility told when it is the same"
+file = "crates/dom_js/src/engine.rs"
+from = '''                    .is_some_and(|known| cx.set_page_is_hidden(known, !visible))'''
+to = '''                    .is_some_and(|known| cx.set_page_is_hidden(known, !visible) || true)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_js: a closed page stays open in the DOM"
+file = "crates/dom_js/src/engine.rs"
+from = '''        state.dom.read(|cx| cx.close_page(page.0));'''
+to = '''        let _ = &state.dom;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_js: the session history goes nowhere"
+file = "crates/dom_js/src/engine.rs"
+from = '''                cx.set_page_session_history(page, history);'''
+to = '''                let _ = (page, history);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_js: a child frame's document is of no page"
+file = "crates/dom_js/src/frames.rs"
+from = '''    state.dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        cx.set_document_page(doc, cx.page(page.0));
+        let window = cx.window_of(doc).expect("a realm's window");
+        let parent_doc = cx.document_of(owner.get(cx.gc));'''
+to = '''    state.dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        cx.set_document_page(doc, None);
+        let window = cx.window_of(doc).expect("a realm's window");
+        let parent_doc = cx.document_of(owner.get(cx.gc));'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_js: an opened page's document is of no page"
+file = "crates/dom_js/src/frames.rs"
+from = '''        cx.set_document_page(doc, cx.page(page_id.0));'''
+to = '''        cx.set_document_page(doc, None);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_js: every page is related"
+file = "crates/dom_js/src/frames.rs"
+from = '''                cx.page_group(other) == cx.page_group(page) && cx.page_id(other) != cx.page_id(page)'''
+to = '''                cx.page_id(other) != cx.page_id(page)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_js: an opened page is of a new group"
+file = "crates/dom_js/src/frames.rs"
+from = '''            let related = opener_page.and_then(|page| cx.page(page.0));'''
+to = '''            let related = opener_page.and_then(|page| cx.page(page.0)).filter(|_| false);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it"]
+
+[[mutant]]
+name = "dom_wasm: the page's visibility told when it is the same"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                .is_some_and(|known| cx.set_page_is_hidden(known, !visible))'''
+to = '''                .is_some_and(|known| cx.set_page_is_hidden(known, !visible) || true)'''
+test = ["cargo", "test", "-q", "-p", "dom_wasm"]
+
+[[mutant]]
+name = "dom_wasm: the page's focus told when it is the same"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                .is_some_and(|known| cx.set_page_is_focused(known, focused))'''
+to = '''                .is_some_and(|known| cx.set_page_is_focused(known, focused) || true)'''
+test = ["cargo", "test", "-q", "-p", "dom_wasm"]
+
+[[mutant]]
+name = "dom_wasm: a document is of no page"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            cx.set_document_page(document, cx.page(page_id.0));'''
+to = '''            cx.set_document_page(document, None);'''
+test = ["cargo", "test", "-q", "-p", "dom_wasm"]
+
+[[mutant]]
+name = "dom_wasm: the session history goes nowhere"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                cx.set_page_session_history(page, history);'''
+to = '''                let _ = (page, history);'''
+test = ["cargo", "test", "-q", "-p", "dom_wasm"]

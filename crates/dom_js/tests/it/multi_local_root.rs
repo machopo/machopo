@@ -500,8 +500,17 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
     drop(doc_b);
     let _ = engine.destroy_local_root(root_a);
     let _ = engine.destroy_local_root(root_b);
+    // A closed page is the DOM's no longer.
+    let open = |engine: &mut V8Engine| {
+        engine
+            .dom_mut()
+            .read(|cx| (cx.page(page_a.0).is_some(), cx.page(page_b.0).is_some()))
+    };
+    assert_eq!(open(&mut engine), (true, true));
     engine.close_page(page_a);
+    assert_eq!(open(&mut engine), (false, true));
     engine.close_page(page_b);
+    assert_eq!(open(&mut engine), (false, false));
 }
 
 #[test]

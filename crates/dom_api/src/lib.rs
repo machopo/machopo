@@ -152,7 +152,7 @@ pub use declare::{
     Interface, InterfaceDesc, Member, MemberKind, Named, Param, TypeDesc, overload_interfaces,
     resolve_overload,
 };
-pub use document::{document_title, set_page_visible};
+pub use document::{document_title, page_visibility_changed};
 pub use document_loader::DocumentLoader;
 pub use dom_api_macros::declare;
 pub use engine::{
@@ -171,8 +171,9 @@ pub use fetch::{FetchedResponse, did_receive_response};
 pub use focus::{
     AdvanceOutcome, advance_focus_from_child, advance_focus_from_parent,
     flush_autofocus_candidates, focus_fixup, init_focused_frame_elsewhere,
-    init_focused_frame_local, init_focused_frame_remote, set_focused_frame_elsewhere,
-    set_focused_frame_local, set_focused_frame_remote, set_initial_focus, set_page_focused,
+    init_focused_frame_local, init_focused_frame_remote, page_focus_changed,
+    set_focused_frame_elsewhere, set_focused_frame_local, set_focused_frame_remote,
+    set_initial_focus, set_page_focused,
 };
 pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,

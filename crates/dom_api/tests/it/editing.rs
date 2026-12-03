@@ -48,6 +48,11 @@ fn editing_page() -> Page {
     dom.mutate(|cx| {
         cx.set_attribute(other.get(cx.gc), "tabindex", "0");
         let window = cx.create_window(document.get(cx.gc));
+        // The window's page: a document of none has no focus.
+        if cx.document_page(cx.window_document(window)).is_none() {
+            let page = cx.create_page(None, false, false);
+            cx.set_document_page(cx.window_document(window), Some(page));
+        }
         cx.set_page_focused(window, true);
     });
     let ids: Vec<NodeId> = nodes.iter().map(|node| id(&dom, node)).collect();

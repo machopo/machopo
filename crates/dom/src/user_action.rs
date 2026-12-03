@@ -96,15 +96,24 @@ impl<'gc> Cx<'_, 'gc> {
         self.move_focus_chain(old, element, matching, visible);
     }
 
-    /// `window`'s page took or lost the system's focus: its document's
-    /// focus states follow (no events: the API's).
+    /// `window`'s page took or lost the system's focus: the page knows,
+    /// and `window`'s document's focus states follow (no events: the
+    /// API's). The page's other documents' are the caller's
+    /// (`page_focus_changed` for each). Nothing for a window of no page.
     pub fn set_page_focused(&self, window: Gc<'gc, crate::Window>, focused: bool) {
+        let Some(page) = self.document_page(self.window_document(window)) else {
+            return;
+        };
         // The same as it was: the focused element's states stay as they
         // are (shown or not).
-        if self.page_focused(window) == focused {
-            return;
+        if self.set_page_is_focused(page, focused) {
+            self.page_focus_changed(window, focused);
         }
-        self.set_window_page_focused(window, focused);
+    }
+
+    /// `window`'s page took or lost the system's focus (the page knows
+    /// already): its document's focus states follow.
+    pub fn page_focus_changed(&self, window: Gc<'gc, crate::Window>, focused: bool) {
         let document = self.window_document(window);
         if let Some(element) = self.focused_element(document) {
             let visible = element.flags.get() & FOCUS_VISIBLE != 0 || self.focus_visible(window);

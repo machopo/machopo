@@ -824,24 +824,33 @@ pub(crate) fn focus_related_target<'gc>(
 
 /// The page took or lost the system's focus (the browser's `SetFocus`,
 /// Blink's `FocusController::SetFocused`), `window` its top-level frame's:
-/// every window of its frame tree knows, and the focused frame's focused
-/// element and window get `blur` and `focusout`, or `focus` and `focusin`
-/// (the window's first when taking it, last when losing it), and the
-/// focus states follow.
+/// the page knows, and `window`'s frame tree follows
+/// (`page_focus_changed`). Nothing if it was already so, or for a window
+/// of no page. A page with more than one frame tree here (local roots)
+/// changes the page itself and tells each tree.
 pub fn set_page_focused<H: ScriptHost>(host: &mut H, window: &Persistent<Window>, focused: bool) {
+    let changed = host.mutate(|cx| {
+        cx.document_page(cx.window_document(window.get(cx.gc)))
+            .is_some_and(|page| cx.set_page_is_focused(page, focused))
+    });
+    if changed {
+        page_focus_changed(host, window, focused);
+    }
+}
+
+/// `window`'s (a top-level frame's) page took or lost the system's focus
+/// (the page knows already): the focus states of its frame tree's
+/// documents follow, and the focused frame's focused element and window
+/// get `blur` and `focusout`, or `focus` and `focusin` (the window's first
+/// when taking it, last when losing it).
+pub fn page_focus_changed<H: ScriptHost>(host: &mut H, window: &Persistent<Window>, focused: bool) {
     let frame = host.mutate(|cx| {
         let top = cx.window_document(window.get(cx.gc));
-        if cx
-            .window_of(top)
-            .is_none_or(|window| cx.page_focused(window) == focused)
-        {
-            return None;
-        }
-        // Every window of the frame tree's: what their focus events and
-        // states go by.
+        // Every document of the frame tree's: what their focus states go
+        // by.
         for document in crate::documents_in_tree_order(cx, top) {
             if let Some(window) = cx.window_of(document) {
-                cx.set_page_focused(window, focused);
+                cx.page_focus_changed(window, focused);
             }
         }
         let FocusedFrameState::Local(frame) = cx.focused_frame_state(top) else {

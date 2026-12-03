@@ -171,7 +171,7 @@ impl V8Engine {
                 .unwrap::<Window>(cx.gc, global)
                 .expect("a realm's window");
             let document = cx.create_document(true);
-            cx.set_document_page(document, page.0);
+            cx.set_document_page(document, cx.page(page.0));
             cx.set_document_url(document, url);
             cx.reuse_window(window, document);
             cx.set_window_time_origin(window, time_origin);
@@ -243,7 +243,7 @@ impl V8Engine {
                 .unwrap::<Window>(cx.gc, global)
                 .expect("a realm's window");
             let document = cx.create_document(true);
-            cx.set_document_page(document, page.0);
+            cx.set_document_page(document, cx.page(page.0));
             cx.set_document_url(document, url);
             cx.reuse_window(window, document);
             cx.set_window_time_origin(window, time_origin);
@@ -481,19 +481,14 @@ impl ScriptEngine for V8Engine {
     }
 
     fn create_page(&mut self) -> PageId {
-        let state = self.state();
-        let page = state.frames.create_page();
-        crate::frames::tell_page_group(state, page);
-        page
+        self.dom_mut()
+            .mutate(|cx| PageId(cx.page_id(cx.create_page(None, false, false))))
     }
 
     fn close_page(&mut self, page: PageId) {
         let state = self.state();
         state.frames.close_page(page);
-        state.dom.read(|cx| {
-            cx.remove_page_session_history(page.0);
-            cx.remove_page_group(page.0);
-        });
+        state.dom.read(|cx| cx.close_page(page.0));
     }
 
     fn create_local_root(
@@ -1679,12 +1674,17 @@ impl ScriptEngine for V8Engine {
     }
 
     fn set_page_focused(&mut self, page: PageId, focused: bool) {
+        // The page knows once; each of its frame trees here follows.
         let roots = {
-            let frames = &mut self.state().frames;
-            if let Some(page_data) = frames.page_mut(page) {
-                page_data.focused = focused;
+            let state = self.state();
+            let changed = state.dom.read(|cx| {
+                cx.page(page.0)
+                    .is_some_and(|known| cx.set_page_is_focused(known, focused))
+            });
+            if !changed {
+                return;
             }
-            frames.local_roots_of_page(page)
+            state.frames.local_roots_of_page(page)
         };
         let mut any = false;
         for root in roots {
@@ -1704,12 +1704,17 @@ impl ScriptEngine for V8Engine {
     }
 
     fn set_page_visible(&mut self, page: PageId, visible: bool) {
+        // The page knows once; each of its frame trees here follows.
         let roots = {
-            let frames = &mut self.state().frames;
-            if let Some(page_data) = frames.page_mut(page) {
-                page_data.hidden = !visible;
+            let state = self.state();
+            let changed = state.dom.read(|cx| {
+                cx.page(page.0)
+                    .is_some_and(|known| cx.set_page_is_hidden(known, !visible))
+            });
+            if !changed {
+                return;
             }
-            frames.local_roots_of_page(page)
+            state.frames.local_roots_of_page(page)
         };
         let mut any = false;
         for root in roots {
@@ -1719,7 +1724,11 @@ impl ScriptEngine for V8Engine {
             any = true;
             self.in_context(&context, |scope| {
                 let mut scope = state::scope(scope).expect("the engine's DOM");
-                dom_api::set_page_visible(&mut Host { scope: &mut scope }, &document, visible);
+                dom_api::page_visibility_changed(
+                    &mut Host { scope: &mut scope },
+                    &document,
+                    visible,
+                );
                 state::report(&mut scope);
             });
         }
@@ -1825,8 +1834,11 @@ impl ScriptEngine for V8Engine {
     }
 
     fn set_session_history(&mut self, page: PageId, history: dom::SessionHistory) {
-        self.dom_mut()
-            .read(|cx| cx.set_session_history_of(page.0, history));
+        self.dom_mut().read(|cx| {
+            if let Some(page) = cx.page(page.0) {
+                cx.set_page_session_history(page, history);
+            }
+        });
     }
 
     fn traverse_within_document(
@@ -2505,19 +2517,9 @@ impl V8Engine {
             return Some(document);
         }
         let web_tests = self.settings.web_tests;
-        let (
-            is_root,
-            local_root,
-            page,
-            token,
-            devtools_token,
-            context_group,
-            page_focused,
-            page_hidden,
-        ) = {
+        let (is_root, local_root, page, token, devtools_token, context_group) = {
             let frames = &self.state().frames;
             if let Some(root_data) = frames.local_root_data(frame) {
-                let page_data = frames.page(root_data.page);
                 (
                     true,
                     root_data.id,
@@ -2525,13 +2527,10 @@ impl V8Engine {
                     root_data.local_token,
                     root_data.devtools_token,
                     root_data.context_group,
-                    page_data.is_some_and(|p| p.focused),
-                    page_data.is_some_and(|p| p.hidden),
                 )
             } else {
                 let existing = frames.get(frame)?;
                 let root_data = frames.local_root_data(existing.local_root)?;
-                let page_data = frames.page(existing.page);
                 (
                     false,
                     existing.local_root,
@@ -2539,8 +2538,6 @@ impl V8Engine {
                     existing.token,
                     existing.devtools_token,
                     root_data.context_group,
-                    page_data.is_some_and(|p| p.focused),
-                    page_data.is_some_and(|p| p.hidden),
                 )
             }
         };
@@ -2648,10 +2645,8 @@ impl V8Engine {
                     .unwrap::<Window>(cx.gc, global)
                     .expect("a realm's window");
                 cx.set_window_time_origin(window, time_origin);
-                cx.set_page_focused(window, page_focused);
-                cx.set_page_hidden(window, page_hidden);
                 let document = cx.window_document(window);
-                cx.set_document_page(document, page.0);
+                cx.set_document_page(document, cx.page(page.0));
                 cx.set_ready_state(document, dom::DocumentReadyState::Loading);
                 if let Some((_, Some(owner))) = &place {
                     let owner_ref = owner.get(cx.gc);

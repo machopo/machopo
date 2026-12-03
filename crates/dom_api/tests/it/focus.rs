@@ -51,6 +51,11 @@ fn focus_page(focused: bool) -> Page {
         cx.set_attribute(b.get(cx.gc), "tabindex", "-1");
         cx.set_attribute(link.get(cx.gc), "href", "#");
         let window = cx.create_window(document.get(cx.gc));
+        // The window's page: a document of none has no focus.
+        if cx.document_page(cx.window_document(window)).is_none() {
+            let page = cx.create_page(None, false, false);
+            cx.set_document_page(cx.window_document(window), Some(page));
+        }
         cx.set_page_focused(window, focused);
         (
             elise::Persistent::new(cx.gc, window),
@@ -867,6 +872,11 @@ fn tab_goes_through_form_controls() {
         cx.set_attribute(hidden.get(cx.gc), "type", "hidden");
         cx.set_attribute(button.get(cx.gc), "disabled", "");
         let window = cx.create_window(document.get(cx.gc));
+        // The window's page: a document of none has no focus.
+        if cx.document_page(cx.window_document(window)).is_none() {
+            let page = cx.create_page(None, false, false);
+            cx.set_document_page(cx.window_document(window), Some(page));
+        }
         cx.set_page_focused(window, true);
     });
     let ids: Vec<NodeId> = nodes.iter().map(|node| id(&dom, node)).collect();
@@ -903,6 +913,11 @@ fn the_mouse_focuses_a_text_control_through_its_tree() {
     };
     let editor = dom.mutate(|cx| {
         let window = cx.create_window(document.get(cx.gc));
+        // The window's page: a document of none has no focus.
+        if cx.document_page(cx.window_document(window)).is_none() {
+            let page = cx.create_page(None, false, false);
+            cx.set_document_page(cx.window_document(window), Some(page));
+        }
         cx.set_page_focused(window, true);
         let field = field.get(cx.gc);
         cx.ensure_shadow_tree(field);
@@ -945,6 +960,9 @@ fn frame_page(page: &mut Page) -> [Rc<NodeRoot>; 4] {
     let (child, c, d, window) = page.dom.mutate(|cx| {
         let child = cx.create_document(true);
         let window = cx.create_window(child);
+        // The child's document is of its parent's page.
+        let parent = cx.document_of(iframe.get(cx.gc));
+        cx.set_document_page(child, cx.document_page(parent));
         cx.set_page_focused(window, true);
         let html = cx.create_element(child, dom::QualName::html("html"));
         cx.append_child(child, html).unwrap();

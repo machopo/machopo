@@ -16,19 +16,6 @@ use elise::Persistent;
 use crate::state::Scope;
 use crate::window::create_window_realm;
 
-/// Page-level state shared across all local roots belonging to one page
-/// (Blink's `blink::Page`).
-pub(crate) struct PageData {
-    pub(crate) id: PageId,
-    /// Pages in the same browsing context group that may find each other by
-    /// name (HTML's related browsing contexts; Blink's `Page::RelatedPages`).
-    pub(crate) related: u64,
-    /// Whether the page has system focus (each new window starts with it).
-    pub(crate) focused: bool,
-    /// Whether the page is hidden (`visibilityState`: each new window starts with it).
-    pub(crate) hidden: bool,
-}
-
 /// Local-root / widget-level state (Blink's `WebFrameWidgetImpl` + local root
 /// `LocalFrameView`).
 pub(crate) struct LocalRootData {
@@ -180,13 +167,9 @@ impl RemoteFrame {
 pub(crate) struct Frames {
     frames: Vec<Frame>,
     remote_frames: Vec<RemoteFrame>,
-    pages: Vec<PageData>,
     local_roots: Vec<LocalRootData>,
-    page_ids: SequenceNumber<u64>,
     frame_ids: SequenceNumber<u64>,
     context_groups: SequenceNumber<i32>,
-    /// Numbers groups of related pages (`PageData::related`).
-    related_groups: SequenceNumber<u64>,
     /// The opaque origins made, numbered.
     opaque: u64,
 }
@@ -196,87 +179,29 @@ impl Frames {
         Self {
             frames: Vec::new(),
             remote_frames: Vec::new(),
-            pages: Vec::new(),
             local_roots: Vec::new(),
-            page_ids: SequenceNumber::starting_at(1),
             frame_ids: SequenceNumber::starting_at(1),
             context_groups: SequenceNumber::starting_at(1),
-            related_groups: SequenceNumber::starting_at(1),
             opaque: 0,
         }
     }
 
-    pub(crate) fn create_page(&mut self) -> PageId {
-        let id = PageId(self.page_ids.get_next());
-        let related = self.related_groups.get_next();
-        self.pages.push(PageData {
-            id,
-            related,
-            focused: false,
-            hidden: false,
-        });
-        id
-    }
-
-    /// Creates a page opened by script in `opener_frame`, joining the opener's
-    /// related-page group (`Blink`'s `Page::RelatedPages`).
-    pub(crate) fn create_opened_page(
-        &mut self,
-        opener_frame: FrameId,
-        focused: bool,
-        hidden: bool,
-    ) -> PageId {
-        let related = self
-            .page_of(opener_frame)
-            .and_then(|page| self.page(page))
-            .map(|page| page.related)
-            .unwrap_or_else(|| self.related_groups.get_next());
-        let id = PageId(self.page_ids.get_next());
-        self.pages.push(PageData {
-            id,
-            related,
-            focused,
-            hidden,
-        });
-        id
-    }
-
-    /// Top-level documents of pages related to the page showing `document`
-    /// (`PageData::related`), excluding `document`'s own page, in creation
-    /// order.
-    pub(crate) fn related_top_documents(&self, document: NodeId) -> Vec<NodeRoot> {
-        let Some(page_id) = self
-            .of_document(document)
-            .and_then(|frame| self.page_of(frame.id))
-        else {
-            return Vec::new();
-        };
-        let Some(related) = self.page(page_id).map(|page| page.related) else {
-            return Vec::new();
-        };
-        self.pages
+    /// The documents of the main frames here of `pages`, in that order.
+    pub(crate) fn main_documents_of(&self, pages: &[PageId]) -> Vec<NodeRoot> {
+        pages
             .iter()
-            .filter(|other| other.related == related && other.id != page_id)
-            .flat_map(|other| {
+            .flat_map(|&page| {
                 self.local_roots
                     .iter()
-                    .filter(move |root| root.page == other.id && root.is_main_frame)
+                    .filter(move |root| root.page == page && root.is_main_frame)
                     .filter_map(|root| Some(self.get(root.id)?.document.clone()))
             })
             .collect()
     }
 
+    /// `page` closed: its proxies go (its local roots went before).
     pub(crate) fn close_page(&mut self, page: PageId) {
-        self.pages.retain(|p| p.id != page);
         self.remote_frames.retain(|rf| rf.page != page);
-    }
-
-    pub(crate) fn page(&self, page: PageId) -> Option<&PageData> {
-        self.pages.iter().find(|p| p.id == page)
-    }
-
-    pub(crate) fn page_mut(&mut self, page: PageId) -> Option<&mut PageData> {
-        self.pages.iter_mut().find(|p| p.id == page)
     }
 
     pub(crate) fn create_local_root(
@@ -994,17 +919,13 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
         &parent_document,
     );
     let (state, _) = scope.state_mut();
-    // The page's system focus, visibility, and page id, inherited from its
-    // parent / page.
+    // Its page (whose focus and visibility are its window's) is its
+    // parent's.
     state.dom.mutate(|cx| {
         let doc = document.get(cx.gc);
-        cx.set_document_page(doc, page.0);
+        cx.set_document_page(doc, cx.page(page.0));
         let window = cx.window_of(doc).expect("a realm's window");
         let parent_doc = cx.document_of(owner.get(cx.gc));
-        let parent = cx.window_of(parent_doc);
-        let focused = parent.is_some_and(|parent| cx.page_focused(parent));
-        cx.set_page_focused(window, focused);
-        cx.set_page_hidden(window, parent.is_some_and(|parent| cx.page_hidden(parent)));
         cx.set_initial_about_blank(doc);
         if !opaque {
             cx.set_origin_source(doc, parent_doc);
@@ -1049,24 +970,31 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
     Some(document)
 }
 
-/// The DOM told `page`'s browsing context group (its related pages',
-/// `PageData::related`): its windows' agent clusters are of it.
-pub(crate) fn tell_page_group(state: &crate::state::State, page: PageId) {
-    if let Some(data) = state.frames.page(page) {
-        let group = data.related;
-        state.dom.read(|cx| cx.set_page_group(page.0, group));
-    }
-}
-
-/// Top-level documents of pages related to `document`'s
-/// (`Frames::related_top_documents`).
+/// Top-level documents of the pages related to `document`'s (those of its
+/// browsing context group; Blink's `Page::RelatedPages`), its own page's
+/// not among them, in the order the pages were made.
 pub(crate) fn related_top_documents(
     scope: &mut Scope<'_, '_, '_>,
     document: &NodeRoot,
 ) -> Vec<NodeRoot> {
     let (state, _) = scope.state();
-    let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
-    state.frames.related_top_documents(id)
+    let related: Vec<PageId> = state.dom.read(|cx| {
+        let Some(page) = cx.document_page(document.get(cx.gc)) else {
+            return Vec::new();
+        };
+        // A closed page has no related pages.
+        if cx.page(cx.page_id(page)).is_none() {
+            return Vec::new();
+        }
+        cx.pages()
+            .into_iter()
+            .filter(|&other| {
+                cx.page_group(other) == cx.page_group(page) && cx.page_id(other) != cx.page_id(page)
+            })
+            .map(|other| PageId(cx.page_id(other)))
+            .collect()
+    });
+    state.frames.main_documents_of(&related)
 }
 
 /// The windows of the main frames that are proxies here
@@ -1145,10 +1073,13 @@ pub(crate) fn open_window(
     } = *page;
     let (page_id, root, context_group) = {
         let (state, _) = scope.state_mut();
-        let page_id = state
-            .frames
-            .create_opened_page(opener_frame, focused, hidden);
-        tell_page_group(state, page_id);
+        // Of its opener's browsing context group (Blink's
+        // `Page::RelatedPages`).
+        let opener_page = state.frames.page_of(opener_frame);
+        let page_id = state.dom.mutate(|cx| {
+            let related = opener_page.and_then(|page| cx.page(page.0));
+            PageId(cx.page_id(cx.create_page(related, focused, hidden)))
+        });
         let root = state
             .frames
             .create_local_root(page_id, local_token, devtools_token);
@@ -1232,10 +1163,8 @@ pub(crate) fn open_window(
     let (state, _) = scope.state_mut();
     state.dom.mutate(|cx| {
         let doc = document.get(cx.gc);
-        cx.set_document_page(doc, page_id.0);
+        cx.set_document_page(doc, cx.page(page_id.0));
         let window = cx.window_of(doc).expect("a realm's window");
-        cx.set_page_focused(window, focused);
-        cx.set_page_hidden(window, hidden);
         cx.set_initial_about_blank(doc);
         let opener_doc = opener.get(cx.gc);
         cx.set_origin_source(doc, opener_doc);
@@ -2584,12 +2513,9 @@ pub(crate) fn swap_remote_to_local(
     let (parent_doc_id, owner_id) = state.dom.mutate(|cx| {
         let doc = document.get(cx.gc);
         let owner_ref = owner.get(cx.gc);
-        cx.set_document_page(doc, page.0);
+        cx.set_document_page(doc, cx.page(page.0));
         let window = cx.window_of(doc).expect("a realm's window");
         let parent_doc = cx.document_of(owner_ref);
-        let parent_win = cx.window_of(parent_doc);
-        cx.set_page_focused(window, parent_win.is_some_and(|w| cx.page_focused(w)));
-        cx.set_page_hidden(window, parent_win.is_some_and(|w| cx.page_hidden(w)));
         cx.set_initial_about_blank(doc);
         if !opaque {
             cx.set_origin_source(doc, parent_doc);

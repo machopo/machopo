@@ -448,8 +448,8 @@ pub fn run_idle_callback(
     ran
 }
 
-/// The page took or lost the system's focus, at the window that is
-/// `context`'s global (`dom_api::set_page_focused`).
+/// The page took or lost the system's focus (it knows already), at the
+/// window that is `context`'s global (`dom_api::page_focus_changed`).
 pub fn set_page_focused(
     scope: &mut v8::PinScope<'_, '_>,
     context: v8::Local<'_, v8::Context>,
@@ -461,7 +461,7 @@ pub fn set_page_focused(
     let Some(window) = window_of(&mut scope, context) else {
         return;
     };
-    dom_api::set_page_focused(&mut Host { scope: &mut scope }, &window, focused);
+    dom_api::page_focus_changed(&mut Host { scope: &mut scope }, &window, focused);
     state::report(&mut scope);
 }
 

@@ -662,6 +662,23 @@ fn two_local_roots_share_one_wasm_engine_and_destroy_independently() {
     assert!(hidden_a);
     assert!(!hidden_b);
 
+    // And each page's own session history.
+    engine.set_session_history(
+        page_a,
+        dom::SessionHistory {
+            index: 2,
+            length: 5,
+        },
+    );
+    let (history_a, history_b) = engine.dom_mut().read(|cx| {
+        (
+            cx.document_session_history(doc_a.get(cx.gc)),
+            cx.document_session_history(doc_b.get(cx.gc)),
+        )
+    });
+    assert_eq!((history_a.index, history_a.length), (2, 5));
+    assert_eq!((history_b.index, history_b.length), (0, 1));
+
     // Both local roots run sleeping wasm scripts in the shared StoreSet.
     engine.run_wasm_script(
         root_a,

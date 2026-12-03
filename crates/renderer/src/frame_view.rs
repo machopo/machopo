@@ -5834,6 +5834,11 @@ mod tests {
         page.dom.mutate(|cx| {
             let doc = page.view.document().get(cx.gc);
             let win = cx.create_window(doc);
+            // The window's page: a document of none has no focus.
+            if cx.document_page(cx.window_document(win)).is_none() {
+                let page = cx.create_page(None, false, false);
+                cx.set_document_page(cx.window_document(win), Some(page));
+            }
             cx.set_page_focused(win, true);
             let ed = cx.node_by_id(ed_id).unwrap();
             let text = cx.first_child(ed).unwrap();

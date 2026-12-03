@@ -848,33 +848,27 @@ pub(crate) fn prerendering<'gc>(_: &ApiCx<'_, 'gc>, _: NodeRef<'gc>) -> Result<b
     Ok(false)
 }
 
-/// The page `top` (a top-level document) is in was hidden or shown (the
-/// browser's `WasHidden`, `WasShown`; Blink's `Page::SetVisibilityState`):
-/// every window of its frame tree takes the state, then each document, in
-/// tree order, runs HTML's "update the visibility state": `visibilitychange`
-/// (bubbling, not cancelable) fires at it. Nothing if it was already so.
+/// `top`'s (a top-level document's) page was hidden or shown (the
+/// browser's `WasHidden`, `WasShown`; Blink's `Page::SetVisibilityState`;
+/// the page has the state already, changed once for all its frame trees):
+/// each document of `top`'s frame tree, in tree order, runs HTML's "update
+/// the visibility state": `visibilitychange` (bubbling, not cancelable)
+/// fires at it.
 /// Before that, the windows' page visibility observers (Blink's
 /// `PageVisibilityObserver`s, as `Page::SetVisibilityState` tells them
 /// first): hidden, their wake locks are released; shown, their
 /// geolocations start the requests made while hidden.
-pub fn set_page_visible<H: crate::typed::ScriptHost>(
+pub fn page_visibility_changed<H: crate::typed::ScriptHost>(
     host: &mut H,
     top: &dom::NodeRoot,
     visible: bool,
 ) {
     let (documents, windows) = host.mutate(|cx| {
         let top = top.get(cx.gc);
-        if cx
-            .window_of(top)
-            .is_none_or(|window| cx.page_hidden(window) == !visible)
-        {
-            return (Vec::new(), Vec::new());
-        }
         let documents = crate::documents_in_tree_order(cx, top);
         let mut windows = Vec::new();
         for &document in &documents {
             if let Some(window) = cx.window_of(document) {
-                cx.set_page_hidden(window, !visible);
                 if visible {
                     crate::geolocation::page_shown(cx, window);
                 } else {
@@ -886,7 +880,7 @@ pub fn set_page_visible<H: crate::typed::ScriptHost>(
             documents
                 .into_iter()
                 .map(|document| cx.root(document))
-                .collect(),
+                .collect::<Vec<_>>(),
             windows,
         )
     });

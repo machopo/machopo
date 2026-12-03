@@ -84,6 +84,7 @@ mod mutation;
 pub mod names;
 mod navigator;
 mod numbers;
+mod page;
 mod performance;
 mod probe;
 mod range;
@@ -197,6 +198,7 @@ pub use message_pipe::{PortEnd, PortWaker};
 pub use mutation::{MutationKind, MutationObserver, MutationRecord, ObserveOptions};
 pub use navigator::{Navigator, Scheduling, UserActivation};
 pub use numbers::{number_to_string, parse_float};
+pub use page::Page;
 pub use performance::{
     NavigationMilestone, NavigationTiming, NavigationType, PerformanceData, PerformanceEntry,
     PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
@@ -420,8 +422,8 @@ pub struct DocumentData {
     current_script: Member<Node>,
     /// `DocumentReadyState` as a number.
     ready_state: Cell<u8>,
-    /// The engine's page identifier (`0` for standalone documents outside a page).
-    pub(crate) page_id: Cell<u64>,
+    /// The page it is of (`page`): none for one that no frame shows.
+    pub(crate) page: Member<page::Page>,
     /// Its tree's elements by id (`ids`).
     ids: External<ids::IdTableCell>,
     /// The elements at the bottom of its `:hover` and `:active` chains
@@ -912,11 +914,8 @@ struct Changes {
     /// `origin_document` ids whose `document.domain` was mutated since the
     /// engine last updated V8 security tokens (`Microtasks::DOMAINS`).
     domain_changes: RefCell<Vec<NodeId>>,
-    /// Each page's session history, keyed by `DocumentData::page_id` (`history`).
-    session_history: RefCell<rustc_hash::FxHashMap<u64, history::SessionHistory>>,
-    /// Each page's browsing context group, keyed as `session_history`
-    /// (`agent_cluster`).
-    page_groups: RefCell<rustc_hash::FxHashMap<u64, u64>>,
+    /// The open pages (`page`).
+    pages: page::Pages,
     /// Whether a form was seen, and the elements `form` attributes name
     /// forms by (`form`).
     forms: form::FormState,

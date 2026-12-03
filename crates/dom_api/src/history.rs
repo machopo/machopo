@@ -110,8 +110,8 @@ pub(crate) fn navigate<'gc>(
                 cx.queue_hash_change(window, current.as_str().into(), url.as_str().into());
             }
         }
-        if !replace {
-            cx.push_session_history_entry_of(cx.document_page(document));
+        if !replace && let Some(page) = cx.document_page(document) {
+            cx.push_page_session_history_entry(page);
         }
         cx.request_navigation(
             document,
@@ -302,7 +302,7 @@ pub(crate) fn window_history<'gc>(
 /// `length`: the session history's, as the host gave it.
 pub(crate) fn length<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, History>) -> Result<u32, ApiError> {
     let document = fully_active_document(cx, this)?;
-    Ok(cx.session_history_of(cx.document_page(document)).length)
+    Ok(cx.document_session_history(document).length)
 }
 
 /// `scrollRestoration`.
@@ -379,7 +379,7 @@ pub(crate) fn go<'gc>(
         cx.request_navigation(document, FrameNavigation::Reload);
         return Ok(());
     }
-    let session = cx.session_history_of(cx.document_page(document));
+    let session = cx.document_session_history(document);
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "a u32 and an i32 add up within an i64"
@@ -487,8 +487,8 @@ fn push_or_replace<'gc>(
     cx.set_document_url(document, new_url.as_str());
     cx.set_history_state(this, Some(data.to_vec()));
     let replace = replace || cx.is_initial_about_blank(document);
-    if !replace {
-        cx.push_session_history_entry_of(cx.document_page(document));
+    if !replace && let Some(page) = cx.document_page(document) {
+        cx.push_page_session_history_entry(page);
     }
     cx.request_navigation(
         document,
