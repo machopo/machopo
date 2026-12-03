@@ -1,7 +1,7 @@
 # RFC 0153：engine 共用的 frame 樹
 
 - 開始日期：2026-12-03
-- 狀態：📝 草稿
+- 狀態：👍 已接受：2026-12-03
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖軌道 D 的 **`E2`**。路線圖把它排在 `E1`（wasm 文件的子 frame）的草稿之後；`E1` 開始前要定的那一題（engine 每個 renderer 一個還是每個 frame 一個）已經由 [RFC 0136](../0136-multi-local-root-foundation/README.md) 的「已決定的事項」第 5 條定了、也上線了，所以這份先做，`E1` 之後另開一份（「理由和其他做法」的「順序」）。
@@ -10,7 +10,7 @@
 
 renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們之間 parent、owner 的關係）現在記在 `dom_js` 裡，和 V8 的程式寫在一起，`dom_wasm` 沒有對應。這份把它搬到兩個 engine 共用的地方，生命週期的操作（建子 frame、導覽、local 和 remote 互換、丟棄）只寫一份，engine 只留自己的那一段。JS 文件的行為不變。
 
-2026-12-03 的看法：做到底（下面的做法 B）。frame 是 `dom` 的 heap 上的 GC 物件，`<iframe>` 指向 frame（Blink 的 `HTMLFrameOwnerElement::content_frame_`），操作在 `dom_api`。動手之前先做一個不合併的原型，只回答一題：host 的物件留在 heap 外面時，借用寫不寫得順。寫不順就退回做法 A（表原樣搬到 `dom_api`，資料模型不變）。
+選了做到底的做法 B（「已決定的事項」）。frame 和 page 是 `dom` 的 heap 上的 GC 物件，`<iframe>` 指向 frame（Blink 的 `HTMLFrameOwnerElement::content_frame_`），操作在 `dom_api`。原型（2026-12-03，不合併）回答了動手前最不確定的一題：host 的物件留在 heap 外面時，借用寫得順，退回做法 A（表原樣搬到 `dom_api`，資料模型不變）的條件沒有碰到。
 
 ## 動機
 
@@ -56,18 +56,19 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 
 ## 詳細設計
 
-草稿：下面是 2026-12-03 的看法，原型做完才定。兩個做法的完整比較在 `details.md` 的「做法 A 和 B」。
+選了做法 B；它裡面還沒定的細節列在「待決定」，各階段開始前才定。兩個做法的完整比較在 `details.md` 的「做法 A 和 B」，原型的結果在那裡的「原型」。
 
 ### 做法 A：表搬到 `dom_api`，資料模型不變
 
 `Frames` 和它的四張表原樣搬到 `dom_api`，還是 heap 外面的 `Vec`、用 `FrameId` 查；V8 的欄位留在 `dom_js`。操作搬到 `dom_api`，拿 `ScriptHost` 而不是 V8 的 scope。`dom` 的 `content_document`、`RemoteWindow` 不動，三處記錄變成兩個 engine 共用的三處。
 
-### 做法 B：frame 是 `dom` 的 GC 物件（2026-12-03 的看法）
+### 做法 B：frame 是 `dom` 的 GC 物件（選了這個）
 
-- **frame 物件**（Blink 的 `Frame`、`LocalFrame`、`RemoteFrame`）：在 `dom` 的 heap 上。記著編號（`FrameId` 的數字）、token、page、parent、owner（那個 `<iframe>`）、children，local 的記著目前的 window，remote 的記著它的 `RemoteWindow` 和從 Browser 複製來的狀態。`<iframe>` 的 `content_document` 和 `remote_window` 兩個欄位換成一個指向 frame 的。
+- **frame 物件**（Blink 的 `Frame`、`LocalFrame`、`RemoteFrame`）：在 `dom` 的 heap 上，local 和 remote 是同一個型別（「已決定的事項」第 3 條）。記著編號（`FrameId` 的數字）、token、page、parent、owner（那個 `<iframe>`）、children，local 的記著目前的 window，remote 的記著它的 `RemoteWindow` 和從 Browser 複製來的狀態。`<iframe>` 的 `content_document` 和 `remote_window` 兩個欄位換成一個指向 frame 的。
+- **page 物件**（Blink 的 `Page`）：在 `dom` 的 heap 上，page 層級的狀態只在這裡（編號、focused、hidden、browsing context group、session history 的位置和長度），frame 指向它，文件經由 frame 找到它（「已決定的事項」第 4 條）。
 - **`RemoteWindow` 留下 window 的部分**：它現在同時是遠端的 window 和遠端 frame 在樹裡的位置；位置（parent、owner、children、是否在載入）搬到 frame 物件，它留下 script 看得到的那些（global proxy、`closed`、opener）。
 - **host 的物件留在 heap 外面**：`LoadSink`、`FrameClient`、`StorageHost`、`InputMonitor`、`DocumentLoader`、`EventHandler` 和 layout 留在 heap 外面，理由有四個，都不是做不到（`LocalExternal` 放得進 trait object），是放進去比較差：(1) 它們的方法拿 `&mut self`，heap 上的物件只借得到 `&`，要用 `Cell` 拿出來再放回去或 `RefCell`；(2) 呼叫時常常同時要 `&Dom`（`child_frame_created`），而要從 heap 拿到它們得先借 `Dom`；(3) 這些 trait 在 `dom_api`、用到 `protocol` 的型別，`dom` 不依賴這兩個 crate，放進 `dom` 的物件要先把 trait 搬下去；(4) 它們是每個 local root 一份，不是每個 frame 一份，而且抓著送訊息給 Browser 的通道和 DevTools 的 agent，該在 local root 銷毀時就放掉，不是等 GC。它們留在一張用 `FrameId` 查的小表（每個 local root 一筆，現在的 `LocalRootData` 去掉樹的部分），放在 `dom_api`，兩個 engine 共用。Blink 也把它們和 frame 分成不同的物件（`Frame::client_` 指向 `FrameClient`，local root 的 widget 從 `LocalFrame::GetWidgetForLocalRoot` 拿），但它的 `FrameClient` 自己也是 GC 物件、由 frame 的 `Member` 抓著；machopo 的不放進去（「先例」）。
-- **engine 的資料**：V8 的 context、module map、inspector 的 context group 留在 `dom_js`，用 `FrameId` 對回去。frame 物件上放不放一個 engine 的 edge 直接指過去，原型時定（「待決定」第 3 條）。
+- **engine 的資料**：V8 的 context、module map、inspector 的 context group 留在 `dom_js`，用 `FrameId` 對回去。frame 物件上放不放一個 engine 的 edge 直接指過去還沒定（「待決定」第 1 條）；原型沒有放。
 - **操作在 `dom_api`**：`create_child`、`navigate_child`、兩個 swap、discard、遠端 frame 的建和刪搬到 `crates/dom_api/src/frame.rs`（那裡已經有 `create_child_frame<H: ScriptHost>` 這一層，現在它只轉給 host 的 `create_child_window`）。host 的 hook 縮成 engine 專屬的那幾步。
 - **`ScriptEngine` 變小**：查樹的方法（`frame_parent`、`child_frames`、`local_root_of`、`page_of`、`frame_token`、`remote_frame_info`……）改成共用的實作，engine 不各寫一份。
 
@@ -76,13 +77,13 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 - **不改行為的回歸**：`cargo test --workspace`、`scripts/sanity.py`，和 CI 每天跑的 WPT、reftest、情境。每個階段 merge 前後比對 WPT 的結果沒有變。
 - **新的共用程式的單元測試**：frame 物件的樹（建、移除、互換之後 parent、children、owner 一致），在 `dom` 和 `dom_api`；這些現在只被 `dom_js` 的整合測試間接蓋到。新的測試跑 mutation test。
 - **`dom_wasm`**：遠端 frame 的每個訊息在 wasm 的 engine 上有測試（在遠端的 parent 底下的 local root 不是 main frame、複製的狀態有更新、互換和刪除之後樹是對的）。
-- **計數**：從文件找 frame 不再掃描整張表，用現有的 `frame_tree_walks_for_testing` 那一類計數守著（原型時看要不要加）。
+- **計數**：從文件找 frame 不再掃描整張表，用現有的 `frame_tree_walks_for_testing` 那一類計數守著（階段 1 時看要不要加）。
 - 只能靠審查的：操作搬家時 V8 那幾步的順序（inspector 的通知要在 realm 建好之前、security token 的繼承），逐個對照搬之前的程式。
 
 ### 分階段
 
-0. **原型**（不合併，放在這個資料夾）：只回答一題，見「待決定」第 1 條。
-1. **`dom` 的 frame 物件**：`<iframe>` 指向 frame，`content_document` 這類存取函式改走 frame；`dom_js` 的表還在，建和丟的時候兩邊一起做。
+0. **原型**（2026-12-03 做完，不合併，在 `prototype/`）：只回答一題，結果見「已決定的事項」第 2 條。
+1. **`dom` 的 page 物件和 frame 物件**，分兩段各自測試、各自 commit。1a：page 物件，重複的 page 狀態拿掉。1b：frame 物件，建的時候就指向 page；`<iframe>` 指向 frame，`content_document` 這類存取函式改走 frame；`dom_js` 的表還在，建和丟的時候兩邊一起做。
 2. **`dom_js` 的表縮成 engine 和 host 的資料**：樹的關係只從 frame 物件讀；`RemoteWindow` 的位置搬到 frame 物件。
 3. **操作搬到 `dom_api`**，V8 的部分留成 hook。
 4. **`dom_wasm` 改用**：遠端 frame 的空實作拿掉，`ScriptEngine` 查樹的方法改成共用。
@@ -125,23 +126,32 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 不照做的：
 
 - **engine 的資料在 engine 那一側**。Blink 的 frame 直接抓著 `WindowProxyManager`，它的 `core` 可以用 V8 的型別；machopo 的 `dom` 和 `dom_api` 不行（wasm 的文件用同一份）。
-- **client 在 heap 外面**。Blink 的 `FrameClient` 是 GC 物件，frame 用 `Member` 抓著；machopo 的 `FrameClient`、`LoadSink` 是 renderer 給的 trait object，留在 heap 外面（理由在「詳細設計」的做法 B；C++ 沒有借用的規則，Blink 從 frame 的指標直接呼叫 client 不成問題）。這是做法 B 最不確定的地方，原型要回答的就是它。
+- **client 在 heap 外面**。Blink 的 `FrameClient` 是 GC 物件，frame 用 `Member` 抓著；machopo 的 `FrameClient`、`LoadSink` 是 renderer 給的 trait object，留在 heap 外面（理由在「詳細設計」的做法 B；C++ 沒有借用的規則，Blink 從 frame 的指標直接呼叫 client 不成問題）。草稿原本把這裡當成做法 B 最不確定的地方；原型寫下來沒有問題，因為現在的程式已經是這個形狀（`details.md` 的「原型」）。
 - **process 的鎖裡 engine 的那一維**。`SiteInfo` 的說明寫：同一個 browsing context group 裡能互相 script 的兩份文件一定要是同一個 `SiteInfo`、在同一個 process，加的維度不能破壞這一點。machopo 的 engine 那一維會把同源的 JS 文件和 wasm 文件分開（「理由和其他做法」）。
 
 **Firefox**：frame 樹是 `BrowsingContext`，原始碼說它是「跨 process 複製的環境」、巢狀的 browsing context 的樹就是它的樹；它是 cycle collection 管的物件，記著 embedder 的元素（`mEmbedderElement`）和 children。frame 的元素（`nsFrameLoaderOwner`）抓著 `nsFrameLoader`，從那裡拿到 `BrowsingContext`。和這份一樣的是「樹不屬於 JS engine、元素指向樹的節點」；不一樣的是 Firefox 每個 process 都有整棵樹的複本，machopo 照 Chromium，別的 process 的 frame 是遠端 frame 的代理。
 
 ## 已決定的事項
 
-無（草稿）。前提「engine 每個 renderer 一個」是 [RFC 0136](../0136-multi-local-root-foundation/README.md) 的「已決定的事項」第 5 條，接受這份時在這裡記一條指過去。
+2026-12-03 確認：
+
+1. **engine 每個 renderer 一個**，不做每個 frame 一個。這是 [RFC 0136](../0136-multi-local-root-foundation/README.md) 的「已決定的事項」第 5 條定的、已經上線的行為，這份照著它；代價和不選的理由在「理由和其他做法」。
+2. **做法 B：frame 是 `dom` 的 GC 物件**，`<iframe>` 指向 frame，host 的物件留在 heap 外面，操作在 `dom_api`。不選 A（表原樣搬到 `dom_api`）：樹還是記在三處，而且之後要 B 得把搬過去的操作再改一次。原型（`details.md` 的「原型」）在 `create_child` 和 `swap_local_to_remote` 上寫得順，沒有用 `RefCell`、沒有新增「拿出來再放回去」，`dom_js`、`renderer`、`shell` 的測試在 heap 的樹和舊的表逐次對照之下全部通過。原型沒有涵蓋的（Browser 建的遠端 frame、`content_document` 改成從 frame 讀、hook 的切法、`dom_wasm`）是剩下的風險。
+3. **local 和 remote 的 frame 是一個型別、用一個旗標分**，互換時換一個物件：新的接手舊的在樹裡的位置（Blink 的 `Frame::Swap`）。先例是 `dom` 的 `Node`：節點在同一棵樹上，連結只寫一次，種類專屬的資料另外放。不選兩個型別（Blink 的 `LocalFrame`、`RemoteFrame`，`dom` 的 `DomWindow`）：Blink 靠繼承讓連結只寫一次，Rust 這邊每個連結要成對的欄位或 enum，而兩種 frame 專屬的只有一個欄位。不選互換時原地改狀態：還拿著舊 frame 的程式（互換途中跑的 unload handler）分不出它已經被換掉。
+4. **page 是 `dom` 的 GC 物件，page 層級的狀態一次收進去**：編號、focused、hidden、browsing context group、session history 的位置和長度。拿掉 `Window` 上各一份的 focused 和 hidden、`Dom` 裡用編號當 key 的兩張表（group、session history）、`dom_js` 的 page 記錄、文件上的 page 編號；frame 指向 page，文件經由 frame 找到 page（Blink 的 `Document::GetPage`）。留著的只有 page 編號到 page 物件的索引，因為 Browser 的訊息用編號指 page，它不放狀態。page 物件排在 frame 物件之前（階段 1a），frame 建的時候就指向它，同一個欄位不動兩次。不選這份不動 page：page 的表留在 `dom_js`，`dom_wasm` 還是得自己記一份。不選只把表搬到 `dom`、不選先做一部分：都要之後再改一次。
+5. **session history 的位置和長度放在 page 物件，刻意和 Chromium 不同**。Chromium 放在 `Page` 外面 embedder 那一層的 `WebViewImpl`，Blink 核心透過 client 問；machopo 沒有對應的一層，放在 heap 外面的 host 再繞一圈 client 換來的只有位置相同：這兩個數字每個 page 一份、script 同步讀、`pushState` 同步改。真正的 session history 和 Chromium 一樣在 Browser。
+6. **各一份 RFC，不開路線圖**：這份是 `E2`，wasm 文件的子 frame（`E1`）之後另一份。
+
+1a 開始前要先看的兩件事（不是決定，是第 4 條的前提）：不在任何 frame 裡的文件現在也有 page 編號，有沒有程式依賴它；page 已經沒有 frame 之後 session history 還有沒有被讀（有的話 page 物件要靠索引撐著）。第 4、5 條對 Chromium 的描述在 1a 開始前對著原始碼再確認一次，結果寫進 `details.md` 的對照表。
 
 ## 待決定
 
-1. **做法 A 還是 B**。用原型回答：frame 是 `dom` 的 GC 物件、host 的物件留在 heap 外面時，`create_child` 和 `swap_local_to_remote` 這兩個最複雜的操作，借用寫不寫得順。原型只改這兩條路，不求測試全過。退回 A 的條件：要靠 `RefCell`，或把 host 的物件先拿出來、呼叫完再放回去才寫得過，而且這種地方不只一兩處。
-2. **local 和 remote 的 frame 是一個型別的兩個狀態，還是兩個型別**；互換時 frame 物件是同一個還是換一個（Blink 是兩個型別、互換時換一個物件：新的 frame 接手舊的在樹裡的位置、opener 和 iframe 的 `content_frame_`，V8 的 global proxy 從舊 frame 的 `WindowProxyManager` 交給新的）。原型時定。
-3. **engine 的資料怎麼對回去**：`dom_js` 用 `FrameId` 查自己的表，還是 frame 物件上放一個 engine 的 edge（`Window` 和 `RemoteWindow` 的 wrapper 現在就是這樣）。取 context 在每次進 script 的路上，少一次查表有沒有差要量。
-4. **page 是不是 GC 物件**：`Window` 上現在各有一份 page 的 focused 和 hidden，page 變成物件就只有一份。
-5. **`FrameId` 到 frame 物件的索引**放在哪裡、怎麼跟著 frame 的建和丟更新。
-6. **`ScriptEngine` 哪些方法改成共用的實作**：階段 4 開始前列出來。
+各階段開始前逐條列選項再定；原則是要改就一次改到底，不留兩份並存。
+
+1. **engine 的資料怎麼對回去**：`dom_js` 用 `FrameId` 查自己的表，還是 frame 物件上放一個 engine 的 edge（`Window` 和 `RemoteWindow` 的 wrapper 現在就是這樣）。原型用編號查，不需要 edge。取 context 在每次進 script 的路上，少一次查表有沒有差要量。
+2. **`FrameId` 到 frame 物件的索引**放在哪裡、怎麼跟著 frame 的建和丟更新。原型放在 engine 的表（每筆記錄一個 `Persistent`）。
+3. **誰把 frame 從樹上拿掉**：明確的 detach 由哪些操作呼叫、依什麼順序（`details.md` 的「原型」碰到的第 1 件事）。階段 1b 開始前定。
+4. **`ScriptEngine` 哪些方法改成共用的實作**：階段 4 開始前列出來。
 
 ## 之後的可能
 

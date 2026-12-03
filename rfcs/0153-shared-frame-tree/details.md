@@ -39,7 +39,7 @@
 | `swap_local_to_remote`、`swap_remote_to_local` | 260 | global proxy 的身分交接 |
 | opener 的搬移（`retarget_openers`、`set_frame_opener`、`clear_openers_to`） | 150 | 沒有逐行算 |
 
-合計約 1300 行。「V8 專屬的大約三成」是從 `create_child` 讀出來的，其他的沒有逐個算；原型會給 `create_child` 和 `swap_local_to_remote` 兩個的實際比例。
+合計約 1300 行。V8 專屬的行數逐行數過的只有兩個（2026-12-03，不算空行和註解）：`create_child` 166 行裡 42 行，約四分之一（security token 15 行、inspector 的通知和它要的 parent 文件 14 行、取 stack 7 行，其餘是建 realm 和拿它的文件）；`swap_local_to_remote` 90 行裡 9 行，約一成。其他的沒有算。
 
 ### `dom_wasm` 沒有實作的方法
 
@@ -78,10 +78,10 @@ Browser 對主 frame 和子 frame 都算 `ScriptEngineKind`（`crates/browser/sr
 | 從文件找 frame | 線性掃描，或另外加索引 | 一個指標 |
 | 擁有權 | 不變：engine 擁有表，表用 `NodeRoot` 抓著文件 | 換一套：heap 擁有 frame，engine 抓著 main frame |
 | 讀 frame | 直接借 | 在 `Dom` 的 `read`、`mutate` 裡 |
-| 風險 | 低 | host 的物件和 heap 的借用切不切得乾淨沒有驗證 |
+| 風險 | 低 | host 的物件留在 heap 外面的借用，原型在兩個操作上寫得順（「原型」）；遠端那一半的樹、hook 的切法、`dom_wasm` 沒有試 |
 | 之後要 B | 操作要照新的資料模型再改一次 | — |
 
-效能：frame 的數量是個位數到幾十，兩個做法的記憶體都可以不計。差別在進 script 的路上取 context 要查幾次（「待決定」第 3 條），和從文件找 frame（現在每次線性掃描）；都沒有量過。
+效能：frame 的數量是個位數到幾十，兩個做法的記憶體都可以不計。差別在進 script 的路上取 context 要查幾次（`README.md`「待決定」第 1 條），和從文件找 frame（現在每次線性掃描）；都沒有量過。
 
 B 用得到的現有機制：
 
@@ -139,11 +139,48 @@ B 用得到的現有機制：
 
 沒讀到的：`nsFrameLoader` 的 `.cpp`（`GetBrowsingContext` 怎麼拿）。
 
-## 原型要回答的
+## 原型
 
-一題：frame 是 `dom` 的 GC 物件、`LoadSink` 和 `FrameClient` 這些 host 的物件留在 heap 外面時，`create_child` 和 `swap_local_to_remote` 借用寫不寫得順。
+2026-12-03 做的，程式在 `prototype/prototype.patch`（不合併）。
 
-- 為什麼是這兩個：`create_child` 一路上交錯讀 `Dom`、呼叫 `FrameClient`（它要借 `Dom`）、通知 layout、建 realm；`swap_local_to_remote` 同時動 local 的 frame、遠端的 frame、iframe 和 global proxy。這兩個寫得順，其他的操作是它們的子集。
-- 範圍：只改這兩條路，`dom_js` 其他地方照舊用舊的表；不求測試全過，不合併。
-- 順便記下：這兩個操作裡 V8 專屬的行數（修正上面「大約三成」的估計），和 README「待決定」第 2、3 條在原型裡用了哪一種、順不順。
-- 退回做法 A 的條件：要靠 `RefCell`，或把 host 的物件先拿出來、呼叫完再放回去才寫得過，而且不只一兩處。
+### 題目
+
+frame 是 `dom` 的 GC 物件、`LoadSink` 和 `FrameClient` 這些 host 的物件留在 heap 外面時，`create_child` 和 `swap_local_to_remote` 借用寫不寫得順。選這兩個是因為 `create_child` 一路上交錯讀 `Dom`、呼叫 `FrameClient`（它要借 `Dom`）、通知 layout、建 realm；`swap_local_to_remote` 同時動 local 的 frame、遠端的 frame、iframe 和 global proxy。退回做法 A 的條件：要靠 `RefCell`，或把 host 的物件先拿出來、呼叫完再放回去才寫得過，而且不只一兩處。
+
+### 做了什麼
+
+- `dom` 加一個 GC 物件 `Frame`：編號、token、page、local root、是不是遠端、parent、兄弟、第一個和最後一個 child、owner（那個 `<iframe>`）、文件或 `RemoteWindow`。`<iframe>` 的資料多一個指向 frame 的欄位，文件的資料多一個指回 frame 的。`swap_frame` 照 Blink 的 `Frame::Swap`：另一個物件接手舊的在樹裡的位置。
+- `dom_js` 每個 local frame 的記錄多一個指向 frame 物件的 `Persistent`，在 `Frames::set`（六個呼叫的地方）建、連到 parent 底下、或在導覽時換文件。
+- `create_child` 的 parent、local root、page、parent 的兩個 token 改從 heap 讀（iframe 的文件 → frame）；context group、client、layout 照舊用編號從表裡拿。
+- `swap_local_to_remote` 的 parent、owner、local root、page、要丟的那些 frame（它和它底下的）改從 heap 讀；遠端的 frame 是新的物件，`swap_frame` 接手位置。
+- 兩個操作各加了 `assert!`，每次執行拿 heap 讀到的和舊的表對照。
+
+### 結果
+
+**寫得順，退回 A 的條件一個都沒碰到。**
+
+- 沒有用 `RefCell`，沒有新增「拿出來再放回去」。兩個操作各有一處 `layouts.lend_root`／`restore_root`（layout 的），是原本就有的。
+- 原因是現在的程式已經是這個形狀：`dom_js` 的 `State` 裡 `dom`（heap）、`frames`（表）、`layouts` 是並排的欄位，host 的物件本來就在 heap 外面、本來就拿 `&state.dom` 當參數呼叫。樹搬進 heap 只是把 `state.frames.get(id)` 的幾個欄位換成 `state.dom.read` 裡讀，沒有產生新的借用關係。草稿把這一點列成最不確定的地方，估得太重。
+- 測試：`dom_js` 的整合測試、`renderer` 和 `shell` 的測試在對照的 `assert!` 開著時全部通過（`shell` 的包含真的走跨 process 互換的 `site_per_process`）。
+- 多出來的程式：`create_child` 的 `Dom::read` 從 7 個變 8 個；`swap_local_to_remote` 從沒有變 2 個。從 heap 一次讀出五六個值要用 tuple 帶出 closure，之後可以用一個小的結構包起來。
+
+原型裡用的、對 `README.md`「待決定」幾條的參考：
+
+- **local 和 remote 的型別**（後來定了，`README.md`「已決定的事項」第 3 條）：一個型別、一個「是不是遠端」的旗標，互換時換一個物件（Blink 的做法）。兩種都寫得出來；換一個物件讓「舊的 frame 已經不在樹上」可以直接問物件。
+- **engine 的資料怎麼對回去**：engine 的資料用編號查（frame 物件記著編號，engine 的表用它找 context）；frame 物件上沒有放 engine 的 edge，也不需要。
+- **編號到 frame 物件的索引**：編號到 frame 物件的索引就是 engine 的表（每筆記錄一個 `Persistent`）；token 到編號照舊。
+
+寫的時候碰到、正式做時要定的三件事：
+
+1. **誰把 frame 從樹上拿掉**。原型讓 `set_content_document(owner, None)` 順便 detach iframe 的 local frame，結果 `swap_local_to_remote` 得先換好 frame、再丟文件，而且遠端的 frame 要在它的 `RemoteWindow` 建好之前就知道自己是遠端的（所以加了旗標）。正式做時 `content_document` 是從 frame 讀的，這個順序的問題跟著消失；detach 該由操作明確呼叫（Blink 的 `Frame::Detach`），不藏在別的函式裡。
+2. **local root 的 token 現在有兩份**：`LocalRootData` 的和 `Frame` 記錄的，查的時候前者優先。frame 物件只記一份。
+3. **其他五個建 local frame 的地方也要同步**（local root 的兩個、`open_window`、`swap_remote_to_local`、local root 換文件）：原型在 `Frames::set` 一處處理，夠用；`swap_remote_to_local` 只在遠端那個是原型自己換出去的時候才接手位置。
+
+### 沒有涵蓋的
+
+- **Browser 建的遠端 frame 沒有 frame 物件**（`create_remote_frame`：祖先和兄弟的代理），`RemoteWindow` 的 parent、children 沒有搬。遠端那一半的樹怎麼併進來沒有試。
+- **`content_document` 還是獨立的欄位**，沒有改成從 frame 讀；所以「約 135 處大多不用動」沒有驗證。
+- **操作還在 `dom_js`**，沒有搬到 `dom_api`、也沒有切 hook：engine 的 hook 長什麼樣這個原型沒有回答。
+- **`dom_wasm` 沒有動**。
+- **沒有量效能**，沒有看 frame 物件什麼時候被回收。
+- 測試全過只表示這兩條路和舊的表一致；其他操作（`navigate_child`、discard、opener）搬的時候會不會碰到別的問題不知道。

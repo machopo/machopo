@@ -1,0 +1,760 @@
+diff --git a/crates/dom/src/frame.rs b/crates/dom/src/frame.rs
+index 7adc8f1d..c2e919cf 100644
+--- a/crates/dom/src/frame.rs
++++ b/crates/dom/src/frame.rs
+@@ -730,6 +730,14 @@ impl<'gc> Cx<'_, 'gc> {
+                 .is_none_or(|old| !Gc::ptr_eq(old, document))
+         });
+         data.content_document.set(self.gc, document);
++        // PROTOTYPE: its browsing context gone, its frame of this process
++        // leaves the tree (one of another process took its place before).
++        if document.is_none()
++            && let Some(frame) = data.content_frame.get(self.gc)
++            && !self.frame_is_remote(frame)
++        {
++            self.detach_frame(frame);
++        }
+         if let Some(document) = document {
+             data.remote_window.set(self.gc, None);
+             self.ensure_document_data(document)
+diff --git a/crates/dom/src/lib.rs b/crates/dom/src/lib.rs
+index 85746621..ab0361d7 100644
+--- a/crates/dom/src/lib.rs
++++ b/crates/dom/src/lib.rs
+@@ -65,6 +65,7 @@ mod flat;
+ mod form;
+ mod form_state;
+ mod frame;
++mod frame_tree;
+ mod geolocation;
+ mod headers;
+ mod history;
+@@ -204,6 +205,7 @@ pub use performance::{
+ };
+ pub use range::{BoundaryPoint, Range};
+ pub use reactions::{Callback, CallbackArgs, CeReactionsScope, Reaction, ReactionRef};
++pub use frame_tree::{Frame, NewFrame};
+ pub use remote_window::{ChildWindow, DomWindow, RemoteWindow, RemoteWindowParent};
+ pub use resize::{
+     BoxSize, ResizeObservationState, ResizeObserver, ResizeObserverBox, ResizeObserverEntry,
+@@ -487,6 +489,8 @@ pub struct DocumentData {
+     pub(crate) canvas_fonts: External<Cell<Option<Box<canvas::CanvasFontCache>>>>,
+     /// The `<iframe>` whose content document it is (`frame`).
+     pub(crate) frame_owner: Member<Node>,
++    /// PROTOTYPE: the frame that shows it (`frame_tree`).
++    pub(crate) frame: Member<frame_tree::Frame>,
+     /// The document it has its origin from, if not its URL or its iframe's
+     /// (`frame`'s `set_origin_source`).
+     pub(crate) origin_source: Member<Node>,
+diff --git a/crates/dom/src/style.rs b/crates/dom/src/style.rs
+index c8272b42..aeb70568 100644
+--- a/crates/dom/src/style.rs
++++ b/crates/dom/src/style.rs
+@@ -438,6 +438,8 @@ pub struct ElementData {
+     pub(crate) svg_class_name: Member<crate::SvgAnimatedString>,
+     /// An `<iframe>`'s content document (`frame`).
+     pub(crate) content_document: Member<Node>,
++    /// PROTOTYPE: an `<iframe>`'s frame, local or remote (`frame_tree`).
++    pub(crate) content_frame: Member<crate::frame_tree::Frame>,
+     /// An `<iframe>`'s browsing context's window, while its document is in
+     /// another process (`remote_window`; never with a `content_document`:
+     /// `contentDocument` is null, while attribute changes and removal still
+@@ -515,6 +517,7 @@ impl<'gc> Cx<'_, 'gc> {
+                 style_declaration: None,
+                 svg_class_name: None,
+                 content_document: None,
++                content_frame: None,
+                 remote_window: None,
+                 attr_nodes: None,
+                 attribute_map: None,
+diff --git a/crates/dom/src/window.rs b/crates/dom/src/window.rs
+index 774b41eb..79d55fc7 100644
+--- a/crates/dom/src/window.rs
++++ b/crates/dom/src/window.rs
+@@ -1749,6 +1749,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
+         auto_sizes_observer: None,
+         canvas_fonts: elise::External::new(Cell::new(None)),
+         frame_owner: None,
++        frame: None,
+         origin_source: None,
+         discarded: Cell::new(false),
+         sandbox_flags: Cell::new(0),
+diff --git a/crates/dom_js/src/engine.rs b/crates/dom_js/src/engine.rs
+index 18d40709..87b96fa6 100644
+--- a/crates/dom_js/src/engine.rs
++++ b/crates/dom_js/src/engine.rs
+@@ -184,7 +184,7 @@ impl V8Engine {
+             (cx.root(document), cx.node_id(document))
+         });
+         crate::window::set_realm_document(local, document_id);
+-        state.frames.set(crate::frames::Frame::new(
++        state.frames.set(&mut state.dom, crate::frames::Frame::new(
+             frame,
+             local_root,
+             page,
+@@ -251,7 +251,7 @@ impl V8Engine {
+             (cx.root(document), cx.node_id(document))
+         });
+         crate::window::set_realm_document(local, document_id);
+-        state.frames.set(crate::frames::Frame::new(
++        state.frames.set(&mut state.dom, crate::frames::Frame::new(
+             frame,
+             local_root,
+             page,
+@@ -2718,7 +2718,7 @@ impl V8Engine {
+             } else {
+                 Vec::new()
+             };
+-            state.frames.set(crate::frames::Frame::new(
++            state.frames.set(&mut state.dom, crate::frames::Frame::new(
+                 frame,
+                 local_root,
+                 page,
+diff --git a/crates/dom_js/src/frames.rs b/crates/dom_js/src/frames.rs
+index 61ff433b..6fbdcf87 100644
+--- a/crates/dom_js/src/frames.rs
++++ b/crates/dom_js/src/frames.rs
+@@ -108,6 +108,9 @@ pub(crate) struct Frame {
+     /// local root without a title does not send a spurious empty title update.
+     told_title: String,
+     title_version: u64,
++    /// PROTOTYPE: its frame in the DOM's heap (`dom::Frame`), which has
++    /// where it is in the tree; from `Frames::set`.
++    pub(crate) handle: Option<Persistent<dom::Frame>>,
+ }
+ 
+ /// A frame's navigation on its way: one to another document its host sent
+@@ -644,7 +647,44 @@ impl Frames {
+     /// `frame`'s realm and document are these now (a new one's, or one it
+     /// navigated to): keeps its existing navigation, and its modules if the
+     /// realm stayed (the initial `about:blank`'s window reused).
+-    pub(crate) fn set(&mut self, mut frame: Frame) {
++    ///
++    /// PROTOTYPE: its frame in the DOM's heap is made here, the child of its
++    /// parent's (in the place of a frame of another process that was its
++    /// `<iframe>`'s), or shows the new document.
++    pub(crate) fn set(&mut self, dom: &mut Dom, mut frame: Frame) {
++        let kept = self.get(frame.id).and_then(|old| old.handle.clone());
++        let parent = frame
++            .parent
++            .and_then(|parent| self.get(parent))
++            .and_then(|parent| parent.handle.clone());
++        // A local root's are its `LocalRootData`'s.
++        let token = self.token(frame.id).unwrap_or(frame.token);
++        let devtools_token = self.devtools_token(frame.id).unwrap_or(frame.devtools_token);
++        frame.handle = Some(dom.mutate(|cx| {
++            let object = match &kept {
++                Some(kept) => kept.get(cx.gc),
++                None => {
++                    let object = cx.create_frame(dom::NewFrame {
++                        id: frame.id.0,
++                        token: token.0,
++                        devtools_token: devtools_token.0,
++                        page: frame.page.0,
++                        local_root: frame.local_root.0,
++                        remote: false,
++                    });
++                    if let (Some(parent), Some(owner)) = (&parent, &frame.owner) {
++                        let owner = owner.get(cx.gc);
++                        match cx.content_frame(owner) {
++                            Some(remote) => cx.swap_frame(remote, object),
++                            None => cx.append_child_frame(parent.get(cx.gc), object, owner),
++                        }
++                    }
++                    object
++                }
++            };
++            cx.set_frame_document(object, frame.document.get(cx.gc));
++            Persistent::new(cx.gc, object)
++        }));
+         match self.frames.iter_mut().find(|old| old.id == frame.id) {
+             Some(old) => {
+                 frame.token = old.token;
+@@ -750,6 +790,16 @@ impl Frames {
+         removed
+     }
+ 
++    /// PROTOTYPE: the records of `gone` taken out (the frames the heap's
++    /// tree says are below one that goes, and it).
++    fn remove_ids(&mut self, gone: &[FrameId]) -> Vec<Frame> {
++        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.frames)
++            .into_iter()
++            .partition(|frame| gone.contains(&frame.id));
++        self.frames = kept;
++        removed
++    }
++
+     fn next_id(&mut self) -> FrameId {
+         FrameId(self.frame_ids.get_next())
+     }
+@@ -821,6 +871,7 @@ impl Frame {
+             navigation: None,
+             told_title: String::new(),
+             title_version: 0,
++            handle: None,
+         }
+     }
+ }
+@@ -861,22 +912,50 @@ fn current_local_root(scope: &mut Scope<'_, '_, '_>) -> Option<FrameId> {
+ /// now, the child of the frame showing `owner`'s document; the host told.
+ /// None if no frame shows that document.
+ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> Option<NodeRoot> {
+-    let (parent, local_root, page, context_group) = {
++    // PROTOTYPE: where the new frame goes is read from the heap's tree (the
++    // frame that shows its iframe's document); what the engine keeps for a
++    // frame (its realm) and what the host hangs on its local root (its
++    // client, its layout) are found by the frame's number.
++    let (parent, local_root, page, parent_token, parent_devtools) = {
++        let (state, _) = scope.state();
++        state.dom.read(|cx| {
++            let parent = cx.frame_of_document(cx.document_of(owner.get(cx.gc)))?;
++            Some((
++                FrameId(cx.frame_id(parent)),
++                FrameId(cx.frame_local_root(parent)),
++                PageId(cx.frame_page(parent)),
++                LocalFrameToken(cx.frame_token(parent)),
++                DevToolsFrameToken(cx.frame_devtools_token(parent)),
++            ))
++        })?
++    };
++    let context_group = {
+         let (state, _) = scope.state();
++        // PROTOTYPE check: the heap's tree says what the table says.
+         let document = state
+             .dom
+             .read(|cx| cx.node_id(cx.document_of(owner.get(cx.gc))));
+-        let parent_frame = state.frames.of_document(document)?;
+-        let context_group = state
+-            .frames
+-            .local_root_data(parent_frame.local_root)?
+-            .context_group;
+-        (
+-            parent_frame.id,
+-            parent_frame.local_root,
+-            parent_frame.page,
+-            context_group,
+-        )
++        let table = state.frames.of_document(document).map(|frame| {
++            (
++                frame.id,
++                frame.local_root,
++                frame.page,
++                state.frames.token(frame.id),
++                state.frames.devtools_token(frame.id),
++            )
++        });
++        assert!(
++            table
++                == Some((
++                    parent,
++                    local_root,
++                    page,
++                    Some(parent_token),
++                    Some(parent_devtools)
++                )),
++            "the heap's frame tree and the table disagree on a new child's parent"
++        );
++        state.frames.local_root_data(local_root)?.context_group
+     };
+     // Script on the stack made it, not the parser (Blink's
+     // `is_created_by_script`), before any of its own realm's.
+@@ -955,13 +1034,10 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
+                 .map(|name| name.borrow().to_string())
+                 .unwrap_or_default()
+         });
+-        let parent_token = state.frames.token(parent);
+-        let parent_devtools = state.frames.devtools_token(parent);
+-        if let (Some(parent_token), Some(parent_devtools)) = (parent_token, parent_devtools)
+-            && let Some(client) = state
+-                .frames
+-                .local_root_data_mut(local_root)
+-                .and_then(|data| data.client.as_mut())
++        if let Some(client) = state
++            .frames
++            .local_root_data_mut(local_root)
++            .and_then(|data| data.client.as_mut())
+         {
+             client.child_frame_created(
+                 &dom_api::ChildFrameMade {
+@@ -1021,7 +1097,7 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
+             .unwrap_or_default();
+         cx.set_window_name(window, name);
+     });
+-    state.frames.set(Frame::new(
++    state.frames.set(&mut state.dom, Frame::new(
+         id,
+         local_root,
+         page,
+@@ -1258,7 +1334,7 @@ pub(crate) fn open_window(
+             );
+         }
+     });
+-    state.frames.set(Frame::new(
++    state.frames.set(&mut state.dom, Frame::new(
+         root,
+         root,
+         page_id,
+@@ -2375,30 +2451,47 @@ pub(crate) fn swap_local_to_remote(
+     remote_token: RemoteFrameToken,
+     replication: FrameReplicationState,
+ ) -> Option<FrameId> {
+-    let frame_id = {
++    // PROTOTYPE: the frame's object in the heap has where it is in the
++    // tree; the engine's record (its realm) is found by its number, which
++    // the engine's table has by token.
++    let (frame_id, frame) = {
+         let (state, _) = scope.state();
+         let id = state.frames.of_token(local_token)?;
+-        let frame = state.frames.get(id)?;
+-        if frame.parent.is_none() || frame.owner.is_none() {
+-            return None;
+-        }
+-        id
++        let frame = state.frames.get(id)?.handle.clone()?;
++        // A child frame only, whose iframe is here.
++        state.dom.read(|cx| {
++            let frame = frame.get(cx.gc);
++            (cx.frame_parent(frame).is_some() && cx.frame_owner_element(frame).is_some())
++                .then_some(())
++        })?;
++        (id, frame)
+     };
+     unload_frame(scope, frame_id);
+ 
+     let (state, _) = scope.state_mut();
+-    // Re-check after unload handlers ran (script may have removed the iframe).
+-    let (local_root, page, parent_id, owner, devtools_token, context) = {
+-        let frame = state.frames.get(frame_id)?;
+-        (
+-            frame.local_root,
+-            frame.page,
+-            frame.parent?,
+-            frame.owner.clone()?,
+-            frame.devtools_token,
+-            frame.context.clone(),
+-        )
+-    };
++    // Re-check after unload handlers ran (script may have removed the
++    // iframe: its frame is out of the tree then). The frames that go are
++    // the tree's: it and those below it.
++    let (local_root, page, parent_token, owner, devtools_token, gone) = state.dom.read(|cx| {
++        let frame = frame.get(cx.gc);
++        let parent = cx.frame_parent(frame)?;
++        let owner = cx.frame_owner_element(frame)?;
++        let mut gone = vec![FrameId(cx.frame_id(frame))];
++        gone.extend(
++            cx.frame_descendants(frame)
++                .into_iter()
++                .map(|below| FrameId(cx.frame_id(below))),
++        );
++        Some((
++            FrameId(cx.frame_local_root(frame)),
++            PageId(cx.frame_page(frame)),
++            LocalFrameToken(cx.frame_token(parent)),
++            cx.root(owner),
++            DevToolsFrameToken(cx.frame_devtools_token(frame)),
++            gone,
++        ))
++    })?;
++    let context = state.frames.get(frame_id)?.context.clone();
+     // What the realm's script finds by name stays its own window's, as
+     // when its frame navigates on within the process: a function of the
+     // document that left still finds that document's elements.
+@@ -2409,8 +2502,36 @@ pub(crate) fn swap_local_to_remote(
+     // `LocalFrame::Swap` hands the global proxies on to the `RemoteFrame`).
+     let proxy = v8::Local::new(scope.scope(), &context).global(scope.scope());
+     let (state, _) = scope.state_mut();
+-    let parent_token = state.frames.token(parent_id)?;
+-    let removed = state.frames.remove(frame_id);
++    {
++        // PROTOTYPE check: the heap's tree says what the table says.
++        let mut table = vec![frame_id];
++        let mut at = 0;
++        while let Some(&parent) = table.get(at) {
++            table.extend(
++                state
++                    .frames
++                    .iter()
++                    .filter(|frame| frame.parent == Some(parent))
++                    .map(|frame| frame.id),
++            );
++            at = at.saturating_add(1);
++        }
++        let mut heap: Vec<FrameId> = gone.iter().copied().filter(|id| id.0 != 0).collect();
++        table.sort_by_key(|id| id.0);
++        heap.sort_by_key(|id| id.0);
++        assert!(
++            table == heap,
++            "the heap's frame tree and the table disagree on the frames that go: {table:?} {heap:?}"
++        );
++        let record = state.frames.get(frame_id)?;
++        assert!(
++            (record.local_root, record.page, record.devtools_token)
++                == (local_root, page, devtools_token)
++                && record.parent.and_then(|parent| state.frames.token(parent)) == Some(parent_token),
++            "the heap's frame tree and the table disagree on the frame that goes"
++        );
++    }
++    let removed = state.frames.remove_ids(&gone);
+     let removed_tokens: Vec<LocalFrameToken> = removed.iter().map(|f| f.token).collect();
+     let removed_remotes = state.frames.remove_remote_children_of(&removed_tokens);
+     let (owner_id, window) = state.dom.mutate(|cx| {
+@@ -2418,12 +2539,33 @@ pub(crate) fn swap_local_to_remote(
+             cx.detach_remote_window(rf.window.get(cx.gc));
+         }
+         let owner_ref = owner.get(cx.gc);
++        // A frame of another process takes this one's place in the tree
++        // (Blink's `Frame::Swap`: another object, in the same place).
++        let remote = cx.create_frame(dom::NewFrame {
++            id: 0,
++            token: remote_token.0,
++            devtools_token: devtools_token.0,
++            page: page.0,
++            local_root: local_root.0,
++            remote: true,
++        });
++        cx.swap_frame(frame.get(cx.gc), remote);
+         let _ = cx.discard_content_document(owner_ref);
+         let window = cx.create_remote_window(
+             remote_token.0,
+             replication.name.clone(),
+             dom::RemoteWindowParent::Owner(owner_ref),
+         );
++        cx.set_frame_remote_window(remote, window);
++        // PROTOTYPE check: the iframe's frame is the remote one, where the
++        // local one was.
++        assert!(
++            cx.content_frame(owner_ref)
++                .is_some_and(|its| elise::Gc::ptr_eq(its, remote) && cx.frame_is_remote(its))
++                && cx.frame_parent(remote).is_some()
++                && cx.frame_detached(frame.get(cx.gc)),
++            "the remote frame didn't take the local one's place"
++        );
+         cx.set_remote_window_origin(window, replicated_origin(&replication));
+         (cx.node_id(owner_ref), Persistent::new(cx.gc, window))
+     });
+@@ -2604,7 +2746,7 @@ pub(crate) fn swap_remote_to_local(
+         cx.set_content_document(owner_ref, Some(doc));
+         (cx.node_id(parent_doc), cx.node_id(owner_ref))
+     });
+-    state.frames.set(Frame::new(
++    state.frames.set(&mut state.dom, Frame::new(
+         id,
+         local_root,
+         page,
+diff --git a/crates/dom/src/frame_tree.rs b/crates/dom/src/frame_tree.rs
+new file mode 100644
+index 00000000..da0c999d
+--- /dev/null
++++ b/crates/dom/src/frame_tree.rs
+@@ -0,0 +1,310 @@
++//! PROTOTYPE (RFC 0153, not to merge): a frame of the frame tree as an
++//! object of the DOM's heap (Blink's `Frame`, its `LocalFrame` and
++//! `RemoteFrame`): where it is among the others (its parent, its siblings,
++//! its children, its `<iframe>`), and the document or the remote window it
++//! shows. What the host hangs on a frame (its loads' sink, its client) and
++//! what the engine does (its realm) are not here: they are found by its
++//! number.
++//!
++//! One type, local or remote by what it shows; a frame that goes to another
++//! process or comes back is another object that takes the old one's place
++//! (`Cx::swap_frame`, Blink's `Frame::Swap`).
++
++use std::cell::Cell;
++
++use elise::{Gc, GcObject, Member};
++
++use crate::{Cx, Node, NodeRef, RemoteWindow, sites};
++
++/// A frame, of this process (it has a document) or another's (it has a
++/// remote window).
++#[derive(GcObject)]
++pub struct Frame {
++    /// The engine's number for it (a local one's; 0 for a remote one).
++    id: Cell<u64>,
++    /// What the browser knows it by here (a local or a remote frame
++    /// token's bytes).
++    token: Cell<[u8; 16]>,
++    devtools_token: Cell<[u8; 16]>,
++    page: Cell<u64>,
++    /// The number of the local root it is in.
++    local_root: Cell<u64>,
++    /// Its document is in another process.
++    remote: Cell<bool>,
++    /// No longer in the tree.
++    detached: Cell<bool>,
++    parent: Member<Frame>,
++    previous_sibling: Member<Frame>,
++    next_sibling: Member<Frame>,
++    first_child: Member<Frame>,
++    last_child: Member<Frame>,
++    /// Its `<iframe>`, if its parent is a frame of this process.
++    owner: Member<Node>,
++    /// A local one's active document.
++    document: Member<Node>,
++    /// A remote one's window.
++    remote_window: Member<RemoteWindow>,
++}
++
++/// What a new frame is made with.
++#[derive(Clone, Copy)]
++pub struct NewFrame {
++    pub id: u64,
++    pub token: [u8; 16],
++    pub devtools_token: [u8; 16],
++    pub page: u64,
++    pub local_root: u64,
++    pub remote: bool,
++}
++
++impl<'gc> Cx<'_, 'gc> {
++    /// A new frame, in no tree yet.
++    pub fn create_frame(&self, new: NewFrame) -> Gc<'gc, Frame> {
++        self.gc.alloc_in(
++            &sites::OTHER,
++            FrameInit {
++                id: Cell::new(new.id),
++                token: Cell::new(new.token),
++                devtools_token: Cell::new(new.devtools_token),
++                page: Cell::new(new.page),
++                local_root: Cell::new(new.local_root),
++                remote: Cell::new(new.remote),
++                detached: Cell::new(false),
++                parent: None,
++                previous_sibling: None,
++                next_sibling: None,
++                first_child: None,
++                last_child: None,
++                owner: None,
++                document: None,
++                remote_window: None,
++            },
++        )
++    }
++
++    pub fn frame_id(&self, frame: Gc<'gc, Frame>) -> u64 {
++        frame.id.get()
++    }
++
++    pub fn frame_token(&self, frame: Gc<'gc, Frame>) -> [u8; 16] {
++        frame.token.get()
++    }
++
++    pub fn frame_devtools_token(&self, frame: Gc<'gc, Frame>) -> [u8; 16] {
++        frame.devtools_token.get()
++    }
++
++    pub fn frame_page(&self, frame: Gc<'gc, Frame>) -> u64 {
++        frame.page.get()
++    }
++
++    pub fn frame_local_root(&self, frame: Gc<'gc, Frame>) -> u64 {
++        frame.local_root.get()
++    }
++
++    pub fn frame_detached(&self, frame: Gc<'gc, Frame>) -> bool {
++        frame.detached.get()
++    }
++
++    /// Whether `frame`'s document is in another process.
++    pub fn frame_is_remote(&self, frame: Gc<'gc, Frame>) -> bool {
++        frame.remote.get()
++    }
++
++    pub fn frame_parent(&self, frame: Gc<'gc, Frame>) -> Option<Gc<'gc, Frame>> {
++        frame.parent.get(self.gc)
++    }
++
++    /// `frame`'s `<iframe>`.
++    pub fn frame_owner_element(&self, frame: Gc<'gc, Frame>) -> Option<NodeRef<'gc>> {
++        frame.owner.get(self.gc)
++    }
++
++    /// A local frame's active document.
++    pub fn frame_document(&self, frame: Gc<'gc, Frame>) -> Option<NodeRef<'gc>> {
++        frame.document.get(self.gc)
++    }
++
++    pub fn frame_remote_window(&self, frame: Gc<'gc, Frame>) -> Option<Gc<'gc, RemoteWindow>> {
++        frame.remote_window.get(self.gc)
++    }
++
++    /// `frame`'s child frames, in the order they were made.
++    pub fn frame_children(&self, frame: Gc<'gc, Frame>) -> Vec<Gc<'gc, Frame>> {
++        let mut children = Vec::new();
++        let mut at = frame.first_child.get(self.gc);
++        while let Some(child) = at {
++            children.push(child);
++            at = child.next_sibling.get(self.gc);
++        }
++        children
++    }
++
++    /// The frames below `frame`, parents before their children.
++    pub fn frame_descendants(&self, frame: Gc<'gc, Frame>) -> Vec<Gc<'gc, Frame>> {
++        let mut below = self.frame_children(frame);
++        let mut at = 0;
++        while let Some(&next) = below.get(at) {
++            below.extend(self.frame_children(next));
++            at = at.saturating_add(1);
++        }
++        below
++    }
++
++    /// The frame that shows `document`, if one does.
++    pub fn frame_of_document(&self, document: NodeRef<'gc>) -> Option<Gc<'gc, Frame>> {
++        self.document_data(document)?
++            .into_ref()
++            .frame
++            .get(self.gc)
++    }
++
++    /// `owner`'s (an `<iframe>`'s) frame, local or remote (Blink's
++    /// `HTMLFrameOwnerElement::ContentFrame`).
++    pub fn content_frame(&self, owner: NodeRef<'gc>) -> Option<Gc<'gc, Frame>> {
++        self.existing_element_data(owner)?
++            .into_ref()
++            .content_frame
++            .get(self.gc)
++    }
++
++    /// `frame` shows `document` now: the one it showed before is no longer
++    /// its.
++    pub fn set_frame_document(&self, frame: Gc<'gc, Frame>, document: NodeRef<'gc>) {
++        if let Some(old) = frame.document.get(self.gc)
++            && let Some(data) = self.document_data(old)
++        {
++            data.into_ref().frame.set(self.gc, None);
++        }
++        frame.document.set(self.gc, Some(document));
++        frame.remote_window.set(self.gc, None);
++        self.ensure_document_data(document)
++            .into_ref()
++            .frame
++            .set(self.gc, Some(frame));
++    }
++
++    /// `frame`'s document is in another process, its window `window`.
++    pub fn set_frame_remote_window(&self, frame: Gc<'gc, Frame>, window: Gc<'gc, RemoteWindow>) {
++        frame.remote_window.set(self.gc, Some(window));
++    }
++
++    /// `child` is `parent`'s last child, the frame of `owner` (an
++    /// `<iframe>` of `parent`'s document).
++    pub fn append_child_frame(
++        &self,
++        parent: Gc<'gc, Frame>,
++        child: Gc<'gc, Frame>,
++        owner: NodeRef<'gc>,
++    ) {
++        debug_assert!(child.parent.get(self.gc).is_none());
++        child.parent.set(self.gc, Some(parent));
++        child.owner.set(self.gc, Some(owner));
++        match parent.last_child.get(self.gc) {
++            Some(last) => {
++                last.next_sibling.set(self.gc, Some(child));
++                child.previous_sibling.set(self.gc, Some(last));
++            }
++            None => parent.first_child.set(self.gc, Some(child)),
++        }
++        parent.last_child.set(self.gc, Some(child));
++        self.element_data(owner)
++            .into_ref()
++            .content_frame
++            .set(self.gc, Some(child));
++    }
++
++    /// `new` takes `old`'s place in the tree: its parent, its siblings and
++    /// its `<iframe>`; `old` is detached, the frames below it with it
++    /// (Blink's `Frame::Swap`, after its `Detach`).
++    pub fn swap_frame(&self, old: Gc<'gc, Frame>, new: Gc<'gc, Frame>) {
++        let parent = old.parent.get(self.gc);
++        let previous = old.previous_sibling.get(self.gc);
++        let next = old.next_sibling.get(self.gc);
++        let owner = old.owner.get(self.gc);
++        self.forget_frame(old);
++        new.parent.set(self.gc, parent);
++        new.previous_sibling.set(self.gc, previous);
++        new.next_sibling.set(self.gc, next);
++        new.owner.set(self.gc, owner);
++        match previous {
++            Some(previous) => previous.next_sibling.set(self.gc, Some(new)),
++            None => {
++                if let Some(parent) = parent {
++                    parent.first_child.set(self.gc, Some(new));
++                }
++            }
++        }
++        match next {
++            Some(next) => next.previous_sibling.set(self.gc, Some(new)),
++            None => {
++                if let Some(parent) = parent {
++                    parent.last_child.set(self.gc, Some(new));
++                }
++            }
++        }
++        if let Some(owner) = owner {
++            self.element_data(owner)
++                .into_ref()
++                .content_frame
++                .set(self.gc, Some(new));
++        }
++    }
++
++    /// `frame` out of the tree, the frames below it with it: no longer its
++    /// parent's child nor its `<iframe>`'s frame.
++    pub fn detach_frame(&self, frame: Gc<'gc, Frame>) {
++        if frame.detached.get() {
++            return;
++        }
++        let parent = frame.parent.get(self.gc);
++        let previous = frame.previous_sibling.get(self.gc);
++        let next = frame.next_sibling.get(self.gc);
++        match previous {
++            Some(previous) => previous.next_sibling.set(self.gc, next),
++            None => {
++                if let Some(parent) = parent {
++                    parent.first_child.set(self.gc, next);
++                }
++            }
++        }
++        match next {
++            Some(next) => next.previous_sibling.set(self.gc, previous),
++            None => {
++                if let Some(parent) = parent {
++                    parent.last_child.set(self.gc, previous);
++                }
++            }
++        }
++        if let Some(owner) = frame.owner.get(self.gc)
++            && let Some(data) = self.existing_element_data(owner)
++            && data
++                .into_ref()
++                .content_frame
++                .get(self.gc)
++                .is_some_and(|its| Gc::ptr_eq(its, frame))
++        {
++            data.into_ref().content_frame.set(self.gc, None);
++        }
++        self.forget_frame(frame);
++    }
++
++    /// `frame` and the frames below it marked detached, its own links to
++    /// the tree dropped (those to it are the caller's to change).
++    fn forget_frame(&self, frame: Gc<'gc, Frame>) {
++        for below in self.frame_descendants(frame) {
++            below.detached.set(true);
++            // Its `<iframe>` is of a document that goes with it.
++            if let Some(owner) = below.owner.get(self.gc)
++                && let Some(data) = self.existing_element_data(owner)
++            {
++                data.into_ref().content_frame.set(self.gc, None);
++            }
++        }
++        frame.detached.set(true);
++        frame.parent.set(self.gc, None);
++        frame.previous_sibling.set(self.gc, None);
++        frame.next_sibling.set(self.gc, None);
++        frame.owner.set(self.gc, None);
++    }
++}
