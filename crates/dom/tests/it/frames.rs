@@ -375,7 +375,7 @@ fn tokens<'gc>(cx: &Cx<'_, 'gc>, parent: Gc<'gc, dom::RemoteWindow>) -> Vec<u8> 
     cx.remote_window_children(parent)
         .into_iter()
         .map(|child| match child {
-            DomWindow::Remote(child) => cx.remote_window_token(child)[0],
+            DomWindow::Remote(child) => cx.remote_window_token(child).unwrap()[0],
             DomWindow::Local(_) => 0,
         })
         .collect()
@@ -418,15 +418,14 @@ fn a_remote_windows_children_are_in_the_order_they_are_put() {
         assert_eq!(cx.remote_window_name(d), "n5");
         cx.set_remote_window_name(d, "renamed".to_owned());
         assert_eq!(cx.remote_window_name(d), "renamed");
-        cx.set_remote_window_token(d, [8; 16]);
-        assert_eq!(tokens(cx, top), [4, 2, 8, 3, 6]);
+        assert_eq!(tokens(cx, top), [4, 2, 5, 3, 6]);
 
         // A local root's window among them, and the one after it navigates
         // in its place.
         let root = cx.create_frame(None);
         let before = cx.window_of(shown(cx, root)).unwrap();
         cx.set_frame_remote_parent(root, top, Some(c.into()));
-        assert_eq!(tokens(cx, top), [4, 0, 2, 8, 3, 6]);
+        assert_eq!(tokens(cx, top), [4, 0, 2, 5, 3, 6]);
         assert!(
             cx.window_remote_parent(before)
                 .is_some_and(|p| Gc::ptr_eq(p, top))
@@ -442,7 +441,7 @@ fn a_remote_windows_children_are_in_the_order_they_are_put() {
         assert_eq!(children.len(), 6);
         // Put elsewhere, it is there once.
         cx.set_frame_remote_parent(root, top, Some(e.into()));
-        assert_eq!(tokens(cx, top), [4, 2, 8, 3, 6, 0]);
+        assert_eq!(tokens(cx, top), [4, 2, 5, 3, 6, 0]);
 
         // One detached leaves the others in order; its own children go too,
         // a local root among them left with no parent.
@@ -458,7 +457,7 @@ fn a_remote_windows_children_are_in_the_order_they_are_put() {
         let under = cx.window_of(shown(cx, under_root)).unwrap();
         cx.set_frame_remote_parent(under_root, a, None);
         cx.detach_remote_window(a);
-        assert_eq!(tokens(cx, top), [4, 8, 3, 6, 0]);
+        assert_eq!(tokens(cx, top), [4, 5, 3, 6, 0]);
         assert!(cx.remote_window_detached(a));
         assert!(cx.remote_window_detached(grandchild));
         assert!(cx.remote_window_children(a).is_empty());

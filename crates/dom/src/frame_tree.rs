@@ -56,6 +56,15 @@ pub struct Frame {
     /// `RemoteFrame::IsLoading`): it delays the `load` of the document its
     /// `<iframe>` is in, as a child frame of this process does.
     loading: Cell<bool>,
+    /// What the browser knows it by (Blink's `Frame::GetFrameToken`: a
+    /// local frame token's bytes, or a remote one's, each its own kind)
+    /// and what DevTools does (`GetDevToolsFrameToken`), once its host
+    /// said: the DOM only compares them.
+    pub(crate) token: Cell<Option<[u8; 16]>>,
+    devtools_token: Cell<Option<[u8; 16]>>,
+    /// A remote one's sandbox flags, as the browser last told (its bits,
+    /// as a document's `sandbox_flags`).
+    replicated_sandbox: Cell<u32>,
 }
 
 /// The frames of a DOM that are in a tree, and the number the next one
@@ -90,6 +99,9 @@ impl<'gc> Cx<'_, 'gc> {
                 remote: Cell::new(false),
                 remote_window: None,
                 loading: Cell::new(false),
+                token: Cell::new(None),
+                devtools_token: Cell::new(None),
+                replicated_sandbox: Cell::new(0),
             },
         );
         frames
@@ -303,6 +315,49 @@ impl<'gc> Cx<'_, 'gc> {
             self.set_page_main_frame(page, Some(frame));
         }
         gone
+    }
+
+    /// What the browser knows `frame` by, once its host said.
+    pub fn frame_token(&self, frame: Gc<'gc, Frame>) -> Option<[u8; 16]> {
+        frame.token.get()
+    }
+
+    /// What DevTools knows `frame` by, once its host said.
+    pub fn frame_devtools_token(&self, frame: Gc<'gc, Frame>) -> Option<[u8; 16]> {
+        frame.devtools_token.get()
+    }
+
+    /// `frame` is known by `token`, and by `devtools_token` to DevTools.
+    pub fn set_frame_tokens(
+        &self,
+        frame: Gc<'gc, Frame>,
+        token: [u8; 16],
+        devtools_token: [u8; 16],
+    ) {
+        frame.token.set(Some(token));
+        frame.devtools_token.set(Some(devtools_token));
+    }
+
+    /// The frame in the tree the browser knows by `token`: one of this
+    /// process, or a remote one (`remote`; the two kinds of token are
+    /// told apart by which is asked for).
+    pub fn frame_of_token(&self, token: [u8; 16], remote: bool) -> Option<Gc<'gc, Frame>> {
+        self.changes
+            .frame_tree
+            .attached
+            .borrow()
+            .iter()
+            .map(|(_, frame)| frame.get(self.gc))
+            .find(|frame| frame.remote.get() == remote && frame.token.get() == Some(token))
+    }
+
+    /// A remote frame's sandbox flags, as the browser last told.
+    pub fn frame_replicated_sandbox(&self, frame: Gc<'gc, Frame>) -> u32 {
+        frame.replicated_sandbox.get()
+    }
+
+    pub fn set_frame_replicated_sandbox(&self, frame: Gc<'gc, Frame>, flags: u32) {
+        frame.replicated_sandbox.set(flags);
     }
 
     /// Whether `frame`'s document is in another process.

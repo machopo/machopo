@@ -7,11 +7,13 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 0. 原型（不合併，`prototype/`） | 完成 | 2026-12-03 |
-| 1a. `dom` 的 page 物件：page 的 focus、visibility、browsing context group、session history 只記在它上面；`Window` 上各一份的旗標、`Dom` 裡用編號當 key 的兩張表、`dom_js` 和 `dom_wasm` 各自的 page 記錄拿掉 | 做完，等審核 | 2026-12-03 |
-| 1b. `dom` 的 frame 物件：`<iframe>` 指向 frame，文件經由 frame 找到 page；frame 的編號由 `dom` 發；iframe 和文件上各自記的內容文件、owner、page 三個欄位拿掉 | 做完，等審核 | 2026-12-03 |
-| 2a. 遠端的 frame 併進 `dom` 的 frame 樹：`RemoteWindow` 只留 window 的部分，iframe 的 `remote_window` 欄位和 window 的 `remote_parent` 欄位拿掉 | 做完，等審核 | 2026-12-03 |
-| 2b. `dom_js` 的表縮成 engine 和 host 的資料，用編號查；page 指向 main frame | 做完，等審核 | 2026-12-03 |
-| 3. 操作搬到 `dom_api` | 還沒開始 | |
+| 1a. `dom` 的 page 物件：page 的 focus、visibility、browsing context group、session history 只記在它上面；`Window` 上各一份的旗標、`Dom` 裡用編號當 key 的兩張表、`dom_js` 和 `dom_wasm` 各自的 page 記錄拿掉 | 完成 | 2026-12-03 |
+| 1b. `dom` 的 frame 物件：`<iframe>` 指向 frame，文件經由 frame 找到 page；frame 的編號由 `dom` 發；iframe 和文件上各自記的內容文件、owner、page 三個欄位拿掉 | 完成 | 2026-12-03 |
+| 2a. 遠端的 frame 併進 `dom` 的 frame 樹：`RemoteWindow` 只留 window 的部分，iframe 的 `remote_window` 欄位和 window 的 `remote_parent` 欄位拿掉 | 完成 | 2026-12-03 |
+| 2b. `dom_js` 的表縮成 engine 和 host 的資料，用編號查；page 指向 main frame | 完成 | 2026-12-03 |
+| 3a. frame 的 token 和複製來的狀態搬到 `dom` 的 `Frame`（已決定的事項第 20 條） | 完成 | 2026-12-03 |
+| 3b. 表搬到 `dom_api`，engine 的部分是型別參數（第 21 條） | 進行中 | |
+| 3c. 操作搬到 `dom_api` | 還沒開始 | |
 | 4. `dom_wasm` 改用 | 還沒開始 | |
 
 ## 驗收
@@ -188,3 +190,35 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 - 照第 19 條，這個差距不到要在 `Frame` 上加 engine 的 word 當快取的程度（冷的路、約 1%）：沒有加。
 - 2a 開始時留的那份基準（上一節）不乾淨，沒有用它。
 
+
+### 3a. frame 的 token 和複製來的狀態在 `dom` 的 `Frame`（2026-12-03，Linux x86_64）
+
+已決定的事項第 20 條。
+
+- `dom` 的 `Frame` 加三個欄位：Browser 認它用的 token、DevTools 的 token（都是 `Option<[u8; 16]>`，host 說了才有）、遠端 frame 複製來的 sandbox flags（`u32`）。`frame_token`、`frame_devtools_token`、`set_frame_tokens`、`frame_of_token(token, remote)`、`frame_replicated_sandbox`、`set_frame_replicated_sandbox`。`RemoteWindow` 自己的 token 拿掉，`remote_window_token` 經過 frame 讀、回 `Option`；`set_remote_window_token` 拿掉（沒有產品的程式用）。
+- `dom_js` 的 local frame 記錄拿掉 `token`、`devtools_token`，local root 的記錄拿掉 `local_token`、`devtools_token`，proxy 的記錄拿掉 `token`、`devtools_token`、`replication`、`window`（剩 `surface_id`、`crashed`）。讀的地方改問 `dom`（`frame_tree.rs` 的 `token`、`remote_token`、`frame_token`、`devtools_token`、`of_token`、`remote_of_token`、`remote_window`、`children_tokens`）。
+- `dom_api` 的 `RemoteFrameInfo` 拿掉 `replication`。
+
+**`ScriptHost` 的兩個函式多一個參數**：`discard_child(parent, token, gone)`、`discard_remote_child(parent, frame, token)`。frame 離開樹之後用編號找不到它，token 也就讀不到；`dom_api` 在 detach 之前讀好一起給，engine 用它告訴 Browser。engine 自己 detach 的幾條路（local root 換文件、子 frame 導覽）一樣在 detach 之前讀直接小孩的 token（`children_tokens`）。
+
+**和原本不同的地方**：
+
+- 遠端 window 的 frame 不在之後它沒有 token：對它的導覽、`close()`／`focus()` 的請求、`postMessage` 不送出（原本帶著舊的 token 送給 Browser，Browser 找不到就丟）；WebDriver 序列化這種 window 時給全零的 token（Browser 一樣找不到）。
+- 被 local root 取代的 proxy 的記錄留到它的 frame 離開樹（`replace_remote_frame` 的清單）才拿掉；原本在取走 `replaces` 時先拿掉記錄，frame 還在樹裡。
+- `Frames::remote(token)` 只問樹；遠端的 frame 在樹裡就有記錄，不另外檢查。
+- frame 換文件時 token 不用搬（原本每次 commit 從舊的記錄抄到新的）。
+
+**新的測試**：
+
+- `dom` 的 `frame_tree::a_frame_is_known_by_what_its_host_says`、`nothing_is_asked_of_a_remote_window_without_its_frame`。
+- `dom_js` 的 `remote_frame::a_proxy_told_of_again_takes_what_the_browser_says_now`、`remote_message::a_message_to_a_remote_window_without_its_frame_goes_nowhere`。
+
+**跟著改的測試**：`dom` 的 `frames::a_remote_windows_children_are_in_the_order_they_are_put` 原本用 `set_remote_window_token` 換一個 window 的 token，拿掉那一步；`dom_js` 的 `remote_frame::create_update_crash_delete_and_close_page_for_remote_frames` 原本從 `RemoteFrameInfo` 讀複製的狀態，改從 `dom` 讀（window 的名字和 origin、frame 的 sandbox flags）；兩個 swap 的測試多查 proxy 的 sandbox flags。
+
+**mutation test**（`mutations-stage3a.toml`，32 條）：全部抓到。
+
+- 第一次 35 條漏 9 條。補測試的 6 條：三種 proxy（`<iframe>` 換過去的、main frame 換過去的、再被告知一次的）的 sandbox flags 沒記、再被告知的 proxy 的 DevTools token 沒更新、它的 crash 沒清掉、對沒有 frame 的遠端 window 的訊息照送。
+- 刪掉分支的 3 條：`take_gone` 只告訴 client「記錄真的被拿掉的」直接小孩（直接小孩是 detach 之前讀的、一定在清單裡，分支沒有別的結果）；`Frames::remote` 檢查記錄在不在、commit 時先拿掉被取代的 proxy 的記錄（兩條是同一件事：拿掉之後記錄跟著 frame 走，就沒有「frame 在樹裡、記錄不在」的時候）。
+- 照之前的做法在 `systemd-run` 的記憶體限制裡逐條跑。
+
+**跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`。workspace 的測試跑了五次：三次全過，兩次各有一個失敗，單獨重跑都過——`shell` 的 `script::an_idle_deadline_is_the_callbacks`（已知偶發）和 `browser` 的 `site_per_process::webdriver_places_through_each_frame_around`（跨 process 的 `<iframe>` 的大小讀到 0×0；單獨跑 12 次、`site_per_process` 整組跑 25 次都沒有再出現）。另外單跑 `browser` 的 binary 8 次裡有一次 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder` 失敗。後兩個沒有和這一段之前的 commit 比過失敗率。`bench.py calls` 沒有量：這一段沒有動到每次呼叫 DOM 會走的路。

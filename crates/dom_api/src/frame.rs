@@ -351,11 +351,14 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
                 let frame = cx.frame_of_window(cx.remote_window(owner)?.into())?;
                 let of = FrameId(cx.frame_id(cx.frame_parent(frame)?));
                 let gone = FrameId(cx.frame_id(frame));
+                let token = cx
+                    .frame_token(frame)
+                    .map(|token| crate::FrameToken::Remote(crate::RemoteFrameToken(token)));
                 cx.detach_frame(frame);
-                Some((cx.root(cx.document_of(owner)), of, gone))
+                Some((cx.root(cx.document_of(owner)), of, gone, token))
             });
-            if let Some((parent, of, gone)) = gone {
-                host.discard_remote_child(of, gone);
+            if let Some((parent, of, gone, token)) = gone {
+                host.discard_remote_child(of, gone, token);
                 check_parent_completed(host, &parent);
             }
             return;
@@ -372,13 +375,17 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
         let frame = cx.frame(frame)?;
         // Whose child it was: no longer the tree's to tell once it is out.
         let of = FrameId(cx.frame_id(cx.frame_parent(frame)?));
+        // What the browser knows it by: read while it is in the tree.
+        let token = cx
+            .frame_token(frame)
+            .map(|token| crate::FrameToken::Local(crate::LocalFrameToken(token)));
         let gone: Vec<FrameId> = cx.detach_frame(frame).into_iter().map(FrameId).collect();
-        Some((cx.root(cx.document_of(owner)), of, gone))
+        Some((cx.root(cx.document_of(owner)), of, token, gone))
     });
-    let Some((parent, of, gone)) = gone else {
+    let Some((parent, of, token, gone)) = gone else {
         return;
     };
-    host.discard_child(of, &gone);
+    host.discard_child(of, token, &gone);
     check_parent_completed(host, &parent);
 }
 

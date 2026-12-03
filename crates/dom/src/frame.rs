@@ -414,10 +414,14 @@ impl<'gc> Cx<'_, 'gc> {
         url: String,
         replace: bool,
     ) {
+        // One whose frame is gone has nothing to navigate.
+        let Some(target) = self.remote_window_token(target) else {
+            return;
+        };
         let state = &self.changes.frames;
         let mut navigations = state.remote_navigations.take();
         navigations.push(RemoteNavigationRequest {
-            target: self.remote_window_token(target),
+            target,
             initiator: self.node_id(initiator),
             url,
             replace,
@@ -437,10 +441,14 @@ impl<'gc> Cx<'_, 'gc> {
         initiator: NodeRef<'gc>,
         ask: RemoteWindowAsk,
     ) {
+        // One whose frame is gone has nothing to ask.
+        let Some(target) = self.remote_window_token(target) else {
+            return;
+        };
         let state = &self.changes.frames;
         let mut requests = state.remote_window_requests.take();
         requests.push(RemoteWindowRequest {
-            target: self.remote_window_token(target),
+            target,
             initiator: self.node_id(initiator),
             ask,
         });

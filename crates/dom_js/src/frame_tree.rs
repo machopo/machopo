@@ -3,7 +3,7 @@
 //! place among the others.
 
 use dom::{Cx, NodeRef};
-use dom_api::{FrameId, PageId};
+use dom_api::{DevToolsFrameToken, FrameId, FrameToken, LocalFrameToken, PageId, RemoteFrameToken};
 
 /// `frame`'s parent, if that is a frame of this process (none for a local
 /// root, whose parent, if it has one, is remote).
@@ -68,6 +68,87 @@ pub(crate) fn of_remote_window<'gc>(
 ) -> Option<FrameId> {
     cx.frame_of_window(window.into())
         .map(|frame| FrameId(cx.frame_id(frame)))
+}
+
+/// What the browser knows `frame` by, a frame of this process.
+pub(crate) fn token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<LocalFrameToken> {
+    let frame = cx
+        .frame(frame.0)
+        .filter(|&frame| !cx.frame_is_remote(frame))?;
+    cx.frame_token(frame).map(LocalFrameToken)
+}
+
+/// What the browser knows `frame` by, a remote one.
+pub(crate) fn remote_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<RemoteFrameToken> {
+    let frame = cx
+        .frame(frame.0)
+        .filter(|&frame| cx.frame_is_remote(frame))?;
+    cx.frame_token(frame).map(RemoteFrameToken)
+}
+
+/// What the browser knows `frame` by, of this process or not.
+pub(crate) fn frame_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<FrameToken> {
+    token(cx, frame)
+        .map(FrameToken::Local)
+        .or_else(|| remote_token(cx, frame).map(FrameToken::Remote))
+}
+
+/// `frame`'s children, each with what the browser knows it by: for what
+/// is told of them once the DOM has taken them out of its tree.
+pub(crate) fn children_tokens(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<(FrameId, FrameToken)> {
+    children(cx, frame)
+        .into_iter()
+        .filter_map(|child| Some((child, frame_token(cx, child)?)))
+        .collect()
+}
+
+/// What DevTools knows `frame` by.
+pub(crate) fn devtools_token(cx: &Cx<'_, '_>, frame: FrameId) -> Option<DevToolsFrameToken> {
+    cx.frame_devtools_token(cx.frame(frame.0)?)
+        .map(DevToolsFrameToken)
+}
+
+/// `frame` is known by these from now.
+pub(crate) fn set_tokens(
+    cx: &Cx<'_, '_>,
+    frame: FrameId,
+    token: [u8; 16],
+    devtools_token: DevToolsFrameToken,
+) {
+    if let Some(frame) = cx.frame(frame.0) {
+        cx.set_frame_tokens(frame, token, devtools_token.0);
+    }
+}
+
+/// Remote frame `frame`'s sandbox flags are these, as the browser told.
+pub(crate) fn set_replicated_sandbox(
+    cx: &Cx<'_, '_>,
+    frame: FrameId,
+    flags: dom_api::SandboxFlags,
+) {
+    if let Some(frame) = cx.frame(frame.0) {
+        cx.set_frame_replicated_sandbox(frame, flags.bits());
+    }
+}
+
+/// The frame of this process the browser knows by `token`.
+pub(crate) fn of_token(cx: &Cx<'_, '_>, token: LocalFrameToken) -> Option<FrameId> {
+    cx.frame_of_token(token.0, false)
+        .map(|frame| FrameId(cx.frame_id(frame)))
+}
+
+/// The remote frame the browser knows by `token`.
+pub(crate) fn remote_of_token(cx: &Cx<'_, '_>, token: RemoteFrameToken) -> Option<FrameId> {
+    cx.frame_of_token(token.0, true)
+        .map(|frame| FrameId(cx.frame_id(frame)))
+}
+
+/// Remote frame `frame`'s window.
+pub(crate) fn remote_window<'gc>(
+    cx: &Cx<'_, 'gc>,
+    frame: FrameId,
+) -> Option<elise::Gc<'gc, dom::RemoteWindow>> {
+    cx.frame_remote_window(cx.frame(frame.0)?)
 }
 
 /// The remote frame of `owner` (an `<iframe>`), if its document is in

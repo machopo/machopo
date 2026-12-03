@@ -157,12 +157,9 @@ impl V8Engine {
 
     /// `create_window` for a child frame whose initial `about:blank`'s
     /// window stays (`inherits_origin`).
-    #[expect(clippy::too_many_arguments, reason = "internal window reuse helper")]
     fn reuse_initial_window(
         &mut self,
         frame: FrameId,
-        token: dom_api::LocalFrameToken,
-        devtools_token: dom_api::DevToolsFrameToken,
         context: &v8::Global<v8::Context>,
         url: &str,
         time_origin: Instant,
@@ -196,8 +193,6 @@ impl V8Engine {
         crate::window::set_realm_document(local, document_id);
         state.frames.set(crate::frames::Frame::new(
             frame,
-            token,
-            devtools_token,
             context.clone(),
             document.clone(),
             false,
@@ -215,13 +210,10 @@ impl V8Engine {
     /// w.onload = ...`). As a main frame's new document does otherwise, the
     /// old one's workers and child frames go and the local root's input
     /// state starts over; the realm and its window stay.
-    #[expect(clippy::too_many_arguments, reason = "internal window reuse helper")]
     fn reuse_initial_top_window(
         &mut self,
         frame: FrameId,
         local_root: FrameId,
-        token: dom_api::LocalFrameToken,
-        devtools_token: dom_api::DevToolsFrameToken,
         context: &v8::Global<v8::Context>,
         url: &str,
         time_origin: Instant,
@@ -244,7 +236,9 @@ impl V8Engine {
         }
         // The frames in the document before go as the DOM's frame shows
         // the new one: their records here by its list.
-        let direct = state.dom.read(|cx| crate::frame_tree::children(cx, frame));
+        let direct = state
+            .dom
+            .read(|cx| crate::frame_tree::children_tokens(cx, frame));
         let (document, document_id, gone) = state.dom.mutate(|cx| {
             let window = no_gc
                 .unwrap::<Window>(cx.gc, global)
@@ -267,8 +261,6 @@ impl V8Engine {
         crate::window::set_realm_document(local, document_id);
         state.frames.set(crate::frames::Frame::new(
             frame,
-            token,
-            devtools_token,
             context.clone(),
             document.clone(),
             false,
@@ -509,8 +501,9 @@ impl ScriptEngine for V8Engine {
         let state = self.state();
         let root = crate::frames::new_root_frame(&mut state.dom, page);
         state
-            .frames
-            .create_local_root(root, local_token, devtools_token)
+            .dom
+            .read(|cx| crate::frame_tree::set_tokens(cx, root, local_token.0, devtools_token));
+        state.frames.create_local_root(root)
     }
 
     fn configure_local_root(
@@ -586,7 +579,8 @@ impl ScriptEngine for V8Engine {
         let state = self.state();
         let name = replication.name.clone();
         let origin = crate::frames::replicated_origin(&replication);
-        let Some(window) = state.frames.update_replication_state(remote, replication) else {
+        let State { frames, dom, .. } = &mut *state;
+        let Some(window) = frames.update_replication_state(dom, remote, &replication) else {
             return false;
         };
         // Its name is what its parent's window finds it by.
@@ -598,7 +592,8 @@ impl ScriptEngine for V8Engine {
     }
 
     fn child_frame_crashed(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
-        self.state().frames.mark_remote_crashed(remote)
+        let state = self.state();
+        state.frames.mark_remote_crashed(&state.dom, remote)
     }
 
     fn post_message_event(
@@ -612,15 +607,13 @@ impl ScriptEngine for V8Engine {
         let state = self.state();
         let Some(document) = state
             .frames
-            .of_token(target)
+            .of_token(&state.dom, target)
             .and_then(|frame| state.frames.get(frame))
             .map(|frame| frame.document.clone())
         else {
             return false;
         };
-        let source = source
-            .and_then(|source| state.frames.remote(source))
-            .map(|source| source.window.clone());
+        let source = source.and_then(|source| state.frames.remote_window(&state.dom, source));
         let payload = crate::serialize::from_transferable(message, &*state.port_bridge);
         state.dom.mutate(|cx| {
             let document = document.get(cx.gc);
@@ -657,12 +650,8 @@ impl ScriptEngine for V8Engine {
         remote: dom_api::RemoteFrameToken,
         loading: bool,
     ) -> bool {
-        let Some(window) = self
-            .state()
-            .frames
-            .remote(remote)
-            .map(|rf| rf.window.clone())
-        else {
+        let state = self.state();
+        let Some(window) = state.frames.remote_window(&state.dom, remote) else {
             return false;
         };
         let isolate = self.data.isolate();
@@ -679,12 +668,8 @@ impl ScriptEngine for V8Engine {
     }
 
     fn dispatch_remote_frame_load(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
-        let Some(window) = self
-            .state()
-            .frames
-            .remote(remote)
-            .map(|rf| rf.window.clone())
-        else {
+        let state = self.state();
+        let Some(window) = state.frames.remote_window(&state.dom, remote) else {
             return false;
         };
         {
@@ -708,7 +693,10 @@ impl ScriptEngine for V8Engine {
         remote: dom_api::RemoteFrameToken,
         surface_id: Option<dom_api::SurfaceId>,
     ) -> bool {
-        self.state().frames.set_remote_surface(remote, surface_id)
+        let state = self.state();
+        state
+            .frames
+            .set_remote_surface(&state.dom, remote, surface_id)
     }
 
     fn remote_frames_of_local_root(
@@ -729,10 +717,7 @@ impl ScriptEngine for V8Engine {
 
     fn remote_frame_of_owner(&mut self, owner: dom::NodeId) -> Option<dom_api::RemoteFrameToken> {
         let state = self.state();
-        state
-            .frames
-            .remote_of_owner(&state.dom, owner)
-            .map(|rf| rf.token)
+        state.frames.remote_of_owner(&state.dom, owner)
     }
 
     fn destroy_local_root(&mut self, root: FrameId) -> Option<Box<dyn dom_api::FrameLayout>> {
@@ -808,10 +793,12 @@ impl ScriptEngine for V8Engine {
                     dom::RemoteWindowParent::Top(cx.page(init.page.0)),
                 );
                 cx.set_remote_window_origin(window, origin);
-                (
-                    Persistent::new(cx.gc, window),
-                    crate::frame_tree::of_remote_window(cx, window),
-                )
+                let id = crate::frame_tree::of_remote_window(cx, window);
+                if let Some(id) = id {
+                    crate::frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
+                    crate::frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
+                }
+                (Persistent::new(cx.gc, window), id)
             });
             // What opened through it keeps it as its opener: before the
             // local root's windows' are cleared with it.
@@ -837,12 +824,8 @@ impl ScriptEngine for V8Engine {
         }
         self.state().frames.push_remote(crate::frames::RemoteFrame {
             id,
-            token: init.token,
-            devtools_token: init.devtools_token,
-            replication: init.replication,
             surface_id: None,
             crashed: false,
-            window,
         });
         layout
     }
@@ -885,7 +868,7 @@ impl ScriptEngine for V8Engine {
         history_length: u32,
     ) {
         let state = self.state();
-        if let Some(window) = state.frames.remote(remote).map(|rf| rf.window.clone()) {
+        if let Some(window) = state.frames.remote_window(&state.dom, remote) {
             state.dom.mutate(|cx| {
                 cx.set_remote_window_page_state(
                     window.get(cx.gc),
@@ -960,15 +943,18 @@ impl ScriptEngine for V8Engine {
     }
 
     fn frame_token(&mut self, frame: FrameId) -> Option<dom_api::LocalFrameToken> {
-        self.state().frames.token(frame)
+        let state = self.state();
+        state.frames.token(&state.dom, frame)
     }
 
     fn frame_devtools_token(&mut self, frame: FrameId) -> Option<dom_api::DevToolsFrameToken> {
-        self.state().frames.devtools_token(frame)
+        let state = self.state();
+        state.frames.devtools_token(&state.dom, frame)
     }
 
     fn frame_of_token(&mut self, token: dom_api::LocalFrameToken) -> Option<FrameId> {
-        self.state().frames.of_token(token)
+        let state = self.state();
+        state.frames.of_token(&state.dom, token)
     }
 
     fn frame_of_document(&mut self, document: dom::NodeId) -> Option<FrameId> {
@@ -2480,15 +2466,13 @@ impl V8Engine {
                     })?;
                     Some((
                         local_root,
-                        known.token,
-                        known.devtools_token,
                         owner,
                         known.context.clone(),
                         known.document.clone(),
                     ))
                 })
         };
-        if let Some((local_root, token, devtools_token, owner, context, document)) = initial
+        if let Some((local_root, owner, context, document)) = initial
             && !self
                 .state()
                 .dom
@@ -2496,24 +2480,10 @@ impl V8Engine {
             && self.inherits_origin(&document, owner.is_none(), url)
         {
             let document = match owner {
-                Some(owner) => self.reuse_initial_window(
-                    frame,
-                    token,
-                    devtools_token,
-                    &context,
-                    url,
-                    time_origin,
-                    &owner,
-                ),
-                None => self.reuse_initial_top_window(
-                    frame,
-                    local_root,
-                    token,
-                    devtools_token,
-                    &context,
-                    url,
-                    time_origin,
-                ),
+                Some(owner) => self.reuse_initial_window(frame, &context, url, time_origin, &owner),
+                None => {
+                    self.reuse_initial_top_window(frame, local_root, &context, url, time_origin)
+                }
             };
             // The window has the capability its new document was committed
             // with (its initial `about:blank` had its creator's), and what
@@ -2533,14 +2503,13 @@ impl V8Engine {
             return Some(document);
         }
         let web_tests = self.settings.web_tests;
-        let (is_root, local_root, token, devtools_token, context_group) = {
+        let (is_root, local_root, devtools_token, context_group) = {
             let State { frames, dom, .. } = self.state();
             if let Some(root_data) = frames.local_root_data(frame) {
                 (
                     true,
                     root_data.id,
-                    root_data.local_token,
-                    root_data.devtools_token,
+                    frames.devtools_token(dom, frame)?,
                     root_data.context_group,
                 )
             } else {
@@ -2550,8 +2519,7 @@ impl V8Engine {
                 (
                     false,
                     local_root,
-                    existing.token,
-                    existing.devtools_token,
+                    frames.devtools_token(dom, existing.id)?,
                     root_data.context_group,
                 )
             }
@@ -2618,12 +2586,13 @@ impl V8Engine {
         let replaced = if is_root && before.is_none() {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
             let (state, _) = state_scope.state_mut();
-            state
+            let replaced = state
                 .frames
                 .local_root_data_mut(frame)
-                .and_then(|data| data.replaces.take())
-                .and_then(|replaced| state.frames.remove_remote(replaced))
-                .map(|replaced| replaced.window)
+                .and_then(|data| data.replaces.take());
+            // Its frame stays in the tree, and its record with it, till
+            // the new document's takes its place.
+            replaced.and_then(|replaced| state.frames.remote_window(&state.dom, replaced))
         } else {
             None
         };
@@ -2669,7 +2638,9 @@ impl V8Engine {
             let (state, mut no_gc) = scope.state_mut();
             // The frames in the document before go as the DOM's frame
             // shows the new one: their records here by its list.
-            let direct = state.dom.read(|cx| crate::frame_tree::children(cx, frame));
+            let direct = state
+                .dom
+                .read(|cx| crate::frame_tree::children_tokens(cx, frame));
             state.dom.mutate(|cx| {
                 let window = no_gc
                     .unwrap::<Window>(cx.gc, global)
@@ -2750,8 +2721,6 @@ impl V8Engine {
             };
             state.frames.set(crate::frames::Frame::new(
                 frame,
-                token,
-                devtools_token,
                 global_context,
                 document.clone(),
                 false,
@@ -2849,8 +2818,7 @@ impl V8Engine {
                     .frames
                     .local_root_data(local_root)
                     .and_then(|data| data.remote_parent)
-                    .and_then(|parent| state.frames.remote(parent))
-                    .map(|parent| parent.window.clone());
+                    .and_then(|parent| state.frames.remote_window(&state.dom, parent));
                 let below = state.dom.mutate(|cx| {
                     let Some(root) = cx.frame(local_root.0) else {
                         return Vec::new();

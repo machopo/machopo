@@ -2243,16 +2243,27 @@ pub trait ScriptHost {
     /// A child browsing context of frame `parent` went with its iframe:
     /// the browsing context discarded, with those in it. `gone` is the
     /// frames the DOM took out of the tree, its own first, each parent
-    /// before its children (`Cx::detach_frame`). Nothing by default.
-    fn discard_child(&mut self, parent: crate::FrameId, gone: &[crate::FrameId]) {
-        let _ = (parent, gone);
+    /// before its children (`Cx::detach_frame`); `token` what the browser
+    /// knows the first by, if its host said. Nothing by default.
+    fn discard_child(
+        &mut self,
+        parent: crate::FrameId,
+        token: Option<crate::FrameToken>,
+        gone: &[crate::FrameId],
+    ) {
+        let _ = (parent, token, gone);
     }
 
     /// Remote frame `frame`, a child of frame `parent`, went with its
     /// `<iframe>` (out of the DOM's tree already): drop its proxy and tell
-    /// the browser. Nothing by default.
-    fn discard_remote_child(&mut self, parent: crate::FrameId, frame: crate::FrameId) {
-        let _ = (parent, frame);
+    /// the browser, which knows it by `token`. Nothing by default.
+    fn discard_remote_child(
+        &mut self,
+        parent: crate::FrameId,
+        frame: crate::FrameId,
+        token: Option<crate::FrameToken>,
+    ) {
+        let _ = (parent, frame, token);
     }
 
     /// The frame of the remote window whose token is `target` is to

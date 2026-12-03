@@ -285,7 +285,9 @@ fn kind_of(scope: &mut Scope<'_, '_, '_>, object: v8::Local<'_, v8::Object>) -> 
         // A frame's of another process: a window too, whose members a
         // script of this one can't read to clone.
         if let Some(window) = no_gc.unwrap::<RemoteWindow>(cx.gc, object) {
-            return Kind::RemoteWindow(cx.remote_window_token(window));
+            // One whose frame is gone is known by nothing: a token no
+            // frame has, which the browser finds no window for.
+            return Kind::RemoteWindow(cx.remote_window_token(window).unwrap_or_default());
         }
         if no_gc.unwrap::<HtmlCollection>(cx.gc, object).is_some()
             || no_gc.unwrap::<NodeList>(cx.gc, object).is_some()

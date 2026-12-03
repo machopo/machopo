@@ -23,8 +23,6 @@ use crate::window::create_window_realm;
 /// `LocalFrameView`).
 pub(crate) struct LocalRootData {
     pub(crate) id: FrameId,
-    pub(crate) local_token: LocalFrameToken,
-    pub(crate) devtools_token: DevToolsFrameToken,
     /// The proxy of this subframe local root's parent in this renderer
     /// (`None` for a main-frame local root), as the browser told: its
     /// frame goes below that one's as its first document commits.
@@ -66,11 +64,6 @@ pub(crate) struct LocalRootData {
 /// hangs on it. Where it is among the others is the DOM's (`frame_tree`).
 pub(crate) struct Frame {
     pub(crate) id: FrameId,
-    /// Its IPC instance token (the browser's for a local root, freshly drawn
-    /// for a child iframe).
-    pub(crate) token: LocalFrameToken,
-    /// Its stable DevTools frame token.
-    pub(crate) devtools_token: DevToolsFrameToken,
     pub(crate) context: v8::Global<v8::Context>,
     /// Its realm's window's document: what the DOM's frame shows, but for
     /// the moments a frame is between two (as one is committed, or taken
@@ -129,19 +122,14 @@ pub(crate) fn take_pending(
 }
 
 /// What the engine keeps for a frame hosted in another renderer process
-/// (Blink's `blink::RemoteFrame`), by the number the DOM gave it: what
-/// the browser knows it by and told of it. Where it is among the others
-/// is the DOM's (`frame_tree`).
+/// (Blink's `blink::RemoteFrame`), by the number the DOM gave it: what its
+/// host draws for it. What the browser knows it by and told of it, its
+/// window, and where it is among the others are the DOM's (`frame_tree`).
 pub(crate) struct RemoteFrame {
     /// The number the DOM gave its frame.
     pub(crate) id: FrameId,
-    pub(crate) token: RemoteFrameToken,
-    pub(crate) devtools_token: DevToolsFrameToken,
-    pub(crate) replication: FrameReplicationState,
     pub(crate) surface_id: Option<dom_api::SurfaceId>,
     pub(crate) crashed: bool,
-    /// Its window, which script reaches (`dom::RemoteWindow`).
-    pub(crate) window: Persistent<dom::RemoteWindow>,
 }
 
 /// The engine's records of the DOM's frames, each table by the frame's
@@ -188,16 +176,16 @@ impl Frames {
     /// `page` closed: its proxies go (its local roots went before), their
     /// frames out of the DOM's tree.
     pub(crate) fn close_page(&mut self, dom: &mut Dom, page: PageId) {
-        let of_page: Vec<RemoteFrameToken> = dom.read(|cx| {
+        let of_page: Vec<FrameId> = dom.read(|cx| {
             self.remote_frames
-                .values()
-                .filter(|rf| frame_tree::page(cx, rf.id) == Some(page))
-                .map(|rf| rf.token)
+                .keys()
+                .copied()
+                .filter(|&id| frame_tree::page(cx, id) == Some(page))
                 .collect()
         });
-        for token in of_page {
+        for id in of_page {
             // Gone already, if it was below one that went before it.
-            let _ = self.detach_remote(dom, token);
+            let _ = self.detach_remote_id(dom, id);
         }
     }
 
@@ -208,8 +196,17 @@ impl Frames {
         dom: &mut Dom,
         token: RemoteFrameToken,
     ) -> Option<RemoteFrame> {
-        let removed = self.remove_remote(token)?;
-        let gone = dom.mutate(|cx| cx.detach_remote_window(removed.window.get(cx.gc)));
+        let id = self.remote(dom, token)?;
+        self.detach_remote_id(dom, id)
+    }
+
+    fn detach_remote_id(&mut self, dom: &mut Dom, id: FrameId) -> Option<RemoteFrame> {
+        let removed = self.remote_frames.remove(&id)?;
+        let gone = dom.mutate(|cx| {
+            frame_tree::remote_window(cx, id)
+                .map(|window| cx.detach_remote_window(window))
+                .unwrap_or_default()
+        });
         self.remotes_gone(&gone);
         Some(removed)
     }
@@ -222,19 +219,12 @@ impl Frames {
 
     /// The records of a new local root, `id` its frame's number (the
     /// DOM's: `new_root_frame`).
-    pub(crate) fn create_local_root(
-        &mut self,
-        id: FrameId,
-        local_token: LocalFrameToken,
-        devtools_token: DevToolsFrameToken,
-    ) -> FrameId {
+    pub(crate) fn create_local_root(&mut self, id: FrameId) -> FrameId {
         let context_group = self.context_groups.get_next();
         self.local_roots.insert(
             id,
             LocalRootData {
                 id,
-                local_token,
-                devtools_token,
                 remote_parent: None,
                 replaces: None,
                 opener: None,
@@ -302,8 +292,7 @@ impl Frames {
         let replaces = self
             .local_root_data(frame)
             .and_then(|data| data.replaces)
-            .and_then(|replaces| self.remote(replaces))
-            .map(|replaces| replaces.id);
+            .and_then(|replaces| self.remote(dom, replaces));
         dom.read(|cx| {
             frame_tree::is_main_frame(cx, frame)
                 || replaces.is_some_and(|replaces| frame_tree::is_main_frame(cx, replaces))
@@ -318,28 +307,53 @@ impl Frames {
         dom: &mut Dom,
         init: &RemoteFrameInit,
     ) -> Option<Persistent<dom::RemoteWindow>> {
-        let existing = self
-            .remote_frames
-            .values_mut()
-            .find(|rf| rf.token == init.token)?;
-        existing.devtools_token = init.devtools_token;
-        existing.replication = init.replication.clone();
-        existing.crashed = false;
-        if init.is_main_frame {
-            dom.mutate(|cx| frame_tree::set_main_frame(cx, existing.id));
-        }
-        Some(existing.window.clone())
+        let id = self.remote(dom, init.token)?;
+        self.remote_frames.get_mut(&id)?.crashed = false;
+        dom.mutate(|cx| {
+            frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
+            frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
+            if init.is_main_frame {
+                frame_tree::set_main_frame(cx, id);
+            }
+        });
+        self.remote_window(dom, init.token)
     }
 
-    pub(crate) fn remote(&self, token: RemoteFrameToken) -> Option<&RemoteFrame> {
-        self.remote_frames.values().find(|rf| rf.token == token)
+    /// The proxy the browser knows by `token`: its frame's number.
+    pub(crate) fn remote(&self, dom: &Dom, token: RemoteFrameToken) -> Option<FrameId> {
+        dom.read(|cx| frame_tree::remote_of_token(cx, token))
+    }
+
+    /// Proxy `token`'s window.
+    pub(crate) fn remote_window(
+        &self,
+        dom: &Dom,
+        token: RemoteFrameToken,
+    ) -> Option<Persistent<dom::RemoteWindow>> {
+        let id = self.remote(dom, token)?;
+        dom.read(|cx| {
+            frame_tree::remote_window(cx, id).map(|window| Persistent::new(cx.gc, window))
+        })
+    }
+
+    /// The windows of the proxies.
+    pub(crate) fn remote_windows(&self, dom: &Dom) -> Vec<Persistent<dom::RemoteWindow>> {
+        dom.read(|cx| {
+            self.remote_frames
+                .keys()
+                .filter_map(|&id| frame_tree::remote_window(cx, id))
+                .map(|window| Persistent::new(cx.gc, window))
+                .collect()
+        })
     }
 
     /// The proxy of `owner` (an `<iframe>`), if its document is in another
-    /// process.
-    pub(crate) fn remote_of_owner(&self, dom: &Dom, owner: NodeId) -> Option<&RemoteFrame> {
-        let id = dom.read(|cx| frame_tree::remote_of_owner(cx, cx.node_by_id(owner)?))?;
-        self.remote_frames.get(&id)
+    /// process: what the browser knows it by.
+    pub(crate) fn remote_of_owner(&self, dom: &Dom, owner: NodeId) -> Option<RemoteFrameToken> {
+        dom.read(|cx| {
+            let id = frame_tree::remote_of_owner(cx, cx.node_by_id(owner)?)?;
+            frame_tree::remote_token(cx, id)
+        })
     }
 
     /// The proxy of `owner`'s token, with the local root that embeds it.
@@ -348,18 +362,12 @@ impl Frames {
         dom: &Dom,
         owner: NodeId,
     ) -> Option<(RemoteFrameToken, FrameId)> {
-        let remote = self.remote_of_owner(dom, owner)?;
-        let local_root = dom.read(|cx| frame_tree::embedding_local_root(cx, remote.id))?;
-        Some((remote.token, local_root))
-    }
-
-    /// What the browser knows frame `id` by, of this process or not.
-    fn frame_token(&self, id: FrameId) -> Option<FrameToken> {
-        self.token(id).map(FrameToken::Local).or_else(|| {
-            self.remote_frames
-                .values()
-                .find(|rf| rf.id == id)
-                .map(|rf| FrameToken::Remote(rf.token))
+        dom.read(|cx| {
+            let id = frame_tree::remote_of_owner(cx, cx.node_by_id(owner)?)?;
+            Some((
+                frame_tree::remote_token(cx, id)?,
+                frame_tree::embedding_local_root(cx, id)?,
+            ))
         })
     }
 
@@ -370,27 +378,22 @@ impl Frames {
         dom: &Dom,
         token: RemoteFrameToken,
     ) -> Option<RemoteFrameInfo> {
-        let remote = self.remote(token)?;
-        let (page, parent, owner, is_main_frame) = dom.read(|cx| {
-            let frame = cx.frame(remote.id.0)?;
-            Some((
-                frame_tree::page(cx, remote.id),
-                cx.frame_parent(frame)
-                    .map(|parent| FrameId(cx.frame_id(parent))),
-                cx.frame_owner_element(frame).map(|owner| cx.node_id(owner)),
-                cx.frame_is_main_frame(frame),
-            ))
-        })?;
-        Some(RemoteFrameInfo {
-            token: remote.token,
-            devtools_token: remote.devtools_token,
-            page: page?,
-            parent: parent.and_then(|parent| self.frame_token(parent)),
-            owner,
-            is_main_frame,
-            replication: remote.replication.clone(),
-            surface_id: remote.surface_id,
-            crashed: remote.crashed,
+        let id = self.remote(dom, token)?;
+        let remote = self.remote_frames.get(&id)?;
+        dom.read(|cx| {
+            let frame = cx.frame(id.0)?;
+            Some(RemoteFrameInfo {
+                token,
+                devtools_token: frame_tree::devtools_token(cx, id)?,
+                page: frame_tree::page(cx, id)?,
+                parent: cx
+                    .frame_parent(frame)
+                    .and_then(|parent| frame_tree::frame_token(cx, FrameId(cx.frame_id(parent)))),
+                owner: cx.frame_owner_element(frame).map(|owner| cx.node_id(owner)),
+                is_main_frame: cx.frame_is_main_frame(frame),
+                surface_id: remote.surface_id,
+                crashed: remote.crashed,
+            })
         })
     }
 
@@ -399,27 +402,25 @@ impl Frames {
         self.remote_frames.remove(&id)
     }
 
-    pub(crate) fn remove_remote(&mut self, token: RemoteFrameToken) -> Option<RemoteFrame> {
-        let id = self.remote(token)?.id;
-        self.remote_frames.remove(&id)
-    }
-
+    /// What the browser tells of proxy `token` now. Its window, for its
+    /// name and origin.
     pub(crate) fn update_replication_state(
         &mut self,
+        dom: &mut Dom,
         token: RemoteFrameToken,
-        replication: FrameReplicationState,
+        replication: &FrameReplicationState,
     ) -> Option<Persistent<dom::RemoteWindow>> {
-        let rf = self
-            .remote_frames
-            .values_mut()
-            .find(|rf| rf.token == token)?;
-        rf.replication = replication;
-        rf.crashed = false;
-        Some(rf.window.clone())
+        let id = self.remote(dom, token)?;
+        self.remote_frames.get_mut(&id)?.crashed = false;
+        dom.mutate(|cx| frame_tree::set_replicated_sandbox(cx, id, replication.sandbox));
+        self.remote_window(dom, token)
     }
 
-    pub(crate) fn mark_remote_crashed(&mut self, token: RemoteFrameToken) -> bool {
-        let Some(rf) = self.remote_frames.values_mut().find(|rf| rf.token == token) else {
+    pub(crate) fn mark_remote_crashed(&mut self, dom: &Dom, token: RemoteFrameToken) -> bool {
+        let Some(rf) = self
+            .remote(dom, token)
+            .and_then(|id| self.remote_frames.get_mut(&id))
+        else {
             return false;
         };
         rf.crashed = true;
@@ -429,10 +430,14 @@ impl Frames {
 
     pub(crate) fn set_remote_surface(
         &mut self,
+        dom: &Dom,
         token: RemoteFrameToken,
         surface_id: Option<dom_api::SurfaceId>,
     ) -> bool {
-        let Some(rf) = self.remote_frames.values_mut().find(|rf| rf.token == token) else {
+        let Some(rf) = self
+            .remote(dom, token)
+            .and_then(|id| self.remote_frames.get_mut(&id))
+        else {
             return false;
         };
         rf.surface_id = surface_id;
@@ -454,7 +459,7 @@ impl Frames {
                 .filter(|rf| frame_tree::embedding_local_root(cx, rf.id) == Some(root))
                 .filter_map(|rf| {
                     Some(dom_api::RemoteFrameAttachment {
-                        token: rf.token,
+                        token: frame_tree::remote_token(cx, rf.id)?,
                         owner: cx.node_id(frame_tree::owner(cx, rf.id)?),
                         surface_id: rf.surface_id,
                         crashed: rf.crashed,
@@ -577,19 +582,13 @@ impl Frames {
     }
 
     /// The IPC token of frame `id` (local root or child frame).
-    pub(crate) fn token(&self, id: FrameId) -> Option<LocalFrameToken> {
-        if let Some(root) = self.local_root_data(id) {
-            return Some(root.local_token);
-        }
-        self.get(id).map(|frame| frame.token)
+    pub(crate) fn token(&self, dom: &Dom, id: FrameId) -> Option<LocalFrameToken> {
+        dom.read(|cx| frame_tree::token(cx, id))
     }
 
     /// The stable DevTools token of frame `id` (local root or child frame).
-    pub(crate) fn devtools_token(&self, id: FrameId) -> Option<DevToolsFrameToken> {
-        if let Some(root) = self.local_root_data(id) {
-            return Some(root.devtools_token);
-        }
-        self.get(id).map(|frame| frame.devtools_token)
+    pub(crate) fn devtools_token(&self, dom: &Dom, id: FrameId) -> Option<DevToolsFrameToken> {
+        dom.read(|cx| frame_tree::devtools_token(cx, id))
     }
 
     /// Child frame `id` has its new document `document`: its local root's
@@ -598,7 +597,7 @@ impl Frames {
         let Some(root) = self.local_root_of(dom, id) else {
             return;
         };
-        let Some(token) = self.devtools_token(id) else {
+        let Some(token) = self.devtools_token(dom, id) else {
             return;
         };
         if let Some(client) = self
@@ -610,14 +609,8 @@ impl Frames {
     }
 
     /// The frame (local root or child) whose instance token is `token`.
-    pub(crate) fn of_token(&self, token: LocalFrameToken) -> Option<FrameId> {
-        if let Some(root) = self.local_roots.values().find(|r| r.local_token == token) {
-            return Some(root.id);
-        }
-        self.frames
-            .values()
-            .find(|frame| frame.token == token)
-            .map(|frame| frame.id)
+    pub(crate) fn of_token(&self, dom: &Dom, token: LocalFrameToken) -> Option<FrameId> {
+        dom.read(|cx| frame_tree::of_token(cx, token))
     }
 
     /// The active document of the local frame with `token` inside local root
@@ -628,7 +621,7 @@ impl Frames {
         root: FrameId,
         token: LocalFrameToken,
     ) -> Option<NodeRoot> {
-        let frame = self.frames.values().find(|frame| frame.token == token)?;
+        let frame = self.get(self.of_token(dom, token)?)?;
         (self.local_root_of(dom, frame.id) == Some(root)).then(|| frame.document.clone())
     }
 
@@ -640,10 +633,10 @@ impl Frames {
         root: FrameId,
         token: RemoteFrameToken,
     ) -> Option<NodeRoot> {
-        let remote = self.remote(token)?;
+        let remote = self.remote(dom, token)?;
         dom.read(|cx| {
-            (frame_tree::embedding_local_root(cx, remote.id) == Some(root))
-                .then(|| frame_tree::owner(cx, remote.id).map(|owner| cx.root(owner)))?
+            (frame_tree::embedding_local_root(cx, remote) == Some(root))
+                .then(|| frame_tree::owner(cx, remote).map(|owner| cx.root(owner)))?
         })
     }
 
@@ -659,17 +652,22 @@ impl Frames {
             .filter_map(|frame| self.get(frame))
     }
 
-    /// The document each frame here shows, with the frame and whether it
-    /// is of local root `root`: for a caller that cannot read the DOM as
-    /// it asks (it has lent it).
-    pub(crate) fn shown_documents(&self, dom: &Dom, root: FrameId) -> Vec<(NodeId, FrameId, bool)> {
+    /// The document each frame here shows, with the frame, whether it is
+    /// of local root `root`, and what DevTools knows the frame by: for a
+    /// caller that cannot read the DOM as it asks (it has lent it).
+    pub(crate) fn shown_documents(
+        &self,
+        dom: &Dom,
+        root: FrameId,
+    ) -> Vec<(NodeId, FrameId, bool, Option<DevToolsFrameToken>)> {
         dom.read(|cx| {
             self.frames
                 .values()
                 .filter_map(|frame| {
                     let document = frame_tree::document(cx, frame.id)?;
                     let in_root = frame_tree::local_root(cx, frame.id) == Some(root);
-                    Some((cx.node_id(document), frame.id, in_root))
+                    let token = frame_tree::devtools_token(cx, frame.id);
+                    Some((cx.node_id(document), frame.id, in_root, token))
                 })
                 .collect()
         })
@@ -692,8 +690,6 @@ impl Frames {
     pub(crate) fn set(&mut self, mut frame: Frame) {
         match self.frames.get_mut(&frame.id) {
             Some(old) => {
-                frame.token = old.token;
-                frame.devtools_token = old.devtools_token;
                 frame.navigation = old.navigation.take();
                 if old.context == frame.context {
                     frame.modules = old.modules.take();
@@ -711,11 +707,12 @@ impl Frames {
     /// the DOM took out of its tree below local root `root`
     /// (`Cx::detach_frame`'s list). `root`'s client hears of those of
     /// `direct`, the ones that were children of the frame whose document
-    /// went: the browser takes what is below each with it.
+    /// went, by what the browser knows each by (read before the DOM took
+    /// them out): the browser takes what is below each with it.
     pub(crate) fn take_gone(
         &mut self,
         root: FrameId,
-        direct: &[FrameId],
+        direct: &[(FrameId, FrameToken)],
         gone: &[FrameId],
     ) -> Vec<Frame> {
         let removed = self.remove_ids(gone);
@@ -730,11 +727,8 @@ impl Frames {
             data.changed = true;
         }
         if let Some(client) = &mut data.client {
-            for child in removed.iter().filter(|frame| direct.contains(&frame.id)) {
-                client.frame_detached(FrameToken::Local(child.token));
-            }
-            for remote in removed_remotes.iter().filter(|rf| direct.contains(&rf.id)) {
-                client.frame_detached(FrameToken::Remote(remote.token));
+            for (_, token) in direct {
+                client.frame_detached(*token);
             }
         }
         removed
@@ -776,16 +770,12 @@ fn in_order(frames: &[FrameId]) -> Vec<FrameId> {
 impl Frame {
     pub(crate) fn new(
         id: FrameId,
-        token: LocalFrameToken,
-        devtools_token: DevToolsFrameToken,
         context: v8::Global<v8::Context>,
         document: NodeRoot,
         initial: bool,
     ) -> Self {
         Self {
             id,
-            token,
-            devtools_token,
             context,
             document,
             initial,
@@ -926,8 +916,8 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
                 .map(|name| name.borrow().to_string())
                 .unwrap_or_default()
         });
-        let parent_token = state.frames.token(parent);
-        let parent_devtools = state.frames.devtools_token(parent);
+        let parent_token = state.frames.token(&state.dom, parent);
+        let parent_devtools = state.frames.devtools_token(&state.dom, parent);
         if let (Some(parent_token), Some(parent_devtools)) = (parent_token, parent_devtools)
             && let Some(client) = state
                 .frames
@@ -987,14 +977,12 @@ pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> O
             .unwrap_or_default();
         cx.set_window_name(window, name);
     });
-    state.frames.set(Frame::new(
-        id,
-        token,
-        devtools_token,
-        global,
-        document.clone(),
-        true,
-    ));
+    state
+        .dom
+        .read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
+    state
+        .frames
+        .set(Frame::new(id, global, document.clone(), true));
     if let Some(data) = state.frames.local_root_data_mut(local_root) {
         data.changed = true;
     }
@@ -1053,7 +1041,8 @@ pub(crate) fn related_remote_windows(
             .remote_frames
             .values()
             .filter(|rf| frame_tree::is_main_frame(cx, rf.id))
-            .map(|rf| rf.window.clone())
+            .filter_map(|rf| frame_tree::remote_window(cx, rf.id))
+            .map(|window| Persistent::new(cx.gc, window))
             .collect()
     })
 }
@@ -1080,7 +1069,7 @@ pub(crate) fn open_window(
         else {
             return dom_api::OpenedWindow::Blocked;
         };
-        let Some(token) = state.frames.token(frame) else {
+        let Some(token) = state.frames.token(&state.dom, frame) else {
             return dom_api::OpenedWindow::Blocked;
         };
         let Some(client) = state
@@ -1123,9 +1112,10 @@ pub(crate) fn open_window(
             PageId(cx.page_id(cx.create_page(related, focused, hidden)))
         });
         let root = new_root_frame(&mut state.dom, page_id);
-        let root = state
-            .frames
-            .create_local_root(root, local_token, devtools_token);
+        state
+            .dom
+            .read(|cx| frame_tree::set_tokens(cx, root, local_token.0, devtools_token));
+        let root = state.frames.create_local_root(root);
         let context_group = state
             .frames
             .local_root_data(root)
@@ -1232,14 +1222,9 @@ pub(crate) fn open_window(
             );
         }
     });
-    state.frames.set(Frame::new(
-        root,
-        local_token,
-        devtools_token,
-        global,
-        document.clone(),
-        true,
-    ));
+    state
+        .frames
+        .set(Frame::new(root, global, document.clone(), true));
     dom_api::OpenedWindow::Opened(document)
 }
 
@@ -1263,7 +1248,7 @@ pub(crate) fn frame_policy_changed(
         .and_then(|document| state.frames.of_document(&state.dom, document))
         .and_then(|frame| Some((frame.id, state.frames.local_root_of(&state.dom, frame.id)?)))
     {
-        let Some(token) = state.frames.token(id) else {
+        let Some(token) = state.frames.token(&state.dom, id) else {
             return;
         };
         if let Some(client) = state
@@ -1320,10 +1305,10 @@ pub(crate) fn navigate_child(
         let here = state
             .dom
             .read(|cx| dom_api::child_navigation_here(cx, frame_document.get(cx.gc), &navigation));
-        let token = state.frames.token(id);
+        let token = state.frames.token(&state.dom, id);
         let asked = dom_api::ChildNavigationAsked {
             frame: token.map(FrameToken::Local),
-            parent: parent.and_then(|parent| state.frames.token(parent)),
+            parent: parent.and_then(|parent| state.frames.token(&state.dom, parent)),
             owner,
             document: Some(&frame_document),
             initial,
@@ -1392,7 +1377,7 @@ pub(crate) fn navigate_child(
     let parent_token = state
         .frames
         .of_document(&state.dom, owner_doc_id)
-        .map(|parent| parent.token);
+        .and_then(|parent| state.frames.token(&state.dom, parent.id));
     let asked = dom_api::ChildNavigationAsked {
         frame: Some(FrameToken::Remote(remote_token)),
         parent: parent_token,
@@ -1448,8 +1433,8 @@ pub(crate) fn navigate(
         None => frame,
     };
     let asked = dom_api::NavigationAsked {
-        frame: state.frames.token(frame),
-        initiator: state.frames.token(initiator),
+        frame: state.frames.token(&state.dom, frame),
+        initiator: state.frames.token(&state.dom, initiator),
         top: is_top,
         document,
         navigation: &navigation,
@@ -1541,7 +1526,7 @@ pub(crate) fn open_storage_area(
     let (state, _) = scope.state();
     let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
     let frame = state.frames.of_document(&state.dom, id)?;
-    let token = frame.token;
+    let token = state.frames.token(&state.dom, frame.id)?;
     let host = state
         .frames
         .local_root_data(state.frames.local_root_of(&state.dom, frame.id)?)?
@@ -1657,7 +1642,7 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                         Some((
                             f.id,
                             state.frames.local_root_of(&state.dom, f.id)?,
-                            f.devtools_token,
+                            state.frames.devtools_token(&state.dom, f.id)?,
                         ))
                     })
                 else {
@@ -1748,16 +1733,18 @@ pub(crate) fn send_image_fetches(state: &mut crate::state::State, root: FrameId)
     // Which frame shows each document, read before the DOM is lent to
     // the sending (which asks of each fetch's document).
     let shown = frames.shown_documents(&state.dom, root);
+    let root_token = frames.devtools_token(&state.dom, root);
     let frame_of = |document| shown.iter().find(|(shown, ..)| *shown == document);
     dom_api::send_image_fetches_for(
         &mut state.dom,
         sink.as_mut(),
-        |document| frame_of(document).is_none_or(|&(_, _, in_root)| in_root),
+        |document| frame_of(document).is_none_or(|&(_, _, in_root, _)| in_root),
         &|document| {
-            let frame = frame_of(document).map_or(root, |&(_, frame, _)| frame);
+            let (frame, token) = frame_of(document)
+                .map_or((root, root_token), |&(_, frame, _, token)| (frame, token));
             (
                 frame,
-                frames.devtools_token(frame).map(|token| token.to_string()),
+                token.map(|token| token.to_string()),
                 frames.get(frame).map(|frame| frame.document.clone()),
             )
         },
@@ -1789,18 +1776,18 @@ pub(crate) fn send_script_fetches(state: &mut crate::state::State, root: FrameId
     let frame_of = |document| {
         shown
             .iter()
-            .find(|&&(shown, _, in_root)| shown == document && in_root)
-            .and_then(|&(_, frame, _)| frames.get(frame))
+            .find(|&&(shown, _, in_root, _)| shown == document && in_root)
+            .and_then(|&(_, frame, _, token)| Some((frames.get(frame)?, token)))
     };
     dom_api::send_script_fetches_for(
         &mut state.dom,
         sink.as_mut(),
         |document| frame_of(document).is_some(),
         &|document| {
-            let frame = frame_of(document)?;
+            let (frame, token) = frame_of(document)?;
             Some((
                 frame.id,
-                Some(frame.devtools_token.to_string()),
+                token.map(|token| token.to_string()),
                 Some(frame.document.clone()),
             ))
         },
@@ -1827,7 +1814,7 @@ pub(crate) fn tell_lifecycle(
     let Some((local_root, token, document)) = state.frames.get(frame).and_then(|f| {
         Some((
             state.frames.local_root_of(&state.dom, f.id)?,
-            f.devtools_token,
+            state.frames.devtools_token(&state.dom, f.id)?,
             f.document.clone(),
         ))
     }) else {
@@ -1865,7 +1852,10 @@ pub(crate) fn send_sheet_fetches(state: &mut crate::state::State, root: FrameId)
         .map(|frame| {
             (
                 frame.id,
-                Some(frame.devtools_token.to_string()),
+                state
+                    .frames
+                    .devtools_token(&state.dom, frame.id)
+                    .map(|token| token.to_string()),
                 frame.document.clone(),
             )
         })
@@ -1984,7 +1974,7 @@ fn new_child_frame(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> FrameId {
 fn frames_gone(
     scope: &mut Scope<'_, '_, '_>,
     local_root: FrameId,
-    direct: &[FrameId],
+    direct: &[(FrameId, FrameToken)],
     gone: &[FrameId],
 ) {
     let (state, _) = scope.state_mut();
@@ -2007,8 +1997,14 @@ fn frames_gone(
 }
 
 /// A child frame of `parent` went with its iframe, and those below it:
-/// `gone`, the frames the DOM took out of its tree, its own first.
-pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, parent: FrameId, gone: &[FrameId]) {
+/// `gone`, the frames the DOM took out of its tree, its own first, which
+/// the browser knows by `token`.
+pub(crate) fn discard_child(
+    scope: &mut Scope<'_, '_, '_>,
+    parent: FrameId,
+    token: Option<FrameToken>,
+    gone: &[FrameId],
+) {
     let (state, _) = scope.state_mut();
     let Some(&frame) = gone.first() else {
         return;
@@ -2016,7 +2012,8 @@ pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, parent: FrameId, gone
     let Some(local_root) = state.frames.local_root_of(&state.dom, parent) else {
         return;
     };
-    frames_gone(scope, local_root, &[frame], gone);
+    let direct: Vec<_> = token.map(|token| (frame, token)).into_iter().collect();
+    frames_gone(scope, local_root, &direct, gone);
     // No longer shown: its local root's layout drops its view of it.
     let (state, _) = scope.state_mut();
     if let Some(mut layout) = state.layouts.lend_root(local_root) {
@@ -2029,17 +2026,22 @@ pub(crate) fn discard_child(scope: &mut Scope<'_, '_, '_>, parent: FrameId, gone
 /// its iframe (the DOM took it out of its tree): its proxy's record goes,
 /// and the browser hears through `parent`'s local root's client
 /// (`FrameClient::frame_detached(FrameToken::Remote(..))`).
-pub(crate) fn discard_remote_child(scope: &mut Scope<'_, '_, '_>, parent: FrameId, frame: FrameId) {
+pub(crate) fn discard_remote_child(
+    scope: &mut Scope<'_, '_, '_>,
+    parent: FrameId,
+    frame: FrameId,
+    token: Option<FrameToken>,
+) {
     let (state, _) = scope.state_mut();
-    let Some(removed) = state.frames.remove_remote_id(frame) else {
+    if state.frames.remove_remote_id(frame).is_none() {
         return;
-    };
+    }
     if let Some(local_root) = state.frames.local_root_of(&state.dom, parent)
         && let Some(data) = state.frames.local_root_data_mut(local_root)
     {
         data.changed = true;
-        if let Some(client) = data.client.as_mut() {
-            client.frame_detached(FrameToken::Remote(removed.token));
+        if let (Some(client), Some(token)) = (data.client.as_mut(), token) {
+            client.frame_detached(token);
         }
     }
 }
@@ -2091,13 +2093,13 @@ pub(crate) fn window_of_token(
     match token {
         FrameToken::Local(local) => state
             .frames
-            .of_token(local)
+            .of_token(&state.dom, local)
             .and_then(|id| state.frames.get(id))
             .map(|frame| WindowRoot::Local(frame.document.clone())),
         FrameToken::Remote(remote) => state
             .frames
-            .remote(remote)
-            .map(|rf| WindowRoot::Remote(rf.window.clone())),
+            .remote_window(&state.dom, remote)
+            .map(WindowRoot::Remote),
     }
 }
 
@@ -2116,12 +2118,7 @@ pub(crate) fn retarget_openers(
         .filter(|existing| state.frames.is_main_frame(&state.dom, existing.id))
         .map(|existing| existing.document.clone())
         .collect();
-    let remotes: Vec<Persistent<dom::RemoteWindow>> = state
-        .frames
-        .remote_frames
-        .values()
-        .map(|rf| rf.window.clone())
-        .collect();
+    let remotes = state.frames.remote_windows(&state.dom);
     state.dom.mutate(|cx| {
         let (Some(before), Some(after)) = (before.get(cx), after.get(cx)) else {
             return;
@@ -2156,7 +2153,7 @@ pub(crate) fn set_frame_opener(
 ) {
     // A local root with no document yet: its first one's window takes it.
     if let FrameToken::Local(local) = frame
-        && let Some(id) = state.frames.of_token(local)
+        && let Some(id) = state.frames.of_token(&state.dom, local)
         && state.frames.get(id).is_none_or(|frame| frame.initial)
         && let Some(data) = state.frames.local_root_data_mut(id)
     {
@@ -2188,12 +2185,7 @@ pub(crate) fn clear_openers_to<'a>(
         .filter(|existing| state.frames.is_main_frame(&state.dom, existing.id))
         .map(|existing| existing.document.clone())
         .collect();
-    let remotes: Vec<Persistent<dom::RemoteWindow>> = state
-        .frames
-        .remote_frames
-        .values()
-        .map(|rf| rf.window.clone())
-        .collect();
+    let remotes = state.frames.remote_windows(&state.dom);
     state.dom.mutate(|cx| {
         let removed_windows: Vec<_> = documents
             .into_iter()
@@ -2241,10 +2233,7 @@ pub(crate) fn discard_descendants(scope: &mut Scope<'_, '_, '_>, frame: FrameId)
         let mut gone = Vec::new();
         let children = cx.frame(frame.0).map(|frame| cx.frame_children(frame));
         let children = children.unwrap_or_default();
-        let direct: Vec<FrameId> = children
-            .iter()
-            .map(|&child| FrameId(cx.frame_id(child)))
-            .collect();
+        let direct = frame_tree::children_tokens(cx, frame);
         for child in children {
             gone.extend(cx.detach_frame(child).into_iter().map(FrameId));
         }
@@ -2286,20 +2275,18 @@ pub(crate) fn create_remote_frame(scope: &mut Scope<'_, '_, '_>, init: RemoteFra
         return;
     }
     let parent = match init.parent {
-        Some(FrameToken::Remote(parent)) => state.frames.remote(parent).map(|rf| rf.window.clone()),
+        Some(FrameToken::Remote(parent)) => state.frames.remote_window(&state.dom, parent),
         _ => None,
     };
     // The sibling before it: a proxy's window, or a local root's document's.
     let previous_remote = match init.previous_sibling {
-        Some(FrameToken::Remote(previous)) => {
-            state.frames.remote(previous).map(|rf| rf.window.clone())
-        }
+        Some(FrameToken::Remote(previous)) => state.frames.remote_window(&state.dom, previous),
         _ => None,
     };
     let previous_local = match init.previous_sibling {
         Some(FrameToken::Local(previous)) => state
             .frames
-            .of_token(previous)
+            .of_token(&state.dom, previous)
             .and_then(|id| state.frames.get(id))
             .map(|frame| frame.document.clone()),
         _ => None,
@@ -2320,8 +2307,12 @@ pub(crate) fn create_remote_frame(scope: &mut Scope<'_, '_, '_>, init: RemoteFra
         let window = cx.create_remote_window(init.token.0, init.replication.name.clone(), parent);
         cx.set_remote_window_origin(window, replicated_origin(&init.replication));
         let id = frame_tree::of_remote_window(cx, window);
-        if let Some(id) = id.filter(|_| init.is_main_frame) {
-            frame_tree::set_main_frame(cx, id);
+        if let Some(id) = id {
+            frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
+            frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
+            if init.is_main_frame {
+                frame_tree::set_main_frame(cx, id);
+            }
         }
         (Persistent::new(cx.gc, window), id)
     });
@@ -2332,12 +2323,8 @@ pub(crate) fn create_remote_frame(scope: &mut Scope<'_, '_, '_>, init: RemoteFra
     let (state, _) = scope.state_mut();
     state.frames.push_remote(RemoteFrame {
         id,
-        token: init.token,
-        devtools_token: init.devtools_token,
-        replication: init.replication,
         surface_id: None,
         crashed: false,
-        window,
     });
 }
 
@@ -2355,7 +2342,7 @@ pub(crate) fn swap_local_to_remote(
 ) -> Option<FrameId> {
     let frame_id = {
         let (state, _) = scope.state();
-        let id = state.frames.of_token(local_token)?;
+        let id = state.frames.of_token(&state.dom, local_token)?;
         state.frames.get(id)?;
         state.dom.read(|cx| {
             frame_tree::local_parent(cx, id)?;
@@ -2379,7 +2366,7 @@ pub(crate) fn swap_local_to_remote(
         (
             local_root,
             owner,
-            frame.devtools_token,
+            state.frames.devtools_token(&state.dom, frame_id)?,
             frame.context.clone(),
         )
     };
@@ -2414,10 +2401,13 @@ pub(crate) fn swap_local_to_remote(
             dom::RemoteWindowParent::Owner(owner_ref),
         );
         cx.set_remote_window_origin(window, replicated_origin(&replication));
-        (
-            Persistent::new(cx.gc, window),
-            frame_tree::of_remote_window(cx, window),
-        )
+        let id = frame_tree::of_remote_window(cx, window);
+        if let Some(id) = id {
+            // DevTools knows it by what it knew the frame it replaces by.
+            frame_tree::set_tokens(cx, id, remote_token.0, devtools_token);
+            frame_tree::set_replicated_sandbox(cx, id, replication.sandbox);
+        }
+        (Persistent::new(cx.gc, window), id)
     });
     let id = id?;
     if let Some(mut layout) = state.layouts.lend_root(local_root) {
@@ -2429,12 +2419,8 @@ pub(crate) fn swap_local_to_remote(
     let (state, _) = scope.state_mut();
     state.frames.push_remote(RemoteFrame {
         id,
-        token: remote_token,
-        devtools_token,
-        replication,
         surface_id: None,
         crashed: false,
-        window,
     });
     if let Some(data) = state.frames.local_root_data_mut(local_root) {
         data.changed = true;
@@ -2455,11 +2441,11 @@ pub(crate) fn swap_remote_to_local(
 ) -> Option<FrameId> {
     let (owner, local_root, parent_id, context_group, replicated_name, proxy) = {
         let (state, mut no_gc) = scope.state_mut();
-        let existing = state.frames.remote(remote_token)?;
+        let existing = state.frames.remote(&state.dom, remote_token)?;
         let owner = state
             .dom
-            .read(|cx| frame_tree::owner(cx, existing.id).map(|owner| cx.root(owner)))?;
-        let window = existing.window.clone();
+            .read(|cx| frame_tree::owner(cx, existing).map(|owner| cx.root(owner)))?;
+        let window = state.frames.remote_window(&state.dom, remote_token)?;
         let (connected, owner_doc_id) = state.dom.read(|cx| {
             let owner = owner.get(cx.gc);
             (cx.is_connected(owner), cx.node_id(cx.document_of(owner)))
@@ -2475,16 +2461,20 @@ pub(crate) fn swap_remote_to_local(
         // Its global proxy, which the new realm is made with: the window
         // the page holds stays the same object as its document comes back
         // to this process.
-        let proxy = state
-            .dom
-            .read(|cx| no_gc.wrapper(cx.object_wrapper_edge(window.get(cx.gc).into())));
-        let removed = state.frames.detach_remote(&mut state.dom, remote_token)?;
+        let (proxy, replicated_name) = state.dom.read(|cx| {
+            let window = window.get(cx.gc);
+            (
+                no_gc.wrapper(cx.object_wrapper_edge(window.into())),
+                cx.remote_window_name(window),
+            )
+        });
+        state.frames.detach_remote(&mut state.dom, remote_token)?;
         (
             owner,
             local_root,
             parent_id,
             context_group,
-            removed.replication.name,
+            replicated_name,
             proxy,
         )
     };
@@ -2569,14 +2559,12 @@ pub(crate) fn swap_remote_to_local(
         }
         (cx.node_id(parent_doc), cx.node_id(owner_ref))
     });
-    state.frames.set(Frame::new(
-        id,
-        new_local,
-        devtools_token,
-        global,
-        document.clone(),
-        true,
-    ));
+    state
+        .dom
+        .read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
+    state
+        .frames
+        .set(Frame::new(id, global, document.clone(), true));
     if let Some(data) = state.frames.local_root_data_mut(local_root) {
         data.changed = true;
     }
@@ -2594,11 +2582,14 @@ pub(crate) fn delete_remote_frame(
     remote_token: RemoteFrameToken,
 ) -> bool {
     // The local root that embeds it, before it is out of the tree.
-    let local_root = state.frames.remote(remote_token).and_then(|remote| {
-        state
-            .dom
-            .read(|cx| frame_tree::embedding_local_root(cx, remote.id))
-    });
+    let local_root = state
+        .frames
+        .remote(&state.dom, remote_token)
+        .and_then(|remote| {
+            state
+                .dom
+                .read(|cx| frame_tree::embedding_local_root(cx, remote))
+        });
     if state
         .frames
         .detach_remote(&mut state.dom, remote_token)
@@ -2627,7 +2618,7 @@ pub(crate) fn did_focus_frame(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot
             .and_then(|frame| {
                 Some((
                     state.frames.local_root_of(&state.dom, frame.id)?,
-                    frame.token,
+                    state.frames.token(&state.dom, frame.id)?,
                 ))
             })
     else {

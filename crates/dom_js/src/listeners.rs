@@ -165,7 +165,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                 .of_document(&state.dom, document)
                 .and_then(|frame| {
                     Some((
-                        frame.token,
+                        state.frames.token(&state.dom, frame.id)?,
                         state.frames.local_root_of(&state.dom, frame.id)?,
                     ))
                 })
@@ -205,10 +205,14 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .and_then(|document| state.frames.of_document(&state.dom, document))
             .and_then(|frame| {
                 Some((
-                    frame.token,
+                    state.frames.token(&state.dom, frame.id)?,
                     state.frames.local_root_of(&state.dom, frame.id)?,
                 ))
             });
+        // A window whose frame is gone has no one to hear it.
+        let Some(target) = target else {
+            return;
+        };
         let Some(local_root) = source
             .map(|(_, local_root)| local_root)
             .or_else(|| state.frames.first_local_root())
@@ -413,12 +417,22 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::unload_child(self.scope, document);
     }
 
-    fn discard_child(&mut self, parent: dom_api::FrameId, gone: &[dom_api::FrameId]) {
-        crate::frames::discard_child(self.scope, parent, gone);
+    fn discard_child(
+        &mut self,
+        parent: dom_api::FrameId,
+        token: Option<dom_api::FrameToken>,
+        gone: &[dom_api::FrameId],
+    ) {
+        crate::frames::discard_child(self.scope, parent, token, gone);
     }
 
-    fn discard_remote_child(&mut self, parent: dom_api::FrameId, frame: dom_api::FrameId) {
-        crate::frames::discard_remote_child(self.scope, parent, frame);
+    fn discard_remote_child(
+        &mut self,
+        parent: dom_api::FrameId,
+        frame: dom_api::FrameId,
+        token: Option<dom_api::FrameToken>,
+    ) {
+        crate::frames::discard_remote_child(self.scope, parent, frame, token);
     }
 
     fn did_focus_frame(&mut self, document: &dom::NodeRoot) {

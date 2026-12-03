@@ -524,7 +524,6 @@ pub struct RemoteFrameInfo {
     pub parent: Option<crate::FrameToken>,
     pub owner: Option<NodeId>,
     pub is_main_frame: bool,
-    pub replication: crate::FrameReplicationState,
     pub surface_id: Option<protocol::viz::SurfaceId>,
     pub crashed: bool,
 }

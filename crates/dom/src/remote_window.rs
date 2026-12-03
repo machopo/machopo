@@ -17,9 +17,6 @@ use crate::{Cx, Frame, NodeRef, Page, Window, sites};
 /// A window in another process.
 #[derive(GcObject)]
 pub struct RemoteWindow {
-    /// What the browser knows its frame by in this process (a remote frame
-    /// token's bytes): the DOM only compares it.
-    token: Cell<[u8; 16]>,
     /// Its frame, until that is gone: then it has no browsing context
     /// (its members answer as a discarded document's window's).
     pub(crate) frame: Member<Frame>,
@@ -114,7 +111,6 @@ impl<'gc> Cx<'_, 'gc> {
         let window = self.gc.alloc_in(
             &sites::OTHER,
             RemoteWindowInit {
-                token: Cell::new(token),
                 frame: None,
                 name: LocalExternal::new(Cell::new(name)),
                 origin: LocalExternal::new(Cell::new("null".to_owned())),
@@ -128,19 +124,15 @@ impl<'gc> Cx<'_, 'gc> {
             },
         );
         let frame = self.create_remote_frame(window, parent);
+        frame.token.set(Some(token));
         window.frame.set(self.gc, Some(frame));
         window
     }
 
-    pub fn remote_window_token(&self, window: Gc<'gc, RemoteWindow>) -> [u8; 16] {
-        window.token.get()
-    }
-
-    /// `window`'s frame has another token now (the frame of this process it
-    /// stands for went to another process again: the browser numbers each
-    /// proxy anew).
-    pub fn set_remote_window_token(&self, window: Gc<'gc, RemoteWindow>, token: [u8; 16]) {
-        window.token.set(token);
+    /// What the browser knows `window`'s frame by: none once that is gone
+    /// (it has no browsing context to ask anything of).
+    pub fn remote_window_token(&self, window: Gc<'gc, RemoteWindow>) -> Option<[u8; 16]> {
+        window.frame.get(self.gc)?.token.get()
     }
 
     /// `window`'s browsing context's name, as the browser last told.

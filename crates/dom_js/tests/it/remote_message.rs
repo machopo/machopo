@@ -121,6 +121,23 @@ pub(crate) fn subframe() -> (crate::TestEngine, FrameId, LocalFrameToken, Router
     (engine, root, token, router)
 }
 
+/// A window whose frame the browser took away has no one to hear it.
+#[test]
+fn a_message_to_a_remote_window_without_its_frame_goes_nowhere() {
+    let (mut engine, root, _, router) = subframe();
+    assert_eq!(
+        eval(&mut engine, root, "(window.saved = parent[0], 0)"),
+        "0"
+    );
+    assert!(engine.delete_remote_frame(SIBLING));
+    assert_eq!(
+        eval(&mut engine, root, "(saved.postMessage('x', '*'), 0)"),
+        "0"
+    );
+    engine.run_all_due_tasks();
+    assert!(router.0.borrow().is_empty());
+}
+
 #[test]
 fn a_message_to_a_remote_window_is_routed_in_a_task_after_the_script() {
     let (mut engine, root, token, router) = subframe();

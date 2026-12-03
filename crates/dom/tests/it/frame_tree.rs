@@ -559,6 +559,90 @@ fn a_frame_in_the_remote_main_frames_place_is_the_main_frame() {
 /// A remote window whose frame is gone has no opener: it has no browsing
 /// context.
 #[test]
+fn a_frame_is_known_by_what_its_host_says() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let page = cx.create_page(None, false, false);
+        let root = cx.create_frame(Some(page));
+        let body = shown(cx, Some(root));
+        // By nothing until its host says.
+        assert_eq!(cx.frame_token(root), None);
+        assert_eq!(cx.frame_devtools_token(root), None);
+        assert!(cx.frame_of_token([0; 16], false).is_none());
+
+        cx.set_frame_tokens(root, [1; 16], [2; 16]);
+        let (_, inner, _) = child(cx, body);
+        cx.set_frame_tokens(inner, [3; 16], [4; 16]);
+        assert_eq!(cx.frame_token(root), Some([1; 16]));
+        assert_eq!(cx.frame_devtools_token(root), Some([2; 16]));
+        assert_eq!(cx.frame_token(inner), Some([3; 16]));
+        assert_eq!(cx.frame_devtools_token(inner), Some([4; 16]));
+        let found = |token, remote| {
+            cx.frame_of_token(token, remote)
+                .map(|frame| cx.frame_id(frame))
+        };
+        assert_eq!(found([1; 16], false), Some(cx.frame_id(root)));
+        assert_eq!(found([3; 16], false), Some(cx.frame_id(inner)));
+        // Not by what DevTools knows it by, nor as a remote one.
+        assert_eq!(found([2; 16], false), None);
+        assert_eq!(found([1; 16], true), None);
+
+        // A remote one is known by what it was made with, as a remote one
+        // only: a frame of this process may have the same bytes.
+        let remote = cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(None));
+        let remote_frame = cx.frame_of_window(remote.into()).unwrap();
+        assert_eq!(cx.frame_token(remote_frame), Some([1; 16]));
+        assert_eq!(cx.remote_window_token(remote), Some([1; 16]));
+        assert_eq!(found([1; 16], true), Some(cx.frame_id(remote_frame)));
+        assert_eq!(found([1; 16], false), Some(cx.frame_id(root)));
+        // What DevTools knows it by, and what the browser by now.
+        cx.set_frame_tokens(remote_frame, [5; 16], [6; 16]);
+        assert_eq!(cx.remote_window_token(remote), Some([5; 16]));
+        assert_eq!(cx.frame_devtools_token(remote_frame), Some([6; 16]));
+        assert_eq!(found([1; 16], true), None);
+
+        // Its sandbox flags, as told: its own only.
+        assert_eq!(cx.frame_replicated_sandbox(remote_frame), 0);
+        cx.set_frame_replicated_sandbox(remote_frame, 9);
+        assert_eq!(cx.frame_replicated_sandbox(remote_frame), 9);
+        assert_eq!(cx.frame_replicated_sandbox(root), 0);
+
+        // Out of the tree: found by nothing, and its window known by
+        // nothing (the frame still says what it was known by).
+        cx.detach_frame(inner);
+        assert_eq!(found([3; 16], false), None);
+        assert_eq!(cx.frame_token(inner), Some([3; 16]));
+        cx.detach_remote_window(remote);
+        assert_eq!(found([5; 16], true), None);
+        assert_eq!(cx.remote_window_token(remote), None);
+    });
+}
+
+#[test]
+fn nothing_is_asked_of_a_remote_window_without_its_frame() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let root = cx.create_frame(None);
+        let document = cx.document_of(shown(cx, Some(root)));
+        let remote = cx.create_remote_window([7; 16], String::new(), RemoteWindowParent::Top(None));
+        cx.request_remote_navigation(remote, document, "https://a.test/".to_owned(), false);
+        cx.request_of_remote_window(remote, document, dom::RemoteWindowAsk::Close);
+        let navigations = cx.take_remote_navigation_requests();
+        assert_eq!(navigations.len(), 1);
+        assert_eq!(navigations[0].target, [7; 16]);
+        let requests = cx.take_remote_window_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, [7; 16]);
+
+        cx.detach_remote_window(remote);
+        cx.request_remote_navigation(remote, document, "https://a.test/".to_owned(), false);
+        cx.request_of_remote_window(remote, document, dom::RemoteWindowAsk::Close);
+        assert!(cx.take_remote_navigation_requests().is_empty());
+        assert!(cx.take_remote_window_requests().is_empty());
+    });
+}
+
+#[test]
 fn a_remote_window_without_its_frame_has_no_opener() {
     let mut dom = Dom::new();
     dom.mutate(|cx| {
