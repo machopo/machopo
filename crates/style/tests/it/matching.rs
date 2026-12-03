@@ -202,17 +202,52 @@ fn extra_matched(rules: &str, body: &str) -> usize {
 }
 
 /// Of a thousand rules, an element is matched against those in its own
-/// buckets only.
+/// buckets only, and single-key `covered` rules skip full matching altogether.
 #[test]
 fn few_selectors_are_matched() {
     let thousand = |rule: &dyn Fn(usize) -> String| (0..1000).map(rule).collect::<String>();
     let body = "<div id=i7 class='c7 x'></div>";
+    // Single-key rules are `covered`: 0 full `matches_selector` calls while
+    // still applying their declarations.
     assert_eq!(
         extra_matched(&thousand(&|n| format!(".c{n} {{ width: 1px }}")), body),
-        1
+        0
     );
     assert_eq!(
         extra_matched(&thousand(&|n| format!("#i{n} {{ width: 1px }}")), body),
+        0
+    );
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!("t{n} {{ width: 1px }}")),
+            "<t7></t7><div></div>"
+        ),
+        0
+    );
+    assert_eq!(
+        extra_matched("* { padding-top: 1px }", "<div></div><p></p>"),
+        0
+    );
+    // Non-covered rules still narrow to 1 candidate out of 1,000 via buckets.
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!(".c{n}[data-a] {{ width: 1px }}")),
+            body
+        ),
+        1
+    );
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!("#i{n}[data-a] {{ width: 1px }}")),
+            body
+        ),
+        1
+    );
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!("t{n}[data-a] {{ width: 1px }}")),
+            "<t7></t7><div></div>"
+        ),
         1
     );
     // The rightmost compound's: `.x .cN` is in `cN`'s bucket; and with no
@@ -236,15 +271,10 @@ fn few_selectors_are_matched() {
         ),
         0
     );
-    assert_eq!(
-        extra_matched(
-            &thousand(&|n| format!("t{n} {{ width: 1px }}")),
-            "<t7></t7><div></div>"
-        ),
-        1
-    );
     // A class's case doesn't matter to the buckets; classes that differ
-    // only in case look in the bucket once.
+    // only in case look in the bucket once. When `c7` precedes `C7`, `.C7`
+    // cannot short-circuit on `c7` and runs one full match; when `C7` comes
+    // first, it is covered directly.
     assert_eq!(
         extra_matched(
             &thousand(&|n| format!(".C{n} {{ width: 1px }}")),
@@ -252,12 +282,20 @@ fn few_selectors_are_matched() {
         ),
         1
     );
-    // A selector two buckets give is matched once, whatever came between.
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!(".C{n} {{ width: 1px }}")),
+            "<div class='C7 c7'></div>"
+        ),
+        0
+    );
+    // A selector two classes share a lowercase bucket for is matched once,
+    // whatever came between.
     assert_eq!(
         extra_matched(
             &format!(
-                "{} .y {{ width: 1px }}",
-                thousand(&|n| format!(".c{n} {{ width: 1px }}"))
+                "{} .y[data-a] {{ width: 1px }}",
+                thousand(&|n| format!(".c{n}[data-a] {{ width: 1px }}"))
             ),
             "<div class='c7 y C7'></div>"
         ),
@@ -289,9 +327,18 @@ fn pseudo_element_rules_are_in_their_elements_buckets() {
         &[],
         false,
     );
+    // Non-covered pseudo rules narrow to 2 elements (`#one` and `#four`).
+    assert_eq!(
+        extra_matched(
+            ".a[data-x]::before { content: 'x' } p[data-x]::after { content: 'y' }",
+            body
+        ),
+        2
+    );
     let mut page = Page::new(&html);
-    // `.a::before` for `#one`, `p::after` for `#four`.
-    assert_eq!(page.engine.matched_selectors_for_testing() - without, 2);
+    // Both `.a::before` and `p::after` are single-key `covered` rules: 0 full
+    // selector matches.
+    assert_eq!(page.engine.matched_selectors_for_testing() - without, 0);
     let found: Vec<(&str, bool, bool)> = ["one", "two", "three", "four"]
         .into_iter()
         .map(|id| {
@@ -383,4 +430,193 @@ fn a_list_items_marker_has_a_style() {
     let query = SelectorQuery::parse("li::marker").expect("a valid selector");
     assert!(SelectorQuery::parse("li:marker").is_none());
     assert!(!page.with("a", |cx, li| query.matches(cx, li)));
+}
+
+#[test]
+fn subject_bloom_rejects_mismatched_tag_class_and_id_without_full_match() {
+    let body = "<div id=mine class='c7 x'></div>";
+    // Mismatched tag (`span.c7`), second class (`.c7.missing`), and id
+    // (`#other.c7`) are rejected by `subject_bloom` before `matches_selector`.
+    assert_eq!(extra_matched("span.c7 { width: 1px }", body), 0);
+    assert_eq!(extra_matched(".c7.missing { width: 1px }", body), 0);
+    assert_eq!(extra_matched("#other.c7 { width: 1px }", body), 0);
+    assert_eq!(extra_matched("span#mine { width: 1px }", body), 0);
+
+    // Matching multi-feature compounds still pass `subject_bloom` and apply.
+    let styles = same_as_linear(
+        "<!DOCTYPE html><style>
+            div.c7 { width: 11px }
+            .c7.x { height: 12px }
+            #mine.c7 { min-width: 13px }
+            span.c7 { width: 99px }
+            .c7.missing { height: 99px }
+            #other.c7 { min-width: 99px }
+        </style><div id=mine class='c7 x'></div>",
+        &[],
+    );
+    let s = style(&styles, "mine");
+    assert_eq!(s.width, px(11.0));
+    assert_eq!(s.height, px(12.0));
+    assert_eq!(
+        s.min_width,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(13.0))
+    );
+}
+
+#[test]
+fn covered_shortcut_respects_case_namespace_and_quirks() {
+    // HTML element with uppercase local name created via `createElementNS`
+    // must NOT match `DIV` (HTML elements in HTML documents match `lower_name`),
+    // while SVG `<div xmlns="...svg">` must NOT match UA `div { display: block }`.
+    let mut page = Page::parsed(
+        "<!DOCTYPE html><style>
+            DIV { width: 10px }
+            clipPath { height: 20px }
+            .Mixed { margin-left: 30px }
+            #CaseId { margin-right: 40px }
+        </style><div id=html-div class='mixed Mixed'></div><div id=lower-only class='mixed'></div>",
+    );
+    page.with_document(|cx, doc| {
+        let html_div = crate::find(cx, doc, "html-div").expect("no #html-div");
+        let body = cx.parent(html_div).expect("body");
+        let upper_html_div = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/1999/xhtml"),
+                prefix: None,
+                local: "DIV",
+            },
+        );
+        cx.set_attribute(upper_html_div, "id", "upper-html-div");
+        cx.append_child(body, upper_html_div).unwrap();
+
+        let svg_div = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/svg"),
+                prefix: None,
+                local: "div",
+            },
+        );
+        cx.set_attribute(svg_div, "id", "svg-div");
+        cx.append_child(body, svg_div).unwrap();
+
+        let svg_clip = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/svg"),
+                prefix: None,
+                local: "clipPath",
+            },
+        );
+        cx.set_attribute(svg_clip, "id", "svg-clip");
+        cx.append_child(body, svg_clip).unwrap();
+
+        let svg_clip_lower = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/svg"),
+                prefix: None,
+                local: "clippath",
+            },
+        );
+        cx.set_attribute(svg_clip_lower, "id", "svg-clip-lower");
+        cx.append_child(body, svg_clip_lower).unwrap();
+    });
+    page.recalc();
+
+    assert_eq!(page.style("html-div").width, px(10.0));
+    assert_eq!(
+        page.style("html-div").margin.left,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(30.0))
+    );
+    assert_eq!(
+        page.style("lower-only").margin.left,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(0.0))
+    );
+    assert_eq!(page.style("upper-html-div").width, Size::Auto);
+    assert_eq!(
+        page.style("html-div").display,
+        computed_style::Display::Block
+    );
+    // UA's `div { display: block }` has HTML default namespace, so SVG `div` stays inline.
+    assert_eq!(
+        page.style("svg-div").display,
+        computed_style::Display::Inline
+    );
+    assert_eq!(page.style("svg-clip").height, px(20.0));
+    assert_eq!(page.style("svg-clip-lower").height, Size::Auto);
+    drop(page);
+
+    // Quirks mode: `.Mixed` and `#CaseId` match case-insensitively and match linear mode.
+    // A second element with many classes (saturating `element_bloom`) and a different id
+    // must NOT falsely match `#CaseId` via `Covered::Id`.
+    let many_classes: String = (0..80)
+        .map(|i| format!("k{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let quirks = same_as_linear(
+        &format!(
+            "<style>.Mixed {{ width: 15px }} #CaseId {{ height: 25px }}</style>
+             <div id=caseid class=mixed></div>
+             <div id=other class='{many_classes}'></div>"
+        ),
+        &[],
+    );
+    assert_eq!(style(&quirks, "caseid").width, px(15.0));
+    assert_eq!(style(&quirks, "caseid").height, px(25.0));
+    assert_eq!(style(&quirks, "other").height, Size::Auto);
+}
+
+#[test]
+fn multi_selector_rules_merge_max_specificity_over_threshold() {
+    // 25 multi-selector rules (exceeding the 16-entry inline merge threshold)
+    // each matched by BOTH a class selector and an id selector on `#target`,
+    // plus an interleaved higher-class competing rule that only loses if the
+    // multi-selector rule keeps its `#target` specificity rather than `.c0`.
+    let mut css = String::new();
+    for i in 0..25 {
+        css.push_str(&format!(".c{i}, #target {{ padding-left: {i}px }}\n"));
+    }
+    css.push_str("div.c24.c23 { padding-left: 999px }\n");
+    let classes: String = (0..25)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let html =
+        format!("<!DOCTYPE html><style>{css}</style><div id=target class='{classes}'></div>");
+    let styles = same_as_linear(&html, &[]);
+    // Rule 24's `#target` specificity (0,1,0,0) beats `div.c24.c23` (0,0,2,1).
+    assert_eq!(
+        style(&styles, "target").padding.left,
+        LengthPercentage::Px(24.0)
+    );
+
+    // `explain()` must report each multi-selector rule once with both selector indices.
+    let mut page = Page::new(&html);
+    let Page {
+        dom,
+        document,
+        engine,
+        ..
+    } = &mut page;
+    let explained = dom
+        .read(|cx| {
+            let el = crate::find(cx, document.get(cx.gc), "target").expect("no #target");
+            engine.explain(cx, el)
+        })
+        .expect("explained");
+    let author_rules: Vec<_> = explained
+        .rules
+        .iter()
+        .filter(|r| r.origin == css::stylesheet::Origin::Author)
+        .collect();
+    // 25 multi-selector rules + 1 competing `div.c24.c23` rule = 26 author rules total.
+    assert_eq!(author_rules.len(), 26);
+    for rule in author_rules
+        .iter()
+        .filter(|r| r.rule.selectors.slice().len() == 2)
+    {
+        assert_eq!(rule.matching_selectors, vec![0, 1]);
+    }
 }

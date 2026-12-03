@@ -112,36 +112,19 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 
 ### C. Matching 快速路徑（借鏡 Ladybird）
 
-改動模組：`crates/style/src/rule_index.rs`、`crates/style/src/lib.rs`、`crates/style/src/bloom.rs`、`crates/css/src/rule_set.rs`。
+改動模組：`crates/style/src/rule_index.rs`、`crates/style/src/lib.rs`、`crates/style/src/bloom.rs`。
 
 目前 Matching 是 `recalc_style` 最大單一開銷（**36.2 ms / 42.5%**）。
 
-#### C1. 拿掉每元素 `candidates` 複製與排序，改直接掃 bucket + stamp 去重
+第 3 段採用以下設計（對應決定 8–10）：
 
-目前 `Walk::matching`（`crates/style/src/lib.rs`）把所有命中桶的 `RuleData` 複製到 `self.candidates`，再跑 `sort_unstable()` + `dedup()`（單排序加搬運就佔 4.7 ms）。
-
-- **做法**：在建 `RuleIndex` 時記錄每條 entry 是否出現在多個桶中（`in_other_buckets` 旗標，單一 selector 通常只在 1 個最窄桶，只有 tag 大小寫分桶或 quirks 才可能重複；同一個 `StyleRule` 的多個 selector 則依 rule index 去重並取最高 specificity）。
-- **走訪時直接遍歷命中桶**：用 `Walk` 內的 `stamp: u32` 與 `offered: Vec<u32>`（跨 recalc 重用）在 `in_other_buckets` 或同 rule 多 selector 時 O(1) 去重，免複製與免排序；最後收進 `MatchedBlocks` 的通常是少數命中的規則（遠小於所有候選數），在 `cascade_blocks` 排序的數量大幅縮水。
-
-#### C2. Bucket 快速拒絕與短路（`key_bits`、`subject_bloom`、`covered` / `subject_covered`）
-
-借鏡 Ladybird `pipeline/matching.rs` 與 `rules.rs`：
-
-1. **64-bit `Buckets::key_bits`**：每個 `RuleIndex` 記錄所有非空 id / class / tag 桶的 64-bit bloom 聯集；元素先算自己的 64-bit `dispatch_bloom`（id + classes + tag），與 `key_bits` 做一次 AND，沒交集直接跳過整個 index 或該鍵的 hash lookup。
-2. **Bucket entry 內嵌 64-bit `subject_bloom`**：對 rightmost compound 的所有 id / class（標準模式下）壓成 64-bit mask，候選檢查 `(entry.subject_bloom & !element_bloom) != 0` 直接踢掉，不讀 `Selector`。
-3. **`covered` / `subject_covered` 短路**：建 `RuleIndex` 時對每條 selector 靜態分析其 rightmost compound：
-   - 若整條 selector 只有單一進桶條件（例如標準模式下的 `.foo`、HTML 文件裡的 `div`、無 combinator、無其他 simple selector、無 pseudo-element / pseudo-class），標記 **`covered = true`**：命中該桶即直接判中，**完全不呼叫 `selectors::matching`**！
-   - 若進桶條件已涵蓋整個 subject compound 但左側仍有 combinator（例如 `.parent .foo`），標記 `subject_covered`（若 `selectors` crate 支援從下一段開始比對則跳過 subject，否則先只實作整條 `covered`）。
-
-| 選項 | 做法 | 優缺點 | 2026-12-03 的看法 |
-| --- | --- | --- | --- |
-| **C2a** | 做 `key_bits` + `subject_bloom` + 整條 `covered` 短路（不改動上游 `selectors` crate 內部） | 零第三方 fork 改動、純 safe Rust；針對大量單 class / 單 tag 規則直接避開 `matches_complex_selector_internal` | **傾向 C2a**：先拿最大甜頭，不必 fork `selectors` |
-| **C2b** | C2a 再加上 `subject_covered`（需自己實作 subject 外的左向比對或修改 `selectors` crate） | 對 `.a .b` 類規則省下 subject 檢查，但要維護第二套比對器或 fork `selectors` | 等 C2a 量完剩餘 `matches_complex_selector_internal` 佔比再決定 |
-
-#### C3. `StyleBloom` L1 bitset 鏡像與 `SiblingFilter`
-
-- `selectors::bloom::BloomFilter` 內部是 8 KB counting array（`[u8; 8192]`）；在 `StyleBloom` 旁加一份 512 bytes（`[u64; 64]`）或 1 KB 的 bitset 鏡像，或先對比 `selector_may_match` 實測是否成為熱點再決定是否替換為自寫的 L1 鏡像 filter（同 Ladybird `pipeline/bloom.rs`）。
-- 針對含 `~`（`LaterSibling`）的候選規則，可在 `Walk::children` 維護 256-bit `SiblingFilter`（`[u64; 4]`），在 bucket 層先擋掉前面兄弟不可能符合的規則。
+- **C1a（直接掃桶 + class `lower` 跳重 + `multi_selector` 命中後合併）**：建 `RuleIndex` 時標記「同 rule、同 target 有 ≥ 2 條 selector」的項目為 `multi_selector`；`Walk::matching` 徹底移除 `candidates` 複製與排序（`linear_matching` 測試模式也直接遍歷 `index.set.rules()`），掃 class 桶前跳過重複的 `class.lower`，單 selector 規則命中直接呼叫 `found()`，僅真正命中的 `multi_selector` 規則才進重用的小型暫存合併最大 `specificity`。
+- **C2a（元素 key 單次抽取 + `key_bits` + `subject_bloom` + 整條 `covered` 短路）**：
+  - 每個元素在 `collect_rule_blocks` 開始只抽一次 `id`（無 `HAS_ID` 跳過）、`classes`、`local` 與 64-bit `element_bloom`（直接重用 `class.hash` 與 `names::lower_hash(local)`）；每個 `RuleIndex` 維護 `id_bits`、`class_bits`、`tag_bits: u64`，AND 為 0 直接跳過 hash lookup。
+  - 每筆 `BucketEntry` 內嵌 64-bit `subject_bloom`（rightmost compound 所有 `tag`/`class`/`id` 的 ASCII 小寫雜湊位元，standards 與 quirks 雙模式皆成立），`(entry.subject_bloom & !element_bloom) != 0` 直接踢掉。
+  - 建 `RuleIndex` 時對整條僅由單一進桶條件組成的 selector（單 `#id`、`.class`、`tag`、`*`，以及帶單純 `::before`/`::after`/`::marker` 者，搭配精確大小寫與 `DefaultNamespace(HTML)` 條件）標記 `covered`，命中桶且滿足條件直接判中、零次呼叫 `matches_selector`（不改動上游 `selectors` crate；debug build 每次 `covered` 命中與 `subject_bloom` 拒絕皆與 `matches_selector` 交叉斷言）。
+  - `subject_covered`（C2b）留待本段後依 `--sample` 評估。
+- **C3a（`StyleBloom` 512-byte L1 bitset 鏡像）**：將 `crates/style/src/bloom.rs` 由包裝 `Box<selectors::bloom::BloomFilter>`（4 KiB counting array）改為自建 512-byte `bits: [u64; 64]` L1 bitset 鏡像搭配 `counters: Box<[u8; 4096]>`（相容 `AncestorHashes::packed_hashes` 編排，探測工作集縮至 1/8）；`SiblingFilter` 留待本段後依 `--sample` 評估。
 
 ---
 
@@ -278,14 +261,16 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 5. **2026-12-03（第 2 段 決定 1 選 B1a）**：`MatchedPropertiesCache::hash` 採 **B1a**（納入 `parent.inherited_hash()` 核心繼承純量值與 `root_font_size`，同時修補 `ComputedStyle::same_inherited` 漏寫的 `Arc::ptr_eq(&self.svg, ...)` 與消除 `find`/`add` 重複算 hash），不選雜湊 `Arc` 群組指標的 B1b（machopo 無 `GroupCache`，指標不同會拆散原本可跨父命中的項目，而輕量事後 `Arc` 去重無法省下建構成本），也不選不含 parent 的 B1c（多父層仍會擠爆同組）。
 6. **2026-12-03（第 2 段 決定 2 選 B2b）**：`MatchedPropertiesCache` 資料結構採 **B2b**（懶配置 `1024` 組 × `4` 路固定組相聯快取，每組集中存放 `hashes: [u64; 4]` 供單 cache line 掃描，採 MRU／LRU 旋轉淘汰），不選 `FxHashMap<u64, SmallVec>` 的 B2a，因為 B2b 省去 `FxHashMap` probing 與滿表斷崖清表，且空文件零配置。
 7. **2026-12-03（第 2 段 決定 3 選 B3a）**：快取寫入時機採 **B3a**（1st-hit 直接寫入並移除 `missed: FxHashSet<u64>`，對齊 Blink 與 Ladybird，同時將 `CacheEntry::blocks` 改為 `SmallVec<[CachedBlock; 4]>`、`CachedSource::Hints` 改持 `Arc<CssPropertyValueSet>`），不選維持 2nd-hit 門檻的 B3b，因為 4-way LRU 已能自然淘汰只出現一次的冷項目，1st-hit 讓重複 2 次以上的元件立刻命中並省掉額外過濾查表。
+8. **2026-12-03（第 3 段 決定 1 選 C1a）**：拿掉 `candidates` 複製排序後的去重與同規則合併採 **C1a**（直接掃桶、掃 class 前跳過重複 `class.lower`、建索引時標記 `multi_selector`，單 selector 規則命中即直出，僅命中的 `multi_selector` 規則進小型暫存合併最大 `specificity`），不選 Ladybird 式 `offered`/`rule_stamp: Vec<u32>` 的 C1b，因為 machopo 採多張獨立 `RuleIndex` 且每條 selector 只進單一最窄桶，C1a 省去大陣列隨機讀寫與 cache miss。
+9. **2026-12-03（第 3 段 決定 2 選 C2a）**：Bucket 快速拒絕與短路採 **C2a**（每元素單次預計算 key 與 64-bit `element_bloom`、`RuleIndex` 64-bit `key_bits`、每筆 `BucketEntry` 64-bit `subject_bloom` 與整條 `covered` 短路，涵蓋 `#id`/`.class`/`tag`/`*` 與單純 `::before`/`::after`/`::marker` 並於 debug build 交叉斷言），不選同時做 `subject_covered` 的 C2b（避免重寫 combinator 走訪或 fork `selectors`，留待本段 `--sample` 評估）。
+10. **2026-12-03（第 3 段 決定 3 選 C3a）**：`StyleBloom` 與 `SiblingFilter` 採 **C3a**（將 `StyleBloom` 改為 512-byte `bits: [u64; 64]` L1 bitset 鏡像搭配 4 KiB `counters`，`SiblingFilter` 留待本段 `--sample` 看 `prev_sibling_element` 佔比再決定），不選一併實作 `SiblingFilter` 的 C3b（避免為尚未證實是熱點的 `~` 規則增加手動維護 `ElementSelectorFlags` 邊界）也不選延後 L1 bitset 的 C3c（僅約 60 行且對所有祖先選擇器普遍有效）。
 
 ## 待決定
 
 每段開始前只確認該段要決定的項目：
 
-1. **第 3 段（C2、C3）**：第 3 段先只做整條 `covered`（C2a）還是連 `subject_covered` 一起做（C2b）；以及實測 C1+C2 後 `StyleBloom` L1 bitset 與 `SiblingFilter`（C3）是否仍有足夠收益。
-2. **第 4 段（D1、D2）**：確認 `SharingCache` 的容量（16 筆）、`SharingKey` 欄位清單與 `revalidation` 規則分桶策略。
-3. **第 5 段（E1、E2、B2）**：待第 1–4 段完成重測後，依剩餘熱點決定 `cascade_as` 之外是否做靜態值預計算或兩階段 MPC（B2）。
+1. **第 4 段（D1、D2）**：確認 `SharingCache` 的容量（16 筆）、`SharingKey` 欄位清單與 `revalidation` 規則分桶策略。
+2. **第 5 段（E1、E2、B2）**：待第 1–4 段完成重測後，依剩餘熱點決定 `cascade_as` 之外是否做靜態值預計算或兩階段 MPC（B2），以及是否補 `subject_covered` / `SiblingFilter`。
 
 ## 之後的可能
 

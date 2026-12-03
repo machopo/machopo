@@ -6,14 +6,206 @@
 //! id would grow it for good). Made on the thread that matches with it,
 //! which numbers each selector's names as it is made (`css::IdentAtom`),
 //! so that matching compares numbers.
+//!
+//! Each bucket stores pre-analyzed [`BucketEntry`] records carrying a 64-bit
+//! `subject_bloom`, static `covered` proof, precomputed `target`, and
+//! `multi_selector` flag, while the index tracks 64-bit `id_bits`,
+//! `class_bits`, and `tag_bits` summaries so `Walk::matching` scans hit
+//! buckets directly without copying or sorting candidate lists.
 
-use css::rule_set::{RuleData, RuleSet};
-use css::selector::{CssIdent, Impl};
+use css::rule_set::RuleSet;
+use css::selector::{CssIdent, Impl, PseudoElement, name_hash};
 use dom::{DomString, NameId, names};
 use rustc_hash::FxHashMap;
 use selectors::attr::NamespaceConstraint;
 use selectors::matching::QuirksMode as SelectorsQuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
+
+/// Sentinel `BucketEntry::target` for a selector that cannot match in its
+/// bucket (e.g. a shadow part pseudo-element placed on `:host` or `::slotted`).
+const TARGET_SKIP: u8 = u8::MAX;
+
+/// Bit flags on [`BucketEntry::flags`].
+const FLAG_MULTI_SELECTOR: u8 = 1 << 0;
+const FLAG_REQUIRES_HTML_NS: u8 = 1 << 1;
+
+/// Domain-separation salts for 64-bit subject bloom bits so tag, class, and id
+/// names with identical spelling (`div`, `.div`, `#div`) map to distinct bit
+/// pairs.
+const TAG_BLOOM_SALT: u32 = 0x1357_9BDF;
+const CLASS_BLOOM_SALT: u32 = 0x2468_ACE1;
+const ID_BLOOM_SALT: u32 = 0x55AA_33CC;
+
+/// Whether hitting a [`BucketEntry`]'s bucket (plus cheap tag/class/namespace
+/// checks) proves the entire selector matches without invoking
+/// `selectors::matching`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Covered {
+    None = 0,
+    /// Single `#id` in standards mode (exact `DomString::addr()` bucket hit).
+    Id = 1,
+    /// Single `.class` (`covered_name` is the selector's exact `NameId`).
+    Class = 2,
+    /// Single ASCII-lowercase `tag` (`name == lower_name`, bucket hit proves tag).
+    TagLower = 3,
+    /// Single mixed-case `tag` (`name != lower_name`, `covered_name` is `name`).
+    TagMixed = 4,
+    /// Universal `*` (or bare `::before` / `::after` / `::marker`).
+    Universal = 5,
+}
+
+/// One indexed selector inside a [`RuleIndex`] bucket.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BucketEntry {
+    pub(crate) rule: u32,
+    pub(crate) selector: u32,
+    pub(crate) specificity: u32,
+    pub(crate) ancestor_hashes: [u32; 3],
+    /// 64-bit bloom mask of top-level tag, classes and id in the subject
+    /// compound (0 for non-tree buckets such as `:host`, `::slotted`, and UA
+    /// shadow parts).
+    pub(crate) subject_bloom: u64,
+    /// Exact `NameId` for [`Covered::Class`] and [`Covered::TagMixed`]
+    /// (`0` otherwise).
+    pub(crate) covered_name: NameId,
+    /// Precomputed `target_index` (`0` = Element, `1` = Before, `2` = After,
+    /// `3` = Marker, `4` = Selection).
+    pub(crate) target: u8,
+    pub(crate) covered: Covered,
+    flags: u8,
+}
+
+impl BucketEntry {
+    #[inline(always)]
+    pub(crate) fn is_multi_selector(self) -> bool {
+        self.flags & FLAG_MULTI_SELECTOR != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn requires_html_ns(self) -> bool {
+        self.flags & FLAG_REQUIRES_HTML_NS != 0
+    }
+
+    /// Whether hitting this entry's bucket proves the entire selector matches
+    /// an element with `keys` in `quirks` mode (`class_name` is the exact
+    /// `NameId` of the class being probed when scanning a class bucket).
+    #[inline(always)]
+    pub(crate) fn is_covered(
+        self,
+        keys: &ElementKeys<'_>,
+        quirks: bool,
+        class_name: Option<NameId>,
+    ) -> bool {
+        if self.covered == Covered::None {
+            return false;
+        }
+        if self.requires_html_ns() && !keys.is_html_ns {
+            return false;
+        }
+        match self.covered {
+            Covered::None => false,
+            Covered::Id => !quirks,
+            Covered::Class => quirks || class_name.is_some_and(|name| name == self.covered_name),
+            Covered::TagLower => true,
+            // Mixed-case `LocalName` (`name != lower_name`) lives in both
+            // `tags[name]` and `tags[lower]`. An HTML element in an HTML
+            // document matches `lower_name` (`local != name`), whereas any
+            // other element matches `name` (`local == name`).
+            Covered::TagMixed => (keys.local == self.covered_name) != keys.is_html_in_html_doc,
+            Covered::Universal => true,
+        }
+    }
+}
+
+/// Element-level matching keys and bloom summaries computed once per element
+/// and reused across all [`RuleIndex`] sources (UA, author, shadow).
+pub(crate) struct ElementKeys<'gc> {
+    pub(crate) local: NameId,
+    pub(crate) local_hash: u32,
+    pub(crate) is_html_ns: bool,
+    pub(crate) is_html_in_html_doc: bool,
+    pub(crate) id_addr: Option<usize>,
+    pub(crate) id_bit: u64,
+    pub(crate) classes: &'gc [dom::ClassName],
+    pub(crate) classes_bits: u64,
+    pub(crate) element_bloom: u64,
+}
+
+impl<'gc> ElementKeys<'gc> {
+    pub(crate) fn new(
+        local: NameId,
+        namespace: NameId,
+        is_html_document: bool,
+        id: Option<(usize, u32)>,
+        classes: &'gc [dom::ClassName],
+    ) -> Self {
+        let local_hash = names::lower_hash(local);
+        let is_html_ns = namespace == names::HTML_NAMESPACE;
+        let is_html_in_html_doc = is_html_ns && is_html_document;
+        let mut element_bloom = tag_bloom_bits(local_hash);
+        let (id_addr, id_bit) = match id {
+            Some((addr, id_hash)) => {
+                element_bloom |= id_bloom_bits(id_hash);
+                (Some(addr), id_key_bit(addr))
+            }
+            None => (None, 0),
+        };
+        let mut classes_bits = 0u64;
+        for class in classes {
+            classes_bits |= class_key_bit(class.hash);
+            element_bloom |= class_bloom_bits(class.hash);
+        }
+        Self {
+            local,
+            local_hash,
+            is_html_ns,
+            is_html_in_html_doc,
+            id_addr,
+            id_bit,
+            classes,
+            classes_bits,
+            element_bloom,
+        }
+    }
+}
+
+#[inline(always)]
+fn bloom_bits(hash: u32, salt: u32) -> u64 {
+    let mixed = hash.wrapping_add(salt).wrapping_mul(0x9E37_79B1);
+    (1u64 << (mixed & 63)) | (1u64 << ((mixed >> 26) & 63))
+}
+
+#[inline(always)]
+pub(crate) fn tag_bloom_bits(lower_hash: u32) -> u64 {
+    bloom_bits(lower_hash, TAG_BLOOM_SALT)
+}
+
+#[inline(always)]
+pub(crate) fn class_bloom_bits(lower_hash: u32) -> u64 {
+    bloom_bits(lower_hash, CLASS_BLOOM_SALT)
+}
+
+#[inline(always)]
+pub(crate) fn id_bloom_bits(lower_hash: u32) -> u64 {
+    bloom_bits(lower_hash, ID_BLOOM_SALT)
+}
+
+#[inline(always)]
+pub(crate) fn id_key_bit(addr: usize) -> u64 {
+    let mixed = (addr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    1u64 << (mixed >> 58)
+}
+
+#[inline(always)]
+pub(crate) fn class_key_bit(lower_hash: u32) -> u64 {
+    1u64 << (lower_hash & 63)
+}
+
+#[inline(always)]
+pub(crate) fn tag_key_bit(lower_hash: u32) -> u64 {
+    1u64 << (lower_hash & 63)
+}
 
 /// A rule set (`css::RuleSet`: its rules and the media queries it was
 /// made with), and its selectors by bucket.
@@ -22,28 +214,33 @@ pub(crate) struct RuleIndex {
     /// By the address of the id's string in the values table, which
     /// `id_strings` holds (no other string has the address while it
     /// lives).
-    ids: FxHashMap<usize, Vec<RuleData>>,
+    ids: FxHashMap<usize, Vec<BucketEntry>>,
     id_strings: Vec<DomString>,
     /// By the class's name ASCII lowercase (a quirks mode document matches
     /// classes ASCII case-insensitively; matching then checks the case).
-    classes: FxHashMap<NameId, Vec<RuleData>>,
+    classes: FxHashMap<NameId, Vec<BucketEntry>>,
     /// By the tag's name as written and ASCII lowercase: an HTML element
     /// in an HTML document matches the lowercase one, any other the name
     /// as written (`clipPath`), as `selectors` does.
-    tags: FxHashMap<NameId, Vec<RuleData>>,
+    tags: FxHashMap<NameId, Vec<BucketEntry>>,
     /// Whatever has none of those in its rightmost compound.
-    other: Vec<RuleData>,
+    other: Vec<BucketEntry>,
+    /// 64-bit union of all non-empty keys in `ids`, `classes`, and `tags`
+    /// (Ladybird's `Buckets::key_bits`).
+    id_bits: u64,
+    class_bits: u64,
+    tag_bits: u64,
     /// The `:host` selectors, which only the host of the shadow tree whose
     /// sheets these are matches (Blink's `RuleSet::shadow_host_rules_`),
     /// and the `::slotted()` ones, which only what is assigned to its
     /// slots does (`slotted_pseudo_element_rules_`).
-    pub(crate) host: Vec<RuleData>,
-    pub(crate) slotted: Vec<RuleData>,
+    pub(crate) host: Vec<BucketEntry>,
+    pub(crate) slotted: Vec<BucketEntry>,
     /// The rules of a UA shadow tree's parts (`::placeholder`,
     /// `::-internal-inner-editor`: a shadow pseudo id's pseudo-element),
     /// matched against an element of a UA shadow tree as its host's
     /// pseudo-element.
-    pub(crate) parts: Vec<RuleData>,
+    pub(crate) parts: Vec<BucketEntry>,
     pub(crate) features: Features,
     /// Its invalidation sets.
     pub(crate) sets: crate::invalidation::FeatureSets,
@@ -251,6 +448,28 @@ fn add_names(names: &mut dom::StyleNames, selector: &Selector<Impl>) {
     }
 }
 
+/// Maps a selector's pseudo-element to `TARGETS`' index (`0..=4`), or
+/// `TARGET_SKIP` for shadow-part pseudo-elements matched outside `Which::Part`.
+fn selector_target(selector: &Selector<Impl>, is_part_bucket: bool) -> u8 {
+    match selector.pseudo_element() {
+        None => 0,
+        Some(pseudo) if pseudo.shadow_pseudo_id().is_some() => {
+            if is_part_bucket {
+                0
+            } else {
+                TARGET_SKIP
+            }
+        }
+        Some(PseudoElement::Selection) => 4,
+        Some(pseudo) => match pseudo.id() {
+            Some(computed_style::PseudoId::Before) => 1,
+            Some(computed_style::PseudoId::After) => 2,
+            Some(computed_style::PseudoId::Marker) => 3,
+            None => TARGET_SKIP,
+        },
+    }
+}
+
 impl RuleIndex {
     /// `set`'s selectors by bucket, their names numbered on this thread
     /// (`serial`'s). A `:host` selector and a `::slotted()` one are in
@@ -259,7 +478,7 @@ impl RuleIndex {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a set's rules and a rule's selectors are parsed from text in memory: fewer \
-                  than 2^32 of either, as `RuleData` numbers them"
+                  than 2^32 of either, as `BucketEntry` numbers them"
     )]
     pub(crate) fn new(set: RuleSet, serial: u32) -> Self {
         let mut index = Self {
@@ -269,6 +488,9 @@ impl RuleIndex {
             classes: FxHashMap::default(),
             tags: FxHashMap::default(),
             other: Vec::new(),
+            id_bits: 0,
+            class_bits: 0,
+            tag_bits: 0,
             host: Vec::new(),
             slotted: Vec::new(),
             parts: Vec::new(),
@@ -278,7 +500,10 @@ impl RuleIndex {
         };
         let mut found = Vec::new();
         for (rule, active) in index.set.rules().iter().enumerate() {
-            for (at, selector) in active.rule.selectors.slice().iter().enumerate() {
+            let selectors = active.rule.selectors.slice();
+            let mut target_counts = [0u16; 5];
+            let mut analyzed = smallvec::SmallVec::<[Analyzed; 4]>::with_capacity(selectors.len());
+            for selector in selectors {
                 number_names(selector, serial);
                 index.features.add(selector, false);
                 match crate::invalidation::SiblingReach::of(selector).0 {
@@ -287,7 +512,25 @@ impl RuleIndex {
                 }
                 index.sets.add_selector(selector);
                 add_names(&mut index.names, selector);
-                let data = RuleData {
+                let info = analyze(selector, serial);
+                if (info.target as usize) < target_counts.len() {
+                    let count = &mut target_counts[info.target as usize];
+                    *count = count.saturating_add(1);
+                }
+                analyzed.push(info);
+            }
+            for ((at, selector), info) in selectors.iter().enumerate().zip(analyzed) {
+                if info.target == TARGET_SKIP {
+                    continue;
+                }
+                let mut flags = 0u8;
+                if target_counts[info.target as usize] > 1 {
+                    flags |= FLAG_MULTI_SELECTOR;
+                }
+                if info.requires_html_ns {
+                    flags |= FLAG_REQUIRES_HTML_NS;
+                }
+                let entry = BucketEntry {
                     rule: rule as u32,
                     selector: at as u32,
                     specificity: selector.specificity(),
@@ -295,18 +538,25 @@ impl RuleIndex {
                     // a quirks mode document too.
                     ancestor_hashes: AncestorHashes::new(selector, SelectorsQuirksMode::NoQuirks)
                         .packed_hashes,
+                    subject_bloom: info.subject_bloom,
+                    covered_name: info.covered_name,
+                    target: info.target,
+                    covered: info.covered,
+                    flags,
                 };
-                found.push((bucket(selector), data));
+                found.push((info.bucket, entry));
             }
         }
-        for (bucket, data) in found {
+        for (bucket, entry) in found {
             match bucket {
-                Bucket::Host => index.host.push(data),
-                Bucket::Slotted => index.slotted.push(data),
-                Bucket::ShadowPart => index.parts.push(data),
+                Bucket::Host => index.host.push(entry),
+                Bucket::Slotted => index.slotted.push(entry),
+                Bucket::ShadowPart => index.parts.push(entry),
                 Bucket::Id(id) => {
                     let string = dom::intern_value(&id);
-                    index.ids.entry(string.addr()).or_default().push(data);
+                    let addr = string.addr();
+                    index.id_bits |= id_key_bit(addr);
+                    index.ids.entry(addr).or_default().push(entry);
                     if !index
                         .id_strings
                         .iter()
@@ -317,50 +567,99 @@ impl RuleIndex {
                 }
                 Bucket::Class(class) => {
                     let lower = names::intern(&class.to_ascii_lowercase());
-                    index.classes.entry(lower).or_default().push(data);
+                    index.class_bits |= class_key_bit(names::lower_hash(lower));
+                    index.classes.entry(lower).or_default().push(entry);
                 }
                 Bucket::Tag(name, lower) => {
                     let (name, lower) = (names::intern(&name), names::intern(&lower));
-                    index.tags.entry(name).or_default().push(data);
+                    index.tag_bits |= tag_key_bit(names::lower_hash(lower));
+                    index.tags.entry(name).or_default().push(entry);
                     if lower != name {
-                        index.tags.entry(lower).or_default().push(data);
+                        index.tags.entry(lower).or_default().push(entry);
                     }
                 }
-                Bucket::Other => index.other.push(data),
+                Bucket::Other => index.other.push(entry),
             }
         }
         index
     }
 
-    /// Adds to `out` the selectors an element with this id (its string's
-    /// address in the values table), these classes (their names ASCII
-    /// lowercase) and this local name may match, in no particular order
-    /// and maybe more than once. In a quirks mode document every id
-    /// selector is a candidate: its ids match ASCII case-insensitively.
-    pub(crate) fn collect(
+    /// Visits every tree-bucket slice that an element with `keys` may match,
+    /// invoking `visit(entries, class_name)` directly without copying or
+    /// sorting candidates (`class_name` is `Some(exact_name)` when scanning a
+    /// class bucket, `None` for id, tag, and other buckets).
+    pub(crate) fn for_each_tree_bucket(
         &self,
-        id: Option<usize>,
+        keys: &ElementKeys<'_>,
         quirks: bool,
-        classes: impl IntoIterator<Item = NameId>,
-        local: NameId,
-        out: &mut Vec<RuleData>,
+        mut visit: impl FnMut(&[BucketEntry], Option<NameId>),
     ) {
-        if quirks {
-            for rules in self.ids.values() {
-                out.extend_from_slice(rules);
+        if self.id_bits != 0 {
+            if quirks {
+                for rules in self.ids.values() {
+                    visit(rules, None);
+                }
+            } else if (self.id_bits & keys.id_bit) != 0
+                && let Some(id) = keys.id_addr
+                && let Some(rules) = self.ids.get(&id)
+            {
+                visit(rules, None);
+            } else {
+                #[cfg(debug_assertions)]
+                if let Some(id) = keys.id_addr {
+                    debug_assert!(
+                        !self.ids.contains_key(&id),
+                        "id_bits missed an existing id bucket"
+                    );
+                }
             }
-        } else if let Some(rules) = id.and_then(|id| self.ids.get(&id)) {
-            out.extend_from_slice(rules);
         }
-        for class in classes {
-            if let Some(rules) = self.classes.get(&class) {
-                out.extend_from_slice(rules);
+        if (self.class_bits & keys.classes_bits) != 0 {
+            for (i, class) in keys.classes.iter().enumerate() {
+                if (self.class_bits & class_key_bit(class.hash)) == 0 {
+                    #[cfg(debug_assertions)]
+                    debug_assert!(
+                        !self.classes.contains_key(&class.lower),
+                        "class_bits missed an existing class bucket"
+                    );
+                    continue;
+                }
+                // Classes that differ only in ASCII case map to the same
+                // lowercase bucket; scan each lowercase bucket at most once.
+                if i > 0
+                    && keys.classes[..i]
+                        .iter()
+                        .any(|prev| prev.lower == class.lower)
+                {
+                    continue;
+                }
+                if let Some(rules) = self.classes.get(&class.lower) {
+                    visit(rules, Some(class.name));
+                }
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            for class in keys.classes {
+                debug_assert!(
+                    !self.classes.contains_key(&class.lower),
+                    "class_bits missed an existing class bucket"
+                );
             }
         }
-        if let Some(rules) = self.tags.get(&local) {
-            out.extend_from_slice(rules);
+        if (self.tag_bits & tag_key_bit(keys.local_hash)) != 0 {
+            if let Some(rules) = self.tags.get(&keys.local) {
+                visit(rules, None);
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                !self.tags.contains_key(&keys.local),
+                "tag_bits missed an existing tag bucket"
+            );
         }
-        out.extend_from_slice(&self.other);
+        if !self.other.is_empty() {
+            visit(&self.other, None);
+        }
     }
 }
 
@@ -378,47 +677,175 @@ enum Bucket {
     Other,
 }
 
-fn bucket(selector: &Selector<Impl>) -> Bucket {
-    let mut id = None;
-    let mut class = None;
-    let mut tag = None;
+struct Analyzed {
+    bucket: Bucket,
+    subject_bloom: u64,
+    covered: Covered,
+    covered_name: NameId,
+    target: u8,
+    requires_html_ns: bool,
+}
+
+/// Static analysis of one selector at index-build time: chooses its narrowest
+/// bucket, computes its 64-bit `subject_bloom`, and determines whether hitting
+/// that bucket proves the entire selector matches (`covered`).
+fn analyze(selector: &Selector<Impl>, serial: u32) -> Analyzed {
+    let mut id: Option<&CssIdent> = None;
+    let mut class: Option<&CssIdent> = None;
+    let mut tag: Option<(&CssIdent, &CssIdent)> = None;
+    let (mut id_count, mut class_count, mut tag_count) = (0u32, 0u32, 0u32);
     let (mut host, mut slotted, mut part) = (false, false, false);
-    // The rightmost compound only: `iter` stops at its combinator. A
-    // pseudo-element is a compound of its own, after its element's: that
-    // one is the element's (`.a::before` is in `a`'s bucket, as in Blink).
+    let mut pseudo_has_extra = false;
+    let mut subject_has_extra = false;
+    let mut requires_html_ns = false;
+    let mut subject_bloom = 0u64;
+
     let mut iter = selector.iter();
-    loop {
+    // A pseudo-element is its own compound right of `Combinator::PseudoElement`;
+    // inspect it separately before inspecting the originating element's subject
+    // compound.
+    let mut has_pseudo = false;
+    if selector.pseudo_element().is_some() {
+        has_pseudo = true;
+        let mut pseudo_components = 0u32;
         for component in &mut iter {
+            pseudo_components = pseudo_components.saturating_add(1);
             match component {
-                Component::ID(name) => id = Some(&name.0),
-                Component::Class(name) => class = class.or(Some(&name.0)),
-                Component::LocalName(name) => tag = Some((&name.name.0, &name.lower_name.0)),
-                Component::Host(_) => host = true,
-                Component::Slotted(_) => slotted = true,
                 Component::PseudoElement(pseudo) => {
                     part |= pseudo.shadow_pseudo_id().is_some();
                 }
-                _ => {}
+                _ => pseudo_has_extra = true,
             }
         }
+        if pseudo_components != 1 {
+            pseudo_has_extra = true;
+        }
         if iter.next_sequence() != Some(Combinator::PseudoElement) {
-            break;
+            // Malformed/unexpected sequence after pseudo-element; stay conservative.
+            subject_has_extra = true;
         }
     }
-    if slotted {
+
+    for component in &mut iter {
+        match component {
+            Component::ID(name) => {
+                id = Some(name);
+                id_count = id_count.saturating_add(1);
+                subject_bloom |= id_bloom_bits(name_hash(&name.0));
+            }
+            Component::Class(name) => {
+                class = class.or(Some(name));
+                class_count = class_count.saturating_add(1);
+                subject_bloom |= class_bloom_bits(name_hash(&name.0));
+            }
+            Component::LocalName(name) => {
+                tag = Some((&name.name, &name.lower_name));
+                tag_count = tag_count.saturating_add(1);
+                subject_bloom |= tag_bloom_bits(name_hash(&name.lower_name.0));
+            }
+            Component::ExplicitUniversalType => {}
+            Component::DefaultNamespace(url) => {
+                if url.1.get(serial) == Some(names::HTML_NAMESPACE) {
+                    requires_html_ns = true;
+                } else {
+                    subject_has_extra = true;
+                }
+            }
+            Component::Host(_) => {
+                host = true;
+                subject_has_extra = true;
+            }
+            Component::Slotted(_) => {
+                slotted = true;
+                subject_has_extra = true;
+            }
+            Component::PseudoElement(pseudo) => {
+                part |= pseudo.shadow_pseudo_id().is_some();
+                subject_has_extra = true;
+            }
+            _ => {
+                subject_has_extra = true;
+            }
+        }
+    }
+    let has_left_combinator = iter.next_sequence().is_some();
+
+    let bucket = if slotted {
         Bucket::Slotted
     } else if host {
         Bucket::Host
     } else if part {
         Bucket::ShadowPart
     } else if let Some(id) = id {
-        Bucket::Id(id.clone())
+        Bucket::Id(id.0.clone())
     } else if let Some(class) = class {
-        Bucket::Class(class.clone())
+        Bucket::Class(class.0.clone())
     } else if let Some((name, lower)) = tag {
-        Bucket::Tag(name.clone(), lower.clone())
+        Bucket::Tag(name.0.clone(), lower.0.clone())
     } else {
         Bucket::Other
+    };
+
+    let is_part_bucket = matches!(bucket, Bucket::ShadowPart);
+    let target = selector_target(selector, is_part_bucket);
+    let is_tree_bucket = !matches!(bucket, Bucket::Host | Bucket::Slotted | Bucket::ShadowPart);
+    if !is_tree_bucket {
+        // Non-tree buckets match against a shadow host, slotted light-DOM node,
+        // or originating host rather than `element`'s own tree keys.
+        return Analyzed {
+            bucket,
+            subject_bloom: 0,
+            covered: Covered::None,
+            covered_name: 0,
+            target,
+            requires_html_ns: false,
+        };
+    }
+
+    // `::selection` is matched with `selection: true`; keep `covered` to the
+    // element itself and tree-abiding pseudo-elements (`::before`/`::after`/
+    // `::marker`).
+    let can_cover = !has_left_combinator
+        && !subject_has_extra
+        && !pseudo_has_extra
+        && (!has_pseudo || matches!(target, 1..=3));
+
+    let (covered, covered_name) = if !can_cover {
+        (Covered::None, 0)
+    } else {
+        match (&bucket, id_count, class_count, tag_count) {
+            (Bucket::Id(_), 1, 0, 0) => (Covered::Id, 0),
+            (Bucket::Class(_), 0, 1, 0) => {
+                let exact = class
+                    .and_then(|ident| ident.1.get(serial))
+                    .unwrap_or_else(|| names::intern(&class.expect("class bucket").0));
+                (Covered::Class, exact)
+            }
+            (Bucket::Tag(..), 0, 0, 1) => {
+                let (name, lower) = tag.expect("tag bucket");
+                let name_id = name.1.get(serial).unwrap_or_else(|| names::intern(&name.0));
+                let lower_id = lower
+                    .1
+                    .get(serial)
+                    .unwrap_or_else(|| names::intern(&lower.0));
+                if name_id == lower_id {
+                    (Covered::TagLower, 0)
+                } else {
+                    (Covered::TagMixed, name_id)
+                }
+            }
+            (Bucket::Other, 0, 0, 0) => (Covered::Universal, 0),
+            _ => (Covered::None, 0),
+        }
+    };
+
+    Analyzed {
+        bucket,
+        subject_bloom,
+        covered,
+        covered_name,
+        target,
+        requires_html_ns,
     }
 }
 
@@ -474,5 +901,168 @@ pub(crate) fn number_names(selector: &Selector<Impl>, serial: u32) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_of(css_text: &str, user_agent: bool) -> RuleIndex {
+        let mut log = css::stylesheet::ParseLog::default();
+        let origin = if user_agent {
+            css::stylesheet::Origin::UserAgent
+        } else {
+            css::stylesheet::Origin::Author
+        };
+        let sheet = css::stylesheet::Stylesheet::parse(css_text, origin, &mut log);
+        let mut set = RuleSet::default();
+        set.add_rules(
+            &sheet.rules,
+            &css::media::MediaEnvironment {
+                width: 0.0,
+                height: 0.0,
+                device_pixel_ratio: 1.0,
+            },
+            0,
+        );
+        RuleIndex::new(set, 1)
+    }
+
+    #[test]
+    fn covered_and_subject_bloom_classification() {
+        let idx = index_of(
+            "
+            #hero { color: red }
+            .card { color: red }
+            .Mixed { color: red }
+            div { color: red }
+            DIV { color: red }
+            * { color: red }
+            .card::before { content: 'x' }
+            div.card { color: red }
+            .a.b { color: red }
+            .parent .card { color: red }
+            .card:hover { color: red }
+            .card[data-x] { color: red }
+            .card::selection { color: red }
+            .m1, .m2 { color: red }
+            .t1, .t1::before { color: red }
+            ",
+            false,
+        );
+
+        let hero_str = dom::intern_value("hero");
+        let hero_entry = idx.ids[&hero_str.addr()][0];
+        assert_eq!(hero_entry.covered, Covered::Id);
+        assert!(!hero_entry.requires_html_ns());
+        assert!(!hero_entry.is_multi_selector());
+        assert_eq!(hero_entry.subject_bloom, id_bloom_bits(name_hash("hero")));
+        let hero_keys = ElementKeys::new(
+            names::local::DIV,
+            names::HTML_NAMESPACE,
+            true,
+            Some((hero_str.addr(), name_hash("hero"))),
+            &[],
+        );
+        assert!(hero_entry.is_covered(&hero_keys, false, None));
+        assert!(!hero_entry.is_covered(&hero_keys, true, None));
+
+        let card_bucket = &idx.classes[&names::intern("card")];
+        // .card, .card::before, div.card, .parent .card, .card:hover, .card[data-x], .card::selection
+        assert_eq!(card_bucket.len(), 7);
+        assert_eq!(card_bucket[0].covered, Covered::Class);
+        assert_eq!(card_bucket[0].covered_name, names::intern("card"));
+        assert_eq!(card_bucket[0].target, 0);
+        assert_eq!(card_bucket[1].covered, Covered::Class);
+        assert_eq!(card_bucket[1].target, 1); // ::before
+        assert_eq!(card_bucket[2].covered, Covered::None); // div.card
+        assert_eq!(
+            card_bucket[2].subject_bloom,
+            tag_bloom_bits(name_hash("div")) | class_bloom_bits(name_hash("card"))
+        );
+        assert_eq!(card_bucket[3].covered, Covered::None); // .parent .card
+        assert_eq!(card_bucket[4].covered, Covered::None); // .card:hover
+        assert_eq!(card_bucket[5].covered, Covered::None); // .card[data-x]
+        assert_eq!(card_bucket[6].covered, Covered::None); // .card::selection
+        assert_eq!(card_bucket[6].target, 4);
+
+        let mixed = idx.classes[&names::intern("mixed")][0];
+        assert_eq!(mixed.covered, Covered::Class);
+        assert_eq!(mixed.covered_name, names::intern("Mixed"));
+
+        let ab = idx.classes[&names::intern("a")][0];
+        assert_eq!(ab.covered, Covered::None);
+        assert_eq!(
+            ab.subject_bloom,
+            class_bloom_bits(name_hash("a")) | class_bloom_bits(name_hash("b"))
+        );
+
+        let div_bucket = &idx.tags[&names::intern("div")];
+        assert_eq!(div_bucket.len(), 2);
+        assert_eq!(div_bucket[0].covered, Covered::TagLower);
+        assert_eq!(div_bucket[1].covered, Covered::TagMixed);
+        assert_eq!(div_bucket[1].covered_name, names::intern("DIV"));
+
+        assert_eq!(idx.other.len(), 1);
+        assert_eq!(idx.other[0].covered, Covered::Universal);
+
+        // `.m1, .m2` shares target 0 -> multi_selector = true
+        assert!(idx.classes[&names::intern("m1")][0].is_multi_selector());
+        assert!(idx.classes[&names::intern("m2")][0].is_multi_selector());
+        // `.t1, .t1::before` targets 0 and 1 -> each target has count 1 -> multi_selector = false
+        let t1_bucket = &idx.classes[&names::intern("t1")];
+        assert_eq!(t1_bucket.len(), 2);
+        assert!(!t1_bucket[0].is_multi_selector());
+        assert!(!t1_bucket[1].is_multi_selector());
+    }
+
+    #[test]
+    fn user_agent_default_namespace_sets_requires_html_ns() {
+        let ua = index_of("div { display: block } svg|rect { display: inline }", true);
+        let div = ua.tags[&names::intern("div")][0];
+        assert_eq!(div.covered, Covered::TagLower);
+        assert!(div.requires_html_ns());
+        let rect = ua.tags[&names::intern("rect")][0];
+        // Explicit `svg|` namespace is NOT DefaultNamespace(HTML) -> conservative Covered::None
+        assert_eq!(rect.covered, Covered::None);
+        assert!(!rect.requires_html_ns());
+
+        // HTML element satisfies requires_html_ns; SVG element does not.
+        let html_div = ElementKeys::new(names::local::DIV, names::HTML_NAMESPACE, true, None, &[]);
+        let svg_div = ElementKeys::new(names::local::DIV, names::SVG_NAMESPACE, true, None, &[]);
+        assert!(div.is_covered(&html_div, false, None));
+        assert!(!div.is_covered(&svg_div, false, None));
+    }
+
+    #[test]
+    fn non_tree_buckets_clear_subject_bloom_and_covered() {
+        let idx = index_of(
+            "input::placeholder { color: red } :host(.a) { color: red } ::slotted(.b) { color: red }",
+            false,
+        );
+        for entry in [idx.parts[0], idx.host[0], idx.slotted[0]] {
+            assert_eq!(entry.subject_bloom, 0);
+            assert_eq!(entry.covered, Covered::None);
+            assert!(!entry.requires_html_ns());
+        }
+    }
+
+    #[test]
+    fn key_bits_cover_every_inserted_bucket() {
+        let idx = index_of(
+            "#one { color: red } .cls { color: red } span { color: red }",
+            false,
+        );
+        let one = dom::intern_value("one");
+        assert_ne!(idx.id_bits & id_key_bit(one.addr()), 0);
+        assert_ne!(
+            idx.class_bits & class_key_bit(names::lower_hash(names::intern("cls"))),
+            0
+        );
+        assert_ne!(
+            idx.tag_bits & tag_key_bit(names::lower_hash(names::local::SPAN)),
+            0
+        );
     }
 }

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：清理自家浪費與高回報小項（A1a、A2、A3a、F1a、F2b） | 完成 | 2026-12-03 |
 | 第 2 段：`MatchedPropertiesCache` 修正（B1a、B2b、B3a） | 完成 | 2026-12-03 |
-| 第 3 段：Matching 快速路徑（C1、C2、C3） | 未開始 | |
+| 第 3 段：Matching 快速路徑（C1a、C2a、C3a） | 完成 | 2026-12-03 |
 | 第 4 段：Style Sharing Cache（D1） | 未開始 | |
 | 第 5 段：`cascade_as` 暫存與收尾評估（E1、E2） | 未開始 | |
 
@@ -21,6 +21,7 @@
 | `css::values::parse_simple_color` 於 Canvas 2D 與 CSSOM 行為完全一致 | `crates/css/src/values.rs` 與 `crates/css/src/canvas.rs` 單元測試涵蓋所有格式、11 個純顏色 longhand 與退回邊界 + debug build 雙入口與 `cssparser` 交叉核對 + WPT `css/css-color/`、`css/cssom/`、`html/canvas/element/fill-and-stroke-styles/` + mutation test |
 | `[Blocks; 5]` 4.5 KB 堆疊搬運與 `Recascade` 無動畫重拷消除、`StyleEngine` 暫存重用與 noop 早退不漏重算 | `crates/style/src/bloom.rs`、`crates/style/tests/it/recalc.rs` 與既有 566 個 `style`／68 個 `style_resolver` 測試 + debug build 交叉檢查（`is_sorted_by_key`、`bloom.is_empty()`、noop 早退核對 `text_link_colors` 與已連線 shadow root）+ WPT `css/selectors/` + reftest + mutation test |
 | `MatchedPropertiesCache` 四路組相聯 LRU、1st-hit 入快取與 `hash_inherited_summary`（守住 `same_inherited => 雜湊相同`、多父樣式不互相 thrash、同繼承值跨父共享） | `crates/computed_style/src/lib.rs`、`crates/style_resolver/src/cascade.rs`、`crates/style/tests/it/matched_properties.rs` 單元與整合測試 + debug build 每次命中重跑完整 cascade 交叉比對 + WPT `css/css-variables`／`css/css-pseudo`／`css/css-fonts`／`css/css-text`／`css/selectors` + reftest + mutation test |
+| `Walk::matching` 直接掃桶免 `candidates` 複製排序、`RuleIndex` `key_bits`／`subject_bloom`／`covered` 短路與 `StyleBloom` 512-byte L1 bitset 鏡像 | `crates/style/src/{bloom,rule_index}.rs` 與 `crates/style/tests/it/matching.rs` 單元與整合測試（涵蓋 4 雜湊 16 子集與 `selectors::bloom::BloomFilter` 對照、大小寫／namespace／quirks／UA shadow part 邊界、超過 16 條多 selector 規則合併與 `explain`）+ debug build 每次 `covered` 命中／`subject_bloom` 拒絕／`key_bits` 跳桶交叉斷言 + WPT `css/selectors`／`css/css-pseudo`／`shadow-dom` + reftest + mutation test |
 
 ## 做過的檢查
 
@@ -66,6 +67,30 @@
 - **完整階段驗證**：
   - `cargo test --workspace`：**62 個 test suite，5,919 passed，0 failed，1 ignored**
   - `cargo check --profile perf -p computed_style -p style_resolver -p style`：通過
+  - `cargo fmt --check`：通過
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通過（零警告）
+  - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。
+
+### 第 3 段（2026-12-03，macOS 26.7.3，Apple M4）
+
+- **實作項目**：
+  - **C3a**：`crates/style/src/bloom.rs` 移除 `Box<selectors::bloom::BloomFilter>`，改為 512-byte L1 bitset 鏡像（`bits: [u64; 64]`）搭配 `counters: Box<[u8; 4096]>` 與飽和旗標（計數器達 `u8::MAX` 後於歸空／`clear()` 時清零重置），相容 `selectors::parser::AncestorHashes::packed_hashes` 的 24-bit 編排。
+  - **C2a**：`crates/style/src/rule_index.rs` 新增 40-byte `BucketEntry`（內嵌 64-bit `subject_bloom`、`Covered`、`covered_name`、預計算 `target` 與 `multi_selector`／`requires_html_ns` 旗標）、`ElementKeys`（每元素在 `collect_rule_blocks` 單次抽取 `local`、`id`、`classes`、`classes_bits` 與 64-bit `element_bloom`）與 `RuleIndex` 的 `id_bits`/`class_bits`/`tag_bits`；`analyze` 對 `covered` 採白名單（涵蓋單 `#id`、`.class`、`tag`、`*` 與單純 `::before`/`::after`/`::marker`，非本樹桶 `:host`/`::slotted()`/UA shadow part 一律清 0）。
+  - **C1a**：`crates/style/src/lib.rs` 移除 `StyleEngine.candidates` 與 `Walk.candidates`（`linear_matching` 測試模式也直接遍歷 `index.set.rules()`），`Walk::matching` 透過 `RuleIndex::for_each_tree_bucket` 原地掃桶並跳過重複 `class.lower`，單 selector 規則命中即直出，僅命中的 `multi_selector` 規則進跨次重用的 `matched_multi` 緩衝合併最大 `specificity`（≤ 16 筆線性合併，超過退回 sort+dedup）；debug build 以無副作用的 `StyleElement::verify_only` 對每次 `covered` 命中、`subject_bloom` 拒絕與 `key_bits` 跳桶交叉斷言。
+- **新增與更新測試**：
+  - `style`（`bloom::tests`）：`l1_mirror_matches_selectors_bloom_filter_for_all_four_packed_hashes`（4 祖先 16 子集與 `selectors::bloom::BloomFilter` 逐項對照）、`duplicate_pushes_keep_bit_until_last_pop_and_saturation_clears_on_drain`
+  - `style`（`rule_index::tests`）：`covered_and_subject_bloom_classification`、`user_agent_default_namespace_sets_requires_html_ns`、`non_tree_buckets_clear_subject_bloom_and_covered`、`key_bits_cover_every_inserted_bucket`
+  - `style`（`tests/it/matching.rs`）：更新 `few_selectors_are_matched` 與 `pseudo_element_rules_are_in_their_elements_buckets` 驗證 `covered` 降至 0 次完整比對且非 `covered` 仍縮至單桶，並新增 `subject_bloom_rejects_mismatched_tag_class_and_id_without_full_match`、`covered_shortcut_respects_case_namespace_and_quirks`（含 `createElementNS` HTML 大寫 `DIV`、SVG `div`/`clipPath` 與 quirks 飽和 `element_bloom`）、`multi_selector_rules_merge_max_specificity_over_threshold`（25 條多 selector 規則合併與 `explain`）。
+- **找到與修正的問題**：
+  - 首輪 27 條 mutation test 抓到 25 條，未抓到的 2 條指出 quirks mode 下 `Covered::Id => true` 平常被 `subject_bloom` 掩護、以及非本樹桶 `is_tree_bucket` 守衛需由 `parts::` 測試覆蓋；補上 quirks mode 80 class 飽和 `element_bloom` 測試、`rule_index::tests` 直接斷言並將該條突變對準 `parts::` 後，27/27 全數抓到。
+  - `clippy` 抓到 4 處 debug 斷言裡的 `.get(&k).is_none()`，改為 `!contains_key(&k)` 後全 workspace 零警告。
+- **Mutation test**（`python3 scripts/test.py mutate rfcs/0154-style-performance-2/stage3-mutants.toml`）：**27 / 27 抓到**（涵蓋 `style::bloom`、`style::rule_index` 與 `style::lib`），所有檔案已還原。
+- **WPT**（`python3 scripts/test.py wpt --processes 6 css/selectors css/css-pseudo shadow-dom`）：**642 測試 / 2,265 項檢查，0 unexpected**（2,104 expected、161 skipped；debug build 每次 `covered`、`subject_bloom` 與 `key_bits` 皆交叉斷言）。
+- **Reftest**（`python3 scripts/test.py reftest --no-build --processes 6`）：**168 / 168 通過，0 unexpected**。
+- **`blink-perf`（`--against HEAD`，對照第 2 段 `55abbbf6`）**：4 頁有效 CSS 基準頁幾何平均 `0.976`（**−2.4%**；`ExplicitInheritance` 2.4 → 2.2 ms **−8.3%**、`SelectorCountScaling` 1118.5 → 1144.3 runs/s **+2.3%**、`PseudoClassSelectors` +0.4%、`ClassDescendantSelector` −1.5%）。
+- **完整階段驗證**：
+  - `cargo test --workspace`：**62 個 test suite，5,928 passed，0 failed，1 ignored**
+  - `cargo check --profile perf -p style`：通過
   - `cargo fmt --check`：通過
   - `cargo clippy --workspace --all-targets -- -D warnings`：通過（零警告）
   - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。

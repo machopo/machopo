@@ -226,6 +226,8 @@ impl SelectorQuery {
             serial: self.serial,
             shadow_pseudo: false,
             selection: false,
+            #[cfg(debug_assertions)]
+            verify_only: false,
         };
         context.scope_element = scope.map(|scope| element(scope).opaque());
         f(&mut |node| matches_selector_list(&self.list, &element(node), &mut context))

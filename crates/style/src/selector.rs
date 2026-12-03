@@ -30,6 +30,10 @@ pub(crate) struct StyleElement<'a, 'gc> {
     /// is the element itself): the `::selection` selectors, and what is
     /// before the pseudo-element matches it.
     pub(crate) selection: bool,
+    /// Debug-only flag for pure cross-check calls that must not record state
+    /// dependencies on DOM elements.
+    #[cfg(debug_assertions)]
+    pub(crate) verify_only: bool,
 }
 
 impl std::fmt::Debug for StyleElement<'_, '_> {
@@ -237,7 +241,11 @@ impl Element for StyleElement<'_, '_> {
         // engine before kept these; Blink's pseudo-class invalidation sets
         // invalidate any element whose state changed).
         let state = crate::invalidation::pseudo_class_state(pc);
-        if state != 0 {
+        #[cfg(debug_assertions)]
+        let record_state = !self.verify_only;
+        #[cfg(not(debug_assertions))]
+        let record_state = true;
+        if record_state && state != 0 {
             self.cx.add_state_dependencies(self.node, state);
         }
         // DevTools' (`CSS.forcePseudoState`): a flag's read while none is
