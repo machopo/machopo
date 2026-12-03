@@ -1,0 +1,16 @@
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "tests"
+)]
+
+mod analysis;
+mod font_service;
+mod fonts;
+mod line;
+mod parley_parity;
+mod shape_cache;
+mod shape_words;
+mod shape_words_space;

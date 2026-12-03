@@ -1,0 +1,41 @@
+//! Fonts, Unicode text analysis, OpenType shaping, shaping caches, and
+//! single-line text layout (`//third_party/blink/renderer/platform/fonts/`).
+
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "tests"
+    )
+)]
+
+pub mod analysis;
+pub mod font_families;
+pub mod font_service;
+pub mod fonts;
+pub mod line;
+pub mod shape;
+
+pub use analysis::{
+    AnalysisOptions, Analyzer, BaseDirection, BidiAnalysis, CharInfo, LineBreakRule, TextAnalysis,
+    next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary,
+    reorder_visual,
+};
+pub use font_families::{FamilyLookup, FamilyName, FontFallbackMap, FontFamily, GenericFamily};
+pub use font_service::{
+    FONT_FILES_PER_CALL, FaceStyle, FontDataService, FontFace, FontFamilyFaces, FontFileBytes,
+    FontNames, ServedFonts, SystemFontManager,
+};
+pub use fontique::{FamilyId, FontStyle, FontWeight, FontWidth, Script, Synthesis};
+pub use fonts::{
+    AHEM, FontContext, LATO, ScaledMetrics, SelectedFont, SystemFonts, font_has_usable_em,
+    gfx_font_metrics, needs_synthetic_bold, scaled_metrics,
+};
+pub use line::{LineRun, ShapedLine, shape_line, shape_line_ranged};
+pub use shape::{
+    FontFeature, GlyphSpan, RunSpacing, ShapeContext, ShapeInput, ShapeStats, ShapeStyle,
+    ShapedCluster, ShapedGlyph, ShapedRun, ShapedText, SpanCluster,
+};

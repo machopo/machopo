@@ -15,6 +15,7 @@ license = "MIT OR Apache-2.0"
 base = { path = "crates/base" }
 trace_event = { path = "crates/trace_event" }
 gfx = { path = "crates/gfx" }
+text = { path = "crates/text" }
 protocol = { path = "crates/protocol" }
 compositor_paint = { path = "crates/compositor_paint" }
 raster = { path = "crates/raster" }
@@ -148,6 +149,15 @@ icu_segmenter = { version = "2.3", features = ["compiled_data"] }
 # Bidi classes, for HTML's `dir="auto"`: the version `parley_engine`
 # already pulls in, with its built-in data.
 icu_properties = { version = "2.3", features = ["compiled_data"] }
+# Unicode normalization for OpenType shaping (`text`).
+icu_normalizer = { version = "2.3", features = ["compiled_data"] }
+# System font enumeration and matching (`text`, unmodified crates.io release).
+fontique = "0.13"
+# OpenType shaping (`text`, pure Rust HarfBuzz port on `read-fonts`).
+harfrust = "0.15"
+# UAX #9 bidirectional algorithm (`text`), driven by `icu_properties` via
+# `BidiDataSource` so no duplicate Unicode bidi tables are compiled in.
+unicode-bidi = { version = "0.3", default-features = false }
 # Text layout (fontique finds fonts; DirectWrite on Windows). Our fork's
 # `machopo` branch (upstream main plus our changes), next to the repo
 # (`../third_party`, each project its own repository); see
@@ -246,6 +256,8 @@ syn = "2"
 quote = "1"
 proc-macro2 = "1"
 trybuild = "1"
+# Synthetic OpenType fonts built in `text` crate tests.
+write-fonts = "0.55"
 # Only the declarative `ctor!`, through `bindings`'s re-export.
 ctor = { version = "1", default-features = false, features = ["std"] }
 

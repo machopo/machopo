@@ -1,0 +1,36 @@
+[package]
+name = "text"
+description = "Fonts, Unicode text analysis, OpenType shaping, shaping caches, and single-line text layout (//third_party/blink/renderer/platform/fonts)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base.workspace = true
+fontique.workspace = true
+gfx.workspace = true
+harfrust.workspace = true
+icu_normalizer.workspace = true
+icu_properties.workspace = true
+icu_segmenter.workspace = true
+read-fonts.workspace = true
+rustc-hash.workspace = true
+skrifa.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+unicode-bidi.workspace = true
+
+[dev-dependencies]
+# Cross-check tests against existing `parley` output during migration.
+parley.workspace = true
+# Synthetic OpenType fonts with targeted GPOS/GSUB rules for word-cache tests.
+write-fonts.workspace = true

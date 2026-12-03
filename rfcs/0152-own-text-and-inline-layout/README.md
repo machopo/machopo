@@ -1,7 +1,8 @@
 # RFC 0152：自寫文字引擎與 CSS inline layout，移除 parley 依賴
 
 - 開始日期：2026-12-03
-- 狀態：👍 已接受：2026-12-03
+- 狀態：🚧 已排程：2026-12-03（接受：2026-12-03；第 1 段決定：已決定的事項第 5 至 7 條）
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 ## 摘要
@@ -65,8 +66,8 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
   - 封裝 `fontique::Collection` 與 `fontique::SourceCache` 成為 `FontContext`（對齊原本分散在 `crates/layout/src/text.rs`、`crates/layout/src/font_service.rs`、`crates/ui/src/text.rs` 的字型初始化與測試字型設定）。
   - **`em=0` 過濾**：取代原 fork `0003`，在 `FontSelector` 載入或比對字型時以 `read-fonts` 檢查 `head().is_ok_and(|h| h.units_per_em() > 0)`，無效者快取記為略過並繼續下一個候選或 fallback；同時在字型註冊入口與 `SystemFontManager` 一併過濾。
   - **字型 blob 穩定性**：不盲目觸發 `fontique::SourceCache::prune()`（原本 `machopo` 從未主動呼叫，且 sandboxed renderer 的 `ServedFonts` 使用 `SourceKind::Memory(Blob)`），由 `text` 自己的字型表持有穩定 `FontId` 與 `Blob`，取代原 fork `0008` 對 `fontique/src/source_cache.rs` 的改動。
-  - **字型選擇（`FontSelector`）**：整合原 fork `0004` 的 primary font 快速路徑（第一個有 charmap 的字型若完整涵蓋當前 cluster 即直接採用，debug build 交叉比對完整 query）、`FontFallbackMap` 預先解析的 `FamilyId` 清單（取代原 fork `0010`/`0011`）、variation selector（VS15 / VS16）、default ignorables 與 synthetic bold / oblique 判斷。
-  - **Browser 字型服務（`FontService`）**：把 `crates/layout/src/font_service.rs` 的 `SystemFontManager` / `ServedFonts` 抽象移入 `text`（原本 `browser` 為了 `SystemFontManager` 還需經過 `renderer` 轉匯出，搬入 `text` 後邊界更乾淨）。
+  - **字型選擇（`FontSelector`）與別名快取（`FontFallbackMap`）**：整合原 fork `0004` 的 primary font 快速路徑（第一個有 charmap 的字型若完整涵蓋當前 cluster 即直接採用，debug build 交叉比對完整 query）、`FontFallbackMap` 預先解析的 `FamilyId` 清單（取代原 fork `0010`/`0011`，並一併收進原本 `crates/layout/src/font_families.rs` 的 Blink `AlternateFamilyName`、Linux metric-compatible 別名與 Chrome 預設 generic family 映射，以 `text` 自有的 `FontFamily`／`GenericFamily` 型別對外提供，已決定的事項第 7 條）、variation selector（VS15 / VS16）、default ignorables 與 synthetic bold / oblique 判斷。
+  - **Browser 字型服務（`FontService`）**：把 `crates/layout/src/font_service.rs` 的 `SystemFontManager` / `ServedFonts` 抽象移入 `text`；`crates/browser` 直接依賴 `text` 取用 `SystemFontManager` 與 `SystemFonts`，不再透過 `renderer` 轉匯出（已決定的事項第 6 條）。
 
 - **文字分析層**（已決定的事項第 3 條）：
   - **Bidi（UAX #9）**：依賴 crates.io `unicode-bidi`（`default-features = false`，關閉 `hardcoded-data`），以現有 `icu_properties` 實作 `BidiDataSource`（零重複資料表，與 `dom` 的 `dir="auto"` 嚴格同 Unicode 版本）。純 LTR 且無 bidi 控制字元的段落走 O(n) fast path 直接略過 `unicode-bidi`。
@@ -121,16 +122,15 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 
 分為 4 個可獨立審查並 fast-forward merge 回 `main` 的階段（每段開始前才決定該段「待決定」細節；過渡期間舊 `parley` 與新 `text` 並存，直到第 4 段移除）：
 
-1. **第 1 段：`text` crate 地基＋單行文字消費者切換**
-   - 建立 `text` crate（上游 `fontique 0.13`＋`em=0` 過濾＋`FontService` 遷移＋Bidi / Script / Emoji / UAX #14 查表＋`harfrust` shaper＋搬回 `0008` 快取＋單行 `shape_line` 與 cluster 幾何）。
-   - 將 `crates/layout/src/canvas_text.rs`、`crates/layout/src/svg_text.rs`、`crates/ui/src/text.rs`（連同 `popup_menu.rs`、`popup_bubble.rs`、`tab_strip.rs`、`sidebar.rs`、`sad_tab.rs`）與 `crates/browser/src/font_data_service.rs` 切至 `text`。
-   - 驗證單行文字、canvas、SVG 文字與所有 UI 標籤像素零退步，並搬入對應單元測試與 mutation test。
-2. **第 2 段：`crates/layout` CSS inline layout 核心切換**
+1. **第 1 段：`text` crate 完整實作與對拍驗證**
+   - 建立 `text` crate（上游 `fontique 0.13`＋`em=0` 過濾＋`FontService`／`SystemFontManager`／`ServedFonts`＋`FontFallbackMap` 與 Chrome 別名表＋Bidi / Script / Emoji / UAX #14 查表＋`harfrust` shaper＋搬回 `0008` 快取＋單行 `shape_line` 與 cluster 幾何查詢），並更新 `scripts/sanity.py` 將 `text` 納入兩側共用基礎層。
+   - 不在本段撰寫雙 `FontContext` 過渡膠水（已決定的事項第 5 條）；改以完整單元測試、從原 fork 搬回的 font／analysis／shaping／cache 測試、對拍現有 `parley` 的交叉比對測試與 mutation test 驗收。
+2. **第 2 段：網頁與 Browser 字型側整體切換（`crates/layout`＋`crates/browser`）**
    - 在 `crates/layout` 實作 `InlineItemsBuilder`、`LineBreaker`（含 `InlineBreakToken` 預留形狀、edges、tabs、soft hyphens、hanging whitespace、`FloatBands`、min/max-content）與 `InlineLayoutAlgorithm`。
-   - 接替 `crates/layout/src/text.rs` 裡的 `parley::TreeBuilder` 與 `Layout`，對拍全部 `layout` 測試、reftest 與 WPT，逐項檢查自然修好的 progression 並更新對應 `.ini` 與 `docs/limitations.md`。
-3. **第 3 段：`crates/ui` 單行編輯器＋`omnibox` 遷移**
-   - 在 `crates/ui` 實作 `SingleLineEditor` 並切換 `crates/shell/src/omnibox.rs`（移除 `PlainEditor`）。
-   - 通過 `omnibox` 單元測試、`scenarios`（含 `--window`）與 mutation test。
+   - 一次將 `crates/layout`（`TextContext`、CSS inline layout、`canvas_text.rs`、`svg_text.rs`、`font_families.rs`、`font_features.rs`、`font_service.rs`）與 `crates/browser/src/font_data_service.rs`（直接依賴 `text`）全部從 `parley` 切至 `text`，對拍全部 `layout` 測試、reftest 與 WPT，逐項檢查自然修好的 progression 並更新對應 `.ini` 與 `docs/limitations.md`。
+3. **第 3 段：瀏覽器 UI 側整體切換（`crates/ui`＋`crates/shell`）**
+   - 在 `crates/ui` 切換 `ui::text` 單行繪製並實作 `SingleLineEditor`，一次將 `crates/ui` 與 `crates/shell`（含 `omnibox.rs`、`popup_menu.rs`、`popup_bubble.rs`、`tab_strip.rs`、`sidebar.rs`、`sad_tab.rs`）全部切離 `parley`。
+   - 通過 `ui` / `omnibox` 單元測試、`scenarios`（含 `--window`）與 mutation test。
 4. **第 4 段：移除 `parley` fork 與收尾**
    - 從 workspace 與各 crate 的 `Cargo.toml` 移除 `parley` 依賴，刪除 `patches/parley/`、`third_party.toml` 的 `[parley]` 區塊與 `scripts/sanity.py` 中的 `parley` 例外。
    - 更新 `docs/architecture.md`、`docs/limitations.md`、`docs/testing.md` 與相關 crate README，跑完 `scripts/sanity.py` 全項、workspace 測試與收尾清理。
@@ -165,13 +165,16 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 3. **Bidi 採用上游 `unicode-bidi`（關閉 `hardcoded-data`，以既有 `icu_properties` 實作 `BidiDataSource`）；Script（UAX #24）與 Emoji（UTS #51）建在現有 `icu_properties 2.3` 上自寫（決策 3：A）**：純 LTR 段落走快速掃描跳過 `unicode-bidi`；UAX #14 斷行沿用 `icu_segmenter`＋原 fork `0009` 快速查表。不選全自寫 UAX #9（B：邊界極多且驗證成本高），也不選另拉內建獨立 Unicode 資料表或 `parley_*` 子 crate（C：資料表重複且無法徹底解耦 `parley`）。
 4. **採「架構一步對齊 Blink、目標鎖定等價替換、自然變好的逐項收編」並分 4 段落地（決策 4：A）**：內部採用 `InlineItem`、`Arc<ShapedText>`、`LineBreaker`（預留 `InlineBreakToken`）與跨元素 shaping，不刻意重現 parley 的舊 quirk（不選 B），也不把無關的新 CSS／互動功能打包進來膨脹範圍（不選 C）；分 4 段逐步切換並於第 4 段徹底刪除 `parley` 與 `patches/parley/`。
 
+第 1 段（2026-12-03 確認）：
+
+5. **第 1 段專注建置與驗證 `text` crate，不在過渡期寫雙 `FontContext` 膠水（決策 1.1：A）**：因原 fork 內建 `fontique 0.12` 與上游 `fontique 0.13` 型別不同，第 1 段先獨立完成 `text` crate 並以搬回測試、新單元測試、mutation test 與對拍現有 `parley` 的交叉測試驗收；第 2 段一次切完網頁／Browser 字型側（`crates/layout`＋`crates/browser`），第 3 段一次切完 UI 側（`crates/ui`＋`crates/shell`）。不選在第 1 段先切部分單行呼叫端（B：會迫使 `layout::TextContext` 與 `ui::TextContexts` 在過渡期各維護兩份 `FontContext` 與雙餵 `ServedFonts`，之後又全數刪除）。
+6. **`crates/browser` 直接依賴 `text` 取得 `SystemFontManager` 與 `SystemFonts`（決策 1.2：A）**：`text` 如同 `gfx` 與 `base` 屬兩側共用底層、不依賴 `protocol`；第 2 段切換後 `crates/browser/src/font_data_service.rs` 直接使用 `text`，拿掉 `crates/renderer` 對字型服務的轉匯出。不選繼續經 `renderer` 轉手（B：多餘間接層且讓 Browser 字型服務看似依附在 `renderer` 下）。
+7. **將 `FontFallbackMap` 與 Chrome 字型別名／metric-compatible／預設 generic family 映射表一併收進 `text` crate（決策 1.3：B）**：在 `text` 定義獨立的 `FontFamily`／`GenericFamily` 型別，把全部字型查詢、快取與別名解析集中在同一個 crate 裡管理（`ui` 查 `SystemUi` 可直走或免別名查詢，`layout` 僅做輕量 `computed_style::FontFamily` 轉換）。不選把別名表拆留在 `crates/layout`（A：字型查詢邏輯分散在兩個 crate）。
+
 ## 待決定
 
-留待各階段開始前再逐段確認：
+留待後續各階段開始前再逐段確認：
 
-- **第 1 段開始前**：
-  - `text` crate 的公開 API 形狀（`FontContext`、`FontService`、`ShapedLine`、`ShapedText`、`GlyphSpan`、`TextStyle` 是否獨立值型別）與 `browser` 是否直接依賴 `text`（取代經 `renderer` 轉匯出 `SystemFontManager`）。
-  - 過渡期間 `crates/layout` 的 `TextContext` 如何同時持有新 `text::FontContext`（給已切換的 `canvas_text`／`svg_text`）與暫留的 `parley::FontContext`（給第 2 段才切換的 inline layout），避免測試與正常啟動重複掃描兩次系統字型。
 - **第 2 段開始前**：
   - `LineBreaker` 與 `FloatBands`、`AtomicInlines` 的互動介面，以及 `InlineBreakToken` 預留欄位的最小形狀（夠輕量、不提前過度設計）。
   - 切換後對拍 WPT／reftest 發現的每一處自然變好（progression）與浮點差異的處置準則。

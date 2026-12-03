@@ -1,0 +1,24 @@
+# `text`
+
+字型集合管理、跨行程字型服務、Unicode 文字分析、OpenType shaping 與快取，以及單行文字排版與 cluster 幾何查詢（對應 Chromium 的 `//third_party/blink/renderer/platform/fonts/` 與 `shaping/`，同時供 `ui` 與 `browser` 共用）。
+
+## 邊界與相依規則
+
+- 不依賴 `dom`、`css`、`computed_style`、`taffy`、`protocol`、`browser` 或 `ui`（`scripts/sanity.py` 檢查）。
+- 底層使用未修改的 crates.io 上游 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`icu_properties`、`icu_segmenter`、`icu_normalizer` 與 `unicode-bidi`（關閉 `hardcoded-data`，直接以 `icu_properties` 實作 `BidiDataSource`）。
+- 沒有 `unsafe`；所有整數運算與轉型遵循 `crates/base/README.md` 的規則。
+
+## 模組
+
+- `fonts`：`FontContext`、`SystemFonts`、無 `head`／`units_per_em == 0` 字型過濾、字型度量與 `FontSelector`（含 primary font 快速路徑與 debug 交叉驗證）。
+- `font_families`：`FontFamily`、`GenericFamily`、`FontFallbackMap` 與 Chrome／Blink 字型別名、Linux metric-compatible 別名、預設 generic family 映射。
+- `font_service`：Browser 端 `SystemFontManager` 與 Renderer 端 `ServedFonts` / `FontDataService` 抽象。
+- `analysis`：UAX #9 Bidi（含純 LTR 快速路徑）、UAX #24 Script run、UTS #51 Emoji 序列、UAX #14 快速斷行表（`line_table`，debug 與 ICU4X 整段比對）、UAX #29 grapheme／word 邊界。
+- `shape`：`harfrust` shaper、`Arc<ShapedText>` / `GlyphSpan`（Blink `ShapeResult` / `ShapeResultView`）、跨空白 OpenType 規則分析（`space_reach`）、字詞與段落雙層 shaping 快取（debug 整段比對）。
+- `line`：單行文字排版（`shape_line`）與單行 cluster 幾何查詢（byte offset ↔ 視覺 x 座標、視覺選取區段）。
+
+## 測試
+
+```sh
+cargo test -p text
+```
