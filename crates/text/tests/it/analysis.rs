@@ -76,8 +76,47 @@ fn analyzer_flags_special_characters() {
     assert!(result.chars[1].is_soft_hyphen());
     assert!(result.chars[1].is_default_ignorable());
     assert!(result.chars[2].is_inline_object());
+    assert!(result.chars[2].is_grapheme_start());
+    assert!(result.chars[2].is_line_break_opportunity());
     assert!(result.chars[3].is_mandatory_break());
+    // Mandatory break after U+FFFC does not get turned into a soft break.
+    assert!(!result.chars[3].is_line_break_opportunity());
     assert!(result.chars[4].is_whitespace());
+
+    // Inline object provides soft breaks both before and after it even next to
+    // opening/closing punctuation where UAX #14 LB13/LB14 would suppress them.
+    let obj = analyzer.analyze("(\u{FFFC})", AnalysisOptions::default());
+    assert!(obj.chars[1].is_inline_object());
+    assert!(obj.chars[1].is_line_break_opportunity());
+    assert!(obj.chars[2].is_grapheme_start());
+    assert!(obj.chars[2].is_line_break_opportunity());
+}
+
+#[test]
+fn analyze_with_char_rules_mixes_word_break_per_character() {
+    let mut analyzer = Analyzer::new();
+    let text = "abcd efgh";
+    // First word BreakAll, second word Normal.
+    let rules = vec![
+        LineBreakRule::BreakAll,
+        LineBreakRule::BreakAll,
+        LineBreakRule::BreakAll,
+        LineBreakRule::BreakAll,
+        LineBreakRule::Normal,
+        LineBreakRule::Normal,
+        LineBreakRule::Normal,
+        LineBreakRule::Normal,
+        LineBreakRule::Normal,
+    ];
+    let analysis = analyzer.analyze_with_char_rules(text, AnalysisOptions::default(), &rules);
+    let breaks: Vec<usize> = analysis
+        .chars
+        .iter()
+        .filter(|c| c.is_line_break_opportunity())
+        .map(|c| c.byte_offset as usize)
+        .collect();
+    // Breaks inside "abcd" (1, 2, 3) and after the space (5), none inside "efgh".
+    assert_eq!(breaks, vec![1, 2, 3, 5]);
 }
 
 #[test]

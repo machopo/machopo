@@ -38,6 +38,7 @@ ipc.workspace = true
 css.workspace = true
 layout.workspace = true
 paint.workspace = true
+text.workspace = true
 tracing.workspace = true
 trace_event.workspace = true
 crossbeam-channel.workspace = true

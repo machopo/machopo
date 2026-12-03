@@ -412,10 +412,17 @@ impl TextFragment {
         match &self.glyphs {
             TextGlyphs::Shaped(span) => {
                 let mut offset = 0.0;
-                for g in span.span.glyphs(&span.shaped).take(count) {
-                    f(g.id, PointF::new(x + (g.x + offset), baseline + g.y));
-                    offset += g.advance;
-                }
+                let mut emitted: usize = 0;
+                span.span.for_each_glyph(&span.shaped, |g| {
+                    if emitted < count {
+                        f(
+                            g.id,
+                            PointF::new(x + (g.x_offset + offset), baseline + g.y_offset),
+                        );
+                        offset += g.advance;
+                        emitted = emitted.saturating_add(1);
+                    }
+                });
             }
             TextGlyphs::Owned(glyphs) => {
                 for &(id, at) in glyphs.iter().take(count) {
@@ -489,8 +496,8 @@ impl TextGlyphs {
 /// A glyph run's span of its paragraph's shaped text, and the text node
 /// it is of (its data's UTF-16 offsets), with its clusters once made.
 pub(crate) struct ShapedSpan {
-    pub(crate) shaped: Arc<parley::ShapedText>,
-    pub(crate) span: parley::GlyphSpan,
+    pub(crate) shaped: Arc<text::ShapedText>,
+    pub(crate) span: text::GlyphSpan,
     pub(crate) source: Option<Arc<crate::text::TextSource>>,
     pub(crate) clusters: std::sync::OnceLock<Box<[TextCluster]>>,
 }
@@ -516,8 +523,8 @@ impl PartialEq for ShapedSpan {
         let (a, b) = (&self.span, &other.span);
         source
             && ((Arc::ptr_eq(&self.shaped, &other.shaped) && a == b)
-                || (a.glyphs(&self.shaped).eq(b.glyphs(&other.shaped))
-                    && a.clusters(&self.shaped).eq(b.clusters(&other.shaped))))
+                || (a.glyphs(&self.shaped) == b.glyphs(&other.shaped)
+                    && a.clusters(&self.shaped) == b.clusters(&other.shaped)))
     }
 }
 

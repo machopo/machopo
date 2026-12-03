@@ -1,6 +1,6 @@
 [package]
 name = "layout"
-description = "Box tree, taffy block layout, parley inline layout, immutable fragment tree (blink/renderer/core/layout)."
+description = "Box tree, taffy block layout, inline layout, immutable fragment tree (blink/renderer/core/layout)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,11 +26,8 @@ gfx.workspace = true
 kurbo.workspace = true
 svgtypes.workspace = true
 icu_segmenter.workspace = true
-# The scripts of a text, whose fallback the browser's fonts give before it
-# is shaped (`font_service`).
-icu_properties.workspace = true
 taffy.workspace = true
-parley.workspace = true
+text.workspace = true
 read-fonts.workspace = true
 tracing.workspace = true
 trace_event.workspace = true

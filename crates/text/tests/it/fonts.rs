@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use fontique::Blob;
 use text::{
-    AHEM, BaseDirection, FontContext, FontFamily, LATO, ShapeContext, ShapeStyle,
-    font_has_usable_em, gfx_font_metrics, needs_synthetic_bold, scaled_metrics, shape_line,
+    AHEM, Attributes, BaseDirection, FontContext, FontFamily, LATO, ShapeContext, ShapeStyle,
+    font_has_usable_em, gfx_font_metrics, needs_synthetic_bold, scaled_metrics,
+    selected_font_metrics, shape_line,
 };
 
 /// Returns a copy of `LATO` with its `head.unitsPerEm` patched to `upem` (if
@@ -116,4 +117,20 @@ fn metrics_and_synthetic_bold_match_expected_values() {
     assert!(needs_synthetic_bold(700.0, LATO, 0));
     assert!(needs_synthetic_bold(600.0, AHEM, 0));
     assert!(!needs_synthetic_bold(599.0, AHEM, 0));
+
+    // Zero or negative font size must return zero default metrics (no negative
+    // scaling or zero-valued optional metrics).
+    let zero = scaled_metrics(LATO, 0, 0.0, &[]);
+    assert_eq!(zero, text::ScaledMetrics::default());
+    let neg = scaled_metrics(AHEM, 0, -10.0, &[]);
+    assert_eq!(neg, text::ScaledMetrics::default());
+    let mut cx = FontContext::new_test_fonts();
+    let ahem_ids = cx.resolve_families_direct(&[FontFamily::named("Ahem")]);
+    let face = cx
+        .first_available_font(&ahem_ids, Attributes::default())
+        .expect("Ahem resolves");
+    let zero_sel = selected_font_metrics(&face, 0.0, &[]);
+    assert_eq!(zero_sel, text::ScaledMetrics::default());
+    let neg_sel = selected_font_metrics(&face, -10.0, &[]);
+    assert_eq!(neg_sel, text::ScaledMetrics::default());
 }

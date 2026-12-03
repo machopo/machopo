@@ -97,6 +97,11 @@ pub fn scaled_metrics(
     size: f32,
     coords: &[skrifa::instance::NormalizedCoord],
 ) -> ScaledMetrics {
+    // Non-positive `font-size` has zero metrics; avoid negative scaling or
+    // zero-valued optional metrics from `skrifa`.
+    if size <= 0.0 {
+        return ScaledMetrics::default();
+    }
     let Ok(font) = FontRef::from_index(bytes, index) else {
         return ScaledMetrics::default();
     };
@@ -379,9 +384,75 @@ impl FontContext {
         }
     }
 
+    /// Returns the registered name of `id`, if present in this collection.
+    pub fn family_name(&mut self, id: FamilyId) -> Option<&str> {
+        self.collection.family_name(id)
+    }
+
+    /// Selects the first available usable font face matching `families` and
+    /// `attrs` (CSS Fonts 4 "first available font", used for line-box strut
+    /// and inline span metrics).
+    pub fn first_available_font(
+        &mut self,
+        families: &[FamilyId],
+        attrs: Attributes,
+    ) -> Option<SelectedFont> {
+        let mut query = self.collection.query(&mut self.source_cache);
+        query.set_families(families.iter().copied().map(QueryFamily::Id));
+        query.set_attributes(attrs);
+        let mut found = None;
+        query.matches_with(|font| {
+            if font.charmap().is_some() && font_has_usable_em(font.blob.as_ref(), font.index) {
+                found = Some(SelectedFont::from_query(font));
+                QueryStatus::Stop
+            } else {
+                QueryStatus::Continue
+            }
+        });
+        found
+    }
+
     /// Starts a font selector query over this context's collection.
     pub(crate) fn selector(&mut self) -> FontSelector<'_> {
         FontSelector::new(self.collection.query(&mut self.source_cache))
+    }
+}
+
+/// Computes scaled font metrics for `font` at `size` px with `variations`
+/// applied on top of `font.synthesis`.
+pub fn selected_font_metrics(
+    font: &SelectedFont,
+    size: f32,
+    variations: &[gfx::FontVariation],
+) -> ScaledMetrics {
+    if size <= 0.0 {
+        return ScaledMetrics::default();
+    }
+    let Ok(face) = FontRef::from_index(font.blob.as_ref(), font.index) else {
+        return ScaledMetrics::default();
+    };
+    let location = face.axes().location(
+        font.synthesis
+            .variation_settings()
+            .iter()
+            .map(|(tag, value)| (skrifa::Tag::new(&tag.to_be_bytes()), *value))
+            .chain(
+                variations
+                    .iter()
+                    .map(|v| (skrifa::Tag::new(&v.tag), v.value)),
+            ),
+    );
+    let m = face.metrics(skrifa::instance::Size::new(size), &location);
+    ScaledMetrics {
+        ascent: m.ascent,
+        descent: -m.descent,
+        leading: m.leading,
+        x_height: m.x_height,
+        cap_height: m.cap_height,
+        underline_offset: m.underline.map(|u| u.offset),
+        underline_size: m.underline.map(|u| u.thickness),
+        strikethrough_offset: m.strikeout.map(|s| s.offset),
+        strikethrough_size: m.strikeout.map(|s| s.thickness),
     }
 }
 

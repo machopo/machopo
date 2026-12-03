@@ -188,6 +188,9 @@ pub struct ShapedCluster {
     pub advance: f32,
     flags: u8,
     safe_to_concat_before: bool,
+    /// True if this cluster terminates a Unicode extended grapheme cluster
+    /// (CSS `letter-spacing` applies between grapheme clusters, never inside).
+    ends_grapheme: bool,
 }
 
 impl ShapedCluster {
@@ -234,6 +237,11 @@ impl ShapedCluster {
     #[inline]
     pub fn safe_to_concat_before(&self) -> bool {
         self.safe_to_concat_before
+    }
+
+    #[inline]
+    pub fn ends_grapheme(&self) -> bool {
+        self.ends_grapheme
     }
 
     #[inline]
@@ -422,6 +430,7 @@ impl ShapedText {
                 advance: 0.0,
                 flags: CLUSTER_INLINE_OBJECT | CLUSTER_SAFE_TO_BREAK,
                 safe_to_concat_before: self.has_safe_to_concat_flags,
+                ends_grapheme: true,
             });
         } else if bidi_level & 1 == 1 {
             // HarfBuzz outputs RTL glyphs in visual order; reverse to logical
@@ -490,7 +499,11 @@ impl RunSpacing {
         {
             return 0.0;
         }
-        let mut delta = self.letter_spacing;
+        let mut delta = if cluster.ends_grapheme() {
+            self.letter_spacing
+        } else {
+            0.0
+        };
         if cluster.is_word_separator() {
             delta += self.word_spacing + self.extra_word_spacing;
         }
@@ -554,11 +567,17 @@ impl GlyphSpan {
 
     /// Clusters in visual left-to-right order with effective spaced advances.
     pub fn clusters(&self, shaped: &ShapedText) -> Vec<SpanCluster> {
+        let mut out = Vec::with_capacity(self.cluster_range.len());
+        self.for_each_cluster(shaped, |c| out.push(c));
+        out
+    }
+
+    /// Visits every cluster in visual left-to-right order without allocating.
+    pub fn for_each_cluster(&self, shaped: &ShapedText, mut f: impl FnMut(SpanCluster)) {
         let clusters = &shaped.clusters[self.cluster_range.clone()];
-        let mut out = Vec::with_capacity(clusters.len());
         if self.is_rtl {
             for c in clusters.iter().rev() {
-                out.push(SpanCluster {
+                f(SpanCluster {
                     text_range: c.byte_range(),
                     advance: self.spacing.cluster_advance(c),
                     is_rtl: true,
@@ -566,20 +585,42 @@ impl GlyphSpan {
             }
         } else {
             for c in clusters {
-                out.push(SpanCluster {
+                f(SpanCluster {
                     text_range: c.byte_range(),
                     advance: self.spacing.cluster_advance(c),
                     is_rtl: false,
                 });
             }
         }
-        out
+    }
+
+    /// Returns the first cluster in visual left-to-right order without
+    /// walking the rest of the span.
+    pub fn first_cluster(&self, shaped: &ShapedText) -> Option<SpanCluster> {
+        let clusters = &shaped.clusters[self.cluster_range.clone()];
+        let c = if self.is_rtl {
+            clusters.last()?
+        } else {
+            clusters.first()?
+        };
+        Some(SpanCluster {
+            text_range: c.byte_range(),
+            advance: self.spacing.cluster_advance(c),
+            is_rtl: self.is_rtl,
+        })
     }
 
     /// Glyphs in visual left-to-right order with spacing applied.
     pub fn glyphs(&self, shaped: &ShapedText) -> Vec<ShapedGlyph> {
-        let clusters = &shaped.clusters[self.cluster_range.clone()];
         let mut out = Vec::new();
+        self.for_each_glyph(shaped, |g| out.push(g));
+        out
+    }
+
+    /// Visits every glyph in visual left-to-right order with spacing applied,
+    /// without allocating.
+    pub fn for_each_glyph(&self, shaped: &ShapedText, mut f: impl FnMut(ShapedGlyph)) {
+        let clusters = &shaped.clusters[self.cluster_range.clone()];
         if self.is_rtl {
             // Reversing both clusters and per-cluster glyphs restores exact
             // HarfBuzz visual order.
@@ -592,7 +633,7 @@ impl GlyphSpan {
                     if i.saturating_add(1) == count {
                         g.advance += delta;
                     }
-                    out.push(g);
+                    f(g);
                 }
             }
         } else {
@@ -605,11 +646,10 @@ impl GlyphSpan {
                     if i.saturating_add(1) == count {
                         g.advance += delta;
                     }
-                    out.push(g);
+                    f(g);
                 }
             }
         }
-        out
     }
 
     /// Positioned glyphs `(glyph_id, PointF)` in visual left-to-right order
@@ -765,12 +805,26 @@ impl ShapeContext {
 
     /// Analyzes and shapes `input` into a shared [`Arc<ShapedText>`].
     pub fn shape(&mut self, fonts: &mut FontContext, input: &ShapeInput<'_>) -> Arc<ShapedText> {
+        self.shape_with_line_breaks(fonts, input, &[])
+    }
+
+    /// Analyzes and shapes `input`, using per-character line-break rules when
+    /// `char_line_breaks` is non-empty (for paragraphs mixing `word-break`
+    /// values across inline elements).
+    pub fn shape_with_line_breaks(
+        &mut self,
+        fonts: &mut FontContext,
+        input: &ShapeInput<'_>,
+        char_line_breaks: &[crate::analysis::LineBreakRule],
+    ) -> Arc<ShapedText> {
         if fonts.generation() != self.font_generation {
             self.clear_caches();
             self.font_generation = fonts.generation();
         }
 
-        let analysis = self.analyzer.analyze(input.text, input.analysis);
+        let analysis =
+            self.analyzer
+                .analyze_with_char_rules(input.text, input.analysis, char_line_breaks);
         if input.text.is_empty() || input.styles.is_empty() {
             return Arc::new(ShapedText {
                 analysis,
@@ -849,7 +903,7 @@ impl ShapeContext {
             let style = &input.styles[seg.style_index];
             let font_style_id = font_styles[seg.style_index];
             selector.set_script(seg.script);
-            selector.configure(style.families, style.attributes(), seg.is_emoji);
+            selector.configure(style.families, style.attributes(), false);
 
             self.shape_segment(
                 input.text,
@@ -948,7 +1002,11 @@ impl ShapeContext {
         };
 
         let seg_text = &text[seg.byte_range.clone()];
+        let has_emoji = shaped.analysis.chars[seg.char_range.clone()]
+            .iter()
+            .any(|c| c.is_emoji());
         let can_split = !shaped.has_safe_to_concat_flags
+            && !has_emoji
             && !seg_text.contains('\t')
             && words.may_split(!is_rtl, seg.script, &effective_features);
 
@@ -984,12 +1042,11 @@ struct Segment {
     style_index: usize,
     bidi_level: u8,
     script: Script,
-    is_emoji: bool,
 }
 
 /// Splits `text` at grapheme boundaries whenever `(RunStyle, bidi_level,
-/// script, is_emoji)` changes or an `out_of_flow_boxes` byte offset falls
-/// before a grapheme.
+/// script)` changes or an `out_of_flow_boxes` byte offset falls before a
+/// grapheme.
 fn itemize(
     text: &str,
     chars: &[CharInfo],
@@ -1044,7 +1101,6 @@ fn itemize(
             && segments.last().is_some_and(|last| {
                 last.bidi_level == first.bidi_level
                     && last.script == first.script
-                    && last.is_emoji == first.is_emoji()
                     && (last.style_index == style_idx
                         || run_styles[last.style_index] == run_styles[style_idx])
             });
@@ -1059,7 +1115,6 @@ fn itemize(
                 style_index: style_idx,
                 bidi_level: first.bidi_level,
                 script: first.script,
-                is_emoji: first.is_emoji(),
             });
         }
     }
@@ -1279,6 +1334,11 @@ fn shape_segment_whole(
             continue;
         }
 
+        selector.configure(
+            style.families,
+            style.attributes(),
+            shaped.analysis.chars[g_char_start].is_emoji(),
+        );
         let Some(font) = selector.select(g_text) else {
             continue;
         };
@@ -1561,7 +1621,7 @@ fn shape_words(
     selector: &mut FontSelector<'_>,
     shaped: &mut ShapedText,
 ) -> bool {
-    let options_id = words.options_id(seg.script, seg.is_emoji, style, scale, effective_features);
+    let options_id = words.options_id(seg.script, false, style, scale, effective_features);
     scratch.run_glyphs.clear();
 
     let word_list = collect_word_ranges(
@@ -1852,7 +1912,8 @@ fn process_shaped_clusters(
         if is_mandatory {
             flags |= CLUSTER_MANDATORY_BREAK;
         }
-        if slice == "\u{00AD}" {
+        let is_soft_hyphen = info_slice.last().is_some_and(|c| c.is_soft_hyphen());
+        if is_soft_hyphen {
             flags |= CLUSTER_SOFT_HYPHEN;
         }
         if info_slice[0].is_inline_object() {
@@ -1868,6 +1929,21 @@ fn process_shaped_clusters(
         let final_glyph_end = if is_mandatory { glyph_start } else { glyph_end };
         let final_advance = if is_mandatory { 0.0 } else { advance };
 
+        // CSS Text 3 §8.2: `letter-spacing` applies between grapheme clusters
+        // (never inside a multi-cluster grapheme like Khmer consonant + vowel),
+        // ignoring trailing default-ignorable format controls (ZWJ/ZWNJ) that
+        // extend the grapheme without taking letter spacing themselves.
+        let mut next_idx = char_end;
+        while let Some(next) = chars.get(next_idx) {
+            if next.is_grapheme_start() || !next.is_default_ignorable() {
+                break;
+            }
+            next_idx = next_idx.saturating_add(1);
+        }
+        let ends_grapheme = chars
+            .get(next_idx)
+            .is_none_or(|next| next.is_grapheme_start());
+
         clusters_out.push(ShapedCluster {
             text_range: u32::try_from(b_start).unwrap_or(u32::MAX)
                 ..u32::try_from(b_end).unwrap_or(u32::MAX),
@@ -1878,6 +1954,7 @@ fn process_shaped_clusters(
             advance: final_advance,
             flags,
             safe_to_concat_before: safe_to_concat,
+            ends_grapheme,
         });
     };
 

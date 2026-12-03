@@ -142,6 +142,19 @@ impl Analyzer {
     /// Analyzes `text` under `options`. `U+FFFC` (Object Replacement
     /// Character) marks inline objects (atomic inlines).
     pub fn analyze(&mut self, text: &str, options: AnalysisOptions) -> TextAnalysis {
+        self.analyze_with_char_rules(text, options, &[])
+    }
+
+    /// Analyzes `text`, using per-character [`LineBreakRule`]s when
+    /// `char_line_breaks` is non-empty (e.g. a paragraph mixing `word-break`
+    /// values across inline elements); when empty, `options.line_break` applies
+    /// uniformly.
+    pub fn analyze_with_char_rules(
+        &mut self,
+        text: &str,
+        options: AnalysisOptions,
+        char_line_breaks: &[LineBreakRule],
+    ) -> TextAnalysis {
         let bidi = bidi::analyze_bidi(text, options.base_direction);
         let scripts = script::resolve_scripts(text);
         let emoji = emoji::scan_emoji_presentation(text);
@@ -157,39 +170,63 @@ impl Analyzer {
 
         // Line break opportunities (byte positions BEFORE which a break may occur).
         self.line_positions.clear();
-        let mut lb_opts = LineBreakOptions::default();
-        match options.line_break {
-            LineBreakRule::Normal => {}
-            LineBreakRule::BreakAll => {
-                lb_opts.word_option = Some(LineBreakWordOption::BreakAll);
-            }
-            LineBreakRule::KeepAll => {
-                lb_opts.word_option = Some(LineBreakWordOption::KeepAll);
-                lb_opts.strictness = Some(LineBreakStrictness::Strict);
-            }
-        }
-        let segmenter = LineSegmenter::new_auto(lb_opts);
-        if options.line_break == LineBreakRule::Normal {
-            self.texts_looked_up = self.texts_looked_up.wrapping_add(1);
-            let given = line_table::line_breaks(text, segmenter, &mut self.line_positions);
-            self.words_given = self.words_given.wrapping_add(given);
-            #[cfg(debug_assertions)]
-            {
-                let expected: Vec<usize> = segmenter
-                    .segment_str(text)
-                    .filter(|&pos| pos != 0 && pos != text.len())
-                    .collect();
-                debug_assert_eq!(
-                    self.line_positions, expected,
-                    "line_table diverged from ICU4X for {text:?}"
+        if char_line_breaks.is_empty() {
+            let segmenter = make_line_segmenter(options.line_break);
+            if options.line_break == LineBreakRule::Normal {
+                self.texts_looked_up = self.texts_looked_up.wrapping_add(1);
+                let given = line_table::line_breaks(text, segmenter, &mut self.line_positions);
+                self.words_given = self.words_given.wrapping_add(given);
+                #[cfg(debug_assertions)]
+                {
+                    let expected: Vec<usize> = segmenter
+                        .segment_str(text)
+                        .filter(|&pos| pos != 0 && pos != text.len())
+                        .collect();
+                    debug_assert_eq!(
+                        self.line_positions, expected,
+                        "line_table diverged from ICU4X for {text:?}"
+                    );
+                }
+            } else {
+                self.line_positions.extend(
+                    segmenter
+                        .segment_str(text)
+                        .filter(|&pos| pos != 0 && pos != text.len()),
                 );
             }
         } else {
-            self.line_positions.extend(
-                segmenter
+            let has_normal = char_line_breaks.contains(&LineBreakRule::Normal);
+            let has_break_all = char_line_breaks.contains(&LineBreakRule::BreakAll);
+            let has_keep_all = char_line_breaks.contains(&LineBreakRule::KeepAll);
+            let collect_for = |present: bool, rule: LineBreakRule| -> Vec<usize> {
+                if !present {
+                    return Vec::new();
+                }
+                make_line_segmenter(rule)
                     .segment_str(text)
-                    .filter(|&pos| pos != 0 && pos != text.len()),
-            );
+                    .filter(|&pos| pos != 0 && pos != text.len())
+                    .collect()
+            };
+            let normal_pos = collect_for(has_normal, LineBreakRule::Normal);
+            let break_all_pos = collect_for(has_break_all, LineBreakRule::BreakAll);
+            let keep_all_pos = collect_for(has_keep_all, LineBreakRule::KeepAll);
+            for (char_idx, (byte_pos, _)) in text.char_indices().enumerate() {
+                if byte_pos == 0 {
+                    continue;
+                }
+                let rule = char_line_breaks
+                    .get(char_idx)
+                    .copied()
+                    .unwrap_or(options.line_break);
+                let list = match rule {
+                    LineBreakRule::Normal => &normal_pos,
+                    LineBreakRule::BreakAll => &break_all_pos,
+                    LineBreakRule::KeepAll => &keep_all_pos,
+                };
+                if list.binary_search(&byte_pos).is_ok() {
+                    self.line_positions.push(byte_pos);
+                }
+            }
         }
 
         let grapheme_seg = GraphemeClusterSegmenter::new();
@@ -279,12 +316,47 @@ impl Analyzer {
             });
         }
 
+        // CSS Text 3 §5.1 / CSS Text 4 atomic inline wrapping: each inline
+        // object (`U+FFFC`) is its own grapheme cluster and carries soft wrap
+        // opportunities both before and after it, except adjacent to a
+        // mandatory break.
+        for i in 0..chars.len() {
+            if !chars[i].is_inline_object() {
+                continue;
+            }
+            chars[i].flags |= FLAG_GRAPHEME_START;
+            if i > 0 && !chars[i.saturating_sub(1)].is_mandatory_break() {
+                chars[i].flags |= FLAG_LINE_BREAK;
+            }
+            if let Some(next) = chars.get_mut(i.saturating_add(1)) {
+                next.flags |= FLAG_GRAPHEME_START;
+                if !next.is_mandatory_break() {
+                    next.flags |= FLAG_LINE_BREAK;
+                }
+            }
+        }
+
         TextAnalysis {
             paragraph_level: bidi.paragraph_level,
             is_pure_ltr: bidi.is_pure_ltr,
             chars,
         }
     }
+}
+
+fn make_line_segmenter(rule: LineBreakRule) -> icu_segmenter::LineSegmenterBorrowed<'static> {
+    let mut lb_opts = LineBreakOptions::default();
+    match rule {
+        LineBreakRule::Normal => {}
+        LineBreakRule::BreakAll => {
+            lb_opts.word_option = Some(LineBreakWordOption::BreakAll);
+        }
+        LineBreakRule::KeepAll => {
+            lb_opts.word_option = Some(LineBreakWordOption::KeepAll);
+            lb_opts.strictness = Some(LineBreakStrictness::Strict);
+        }
+    }
+    LineSegmenter::new_auto(lb_opts)
 }
 
 /// Returns the previous UAX #29 grapheme cluster boundary strictly before

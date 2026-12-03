@@ -15,7 +15,7 @@ use gfx::{FontData, PointF, RectF, SizeF};
 
 use crate::svg_dom::{SvgAttr, SvgElement, SvgName};
 use crate::svg_gradient::{Capture, SourceServer, SvgPaintServer};
-use crate::text::{needs_synthetic_bold, shape_line};
+use crate::text::shape_svg_runs;
 
 /// A `<text>`'s content, as captured.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,60 +180,66 @@ impl SourceText {
             .iter()
             .map(|(range, e)| (range.clone(), &*elements[*e].style))
             .collect();
-        let layout = shape_line(&mut cx.text(), &content, &styled);
+        let shaped = shape_svg_runs(&mut cx.text(), &content, &styled);
         let char_of = |byte: usize| byte_of.partition_point(|&b| b < byte);
         let mut runs = Vec::new();
         let mut clusters = Vec::new();
-        for line in layout.lines() {
-            for run in line.runs() {
-                let font = run.font();
-                let metrics = run.font_metrics();
-                let synthesis = run.synthesis();
-                let mut run_clusters = run.clusters().peekable();
-                let Some(first) = run_clusters.peek() else {
-                    continue;
+        for (shaped_run_idx, run) in shaped.runs.iter().enumerate() {
+            if run.cluster_range.is_empty() {
+                continue;
+            }
+            let font = &shaped.fonts[run.font_index];
+            let metrics = shaped.run_metrics(shaped_run_idx);
+            let first_char = shaped.clusters[run.cluster_range.start].char_range.start as usize;
+            let first_owner = owners.get(first_char).copied().unwrap_or(0);
+            let style = &elements[first_owner].style;
+            let run_index = runs.len();
+            let face_bold = font.synthesis.embolden()
+                || text::needs_synthetic_bold(style.font.weight, font.blob.data(), font.index);
+            runs.push(SourceRun {
+                font: font.to_gfx_font(),
+                size: run.font_size,
+                embolden: crate::font_features::embolden(&style.font, face_bold),
+                skew: crate::font_features::skew(&style.font, font.synthesis.skew()),
+                variations: crate::font_features::run_variations(run),
+                ascent: metrics.ascent,
+                descent: metrics.descent,
+            });
+            let spacing = text::RunSpacing {
+                letter_spacing: run.letter_spacing,
+                word_spacing: run.word_spacing,
+                extra_word_spacing: 0.0,
+            };
+            for ci in run.cluster_range.clone() {
+                let cluster = &shaped.clusters[ci];
+                let byte_range = cluster.byte_range();
+                let char_index = char_of(byte_range.start);
+                let element = owners.get(char_index).copied().unwrap_or(first_owner);
+                let single = text::GlyphSpan {
+                    run_index: shaped_run_idx,
+                    cluster_range: ci..ci.saturating_add(1),
+                    is_rtl: run.is_rtl(),
+                    spacing,
                 };
-                let style = &elements[spans[first.style().brush as usize].1].style;
-                let run_index = runs.len();
-                runs.push(SourceRun {
-                    font: FontData {
-                        bytes: Arc::new(font.data.clone()),
-                        index: font.index,
-                        id: font.data.id(),
-                    },
-                    size: run.font_size(),
-                    embolden: crate::font_features::embolden(
-                        &style.font,
-                        synthesis.embolden() || needs_synthetic_bold(style.font.weight, font),
-                    ),
-                    skew: crate::font_features::skew(&style.font, synthesis.skew()),
-                    variations: crate::font_features::run_variations(&run, Some(&style.font)),
-                    ascent: metrics.ascent,
-                    descent: metrics.descent,
-                });
-                for cluster in run_clusters {
-                    let mut x = 0.0;
+                let mut x = 0.0;
+                let mut glyphs = Vec::new();
+                single.for_each_glyph(&shaped, |g| {
                     #[expect(
                         clippy::cast_possible_truncation,
-                        reason = "an OpenType glyph id is 16 bits, which parley holds in a u32"
+                        reason = "an OpenType glyph id is 16 bits"
                     )]
-                    let glyphs = cluster
-                        .glyphs()
-                        .map(|g| {
-                            let at = PointF::new(x + g.x, g.y);
-                            x += g.advance;
-                            (g.id as u16, at)
-                        })
-                        .collect();
-                    clusters.push(SourceCluster {
-                        run: run_index,
-                        element: spans[cluster.style().brush as usize].1,
-                        char_index: char_of(cluster.text_range().start),
-                        units: content[cluster.text_range()].encode_utf16().count(),
-                        advance: cluster.advance(),
-                        glyphs,
-                    });
-                }
+                    let id = g.id as u16;
+                    glyphs.push((id, PointF::new(x + g.x_offset, g.y_offset)));
+                    x += g.advance;
+                });
+                clusters.push(SourceCluster {
+                    run: run_index,
+                    element,
+                    char_index,
+                    units: content[byte_range].encode_utf16().count(),
+                    advance: spacing.cluster_advance(cluster),
+                    glyphs,
+                });
             }
         }
         clusters.sort_by_key(|c| c.char_index);

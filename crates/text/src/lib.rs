@@ -29,10 +29,12 @@ pub use font_service::{
     FONT_FILES_PER_CALL, FaceStyle, FontDataService, FontFace, FontFamilyFaces, FontFileBytes,
     FontNames, ServedFonts, SystemFontManager,
 };
-pub use fontique::{FamilyId, FontStyle, FontWeight, FontWidth, Script, Synthesis};
+pub use fontique::{
+    Attributes, Blob, FamilyId, FontStyle, FontWeight, FontWidth, Script, Synthesis,
+};
 pub use fonts::{
     AHEM, FontContext, LATO, ScaledMetrics, SelectedFont, SystemFonts, font_has_usable_em,
-    gfx_font_metrics, needs_synthetic_bold, scaled_metrics,
+    gfx_font_metrics, needs_synthetic_bold, scaled_metrics, selected_font_metrics,
 };
 pub use line::{LineRun, ShapedLine, shape_line, shape_line_ranged};
 pub use shape::{

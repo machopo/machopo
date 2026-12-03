@@ -38,9 +38,9 @@
   - `crates/layout/src/text.rs`（4,053 行）：`TextContext`、`SystemFonts`、`shape_line`、CSS inline formatting context 與斷行。
   - `crates/layout/src/canvas_text.rs`（364 行）：Canvas 2D 單行文字排版與字型度量。
   - `crates/layout/src/svg_text.rs`（616 行）：透過 `shape_line` 排單行文字再按字元擺放。
-  - `crates/layout/src/font_families.rs`（438 行）：`FontFallbackMap` 與 Chrome 別名／metric-compatible 對應表。
+  - 原 layout `font_families.rs`（438 行，已移至 `crates/text/src/font_families.rs`）：`FontFallbackMap` 與 Chrome 別名／metric-compatible 對應表。
   - `crates/layout/src/font_features.rs`（356 行）：CSS OpenType features / variations 轉換。
-  - `crates/layout/src/font_service.rs`（515 行）與 `crates/browser/src/font_data_service.rs`（216 行）：跨行程系統字型服務。
+  - 原 layout `font_service.rs`（515 行，已移至 `crates/text/src/font_service.rs`）與 `crates/browser/src/font_data_service.rs`（216 行）：跨行程系統字型服務。
 - **瀏覽器 UI 端（`crates/ui`、`crates/shell`）**：
   - `crates/ui/src/text.rs`（154 行）：`TextContexts`、單行 `label`、`paint_glyphs`。
   - `crates/shell/src/tab_strip.rs`、`crates/shell/src/sidebar.rs`、`crates/shell/src/sad_tab.rs`：呼叫 `ui::text` 畫單行標題／說明。

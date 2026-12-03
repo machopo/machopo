@@ -79,7 +79,7 @@
 - 沒有宣告編碼時，只分辨「合法的 UTF-8」和「其他」（其他一律 windows-1252），沒有完整的編碼偵測。編碼照 body 開頭的 1024 bytes 決定，之後不再變：沒宣告、開頭全是 ASCII、後面才有 windows-1252 的字元的頁面，那些字元變成 U+FFFD（Chrome 的偵測器也只看開頭，但猜得出 windows-1252）。1024 bytes 之後才出現的 `<meta charset>` 忽略（規範要重新導覽，Blink 用新的編碼解之後的 bytes）。
 - 沒有 `@import`、`@namespace`、`@layer`、`@container`、`@property` 這些 at-rule：parser 丟掉它們（at-rule 只收 `@media`、`@supports` 和 `@keyframes`），也沒有 CSS nesting。
 - 沒有 web font：`@font-face` 忽略，也沒有 CSS Font Loading API（`document.fonts`、`FontFace`）；頁面和 canvas 的文字都只用系統的字型（測試時是 Ahem 和 Lato）。
-- 字型名稱的對應照 Chrome 152 寫死在 `layout` 的 `font_families`（Blink 的替代名稱：Arial 和 Helvetica、Times 和 Times New Roman、Courier 和 Courier New；Linux 上 Skia 接受的尺寸相容字型；Linux 的通用字型照 Chrome 的出廠設定：`serif` 和清單最後的 standard 字型是 Times New Roman，`sans-serif` 是 Arial，`cursive` 是 Comic Sans MS，`fantasy` 是 Impact），所以：
+- 字型名稱的對應照 Chrome 152 寫死在 `text` 的 `font_families`（Blink 的替代名稱：Arial 和 Helvetica、Times 和 Times New Roman、Courier 和 Courier New；Linux 上 Skia 接受的尺寸相容字型；Linux 的通用字型照 Chrome 的出廠設定：`serif` 和清單最後的 standard 字型是 Times New Roman，`sans-serif` 是 Arial，`cursive` 是 Comic Sans MS，`fantasy` 是 Impact），所以：
   - Linux 上尺寸相容的字型只認 fontconfig 自己的 `30-metric-aliases.conf` 有對應的那幾類（Arial、Times New Roman、Courier New、Symbol、Cambria、Calibri 和它們的替代），照它的順序（Arial 先 Arimo、再 Liberation Sans）。Chrome 看的是系統的 fontconfig 實際給的第一個結果：系統或使用者的設定把名稱對到別的字型（例如發行版替 MS Gothic、SimSun 加上 Noto CJK 的別名），或改了 Arimo 和 Liberation Sans 的先後時，Chrome 跟著變、machopo 不會。
   - 沒有使用者改預設字型的設定（Chrome 的「自訂字型」），一律是出廠值。
   - `system-ui` 照 fontique 的（Linux 上是 fontconfig 的 `system-ui`），Chrome 照 GTK 的設定：Fedora 44 上 Chrome 是 Noto Sans，machopo 是另一個字型。
@@ -149,7 +149,7 @@
 - **Flex 和 grid**：
   - flex 演算法是 taffy 的，它不合規範的地方也是 machopo 的：flex base size 被 `max-width` 限制、量 item 的 min-content 時 item 自己的 `height` 沒有傳給子孫、換行的 column container 的自動最小高度、wrap-reverse 的 column 裡 `align-items: baseline` 的 item 排在 line 的右緣。grid 演算法也是 taffy 的，最多 10000 條 track（taffy 的 `MAX_GRID_TRACKS`；`grid-template-areas` 的 computed value 照寫的保留，排版只到那裡，Chrome 到一百萬條）：跨過 `fr` 和固定 track 的 item 讓 `min-content` 的 grid 太窄、高度不確定的 grid 裡 flex factor 加起來小於 1 的 `fr` 列照 item 的高度排，知道 grid 的高度之後沒有重排（Chrome 會，列和它的 grid 區域只有一半高）。每一項由過不了的 WPT 測試標出來（它們在 `tests/wpt/metadata/` 的 `.ini` 是預期的失敗，註解寫著原因）。taffy 的 fork 跟著上游的 main，上游修好時跟著拿到。
 - `calc()`：computed value 是一個長度加一個百分比，所以 `min()`、`max()`、`clamp()` 和 `round()`、`mod()`、`abs()`、`hypot()` 這類函式裡同時有長度和百分比的（`width: min(100%, 600px)`、`round(1em, 3%)`）無效（Chrome 支援）；只有長度、或只有百分比的照常。除以 0 的 `calc()` 無效（規範是無限大再夾值）。
-- min-content 寬度（parley 的 `calculate_content_widths`）：`white-space: pre-wrap` 保留、會掛在行尾的空白也算進去；零寬連接字元（U+200D）旁邊的空白之後不能斷行；歐甘文的空白（U+1680）不會掛在行尾。
+- min-content 寬度（`layout` 的 `inline::compute_content_widths`）：零寬連接字元（U+200D）旁邊的空白之後不能斷行；歐甘文的空白（U+1680）不會掛在行尾。
 - List 和 counter：
   - counter style 只有預先定義的 `disc`、`circle`、`square`、`disclosure-open`、`disclosure-closed`、`decimal`、`decimal-leading-zero`、`lower-roman`、`upper-roman`、`lower-greek`、`lower-alpha` / `lower-latin`、`upper-alpha` / `upper-latin` 和 `none`；其他名稱（`armenian`、`georgian`、CJK 的……）照收、照寫回，畫成 `decimal`（沒定義的 style 的 fallback）；沒有 `@counter-style`、`symbols()`。counter 的值不收 `calc()`。
   - 沒有 marker 的圖片：`list-style-image` 只收 `none`（`url()`、gradient 讓宣告無效），`list-style` 也是。
@@ -163,8 +163,7 @@
 - 不同元素裡的文字分開 shape：空白和下一個元素開頭的字之間沒有 kerning（`, <span>Third`），Chrome 有。生成的文字（`::before`、`::after`、marker）也和旁邊的文字分開 shape。
 - `text-indent` 只有 `<length-percentage>`（`hanging`、`each-line` Chrome 也沒有）；`word-spacing` 只收 `<length>`（css-text 3 的百分比 Chrome 也沒有）；`letter-spacing` 在每個字元之後都加，一行最後一個字元之後也加（照 Chrome）；零寬的格式字元（U+200B 等）之後不加。
 - 長度單位沒有 `ch`、`ex`（要字型的 metrics）：用它們的宣告整個無效（WPT 的 `css/css-text/` 有一大半用 `width: 5ch`）。
-- `hyphens`：只在軟連字號（U+00AD）斷字，`auto` 沒有斷字的字典，和 `manual` 一樣（Chrome 照 `lang` 斷字）；沒有 `hyphenate-character`、`hyphenate-limit-chars`、`hyphenate-limit-lines`。行尾的連字號是 U+2010，軟連字號的第一個字型沒有它時是「-」（和省略號一樣以「排在同一個字型」判斷）。連字號接在軟連字號那段文字的後面：軟連字號後面緊接著元素的結束邊緣（padding、border）時，連字號畫在邊緣之內、蓋住它（parley 留的空間在邊緣之後；Chrome 的連字號在元素之內，邊緣在它後面）。一行有兩種方向的文字時，連字號照段落的方向放在整行的文字的末端（Chrome 照 bidi 重排，在軟連字號那段文字的末端）。連字號和省略號一樣不是文字節點裡的文字（hit test 到它找到它所在的元素）。希伯來字母之間的軟連字號不斷（ICU4X 的 UAX #14 還是 Unicode 15.1 以前的 LB21a）。
-- `overflow-wrap: break-word` 和 `anywhere` 在 `word-break: keep-all` 的文字裡不斷行（parley 的 `keep-all` 關掉所有的斷點；Chrome 在整個字放不下時照樣斷）。
+- `hyphens`：只在軟連字號（U+00AD）斷字，`auto` 沒有斷字的字典，和 `manual` 一樣（Chrome 照 `lang` 斷字）；沒有 `hyphenate-character`、`hyphenate-limit-chars`、`hyphenate-limit-lines`。行尾的連字號是 U+2010，軟連字號的第一個字型沒有它時是「-」（和省略號一樣以「排在同一個字型」判斷）。連字號接在軟連字號那段文字的後面：軟連字號後面緊接著元素的結束邊緣（padding、border）時，連字號畫在邊緣之內、蓋住它（行尾連字號留的空間在邊緣之後；Chrome 的連字號在元素之內，邊緣在它後面）。一行有兩種方向的文字時，連字號照段落的方向放在整行的文字的末端（Chrome 照 bidi 重排，在軟連字號那段文字的末端）。連字號和省略號一樣不是文字節點裡的文字（hit test 到它找到它所在的元素）。希伯來字母之間的軟連字號不斷（ICU4X 的 UAX #14 還是 Unicode 15.1 以前的 LB21a）。
 - `text-transform`：沒有 `full-width`、`full-size-kana`；大小寫的對應不看 `lang`（Chrome 照 locale 有土耳其文的 i、立陶宛文、希臘文的特例）；`capitalize` 的字的開頭以一個文字節點的文字加它前一個字元來判斷（Blink 也是）。
 - `white-space-collapse` 沒有 css-text 4 的 `preserve-spaces`、`discard`（Chrome 也沒有）；`text-wrap` 只有 `wrap`、`nowrap`，沒有 `text-wrap-style`（`balance`、`pretty`、`stable` 無效，Chrome 有）。
 - `text-overflow` 只有 `clip`、`ellipsis`：沒有 `<string>` 和兩個值（Chrome 的 `<string>` 還在 flag 後面）。省略號是 U+2026，block 的第一個字型沒有它時是「...」（machopo 以「U+2026 和 `X` 排在同一個字型」判斷，Blink 問 primary font 有沒有這個 glyph）；用 block 的 style，沒有 `::first-line`。只有橫排（省略號照段落的方向放在行的結尾那一邊）。截行在 layout 做，捲動之後不重新截（css-overflow 4 允許捲動時露出被截的內容）。被隱藏的 atomic inline 連同它裡面的定位元素一起不畫（Blink 在有定位的後代時不隱藏它）。
@@ -176,7 +175,7 @@
 - 文件大小不算 transform，也不含最後的 margin。
 - transform 的矩陣是 f32（Blink 是 double）：幾個 transform 疊起來（兩個 `rotate(45deg)` 合成四分之一圈）時位置差到約 1e-5 px，剛好在像素邊上的邊緣的抗鋸齒差一階（WPT 的 `css-transforms/group/svg-transform-nested-007.html`）。
 - **Inline box**：
-  - `vertical-align`：`sub`、`super` 的位移是父元素 `font-size` 的 1/5 和 1/3（Blink 各多 1px）；`middle` 用的 x-height 是字型 `OS/2` 表的，沒有時是 ascent 的 0.56 倍（parley 照 Blink 的估法）。只有 CSS 2 的值，沒有 css-inline 3 的 `first`、`last`、`alphabetic` 等。
+  - `vertical-align`：`sub`、`super` 的位移是父元素 `font-size` 的 1/5 和 1/3（Blink 各多 1px）；`middle` 用的 x-height 是字型 `OS/2` 表的，沒有時是 ascent 的 0.56 倍（照 Blink 的估法）。只有 CSS 2 的值，沒有 css-inline 3 的 `first`、`last`、`alphabetic` 等。
   - `inline-block` 的 baseline 是它裡面最後一行的，`overflow` 不是 `visible` 時是下 margin 邊（照 Chrome；CSS 2.2 取兩者較高的，四個主要瀏覽器都沒照做）；裡面最後的是 flex 或 grid container 時，用的是它最後一個有 baseline 的 item 裡最後一行的，不是規範的 container 的「last baseline set」。沒有 `baseline-source`。日期和時間的（`date`、`time`、`month`、`week`、`datetime-local`）、`range`、`color`、`file`、`image` 的 `<input>` 的 baseline 和 Chrome、Firefox 不同（差幾 px 到整個框高，`overflow` 是 `visible` 時也是；`color`、`range` 這類照 content box 或 replaced element 的規則），文字類、按鈕類、checkbox 和 radio 的和 Chrome 一樣；還沒有規範（whatwg/html#5065），WPT 的 tentative 的 `baseline-alignment-and-overflow.tentative.html` 因此有 54 項失敗。
   - Bidi：被 bidi 拆成不相連的幾段的 inline 元素（盒子外面的文字被排到它的內容中間、或它的兩個邊界之間），畫成從最左邊那段到最右邊那段的一個盒子，蓋住中間的文字，邊界在最左、最右兩端；Chrome 每段一個 fragment（WPT 的 `css/CSS2/bidi-text/` 的 `bidi-001` 到 `bidi-011`）。`unicode-bidi: plaintext` 的 block 整個當成一段，方向由整段的第一個強方向字元決定，`<br>` 之後不另外決定（Chrome 每段各自決定；`css/css-writing-modes/bidi-plaintext-br-001.html`）。
   - Inline 元素不會變成 stacking context：它的 `opacity`、`transform`、`filter` 和 `isolation` 沒有作用。

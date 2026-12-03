@@ -1,75 +1,102 @@
-//! Our change to parley (the `machopo` branch of our fork, next to machopo at
-//! `../third_party/parley`; see its README.machopo.md) that shapes text a word
-//! at a time and keeps what shaping a word gave, with fonts the fork's own
-//! tests don't have (those make theirs, a rule or two each): Lato has a
-//! contextual alternate reaching across a space, and is shaped whole; some
-//! of the WPT's take a space with the glyph beside it, and the words
-//! around it are shaped again as one. In a debug build every text shaped a
-//! word at a time is also shaped whole and compared.
+//! Word-level shaping cache tests with fonts that have contextual rules across
+//! spaces: Lato has a contextual alternate reaching across a space and is
+//! shaped whole; some of the WPT's fonts take a space with the glyph beside
+//! it, so words around that space are shaped again as one. In a debug build
+//! every text shaped a word at a time is also shaped whole and compared.
 
 use std::sync::Arc;
 
-use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
-use parley::{FontContext, FontFamily, FontFamilyName, Layout, LayoutContext, StyleProperty};
+use text::{
+    AHEM, AnalysisOptions, BaseDirection, Blob, FontContext, FontFamily, LATO, LineBreakRule,
+    ShapeContext, ShapeInput, ShapeStyle,
+};
 
-static AHEM: &[u8] = include_bytes!("../../../../resources/test_fonts/Ahem.ttf");
-static LATO: &[u8] = include_bytes!("../../../../resources/test_fonts/Lato-Medium.ttf");
-
-type Contexts = (FontContext, LayoutContext<u32>);
+type Contexts = (FontContext, ShapeContext);
 
 /// A font context with the fonts in `files` only.
 fn contexts_with(files: &[Vec<u8>]) -> Contexts {
-    let mut collection = Collection::new(CollectionOptions {
-        shared: false,
-        system_fonts: false,
-    });
+    let mut fonts = FontContext::new_empty();
     for file in files {
-        collection.register_fonts(Blob::new(Arc::new(file.clone())), None);
+        fonts.register_fonts(Blob::new(Arc::new(file.clone())), None);
     }
-    let fonts = FontContext {
-        collection,
-        source_cache: SourceCache::default(),
-    };
-    (fonts, LayoutContext::new())
+    (fonts, ShapeContext::new())
 }
 
-type Styles<'a> = &'a [(std::ops::Range<usize>, StyleProperty<'static, u32>)];
+type FamilySpans<'a> = &'a [(std::ops::Range<usize>, &'a str)];
 
-/// `text` in 20px `family`, with `styles` over parts of it.
-fn build(
+/// Shapes `text` in 20px `family`, with `overrides` setting a different family
+/// over parts of it.
+fn shape(
     fonts: &mut FontContext,
-    cx: &mut LayoutContext<u32>,
+    shaper: &mut ShapeContext,
     family: &str,
     text: &str,
-    styles: Styles<'_>,
-) -> Layout<u32> {
-    let mut builder = cx.ranged_builder(fonts, text, 1.0, true);
-    builder.push_default(StyleProperty::FontFamily(FontFamily::Single(
-        FontFamilyName::named(family),
-    )));
-    builder.push_default(StyleProperty::FontSize(20.0));
-    for (range, style) in styles {
-        builder.push(style.clone(), range.clone());
+    overrides: FamilySpans<'_>,
+) {
+    let base_fams = fonts.resolve_families_direct(&[FontFamily::named(family)]);
+    let mut family_lists = vec![base_fams];
+    for &(_, fam) in overrides {
+        family_lists.push(fonts.resolve_families_direct(&[FontFamily::named(fam)]));
     }
-    builder.build(text)
+    let styles: Vec<ShapeStyle<'_>> = family_lists
+        .iter()
+        .map(|ids| ShapeStyle::new(ids, 20.0))
+        .collect();
+    let mut char_style_indices = Vec::new();
+    if !overrides.is_empty() {
+        for (byte, _) in text.char_indices() {
+            let idx = overrides
+                .iter()
+                .position(|(range, _)| range.contains(&byte))
+                .map_or(0, |i| i + 1);
+            char_style_indices.push(idx as u32);
+        }
+    }
+    shaper.shape(
+        fonts,
+        &ShapeInput {
+            text,
+            styles: &styles,
+            char_style_indices: &char_style_indices,
+            out_of_flow_boxes: &[],
+            scale: 1.0,
+            analysis: AnalysisOptions {
+                base_direction: BaseDirection::Ltr,
+                line_break: LineBreakRule::Normal,
+                word_boundaries: false,
+            },
+            produce_unsafe_to_concat: false,
+        },
+    );
 }
 
-/// How many words laying out `text` took from those shaped before, and how
+/// How many words shaping `text` took from those shaped before, and how
 /// many it shaped and kept.
-fn words(cx: &mut Contexts, family: &str, text: &str, styles: Styles<'_>) -> (usize, usize) {
-    let (reused, shaped) = cx.1.words_reused_and_shaped();
-    build(&mut cx.0, &mut cx.1, family, text, styles);
-    let (now_reused, now_shaped) = cx.1.words_reused_and_shaped();
-    (now_reused - reused, now_shaped - shaped)
+fn words(
+    cx: &mut Contexts,
+    family: &str,
+    text: &str,
+    overrides: FamilySpans<'_>,
+) -> (usize, usize) {
+    let before = cx.1.stats();
+    shape(&mut cx.0, &mut cx.1, family, text, overrides);
+    let after = cx.1.stats();
+    (
+        after.words_reused - before.words_reused,
+        after.words_shaped - before.words_shaped,
+    )
 }
 
 #[test]
 fn text_in_lato_is_shaped_whole() {
     let mut cx = contexts_with(&[AHEM.to_vec(), LATO.to_vec()]);
     assert_eq!(words(&mut cx, "Lato", "aa bb aa", &[]), (0, 0));
-    // So is a text with a word in it.
-    let lato = StyleProperty::FontFamily(FontFamily::Single(FontFamilyName::named("Lato")));
-    assert_eq!(words(&mut cx, "Ahem", "aa bb aa", &[(3..5, lato)]), (0, 0));
+    // A Lato span is shaped whole, while surrounding Ahem segments still reuse
+    // and cache their own words independently.
+    assert_eq!(
+        words(&mut cx, "Ahem", "aa bb aa", &[(3..5, "Lato")]),
+        (2, 2)
+    );
     // Without one, its words are kept.
     let mut cx = contexts_with(&[AHEM.to_vec(), LATO.to_vec()]);
     assert_eq!(words(&mut cx, "Ahem", "aa bb aa", &[]), (2, 3));
@@ -110,6 +137,6 @@ fn words_beside_a_space_a_font_shapes_with_them_are_shaped_again_as_one() {
         let family = cx.0.collection.family_names().next().unwrap().to_owned();
         let (reused, shaped) = words(&mut cx, &family, text, &[]);
         assert!(reused + shaped > 0, "{path}: {text}");
-        assert_eq!(cx.1.words_joined(), joined, "{path}: {text}");
+        assert_eq!(cx.1.stats().words_joined, joined, "{path}: {text}");
     }
 }

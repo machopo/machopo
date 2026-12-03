@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 第 1 段：`text` crate 完整實作與對拍驗證 | 完成 | 2026-12-03 |
-| 第 2 段：網頁與 Browser 字型側整體切換（`crates/layout`＋`crates/browser`） | 未開始 | |
+| 第 2 段：網頁與 Browser 字型側整體切換（`crates/layout`＋`crates/browser`） | 完成 | 2026-12-03 |
 | 第 3 段：瀏覽器 UI 側整體切換（`crates/ui`＋`crates/shell`） | 未開始 | |
 | 第 4 段：移除 `parley` fork 與收尾 | 未開始 | |
 
@@ -20,6 +20,8 @@
 | Unicode 文字分析（UAX #9 Bidi 含純 LTR fast path、UAX #24 Script 含括號配對、UTS #51 Emoji、UAX #14 換行查表、UAX #29 grapheme/word） | `crates/text/src/analysis/` 15 項單元測試（含 50,000 次亂數長字串與 ICU4X 對拍、查表新鮮度驗證）＋ `tests/it/analysis.rs` 通過 |
 | `harfrust 0.15` shaping、`space_reach` OpenType 規則分析、word 與 layout 兩層快取、`Arc<ShapedText>`／`GlyphSpan` 零拷貝共享 | `tests/it/shape_cache.rs`、`shape_words.rs`、`shape_words_space.rs`（以 `write-fonts` 合成 GSUB/GPOS/`kern`/GDEF/AAT 字型驗證全部規則）全數通過，debug build 同步逐次與整段重排對拍 |
 | 單行排版 `shape_line`（視覺重排、游標、點擊命中與混合 Bidi 分裂選取）與既有 `parley` 輸出對拍 | `tests/it/line.rs` 與 `tests/it/parley_parity.rs`（14 組涵蓋 ASCII、kerning 開關、ligature、letter/word spacing、2x 縮放、組合標記、LTR/RTL/混合 Bidi、tab、fallback 的對拍案例，寬度與 glyph 座標誤差 `< 0.01 px`）全數通過 |
+| `crates/layout`、`crates/renderer`、`crates/browser` 全面移除 `parley` 依賴並切換至 `text`（刪除重複的 `layout` 字型模組與 `renderer` 轉匯出） | `crates/layout/Cargo.toml`、`crates/renderer/Cargo.toml`、`crates/browser/Cargo.toml` 不再依賴 `parley`；`cargo test -p layout -p renderer -p browser` 與 `scripts/sanity.py` 全項通過 |
+| 自寫 Blink 式 CSS inline layout 與 `Copy` `InlineBreakToken` 拉取式斷行器（`OpenTag`/`CloseTag` 一等邊界、`tab-size`、軟連字號、hanging spaces / `break-spaces`、`overflow-wrap`、獨立對齊子樹、`FloatTrial` 與 `compute_content_widths`） | `crates/layout/src/inline.rs` 10 項單元測試、`crates/layout/tests/it/` 491 項整合測試、reftest 168 項與相關 WPT 套件全數通過 |
 
 ## 做過的檢查
 
@@ -40,3 +42,34 @@
 - `cargo fmt --check`：通過；新舊檔案皆為純 LF。
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告通過。
 - `cargo test --workspace`：62 個測試 binary，5,881 項通過、0 失敗、2 忽略。
+
+### 第 2 段（2026-12-03，Windows 11）
+
+- `cargo test -p text -p layout`：`text` 62 項（單元 18＋整合 44）、`layout` 530 項（單元 39，含新增 `inline::tests` 10 項＋整合 491）全數通過。
+- `python scripts/test.py reftest`：168 / 168 通過（1x 與 2x 縮放，0 非預期）。
+- WPT 相關目錄全數通過、0 非預期：
+  - `css/css-text/`＋`css/css-sizing/`：6,430 checks（548 測試，0 非預期）。
+  - `css/css-inline/`（於 `css/css-text/` 首次對拍併跑）：全數符合預期。
+  - `css/css-text-decor/`＋`css/css-writing-modes/`＋`css/css-fonts/`＋`svg/text/`：6,086 checks（301 測試，0 非預期）。
+  - `css/css-overflow/`＋`html/canvas/`：2,710 checks（1,298 測試，0 非預期）。
+  - `css/css-pseudo/`：597 checks（183 測試，0 非預期）。
+  - `css/CSS2/linebox/`＋`css/CSS2/floats/`＋`css/CSS2/floats-clear/`＋`css/CSS2/bidi-text/`＋`css/CSS2/visudet/`：1,350 checks（1 skipped，原失敗的 `line-breaking-font-size-zero-001.html` 修正後重跑通過）。
+  - `css/CSS2/normal-flow/`＋`css/CSS2/generated-content/`＋`css/CSS2/lists/`＋`css/CSS2/tables/`＋`css/css-text/animations/text-indent-composition.html`：1,022 checks（868 測試，0 非預期）。註：`text-indent-composition.html` 在 32 process 併發測試中曾偶發一次無 panic 的 Dx12 crash，於前後兩次執行皆正常通過。
+- WPT 對拍期間抓到並修掉的 5 項邊界問題：
+  1. `ends_grapheme` 以 grapheme 邊界施加 `letter-spacing` 並跳過尾隨 default-ignorable 控制字元（修正 `letter-spacing-ligatures-004.html` 高棉文 `.notdef` 與 `letter-spacing-control-chars-001.html` ZWNJ）。
+  2. `inline.rs` 軟斷行僅允許落在 `is_grapheme_start()`（修正 `word-break-break-all-008.html` 天城文合字被拆斷）。
+  3. `analysis/mod.rs` 後處理確保 `U+FFFC` 前後在非強制換行旁皆具備軟斷行機會（即使緊鄰 UAX #14 LB13/LB14 括號，修正 `line-breaking-font-size-zero-001.html`），並對 `scaled_metrics` / `selected_font_metrics` 加上 `size <= 0.0` 防護。
+  4. `shape/mod.rs` 將 emoji 字型選擇移至每 grapheme 的 `selector.configure` 而不於 `itemize` 拆分 run（避免無 emoji 字型時將 `"X\u{1F600}X"` 切出多餘 run，修正 `text_rects::utf16_offsets`）。
+  5. `shape/mod.rs` 保留軟連字號的 0-advance HarfBuzz glyph，對齊軟連字號行尾定位行為。
+- WPT `.ini` 調整（因 `LineSegmenter::new_auto` 啟用泰文／緬甸文詞界偵測，符合 CSS Text 3 規範）：
+  - 移除 6 份原本 FAIL、現已 PASS 的 `.ini`：`word-break-normal-002.html.ini`、`word-break-normal-003.html.ini`、`word-break-normal-th-000.html.ini`、`word-break-normal-th-001.html.ini`、`word-break-normal-my-000.html.ini`、`word-break-keep-all-003.html.ini`。
+  - 新增 `tests/wpt/metadata/css/css-text/word-break/word-break-manual-001.html.ini`（CSS Text 4 `word-break: manual` 尚未支援；先前因缺乏泰文斷行而巧合通過）。
+  - 同步更新 `docs/limitations.md`：移除已自然解決的 `overflow-wrap: break-word`／`anywhere` 在 `word-break: keep-all` 下不斷行與 `pre-wrap` min-content 掛尾空白限制，並將已移出 `layout` 的 `font_families` 與 `parley` 說明改指現行實作。
+- `python scripts/test.py mutate rfcs/0152-own-text-and-inline-layout/mutations-stage2.toml`：26 / 26 條全數抓到（100%），所有原始檔皆已還原：
+  - `crates/layout/src/inline.rs`（19 條）：`tab_advance` 略過 `interval <= 0` 與 `min_advance`、`BoxMetrics::from_font` 改用 `ceil`、`shift_from_parent` `Sub`/`Middle` 公式錯誤、`compute_content_widths` 將 `BreakWord` 誤作 `Anywhere` 或忽略 `SoftHyphens::NoBreak`、`try_line` 允許 float 排在下方 float 旁／略過 `OpenTag` 邊界黏附／略過軟斷行 grapheme 檢查／讓掛尾空白觸發換行／略過 `overflow-wrap` 緊急斷點／忽略 `line_after_final_break`、`mark_opportunity_after_soft_hyphen` 略過連字號溢位回退、`compute_hanging_advance` 允許 `break-spaces` 掛尾、`LineBoxMetrics::finish` 略過 `top`/`bottom` 獨立子樹擴張、`align_line` 略過 RTL 溢位左移、`materialize_line` 略過 UAX #9 L2 重排。
+  - `crates/layout/src/text.rs`（3 條）：`break_beside_floats` 略過回捲落到下一行的 float、略過溢位行往下避開 float、`holds_content` 忽略強制換行。
+  - `crates/text/src/` 第 2 段修正（4 條）：`scaled_metrics` 略過 `size <= 0.0` 防護、`analysis/mod.rs` 略過 `U+FFFC` 軟斷行後處理、`shape/mod.rs` `ends_grapheme` 恆真或未跳過尾隨 default-ignorable。
+- `scripts/sanity.py` 全套 7 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`）：全數通過。
+- `cargo fmt --check`：通過；新舊檔案皆為純 LF。
+- `cargo clippy --workspace --all-targets -- -D warnings`：零警告通過。
+- `cargo test --workspace`：62 個測試 binary，5,890 項通過、0 失敗、2 忽略。

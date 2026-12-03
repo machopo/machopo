@@ -239,7 +239,7 @@ impl Control {
             let widest = labels
                 .split('\n')
                 .filter(|label| !label.is_empty())
-                .map(|label| text::shape_line(cx, label, &[(0..label.len(), style)]).full_width())
+                .map(|label| text::measure_single_line_width(cx, label, style))
                 .fold(0.0, f32::max);
             let (inline, block) = if themed {
                 (MENU_LIST_INLINE_PADDING, MENU_LIST_BLOCK_PADDING)

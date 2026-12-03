@@ -12,7 +12,8 @@ use std::sync::{Arc, OnceLock};
 use crossbeam_channel::Sender;
 use protocol::font::{FONT_FILES_PER_CALL, FaceStyle, FontFace, FontFamilyFaces, FontNames};
 use protocol::renderer::RendererMsg;
-use renderer::{RendererSender, SystemFontManager};
+use renderer::RendererSender;
+use text::{SystemFontManager, SystemFonts};
 
 use crate::bad_message::BadMessageReason;
 
@@ -73,7 +74,7 @@ impl FontDataService {
     pub(crate) fn get() -> Option<&'static Self> {
         static SERVICE: OnceLock<Option<FontDataService>> = OnceLock::new();
         SERVICE
-            .get_or_init(|| Self::start(|| SystemFontManager::new(renderer::SystemFonts::find())))
+            .get_or_init(|| Self::start(|| SystemFontManager::new(SystemFonts::find())))
             .as_ref()
     }
 
@@ -186,7 +187,7 @@ fn send(renderer: &RendererSender, answer: RendererMsg) -> Option<u64> {
     renderer.send(None, answer).err().and(request_id)
 }
 
-fn font_names(names: &renderer::FontNames) -> FontNames {
+fn font_names(names: &text::FontNames) -> FontNames {
     FontNames {
         names: names.names.clone(),
         families: names.families,
@@ -194,7 +195,7 @@ fn font_names(names: &renderer::FontNames) -> FontNames {
     }
 }
 
-fn family_faces(faces: renderer::FontFamilyFaces) -> FontFamilyFaces {
+fn family_faces(faces: text::FontFamilyFaces) -> FontFamilyFaces {
     FontFamilyFaces {
         name: faces.name,
         faces: faces
@@ -205,9 +206,9 @@ fn family_faces(faces: renderer::FontFamilyFaces) -> FontFamilyFaces {
                 index: face.index,
                 weight: face.weight,
                 style: match face.style {
-                    renderer::FaceStyle::Normal => FaceStyle::Normal,
-                    renderer::FaceStyle::Italic => FaceStyle::Italic,
-                    renderer::FaceStyle::Oblique(angle) => FaceStyle::Oblique(angle),
+                    text::FaceStyle::Normal => FaceStyle::Normal,
+                    text::FaceStyle::Italic => FaceStyle::Italic,
+                    text::FaceStyle::Oblique(angle) => FaceStyle::Oblique(angle),
                 },
                 width: face.width,
             })

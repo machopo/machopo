@@ -1,0 +1,276 @@
+# Stage 2 mutation test specification for `crates/layout` inline layout and
+# Stage 2 `crates/text` fixes.
+# Run with: python scripts/test.py mutate rfcs/0152-own-text-and-inline-layout/mutations-stage2.toml
+
+test = ["cargo", "test", "-q", "-p", "text", "-p", "layout"]
+timeout = 180
+
+[[mutant]]
+name = "inline: tab_advance ignores interval <= 0 guard"
+file = "crates/layout/src/inline.rs"
+from = '''    if interval <= 0.0 {
+        return letter_spacing;
+    }'''
+to = '''    if false && interval <= 0.0 {
+        return letter_spacing;
+    }'''
+
+[[mutant]]
+name = "inline: tab_advance skips min_advance bump"
+file = "crates/layout/src/inline.rs"
+from = '''    if distance < stops.min_advance {
+        distance += interval;
+    }'''
+to = '''    if false && distance < stops.min_advance {
+        distance += interval;
+    }'''
+
+[[mutant]]
+name = "inline: BoxMetrics::from_font uses ceil instead of floor for half_leading"
+file = "crates/layout/src/inline.rs"
+from = '''        let over = ascent + half_leading.floor();'''
+to = '''        let over = ascent + half_leading.ceil();'''
+
+[[mutant]]
+name = "inline: shift_from_parent flips Sub sign"
+file = "crates/layout/src/inline.rs"
+from = '''        VerticalAlign::Sub => -(parent.font_size / 5.0),'''
+to = '''        VerticalAlign::Sub => parent.font_size / 5.0,'''
+
+[[mutant]]
+name = "inline: shift_from_parent ignores x_height for Middle"
+file = "crates/layout/src/inline.rs"
+from = '''        VerticalAlign::Middle => parent.x_height / 2.0 - (over - under) / 2.0,'''
+to = '''        VerticalAlign::Middle => -(over - under) / 2.0,'''
+
+[[mutant]]
+name = "inline: compute_content_widths treats BreakWord as Anywhere"
+file = "crates/layout/src/inline.rs"
+from = '''                            } else if style.overflow_wrap == OverflowWrap::Anywhere {
+                                soft_break(
+                                    &mut min_width,
+                                    &mut running_min,
+                                    running_hanging,
+                                    line_has_content,
+                                );
+                            }'''
+to = '''                            } else if style.overflow_wrap != OverflowWrap::Normal {
+                                soft_break(
+                                    &mut min_width,
+                                    &mut running_min,
+                                    running_hanging,
+                                    line_has_content,
+                                );
+                            }'''
+
+[[mutant]]
+name = "inline: compute_content_widths ignores SoftHyphens::NoBreak"
+file = "crates/layout/src/inline.rs"
+from = '''                            if is_opp && prev_sh != SoftHyphens::NoBreak {'''
+to = '''                            if is_opp {'''
+
+[[mutant]]
+name = "inline: try_line allows float beside line after a float went below"
+file = "crates/layout/src/inline.rs"
+from = '''                        if below_floats.is_empty()
+                            && !ft.skipped.contains(&index)
+                            && state.advance + size <= remaining_room + BREAK_TOLERANCE'''
+to = '''                        if !ft.skipped.contains(&index)
+                            && state.advance + size <= remaining_room + BREAK_TOLERANCE'''
+
+[[mutant]]
+name = "inline: try_line omits OpenTag edge gluing"
+file = "crates/layout/src/inline.rs"
+from = '''                        state.glue_next = true;
+                    }
+                    let next_x = state.advance + width;'''
+to = '''                        state.glue_next = false;
+                    }
+                    let next_x = state.advance + width;'''
+
+[[mutant]]
+name = "inline: try_line drops grapheme-start guard on soft wrap opportunities"
+file = "crates/layout/src/inline.rs"
+from = '''                        let is_opp = first_char.is_grapheme_start()
+                            && (first_char.is_line_break_opportunity() || prev_bs);'''
+to = '''                        let is_opp = first_char.is_line_break_opportunity() || prev_bs;'''
+
+[[mutant]]
+name = "inline: try_line lets hanging whitespace trigger line wrap"
+file = "crates/layout/src/inline.rs"
+from = '''                        if next_x > max_advance && !hangs {'''
+to = '''                        if next_x > max_advance {'''
+
+[[mutant]]
+name = "inline: try_line skips emergency_boundary for overflow-wrap"
+file = "crates/layout/src/inline.rs"
+from = '''                            if let Some(saved) = emergency_boundary.take() {
+                                return Some(self.finalize_from_boundary(
+                                    saved,
+                                    state,
+                                    &args,
+                                    indent,
+                                    remaining_room,
+                                    BreakReason::Regular,
+                                    &beside_floats,
+                                    &below_floats,
+                                ));
+                            }'''
+to = '''                            if false && let Some(saved) = emergency_boundary.take() {
+                                return Some(self.finalize_from_boundary(
+                                    saved,
+                                    state,
+                                    &args,
+                                    indent,
+                                    remaining_room,
+                                    BreakReason::Regular,
+                                    &beside_floats,
+                                    &below_floats,
+                                ));
+                            }'''
+
+[[mutant]]
+name = "inline: try_line ignores line_after_final_break"
+file = "crates/layout/src/inline.rs"
+from = '''            if start.is_after_forced_break && self.line_after_final_break {'''
+to = '''            if false && start.is_after_forced_break && self.line_after_final_break {'''
+
+[[mutant]]
+name = "inline: mark_opportunity_after_soft_hyphen ignores hyphen overflow fallback"
+file = "crates/layout/src/inline.rs"
+from = '''            if state.advance + advance <= max_advance || prev_boundary.is_none() {'''
+to = '''            if true || state.advance + advance <= max_advance || prev_boundary.is_none() {'''
+
+[[mutant]]
+name = "inline: compute_hanging_advance allows break-spaces to hang"
+file = "crates/layout/src/inline.rs"
+from = '''                        if is_hangable_space(text_slice, cluster)
+                            && style.wrap
+                            && !style.break_spaces'''
+to = '''                        if is_hangable_space(text_slice, cluster) && style.wrap'''
+
+[[mutant]]
+name = "inline: LineBoxMetrics::finish skips top aligned-subtree expansion"
+file = "crates/layout/src/inline.rs"
+from = '''            if top_height > root_height {
+                extents.under += top_height - root_height;
+            }'''
+to = '''            if false && top_height > root_height {
+                extents.under += top_height - root_height;
+            }'''
+
+[[mutant]]
+name = "inline: LineBoxMetrics::finish skips bottom aligned-subtree expansion"
+file = "crates/layout/src/inline.rs"
+from = '''            if bottom_height > root_height {
+                extents.over += bottom_height - root_height;
+            }'''
+to = '''            if false && bottom_height > root_height {
+                extents.over += bottom_height - root_height;
+            }'''
+
+[[mutant]]
+name = "inline: align_line skips RTL overflow shift"
+file = "crates/layout/src/inline.rs"
+from = '''    if free_space <= 0.0 {
+        if is_rtl {
+            line.metrics.offset += free_space;
+        }
+        return;
+    }'''
+to = '''    if free_space <= 0.0 {
+        return;
+    }'''
+
+[[mutant]]
+name = "inline: materialize_line skips UAX #9 L2 bidi reordering"
+file = "crates/layout/src/inline.rs"
+from = '''            if needs_reorder {
+                let levels: Vec<u8> = line.slices.iter().map(CommittedSlice::bidi_level).collect();'''
+to = '''            if false && needs_reorder {
+                let levels: Vec<u8> = line.slices.iter().map(CommittedSlice::bidi_level).collect();'''
+
+[[mutant]]
+name = "text: break_beside_floats skips rewinding floats that landed on next line"
+file = "crates/layout/src/text.rs"
+from = '''                if !rewound.is_empty() {
+                    skipped.extend(rewound);
+                    atomics.count_line_broken_again();
+                    continue;
+                }'''
+to = '''                if false && !rewound.is_empty() {
+                    skipped.extend(rewound);
+                    atomics.count_line_broken_again();
+                    continue;
+                }'''
+
+[[mutant]]
+name = "text: break_beside_floats skips moving overflowing line below floats"
+file = "crates/layout/src/text.rs"
+from = '''                if trial.content_advance > trial.remaining_room + BREAK_TOLERANCE
+                    && trial.beside_floats.is_empty()
+                    && let Some(lower) = bands.next_top(top, room, width)'''
+to = '''                if false
+                    && trial.content_advance > trial.remaining_room + BREAK_TOLERANCE
+                    && trial.beside_floats.is_empty()
+                    && let Some(lower) = bands.next_top(top, room, width)'''
+
+[[mutant]]
+name = "text: InlineContent::holds_content ignores explicit breaks"
+file = "crates/layout/src/text.rs"
+from = '''        line.break_reason == BreakReason::Explicit
+            || line.items.iter().any(|item| match item {'''
+to = '''        line.items.iter().any(|item| match item {'''
+
+[[mutant]]
+name = "text/fonts: scaled_metrics omits size <= 0.0 guard"
+file = "crates/text/src/fonts.rs"
+from = '''    if size <= 0.0 {
+        return ScaledMetrics::default();
+    }
+    let Ok(font) = FontRef::from_index(bytes, index) else {'''
+to = '''    if false && size <= 0.0 {
+        return ScaledMetrics::default();
+    }
+    let Ok(font) = FontRef::from_index(bytes, index) else {'''
+
+[[mutant]]
+name = "text/analysis: omit U+FFFC soft break post-pass"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            if i > 0 && !chars[i.saturating_sub(1)].is_mandatory_break() {
+                chars[i].flags |= FLAG_LINE_BREAK;
+            }
+            if let Some(next) = chars.get_mut(i.saturating_add(1)) {
+                next.flags |= FLAG_GRAPHEME_START;
+                if !next.is_mandatory_break() {
+                    next.flags |= FLAG_LINE_BREAK;
+                }
+            }'''
+to = '''            if false && i > 0 && !chars[i.saturating_sub(1)].is_mandatory_break() {
+                chars[i].flags |= FLAG_LINE_BREAK;
+            }'''
+
+[[mutant]]
+name = "text/shape: ends_grapheme always true breaks multi-cluster grapheme letter-spacing"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let ends_grapheme = chars
+            .get(next_idx)
+            .is_none_or(|next| next.is_grapheme_start());'''
+to = '''        let _ = next_idx;
+        let ends_grapheme = true;'''
+
+[[mutant]]
+name = "text/shape: ends_grapheme fails to skip trailing default-ignorable controls"
+file = "crates/text/src/shape/mod.rs"
+from = '''        while let Some(next) = chars.get(next_idx) {
+            if next.is_grapheme_start() || !next.is_default_ignorable() {
+                break;
+            }
+            next_idx = next_idx.saturating_add(1);
+        }'''
+to = '''        while false && let Some(next) = chars.get(next_idx) {
+            if next.is_grapheme_start() || !next.is_default_ignorable() {
+                break;
+            }
+            next_idx = next_idx.saturating_add(1);
+        }'''

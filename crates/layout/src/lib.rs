@@ -1,6 +1,6 @@
 //! Layout (`blink/renderer/core/layout`): the box tree built from the DOM and
 //! each element's `ComputedStyle`, laid out by taffy's block, flex and grid
-//! algorithms (with parley for inline content, and the box tree's own table
+//! algorithms (with [`text`] and [`inline`] for inline content, and the box tree's own table
 //! layout) into an immutable fragment tree.
 //!
 //! The box tree is plain Rust data off the GC heap (unlike Blink's
@@ -58,11 +58,10 @@ mod caret;
 mod clip_path;
 mod control;
 mod counters;
-mod font_families;
 mod font_features;
-mod font_service;
 mod fragment;
 mod geometry;
+mod inline;
 mod list_items;
 mod logical;
 mod platform_fonts;
@@ -105,14 +104,14 @@ use taffy::{
     compute_root_layout,
 };
 
+pub use ::text::{
+    FONT_FILES_PER_CALL, FaceStyle, FontDataService, FontFace, FontFamilyFaces, FontFileBytes,
+    FontNames, SystemFontManager, SystemFonts,
+};
 pub use canvas_text::shape_canvas_text;
 pub use caret::first_caret_position;
 pub use clip_path::ClipPaths;
 pub use control::empty_caret_metrics;
-pub use font_service::{
-    FONT_FILES_PER_CALL, FaceStyle, FontDataService, FontFace, FontFamilyFaces, FontFileBytes,
-    FontNames, SystemFontManager,
-};
 pub use fragment::{
     AtomicInline, BoxFragment, BoxRole, CollapsedBorder, CollapsedBorders, ControlState,
     FragmentLink, InlineBoxFragment, InlineLines, LineEnd, LineEndKind, LineFragment,
@@ -138,11 +137,11 @@ pub use svg::{SvgNaturalSize, svg_image_fragment, svg_natural_size};
 pub use svg_geometry::{svg_geometry, svg_node, svg_shape_path, svg_text_chars};
 pub use svg_gradient::{Spread, SvgGradient, SvgGradientKind, SvgPaintServer};
 pub use svg_text::{SvgText, SvgTextCell, SvgTextRun};
+pub use text::TextContext;
 use text::{
     AtomicInlines, AtomicLayout, Edge, FloatBand, FloatBands, InlineContent, InlineItem, PassedUp,
     relative_offset,
 };
-pub use text::{SystemFonts, TextContext};
 pub use tree_builder::svg_element;
 
 /// How far a content box's width worked out from its border box may be
@@ -438,7 +437,7 @@ pub struct LayoutUpdate {
     pub lines_broken: usize,
     /// Of `lines_broken`, those broken again at their final width as their
     /// fragments were made: their last break was at another width or
-    /// beside other floats (taffy measured them since), and parley keeps
+    /// beside other floats (taffy measured them since), and inline layout keeps
     /// only the last.
     pub lines_broken_for_fragments: usize,
     /// Lines beside floats broken again from their start: lower down where
@@ -1683,7 +1682,7 @@ impl BoxTree {
     }
 
     /// Lays out inline formatting context `index`: a leaf to taffy, whose
-    /// measure breaks the lines with parley. Its content is out of the box
+    /// measure breaks the lines with [`inline`]. Its content is out of the box
     /// meanwhile, so the box tree can lay its atomic inlines out.
     fn compute_inline(
         &mut self,
@@ -1771,8 +1770,7 @@ impl BoxTree {
                     // without a floor: a box given less than those has a
                     // content box 0 wide (css-sizing 3; Blink's
                     // `ShrinkLogicalSize` clamps at 0). Narrower than nothing,
-                    // a line beside a float would be wider than its layout,
-                    // which parley asserts against.
+                    // a line beside a float would have negative available room.
                     AvailableSpace::Definite(room) => Some(room.max(0.0)),
                     AvailableSpace::MinContent => Some(inline.content_widths(self).0),
                     AvailableSpace::MaxContent => None,
@@ -1847,7 +1845,7 @@ impl BoxTree {
     /// Puts the floats of box `index`'s `inline`, laid out for real, where
     /// its lines placed them: from its border box, `size` big, its content
     /// box `inset` into it (the lines place them from the content box's top
-    /// left, as parley lays out horizontal lines only).
+    /// left, as inline layout lays out horizontal lines only).
     fn place_floats(
         &mut self,
         index: usize,
@@ -2929,7 +2927,7 @@ fn physical_sides(rect: taffy::Rect<f32>) -> Sides<f32> {
 /// Where box `b`'s content box has its top left in its border box, as laid
 /// out: its inline formatting context's lines go from there (line boxes
 /// stack from the content box's block-start side; what is on a line is
-/// placed from the line's left, horizontally, as parley lays out only
+/// placed from the line's left, horizontally, as inline layout lays out only
 /// horizontal lines).
 fn content_origin(b: &LayoutBox) -> PointF {
     let Layout {

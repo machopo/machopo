@@ -13,15 +13,15 @@ use protocol::renderer::{RendererHostMsg, RendererMsg};
 use crate::task_queue::MainThreadScheduler;
 
 // The text asks for as many files at once as the browser takes.
-const _: () = assert!(layout::FONT_FILES_PER_CALL == protocol::font::FONT_FILES_PER_CALL);
+const _: () = assert!(text::FONT_FILES_PER_CALL == protocol::font::FONT_FILES_PER_CALL);
 
 pub(crate) struct BrowserFontDataService {
     pub(crate) to_browser: BrowserSender,
     pub(crate) scheduler: Arc<MainThreadScheduler>,
 }
 
-impl layout::FontDataService for BrowserFontDataService {
-    fn family(&mut self, family: u32) -> Option<layout::FontFamilyFaces> {
+impl text::FontDataService for BrowserFontDataService {
+    fn family(&mut self, family: u32) -> Option<text::FontFamilyFaces> {
         let reply = self.scheduler.sync_call(|request_id| {
             let _ = self
                 .to_browser
@@ -45,7 +45,7 @@ impl layout::FontDataService for BrowserFontDataService {
         }
     }
 
-    fn files(&mut self, files: &[u32]) -> Vec<Option<layout::FontFileBytes>> {
+    fn files(&mut self, files: &[u32]) -> Vec<Option<text::FontFileBytes>> {
         let reply = self.scheduler.sync_call(|request_id| {
             let _ = self.to_browser.send(RendererHostMsg::GetFontFiles {
                 files: files.to_vec(),
@@ -59,7 +59,7 @@ impl layout::FontDataService for BrowserFontDataService {
                     // Mapped for as long as the collection has it: the
                     // font's glyphs are read from it as text is shaped and
                     // drawn.
-                    let bytes: layout::FontFileBytes = Arc::new(file?.map()?);
+                    let bytes: text::FontFileBytes = Arc::new(file?.map()?);
                     Some(bytes)
                 })
                 .collect(),
@@ -69,33 +69,33 @@ impl layout::FontDataService for BrowserFontDataService {
 }
 
 /// The names the browser gave, as the renderer's text takes them.
-pub(crate) fn font_names(names: protocol::font::FontNames) -> layout::FontNames {
+pub(crate) fn font_names(names: protocol::font::FontNames) -> text::FontNames {
     let protocol::font::FontNames {
         names,
         families,
         generics,
     } = names;
-    layout::FontNames {
+    text::FontNames {
         names,
         families,
         generics,
     }
 }
 
-fn family_faces(faces: protocol::font::FontFamilyFaces) -> layout::FontFamilyFaces {
-    layout::FontFamilyFaces {
+fn family_faces(faces: protocol::font::FontFamilyFaces) -> text::FontFamilyFaces {
+    text::FontFamilyFaces {
         name: faces.name,
         faces: faces
             .faces
             .into_iter()
-            .map(|face| layout::FontFace {
+            .map(|face| text::FontFace {
                 file: face.file,
                 index: face.index,
                 weight: face.weight,
                 style: match face.style {
-                    protocol::font::FaceStyle::Normal => layout::FaceStyle::Normal,
-                    protocol::font::FaceStyle::Italic => layout::FaceStyle::Italic,
-                    protocol::font::FaceStyle::Oblique(angle) => layout::FaceStyle::Oblique(angle),
+                    protocol::font::FaceStyle::Normal => text::FaceStyle::Normal,
+                    protocol::font::FaceStyle::Italic => text::FaceStyle::Italic,
+                    protocol::font::FaceStyle::Oblique(angle) => text::FaceStyle::Oblique(angle),
                 },
                 width: face.width,
             })

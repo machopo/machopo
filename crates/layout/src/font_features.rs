@@ -2,20 +2,51 @@
 //! `font-variant-*`, `font-kerning`, `text-rendering` and
 //! `font-feature-settings`, variations from `font-variation-settings`
 //! (Blink's `FontFeatures::Initialize` and
-//! `FontDescription::UpdateTypesettingFeatures`), and whether a bold or an
-//! italic may be synthesized (`font-synthesis-*`).
+//! `FontDescription::UpdateTypesettingFeatures`), font family conversions to
+//! [`text::FontFamily`], and whether a bold or an italic may be synthesized
+//! (`font-synthesis-*`).
 
-use computed_style::{
-    EastAsianVariant, EastAsianWidth, FontDescription, FontKerning, FontVariantCaps,
-    FontVariantPosition, NumericFigure, NumericFraction, NumericSpacing, TextRendering,
-};
 use std::sync::Arc;
 
-use parley::setting::Tag;
-use parley::{FontFeature, FontVariation};
+use computed_style::{
+    EastAsianVariant, EastAsianWidth, FontDescription, FontFamily as CssFontFamily, FontKerning,
+    FontStyle as CssFontStyle, FontVariantCaps, FontVariantPosition,
+    GenericFamily as CssGenericFamily, NumericFigure, NumericFraction, NumericSpacing,
+    TextRendering,
+};
+use gfx::FontVariation;
+use text::{FontFeature, FontStyle, GenericFamily};
 
 fn feature(tag: &[u8; 4], value: u16) -> FontFeature {
-    FontFeature::new(Tag::new(tag), value)
+    FontFeature::new(*tag, value)
+}
+
+/// Converts CSS `font-family` entries into [`text::FontFamily`] values for
+/// [`text::FontContext`].
+pub(crate) fn to_text_families(families: &[CssFontFamily]) -> Vec<text::FontFamily> {
+    families
+        .iter()
+        .map(|family| match family {
+            CssFontFamily::Named(name) => text::FontFamily::Named((**name).to_owned()),
+            CssFontFamily::Generic(generic) => text::FontFamily::Generic(match generic {
+                CssGenericFamily::Serif => GenericFamily::Serif,
+                CssGenericFamily::SansSerif => GenericFamily::SansSerif,
+                CssGenericFamily::Monospace => GenericFamily::Monospace,
+                CssGenericFamily::Cursive => GenericFamily::Cursive,
+                CssGenericFamily::Fantasy => GenericFamily::Fantasy,
+                CssGenericFamily::SystemUi => GenericFamily::SystemUi,
+            }),
+        })
+        .collect()
+}
+
+/// Converts a CSS `font-style` into [`text::FontStyle`].
+pub(crate) fn to_text_style(style: CssFontStyle) -> FontStyle {
+    match style {
+        CssFontStyle::Normal => FontStyle::Normal,
+        CssFontStyle::Italic => FontStyle::Italic,
+        CssFontStyle::Oblique => FontStyle::Oblique(None),
+    }
 }
 
 /// `font-variant-caps`' features (no small caps synthesized where the font
@@ -149,52 +180,31 @@ pub(crate) fn features(font: &FontDescription) -> Vec<FontFeature> {
 /// then `font-variation-settings`', which win where they set it. A font
 /// without the axis ignores it.
 pub(crate) fn variations(font: &FontDescription) -> Vec<FontVariation> {
-    let settings = font
-        .variation_settings
-        .iter()
-        .map(|setting| FontVariation::new(Tag::new(&setting.tag), setting.value));
+    let settings = font.variation_settings.iter().map(|setting| FontVariation {
+        tag: setting.tag,
+        value: setting.value,
+    });
     let optical = font.optical_sizing && !font.variation_settings.iter().any(|v| v.tag == *b"opsz");
     optical
-        .then(|| FontVariation::new(Tag::new(b"opsz"), font.size))
+        .then_some(FontVariation {
+            tag: *b"opsz",
+            value: font.size,
+        })
         .into_iter()
         .chain(settings)
         .collect()
 }
 
-/// The axes a run of a variable font is drawn with, as the shaper set
-/// them (later ones winning): fontique's for the weight, width and slant it
-/// asked for, `opsz` at the font size for `font-optical-sizing: auto`, then
-/// `font-variation-settings`. Empty for a font with no axes (the shaper
-/// gave the run no coordinates). `font`: the text's, `None` for a canvas's
-/// (no optical sizing or variation settings).
-pub(crate) fn run_variations(
-    run: &parley::Run<'_, u32>,
-    font: Option<&FontDescription>,
-) -> Arc<[gfx::FontVariation]> {
-    if run.normalized_coords().is_empty() {
-        return Arc::new([]);
-    }
-    let mut out: Vec<gfx::FontVariation> = Vec::new();
-    let mut set = |tag: [u8; 4], value: f32| match out.iter_mut().find(|v| v.tag == tag) {
-        Some(v) => v.value = value,
-        None => out.push(gfx::FontVariation { tag, value }),
-    };
-    for (tag, value) in run.synthesis().variation_settings() {
-        set(tag.to_be_bytes(), *value);
-    }
-    if let Some(font) = font {
-        if font.optical_sizing && !font.variation_settings.iter().any(|v| v.tag == *b"opsz") {
-            set(*b"opsz", run.font_size());
-        }
-        for setting in font.variation_settings.iter() {
-            set(setting.tag, setting.value);
-        }
-    }
-    out.into()
+/// The axes a shaped run of a variable font is drawn with (already merged by
+/// `text::Shaper` in synthesis -> `opsz` -> `font-variation-settings` order,
+/// empty for static fonts).
+pub(crate) fn run_variations(run: &text::ShapedRun) -> Arc<[FontVariation]> {
+    Arc::from(run.variations.as_ref())
 }
 
 /// Whether a run is drawn bold though its face isn't (`face_bold`: fontique
-/// or machopo found it should be), as `font-synthesis-weight` allows.
+/// or synthetic-bold threshold found it should be), as
+/// `font-synthesis-weight` allows.
 pub(crate) fn embolden(font: &FontDescription, face_bold: bool) -> bool {
     font.synthesis_weight && face_bold
 }
@@ -219,12 +229,7 @@ mod tests {
     fn tags(font: &FontDescription) -> Vec<(String, u16)> {
         features(font)
             .iter()
-            .map(|f| {
-                (
-                    String::from_utf8(f.tag.to_bytes().to_vec()).unwrap(),
-                    f.value,
-                )
-            })
+            .map(|f| (String::from_utf8(f.tag.to_vec()).unwrap(), f.value))
             .collect()
     }
 
@@ -239,8 +244,6 @@ mod tests {
         assert_eq!(tags(&font), expected);
     }
 
-    /// Each value's OpenType features, in Blink's order, the settings last;
-    /// none for the initial values.
     #[test]
     fn each_value_asks_for_its_features() {
         assert_tags(initial(), &[]);
@@ -268,7 +271,7 @@ mod tests {
         };
         font.variant_position = FontVariantPosition::Sub;
         font.variant_alternates.historical_forms = true;
-        font.feature_settings = std::sync::Arc::new([FontFeatureSetting {
+        font.feature_settings = Arc::new([FontFeatureSetting {
             tag: *b"liga",
             value: 1,
         }]);
@@ -344,8 +347,6 @@ mod tests {
             font.variant_east_asian.variant = Some(variant);
             assert_tags(font, &[(tag, 1)]);
         }
-        // `optimizeSpeed`: kerning and the common ligatures off, but where
-        // asked for.
         let mut font = initial();
         font.text_rendering = TextRendering::OptimizeSpeed;
         assert_tags(font.clone(), &[("kern", 0), ("liga", 0), ("clig", 0)]);

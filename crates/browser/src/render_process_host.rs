@@ -3500,7 +3500,7 @@ pub(crate) mod tests {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../resources/test_fonts"
             ));
-            renderer::SystemFontManager::for_testing(&[fonts], &[("serif", "Lato")])
+            text::SystemFontManager::for_testing(&[fonts], &[("serif", "Lato")])
         })
         .expect("a font thread");
         Box::leak(Box::new(service))

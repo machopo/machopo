@@ -4,27 +4,19 @@
 //! font's metrics, which `textBaseline` and `TextMetrics` go by (Blink's
 //! `PlainTextPainter` with the context's `Font`, and its `FontMetrics`).
 
-use std::borrow::Cow;
-use std::sync::Arc;
+use computed_style::{CanvasTextStyle, Direction};
+use gfx::{GlyphRun, RectF, ShapedText};
+use text::{BaseDirection, FontWeight, FontWidth, ShapeStyle, shape_line};
 
-use computed_style::{CanvasTextStyle, Direction, FontStyle};
-use gfx::{FontData, FontMetrics, GlyphRun, PointF, RectF, ShapedText};
-use parley::{StyleProperty, TextWrapMode};
-use read_fonts::types::Tag;
-use read_fonts::{FontRef, TableProvider};
-
-use crate::text::{TextContext, needs_synthetic_bold};
+use crate::font_features::{caps_features, kerning_feature, to_text_families, to_text_style};
+use crate::text::TextContext;
 
 /// `text` (already made one line: the context's text preparation) laid
 /// out in `style`. The metrics are the first font's, the one a space is
 /// laid out in (Blink's primary font), which text with no glyphs has too.
 pub fn shape_canvas_text(cx: &mut TextContext, text: &str, style: &CanvasTextStyle) -> ShapedText {
     let (runs, width) = shape(cx, text, style);
-    let metrics = shape(cx, " ", style)
-        .0
-        .first()
-        .map(|run| font_metrics(&run.font, run.size))
-        .unwrap_or_default();
+    let metrics = shape_space_metrics(cx, style);
     ShapedText {
         runs,
         width,
@@ -34,177 +26,73 @@ pub fn shape_canvas_text(cx: &mut TextContext, text: &str, style: &CanvasTextSty
     }
 }
 
-/// The runs and the line's width. No text is nothing (parley gives an
-/// empty line a font size's width).
+fn shape_space_metrics(cx: &mut TextContext, style: &CanvasTextStyle) -> gfx::FontMetrics {
+    let fams = to_text_families(&style.font.family);
+    cx.resolve_text(" ");
+    cx.resolve_families(&fams);
+    let (fonts, shaper) = cx.contexts();
+    let family_ids = fonts.resolved_families(&fams).to_vec();
+    let mut features = Vec::new();
+    caps_features(style.font.variant_caps, &mut features);
+    kerning_feature(style.kerning, &mut features);
+    let shape_style = canvas_shape_style(style, &family_ids, &features);
+    let dir = match style.direction {
+        Direction::Ltr => BaseDirection::Ltr,
+        Direction::Rtl => BaseDirection::Rtl,
+    };
+    shape_line(fonts, shaper, " ", dir, &shape_style, 1.0).primary_gfx_metrics()
+}
+
+/// The runs and the line's width. No text is nothing.
 fn shape(cx: &mut TextContext, text: &str, style: &CanvasTextStyle) -> (Vec<GlyphRun>, f32) {
     if text.is_empty() {
         return (Vec::new(), 0.0);
     }
+    let fams = to_text_families(&style.font.family);
     cx.resolve_text(text);
-    cx.resolve_families(&style.font.family);
-    let (fonts, layouts, families) = cx.contexts();
-    let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
-    builder.set_base_direction(match style.direction {
-        Direction::Ltr => parley::BaseDirection::Ltr,
-        Direction::Rtl => parley::BaseDirection::Rtl,
-    });
-    for property in properties(style, families) {
-        builder.push_default(property);
-    }
-    let mut layout = builder.build(text);
-    layout.break_all_lines(None);
-    let mut runs = Vec::new();
-    let mut width = 0.0;
-    for line in layout.lines() {
-        width += line.metrics().advance;
-        for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                continue;
-            };
-            let run = glyph_run.run();
-            let font = run.font();
-            let synthesis = run.synthesis();
-            let baseline = glyph_run.baseline();
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "an OpenType glyph id is 16 bits, which parley holds in a u32"
-            )]
-            let (glyphs, positions) = glyph_run
-                .positioned_glyphs()
-                .map(|g| (g.id as u16, PointF::new(g.x, g.y - baseline)))
-                .unzip();
-            runs.push(GlyphRun {
-                font: FontData {
-                    bytes: Arc::new(font.data.clone()),
-                    index: font.index,
-                    id: font.data.id(),
-                },
-                size: run.font_size(),
-                glyphs,
-                positions,
-                embolden: synthesis.embolden() || needs_synthetic_bold(style.font.weight, font),
-                skew: synthesis.skew().unwrap_or(0.0),
-                variations: crate::font_features::run_variations(run, None),
-            });
-        }
-    }
-    (runs, width)
-}
-
-/// The parley properties for `style`: the font's family (with what Chrome
-/// takes for each name, and the UA's standard font when none of it is
-/// there, as for a page's text), size, weight, style and width, the caps
-/// and kerning as OpenType features, the spacings.
-fn properties<'a>(
-    style: &CanvasTextStyle,
-    families: &'a crate::font_families::FontFallbackMap,
-) -> Vec<StyleProperty<'a, u32>> {
-    let font = &style.font;
-    // A page's text's, for the canvas's caps and kerning.
+    cx.resolve_families(&fams);
+    let (fonts, shaper) = cx.contexts();
+    let family_ids = fonts.resolved_families(&fams).to_vec();
     let mut features = Vec::new();
-    crate::font_features::caps_features(font.variant_caps, &mut features);
-    crate::font_features::kerning_feature(style.kerning, &mut features);
-    vec![
-        StyleProperty::FontFamilyIds(Cow::Borrowed(families.ids(&font.family))),
-        StyleProperty::FontSize(font.size),
-        StyleProperty::FontWeight(parley::FontWeight::new(font.weight)),
-        StyleProperty::FontStyle(match font.style {
-            FontStyle::Normal => parley::FontStyle::Normal,
-            FontStyle::Italic => parley::FontStyle::Italic,
-            FontStyle::Oblique => parley::FontStyle::Oblique(None),
-        }),
-        StyleProperty::FontWidth(parley::FontWidth::from_ratio(
-            font.stretch.percentage() / 100.0,
-        )),
-        StyleProperty::FontFeatures(parley::FontFeatures::List(Cow::Owned(features))),
-        StyleProperty::LetterSpacing(style.letter_spacing),
-        StyleProperty::WordSpacing(style.word_spacing),
-        StyleProperty::TextWrapMode(TextWrapMode::NoWrap),
-        StyleProperty::Brush(0),
-    ]
+    caps_features(style.font.variant_caps, &mut features);
+    kerning_feature(style.kerning, &mut features);
+    let shape_style = canvas_shape_style(style, &family_ids, &features);
+    let dir = match style.direction {
+        Direction::Ltr => BaseDirection::Ltr,
+        Direction::Rtl => BaseDirection::Rtl,
+    };
+    let line = shape_line(fonts, shaper, text, dir, &shape_style, 1.0);
+    let runs = line.to_gfx_runs(0.0, true, true);
+    (runs, line.width)
 }
 
-/// `value` rounded to Blink's `LayoutUnit`, 1/64 px.
-fn layout_unit(value: f32) -> f32 {
-    (value * 64.0).round() / 64.0
-}
-
-/// The metrics of `font` at `size` px, from its tables (see
-/// [`FontMetrics`]); none for a font that can't be read.
-pub(crate) fn font_metrics(font: &FontData, size: f32) -> FontMetrics {
-    let bytes: &[u8] = (*font.bytes).as_ref();
-    let Ok(face) = FontRef::from_index(bytes, font.index) else {
-        return FontMetrics::default();
-    };
-    let Ok(head) = face.head() else {
-        return FontMetrics::default();
-    };
-    let scale = size / f32::from(head.units_per_em());
-    let (ascent, descent) = face.hhea().map_or((0.0, 0.0), |hhea| {
-        (
-            f32::from(hhea.ascender().to_i16()) * scale,
-            -f32::from(hhea.descender().to_i16()) * scale,
-        )
-    });
-    // `TrySetNormalizedTypoAscentAndDescent`: OS/2's, else the font's
-    // ascent and descent, in their ratio, to add up to 1em.
-    let (typo_ascent, typo_descent) = face
-        .os2()
-        .ok()
-        .map(|os2| {
-            (
-                f32::from(os2.s_typo_ascender()) * scale,
-                -f32::from(os2.s_typo_descender()) * scale,
-            )
-        })
-        .filter(|&(a, d)| a + d > 0.0 && a >= 0.0 && a <= a + d)
-        .unwrap_or((ascent, descent));
-    let height = typo_ascent + typo_descent;
-    let (typo_ascent, typo_descent) = if height > 0.0 {
-        (
-            layout_unit(size * typo_ascent / height),
-            layout_unit(size * typo_descent / height),
-        )
-    } else {
-        (0.0, 0.0)
-    };
-    let base = |tag: &[u8; 4]| base_baseline(&face, Tag::new(tag)).map(|units| units * scale);
-    FontMetrics {
-        ascent,
-        descent,
-        typo_ascent,
-        typo_descent,
-        hanging: base(b"hang"),
-        ideographic: base(b"ideo"),
-        alphabetic: base(b"romn"),
+fn canvas_shape_style<'a>(
+    style: &CanvasTextStyle,
+    family_ids: &'a [text::FamilyId],
+    features: &'a [text::FontFeature],
+) -> ShapeStyle<'a> {
+    let font = &style.font;
+    ShapeStyle {
+        families: family_ids,
+        font_size: font.size,
+        font_weight: FontWeight::new(font.weight),
+        font_width: FontWidth::from_ratio(font.stretch.percentage() / 100.0),
+        font_style: to_text_style(font.style),
+        features,
+        variations: &[],
+        language: None,
+        letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
     }
-}
-
-/// The BASE table's horizontal baseline `tag`, in font units, for the
-/// default script (`DFLT`, else `latn`, else the first the font lists), as
-/// HarfBuzz's `hb_ot_layout_get_baseline` reads it for Blink.
-fn base_baseline(face: &FontRef<'_>, tag: Tag) -> Option<f32> {
-    let axis = face.base().ok()?.horiz_axis()?.ok()?;
-    let tags = axis.base_tag_list()?.ok()?;
-    let index = tags.baseline_tags().iter().position(|t| t.get() == tag)?;
-    let scripts = axis.base_script_list().ok()?;
-    let records = scripts.base_script_records();
-    let record = [Tag::new(b"DFLT"), Tag::new(b"latn")]
-        .iter()
-        .find_map(|script| records.iter().find(|r| r.base_script_tag() == *script))
-        .or_else(|| records.first())?;
-    let script = record.base_script(scripts.offset_data()).ok()?;
-    let values = script.base_values()?.ok()?;
-    let coord = values.base_coords().get(index).ok()?;
-    Some(f32::from(coord.coordinate()))
 }
 
 #[cfg(test)]
 mod tests {
-    use computed_style::CanvasFont;
+    use std::sync::Arc;
+
+    use computed_style::{CanvasFont, FontFamily, FontKerning};
 
     use super::*;
-    use computed_style::{FontFamily, FontKerning};
 
     /// `family` at `size` px, laid out left to right, no spacing.
     fn style(family: &str, size: f32) -> CanvasTextStyle {
@@ -351,12 +239,7 @@ mod tests {
             "/../../../third_party/wpt/fonts/CanvasTest.ttf"
         );
         let bytes = std::fs::read(path).expect("the WPT checkout's CanvasTest.ttf");
-        let font = FontData {
-            bytes: Arc::new(bytes),
-            index: 0,
-            id: 1,
-        };
-        let m = font_metrics(&font, 50.0);
+        let m = text::gfx_font_metrics(&bytes, 0, 50.0);
         assert_eq!(m.hanging, Some(25.0));
         assert_eq!(m.ideographic, Some(6.25));
         assert_eq!(m.alphabetic, Some(0.0));

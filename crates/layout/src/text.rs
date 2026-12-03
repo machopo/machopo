@@ -1,76 +1,51 @@
-//! Inline formatting contexts: collapsing white space, shaping and line
-//! breaking with parley, and turning the lines into text and inline box
-//! fragments.
+//! Inline formatting contexts: collapsing white space, shaping with `text`,
+//! line breaking with [`crate::inline`], and turning the lines into text and
+//! inline box fragments.
 //!
 //! An inline element's start and end edges (margin, border, padding) are
-//! 0px-high parley inline boxes kept with the content next to them
-//! (`InlineBoxKind::StartEdge` and `EndEdge`, our change on the `machopo`
-//! branch of our parley fork), so the edges take room on the line without
-//! changing its height. Each line then gets
-//! one `InlineBoxFragment` per element on it, sliced at line breaks
-//! (`box-decoration-break: slice`).
+//! first-class `OpenTag` / `CloseTag` items in [`crate::inline::PreparedItem`],
+//! kept with the content next to them so the edges take room on the line
+//! without changing its height. Each line then gets one `InlineBoxFragment`
+//! per element on it, sliced at line breaks (`box-decoration-break: slice`).
 //!
 //! An atomic inline (an `inline-block`, an `<img>`) is a box of the box
 //! tree, which lays it out when the lines are broken ([`AtomicInlines`]);
-//! here it is a parley inline box of its margin box's size, on the
+//! here it is a [`PreparedItem::Atomic`] of its margin box's size, on the
 //! baseline.
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use computed_style::{
-    ComputedStyle, Display, FontStyle, Hyphens, LengthPercentage, LengthPercentageOrAuto,
-    LineHeight, OverflowWrap, Position, PseudoId, Sides, TextAlign, TextTransform, UnicodeBidi,
+    ComputedStyle, Display, Hyphens, LengthPercentage, LengthPercentageOrAuto, LineHeight,
+    OverflowWrap, Position, PseudoId, Sides, TextAlign, TextTransform, UnicodeBidi,
     WhiteSpaceCollapse, WordBreak,
 };
 use gfx::NodeId;
 use gfx::{FontData, PointF, RectF, SizeF};
 use icu_segmenter::WordSegmenter;
-use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
-use parley::{
-    Alignment, AlignmentOptions, FontContext, IndentOptions, InlineBox, InlineBoxKind, Layout,
-    LayoutContext, PositionedLayoutItem, StyleProperty, TextStyle, TextWrapMode, TreeBuilder,
-    VerticalAlign, YieldData,
+use taffy::AvailableSpace;
+use text::{
+    AnalysisOptions, Attributes, BaseDirection, FamilyId, FontContext, FontDataService,
+    FontFeature, FontNames, FontWeight, FontWidth, LineBreakRule, RunSpacing, ScaledMetrics,
+    ShapeContext, ShapeInput, ShapeStyle, ShapedText, SystemFonts,
 };
 
-use taffy::AvailableSpace;
-
-use crate::font_families::FontFallbackMap;
-use crate::font_service::{FontDataService, FontNames, ServedFonts};
+use crate::font_features::{to_text_families, to_text_style};
 use crate::fragment::{
     AtomicInline, InlineBoxFragment, LineEnd, LineEndAt, LineFragment, ShapedSpan, TextCluster,
     TextEnd, TextFragment, TextGlyphs,
 };
+use crate::inline::{
+    BREAK_TOLERANCE, BreakReason, FloatTrial, InlineBreakToken, InlineLayout, LaidOutGlyphRun,
+    LaidOutItem, LaidOutLine, LineArgs, LineHeightSpec, LineMetrics, PreparedItem, SoftHyphens,
+    SpanFontSpec, SpanStyle, TabStops, VerticalAlign,
+};
 
-static AHEM: &[u8] = include_bytes!("../../../resources/test_fonts/Ahem.ttf");
-static LATO: &[u8] = include_bytes!("../../../resources/test_fonts/Lato-Medium.ttf");
-
-/// Fonts and parley's scratch space, one per renderer main thread.
+/// Fonts and shaping caches, one per renderer main thread.
 pub struct TextContext {
     fonts: FontContext,
-    layout: LayoutContext<u32>,
-    /// What each `font-family` value shaped so far is in `fonts`.
-    families: FontFallbackMap,
-    /// Where `fonts` gets the system's fonts from as it needs them, when
-    /// the browser has them for it.
-    served: Option<ServedFonts>,
-}
-
-/// The system's fonts, found: the list of them and what the operating
-/// system says of each (fontconfig's configuration and caches, CoreText's
-/// or DirectWrite's collection). Where a browser serves them, its font
-/// thread finds them, and no renderer does.
-pub struct SystemFonts(FontContext);
-
-impl SystemFonts {
-    pub fn find() -> Self {
-        Self(FontContext::new())
-    }
-
-    pub(crate) fn into_context(self) -> FontContext {
-        self.0
-    }
+    shaper: ShapeContext,
 }
 
 impl TextContext {
@@ -81,109 +56,80 @@ impl TextContext {
         if !test_fonts {
             return Self::with_system_fonts(SystemFonts::find());
         }
-        let fonts = {
-            let mut collection = Collection::new(CollectionOptions {
-                shared: false,
-                system_fonts: false,
-            });
-            collection.register_fonts(Blob::new(Arc::new(AHEM)), None);
-            let lato = collection.register_fonts(Blob::new(Arc::new(LATO)), None);
-            let lato = lato.first().expect("Lato registers one family").0;
-            for &generic in parley::GenericFamily::all() {
-                collection.set_generic_families(generic, std::iter::once(lato));
-            }
-            FontContext {
-                collection,
-                source_cache: SourceCache::default(),
-            }
-        };
-        Self::with_fonts(fonts)
+        Self::with_fonts(FontContext::new_test_fonts())
     }
 
     /// The system's fonts as `fonts` found them.
     pub fn with_system_fonts(fonts: SystemFonts) -> Self {
-        Self::with_fonts(fonts.0)
+        Self::with_fonts(FontContext::with_system_fonts(fonts))
     }
 
     /// The system's fonts as the browser has them, `names` all it says of
     /// them to begin with: the rest is asked of `service` as text needs it.
     /// None of the system's fonts are found here.
     pub fn with_font_service(names: FontNames, service: Box<dyn FontDataService>) -> Self {
-        let mut cx = Self::with_fonts(FontContext {
-            collection: Collection::new(CollectionOptions {
-                shared: false,
-                system_fonts: false,
-            }),
-            source_cache: SourceCache::default(),
-        });
-        cx.served = Some(ServedFonts::new(names, service));
-        cx
+        Self::with_fonts(FontContext::with_font_service(names, service))
     }
 
     fn with_fonts(fonts: FontContext) -> Self {
-        let mut layout = LayoutContext::new();
-        // Nothing moves through this text by words with parley's clusters:
-        // editing and `text-transform: capitalize` find words themselves.
-        layout.set_word_boundaries(false);
         Self {
             fonts,
-            layout,
-            families: FontFallbackMap::default(),
-            served: None,
+            shaper: ShapeContext::new(),
         }
     }
 
     /// The font family names looked up in the fonts since the last call
     /// (`BoxTreeUpdate`'s `font_family_names`).
     pub(crate) fn take_family_names(&mut self) -> usize {
-        self.families.take_looked_up()
+        self.fonts.take_family_names()
     }
 
     /// Looks `families` up in the fonts, unless it has been, for a layout
     /// about to be built with it.
-    pub(crate) fn resolve_families(&mut self, families: &[computed_style::FontFamily]) {
-        match &mut self.served {
-            Some(served) => self
-                .families
-                .resolve(&mut served.lookup(&mut self.fonts.collection), families),
-            None => self.families.resolve(&mut self.fonts.collection, families),
-        }
+    pub(crate) fn resolve_families(&mut self, families: &[text::FontFamily]) {
+        self.fonts.resolve_families(families);
+    }
+
+    /// Resolves CSS font families through Chrome's alias stack.
+    pub(crate) fn resolve_css_families(&mut self, families: &[computed_style::FontFamily]) {
+        let converted = to_text_families(families);
+        self.fonts.resolve_families(&converted);
     }
 
     /// `text` is about to be shaped: the fonts have what it falls back to.
     /// Only the browser's fonts need it: a collection of the system's own
     /// asks the system as it shapes.
     pub(crate) fn resolve_text(&mut self, text: &str) {
-        if let Some(served) = &mut self.served {
-            served.prepare_text(&mut self.fonts.collection, text);
-        }
+        self.fonts.resolve_text(text);
     }
 
-    /// How many layouts took the shaping of one alike (parley keeps what
+    /// How many layouts took the shaping of one alike (the shaper keeps what
     /// shaping a text gave), for tests.
     pub fn shapings_reused_for_testing(&self) -> usize {
-        self.layout.shapings_reused()
+        self.shaper.stats().layouts_reused
     }
 
-    /// How many words were taken from those shaped before (parley keeps
+    /// How many words were taken from those shaped before (the shaper keeps
     /// what shaping a word gave, with fonts that shape a word the same on
     /// its own), and how many were shaped and kept, for tests.
     pub fn words_reused_and_shaped_for_testing(&self) -> (usize, usize) {
-        self.layout.words_reused_and_shaped()
+        let stats = self.shaper.stats();
+        (stats.words_reused, stats.words_shaped)
     }
 
     /// How many times two words were shaped again as one, as the font
     /// shapes a space together with the glyph beside it, for tests.
     pub fn words_joined_for_testing(&self) -> usize {
-        self.layout.words_joined()
+        self.shaper.stats().words_joined
     }
 
     /// How many texts had their line break opportunities looked up in a
-    /// table (parley does so for characters up to U+017F and from U+2000
-    /// to U+203F, under the default rules), and how many of their words
-    /// the table couldn't decide and were given to ICU4X, for tests.
+    /// table (for characters up to U+017F and from U+2000 to U+203F, under
+    /// the default rules), and how many of their words the table couldn't
+    /// decide and were given to ICU4X, for tests.
     pub fn line_breaks_looked_up_for_testing(&self) -> (usize, usize) {
-        self.layout.line_breaks_looked_up()
+        let stats = self.shaper.stats();
+        (stats.line_breaks_looked_up, stats.line_breaks_given)
     }
 
     /// Adds the fonts in `data` (a font file), for tests that need fonts
@@ -192,104 +138,203 @@ impl TextContext {
     pub fn register_fonts_for_testing(&mut self, data: Vec<u8>) -> Vec<String> {
         let families = self
             .fonts
-            .collection
-            .register_fonts(Blob::new(Arc::new(data)), None);
-        // Font selection may pick the new fonts for text shaped before,
-        // and a name looked up before may be one of theirs.
-        self.layout.clear_shapings();
-        self.families.clear();
+            .register_fonts(text::Blob::new(Arc::new(data)), None);
         families
             .into_iter()
-            .filter_map(|(id, _)| self.fonts.collection.family_name(id).map(str::to_owned))
+            .filter_map(|(id, _)| self.fonts.family_name(id).map(str::to_owned))
             .collect()
     }
 
-    /// Its font and layout contexts and the families looked up, for a
-    /// layout of its own (a canvas's text).
-    pub(crate) fn contexts(
-        &mut self,
-    ) -> (
-        &mut parley::FontContext,
-        &mut parley::LayoutContext<u32>,
-        &FontFallbackMap,
-    ) {
-        (&mut self.fonts, &mut self.layout, &self.families)
+    /// Its font and shaping contexts, for a layout of its own (a canvas's
+    /// text).
+    pub(crate) fn contexts(&mut self) -> (&mut FontContext, &mut ShapeContext) {
+        (&mut self.fonts, &mut self.shaper)
     }
 }
-
-/// How far past the width a line may run before it breaks.
-const BREAK_TOLERANCE: f32 = 1.0 / 64.0;
 
 /// U+FFFC OBJECT REPLACEMENT CHARACTER: an atomic inline in the text.
 const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
-/// Whether a bold weight landed on a face that isn't bold, so the glyphs
-/// need emboldening. fontique only asks for it when the requested weight is
-/// more than 200 above the face's (Blink's rule in `font_cache_skia.cc`),
-/// which leaves `bold` (700) on a Medium (500) face thin. Blink's fallback
-/// typefaces (`CreateFontPlatformDataForTypeface`) embolden whenever the
-/// weight reaches `kBoldThreshold` (600) and the face is lighter, and so does
-/// Firefox; Blink on macOS (`font_cache_mac.mm`) does from 501 on, for faces
-/// without the bold trait. A face with a `wght` axis gets the weight from the
-/// axis instead.
-pub(crate) fn needs_synthetic_bold(requested: f32, font: &parley::FontData) -> bool {
-    use read_fonts::types::Tag;
-    use read_fonts::{FontRef, TableProvider};
+/// Owned storage backing a [`ShapeStyle`] slice before calling the shaper.
+struct OwnedShapeStyle {
+    families: Vec<FamilyId>,
+    font_size: f32,
+    font_weight: FontWeight,
+    font_width: FontWidth,
+    font_style: text::FontStyle,
+    features: Vec<FontFeature>,
+    variations: Vec<gfx::FontVariation>,
+    letter_spacing: f32,
+    word_spacing: f32,
+}
 
-    const BOLD_THRESHOLD: f32 = 600.0;
-    if requested < BOLD_THRESHOLD {
-        return false;
+impl OwnedShapeStyle {
+    fn from_css(fonts: &FontContext, style: &ComputedStyle) -> Self {
+        let converted = to_text_families(&style.font.family);
+        let families = fonts.resolved_families(&converted).to_vec();
+        Self {
+            families,
+            font_size: style.font.size,
+            font_weight: FontWeight::new(style.font.weight),
+            font_width: FontWidth::from_ratio(style.font.stretch / 100.0),
+            font_style: to_text_style(style.font.style),
+            features: crate::font_features::features(&style.font),
+            variations: crate::font_features::variations(&style.font),
+            letter_spacing: style.rare_inherited.letter_spacing.unwrap_or(0.0),
+            word_spacing: style.rare_inherited.word_spacing,
+        }
     }
-    let Ok(face) = FontRef::from_index(font.data.data(), font.index) else {
-        return false;
-    };
-    let variable = face
-        .fvar()
-        .and_then(|fvar| fvar.axes())
-        .is_ok_and(|axes| axes.iter().any(|axis| axis.axis_tag() == Tag::new(b"wght")));
-    // fontique's default when a face has no OS/2 table.
-    let weight = face.os2().map_or(400, |os2| os2.us_weight_class());
-    !variable && f32::from(weight) < BOLD_THRESHOLD
+
+    fn as_shape_style(&self) -> ShapeStyle<'_> {
+        ShapeStyle {
+            families: &self.families,
+            font_size: self.font_size,
+            font_weight: self.font_weight,
+            font_width: self.font_width,
+            font_style: self.font_style,
+            features: &self.features,
+            variations: &self.variations,
+            language: None,
+            letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
+        }
+    }
+
+    fn as_font_spec(&self) -> SpanFontSpec<'_> {
+        SpanFontSpec {
+            families: &self.families,
+            attrs: Attributes {
+                width: self.font_width,
+                style: self.font_style,
+                weight: self.font_weight,
+            },
+            variations: &self.variations,
+        }
+    }
+}
+
+/// Decoration metrics from `metrics`, falling back to HarfBuzz's defaults
+/// (`font_size / 18` thickness, `ascent / 2` strikethrough) when the font
+/// omits them.
+fn decoration_metrics(metrics: ScaledMetrics, font_size: f32) -> (f32, f32, f32, f32) {
+    let fallback = font_size / 18.0;
+    let (underline_offset, underline_size) =
+        match (metrics.underline_offset, metrics.underline_size) {
+            (Some(off), Some(size)) => (off, size),
+            _ => (-fallback, fallback),
+        };
+    let (strikethrough_offset, strikethrough_size) =
+        match (metrics.strikethrough_offset, metrics.strikethrough_size) {
+            (Some(off), Some(size)) => (off, size),
+            _ => (metrics.ascent / 2.0, fallback),
+        };
+    (
+        underline_offset,
+        underline_size,
+        strikethrough_offset,
+        strikethrough_size,
+    )
 }
 
 /// `text` shaped as one line, without wrapping: SVG's text, which its
 /// own layout places character by character. Each span is a range of
-/// `text` in a style, its index the parley brush.
-pub(crate) fn shape_line(
+/// `text` in a style.
+pub(crate) fn shape_svg_runs(
     cx: &mut TextContext,
     text: &str,
     spans: &[(std::ops::Range<usize>, &ComputedStyle)],
-) -> Layout<u32> {
+) -> Arc<ShapedText> {
     cx.resolve_text(text);
     for (_, style) in spans {
-        cx.resolve_families(&style.font.family);
+        cx.resolve_css_families(&style.font.family);
     }
-    let families = &cx.families;
-    let mut builder = cx.layout.ranged_builder(&mut cx.fonts, text, 1.0, true);
-    for (index, (range, style)) in spans.iter().enumerate() {
+    let owned: Vec<OwnedShapeStyle> = spans
+        .iter()
+        .map(|(_, style)| OwnedShapeStyle::from_css(&cx.fonts, style))
+        .collect();
+    let shape_styles: Vec<ShapeStyle<'_>> =
+        owned.iter().map(OwnedShapeStyle::as_shape_style).collect();
+    let mut char_style_indices = Vec::with_capacity(text.len());
+    for (byte, _) in text.char_indices() {
+        let idx = spans
+            .iter()
+            .position(|(range, _)| range.contains(&byte))
+            .unwrap_or(0);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a span per run of one element's text: fewer than 2^32"
         )]
-        let brush = index as u32;
-        for property in text_properties(style, brush, BlockText::default(), families) {
-            builder.push(property, range.clone());
-        }
-        builder.push(
-            StyleProperty::TextWrapMode(TextWrapMode::NoWrap),
-            range.clone(),
-        );
+        char_style_indices.push(idx as u32);
     }
-    let mut layout = builder.build(text);
-    layout.break_all_lines(None);
-    layout
+    cx.shaper.shape(
+        &mut cx.fonts,
+        &ShapeInput {
+            text,
+            styles: &shape_styles,
+            char_style_indices: &char_style_indices,
+            out_of_flow_boxes: &[],
+            scale: 1.0,
+            analysis: AnalysisOptions {
+                base_direction: BaseDirection::Auto,
+                line_break: LineBreakRule::Normal,
+                word_boundaries: false,
+            },
+            produce_unsafe_to_concat: false,
+        },
+    )
+}
+
+/// Shapes a short single-style string (ellipsis, hyphen, space, or control
+/// font probe).
+fn shape_single(cx: &mut TextContext, text: &str, style: &ComputedStyle) -> Arc<ShapedText> {
+    cx.resolve_text(text);
+    cx.resolve_css_families(&style.font.family);
+    let owned = OwnedShapeStyle::from_css(&cx.fonts, style);
+    let shape_style = owned.as_shape_style();
+    cx.shaper.shape(
+        &mut cx.fonts,
+        &ShapeInput::single(
+            text,
+            &shape_style,
+            AnalysisOptions {
+                base_direction: BaseDirection::Ltr,
+                line_break: LineBreakRule::Normal,
+                word_boundaries: false,
+            },
+        ),
+    )
+}
+
+/// Total horizontal advance of `text` shaped as one unwrapped line in `style`
+/// (e.g. `<select>` option labels).
+pub(crate) fn measure_single_line_width(
+    cx: &mut TextContext,
+    text: &str,
+    style: &ComputedStyle,
+) -> f32 {
+    let shaped = shape_single(cx, text, style);
+    let mut width = 0.0_f32;
+    for (run_index, run) in shaped.runs.iter().enumerate() {
+        let span = ::text::GlyphSpan {
+            run_index,
+            cluster_range: run.cluster_range.clone(),
+            is_rtl: run.is_rtl(),
+            spacing: RunSpacing {
+                letter_spacing: run.letter_spacing,
+                word_spacing: run.word_spacing,
+                extra_word_spacing: 0.0,
+            },
+        };
+        width += span.advance(&shaped);
+    }
+    width
 }
 
 /// The ellipsis for `style`'s lines (Blink's `LineTruncator::SetupEllipsis`):
 /// U+2026 in the block's style, or "..." when its first font has no glyph
-/// for it (the font parley shapes it in isn't the one it shapes a Latin
-/// letter in), at x 0 on baseline 0. It is no text node's: it is placed
-/// and attributed to an element line by line.
+/// for it (the font it shapes in isn't the one it shapes a Latin letter in),
+/// at x 0 on baseline 0. It is no text node's: it is placed and attributed
+/// to an element line by line.
 fn ellipsis_fragment(cx: &mut TextContext, style: &Arc<ComputedStyle>) -> TextFragment {
     substitute_fragment(cx, style, "\u{2026}", "...")
 }
@@ -301,8 +346,8 @@ fn hyphen_fragment(cx: &mut TextContext, style: &Arc<ComputedStyle>) -> TextFrag
     substitute_fragment(cx, style, "\u{2010}", "-")
 }
 
-/// `preferred` shaped in `style`, or `fallback` when the font parley shapes
-/// it in isn't the one it shapes a Latin letter in, at x 0 on baseline 0.
+/// `preferred` shaped in `style`, or `fallback` when the font it shapes
+/// in isn't the one it shapes a Latin letter in, at x 0 on baseline 0.
 fn substitute_fragment(
     cx: &mut TextContext,
     style: &Arc<ComputedStyle>,
@@ -310,17 +355,17 @@ fn substitute_fragment(
     fallback: &'static str,
 ) -> TextFragment {
     let first_font = |cx: &mut TextContext, text: &str| {
-        let layout = shape_line(cx, text, &[(0..text.len(), style)]);
-        let run = layout.lines().next()?.runs().next()?;
-        let font = run.font();
-        Some((font.data.id(), font.index))
+        let shaped = shape_single(cx, text, style);
+        let run = shaped.runs.first()?;
+        let font = &shaped.fonts[run.font_index];
+        Some((font.blob.id(), font.index))
     };
     let text = if first_font(cx, preferred) == first_font(cx, "X") {
         preferred
     } else {
         fallback
     };
-    let layout = shape_line(cx, text, &[(0..text.len(), style)]);
+    let shaped = shape_single(cx, text, style);
     let mut glyphs = Vec::new();
     let mut fragment = TextFragment {
         node: None,
@@ -328,7 +373,7 @@ fn substitute_fragment(
         source: None,
         glyphs: TextGlyphs::Owned(Arc::default()),
         font: FontData {
-            bytes: Arc::new(Blob::new(Arc::new([]))),
+            bytes: Arc::new(::text::Blob::new(Arc::new([]))),
             index: 0,
             id: 0,
         },
@@ -351,57 +396,53 @@ fn substitute_fragment(
         strikethrough_size: 0.0,
         style: style.clone(),
     };
-    for line in layout.lines() {
-        let line_baseline = line.metrics().baseline;
-        for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                continue;
-            };
-            let run = glyph_run.run();
-            let font = run.font();
-            let run_metrics = run.font_metrics();
-            let synthesis = run.synthesis();
-            if glyphs.is_empty() {
-                fragment.font = FontData {
-                    bytes: Arc::new(font.data.clone()),
-                    index: font.index,
-                    id: font.data.id(),
-                };
-                fragment.font_size = run.font_size();
-                fragment.embolden = crate::font_features::embolden(
-                    &style.font,
-                    synthesis.embolden() || needs_synthetic_bold(style.font.weight, font),
-                );
-                fragment.skew = crate::font_features::skew(&style.font, synthesis.skew());
-                fragment.variations = crate::font_features::run_variations(run, Some(&style.font));
-                fragment.ascent = run_metrics.ascent;
-                fragment.descent = run_metrics.descent;
-                fragment.underline_offset = run_metrics.underline_offset;
-                fragment.underline_size = run_metrics.underline_size;
-                fragment.strikethrough_offset = run_metrics.strikethrough_offset;
-                fragment.strikethrough_size = run_metrics.strikethrough_size;
-            }
-            glyphs.extend(
-                glyph_run
-                    .positioned_glyphs()
-                    .map(|g| (g.id, PointF::new(g.x, g.y - line_baseline))),
+    let mut cursor_x = 0.0_f32;
+    for (run_index, run) in shaped.runs.iter().enumerate() {
+        let font = &shaped.fonts[run.font_index];
+        let run_metrics = shaped.run_metrics(run_index);
+        if glyphs.is_empty() {
+            let (ul_off, ul_size, st_off, st_size) = decoration_metrics(run_metrics, run.font_size);
+            fragment.font = font.to_gfx_font();
+            fragment.font_size = run.font_size;
+            fragment.embolden = crate::font_features::embolden(
+                &style.font,
+                font.synthesis.embolden()
+                    || ::text::needs_synthetic_bold(
+                        style.font.weight,
+                        font.blob.data(),
+                        font.index,
+                    ),
             );
-            fragment.advance = glyph_run.offset() + glyph_run.advance();
+            fragment.skew = crate::font_features::skew(&style.font, font.synthesis.skew());
+            fragment.variations = crate::font_features::run_variations(run);
+            fragment.ascent = run_metrics.ascent;
+            fragment.descent = run_metrics.descent;
+            fragment.underline_offset = ul_off;
+            fragment.underline_size = ul_size;
+            fragment.strikethrough_offset = st_off;
+            fragment.strikethrough_size = st_size;
         }
+        let span = ::text::GlyphSpan {
+            run_index,
+            cluster_range: run.cluster_range.clone(),
+            is_rtl: run.is_rtl(),
+            spacing: RunSpacing {
+                letter_spacing: run.letter_spacing,
+                word_spacing: run.word_spacing,
+                extra_word_spacing: 0.0,
+            },
+        };
+        let mut x = cursor_x;
+        span.for_each_glyph(&shaped, |g| {
+            glyphs.push((g.id, PointF::new(x + g.x_offset, g.y_offset)));
+            x += g.advance;
+        });
+        cursor_x += span.advance(&shaped);
+        fragment.advance = cursor_x;
     }
     fragment.glyphs = TextGlyphs::Owned(glyphs.into());
     fragment.visible_advance = fragment.advance;
     fragment
-}
-
-/// Whether `glyph_run` has the cluster that ends at `end` in the text: the
-/// last on a line that ends there.
-fn ends_with(glyph_run: &parley::GlyphRun<'_, u32>, end: usize) -> bool {
-    let style = glyph_run.style_index();
-    glyph_run
-        .run()
-        .visual_clusters()
-        .any(|cluster| cluster.style_index() == style && cluster.text_range().end == end)
 }
 
 /// A line's in-flow child, for `text-overflow`: a run or an atomic inline,
@@ -755,16 +796,16 @@ impl FloatBands {
 /// An inline formatting context's text, shaped and ready to break into
 /// lines at any width.
 pub(crate) struct InlineContent {
-    /// The style and element of each run, indexed by the parley brush.
+    /// The style and element of each run, indexed by its brush.
     styles: Vec<(Arc<ComputedStyle>, Option<Owner>)>,
-    /// Where each run's text is in its text node, by the parley brush
+    /// Where each run's text is in its text node, by its brush
     /// (Blink's `OffsetMapping`): for the boxes of a part of a text node.
     sources: Vec<Option<Arc<TextSource>>>,
     /// Where each `<br>`'s newline is in the processed text (bytes), the
-    /// parley brush of its run, and the `<br>`: a line ending in one ends
+    /// brush of its run, and the `<br>`: a line ending in one ends
     /// in a `<br>`, not in a newline of its text.
     breaks: Vec<(u32, u32, NodeId)>,
-    layout: Layout<u32>,
+    layout: InlineLayout,
     text_align: TextAlign,
     /// The containing block's `text-indent`, resolved when the lines are
     /// broken (a percentage of the width they are broken at).
@@ -783,10 +824,6 @@ pub(crate) struct InlineContent {
     /// (`insert_bidi_controls`): read by the bidi algorithm, not content
     /// (Blink's opaque `kBidiControl` items): not drawn, hit or counted.
     controls: Vec<bool>,
-    /// Each parley inline box's tag, by its id.
-    box_tags: Vec<usize>,
-    /// What each parley inline box is, by its id.
-    boxes: Vec<BoxItem>,
     /// The atomic inlines' boxes, in order.
     atomics: Vec<taffy::NodeId>,
     /// The out-of-flow boxes whose static position is here, in order, with
@@ -798,7 +835,7 @@ pub(crate) struct InlineContent {
     /// What percentages in the edges resolve against: the containing
     /// block's width the boxes were last sized in, or 0 with none.
     percent_base: f32,
-    /// The space the parley boxes were last sized in; `None` once an
+    /// The space the inline items were last sized in; `None` once an
     /// atomic inline changed.
     sized_for: Option<AvailableSpace>,
     /// The containing block's height for the atomic inlines' percentages,
@@ -823,7 +860,7 @@ pub(crate) struct InlineContent {
     /// baseline 0; `None` when the block does neither.
     ellipsis: Option<TextFragment>,
     /// The hyphen a line broken after a soft hyphen ends with, by the
-    /// parley brush of the soft hyphen's run, shaped in its style at x 0 on
+    /// brush of the soft hyphen's run, shaped in its style at x 0 on
     /// baseline 0: for each run with a soft hyphen whose `hyphens` isn't
     /// `none`; empty without any.
     hyphens: Vec<Option<TextFragment>>,
@@ -860,24 +897,32 @@ struct InlineFloat {
     placed: PointF,
 }
 
-enum BoxItem {
-    /// An element's start or end edge, and whether it is on its box's
-    /// left side: an `ltr` element's start edge, an `rtl` one's end edge
-    /// (CSS 2 § 8.6).
-    Edge {
+/// Tag metadata recorded during inline preparation before merging with shaped
+/// runs into [`PreparedItem`]s.
+enum TagMeta {
+    Open {
         element: usize,
-        start: bool,
         left: bool,
+        tag_index: usize,
     },
-    /// An atomic inline, by its index in `atomics`: its margin box is the
-    /// parley box.
-    Atomic(usize),
-    /// An out-of-flow box, by its index in `out_of_flow`: parley places it
-    /// as an empty box that takes no room.
-    OutOfFlow(usize),
-    /// A float, by its index in `floats`: parley hands it to the line
-    /// breaking, which places it.
-    Float(usize),
+    Close {
+        element: usize,
+        left: bool,
+        tag_index: usize,
+    },
+    Atomic {
+        atomic_index: usize,
+        tag_index: usize,
+        parent_style: u32,
+        vertical_align: VerticalAlign,
+    },
+    OutOfFlow {
+        index: usize,
+        tag_index: usize,
+    },
+    Float {
+        index: usize,
+    },
 }
 
 /// What an inline formatting context passes up to the containing blocks of
@@ -993,11 +1038,9 @@ impl InlineContent {
                 source.is_none() && text[range.clone()].chars().all(is_bidi_control)
             })
             .collect();
-        // `vertical-align` as parley has it, resolved before the builder
-        // borrows `cx` (a percentage of a `normal` line height needs the
-        // font): each inline element's and each atomic inline's. The
-        // block's own text has none: a block's `vertical-align` (an
-        // absolutely positioned span's) means nothing to its lines.
+        // Resolved `vertical-align` for each inline element and atomic inline.
+        // The block's own text has none: a block's `vertical-align` means
+        // nothing to its lines.
         let element_aligns: Vec<VerticalAlign> = elements
             .iter()
             .map(|element| vertical_align(cx, &element.style))
@@ -1010,20 +1053,10 @@ impl InlineContent {
             })
             .collect();
 
-        // parley's tree of spans, as Blink's inline items nest: a span per
-        // inline element inside its parent's (its `vertical-align` is
-        // relative to the parent), a span per run inside its element's
-        // (the run's brush, no shift of its own), and the edges and atomic
-        // inlines as inline boxes where they are. The white space was
-        // processed already: every span keeps what it gets
-        // (`WhiteSpaceCollapse::Preserve`), and the text comes back as it
-        // went in.
-        // Tab stops, when there are tabs to place: they are counted in the
-        // block's space.
+        // Tab stops, when there are tabs to place: counted in the block's space.
         let tabs = text.contains('\t').then(|| BlockTabs::new(cx, container));
-        // The hyphens, when there are soft hyphens: parley takes their
-        // advance with the style of each soft hyphen's run (an element's
-        // or the block's when the run has it).
+        // Soft hyphens: pre-shape the hyphen for each run with U+00AD whose
+        // `hyphens` isn't `none`.
         let hyphens: Vec<Option<TextFragment>> = if text.contains('\u{AD}') {
             runs.iter()
                 .map(|(range, style, ..)| {
@@ -1046,177 +1079,355 @@ impl InlineContent {
             tabs,
             hyphens: &hyphen_advances,
         };
-        // The font families of every span, looked up (those not seen
-        // before), and what the text falls back to, while the fonts aren't
-        // the builder's.
+
+        // Resolve font families and script fallback before borrowing fonts.
         cx.resolve_text(&text);
-        cx.resolve_families(&container.font.family);
+        cx.resolve_css_families(&container.font.family);
         for element in &elements {
-            cx.resolve_families(&element.style.font.family);
+            cx.resolve_css_families(&element.style.font.family);
         }
         for (_, style, ..) in &runs {
-            cx.resolve_families(&style.font.family);
+            cx.resolve_css_families(&style.font.family);
         }
-        let families = &cx.families;
-        let root = text_style(container, 0, block);
-        let mut builder = cx.layout.tree_builder(&mut cx.fonts, 1.0, true, &root);
-        // The paragraph's direction is its block's (not its first strong
-        // character's, parley's default).
-        // `unicode-bidi: plaintext` takes its text's first strong
-        // character's, for the whole content (not each paragraph between
-        // forced breaks, as css-writing-modes and Chrome have it).
-        builder.set_base_direction(match container.rare_inherited.direction {
-            _ if container.unicode_bidi == UnicodeBidi::Plaintext => parley::BaseDirection::Auto,
-            computed_style::Direction::Ltr => parley::BaseDirection::Ltr,
-            computed_style::Direction::Rtl => parley::BaseDirection::Rtl,
-        });
-        // The block's families are the root style's too: a line with
-        // nothing on it is as high as the block's font.
-        builder.push_default(StyleProperty::FontFamilyIds(Cow::Borrowed(
-            families.ids(&container.font.family),
-        )));
-        let element_span = |builder: &mut TreeBuilder<'_, u32>, element: usize| {
-            let mut properties = text_properties(&elements[element].style, 0, block, families);
-            properties.push(StyleProperty::VerticalAlign(element_aligns[element]));
-            builder.push_style_modification_span(&properties);
+
+        // Build parent-first span tree (index 0 = container root strut),
+        // shaping style table, per-char style & line-break indices, and
+        // non-atomic out-of-flow split offsets.
+        let mut span_styles: Vec<SpanStyle> = Vec::new();
+        let mut span_owned_fonts: Vec<OwnedShapeStyle> = Vec::new();
+        let mut shape_styles_owned: Vec<OwnedShapeStyle> = Vec::new();
+        let mut push_span = |style: &ComputedStyle,
+                             parent: u32,
+                             valign: VerticalAlign,
+                             brush: u32,
+                             fonts: &FontContext|
+         -> u32 {
+            let id = u32::try_from(span_styles.len()).unwrap_or(u32::MAX);
+            span_styles.push(make_span_style(style, parent, valign, brush, block));
+            span_owned_fonts.push(OwnedShapeStyle::from_css(fonts, style));
+            id
         };
+
+        let root_span = push_span(container, 0, VerticalAlign::Baseline, 0, &cx.fonts);
+        shape_styles_owned.push(OwnedShapeStyle::from_css(&cx.fonts, container));
+        let mut open_spans: Vec<u32> = vec![root_span];
         for &element in &open_at_start {
-            element_span(&mut builder, element);
+            let parent = *open_spans.last().expect("root span stays open");
+            let id = push_span(
+                &elements[element].style,
+                parent,
+                element_aligns[element],
+                0,
+                &cx.fonts,
+            );
+            open_spans.push(id);
         }
-        // The elements whose spans are open, innermost last: a run whose
-        // style isn't the innermost's (text in a `display: contents`
-        // element, which has no span) takes its own text properties.
-        let mut open = open_at_start.clone();
+
+        let char_count = text.chars().count();
+        let mut char_styles: Vec<u32> = Vec::with_capacity(char_count);
+        let mut char_shape_styles: Vec<u32> = Vec::with_capacity(char_count);
+        let mut char_line_breaks: Vec<LineBreakRule> = Vec::with_capacity(char_count);
+        let mut out_of_flow_boxes: Vec<usize> = Vec::new();
+
         let mut styles = Vec::with_capacity(runs.len());
         let mut sources = Vec::with_capacity(runs.len());
         let mut runs: VecDeque<(usize, RunItem<'_>)> = runs.into_iter().enumerate().collect();
-        // The edges, as boxes kept with the element's first and last
-        // content, and the atomic inlines. Their sizes are set when the
-        // lines are broken, once percentages have something to resolve
-        // against.
-        let mut boxes = Vec::new();
-        let mut box_tags = Vec::new();
+
+        let mut tag_metas: Vec<(usize, TagMeta)> = Vec::with_capacity(tags.len());
         let mut atomics = Vec::new();
         let mut out_of_flow = Vec::new();
         let mut floats = Vec::new();
+
+        let consume_runs = |end_byte: usize,
+                            open_spans: &[u32],
+                            runs: &mut VecDeque<(usize, RunItem<'_>)>,
+                            span_styles: &mut Vec<SpanStyle>,
+                            span_owned_fonts: &mut Vec<OwnedShapeStyle>,
+                            shape_styles_owned: &mut Vec<OwnedShapeStyle>,
+                            char_styles: &mut Vec<u32>,
+                            char_shape_styles: &mut Vec<u32>,
+                            char_line_breaks: &mut Vec<LineBreakRule>,
+                            styles: &mut Vec<(Arc<ComputedStyle>, Option<Owner>)>,
+                            sources: &mut Vec<Option<Arc<TextSource>>>,
+                            fonts: &FontContext| {
+            while runs
+                .front()
+                .is_some_and(|(_, (range, ..))| range.start < end_byte)
+            {
+                let (index, (range, style, node, source)) = runs.pop_front().expect("peeked");
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a style per run of the text: fewer than 2^32"
+                )]
+                let brush = index as u32;
+                let parent = *open_spans.last().expect("root span stays open");
+                let span_id = u32::try_from(span_styles.len()).unwrap_or(u32::MAX);
+                span_styles.push(make_span_style(
+                    style,
+                    parent,
+                    VerticalAlign::Baseline,
+                    brush,
+                    block,
+                ));
+                span_owned_fonts.push(OwnedShapeStyle::from_css(fonts, style));
+
+                let shape_id = u32::try_from(shape_styles_owned.len()).unwrap_or(u32::MAX);
+                shape_styles_owned.push(OwnedShapeStyle::from_css(fonts, style));
+
+                let lb_rule = css_line_break_rule(style.rare_inherited.word_break);
+                for _ in text[range].chars() {
+                    char_styles.push(span_id);
+                    char_shape_styles.push(shape_id);
+                    char_line_breaks.push(lb_rule);
+                }
+                styles.push((style.clone(), node));
+                sources.push(source.map(Arc::new));
+            }
+        };
+
         for (tag, &(byte_index, item)) in tags.iter().enumerate() {
-            let enclosing = open.last().map_or(&**container, |&e| &*elements[e].style);
-            push_runs(
-                &mut builder,
-                &text,
-                &mut runs,
+            consume_runs(
                 byte_index,
-                enclosing,
-                block,
+                &open_spans,
+                &mut runs,
+                &mut span_styles,
+                &mut span_owned_fonts,
+                &mut shape_styles_owned,
+                &mut char_styles,
+                &mut char_shape_styles,
+                &mut char_line_breaks,
                 &mut styles,
                 &mut sources,
-                families,
+                &cx.fonts,
             );
-            let (element, start) = match &items[item] {
-                InlineItem::Open(node, _) | InlineItem::Close(node, _) => (
-                    elements
+            match &items[item] {
+                InlineItem::Open(node, _) => {
+                    let element = elements
                         .iter()
                         .position(|e| e.node == *node)
-                        .expect("listed above"),
-                    matches!(items[item], InlineItem::Open(..)),
-                ),
+                        .expect("listed above");
+                    let parent = *open_spans.last().expect("root span stays open");
+                    let id = u32::try_from(span_styles.len()).unwrap_or(u32::MAX);
+                    span_styles.push(make_span_style(
+                        &elements[element].style,
+                        parent,
+                        element_aligns[element],
+                        0,
+                        block,
+                    ));
+                    span_owned_fonts.push(OwnedShapeStyle::from_css(
+                        &cx.fonts,
+                        &elements[element].style,
+                    ));
+                    open_spans.push(id);
+                    out_of_flow_boxes.push(byte_index);
+                    tag_metas.push((
+                        byte_index,
+                        TagMeta::Open {
+                            element,
+                            left: !is_rtl(&elements[element].style),
+                            tag_index: tag,
+                        },
+                    ));
+                }
+                InlineItem::Close(node, _) => {
+                    let element = elements
+                        .iter()
+                        .position(|e| e.node == *node)
+                        .expect("listed above");
+                    if open_spans.len() > 1 {
+                        open_spans.pop();
+                    }
+                    out_of_flow_boxes.push(byte_index);
+                    tag_metas.push((
+                        byte_index,
+                        TagMeta::Close {
+                            element,
+                            left: is_rtl(&elements[element].style),
+                            tag_index: tag,
+                        },
+                    ));
+                }
                 InlineItem::Atomic(id, _) => {
-                    builder.push_inline_box(InlineBox {
-                        id: boxes.len() as u64,
-                        kind: InlineBoxKind::InFlow,
-                        index: byte_index,
-                        width: 0.0,
-                        height: 0.0,
-                        baseline: None,
-                        vertical_align: atomic_aligns[atomics.len()],
-                    });
-                    boxes.push(BoxItem::Atomic(atomics.len()));
-                    box_tags.push(tag);
+                    let parent_style = *open_spans.last().expect("root span stays open");
+                    let atomic_index = atomics.len();
+                    char_styles.push(parent_style);
+                    char_shape_styles.push(0);
+                    char_line_breaks.push(LineBreakRule::Normal);
+                    tag_metas.push((
+                        byte_index,
+                        TagMeta::Atomic {
+                            atomic_index,
+                            tag_index: tag,
+                            parent_style,
+                            vertical_align: atomic_aligns[atomic_index],
+                        },
+                    ));
                     atomics.push(*id);
-                    continue;
                 }
                 InlineItem::OutOfFlow(id, style) => {
-                    builder.push_inline_box(InlineBox {
-                        id: boxes.len() as u64,
-                        kind: InlineBoxKind::OutOfFlow,
-                        index: byte_index,
-                        width: 0.0,
-                        height: 0.0,
-                        baseline: None,
-                        vertical_align: VerticalAlign::BASELINE,
-                    });
-                    boxes.push(BoxItem::OutOfFlow(out_of_flow.len()));
-                    box_tags.push(tag);
+                    out_of_flow_boxes.push(byte_index);
+                    tag_metas.push((
+                        byte_index,
+                        TagMeta::OutOfFlow {
+                            index: out_of_flow.len(),
+                            tag_index: tag,
+                        },
+                    ));
                     out_of_flow.push((*id, style.original_display));
-                    continue;
                 }
                 InlineItem::Float(id) => {
-                    builder.push_inline_box(InlineBox {
-                        id: boxes.len() as u64,
-                        kind: InlineBoxKind::CustomOutOfFlow,
-                        index: byte_index,
-                        width: 0.0,
-                        height: 0.0,
-                        baseline: None,
-                        vertical_align: VerticalAlign::BASELINE,
-                    });
-                    boxes.push(BoxItem::Float(floats.len()));
-                    box_tags.push(tag);
+                    out_of_flow_boxes.push(byte_index);
+                    tag_metas.push((
+                        byte_index,
+                        TagMeta::Float {
+                            index: floats.len(),
+                        },
+                    ));
                     floats.push(InlineFloat {
                         id: *id,
                         margin_box: SizeF::new(0.0, 0.0),
                         placed: PointF::new(0.0, 0.0),
                     });
-                    continue;
                 }
                 _ => unreachable!("only tags and atomic inlines are placed"),
-            };
-            // The element's span, its start edge inside it and its end
-            // edge before it ends.
-            if start {
-                element_span(&mut builder, element);
-                open.push(element);
-            } else {
-                open.pop();
-            }
-            builder.push_inline_box(InlineBox {
-                id: boxes.len() as u64,
-                kind: if start {
-                    InlineBoxKind::StartEdge
-                } else {
-                    InlineBoxKind::EndEdge
-                },
-                index: byte_index,
-                width: 0.0,
-                height: 0.0,
-                baseline: None,
-                vertical_align: VerticalAlign::BASELINE,
-            });
-            boxes.push(BoxItem::Edge {
-                element,
-                start,
-                left: start != is_rtl(&elements[element].style),
-            });
-            box_tags.push(tag);
-            if !start {
-                builder.pop_style_span();
             }
         }
-        let enclosing = open.last().map_or(&**container, |&e| &*elements[e].style);
-        push_runs(
-            &mut builder,
-            &text,
-            &mut runs,
+        consume_runs(
             usize::MAX,
-            enclosing,
-            block,
+            &open_spans,
+            &mut runs,
+            &mut span_styles,
+            &mut span_owned_fonts,
+            &mut shape_styles_owned,
+            &mut char_styles,
+            &mut char_shape_styles,
+            &mut char_line_breaks,
             &mut styles,
             &mut sources,
-            families,
+            &cx.fonts,
         );
-        let (mut layout, built) = builder.build();
-        debug_assert_eq!(built, text, "parley keeps the processed text");
-        layout.set_line_after_final_break(editor);
+        debug_assert_eq!(
+            char_styles.len(),
+            char_count,
+            "every character in processed text has a span style"
+        );
+        out_of_flow_boxes.dedup();
+
+        // Uniform `word-break` across all characters uses the single
+        // `AnalysisOptions::line_break` (enabling the fast pair table when
+        // `Normal`); mixed rules fall back to per-char ICU4X segmentation.
+        let first_lb = char_line_breaks
+            .first()
+            .copied()
+            .unwrap_or(LineBreakRule::Normal);
+        let uniform_lb = char_line_breaks.iter().all(|&r| r == first_lb);
+        let per_char_lb: &[LineBreakRule] = if uniform_lb { &[] } else { &char_line_breaks };
+
+        let base_direction = match container.rare_inherited.direction {
+            _ if container.unicode_bidi == UnicodeBidi::Plaintext => BaseDirection::Auto,
+            computed_style::Direction::Ltr => BaseDirection::Ltr,
+            computed_style::Direction::Rtl => BaseDirection::Rtl,
+        };
+        let shape_styles: Vec<ShapeStyle<'_>> = shape_styles_owned
+            .iter()
+            .map(OwnedShapeStyle::as_shape_style)
+            .collect();
+        let shaped = cx.shaper.shape_with_line_breaks(
+            &mut cx.fonts,
+            &ShapeInput {
+                text: &text,
+                styles: &shape_styles,
+                char_style_indices: &char_shape_styles,
+                out_of_flow_boxes: &out_of_flow_boxes,
+                scale: 1.0,
+                analysis: AnalysisOptions {
+                    base_direction,
+                    line_break: first_lb,
+                    word_boundaries: false,
+                },
+                produce_unsafe_to_concat: false,
+            },
+            per_char_lb,
+        );
+
+        // Merge shaped runs and tags in logical byte order into the flat
+        // `PreparedItem` stream.
+        let base_level = shaped.analysis.paragraph_level;
+        let bidi_at = |byte_offset: usize| -> u8 {
+            let chars = &shaped.analysis.chars;
+            if chars.is_empty() {
+                return base_level;
+            }
+            let b = u32::try_from(byte_offset).unwrap_or(u32::MAX);
+            let idx = chars.partition_point(|c| c.byte_offset < b);
+            chars.get(idx).map_or(base_level, |c| c.bidi_level)
+        };
+        let mut prepared = Vec::with_capacity(shaped.runs.len().saturating_add(tag_metas.len()));
+        let mut tag_i = 0;
+        let mut run_i = 0;
+        while run_i < shaped.runs.len() {
+            let run = &shaped.runs[run_i];
+            let mut consumed_as_atomic = false;
+            while tag_i < tag_metas.len() && tag_metas[tag_i].0 <= run.text_range.start {
+                let (tag_byte, ref meta) = tag_metas[tag_i];
+                if let TagMeta::Atomic {
+                    atomic_index,
+                    tag_index,
+                    parent_style,
+                    vertical_align,
+                } = *meta
+                    && tag_byte == run.text_range.start
+                    && run.is_inline_object
+                {
+                    prepared.push(PreparedItem::Atomic {
+                        atomic_index,
+                        tag_index,
+                        run_index: run_i,
+                        bidi_level: run.bidi_level,
+                        parent_style,
+                        vertical_align,
+                        width: 0.0,
+                        height: 0.0,
+                        baseline: None,
+                    });
+                    tag_i = tag_i.saturating_add(1);
+                    run_i = run_i.saturating_add(1);
+                    consumed_as_atomic = true;
+                    break;
+                }
+                push_non_atomic_tag(&mut prepared, meta, bidi_at(tag_byte));
+                tag_i = tag_i.saturating_add(1);
+            }
+            if !consumed_as_atomic {
+                prepared.push(PreparedItem::Text {
+                    run_index: run_i,
+                    bidi_level: run.bidi_level,
+                });
+                run_i = run_i.saturating_add(1);
+            }
+        }
+        while tag_i < tag_metas.len() {
+            let (_, ref meta) = tag_metas[tag_i];
+            push_non_atomic_tag(&mut prepared, meta, base_level);
+            tag_i = tag_i.saturating_add(1);
+        }
+
+        let font_specs: Vec<SpanFontSpec<'_>> = span_owned_fonts
+            .iter()
+            .map(OwnedShapeStyle::as_font_spec)
+            .collect();
+        let layout = InlineLayout::new(
+            &mut cx.fonts,
+            text,
+            shaped,
+            span_styles,
+            &font_specs,
+            char_styles,
+            prepared,
+            editor,
+        );
+
         Some(Self {
             styles,
             sources,
@@ -1229,8 +1440,6 @@ impl InlineContent {
             tag_bytes,
             run_starts,
             controls,
-            box_tags,
-            boxes,
             atomics,
             out_of_flow,
             floats,
@@ -1257,15 +1466,14 @@ impl InlineContent {
 
     /// The number of lines as broken last.
     pub(crate) fn line_count(&self) -> usize {
-        self.layout.len()
+        self.layout.line_count()
     }
 
     /// The bottom of line `index` as broken last, from the content box's
     /// top.
     pub(crate) fn line_bottom(&self, index: usize) -> f32 {
-        self.layout.get(index).map_or(0.0, |line| {
-            let metrics = line.metrics();
-            metrics.block_min_coord + metrics.line_height
+        self.layout.get_line(index).map_or(0.0, |line| {
+            line.metrics.block_min_coord + line.metrics.line_height
         })
     }
 
@@ -1305,11 +1513,13 @@ impl InlineContent {
     /// The out-of-flow boxes here, the atomic inlines and the floats, in
     /// tree order: what may pass out-of-flow boxes up.
     pub(crate) fn passed_up(&self) -> impl Iterator<Item = PassedUp> + '_ {
-        self.boxes.iter().filter_map(|item| match *item {
-            BoxItem::Edge { .. } => None,
-            BoxItem::Atomic(index) => Some(PassedUp::Atomic(index)),
-            BoxItem::OutOfFlow(index) => Some(PassedUp::OutOfFlow(index)),
-            BoxItem::Float(index) => Some(PassedUp::Float(index)),
+        self.layout.items().iter().filter_map(|item| match *item {
+            PreparedItem::Atomic { atomic_index, .. } => Some(PassedUp::Atomic(atomic_index)),
+            PreparedItem::OutOfFlow { index, .. } => Some(PassedUp::OutOfFlow(index)),
+            PreparedItem::Float { index, .. } => Some(PassedUp::Float(index)),
+            PreparedItem::Text { .. }
+            | PreparedItem::OpenTag { .. }
+            | PreparedItem::CloseTag { .. } => None,
         })
     }
 
@@ -1372,7 +1582,7 @@ impl InlineContent {
         }
     }
 
-    /// Sizes each parley box in `space`, the containing block's width or
+    /// Sizes each inline item in `space`, the containing block's width or
     /// none: an edge's width, with percentages of that width (0 with
     /// none), or an atomic inline's margin box and baseline, as the box
     /// tree lays it out. The atomic inlines were last laid out in the
@@ -1387,59 +1597,88 @@ impl InlineContent {
             _ => 0.0,
         };
         let mut changed = false;
-        let boxes = self.layout.inline_boxes().len();
-        for index in 0..boxes {
-            self.layout.edit_inline_box(index, |inline_box| {
-                let (width, height, baseline) = match &self.boxes[box_index(inline_box.id)] {
-                    BoxItem::Edge { element, left, .. } => {
-                        let edge = Edge::of(&self.elements[*element].style, self.percent_base);
-                        (edge.side(*left), 0.0, None)
-                    }
-                    BoxItem::Atomic(index) => {
-                        let laid = atomics.lay_out(self.atomics[*index], space, self.height);
-                        (laid.margin_box.width, laid.margin_box.height, laid.baseline)
-                    }
-                    BoxItem::OutOfFlow(_) => (0.0, 0.0, None),
-                    // Only its size: the line breaking places it.
-                    BoxItem::Float(index) => {
-                        let float = &mut self.floats[*index];
-                        // The lines are broken again whenever it is placed:
-                        // its size is in the bands it leaves otherwise.
-                        float.margin_box = atomics.lay_out(float.id, space, self.height).margin_box;
-                        (0.0, 0.0, None)
-                    }
-                };
-                changed |= (inline_box.width, inline_box.height, inline_box.baseline)
-                    != (width, height, baseline);
-                inline_box.width = width;
-                inline_box.height = height;
-                inline_box.baseline = baseline;
-            });
+        let percent_base = self.percent_base;
+        let height = self.height;
+        for item in self.layout.items_mut() {
+            match item {
+                PreparedItem::OpenTag {
+                    element,
+                    left,
+                    width,
+                    ..
+                }
+                | PreparedItem::CloseTag {
+                    element,
+                    left,
+                    width,
+                    ..
+                } => {
+                    let edge = Edge::of(&self.elements[*element].style, percent_base);
+                    let w = edge.side(*left);
+                    changed |= *width != w;
+                    *width = w;
+                }
+                PreparedItem::Atomic {
+                    atomic_index,
+                    width,
+                    height: item_h,
+                    baseline,
+                    ..
+                } => {
+                    let laid = atomics.lay_out(self.atomics[*atomic_index], space, height);
+                    changed |= (*width, *item_h, *baseline)
+                        != (laid.margin_box.width, laid.margin_box.height, laid.baseline);
+                    *width = laid.margin_box.width;
+                    *item_h = laid.margin_box.height;
+                    *baseline = laid.baseline;
+                }
+                PreparedItem::Float { index, .. } => {
+                    let float = &mut self.floats[*index];
+                    float.margin_box = atomics.lay_out(float.id, space, height).margin_box;
+                }
+                PreparedItem::Text { .. } | PreparedItem::OutOfFlow { .. } => {}
+            }
         }
         if changed {
             self.broken = None;
         }
     }
 
-    /// Sizes each parley box's width for an intrinsic size in `space`:
+    /// Sizes each inline item's width for an intrinsic size in `space`:
     /// the atomic inlines are only measured, which keeps what they were
     /// laid out at (taffy keeps one layout, and more measurements). The
-    /// boxes are sized again at the next `break_lines`.
+    /// items are sized again at the next `break_lines`.
     fn resize_for_widths(&mut self, space: AvailableSpace, atomics: &mut dyn AtomicInlines) {
         self.sized_for = None;
         self.broken = None;
         self.percent_base = 0.0;
-        let boxes = self.layout.inline_boxes().len();
-        for index in 0..boxes {
-            self.layout.edit_inline_box(index, |inline_box| {
-                inline_box.width = match &self.boxes[box_index(inline_box.id)] {
-                    BoxItem::Edge { element, left, .. } => {
-                        Edge::of(&self.elements[*element].style, 0.0).side(*left)
-                    }
-                    BoxItem::Atomic(index) => atomics.width(self.atomics[*index], space),
-                    BoxItem::OutOfFlow(_) | BoxItem::Float(_) => 0.0,
-                };
-            });
+        for item in self.layout.items_mut() {
+            match item {
+                PreparedItem::OpenTag {
+                    element,
+                    left,
+                    width,
+                    ..
+                }
+                | PreparedItem::CloseTag {
+                    element,
+                    left,
+                    width,
+                    ..
+                } => {
+                    *width = Edge::of(&self.elements[*element].style, 0.0).side(*left);
+                }
+                PreparedItem::Atomic {
+                    atomic_index,
+                    width,
+                    ..
+                } => {
+                    *width = atomics.width(self.atomics[*atomic_index], space);
+                }
+                PreparedItem::Text { .. }
+                | PreparedItem::OutOfFlow { .. }
+                | PreparedItem::Float { .. } => {}
+            }
         }
     }
 
@@ -1485,70 +1724,48 @@ impl InlineContent {
             return *size;
         }
         atomics.count_line_break();
-        // A width of exactly the content's own (a shrink-to-fit or
-        // fit-content box) comes back with float noise from its border box
-        // and padding: lines may run that far past it, as Blink's layout
-        // units are 1/64 px. They are aligned in the width itself.
-        self.layout
-            .set_text_indent(indent_px(self.text_indent, width), IndentOptions::default());
-        // The lines are aligned as the breaking ends.
-        let alignment = match self.text_align {
-            TextAlign::Start => Alignment::Start,
-            TextAlign::End => Alignment::End,
-            TextAlign::Left => Alignment::Left,
-            TextAlign::Right => Alignment::Right,
-            TextAlign::Center => Alignment::Center,
-        };
-        self.layout
-            .set_alignment(alignment, AlignmentOptions::default());
+        let indent = indent_px(self.text_indent, width);
         let mut beside = bands.clone();
+        self.layout.begin_breaking();
         match width {
             Some(width) if places || !bands.is_empty() => {
-                self.break_beside_floats(width, &mut beside, places, atomics);
+                self.break_beside_floats(width, indent, &mut beside, places, atomics);
             }
             _ => {
-                let mut breaker = self.layout.break_lines();
-                let max_advance = width.map_or(f32::MAX, |width| width + BREAK_TOLERANCE);
-                breaker.state_mut().set_layout_max_advance(max_advance);
-                breaker.state_mut().set_line_max_advance(max_advance);
-                while let Some(yielded) = breaker.break_next() {
-                    match yielded {
-                        YieldData::LineBreak(_) => {
-                            if let Some(width) = width {
-                                breaker.set_prior_line_width(width);
-                            }
-                        }
-                        // A float stays where it was placed.
-                        YieldData::InlineBoxBreak(float) => {
-                            breaker.state_mut().append_inline_box_to_line(
-                                float.advance,
-                                f32::NEG_INFINITY,
-                                f32::NEG_INFINITY,
-                            );
-                        }
-                        // No line height limit.
-                        YieldData::MaxHeightExceeded(_) => {
-                            unreachable!("parley yields no height limit here")
-                        }
-                    }
+                let mut token = InlineBreakToken::start();
+                let mut line_y = 0.0_f64;
+                while let Some(trial) = self.layout.try_line(
+                    token,
+                    LineArgs {
+                        line_x: 0.0,
+                        line_y,
+                        room: width,
+                        indent,
+                        floats: None,
+                    },
+                ) {
+                    token = trial.end_token;
+                    line_y = trial.line_y_end;
+                    self.layout.commit_line(trial);
                 }
-                breaker.finish();
             }
         }
+        self.layout
+            .finish_breaking(width.is_none(), self.text_align);
         // Lines beside floats skip down past them: the content ends at the
         // last line's bottom, not at their heights added up; a last line
         // with nothing on it (white space hanging after the last) doesn't
-        // count, as parley's own height leaves it out.
+        // count.
         let height = if beside.is_empty() {
             self.layout.height()
         } else {
-            // Any line but the last counts.
-            let last = self.layout.len().saturating_sub(1);
+            let last = self.layout.line_count().saturating_sub(1);
             self.layout
                 .lines()
+                .iter()
                 .enumerate()
-                .rfind(|(i, line)| *i < last || line.items().next().is_some())
-                .map_or(0.0, |(_, line)| line.metrics().block_max_coord)
+                .rfind(|(i, line)| *i < last || !line.items.is_empty())
+                .map_or(0.0, |(_, line)| line.metrics.block_max_coord)
         };
         let size = SizeF::new(self.layout.width(), height);
         self.broken = Some((width, beside, size));
@@ -1573,19 +1790,22 @@ impl InlineContent {
     fn break_beside_floats(
         &mut self,
         width: f32,
+        indent: f32,
         bands: &mut FloatBands,
         places: bool,
         atomics: &mut dyn AtomicInlines,
     ) {
         // Without placing, every float is where it was placed last.
         let mut placed = vec![!places; self.floats.len()];
-        let mut breaker = self.layout.break_lines();
-        breaker
-            .state_mut()
-            .set_layout_max_advance(width + BREAK_TOLERANCE);
+        let float_widths: Vec<f32> = self
+            .floats
+            .iter()
+            .map(|f| f.margin_box.width.max(0.0))
+            .collect();
+        let mut token = InlineBreakToken::start();
         let mut top = 0.0_f32;
         loop {
-            let start = breaker.state().clone();
+            let start_token = token;
             // How tall the line is, once broken: 0 until then.
             let mut height = 0.0;
             // The floats that took room from the line and turned out not on
@@ -1593,99 +1813,63 @@ impl InlineContent {
             let mut skipped: Vec<usize> = Vec::new();
             let done = loop {
                 let (x, room) = bands.room(top, height, width);
-                let state = breaker.state_mut();
-                state.set_line_x(x);
-                state.set_line_y(f64::from(top));
-                state.set_line_max_advance(room + BREAK_TOLERANCE);
-                // The floats met on the line and not placed yet, each with
-                // the line's advance before it: those beside the line, with
-                // the room they leave it, and those below it.
-                let mut beside: Vec<(usize, f32)> = Vec::new();
-                let mut below: Vec<(usize, f32)> = Vec::new();
-                let mut left = room;
-                let line = loop {
-                    match breaker.break_next() {
-                        None => break None,
-                        Some(YieldData::LineBreak(line)) => break Some(line),
-                        Some(YieldData::InlineBoxBreak(float)) => {
-                            if let BoxItem::Float(index) =
-                                self.boxes[box_index(float.inline_box_id)]
-                                && !placed[index]
-                            {
-                                // Negative margins can make its margin box
-                                // narrower than nothing: it leaves the line
-                                // no wider than its room.
-                                let size = self.floats[index].margin_box.width.max(0.0);
-                                if below.is_empty()
-                                    && !skipped.contains(&index)
-                                    && float.advance + size <= left + BREAK_TOLERANCE
-                                {
-                                    left -= size;
-                                    breaker
-                                        .state_mut()
-                                        .set_line_max_advance(left + BREAK_TOLERANCE);
-                                    beside.push((index, float.advance));
-                                } else {
-                                    below.push((index, float.advance));
-                                }
-                            }
-                            breaker.state_mut().append_inline_box_to_line(
-                                float.advance,
-                                f32::NEG_INFINITY,
-                                f32::NEG_INFINITY,
-                            );
-                        }
-                        Some(YieldData::MaxHeightExceeded(_)) => {
-                            unreachable!("parley yields no height limit here")
-                        }
-                    }
-                };
-                let Some(line) = line else {
+                let Some(trial) = self.layout.try_line(
+                    start_token,
+                    LineArgs {
+                        line_x: x,
+                        line_y: f64::from(top),
+                        room: Some(room),
+                        indent,
+                        floats: Some(FloatTrial {
+                            places,
+                            placed: &placed,
+                            widths: &float_widths,
+                            skipped: &skipped,
+                        }),
+                    },
+                ) else {
                     break true;
                 };
-                let on_line = |&&(_, at): &&(usize, f32)| at <= line.metrics.advance;
-                let content = line.metrics.advance - line.metrics.hanging_advance;
                 // Its content doesn't fit: a band lower down with more room.
                 // Floats beside it are placed first, at its top, and it goes
                 // on down past them too (Blink places a float that fits
                 // where it comes, then tries the line in the next layout
                 // opportunity).
-                if content > left + BREAK_TOLERANCE
-                    && beside.is_empty()
+                if trial.content_advance > trial.remaining_room + BREAK_TOLERANCE
+                    && trial.beside_floats.is_empty()
                     && let Some(lower) = bands.next_top(top, room, width)
                 {
                     atomics.count_line_broken_again();
-                    breaker.revert_to(start.clone());
                     top = lower;
                     height = 0.0;
                     continue;
                 }
                 // A line taller than its band again in less room: what it
                 // reaches only narrows as it grows, so this settles.
-                let tall = base::numerics::f32_from_f64(line.line_y_end - line.line_y_start);
-                if tall > height && bands.room(top, tall, width).1 + BREAK_TOLERANCE < room {
+                if trial.height > height
+                    && bands.room(top, trial.height, width).1 + BREAK_TOLERANCE < room
+                {
                     atomics.count_line_broken_again();
-                    breaker.revert_to(start.clone());
-                    height = tall;
+                    height = trial.height;
                     continue;
                 }
                 // Those that took room from it and turned out on the next
                 // line: broken again without them.
-                let rewound: Vec<usize> = beside
+                let rewound: Vec<usize> = trial
+                    .beside_floats
                     .iter()
-                    .filter(|float| !on_line(float))
+                    .filter(|&&(_, on_line)| !on_line)
                     .map(|&(index, _)| index)
                     .collect();
                 if !rewound.is_empty() {
                     skipped.extend(rewound);
                     atomics.count_line_broken_again();
-                    breaker.revert_to(start.clone());
                     continue;
                 }
                 // Those beside it, at its top, and the line broken again
                 // beside them where they went.
-                if !beside.is_empty() {
-                    for &(index, _) in &beside {
+                if !trial.beside_floats.is_empty() {
+                    for &(index, _) in &trial.beside_floats {
                         self.floats[index].placed = atomics.place_float(
                             self.floats[index].id,
                             self.floats[index].margin_box,
@@ -1695,14 +1879,20 @@ impl InlineContent {
                     }
                     *bands = atomics.float_bands();
                     atomics.count_line_broken_again();
-                    breaker.revert_to(start.clone());
                     continue;
                 }
-                breaker.set_prior_line_width(room);
-                top = base::numerics::f32_from_f64(line.line_y_end);
+                let next_token = trial.end_token;
+                let next_top = base::numerics::f32_from_f64(trial.line_y_end);
+                let below = trial.below_floats.clone();
+                self.layout.commit_line(trial);
+                token = next_token;
+                top = next_top;
                 // Those below it, from its bottom.
                 let mut any = false;
-                for &(index, _) in below.iter().filter(on_line) {
+                for &(index, on_line) in &below {
+                    if !on_line {
+                        continue;
+                    }
                     self.floats[index].placed = atomics.place_float(
                         self.floats[index].id,
                         self.floats[index].margin_box,
@@ -1720,7 +1910,6 @@ impl InlineContent {
                 break;
             }
         }
-        breaker.finish();
     }
 
     /// The narrowest and widest the content can be laid out (css-sizing 3,
@@ -1736,12 +1925,11 @@ impl InlineContent {
         }
         // The indent counts, a percentage as 0 (Blink's `ComputeMinMaxSizes`
         // resolves it against an indefinite width).
-        self.layout
-            .set_text_indent(indent_px(self.text_indent, None), IndentOptions::default());
+        let indent = indent_px(self.text_indent, None);
         self.resize_for_widths(AvailableSpace::MinContent, atomics);
-        let mut min = self.layout.calculate_content_widths().min;
+        let mut min = self.layout.compute_content_widths(indent).0;
         self.resize_for_widths(AvailableSpace::MaxContent, atomics);
-        let mut max = self.layout.calculate_content_widths().max;
+        let mut max = self.layout.compute_content_widths(indent).1;
         if !self.floats.is_empty() {
             let floats: Vec<taffy::NodeId> = self.floats.iter().map(|f| f.id).collect();
             min = min.max(atomics.float_widths(&floats, AvailableSpace::MinContent));
@@ -1759,8 +1947,9 @@ impl InlineContent {
     pub(crate) fn first_baseline(&self) -> Option<f32> {
         self.layout
             .lines()
+            .iter()
             .find(|line| self.holds_content(line))
-            .map(|line| line.metrics().baseline)
+            .map(|line| line.metrics.baseline)
     }
 
     /// Where the first line as broken last starts (its inline-start edge:
@@ -1768,32 +1957,35 @@ impl InlineContent {
     /// floats beside it, before its alignment's offset), and its
     /// baseline, from the content box's corner; `None` with no lines.
     pub(crate) fn first_line(&self) -> Option<(f32, f32)> {
-        self.layout.lines().next().map(|line| {
-            let metrics = line.metrics();
+        self.layout.lines().first().map(|line| {
             let start = if self.layout.is_rtl() {
-                metrics.inline_max_coord
+                line.metrics.inline_max_coord
             } else {
-                metrics.inline_min_coord
+                line.metrics.inline_min_coord
             };
-            (start, metrics.baseline)
+            (start, line.metrics.baseline)
         })
     }
 
     /// Whether its lines as broken last hold text or an atomic inline:
     /// not only out-of-flow boxes, floats and empty inline elements.
     pub(crate) fn has_content(&self) -> bool {
-        self.layout.lines().any(|line| self.holds_content(&line))
+        self.layout
+            .lines()
+            .iter()
+            .any(|line| self.holds_content(line))
     }
 
     /// Whether `line` holds text, a forced break (a `<br>` alone has no
     /// glyph) or an atomic inline: else it is empty (Blink's
     /// `LineInfo::IsEmptyLine`).
-    fn holds_content(&self, line: &parley::Line<'_, u32>) -> bool {
-        line.break_reason() == parley::BreakReason::Explicit
-            || line.items().any(|item| match item {
-                PositionedLayoutItem::GlyphRun(glyph_run) => !self.is_control(&glyph_run),
-                PositionedLayoutItem::InlineBox(inline_box) => {
-                    matches!(self.boxes[box_index(inline_box.id)], BoxItem::Atomic(_))
+    fn holds_content(&self, line: &LaidOutLine) -> bool {
+        line.break_reason == BreakReason::Explicit
+            || line.items.iter().any(|item| match item {
+                LaidOutItem::GlyphRun(glyph_run) => !self.is_control(glyph_run.brush),
+                LaidOutItem::Atomic { .. } => true,
+                LaidOutItem::Edge { .. } | LaidOutItem::OutOfFlow { .. } | LaidOutItem::Float => {
+                    false
                 }
             })
     }
@@ -1804,9 +1996,10 @@ impl InlineContent {
     pub(crate) fn last_baseline(&self) -> Option<f32> {
         self.layout
             .lines()
+            .iter()
             .rev()
             .find(|line| self.holds_content(line))
-            .map(|line| line.metrics().baseline)
+            .map(|line| line.metrics.baseline)
     }
 
     /// The text nodes with text left here after white space processing,
@@ -1819,12 +2012,9 @@ impl InlineContent {
             .chain(self.breaks.iter().map(|&(.., br)| br))
     }
 
-    /// Whether `glyph_run` is bidi control characters, not content.
-    fn is_control(&self, glyph_run: &parley::GlyphRun<'_, u32>) -> bool {
-        self.controls
-            .get(glyph_run.style().brush as usize)
-            .copied()
-            .unwrap_or(false)
+    /// Whether run `brush` is bidi control characters, not content.
+    fn is_control(&self, brush: u32) -> bool {
+        self.controls.get(brush as usize).copied().unwrap_or(false)
     }
 
     /// Where run `brush` is among the tags: after those at or before its
@@ -1877,65 +2067,70 @@ impl InlineContent {
     /// visual order from the line's left, each box's left edge before the
     /// leftmost of what it holds on the line, its right edge after the
     /// rightmost. Which edges a box has on the line is by its direction
-    /// (its start edge on its left in `ltr`, `BoxData::has_line_left_edge`),
-    /// not where parley put them: parley reorders an edge with the text
-    /// around it, which an `embed` or `isolate` box's start edge is outside
-    /// of. The edges were sized by the same sides, so the line is as long.
+    /// (its start edge on its left in `ltr`, `BoxData::has_line_left_edge`).
+    /// The edges were sized by the same sides, so the line is as long.
     /// White space hanging past the line's content's end is removed, before
     /// a right edge.
-    fn place_line(&self, line: &parley::Line<'_, u32>) -> LinePlacement {
-        let (_, content_end) = line_content(line.metrics(), self.layout.is_rtl());
-        let count = line.items().count();
+    fn place_line(&self, line: &LaidOutLine) -> LinePlacement {
+        let (_, content_end) = line_content(&line.metrics, self.layout.is_rtl());
+        let count = line.items.len();
         let mut shift = vec![0.0; count];
         let mut within: Vec<Vec<usize>> = vec![Vec::new(); count];
         // The runs and atomic inlines in visual order: the item, its x
         // and width.
         let mut units: Vec<(usize, f32, f32)> = Vec::new();
-        // The edges: the item, its box id and element, whether it is its
+        // The edges: the item, its tag index, element, whether it is its
         // left edge, and its x.
         let mut edges_met: Vec<(usize, usize, usize, bool, f32)> = Vec::new();
         let mut line_left = f32::INFINITY;
-        for (index, item) in line.items().enumerate() {
-            match item {
-                PositionedLayoutItem::GlyphRun(glyph_run) => {
-                    if self.is_control(&glyph_run) {
+        for (index, item) in line.items.iter().enumerate() {
+            match *item {
+                LaidOutItem::GlyphRun(ref glyph_run) => {
+                    if self.is_control(glyph_run.brush) {
                         continue;
                     }
-                    within[index] = self.holding(self.run_seq(glyph_run.style().brush as usize));
-                    let width = glyph_run.advance().min(content_end - glyph_run.offset());
-                    units.push((index, glyph_run.offset(), width.max(0.0)));
-                    line_left = line_left.min(glyph_run.offset());
+                    within[index] = self.holding(self.run_seq(glyph_run.brush as usize));
+                    let width = glyph_run.advance.min(content_end - glyph_run.offset);
+                    units.push((index, glyph_run.offset, width.max(0.0)));
+                    line_left = line_left.min(glyph_run.offset);
                 }
-                PositionedLayoutItem::InlineBox(inline_box) => {
-                    let id = box_index(inline_box.id);
-                    match &self.boxes[id] {
-                        BoxItem::Atomic(_) => {
-                            within[index] = self.holding(self.box_tags[id]);
-                            units.push((index, inline_box.x, inline_box.width));
-                        }
-                        BoxItem::Edge { element, left, .. } => {
-                            edges_met.push((index, id, *element, *left, inline_box.x));
-                        }
-                        // Where it would be: an inline-level one's static position.
-                        BoxItem::OutOfFlow(_) => {
-                            within[index] = self.holding(self.box_tags[id]);
-                            units.push((index, inline_box.x, 0.0));
-                        }
-                        BoxItem::Float(_) => continue,
-                    }
-                    line_left = line_left.min(inline_box.x);
+                LaidOutItem::Atomic {
+                    tag_index,
+                    x,
+                    width,
+                    ..
+                } => {
+                    within[index] = self.holding(tag_index);
+                    units.push((index, x, width));
+                    line_left = line_left.min(x);
                 }
+                LaidOutItem::Edge {
+                    element,
+                    left,
+                    tag_index,
+                    x,
+                    ..
+                } => {
+                    edges_met.push((index, tag_index, element, left, x));
+                    line_left = line_left.min(x);
+                }
+                LaidOutItem::OutOfFlow { tag_index, x, .. } => {
+                    within[index] = self.holding(tag_index);
+                    units.push((index, x, 0.0));
+                    line_left = line_left.min(x);
+                }
+                LaidOutItem::Float => {}
             }
         }
         // A box holding nothing on the line is where its first edge is.
-        for &(index, id, element, _, x) in &edges_met {
+        for &(index, tag_index, element, _, x) in &edges_met {
             if units
                 .iter()
                 .any(|&(unit, ..)| within[unit].contains(&element))
             {
                 continue;
             }
-            let mut holding = self.holding(self.box_tags[id]);
+            let mut holding = self.holding(tag_index);
             holding.push(element);
             within[index] = holding;
             let at = units.partition_point(|&(unit, ..)| unit < index);
@@ -2032,7 +2227,7 @@ impl InlineContent {
             boxes.len().saturating_sub(1)
         };
         for line in self.layout.lines() {
-            let metrics = line.metrics();
+            let metrics = &line.metrics;
             let top = origin.y + metrics.block_min_coord;
             let baseline = origin.y + metrics.baseline;
             // White space hanging past the content's end gets no
@@ -2040,12 +2235,7 @@ impl InlineContent {
             let (line_start, line_end) = line_content(metrics, self.layout.is_rtl());
             let mut start = origin.x + line_start;
             let mut content_end = origin.x + line_end;
-            // The run the soft hyphen ending the line is in, and its
-            // baseline; the hyphen goes past the line's text on its end
-            // side (the paragraph's direction).
-            let mut hyphen = None;
             let (mut text_left, mut text_right) = (f32::INFINITY, f32::NEG_INFINITY);
-            let text_end = line.text_range().end;
             let mut runs: Vec<TextFragment> = Vec::new();
             let mut atomic_inlines: Vec<AtomicInline> = Vec::new();
             // The line's in-flow children in order, for `text-overflow`:
@@ -2055,26 +2245,21 @@ impl InlineContent {
             // a run or an atomic inline is in, its elements, is by where it
             // is in the text.
             let mut boxes: Vec<LineBox> = Vec::new();
-            let placement = self.place_line(&line);
-            for (index, item) in line.items().enumerate() {
+            let placement = self.place_line(line);
+            for (index, item) in line.items.iter().enumerate() {
                 let (within, dx) = (&placement.within[index], placement.shift[index]);
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if self.is_control(&glyph_run) {
+                match *item {
+                    LaidOutItem::GlyphRun(ref glyph_run) => {
+                        if self.is_control(glyph_run.brush) {
                             continue;
                         }
                         if metrics.hyphen_advance > 0.0 {
-                            let left = origin.x + glyph_run.offset() + dx;
+                            let left = origin.x + glyph_run.offset + dx;
                             text_left = text_left.min(left);
-                            text_right = text_right.max(left + glyph_run.advance());
-                            if hyphen.is_none() && ends_with(&glyph_run, text_end) {
-                                let brush = glyph_run.style().brush as usize;
-                                let baseline = origin.y + glyph_run.baseline();
-                                hyphen = Some((brush, baseline, moved(within)));
-                            }
+                            text_right = text_right.max(left + glyph_run.advance);
                         }
                         let mut run = self.text_fragment(
-                            &glyph_run,
+                            glyph_run,
                             PointF::new(origin.x + dx, origin.y),
                             content_end + dx,
                         );
@@ -2089,41 +2274,40 @@ impl InlineContent {
                         children.push((LineChild::Run(runs.len()), run.x, run.x + run.advance));
                         runs.push(run);
                     }
-                    PositionedLayoutItem::InlineBox(inline_box) => {
-                        let x = origin.x + inline_box.x + dx;
-                        let (element, start, left) = match &self.boxes[box_index(inline_box.id)] {
-                            BoxItem::Edge {
-                                element,
-                                start,
-                                left,
-                            } => (*element, *start, *left),
-                            // Not on the line: its containing block lays
-                            // it out, or the line breaking placed it.
-                            BoxItem::OutOfFlow(_) | BoxItem::Float(_) => continue,
-                            BoxItem::Atomic(index) => {
-                                let by = moved(within);
-                                placed[*index] =
-                                    PointF::new(x + by.x, origin.y + inline_box.y + by.y);
-                                // The elements around it widen to its margin box.
-                                for &element in within {
-                                    let at = line_box(&mut boxes, element, runs.len());
-                                    boxes[at].left = boxes[at].left.min(x);
-                                    boxes[at].right = boxes[at].right.max(x + inline_box.width);
-                                }
-                                children.push((
-                                    LineChild::Atomic(atomic_inlines.len()),
-                                    x + by.x,
-                                    x + by.x + inline_box.width,
-                                ));
-                                atomic_inlines.push(AtomicInline {
-                                    child: *index,
-                                    paint_before: runs.len(),
-                                    after_boxes: boxes.len(),
-                                    hidden: false,
-                                });
-                                continue;
-                            }
-                        };
+                    LaidOutItem::Atomic {
+                        atomic_index,
+                        x,
+                        y,
+                        width,
+                        ..
+                    } => {
+                        let x = origin.x + x + dx;
+                        let by = moved(within);
+                        placed[atomic_index] = PointF::new(x + by.x, origin.y + y + by.y);
+                        // The elements around it widen to its margin box.
+                        for &element in within {
+                            let at = line_box(&mut boxes, element, runs.len());
+                            boxes[at].left = boxes[at].left.min(x);
+                            boxes[at].right = boxes[at].right.max(x + width);
+                        }
+                        children.push((
+                            LineChild::Atomic(atomic_inlines.len()),
+                            x + by.x,
+                            x + by.x + width,
+                        ));
+                        atomic_inlines.push(AtomicInline {
+                            child: atomic_index,
+                            paint_before: runs.len(),
+                            after_boxes: boxes.len(),
+                            hidden: false,
+                        });
+                    }
+                    LaidOutItem::Edge {
+                        element,
+                        start,
+                        left,
+                        ..
+                    } => {
                         let at = line_box(&mut boxes, element, runs.len());
                         let line_box = &mut boxes[at];
                         if start {
@@ -2148,19 +2332,30 @@ impl InlineContent {
                             }
                         }
                     }
+                    // Not on the line: its containing block lays it out, or the
+                    // line breaking placed it.
+                    LaidOutItem::OutOfFlow { .. } | LaidOutItem::Float => {}
                 }
             }
-            if let Some((brush, baseline, by)) = hyphen
-                && let Some(Some(fragment)) = self.hyphens.get(brush)
+            if metrics.hyphen_advance > 0.0
+                && let Some((brush, hyphen_baseline)) = line.soft_hyphen_break
+                && let Some(Some(fragment)) = self.hyphens.get(brush as usize)
             {
                 let x = if self.layout.is_rtl() {
-                    text_left - fragment.advance
-                } else {
+                    if text_left.is_finite() {
+                        text_left - fragment.advance
+                    } else {
+                        start
+                    }
+                } else if text_right.is_finite() {
                     text_right
+                } else {
+                    start
                 };
-                let at = PointF::new(x, baseline);
+                let by = moved(&self.holding(self.run_seq(brush as usize)));
+                let at = PointF::new(x, origin.y + hyphen_baseline);
                 let mut fragment = fragment.clone();
-                let (style, owner) = self.styles[brush].clone();
+                let (style, owner) = self.styles[brush as usize].clone();
                 fragment.node = owner.map(|owner| owner.node);
                 fragment.pseudo = owner.and_then(|owner| owner.pseudo);
                 fragment.style = style;
@@ -2258,9 +2453,12 @@ impl InlineContent {
                     runs.push(ellipsis);
                 }
             }
-            #[expect(clippy::arithmetic_side_effects, reason = "index < self.layout.len()")]
-            let last = index + 1 == self.layout.len();
-            let end = self.line_end(&line, &runs, &children, origin, last);
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "index < self.layout.line_count()"
+            )]
+            let last = index + 1 == self.layout.line_count();
+            let end = self.line_end(line, &runs, &children, origin, last);
             for run in runs.iter().filter(|run| run.clusters_made()) {
                 text.clusters = text.clusters.saturating_add(run.clusters().len());
             }
@@ -2289,14 +2487,14 @@ impl InlineContent {
     /// `<br>`'s).
     fn line_end(
         &self,
-        line: &parley::Line<'_, u32>,
+        line: &LaidOutLine,
         runs: &[TextFragment],
         children: &[(LineChild, f32, f32)],
         origin: PointF,
         last: bool,
     ) -> Option<LineEnd> {
-        let explicit = line.break_reason() == parley::BreakReason::Explicit;
-        let text_end = line.text_range().end;
+        let explicit = line.break_reason == BreakReason::Explicit;
+        let text_end = line.text_range.end;
         let text = runs.iter().rposition(|run| run.source.is_some());
         // Where an atomic inline ends, if one is the last thing on the
         // line: white space hanging past it is nothing.
@@ -2314,28 +2512,20 @@ impl InlineContent {
                     .find(|&&(at, ..)| at as usize + 1 == text_end)
             })
             .flatten();
-        if let Some(&(at, _, br)) = br {
+        if let Some(&(_, _, br)) = br {
             // The newline's run has no glyphs, but its font: the `<br>`'s.
-            let run = line
-                .runs()
-                .find(|run| run.text_range().contains(&(at as usize)))?;
-            let newline = run
-                .clusters()
-                .find(|cluster| cluster.text_range().contains(&(at as usize)))?;
-            let (style, _) = self.styles[newline.style().brush as usize].clone();
-            let font = run.font();
-            let font = FontData {
-                bytes: Arc::new(font.data.clone()),
-                index: font.index,
-                id: font.data.id(),
-            };
-            let metrics = run.font_metrics();
+            let (run_index, brush) = line.break_run?;
+            let shaped = self.layout.shaped_text();
+            let run = shaped.runs.get(run_index)?;
+            let (style, _) = self.styles[brush as usize].clone();
+            let font = shaped.fonts[run.font_index].to_gfx_font();
+            let metrics = self.layout.run_metrics(run_index);
             let x = atomic_end
                 .or(text.map(|text| runs[text].x + runs[text].advance))
-                .unwrap_or(origin.x + line.metrics().inline_min_coord + line.metrics().offset);
+                .unwrap_or(origin.x + line.metrics.inline_min_coord + line.metrics.offset);
             return Some(LineEnd {
-                width: space_advance(&font, run.font_size()),
-                baseline: origin.y + line.metrics().baseline,
+                width: space_advance(&font, run.font_size),
+                baseline: origin.y + line.metrics.baseline,
                 ascent: metrics.ascent,
                 descent: metrics.descent,
                 style,
@@ -2388,36 +2578,32 @@ impl InlineContent {
         let mut positions =
             vec![RectF::new(origin.x, origin.y, width, 0.0); self.out_of_flow.len()];
         for line in self.layout.lines() {
-            let metrics = line.metrics();
+            let metrics = &line.metrics;
             let top = origin.y + metrics.block_min_coord;
             // Whether something in flow comes before, on this line.
             let mut content = false;
-            let placement = self.place_line(&line);
-            for (at, item) in line.items().enumerate() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        content |= !self.is_control(&glyph_run);
+            let placement = self.place_line(line);
+            for (at, item) in line.items.iter().enumerate() {
+                match *item {
+                    LaidOutItem::GlyphRun(ref glyph_run) => {
+                        content |= !self.is_control(glyph_run.brush);
                     }
-                    PositionedLayoutItem::InlineBox(inline_box) => {
-                        match self.boxes[box_index(inline_box.id)] {
-                            BoxItem::Atomic(_) => content = true,
-                            BoxItem::Edge { .. } | BoxItem::Float(_) => {}
-                            BoxItem::OutOfFlow(index) => {
-                                let inline_level = !self.out_of_flow[index].1.is_block_level();
-                                positions[index] = if inline_level {
-                                    RectF::new(
-                                        origin.x + inline_box.x + placement.shift[at],
-                                        top,
-                                        0.0,
-                                        metrics.line_height,
-                                    )
-                                } else if content {
-                                    RectF::new(origin.x, top + metrics.line_height, width, 0.0)
-                                } else {
-                                    RectF::new(origin.x, top, width, 0.0)
-                                };
-                            }
-                        }
+                    LaidOutItem::Atomic { .. } => content = true,
+                    LaidOutItem::Edge { .. } | LaidOutItem::Float => {}
+                    LaidOutItem::OutOfFlow { index, x, .. } => {
+                        let inline_level = !self.out_of_flow[index].1.is_block_level();
+                        positions[index] = if inline_level {
+                            RectF::new(
+                                origin.x + x + placement.shift[at],
+                                top,
+                                0.0,
+                                metrics.line_height,
+                            )
+                        } else if content {
+                            RectF::new(origin.x, top + metrics.line_height, width, 0.0)
+                        } else {
+                            RectF::new(origin.x, top, width, 0.0)
+                        };
                     }
                 }
             }
@@ -2427,30 +2613,31 @@ impl InlineContent {
 
     fn text_fragment(
         &self,
-        glyph_run: &parley::GlyphRun<'_, u32>,
+        glyph_run: &LaidOutGlyphRun,
         origin: PointF,
         content_end: f32,
     ) -> TextFragment {
-        let run = glyph_run.run();
-        let font = run.font();
-        let run_metrics = run.font_metrics();
-        let brush = glyph_run.style().brush as usize;
+        let shaped = self.layout.shaped_text();
+        let run = glyph_run.span.run(shaped);
+        let font = glyph_run.span.font(shaped);
+        let run_metrics = self.layout.run_metrics(glyph_run.span.run_index);
+        let (ul_off, ul_size, st_off, st_size) = decoration_metrics(run_metrics, run.font_size);
+        let brush = glyph_run.brush as usize;
         let (style, owner) = self.styles[brush].clone();
-        let synthesis = run.synthesis();
         let embolden = crate::font_features::embolden(
             &style.font,
-            synthesis.embolden() || needs_synthetic_bold(style.font.weight, font),
+            font.synthesis.embolden()
+                || ::text::needs_synthetic_bold(style.font.weight, font.blob.data(), font.index),
         );
-        let x = origin.x + glyph_run.offset();
+        let x = origin.x + glyph_run.offset;
         // A span of the shaped text the lines share: its glyphs are placed
         // and its clusters made when asked (Blink's `ShapeResultView`).
-        let span = glyph_run.span();
-        let shaped = self.layout.shaped_text();
+        let span = glyph_run.span.clone();
         let text = self.sources[brush].clone();
         let source = text
             .as_ref()
             .and_then(|text| text.run_source(span.text_range(shaped)));
-        let advance = glyph_run.advance().min(content_end - x).max(0.0);
+        let advance = glyph_run.advance.min(content_end - x).max(0.0);
         TextFragment {
             node: owner.map(|owner| owner.node),
             pseudo: owner.and_then(|owner| owner.pseudo),
@@ -2461,28 +2648,24 @@ impl InlineContent {
                 source: text,
                 clusters: OnceLock::new(),
             })),
-            font: FontData {
-                bytes: Arc::new(font.data.clone()),
-                index: font.index,
-                id: font.data.id(),
-            },
-            font_size: run.font_size(),
+            font: font.to_gfx_font(),
+            font_size: run.font_size,
             embolden,
-            skew: crate::font_features::skew(&style.font, synthesis.skew()),
-            variations: crate::font_features::run_variations(run, Some(&style.font)),
+            skew: crate::font_features::skew(&style.font, font.synthesis.skew()),
+            variations: crate::font_features::run_variations(run),
             x,
             advance,
             hidden_from: None,
             hidden_before: 0,
             visible_start: 0.0,
             visible_advance: advance,
-            baseline: origin.y + glyph_run.baseline(),
+            baseline: origin.y + glyph_run.baseline,
             ascent: run_metrics.ascent,
             descent: run_metrics.descent,
-            underline_offset: run_metrics.underline_offset,
-            underline_size: run_metrics.underline_size,
-            strikethrough_offset: run_metrics.strikethrough_offset,
-            strikethrough_size: run_metrics.strikethrough_size,
+            underline_offset: ul_off,
+            underline_size: ul_size,
+            strikethrough_offset: st_off,
+            strikethrough_size: st_size,
             style,
         }
     }
@@ -2644,11 +2827,11 @@ fn is_rtl(style: &ComputedStyle) -> bool {
     style.rare_inherited.direction == computed_style::Direction::Rtl
 }
 
-/// Where a line's content starts and ends, where parley put it: white
-/// space hanging past its end is removed (css-text phase II). A line broken
-/// after a soft hyphen ends with a hyphen, which parley leaves room for at
-/// its end: on the left of its items in a right-to-left paragraph.
-fn line_content(metrics: &parley::LineMetrics, rtl: bool) -> (f32, f32) {
+/// Where a line's content starts and ends: white space hanging past its
+/// end is removed (css-text phase II). A line broken after a soft hyphen
+/// ends with a hyphen, which leaves room for it at its end: on the left of
+/// its items in a right-to-left paragraph.
+fn line_content(metrics: &LineMetrics, rtl: bool) -> (f32, f32) {
     let hyphen_room = if rtl { metrics.hyphen_advance } else { 0.0 };
     let start = metrics.inline_min_coord + metrics.offset - hyphen_room;
     (start, start + metrics.advance - metrics.hanging_advance)
@@ -2656,7 +2839,7 @@ fn line_content(metrics: &parley::LineMetrics, rtl: bool) -> (f32, f32) {
 
 /// A line's content placed after bidi reordering (`place_line`).
 struct LinePlacement {
-    /// How far each of the line's items moves from where parley put it.
+    /// How far each of the line's items moves from where line breaking put it.
     shift: Vec<f32>,
     /// The elements holding each run and atomic inline (and each box
     /// holding nothing but its edges, at its first edge), outermost first.
@@ -2743,49 +2926,37 @@ type RunItem<'a> = (
 /// The runs of the processed text, in order, covering all of it.
 type Runs<'a> = Vec<RunItem<'a>>;
 
-/// Pushes the runs that start before byte `end`, each in a span of its own
-/// carrying its brush (and no shift of its own: its element's span has
-/// that), and keeps their styles and sources. A run whose style isn't
-/// `enclosing`'s, the innermost open element's (or the container's), sets
-/// its text properties too: its parent is an element with no span, a
-/// `display: contents` one (Blink's `LayoutText` has its own style).
-#[allow(clippy::too_many_arguments)]
-fn push_runs<'a>(
-    builder: &mut TreeBuilder<'_, u32>,
-    text: &str,
-    runs: &mut VecDeque<(usize, RunItem<'a>)>,
-    end: usize,
-    enclosing: &ComputedStyle,
-    block: BlockText<'_>,
-    styles: &mut Vec<(Arc<ComputedStyle>, Option<Owner>)>,
-    sources: &mut Vec<Option<Arc<TextSource>>>,
-    families: &FontFallbackMap,
-) {
-    while runs
-        .front()
-        .is_some_and(|(_, (range, ..))| range.start < end)
-    {
-        let (index, (range, style, node, source)) = runs.pop_front().expect("peeked");
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a style per run of the text: fewer than 2^32"
-        )]
-        let brush = index as u32;
-        let properties = if std::ptr::eq(&**style, enclosing) {
-            vec![
-                StyleProperty::Brush(brush),
-                StyleProperty::VerticalAlign(VerticalAlign::BASELINE),
-            ]
-        } else {
-            let mut properties = text_properties(style, brush, block, families);
-            properties.push(StyleProperty::VerticalAlign(VerticalAlign::BASELINE));
-            properties
-        };
-        builder.push_style_modification_span(&properties);
-        builder.push_text(&text[range]);
-        builder.pop_style_span();
-        styles.push((style.clone(), node));
-        sources.push(source.map(Arc::new));
+fn push_non_atomic_tag(out: &mut Vec<PreparedItem>, meta: &TagMeta, bidi_level: u8) {
+    match *meta {
+        TagMeta::Open {
+            element,
+            left,
+            tag_index,
+        } => out.push(PreparedItem::OpenTag {
+            element,
+            left,
+            tag_index,
+            bidi_level,
+            width: 0.0,
+        }),
+        TagMeta::Close {
+            element,
+            left,
+            tag_index,
+        } => out.push(PreparedItem::CloseTag {
+            element,
+            left,
+            tag_index,
+            bidi_level,
+            width: 0.0,
+        }),
+        TagMeta::OutOfFlow { index, tag_index } => out.push(PreparedItem::OutOfFlow {
+            index,
+            tag_index,
+            bidi_level,
+        }),
+        TagMeta::Float { index } => out.push(PreparedItem::Float { index, bidi_level }),
+        TagMeta::Atomic { .. } => {}
     }
 }
 
@@ -2808,19 +2979,18 @@ type RunSource = Option<(NodeId, std::ops::Range<u32>)>;
 
 impl TextSource {
     /// A glyph run's part of the data, in UTF-16, from where its clusters'
-    /// text is (`GlyphSpan::text_range`: where the first starts and the
-    /// furthest ends, in bytes; `None` without clusters). A node's runs
-    /// cover all of its data: what collapsed away before a character goes
-    /// with the run before it, before the first with the first, after the
-    /// last with the last.
+    /// text is (`GlyphSpan::text_range`: logical byte range; `None` without
+    /// clusters). A node's runs cover all of its data: what collapsed away
+    /// before a character goes with the run before it, before the first with
+    /// the first, after the last with the last.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "byte offsets into the text: past u32 only past 4 GB of it"
     )]
-    fn run_source(&self, text: Option<(usize, usize)>) -> RunSource {
-        let (first, end_byte) = text?;
+    fn run_source(&self, text: Option<std::ops::Range<usize>>) -> RunSource {
+        let range = text?;
         let first = self
-            .char_at(first as u32)
+            .char_at(range.start as u32)
             .map_or(self.length, |&(_, start, _)| start);
         let start = if self
             .chars
@@ -2833,7 +3003,7 @@ impl TextSource {
         };
         // The next character kept after the run, else the data's end.
         let end = self
-            .char_at(end_byte as u32)
+            .char_at(range.end as u32)
             .map_or(self.length, |&(_, start, _)| start);
         Some((self.node, start..end))
     }
@@ -2842,49 +3012,48 @@ impl TextSource {
     /// from the run's start (`TextFragment::clusters`).
     pub(crate) fn clusters(
         &self,
-        span: &parley::GlyphSpan,
-        shaped: &parley::ShapedText,
+        span: &text::GlyphSpan,
+        shaped: &text::ShapedText,
     ) -> Box<[TextCluster]> {
         let mut at = 0.0;
         // Where the last lookup ended: the clusters come in visual order, so
         // in left-to-right text each one starts where the one before ended.
         let mut hint = 0;
-        span.clusters(shaped)
-            .map(|cluster| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "byte offsets into the text: past u32 only past 4 GB of it"
-                )]
-                let (first, last) = (
-                    cluster.text_range.start as u32,
-                    cluster.text_range.end as u32,
-                );
-                let start = self.index_from(first, &mut hint);
-                let end = self.index_from(last, &mut hint);
-                let placed = TextCluster {
-                    start: self
-                        .chars
-                        .get(start)
-                        .map_or(self.length, |&(_, start, _)| start),
-                    end: end
-                        .checked_sub(1)
-                        .and_then(|end| self.chars.get(end))
-                        .map_or(self.length, |&(_, _, end)| end),
-                    x: at,
-                };
-                at += cluster.advance;
-                placed
-            })
-            .collect()
+        let mut out = Vec::with_capacity(span.cluster_range.len());
+        span.for_each_cluster(shaped, |cluster| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "byte offsets into the text: past u32 only past 4 GB of it"
+            )]
+            let (first, last) = (
+                cluster.text_range.start as u32,
+                cluster.text_range.end as u32,
+            );
+            let start = self.index_from(first, &mut hint);
+            let end = self.index_from(last, &mut hint);
+            out.push(TextCluster {
+                start: self
+                    .chars
+                    .get(start)
+                    .map_or(self.length, |&(_, start, _)| start),
+                end: end
+                    .checked_sub(1)
+                    .and_then(|end| self.chars.get(end))
+                    .map_or(self.length, |&(_, _, end)| end),
+                x: at,
+            });
+            at += cluster.advance;
+        });
+        out.into_boxed_slice()
     }
 
     /// Where `clusters`' first would start, working out that one alone.
     pub(crate) fn first_cluster_start(
         &self,
-        span: &parley::GlyphSpan,
-        shaped: &parley::ShapedText,
+        span: &text::GlyphSpan,
+        shaped: &text::ShapedText,
     ) -> Option<u32> {
-        let cluster = span.clusters(shaped).next()?;
+        let cluster = span.first_cluster(shaped)?;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "byte offsets into the text: past u32 only past 4 GB of it"
@@ -2999,7 +3168,7 @@ type Insertion<'a> = (
 /// it and opened again after it (css-writing-modes 3, "bidi embedding
 /// breaks"; Blink's `AppendForcedBreak`). Between two forced breaks an
 /// element holding no character there gets none: an empty embedding moves
-/// nothing, and parley gives a line of controls alone the height of text
+/// nothing, and a line of controls alone would otherwise take the height of text
 /// (Blink takes such a line for empty, `LineInfo::IsEmptyLine`). The runs
 /// and tags after one move along.
 fn insert_bidi_controls<'a>(
@@ -3197,14 +3366,14 @@ fn insert_bidi_controls<'a>(
 }
 
 /// css-text's white space processing, phase I, across element boundaries
-/// (like Blink's `InlineItemsBuilder`): the text for parley, where `\n` is
+/// (like Blink's `InlineItemsBuilder`): the processed text, where `\n` is
 /// a forced break, the byte range each item's style covers, and where each
 /// tag is. `None` if nothing is left.
 ///
 /// Collapsible spaces fold into one space and are removed at the start of
 /// a line and at the end of the content; spaces right before a forced
 /// break go too. Spaces left at the end of a wrapped line hang, which
-/// parley does. Tags are transparent to all of this: `a <b> b` keeps the
+/// [`inline`] handles. Tags are transparent to all of this: `a <b> b` keeps the
 /// first space, before the tag, and a removed space takes no tag with it.
 fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)> {
     // Each output character with the item it came from, so removing one
@@ -3306,10 +3475,9 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
             | InlineItem::OutOfFlow(..)
             | InlineItem::Float(_) => tags.push((chars.len(), index)),
             // Content: spaces around it don't collapse into each other.
-            // parley lays an in-flow box out as the object replacement
-            // character at its place in the text, which its builder adds
-            // (Blink's `InlineItemsBuilder` appends one too): it is here
-            // so that every offset is one into the text parley has.
+            // Inline layout tracks an in-flow box via the object replacement
+            // character at its place in the text (Blink's `InlineItemsBuilder`
+            // appends one too), so every offset indexes into the shaped text.
             InlineItem::Atomic(..) => {
                 tags.push((chars.len(), index));
                 chars.push((OBJECT_REPLACEMENT, index, 0, 0));
@@ -3345,8 +3513,8 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
         let start = text.len();
         offsets.push(start);
         text.push(c);
-        // An atomic inline's character is in no run: parley's builder
-        // adds it with the box.
+        // An atomic inline's placeholder character belongs to its own
+        // `PreparedItem::Atomic`, not a text run.
         if matches!(items[item], InlineItem::Atomic(..)) {
             last_item = item;
             continue;
@@ -3395,83 +3563,55 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
     Some((text, runs, tags))
 }
 
-/// `style` as a parley text style, in a block with `block`; `brush`
-/// identifies the run. It names no font families: the builder is given
-/// those `style`'s list was looked up as ([`text_properties`]).
-fn text_style(
+fn css_line_break_rule(word_break: WordBreak) -> LineBreakRule {
+    match word_break {
+        WordBreak::Normal | WordBreak::BreakWord => LineBreakRule::Normal,
+        WordBreak::BreakAll => LineBreakRule::BreakAll,
+        WordBreak::KeepAll => LineBreakRule::KeepAll,
+    }
+}
+
+/// Converts CSS `style` into an inline [`SpanStyle`] for line breaking and
+/// vertical alignment.
+fn make_span_style(
     style: &ComputedStyle,
+    parent: u32,
+    vertical_align: VerticalAlign,
     brush: u32,
     block: BlockText<'_>,
-) -> TextStyle<'static, 'static, u32> {
-    let features = crate::font_features::features(&style.font);
-    let variations = crate::font_features::variations(&style.font);
-    TextStyle {
-        font_family: parley::FontFamily::List(Cow::Borrowed(&[])),
+) -> SpanStyle {
+    let line_height = match style.line_height {
+        LineHeight::Normal => LineHeightSpec::Normal,
+        LineHeight::Number(n) => {
+            LineHeightSpec::Absolute(LineHeight::number_px(n, style.font.size))
+        }
+        LineHeight::Px(px) => LineHeightSpec::Absolute(px),
+    };
+    // Chrome's `word-break: break-word` is `overflow-wrap: anywhere`.
+    let overflow_wrap = match (
+        style.rare_inherited.overflow_wrap,
+        style.rare_inherited.word_break,
+    ) {
+        (OverflowWrap::Normal, WordBreak::BreakWord) => OverflowWrap::Anywhere,
+        (ow, _) => ow,
+    };
+    SpanStyle {
+        parent,
         font_size: style.font.size,
-        font_width: parley::FontWidth::from_ratio(style.font.stretch / 100.0),
-        font_features: if features.is_empty() {
-            parley::FontFeatures::empty()
-        } else {
-            parley::FontFeatures::List(Cow::Owned(features))
-        },
-        font_variations: if variations.is_empty() {
-            parley::FontVariations::empty()
-        } else {
-            parley::FontVariations::List(Cow::Owned(variations))
-        },
-        font_weight: parley::FontWeight::new(style.font.weight),
-        font_style: match style.font.style {
-            FontStyle::Normal => parley::FontStyle::Normal,
-            FontStyle::Italic => parley::FontStyle::Italic,
-            FontStyle::Oblique => parley::FontStyle::Oblique(None),
-        },
-        line_height: match style.line_height {
-            LineHeight::Normal => parley::LineHeight::MetricsRelative(1.0),
-            // What parley would make of `FontSizeRelative`, at this font
-            // size, kept in range.
-            LineHeight::Number(n) => {
-                parley::LineHeight::Absolute(LineHeight::number_px(n, style.font.size))
-            }
-            LineHeight::Px(px) => parley::LineHeight::Absolute(px),
-        },
-        text_wrap_mode: match style.text_wrap_mode {
-            computed_style::TextWrapMode::Wrap => TextWrapMode::Wrap,
-            computed_style::TextWrapMode::Nowrap => TextWrapMode::NoWrap,
-        },
-        // The white space was processed already (`collapse_white_space`):
-        // parley keeps what it gets, but `break-spaces` makes preserved
-        // spaces wrap instead of hanging at the end of a line.
-        white_space_collapse: match style.white_space_collapse {
-            WhiteSpaceCollapse::BreakSpaces => parley::WhiteSpaceCollapse::BreakSpaces,
-            _ => parley::WhiteSpaceCollapse::Preserve,
-        },
-        word_break: match style.rare_inherited.word_break {
-            WordBreak::Normal | WordBreak::BreakWord => parley::WordBreak::Normal,
-            WordBreak::BreakAll => parley::WordBreak::BreakAll,
-            WordBreak::KeepAll => parley::WordBreak::KeepAll,
-        },
-        // Chrome's `word-break: break-word` is `overflow-wrap: anywhere`.
-        overflow_wrap: match (
-            style.rare_inherited.overflow_wrap,
-            style.rare_inherited.word_break,
-        ) {
-            (OverflowWrap::Normal, WordBreak::BreakWord) => parley::OverflowWrap::Anywhere,
-            (OverflowWrap::Normal, _) => parley::OverflowWrap::Normal,
-            (OverflowWrap::BreakWord, _) => parley::OverflowWrap::BreakWord,
-            (OverflowWrap::Anywhere, _) => parley::OverflowWrap::Anywhere,
-        },
-        letter_spacing: style.rare_inherited.letter_spacing.unwrap_or(0.0),
-        word_spacing: style.rare_inherited.word_spacing,
+        line_height,
+        vertical_align,
+        wrap: style.text_wrap_mode == computed_style::TextWrapMode::Wrap,
+        break_spaces: style.white_space_collapse == WhiteSpaceCollapse::BreakSpaces,
+        overflow_wrap,
         tab_stops: block
             .tabs
             .map(|tabs| tabs.stops(style.rare_inherited.tab_size)),
         soft_hyphens: block.soft_hyphens(style),
         brush,
-        ..TextStyle::default()
     }
 }
 
-/// What a run's parley style takes from the block it is in, for breaking
+/// What a run's inline style takes from the block it is in, for breaking
 /// its lines.
 #[derive(Clone, Copy, Default)]
 struct BlockText<'a> {
@@ -3484,18 +3624,16 @@ struct BlockText<'a> {
 
 impl BlockText<'_> {
     /// How a line may break after a soft hyphen in `style` (css-text 3
-    /// § 5.4): not at all with `hyphens: none`, with a hyphen otherwise. A
-    /// style no run with a soft hyphen has keeps parley's default: it
-    /// breaks no line after one.
-    fn soft_hyphens(self, style: &ComputedStyle) -> parley::SoftHyphens {
+    /// § 5.4): not at all with `hyphens: none`, with a hyphen otherwise.
+    fn soft_hyphens(self, style: &ComputedStyle) -> SoftHyphens {
         if style.rare_inherited.hyphens == Hyphens::None {
-            return parley::SoftHyphens::NoBreak;
+            return SoftHyphens::NoBreak;
         }
         self.hyphens
             .iter()
             .find(|&&(with, _)| std::ptr::eq(with, style))
-            .map_or(parley::SoftHyphens::Break, |&(_, advance)| {
-                parley::SoftHyphens::Hyphen(advance)
+            .map_or(SoftHyphens::Break, |&(_, advance)| {
+                SoftHyphens::Hyphen(advance)
             })
     }
 }
@@ -3512,16 +3650,14 @@ struct BlockTabs {
 
 impl BlockTabs {
     fn new(cx: &mut TextContext, container: &ComputedStyle) -> Self {
-        // The space shaped without the spacing, which parley adds to it.
         let mut unspaced = container.clone();
         unspaced.rare_inherited_mut().letter_spacing = None;
         unspaced.rare_inherited_mut().word_spacing = 0.0;
-        let layout = shape_line(cx, " ", &[(0..1, &unspaced)]);
-        let advance = layout
-            .lines()
-            .next()
-            .and_then(|line| line.runs().next())
-            .and_then(|run| run.clusters().next().map(|cluster| cluster.advance()))
+        let shaped = shape_single(cx, " ", &unspaced);
+        let advance = shaped
+            .clusters
+            .first()
+            .map(|cluster| cluster.advance)
             .unwrap_or(container.font.size / 4.0);
         Self {
             space: advance
@@ -3532,8 +3668,8 @@ impl BlockTabs {
     }
 
     /// The tab stops for text in a style with `tab_size`.
-    fn stops(self, tab_size: computed_style::TabSize) -> parley::TabStops {
-        parley::TabStops {
+    fn stops(self, tab_size: computed_style::TabSize) -> TabStops {
+        TabStops {
             interval: match tab_size {
                 computed_style::TabSize::Spaces(spaces) => spaces * self.space,
                 computed_style::TabSize::Px(px) => px,
@@ -3543,56 +3679,20 @@ impl BlockTabs {
     }
 }
 
-/// The parley properties for text in `style`, as `text_style` has them,
-/// and its font families as `families` looked them up (the list ends in
-/// the UA's standard font); `brush` identifies the run.
-fn text_properties<'a>(
-    style: &ComputedStyle,
-    brush: u32,
-    block: BlockText<'_>,
-    families: &'a FontFallbackMap,
-) -> Vec<StyleProperty<'a, u32>> {
-    // Every one of them: an element's span starts as a copy of its
-    // parent's, so a value equal to the default (`letter-spacing: normal`
-    // under a spaced parent) has to be set too.
-    let s = text_style(style, brush, block);
-    vec![
-        StyleProperty::FontFamilyIds(Cow::Borrowed(families.ids(&style.font.family))),
-        StyleProperty::FontSize(s.font_size),
-        StyleProperty::FontWeight(s.font_weight),
-        StyleProperty::FontStyle(s.font_style),
-        StyleProperty::FontWidth(s.font_width),
-        StyleProperty::FontFeatures(s.font_features),
-        StyleProperty::FontVariations(s.font_variations),
-        StyleProperty::LineHeight(s.line_height),
-        StyleProperty::TextWrapMode(s.text_wrap_mode),
-        StyleProperty::WhiteSpaceCollapse(s.white_space_collapse),
-        StyleProperty::WordBreak(s.word_break),
-        StyleProperty::OverflowWrap(s.overflow_wrap),
-        StyleProperty::LetterSpacing(s.letter_spacing),
-        StyleProperty::WordSpacing(s.word_spacing),
-        StyleProperty::TabStops(s.tab_stops),
-        StyleProperty::SoftHyphens(s.soft_hyphens),
-        StyleProperty::Brush(s.brush),
-    ]
-}
-
-/// `style`'s `vertical-align` as parley has it: a length raises the baseline
-/// by that much, a percentage of the box's `line-height` (the font's, for
-/// `normal`). `sub` and `super` are parley's, a fifth and a third of the
-/// font size (Blink adds 1px); the keywords are relative to the span parley
-/// takes as the parent.
+/// `style`'s `vertical-align` resolved for [`crate::inline`]: a length
+/// raises the baseline by that much, a percentage of the box's `line-height`
+/// (the font's, for `normal`).
 fn vertical_align(cx: &mut TextContext, style: &ComputedStyle) -> VerticalAlign {
     use computed_style::VerticalAlign as Css;
     match style.vertical_align {
-        Css::Baseline => VerticalAlign::BASELINE,
-        Css::Sub => VerticalAlign::SUB,
-        Css::Super => VerticalAlign::SUPER,
-        Css::TextTop => VerticalAlign::TEXT_TOP,
-        Css::TextBottom => VerticalAlign::TEXT_BOTTOM,
-        Css::Middle => VerticalAlign::MIDDLE,
-        Css::Top => VerticalAlign::TOP,
-        Css::Bottom => VerticalAlign::BOTTOM,
+        Css::Baseline => VerticalAlign::Baseline,
+        Css::Sub => VerticalAlign::Sub,
+        Css::Super => VerticalAlign::Super,
+        Css::TextTop => VerticalAlign::TextTop,
+        Css::TextBottom => VerticalAlign::TextBottom,
+        Css::Middle => VerticalAlign::Middle,
+        Css::Top => VerticalAlign::Top,
+        Css::Bottom => VerticalAlign::Bottom,
         Css::Length(length) => {
             let mut percent = |p: f32| {
                 let line_height = match style.line_height {
@@ -3602,7 +3702,7 @@ fn vertical_align(cx: &mut TextContext, style: &ComputedStyle) -> VerticalAlign 
                 };
                 line_height * p / 100.0
             };
-            VerticalAlign::length(match length {
+            VerticalAlign::Length(match length {
                 LengthPercentage::Px(px) => px,
                 LengthPercentage::Percent(p) => percent(p),
                 LengthPercentage::Calc { px, percent: p, .. } => px + percent(p),
@@ -3650,13 +3750,13 @@ pub(crate) fn control_font_metrics(
 ) -> ControlFontMetrics {
     use read_fonts::{FontRef, TableProvider};
 
-    let layout = shape_line(cx, "x0", &[(0..2, style)]);
+    let shaped = shape_single(cx, "x0", style);
     let mut advances = [0.0f32; 2];
     let mut metrics = None;
     let mut x_range = None;
-    if let Some(run) = layout.lines().next().and_then(|line| line.runs().next()) {
-        let font = run.font();
-        x_range = FontRef::from_index(font.data.data(), font.index)
+    if let Some(run) = shaped.runs.first() {
+        let font = &shaped.fonts[run.font_index];
+        x_range = FontRef::from_index(font.blob.data(), font.index)
             .ok()
             .and_then(|face| face.head().ok())
             // Apart as floats: the two ends of 16 bits each may be further
@@ -3664,9 +3764,14 @@ pub(crate) fn control_font_metrics(
             .map(|head| {
                 (f32::from(head.x_max()) - f32::from(head.x_min())) / f32::from(head.units_per_em())
             });
-        metrics = Some(*run.font_metrics());
-        for (advance, cluster) in advances.iter_mut().zip(run.clusters()) {
-            *advance = cluster.advance();
+        metrics = Some(shaped.run_metrics(0));
+        let spacing = RunSpacing {
+            letter_spacing: run.letter_spacing,
+            word_spacing: run.word_spacing,
+            extra_word_spacing: 0.0,
+        };
+        for (advance, ci) in advances.iter_mut().zip(run.cluster_range.clone()) {
+            *advance = spacing.cluster_advance(&shaped.clusters[ci]);
         }
     }
     let (ascent, descent) = metrics.map_or((style.font.size, 0.0), |m| (m.ascent, m.descent));
@@ -3695,19 +3800,15 @@ pub(crate) fn control_font_metrics(
 }
 
 /// `line-height: normal` for `style`: its font's ascent, descent and line
-/// gap (Blink's `FontMetrics::LineSpacing`), from the font parley picks for
+/// gap (Blink's `FontMetrics::LineSpacing`), from the font selected for
 /// its text.
 fn normal_line_height(cx: &mut TextContext, style: &ComputedStyle) -> f32 {
-    let layout = shape_line(cx, "x", &[(0..1, style)]);
-    layout
-        .lines()
-        .next()
-        .and_then(|line| line.runs().next())
-        .map(|run| {
-            let metrics = run.font_metrics();
-            metrics.ascent + metrics.descent + metrics.leading
-        })
-        .unwrap_or(style.font.size)
+    let shaped = shape_single(cx, "x", style);
+    if shaped.runs.is_empty() {
+        return style.font.size;
+    }
+    let metrics = shaped.run_metrics(0);
+    metrics.ascent + metrics.descent + metrics.leading
 }
 
 /// `text-indent` in px for lines broken at `width` (`None`: no definite
@@ -3773,21 +3874,12 @@ impl Iterator for CaseChars {
     }
 }
 
-/// The index into an inline content's boxes of parley's inline box `id`:
-/// the ids are those indexes, made from `usize`s.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "made from a usize, the index it is"
-)]
-fn box_index(id: u64) -> usize {
-    id as usize
-}
-
 #[cfg(test)]
 mod tests {
     use computed_style::WhiteSpace::{self, *};
     use read_fonts::FontRef;
     use read_fonts::types::Tag;
+    use text::{LATO, needs_synthetic_bold};
 
     use super::*;
 
@@ -3981,7 +4073,7 @@ mod tests {
     /// Lato with some of its tables replaced or added. The directory stays
     /// sorted by tag, which table lookups rely on; checksums are left at 0,
     /// which nothing here reads.
-    fn lato_with(tables: &[(&[u8; 4], Vec<u8>)]) -> parley::FontData {
+    fn lato_with(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let lato = FontRef::new(LATO).unwrap();
         let mut all: Vec<(Tag, Vec<u8>)> = lato
             .table_directory()
@@ -4014,17 +4106,16 @@ mod tests {
             font.extend(data);
             font.resize(font.len().next_multiple_of(4), 0);
         }
-        parley::FontData::new(Blob::new(Arc::new(font)), 0)
+        font
     }
 
     #[test]
     fn synthetic_bold_needs_a_bold_weight_on_a_lighter_face() {
-        let medium = parley::FontData::new(Blob::new(Arc::new(LATO)), 0);
-        assert!(needs_synthetic_bold(700.0, &medium));
-        assert!(needs_synthetic_bold(600.0, &medium));
-        assert!(!needs_synthetic_bold(599.0, &medium));
+        assert!(needs_synthetic_bold(700.0, LATO, 0));
+        assert!(needs_synthetic_bold(600.0, LATO, 0));
+        assert!(!needs_synthetic_bold(599.0, LATO, 0));
         // The rebuilt font below still reads as Lato Medium.
-        assert!(needs_synthetic_bold(700.0, &lato_with(&[])));
+        assert!(needs_synthetic_bold(700.0, &lato_with(&[]), 0));
 
         // A semibold face (usWeightClass at offset 4 of OS/2) is bold enough.
         let mut os2 = FontRef::new(LATO)
@@ -4034,7 +4125,11 @@ mod tests {
             .as_bytes()
             .to_vec();
         os2[4..6].copy_from_slice(&600u16.to_be_bytes());
-        assert!(!needs_synthetic_bold(700.0, &lato_with(&[(b"OS/2", os2)])));
+        assert!(!needs_synthetic_bold(
+            700.0,
+            &lato_with(&[(b"OS/2", os2)]),
+            0
+        ));
 
         // A `wght` axis gives the weight; fontique sets it.
         let fvar = [
@@ -4048,6 +4143,10 @@ mod tests {
             &[0, 0, 1, 0], // flags, axisNameID 256
         ]
         .concat();
-        assert!(!needs_synthetic_bold(700.0, &lato_with(&[(b"fvar", fvar)])));
+        assert!(!needs_synthetic_bold(
+            700.0,
+            &lato_with(&[(b"fvar", fvar)]),
+            0
+        ));
     }
 }

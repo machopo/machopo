@@ -63,11 +63,11 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 對齊 Chromium 的 `//third_party/blink/renderer/platform/fonts/` 與 `shaping/`：
 
 - **字型層（零 fork 上游 `fontique 0.13`）**（已決定的事項第 2 條）：
-  - 封裝 `fontique::Collection` 與 `fontique::SourceCache` 成為 `FontContext`（對齊原本分散在 `crates/layout/src/text.rs`、`crates/layout/src/font_service.rs`、`crates/ui/src/text.rs` 的字型初始化與測試字型設定）。
+  - 封裝 `fontique::Collection` 與 `fontique::SourceCache` 成為 `FontContext`（對齊原本分散在 `crates/layout/src/text.rs`、layout 字型服務模組、`crates/ui/src/text.rs` 的字型初始化與測試字型設定）。
   - **`em=0` 過濾**：取代原 fork `0003`，在 `FontSelector` 載入或比對字型時以 `read-fonts` 檢查 `head().is_ok_and(|h| h.units_per_em() > 0)`，無效者快取記為略過並繼續下一個候選或 fallback；同時在字型註冊入口與 `SystemFontManager` 一併過濾。
   - **字型 blob 穩定性**：不盲目觸發 `fontique::SourceCache::prune()`（原本 `machopo` 從未主動呼叫，且 sandboxed renderer 的 `ServedFonts` 使用 `SourceKind::Memory(Blob)`），由 `text` 自己的字型表持有穩定 `FontId` 與 `Blob`，取代原 fork `0008` 對 `fontique/src/source_cache.rs` 的改動。
-  - **字型選擇（`FontSelector`）與別名快取（`FontFallbackMap`）**：整合原 fork `0004` 的 primary font 快速路徑（第一個有 charmap 的字型若完整涵蓋當前 cluster 即直接採用，debug build 交叉比對完整 query）、`FontFallbackMap` 預先解析的 `FamilyId` 清單（取代原 fork `0010`/`0011`，並一併收進原本 `crates/layout/src/font_families.rs` 的 Blink `AlternateFamilyName`、Linux metric-compatible 別名與 Chrome 預設 generic family 映射，以 `text` 自有的 `FontFamily`／`GenericFamily` 型別對外提供，已決定的事項第 7 條）、variation selector（VS15 / VS16）、default ignorables 與 synthetic bold / oblique 判斷。
-  - **Browser 字型服務（`FontService`）**：把 `crates/layout/src/font_service.rs` 的 `SystemFontManager` / `ServedFonts` 抽象移入 `text`；`crates/browser` 直接依賴 `text` 取用 `SystemFontManager` 與 `SystemFonts`，不再透過 `renderer` 轉匯出（已決定的事項第 6 條）。
+  - **字型選擇（`FontSelector`）與別名快取（`FontFallbackMap`）**：整合原 fork `0004` 的 primary font 快速路徑（第一個有 charmap 的字型若完整涵蓋當前 cluster 即直接採用，debug build 交叉比對完整 query）、`FontFallbackMap` 預先解析的 `FamilyId` 清單（取代原 fork `0010`/`0011`，並一併收進原本在 layout 的 `font_families.rs` 的 Blink `AlternateFamilyName`、Linux metric-compatible 別名與 Chrome 預設 generic family 映射至 `crates/text/src/font_families.rs`，以 `text` 自有的 `FontFamily`／`GenericFamily` 型別對外提供，已決定的事項第 7 條）、variation selector（VS15 / VS16）、default ignorables 與 synthetic bold / oblique 判斷。
+  - **Browser 字型服務（`FontService`）**：把原本在 layout 的 `font_service.rs` 的 `SystemFontManager` / `ServedFonts` 抽象移入 `crates/text/src/font_service.rs`；`crates/browser` 直接依賴 `text` 取用 `SystemFontManager` 與 `SystemFonts`，不再透過 `renderer` 轉匯出（已決定的事項第 6 條）。
 
 - **文字分析層**（已決定的事項第 3 條）：
   - **Bidi（UAX #9）**：依賴 crates.io `unicode-bidi`（`default-features = false`，關閉 `hardcoded-data`），以現有 `icu_properties` 實作 `BidiDataSource`（零重複資料表，與 `dom` 的 `dir="auto"` 嚴格同 Unicode 版本）。純 LTR 且無 bidi 控制字元的段落走 O(n) fast path 直接略過 `unicode-bidi`。
@@ -170,14 +170,14 @@ machopo 目前透過自行維護的 `parley` fork（12 個功能 patch、逾四�
 5. **第 1 段專注建置與驗證 `text` crate，不在過渡期寫雙 `FontContext` 膠水（決策 1.1：A）**：因原 fork 內建 `fontique 0.12` 與上游 `fontique 0.13` 型別不同，第 1 段先獨立完成 `text` crate 並以搬回測試、新單元測試、mutation test 與對拍現有 `parley` 的交叉測試驗收；第 2 段一次切完網頁／Browser 字型側（`crates/layout`＋`crates/browser`），第 3 段一次切完 UI 側（`crates/ui`＋`crates/shell`）。不選在第 1 段先切部分單行呼叫端（B：會迫使 `layout::TextContext` 與 `ui::TextContexts` 在過渡期各維護兩份 `FontContext` 與雙餵 `ServedFonts`，之後又全數刪除）。
 6. **`crates/browser` 直接依賴 `text` 取得 `SystemFontManager` 與 `SystemFonts`（決策 1.2：A）**：`text` 如同 `gfx` 與 `base` 屬兩側共用底層、不依賴 `protocol`；第 2 段切換後 `crates/browser/src/font_data_service.rs` 直接使用 `text`，拿掉 `crates/renderer` 對字型服務的轉匯出。不選繼續經 `renderer` 轉手（B：多餘間接層且讓 Browser 字型服務看似依附在 `renderer` 下）。
 7. **將 `FontFallbackMap` 與 Chrome 字型別名／metric-compatible／預設 generic family 映射表一併收進 `text` crate（決策 1.3：B）**：在 `text` 定義獨立的 `FontFamily`／`GenericFamily` 型別，把全部字型查詢、快取與別名解析集中在同一個 crate 裡管理（`ui` 查 `SystemUi` 可直走或免別名查詢，`layout` 僅做輕量 `computed_style::FontFamily` 轉換）。不選把別名表拆留在 `crates/layout`（A：字型查詢邏輯分散在兩個 crate）。
+8. **`LineBreaker` 採 Blink 式逐行拉取與不可變 `InlineBreakToken`（決策 2.1：A，2026-12-03）**：`InlineBreakToken` 為可 `Copy` 的最小斷行位置（`item_index`、`cluster_index`、`byte_offset`、`is_after_forced_break`），`LineBreaker::next_line` 每次從指定 token 產出一行；`break_beside_floats` 重試與 rewind 直接重用同一個 token、直接與 `AtomicInlines`／`FloatBands` 互動，不保留 parley 的 `state.clone()`／`revert_to()` 與 `YieldData::InlineBoxBreak` 反轉控制狀態機（不選 B）。
+9. **Inline 元素邊界以一等項目 `OpenTag`／`CloseTag` 表示（決策 2.2：A，2026-12-03）**：在自寫 inline layout 中直接以扁平項目串列表示 `Text`、`OpenTag`、`CloseTag`、`Atomic`、`OutOfFlow`、`Float`、`ForcedBreak`，由 `LineBreaker` 直接把邊界寬度計入並與相鄰內容綁定，移除原本為繞過 parley 限制加入的 0px 假 `InlineBox`（`StartEdge`/`EndEdge`）與事後位移修補（不選 B）。
+10. **第 2 段 WPT／reftest 對拍採「零退化＋合規自然變好才更新 expectation」（決策 2.3：A，2026-12-03）**：既有通過測試一旦退化一律視為 bug 修正；行高／`vertical-align`／容忍度公式對齊 Blink 與現行值避免無謂 1px 抖動；僅當原本因 parley 限制失敗的測試確認因符合 CSS 規範而轉 PASS 時才更新 `.ini` 並記錄進 `progress.md`（不選 B 刻意複製 parley 偏差）。
 
 ## 待決定
 
 留待後續各階段開始前再逐段確認：
 
-- **第 2 段開始前**：
-  - `LineBreaker` 與 `FloatBands`、`AtomicInlines` 的互動介面，以及 `InlineBreakToken` 預留欄位的最小形狀（夠輕量、不提前過度設計）。
-  - 切換後對拍 WPT／reftest 發現的每一處自然變好（progression）與浮點差異的處置準則。
 - **第 3 段開始前**：
   - `SingleLineEditor` 的 Bidi 混排左右鍵語意（邏輯順序 vs 視覺順序，比對現有 `omnibox` 測試與 Chrome 行為）與 `ui` 呼叫 grapheme／word 邊界的封裝方式。
 - **第 4 段開始前**：

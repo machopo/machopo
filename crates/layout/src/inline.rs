@@ -1,0 +1,3197 @@
+//! CSS inline layout: line breaking, bidi visual reordering, vertical
+//! alignment, and intrinsic inline sizing (`//third_party/blink/renderer/
+//! core/layout/inline/`).
+//!
+//! Mirrors Blink's inline pipeline:
+//! - [`PreparedItem`]: flat logical item stream (`InlineItem`) with first-class
+//!   `OpenTag` / `CloseTag` edges, shaped text runs, atomic inlines,
+//!   out-of-flow static-position markers, and floats.
+//! - [`InlineBreakToken`]: lightweight `Copy` cursor across lines so
+//!   float-avoidance retries rewind to the start of a line with zero heap
+//!   cloning.
+//! - [`LineBreaker`]: pull-based greedy CSS line breaker (`LineBreaker::NextLine`)
+//!   handling `white-space`, `overflow-wrap`, `tab-size`, soft hyphens,
+//!   hanging whitespace, and inline edge gluing.
+//! - [`StyleMetrics`] / [`LineBoxMetrics`]: CSS 2 §10.8 and CSS Inline 3 §4.2.3
+//!   independent aligned subtrees (`top`/`bottom` vs parent-relative
+//!   `vertical-align`) and line-height distribution.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use computed_style::{OverflowWrap, TextAlign};
+use text::{
+    Attributes, FamilyId, FontContext, GlyphSpan, RunSpacing, ScaledMetrics, SelectedFont,
+    ShapedCluster, ShapedText, reorder_visual, selected_font_metrics,
+};
+
+/// How far past the available width a line may run before breaking (one Blink
+/// fixed-point layout unit, 1/64 px).
+pub(crate) const BREAK_TOLERANCE: f32 = 1.0 / 64.0;
+
+/// Tab stop interval and minimum advance for a block container (`tab-size`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TabStops {
+    pub(crate) interval: f32,
+    pub(crate) min_advance: f32,
+}
+
+/// A tab's total advance (spacing included) at `position` from the line's
+/// start edge: to the next tab stop, or the one after if nearer than
+/// `stops.min_advance` (CSS Text 3 `tab-size`, Blink's `Font::TabWidth`).
+pub(crate) fn tab_advance(stops: TabStops, letter_spacing: f32, position: f32) -> f32 {
+    let interval = stops.interval;
+    if interval <= 0.0 {
+        return letter_spacing;
+    }
+    let mut distance = interval - position.rem_euclid(interval);
+    if distance < stops.min_advance {
+        distance += interval;
+    }
+    distance
+}
+
+/// How a line may break after a soft hyphen (`U+00AD`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum SoftHyphens {
+    /// Normal soft break without inserting a visible hyphen.
+    #[default]
+    Break,
+    /// `hyphens: none`: suppress the soft break opportunity after `U+00AD`.
+    NoBreak,
+    /// Break after `U+00AD` and reserve `advance` px for the drawn hyphen.
+    Hyphen(f32),
+}
+
+/// Resolved CSS `vertical-align` for an inline element or atomic inline.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum VerticalAlign {
+    #[default]
+    Baseline,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+    Middle,
+    Top,
+    Bottom,
+    /// Positive raises the baseline (CSS `<length>` or resolved `<percentage>`).
+    Length(f32),
+}
+
+impl VerticalAlign {
+    #[inline]
+    pub(crate) fn is_line_relative(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+/// Resolved CSS `line-height` for a span.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum LineHeightSpec {
+    #[default]
+    Normal,
+    Absolute(f32),
+}
+
+impl LineHeightSpec {
+    /// Resolves `line-height` in quantized layout pixels from font metrics.
+    #[inline]
+    fn resolve(self, metrics: &ScaledMetrics) -> f32 {
+        match self {
+            Self::Absolute(px) => px,
+            Self::Normal => {
+                metrics.ascent.round() + metrics.descent.round() + metrics.leading.round()
+            }
+        }
+    }
+}
+
+/// Why a line ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BreakReason {
+    /// Reached the end of the inline formatting context.
+    #[default]
+    None,
+    /// Soft wrap at a regular or emergency opportunity.
+    Regular,
+    /// Mandatory line break (`\n` or `<br>`).
+    Explicit,
+}
+
+/// Inline layout style of one span in the parent-first span tree (index `0` is
+/// the block container's root strut).
+#[derive(Debug, Clone)]
+pub(crate) struct SpanStyle {
+    /// Index of the enclosing span (`0` for root, strictly `< self` otherwise).
+    pub(crate) parent: u32,
+    pub(crate) font_size: f32,
+    pub(crate) line_height: LineHeightSpec,
+    pub(crate) vertical_align: VerticalAlign,
+    pub(crate) wrap: bool,
+    pub(crate) break_spaces: bool,
+    pub(crate) overflow_wrap: OverflowWrap,
+    pub(crate) tab_stops: Option<TabStops>,
+    pub(crate) soft_hyphens: SoftHyphens,
+    /// Index into `InlineContent::styles` for text runs; `0` for non-leaf spans.
+    pub(crate) brush: u32,
+}
+
+/// Font lookup parameters used once to resolve [`StyleMetrics`] for each
+/// [`SpanStyle`].
+pub(crate) struct SpanFontSpec<'a> {
+    pub(crate) families: &'a [FamilyId],
+    pub(crate) attrs: Attributes,
+    pub(crate) variations: &'a [gfx::FontVariation],
+}
+
+/// Line-height-expanded vertical box of a font or inline box, measured from
+/// its own baseline (`over`/`ascent` upwards, `under`/`descent` downwards).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct BoxMetrics {
+    ascent: f32,
+    descent: f32,
+    over: f32,
+    under: f32,
+}
+
+impl BoxMetrics {
+    /// Expands `font` metrics to `line_height` with CSS 2 §10.8.1 half-leading,
+    /// quantized to whole pixels to match Blink/Skia integer line metrics.
+    fn from_font(font: &ScaledMetrics, line_height: f32) -> Self {
+        let ascent = font.ascent.round();
+        let descent = font.descent.round();
+        let half_leading = (line_height - (ascent + descent)) / 2.0;
+        let over = ascent + half_leading.floor();
+        Self {
+            ascent,
+            descent,
+            over,
+            under: line_height - over,
+        }
+    }
+}
+
+/// Resolved per-span metrics and aligned-subtree relationship (CSS Inline 3
+/// §4.2.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct StyleMetrics {
+    ascent: f32,
+    descent: f32,
+    x_height: f32,
+    over: f32,
+    under: f32,
+    /// Offset of this span's baseline above its independent aligned subtree's
+    /// root baseline (positive upwards, quantized).
+    baseline_offset: f32,
+    /// Unquantized `baseline_offset` so nested children don't compound rounding.
+    exact_baseline_offset: f32,
+    /// Span index of the root of the independent aligned subtree (`0` for root,
+    /// or nearest ancestor/self with `vertical-align: top | bottom`).
+    aligned_subtree_root: u32,
+    parent: u32,
+    font_size: f32,
+    vertical_align: VerticalAlign,
+}
+
+/// Fallback font metrics when no font face is available at all.
+fn fallback_font_metrics(font_size: f32) -> ScaledMetrics {
+    ScaledMetrics {
+        ascent: font_size * 0.8,
+        descent: font_size * 0.2,
+        leading: 0.0,
+        x_height: None,
+        cap_height: None,
+        underline_offset: None,
+        underline_size: None,
+        strikethrough_offset: None,
+        strikethrough_size: None,
+    }
+}
+
+/// Baseline shift (positive upwards) of a box extending `over`/`under` from its
+/// own baseline relative to its `parent` span box.
+fn shift_from_parent(align: VerticalAlign, over: f32, under: f32, parent: &StyleMetrics) -> f32 {
+    match align {
+        VerticalAlign::Baseline | VerticalAlign::Top | VerticalAlign::Bottom => 0.0,
+        VerticalAlign::Sub => -(parent.font_size / 5.0),
+        VerticalAlign::Super => parent.font_size / 3.0,
+        VerticalAlign::TextTop => parent.ascent - over,
+        VerticalAlign::TextBottom => under - parent.descent,
+        VerticalAlign::Middle => parent.x_height / 2.0 - (over - under) / 2.0,
+        VerticalAlign::Length(px) => px,
+    }
+}
+
+/// Resolves [`StyleMetrics`] for every span in `spans` (ordered parent-first).
+fn resolve_style_metrics(
+    fonts: &mut FontContext,
+    spans: &[SpanStyle],
+    font_specs: &[SpanFontSpec<'_>],
+    shaped: &ShapedText,
+    run_metrics: &[ScaledMetrics],
+) -> Vec<StyleMetrics> {
+    let mut out = Vec::with_capacity(spans.len());
+    for (index, (span, spec)) in spans.iter().zip(font_specs).enumerate() {
+        let font_metrics = fonts
+            .first_available_font(spec.families, spec.attrs)
+            .map(|font| {
+                shaped_run_metrics(shaped, run_metrics, &font, span.font_size, spec.variations)
+                    .unwrap_or_else(|| {
+                        selected_font_metrics(&font, span.font_size, spec.variations)
+                    })
+            })
+            .unwrap_or_else(|| fallback_font_metrics(span.font_size));
+
+        let line_height = span.line_height.resolve(&font_metrics);
+        let bm = BoxMetrics::from_font(&font_metrics, line_height);
+        let x_height = font_metrics.x_height.unwrap_or(bm.ascent * 0.56).round();
+
+        let mut metrics = StyleMetrics {
+            ascent: bm.ascent,
+            descent: bm.descent,
+            x_height,
+            over: bm.over,
+            under: bm.under,
+            baseline_offset: 0.0,
+            exact_baseline_offset: 0.0,
+            aligned_subtree_root: 0,
+            parent: 0,
+            font_size: span.font_size,
+            vertical_align: span.vertical_align,
+        };
+
+        if index > 0 {
+            let parent_index = usize::try_from(span.parent)
+                .ok()
+                .filter(|&p| p < index)
+                .unwrap_or(0);
+            metrics.parent = u32::try_from(parent_index).unwrap_or(0);
+            let parent = out[parent_index];
+            if span.vertical_align.is_line_relative() {
+                metrics.aligned_subtree_root = u32::try_from(index).unwrap_or(0);
+            } else {
+                let shift = shift_from_parent(span.vertical_align, bm.over, bm.under, &parent);
+                metrics.exact_baseline_offset = parent.exact_baseline_offset + shift;
+                metrics.baseline_offset = metrics.exact_baseline_offset.round();
+                metrics.aligned_subtree_root = parent.aligned_subtree_root;
+            }
+        }
+        out.push(metrics);
+    }
+    out
+}
+
+/// Reuses precomputed shaped run metrics when `font` at `font_size` (with no
+/// user or synthesized variations) was already used to shape a run.
+fn shaped_run_metrics(
+    shaped: &ShapedText,
+    run_metrics: &[ScaledMetrics],
+    font: &SelectedFont,
+    font_size: f32,
+    variations: &[gfx::FontVariation],
+) -> Option<ScaledMetrics> {
+    if !variations.is_empty() || !font.synthesis.variation_settings().is_empty() {
+        return None;
+    }
+    let font_index = shaped.fonts.iter().position(|f| f.same_face(font))?;
+    let coords = &shaped.normalized_coords;
+    shaped
+        .runs
+        .iter()
+        .enumerate()
+        .find(|(_, run)| {
+            run.font_index == font_index
+                && run.font_size.to_bits() == font_size.to_bits()
+                && coords[run.normalized_coords_range.clone()]
+                    .iter()
+                    .all(|&c| c == 0)
+        })
+        .map(|(i, _)| run_metrics[i])
+}
+
+/// One item in the flat logical inline item stream (Blink's `InlineItem`).
+#[derive(Debug, Clone)]
+pub(crate) enum PreparedItem {
+    /// A shaped run of text (excluding inline objects).
+    Text { run_index: usize, bidi_level: u8 },
+    /// An atomic inline (`<img>`, `inline-block`), backed by a single `U+FFFC`
+    /// shaped run.
+    Atomic {
+        atomic_index: usize,
+        tag_index: usize,
+        run_index: usize,
+        bidi_level: u8,
+        parent_style: u32,
+        vertical_align: VerticalAlign,
+        width: f32,
+        height: f32,
+        baseline: Option<f32>,
+    },
+    /// Opening edge of a non-atomic inline box (`kOpenTag`). Takes the soft
+    /// wrap opportunity of the content after it so an opening border/padding
+    /// never strands at the end of a line.
+    OpenTag {
+        element: usize,
+        left: bool,
+        tag_index: usize,
+        bidi_level: u8,
+        width: f32,
+    },
+    /// Closing edge of a non-atomic inline box (`kCloseTag`). Glues to the
+    /// content preceding it.
+    CloseTag {
+        element: usize,
+        left: bool,
+        tag_index: usize,
+        bidi_level: u8,
+        width: f32,
+    },
+    /// Out-of-flow positioned box (`position: absolute | fixed`).
+    OutOfFlow {
+        index: usize,
+        tag_index: usize,
+        bidi_level: u8,
+    },
+    /// Floating box, tracked during trial breaking and placed beside or below
+    /// its line.
+    Float { index: usize, bidi_level: u8 },
+}
+
+/// Lightweight cursor marking where the next line begins (Blink's
+/// `InlineBreakToken`).
+///
+/// `Copy` so float-avoidance retries restart from the same token with zero
+/// heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineBreakToken {
+    /// Index into [`InlineLayout::items`].
+    pub(crate) item_index: usize,
+    /// Global cluster index within `shaped.clusters` when resuming inside a
+    /// [`PreparedItem::Text`] run; `usize::MAX` means start of `items[item_index]`.
+    pub(crate) cluster_index: usize,
+    /// Whether the immediately preceding line ended with a mandatory break.
+    pub(crate) is_after_forced_break: bool,
+    /// Whether the upcoming line is the first line of the inline formatting
+    /// context (receives `text-indent`).
+    pub(crate) is_first_line: bool,
+    /// `(run_index, style_index)` of the mandatory break that ended the
+    /// previous line, used to size a trailing empty line in text controls.
+    last_newline_style: Option<(usize, u32)>,
+}
+
+impl InlineBreakToken {
+    pub(crate) const fn start() -> Self {
+        Self {
+            item_index: 0,
+            cluster_index: usize::MAX,
+            is_after_forced_break: false,
+            is_first_line: true,
+            last_newline_style: None,
+        }
+    }
+}
+
+/// Vertical and horizontal metrics of one laid-out line.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct LineMetrics {
+    pub(crate) line_height: f32,
+    pub(crate) baseline: f32,
+    pub(crate) offset: f32,
+    pub(crate) indent: f32,
+    pub(crate) advance: f32,
+    pub(crate) hanging_advance: f32,
+    pub(crate) hyphen_advance: f32,
+    pub(crate) inline_min_coord: f32,
+    pub(crate) inline_max_coord: f32,
+    pub(crate) block_min_coord: f32,
+    pub(crate) block_max_coord: f32,
+}
+
+/// One visual glyph run on a laid-out line, uniform in font, size, variations,
+/// and DOM style (`brush`).
+#[derive(Debug, Clone)]
+pub(crate) struct LaidOutGlyphRun {
+    pub(crate) span: GlyphSpan,
+    pub(crate) brush: u32,
+    pub(crate) offset: f32,
+    pub(crate) advance: f32,
+    pub(crate) baseline: f32,
+}
+
+/// One positioned item on a laid-out line in visual left-to-right order.
+#[derive(Debug, Clone)]
+pub(crate) enum LaidOutItem {
+    GlyphRun(LaidOutGlyphRun),
+    Atomic {
+        atomic_index: usize,
+        tag_index: usize,
+        x: f32,
+        y: f32,
+        width: f32,
+    },
+    Edge {
+        element: usize,
+        start: bool,
+        left: bool,
+        tag_index: usize,
+        x: f32,
+    },
+    OutOfFlow {
+        index: usize,
+        tag_index: usize,
+        x: f32,
+    },
+    Float,
+}
+
+/// One laid-out line of an [`InlineLayout`].
+#[derive(Debug, Clone)]
+pub(crate) struct LaidOutLine {
+    pub(crate) metrics: LineMetrics,
+    pub(crate) break_reason: BreakReason,
+    pub(crate) text_range: Range<usize>,
+    pub(crate) items: Vec<LaidOutItem>,
+    /// `(run_index, brush)` of the mandatory `\n` that ended this line, if any.
+    pub(crate) break_run: Option<(usize, u32)>,
+    /// `(brush, baseline)` of the soft hyphen that broke this line, if any.
+    pub(crate) soft_hyphen_break: Option<(u32, f32)>,
+}
+
+/// Float placement context passed into [`InlineLayout::try_line`].
+pub(crate) struct FloatTrial<'a> {
+    pub(crate) places: bool,
+    pub(crate) placed: &'a [bool],
+    pub(crate) widths: &'a [f32],
+    pub(crate) skipped: &'a [usize],
+}
+
+/// Parameters for one line-breaking trial.
+pub(crate) struct LineArgs<'a> {
+    pub(crate) line_x: f32,
+    pub(crate) line_y: f64,
+    /// Available line room without [`BREAK_TOLERANCE`]; `None` for unbounded.
+    pub(crate) room: Option<f32>,
+    pub(crate) indent: f32,
+    pub(crate) floats: Option<FloatTrial<'a>>,
+}
+
+/// Result of one [`InlineLayout::try_line`] call, before committing to the
+/// layout.
+pub(crate) struct TrialLine {
+    /// Cursor where the next line will start if this trial is committed.
+    pub(crate) end_token: InlineBreakToken,
+    /// Vertical extent of this line (`line_y_end - line_y_start`).
+    pub(crate) height: f32,
+    /// End block coordinate in `f64` for drift-free line stacking.
+    pub(crate) line_y_end: f64,
+    /// Content width excluding hanging whitespace (`advance - hanging_advance`).
+    pub(crate) content_advance: f32,
+    /// Remaining room on the line after floats placed beside it.
+    pub(crate) remaining_room: f32,
+    /// Floats that tentatively took room beside this line: `(float_index, on_line)`.
+    pub(crate) beside_floats: Vec<(usize, bool)>,
+    /// Floats encountered that did not fit beside this line: `(float_index, on_line)`.
+    pub(crate) below_floats: Vec<(usize, bool)>,
+    /// Tab cluster overrides (`cluster_index -> unspaced cluster advance`) to
+    /// apply when this trial is committed.
+    tab_overrides: Vec<(usize, f32)>,
+    committed: CommittedLine,
+}
+
+/// Intermediate logical line representation produced by `try_line` and turned
+/// into a [`LaidOutLine`] with visual coordinates in [`InlineLayout::finish_lines`].
+struct CommittedLine {
+    metrics: LineMetrics,
+    break_reason: BreakReason,
+    text_range: Range<usize>,
+    slices: Vec<CommittedSlice>,
+    subtree_offsets: Vec<(u32, f32)>,
+    break_run: Option<(usize, u32)>,
+    soft_hyphen_style: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+enum CommittedSlice {
+    Text {
+        run_index: usize,
+        cluster_range: Range<usize>,
+        bidi_level: u8,
+    },
+    Atomic {
+        atomic_index: usize,
+        tag_index: usize,
+        bidi_level: u8,
+        parent_style: u32,
+        vertical_align: VerticalAlign,
+        width: f32,
+        height: f32,
+        baseline: Option<f32>,
+    },
+    Edge {
+        element: usize,
+        start: bool,
+        left: bool,
+        tag_index: usize,
+        bidi_level: u8,
+        width: f32,
+    },
+    OutOfFlow {
+        index: usize,
+        tag_index: usize,
+        bidi_level: u8,
+    },
+    Float {
+        bidi_level: u8,
+    },
+}
+
+impl CommittedSlice {
+    fn bidi_level(&self) -> u8 {
+        match *self {
+            Self::Text { bidi_level, .. }
+            | Self::Atomic { bidi_level, .. }
+            | Self::Edge { bidi_level, .. }
+            | Self::OutOfFlow { bidi_level, .. }
+            | Self::Float { bidi_level, .. } => bidi_level,
+        }
+    }
+}
+
+/// Shaped inline formatting context ready for intrinsic width measurement and
+/// line breaking at any width (Blink's `InlineNode` + `InlineItemsData`).
+pub(crate) struct InlineLayout {
+    text: String,
+    shaped: Arc<ShapedText>,
+    /// Precomputed scaled font metrics for each shaped run.
+    run_metrics: Vec<ScaledMetrics>,
+    span_styles: Vec<SpanStyle>,
+    style_metrics: Vec<StyleMetrics>,
+    /// Per-character index into `span_styles` (one entry per char in `text`).
+    char_styles: Vec<u32>,
+    items: Vec<PreparedItem>,
+    base_level: u8,
+    line_after_final_break: bool,
+    /// Laid-out lines from the most recent breaking pass.
+    lines: Vec<LaidOutLine>,
+    /// Pending lines being accumulated during the current breaking pass.
+    pending_lines: Vec<CommittedLine>,
+    width: f32,
+    height: f32,
+}
+
+impl InlineLayout {
+    #[expect(clippy::too_many_arguments, reason = "constructed once per IFC")]
+    pub(crate) fn new(
+        fonts: &mut FontContext,
+        text: String,
+        shaped: Arc<ShapedText>,
+        span_styles: Vec<SpanStyle>,
+        font_specs: &[SpanFontSpec<'_>],
+        char_styles: Vec<u32>,
+        items: Vec<PreparedItem>,
+        line_after_final_break: bool,
+    ) -> Self {
+        let run_metrics: Vec<ScaledMetrics> = (0..shaped.runs.len())
+            .map(|i| shaped.run_metrics(i))
+            .collect();
+        let style_metrics =
+            resolve_style_metrics(fonts, &span_styles, font_specs, &shaped, &run_metrics);
+        let base_level = shaped.analysis.paragraph_level;
+        Self {
+            text,
+            shaped,
+            run_metrics,
+            span_styles,
+            style_metrics,
+            char_styles,
+            items,
+            base_level,
+            line_after_final_break,
+            lines: Vec::new(),
+            pending_lines: Vec::new(),
+            width: 0.0,
+            height: 0.0,
+        }
+    }
+
+    pub(crate) fn shaped_text(&self) -> &Arc<ShapedText> {
+        &self.shaped
+    }
+
+    pub(crate) fn run_metrics(&self, run_index: usize) -> ScaledMetrics {
+        self.run_metrics.get(run_index).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn is_rtl(&self) -> bool {
+        self.base_level & 1 == 1
+    }
+
+    pub(crate) fn width(&self) -> f32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> f32 {
+        self.height
+    }
+
+    pub(crate) fn lines(&self) -> &[LaidOutLine] {
+        &self.lines
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub(crate) fn get_line(&self, index: usize) -> Option<&LaidOutLine> {
+        self.lines.get(index)
+    }
+
+    pub(crate) fn items(&self) -> &[PreparedItem] {
+        &self.items
+    }
+
+    pub(crate) fn items_mut(&mut self) -> &mut [PreparedItem] {
+        &mut self.items
+    }
+
+    /// Starts a new line-breaking pass, clearing lines from any earlier pass.
+    pub(crate) fn begin_breaking(&mut self) {
+        self.pending_lines.clear();
+        self.lines.clear();
+        self.width = 0.0;
+        self.height = 0.0;
+    }
+
+    /// Commits a finalized [`TrialLine`] into the current breaking pass,
+    /// applying any tab-stop advance overrides to `self.shaped`.
+    pub(crate) fn commit_line(&mut self, trial: TrialLine) {
+        if !trial.tab_overrides.is_empty() {
+            let shaped = Arc::make_mut(&mut self.shaped);
+            for (cluster_index, unspaced_advance) in trial.tab_overrides {
+                shaped.set_cluster_advance(cluster_index, unspaced_advance);
+            }
+        }
+        self.pending_lines.push(trial.committed);
+    }
+
+    /// Finishes the current breaking pass: computes overall layout width and
+    /// height, resolves `text-align`, and materializes visual [`LaidOutItem`]s
+    /// for every line.
+    pub(crate) fn finish_breaking(&mut self, unbounded: bool, text_align: TextAlign) {
+        let mut layout_width = 0.0_f32;
+        let mut height = 0.0_f64;
+        for line in &self.pending_lines {
+            let indent_extra = line.metrics.indent.max(0.0);
+            let line_max = line.metrics.inline_min_coord + line.metrics.advance + indent_extra;
+            layout_width = layout_width.max(line_max - line.metrics.hanging_advance);
+            height += f64::from(line.metrics.line_height);
+        }
+
+        if unbounded {
+            for line in &mut self.pending_lines {
+                line.metrics.inline_max_coord = layout_width;
+            }
+        }
+
+        let is_rtl = self.is_rtl();
+        for line in &mut self.pending_lines {
+            align_line(line, is_rtl, text_align);
+        }
+
+        let pending = std::mem::take(&mut self.pending_lines);
+        self.lines = pending
+            .into_iter()
+            .map(|line| self.materialize_line(line))
+            .collect();
+        self.width = layout_width;
+        self.height = base::numerics::f32_from_f64(height);
+    }
+
+    /// Computes `(min_content, max_content)` widths for this inline formatting
+    /// context with first-line `indent` (CSS Sizing 3 / Blink's
+    /// `InlineNode::ComputeMinMaxSizes`).
+    pub(crate) fn compute_content_widths(&self, indent: f32) -> (f32, f32) {
+        let mut min_width = 0.0_f32;
+        let mut max_width = 0.0_f32;
+        let mut running_min = indent;
+        let mut running_max = indent;
+        let mut running_hanging = 0.0_f32;
+        let mut hangs_conditionally = false;
+        let mut prev_wrap = true;
+        let mut prev_was_break_space = false;
+        let mut glue_next = false;
+        let mut line_has_content = false;
+        let mut soft_hyphen = SoftHyphens::Break;
+
+        let soft_break = |min_width: &mut f32,
+                          running_min: &mut f32,
+                          running_hanging: f32,
+                          has_content: bool| {
+            if !has_content || *running_min < 0.0 {
+                return;
+            }
+            *min_width = min_width.max(*running_min - running_hanging);
+            *running_min = 0.0;
+        };
+
+        let soft_break_after = |sh: SoftHyphens,
+                                min_width: &mut f32,
+                                running_min: &mut f32,
+                                running_hanging: f32,
+                                has_content: bool| match sh {
+            SoftHyphens::Break => soft_break(min_width, running_min, running_hanging, has_content),
+            SoftHyphens::NoBreak => {}
+            SoftHyphens::Hyphen(advance) => {
+                if has_content && *running_min >= 0.0 {
+                    *running_min += advance;
+                    soft_break(min_width, running_min, running_hanging, has_content);
+                }
+            }
+        };
+
+        let hard_break = |min_width: &mut f32,
+                          max_width: &mut f32,
+                          running_min: &mut f32,
+                          running_max: &mut f32,
+                          running_hanging: &mut f32,
+                          hangs_conditionally: bool,
+                          line_has_content: &mut bool| {
+            *min_width = min_width.max(*running_min - *running_hanging);
+            if !hangs_conditionally {
+                *running_max -= *running_hanging;
+            }
+            *max_width = max_width.max(*running_max);
+            *running_hanging = 0.0;
+            *line_has_content = false;
+            *running_min = 0.0;
+            *running_max = 0.0;
+        };
+
+        for (item_idx, item) in self.items.iter().enumerate() {
+            match *item {
+                PreparedItem::OutOfFlow { .. } | PreparedItem::Float { .. } => {}
+                PreparedItem::OpenTag { width, .. } | PreparedItem::CloseTag { width, .. } => {
+                    let is_start = matches!(item, PreparedItem::OpenTag { .. });
+                    let opp_after = is_start
+                        && self.soft_wrap_opportunity_after(item_idx, prev_was_break_space);
+                    if opp_after && !glue_next {
+                        if prev_wrap {
+                            soft_break_after(
+                                soft_hyphen,
+                                &mut min_width,
+                                &mut running_min,
+                                running_hanging,
+                                line_has_content,
+                            );
+                        }
+                        glue_next = true;
+                    }
+                    running_hanging = 0.0;
+                    running_min += width;
+                    running_max += width;
+                    line_has_content |= width != 0.0;
+                }
+                PreparedItem::Atomic {
+                    run_index,
+                    parent_style,
+                    width,
+                    ..
+                } => {
+                    let glued = std::mem::take(&mut glue_next);
+                    let style = &self.span_styles[parent_style as usize];
+                    let run = &self.shaped.runs[run_index];
+                    let first_char = self.shaped.analysis.chars[run.char_range.start];
+                    let prev_w = prev_wrap;
+                    prev_wrap = style.wrap;
+                    let prev_bs = std::mem::take(&mut prev_was_break_space);
+                    // Opportunities beside an atomic inline are its own.
+                    soft_hyphen = SoftHyphens::Break;
+                    if prev_w
+                        && !glued
+                        && (first_char.is_line_break_opportunity()
+                            || prev_bs
+                            || style.overflow_wrap == OverflowWrap::Anywhere)
+                    {
+                        soft_break(
+                            &mut min_width,
+                            &mut running_min,
+                            running_hanging,
+                            line_has_content,
+                        );
+                    }
+                    running_hanging = 0.0;
+                    running_min += width;
+                    running_max += width;
+                    line_has_content = true;
+                }
+                PreparedItem::Text {
+                    run_index,
+                    bidi_level,
+                } => {
+                    let run = &self.shaped.runs[run_index];
+                    let spacing = RunSpacing {
+                        letter_spacing: run.letter_spacing,
+                        word_spacing: run.word_spacing,
+                        extra_word_spacing: 0.0,
+                    };
+                    let can_hang = bidi_level == self.base_level;
+                    let glued = std::mem::take(&mut glue_next);
+
+                    for (offset, ci) in run.cluster_range.clone().enumerate() {
+                        let cluster = &self.shaped.clusters[ci];
+                        let first_char_idx = cluster.char_range.start as usize;
+                        let first_char = self.shaped.analysis.chars[first_char_idx];
+                        let style_idx = self.char_styles[first_char_idx] as usize;
+                        let style = &self.span_styles[style_idx];
+
+                        let prev_w = prev_wrap;
+                        prev_wrap = style.wrap;
+                        let prev_bs = std::mem::take(&mut prev_was_break_space);
+
+                        let prev_sh = std::mem::replace(
+                            &mut soft_hyphen,
+                            if cluster.is_soft_hyphen() {
+                                style.soft_hyphens
+                            } else {
+                                SoftHyphens::Break
+                            },
+                        );
+
+                        if prev_w && !(offset == 0 && glued) && first_char.is_grapheme_start() {
+                            let is_opp = first_char.is_line_break_opportunity() || prev_bs;
+                            if is_opp && prev_sh != SoftHyphens::NoBreak {
+                                soft_break_after(
+                                    prev_sh,
+                                    &mut min_width,
+                                    &mut running_min,
+                                    running_hanging,
+                                    line_has_content,
+                                );
+                            } else if style.overflow_wrap == OverflowWrap::Anywhere {
+                                soft_break(
+                                    &mut min_width,
+                                    &mut running_min,
+                                    running_hanging,
+                                    line_has_content,
+                                );
+                            }
+                        }
+
+                        if cluster.is_mandatory_break() {
+                            hard_break(
+                                &mut min_width,
+                                &mut max_width,
+                                &mut running_min,
+                                &mut running_max,
+                                &mut running_hanging,
+                                hangs_conditionally,
+                                &mut line_has_content,
+                            );
+                            soft_hyphen = SoftHyphens::Break;
+                            continue;
+                        }
+
+                        let slice = &self.text[cluster.byte_range()];
+                        let is_ws_space = is_hangable_space(slice, cluster);
+                        if is_ws_space && style.break_spaces {
+                            prev_was_break_space = true;
+                        }
+
+                        let adv = if cluster.is_tab()
+                            && let Some(stops) = style.tab_stops
+                        {
+                            let min_t = tab_advance(stops, spacing.letter_spacing, running_min);
+                            let max_t = tab_advance(stops, spacing.letter_spacing, running_max);
+                            running_min += min_t;
+                            running_max += max_t;
+                            max_t
+                        } else {
+                            let a = spacing.cluster_advance(cluster);
+                            running_min += a;
+                            running_max += a;
+                            a
+                        };
+
+                        if can_hang && is_ws_space && style.wrap && !style.break_spaces {
+                            running_hanging += adv;
+                            hangs_conditionally = true;
+                        } else {
+                            running_hanging = 0.0;
+                            hangs_conditionally = false;
+                        }
+                        line_has_content |= !cluster.is_default_ignorable();
+                    }
+                }
+            }
+        }
+
+        hard_break(
+            &mut min_width,
+            &mut max_width,
+            &mut running_min,
+            &mut running_max,
+            &mut running_hanging,
+            hangs_conditionally,
+            &mut line_has_content,
+        );
+        (min_width, max_width)
+    }
+
+    /// Attempts to break one line starting from `start` under `args` (Blink's
+    /// `LineBreaker::NextLine`).
+    ///
+    /// Pure with respect to `self`: does not mutate `self.shaped` or
+    /// `self.pending_lines`, so callers can retry from the same `start` token
+    /// for float avoidance without reverting heap state.
+    pub(crate) fn try_line(
+        &self,
+        start: InlineBreakToken,
+        args: LineArgs<'_>,
+    ) -> Option<TrialLine> {
+        let indent = if start.is_first_line {
+            args.indent
+        } else {
+            0.0
+        };
+
+        // End of items: only emit a trailing empty line when requested (text
+        // control editor after a final newline).
+        if start.item_index >= self.items.len() {
+            if start.is_after_forced_break && self.line_after_final_break {
+                return Some(self.trailing_empty_line(start, &args, indent));
+            }
+            return None;
+        }
+
+        let initial_room = args.room.unwrap_or(f32::MAX);
+        let mut remaining_room = initial_room;
+        let max_advance_for = |room: f32| -> f32 {
+            if args.room.is_some() {
+                room + BREAK_TOLERANCE - indent
+            } else {
+                f32::MAX
+            }
+        };
+        let mut max_advance = max_advance_for(remaining_room);
+
+        let mut state = LineBuildState::new(&self.style_metrics);
+        let mut prev_boundary: Option<SavedBoundary> = None;
+        let mut emergency_boundary: Option<SavedBoundary> = None;
+
+        // Floats encountered during this trial: `(float_index, item_index)`.
+        let mut beside_floats: Vec<(usize, usize)> = Vec::new();
+        let mut below_floats: Vec<(usize, usize)> = Vec::new();
+
+        let mut item_idx = start.item_index;
+        let mut cluster_start = start.cluster_index;
+
+        'items: while item_idx < self.items.len() {
+            match self.items[item_idx] {
+                PreparedItem::Float {
+                    index, bidi_level, ..
+                } => {
+                    if let Some(ft) = &args.floats
+                        && ft.places
+                        && !ft.placed[index]
+                    {
+                        let size = ft.widths[index].max(0.0);
+                        if below_floats.is_empty()
+                            && !ft.skipped.contains(&index)
+                            && state.advance + size <= remaining_room + BREAK_TOLERANCE
+                        {
+                            remaining_room -= size;
+                            max_advance = max_advance_for(remaining_room);
+                            beside_floats.push((index, item_idx));
+                        } else {
+                            below_floats.push((index, item_idx));
+                        }
+                    }
+                    state.slices.push(CommittedSlice::Float { bidi_level });
+                    item_idx = item_idx.saturating_add(1);
+                    cluster_start = usize::MAX;
+                }
+                PreparedItem::OutOfFlow {
+                    index,
+                    tag_index,
+                    bidi_level,
+                } => {
+                    state.slices.push(CommittedSlice::OutOfFlow {
+                        index,
+                        tag_index,
+                        bidi_level,
+                    });
+                    item_idx = item_idx.saturating_add(1);
+                    cluster_start = usize::MAX;
+                }
+                PreparedItem::OpenTag {
+                    element,
+                    left,
+                    tag_index,
+                    bidi_level,
+                    width,
+                } => {
+                    if !state.glue_next
+                        && self.soft_wrap_opportunity_after(item_idx, state.prev_was_break_space)
+                    {
+                        if state.prev_wrap && state.advance != 0.0 {
+                            mark_opportunity_after_soft_hyphen(
+                                &mut prev_boundary,
+                                &mut state,
+                                max_advance,
+                                InlineBreakToken {
+                                    item_index: item_idx,
+                                    cluster_index: usize::MAX,
+                                    is_after_forced_break: false,
+                                    is_first_line: false,
+                                    last_newline_style: None,
+                                },
+                            );
+                        }
+                        state.glue_next = true;
+                    }
+                    let next_x = state.advance + width;
+                    if next_x <= max_advance {
+                        state.advance = next_x;
+                        state.slices.push(CommittedSlice::Edge {
+                            element,
+                            start: true,
+                            left,
+                            tag_index,
+                            bidi_level,
+                            width,
+                        });
+                        item_idx = item_idx.saturating_add(1);
+                        cluster_start = usize::MAX;
+                    } else if let Some(saved) = prev_boundary.take() {
+                        return Some(self.finalize_from_boundary(
+                            saved,
+                            state,
+                            &args,
+                            indent,
+                            remaining_room,
+                            BreakReason::Regular,
+                            &beside_floats,
+                            &below_floats,
+                        ));
+                    } else if let Some(saved) = emergency_boundary.take() {
+                        return Some(self.finalize_from_boundary(
+                            saved,
+                            state,
+                            &args,
+                            indent,
+                            remaining_room,
+                            BreakReason::Regular,
+                            &beside_floats,
+                            &below_floats,
+                        ));
+                    } else {
+                        state.advance = next_x;
+                        state.slices.push(CommittedSlice::Edge {
+                            element,
+                            start: true,
+                            left,
+                            tag_index,
+                            bidi_level,
+                            width,
+                        });
+                        item_idx = item_idx.saturating_add(1);
+                        cluster_start = usize::MAX;
+                    }
+                }
+                PreparedItem::CloseTag {
+                    element,
+                    left,
+                    tag_index,
+                    bidi_level,
+                    width,
+                } => {
+                    let next_x = state.advance + width;
+                    if next_x <= max_advance {
+                        state.advance = next_x;
+                        state.slices.push(CommittedSlice::Edge {
+                            element,
+                            start: false,
+                            left,
+                            tag_index,
+                            bidi_level,
+                            width,
+                        });
+                        item_idx = item_idx.saturating_add(1);
+                        cluster_start = usize::MAX;
+                    } else if let Some(saved) = prev_boundary.take() {
+                        return Some(self.finalize_from_boundary(
+                            saved,
+                            state,
+                            &args,
+                            indent,
+                            remaining_room,
+                            BreakReason::Regular,
+                            &beside_floats,
+                            &below_floats,
+                        ));
+                    } else if let Some(saved) = emergency_boundary.take() {
+                        return Some(self.finalize_from_boundary(
+                            saved,
+                            state,
+                            &args,
+                            indent,
+                            remaining_room,
+                            BreakReason::Regular,
+                            &beside_floats,
+                            &below_floats,
+                        ));
+                    } else {
+                        state.advance = next_x;
+                        state.slices.push(CommittedSlice::Edge {
+                            element,
+                            start: false,
+                            left,
+                            tag_index,
+                            bidi_level,
+                            width,
+                        });
+                        item_idx = item_idx.saturating_add(1);
+                        cluster_start = usize::MAX;
+                    }
+                }
+                PreparedItem::Atomic {
+                    atomic_index,
+                    tag_index,
+                    run_index,
+                    bidi_level,
+                    parent_style,
+                    vertical_align,
+                    width,
+                    height,
+                    baseline,
+                } => {
+                    let glued = std::mem::take(&mut state.glue_next);
+                    let run = &self.shaped.runs[run_index];
+                    let first_char = self.shaped.analysis.chars[run.char_range.start];
+                    let style = &self.span_styles[parent_style as usize];
+
+                    // Opportunities beside an atomic inline are its own.
+                    state.soft_hyphen = SoftHyphens::Break;
+                    state.soft_hyphen_style = None;
+
+                    let prev_w = state.prev_wrap;
+                    state.prev_wrap = style.wrap;
+                    let prev_bs = std::mem::take(&mut state.prev_was_break_space);
+
+                    let next_token = InlineBreakToken {
+                        item_index: item_idx,
+                        cluster_index: usize::MAX,
+                        is_after_forced_break: false,
+                        is_first_line: false,
+                        last_newline_style: None,
+                    };
+                    if (first_char.is_line_break_opportunity() || prev_bs) && prev_w {
+                        if state.advance != 0.0 && !glued {
+                            prev_boundary = Some(state.save(next_token, 0.0, None));
+                        }
+                    } else if style.overflow_wrap != OverflowWrap::Normal
+                        && prev_w
+                        && state.advance != 0.0
+                    {
+                        emergency_boundary = Some(state.save(next_token, 0.0, None));
+                    }
+
+                    let next_x = state.advance + width;
+                    if next_x > max_advance {
+                        if let Some(saved) = prev_boundary.take() {
+                            return Some(self.finalize_from_boundary(
+                                saved,
+                                state,
+                                &args,
+                                indent,
+                                remaining_room,
+                                BreakReason::Regular,
+                                &beside_floats,
+                                &below_floats,
+                            ));
+                        }
+                        if let Some(saved) = emergency_boundary.take() {
+                            return Some(self.finalize_from_boundary(
+                                saved,
+                                state,
+                                &args,
+                                indent,
+                                remaining_room,
+                                BreakReason::Regular,
+                                &beside_floats,
+                                &below_floats,
+                            ));
+                        }
+                    }
+
+                    state.advance = next_x;
+                    state
+                        .box_metrics
+                        .add_style(parent_style, &self.style_metrics);
+                    state.box_metrics.add_atomic(
+                        parent_style,
+                        vertical_align,
+                        height,
+                        baseline,
+                        &self.style_metrics,
+                    );
+                    state.slices.push(CommittedSlice::Atomic {
+                        atomic_index,
+                        tag_index,
+                        bidi_level,
+                        parent_style,
+                        vertical_align,
+                        width,
+                        height,
+                        baseline,
+                    });
+                    item_idx = item_idx.saturating_add(1);
+                    cluster_start = usize::MAX;
+                }
+                PreparedItem::Text {
+                    run_index,
+                    bidi_level,
+                } => {
+                    let run = &self.shaped.runs[run_index];
+                    let spacing = RunSpacing {
+                        letter_spacing: run.letter_spacing,
+                        word_spacing: run.word_spacing,
+                        extra_word_spacing: 0.0,
+                    };
+                    let start_ci = if cluster_start == usize::MAX {
+                        run.cluster_range.start
+                    } else {
+                        cluster_start.max(run.cluster_range.start)
+                    };
+
+                    for ci in start_ci..run.cluster_range.end {
+                        let cluster = &self.shaped.clusters[ci];
+                        let glued = std::mem::take(&mut state.glue_next);
+                        let first_char_idx = cluster.char_range.start as usize;
+                        let first_char = self.shaped.analysis.chars[first_char_idx];
+                        let style_idx = self.char_styles[first_char_idx];
+                        let style = &self.span_styles[style_idx as usize];
+
+                        let next_soft_hyphen = if cluster.is_soft_hyphen() {
+                            style.soft_hyphens
+                        } else {
+                            SoftHyphens::Break
+                        };
+                        let next_sh_style = cluster.is_soft_hyphen().then_some(style_idx);
+
+                        let prev_w = state.prev_wrap;
+                        state.prev_wrap = style.wrap;
+                        let prev_bs = std::mem::take(&mut state.prev_was_break_space);
+
+                        if cluster.is_mandatory_break() {
+                            state.append_text_cluster(
+                                run_index,
+                                ci,
+                                bidi_level,
+                                style_idx,
+                                &self.span_styles,
+                                &self.style_metrics,
+                                &self.run_metrics,
+                            );
+                            let (next_item, next_cluster) =
+                                if ci.saturating_add(1) < run.cluster_range.end {
+                                    (item_idx, ci.saturating_add(1))
+                                } else {
+                                    (item_idx.saturating_add(1), usize::MAX)
+                                };
+                            let end_token = InlineBreakToken {
+                                item_index: next_item,
+                                cluster_index: next_cluster,
+                                is_after_forced_break: true,
+                                is_first_line: false,
+                                last_newline_style: Some((run_index, style_idx)),
+                            };
+                            return Some(self.finalize_line(
+                                state,
+                                end_token,
+                                &args,
+                                indent,
+                                remaining_room,
+                                BreakReason::Explicit,
+                                0.0,
+                                None,
+                                Some((run_index, style.brush)),
+                                &beside_floats,
+                                &below_floats,
+                            ));
+                        }
+
+                        let resume_token = InlineBreakToken {
+                            item_index: item_idx,
+                            cluster_index: ci,
+                            is_after_forced_break: false,
+                            is_first_line: false,
+                            last_newline_style: None,
+                        };
+                        let is_opp = first_char.is_grapheme_start()
+                            && (first_char.is_line_break_opportunity() || prev_bs);
+                        if is_opp && prev_w && state.soft_hyphen != SoftHyphens::NoBreak {
+                            if state.advance != 0.0 && !glued {
+                                mark_opportunity_after_soft_hyphen(
+                                    &mut prev_boundary,
+                                    &mut state,
+                                    max_advance,
+                                    resume_token,
+                                );
+                            }
+                        } else if style.overflow_wrap != OverflowWrap::Normal
+                            && prev_w
+                            && state.advance != 0.0
+                            && first_char.is_grapheme_start()
+                        {
+                            emergency_boundary = Some(state.save(resume_token, 0.0, None));
+                        }
+
+                        let slice_str = &self.text[cluster.byte_range()];
+                        let is_ws_space = is_hangable_space(slice_str, cluster);
+                        if is_ws_space && style.break_spaces {
+                            state.prev_was_break_space = true;
+                        }
+
+                        let (advance, tab_unspaced) = if cluster.is_tab()
+                            && let Some(stops) = style.tab_stops
+                        {
+                            let position = args.line_x + indent + state.advance;
+                            let wanted = tab_advance(stops, spacing.letter_spacing, position);
+                            let delta = spacing.cluster_delta(cluster);
+                            (wanted, Some(wanted - delta))
+                        } else {
+                            (spacing.cluster_advance(cluster), None)
+                        };
+
+                        let next_x = state.advance + advance;
+                        let hangs = is_ws_space && style.wrap && !style.break_spaces;
+
+                        if next_x > max_advance && !hangs {
+                            if let Some(saved) = prev_boundary.take() {
+                                return Some(self.finalize_from_boundary(
+                                    saved,
+                                    state,
+                                    &args,
+                                    indent,
+                                    remaining_room,
+                                    BreakReason::Regular,
+                                    &beside_floats,
+                                    &below_floats,
+                                ));
+                            }
+                            if let Some(saved) = emergency_boundary.take() {
+                                return Some(self.finalize_from_boundary(
+                                    saved,
+                                    state,
+                                    &args,
+                                    indent,
+                                    remaining_room,
+                                    BreakReason::Regular,
+                                    &beside_floats,
+                                    &below_floats,
+                                ));
+                            }
+                        }
+
+                        state.advance = next_x;
+                        if let Some(unspaced) = tab_unspaced {
+                            state.tab_advances.push((ci, unspaced));
+                        }
+                        state.append_text_cluster(
+                            run_index,
+                            ci,
+                            bidi_level,
+                            style_idx,
+                            &self.span_styles,
+                            &self.style_metrics,
+                            &self.run_metrics,
+                        );
+                        state.soft_hyphen = next_soft_hyphen;
+                        state.soft_hyphen_style = next_sh_style;
+                    }
+
+                    item_idx = item_idx.saturating_add(1);
+                    cluster_start = usize::MAX;
+                    continue 'items;
+                }
+            }
+        }
+
+        let end_token = InlineBreakToken {
+            item_index: self.items.len(),
+            cluster_index: usize::MAX,
+            is_after_forced_break: false,
+            is_first_line: false,
+            last_newline_style: None,
+        };
+        Some(self.finalize_line(
+            state,
+            end_token,
+            &args,
+            indent,
+            remaining_room,
+            BreakReason::None,
+            0.0,
+            None,
+            None,
+            &beside_floats,
+            &below_floats,
+        ))
+    }
+
+    /// Whether there is a soft wrap opportunity right before the content
+    /// following the `OpenTag` at `item_idx`. Skips consecutive edges and
+    /// out-of-flow boxes; stops at floats (placed independently).
+    fn soft_wrap_opportunity_after(&self, item_idx: usize, prev_was_break_space: bool) -> bool {
+        for item in &self.items[item_idx.saturating_add(1)..] {
+            match *item {
+                PreparedItem::Text { run_index, .. } => {
+                    let run = &self.shaped.runs[run_index];
+                    return self
+                        .shaped
+                        .analysis
+                        .chars
+                        .get(run.char_range.start)
+                        .is_some_and(|first| {
+                            first.is_grapheme_start()
+                                && (first.is_line_break_opportunity() || prev_was_break_space)
+                        });
+                }
+                PreparedItem::Atomic { run_index, .. } => {
+                    let run = &self.shaped.runs[run_index];
+                    return run.char_range.start < self.shaped.analysis.chars.len()
+                        && (self.shaped.analysis.chars[run.char_range.start]
+                            .is_line_break_opportunity()
+                            || prev_was_break_space);
+                }
+                PreparedItem::OpenTag { .. }
+                | PreparedItem::CloseTag { .. }
+                | PreparedItem::OutOfFlow { .. } => {}
+                PreparedItem::Float { .. } => return false,
+            }
+        }
+        false
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "trial boundary finalization")]
+    fn finalize_from_boundary(
+        &self,
+        saved: SavedBoundary,
+        mut state: LineBuildState,
+        args: &LineArgs<'_>,
+        indent: f32,
+        remaining_room: f32,
+        reason: BreakReason,
+        beside_floats: &[(usize, usize)],
+        below_floats: &[(usize, usize)],
+    ) -> TrialLine {
+        state.restore(&saved);
+        self.finalize_line(
+            state,
+            saved.next_token,
+            args,
+            indent,
+            remaining_room,
+            reason,
+            saved.hyphen_advance,
+            saved.soft_hyphen_style,
+            None,
+            beside_floats,
+            below_floats,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "line metrics finalization")]
+    fn finalize_line(
+        &self,
+        state: LineBuildState,
+        end_token: InlineBreakToken,
+        args: &LineArgs<'_>,
+        indent: f32,
+        remaining_room: f32,
+        break_reason: BreakReason,
+        hyphen_advance: f32,
+        soft_hyphen_style: Option<u32>,
+        break_run: Option<(usize, u32)>,
+        beside_floats: &[(usize, usize)],
+        below_floats: &[(usize, usize)],
+    ) -> TrialLine {
+        let total_advance = state.advance + hyphen_advance;
+
+        // Compute hanging whitespace on logical items before visual reordering.
+        let overflow = match break_reason {
+            BreakReason::Regular => f32::INFINITY,
+            BreakReason::Explicit | BreakReason::None => {
+                if let Some(room) = args.room {
+                    (total_advance - (room + BREAK_TOLERANCE - indent)).max(0.0)
+                } else {
+                    0.0
+                }
+            }
+        };
+        let hanging_advance = self.compute_hanging_advance(&state, overflow);
+
+        let text_range = self.slices_text_range(&state.slices);
+        let invisible = !state.box_metrics.has_content && !state.slices.is_empty();
+
+        let (line_height, baseline, top, bottom, subtree_offsets) =
+            state
+                .box_metrics
+                .finish(args.line_y, invisible, &self.style_metrics);
+
+        let inline_max_coord = match args.room {
+            Some(room) => args.line_x + room,
+            None => f32::MAX,
+        };
+
+        let metrics = LineMetrics {
+            line_height,
+            baseline,
+            offset: 0.0,
+            indent,
+            advance: total_advance,
+            hanging_advance,
+            hyphen_advance,
+            inline_min_coord: args.line_x,
+            inline_max_coord,
+            block_min_coord: top,
+            block_max_coord: bottom,
+        };
+
+        let is_on_line = |item_idx: usize| item_idx < end_token.item_index;
+        let beside = beside_floats
+            .iter()
+            .map(|&(float_idx, f_item)| (float_idx, is_on_line(f_item)))
+            .collect();
+        let below = below_floats
+            .iter()
+            .map(|&(float_idx, f_item)| (float_idx, is_on_line(f_item)))
+            .collect();
+
+        TrialLine {
+            end_token,
+            height: line_height,
+            line_y_end: args.line_y + f64::from(line_height),
+            content_advance: total_advance - hanging_advance,
+            remaining_room,
+            beside_floats: beside,
+            below_floats: below,
+            tab_overrides: state.tab_advances,
+            committed: CommittedLine {
+                metrics,
+                break_reason,
+                text_range,
+                slices: state.slices,
+                subtree_offsets,
+                break_run,
+                soft_hyphen_style,
+            },
+        }
+    }
+
+    fn trailing_empty_line(
+        &self,
+        start: InlineBreakToken,
+        args: &LineArgs<'_>,
+        indent: f32,
+    ) -> TrialLine {
+        let mut box_metrics = LineBoxMetrics::new(&self.style_metrics);
+        if let Some((run_index, style_idx)) = start.last_newline_style {
+            box_metrics.add_text_style(
+                run_index,
+                style_idx,
+                &self.span_styles,
+                &self.style_metrics,
+                &self.run_metrics,
+            );
+        }
+        let (line_height, baseline, top, bottom, subtree_offsets) =
+            box_metrics.finish(args.line_y, false, &self.style_metrics);
+        let inline_max_coord = match args.room {
+            Some(room) => args.line_x + room,
+            None => f32::MAX,
+        };
+        let end_token = InlineBreakToken {
+            item_index: self.items.len(),
+            cluster_index: usize::MAX,
+            is_after_forced_break: false,
+            is_first_line: false,
+            last_newline_style: None,
+        };
+        TrialLine {
+            end_token,
+            height: line_height,
+            line_y_end: args.line_y + f64::from(line_height),
+            content_advance: 0.0,
+            remaining_room: args.room.unwrap_or(f32::MAX),
+            beside_floats: Vec::new(),
+            below_floats: Vec::new(),
+            tab_overrides: Vec::new(),
+            committed: CommittedLine {
+                metrics: LineMetrics {
+                    line_height,
+                    baseline,
+                    offset: 0.0,
+                    indent,
+                    advance: 0.0,
+                    hanging_advance: 0.0,
+                    hyphen_advance: 0.0,
+                    inline_min_coord: args.line_x,
+                    inline_max_coord,
+                    block_min_coord: top,
+                    block_max_coord: bottom,
+                },
+                break_reason: BreakReason::None,
+                text_range: self.text.len()..self.text.len(),
+                slices: Vec::new(),
+                subtree_offsets,
+                break_run: None,
+                soft_hyphen_style: None,
+            },
+        }
+    }
+
+    /// Computes trailing hanging whitespace advance across logical slices of a
+    /// line (CSS Text 3/4 §4.3.2 & §9.2).
+    fn compute_hanging_advance(&self, state: &LineBuildState, overflow: f32) -> f32 {
+        let mut hanging = 0.0_f32;
+        'slices: for slice in state.slices.iter().rev() {
+            match slice {
+                CommittedSlice::OutOfFlow { .. } | CommittedSlice::Float { .. } => {}
+                CommittedSlice::Edge { .. } | CommittedSlice::Atomic { .. } => break,
+                CommittedSlice::Text {
+                    run_index,
+                    cluster_range,
+                    bidi_level,
+                } => {
+                    if *bidi_level != self.base_level {
+                        break;
+                    }
+                    let run = &self.shaped.runs[*run_index];
+                    let spacing = RunSpacing {
+                        letter_spacing: run.letter_spacing,
+                        word_spacing: run.word_spacing,
+                        extra_word_spacing: 0.0,
+                    };
+                    for ci in cluster_range.clone().rev() {
+                        let cluster = &self.shaped.clusters[ci];
+                        if cluster.is_mandatory_break() {
+                            continue;
+                        }
+                        let text_slice = &self.text[cluster.byte_range()];
+                        let style = &self.span_styles
+                            [self.char_styles[cluster.char_range.start as usize] as usize];
+                        if is_hangable_space(text_slice, cluster)
+                            && style.wrap
+                            && !style.break_spaces
+                        {
+                            let adv = if let Some(&(_, unspaced)) =
+                                state.tab_advances.iter().rev().find(|&&(idx, _)| idx == ci)
+                            {
+                                unspaced + spacing.cluster_delta(cluster)
+                            } else {
+                                spacing.cluster_advance(cluster)
+                            };
+                            hanging += adv;
+                        } else {
+                            break 'slices;
+                        }
+                    }
+                }
+            }
+        }
+        hanging.min(overflow)
+    }
+
+    fn slices_text_range(&self, slices: &[CommittedSlice]) -> Range<usize> {
+        let mut start = usize::MAX;
+        let mut end = 0;
+        for slice in slices {
+            if let CommittedSlice::Text { cluster_range, .. } = slice
+                && !cluster_range.is_empty()
+            {
+                let first = &self.shaped.clusters[cluster_range.start];
+                let last = &self.shaped.clusters[cluster_range.end.saturating_sub(1)];
+                start = start.min(first.byte_range().start);
+                end = end.max(last.byte_range().end);
+            }
+        }
+        if start == usize::MAX {
+            self.text.len()..self.text.len()
+        } else {
+            start..end
+        }
+    }
+
+    /// Reorders a committed line's logical slices into visual left-to-right
+    /// order (UAX #9 L2) and materializes positioned [`LaidOutItem`]s.
+    fn materialize_line(&self, mut line: CommittedLine) -> LaidOutLine {
+        // UAX #9 L2 visual reordering when multiple bidi levels or RTL items
+        // are present.
+        if line.slices.len() > 1 {
+            let needs_reorder = line.slices.iter().any(|s| s.bidi_level() != 0);
+            if needs_reorder {
+                let levels: Vec<u8> = line.slices.iter().map(CommittedSlice::bidi_level).collect();
+                let order = reorder_visual(&levels);
+                let old = std::mem::take(&mut line.slices);
+                let mut slots: Vec<Option<CommittedSlice>> = old.into_iter().map(Some).collect();
+                line.slices = order
+                    .into_iter()
+                    .filter_map(|idx| slots[idx].take())
+                    .collect();
+            }
+        }
+
+        let style_baseline = |style_index: u32| -> f32 {
+            let Some(m) = self.style_metrics.get(style_index as usize) else {
+                return line.metrics.baseline;
+            };
+            let subtree_offset = line
+                .subtree_offsets
+                .iter()
+                .find(|&&(root, _)| root == m.aligned_subtree_root)
+                .map_or(0.0, |&(_, off)| off);
+            line.metrics.baseline - subtree_offset - m.baseline_offset
+        };
+
+        let soft_hyphen_break = line.soft_hyphen_style.map(|style_idx| {
+            let brush = self.span_styles[style_idx as usize].brush;
+            (brush, style_baseline(style_idx))
+        });
+
+        let line_origin_x = line.metrics.inline_min_coord + line.metrics.offset;
+        let mut cursor_x = 0.0_f32;
+        let mut items = Vec::with_capacity(line.slices.len());
+
+        for slice in line.slices {
+            match slice {
+                CommittedSlice::Edge {
+                    element,
+                    start,
+                    left,
+                    tag_index,
+                    width,
+                    ..
+                } => {
+                    let x = line_origin_x + cursor_x;
+                    cursor_x += width;
+                    items.push(LaidOutItem::Edge {
+                        element,
+                        start,
+                        left,
+                        tag_index,
+                        x,
+                    });
+                }
+                CommittedSlice::OutOfFlow {
+                    index, tag_index, ..
+                } => {
+                    items.push(LaidOutItem::OutOfFlow {
+                        index,
+                        tag_index,
+                        x: line_origin_x + cursor_x,
+                    });
+                }
+                CommittedSlice::Float { .. } => {
+                    items.push(LaidOutItem::Float);
+                }
+                CommittedSlice::Atomic {
+                    atomic_index,
+                    tag_index,
+                    parent_style,
+                    vertical_align,
+                    width,
+                    height,
+                    baseline,
+                    ..
+                } => {
+                    let x = line_origin_x + cursor_x;
+                    cursor_x += width;
+                    let y = atomic_top(
+                        &line.metrics,
+                        &line.subtree_offsets,
+                        parent_style,
+                        vertical_align,
+                        height,
+                        baseline,
+                        &self.style_metrics,
+                    );
+                    items.push(LaidOutItem::Atomic {
+                        atomic_index,
+                        tag_index,
+                        x,
+                        y,
+                        width,
+                    });
+                }
+                CommittedSlice::Text {
+                    run_index,
+                    cluster_range,
+                    bidi_level,
+                } => {
+                    let run = &self.shaped.runs[run_index];
+                    let is_rtl = bidi_level & 1 == 1;
+                    let spacing = RunSpacing {
+                        letter_spacing: run.letter_spacing,
+                        word_spacing: run.word_spacing,
+                        extra_word_spacing: 0.0,
+                    };
+
+                    // Split clusters in visual order by `style_index`. Zero-glyph
+                    // clusters of the same style (e.g. a preserved `\n` at line
+                    // end or an unbroken soft hyphen) stay attached to their
+                    // run's cluster range for DOM offset mapping, while runs
+                    // with no glyphs at all (e.g. `<br>`) are not emitted.
+                    let mut cur: Option<(u32, usize, usize, f32, bool)> = None;
+                    let flush = |cur: Option<(u32, usize, usize, f32, bool)>,
+                                 cursor_x: &mut f32,
+                                 items: &mut Vec<LaidOutItem>| {
+                        let Some((style_idx, c_start, c_end, adv, has_glyphs)) = cur else {
+                            return;
+                        };
+                        if !has_glyphs {
+                            return;
+                        }
+                        let offset = line_origin_x + *cursor_x;
+                        *cursor_x += adv;
+                        items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
+                            span: GlyphSpan {
+                                run_index,
+                                cluster_range: c_start..c_end,
+                                is_rtl,
+                                spacing,
+                            },
+                            brush: self.span_styles[style_idx as usize].brush,
+                            offset,
+                            advance: adv,
+                            baseline: style_baseline(style_idx),
+                        }));
+                    };
+
+                    let mut visit = |ci: usize| {
+                        let cluster = &self.shaped.clusters[ci];
+                        let glyph_nonempty = !cluster.glyph_indices().is_empty();
+                        let style_idx = self.char_styles[cluster.char_range.start as usize];
+                        let adv = if glyph_nonempty {
+                            spacing.cluster_advance(cluster)
+                        } else {
+                            0.0
+                        };
+                        match &mut cur {
+                            Some((cur_style, c_start, c_end, cur_adv, has_glyphs))
+                                if *cur_style == style_idx =>
+                            {
+                                *c_start = (*c_start).min(ci);
+                                *c_end = (*c_end).max(ci.saturating_add(1));
+                                *cur_adv += adv;
+                                *has_glyphs |= glyph_nonempty;
+                            }
+                            _ => {
+                                let prev = cur.replace((
+                                    style_idx,
+                                    ci,
+                                    ci.saturating_add(1),
+                                    adv,
+                                    glyph_nonempty,
+                                ));
+                                flush(prev, &mut cursor_x, &mut items);
+                            }
+                        }
+                    };
+
+                    if is_rtl {
+                        for ci in cluster_range.rev() {
+                            visit(ci);
+                        }
+                    } else {
+                        for ci in cluster_range {
+                            visit(ci);
+                        }
+                    }
+                    flush(cur, &mut cursor_x, &mut items);
+                }
+            }
+        }
+
+        LaidOutLine {
+            metrics: line.metrics,
+            break_reason: line.break_reason,
+            text_range: line.text_range,
+            items,
+            break_run: line.break_run,
+            soft_hyphen_break,
+        }
+    }
+}
+
+/// Computes `line.metrics.offset` according to `text_align` and paragraph
+/// direction (CSS Text 3 `text-align`).
+fn align_line(line: &mut CommittedLine, is_rtl: bool, text_align: TextAlign) {
+    let indent = line.metrics.indent;
+    if is_rtl {
+        line.metrics.offset = -line.metrics.hanging_advance + line.metrics.hyphen_advance;
+    } else {
+        line.metrics.offset = indent;
+    }
+
+    let line_width = line.metrics.inline_max_coord - line.metrics.inline_min_coord;
+    let free_space = line_width - indent - line.metrics.advance + line.metrics.hanging_advance;
+    if free_space <= 0.0 {
+        if is_rtl {
+            line.metrics.offset += free_space;
+        }
+        return;
+    }
+
+    match (text_align, is_rtl) {
+        (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => {}
+        (TextAlign::Right, _) | (TextAlign::Start, true) | (TextAlign::End, false) => {
+            line.metrics.offset += free_space;
+        }
+        (TextAlign::Center, _) => {
+            line.metrics.offset += free_space * 0.5;
+        }
+    }
+}
+
+/// Block-axis top coordinate of an atomic inline on a finalized line.
+fn atomic_top(
+    metrics: &LineMetrics,
+    subtree_offsets: &[(u32, f32)],
+    parent_style: u32,
+    vertical_align: VerticalAlign,
+    height: f32,
+    baseline: Option<f32>,
+    style_metrics: &[StyleMetrics],
+) -> f32 {
+    match vertical_align {
+        VerticalAlign::Top => metrics.block_min_coord,
+        VerticalAlign::Bottom => metrics.block_max_coord - height,
+        _ => {
+            let parent = style_metrics
+                .get(parent_style as usize)
+                .copied()
+                .unwrap_or_default();
+            let ascent = baseline.unwrap_or(height);
+            let descent = height - ascent;
+            let shift = shift_from_parent(vertical_align, ascent, descent, &parent);
+            let baseline_offset = (parent.exact_baseline_offset + shift).round();
+            let subtree_offset = subtree_offsets
+                .iter()
+                .find(|&&(root, _)| root == parent.aligned_subtree_root)
+                .map_or(0.0, |&(_, off)| off);
+            metrics.baseline - subtree_offset - baseline_offset - ascent
+        }
+    }
+}
+
+/// Whether `cluster` is hangable space/tab/ideographic-space (CSS Text 4
+/// §4.3.2; U+00A0 NBSP never hangs).
+#[inline]
+fn is_hangable_space(slice: &str, cluster: &ShapedCluster) -> bool {
+    cluster.is_tab() || slice == " " || slice == "\u{3000}"
+}
+
+/// Records a soft wrap opportunity respecting a preceding soft hyphen's style.
+fn mark_opportunity_after_soft_hyphen(
+    prev_boundary: &mut Option<SavedBoundary>,
+    state: &mut LineBuildState,
+    max_advance: f32,
+    next_token: InlineBreakToken,
+) {
+    match state.soft_hyphen {
+        SoftHyphens::Break => {
+            *prev_boundary = Some(state.save(next_token, 0.0, None));
+        }
+        SoftHyphens::NoBreak => {}
+        SoftHyphens::Hyphen(advance) => {
+            if state.advance + advance <= max_advance || prev_boundary.is_none() {
+                let sh_style = state.soft_hyphen_style;
+                *prev_boundary = Some(state.save(next_token, advance, sh_style));
+            }
+        }
+    }
+}
+
+/// Vertical extents above (`over`) and below (`under`) a baseline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Extents {
+    over: f32,
+    under: f32,
+}
+
+impl Default for Extents {
+    fn default() -> Self {
+        Self {
+            over: f32::NEG_INFINITY,
+            under: f32::NEG_INFINITY,
+        }
+    }
+}
+
+impl Extents {
+    fn or_zero(self) -> Self {
+        if self.over == f32::NEG_INFINITY && self.under == f32::NEG_INFINITY {
+            Self {
+                over: 0.0,
+                under: 0.0,
+            }
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, baseline_offset: f32, over: f32, under: f32) {
+        self.over = self.over.max(baseline_offset + over);
+        self.under = self.under.max(under - baseline_offset);
+    }
+
+    fn height(self) -> f32 {
+        let e = self.or_zero();
+        e.over + e.under
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SubtreeExtents {
+    root: u32,
+    line_box: Extents,
+}
+
+impl SubtreeExtents {
+    fn new(root: u32) -> Self {
+        Self {
+            root,
+            line_box: Extents::default(),
+        }
+    }
+}
+
+/// Append-only history of non-root (`vertical-align: top | bottom`) aligned
+/// subtrees so saving/restoring a break opportunity is O(1).
+#[derive(Default)]
+struct SubtreeHistory {
+    entries: Vec<SubtreeExtents>,
+    frozen_count: usize,
+}
+
+impl SubtreeHistory {
+    fn grow(&mut self, root: u32, baseline_offset: f32, over: f32, under: f32) -> SubtreeExtents {
+        let index = self.entries.iter().rposition(|s| s.root == root);
+        let old = index.map(|i| self.entries[i]);
+        let mut new = old.unwrap_or_else(|| SubtreeExtents::new(root));
+        new.line_box.add(baseline_offset, over, under);
+        if old != Some(new) {
+            match index {
+                Some(i) if i >= self.frozen_count => self.entries[i] = new,
+                _ => self.entries.push(new),
+            }
+        }
+        new
+    }
+
+    fn save(&mut self) -> usize {
+        self.frozen_count = self.entries.len();
+        self.frozen_count
+    }
+
+    fn restore(&mut self, len: usize) {
+        self.entries.truncate(len);
+        self.frozen_count = len;
+    }
+
+    fn current(&self) -> Vec<SubtreeExtents> {
+        let mut out = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if out.iter().all(|s: &SubtreeExtents| s.root != entry.root) {
+                out.push(*entry);
+            }
+        }
+        out
+    }
+}
+
+/// Snapshot of [`LineBoxMetrics`] saved at a line-breaking opportunity.
+#[derive(Clone, Copy)]
+struct BoxMetricsSave {
+    root: Extents,
+    non_root_height: f32,
+    line_relative_top_height: f32,
+    line_relative_bottom_height: f32,
+    has_content: bool,
+    contributed_len: usize,
+    subtrees_len: usize,
+}
+
+/// Running vertical metrics of a line under construction (CSS 2 §10.8.1).
+struct LineBoxMetrics {
+    root: Extents,
+    non_root_height: f32,
+    line_relative_top_height: f32,
+    line_relative_bottom_height: f32,
+    has_content: bool,
+    last_text: (usize, u32),
+    contributed: Vec<u32>,
+    subtrees: SubtreeHistory,
+}
+
+impl LineBoxMetrics {
+    /// Initializes a line containing the root span box (the strut).
+    fn new(style_metrics: &[StyleMetrics]) -> Self {
+        let mut this = Self {
+            root: Extents::default(),
+            non_root_height: 0.0,
+            line_relative_top_height: 0.0,
+            line_relative_bottom_height: 0.0,
+            has_content: false,
+            last_text: (usize::MAX, 0),
+            contributed: Vec::new(),
+            subtrees: SubtreeHistory::default(),
+        };
+        if !style_metrics.is_empty() {
+            this.add_style(0, style_metrics);
+        }
+        this
+    }
+
+    fn save(&mut self) -> BoxMetricsSave {
+        BoxMetricsSave {
+            root: self.root,
+            non_root_height: self.non_root_height,
+            line_relative_top_height: self.line_relative_top_height,
+            line_relative_bottom_height: self.line_relative_bottom_height,
+            has_content: self.has_content,
+            contributed_len: self.contributed.len(),
+            subtrees_len: self.subtrees.save(),
+        }
+    }
+
+    fn restore(&mut self, save: BoxMetricsSave) {
+        self.root = save.root;
+        self.non_root_height = save.non_root_height;
+        self.line_relative_top_height = save.line_relative_top_height;
+        self.line_relative_bottom_height = save.line_relative_bottom_height;
+        self.has_content = save.has_content;
+        self.last_text = (usize::MAX, 0);
+        self.contributed.truncate(save.contributed_len);
+        self.subtrees.restore(save.subtrees_len);
+    }
+
+    fn add_box(&mut self, aligned_subtree_root: u32, baseline_offset: f32, over: f32, under: f32) {
+        if aligned_subtree_root == 0 {
+            self.root.add(baseline_offset, over, under);
+        } else {
+            let sub = self
+                .subtrees
+                .grow(aligned_subtree_root, baseline_offset, over, under);
+            self.non_root_height = self.non_root_height.max(sub.line_box.height());
+        }
+    }
+
+    fn add_style(&mut self, style_index: u32, style_metrics: &[StyleMetrics]) {
+        let mut index = style_index;
+        while !self.contributed.contains(&index) {
+            self.contributed.push(index);
+            let Some(m) = style_metrics.get(index as usize) else {
+                return;
+            };
+            self.add_box(m.aligned_subtree_root, m.baseline_offset, m.over, m.under);
+            if index == 0 {
+                return;
+            }
+            index = m.parent;
+        }
+    }
+
+    fn add_text_style(
+        &mut self,
+        run_index: usize,
+        style_index: u32,
+        span_styles: &[SpanStyle],
+        style_metrics: &[StyleMetrics],
+        run_metrics: &[ScaledMetrics],
+    ) {
+        self.has_content = true;
+        if self.last_text == (run_index, style_index) {
+            return;
+        }
+        self.last_text = (run_index, style_index);
+        self.add_style(style_index, style_metrics);
+        // Under `line-height: normal`, a fallback font taller than the first
+        // available font also contributes its own metrics to the aligned subtree.
+        if let Some(span) = span_styles.get(style_index as usize)
+            && matches!(span.line_height, LineHeightSpec::Normal)
+            && let Some(rm) = run_metrics.get(run_index)
+        {
+            let lh = span.line_height.resolve(rm);
+            let bm = BoxMetrics::from_font(rm, lh);
+            let (baseline_offset, aligned_subtree_root) = style_metrics
+                .get(style_index as usize)
+                .map_or((0.0, 0), |m| (m.baseline_offset, m.aligned_subtree_root));
+            self.add_box(aligned_subtree_root, baseline_offset, bm.over, bm.under);
+        }
+    }
+
+    fn add_atomic(
+        &mut self,
+        parent_style: u32,
+        vertical_align: VerticalAlign,
+        height: f32,
+        baseline: Option<f32>,
+        style_metrics: &[StyleMetrics],
+    ) {
+        self.has_content = true;
+        match vertical_align {
+            VerticalAlign::Top => {
+                self.line_relative_top_height = self.line_relative_top_height.max(height);
+            }
+            VerticalAlign::Bottom => {
+                self.line_relative_bottom_height = self.line_relative_bottom_height.max(height);
+            }
+            _ => {
+                let parent = style_metrics
+                    .get(parent_style as usize)
+                    .copied()
+                    .unwrap_or_default();
+                let ascent = baseline.unwrap_or(height);
+                let descent = height - ascent;
+                let shift = shift_from_parent(vertical_align, ascent, descent, &parent);
+                let baseline_offset = (parent.exact_baseline_offset + shift).round();
+                self.add_box(
+                    parent.aligned_subtree_root,
+                    baseline_offset,
+                    ascent,
+                    descent,
+                );
+            }
+        }
+    }
+
+    /// Positions independent aligned subtrees against each other and returns
+    /// `(line_height, baseline, block_min_coord, block_max_coord, subtree_offsets)`.
+    fn finish(
+        &self,
+        line_y: f64,
+        invisible: bool,
+        style_metrics: &[StyleMetrics],
+    ) -> (f32, f32, f32, f32, Vec<(u32, f32)>) {
+        let mut extents = if invisible {
+            Extents::default().or_zero()
+        } else {
+            self.root.or_zero()
+        };
+
+        let subtrees = self.subtrees.current();
+        let mut top_height = self.line_relative_top_height;
+        let mut bottom_height = self.line_relative_bottom_height;
+        if !invisible {
+            for sub in &subtrees {
+                let h = sub.line_box.height();
+                match style_metrics
+                    .get(sub.root as usize)
+                    .map(|m| m.vertical_align)
+                {
+                    Some(VerticalAlign::Bottom) => bottom_height = bottom_height.max(h),
+                    _ => top_height = top_height.max(h),
+                }
+            }
+            let root_height = extents.over + extents.under;
+            if top_height > root_height {
+                extents.under += top_height - root_height;
+            }
+            let root_height = extents.over + extents.under;
+            if bottom_height > root_height {
+                extents.over += bottom_height - root_height;
+            }
+        }
+
+        let mut offsets = Vec::new();
+        for sub in &subtrees {
+            let sub_ext = sub.line_box.or_zero();
+            let offset = match style_metrics
+                .get(sub.root as usize)
+                .map(|m| m.vertical_align)
+            {
+                Some(VerticalAlign::Bottom) => sub_ext.under - extents.under,
+                _ => extents.over - sub_ext.over,
+            }
+            .round();
+            offsets.push((sub.root, offset));
+        }
+
+        let line_height = if invisible {
+            0.0
+        } else {
+            extents.over + extents.under
+        };
+        let top = base::numerics::f32_from_f64(line_y.round());
+        let baseline = top + extents.over;
+        let bottom = (baseline + extents.under).round();
+        (line_height, baseline, top, bottom, offsets)
+    }
+}
+
+/// Running state of the line currently being broken by [`InlineLayout::try_line`].
+struct LineBuildState {
+    advance: f32,
+    prev_wrap: bool,
+    prev_was_break_space: bool,
+    glue_next: bool,
+    soft_hyphen: SoftHyphens,
+    soft_hyphen_style: Option<u32>,
+    slices: Vec<CommittedSlice>,
+    tab_advances: Vec<(usize, f32)>,
+    box_metrics: LineBoxMetrics,
+}
+
+#[derive(Clone, Copy)]
+struct SavedBoundary {
+    next_token: InlineBreakToken,
+    advance: f32,
+    hyphen_advance: f32,
+    soft_hyphen_style: Option<u32>,
+    slices_len: usize,
+    last_slice_cluster_end: Option<usize>,
+    tab_advances_len: usize,
+    box_metrics: BoxMetricsSave,
+}
+
+impl LineBuildState {
+    fn new(style_metrics: &[StyleMetrics]) -> Self {
+        Self {
+            advance: 0.0,
+            prev_wrap: true,
+            prev_was_break_space: false,
+            glue_next: false,
+            soft_hyphen: SoftHyphens::Break,
+            soft_hyphen_style: None,
+            slices: Vec::new(),
+            tab_advances: Vec::new(),
+            box_metrics: LineBoxMetrics::new(style_metrics),
+        }
+    }
+
+    fn save(
+        &mut self,
+        next_token: InlineBreakToken,
+        hyphen_advance: f32,
+        soft_hyphen_style: Option<u32>,
+    ) -> SavedBoundary {
+        let last_slice_cluster_end = match self.slices.last() {
+            Some(CommittedSlice::Text { cluster_range, .. }) => Some(cluster_range.end),
+            _ => None,
+        };
+        SavedBoundary {
+            next_token,
+            advance: self.advance,
+            hyphen_advance,
+            soft_hyphen_style,
+            slices_len: self.slices.len(),
+            last_slice_cluster_end,
+            tab_advances_len: self.tab_advances.len(),
+            box_metrics: self.box_metrics.save(),
+        }
+    }
+
+    fn restore(&mut self, saved: &SavedBoundary) {
+        self.advance = saved.advance;
+        self.slices.truncate(saved.slices_len);
+        if let Some(end) = saved.last_slice_cluster_end
+            && let Some(CommittedSlice::Text { cluster_range, .. }) = self.slices.last_mut()
+        {
+            cluster_range.end = end;
+        }
+        self.tab_advances.truncate(saved.tab_advances_len);
+        self.box_metrics.restore(saved.box_metrics);
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "cluster append state")]
+    fn append_text_cluster(
+        &mut self,
+        run_index: usize,
+        cluster_index: usize,
+        bidi_level: u8,
+        style_index: u32,
+        span_styles: &[SpanStyle],
+        style_metrics: &[StyleMetrics],
+        run_metrics: &[ScaledMetrics],
+    ) {
+        self.box_metrics.add_text_style(
+            run_index,
+            style_index,
+            span_styles,
+            style_metrics,
+            run_metrics,
+        );
+        if let Some(CommittedSlice::Text {
+            run_index: last_run,
+            cluster_range,
+            ..
+        }) = self.slices.last_mut()
+            && *last_run == run_index
+            && cluster_range.end == cluster_index
+        {
+            cluster_range.end = cluster_index.saturating_add(1);
+        } else {
+            self.slices.push(CommittedSlice::Text {
+                run_index,
+                cluster_range: cluster_index..cluster_index.saturating_add(1),
+                bidi_level,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use text::{
+        AnalysisOptions, BaseDirection, FontFamily, LineBreakRule, ShapeContext, ShapeInput,
+        ShapeStyle,
+    };
+
+    use super::*;
+
+    fn test_span(font_size: f32) -> SpanStyle {
+        SpanStyle {
+            parent: 0,
+            font_size,
+            line_height: LineHeightSpec::Normal,
+            vertical_align: VerticalAlign::Baseline,
+            wrap: true,
+            break_spaces: false,
+            overflow_wrap: OverflowWrap::Normal,
+            tab_stops: None,
+            soft_hyphens: SoftHyphens::Break,
+            brush: 0,
+        }
+    }
+
+    fn build_ahem_layout(
+        text: &str,
+        font_size: f32,
+        span_style: SpanStyle,
+        line_break: LineBreakRule,
+        base_direction: BaseDirection,
+        line_after_final_break: bool,
+    ) -> InlineLayout {
+        let mut fonts = FontContext::new_test_fonts();
+        let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+        let mut shaper = ShapeContext::new();
+        let shape_style = ShapeStyle::new(&ahem, font_size);
+        let shaped = shaper.shape(
+            &mut fonts,
+            &ShapeInput::single(
+                text,
+                &shape_style,
+                AnalysisOptions {
+                    base_direction,
+                    line_break,
+                    word_boundaries: false,
+                },
+            ),
+        );
+        let items: Vec<PreparedItem> = shaped
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(run_index, run)| PreparedItem::Text {
+                run_index,
+                bidi_level: run.bidi_level,
+            })
+            .collect();
+        let char_styles = vec![0; shaped.analysis.chars.len()];
+        let spec = SpanFontSpec {
+            families: &ahem,
+            attrs: Attributes::default(),
+            variations: &[],
+        };
+        InlineLayout::new(
+            &mut fonts,
+            text.to_owned(),
+            shaped,
+            vec![span_style],
+            &[spec],
+            char_styles,
+            items,
+            line_after_final_break,
+        )
+    }
+
+    fn break_all(layout: &mut InlineLayout, room: Option<f32>, indent: f32, align: TextAlign) {
+        layout.begin_breaking();
+        let mut token = InlineBreakToken::start();
+        let mut line_y = 0.0_f64;
+        while let Some(trial) = layout.try_line(
+            token,
+            LineArgs {
+                line_x: 0.0,
+                line_y,
+                room,
+                indent,
+                floats: None,
+            },
+        ) {
+            token = trial.end_token;
+            line_y = trial.line_y_end;
+            layout.commit_line(trial);
+        }
+        layout.finish_breaking(room.is_none(), align);
+    }
+
+    #[test]
+    fn tab_advance_snaps_to_stops_and_enforces_min_advance() {
+        // Non-positive interval returns letter_spacing directly.
+        let zero = TabStops {
+            interval: 0.0,
+            min_advance: 5.0,
+        };
+        assert_eq!(tab_advance(zero, 3.0, 12.0), 3.0);
+
+        let stops = TabStops {
+            interval: 40.0,
+            min_advance: 10.0,
+        };
+        // At x = 0: full interval (40).
+        assert!((tab_advance(stops, 0.0, 0.0) - 40.0).abs() < 1e-3);
+        // At x = 15: 25px to next stop (>= 10px min_advance).
+        assert!((tab_advance(stops, 0.0, 15.0) - 25.0).abs() < 1e-3);
+        // At x = 35: only 5px to 40 (< 10px min_advance) -> jumps to 80 (45px).
+        assert!((tab_advance(stops, 0.0, 35.0) - 45.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn box_metrics_and_vertical_align_shifts_match_formulas() {
+        let font = ScaledMetrics {
+            ascent: 16.0,
+            descent: 4.0,
+            leading: 2.0,
+            x_height: Some(10.0),
+            ..ScaledMetrics::default()
+        };
+        assert_eq!(LineHeightSpec::Normal.resolve(&font), 22.0);
+        assert_eq!(LineHeightSpec::Absolute(25.0).resolve(&font), 25.0);
+
+        // Odd leading (5px): floor(2.5) = 2 above, 3 below.
+        let bm = BoxMetrics::from_font(&font, 25.0);
+        assert_eq!((bm.over, bm.under), (18.0, 7.0));
+
+        let parent = StyleMetrics {
+            ascent: 16.0,
+            descent: 4.0,
+            x_height: 10.0,
+            over: 18.0,
+            under: 7.0,
+            font_size: 20.0,
+            ..StyleMetrics::default()
+        };
+        assert_eq!(
+            shift_from_parent(VerticalAlign::Baseline, 8.0, 2.0, &parent),
+            0.0
+        );
+        assert!((shift_from_parent(VerticalAlign::Sub, 8.0, 2.0, &parent) + 4.0).abs() < 1e-3);
+        assert!(
+            (shift_from_parent(VerticalAlign::Super, 8.0, 2.0, &parent) - 20.0 / 3.0).abs() < 1e-3
+        );
+        assert_eq!(
+            shift_from_parent(VerticalAlign::TextTop, 8.0, 2.0, &parent),
+            8.0
+        );
+        assert_eq!(
+            shift_from_parent(VerticalAlign::TextBottom, 8.0, 2.0, &parent),
+            -2.0
+        );
+        assert_eq!(
+            shift_from_parent(VerticalAlign::Middle, 8.0, 2.0, &parent),
+            2.0
+        );
+        assert_eq!(
+            shift_from_parent(VerticalAlign::Length(7.5), 8.0, 2.0, &parent),
+            7.5
+        );
+    }
+
+    #[test]
+    fn inline_break_token_rewinds_purely_without_mutating_layout() {
+        // Ahem 10px: "hello" (50) + " " (10) + "world" (50) + " " (10) + "foo" (30).
+        let mut layout = build_ahem_layout(
+            "hello world foo",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        let start = InlineBreakToken::start();
+
+        // Trial 1 at narrow width 60px breaks after "hello ".
+        let narrow = layout
+            .try_line(
+                start,
+                LineArgs {
+                    line_x: 0.0,
+                    line_y: 0.0,
+                    room: Some(60.0),
+                    indent: 0.0,
+                    floats: None,
+                },
+            )
+            .expect("first line");
+        assert_eq!(narrow.committed.text_range, 0..6);
+        assert_eq!(narrow.committed.break_reason, BreakReason::Regular);
+        assert!((narrow.content_advance - 50.0).abs() < 1e-3);
+
+        // Rewind to the exact same Copy token and retry at wider room 120px:
+        // fits "hello world " (content 110px, trailing space hangs).
+        let wide = layout
+            .try_line(
+                start,
+                LineArgs {
+                    line_x: 0.0,
+                    line_y: 0.0,
+                    room: Some(120.0),
+                    indent: 0.0,
+                    floats: None,
+                },
+            )
+            .expect("retried line");
+        assert_eq!(wide.committed.text_range, 0..12);
+        assert!((wide.content_advance - 110.0).abs() < 1e-3);
+
+        layout.begin_breaking();
+        let next = wide.end_token;
+        layout.commit_line(wide);
+        let second = layout
+            .try_line(
+                next,
+                LineArgs {
+                    line_x: 0.0,
+                    line_y: 10.0,
+                    room: Some(120.0),
+                    indent: 0.0,
+                    floats: None,
+                },
+            )
+            .expect("second line");
+        assert_eq!(second.committed.text_range, 12..15);
+        assert_eq!(second.committed.break_reason, BreakReason::None);
+        let end = second.end_token;
+        layout.commit_line(second);
+        assert!(
+            layout
+                .try_line(
+                    end,
+                    LineArgs {
+                        line_x: 0.0,
+                        line_y: 20.0,
+                        room: Some(120.0),
+                        indent: 0.0,
+                        floats: None,
+                    },
+                )
+                .is_none()
+        );
+        layout.finish_breaking(false, TextAlign::Start);
+        assert_eq!(layout.line_count(), 2);
+        assert!((layout.width() - 110.0).abs() < 1e-3);
+        assert!((layout.height() - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn open_and_close_tags_glue_edges_to_adjacent_words() {
+        let mut fonts = FontContext::new_test_fonts();
+        let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+        let mut shaper = ShapeContext::new();
+        // "aa bb" -> break opportunity before "bb".
+        // Use two styles with a tiny letter-spacing difference so run 0 = "aa "
+        // (30px) and run 1 = "bb" (20px) are separate items with OpenTag/CloseTag
+        // around run 1.
+        let text = "aa bb";
+        let shaped = {
+            let s0 = ShapeStyle::new(&ahem, 10.0);
+            let s1 = ShapeStyle {
+                letter_spacing: 0.0001,
+                ..ShapeStyle::new(&ahem, 10.0)
+            };
+            shaper.shape(
+                &mut fonts,
+                &ShapeInput {
+                    text,
+                    styles: &[s0, s1],
+                    char_style_indices: &[0, 0, 0, 1, 1],
+                    out_of_flow_boxes: &[],
+                    scale: 1.0,
+                    analysis: AnalysisOptions::default(),
+                    produce_unsafe_to_concat: false,
+                },
+            )
+        };
+        assert_eq!(shaped.runs.len(), 2);
+        let items = vec![
+            PreparedItem::Text {
+                run_index: 0,
+                bidi_level: 0,
+            },
+            PreparedItem::OpenTag {
+                element: 0,
+                left: true,
+                tag_index: 0,
+                bidi_level: 0,
+                width: 15.0,
+            },
+            PreparedItem::Text {
+                run_index: 1,
+                bidi_level: 0,
+            },
+            PreparedItem::CloseTag {
+                element: 0,
+                left: false,
+                tag_index: 1,
+                bidi_level: 0,
+                width: 15.0,
+            },
+        ];
+        let spec = SpanFontSpec {
+            families: &ahem,
+            attrs: Attributes::default(),
+            variations: &[],
+        };
+        let mut layout = InlineLayout::new(
+            &mut fonts,
+            text.to_owned(),
+            shaped,
+            vec![test_span(10.0)],
+            &[spec],
+            vec![0; 5],
+            items,
+            false,
+        );
+
+        // Min-content width: "aa" (20) vs OpenTag(15) + "bb"(20) + CloseTag(15) = 50.
+        let (min_w, max_w) = layout.compute_content_widths(0.0);
+        assert!((min_w - 50.0).abs() < 0.05, "min_w={min_w}");
+        assert!((max_w - 80.0).abs() < 0.05, "max_w={max_w}");
+
+        // Available width 55px: "aa " (30) + OpenTag (15) = 45 fits, but adding
+        // "bb" (20) overflows -> OpenTag MUST move to line 2 with "bb" instead
+        // of stranding on line 1!
+        break_all(&mut layout, Some(55.0), 0.0, TextAlign::Start);
+        assert_eq!(layout.line_count(), 2);
+        assert!(
+            !layout.lines()[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, LaidOutItem::Edge { .. })),
+            "OpenTag must not strand on line 1"
+        );
+        let line1_edges: Vec<(bool, f32)> = layout.lines()[1]
+            .items
+            .iter()
+            .filter_map(|item| match *item {
+                LaidOutItem::Edge { start, x, .. } => Some((start, x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(line1_edges.len(), 2);
+        assert!(line1_edges[0].0 && line1_edges[0].1.abs() < 0.05);
+        assert!(!line1_edges[1].0 && (line1_edges[1].1 - 35.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn soft_hyphen_handles_hyphen_fallback_and_no_break() {
+        // "aa bb\u{00AD}cc": Ahem 10px -> "aa " (30), "bb" (20), SHY (0), "cc" (20).
+        // With Hyphen(10.0), breaking at SHY takes 30 + 20 + 10 = 60px.
+        let mut hyphen_style = test_span(10.0);
+        hyphen_style.soft_hyphens = SoftHyphens::Hyphen(10.0);
+        let mut layout = build_ahem_layout(
+            "aa bb\u{00AD}cc",
+            10.0,
+            hyphen_style.clone(),
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+
+        // Room 60px: "aa bb-" fits exactly at SHY!
+        break_all(&mut layout, Some(60.0), 0.0, TextAlign::Start);
+        assert_eq!(layout.line_count(), 2);
+        assert!((layout.lines()[0].metrics.hyphen_advance - 10.0).abs() < 1e-3);
+        assert!(layout.lines()[0].soft_hyphen_break.is_some());
+
+        // Room 55px: "aa bb" (50) fits, but "aa bb-" (60) overflows -> must fall
+        // back to the earlier space break after "aa "!
+        break_all(&mut layout, Some(55.0), 0.0, TextAlign::Start);
+        assert_eq!(layout.line_count(), 2);
+        assert_eq!(layout.lines()[0].metrics.hyphen_advance, 0.0);
+        assert_eq!(layout.lines()[0].text_range, 0..3);
+
+        // Min-content width with Hyphen(10): max("aa"=20, "bb-"=30, "cc"=20) = 30.
+        let (min_w, _) = layout.compute_content_widths(0.0);
+        assert!((min_w - 30.0).abs() < 1e-3, "min_w={min_w}");
+
+        // With SoftHyphens::NoBreak, "bb\u{00AD}cc" does not break at SHY.
+        let mut no_break_style = test_span(10.0);
+        no_break_style.soft_hyphens = SoftHyphens::NoBreak;
+        let mut no_break = build_ahem_layout(
+            "bb\u{00AD}cc",
+            10.0,
+            no_break_style,
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        let (nb_min, _) = no_break.compute_content_widths(0.0);
+        assert!((nb_min - 40.0).abs() < 1e-3, "nb_min={nb_min}");
+        break_all(&mut no_break, Some(25.0), 0.0, TextAlign::Start);
+        assert_eq!(no_break.line_count(), 1);
+
+        // `hyphens: none` (SoftHyphens::NoBreak) suppresses the soft-hyphen
+        // break opportunity, but an `overflow-wrap: anywhere` span starting
+        // immediately after `U+00AD` must still break across it for min-content.
+        let mut fonts = FontContext::new_test_fonts();
+        let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+        let mut shaper = ShapeContext::new();
+        let shape_style = ShapeStyle::new(&ahem, 10.0);
+        let text = "b\u{00AD}c";
+        let shaped = shaper.shape(
+            &mut fonts,
+            &ShapeInput::single(text, &shape_style, AnalysisOptions::default()),
+        );
+        let items: Vec<PreparedItem> = shaped
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(run_index, run)| PreparedItem::Text {
+                run_index,
+                bidi_level: run.bidi_level,
+            })
+            .collect();
+        let mut s0 = test_span(10.0);
+        s0.soft_hyphens = SoftHyphens::NoBreak;
+        let mut s1 = test_span(10.0);
+        s1.overflow_wrap = OverflowWrap::Anywhere;
+        let spec = SpanFontSpec {
+            families: &ahem,
+            attrs: Attributes::default(),
+            variations: &[],
+        };
+        let nb_any = InlineLayout::new(
+            &mut fonts,
+            text.to_owned(),
+            shaped,
+            vec![s0, s1],
+            &[
+                spec,
+                SpanFontSpec {
+                    families: &ahem,
+                    attrs: Attributes::default(),
+                    variations: &[],
+                },
+            ],
+            vec![0, 0, 1],
+            items,
+            false,
+        );
+        let (nb_any_min, _) = nb_any.compute_content_widths(0.0);
+        assert!((nb_any_min - 10.0).abs() < 1e-3, "nb_any_min={nb_any_min}");
+    }
+
+    #[test]
+    fn hanging_spaces_break_spaces_and_overflow_wrap_widths() {
+        // Trailing spaces hang under normal wrap and are excluded from width.
+        let mut layout = build_ahem_layout(
+            "aa   bb",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        break_all(&mut layout, Some(30.0), 0.0, TextAlign::Start);
+        assert_eq!(layout.line_count(), 2);
+        assert!((layout.lines()[0].metrics.hanging_advance - 30.0).abs() < 1e-3);
+        assert!((layout.width() - 20.0).abs() < 1e-3);
+
+        // Under `break-spaces`, trailing spaces do NOT hang and can wrap.
+        let mut bs_style = test_span(10.0);
+        bs_style.break_spaces = true;
+        let mut bs = build_ahem_layout(
+            "aa   bb",
+            10.0,
+            bs_style,
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        break_all(&mut bs, Some(30.0), 0.0, TextAlign::Start);
+        assert_eq!(bs.lines()[0].metrics.hanging_advance, 0.0);
+        assert!(bs.line_count() >= 3);
+
+        // `overflow-wrap: break-word` does NOT shrink min-content width, whereas
+        // `overflow-wrap: anywhere` shrinks min-content width to one grapheme.
+        let mut bw_style = test_span(10.0);
+        bw_style.overflow_wrap = OverflowWrap::BreakWord;
+        let bw = build_ahem_layout(
+            "abcdef",
+            10.0,
+            bw_style,
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        assert!((bw.compute_content_widths(0.0).0 - 60.0).abs() < 1e-3);
+
+        let mut any_style = test_span(10.0);
+        any_style.overflow_wrap = OverflowWrap::Anywhere;
+        let mut any = build_ahem_layout(
+            "abcdef",
+            10.0,
+            any_style,
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        assert!((any.compute_content_widths(0.0).0 - 10.0).abs() < 1e-3);
+        break_all(&mut any, Some(25.0), 0.0, TextAlign::Start);
+        assert_eq!(any.line_count(), 3);
+
+        // `overflow-wrap: break-word` still emergency-breaks overflowing
+        // `word-break: keep-all` CJK text.
+        let mut keep_bw_style = test_span(10.0);
+        keep_bw_style.overflow_wrap = OverflowWrap::BreakWord;
+        let mut keep_bw = build_ahem_layout(
+            "\u{4E2D}\u{6587}\u{6E2C}\u{8A66}",
+            10.0,
+            keep_bw_style,
+            LineBreakRule::KeepAll,
+            BaseDirection::Ltr,
+            false,
+        );
+        break_all(&mut keep_bw, Some(20.0), 0.0, TextAlign::Start);
+        assert_eq!(keep_bw.line_count(), 2);
+    }
+
+    #[test]
+    fn independent_aligned_subtrees_and_text_align_modes() {
+        // Root span: over 8, under 2 (height 10).
+        // Span 1 (`top`): over 20, under 10 (height 30) -> expands root `under` by 20.
+        // Span 2 (`bottom`): over 30, under 10 (height 40) -> expands root `over` by 10.
+        let style_metrics = vec![
+            StyleMetrics {
+                over: 8.0,
+                under: 2.0,
+                aligned_subtree_root: 0,
+                ..StyleMetrics::default()
+            },
+            StyleMetrics {
+                over: 20.0,
+                under: 10.0,
+                aligned_subtree_root: 1,
+                parent: 0,
+                vertical_align: VerticalAlign::Top,
+                ..StyleMetrics::default()
+            },
+            StyleMetrics {
+                over: 30.0,
+                under: 10.0,
+                aligned_subtree_root: 2,
+                parent: 0,
+                vertical_align: VerticalAlign::Bottom,
+                ..StyleMetrics::default()
+            },
+        ];
+        let mut lbm = LineBoxMetrics::new(&style_metrics);
+        lbm.has_content = true;
+        lbm.add_style(1, &style_metrics);
+        lbm.add_style(2, &style_metrics);
+        let (lh, baseline, top, bottom, offsets) = lbm.finish(0.0, false, &style_metrics);
+        assert_eq!((lh, top, bottom), (40.0, 0.0, 40.0));
+        // Root started over=8, under=2; top(30) grew under to 22 (total 30);
+        // bottom(40) grew over to 18 (total 40) -> baseline = 18.
+        assert_eq!(baseline, 18.0);
+        // Top subtree offset: extents.over(18) - sub.over(20) = -2 -> baseline = 18 - (-2) = 20.
+        // Bottom subtree offset: sub.under(10) - extents.under(22) = -12 -> baseline = 18 - (-12) = 30.
+        let top_off = offsets.iter().find(|&&(r, _)| r == 1).unwrap().1;
+        let bot_off = offsets.iter().find(|&&(r, _)| r == 2).unwrap().1;
+        assert_eq!(top_off, -2.0);
+        assert_eq!(bot_off, -12.0);
+
+        // `align_line`: check LTR Start/End/Center and RTL Start + overflow.
+        let make_line = |advance: f32, hanging: f32, indent: f32| CommittedLine {
+            metrics: LineMetrics {
+                inline_min_coord: 0.0,
+                inline_max_coord: 100.0,
+                advance,
+                hanging_advance: hanging,
+                indent,
+                ..LineMetrics::default()
+            },
+            break_reason: BreakReason::None,
+            text_range: 0..0,
+            slices: Vec::new(),
+            subtree_offsets: Vec::new(),
+            break_run: None,
+            soft_hyphen_style: None,
+        };
+
+        let mut ltr_center = make_line(40.0, 0.0, 10.0);
+        align_line(&mut ltr_center, false, TextAlign::Center);
+        // free = 100 - 10 - 40 = 50 -> offset = 10 + 25 = 35.
+        assert_eq!(ltr_center.metrics.offset, 35.0);
+
+        let mut rtl_start = make_line(40.0, 10.0, 10.0);
+        align_line(&mut rtl_start, true, TextAlign::Start);
+        // free = 100 - 10 - 40 + 10 = 60 -> offset = -10 + 60 = 50.
+        assert_eq!(rtl_start.metrics.offset, 50.0);
+
+        let mut rtl_overflow = make_line(120.0, 0.0, 0.0);
+        align_line(&mut rtl_overflow, true, TextAlign::Start);
+        // free = -20 -> RTL overflows to the left: offset = -20.
+        assert_eq!(rtl_overflow.metrics.offset, -20.0);
+    }
+
+    #[test]
+    fn float_trial_tracks_beside_below_and_skipped_floats() {
+        let mut fonts = FontContext::new_test_fonts();
+        let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+        let mut shaper = ShapeContext::new();
+        let shape_style = ShapeStyle::new(&ahem, 10.0);
+        let text = "aa bb";
+        let shaped = shaper.shape(
+            &mut fonts,
+            &ShapeInput::single(text, &shape_style, AnalysisOptions::default()),
+        );
+        // Float 0 (width 40) before text, Float 1 (width 30) after text.
+        let items = vec![
+            PreparedItem::Float {
+                index: 0,
+                bidi_level: 0,
+            },
+            PreparedItem::Text {
+                run_index: 0,
+                bidi_level: 0,
+            },
+            PreparedItem::Float {
+                index: 1,
+                bidi_level: 0,
+            },
+        ];
+        let spec = SpanFontSpec {
+            families: &ahem,
+            attrs: Attributes::default(),
+            variations: &[],
+        };
+        let layout = InlineLayout::new(
+            &mut fonts,
+            text.to_owned(),
+            shaped,
+            vec![test_span(10.0)],
+            &[spec],
+            vec![0; 5],
+            items,
+            false,
+        );
+
+        let placed = [false, false];
+        let widths = [40.0, 30.0];
+        // Room 80px: Float 0 (40) fits beside (remaining 40), then "aa " (30) + "bb" (20)
+        // breaks before "bb", so Float 1 is never reached on line 1.
+        let trial = layout
+            .try_line(
+                InlineBreakToken::start(),
+                LineArgs {
+                    line_x: 0.0,
+                    line_y: 0.0,
+                    room: Some(80.0),
+                    indent: 0.0,
+                    floats: Some(FloatTrial {
+                        places: true,
+                        placed: &placed,
+                        widths: &widths,
+                        skipped: &[],
+                    }),
+                },
+            )
+            .expect("line 1");
+        assert_eq!(trial.beside_floats, vec![(0, true)]);
+        assert!(trial.below_floats.is_empty());
+        assert!((trial.remaining_room - 40.0).abs() < 1e-3);
+
+        // Skipping Float 0 pushes it into `below_floats`, leaving all 80px for text,
+        // and then Float 1 (30) at advance 50 fits beside (50 + 30 <= 80).
+        let trial_skip = layout
+            .try_line(
+                InlineBreakToken::start(),
+                LineArgs {
+                    line_x: 0.0,
+                    line_y: 0.0,
+                    room: Some(80.0),
+                    indent: 0.0,
+                    floats: Some(FloatTrial {
+                        places: true,
+                        placed: &placed,
+                        widths: &widths,
+                        skipped: &[0],
+                    }),
+                },
+            )
+            .expect("line 1 with skipped float 0");
+        assert!(trial_skip.beside_floats.is_empty());
+        // Because Float 0 went below, Float 1 also goes below (CSS 2 §9.5.1 rule 5).
+        assert_eq!(trial_skip.below_floats, vec![(0, true), (1, true)]);
+        assert!((trial_skip.remaining_room - 80.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn trailing_empty_line_emits_only_when_enabled() {
+        let mut disabled = build_ahem_layout(
+            "a\n",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        break_all(&mut disabled, Some(100.0), 0.0, TextAlign::Start);
+        assert_eq!(disabled.line_count(), 1);
+
+        let mut enabled = build_ahem_layout(
+            "a\n",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            true,
+        );
+        break_all(&mut enabled, Some(100.0), 0.0, TextAlign::Start);
+        assert_eq!(enabled.line_count(), 2);
+        assert_eq!(enabled.lines()[0].break_reason, BreakReason::Explicit);
+        assert_eq!(enabled.lines()[1].break_reason, BreakReason::None);
+        assert!((enabled.lines()[1].metrics.line_height - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn break_all_never_splits_inside_a_grapheme_cluster() {
+        // Devanagari conjunct "न्दी" (न + ् + द + ी): ICU BreakAll allows line
+        // breaks between code points, but grapheme boundaries keep the conjunct
+        // intact (CSS Text 3 §5.1). In Ahem, each code point shapes to its own
+        // 10px `.notdef` cluster, so splitting inside the grapheme would wrap
+        // into multiple lines at room = 15px.
+        let mut layout = build_ahem_layout(
+            "\u{0928}\u{094D}\u{0926}\u{0940}",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::BreakAll,
+            BaseDirection::Ltr,
+            false,
+        );
+        break_all(&mut layout, Some(15.0), 0.0, TextAlign::Start);
+        assert_eq!(
+            layout.line_count(),
+            1,
+            "BreakAll must not split inside a single grapheme cluster"
+        );
+    }
+}

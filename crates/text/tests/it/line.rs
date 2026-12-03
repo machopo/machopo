@@ -169,3 +169,53 @@ fn ligature_cluster_supports_partial_caret_and_selection() {
     assert!((half[0].0 - 0.0).abs() < 1e-3);
     assert!((half[0].1 - mid).abs() < 1e-3);
 }
+
+#[test]
+fn letter_spacing_respects_grapheme_clusters_and_default_ignorables() {
+    let mut fonts = FontContext::new_test_fonts();
+    let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+    let mut shaper = ShapeContext::new();
+    let style = ShapeStyle {
+        letter_spacing: 5.0,
+        ..ShapeStyle::new(&ahem, 10.0)
+    };
+
+    // Ahem lacks Khmer glyphs, so a Khmer grapheme (consonant + dependent vowel)
+    // splits into two `.notdef` shaped clusters belonging to one grapheme: only
+    // the cluster ending the grapheme receives letter-spacing (1x 5px, not 2x).
+    let khmer = shape_line(
+        &mut fonts,
+        &mut shaper,
+        "\u{1780}\u{17BE}",
+        BaseDirection::Ltr,
+        &style,
+        1.0,
+    );
+    assert!((khmer.width - 25.0).abs() < 1e-3, "width={}", khmer.width);
+
+    // A trailing ZWNJ (default ignorable) extends the grapheme without taking
+    // letter-spacing itself; the preceding visible letter still receives
+    // letter-spacing so "A\u{200C}B" has the same spacing as "AB" (2 * 15 = 30).
+    let zwnj = shape_line(
+        &mut fonts,
+        &mut shaper,
+        "A\u{200C}B",
+        BaseDirection::Ltr,
+        &style,
+        1.0,
+    );
+    assert!((zwnj.width - 30.0).abs() < 1e-3, "width={}", zwnj.width);
+
+    // An emoji character without a registered emoji font stays in the same font
+    // run rather than splitting the text into extra runs.
+    let plain = ShapeStyle::new(&ahem, 10.0);
+    let emoji = shape_line(
+        &mut fonts,
+        &mut shaper,
+        "X\u{1F600}X",
+        BaseDirection::Ltr,
+        &plain,
+        1.0,
+    );
+    assert_eq!(emoji.runs.len(), 1);
+}
