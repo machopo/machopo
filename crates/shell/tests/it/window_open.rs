@@ -208,12 +208,12 @@ impl Harness {
                 }
                 VizMsg::FrameSink(sink, msg) => {
                     if let protocol::viz::CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
                         frame,
-                        ..
                     } = &msg
                         && let Some(client) = self.clients.get(&sink)
                     {
-                        client.on_frame_token(frame.metadata.frame_token);
+                        client.on_frame_token(frame.metadata.frame_token, *local_surface_id);
                     }
                     self.begin_frames.did_receive(sink, &msg);
                 }

@@ -144,10 +144,12 @@ pub enum ContentsEvent {
     /// (`DelegatedFrameHost::OnFirstSurfaceActivation`), from Viz's thread:
     /// the page before, shown in its place till then, may go.
     FirstFrame(FrameSinkId),
-    /// Viz has accepted a frame carrying `frame_token` from `sink`
-    /// (`HostFrameSinkClient::OnFrameTokenChanged`), from Viz's thread:
-    /// visual-state waits know Viz has ingested that frame before reading back.
-    FrameTokenChanged(FrameSinkId, u64),
+    /// Viz has activated a frame carrying `frame_token` at `local_surface_id`
+    /// from `sink` (`HostFrameSinkClient::OnFrameTokenChanged`), from Viz's
+    /// thread: visual-state waits know Viz has ingested that frame before
+    /// reading back, and interactive resize backpressure knows the in-flight
+    /// `LocalSurfaceId` has landed.
+    FrameTokenChanged(FrameSinkId, u64, LocalSurfaceId),
     /// A [`WebContents::request_visual_state`] call has converged across every
     /// live unthrottled local root in the tab and Viz has accepted every
     /// participating frame (`FrameTokenMessageQueue`).
@@ -295,6 +297,13 @@ pub struct WebContents {
     viz: Sender<VizMsg>,
     local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
     visual_properties: VisualProperties,
+    /// Latest interactive `(viewport_size, device_scale_factor)` deferred while
+    /// `resize_ack_pending` is awaiting Viz activation of the previous
+    /// `LocalSurfaceId`.
+    desired_resize: Option<(Size, f32)>,
+    /// In-flight interactive resize awaiting Viz surface activation
+    /// (Chromium's `RenderWidgetHostImpl::visual_properties_ack_pending_`).
+    resize_ack_pending: Option<PendingResizeAck>,
     /// The browser window's rect on the screen, CSS px, as the renderer
     /// was last told (`RenderWidgetHostImpl::SendScreenRects`); none yet.
     window_screen_rect: Option<RectF>,
@@ -456,6 +465,17 @@ pub struct WebContents {
     /// guarding hop limits and keeping `InputRouter` synchronized until the
     /// traversal lands or exits the page.
     pending_focus_advance: Option<PendingFocusAdvance>,
+}
+
+/// Maximum UI `BeginFrame` ticks to hold interactive resize backpressure
+/// before releasing it anyway (~100 ms at 60 Hz), keeping hung or slow tabs
+/// from stalling resize indefinitely.
+pub const MAX_RESIZE_BACKPRESSURE_FRAMES: u8 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingResizeAck {
+    local_surface_id: LocalSurfaceId,
+    remaining_frames: u8,
 }
 
 /// Maximum cross-process sequential focus handoffs (`AdvanceFocus`) allowed
@@ -1117,6 +1137,8 @@ impl WebContents {
             controller: NavigationController::default(),
             local_surface_id_allocator,
             visual_properties,
+            desired_resize: None,
+            resize_ack_pending: None,
             window_screen_rect: None,
             committed_url: None,
             shown_navigation: None,
@@ -1300,6 +1322,8 @@ impl WebContents {
             controller: NavigationController::default(),
             local_surface_id_allocator,
             visual_properties,
+            desired_resize: None,
+            resize_ack_pending: None,
             window_screen_rect: None,
             committed_url: None,
             shown_navigation: None,
@@ -1464,9 +1488,12 @@ impl WebContents {
                 let on_event = on_first.lock().unwrap_or_else(|e| e.into_inner());
                 on_event(Some(tab), ContentsEvent::FirstFrame(sink));
             })
-            .with_frame_token(move |token| {
+            .with_frame_token(move |token, local_surface_id| {
                 let on_event = on_token.lock().unwrap_or_else(|e| e.into_inner());
-                on_event(Some(tab), ContentsEvent::FrameTokenChanged(sink, token));
+                on_event(
+                    Some(tab),
+                    ContentsEvent::FrameTokenChanged(sink, token, local_surface_id),
+                );
             })
     }
 
@@ -3030,7 +3057,13 @@ impl WebContents {
                     != 0,
             ),
         );
+        let (viewport_size, device_scale_factor) = self.desired_resize.unwrap_or((
+            self.visual_properties.viewport_size,
+            self.visual_properties.device_scale_factor,
+        ));
         let new_visual_properties = VisualProperties {
+            viewport_size,
+            device_scale_factor,
             local_surface_id: next_lsid,
             ..self.visual_properties
         };
@@ -3188,6 +3221,8 @@ impl WebContents {
         }
         self.local_surface_id_allocator = next_allocator;
         self.visual_properties = new_visual_properties;
+        self.desired_resize = None;
+        self.resize_ack_pending = None;
         self.renderer_replaced = true;
         // Pending visual states targeted the replaced renderer, which is
         // unloading and answers nothing more (automation resends its own).
@@ -4935,8 +4970,8 @@ impl WebContents {
                 ..
             } => self.on_navigation_blob_loaded_with(hosts, peers, frame, navigation_id, result),
             ContentsEvent::FirstFrame(sink) => self.first_frame(sink),
-            ContentsEvent::FrameTokenChanged(sink, token) => {
-                self.on_frame_token_changed(sink, token);
+            ContentsEvent::FrameTokenChanged(sink, token, local_surface_id) => {
+                self.on_frame_token_changed(sink, token, local_surface_id);
             }
             ContentsEvent::HitTestRegions(regions) => self.set_hit_test_regions(regions),
             ContentsEvent::VisualStateReady { .. }
@@ -5640,11 +5675,101 @@ impl WebContents {
     /// of `parent_sequence_number`). Only unpromoted `speculative` child hosts,
     /// whose browser-minted `EmbedToken` is not yet handed to the parent, are
     /// updated directly here.
+    ///
+    /// Immediate path: clears any interactive resize backpressure and sends
+    /// `UpdateVisualProperties` right away (used for initial sizing,
+    /// automation `SetBounds`, tab/layout switches, and hidden/crashed tabs).
     pub fn resize(&mut self, viewport_size: Size, device_scale_factor: f32) {
+        self.desired_resize = None;
+        self.resize_ack_pending = None;
+        self.apply_resize_now(viewport_size, device_scale_factor);
+    }
+
+    /// Interactive resize path with single-in-flight backpressure (Chromium's
+    /// `RenderWidgetHostImpl::SynchronizeVisualProperties` +
+    /// `visual_properties_ack_pending_`): if the previous interactive resize's
+    /// `LocalSurfaceId` has not yet been activated by Viz, stashes the latest
+    /// `(viewport_size, device_scale_factor)` without advancing
+    /// `LocalSurfaceId` or queueing redundant IPCs.
+    ///
+    /// Returns `true` if a new `LocalSurfaceId` and `UpdateVisualProperties`
+    /// were sent immediately.
+    pub fn resize_interactive(&mut self, viewport_size: Size, device_scale_factor: f32) -> bool {
+        if !self.visible || self.is_crashed() || self.visual_properties.viewport_size.is_empty() {
+            self.desired_resize = None;
+            self.resize_ack_pending = None;
+            return self.apply_resize_now(viewport_size, device_scale_factor);
+        }
+        if self.resize_ack_pending.is_some() {
+            if self.visual_properties.viewport_size == viewport_size
+                && self.visual_properties.device_scale_factor == device_scale_factor
+            {
+                self.desired_resize = None;
+            } else {
+                self.desired_resize = Some((viewport_size, device_scale_factor));
+            }
+            return false;
+        }
+        self.desired_resize = None;
+        if self.apply_resize_now(viewport_size, device_scale_factor) {
+            if !viewport_size.is_empty() {
+                self.resize_ack_pending = Some(PendingResizeAck {
+                    local_surface_id: self.visual_properties.local_surface_id,
+                    remaining_frames: MAX_RESIZE_BACKPRESSURE_FRAMES,
+                });
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances the interactive resize backpressure safety timer by one UI
+    /// `BeginFrame`, releasing backpressure after
+    /// [`MAX_RESIZE_BACKPRESSURE_FRAMES`] ticks so a hung tab never stays
+    /// wedged. Returns `true` if backpressure expired on this tick.
+    pub fn tick_resize_backpressure(&mut self) -> bool {
+        let Some(pending) = &mut self.resize_ack_pending else {
+            return false;
+        };
+        pending.remaining_frames = pending.remaining_frames.saturating_sub(1);
+        if pending.remaining_frames == 0 {
+            self.resize_ack_pending = None;
+            return true;
+        }
+        false
+    }
+
+    /// Sends any deferred interactive resize once backpressure has cleared.
+    /// Returns `true` if a new `LocalSurfaceId` and `UpdateVisualProperties`
+    /// were sent.
+    pub fn flush_deferred_resize(&mut self) -> bool {
+        if self.resize_ack_pending.is_some() {
+            return false;
+        }
+        let Some((viewport_size, device_scale_factor)) = self.desired_resize.take() else {
+            return false;
+        };
+        self.resize_interactive(viewport_size, device_scale_factor)
+    }
+
+    /// Whether an interactive resize's `LocalSurfaceId` is still awaiting Viz
+    /// activation.
+    pub fn is_resize_ack_pending(&self) -> bool {
+        self.resize_ack_pending.is_some()
+    }
+
+    /// Whether this tab still needs UI `BeginFrame` ticks to expire
+    /// backpressure or flush a deferred interactive resize.
+    pub fn has_pending_resize_work(&self) -> bool {
+        self.resize_ack_pending.is_some() || self.desired_resize.is_some()
+    }
+
+    fn apply_resize_now(&mut self, viewport_size: Size, device_scale_factor: f32) -> bool {
         let props = &mut self.visual_properties;
         if props.viewport_size == viewport_size && props.device_scale_factor == device_scale_factor
         {
-            return;
+            return false;
         }
         let dsf_changed = props.device_scale_factor != device_scale_factor;
         props.viewport_size = viewport_size;
@@ -5661,6 +5786,7 @@ impl WebContents {
                 }
             }
         }
+        true
     }
 
     /// Processes `RendererHostMsg::SynchronizeChildVisualProperties` sent by
@@ -5869,6 +5995,12 @@ impl WebContents {
     /// `WebContentsImpl::WasHidden`: another tab is shown instead.
     pub fn was_hidden(&mut self) {
         self.visible = false;
+        // Hidden tabs stop producing compositor frames, so clear any in-flight
+        // resize backpressure and deliver the latest desired size immediately.
+        self.resize_ack_pending = None;
+        if let Some((viewport_size, device_scale_factor)) = self.desired_resize.take() {
+            self.apply_resize_now(viewport_size, device_scale_factor);
+        }
         for host in self.frame_tree.distinct_local_roots() {
             if !host.crashed {
                 host.handle.send(RendererMsg::WasHidden);
@@ -6678,13 +6810,25 @@ impl WebContents {
         self.frame_tree.has_pending_subframe_loads()
     }
 
-    /// Viz has accepted a frame carrying `token` from `sink`
-    /// (`HostFrameSinkClient::OnFrameTokenChanged`).
-    fn on_frame_token_changed(&mut self, sink: FrameSinkId, token: u64) {
+    /// Viz has activated a frame carrying `token` at `local_surface_id` from
+    /// `sink` (`HostFrameSinkClient::OnFrameTokenChanged`).
+    fn on_frame_token_changed(
+        &mut self,
+        sink: FrameSinkId,
+        token: u64,
+        local_surface_id: LocalSurfaceId,
+    ) {
         self.viz_frame_tokens
             .entry(sink)
             .and_modify(|seen| *seen = (*seen).max(token))
             .or_insert(token);
+        if sink == self.main_frame_sink_id()
+            && self.resize_ack_pending.is_some_and(|pending| {
+                local_surface_id.is_same_or_newer_than(&pending.local_surface_id)
+            })
+        {
+            self.resize_ack_pending = None;
+        }
         self.advance_visual_states();
     }
 
@@ -8433,6 +8577,11 @@ impl WebContents {
             }
         }
         self.frame_tree.root_host_mut().crashed = true;
+        self.resize_ack_pending = None;
+        if let Some((viewport_size, device_scale_factor)) = self.desired_resize.take() {
+            self.visual_properties.viewport_size = viewport_size;
+            self.visual_properties.device_scale_factor = device_scale_factor;
+        }
         self.reset_input_router();
         self.viz_frame_tokens.clear();
         self.advance_visual_states();
@@ -9308,6 +9457,236 @@ mod tests {
         };
         assert_eq!(spec_dsf_vp.device_scale_factor, 2.0);
         assert_eq!(spec_dsf_vp.local_surface_id.embed_token, tok_spec);
+
+        contents.shutdown(&mut hosts);
+    }
+
+    #[test]
+    fn resize_interactive_backpressures_until_viz_activation_and_flushes_latest() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+
+        let main_sink = contents.frame_sink_id();
+        let site = Rc::clone(&contents.frame_tree.root_host().site_instance);
+        let drain_updates = |hosts: &mut RenderProcessHosts| -> Vec<VisualProperties> {
+            hosts
+                .host(&site)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+                .into_iter()
+                .filter_map(|(_, msg)| match msg {
+                    RendererMsg::UpdateVisualProperties(vp) => Some(vp),
+                    _ => None,
+                })
+                .collect()
+        };
+        let _ = drain_updates(&mut hosts);
+
+        // 1. Initial sizing from 0x0 bypasses backpressure so the first real
+        //    viewport size is delivered without stalling follow-ups.
+        assert!(contents.resize_interactive(Size::new(400, 300), 1.0));
+        assert!(!contents.is_resize_ack_pending());
+        assert!(!contents.has_pending_resize_work());
+        let first = drain_updates(&mut hosts);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].viewport_size, Size::new(400, 300));
+        assert_eq!(first[0].local_surface_id.parent_sequence_number, 1);
+
+        // 2. First interactive resize sends immediately and arms backpressure.
+        assert!(contents.resize_interactive(Size::new(500, 300), 1.0));
+        assert!(contents.is_resize_ack_pending());
+        assert!(contents.has_pending_resize_work());
+        let second = drain_updates(&mut hosts);
+        assert_eq!(second.len(), 1);
+        let lsid_2 = second[0].local_surface_id;
+        assert_eq!(lsid_2.parent_sequence_number, 2);
+
+        // 3. Subsequent interactive resizes while pending coalesce into
+        //    `desired_resize` without advancing `LocalSurfaceId` or sending IPC.
+        assert!(!contents.resize_interactive(Size::new(600, 300), 1.0));
+        assert!(!contents.resize_interactive(Size::new(700, 350), 2.0));
+        assert!(drain_updates(&mut hosts).is_empty());
+        assert_eq!(contents.surface_id().local_surface_id, lsid_2);
+        assert!(!contents.flush_deferred_resize());
+
+        // 4. Stale seq, wrong EmbedToken, and non-main sink activations must
+        //    NOT clear backpressure.
+        let mut stale_lsid = lsid_2;
+        stale_lsid.parent_sequence_number = 1;
+        contents.on_frame_token_changed(main_sink, 1, stale_lsid);
+        assert!(contents.is_resize_ack_pending());
+
+        let mut wrong_token_lsid = lsid_2;
+        wrong_token_lsid.embed_token = EmbedToken([0x5a; 16]);
+        contents.on_frame_token_changed(main_sink, 2, wrong_token_lsid);
+        assert!(contents.is_resize_ack_pending());
+
+        let child_sink = FrameSinkId {
+            client_id: main_sink.client_id,
+            sink_id: main_sink.sink_id + 1,
+        };
+        contents.on_frame_token_changed(child_sink, 3, lsid_2);
+        assert!(contents.is_resize_ack_pending());
+
+        // 5. Matching main-sink activation clears backpressure while keeping
+        //    `has_pending_resize_work()` true so the UI flushes `desired_resize`.
+        contents.on_frame_token_changed(main_sink, 4, lsid_2);
+        assert!(!contents.is_resize_ack_pending());
+        assert!(contents.has_pending_resize_work());
+
+        assert!(contents.flush_deferred_resize());
+        let third = drain_updates(&mut hosts);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].viewport_size, Size::new(700, 350));
+        assert_eq!(third[0].device_scale_factor, 2.0);
+        let lsid_3 = third[0].local_surface_id;
+        assert_eq!(lsid_3.parent_sequence_number, 3);
+        assert!(contents.is_resize_ack_pending());
+
+        // 6. Newer-or-equal activation clears pending and leaves zero work.
+        let mut newer_lsid = lsid_3;
+        newer_lsid.parent_sequence_number = 4;
+        contents.on_frame_token_changed(main_sink, 5, newer_lsid);
+        assert!(!contents.is_resize_ack_pending());
+        assert!(!contents.has_pending_resize_work());
+        assert!(!contents.flush_deferred_resize());
+
+        // 7. Dragging back to the already-in-flight `(size, scale)` drops
+        //    `desired_resize` so activation triggers no redundant resize.
+        assert!(contents.resize_interactive(Size::new(800, 400), 2.0));
+        let lsid_4 = contents.surface_id().local_surface_id;
+        let _ = drain_updates(&mut hosts);
+        assert!(!contents.resize_interactive(Size::new(900, 400), 2.0));
+        assert!(!contents.resize_interactive(Size::new(800, 400), 2.0));
+        contents.on_frame_token_changed(main_sink, 6, lsid_4);
+        assert!(!contents.has_pending_resize_work());
+        assert!(!contents.flush_deferred_resize());
+        assert!(drain_updates(&mut hosts).is_empty());
+
+        contents.shutdown(&mut hosts);
+    }
+
+    #[test]
+    fn resize_interactive_backpressure_expires_after_max_frames_and_resets_on_lifecycle() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+
+        let drain_updates = |contents: &WebContents, hosts: &mut RenderProcessHosts| {
+            let site = Rc::clone(&contents.frame_tree.root_host().site_instance);
+            hosts
+                .host(&site)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+                .into_iter()
+                .filter_map(|(_, msg)| match msg {
+                    RendererMsg::UpdateVisualProperties(vp) => Some(vp),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // 1. Timeout safety valve releases backpressure on the 6th tick.
+        contents.resize(Size::new(400, 300), 1.0);
+        let _ = drain_updates(&contents, &mut hosts);
+        assert!(contents.resize_interactive(Size::new(500, 300), 1.0));
+        assert!(!contents.resize_interactive(Size::new(600, 300), 1.0));
+        let _ = drain_updates(&contents, &mut hosts);
+
+        for tick in 1..MAX_RESIZE_BACKPRESSURE_FRAMES {
+            assert!(
+                !contents.tick_resize_backpressure(),
+                "must stay pending on tick {tick}"
+            );
+            assert!(contents.is_resize_ack_pending());
+        }
+        assert!(contents.tick_resize_backpressure());
+        assert!(!contents.is_resize_ack_pending());
+        assert!(contents.has_pending_resize_work());
+        assert!(contents.flush_deferred_resize());
+        let after_timeout = drain_updates(&contents, &mut hosts);
+        assert_eq!(after_timeout.len(), 1);
+        assert_eq!(after_timeout[0].viewport_size, Size::new(600, 300));
+        assert!(contents.is_resize_ack_pending());
+
+        // 2. `was_hidden()` clears pending and delivers any deferred resize.
+        assert!(!contents.resize_interactive(Size::new(650, 320), 1.0));
+        contents.was_hidden();
+        assert!(!contents.is_resize_ack_pending());
+        assert!(!contents.has_pending_resize_work());
+        let on_hide = drain_updates(&contents, &mut hosts);
+        assert_eq!(on_hide.len(), 1);
+        assert_eq!(on_hide[0].viewport_size, Size::new(650, 320));
+        // Resizing while hidden bypasses backpressure immediately.
+        assert!(contents.resize_interactive(Size::new(680, 320), 1.0));
+        assert!(!contents.is_resize_ack_pending());
+        let _ = drain_updates(&contents, &mut hosts);
+
+        // 3. Immediate `resize()` clears pending and desired resize.
+        contents.was_shown();
+        assert!(contents.resize_interactive(Size::new(700, 350), 1.0));
+        assert!(!contents.resize_interactive(Size::new(710, 350), 1.0));
+        let _ = drain_updates(&contents, &mut hosts);
+        contents.resize(Size::new(720, 360), 1.0);
+        assert!(!contents.is_resize_ack_pending());
+        assert!(!contents.has_pending_resize_work());
+        let on_immediate = drain_updates(&contents, &mut hosts);
+        assert_eq!(on_immediate.len(), 1);
+        assert_eq!(on_immediate[0].viewport_size, Size::new(720, 360));
+
+        // 4. `replace_renderer()` clears pending and carries `desired_resize`
+        //    into the new renderer's initial visual properties.
+        assert!(contents.resize_interactive(Size::new(740, 380), 1.0));
+        assert!(!contents.resize_interactive(Size::new(760, 400), 2.0));
+        let mut peers = Peers::new(Vec::new());
+        let bi = contents.main_site_instance().browsing_instance();
+        let replaced = contents.replace_renderer(&mut hosts, &mut peers, None, false, bi);
+        assert!(replaced.is_some());
+        assert!(!contents.is_resize_ack_pending());
+        assert!(!contents.has_pending_resize_work());
+        assert_eq!(
+            contents.visual_properties.viewport_size,
+            Size::new(760, 400)
+        );
+        assert_eq!(contents.visual_properties.device_scale_factor, 2.0);
+        let _ = drain_updates(&contents, &mut hosts);
+
+        // 5. `renderer_gone()` clears pending and preserves `desired_resize`
+        //    for reload; subsequent interactive resizes while crashed do not
+        //    re-arm backpressure.
+        assert!(contents.resize_interactive(Size::new(800, 420), 2.0));
+        assert!(!contents.resize_interactive(Size::new(820, 440), 1.5));
+        contents.renderer_gone(&mut hosts);
+        assert!(!contents.is_resize_ack_pending());
+        assert!(!contents.has_pending_resize_work());
+        assert_eq!(
+            contents.visual_properties.viewport_size,
+            Size::new(820, 440)
+        );
+        assert_eq!(contents.visual_properties.device_scale_factor, 1.5);
+        assert!(contents.resize_interactive(Size::new(840, 460), 1.5));
+        assert!(!contents.is_resize_ack_pending());
 
         contents.shutdown(&mut hosts);
     }

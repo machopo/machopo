@@ -59,9 +59,10 @@ impl BrowserWindow {
     /// what `make_renderer` makes there, into an output `size` physical px
     /// at `scale`. `gpu` is where tiles go on the GPU Viz draws with
     /// (with `None`, to Viz as pixels it uploads). Every tab's renderer's
-    /// messages go to
-    /// `on_message`, on the IO thread; the embedder hands them to the view
-    /// on its own.
+    /// messages go to `on_message`, on the IO thread; Viz's `BeginFrame`
+    /// notifications for `BROWSER_FRAME_SINK` go to `on_ui_begin_frame`, on
+    /// Viz's thread; the embedder hands both to the view on the UI thread.
+    #[allow(clippy::too_many_arguments)]
     pub fn start<R, F>(
         options: Options,
         size: Size,
@@ -70,6 +71,7 @@ impl BrowserWindow {
         make_renderer: F,
         clipboard: Box<dyn Clipboard>,
         on_message: ContentsEventCallback,
+        on_ui_begin_frame: Box<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String>
     where
         R: DirectRenderer,
@@ -119,7 +121,8 @@ impl BrowserWindow {
 
         // The browser's own frame is the root; it embeds the active tab's.
         // Each tab's renderer asks Viz for `BeginFrame`s; the browser's UI
-        // submits frames on its own.
+        // subscribes to `BeginFrame`s while coalescing interactive resizes and
+        // submits immediately for other UI updates.
         let on_hit_test = Arc::clone(&tabs.on_message);
         let viz_thread = viz::spawn_viz_compositor_thread_with_hit_test(
             viz_rx,
@@ -134,13 +137,14 @@ impl BrowserWindow {
         )
         .map_err(|e| format!("spawn viz thread: {e}"))?;
 
-        let mut view = BrowserView::new(
+        let mut view = BrowserView::new_with_begin_frame(
             web_contents,
             hosts,
             viz_tx.clone(),
             gpu,
             options.test_fonts,
             clipboard,
+            on_ui_begin_frame,
         );
         view.set_tab_factory(Box::new(tabs));
         view.resize(size, scale);
@@ -165,7 +169,8 @@ impl BrowserWindow {
         &self.viz
     }
 
-    /// The output is now `size` physical px, at `scale`.
+    /// The output is now `size` physical px, at `scale` (immediate path:
+    /// initial sizing, automation `SetBounds`, and window restore from empty).
     pub fn resize(&mut self, size: Size, scale: f32) {
         // Submit the browser's resized root frame (with its child surface
         // activation dependency) before `DisplayMsg::Resize` on the same FIFO
@@ -173,6 +178,26 @@ impl BrowserWindow {
         // root frame and defers drawing the stale root onto the resized output.
         self.view.resize(size, scale);
         let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
+    }
+
+    /// Schedules an interactive output resize to flush on the next Viz
+    /// `BeginFrame`. Initial sizing from an empty (`0x0`) output flushes
+    /// immediately so the first frame is presented without delay.
+    pub fn schedule_resize(&mut self, size: Size, scale: f32) {
+        if self.view.size().is_empty() {
+            self.resize(size, scale);
+        } else {
+            self.view.schedule_resize(size, scale);
+        }
+    }
+
+    /// Handles a Viz `BeginFrame` for `BROWSER_FRAME_SINK`, sending
+    /// `DisplayMsg::Resize` on the same FIFO Viz channel immediately after a
+    /// resized root frame is submitted.
+    pub fn on_ui_begin_frame(&mut self) {
+        if let Some(size) = self.view.on_ui_begin_frame() {
+            let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
+        }
     }
 
     /// Stops the tabs' renderers and the Viz thread, waiting for Viz, and

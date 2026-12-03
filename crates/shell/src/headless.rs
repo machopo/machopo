@@ -919,7 +919,7 @@ fn apply_headless_activated<R: viz::DirectRenderer>(
             if first_frames.insert(item.sink) {
                 client.on_first_frame();
             }
-            client.on_frame_token(item.frame_token);
+            client.on_frame_token(item.frame_token, item.local_surface_id);
         }
     }
     if *frames_drawn == 0 && root_activated_token.is_some() && display.needs_draw() {
@@ -1088,12 +1088,12 @@ mod tests {
                 root,
                 BeginFrameObserver::new(|_| {})
                     .with_first_frame(move || *rf.lock().unwrap() += 1)
-                    .with_frame_token(move |t| rt.lock().unwrap().push(t)),
+                    .with_frame_token(move |t, _| rt.lock().unwrap().push(t)),
             ),
             (
                 child,
                 BeginFrameObserver::new(|_| {})
-                    .with_frame_token(move |t| ct.lock().unwrap().push(t)),
+                    .with_frame_token(move |t, _| ct.lock().unwrap().push(t)),
             ),
         ]);
         let mut first_frames = std::collections::HashSet::new();

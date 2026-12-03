@@ -101,10 +101,11 @@ pub fn start(
     scale: f32,
     clipboard: Box<dyn Clipboard>,
     on_message: ContentsEventCallback,
-) -> Result<(BrowserWindow, ContextLost), String> {
+) -> Result<(BrowserWindow, ContextLost, Receiver<()>), String> {
     let shared_images = viz::GpuSharedImages::new();
     let gpu: Arc<dyn ContextProvider> = shared_images.clone();
     let (failure, failed) = unbounded();
+    let (ui_bf_tx, ui_bf_rx) = unbounded();
     let browser = BrowserWindow::start(
         options,
         size,
@@ -119,6 +120,9 @@ pub fn start(
         },
         clipboard,
         on_message,
+        Box::new(move || {
+            let _ = ui_bf_tx.send(());
+        }),
     )?;
     let (lost, receiver) = unbounded();
     let observer: Arc<dyn ContextLostObserver> = Arc::new(SendContextLost(lost));
@@ -130,6 +134,7 @@ pub fn start(
             failed,
             _observer: observer,
         },
+        ui_bf_rx,
     ))
 }
 
@@ -163,7 +168,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
     };
     let size = physical(options.width, options.height, options.scale);
     let (host_tx, host_rx) = unbounded();
-    let (mut browser, context_lost) = start(
+    let (mut browser, context_lost, ui_begin_frame) = start(
         browser_options(&window),
         size,
         options.scale,
@@ -196,6 +201,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
             &mut browser,
             &mut session,
             &host_rx,
+            &ui_begin_frame,
             &context_lost,
             &commands,
             &crossbeam_channel::never(),
@@ -244,14 +250,23 @@ pub fn drive<T>(
     browser: &mut BrowserWindow,
     session: &mut AutomationSession,
     host_rx: &Receiver<(Option<TabId>, ContentsEvent)>,
+    ui_begin_frame: &Receiver<()>,
     context_lost: &ContextLost,
     commands: &Receiver<Read>,
     clients: &Receiver<ClientEvent>,
     done: &Receiver<T>,
     scale: f32,
 ) -> Ended<T> {
+    let mut ui_bf = ui_begin_frame.clone();
     loop {
         select! {
+            recv(ui_bf) -> msg => {
+                if msg.is_ok() {
+                    browser.on_ui_begin_frame();
+                } else {
+                    ui_bf = crossbeam_channel::never();
+                }
+            }
             recv(host_rx) -> msg => {
                 let Ok((tab, event)) = msg else {
                     return Ended::RendererGone;

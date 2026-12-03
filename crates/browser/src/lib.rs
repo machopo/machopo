@@ -79,6 +79,6 @@ pub use storage_partition::StoragePartition;
 pub use user_agent::user_agent;
 pub use web_contents::{
     BlockedPopup, ContentsEvent, ContentsEventCallback, FrameTarget, InitiatedElsewhere,
-    InitiatorState, MAX_BLOCKED_POPUPS, MAX_TITLE_CHARS, NavigationStarted, NewWindowParams,
-    OpenUrlParams, Peers, WebContents,
+    InitiatorState, MAX_BLOCKED_POPUPS, MAX_RESIZE_BACKPRESSURE_FRAMES, MAX_TITLE_CHARS,
+    NavigationStarted, NewWindowParams, OpenUrlParams, Peers, WebContents,
 };

@@ -1047,7 +1047,7 @@ pub struct BeginFrameObserver {
     #[serde(skip)]
     first_frame: Option<Arc<dyn Fn() + Send + Sync>>,
     #[serde(skip)]
-    frame_token: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    frame_token: Option<Arc<dyn Fn(u64, LocalSurfaceId) + Send + Sync>>,
 }
 
 impl BeginFrameObserver {
@@ -1076,20 +1076,25 @@ impl BeginFrameObserver {
         }
     }
 
-    /// Also told each time Viz accepts a submitted frame of this client
-    /// (Chromium's `HostFrameSinkClient::OnFrameTokenChanged`), carrying the
-    /// frame's `frame_token` so browser-side visual-state waits know Viz has
-    /// ingested the frame before reading it back.
+    /// Also told each time Viz activates a submitted frame of this client
+    /// (Chromium's `HostFrameSinkClient::OnFrameTokenChanged` /
+    /// `OnRenderFrameMetadataChangedAfterActivation`), carrying both the
+    /// frame's `frame_token` and activated `LocalSurfaceId` so browser-side
+    /// visual-state waits and resize backpressure observe exact activation.
     #[must_use]
-    pub fn with_frame_token(mut self, on_token: impl Fn(u64) + Send + Sync + 'static) -> Self {
+    pub fn with_frame_token(
+        mut self,
+        on_token: impl Fn(u64, LocalSurfaceId) + Send + Sync + 'static,
+    ) -> Self {
         self.frame_token = Some(Arc::new(on_token));
         self
     }
 
-    /// Viz has accepted a frame carrying `token` from this client.
-    pub fn on_frame_token(&self, token: u64) {
+    /// Viz has activated a frame carrying `token` and `local_surface_id`
+    /// from this client.
+    pub fn on_frame_token(&self, token: u64, local_surface_id: LocalSurfaceId) {
         if let Some(on_token) = &self.frame_token {
-            on_token(token);
+            on_token(token, local_surface_id);
         }
     }
 

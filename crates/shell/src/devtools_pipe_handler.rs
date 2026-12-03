@@ -210,7 +210,7 @@ pub fn gpu_failed(error: &str) -> String {
 pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
     let size = physical(options.width, options.height, options.scale);
     let (host_tx, host_rx) = unbounded();
-    let (mut browser, context_lost) = windowless::start(
+    let (mut browser, context_lost, ui_begin_frame) = windowless::start(
         browser_window::Options {
             test_fonts: options.test_fonts,
             automation: true,
@@ -268,6 +268,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
         &mut browser,
         &mut session,
         &host_rx,
+        &ui_begin_frame,
         &context_lost,
         &commands,
         &clients,

@@ -88,10 +88,13 @@ impl OacTab {
                 match viz_rx.recv() {
                     Ok(VizMsg::FrameSink(sink, msg)) => {
                         begin_frames.did_receive(sink, &msg);
-                        if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg
+                        if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                            local_surface_id,
+                            frame,
+                        } = msg
                             && let Some(client) = clients.get(&sink)
                         {
-                            client.on_frame_token(frame.metadata.frame_token);
+                            client.on_frame_token(frame.metadata.frame_token, local_surface_id);
                         }
                     }
                     Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {

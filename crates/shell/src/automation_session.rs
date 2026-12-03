@@ -1666,7 +1666,7 @@ impl AutomationSession {
             ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::FirstFrame(_)
-            | ContentsEvent::FrameTokenChanged(_, _)
+            | ContentsEvent::FrameTokenChanged(_, _, _)
             | ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }

@@ -208,12 +208,12 @@ impl Harness {
                 }
                 VizMsg::FrameSink(sink, msg) => {
                     if let protocol::viz::CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
                         frame,
-                        ..
                     } = &msg
                         && let Some(client) = self.clients.get(&sink)
                     {
-                        client.on_frame_token(frame.metadata.frame_token);
+                        client.on_frame_token(frame.metadata.frame_token, *local_surface_id);
                     }
                     self.begin_frames.did_receive(sink, &msg);
                 }
@@ -1234,7 +1234,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
                             if first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -1247,7 +1247,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
                             if first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -1281,7 +1281,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
                             if first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -2246,7 +2246,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
                             if first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -2259,7 +2259,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
                             if first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -2293,7 +2293,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
                             if first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -3361,7 +3361,7 @@ impl OopifDisplayHarness {
                             if self.first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -3374,7 +3374,7 @@ impl OopifDisplayHarness {
                             if self.first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -3412,7 +3412,7 @@ impl OopifDisplayHarness {
                             if self.first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 }
@@ -7257,7 +7257,7 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
                 if first_frames.insert(item.sink) {
                     client.on_first_frame();
                 }
-                client.on_frame_token(item.frame_token);
+                client.on_frame_token(item.frame_token, item.local_surface_id);
             }
         }
     };
@@ -8018,7 +8018,7 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
                 if first_frames.insert(item.sink) {
                     client.on_first_frame();
                 }
-                client.on_frame_token(item.frame_token);
+                client.on_frame_token(item.frame_token, item.local_surface_id);
             }
         }
     };

@@ -468,7 +468,7 @@ fn browser_at(
 ) {
     let size = Size::new(400, 300);
     let (host_tx, host_rx) = unbounded();
-    let (browser, context_lost) = windowless::start(
+    let (browser, context_lost, _ui_begin_frame) = windowless::start(
         browser_window::Options {
             test_fonts: true,
             automation: true,
@@ -945,6 +945,7 @@ fn what_the_runner_came_to_wins_over_its_channel_closing() {
             &mut browser,
             &mut session,
             &host_rx,
+            &crossbeam_channel::never(),
             &context_lost,
             &commands,
             &crossbeam_channel::never(),

@@ -101,7 +101,7 @@ impl OopifTab {
                                     *log.frame_counts.entry(sink).or_default() += 1;
                                 }
                                 if let Some(client) = clients.get(&sink) {
-                                    client.on_frame_token(token);
+                                    client.on_frame_token(token, local_surface_id);
                                 }
                             }
                             CompositorFrameSinkMsg::SetNeedsBeginFrame(wants) => {
@@ -1886,7 +1886,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
     let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
     let mut latest_frames: HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)> = HashMap::new();
     let mut held_sink: Option<FrameSinkId> = None;
-    let mut held_tokens: Vec<(FrameSinkId, u64)> = Vec::new();
+    let mut held_tokens: Vec<(FrameSinkId, u64, LocalSurfaceId)> = Vec::new();
     let mut ready_states: Vec<(u64, Option<u64>)> = Vec::new();
     let mut frame_time = 0.0;
 
@@ -1896,7 +1896,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
                 clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
                 latest_frames: &mut HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)>,
                 held_sink: Option<FrameSinkId>,
-                held_tokens: &mut Vec<(FrameSinkId, u64)>,
+                held_tokens: &mut Vec<(FrameSinkId, u64, LocalSurfaceId)>,
                 ready_states: &mut Vec<(u64, Option<u64>)>,
                 frame_time: &mut f64| {
         while let Ok(msg) = viz_rx.try_recv() {
@@ -1920,9 +1920,9 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
                         let token = frame.metadata.frame_token;
                         latest_frames.insert(sink, (local_surface_id, frame));
                         if held_sink == Some(sink) {
-                            held_tokens.push((sink, token));
+                            held_tokens.push((sink, token, local_surface_id));
                         } else if let Some(client) = clients.get(&sink) {
-                            client.on_frame_token(token);
+                            client.on_frame_token(token, local_surface_id);
                         }
                     }
                 }
@@ -2031,9 +2031,9 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
     // Release held `FrameTokenChanged` tokens for sink_b: now #101 must settle
     // with converged parent/child LocalSurfaceIds across A -> B -> C.
     held_sink = None;
-    for (sink, token) in held_tokens.drain(..) {
+    for (sink, token, local_surface_id) in held_tokens.drain(..) {
         if let Some(client) = clients.get(&sink) {
-            client.on_frame_token(token);
+            client.on_frame_token(token, local_surface_id);
         }
     }
     while !ready_states.iter().any(|&(id, _)| id == 101) {
@@ -2424,10 +2424,14 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
                             .push((sink, format!("{msg:?}")));
                     }
                     begin_frames.did_receive(sink, &msg);
-                    if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
+                    if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
+                        frame,
+                    } = msg
+                    {
                         drawn_pump.lock().unwrap().insert(sink);
                         if let Some(client) = clients.get(&sink) {
-                            client.on_frame_token(frame.metadata.frame_token);
+                            client.on_frame_token(frame.metadata.frame_token, local_surface_id);
                         }
                     }
                 }

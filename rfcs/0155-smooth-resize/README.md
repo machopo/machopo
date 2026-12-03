@@ -1,7 +1,8 @@
 # RFC 0155：流暢 Resize（UI `BeginFrame` 合併、Resize 背壓、Commit Deadline 與 Windows DirectComposition）
 
 - 開始日期：2026-12-03
-- 狀態：👍 已接受：2026-12-03（第 1 段決定 `1A`、`2A-1` 已確認；第 2、3 段於開工前確認）
+- 狀態：🚧 已排程：2026-12-03（第 1 段決定 `1A`、`2A-1` 已確認；第 2、3 段於開工前確認）
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 承接 [RFC 0151](../0151-resize-surface-sync/README.md)（「之後的可能」中的 UI 合併與背壓、Windows DirectComposition 與 commit deadline），改善視窗邊緣與側邊欄連續拖拉調整大小時的卡頓、低幀率與 Windows 拉伸抖動。

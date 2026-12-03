@@ -113,7 +113,7 @@ where
                             if first_frames.insert(item.sink) {
                                 client.on_first_frame();
                             }
-                            client.on_frame_token(item.frame_token);
+                            client.on_frame_token(item.frame_token, item.local_surface_id);
                         }
                     }
                 };
@@ -660,7 +660,7 @@ mod tests {
                 .with_first_frame(move || {
                     let _ = first_tx.send(());
                 })
-                .with_frame_token(move |token| {
+                .with_frame_token(move |token, _| {
                     let _ = token_tx.send(token);
                 });
             tx.send(VizMsg::RegisterFrameSinkId(tab, observer)).unwrap();
@@ -758,22 +758,22 @@ mod tests {
                 .with_first_frame(move || {
                     let _ = parent_first_tx.send(());
                 })
-                .with_frame_token(move |t| {
-                    let _ = parent_tok_tx.send(t);
+                .with_frame_token(move |t, lsid| {
+                    let _ = parent_tok_tx.send((t, lsid));
                 }),
         ))
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             child,
-            BeginFrameObserver::new(|_| {}).with_frame_token(move |t| {
-                let _ = child_tok_tx.send(t);
+            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, lsid| {
+                let _ = child_tok_tx.send((t, lsid));
             }),
         ))
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             probe,
-            BeginFrameObserver::new(|_| {}).with_frame_token(move |t| {
-                let _ = probe_tok_tx.send(t);
+            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, lsid| {
+                let _ = probe_tok_tx.send((t, lsid));
             }),
         ))
         .unwrap();
@@ -828,7 +828,7 @@ mod tests {
             probe_tokens
                 .recv_timeout(Duration::from_secs(10))
                 .expect("probe processed"),
-            99
+            (99, lsid(1, 0x33))
         );
         assert!(
             parent_first.try_recv().is_err(),
@@ -845,7 +845,7 @@ mod tests {
             child_tokens
                 .recv_timeout(Duration::from_secs(10))
                 .expect("child token"),
-            20
+            (20, lsid(1, 0x22))
         );
         parent_first
             .recv_timeout(Duration::from_secs(10))
@@ -854,7 +854,7 @@ mod tests {
             parent_tokens
                 .recv_timeout(Duration::from_secs(10))
                 .expect("parent token on activation"),
-            10
+            (10, lsid(1, 0x11))
         );
 
         // 2. Zero SetNeedsBeginFrame clients: Viz thread still ticks deadlines and forces activation.
@@ -867,7 +867,7 @@ mod tests {
             parent_tokens
                 .recv_timeout(Duration::from_secs(10))
                 .expect("deadline tick activates pending frame without BeginFrame clients"),
-            11
+            (11, lsid(2, 0x11))
         );
 
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();

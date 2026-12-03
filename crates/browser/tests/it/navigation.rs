@@ -572,10 +572,13 @@ pub(crate) fn tab_launched(
             }
             match viz_rx.recv() {
                 Ok(VizMsg::FrameSink(sink, msg)) => {
-                    if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = &msg
+                    if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
+                        frame,
+                    } = &msg
                         && let Some(client) = clients.get(&sink)
                     {
-                        client.on_frame_token(frame.metadata.frame_token);
+                        client.on_frame_token(frame.metadata.frame_token, *local_surface_id);
                     }
                     begin_frames.did_receive(sink, &msg);
                 }
@@ -685,7 +688,10 @@ impl DrivenViz {
                 recv(self.viz_rx) -> msg => {
                     match msg {
                         Ok(VizMsg::FrameSink(sink, msg)) => {
-                            if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = &msg {
+                            if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                                local_surface_id,
+                                frame,
+                            } = &msg {
                                 self.frames.push(frame.metadata.frame_token);
                                 self.resources.insert(
                                     frame.metadata.frame_token,
@@ -695,6 +701,7 @@ impl DrivenViz {
                                     ContentsEvent::FrameTokenChanged(
                                         sink,
                                         frame.metadata.frame_token,
+                                        *local_surface_id,
                                     ),
                                 );
                             }

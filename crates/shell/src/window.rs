@@ -51,6 +51,9 @@ enum ShellEvent {
     /// From a renderer process, or a tab's navigation. Boxed: a navigation's
     /// response is much bigger than the other events.
     FromContents(Option<TabId>, Box<ContentsEvent>),
+    /// Viz issued a `BeginFrame` for `BROWSER_FRAME_SINK`: flush coalesced
+    /// interactive window/sidebar resizes and tick resize backpressure.
+    UiBeginFrame,
     /// The GPU was lost, and Viz has a new one: the toolbar's tiles go on
     /// it again.
     ContextLost,
@@ -350,6 +353,7 @@ impl App {
         };
 
         let proxy = self.proxy.clone();
+        let ui_begin_frame = self.proxy.clone();
         // Tiles go straight onto the GPU Viz draws with once its device is up
         // (Chromium's `ContextProvider` to the GPU process).
         let shared_images = viz::GpuSharedImages::new();
@@ -393,6 +397,9 @@ impl App {
             Box::new(SystemClipboard(clipboard)),
             Box::new(move |tab, msg| {
                 let _ = proxy.send_event(ShellEvent::FromContents(tab, Box::new(msg)));
+            }),
+            Box::new(move || {
+                let _ = ui_begin_frame.send_event(ShellEvent::UiBeginFrame);
             }),
         )?;
         // Through the pipe the tab starts with a document, as Chrome's
@@ -654,18 +661,28 @@ impl ApplicationHandler<ShellEvent> for App {
         if let WindowEvent::Resized(mut new_size) = event {
             // Overridden as soon as asked for: asked for again (and on
             // Wayland, which answers at once, taken at once).
+            let mut immediate = false;
             if let Some((asked, at)) = self.asked_size.take()
                 && new_size != asked
                 && at.elapsed() < ASKED_SIZE_KEPT
                 && let Some(applied) = running.window.request_inner_size(asked)
             {
                 new_size = applied;
+                immediate = true;
             }
-            running
-                .browser
-                .resize(size_of(new_size), f32_from_f64(scale));
             if let Some(done) = self.resized.take() {
+                running
+                    .browser
+                    .resize(size_of(new_size), f32_from_f64(scale));
                 done.done();
+            } else if immediate {
+                running
+                    .browser
+                    .resize(size_of(new_size), f32_from_f64(scale));
+            } else {
+                running
+                    .browser
+                    .schedule_resize(size_of(new_size), f32_from_f64(scale));
             }
         }
         if let WindowEvent::RedrawRequested = event {
@@ -677,10 +694,10 @@ impl ApplicationHandler<ShellEvent> for App {
             WindowEvent::CloseRequested => return self.exit(event_loop),
             // Above: they go to Viz too.
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {}
-            // A `Resized` with the new physical size follows. A forced
-            // scale stays.
+            // A `Resized` with the new physical size follows; both coalesce
+            // onto the next Viz `BeginFrame`. A forced scale stays.
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                view.resize(
+                view.schedule_resize(
                     size_of(running.window.inner_size()),
                     f32_from_f64(running.forced_scale.unwrap_or(scale_factor)),
                 );
@@ -791,6 +808,11 @@ impl ApplicationHandler<ShellEvent> for App {
                     session.on_contents_event(tab, &event, &mut running.browser);
                 }
                 running.browser.view_mut().on_contents_event(tab, event)
+            }
+            ShellEvent::UiBeginFrame => {
+                running.browser.on_ui_begin_frame();
+                running.apply();
+                return;
             }
             ShellEvent::ContextLost => {
                 running.browser.view_mut().did_lose_context();

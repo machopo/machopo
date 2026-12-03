@@ -306,6 +306,8 @@ pub struct BrowserView {
     /// Live web views last placed as `Layer::Surface`, physical px, corners,
     /// and acceptable surface range.
     surfaces_drawn: Vec<(Rect, f32, SurfaceRange)>,
+    /// Device scale factor at which `surfaces_drawn` was last submitted.
+    scale_drawn: f32,
     /// Viz channel for `BROWSER_FRAME_SINK`'s `FrameSinkHierarchy` updates.
     viz: Sender<VizMsg>,
     /// Child sinks currently registered under `BROWSER_FRAME_SINK` in Viz.
@@ -313,6 +315,12 @@ pub struct BrowserView {
     /// Physical px.
     size: Size,
     scale: f32,
+    /// Latest interactive `(size, scale)` coalesced until the next Viz
+    /// `BeginFrame` for `BROWSER_FRAME_SINK`.
+    pending_resize: Option<(Size, f32)>,
+    /// Latest interactive sidebar width (CSS px) coalesced until the next Viz
+    /// `BeginFrame` for `BROWSER_FRAME_SINK` (or mouse-up).
+    pending_sidebar_width: Option<f32>,
     /// Where the window is on the screen, CSS px.
     origin: PointF,
     local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
@@ -370,25 +378,55 @@ impl BrowserView {
         test_fonts: bool,
         clipboard: Box<dyn Clipboard>,
     ) -> Self {
-        // The toolbar's tiles go to the GPU as a renderer's do: by
-        // messages to Viz, which tells this client when it has done with
-        // a tile's pixels.
-        let shared_images = gpu.is_some().then(|| {
+        Self::new_with_begin_frame(
+            web_contents,
+            hosts,
+            viz,
+            gpu,
+            test_fonts,
+            clipboard,
+            Box::new(|| {}),
+        )
+    }
+
+    /// Like [`Self::new`], invoking `on_begin_frame` on Viz's thread whenever
+    /// Viz issues a `BeginFrame` for `BROWSER_FRAME_SINK`. The embedder wakes
+    /// the UI thread to call [`Self::on_ui_begin_frame`].
+    pub fn new_with_begin_frame(
+        web_contents: WebContents,
+        hosts: RenderProcessHosts,
+        viz: Sender<VizMsg>,
+        gpu: Option<Arc<dyn ContextProvider>>,
+        test_fonts: bool,
+        clipboard: Box<dyn Clipboard>,
+        on_begin_frame: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        // Register `BROWSER_FRAME_SINK` with Viz unconditionally so interactive
+        // resize coalescing can subscribe to Viz's 60 Hz `BeginFrame` cadence
+        // both with and without GPU shared images. With `gpu`, also listen for
+        // shared-image pixel return notifications.
+        let (shared_images, client) = if gpu.is_some() {
             let sink = CompositorFrameSinkSender::new(BROWSER_FRAME_SINK, viz.clone());
             let images = compositor::SharedImages::new(move |msg| {
                 let _ = sink.send(msg);
             });
             let returned = Arc::downgrade(&images);
-            let client = protocol::viz::BeginFrameObserver::new(|_| {}).with_pixels_returned(
-                move |mailbox| {
-                    if let Some(images) = returned.upgrade() {
-                        images.pixels_returned(mailbox);
-                    }
-                },
-            );
-            let _ = viz.send(VizMsg::RegisterFrameSinkId(BROWSER_FRAME_SINK, client));
-            images
-        });
+            let client = protocol::viz::BeginFrameObserver::new(move |_| {
+                on_begin_frame();
+            })
+            .with_pixels_returned(move |mailbox| {
+                if let Some(images) = returned.upgrade() {
+                    images.pixels_returned(mailbox);
+                }
+            });
+            (Some(images), client)
+        } else {
+            let client = protocol::viz::BeginFrameObserver::new(move |_| {
+                on_begin_frame();
+            });
+            (None, client)
+        };
+        let _ = viz.send(VizMsg::RegisterFrameSinkId(BROWSER_FRAME_SINK, client));
         let frame_sink = ChannelLayerTreeFrameSink::new(CompositorFrameSinkSender::new(
             BROWSER_FRAME_SINK,
             viz.clone(),
@@ -425,10 +463,13 @@ impl BrowserView {
             sad_tab: SadTab::new(),
             sad_drawn: Vec::new(),
             surfaces_drawn: Vec::new(),
+            scale_drawn: 1.0,
             viz,
             registered_hierarchy: HashSet::new(),
             size: Size::new(0, 0),
             scale: 1.0,
+            pending_resize: None,
+            pending_sidebar_width: None,
             origin: PointF::new(0.0, 0.0),
             local_surface_id_allocator: ParentLocalSurfaceIdAllocator::default(),
             pointer: PointF::new(0.0, 0.0),
@@ -1140,9 +1181,32 @@ impl BrowserView {
         self.update();
     }
 
-    /// The window is `size` physical px at `scale`.
+    /// The window is `size` physical px at `scale`. Immediate path: clears any
+    /// coalesced interactive resize and backpressure and submits a new frame
+    /// right away (used for initial sizing, automation `SetBounds`, and window
+    /// restore from empty size).
     pub fn resize(&mut self, size: Size, scale: f32) {
+        self.pending_resize = None;
+        let sidebar_changed = self.pending_sidebar_width.take().is_some_and(|width| {
+            let width = self.sidebar_width_in_window(width);
+            if width != self.sidebar_width {
+                self.sidebar_width = width;
+                true
+            } else {
+                false
+            }
+        });
         if (size, scale) == (self.size, self.scale) {
+            if sidebar_changed {
+                self.close_popup_bubble();
+                self.relayout();
+                self.update();
+            } else if !self.size.is_empty() {
+                self.place_web_views(false);
+                self.update();
+            } else {
+                self.update_ui_needs_begin_frame();
+            }
             return;
         }
         self.size = size;
@@ -1156,20 +1220,134 @@ impl BrowserView {
         self.update();
     }
 
+    /// Schedules an interactive window resize (`size` physical px at `scale`)
+    /// to flush on the next Viz `BeginFrame`, coalescing high-frequency OS
+    /// resize and DPI-change events.
+    ///
+    /// Initial sizing from an empty (`0x0`) window bypasses coalescing so the
+    /// first frame is submitted without waiting for a `BeginFrame`.
+    pub fn schedule_resize(&mut self, size: Size, scale: f32) {
+        if self.size.is_empty() {
+            self.resize(size, scale);
+            return;
+        }
+        if (size, scale) == (self.size, self.scale) {
+            self.pending_resize = None;
+            self.update_ui_needs_begin_frame();
+            return;
+        }
+        if self.pending_resize == Some((size, scale)) {
+            return;
+        }
+        self.pending_resize = Some((size, scale));
+        self.update_ui_needs_begin_frame();
+    }
+
+    /// Handles a Viz `BeginFrame` for `BROWSER_FRAME_SINK`: ticks interactive
+    /// resize backpressure deadlines, flushes coalesced window/sidebar resizes
+    /// (and any deferred per-tab resize whose backpressure cleared), and always
+    /// answers Viz with either a submitted `CompositorFrame` or
+    /// `DidNotProduceFrame`.
+    ///
+    /// Returns `Some(new_size)` if the window output size changed on this
+    /// frame so the caller can send `DisplayMsg::Resize(new_size)` on the same
+    /// FIFO Viz channel immediately after the root frame.
+    pub fn on_ui_begin_frame(&mut self) -> Option<Size> {
+        for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
+            contents.tick_resize_backpressure();
+        }
+
+        let pending_resize = self.pending_resize.take();
+        let pending_sidebar = self.pending_sidebar_width.take();
+
+        let mut output_resized = None;
+        let mut needs_update = false;
+
+        if let Some((size, scale)) = pending_resize
+            && (size, scale) != (self.size, self.scale)
+        {
+            if size != self.size {
+                output_resized = Some(size);
+            }
+            self.size = size;
+            self.scale = scale;
+            self.close_popup(PopupMenuResult::Canceled { by_press: false });
+            self.close_popup_bubble();
+            if let Some(width) = pending_sidebar {
+                self.sidebar_width = self.sidebar_width_in_window(width);
+            }
+            self.relayout_interactive();
+            let local_surface_id = self.local_surface_id_allocator.generate_id();
+            self.compositor
+                .set_viewport_rect_and_scale(size, scale, local_surface_id);
+            needs_update = true;
+        } else if let Some(width) = pending_sidebar {
+            let width = self.sidebar_width_in_window(width);
+            if width != self.sidebar_width {
+                self.close_popup_bubble();
+                self.sidebar_width = width;
+                self.relayout_interactive();
+                needs_update = true;
+            }
+        }
+
+        let mut flushed_deferred = false;
+        for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
+            if contents.flush_deferred_resize() {
+                flushed_deferred = true;
+            }
+        }
+        if flushed_deferred {
+            needs_update = true;
+        }
+
+        let submitted = if needs_update { self.update() } else { false };
+        if !submitted {
+            // Viz's `BeginFrameSource` marks this sink `pending` until it sees
+            // either a submitted frame or `DidNotProduceFrame`.
+            self.compositor.did_not_produce_frame();
+        }
+        self.update_ui_needs_begin_frame();
+        output_resized
+    }
+
+    fn wants_ui_begin_frame(&self) -> bool {
+        self.pending_resize.is_some()
+            || self.pending_sidebar_width.is_some()
+            || self
+                .tabs
+                .iter()
+                .chain(self.others.iter())
+                .any(WebContents::has_pending_resize_work)
+    }
+
+    fn update_ui_needs_begin_frame(&mut self) {
+        let needs = self.wants_ui_begin_frame();
+        self.compositor.set_needs_begin_frame(needs);
+    }
+
     /// Lays the UI out again, puts the web views where it says, and tells
     /// each renderer its size (`RenderWidgetHostViewAura::SetBounds`). A new
     /// scale alone needs no new frame of the UI: its layer's tiles are
     /// rastered again at it.
     fn relayout(&mut self) {
         self.sync_ui();
-        self.place_web_views();
+        self.place_web_views(false);
+        self.send_screen_rects();
+    }
+
+    /// Like [`Self::relayout`], using `WebContents::resize_interactive` so
+    /// in-flight resize backpressure is preserved during continuous drags.
+    fn relayout_interactive(&mut self) {
+        self.sync_ui();
+        self.place_web_views(true);
         self.send_screen_rects();
     }
 
     /// The web views where the UI lays them out now, each renderer told its
-    /// size (`WebContents::resize` skips the same one). A web view no more
-    /// shown lets go of the pointer's capture.
-    fn place_web_views(&mut self) {
+    /// size (`WebContents::resize` / `resize_interactive` skips the same one).
+    /// A web view no more shown lets go of the pointer's capture.
+    fn place_web_views(&mut self, interactive: bool) {
         let placed = self.chrome.web_views(self.scale);
         let scale = self.scale;
         self.web_views = placed
@@ -1178,7 +1356,11 @@ impl BrowserView {
                 if !bounds.is_empty()
                     && let Some(contents) = self.contents_mut(tab)
                 {
-                    contents.resize(bounds.size(), scale);
+                    if interactive {
+                        contents.resize_interactive(bounds.size(), scale);
+                    } else {
+                        contents.resize(bounds.size(), scale);
+                    }
                 }
                 WebView {
                     contents: tab,
@@ -1551,18 +1733,35 @@ impl BrowserView {
                 }
             }
         }
+        if !pressed
+            && self.buttons == 0
+            && let Some(width) = self.pending_sidebar_width.take()
+        {
+            let width = self.sidebar_width_in_window(width);
+            if width != self.sidebar_width {
+                self.close_popup_bubble();
+                self.sidebar_width = width;
+                self.relayout();
+            }
+        }
         self.update();
     }
 
-    /// The sidebar `width` CSS px wide, as far as it may be in this window
-    /// (`sidebar_width_in_window`).
+    /// Schedules the sidebar `width` CSS px wide, as far as it may be in this
+    /// window (`sidebar_width_in_window`), to flush on the next Viz
+    /// `BeginFrame` (or immediately on mouse-up).
     fn resize_sidebar(&mut self, width: f32) {
         let width = self.sidebar_width_in_window(width);
-        if width != self.sidebar_width {
-            self.close_popup_bubble();
-            self.sidebar_width = width;
-            self.relayout();
+        if width == self.sidebar_width {
+            self.pending_sidebar_width = None;
+            self.update_ui_needs_begin_frame();
+            return;
         }
+        if self.pending_sidebar_width == Some(width) {
+            return;
+        }
+        self.pending_sidebar_width = Some(width);
+        self.update_ui_needs_begin_frame();
     }
 
     /// `width` as wide as the sidebar may be in this window: not narrower
@@ -2008,6 +2207,7 @@ impl BrowserView {
                     contents.on_navigation_event_with(hosts, &mut peers, event);
                 }
                 self.forget_replaced_renderer(tab);
+                self.update_ui_needs_begin_frame();
                 Vec::new()
             }
         }
@@ -2386,14 +2586,24 @@ impl BrowserView {
         ))
     }
 
-    /// Draws the browser's frame if anything in it changed: the tab strip
-    /// or the toolbar, the window's size, or a web view's surface.
-    fn update(&mut self) {
+    /// Returns the live `WebContents` whose main frame sink is `sink`, if any.
+    fn contents_for_sink(&self, sink: FrameSinkId) -> Option<&WebContents> {
+        self.tabs
+            .iter()
+            .chain(self.others.iter())
+            .find(|contents| contents.frame_sink_id() == sink)
+    }
+
+    /// Composites a frame if anything changed since the last one: the page
+    /// or the toolbar, the window's size, or a web view's surface. Returns
+    /// `true` if a `CompositorFrame` was submitted to Viz.
+    fn update(&mut self) -> bool {
         self.sync_ui();
-        self.place_web_views();
+        self.place_web_views(true);
         self.sync_focus();
         if self.size.is_empty() {
-            return;
+            self.update_ui_needs_begin_frame();
+            return false;
         }
         let scale = self.scale;
         let css = move |rect: Rect| rect.to_f32().scale(1.0 / scale);
@@ -2554,14 +2764,22 @@ impl BrowserView {
                 };
                 // Request Viz's 4-frame activation sync when an already-embedded
                 // surface advances its sequence number (window/sidebar resize or
-                // DSF change). Pure chrome redraws (typing in the omnibox) and
-                // cross-site swaps keep `None` so slow pages never stall UI.
-                let resized = self.surfaces_drawn.iter().any(|(_, _, prev)| {
+                // DSF change), or when its embedded bounds/scale changed while
+                // interactive resize backpressure is still awaiting Viz
+                // activation of the in-flight `LocalSurfaceId` (avoiding a
+                // deadline-0 frame that would cancel the pending sync wait).
+                // Pure chrome redraws (typing in the omnibox) and cross-site
+                // swaps keep `None` so slow pages never stall UI.
+                let resized = self.surfaces_drawn.iter().any(|(prev_bounds, _, prev)| {
                     prev.end.frame_sink_id == surface_range.end.frame_sink_id
-                        && prev
+                        && (prev
                             .end
                             .local_surface_id
                             .is_older_than(&surface_range.end.local_surface_id)
+                            || ((*prev_bounds != bounds || scale != self.scale_drawn)
+                                && self
+                                    .contents_for_sink(surface_range.end.frame_sink_id)
+                                    .is_some_and(WebContents::is_resize_ack_pending)))
                 });
                 layers.push(Layer::Surface(SurfaceLayer {
                     id: LayerId(id),
@@ -2602,10 +2820,15 @@ impl BrowserView {
             self.compositor.set_layers(layers, trees);
             self.sad_drawn = sad;
             self.surfaces_drawn = surfaces;
+            self.scale_drawn = scale;
         }
-        if self.compositor.needs_commit() {
-            self.compositor.composite();
-        }
+        let submitted = if self.compositor.needs_commit() {
+            self.compositor.composite().is_some()
+        } else {
+            false
+        };
+        self.update_ui_needs_begin_frame();
+        submitted
     }
 
     /// Keeps Viz's `FrameSinkHierarchy` for `BROWSER_FRAME_SINK` in sync with
