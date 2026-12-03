@@ -860,6 +860,14 @@ def summary_difference(got: dict, want: dict, ignored: set[str] = frozenset(), w
 
 # --- the server -----------------------------------------------------------
 
+class _HTTPServer(ThreadingHTTPServer):
+    # Python's default (`request_queue_size = 5`) drops loopback SYNs when a
+    # page bursts more than 6 concurrent HTTP/1.0 connections at once (machopo
+    # does not cap concurrent HTTP/1.1 connections per host), causing 1 s Linux
+    # TCP SYN retransmits while loading a suite.
+    request_queue_size = 128
+
+
 class Server:
     """The files under `root` over HTTP on a port of its own, and what
     pages post (to any path). A benchmark's server derives from it to add
@@ -894,7 +902,7 @@ class Server:
                 self.end_headers()
                 self.wfile.write(body)
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = _HTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 

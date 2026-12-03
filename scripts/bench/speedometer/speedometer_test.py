@@ -376,6 +376,11 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.server.get("/__machopo__/nothing.js"), (None, ""))
         self.assertEqual(self.server.get("/suites/")[0], None)
 
+    def test_the_listen_backlog_takes_a_burst_of_connections(self):
+        # Python's default (`5`) overflows when a page opens many HTTP/1.0
+        # connections at once, triggering 1 s TCP SYN retransmits on Linux.
+        self.assertGreaterEqual(self.server.httpd.request_queue_size, 128)
+
 
 # A browser's end of the pipe: before each answer, an event and, for
 # `Twice.answer`, an answer to no one; `Browser.close` answers and ends.
