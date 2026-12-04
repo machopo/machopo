@@ -650,36 +650,43 @@ impl ScriptEngine for WasmEngine {
         local_token: LocalFrameToken,
         devtools_token: DevToolsFrameToken,
     ) -> FrameId {
-        // Its frame, with no parent here: its number is the DOM's.
-        let id = self
-            .dom()
-            .mutate(|cx| dom_api::frame_tree::new_root_frame(cx, page));
-        self.dom().read(|cx| {
-            dom_api::frame_tree::set_tokens(cx, id, local_token.0, devtools_token);
-        });
-        self.frames.create_local_root(id, ());
-        id
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames
+            .new_local_root(dom, page, local_token, devtools_token, ())
     }
 
     fn destroy_local_root(&mut self, root: FrameId) -> Option<Box<dyn FrameLayout>> {
         self.drop_scripts_for(root);
-        let document = self.root_document(root);
-        let removed = self
-            .dom
-            .as_ref()
-            .and_then(|dom| self.frames.remove_local_root(dom, root));
-        if removed.is_some() {
-            self.dom().mutate(|cx| {
-                if let Some(document) = &document {
-                    cx.discard_document(document.get(cx.gc));
-                }
-                // One that never had a document too.
-                if let Some(frame) = cx.frame(root.0) {
-                    cx.detach_frame(frame);
-                }
-            });
-        }
+        drop(dom_api::destroy_local_root(&mut self.host(), root));
         self.layouts.remove(root)
+    }
+
+    fn swap_local_root_to_remote(
+        &mut self,
+        root: FrameId,
+        init: dom_api::RemoteFrameInit,
+    ) -> Option<Box<dyn FrameLayout>> {
+        // One with no document isn't swapped, and keeps its scripts.
+        self.frames.get(root)?;
+        self.drop_scripts_for(root);
+        if dom_api::swap_local_root_to_remote(&mut self.host(), root, init) {
+            self.layouts.remove(root)
+        } else {
+            None
+        }
+    }
+
+    /// A guest has no `message` event to hear one by: the message is
+    /// dropped, as for a frame that isn't here.
+    fn post_message_event(
+        &mut self,
+        _: LocalFrameToken,
+        _: Option<dom_api::RemoteFrameToken>,
+        _: String,
+        _: Option<String>,
+        _: dom_api::TransferableMessage,
+    ) -> bool {
+        false
     }
 
     fn has_local_root(&mut self, root: FrameId) -> bool {

@@ -36,7 +36,7 @@ pub(crate) struct RootRealms {
 
 pub(crate) type Frames = dom_api::Frames<V8Frames>;
 pub(crate) type Frame = dom_api::LocalFrame<V8Frames>;
-pub(crate) use dom_api::{Pending, RemoteFrame};
+pub(crate) use dom_api::Pending;
 
 /// A frame's record with its realm `context`, and no modules yet.
 pub(crate) fn new_frame(
@@ -960,6 +960,19 @@ pub(crate) fn realms_gone(scope: &mut Scope<'_, '_, '_>, removed: &[Frame]) {
     for removed in removed {
         crate::devtools::realm_destroyed(scope.scope(), &removed.engine.context);
     }
+}
+
+/// Local root `root` is gone (`ScriptHost::local_root_gone`): what a test
+/// of its reported and never was asked for is dropped, and its inspector
+/// context group, `context_group`, is told every realm in it went (the
+/// other local roots' groups stay as they are).
+pub(crate) fn local_root_gone(scope: &mut Scope<'_, '_, '_>, root: FrameId, context_group: i32) {
+    scope
+        .state_mut()
+        .0
+        .harness_results
+        .retain(|(of, _)| *of != Some(root));
+    crate::devtools::realms_cleared(scope.scope(), context_group);
 }
 
 /// `frame`'s document is to leave its realm for another process, the

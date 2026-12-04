@@ -1,0 +1,235 @@
+# Stage 4c (a local root made, destroyed and swapped for a proxy: dom_api's, the engine told as the root goes):
+# `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-stage4c.toml`, under a memory limit
+# (see `progress.md`).
+test = ["cargo", "test", "-q", "-p", "dom_api", "-p", "dom_js", "-p", "dom_wasm"]
+timeout = 1800
+
+[[mutant]]
+name = "a new local root has no tokens"
+file = "crates/dom_api/src/frames.rs"
+from = '''        dom.read(|cx| crate::frame_tree::set_tokens(cx, id, token.0, devtools_token));'''
+to = '''        let _ = (token, devtools_token);'''
+
+[[mutant]]
+name = "a local root gone keeps its workers"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    let (data, removed) = host.with_frames(|frames, dom| frames.remove_local_root(dom, root))?;
+    let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
+    host.terminate_workers(&documents);'''
+to = '''    let (data, removed) = host.with_frames(|frames, dom| frames.remove_local_root(dom, root))?;
+    let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
+    let _ = H::terminate_workers;'''
+
+[[mutant]]
+name = "a local root gone keeps its frame in the tree"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                cx.detach_frame(frame);'''
+to = '''                let _ = frame;'''
+
+[[mutant]]
+name = "a local root gone leaves the openers"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        });
+        frames.clear_openers_to(dom, &documents);'''
+to = '''        });
+        let _ = (&frames, &documents);'''
+
+[[mutant]]
+name = "a local root gone isn't told to its loads' host"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            sink.frame_gone(frame.id);'''
+to = '''            let _ = (sink, frame.id);'''
+
+[[mutant]]
+name = "a local root gone isn't told to the engine"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.local_root_gone(root, &data, &removed);'''
+to = '''    let _ = (H::local_root_gone, &data);'''
+
+[[mutant]]
+name = "a root with no document is swapped"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    let Some(before) = host.with_frames(|frames, _| frames.document(root)) else {
+        return false;'''
+to = '''    let Some(before) = host.with_frames(|frames, _| frames.document(root)) else {
+        return true;'''
+
+[[mutant]]
+name = "a main frame swapped isn't told its window leaves"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.window_leaving(root);'''
+to = '''    let _ = H::window_leaving;'''
+
+[[mutant]]
+name = "a main frame's proxy has no origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            );
+            cx.set_remote_window_origin(window, replicated_origin(&init.replication));'''
+to = '''            );
+            let _ = replicated_origin(&init.replication);'''
+
+[[mutant]]
+name = "a main frame's proxy has no tokens"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            );
+            cx.set_remote_window_origin(window, replicated_origin(&init.replication));
+            let id = frame_tree::of_remote_window(cx, window);
+            if let Some(id) = id {
+                frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);'''
+to = '''            );
+            cx.set_remote_window_origin(window, replicated_origin(&init.replication));
+            let id = frame_tree::of_remote_window(cx, window);
+            if let Some(id) = id {
+                let _ = init.devtools_token;'''
+
+[[mutant]]
+name = "a main frame's proxy has no sandbox flags"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            );
+            cx.set_remote_window_origin(window, replicated_origin(&init.replication));
+            let id = frame_tree::of_remote_window(cx, window);
+            if let Some(id) = id {
+                frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
+                frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);'''
+to = '''            );
+            cx.set_remote_window_origin(window, replicated_origin(&init.replication));
+            let id = frame_tree::of_remote_window(cx, window);
+            if let Some(id) = id {
+                frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
+                let _ = init.replication.sandbox;'''
+
+[[mutant]]
+name = "a main frame swapped leaves the openers"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        frames.retarget_openers(
+            dom,
+            &WindowRoot::Local(before),
+            &WindowRoot::Remote(window.clone()),
+        );'''
+to = '''        let _ = (&frames, before);'''
+
+[[mutant]]
+name = "a main frame swapped stays"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    let removed = destroy_local_root(host, root).unwrap_or_default();'''
+to = '''    let removed: Vec<LocalFrame<H::Engine>> = Vec::new();'''
+
+[[mutant]]
+name = "a main frame's proxy isn't the main frame"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.with_frames(|_, dom| dom.mutate(|cx| frame_tree::set_main_frame(cx, id)));'''
+to = '''    host.with_frames(|_, _| ());'''
+
+[[mutant]]
+name = "a main frame's proxy takes no realm's global proxy"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.make_remote_window_proxy(&window, replaced.map(|frame| &frame.engine));'''
+to = '''    host.make_remote_window_proxy(
+        &window,
+        replaced.map(|frame| &frame.engine).filter(|_| false),
+    );'''
+
+[[mutant]]
+name = "a main frame's proxy has no global proxy"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.make_remote_window_proxy(&window, replaced.map(|frame| &frame.engine));'''
+to = '''    let _ = (&window, replaced);'''
+
+[[mutant]]
+name = "a main frame's proxy isn't recorded"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.with_frames(|frames, _| {
+        frames.push_remote(RemoteFrame {
+            id,
+            surface_id: None,
+            crashed: false,
+        });
+    });
+    true'''
+to = '''    let _ = id;
+    true'''
+
+[[mutant]]
+name = "a main frame swapped says it wasn't"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.with_frames(|frames, _| {
+        frames.push_remote(RemoteFrame {
+            id,
+            surface_id: None,
+            crashed: false,
+        });
+    });
+    true'''
+to = '''    host.with_frames(|frames, _| {
+        frames.push_remote(RemoteFrame {
+            id,
+            surface_id: None,
+            crashed: false,
+        });
+    });
+    false'''
+
+[[mutant]]
+name = "V8: every local root shares an inspector group"
+file = "crates/dom_js/src/engine.rs"
+from = '''        let context_group = state.context_groups.get_next();'''
+to = '''        let context_group = 1;'''
+
+[[mutant]]
+name = "V8: a local root gone keeps its layout"
+file = "crates/dom_js/src/engine.rs"
+from = '''            dom_api::destroy_local_root(&mut Host { scope: &mut scope }, root)?;
+        }
+        self.state().layouts.remove(root)'''
+to = '''            dom_api::destroy_local_root(&mut Host { scope: &mut scope }, root)?;
+        }
+        None'''
+
+[[mutant]]
+name = "V8: a main frame swapped keeps its layout"
+file = "crates/dom_js/src/engine.rs"
+from = '''        if swapped {
+            self.state().layouts.remove(root)'''
+to = '''        if swapped && false {
+            self.state().layouts.remove(root)'''
+
+[[mutant]]
+name = "V8: a local root gone keeps its test results"
+file = "crates/dom_js/src/frames.rs"
+from = '''        .retain(|(of, _)| *of != Some(root));'''
+to = '''        .retain(|(of, _)| *of != Some(root) || true);'''
+
+[[mutant]]
+name = "V8: a local root gone isn't told to the inspector"
+file = "crates/dom_js/src/frames.rs"
+from = '''    crate::devtools::realms_cleared(scope.scope(), context_group);'''
+to = '''    let _ = context_group;'''
+
+[[mutant]]
+name = "V8: a local root gone isn't told to the engine"
+file = "crates/dom_js/src/listeners.rs"
+from = '''        crate::frames::local_root_gone(self.scope, root, data.engine.context_group);'''
+to = '''        let _ = (root, data);'''
+
+[[mutant]]
+name = "wasm: a local root isn't destroyed"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        drop(dom_api::destroy_local_root(&mut self.host(), root));'''
+to = '''        let _ = Self::host;'''
+
+[[mutant]]
+name = "wasm: a local root gone keeps its layout"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        drop(dom_api::destroy_local_root(&mut self.host(), root));
+        self.layouts.remove(root)'''
+to = '''        drop(dom_api::destroy_local_root(&mut self.host(), root));
+        None'''
+
+[[mutant]]
+name = "wasm: a main frame isn't swapped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        if dom_api::swap_local_root_to_remote(&mut self.host(), root, init) {'''
+to = '''        if {
+            let _ = init;
+            false
+        } {'''

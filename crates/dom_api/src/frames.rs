@@ -197,6 +197,24 @@ impl<E: FrameEngine> Frames<E> {
         self.remote_frames.retain(|id, _| !gone.contains(&id.0));
     }
 
+    /// A new local root of `page` (Blink's `WebLocalFrameImpl::CreateMainFrame`
+    /// and `CreateLocalChild` for a frame whose parent is of another
+    /// process): its frame in the DOM's tree, with no parent here, which
+    /// the browser knows by `token` and DevTools by `devtools_token`, and
+    /// its records, `engine` the engine's own of them. Its frame's number.
+    pub fn new_local_root(
+        &mut self,
+        dom: &mut Dom,
+        page: PageId,
+        token: LocalFrameToken,
+        devtools_token: crate::DevToolsFrameToken,
+        engine: E::Root,
+    ) -> FrameId {
+        let id = dom.mutate(|cx| crate::frame_tree::new_root_frame(cx, page));
+        dom.read(|cx| crate::frame_tree::set_tokens(cx, id, token.0, devtools_token));
+        self.create_local_root(id, engine)
+    }
+
     /// The records of a new local root, `id` its frame's number (the
     /// DOM's: `new_root_frame`).
     pub fn create_local_root(&mut self, id: FrameId, engine: E::Root) -> FrameId {

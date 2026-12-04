@@ -201,6 +201,99 @@ pub fn frames_gone<H: ScriptHost>(
     removed
 }
 
+/// Local root `root` goes, with every frame below it (Blink's
+/// `LocalFrame::Detach` of a local root as its `WebFrameWidget` closes):
+/// their records out, their workers terminated, their documents discarded
+/// and the root's frame out of the DOM's tree, the openers that were
+/// their windows cleared, their loads' host told, and what the engine
+/// kept for the root gone. No `unload` fires: the browser asked for that
+/// before, if it was to. The frames' records, for what the caller hands
+/// on of them; none if `root` is no local root.
+pub fn destroy_local_root<H: ScriptHost>(
+    host: &mut H,
+    root: FrameId,
+) -> Option<Vec<LocalFrame<H::Engine>>> {
+    let (data, removed) = host.with_frames(|frames, dom| frames.remove_local_root(dom, root))?;
+    let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
+    host.terminate_workers(&documents);
+    host.with_frames(|frames, dom| {
+        dom.mutate(|cx| {
+            // Every frame below goes with it, its document discarded;
+            // the root's leaves its remote parent's children.
+            if let Some(frame) = cx.frame(root.0) {
+                cx.detach_frame(frame);
+            }
+        });
+        frames.clear_openers_to(dom, &documents);
+    });
+    if let Some(sink) = &data.load_sink {
+        for frame in &removed {
+            sink.frame_gone(frame.id);
+        }
+    }
+    host.local_root_gone(root, &data, &removed);
+    Some(removed)
+}
+
+/// `destroy_local_root` for a main frame whose document goes to another
+/// process while windows here still reach it (Blink's `Frame::Swap` of a
+/// local main frame for a `RemoteFrame`, as `Unload` asks with a proxy's
+/// token): the proxy `init` describes is its page's main frame from now,
+/// its window the one script held (the global proxy of the realm that
+/// went, handed on after its frame is detached, as Blink's
+/// `Frame::SwapImpl`), and the windows whose `opener` it was have that one
+/// as theirs. Whether it was swapped: a root with no document isn't.
+pub fn swap_local_root_to_remote<H: ScriptHost>(
+    host: &mut H,
+    root: FrameId,
+    init: RemoteFrameInit,
+) -> bool {
+    let Some(before) = host.with_frames(|frames, _| frames.document(root)) else {
+        return false;
+    };
+    host.window_leaving(root);
+    let made = host.with_frames(|frames, dom| {
+        let (window, id) = dom.mutate(|cx| {
+            let window = cx.create_remote_window(
+                init.token.0,
+                init.replication.name.clone(),
+                dom::RemoteWindowParent::Top(cx.page(init.page.0)),
+            );
+            cx.set_remote_window_origin(window, replicated_origin(&init.replication));
+            let id = frame_tree::of_remote_window(cx, window);
+            if let Some(id) = id {
+                frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
+                frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
+            }
+            (Persistent::new(cx.gc, window), id)
+        });
+        // What opened through it keeps it as its opener: before the
+        // local root's windows' are cleared with it.
+        frames.retarget_openers(
+            dom,
+            &WindowRoot::Local(before),
+            &WindowRoot::Remote(window.clone()),
+        );
+        Some((window, id?))
+    });
+    let Some((window, id)) = made else {
+        return false;
+    };
+    let removed = destroy_local_root(host, root).unwrap_or_default();
+    // The page's main frame is the proxy now.
+    host.with_frames(|_, dom| dom.mutate(|cx| frame_tree::set_main_frame(cx, id)));
+    let replaced = removed.iter().find(|frame| frame.id == root);
+    host.make_remote_window_proxy(&window, replaced.map(|frame| &frame.engine));
+    host.with_frames(|frames, _| {
+        frames.push_remote(RemoteFrame {
+            id,
+            surface_id: None,
+            crashed: false,
+        });
+    });
+    true
+}
+
 /// A child frame of `parent` went with its iframe, and those below it:
 /// `gone`, the frames the DOM took out of its tree, its own first, which
 /// the browser knows by `token`.

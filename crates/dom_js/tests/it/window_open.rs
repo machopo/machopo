@@ -989,6 +989,30 @@ fn local_root_take_harness_results_isolates_siblings() {
     );
 }
 
+/// What a local root's test reported and nobody asked for goes with it.
+#[test]
+fn a_local_root_destroyed_takes_its_harness_results_with_it() {
+    let (mut engine, opener_root, _, client) =
+        setup("https://example.test/opener", OpenMode::Allow);
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "const w = window.open(''); \
+         w.testRunner.reportHarnessResults('from-popup'); \
+         testRunner.reportHarnessResults('from-opener');",
+    );
+    let popup_root = engine
+        .frame_of_token(client.opened_tokens()[0])
+        .expect("popup frame");
+    drop(engine.destroy_local_root(popup_root));
+    assert_eq!(
+        engine.take_harness_results(),
+        Some("from-opener".to_owned())
+    );
+    assert_eq!(engine.take_harness_results(), None);
+}
+
 struct RecordingLayout {
     children: Rc<RefCell<Vec<FrameId>>>,
 }

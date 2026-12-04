@@ -1186,7 +1186,14 @@ fn a_local_root_in_the_main_proxys_place_is_the_main_frame() {
     let back = RemoteFrameToken([0x33; 16]);
     let mut init = proxy(page, back, None, true);
     init.replication.sandbox = SandboxFlags::SCRIPTS;
-    engine.swap_local_root_to_remote(root, init);
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_layout(Box::new(RecordingLayout {
+            log: LayoutLog::default(),
+        }));
+    // Its layout is the caller's from then.
+    assert!(engine.swap_local_root_to_remote(root, init).is_some());
     assert!(!engine.is_main_frame_root(root));
     assert!(engine.remote_frame_info(back).unwrap().is_main_frame);
     assert_eq!(told(&mut engine, back).2, SandboxFlags::SCRIPTS);

@@ -1086,3 +1086,152 @@ fn only_a_frame_at_an_iframe_is_swapped_and_a_pages_proxies_go_with_it() {
     assert_eq!(frames(&mut engine), [false, false]);
     assert!(engine.remote_frame_info(TOP).is_none());
 }
+
+/// The frames a loads' host was told are gone.
+struct Gone(Rc<RefCell<Vec<dom_api::FrameId>>>);
+
+impl dom_api::LoadSink for Gone {
+    fn start_fetch(
+        &mut self,
+        _: dom_api::FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn register_blob_url(&self, _: dom_api::FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, frame: dom_api::FrameId) {
+        self.0.borrow_mut().push(frame);
+    }
+}
+
+/// A local root destroyed is told to its loads' host, and its window's
+/// opener is let go.
+#[test]
+fn a_local_root_destroyed_is_told_to_its_loads_host() {
+    let (mut engine, _, root, document) = below_a_remote_main_frame();
+    let gone = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_load_sink(Box::new(Gone(gone.clone())));
+    let here = engine.frame_token(root).unwrap();
+    engine.set_frame_opener(
+        dom_api::FrameToken::Local(here),
+        Some(dom_api::FrameToken::Remote(TOP)),
+    );
+    let opener = |engine: &mut WasmEngine| {
+        engine.dom_mut().read(|cx| {
+            cx.window_opener(cx.window_of(document.get(cx.gc)).unwrap())
+                .is_some()
+        })
+    };
+    assert!(opener(&mut engine));
+    drop(engine.destroy_local_root(root));
+    assert_eq!(*gone.borrow(), [root]);
+    assert!(!opener(&mut engine));
+    assert!(!engine.has_local_root(root));
+    // The proxies around it are its page's, not its own.
+    assert!(engine.remote_frame_info(TOP).is_some());
+}
+
+/// A main frame whose document goes to another process leaves the proxy
+/// the browser names as its page's main frame; a root with no document
+/// stays. A message for a frame here is dropped: a guest hears none.
+#[test]
+fn a_main_frame_gone_to_another_process_leaves_its_proxy() {
+    const MOVED: dom_api::RemoteFrameToken = dom_api::RemoteFrameToken([0xB1; 16]);
+    let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
+    let init = || dom_api::RemoteFrameInit {
+        token: MOVED,
+        devtools_token: dom_api::DevToolsFrameToken(MOVED.0),
+        page,
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: true,
+        replication: told("moved"),
+    };
+    assert!(engine.swap_local_root_to_remote(root, init()).is_none());
+    assert!(engine.has_local_root(root));
+    assert!(engine.remote_frame_info(MOVED).is_none());
+
+    let document = engine
+        .create_window(root, "https://a.test/", Instant::now())
+        .unwrap();
+    assert!(!engine.post_message_event(
+        token,
+        None,
+        "https://b.test".to_owned(),
+        None,
+        dom_api::TransferableMessage::default(),
+    ));
+    drop(engine.swap_local_root_to_remote(root, init()));
+    assert!(!engine.has_local_root(root));
+    let moved = engine.remote_frame_info(MOVED).unwrap();
+    assert!(moved.is_main_frame);
+    assert_eq!(moved.page, page);
+    assert!(
+        engine
+            .dom_mut()
+            .read(|cx| cx.is_discarded(document.get(cx.gc)))
+    );
+}
+
+/// A frame's layout that lays nothing out.
+struct NoLayout;
+
+impl dom_api::FrameLayout for NoLayout {
+    fn shows(&mut self, _: dom::NodeId) -> bool {
+        true
+    }
+    fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+    fn element_box(&self, _: dom::NodeId) -> Option<gfx::ElementBox> {
+        None
+    }
+    fn client_rects(&self, _: dom::NodeId) -> Vec<gfx::RectF> {
+        Vec::new()
+    }
+    fn viewport(&self) -> gfx::Viewport {
+        gfx::Viewport {
+            size: gfx::SizeF::new(100.0, 100.0),
+            device_scale_factor: 1.0,
+            scroll: gfx::PointF::new(0.0, 0.0),
+            content_size: gfx::SizeF::new(100.0, 100.0),
+        }
+    }
+    fn window_screen_rect(&self) -> Option<gfx::RectF> {
+        None
+    }
+    fn computed_style<'gc>(
+        &self,
+        _: &dom::Cx<'_, 'gc>,
+        _: dom::NodeRef<'gc>,
+    ) -> Option<Arc<computed_style::ComputedStyle>> {
+        None
+    }
+    fn element_at(&mut self, _: gfx::PointF) -> Option<dom::NodeId> {
+        None
+    }
+    fn elements_at(&mut self, _: gfx::PointF) -> Vec<dom::NodeId> {
+        Vec::new()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// A local root's layout is its caller's again as the root goes.
+#[test]
+fn a_local_root_destroyed_hands_its_layout_back() {
+    let (mut engine, _, root, _) = below_a_remote_main_frame();
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_layout(Box::new(NoLayout));
+    assert!(engine.destroy_local_root(root).is_some());
+}

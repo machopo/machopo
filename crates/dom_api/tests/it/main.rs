@@ -1326,6 +1326,31 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
         self.hook(format!("view+ {} {} {shown}", local_root.0, frame.0));
     }
 
+    fn local_root_gone(
+        &mut self,
+        root: dom_api::FrameId,
+        data: &dom_api::LocalRootData<TestFrames>,
+        removed: &[dom_api::LocalFrame<TestFrames>],
+    ) {
+        let ids: Vec<String> = removed.iter().map(|frame| frame.id.0.to_string()).collect();
+        // Whether its documents are discarded and its frame out of the
+        // tree by now.
+        let (discarded, detached) = dom_api::ScriptHost::read(self, |cx| {
+            (
+                removed
+                    .iter()
+                    .all(|frame| cx.is_discarded(frame.document.get(cx.gc))),
+                cx.frame(root.0).is_none(),
+            )
+        });
+        self.hook(format!(
+            "gone {} {} {} {discarded} {detached}",
+            root.0,
+            data.id.0,
+            ids.join(",")
+        ));
+    }
+
     fn window_leaving(&mut self, frame: dom_api::FrameId) {
         self.hook(format!("leaving {}", frame.0));
     }

@@ -23,3 +23,8 @@ elise.workspace = true
 tokio.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
+
+[dev-dependencies]
+# A frame's layout in the tests: what `FrameLayout` answers with.
+computed_style.workspace = true
+gfx.workspace = true

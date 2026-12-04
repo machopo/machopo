@@ -1271,9 +1271,11 @@ dependencies = [
 name = "dom_wasm"
 version = "0.0.1"
 dependencies = [
+ "computed_style",
  "dom",
  "dom_api",
  "elise",
+ "gfx",
  "tokio",
  "wasmtime",
  "wasmtime-wasi",

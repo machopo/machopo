@@ -18,7 +18,7 @@
 | 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 做完，等審核 | |
 | 4a. 只讀寫表和 `dom` 的 `ScriptEngine` 方法：拿掉預設值，邏輯推進 `dom_api`，`dom_wasm` 補上 | 做完，等審核 | |
 | 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 做完，等審核 | |
-| 4c. local root 的建立、銷毀、換成遠端；收尾 | 還沒開始 | |
+| 4c. local root 的建立、銷毀、換成遠端；收尾 | 做完 | |
 
 ## 驗收
 
@@ -459,3 +459,57 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 **mutation test**（`mutations-stage4b.toml`，17 條；跑法同 4a）：全部抓到。第一輪漏一條（V8 的 `dispatch_remote_frame_load` 之後不跑 microtask checkpoint），`dom_js` 的 `remote_window` 的 load 測試多查一件事：listener 留下的被拒絕的 promise 在 task 結束時報到 console（listener 自己結束時 microtask 和元素的更新本來就會跑，分辨不出來）。wasm 的 `swap_local_to_remote`、`swap_remote_to_local` 等固定回「沒有」的幾個不在清單裡，記在 `docs/test-gaps.md` 的等價那一節。
 
 **跑過的**：`cargo test --workspace`（60 組全過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項。
+
+### 4c. local root 的建立、銷毀、換成遠端（2026-12-04，Linux x86_64）
+
+已決定的事項第 31、33、34 條。
+
+- `dom_api`：`Frames::new_local_root`（建 root frame、寫 token、進表；engine 的資料是參數），`frame_ops` 的 `destroy_local_root` 和 `swap_local_root_to_remote`，`ScriptHost` 多一個 hook `local_root_gone`（預設什麼都不做）。
+- `ScriptEngine` 的 `swap_local_root_to_remote`、`post_message_event` 沒有預設值了。
+- `dom_js`：三個方法改呼叫共用的；`Host` 實作 `local_root_gone`（清這個 local root 的測試結果、告訴 inspector 它的 context group 清空）。
+- `dom_wasm`：三個方法改呼叫共用的（銷毀和換之前先丟 guest 的 Store）；`post_message_event` 明寫不收。
+
+**V8 那幾步的先後，搬之前和之後**：
+
+`destroy_local_root`：
+
+| 步驟 | 之前 | 之後 |
+| --- | --- | --- |
+| 從表拿掉 local root 和它底下的記錄 | 1 | 1 |
+| 停掉那些文件的 worker | 2 | 2（hook `terminate_workers`） |
+| 丟文件、root 的 frame 從樹拆掉 | 3 | 3 |
+| 清指向這些 window 的 opener | 4 | 4 |
+| 告訴 load sink 每個 frame 走了 | 5 | 5 |
+| 清這個 local root 的測試結果 | 6 | 6（hook `local_root_gone`） |
+| 告訴 inspector context group 清空 | 7 | 7（同一個 hook） |
+| 放掉記錄（realm 的 `Global`） | 8 | 8 |
+| 拿掉 layout | 9 | 9（engine 的方法裡） |
+
+`swap_local_root_to_remote`：
+
+| 步驟 | 之前 | 之後 |
+| --- | --- | --- |
+| 舊 realm 用名字找到的仍是自己的 window | 1 | 1（hook `window_leaving`） |
+| 取 global proxy | 1 | **6**（hook `make_remote_window_proxy` 裡，從拿掉的記錄的 context） |
+| 建遠端 window、寫 token 和 sandbox | 2 | 2 |
+| 把指向舊 window 的 opener 改指到遠端 window | 3 | 3 |
+| 銷毀 local root（上表的 1 到 7） | 4 | 4 |
+| 拿掉 layout | 4 | **8**（engine 的方法裡，操作回來之後） |
+| proxy 設成 page 的 main frame | 5 | 5 |
+| 建遠端 window 的 global proxy | 6 | 6 |
+| 記進表 | 7 | 7 |
+| 放掉拿掉的記錄 | 4 | **7 之後**（建完 global proxy 才放） |
+
+和搬之前不同的：取 global proxy 的時機（第 34 條）；拿掉的記錄因此多握到建完 proxy；layout 從表拿掉晚了三步（它是回傳給呼叫者的，中間沒有用到 layout 的事）。另外 V8 的這兩個方法現在在 bootstrap context 的 scope 裡跑（要有 `Host`），原本銷毀那一段不進 context。
+
+**wasm 的新行為**：銷毀 local root 時清 opener、告訴 load sink（原本沒有）；main frame 換成遠端時留一個 proxy 當 page 的 main frame（原本直接銷毀）；沒有文件的 root 被要求換時留著（和 V8 一樣；原本會被銷毀）。
+
+**看到、沒動的**：
+- V8 銷毀 local root 時不重設拿掉的 realm 的 security token，也不逐個告訴 inspector realm 沒了（只說整個 group 清空）；子 frame 被拿掉時兩件都做（`realms_gone`）。搬之前就這樣，有沒有實際後果沒有查。
+- `swap_local_root_to_remote` 對沒有文件的 root 什麼都不做、回 `None`，renderer 那邊接著就把它當成處理完了：那個 root 留在 engine 裡。搬之前就這樣；走不走得到（Browser 會不會對還沒 commit 的 main frame 送帶 swap 的銷毀）沒有查。
+
+**新的測試**：`dom_api` 的 `frame_ops::a_local_root_comes_with_its_frame_and_goes_with_all_below_it`、`a_main_frame_gone_to_another_process_leaves_a_proxy`（測試的 host 的 `local_root_gone` 記下那時文件丟了沒、frame 拆了沒，load sink 記在同一串）；`dom_wasm` 的 `engine::a_local_root_destroyed_is_told_to_its_loads_host`、`a_main_frame_gone_to_another_process_leaves_its_proxy`。
+
+**Mutation test**：`mutations-stage4c.toml` 27 條，全抓到。第一輪 28 條漏 5 條：1 條是多餘的程式（`destroy_local_root` 逐份丟文件的迴圈：拆掉 root 的 frame 時底下每個 frame 的文件就一起丟了，V8 搬之前就有這個重複；刪掉，那一條從清單拿掉），4 條補測試（proxy 的 origin；V8 換成遠端時交還 layout：`dom_js` 的 `remote_frame` 那個 main frame 換來換去的測試加 layout；V8 銷毀時丟掉沒被取走的測試結果：`window_open::a_local_root_destroyed_takes_its_harness_results_with_it`；wasm 銷毀時交還 layout：`engine::a_local_root_destroyed_hands_its_layout_back`，`dom_wasm` 為此多 `gfx`、`computed_style` 兩個 dev-dependency）。
+
+**跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace --no-fail-fast`（60 個 binary，沒有失敗）。`bench.py calls` 沒有量：這一段的操作只在 local root 增刪時跑。

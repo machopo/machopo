@@ -2027,6 +2027,20 @@ pub trait ScriptHost {
         let _ = removed;
     }
 
+    /// Local root `root` is gone, `data` its records and `removed` those
+    /// of its frames, their documents discarded and out of the DOM's
+    /// tree: what the engine kept of its own for the root goes (its
+    /// realms as one, for the inspector). Nothing by default: an engine
+    /// that keeps nothing.
+    fn local_root_gone(
+        &mut self,
+        root: crate::FrameId,
+        data: &crate::LocalRootData<Self::Engine>,
+        removed: &[crate::LocalFrame<Self::Engine>],
+    ) {
+        let _ = (root, data, removed);
+    }
+
     /// `document`, which `frame` shows, unloads (`unload_document`) in its
     /// frame's realm. In the host's own by default: an engine whose frames
     /// have no realm each.

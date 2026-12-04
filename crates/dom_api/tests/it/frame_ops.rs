@@ -1295,3 +1295,224 @@ fn what_the_browser_tells_of_a_frame_here_is_its_windows() {
     assert!(tree.told.borrow().detached.is_empty());
     drop((tree, frames));
 }
+
+/// A loads' host that notes each frame gone among what is asked of the
+/// engine.
+struct LoggedSink(Rc<RefCell<Vec<String>>>);
+
+impl dom_api::LoadSink for LoggedSink {
+    fn start_fetch(
+        &mut self,
+        _: FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, frame: FrameId) {
+        self.0.borrow_mut().push(format!("sink {}", frame.0));
+    }
+}
+
+/// `tree` with its loads' host noting each frame gone among the hooks.
+fn sunk(dom: &crate::TestDom, tree: &Tree) {
+    dom.1
+        .frames
+        .borrow_mut()
+        .local_root_data_mut(tree.root)
+        .unwrap()
+        .load_sink = Some(Box::new(LoggedSink(dom.1.frame_hooks.clone())));
+}
+
+/// A new local root is a frame of its page with no parent, known by its
+/// tokens, the page's main frame if it is its first. One destroyed takes
+/// its frames and proxies with it, in this order: the workers, the
+/// documents and the frame out of the tree, the openers, the loads' host,
+/// and the engine's own last. One with no document goes too; one that is
+/// none is nothing.
+#[test]
+fn a_local_root_comes_with_its_frame_and_goes_with_all_below_it() {
+    let (dom, tree) = hosted_tree(false);
+    sunk(&dom, &tree);
+    let page = dom.read(|cx| dom_api::frame_tree::page(cx, tree.root).unwrap());
+    let second = dom.1.frames.borrow_mut().new_local_root(
+        &mut dom.0.borrow_mut(),
+        page,
+        LocalFrameToken([5; 16]),
+        dom_api::DevToolsFrameToken([6; 16]),
+        (),
+    );
+    {
+        let frames = dom.1.frames.borrow();
+        let dom = dom.0.borrow();
+        assert!(frames.has_local_root(second));
+        assert_eq!(
+            frames.of_token(&dom, LocalFrameToken([5; 16])),
+            Some(second)
+        );
+        assert_eq!(
+            frames.devtools_token(&dom, second),
+            Some(dom_api::DevToolsFrameToken([6; 16]))
+        );
+        assert_eq!(frames.page_of(&dom, second), Some(page));
+        // Not its page's first.
+        assert!(!frames.is_main_frame(&dom, second));
+    }
+
+    // Its window's opener goes with it.
+    change(&dom, |cx| {
+        let window = cx.window_of(tree.document.get(cx.gc)).unwrap();
+        cx.set_window_opener(window, Some(tree.remote_window.get(cx.gc).into()));
+    });
+    let removed = crate::with_host(&dom, |host| dom_api::destroy_local_root(host, tree.root));
+    let ids: Vec<FrameId> = removed.unwrap().iter().map(|frame| frame.id).collect();
+    assert_eq!(ids, [tree.root, tree.child]);
+    assert_eq!(
+        hooks(&dom),
+        [
+            "workers 2".to_owned(),
+            format!("sink {}", tree.root.0),
+            format!("sink {}", tree.child.0),
+            format!("gone {0} {0} {0},{1} true true", tree.root.0, tree.child.0),
+        ]
+    );
+    let (opener, remote_there) = dom.read(|cx| {
+        let window = cx.window_of(tree.document.get(cx.gc)).unwrap();
+        (
+            cx.window_opener(window).is_some(),
+            cx.frame(tree.remote.0).is_some(),
+        )
+    });
+    assert!(!opener && !remote_there);
+    {
+        let frames = dom.1.frames.borrow();
+        assert!(!frames.has_local_root(tree.root));
+        assert!(frames.get(tree.child).is_none());
+        assert_eq!(frames.remote_frames().count(), 0);
+        assert!(frames.has_local_root(second));
+    }
+    assert!(crate::with_host(&dom, |host| dom_api::destroy_local_root(host, tree.root)).is_none());
+    assert!(hooks(&dom).is_empty());
+
+    // One that never had a document.
+    let removed = crate::with_host(&dom, |host| dom_api::destroy_local_root(host, second));
+    assert!(removed.unwrap().is_empty());
+    assert_eq!(
+        hooks(&dom),
+        [
+            "workers 0".to_owned(),
+            format!("gone {0} {0}  true true", second.0)
+        ]
+    );
+    assert!(!dom.1.frames.borrow().has_local_root(second));
+    drop(tree);
+}
+
+/// A main frame whose document goes to another process leaves a proxy:
+/// its realm is told its window leaves, the proxy's window is made and
+/// what had the old window as its opener has that one, the local root
+/// goes as any, and the proxy, the page's main frame from then, takes the
+/// global proxy of the realm that went. A root with no document stays.
+#[test]
+fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
+    const NEW: [u8; 16] = [9; 16];
+    const OTHER: [u8; 16] = [8; 16];
+    let (dom, tree) = hosted_tree(false);
+    let page = dom.read(|cx| dom_api::frame_tree::page(cx, tree.root).unwrap());
+    // A window of another page that this one opened.
+    let other = change(&dom, |cx| {
+        let page = cx.create_page(None, false, false);
+        let window = cx.create_remote_window(
+            OTHER,
+            String::new(),
+            dom::RemoteWindowParent::Top(Some(page)),
+        );
+        let opener = cx.window_of(tree.document.get(cx.gc)).unwrap();
+        cx.set_remote_window_opener(window, Some(opener.into()));
+        (
+            dom_api::frame_tree::of_remote_window(cx, window).unwrap(),
+            Persistent::new(cx.gc, window),
+        )
+    });
+    dom.1.frames.borrow_mut().push_remote(RemoteFrame {
+        id: other.0,
+        surface_id: None,
+        crashed: false,
+    });
+    let init = |page| dom_api::RemoteFrameInit {
+        token: RemoteFrameToken(NEW),
+        devtools_token: dom_api::DevToolsFrameToken([7; 16]),
+        page,
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: true,
+        replication: dom_api::FrameReplicationState {
+            name: "moved".to_owned(),
+            origin: dom_api::ReplicatedOrigin::Tuple {
+                scheme: "https".to_owned(),
+                host: "b.test".to_owned(),
+                port: 443,
+            },
+            sandbox: SandboxFlags::FORMS,
+        },
+    };
+
+    // One with no document: nothing.
+    let bare = dom.1.frames.borrow_mut().new_local_root(
+        &mut dom.0.borrow_mut(),
+        page,
+        LocalFrameToken([5; 16]),
+        dom_api::DevToolsFrameToken([6; 16]),
+        (),
+    );
+    assert!(!crate::with_host(&dom, |host| {
+        dom_api::swap_local_root_to_remote(host, bare, init(page))
+    }));
+    assert!(hooks(&dom).is_empty());
+    assert!(dom.1.frames.borrow().has_local_root(bare));
+
+    assert!(crate::with_host(&dom, |host| {
+        dom_api::swap_local_root_to_remote(host, tree.root, init(page))
+    }));
+    assert_eq!(
+        hooks(&dom),
+        [
+            format!("leaving {}", tree.root.0),
+            "workers 2".to_owned(),
+            format!("gone {0} {0} {0},{1} true true", tree.root.0, tree.child.0),
+            "proxy true".to_owned(),
+        ]
+    );
+    let (main, devtools, name, origin, sandbox, opener_is_proxy) = dom.read(|cx| {
+        let id = dom_api::frame_tree::remote_of_token(cx, RemoteFrameToken(NEW)).unwrap();
+        let window = dom_api::frame_tree::remote_window(cx, id).unwrap();
+        (
+            dom_api::frame_tree::is_main_frame(cx, id),
+            dom_api::frame_tree::devtools_token(cx, id),
+            cx.remote_window_name(window),
+            cx.remote_window_origin(window),
+            cx.frame_replicated_sandbox(cx.frame(id.0).unwrap()),
+            matches!(
+                cx.remote_window_opener(other.1.get(cx.gc)),
+                Some(dom::DomWindow::Remote(opener)) if elise::Gc::ptr_eq(opener, window)
+            ),
+        )
+    });
+    assert!(main && opener_is_proxy);
+    assert_eq!(devtools, Some(dom_api::DevToolsFrameToken([7; 16])));
+    assert_eq!(name, "moved");
+    assert_eq!(origin, "https://b.test");
+    assert_eq!(sandbox, SandboxFlags::FORMS.bits());
+    let frames = dom.1.frames.borrow();
+    assert!(!frames.has_local_root(tree.root));
+    assert!(
+        frames
+            .remote(&dom.0.borrow(), RemoteFrameToken(NEW))
+            .is_some_and(|id| frames.remote_frames().any(|remote| remote.id == id))
+    );
+    drop(frames);
+    drop((tree, other));
+}

@@ -505,16 +505,14 @@ impl ScriptEngine for V8Engine {
         devtools_token: dom_api::DevToolsFrameToken,
     ) -> FrameId {
         let state = self.state();
-        let root = state
-            .dom
-            .mutate(|cx| dom_api::frame_tree::new_root_frame(cx, page));
-        state
-            .dom
-            .read(|cx| dom_api::frame_tree::set_tokens(cx, root, local_token.0, devtools_token));
         let context_group = state.context_groups.get_next();
-        state
-            .frames
-            .create_local_root(root, crate::frames::RootRealms { context_group })
+        state.frames.new_local_root(
+            &mut state.dom,
+            page,
+            local_token,
+            devtools_token,
+            crate::frames::RootRealms { context_group },
+        )
     }
 
     fn configure_local_root(
@@ -726,38 +724,14 @@ impl ScriptEngine for V8Engine {
     }
 
     fn destroy_local_root(&mut self, root: FrameId) -> Option<Box<dyn dom_api::FrameLayout>> {
-        let (data, removed) = {
-            let State { frames, dom, .. } = self.state();
-            frames.remove_local_root(dom, root)?
-        };
-        let documents: Vec<NodeRoot> = removed.iter().map(|f| f.document.clone()).collect();
         {
-            let state = self.state();
-            crate::frames::terminate_workers(state, &documents);
-            state.dom.mutate(|cx| {
-                for document in &documents {
-                    // The root's frame leaves its remote parent's children
-                    // as it is detached.
-                    cx.discard_document(document.get(cx.gc));
-                }
-                // One that never had a document too.
-                if let Some(frame) = cx.frame(root.0) {
-                    cx.detach_frame(frame);
-                }
-            });
-            state.frames.clear_openers_to(&mut state.dom, &documents);
-            if let Some(sink) = &data.load_sink {
-                for frame in &removed {
-                    sink.frame_gone(frame.id);
-                }
-            }
-            state.harness_results.retain(|(of, _)| *of != Some(root));
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let bootstrap = v8::Local::new(scope, &self.bootstrap);
+            let scope = &mut v8::ContextScope::new(scope, bootstrap);
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::destroy_local_root(&mut Host { scope: &mut scope }, root)?;
         }
-        // Clear ONLY this local root's inspector context group (other local
-        // roots' context groups stay untouched).
-        crate::devtools::realms_cleared(self.data.isolate(), data.engine.context_group);
-        drop(data);
-        drop(removed);
         self.state().layouts.remove(root)
     }
 
@@ -766,73 +740,19 @@ impl ScriptEngine for V8Engine {
         root: FrameId,
         init: dom_api::RemoteFrameInit,
     ) -> Option<Box<dyn dom_api::FrameLayout>> {
-        // Its browsing context's global proxy and its document, before
-        // the local root goes.
-        let (proxy, before) = {
-            let state = self.state();
-            let frame = state.frames.get(root)?;
-            (frame.engine.context.clone(), frame.document.clone())
-        };
-        let proxy = {
-            let isolate = self.data.isolate();
-            v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, &proxy);
-            // What its script finds by name stays its own window's.
-            {
-                let scope = &mut v8::ContextScope::new(scope, context);
-                if let Some(mut state_scope) = state::scope(scope) {
-                    crate::window_properties::detached(&mut state_scope, context);
-                }
-            }
-            let global = context.global(scope);
-            v8::Global::new(scope, global)
-        };
-        let (window, id) = {
-            let state = self.state();
-            let name = init.replication.name.clone();
-            let origin = dom_api::replicated_origin(&init.replication);
-            let (window, id) = state.dom.mutate(|cx| {
-                let window = cx.create_remote_window(
-                    init.token.0,
-                    name,
-                    dom::RemoteWindowParent::Top(cx.page(init.page.0)),
-                );
-                cx.set_remote_window_origin(window, origin);
-                let id = dom_api::frame_tree::of_remote_window(cx, window);
-                if let Some(id) = id {
-                    dom_api::frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
-                    dom_api::frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
-                }
-                (Persistent::new(cx.gc, window), id)
-            });
-            // What opened through it keeps it as its opener: before the
-            // local root's windows' are cleared with it.
-            state.frames.retarget_openers(
-                &mut state.dom,
-                &dom_api::WindowRoot::Local(before),
-                &dom_api::WindowRoot::Remote(window.clone()),
-            );
-            (window, id?)
-        };
-        let layout = self.destroy_local_root(root);
-        // The page's main frame is the proxy now.
-        self.state()
-            .dom
-            .mutate(|cx| dom_api::frame_tree::set_main_frame(cx, id));
-        {
+        let swapped = {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
             let bootstrap = v8::Local::new(scope, &self.bootstrap);
             let scope = &mut v8::ContextScope::new(scope, bootstrap);
-            let proxy = v8::Local::new(scope, &proxy);
-            crate::window::create_remote_window_proxy(scope, &window, Some(proxy));
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::swap_local_root_to_remote(&mut Host { scope: &mut scope }, root, init)
+        };
+        if swapped {
+            self.state().layouts.remove(root)
+        } else {
+            None
         }
-        self.state().frames.push_remote(crate::frames::RemoteFrame {
-            id,
-            surface_id: None,
-            crashed: false,
-        });
-        layout
     }
 
     fn set_frame_opener(

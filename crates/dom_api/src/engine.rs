@@ -1041,14 +1041,12 @@ pub trait ScriptEngine: ParserHost {
     /// whether `target` is a frame here.
     fn post_message_event(
         &mut self,
-        _target: crate::LocalFrameToken,
-        _source: Option<crate::RemoteFrameToken>,
-        _source_origin: String,
-        _target_origin: Option<String>,
-        _message: TransferableMessage,
-    ) -> bool {
-        false
-    }
+        target: crate::LocalFrameToken,
+        source: Option<crate::RemoteFrameToken>,
+        source_origin: String,
+        target_origin: Option<String>,
+        message: TransferableMessage,
+    ) -> bool;
 
     /// The browser says `remote`'s frame is loading, or no longer
     /// (`RemoteFrame::DidStartLoading`, `DidStopLoading`): while it is, the
@@ -1093,15 +1091,13 @@ pub trait ScriptEngine: ParserHost {
     /// a local main frame for a `RemoteFrame`, as `Unload` asks with a
     /// proxy's token): its browsing context's global proxy stays the same
     /// object, the window of the proxy `init` describes, and the windows
-    /// whose `opener` it was have that one as theirs. As
-    /// `destroy_local_root` for an engine with no remote windows.
+    /// whose `opener` it was have that one as theirs. None
+    /// for a root with no document, which stays.
     fn swap_local_root_to_remote(
         &mut self,
         root: crate::FrameId,
-        _init: RemoteFrameInit,
-    ) -> Option<Box<dyn FrameLayout>> {
-        self.destroy_local_root(root)
-    }
+        init: RemoteFrameInit,
+    ) -> Option<Box<dyn FrameLayout>>;
 
     /// The engine's ports leave and enter the process through `bridge`
     /// from now on (by default they don't: `NoPortBridge`).

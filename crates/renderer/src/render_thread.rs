@@ -3640,6 +3640,25 @@ mod tests {
 
         fn set_opened_by_script(&mut self, _: dom_api::FrameId) {}
 
+        fn swap_local_root_to_remote(
+            &mut self,
+            root: dom_api::FrameId,
+            _: dom_api::RemoteFrameInit,
+        ) -> Option<Box<dyn dom_api::FrameLayout>> {
+            self.destroy_local_root(root)
+        }
+
+        fn post_message_event(
+            &mut self,
+            _: LocalFrameToken,
+            _: Option<dom_api::RemoteFrameToken>,
+            _: String,
+            _: Option<String>,
+            _: dom_api::TransferableMessage,
+        ) -> bool {
+            false
+        }
+
         fn set_remote_frame_loading(&mut self, _: dom_api::RemoteFrameToken, _: bool) -> bool {
             false
         }
