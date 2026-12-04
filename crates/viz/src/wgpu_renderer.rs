@@ -510,7 +510,8 @@ impl Output {
         let mut config = surface
             .get_default_config(&context.adapter, size.width.max(1), size.height.max(1))
             .ok_or("surface is not supported by the adapter")?;
-        configure_surface(&mut config, format, &caps.alpha_modes);
+        config.format = format;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
         // Only when asked: copying from the surface costs some drivers an
         // optimization (Metal's `framebufferOnly`).
         let readback = readback && {
@@ -1551,40 +1552,6 @@ fn swap_chain_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFor
         .or_else(|| formats.next())
 }
 
-/// Maximum swap-chain frames in flight (`IDXGISwapChain2::SetMaximumFrameLatency(1)`
-/// in Chromium's `SwapChainPresenter`): keeps interactive resizes and input from
-/// queuing an extra stale frame behind VSync.
-const SWAP_CHAIN_MAX_FRAME_LATENCY: u32 = 1;
-
-/// Applies Viz's swap-chain policy to `wgpu`'s default surface configuration:
-/// our chosen 8-bit format, `Opaque` alpha when offered, `AutoVsync`, and
-/// single-frame presentation latency.
-fn configure_surface(
-    config: &mut wgpu::SurfaceConfiguration,
-    format: wgpu::TextureFormat,
-    alpha_modes: &[wgpu::CompositeAlphaMode],
-) {
-    config.format = format;
-    if let Some(alpha_mode) = swap_chain_alpha_mode(alpha_modes) {
-        config.alpha_mode = alpha_mode;
-    }
-    config.present_mode = wgpu::PresentMode::AutoVsync;
-    config.desired_maximum_frame_latency = SWAP_CHAIN_MAX_FRAME_LATENCY;
-}
-
-/// Which composite alpha mode a window surface should use: `Opaque` whenever
-/// offered (DirectComposition surfaces list `Auto`, `Inherit`, `Opaque`,
-/// `PostMultiplied`, and `PreMultiplied`, and choosing `Opaque` avoids DWM
-/// alpha-blending the browser window with the desktop behind it), else the
-/// surface's own first choice.
-fn swap_chain_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> Option<wgpu::CompositeAlphaMode> {
-    modes
-        .iter()
-        .copied()
-        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)
-        .or_else(|| modes.first().copied())
-}
-
 /// A frame being copied from the surface into a buffer the CPU can map
 /// (what Skia's `readPixels` does for a `CopyOutputRequest` in Chromium).
 struct Readback {
@@ -1923,48 +1890,6 @@ mod tests {
         );
         assert_eq!(swap_chain_format(&[Bgra8UnormSrgb]), Some(Bgra8UnormSrgb));
         assert_eq!(swap_chain_format(&[]), None);
-    }
-
-    #[test]
-    fn the_swap_chain_alpha_mode_prefers_opaque() {
-        use wgpu::CompositeAlphaMode::*;
-        // DirectComposition on DX12 offers Auto and Inherit before Opaque.
-        assert_eq!(
-            swap_chain_alpha_mode(&[Auto, Inherit, Opaque, PostMultiplied, PreMultiplied]),
-            Some(Opaque)
-        );
-        // Without Opaque, fall back to the surface's first choice.
-        assert_eq!(
-            swap_chain_alpha_mode(&[PreMultiplied, PostMultiplied]),
-            Some(PreMultiplied)
-        );
-        assert_eq!(swap_chain_alpha_mode(&[]), None);
-    }
-
-    #[test]
-    fn configure_surface_sets_low_latency_opaque_vsync_policy() {
-        use wgpu::CompositeAlphaMode::{Auto, Opaque, PreMultiplied};
-
-        let mut config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
-            width: 800,
-            height: 600,
-            present_mode: wgpu::PresentMode::Immediate,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: Auto,
-            view_formats: Vec::new(),
-            color_space: Default::default(),
-        };
-        configure_surface(
-            &mut config,
-            wgpu::TextureFormat::Bgra8Unorm,
-            &[Auto, Opaque, PreMultiplied],
-        );
-        assert_eq!(config.format, wgpu::TextureFormat::Bgra8Unorm);
-        assert_eq!(config.alpha_mode, Opaque);
-        assert_eq!(config.present_mode, wgpu::PresentMode::AutoVsync);
-        assert_eq!(config.desired_maximum_frame_latency, 1);
     }
 
     /// Rows lose the padding the copy needed, and BGRA becomes RGBA.

@@ -139,11 +139,11 @@ to = '''        if false && starts_main_frame && self.wait_for_all_pipeline_stag
 name = "compositor: CompositorRunner ignores next_deadline and blocks forever"
 file = "crates/compositor/src/proxy_main.rs"
 test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "compositor_runner_fires_commit_deadline_and_draws_fast_commit_same_frame"]
-from = '''            let next_deadline = proxies
-                .values()
-                .filter_map(ProxyImpl::commit_deadline)
-                .min();'''
-to = '''            let next_deadline: Option<Instant> = None;'''
+from = '''                    let next_deadline = proxies
+                        .values()
+                        .filter_map(ProxyImpl::commit_deadline)
+                        .min();'''
+to = '''                    let next_deadline: Option<Instant> = None;'''
 
 [[mutant]]
 name = "renderer: begin_impl_frame_deadline_for returns None in window mode"

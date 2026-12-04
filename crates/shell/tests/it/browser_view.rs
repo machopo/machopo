@@ -3181,16 +3181,61 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         .local_surface_id
         .parent_sequence_number;
 
-    // 1. Leading-edge interactive resize while idle flushes immediately so the
-    //    renderer receives UpdateVisualProperties before the next BeginFrame;
-    //    subsequent burst events in the same beat coalesce without submitting
-    //    extra browser frames or advancing tab LocalSurfaceId.
+    // 1. Multiple high-frequency interactive resizes + scale change coalesce
+    //    without submitting any browser frame or advancing tab LocalSurfaceId
+    //    until Viz issues a `BeginFrame` for `BROWSER_FRAME_SINK`.
+    window.view.schedule_resize(Size::new(450, 330), 1.0);
+    window.view.schedule_resize(Size::new(500, 360), 1.0);
+    window.view.schedule_resize(Size::new(500, 360), 2.0);
+    window.view.schedule_resize(Size::new(600, 450), 2.0);
+    assert_eq!(window.view.size(), Size::new(400, 300));
     assert_eq!(
-        window.view.schedule_resize(Size::new(450, 330), 1.0),
-        Some(Size::new(450, 330)),
-        "idle leading-edge schedule_resize must flush immediately"
+        window
+            .view
+            .web_contents()
+            .surface_id()
+            .local_surface_id
+            .parent_sequence_number,
+        initial_seq,
+        "coalesced resize must not advance tab LocalSurfaceId before BeginFrame"
     );
-    assert_eq!(window.view.size(), Size::new(450, 330));
+
+    let mut saw_needs_true = false;
+    while let Ok(msg) = window.viz.try_recv() {
+        match &msg {
+            VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SubmitCompositorFrame { .. })
+                if *sink == BROWSER_FRAME_SINK =>
+            {
+                panic!("BROWSER_FRAME_SINK must not submit before BeginFrame");
+            }
+            VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
+                if *sink == BROWSER_FRAME_SINK =>
+            {
+                saw_needs_true = true;
+            }
+            _ => {}
+        }
+        window.viz_message(msg);
+    }
+    assert!(
+        saw_needs_true,
+        "schedule_resize must subscribe to BeginFrame"
+    );
+
+    // `window.viz_message` above may already have issued a BeginFrame to
+    // `BROWSER_FRAME_SINK` right after receiving `SetNeedsBeginFrame(true)`.
+    window.send_begin_frames();
+    assert!(
+        window.ui_begin_frames.try_recv().is_ok(),
+        "Viz must deliver BeginFrame to BROWSER_FRAME_SINK"
+    );
+    assert_eq!(
+        window.view.on_ui_begin_frame(),
+        Some(Size::new(600, 450)),
+        "first BeginFrame flushes the coalesced final (size, scale)"
+    );
+    assert_eq!(window.view.size(), Size::new(600, 450));
+    assert_eq!(window.view.scale(), 2.0);
     let seq_after_first = window
         .view
         .web_contents()
@@ -3200,7 +3245,6 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     assert_eq!(seq_after_first, initial_seq + 1);
     assert!(window.view.web_contents().is_resize_ack_pending());
 
-    let mut saw_needs_true = false;
     let mut browser_frames = Vec::new();
     let mut deferred_tab = Vec::new();
     while let Ok(msg) = window.viz.try_recv() {
@@ -3212,12 +3256,6 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
                 browser_frames.push(frame.metadata.deadline_in_frames);
                 window.viz_message(msg);
             }
-            VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
-                if *sink == BROWSER_FRAME_SINK =>
-            {
-                saw_needs_true = true;
-                window.viz_message(msg);
-            }
             VizMsg::FrameSink(sink, _) if *sink != BROWSER_FRAME_SINK => {
                 deferred_tab.push(msg);
             }
@@ -3226,66 +3264,22 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
             }
         }
     }
-    assert!(
-        saw_needs_true,
-        "leading-edge schedule_resize must subscribe to BeginFrame for coalescing and backpressure ticks"
-    );
     assert_eq!(
         browser_frames,
         vec![protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES],
-        "leading-edge resize must submit exactly one root frame with 4-frame sync deadline"
+        "exactly one root frame with 4-frame sync deadline must be submitted"
     );
-    window.display.resize(Size::new(450, 330));
+    window.display.resize(Size::new(600, 450));
     assert!(window.display.has_pending_surfaces());
 
-    // Follow-up burst events within the active beat coalesce without
-    // submitting browser frames or advancing tab LocalSurfaceId.
-    assert_eq!(window.view.schedule_resize(Size::new(500, 360), 1.0), None);
-    assert_eq!(window.view.schedule_resize(Size::new(500, 360), 2.0), None);
-    assert_eq!(window.view.schedule_resize(Size::new(600, 450), 2.0), None);
-    assert_eq!(window.view.size(), Size::new(450, 330));
-    assert_eq!(
-        window
-            .view
-            .web_contents()
-            .surface_id()
-            .local_surface_id
-            .parent_sequence_number,
-        seq_after_first,
-        "coalesced follow-up resize must not advance tab LocalSurfaceId before BeginFrame"
-    );
-    while let Ok(msg) = window.viz.try_recv() {
-        match &msg {
-            VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SubmitCompositorFrame { .. })
-                if *sink == BROWSER_FRAME_SINK =>
-            {
-                panic!("coalesced follow-up resizes must not submit before BeginFrame");
-            }
-            VizMsg::FrameSink(sink, _) if *sink != BROWSER_FRAME_SINK => {
-                deferred_tab.push(msg);
-            }
-            _ => {
-                window.viz_message(msg);
-            }
-        }
-    }
-
     // 2. While the tab's `seq_after_first` has not yet activated in Viz,
-    //    UI BeginFrame flushes the coalesced final `(600x450, 2.0)` to chrome
-    //    but holds tab's LocalSurfaceId steady AND keeps `deadline_in_frames == 4`
-    //    so Viz's pending activation wait is not prematurely canceled.
+    //    another interactive resize updates chrome bounds but holds tab's
+    //    LocalSurfaceId steady AND keeps `deadline_in_frames == 4` so Viz's
+    //    pending activation wait is not prematurely canceled.
+    window.view.schedule_resize(Size::new(680, 480), 2.0);
     window.send_begin_frames();
-    assert!(
-        window.ui_begin_frames.try_recv().is_ok(),
-        "Viz must deliver BeginFrame to BROWSER_FRAME_SINK"
-    );
-    assert_eq!(
-        window.view.on_ui_begin_frame(),
-        Some(Size::new(600, 450)),
-        "BeginFrame flushes the coalesced final (size, scale)"
-    );
-    assert_eq!(window.view.size(), Size::new(600, 450));
-    assert_eq!(window.view.scale(), 2.0);
+    assert!(window.ui_begin_frames.try_recv().is_ok());
+    assert_eq!(window.view.on_ui_begin_frame(), Some(Size::new(680, 480)));
     assert_eq!(
         window
             .view
@@ -3320,7 +3314,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         vec![protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES],
         "bounds change during resize backpressure must preserve 4-frame sync deadline"
     );
-    window.display.resize(Size::new(600, 450));
+    window.display.resize(Size::new(680, 480));
 
     // 3. A pure chrome redraw (typing in omnibox) while backpressure is pending
     //    must still use deadline 0 so UI never stalls behind a slow tab.
@@ -3378,13 +3372,10 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         "no-op UI BeginFrame must emit DidNotProduceFrame so BeginFrameSource clears pending"
     );
 
-    // 5. Queue a newer coalesced resize (`680x480`) before `FrameTokenChanged`,
-    //    then replay deferred tab messages and let the tab activate
-    //    `seq_after_first`: FrameTokenChanged clears backpressure and
-    //    immediately pipelines `pending_resize` (`680x480`, `seq_after_first + 1`)
-    //    to BOTH chrome and the tab without waiting for an extra UI BeginFrame.
-    assert_eq!(window.view.schedule_resize(Size::new(680, 480), 2.0), None);
-    assert_eq!(window.view.size(), Size::new(600, 450));
+    // 5. Replay deferred tab messages and let the tab activate `seq_after_first`:
+    //    FrameTokenChanged clears backpressure and immediately pipelines the
+    //    trailing deferred resize (`680x480`, `seq_after_first + 1`) to the tab
+    //    and BROWSER root frame without waiting for an extra UI BeginFrame.
     for msg in deferred_tab {
         window.viz_message(msg);
     }
@@ -3399,7 +3390,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     {
         assert!(
             start.elapsed() < TIMEOUT,
-            "tab activates first resized lsid and immediately pipelines pending resize"
+            "tab activates first resized lsid and immediately pipelines deferred resize"
         );
         window.send_begin_frames();
         if let Ok(msg) = window.viz.recv_timeout(Duration::from_millis(5)) {
@@ -3409,7 +3400,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
                     VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(false))
                         if *sink == BROWSER_FRAME_SINK
                 ),
-                "BROWSER_FRAME_SINK must not unsubscribe while resize ack or pending resize is active"
+                "BROWSER_FRAME_SINK must not unsubscribe while resize ack or deferred resize is pending"
             );
             window.viz_message(msg);
         }
@@ -3418,12 +3409,6 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         }
     }
     assert_eq!(
-        window.view.size(),
-        Size::new(680, 480),
-        "FrameTokenChanged must immediately pipeline pending_resize to chrome as well as tab"
-    );
-    window.display.resize(Size::new(680, 480));
-    assert_eq!(
         window
             .view
             .web_contents()
@@ -3431,11 +3416,11 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
             .local_surface_id
             .parent_sequence_number,
         seq_after_first + 1,
-        "FrameTokenChanged must immediately pipeline pending resize to tab without waiting for an extra UI BeginFrame"
+        "FrameTokenChanged must immediately pipeline deferred resize to tab without waiting for an extra UI BeginFrame"
     );
     assert!(
         window.view.web_contents().is_resize_ack_pending(),
-        "pipelined pending resize must re-arm backpressure for the new lsid"
+        "pipelined deferred resize must re-arm backpressure for the new lsid"
     );
     let mut saw_pipelined_browser_frame = false;
     while let Ok(msg) = window.viz.try_recv() {
@@ -3461,33 +3446,8 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         "pipelined flush on FrameTokenChanged must update BROWSER's embedded SurfaceRange immediately"
     );
 
-    // 6. Let the trailing resize activate WITHOUT pumping `on_ui_begin_frame`:
-    //    even after the tab finishes early, `resize_coalescing_active` keeps a
-    //    follow-up resize in the same beat coalesced until `on_ui_begin_frame`
-    //    runs. Then an idle `on_ui_begin_frame` unsubscribes and returns to
-    //    idle so the next drag's leading-edge resize flushes immediately again.
-    let start = Instant::now();
-    while window.view.web_contents().has_pending_resize_work() {
-        assert!(
-            start.elapsed() < TIMEOUT,
-            "trailing pipelined resize activates on tab"
-        );
-        window.send_begin_frames();
-        while let Ok(msg) = window.viz.try_recv() {
-            window.viz_message(msg);
-        }
-        while let Ok((tab, event)) = window.host.try_recv() {
-            window.view.on_contents_event(tab, event);
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(
-        window.view.schedule_resize(Size::new(690, 490), 2.0),
-        None,
-        "follow-up resize in the same beat after fast tab activation must coalesce until BeginFrame"
-    );
-    assert_eq!(window.view.schedule_resize(Size::new(680, 480), 2.0), None);
-
+    // 6. Once the trailing resize activates with no further work queued,
+    //    BROWSER_FRAME_SINK unsubscribes (`SetNeedsBeginFrame(false)`).
     let mut saw_needs_false = false;
     let start = Instant::now();
     while !saw_needs_false {
@@ -3516,11 +3476,59 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     }
     assert!(!window.view.web_contents().has_pending_resize_work());
     assert_eq!(window.view.web_contents().frame_sink_id(), tab_sink);
+
+    // 7. When a tab stalls and never sends `FrameTokenChanged`, backpressure
+    //    expires after `MAX_RESIZE_BACKPRESSURE_FRAMES` UI `BeginFrame` ticks
+    //    and `on_ui_begin_frame` flushes the deferred size directly.
+    let seq_before_timeout = window
+        .view
+        .web_contents()
+        .surface_id()
+        .local_surface_id
+        .parent_sequence_number;
+    window.view.schedule_resize(Size::new(720, 500), 2.0);
+    window.send_begin_frames();
+    let _ = window.ui_begin_frames.try_recv();
+    assert_eq!(window.view.on_ui_begin_frame(), Some(Size::new(720, 500)));
     assert_eq!(
-        window.view.schedule_resize(Size::new(700, 500), 2.0),
-        Some(Size::new(700, 500)),
-        "after returning to idle, the next drag's leading-edge resize must flush immediately again"
+        window
+            .view
+            .web_contents()
+            .surface_id()
+            .local_surface_id
+            .parent_sequence_number,
+        seq_before_timeout + 1
     );
+    window.view.schedule_resize(Size::new(760, 520), 2.0);
+    window.send_begin_frames();
+    let _ = window.ui_begin_frames.try_recv();
+    assert_eq!(window.view.on_ui_begin_frame(), Some(Size::new(760, 520)));
+    assert_eq!(
+        window
+            .view
+            .web_contents()
+            .surface_id()
+            .local_surface_id
+            .parent_sequence_number,
+        seq_before_timeout + 1,
+        "second size is deferred while tab backpressure is armed"
+    );
+    for _ in 0..5 {
+        window.send_begin_frames();
+        let _ = window.ui_begin_frames.try_recv();
+        assert_eq!(window.view.on_ui_begin_frame(), None);
+    }
+    assert_eq!(
+        window
+            .view
+            .web_contents()
+            .surface_id()
+            .local_surface_id
+            .parent_sequence_number,
+        seq_before_timeout + 2,
+        "on_ui_begin_frame must flush deferred resize once backpressure expires"
+    );
+
     window.close();
 }
 
@@ -3544,28 +3552,27 @@ fn sidebar_drag_coalesces_until_begin_frame_and_flushes_on_mouse_up() {
     let page_x = |window: &Window| window.view.web_view_bounds(TabId(0)).unwrap().x;
     assert_eq!(page_x(&window), 268.0);
 
-    // Grab splitter edge and send 5 pointer moves without releasing: the
-    // leading-edge move flushes immediately while idle, and the remaining 4
-    // moves coalesce until Viz BeginFrame.
+    // Grab splitter edge and send 5 pointer moves without releasing.
     window.view.pointer_moved(PointF::new(264.0, 300.0));
     window.view.mouse_input(MouseButton::Left, true);
     while let Ok(msg) = window.viz.try_recv() {
         window.viz_message(msg);
     }
-    window.view.pointer_moved(PointF::new(284.0, 300.0));
+    for x in [284.0, 304.0, 324.0, 344.0, 364.0] {
+        window.view.pointer_moved(PointF::new(x, 300.0));
+    }
     assert_eq!(
         page_x(&window),
-        288.0,
-        "leading-edge sidebar drag move while idle must flush immediately"
+        268.0,
+        "sidebar drag must coalesce until Viz BeginFrame"
     );
-    let mut leading_submitted = 0usize;
     let mut saw_needs_true = false;
     while let Ok(msg) = window.viz.try_recv() {
         match &msg {
             VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SubmitCompositorFrame { .. })
                 if *sink == BROWSER_FRAME_SINK =>
             {
-                leading_submitted += 1;
+                panic!("sidebar drag must not submit browser frame before BeginFrame");
             }
             VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
                 if *sink == BROWSER_FRAME_SINK =>
@@ -3576,27 +3583,7 @@ fn sidebar_drag_coalesces_until_begin_frame_and_flushes_on_mouse_up() {
         }
         window.viz_message(msg);
     }
-    assert_eq!(leading_submitted, 1);
     assert!(saw_needs_true);
-
-    for x in [304.0, 324.0, 344.0, 364.0] {
-        window.view.pointer_moved(PointF::new(x, 300.0));
-    }
-    assert_eq!(
-        page_x(&window),
-        288.0,
-        "follow-up sidebar drag moves within the active beat must coalesce until Viz BeginFrame"
-    );
-    while let Ok(msg) = window.viz.try_recv() {
-        if matches!(
-            &msg,
-            VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SubmitCompositorFrame { .. })
-                if *sink == BROWSER_FRAME_SINK
-        ) {
-            panic!("coalesced sidebar drag moves must not submit browser frame before BeginFrame");
-        }
-        window.viz_message(msg);
-    }
 
     // One UI BeginFrame flushes the coalesced final dragged width once.
     window.send_begin_frames();
@@ -3629,19 +3616,16 @@ fn sidebar_drag_coalesces_until_begin_frame_and_flushes_on_mouse_up() {
     window.close();
 }
 
-/// Before the initial tab has presented its first frame, transient platform
-/// startup `Resized` bursts (such as Win32 replaying `CW_USEDEFAULT` before the
-/// requested inner size) must coalesce rather than flushing immediately and
-/// locking the renderer onto a stale size.
+/// Transient startup `Resized` bursts that return to the current size (such as
+/// Win32 replaying `CW_USEDEFAULT` before the requested inner size) cancel
+/// cleanly while coalesced without submitting any browser frame or resizing the
+/// tab.
 #[test]
 fn startup_resize_burst_before_first_frame_coalesces_without_flushing() {
-    let server = server(&[("/", GREEN_PAGE)]);
     let mut window = Window::open(Size::new(800, 600), 1.0);
-    // Drain initial startup messages WITHOUT advancing Viz to `FirstFrame`.
     while let Ok(msg) = window.viz.try_recv() {
         window.viz_message(msg);
     }
-    assert!(!window.view.web_contents().has_drawn_frame());
 
     let initial_seq = window
         .view
@@ -3650,15 +3634,9 @@ fn startup_resize_burst_before_first_frame_coalesces_without_flushing() {
         .local_surface_id
         .parent_sequence_number;
 
-    // A spurious larger startup size followed by the requested initial size
-    // cancels cleanly without submitting any browser frame or resizing the tab.
-    assert_eq!(
-        window.view.schedule_resize(Size::new(2858, 1481), 1.0),
-        None,
-        "startup resize before first frame must coalesce instead of flushing immediately"
-    );
+    window.view.schedule_resize(Size::new(2858, 1481), 1.0);
     assert_eq!(window.view.size(), Size::new(800, 600));
-    assert_eq!(window.view.schedule_resize(Size::new(800, 600), 1.0), None);
+    window.view.schedule_resize(Size::new(800, 600), 1.0);
     assert_eq!(
         window
             .view
@@ -3681,18 +3659,5 @@ fn startup_resize_burst_before_first_frame_coalesces_without_flushing() {
         window.viz_message(msg);
     }
 
-    // Once the tab presents its first frame, idle leading-edge resize flushes
-    // immediately as usual.
-    window.load(&server.url("/"));
-    assert_eq!(window.pixel(50, TOP as u32 + 50), [0, 128, 0, 255]);
-    while let Ok((tab, event)) = window.host.try_recv() {
-        window.view.on_contents_event(tab, event);
-    }
-    assert!(window.view.web_contents().has_drawn_frame());
-    assert_eq!(
-        window.view.schedule_resize(Size::new(900, 650), 1.0),
-        Some(Size::new(900, 650)),
-        "after FirstFrame, idle leading-edge resize must flush immediately"
-    );
     window.close();
 }

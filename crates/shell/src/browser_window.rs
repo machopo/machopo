@@ -15,7 +15,6 @@ use browser::{
 use crossbeam_channel::Sender;
 use gfx::Size;
 use protocol::TabId;
-use protocol::renderer::RendererHostMsg;
 use protocol::viz::{ContextProvider, DisplayMsg, VizMsg};
 use viz::DirectRenderer;
 
@@ -181,14 +180,14 @@ impl BrowserWindow {
         let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
     }
 
-    /// Schedules an interactive output resize. Flushes immediately on the
-    /// leading edge when idle (or from an empty `0x0` output) and coalesces
-    /// follow-up bursts onto Viz's `BeginFrame` / `FrameTokenChanged` cadence.
+    /// Schedules an interactive output resize to flush on the next Viz
+    /// `BeginFrame`. Initial sizing from an empty (`0x0`) output flushes
+    /// immediately so the first frame is presented without delay.
     pub fn schedule_resize(&mut self, size: Size, scale: f32) {
         if self.view.size().is_empty() {
             self.resize(size, scale);
-        } else if let Some(resized) = self.view.schedule_resize(size, scale) {
-            let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(resized)));
+        } else {
+            self.view.schedule_resize(size, scale);
         }
     }
 
@@ -199,23 +198,6 @@ impl BrowserWindow {
         if let Some(size) = self.view.on_ui_begin_frame() {
             let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
         }
-    }
-
-    /// Handles a contents/renderer event, sending `DisplayMsg::Resize` on the
-    /// same FIFO Viz channel immediately if a pipelined `FrameTokenChanged`
-    /// resize flush changed the window output size.
-    pub fn on_contents_event(
-        &mut self,
-        tab: Option<TabId>,
-        event: ContentsEvent,
-    ) -> Vec<(TabId, RendererHostMsg)> {
-        let prev_size = self.view.size();
-        let delivered = self.view.on_contents_event(tab, event);
-        let new_size = self.view.size();
-        if new_size != prev_size {
-            let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(new_size)));
-        }
-        delivered
     }
 
     /// Stops the tabs' renderers and the Viz thread, waiting for Viz, and

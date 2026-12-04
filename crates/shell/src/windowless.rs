@@ -277,7 +277,7 @@ pub fn drive<T>(
                 {
                     session.on_contents_event(tab, &event, browser);
                 }
-                let delivered = browser.on_contents_event(tab, event);
+                let delivered = browser.view_mut().on_contents_event(tab, event);
                 if delivered.is_empty() {
                     session.sync(browser);
                 } else {

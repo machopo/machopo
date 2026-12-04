@@ -5765,12 +5765,6 @@ impl WebContents {
         self.resize_ack_pending.is_some() || self.desired_resize.is_some()
     }
 
-    /// Whether Viz has activated at least one frame from this tab's current
-    /// main frame sink (`ContentsEvent::FirstFrame`).
-    pub fn has_drawn_frame(&self) -> bool {
-        self.sink_drawn
-    }
-
     fn apply_resize_now(&mut self, viewport_size: Size, device_scale_factor: f32) -> bool {
         let props = &mut self.visual_properties;
         if props.viewport_size == viewport_size && props.device_scale_factor == device_scale_factor

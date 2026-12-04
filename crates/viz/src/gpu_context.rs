@@ -99,20 +99,6 @@ pub const BACKENDS: wgpu::Backends = if cfg!(windows) {
 
 static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
 
-/// Configures the process's wgpu instance descriptor: pins [`BACKENDS`] and
-/// defaults DX12 to DirectComposition (`DxgiFromVisual`, overridable via
-/// `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` for tools like RenderDoc) so Windows
-/// presents via `CreateSwapChainForComposition` without DWM HWND stretch
-/// during interactive resize (Chromium's `DirectCompositionSurfaceWin`).
-fn configure_instance_descriptor(
-    descriptor: &mut wgpu::InstanceDescriptor,
-    dx12_presentation_override: Option<wgpu::Dx12SwapchainKind>,
-) {
-    descriptor.backends = BACKENDS;
-    descriptor.backend_options.dx12.presentation_system =
-        dx12_presentation_override.unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);
-}
-
 /// The process's wgpu instance, made with `descriptor` (on [`BACKENDS`])
 /// by the first caller: a window's, with its display (which some backends
 /// need for its surfaces).
@@ -120,7 +106,7 @@ pub fn instance_with(descriptor: impl FnOnce() -> wgpu::InstanceDescriptor) -> w
     INSTANCE
         .get_or_init(|| {
             let mut descriptor = descriptor();
-            configure_instance_descriptor(&mut descriptor, wgpu::Dx12SwapchainKind::from_env());
+            descriptor.backends = BACKENDS;
             wgpu::Instance::new(descriptor)
         })
         .clone()
@@ -1065,22 +1051,5 @@ mod tests {
         for gpu in [None, Some(""), Some("gpu"), Some("CPU"), Some("warp")] {
             assert_eq!(AdapterPreference::parse(gpu), AdapterPreference::Gpu);
         }
-    }
-
-    #[test]
-    fn instance_descriptor_defaults_dx12_to_direct_composition_and_respects_override() {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        configure_instance_descriptor(&mut descriptor, None);
-        assert_eq!(descriptor.backends, BACKENDS);
-        assert_eq!(
-            descriptor.backend_options.dx12.presentation_system,
-            wgpu::Dx12SwapchainKind::DxgiFromVisual
-        );
-
-        configure_instance_descriptor(&mut descriptor, Some(wgpu::Dx12SwapchainKind::DxgiFromHwnd));
-        assert_eq!(
-            descriptor.backend_options.dx12.presentation_system,
-            wgpu::Dx12SwapchainKind::DxgiFromHwnd
-        );
     }
 }

@@ -1,55 +1,6 @@
-# Stage 3 mutation test specification (DX12 DirectComposition default & env override,
-# Opaque composite alpha mode selection, Viz fixed-rate BeginFrame stepping, and
+# Stage 3 mutation test specification (Viz fixed-rate BeginFrame stepping and
 # immediate pipelined deferred-resize flush on FrameTokenChanged).
 timeout = 180
-
-[[mutant]]
-name = "viz: configure_instance_descriptor defaults DX12 to DxgiFromHwnd instead of DxgiFromVisual"
-file = "crates/viz/src/gpu_context.rs"
-test = ["cargo", "test", "-q", "-p", "viz", "--lib", "instance_descriptor_defaults_dx12_to_direct_composition_and_respects_override"]
-from = '''    descriptor.backend_options.dx12.presentation_system =
-        dx12_presentation_override.unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);'''
-to = '''    descriptor.backend_options.dx12.presentation_system =
-        dx12_presentation_override.unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromHwnd);'''
-
-[[mutant]]
-name = "viz: configure_instance_descriptor ignores explicit DX12 presentation override"
-file = "crates/viz/src/gpu_context.rs"
-test = ["cargo", "test", "-q", "-p", "viz", "--lib", "instance_descriptor_defaults_dx12_to_direct_composition_and_respects_override"]
-from = '''    descriptor.backend_options.dx12.presentation_system =
-        dx12_presentation_override.unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);'''
-to = '''    let _ = dx12_presentation_override;
-    descriptor.backend_options.dx12.presentation_system =
-        wgpu::Dx12SwapchainKind::DxgiFromVisual;'''
-
-[[mutant]]
-name = "viz: swap_chain_alpha_mode does not prefer CompositeAlphaMode::Opaque"
-file = "crates/viz/src/wgpu_renderer.rs"
-test = ["cargo", "test", "-q", "-p", "viz", "--lib", "the_swap_chain_alpha_mode_prefers_opaque"]
-from = '''fn swap_chain_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> Option<wgpu::CompositeAlphaMode> {
-    modes
-        .iter()
-        .copied()
-        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)
-        .or_else(|| modes.first().copied())
-}'''
-to = '''fn swap_chain_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> Option<wgpu::CompositeAlphaMode> {
-    modes.first().copied()
-}'''
-
-[[mutant]]
-name = "viz: swap_chain_alpha_mode omits fallback when Opaque is not offered"
-file = "crates/viz/src/wgpu_renderer.rs"
-test = ["cargo", "test", "-q", "-p", "viz", "--lib", "the_swap_chain_alpha_mode_prefers_opaque"]
-from = '''    modes
-        .iter()
-        .copied()
-        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)
-        .or_else(|| modes.first().copied())'''
-to = '''    modes
-        .iter()
-        .copied()
-        .find(|&mode| mode == wgpu::CompositeAlphaMode::Opaque)'''
 
 [[mutant]]
 name = "viz: advance_interval drifts from now instead of advancing from scheduled grid"
