@@ -1,8 +1,9 @@
 # RFC 0157：ComputedStyle 全分組、MPC partial hit 與殘餘熱點優化
 
 - 開始日期：2026-12-04
-- 狀態：👍 已接受：2026-12-04
+- 狀態：🚧 已排程：2026-12-04
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 
