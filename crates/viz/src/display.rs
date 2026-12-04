@@ -27,6 +27,9 @@ use crate::surface_aggregator::{
 pub trait DirectRenderer {
     /// The output surface changed size (physical pixels).
     fn resize(&mut self, size: Size);
+    /// Updates the theme-matched OS window backdrop color used by native
+    /// compositor presenters behind the primary surface during resize.
+    fn set_background_color(&mut self, _color: gfx::Color) {}
     /// Draws `frame` and presents / swaps.
     fn draw_frame(&mut self, frame: &AggregatedFrame<'_>);
     /// Draws `frame` as [`draw_frame`](Self::draw_frame) does, and returns
@@ -637,6 +640,10 @@ impl<R: DirectRenderer> Display<R> {
     pub fn resize(&mut self, size: Size) {
         self.core.set_output_size(size);
         self.renderer.resize(size);
+    }
+
+    pub fn set_background_color(&mut self, color: gfx::Color) {
+        self.renderer.set_background_color(color);
     }
 
     /// Loses the renderer's GPU device; the next draw, which comes at once,

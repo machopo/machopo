@@ -26,6 +26,9 @@ use protocol::viz::{
     BlendMode, CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult,
     FilterOperation, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, TransferableResource,
 };
+pub use viz_platform::MakeSurface;
+#[cfg(test)]
+use viz_platform::swap_chain_format;
 use viz_platform::{FrameTarget, PlatformPresenter, SurfacePresenter};
 
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageHandle};
@@ -450,16 +453,11 @@ fn pass_texture_size(size: Size, max: u32) -> Size {
 /// several.
 const VERTICES_PER_BUFFER: usize = protocol::viz::MAX_QUADS * 6;
 
-/// Makes a window's surface again, on the process's instance.
-pub type MakeSurface = Box<dyn Fn() -> Result<wgpu::Surface<'static>, String> + Send>;
-
 /// What a renderer draws into.
 enum Output {
-    /// A window's swap chain, managed through `viz_platform::SurfacePresenter`.
+    /// A window's presentation backend (`viz_platform::PlatformPresenter`).
     Surface {
-        presenter: SurfacePresenter,
-        /// For a new device that can't take this surface's swap chain.
-        make_surface: MakeSurface,
+        presenter: Box<dyn PlatformPresenter>,
     },
     /// A texture of its own, which copies are always read back from.
     Offscreen { texture: wgpu::Texture },
@@ -488,56 +486,9 @@ impl Output {
         }
     }
 
-    /// `surface`, configured for `context`'s device at `size`, so its
-    /// textures can be read back too if `readback` and the surface allows.
-    fn surface(
-        context: &GpuContext,
-        surface: wgpu::Surface<'static>,
-        make_surface: MakeSurface,
-        size: Size,
-        readback: bool,
-    ) -> Result<Self, String> {
-        let caps = surface.get_capabilities(&context.adapter);
-        let format = swap_chain_format(&caps.formats).ok_or("surface reports no formats")?;
-        let mut config = surface
-            .get_default_config(&context.adapter, size.width.max(1), size.height.max(1))
-            .ok_or("surface is not supported by the adapter")?;
-        config.format = format;
-        config.present_mode = wgpu::PresentMode::AutoVsync;
-        // Only when asked: copying from the surface costs some drivers an
-        // optimization (Metal's `framebufferOnly`).
-        let readback = readback && {
-            // Four bytes a pixel: what `Readback` copies out.
-            let supported = caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
-                && format.block_copy_size(None) == Some(4);
-            if !supported {
-                tracing::error!(
-                    usages = ?caps.usages,
-                    ?format,
-                    "viz: the surface can't be read back"
-                );
-            }
-            supported
-        };
-        if readback {
-            config.usage |= wgpu::TextureUsages::COPY_SRC;
-        }
-        {
-            let _no_submits = context
-                .submit_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            surface.configure(&context.device, &config);
-        }
-        Ok(Output::Surface {
-            presenter: SurfacePresenter::new(surface, config, 1.0, readback),
-            make_surface,
-        })
-    }
-
     fn size(&self) -> Size {
         match self {
-            Output::Surface { presenter, .. } => presenter.size(),
+            Output::Surface { presenter } => presenter.size(),
             Output::Offscreen { texture } => Size::new(texture.width(), texture.height()),
         }
     }
@@ -545,7 +496,7 @@ impl Output {
     /// Frames can be read back from it.
     fn readback(&self) -> bool {
         match self {
-            Output::Surface { presenter, .. } => presenter.supports_readback(),
+            Output::Surface { presenter } => presenter.supports_readback(),
             Output::Offscreen { .. } => true,
         }
     }
@@ -576,10 +527,32 @@ pub struct WgpuRenderer {
 }
 
 impl WgpuRenderer {
+    /// Draws through a platform [`PlatformPresenter`] (native OS compositor
+    /// presenter such as `WindowsDCompPresenter`, or the baseline
+    /// [`SurfacePresenter`]). Must be called on `CrGpuMain`; blocks while the
+    /// process's GPU device is created if it isn't yet.
+    pub fn with_presenter(
+        mut presenter: Box<dyn PlatformPresenter>,
+        shared_images: Arc<GpuSharedImages>,
+    ) -> Result<Self, String> {
+        let context = GpuContext::shared(presenter.compatible_surface())?;
+        presenter.configure_for_device(
+            &context.adapter,
+            &context.device,
+            &context.queue,
+            &context.submit_lock,
+        )?;
+        Ok(Self::with_output(
+            Output::Surface { presenter },
+            context,
+            shared_images,
+        ))
+    }
+
     /// Draws into a window's `surface` (made on the process's instance,
     /// `gpu_context::instance_with`); `make_surface` makes another for the
     /// window, when a lost device's next one can't take this one. Must be
-    /// called on the thread that will draw (the Viz thread); blocks while
+    /// called on the thread that will draw (`CrGpuMain`); blocks while
     /// the process's device is made, if it isn't yet. Clients' shared
     /// images go on the device, through `shared_images`. With `readback`,
     /// what it draws can be copied (`CopyOutputRequest`s), if the surface
@@ -591,9 +564,9 @@ impl WgpuRenderer {
         shared_images: Arc<GpuSharedImages>,
         readback: bool,
     ) -> Result<Self, String> {
-        let context = GpuContext::shared(Some(&surface))?;
-        let output = Output::surface(&context, surface, make_surface, size, readback)?;
-        Ok(Self::with_output(output, context, shared_images))
+        let presenter =
+            SurfacePresenter::unconfigured(surface, Some(make_surface), size, 1.0, readback, false);
+        Self::with_presenter(Box::new(presenter), shared_images)
     }
 
     /// Draws into a texture of its own, `size` physical pixels, which every
@@ -683,26 +656,19 @@ impl WgpuRenderer {
         self.filter_textures = FilterTextures::default();
         let size = self.output().size();
         // A Direct3D 12 swap chain belongs to its device, and wgpu would
-        // resize the old one for the new device, which fails: the old
-        // surface goes first, taking its swap chain with it, and the window
-        // gets a new one (as Chromium's GPU process, restarted, makes new
-        // swap chains). Vulkan's and Metal's surfaces take a new device.
+        // resize the old one for the new device, which fails: the presenter
+        // drops the old surface(s) first, taking their swap chains with them,
+        // and prepares fresh surfaces before the next device is created.
+        // Vulkan's and Metal's surfaces take a new device directly.
         if self.context.adapter.get_info().backend == wgpu::Backend::Dx12
-            && let Some(Output::Surface {
-                presenter,
-                make_surface,
-            }) = &mut self.output
+            && let Some(Output::Surface { presenter }) = &mut self.output
         {
-            let new =
-                make_surface().map_err(|err| format!("no new surface for the window: {err}"))?;
-            // The old one goes before the new one is configured: a window
-            // has one swap chain.
-            presenter.replace_surface(new);
+            presenter.prepare_for_device_lost(&crate::gpu_context::instance())?;
         }
         for (attempt, wait) in RECREATE_WAITS.into_iter().enumerate() {
             std::thread::sleep(wait);
             let surface = match self.output() {
-                Output::Surface { presenter, .. } => Some(presenter.surface()),
+                Output::Surface { presenter } => presenter.compatible_surface(),
                 Output::Offscreen { .. } => None,
             };
             let context = match GpuContext::replace_lost(&self.context, surface) {
@@ -716,40 +682,29 @@ impl WgpuRenderer {
             // chain's buffers, say) keeps its swap chain alive, and a window
             // takes no other while it is.
             self.context = context;
-            #[expect(
-                clippy::expect_used,
-                reason = "a renderer that hasn't failed has an output, and this one is \
-                          drawing (`draw` returns first once it has failed)"
-            )]
-            let taken = self.output.take().expect("an output");
-            let output = match taken {
-                Output::Surface {
-                    presenter,
-                    make_surface,
-                } => {
-                    let readback = presenter.supports_readback();
-                    Output::surface(
-                        &self.context,
-                        presenter.into_surface(),
-                        make_surface,
-                        size,
-                        readback,
-                    )
+            let configured = match &mut self.output {
+                Some(Output::Surface { presenter }) => presenter.configure_for_device(
+                    &self.context.adapter,
+                    &self.context.device,
+                    &self.context.queue,
+                    &self.context.submit_lock,
+                ),
+                Some(Output::Offscreen { .. }) => {
+                    self.output = Some(Output::offscreen(&self.context, size));
+                    Ok(())
                 }
-                Output::Offscreen { .. } => Ok(Output::offscreen(&self.context, size)),
+                None => Err("renderer has no output".to_owned()),
             };
-            match output {
-                Ok(output) => {
+            match configured {
+                Ok(()) => {
                     tracing::info!(
                         generation = self.context.generation,
                         "viz: moved to a new GPU device"
                     );
-                    self.output = Some(output);
                     self.share_device();
                     self.shared_images.context_lost();
                     return Ok(());
                 }
-                // The surface went with the failed configuration.
                 Err(err) => {
                     return Err(format!(
                         "the new GPU device can't draw to the window: {err}"
@@ -825,11 +780,30 @@ impl DirectRenderer for WgpuRenderer {
         )]
         let output = self.output.as_mut().expect("an output");
         match output {
-            Output::Surface { presenter, .. } => presenter.resize(size, presenter.scale()),
+            Output::Surface { presenter } => presenter.resize(size, presenter.scale()),
             Output::Offscreen { texture } => {
                 if Size::new(texture.width(), texture.height()) != size {
                     self.output = Some(Output::offscreen(&self.context, size));
                 }
+            }
+        }
+    }
+
+    fn set_background_color(&mut self, color: gfx::Color) {
+        if self.failed {
+            return;
+        }
+        if let Some(Output::Surface { presenter }) = &mut self.output {
+            presenter.set_background_color(color);
+            if !self.context.is_lost() {
+                let context = self.context.clone();
+                let _ = context.scoped("background color", || {
+                    presenter.flush_background(
+                        &self.context.device,
+                        &self.context.queue,
+                        &self.context.submit_lock,
+                    );
+                });
             }
         }
     }
@@ -894,8 +868,12 @@ impl WgpuRenderer {
     /// timeout...
     fn target(&mut self) -> Result<FrameTarget, CopyFailure> {
         match &mut self.output {
-            Some(Output::Surface { presenter, .. }) => presenter
-                .acquire_target(&self.context.device, &self.context.submit_lock)
+            Some(Output::Surface { presenter }) => presenter
+                .acquire_target(
+                    &self.context.device,
+                    &self.context.queue,
+                    &self.context.submit_lock,
+                )
                 .map_err(|_| CopyFailure::NotDrawn),
             Some(Output::Offscreen { texture }) => Ok(FrameTarget::Texture(texture.clone())),
             None => Err(CopyFailure::NotDrawn),
@@ -934,7 +912,7 @@ impl WgpuRenderer {
         if error.is_some() {
             return Ok(None);
         }
-        if let Some(Output::Surface { presenter, .. }) = &mut self.output {
+        if let Some(Output::Surface { presenter }) = &mut self.output {
             presenter.present(&self.context.queue, target);
         }
         Ok(readback.and_then(|readback| readback.read(&self.context.device)))
@@ -1418,30 +1396,6 @@ impl WgpuRenderer {
         buffer.unmap();
         Some(buffer)
     }
-}
-
-/// Which of the formats a surface offers (in its own order of preference)
-/// to configure it with: one with eight bits a channel and no sRGB
-/// encoding. Bitmaps hold sRGB-encoded bytes and must be written out
-/// unchanged, as Chromium does, and eight bits a channel is what the
-/// shader writes and what reading the surface back copies out; Chromium
-/// picks 8-bit BGRA or RGBA too. A Wayland surface on Mesa offers
-/// `Rgba16Float` before any 8-bit format, so "the first that isn't sRGB"
-/// isn't enough. Without one, any format that isn't sRGB, else the
-/// surface's own first choice.
-fn swap_chain_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
-    let eight_bit = |f: &wgpu::TextureFormat| {
-        matches!(
-            f,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
-        )
-    };
-    let mut formats = formats.iter().copied();
-    formats
-        .clone()
-        .find(eight_bit)
-        .or_else(|| formats.clone().find(|f| !f.is_srgb()))
-        .or_else(|| formats.next())
 }
 
 /// A frame being copied from the surface into a buffer the CPU can map

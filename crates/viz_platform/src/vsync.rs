@@ -8,9 +8,81 @@ use crossbeam_channel::Receiver;
 /// Default 60 Hz refresh interval used by the software fallback timer.
 pub const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_667);
 
-/// Lower bound on software VSync interval (1000 Hz) so a malformed zero
+/// Lower bound on VSync interval (1000 Hz) so a malformed zero or near-zero
 /// interval can never spin-loop the compositor thread.
 pub const MIN_VSYNC_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Upper bound on reported or measured hardware VSync interval (20 Hz) so a
+/// stalled or malformed OS display timing report cannot freeze animations or
+/// surface activation deadlines.
+pub const MAX_HARDWARE_VSYNC_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Clamps a reported or measured hardware refresh interval to a sane display
+/// range (`[MIN_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL]`, 20 Hz..1000 Hz).
+pub fn clamp_vsync_interval(interval: Duration) -> Duration {
+    interval.clamp(MIN_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL)
+}
+
+/// Computes the display refresh interval from Windows `DWM_TIMING_INFO` fields
+/// (`qpcRefreshPeriod` against `QueryPerformanceFrequency`, falling back to
+/// `rateRefresh = rate_num / rate_den` Hz).
+///
+/// Returns `None` if neither source produces a finite positive period within
+/// `[MIN_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL]`.
+pub fn refresh_interval_from_dwm_timing(
+    qpc_refresh_period: u64,
+    qpc_frequency: u64,
+    rate_num: u32,
+    rate_den: u32,
+) -> Option<Duration> {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let in_range = |d: Duration| d >= MIN_VSYNC_INTERVAL && d <= MAX_HARDWARE_VSYNC_INTERVAL;
+
+    if qpc_refresh_period > 0 && qpc_frequency > 0 {
+        let nanos = u128::from(qpc_refresh_period)
+            .checked_mul(NANOS_PER_SEC)
+            .and_then(|n| n.checked_div(u128::from(qpc_frequency)))
+            .and_then(|n| u64::try_from(n).ok());
+        if let Some(nanos) = nanos {
+            let candidate = Duration::from_nanos(nanos);
+            if in_range(candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if rate_num > 0 && rate_den > 0 {
+        let nanos = u128::from(rate_den)
+            .checked_mul(NANOS_PER_SEC)
+            .and_then(|n| n.checked_div(u128::from(rate_num)))
+            .and_then(|n| u64::try_from(n).ok());
+        if let Some(nanos) = nanos {
+            let candidate = Duration::from_nanos(nanos);
+            if in_range(candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Exponentially smooths a measured inter-tick duration (`(previous * 3 + sample) / 4`),
+/// ignoring out-of-range spikes (such as idle gaps or system sleep).
+pub fn smooth_measured_interval(previous: Duration, sample: Duration) -> Duration {
+    if sample < MIN_VSYNC_INTERVAL || sample > MAX_HARDWARE_VSYNC_INTERVAL {
+        return clamp_vsync_interval(previous);
+    }
+    let prev_ns = clamp_vsync_interval(previous).as_nanos();
+    let sample_ns = sample.as_nanos();
+    let blended = prev_ns
+        .saturating_mul(3)
+        .saturating_add(sample_ns)
+        .checked_div(4)
+        .and_then(|n| u64::try_from(n).ok())
+        .map_or(DEFAULT_VSYNC_INTERVAL, Duration::from_nanos);
+    clamp_vsync_interval(blended)
+}
 
 /// A single VSync pulse emitted by a hardware display clock or software timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,5 +325,68 @@ mod tests {
     fn software_vsync_clamps_zero_interval_to_minimum() {
         let src = SoftwareVSyncSource::new(Duration::ZERO);
         assert_eq!(src.interval(), MIN_VSYNC_INTERVAL);
+    }
+
+    #[test]
+    fn refresh_interval_from_dwm_timing_uses_qpc_period_and_rate_fallback() {
+        // 10 MHz QPC clock, 60 Hz display -> qpcRefreshPeriod = 166_666.
+        let hz60 = refresh_interval_from_dwm_timing(166_666, 10_000_000, 60, 1).unwrap();
+        assert_eq!(hz60, Duration::from_nanos(16_666_600));
+
+        // 10 MHz QPC clock, 120 Hz display -> qpcRefreshPeriod = 83_333.
+        let hz120 = refresh_interval_from_dwm_timing(83_333, 10_000_000, 120, 1).unwrap();
+        assert_eq!(hz120, Duration::from_nanos(8_333_300));
+
+        // 10 MHz QPC clock, 240 Hz display -> qpcRefreshPeriod = 41_666.
+        let hz240 = refresh_interval_from_dwm_timing(41_666, 10_000_000, 240, 1).unwrap();
+        assert_eq!(hz240, Duration::from_nanos(4_166_600));
+
+        // Missing QPC period falls back to rateRefresh (59.94 Hz = 60000/1001).
+        let ntsc = refresh_interval_from_dwm_timing(0, 10_000_000, 60_000, 1001).unwrap();
+        assert_eq!(ntsc, Duration::from_nanos(16_683_333));
+
+        // Out-of-range QPC period (> 50 ms) falls through to valid rateRefresh (144 Hz).
+        let fallback = refresh_interval_from_dwm_timing(10_000_000, 10_000_000, 144, 1).unwrap();
+        assert_eq!(fallback, Duration::from_nanos(6_944_444));
+
+        // Out-of-range QPC period (< 1 ms) and zero rateRefresh -> None.
+        assert_eq!(
+            refresh_interval_from_dwm_timing(100, 10_000_000, 0, 1),
+            None
+        );
+        assert_eq!(refresh_interval_from_dwm_timing(0, 0, 0, 0), None);
+        // Bogus ultra-slow rateRefresh (10 Hz = 100 ms > 50 ms) -> None.
+        assert_eq!(refresh_interval_from_dwm_timing(0, 0, 10, 1), None);
+        // Bogus ultra-fast rateRefresh (2000 Hz = 0.5 ms < 1 ms) -> None.
+        assert_eq!(refresh_interval_from_dwm_timing(0, 0, 2000, 1), None);
+    }
+
+    #[test]
+    fn smooth_measured_interval_tracks_valid_samples_and_ignores_spikes() {
+        let base = Duration::from_millis(16);
+        // Valid 8 ms sample moves 25% toward 8 ms -> 14 ms.
+        assert_eq!(
+            smooth_measured_interval(base, Duration::from_millis(8)),
+            Duration::from_millis(14)
+        );
+        // Idle spike (200 ms) is ignored.
+        assert_eq!(
+            smooth_measured_interval(base, Duration::from_millis(200)),
+            base
+        );
+        // Sub-millisecond jitter spike (200 us) is ignored.
+        assert_eq!(
+            smooth_measured_interval(base, Duration::from_micros(200)),
+            base
+        );
+        // Clamps out-of-range previous values as well.
+        assert_eq!(
+            smooth_measured_interval(Duration::ZERO, Duration::from_millis(200)),
+            MIN_VSYNC_INTERVAL
+        );
+        assert_eq!(
+            smooth_measured_interval(Duration::from_secs(1), Duration::from_millis(200)),
+            MAX_HARDWARE_VSYNC_INTERVAL
+        );
     }
 }

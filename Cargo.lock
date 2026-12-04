@@ -4605,6 +4605,7 @@ dependencies = [
  "ui",
  "url",
  "viz",
+ "viz_platform",
  "wgpu",
  "windows-registry",
  "winit",
@@ -5730,6 +5731,7 @@ dependencies = [
  "raw-window-handle",
  "tracing",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

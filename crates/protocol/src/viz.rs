@@ -998,6 +998,9 @@ pub struct BeginFrameArgs {
 pub enum DisplayMsg {
     /// The output surface (window) changed size, in physical pixels.
     Resize(Size),
+    /// Updates the theme-matched OS window backdrop color behind the primary
+    /// swapchain (used by native OS compositor presenters during resize).
+    SetBackgroundColor(Color),
     /// Draw again even without new frames (e.g. the window was exposed).
     ForceRedraw,
     /// Loses the GPU device, as a driver reset would: `about:gpucrash`

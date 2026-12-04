@@ -103,6 +103,18 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+# DirectComposition COM interfaces, DWM timing, and DXGI VBlank fallback in
+# `viz_platform` (in the tree already, through `wgpu-hal`'s DX12 backend).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
 # Timing the connections reqwest opens (`net`'s connector layer; in the
 # tree already, through reqwest).
 tower-layer = "0.3"

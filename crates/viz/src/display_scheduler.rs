@@ -52,6 +52,24 @@ impl DisplayScheduler {
         display_needs_draw && self.can_draw()
     }
 
+    /// Whether `VizCompositorThread` should issue a new `BeginFrame` on the
+    /// current VSync tick.
+    ///
+    /// Allows 1-frame CPU/GPU pipelining while a swap is in flight
+    /// (`!can_draw() && !display_needs_draw`) and keeps issuing `BeginFrame`
+    /// when surfaces are waiting on activation dependencies
+    /// (`has_pending_surfaces`), but applies backpressure once an undrawn
+    /// frame is already queued behind an in-flight GPU swap so a slow GPU
+    /// (e.g. WARP) cannot build up an unbounded backlog of `CreateSharedImage`
+    /// and `FlushSharedImages` commands.
+    pub const fn should_issue_begin_frame(
+        &self,
+        display_needs_draw: bool,
+        has_pending_surfaces: bool,
+    ) -> bool {
+        self.can_draw() || !display_needs_draw || has_pending_surfaces
+    }
+
     /// Records that one aggregated frame has been dispatched to `CrGpuMain`.
     pub fn on_swap_submitted(&mut self) {
         self.pending_swaps = self.pending_swaps.saturating_add(1);
@@ -134,5 +152,26 @@ mod tests {
         assert!(scheduler.wants_vsync(true, false));
         assert!(scheduler.wants_vsync(false, true));
         assert!(scheduler.wants_vsync(true, true));
+    }
+
+    #[test]
+    fn should_issue_begin_frame_throttles_when_undrawn_frame_is_behind_pending_swap() {
+        let mut scheduler = DisplayScheduler::new();
+        // Idle GPU: always allows BeginFrame.
+        assert!(scheduler.should_issue_begin_frame(false, false));
+        assert!(scheduler.should_issue_begin_frame(true, false));
+
+        // One swap in flight: allow 1 pipelined frame while nothing else is waiting.
+        scheduler.on_swap_submitted();
+        assert!(scheduler.should_issue_begin_frame(false, false));
+        // Once a newer frame is already queued undrawn behind the in-flight swap,
+        // throttle BeginFrame so slow GPUs cannot accumulate an unbounded backlog.
+        assert!(!scheduler.should_issue_begin_frame(true, false));
+        // Still allow BeginFrame when a surface is waiting on activation dependencies.
+        assert!(scheduler.should_issue_begin_frame(true, true));
+
+        // SwapAck lifts backpressure immediately.
+        scheduler.on_swap_ack();
+        assert!(scheduler.should_issue_begin_frame(true, false));
     }
 }

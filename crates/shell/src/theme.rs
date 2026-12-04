@@ -258,6 +258,13 @@ impl BrowserTheme {
         *self.colors.get(token)
     }
 
+    /// Theme-matched OS window backdrop color painted behind the primary
+    /// swapchain by native compositor backends to avoid flash edges during
+    /// interactive resize.
+    pub fn window_backdrop_color(mode: ColorMode) -> Color {
+        Self::new(mode).color(ColorToken::ToolbarBackground)
+    }
+
     pub fn size(&self, token: SizeToken) -> f32 {
         *self.sizes.get(token)
     }
@@ -294,4 +301,24 @@ fn sizes() -> TokenTable<SizeToken, f32> {
         SizeToken::OmniboxActionButton => 24.0,
         SizeToken::OmniboxActionInset => 4.0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_backdrop_color_matches_toolbar_background_for_light_and_dark() {
+        let light = BrowserTheme::window_backdrop_color(ColorMode::Light);
+        let dark = BrowserTheme::window_backdrop_color(ColorMode::Dark);
+        assert_eq!(
+            light,
+            BrowserTheme::light().color(ColorToken::ToolbarBackground)
+        );
+        assert_eq!(
+            dark,
+            BrowserTheme::dark().color(ColorToken::ToolbarBackground)
+        );
+        assert_ne!(light, dark);
+    }
 }

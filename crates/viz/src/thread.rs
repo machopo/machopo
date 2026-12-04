@@ -74,6 +74,7 @@ enum VizToGpu {
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
     Resize(Size),
+    SetBackgroundColor(gfx::Color),
     LoseContext,
     DrawFrame {
         frame: OwnedAggregatedFrame,
@@ -200,7 +201,11 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
                 }
             }
             VizToGpu::FlushSharedImages => {
-                if std::mem::take(&mut images_created_since_flush) {
+                // Coalesce back-to-back flushes while more commands (e.g. more
+                // `CreateSharedImage` uploads or a `DrawFrame`) are already
+                // queued behind us, submitting once when the queue drains or
+                // right before `DrawFrame`.
+                if rx.is_empty() && std::mem::take(&mut images_created_since_flush) {
                     renderer.flush_shared_images();
                 }
             }
@@ -209,6 +214,9 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
             }
             VizToGpu::Resize(size) => {
                 renderer.resize(size);
+            }
+            VizToGpu::SetBackgroundColor(color) => {
+                renderer.set_background_color(color);
             }
             VizToGpu::LoseContext => {
                 renderer.lose_context();
@@ -590,6 +598,11 @@ where
                                 break 'run;
                             }
                         }
+                        VizMsg::Display(DisplayMsg::SetBackgroundColor(color)) => {
+                            if to_gpu.send(VizToGpu::SetBackgroundColor(color)).is_err() {
+                                break 'run;
+                            }
+                        }
                         VizMsg::Display(DisplayMsg::ForceRedraw) => core.set_needs_draw(),
                         VizMsg::Display(DisplayMsg::LoseContext) => {
                             core.set_needs_draw();
@@ -691,7 +704,9 @@ where
                         let activated = core.tick_deadlines();
                         notify_activated(&mut core, &clients, &mut first_frames, activated);
                     }
-                    if begin_frames.wants_begin_frame() {
+                    let allow_begin_frame = scheduler
+                        .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces());
+                    if allow_begin_frame && begin_frames.wants_begin_frame() {
                         begin_frames
                             .issue_with_interval(frame_time_ms(now, start), tick.interval_ms());
                         missed_vsync = None;
@@ -700,7 +715,9 @@ where
                     } else if begin_frames.has_clients_needing_begin_frame() {
                         missed_vsync = Some(tick);
                     }
-                } else if begin_frames.wants_begin_frame()
+                } else if scheduler
+                    .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces())
+                    && begin_frames.wants_begin_frame()
                     && let Some(missed) = missed_vsync.take()
                     && now < after(missed.timestamp, missed.interval)
                 {
@@ -2019,6 +2036,256 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// `DisplayMsg::SetBackgroundColor` is forwarded to `CrGpuMain`'s
+    /// `DirectRenderer::set_background_color` in FIFO order without forcing an
+    /// unnecessary full frame draw.
+    #[test]
+    fn set_background_color_forwards_to_gpu_main_in_order() {
+        let colors = Arc::new(Mutex::new(Vec::<Color>::new()));
+        let draws = Arc::new(AtomicU32::new(0));
+        let (done_tx, done_rx) = unbounded::<Color>();
+
+        struct BgRenderer {
+            colors: Arc<Mutex<Vec<Color>>>,
+            draws: Arc<AtomicU32>,
+            done_tx: Sender<Color>,
+        }
+
+        impl DirectRenderer for BgRenderer {
+            fn resize(&mut self, _: Size) {}
+            fn set_background_color(&mut self, color: Color) {
+                self.colors.lock().unwrap().push(color);
+                let _ = self.done_tx.send(color);
+            }
+            fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a test's count: far from wrapping"
+                )]
+                self.draws.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let renderer = BgRenderer {
+            colors: Arc::clone(&colors),
+            draws: Arc::clone(&draws),
+            done_tx,
+        };
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            move || Ok(renderer),
+        )
+        .unwrap();
+
+        let light = Color::rgb(241, 243, 244);
+        let dark = Color::rgb(53, 54, 58);
+        tx.send(VizMsg::Display(DisplayMsg::SetBackgroundColor(light)))
+            .unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::SetBackgroundColor(dark)))
+            .unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(light));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(dark));
+
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+
+        assert_eq!(*colors.lock().unwrap(), vec![light, dark]);
+        assert_eq!(draws.load(Ordering::Relaxed), 0);
+    }
+
+    /// While `CrGpuMain` is still busy on an in-flight swap and a newer frame
+    /// is already queued undrawn, `VizCompositorThread` must apply backpressure
+    /// and pause further `BeginFrame` ticks until `SwapAck` opens capacity.
+    #[test]
+    fn gpu_backpressure_throttles_begin_frame_until_swap_ack() {
+        let (entered_tx, entered_rx) = unbounded::<()>();
+        let (release_tx, release_rx) = unbounded::<()>();
+
+        struct SlowRenderer {
+            entered_tx: Sender<()>,
+            release_rx: Receiver<()>,
+            block_first: bool,
+        }
+
+        impl DirectRenderer for SlowRenderer {
+            fn resize(&mut self, _: Size) {}
+            fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
+                let _ = self.entered_tx.send(());
+                if self.block_first {
+                    self.block_first = false;
+                    let _ = self.release_rx.recv();
+                }
+            }
+        }
+
+        let interval = Duration::from_millis(16);
+        let (vsync, vsync_tx, transitions) = FakeVSync::new(interval);
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let probe = FrameSinkId {
+            client_id: 99,
+            sink_id: 1,
+        };
+        let renderer = SlowRenderer {
+            entered_tx,
+            release_rx,
+            block_first: true,
+        };
+        let thread = spawn_viz_compositor_thread_with_vsync(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            None,
+            Box::new(vsync),
+            move || Ok(renderer),
+        )
+        .unwrap();
+
+        let (bf_tx, bf_rx) = unbounded::<protocol::viz::BeginFrameArgs>();
+        let (tok_tx, tok_rx) = unbounded::<u64>();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            BeginFrameObserver::new(move |args| {
+                let _ = bf_tx.send(args);
+            })
+            .with_frame_token(move |t, _| {
+                let _ = tok_tx.send(t);
+            }),
+        ))
+        .unwrap();
+        let (probe_tx, probe_rx) = unbounded::<u64>();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            probe,
+            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
+                let _ = probe_tx.send(t);
+            }),
+        ))
+        .unwrap();
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while transitions.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "VSync never activated");
+            std::thread::yield_now();
+        }
+
+        // 1. VSync 1 -> BeginFrame #0 -> submit Frame 1 which blocks CrGpuMain.
+        vsync_tx
+            .send(VSyncTick {
+                timestamp: Instant::now(),
+                interval,
+            })
+            .unwrap();
+        assert_eq!(
+            bf_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .sequence,
+            0
+        );
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(1, Color::rgb(255, 0, 0)),
+            },
+        ))
+        .unwrap();
+        assert_eq!(tok_rx.recv_timeout(Duration::from_secs(10)), Ok(1));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(10)), Ok(()));
+
+        // 2. VSync 2 while CrGpuMain is busy (`needs_draw == false`): 1-frame
+        //    pipelining issues BeginFrame #1; client submits Frame 2 (now queued
+        //    undrawn behind Frame 1).
+        vsync_tx
+            .send(VSyncTick {
+                timestamp: Instant::now(),
+                interval,
+            })
+            .unwrap();
+        assert_eq!(
+            bf_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .sequence,
+            1
+        );
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(2, Color::rgb(0, 255, 0)),
+            },
+        ))
+        .unwrap();
+        assert_eq!(tok_rx.recv_timeout(Duration::from_secs(10)), Ok(2));
+
+        // 3. VSync 3 while Frame 2 is STILL waiting behind blocked Frame 1:
+        //    backpressure MUST suppress BeginFrame #2. Use a causal barrier
+        //    (`vsync_tx` drained + non-embedded `probe` frame token) so we do
+        //    not rely on wall-clock sleeps.
+        vsync_tx
+            .send(VSyncTick {
+                timestamp: Instant::now(),
+                interval,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !vsync_tx.is_empty() {
+            assert!(Instant::now() < deadline, "VSync 3 was never consumed");
+            std::thread::yield_now();
+        }
+        tx.send(VizMsg::FrameSink(
+            probe,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(99, Color::WHITE),
+            },
+        ))
+        .unwrap();
+        assert_eq!(probe_rx.recv_timeout(Duration::from_secs(10)), Ok(99));
+        assert!(
+            bf_rx.try_recv().is_err(),
+            "BeginFrame #2 must be throttled while Frame 2 is queued behind blocked Frame 1"
+        );
+
+        // 4. Release Frame 1 -> SwapAck -> Frame 2 dispatches -> BeginFrame #2
+        //    resumes on the next VSync (or missed catch-up).
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(10)), Ok(()));
+        vsync_tx
+            .send(VSyncTick {
+                timestamp: Instant::now(),
+                interval,
+            })
+            .unwrap();
+        assert_eq!(
+            bf_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("BeginFrame resumes after SwapAck")
+                .sequence,
+            2
+        );
+
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
     }

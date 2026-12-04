@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 第 1 段：跨平台底座與止血（`viz_platform` 骨架、`BeginFrameArgs.interval_ms`＋動態 deadline、`VizCompositorThread`/`CrGpuMain` 雙執行緒與 `DisplayScheduler`、修 `Outdated` 丟幀與 `RedrawRequested` 閘門） | 完成 | 2026-12-04 |
-| 第 2 段：Windows DirectComposition + Compositor Clock | 未開始 | |
+| 第 2 段：Windows DirectComposition + Compositor Clock | 完成 | 2026-12-04 |
 | 第 3 段：macOS Core Animation + `DisplayLink` | 未開始 | |
 | 第 4 段：Linux Wayland 原生呈現與 `wl_surface.frame` + X11 退路 | 未開始 | |
 
@@ -20,6 +20,10 @@
 | `BeginFrameArgs.interval_ms` 與高刷動態 commit deadline | `cargo test -p compositor --lib`（193 passed）與 mutation test（60 Hz 8 ms、120 Hz 4.17 ms、144 Hz 3.47 ms） |
 | `Outdated` 單次重試與 `RedrawRequested` 閘門 | `cargo test -p viz_platform --lib`（9 passed）、`cargo test -p viz --lib`、`cargo test -p shell --lib`（114 passed）與 mutation test |
 | 全工作區回歸、windowless 與真視窗情境零退步 | `cargo test --workspace`（63 suites、5970 passed、0 failed、2 ignored）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`python scripts/sanity.py` 全 7 項、`python scripts/test.py scenarios`（連續兩輪皆 110 runs、0 failed）、`python scripts/test.py scenarios --window`（83 runs、0 failed、`pipe --window` 通過並目視檢視截圖）、`MACHOPO_WINDOW_TESTS=1 cargo test -p shell --test it automation_pipe::`（62 passed、0 failed） |
+| Windows 動態載入 `dcomp.dll` 與 AppContainer sandbox 零回歸 | `cargo test -p shell --test it renderer_sandbox`（13 passed、0 failed，驗證無 `dcomp.dll` 靜態匯入）、`python scripts/sanity.py unsafe` 與 `crates/viz_platform/soundness.md` 審查（I1–I6 與 8 筆 Windows `unsafe` 項目） |
+| Windows Compositor Clock 真實 VSync、0% 閒置休眠與 `DwmGetCompositionTimingInfo` | `cargo test -p viz_platform --lib`（19 passed、0 failed，含真機 `WindowsVSyncSource` 啟停／閒置靜默／即時 `Drop` 與 DWM 間隔換算／平滑測試）與 `python scripts/test.py mutate rfcs/0156-platform-compositing/mutations-stage2.toml`（21 of 21 caught） |
+| Windows DirectComposition 雙層樹、主題底色同步、`PresentMode::Mailbox` 與原地 `about:gpucrash` 重建 | `cargo test -p protocol -p viz_platform -p viz -p shell --lib --bins`、`python scripts/test.py scenarios --window`（83 runs、0 failed + `pipe --window` 通過；83/83 `machopo.log` 皆確認 `WindowsDCompPresenter` + `backend=CompositorClock` + `present_mode=Some(Mailbox)`，並目視檢視截圖）、`WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 退路 4/4 通過 |
+| 慢速 GPU／WARP 背壓防發散與全工作區零退步 | `cargo test -p viz --lib`（142 passed，含 `should_issue_begin_frame` 與 `gpu_backpressure_throttles_begin_frame_until_swap_ack`）、`MACHOPO_GPU_ADAPTER=cpu` WARP 真視窗 `resize`／`gpu-crash`／`card-corners` 5/5 通過、`cargo test --workspace`（63 suites、5985 passed、0 failed、2 ignored）、`python scripts/test.py scenarios`（110 runs、0 failed）、`MACHOPO_WINDOW_TESTS=1 cargo test -p shell --test it automation_pipe::`（62 passed、0 failed） |
 
 ## 做過的檢查
 
@@ -32,3 +36,21 @@
   1. **雙執行緒下命中樹晚於 `FrameTokenChanged`**：原實作僅在 `CrGpuMain` 排程出圖（`finish_draw`）時呼叫 `update_hit_test()`，當 `pending_swaps == 1` 合併延後繪製時，`on_frame_token` 仍會立刻發給 Browser 並放行 `VisualStateReady`，導致後續輸入路由讀到舊命中樹。改為 `VizCompositorThread` 在表面啟用時嚴格早於 `on_frame_token` 更新並推送 `HitTestRegions`（同時處理 hierarchy 變更與 sink 移除），補上單元測試 `hit_test_updates_before_frame_token_even_while_gpu_main_is_blocked` 與 mutant #25。
   2. **離屏受節流 OOPIF 的 `ScrollIntoViewIfNeeded` 競態（`oopif-frame-below`）**：4-worker 平行執行全量無視窗情境時，`oopif-frame-below` 於子 frame 尚未套用父層 `UpdateVisualProperties`（視口暫為 `0×0`）或元素超出子視口的情況下，`scroll_into_view_if_needed` 僅將捲動排到下一次 main frame，使 `tell_scroll_to_embedder` 沒送出 `ScrollRectToVisibleInParent` 就先回覆 `reply_webdriver`，Browser 端的 `request_visual_state` 又會略過受節流子 frame 而在父層尚未捲動前即結算完成。已於非 main frame local root 的 `scroll_into_view_if_needed` 同步執行 `update_style_and_layout`，保證 `ScrollRectToVisibleInParent` 嚴格早於 `reply_webdriver` 送出；修正後全量無視窗情境連續兩輪皆 110 runs、0 failed。
 - **真視窗截圖目視檢查**（Windows 11、`target/automation-results/`）：83 份真視窗情境全部通過、83 份 `machopo.log` 零非預期錯誤與零意外軟體退回；已目視檢視 `card-corners`、`resize/{narrow,wide-again}`、`resize-observer/padded`、`sidebar`、`sidebar-collapse`、`demo-busy`、`gpu-crash/recovered`、`oopif-frame-below`、`oopif-resize/{oopif-grown,window-narrow,window-wide}`、`popup-blocker/bubble-sidebar` 與 `todomvc-app-js/done`，圓角、尺寸同步、GPU crash 恢復與文字渲染皆無異常。
+
+### 2026-12-04（第 2 段，Windows 11 x86-64，AMD Radeon RX 7900 XTX）
+
+- **靜態檢查與格式**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）與 `python scripts/sanity.py` 全 7 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`）皆通過；全部修改與新增文字檔確認為純 LF。
+- **Renderer Sandbox 驗證**：`cargo test -p shell --test it renderer_sandbox` 13/13 全數通過，確認 `DCompLib` 以 `LoadLibraryW`／`GetProcAddress` 動態載入 `dcomp.dll` 未在 `machopo.exe` 引入靜態 DLL 匯入，不影響 Windows AppContainer 啟動。
+- **Mutation test**（`python scripts/test.py mutate rfcs/0156-platform-compositing/mutations-stage2.toml`）：**21 of 21 caught**（涵蓋 `viz_platform` 的 `clamp_vsync_interval`、`refresh_interval_from_dwm_timing`、`smooth_measured_interval`、`swap_chain_alpha_mode`、`select_present_mode`、`clear_color_for_format`、`WindowsVSyncSource` 啟停與退路、`WindowsDCompPresenter` handle 拒絕，`viz` 的 `DisplayScheduler::should_issue_begin_frame`、`DisplayMsg::SetBackgroundColor` 傳遞順序與慢速 GPU 背壓節流，以及 `shell` 的 `BrowserTheme::window_backdrop_color` 與 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 覆寫邏輯）。
+- **WARP 實窗測試抓出並修正的慢速 GPU 無上限上傳佇列 bug**：
+  - 以 `MACHOPO_GPU_ADAPTER=cpu` 跑真視窗 `resize` 與 `gpu-crash` 時，`about:demo` 持續 60 FPS `rAF` 動畫在 WARP 單幀繪製＋readback 耗時大於 16.67 ms 的情況下，原排程器仍於每拍持續派發 `BeginFrame`，造成 `CreateSharedImage` 與 `FlushSharedImages` 在 `CrGpuMain` 佇列中指數級堆疊（2.15 s → 4.68 s → 6.55 s → 9.11 s → 32–37 s 逾時）。
+  - 修正方式：(1) 新增 `DisplayScheduler::should_issue_begin_frame(display_needs_draw, has_pending_surfaces)` 僅在 `can_draw() || !display_needs_draw || has_pending_surfaces` 時派發 `BeginFrame`（保有 1 幀 CPU/GPU 管線化與等待依賴激活活性，但在未畫幀已排於在途 swap 後方時施加背壓）；(2) `CrGpuMain` 在通道非空時合併背靠背的 `FlushSharedImages`。修正後 WARP 真視窗 `resize`、`gpu-crash`、`card-corners` 5/5 通過（降至 7–13 s），並補上單元測試 `gpu_backpressure_throttles_begin_frame_until_swap_ack` 與對應 mutant。
+- **全工作區與多組態實窗回歸**：
+  - `cargo test --workspace`：63 suites、5985 passed、0 failed、2 ignored（首輪平行測試曾偶發 1 次 `automation_pipe::waits_end_with_the_frame_that_shows_them` 收到 `Disconnected`，同期 log 觀察到多行程並行建 D3D12 device 爭搶而落回 WARP；單跑、`automation_pipe::` 62/62 與次輪全工作區 5985/5985 皆全數通過）。
+  - `python scripts/test.py scenarios`：110 runs、0 failed。
+  - `python scripts/test.py scenarios --window`（RX 7900 XTX）：83 runs、0 failed、`ok pipe --window (2s)`；檢視全部 83 份 `machopo.log` 確認 83/83 皆啟用 `WindowsDCompPresenter`、`backend=CompositorClock` 與 `present_mode=Some(Mailbox)`，零非預期錯誤與零意外軟體退回；目視檢視 `resize/{narrow,wide-again}.png`、`gpu-crash/recovered.png`、`card-corners/card-corners.png`、`sidebar/sidebar.png`、`sidebar-collapse/sidebar-floating.png`、`oopif-resize/{window-narrow,window-wide}.png`、`popup-blocker/bubble-sidebar.png`，畫面銳利、圓角、跨行程 resize 與 GPU crash 重建皆正常。
+  - `MACHOPO_GPU_ADAPTER=cpu`（WARP 軟體 DX12）：`scenarios --window resize gpu-crash card-corners` 5/5 通過。
+  - `WGPU_DX12_PRESENTATION_SYSTEM=hwnd`（RenderDoc HWND 退路）：`scenarios --window resize gpu-crash` 4/4 通過（0–1 s）。
+  - `MACHOPO_WINDOW_TESTS=1 cargo test -p shell --test it automation_pipe::`：62 passed、0 failed。
+- **Windows 11 實機連續拖拉手動驗收**（2026-12-04，AMD Radeon RX 7900 XTX、4K 顯示器設於 60 Hz；實測 `DCompositionWaitForCompositorClock` 平均 `16.666 ms` / `60.00 Hz`，實作亦已解除 60 Hz 上限支援至高刷）：
+  - 逐幀檢查 5.2 秒連續來回拖拉錄影（156 幀）：全程零黑閃、零拉伸變形，往左縮小每幀貼齊邊框（`gap = 0 px`），正常速度往右放大空隙約 1–16 px，極速 6,000–7,000 px/s 甩拉放大時工具列僅落後視窗外框約 1 拍（淺灰主題底色平順補邊）＋跨行程網頁晚 1 拍（白色 gutter）。經使用者確認滿意並決定不於第 2 段追加 `IDXGISwapChain2::SetSourceSize`，已記進 `README.md` 的「之後的可能」。

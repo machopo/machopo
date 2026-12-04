@@ -107,6 +107,9 @@ pub fn instance_with(descriptor: impl FnOnce() -> wgpu::InstanceDescriptor) -> w
         .get_or_init(|| {
             let mut descriptor = descriptor();
             descriptor.backends = BACKENDS;
+            if let Some(kind) = wgpu::Dx12SwapchainKind::from_env() {
+                descriptor.backend_options.dx12.presentation_system = kind;
+            }
             wgpu::Instance::new(descriptor)
         })
         .clone()

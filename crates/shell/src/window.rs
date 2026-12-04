@@ -34,7 +34,8 @@ use shell::devtools_pipe_handler::{self, Pipe, Read};
 use shell::keyboard::KeyInput;
 use shell::mouse::{ClickCounter, double_click_interval};
 use shell::omnibox::Clipboard;
-use shell::theme::ColorMode;
+use shell::theme::{BrowserTheme, ColorMode};
+use viz_platform::{PlatformPresenter, SurfacePresenter};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
@@ -292,6 +293,11 @@ fn size_of(p: PhysicalSize<u32>) -> Size {
     Size::new(p.width, p.height)
 }
 
+#[cfg(windows)]
+fn use_windows_dcomp(override_kind: Option<wgpu::Dx12SwapchainKind>) -> bool {
+    override_kind != Some(wgpu::Dx12SwapchainKind::DxgiFromHwnd)
+}
+
 impl App {
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<Running, String> {
         // In the screen's logical px, with `--scale` too: a window as big
@@ -301,6 +307,18 @@ impl App {
         let mut attrs = Window::default_attributes()
             .with_title("machopo")
             .with_inner_size(LogicalSize::new(1024.0, 768.0));
+        // On Windows, Viz presents through a DirectComposition visual tree
+        // (unless `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` is set for capture
+        // tools such as RenderDoc). Disabling the GDI redirection bitmap
+        // (`WS_EX_NOREDIRECTIONBITMAP`) avoids a redundant surface and prevents
+        // GDI white/black flashes on newly uncovered edges during resize.
+        #[cfg(windows)]
+        let want_dcomp = use_windows_dcomp(wgpu::Dx12SwapchainKind::from_env());
+        #[cfg(windows)]
+        if want_dcomp {
+            use winit::platform::windows::WindowAttributesExtWindows as _;
+            attrs = attrs.with_no_redirection_bitmap(true);
+        }
         let pipe = self.automating.as_ref().and_then(|a| a.pending.as_ref());
         let network = pipe.cloned().unwrap_or_default();
         let automation = pipe.is_some();
@@ -328,30 +346,90 @@ impl App {
         );
         let size = size_of(window.inner_size());
         let scale = f32_from_f64(self.forced_scale.unwrap_or_else(|| window.scale_factor()));
+        let initial_mode = if automation {
+            ColorMode::Light
+        } else {
+            self.ui_theme
+                .unwrap_or_else(|| window.theme().map_or(ColorMode::Light, color_mode))
+        };
+        let initial_backdrop = BrowserTheme::window_backdrop_color(initial_mode);
 
-        // The surface is created here (it needs the window) and then moved
-        // to the Viz thread, which creates the device and does all drawing.
-        // The process's one instance, made with the window's display.
+        // The presenter and surfaces are created here on the UI thread (they
+        // borrow the window handle) and then moved to `CrGpuMain`, which
+        // creates the device and does all drawing.
         let display = event_loop.owned_display_handle();
         let instance = viz::gpu_context::instance_with(move || {
             wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display))
         });
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|e| format!("create_surface: {e}"))?;
-        // Another, for Viz on its own thread, made here: a lost device's
-        // next one may need one (Chromium's GPU process gets its surfaces
-        // from the browser, which owns the window).
-        let make_surface = {
-            let proxy = self.proxy.clone();
-            move || {
+
+        #[cfg(windows)]
+        let (vsync, is_hardware_vsync) = viz_platform::windows::create_windows_vsync_source();
+        #[cfg(not(windows))]
+        let (vsync, is_hardware_vsync): (Box<dyn viz_platform::VSyncSource>, bool) = (
+            Box::new(viz_platform::SoftwareVSyncSource::default_60hz()),
+            false,
+        );
+
+        let make_fallback_presenter = |window: &Arc<Window>,
+                                       instance: &wgpu::Instance,
+                                       proxy: EventLoopProxy<ShellEvent>|
+         -> Result<Box<dyn PlatformPresenter>, String> {
+            let surface = instance
+                .create_surface(window.clone())
+                .map_err(|e| format!("create_surface: {e}"))?;
+            // Another, for Viz on its own thread, made here: a lost device's
+            // next one may need one (Chromium's GPU process gets its surfaces
+            // from the browser, which owns the window).
+            let make_surface = move || {
                 let gone = || "the window has gone".to_owned();
                 let (reply, made) = crossbeam_channel::bounded(1);
                 proxy
                     .send_event(ShellEvent::MakeSurface(reply))
                     .map_err(|_| gone())?;
                 made.recv().map_err(|_| gone())?
+            };
+            Ok(Box::new(SurfacePresenter::unconfigured(
+                surface,
+                Some(Box::new(make_surface)),
+                size,
+                scale,
+                automation,
+                false,
+            )))
+        };
+
+        #[cfg(windows)]
+        let presenter: Box<dyn PlatformPresenter> = if want_dcomp {
+            match viz_platform::NativeWindowHandles::from_host(window.as_ref())
+                .map_err(|e| format!("NativeWindowHandles: {e}"))
+                .and_then(|handles| {
+                    viz_platform::windows::create_dcomp_presenter(
+                        handles,
+                        &instance,
+                        size,
+                        scale,
+                        initial_backdrop,
+                        automation,
+                        is_hardware_vsync,
+                    )
+                }) {
+                Ok(dcomp) => Box::new(dcomp),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "DirectComposition presenter unavailable; falling back to HWND surface"
+                    );
+                    make_fallback_presenter(&window, &instance, self.proxy.clone())?
+                }
             }
+        } else {
+            let _ = (initial_backdrop, is_hardware_vsync);
+            make_fallback_presenter(&window, &instance, self.proxy.clone())?
+        };
+        #[cfg(not(windows))]
+        let presenter: Box<dyn PlatformPresenter> = {
+            let _ = (initial_backdrop, is_hardware_vsync);
+            make_fallback_presenter(&window, &instance, self.proxy.clone())?
         };
 
         let proxy = self.proxy.clone();
@@ -364,7 +442,7 @@ impl App {
         let clipboard = arboard::Clipboard::new()
             .map_err(|err| tracing::warn!(%err, "no clipboard"))
             .ok();
-        let mut browser = BrowserWindow::start(
+        let mut browser = BrowserWindow::start_with_vsync(
             browser_window::Options {
                 test_fonts: self.test_fonts,
                 automation,
@@ -382,15 +460,9 @@ impl App {
             size,
             scale,
             Some(gpu.clone()),
+            vsync,
             move || {
-                viz::WgpuRenderer::new(
-                    surface,
-                    Box::new(make_surface),
-                    size,
-                    shared_images,
-                    automation,
-                )
-                .map(|renderer| {
+                viz::WgpuRenderer::with_presenter(presenter, shared_images).map(|renderer| {
                     renderer.on_failure(move |error| {
                         let _ = failed.send_event(ShellEvent::GpuFailed(error));
                     })
@@ -412,9 +484,7 @@ impl App {
             browser.view_mut().set_ui_layout(self.ui_layout);
             // Driven through the pipe the UI stays light, whatever the
             // system: the screenshots don't change with the machine.
-            browser
-                .view_mut()
-                .set_color_mode(window.theme().map_or(ColorMode::Light, color_mode));
+            browser.view_mut().set_color_mode(initial_mode);
             browser.view_mut().navigate(&self.initial_url);
         }
         let context_lost: Arc<dyn ContextLostObserver> =
@@ -703,6 +773,7 @@ impl ApplicationHandler<ShellEvent> for App {
                 let _ = viz.send(VizMsg::Display(DisplayMsg::ForceRedraw));
             }
         }
+        let mut backdrop_color = None;
         let view = running.browser.view_mut();
         match event {
             WindowEvent::CloseRequested => return self.exit(event_loop),
@@ -737,7 +808,9 @@ impl ApplicationHandler<ShellEvent> for App {
             WindowEvent::ThemeChanged(theme)
                 if self.automating.is_none() && self.ui_theme.is_none() =>
             {
-                view.set_color_mode(color_mode(theme));
+                let mode = color_mode(theme);
+                view.set_color_mode(mode);
+                backdrop_color = Some(BrowserTheme::window_backdrop_color(mode));
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
@@ -790,6 +863,9 @@ impl ApplicationHandler<ShellEvent> for App {
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => view.ime_preedit(&text, cursor),
             WindowEvent::Ime(Ime::Commit(text)) => view.ime_commit(&text),
             _ => {}
+        }
+        if let Some(color) = backdrop_color {
+            running.browser.set_background_color(color);
         }
         running.apply();
         if let Some(session) = self.session.as_mut() {
@@ -1019,5 +1095,21 @@ fn color_mode(theme: Theme) -> ColorMode {
     match theme {
         Theme::Light => ColorMode::Light,
         Theme::Dark => ColorMode::Dark,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_dcomp_defaults_enabled_and_respects_hwnd_override() {
+        assert!(use_windows_dcomp(None));
+        assert!(use_windows_dcomp(Some(
+            wgpu::Dx12SwapchainKind::DxgiFromVisual
+        )));
+        assert!(!use_windows_dcomp(Some(
+            wgpu::Dx12SwapchainKind::DxgiFromHwnd
+        )));
     }
 }

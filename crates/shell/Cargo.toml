@@ -48,6 +48,7 @@ dom_wasm.workspace = true
 # V8's trace events, beside the spans (`trace`).
 html.workspace = true
 viz.workspace = true
+viz_platform.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 png.workspace = true

@@ -9,6 +9,11 @@ use raw_window_handle::{
     HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 
+/// Factory callback that creates a fresh `wgpu::Surface<'static>` for a window
+/// (used by [`SurfacePresenter`] on DX12 device-lost recovery, where the old
+/// swapchain must be replaced on the UI thread).
+pub type MakeSurface = Box<dyn Fn() -> Result<wgpu::Surface<'static>, String> + Send>;
+
 /// Borrowed native OS window and display handles obtained on the UI thread via
 /// `raw-window-handle`, without coupling `viz_platform` to `winit`.
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +109,117 @@ pub fn surface_acquire_status<T>(outcome: &SurfaceAcquireOutcome<T>) -> &'static
     }
 }
 
+/// Selects the swapchain texture format from a surface's supported list:
+/// prefers 8-bit non-sRGB (`Bgra8Unorm` or `Rgba8Unorm`) because Viz's shaders
+/// and tiles carry sRGB-encoded bytes directly without hardware linearisation
+/// (matching Chromium); otherwise the first non-sRGB format, or the surface's
+/// own first choice.
+pub fn swap_chain_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    let eight_bit = |f: &wgpu::TextureFormat| {
+        matches!(
+            f,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+        )
+    };
+    let mut formats = formats.iter().copied();
+    formats
+        .clone()
+        .find(eight_bit)
+        .or_else(|| formats.clone().find(|f| !f.is_srgb()))
+        .or_else(|| formats.next())
+}
+
+/// Selects the swapchain composite alpha mode: prefers `Opaque` so native OS
+/// compositors (DirectComposition, CoreAnimation, Wayland) never blend browser
+/// content with the desktop behind it.
+pub fn swap_chain_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
+    if modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+        wgpu::CompositeAlphaMode::Opaque
+    } else {
+        modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+    }
+}
+
+/// Selects the swapchain present mode: uses `Mailbox` when a hardware display
+/// VSync source drives `VizCompositorThread` (preventing double-VSync stalls
+/// while keeping zero tearing under the OS compositor), else `AutoVsync`.
+pub fn select_present_mode(modes: &[wgpu::PresentMode], prefer_mailbox: bool) -> wgpu::PresentMode {
+    if prefer_mailbox && modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
+fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let s = f64::from(channel) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Converts an sRGB [`Color`] into a [`wgpu::Color`] clear value matching
+/// `format` (linearized when `format.is_srgb()`, direct normalized bytes when
+/// non-sRGB such as `Bgra8Unorm` / `Rgba8Unorm`).
+pub fn clear_color_for_format(color: Color, format: wgpu::TextureFormat) -> wgpu::Color {
+    let channel = |c: u8| {
+        if format.is_srgb() {
+            srgb_channel_to_linear(c)
+        } else {
+            f64::from(c) / 255.0
+        }
+    };
+    wgpu::Color {
+        r: channel(color.r),
+        g: channel(color.g),
+        b: channel(color.b),
+        a: f64::from(color.a) / 255.0,
+    }
+}
+
+/// Builds a `wgpu::SurfaceConfiguration` for `surface` on `adapter` at `size`,
+/// returning `(config, effective_readback)`.
+pub fn build_surface_config(
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+    size: Size,
+    readback: bool,
+    prefer_mailbox: bool,
+) -> Result<(wgpu::SurfaceConfiguration, bool), String> {
+    let caps = surface.get_capabilities(adapter);
+    let format = swap_chain_format(&caps.formats).ok_or("surface reports no formats")?;
+    let mut config = surface
+        .get_default_config(adapter, size.width.max(1), size.height.max(1))
+        .ok_or("surface is not supported by the adapter")?;
+    config.format = format;
+    config.alpha_mode = swap_chain_alpha_mode(&caps.alpha_modes);
+    config.present_mode = select_present_mode(&caps.present_modes, prefer_mailbox);
+    // Only request `COPY_SRC` when asked: copying from the swapchain disables
+    // driver optimizations such as Metal's `framebufferOnly`.
+    let readback_ok = readback && {
+        // Four bytes per pixel: what `Readback` copies out.
+        let supported = caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
+            && format.block_copy_size(None) == Some(4);
+        if !supported {
+            tracing::error!(
+                usages = ?caps.usages,
+                ?format,
+                "viz_platform: the surface can't be read back"
+            );
+        }
+        supported
+    };
+    if readback_ok {
+        config.usage |= wgpu::TextureUsages::COPY_SRC;
+    }
+    Ok((config, readback_ok))
+}
+
 /// Acquires a surface texture with deferred reconfiguration and a single
 /// in-place recovery retry for `Outdated` / `Lost`:
 ///
@@ -151,18 +267,51 @@ pub fn acquire_surface_with_retry<T>(
 /// `SkiaOutputDevice` + platform layer tree root).
 ///
 /// Window-level state (`resize`, `set_background_color`) is separated from
-/// primary content-slot presentation (`acquire_target`, `present`) so future
-/// multi-layer OS compositor trees can extend this boundary without rewriting
-/// `WgpuRenderer`.
+/// primary content-slot presentation (`acquire_target`, `present`) so native OS
+/// compositor layer trees (DirectComposition, CoreAnimation, Wayland
+/// subsurfaces) can evolve behind this trait without rewriting `WgpuRenderer`.
 pub trait PlatformPresenter: Send {
+    /// Returns a `wgpu::Surface` compatible with this presenter so `GpuContext`
+    /// can select an adapter able to present to it, or `None` for surface-less
+    /// backends.
+    fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>>;
+
+    /// Configures this presenter's swapchain(s) and native backing surfaces for
+    /// `adapter` / `device` / `queue` (called once at startup and again after a
+    /// lost GPU device is replaced).
+    fn configure_for_device(
+        &mut self,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        submit_lock: &Mutex<()>,
+    ) -> Result<(), String>;
+
+    /// Releases swapchains tied to a lost DX12 device and prepares fresh
+    /// `wgpu::Surface` handles on `instance` before `GpuContext::replace_lost`
+    /// selects the replacement device.
+    fn prepare_for_device_lost(&mut self, _instance: &wgpu::Instance) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Updates the desired physical pixel size and device scale factor.
     /// Reconfiguration is deferred until [`Self::acquire_target`] so resize
     /// bursts coalesce into a single swapchain configure.
     fn resize(&mut self, size: Size, scale: f32);
 
     /// Updates the theme-matched OS background fill color (used by native
-    /// compositor backends to avoid black resize edges).
+    /// compositor backends to avoid uncovered black/white resize edges).
     fn set_background_color(&mut self, color: Color);
+
+    /// Immediately flushes any pending OS background layer color update when a
+    /// theme change arrives while the window is idle.
+    fn flush_background(
+        &mut self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _submit_lock: &Mutex<()>,
+    ) {
+    }
 
     /// Desired physical output size.
     fn size(&self) -> Size;
@@ -181,6 +330,7 @@ pub trait PlatformPresenter: Send {
     fn acquire_target(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         submit_lock: &Mutex<()>,
     ) -> Result<FrameTarget, PresentError>;
 
@@ -205,46 +355,76 @@ pub fn apply_surface_resize(
 }
 
 /// Safe `wgpu::Surface`-backed [`PlatformPresenter`] used as the cross-platform
-/// baseline (X11 / generic window surfaces) and as the core swapchain manager
-/// for first-pass native-layer `SurfaceTargetUnsafe` presenters.
+/// baseline (X11 / generic window surfaces / Windows HWND override).
 pub struct SurfacePresenter {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    surface: Option<wgpu::Surface<'static>>,
+    make_surface: Option<MakeSurface>,
+    config: Option<wgpu::SurfaceConfiguration>,
+    requested_size: Size,
     scale: f32,
     background_color: Color,
-    readback: bool,
+    requested_readback: bool,
+    effective_readback: bool,
+    prefer_mailbox: bool,
     needs_reconfigure: bool,
     skipped: u64,
 }
 
 impl SurfacePresenter {
+    /// Creates an already-configured [`SurfacePresenter`].
     pub fn new(
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
         scale: f32,
         readback: bool,
     ) -> Self {
+        let requested_size = Size::new(config.width, config.height);
         Self {
-            surface,
-            config,
-            scale: if scale.is_finite() && scale > 0.0 {
-                scale
-            } else {
-                1.0
-            },
+            surface: Some(surface),
+            make_surface: None,
+            config: Some(config),
+            requested_size,
+            scale: sanitize_scale(scale),
             background_color: Color::WHITE,
-            readback,
+            requested_readback: readback,
+            effective_readback: readback,
+            prefer_mailbox: false,
             needs_reconfigure: false,
             skipped: 0,
         }
     }
 
-    pub fn surface(&self) -> &wgpu::Surface<'static> {
-        &self.surface
+    /// Creates an unconfigured [`SurfacePresenter`] whose swapchain will be
+    /// configured on `CrGpuMain` via [`PlatformPresenter::configure_for_device`].
+    pub fn unconfigured(
+        surface: wgpu::Surface<'static>,
+        make_surface: Option<MakeSurface>,
+        size: Size,
+        scale: f32,
+        readback: bool,
+        prefer_mailbox: bool,
+    ) -> Self {
+        Self {
+            surface: Some(surface),
+            make_surface,
+            config: None,
+            requested_size: Size::new(size.width.max(1), size.height.max(1)),
+            scale: sanitize_scale(scale),
+            background_color: Color::WHITE,
+            requested_readback: readback,
+            effective_readback: false,
+            prefer_mailbox,
+            needs_reconfigure: false,
+            skipped: 0,
+        }
     }
 
-    pub fn config(&self) -> &wgpu::SurfaceConfiguration {
-        &self.config
+    pub fn surface(&self) -> Option<&wgpu::Surface<'static>> {
+        self.surface.as_ref()
+    }
+
+    pub fn config(&self) -> Option<&wgpu::SurfaceConfiguration> {
+        self.config.as_ref()
     }
 
     pub fn background_color(&self) -> Color {
@@ -254,21 +434,64 @@ impl SurfacePresenter {
     pub fn needs_reconfigure(&self) -> bool {
         self.needs_reconfigure
     }
+}
 
-    /// Replaces the inner `wgpu::Surface`, dropping the previous one first
-    /// (required on DX12 when recreating a lost device's swap chain).
-    pub fn replace_surface(&mut self, surface: wgpu::Surface<'static>) {
-        drop(std::mem::replace(&mut self.surface, surface));
-    }
-
-    /// Consumes the presenter, returning its inner `wgpu::Surface` (e.g. during
-    /// device-lost context recreation).
-    pub fn into_surface(self) -> wgpu::Surface<'static> {
-        self.surface
+pub(crate) fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
     }
 }
 
 impl PlatformPresenter for SurfacePresenter {
+    fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>> {
+        self.surface.as_ref()
+    }
+
+    fn configure_for_device(
+        &mut self,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        submit_lock: &Mutex<()>,
+    ) -> Result<(), String> {
+        let surface = self
+            .surface
+            .as_ref()
+            .ok_or("no surface available to configure")?;
+        let (config, readback_ok) = build_surface_config(
+            surface,
+            adapter,
+            self.requested_size,
+            self.requested_readback,
+            self.prefer_mailbox,
+        )?;
+        {
+            let _no_submits = submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            surface.configure(device, &config);
+        }
+        self.config = Some(config);
+        self.effective_readback = readback_ok;
+        self.needs_reconfigure = false;
+        self.skipped = 0;
+        Ok(())
+    }
+
+    fn prepare_for_device_lost(&mut self, _instance: &wgpu::Instance) -> Result<(), String> {
+        let Some(make_surface) = &self.make_surface else {
+            return Ok(());
+        };
+        // Drop the old surface first so its DX12 swapchain detaches from the
+        // HWND before requesting a fresh one.
+        self.surface = None;
+        self.config = None;
+        let fresh =
+            make_surface().map_err(|err| format!("no new surface for the window: {err}"))?;
+        self.surface = Some(fresh);
+        Ok(())
+    }
+
     fn resize(&mut self, size: Size, scale: f32) {
         if scale.is_finite() && scale > 0.0 {
             self.scale = scale;
@@ -276,7 +499,10 @@ impl PlatformPresenter for SurfacePresenter {
         if size.is_empty() {
             return;
         }
-        apply_surface_resize(&mut self.config, &mut self.needs_reconfigure, size);
+        self.requested_size = size;
+        if let Some(config) = &mut self.config {
+            apply_surface_resize(config, &mut self.needs_reconfigure, size);
+        }
     }
 
     fn set_background_color(&mut self, color: Color) {
@@ -284,7 +510,9 @@ impl PlatformPresenter for SurfacePresenter {
     }
 
     fn size(&self) -> Size {
-        Size::new(self.config.width, self.config.height)
+        self.config
+            .as_ref()
+            .map_or(self.requested_size, |c| Size::new(c.width, c.height))
     }
 
     fn scale(&self) -> f32 {
@@ -292,20 +520,24 @@ impl PlatformPresenter for SurfacePresenter {
     }
 
     fn format(&self) -> wgpu::TextureFormat {
-        self.config.format
+        self.config
+            .as_ref()
+            .map_or(wgpu::TextureFormat::Bgra8Unorm, |c| c.format)
     }
 
     fn supports_readback(&self) -> bool {
-        self.readback
+        self.effective_readback
     }
 
     fn acquire_target(
         &mut self,
         device: &wgpu::Device,
+        _queue: &wgpu::Queue,
         submit_lock: &Mutex<()>,
     ) -> Result<FrameTarget, PresentError> {
-        let surface = &self.surface;
-        let config = &self.config;
+        let (Some(surface), Some(config)) = (&self.surface, &self.config) else {
+            return Err(PresentError::SkipFrame);
+        };
         let result = acquire_surface_with_retry(
             &mut self.needs_reconfigure,
             || {
@@ -475,5 +707,84 @@ mod tests {
         assert_eq!(target, Ok(99));
         assert_eq!(*log.borrow(), ["reconfigure", "acquire"]);
         assert!(!needs_reconfigure);
+    }
+
+    #[test]
+    fn swap_chain_format_prefers_8bit_non_srgb_then_non_srgb_then_first() {
+        use wgpu::TextureFormat as F;
+        assert_eq!(
+            swap_chain_format(&[F::Rgba16Float, F::Bgra8UnormSrgb, F::Bgra8Unorm]),
+            Some(F::Bgra8Unorm)
+        );
+        assert_eq!(
+            swap_chain_format(&[F::Bgra8UnormSrgb, F::Rgba8Unorm]),
+            Some(F::Rgba8Unorm)
+        );
+        assert_eq!(
+            swap_chain_format(&[F::Bgra8UnormSrgb, F::Rgba16Float]),
+            Some(F::Rgba16Float)
+        );
+        assert_eq!(
+            swap_chain_format(&[F::Bgra8UnormSrgb]),
+            Some(F::Bgra8UnormSrgb)
+        );
+        assert_eq!(swap_chain_format(&[]), None);
+    }
+
+    #[test]
+    fn swap_chain_alpha_mode_prefers_opaque_and_falls_back() {
+        use wgpu::CompositeAlphaMode as A;
+        assert_eq!(
+            swap_chain_alpha_mode(&[A::PreMultiplied, A::Opaque, A::PostMultiplied]),
+            A::Opaque
+        );
+        assert_eq!(
+            swap_chain_alpha_mode(&[A::PreMultiplied, A::Inherit]),
+            A::PreMultiplied
+        );
+        assert_eq!(swap_chain_alpha_mode(&[]), A::Auto);
+    }
+
+    #[test]
+    fn select_present_mode_uses_mailbox_only_when_preferred_and_supported() {
+        use wgpu::PresentMode as P;
+        assert_eq!(
+            select_present_mode(&[P::Fifo, P::Mailbox], true),
+            P::Mailbox
+        );
+        assert_eq!(
+            select_present_mode(&[P::Fifo, P::Immediate], true),
+            P::AutoVsync
+        );
+        assert_eq!(
+            select_present_mode(&[P::Fifo, P::Mailbox], false),
+            P::AutoVsync
+        );
+    }
+
+    #[test]
+    fn clear_color_for_format_handles_unorm_and_srgb_formats() {
+        // Dark toolbar color: rgb(53, 54, 58).
+        let dark = Color::rgb(53, 54, 58);
+        let unorm = clear_color_for_format(dark, wgpu::TextureFormat::Bgra8Unorm);
+        assert!((unorm.r - 53.0 / 255.0).abs() < 1e-6);
+        assert!((unorm.g - 54.0 / 255.0).abs() < 1e-6);
+        assert!((unorm.b - 58.0 / 255.0).abs() < 1e-6);
+        assert!((unorm.a - 1.0).abs() < 1e-6);
+
+        // sRGB format linearizes RGB channels while leaving alpha linear.
+        let srgb = clear_color_for_format(dark, wgpu::TextureFormat::Bgra8UnormSrgb);
+        assert!(srgb.r < unorm.r && srgb.r > 0.03 && srgb.r < 0.04);
+        assert!((srgb.a - 1.0).abs() < 1e-6);
+
+        // Linear segment threshold (c = 10 -> 10/255 = 0.0392 <= 0.04045 -> s/12.92).
+        let near_black = clear_color_for_format(
+            Color::rgba(10, 0, 255, 128),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        assert!((near_black.r - (10.0 / 255.0) / 12.92).abs() < 1e-6);
+        assert_eq!(near_black.g, 0.0);
+        assert!((near_black.b - 1.0).abs() < 1e-6);
+        assert!((near_black.a - 128.0 / 255.0).abs() < 1e-6);
     }
 }

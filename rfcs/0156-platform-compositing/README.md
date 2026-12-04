@@ -1,7 +1,7 @@
 # RFC 0156：Viz 平台視窗合成與系統真實 VSync
 
 - 開始日期：2026-12-04
-- 狀態：🚧 進行中（2026-12-04 完成第 1 段跨平台底座與止血，待審核後進入第 2 段 Windows）
+- 狀態：🚧 進行中（2026-12-04 完成第 1、2 段，準備進入第 3 段 macOS）
 - 細節：`details.md`
 
 承接 [RFC 0155](../0155-smooth-resize/README.md) 的純管線底座，將 Viz 的呈現輸出與系統真實顯示器 VSync 原生接軌至 Windows（DirectComposition）、macOS（Core Animation）與 Linux（Wayland，X11 保留退路），並將阻塞式 GPU 呈現移出 `VizCompositorThread` 排程迴圈，徹底解決三平台連續 resize 時的畫面拉伸、邊緣黑閃、高刷新率（120Hz+）跟手度不足與 swapchain 重建反咬排程問題。
@@ -102,7 +102,7 @@
   - **`VizCompositorThread`**（純 CPU、永不被 GPU 驅動阻塞）：
     - 擁有 `SurfaceManager`、`SurfaceAggregator`、`HitTestAggregator`、`BeginFrameSource`、`DisplayScheduler` 與 `VSyncSource` 連線。
     - 收到 `SubmitCompositorFrame` 時立刻更新 `SurfaceManager`、通知 `on_first_frame` / `on_frame_token`（讓 Browser 立刻解除 resize 背壓並管線化下一幀）、更新 `HitTestRegion` 快照；收到 `CreateSharedImage` / `DestroySharedImage` 照原本驗證大小與配額後轉交 `CrGpuMain`（嚴格 FIFO 保序，確保 `CrGpuMain` 收到 `DrawFrame` 時該幀引用的所有 `SharedImage` 均已上傳）。
-    - 精簡 `DisplayScheduler` 追蹤 `pending_swaps`（上限 1，由 `CrGpuMain` 每次 `present` 完成回傳 `SwapAck` 遞減）：若 `CrGpuMain` 正在呈現上一幀，新到達的幀只更新 `SurfaceManager` 並標記 `needs_draw = true`，待 `SwapAck` 回到時直接聚合並送出**最新一幀**（自動跳過中間過期幀、不積壓延遲）。
+    - 精簡 `DisplayScheduler` 追蹤 `pending_swaps`（上限 1，由 `CrGpuMain` 每次 `present` 完成回傳 `SwapAck` 遞減）：若 `CrGpuMain` 正在呈現上一幀，新到達的幀只更新 `SurfaceManager` 並標記 `needs_draw = true`，待 `SwapAck` 回到時直接聚合並送出**最新一幀**（自動跳過中間過期幀、不積壓延遲）。此外，為避免慢速 GPU／WARP 單幀繪製耗時超過 VSync 週期時，持續動畫（如 `about:demo` 的 60 FPS `rAF`）在排程端不斷派發 `BeginFrame` 並往 `CrGpuMain` 堆積無上限的 `CreateSharedImage` 與 `FlushSharedImages` 指令（第 2 段 WARP 實窗 `resize` 與 `gpu-crash` 情境最初因此指數發散並逾時），`DisplayScheduler::should_issue_begin_frame(display_needs_draw, has_pending_surfaces)` 僅在 `can_draw() || !display_needs_draw || has_pending_surfaces` 時派發 `BeginFrame`（保留 1 幀 CPU/GPU 管線化與依賴激活活性，已有未畫幀排在在途 swap 後方時暫停派發直到 `SwapAck`），同時 `CrGpuMain` 在佇列非空時合併背靠背的 `FlushSharedImages`。
     - `CopyOutputRequest` 與 `LoseContext` / `Shutdown` 透傳至 `CrGpuMain` 並保持原有同步語意（`CopyOutputRequest` 必須等包含目標狀態的那一幀在 `CrGpuMain` 畫完並讀回後才回覆）。
   - **`CrGpuMain`**（專門執行 `WgpuRenderer` + `PlatformPresenter`）：
     - 擁有 `GpuContext`、`TexturePool`、`SharedImage` 實際 GPU texture 表與 `PlatformPresenter`。
@@ -114,9 +114,9 @@
 ### 4. 三平台原生接軌設計（第 2–4 段，每段開始前確認細項）
 
 - **第 2 段 — Windows（DirectComposition + Compositor Clock）**：
-  - 視窗啟用 `WS_EX_NOREDIRECTIONBITMAP`（避免 `winit` `hbrBackground = NULL` 冗餘黑色 GDI redirection surface）。
-  - `viz_platform::windows` 建立並持有 `IDCompositionDevice` → `IDCompositionTarget`（綁 `HWND`）→ 根 `IDCompositionVisual` →（底層純色背景 visual + 上層內容 visual），內容 visual 透過 `SurfaceTargetUnsafe::CompositionVisual` 交給 `wgpu`（DX12 `CreateSwapChainForComposition` + `CompositeAlphaMode::Opaque`，保留 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 除錯退路）。
-  - `VSyncSource` 採用獨立 VSync 執行緒呼叫 Windows 11 的 **`DCompositionWaitForCompositorClock`**（動態載入 `dcomp.dll`，不支援或失敗時退回 `IDXGIOutput::WaitForVBlank` 再退回軟體 60 Hz），自動追蹤高刷新率與多螢幕；實測完若 `ResizeBuffers()` 尖峰在拆開 `CrGpuMain` 後仍造成可見卡頓，依 `2C` 評估升級超額 swapchain + `IDXGISwapChain2::SetSourceSize`。
+  - 視窗啟用 `WS_EX_NOREDIRECTIONBITMAP`（透過 `with_no_redirection_bitmap(true)` 避免 `winit` `hbrBackground = NULL` 冗餘黑色 GDI redirection surface；設 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 時自動關閉以配合 RenderDoc 等 HWND 除錯工具）。
+  - `viz_platform::windows` 以 `LoadLibraryW`／`GetProcAddress` 動態載入 `dcomp.dll`（不產生靜態匯入，保護 renderer AppContainer sandbox），建立並持有 `IDCompositionDevice` → `IDCompositionTarget`（綁 `HWND`）→ `root_visual` →（底層 1×1 DX12 `bg_visual` 配 `IDCompositionScaleTransform(32768, 32768)`＋`NearestNeighbor` 繪製主題底色，僅於啟動、Light/Dark 主題切換與 device lost 重建時重畫一次；上層 `content_visual` 透過 `SurfaceTargetUnsafe::CompositionVisual` 交給 `wgpu`，DX12 `CreateSwapChainForComposition` + `CompositeAlphaMode::Opaque` + 硬體 VSync 下 `PresentMode::Mailbox`／軟體 VSync 下 `AutoVsync`，並於 `CrGpuMain` 原地重建 device lost swapchain）。
+  - `VSyncSource` 採用獨立 `VizVSyncWin` 執行緒呼叫 Windows 11 的 **`DCompositionWaitForCompositorClock`**（搭配手動重設 Win32 event 實現 0% 閒置休眠與即時關閉，並於喚醒首拍及每 60 拍查 `DwmGetCompositionTimingInfo` 取得精確刷新週期；不支援或失敗時依序退回 `IDXGIOutput::WaitForVBlank` 與軟體 60 Hz），自動追蹤高刷新率與多螢幕；實測完若 `ResizeBuffers()` 尖峰在拆開 `CrGpuMain` 後仍造成可見卡頓，依 `2C` 評估升級超額 swapchain + `IDXGISwapChain2::SetSourceSize`。
 - **第 3 段 — macOS（Core Animation + `DisplayLink`）**：
   - `viz_platform::macos` 在標準 `NSView` 底下建立並持有根 `CALayer`（設定主題 `backgroundColor`）與子層 **`CAMetalLayer`**（設定 **`contentsGravity = kCAGravityTopLeft`**、**`contentsScale = backingScaleFactor`**、`opaque = YES`），透過 `SurfaceTargetUnsafe::CoreAnimationLayer` 交給 `wgpu`；resize／scale 變更時於 `CATransaction`（關閉隱式動畫 `setDisableActions(YES)`）更新 layer 幾何與 `contentsScale`。
   - `VSyncSource` 採用 `CVDisplayLink`（並於第 3 段開工前評估 macOS 14+ `CADisplayLink` 對 120 Hz ProMotion 自適應刷新率的效果），即時將螢幕真實 `interval` 送進 `BeginFrameArgs`。
@@ -228,15 +228,35 @@
    - 理由：同時消除三平台 resize 搶畫問題與保留系統真實 damage 補畫訊號。
 9. **`BeginFrameArgs` 動態 commit deadline 公式**：`protocol::viz::BeginFrameArgs` 新增 `interval_ms: f64`（預設 `1000.0 / 60.0`），`compositor::ProxyImpl` 的有效 `REGULAR` deadline 採 `configured_deadline.min(interval / 2)`（60 Hz 維持 `8 ms`，120 Hz 降為 `4.17 ms`，144 Hz 降為 `3.47 ms`）（2026-12-04，隨第 1 段決定一併確認）。
 
+2026-12-04 確認第 2 段（Windows）細部決定：
+
+10. **決定 2.1：選 `2.1A`——動態載入 `dcomp.dll` 建立純合成 `IDCompositionDevice` 雙層樹，以 1×1 DX12 `CreateSwapChainForComposition` ＋ `IDCompositionScaleTransform` 實作主題底色層**（2026-12-04，使用者決定）。
+    - 選什麼：`viz_platform::windows` 以 `LoadLibraryW`/`GetProcAddress` 動態載入 `dcomp.dll`（不增加靜態 DLL 匯入，完全不碰 renderer AppContainer sandbox），透過 `DCompositionCreateDevice2(NULL)` 建立 `IDCompositionDevice` → `IDCompositionTarget`（綁 `HWND`）→ `root_visual` 下掛底層 `bg_visual`（1×1 像素 DX12 `wgpu::Surface` 綁定至 `bg_visual` 並掛 `IDCompositionScaleTransform` 搭配 `NearestNeighbor`，僅於啟動、Light/Dark 主題切換與 device lost 重建時 clear＋present 一次）與上層 `content_visual`（`SurfaceTargetUnsafe::CompositionVisual`＋`CompositeAlphaMode::Opaque`，每次 `configure()` 後呼叫 `Commit()`）；視窗開 `WS_EX_NOREDIRECTIONBITMAP`，保留 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 除錯退路。
+    - 不選什麼：不額外開 D3D11 device 呼叫 `IDCompositionDevice::CreateSurface`（`2.1B`，會多拉 `d3d11.dll` 與 ~15–30 ms 啟動成本且 WARP／`about:gpucrash` 要雙套維護），也不採用 WinRT `Windows.UI.Composition`（`2.1C`，須在 UI thread 管理 `RoInitialize`／`DispatcherQueueController` 且與 `winit` STA 耦合高）。
+    - 理由：零新增 DLL、每幀底色 GPU 開銷為 0、天然支援硬體 GPU／WARP／`about:gpucrash` 重建且 `unsafe` 面積最小，效果對齊 Chromium `DCLayerTree::SolidColorSurfacePool`。
+11. **決定 2.2：選 `2.2A`——第 2 段第一波走 `SurfaceTargetUnsafe::CompositionVisual` ＋ `PresentMode::Mailbox`（`Present(0, 0)`，退回軟體 VSync 時保底 `Fifo`），實機量測後再依 `2C` 決定是否同段升級 `SetSourceSize`**（2026-12-04，使用者決定）。
+    - 選什麼：搭配硬體 Compositor Clock 時使用 `PresentMode::Mailbox`（`wgpu-hal` DX12 呼叫 `Present(0, 0)`，在 `FLIP_DISCARD` + DirectComposition 下零撕裂且消除與 Compositor Clock 的雙重 VSync 等待），完成後於 Windows 11 實機以 release build 與 `MACHOPO_TRACE` 驗證，若 `ResizeBuffers` 仍為拖曳空隙主因再於 `viz_platform::windows` 升級超額 `IDXGISwapChain3` + `SetSourceSize`。
+    - 不選什麼：不在未實測前就立刻繞過 `wgpu::Surface` 手寫 `wgpu-hal` DX12 swapchain 與自管 barrier/fence（`2.2B`）。
+    - 理由：完全符合已確認的 `2C` 策略，對齊 Chromium `DirectCompositionSurfaceWin` 的 `Present(0, 0)` 行為，且風險最低。
+12. **決定 2.3：選 `2.3A`——Windows `VSyncSource` 採用獨立執行緒呼叫 `DCompositionWaitForCompositorClock`（帶 Win32 喚醒 event），搭配 `DwmGetCompositionTimingInfo` 權威刷新週期與 `IDXGIOutput::WaitForVBlank` → `SoftwareVSyncSource` 兩層退路**（2026-12-04，使用者決定）。
+    - 選什麼：動態載入 `dcomp.dll` 的 `DCompositionWaitForCompositorClock(&[wake_event], timeout)`，閒置時 `WaitForSingleObject(wake_event, INFINITE)`（0% CPU）且關窗時 `SetEvent` 零延遲 `join`；透過 `DwmGetCompositionTimingInfo`（`dwmapi.dll` 已於 `build.rs` 延後載入）取得精確 `qpcRefreshPeriod` / `rateRefresh` 餵進 `BeginFrameArgs.interval_ms`（失敗時退回平滑實測間隔）；不支援 Compositor Clock 時退回 `IDXGIOutput::WaitForVBlank`，再退回 `SoftwareVSyncSource`。
+    - 不選什麼：不只靠相鄰兩拍 `Instant` 差值估算 `interval`（`2.3B`，從閒置喚醒首拍與跨螢幕移窗時無法立即拿到正確更新率，且易受排程抖動拉偏）。
+    - 理由：對齊 Chromium `gl::VSyncThreadWin` + `gl::DWMVSyncProvider`，首拍即可正確跟滿 120/144/240 Hz 並隨螢幕切換自動調整。
+13. **決定 2.4：第 2 段維持 `SurfaceTargetUnsafe::CompositionVisual`＋`PresentMode::Mailbox`，不於本段追加 `IDXGISwapChain2::SetSourceSize`，改記進「之後的可能」**（2026-12-04，使用者決定）。
+    - 選什麼：以 `2.1A`＋`2.2A`＋`2.3A` 收尾第 2 段並直接進入第 3 段（macOS），將超額 swapchain＋`IDXGISwapChain2::SetSourceSize` 保留為日後選項。
+    - 不選什麼：不在第 2 段繞過 `wgpu::Surface` 改寫 `wgpu-hal` DX12 超額 `IDXGISwapChain3` 與自管 barrier／fence／`about:gpucrash` 重建（`2.2B`）。
+    - 理由：Windows 11（RX 7900 XTX、4K 60 Hz）實機錄影逐幀確認已完全消除黑閃與拉伸、縮小零空隙、正常速度放大空隙僅 1–16 px，極速 6,000–7,000 px/s 甩拉時工具列僅落後視窗外框約 1 拍（多數殘留來自 60 Hz 單拍 DWM 合成延遲與跨行程 renderer 1 拍白邊），直接改走不穩定的 `wgpu-hal` DX12 內部 API 維護成本高於邊際收益；日後若於高刷或 `MACHOPO_TRACE` 量測出明確 `ResizeBuffers` 尖峰再局部升級。
+
 ## 待決定
 
-各階段開始前再逐段確認，不在此預先鎖死（第 1 段已確認，見「已決定的事項」）：
+各階段開始前再逐段確認，不在此預先鎖死（第 1、2 段項目均已確認，見「已決定的事項」）：
 
-1. **第 2 段（Windows 細節）**：`DCompositionWaitForCompositorClock` 在多螢幕不同更新率（如 60 Hz + 144 Hz）下的實測行為與退路條件；實機 `MACHOPO_TRACE` 後決定是否同段升級 `IDXGISwapChain2::SetSourceSize` 超額 swapchain（以及階梯大小與縮小時回收策略）。
-2. **第 3 段（macOS 細節）**：採用 `CVDisplayLink` 還是 macOS 14+ `CADisplayLink`（對 120 Hz ProMotion 自適應節拍的差異）；以小原型驗證 `CAMetalLayer` 的 `contentsGravity = kCAGravityTopLeft` + `backgroundColor` 是否已無邊框空隙，以及是否完全排除 `presentsWithTransaction`。
-3. **第 4 段（Linux Wayland 細節）**：實機原型比較主 `wl_surface` + `wl_surface.frame` vs 自有 `wl_subsurface` + `wp_viewport`（對分數縮放、透明視窗 compositor 與 `ASKED_SIZE_KEPT` 情境的影響），以及實測 `vkCreateSwapchainKHR` 耗時決定是否後續啟動 DMA-BUF BufferQueue。
+1. **第 3 段（macOS 細節）**：採用 `CVDisplayLink` 還是 macOS 14+ `CADisplayLink`（對 120 Hz ProMotion 自適應節拍的差異）；以小原型驗證 `CAMetalLayer` 的 `contentsGravity = kCAGravityTopLeft` + `backgroundColor` 是否已無邊框空隙，以及是否完全排除 `presentsWithTransaction`。
+2. **第 4 段（Linux Wayland 細節）**：實機原型比較主 `wl_surface` + `wl_surface.frame` vs 自有 `wl_subsurface` + `wp_viewport`（對分數縮放、透明視窗 compositor 與 `ASKED_SIZE_KEPT` 情境的影響），以及實測 `vkCreateSwapchainKHR` 耗時決定是否後續啟動 DMA-BUF BufferQueue。
 
 ## 之後的可能
+
+- **Windows 超額 swapchain 與 `IDXGISwapChain2::SetSourceSize`（`2C` Windows 局部升級）**：日後若於 120/144/240 Hz 高刷實測或 `MACHOPO_TRACE` 量測出每次縮放呼叫 `wgpu::Surface::configure()`／`ResizeBuffers()` 仍造成明顯尖峰，可在 `viz_platform::windows` 內部以 `wgpu-hal` DX12 超額配置 `IDXGISwapChain3`（例如依 256/512 px 階梯進位，縮小時於閒置延遲回收）搭配 `IDXGISwapChain2::SetSourceSize` 與 DirectComposition `SetClip`，無須更動 `PlatformPresenter` 上層介面。
 
 - **多層 OS 合成樹與 `OverlayProcessor`（`3B` 延伸）**：在 `3A` 的原生層樹上拆出 Chrome 層、網頁內容層與覆蓋層（並處理圓角裁切、`over_surfaces` 與多層截圖讀回），讓拖曳慢網頁時工具列外框 100% 獨立更新。
 - **自有跨平台視窗宿主取代 `winit`**：只替換 `crates/shell/src/window.rs` 與按鍵型別，無縫沿用 `viz_platform`，藉此在 Linux Wayland 完整掌控 `xdg_surface.ack_configure` 延遲原子提交（對齊 Chromium `WaylandWindow` latching）。

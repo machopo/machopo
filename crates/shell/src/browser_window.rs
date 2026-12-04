@@ -13,10 +13,11 @@ use browser::{
     StoragePartition, WebContents,
 };
 use crossbeam_channel::Sender;
-use gfx::Size;
+use gfx::{Color, Size};
 use protocol::TabId;
 use protocol::viz::{ContextProvider, DisplayMsg, VizMsg};
 use viz::DirectRenderer;
+use viz_platform::{SoftwareVSyncSource, VSyncSource};
 
 use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory};
 use crate::omnibox::Clipboard;
@@ -77,6 +78,37 @@ impl BrowserWindow {
         R: DirectRenderer + 'static,
         F: FnOnce() -> Result<R, String> + Send + 'static,
     {
+        Self::start_with_vsync(
+            options,
+            size,
+            scale,
+            gpu,
+            Box::new(SoftwareVSyncSource::default_60hz()),
+            make_renderer,
+            clipboard,
+            on_message,
+            on_ui_begin_frame,
+        )
+    }
+
+    /// Like [`Self::start`], driving `VizCompositorThread` with `vsync`
+    /// (native platform display VSync or a software/test VSync source).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_vsync<R, F>(
+        options: Options,
+        size: Size,
+        scale: f32,
+        gpu: Option<Arc<dyn ContextProvider>>,
+        vsync: Box<dyn VSyncSource>,
+        make_renderer: F,
+        clipboard: Box<dyn Clipboard>,
+        on_message: ContentsEventCallback,
+        on_ui_begin_frame: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String>
+    where
+        R: DirectRenderer + 'static,
+        F: FnOnce() -> Result<R, String> + Send + 'static,
+    {
         let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
         // The one user agent: requests send it, and pages read it.
         let user_agent = browser::user_agent();
@@ -124,7 +156,7 @@ impl BrowserWindow {
         // subscribes to `BeginFrame`s while coalescing interactive resizes and
         // submits immediately for other UI updates.
         let on_hit_test = Arc::clone(&tabs.on_message);
-        let viz_thread = viz::spawn_viz_compositor_thread_with_hit_test(
+        let viz_thread = viz::spawn_viz_compositor_thread_with_vsync(
             viz_rx,
             BROWSER_FRAME_SINK,
             viz::BeginFrameSource::new(),
@@ -133,6 +165,7 @@ impl BrowserWindow {
                 let on_message = on_hit_test.lock().unwrap_or_else(|e| e.into_inner());
                 on_message(None, ContentsEvent::HitTestRegions(regions));
             })),
+            vsync,
             make_renderer,
         )
         .map_err(|e| format!("spawn viz thread: {e}"))?;
@@ -198,6 +231,14 @@ impl BrowserWindow {
         if let Some(size) = self.view.on_ui_begin_frame() {
             let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
         }
+    }
+
+    /// Updates the theme-matched OS window backdrop color behind the primary
+    /// swapchain (used by native OS compositor presenters during resize).
+    pub fn set_background_color(&self, color: Color) {
+        let _ = self
+            .viz
+            .send(VizMsg::Display(DisplayMsg::SetBackgroundColor(color)));
     }
 
     /// Stops the tabs' renderers and the Viz thread, waiting for Viz, and
