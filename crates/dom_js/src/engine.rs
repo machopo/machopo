@@ -580,7 +580,13 @@ impl ScriptEngine for V8Engine {
         let bootstrap = v8::Local::new(scope, &self.bootstrap);
         let scope = &mut v8::ContextScope::new(scope, bootstrap);
         let mut scope = state::scope(scope).expect("the engine's DOM");
-        crate::frames::swap_remote_to_local(&mut scope, remote, new_local, devtools_token, sandbox)
+        dom_api::swap_remote_to_local(
+            &mut crate::listeners::Host { scope: &mut scope },
+            remote,
+            new_local,
+            devtools_token,
+            sandbox,
+        )
     }
 
     fn delete_remote_frame(&mut self, remote: dom_api::RemoteFrameToken) -> bool {

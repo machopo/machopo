@@ -2326,13 +2326,47 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
             .with_scope(|mut scope, _| crate::frames::related_remote_windows(&mut scope, document))
     }
 
-    fn open_window(
+    fn new_root_realms(&mut self) -> Option<crate::frames::RootRealms> {
+        Some(
+            self.info
+                .with_scope(|mut scope, _| crate::frames::new_root_realms(&mut scope)),
+        )
+    }
+
+    fn create_window_realm(
         &mut self,
-        opener: &dom::NodeRoot,
-        asked: &dom_api::WindowOpen<'_>,
-    ) -> dom_api::OpenedWindow {
-        self.info
-            .with_scope(|mut scope, _| crate::frames::open_window(&mut scope, opener, asked))
+        cross_origin_isolated: bool,
+        proxy_of: Option<&elise::Persistent<dom::RemoteWindow>>,
+    ) -> Option<(crate::frames::Realm, dom::NodeRoot)> {
+        Some(self.info.with_scope(|mut scope, _| {
+            crate::frames::create_realm(&mut scope, cross_origin_isolated, proxy_of)
+        }))
+    }
+
+    fn set_realm_origin(&mut self, realm: &crate::frames::Realm, origin: dom_api::RealmOrigin) {
+        self.info.with_scope(|mut scope, _| {
+            crate::frames::set_realm_origin(&mut scope, realm, origin);
+        });
+    }
+
+    fn realm_made(
+        &mut self,
+        realm: &crate::frames::Realm,
+        local_root: dom_api::FrameId,
+        is_local_root: bool,
+        devtools: dom_api::DevToolsFrameToken,
+        origin_of: &dom::NodeRoot,
+    ) {
+        self.info.with_scope(|mut scope, _| {
+            crate::frames::realm_made(
+                &mut scope,
+                realm,
+                local_root,
+                is_local_root,
+                devtools,
+                origin_of,
+            );
+        });
     }
 
     fn open_storage_area(

@@ -104,6 +104,8 @@ struct WindowOpener {
     navigations: Rc<RefCell<Vec<RecordedNav>>>,
     opened_tokens: Rc<RefCell<Vec<LocalFrameToken>>>,
     titles: Rc<RefCell<Vec<String>>>,
+    /// Whether each child frame made was script's.
+    by_script: Rc<RefCell<Vec<bool>>>,
 }
 
 impl WindowOpener {
@@ -114,6 +116,7 @@ impl WindowOpener {
             navigations: Rc::default(),
             opened_tokens: Rc::default(),
             titles: Rc::default(),
+            by_script: Rc::default(),
         }
     }
 
@@ -143,7 +146,9 @@ impl FrameClient for WindowOpener {
         self.titles.borrow_mut().push(title.to_owned());
     }
 
-    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+    fn child_frame_created(&mut self, made: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {
+        self.by_script.borrow_mut().push(made.created_by_script);
+    }
 
     fn child_document_created(&mut self, _: DevToolsFrameToken, _: NodeId) {}
 
@@ -1481,4 +1486,87 @@ fn hyperlink_target_lookup_rel_opener_and_special_noopener_targets() {
         client.take_navigations().iter().any(|n| n.frame == Some(panel_token)
             && matches!(&n.navigation, FrameNavigation::To { url, .. } if url == "https://example.test/p8"))
     );
+}
+
+/// Each window opened here is a local root with an inspector group of its
+/// own, where a command that names no realm runs in its own; its child
+/// frames' realms are that group's too.
+#[test]
+fn a_window_opened_has_an_inspector_group_of_its_own() {
+    let url = "https://example.test/";
+    let (mut engine, root, _, client) = setup(url, OpenMode::Allow);
+    run(
+        &mut engine,
+        root,
+        url,
+        "var a = window.open(); var b = window.open(); a.who = 'a'; \
+         a.document.body.appendChild(a.document.createElement('iframe'));",
+    );
+    let [a, b] = client.opened_tokens()[..] else {
+        panic!("two windows opened");
+    };
+    let (root_a, root_b) = (
+        engine.frame_of_token(a).unwrap(),
+        engine.frame_of_token(b).unwrap(),
+    );
+    let mut groups = [root, root_a, root_b]
+        .map(|root| engine.local_root(root).unwrap().context_group().unwrap());
+    groups.sort_unstable();
+    assert!(groups[0] != groups[1] && groups[1] != groups[2]);
+
+    let messages: Rc<RefCell<Vec<serde_json::Value>>> = Rc::default();
+    let sink = messages.clone();
+    engine.local_root(root_a).unwrap().devtools_attach(
+        "a".into(),
+        Box::new(move |message, _| {
+            sink.borrow_mut()
+                .push(serde_json::from_str(&message).unwrap())
+        }),
+        None,
+    );
+    assert!(engine.dispatch_devtools_message(
+        "a",
+        &serde_json::json!({ "id": 1, "method": "Runtime.enable" }).to_string(),
+    ));
+    let mut own: Vec<bool> = messages
+        .borrow()
+        .iter()
+        .filter(|message| message["method"] == "Runtime.executionContextCreated")
+        .map(|message| {
+            message["params"]["context"]["auxData"]["frameId"]
+                == DevToolsFrameToken(a.0).to_string()
+        })
+        .collect();
+    own.sort_unstable();
+    // Its child's, of a frame of its own; then its own.
+    assert_eq!(own, [false, true]);
+    assert!(engine.dispatch_devtools_message(
+        "a",
+        &serde_json::json!({ "id": 2, "method": "Runtime.evaluate", "params": { "expression": "who" } })
+            .to_string(),
+    ));
+    let said = messages
+        .borrow()
+        .iter()
+        .find(|message| message["id"] == 2)
+        .map(|message| message["result"]["result"]["value"].clone());
+    assert_eq!(said, Some(serde_json::json!("a")));
+}
+
+/// A window opened's realm is of its opener's origin to V8 too: the
+/// opener's script that calls into it is on the stack there, which V8
+/// keeps from a realm of another origin, so a frame it makes there is
+/// script's.
+#[test]
+fn a_window_openeds_realm_sees_its_openers_script_on_the_stack() {
+    let url = "https://example.test/dir/page";
+    let (mut engine, root, _, client) = setup(url, OpenMode::Allow);
+    run(
+        &mut engine,
+        root,
+        url,
+        "const w = window.open(); \
+         w.document.body.appendChild(w.document.createElement('iframe'));",
+    );
+    assert_eq!(*client.by_script.borrow(), [true]);
 }

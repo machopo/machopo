@@ -1,0 +1,665 @@
+# Stage 3c-3 (a child frame made for an iframe, a window opened here, a proxy swapped for a frame here: dom_api's,
+# the engine asked for the realm, its origin to its own checks, the inspector and the view):
+# `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-stage3c3.toml`, under a memory limit
+# (see `progress.md`).
+test = ["cargo", "test", "-q", "-p", "dom_api", "-p", "dom_js", "-p", "dom_wasm"]
+timeout = 1800
+
+[[mutant]]
+name = "a sandboxed frame's realm is of its parent's origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''if opaque {'''
+to = '''if false {'''
+
+[[mutant]]
+name = "a frame whose parent set document.domain shares its realm's origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''} else if source_has_domain {'''
+to = '''} else if false {'''
+
+[[mutant]]
+name = "a child frame is never script's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''let created_by_script = host.script_on_stack();'''
+to = '''let created_by_script = false;
+    let _ = H::script_on_stack;'''
+
+[[mutant]]
+name = "a child frame's realm is never cross-origin isolated"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    // Its initial `about:blank`'s realm has its creator's capability.
+    let cross_origin_isolated = host.with_frames(|_, dom| {
+        dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))'''
+to = '''    // Its initial `about:blank`'s realm has its creator's capability.
+    let cross_origin_isolated = host.with_frames(|_, dom| {
+        dom.read(|_| false)'''
+
+[[mutant]]
+name = "a child frame's realm has no origin set"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    // sandboxed so.
+    host.set_realm_origin(
+        &realm,
+        RealmOrigin::inherited(opaque, parent_has_domain, parent),
+    );'''
+to = '''    // sandboxed so.
+    let _ = RealmOrigin::inherited(opaque, parent_has_domain, parent);'''
+
+[[mutant]]
+name = "a child frame's document isn't sandboxed as its parent's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''own | crate::document_sandbox(cx, parent),'''
+to = '''own,'''
+
+[[mutant]]
+name = "a child frame's sandbox told is its document's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''sandbox: own_sandbox,'''
+to = '''sandbox,'''
+
+[[mutant]]
+name = "a child frame's stack is taken though not wanted"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    let stack = host
+        .with_frames(|_, dom| dom.frame_stacks_wanted())
+        .then(|| host.script_stack())'''
+to = '''    let stack = true
+        .then(|| host.script_stack())'''
+
+[[mutant]]
+name = "a child frame's stack isn't taken"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        .then(|| host.script_stack())'''
+to = '''        .then(|| None::<std::rc::Rc<str>>)'''
+
+[[mutant]]
+name = "a child frame isn't told to the browser"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        if let (Some(parent_token), Some(parent_devtools)) = (parent_token, parent_devtools)
+            && let Some(client)'''
+to = '''        if let (Some(parent_token), Some(parent_devtools)) = (parent_token, parent_devtools)
+            && false
+            && let Some(client)'''
+
+[[mutant]]
+name = "a child frame is told without its name"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''name: &name,'''
+to = '''name: &name[..0],'''
+
+[[mutant]]
+name = "a child frame is told as the parser's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                    created_by_script,
+'''
+to = '''                    created_by_script: false,
+'''
+
+[[mutant]]
+name = "a child frame's realm isn't told to the inspector"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    // root's group.
+    host.realm_made(&realm, local_root, false, devtools_token, &parent_document);'''
+to = '''    // root's group.
+    let _ = (H::realm_made, &parent_document);'''
+
+[[mutant]]
+name = "a child frame's realm is told as of its own document's origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    // root's group.
+    host.realm_made(&realm, local_root, false, devtools_token, &parent_document);'''
+to = '''    // root's group.
+    host.realm_made(&realm, local_root, false, devtools_token, &document);
+    let _ = &parent_document;'''
+
+[[mutant]]
+name = "a child frame's realm is told as a local root's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    // root's group.
+    host.realm_made(&realm, local_root, false, devtools_token, &parent_document);'''
+to = '''    // root's group.
+    host.realm_made(&realm, local_root, true, devtools_token, &parent_document);'''
+
+[[mutant]]
+name = "a child frame's document isn't an initial about:blank"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+'''
+to = '''            let parent_doc = cx.document_of(owner);
+            let _ = doc;
+'''
+
+[[mutant]]
+name = "a child frame's document has no origin source"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);'''
+to = '''            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            let _ = parent_doc;'''
+
+[[mutant]]
+name = "a child frame's document has no sandbox flags"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);'''
+to = '''            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            let _ = sandbox;'''
+
+[[mutant]]
+name = "a child frame's agent cluster isn't its parent's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));'''
+to = '''            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);
+            cx.set_document_origin_agent_cluster(doc, !cx.document_origin_agent_cluster(parent_doc));'''
+
+[[mutant]]
+name = "a child frame's window has no name"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            cx.set_window_name(window, iframe_name(cx, owner));'''
+to = '''            let _ = (window, iframe_name(cx, owner));'''
+
+[[mutant]]
+name = "a child frame has no tokens"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));'''
+to = '''        let _ = (id, token.0, devtools_token);'''
+
+[[mutant]]
+name = "a child frame's record isn't initial"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));'''
+to = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), false));'''
+
+[[mutant]]
+name = "a child frame made doesn't change its local root"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));
+        if let Some(data) = frames.local_root_data_mut(local_root) {
+            data.changed = true;'''
+to = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));
+        if let Some(data) = frames.local_root_data_mut(local_root) {
+            data.changed |= false;'''
+
+[[mutant]]
+name = "a child frame has no view"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.child_view_created(local_root, id, owner, &document);'''
+to = '''    let _ = H::child_view_created;'''
+
+[[mutant]]
+name = "a window opened elsewhere is blocked"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''=> return crate::OpenedWindow::Ignored,'''
+to = '''=> return crate::OpenedWindow::Blocked,'''
+
+[[mutant]]
+name = "a window asked for with no name"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            name: asked.name,
+'''
+to = '''            name: "",
+'''
+
+[[mutant]]
+name = "a window asked for is never noopener"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            noopener: asked.noopener,'''
+to = '''            noopener: false,'''
+
+[[mutant]]
+name = "a window opened is of a group of its own"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''let related = opener_page.and_then(|page| cx.page(page.0));'''
+to = '''let related = opener_page.and_then(|page| cx.page(page.0)).filter(|_| false);'''
+
+[[mutant]]
+name = "a window opened is focused as it is hidden"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''cx.create_page(related, focused, hidden)'''
+to = '''cx.create_page(related, hidden, focused)'''
+
+[[mutant]]
+name = "a window opened has no tokens"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        dom.read(|cx| frame_tree::set_tokens(cx, root, local_token.0, devtools_token));'''
+to = '''        let _ = local_token;'''
+
+[[mutant]]
+name = "a window opened has no frame host"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            data.client = Some(frame_client);'''
+to = '''            drop(frame_client);'''
+
+[[mutant]]
+name = "a window opened has no loads' host"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            data.load_sink = Some(load_sink);'''
+to = '''            drop(load_sink);'''
+
+[[mutant]]
+name = "a window opened has no storage host"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            data.storage_host = Some(storage_host);'''
+to = '''            drop(storage_host);'''
+
+[[mutant]]
+name = "a window opened's realm is never cross-origin isolated"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''dom.read(|cx| crate::document_cross_origin_isolated(cx, opener.get(cx.gc)))'''
+to = '''dom.read(|_| false)'''
+
+[[mutant]]
+name = "a window opened takes a sandbox that doesn't go on"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let sandbox = if sandbox
+                .contains(crate::SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS)
+            {'''
+to = '''            let sandbox = if true {'''
+
+[[mutant]]
+name = "a window opened takes no sandbox"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let sandbox = if sandbox
+                .contains(crate::SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS)
+            {'''
+to = '''            let sandbox = if false {'''
+
+[[mutant]]
+name = "a window opened's realm has no origin set"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.set_realm_origin(
+        &realm,
+        RealmOrigin::inherited(opaque, opener_has_domain, opener_frame),
+    );'''
+to = '''    let _ = RealmOrigin::inherited(opaque, opener_has_domain, opener_frame);'''
+
+[[mutant]]
+name = "a window opened's realm isn't told to the inspector"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.realm_made(&realm, root, true, devtools_token, &document);'''
+to = '''    let _ = H::realm_made;'''
+
+[[mutant]]
+name = "a window opened's realm is told as a child's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.realm_made(&realm, root, true, devtools_token, &document);'''
+to = '''    host.realm_made(&realm, root, false, devtools_token, &document);'''
+
+[[mutant]]
+name = "a window opened's frame shows no document"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            if let Some(shown) = cx.frame(root.0) {
+                cx.set_frame_document(shown, doc);'''
+to = '''            if let Some(shown) = cx.frame(root.0) {
+                let _ = shown;'''
+
+[[mutant]]
+name = "a window opened's document isn't an initial about:blank"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let window = cx.window_of(doc).expect("a realm's window");
+            cx.set_initial_about_blank(doc);
+'''
+to = '''            let window = cx.window_of(doc).expect("a realm's window");
+            let _ = doc;
+'''
+
+[[mutant]]
+name = "a window opened's document has no origin source"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            cx.set_origin_source(doc, opener_doc);'''
+to = '''            let _ = opener_doc;'''
+
+[[mutant]]
+name = "a window opened's document has no sandbox flags"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            cx.set_origin_source(doc, opener_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);'''
+to = '''            cx.set_origin_source(doc, opener_doc);
+            let _ = sandbox;'''
+
+[[mutant]]
+name = "a window opened's agent cluster isn't its opener's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(opener_doc));'''
+to = '''cx.set_document_origin_agent_cluster(doc, !cx.document_origin_agent_cluster(opener_doc));'''
+
+[[mutant]]
+name = "a window opened has no opener"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            cx.set_window_opener(window, cx.window_of(opener_doc).map(Into::into));'''
+to = '''            let _ = cx.window_of(opener_doc);'''
+
+[[mutant]]
+name = "a window opened has no name"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            cx.set_window_name(window, asked.name.to_owned());'''
+to = '''            let _ = asked.name;'''
+
+[[mutant]]
+name = "a window opened isn't script's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            cx.set_window_opened_by_script(window, true);'''
+to = '''            cx.set_window_opened_by_script(window, false);'''
+
+[[mutant]]
+name = "a window opened's document has no loader"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            if let Some(loader) = initial_loader {'''
+to = '''            if let Some(loader) = initial_loader.filter(|_| false) {'''
+
+[[mutant]]
+name = "a window opened's record isn't initial"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        frames.set(LocalFrame::new(root, realm, document.clone(), true));'''
+to = '''        frames.set(LocalFrame::new(root, realm, document.clone(), false));'''
+
+[[mutant]]
+name = "a proxy out of its document becomes a frame"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            if !connected {'''
+to = '''            if false && !connected {'''
+
+[[mutant]]
+name = "a proxy out of its document stays"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                let _ = frames.detach_remote(dom, remote_token);
+                return None;'''
+to = '''                return None;'''
+
+[[mutant]]
+name = "a proxy swapped stays"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            frames.detach_remote(dom, remote_token)?;
+'''
+to = '''            frames.remote(dom, remote_token)?;
+'''
+
+[[mutant]]
+name = "a frame swapped in has no name"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''let replicated_name = dom.read(|cx| cx.remote_window_name(window.get(cx.gc)));'''
+to = '''let replicated_name = String::new();'''
+
+[[mutant]]
+name = "a frame swapped in is never cross-origin isolated"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    // Its initial `about:blank`'s realm has its parent's capability.
+    let cross_origin_isolated = host.with_frames(|_, dom| {
+        dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))'''
+to = '''    // Its initial `about:blank`'s realm has its parent's capability.
+    let cross_origin_isolated = host.with_frames(|_, dom| {
+        dom.read(|_| false)'''
+
+[[mutant]]
+name = "a frame swapped in takes no proxy's window"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''host.create_window_realm(cross_origin_isolated, Some(&window))?;'''
+to = '''host.create_window_realm(cross_origin_isolated, None)?;
+    let _ = &window;'''
+
+[[mutant]]
+name = "a frame swapped in isn't sandboxed as its parent's document"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''sandbox | crate::document_sandbox(cx, parent),'''
+to = '''sandbox,'''
+
+[[mutant]]
+name = "a frame swapped in's realm has no origin set"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
+    host.set_realm_origin(
+        &realm,
+        RealmOrigin::inherited(opaque, parent_has_domain, parent),
+    );'''
+to = '''    let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
+    let _ = RealmOrigin::inherited(opaque, parent_has_domain, parent);'''
+
+[[mutant]]
+name = "a frame swapped in's realm isn't told to the inspector"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    });
+    host.realm_made(&realm, local_root, false, devtools_token, &parent_document);'''
+to = '''    });
+    let _ = (H::realm_made, &parent_document);'''
+
+[[mutant]]
+name = "a frame swapped in's document isn't an initial about:blank"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+'''
+to = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            let _ = doc;
+'''
+
+[[mutant]]
+name = "a frame swapped in's document has no origin source"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);'''
+to = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            let _ = parent_doc;'''
+
+[[mutant]]
+name = "a frame swapped in's document has no sandbox flags"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);'''
+to = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            let _ = sandbox;'''
+
+[[mutant]]
+name = "a frame swapped in's agent cluster isn't its parent's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));'''
+to = '''            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);
+            cx.set_document_origin_agent_cluster(doc, !cx.document_origin_agent_cluster(parent_doc));'''
+
+[[mutant]]
+name = "a frame swapped in's window has no name"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            cx.set_window_name(window, replicated_name);'''
+to = '''            let _ = (window, replicated_name);'''
+
+[[mutant]]
+name = "a frame swapped in's document is empty"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            crate::fill_initial_about_blank(cx, doc);'''
+to = '''            let _ = crate::fill_initial_about_blank;'''
+
+[[mutant]]
+name = "a frame swapped in shows no document"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            if let Some(shown) = cx.frame(id.0) {
+                cx.set_frame_document(shown, doc);'''
+to = '''            if let Some(shown) = cx.frame(id.0) {
+                let _ = shown;'''
+
+[[mutant]]
+name = "a frame swapped in has no tokens"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));'''
+to = '''        let _ = new_local;'''
+
+[[mutant]]
+name = "a frame swapped in's record isn't initial"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));'''
+to = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), false));'''
+
+[[mutant]]
+name = "a frame swapped in doesn't change its local root"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));
+        if let Some(data) = frames.local_root_data_mut(local_root) {
+            data.changed = true;'''
+to = '''        dom.read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));
+        if let Some(data) = frames.local_root_data_mut(local_root) {
+            data.changed |= false;'''
+
+[[mutant]]
+name = "a frame swapped in has no view"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    host.child_view_created(local_root, id, &owner, &document);'''
+to = '''    let _ = H::child_view_created;'''
+
+[[mutant]]
+name = "V8: script is never on the stack"
+file = "crates/dom_js/src/frames.rs"
+from = '''        .is_some_and(|stack| stack.get_frame_count() > 0)
+}
+
+/// A new local root's own'''
+to = '''        .is_some_and(|_| false)
+}
+
+/// A new local root's own'''
+
+[[mutant]]
+name = "V8: every window opened shares an inspector group"
+file = "crates/dom_js/src/frames.rs"
+from = '''        context_group: state.context_groups.get_next(),
+    }
+}'''
+to = '''        context_group: 1,
+    }
+}'''
+
+[[mutant]]
+name = "V8: a realm made takes no window's proxy"
+file = "crates/dom_js/src/frames.rs"
+from = '''create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);'''
+to = '''create_window_realm(scope.scope(), "about:blank", None, cross_origin_isolated);
+    let _ = proxy;'''
+
+[[mutant]]
+name = "V8: a realm made is never cross-origin isolated"
+file = "crates/dom_js/src/frames.rs"
+from = '''create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);'''
+to = '''create_window_realm(scope.scope(), "about:blank", proxy, false);
+    let _ = cross_origin_isolated;'''
+
+[[mutant]]
+name = "V8: a realm of a frame's origin keeps its own token"
+file = "crates/dom_js/src/frames.rs"
+from = '''                context.set_security_token(token);'''
+to = '''                let _ = token;'''
+
+[[mutant]]
+name = "V8: a child's realm isn't told to the inspector"
+file = "crates/dom_js/src/frames.rs"
+from = '''    if !is_local_root {
+        crate::devtools::realm_created('''
+to = '''    if !is_local_root {
+        return;
+    }
+    if false {
+        crate::devtools::realm_created('''
+
+[[mutant]]
+name = "V8: a window opened's realm isn't the group's default"
+file = "crates/dom_js/src/frames.rs"
+from = '''        context_group,
+        true,
+        Some(devtools_token),'''
+to = '''        context_group,
+        false,
+        Some(devtools_token),'''
+
+[[mutant]]
+name = "V8: a window opened in web tests has no test runner"
+file = "crates/dom_js/src/frames.rs"
+from = '''    if inner.state().0.web_tests {'''
+to = '''    if false && inner.state().0.web_tests {'''
+
+[[mutant]]
+name = "V8: a child frame made has no view"
+file = "crates/dom_js/src/frames.rs"
+from = '''        layout.child_frame_created(
+            frame,'''
+to = '''        let _ = (
+            frame,'''
+
+[[mutant]]
+name = "V8: a host's realm has no origin set"
+file = "crates/dom_js/src/listeners.rs"
+from = '''        crate::frames::set_realm_origin(self.scope, realm, origin);'''
+to = '''        let _ = (realm, origin);'''
+
+[[mutant]]
+name = "V8: a member call's realm has no origin set"
+file = "crates/dom_js/src/info_front.rs"
+from = '''            crate::frames::set_realm_origin(&mut scope, realm, origin);'''
+to = '''            let _ = (&mut scope, realm, origin);'''
+
+[[mutant]]
+name = "V8: a member call's realm takes the default hook"
+file = "crates/dom_api/src/typed.rs"
+from = '''        self.0.set_realm_origin(realm, origin);'''
+to = '''        let _ = (realm, origin);'''
+
+[[mutant]]
+name = "V8: a member call's realm isn't told to the inspector"
+file = "crates/dom_api/src/typed.rs"
+from = '''        self.0
+            .realm_made(realm, local_root, is_local_root, devtools, origin_of);'''
+to = '''        let _ = (realm, local_root, is_local_root, devtools, origin_of);'''

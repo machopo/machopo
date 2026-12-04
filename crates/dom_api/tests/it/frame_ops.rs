@@ -11,7 +11,7 @@ use std::rc::Rc;
 use dom::{Dom, NodeRoot, QualName};
 use dom_api::{
     ChildNavigation, FrameId, FrameToken, Frames, LocalFrame, LocalFrameToken, Pending,
-    RemoteFrame, RemoteFrameToken, WindowRoot,
+    RemoteFrame, RemoteFrameToken, SandboxFlags, WindowRoot,
 };
 use elise::Persistent;
 
@@ -30,6 +30,16 @@ struct Told {
     committed_here: Vec<LocalFrameToken>,
     activations: usize,
     detached: Vec<FrameToken>,
+    /// Each child frame made: its parent's token, its name, whether
+    /// script made it, the stack given, its iframe's sandbox flags.
+    made: Vec<(LocalFrameToken, String, bool, Option<String>, SandboxFlags)>,
+    /// Where it notes that it was told of a child frame, among what was
+    /// asked of the engine.
+    log: Option<Rc<RefCell<Vec<String>>>>,
+    /// Each window asked for (its URL, name, `noopener`), and what it
+    /// makes of the next.
+    asked: Vec<(String, String, bool)>,
+    answer: Option<dom_api::NewWindow>,
 }
 
 /// A frame's host that keeps what it was told, and takes no navigation
@@ -37,7 +47,25 @@ struct Told {
 struct Client(Rc<RefCell<Told>>, bool);
 
 impl dom_api::FrameClient for Client {
-    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &Dom) {}
+    fn child_frame_created(&mut self, made: &dom_api::ChildFrameMade<'_>, _: &Dom) {
+        let mut told = self.0.borrow_mut();
+        told.made.push((
+            made.parent,
+            made.name.to_owned(),
+            made.created_by_script,
+            made.stack.map(str::to_owned),
+            made.sandbox,
+        ));
+        if let Some(log) = &told.log {
+            log.borrow_mut().push("told".to_owned());
+        }
+    }
+    fn create_new_window(&mut self, asked: &dom_api::NewWindowAsked<'_>) -> dom_api::NewWindow {
+        let mut told = self.0.borrow_mut();
+        told.asked
+            .push((asked.url.to_owned(), asked.name.to_owned(), asked.noopener));
+        told.answer.take().unwrap_or(dom_api::NewWindow::Blocked)
+    }
     fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: dom::NodeId) {}
     fn frame_detached(&mut self, frame: FrameToken) {
         self.0.borrow_mut().detached.push(frame);
@@ -341,7 +369,15 @@ fn hosted_tree(takes: bool) -> (crate::TestDom, Tree) {
     let tree = {
         let frames = test_dom.1.frames.clone();
         let mut dom = test_dom.0.borrow_mut();
-        make_tree(&mut dom, &mut frames.borrow_mut(), takes)
+        let tree = make_tree(&mut dom, &mut frames.borrow_mut(), takes);
+        // Its iframes have their frames: their insertion asks for none.
+        dom.mutate(|cx| {
+            cx.take_element_changes();
+            // Its origin's documents share an agent cluster by site,
+            // which those made from it take on.
+            cx.set_document_origin_agent_cluster(tree.document.get(cx.gc), false);
+        });
+        tree
     };
     (test_dom, tree)
 }
@@ -582,6 +618,8 @@ fn grandchild(dom: &mut crate::TestDom, tree: &Tree) -> FrameId {
         let document = cx.create_document(true);
         cx.create_window(document);
         cx.set_frame_document(frame, document);
+        // Its frame is made here: its insertion asks for none.
+        cx.take_element_changes();
         (FrameId(cx.frame_id(frame)), cx.root(document))
     });
     let mut frames = dom.1.frames.borrow_mut();
@@ -623,5 +661,539 @@ fn a_removed_iframes_frames_unload_then_go() {
         [FrameToken::Local(LocalFrameToken(CHILD))]
     );
     assert!(dom.1.frames.borrow().get(inner).is_none());
+    drop(tree);
+}
+
+/// A change to the DOM by hand, through a shared `TestDom`.
+fn change<R>(dom: &crate::TestDom, f: impl for<'gc> FnOnce(&dom::Cx<'_, 'gc>) -> R) -> R {
+    dom.0.borrow_mut().mutate(f)
+}
+
+/// A new iframe in `tree`'s document, with `attributes`.
+fn new_iframe(dom: &crate::TestDom, tree: &Tree, attributes: &[(&str, &str)]) -> NodeRoot {
+    change(dom, |cx| {
+        let document = tree.document.get(cx.gc);
+        let owner = cx.create_element(document, QualName::html("iframe"));
+        for (name, value) in attributes {
+            cx.set_attribute(owner, name, value);
+        }
+        let html = cx.first_child(document).unwrap();
+        cx.append_child(html, owner).unwrap();
+        // What its insertion asks for is made by hand here.
+        cx.take_element_changes();
+        cx.root(owner)
+    })
+}
+
+/// What an iframe's `sandbox` attribute of `value` says.
+fn sandbox_of(dom: &crate::TestDom, value: &str) -> SandboxFlags {
+    change(dom, |cx| {
+        let document = cx.create_document(true);
+        let owner = cx.create_element(document, QualName::html("iframe"));
+        cx.set_attribute(owner, "sandbox", value);
+        dom_api::iframe_sandbox(cx, owner)
+    })
+}
+
+/// `tree` with its host noting when it is told of a child frame among
+/// what is asked of the engine.
+fn logged(dom: &crate::TestDom, tree: &Tree) {
+    tree.told.borrow_mut().log = Some(dom.1.frame_hooks.clone());
+}
+
+/// What a document made for a frame is: whether it is an initial
+/// `about:blank`, its origin, its sandbox flags, whether its origin has
+/// an agent cluster of its own, its window's name.
+fn made_document(
+    dom: &crate::TestDom,
+    document: &NodeRoot,
+) -> (bool, Option<String>, SandboxFlags, bool, String) {
+    dom.read(|cx| {
+        let document = document.get(cx.gc);
+        (
+            cx.is_initial_about_blank(document),
+            dom_api::origin(cx, document)
+                .filter(url::Origin::is_tuple)
+                .map(|origin| origin.ascii_serialization()),
+            dom_api::document_sandbox(cx, document),
+            cx.document_origin_agent_cluster(document),
+            cx.window_name(cx.window_of(document).unwrap()),
+        )
+    })
+}
+
+/// An iframe's child frame is made in this order: its realm, of its
+/// parent's origin; its frame, which the browser is told of before the
+/// inspector hears of the realm; its document's first state; its record;
+/// its view. The parser's has no stack.
+#[test]
+fn a_child_frame_is_made_realm_first_and_told_before_its_realm_is() {
+    let (dom, tree) = hosted_tree(false);
+    logged(&dom, &tree);
+    let owner = new_iframe(
+        &dom,
+        &tree,
+        &[("name", "inner"), ("sandbox", "allow-same-origin")],
+    );
+    dom.0.borrow().set_stacks_wanted(false, true);
+    take_changed(&mut dom.1.frames.borrow_mut(), tree.root);
+
+    let document = crate::with_host(&dom, |host| dom_api::create_child(host, &owner)).unwrap();
+    let id = dom.read(|cx| FrameId(cx.frame_id(cx.content_frame(owner.get(cx.gc)).unwrap())));
+    // Its DevTools token is its own.
+    let (token, devtools) = dom.read(|cx| {
+        (
+            dom_api::frame_tree::token(cx, id).unwrap(),
+            dom_api::frame_tree::devtools_token(cx, id).unwrap(),
+        )
+    });
+    assert_eq!(token.0, devtools.0);
+    assert_eq!(
+        hooks(&dom),
+        [
+            "realm false false".to_owned(),
+            format!("origin SameAs({:?})", tree.root),
+            "told".to_owned(),
+            format!(
+                "made {} false {} https://a.test/",
+                tree.root.0, devtools.0[0]
+            ),
+            // Showing its document is its caller's.
+            format!("view+ {} {} false", tree.root.0, id.0),
+        ]
+    );
+    let sandbox = sandbox_of(&dom, "allow-same-origin");
+    assert_eq!(
+        tree.told.borrow().made,
+        [(
+            LocalFrameToken(ROOT),
+            "inner".to_owned(),
+            false,
+            None,
+            sandbox
+        )]
+    );
+    assert_eq!(
+        made_document(&dom, &document),
+        (
+            true,
+            Some("https://a.test".to_owned()),
+            sandbox,
+            false,
+            "inner".to_owned()
+        )
+    );
+    let mut frames = dom.1.frames.borrow_mut();
+    assert!(frames.get(id).unwrap().initial);
+    assert!(take_changed(&mut frames, tree.root));
+    drop(frames);
+    drop(tree);
+}
+
+/// A child frame script made is told so, with the script's stack if
+/// DevTools wants the frames'; one sandboxed into an origin of its own
+/// has a realm of an opaque origin and nothing of its parent's; one whose
+/// parent set `document.domain` has a realm no other shares.
+#[test]
+fn a_child_frames_realm_is_of_its_sandbox_and_its_parents_domain() {
+    let (dom, tree) = hosted_tree(false);
+    *dom.1.script_stack.borrow_mut() = Some(Rc::from("at f"));
+    let make = |attributes: &[(&str, &str)]| {
+        let owner = new_iframe(&dom, &tree, attributes);
+        let document = crate::with_host(&dom, |host| dom_api::create_child(host, &owner)).unwrap();
+        (hooks(&dom)[1].clone(), document)
+    };
+
+    // Script's, its stack not wanted.
+    let (origin, _) = make(&[]);
+    assert_eq!(origin, format!("origin SameAs({:?})", tree.root));
+    assert!(tree.told.borrow().made[0].2);
+    assert_eq!(tree.told.borrow().made[0].3, None);
+    dom.0.borrow().set_stacks_wanted(false, true);
+    make(&[]);
+    assert_eq!(tree.told.borrow().made[1].3.as_deref(), Some("at f"));
+
+    // The parent's document sandboxed, the iframe not: its own flags are
+    // told, both are its document's.
+    change(&dom, |cx| {
+        dom_api::set_document_sandbox(cx, tree.document.get(cx.gc), SandboxFlags::FORMS);
+    });
+    let (origin, document) = make(&[("sandbox", "allow-forms allow-same-origin")]);
+    assert_eq!(origin, format!("origin SameAs({:?})", tree.root));
+    let own = sandbox_of(&dom, "allow-forms allow-same-origin");
+    assert_eq!(tree.told.borrow().made[2].4, own);
+    assert_eq!(made_document(&dom, &document).2, own | SandboxFlags::FORMS);
+    change(&dom, |cx| {
+        dom_api::set_document_sandbox(cx, tree.document.get(cx.gc), SandboxFlags::NONE);
+    });
+
+    let (origin, document) = make(&[("sandbox", "")]);
+    assert_eq!(origin, "origin Opaque");
+    let (initial, origin, sandbox, cluster, _) = made_document(&dom, &document);
+    assert!(initial && cluster);
+    assert_eq!(origin, None);
+    assert!(sandbox.contains(SandboxFlags::ORIGIN));
+
+    change(&dom, |cx| {
+        cx.set_document_domain(tree.document.get(cx.gc), "a.test".to_owned())
+    });
+    let (origin, document) = make(&[]);
+    assert_eq!(origin, "origin Unshared");
+    assert_eq!(
+        made_document(&dom, &document).1.as_deref(),
+        Some("https://a.test")
+    );
+    // Sandboxed into its own, whatever its parent set.
+    let (origin, _) = make(&[("sandbox", "")]);
+    assert_eq!(origin, "origin Opaque");
+    drop(tree);
+}
+
+/// An iframe whose document no frame shows gets no child, and nothing is
+/// asked of the engine; one put in a document gets its, filled and shown.
+#[test]
+fn an_iframe_put_in_a_shown_document_gets_its_frame() {
+    let (dom, tree) = hosted_tree(false);
+    let orphan = change(&dom, |cx| {
+        let document = cx.create_document(true);
+        cx.create_window(document);
+        let owner = cx.create_element(document, QualName::html("iframe"));
+        cx.append_child(document, owner).unwrap();
+        cx.take_element_changes();
+        cx.root(owner)
+    });
+    assert!(crate::with_host(&dom, |host| dom_api::create_child(host, &orphan)).is_none());
+    assert!(hooks(&dom).is_empty());
+
+    change(&dom, |cx| cx.take_element_changes());
+    let owner = change(&dom, |cx| {
+        let document = tree.document.get(cx.gc);
+        let owner = cx.create_element(document, QualName::html("iframe"));
+        cx.append_child(cx.first_child(document).unwrap(), owner)
+            .unwrap();
+        cx.root(owner)
+    });
+    crate::with_host(&dom, |host| dom_api::update_elements(host));
+    assert_eq!(hooks(&dom).len(), 4);
+    let filled = dom.read(|cx| {
+        let shown = cx.content_document(owner.get(cx.gc)).unwrap();
+        cx.body(shown).is_some()
+    });
+    assert!(filled);
+    drop(tree);
+}
+
+/// The loads' and storage's hosts of a window opened: nothing.
+struct NoStorage;
+
+impl dom_api::StorageHost for NoStorage {
+    fn open_storage_area(
+        &self,
+        _: LocalFrameToken,
+        _: dom::StorageKind,
+    ) -> Option<dom_api::OpenedStorageArea> {
+        None
+    }
+    fn storage_changed(&self, _: dom::StorageChange) {}
+}
+
+const OPENED: [u8; 16] = [5; 16];
+
+/// What the browser gives of a window it opened in this renderer.
+fn opened_page(told: &Rc<RefCell<Told>>) -> dom_api::NewWindow {
+    dom_api::NewWindow::Opened(Box::new(dom_api::OpenedPage {
+        local_token: LocalFrameToken(OPENED),
+        devtools_token: dom_api::DevToolsFrameToken(OPENED),
+        frame_client: Box::new(Client(told.clone(), false)),
+        load_sink: Box::new(Sink(Rc::default())),
+        storage_host: Box::new(NoStorage),
+        initial_loader: Some(7),
+        focused: false,
+        hidden: true,
+    }))
+}
+
+fn open(dom: &crate::TestDom, tree: &Tree) -> dom_api::OpenedWindow {
+    crate::with_host(dom, |host| {
+        dom_api::open_window(
+            host,
+            &tree.document,
+            &dom_api::WindowOpen {
+                url: "https://b.test/",
+                name: "popup",
+                user_gesture: true,
+                noopener: false,
+            },
+        )
+    })
+}
+
+/// A window the browser blocked or opened elsewhere makes nothing here;
+/// one it opened here is a page of its opener's group and a local root
+/// with the hosts given, made in this order: its root's records, its
+/// realm of its opener's origin, the inspector told; then its document's
+/// first state, its opener and name, and its record.
+#[test]
+fn a_window_opened_here_is_a_page_and_a_local_root() {
+    let (dom, tree) = hosted_tree(false);
+    assert!(matches!(open(&dom, &tree), dom_api::OpenedWindow::Blocked));
+    tree.told.borrow_mut().answer = Some(dom_api::NewWindow::Ignored);
+    assert!(matches!(open(&dom, &tree), dom_api::OpenedWindow::Ignored));
+    assert!(hooks(&dom).is_empty());
+    assert_eq!(
+        tree.told.borrow().asked[0],
+        ("https://b.test/".to_owned(), "popup".to_owned(), false)
+    );
+    assert_eq!(dom.read(|cx| cx.pages().len()), 1);
+
+    let popup_told = Rc::new(RefCell::new(Told::default()));
+    tree.told.borrow_mut().answer = Some(opened_page(&popup_told));
+    let dom_api::OpenedWindow::Opened(document) = open(&dom, &tree) else {
+        panic!("it opened here");
+    };
+    let root = dom.read(|cx| {
+        dom_api::frame_tree::of_document_id(cx, cx.node_id(document.get(cx.gc))).unwrap()
+    });
+    assert_ne!(root, tree.root);
+    assert_eq!(
+        hooks(&dom),
+        [
+            "root".to_owned(),
+            "realm false false".to_owned(),
+            format!("origin SameAs({:?})", tree.root),
+            format!("made {} true {} about:blank", root.0, OPENED[0]),
+        ]
+    );
+    assert_eq!(
+        made_document(&dom, &document),
+        (
+            true,
+            Some("https://a.test".to_owned()),
+            SandboxFlags::NONE,
+            false,
+            "popup".to_owned()
+        )
+    );
+    let (group, focused, hidden, opener, by_script, loader, token, is_main) = dom.read(|cx| {
+        let doc = document.get(cx.gc);
+        let window = cx.window_of(doc).unwrap();
+        let page = cx.document_page(doc).unwrap();
+        let opener_page = cx.document_page(tree.document.get(cx.gc)).unwrap();
+        (
+            cx.page_group(page) == cx.page_group(opener_page)
+                && !elise::Gc::ptr_eq(page, opener_page),
+            cx.page_focused(window),
+            cx.page_hidden(window),
+            cx.window_opener(window).is_some_and(|opener| {
+                opener.ptr_eq(cx.window_of(tree.document.get(cx.gc)).unwrap().into())
+            }),
+            cx.window_opened_by_script(window),
+            cx.document_loader(doc).map(|loader| loader.loader),
+            dom_api::frame_tree::token(cx, root),
+            dom_api::frame_tree::is_main_frame(cx, root),
+        )
+    });
+    assert!(group && !focused && hidden && opener && by_script && is_main);
+    assert_eq!(loader, Some(7));
+    assert_eq!(token, Some(LocalFrameToken(OPENED)));
+    let frames = dom.1.frames.borrow();
+    assert!(frames.get(root).unwrap().initial);
+    let data = frames.local_root_data(root).unwrap();
+    assert!(data.client.is_some() && data.load_sink.is_some() && data.storage_host.is_some());
+    drop(frames);
+    drop(tree);
+}
+
+/// A window opened by a document whose sandbox goes on to the windows it
+/// opens is sandboxed so, of an opaque origin if that says; by one that
+/// set `document.domain`, of a realm no other shares.
+#[test]
+fn a_window_openeds_realm_is_of_its_openers_sandbox_and_domain() {
+    let (dom, tree) = hosted_tree(false);
+    let origin_asked = |sandbox: SandboxFlags| {
+        change(&dom, |cx| {
+            dom_api::set_document_sandbox(cx, tree.document.get(cx.gc), sandbox)
+        });
+        tree.told.borrow_mut().answer = Some(opened_page(&Rc::default()));
+        let dom_api::OpenedWindow::Opened(document) = open(&dom, &tree) else {
+            panic!("it opened here");
+        };
+        (hooks(&dom)[2].clone(), made_document(&dom, &document))
+    };
+    // Not propagated: none of it.
+    let (origin, made) = origin_asked(SandboxFlags::ORIGIN | SandboxFlags::FORMS);
+    assert_eq!(origin, format!("origin SameAs({:?})", tree.root));
+    assert_eq!(made.2, SandboxFlags::NONE);
+
+    let propagated = SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS | SandboxFlags::FORMS;
+    let (origin, made) = origin_asked(propagated);
+    assert_eq!(origin, format!("origin SameAs({:?})", tree.root));
+    assert_eq!(made.2, propagated);
+    assert!(!made.3);
+
+    let (origin, made) = origin_asked(propagated | SandboxFlags::ORIGIN);
+    assert_eq!(origin, "origin Opaque");
+    assert!(made.3);
+
+    change(&dom, |cx| {
+        cx.set_document_domain(tree.document.get(cx.gc), "a.test".to_owned())
+    });
+    let (origin, _) = origin_asked(SandboxFlags::NONE);
+    assert_eq!(origin, "origin Unshared");
+    drop(tree);
+}
+
+/// A proxy at an iframe swapped for a frame here: the proxy's frame goes,
+/// then the realm is made with the proxy's window to take its global
+/// proxy from, of its parent's origin; its frame, the inspector told (the
+/// browser is not: it asked); its document filled and shown, its window
+/// named as the proxy was; its record and view. One whose iframe is out
+/// of its document only goes; one unknown is nothing.
+#[test]
+fn a_proxy_swapped_for_a_child_hands_its_window_on() {
+    let (dom, tree) = hosted_tree(false);
+    logged(&dom, &tree);
+    let swap = |token: [u8; 16], sandbox: SandboxFlags| {
+        crate::with_host(&dom, |host| {
+            dom_api::swap_remote_to_local(
+                host,
+                RemoteFrameToken(token),
+                LocalFrameToken([8; 16]),
+                dom_api::DevToolsFrameToken([6; 16]),
+                sandbox,
+            )
+        })
+    };
+    assert_eq!(swap([77; 16], SandboxFlags::NONE), None);
+    assert!(hooks(&dom).is_empty());
+    change(&dom, |cx| {
+        cx.set_remote_window_name(tree.remote_window.get(cx.gc), "far".to_owned())
+    });
+    let owner = dom.read(|cx| cx.root(dom_api::frame_tree::owner(cx, tree.remote).unwrap()));
+    take_changed(&mut dom.1.frames.borrow_mut(), tree.root);
+    // Its parent's document's flags are its own too.
+    change(&dom, |cx| {
+        dom_api::set_document_sandbox(cx, tree.document.get(cx.gc), SandboxFlags::POPUPS);
+    });
+
+    let id = swap(REMOTE, SandboxFlags::FORMS).unwrap();
+    assert_eq!(
+        hooks(&dom),
+        [
+            "realm false true".to_owned(),
+            format!("origin SameAs({:?})", tree.root),
+            format!("made {} false 6 https://a.test/", tree.root.0),
+            format!("view+ {} {} true", tree.root.0, id.0),
+        ]
+    );
+    assert!(tree.told.borrow().made.is_empty());
+    let (document, token, devtools, at_owner, filled, proxy_gone) = dom.read(|cx| {
+        let owner = owner.get(cx.gc);
+        let document = cx.content_document(owner).unwrap();
+        (
+            cx.root(document),
+            dom_api::frame_tree::token(cx, id),
+            dom_api::frame_tree::devtools_token(cx, id),
+            cx.content_frame(owner)
+                .map(|frame| FrameId(cx.frame_id(frame))),
+            cx.body(document).is_some(),
+            dom_api::frame_tree::remote_of_token(cx, RemoteFrameToken(REMOTE)).is_none(),
+        )
+    });
+    assert_eq!(token, Some(LocalFrameToken([8; 16])));
+    assert_eq!(devtools, Some(dom_api::DevToolsFrameToken([6; 16])));
+    assert_eq!(at_owner, Some(id));
+    assert!(filled && proxy_gone);
+    assert_eq!(
+        made_document(&dom, &document),
+        (
+            true,
+            Some("https://a.test".to_owned()),
+            SandboxFlags::FORMS | SandboxFlags::POPUPS,
+            false,
+            "far".to_owned()
+        )
+    );
+    // Its origin is its parent's, not its URL's.
+    change(&dom, |cx| {
+        cx.set_document_url(document.get(cx.gc), "https://b.test/")
+    });
+    assert_eq!(
+        made_document(&dom, &document).1.as_deref(),
+        Some("https://a.test")
+    );
+    let mut frames = dom.1.frames.borrow_mut();
+    assert!(frames.get(id).unwrap().initial);
+    assert_eq!(frames.remote_frames().count(), 0);
+    assert!(take_changed(&mut frames, tree.root));
+    drop(frames);
+    drop(tree);
+}
+
+/// A proxy whose iframe left its document, asked to be a frame here, only
+/// goes: no realm is made. One sandboxed into its own origin, or whose
+/// parent's document is, has a realm of an opaque origin.
+#[test]
+fn a_proxy_swapped_out_of_its_document_only_goes() {
+    let (dom, tree) = hosted_tree(false);
+    let swap = |sandbox: SandboxFlags| {
+        crate::with_host(&dom, |host| {
+            dom_api::swap_remote_to_local(
+                host,
+                RemoteFrameToken(REMOTE),
+                LocalFrameToken([8; 16]),
+                dom_api::DevToolsFrameToken([6; 16]),
+                sandbox,
+            )
+        })
+    };
+    let owner = dom.read(|cx| cx.root(dom_api::frame_tree::owner(cx, tree.remote).unwrap()));
+    change(&dom, |cx| {
+        cx.remove(owner.get(cx.gc));
+        cx.take_element_changes();
+    });
+    assert_eq!(swap(SandboxFlags::NONE), None);
+    assert!(hooks(&dom).is_empty());
+    assert_eq!(dom.1.frames.borrow().remote_frames().count(), 0);
+    drop(tree);
+
+    let (dom, tree) = hosted_tree(false);
+    let swap = |sandbox: SandboxFlags| {
+        crate::with_host(&dom, |host| {
+            dom_api::swap_remote_to_local(
+                host,
+                RemoteFrameToken(REMOTE),
+                LocalFrameToken([8; 16]),
+                dom_api::DevToolsFrameToken([6; 16]),
+                sandbox,
+            )
+        })
+    };
+    change(&dom, |cx| {
+        cx.set_document_domain(tree.document.get(cx.gc), "a.test".to_owned())
+    });
+    let id = swap(SandboxFlags::ORIGIN).unwrap();
+    assert_eq!(hooks(&dom)[1], "origin Opaque");
+    let document = dom.1.frames.borrow().get(id).unwrap().document.clone();
+    let (_, origin, sandbox, cluster, _) = made_document(&dom, &document);
+    assert_eq!(origin, None);
+    assert!(cluster && sandbox.contains(SandboxFlags::ORIGIN));
+    drop(tree);
+
+    let (dom, tree) = hosted_tree(false);
+    change(&dom, |cx| {
+        cx.set_document_domain(tree.document.get(cx.gc), "a.test".to_owned())
+    });
+    let id = crate::with_host(&dom, |host| {
+        dom_api::swap_remote_to_local(
+            host,
+            RemoteFrameToken(REMOTE),
+            LocalFrameToken([8; 16]),
+            dom_api::DevToolsFrameToken([6; 16]),
+            SandboxFlags::NONE,
+        )
+    });
+    assert!(id.is_some());
+    assert_eq!(hooks(&dom)[1], "origin Unshared");
     drop(tree);
 }

@@ -170,6 +170,10 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 24. **engine 的 hook 照「一件事一個」切**（2026-12-03）：建 window 的 realm（可帶既有的 global proxy）、設 realm 的 security token、告訴 inspector 有新的 realm、realm 不用了的收尾、global proxy 的交接、取現在的 JS stack。操作的順序寫在 `dom_api` 的共用操作裡，兩個 engine 一樣（Blink 的 `LocalFrameClient`、`WindowProxyManager` 也是一件事一個方法，順序在 `LocalFrame` 和 `FrameLoader`）。不選每個操作一個 hook（建 realm、token、inspector 那三步在三個操作裡各寫一次，等於只搬外殼），不選把前三件併成一個（token 要看 DOM 的 sandbox 和 `document.domain`、inspector 要等 frame 接上樹，併起來是一個帶很多參數的 hook）。每搬一個操作，搬之前和之後 V8 那幾步的先後列成對照寫進 `progress.md`。
 25. **操作分三段搬**（2026-12-03）：先搬沒有 V8 的（導覽的請求、opener、focus、遠端 frame 的刪除），再搬 frame 走了的收尾和遠端 frame（iframe 拿掉時丟掉子 frame 的兩個操作要呼叫這個收尾，跟著這一段）（要 realm 收尾和 global proxy 交接的 hook），最後搬建 realm 的（`create_child`、`open_window`、遠端換回 local）。每個操作只搬一次，分段是分審核和驗證的批次；順序只能靠審查的那幾個集中在最後一段，單獨一個 diff。不選一段全搬（純搬家和順序敏感的改動混在一起）。`frames.rs` 裡和載入有關的那批（送 fetch、圖片、script、stylesheet 的請求，storage、cookie、blob URL）不在這一段，留到階段 4 和 `ScriptEngine` 哪些方法共用一起看。
 26. **global proxy 不經過 `dom_api`**（2026-12-04）：local 換成遠端時，共用的操作把被拿掉的那筆 frame 記錄留到最後，把它 engine 的部分（realm）交給「給遠端 window 建 proxy」的 hook，engine 自己從舊的 realm 取 global proxy；反方向把遠端 window（拆掉 frame 之前就握住的 `Persistent`）交給「建 realm」的 hook，engine 自己從它的 wrapper 取。動手前查過：拆掉遠端 frame 只清 window 的 frame 和 opener，不動它的 wrapper，握著 window 就讀得到；local 那一邊從取出到用上之間的收尾（重設 security token、告訴 inspector、清 opener、終止 worker）不會把 global 從 realm 拆下來。不選讓 proxy 當成值經過 `dom_api`（`ScriptHost` 要多一個每個 host 都得填的型別；Blink 的 `LocalFrame::Swap` 也是把 `WindowProxyManager` 的 global proxies 整包交過去，`blink::Frame` 不碰 V8 的 handle）。代價：交接是註解裡的約定，型別不檢查，hook 忘了取會悄悄建一個新的 proxy（靠測試「文件換 process 之後 window 還是同一個物件」守）；被拿掉的記錄多活到操作結束；之後在收尾裡加會拆 global 的步驟會壞。
+27. **建 realm 的 hook 一步一個，順序不變；合併的做法之後另外試**（2026-12-04）：建 realm（window 和文件在這裡建出來）、設 realm 的 security token、告訴 inspector 新 realm、有沒有 script 在 stack 上、取 local root 的 engine 記錄、告訴 layout 多了子 frame 的 view，各一個 hook，三個操作裡 V8 步驟的先後和搬之前逐步相同。不選現在就把建 realm、設 token、告訴 inspector 合成一個：`create_child` 裡「告訴 Browser 有新 frame」夾在建 realm 和告訴 inspector 之間，合併就要把它提前（Blink 的順序是這樣，但那是改行為不是搬家），而且 local root 載入那條路在這幾步之間還有別的步驟，用不上合併的 hook。這一段做完、審過之後另開一步試合併，看測試和 mutation test 的結果再決定留不留。
+28. **`window.open` 用到的 hook 經過 `ScriptFront` 各自轉；合併成一個的做法和第 27 條一起試**（2026-12-04）：`window.open` 從 V8 的成員呼叫進來（`FrontHost`），它用到的四個 hook（local root 的 engine 記錄、建 realm、設 token、告訴 inspector）在 `ScriptFront` 上各有一個，`dom_js` 的 front 各自進 scope 實作；`ScriptHost` 和 `ScriptFront` 的 `open_window` 拿掉。進 scope 只是建一個 handle scope，和建 realm 比可以忽略。不選留一個只負責轉路的 `open_window`（不是 engine 的步驟，每個 engine 的實作都只是呼叫共用的操作）。不選現在就合成一個「建 local root 的 realm」的 hook：hook 內部的先後 `dom_api` 的測試看不到，只剩 `dom_js` 的測試守；要在這幾步中間插共用的步驟就得拆開；子 frame 用細的、這裡用合併的，兩種粒度並存；local root 的記錄進表要移到建 realm 之後。和第 27 條的合併一起試，成功就兩邊一致，不成功就都留細的。
+29. **第 27、28 條的合併先不試，階段 4 做完再回來看**（2026-12-04）：3c-3 做完後重看，合併省的只有 hook 的數量（進 scope 的成本可以忽略，建 window 和 iframe 不是熱路徑），代價是「告訴 Browser」提前後 engine 不建 realm 時多一條要收回的路、三個操作不再能和搬之前逐步對照、先後只剩 `dom_js` 的測試守。階段 4 讓 `dom_wasm` 用這些操作之後，看它實作這幾個 hook 時分這麼細好不好寫，再決定。
+
 
 ## 待決定
 
@@ -180,6 +184,6 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 ## 之後的可能
 
 - window 的 agent cluster 在建 realm 時整個固定（HTML 和 Blink 是這樣；現在 origin 或 site 那一半用到時才算）：要先弄清楚 origin 在建 window 之後才定的那些情況（sandbox、`about:blank` 繼承）。
-- wasm 文件的子 frame（路線圖的 `E1`）：這份做完之後，剩下 `dom_wasm` 的 `create_child_window` 的 hook 和每個 frame 的 Store。
+- wasm 文件的子 frame（路線圖的 `E1`）：這份做完之後，剩下 `dom_wasm` 的 `create_window_realm` 等建 window 的 hook 和每個 frame 的 Store。
 - wasm guest 的 `parent`、`postMessage`（WIT 加成員）。
 - 不在樹上還留著的 frame（bfcache）：frame 是 GC 物件之後，留著一棵子樹不用另外想誰抓著它。

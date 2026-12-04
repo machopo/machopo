@@ -1260,6 +1260,72 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
         self.hook(format!("view {} {}", local_root.0, frame.0));
     }
 
+    /// Script runs while the tests' engine has a stack to give.
+    fn script_on_stack(&mut self) -> bool {
+        self.0.listeners.script_stack.borrow().is_some()
+    }
+
+    fn new_root_realms(&mut self) -> Option<()> {
+        self.hook("root".to_owned());
+        Some(())
+    }
+
+    /// A window of a new document, and no realm.
+    fn create_window_realm(
+        &mut self,
+        cross_origin_isolated: bool,
+        proxy_of: Option<&elise::Persistent<dom::RemoteWindow>>,
+    ) -> Option<((), NodeRoot)> {
+        self.hook(format!(
+            "realm {cross_origin_isolated} {}",
+            proxy_of.is_some()
+        ));
+        let document = self.mutate(|cx| {
+            let document = cx.create_document(true);
+            cx.set_document_url(document, "about:blank");
+            cx.create_window(document);
+            cx.root(document)
+        });
+        Some(((), document))
+    }
+
+    fn set_realm_origin(&mut self, (): &(), origin: dom_api::RealmOrigin) {
+        self.hook(format!("origin {origin:?}"));
+    }
+
+    fn realm_made(
+        &mut self,
+        (): &(),
+        local_root: dom_api::FrameId,
+        is_local_root: bool,
+        devtools: dom_api::DevToolsFrameToken,
+        origin_of: &NodeRoot,
+    ) {
+        let url = self.read(|cx| {
+            cx.document_url(origin_of.get(cx.gc))
+                .map(|url| url.to_string())
+                .unwrap_or_default()
+        });
+        self.hook(format!(
+            "made {} {is_local_root} {} {url}",
+            local_root.0, devtools.0[0]
+        ));
+    }
+
+    fn child_view_created(
+        &mut self,
+        local_root: dom_api::FrameId,
+        frame: dom_api::FrameId,
+        owner: &NodeRoot,
+        document: &NodeRoot,
+    ) {
+        let shown = self.read(|cx| {
+            cx.content_document(owner.get(cx.gc))
+                .is_some_and(|shown| elise::Gc::ptr_eq(shown, document.get(cx.gc)))
+        });
+        self.hook(format!("view+ {} {} {shown}", local_root.0, frame.0));
+    }
+
     fn window_leaving(&mut self, frame: dom_api::FrameId) {
         self.hook(format!("leaving {}", frame.0));
     }

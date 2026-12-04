@@ -6,9 +6,7 @@
 //! `StorageHost`, `InputMonitor`, and V8 inspector `context_group`.
 
 use dom::{Dom, NodeId, NodeRoot, Window};
-use dom_api::{
-    DevToolsFrameToken, FrameId, FrameRequest, LocalFrameToken, PageId, RemoteFrameToken,
-};
+use dom_api::{DevToolsFrameToken, FrameId, FrameRequest, PageId};
 use elise::Persistent;
 
 use crate::state::Scope;
@@ -143,188 +141,153 @@ fn current_local_root(scope: &mut Scope<'_, '_, '_>) -> Option<FrameId> {
         .and_then(|frame| state.frames.local_root_of(&state.dom, frame.id))
 }
 
-/// HTML's "create a new child navigable" for `owner`: a realm whose global
-/// is a window of a new HTML document at `about:blank`, its time origin
-/// now, the child of the frame showing `owner`'s document; the host told.
-/// None if no frame shows that document.
-pub(crate) fn create_child(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> Option<NodeRoot> {
-    let (parent, local_root, context_group) = {
-        let (state, _) = scope.state();
-        let document = state
-            .dom
-            .read(|cx| cx.node_id(cx.document_of(owner.get(cx.gc))));
-        let parent = state.frames.of_document(&state.dom, document)?.id;
-        let local_root = state.frames.local_root_of(&state.dom, parent)?;
-        let context_group = state
-            .frames
-            .local_root_data(local_root)?
-            .engine
-            .context_group;
-        (parent, local_root, context_group)
-    };
-    // Script on the stack made it, not the parser (Blink's
-    // `is_created_by_script`), before any of its own realm's.
-    let created_by_script = v8::StackTrace::current_stack_trace(scope.scope(), 1)
-        .is_some_and(|stack| stack.get_frame_count() > 0);
-    // Its initial `about:blank`'s realm has its creator's capability.
-    let cross_origin_isolated = {
-        let (state, _) = scope.state();
-        state.dom.read(|cx| {
-            dom_api::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)))
-        })
-    };
-    let context = create_window_realm(scope.scope(), "about:blank", None, cross_origin_isolated);
-    // Sandboxed by its iframe's flags and its parent's document's, its
-    // initial `about:blank` too (the browser adds the parent's to what it
-    // is told: the iframe's alone).
-    let (own_sandbox, sandbox) = {
-        let (state, _) = scope.state();
-        state.dom.read(|cx| {
-            let owner = owner.get(cx.gc);
-            let own = dom_api::iframe_sandbox(cx, owner);
-            (
-                own,
-                own | dom_api::document_sandbox(cx, cx.document_of(owner)),
-            )
-        })
-    };
-    let opaque = sandbox.contains(dom_api::SandboxFlags::ORIGIN);
-    let parent_has_domain = !opaque && {
-        let (state, _) = scope.state();
+/// Whether script is running now (`ScriptHost::script_on_stack`): a frame
+/// of script on V8's stack.
+pub(crate) fn script_on_stack(scope: &mut Scope<'_, '_, '_>) -> bool {
+    v8::StackTrace::current_stack_trace(scope.scope(), 1)
+        .is_some_and(|stack| stack.get_frame_count() > 0)
+}
+
+/// A new local root's own (`ScriptHost::new_root_realms`): the next of the
+/// inspector's context groups.
+pub(crate) fn new_root_realms(scope: &mut Scope<'_, '_, '_>) -> RootRealms {
+    let (state, _) = scope.state_mut();
+    RootRealms {
+        context_group: state.context_groups.get_next(),
+    }
+}
+
+/// A new realm of a window of a new document at `about:blank`
+/// (`ScriptHost::create_window_realm`), and that document. Its global
+/// proxy is `proxy_of`'s wrapper, which stays on a remote window whose
+/// frame went: the window the page holds stays the same object as its
+/// document comes back to this process.
+pub(crate) fn create_realm(
+    scope: &mut Scope<'_, '_, '_>,
+    cross_origin_isolated: bool,
+    proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+) -> (Realm, NodeRoot) {
+    let proxy = proxy_of.and_then(|window| {
+        let (state, mut no_gc) = scope.state_mut();
         state
             .dom
-            .read(|cx| cx.has_document_domain(cx.document_of(owner.get(cx.gc))))
-    };
-    // Its initial `about:blank`'s origin, its parent's; a new opaque one
-    // sandboxed so. If the parent has set `document.domain`, keep V8's default
-    // unique token so cross-realm checks go through `same_origin_domain`.
-    if opaque {
-        set_origin_token(scope, context, None);
-    } else if parent_has_domain {
-        context.use_default_security_token();
-    } else {
-        let parent_context = {
-            let (state, _) = scope.state();
-            state
-                .frames
-                .get(parent)
-                .map(|frame| frame.engine.context.clone())
-        };
-        if let Some(parent_context) = parent_context {
-            let token =
-                v8::Local::new(scope.scope(), parent_context).get_security_token(scope.scope());
-            context.set_security_token(token);
+            .read(|cx| no_gc.wrapper(cx.object_wrapper_edge(window.get(cx.gc).into())))
+    });
+    let context = create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);
+    let global = v8::Global::new(scope.scope(), context);
+    let (document, _) = window_document(scope, context);
+    (
+        Realm {
+            context: global,
+            modules: None,
+        },
+        document,
+    )
+}
+
+/// `realm`'s V8 security token (`ScriptHost::set_realm_origin`): a new
+/// opaque origin's, V8's default (so that cross-realm checks go through
+/// `same_origin_domain`), or that of another frame's realm.
+pub(crate) fn set_realm_origin(
+    scope: &mut Scope<'_, '_, '_>,
+    realm: &Realm,
+    origin: dom_api::RealmOrigin,
+) {
+    let context = v8::Local::new(scope.scope(), &realm.context);
+    match origin {
+        dom_api::RealmOrigin::Opaque => set_origin_token(scope, context, None),
+        dom_api::RealmOrigin::Unshared => context.use_default_security_token(),
+        dom_api::RealmOrigin::SameAs(frame) => {
+            let other = {
+                let (state, _) = scope.state();
+                state
+                    .frames
+                    .get(frame)
+                    .map(|frame| frame.engine.context.clone())
+            };
+            if let Some(other) = other {
+                let token = v8::Local::new(scope.scope(), other).get_security_token(scope.scope());
+                context.set_security_token(token);
+            }
         }
     }
-    let global = v8::Global::new(scope.scope(), context);
-    let (document, document_id) = window_document(scope, context);
-    // Its frame, the last child of its iframe's document's: its number is
-    // what its records here go by.
-    let id = new_child_frame(scope, owner);
-    let token = dom_api::new_frame_token();
-    let devtools_token = DevToolsFrameToken(token.0);
-    // The browser's frame tree and DevTools have it at once, before its
-    // realm (Blink's `LocalFrame` constructor tells `frameAttached`
-    // before the frame's context is made), with the stack of the script
-    // that made it if DevTools wants it (taken now, as Blink's
-    // `FrameAttachedToParent` takes its own).
-    let stack = scope
+}
+
+/// The inspector hears of `realm` (`ScriptHost::realm_made`), in
+/// `local_root`'s context group; a local root's, in web tests, has the
+/// test runner.
+pub(crate) fn realm_made(
+    scope: &mut Scope<'_, '_, '_>,
+    realm: &Realm,
+    local_root: FrameId,
+    is_local_root: bool,
+    devtools_token: DevToolsFrameToken,
+    origin_of: &NodeRoot,
+) {
+    let Some(context_group) = scope
         .state()
         .0
-        .dom
-        .frame_stacks_wanted()
-        .then(|| crate::state::capture_stack(scope))
-        .flatten();
-    {
-        let (state, _) = scope.state_mut();
-        // Its name, its iframe's now (HTML gives the attribute to the
-        // navigable as it is made alone).
-        let name = state.dom.read(|cx| {
-            cx.attribute_value_by_id(owner.get(cx.gc), dom::names::local::NAME)
-                .map(|name| name.borrow().to_string())
-                .unwrap_or_default()
-        });
-        let parent_token = state.frames.token(&state.dom, parent);
-        let parent_devtools = state.frames.devtools_token(&state.dom, parent);
-        if let (Some(parent_token), Some(parent_devtools)) = (parent_token, parent_devtools)
-            && let Some(client) = state
-                .frames
-                .local_root_data_mut(local_root)
-                .and_then(|data| data.client.as_mut())
-        {
-            client.child_frame_created(
-                &dom_api::ChildFrameMade {
-                    parent: parent_token,
-                    parent_devtools,
-                    frame: token,
-                    name: &name,
-                    created_by_script,
-                    stack: stack.as_deref(),
-                    sandbox: own_sandbox,
-                },
-                &state.dom,
-            );
-        }
-    }
-    // The inspector hears of it, of its parent's origin, in its local root's
-    // context group.
-    let parent_document = {
-        let (state, _) = scope.state();
-        state
-            .dom
-            .read(|cx| cx.root(cx.document_of(owner.get(cx.gc))))
+        .frames
+        .local_root_data(local_root)
+        .map(|data| data.engine.context_group)
+    else {
+        return;
     };
+    let context = v8::Local::new(scope.scope(), &realm.context);
+    if !is_local_root {
+        crate::devtools::realm_created(
+            scope,
+            context,
+            context_group,
+            false,
+            Some(devtools_token),
+            origin_of,
+        );
+        return;
+    }
+    let context_scope = &mut v8::ContextScope::new(scope.scope(), context);
+    let mut inner = crate::state::scope(context_scope).expect("the engine's DOM");
     crate::devtools::realm_created(
-        scope,
+        &mut inner,
         context,
         context_group,
-        false,
+        true,
         Some(devtools_token),
-        &parent_document,
+        origin_of,
     );
-    let (state, _) = scope.state_mut();
-    // Its page (whose focus and visibility are its window's) is its
-    // parent's.
-    state.dom.mutate(|cx| {
-        let doc = document.get(cx.gc);
-        let window = cx.window_of(doc).expect("a realm's window");
-        let parent_doc = cx.document_of(owner.get(cx.gc));
-        cx.set_initial_about_blank(doc);
-        if !opaque {
-            cx.set_origin_source(doc, parent_doc);
-        }
-        dom_api::set_document_sandbox(cx, doc, sandbox);
-        cx.set_document_origin_agent_cluster(
-            doc,
-            opaque || cx.document_origin_agent_cluster(parent_doc),
-        );
-        // Its browsing context's name: its iframe's `name` attribute as made.
-        let name = cx
-            .attribute_value_by_id(owner.get(cx.gc), dom::names::local::NAME)
-            .map(|name| name.borrow().to_string())
-            .unwrap_or_default();
-        cx.set_window_name(window, name);
-    });
-    state
-        .dom
-        .read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
-    set_frame(
-        &mut state.frames,
-        new_frame(id, global, document.clone(), true),
-    );
-    if let Some(data) = state.frames.local_root_data_mut(local_root) {
-        data.changed = true;
+    if inner.state().0.web_tests {
+        let global_obj = context.global(inner.scope());
+        crate::engine::install_test_runner(inner.scope(), global_obj);
     }
-    // Its local root's layout is told at once for what script reads of it next.
+}
+
+/// `local_root`'s layout has a view of child frame `frame`, of `owner`'s
+/// iframe, showing `document` (`ScriptHost::child_view_created`).
+pub(crate) fn child_view_created(
+    state: &mut crate::state::State,
+    local_root: FrameId,
+    frame: FrameId,
+    owner: &NodeRoot,
+    document: &NodeRoot,
+) {
     if let Some(mut layout) = state.layouts.lend_root(local_root) {
-        let (parent_document, owner_id) = state.dom.read(|cx| {
+        let (parent_document, owner_id, document_id) = state.dom.read(|cx| {
             let owner = owner.get(cx.gc);
-            (cx.node_id(cx.document_of(owner)), cx.node_id(owner))
+            (
+                cx.node_id(cx.document_of(owner)),
+                cx.node_id(owner),
+                cx.node_id(document.get(cx.gc)),
+            )
         });
-        layout.child_frame_created(id, parent_document, owner_id, document.clone(), document_id);
+        layout.child_frame_created(
+            frame,
+            parent_document,
+            owner_id,
+            document.clone(),
+            document_id,
+        );
         state.layouts.restore_root(local_root, Some(layout));
     }
-    Some(document)
 }
 
 /// Top-level documents of the pages related to `document`'s (those of its
@@ -373,194 +336,6 @@ pub(crate) fn related_remote_windows(
             .map(|window| Persistent::new(cx.gc, window))
             .collect()
     })
-}
-
-/// HTML's window open steps' new top-level traversable, which script of
-/// `opener` (a document) asked for (`ScriptHost::open_window`): its local
-/// root's host asks the browser (`FrameClient::create_new_window`), and a
-/// window that opened in this renderer becomes a new `PageId` + local root
-/// immediately, its initial `about:blank` of `opener`'s origin (opaque if
-/// `opener`'s propagated sandbox says so), its opener `opener`'s window, and
-/// its Browser-registered `initial_loader` attached to the document.
-pub(crate) fn open_window(
-    scope: &mut Scope<'_, '_, '_>,
-    opener: &NodeRoot,
-    asked: &dom_api::WindowOpen<'_>,
-) -> dom_api::OpenedWindow {
-    let (opener_frame, page) = {
-        let (state, _) = scope.state_mut();
-        let opener_id = state.dom.read(|cx| cx.node_id(opener.get(cx.gc)));
-        let Some((frame, local_root)) = state
-            .frames
-            .of_document(&state.dom, opener_id)
-            .and_then(|frame| Some((frame.id, state.frames.local_root_of(&state.dom, frame.id)?)))
-        else {
-            return dom_api::OpenedWindow::Blocked;
-        };
-        let Some(token) = state.frames.token(&state.dom, frame) else {
-            return dom_api::OpenedWindow::Blocked;
-        };
-        let Some(client) = state
-            .frames
-            .local_root_data_mut(local_root)
-            .and_then(|data| data.client.as_mut())
-        else {
-            return dom_api::OpenedWindow::Blocked;
-        };
-        let made = client.create_new_window(&dom_api::NewWindowAsked {
-            opener: token,
-            url: asked.url,
-            name: asked.name,
-            user_gesture: asked.user_gesture,
-            noopener: asked.noopener,
-        });
-        match made {
-            dom_api::NewWindow::Blocked => return dom_api::OpenedWindow::Blocked,
-            dom_api::NewWindow::Ignored => return dom_api::OpenedWindow::Ignored,
-            dom_api::NewWindow::Opened(page) => (frame, page),
-        }
-    };
-    let dom_api::OpenedPage {
-        local_token,
-        devtools_token,
-        frame_client,
-        load_sink,
-        storage_host,
-        initial_loader,
-        focused,
-        hidden,
-    } = *page;
-    let (root, context_group) = {
-        let (state, _) = scope.state_mut();
-        // Of its opener's browsing context group (Blink's
-        // `Page::RelatedPages`).
-        let opener_page = state.frames.page_of(&state.dom, opener_frame);
-        let page_id = state.dom.mutate(|cx| {
-            let related = opener_page.and_then(|page| cx.page(page.0));
-            PageId(cx.page_id(cx.create_page(related, focused, hidden)))
-        });
-        let root = state
-            .dom
-            .mutate(|cx| frame_tree::new_root_frame(cx, page_id));
-        state
-            .dom
-            .read(|cx| frame_tree::set_tokens(cx, root, local_token.0, devtools_token));
-        let context_group = state.context_groups.get_next();
-        let root = state
-            .frames
-            .create_local_root(root, RootRealms { context_group });
-        let context_group = state
-            .frames
-            .local_root_data(root)
-            .expect("local root just created")
-            .engine
-            .context_group;
-        if let Some(data) = state.frames.local_root_data_mut(root) {
-            data.client = Some(frame_client);
-            data.load_sink = Some(load_sink);
-            data.storage_host = Some(storage_host);
-        }
-        (root, context_group)
-    };
-    // Its initial `about:blank`'s realm has its opener's capability.
-    let cross_origin_isolated = {
-        let (state, _) = scope.state();
-        state
-            .dom
-            .read(|cx| dom_api::document_cross_origin_isolated(cx, opener.get(cx.gc)))
-    };
-    let context = create_window_realm(scope.scope(), "about:blank", None, cross_origin_isolated);
-    // Sandboxed as its opener's document is, if that lets its windows be
-    // (the browser works out the same).
-    let sandbox = {
-        let (state, _) = scope.state();
-        state.dom.read(|cx| {
-            let sandbox = dom_api::document_sandbox(cx, opener.get(cx.gc));
-            if sandbox.contains(dom_api::SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS) {
-                sandbox
-            } else {
-                dom_api::SandboxFlags::NONE
-            }
-        })
-    };
-    // Its opener's document's origin; a new opaque one sandboxed so.
-    if sandbox.contains(dom_api::SandboxFlags::ORIGIN) {
-        set_origin_token(scope, context, None);
-    } else {
-        let opener_has_domain = {
-            let (state, _) = scope.state();
-            state
-                .dom
-                .read(|cx| cx.has_document_domain(opener.get(cx.gc)))
-        };
-        if opener_has_domain {
-            context.use_default_security_token();
-        } else {
-            let opener_context = {
-                let (state, _) = scope.state();
-                state
-                    .frames
-                    .get(opener_frame)
-                    .map(|frame| frame.engine.context.clone())
-            };
-            if let Some(opener_context) = opener_context {
-                let opener_context = v8::Local::new(scope.scope(), opener_context);
-                context.set_security_token(opener_context.get_security_token(scope.scope()));
-            }
-        }
-    }
-    let global = v8::Global::new(scope.scope(), context);
-    let (document, _) = window_document(scope, context);
-    {
-        let context_scope = &mut v8::ContextScope::new(scope.scope(), context);
-        let mut inner = crate::state::scope(context_scope).expect("the engine's DOM");
-        crate::devtools::realm_created(
-            &mut inner,
-            context,
-            context_group,
-            true,
-            Some(devtools_token),
-            &document,
-        );
-        if inner.state().0.web_tests {
-            let global_obj = context.global(inner.scope());
-            crate::engine::install_test_runner(inner.scope(), global_obj);
-        }
-    }
-    let (state, _) = scope.state_mut();
-    state.dom.mutate(|cx| {
-        let doc = document.get(cx.gc);
-        if let Some(shown) = cx.frame(root.0) {
-            cx.set_frame_document(shown, doc);
-        }
-        let window = cx.window_of(doc).expect("a realm's window");
-        cx.set_initial_about_blank(doc);
-        let opener_doc = opener.get(cx.gc);
-        cx.set_origin_source(doc, opener_doc);
-        dom_api::set_document_sandbox(cx, doc, sandbox);
-        cx.set_document_origin_agent_cluster(
-            doc,
-            sandbox.contains(dom_api::SandboxFlags::ORIGIN)
-                || cx.document_origin_agent_cluster(opener_doc),
-        );
-        cx.set_window_opener(window, cx.window_of(opener.get(cx.gc)).map(Into::into));
-        cx.set_window_name(window, asked.name.to_owned());
-        cx.set_window_opened_by_script(window, true);
-        if let Some(loader) = initial_loader {
-            cx.set_document_loader(
-                doc,
-                dom::DocumentLoader {
-                    loader,
-                    navigation: None,
-                },
-            );
-        }
-    });
-    set_frame(
-        &mut state.frames,
-        new_frame(root, global, document.clone(), true),
-    );
-    dom_api::OpenedWindow::Opened(document)
 }
 
 /// A blob URL of the realm of the frame showing `document`: the host told.
@@ -968,15 +743,6 @@ pub(crate) fn send_sheet_fetches(state: &mut crate::state::State, root: FrameId)
     }
 }
 
-/// The number of a new frame for `owner` (an `<iframe>`), the last child
-/// of its document's.
-fn new_child_frame(scope: &mut Scope<'_, '_, '_>, owner: &NodeRoot) -> FrameId {
-    let (state, _) = scope.state_mut();
-    state
-        .dom
-        .mutate(|cx| FrameId(cx.frame_id(cx.create_child_frame(owner.get(cx.gc)))))
-}
-
 /// The dedicated workers of `documents`' windows, terminated: their
 /// documents gone (HTML terminates a discarded document's workers, Blink's
 /// `DedicatedWorker::ContextDestroyed`); their `Worker`s get nothing more.
@@ -999,158 +765,6 @@ pub(crate) fn terminate_workers<'a>(
             }
         }
     });
-}
-
-/// Swaps a `RemoteFrame` proxy `remote_token` attached to an `<iframe>` in
-/// place back into a fresh local child frame with browser-assigned
-/// `new_local` and `devtools_token` (without reporting `DidCreateChildFrame`
-/// back to the browser).
-pub(crate) fn swap_remote_to_local(
-    scope: &mut Scope<'_, '_, '_>,
-    remote_token: RemoteFrameToken,
-    new_local: LocalFrameToken,
-    devtools_token: DevToolsFrameToken,
-    sandbox: dom_api::SandboxFlags,
-) -> Option<FrameId> {
-    let (owner, local_root, parent_id, context_group, replicated_name, proxy) = {
-        let (state, mut no_gc) = scope.state_mut();
-        let existing = state.frames.remote(&state.dom, remote_token)?;
-        let owner = state
-            .dom
-            .read(|cx| frame_tree::owner(cx, existing).map(|owner| cx.root(owner)))?;
-        let window = state.frames.remote_window(&state.dom, remote_token)?;
-        let (connected, owner_doc_id) = state.dom.read(|cx| {
-            let owner = owner.get(cx.gc);
-            (cx.is_connected(owner), cx.node_id(cx.document_of(owner)))
-        });
-        if !connected {
-            let _ = state.frames.detach_remote(&mut state.dom, remote_token);
-            return None;
-        }
-        let parent_frame = state.frames.of_document(&state.dom, owner_doc_id)?;
-        let parent_id = parent_frame.id;
-        let local_root = state.frames.local_root_of(&state.dom, parent_id)?;
-        let context_group = state
-            .frames
-            .local_root_data(local_root)?
-            .engine
-            .context_group;
-        // Its global proxy, which the new realm is made with: the window
-        // the page holds stays the same object as its document comes back
-        // to this process.
-        let (proxy, replicated_name) = state.dom.read(|cx| {
-            let window = window.get(cx.gc);
-            (
-                no_gc.wrapper(cx.object_wrapper_edge(window.into())),
-                cx.remote_window_name(window),
-            )
-        });
-        state.frames.detach_remote(&mut state.dom, remote_token)?;
-        (
-            owner,
-            local_root,
-            parent_id,
-            context_group,
-            replicated_name,
-            proxy,
-        )
-    };
-
-    // Its initial `about:blank`'s realm has its parent's capability.
-    let cross_origin_isolated = {
-        let (state, _) = scope.state();
-        state.dom.read(|cx| {
-            dom_api::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc)))
-        })
-    };
-    let context = create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);
-    let combined_sandbox = {
-        let (state, _) = scope.state();
-        state
-            .dom
-            .read(|cx| sandbox | dom_api::document_sandbox(cx, cx.document_of(owner.get(cx.gc))))
-    };
-    let opaque = combined_sandbox.contains(dom_api::SandboxFlags::ORIGIN);
-    let parent_has_domain = !opaque && {
-        let (state, _) = scope.state();
-        state
-            .dom
-            .read(|cx| cx.has_document_domain(cx.document_of(owner.get(cx.gc))))
-    };
-    if opaque {
-        set_origin_token(scope, context, None);
-    } else if parent_has_domain {
-        context.use_default_security_token();
-    } else {
-        let parent_context = {
-            let (state, _) = scope.state();
-            state
-                .frames
-                .get(parent_id)
-                .map(|frame| frame.engine.context.clone())
-        };
-        if let Some(parent_context) = parent_context {
-            let token =
-                v8::Local::new(scope.scope(), parent_context).get_security_token(scope.scope());
-            context.set_security_token(token);
-        }
-    }
-    let global = v8::Global::new(scope.scope(), context);
-    let (document, document_id) = window_document(scope, context);
-    let id = new_child_frame(scope, &owner);
-
-    let parent_document = {
-        let (state, _) = scope.state();
-        state
-            .dom
-            .read(|cx| cx.root(cx.document_of(owner.get(cx.gc))))
-    };
-    crate::devtools::realm_created(
-        scope,
-        context,
-        context_group,
-        false,
-        Some(devtools_token),
-        &parent_document,
-    );
-
-    let (state, _) = scope.state_mut();
-    let (parent_doc_id, owner_id) = state.dom.mutate(|cx| {
-        let doc = document.get(cx.gc);
-        let owner_ref = owner.get(cx.gc);
-        let window = cx.window_of(doc).expect("a realm's window");
-        let parent_doc = cx.document_of(owner_ref);
-        cx.set_initial_about_blank(doc);
-        if !opaque {
-            cx.set_origin_source(doc, parent_doc);
-        }
-        dom_api::set_document_sandbox(cx, doc, combined_sandbox);
-        cx.set_document_origin_agent_cluster(
-            doc,
-            opaque || cx.document_origin_agent_cluster(parent_doc),
-        );
-        cx.set_window_name(window, replicated_name);
-        dom_api::fill_initial_about_blank(cx, doc);
-        if let Some(shown) = cx.frame(id.0) {
-            cx.set_frame_document(shown, doc);
-        }
-        (cx.node_id(parent_doc), cx.node_id(owner_ref))
-    });
-    state
-        .dom
-        .read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
-    set_frame(
-        &mut state.frames,
-        new_frame(id, global, document.clone(), true),
-    );
-    if let Some(data) = state.frames.local_root_data_mut(local_root) {
-        data.changed = true;
-    }
-    if let Some(mut layout) = state.layouts.lend_root(local_root) {
-        layout.child_frame_created(id, parent_doc_id, owner_id, document, document_id);
-        state.layouts.restore_root(local_root, Some(layout));
-    }
-    Some(id)
 }
 
 /// Resets detached frames' realms to V8's default (unique) security token once

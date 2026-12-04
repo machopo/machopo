@@ -105,6 +105,59 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         }
     }
 
+    fn script_on_stack(&mut self) -> bool {
+        crate::frames::script_on_stack(self.scope)
+    }
+
+    fn new_root_realms(&mut self) -> Option<crate::frames::RootRealms> {
+        Some(crate::frames::new_root_realms(self.scope))
+    }
+
+    fn create_window_realm(
+        &mut self,
+        cross_origin_isolated: bool,
+        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+    ) -> Option<(crate::frames::Realm, dom::NodeRoot)> {
+        Some(crate::frames::create_realm(
+            self.scope,
+            cross_origin_isolated,
+            proxy_of,
+        ))
+    }
+
+    fn set_realm_origin(&mut self, realm: &crate::frames::Realm, origin: dom_api::RealmOrigin) {
+        crate::frames::set_realm_origin(self.scope, realm, origin);
+    }
+
+    fn realm_made(
+        &mut self,
+        realm: &crate::frames::Realm,
+        local_root: dom_api::FrameId,
+        is_local_root: bool,
+        devtools: dom_api::DevToolsFrameToken,
+        origin_of: &dom::NodeRoot,
+    ) {
+        crate::frames::realm_made(
+            self.scope,
+            realm,
+            local_root,
+            is_local_root,
+            devtools,
+            origin_of,
+        );
+    }
+
+    fn child_view_created(
+        &mut self,
+        local_root: dom_api::FrameId,
+        frame: dom_api::FrameId,
+        owner: &dom::NodeRoot,
+        document: &dom::NodeRoot,
+    ) {
+        let (state, _) = self.scope.state_mut();
+        crate::frames::child_view_created(state, local_root, frame, owner, document);
+    }
+
     fn window_leaving(&mut self, frame: dom_api::FrameId) {
         crate::frames::window_leaving(self.scope, frame);
     }
@@ -375,10 +428,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::modules::preload(self.scope, link);
     }
 
-    fn create_child_window(&mut self, owner: &dom::NodeRoot) -> Option<dom::NodeRoot> {
-        crate::frames::create_child(self.scope, owner)
-    }
-
     fn related_top_documents(&mut self, document: &dom::NodeRoot) -> Vec<dom::NodeRoot> {
         crate::frames::related_top_documents(self.scope, document)
     }
@@ -388,14 +437,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         document: &dom::NodeRoot,
     ) -> Vec<elise::Persistent<dom::RemoteWindow>> {
         crate::frames::related_remote_windows(self.scope, document)
-    }
-
-    fn open_window(
-        &mut self,
-        opener: &dom::NodeRoot,
-        asked: &dom_api::WindowOpen<'_>,
-    ) -> dom_api::OpenedWindow {
-        crate::frames::open_window(self.scope, opener, asked)
     }
 
     fn register_blob_url(

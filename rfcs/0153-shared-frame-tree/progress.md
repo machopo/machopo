@@ -15,7 +15,7 @@
 | 3b. 表搬到 `dom_api`，engine 的部分是型別參數（第 21 條） | 完成 | 2026-12-03 |
 | 3c-1. 沒有 V8 的操作搬到 `dom_api`，`ScriptHost` 給表（第 23、25 條） | 完成 | 2026-12-04 |
 | 3c-2. frame 走了的收尾、遠端 frame；realm 收尾和 proxy 交接的 hook | 完成 | 2026-12-04 |
-| 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 進行中 | |
+| 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 做完，等審核 | |
 | 4. `dom_wasm` 改用 | 還沒開始 | |
 
 ## 驗收
@@ -342,3 +342,80 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 - 沒補、記進 `docs/test-gaps.md` 的 1 條：子 frame 的 unload 改在呼叫者的 realm 裡跑。搬之前就沒有測試守。從清單拿掉。
 
 **跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`（60 個 binary）。第一次跑在 `browser` 的 `site_per_process::webdriver_places_through_each_frame_around` 失敗（位置對、大小 0×0，「收尾時要回來看的」記的那個），用 `--no-fail-fast` 重跑整個 workspace 沒有失敗。`bench.py calls` 沒有量：這一段的操作只在 frame 增刪時跑。
+
+### 3c-3. 建 realm 的操作在 `dom_api`（2026-12-04，Linux x86_64）
+
+已決定的事項第 24 到 28 條。
+
+- `dom_api` 的 `frame_ops.rs` 多了收 `H: ScriptHost` 的 `create_child`、`open_window`、`swap_remote_to_local`，和 `RealmOrigin`（新 realm 對 engine 自己的檢查來說是誰的：新的 opaque、不共用、和某個 frame 的相同；三個操作都照 sandbox 和 `document.domain` 用同一個規則決定）。
+- `ScriptHost` 多了六個 engine 的步驟（都有預設）：`script_on_stack`、`new_root_realms`、`create_window_realm`、`set_realm_origin`、`realm_made`、`child_view_created`。`window.open` 用到的四個（`new_root_realms`、`create_window_realm`、`set_realm_origin`、`realm_made`）`ScriptFront` 上也有，`FrontHost` 轉過去（第 28 條）。
+- `ScriptHost` 的 `create_child_window`、`open_window` 和 `ScriptFront` 的 `open_window` 拿掉，`frame.rs` 直接呼叫共用的操作。frame 的 hook 只剩送訊息給遠端 window 的 `navigate_remote`、`ask_remote_window`。
+- `dom_js`：`frames.rs` 的 `create_child`、`open_window`、`swap_remote_to_local` 刪掉，換成 `script_on_stack`、`new_root_realms`、`create_realm`、`set_realm_origin`、`realm_made`、`child_view_created`；`listeners.rs` 的 `Host` 六個都實作，`info_front.rs` 的 front 實作 `window.open` 用到的四個。
+- `dom_wasm`：全部用預設（不建子 window，沒有 host 可以問 `window.open`）。
+
+**V8 那幾步的先後，搬之前和之後**（「之後」欄寫 hook 的是只有 engine 做得到的步驟）：
+
+`create_child`：
+
+| 步驟 | 之前 | 之後 |
+| --- | --- | --- |
+| 找 parent 的 frame、local root | 1 | 1 |
+| 有沒有 script 在 stack 上 | 2 | 2（hook `script_on_stack`） |
+| 讀建立者的 cross-origin isolated | 3 | 3 |
+| 建 realm；window 和文件在這裡建出來 | 4 | 4（hook `create_window_realm`） |
+| 算 sandbox、是不是 opaque、parent 有沒有設 `document.domain` | 5 | 5 |
+| 設 realm 的 security token | 6 | 6（hook `set_realm_origin`） |
+| 在樹上建 frame、產生 token | 7 | 7 |
+| DevTools 要的話取 JS stack | 8 | 8（hook `script_stack`） |
+| 告訴 Browser（`child_frame_created`） | 9 | 9 |
+| 告訴 inspector 新 realm（origin 用 parent 文件的） | 10 | 10（hook `realm_made`） |
+| 設文件的初始狀態 | 11 | 11 |
+| token 寫到 frame、記錄進表、local root 標成 changed | 12 | 12 |
+| 告訴 local root 的 layout 多了子 frame 的 view | 13 | 13（hook `child_view_created`） |
+
+`open_window`：
+
+| 步驟 | 之前 | 之後 |
+| --- | --- | --- |
+| 找 opener 的 frame、問 Browser | 1 | 1 |
+| 建 page、root frame、token 寫到 frame | 2 | 2 |
+| 取新的 inspector context group | 3 | 3（hook `new_root_realms`） |
+| local root 的記錄進表，帶著 host 給的 client | 4 | 4 |
+| 讀 opener 的 cross-origin isolated、建 realm | 5 | 5（hook `create_window_realm`） |
+| 算 sandbox、設 security token | 6 | 6（hook `set_realm_origin`） |
+| 進入新 realm：告訴 inspector、web test 時裝 test runner | 7 | 7（hook `realm_made`） |
+| 文件接到 frame、設初始狀態、opener、名字、loader | 8 | 8 |
+| 記錄進表 | 9 | 9 |
+
+`swap_remote_to_local`：
+
+| 步驟 | 之前 | 之後 |
+| --- | --- | --- |
+| 找遠端 frame、owner；owner 不在文件裡就拆掉遠端 frame 結束 | 1 | 1 |
+| 找 parent 的 frame、local root | 2 | 2 |
+| 從遠端 window 取 global proxy | 3 | **5**（hook `create_window_realm` 裡） |
+| 讀複製來的名字 | 3 | 3 |
+| 拆掉遠端 frame | 4 | 4 |
+| 建 realm（用那個 proxy） | 5 | 5（同一個 hook） |
+| 算 sandbox、設 security token | 6 | 6（hook `set_realm_origin`） |
+| 在樹上建 frame | 7 | 7 |
+| 告訴 inspector 新 realm | 8 | 8（hook `realm_made`） |
+| 設文件的初始狀態、填 `about:blank` 的內容、文件接到 frame | 9 | 9 |
+| token 寫到 frame、記錄進表、local root 標成 changed | 10 | 10 |
+| 告訴 layout 多了子 frame 的 view | 11 | 11（hook `child_view_created`） |
+
+和搬之前不同的只有一處：`swap_remote_to_local` 取 global proxy 從拆掉遠端 frame 之前移到之後（第 26 條：握著遠端的 window，拆 frame 不動它的 wrapper）。另外兩件沒有先後意義的小事：realm 的 context 存成 `Global`、取它的文件，原本在設 token 之後，現在在建 realm 的 hook 裡；inspector 的 context group 原本在最前面查好，現在在 `realm_made` 裡查（中間沒有會換掉它的事）。
+
+**看到、沒動的**：`open_window` 告訴 inspector 新 realm 時，origin 讀的是新文件自己的，那時文件還沒設成跟 opener 同 origin。搬之前就是這樣，行為照舊；是不是該報 opener 的還沒查。
+
+**新的測試**（`dom_api` 的 `frame_ops`，七個；測試的 host 的 `create_window_realm` 只建文件和 window，並記下 hook 被呼叫的順序，frame 的 host 被告知有新子 frame 也記在同一串裡）：子 frame 照上表的順序建、Browser 在 inspector 之前被告知、文件的初始狀態和記錄；script 建的帶 stack（DevTools 要才帶）、sandbox 和 parent 的 `document.domain` 決定 realm 是誰的、告訴 Browser 的是 iframe 自己的 sandbox 而文件的是兩者合起來；沒有 frame 顯示的文件裡的 iframe 不建、放進文件的 iframe 經過 `update_elements` 建出來並填好；`window.open` 被擋或開在別處時什麼都不建、開在這裡時照上表的順序建出同一個 group 的 page 和 local root；opener 的 sandbox 要會傳給它開的 window 才套用；proxy 換回 frame 照上表的順序、名字和 token、文件填好並顯示；iframe 不在文件裡的 proxy 只拆掉。
+
+**mutation test 之後改的**：
+
+- 刪掉多餘的判斷：三個操作設文件的 origin agent cluster 時的 `opaque ||`（`dom` 的 `document_origin_agent_cluster` 對 opaque 的文件本來就回 true），和 `create_child`、`swap_remote_to_local` 設 origin source 前的 `if !opaque`（`dom` 的 `origin_document` 碰到 opaque 的文件就停，不讀它的 source；`open_window` 原本就沒有這個判斷，現在三個一樣）。
+- 補的測試：`dom_api` 的 `a_proxy_swapped_for_a_child_hands_its_window_on` 多查 parent 文件的 sandbox 也算進去、文件的 origin 是 parent 的而不是它網址的；`dom_js` 的 `window_open::a_window_opened_has_an_inspector_group_of_its_own`（每個開出來的 window 有自己的 context group、子 frame 的 realm 也報給 inspector、沒指定 realm 的命令在它自己的 realm 跑）和 `window_open::a_window_openeds_realm_sees_its_openers_script_on_the_stack`（從成員呼叫那條路進來的 `window.open` 也設了 security token：opener 的 script 在新 window 裡建的 iframe 算 script 建的；token 不同時 V8 不給看別的 realm 的 stack）。
+- 等價的一條記在 `docs/test-gaps.md`：opaque 的 realm 給新的 token 和用 V8 預設的 token 沒有差別。
+
+**mutation test**（`mutations-stage3c3.toml`，82 條；跑 `dom_api`、`dom_js`、`dom_wasm` 的測試，`dom_api` 的 mutant 先只跑 `dom_api` 的測試）：全部抓到。第一輪 87 條漏掉 12 條（上面三項處理掉），另一條是 mutant 自己編不過，改寫了。上面的刪改之後只重跑定義變了的和之前沒抓到的 13 條，其餘 69 條是刪改之前抓到的。
+
+**跑過的**：`cargo test --workspace`（60 組全過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項。

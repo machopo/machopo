@@ -225,7 +225,7 @@ pub enum FrameRequest {
 /// to prepare, since the last time (`Cx::take_element_changes`), in order:
 /// a script runs after the iframes before it in tree order got their
 /// browsing contexts. A host with no frames
-/// (`ScriptHost::create_child_window` makes none) gives no iframe one.
+/// (`ScriptHost::create_window_realm` makes none) gives no iframe one.
 pub fn update_elements<H: ScriptHost>(host: &mut H) {
     // The blob URLs registered and revoked, before the loads the iframes'
     // and scripts' steps may start of them.
@@ -426,7 +426,7 @@ fn create_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) -> Option
         // to go, and its frames with it.
         (!cx.is_discarded(document) && !cx.unloading(document)).then(|| cx.root(owner))
     })?;
-    let document = host.create_child_window(&owner)?;
+    let document = crate::frame_ops::create_child(host, &owner)?;
     host.mutate(|cx| {
         let document = document.get(cx.gc);
         fill_initial_about_blank(cx, document);
@@ -840,7 +840,8 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     if !host.mutate(|cx| may_open_window(cx, opener.get(cx.gc), target)) {
         return None;
     }
-    let opened = host.open_window(
+    let opened = crate::frame_ops::open_window(
+        host,
         opener,
         &WindowOpen {
             url: url.as_ref().map_or("", url::Url::as_str),

@@ -419,6 +419,378 @@ pub fn swap_local_to_remote<H: ScriptHost>(
     Some(frame_id)
 }
 
+/// Whose a new realm is, to the engine's own checks between realms
+/// (`ScriptHost::set_realm_origin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealmOrigin {
+    /// A new opaque origin's.
+    Opaque,
+    /// No other realm's by the engine's own check: its origin's document
+    /// has set `document.domain`, so each access is checked by origin.
+    Unshared,
+    /// The origin `frame`'s realm is of.
+    SameAs(FrameId),
+}
+
+impl RealmOrigin {
+    /// A new document's that takes its origin from `source`'s frame's:
+    /// `opaque` if it is sandboxed into one of its own, and not shared
+    /// if `source`'s has set `document.domain`.
+    fn inherited(opaque: bool, source_has_domain: bool, source: FrameId) -> Self {
+        if opaque {
+            Self::Opaque
+        } else if source_has_domain {
+            Self::Unshared
+        } else {
+            Self::SameAs(source)
+        }
+    }
+}
+
+/// HTML's "create a new child navigable" for `owner`: a realm whose global
+/// is a window of a new HTML document at `about:blank`, the child of the
+/// frame showing `owner`'s document; the host told. None if no frame shows
+/// that document, or the engine makes no realm.
+pub fn create_child<H: ScriptHost>(host: &mut H, owner: &NodeRoot) -> Option<NodeRoot> {
+    let (parent, local_root) = host.with_frames(|frames, dom| {
+        let document = dom.read(|cx| cx.node_id(cx.document_of(owner.get(cx.gc))));
+        let parent = frames.of_document(dom, document)?.id;
+        let local_root = frames.local_root_of(dom, parent)?;
+        frames.local_root_data(local_root)?;
+        Some((parent, local_root))
+    })?;
+    // Script on the stack made it, not the parser (Blink's
+    // `is_created_by_script`), before any of its own realm's.
+    let created_by_script = host.script_on_stack();
+    // Its initial `about:blank`'s realm has its creator's capability.
+    let cross_origin_isolated = host.with_frames(|_, dom| {
+        dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
+    });
+    let (realm, document) = host.create_window_realm(cross_origin_isolated, None)?;
+    // Sandboxed by its iframe's flags and its parent's document's, its
+    // initial `about:blank` too (the browser adds the parent's to what it
+    // is told: the iframe's alone).
+    let (own_sandbox, sandbox, parent_has_domain) = host.with_frames(|_, dom| {
+        dom.read(|cx| {
+            let owner = owner.get(cx.gc);
+            let parent = cx.document_of(owner);
+            let own = crate::iframe_sandbox(cx, owner);
+            (
+                own,
+                own | crate::document_sandbox(cx, parent),
+                cx.has_document_domain(parent),
+            )
+        })
+    });
+    let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
+    // Its initial `about:blank`'s origin, its parent's; a new opaque one
+    // sandboxed so.
+    host.set_realm_origin(
+        &realm,
+        RealmOrigin::inherited(opaque, parent_has_domain, parent),
+    );
+    // Its frame, the last child of its iframe's document's: its number is
+    // what its records here go by.
+    let id = host.with_frames(|_, dom| {
+        dom.mutate(|cx| FrameId(cx.frame_id(cx.create_child_frame(owner.get(cx.gc)))))
+    });
+    let token = crate::new_frame_token();
+    let devtools_token = crate::DevToolsFrameToken(token.0);
+    // The browser's frame tree and DevTools have it at once, before its
+    // realm (Blink's `LocalFrame` constructor tells `frameAttached`
+    // before the frame's context is made), with the stack of the script
+    // that made it if DevTools wants it (taken now, as Blink's
+    // `FrameAttachedToParent` takes its own).
+    let stack = host
+        .with_frames(|_, dom| dom.frame_stacks_wanted())
+        .then(|| host.script_stack())
+        .flatten();
+    let parent_document = host.with_frames(|frames, dom| {
+        // Its name, its iframe's now (HTML gives the attribute to the
+        // navigable as it is made alone).
+        let (name, parent_document) = dom.read(|cx| {
+            let owner = owner.get(cx.gc);
+            (iframe_name(cx, owner), cx.root(cx.document_of(owner)))
+        });
+        let parent_token = frames.token(dom, parent);
+        let parent_devtools = frames.devtools_token(dom, parent);
+        if let (Some(parent_token), Some(parent_devtools)) = (parent_token, parent_devtools)
+            && let Some(client) = frames
+                .local_root_data_mut(local_root)
+                .and_then(|data| data.client.as_mut())
+        {
+            client.child_frame_created(
+                &crate::ChildFrameMade {
+                    parent: parent_token,
+                    parent_devtools,
+                    frame: token,
+                    name: &name,
+                    created_by_script,
+                    stack: stack.as_deref(),
+                    sandbox: own_sandbox,
+                },
+                dom,
+            );
+        }
+        parent_document
+    });
+    // The inspector hears of it, of its parent's origin, in its local
+    // root's group.
+    host.realm_made(&realm, local_root, false, devtools_token, &parent_document);
+    host.with_frames(|frames, dom| {
+        // Its page (whose focus and visibility are its window's) is its
+        // parent's.
+        dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let owner = owner.get(cx.gc);
+            let window = cx.window_of(doc).expect("a realm's window");
+            let parent_doc = cx.document_of(owner);
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
+            // Its browsing context's name: its iframe's `name` attribute
+            // as made.
+            cx.set_window_name(window, iframe_name(cx, owner));
+        });
+        dom.read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));
+        if let Some(data) = frames.local_root_data_mut(local_root) {
+            data.changed = true;
+        }
+    });
+    host.child_view_created(local_root, id, owner, &document);
+    Some(document)
+}
+
+/// `owner`'s (an iframe's) `name` attribute, empty with none.
+fn iframe_name<'gc>(cx: &dom::Cx<'_, 'gc>, owner: elise::Gc<'gc, dom::Node>) -> String {
+    cx.attribute_value_by_id(owner, dom::names::local::NAME)
+        .map(|name| name.borrow().to_string())
+        .unwrap_or_default()
+}
+
+/// HTML's window open steps' new top-level traversable, which script of
+/// `opener` (a document) asked for (`window.open` with a target no window
+/// has): its local root's host asks the browser
+/// (`FrameClient::create_new_window`, Blink's `CreateNewWindow`), and a
+/// window that opened in this renderer becomes a new page and local root
+/// at once, its initial `about:blank` (which the caller fills) of
+/// `opener`'s origin (opaque if `opener`'s propagated sandbox says so), its
+/// opener `opener`'s window, and the loader its host registered for it its
+/// document's. Blocked where no host is to ask.
+///
+/// # Panics
+///
+/// If the host opened it here and the engine makes no local root's realm:
+/// an engine whose frames have such a host does.
+pub fn open_window<H: ScriptHost>(
+    host: &mut H,
+    opener: &NodeRoot,
+    asked: &crate::WindowOpen<'_>,
+) -> crate::OpenedWindow {
+    let made = host.with_frames(|frames, dom| {
+        let opener_id = dom.read(|cx| cx.node_id(opener.get(cx.gc)));
+        let frame = frames.of_document(dom, opener_id)?.id;
+        let local_root = frames.local_root_of(dom, frame)?;
+        let token = frames.token(dom, frame)?;
+        let client = frames.local_root_data_mut(local_root)?.client.as_mut()?;
+        let made = client.create_new_window(&crate::NewWindowAsked {
+            opener: token,
+            url: asked.url,
+            name: asked.name,
+            user_gesture: asked.user_gesture,
+            noopener: asked.noopener,
+        });
+        Some((frame, made))
+    });
+    let (opener_frame, page) = match made {
+        None | Some((_, crate::NewWindow::Blocked)) => return crate::OpenedWindow::Blocked,
+        Some((_, crate::NewWindow::Ignored)) => return crate::OpenedWindow::Ignored,
+        Some((frame, crate::NewWindow::Opened(page))) => (frame, page),
+    };
+    let crate::OpenedPage {
+        local_token,
+        devtools_token,
+        frame_client,
+        load_sink,
+        storage_host,
+        initial_loader,
+        focused,
+        hidden,
+    } = *page;
+    let root = host.with_frames(|frames, dom| {
+        // Of its opener's browsing context group (Blink's
+        // `Page::RelatedPages`).
+        let opener_page = frames.page_of(dom, opener_frame);
+        let page_id = dom.mutate(|cx| {
+            let related = opener_page.and_then(|page| cx.page(page.0));
+            crate::PageId(cx.page_id(cx.create_page(related, focused, hidden)))
+        });
+        let root = dom.mutate(|cx| frame_tree::new_root_frame(cx, page_id));
+        dom.read(|cx| frame_tree::set_tokens(cx, root, local_token.0, devtools_token));
+        root
+    });
+    let root_realms = host
+        .new_root_realms()
+        .expect("an engine whose frames have a host makes a local root's realm");
+    host.with_frames(|frames, _| {
+        frames.create_local_root(root, root_realms);
+        if let Some(data) = frames.local_root_data_mut(root) {
+            data.client = Some(frame_client);
+            data.load_sink = Some(load_sink);
+            data.storage_host = Some(storage_host);
+        }
+    });
+    // Its initial `about:blank`'s realm has its opener's capability.
+    let cross_origin_isolated = host.with_frames(|_, dom| {
+        dom.read(|cx| crate::document_cross_origin_isolated(cx, opener.get(cx.gc)))
+    });
+    let (realm, document) = host
+        .create_window_realm(cross_origin_isolated, None)
+        .expect("an engine whose frames have a host makes a local root's realm");
+    // Sandboxed as its opener's document is, if that lets its windows be
+    // (the browser works out the same).
+    let (sandbox, opener_has_domain) = host.with_frames(|_, dom| {
+        dom.read(|cx| {
+            let opener = opener.get(cx.gc);
+            let sandbox = crate::document_sandbox(cx, opener);
+            let sandbox = if sandbox
+                .contains(crate::SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS)
+            {
+                sandbox
+            } else {
+                crate::SandboxFlags::NONE
+            };
+            (sandbox, cx.has_document_domain(opener))
+        })
+    });
+    let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
+    // Its opener's document's origin; a new opaque one sandboxed so.
+    host.set_realm_origin(
+        &realm,
+        RealmOrigin::inherited(opaque, opener_has_domain, opener_frame),
+    );
+    host.realm_made(&realm, root, true, devtools_token, &document);
+    host.with_frames(|frames, dom| {
+        dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            if let Some(shown) = cx.frame(root.0) {
+                cx.set_frame_document(shown, doc);
+            }
+            let window = cx.window_of(doc).expect("a realm's window");
+            cx.set_initial_about_blank(doc);
+            let opener_doc = opener.get(cx.gc);
+            cx.set_origin_source(doc, opener_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(opener_doc));
+            cx.set_window_opener(window, cx.window_of(opener_doc).map(Into::into));
+            cx.set_window_name(window, asked.name.to_owned());
+            cx.set_window_opened_by_script(window, true);
+            if let Some(loader) = initial_loader {
+                cx.set_document_loader(
+                    doc,
+                    dom::DocumentLoader {
+                        loader,
+                        navigation: None,
+                    },
+                );
+            }
+        });
+        frames.set(LocalFrame::new(root, realm, document.clone(), true));
+    });
+    crate::OpenedWindow::Opened(document)
+}
+
+/// Swaps a `RemoteFrame` proxy `remote_token` attached to an `<iframe>` in
+/// place back into a fresh local child frame with browser-assigned
+/// `new_local` and `devtools_token` (without reporting `DidCreateChildFrame`
+/// back to the browser), sandboxed by `sandbox` and its parent's
+/// document's, its window the one the proxy was to script. A proxy whose
+/// iframe is out of its document only goes.
+pub fn swap_remote_to_local<H: ScriptHost>(
+    host: &mut H,
+    remote_token: RemoteFrameToken,
+    new_local: LocalFrameToken,
+    devtools_token: crate::DevToolsFrameToken,
+    sandbox: crate::SandboxFlags,
+) -> Option<FrameId> {
+    let (owner, local_root, parent, window, replicated_name) =
+        host.with_frames(|frames, dom| {
+            let existing = frames.remote(dom, remote_token)?;
+            let owner =
+                dom.read(|cx| frame_tree::owner(cx, existing).map(|owner| cx.root(owner)))?;
+            // Held past its frame's going: its global proxy is the new
+            // realm's.
+            let window = frames.remote_window(dom, remote_token)?;
+            let (connected, owner_document) = dom.read(|cx| {
+                let owner = owner.get(cx.gc);
+                (cx.is_connected(owner), cx.node_id(cx.document_of(owner)))
+            });
+            if !connected {
+                let _ = frames.detach_remote(dom, remote_token);
+                return None;
+            }
+            let parent = frames.of_document(dom, owner_document)?.id;
+            let local_root = frames.local_root_of(dom, parent)?;
+            frames.local_root_data(local_root)?;
+            let replicated_name = dom.read(|cx| cx.remote_window_name(window.get(cx.gc)));
+            frames.detach_remote(dom, remote_token)?;
+            Some((owner, local_root, parent, window, replicated_name))
+        })?;
+    // Its initial `about:blank`'s realm has its parent's capability.
+    let cross_origin_isolated = host.with_frames(|_, dom| {
+        dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
+    });
+    let (realm, document) = host.create_window_realm(cross_origin_isolated, Some(&window))?;
+    let (sandbox, parent_has_domain, parent_document) = host.with_frames(|_, dom| {
+        dom.read(|cx| {
+            let parent = cx.document_of(owner.get(cx.gc));
+            (
+                sandbox | crate::document_sandbox(cx, parent),
+                cx.has_document_domain(parent),
+                cx.root(parent),
+            )
+        })
+    });
+    let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
+    host.set_realm_origin(
+        &realm,
+        RealmOrigin::inherited(opaque, parent_has_domain, parent),
+    );
+    let id = host.with_frames(|_, dom| {
+        dom.mutate(|cx| FrameId(cx.frame_id(cx.create_child_frame(owner.get(cx.gc)))))
+    });
+    host.realm_made(&realm, local_root, false, devtools_token, &parent_document);
+    host.with_frames(|frames, dom| {
+        dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let window = cx.window_of(doc).expect("a realm's window");
+            let parent_doc = cx.document_of(owner.get(cx.gc));
+            cx.set_initial_about_blank(doc);
+            // One sandboxed into an origin of its own has no other's,
+            // whatever its source.
+            cx.set_origin_source(doc, parent_doc);
+            crate::set_document_sandbox(cx, doc, sandbox);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
+            cx.set_window_name(window, replicated_name);
+            crate::fill_initial_about_blank(cx, doc);
+            if let Some(shown) = cx.frame(id.0) {
+                cx.set_frame_document(shown, doc);
+            }
+        });
+        dom.read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
+        frames.set(LocalFrame::new(id, realm, document.clone(), true));
+        if let Some(data) = frames.local_root_data_mut(local_root) {
+            data.changed = true;
+        }
+    });
+    host.child_view_created(local_root, id, &owner, &document);
+    Some(id)
+}
+
 /// A window of this engine, rooted: one of a frame here, or a proxy's.
 pub enum WindowRoot {
     Local(NodeRoot),

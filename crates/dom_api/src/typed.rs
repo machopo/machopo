@@ -425,6 +425,42 @@ pub trait ScriptFront: Front {
         None
     }
 
+    /// `ScriptHost::new_root_realms`.
+    fn new_root_realms(&mut self) -> Option<<Self::Engine as crate::FrameEngine>::Root> {
+        None
+    }
+
+    /// `ScriptHost::create_window_realm`.
+    fn create_window_realm(
+        &mut self,
+        cross_origin_isolated: bool,
+        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, NodeRoot)> {
+        let _ = (cross_origin_isolated, proxy_of);
+        None
+    }
+
+    /// `ScriptHost::set_realm_origin`.
+    fn set_realm_origin(
+        &mut self,
+        realm: &<Self::Engine as crate::FrameEngine>::Frame,
+        origin: crate::RealmOrigin,
+    ) {
+        let _ = (realm, origin);
+    }
+
+    /// `ScriptHost::realm_made`.
+    fn realm_made(
+        &mut self,
+        realm: &<Self::Engine as crate::FrameEngine>::Frame,
+        local_root: crate::FrameId,
+        is_local_root: bool,
+        devtools: crate::DevToolsFrameToken,
+        origin_of: &NodeRoot,
+    ) {
+        let _ = (realm, local_root, is_local_root, devtools, origin_of);
+    }
+
     /// What `define` read off its constructor that the engine keeps: the
     /// lifecycle callbacks, handed from the reading to the storing
     /// (`read_custom_element_constructor`,
@@ -575,17 +611,6 @@ pub trait ScriptFront: Front {
     ) -> Vec<Persistent<dom::RemoteWindow>> {
         let _ = document;
         Vec::new()
-    }
-
-    /// `ScriptHost::open_window`, for `window.open`: blocked by a front
-    /// end with no pages.
-    fn open_window(
-        &mut self,
-        opener: &NodeRoot,
-        asked: &crate::frame::WindowOpen<'_>,
-    ) -> crate::frame::OpenedWindow {
-        let _ = (opener, asked);
-        crate::frame::OpenedWindow::Blocked
     }
 
     /// `ScriptHost::open_storage_area`, for `localStorage` and
@@ -2046,6 +2071,76 @@ pub trait ScriptHost {
         None
     }
 
+    /// Whether script is running now: what is made now, script made
+    /// (Blink's `is_created_by_script`). False by default: an engine that
+    /// cannot tell, or none running.
+    fn script_on_stack(&mut self) -> bool {
+        false
+    }
+
+    /// What the engine keeps of its own with a new local root (its
+    /// inspector's group for its realms). None by default: an engine whose
+    /// pages open no others.
+    fn new_root_realms(&mut self) -> Option<<Self::Engine as crate::FrameEngine>::Root> {
+        None
+    }
+
+    /// A new realm whose global is a window of a new, empty HTML document
+    /// at `about:blank`, with the cross-origin isolated capability or not:
+    /// the engine's own of the frame's record to be, and the document. Its
+    /// global proxy is that of `proxy_of`, a remote window whose frame it
+    /// takes the place of (held from before its frame went), so that the
+    /// window script holds stays the same object as its document comes
+    /// back to this process. None by default: an engine that makes no
+    /// window but its first.
+    fn create_window_realm(
+        &mut self,
+        cross_origin_isolated: bool,
+        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot)> {
+        let _ = (cross_origin_isolated, proxy_of);
+        None
+    }
+
+    /// `realm`, just made, is of `origin` to the engine's own checks
+    /// between realms. Nothing by default: an engine with none.
+    fn set_realm_origin(
+        &mut self,
+        realm: &<Self::Engine as crate::FrameEngine>::Frame,
+        origin: crate::RealmOrigin,
+    ) {
+        let _ = (realm, origin);
+    }
+
+    /// `realm` is made for the frame DevTools knows by `devtools`, under
+    /// `local_root` (itself, if `is_local_root`), its origin that of
+    /// `origin_of`'s document: the inspector told, and a local root's
+    /// given what its engine gives one. Nothing by default.
+    fn realm_made(
+        &mut self,
+        realm: &<Self::Engine as crate::FrameEngine>::Frame,
+        local_root: crate::FrameId,
+        is_local_root: bool,
+        devtools: crate::DevToolsFrameToken,
+        origin_of: &dom::NodeRoot,
+    ) {
+        let _ = (realm, local_root, is_local_root, devtools, origin_of);
+    }
+
+    /// Child frame `frame`, of `owner`'s iframe, shows `document` under
+    /// `local_root`: its local root's layout has a view of it at once,
+    /// for what script reads of it next. Nothing by default: a host with
+    /// no child frame's view.
+    fn child_view_created(
+        &mut self,
+        local_root: crate::FrameId,
+        frame: crate::FrameId,
+        owner: &dom::NodeRoot,
+        document: &dom::NodeRoot,
+    ) {
+        let _ = (local_root, frame, owner, document);
+    }
+
     /// A value of the engine's the host stores in the DOM's JS edges (an
     /// exception thrown, a promise rejected), as it holds it.
     type Value;
@@ -2177,33 +2272,6 @@ pub trait ScriptHost {
     ) -> Vec<Persistent<dom::RemoteWindow>> {
         let _ = document;
         Vec::new()
-    }
-
-    /// HTML's window open steps' new top-level traversable, which script
-    /// of `opener` (a document) asks for (`window.open` with a target no
-    /// window has): the host asks its browser (Blink's `CreateNewWindow`)
-    /// and, if it opened here, makes a page and local root whose main
-    /// frame's realm's global is a window of a new, empty HTML document
-    /// (its initial `about:blank`, of `opener`'s origin, which the caller
-    /// fills), its opener `opener`'s window. Blocked for a host with no
-    /// pages (by default).
-    fn open_window(
-        &mut self,
-        opener: &dom::NodeRoot,
-        asked: &crate::frame::WindowOpen<'_>,
-    ) -> crate::frame::OpenedWindow {
-        let _ = (opener, asked);
-        crate::frame::OpenedWindow::Blocked
-    }
-
-    /// HTML's "create a new child navigable" for iframe `owner`: a new
-    /// browsing context, the child of the one `owner`'s document is shown
-    /// in, whose realm's global is a window of a new, empty HTML document
-    /// (its initial `about:blank`, which the caller fills): the document.
-    /// None for a host with no frames (by default).
-    fn create_child_window(&mut self, owner: &dom::NodeRoot) -> Option<dom::NodeRoot> {
-        let _ = owner;
-        None
     }
 
     /// `url` stands for `data` (a blob URL `document`'s realm made, or with
@@ -2599,6 +2667,38 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         self.0.script_stack()
     }
 
+    fn new_root_realms(&mut self) -> Option<<Self::Engine as crate::FrameEngine>::Root> {
+        self.0.new_root_realms()
+    }
+
+    fn create_window_realm(
+        &mut self,
+        cross_origin_isolated: bool,
+        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, NodeRoot)> {
+        self.0.create_window_realm(cross_origin_isolated, proxy_of)
+    }
+
+    fn set_realm_origin(
+        &mut self,
+        realm: &<Self::Engine as crate::FrameEngine>::Frame,
+        origin: crate::RealmOrigin,
+    ) {
+        self.0.set_realm_origin(realm, origin);
+    }
+
+    fn realm_made(
+        &mut self,
+        realm: &<Self::Engine as crate::FrameEngine>::Frame,
+        local_root: crate::FrameId,
+        is_local_root: bool,
+        devtools: crate::DevToolsFrameToken,
+        origin_of: &NodeRoot,
+    ) {
+        self.0
+            .realm_made(realm, local_root, is_local_root, devtools, origin_of);
+    }
+
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         self.0.read(|cx, _| f(cx))
     }
@@ -2707,14 +2807,6 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         kind: dom::StorageKind,
     ) -> Option<protocol::renderer::OpenedStorageArea> {
         self.0.open_storage_area(document, kind)
-    }
-
-    fn open_window(
-        &mut self,
-        opener: &NodeRoot,
-        asked: &crate::frame::WindowOpen<'_>,
-    ) -> crate::frame::OpenedWindow {
-        self.0.open_window(opener, asked)
     }
 
     fn related_top_documents(&mut self, document: &NodeRoot) -> Vec<NodeRoot> {
