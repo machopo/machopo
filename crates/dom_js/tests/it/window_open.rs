@@ -1570,3 +1570,21 @@ fn a_window_openeds_realm_sees_its_openers_script_on_the_stack() {
     );
     assert_eq!(*client.by_script.borrow(), [true]);
 }
+
+/// A local root the browser says script opened: its window's, which
+/// script may close then.
+#[test]
+fn a_local_root_the_browser_says_script_opened_has_a_window_script_opened() {
+    let url = "https://example.test/";
+    let (mut engine, root, _, _) = setup(url, OpenMode::Allow);
+    let opened = |engine: &mut V8Engine| {
+        let document = engine.local_root_document(root).unwrap();
+        engine.dom_mut().read(|cx| {
+            cx.window_of(document.get(cx.gc))
+                .is_some_and(|window| cx.window_opened_by_script(window))
+        })
+    };
+    assert!(!opened(&mut engine));
+    engine.set_opened_by_script(root);
+    assert!(opened(&mut engine));
+}

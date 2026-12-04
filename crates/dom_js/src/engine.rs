@@ -599,19 +599,8 @@ impl ScriptEngine for V8Engine {
         remote: dom_api::RemoteFrameToken,
         replication: dom_api::FrameReplicationState,
     ) -> bool {
-        let state = self.state();
-        let name = replication.name.clone();
-        let origin = dom_api::replicated_origin(&replication);
-        let State { frames, dom, .. } = &mut *state;
-        let Some(window) = frames.update_replication_state(dom, remote, &replication) else {
-            return false;
-        };
-        // Its name is what its parent's window finds it by.
-        state.dom.mutate(|cx| {
-            cx.set_remote_window_name(window.get(cx.gc), name);
-            cx.set_remote_window_origin(window.get(cx.gc), origin);
-        });
-        true
+        let State { frames, dom, .. } = self.state();
+        frames.update_replication_state(dom, remote, &replication)
     }
 
     fn child_frame_crashed(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
@@ -871,18 +860,8 @@ impl ScriptEngine for V8Engine {
     }
 
     fn set_opened_by_script(&mut self, root: FrameId) {
-        let state = self.state();
-        if let Some(data) = state.frames.local_root_data_mut(root) {
-            data.opened_by_script = true;
-        }
-        // One whose document has committed: its window's.
-        if let Some(document) = state.frames.get(root).map(|frame| frame.document.clone()) {
-            state.dom.mutate(|cx| {
-                if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                    cx.set_window_opened_by_script(window, true);
-                }
-            });
-        }
+        let State { frames, dom, .. } = self.state();
+        frames.set_opened_by_script(dom, root);
     }
 
     fn set_remote_page_state(
@@ -891,16 +870,8 @@ impl ScriptEngine for V8Engine {
         opened_by_script: bool,
         history_length: u32,
     ) {
-        let state = self.state();
-        if let Some(window) = state.frames.remote_window(&state.dom, remote) {
-            state.dom.mutate(|cx| {
-                cx.set_remote_window_page_state(
-                    window.get(cx.gc),
-                    opened_by_script,
-                    history_length,
-                );
-            });
-        }
+        let State { frames, dom, .. } = self.state();
+        frames.set_remote_page_state(dom, remote, opened_by_script, history_length);
     }
 
     fn has_local_root(&mut self, root: FrameId) -> bool {
@@ -990,12 +961,7 @@ impl ScriptEngine for V8Engine {
     }
 
     fn frame_parent(&mut self, frame: FrameId) -> Option<(FrameId, NodeRoot)> {
-        self.state().dom.read(|cx| {
-            Some((
-                dom_api::frame_tree::local_parent(cx, frame)?,
-                cx.root(dom_api::frame_tree::owner(cx, frame)?),
-            ))
-        })
+        dom_api::frame_tree::local_parent_and_owner(&self.state().dom, frame)
     }
 
     fn child_frames(&mut self, frame: FrameId) -> Vec<FrameId> {
@@ -2294,10 +2260,7 @@ impl ScriptEngine for V8Engine {
     }
 
     fn local_root_take_frames_changed(&mut self, root: FrameId) -> bool {
-        self.state()
-            .frames
-            .local_root_data_mut(root)
-            .is_some_and(|data| std::mem::take(&mut data.changed))
+        self.state().frames.take_changed(root)
     }
 
     fn local_root_set_frame_client(
@@ -2305,9 +2268,7 @@ impl ScriptEngine for V8Engine {
         root: FrameId,
         client: Box<dyn dom_api::FrameClient>,
     ) {
-        if let Some(data) = self.state().frames.local_root_data_mut(root) {
-            data.client = Some(client);
-        }
+        self.state().frames.set_client(root, client);
     }
 
     fn local_root_send_image_fetches(&mut self, root: FrameId) {
@@ -2360,26 +2321,12 @@ impl ScriptEngine for V8Engine {
     }
 
     fn local_root_document(&mut self, root: FrameId) -> Option<NodeRoot> {
-        self.state()
-            .frames
-            .get(root)
-            .map(|frame| frame.document.clone())
+        self.state().frames.document(root)
     }
 
     fn set_frame_name(&mut self, frame: FrameId, name: &str) {
-        let Some(document) = self
-            .state()
-            .frames
-            .get(frame)
-            .map(|frame| frame.document.clone())
-        else {
-            return;
-        };
-        self.state().dom.mutate(|cx| {
-            if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                cx.set_window_name(window, name.to_owned());
-            }
-        });
+        let State { frames, dom, .. } = self.state();
+        frames.set_frame_name(dom, frame, name);
     }
 
     fn set_idle(&mut self, idle: bool) {

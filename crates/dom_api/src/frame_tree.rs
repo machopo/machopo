@@ -17,6 +17,12 @@ pub fn owner<'gc>(cx: &Cx<'_, 'gc>, frame: FrameId) -> Option<NodeRef<'gc>> {
     cx.frame_owner_element(cx.frame(frame.0)?)
 }
 
+/// `frame`'s parent and its `<iframe>` there, if its parent is a frame of
+/// this process.
+pub fn local_parent_and_owner(dom: &dom::Dom, frame: FrameId) -> Option<(FrameId, dom::NodeRoot)> {
+    dom.read(|cx| Some((local_parent(cx, frame)?, cx.root(owner(cx, frame)?))))
+}
+
 /// `frame`'s child frames of this process, in the order they were made.
 pub fn local_children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
     let Some(frame) = cx.frame(frame.0) else {

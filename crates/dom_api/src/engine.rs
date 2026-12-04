@@ -975,22 +975,18 @@ pub trait ScriptEngine: ParserHost {
     /// local root. `replaces` is the frame's proxy in this engine, which the
     /// local root takes the place of as its first document commits (its
     /// place among its parent's children, and its window's global proxy).
-    /// Defaults to a no-op for engines that only host main frames.
     fn configure_local_root(
         &mut self,
-        _root: crate::FrameId,
-        _is_main_frame: bool,
-        _parent: Option<crate::RemoteFrameToken>,
-        _replication: crate::FrameReplicationState,
-        _replaces: Option<crate::RemoteFrameToken>,
-    ) {
-    }
+        root: crate::FrameId,
+        is_main_frame: bool,
+        parent: Option<crate::RemoteFrameToken>,
+        replication: crate::FrameReplicationState,
+        replaces: Option<crate::RemoteFrameToken>,
+    );
 
     /// Whether local root `root` represents the tab's top-level main frame
     /// (as opposed to an out-of-process subframe local root).
-    fn is_main_frame_root(&mut self, _root: crate::FrameId) -> bool {
-        true
-    }
+    fn is_main_frame_root(&mut self, root: crate::FrameId) -> bool;
 
     /// Creates a `RemoteFrame` proxy for an ancestor or sibling frame hosted
     /// in another renderer process (Blink's `WebRemoteFrame::Create*`).
@@ -1027,25 +1023,19 @@ pub trait ScriptEngine: ParserHost {
     /// Deletes the `RemoteFrame` proxy `remote` (clearing any owner element's
     /// remote flag without reporting `DidDetachFrame`). Returns whether `remote`
     /// existed.
-    fn delete_remote_frame(&mut self, _remote: crate::RemoteFrameToken) -> bool {
-        false
-    }
+    fn delete_remote_frame(&mut self, remote: crate::RemoteFrameToken) -> bool;
 
     /// Updates replicated state (`name`, `origin`, `sandbox`) on `remote` and
     /// clears its crashed marker. Returns whether `remote` existed.
     fn update_replication_state(
         &mut self,
-        _remote: crate::RemoteFrameToken,
-        _replication: crate::FrameReplicationState,
-    ) -> bool {
-        false
-    }
+        remote: crate::RemoteFrameToken,
+        replication: crate::FrameReplicationState,
+    ) -> bool;
 
     /// Marks `remote` as crashed (clearing its embedded surface) so the owner
     /// iframe knows its child process died. Returns whether `remote` existed.
-    fn child_frame_crashed(&mut self, _remote: crate::RemoteFrameToken) -> bool {
-        false
-    }
+    fn child_frame_crashed(&mut self, remote: crate::RemoteFrameToken) -> bool;
 
     /// A message from a window of another process (`source`, the proxy
     /// here of its frame; none if that is no more) of `source_origin`, for
@@ -1089,28 +1079,20 @@ pub trait ScriptEngine: ParserHost {
     /// whether `remote` existed.
     fn set_remote_frame_surface(
         &mut self,
-        _remote: crate::RemoteFrameToken,
-        _surface_id: Option<protocol::viz::SurfaceId>,
-    ) -> bool {
-        false
-    }
+        remote: crate::RemoteFrameToken,
+        surface_id: Option<protocol::viz::SurfaceId>,
+    ) -> bool;
 
     /// Attached `RemoteFrame` proxies owned by `<iframe>` elements inside local
     /// root `root`.
-    fn remote_frames_of_local_root(&mut self, _root: crate::FrameId) -> Vec<RemoteFrameAttachment> {
-        Vec::new()
-    }
+    fn remote_frames_of_local_root(&mut self, root: crate::FrameId) -> Vec<RemoteFrameAttachment>;
 
     /// Returns a snapshot of `remote`, if present in the engine.
-    fn remote_frame_info(&mut self, _remote: crate::RemoteFrameToken) -> Option<RemoteFrameInfo> {
-        None
-    }
+    fn remote_frame_info(&mut self, remote: crate::RemoteFrameToken) -> Option<RemoteFrameInfo>;
 
     /// Returns the `RemoteFrameToken` currently hosted by `<iframe>` `owner`,
     /// if any.
-    fn remote_frame_of_owner(&mut self, _owner: NodeId) -> Option<crate::RemoteFrameToken> {
-        None
-    }
+    fn remote_frame_of_owner(&mut self, owner: NodeId) -> Option<crate::RemoteFrameToken>;
 
     /// Destroys local root `root` and its entire child frame subtree:
     /// discards their documents, clears the local root's inspector context
@@ -1146,25 +1128,24 @@ pub trait ScriptEngine: ParserHost {
     /// Script opened local root `root`'s page, as the browser tells of a
     /// main frame whose document came to this process (Blink's
     /// `Page::SetOpenedByDOM`): its window is one script may close.
-    fn set_opened_by_script(&mut self, _root: crate::FrameId) {}
+    fn set_opened_by_script(&mut self, root: crate::FrameId);
 
     /// Of the page whose main frame is proxy `remote`: whether script
     /// opened it, and its session history's length, as the browser tells
     /// (what a remote window's `close()` decides by).
     fn set_remote_page_state(
         &mut self,
-        _remote: crate::RemoteFrameToken,
-        _opened_by_script: bool,
-        _history_length: u32,
-    ) {
-    }
+        remote: crate::RemoteFrameToken,
+        opened_by_script: bool,
+        history_length: u32,
+    );
 
     /// The frame that opened `frame`'s browsing context is `opener` now, as
     /// the browser tells (Blink's `Frame::SetOpener`; none: it has none, or
     /// was disowned), both named as this engine knows them: a local root
     /// (its window's `opener` once its first document commits, or at once
     /// if one has) or a proxy.
-    fn set_frame_opener(&mut self, _frame: crate::FrameToken, _opener: Option<crate::FrameToken>) {}
+    fn set_frame_opener(&mut self, frame: crate::FrameToken, opener: Option<crate::FrameToken>);
 
     /// Whether `root` is a currently live local root in this engine.
     fn has_local_root(&mut self, root: crate::FrameId) -> bool;
@@ -1206,39 +1187,24 @@ pub trait ScriptEngine: ParserHost {
 
     /// Frame `frame`'s instance token (local root or child frame), which the
     /// browser names it by; none for one the engine doesn't have.
-    fn frame_token(&mut self, _frame: crate::FrameId) -> Option<crate::LocalFrameToken> {
-        None
-    }
+    fn frame_token(&mut self, frame: crate::FrameId) -> Option<crate::LocalFrameToken>;
 
     /// Frame `frame`'s stable DevTools token (local root or child frame).
-    fn frame_devtools_token(
-        &mut self,
-        _frame: crate::FrameId,
-    ) -> Option<crate::DevToolsFrameToken> {
-        None
-    }
+    fn frame_devtools_token(&mut self, frame: crate::FrameId) -> Option<crate::DevToolsFrameToken>;
 
     /// The frame (local root or child) whose instance token is `token`, if
     /// the engine has it.
-    fn frame_of_token(&mut self, _token: crate::LocalFrameToken) -> Option<crate::FrameId> {
-        None
-    }
+    fn frame_of_token(&mut self, token: crate::LocalFrameToken) -> Option<crate::FrameId>;
 
     /// The frame that shows `document` now, if one does.
-    fn frame_of_document(&mut self, _document: dom::NodeId) -> Option<crate::FrameId> {
-        None
-    }
+    fn frame_of_document(&mut self, document: dom::NodeId) -> Option<crate::FrameId>;
 
     /// Child frame `frame`'s parent and iframe; none for the top-level
     /// frame, or one the engine doesn't have.
-    fn frame_parent(&mut self, _frame: crate::FrameId) -> Option<(crate::FrameId, NodeRoot)> {
-        None
-    }
+    fn frame_parent(&mut self, frame: crate::FrameId) -> Option<(crate::FrameId, NodeRoot)>;
 
     /// The child frames of `frame`, in the order they were made.
-    fn child_frames(&mut self, _frame: crate::FrameId) -> Vec<crate::FrameId> {
-        Vec::new()
-    }
+    fn child_frames(&mut self, frame: crate::FrameId) -> Vec<crate::FrameId>;
 
     /// `frame`'s document's navigation timing is `timing` (the network's
     /// half, which the browser told at the commit; times since its window's
@@ -1866,18 +1832,13 @@ pub trait ScriptEngine: ParserHost {
     }
 
     /// Whether a child frame in local root `root`'s subtree was made or went
-    /// since the last ask. False by default: an engine with no child frames.
-    fn local_root_take_frames_changed(&mut self, root: crate::FrameId) -> bool {
-        let _ = root;
-        false
-    }
+    /// since the last ask.
+    fn local_root_take_frames_changed(&mut self, root: crate::FrameId) -> bool;
 
     /// What the engine tells of local root `root`'s child frames as they are
     /// made and go, and of script's navigations as they are asked
-    /// (`FrameClient`). Nothing by default: an engine with no frames to tell of.
-    fn local_root_set_frame_client(&mut self, root: crate::FrameId, client: Box<dyn FrameClient>) {
-        let _ = (root, client);
-    }
+    /// (`FrameClient`).
+    fn local_root_set_frame_client(&mut self, root: crate::FrameId, client: Box<dyn FrameClient>);
 
     /// What `testRunner.reportHarnessResults` was given since the last
     /// ask, if anything (web tests only).
@@ -1891,17 +1852,12 @@ pub trait ScriptEngine: ParserHost {
     }
 
     /// Local root `root`'s active document now, if one has been created.
-    fn local_root_document(&mut self, root: crate::FrameId) -> Option<NodeRoot> {
-        let _ = root;
-        None
-    }
+    fn local_root_document(&mut self, root: crate::FrameId) -> Option<NodeRoot>;
 
     /// Sets `frame`'s active window's browsing context name (`window.name`)
     /// from the browser's `CommitNavigation.frame_name` (when committing the
     /// first document in a new renderer after a process swap).
-    fn set_frame_name(&mut self, frame: crate::FrameId, name: &str) {
-        let _ = (frame, name);
-    }
+    fn set_frame_name(&mut self, frame: crate::FrameId, name: &str);
 
     /// What starts the dedicated workers its realms make and carries what
     /// goes to them (`new Worker()` throws `NotSupportedError` without

@@ -784,3 +784,126 @@ fn a_local_roots_frame_is_the_doms_until_it_is_destroyed() {
     drop(engine.destroy_local_root(roots[0]));
     assert_eq!(attached(&mut engine), [false, false]);
 }
+
+/// The titles a `FrameClient` was told.
+#[derive(Clone, Default)]
+struct Titles(Rc<RefCell<Vec<String>>>);
+
+impl dom_api::FrameClient for Titles {
+    fn title_changed(&mut self, title: &str) {
+        self.0.borrow_mut().push(title.to_owned());
+    }
+
+    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+
+    fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: dom::NodeId) {}
+
+    fn frame_detached(&mut self, _: dom_api::FrameToken) {}
+
+    fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+        None
+    }
+
+    fn navigate_child(
+        &mut self,
+        _: &dom_api::ChildNavigationAsked<'_>,
+        _: &dom::Dom,
+    ) -> Option<u64> {
+        None
+    }
+}
+
+/// A local root is where the browser says in its page's tree: its page's
+/// main frame, or a frame below one of another process, whose document's
+/// title is no page's.
+#[test]
+fn a_local_root_is_the_main_frame_only_as_the_browser_says() {
+    let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
+    let titles = Titles::default();
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_frame_client(Box::new(titles.clone()));
+    let document = engine
+        .create_window(root, "https://a.test/", Instant::now())
+        .unwrap();
+    let retitle = |engine: &mut WasmEngine, text: &str| {
+        engine.dom_mut().mutate(|cx| {
+            let document = document.get(cx.gc);
+            if let Some(old) = cx.first_child(document) {
+                cx.remove(old);
+            }
+            let html = cx.create_element(document, QualName::html("html"));
+            cx.append_child(document, html).unwrap();
+            let title = cx.create_element(document, QualName::html("title"));
+            cx.append_child(html, title).unwrap();
+            let text = cx.create_text(document, text);
+            cx.append_child(title, text).unwrap();
+        });
+        engine.local_root(root).unwrap().tell_title();
+        std::mem::take(&mut *titles.0.borrow_mut())
+    };
+
+    // Its page's first frame: the main one until the browser says.
+    assert!(engine.is_main_frame_root(root));
+    assert_eq!(retitle(&mut engine, "one"), ["one"]);
+
+    let parent = dom_api::RemoteFrameToken([9; 16]);
+    engine.configure_local_root(
+        root,
+        false,
+        Some(parent),
+        dom_api::FrameReplicationState::default(),
+        None,
+    );
+    assert!(!engine.is_main_frame_root(root));
+    assert!(retitle(&mut engine, "two").is_empty());
+
+    engine.configure_local_root(
+        root,
+        true,
+        None,
+        dom_api::FrameReplicationState::default(),
+        None,
+    );
+    assert!(engine.is_main_frame_root(root));
+    assert_eq!(retitle(&mut engine, "three"), ["three"]);
+}
+
+/// What the browser says of a local root's window is that window's: that
+/// script opened it, its name. The root's document is its window's; it
+/// has no parent here and no child frames.
+#[test]
+fn what_the_browser_tells_of_a_local_root_is_its_windows() {
+    let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
+    assert!(engine.local_root_document(root).is_none());
+    let document = engine
+        .create_window(root, "https://a.test/", Instant::now())
+        .unwrap();
+    let shown = engine.local_root_document(root).unwrap();
+    assert!(
+        engine
+            .dom_mut()
+            .read(|cx| elise::Gc::ptr_eq(shown.get(cx.gc), document.get(cx.gc)))
+    );
+    drop(shown);
+
+    engine.set_opened_by_script(root);
+    engine.set_frame_name(root, "popup");
+    let (by_script, name) = engine.dom_mut().read(|cx| {
+        let window = cx.window_of(document.get(cx.gc)).unwrap();
+        (cx.window_opened_by_script(window), cx.window_name(window))
+    });
+    assert!(by_script);
+    assert_eq!(name, "popup");
+
+    assert!(engine.frame_parent(root).is_none());
+    assert!(engine.child_frames(root).is_empty());
+    assert!(!engine.local_root_take_frames_changed(root));
+}

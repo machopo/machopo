@@ -299,7 +299,7 @@ impl WasmEngine {
     }
 
     fn root_document(&self, frame: FrameId) -> Option<NodeRoot> {
-        self.frames.get(frame).map(|frame| frame.document.clone())
+        self.frames.document(frame)
     }
 
     /// What the browser knows `frame` by, and what DevTools does.
@@ -733,6 +733,121 @@ impl ScriptEngine for WasmEngine {
         self.frames
             .of_document(self.dom.as_ref()?, document)
             .map(|frame| frame.id)
+    }
+
+    fn frame_parent(&mut self, frame: FrameId) -> Option<(FrameId, NodeRoot)> {
+        dom_api::frame_tree::local_parent_and_owner(self.dom(), frame)
+    }
+
+    fn child_frames(&mut self, frame: FrameId) -> Vec<FrameId> {
+        self.dom()
+            .read(|cx| dom_api::frame_tree::local_children(cx, frame))
+    }
+
+    fn configure_local_root(
+        &mut self,
+        root: FrameId,
+        is_main_frame: bool,
+        parent: Option<dom_api::RemoteFrameToken>,
+        replication: dom_api::FrameReplicationState,
+        replaces: Option<dom_api::RemoteFrameToken>,
+    ) {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames
+            .configure_local_root(dom, root, is_main_frame, parent, replication, replaces);
+    }
+
+    fn is_main_frame_root(&mut self, root: FrameId) -> bool {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.is_main_frame(dom, root)
+    }
+
+    fn delete_remote_frame(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.delete_remote_frame(dom, remote)
+    }
+
+    fn update_replication_state(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        replication: dom_api::FrameReplicationState,
+    ) -> bool {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames
+            .update_replication_state(dom, remote, &replication)
+    }
+
+    fn child_frame_crashed(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.mark_remote_crashed(dom, remote)
+    }
+
+    fn set_remote_frame_surface(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        surface_id: Option<dom_api::SurfaceId>,
+    ) -> bool {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.set_remote_surface(dom, remote, surface_id)
+    }
+
+    fn remote_frames_of_local_root(
+        &mut self,
+        root: FrameId,
+    ) -> Vec<dom_api::RemoteFrameAttachment> {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.remote_frames_of_local_root(dom, root)
+    }
+
+    fn remote_frame_info(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+    ) -> Option<dom_api::RemoteFrameInfo> {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.remote_info(dom, remote)
+    }
+
+    fn remote_frame_of_owner(&mut self, owner: NodeId) -> Option<dom_api::RemoteFrameToken> {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.remote_of_owner(dom, owner)
+    }
+
+    fn set_frame_opener(
+        &mut self,
+        frame: dom_api::FrameToken,
+        opener: Option<dom_api::FrameToken>,
+    ) {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.set_frame_opener(dom, frame, opener);
+    }
+
+    fn set_opened_by_script(&mut self, root: FrameId) {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.set_opened_by_script(dom, root);
+    }
+
+    fn set_remote_page_state(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        opened_by_script: bool,
+        history_length: u32,
+    ) {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames
+            .set_remote_page_state(dom, remote, opened_by_script, history_length);
+    }
+
+    fn local_root_take_frames_changed(&mut self, root: FrameId) -> bool {
+        self.frames.take_changed(root)
+    }
+
+    fn local_root_document(&mut self, root: FrameId) -> Option<NodeRoot> {
+        self.frames.document(root)
+    }
+
+    fn set_frame_name(&mut self, frame: FrameId, name: &str) {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.set_frame_name(dom, frame, name);
     }
 
     fn set_navigation_timing(&mut self, frame: FrameId, timing: dom::NavigationTiming) {
@@ -1617,9 +1732,7 @@ impl ScriptEngine for WasmEngine {
         root: FrameId,
         client: Box<dyn dom_api::FrameClient>,
     ) {
-        if let Some(r) = self.root_mut(root) {
-            r.client = Some(client);
-        }
+        self.frames.set_client(root, client);
     }
 
     // No inspector: DevTools' sessions hear nothing of script here.

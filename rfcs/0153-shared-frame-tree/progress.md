@@ -16,7 +16,9 @@
 | 3c-1. 沒有 V8 的操作搬到 `dom_api`，`ScriptHost` 給表（第 23、25 條） | 完成 | 2026-12-04 |
 | 3c-2. frame 走了的收尾、遠端 frame；realm 收尾和 proxy 交接的 hook | 完成 | 2026-12-04 |
 | 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 做完，等審核 | |
-| 4. `dom_wasm` 改用 | 還沒開始 | |
+| 4a. 只讀寫表和 `dom` 的 `ScriptEngine` 方法：拿掉預設值，邏輯推進 `dom_api`，`dom_wasm` 補上 | 做完，等審核 | |
+| 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 還沒開始 | |
+| 4c. local root 的建立、銷毀、換成遠端；收尾 | 還沒開始 | |
 
 ## 驗收
 
@@ -419,3 +421,22 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 **mutation test**（`mutations-stage3c3.toml`，82 條；跑 `dom_api`、`dom_js`、`dom_wasm` 的測試，`dom_api` 的 mutant 先只跑 `dom_api` 的測試）：全部抓到。第一輪 87 條漏掉 12 條（上面三項處理掉），另一條是 mutant 自己編不過，改寫了。上面的刪改之後只重跑定義變了的和之前沒抓到的 13 條，其餘 69 條是刪改之前抓到的。
 
 **跑過的**：`cargo test --workspace`（60 組全過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項。
+
+### 4a. 只讀寫表和 `dom` 的 `ScriptEngine` 方法（2026-12-04，Linux x86_64）
+
+已決定的事項第 30 到 32 條。
+
+- `ScriptEngine` 的 22 個方法沒有預設值了：`configure_local_root`、`is_main_frame_root`、`delete_remote_frame`、`update_replication_state`、`child_frame_crashed`、`set_remote_frame_surface`、`remote_frames_of_local_root`、`remote_frame_info`、`remote_frame_of_owner`、`set_opened_by_script`、`set_remote_page_state`、`set_frame_opener`、`frame_token`、`frame_devtools_token`、`frame_of_token`、`frame_of_document`、`frame_parent`、`child_frames`、`local_root_take_frames_changed`、`local_root_set_frame_client`、`local_root_document`、`set_frame_name`。
+- 夾在 V8 轉呼叫裡的邏輯推進 `dom_api`：`Frames::update_replication_state` 連 proxy 的 window 的名字和 origin 一起設、回有沒有這個 proxy；新的 `Frames::set_opened_by_script`、`set_remote_page_state`、`document`、`set_frame_name`、`take_changed`、`set_client`，和 `frame_tree::local_parent_and_owner`。`dom_js` 的這 8 個方法各剩一行。
+- `dom_wasm` 補上原本靜靜用預設值的 17 個，都是一行轉給 `Frames`；`local_root_set_frame_client` 和 `root_document` 改用共用的。
+- renderer 測試的 `StubEngine` 補上 10 個（回空的）。
+
+**行為的變化**（只有 wasm）：`configure_local_root` 現在有作用，所以不是 main frame 的 wasm local root（JS 文件的 iframe 裡的 wasm 文件）不再把它的 title 報成分頁的；`local_root_document`、`set_frame_name`、`set_opened_by_script`、`local_root_take_frames_changed` 原本回空的或什麼都不做，現在和 V8 一樣。V8 的行為沒有變。
+
+**還驗不到的**：wasm 的遠端 frame 那 9 個方法（`delete_remote_frame`、`update_replication_state`、`child_frame_crashed`、`set_remote_frame_surface`、`remote_frames_of_local_root`、`remote_frame_info`、`remote_frame_of_owner`、`set_frame_opener`、`set_remote_page_state`）已經轉給 `Frames`，但 wasm 的 engine 還不能建遠端 frame（4b），所以 `dom_wasm` 的測試和 mutation 留到 4b；`Frames` 的那一側有 `dom_api` 的測試。
+
+**新的測試**：`dom_api` 的 `frame_ops::what_the_browser_tells_of_a_proxy_is_its_windows`、`what_the_browser_tells_of_a_frame_here_is_its_windows`；`dom_wasm` 的 `engine::a_local_root_is_the_main_frame_only_as_the_browser_says`、`what_the_browser_tells_of_a_local_root_is_its_windows`。
+
+**mutation test**（`mutations-stage4a.toml`，30 條；每個 mutant 先跑它自己那個 crate 的測試，沒抓到再跑 `dom_api`、`dom_js`、`dom_wasm` 的）：全部抓到。第一輪漏一條（V8 的 `set_opened_by_script` 整個拿掉），補了 `dom_js` 的 `window_open::a_local_root_the_browser_says_script_opened_has_a_window_script_opened`。
+
+**跑過的**：`cargo test --workspace`（60 組全過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項。`bench.py calls` 沒有量：這一段的方法只在 frame 增刪和 Browser 的訊息進來時跑。

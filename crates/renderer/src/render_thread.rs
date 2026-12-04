@@ -3597,6 +3597,53 @@ mod tests {
                 .map(|(id, _)| *id)
         }
 
+        // What the tests here don't ask of the engine: none of each.
+        fn frame_devtools_token(
+            &mut self,
+            _: dom_api::FrameId,
+        ) -> Option<dom_api::DevToolsFrameToken> {
+            None
+        }
+
+        fn frame_of_document(&mut self, _: dom::NodeId) -> Option<dom_api::FrameId> {
+            None
+        }
+
+        fn frame_parent(
+            &mut self,
+            _: dom_api::FrameId,
+        ) -> Option<(dom_api::FrameId, dom::NodeRoot)> {
+            None
+        }
+
+        fn child_frames(&mut self, _: dom_api::FrameId) -> Vec<dom_api::FrameId> {
+            Vec::new()
+        }
+
+        fn remote_frames_of_local_root(
+            &mut self,
+            _: dom_api::FrameId,
+        ) -> Vec<dom_api::RemoteFrameAttachment> {
+            Vec::new()
+        }
+
+        fn remote_frame_info(
+            &mut self,
+            _: dom_api::RemoteFrameToken,
+        ) -> Option<dom_api::RemoteFrameInfo> {
+            None
+        }
+
+        fn remote_frame_of_owner(&mut self, _: dom::NodeId) -> Option<dom_api::RemoteFrameToken> {
+            None
+        }
+
+        fn set_opened_by_script(&mut self, _: dom_api::FrameId) {}
+
+        fn set_remote_page_state(&mut self, _: dom_api::RemoteFrameToken, _: bool, _: u32) {}
+
+        fn set_frame_opener(&mut self, _: dom_api::FrameToken, _: Option<dom_api::FrameToken>) {}
+
         fn set_navigation_timing(&mut self, _: dom_api::FrameId, _: dom::NavigationTiming) {}
         fn navigation_body_ended(&mut self, _: dom_api::FrameId, _: f64, _: u64, _: u64) {}
 

@@ -1197,3 +1197,101 @@ fn a_proxy_swapped_out_of_its_document_only_goes() {
     assert_eq!(hooks(&dom)[1], "origin Unshared");
     drop(tree);
 }
+
+/// What the browser says of a proxy is its frame's and its window's: its
+/// sandbox flags, its name and origin, that it hasn't crashed, its page's
+/// state. Of one unknown, nothing.
+#[test]
+fn what_the_browser_tells_of_a_proxy_is_its_windows() {
+    let mut dom = Dom::new();
+    let mut frames = Frames::new();
+    let tree = make_tree(&mut dom, &mut frames, false);
+    let told = dom_api::FrameReplicationState {
+        name: "far".to_owned(),
+        origin: dom_api::ReplicatedOrigin::Tuple {
+            scheme: "https".to_owned(),
+            host: "b.test".to_owned(),
+            port: 443,
+        },
+        sandbox: SandboxFlags::FORMS,
+    };
+    assert!(!frames.update_replication_state(&mut dom, RemoteFrameToken([77; 16]), &told));
+    assert!(frames.mark_remote_crashed(&dom, RemoteFrameToken(REMOTE)));
+    assert!(frames.update_replication_state(&mut dom, RemoteFrameToken(REMOTE), &told));
+    assert!(frames.remote_frames().all(|remote| !remote.crashed));
+    frames.set_remote_page_state(&mut dom, RemoteFrameToken(REMOTE), true, 4);
+    frames.set_remote_page_state(&mut dom, RemoteFrameToken([77; 16]), false, 9);
+    let (name, origin, sandbox, page) = dom.read(|cx| {
+        let window = tree.remote_window.get(cx.gc);
+        (
+            cx.remote_window_name(window),
+            cx.remote_window_origin(window),
+            cx.frame_replicated_sandbox(cx.frame(tree.remote.0).unwrap()),
+            cx.remote_window_page_state(window),
+        )
+    });
+    assert_eq!(name, "far");
+    assert_eq!(origin, dom_api::replicated_origin(&told));
+    assert_eq!(sandbox, SandboxFlags::FORMS.bits());
+    assert_eq!(page, (true, 4));
+    drop((tree, frames));
+}
+
+/// What the browser says of a frame here is its window's: that script
+/// opened its local root's (the windows to come too), its name. A frame's
+/// document is the one it shows; a local root's frames changed is told
+/// once; a frame's parent here comes with its iframe.
+#[test]
+fn what_the_browser_tells_of_a_frame_here_is_its_windows() {
+    let mut dom = Dom::new();
+    let mut frames = Frames::new();
+    let tree = make_tree(&mut dom, &mut frames, false);
+    let window = |dom: &Dom, document: &NodeRoot| {
+        dom.read(|cx| {
+            let window = cx.window_of(document.get(cx.gc)).unwrap();
+            (cx.window_opened_by_script(window), cx.window_name(window))
+        })
+    };
+    assert_eq!(window(&dom, &tree.document), (false, String::new()));
+    frames.set_opened_by_script(&mut dom, tree.root);
+    frames.set_frame_name(&mut dom, tree.child, "inner");
+    assert_eq!(window(&dom, &tree.document), (true, String::new()));
+    assert_eq!(
+        window(&dom, &tree.child_document),
+        (false, "inner".to_owned())
+    );
+    assert!(frames.local_root_data(tree.root).unwrap().opened_by_script);
+    // One not here: nothing.
+    frames.set_opened_by_script(&mut dom, tree.remote);
+    frames.set_frame_name(&mut dom, tree.remote, "none");
+
+    let same = |a: Option<NodeRoot>, b: &NodeRoot| {
+        a.is_some_and(|a| dom.read(|cx| elise::Gc::ptr_eq(a.get(cx.gc), b.get(cx.gc))))
+    };
+    assert!(same(frames.document(tree.child), &tree.child_document));
+    assert!(frames.document(tree.remote).is_none());
+    let (parent, owner) = dom_api::frame_tree::local_parent_and_owner(&dom, tree.child).unwrap();
+    assert_eq!(parent, tree.root);
+    assert!(same(Some(owner), &tree.local_owner));
+    assert!(dom_api::frame_tree::local_parent_and_owner(&dom, tree.root).is_none());
+
+    assert!(!frames.take_changed(tree.root));
+    frames.local_root_data_mut(tree.root).unwrap().changed = true;
+    assert!(frames.take_changed(tree.root));
+    assert!(!frames.take_changed(tree.root));
+    assert!(!frames.take_changed(tree.child));
+
+    // Its host from now on is the one set.
+    let told = Rc::new(RefCell::new(Told::default()));
+    frames.set_client(tree.root, Box::new(Client(told.clone(), false)));
+    frames.set_client(tree.child, Box::new(Client(Rc::default(), false)));
+    frames.discard_remote_child(
+        &dom,
+        tree.root,
+        tree.remote,
+        Some(FrameToken::Remote(RemoteFrameToken(REMOTE))),
+    );
+    assert_eq!(told.borrow().detached.len(), 1);
+    assert!(tree.told.borrow().detached.is_empty());
+    drop((tree, frames));
+}

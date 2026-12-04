@@ -377,18 +377,102 @@ impl<E: FrameEngine> Frames<E> {
         self.remote_frames.remove(&id)
     }
 
-    /// What the browser tells of proxy `token` now. Its window, for its
-    /// name and origin.
+    /// What the browser tells of proxy `token` now (Blink's
+    /// `RemoteFrame::DidUpdateFramePolicy` and its name's and origin's
+    /// updates): its sandbox flags, and its window's name (what its
+    /// parent's window finds it by) and origin. Whether there is such a
+    /// proxy.
     pub fn update_replication_state(
         &mut self,
         dom: &mut Dom,
         token: RemoteFrameToken,
         replication: &FrameReplicationState,
-    ) -> Option<Persistent<dom::RemoteWindow>> {
-        let id = self.remote(dom, token)?;
-        self.remote_frames.get_mut(&id)?.crashed = false;
-        dom.mutate(|cx| crate::frame_tree::set_replicated_sandbox(cx, id, replication.sandbox));
-        self.remote_window(dom, token)
+    ) -> bool {
+        let Some(id) = self.remote(dom, token) else {
+            return false;
+        };
+        let Some(remote) = self.remote_frames.get_mut(&id) else {
+            return false;
+        };
+        remote.crashed = false;
+        let origin = crate::replicated_origin(replication);
+        dom.mutate(|cx| {
+            crate::frame_tree::set_replicated_sandbox(cx, id, replication.sandbox);
+            if let Some(window) = crate::frame_tree::remote_window(cx, id) {
+                cx.set_remote_window_name(window, replication.name.clone());
+                cx.set_remote_window_origin(window, origin);
+            }
+        });
+        true
+    }
+
+    /// Script opened local root `root`'s window (the browser says so as
+    /// it makes one `window.open` asked for): its window's, the one its
+    /// document has now and those to come.
+    pub fn set_opened_by_script(&mut self, dom: &mut Dom, root: FrameId) {
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.opened_by_script = true;
+        }
+        // One whose document has committed: its window's.
+        if let Some(document) = self.document(root) {
+            dom.mutate(|cx| {
+                if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                    cx.set_window_opened_by_script(window, true);
+                }
+            });
+        }
+    }
+
+    /// What the browser tells of proxy `token`'s page: whether script
+    /// opened it, and how long its session history is.
+    pub fn set_remote_page_state(
+        &self,
+        dom: &mut Dom,
+        token: RemoteFrameToken,
+        opened_by_script: bool,
+        history_length: u32,
+    ) {
+        if let Some(window) = self.remote_window(dom, token) {
+            dom.mutate(|cx| {
+                cx.set_remote_window_page_state(
+                    window.get(cx.gc),
+                    opened_by_script,
+                    history_length,
+                );
+            });
+        }
+    }
+
+    /// The document `frame` shows now.
+    pub fn document(&self, frame: FrameId) -> Option<NodeRoot> {
+        self.get(frame).map(|frame| frame.document.clone())
+    }
+
+    /// `frame`'s browsing context's name is `name` now, as the browser
+    /// says: its window's.
+    pub fn set_frame_name(&self, dom: &mut Dom, frame: FrameId, name: &str) {
+        let Some(document) = self.document(frame) else {
+            return;
+        };
+        dom.mutate(|cx| {
+            if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                cx.set_window_name(window, name.to_owned());
+            }
+        });
+    }
+
+    /// Whether local root `root`'s frames have come or gone since this
+    /// was last asked.
+    pub fn take_changed(&mut self, root: FrameId) -> bool {
+        self.local_root_data_mut(root)
+            .is_some_and(|data| std::mem::take(&mut data.changed))
+    }
+
+    /// Local root `root`'s host from now on: none for a root not here.
+    pub fn set_client(&mut self, root: FrameId, client: Box<dyn crate::FrameClient>) {
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.client = Some(client);
+        }
     }
 
     pub fn mark_remote_crashed(&mut self, dom: &Dom, token: RemoteFrameToken) -> bool {
