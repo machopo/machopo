@@ -631,3 +631,29 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 另一個新的測試：`dom_js` 的 `window_open::a_child_frames_image_is_asked_for_as_its_frames`（子 frame 文件的圖片掛在子 frame 上；mutation 第一輪漏的那條，原本沒有測試守）。
 
 **Mutation test**：`mutations-review.toml` 加 7 條（三個函式各自：別的 local root 的不經過這個的 sink、送完 sink 放回去；圖片掛在顯示它的 frame），全抓到。**跑過的**：fmt、clippy、`sanity.py` 七項、`cargo test --workspace --no-fail-fast`（60 個 binary，沒有失敗）。
+
+### 5 的後續：偶發失敗的測試（2026-12-04，Linux x86_64，24 核）
+
+`browser` 的測試 binary 整個跑 40 次（一次一份，`--test-threads 96`，四倍超載），這個 branch 和 `main`（`d464fa3f`，編在另一個 target 目錄）各一輪：
+
+| 測試 | `main` | 這個 branch |
+| --- | --- | --- |
+| `site_per_process::webdriver_places_through_each_frame_around` | 2 | 0（修正之後；修正之前兩份同時跑 60 次裡 4 次） |
+| `window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap` | 3 | 3 |
+| `renderer_process::a_renderer_process_out_of_shared_memory_copies_its_tiles_and_is_given_more` | 9 | 7 |
+| `popup_blocker::content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque` | 1 | 4 |
+| `cross_origin_opener_policy::an_error_page_and_a_redirects_step_swap` | 1 | 2 |
+| `profile::a_profiles_folder_is_one_machopos_at_a_time` | 1 | 0 |
+| `navigation::links::a_child_frame_commits_its_latest_navigation_alone` | 0 | 1 |
+| 40 次裡全過的次數 | 25 | 26 |
+
+都是 `main` 上就有的，這份 RFC 沒有讓哪一個變多到看得出來（每個都是個位數，40 次分不出 1 和 4）。
+
+- **`site_per_process` 的兩個（`webdriver_places_through_each_frame_around`、`webdriver_works_in_a_frame_of_another_renderer_*`）：測試的競爭，修了。** 測試等到跨 process 的 iframe commit 就問它的 viewport，但那個 frame 的 renderer 還沒聽到自己多大（嵌它的那一側 layout 之後告訴 Browser、Browser 再告訴它），讀到 0×0（另一個是「元素不在畫面裡」）。加了 `OopifTab::wait_for_frame_size`，`a_embedding_b` 和那個巢狀的測試在問之前等大小到位。
+- **`window_open` 的那個：沒有找到原因，沒有修。** 逾時的時候被開的分頁往另一個 site 的導覽沒有 commit（已 commit 的網址是空的），不是名字掉了。單獨跑 200 次都過（每次 20 毫秒）。逾時的訊息改成印出每個分頁的標題、網址、已 commit 的網址和 renderer，下次碰到有東西可看。
+- 其他幾個沒有查（和 frame 樹無關）。`shell` 的 `script::an_idle_deadline_is_the_callbacks` 是這份 RFC 之前就知道的。
+- 兩份同一個 binary 同時跑時 `dom_storage`、`cookies` 的測試會大量失敗：它們寫在照測試名字取的固定資料夾（`CARGO_TARGET_TMPDIR`），是這種跑法造成的，`cargo test` 不會這樣跑。
+
+### Speedometer（2026-12-04，使用者要求，收尾前量一次）
+
+對 `main`（`d464fa3f`），各 3 次、每次 10 個 iteration：20 個有效 suite 的幾何平均 1.000（+0.0%），各 suite -2.8% 到 +3.0%、區間都重疊；記憶體高峰 -3.2% 到 +2.1%。沒有看到變慢。每個 suite 的數字在 Speedometer 量測工具那份 RFC 的 `progress.md`。

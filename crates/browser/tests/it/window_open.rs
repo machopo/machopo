@@ -321,7 +321,22 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
         while !stop(tabs) {
             let (tab, ev) = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("event before timeout");
+                .unwrap_or_else(|_| {
+                    let shown: Vec<String> = tabs
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{:?} at {:?} (committed {:?}), renderer {:?}, crashed {}",
+                                c.title(),
+                                c.visible_url(),
+                                c.last_committed_url(),
+                                c.renderer_id(),
+                                c.is_crashed()
+                            )
+                        })
+                        .collect();
+                    panic!("no event before the timeout: the tabs show {shown:?}")
+                });
             match ev {
                 ContentsEvent::Renderer {
                     renderer,

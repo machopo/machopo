@@ -161,6 +161,35 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### RFC 0153（engine 共用的 frame 樹）收尾前，對 `main`（2026-12-04，Linux x86_64）
+
+`python3 scripts/bench.py speedometer --against main`：`against` 是 `main`（`d464fa3fa9a7`），`current` 是 branch `0153` 的 `c9738daea808`（工作目錄另有兩個 `browser` 測試檔的修改，不在量的 binary 裡）；兩邊的 renderer 都是自己的 process；各 3 次輪流、每次 10 個 iteration。
+
+| Suite | against | current | change | memory, against | memory, current | change |
+| --- | --- | --- | --- | --- | --- | --- |
+| TodoMVC-JavaScript-ES5 | 30.3 (29.7–30.9) | 30.3 (30.0–30.7) | +0.2% | 352 MB | 354 MB | +0.6% |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 43.4 (42.9–43.9) | 43.8 (43.2–44.7) | +1.0% | 497 MB | 492 MB | -1.1% |
+| TodoMVC-WebComponents | 26.8 (26.2–27.5) | 27.2 (26.5–27.5) | +1.3% | 381 MB | 370 MB | -2.9% |
+| TodoMVC-React-Complex-DOM | 35.2 (34.4–36.3) | 34.7 (33.6–35.5) | -1.6% | 522 MB | 528 MB | +1.2% |
+| TodoMVC-React-Redux | 29.3 (28.5–30.0) | 29.5 (28.8–30.5) | +0.7% | 359 MB | 365 MB | +1.6% |
+| TodoMVC-Backbone | 24.4 (23.9–25.3) | 24.6 (23.5–25.5) | +1.0% | 327 MB | 334 MB | +2.0% |
+| TodoMVC-Angular-Complex-DOM | 35.2 (34.0–35.7) | 35.0 (34.3–35.9) | -0.4% | 565 MB | 564 MB | -0.2% |
+| TodoMVC-Vue | 26.0 (25.2–26.6) | 26.0 (25.2–27.4) | +0.2% | 363 MB | 358 MB | -1.3% |
+| TodoMVC-jQuery | 112.4 (110.6–114.2) | 111.6 (108.8–113.9) | -0.7% | 528 MB | 526 MB | -0.4% |
+| TodoMVC-Preact-Complex-DOM | 17.4 (16.7–18.0) | 17.2 (16.9–18.2) | -0.6% | 504 MB | 498 MB | -1.3% |
+| TodoMVC-Svelte-Complex-DOM | 16.6 (16.3–17.3) | 16.5 (16.1–16.9) | -0.6% | 496 MB | 503 MB | +1.4% |
+| TodoMVC-Lit-Complex-DOM | 23.2 (23.1–24.1) | 23.5 (23.3–24.4) | +1.3% | 517 MB | 528 MB | +2.1% |
+| NewsSite-Next | 90.8 (89.1–93.8) | 91.3 (90.5–93.3) | +0.6% | 501 MB | 503 MB | +0.5% |
+| NewsSite-Nuxt | 78.2 (75.3–79.7) | 77.7 (75.9–80.0) | -0.7% | 558 MB | 561 MB | +0.6% |
+| Editor-CodeMirror | 22.9 (22.0–23.3) | 22.8 (22.0–23.2) | -0.4% | 383 MB | 387 MB | +1.1% |
+| Editor-TipTap | 92.3 (91.7–93.5) | 93.2 (91.6–93.6) | +0.9% | 454 MB | 451 MB | -0.8% |
+| Charts-observable-plot | 46.5 (45.0–47.9) | 45.8 (45.0–46.6) | -1.6% | 481 MB | 466 MB | -3.2% |
+| Charts-chartjs | 65.1 (64.5–68.4) | 63.3 (62.7–65.3) | -2.8% | 437 MB | 431 MB | -1.4% |
+| React-Stockcharts-SVG | 87.2 (86.0–90.2) | 89.8 (86.6–91.5) | +3.0% | 465 MB | 463 MB | -0.4% |
+| Perf-Dashboard | 60.0 (57.5–61.3) | 59.9 (58.6–61.7) | -0.2% | 447 MB | 450 MB | +0.8% |
+
+20 個有效 suite 的 current / against 幾何平均 1.000（+0.0%）；各 suite 在 -2.8% 到 +3.0% 之間，每一個的區間都和另一邊重疊。記憶體高峰各 suite 在 -3.2% 到 +2.1% 之間。沒有看到變慢或變快。
+
 ### RFC 0114（DOM 的 task 只有一套順序）的第 1 到 3 段之後（2026-11-25，Fedora 45，接電源）
 
 使用者要求量的（branch `0114` 的 `4de628fb`）。`bench.py speedometer --against main`（`main` 是 RFC 0114 被接受、還沒有實作的 `8cabbc17`），兩個版本只跑 machopo，輪流各 3 次（各 10 個 iteration），Linux 7.3.3（Fedora 45）、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0 到 3、12 到 15），`perf` profile，renderer 兩邊都是自己的 process。20 個 suite 都有效，沒有卡住的。

@@ -3707,6 +3707,31 @@ impl OopifTab {
         self.webdriver_reply(id)
     }
 
+    /// Waits until the frame DevTools knows as `frame` is `size` in its
+    /// own renderer: its commit doesn't say its renderer heard how big
+    /// its iframe is, which the embedder's layout tells the browser, and
+    /// the browser it, after.
+    fn wait_for_frame_size(&mut self, frame: &str, size: (f64, f64)) {
+        let n = |v: f64| WebDriverValue::Number(v);
+        let deadline = Instant::now() + TIMEOUT;
+        // Ids no test's own commands have.
+        for id in 1 << 40.. {
+            let viewport = self.webdriver(id, Some(frame), WebDriverCommand::FrameViewport);
+            if let Ok(WebDriverValue::Object(place)) = &viewport
+                && place.contains(&("width".to_owned(), n(size.0)))
+                && place.contains(&("height".to_owned(), n(size.1)))
+            {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "frame {frame} is {viewport:?}, not {size:?}"
+            );
+            let _ = self.step(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
     fn webdriver_reply(&mut self, id: u64) -> Result<WebDriverValue, WebDriverError> {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -3799,6 +3824,9 @@ fn a_embedding_b(launcher: RendererLauncher, child: &str) -> (OopifTab, TestServ
                 && tree.renderer_id(child) != tree.renderer_id(tree.root())
         }) && !tab.contents.has_pending_subframe_loads()
     });
+    let tree = tab.contents.frame_tree();
+    let child = tree.devtools_token(tree.children(tree.root())[0]);
+    tab.wait_for_frame_size(&child.unwrap().to_string(), (300.0, 200.0));
     (tab, top_srv, srv)
 }
 
@@ -4013,8 +4041,9 @@ fn webdriver_places_through_each_frame_around() {
     assert_eq!(tab.hosts.len(), 3);
     let id = tree.devtools_token(c).unwrap().to_string();
     let frame = Some(id.as_str());
-    // B's renderer names C, a proxy there, as the browser does.
     let b_id = tree.devtools_token(b).unwrap().to_string();
+    tab.wait_for_frame_size(&id, (200.0, 100.0));
+    // B's renderer names C, a proxy there, as the browser does.
     assert_eq!(
         tab.webdriver(
             1,
