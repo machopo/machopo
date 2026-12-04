@@ -223,12 +223,15 @@ impl V8Engine {
         let global = local.global(scope);
         let mut scope = state::scope(scope).expect("the engine's DOM");
         let (state, mut no_gc) = scope.state_mut();
-        let gone: Vec<NodeRoot> = state
+        // The workers of the document before go with it; those of the
+        // frames that were in it go with their frames.
+        let own: Vec<NodeRoot> = state
             .frames
-            .iter_in(&state.dom, local_root)
+            .get(frame)
             .map(|existing| existing.document.clone())
+            .into_iter()
             .collect();
-        crate::frames::terminate_workers(state, &gone);
+        crate::frames::terminate_workers(state, &own);
         if let Some(data) = state.frames.local_root_data_mut(local_root) {
             data.event_handler = dom_api::EventHandler::default();
         }
@@ -255,13 +258,13 @@ impl V8Engine {
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
             (cx.root(document), cx.node_id(document), gone)
         });
-        let removed_children = state.frames.take_gone(local_root, &direct, &gone);
+        // As an iframe's taken out.
+        dom_api::frames_gone(&mut Host { scope: &mut scope }, local_root, &direct, &gone);
         crate::window::set_realm_document(local, document_id);
         crate::frames::set_frame(
-            &mut state.frames,
+            &mut scope.state_mut().0.frames,
             crate::frames::new_frame(frame, context.clone(), document.clone(), false),
         );
-        crate::frames::reset_detached_tokens(scope.scope(), &removed_children);
         crate::window::update_cached_accessors(&mut scope, global);
         document
     }
@@ -2566,35 +2569,34 @@ impl V8Engine {
             }
         }
         let global_context = v8::Global::new(scope, context);
-        let removed_children = {
+        {
             let mut scope = state::scope(scope).expect("the engine's DOM");
-            let state = scope.state_mut().0;
-            // Terminate workers of ONLY the frame(s) being replaced (for a
-            // local root, only its own subtree — never another local root!).
-            let gone: Vec<NodeRoot> = if is_root {
-                state
-                    .frames
-                    .iter_in(&state.dom, local_root)
-                    .map(|existing| existing.document.clone())
-                    .collect()
-            } else {
-                state
+            // The workers of the document before go with it; those of
+            // the frames that were in it go with their frames.
+            {
+                let state = scope.state_mut().0;
+                let own: Vec<NodeRoot> = state
                     .frames
                     .get(frame)
                     .map(|existing| existing.document.clone())
                     .into_iter()
-                    .collect()
-            };
-            crate::frames::terminate_workers(state, &gone);
-            let removed_children = if is_root {
-                let removed = state.frames.take_gone(local_root, &direct, &detached);
-                if let Some(data) = state.frames.local_root_data_mut(local_root) {
-                    data.event_handler = dom_api::EventHandler::default();
-                }
-                removed
-            } else {
-                Vec::new()
-            };
+                    .collect();
+                crate::frames::terminate_workers(state, &own);
+            }
+            if is_root {
+                // The frames in the document before went as the DOM's
+                // frame showed the new one: as an iframe's taken out.
+                dom_api::frames_gone(
+                    &mut Host { scope: &mut scope },
+                    local_root,
+                    &direct,
+                    &detached,
+                );
+            }
+            let state = scope.state_mut().0;
+            if is_root && let Some(data) = state.frames.local_root_data_mut(local_root) {
+                data.event_handler = dom_api::EventHandler::default();
+            }
             crate::frames::set_frame(
                 &mut state.frames,
                 crate::frames::new_frame(frame, global_context, document.clone(), false),
@@ -2610,10 +2612,6 @@ impl V8Engine {
                     replaced.as_ref(),
                 );
             }
-            removed_children
-        };
-        if !removed_children.is_empty() {
-            crate::frames::reset_detached_tokens(scope, &removed_children);
         }
         Some(document)
     }

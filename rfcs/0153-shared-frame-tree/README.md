@@ -181,6 +181,7 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 35. **local root 第一份文件 commit 時在樹裡就位是 `dom_api` 的一個共用函式**（2026-12-04）：取代 proxy、掛到遠端 parent 底下、設 opener 和名字、把指向 proxy 的 opener 改指過來，這五件只讀 `LocalRootData` 和 `dom`，不碰 engine，兩個 engine 的 `create_window` 各呼叫一次（Blink 是 `Frame::Swap` 和 `WebLocalFrameImpl::InitializeCoreFrame`，都和 script engine 無關）。整份審核時發現這段還在 `dom_js`、wasm 沒有，記下的 `replaces` 和遠端 parent 在 wasm 沒有作用。不選把整個 `create_window` 做成共用操作：V8 重用 realm、換 global proxy 那些步驟要再切好幾個 hook，不是這份 RFC 的範圍。不選不做：留下的正是這份 RFC 要消滅的落差。
 36. **window 的名字、opener、是不是 script 開的、是不是正在關閉搬到 `dom` 的 `Frame`，這份 RFC 加一個階段做**（2026-12-04）：這四樣是 browsing context 的，記在 window 上所以每次換文件都要從舊 window 帶到新 window、再把指向舊 window 的 opener 改指過來，而那段只有 `dom_js` 有（wasm 的 local root 導覽後名字是空的）。Blink 記在 `Frame` 上，換文件時不用帶。不選把帶的那段抽成 `dom_api` 的共用函式：搬到 `Frame` 之後整段會刪掉，是過渡。不選記成限制另開 RFC：和 token、sandbox 搬到 `Frame` 是同一類的事，這份 RFC 收尾時不該留著已知的落差。
 37. **opener 指向開它的 frame，不是 window**（2026-12-04）：讀的時候回那個 frame 現在的 window（Blink 的 `Frame::opener_` 是 `Member<Frame>`，`window.opener` 回 `opener->DomWindow()`）。opener 的 frame 導覽時什麼都不用改，local 和遠端的 opener 不用分兩個欄位。不選欄位搬到 frame 但仍指向 window：opener 的 frame 導覽後指著舊 window，換文件時還是要改指，只解決一半。frame 和 proxy 互換時 frame 物件會換，那時指向它的 opener 仍要跟著換。
+38. **local root 換文件時，舊文件底下的 frame 走共用的 `frames_gone`**（2026-12-04）：和 iframe 被拿掉同一條路（Blink 導覽走掉的子 frame 和被移除的 iframe 都是 `LocalFrame::Detach`）。原本 `dom_js` 的兩條路自己停 worker、拿掉記錄、重設 security token，沒有告訴 load sink（那些 frame 的 realm 建的 blob URL 沒人撤銷）、沒有逐個告訴 inspector realm 沒了。不選只補上告訴 load sink：仍是兩種做法。不選不動。
 
 
 ## 待決定

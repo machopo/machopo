@@ -76,18 +76,6 @@ from = '''                .and_then(|data| data.opener.take())'''
 to = '''                .and_then(|data| data.opener)'''
 
 [[mutant]]
-name = "a local root's window isn't one script opened"
-file = "crates/dom_api/src/frame_ops.rs"
-from = '''                    cx.set_window_opened_by_script(window, true);'''
-to = '''                    let _ = window;'''
-
-[[mutant]]
-name = "every local root's window is one script opened"
-file = "crates/dom_api/src/frame_ops.rs"
-from = '''                if opened_by_script {'''
-to = '''                if opened_by_script || true {'''
-
-[[mutant]]
 name = "what the replaced proxy opened keeps it as its opener"
 file = "crates/dom_api/src/frame_ops.rs"
 from = '''                self.retarget_openers(
@@ -194,3 +182,31 @@ name = "a proxy the browser calls the main frame isn't"
 file = "crates/dom_api/src/frame_ops.rs"
 from = '''            if init.is_main_frame {'''
 to = '''            if false {'''
+
+[[mutant]]
+name = "V8: a popup's first document leaves the frames before in the records"
+file = "crates/dom_js/src/engine.rs"
+from = '''        dom_api::frames_gone(&mut Host { scope: &mut scope }, local_root, &direct, &gone);'''
+to = '''        let _ = (&direct, &gone);'''
+
+[[mutant]]
+name = "V8: a local root's new document leaves the frames before in the records"
+file = "crates/dom_js/src/engine.rs"
+from = '''            if is_root {
+                // The frames in the document before went'''
+to = '''            if false {
+                // The frames in the document before went'''
+
+[[mutant]]
+name = "V8: a popup's first document leaves the workers of the one before"
+file = "crates/dom_js/src/engine.rs"
+from = '''            .collect();
+        crate::frames::terminate_workers(state, &own);'''
+to = '''            .collect();
+        let _ = &own;'''
+
+[[mutant]]
+name = "V8: a new document leaves the workers of the one before"
+file = "crates/dom_js/src/engine.rs"
+from = '''                crate::frames::terminate_workers(state, &own);'''
+to = '''                let _ = &own;'''

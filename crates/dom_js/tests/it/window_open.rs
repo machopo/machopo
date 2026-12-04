@@ -1612,3 +1612,98 @@ fn a_local_root_the_browser_says_script_opened_has_a_window_script_opened() {
     engine.set_opened_by_script(root);
     assert!(opened(&mut engine));
 }
+
+/// A loads' host that notes the frames gone.
+struct GoneSink(Rc<RefCell<Vec<FrameId>>>);
+
+impl LoadSink for GoneSink {
+    fn start_fetch(
+        &mut self,
+        _: FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, frame: FrameId) {
+        self.0.borrow_mut().push(frame);
+    }
+}
+
+/// A local root's new document takes the frames in the one before out as
+/// an iframe's removal does: the loads' host hears of each, and the
+/// inspector of its realm. So where the window stays (a popup's first
+/// document) as where it doesn't.
+#[test]
+fn a_local_roots_new_document_takes_the_frames_before_out_as_a_removal_does() {
+    let url = "https://example.test/";
+    let (mut engine, root, _, client) = setup(url, OpenMode::Allow);
+    // A document nothing parsed has no element yet.
+    let iframe = "(document.documentElement || document.appendChild(document.createElement('html'))) \
+                  .appendChild(document.createElement('iframe'));";
+    run(
+        &mut engine,
+        root,
+        url,
+        "var a = window.open(); a.document.body.appendChild(a.document.createElement('iframe'));",
+    );
+    let popup = engine.frame_of_token(client.opened_tokens()[0]).unwrap();
+    let gone: Rc<RefCell<Vec<FrameId>>> = Rc::default();
+    engine
+        .local_root(popup)
+        .unwrap()
+        .set_load_sink(Box::new(GoneSink(gone.clone())));
+    let messages: Rc<RefCell<Vec<serde_json::Value>>> = Rc::default();
+    let sink = messages.clone();
+    engine.local_root(popup).unwrap().devtools_attach(
+        "a".into(),
+        Box::new(move |message, _| {
+            sink.borrow_mut()
+                .push(serde_json::from_str(&message).unwrap())
+        }),
+        None,
+    );
+    assert!(engine.dispatch_devtools_message(
+        "a",
+        &serde_json::json!({ "id": 1, "method": "Runtime.enable" }).to_string(),
+    ));
+    let told = |messages: &RefCell<Vec<serde_json::Value>>| -> Vec<String> {
+        messages
+            .borrow_mut()
+            .drain(..)
+            .filter_map(|message| {
+                let method = message["method"].as_str()?;
+                matches!(
+                    method,
+                    "Runtime.executionContextDestroyed" | "Runtime.executionContextsCleared"
+                )
+                .then(|| method.to_owned())
+            })
+            .collect()
+    };
+    assert!(told(&messages).is_empty());
+
+    // Its first document, of its opener's origin: its window stays.
+    let child = engine.child_frames(popup)[0];
+    let first = engine
+        .create_window(popup, "https://example.test/popup", Instant::now())
+        .expect("a window");
+    assert_eq!(*gone.borrow(), [child]);
+    assert_eq!(told(&messages), ["Runtime.executionContextDestroyed"]);
+    assert!(engine.child_frames(popup).is_empty());
+
+    // Its next: a new window.
+    run(&mut engine, popup, "https://example.test/popup", iframe);
+    let child = engine.child_frames(popup)[0];
+    let second = engine
+        .create_window(popup, "https://example.test/next", Instant::now())
+        .expect("a window");
+    assert_eq!(gone.borrow().len(), 2);
+    assert_eq!(gone.borrow()[1], child);
+    assert!(told(&messages).contains(&"Runtime.executionContextsCleared".to_owned()));
+    assert!(engine.child_frames(popup).is_empty());
+    drop((first, second));
+}

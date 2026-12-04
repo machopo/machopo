@@ -20,7 +20,7 @@
 | 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 完成 | 2026-12-04 |
 | 4c. local root 的建立、銷毀、換成遠端 | 完成 | 2026-12-04 |
 | 5. 整份審核之後的修正和收尾 | 進行中 | |
-| 6. window 的名字、opener、script 開的、正在關閉搬到 `Frame`（第 36 條） | 做完，等審核 | |
+| 6. window 的名字、opener、script 開的、正在關閉搬到 `Frame`（第 36 條） | 完成 | 2026-12-04 |
 
 ## 驗收
 
@@ -581,3 +581,32 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 **Mutation test**：`mutations-stage6.toml` 34 條，全抓到（第一輪漏 1 條：不是 local root 的 frame 被說成 script 開的，補了斷言）。
 
 **跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace --no-fail-fast`（60 個 binary，沒有失敗）。`bench.py calls` 沒有量：讀寫這四樣的路只在 `window.name`、`window.opener`、用名字找 window、`close()` 時走。
+
+### 5 的後續：local root 換文件時底下的 frame 走 `frames_gone`（2026-12-04）
+
+已決定的事項第 38 條。`dom_js` 的 `create_window_reusing`（local root 的新文件）和 `reuse_initial_top_window`（彈出視窗的第一份文件，window 留著）原本各自停 worker、`take_gone`、重設 security token，現在呼叫 `dom_api::frames_gone`。
+
+**和原本不同的地方**：
+
+- 舊文件底下的每個 frame 走了會告訴 load sink（renderer 撤銷那個 frame 的 realm 建的 blob URL；原本最上層 commit 時只撤銷它自己的，底下的沒人撤銷）。
+- inspector 逐個聽到那些 frame 的 realm 沒了。window 留著的那條路原本完全沒告訴 inspector；換 window 的那條路原本只說整個 context group 清空，現在之後還會逐個說一次（V8 的 inspector 對已經清掉的 context 不做事；`shell` 和 `dom_js` 的 DevTools 測試都過）。
+- 舊文件自己的 worker 照舊在拆 frame 之前停；底下的 frame 的 worker 從之前變成之後（跟著它們的 frame 走）。
+
+新的測試：`dom_js` 的 `window_open::a_local_roots_new_document_takes_the_frames_before_out_as_a_removal_does`（兩條路都測：load sink 聽到子 frame、inspector 聽到 realm 沒了或 group 清空）。
+
+### 5 的後續：V8 的先後和 `main` 的對照（2026-12-04）
+
+各段的對照表比的是「上一段」，沒有一路比回 `main`。審核時對照 `main` 的 `dom_js/src/frames.rs` 讀出四處不同，都確認存在：
+
+| 操作 | `main` | 現在 |
+| --- | --- | --- |
+| 子 frame 走了（`discard_child` → `frames_gone`）：告訴 Browser `frame_detached` | 停 worker、清 opener、告訴 load sink **之後** | 拿掉記錄時就說，**最前面**（`Frames::take_gone`） |
+| 同上：拿掉 layout 的子 view | 重設 token、告訴 inspector **之前** | **之後**（`frames_gone` 回來才 `child_view_removed`） |
+| 子 frame 換成 proxy（`swap_local_to_remote`）：建遠端 window | 停 worker、告訴 load sink **之前** | `frames_gone` **之後** |
+| 同上：提早返回的條件 | parent 沒有 token | frame 沒有 DevTools token |
+
+這幾步之間沒有跑 script 的地方（worker 的終止、load sink、client 都只是送訊息或改表），script 看不到差別；Browser 收到 `DidDetachFrame` 和撤銷 blob URL 的先後反了，兩者各自獨立（blob URL 用字串認、不經過 frame）。提早返回的條件兩邊都是「不該發生的狀態」。判斷是無害，沒有還原；沒有另外寫測試守這個順序。
+
+### 早期的 mutation 清單（2026-12-04）
+
+階段 1a 到 3c-2 的清單裡有約 94 條套不上現在的程式（後面的階段把那些程式搬走或改寫了）。決定不處理：它們是當時那一段的紀錄，現在的行為由 `mutations-stage4c.toml`、`mutations-review.toml`、`mutations-stage6.toml` 守。
