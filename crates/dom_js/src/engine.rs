@@ -2465,13 +2465,6 @@ impl V8Engine {
         // (`configure_local_root`'s `replaces`): the proxy goes, and its
         // global proxy is the new realm's, as a child frame's is when its
         // document comes back to its parent's process.
-        // Whether it is its page's main frame: asked before the proxy it
-        // takes the place of goes, which is the page's until then.
-        let is_main_frame = {
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let (state, _) = state_scope.state();
-            state.frames.is_main_frame(&state.dom, frame)
-        };
         let replaced = if is_root && before.is_none() {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
             let (state, _) = state_scope.state_mut();
@@ -2606,41 +2599,6 @@ impl V8Engine {
                 &mut state.frames,
                 crate::frames::new_frame(frame, global_context, document.clone(), false),
             );
-            // HTML's `opener`, `opened_by_script`, and `window.name` belong to
-            // the browsing context: carry them onto the new window, and
-            // retarget every top-level window whose `opener` pointed at the
-            // old window to the new window so a later close clears `opener`.
-            if let Some(before) = &before_document {
-                let tops: Vec<NodeRoot> = state
-                    .frames
-                    .iter()
-                    .filter(|existing| state.frames.is_main_frame(&state.dom, existing.id))
-                    .map(|existing| existing.document.clone())
-                    .collect();
-                state.dom.mutate(|cx| {
-                    let (Some(before), Some(after)) = (
-                        cx.window_of(before.get(cx.gc)),
-                        cx.window_of(document.get(cx.gc)),
-                    ) else {
-                        return;
-                    };
-                    if is_main_frame {
-                        cx.set_window_opener(after, cx.window_opener(before));
-                        cx.set_window_opened_by_script(after, cx.window_opened_by_script(before));
-                        cx.set_window_closing(after, cx.window_closing(before));
-                    }
-                    cx.set_window_name(after, cx.window_name(before));
-                    for top in &tops {
-                        if let Some(top) = cx.window_of(top.get(cx.gc))
-                            && cx
-                                .window_opener(top)
-                                .is_some_and(|opener| opener.ptr_eq(before.into()))
-                        {
-                            cx.set_window_opener(top, Some(after.into()));
-                        }
-                    }
-                });
-            }
             // A local root's frame is where the browser said in the tree,
             // its window its browsing context's as the browser told of it.
             if is_root {

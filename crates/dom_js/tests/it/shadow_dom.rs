@@ -538,7 +538,7 @@ fn events_go_through_slots() {
     let mut env = slotted();
     env.eval(
         "var log = []; var note = (name) => (e) => log.push(name + ':' + e.eventPhase + ':' + (e.target.id || e.target.nodeName)); \
-         for (var [name, at] of [['a', a], ['sa', sa], ['root', root], ['host', host], ['body', body]]) at.addEventListener('e', note(name)); \
+         for (var [label, at] of [['a', a], ['sa', sa], ['root', root], ['host', host], ['body', body]]) at.addEventListener('e', note(label)); \
          var ch = body.appendChild(document.createElement('div')); var cc = ch.appendChild(document.createElement('i')); \
          var cs = ch.attachShadow({ mode: 'closed' }).appendChild(document.createElement('slot')); 0",
     );

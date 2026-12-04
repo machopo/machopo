@@ -28,7 +28,7 @@
 
 use std::cell::Cell;
 
-use elise::{Gc, GcObject, Member, Persistent};
+use elise::{Gc, GcObject, LocalExternal, Member, Persistent};
 
 use crate::{Cx, DomWindow, Node, NodeRef, Page, RemoteWindow, RemoteWindowParent, sites};
 
@@ -65,6 +65,26 @@ pub struct Frame {
     /// A remote one's sandbox flags, as the browser last told (its bits,
     /// as a document's `sandbox_flags`).
     replicated_sandbox: Cell<u32>,
+    /// Its browsing context's name (`window.name`, HTML's navigable's
+    /// target name; Blink's `FrameTree::GetName`): an iframe's `name` as
+    /// it was made, a new window's as `window.open` named it, what script
+    /// set, or what the browser told of a remote one. The frame's, so the
+    /// documents it shows one after another have the same.
+    name: LocalExternal<Cell<String>>,
+    /// The frame that opened this one's browsing context (`window.open`:
+    /// HTML's opener browsing context; Blink's `Frame::opener_`), of this
+    /// process or not, for a top-level one; none for one opened with
+    /// noopener, one script set `opener` to null on, or one no page
+    /// opened.
+    opener: Member<Frame>,
+    /// Its top-level browsing context was made by script (HTML's "is
+    /// created by script", Blink's `Page::OpenedByDOM`), which script may
+    /// close: `window.open` here, or as the browser told.
+    opened_by_script: Cell<bool>,
+    /// Script has called `close()` on its window (HTML's "is closing",
+    /// Blink's `window_is_closing_`): `closed` from then on, before the
+    /// browser has taken it away.
+    closing: Cell<bool>,
 }
 
 /// The frames of a DOM that are in a tree, and the number the next one
@@ -102,6 +122,10 @@ impl<'gc> Cx<'_, 'gc> {
                 token: Cell::new(None),
                 devtools_token: Cell::new(None),
                 replicated_sandbox: Cell::new(0),
+                name: LocalExternal::new(Cell::new(String::new())),
+                opener: None,
+                opened_by_script: Cell::new(false),
+                closing: Cell::new(false),
             },
         );
         frames
@@ -351,6 +375,77 @@ impl<'gc> Cx<'_, 'gc> {
             .find(|frame| frame.remote.get() == remote && frame.token.get() == Some(token))
     }
 
+    /// `frame`'s browsing context's name.
+    pub fn frame_name(&self, frame: Gc<'gc, Frame>) -> String {
+        let name = frame.name.take();
+        frame.name.set(name.clone());
+        name
+    }
+
+    /// `frame`'s browsing context's name is `name` now.
+    pub fn set_frame_name(&self, frame: Gc<'gc, Frame>, name: String) {
+        frame.name.set(name);
+    }
+
+    /// The frame that opened `frame`'s browsing context, while it is in
+    /// the tree: one that has gone is forgotten as it is asked for.
+    pub fn frame_opener(&self, frame: Gc<'gc, Frame>) -> Option<Gc<'gc, Frame>> {
+        let opener = frame.opener.get(self.gc)?;
+        if opener.detached.get() {
+            frame.opener.set(self.gc, None);
+            return None;
+        }
+        Some(opener)
+    }
+
+    /// `frame`'s opener is `opener` now (a new window's; none: HTML's
+    /// disowning, `opener = null`).
+    pub fn set_frame_opener(&self, frame: Gc<'gc, Frame>, opener: Option<Gc<'gc, Frame>>) {
+        frame.opener.set(self.gc, opener);
+    }
+
+    /// Every frame in the tree whose opener is `before` has `after` as it
+    /// instead: `after` is `before`'s browsing context from now (its
+    /// document went to another process, or came from one, and the frame
+    /// with it; Blink's `Frame::Swap` moves the opened frames over).
+    pub fn retarget_frame_openers(&self, before: Gc<'gc, Frame>, after: Gc<'gc, Frame>) {
+        let frames: Vec<Gc<'gc, Frame>> = self
+            .changes
+            .frame_tree
+            .attached
+            .borrow()
+            .iter()
+            .map(|(_, frame)| frame.get(self.gc))
+            .collect();
+        for frame in frames {
+            if frame
+                .opener
+                .get(self.gc)
+                .is_some_and(|opener| Gc::ptr_eq(opener, before))
+            {
+                frame.opener.set(self.gc, Some(after));
+            }
+        }
+    }
+
+    /// Whether `frame`'s top-level browsing context was made by script.
+    pub fn frame_opened_by_script(&self, frame: Gc<'gc, Frame>) -> bool {
+        frame.opened_by_script.get()
+    }
+
+    pub fn set_frame_opened_by_script(&self, frame: Gc<'gc, Frame>, opened: bool) {
+        frame.opened_by_script.set(opened);
+    }
+
+    /// Whether script has closed `frame`'s window.
+    pub fn frame_closing(&self, frame: Gc<'gc, Frame>) -> bool {
+        frame.closing.get()
+    }
+
+    pub fn set_frame_closing(&self, frame: Gc<'gc, Frame>, closing: bool) {
+        frame.closing.set(closing);
+    }
+
     /// A remote frame's sandbox flags, as the browser last told.
     pub fn frame_replicated_sandbox(&self, frame: Gc<'gc, Frame>) -> u32 {
         frame.replicated_sandbox.get()
@@ -536,6 +631,8 @@ impl<'gc> Cx<'_, 'gc> {
         for &at in &frames {
             gone.push(at.id.get());
             at.detached.set(true);
+            // It keeps what opened it no longer.
+            at.opener.set(self.gc, None);
             if let Some(owner) = at.owner.get(self.gc)
                 && let Some(data) = self.existing_element_data(owner)
                 && data

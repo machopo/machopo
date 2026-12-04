@@ -202,8 +202,8 @@ fn a_remote_frame_gone_changes_its_local_root() {
     drop((tree, frames));
 }
 
-/// A proxy whose opener is a window that is replaced has the new one; one
-/// whose opener's document went has none.
+/// A proxy whose opener's browsing context is another frame's now has
+/// that one's window; one whose opener's frame went has none.
 #[test]
 fn a_proxys_opener_follows_its_window() {
     let mut dom = Dom::new();
@@ -234,11 +234,11 @@ fn a_proxys_opener_follows_its_window() {
     );
     assert!(opener_of(&dom, Some(&tree.document)));
 
-    // Another's document gone: it keeps its own.
-    frames.clear_openers_to(&mut dom, [&tree.child_document]);
-    assert!(opener_of(&dom, Some(&tree.document)));
-    frames.clear_openers_to(&mut dom, [&tree.document]);
-    assert!(opener_of(&dom, None));
+    // Another's frame gone: it keeps its own, till that one's goes.
+    for (gone, left) in [(tree.child, Some(&tree.document)), (tree.root, None)] {
+        dom.mutate(|cx| cx.detach_frame(cx.frame(gone.0).unwrap()));
+        assert!(opener_of(&dom, left));
+    }
     drop((tree, frames));
 }
 
@@ -780,8 +780,13 @@ fn a_child_frame_is_made_realm_first_and_told_before_its_realm_is() {
             Some("https://a.test".to_owned()),
             sandbox,
             false,
-            "inner".to_owned()
+            // Its window's once its frame shows the document.
+            String::new()
         )
+    );
+    assert_eq!(
+        dom.read(|cx| cx.frame_name(cx.frame(id.0).unwrap())),
+        "inner"
     );
     let mut frames = dom.1.frames.borrow_mut();
     assert!(frames.get(id).unwrap().initial);
@@ -1260,10 +1265,13 @@ fn what_the_browser_tells_of_a_frame_here_is_its_windows() {
         window(&dom, &tree.child_document),
         (false, "inner".to_owned())
     );
-    assert!(frames.local_root_data(tree.root).unwrap().opened_by_script);
     // One not here: nothing.
     frames.set_opened_by_script(&mut dom, tree.remote);
     frames.set_frame_name(&mut dom, tree.remote, "none");
+    assert!(dom.read(|cx| {
+        let remote = cx.frame(tree.remote.0).unwrap();
+        !cx.frame_opened_by_script(remote) && cx.frame_name(remote).is_empty()
+    }));
 
     let same = |a: Option<NodeRoot>, b: &NodeRoot| {
         a.is_some_and(|a| dom.read(|cx| elise::Gc::ptr_eq(a.get(cx.gc), b.get(cx.gc))))
@@ -1644,8 +1652,8 @@ fn a_local_roots_first_document_takes_its_place_in_the_tree() {
     {
         let data = frames.local_root_data_mut(root).unwrap();
         data.opener = Some(FrameToken::Local(LocalFrameToken(ROOT)));
-        data.opened_by_script = true;
     }
+    frames.set_opened_by_script(&mut dom, root);
     let replaced = frames.take_replaced(&dom, root);
     assert!(replaced.is_some());
     assert!(frames.take_replaced(&dom, root).is_none());

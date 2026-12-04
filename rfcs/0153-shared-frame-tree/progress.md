@@ -20,6 +20,7 @@
 | 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 完成 | 2026-12-04 |
 | 4c. local root 的建立、銷毀、換成遠端 | 完成 | 2026-12-04 |
 | 5. 整份審核之後的修正和收尾 | 進行中 | |
+| 6. window 的名字、opener、script 開的、正在關閉搬到 `Frame`（第 36 條） | 做完，等審核 | |
 
 ## 驗收
 
@@ -552,3 +553,31 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 - 過時的註解：`dom_js` 的 `frames.rs` 的模組說明、`dom_api` 的 `FrameId` 和 `WindowOpen`、`dom` 的 `agent_cluster.rs`、`dom_wasm` 的 `lib.rs`。
 - 文件：`docs/architecture.md`（`dom`、`dom_api`、`dom_wasm`、`dom_js` 四列和 frame token 那一段）、`docs/test-gaps.md`（三列放錯位置的表格搬回表裡、一個已刪的函式名）、`crates/dom_api/README.md`、`crates/dom_js/README.md`、`crates/dom_wasm/README.md` 裡舊的 hook 名、欄位和預設值。
 - Mutation test：`mutations-review.toml` 加 `new_proxy` 的 4 條，共 29 條，全抓到。較早的清單裡指著那三處的幾條（4c 的 proxy 的 origin、token、sandbox 等）原文不在了，和其他套不上的一起處理。
+
+### 6. browsing context 的名字、opener、script 開的、正在關閉搬到 `Frame`（2026-12-04，Linux x86_64）
+
+已決定的事項第 36、37 條。
+
+**先查的**：離開 frame 的舊 window 讀到什麼。`dom_api` 的 `name`、`set_name`、`opener` 的 getter 本來就照 HTML 做（文件被 discard 的 window 回空字串、null，設了沒作用），`closed` 是「文件被 discard 或正在關閉」，所以搬到 frame 之後 script 看到的一樣。
+
+**改了什麼**：
+
+- `dom`：`Frame` 多四個欄位（`name`、`opener: Member<Frame>`、`opened_by_script`、`closing`）和它們的存取函式，`retarget_frame_openers`；`Window` 的五個欄位（opener 分 local 和遠端兩個）和 `RemoteWindow` 的五個拿掉，原本的存取函式簽名不變、經由 frame。`detach_frame` 清掉離開的 frame 自己的 opener；讀 opener 時它的 frame 已經離開樹就忘掉。
+- `dom_api`：`Frames::clear_openers_to` 和它的兩個呼叫點拿掉（opener 的 frame 離開樹就讀不到）；`retarget_openers` 改成找兩邊的 frame、交給 `dom`；`LocalRootData::opened_by_script` 拿掉（`set_opened_by_script` 當場寫到 frame）；`create_child` 和 `swap_remote_to_local` 的名字寫到 frame。
+- `dom_js`：`create_window_reusing` 裡換文件時把 opener、名字、script 開的、正在關閉從舊 window 帶到新 window、再把指向舊 window 的 opener 改指的那一段整段拿掉。
+
+**行為和原本不同的地方**：
+
+- **wasm 的 local root 導覽之後 window 的名字、opener 留著**（原本是空的：帶的那段只有 `dom_js` 有）。
+- **`retarget_openers` 的範圍**：原本只看這個 process 裡最上層的 window 和 proxy，現在是樹裡每個 frame。子 frame 沒有 opener，結果一樣。
+- **沒有 frame 的 window 設名字、opener 沒作用**（HTML：navigable 是 null 就返回）。production 的 window 都有 frame；測試裡 `machopoDom` 的 realm 的 window 沒有，`dom_js` 的 `shadow_dom::events_go_through_slots` 在最上層用 `var name` 當迴圈變數（等於設 `window.name`）因此壞了，改成 `label`。
+- **建子 frame 時名字在文件還沒被 frame 顯示之前就在 frame 上**：從 window 讀要等顯示之後，中間沒有讀它的程式。
+- **opener 的 frame 離開樹之後，`Cx::window_opener` 回 `None`**（原本回那個已經 discard 的 window，由呼叫者看它 discard 了沒）。`dom_api` 的 `opener` getter 本來就過濾掉；`dom_js` 的 `opener = null` 在 opener 已經走了時不再告訴 Browser `Disown`（原本會）。
+
+**留著沒簡化的**：`LocalRootData::opener`（Browser 在第一份文件 commit 之前說的 opener，commit 時才解析 token）和第一份文件才套用複製來的名字。frame 在建 local root 時就有了，兩件都可以當場寫到 frame 上，但那會改變「說的時候 opener 的 proxy 還沒建、commit 時才有」這種順序下的結果，沒有動。
+
+**新的測試**：`dom` 的 `frame_tree::a_frames_name_and_opener_are_its_windows_whatever_document_it_shows`、`an_opener_gone_is_none_and_one_replaced_is_followed`；改的：`dom` 的 `a_remote_window_without_its_frame_has_no_opener`（opener 要有 frame）、`dom_api` 的 `a_proxys_opener_follows_its_window`（frame 離開樹）、`a_child_frame_is_made_realm_first_and_told_before_its_realm_is`（名字從 frame 讀）、`dom_wasm` 的 `a_local_roots_frame_is_where_the_browser_said_in_the_tree`（導覽後名字留著）。
+
+**Mutation test**：`mutations-stage6.toml` 34 條，全抓到（第一輪漏 1 條：不是 local root 的 frame 被說成 script 開的，補了斷言）。
+
+**跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace --no-fail-fast`（60 個 binary，沒有失敗）。`bench.py calls` 沒有量：讀寫這四樣的路只在 `window.name`、`window.opener`、用名字找 window、`close()` 時走。

@@ -186,8 +186,7 @@ pub fn frames_gone<H: ScriptHost>(
     let removed = host.with_frames(|frames, _| frames.take_gone(local_root, direct, gone));
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
     host.terminate_workers(&documents);
-    host.with_frames(|frames, dom| {
-        frames.clear_openers_to(dom, &documents);
+    host.with_frames(|frames, _| {
         if let Some(sink) = frames
             .local_root_data(local_root)
             .and_then(|data| data.load_sink.as_ref())
@@ -216,7 +215,7 @@ pub fn destroy_local_root<H: ScriptHost>(
     let (data, removed) = host.with_frames(|frames, dom| frames.remove_local_root(dom, root))?;
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
     host.terminate_workers(&documents);
-    host.with_frames(|frames, dom| {
+    host.with_frames(|_, dom| {
         dom.mutate(|cx| {
             // Every frame below goes with it, its document discarded;
             // the root's leaves its remote parent's children.
@@ -224,7 +223,6 @@ pub fn destroy_local_root<H: ScriptHost>(
                 cx.detach_frame(frame);
             }
         });
-        frames.clear_openers_to(dom, &documents);
     });
     if let Some(sink) = &data.load_sink {
         for frame in &removed {
@@ -640,7 +638,6 @@ pub fn create_child<H: ScriptHost>(host: &mut H, owner: &NodeRoot) -> Option<Nod
         dom.mutate(|cx| {
             let doc = document.get(cx.gc);
             let owner = owner.get(cx.gc);
-            let window = cx.window_of(doc).expect("a realm's window");
             let parent_doc = cx.document_of(owner);
             cx.set_initial_about_blank(doc);
             // One sandboxed into an origin of its own has no other's,
@@ -650,7 +647,9 @@ pub fn create_child<H: ScriptHost>(host: &mut H, owner: &NodeRoot) -> Option<Nod
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
             // Its browsing context's name: its iframe's `name` attribute
             // as made.
-            cx.set_window_name(window, iframe_name(cx, owner));
+            if let Some(frame) = cx.frame(id.0) {
+                cx.set_frame_name(frame, iframe_name(cx, owner));
+            }
         });
         dom.read(|cx| frame_tree::set_tokens(cx, id, token.0, devtools_token));
         frames.set(LocalFrame::new(id, realm, document.clone(), true));
@@ -868,7 +867,6 @@ pub fn swap_remote_to_local<H: ScriptHost>(
     host.with_frames(|frames, dom| {
         dom.mutate(|cx| {
             let doc = document.get(cx.gc);
-            let window = cx.window_of(doc).expect("a realm's window");
             let parent_doc = cx.document_of(owner.get(cx.gc));
             cx.set_initial_about_blank(doc);
             // One sandboxed into an origin of its own has no other's,
@@ -876,10 +874,10 @@ pub fn swap_remote_to_local<H: ScriptHost>(
             cx.set_origin_source(doc, parent_doc);
             crate::set_document_sandbox(cx, doc, sandbox);
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
-            cx.set_window_name(window, replicated_name);
             crate::fill_initial_about_blank(cx, doc);
             if let Some(shown) = cx.frame(id.0) {
                 cx.set_frame_document(shown, doc);
+                cx.set_frame_name(shown, replicated_name);
             }
         });
         dom.read(|cx| frame_tree::set_tokens(cx, id, new_local.0, devtools_token));
@@ -1064,9 +1062,8 @@ impl<E: FrameEngine> Frames<E> {
     /// the tree, and what of its browsing context the browser told of
     /// (Blink's `Frame::Swap` of a provisional frame for its `RemoteFrame`
     /// and `WebLocalFrameImpl::InitializeCoreFrame`). With its `first`
-    /// document its window has the name the browser replicated, the
-    /// opener it told of (a popup's document came to this process) and
-    /// that script opened it, and what `replaced` (`take_replaced`) opened
+    /// document its window has the name the browser replicated and the
+    /// opener it told of (a popup's document came to this process), and what `replaced` (`take_replaced`) opened
     /// has that window as its opener. Its frame takes `replaced`'s place,
     /// the proxies below that one gone with it; with none, it is the
     /// child of its remote parent, the last, if it has one and isn't yet.
@@ -1086,9 +1083,6 @@ impl<E: FrameEngine> Frames<E> {
                 .local_root_data_mut(root)
                 .and_then(|data| data.opener.take())
                 .and_then(|opener| self.window_of_token(dom, opener));
-            let opened_by_script = self
-                .local_root_data(root)
-                .is_some_and(|data| data.opened_by_script);
             dom.mutate(|cx| {
                 let Some(window) = cx.window_of(document.get(cx.gc)) else {
                     return;
@@ -1098,9 +1092,6 @@ impl<E: FrameEngine> Frames<E> {
                 }
                 if let Some(opener) = &opener {
                     cx.set_window_opener(window, opener.get(cx));
-                }
-                if opened_by_script {
-                    cx.set_window_opened_by_script(window, true);
                 }
             });
             if let Some(replaced) = replaced {
@@ -1146,38 +1137,14 @@ impl<E: FrameEngine> Frames<E> {
         }
     }
 
-    /// Every window whose `opener` is `before` has `after` as it instead (a
-    /// browsing context's window changed: its document went to another
-    /// process, or came from one): the top-level windows here, and the
-    /// proxies'.
+    /// What `before`'s browsing context opened has `after`'s as its
+    /// opener instead: its document went to another process, or came
+    /// from one, and its frame is another (`Cx::retarget_frame_openers`).
     pub fn retarget_openers(&self, dom: &mut Dom, before: &WindowRoot, after: &WindowRoot) {
-        let tops: Vec<NodeRoot> = self
-            .iter()
-            .filter(|existing| self.is_main_frame(dom, existing.id))
-            .map(|existing| existing.document.clone())
-            .collect();
-        let remotes = self.remote_windows(dom);
         dom.mutate(|cx| {
-            let (Some(before), Some(after)) = (before.get(cx), after.get(cx)) else {
-                return;
-            };
-            for top in &tops {
-                if let Some(top) = cx.window_of(top.get(cx.gc))
-                    && cx
-                        .window_opener(top)
-                        .is_some_and(|opener| opener.ptr_eq(before))
-                {
-                    cx.set_window_opener(top, Some(after));
-                }
-            }
-            for remote in &remotes {
-                let remote = remote.get(cx.gc);
-                if cx
-                    .remote_window_opener(remote)
-                    .is_some_and(|opener| opener.ptr_eq(before))
-                {
-                    cx.set_remote_window_opener(remote, Some(after));
-                }
+            let frame = |window: &WindowRoot| cx.frame_of_window(window.get(cx)?);
+            if let (Some(before), Some(after)) = (frame(before), frame(after)) {
+                cx.retarget_frame_openers(before, after);
             }
         });
     }
@@ -1206,56 +1173,6 @@ impl<E: FrameEngine> Frames<E> {
                 Some(dom::DomWindow::Local(window)) => cx.set_window_opener(window, opener),
                 Some(dom::DomWindow::Remote(window)) => cx.set_remote_window_opener(window, opener),
                 None => {}
-            }
-        });
-    }
-
-    /// Clears `opener` on surviving top-level windows whose `opener` pointed at
-    /// any of the removed `documents`' windows, and clears `opener` on the removed
-    /// windows themselves, so discarded windows and documents are not kept alive
-    /// by `Member<Window>` GC edges.
-    pub fn clear_openers_to<'a>(
-        &self,
-        dom: &mut Dom,
-        documents: impl IntoIterator<Item = &'a NodeRoot>,
-    ) {
-        let surviving_tops: Vec<NodeRoot> = self
-            .iter()
-            .filter(|existing| self.is_main_frame(dom, existing.id))
-            .map(|existing| existing.document.clone())
-            .collect();
-        let remotes = self.remote_windows(dom);
-        dom.mutate(|cx| {
-            let removed_windows: Vec<_> = documents
-                .into_iter()
-                .filter_map(|doc| cx.window_of(doc.get(cx.gc)))
-                .collect();
-            if removed_windows.is_empty() {
-                return;
-            }
-            for &gone in &removed_windows {
-                cx.set_window_opener(gone, None);
-            }
-            for top in &surviving_tops {
-                if let Some(top) = cx.window_of(top.get(cx.gc))
-                    && cx.window_opener(top).is_some_and(|opener| {
-                        removed_windows
-                            .iter()
-                            .any(|&gone| opener.ptr_eq(gone.into()))
-                    })
-                {
-                    cx.set_window_opener(top, None);
-                }
-            }
-            for remote in &remotes {
-                let remote = remote.get(cx.gc);
-                if cx.remote_window_opener(remote).is_some_and(|opener| {
-                    removed_windows
-                        .iter()
-                        .any(|&gone| opener.ptr_eq(gone.into()))
-                }) {
-                    cx.set_remote_window_opener(remote, None);
-                }
             }
         });
     }

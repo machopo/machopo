@@ -20,25 +20,14 @@ pub struct RemoteWindow {
     /// Its frame, until that is gone: then it has no browsing context
     /// (its members answer as a discarded document's window's).
     pub(crate) frame: Member<Frame>,
-    /// Its browsing context's name, as the browser last told.
-    name: LocalExternal<Cell<String>>,
     /// Its document's origin, serialized, as the browser last told (`null`
     /// till it does, and for an opaque one): for what is said of it (a
     /// console message), never compared.
     origin: LocalExternal<Cell<String>>,
-    /// The window of the browsing context that opened its own, as the
-    /// browser told (a window of this process, or another remote one):
-    /// what another origin may read of it.
-    opener: Member<crate::Window>,
-    remote_opener: Member<RemoteWindow>,
-    /// Script here closed it (`close()`): `closed` from then on, before
-    /// the browser has taken its frame away (Blink's `window_is_closing_`).
-    closing: Cell<bool>,
-    /// Whether script opened its page, and how long that page's session
-    /// history is, as the browser last told of a top-level one (Blink's
-    /// `Page::OpenedByDOM` and `BackForwardLength` of a remote main
-    /// frame's page): whether script may close it.
-    opened_by_script: Cell<bool>,
+    /// How long its page's session history is, as the browser last told
+    /// of a top-level one (Blink's `BackForwardLength` of a remote main
+    /// frame's page): with whether script opened it, whether script may
+    /// close it.
     history_length: Cell<u32>,
     /// The global proxy (V8's): the engine's reference, which the DOM never
     /// reads.
@@ -112,12 +101,7 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             RemoteWindowInit {
                 frame: None,
-                name: LocalExternal::new(Cell::new(name)),
                 origin: LocalExternal::new(Cell::new("null".to_owned())),
-                opener: None,
-                remote_opener: None,
-                closing: Cell::new(false),
-                opened_by_script: Cell::new(false),
                 history_length: Cell::new(0),
                 wrapper: (),
                 location_wrapper: (),
@@ -125,6 +109,7 @@ impl<'gc> Cx<'_, 'gc> {
         );
         let frame = self.create_remote_frame(window, parent);
         frame.token.set(Some(token));
+        self.set_frame_name(frame, name);
         window.frame.set(self.gc, Some(frame));
         window
     }
@@ -137,13 +122,17 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `window`'s browsing context's name, as the browser last told.
     pub fn remote_window_name(&self, window: Gc<'gc, RemoteWindow>) -> String {
-        let name = window.name.take();
-        window.name.set(name.clone());
-        name
+        window
+            .frame
+            .get(self.gc)
+            .map(|frame| self.frame_name(frame))
+            .unwrap_or_default()
     }
 
     pub fn set_remote_window_name(&self, window: Gc<'gc, RemoteWindow>, name: String) {
-        window.name.set(name);
+        if let Some(frame) = window.frame.get(self.gc) {
+            self.set_frame_name(frame, name);
+        }
     }
 
     /// `window`'s document's origin, serialized, as the browser last told.
@@ -188,46 +177,52 @@ impl<'gc> Cx<'_, 'gc> {
         loading
     }
 
-    /// The window of the browsing context that opened `window`'s, as the
-    /// browser last told: one that has gone since is still it, for the
-    /// caller to see it discarded.
+    /// The window of the frame that opened `window`'s browsing context
+    /// (`Cx::frame_opener`), as it is now; none once `window`'s frame is
+    /// gone.
     pub fn remote_window_opener(&self, window: Gc<'gc, RemoteWindow>) -> Option<DomWindow<'gc>> {
-        match window.opener.get(self.gc) {
-            Some(opener) => Some(opener.into()),
-            None => window.remote_opener.get(self.gc).map(Into::into),
-        }
+        let opener = self.frame_opener(window.frame.get(self.gc)?)?;
+        self.frame_window(opener)
     }
 
-    /// `window`'s opener is `opener` now (none: it has none, or was
-    /// disowned).
+    /// `window`'s opener is `opener`'s browsing context now (none: it has
+    /// none, or was disowned).
     pub fn set_remote_window_opener(
         &self,
         window: Gc<'gc, RemoteWindow>,
         opener: Option<DomWindow<'gc>>,
     ) {
-        let (local, remote) = match opener {
-            Some(DomWindow::Local(opener)) => (Some(opener), None),
-            Some(DomWindow::Remote(opener)) => (None, Some(opener)),
-            None => (None, None),
-        };
-        window.opener.set(self.gc, local);
-        window.remote_opener.set(self.gc, remote);
+        if let Some(frame) = window.frame.get(self.gc) {
+            self.set_frame_opener(
+                frame,
+                opener.and_then(|opener| self.frame_of_window(opener)),
+            );
+        }
     }
 
     /// Whether script here closed `window`.
     pub fn remote_window_closing(&self, window: Gc<'gc, RemoteWindow>) -> bool {
-        window.closing.get()
+        window
+            .frame
+            .get(self.gc)
+            .is_some_and(|frame| self.frame_closing(frame))
     }
 
     /// Script here closed `window`.
     pub fn set_remote_window_closing(&self, window: Gc<'gc, RemoteWindow>) {
-        window.closing.set(true);
+        if let Some(frame) = window.frame.get(self.gc) {
+            self.set_frame_closing(frame, true);
+        }
     }
 
     /// Whether script opened `window`'s page, and how long its session
     /// history is, as the browser last told.
     pub fn remote_window_page_state(&self, window: Gc<'gc, RemoteWindow>) -> (bool, u32) {
-        (window.opened_by_script.get(), window.history_length.get())
+        let opened_by_script = window
+            .frame
+            .get(self.gc)
+            .is_some_and(|frame| self.frame_opened_by_script(frame));
+        (opened_by_script, window.history_length.get())
     }
 
     /// `window`'s page was opened by script or not, and its session
@@ -238,7 +233,9 @@ impl<'gc> Cx<'_, 'gc> {
         opened_by_script: bool,
         history_length: u32,
     ) {
-        window.opened_by_script.set(opened_by_script);
+        if let Some(frame) = window.frame.get(self.gc) {
+            self.set_frame_opened_by_script(frame, opened_by_script);
+        }
         window.history_length.set(history_length);
     }
 
@@ -287,8 +284,6 @@ impl<'gc> Cx<'_, 'gc> {
     /// `window`'s frame was detached: it has no browsing context.
     pub(crate) fn remote_window_frame_gone(&self, window: Gc<'gc, RemoteWindow>) {
         window.frame.set(self.gc, None);
-        window.opener.set(self.gc, None);
-        window.remote_opener.set(self.gc, None);
     }
 
     /// The remote window of `owner`'s (an `<iframe>`'s) browsing context,

@@ -44,9 +44,6 @@ pub struct LocalRootData<E: FrameEngine> {
     /// told before its first document committed (taken then: the window's
     /// `opener` has it from there on).
     pub opener: Option<FrameToken>,
-    /// Script opened its page, as the browser told before its first
-    /// document committed: that document's window is one script may close.
-    pub opened_by_script: bool,
     /// Its engine's own.
     pub engine: E::Root,
     /// This local root's mouse/hover/pointer state (reset on local-root commit).
@@ -229,7 +226,6 @@ impl<E: FrameEngine> Frames<E> {
                 remote_parent: None,
                 replaces: None,
                 opener: None,
-                opened_by_script: false,
                 replication: FrameReplicationState::default(),
                 engine,
                 event_handler: crate::EventHandler::default(),
@@ -429,20 +425,17 @@ impl<E: FrameEngine> Frames<E> {
     }
 
     /// Script opened local root `root`'s window (the browser says so as
-    /// it makes one `window.open` asked for): its window's, the one its
-    /// document has now and those to come.
+    /// it makes one `window.open` asked for): its frame's, whatever
+    /// document it shows.
     pub fn set_opened_by_script(&mut self, dom: &mut Dom, root: FrameId) {
-        if let Some(data) = self.local_root_data_mut(root) {
-            data.opened_by_script = true;
+        if !self.has_local_root(root) {
+            return;
         }
-        // One whose document has committed: its window's.
-        if let Some(document) = self.document(root) {
-            dom.mutate(|cx| {
-                if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                    cx.set_window_opened_by_script(window, true);
-                }
-            });
-        }
+        dom.mutate(|cx| {
+            if let Some(frame) = cx.frame(root.0) {
+                cx.set_frame_opened_by_script(frame, true);
+            }
+        });
     }
 
     /// What the browser tells of proxy `token`'s page: whether script

@@ -648,7 +648,11 @@ fn a_remote_window_without_its_frame_has_no_opener() {
     dom.mutate(|cx| {
         let top = || cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(None));
         let opener = top();
-        let local = cx.window_of(cx.document_of(shown(cx, None))).unwrap();
+        // An opener is a frame: a window no frame shows opened nothing.
+        let frame = cx.create_frame(None);
+        let local = cx
+            .window_of(cx.document_of(shown(cx, Some(frame))))
+            .unwrap();
         let (by_local, by_remote) = (top(), top());
         cx.set_remote_window_opener(by_local, Some(local.into()));
         cx.set_remote_window_opener(by_remote, Some(opener.into()));
@@ -760,5 +764,135 @@ fn a_srcdoc_document_out_of_its_frame_keeps_its_base_url() {
         cx.set_attribute(base_element, "href", "https://example.test/second/");
         assert_eq!(base(detached), "https://example.test/first/");
         assert_eq!(base(replaced), "https://example.test/first/");
+    });
+}
+
+/// A browsing context's name, its opener, that script opened it and that
+/// it is closing are its frame's: each document the frame shows has them
+/// through its window, and a window whose document left the frame has
+/// none.
+#[test]
+fn a_frames_name_and_opener_are_its_windows_whatever_document_it_shows() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let opener_frame = cx.create_frame(None);
+        let opener = cx
+            .window_of(cx.document_of(shown(cx, Some(opener_frame))))
+            .unwrap();
+        let frame = cx.create_frame(None);
+        let first = cx
+            .window_of(cx.document_of(shown(cx, Some(frame))))
+            .unwrap();
+        let about = |window| {
+            (
+                cx.window_name(window),
+                cx.window_opener(window)
+                    .is_some_and(|its| its.ptr_eq(opener.into())),
+                cx.window_opened_by_script(window),
+                cx.window_closing(window),
+            )
+        };
+        assert_eq!(about(first), (String::new(), false, false, false));
+
+        cx.set_window_name(first, "named".to_owned());
+        cx.set_window_opener(first, Some(opener.into()));
+        cx.set_window_opened_by_script(first, true);
+        cx.set_window_closing(first, true);
+        assert_eq!(about(first), ("named".to_owned(), true, true, true));
+        assert_eq!(cx.frame_name(frame), "named");
+        assert!(
+            cx.frame_opener(frame)
+                .is_some_and(|its| Gc::ptr_eq(its, opener_frame))
+        );
+        assert!(cx.frame_opened_by_script(frame) && cx.frame_closing(frame));
+
+        // Its next document's window has them; the one before has none,
+        // and setting them through it changes nothing.
+        let second = cx
+            .window_of(cx.document_of(shown(cx, Some(frame))))
+            .unwrap();
+        assert_eq!(about(second), ("named".to_owned(), true, true, true));
+        assert_eq!(about(first), (String::new(), false, false, false));
+        cx.set_window_name(first, "late".to_owned());
+        cx.set_window_opener(first, None);
+        cx.set_window_opened_by_script(first, false);
+        cx.set_window_closing(first, false);
+        assert_eq!(about(second), ("named".to_owned(), true, true, true));
+
+        // The opener's next document's window is the opener.
+        let next = cx
+            .window_of(cx.document_of(shown(cx, Some(opener_frame))))
+            .unwrap();
+        assert!(
+            cx.window_opener(second)
+                .is_some_and(|its| its.ptr_eq(next.into()))
+        );
+        cx.set_window_opener(second, None);
+        assert!(cx.window_opener(second).is_none());
+        cx.set_window_closing(second, false);
+        cx.set_window_opened_by_script(second, false);
+        assert_eq!(about(second), ("named".to_owned(), false, false, false));
+    });
+}
+
+/// An opener that leaves the tree is no opener, and a frame that leaves
+/// keeps none; what a frame opened follows it to the frame that takes its
+/// place.
+#[test]
+fn an_opener_gone_is_none_and_one_replaced_is_followed() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let top = |token: u8| {
+            let window = cx.create_remote_window(
+                [token; 16],
+                "told".to_owned(),
+                RemoteWindowParent::Top(None),
+            );
+            (window, cx.frame_of_window(window.into()).unwrap())
+        };
+        let (opener_window, opener) = top(1);
+        let (opened_window, opened) = top(2);
+        let (_, other) = top(3);
+        let (_, after) = top(4);
+        assert_eq!(cx.remote_window_name(opened_window), "told");
+        assert_eq!(cx.frame_name(opened), "told");
+        cx.set_remote_window_opener(opened_window, Some(opener_window.into()));
+        cx.set_frame_opener(other, Some(opened));
+
+        // Only what `opener` opened follows it.
+        cx.retarget_frame_openers(opener, after);
+        assert!(
+            cx.frame_opener(opened)
+                .is_some_and(|its| Gc::ptr_eq(its, after))
+        );
+        assert!(
+            cx.frame_opener(other)
+                .is_some_and(|its| Gc::ptr_eq(its, opened))
+        );
+
+        // Script here closed it, as the browser said script opened it.
+        cx.set_remote_window_closing(opened_window);
+        cx.set_remote_window_page_state(opened_window, true, 3);
+        assert!(cx.remote_window_closing(opened_window));
+        assert!(cx.frame_closing(opened) && cx.frame_opened_by_script(opened));
+        assert_eq!(cx.remote_window_page_state(opened_window), (true, 3));
+        cx.set_remote_window_name(opened_window, "renamed".to_owned());
+        assert_eq!(cx.frame_name(opened), "renamed");
+
+        // Its opener gone: none. Gone itself: nothing of its frame's.
+        cx.detach_frame(after);
+        assert!(cx.frame_opener(opened).is_none());
+        assert!(cx.remote_window_opener(opened_window).is_none());
+        cx.set_frame_opener(opened, Some(other));
+        cx.detach_frame(opened);
+        assert!(cx.frame_opener(opened).is_none());
+        assert_eq!(cx.remote_window_name(opened_window), "");
+        assert!(!cx.remote_window_closing(opened_window));
+        assert_eq!(cx.remote_window_page_state(opened_window), (false, 3));
+        cx.set_remote_window_name(opened_window, "late".to_owned());
+        cx.set_remote_window_closing(opened_window);
+        cx.set_remote_window_page_state(opened_window, true, 4);
+        assert_eq!(cx.frame_name(opened), "renamed");
+        assert_eq!(cx.remote_window_page_state(opened_window), (false, 4));
     });
 }

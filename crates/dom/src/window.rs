@@ -72,28 +72,6 @@ pub struct Window {
     /// positive infinity until user input activates it, negative infinity
     /// once its transient activation is consumed.
     last_activation: Cell<f64>,
-    /// The window of the browsing context that opened this one's
-    /// (`window.open`: HTML's opener browsing context, its active
-    /// window), for a top-level one; none for one opened with noopener,
-    /// one script set `opener` to null on, or one no page opened. The
-    /// engine moves it on as either navigates (`Cx::set_window_opener`).
-    opener: Member<Window>,
-    /// Its opener, if that is a window of another process (then `opener`
-    /// is none: it has one or the other).
-    remote_opener: Member<crate::RemoteWindow>,
-    /// Its browsing context's name (`window.name`, HTML's navigable's
-    /// target name): an iframe's `name` as it was made, a new window's as
-    /// `window.open` named it, or what script set; the engine moves it on
-    /// as the browsing context navigates.
-    name: LocalExternal<Cell<String>>,
-    /// Its top-level browsing context was made by script (`window.open`:
-    /// HTML's "is created by script", Blink's `Page::OpenedByDOM`), which
-    /// script may close; the engine moves it on as it navigates.
-    opened_by_script: Cell<bool>,
-    /// Script has called `window.close()` on this browsing context (HTML's
-    /// "is closing"): `window.closed` reads true immediately, before the
-    /// browser tears down the tab.
-    closing: Cell<bool>,
     /// Its `customElements`, once asked for.
     pub(crate) custom_elements: Member<crate::CustomElementRegistry>,
     /// HTML's current event (`window.event`): the event whose listener of
@@ -352,11 +330,6 @@ impl<'gc> Cx<'_, 'gc> {
                 focus_visible: Cell::new(true),
                 agent_group: Cell::new(0),
                 last_activation: Cell::new(f64::INFINITY),
-                opener: None,
-                remote_opener: None,
-                name: LocalExternal::new(Cell::new(String::new())),
-                opened_by_script: Cell::new(false),
-                closing: Cell::new(false),
                 custom_elements: None,
                 current_event: None,
                 wrapper: (),
@@ -390,60 +363,72 @@ impl<'gc> Cx<'_, 'gc> {
         self.set_window_history_state(window, None);
     }
 
-    /// The window of the browsing context that opened `window`'s, as
-    /// last set: one that has gone since (its page closed, its iframe
-    /// removed) is still it, for the caller to see it discarded.
-    pub fn window_opener(&self, window: Gc<'gc, Window>) -> Option<crate::DomWindow<'gc>> {
-        match window.opener.get(self.gc) {
-            Some(opener) => Some(opener.into()),
-            None => window.remote_opener.get(self.gc).map(Into::into),
-        }
+    /// The frame that shows `window`'s document: its browsing context's,
+    /// none once its document left it.
+    fn window_frame(&self, window: Gc<'gc, Window>) -> Option<Gc<'gc, crate::Frame>> {
+        self.frame_of_document(self.window_document(window))
     }
 
-    /// `window`'s opener is `opener` now (a new window's; none: HTML's
-    /// disowning, `opener = null`).
+    /// The window of the frame that opened `window`'s browsing context
+    /// (`Cx::frame_opener`), as it is now; none for a window whose
+    /// document left its frame.
+    pub fn window_opener(&self, window: Gc<'gc, Window>) -> Option<crate::DomWindow<'gc>> {
+        let opener = self.frame_opener(self.window_frame(window)?)?;
+        self.frame_window(opener)
+    }
+
+    /// `window`'s browsing context's opener is `opener`'s now (a new
+    /// window's; none: HTML's disowning, `opener = null`).
     pub fn set_window_opener(
         &self,
         window: Gc<'gc, Window>,
         opener: Option<crate::DomWindow<'gc>>,
     ) {
-        let (local, remote) = match opener {
-            Some(crate::DomWindow::Local(opener)) => (Some(opener), None),
-            Some(crate::DomWindow::Remote(opener)) => (None, Some(opener)),
-            None => (None, None),
-        };
-        window.opener.set(self.gc, local);
-        window.remote_opener.set(self.gc, remote);
+        if let Some(frame) = self.window_frame(window) {
+            self.set_frame_opener(
+                frame,
+                opener.and_then(|opener| self.frame_of_window(opener)),
+            );
+        }
     }
 
-    /// `window`'s browsing context's name (`window.name`).
+    /// `window`'s browsing context's name (`window.name`); empty for a
+    /// window whose document left its frame.
     pub fn window_name(&self, window: Gc<'gc, Window>) -> String {
-        let name = window.name.take();
-        window.name.set(name.clone());
-        name
+        self.window_frame(window)
+            .map(|frame| self.frame_name(frame))
+            .unwrap_or_default()
     }
 
     /// `window`'s browsing context's name is `name` now.
     pub fn set_window_name(&self, window: Gc<'gc, Window>, name: String) {
-        window.name.set(name);
+        if let Some(frame) = self.window_frame(window) {
+            self.set_frame_name(frame, name);
+        }
     }
 
     /// Whether `window`'s top-level browsing context was made by script.
     pub fn window_opened_by_script(&self, window: Gc<'gc, Window>) -> bool {
-        window.opened_by_script.get()
+        self.window_frame(window)
+            .is_some_and(|frame| self.frame_opened_by_script(frame))
     }
 
     pub fn set_window_opened_by_script(&self, window: Gc<'gc, Window>, opened: bool) {
-        window.opened_by_script.set(opened);
+        if let Some(frame) = self.window_frame(window) {
+            self.set_frame_opened_by_script(frame, opened);
+        }
     }
 
     /// Whether `window.close()` has marked `window`'s browsing context as closing.
     pub fn window_closing(&self, window: Gc<'gc, Window>) -> bool {
-        window.closing.get()
+        self.window_frame(window)
+            .is_some_and(|frame| self.frame_closing(frame))
     }
 
     pub fn set_window_closing(&self, window: Gc<'gc, Window>, closing: bool) {
-        window.closing.set(closing);
+        if let Some(frame) = self.window_frame(window) {
+            self.set_frame_closing(frame, closing);
+        }
     }
 
     /// `window` activated (HTML's activation notification steps, for each

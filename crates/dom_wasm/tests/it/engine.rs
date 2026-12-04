@@ -1329,15 +1329,21 @@ fn a_local_roots_frame_is_where_the_browser_said_in_the_tree() {
     assert_eq!(parent, Some(TOP.0));
     assert_eq!(children, [Some(here.0), Some(SIBLING.0)]);
     assert_eq!(name, "here");
-    // Its next document isn't its first: the name told of is not taken
-    // anew (a guest's window keeps none from one document to the next).
+    // Its next document's window has the name its frame has by then:
+    // the one told of is not taken anew.
+    engine.dom_mut().mutate(|cx| {
+        cx.set_window_name(
+            cx.window_of(document.get(cx.gc)).unwrap(),
+            "changed".to_owned(),
+        );
+    });
     let next = engine
         .create_window(root, "https://a.test/next", Instant::now())
         .unwrap();
     let name = engine
         .dom_mut()
         .read(|cx| cx.window_name(cx.window_of(next.get(cx.gc)).unwrap()));
-    assert_eq!(name, "");
+    assert_eq!(name, "changed");
 
     // The main frame's document comes to this process: its local root
     // takes the proxy's place, and those below the proxy go.
