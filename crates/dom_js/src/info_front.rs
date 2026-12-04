@@ -2337,16 +2337,11 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&dom_api::WindowRoot>,
+        origin: dom_api::RealmOrigin,
     ) -> (crate::frames::Realm, dom::NodeRoot) {
         self.info.with_scope(|mut scope, _| {
-            crate::frames::create_realm(&mut scope, cross_origin_isolated, proxy_of)
+            crate::frames::create_realm(&mut scope, cross_origin_isolated, proxy_of, origin)
         })
-    }
-
-    fn set_realm_origin(&mut self, realm: &crate::frames::Realm, origin: dom_api::RealmOrigin) {
-        self.info.with_scope(|mut scope, _| {
-            crate::frames::set_realm_origin(&mut scope, realm, origin);
-        });
     }
 
     fn realm_made(

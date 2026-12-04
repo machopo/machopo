@@ -40,6 +40,7 @@ enum {
     KEEPS = 0x100,
     PRINTS = 0x200,
     UNFRAMES = 0x400,
+    FRAMES = 0x800,
 };
 
 // The handle a listener kept of its event (`KEEPS`), which was its for
@@ -108,6 +109,15 @@ void exports_script_handle_event(uint32_t callback, script_object_t event) {
     }
     if ((callback & STOPS) && !machopo_dom_dom_event_stop_propagation(event, &err)) __builtin_trap();
     if (callback & TRAPS) __builtin_trap();
+    if (callback & FRAMES) {
+        // An iframe put in, within the page's dispatch.
+        script_string_t tag = s("iframe");
+        node_t frame, appended;
+        if (!machopo_dom_dom_document_create_element(page, &tag, &frame, &err)
+            || !machopo_dom_dom_node_append_child(page_root, frame, &appended, &err)) {
+            __builtin_trap();
+        }
+    }
     if (callback & UNFRAMES) {
         // The iframe taken out, within the page's dispatch.
         node_t removed;
@@ -261,6 +271,13 @@ script_callback_code_t exports_script_start(node_t document) {
         struct timespec time = {0, 5000000};
         nanosleep(&time, NULL);
         say(document, root.val, "after the wait");
+    } else if (strcmp(which, "unload") == 0 || strcmp(which, "unload-frame") == 0) {
+        // Its window's `unload` heard; an iframe put in as it is.
+        machopo_dom_dom_option_window_t view;
+        if (!machopo_dom_dom_document_default_view(document, &view, &err) || !view.is_some) {
+            __builtin_trap();
+        }
+        listen(view.val, "unload", which[6] != 0 ? 7 | FRAMES : 7, false);
     } else if (strcmp(which, "window") == 0) {
         // The document's window, the same each time, and back; its
         // location, read and its fragment set.

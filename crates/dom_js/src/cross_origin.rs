@@ -1,7 +1,7 @@
 //! HTML's cross-origin objects
 //! (https://html.spec.whatwg.org/#cross-origin-objects): a `Window` and a
 //! `Location` reached from a realm of another origin (another security
-//! token: `frames::set_security_token`). V8's access check refuses the
+//! token: `frames::set_origin_token`). V8's access check refuses the
 //! access (`may_access`: for a window V8 asks only when the tokens differ;
 //! for a location, at each access) and the object's properties go through
 //! the interceptors here instead (Blink's `V8Window` and `V8Location`

@@ -904,6 +904,22 @@ fn a_frame_that_goes_takes_its_documents_scripts() {
     assert_eq!(page.said(&before), ["before the wait"]);
 }
 
+/// The scripts of a child frame's document go as its frame is swapped for
+/// a proxy (its next document is another process's); its parent's go on.
+#[test]
+fn a_frame_swapped_for_a_proxy_takes_its_documents_scripts() {
+    let (mut page, _, before) = sleeping();
+    let (child, token) = page.child();
+    assert_eq!(
+        page.engine.swap_local_to_remote(token, REMOTE, told("kid")),
+        Some(child)
+    );
+    assert!(page.wake(), "the parent's script");
+    let top = page.document.clone();
+    assert_eq!(page.said(&top), ["before the wait", "after the wait"]);
+    assert_eq!(page.said(&before), ["before the wait"]);
+}
+
 /// A local root's new document takes the scripts of the frames that were
 /// in the one before, with its own.
 #[test]
@@ -1042,4 +1058,46 @@ fn an_iframe_a_guests_listener_takes_out_goes_after_the_dispatch() {
     let log = page.take_log();
     assert!(log.contains(&Told::Detached(FrameToken::Local(token))));
     assert!(log.contains(&Told::NoView(child)));
+}
+
+/// A document unloads with the documents of the frames in it, each
+/// hearing its window's `unload`; an initial `about:blank` fires none and
+/// has no unload timing.
+#[test]
+fn a_document_unloads_with_those_of_the_frames_in_it() {
+    let mut page = Framed::new();
+    page.iframe(&[]);
+    let (child, _) = page.child();
+    assert!(page.engine.unload_document(child).is_none(), "its initial");
+
+    let document = page.load(child, "https://a.test/child", "unload");
+    page.run(child);
+    page.set_case("unload");
+    page.run(page.root);
+    let top = page.document.clone();
+    assert_eq!(page.said(&top), [""; 0]);
+
+    assert!(page.engine.unload_document(page.root).is_some());
+    assert_eq!(page.said(&top), ["7:unload elsewhere"]);
+    assert_eq!(page.said(&document), ["7:unload elsewhere"]);
+}
+
+/// An iframe a listener puts in as its document unloads gets no frame:
+/// not within the dispatch, and not in the work after it either.
+#[test]
+fn no_frame_is_made_in_a_document_as_it_unloads() {
+    let mut page = Framed::new();
+    page.set_case("unload-frame");
+    page.run(page.root);
+    page.take_log();
+    assert!(page.engine.unload_document(page.root).is_some());
+    let top = page.document.clone();
+    // Its listener's number has the flag that puts the iframe in.
+    assert_eq!(page.said(&top), ["2055:unload elsewhere"]);
+    page.engine.perform_microtask_checkpoint();
+    assert!(page.engine.child_frames(page.root).is_empty());
+    assert_eq!(page.take_log(), []);
+    // Its unloading over, one put in has its frame again.
+    page.iframe(&[]);
+    page.child();
 }

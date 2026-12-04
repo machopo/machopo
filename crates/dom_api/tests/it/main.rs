@@ -508,12 +508,14 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
     }
 
     /// As `new_root_realms`: `open_window` asks a front that opens windows alone.
-    fn create_window_realm(&mut self, _: bool, _: Option<&dom_api::WindowRoot>) -> ((), NodeRoot) {
+    fn create_window_realm(
+        &mut self,
+        _: bool,
+        _: Option<&dom_api::WindowRoot>,
+        _: dom_api::RealmOrigin,
+    ) -> ((), NodeRoot) {
         unreachable!("no member opens a window through this front")
     }
-
-    /// As `new_root_realms`.
-    fn set_realm_origin(&mut self, _: &(), _: dom_api::RealmOrigin) {}
 
     /// As `new_root_realms`.
     fn realm_made(
@@ -1320,11 +1322,13 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
         Some(())
     }
 
-    /// A window of a new document, and no realm.
+    /// A window of a new document, and no realm: what it was asked with,
+    /// the origin on a line of its own.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&dom_api::WindowRoot>,
+        origin: dom_api::RealmOrigin,
     ) -> ((), NodeRoot) {
         // Whose window proxy it takes: a proxy's (`true`), or the window's
         // of the document its frame showed before.
@@ -1336,6 +1340,7 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
             }
         };
         self.hook(format!("realm {cross_origin_isolated} {proxy}"));
+        self.hook(format!("origin {origin:?}"));
         let document = self.mutate(|cx| {
             let document = cx.create_document(true);
             cx.set_document_url(document, "about:blank");
@@ -1343,10 +1348,6 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
             cx.root(document)
         });
         ((), document)
-    }
-
-    fn set_realm_origin(&mut self, (): &(), origin: dom_api::RealmOrigin) {
-        self.hook(format!("origin {origin:?}"));
     }
 
     fn realm_made(

@@ -1,0 +1,30 @@
+# A wasm document in a wasm document's iframe, in the same renderer: each
+# runs its own guest (the page's says hello, the child's listens). A click
+# of the mouse at the checkbox the child's guest made calls its listeners
+# in the event's order, and what is typed into the child's field is its
+# document's `keydown` listener's; the page's guest hears neither.
+window size=800x600
+navigate pages/wasm-frames.html
+wait-loaded
+wait-text html>p "hello from wasm"
+frame iframe
+wait-text #static "The child"
+frame top
+screenshot before
+
+frame iframe
+click #subject
+wait-text html>p "1:click of subject at root button 0 detail 1"
+wait-text html>p+p "2:click of subject at subject button 0 detail 1"
+wait-text html>p+p+p "3:click of subject at root button 0 detail 1"
+
+# The field clicked (the root's two listeners hear that click too) has the
+# focus: the key typed is its frame's.
+click #field
+wait-text html>p+p+p+p "1:click at root button 0 detail 1"
+wait-text html>p+p+p+p+p "3:click at root button 0 detail 1"
+type "h"
+wait-text html>p+p+p+p+p+p "4:keydown elsewhere key h"
+frame top
+wait-text html>p "hello from wasm"
+screenshot listened

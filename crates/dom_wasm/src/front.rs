@@ -1090,15 +1090,13 @@ impl<'r, 'g, A: ReadArgs> dom_api::typed::ScriptFront for WasmFront<'r, 'g, A> {
         &mut self,
         cross_origin_isolated: bool,
         _: Option<&dom_api::WindowRoot>,
+        _: dom_api::RealmOrigin,
     ) -> ((), dom::NodeRoot) {
         (
             (),
             crate::blank_window(&mut self.dom.borrow_mut(), cross_origin_isolated),
         )
     }
-
-    /// No realm is made in a member's call.
-    fn set_realm_origin(&mut self, _: &(), _: dom_api::RealmOrigin) {}
 
     /// No realm is made in a member's call.
     fn realm_made(

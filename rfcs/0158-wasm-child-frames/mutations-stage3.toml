@@ -49,8 +49,8 @@ to = '''        host.with_frames(|frames, dom| frames.take_replaced(dom, frame).
 [[mutant]]
 name = "a new document's realm has a window proxy of its own"
 file = "crates/dom_api/src/frame_ops.rs"
-from = '''host.create_window_realm(cross_origin_isolated, proxy_of.as_ref());'''
-to = '''host.create_window_realm(cross_origin_isolated, proxy_of.as_ref().filter(|_| false));'''
+from = '''host.create_window_realm(cross_origin_isolated, proxy_of.as_ref(), origin);'''
+to = '''host.create_window_realm(cross_origin_isolated, proxy_of.as_ref().filter(|_| false), origin);'''
 
 [[mutant]]
 name = "a new document's realm takes no window proxy of the document before"
@@ -71,8 +71,8 @@ to = '''        .map(WindowRoot::Local);'''
 [[mutant]]
 name = "a new document's realm is never cross-origin isolated"
 file = "crates/dom_api/src/frame_ops.rs"
-from = '''host.create_window_realm(cross_origin_isolated, proxy_of.as_ref());'''
-to = '''host.create_window_realm(false, proxy_of.as_ref());'''
+from = '''host.create_window_realm(cross_origin_isolated, proxy_of.as_ref(), origin);'''
+to = '''host.create_window_realm(false, proxy_of.as_ref(), origin);'''
 
 [[mutant]]
 name = "an about: document's realm is of its URL's origin"
@@ -102,14 +102,6 @@ file = "crates/dom_api/src/frame_ops.rs"
 from = '''            Ok(origin) if origin.is_tuple() => RealmOrigin::Tuple(origin),
             _ => RealmOrigin::Opaque,'''
 to = '''            _ => RealmOrigin::Opaque,'''
-
-[[mutant]]
-name = "a new document's realm is given no origin"
-file = "crates/dom_api/src/frame_ops.rs"
-from = '''    host.set_realm_origin(&realm, origin);
-    let (document_id, direct, detached)'''
-to = '''    drop(origin);
-    let (document_id, direct, detached)'''
 
 [[mutant]]
 name = "a new document stays at about:blank"

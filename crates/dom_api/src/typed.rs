@@ -431,14 +431,8 @@ pub trait ScriptFront: Front {
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&crate::WindowRoot>,
-    ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot);
-
-    /// `ScriptHost::set_realm_origin`.
-    fn set_realm_origin(
-        &mut self,
-        realm: &<Self::Engine as crate::FrameEngine>::Frame,
         origin: crate::RealmOrigin,
-    );
+    ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot);
 
     /// `ScriptHost::realm_made`.
     fn realm_made(
@@ -2019,21 +2013,16 @@ pub trait ScriptHost {
     /// from before its frame went), or the window of the document its
     /// frame showed before this one (`FrameHost::realm_left` told), so
     /// that the window script holds stays the same object as its document
-    /// comes back to this process, or changes. Every engine makes one: an
-    /// iframe has a browsing context whatever its document's scripts are.
+    /// comes back to this process, or changes. The realm is of `origin`
+    /// to the engine's own checks between realms, from the first: no realm
+    /// is without one. Every engine makes one: an iframe has a browsing
+    /// context whatever its document's scripts are.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&crate::WindowRoot>,
-    ) -> (<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot);
-
-    /// `realm`, just made, is of `origin` to the engine's own checks
-    /// between realms.
-    fn set_realm_origin(
-        &mut self,
-        realm: &<Self::Engine as crate::FrameEngine>::Frame,
         origin: crate::RealmOrigin,
-    );
+    ) -> (<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot);
 
     /// `realm` is made for the frame DevTools knows by `devtools`, under
     /// `local_root` (itself, if `is_local_root`), its origin that of
@@ -2643,16 +2632,10 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&crate::WindowRoot>,
-    ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot) {
-        self.0.create_window_realm(cross_origin_isolated, proxy_of)
-    }
-
-    fn set_realm_origin(
-        &mut self,
-        realm: &<Self::Engine as crate::FrameEngine>::Frame,
         origin: crate::RealmOrigin,
-    ) {
-        self.0.set_realm_origin(realm, origin);
+    ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot) {
+        self.0
+            .create_window_realm(cross_origin_isolated, proxy_of, origin)
     }
 
     fn realm_made(
@@ -9786,12 +9769,10 @@ mod tests {
             &mut self,
             _: bool,
             _: Option<&crate::WindowRoot>,
+            _: crate::RealmOrigin,
         ) -> ((), dom::NodeRoot) {
             unreachable!("the members it binds open no window")
         }
-
-        /// No realm made.
-        fn set_realm_origin(&mut self, _: &(), _: crate::RealmOrigin) {}
 
         /// No realm made.
         fn realm_made(

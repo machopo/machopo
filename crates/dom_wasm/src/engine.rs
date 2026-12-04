@@ -1,7 +1,7 @@
 //! wasmtime as a script engine (`dom_api::ScriptEngine`): documents whose
 //! scripts are wasm components. The engine owns the DOM and lends it to the
 //! guests for each turn of theirs (`WasmDom::lend_page`); each script is a
-//! store in a shared `StoreSet`, whose `start` gets its local root's
+//! store in a shared `StoreSet`, whose `start` gets its frame's
 //! document, and whose listeners the DOM's dispatch calls through its
 //! `handle-event`. There is no JS: no realm, no timer or observer of
 //! script's, no inspector, so the calls for those do nothing, and the DOM's
@@ -204,18 +204,17 @@ impl ScriptHost for Host<'_> {
         None
     }
 
-    /// The window and its document: a wasm frame has no realm, and the
-    /// window it takes the place of had no wrapper to hand on.
+    /// The window and its document: a wasm frame has no realm (a window's
+    /// document is checked by its origin alone), and the window it takes
+    /// the place of had no wrapper to hand on.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
         _: Option<&dom_api::WindowRoot>,
+        _: dom_api::RealmOrigin,
     ) -> ((), NodeRoot) {
         ((), crate::blank_window(self.dom(), cross_origin_isolated))
     }
-
-    /// No realm: a window's document is checked by its origin alone.
-    fn set_realm_origin(&mut self, _: &(), _: dom_api::RealmOrigin) {}
 
     /// No realm: a window's document is checked by its origin alone.
     fn realm_made(
@@ -1147,9 +1146,27 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn unload_document(&mut self, frame: FrameId) -> Option<(Instant, Instant)> {
-        let document = self.root_document(frame)?;
-        let unloaded = dom_api::unload_document(&mut self.host(), &document);
-        self.perform_microtask_checkpoint();
+        let (document, initial) = {
+            let shown = self.frames.get(frame)?;
+            (shown.document.clone(), shown.initial)
+        };
+        // No frame is made in it, and none of it navigates, until those
+        // below it have unloaded too: across the checkpoint, where an
+        // iframe a listener put in would get its frame.
+        self.dom()
+            .mutate(|cx| cx.change_unload_counter(document.get(cx.gc), true));
+        let unloaded = if initial {
+            None
+        } else {
+            let unloaded = dom_api::unload_document(&mut self.host(), &document);
+            self.perform_microtask_checkpoint();
+            unloaded
+        };
+        for child in dom_api::ScriptEngine::child_frames(self, frame) {
+            self.unload_document(child);
+        }
+        self.dom()
+            .mutate(|cx| cx.change_unload_counter(document.get(cx.gc), false));
         unloaded
     }
 

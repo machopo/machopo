@@ -1,0 +1,15 @@
+<!doctype html>
+<html data-case="hello">
+<meta name="script" content="wasm">
+<title>A wasm document with a wasm document in an iframe</title>
+<style>
+  body { margin: 0; }
+  iframe { display: block; width: 600px; height: 300px; border: 0; }
+</style>
+<body>
+<h1 id="static">The page</h1>
+<!-- wasm-frames.txt's page. Its guest says hello (a paragraph appended to
+     the root element); the iframe's document is a wasm document of the
+     same site, in this renderer, with a guest of its own that listens. -->
+<iframe src="wasm-frames-child.html"></iframe>
+<script type="application/wasm" src="../../../crates/dom_wasm/tests/guests/page.wasm"></script>

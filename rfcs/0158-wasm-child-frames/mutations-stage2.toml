@@ -56,12 +56,14 @@ to = '''        self.frames.ids_in(dom, root)'''
 name = "a wasm root's frames as made are its own alone"
 file = "crates/dom_wasm/src/engine.rs"
 from = '''            .map(|dom| self.frames.ids_in(dom, root))
-            .unwrap_or_default()'''
+            .unwrap_or_default()
+    }'''
 to = '''            .map(|dom| self.frames.ids_in(dom, root))
             .unwrap_or_default()
             .into_iter()
             .take(1)
-            .collect()'''
+            .collect()
+    }'''
 
 [[mutant]]
 name = "a wasm root's rendering update keeps no list of documents"
@@ -224,28 +226,6 @@ file = "crates/dom_wasm/src/engine.rs"
 from = '''                dom_api::init_focused_frame_local(cx, top, document.get(cx.gc));'''
 to = '''                let _ = document;
                 dom_api::init_focused_frame_local(cx, top, top);'''
-
-[[mutant]]
-name = "a wasm root's new document keeps the frames of the one before"
-file = "crates/dom_wasm/src/engine.rs"
-from = '''        drop(dom_api::frames_gone(
-            &mut self.host(),
-            frame,
-            &direct,
-            &detached,
-        ));'''
-to = '''        let _ = (direct, detached);'''
-
-[[mutant]]
-name = "the browser isn't told of the frames a wasm root's new document took"
-file = "crates/dom_wasm/src/engine.rs"
-from = '''        drop(dom_api::frames_gone(
-            &mut self.host(),
-            frame,
-            &direct,
-            &detached,
-        ));'''
-to = '''        drop(dom_api::frames_gone(&mut self.host(), frame, &[], &detached));'''
 
 [[mutant]]
 name = "an srcdoc document runs as it declares"

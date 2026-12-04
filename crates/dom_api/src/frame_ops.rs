@@ -543,7 +543,7 @@ pub fn swap_local_to_remote<H: FrameHost>(
 }
 
 /// Whose a new realm is, to the engine's own checks between realms
-/// (`ScriptHost::set_realm_origin`).
+/// (`ScriptHost::create_window_realm`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealmOrigin {
     /// A new opaque origin's.
@@ -591,7 +591,6 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     let cross_origin_isolated = host.with_frames(|_, dom| {
         dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
     });
-    let (realm, document) = host.create_window_realm(cross_origin_isolated, None);
     // Sandboxed by its iframe's flags and its parent's document's, its
     // initial `about:blank` too (the browser adds the parent's to what it
     // is told: the iframe's alone).
@@ -610,8 +609,9 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
     // Its initial `about:blank`'s origin, its parent's; a new opaque one
     // sandboxed so.
-    host.set_realm_origin(
-        &realm,
+    let (realm, document) = host.create_window_realm(
+        cross_origin_isolated,
+        None,
         RealmOrigin::inherited(opaque, parent_has_domain, parent),
     );
     // Its frame, the last child of its iframe's document's: its number is
@@ -778,7 +778,6 @@ pub fn open_window<H: ScriptHost>(
     let cross_origin_isolated = host.with_frames(|_, dom| {
         dom.read(|cx| crate::document_cross_origin_isolated(cx, opener.get(cx.gc)))
     });
-    let (realm, document) = host.create_window_realm(cross_origin_isolated, None);
     // Sandboxed as its opener's document is, if that lets its windows be
     // (the browser works out the same).
     let (sandbox, opener_has_domain) = host.with_frames(|_, dom| {
@@ -797,8 +796,9 @@ pub fn open_window<H: ScriptHost>(
     });
     let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
     // Its opener's document's origin; a new opaque one sandboxed so.
-    host.set_realm_origin(
-        &realm,
+    let (realm, document) = host.create_window_realm(
+        cross_origin_isolated,
+        None,
         RealmOrigin::inherited(opaque, opener_has_domain, opener_frame),
     );
     host.realm_made(&realm, root, true, devtools_token, &document);
@@ -872,10 +872,6 @@ pub fn swap_remote_to_local<H: FrameHost>(
     let cross_origin_isolated = host.with_frames(|_, dom| {
         dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
     });
-    let (realm, document) = host.create_window_realm(
-        cross_origin_isolated,
-        Some(&WindowRoot::Remote(window.clone())),
-    );
     let (sandbox, parent_has_domain, parent_document) = host.with_frames(|_, dom| {
         dom.read(|cx| {
             let parent = cx.document_of(owner.get(cx.gc));
@@ -887,8 +883,9 @@ pub fn swap_remote_to_local<H: FrameHost>(
         })
     });
     let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
-    host.set_realm_origin(
-        &realm,
+    let (realm, document) = host.create_window_realm(
+        cross_origin_isolated,
+        Some(&WindowRoot::Remote(window.clone())),
         RealmOrigin::inherited(opaque, parent_has_domain, parent),
     );
     let id = host.with_frames(|_, dom| {
@@ -999,7 +996,6 @@ pub fn install_new_document<H: FrameHost>(
         .clone()
         .map(WindowRoot::Local)
         .or_else(|| replaced.clone().map(WindowRoot::Remote));
-    let (realm, document) = host.create_window_realm(cross_origin_isolated, proxy_of.as_ref());
     // Its origin is its URL's; an `about:` document's is its parent's.
     let origin = match parent {
         Some((parent, has_domain)) if url.starts_with("about:") => {
@@ -1010,7 +1006,8 @@ pub fn install_new_document<H: FrameHost>(
             _ => RealmOrigin::Opaque,
         },
     };
-    host.set_realm_origin(&realm, origin);
+    let (realm, document) =
+        host.create_window_realm(cross_origin_isolated, proxy_of.as_ref(), origin);
     let (document_id, direct, detached) = host.with_frames(|_, dom| {
         // The frames in the document before go as the DOM's frame shows
         // the new one: by what the browser knows them by, read before.

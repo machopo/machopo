@@ -162,11 +162,13 @@ pub(crate) fn new_root_realms(scope: &mut Scope<'_, '_, '_>) -> RootRealms {
 /// proxy is `proxy_of`'s wrapper, which stays on a remote window whose
 /// frame went, and on a window whose realm its frame left (`realm_left`,
 /// which detached it): the window the page holds stays the same object
-/// as its document comes back to this process, or changes.
+/// as its document comes back to this process, or changes. Its security
+/// token is `origin`'s before anything of it is handed out.
 pub(crate) fn create_realm(
     scope: &mut Scope<'_, '_, '_>,
     cross_origin_isolated: bool,
     proxy_of: Option<&dom_api::WindowRoot>,
+    origin: dom_api::RealmOrigin,
 ) -> (Realm, NodeRoot) {
     let proxy = proxy_of.and_then(|window| {
         let (state, mut no_gc) = scope.state_mut();
@@ -179,6 +181,7 @@ pub(crate) fn create_realm(
         })
     });
     let context = create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);
+    set_origin(scope, context, origin);
     let global = v8::Global::new(scope.scope(), context);
     let (document, _) = window_document(scope, context);
     (
@@ -190,15 +193,14 @@ pub(crate) fn create_realm(
     )
 }
 
-/// `realm`'s V8 security token (`ScriptHost::set_realm_origin`): a new
-/// opaque origin's, V8's default (so that cross-realm checks go through
+/// A new realm's V8 security token, by its origin: a new opaque
+/// origin's, a URL's, V8's default (so that cross-realm checks go through
 /// `same_origin_domain`), or that of another frame's realm.
-pub(crate) fn set_realm_origin(
+fn set_origin(
     scope: &mut Scope<'_, '_, '_>,
-    realm: &Realm,
+    context: v8::Local<'_, v8::Context>,
     origin: dom_api::RealmOrigin,
 ) {
-    let context = v8::Local::new(scope.scope(), &realm.context);
     match origin {
         dom_api::RealmOrigin::Opaque => set_origin_token(scope, context, None),
         dom_api::RealmOrigin::Tuple(origin) => set_origin_token(scope, context, Some(origin)),
