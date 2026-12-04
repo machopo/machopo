@@ -2336,7 +2336,7 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        proxy_of: Option<&elise::Persistent<dom::RemoteWindow>>,
+        proxy_of: Option<&dom_api::WindowRoot>,
     ) -> (crate::frames::Realm, dom::NodeRoot) {
         self.info.with_scope(|mut scope, _| {
             crate::frames::create_realm(&mut scope, cross_origin_isolated, proxy_of)

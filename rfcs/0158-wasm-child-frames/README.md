@@ -74,6 +74,7 @@ guest 的介面（WIT）不加東西：guest 還是拿不到別的 frame 的 win
 - `child_view_created`、`child_view_removed` 不當 hook，內容寫進共用的操作，經過 host 的 `read` 照 local root 的編號借 layout。剩 12 個。
 - frame 建和走的時候問的 7 個在 `FrameHost: ScriptHost`，只有 engine 自己的 host 實作；開 window 用的 5 個留在 `ScriptHost`，`FrontHost` 照轉給 front。
 - `create_window_realm` 原本回 `Option`（`None` 是「這個 engine 不建」）；第 2 段兩個 engine 都建之後拿掉了（「已決定的事項」第 8 條）。
+- 第 3 段在 `FrameHost` 加了第 8 個：`realm_left`（frame 要換文件了，舊文件在 engine 這邊的東西離開；「已決定的事項」第 10 條）。`create_window_realm` 的 `proxy_of` 從「遠端的 window」放寬成 `WindowRoot`（這個 browsing context 之前的 window，本地的或遠端的），`RealmOrigin` 多一個 `Tuple`（URL 的 origin）。
 
 ### wasm 的子 frame 和初始文件
 
@@ -86,11 +87,11 @@ guest 的介面（WIT）不加東西：guest 還是拿不到別的 frame 的 win
 
 ### 同一個 process 裡的 wasm 子文件
 
-- **`WasmEngine::create_window` 認子 frame**：現在對不是 local root 的 frame 回 `None`。子 frame 換文件要做的：舊文件底下的 frame 走掉（共用的 `discard_descendants`）、丟掉舊文件的 Store、新文件和 window、`dom` 的 frame 改指新文件、告訴 Browser 文件建了。這個骨架 `dom_js` 的 `create_window_reusing` 也有一份，和 V8 的步驟（global proxy、security token、inspector）交錯在一起。要不要抽成共用的操作，在那一段開始前定（RFC 0153 的「之後的可能」留的那一項）。
-- **Store 記它是哪個 frame 的**：現在記的是 local root（`Script::root`）。改成 frame；frame 走了（`realms_gone`）、frame 換文件時丟掉它的 Store。
-- **iframe 的步驟在 guest 的那一輪結束之後才跑**：建子 frame、拿掉子 frame 的步驟在 `dom_api::update_elements` 裡，wasm 的 engine 只在 parser 和 microtask checkpoint 跑它（engine 自己的 `Host` 底下、DOM 不在 guest 手上的時候）；guest 的成員呼叫回來時不跑（`ScriptFront::update_elements` 在 wasm 是空的）。所以 frame 走了要丟 Store 時沒有 Store 正被借著，子文件的 `unload` 也由頁面的分派呼叫。JS 文件是成員回來時就跑；guest 看不到 frame（「已決定的事項」第 3 條），這個先後看不出來。這是讀程式的結論，第 3 段用測試確認。
-- **wasm 的 engine 裡只認 local root 的方法**：`engine.rs` 有 21 處用 frame 的編號直接找 local root 的記錄（`document_ready`、`unload_document`、`document_loader`、`navigation_body_ended`、`run_wasm_script`、`tell_lifecycle`、`react_to_environment_changes`、`update_animations`……）。逐個改成找 frame 的記錄。
-- **renderer**：`commit_child` 的文件載入沒有帶「wasm 的 script 要執行」（`with_wasm_scripts`，只有最上層的 commit 有）。補上。其他（子 frame 的 view、畫、hit test、輸入）是 engine 無關的路，JS 文件已經在用；wasm 上沒走過，靠測試確認。
+- **換文件是共用的操作 `dom_api::install_new_document`**（「已決定的事項」第 10 條），local root 的和子 frame 的同一份：舊文件底下的 frame 走掉（子 frame 的先走，`discard_descendants`；local root 的在 frame 改指新文件之後照「iframe 拿掉」走，`frames_gone`）、問 engine `realm_left`、新的 realm 接舊文件（或被取代的 proxy）的 window proxy、origin 照 URL（`about:` 的照 parent）、`dom` 的 frame 改指新文件並從 loading 開始、告訴 Browser 文件建了（子 frame）、告訴 inspector、舊文件的 worker 停掉、記錄換成新的、local root 在樹裡就位。`WasmEngine::create_window` 是對它的一個呼叫；`dom_js` 的 `create_window_reusing` 先看能不能沿用初始 `about:blank` 的 window，不能才呼叫它。
+- **Store 記它是哪個 frame 的文件的 script**（`Script::frame`，原本記 local root）：frame 換文件（`realm_left`）、frame 走了（`realms_gone`）時丟掉它的；local root 銷毀或換成遠端時丟它底下每個 frame 的。
+- **iframe 的步驟在 guest 的那一輪結束之後才跑**：建子 frame、拿掉子 frame 的步驟在 `dom_api::update_elements` 裡，wasm 的 engine 只在 parser 和 microtask checkpoint 跑它（engine 自己的 `Host` 底下、DOM 不在 guest 手上的時候）；guest 的成員呼叫回來時不跑（`ScriptFront::update_elements` 在 wasm 是空的）。guest 的每一輪（`turn`）在借出結束之後跑一次 microtask checkpoint，所以 engine 的那次呼叫回來時 frame 已經建了、走了。frame 走了要丟 Store 時沒有 Store 正被借著，子文件的 `unload` 也由頁面的分派呼叫。JS 文件是成員回來時就跑；guest 看不到 frame（「已決定的事項」第 3 條），這個先後看不出來。第 3 段的測試確認了（guest 插入的 iframe、同一輪又拿掉的、listener 在分派裡拿掉有等待中 script 的 iframe）。
+- **wasm 的 engine 裡收一個 frame 的方法**：`details.md` 的「現況」數的 21 處大多用 `Frames::document(frame)`，本來就認任何有記錄的 frame；真的只認 local root 的是 `create_window` 開頭的檢查、`tell_lifecycle`（寫死「是最上層」）、Store 的歸屬，和三個只看 local root 那一份文件的（`run_dom_task`、`local_root_run_focus_fixup`、`local_root_animations_want_frames`）。前兩個由共用的操作和 `Frames::tell_lifecycle`（從 `dom_js` 搬到 `dom_api`，兩個 engine 都用）取代，後三個改成走 local root 底下每個 frame 的文件。
+- **renderer**：`commit_child` 的文件載入原本沒有帶「wasm 的 script 要執行」（`with_wasm_scripts`，只有最上層的 commit 有）；wasm 的 renderer 裡補上（那個 renderer 裡的文件都是 wasm 的文件，「已決定的事項」第 2 條）。其他（子 frame 的 view、畫、hit test、輸入）是 engine 無關的路，JS 文件已經在用；wasm 上沒走過，靠測試確認。
 - **初始 `about:blank` 的 window 不沿用**：HTML 規定同源的導覽沿用初始文件的 window，`dom_js` 有做。wasm 的 guest 拿不到子 frame 的 window，看不出差別，所以 wasm 一律建新的。
 
 ### 已知的行為差異（做完之後還在的）
@@ -101,7 +102,8 @@ guest 的介面（WIT）不加東西：guest 還是拿不到別的 frame 的 win
 ### 測試
 
 - `dom_api` 的 `frame_ops`：hook 沒有預設值之後，測試的 engine 明寫每一個；現有的測試守「hook 被叫的先後」。
-- `dom_wasm` 的 `frames`（frame client 和 layout 記下被告知的事，沒有 guest）：iframe 有 frame 和初始文件；子 frame 換成遠端、換回來；local root 換文件時子 frame 跟著走；focus 進出別的 process 的子 frame。`engine`：子文件載入、跑 script（測試的 guest `page.c` 照文件的 `data-case` 做事，子文件用現有的 case 就能跑，不用重編 guest）；frame 走了丟掉它的 Store、別的 frame 的不動。
+- `dom_api` 的 `frame_ops`：`install_new_document` 問 engine 的先後（子 frame 的、local root 的）、`about:` 和 `javascript:` 的 origin、走掉的 frame。
+- `dom_wasm` 的 `frames`（frame client 和 layout 記下被告知的事）：iframe 有 frame 和初始文件；子 frame 換成遠端、換回來；local root 換文件時子 frame 跟著走；focus 進出別的 process 的子 frame。子文件載入、跑 script（測試的 guest `page.c` 照文件的 `data-case` 做事，子文件用現有的 case）；frame 換文件、走了、local root 換文件或銷毀時丟掉它的 Store、別的 frame 的不動。
 - `browser`、`shell`：wasm 文件嵌同網站的 wasm 文件、同網站的 JS 文件、別的網站的文件，各看它載入了、在對的 process。
 - 情境：wasm 文件裡的 wasm iframe 點得到、打得了字（視窗裡看得到的行為）。
 - mutation test 照每一段的新行為列清單。
@@ -111,7 +113,7 @@ guest 的介面（WIT）不加東西：guest 還是拿不到別的 frame 的 win
 
 1. **hook 的規則**：拿掉預設值，兩個 engine 明寫。行為不變。
 2. **wasm 的子 frame 和初始文件**：`create_window_realm`；空的 iframe 畫得出來；別的 process 的子文件走遠端 frame；Browser 對沒有 site 的子文件和 `about:blank` 的 engine 的規則（「已決定的事項」第 2 條）。
-3. **同一個 process 裡的 wasm 子文件**：`create_window`、Store 照 frame、engine 的方法認子 frame、renderer 的 `commit_child`。開始前定「換文件的骨架要不要共用」。
+3. **同一個 process 裡的 wasm 子文件**：`create_window`、Store 照 frame、engine 的方法認子 frame、renderer 的 `commit_child`。先把換文件的骨架搬成共用的操作（「已決定的事項」第 10 條），V8 行為不變，再接 wasm。
 4. **收尾**：`docs/limitations.md`、`docs/test-gaps.md`、情境、整份審核。
 
 每一段開始前只列那一段要決定的事。
@@ -156,12 +158,15 @@ guest 的介面（WIT）不加東西：guest 還是拿不到別的 frame 的 win
 7. **`child_view_created`、`child_view_removed` 不當 hook，是 `dom_api` 共用的程式**（第 1 段）：兩個 engine 的實作會一樣，而共用的操作本來就經過 host 的 `read`、`mutate` 拿得到 layout（`ApiCx` 帶著 engine 的 `Layouts`，捲動、hit test 都這樣用），engine 不用加東西。呼叫的位置不變。layout 照 local root 的編號借（`ApiCx::lend_root_layout`，`Layouts` 照編號、只有一個 layout 的 host 就是那一個），和原本的 hook 找的是同一個：確認時說的「改成找顯示那份文件的 layout、要用測試確認找不找得到」是當時想的做法，實作時發現照編號借一樣寫得出來，那個風險就沒有了。Chromium 的 `LocalFrameView` 也是 core 自己建和拆的。不選留著當 hook：wasm 要照 V8 抄一份。RFC 0153 的第 27 條把它列成 hook 是為了搬的時候先後不變，沒有討論它該不該是 hook。
 8. **`create_window_realm` 一定回一個 window**（第 2 段；「hook 的規則」留的那一項）：回傳型別拿掉 `Option`。`swap_remote_to_local` 原本「先拆 proxy、才問 engine，engine 不建時 proxy 已經沒了」的順序問題從型別上消失，`open_window` 的 `expect` 也不用了。wasm 的 front 也照實建（它不會被問到：wasm 文件不開 window）；兩個測試用的 front（不開 window 的）寫 `unreachable!`。
 9. **「照樹的順序走一個 local root 的 frame」是 `dom_api` 的 `Frames` 的方法**（第 2 段）：`walk_documents_in`、`in_tree_order`（rendering update 進行中用它開始時走到的那份）。原本在 `dom_js` 的 engine 裡，wasm 要一樣的東西；搬過去兩個 engine 都用。
+10. **換文件的骨架抽成 `dom_api` 共用的操作，先試**（2026-12-04 確認；第 3 段開始前）：`dom_js` 的 `create_window_reusing` 裡不沿用初始 window 的那一半（舊文件的子 frame 走、舊 realm 走、新 realm、frame 改指新文件、告訴 Browser、記錄、local root 就位）搬成一個共用的操作，兩個 engine 都用。V8 先接上，`dom_js` 和 `shell` 的測試原樣通過才算成立。成立的條件：新的 hook 不超過 2 個，而且沒有「只有 V8 有意義、wasm 只能寫空 body」的一串 hook；不成立就退回「wasm 自己寫子 frame 的 `create_window`，只把兩邊相同的那段 DOM 操作抽成小函式」。
+   - **試了、成立**（2026-12-04）：共用的操作是 `dom_api::install_new_document`。新的 hook 一個，`FrameHost::realm_left`，兩個 engine 都有內容（V8：window 的具名屬性不再找得到它、security token 重設、拆下 global proxy、告訴 inspector；wasm：丟掉那份文件的 script 的 Store）。另外放寬兩個既有的型別：`create_window_realm` 的 `proxy_of` 收 `WindowRoot`（V8 的 DOM window 的 wrapper 就是 global proxy，所以「接誰的 proxy」用 window 表示；拆下之後 `context.global()` 拿不到，要從 window 的 wrapper 拿），`RealmOrigin` 加 `Tuple`。`dom_js` 的 `create_window_reusing` 後半約 250 行變成一個呼叫，`set_security_token` 和 `V8Engine` 的 `settings` 欄位不再需要；`dom_api`、`dom_js`、`renderer`、`browser`、`shell` 的測試沒改就通過。順帶搬的：`tell_lifecycle` 到 `Frames`（wasm 原本寫死「是最上層」）。
+   - 為什麼：不抽的話換文件的先後有兩份，之後加一個步驟時漏掉一邊沒有訊號，和第 4 條要修的是同一種問題。建 realm、設 origin、告訴 inspector 的三個 hook（`create_window_realm`、`set_realm_origin`、`realm_made`）已經在，`create_child`、`swap_remote_to_local`、`open_window` 照同一個形狀用著；換文件是第四個同形狀的地方。Chromium 的 `FrameLoader::CommitDocumentLoader` 也在 core，V8 的部分經過 `WindowProxyManager`。
+   - 已知的代價：hook 是照 V8 的形狀切的（wasm 那邊大多是空的 body），只有一個真的實作時可能切錯；沿用初始 `about:blank` 的 window 那條路留在 `dom_js`，所以 V8 的導覽是兩條路在兩個 crate；動的是 JS 每次載入文件都走的路，V8 那幾步有先後依賴（先拆舊的 global proxy 才建新 realm、security token 在 script 跑之前、inspector 的通知順序），靠現有的測試和對搬過去的程式跑的 mutation 守；V8 那邊從一個從頭寫到尾的函式變成共用的函式回頭呼叫幾次。
+   - 不選不抽（上面的退路）：理由在「為什麼」。不選完全不抽（連相同的那段 DOM 操作也各寫一份）：省不了多少，重複更多。
 
 ## 待決定
 
-範圍的題目都定了（「已決定的事項」）；剩下的是各段開始前才定的。
-
-1. **換文件的骨架要不要抽成共用的操作**：第 3 段開始前定。
+都定了（「已決定的事項」）。
 
 ## 之後的可能
 

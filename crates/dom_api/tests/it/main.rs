@@ -508,11 +508,7 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
     }
 
     /// As `new_root_realms`: `open_window` asks a front that opens windows alone.
-    fn create_window_realm(
-        &mut self,
-        _: bool,
-        _: Option<&elise::Persistent<dom::RemoteWindow>>,
-    ) -> ((), NodeRoot) {
+    fn create_window_realm(&mut self, _: bool, _: Option<&dom_api::WindowRoot>) -> ((), NodeRoot) {
         unreachable!("no member opens a window through this front")
     }
 
@@ -1283,6 +1279,10 @@ impl dom_api::FrameHost for TestHost<'_, '_> {
         self.hook(format!("leaving {}", frame.0));
     }
 
+    fn realm_left(&mut self, frame: dom_api::FrameId, is_local_root: bool) {
+        self.hook(format!("left {} {is_local_root}", frame.0));
+    }
+
     fn make_remote_window_proxy(
         &mut self,
         _: &elise::Persistent<dom::RemoteWindow>,
@@ -1324,12 +1324,18 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        proxy_of: Option<&elise::Persistent<dom::RemoteWindow>>,
+        proxy_of: Option<&dom_api::WindowRoot>,
     ) -> ((), NodeRoot) {
-        self.hook(format!(
-            "realm {cross_origin_isolated} {}",
-            proxy_of.is_some()
-        ));
+        // Whose window proxy it takes: a proxy's (`true`), or the window's
+        // of the document its frame showed before.
+        let proxy = match proxy_of {
+            None => "false".to_owned(),
+            Some(dom_api::WindowRoot::Remote(_)) => "true".to_owned(),
+            Some(dom_api::WindowRoot::Local(document)) => {
+                format!("of {:?}", self.read(|cx| cx.node_id(document.get(cx.gc))))
+            }
+        };
+        self.hook(format!("realm {cross_origin_isolated} {proxy}"));
         let document = self.mutate(|cx| {
             let document = cx.create_document(true);
             cx.set_document_url(document, "about:blank");

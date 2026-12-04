@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. hook 的規則：frame 的 hook 沒有預設值；建和走的時候問的在 `FrameHost`；子 frame 的 view 是共用的程式 | 完成 | 2026-12-04 |
 | 2. wasm 的子 frame 和初始文件；別的 process 的子文件；沒有 site 的子文件和 `about:blank` 的 engine | 完成 | 2026-12-04 |
-| 3. 同一個 renderer 裡的 wasm 子文件 | 還沒開始 | |
+| 3. 同一個 renderer 裡的 wasm 子文件；換文件是共用的操作 | 完成 | 2026-12-04 |
 | 4. 收尾 | 還沒開始 | |
 
 ## 驗收
@@ -20,6 +20,10 @@
 | wasm 文件的 iframe 有 frame 和初始的 `about:blank`（帶 parent 的 cross-origin isolated），Browser 和 layout 被告知；`src`、`srcdoc` 的導覽交給 frame client；子 frame 換成 proxy 再換回來；iframe 拿掉、local root 換文件時 frame 跟著走；Tab 和鍵盤捲動進出別的 process 的子 frame；focus 的 frame 是子 frame、proxy 或別處 | `cargo test -p dom_wasm --test it frames::` |
 | 沒有 site 的子文件（`srcdoc`、`data:`）跟它留下來的 renderer 的 engine，`about:blank` 跟發起導覽的 renderer 的；同網站、engine 不同的文件去另一個 renderer | `cargo test -p browser --test it a_subframe_with_no_site` |
 | wasm 文件的 iframe 裡的 JS 文件（另一個 renderer）載入、畫出來，和 JS 文件的 iframe 裡的一樣 | `cargo test -p shell --test it a_js_document_in_a_wasm_documents_iframe_is_drawn` |
+| frame 換文件問 engine 的先後（子 frame 的、local root 的）；`about:` 和 `javascript:` 的文件的 origin 是 parent 的，frame 走了還留著；local root 的輸入狀態從頭開始；走掉的 frame 和 proxy 不換 | `cargo test -p dom_api --test it frame_ops::` |
+| frame 離開的 realm 不再跑自己的 microtask | `cargo test -p dom_js --test it a_realm_its_frame_left_runs_no_microtasks` |
+| wasm 的子 frame 換文件、跑自己的 script；frame 換文件、走了、local root 換文件或銷毀時那份文件的 Store 丟掉、別的不動；子 frame 的 window 的 task、focus fixup；guest 自己插入、拿掉 iframe | `cargo test -p dom_wasm --test it frames::` |
+| wasm 文件的 iframe 裡的 wasm 文件在同一個 renderer 跑自己的 script、畫出來，頁面的 `load` 到得了；wasm 文件的 `srcdoc` 是 wasm 的文件 | `cargo test -p shell --test it a_wasm_document_in_a_wasm_documents_iframe_runs_its_script a_wasm_documents_srcdoc_is_a_wasm_document` |
 
 ## 做過的檢查
 
@@ -71,3 +75,27 @@
 
 **不穩定的測試**：`shell` 的 `script::an_idle_deadline_is_the_callbacks` 在整個 workspace 一起跑時失敗一次（parent 的 callback 的 `timeRemaining()` 不大於 0），之後單獨跑五次、整個 `shell` 的 binary 再跑一次都過。是 `docs/test-gaps.md` 記著的那一項（idle callback 的期限在機器忙的時候用完），和這一段的改動無關：那個測試的頁面是 JS 文件嵌 JS 文件，不經過這一段動到的路。
 
+### 3. 同一個 renderer 裡的 wasm 子文件（2026-12-04，Linux x86_64）
+
+「已決定的事項」第 10 條（先試的結果寫在那裡）。
+
+- **換文件是共用的操作**（`dom_api::install_new_document`）：`dom_js` 的 `create_window_reusing` 不沿用初始 window 的那一半搬過去，V8 的步驟經過三個原有的 hook 和一個新的（`FrameHost::realm_left`）。`create_window_realm` 的 `proxy_of` 收 `WindowRoot`，`RealmOrigin` 加 `Tuple`。搬完、還沒接 wasm 時，`dom_api`、`dom_js`、`renderer`、`browser`、`shell` 的測試沒改就通過。
+- **wasm 接上**：`WasmEngine::create_window` 是對共用操作的一個呼叫（原本對子 frame 回 `None`）；Store 記 frame（`Script::frame`），`realm_left`、`realms_gone` 丟那個 frame 的，local root 銷毀或換成遠端時丟它底下每個 frame 的；`run_dom_task`、focus fixup、「動畫要不要 frame」看 local root 底下每個 frame 的文件。
+- **`tell_lifecycle` 搬到 `Frames`**：兩個 engine 各有一份、wasm 的寫死「是最上層」；現在一份，子 frame 的 `load` 告訴 host 時不是最上層。
+- **renderer**：wasm 的 renderer 裡 `commit_child` 的文件帶 `with_wasm_scripts`。
+- **讀程式時以為要改、其實不用的**：`details.md` 的「現況」數的 21 處大多是 `Frames::document(frame)`，本來就認子 frame（helper 的名字叫 `root_document`，看名字數錯了）。
+- **多一道檢查拿掉了**：共用操作開頭原本有「不是 local root 又沒有記錄就回 `None`」；mutation 拿掉它沒有測試失敗，查了是多的（沒有記錄的子 frame 只有走掉的和 proxy 的，下一行 `local_root_of` 對這兩種都回 `None`），刪掉、留一行註解。
+- **第 2 段結束時的中間狀態解掉了**：wasm 文件嵌同網站的 wasm 文件，子文件載入、頁面的 `load` 到得了。
+
+**guest**：`page.c` 加三個 case（`frame`：插入一個 iframe；`frame-out`：插入又在同一輪拿掉；`unframe`：listener 在頁面的分派裡拿掉 iframe），`scripts/ci.py guests` 重編，只有 `page.wasm` 變了（`dom.wasm`、`todomvc.wasm` 逐 byte 不變）。「iframe 的步驟在 guest 的那一輪結束之後才跑」的推測用它們確認：guest 的每一輪在借出結束之後跑 microtask checkpoint，所以 engine 的那次呼叫回來時 frame 已經建了；frame 走時丟等待中的 Store 沒有碰到借出中的 Store。
+
+**mutation test**（`mutations-stage3.toml`，50 條；每條在 `systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0` 裡跑，先跑 `cargo test -q -p dom_api -p dom_js -p dom_wasm`，沒抓到的再加 `-p browser -p shell`；跑完確認檔案還原）：全部抓到。
+- 共用的操作 33 條：每一步各拿掉或改錯（子 frame 舊文件底下的 frame 不走、不問 `realm_left`、`is_local_root` 給反、不接被取代的 proxy、不接舊文件的 window proxy、cross-origin isolated、origin 的三個分支、不設 origin、URL、time origin、ready state、origin 的來源、frame 不改指新文件、告訴 Browser 的兩個方向、不告訴 inspector、worker 不停、local root 的舊 frame 不走、不告訴 Browser 是哪幾個、輸入狀態不重設、記成初始文件、local root 不就位、第一份的兩個方向）。
+- `Frames::tell_lifecycle` 3 條、V8 的 `realm_left` 和 `create_realm` 5 條、wasm 的 engine 8 條（Store 的四條、lifecycle 的兩條、子 frame 的 task、focus fixup）、renderer 1 條。
+- **第一次跑沒抓到 11 條**。3 條要 `browser`、`shell` 的測試才抓得到（lifecycle 前不先告訴 title、wasm 的 DOM 那一側不告訴 lifecycle、renderer 不帶 `with_wasm_scripts`）。4 條補了測試之後抓到：`about:` 和 `javascript:` 的文件的 origin 的來源（原本的斷言在 frame 還在時分不出來：`dom` 對這種網址本來就往 iframe 的文件找；改成 frame 走了之後再看）、local root 的輸入狀態重設（`dom_api` 的新測試；`docs/test-gaps.md` 原本記著兩個 engine 各一條沒測到，現在共用的那條路有測試）、V8 拆下 global proxy（`dom_js` 的新測試：離開的 realm 的 promise 回呼不再跑；`docs/test-gaps.md` 原本記成 JS 看不出差別，其實看得出來）。1 條是上面拿掉的那道多的檢查。剩 3 條不在清單裡，記在 `docs/test-gaps.md`：tuple origin 的 security token 和離開的 realm 換回預設 token（等價，寫了為什麼）、wasm 的「動畫要不要 frame」看子文件（`dom_wasm` 的測試起不了動畫；能補、還沒補）。
+
+**還驗不到的**：
+- 用真的 wasm engine、從頭到尾的：別的網站的子文件（`shell` 的 wasm 文件測試用 `file:` 的頁面，沒有第二個網站）、`data:` 的 wasm 子文件（它的 script 的網址要是絕對的）、子 frame 的輸入。Browser 選 process 有第 2 段的測試；輸入留給第 4 段的情境。
+- wasm 的 renderer 問「動畫要不要 frame」時看子文件（`docs/test-gaps.md`）。
+
+**跑過的**：`cargo test --workspace --no-fail-fast`（62 個測試 binary，都沒有失敗；第 2 段記的那個不穩定的 `shell` 測試這次通過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`（第一次抓到新測試的時鐘用了會繞回的 `fetch_add`，改成飽和的加法）、`scripts/sanity.py` 七項。`bench.py calls` 沒有量：成員呼叫的路沒有動，動的是文件載入時走一次的路。

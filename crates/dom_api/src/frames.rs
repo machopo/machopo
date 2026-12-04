@@ -657,6 +657,33 @@ impl<E: FrameEngine> Frames<E> {
         self.frames.get_mut(&id)
     }
 
+    /// `frame`'s document reached `event` of HTML's "the end": its local
+    /// root's title told first, then `event` to that local root's frame
+    /// client, by what DevTools knows the frame by.
+    pub fn tell_lifecycle(&mut self, dom: &Dom, frame: FrameId, event: crate::DocumentLifecycle) {
+        let Some((local_root, token, document)) = self.get(frame).and_then(|shown| {
+            Some((
+                self.local_root_of(dom, shown.id)?,
+                self.devtools_token(dom, shown.id)?,
+                shown.document.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let is_top = self.is_main_frame(dom, frame);
+        self.tell_title(local_root, dom);
+        let (id, loader) = dom.read(|cx| {
+            let document = document.get(cx.gc);
+            (cx.node_id(document), cx.document_loader(document))
+        });
+        if let Some(client) = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.document_lifecycle(token, is_top, id, loader, event);
+        }
+    }
+
     /// Local root `root`'s document's title told to its frame client, if it
     /// changed (`crate::document_loader::tell_title`, or directly on the
     /// initial `about:blank` document before any `DocumentLoader` exists).

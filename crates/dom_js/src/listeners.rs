@@ -92,6 +92,10 @@ impl dom_api::FrameHost for Host<'_, '_, '_, '_> {
         crate::frames::window_leaving(self.scope, frame);
     }
 
+    fn realm_left(&mut self, frame: dom_api::FrameId, is_local_root: bool) {
+        crate::frames::realm_left(self.scope, frame, is_local_root);
+    }
+
     fn make_remote_window_proxy(
         &mut self,
         window: &Persistent<dom::RemoteWindow>,
@@ -131,7 +135,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+        proxy_of: Option<&dom_api::WindowRoot>,
     ) -> (crate::frames::Realm, dom::NodeRoot) {
         crate::frames::create_realm(self.scope, cross_origin_isolated, proxy_of)
     }
@@ -398,7 +402,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .of_document(&state.dom, id)
             .map(|frame| frame.id)
         {
-            crate::frames::tell_lifecycle(state, frame, event);
+            state.frames.tell_lifecycle(&state.dom, frame, event);
         }
     }
 

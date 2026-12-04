@@ -39,6 +39,7 @@ enum {
     CLICKS = 0x80,
     KEEPS = 0x100,
     PRINTS = 0x200,
+    UNFRAMES = 0x400,
 };
 
 // The handle a listener kept of its event (`KEEPS`), which was its for
@@ -107,6 +108,11 @@ void exports_script_handle_event(uint32_t callback, script_object_t event) {
     }
     if ((callback & STOPS) && !machopo_dom_dom_event_stop_propagation(event, &err)) __builtin_trap();
     if (callback & TRAPS) __builtin_trap();
+    if (callback & UNFRAMES) {
+        // The iframe taken out, within the page's dispatch.
+        node_t removed;
+        if (!machopo_dom_dom_node_remove_child(page_root, other, &removed, &err)) __builtin_trap();
+    }
     if (callback & CLICKS) {
         // Another dispatch within this one: its listeners first.
         if (!machopo_dom_dom_html_element_click(other, &err)) __builtin_trap();
@@ -126,6 +132,18 @@ static node_t checkbox(const char *id) {
         __builtin_trap();
     }
     return field;
+}
+
+// An `<iframe>`, appended to the root.
+static node_t iframe(void) {
+    exception_t err;
+    script_string_t tag = s("iframe");
+    node_t frame, appended;
+    if (!machopo_dom_dom_document_create_element(page, &tag, &frame, &err)
+        || !machopo_dom_dom_node_append_child(page_root, frame, &appended, &err)) {
+        __builtin_trap();
+    }
+    return frame;
 }
 
 // The cases that listen: a checkbox (`subject`) and what listens to it.
@@ -181,6 +199,11 @@ static bool listening(const char *which) {
         other = checkbox("other");
         listen(subject, "click", 2 | CLICKS, false);
         listen(other, "click", 5 | PRINTS, false);
+    } else if (strcmp(which, "unframe") == 0) {
+        // An iframe, which a click at the checkbox takes out.
+        other = iframe();
+        subject = checkbox("subject");
+        listen(subject, "click", 2 | UNFRAMES, false);
     } else {
         return false;
     }
@@ -219,6 +242,13 @@ script_callback_code_t exports_script_start(node_t document) {
     if (listening(which)) {
     } else if (strcmp(which, "hello") == 0) {
         say(document, root.val, "hello from wasm");
+    } else if (strcmp(which, "frame") == 0 || strcmp(which, "frame-out") == 0) {
+        // An iframe put in; taken out again before `start` returns.
+        node_t frame = iframe(), removed;
+        if (which[5] != 0 && !machopo_dom_dom_node_remove_child(root.val, frame, &removed, &err)) {
+            __builtin_trap();
+        }
+        say(document, root.val, which[5] != 0 ? "framed and not" : "framed");
     } else if (strcmp(which, "print") == 0) {
         printf("printed by the guest\n");
         fflush(stdout);

@@ -1089,7 +1089,7 @@ impl<'r, 'g, A: ReadArgs> dom_api::typed::ScriptFront for WasmFront<'r, 'g, A> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        _: Option<&elise::Persistent<dom::RemoteWindow>>,
+        _: Option<&dom_api::WindowRoot>,
     ) -> ((), dom::NodeRoot) {
         (
             (),

@@ -430,7 +430,7 @@ pub trait ScriptFront: Front {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+        proxy_of: Option<&crate::WindowRoot>,
     ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot);
 
     /// `ScriptHost::set_realm_origin`.
@@ -2014,15 +2014,17 @@ pub trait ScriptHost {
     /// A new realm whose global is a window of a new, empty HTML document
     /// at `about:blank`, with the cross-origin isolated capability or not:
     /// the engine's own of the frame's record to be, and the document. Its
-    /// global proxy is that of `proxy_of`, a remote window whose frame it
-    /// takes the place of (held from before its frame went), so that the
-    /// window script holds stays the same object as its document comes
-    /// back to this process. Every engine makes one: an iframe has a
-    /// browsing context whatever its document's scripts are.
+    /// global proxy is that of `proxy_of`, the window its browsing context
+    /// had before: a remote window whose frame it takes the place of (held
+    /// from before its frame went), or the window of the document its
+    /// frame showed before this one (`FrameHost::realm_left` told), so
+    /// that the window script holds stays the same object as its document
+    /// comes back to this process, or changes. Every engine makes one: an
+    /// iframe has a browsing context whatever its document's scripts are.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+        proxy_of: Option<&crate::WindowRoot>,
     ) -> (<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot);
 
     /// `realm`, just made, is of `origin` to the engine's own checks
@@ -2569,6 +2571,15 @@ pub trait FrameHost: ScriptHost {
     /// realm kept for what holds its functions.
     fn window_leaving(&mut self, frame: crate::FrameId);
 
+    /// `frame` is to show a new document in place of the one it shows
+    /// (`install_new_document`): what the engine kept of its own for the
+    /// one before is the frame's no more. Its realm stays for what holds
+    /// its functions, its window proxy free for the next
+    /// (`create_window_realm`'s `proxy_of`), and it is gone for the
+    /// inspector, with every realm below it if `is_local_root`; the
+    /// scripts of a document whose scripts aren't a realm's are dropped.
+    fn realm_left(&mut self, frame: crate::FrameId, is_local_root: bool);
+
     /// Remote window `window` is made: its global proxy too, that of
     /// `replaced` if it took a frame's place here (the engine's own of
     /// that frame's record), so that the window script holds stays the
@@ -2631,7 +2642,7 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+        proxy_of: Option<&crate::WindowRoot>,
     ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot) {
         self.0.create_window_realm(cross_origin_isolated, proxy_of)
     }
@@ -9774,7 +9785,7 @@ mod tests {
         fn create_window_realm(
             &mut self,
             _: bool,
-            _: Option<&elise::Persistent<dom::RemoteWindow>>,
+            _: Option<&crate::WindowRoot>,
         ) -> ((), dom::NodeRoot) {
             unreachable!("the members it binds open no window")
         }

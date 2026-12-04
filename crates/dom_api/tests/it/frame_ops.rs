@@ -2,8 +2,8 @@
 //! (`Frames`'s operations, `navigate_child`): a navigation booked on its
 //! frame, the frames' host told, a local root marked changed, the openers
 //! that were a window gone or replaced; a child frame gone with its
-//! iframe or swapped for a proxy, a proxy made, and what is asked of the
-//! engine for each, in order.
+//! iframe or swapped for a proxy, a proxy made, a frame shown a new
+//! document, and what is asked of the engine for each, in order.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -40,6 +40,8 @@ struct Told {
     /// makes of the next.
     asked: Vec<(String, String, bool)>,
     answer: Option<dom_api::NewWindow>,
+    /// Each child frame's new document: what DevTools knows the frame by.
+    documents: Vec<(dom_api::DevToolsFrameToken, dom::NodeId)>,
 }
 
 /// A frame's host that keeps what it was told, and takes no navigation
@@ -66,7 +68,17 @@ impl dom_api::FrameClient for Client {
             .push((asked.url.to_owned(), asked.name.to_owned(), asked.noopener));
         told.answer.take().unwrap_or(dom_api::NewWindow::Blocked)
     }
-    fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: dom::NodeId) {}
+    fn child_document_created(
+        &mut self,
+        frame: dom_api::DevToolsFrameToken,
+        document: dom::NodeId,
+    ) {
+        let mut told = self.0.borrow_mut();
+        told.documents.push((frame, document));
+        if let Some(log) = &told.log {
+            log.borrow_mut().push("told".to_owned());
+        }
+    }
     fn frame_detached(&mut self, frame: FrameToken) {
         self.0.borrow_mut().detached.push(frame);
     }
@@ -1831,4 +1843,218 @@ fn a_local_roots_first_document_takes_its_place_in_the_tree() {
         ""
     );
     drop((tree, opened, replaced, frames));
+}
+
+/// What the engine is asked for the realm's origin of a document at `url`.
+fn origin_of_url(url: &str) -> String {
+    let origin = url::Url::parse(url).unwrap().origin();
+    format!("origin {:?}", dom_api::RealmOrigin::Tuple(origin))
+}
+
+/// `frame` shown a new document at `url` (`install_new_document`).
+fn install(
+    dom: &crate::TestDom,
+    frame: FrameId,
+    url: &str,
+    cross_origin_isolated: bool,
+) -> Option<NodeRoot> {
+    crate::with_host(dom, |host| {
+        dom_api::install_new_document(
+            host,
+            frame,
+            url,
+            std::time::Instant::now(),
+            cross_origin_isolated,
+        )
+    })
+}
+
+/// A child frame shown a new document, in this order: the frames in the
+/// one before go; its realm is left; a new one is made, with the window
+/// proxy of the one before, of its URL's origin; the frame shows the new
+/// document, loading, which the browser is told of before the inspector
+/// hears of the realm; the workers of the one before end; its record is
+/// the new document's, the frame the same one.
+#[test]
+fn a_child_frame_shown_a_new_document_leaves_its_realm_for_a_new_one() {
+    const URL: &str = "https://b.test/next";
+    let (mut dom, tree) = hosted_tree(false);
+    let inner = grandchild(&mut dom, &tree);
+    logged(&dom, &tree);
+    let before = dom.read(|cx| cx.node_id(tree.child_document.get(cx.gc)));
+    let document = install(&dom, tree.child, URL, true).expect("a frame that is there");
+    let id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+    assert_ne!(id, before);
+    assert_eq!(
+        hooks(&dom),
+        [
+            "workers 1".to_owned(),
+            format!("realms {}", inner.0),
+            format!("left {} false", tree.child.0),
+            format!("realm true of {before:?}"),
+            origin_of_url(URL),
+            "told".to_owned(),
+            format!("made {} false {} {URL}", tree.root.0, CHILD[0]),
+            "workers 1".to_owned(),
+        ]
+    );
+    assert_eq!(
+        tree.told.borrow().documents,
+        [(dom_api::DevToolsFrameToken(CHILD), id)]
+    );
+    let (shown, ready, source) = dom.read(|cx| {
+        let new = document.get(cx.gc);
+        (
+            cx.content_document(tree.local_owner.get(cx.gc))
+                .map(|shown| cx.node_id(shown)),
+            cx.ready_state(new),
+            dom_api::same_origin(cx, new, tree.document.get(cx.gc)),
+        )
+    });
+    assert_eq!(shown, Some(id));
+    assert_eq!(ready, dom::DocumentReadyState::Loading);
+    assert!(!source, "its origin is its URL's, not its parent's");
+    {
+        let frames = dom.1.frames.borrow();
+        let record = frames.get(tree.child).expect("the frame, the same one");
+        assert!(!record.initial);
+        let same = dom.read(|cx| cx.node_id(record.document.get(cx.gc)) == id);
+        assert!(same);
+        assert!(frames.get(inner).is_none());
+        assert_eq!(frames.of_document(&dom.dom(), before).map(|f| f.id), None);
+    }
+    drop((tree, document));
+}
+
+/// An `about:` document in a child frame is of its parent's origin: the
+/// realm's as its parent's frame's, or no other's by the engine's check
+/// once the parent has set `document.domain`; the document's its
+/// parent's. A `javascript:` URL's document has its parent's origin too,
+/// its realm a new opaque one's. Each has it as its parent had it then:
+/// it keeps it once its frame is gone.
+#[test]
+fn an_about_document_in_a_child_frame_is_of_its_parents_origin() {
+    let (dom, tree) = hosted_tree(false);
+    let origin = |hooks: Vec<String>| {
+        hooks
+            .into_iter()
+            .find(|hook| hook.starts_with("origin "))
+            .unwrap()
+    };
+    let same = |document: &NodeRoot| {
+        dom.read(|cx| dom_api::same_origin(cx, document.get(cx.gc), tree.document.get(cx.gc)))
+    };
+    let blank = install(&dom, tree.child, "about:blank", false).unwrap();
+    assert_eq!(
+        origin(hooks(&dom)),
+        format!("origin {:?}", dom_api::RealmOrigin::SameAs(tree.root))
+    );
+    assert!(same(&blank));
+    let script = install(&dom, tree.child, "javascript:1", false).unwrap();
+    assert_eq!(origin(hooks(&dom)), "origin Opaque");
+    assert!(same(&script));
+    change(&dom, |cx| {
+        cx.set_document_domain(tree.document.get(cx.gc), "a.test".to_owned());
+    });
+    let after = install(&dom, tree.child, "about:blank", false).unwrap();
+    assert_eq!(origin(hooks(&dom)), "origin Unshared");
+    assert!(same(&after));
+    // No frame shows the first two now, and the third's goes.
+    change(&dom, |cx| {
+        cx.detach_frame(cx.frame(tree.child.0).unwrap());
+    });
+    assert!(same(&blank), "an about: document's, kept");
+    assert!(same(&script), "a javascript: URL's document's, kept");
+    assert!(same(&after));
+    drop((tree, blank, script, after));
+}
+
+/// A local root shown a new document: its realm is left as a local
+/// root's; the new one has the window proxy of the one before; the
+/// inspector hears of it as a local root's; then the frames that were in
+/// the document before go, as an iframe's taken out, the browser told of
+/// each. Not told of the document: the browser committed it.
+#[test]
+fn a_local_root_shown_a_new_document_takes_the_frames_of_the_one_before() {
+    const URL: &str = "https://a.test/next";
+    let (dom, tree) = hosted_tree(false);
+    logged(&dom, &tree);
+    let before = dom.read(|cx| cx.node_id(tree.document.get(cx.gc)));
+    let document = install(&dom, tree.root, URL, false).unwrap();
+    assert_eq!(
+        hooks(&dom),
+        [
+            format!("left {} true", tree.root.0),
+            format!("realm false of {before:?}"),
+            origin_of_url(URL),
+            format!("made {} true {} {URL}", tree.root.0, ROOT[0]),
+            "workers 1".to_owned(),
+            "workers 1".to_owned(),
+            format!("realms {}", tree.child.0),
+        ]
+    );
+    assert!(tree.told.borrow().documents.is_empty());
+    assert_eq!(
+        tree.told.borrow().detached,
+        [
+            FrameToken::Local(LocalFrameToken(CHILD)),
+            FrameToken::Remote(RemoteFrameToken(REMOTE)),
+        ]
+    );
+    let frames = dom.1.frames.borrow();
+    assert!(frames.get(tree.child).is_none());
+    assert!(
+        frames
+            .remote(&dom.dom(), RemoteFrameToken(REMOTE))
+            .is_none()
+    );
+    let shown = frames.document(tree.root).unwrap();
+    let same = dom.read(|cx| cx.node_id(shown.get(cx.gc)) == cx.node_id(document.get(cx.gc)));
+    assert!(same);
+    drop(frames);
+    drop((tree, document, shown));
+}
+
+/// A local root shown a new document starts its input state over: where
+/// the pointer last was is the document before's.
+#[test]
+fn a_local_root_shown_a_new_document_starts_its_input_state_over() {
+    let (dom, tree) = hosted_tree(false);
+    let handler = |dom: &crate::TestDom| {
+        let mut frames = dom.1.frames.borrow_mut();
+        std::mem::take(&mut frames.local_root_data_mut(tree.root).unwrap().event_handler)
+    };
+    let put = |dom: &crate::TestDom, handler: dom_api::EventHandler| {
+        let mut frames = dom.1.frames.borrow_mut();
+        frames.local_root_data_mut(tree.root).unwrap().event_handler = handler;
+    };
+    let mut state = handler(&dom);
+    let moved = dom_api::MouseInput {
+        action: dom_api::MouseAction::Move,
+        point: gfx::PointF::new(1.0, 1.0),
+        buttons: 0,
+        modifiers: 0,
+    };
+    crate::with_host(&dom, |host| {
+        state.handle_mouse(host, &tree.document, &moved);
+        assert!(state.recompute_under_mouse(host, &tree.document).is_some());
+    });
+    put(&dom, state);
+    let document = install(&dom, tree.root, "https://a.test/next", false).unwrap();
+    let mut state = handler(&dom);
+    crate::with_host(&dom, |host| {
+        assert!(state.recompute_under_mouse(host, &document).is_none());
+    });
+    drop((tree, document));
+}
+
+/// A frame that went, or a proxy's, is shown no document: nothing is
+/// asked of the engine.
+#[test]
+fn a_frame_that_went_is_shown_no_document() {
+    let (dom, tree) = hosted_tree(false);
+    assert!(install(&dom, FrameId(u64::MAX), "https://a.test/", false).is_none());
+    assert!(install(&dom, tree.remote, "https://a.test/", false).is_none());
+    assert_eq!(hooks(&dom), [""; 0]);
+    drop(tree);
 }

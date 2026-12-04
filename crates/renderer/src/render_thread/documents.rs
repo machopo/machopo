@@ -1661,6 +1661,13 @@ impl ActiveRoot<'_> {
             &start,
             more,
         );
+        // A wasm renderer's documents are all wasm documents: the browser
+        // gives it no other, and one it commits itself is its parent's kind.
+        let loading = if self.thread.engine_is_wasm {
+            loading.with_wasm_scripts()
+        } else {
+            loading
+        };
         let document_encoding = loading.encoding();
         engine.set_document_loader(frame, loading);
         if let Some(source) = navigation

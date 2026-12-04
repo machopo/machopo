@@ -234,6 +234,47 @@ fn src_and_srcdoc_navigate_the_child() {
     );
 }
 
+/// A realm its frame left for a new document's runs no microtask of its
+/// own: a promise's reaction that is a function of the document before
+/// isn't run (V8's detached context has no microtask queue; Blink's
+/// `LocalWindowProxy::DisposeContext` detaches it the same way). While
+/// its frame showed it, it was.
+#[test]
+fn a_realm_its_frame_left_runs_no_microtasks() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var f = document.body.appendChild(document.createElement('iframe'));",
+    );
+    engine.take_frame_requests();
+    let [frame] = crate::child_frames(&mut engine)[..] else {
+        panic!("one frame made");
+    };
+    // Its initial document's window is the first's; the second has a new
+    // realm.
+    engine
+        .create_window(frame, "https://example.test/a/b.html", Instant::now())
+        .expect("its frame");
+    run(
+        &mut engine,
+        "var later = f.contentWindow.eval(
+             '(log, said) => { Promise.resolve().then(() => log.push(said)); }');
+         later(log, 'shown');",
+    );
+    engine.perform_microtask_checkpoint();
+    assert_eq!(log(&mut engine), "shown");
+    engine
+        .create_window(frame, "https://example.test/a/c.html", Instant::now())
+        .expect("its frame");
+    run(
+        &mut engine,
+        "later(log, 'left');
+         Promise.resolve().then(() => log.push('the page'));",
+    );
+    engine.perform_microtask_checkpoint();
+    assert_eq!(log(&mut engine), "the page");
+}
+
 /// An iframe removed discards its document and those below it: their
 /// windows' `parent` and `top` null, their iframes' `contentWindow` too,
 /// and no frame made for an iframe put in one (not even the iframe

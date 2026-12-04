@@ -2,16 +2,19 @@
 //! initial `about:blank`, as a JS document's has; the browser hears of
 //! the frame and of where its iframe sends it, the engine swaps it for a
 //! proxy when its document is another process's and back, and it goes
-//! with its iframe or with the document its iframe is in. (No document
-//! is loaded in one here: that is the renderer's.)
+//! with its iframe or with the document its iframe is in. A child frame
+//! shows a new document as a local root does, whose scripts are its own:
+//! their stores go with that document, as the frame shows another or
+//! goes. (The loading of a document into one is the renderer's.)
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use dom::{NodeId, NodeRoot, QualName};
-use dom_api::{EngineSettings, FrameId, FrameToken, LocalFrameToken, ScriptEngine};
+use dom_api::{EngineSettings, FrameId, FrameToken, LocalFrameToken, ScriptEngine, WasmScript};
 use dom_wasm::WasmEngine;
 
 const REMOTE: dom_api::RemoteFrameToken = dom_api::RemoteFrameToken([0xB1; 16]);
@@ -30,6 +33,11 @@ enum Told {
     NoView(FrameId),
     /// A key scrolled, from this node out.
     Scrolled(NodeId),
+    /// A child frame shows this new document.
+    Document(dom_api::DevToolsFrameToken, NodeId),
+    /// This frame's document, the top-level one's or not, reached its
+    /// load.
+    Loaded(dom_api::DevToolsFrameToken, bool, NodeId),
 }
 
 type Log = Rc<RefCell<Vec<Told>>>;
@@ -47,7 +55,22 @@ impl dom_api::FrameClient for Client {
             .push(Told::Made(made.parent, made.frame, made.name.to_owned()));
     }
 
-    fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: NodeId) {}
+    fn child_document_created(&mut self, frame: dom_api::DevToolsFrameToken, document: NodeId) {
+        self.0.borrow_mut().push(Told::Document(frame, document));
+    }
+
+    fn document_lifecycle(
+        &mut self,
+        frame: dom_api::DevToolsFrameToken,
+        top: bool,
+        document: NodeId,
+        _: Option<dom::DocumentLoader>,
+        event: dom_api::DocumentLifecycle,
+    ) {
+        if event == dom_api::DocumentLifecycle::Load {
+            self.0.borrow_mut().push(Told::Loaded(frame, top, document));
+        }
+    }
 
     fn frame_detached(&mut self, frame: FrameToken) {
         self.0.borrow_mut().push(Told::Detached(frame));
@@ -163,11 +186,18 @@ struct Framed {
     root: FrameId,
     token: LocalFrameToken,
     engine: WasmEngine,
+    /// The guests' clock.
+    time: Arc<AtomicU64>,
 }
 
 impl Framed {
     fn new() -> Self {
-        let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+        let time = Arc::new(AtomicU64::new(1_000_000_000));
+        let now = time.clone();
+        let mut engine = WasmEngine::with_clock(
+            EngineSettings { web_tests: false },
+            Arc::new(move || now.load(Ordering::Relaxed)),
+        );
         let page = engine.create_page();
         let token = dom_api::new_frame_token();
         let root = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
@@ -195,7 +225,69 @@ impl Framed {
             root,
             token,
             engine,
+            time,
         }
+    }
+
+    /// `frame` shows a new document at `url`, whose root element has the
+    /// page guest's `case`.
+    fn load(&mut self, frame: FrameId, url: &str, case: &str) -> NodeRoot {
+        let document = self
+            .engine
+            .create_window(frame, url, Instant::now())
+            .expect("a frame that is there");
+        self.engine.dom_mut().mutate(|cx| {
+            let document = document.get(cx.gc);
+            let html = cx.create_element(document, QualName::html("html"));
+            cx.set_attribute(html, "data-case", case);
+            cx.append_child(document, html).unwrap();
+        });
+        document
+    }
+
+    /// The page guest run as a script of `frame`'s document.
+    fn run(&mut self, frame: FrameId) {
+        self.engine.run_wasm_script(
+            frame,
+            &WasmScript {
+                bytes: super::engine::guest(),
+                url: "https://a.test/page.wasm",
+            },
+        );
+    }
+
+    /// What the guest said in `document`: the text of each child of its
+    /// root element that has any.
+    fn said(&mut self, document: &NodeRoot) -> Vec<String> {
+        self.engine.dom_mut().read(|cx| {
+            let html = cx.first_child(document.get(cx.gc)).unwrap();
+            let mut said = Vec::new();
+            let mut child = cx.first_child(html);
+            while let Some(at) = child {
+                said.push(cx.text_content(at).unwrap().to_string());
+                child = cx.next_sibling(at);
+            }
+            said.retain(|line| !line.is_empty());
+            said
+        })
+    }
+
+    /// The guests' clock past the wait of the `sleep` case, and those
+    /// whose time came run: whether one did.
+    fn wake(&mut self) -> bool {
+        let now = self.time.load(Ordering::Relaxed);
+        self.time
+            .store(now.saturating_add(10_000_000), Ordering::Relaxed);
+        self.engine.run_due_guests()
+    }
+
+    /// The root's document's root element has the page guest's `case`.
+    fn set_case(&mut self, case: &str) {
+        let document = self.document.clone();
+        self.engine.dom_mut().mutate(|cx| {
+            let html = cx.first_child(document.get(cx.gc)).unwrap();
+            cx.set_attribute(html, "data-case", case);
+        });
     }
 
     /// A new `local` element with `attributes`, the body's last child or
@@ -711,4 +803,243 @@ fn tab_goes_into_a_frame_of_another_process_and_past_it() {
             .local_root_advance_focus(page.root, dom_api::AdvanceFocusFrom::Parent, false),
         dom_api::AdvanceFocusResult::RemoteFrame(REMOTE)
     );
+}
+
+/// A child frame shows a new document as a local root does: its iframe's
+/// content document, the browser told, the frame the same one; and a
+/// script run in it is that document's, the parent's untouched. Its load
+/// is told as a frame's that isn't the page's top one.
+#[test]
+fn a_child_frames_new_document_runs_its_own_scripts() {
+    let mut page = Framed::new();
+    let iframe = page.iframe(&[]);
+    let (child, child_token) = page.child();
+    let initial = {
+        let content = page.content(&iframe).unwrap();
+        page.id(&content)
+    };
+    page.take_log();
+
+    let document = page.load(child, "https://a.test/child", "hello");
+    let document_id = page.id(&document);
+    assert_ne!(document_id, initial);
+    let shown = page.content(&iframe).unwrap();
+    assert_eq!(page.id(&shown), document_id);
+    assert_eq!(page.child(), (child, child_token));
+    assert_eq!(page.engine.frame_of_document(document_id), Some(child));
+    assert_eq!(page.engine.frame_of_document(initial), None);
+    let devtools = dom_api::DevToolsFrameToken(child_token.0);
+    assert_eq!(page.take_log(), [Told::Document(devtools, document_id)]);
+    let url = page.engine.dom_mut().read(|cx| {
+        cx.document_url(document.get(cx.gc))
+            .map(|url| url.to_string())
+    });
+    assert_eq!(url.as_deref(), Some("https://a.test/child"));
+
+    page.run(child);
+    assert_eq!(page.said(&document), ["hello from wasm"]);
+    let top = page.document.clone();
+    assert_eq!(page.said(&top), [""; 0]);
+
+    page.engine
+        .tell_lifecycle(child, dom_api::DocumentLifecycle::Load);
+    page.engine
+        .tell_lifecycle(page.root, dom_api::DocumentLifecycle::Load);
+    let top_id = page.id(&top);
+    assert_eq!(
+        page.take_log(),
+        [
+            Told::Loaded(devtools, false, document_id),
+            Told::Loaded(dom_api::DevToolsFrameToken(page.token.0), true, top_id),
+        ]
+    );
+}
+
+/// A page whose root's document and whose one child frame's each have a
+/// script waiting (the guest's `sleep`): the page, the child frame and
+/// its document.
+fn sleeping() -> (Framed, FrameId, NodeRoot) {
+    let mut page = Framed::new();
+    page.set_case("sleep");
+    page.run(page.root);
+    page.iframe(&[]);
+    let (child, _) = page.child();
+    let document = page.load(child, "https://a.test/child", "sleep");
+    page.run(child);
+    assert_eq!(page.said(&document), ["before the wait"]);
+    (page, child, document)
+}
+
+/// The scripts of a child frame's document go as the frame shows
+/// another: their stores are dropped, a waiting one's wait with them,
+/// and its parent's script goes on.
+#[test]
+fn a_child_frames_new_document_drops_the_scripts_of_the_one_before() {
+    let (mut page, child, before) = sleeping();
+    let next = page.load(child, "https://a.test/next", "hello");
+    assert!(page.wake(), "the parent's script");
+    let top = page.document.clone();
+    assert_eq!(page.said(&top), ["before the wait", "after the wait"]);
+    assert_eq!(page.said(&before), ["before the wait"]);
+    // The frame runs scripts on, in its new document.
+    page.run(child);
+    assert_eq!(page.said(&next), ["hello from wasm"]);
+}
+
+/// The scripts of a child frame's document go with the frame, as its
+/// iframe is taken out; its parent's go on.
+#[test]
+fn a_frame_that_goes_takes_its_documents_scripts() {
+    let (mut page, _, before) = sleeping();
+    let body = page.body.clone();
+    page.engine.dom_mut().mutate(|cx| {
+        let iframe = cx.last_child(body.get(cx.gc)).unwrap();
+        cx.remove(iframe);
+    });
+    page.engine.perform_microtask_checkpoint();
+    assert!(page.engine.child_frames(page.root).is_empty());
+    assert!(page.wake(), "the parent's script");
+    let top = page.document.clone();
+    assert_eq!(page.said(&top), ["before the wait", "after the wait"]);
+    assert_eq!(page.said(&before), ["before the wait"]);
+}
+
+/// A local root's new document takes the scripts of the frames that were
+/// in the one before, with its own.
+#[test]
+fn a_local_roots_new_document_takes_its_frames_scripts() {
+    let (mut page, _, before) = sleeping();
+    assert!(page.engine.until_next_timer().is_some());
+    page.engine
+        .create_window(page.root, "https://a.test/next", Instant::now())
+        .unwrap();
+    assert_eq!(page.engine.until_next_timer(), None);
+    assert!(!page.wake());
+    assert_eq!(page.said(&before), ["before the wait"]);
+}
+
+/// A local root that is destroyed takes its frames' scripts with its own.
+#[test]
+fn a_local_root_destroyed_takes_its_frames_scripts() {
+    let (mut page, _, before) = sleeping();
+    drop(page.engine.destroy_local_root(page.root));
+    assert_eq!(page.engine.until_next_timer(), None);
+    assert!(!page.wake());
+    drop(before);
+}
+
+/// A task of a child frame's window is run by its number as a local
+/// root's is: the one its guest's change of its URL's fragment queued.
+#[test]
+fn a_child_frames_windows_task_is_run() {
+    let mut page = Framed::new();
+    let tokens = dom::TaskTokens::new();
+    page.engine.dom_mut().set_task_waker(tokens.waker());
+    page.iframe(&[]);
+    let (child, _) = page.child();
+    let document = page.load(child, "https://a.test/child", "window");
+    drop(tokens.take_due());
+    page.run(child);
+    assert!(page.said(&document).contains(&"#/active".to_owned()));
+    let due = tokens.take_due();
+    assert!(!due.is_empty(), "the fragment's change queued a task");
+    for number in due {
+        assert!(page.engine.run_dom_task(number), "task {number}");
+    }
+}
+
+/// The focus fixup of a rendering update is of every document of the
+/// local root: an element of a child frame's document that can no longer
+/// be focused loses it.
+#[test]
+fn the_focus_fixup_is_of_a_child_frames_document_too() {
+    let mut page = Framed::new();
+    page.iframe(&[]);
+    let (child, _) = page.child();
+    let document = page.load(child, "https://a.test/child", "none");
+    let input = page.engine.dom_mut().mutate(|cx| {
+        let document = document.get(cx.gc);
+        let html = cx.first_child(document).unwrap();
+        let input = cx.create_element(document, QualName::html("input"));
+        cx.append_child(html, input).unwrap();
+        cx.root(input)
+    });
+    let focused = |page: &mut Framed| {
+        page.engine.dom_mut().read(|cx| {
+            cx.focused_element(document.get(cx.gc))
+                .map(|element| cx.node_id(element))
+        })
+    };
+    // Tab from the page goes into the frame, to its field.
+    assert!(matches!(page.tab(false), dom_api::EngineKeyResult::Done));
+    let input_id = page.id(&input);
+    assert_eq!(focused(&mut page), Some(input_id));
+    page.engine
+        .dom_mut()
+        .mutate(|cx| cx.set_attribute(input.get(cx.gc), "disabled", ""));
+    page.engine.local_root_run_focus_fixup(page.root);
+    assert_eq!(focused(&mut page), None);
+}
+
+/// An iframe a guest puts in its document has its frame as the engine's
+/// call that ran the guest returns: the steps that make it run after the
+/// guest's turn, with the page's own work, not within the guest's call
+/// (the frame client checks that no script made it).
+#[test]
+fn an_iframe_a_guest_puts_in_gets_its_frame_after_the_guests_turn() {
+    let mut page = Framed::new();
+    page.set_case("frame");
+    page.run(page.root);
+    let top = page.document.clone();
+    assert_eq!(page.said(&top), ["framed"]);
+    let (child, token) = page.child();
+    let log = page.take_log();
+    assert_eq!(log[0], Told::Made(page.token, token, String::new()));
+    assert!(matches!(log[1], Told::View(frame, ..) if frame == child));
+    assert_eq!(log.len(), 2);
+}
+
+/// One a guest puts in and takes out again within the same turn never
+/// has a frame: the browser hears of none.
+#[test]
+fn an_iframe_a_guest_takes_out_in_the_same_turn_has_no_frame() {
+    let mut page = Framed::new();
+    page.set_case("frame-out");
+    page.run(page.root);
+    let top = page.document.clone();
+    assert_eq!(page.said(&top), ["framed and not"]);
+    assert!(page.engine.child_frames(page.root).is_empty());
+    assert_eq!(page.take_log(), []);
+}
+
+/// A guest's listener takes an iframe out within the page's dispatch:
+/// its frame goes after the listener's turn, the scripts of its document
+/// with it (a waiting one's store dropped while no store is in a turn),
+/// and the browser and the layout hear.
+#[test]
+fn an_iframe_a_guests_listener_takes_out_goes_after_the_dispatch() {
+    let mut page = Framed::new();
+    page.set_case("unframe");
+    page.run(page.root);
+    let (child, token) = page.child();
+    let document = page.load(child, "https://a.test/child", "sleep");
+    page.run(child);
+    assert!(page.engine.until_next_timer().is_some());
+    page.take_log();
+
+    let top = page.document.clone();
+    let subject = page.engine.dom_mut().read(|cx| {
+        let html = cx.first_child(top.get(cx.gc)).unwrap();
+        cx.root(cx.last_child(html).unwrap())
+    });
+    page.engine.fire_event(&subject, dom::names::event::CLICK);
+    page.engine.perform_microtask_checkpoint();
+    assert_eq!(page.said(&top), ["1026:click of subject at subject"]);
+    assert!(page.engine.child_frames(page.root).is_empty());
+    assert_eq!(page.engine.until_next_timer(), None);
+    assert!(!page.wake());
+    assert_eq!(page.said(&document), ["before the wait"]);
+    let log = page.take_log();
+    assert!(log.contains(&Told::Detached(FrameToken::Local(token))));
+    assert!(log.contains(&Told::NoView(child)));
 }

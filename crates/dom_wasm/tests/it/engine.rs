@@ -18,7 +18,7 @@ use dom_api::{ConsoleMessage, EngineSettings, ScriptEngine, WasmScript};
 use dom_wasm::WasmEngine;
 
 /// The page guest (`tests/guests/page.c`), read once.
-fn guest() -> &'static [u8] {
+pub(crate) fn guest() -> &'static [u8] {
     static PAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     PAGE.get_or_init(|| {
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/page.wasm")).unwrap()

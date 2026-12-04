@@ -160,18 +160,23 @@ pub(crate) fn new_root_realms(scope: &mut Scope<'_, '_, '_>) -> RootRealms {
 /// A new realm of a window of a new document at `about:blank`
 /// (`ScriptHost::create_window_realm`), and that document. Its global
 /// proxy is `proxy_of`'s wrapper, which stays on a remote window whose
-/// frame went: the window the page holds stays the same object as its
-/// document comes back to this process.
+/// frame went, and on a window whose realm its frame left (`realm_left`,
+/// which detached it): the window the page holds stays the same object
+/// as its document comes back to this process, or changes.
 pub(crate) fn create_realm(
     scope: &mut Scope<'_, '_, '_>,
     cross_origin_isolated: bool,
-    proxy_of: Option<&Persistent<dom::RemoteWindow>>,
+    proxy_of: Option<&dom_api::WindowRoot>,
 ) -> (Realm, NodeRoot) {
     let proxy = proxy_of.and_then(|window| {
         let (state, mut no_gc) = scope.state_mut();
-        state
-            .dom
-            .read(|cx| no_gc.wrapper(cx.object_wrapper_edge(window.get(cx.gc).into())))
+        state.dom.read(|cx| {
+            let window = match window.get(cx)? {
+                dom::DomWindow::Local(window) => window.into(),
+                dom::DomWindow::Remote(window) => window.into(),
+            };
+            no_gc.wrapper(cx.object_wrapper_edge(window))
+        })
     });
     let context = create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);
     let global = v8::Global::new(scope.scope(), context);
@@ -196,6 +201,7 @@ pub(crate) fn set_realm_origin(
     let context = v8::Local::new(scope.scope(), &realm.context);
     match origin {
         dom_api::RealmOrigin::Opaque => set_origin_token(scope, context, None),
+        dom_api::RealmOrigin::Tuple(origin) => set_origin_token(scope, context, Some(origin)),
         dom_api::RealmOrigin::Unshared => context.use_default_security_token(),
         dom_api::RealmOrigin::SameAs(frame) => {
             let other = {
@@ -569,37 +575,6 @@ pub(crate) fn send_all_script_fetches(state: &mut crate::state::State) {
     }
 }
 
-/// `frame`'s document reached `event` of HTML's "the end": its local root's
-/// title told first, then `event` to that local root's frame client.
-pub(crate) fn tell_lifecycle(
-    state: &mut crate::state::State,
-    frame: FrameId,
-    event: dom_api::DocumentLifecycle,
-) {
-    let Some((local_root, token, document)) = state.frames.get(frame).and_then(|f| {
-        Some((
-            state.frames.local_root_of(&state.dom, f.id)?,
-            state.frames.devtools_token(&state.dom, f.id)?,
-            f.document.clone(),
-        ))
-    }) else {
-        return;
-    };
-    let is_top = state.frames.is_main_frame(&state.dom, frame);
-    state.frames.tell_title(local_root, &state.dom);
-    let (id, loader) = state.dom.read(|cx| {
-        let document = document.get(cx.gc);
-        (cx.node_id(document), cx.document_loader(document))
-    });
-    if let Some(client) = state
-        .frames
-        .local_root_data_mut(local_root)
-        .and_then(|data| data.client.as_mut())
-    {
-        client.document_lifecycle(token, is_top, id, loader, event);
-    }
-}
-
 /// The dedicated workers of `documents`' windows, terminated: their
 /// documents gone (HTML terminates a discarded document's workers, Blink's
 /// `DedicatedWorker::ContextDestroyed`); their `Worker`s get nothing more.
@@ -662,36 +637,10 @@ pub(crate) fn update_domain_tokens(scope: &mut Scope<'_, '_, '_>) {
     }
 }
 
-/// A realm's V8 security token: its document's origin, so that realms of
-/// the same origin reach each other's objects and the others get a
-/// `TypeError` from V8's access check.
-pub(crate) fn set_security_token(
-    scope: &mut Scope<'_, '_, '_>,
-    context: v8::Local<'_, v8::Context>,
-    url: &str,
-    parent: Option<&v8::Global<v8::Context>>,
-    parent_has_domain: bool,
-) {
-    let inherits = url.starts_with("about:");
-    if inherits && let Some(parent) = parent {
-        if parent_has_domain {
-            context.use_default_security_token();
-        } else {
-            let parent = v8::Local::new(scope.scope(), parent);
-            let token = parent.get_security_token(scope.scope());
-            context.set_security_token(token);
-        }
-        return;
-    }
-    set_origin_token(
-        scope,
-        context,
-        url::Url::parse(url).ok().map(|url| url.origin()),
-    );
-}
-
-/// `context`'s security token: `origin`'s (a new one for an opaque
-/// origin, as for none).
+/// `context`'s V8 security token: `origin`'s (a new one for an opaque
+/// origin, as for none), so that realms of the same origin reach each
+/// other's objects and the others get a `TypeError` from V8's access
+/// check.
 pub(crate) fn set_origin_token(
     scope: &mut Scope<'_, '_, '_>,
     context: v8::Local<'_, v8::Context>,
@@ -849,6 +798,36 @@ pub(crate) fn window_leaving(scope: &mut Scope<'_, '_, '_>, frame: FrameId) {
     };
     let leaving = v8::Local::new(scope.scope(), &context);
     crate::window_properties::detached(scope, leaving);
+}
+
+/// `frame` is to show a new document (`FrameHost::realm_left`): its realm
+/// is left by its global proxy, which goes to the next realm (HTML's
+/// `WindowProxy`), what its script finds by name staying its own window's;
+/// it is no realm's of the same origin by its token, and gone for the
+/// inspector, a local root's with every realm in its context group
+/// (`Runtime.executionContextsCleared`).
+pub(crate) fn realm_left(scope: &mut Scope<'_, '_, '_>, frame: FrameId, is_local_root: bool) {
+    let (state, _) = scope.state();
+    let Some(before) = state
+        .frames
+        .get(frame)
+        .map(|frame| frame.engine.context.clone())
+    else {
+        return;
+    };
+    let context_group = context_group_of(&state.frames, &state.dom, frame);
+    let context = v8::Local::new(scope.scope(), &before);
+    crate::window_properties::detached(scope, context);
+    // Leaving the frame's record: reset to an unshared security token so
+    // a later `document.domain` change on a shared origin document never
+    // leaves a stale matching token on this detached realm.
+    context.use_default_security_token();
+    context.detach_global();
+    if !is_local_root {
+        crate::devtools::realm_destroyed(scope.scope(), &before);
+    } else if let Some(context_group) = context_group {
+        crate::devtools::realms_cleared(scope.scope(), context_group);
+    }
 }
 
 /// `window`'s global proxy (`ScriptHost::make_remote_window_proxy`): that

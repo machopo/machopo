@@ -67,10 +67,12 @@ impl Runtime {
 /// The embedder's time for the guests' clocks: nanoseconds, never back.
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// A script's store in the set, belonging to one local root, and when it
-/// next has something to do.
+/// A script's store in the set, its document's frame, and when it next
+/// has something to do.
 struct Script {
-    root: FrameId,
+    /// The frame whose document it is a script of: it goes with that
+    /// document, as the frame goes or shows another.
+    frame: FrameId,
     index: usize,
     /// The store's number in the DOM, which its listeners' callbacks carry.
     number: u32,
@@ -102,6 +104,32 @@ impl Host<'_> {
     }
 }
 
+/// The stores of the scripts of `frames`' documents dropped, the DOM lent
+/// for it (a store's dropping releases its handles); the others stay.
+fn drop_scripts_of(
+    wasm: &WasmDom,
+    dom: &mut Option<Dom>,
+    set: &mut Option<StoreSet<Data>>,
+    scripts: &mut Vec<Script>,
+    frames: &[FrameId],
+) {
+    let Some(set) = set.as_mut() else {
+        return;
+    };
+    if !scripts.iter().any(|script| frames.contains(&script.frame)) {
+        return;
+    }
+    wasm.lend(dom, || {
+        scripts.retain(|script| {
+            let kept = !frames.contains(&script.frame);
+            if !kept {
+                let _ = set.remove(script.index);
+            }
+            kept
+        });
+    });
+}
+
 /// A message for the console, about `url`.
 fn report(console: &Option<ConsoleSink>, url: &str, text: String, uncaught: bool) {
     if let Some(console) = console {
@@ -120,9 +148,12 @@ impl dom_api::FrameHost for Host<'_> {
     /// A wasm document has no workers.
     fn terminate_workers(&mut self, _: &[NodeRoot]) {}
 
-    /// Nothing kept by frame: a guest's store is its local root's, and
-    /// goes with it (`WasmEngine::drop_scripts_for`).
-    fn realms_gone(&mut self, _: &[dom_api::LocalFrame<WasmFrames>]) {}
+    /// The scripts of the frames' documents go with them: their stores
+    /// are dropped. (No guest is in a turn: the iframes' steps run after.)
+    fn realms_gone(&mut self, removed: &[dom_api::LocalFrame<WasmFrames>]) {
+        let frames: Vec<FrameId> = removed.iter().map(|frame| frame.id).collect();
+        drop_scripts_of(self.wasm, self.dom, self.set, self.scripts, &frames);
+    }
 
     /// The root's stores went before its records, by the engine
     /// (`destroy_local_root`), which has the stores' set.
@@ -135,6 +166,12 @@ impl dom_api::FrameHost for Host<'_> {
 
     /// No realm holds a window's functions.
     fn window_leaving(&mut self, _: FrameId) {}
+
+    /// The scripts of the document before go with it, and its loading
+    /// with them: their stores are dropped.
+    fn realm_left(&mut self, frame: FrameId, _: bool) {
+        drop_scripts_of(self.wasm, self.dom, self.set, self.scripts, &[frame]);
+    }
 
     /// A guest is handed no window of another process: no wrapper to make.
     fn make_remote_window_proxy(&mut self, _: &Persistent<dom::RemoteWindow>, _: Option<&()>) {}
@@ -168,11 +205,11 @@ impl ScriptHost for Host<'_> {
     }
 
     /// The window and its document: a wasm frame has no realm, and the
-    /// proxy it takes the place of had no wrapper to hand on.
+    /// window it takes the place of had no wrapper to hand on.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
-        _: Option<&Persistent<dom::RemoteWindow>>,
+        _: Option<&dom_api::WindowRoot>,
     ) -> ((), NodeRoot) {
         ((), crate::blank_window(self.dom(), cross_origin_isolated))
     }
@@ -200,19 +237,10 @@ impl ScriptHost for Host<'_> {
     /// The window's document's (its title told after the task, by the
     /// host: the engine keeps it, not this guest's host).
     fn tell_lifecycle(&mut self, document: &dom::NodeRoot, event: dom_api::DocumentLifecycle) {
-        let (id, loader) = self.dom().read(|cx| {
-            let document = document.get(cx.gc);
-            (cx.node_id(document), cx.document_loader(document))
-        });
+        let id = self.dom().read(|cx| cx.node_id(document.get(cx.gc)));
         let dom = self.dom.as_ref().expect("the DOM, outside a guest's turn");
-        if let Some(frame) = self.frames.of_document(dom, id).map(|frame| frame.id)
-            && let Some(token) = self.frames.devtools_token(dom, frame)
-            && let Some(client) = self
-                .frames
-                .local_root_data_mut(frame)
-                .and_then(|data| data.client.as_mut())
-        {
-            client.document_lifecycle(token, true, id, loader, event);
+        if let Some(frame) = self.frames.of_document(dom, id).map(|frame| frame.id) {
+            self.frames.tell_lifecycle(dom, frame, event);
         }
     }
 
@@ -367,6 +395,18 @@ impl WasmEngine {
         self.frames.document(frame)
     }
 
+    /// The documents of local root `root`'s frames, in tree order.
+    fn documents_in(&self, root: FrameId) -> Vec<NodeRoot> {
+        let Some(dom) = self.dom.as_ref() else {
+            return Vec::new();
+        };
+        self.frames
+            .in_tree_order(dom, root)
+            .into_iter()
+            .map(|(_, frame)| frame.document.clone())
+            .collect()
+    }
+
     /// What the browser knows `frame` by, and what DevTools does.
     fn tokens(&self, frame: FrameId) -> Option<(LocalFrameToken, DevToolsFrameToken)> {
         let dom = self.dom.as_ref()?;
@@ -459,33 +499,22 @@ impl WasmEngine {
         }
     }
 
-    /// Drops the script stores belonging to local root `root` while the DOM is
-    /// lent, leaving other local roots' stores intact.
+    /// Drops the script stores of the documents of local root `root`'s
+    /// frames while the DOM is lent, leaving other local roots' stores
+    /// intact.
     fn drop_scripts_for(&mut self, root: FrameId) {
-        let Self {
-            wasm,
-            dom,
-            set,
-            scripts,
-            ..
-        } = self;
-        let Some(set) = set.as_mut() else {
-            return;
-        };
-        if !scripts.iter().any(|s| s.root == root) {
-            return;
-        }
-        wasm.lend(dom, || {
-            let mut i = 0;
-            while i < scripts.len() {
-                if scripts[i].root == root {
-                    let removed = scripts.remove(i);
-                    let _ = set.remove(removed.index);
-                } else {
-                    i = i.saturating_add(1);
-                }
-            }
-        });
+        let frames = self
+            .dom
+            .as_ref()
+            .map(|dom| self.frames.ids_in(dom, root))
+            .unwrap_or_default();
+        drop_scripts_of(
+            &self.wasm,
+            &mut self.dom,
+            &mut self.set,
+            &mut self.scripts,
+            &frames,
+        );
         self.flush_output();
     }
 
@@ -566,11 +595,11 @@ impl WasmEngine {
         self.perform_microtask_checkpoint();
     }
 
-    /// `script`'s store made and instantiated for `root`, and its `start`
-    /// called with `document`.
+    /// `script`'s store made and instantiated for `frame`'s document,
+    /// `document`, and its `start` called with it.
     fn start_script(
         &mut self,
-        root: FrameId,
+        frame: FrameId,
         runtime: &Runtime,
         document: &NodeRoot,
         script: &WasmScript<'_>,
@@ -609,7 +638,7 @@ impl WasmEngine {
             Err(error) => return self.report(script.url, format!("{error:?}"), true),
         };
         self.scripts.push(Script {
-            root,
+            frame,
             index,
             number,
             url: script.url.to_owned(),
@@ -1009,54 +1038,13 @@ impl ScriptEngine for WasmEngine {
         url: &str,
         time_origin: Instant,
     ) -> Option<NodeRoot> {
-        self.root(frame)?;
-        // The document before goes, its scripts and its loading with it.
-        self.drop_scripts_for(frame);
-        let first = self.frames.get(frame).is_none();
-        let replaced = if first {
-            let dom = self.dom.as_ref().expect("the DOM, outside a guest's turn");
-            self.frames.take_replaced(dom, frame)
-        } else {
-            None
-        };
-        // The frames in the document before go as the DOM's frame shows
-        // the new one: by what the browser knows them by, read before.
-        let direct = self
-            .dom()
-            .read(|cx| dom_api::frame_tree::children_tokens(cx, frame));
-        let (document, detached) = self.dom().mutate(|cx| {
-            let document = cx.create_document(true);
-            cx.set_document_url(document, url);
-            let window = cx.create_window(document);
-            // Its frame's page's focus and visibility are its window's.
-            let detached: Vec<FrameId> = cx
-                .frame(frame.0)
-                .map(|shown| cx.set_frame_document(shown, document))
-                .unwrap_or_default()
-                .into_iter()
-                .map(FrameId)
-                .collect();
-            cx.set_window_time_origin(window, time_origin);
-            // The parser's: loading until it is parsed.
-            cx.set_ready_state(document, dom::DocumentReadyState::Loading);
-            (cx.root(document), detached)
-        });
-        // As an iframe's taken out: their records, and the browser told.
-        drop(dom_api::frames_gone(
-            &mut self.host(),
-            frame,
-            &direct,
-            &detached,
-        ));
-        // A new record: no loader; the navigation on its way stays.
-        self.frames
-            .set(dom_api::LocalFrame::new(frame, (), document.clone(), false));
-        self.root_mut(frame)?.event_handler = dom_api::EventHandler::default();
-        // Where the browser said in the tree, its window as it told of it.
-        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
-        self.frames
-            .local_root_committed(dom, frame, &document, first, replaced.as_ref());
-        Some(document)
+        // Not cross-origin isolated till its host says
+        // (`create_sandboxed_window`).
+        let document =
+            dom_api::install_new_document(&mut self.host(), frame, url, time_origin, false);
+        // What the scripts of the document before printed last.
+        self.flush_output();
+        document
     }
 
     fn local_root_take_frame_requests(&mut self, _root: FrameId) -> Vec<dom_api::FrameRequest> {
@@ -1397,11 +1385,12 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn local_root_animations_want_frames(&mut self, root: FrameId) -> bool {
-        let Some(document) = self.root_document(root) else {
-            return false;
-        };
-        self.dom()
-            .read(|cx| cx.animations_want_frames(document.get(cx.gc)))
+        let documents = self.documents_in(root);
+        self.dom().read(|cx| {
+            documents
+                .iter()
+                .any(|document| cx.animations_want_frames(document.get(cx.gc)))
+        })
     }
 
     fn local_root_frames_in_tree_order(&mut self, root: FrameId) -> Vec<FrameId> {
@@ -1589,10 +1578,9 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn local_root_run_focus_fixup(&mut self, root: FrameId) {
-        let Some(document) = self.root_document(root) else {
-            return;
-        };
-        dom_api::focus_fixup(&mut self.host(), &document);
+        for document in self.documents_in(root) {
+            dom_api::focus_fixup(&mut self.host(), &document);
+        }
         self.perform_microtask_checkpoint();
     }
 
@@ -1725,7 +1713,8 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn run_dom_task(&mut self, number: u64) -> bool {
-        let ids = self.frames.local_root_ids();
+        // Any frame's window's: each has its own queues.
+        let ids = self.frames.ids();
         for id in ids {
             let Some(window) = self.window_of(id) else {
                 continue;
@@ -1858,22 +1847,8 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn tell_lifecycle(&mut self, frame: FrameId, event: dom_api::DocumentLifecycle) {
-        if self.root(frame).is_none() {
-            return;
-        }
-        self.local_root_tell_title(frame);
-        let Some(document) = self.root_document(frame) else {
-            return;
-        };
-        let Some((_, token)) = self.tokens(frame) else {
-            return;
-        };
-        let (id, loader) = self.dom().read(|cx| {
-            let document = document.get(cx.gc);
-            (cx.node_id(document), cx.document_loader(document))
-        });
-        if let Some(client) = self.root_mut(frame).and_then(|r| r.client.as_mut()) {
-            client.document_lifecycle(token, true, id, loader, event);
+        if let Some(dom) = self.dom.as_ref() {
+            self.frames.tell_lifecycle(dom, frame, event);
         }
     }
 

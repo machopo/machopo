@@ -194,6 +194,48 @@ fn a_js_document_in_a_wasm_documents_iframe_is_drawn() {
     assert!(drawn.pixels == in_js.pixels, "as a JS document's iframe");
 }
 
+/// A wasm document in a wasm document's `<iframe>` runs its own script,
+/// in the same renderer: what its guest adds to it is drawn in the frame,
+/// as in a JS document's iframe (where it is in a renderer of its own),
+/// and the page's load is reached.
+#[test]
+fn a_wasm_document_in_a_wasm_documents_iframe_runs_its_script() {
+    let (runs, empty) = framed_children("in-wasm");
+    let ran = render(&page("in-wasm-runs.html", &framing(META, &runs)));
+    assert_eq!(ran.failed_subresources, [""; 0]);
+    let none = render(&page("in-wasm-empty.html", &framing(META, &empty)));
+    assert!(ran.pixels != none.pixels, "the child's guest ran");
+    let in_js = render(&page("in-wasm-as-js.html", &framing("", &runs)));
+    assert!(ran.pixels == in_js.pixels, "as in a JS document's iframe");
+}
+
+/// A wasm document's `srcdoc` iframe is a wasm document whatever it
+/// declares, in its parent's renderer: its wasm script runs (its URL
+/// resolved against its parent's), and JS in it doesn't.
+#[test]
+fn a_wasm_documents_srcdoc_is_a_wasm_document() {
+    let srcdoc = |head: &str, content: &str| {
+        format!(
+            r#"<!DOCTYPE html><html><head>{head}</head><body style="margin: 0"><iframe srcdoc='{content}' style="display: block; width: 200px; height: 100px; border: 0"></iframe>"#
+        )
+    };
+    const GUEST: &str =
+        r#"<html data-case="hello"><script type="application/wasm" src="page.wasm"></script>"#;
+    const JS: &str = r#"<html><script>document.documentElement.append("hello")</script>"#;
+    let ran = render(&page("srcdoc-runs.html", &srcdoc(META, GUEST)));
+    assert_eq!(ran.failed_subresources, [""; 0]);
+    let none = render(&page("srcdoc-empty.html", &srcdoc(META, "<html>")));
+    assert!(ran.pixels != none.pixels, "the srcdoc's guest ran");
+    let js = render(&page("srcdoc-js.html", &srcdoc(META, JS)));
+    assert!(js.pixels == none.pixels, "its JS didn't run");
+    // In a JS document it is a JS document: the same markup's JS runs.
+    let in_js = render(&page("srcdoc-in-js.html", &srcdoc("", JS)));
+    assert!(
+        in_js.pixels != none.pixels,
+        "a JS document's srcdoc runs JS"
+    );
+}
+
 /// A page of `tests/scenarios/pages`, at 800 by 600.
 fn scenario_page(name: &str) -> Frame {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

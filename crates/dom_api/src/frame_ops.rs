@@ -544,10 +544,12 @@ pub fn swap_local_to_remote<H: FrameHost>(
 
 /// Whose a new realm is, to the engine's own checks between realms
 /// (`ScriptHost::set_realm_origin`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealmOrigin {
     /// A new opaque origin's.
     Opaque,
+    /// This tuple origin's, as every realm of it is.
+    Tuple(url::Origin),
     /// No other realm's by the engine's own check: its origin's document
     /// has set `document.domain`, so each access is checked by origin.
     Unshared,
@@ -870,7 +872,10 @@ pub fn swap_remote_to_local<H: FrameHost>(
     let cross_origin_isolated = host.with_frames(|_, dom| {
         dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
     });
-    let (realm, document) = host.create_window_realm(cross_origin_isolated, Some(&window));
+    let (realm, document) = host.create_window_realm(
+        cross_origin_isolated,
+        Some(&WindowRoot::Remote(window.clone())),
+    );
     let (sandbox, parent_has_domain, parent_document) = host.with_frames(|_, dom| {
         dom.read(|cx| {
             let parent = cx.document_of(owner.get(cx.gc));
@@ -914,6 +919,157 @@ pub fn swap_remote_to_local<H: FrameHost>(
     });
     child_view_created(host, local_root, id, &owner, &document);
     Some(id)
+}
+
+/// `frame` shows a new document from now, at `url`, loading, for the
+/// parser to fill: a new realm's, whose global is its window (HTML's
+/// "create and initialize a `Document` object" and its making that
+/// document active; Blink's `DocumentLoader::CommitNavigation`, as far as
+/// `InitializeWindow` and `InstallNewDocument`). The window's time origin
+/// is `time_origin`, and its realm has the cross-origin isolated
+/// capability or not. The document `frame` showed before goes: the frames
+/// in it with it, its workers terminated, its realm left
+/// (`FrameHost::realm_left`), the new realm's global proxy the one it had.
+/// A local root's first takes its frame's place in the tree
+/// (`Frames::local_root_committed`); a child frame's is told to its local
+/// root's client. None for a frame that went, or a proxy's.
+///
+/// An initial `about:blank`'s window kept for a document of its origin
+/// is the engine's to do before this, if its windows can be.
+pub fn install_new_document<H: FrameHost>(
+    host: &mut H,
+    frame: FrameId,
+    url: &str,
+    time_origin: std::time::Instant,
+    cross_origin_isolated: bool,
+) -> Option<NodeRoot> {
+    let (is_root, local_root, devtools_token, before, parent, owner) =
+        host.with_frames(|frames, dom| {
+            let is_root = frames.local_root_data(frame).is_some();
+            // What it shows now, if it shows one: it navigates.
+            let before = frames.get(frame).map(|shown| shown.document.clone());
+            // A child frame that went, or a proxy's, has none.
+            let local_root = if is_root {
+                frame
+            } else {
+                frames.local_root_of(dom, frame)?
+            };
+            frames.local_root_data(local_root)?;
+            let devtools_token = frames.devtools_token(dom, frame)?;
+            // A child frame's place: its parent, if it is one of this
+            // process's the engine knows, and its iframe.
+            let place = (!is_root).then(|| {
+                dom.read(|cx| {
+                    (
+                        frame_tree::local_parent(cx, frame),
+                        frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
+                    )
+                })
+            });
+            let parent = place
+                .as_ref()
+                .and_then(|(parent, _)| *parent)
+                .and_then(|parent| frames.get(parent))
+                .map(|parent| {
+                    let has_domain =
+                        dom.read(|cx| cx.has_document_domain(parent.document.get(cx.gc)));
+                    (parent.id, has_domain)
+                });
+            let owner = place.and_then(|(_, owner)| owner);
+            Some((is_root, local_root, devtools_token, before, parent, owner))
+        })?;
+    // A child frame that navigates: the frames of its document before go
+    // with it.
+    if !is_root && before.is_some() {
+        discard_descendants(host, frame);
+    }
+    if before.is_some() {
+        host.realm_left(frame, is_root);
+    }
+    // A local root's first document, where its frame was a proxy
+    // (`configure_local_root`'s `replaces`): the proxy goes, and its
+    // window proxy is the new realm's, as a child frame's is when its
+    // document comes back to its parent's process.
+    let replaced = if is_root && before.is_none() {
+        host.with_frames(|frames, dom| frames.take_replaced(dom, frame))
+    } else {
+        None
+    };
+    let proxy_of = before
+        .clone()
+        .map(WindowRoot::Local)
+        .or_else(|| replaced.clone().map(WindowRoot::Remote));
+    let (realm, document) = host.create_window_realm(cross_origin_isolated, proxy_of.as_ref());
+    // Its origin is its URL's; an `about:` document's is its parent's.
+    let origin = match parent {
+        Some((parent, has_domain)) if url.starts_with("about:") => {
+            RealmOrigin::inherited(false, has_domain, parent)
+        }
+        _ => match url::Url::parse(url).map(|url| url.origin()) {
+            Ok(origin) if origin.is_tuple() => RealmOrigin::Tuple(origin),
+            _ => RealmOrigin::Opaque,
+        },
+    };
+    host.set_realm_origin(&realm, origin);
+    let (document_id, direct, detached) = host.with_frames(|_, dom| {
+        // The frames in the document before go as the DOM's frame shows
+        // the new one: by what the browser knows them by, read before.
+        let direct = dom.read(|cx| frame_tree::children_tokens(cx, frame));
+        dom.mutate(|cx| {
+            let new = document.get(cx.gc);
+            cx.set_document_url(new, url);
+            if let Some(window) = cx.window_of(new) {
+                cx.set_window_time_origin(window, time_origin);
+            }
+            // The parser's: loading until it is parsed.
+            cx.set_ready_state(new, dom::DocumentReadyState::Loading);
+            if let Some(owner) = &owner
+                && (url.starts_with("about:") || url.starts_with("javascript:"))
+            {
+                cx.set_origin_source(new, cx.document_of(owner.get(cx.gc)));
+            }
+            let detached: Vec<FrameId> = cx
+                .frame(frame.0)
+                .map(|shown| cx.set_frame_document(shown, new))
+                .unwrap_or_default()
+                .into_iter()
+                .map(FrameId)
+                .collect();
+            (cx.node_id(new), direct, detached)
+        })
+    });
+    if !is_root {
+        host.with_frames(|frames, dom| frames.tell_document_created(dom, frame, document_id));
+    }
+    host.realm_made(&realm, local_root, is_root, devtools_token, &document);
+    // The workers of the document before go with it; those of the frames
+    // that were in it go with their frames.
+    if let Some(before) = &before {
+        host.terminate_workers(std::slice::from_ref(before));
+    }
+    if is_root {
+        // As an iframe's taken out: their records, and the browser told.
+        frames_gone(host, local_root, &direct, &detached);
+    }
+    host.with_frames(|frames, dom| {
+        if is_root && let Some(data) = frames.local_root_data_mut(local_root) {
+            data.event_handler = crate::EventHandler::default();
+        }
+        // A new record: no loader; the navigation on its way stays.
+        frames.set(LocalFrame::new(frame, realm, document.clone(), false));
+        // A local root's frame is where the browser said in the tree,
+        // its window its browsing context's as the browser told of it.
+        if is_root {
+            frames.local_root_committed(
+                dom,
+                local_root,
+                &document,
+                before.is_none(),
+                replaced.as_ref(),
+            );
+        }
+    });
+    Some(document)
 }
 
 /// A window of this engine, rooted: one of a frame here, or a proxy's.

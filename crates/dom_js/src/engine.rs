@@ -18,7 +18,6 @@ use elise::Persistent;
 use crate::listeners::{Host, ReportAt, report_caught};
 use crate::state::{self, State};
 use crate::templates::string;
-use crate::window::create_window_realm;
 
 /// Stops the script an engine runs, from any thread (`V8Engine::terminator`):
 /// what runs stops, and no script runs in the engine's isolate till its stack
@@ -32,7 +31,6 @@ impl ScriptTerminator {
 }
 
 pub struct V8Engine {
-    settings: EngineSettings,
     /// A context of no window, to make new realms in (a realm is made in some
     /// context of its isolate). Dropped before `data`.
     bootstrap: v8::Global<v8::Context>,
@@ -63,11 +61,7 @@ impl V8Engine {
             let context = v8::Context::new(scope, Default::default());
             v8::Global::new(scope, context)
         };
-        Self {
-            settings,
-            bootstrap,
-            data,
-        }
+        Self { bootstrap, data }
     }
 
     pub fn terminator(&mut self) -> ScriptTerminator {
@@ -2178,7 +2172,8 @@ impl ScriptEngine for V8Engine {
     }
 
     fn tell_lifecycle(&mut self, frame: FrameId, event: dom_api::DocumentLifecycle) {
-        crate::frames::tell_lifecycle(self.state(), frame, event);
+        let state = self.state();
+        state.frames.tell_lifecycle(&state.dom, frame, event);
     }
 
     fn local_root_set_load_sink(&mut self, root: FrameId, sink: Box<dyn dom_api::LoadSink>) {
@@ -2362,231 +2357,18 @@ impl V8Engine {
             crate::conditional_features::install(scope, context);
             return Some(document);
         }
-        let web_tests = self.settings.web_tests;
-        let (is_root, local_root, devtools_token, context_group) = {
-            let State { frames, dom, .. } = self.state();
-            if let Some(root_data) = frames.local_root_data(frame) {
-                (
-                    true,
-                    root_data.id,
-                    frames.devtools_token(dom, frame)?,
-                    root_data.engine.context_group,
-                )
-            } else {
-                let existing = frames.get(frame)?;
-                let local_root = frames.local_root_of(dom, frame)?;
-                let root_data = frames.local_root_data(local_root)?;
-                (
-                    false,
-                    local_root,
-                    frames.devtools_token(dom, existing.id)?,
-                    root_data.engine.context_group,
-                )
-            }
-        };
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
         let bootstrap = v8::Local::new(scope, &self.bootstrap);
         let scope = &mut v8::ContextScope::new(scope, bootstrap);
-        // A child frame's place: its parent and iframe, as they were.
-        let place = if is_root {
-            None
-        } else {
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let (state, _) = state_scope.state();
-            state.frames.get(frame)?;
-            Some(state.dom.read(|cx| {
-                (
-                    dom_api::frame_tree::local_parent(cx, frame),
-                    dom_api::frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
-                )
-            }))
-        };
-        // The frame's realm and document before, if it has one: it navigates.
-        let (before, before_document) = {
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let (state, _) = state_scope.state();
-            state
-                .frames
-                .get(frame)
-                .map(|frame| (frame.engine.context.clone(), frame.document.clone()))
-                .unzip()
-        };
-        // A child frame that navigates: the frames of its document before go with it.
-        if !is_root && before.is_some() {
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            dom_api::discard_descendants(
-                &mut crate::listeners::Host {
-                    scope: &mut state_scope,
-                },
-                frame,
-            );
-        }
-        // HTML's `WindowProxy`: detach the old realm's global proxy.
-        let proxy = before.as_ref().map(|context| {
-            let context = v8::Local::new(scope, context);
-            crate::window_properties::detached(
-                &mut state::scope(scope).expect("the engine's DOM"),
-                context,
-            );
-            let proxy = context.global(scope);
-            // Leaving `state.frames`: reset to an unshared security token so a
-            // later `document.domain` change on a shared origin document never
-            // leaves a stale matching token on this detached realm.
-            context.use_default_security_token();
-            context.detach_global();
-            proxy
-        });
-        // A local root's first document, where its frame was a proxy
-        // (`configure_local_root`'s `replaces`): the proxy goes, and its
-        // global proxy is the new realm's, as a child frame's is when its
-        // document comes back to its parent's process.
-        let replaced = if is_root && before.is_none() {
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let (state, _) = state_scope.state_mut();
-            state.frames.take_replaced(&state.dom, frame)
-        } else {
-            None
-        };
-        let proxy = proxy.or_else(|| {
-            let replaced = replaced.as_ref()?;
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let (state, mut no_gc) = state_scope.state();
-            state
-                .dom
-                .read(|cx| no_gc.wrapper(cx.object_wrapper_edge(replaced.get(cx.gc).into())))
-        });
-        // A local root navigates: clear ONLY this local root's context group
-        // before reporting the new realm.
-        if is_root && before.is_some() {
-            crate::devtools::realms_cleared(scope, context_group);
-        }
-        let context = create_window_realm(scope, url, proxy, cross_origin_isolated);
-        {
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let parent = place
-                .as_ref()
-                .and_then(|(parent, _)| *parent)
-                .and_then(|parent| {
-                    let (state, _) = state_scope.state();
-                    state.frames.get(parent).map(|frame| {
-                        let has_domain = state
-                            .dom
-                            .read(|cx| cx.has_document_domain(frame.document.get(cx.gc)));
-                        (frame.engine.context.clone(), has_domain)
-                    })
-                });
-            crate::frames::set_security_token(
-                &mut state_scope,
-                context,
-                url,
-                parent.as_ref().map(|(ctx, _)| ctx),
-                parent.as_ref().is_some_and(|(_, has_domain)| *has_domain),
-            );
-        }
-        let global = context.global(scope);
-        let (document, document_id, direct, detached) = {
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            let (state, mut no_gc) = scope.state_mut();
-            // The frames in the document before go as the DOM's frame
-            // shows the new one: their records here by its list.
-            let direct = state
-                .dom
-                .read(|cx| dom_api::frame_tree::children_tokens(cx, frame));
-            state.dom.mutate(|cx| {
-                let window = no_gc
-                    .unwrap::<Window>(cx.gc, global)
-                    .expect("a realm's window");
-                cx.set_window_time_origin(window, time_origin);
-                let document = cx.window_document(window);
-                cx.set_ready_state(document, dom::DocumentReadyState::Loading);
-                if let Some((_, Some(owner))) = &place {
-                    let owner_ref = owner.get(cx.gc);
-                    if url.starts_with("about:") || url.starts_with("javascript:") {
-                        cx.set_origin_source(document, cx.document_of(owner_ref));
-                    }
-                }
-                let detached: Vec<FrameId> = cx
-                    .frame(frame.0)
-                    .map(|shown| cx.set_frame_document(shown, document))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(FrameId)
-                    .collect();
-                (cx.root(document), cx.node_id(document), direct, detached)
-            })
-        };
-        if !is_root {
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            let (state, _) = state_scope.state_mut();
-            state
-                .frames
-                .tell_document_created(&state.dom, frame, document_id);
-        }
-        {
-            let scope = &mut v8::ContextScope::new(scope, context);
-            if let Some(before) = before.as_ref().filter(|_| !is_root) {
-                crate::devtools::realm_destroyed(scope, before);
-            }
-            let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            crate::devtools::realm_created(
-                &mut state_scope,
-                context,
-                context_group,
-                is_root,
-                Some(devtools_token),
-                &document,
-            );
-            if web_tests && is_root {
-                install_test_runner(scope, global);
-            }
-        }
-        let global_context = v8::Global::new(scope, context);
-        {
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            // The workers of the document before go with it; those of
-            // the frames that were in it go with their frames.
-            {
-                let state = scope.state_mut().0;
-                let own: Vec<NodeRoot> = state
-                    .frames
-                    .get(frame)
-                    .map(|existing| existing.document.clone())
-                    .into_iter()
-                    .collect();
-                crate::frames::terminate_workers(state, &own);
-            }
-            if is_root {
-                // The frames in the document before went as the DOM's
-                // frame showed the new one: as an iframe's taken out.
-                dom_api::frames_gone(
-                    &mut Host { scope: &mut scope },
-                    local_root,
-                    &direct,
-                    &detached,
-                );
-            }
-            let state = scope.state_mut().0;
-            if is_root && let Some(data) = state.frames.local_root_data_mut(local_root) {
-                data.event_handler = dom_api::EventHandler::default();
-            }
-            crate::frames::set_frame(
-                &mut state.frames,
-                crate::frames::new_frame(frame, global_context, document.clone(), false),
-            );
-            // A local root's frame is where the browser said in the tree,
-            // its window its browsing context's as the browser told of it.
-            if is_root {
-                state.frames.local_root_committed(
-                    &mut state.dom,
-                    local_root,
-                    &document,
-                    before_document.is_none(),
-                    replaced.as_ref(),
-                );
-            }
-        }
-        Some(document)
+        let mut scope = state::scope(scope).expect("the engine's DOM");
+        dom_api::install_new_document(
+            &mut Host { scope: &mut scope },
+            frame,
+            url,
+            time_origin,
+            cross_origin_isolated,
+        )
     }
 
     fn queue_mutation_delivery(&mut self) {
