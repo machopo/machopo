@@ -67,6 +67,12 @@ impl CascadePriority {
         }
     }
 
+    #[inline]
+    pub fn is_author(self) -> bool {
+        self.level == Self::level(Origin::Author, false)
+            || self.level == Self::level(Origin::Author, true)
+    }
+
     /// The animation origin's: a CSS animation's keyframe's declarations.
     pub const ANIMATION: Self = Self {
         level: 2,
@@ -167,7 +173,7 @@ pub fn cascade_highlight(
     }
     let custom = blocks
         .iter()
-        .any(|(_, block, important, _)| block.custom_declarations(*important).next().is_some());
+        .any(|(_, block, important, _)| block.has_custom(*important));
     (highlight, custom.then(|| cascaded.variables.clone()))
 }
 
@@ -250,13 +256,16 @@ pub fn cascade_blocks(
     let Some(cache) = cache else {
         return styled();
     };
+    debug_assert!(
+        cache.borrow().has_environment(&env),
+        "MatchedPropertiesCache::sync_environment must be called before cascade_blocks"
+    );
     let key = CacheKey {
         blocks,
         parent,
         shared_parent,
         position,
         root_font_size,
-        env,
         applies,
     };
     let hash = MatchedPropertiesCache::hash(&key);
@@ -349,8 +358,57 @@ pub fn cascade_declarations(
     .0
 }
 
+/// Applies one winning declaration to `style`, substituting `var()` against
+/// `variables` and memoizing shared shorthand `UnparsedValue`s in `substituted`.
+fn apply_declaration(
+    style: &mut ComputedStyle,
+    id: LonghandId,
+    declaration: &Declaration,
+    parent: &ComputedStyle,
+    variables: &computed_style::StyleVariables,
+    cx: &ComputeContext,
+    substituted: &mut Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)>,
+) {
+    let Value::Unparsed(unparsed) = &declaration.value else {
+        properties::apply(style, id, declaration, parent, cx);
+        return;
+    };
+    // A shorthand's longhands share one value: substitute and parse it once
+    // for them all.
+    let i = match substituted
+        .iter()
+        .position(|(u, _)| Arc::ptr_eq(u, unparsed))
+    {
+        Some(i) => i,
+        None => {
+            let resolved = unparsed.resolve(declaration.id, variables);
+            let index = substituted.len();
+            substituted.push((unparsed.clone(), resolved));
+            index
+        }
+    };
+    let resolved = substituted[i]
+        .1
+        .as_ref()
+        .and_then(|declarations| declarations.iter().find(|d| d.id == declaration.id));
+    // Invalid at computed-value time: `unset`, which is where the cascade
+    // started (inherited, or initial), as only the winning declaration of
+    // each property is applied.
+    if let Some(resolved) = resolved {
+        properties::apply(style, id, resolved, parent, cx);
+    }
+}
+
 /// [`cascade_declarations`] with the flow-relative longhands mapped by
 /// `writing_direction`; whether one was declared.
+///
+/// Walks `blocks` from highest priority down and applies each winning
+/// declaration directly into `style` (guarded by a 32-byte `Declared` bitset,
+/// as in Stylo and Ladybird) rather than materializing a full per-longhand
+/// winners table on the stack. Only custom properties and `font-size` are
+/// resolved in a fast pre-pass (skipping blocks without them in O(1)) since
+/// `properties::apply` has no other intra-element dependencies; cross-property
+/// effects live in `properties::finish`.
 fn cascade_as(
     blocks: &[Block<'_>],
     parent: &ComputedStyle,
@@ -360,83 +418,53 @@ fn cascade_as(
     animated_font_size: Option<f32>,
     writing_direction: computed_style::WritingDirectionMode,
 ) -> (Cascaded, bool) {
-    let mut flow_relative = false;
-    // Each property's winning declaration (Blink's `CascadeMap`): the
-    // first met from the highest priority down, as a block has each
-    // property at most once for each importance. A flow-relative property
-    // and its physical one share a place (Blink resolves the surrogate to
-    // the physical property first), so within a block the later of the
-    // two wins: each block is read from its end.
-    // With whether an author's (a level of theirs) declaration it is.
-    // On the stack: no allocation for each element. Which have one is kept
-    // apart, so that what follows goes through those alone, not through
-    // every longhand.
-    let mut winners: [Option<(&Declaration, bool)>; LonghandId::COUNT] = [None; LonghandId::COUNT];
-    let mut declared = Declared::default();
-    let author_levels = [
-        CascadePriority::level(Origin::Author, false),
-        CascadePriority::level(Origin::Author, true),
-    ];
+    // Pass 1: collect winning custom properties (for `var()`) and the highest-
+    // priority `font-size` declaration (every other `em` is relative to it;
+    // Blink's high-priority properties). Most blocks carry neither and skip in
+    // O(1) via precomputed flags.
     let mut custom: Vec<(&Arc<str>, CustomDeclared<'_>)> = Vec::new();
-    let mut custom_seen: rustc_hash::FxHashSet<&str> = Default::default();
-    for (priority, block, important, _) in blocks.iter().rev() {
-        let author = author_levels.contains(&priority.level);
-        for declaration in block.declarations(*important).rev() {
-            let id = declaration.id.physical_for(writing_direction);
-            flow_relative |= id != declaration.id;
-            let winner = &mut winners[id.index()];
-            if winner.is_none() && applies(id) {
-                *winner = Some((declaration, author));
-                declared.insert(id.index());
+    let mut custom_seen: Option<rustc_hash::FxHashSet<&str>> = None;
+    let mut font_size_decl: Option<&Declaration> = None;
+    let want_font_size = animated_font_size.is_none() && applies(LonghandId::FontSize);
+    for (_, block, important, _) in blocks.iter().rev() {
+        if block.has_custom(*important) {
+            for (name, value) in block.custom_declarations(*important) {
+                let is_new = match &mut custom_seen {
+                    Some(set) => set.insert(name),
+                    None if custom.len() < 8 => {
+                        !custom.iter().any(|(existing, _)| ***existing == **name)
+                    }
+                    None => {
+                        let mut set: rustc_hash::FxHashSet<&str> =
+                            custom.iter().map(|(existing, _)| &***existing).collect();
+                        let inserted = set.insert(name);
+                        custom_seen = Some(set);
+                        inserted
+                    }
+                };
+                if is_new {
+                    custom.push((name, CustomDeclared::new(value)));
+                }
             }
         }
-        for (name, value) in block.custom_declarations(*important) {
-            if custom_seen.insert(name) {
-                custom.push((name, CustomDeclared::new(value)));
-            }
+        if want_font_size && font_size_decl.is_none() && block.has_font_size(*important) {
+            font_size_decl = block
+                .declarations(*important)
+                .rev()
+                .find(|declaration| declaration.id == LonghandId::FontSize);
         }
     }
 
-    // Custom properties first: the others' `var()`s read them. Then
-    // `font-size`: every other `em` is relative to it (Blink's
-    // high-priority properties).
     let mut style = properties::cascade_start(parent);
-    style.variables = compute_custom_properties(&parent.variables, &custom);
-    let variables = style.variables.clone();
+    // Keep newly computed custom properties in a local until after `apply` so
+    // `apply_declaration` can borrow `&variables` without cloning `StyleVariables`
+    // (when no custom properties are declared, `style.variables` already holds
+    // `parent.variables` from `cascade_start`).
+    let own_variables =
+        (!custom.is_empty()).then(|| compute_custom_properties(&parent.variables, &custom));
+    let variables = own_variables.as_ref().unwrap_or(&parent.variables);
+
     let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
-    let mut apply = |style: &mut ComputedStyle,
-                     id: LonghandId,
-                     declaration: &Declaration,
-                     cx: &ComputeContext| {
-        let Value::Unparsed(unparsed) = &declaration.value else {
-            properties::apply(style, id, declaration, parent, cx);
-            return;
-        };
-        // A shorthand's longhands share one value: substitute and parse it
-        // once for them all.
-        let i = match substituted
-            .iter()
-            .position(|(u, _)| Arc::ptr_eq(u, unparsed))
-        {
-            Some(i) => i,
-            None => {
-                let resolved = unparsed.resolve(declaration.id, &variables);
-                let index = substituted.len();
-                substituted.push((unparsed.clone(), resolved));
-                index
-            }
-        };
-        let resolved = substituted[i]
-            .1
-            .as_ref()
-            .and_then(|declarations| declarations.iter().find(|d| d.id == declaration.id));
-        // Invalid at computed-value time: `unset`, which is where the
-        // cascade started (inherited, or initial), as only the winning
-        // declaration of each property is applied.
-        if let Some(resolved) = resolved {
-            properties::apply(style, id, resolved, parent, cx);
-        }
-    };
     let viewport_used = std::cell::Cell::new(false);
     let font_cx = ComputeContext {
         font_size: parent.font.size,
@@ -446,42 +474,74 @@ fn cascade_as(
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
     };
-    // An animation's `font-size` wins over every declaration (it is
-    // applied over the cascade's, `!important` ones too, which a CSS
-    // animation's keyframes already have), and the `em`s follow it.
+
+    let mut seen = Declared::default();
+    // An animation's `font-size` wins over every declaration (it is applied
+    // over the cascade's, `!important` ones too, which a CSS animation's
+    // keyframes already have), and the `em`s follow it.
     if let Some(font_size) = animated_font_size {
         if style.font.size != font_size {
             style.font_mut().size = font_size;
         }
-    } else if let Some((declaration, ..)) = winners[LonghandId::FontSize.index()] {
-        apply(&mut style, LonghandId::FontSize, declaration, &font_cx);
+        seen.insert(LonghandId::FontSize.index());
+    } else if let Some(declaration) = font_size_decl {
+        apply_declaration(
+            &mut style,
+            LonghandId::FontSize,
+            declaration,
+            parent,
+            variables,
+            &font_cx,
+            &mut substituted,
+        );
+        // Mark `FontSize` seen even if `var()` failed at computed-value time
+        // so lower-priority `font-size` rules do not fall through (`unset`).
+        seen.insert(LonghandId::FontSize.index());
     }
-    for index in declared.iter() {
-        let Some((declaration, _)) = winners[index] else {
-            unreachable!("declared")
-        };
-        if declaration.id == LonghandId::FontSize {
-            continue;
+
+    // Pass 2: apply all remaining winning longhands directly from highest
+    // priority down, each block from its end so the later of a flow-relative
+    // property and its physical counterpart wins. `style.font.size` is final
+    // now, so one `ComputeContext` serves every declaration.
+    let cx = ComputeContext {
+        font_size: style.font.size,
+        ..font_cx
+    };
+    let mut flow_relative = false;
+    // What the author set of a form control's background and border (Blink's
+    // `HasAuthorBackground`, `HasAuthorBorder`, `HasAuthorBorderRadius`): with
+    // them it is drawn as CSS does.
+    let mut author = theme::AuthorStyled::default();
+    for (priority, block, important, _) in blocks.iter().rev() {
+        let is_author = priority.is_author();
+        for declaration in block.declarations(*important).rev() {
+            let id = declaration.id.physical_for(writing_direction);
+            flow_relative |= id != declaration.id;
+            let index = id.index();
+            if !seen.contains(index) && applies(id) {
+                seen.insert(index);
+                apply_declaration(
+                    &mut style,
+                    id,
+                    declaration,
+                    parent,
+                    variables,
+                    &cx,
+                    &mut substituted,
+                );
+                if is_author {
+                    author.background |= id.is_background();
+                    author.border |= id.is_border();
+                    author.border_radius |= id.is_border_radius();
+                }
+            }
         }
-        let cx = ComputeContext {
-            font_size: style.font.size,
-            ..font_cx
-        };
-        apply(&mut style, LonghandId::ALL[index], declaration, &cx);
+    }
+
+    if let Some(own) = own_variables {
+        style.variables = own;
     }
     properties::finish(&mut style, parent);
-    // What the author set of a form control's background and border
-    // (Blink's `HasAuthorBackground`, `HasAuthorBorder`,
-    // `HasAuthorBorderRadius`): with them it is drawn as CSS does.
-    let mut author = theme::AuthorStyled::default();
-    for index in declared.iter() {
-        if let Some((.., true)) = winners[index] {
-            let id = LonghandId::ALL[index];
-            author.background |= id.is_background();
-            author.border |= id.is_border();
-            author.border_radius |= id.is_border_radius();
-        }
-    }
     style.has_viewport_units = viewport_used.get();
     (Cascaded { style, author }, flow_relative)
 }
@@ -495,6 +555,12 @@ pub struct Declared([u64; Declared::WORDS]);
 impl Declared {
     pub const WORDS: usize = LonghandId::COUNT.div_ceil(64);
 
+    #[inline]
+    pub fn contains(&self, index: usize) -> bool {
+        self.0[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    #[inline]
     pub fn insert(&mut self, index: usize) {
         self.0[index / 64] |= 1 << (index % 64);
     }
@@ -715,6 +781,9 @@ struct CacheBucket {
 pub struct MatchedPropertiesCache {
     buckets: Vec<CacheBucket>,
     len: usize,
+    /// Environment all currently stored entries were cascaded under; when
+    /// viewport, system colors, or link colors change, the cache clears.
+    env: Option<Environment>,
     /// How many cascades it has given, so far (for tests).
     pub hits: usize,
 }
@@ -726,7 +795,6 @@ pub struct CacheKey<'k, 'a> {
     pub shared_parent: Option<&'k Arc<ComputedStyle>>,
     pub position: Position,
     pub root_font_size: f32,
-    pub env: Environment,
     pub applies: fn(LonghandId) -> bool,
 }
 
@@ -738,25 +806,85 @@ pub struct CacheEntry {
     pub parent: Arc<ComputedStyle>,
     pub position: Position,
     pub root_font_size: f32,
-    pub env: Environment,
     pub applies: fn(LonghandId) -> bool,
     /// Adjusted for its position: what each element with the key gets,
     /// shared.
     pub style: Arc<ComputedStyle>,
 }
 
-/// A block of a cached cascade.
-pub struct CachedBlock {
-    pub priority: CascadePriority,
-    pub important: bool,
-    pub source: CachedSource,
+/// A block of a cached cascade: only the `(is_author, important, source)`
+/// fields that `cascade_declarations` actually reads (16 bytes total). Slice
+/// order already fixes cascade order, so `CascadePriority`'s `tree`,
+/// `specificity`, `order`, and `style_attribute` need not be stored.
+pub enum CachedBlock {
+    RuleUaNormal(Arc<StyleRule>),
+    RuleUaImportant(Arc<StyleRule>),
+    RuleAuthorNormal(Arc<StyleRule>),
+    RuleAuthorImportant(Arc<StyleRule>),
+    HintsNormal(Arc<CssPropertyValueSet>),
+    HintsImportant(Arc<CssPropertyValueSet>),
 }
 
-/// Whose a cached block is: a rule's (the same rule), or the
-/// presentational hints (shared by `Arc` so inserting doesn't deep-clone).
-pub enum CachedSource {
-    Rule(Arc<StyleRule>),
-    Hints(Arc<CssPropertyValueSet>),
+impl CachedBlock {
+    #[inline]
+    fn tag(priority: CascadePriority, important: bool, source: &BlockSource<'_>) -> u8 {
+        match (source, priority.is_author(), important) {
+            (BlockSource::Rule(_), false, false) => 0,
+            (BlockSource::Rule(_), false, true) => 1,
+            (BlockSource::Rule(_), true, false) => 2,
+            (BlockSource::Rule(_), true, true) => 3,
+            (BlockSource::Hints(..), _, false) => 4,
+            (BlockSource::Hints(..), _, true) => 5,
+            (BlockSource::Own, _, _) => 6,
+        }
+    }
+
+    fn from_block(
+        priority: CascadePriority,
+        block: &CssPropertyValueSet,
+        important: bool,
+        source: &BlockSource<'_>,
+    ) -> Self {
+        match (source, priority.is_author(), important) {
+            (BlockSource::Rule(rule), false, false) => Self::RuleUaNormal((*rule).clone()),
+            (BlockSource::Rule(rule), false, true) => Self::RuleUaImportant((*rule).clone()),
+            (BlockSource::Rule(rule), true, false) => Self::RuleAuthorNormal((*rule).clone()),
+            (BlockSource::Rule(rule), true, true) => Self::RuleAuthorImportant((*rule).clone()),
+            (BlockSource::Hints(hints, _), _, false) => {
+                debug_assert!(priority.is_author(), "hints are author-level");
+                Self::HintsNormal((*hints).clone())
+            }
+            (BlockSource::Hints(hints, _), _, true) => {
+                debug_assert!(priority.is_author(), "hints are author-level");
+                Self::HintsImportant((*hints).clone())
+            }
+            (BlockSource::Own, _, false) => Self::HintsNormal(Arc::new(block.clone())),
+            (BlockSource::Own, _, true) => Self::HintsImportant(Arc::new(block.clone())),
+        }
+    }
+
+    #[inline]
+    fn matches(
+        &self,
+        priority: CascadePriority,
+        block: &CssPropertyValueSet,
+        important: bool,
+        source: &BlockSource<'_>,
+    ) -> bool {
+        match (self, source, priority.is_author(), important) {
+            (Self::RuleUaNormal(cached), BlockSource::Rule(rule), false, false)
+            | (Self::RuleUaImportant(cached), BlockSource::Rule(rule), false, true)
+            | (Self::RuleAuthorNormal(cached), BlockSource::Rule(rule), true, false)
+            | (Self::RuleAuthorImportant(cached), BlockSource::Rule(rule), true, true) => {
+                Arc::ptr_eq(cached, rule)
+            }
+            (Self::HintsNormal(cached), BlockSource::Hints(hints, _), true, false)
+            | (Self::HintsImportant(cached), BlockSource::Hints(hints, _), true, true) => {
+                Arc::ptr_eq(cached, hints) || **cached == *block
+            }
+            _ => false,
+        }
+    }
 }
 
 #[inline]
@@ -778,6 +906,24 @@ impl MatchedPropertiesCache {
         self.len == 0
     }
 
+    /// Ensures every entry stored in the cache was cascaded under `env`,
+    /// clearing the cache if viewport, system colors, or link colors changed.
+    /// Call once per style walk before `cascade_blocks` (verified by debug
+    /// assertion) so per-element lookups pay zero `Environment` comparison cost.
+    pub fn sync_environment(&mut self, env: Environment) {
+        if self.env != Some(env) {
+            if !self.is_empty() {
+                self.clear();
+            }
+            self.env = Some(env);
+        }
+    }
+
+    /// Whether `sync_environment` has matched `env`.
+    pub fn has_environment(&self, env: &Environment) -> bool {
+        self.env.as_ref() == Some(env)
+    }
+
     /// Whether what `blocks` give may be kept: not with a block of the
     /// element's own, nor for a menu list's inner element, whose
     /// adjustments take its select's values that aren't inherited.
@@ -794,11 +940,10 @@ impl MatchedPropertiesCache {
         use std::hash::{Hash, Hasher};
         let mut hasher = rustc_hash::FxHasher::default();
         for (priority, _, important, source) in key.blocks {
-            priority.hash(&mut hasher);
-            important.hash(&mut hasher);
+            hasher.write_u8(CachedBlock::tag(*priority, *important, source));
             match source {
-                BlockSource::Rule(rule) => Arc::as_ptr(rule).hash(&mut hasher),
-                BlockSource::Hints(_, digest) => digest.hash(&mut hasher),
+                BlockSource::Rule(rule) => hasher.write_usize(Arc::as_ptr(rule) as usize),
+                BlockSource::Hints(_, digest) => hasher.write_u64(*digest),
                 BlockSource::Own => {}
             }
         }
@@ -879,14 +1024,8 @@ impl MatchedPropertiesCache {
         let blocks = key
             .blocks
             .iter()
-            .map(|(priority, block, important, source)| CachedBlock {
-                priority: *priority,
-                important: *important,
-                source: match source {
-                    BlockSource::Rule(rule) => CachedSource::Rule((*rule).clone()),
-                    BlockSource::Hints(hints, _) => CachedSource::Hints((*hints).clone()),
-                    BlockSource::Own => CachedSource::Hints(Arc::new((*block).clone())),
-                },
+            .map(|(priority, block, important, source)| {
+                CachedBlock::from_block(*priority, block, *important, source)
             })
             .collect();
         let entry = Box::new(CacheEntry {
@@ -897,7 +1036,6 @@ impl MatchedPropertiesCache {
                 .unwrap_or_else(|| Arc::new(key.parent.clone())),
             position: key.position,
             root_font_size: key.root_font_size,
-            env: key.env,
             applies: key.applies,
             style: style.clone(),
         });
@@ -916,6 +1054,7 @@ impl MatchedPropertiesCache {
             *bucket = CacheBucket::default();
         }
         self.len = 0;
+        self.env = None;
     }
 }
 
@@ -925,20 +1064,9 @@ impl CacheEntry {
             && self.position == key.position
             && self.root_font_size.to_bits() == key.root_font_size.to_bits()
             && std::ptr::fn_addr_eq(self.applies, key.applies)
-            && self.env == key.env
             && self.blocks.iter().zip(key.blocks).all(
                 |(cached, (priority, block, important, source))| {
-                    cached.priority == *priority
-                        && cached.important == *important
-                        && match (&cached.source, source) {
-                            (CachedSource::Rule(cached), BlockSource::Rule(rule)) => {
-                                Arc::ptr_eq(cached, rule)
-                            }
-                            (CachedSource::Hints(cached), BlockSource::Hints(hints, _)) => {
-                                Arc::ptr_eq(cached, hints) || **cached == **block
-                            }
-                            _ => false,
-                        }
+                    cached.matches(*priority, block, *important, source)
                 },
             )
             && (key
@@ -984,7 +1112,6 @@ mod tests {
             shared_parent: Some(parent),
             position: test_position(),
             root_font_size: 16.0,
-            env: test_env(),
             applies: |_| true,
         }
     }
@@ -1055,5 +1182,234 @@ mod tests {
             MatchedPropertiesCache::hash(&key),
             MatchedPropertiesCache::hash(&other_rem)
         );
+    }
+
+    fn block_of<'a>(
+        origin: Origin,
+        order: usize,
+        set: &'a CssPropertyValueSet,
+        important: bool,
+    ) -> Block<'a> {
+        (
+            CascadePriority {
+                level: CascadePriority::level(origin, important),
+                tree: CascadePriority::tree(0, important),
+                style_attribute: false,
+                specificity: 0,
+                order,
+            },
+            set,
+            important,
+            BlockSource::Own,
+        )
+    }
+
+    #[test]
+    fn direct_cascade_font_size_var_and_invalid_var_do_not_fall_through() {
+        let mut parent = ComputedStyle::initial();
+        parent.font_mut().size = 16.0;
+
+        // Own custom property feeds `font-size: var(--fs)`, which feeds `width: 2em`.
+        let low = CssPropertyValueSet::parse("font-size: 30px; width: 2em;");
+        let high = CssPropertyValueSet::parse("--fs: 24px; font-size: var(--fs);");
+        let blocks = [
+            block_of(Origin::Author, 0, &low, false),
+            block_of(Origin::Author, 1, &high, false),
+        ];
+        let cascaded = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
+        assert_eq!(cascaded.style.font.size, 24.0);
+        assert_eq!(
+            cascaded.style.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(48.0))
+        );
+
+        // Invalid `font-size: var(--missing)` wins and becomes `unset` (= parent's 16px),
+        // NOT falling back to the lower-priority `font-size: 30px`.
+        let invalid = CssPropertyValueSet::parse("font-size: var(--missing);");
+        let blocks = [
+            block_of(Origin::Author, 0, &low, false),
+            block_of(Origin::Author, 1, &invalid, false),
+        ];
+        let cascaded = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
+        assert_eq!(cascaded.style.font.size, 16.0);
+        assert_eq!(
+            cascaded.style.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(32.0))
+        );
+
+        // Relative `font-size: calc(2em + 0px)` evaluates `em` via `cx.font_size`;
+        // it must apply once in Pass 1 against `parent.font.size` (16 -> 32px)
+        // and be skipped in Pass 2 so it is NOT doubled to 64px.
+        let rel_fs = CssPropertyValueSet::parse("font-size: calc(2em + 0px); width: 2em;");
+        let blocks = [block_of(Origin::Author, 0, &rel_fs, false)];
+        let cascaded = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
+        assert_eq!(cascaded.style.font.size, 32.0);
+        assert_eq!(
+            cascaded.style.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(64.0))
+        );
+
+        // Animated `font-size` wins even over `!important` declarations and drives `em`.
+        let important_fs = CssPropertyValueSet::parse("font-size: 40px !important; width: 2em;");
+        let blocks = [
+            block_of(Origin::Author, 0, &important_fs, false),
+            block_of(Origin::Author, 0, &important_fs, true),
+        ];
+        let cascaded =
+            cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, Some(20.0));
+        assert_eq!(cascaded.style.font.size, 20.0);
+        assert_eq!(
+            cascaded.style.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(40.0))
+        );
+    }
+
+    #[test]
+    fn direct_cascade_many_custom_properties_flow_relative_and_author_styled() {
+        let parent = ComputedStyle::initial();
+        let low = CssPropertyValueSet::parse(
+            "--c0: 0; --c1: 1; --c2: 2; --c3: 3; --c4: 4; --c5: 5; \
+             --c6: 6; --c7: 7; --c8: 8; --c9: 9; --c10: 10; \
+             background-color: red; border-top-style: solid; border-top-left-radius: 4px;",
+        );
+        let high = CssPropertyValueSet::parse(
+            "--c0: override0; --c8: override8; --c11: 11; \
+             direction: rtl; margin-inline-start: 12px; margin-right: 5px;",
+        );
+        let ua_important = CssPropertyValueSet::parse("background-color: blue !important;");
+        let blocks = [
+            block_of(Origin::Author, 0, &low, false),
+            block_of(Origin::Author, 1, &high, false),
+            block_of(Origin::UserAgent, 2, &ua_important, true),
+        ];
+        let cascaded = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
+        assert_eq!(
+            cascaded.style.variables.get("--c0").map(|v| &**v),
+            Some("override0")
+        );
+        assert_eq!(
+            cascaded.style.variables.get("--c7").map(|v| &**v),
+            Some("7")
+        );
+        assert_eq!(
+            cascaded.style.variables.get("--c8").map(|v| &**v),
+            Some("override8")
+        );
+        assert_eq!(
+            cascaded.style.variables.get("--c11").map(|v| &**v),
+            Some("11")
+        );
+        // In RTL, `margin-inline-start` maps to `margin-right`, which is later in `high`.
+        assert_eq!(
+            cascaded.style.margin.right,
+            computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(5.0))
+        );
+        // UA `!important` beat author `background-color`, so `author.background` is false;
+        // author still won `border` and `border_radius`.
+        assert!(!cascaded.author.background);
+        assert!(cascaded.author.border);
+        assert!(cascaded.author.border_radius);
+    }
+
+    #[test]
+    fn compact_cached_block_distinguishes_origin_importance_and_clears_on_env_change() {
+        assert_eq!(std::mem::size_of::<CachedBlock>(), 16);
+        let sheet = css::stylesheet::Stylesheet::parse(
+            ".a { color: red; background-color: blue !important; }",
+            Origin::Author,
+            &mut css::stylesheet::ParseLog::default(),
+        );
+        let css::CssRule::Style(rule) = &sheet.rules[0] else {
+            panic!("expected style rule");
+        };
+        let parent = Arc::new(ComputedStyle::initial());
+        let style = Arc::new(ComputedStyle::initial());
+        let mut cache = MatchedPropertiesCache::default();
+
+        let make_block = |origin, specificity, order, important| {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(origin, important),
+                    tree: CascadePriority::tree(0, important),
+                    style_attribute: false,
+                    specificity,
+                    order,
+                },
+                &rule.block,
+                important,
+                BlockSource::Rule(rule),
+            )
+        };
+
+        let author_normal_low = [make_block(Origin::Author, 10, 1, false)];
+        let author_normal_high = [make_block(Origin::Author, 100, 99, false)];
+        let ua_normal = [make_block(Origin::UserAgent, 10, 1, false)];
+        let author_important = [make_block(Origin::Author, 10, 1, true)];
+
+        fn key_with<'k, 'a>(
+            blocks: &'k [Block<'a>],
+            parent: &'k Arc<ComputedStyle>,
+        ) -> CacheKey<'k, 'a> {
+            CacheKey {
+                blocks,
+                parent,
+                shared_parent: Some(parent),
+                position: test_position(),
+                root_font_size: 16.0,
+                applies: |_| true,
+            }
+        }
+
+        let env1 = test_env();
+        cache.sync_environment(env1);
+        let k_low = key_with(&author_normal_low, &parent);
+        let k_low_hash = MatchedPropertiesCache::hash(&k_low);
+        cache.add(&k_low, &style);
+        assert_eq!(cache.len(), 1);
+
+        // Re-syncing the identical environment keeps cached entries intact.
+        cache.sync_environment(env1);
+        assert_eq!(cache.len(), 1);
+
+        // Same rule, origin, and importance with different specificity/order shares entry.
+        let k_high = key_with(&author_normal_high, &parent);
+        assert_eq!(k_low_hash, MatchedPropertiesCache::hash(&k_high));
+        assert!(cache.find(&k_high).is_some());
+
+        // Different origin (UA vs Author) or different importance (normal vs !important)
+        // must miss even under a simulated hash collision (directly exercising `CachedBlock::matches`).
+        assert!(
+            cache
+                .find_hashed(&key_with(&ua_normal, &parent), k_low_hash)
+                .is_none()
+        );
+        assert!(
+            cache
+                .find_hashed(&key_with(&author_important, &parent), k_low_hash)
+                .is_none()
+        );
+
+        // Environment change clears the whole cache and adopts the new env.
+        let env2 = Environment {
+            viewport: SizeF::new(1024.0, 768.0),
+            ..env1
+        };
+        cache.sync_environment(env2);
+        assert!(cache.is_empty());
+        assert!(cache.find(&key_with(&author_normal_low, &parent)).is_none());
+        cache.add(&key_with(&author_normal_low, &parent), &style);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.find(&key_with(&author_normal_low, &parent)).is_some());
+
+        // A third env also clears prior entries.
+        let env3 = Environment {
+            viewport: SizeF::new(1280.0, 720.0),
+            ..env1
+        };
+        cache.sync_environment(env3);
+        assert!(cache.is_empty());
+        cache.add(&key_with(&author_normal_high, &parent), &style);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.find(&key_with(&author_normal_low, &parent)).is_some());
     }
 }

@@ -72,6 +72,10 @@ pub(crate) const FOCUS_BITS: u32 = FOCUS_CHAIN | FOCUSED | FOCUS_WITHIN | FOCUS_
 /// Where a node's `StyleFlags` and `LayoutTreeFlags` are in its flags.
 /// `LayoutTreeFlags::CONTROL_STATE_CHANGED`, in `Node::more`.
 const CONTROL_STATE: u8 = 1;
+/// An element's (in `Node::more`): it has had a `style` attribute or CSSOM
+/// inline style. Set monotonically so `Cx::inline_style` skips both
+/// `ElementData` and attribute scans on elements without one.
+const HAS_STYLE_ATTRIBUTE: u8 = 1 << 3;
 
 const STYLE_SHIFT: u32 = 12;
 const LAYOUT_SHIFT: u32 = 20;
@@ -82,6 +86,8 @@ pub(crate) const NEW: u32 = StyleFlags::NEEDS_STYLE_RECALC.0 << STYLE_SHIFT;
 const CLASS_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::CLASS);
 const ID_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::ID);
 pub(crate) const STYLE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::STYLE);
+const CONTENTEDITABLE_ATTRIBUTE: QualifiedName =
+    QualifiedName::plain(names::local::CONTENTEDITABLE);
 const DIR_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::DIR);
 const VALUE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::VALUE);
 const TYPE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::TYPE);
@@ -1369,12 +1375,28 @@ impl<'gc> Cx<'_, 'gc> {
     /// `element`'s `style` attribute's declarations, the one copy: parsed
     /// from the attribute the first time (and kept), none without one.
     pub fn inline_style(&self, element: NodeRef<'gc>) -> Option<Arc<CssPropertyValueSet>> {
-        if let Some(data) = self.existing_element_data(element) {
-            let cell = data.into_ref().inline_style.get();
-            if let Some(block) = cell.take() {
-                cell.set(Some(block.clone()));
-                return Some(block);
+        if element.flags.get() & HAS_INLINE_STYLE != 0 {
+            if let Some(data) = self.existing_element_data(element) {
+                let cell = data.into_ref().inline_style.get();
+                if let Some(block) = cell.take() {
+                    cell.set(Some(block.clone()));
+                    return Some(block);
+                }
             }
+        } else if element.more.get() & HAS_STYLE_ATTRIBUTE == 0 {
+            debug_assert!(
+                self.existing_element_data(element).is_none_or(|data| {
+                    let cell = data.into_ref().inline_style.get();
+                    let block = cell.take();
+                    let none = block.is_none();
+                    cell.set(block);
+                    none
+                }) && self
+                    .attribute_value_by_id(element, names::local::STYLE)
+                    .is_none(),
+                "element with inline style or `style` attribute must have HAS_INLINE_STYLE or HAS_STYLE_ATTRIBUTE set"
+            );
+            return None;
         }
         let value = self.attribute_value_by_id(element, names::local::STYLE)?;
         let mut block = CssPropertyValueSet::parse(&value.borrow().to_str());
@@ -1418,6 +1440,7 @@ impl<'gc> Cx<'_, 'gc> {
             .get()
             .set(Some(block));
         element.flags.set(element.flags.get() | HAS_INLINE_STYLE);
+        element.more.set(element.more.get() | HAS_STYLE_ATTRIBUTE);
     }
 
     /// CSSOM's "update style attribute for": `block` is `element`'s
@@ -1456,6 +1479,7 @@ impl<'gc> Cx<'_, 'gc> {
         element
             .flags
             .set(element.flags.get() | HAS_INLINE_STYLE | STYLE_ATTRIBUTE_DIRTY);
+        element.more.set(element.more.get() | HAS_STYLE_ATTRIBUTE);
         self.tree_changed();
         if self.is_connected(element) {
             self.connected_attribute_changed(element, STYLE_ATTRIBUTE, None, None);
@@ -1553,11 +1577,16 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// An attribute named `name` was added to `element`: an `id` flags it.
+    /// An attribute named `name` was added to `element`: an `id`, `style` or
+    /// `contenteditable` sets its monotonic fast-check flag.
     #[inline]
     pub(crate) fn attribute_added(&self, element: NodeRef<'gc>, name: QualifiedName) {
         if name == ID_ATTRIBUTE {
             element.flags.set(element.flags.get() | HAS_ID);
+        } else if name == STYLE_ATTRIBUTE {
+            element.more.set(element.more.get() | HAS_STYLE_ATTRIBUTE);
+        } else if name == CONTENTEDITABLE_ATTRIBUTE {
+            self.see(crate::form::EDITING_SEEN);
         }
     }
 

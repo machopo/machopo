@@ -71,6 +71,7 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 增量的 pre-paint（`paint`） | 每次增量的 pre-paint 之後從頭做一次，逐個 fragment 比對解析之後的狀態，連同活著的 node 和紀錄 |
 | paint 記下的 hit test 目標（`paint`） | 每次 paint 之後用 hit test 的走訪收集目標，比對和記下的完全相同；被蓋住的 scroller 用外框排除的都是不會蓋到的 |
 | `MatchedPropertiesCache`（`style_resolver`） | 命中時也重新 cascade 加依位置的調整，比對和共用的 style 相同 |
+| selector 快速比對（`style` 的 `covered`、`EasySelector`、`subject_bloom`、`key_bits`） | 每次 `covered` 命中、`EasySelector` 真假結果、`subject_bloom` 拒絕與 `key_bits` 跳桶，皆以無副作用的 `StyleElement::verify_only` 跑完整 `matches_selector` 核對 |
 | descendant invalidation set（`style`：屬性、state 改了只重算 set 找到的後代） | 以前會重算整棵子樹、set 跳過的元素，不帶動畫的重新 cascade 一次（不設 selector 旗標），比對 style 和 pseudo-element 的 style 相同；為了檢查才往下走的元素不套用任何 set，和 release build 重算的範圍一樣 |
 | stylesheet 改動只重算特徵找到的元素（`style` 的 `rule_set_invalidation`） | 沒被找到、也沒有因為別的原因重算的元素（規則變了的 tree scope 裡的），逐一比對多了、少了的規則，確認一條都不符合 |
 | shaping 的快取（`text` 的段落與字詞快取） | 段落的快取命中時、有字取用或存下了字的 shaping 時，也整段 shape 一次比對 |

@@ -139,15 +139,10 @@ impl HintSource for Source<'_, '_, '_> {
     }
 }
 
-/// What of `element` its hints are of, if it is an HTML element that may
-/// have some.
-fn hint_element<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<HintElement> {
+/// What of an HTML element its hints are of, by its local name.
+fn hint_element_local(local: NameId) -> Option<HintElement> {
     use names::local;
-    let name = cx.qualified_name(element)?;
-    if name.namespace() != names::HTML_NAMESPACE {
-        return None;
-    }
-    Some(match name.local() {
+    Some(match local {
         local::OL => HintElement::Ol,
         local::UL => HintElement::Ul,
         local::LI => HintElement::Li,
@@ -169,6 +164,16 @@ fn hint_element<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<HintElem
     })
 }
 
+/// What of `element` its hints are of, if it is an HTML element that may
+/// have some.
+fn hint_element<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<HintElement> {
+    let name = cx.qualified_name(element)?;
+    if name.namespace() != names::HTML_NAMESPACE {
+        return None;
+    }
+    hint_element_local(name.local())
+}
+
 /// `element`'s presentational hints, as declarations, and a digest of the
 /// attributes they are of (the matched properties cache's key); `None` if
 /// it has none. Worked out each time it is styled, as few elements have
@@ -179,33 +184,69 @@ pub(crate) fn declarations<'gc>(
     base: Option<&css::UrlContext>,
     cache: &mut style_resolver::PresentationAttributeCache<NameId>,
 ) -> Option<(Arc<CssPropertyValueSet>, u64)> {
-    let mut hints = match hint_element(cx, element) {
-        Some(kind) => style_resolver::html_hints(kind, &Source { cx, element }),
-        None => svg_declarations(cx, element, cache).unwrap_or_default(),
-    };
-    // Blink's `HTMLElement::CollectStyleForPresentationAttribute`: an
-    // editing host's long words wrap (its `-webkit-user-modify` and
-    // `-webkit-line-break` machopo hasn't).
-    if matches!(
-        cx.content_editable(element),
-        Some(ContentEditable::True | ContentEditable::PlaintextOnly)
-    ) {
-        hints.push(css::properties::Declaration {
-            id: css::properties::LonghandId::OverflowWrap,
-            value: css::properties::Value::OverflowWrap(computed_style::OverflowWrap::BreakWord),
-        });
-    }
-    dir_declarations(cx, element, &mut hints);
-    (!hints.is_empty()).then(|| {
-        let mut set = CssPropertyValueSet::from_declarations(hints);
-        // A `background`'s `url()` against the document's URL.
-        if set.has_unresolved_urls()
-            && let Some(base) = base
-        {
-            set.resolve_urls(base);
+    let name = cx.qualified_name(element)?;
+    let (hints, hints_digest) = match name.namespace() {
+        names::HTML_NAMESPACE => {
+            let local = name.local();
+            let kind = hint_element_local(local);
+            let seen_editing = cx.has_seen_content_editable();
+            let seen_dir = cx.has_seen_dir();
+            if kind.is_none() && !seen_editing && !seen_dir {
+                return None;
+            }
+            let attr_count = cx.attribute_count(element);
+            let run_html = kind
+                .is_some_and(|k| attr_count > 0 || matches!(k, HintElement::Td | HintElement::Th));
+            let has_editing = seen_editing && attr_count > 0;
+            let has_dir = seen_dir && (attr_count > 0 || local == names::local::BDI);
+            if !run_html && !has_editing && !has_dir {
+                return None;
+            }
+            let mut hints = match kind {
+                Some(kind) if run_html => style_resolver::html_hints(kind, &Source { cx, element }),
+                _ => Vec::new(),
+            };
+            // Blink's `HTMLElement::CollectStyleForPresentationAttribute`: an
+            // editing host's long words wrap (its `-webkit-user-modify` and
+            // `-webkit-line-break` machopo hasn't).
+            if has_editing
+                && matches!(
+                    cx.content_editable(element),
+                    Some(ContentEditable::True | ContentEditable::PlaintextOnly)
+                )
+            {
+                hints.push(css::properties::Declaration {
+                    id: css::properties::LonghandId::OverflowWrap,
+                    value: css::properties::Value::OverflowWrap(
+                        computed_style::OverflowWrap::BreakWord,
+                    ),
+                });
+            }
+            if has_dir {
+                dir_declarations(cx, element, local, &mut hints);
+            }
+            if hints.is_empty() {
+                return None;
+            }
+            (hints, digest(cx, element, name, attr_count))
         }
-        (Arc::new(set), digest(cx, element))
-    })
+        names::SVG_NAMESPACE => {
+            let attr_count = cx.attribute_count(element);
+            if attr_count == 0 {
+                return None;
+            }
+            svg_declarations(cx, element, name, attr_count, cache)?
+        }
+        _ => return None,
+    };
+    let mut set = CssPropertyValueSet::from_declarations(hints);
+    // A `background`'s `url()` against the document's URL.
+    if set.has_unresolved_urls()
+        && let Some(base) = base
+    {
+        set.resolve_urls(base);
+    }
+    Some((Arc::new(set), hints_digest))
 }
 
 /// An HTML element's `dir` (Blink's `HTMLElement::
@@ -219,17 +260,12 @@ pub(crate) fn declarations<'gc>(
 fn dir_declarations<'gc>(
     cx: &Cx<'_, 'gc>,
     element: NodeRef<'gc>,
+    local: NameId,
     out: &mut Vec<css::properties::Declaration>,
 ) {
     use computed_style::{Direction, UnicodeBidi};
     use css::properties::{Declaration, LonghandId, Value};
-    use names::local;
-    let Some(name) = cx.qualified_name(element) else {
-        return;
-    };
-    if name.namespace() != names::HTML_NAMESPACE {
-        return;
-    }
+    use names::local as l;
     let direction = |direction| Declaration {
         id: LonghandId::Direction,
         value: Value::Direction(direction),
@@ -237,17 +273,18 @@ fn dir_declarations<'gc>(
     if cx.is_dir_auto(element) {
         out.push(direction(cx.directionality(element)));
     }
-    let Some(dir) = cx.attribute_value_by_id(element, local::DIR) else {
+    let Some(dir) = cx.attribute_value_by_id(element, l::DIR) else {
         return;
     };
-    let dir = dir.borrow().to_str().into_owned();
+    let dir_borrowed = dir.borrow();
+    let dir = dir_borrowed.to_str();
     if dir.eq_ignore_ascii_case("auto") {
-        if [local::BDO, local::TEXTAREA, local::PRE].contains(&name.local()) {
+        if [l::BDO, l::TEXTAREA, l::PRE].contains(&local) {
             return;
         }
-        let plaintext = name.local() == local::INPUT
+        let plaintext = local == l::INPUT
             && cx
-                .attribute_value_by_id(element, local::TYPE)
+                .attribute_value_by_id(element, l::TYPE)
                 .is_some_and(|kind| {
                     let kind = kind.borrow();
                     let kind = kind.to_str();
@@ -267,65 +304,97 @@ fn dir_declarations<'gc>(
         out.push(direction(Direction::Ltr));
     } else if dir.eq_ignore_ascii_case("rtl") {
         out.push(direction(Direction::Rtl));
-    } else if name.local() == local::BODY {
+    } else if local == l::BODY {
         out.push(direction(Direction::Ltr));
     }
 }
 
-/// An SVG element's presentation attributes as declarations (`None` for
-/// an element that isn't SVG's), each attribute in no namespace that is
-/// one of its (`style_resolver::svg_hint`) by way of `cache`.
+#[inline]
+fn is_non_hint_plain_attribute(name: QualifiedName) -> bool {
+    name == QualifiedName::plain(names::ID)
+        || name == QualifiedName::plain(names::CLASS)
+        || name == QualifiedName::plain(names::local::STYLE)
+}
+
+/// An SVG element's presentation attributes as declarations together with
+/// their attribute digest (computed in the same single attribute pass), or
+/// `None` if the element has no presentation attributes.
 fn svg_declarations<'gc>(
     cx: &Cx<'_, 'gc>,
     element: NodeRef<'gc>,
+    name: QualifiedName,
+    attr_count: usize,
     cache: &mut style_resolver::PresentationAttributeCache<NameId>,
-) -> Option<Vec<css::properties::Declaration>> {
-    let name = cx.qualified_name(element)?;
-    if name.namespace() != names::SVG_NAMESPACE {
-        return None;
-    }
-    let local = names::string(name.local());
-    let local = local.to_str();
+) -> Option<(Vec<css::properties::Declaration>, u64)> {
+    let local_owned;
+    let local: &str = match names::fixed_text(name.local()) {
+        Some(text) => text,
+        None => {
+            local_owned = names::get(name.local());
+            &local_owned
+        }
+    };
     let mut out = Vec::new();
-    for at in 0..cx.attribute_count(element) {
+    let mut hasher = rustc_hash::FxHasher::default();
+    Some(name).hash(&mut hasher);
+    for at in 0..attr_count {
         let Some(attribute) = cx.attribute_name_at(element, at) else {
             continue;
         };
-        if attribute.namespace() != names::NONE {
+        if is_non_hint_plain_attribute(attribute) {
             continue;
         }
-        let attribute_name = names::string(attribute.local());
-        let attribute_name = attribute_name.to_str();
-        let Some(hint) = style_resolver::svg_hint(&local, &attribute_name) else {
-            continue;
-        };
+        attribute.hash(&mut hasher);
         let Some(value) = cx.attribute_value_at(element, at) else {
             continue;
         };
-        let value = value.borrow().to_str().into_owned();
-        let parse = || style_resolver::svg_hint_declarations(hint, &attribute_name, &value);
+        let borrowed = value.borrow();
+        let text = borrowed.to_str();
+        text.hash(&mut hasher);
+        if attribute.namespace() != names::NONE {
+            continue;
+        }
+        let attr_owned;
+        let attribute_name: &str = match names::fixed_text(attribute.local()) {
+            Some(text) => text,
+            None => {
+                attr_owned = names::get(attribute.local());
+                &attr_owned
+            }
+        };
+        let Some(hint) = style_resolver::svg_hint(local, attribute_name) else {
+            continue;
+        };
+        let parse = || style_resolver::svg_hint_declarations(hint, attribute_name, &text);
         if hint == style_resolver::SvgHint::D {
             out.extend(parse());
         } else {
-            out.extend_from_slice(&cache.get(&attribute.local(), &value, parse));
+            cache.extend_declarations(&attribute.local(), &text, parse, &mut out);
         }
     }
-    Some(out)
+    if out.is_empty() {
+        return None;
+    }
+    let result_digest = hasher.finish();
+    debug_assert_eq!(result_digest, digest(cx, element, name, attr_count));
+    Some((out, result_digest))
 }
 
 /// A digest of the attributes `element`'s hints are of: all of them but
 /// its `id`, `class` and `style`.
-fn digest<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> u64 {
+fn digest<'gc>(
+    cx: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    name: QualifiedName,
+    attr_count: usize,
+) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
-    cx.qualified_name(element).hash(&mut hasher);
-    for at in 0..cx.attribute_count(element) {
+    Some(name).hash(&mut hasher);
+    for at in 0..attr_count {
         let Some(name) = cx.attribute_name_at(element, at) else {
             continue;
         };
-        if [names::ID, names::CLASS, names::local::STYLE]
-            .into_iter()
-            .any(|local| name == QualifiedName::plain(local))
-        {
+        if is_non_hint_plain_attribute(name) {
             continue;
         }
         name.hash(&mut hasher);

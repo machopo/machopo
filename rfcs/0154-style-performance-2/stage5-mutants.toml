@@ -1,0 +1,440 @@
+# RFC 0154 Stage 5 mutation test spec (E1d, E2a, E3a, E4a).
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "matching::"]
+timeout = 180
+
+# --- E1d: CssPropertyValueSet flags & direct-apply cascade ---
+
+[[mutant]]
+name = "E1d property_set: compute_flags drops FLAG_IMPORTANT_FONT_SIZE"
+file = "crates/css/src/property_set.rs"
+from = '''                    flags |= if value.important {
+                        FLAG_IMPORTANT_FONT_SIZE
+                    } else {
+                        FLAG_NORMAL_FONT_SIZE
+                    };'''
+to = '''                    flags |= if value.important {
+                        0
+                    } else {
+                        FLAG_NORMAL_FONT_SIZE
+                    };'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::"]
+
+[[mutant]]
+name = "E1d property_set: compute_flags drops FLAG_NORMAL_CUSTOM"
+file = "crates/css/src/property_set.rs"
+from = '''                    flags |= if value.important {
+                        FLAG_IMPORTANT_CUSTOM
+                    } else {
+                        FLAG_NORMAL_CUSTOM
+                    };'''
+to = '''                    flags |= if value.important {
+                        FLAG_IMPORTANT_CUSTOM
+                    } else {
+                        0
+                    };'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::"]
+
+[[mutant]]
+name = "E1d property_set: set skips flag recomputation on push"
+file = "crates/css/src/property_set.rs"
+from = '''            self.values.push(value);
+            self.flags = Self::compute_flags(&self.values);
+            return true;'''
+to = '''            self.values.push(value);
+            return true;'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::"]
+
+[[mutant]]
+name = "E1d property_set: remove_property skips flag recomputation"
+file = "crates/css/src/property_set.rs"
+from = '''        if changed {
+            self.flags = Self::compute_flags(&self.values);
+        }'''
+to = '''        if false && changed {
+            self.flags = Self::compute_flags(&self.values);
+        }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::"]
+
+[[mutant]]
+name = "E1d cascade: skips font-size pre-pass"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        if want_font_size && font_size_decl.is_none() && block.has_font_size(*important) {'''
+to = '''        if false && want_font_size && font_size_decl.is_none() && block.has_font_size(*important) {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E1d cascade: fails to mark winning font-size seen (invalid var falls through)"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        // Mark `FontSize` seen even if `var()` failed at computed-value time
+        // so lower-priority `font-size` rules do not fall through (`unset`).
+        seen.insert(LonghandId::FontSize.index());'''
+to = '''        let _ = &seen;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E1d cascade: fails to mark animated_font_size seen"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if let Some(font_size) = animated_font_size {
+        if style.font.size != font_size {
+            style.font_mut().size = font_size;
+        }
+        seen.insert(LonghandId::FontSize.index());'''
+to = '''    if let Some(font_size) = animated_font_size {
+        if style.font.size != font_size {
+            style.font_mut().size = font_size;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E1d cascade: linear custom property dedup disabled"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''                    None if custom.len() < 8 => {
+                        !custom.iter().any(|(existing, _)| ***existing == **name)
+                    }'''
+to = '''                    None if custom.len() < 8 => true,'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E1d cascade: FxHashSet custom property transition drops prior names"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''                        let mut set: rustc_hash::FxHashSet<&str> =
+                            custom.iter().map(|(existing, _)| &***existing).collect();'''
+to = '''                        let mut set: rustc_hash::FxHashSet<&str> = Default::default();'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E1d cascade: Pass 2 drops !seen.contains guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''            if !seen.contains(index) && applies(id) {'''
+to = '''            if applies(id) {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E1d cascade: Pass 2 drops is_author guard on AuthorStyled"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''                if is_author {
+                    author.background |= id.is_background();
+                    author.border |= id.is_border();
+                    author.border_radius |= id.is_border_radius();
+                }'''
+to = '''                if true || is_author {
+                    author.background |= id.is_background();
+                    author.border |= id.is_border();
+                    author.border_radius |= id.is_border_radius();
+                }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E1d cascade: skips assigning computed own_variables back to style"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if let Some(own) = own_variables {
+        style.variables = own;
+    }'''
+to = '''    if let Some(_own) = own_variables {}'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+# --- E2a: DOM fast flags & HTML/SVG hints fast paths ---
+
+[[mutant]]
+name = "E2a dom/style: attribute_added skips HAS_STYLE_ATTRIBUTE"
+file = "crates/dom/src/style.rs"
+from = '''        } else if name == STYLE_ATTRIBUTE {
+            element.more.set(element.more.get() | HAS_STYLE_ATTRIBUTE);'''
+to = '''        } else if false && name == STYLE_ATTRIBUTE {
+            element.more.set(element.more.get() | HAS_STYLE_ATTRIBUTE);'''
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "editing::"]
+
+[[mutant]]
+name = "E2a dom/style: attribute_added skips EDITING_SEEN"
+file = "crates/dom/src/style.rs"
+from = '''        } else if name == CONTENTEDITABLE_ATTRIBUTE {
+            self.see(crate::form::EDITING_SEEN);'''
+to = '''        } else if false && name == CONTENTEDITABLE_ATTRIBUTE {
+            self.see(crate::form::EDITING_SEEN);'''
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "editing::"]
+
+[[mutant]]
+name = "E2a dom/lib: attribute_value_by_id skips ID unconditionally"
+file = "crates/dom/src/lib.rs"
+from = '''        if local == names::ID && element.flags.get() & style::HAS_ID == 0 {'''
+to = '''        if local == names::ID {'''
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "editing::"]
+
+[[mutant]]
+name = "E2a dom/editing: content_editable always returns Inherit"
+file = "crates/dom/src/editing.rs"
+from = '''        if !self.has_seen_content_editable() {
+            debug_assert!(
+                self.attribute_value_by_id(element, names::local::CONTENTEDITABLE)
+                    .is_none(),
+                "element with `contenteditable` must have EDITING_SEEN set"
+            );
+            return Some(ContentEditable::Inherit);
+        }'''
+to = '''        if true || !self.has_seen_content_editable() {
+            return Some(ContentEditable::Inherit);
+        }'''
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "editing::"]
+
+[[mutant]]
+name = "E2a style_resolver/hints: svg_hint forgets animate fill exclusion"
+file = "crates/style_resolver/src/hints.rs"
+from = '''        "fill" => (!matches!(
+            local,
+            "animate" | "animateMotion" | "animateTransform" | "set"
+        ))
+        .then_some(SvgHint::Property),'''
+to = '''        "fill" => Some(SvgHint::Property),'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "hints::"]
+
+[[mutant]]
+name = "E2a style_resolver/hints: svg_hint allows r on non-circle"
+file = "crates/style_resolver/src/hints.rs"
+from = '''        "r" => (local == "circle").then_some(SvgHint::Property),'''
+to = '''        "r" => Some(SvgHint::Property),'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "hints::"]
+
+[[mutant]]
+name = "E2a style/hints: HTML early-exit drops Td|Th exemption for attr_count == 0"
+file = "crates/style/src/hints.rs"
+from = '''            let run_html = kind
+                .is_some_and(|k| attr_count > 0 || matches!(k, HintElement::Td | HintElement::Th));'''
+to = '''            let run_html = kind.is_some() && attr_count > 0;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "hints::"]
+
+[[mutant]]
+name = "E2a style/hints: HTML early-exit drops BDI exemption for attr_count == 0"
+file = "crates/style/src/hints.rs"
+from = '''            let has_dir = seen_dir && (attr_count > 0 || local == names::local::BDI);'''
+to = '''            let has_dir = seen_dir && attr_count > 0;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "hints::"]
+
+[[mutant]]
+name = "E2a style/hints: svg_declarations skips null-namespace guard"
+file = "crates/style/src/hints.rs"
+from = '''        if attribute.namespace() != names::NONE {
+            continue;
+        }'''
+to = '''        if false && attribute.namespace() != names::NONE {
+            continue;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "hints::"]
+
+# --- E3a: Compact CachedBlock & cache-level Environment ---
+
+[[mutant]]
+name = "E3a cascade: CachedBlock::matches conflates UA and Author normal rules"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''            (Self::RuleUaNormal(cached), BlockSource::Rule(rule), false, false)
+            | (Self::RuleUaImportant(cached), BlockSource::Rule(rule), false, true)
+            | (Self::RuleAuthorNormal(cached), BlockSource::Rule(rule), true, false)
+            | (Self::RuleAuthorImportant(cached), BlockSource::Rule(rule), true, true) => {'''
+to = '''            (Self::RuleUaNormal(cached), BlockSource::Rule(rule), _, false)
+            | (Self::RuleUaImportant(cached), BlockSource::Rule(rule), false, true)
+            | (Self::RuleAuthorNormal(cached), BlockSource::Rule(rule), _, false)
+            | (Self::RuleAuthorImportant(cached), BlockSource::Rule(rule), true, true) => {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E3a cascade: CachedBlock::matches ignores importance on author rules"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''            | (Self::RuleAuthorNormal(cached), BlockSource::Rule(rule), true, false)
+            | (Self::RuleAuthorImportant(cached), BlockSource::Rule(rule), true, true) => {'''
+to = '''            | (Self::RuleAuthorNormal(cached), BlockSource::Rule(rule), true, _)
+            | (Self::RuleAuthorImportant(cached), BlockSource::Rule(rule), true, _) => {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E3a cascade: MatchedPropertiesCache::sync_environment skips env clear"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    pub fn sync_environment(&mut self, env: Environment) {
+        if self.env != Some(env) {
+            if !self.is_empty() {
+                self.clear();
+            }
+            self.env = Some(env);
+        }
+    }'''
+to = '''    pub fn sync_environment(&mut self, env: Environment) {
+        if false && self.env != Some(env) {
+            if !self.is_empty() {
+                self.clear();
+            }
+            self.env = Some(env);
+        }
+    }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::"]
+
+[[mutant]]
+name = "E3a style: StyleEngine::recalc_style skips sync_environment"
+file = "crates/style/src/lib.rs"
+from = '''        self.matched_properties.sync_environment(env);'''
+to = '''        let _ = env;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "matched_properties::another_viewport_cascades_again"]
+
+# --- E4a: Attribute subject_bloom & EasySelector ---
+
+[[mutant]]
+name = "E4a dom/lib: for_each_attribute_local drops STYLE_ATTRIBUTE_DIRTY"
+file = "crates/dom/src/lib.rs"
+from = '''        if element.flags.get() & style::STYLE_ATTRIBUTE_DIRTY != 0 {
+            f(names::local::STYLE);
+        }'''
+to = '''        if false && element.flags.get() & style::STYLE_ATTRIBUTE_DIRTY != 0 {
+            f(names::local::STYLE);
+        }'''
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "editing::"]
+
+[[mutant]]
+name = "E4a rule_index: analyze drops attr_bloom_bits on AttributeInNoNamespaceExists"
+file = "crates/style/src/rule_index.rs"
+from = '''            Component::AttributeInNoNamespaceExists {
+                local_name_lower, ..
+            } => {
+                subject_bloom |= attr_bloom_bits(name_hash(&local_name_lower.0));
+                subject_has_extra = true;
+            }'''
+to = '''            Component::AttributeInNoNamespaceExists {
+                local_name_lower, ..
+            } => {
+                let _ = local_name_lower;
+                subject_has_extra = true;
+            }'''
+
+[[mutant]]
+name = "E4a rule_index: analyze drops attr_bloom_bits on AttributeInNoNamespace"
+file = "crates/style/src/rule_index.rs"
+from = '''            Component::AttributeInNoNamespace { local_name, .. } => {
+                subject_bloom |= attr_bloom_bits(name_hash(&local_name.0));
+                subject_has_extra = true;
+            }'''
+to = '''            Component::AttributeInNoNamespace { local_name, .. } => {
+                let _ = local_name;
+                subject_has_extra = true;
+            }'''
+
+[[mutant]]
+name = "E4a rule_index: analyze drops attr_bloom_bits on AttributeOther"
+file = "crates/style/src/rule_index.rs"
+from = '''            Component::AttributeOther(attribute) => {
+                subject_bloom |= attr_bloom_bits(name_hash(&attribute.local_name_lower.0));
+                subject_has_extra = true;
+            }'''
+to = '''            Component::AttributeOther(attribute) => {
+                let _ = attribute;
+                subject_has_extra = true;
+            }'''
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::"]
+
+[[mutant]]
+name = "E4a rule_index: ElementKeys::new drops attr_bloom"
+file = "crates/style/src/rule_index.rs"
+from = '''        let mut element_bloom = tag_bloom_bits(local_hash) | attr_bloom;'''
+to = '''        let _ = attr_bloom;
+        let mut element_bloom = tag_bloom_bits(local_hash);'''
+
+[[mutant]]
+name = "E4a rule_index: compile_easy_component ignores non-HTML DefaultNamespace"
+file = "crates/style/src/rule_index.rs"
+from = '''        Component::DefaultNamespace(url) => {
+            if url.1.get(serial) == Some(names::HTML_NAMESPACE) {
+                Ok(Some(EasyOp::HtmlNamespace))
+            } else {
+                Err(())
+            }
+        }'''
+to = '''        Component::DefaultNamespace(_) => Ok(Some(EasyOp::HtmlNamespace)),'''
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::"]
+
+[[mutant]]
+name = "E4a rule_index: analyze accepts sibling combinators in EasyOp"
+file = "crates/style/src/rule_index.rs"
+from = '''            match comb {
+                Combinator::Child => draft_ops.push(EasyOp::Child),
+                Combinator::Descendant => draft_ops.push(EasyOp::Descendant),
+                _ => {
+                    easy_possible = false;
+                    break;
+                }
+            }'''
+to = '''            match comb {
+                Combinator::Child => draft_ops.push(EasyOp::Child),
+                _ => draft_ops.push(EasyOp::Descendant),
+            }'''
+
+[[mutant]]
+name = "E4a style/lib: Walk::matching disables EasySelector path"
+file = "crates/style/src/lib.rs"
+from = '''                    } else if which == Which::Tree && entry.has_easy() {'''
+to = '''                    } else if false && which == Which::Tree && entry.has_easy() {'''
+
+[[mutant]]
+name = "E4a style/lib: match_easy_compound ignores quirks mode on Class"
+file = "crates/style/src/lib.rs"
+from = '''                let matched = if is_quirks {
+                    list.iter().any(|c| c.lower == lower)
+                } else {
+                    list.iter().any(|c| c.name == exact)
+                };'''
+to = '''                let _ = lower;
+                let matched = list.iter().any(|c| c.name == exact);'''
+
+[[mutant]]
+name = "E4a style/lib: match_easy_compound ignores quirks mode on Id"
+file = "crates/style/src/lib.rs"
+from = '''                let matched = if is_quirks {
+                    cx.attribute_value_by_id(node, names::ID)
+                        .is_some_and(|v| v.borrow().to_str().eq_ignore_ascii_case(&target.to_str()))
+                } else {'''
+to = '''                let matched = if false && is_quirks {
+                    cx.attribute_value_by_id(node, names::ID)
+                        .is_some_and(|v| v.borrow().to_str().eq_ignore_ascii_case(&target.to_str()))
+                } else {'''
+
+[[mutant]]
+name = "E4a style/lib: match_easy_compound ignores HtmlNamespace"
+file = "crates/style/src/lib.rs"
+from = '''            EasyOp::HtmlNamespace => {
+                let matched = match keys {
+                    Some(k) => k.is_html_ns,
+                    None => {
+                        let q =
+                            *qname.get_or_insert_with(|| cx.qualified_name(node).expect("element"));
+                        q.namespace() == names::HTML_NAMESPACE
+                    }
+                };
+                if !matched {
+                    return None;
+                }
+            }'''
+to = '''            EasyOp::HtmlNamespace => {}'''
+
+[[mutant]]
+name = "E4a style/lib: match_easy_compound inverts is_html_in_html_doc on LocalName"
+file = "crates/style/src/lib.rs"
+from = '''                        let expected = if q.namespace() == names::HTML_NAMESPACE && is_html_document
+                        {
+                            lower
+                        } else {
+                            name
+                        };'''
+to = '''                        let expected =
+                            if !(q.namespace() == names::HTML_NAMESPACE && is_html_document) {
+                                lower
+                            } else {
+                                name
+                            };'''
+
+[[mutant]]
+name = "E4a style/lib: match_easy_rest skips Child-after-Descendant backtracking"
+file = "crates/style/src/lib.rs"
+from = '''                        if matches!(ops[next_pos], EasyOp::Descendant) {
+                            node = ancestor;
+                            pos = next_pos;
+                            continue 'outer;
+                        }'''
+to = '''                        if true || matches!(ops[next_pos], EasyOp::Descendant) {
+                            node = ancestor;
+                            pos = next_pos;
+                            continue 'outer;
+                        }'''

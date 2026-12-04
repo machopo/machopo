@@ -102,7 +102,7 @@ use style_resolver::cascade::{
 
 use crate::bloom::StyleBloom;
 use crate::invalidation::{Invalidated, InvalidationFeatures, SiblingInvalidation};
-use crate::rule_index::{BucketEntry, ElementKeys, Features, RuleIndex};
+use crate::rule_index::{BucketEntry, EasyOp, ElementKeys, Features, RuleIndex, attr_bloom_bits};
 use crate::rule_set_invalidation::{
     Found, RuleSetInvalidation, ScopeSheetRules, SheetsChange, changed_rules,
 };
@@ -746,6 +746,12 @@ impl StyleEngine {
             }))
             .find_map(|node| cx.computed_style(node, token).map(|style| style.font.size))
             .unwrap_or(initial.font.size);
+        let env = Environment {
+            viewport: self.viewport,
+            system_colors: self.system_colors,
+            link_colors,
+        };
+        self.matched_properties.sync_environment(env);
         let cache = RefCell::new(std::mem::take(&mut self.matched_properties));
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
@@ -762,11 +768,7 @@ impl StyleEngine {
             shadow: &self.shadow,
             shadow_changes: &shadow_changes,
             rules,
-            env: Environment {
-                viewport: self.viewport,
-                system_colors: self.system_colors,
-                link_colors,
-            },
+            env,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             cache: &cache,
@@ -913,7 +915,14 @@ impl StyleEngine {
             return None;
         }
         let initial = &self.initial;
-        let cache = RefCell::new(MatchedPropertiesCache::default());
+        let env = Environment {
+            viewport: self.viewport,
+            system_colors: self.system_colors,
+            link_colors: self.link_colors,
+        };
+        let mut cache = MatchedPropertiesCache::default();
+        cache.sync_environment(env);
+        let cache = RefCell::new(cache);
         let shadow_changes = rustc_hash::FxHashMap::default();
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
@@ -932,11 +941,7 @@ impl StyleEngine {
             shadow: &self.shadow,
             shadow_changes: &shadow_changes,
             rules: None,
-            env: Environment {
-                viewport: self.viewport,
-                system_colors: self.system_colors,
-                link_colors: self.link_colors,
-            },
+            env,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             cache: &cache,
@@ -2824,12 +2829,17 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 (borrowed.addr(), name_hash(&borrowed.to_str()))
             });
         let classes = self.cx.class_names(element);
+        let mut attr_bloom = 0u64;
+        self.cx.for_each_attribute_local(element, |local| {
+            attr_bloom |= attr_bloom_bits(names::lower_hash(local));
+        });
         let keys = ElementKeys::new(
             qids.local,
             qids.namespace,
             self.is_html_document,
             id,
             classes,
+            attr_bloom,
         );
         let ua_rules = self.ua.set.rules().len();
         for source in self.sources(element) {
@@ -3332,6 +3342,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // Split borrows so the bucket visitor can read `bloom` and update
         // `matched_count`, `matched_selectors`, `matched_multi`, and matching
         // contexts without copying candidates.
+        let cx = self.cx;
+        let is_html_document = self.is_html_document;
         let bloom = &self.bloom;
         let selector_flags = self.selector_flags;
         let mut matched_count = self.matched;
@@ -3433,6 +3445,44 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             );
                         }
                         true
+                    } else if which == Which::Tree && entry.has_easy() {
+                        let easy_matched = match_easy_selector(
+                            cx,
+                            element,
+                            keys,
+                            is_html_document,
+                            is_quirks,
+                            index.id_strings(),
+                            index.easy_ops(entry),
+                        );
+                        #[cfg(debug_assertions)]
+                        {
+                            let selector = &rule.selectors.slice()[entry.selector as usize];
+                            let mut check_caches = SelectorCaches::default();
+                            let mut check_ctx = MatchingContext::new(
+                                match target {
+                                    Target::Pseudo(_) => MatchingMode::ForStatelessPseudoElement,
+                                    Target::Element | Target::Selection => MatchingMode::Normal,
+                                },
+                                None,
+                                &mut check_caches,
+                                quirks,
+                                NeedsSelectorFlags::No,
+                                MatchingForInvalidation::No,
+                            );
+                            check_ctx.current_host = current_host;
+                            check_ctx.featureless = false;
+                            let check_elem = StyleElement {
+                                verify_only: true,
+                                ..matched
+                            };
+                            debug_assert_eq!(
+                                easy_matched,
+                                matches_selector(selector, 0, None, &check_elem, &mut check_ctx),
+                                "EasySelector diverged from matches_selector"
+                            );
+                        }
+                        easy_matched
                     } else {
                         let selector = &rule.selectors.slice()[entry.selector as usize];
                         // A `::selection` rule is matched as the element's own
@@ -3561,4 +3611,212 @@ fn find_keyframes<'gc>(
 fn element_is_root<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     cx.parent(element)
         .is_some_and(|parent| cx.kind(parent) == NodeKind::Document)
+}
+
+/// Matches a flat compiled [`EasyOp`] sequence (right-to-left) starting at
+/// `element` with its precomputed `keys` (Blink's `EasySelectorChecker`).
+#[inline]
+fn match_easy_selector<'gc>(
+    cx: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    keys: &ElementKeys<'gc>,
+    is_html_document: bool,
+    is_quirks: bool,
+    id_strings: &[dom::DomString],
+    ops: &[EasyOp],
+) -> bool {
+    let Some(next_pos) = match_easy_compound(
+        cx,
+        element,
+        Some(keys),
+        is_html_document,
+        is_quirks,
+        id_strings,
+        ops,
+        0,
+    ) else {
+        return false;
+    };
+    if next_pos >= ops.len() {
+        return true;
+    }
+    match_easy_rest(
+        cx,
+        element,
+        is_html_document,
+        is_quirks,
+        id_strings,
+        ops,
+        next_pos,
+    )
+}
+
+/// Matches one compound starting at `ops[pos]` against `node`, returning the
+/// index of the next combinator (or `ops.len()`) on match.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn match_easy_compound<'gc>(
+    cx: &Cx<'_, 'gc>,
+    node: NodeRef<'gc>,
+    keys: Option<&ElementKeys<'gc>>,
+    is_html_document: bool,
+    is_quirks: bool,
+    id_strings: &[dom::DomString],
+    ops: &[EasyOp],
+    mut pos: usize,
+) -> Option<usize> {
+    let mut qname: Option<dom::QualifiedName> = None;
+    let mut classes: Option<&'gc [dom::ClassName]> = None;
+    while pos < ops.len() {
+        match ops[pos] {
+            EasyOp::Child | EasyOp::Descendant => break,
+            EasyOp::LocalName { name, lower } => {
+                let matched = match keys {
+                    Some(k) => k.local == if k.is_html_in_html_doc { lower } else { name },
+                    None => {
+                        let q =
+                            *qname.get_or_insert_with(|| cx.qualified_name(node).expect("element"));
+                        let expected = if q.namespace() == names::HTML_NAMESPACE && is_html_document
+                        {
+                            lower
+                        } else {
+                            name
+                        };
+                        q.local() == expected
+                    }
+                };
+                if !matched {
+                    return None;
+                }
+            }
+            EasyOp::HtmlNamespace => {
+                let matched = match keys {
+                    Some(k) => k.is_html_ns,
+                    None => {
+                        let q =
+                            *qname.get_or_insert_with(|| cx.qualified_name(node).expect("element"));
+                        q.namespace() == names::HTML_NAMESPACE
+                    }
+                };
+                if !matched {
+                    return None;
+                }
+            }
+            EasyOp::Class { exact, lower } => {
+                let list = match keys {
+                    Some(k) => k.classes,
+                    None => *classes.get_or_insert_with(|| cx.class_names(node)),
+                };
+                let matched = if is_quirks {
+                    list.iter().any(|c| c.lower == lower)
+                } else {
+                    list.iter().any(|c| c.name == exact)
+                };
+                if !matched {
+                    return None;
+                }
+            }
+            EasyOp::Id(id_idx) => {
+                let target = &id_strings[id_idx as usize];
+                let matched = if is_quirks {
+                    cx.attribute_value_by_id(node, names::ID)
+                        .is_some_and(|v| v.borrow().to_str().eq_ignore_ascii_case(&target.to_str()))
+                } else {
+                    match keys {
+                        Some(k) => k.id_addr == Some(target.addr()),
+                        None => cx
+                            .attribute_value_by_id(node, names::ID)
+                            .is_some_and(|v| v.borrow().addr() == target.addr()),
+                    }
+                };
+                if !matched {
+                    return None;
+                }
+            }
+        }
+        pos = pos.wrapping_add(1);
+    }
+    Some(pos)
+}
+
+/// Evaluates `Child` / `Descendant` combinators starting at `ops[pos]` above
+/// `node`. Pure `Descendant` chains advance greedily without backtracking
+/// because the nearest matching ancestor's ancestors are a superset of any
+/// higher match; only a `Child` combinator to the left of a `Descendant`
+/// recurses to try higher candidates.
+fn match_easy_rest<'gc>(
+    cx: &Cx<'_, 'gc>,
+    mut node: NodeRef<'gc>,
+    is_html_document: bool,
+    is_quirks: bool,
+    id_strings: &[dom::DomString],
+    ops: &[EasyOp],
+    mut pos: usize,
+) -> bool {
+    'outer: loop {
+        if pos >= ops.len() {
+            return true;
+        }
+        match ops[pos] {
+            EasyOp::Child => {
+                let Some(parent) = cx.parent(node).filter(|&p| cx.kind(p) == NodeKind::Element)
+                else {
+                    return false;
+                };
+                let Some(next_pos) = match_easy_compound(
+                    cx,
+                    parent,
+                    None,
+                    is_html_document,
+                    is_quirks,
+                    id_strings,
+                    ops,
+                    pos.wrapping_add(1),
+                ) else {
+                    return false;
+                };
+                node = parent;
+                pos = next_pos;
+            }
+            EasyOp::Descendant => {
+                let compound_start = pos.wrapping_add(1);
+                let mut at = cx.parent(node);
+                while let Some(ancestor) = at.filter(|&p| cx.kind(p) == NodeKind::Element) {
+                    if let Some(next_pos) = match_easy_compound(
+                        cx,
+                        ancestor,
+                        None,
+                        is_html_document,
+                        is_quirks,
+                        id_strings,
+                        ops,
+                        compound_start,
+                    ) {
+                        if next_pos >= ops.len() {
+                            return true;
+                        }
+                        if matches!(ops[next_pos], EasyOp::Descendant) {
+                            node = ancestor;
+                            pos = next_pos;
+                            continue 'outer;
+                        }
+                        if match_easy_rest(
+                            cx,
+                            ancestor,
+                            is_html_document,
+                            is_quirks,
+                            id_strings,
+                            ops,
+                            next_pos,
+                        ) {
+                            return true;
+                        }
+                    }
+                    at = cx.parent(ancestor);
+                }
+                return false;
+            }
+            _ => unreachable!("combinator expected in EasySelector"),
+        }
+    }
 }

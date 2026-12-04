@@ -108,6 +108,9 @@ pub(crate) const PRAGMAS_SEEN: u16 = 1 << 13;
 /// inserted, removed and changed is looked at for directionality
 /// (`directionality`); until then every element's is `ltr`.
 pub(crate) const DIRS_SEEN: u16 = 1 << 14;
+/// An element was given a `contenteditable` attribute: until then every HTML
+/// element's editability is `Inherit` and no node is editable (`editing`).
+pub(crate) const EDITING_SEEN: u16 = 1 << 15;
 
 /// `FormAssociation::ancestor_disabled`'s.
 const UNKNOWN: u8 = 0;

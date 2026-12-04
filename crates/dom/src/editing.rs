@@ -45,11 +45,27 @@ impl ContentEditable {
 }
 
 impl<'gc> Cx<'_, 'gc> {
+    /// Whether any element in this DOM has ever had a `contenteditable`
+    /// attribute (until then every HTML element's state is `Inherit` and no
+    /// node is editable).
+    #[inline]
+    pub fn has_seen_content_editable(&self) -> bool {
+        self.has_seen(crate::form::EDITING_SEEN)
+    }
+
     /// `element`'s `contenteditable` state if it is an HTML element (inherit
     /// without the attribute); `None` for any other node.
     pub fn content_editable(&self, element: NodeRef<'gc>) -> Option<ContentEditable> {
         if self.qualified_name(element)?.namespace() != names::HTML_NAMESPACE {
             return None;
+        }
+        if !self.has_seen_content_editable() {
+            debug_assert!(
+                self.attribute_value_by_id(element, names::local::CONTENTEDITABLE)
+                    .is_none(),
+                "element with `contenteditable` must have EDITING_SEEN set"
+            );
+            return Some(ContentEditable::Inherit);
         }
         Some(
             self.attribute_value_by_id(element, names::local::CONTENTEDITABLE)
@@ -66,6 +82,10 @@ impl<'gc> Cx<'_, 'gc> {
     /// element (the editing specification's "editable", Blink's
     /// `IsEditableOrEditingHost`).
     pub fn is_editable(&self, node: NodeRef<'gc>) -> bool {
+        if !self.has_seen_content_editable() {
+            debug_assert!(self.editable_from(node).is_none());
+            return false;
+        }
         self.editable_from(node).is_some()
     }
 

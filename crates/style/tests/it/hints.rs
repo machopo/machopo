@@ -281,3 +281,79 @@ fn svg_presentation_attributes() {
     page.recalc();
     assert_eq!(page.style("c").svg.r, LengthPercentage::Px(9.0));
 }
+
+#[test]
+fn dynamic_dir_bdi_contenteditable_and_svg_single_pass_hints() {
+    use computed_style::{Direction, OverflowWrap, StyleColor, SvgPaint};
+    // Initial document has neither `dir`, `<bdi>`, nor `contenteditable`, plus a
+    // zero-attribute `<td>` that still inherits its table's `cellpadding`.
+    let mut page = Page::new(
+        "<!doctype html><div id=a class=plain>hi</div><div id=b>world</div>\
+         <table cellpadding=4><tr id=row><td>cell</td></tr></table>\
+         <svg><rect id=r1 class=box style='opacity: 0.5' data-k='1' fill='green' width='12'></rect>\
+         <rect id=r2 class=other style='opacity: 0.5' data-k='1' fill='green' width='12'></rect>\
+         <rect id=r3 data-k='2' fill='green' width='12'></rect><rect id=rns></rect></svg>",
+    );
+    assert_eq!(page.style("a").rare_inherited.direction, Direction::Ltr);
+    assert_eq!(
+        page.style("a").rare_inherited.overflow_wrap,
+        OverflowWrap::Normal
+    );
+    let zero_attr_td_padding = page.dom.read(|cx| {
+        let row = crate::find(cx, page.document.get(cx.gc), "row").unwrap();
+        let td = cx.first_child(row).unwrap();
+        assert_eq!(cx.attribute_count(td), 0);
+        cx.computed_style(td, &page.token).unwrap().padding.left
+    });
+    assert_eq!(zero_attr_td_padding, LengthPercentage::Px(4.0));
+    assert_eq!(
+        page.style("r1").svg.fill,
+        SvgPaint::Color(StyleColor::Rgba(GREEN))
+    );
+    assert_eq!(page.style("r1").width, px(12.0));
+    assert_eq!(page.style("r2").width, px(12.0));
+    assert_eq!(page.style("r3").width, px(12.0));
+
+    // A namespaced `x:fill` attribute on an SVG element is NOT a presentation attribute.
+    let default_fill = page.style("rns").svg.fill.clone();
+    page.with("rns", |cx, rns| {
+        cx.set_attribute_ns(
+            rns,
+            dom::QualName {
+                namespace: Some("http://example.com/ns"),
+                prefix: Some("x"),
+                local: "fill",
+            },
+            "red",
+        );
+    });
+    // Dynamically add `dir="rtl"`, `contenteditable="true"`, and a zero-attribute `<bdi>` child.
+    page.with("a", |cx, a| {
+        cx.set_attribute(a, "dir", "rtl");
+        cx.set_attribute(a, "contenteditable", "true");
+    });
+    page.with("b", |cx, b| {
+        let doc = cx.owner_document(b).unwrap();
+        let bdi = cx.create_element(doc, dom::QualName::html("bdi"));
+        let rtl_text = cx.create_text(doc, "\u{05D0}");
+        cx.append_child(bdi, rtl_text).unwrap();
+        cx.append_child(b, bdi).unwrap();
+    });
+    page.recalc();
+    assert_eq!(page.style("rns").svg.fill, default_fill);
+    assert_eq!(page.style("a").rare_inherited.direction, Direction::Rtl);
+    assert_eq!(
+        page.style("a").rare_inherited.overflow_wrap,
+        OverflowWrap::BreakWord
+    );
+    let zero_attr_bdi_dir = page.dom.read(|cx| {
+        let b = crate::find(cx, page.document.get(cx.gc), "b").unwrap();
+        let bdi = cx.last_child(b).unwrap();
+        assert_eq!(cx.attribute_count(bdi), 0);
+        cx.computed_style(bdi, &page.token)
+            .unwrap()
+            .rare_inherited
+            .direction
+    });
+    assert_eq!(zero_attr_bdi_dir, Direction::Rtl);
+}

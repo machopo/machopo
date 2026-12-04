@@ -169,15 +169,58 @@ pub(crate) fn is_custom_property_name(name: &str) -> bool {
     name.len() > 2 && name.starts_with("--")
 }
 
+const FLAG_IMPORTANT: u8 = 1 << 0;
+const FLAG_NORMAL_CUSTOM: u8 = 1 << 1;
+const FLAG_IMPORTANT_CUSTOM: u8 = 1 << 2;
+const FLAG_NORMAL_FONT_SIZE: u8 = 1 << 3;
+const FLAG_IMPORTANT_FONT_SIZE: u8 = 1 << 4;
+
 /// A declaration block (Blink's `CSSPropertyValueSet`, mutable or not:
 /// machopo parses a `style` attribute again for every CSSOM change, so one type
 /// serves both).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CssPropertyValueSet {
     values: Vec<PropertyValue>,
+    /// Precomputed summary of `values` so the cascade can skip blocks with no
+    /// custom properties, `font-size`, or `!important` declarations in O(1).
+    flags: u8,
 }
 
 impl CssPropertyValueSet {
+    fn from_values(values: Vec<PropertyValue>) -> Self {
+        let flags = Self::compute_flags(&values);
+        Self { values, flags }
+    }
+
+    fn compute_flags(values: &[PropertyValue]) -> u8 {
+        let mut flags = 0;
+        for value in values {
+            if value.important {
+                flags |= FLAG_IMPORTANT;
+            }
+            match &value.declaration {
+                PropertyDeclaration::Custom { .. } => {
+                    flags |= if value.important {
+                        FLAG_IMPORTANT_CUSTOM
+                    } else {
+                        FLAG_NORMAL_CUSTOM
+                    };
+                }
+                PropertyDeclaration::Longhand(declaration)
+                    if declaration.id == LonghandId::FontSize =>
+                {
+                    flags |= if value.important {
+                        FLAG_IMPORTANT_FONT_SIZE
+                    } else {
+                        FLAG_NORMAL_FONT_SIZE
+                    };
+                }
+                PropertyDeclaration::Longhand(_) => {}
+            }
+        }
+        flags
+    }
+
     /// A declaration list on its own: a `style` attribute, or `cssText`.
     pub fn parse(css: &str) -> Self {
         Self::parse_logged(css, &mut ParseLog::default())
@@ -206,7 +249,7 @@ impl CssPropertyValueSet {
                 shorthand,
             })
             .collect();
-        Some(Self { values })
+        Some(Self::from_values(values))
     }
 
     pub fn parse_logged(css: &str, log: &mut ParseLog) -> Self {
@@ -236,7 +279,7 @@ impl CssPropertyValueSet {
             .filter_map(|(value, keep)| keep.then_some(value))
             .partition(|value| value.important);
         values.extend(important);
-        Self { values }
+        Self::from_values(values)
     }
 
     /// Normal declarations, each of a different longhand.
@@ -250,7 +293,7 @@ impl CssPropertyValueSet {
                 shorthand: None,
             })
             .collect();
-        Self { values }
+        Self::from_values(values)
     }
 
     /// Resolves its `url()`s against `base`, those not resolved yet: the
@@ -314,8 +357,34 @@ impl CssPropertyValueSet {
             })
     }
 
+    #[inline]
     pub fn has_important(&self) -> bool {
-        self.values.iter().any(|value| value.important)
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        self.flags & FLAG_IMPORTANT != 0
+    }
+
+    /// Whether the block has any custom property declaration of `important`.
+    #[inline]
+    pub fn has_custom(&self, important: bool) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        let bit = if important {
+            FLAG_IMPORTANT_CUSTOM
+        } else {
+            FLAG_NORMAL_CUSTOM
+        };
+        self.flags & bit != 0
+    }
+
+    /// Whether the block has a `font-size` declaration of `important`.
+    #[inline]
+    pub fn has_font_size(&self, important: bool) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        let bit = if important {
+            FLAG_IMPORTANT_FONT_SIZE
+        } else {
+            FLAG_NORMAL_FONT_SIZE
+        };
+        self.flags & bit != 0
     }
 
     /// The number of declarations (`CSSStyleDeclaration.length`):
@@ -543,6 +612,7 @@ impl CssPropertyValueSet {
             .position(|old| old.declaration.key() == key)
         else {
             self.values.push(value);
+            self.flags = Self::compute_flags(&self.values);
             return true;
         };
         let old = &self.values[i];
@@ -563,6 +633,7 @@ impl CssPropertyValueSet {
         } else {
             self.values[i] = value;
         }
+        self.flags = Self::compute_flags(&self.values);
         true
     }
 
@@ -589,7 +660,11 @@ impl CssPropertyValueSet {
                 });
             }
         }
-        (old, self.values.len() != before)
+        let changed = self.values.len() != before;
+        if changed {
+            self.flags = Self::compute_flags(&self.values);
+        }
+        (old, changed)
     }
 
     /// `background`'s resolved value from its longhands' resolved values
@@ -782,4 +857,61 @@ pub(crate) fn parse_property<'i>(
             shorthand,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_track_important_custom_and_font_size_across_mutations() {
+        let mut set = CssPropertyValueSet::parse("color: red; --a: 1; font-size: 20px !important;");
+        assert!(set.has_important());
+        assert!(set.has_custom(false));
+        assert!(!set.has_custom(true));
+        assert!(!set.has_font_size(false));
+        assert!(set.has_font_size(true));
+
+        // Promote custom property to !important and demote font-size to normal.
+        assert!(set.set_property("--a", "2", "important"));
+        assert!(!set.has_custom(false));
+        assert!(set.has_custom(true));
+
+        assert!(set.set_property("font-size", "14px", ""));
+        assert!(set.has_font_size(false));
+        assert!(!set.has_font_size(true));
+        assert!(set.has_important());
+
+        // Remove the only !important property (--a) and the font shorthand.
+        assert!(set.remove_property("--a").1);
+        assert!(!set.has_custom(true));
+        assert!(!set.has_important());
+
+        assert!(set.remove_property("font").1);
+        assert!(!set.has_font_size(false));
+
+        // Pushing brand-new declarations onto an empty block updates flags.
+        let mut empty = CssPropertyValueSet::default();
+        assert!(!empty.has_important());
+        assert!(!empty.has_custom(false));
+        assert!(!empty.has_font_size(false));
+        assert!(empty.set_property("--fresh", "1", ""));
+        assert!(empty.has_custom(false));
+        assert!(empty.set_property("font-size", "18px", "important"));
+        assert!(empty.has_important());
+        assert!(empty.has_font_size(true));
+        assert!(!empty.has_font_size(false));
+
+        // Shorthand parse_value sets font-size flag too.
+        let from_val = CssPropertyValueSet::parse_value("font", "12px sans-serif").unwrap();
+        assert!(from_val.has_font_size(false));
+        assert!(!from_val.has_font_size(true));
+        assert!(!from_val.has_important());
+
+        // from_declarations sets font-size flag when FontSize is present.
+        let decls: Vec<Declaration> = from_val.declarations(false).cloned().collect();
+        let from_decls = CssPropertyValueSet::from_declarations(decls);
+        assert!(from_decls.has_font_size(false));
+        assert!(!from_decls.has_custom(false));
+    }
 }

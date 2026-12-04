@@ -39,6 +39,14 @@ enum DirState {
 }
 
 impl<'gc> Cx<'_, 'gc> {
+    /// Whether any element in this DOM has had a `dir` attribute or been a
+    /// `<bdi>` element (until then every element's directionality is `ltr` and
+    /// no element has `dir` presentational hints).
+    #[inline]
+    pub fn has_seen_dir(&self) -> bool {
+        self.has_seen(DIRS_SEEN)
+    }
+
     /// `element`'s directionality, as cached.
     pub fn directionality(&self, element: NodeRef<'gc>) -> Direction {
         if element.more.get() & RTL != 0 {

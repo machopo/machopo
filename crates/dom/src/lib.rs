@@ -283,7 +283,8 @@ pub struct Node {
     /// The bits past the flag word, in the padding too (a node is 54 bytes
     /// of fields in its 56): the layout tree's flag
     /// `LayoutTreeFlags::CONTROL_STATE_CHANGED` (`style::CONTROL_STATE`),
-    /// and an element's directionality (`directionality`'s two).
+    /// an element's directionality (`directionality`'s two), and whether it
+    /// has ever had a `style` attribute (`style::HAS_STYLE_ATTRIBUTE`).
     more: Cell<u8>,
     /// The bits of its subtree's attribute names and classes (`bloom`,
     /// Blink's `attribute_or_class_bloom_`): room the ring of previous
@@ -2587,6 +2588,24 @@ impl<'gc> Cx<'_, 'gc> {
         Some(StrRef(attribute.into_ref().value.get()))
     }
 
+    /// Visits the local name of every attribute on `element` without forcing
+    /// `style` attribute serialization when CSSOM modified inline style
+    /// (also visits `names::local::STYLE` whenever `STYLE_ATTRIBUTE_DIRTY` is
+    /// set). For matching/bloom summaries that only inspect attribute names.
+    #[inline]
+    pub fn for_each_attribute_local(&self, element: NodeRef<'gc>, mut f: impl FnMut(NameId)) {
+        if let Some(attributes) = element.attributes.get(self.gc) {
+            for index in 0..attributes.len() {
+                if let Some(attribute) = attributes.get(self.gc, index) {
+                    f(attribute.qualified_name().local());
+                }
+            }
+        }
+        if element.flags.get() & style::STYLE_ATTRIBUTE_DIRTY != 0 {
+            f(names::local::STYLE);
+        }
+    }
+
     /// `element`'s attributes as they are: its `style` attribute written
     /// from its declarations if CSSOM changed them (one bit looked at).
     #[inline]
@@ -2770,6 +2789,16 @@ impl<'gc> Cx<'_, 'gc> {
         element: NodeRef<'gc>,
         local: NameId,
     ) -> Option<StrRef<'gc>> {
+        if local == names::ID && element.flags.get() & style::HAS_ID == 0 {
+            debug_assert!(
+                self.find_attribute(element, |attribute| {
+                    attribute.qualified_name().is(names::NONE, local)
+                })
+                .is_none(),
+                "element with an `id` attribute must have HAS_ID set"
+            );
+            return None;
+        }
         self.find_attribute(element, |attribute| {
             attribute.qualified_name().is(names::NONE, local)
         })

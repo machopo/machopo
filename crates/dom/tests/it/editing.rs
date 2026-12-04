@@ -111,3 +111,94 @@ fn a_caret_isnt_in_what_ignores_content() {
         assert!(!cx.editing_ignores_content(svg_img));
     });
 }
+
+#[test]
+fn fast_flags_track_id_inline_style_dir_and_contenteditable() {
+    let mut dom = dom::Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        assert!(!cx.has_seen_content_editable());
+        assert!(!cx.has_seen_dir());
+
+        let plain = cx.create_html_element_with_attributes(
+            doc,
+            dom::names::local::DIV,
+            &[(dom::names::CLASS, "card")],
+        );
+        assert!(cx.attribute_value_by_id(plain, dom::names::ID).is_none());
+        assert!(cx.inline_style(plain).is_none());
+        assert_eq!(cx.content_editable(plain), Some(ContentEditable::Inherit));
+        assert!(!cx.is_editable(plain));
+
+        // Parser fast path sets HAS_ID, HAS_STYLE_ATTRIBUTE and EDITING_SEEN.
+        let parsed = cx.create_html_element_with_attributes(
+            doc,
+            dom::names::local::DIV,
+            &[
+                (dom::names::ID, "p1"),
+                (dom::names::local::STYLE, "color: red"),
+                (dom::names::local::CONTENTEDITABLE, "true"),
+            ],
+        );
+        assert!(cx.has_seen_content_editable());
+        assert_eq!(
+            cx.attribute_value_by_id(parsed, dom::names::ID)
+                .map(|v| v.borrow().to_str().into_owned()),
+            Some("p1".to_owned())
+        );
+        assert_eq!(
+            cx.inline_style(parsed).unwrap().property_value("color"),
+            "red"
+        );
+        assert_eq!(cx.content_editable(parsed), Some(ContentEditable::True));
+        assert!(cx.is_editable(parsed));
+
+        // CSSOM inline style without prior `style` attribute: `for_each_attribute_local`
+        // reports `STYLE` while `STYLE_ATTRIBUTE_DIRTY` is set without synchronizing,
+        // then remove & re-add.
+        let mut block = (*cx.take_inline_style(plain)).clone();
+        block.set_property("color", "blue", "");
+        cx.set_inline_style(plain, std::sync::Arc::new(block));
+        let mut attrs = Vec::new();
+        cx.for_each_attribute_local(plain, |local| attrs.push(local));
+        assert!(attrs.contains(&dom::names::local::STYLE));
+        assert_eq!(
+            cx.inline_style(plain).unwrap().property_value("color"),
+            "blue"
+        );
+        cx.remove_attribute(plain, "style");
+        assert!(cx.inline_style(plain).is_none());
+        cx.set_attribute(plain, "style", "color: green");
+        assert_eq!(
+            cx.inline_style(plain).unwrap().property_value("color"),
+            "green"
+        );
+
+        // `clone_node` preserves HAS_ID and HAS_STYLE_ATTRIBUTE.
+        let cloned = cx.clone_node(parsed, None, false);
+        assert_eq!(
+            cx.attribute_value_by_id(cloned, dom::names::ID)
+                .map(|v| v.borrow().to_str().into_owned()),
+            Some("p1".to_owned())
+        );
+        assert_eq!(
+            cx.inline_style(cloned).unwrap().property_value("color"),
+            "red"
+        );
+
+        // `<bdi>` creation sets `has_seen_dir`.
+        let bdi = cx.create_element(doc, QualName::html("bdi"));
+        assert!(cx.has_seen_dir());
+        assert!(cx.is_dir_auto(bdi));
+    });
+
+    // Separate DOM: `dir` attribute alone sets `has_seen_dir`.
+    let mut dom2 = dom::Dom::new();
+    dom2.mutate(|cx| {
+        let doc = cx.create_document(true);
+        assert!(!cx.has_seen_dir());
+        let div = cx.create_element(doc, QualName::html("div"));
+        cx.set_attribute(div, "dir", "rtl");
+        assert!(cx.has_seen_dir());
+    });
+}

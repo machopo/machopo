@@ -228,30 +228,40 @@ fn few_selectors_are_matched() {
         extra_matched("* { padding-top: 1px }", "<div></div><p></p>"),
         0
     );
-    // Non-covered rules still narrow to 1 candidate out of 1,000 via buckets.
+    // Non-covered, non-easy rules still narrow to 1 candidate out of 1,000 via
+    // buckets (here `:not(.z)` forces full matching without attribute bloom rejection).
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!(".c{n}:not(.z) {{ width: 1px }}")),
+            body
+        ),
+        1
+    );
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!("#i{n}:not(.z) {{ width: 1px }}")),
+            body
+        ),
+        1
+    );
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!("t{n}:not(.z) {{ width: 1px }}")),
+            "<t7></t7><div></div>"
+        ),
+        1
+    );
+    // Attribute `subject_bloom` rejects absent `[data-a]` before `matches_selector`.
     assert_eq!(
         extra_matched(
             &thousand(&|n| format!(".c{n}[data-a] {{ width: 1px }}")),
             body
         ),
-        1
+        0
     );
-    assert_eq!(
-        extra_matched(
-            &thousand(&|n| format!("#i{n}[data-a] {{ width: 1px }}")),
-            body
-        ),
-        1
-    );
-    assert_eq!(
-        extra_matched(
-            &thousand(&|n| format!("t{n}[data-a] {{ width: 1px }}")),
-            "<t7></t7><div></div>"
-        ),
-        1
-    );
-    // The rightmost compound's: `.x .cN` is in `cN`'s bucket; and with no
-    // ancestor of class `x`, the bloom filter passes over it.
+    // The rightmost compound's: `.x .cN` is handled by `EasySelector` (0 full
+    // matches); with `:not(.z)`, `StyleBloom` still passes over it when no
+    // ancestor has class `x` and narrows to 1 when one does.
     assert_eq!(
         extra_matched(&thousand(&|n| format!(".x .c{n} {{ width: 1px }}")), body),
         0
@@ -261,12 +271,26 @@ fn few_selectors_are_matched() {
             &thousand(&|n| format!(".x .c{n} {{ width: 1px }}")),
             "<section class=x><div class=c7></div></section>"
         ),
+        0
+    );
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!(".x .c{n}:not(.z) {{ width: 1px }}")),
+            body
+        ),
+        0
+    );
+    assert_eq!(
+        extra_matched(
+            &thousand(&|n| format!(".x .c{n}:not(.z) {{ width: 1px }}")),
+            "<section class=x><div class=c7></div></section>"
+        ),
         1
     );
     // Nor once what had it is behind: it was popped.
     assert_eq!(
         extra_matched(
-            &thousand(&|n| format!(".x .c{n} {{ width: 1px }}")),
+            &thousand(&|n| format!(".x .c{n}:not(.z) {{ width: 1px }}")),
             "<section class=x><i></i></section><div class=c7></div>"
         ),
         0
@@ -294,17 +318,22 @@ fn few_selectors_are_matched() {
     assert_eq!(
         extra_matched(
             &format!(
-                "{} .y[data-a] {{ width: 1px }}",
-                thousand(&|n| format!(".c{n}[data-a] {{ width: 1px }}"))
+                "{} .y:not(.z) {{ width: 1px }}",
+                thousand(&|n| format!(".c{n}:not(.z) {{ width: 1px }}"))
             ),
             "<div class='c7 y C7'></div>"
         ),
         2
     );
-    // What has none of those is matched against every element: `html`,
-    // `head`, `style`, `body` and these two.
+    // `[data-a]` without `data-a` on any element is rejected by attribute
+    // `subject_bloom` (0 full matches), while `:not(.z)` in `other` matches
+    // every element (`html`, `head`, `style`, `body` and these two).
     assert_eq!(
         extra_matched("[data-a] { width: 1px }", "<div></div><p></p>"),
+        0
+    );
+    assert_eq!(
+        extra_matched(":not(.z) { width: 1px }", "<div></div><p></p>"),
         6
     );
 }
@@ -327,10 +356,18 @@ fn pseudo_element_rules_are_in_their_elements_buckets() {
         &[],
         false,
     );
-    // Non-covered pseudo rules narrow to 2 elements (`#one` and `#four`).
+    // Non-covered, non-easy pseudo rules narrow to 2 elements (`#one` and `#four`),
+    // while absent `[data-x]` is rejected by attribute `subject_bloom`.
     assert_eq!(
         extra_matched(
             ".a[data-x]::before { content: 'x' } p[data-x]::after { content: 'y' }",
+            body
+        ),
+        0
+    );
+    assert_eq!(
+        extra_matched(
+            ".a:not(.z)::before { content: 'x' } p:not(.z)::after { content: 'y' }",
             body
         ),
         2
@@ -619,4 +656,164 @@ fn multi_selector_rules_merge_max_specificity_over_threshold() {
     {
         assert_eq!(rule.matching_selectors, vec![0, 1]);
     }
+}
+
+#[test]
+fn attribute_subject_bloom_handles_present_absent_svg_case_and_cssom_style() {
+    // Absent attribute rules (exists, value, and wildcard-namespace `AttributeOther`)
+    // do 0 full `matches_selector` calls.
+    assert_eq!(
+        extra_matched(
+            "[data-absent] { width: 1px } [data-absent=v] { height: 2px } [*|data-ns] { min-width: 3px }",
+            "<div class=a></div><span></span>"
+        ),
+        0
+    );
+    // Mixed-case SVG attribute (`viewBox`) and HTML attributes match identically to linear.
+    let styles = same_as_linear(
+        "<!DOCTYPE html><style>
+            [data-k] { width: 11px }
+            [data-k=v] { height: 12px }
+            [viewBox] { min-width: 13px }
+        </style><div id=d data-k=v></div><div id=no></div><svg id=s viewBox='0 0 10 10'></svg>",
+        &[],
+    );
+    assert_eq!(style(&styles, "d").width, px(11.0));
+    assert_eq!(style(&styles, "d").height, px(12.0));
+    assert_eq!(style(&styles, "no").width, Size::Auto);
+    assert_eq!(
+        style(&styles, "s").min_width,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(13.0))
+    );
+
+    // CSSOM `set_inline_style` on a zero-attribute element (no `id` so nothing
+    // synchronizes attributes before `for_each_attribute_local`) marks
+    // `STYLE_ATTRIBUTE_DIRTY`; `[style]` must still NOT be rejected by `subject_bloom`.
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>[style] { width: 42px }</style><section id=wrap><div></div></section>",
+    );
+    let initial_width = page.dom.read(|cx| {
+        let wrap = crate::find(cx, page.document.get(cx.gc), "wrap").unwrap();
+        let div = cx.first_child(wrap).unwrap();
+        cx.computed_style(div, &page.token).unwrap().width
+    });
+    assert_eq!(initial_width, Size::Auto);
+    page.with("wrap", |cx, wrap| {
+        let div = cx.first_child(wrap).unwrap();
+        let mut block = (*cx.take_inline_style(div)).clone();
+        block.set_property("color", "red", "");
+        cx.set_inline_style(div, std::sync::Arc::new(block));
+    });
+    page.recalc();
+    let updated_width = page.dom.read(|cx| {
+        let wrap = crate::find(cx, page.document.get(cx.gc), "wrap").unwrap();
+        let div = cx.first_child(wrap).unwrap();
+        cx.computed_style(div, &page.token).unwrap().width
+    });
+    assert_eq!(updated_width, px(42.0));
+}
+
+#[test]
+fn easy_selector_handles_compounds_backtracking_quirks_namespaces_and_shadow_boundaries() {
+    let css = "
+        div.card { width: 10px }
+        .a.b { height: 11px }
+        .p > .q > .r { width: 12px }
+        .x .y .z { height: 13px }
+        .outer > .mid .leaf { width: 14px }
+        * > .has-parent { height: 15px }
+        #RootId .desc { width: 16px }
+        .Mixed .Sub { height: 17px }
+        svg clipPath rect.bar { width: 18px }
+        .box .item::before { content: 'ok'; color: red }
+    ";
+    // `.outer > .mid .leaf` tests backtracking: nearest `.mid` is under `.nope`,
+    // while an outer `.mid` IS a direct child of `.outer`.
+    let body = "
+        <div id=c class='card a b'></div>
+        <div class=p><div class=q><span id=r class=r></span></div></div>
+        <div class=x><div><div class=y><div><span id=z class=z></span></div></div></div></div>
+        <div class=outer><div class=mid><div class=nope><div class=mid><span id=bt class=leaf></span></div></div></div></div>
+        <div class=nope><div class=mid><span id=no-bt class=leaf></span></div></div>
+        <div id=hp class=has-parent></div>
+        <div id=RootId><div><span id=desc class=desc></span></div></div>
+        <div id=rootid><div><span id=desc-low class=desc></span></div></div>
+        <div class=mixed><span id=sub-low class=sub></span></div>
+        <div class=Mixed><span id=sub-exact class=Sub></span></div>
+        <svg><clipPath><rect id=bar class=bar></rect></clipPath></svg>
+        <div class=box><span id=item class=item></span></div>
+    ";
+    // Zero full `matches_selector` calls for all of these easy rules!
+    assert_eq!(extra_matched(css, body), 0);
+
+    // Standards mode parity with linear matching.
+    let std_styles = same_as_linear(&format!("<!DOCTYPE html><style>{css}</style>{body}"), &[]);
+    assert_eq!(style(&std_styles, "c").width, px(10.0));
+    assert_eq!(style(&std_styles, "c").height, px(11.0));
+    assert_eq!(style(&std_styles, "r").width, px(12.0));
+    assert_eq!(style(&std_styles, "z").height, px(13.0));
+    assert_eq!(style(&std_styles, "bt").width, px(14.0));
+    assert_eq!(style(&std_styles, "no-bt").width, Size::Auto);
+    assert_eq!(style(&std_styles, "hp").height, px(15.0));
+    assert_eq!(style(&std_styles, "desc").width, px(16.0));
+    assert_eq!(style(&std_styles, "desc-low").width, Size::Auto);
+    assert_eq!(style(&std_styles, "sub-low").height, Size::Auto);
+    assert_eq!(style(&std_styles, "sub-exact").height, px(17.0));
+    assert_eq!(style(&std_styles, "bar").width, px(18.0));
+
+    // Quirks mode parity: `#RootId .desc` and `.Mixed .Sub` match case-insensitively.
+    let quirks_styles = same_as_linear(&format!("<style>{css}</style>{body}"), &[]);
+    assert_eq!(style(&quirks_styles, "desc-low").width, px(16.0));
+    assert_eq!(style(&quirks_styles, "sub-low").height, px(17.0));
+
+    // Shadow tree boundary: light-DOM `.outer` above the host must NOT match
+    // `.outer .inner` inside the shadow tree, while `.in-shadow > .inner` inside
+    // the shadow tree DOES match. Also verify UA `hgroup > p` (`EasyOp::HtmlNamespace`)
+    // matches HTML `<hgroup><p>` (zeroing margin) but NOT SVG `<hgroup><p>`.
+    let mut page = Page::new(
+        "<!DOCTYPE html><div class=outer><div id=host></div></div>\
+         <hgroup><p id=html-hg-p></p></hgroup><svg id=svg-root></svg>",
+    );
+    page.with("svg-root", |cx, svg| {
+        let doc = cx.owner_document(svg).unwrap();
+        let svg_hg = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/svg"),
+                prefix: None,
+                local: "hgroup",
+            },
+        );
+        let svg_p = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/svg"),
+                prefix: None,
+                local: "p",
+            },
+        );
+        cx.set_attribute(svg_p, "id", "svg-hg-p");
+        cx.append_child(svg_hg, svg_p).unwrap();
+        cx.append_child(svg, svg_hg).unwrap();
+    });
+    page.with("host", |cx, host| {
+        crate::attach_shadow(
+            cx,
+            host,
+            "<style>.outer .inner { width: 99px } .in-shadow > .inner { width: 25px }</style>\
+             <div class=in-shadow><span id=s1 class=inner></span></div>\
+             <span id=s2 class=inner></span>",
+        );
+    });
+    page.recalc();
+    assert_eq!(page.style("s1").width, px(25.0));
+    assert_eq!(page.style("s2").width, Size::Auto);
+    assert_eq!(
+        page.style("html-hg-p").margin.top,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(0.0))
+    );
+    assert_eq!(
+        page.style("svg-hg-p").display,
+        computed_style::Display::Inline
+    );
 }
