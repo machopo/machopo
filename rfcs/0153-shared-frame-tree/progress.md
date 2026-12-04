@@ -14,8 +14,8 @@
 | 3a. frame 的 token 和複製來的狀態搬到 `dom` 的 `Frame`（已決定的事項第 20 條） | 完成 | 2026-12-03 |
 | 3b. 表搬到 `dom_api`，engine 的部分是型別參數（第 21 條） | 完成 | 2026-12-03 |
 | 3c-1. 沒有 V8 的操作搬到 `dom_api`，`ScriptHost` 給表（第 23、25 條） | 完成 | 2026-12-04 |
-| 3c-2. frame 走了的收尾、遠端 frame；realm 收尾和 proxy 交接的 hook | 進行中 | |
-| 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 還沒開始 | |
+| 3c-2. frame 走了的收尾、遠端 frame；realm 收尾和 proxy 交接的 hook | 完成 | 2026-12-04 |
+| 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 進行中 | |
 | 4. `dom_wasm` 改用 | 還沒開始 | |
 
 ## 驗收
@@ -286,3 +286,59 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 - 還在用 `FrameHost` 的那一版跑過一次（23 條），漏 12 條：這些操作當時只有 `dom_js` 的測試走得到，`dom_api` 自己測不了。改成 `ScriptHost` 給表之後補了 `frame_ops` 的五個測試，清單加上呼叫端的七條和 `dom_wasm` 借表的兩條，重跑漏 1 條（使用者輸入的 activation 沒有告訴 host），補了按鍵的測試後抓到。
 
 **跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`（60 個 binary，沒有失敗）。`bench.py calls` 沒有量：`with_frames` 只在 focus、輸入、導覽和 iframe 的路上呼叫，不在每次呼叫 DOM 會走的路上。
+
+### 3c-2. frame 走了的收尾和遠端 frame 在 `dom_api`（2026-12-04，Linux x86_64）
+
+已決定的事項第 24、26 條。
+
+- `dom_api` 的 `frame_ops.rs` 多了收 `H: ScriptHost` 的 `unload_child`、`frames_gone`、`discard_child`、`discard_descendants`、`create_remote_frame`、`swap_local_to_remote`，和 `replicated_origin`。
+- `ScriptHost` 多了六個 engine 的步驟（都有預設）：`terminate_workers`、`realms_gone`、`unload_frame_document`（預設在 host 自己的 realm 裡 unload）、`child_view_removed`、`window_leaving`、`make_remote_window_proxy`。`ScriptFront` 不用加：iframe 的增刪只從 engine 帶 scope 的 host 走到（`update_elements`），Browser 要求的操作也是。
+- `ScriptHost` 的 `unload_child`、`discard_child` 兩個 hook 拿掉，`frame.rs` 直接呼叫共用的操作。
+- `dom_js`：六個 hook 的實作在 `frames.rs`（`unload_frame_document`、`realms_gone`、`window_leaving`、`make_remote_window_proxy`）和 `listeners.rs`；`terminate_workers`、`reset_detached_tokens` 留著，local root 走的那幾條路也用。
+- `dom_wasm`：沒有子 frame 和 proxy，全部用預設。
+
+**V8 那幾步的先後，搬之前和之後**：
+
+`frames_gone`（`discard_child`、`discard_descendants`、`swap_local_to_remote` 都經過它）：
+
+| 步驟 | 之前 | 之後 |
+| --- | --- | --- |
+| 記錄從表拿掉（`take_gone`，直接的小孩告訴 Browser） | 1 | 1 |
+| 終止文件的 worker | 2 | 2（hook） |
+| 清掉指向它們的 opener | 3 | 3 |
+| 告訴 load sink | 4 | 4 |
+| 重設每個 realm 的 security token | 5 | 5（hook `realms_gone` 裡） |
+| 告訴 inspector 每個 realm 沒了 | 6 | 6（同一個 hook） |
+| 子 frame 的 view 從 layout 拿掉（只有 `discard_child`） | 7 | 7（hook） |
+
+`unload_frame`：計數加一、在 frame 的 realm 裡 unload（初始 `about:blank` 和已丟掉的不跑）、它裡面的 frame 照建立的順序、計數減一。沒有變；「進入 realm」是 hook `unload_frame_document`，context 在 hook 裡才查（之前在計數加一之前就取出，中間沒有會換掉它的事）。
+
+`swap_local_to_remote`：
+
+| 步驟 | 之前 | 之後 |
+| --- | --- | --- |
+| unload | 1 | 1 |
+| 重新確認 frame、local root、owner 還在 | 2 | 2 |
+| 告訴舊 realm 文件要離開（`window_properties::detached`） | 3 | 3（hook `window_leaving`） |
+| 從舊 realm 取 global proxy | 4 | **8**（hook `make_remote_window_proxy` 裡） |
+| frame 從樹上拆掉 | 5 | 4 |
+| `frames_gone`（不告訴 Browser） | 6 | 5 |
+| 建遠端 window、設 token 和 sandbox | 7 | 6 |
+| view 從 layout 拿掉 | 8 | 7 |
+| 把 proxy 接到遠端 window | 9 | 8 |
+| proxy 的記錄進表 | 10 | 9 |
+| local root 標成 changed | 10 | 5（`take_gone` 拿掉記錄時就標了；最後再標一次的那行是多餘的，刪掉） |
+
+唯一不同是取 global proxy 的時機（第 26 條）：被拿掉的那筆記錄由 `frames_gone` 回傳、留到最後，它的 realm 交給 hook。
+
+`create_remote_frame`：建 window、設 token、建 global proxy、記錄進表。沒有變。
+
+**新的測試**（`dom_api` 的 `frame_ops`，測試的 host 記下 hook 被呼叫的順序）：子 frame 的文件在它的 realm 裡 unload 而初始的不跑、子 frame 跟 iframe 走了記錄拿掉並告訴 Browser、文件導覽時裡面的 frame 走、proxy 只建一次而再告知時換名字和 origin、子 frame 換成 proxy 的整個順序和結果。子 frame 的文件 unload 連同它裡面的 frame、load sink 被告知、iframe 從文件拿掉走完整條路（`a_removed_iframes_frames_unload_then_go`，mutation test 之後補的）。`dom_js` 的 swap 測試多了一句：離開的文件的 function 還是用名字找得到它的元素。
+
+**mutation test**（`mutations-stage3c2.toml`，37 條；跑 `dom_api`、`dom_js`、`dom_wasm` 的測試）：全部抓到。
+
+- 第一次 39 條漏 6 條。補測試的 4 條：unload 時裡面的 frame 沒跟著 unload、frame 走了沒告訴 load sink、iframe 拿掉時文件沒 unload（這三條同一個測試）、文件離開 realm 之後它的 function 用名字找不到元素。重跑都抓到。
+- 刪掉的 1 條：swap 最後把 local root 標成 changed，上表那行多餘的。
+- 沒補、記進 `docs/test-gaps.md` 的 1 條：子 frame 的 unload 改在呼叫者的 realm 裡跑。搬之前就沒有測試守。從清單拿掉。
+
+**跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace`（60 個 binary）。第一次跑在 `browser` 的 `site_per_process::webdriver_places_through_each_frame_around` 失敗（位置對、大小 0×0，「收尾時要回來看的」記的那個），用 `--no-fail-fast` 重跑整個 workspace 沒有失敗。`bench.py calls` 沒有量：這一段的操作只在 frame 增刪時跑。

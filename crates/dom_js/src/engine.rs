@@ -540,7 +540,7 @@ impl ScriptEngine for V8Engine {
         let bootstrap = v8::Local::new(scope, &self.bootstrap);
         let scope = &mut v8::ContextScope::new(scope, bootstrap);
         let mut scope = state::scope(scope).expect("the engine's DOM");
-        crate::frames::create_remote_frame(&mut scope, init);
+        dom_api::create_remote_frame(&mut crate::listeners::Host { scope: &mut scope }, init);
     }
 
     fn swap_local_to_remote(
@@ -555,7 +555,12 @@ impl ScriptEngine for V8Engine {
             let bootstrap = v8::Local::new(scope, &self.bootstrap);
             let scope = &mut v8::ContextScope::new(scope, bootstrap);
             let mut scope = state::scope(scope).expect("the engine's DOM");
-            crate::frames::swap_local_to_remote(&mut scope, frame, remote, replication)
+            dom_api::swap_local_to_remote(
+                &mut crate::listeners::Host { scope: &mut scope },
+                frame,
+                remote,
+                replication,
+            )
         };
         if swapped.is_some() {
             self.perform_microtask_checkpoint();
@@ -590,7 +595,7 @@ impl ScriptEngine for V8Engine {
     ) -> bool {
         let state = self.state();
         let name = replication.name.clone();
-        let origin = crate::frames::replicated_origin(&replication);
+        let origin = dom_api::replicated_origin(&replication);
         let State { frames, dom, .. } = &mut *state;
         let Some(window) = frames.update_replication_state(dom, remote, &replication) else {
             return false;
@@ -797,7 +802,7 @@ impl ScriptEngine for V8Engine {
         let (window, id) = {
             let state = self.state();
             let name = init.replication.name.clone();
-            let origin = crate::frames::replicated_origin(&init.replication);
+            let origin = dom_api::replicated_origin(&init.replication);
             let (window, id) = state.dom.mutate(|cx| {
                 let window = cx.create_remote_window(
                     init.token.0,
@@ -2568,7 +2573,12 @@ impl V8Engine {
         // A child frame that navigates: the frames of its document before go with it.
         if !is_root && before.is_some() {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
-            crate::frames::discard_descendants(&mut state_scope, frame);
+            dom_api::discard_descendants(
+                &mut crate::listeners::Host {
+                    scope: &mut state_scope,
+                },
+                frame,
+            );
         }
         // HTML's `WindowProxy`: detach the old realm's global proxy.
         let proxy = before.as_ref().map(|context| {

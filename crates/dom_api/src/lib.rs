@@ -190,7 +190,10 @@ pub use frame::{
     set_document_sandbox, update_elements,
 };
 pub use frame::{call_remote_window_ask, new_port_id};
-pub use frame_ops::{WindowRoot, navigate_child};
+pub use frame_ops::{
+    WindowRoot, create_remote_frame, discard_child, discard_descendants, frames_gone,
+    navigate_child, replicated_origin, swap_local_to_remote, unload_child,
+};
 pub use frames::{FrameEngine, Frames, LocalFrame, LocalRootData, Pending, RemoteFrame};
 pub use history::{
     can_have_url_rewritten, fragment_target, indicated_element, restore_history,

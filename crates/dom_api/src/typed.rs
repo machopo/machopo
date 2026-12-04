@@ -1987,6 +1987,58 @@ pub trait ScriptHost {
         f: impl FnOnce(&mut crate::Frames<Self::Engine>, &mut dom::Dom) -> R,
     ) -> R;
 
+    /// The dedicated workers of `documents`' windows, terminated: their
+    /// documents gone with their frames (HTML terminates a discarded
+    /// document's workers, Blink's `DedicatedWorker::ContextDestroyed`).
+    /// Nothing by default: an engine with no workers.
+    fn terminate_workers(&mut self, documents: &[dom::NodeRoot]) {
+        let _ = documents;
+    }
+
+    /// The frames of `removed` are out of the engine's records: what the
+    /// engine kept of its own for them is gone (their realms, for the
+    /// inspector too). Nothing by default: an engine that keeps nothing.
+    fn realms_gone(&mut self, removed: &[crate::LocalFrame<Self::Engine>]) {
+        let _ = removed;
+    }
+
+    /// `document`, which `frame` shows, unloads (`unload_document`) in its
+    /// frame's realm. In the host's own by default: an engine whose frames
+    /// have no realm each.
+    fn unload_frame_document(&mut self, frame: crate::FrameId, document: &dom::NodeRoot)
+    where
+        Self: Sized,
+    {
+        let _ = frame;
+        crate::unload_document(self, document);
+    }
+
+    /// Child frame `frame` is no longer shown in `local_root`'s document:
+    /// its local root's layout drops its view of it. Nothing by default:
+    /// a host with no child frame's view.
+    fn child_view_removed(&mut self, local_root: crate::FrameId, frame: crate::FrameId) {
+        let _ = (local_root, frame);
+    }
+
+    /// `frame`'s document is to leave its realm for another process, the
+    /// realm kept for what holds its functions. Nothing by default.
+    fn window_leaving(&mut self, frame: crate::FrameId) {
+        let _ = frame;
+    }
+
+    /// Remote window `window` is made: its global proxy too, that of
+    /// `replaced` if it took a frame's place here (the engine's own of
+    /// that frame's record), so that the window script holds stays the
+    /// same object as its document goes to another process. Nothing by
+    /// default: an engine whose windows have no proxy.
+    fn make_remote_window_proxy(
+        &mut self,
+        window: &Persistent<dom::RemoteWindow>,
+        replaced: Option<&<Self::Engine as crate::FrameEngine>::Frame>,
+    ) {
+        let _ = (window, replaced);
+    }
+
     /// The stack of the script running now, as DevTools shows a request's
     /// initiator. None by default: no script running, or an engine that
     /// keeps none.
@@ -2190,33 +2242,9 @@ pub trait ScriptHost {
         let _ = (event, history);
     }
 
-    /// `document`, a child browsing context's, is going with its iframe:
-    /// it unloads, then the documents of the frames in it, in the order
-    /// they were made, each in its realm (`unload_document`; an initial
-    /// `about:blank` fires nothing), before it is discarded (Blink's
-    /// `LocalFrame::DetachImpl` unloads, then detaches its children).
-    /// Nothing by default.
-    fn unload_child(&mut self, document: &dom::NodeRoot) {
-        let _ = document;
-    }
-
     /// The images the DOM queued to fetch sent now, through the host's
     /// load sink (`image::send_image_fetches`). Nothing by default.
     fn send_image_fetches(&mut self) {}
-
-    /// A child browsing context of frame `parent` went with its iframe:
-    /// the browsing context discarded, with those in it. `gone` is the
-    /// frames the DOM took out of the tree, its own first, each parent
-    /// before its children (`Cx::detach_frame`); `token` what the browser
-    /// knows the first by, if its host said. Nothing by default.
-    fn discard_child(
-        &mut self,
-        parent: crate::FrameId,
-        token: Option<crate::FrameToken>,
-        gone: &[crate::FrameId],
-    ) {
-        let _ = (parent, token, gone);
-    }
 
     /// The frame of the remote window whose token is `target` is to
     /// navigate to `url` (its entry replacing the current one if

@@ -369,7 +369,7 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
         }
         None => return,
     };
-    host.unload_child(&document);
+    crate::frame_ops::unload_child(host, &document);
     // Its frame out of the tree, with those below it: what the host keeps
     // by their numbers goes by this list. The frame that unloaded, found
     // by its number: its iframe, put back in by an `unload` handler, has
@@ -389,7 +389,7 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
     let Some((parent, of, token, gone)) = gone else {
         return;
     };
-    host.discard_child(of, token, &gone);
+    crate::frame_ops::discard_child(host, of, token, &gone);
     check_parent_completed(host, &parent);
 }
 

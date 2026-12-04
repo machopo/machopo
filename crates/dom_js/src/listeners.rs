@@ -84,6 +84,39 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::state::capture_stack(self.scope)
     }
 
+    fn terminate_workers(&mut self, documents: &[dom::NodeRoot]) {
+        let (state, _) = self.scope.state_mut();
+        crate::frames::terminate_workers(state, documents);
+    }
+
+    fn realms_gone(&mut self, removed: &[crate::frames::Frame]) {
+        crate::frames::realms_gone(self.scope, removed);
+    }
+
+    fn unload_frame_document(&mut self, frame: dom_api::FrameId, document: &dom::NodeRoot) {
+        crate::frames::unload_frame_document(self.scope, frame, document);
+    }
+
+    fn child_view_removed(&mut self, local_root: dom_api::FrameId, frame: dom_api::FrameId) {
+        let (state, _) = self.scope.state_mut();
+        if let Some(mut layout) = state.layouts.lend_root(local_root) {
+            layout.child_frame_removed(frame);
+            state.layouts.restore_root(local_root, Some(layout));
+        }
+    }
+
+    fn window_leaving(&mut self, frame: dom_api::FrameId) {
+        crate::frames::window_leaving(self.scope, frame);
+    }
+
+    fn make_remote_window_proxy(
+        &mut self,
+        window: &Persistent<dom::RemoteWindow>,
+        replaced: Option<&crate::frames::Realm>,
+    ) {
+        crate::frames::make_remote_window_proxy(self.scope, window, replaced);
+    }
+
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
         let (state, _) = self.scope.state();
         state
@@ -405,19 +438,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
 
     fn send_image_fetches(&mut self) {
         crate::frames::send_all_image_fetches(self.scope.state_mut().0);
-    }
-
-    fn unload_child(&mut self, document: &dom::NodeRoot) {
-        crate::frames::unload_child(self.scope, document);
-    }
-
-    fn discard_child(
-        &mut self,
-        parent: dom_api::FrameId,
-        token: Option<dom_api::FrameToken>,
-        gone: &[dom_api::FrameId],
-    ) {
-        crate::frames::discard_child(self.scope, parent, token, gone);
     }
 
     fn perform_microtask_checkpoint(&mut self) {

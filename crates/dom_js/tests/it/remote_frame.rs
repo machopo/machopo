@@ -433,7 +433,11 @@ fn swap_local_to_remote_preserves_iframe_and_routes_owner_changes_with_remote_to
         &mut engine,
         child_id,
         "https://a.test/local",
-        "window.addEventListener('unload', () => { parent.unloaded = true; });",
+        "window.addEventListener('unload', () => { parent.unloaded = true; });
+         const made = document.createElement('div');
+         made.id = 'marker';
+         (document.body || document.documentElement).appendChild(made);
+         parent.byName = function () { return marker.id; };",
     );
     let _ = client.take();
     layout_log.removed.borrow_mut().clear();
@@ -471,6 +475,12 @@ fn swap_local_to_remote_preserves_iframe_and_routes_owner_changes_with_remote_to
 
     // Old document ran unload; browser was NOT told DidDetachFrame; layout removed child view.
     assert_eq!(eval_str(&mut engine, root, url, "window.unloaded"), "true");
+    // A function of the document that left still finds its elements by
+    // name: its realm's window's, not the proxy's that took its place.
+    assert_eq!(
+        eval_str(&mut engine, root, url, "window.byName()"),
+        "marker"
+    );
     assert!(
         client
             .take()

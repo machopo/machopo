@@ -133,6 +133,9 @@ pub struct Listeners {
     /// The tests' engine's records of its frames: none unless a test
     /// makes them.
     pub frames: Rc<RefCell<dom_api::Frames<TestFrames>>>,
+    /// What the frames' operations asked of the tests' engine, in order
+    /// (`ScriptHost::realms_gone` and its kin).
+    pub frame_hooks: Rc<RefCell<Vec<String>>>,
     /// The stack of the script running, as the tests' engine gives it.
     pub script_stack: Rc<RefCell<Option<Rc<str>>>>,
 }
@@ -1215,6 +1218,12 @@ pub fn fire(dom: &mut TestDom, target: &dom::TargetRoot, event_type: &str) -> bo
 /// engine words.
 pub struct TestHost<'a, 'd>(&'a mut TestFront<'d>);
 
+impl TestHost<'_, '_> {
+    fn hook(&mut self, what: String) {
+        self.0.listeners.frame_hooks.borrow_mut().push(what);
+    }
+}
+
 impl dom_api::ScriptHost for TestHost<'_, '_> {
     type Value = u64;
     /// None: no member that defines custom elements is called through it.
@@ -1231,6 +1240,36 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
 
     fn script_stack(&mut self) -> Option<Rc<str>> {
         dom_api::typed::ScriptFront::script_stack(self.0)
+    }
+
+    fn terminate_workers(&mut self, documents: &[NodeRoot]) {
+        self.hook(format!("workers {}", documents.len()));
+    }
+
+    fn realms_gone(&mut self, removed: &[dom_api::LocalFrame<TestFrames>]) {
+        let ids: Vec<String> = removed.iter().map(|frame| frame.id.0.to_string()).collect();
+        self.hook(format!("realms {}", ids.join(",")));
+    }
+
+    fn unload_frame_document(&mut self, frame: dom_api::FrameId, document: &NodeRoot) {
+        let unloading = self.read(|cx| cx.unloading(document.get(cx.gc)));
+        self.hook(format!("unload {} {unloading}", frame.0));
+    }
+
+    fn child_view_removed(&mut self, local_root: dom_api::FrameId, frame: dom_api::FrameId) {
+        self.hook(format!("view {} {}", local_root.0, frame.0));
+    }
+
+    fn window_leaving(&mut self, frame: dom_api::FrameId) {
+        self.hook(format!("leaving {}", frame.0));
+    }
+
+    fn make_remote_window_proxy(
+        &mut self,
+        _: &elise::Persistent<dom::RemoteWindow>,
+        replaced: Option<&()>,
+    ) {
+        self.hook(format!("proxy {}", replaced.is_some()));
     }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {

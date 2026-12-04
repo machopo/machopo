@@ -1,7 +1,9 @@
 //! What happens to an engine's frames with nothing of the engine's
 //! (`Frames`'s operations, `navigate_child`): a navigation booked on its
 //! frame, the frames' host told, a local root marked changed, the openers
-//! that were a window gone or replaced.
+//! that were a window gone or replaced; a child frame gone with its
+//! iframe or swapped for a proxy, a proxy made, and what is asked of the
+//! engine for each, in order.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -330,5 +332,296 @@ fn a_key_pressed_tells_the_host_of_the_activation() {
         handler.handle_key(host, &tree.document, &crate::input::key(true, "a", "a", 0));
     });
     assert_eq!(tree.told.borrow().activations, 1);
+    drop(tree);
+}
+
+/// A `TestDom` with `make_tree`'s frames in its host's records.
+fn hosted_tree(takes: bool) -> (crate::TestDom, Tree) {
+    let test_dom = crate::TestDom::new();
+    let tree = {
+        let frames = test_dom.1.frames.clone();
+        let mut dom = test_dom.0.borrow_mut();
+        make_tree(&mut dom, &mut frames.borrow_mut(), takes)
+    };
+    (test_dom, tree)
+}
+
+/// What the operations asked of the engine since the last call.
+fn hooks(dom: &crate::TestDom) -> Vec<String> {
+    dom.1.frame_hooks.borrow_mut().drain(..).collect()
+}
+
+/// A child frame's document unloads in its frame's realm, counted as
+/// unloading meanwhile; an initial `about:blank` fires nothing.
+#[test]
+fn a_childs_document_unloads_in_its_realm_unless_initial() {
+    let (dom, tree) = hosted_tree(false);
+    crate::with_host(&dom, |host| {
+        dom_api::unload_child(host, &tree.child_document)
+    });
+    assert!(hooks(&dom).is_empty());
+
+    dom.1
+        .frames
+        .borrow_mut()
+        .get_mut(tree.child)
+        .unwrap()
+        .initial = false;
+    crate::with_host(&dom, |host| {
+        dom_api::unload_child(host, &tree.child_document)
+    });
+    assert_eq!(hooks(&dom), [format!("unload {} true", tree.child.0)]);
+    assert!(!dom.read(|cx| cx.unloading(tree.child_document.get(cx.gc))));
+    drop(tree);
+}
+
+/// A child frame gone with its iframe: its record goes, the browser is
+/// told of it, its workers and realm are the engine's to end, and its
+/// local root's layout drops its view.
+#[test]
+fn a_child_gone_with_its_iframe_leaves_the_records() {
+    let (mut dom, tree) = hosted_tree(false);
+    let gone: Vec<FrameId> = dom.mutate(|cx| {
+        let gone = cx.detach_frame(cx.frame(tree.child.0).unwrap());
+        gone.into_iter().map(FrameId).collect()
+    });
+    let token = FrameToken::Local(LocalFrameToken(CHILD));
+    crate::with_host(&dom, |host| {
+        dom_api::discard_child(host, tree.root, Some(token), &gone);
+    });
+    assert!(dom.1.frames.borrow().get(tree.child).is_none());
+    assert!(dom.1.frames.borrow().get(tree.root).is_some());
+    assert_eq!(tree.told.borrow().detached, [token]);
+    assert_eq!(
+        hooks(&dom),
+        [
+            "workers 1".to_owned(),
+            format!("realms {}", tree.child.0),
+            format!("view {} {}", tree.root.0, tree.child.0),
+        ]
+    );
+    // Nothing gone: nothing asked.
+    crate::with_host(&dom, |host| {
+        dom_api::discard_child(host, tree.root, Some(token), &[]);
+    });
+    assert!(hooks(&dom).is_empty());
+    drop(tree);
+}
+
+/// The frames inside a frame's document go as it navigates to another:
+/// the browser told of each child, the frame itself kept.
+#[test]
+fn the_frames_inside_a_document_go_as_it_navigates() {
+    let (dom, tree) = hosted_tree(false);
+    crate::with_host(&dom, |host| dom_api::discard_descendants(host, tree.root));
+    assert!(dom.1.frames.borrow().get(tree.child).is_none());
+    assert!(dom.1.frames.borrow().get(tree.root).is_some());
+    assert_eq!(
+        tree.told.borrow().detached,
+        [
+            FrameToken::Local(LocalFrameToken(CHILD)),
+            FrameToken::Remote(RemoteFrameToken(REMOTE)),
+        ]
+    );
+    assert_eq!(
+        hooks(&dom),
+        ["workers 1".to_owned(), format!("realms {}", tree.child.0)]
+    );
+    drop(tree);
+}
+
+/// A proxy the browser tells of: its window, record and global proxy
+/// made; told of again, it takes the name and origin said now and nothing
+/// is made.
+#[test]
+fn a_proxy_told_of_is_made_once() {
+    let (dom, tree) = hosted_tree(false);
+    let page = dom.read(|cx| dom_api::frame_tree::page(cx, tree.root).unwrap());
+    let init = |name: &str| dom_api::RemoteFrameInit {
+        page,
+        token: RemoteFrameToken([8; 16]),
+        devtools_token: dom_api::DevToolsFrameToken([8; 16]),
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: false,
+        replication: dom_api::FrameReplicationState {
+            name: name.to_owned(),
+            origin: dom_api::ReplicatedOrigin::Tuple {
+                scheme: "https".to_owned(),
+                host: "b.test".to_owned(),
+                port: 443,
+            },
+            ..Default::default()
+        },
+    };
+    let named = |dom: &crate::TestDom| {
+        let frames = dom.1.frames.borrow();
+        let window = frames.remote_window(&dom.dom(), RemoteFrameToken([8; 16]))?;
+        Some(dom.read(|cx| {
+            let window = window.get(cx.gc);
+            (
+                cx.remote_window_name(window),
+                cx.remote_window_origin(window),
+            )
+        }))
+    };
+    let proxies = |dom: &crate::TestDom| dom.1.frames.borrow().remote_frames().count();
+    assert_eq!(proxies(&dom), 1);
+
+    crate::with_host(&dom, |host| dom_api::create_remote_frame(host, init("one")));
+    assert_eq!(proxies(&dom), 2);
+    assert_eq!(hooks(&dom), ["proxy false"]);
+    assert_eq!(
+        named(&dom),
+        Some(("one".to_owned(), "https://b.test".to_owned()))
+    );
+
+    crate::with_host(&dom, |host| dom_api::create_remote_frame(host, init("two")));
+    assert_eq!(proxies(&dom), 2);
+    assert!(hooks(&dom).is_empty());
+    assert_eq!(named(&dom).unwrap().0, "two");
+    drop(tree);
+}
+
+/// A child frame whose document goes to another process: it unloads, its
+/// realm is told it leaves, its record goes with nothing told back to the
+/// browser, and a proxy takes its place at its iframe, with the global
+/// proxy of the realm that went; its local root's view of it dropped.
+#[test]
+fn a_child_swapped_for_a_proxy_hands_its_realm_on() {
+    let (dom, tree) = hosted_tree(false);
+    dom.1
+        .frames
+        .borrow_mut()
+        .get_mut(tree.child)
+        .unwrap()
+        .initial = false;
+    let swap = |dom: &crate::TestDom, local: [u8; 16]| {
+        crate::with_host(dom, |host| {
+            dom_api::swap_local_to_remote(
+                host,
+                LocalFrameToken(local),
+                RemoteFrameToken([9; 16]),
+                dom_api::FrameReplicationState {
+                    name: "swapped".to_owned(),
+                    ..Default::default()
+                },
+            )
+        })
+    };
+    // The local root itself, and a frame unknown: not a child's swap.
+    assert_eq!(swap(&dom, ROOT), None);
+    assert_eq!(swap(&dom, [77; 16]), None);
+    assert!(hooks(&dom).is_empty());
+    take_changed(&mut dom.1.frames.borrow_mut(), tree.root);
+
+    assert_eq!(swap(&dom, CHILD), Some(tree.child));
+    assert_eq!(
+        hooks(&dom),
+        [
+            format!("unload {} true", tree.child.0),
+            format!("leaving {}", tree.child.0),
+            "workers 1".to_owned(),
+            format!("realms {}", tree.child.0),
+            format!("view {} {}", tree.root.0, tree.child.0),
+            "proxy true".to_owned(),
+        ]
+    );
+    assert!(tree.told.borrow().detached.is_empty());
+    let mut frames = dom.1.frames.borrow_mut();
+    assert!(frames.get(tree.child).is_none());
+    assert!(take_changed(&mut frames, tree.root));
+    assert_eq!(frames.remote_frames().count(), 2);
+    // At its iframe, known by the token given and to DevTools as before.
+    let (at_owner, devtools, name) = dom.read(|cx| {
+        let id = dom_api::frame_tree::remote_of_owner(cx, tree.local_owner.get(cx.gc)).unwrap();
+        let window = cx.remote_window(tree.local_owner.get(cx.gc)).unwrap();
+        (
+            dom_api::frame_tree::remote_token(cx, id),
+            dom_api::frame_tree::devtools_token(cx, id),
+            cx.remote_window_name(window),
+        )
+    });
+    assert_eq!(at_owner, Some(RemoteFrameToken([9; 16])));
+    assert_eq!(devtools, Some(dom_api::DevToolsFrameToken(CHILD)));
+    assert_eq!(name, "swapped");
+    drop(frames);
+    drop(tree);
+}
+
+/// A load sink that keeps the frames it was told went.
+struct Sink(Rc<RefCell<Vec<FrameId>>>);
+
+impl dom_api::LoadSink for Sink {
+    fn start_fetch(
+        &mut self,
+        _: FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, frame: FrameId) {
+        self.0.borrow_mut().push(frame);
+    }
+}
+
+/// A frame of an iframe in `tree`'s child's document, shown a document
+/// that isn't its first: its number.
+fn grandchild(dom: &mut crate::TestDom, tree: &Tree) -> FrameId {
+    let (id, document) = dom.mutate(|cx| {
+        let parent = tree.child_document.get(cx.gc);
+        let html = cx.create_element(parent, QualName::html("html"));
+        cx.append_child(parent, html).unwrap();
+        let owner = cx.create_element(parent, QualName::html("iframe"));
+        cx.append_child(html, owner).unwrap();
+        let frame = cx.create_child_frame(owner);
+        let document = cx.create_document(true);
+        cx.create_window(document);
+        cx.set_frame_document(frame, document);
+        (FrameId(cx.frame_id(frame)), cx.root(document))
+    });
+    let mut frames = dom.1.frames.borrow_mut();
+    frames.set(LocalFrame::new(id, (), document, false));
+    frames.get_mut(tree.child).unwrap().initial = false;
+    id
+}
+
+/// An iframe taken out of its document: its frame's document unloads,
+/// then those of the frames in it, each counted as unloading only
+/// meanwhile; then they go, the loads' host told of each.
+#[test]
+fn a_removed_iframes_frames_unload_then_go() {
+    let (mut dom, tree) = hosted_tree(false);
+    let inner = grandchild(&mut dom, &tree);
+    let gone = Rc::new(RefCell::new(Vec::new()));
+    dom.1
+        .frames
+        .borrow_mut()
+        .local_root_data_mut(tree.root)
+        .unwrap()
+        .load_sink = Some(Box::new(Sink(gone.clone())));
+
+    dom.mutate(|cx| cx.remove(tree.local_owner.get(cx.gc)));
+    crate::with_host(&dom, |host| dom_api::update_elements(host));
+    assert_eq!(
+        hooks(&dom),
+        [
+            format!("unload {} true", tree.child.0),
+            format!("unload {} true", inner.0),
+            "workers 2".to_owned(),
+            format!("realms {},{}", tree.child.0, inner.0),
+            format!("view {} {}", tree.root.0, tree.child.0),
+        ]
+    );
+    assert_eq!(*gone.borrow(), [tree.child, inner]);
+    assert_eq!(
+        tree.told.borrow().detached,
+        [FrameToken::Local(LocalFrameToken(CHILD))]
+    );
+    assert!(dom.1.frames.borrow().get(inner).is_none());
     drop(tree);
 }
