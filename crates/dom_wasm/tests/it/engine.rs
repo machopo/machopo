@@ -1303,3 +1303,55 @@ fn a_link_to_a_new_window_opens_none() {
     }
     assert_eq!(*asked.borrow(), 0);
 }
+
+/// A local root's frame is where the browser said as its first document
+/// commits: the child of its parent of another process (what the browser
+/// tells of after it comes after it), or in the place of the proxy it
+/// replaces, the page's main frame if that was; its window has the name
+/// the browser told of.
+#[test]
+fn a_local_roots_frame_is_where_the_browser_said_in_the_tree() {
+    let (mut engine, page, root, document) = below_a_remote_main_frame();
+    let here = engine.frame_token(root).unwrap();
+    let (parent, children, name) = engine.dom_mut().read(|cx| {
+        let parent = cx.frame_parent(cx.frame(root.0).unwrap());
+        (
+            parent.and_then(|parent| cx.frame_token(parent)),
+            parent.map_or_else(Vec::new, |parent| {
+                cx.frame_children(parent)
+                    .into_iter()
+                    .map(|child| cx.frame_token(child))
+                    .collect()
+            }),
+            cx.window_name(cx.window_of(document.get(cx.gc)).unwrap()),
+        )
+    });
+    assert_eq!(parent, Some(TOP.0));
+    assert_eq!(children, [Some(here.0), Some(SIBLING.0)]);
+    assert_eq!(name, "here");
+    // Its next document isn't its first: the name told of is not taken
+    // anew (a guest's window keeps none from one document to the next).
+    let next = engine
+        .create_window(root, "https://a.test/next", Instant::now())
+        .unwrap();
+    let name = engine
+        .dom_mut()
+        .read(|cx| cx.window_name(cx.window_of(next.get(cx.gc)).unwrap()));
+    assert_eq!(name, "");
+
+    // The main frame's document comes to this process: its local root
+    // takes the proxy's place, and those below the proxy go.
+    let token = dom_api::new_frame_token();
+    let main = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
+    engine.configure_local_root(main, true, None, told("main"), Some(TOP));
+    // The proxy is there till the document commits.
+    assert!(engine.remote_frame_info(TOP).unwrap().is_main_frame);
+    engine
+        .create_window(main, "https://b.test/", Instant::now())
+        .unwrap();
+    assert!(engine.is_main_frame_root(main));
+    assert!(engine.remote_frame_info(TOP).is_none());
+    assert!(engine.remote_frame_info(SIBLING).is_none());
+    // The local root that was below it is its host's to destroy.
+    assert!(engine.has_local_root(root));
+}

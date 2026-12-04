@@ -945,6 +945,13 @@ impl ScriptEngine for WasmEngine {
         self.root(frame)?;
         // The document before goes, its scripts and its loading with it.
         self.drop_scripts_for(frame);
+        let first = self.frames.get(frame).is_none();
+        let replaced = if first {
+            let dom = self.dom.as_ref().expect("the DOM, outside a guest's turn");
+            self.frames.take_replaced(dom, frame)
+        } else {
+            None
+        };
         let document = self.dom().mutate(|cx| {
             let document = cx.create_document(true);
             cx.set_document_url(document, url);
@@ -962,6 +969,10 @@ impl ScriptEngine for WasmEngine {
         self.frames
             .set(dom_api::LocalFrame::new(frame, (), document.clone(), false));
         self.root_mut(frame)?.event_handler = dom_api::EventHandler::default();
+        // Where the browser said in the tree, its window as it told of it.
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames
+            .local_root_committed(dom, frame, &document, first, replaced.as_ref());
         Some(document)
     }
 

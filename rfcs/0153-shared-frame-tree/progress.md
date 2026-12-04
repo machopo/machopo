@@ -528,8 +528,18 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 
 **還沒處理的**（依序）：
 
-1. local root 第一份文件 commit 時的樹操作（取代 proxy、掛到遠端 parent 底下、opener、名字、把指向 proxy 的 opener 改指過來）還只在 `dom_js` 的 `create_window_reusing`；wasm 的 `create_window` 沒有，所以 4a 記下的 `replaces` 和遠端 parent 在 wasm 沒有作用，RFC 的目標 3 沒達成，4b 那一節和 `crates/dom_wasm/README.md` 寫的「知道它的 parent 是誰」不成立。
+1. （做完，見下）
 2. V8 的四處先後和 `main` 不同、各段都沒記（3c-2 的對照表比的是上一段不是 `main`）：子 frame 走掉時告訴 Browser `frame_detached` 提到最前面、layout 的子 view 晚拿掉；`swap_local_to_remote` 建遠端 window 移到收尾之後、提早返回的條件從 parent 沒 token 變成 frame 沒 DevTools token。
 3. 清潔度：local root 導覽時 `dom_js` 自己拆 frame 不走 `frames_gone`；`dom_js` 裡和 `retarget_openers` 重複的迴圈；到不了的 `None` 分支；`local_root_gone` 沒人用的參數；`FrontHost` 沒轉的 hook；第 25 條說階段 4 要看的載入那一批沒看。
 4. 文件：`docs/architecture.md` 沒跟上；`crates/dom_api/README.md`、`crates/dom_js/README.md`、`crates/dom_wasm/README.md`、`docs/test-gaps.md` 各有過時的地方；幾處過時的註解。
 5. 早期的 mutation 清單（1a、1b、2b、3a、3b、3c-2）共 94 條的原文已不在程式裡。
+
+**local root 第一份文件 commit 時在樹裡就位**（已決定的事項第 35 條）：
+
+- `dom_api` 的 `Frames::take_replaced`（取出要取代的 proxy 的 window；V8 在建 realm 之前要它的 global proxy，所以分兩步）和 `Frames::local_root_committed`（第一份文件：window 的名字、opener、是不是 script 開的照 Browser 說的，指向被取代的 proxy 的 opener 改指過來；每次 commit：frame 取代 proxy 的位置，或掛到遠端 parent 底下）。
+- `dom_js` 的 `create_window_reusing` 那一段換成一次呼叫。步驟的先後沒變；三次分開的 `dom.mutate` 併成一次。複製來的名字是空的時原本不設、現在照設，新 window 的名字本來就是空的（mutation 漏掉才看到那個判斷多餘）。
+- `dom_wasm` 的 `create_window` 接上。**wasm 的新行為**：在別的 process 的 parent 底下的 local root 是那個 proxy 的小孩（Browser 之後說的 sibling 排得對）；要取代 proxy 的 local root 第一份文件 commit 時取代它（是 main frame 的話接手），proxy 底下的一起走；window 有 Browser 說的名字、opener。
+- 新的測試：`dom_api` 的 `frame_ops::a_local_roots_first_document_takes_its_place_in_the_tree`；`dom_js` 的 `remote_frame::a_local_roots_replicated_name_is_its_first_windows_only`；`dom_wasm` 的 `engine::a_local_roots_frame_is_where_the_browser_said_in_the_tree`。
+- Mutation test：`mutations-review.toml` 共 25 條，全抓到（這一段 19 條；第一輪漏 4 條：1 條是上面那個多餘的判斷，刪掉；3 條補測試）。
+
+**看到、沒動的**：frame 換文件時 window 的 opener、名字、是不是 script 開的從舊 window 帶到新 window，這段還只在 `dom_js`（`create_window_reusing`，就在上面那次呼叫之前）；wasm 的 local root 導覽之後新 window 的名字是空的。和上面「清潔度」那項的重複迴圈是同一段，要一起處理。

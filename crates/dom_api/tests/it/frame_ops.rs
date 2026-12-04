@@ -1563,3 +1563,166 @@ fn a_removed_iframes_proxy_takes_those_below_it() {
     );
     drop(tree);
 }
+
+/// A local root's first document puts its frame where the browser said:
+/// in the place of the proxy it replaces (the page's main frame, if that
+/// was; what the proxy opened has the new window as its opener), or below
+/// its parent of another process. Its window has the name, the opener and
+/// that script opened it as the browser told; a later document's is left
+/// as it is.
+#[test]
+fn a_local_roots_first_document_takes_its_place_in_the_tree() {
+    const PROXY: [u8; 16] = [0x51; 16];
+    let mut dom = Dom::new();
+    let mut frames = Frames::new();
+    let tree = make_tree(&mut dom, &mut frames, false);
+    let shown = |dom: &mut Dom, frames: &mut Frames<TestFrames>, root: FrameId| {
+        let document = dom.mutate(|cx| {
+            let document = cx.create_document(true);
+            cx.create_window(document);
+            cx.set_frame_document(cx.frame(root.0).unwrap(), document);
+            cx.root(document)
+        });
+        frames.set(LocalFrame::new(root, (), document.clone(), false));
+        document
+    };
+
+    // A page whose main frame is a proxy, which opened another page.
+    let (page, proxy, opened) = dom.mutate(|cx| {
+        let page = cx.create_page(None, true, false);
+        let window = cx.create_remote_window(
+            PROXY,
+            String::new(),
+            dom::RemoteWindowParent::Top(Some(page)),
+        );
+        let proxy = dom_api::frame_tree::of_remote_window(cx, window).unwrap();
+        dom_api::frame_tree::set_main_frame(cx, proxy);
+        let other = cx.create_page(None, true, false);
+        let opened = cx.create_remote_window(
+            [0x52; 16],
+            String::new(),
+            dom::RemoteWindowParent::Top(Some(other)),
+        );
+        cx.set_remote_window_opener(opened, Some(window.into()));
+        (
+            dom_api::PageId(cx.page_id(page)),
+            proxy,
+            Persistent::new(cx.gc, opened),
+        )
+    });
+    let opened_frame =
+        dom.read(|cx| dom_api::frame_tree::of_remote_window(cx, opened.get(cx.gc)).unwrap());
+    for id in [proxy, opened_frame] {
+        frames.push_remote(RemoteFrame {
+            id,
+            surface_id: None,
+            crashed: false,
+        });
+    }
+    let root = frames.new_local_root(
+        &mut dom,
+        page,
+        LocalFrameToken([0x53; 16]),
+        dom_api::DevToolsFrameToken([0x53; 16]),
+        (),
+    );
+    let named = |name: &str| dom_api::FrameReplicationState {
+        name: name.to_owned(),
+        ..Default::default()
+    };
+    frames.configure_local_root(
+        &mut dom,
+        root,
+        true,
+        None,
+        named("named"),
+        Some(RemoteFrameToken(PROXY)),
+    );
+    {
+        let data = frames.local_root_data_mut(root).unwrap();
+        data.opener = Some(FrameToken::Local(LocalFrameToken(ROOT)));
+        data.opened_by_script = true;
+    }
+    let replaced = frames.take_replaced(&dom, root);
+    assert!(replaced.is_some());
+    assert!(frames.take_replaced(&dom, root).is_none());
+    let document = shown(&mut dom, &mut frames, root);
+    frames.local_root_committed(&mut dom, root, &document, true, replaced.as_ref());
+
+    let about = |dom: &Dom| {
+        dom.read(|cx| {
+            let window = cx.window_of(document.get(cx.gc)).unwrap();
+            let opener = cx.window_of(tree.document.get(cx.gc)).unwrap();
+            (
+                cx.window_name(window),
+                cx.window_opener(window)
+                    .is_some_and(|its| its.ptr_eq(opener.into())),
+                cx.window_opened_by_script(window),
+                cx.remote_window_opener(opened.get(cx.gc))
+                    .is_some_and(|its| its.ptr_eq(window.into())),
+            )
+        })
+    };
+    assert_eq!(about(&dom), ("named".to_owned(), true, true, true));
+    assert!(frames.is_main_frame(&dom, root));
+    assert!(dom.read(|cx| cx.frame(proxy.0).is_none()));
+    assert!(frames.remote_frames().all(|remote| remote.id != proxy));
+    assert!(frames.local_root_data(root).unwrap().opener.is_none());
+
+    // A later document: what the browser told since is not its window's.
+    {
+        let data = frames.local_root_data_mut(root).unwrap();
+        data.replication = named("other");
+        data.opener = Some(FrameToken::Remote(RemoteFrameToken(REMOTE)));
+    }
+    frames.local_root_committed(&mut dom, root, &document, false, None);
+    assert_eq!(about(&dom), ("named".to_owned(), true, true, true));
+    assert!(frames.local_root_data(root).unwrap().opener.is_some());
+
+    // One below a frame of another process: its child, once.
+    let page = dom.read(|cx| dom_api::frame_tree::page(cx, tree.root).unwrap());
+    let below = frames.new_local_root(
+        &mut dom,
+        page,
+        LocalFrameToken([0x54; 16]),
+        dom_api::DevToolsFrameToken([0x54; 16]),
+        (),
+    );
+    frames.configure_local_root(
+        &mut dom,
+        below,
+        false,
+        Some(RemoteFrameToken(REMOTE)),
+        named(""),
+        None,
+    );
+    let document = shown(&mut dom, &mut frames, below);
+    frames.local_root_committed(&mut dom, below, &document, true, None);
+    // What the browser tells of after it stays after it as its next
+    // document commits.
+    let after = dom.mutate(|cx| {
+        let window = cx.create_remote_window(
+            [0x55; 16],
+            String::new(),
+            dom::RemoteWindowParent::Remote {
+                parent: tree.remote_window.get(cx.gc),
+                previous: cx.window_of(document.get(cx.gc)).map(Into::into),
+            },
+        );
+        dom_api::frame_tree::of_remote_window(cx, window).unwrap()
+    });
+    frames.local_root_committed(&mut dom, below, &document, false, None);
+    let children = dom.read(|cx| {
+        let parent = cx.frame(tree.remote.0).unwrap();
+        cx.frame_children(parent)
+            .into_iter()
+            .map(|child| FrameId(cx.frame_id(child)))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(children, [below, after]);
+    assert_eq!(
+        dom.read(|cx| cx.window_name(cx.window_of(document.get(cx.gc)).unwrap())),
+        ""
+    );
+    drop((tree, opened, replaced, frames));
+}

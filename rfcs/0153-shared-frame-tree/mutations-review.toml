@@ -1,4 +1,4 @@
-# After the whole RFC's review (an engine that opens no window; the proxies below a proxy that goes):
+# After the whole RFC's review (an engine that opens no window; the proxies below a proxy that goes; a local root's first document's place in the tree):
 # `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-review.toml`, under a memory limit
 # (see `progress.md`).
 test = ["cargo", "test", "-q", "-p", "dom_api", "-p", "dom_js", "-p", "dom_wasm"]
@@ -44,3 +44,129 @@ to = '''                let gone: Vec<FrameId> = cx
                     .map(FrameId)
                     .take(1)
                     .collect();'''
+
+[[mutant]]
+name = "a local root's replaced proxy is remembered"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        let replaced = self.local_root_data_mut(root)?.replaces.take()?;'''
+to = '''        let replaced = self.local_root_data_mut(root)?.replaces?;'''
+
+[[mutant]]
+name = "a local root's later document takes what the browser told since"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        if first {'''
+to = '''        if first || true {'''
+
+[[mutant]]
+name = "a local root's window has no replicated name"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                    cx.set_window_name(window, name);'''
+to = '''                    drop(name);'''
+
+[[mutant]]
+name = "a local root's window has no opener the browser told of"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                    cx.set_window_opener(window, opener.get(cx));'''
+to = '''                    let _ = opener;'''
+
+[[mutant]]
+name = "a local root's opener is kept for its next document"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                .and_then(|data| data.opener.take())'''
+to = '''                .and_then(|data| data.opener)'''
+
+[[mutant]]
+name = "a local root's window isn't one script opened"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                    cx.set_window_opened_by_script(window, true);'''
+to = '''                    let _ = window;'''
+
+[[mutant]]
+name = "every local root's window is one script opened"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                if opened_by_script {'''
+to = '''                if opened_by_script || true {'''
+
+[[mutant]]
+name = "what the replaced proxy opened keeps it as its opener"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                self.retarget_openers(
+                    dom,
+                    &WindowRoot::Remote(replaced.clone()),
+                    &WindowRoot::Local(document.clone()),
+                );'''
+to = '''                let _ = replaced;'''
+
+[[mutant]]
+name = "a local root doesn't take its proxy's place"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                return cx.replace_remote_frame(replaced.get(cx.gc), frame);'''
+to = '''                let _ = replaced;
+                return Vec::new();'''
+
+[[mutant]]
+name = "a local root isn't put below its remote parent"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                cx.set_frame_remote_parent(frame, parent, last);'''
+to = '''                let _ = (parent, last);'''
+
+[[mutant]]
+name = "a local root is put below its remote parent again"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                && cx.frame_parent(frame).is_none()'''
+to = '''                && true'''
+
+[[mutant]]
+name = "a local root is its remote parent's first child"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                let last = cx.remote_window_children(parent).last().copied();'''
+to = '''                let last = None;'''
+
+[[mutant]]
+name = "the proxies below a replaced proxy keep their records"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        self.remotes_gone(&below);'''
+to = '''        let _ = below;'''
+
+[[mutant]]
+name = "V8: a local root's first document isn't placed"
+file = "crates/dom_js/src/engine.rs"
+from = '''            if is_root {
+                state.frames.local_root_committed('''
+to = '''            if false {
+                state.frames.local_root_committed('''
+
+[[mutant]]
+name = "V8: a local root's later document counts as its first"
+file = "crates/dom_js/src/engine.rs"
+from = '''                    before_document.is_none(),
+                    replaced.as_ref(),'''
+to = '''                    true,
+                    replaced.as_ref(),'''
+
+[[mutant]]
+name = "V8: a local root's first document replaces no proxy"
+file = "crates/dom_js/src/engine.rs"
+from = '''                    before_document.is_none(),
+                    replaced.as_ref(),'''
+to = '''                    before_document.is_none(),
+                    None,'''
+
+[[mutant]]
+name = "wasm: a local root's first document isn't placed"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            .local_root_committed(dom, frame, &document, first, replaced.as_ref());'''
+to = '''            .local_root_data(frame);
+        let _ = (first, replaced);'''
+
+[[mutant]]
+name = "wasm: a local root's first document replaces no proxy"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            .local_root_committed(dom, frame, &document, first, replaced.as_ref());'''
+to = '''            .local_root_committed(dom, frame, &document, first, None);'''
+
+[[mutant]]
+name = "wasm: a local root's later document counts as its first"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        let first = self.frames.get(frame).is_none();'''
+to = '''        let first = true;'''

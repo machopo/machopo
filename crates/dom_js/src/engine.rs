@@ -2475,13 +2475,7 @@ impl V8Engine {
         let replaced = if is_root && before.is_none() {
             let mut state_scope = state::scope(scope).expect("the engine's DOM");
             let (state, _) = state_scope.state_mut();
-            let replaced = state
-                .frames
-                .local_root_data_mut(frame)
-                .and_then(|data| data.replaces.take());
-            // Its frame stays in the tree, and its record with it, till
-            // the new document's takes its place.
-            replaced.and_then(|replaced| state.frames.remote_window(&state.dom, replaced))
+            state.frames.take_replaced(&state.dom, frame)
         } else {
             None
         };
@@ -2646,85 +2640,17 @@ impl V8Engine {
                         }
                     }
                 });
-            } else if is_root
-                && let Some(replicated_name) = state
-                    .frames
-                    .local_root_data(local_root)
-                    .map(|data| data.replication.name.clone())
-                    .filter(|name| !name.is_empty())
-            {
-                state.dom.mutate(|cx| {
-                    if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                        cx.set_window_name(window, replicated_name);
-                    }
-                });
             }
-            // A local root's first document: its window's opener is the
-            // one the browser told of (a popup's document came to this
-            // process); and what the proxy it replaces opened has the new
-            // window as its opener.
-            if is_root && before_document.is_none() {
-                let opener = state
-                    .frames
-                    .local_root_data_mut(local_root)
-                    .and_then(|data| data.opener.take())
-                    .and_then(|opener| state.frames.window_of_token(&state.dom, opener));
-                if let Some(opener) = opener {
-                    state.dom.mutate(|cx| {
-                        if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                            cx.set_window_opener(window, opener.get(cx));
-                        }
-                    });
-                }
-                if state
-                    .frames
-                    .local_root_data(local_root)
-                    .is_some_and(|data| data.opened_by_script)
-                {
-                    state.dom.mutate(|cx| {
-                        if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                            cx.set_window_opened_by_script(window, true);
-                        }
-                    });
-                }
-                if let Some(replaced) = &replaced {
-                    state.frames.retarget_openers(
-                        &mut state.dom,
-                        &dom_api::WindowRoot::Remote(replaced.clone()),
-                        &dom_api::WindowRoot::Local(document.clone()),
-                    );
-                }
-            }
-            // A local root under a parent in another process: its frame is
-            // that parent's child from its first document on, where the
-            // remote frame it replaces was if there is one (its `parent`
-            // and `top`, and the parent's `frames`, are its browsing
-            // context's, as its name is).
+            // A local root's frame is where the browser said in the tree,
+            // its window its browsing context's as the browser told of it.
             if is_root {
-                let parent = state
-                    .frames
-                    .local_root_data(local_root)
-                    .and_then(|data| data.remote_parent)
-                    .and_then(|parent| state.frames.remote_window(&state.dom, parent));
-                let below = state.dom.mutate(|cx| {
-                    let Some(root) = cx.frame(local_root.0) else {
-                        return Vec::new();
-                    };
-                    if let Some(replaced) = &replaced {
-                        // The proxies of the frames in the document that
-                        // was go with it.
-                        return cx.replace_remote_frame(replaced.get(cx.gc), root);
-                    }
-                    if let Some(parent) = &parent
-                        && cx.frame_parent(root).is_none()
-                    {
-                        let parent = parent.get(cx.gc);
-                        let last = cx.remote_window_children(parent).last().copied();
-                        cx.set_frame_remote_parent(root, parent, last);
-                    }
-                    Vec::new()
-                });
-                state.frames.remotes_gone(&below);
+                state.frames.local_root_committed(
+                    &mut state.dom,
+                    local_root,
+                    &document,
+                    before_document.is_none(),
+                    replaced.as_ref(),
+                );
             }
             removed_children
         };

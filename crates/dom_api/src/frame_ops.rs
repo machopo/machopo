@@ -1043,6 +1043,95 @@ impl<E: FrameEngine> Frames<E> {
     }
 
     /// The window of the frame the browser names `token` here, if it has one.
+    /// The window of the proxy local root `root` takes the place of, as
+    /// its first document commits (`configure_local_root`'s `replaces`,
+    /// which is forgotten): the proxy stays in the tree, and its record
+    /// with it, till `local_root_committed` puts the root's frame there.
+    pub fn take_replaced(
+        &mut self,
+        dom: &Dom,
+        root: FrameId,
+    ) -> Option<Persistent<dom::RemoteWindow>> {
+        let replaced = self.local_root_data_mut(root)?.replaces.take()?;
+        self.remote_window(dom, replaced)
+    }
+
+    /// Local root `root` shows `document` from now: where its frame is in
+    /// the tree, and what of its browsing context the browser told of
+    /// (Blink's `Frame::Swap` of a provisional frame for its `RemoteFrame`
+    /// and `WebLocalFrameImpl::InitializeCoreFrame`). With its `first`
+    /// document its window has the name the browser replicated, the
+    /// opener it told of (a popup's document came to this process) and
+    /// that script opened it, and what `replaced` (`take_replaced`) opened
+    /// has that window as its opener. Its frame takes `replaced`'s place,
+    /// the proxies below that one gone with it; with none, it is the
+    /// child of its remote parent, the last, if it has one and isn't yet.
+    pub fn local_root_committed(
+        &mut self,
+        dom: &mut Dom,
+        root: FrameId,
+        document: &NodeRoot,
+        first: bool,
+        replaced: Option<&Persistent<dom::RemoteWindow>>,
+    ) {
+        if first {
+            let name = self
+                .local_root_data(root)
+                .map(|data| data.replication.name.clone());
+            let opener = self
+                .local_root_data_mut(root)
+                .and_then(|data| data.opener.take())
+                .and_then(|opener| self.window_of_token(dom, opener));
+            let opened_by_script = self
+                .local_root_data(root)
+                .is_some_and(|data| data.opened_by_script);
+            dom.mutate(|cx| {
+                let Some(window) = cx.window_of(document.get(cx.gc)) else {
+                    return;
+                };
+                if let Some(name) = name {
+                    cx.set_window_name(window, name);
+                }
+                if let Some(opener) = &opener {
+                    cx.set_window_opener(window, opener.get(cx));
+                }
+                if opened_by_script {
+                    cx.set_window_opened_by_script(window, true);
+                }
+            });
+            if let Some(replaced) = replaced {
+                self.retarget_openers(
+                    dom,
+                    &WindowRoot::Remote(replaced.clone()),
+                    &WindowRoot::Local(document.clone()),
+                );
+            }
+        }
+        let parent = self
+            .local_root_data(root)
+            .and_then(|data| data.remote_parent)
+            .and_then(|parent| self.remote_window(dom, parent));
+        let below = dom.mutate(|cx| {
+            let Some(frame) = cx.frame(root.0) else {
+                return Vec::new();
+            };
+            if let Some(replaced) = replaced {
+                // The proxies of the frames in the document that was go
+                // with it.
+                return cx.replace_remote_frame(replaced.get(cx.gc), frame);
+            }
+            if let Some(parent) = &parent
+                && cx.frame_parent(frame).is_none()
+            {
+                let parent = parent.get(cx.gc);
+                let last = cx.remote_window_children(parent).last().copied();
+                cx.set_frame_remote_parent(frame, parent, last);
+            }
+            Vec::new()
+        });
+        self.remotes_gone(&below);
+    }
+
     pub fn window_of_token(&self, dom: &Dom, token: FrameToken) -> Option<WindowRoot> {
         match token {
             FrameToken::Local(local) => self

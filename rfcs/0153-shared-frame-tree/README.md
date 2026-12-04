@@ -178,6 +178,7 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 32. **階段 4 分三段**（2026-12-04）：4a 是只讀寫表和 `dom` 的方法（V8 已經在跑的路，要證明行為沒變）；4b 是要 `ScriptHost` 的方法，wasm 開始記遠端 frame（新行為，靠新測試）；4c 是 local root 的建立、銷毀、換成遠端和收尾。不選併成兩段或一段：兩種驗證方式混在同一個 diff 裡，出問題時難分是哪一邊。
 33. **銷毀 local root 時 engine 專屬的收尾是一個 hook**（2026-12-04）：共用的操作從表拿掉記錄、停 worker、丟文件和拆 frame、清 opener、告訴 load sink，然後呼叫 `local_root_gone`（V8：清測試結果、告訴 inspector 這個 context group 清空；wasm 用預設）。先後和 V8 原本逐步相同，被 `swap_local_root_to_remote` 呼叫時也是。layout 是 engine 自己的表，拿掉它和 wasm 丟 guest 的 Store 留在 engine 的方法裡。不選把記錄回傳給 engine 自己收尾：少一個 hook，但 `swap_local_root_to_remote` 裡「告訴 inspector 清空」會從交接 global proxy 之前變成之後，順序變了要另外證明。`create_local_root` 不用 hook：共用的函式收 engine 要放進表的資料。
 34. **local root 換成遠端時交接 global proxy 沿用子 frame 換 proxy 的兩個 hook**（2026-12-04）：`window_leaving` 和 `make_remote_window_proxy`（收被取代的 frame 的 engine 記錄）。銷毀時拿掉的 root 的記錄留到建遠端 window 的 proxy 才放掉，所以取 global proxy 從銷毀之前變成之後：proxy 是 context 的 global，銷毀不換掉它，握著記錄 context 就活著（和第 26 條同一個理由；Blink 的 `Frame::SwapImpl` 也是先 detach 再交 global proxy）。不選新增一個先取出 proxy 的 hook：`FrameEngine` 要多一個只有這一處用的型別。
+35. **local root 第一份文件 commit 時在樹裡就位是 `dom_api` 的一個共用函式**（2026-12-04）：取代 proxy、掛到遠端 parent 底下、設 opener 和名字、把指向 proxy 的 opener 改指過來，這五件只讀 `LocalRootData` 和 `dom`，不碰 engine，兩個 engine 的 `create_window` 各呼叫一次（Blink 是 `Frame::Swap` 和 `WebLocalFrameImpl::InitializeCoreFrame`，都和 script engine 無關）。整份審核時發現這段還在 `dom_js`、wasm 沒有，記下的 `replaces` 和遠端 parent 在 wasm 沒有作用。不選把整個 `create_window` 做成共用操作：V8 重用 realm、換 global proxy 那些步驟要再切好幾個 hook，不是這份 RFC 的範圍。不選不做：留下的正是這份 RFC 要消滅的落差。
 
 
 ## 待決定

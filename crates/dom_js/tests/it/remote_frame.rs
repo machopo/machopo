@@ -1305,3 +1305,39 @@ fn a_local_roots_frames_and_proxies_go_with_it() {
     assert!(!engine.delete_remote_frame(direct));
     assert!(!engine.delete_remote_frame(nested));
 }
+
+/// The name the browser told of a local root is its first document's
+/// window's; a later document's window has the name the one before had.
+#[test]
+fn a_local_roots_replicated_name_is_its_first_windows_only() {
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    engine.configure_local_root(
+        root,
+        true,
+        None,
+        replication("told", "a.test", SandboxFlags::NONE),
+        None,
+    );
+    let name = |engine: &mut V8Engine, document: &dom::NodeRoot| {
+        engine
+            .dom_mut()
+            .read(|cx| cx.window_name(cx.window_of(document.get(cx.gc)).unwrap()))
+    };
+    let first = engine
+        .create_window(root, "https://a.test/", Instant::now())
+        .expect("a window");
+    assert_eq!(name(&mut engine, &first), "told");
+    engine.dom_mut().mutate(|cx| {
+        cx.set_window_name(
+            cx.window_of(first.get(cx.gc)).unwrap(),
+            "changed".to_owned(),
+        );
+    });
+    let second = engine
+        .create_window(root, "https://a.test/next", Instant::now())
+        .expect("a window");
+    assert_eq!(name(&mut engine, &second), "changed");
+}
