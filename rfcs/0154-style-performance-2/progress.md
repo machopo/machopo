@@ -9,8 +9,8 @@
 | 第 1 段：清理自家浪費與高回報小項（A1a、A2、A3a、F1a、F2b） | 完成 | 2026-12-03 |
 | 第 2 段：`MatchedPropertiesCache` 修正（B1a、B2b、B3a） | 完成 | 2026-12-03 |
 | 第 3 段：Matching 快速路徑（C1a、C2a、C3a） | 完成 | 2026-12-03 |
-| 第 4 段：Style Sharing Cache（D1） | 未開始 | |
-| 第 5 段：`cascade_as` 暫存與收尾評估（E1、E2） | 未開始 | |
+| 第 4 段：Style Sharing Cache（D1） | 不採納（實測後撤回） | 2026-12-04 |
+| 第 5 段：`cascade_as` 暫存與 Blink 路線通用最佳化（E1、E2） | 未開始 | |
 
 ## 驗收
 
@@ -88,9 +88,25 @@
 - **WPT**（`python3 scripts/test.py wpt --processes 6 css/selectors css/css-pseudo shadow-dom`）：**642 測試 / 2,265 項檢查，0 unexpected**（2,104 expected、161 skipped；debug build 每次 `covered`、`subject_bloom` 與 `key_bits` 皆交叉斷言）。
 - **Reftest**（`python3 scripts/test.py reftest --no-build --processes 6`）：**168 / 168 通過，0 unexpected**。
 - **`blink-perf`（`--against HEAD`，對照第 2 段 `55abbbf6`）**：4 頁有效 CSS 基準頁幾何平均 `0.976`（**−2.4%**；`ExplicitInheritance` 2.4 → 2.2 ms **−8.3%**、`SelectorCountScaling` 1118.5 → 1144.3 runs/s **+2.3%**、`PseudoClassSelectors` +0.4%、`ClassDescendantSelector` −1.5%）。
+- **Speedometer 3.1（交流電，第 1–3 段累計 `e4bb84fd` vs `main` AC 基準 `f71fe7cc` 與 Chrome 152.0.7977.82）**：
+  - 20 套件總時間：`648.3 → 612.2 ms`（**−36.1 ms / −5.6%**）；對 Chrome 幾何平均：`1.505× → 1.406×`（**−0.099×**）；19 套件進步、1 持平、0 退步（`NewsSite-Next` −6.2 ms、`NewsSite-Nuxt` −5.7 ms、`Charts-chartjs` −3.9 ms、`TodoMVC-WebComponents` −2.8 ms、`TodoMVC-ES6-Webpack` −2.3 ms、`Perf-Dashboard` −2.3 ms）。
+  - `--sample` 拆解：`recalc_style` 自 `~85.1 → 61.05 ms/iter`（**−28.3%**，約 Chrome `32.2 ms` 的 `1.90×`），其中 matching（`matches_selector` + `Walk::matching`）`36.2 → 23.46 ms`（−35.2%）、`cascade_as`/`apply`/`adjust` `12.4 → 8.28 ms`（−33.2%）、`MatchedPropertiesCache` `7.2 → 5.58 ms`、`StyleBloom` 降至 `0.40 ms`、`prev_sibling_element` 為 `0.00 ms`（確認不需 `SiblingFilter`），`has_local_name` `0.00 ms` / `has_class` `0.46 ms`（確認不為 `subject_covered` fork `selectors`）。
 - **完整階段驗證**：
   - `cargo test --workspace`：**62 個 test suite，5,928 passed，0 failed，1 ignored**
   - `cargo check --profile perf -p style`：通過
   - `cargo fmt --check`：通過
   - `cargo clippy --workspace --all-targets -- -D warnings`：通過（零警告）
   - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。
+
+### 第 4 段實驗與撤回紀錄（2026-12-04，macOS 26.7.3，Apple M4，AC 供電）
+
+- **實驗內容**：在 `e4bb84fd` 之上完整實作走訪期按深度分層 8 筆 LRU `SharingCache`（歸納式 `parent_identity`、`RevalidationBuckets` + 32-bit `required_attr_bloom`、`tested_id_bloom`/`tests_id`、presentational hints、`assigned_slot`／`::slotted()`、`state_dependencies` 傳遞與祖先狀態選擇器重驗、DevTools `has_forced_pseudo_classes` 停用，及 debug 全量交叉比對）；初版通過 28/28 mutation test、workspace 5,940 測試、WPT 3,072 項檢查與 reftest 168/168。
+- **兩輪 AC 實測數據（對照第 3 段 `e4bb84fd`）**：
+  - **初版**：
+    - `blink-perf`（4 頁 CSS）：幾何平均 `0.825`（−17.5%；`ExplicitInheritance` `2.2 → 1.0 ms` −54.5%、`SelectorCountScaling` +1.5%、`PseudoClassSelectors` −0.5%、`ClassDescendantSelector` −2.8%）。
+    - Speedometer 3.1：`612.2 → 615.5 ms`（對 Chrome `1.406× → 1.415×`）；`--sample` `recalc_style` `61.05 → 60.22 ms/iter`（−0.83 ms）。
+    - 臨時命中率診斷揭露 3 項瓶頸：(1) `DepthLru::insert` 每次 miss 搬移 7 × ~200B = 1.4 KiB，拖慢 `React-Stockcharts-SVG`（`miss_pres = 433`、0% 命中）與 `TodoMVC-Lit`（`_platform_memmove` +3.0 ms）；(2) `may_start` 連新建元素的 `transition` 也擋掉（`NewsSite` `skip_ins_trans = 150` 連帶造成 `miss_pid = 250–305`、`TodoMVC-React` `200`、`TodoMVC-Vue` `300` 導致 0% 命中）；(3) shadow host（`TodoMVC-Lit` 100 個 `<todo-item>`）排除導致子樹 `miss_pid = 299`。
+  - **第 4b 驗收版（改零 `memmove` slot-indexed `DepthLru` + 區分 `may_animate` 與 `may_transition` 放行新建／未變更元素，不動 shadow host）**：
+    - Speedometer 3.1：`618.3 ms`（`1.425×`，單次波動內；`NewsSite-Next` `52.1 → 51.2 ms` −0.9 ms、`NewsSite-Nuxt` `46.1 → 45.2 ms` −0.9 ms）。
+    - `--sample` `recalc_style`：`61.05 → 57.75 ms/iter`（淨省 **3.30 ms/iter / −5.4%**，`matches_complex_selector_internal` 降至 7.44 ms；但 `React-Stockcharts-SVG` 9.30 ms + `Charts-observable-plot` 6.18 ms = 15.48 ms 完全無法受惠）。
+- **結論**：在第 2 段 4-way MPC + 第 3 段快速 matching 之上，`SharingCache` 的 Speedometer 淨收益（3.30 ms/iter）未達維護 ~650 行共享與 revalidation 狀態的門檻，依 Blink 路線於 2026-12-04 退回 `e4bb84fd` 並改將第 5 段聚焦於全元素受益的通用單執行緒最佳化。

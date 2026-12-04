@@ -128,26 +128,15 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 
 ---
 
-### D. `Walk` 內的 Style Sharing Cache
+### D. `Walk` 內的 Style Sharing Cache（2026-12-04 實測後不採納，改走 Blink 通用路徑）
 
-改動模組：`crates/style/src/lib.rs`。
+原規劃承接 RFC 0059「之後的可能」與 Ladybird `pipeline/sharing.rs`（原型為 Stylo / WebKit 的 Style Sharing Cache），在單趟 `Walk` 內以平樹深度分層的 8 筆 LRU 維護 `SharingCache`（含歸納式 `parent_identity`、`RuleIndex::revalidation` + 32-bit `required_attr_bloom`、`tested_id_bloom`、`presentation_digest`、`assigned_slot` / `::slotted()`、以及 `state_dependencies` 傳遞與祖先狀態選擇器重驗）。
 
-承接 RFC 0059「之後的可能」與 Ladybird `pipeline/sharing.rs`（原型為 Firefox Stylo 與 WebKit 的 Style Sharing Cache）。
+**實作與兩輪 AC 實測結論（2026-12-04，Apple M4，詳見 `progress.md`）**：
 
-- **機制**：在單趟 `Walk` 內（甚至按層或按父節點）維護固定容量（預設 16 筆）的 LRU `SharingCache`。
-- **共享條件（`SharingKey`）**：
-  - 父節點相同，或兩者的父節點共享同一個 `sharing_identity`（歸納保證整條祖先鏈對 selector 不可區分）；
-  - 相同的 tag（`QualifiedName`）、tree scope、assigned slot、pseudo-class 狀態位元、directionality / language、form control 種類、`blocking_wheel`、`inline` 與 `presentation` 均為 `None`（無自身宣告）、非 shadow host、無進行中動畫／transition；
-  - 元素沒有任何會被 `RuleIndex` 測試到的 `id`（先檢查 `id` 是否在 `index.ids` 中），且 `class_names` 列表完全相等。
-- **Revalidation（處理屬性與兄弟選擇器）**：
-  - 建 `RuleIndex` 時將含屬性選擇器、位置 pseudo-class（`:nth-child` 等）、sibling combinator（`+`/`~`）或 `:has()` 的規則標記 `revalidates`，另外收一份輕量 `revalidation` 桶（或清單）。
-  - 候選 key 吻合時，只對該元素跑這份少量的 `revalidation` 規則比對；結果與候選完全相同，就直接沿用候選的 `Arc<ComputedStyle>` 與 `PseudoStyles`（並繼承候選的 `sharing_identity`），**完全跳過 `Walk::blocks`、`MatchedPropertiesCache`、`cascade_as` 與 `PartialEq`**！
-- **正確性保證**：debug build 命中 Style Sharing 時照樣跑完整 `restyle` 並 `assert_eq!` 比對（和現有 `MatchedPropertiesCache`、invalidation 交叉檢查一致）。
-
-| 選項 | 做法 | 優缺點 | 2026-12-03 的看法 |
-| --- | --- | --- | --- |
-| **D1** | **完整歸納式 `SharingCache`（含 `sharing_identity` 與 `revalidation` 清單）** | 跨兄弟與跨同構父節點（例如 NewsSite 多張新聞卡、TodoMVC 多列 `<li>`、SVG 多個 `<g>` 子樹）都能命中 | **傾向 D1**：實作約 250–350 行純 safe Rust，覆蓋面遠大於僅同父兄弟 |
-| **D2** | 只做同父且規則無屬性／兄弟條件的極簡兄弟快取 | 實作更短，但只要頁面有一條 `[data-*]` 或 `:first-child` 規則就整頁失效 | 在現代網頁與 Speedometer 上命中率會被嚴重打折 |
+- 初版通過 28/28 mutation test、WPT 3,072 項檢查與 reftest 168/168，在 `blink-perf` 的 `ExplicitInheritance.html` 降了 −54.5%（2.2 → 1.0 ms），但在 Speedometer 3.1 上 `recalc_style` 僅從 61.05 降至 60.22 ms/iter（−0.83 ms），總時間 612.2 → 615.5 ms。
+- 診斷後確認三項瓶頸：(1) 每次 miss 對 ~200-byte `SharingCandidate` 做 1.4 KiB `memmove`，(2) `may_start` 連新建元素的 `transition` 也一併阻擋，(3) shadow host（Lit / WebComponents / `<input>`）全排除。修完不增加規則複雜度的前兩項（零 `memmove` 的 slot-indexed `DepthLru` + 區分 `may_animate` 與 `may_transition`）重測後，`recalc_style` 降至 **57.75 ms/iter（淨省 3.30 ms/iter）**、`NewsSite-Next`/`Nuxt` 各省 0.9 ms，但整體 Speedometer 總時間仍落在單次雜訊範圍內（618.3 ms），且對佔 `recalc_style` 27% 的 SVG 圖表（`React-Stockcharts-SVG` 9.30 ms + `Charts-observable-plot` 6.18 ms，幾乎 100% 獨立座標屬性）毫無幫助。
+- **不採納理由（與 Chrome / Blink 2017 年移除 Style Sharing Cache 相同）**：在第 2 段 4-way `MatchedPropertiesCache` 與第 3 段快速 matching 之上，`SharingCache` 的邊際收益僅約 3.3 ms/iter，卻需長期維護 ~650 行跨 `rule_index`／`sharing`／`lib` 的共享鍵、嚴格白名單與 `state_dependencies` 不變式（未來新增 `@container`、`@scope`、`@starting-style`、`:visited` 或任何 `adjust` 輸入都須同步維護）。因此依數據撤回本段，把第 5 段火力集中在全元素受益、無共享邊界維護稅的 Blink 路線通用最佳化。
 
 ---
 
@@ -219,8 +208,8 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 1. **第 1 段 — 清理自家浪費與高回報小項（A1、A2、A3、F1、F2）**：消除 `[Blocks; 5]` 4.5 KB 搬運與 `Recascade` 重拷、跨次重用 `StyleBloom`/`initial`/`candidates` 與 noop 早退、加入 `NameId` 雜湊表，並一併完成 `SelectorQuery` bloom 修正與 Canvas 2D 簡單顏色快速解析。
 2. **第 2 段 — `MatchedPropertiesCache` 修正（B1）**：將父樣式繼承識別納入雜湊並升級為多路快取，消除 thrashing。
 3. **第 3 段 — Matching 快速路徑（C1、C2、C3）**：免 `candidates` 複製排序改 stamp 去重、加入 `key_bits` / `subject_bloom` / `covered` 短路，視實測補 L1 bitset 與 `SiblingFilter`。
-4. **第 4 段 — Style Sharing Cache（D1）**：在 `Walk` 內加入 16 筆 LRU 共享快取與 `revalidation` 機制。
-5. **第 5 段 — `cascade_as` 暫存與收尾評估（E1、E2）**：改重用 `CascadeScratch`，依第 1–4 段後的最新取樣決定是否補靜態值預計算或第二階段 MPC，其餘留待「之後的可能」。
+4. **第 4 段 — Style Sharing Cache（已於 2026-12-04 實作實測後撤回）**：完整實作並兩輪 AC 實測，因淨收益（−3.3 ms/iter）不敵長期維護成本，依 Blink 路線撤回並留存數據於 `progress.md`。
+5. **第 5 段 — `cascade_as` 暫存與 Blink 路線通用最佳化（E1、E2 與實測剩餘熱點）**：依第 3 段與第 4 段 `--sample` 抓出的剩餘熱點，逐條評估 `CascadeScratch`、`MatchedPropertiesCache::matches`、DOM 快速旗標（`has_id`／`node_rare`）、SVG hints 與簡單選擇器快路徑，其餘留待「之後的可能」。
 
 ## 缺點
 
@@ -263,14 +252,14 @@ RFC 0059 在 2026-10-19 把 Speedometer 的 style 每個 iteration 從 151 ms �
 7. **2026-12-03（第 2 段 決定 3 選 B3a）**：快取寫入時機採 **B3a**（1st-hit 直接寫入並移除 `missed: FxHashSet<u64>`，對齊 Blink 與 Ladybird，同時將 `CacheEntry::blocks` 改為 `SmallVec<[CachedBlock; 4]>`、`CachedSource::Hints` 改持 `Arc<CssPropertyValueSet>`），不選維持 2nd-hit 門檻的 B3b，因為 4-way LRU 已能自然淘汰只出現一次的冷項目，1st-hit 讓重複 2 次以上的元件立刻命中並省掉額外過濾查表。
 8. **2026-12-03（第 3 段 決定 1 選 C1a）**：拿掉 `candidates` 複製排序後的去重與同規則合併採 **C1a**（直接掃桶、掃 class 前跳過重複 `class.lower`、建索引時標記 `multi_selector`，單 selector 規則命中即直出，僅命中的 `multi_selector` 規則進小型暫存合併最大 `specificity`），不選 Ladybird 式 `offered`/`rule_stamp: Vec<u32>` 的 C1b，因為 machopo 採多張獨立 `RuleIndex` 且每條 selector 只進單一最窄桶，C1a 省去大陣列隨機讀寫與 cache miss。
 9. **2026-12-03（第 3 段 決定 2 選 C2a）**：Bucket 快速拒絕與短路採 **C2a**（每元素單次預計算 key 與 64-bit `element_bloom`、`RuleIndex` 64-bit `key_bits`、每筆 `BucketEntry` 64-bit `subject_bloom` 與整條 `covered` 短路，涵蓋 `#id`/`.class`/`tag`/`*` 與單純 `::before`/`::after`/`::marker` 並於 debug build 交叉斷言），不選同時做 `subject_covered` 的 C2b（避免重寫 combinator 走訪或 fork `selectors`，留待本段 `--sample` 評估）。
-10. **2026-12-03（第 3 段 決定 3 選 C3a）**：`StyleBloom` 與 `SiblingFilter` 採 **C3a**（將 `StyleBloom` 改為 512-byte `bits: [u64; 64]` L1 bitset 鏡像搭配 4 KiB `counters`，`SiblingFilter` 留待本段 `--sample` 看 `prev_sibling_element` 佔比再決定），不選一併實作 `SiblingFilter` 的 C3b（避免為尚未證實是熱點的 `~` 規則增加手動維護 `ElementSelectorFlags` 邊界）也不選延後 L1 bitset 的 C3c（僅約 60 行且對所有祖先選擇器普遍有效）。
+10. **2026-12-03（第 3 段 決定 3 選 C3a）**：`StyleBloom` 與 `SiblingFilter` 採 **C3a**（將 `StyleBloom` 改為 512-byte `bits: [u64; 64]` L1 bitset 鏡像搭配 4 KiB `counters`，`SiblingFilter` 留待本段 `--sample` 看 `prev_sibling_element` 佔比再決定），不選一併實作 `SiblingFilter` 的 C3b（避免為尚未證實是熱點的 `~` 規則增加手動維護 `ElementSelectorFlags` 邊界）也不選延後 L1 bitset 的 C3c（僅約 60 行且對所有祖先選擇器普遍有效）。第 3 段後 AC `--sample` 確認 `prev_sibling_element` 為 `0.00 ms`、`has_local_name` 為 `0.00 ms`、`has_class` 為 `0.46 ms`，正式確認不做 `SiblingFilter`（C3b）與不為 `subject_covered`（C2b）fork `selectors`。
+11. **2026-12-04（第 4 段 實測後撤回 Style Sharing Cache）**：完整實作按深度分層 8 筆 LRU `SharingCache`（含 `RevalidationBuckets`、`required_attr_bloom`、`tests_id`、presentational hints、`assigned_slot`／`::slotted()` 與 `state_dependencies` 傳遞）並針對實測瓶頸再做零 `memmove` slot-indexed `DepthLru` 與 `may_animate`/`may_transition` 分離兩輪驗收後，在已有第 2 段 4-way MPC 與第 3 段快速 matching 的前提下，Speedometer 3.1 的 `recalc_style` 僅淨省 `3.30 ms/iter`（`61.05 → 57.75 ms`，整體總時間仍落入雜訊且對佔 27% 的 SVG 圖表零收益）。決定採納 Chrome / Blink（2017 年移除 Style Sharing Cache）的路線撤回本段，保留乾淨的 `crates/style`，將第 5 段重心轉向全元素受益的通用單執行緒最佳化。
 
 ## 待決定
 
 每段開始前只確認該段要決定的項目：
 
-1. **第 4 段（D1、D2）**：確認 `SharingCache` 的容量（16 筆）、`SharingKey` 欄位清單與 `revalidation` 規則分桶策略。
-2. **第 5 段（E1、E2、B2）**：待第 1–4 段完成重測後，依剩餘熱點決定 `cascade_as` 之外是否做靜態值預計算或兩階段 MPC（B2），以及是否補 `subject_covered` / `SiblingFilter`。
+1. **第 5 段（E1 與 Blink 路線剩餘熱點）**：依第 3 段後 `--sample` 剩餘熱點（`cascade_as` / `apply` / `ComputedStyle`、`CacheEntry::matches`、`Cx::node_rare` / `attribute_value_by_id`、SVG `hints::declarations`、通用 `matches_complex_selector_internal`），逐條決定實作範圍與設計。
 
 ## 之後的可能
 
