@@ -293,7 +293,7 @@
   - 拿屬性的名稱時 front 查到的編號交給操作（`dom_api` 的 `AttributeName::Lowercase`），操作不再照文字查：沒有編號時改走照文字的路結果一樣（照文字也找不到）。靠身分認到的次數有計數（`dom_js::names_by_identity_for_testing`），這一項沒有。現在靠 `bench.py calls` 的 `getAttribute`。
   - DOM 的 `createElement` 用 front 預測時查到的名稱編號直接建元素（`dom_api` 的 `document::create_element`，HTML 文件裡小寫、沒有 `-` 的名稱）：不用時照樣轉小寫、intern（連 HTML 的命名空間字串一起查），結果一樣。預測本身由 `dom_js` 的 `wrappers_wasted` 計數守著（`wrappers::create_element_foresees_its_wrapper`），省掉的 intern 沒有計數。現在靠 `bench.py calls` 的 `createElement`（2026-11-04：2231 條指令，不用時約多 300）。要數：`names::intern` 查表的次數。
   - style 走訪帶下來的狀態（`style`）：`dom` 的 `forget_removed` 只看這次走訪遇到的被移除的根、`rendered` 和 `moved` 跟著走訪往下帶、不為每個元素往上走祖先。要數：每次 recalc 檢查的 `removed` 項數、往上走祖先的步數。
-  - cascade 的浪費（`computed_style`、`style_resolver`）：initial style 只建一次（`thread_local`）、CSS-wide keyword 不 clone 整個 style、cascade 只走有勝出宣告的 longhand（`Declared`：改成走全部的 longhand 結果一樣，只是每個元素多跑三趟兩百多格；2026-10-21 量到 blink-perf 的 `CustomProperties*Inheritance` 差 10% 左右）。要數：`ComputedStyle::initial()` 建了幾次、整個 style 被 clone 幾次。
+  - cascade 的浪費（`computed_style`、`style_resolver`）：initial style 只建一次（`StyleEngine::initial`）、CSS-wide keyword 不 clone 整個 style。要數：`ComputedStyle::initial()` 建了幾次、整個 style 被 clone 幾次。
   - 文字（`text` 的 `fonts.rs`、`layout` 的 `text.rs`）：選字型記住的第一個字型（`first_font`）、`TextSource::clusters` 從上一次的位置往後找。要數：完整的字型 query、退回二分搜尋的次數。
 - **DOM 的 binding 不讓結果經過記下再讀回**（`dom_js` 的 `front.rs`、`dom` 的 `DomString`）：已經是 V8 的結果（wrapper、快取裡的字串、不用配置的值）在操作裡就寫進 return value，只把要配置的記下；`DomString` 的旗標是一整格，不是 `bool`。改回全部記下、`finish` 一次讀出整個結果，或改回 `bool`，值一樣，只是分段寫、整格讀的 store forwarding 衝突回來（`firstChild` 每次呼叫 0.24 → 1.6，`getAttribute` 4.5 → 6.3）。現在靠 `bench.py calls` 的方括號和審查；要守的話在 CI 上跑 `bench.py calls` 比門檻（只在有那個事件的 CPU 上）。同一類的 `[NewObject]` 先建 wrapper（不經過 root 和第二次操作）、字串結果先查快取（`peek`，不 clone `DomString`）、名稱表記住元素的 `nodeName`（`names::node_name`，拿掉時 `intern` 照樣找到同一個，只是每次重組、轉大寫、查表）拿掉時結果也一樣，只是多做事：要數 root 的建立次數（`createElement` 應該是 0）和重組 `nodeName` 的次數。字串結果借出、不 clone 有測試（`dom_api` 的參照數）。
 - **DOM 的 binding 檢查型別和找 interface 不走表、少做的配置**（`dom_api` 的 `declare::ACCEPTED`、`NODE_INTERFACES`，`dom` 的 `names::TEMPLATE`，`dom_js` 的 和 `create_element_named`、V8 的 front 的 `has_args`、`ret_new_node` 的 `#[inline]`）：interface 接受哪些節點種類、節點的 wrapper 是哪個 interface 在編譯時算好（兩張表和逐一走 interface、parent 的定義一樣有測試），建元素時「是不是 template」比名稱的編號，一次呼叫的 callback 存在一格裡、不是每次建再丟掉的 `Vec`，幾個熱的小函式標了 inline。改回逐一走、比字串、用 `Vec`、拿掉 inline 時結果都一樣，只是變慢：第 2 段一路加上去時 `appendChild` 從 1111 個指令到 1269、`createElement` 從 2285 到 2377、`addEventListener` 多 145，改了之後是 1074、2312、926。現在靠 `bench.py calls` 和審查；要守的話在 CI 上跑 `bench.py calls` 比門檻。
@@ -420,7 +420,7 @@
 **只會變慢或多用記憶體（拿掉的是效能或記憶體的捷徑，結果一樣）**
 
 - `layout` 的表格的 `colspan` 不夾到 1000（`table::span`）：沒有 cell 開始的欄被併掉、沒有自己的 spacing，排版一樣，只是多算幾千個空的欄；照 HTML 和 Blink 的上限留著（`rowspan` 的 0 有測試）。
-- DOM 的 style 把 author 的 rule 排在 UA 的之後（`style` 的 `Walk::cascade` 的 `first`）：UA 和 author 是不同的 origin，cascade 先比 origin，同一個 origin 裡的順序才看這個數，拿掉時結果一樣。
+- DOM 的 style 把 author 的 rule 排在 UA 的之後（`style` 的 `Walk::collect_rule_blocks` 的 `first`）：UA 和 author 是不同的 origin，cascade 先比 origin，同一個 origin 裡的順序才看這個數，拿掉時結果一樣。
 - DOM 的 presentational hints 的 digest（`style` 的 `hints::digest`）都給同一個數：它只是 matched properties cache 的 hash，cache 找到的那一項再照值比 hint 的 declaration（`MatchedPropertiesCache::matches`），所以只會多碰撞、變慢，結果一樣。
 - DOM 的 style 的 invalidation set 把 part（`::part()`，DOM 還沒有）和其他跨 tree scope 的 combinator 當成 set 說不出的（`style` 的 `FeatureSets::add_selector` 的 `plain`）：`:host()`、`::slotted()` 的 combinator 是 pseudo-element 的，本來就算一般的（有測試守著重算的元素），剩下的 combinator DOM 的 selector 都沒有，拿掉這個條件結果一樣；有 `::part()` 時要有測試守住。
 - DOM 的 `setHTMLUnsafe` 不走 fragment 的 fast path（`html` 的 `parse_fragment_with`）：走也一樣，fast path 只認得一組固定的標籤、沒有 `template`，碰到 `<template shadowrootmode>` 就交回 tree builder；略過它只是少試一次。fast path 之後認得 `template` 時，這條會變成真的要守的。
@@ -530,7 +530,6 @@
 - `style_resolver::shorthand_longhands` 回傳的 longhand 順序（`shorthand_value` 把它們設進宣告清單，序列化照 property 自己的順序讀，呼叫的一方也只是逐個取值，所以順序外面看不出來）。
 - `css` 的 `cursor` 的游標座標要兩個數字：第二個不是數字時當成 0 也一樣無效（cssparser 的 `expect_number` 失敗時照樣吃掉那個 token，後面的逗號或關鍵字已經不在原處，整條宣告無效）。
 - `css` 的 `parse_selector_list` 在 `SelectorList::parse` 之後的 `expect_exhausted`（`SelectorList::parse` 照逗號切開的每一段都要解析完，後面不會剩下 token；`querySelector`（`style` 的 `query`）和 `selectorText` 的 setter 都經過它，照樣留著，不依賴 `selectors` 的這個細節）。
-- `computed_style` 的 `ComputedStyle::inherit` 不複製父元素的自訂 property（`style_resolver` 的 cascade 一定用 `compute_custom_properties` 重新設定每個元素的；`inherit` 照樣複製，它的意思是「繼承的 property」）。
 - shadow root 的 stylesheet 變了時不為了規則走進 shadow tree（`dom` 標記 shadow root 的 sheet 時也標記了 host 的祖先，host 本來就往下走；照樣留著，別的原因重收的 scope 也要走到）。
 - 整棵子樹的後代 invalidation set 不強制重算整棵子樹（`any` 的 set 照樣帶下去，每個元素都重算）、debug build 的交叉檢查只為了檢查才走到的元素不套用 set 的那個條件（只在 `descend` 漏算 `below` 時才有差）。
 - matched properties cache 拿到別的位置的 entry（hash 已經含位置，只有 hash 碰撞時有作用）、menu list 的內層元素進快取（UA 的規則用了 `text-overflow: inherit`，這種 style 本來就不存；排除照樣留著當保險）。

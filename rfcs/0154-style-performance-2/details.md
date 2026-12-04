@@ -63,11 +63,11 @@
 
 | 技術 | Ladybird 實作 | Chromium / Blink | Firefox / Stylo | machopo 現況 | 本 RFC 處置 |
 | --- | --- | --- | --- | --- | --- |
-| **Bucket 快速過濾與短路** | `pipeline/matching.rs` + `rules.rs`：64-bit `Buckets::key_bits()`、entry 內嵌 64-bit `subject_bloom`、`covered` / `subject_covered` 跳過 selector 評估、per-pass `stamp` 去重不排序 | `ElementRuleCollector` 掃 bucket 不排序候選（命中後再排） | `SelectorMap` + `Rule` fast path | 複製進 `candidates` + `sort_unstable` + `dedup`，全部走 `selectors::matching` | **第 3 段採用**（免排序改 stamp + `key_bits` + `subject_bloom` + `covered`） |
-| **祖先／兄弟 Bloom** | `pipeline/bloom.rs`：counting array 旁加 512-byte L1 `bits: [u64; 64]` 鏡像、12-byte 內嵌 `AncestorHashes`、256-bit `SiblingFilter` | `SelectorFilter`（8 KB counting array） | `StyleBloom`（`selectors::bloom::BloomFilter`，8 KB） | 每次 `recalc_style` 新建 `StyleBloom`（8 KB）、每次 `push` 重查字串算 hash | **第 1 段重用 + `NameId` 雜湊表；第 3 段評估 L1 bitset 與 `SiblingFilter`** |
-| **Style Sharing Cache** | `pipeline/sharing.rs`：每執行緒 16 筆 LRU、歸納式 `parent sharing_identity` + `revalidation` 規則清單，連 pseudo-element 共用 | 已移除（靠 MPC + `DataRef`） | Style Sharing Cache（LRU + revalidation） | 無 | **第 4 段採用** |
-| **Matched Properties / Declarations Cache** | `pipeline/matched_declarations.rs`：5-way cache-line bucket、無鎖跨執行緒跨 pass、兩階段（matched rule IDs → cascade winners）、key 含父繼承群組指標 | `MatchedPropertiesCache`（多路、full + partial hit） | Rule Tree + 繼承群組共用 | 單槽 `FxHashMap<u64, CacheEntry>`，hash **不含 parent**，易 thrashing | **第 2 段修補並改多路；第 5 段視命中率評估兩階段** |
-| **Cascade / ComputedStyle** | `pipeline/cascade.rs` + `compute.rs` + `drive.rs`：>16 block 不排序寫 `MaybeUninit`、靜態值預計算、CoW `StyleGroups` + `GroupCache` | `CascadeMap` 固定陣列 + `DataRef` 全分組 | `StyleBuilder` + 25 組 `Arc` style struct | `[Blocks; 5]` 按值回傳 4.5 KB、`Recascade` 重拷、stack 清零 `winners`、5 組共用的 `ComputedStyle` | **第 1 段拿掉 `[Blocks; 5]` 搬運；第 5 段改重用 `CascadeScratch`；全分組放「之後的可能」** |
+| **Bucket 快速過濾與短路** | `pipeline/matching.rs` + `rules.rs`：64-bit `Buckets::key_bits()`、entry 內嵌 64-bit `subject_bloom`、`covered` / `subject_covered` 跳過 selector 評估、per-pass `stamp` 去重不排序 | `ElementRuleCollector` 掃 bucket 不排序候選（命中後再排）＋`EasySelectorChecker` 平面快路徑 | `SelectorMap` + `Rule` fast path | 複製進 `candidates` + `sort_unstable` + `dedup`，全部走 `selectors::matching` | **第 3、5 段採用**（直接掃桶免排序＋`multi_selector` 命中合併＋`key_bits`＋含頂層屬性的 64-bit `subject_bloom`＋`covered`＋平面 `EasySelector`；實測不為 `subject_covered` fork `selectors`） |
+| **祖先／兄弟 Bloom** | `pipeline/bloom.rs`：counting array 旁加 512-byte L1 `bits: [u64; 64]` 鏡像、12-byte 內嵌 `AncestorHashes`、256-bit `SiblingFilter` | `SelectorFilter`（8 KB counting array） | `StyleBloom`（`selectors::bloom::BloomFilter`，8 KB） | 每次 `recalc_style` 新建 `StyleBloom`（8 KB）、每次 `push` 重查字串算 hash | **第 1、3 段採用**（跨次重用＋`NameId` 雜湊表＋512-byte L1 bitset 鏡像；實測 `prev_sibling_element` 為 `0.00 ms`，不做 `SiblingFilter`） |
+| **Style Sharing Cache** | `pipeline/sharing.rs`：每執行緒 16 筆 LRU、歸納式 `parent sharing_identity` + `revalidation` 規則清單，連 pseudo-element 共用 | 已移除（靠 MPC + `DataRef`） | Style Sharing Cache（LRU + revalidation） | 無 | **第 4 段實測後撤回**（兩輪 AC 實測淨省 3.30 ms/iter 不敵 ~650 行維護成本，改走 Blink 路線） |
+| **Matched Properties / Declarations Cache** | `pipeline/matched_declarations.rs`：5-way cache-line bucket、無鎖跨執行緒跨 pass、兩階段（matched rule IDs → cascade winners）、key 含父繼承群組指標 | `MatchedPropertiesCache`（多路、full + partial hit） | Rule Tree + 繼承群組共用 | 單槽 `FxHashMap<u64, CacheEntry>`，hash **不含 parent**，易 thrashing | **第 2、5 段採用**（`1024 × 4` 四路組相聯 LRU＋1st-hit＋`hash_inherited_summary`＋16-byte 6 變體 `CachedBlock`＋走訪層級 `sync_environment`；不做兩階段） |
+| **Cascade / ComputedStyle** | `pipeline/cascade.rs` + `compute.rs` + `drive.rs`：>16 block 不排序寫 `MaybeUninit`、靜態值預計算、CoW `StyleGroups` + `GroupCache` | `CascadeMap` 固定陣列 + `DataRef` 全分組 | `StyleBuilder` + 25 組 `Arc` style struct | `[Blocks; 5]` 按值回傳 4.5 KB、`Recascade` 重拷、stack 清零 `winners`、5 組共用的 `ComputedStyle` | **第 1、5 段採用**（消除 `[Blocks; 5]` 搬運＋改以 32-byte `Declared` 位元圖直接套用、移除 4 KiB `winners` 陣列；全分組放「之後的可能」） |
 | **規則級增量重比對** | `pipeline/invalidation.rs` + `traversal.rs`：每個元素存 `MatchList`，變更時只重測受影響的 `Reasons` entry，搭配 `flipped_reasons_lose` 早停 | Invalidation Set（重比對整個元素） | Invalidation（重比對整個元素） | Invalidation Set（0.3 ms） | **放「之後的可能」**（68% 為新建大批次，先量小呼叫 `old.is_some()` 比例再決定） |
 | **SoA DOM 投影 + 多執行緒** | `pipeline/projection.rs`（64 列 chunk CoW SoA + 64-bit 子樹 Bloom）+ `rayon` 4 階段平行化（traversal ≥ 64 元素、invalidation、rule_changes、install） | 單執行緒直接讀 Oilpan DOM | `rayon` work-stealing 平行走訪（直接讀 Gecko DOM） | 單執行緒直接讀 `elise` GC DOM | **放「之後的可能」**（單執行緒先把差距吃掉 70%–85%，避免雙份 DOM 投影代價） |
 | **Canvas 2D 簡單顏色解析** | `libweb_rust/src/lib.rs` 的 `parse_simple_color_ascii` / `utf16` | `CSSParser::ParseColor` 內建 fast path（`CSSParserFastPaths::ParseColor`） | 同 Blink 概念的 fast path | 一律開 `cssparser::Parser`（4.3 ms） | **第 1 段採用** |
@@ -90,18 +90,18 @@
 - **為何暫緩**：
   - StyleBench 大量測試在數千節點樹上反覆切換單一 class／attribute，因此 `Reasons` 效益極高。
   - 在 machopo 目前的 Speedometer 實測中，68% 的 style 時間在新建子樹或整頁切換的大批次（`old == None`，無既有 `MatchList` 可沿用），invalidation 本身僅 0.3 ms；且保存每元素的 `MatchList` 會增加常駐記憶體與規則變更時的維護複雜度。
-  - 適合在第 1–4 段做完後，針對 NewsSite-Next/Nuxt（各 147 次小呼叫）與 Perf-Dashboard（130 次小呼叫）實測 `old.is_some()` 佔比與翻盤率，確認仍有可觀收益時再立項。
+  - 留待後續針對 NewsSite-Next/Nuxt（各 147 次小呼叫）與 Perf-Dashboard（130 次小呼叫）實測 `old.is_some()` 佔比與翻盤率，確認仍有可觀收益時再立項。
 
 ### 2. SoA DOM 投影 + `rayon` 多執行緒平行化
 
 - **原理**：DOM mutation 時同步寫入平鋪的 CoW SoA 欄位（`Projection`），使 style 期間不碰 GC 物件且天然 `Send + Sync`，再以 `rayon` 對走訪（≥ 64 元素）、invalidation、rule 變更與安裝平行化。
 - **為何暫緩**：
   - machopo 的 DOM 節點位於 `elise` GC heap（`NodeRef<'gc>` 非 `Send + Sync`），要平行化必須額外維護一份同步的 SoA 投影（或在 recalc 前拷貝 snapshot），直接增加 DOM 寫入成本（可能拖慢 jQuery 與 ES6-Webpack）與記憶體峰值。
-  - 第 1–4 段單執行緒預估可把 `recalc_style` 從 85 ms 壓到 ~38–48 ms，屆時單次大批次僅剩 ~0.6–1.4 ms，再上多執行緒的絕對省時只剩個位數到十幾 ms，應等單執行緒潛力用盡後再評估。
+  - 本份單執行緒優化已將 `recalc_style` 由 ~85.1 ms 壓降至 55.4 ms/iter，留待後續若目標推進至超大 DOM 樹多核吞吐量（如 StyleBench）再評估。
 
 ### 3. `ComputedStyle` 全部分組（RFC 0059 5c）
 
-- 目前 `ComputedStyle` 已有 5 個共用群組（`rare`、`rare_inherited`、`font`、`backgrounds`、`svg`），全部分組需修改 `layout`、`paint`、`style` 約 640 處讀寫點；本次 `cascade_as` + `ComputedStyle` 建構合計 12.4 ms，等 Style Sharing Cache 與 MPC 修補先吸收掉大多數重複元素的 cascade 後，再依剩餘的複製耗時決定是否重啟。
+- 目前 `ComputedStyle` 已有 5 個共用群組（`rare`、`rare_inherited`、`font`、`backgrounds`、`svg`），全部分組需修改 `layout`、`paint`、`style` 約 640 處讀寫點；本份透過直接套用 `cascade_as` 與 4-way MPC 已將 `cascade_as`/`apply`/`adjust` 壓至 6.58 ms/iter，留待未來它再度成為最大瓶頸時再決定是否重啟。
 
 ## 參考資料
 
