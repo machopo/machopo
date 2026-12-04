@@ -53,7 +53,6 @@ pub use wasi::{
 
 use handles::Tables;
 
-/// A thread's DOM and its stores' handles.
 /// The wasm engine's own in the frames' records: nothing (a guest's store
 /// is its script's, not its frame's). A wasm document has no child frames:
 /// each frame here is a local root.
@@ -62,6 +61,9 @@ pub struct WasmFrames;
 impl dom_api::FrameEngine for WasmFrames {
     type Frame = ();
     type Root = ();
+    /// A guest's document is given by its host: none is made for a
+    /// window a link would open.
+    const OPENS_WINDOWS: bool = false;
 }
 
 /// The wasm engine's records of its frames.

@@ -48,7 +48,8 @@ pub fn children(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
 
 /// `frame` and the frames that go with it (what `Cx::detach_frame` would
 /// take out, `frame` first): those below it, of this process or not, but
-/// not what is below a remote one, which is another local root's.
+/// not a frame of this process below a remote one, which is another local
+/// root.
 pub fn with_below(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
     let Some(frame) = cx.frame(frame.0) else {
         return Vec::new();
@@ -57,9 +58,12 @@ pub fn with_below(cx: &Cx<'_, '_>, frame: FrameId) -> Vec<FrameId> {
     let mut next = 0;
     while let Some(&at) = frames.get(next) {
         next = next.saturating_add(1);
-        if !cx.frame_is_remote(at) {
-            frames.extend(cx.frame_children(at));
-        }
+        let remote = cx.frame_is_remote(at);
+        frames.extend(
+            cx.frame_children(at)
+                .into_iter()
+                .filter(|&child| !remote || cx.frame_is_remote(child)),
+        );
     }
     frames
         .into_iter()
@@ -288,6 +292,13 @@ mod tests {
             let child = id(child_frame);
             let (proxy_window, proxy) = remote(2, RemoteWindowParent::Owner(iframe(cx, body)));
             let (_, nested) = remote(3, RemoteWindowParent::Owner(iframe(cx, child_body)));
+            let (_, deeper) = remote(
+                4,
+                RemoteWindowParent::Remote {
+                    parent: proxy_window,
+                    previous: None,
+                },
+            );
             let other_frame = cx.create_frame(None);
             shown(cx, other_frame);
             cx.set_frame_remote_parent(other_frame, proxy_window, None);
@@ -304,8 +315,9 @@ mod tests {
 
             let mut below = with_below(cx, root);
             below.sort_unstable();
-            assert_eq!(below, [root, child, proxy, nested]);
-            assert_eq!(with_below(cx, proxy), [proxy]);
+            assert_eq!(below, [root, child, proxy, nested, deeper]);
+            // The local root below the proxy isn't its to take.
+            assert_eq!(with_below(cx, proxy), [proxy, deeper]);
 
             assert_eq!(local_root(cx, root), Some(root));
             assert_eq!(local_root(cx, child), Some(root));

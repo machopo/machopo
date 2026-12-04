@@ -15,10 +15,11 @@
 | 3b. 表搬到 `dom_api`，engine 的部分是型別參數（第 21 條） | 完成 | 2026-12-03 |
 | 3c-1. 沒有 V8 的操作搬到 `dom_api`，`ScriptHost` 給表（第 23、25 條） | 完成 | 2026-12-04 |
 | 3c-2. frame 走了的收尾、遠端 frame；realm 收尾和 proxy 交接的 hook | 完成 | 2026-12-04 |
-| 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 做完，等審核 | |
-| 4a. 只讀寫表和 `dom` 的 `ScriptEngine` 方法：拿掉預設值，邏輯推進 `dom_api`，`dom_wasm` 補上 | 做完，等審核 | |
-| 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 做完，等審核 | |
-| 4c. local root 的建立、銷毀、換成遠端；收尾 | 做完 | |
+| 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 完成 | 2026-12-04 |
+| 4a. 只讀寫表和 `dom` 的 `ScriptEngine` 方法：拿掉預設值，邏輯推進 `dom_api`，`dom_wasm` 補上 | 完成 | 2026-12-04 |
+| 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 完成 | 2026-12-04 |
+| 4c. local root 的建立、銷毀、換成遠端 | 完成 | 2026-12-04 |
+| 5. 整份審核之後的修正和收尾 | 進行中 | |
 
 ## 驗收
 
@@ -513,3 +514,22 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 **Mutation test**：`mutations-stage4c.toml` 27 條，全抓到。第一輪 28 條漏 5 條：1 條是多餘的程式（`destroy_local_root` 逐份丟文件的迴圈：拆掉 root 的 frame 時底下每個 frame 的文件就一起丟了，V8 搬之前就有這個重複；刪掉，那一條從清單拿掉），4 條補測試（proxy 的 origin；V8 換成遠端時交還 layout：`dom_js` 的 `remote_frame` 那個 main frame 換來換去的測試加 layout；V8 銷毀時丟掉沒被取走的測試結果：`window_open::a_local_root_destroyed_takes_its_harness_results_with_it`；wasm 銷毀時交還 layout：`engine::a_local_root_destroyed_hands_its_layout_back`，`dom_wasm` 為此多 `gfx`、`computed_style` 兩個 dev-dependency）。
 
 **跑過的**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項、`cargo test --workspace --no-fail-fast`（60 個 binary，沒有失敗）。`bench.py calls` 沒有量：這一段的操作只在 local root 增刪時跑。
+
+### 5. 整份審核之後的修正（2026-12-04，Linux x86_64）
+
+4c 之後把整個 branch 對照 `main` 審了一次（一份獨立的審核加上自己核對）。
+
+**修掉的**：
+
+- **wasm 文件開新 window 會 panic**（3c-3 引入）：拿掉 `ScriptHost::open_window` 之後每個 engine 都走共用的 `open_window`，它先問 Browser、Browser 說開了才向 engine 要 realm，wasm 不建 realm，那裡是 `expect`。3c-3 那一節寫的「wasm 沒有 host 可以問」是錯的：wasm 的 local root 有 client。現在 `FrameEngine` 多一個必填的常數 `OPENS_WINDOWS`（V8 `true`、wasm `false`），`false` 的 engine 不問 Browser 直接擋掉，和搬之前 wasm 的行為一樣。測試：`dom_wasm` 的 `engine::a_link_to_a_new_window_opens_none`（用滑鼠點一個 `target` 沒有 window 叫那個名字的連結）。
+- **proxy 底下的 proxy 的記錄變孤兒**（2b 引入）：`dom` 拆 frame 時連遠端 frame 底下的遠端 frame 一起拆，但 `frame_tree::with_below` 遇到遠端 frame 就不往下，iframe 被拿掉那條路也只清 iframe 自己那個 proxy 的記錄。兩處都改成照 `dom` 拆掉的清單。測試：`dom_api` 的 `frame_ops::a_removed_iframes_proxy_takes_those_below_it`、`a_local_root_comes_with_its_frame_and_goes_with_all_below_it`（加一個巢狀的 proxy）、`frame_tree` 的單元測試。
+
+**Mutation test**：`mutations-review.toml` 6 條，全抓到。
+
+**還沒處理的**（依序）：
+
+1. local root 第一份文件 commit 時的樹操作（取代 proxy、掛到遠端 parent 底下、opener、名字、把指向 proxy 的 opener 改指過來）還只在 `dom_js` 的 `create_window_reusing`；wasm 的 `create_window` 沒有，所以 4a 記下的 `replaces` 和遠端 parent 在 wasm 沒有作用，RFC 的目標 3 沒達成，4b 那一節和 `crates/dom_wasm/README.md` 寫的「知道它的 parent 是誰」不成立。
+2. V8 的四處先後和 `main` 不同、各段都沒記（3c-2 的對照表比的是上一段不是 `main`）：子 frame 走掉時告訴 Browser `frame_detached` 提到最前面、layout 的子 view 晚拿掉；`swap_local_to_remote` 建遠端 window 移到收尾之後、提早返回的條件從 parent 沒 token 變成 frame 沒 DevTools token。
+3. 清潔度：local root 導覽時 `dom_js` 自己拆 frame 不走 `frames_gone`；`dom_js` 裡和 `retarget_openers` 重複的迴圈；到不了的 `None` 分支；`local_root_gone` 沒人用的參數；`FrontHost` 沒轉的 hook；第 25 條說階段 4 要看的載入那一批沒看。
+4. 文件：`docs/architecture.md` 沒跟上；`crates/dom_api/README.md`、`crates/dom_js/README.md`、`crates/dom_wasm/README.md`、`docs/test-gaps.md` 各有過時的地方；幾處過時的註解。
+5. 早期的 mutation 清單（1a、1b、2b、3a、3b、3c-2）共 94 條的原文已不在程式裡。

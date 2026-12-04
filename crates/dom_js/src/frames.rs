@@ -19,6 +19,7 @@ pub(crate) struct V8Frames;
 impl dom_api::FrameEngine for V8Frames {
     type Frame = Realm;
     type Root = RootRealms;
+    const OPENS_WINDOWS: bool = true;
 }
 
 /// A frame's realm (Blink's `LocalWindowProxy`).

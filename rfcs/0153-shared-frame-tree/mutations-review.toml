@@ -1,0 +1,46 @@
+# After the whole RFC's review (an engine that opens no window; the proxies below a proxy that goes):
+# `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-review.toml`, under a memory limit
+# (see `progress.md`).
+test = ["cargo", "test", "-q", "-p", "dom_api", "-p", "dom_js", "-p", "dom_wasm"]
+timeout = 1800
+
+[[mutant]]
+name = "an engine that opens no window asks its host for one"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    if !<H::Engine as crate::FrameEngine>::OPENS_WINDOWS {'''
+to = '''    if false {'''
+
+[[mutant]]
+name = "the wasm engine says it opens windows"
+file = "crates/dom_wasm/src/lib.rs"
+from = '''    const OPENS_WINDOWS: bool = false;'''
+to = '''    const OPENS_WINDOWS: bool = true;'''
+
+[[mutant]]
+name = "what goes with a frame leaves out the proxies below a proxy"
+file = "crates/dom_api/src/frame_tree.rs"
+from = '''                .filter(|&child| !remote || cx.frame_is_remote(child)),'''
+to = '''                .filter(|_| !remote),'''
+
+[[mutant]]
+name = "what goes with a frame takes the local roots below a proxy"
+file = "crates/dom_api/src/frame_tree.rs"
+from = '''                .filter(|&child| !remote || cx.frame_is_remote(child)),'''
+to = '''                .filter(|_| true),'''
+
+[[mutant]]
+name = "a removed iframe's proxy leaves those below it their records"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        for &frame in gone {'''
+to = '''        for &frame in gone.iter().take(1) {'''
+
+[[mutant]]
+name = "a removed iframe's proxy is told with none below it"
+file = "crates/dom_api/src/frame.rs"
+from = '''                let gone: Vec<FrameId> = cx.detach_frame(frame).into_iter().map(FrameId).collect();'''
+to = '''                let gone: Vec<FrameId> = cx
+                    .detach_frame(frame)
+                    .into_iter()
+                    .map(FrameId)
+                    .take(1)
+                    .collect();'''

@@ -352,16 +352,16 @@ fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
                 let owner = owner.get(cx.gc);
                 let frame = cx.frame_of_window(cx.remote_window(owner)?.into())?;
                 let of = FrameId(cx.frame_id(cx.frame_parent(frame)?));
-                let gone = FrameId(cx.frame_id(frame));
                 let token = cx
                     .frame_token(frame)
                     .map(|token| crate::FrameToken::Remote(crate::RemoteFrameToken(token)));
-                cx.detach_frame(frame);
+                // With the proxies below it.
+                let gone: Vec<FrameId> = cx.detach_frame(frame).into_iter().map(FrameId).collect();
                 Some((cx.root(cx.document_of(owner)), of, gone, token))
             });
             if let Some((parent, of, gone, token)) = gone {
                 host.with_frames(|frames, dom| {
-                    frames.discard_remote_child(dom, of, gone, token);
+                    frames.discard_remote_child(dom, of, &gone, token);
                 });
                 check_parent_completed(host, &parent);
             }

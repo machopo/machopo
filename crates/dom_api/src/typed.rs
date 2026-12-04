@@ -9803,6 +9803,7 @@ mod tests {
     impl crate::FrameEngine for NoFrames {
         type Frame = ();
         type Root = ();
+        const OPENS_WINDOWS: bool = false;
     }
 
     impl super::ScriptFront for OneNode {

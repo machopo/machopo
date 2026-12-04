@@ -673,17 +673,21 @@ fn iframe_name<'gc>(cx: &dom::Cx<'_, 'gc>, owner: elise::Gc<'gc, dom::Node>) -> 
 /// at once, its initial `about:blank` (which the caller fills) of
 /// `opener`'s origin (opaque if `opener`'s propagated sandbox says so), its
 /// opener `opener`'s window, and the loader its host registered for it its
-/// document's. Blocked where no host is to ask.
+/// document's. Blocked where no host is to ask, and for an engine that
+/// opens none (`FrameEngine::OPENS_WINDOWS`), whose host isn't asked.
 ///
 /// # Panics
 ///
 /// If the host opened it here and the engine makes no local root's realm:
-/// an engine whose frames have such a host does.
+/// one that opens windows does.
 pub fn open_window<H: ScriptHost>(
     host: &mut H,
     opener: &NodeRoot,
     asked: &crate::WindowOpen<'_>,
 ) -> crate::OpenedWindow {
+    if !<H::Engine as crate::FrameEngine>::OPENS_WINDOWS {
+        return crate::OpenedWindow::Blocked;
+    }
     let made = host.with_frames(|frames, dom| {
         let opener_id = dom.read(|cx| cx.node_id(opener.get(cx.gc)));
         let frame = frames.of_document(dom, opener_id)?.id;
@@ -728,7 +732,7 @@ pub fn open_window<H: ScriptHost>(
     });
     let root_realms = host
         .new_root_realms()
-        .expect("an engine whose frames have a host makes a local root's realm");
+        .expect("an engine that opens windows makes a local root's realm");
     host.with_frames(|frames, _| {
         frames.create_local_root(root, root_realms);
         if let Some(data) = frames.local_root_data_mut(root) {
@@ -743,7 +747,7 @@ pub fn open_window<H: ScriptHost>(
     });
     let (realm, document) = host
         .create_window_realm(cross_origin_isolated, None)
-        .expect("an engine whose frames have a host makes a local root's realm");
+        .expect("an engine that opens windows makes a local root's realm");
     // Sandboxed as its opener's document is, if that lets its windows be
     // (the browser works out the same).
     let (sandbox, opener_has_domain) = host.with_frames(|_, dom| {
@@ -1009,18 +1013,23 @@ impl<E: FrameEngine> Frames<E> {
         }
     }
 
-    /// Remote frame `frame`, of an `<iframe>` in `parent`'s document, went with
-    /// its iframe (the DOM took it out of its tree): its proxy's record goes,
-    /// and the browser hears through `parent`'s local root's client
-    /// (`FrameClient::frame_detached(FrameToken::Remote(..))`).
+    /// A remote frame of an `<iframe>` in `parent`'s document went with
+    /// its iframe, and the proxies below it (`gone`, what the DOM took out
+    /// of its tree, the iframe's first): their records go, and the
+    /// browser hears of the iframe's, `token`, through `parent`'s local
+    /// root's client (`FrameClient::frame_detached(FrameToken::Remote(..))`).
     pub fn discard_remote_child(
         &mut self,
         dom: &Dom,
         parent: FrameId,
-        frame: FrameId,
+        gone: &[FrameId],
         token: Option<FrameToken>,
     ) {
-        if self.remove_remote_id(frame).is_none() {
+        let mut any = false;
+        for &frame in gone {
+            any |= self.remove_remote_id(frame).is_some();
+        }
+        if !any {
             return;
         }
         if let Some(local_root) = self.local_root_of(dom, parent)

@@ -21,6 +21,10 @@ pub trait FrameEngine {
     type Frame;
     /// With a local root.
     type Root;
+    /// Whether a document of this engine can open a window here (it makes
+    /// the realm of a local root asked for at once): the browser isn't
+    /// asked for one where it can't.
+    const OPENS_WINDOWS: bool;
 }
 
 /// Local-root / widget-level state (Blink's `WebFrameWidgetImpl` + local root

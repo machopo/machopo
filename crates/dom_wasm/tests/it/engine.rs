@@ -1182,8 +1182,9 @@ fn a_main_frame_gone_to_another_process_leaves_its_proxy() {
     );
 }
 
-/// A frame's layout that lays nothing out.
-struct NoLayout;
+/// A frame's layout that lays nothing out: the pointer is over the one
+/// node it is given, if any.
+struct NoLayout(Option<dom::NodeId>);
 
 impl dom_api::FrameLayout for NoLayout {
     fn shows(&mut self, _: dom::NodeId) -> bool {
@@ -1215,7 +1216,7 @@ impl dom_api::FrameLayout for NoLayout {
         None
     }
     fn element_at(&mut self, _: gfx::PointF) -> Option<dom::NodeId> {
-        None
+        self.0
     }
     fn elements_at(&mut self, _: gfx::PointF) -> Vec<dom::NodeId> {
         Vec::new()
@@ -1232,6 +1233,73 @@ fn a_local_root_destroyed_hands_its_layout_back() {
     engine
         .local_root(root)
         .unwrap()
-        .set_layout(Box::new(NoLayout));
+        .set_layout(Box::new(NoLayout(None)));
     assert!(engine.destroy_local_root(root).is_some());
+}
+
+/// A `FrameClient` that counts the windows it was asked to open.
+struct Asked(Rc<RefCell<u32>>);
+
+impl dom_api::FrameClient for Asked {
+    fn title_changed(&mut self, _: &str) {}
+    fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+    fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: dom::NodeId) {}
+    fn frame_detached(&mut self, _: dom_api::FrameToken) {}
+    fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+        None
+    }
+    fn navigate_child(
+        &mut self,
+        _: &dom_api::ChildNavigationAsked<'_>,
+        _: &dom::Dom,
+    ) -> Option<u64> {
+        None
+    }
+    fn create_new_window(&mut self, _: &dom_api::NewWindowAsked<'_>) -> dom_api::NewWindow {
+        *self.0.borrow_mut() += 1;
+        dom_api::NewWindow::Ignored
+    }
+}
+
+/// A link that names a window nobody has opens none from a guest's
+/// document: the engine makes no document for one, so its host isn't
+/// asked.
+#[test]
+fn a_link_to_a_new_window_opens_none() {
+    let (mut engine, _, root, document) = below_a_remote_main_frame();
+    let link = engine.dom_mut().mutate(|cx| {
+        let document = document.get(cx.gc);
+        let html = cx.create_element(document, QualName::html("html"));
+        cx.append_child(document, html).unwrap();
+        let link = cx.create_element(document, QualName::html("a"));
+        cx.set_attribute(link, "href", "https://b.test/");
+        cx.set_attribute(link, "target", "elsewhere");
+        cx.append_child(html, link).unwrap();
+        cx.node_id(link)
+    });
+    let asked = Rc::new(RefCell::new(0));
+    {
+        let mut local_root = engine.local_root(root).unwrap();
+        local_root.set_frame_client(Box::new(Asked(asked.clone())));
+        local_root.set_layout(Box::new(NoLayout(Some(link))));
+        let button = dom_api::MouseButton::Primary;
+        for action in [
+            dom_api::MouseAction::Down {
+                button,
+                click_count: 1,
+            },
+            dom_api::MouseAction::Up {
+                button,
+                click_count: 1,
+            },
+        ] {
+            local_root.handle_mouse(&dom_api::MouseInput {
+                action,
+                point: gfx::PointF::new(1.0, 1.0),
+                buttons: 0,
+                modifiers: 0,
+            });
+        }
+    }
+    assert_eq!(*asked.borrow(), 0);
 }

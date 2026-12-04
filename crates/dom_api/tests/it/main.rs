@@ -144,6 +144,7 @@ pub struct Listeners {
 pub struct TestFrames;
 
 impl dom_api::FrameEngine for TestFrames {
+    const OPENS_WINDOWS: bool = true;
     type Frame = ();
     type Root = ();
 }

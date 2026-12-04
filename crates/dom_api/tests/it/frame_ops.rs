@@ -182,11 +182,11 @@ fn a_remote_frame_gone_changes_its_local_root() {
     let tree = make_tree(&mut dom, &mut frames, false);
 
     let token = FrameToken::Remote(RemoteFrameToken(REMOTE));
-    frames.discard_remote_child(&dom, tree.root, tree.remote, Some(token));
+    frames.discard_remote_child(&dom, tree.root, &[tree.remote], Some(token));
     assert!(take_changed(&mut frames, tree.root));
     assert_eq!(tree.told.borrow().detached, [token]);
     // Its record is gone: nothing the second time.
-    frames.discard_remote_child(&dom, tree.root, tree.remote, Some(token));
+    frames.discard_remote_child(&dom, tree.root, &[tree.remote], Some(token));
     assert!(!take_changed(&mut frames, tree.root));
     assert_eq!(tree.told.borrow().detached.len(), 1);
     drop((tree, frames));
@@ -1288,7 +1288,7 @@ fn what_the_browser_tells_of_a_frame_here_is_its_windows() {
     frames.discard_remote_child(
         &dom,
         tree.root,
-        tree.remote,
+        &[tree.remote],
         Some(FrameToken::Remote(RemoteFrameToken(REMOTE))),
     );
     assert_eq!(told.borrow().detached.len(), 1);
@@ -1362,6 +1362,7 @@ fn a_local_root_comes_with_its_frame_and_goes_with_all_below_it() {
         assert!(!frames.is_main_frame(&dom, second));
     }
 
+    let nested = nested_proxy(&dom, &tree);
     // Its window's opener goes with it.
     change(&dom, |cx| {
         let window = cx.window_of(tree.document.get(cx.gc)).unwrap();
@@ -1391,6 +1392,8 @@ fn a_local_root_comes_with_its_frame_and_goes_with_all_below_it() {
         let frames = dom.1.frames.borrow();
         assert!(!frames.has_local_root(tree.root));
         assert!(frames.get(tree.child).is_none());
+        // The proxy below its proxy too.
+        assert!(dom.read(|cx| cx.frame(nested.0).is_none()));
         assert_eq!(frames.remote_frames().count(), 0);
         assert!(frames.has_local_root(second));
     }
@@ -1515,4 +1518,48 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
     );
     drop(frames);
     drop((tree, other));
+}
+
+/// A proxy below `tree`'s proxy, as the browser tells of a frame of
+/// another process inside one: its number.
+fn nested_proxy(dom: &crate::TestDom, tree: &Tree) -> FrameId {
+    let id = change(dom, |cx| {
+        let window = cx.create_remote_window(
+            [0x77; 16],
+            String::new(),
+            dom::RemoteWindowParent::Remote {
+                parent: tree.remote_window.get(cx.gc),
+                previous: None,
+            },
+        );
+        dom_api::frame_tree::of_remote_window(cx, window).unwrap()
+    });
+    dom.1.frames.borrow_mut().push_remote(RemoteFrame {
+        id,
+        surface_id: None,
+        crashed: false,
+    });
+    id
+}
+
+/// The iframe of a frame of another process taken out of its document:
+/// the proxies below its proxy go with it, their records too.
+#[test]
+fn a_removed_iframes_proxy_takes_those_below_it() {
+    let (dom, tree) = hosted_tree(false);
+    let nested = nested_proxy(&dom, &tree);
+    assert_eq!(dom.1.frames.borrow().remote_frames().count(), 2);
+    change(&dom, |cx| {
+        // The proxy's iframe: the last in the root's document.
+        let html = cx.first_child(tree.document.get(cx.gc)).unwrap();
+        cx.remove(cx.last_child(html).unwrap());
+    });
+    crate::with_host(&dom, |host| dom_api::update_elements(host));
+    assert!(dom.read(|cx| cx.frame(nested.0).is_none()));
+    assert_eq!(dom.1.frames.borrow().remote_frames().count(), 0);
+    assert_eq!(
+        tree.told.borrow().detached,
+        [FrameToken::Remote(RemoteFrameToken(REMOTE))]
+    );
+    drop(tree);
 }
