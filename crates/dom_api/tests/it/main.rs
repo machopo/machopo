@@ -507,13 +507,13 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
         None
     }
 
-    /// As `new_root_realms`.
+    /// As `new_root_realms`: `open_window` asks a front that opens windows alone.
     fn create_window_realm(
         &mut self,
         _: bool,
         _: Option<&elise::Persistent<dom::RemoteWindow>>,
-    ) -> Option<((), NodeRoot)> {
-        None
+    ) -> ((), NodeRoot) {
+        unreachable!("no member opens a window through this front")
     }
 
     /// As `new_root_realms`.
@@ -1325,7 +1325,7 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&elise::Persistent<dom::RemoteWindow>>,
-    ) -> Option<((), NodeRoot)> {
+    ) -> ((), NodeRoot) {
         self.hook(format!(
             "realm {cross_origin_isolated} {}",
             proxy_of.is_some()
@@ -1336,7 +1336,7 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
             cx.create_window(document);
             cx.root(document)
         });
-        Some(((), document))
+        ((), document)
     }
 
     fn set_realm_origin(&mut self, (): &(), origin: dom_api::RealmOrigin) {

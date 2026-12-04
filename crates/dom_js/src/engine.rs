@@ -275,28 +275,17 @@ impl V8Engine {
         &mut self,
         root: FrameId,
     ) -> Vec<(FrameId, v8::Global<v8::Context>, NodeRoot)> {
-        let documents = match self
-            .state()
-            .frames
-            .local_root_data(root)
-            .and_then(|data| data.rendering_documents.clone())
-        {
-            Some(documents) => documents,
-            None => self.walk_documents_in(root),
-        };
         let state = self.state();
-        documents
+        state
+            .frames
+            .in_tree_order(&state.dom, root)
             .into_iter()
-            .filter_map(|document| {
-                let frame = state.frames.of_document(&state.dom, document)?;
-                if state.frames.local_root_of(&state.dom, frame.id) != Some(root) {
-                    return None;
-                }
-                Some((
+            .map(|(_, frame)| {
+                (
                     frame.id,
                     frame.engine.context.clone(),
                     frame.document.clone(),
-                ))
+                )
             })
             .collect()
     }
@@ -304,16 +293,7 @@ impl V8Engine {
     /// Local root `root`'s tree's documents in tree order.
     fn walk_documents_in(&mut self, root: FrameId) -> Vec<NodeId> {
         let state = self.state();
-        let Some(top) = state.frames.get(root) else {
-            return Vec::new();
-        };
-        let top = top.document.clone();
-        state.dom.read(|cx| {
-            dom_api::documents_in_tree_order(cx, top.get(cx.gc))
-                .into_iter()
-                .map(|document| cx.node_id(document))
-                .collect()
-        })
+        state.frames.walk_documents_in(&state.dom, root)
     }
 
     /// All frames across every local root as `Frames::iter` gives them.
@@ -1532,26 +1512,12 @@ impl ScriptEngine for V8Engine {
     }
 
     fn local_root_documents_in_tree_order(&mut self, root: FrameId) -> Vec<NodeId> {
-        let documents = match self
-            .state()
-            .frames
-            .local_root_data(root)
-            .and_then(|data| data.rendering_documents.clone())
-        {
-            Some(documents) => documents,
-            None => self.walk_documents_in(root),
-        };
         let state = self.state();
-        documents
+        state
+            .frames
+            .in_tree_order(&state.dom, root)
             .into_iter()
-            .filter(|&document| {
-                state
-                    .frames
-                    .of_document(&state.dom, document)
-                    .is_some_and(|frame| {
-                        state.frames.local_root_of(&state.dom, frame.id) == Some(root)
-                    })
-            })
+            .map(|(document, _)| document)
             .collect()
     }
 

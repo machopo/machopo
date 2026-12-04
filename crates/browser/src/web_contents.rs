@@ -904,6 +904,52 @@ fn remote_frame_token() -> RemoteFrameToken {
     RemoteFrameToken(random_token())
 }
 
+/// The script engine of a subframe's document at `url` that has it from
+/// the renderer it belongs in, whatever its own start declares; `None`
+/// for one that goes by what it declares (a document with a site of its
+/// own, which a renderer of that site and engine takes).
+///
+/// - `about:srcdoc` is its parent's (Chromium keeps it in its parent's
+///   `SiteInstance`).
+/// - One with no site (a `data:` URL's, an opaque `blob:`'s) stays in its
+///   parent's renderer, or in its own if that navigated it: that
+///   renderer's.
+/// - `about:blank` has its initiator's origin, and so its site: its
+///   initiator's, its parent's with none.
+///
+/// A renderer runs one engine, and one found by site and engine is locked
+/// to both: were these to go by their own start, each whose engine isn't
+/// its parent's would get a new renderer locked to no site.
+fn inherited_script_engine(
+    hosts: &RenderProcessHosts,
+    url: &str,
+    has_site: bool,
+    parent: &FrameHost,
+    current: &FrameHost,
+    initiator: Option<RendererId>,
+) -> Option<ScriptEngineKind> {
+    let engine_of = |renderer: RendererId| {
+        hosts
+            .host_by_id(renderer)
+            .filter(|host| !host.is_ending())
+            .and_then(RenderProcessHost::script_engine)
+    };
+    let about = crate::loader::about_path(url);
+    let (parent, current_renderer) = (parent.renderer_id(), current.renderer_id());
+    if about == Some("srcdoc") {
+        return engine_of(parent);
+    }
+    if !has_site {
+        let stays =
+            !current.crashed && (current_renderer == parent || initiator == Some(current_renderer));
+        return engine_of(if stays { current_renderer } else { parent });
+    }
+    if about == Some("blank") {
+        return initiator.and_then(engine_of).or_else(|| engine_of(parent));
+    }
+    None
+}
+
 /// Renderer provenance of a navigation being committed: which renderer sent
 /// `BeginNavigation` (so `begin_id` is forgotten when committing into a
 /// different renderer) and which renderer hosted the initiating frame (so
@@ -4314,12 +4360,6 @@ impl WebContents {
         let parent = self.frame_tree.parent(frame)?;
         let parent_host = self.frame_tree.host(parent)?.clone();
         let current_host = self.frame_tree.host(frame)?.clone();
-        let script_engine = ScriptEngineKind::of_document(
-            &document.mime_type,
-            &document.body,
-            self.launch.launcher.has_wasm_engine(),
-        );
-        params.set_script_engine(script_engine);
         let isolation = self.isolation_of(frame, document, origin);
         let base_site = self
             .controller
@@ -4342,6 +4382,24 @@ impl WebContents {
             Some(site) => Some(site.with_origin(None)),
             None => None,
         };
+        // What its scripts are: what it declares, unless it goes where
+        // another document is and so runs as that one does.
+        let script_engine = inherited_script_engine(
+            hosts,
+            &document.url,
+            site.is_some(),
+            &parent_host,
+            &current_host,
+            source.initiator_renderer,
+        )
+        .unwrap_or_else(|| {
+            ScriptEngineKind::of_document(
+                &document.mime_type,
+                &document.body,
+                self.launch.launcher.has_wasm_engine(),
+            )
+        });
+        params.set_script_engine(script_engine);
 
         // 1. Check whether `current_host` can commit this document in place.
         let can_stay_in_current = !current_host.crashed

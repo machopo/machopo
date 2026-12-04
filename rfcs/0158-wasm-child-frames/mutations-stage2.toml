@@ -1,0 +1,351 @@
+# Stage 2 (a wasm document's iframes have frames and initial documents; the engine of a subframe document with no site of its own):
+# `python3 scripts/test.py mutate rfcs/0158-wasm-child-frames/mutations-stage2.toml`, under a memory limit
+# (see `progress.md`).
+test = ["cargo", "test", "-q", "-p", "dom_api", "-p", "dom_js", "-p", "dom_wasm", "-p", "browser"]
+timeout = 1800
+
+[[mutant]]
+name = "a wasm frame's initial document has no URL"
+file = "crates/dom_wasm/src/lib.rs"
+from = '''        cx.set_document_url(document, "about:blank");
+        let window = cx.create_window(document);
+        cx.set_context_cross_origin_isolated'''
+to = '''        let window = cx.create_window(document);
+        cx.set_context_cross_origin_isolated'''
+
+[[mutant]]
+name = "a wasm frame's initial document never has its parent's capability"
+file = "crates/dom_wasm/src/lib.rs"
+from = '''cx.set_context_cross_origin_isolated(cx.window_context(window), cross_origin_isolated);
+        cx.root(document)
+    })
+}'''
+to = '''cx.set_context_cross_origin_isolated(cx.window_context(window), false);
+        cx.root(document)
+    })
+}'''
+
+[[mutant]]
+name = "a child frame is its own local root to the wasm engine"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.local_root_of(self.dom.as_ref()?, frame)
+'''
+to = '''        self.root(frame).map(|_| frame)
+'''
+
+[[mutant]]
+name = "a child frame has no page to the wasm engine"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''    fn page_of(&mut self, frame: FrameId) -> Option<PageId> {
+        self.frames.page_of(self.dom.as_ref()?, frame)'''
+to = '''    fn page_of(&mut self, frame: FrameId) -> Option<PageId> {
+        self.root(frame)?;
+        self.frames.page_of(self.dom.as_ref()?, frame)'''
+
+[[mutant]]
+name = "a wasm root's frames in tree order are as made"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames
+            .in_tree_order(dom, root)
+            .into_iter()
+            .map(|(_, frame)| frame.id)
+            .collect()'''
+to = '''        self.frames.ids_in(dom, root)'''
+
+[[mutant]]
+name = "a wasm root's frames as made are its own alone"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''            .map(|dom| self.frames.ids_in(dom, root))
+            .unwrap_or_default()'''
+to = '''            .map(|dom| self.frames.ids_in(dom, root))
+            .unwrap_or_default()
+            .into_iter()
+            .take(1)
+            .collect()'''
+
+[[mutant]]
+name = "a wasm root's rendering update keeps no list of documents"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        if let Some(r) = self.root_mut(root) {
+            r.rendering_documents = Some(documents);
+        }'''
+to = '''        let _ = documents;'''
+
+[[mutant]]
+name = "a wasm root's rendering update's list stays after it"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''    fn local_root_end_rendering_update(&mut self, root: FrameId) {
+        if let Some(r) = self.root_mut(root) {
+            r.rendering_documents = None;
+        }'''
+to = '''    fn local_root_end_rendering_update(&mut self, root: FrameId) {
+        if let Some(r) = self.root_mut(root) {
+            let _ = r;
+        }'''
+
+[[mutant]]
+name = "the frames in tree order ignore the rendering update's list"
+file = "crates/dom_api/src/frames.rs"
+from = '''            .and_then(|data| data.rendering_documents.as_ref())
+        {
+            Some(documents) => documents,
+            None => {'''
+to = '''            .and_then(|data| data.rendering_documents.as_ref())
+        {
+            Some(_) | None => {'''
+
+[[mutant]]
+name = "the frames in tree order are the root alone"
+file = "crates/dom_api/src/frames.rs"
+from = '''            crate::documents_in_tree_order(cx, top.document.get(cx.gc))
+                .into_iter()
+                .map(|document| cx.node_id(document))
+                .collect()
+        })
+    }
+
+    /// The frames of local root'''
+to = '''            crate::documents_in_tree_order(cx, top.document.get(cx.gc))
+                .into_iter()
+                .take(1)
+                .map(|document| cx.node_id(document))
+                .collect()
+        })
+    }
+
+    /// The frames of local root'''
+
+[[mutant]]
+name = "Tab at a proxy's iframe in a wasm document goes nowhere"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                .map_or(dom_api::EngineKeyResult::Done, |remote| {
+                    dom_api::EngineKeyResult::AdvanceIntoRemote { remote, reverse }
+                }),'''
+to = '''                .map_or(dom_api::EngineKeyResult::Done, |remote| {
+                    let _ = (remote, reverse);
+                    dom_api::EngineKeyResult::Done
+                }),'''
+
+[[mutant]]
+name = "focus coming out of a proxy leaves a wasm document"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                let Some(owner) = self.remote_owner_in(root, remote) else {
+                    return dom_api::AdvanceFocusResult::Exited;
+                };
+                dom_api::advance_focus_from_child(&mut self.host(), &document, &owner, reverse)'''
+to = '''                let _ = remote;
+                dom_api::AdvanceOutcome::Exited'''
+
+[[mutant]]
+name = "focus coming out of a proxy starts at the top of a wasm document"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                dom_api::advance_focus_from_child(&mut self.host(), &document, &owner, reverse)'''
+to = '''                drop(owner);
+                dom_api::advance_focus_from_parent(&mut self.host(), &document, reverse)'''
+
+[[mutant]]
+name = "focus reaching a proxy's iframe leaves a wasm document"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                self.remote_frame_of_owner(owner).map_or(
+                    dom_api::AdvanceFocusResult::Exited,
+                    dom_api::AdvanceFocusResult::RemoteFrame,
+                )'''
+to = '''                let _ = owner;
+                dom_api::AdvanceFocusResult::Exited'''
+
+[[mutant]]
+name = "a key scroll from a proxy's frame scrolls nothing in a wasm document"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        dom_api::handle_bubbled_key_scroll(&mut self.host(), &document, &owner, key, shift)'''
+to = '''        let _ = (document, owner, key, shift);
+        false'''
+
+[[mutant]]
+name = "a key scroll from a proxy not this root's scrolls from the document"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        let Some(owner) = self.remote_owner_in(root, source) else {
+            return false;
+        };'''
+to = '''        let owner = self.remote_owner_in(root, source).unwrap_or_else(|| document.clone());'''
+
+[[mutant]]
+name = "the focused frame of a child's token is the wasm root's own"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                dom_api::set_focused_frame_local(&mut self.host(), &top, &document);'''
+to = '''                drop(document);
+                dom_api::set_focused_frame_local(&mut self.host(), &top, &top);'''
+
+[[mutant]]
+name = "a frame the wasm engine doesn't know focused is elsewhere"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                let Some(document) = self.document_of_token_in(root, token) else {
+                    return;
+                };'''
+to = '''                let Some(document) = self.document_of_token_in(root, token) else {
+                    dom_api::set_focused_frame_elsewhere(&mut self.host(), &top);
+                    return;
+                };'''
+
+[[mutant]]
+name = "a proxy focused is elsewhere to a wasm document"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                Some(owner) => dom_api::set_focused_frame_remote(&mut self.host(), &top, &owner),'''
+to = '''                Some(_) => dom_api::set_focused_frame_elsewhere(&mut self.host(), &top),'''
+
+[[mutant]]
+name = "a proxy the wasm engine doesn't know focused changes nothing"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                None => dom_api::set_focused_frame_elsewhere(&mut self.host(), &top),
+            },'''
+to = '''                None => {}
+            },'''
+
+[[mutant]]
+name = "a new wasm document's focused frame is never a proxy"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''FocusedFrameTarget::Remote(token) => self.remote_owner_in(root, token),
+            _ => None,'''
+to = '''FocusedFrameTarget::Remote(token) => self.remote_owner_in(root, token).filter(|_| false),
+            _ => None,'''
+
+[[mutant]]
+name = "a new wasm document's focused frame is never a child"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''FocusedFrameTarget::Local(token) => self.document_of_token_in(root, token),
+            _ => None,'''
+to = '''FocusedFrameTarget::Local(token) => {
+                self.document_of_token_in(root, token).filter(|_| false)
+            }
+            _ => None,'''
+
+[[mutant]]
+name = "a new wasm document's focused child is the root"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''                dom_api::init_focused_frame_local(cx, top, document.get(cx.gc));'''
+to = '''                let _ = document;
+                dom_api::init_focused_frame_local(cx, top, top);'''
+
+[[mutant]]
+name = "a wasm root's new document keeps the frames of the one before"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        drop(dom_api::frames_gone(
+            &mut self.host(),
+            frame,
+            &direct,
+            &detached,
+        ));'''
+to = '''        let _ = (direct, detached);'''
+
+[[mutant]]
+name = "the browser isn't told of the frames a wasm root's new document took"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        drop(dom_api::frames_gone(
+            &mut self.host(),
+            frame,
+            &direct,
+            &detached,
+        ));'''
+to = '''        drop(dom_api::frames_gone(&mut self.host(), frame, &[], &detached));'''
+
+[[mutant]]
+name = "an srcdoc document runs as it declares"
+file = "crates/browser/src/web_contents.rs"
+from = '''    if about == Some("srcdoc") {
+        return engine_of(parent);
+    }'''
+to = '''    if about == Some("srcdoc") {
+        return None;
+    }'''
+
+[[mutant]]
+name = "a document with no site runs as it declares"
+file = "crates/browser/src/web_contents.rs"
+from = '''        return engine_of(if stays { current_renderer } else { parent });'''
+to = '''        return None;'''
+
+[[mutant]]
+name = "a document with no site always runs as its parent"
+file = "crates/browser/src/web_contents.rs"
+from = '''        return engine_of(if stays { current_renderer } else { parent });'''
+to = '''        let _ = stays;
+        return engine_of(parent);'''
+
+[[mutant]]
+name = "about:blank runs as it declares"
+file = "crates/browser/src/web_contents.rs"
+from = '''    if about == Some("blank") {
+        return initiator.and_then(engine_of).or_else(|| engine_of(parent));
+    }'''
+to = '''    if about == Some("blank") {
+        return None;
+    }'''
+
+[[mutant]]
+name = "about:blank always runs as its parent"
+file = "crates/browser/src/web_contents.rs"
+from = '''        return initiator.and_then(engine_of).or_else(|| engine_of(parent));'''
+to = '''        return engine_of(parent);'''
+
+[[mutant]]
+name = "a document with a site runs as its parent"
+file = "crates/browser/src/web_contents.rs"
+from = '''    if about == Some("blank") {
+        return initiator.and_then(engine_of).or_else(|| engine_of(parent));
+    }
+    None
+}'''
+to = '''    if about == Some("blank") {
+        return initiator.and_then(engine_of).or_else(|| engine_of(parent));
+    }
+    engine_of(parent)
+}'''
+
+[[mutant]]
+name = "a wasm document's child frame is never swapped for a proxy"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        let swapped = dom_api::swap_local_to_remote(&mut self.host(), frame, remote, replication);'''
+to = '''        let _ = (frame, remote, replication);
+        let swapped: Option<FrameId> = None;'''
+
+[[mutant]]
+name = "a wasm document's proxy is never swapped for a frame"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        dom_api::swap_remote_to_local(&mut self.host(), remote, new_local, devtools_token, sandbox)'''
+to = '''        let _ = (remote, new_local, devtools_token, sandbox);
+        None'''
+
+[[mutant]]
+name = "a wasm root has no proxies to draw"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.remote_frames_of_local_root(dom, root)'''
+to = '''        let _ = (dom, root);
+        Vec::new()'''
+
+[[mutant]]
+name = "a wasm document's iframe has no proxy"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.remote_of_owner(dom, owner)'''
+to = '''        let _ = (dom, owner);
+        None'''
+
+[[mutant]]
+name = "a wasm document's frame has no parent"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        dom_api::frame_tree::local_parent_and_owner(self.dom(), frame)'''
+to = '''        let _ = frame;
+        None'''
+
+[[mutant]]
+name = "a wasm document's frame has no children"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.dom()
+            .read(|cx| dom_api::frame_tree::local_children(cx, frame))'''
+to = '''        let _ = frame;
+        Vec::new()'''
+
+[[mutant]]
+name = "a wasm root's frames never changed"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.take_changed(root)'''
+to = '''        let _ = root;
+        false'''

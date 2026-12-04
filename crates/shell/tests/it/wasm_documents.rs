@@ -169,14 +169,29 @@ fn a_wasm_document_in_a_js_documents_iframe_runs_its_script() {
     assert!(ran.pixels != none.pixels, "the guest's paragraph is drawn");
 }
 
-/// A wasm document's `<iframe>` has no child document: what it names
-/// isn't loaded, a wasm document whose script would draw too.
+/// A JS document in a wasm document's `<iframe>` is loaded and drawn, as
+/// in a JS document's: the iframe has a frame, and its document, of the
+/// other engine, is in a renderer of its own.
 #[test]
-fn a_wasm_documents_iframe_has_no_child_document() {
-    let (runs, empty) = framed_children("in-wasm");
-    let ran = render(&page("in-wasm-runs.html", &framing(META, &runs)));
-    let none = render(&page("in-wasm-empty.html", &framing(META, &empty)));
-    assert!(ran.pixels == none.pixels, "nothing of the child is drawn");
+fn a_js_document_in_a_wasm_documents_iframe_is_drawn() {
+    let child = |name: &str, body: &str| {
+        page(
+            name,
+            &format!(r#"<!DOCTYPE html><body style="margin: 0">{body}"#),
+        );
+        name.to_owned()
+    };
+    let says = child("in-wasm-js-says.html", "<p>hello</p>");
+    let empty = child("in-wasm-js-empty.html", "");
+    let drawn = render(&page("in-wasm-js.html", &framing(META, &says)));
+    assert_eq!(drawn.failed_subresources, [""; 0]);
+    let none = render(&page("in-wasm-js-none.html", &framing(META, &empty)));
+    assert!(
+        drawn.pixels != none.pixels,
+        "the child's paragraph is drawn"
+    );
+    let in_js = render(&page("in-js-js.html", &framing("", &says)));
+    assert!(drawn.pixels == in_js.pixels, "as a JS document's iframe");
 }
 
 /// A page of `tests/scenarios/pages`, at 800 by 600.

@@ -54,8 +54,7 @@ pub use wasi::{
 use handles::Tables;
 
 /// The wasm engine's own in the frames' records: nothing (a guest's store
-/// is its script's, not its frame's). A wasm document has no child frames:
-/// each frame here is a local root.
+/// is its script's, not its frame's).
 pub struct WasmFrames;
 
 impl dom_api::FrameEngine for WasmFrames {
@@ -68,6 +67,19 @@ impl dom_api::FrameEngine for WasmFrames {
 
 /// The wasm engine's records of its frames.
 pub type Frames = dom_api::Frames<WasmFrames>;
+
+/// A window of a new, empty HTML document at `about:blank`, with the
+/// cross-origin isolated capability or not: all a wasm frame is made of
+/// (`ScriptHost::create_window_realm`; no realm, no global proxy).
+fn blank_window(dom: &mut dom::Dom, cross_origin_isolated: bool) -> dom::NodeRoot {
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        cx.set_document_url(document, "about:blank");
+        let window = cx.create_window(document);
+        cx.set_context_cross_origin_isolated(cx.window_context(window), cross_origin_isolated);
+        cx.root(document)
+    })
+}
 
 struct State {
     /// Which of the thread's `WasmDom`s it is: a store outliving its DOM

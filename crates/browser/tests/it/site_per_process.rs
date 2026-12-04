@@ -905,6 +905,126 @@ fn subframe_special_urls_follow_assignment_rules() {
     tab.shutdown();
 }
 
+/// A subframe's document goes to a renderer of its site and of its
+/// script engine; one with no site of its own (`about:srcdoc`, a `data:`
+/// URL's) runs as the renderer it stays in does, whatever it declares, and
+/// an `about:blank` as the one that navigated it there: none of them gets
+/// a renderer of its own for declaring, or not declaring, wasm scripts.
+/// (The wasm engine here is V8 too: which renderer is all that is told
+/// apart.)
+#[test]
+fn a_subframe_with_no_site_runs_as_the_renderer_it_stays_in() {
+    const WASM: &str = "<meta name=\"script\" content=\"wasm\">";
+    // Goes where its URL says, itself.
+    const GOES: &str = "<script>const go = new URLSearchParams(location.search).get('go'); \
+                        if (go) location = go;</script>";
+    let launcher = || {
+        RendererLauncher::InProcess(browser::ScriptEngineFactory {
+            wasm_engine: Some(dom_js::V8Engine::boxed),
+            ..SCRIPT_ENGINES
+        })
+    };
+    let srv = server(&[
+        (
+            "/top",
+            Route::ok(
+                "text/html",
+                format!(
+                    "{WASM}<title>wasm</title>\
+                     <iframe srcdoc=\"<p>sd</p>\"></iframe>\
+                     <iframe src=\"data:text/html,<p>d</p>\"></iframe>\
+                     <iframe id=\"js\" src=\"/js\"></iframe>\
+                     <iframe src=\"/wasm\"></iframe>"
+                ),
+            ),
+        ),
+        ("/js", Route::ok("text/html", format!("<p>js</p>{GOES}"))),
+        (
+            "/wasm",
+            Route::ok("text/html", format!("{WASM}<p>wasm</p>")),
+        ),
+        (
+            "/js-top",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<title>js</title>\
+                     <iframe srcdoc='{WASM}<p>sd</p>'></iframe>\
+                     <iframe src='data:text/html,{WASM}<p>d</p>'></iframe>"
+                ),
+            ),
+        ),
+    ]);
+    let url = |path: &str| srv.url_for_host("a.test", path);
+    let committed = |tab: &OopifTab, urls: &[&str]| {
+        let tree = tab.contents.frame_tree();
+        let children = tree.children(tree.root());
+        children.len() == urls.len()
+            && children.iter().zip(urls).all(|(&child, url)| {
+                tree.url(child).is_some_and(|at| at.ends_with(url)) && !tree.has_speculative(child)
+            })
+    };
+
+    // In a wasm document.
+    let mut tab = OopifTab::start(launcher());
+    tab.navigate(url("/top"));
+    tab.wait_for(|tab| committed(tab, &["about:srcdoc", "<p>d</p>", "/js", "/wasm"]));
+    let tree = tab.contents.frame_tree();
+    let children = tree.children(tree.root());
+    let top = tree.renderer_id(tree.root()).unwrap();
+    // No site: its parent's renderer, and so its engine.
+    assert_eq!(tree.renderer_id(children[0]), Some(top), "srcdoc");
+    assert_eq!(tree.renderer_id(children[1]), Some(top), "data:");
+    // Its site's, by what each declares.
+    let js = tree.renderer_id(children[2]).unwrap();
+    assert_ne!(js, top, "a JS document of the same site");
+    assert_eq!(tree.renderer_id(children[3]), Some(top), "a wasm document");
+    assert_eq!(tab.hosts.len(), 2);
+
+    // One with no site that the frame's own document goes to stays with
+    // it: its renderer's engine, not its parent's.
+    let js_frame = children[2];
+    let url_of = |tab: &OopifTab| tab.contents.frame_tree().url(js_frame).map(str::to_owned);
+    let settled = |tab: &OopifTab| !tab.contents.frame_tree().has_speculative(js_frame);
+    tab.eval_main(
+        "document.getElementById('js').src = \
+         '/js?go=' + encodeURIComponent('data:text/html,<p>self</p>');",
+    );
+    tab.wait_for(|tab| {
+        url_of(tab).as_deref() == Some("data:text/html,<p>self</p>") && settled(tab)
+    });
+    assert_eq!(tab.contents.frame_tree().renderer_id(js_frame), Some(js));
+    assert_eq!(tab.hosts.len(), 2);
+
+    // `about:blank`, of its initiator's origin, runs as its initiator: the
+    // JS document that goes there itself stays, and its wasm parent
+    // sending it there takes it back.
+    tab.eval_main("document.getElementById('js').src = '/js?go=about:blank';");
+    tab.wait_for(|tab| url_of(tab).as_deref() == Some("about:blank") && settled(tab));
+    assert_eq!(tab.contents.frame_tree().renderer_id(js_frame), Some(js));
+    assert_eq!(tab.hosts.len(), 2);
+    tab.eval_main("document.getElementById('js').src = 'about:blank';");
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.renderer_id(js_frame) == Some(top) && !tree.has_speculative(js_frame)
+    });
+    assert_eq!(tab.contents.frame_tree().url(js_frame), Some("about:blank"));
+    tab.wait_for(|tab| tab.hosts.len() == 1);
+    tab.shutdown();
+
+    // In a JS document: what they declare makes them no wasm documents.
+    let mut tab = OopifTab::start(launcher());
+    tab.navigate(url("/js-top"));
+    tab.wait_for(|tab| committed(tab, &["about:srcdoc", "<p>d</p>"]));
+    let tree = tab.contents.frame_tree();
+    let children = tree.children(tree.root());
+    let top = tree.renderer_id(tree.root());
+    assert_eq!(tree.renderer_id(children[0]), top, "srcdoc");
+    assert_eq!(tree.renderer_id(children[1]), top, "data:");
+    assert_eq!(tab.hosts.len(), 1);
+    tab.shutdown();
+}
+
 /// Child crash local sad frame + nested `A -> B -> A` teardown + recovery:
 /// killing Process B marks only `B` crashed, tears down inner `A` cleanly
 /// without harming main Process A, and re-navigating `iframe.src` recovers `B`

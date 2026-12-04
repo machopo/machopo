@@ -573,7 +573,7 @@ impl RealmOrigin {
 /// HTML's "create a new child navigable" for `owner`: a realm whose global
 /// is a window of a new HTML document at `about:blank`, the child of the
 /// frame showing `owner`'s document; the host told. None if no frame shows
-/// that document, or the engine makes no realm.
+/// that document.
 pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<NodeRoot> {
     let (parent, local_root) = host.with_frames(|frames, dom| {
         let document = dom.read(|cx| cx.node_id(cx.document_of(owner.get(cx.gc))));
@@ -589,7 +589,7 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     let cross_origin_isolated = host.with_frames(|_, dom| {
         dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
     });
-    let (realm, document) = host.create_window_realm(cross_origin_isolated, None)?;
+    let (realm, document) = host.create_window_realm(cross_origin_isolated, None);
     // Sandboxed by its iframe's flags and its parent's document's, its
     // initial `about:blank` too (the browser adds the parent's to what it
     // is told: the iframe's alone).
@@ -776,9 +776,7 @@ pub fn open_window<H: ScriptHost>(
     let cross_origin_isolated = host.with_frames(|_, dom| {
         dom.read(|cx| crate::document_cross_origin_isolated(cx, opener.get(cx.gc)))
     });
-    let (realm, document) = host
-        .create_window_realm(cross_origin_isolated, None)
-        .expect("an engine that opens windows makes a local root's realm");
+    let (realm, document) = host.create_window_realm(cross_origin_isolated, None);
     // Sandboxed as its opener's document is, if that lets its windows be
     // (the browser works out the same).
     let (sandbox, opener_has_domain) = host.with_frames(|_, dom| {
@@ -872,7 +870,7 @@ pub fn swap_remote_to_local<H: FrameHost>(
     let cross_origin_isolated = host.with_frames(|_, dom| {
         dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
     });
-    let (realm, document) = host.create_window_realm(cross_origin_isolated, Some(&window))?;
+    let (realm, document) = host.create_window_realm(cross_origin_isolated, Some(&window));
     let (sandbox, parent_has_domain, parent_document) = host.with_frames(|_, dom| {
         dom.read(|cx| {
             let parent = cx.document_of(owner.get(cx.gc));

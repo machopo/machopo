@@ -431,7 +431,7 @@ pub trait ScriptFront: Front {
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&Persistent<dom::RemoteWindow>>,
-    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, NodeRoot)>;
+    ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot);
 
     /// `ScriptHost::set_realm_origin`.
     fn set_realm_origin(
@@ -2017,13 +2017,13 @@ pub trait ScriptHost {
     /// global proxy is that of `proxy_of`, a remote window whose frame it
     /// takes the place of (held from before its frame went), so that the
     /// window script holds stays the same object as its document comes
-    /// back to this process. None of an engine that makes no window but
-    /// its first.
+    /// back to this process. Every engine makes one: an iframe has a
+    /// browsing context whatever its document's scripts are.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&Persistent<dom::RemoteWindow>>,
-    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot)>;
+    ) -> (<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot);
 
     /// `realm`, just made, is of `origin` to the engine's own checks
     /// between realms.
@@ -2632,7 +2632,7 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&Persistent<dom::RemoteWindow>>,
-    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, NodeRoot)> {
+    ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot) {
         self.0.create_window_realm(cross_origin_isolated, proxy_of)
     }
 
@@ -9775,8 +9775,8 @@ mod tests {
             &mut self,
             _: bool,
             _: Option<&elise::Persistent<dom::RemoteWindow>>,
-        ) -> Option<((), dom::NodeRoot)> {
-            None
+        ) -> ((), dom::NodeRoot) {
+            unreachable!("the members it binds open no window")
         }
 
         /// No realm made.

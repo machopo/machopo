@@ -1084,13 +1084,17 @@ impl<'r, 'g, A: ReadArgs> dom_api::typed::ScriptFront for WasmFront<'r, 'g, A> {
         None
     }
 
-    /// A wasm document opens no window, the one frame a member makes: not asked.
+    /// As the engine's host makes it; not asked, a wasm document opening
+    /// no window (the one frame a member makes).
     fn create_window_realm(
         &mut self,
-        _: bool,
+        cross_origin_isolated: bool,
         _: Option<&elise::Persistent<dom::RemoteWindow>>,
-    ) -> Option<((), dom::NodeRoot)> {
-        None
+    ) -> ((), dom::NodeRoot) {
+        (
+            (),
+            crate::blank_window(&mut self.dom.borrow_mut(), cross_origin_isolated),
+        )
     }
 
     /// No realm is made in a member's call.

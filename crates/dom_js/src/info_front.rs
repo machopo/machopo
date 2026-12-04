@@ -2337,10 +2337,10 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&elise::Persistent<dom::RemoteWindow>>,
-    ) -> Option<(crate::frames::Realm, dom::NodeRoot)> {
-        Some(self.info.with_scope(|mut scope, _| {
+    ) -> (crate::frames::Realm, dom::NodeRoot) {
+        self.info.with_scope(|mut scope, _| {
             crate::frames::create_realm(&mut scope, cross_origin_isolated, proxy_of)
-        }))
+        })
     }
 
     fn set_realm_origin(&mut self, realm: &crate::frames::Realm, origin: dom_api::RealmOrigin) {

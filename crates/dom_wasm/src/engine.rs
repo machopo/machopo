@@ -167,13 +167,14 @@ impl ScriptHost for Host<'_> {
         None
     }
 
-    /// No window but a local root's first, which the engine makes itself (`WasmEngine::create_window`): an iframe gets no frame.
+    /// The window and its document: a wasm frame has no realm, and the
+    /// proxy it takes the place of had no wrapper to hand on.
     fn create_window_realm(
         &mut self,
-        _: bool,
+        cross_origin_isolated: bool,
         _: Option<&Persistent<dom::RemoteWindow>>,
-    ) -> Option<((), NodeRoot)> {
-        None
+    ) -> ((), NodeRoot) {
+        ((), crate::blank_window(self.dom(), cross_origin_isolated))
     }
 
     /// No realm: a window's document is checked by its origin alone.
@@ -381,6 +382,19 @@ impl WasmEngine {
             .as_ref()
             .map(|dom| self.frames.local_roots_of_page(dom, page))
             .unwrap_or_default()
+    }
+
+    /// The document of the frame the browser knows by `token`, if it is
+    /// of local root `root`.
+    fn document_of_token_in(&self, root: FrameId, token: LocalFrameToken) -> Option<NodeRoot> {
+        self.frames
+            .document_of_token_in(self.dom.as_ref()?, root, token)
+    }
+
+    /// The `<iframe>` of proxy `token` in local root `root`'s documents.
+    fn remote_owner_in(&self, root: FrameId, token: dom_api::RemoteFrameToken) -> Option<NodeRoot> {
+        self.frames
+            .remote_owner_of_token_in(self.dom.as_ref()?, root, token)
     }
 
     /// The documents the frames show.
@@ -748,11 +762,10 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn local_root_of(&mut self, frame: FrameId) -> Option<FrameId> {
-        self.root(frame).map(|_| frame)
+        self.frames.local_root_of(self.dom.as_ref()?, frame)
     }
 
     fn page_of(&mut self, frame: FrameId) -> Option<PageId> {
-        self.root(frame)?;
         self.frames.page_of(self.dom.as_ref()?, frame)
     }
 
@@ -1006,19 +1019,35 @@ impl ScriptEngine for WasmEngine {
         } else {
             None
         };
-        let document = self.dom().mutate(|cx| {
+        // The frames in the document before go as the DOM's frame shows
+        // the new one: by what the browser knows them by, read before.
+        let direct = self
+            .dom()
+            .read(|cx| dom_api::frame_tree::children_tokens(cx, frame));
+        let (document, detached) = self.dom().mutate(|cx| {
             let document = cx.create_document(true);
             cx.set_document_url(document, url);
             let window = cx.create_window(document);
             // Its frame's page's focus and visibility are its window's.
-            if let Some(shown) = cx.frame(frame.0) {
-                cx.set_frame_document(shown, document);
-            }
+            let detached: Vec<FrameId> = cx
+                .frame(frame.0)
+                .map(|shown| cx.set_frame_document(shown, document))
+                .unwrap_or_default()
+                .into_iter()
+                .map(FrameId)
+                .collect();
             cx.set_window_time_origin(window, time_origin);
             // The parser's: loading until it is parsed.
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
-            cx.root(document)
+            (cx.root(document), detached)
         });
+        // As an iframe's taken out: their records, and the browser told.
+        drop(dom_api::frames_gone(
+            &mut self.host(),
+            frame,
+            &direct,
+            &detached,
+        ));
         // A new record: no loader; the navigation on its way stays.
         self.frames
             .set(dom_api::LocalFrame::new(frame, (), document.clone(), false));
@@ -1031,7 +1060,8 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn local_root_take_frame_requests(&mut self, _root: FrameId) -> Vec<dom_api::FrameRequest> {
-        // Each local root's navigations are booked on it; it has no child frames.
+        // The blob URLs script made: a guest makes none. (An iframe's
+        // navigation is told to the frame client as it is asked.)
         Vec::new()
     }
 
@@ -1220,7 +1250,11 @@ impl ScriptEngine for WasmEngine {
             dom_api::KeyResult::TakeFocus { reverse } => {
                 dom_api::EngineKeyResult::TakeFocus { reverse }
             }
-            dom_api::KeyResult::AdvanceIntoRemote { .. } => dom_api::EngineKeyResult::Done,
+            dom_api::KeyResult::AdvanceIntoRemote { owner, reverse } => self
+                .remote_frame_of_owner(owner)
+                .map_or(dom_api::EngineKeyResult::Done, |remote| {
+                    dom_api::EngineKeyResult::AdvanceIntoRemote { remote, reverse }
+                }),
             dom_api::KeyResult::UnconsumedScroll { key, shift } => {
                 dom_api::EngineKeyResult::UnconsumedScroll { key, shift }
             }
@@ -1240,28 +1274,61 @@ impl ScriptEngine for WasmEngine {
             dom_api::AdvanceFocusFrom::Parent => {
                 dom_api::advance_focus_from_parent(&mut self.host(), &document, reverse)
             }
-            dom_api::AdvanceFocusFrom::Child(_) => dom_api::AdvanceOutcome::Exited,
+            dom_api::AdvanceFocusFrom::Child(remote) => {
+                let Some(owner) = self.remote_owner_in(root, remote) else {
+                    return dom_api::AdvanceFocusResult::Exited;
+                };
+                dom_api::advance_focus_from_child(&mut self.host(), &document, &owner, reverse)
+            }
         };
         self.perform_microtask_checkpoint();
         match outcome {
             dom_api::AdvanceOutcome::Landed => dom_api::AdvanceFocusResult::Landed,
-            dom_api::AdvanceOutcome::RemoteFrame(_) | dom_api::AdvanceOutcome::Exited => {
-                dom_api::AdvanceFocusResult::Exited
+            dom_api::AdvanceOutcome::RemoteFrame(owner) => {
+                self.remote_frame_of_owner(owner).map_or(
+                    dom_api::AdvanceFocusResult::Exited,
+                    dom_api::AdvanceFocusResult::RemoteFrame,
+                )
             }
+            dom_api::AdvanceOutcome::Exited => dom_api::AdvanceFocusResult::Exited,
         }
     }
 
+    fn local_root_handle_bubbled_key_scroll(
+        &mut self,
+        root: FrameId,
+        source: dom_api::RemoteFrameToken,
+        key: dom_api::KeyScrollKey,
+        shift: bool,
+    ) -> bool {
+        let Some(document) = self.root_document(root) else {
+            return false;
+        };
+        let Some(owner) = self.remote_owner_in(root, source) else {
+            return false;
+        };
+        dom_api::handle_bubbled_key_scroll(&mut self.host(), &document, &owner, key, shift)
+    }
+
     fn local_root_set_focused_frame(&mut self, root: FrameId, target: dom_api::FocusedFrameTarget) {
-        let Some((local_token, document)) = self
-            .tokens(root)
-            .and_then(|(token, _)| Some((token, self.root_document(root)?)))
-        else {
+        let Some(top) = self.root_document(root) else {
             return;
         };
-        if target == dom_api::FocusedFrameTarget::Local(local_token) {
-            dom_api::set_focused_frame_local(&mut self.host(), &document, &document);
-        } else {
-            dom_api::set_focused_frame_elsewhere(&mut self.host(), &document);
+        match target {
+            dom_api::FocusedFrameTarget::Local(token) => {
+                // One of a frame that went since the browser said: as it was.
+                let Some(document) = self.document_of_token_in(root, token) else {
+                    return;
+                };
+                dom_api::set_focused_frame_local(&mut self.host(), &top, &document);
+            }
+            dom_api::FocusedFrameTarget::Remote(token) => match self.remote_owner_in(root, token) {
+                Some(owner) => dom_api::set_focused_frame_remote(&mut self.host(), &top, &owner),
+                None => dom_api::set_focused_frame_elsewhere(&mut self.host(), &top),
+            },
+            dom_api::FocusedFrameTarget::Elsewhere => {
+                dom_api::set_focused_frame_elsewhere(&mut self.host(), &top);
+            }
         }
         self.perform_microtask_checkpoint();
     }
@@ -1271,18 +1338,25 @@ impl ScriptEngine for WasmEngine {
         root: FrameId,
         target: dom_api::FocusedFrameTarget,
     ) {
-        let Some((local_token, document)) = self
-            .tokens(root)
-            .and_then(|(token, _)| Some((token, self.root_document(root)?)))
-        else {
+        let Some(top) = self.root_document(root) else {
             return;
         };
+        let local = match target {
+            dom_api::FocusedFrameTarget::Local(token) => self.document_of_token_in(root, token),
+            _ => None,
+        };
+        let remote = match target {
+            dom_api::FocusedFrameTarget::Remote(token) => self.remote_owner_in(root, token),
+            _ => None,
+        };
         self.dom().mutate(|cx| {
-            let doc = document.get(cx.gc);
-            if target == dom_api::FocusedFrameTarget::Local(local_token) {
-                dom_api::init_focused_frame_local(cx, doc, doc);
+            let top = top.get(cx.gc);
+            if let Some(document) = &local {
+                dom_api::init_focused_frame_local(cx, top, document.get(cx.gc));
+            } else if let Some(owner) = &remote {
+                dom_api::init_focused_frame_remote(cx, top, owner.get(cx.gc));
             } else {
-                dom_api::init_focused_frame_elsewhere(cx, doc);
+                dom_api::init_focused_frame_elsewhere(cx, top);
             }
         });
     }
@@ -1331,7 +1405,14 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn local_root_frames_in_tree_order(&mut self, root: FrameId) -> Vec<FrameId> {
-        self.root_document(root).into_iter().map(|_| root).collect()
+        let Some(dom) = self.dom.as_ref() else {
+            return Vec::new();
+        };
+        self.frames
+            .in_tree_order(dom, root)
+            .into_iter()
+            .map(|(_, frame)| frame.id)
+            .collect()
     }
 
     fn all_frames(&mut self) -> Vec<FrameId> {
@@ -1339,26 +1420,31 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn local_root_frames(&mut self, root: FrameId) -> Vec<FrameId> {
-        self.local_root_frames_in_tree_order(root)
+        self.dom
+            .as_ref()
+            .map(|dom| self.frames.ids_in(dom, root))
+            .unwrap_or_default()
     }
 
     fn local_root_documents_in_tree_order(&mut self, root: FrameId) -> Vec<NodeId> {
-        if let Some(documents) = self.root(root).and_then(|r| r.rendering_documents.as_ref()) {
-            return documents.clone();
-        }
-        let Some(document) = self.root_document(root) else {
+        let Some(dom) = self.dom.as_ref() else {
             return Vec::new();
         };
-        self.dom().read(|cx| vec![cx.node_id(document.get(cx.gc))])
+        self.frames
+            .in_tree_order(dom, root)
+            .into_iter()
+            .map(|(document, _)| document)
+            .collect()
     }
 
     fn local_root_begin_rendering_update(&mut self, root: FrameId) {
+        let documents = self
+            .dom
+            .as_ref()
+            .map(|dom| self.frames.walk_documents_in(dom, root))
+            .unwrap_or_default();
         if let Some(r) = self.root_mut(root) {
-            r.rendering_documents = None;
-        }
-        let docs = self.local_root_documents_in_tree_order(root);
-        if let Some(r) = self.root_mut(root) {
-            r.rendering_documents = Some(docs);
+            r.rendering_documents = Some(documents);
         }
     }
 

@@ -225,8 +225,7 @@ pub enum FrameRequest {
 /// The steps for what happened to the iframes, and the script elements
 /// to prepare, since the last time (`Cx::take_element_changes`), in order:
 /// a script runs after the iframes before it in tree order got their
-/// browsing contexts. A host whose engine makes no window for one
-/// (`ScriptHost::create_window_realm`) gives no iframe one.
+/// browsing contexts.
 pub fn update_elements<H: FrameHost>(host: &mut H) {
     // The blob URLs registered and revoked, before the loads the iframes'
     // and scripts' steps may start of them.

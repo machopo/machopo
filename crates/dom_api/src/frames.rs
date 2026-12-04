@@ -610,6 +610,45 @@ impl<E: FrameEngine> Frames<E> {
             .collect()
     }
 
+    /// Local root `root`'s tree's documents in tree order, walked now:
+    /// its own first, none if it shows no document.
+    pub fn walk_documents_in(&self, dom: &Dom, root: FrameId) -> Vec<NodeId> {
+        let Some(top) = self.get(root) else {
+            return Vec::new();
+        };
+        dom.read(|cx| {
+            crate::documents_in_tree_order(cx, top.document.get(cx.gc))
+                .into_iter()
+                .map(|document| cx.node_id(document))
+                .collect()
+        })
+    }
+
+    /// The frames of local root `root` in tree order, each with the
+    /// document it shows: as the rendering update under way walked them
+    /// (`LocalRootData::rendering_documents`), one whose frame went since
+    /// left out; walked now with none.
+    pub fn in_tree_order(&self, dom: &Dom, root: FrameId) -> Vec<(NodeId, &LocalFrame<E>)> {
+        let walked;
+        let documents = match self
+            .local_root_data(root)
+            .and_then(|data| data.rendering_documents.as_ref())
+        {
+            Some(documents) => documents,
+            None => {
+                walked = self.walk_documents_in(dom, root);
+                &walked
+            }
+        };
+        documents
+            .iter()
+            .filter_map(|&document| {
+                let frame = self.of_document(dom, document)?;
+                (self.local_root_of(dom, frame.id) == Some(root)).then_some((document, frame))
+            })
+            .collect()
+    }
+
     pub fn get(&self, id: FrameId) -> Option<&LocalFrame<E>> {
         self.frames.get(&id)
     }

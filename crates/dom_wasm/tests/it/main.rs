@@ -2,8 +2,8 @@
 //! (`wit`), a C guest calls the DOM through it (`guest`), the guests'
 //! wasm GC objects share the DOM's heap (`shared`), a DOM its engine owns
 //! is lent for the guests' turns (`lend`), the engine a page runs its
-//! scripts with (`engine`), and the guest's WASI:
-//! its waits and its output (`wasi`).
+//! scripts with (`engine`), a wasm document's child frames (`frames`),
+//! and the guest's WASI: its waits and its output (`wasi`).
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -14,6 +14,7 @@
 )]
 
 mod engine;
+mod frames;
 mod guest;
 mod lend;
 mod shared;
