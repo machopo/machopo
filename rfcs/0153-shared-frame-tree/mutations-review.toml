@@ -210,3 +210,65 @@ name = "V8: a new document leaves the workers of the one before"
 file = "crates/dom_js/src/engine.rs"
 from = '''                crate::frames::terminate_workers(state, &own);'''
 to = '''                let _ = &own;'''
+
+[[mutant]]
+name = "another local root's images go through this one's host"
+file = "crates/dom_api/src/frames.rs"
+from = '''            |document| frame_of(document).is_none_or(|&(_, _, in_root, _)| in_root),'''
+to = '''            |document| frame_of(document).is_none_or(|_| true),'''
+
+[[mutant]]
+name = "a child frame's image is asked for as its local root's"
+file = "crates/dom_api/src/frames.rs"
+from = '''                    .map_or((root, root_token), |&(_, frame, _, token)| (frame, token));'''
+to = '''                    .map_or((root, root_token), |_| (root, root_token));'''
+
+[[mutant]]
+name = "a local root's host is gone after its images"
+file = "crates/dom_api/src/frames.rs"
+from = '''                )
+            },
+        );
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.load_sink = Some(sink);'''
+to = '''                )
+            },
+        );
+        if let Some(data) = self.local_root_data_mut(root) {
+            drop(sink);'''
+
+[[mutant]]
+name = "another local root's scripts go through this one's host"
+file = "crates/dom_api/src/frames.rs"
+from = '''                .find(|&&(shown, _, in_root, _)| shown == document && in_root)'''
+to = '''                .find(|&&(shown, _, _, _)| shown == document)'''
+
+[[mutant]]
+name = "a local root's host is gone after its scripts"
+file = "crates/dom_api/src/frames.rs"
+from = '''                ))
+            },
+        );
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.load_sink = Some(sink);'''
+to = '''                ))
+            },
+        );
+        if let Some(data) = self.local_root_data_mut(root) {
+            drop(sink);'''
+
+[[mutant]]
+name = "another local root's sheets go through this one's host"
+file = "crates/dom_api/src/frames.rs"
+from = '''            .iter_in(dom, root)'''
+to = '''            .iter()'''
+
+[[mutant]]
+name = "a local root's host is gone after its sheets"
+file = "crates/dom_api/src/frames.rs"
+from = '''        }
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.load_sink = Some(sink);'''
+to = '''        }
+        if let Some(data) = self.local_root_data_mut(root) {
+            drop(sink);'''

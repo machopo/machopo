@@ -2188,15 +2188,22 @@ impl ScriptEngine for V8Engine {
     }
 
     fn local_root_send_image_fetches(&mut self, root: FrameId) {
-        crate::frames::send_image_fetches(self.state(), root);
+        let state = self.state();
+        state.frames.send_image_fetches(&mut state.dom, root);
     }
 
     fn local_root_send_script_fetches(&mut self, root: FrameId) {
-        crate::frames::send_script_fetches(self.state(), root);
+        let state = self.state();
+        state.frames.send_script_fetches(&mut state.dom, root);
     }
 
     fn local_root_send_sheet_fetches(&mut self, root: FrameId) {
-        crate::frames::send_sheet_fetches(self.state(), root);
+        let state = self.state();
+        let mut layout = state.layouts.lend_root(root);
+        state
+            .frames
+            .send_sheet_fetches(&mut state.dom, layout.as_deref_mut(), root);
+        state.layouts.restore_root(root, layout);
     }
 
     fn local_root_tell_title(&mut self, root: FrameId) {

@@ -1361,3 +1361,106 @@ fn a_local_roots_frame_is_where_the_browser_said_in_the_tree() {
     // The local root that was below it is its host's to destroy.
     assert!(engine.has_local_root(root));
 }
+
+/// The frames a loads' host was asked for a sheet and an image by.
+#[derive(Default)]
+struct Asks {
+    sheets: Vec<(dom_api::FrameId, String)>,
+    images: Vec<(dom_api::FrameId, String)>,
+}
+
+struct AskedSink(Rc<RefCell<Asks>>);
+
+impl dom_api::LoadSink for AskedSink {
+    fn start_fetch(
+        &mut self,
+        _: dom_api::FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn start_image_fetch(
+        &mut self,
+        frame: dom_api::FrameId,
+        _: dom::NodeId,
+        url: &str,
+        _: Option<&str>,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        self.0.borrow_mut().images.push((frame, url.to_owned()));
+        Some(1)
+    }
+    fn start_sheet_fetch(
+        &mut self,
+        frame: dom_api::FrameId,
+        _: dom::NodeId,
+        url: &str,
+        _: Option<dom::ScriptCors>,
+        _: Option<&str>,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        self.0.borrow_mut().sheets.push((frame, url.to_owned()));
+        Some(2)
+    }
+    fn register_blob_url(&self, _: dom_api::FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, _: dom_api::FrameId) {}
+}
+
+/// A `<link>` to a sheet and an `<img>`, each named `name`, in `parent`.
+fn sheet_and_image<'gc>(cx: &dom::Cx<'_, 'gc>, parent: dom::NodeRef<'gc>, name: &str) {
+    let document = cx.document_of(parent);
+    let link = cx.create_element(document, dom::QualName::html("link"));
+    cx.set_attribute(link, "rel", "stylesheet");
+    cx.set_attribute(link, "href", &format!("https://a.test/{name}.css"));
+    cx.append_child(parent, link).unwrap();
+    let img = cx.create_element(document, dom::QualName::html("img"));
+    cx.set_attribute(img, "src", &format!("https://a.test/{name}.png"));
+    cx.append_child(parent, img).unwrap();
+}
+
+/// What a local root's document asks for is asked of its loads' host as
+/// its frame's; another local root's waits for its own host.
+#[test]
+fn a_local_roots_document_loads_through_its_own_host() {
+    let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+    let page = engine.create_page();
+    let root_with = |engine: &mut WasmEngine, name: &str| {
+        let token = dom_api::new_frame_token();
+        let root = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
+        let document = engine
+            .create_window(root, "https://a.test/", Instant::now())
+            .unwrap();
+        engine.dom_mut().mutate(|cx| {
+            let document = document.get(cx.gc);
+            let html = cx.create_element(document, dom::QualName::html("html"));
+            cx.append_child(document, html).unwrap();
+            sheet_and_image(cx, html, name);
+        });
+        root
+    };
+    let root = root_with(&mut engine, "one");
+    let other = root_with(&mut engine, "two");
+    engine.perform_microtask_checkpoint();
+    let asks: Rc<RefCell<Asks>> = Rc::default();
+    for (root, expected) in [(root, "one"), (other, "two")] {
+        let mut local_root = engine.local_root(root).unwrap();
+        // None without a host: they wait.
+        local_root.send_sheet_fetches();
+        local_root.send_image_fetches();
+        local_root.set_load_sink(Box::new(AskedSink(asks.clone())));
+        local_root.send_sheet_fetches();
+        local_root.send_image_fetches();
+        let mut asks = asks.borrow_mut();
+        assert_eq!(
+            std::mem::take(&mut asks.sheets),
+            [(root, format!("https://a.test/{expected}.css"))]
+        );
+        assert_eq!(
+            std::mem::take(&mut asks.images),
+            [(root, format!("https://a.test/{expected}.png"))]
+        );
+    }
+}

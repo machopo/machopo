@@ -749,6 +749,117 @@ impl<E: FrameEngine> Frames<E> {
         })
     }
 
+    /// The images queued to fetch for local root `root`'s frames'
+    /// documents (and those no frame here shows), sent through `root`'s
+    /// load sink, each as its document's frame's; those of the other
+    /// local roots' stay queued in the DOM.
+    pub fn send_image_fetches(&mut self, dom: &mut Dom, root: FrameId) {
+        let Some(mut sink) = self
+            .local_root_data_mut(root)
+            .and_then(|data| data.load_sink.take())
+        else {
+            return;
+        };
+        // Which frame shows each document, read before the DOM is lent to
+        // the sending (which asks of each fetch's document).
+        let shown = self.shown_documents(dom, root);
+        let root_token = self.devtools_token(dom, root);
+        let frame_of = |document| shown.iter().find(|(shown, ..)| *shown == document);
+        crate::send_image_fetches_for(
+            dom,
+            sink.as_mut(),
+            |document| frame_of(document).is_none_or(|&(_, _, in_root, _)| in_root),
+            &|document| {
+                let (frame, token) = frame_of(document)
+                    .map_or((root, root_token), |&(_, frame, _, token)| (frame, token));
+                (
+                    frame,
+                    token.map(|token| token.to_string()),
+                    self.get(frame).map(|frame| frame.document.clone()),
+                )
+            },
+        );
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.load_sink = Some(sink);
+        }
+    }
+
+    /// The scripts queued to fetch for local root `root`'s frames'
+    /// documents, sent through `root`'s load sink; those of the other
+    /// local roots' stay queued.
+    pub fn send_script_fetches(&mut self, dom: &mut Dom, root: FrameId) {
+        let Some(mut sink) = self
+            .local_root_data_mut(root)
+            .and_then(|data| data.load_sink.take())
+        else {
+            return;
+        };
+        let shown = self.shown_documents(dom, root);
+        let frame_of = |document| {
+            shown
+                .iter()
+                .find(|&&(shown, _, in_root, _)| shown == document && in_root)
+                .and_then(|&(_, frame, _, token)| Some((self.get(frame)?, token)))
+        };
+        crate::send_script_fetches_for(
+            dom,
+            sink.as_mut(),
+            |document| frame_of(document).is_some(),
+            &|document| {
+                let (frame, token) = frame_of(document)?;
+                Some((
+                    frame.id,
+                    token.map(|token| token.to_string()),
+                    Some(frame.document.clone()),
+                ))
+            },
+        );
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.load_sink = Some(sink);
+        }
+    }
+
+    /// The sheets of the `<link>`s of local root `root`'s frames not asked
+    /// for yet, asked for now through `root`'s load sink, matched against
+    /// `root`'s layout, `layout`.
+    pub fn send_sheet_fetches(
+        &mut self,
+        dom: &mut Dom,
+        mut layout: Option<&mut dyn crate::FrameLayout>,
+        root: FrameId,
+    ) {
+        let Some(mut sink) = self
+            .local_root_data_mut(root)
+            .and_then(|data| data.load_sink.take())
+        else {
+            return;
+        };
+        let documents: Vec<(FrameId, Option<String>, NodeRoot)> = self
+            .iter_in(dom, root)
+            .map(|frame| {
+                (
+                    frame.id,
+                    self.devtools_token(dom, frame.id)
+                        .map(|token| token.to_string()),
+                    frame.document.clone(),
+                )
+            })
+            .collect();
+        for (frame, token, document) in documents {
+            crate::send_sheet_fetches(
+                dom,
+                layout.as_deref_mut(),
+                sink.as_mut(),
+                frame,
+                token,
+                &document,
+            );
+        }
+        if let Some(data) = self.local_root_data_mut(root) {
+            data.load_sink = Some(sink);
+        }
+    }
+
     /// The frame whose active document is `document`.
     pub fn of_document(&self, dom: &Dom, document: NodeId) -> Option<&LocalFrame<E>> {
         let frame = dom.read(|cx| crate::frame_tree::of_document_id(cx, document))?;

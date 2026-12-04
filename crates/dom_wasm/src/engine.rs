@@ -311,16 +311,6 @@ impl WasmEngine {
         ))
     }
 
-    /// `root`'s document's number, and those of every frame's document.
-    fn documents_of(&mut self, root: FrameId) -> (Option<NodeId>, Vec<NodeId>) {
-        let own = self.root_document(root);
-        let all = self.documents();
-        self.dom().read(|cx| {
-            let id = |document: &NodeRoot| cx.node_id(document.get(cx.gc));
-            (own.as_ref().map(id), all.iter().map(id).collect())
-        })
-    }
-
     /// The local roots of `page`.
     fn roots_of(&self, page: PageId) -> Vec<FrameId> {
         self.dom
@@ -1699,63 +1689,21 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn local_root_send_image_fetches(&mut self, root: FrameId) {
-        let Some(mut sink) = self.root_mut(root).and_then(|r| r.load_sink.take()) else {
-            return;
-        };
-        let token = self.tokens(root).map(|(_, token)| token.to_string());
-        let document = self.root_document(root);
-        // Its own document's, and those no frame here shows.
-        let (doc_id, shown) = self.documents_of(root);
-        dom_api::send_image_fetches_for(
-            self.dom(),
-            sink.as_mut(),
-            |doc| doc_id == Some(doc) || !shown.contains(&doc),
-            &|_| (root, token.clone(), document.clone()),
-        );
-        if let Some(r) = self.root_mut(root) {
-            r.load_sink = Some(sink);
+        if let Some(dom) = self.dom.as_mut() {
+            self.frames.send_image_fetches(dom, root);
         }
     }
 
     fn local_root_send_script_fetches(&mut self, root: FrameId) {
-        let Some(mut sink) = self.root_mut(root).and_then(|r| r.load_sink.take()) else {
-            return;
-        };
-        let token = self.tokens(root).map(|(_, token)| token.to_string());
-        let document = self.root_document(root);
-        // Its own document's, and those no frame here shows.
-        let (doc_id, shown) = self.documents_of(root);
-        dom_api::send_script_fetches_for(
-            self.dom(),
-            sink.as_mut(),
-            |doc| doc_id == Some(doc) || !shown.contains(&doc),
-            &|_| Some((root, token.clone(), document.clone())),
-        );
-        if let Some(r) = self.root_mut(root) {
-            r.load_sink = Some(sink);
+        if let Some(dom) = self.dom.as_mut() {
+            self.frames.send_script_fetches(dom, root);
         }
     }
 
     fn local_root_send_sheet_fetches(&mut self, root: FrameId) {
-        let Some(document) = self.root_document(root) else {
-            return;
-        };
-        let Some(mut sink) = self.root_mut(root).and_then(|r| r.load_sink.take()) else {
-            return;
-        };
-        let token = self.tokens(root).map(|(_, token)| token.to_string());
         if let Some(dom) = self.dom.as_mut() {
-            dom_api::send_sheet_fetches(
-                dom,
-                self.layouts.get_mut(root),
-                sink.as_mut(),
-                root,
-                token,
-                &document,
-            );
-        }
-        if let Some(r) = self.root_mut(root) {
-            r.load_sink = Some(sink);
+            self.frames
+                .send_sheet_fetches(dom, self.layouts.get_mut(root), root);
         }
     }
 

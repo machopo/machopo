@@ -1707,3 +1707,66 @@ fn a_local_roots_new_document_takes_the_frames_before_out_as_a_removal_does() {
     assert!(engine.child_frames(popup).is_empty());
     drop((first, second));
 }
+
+/// A loads' host that notes the frame each image is asked for by.
+struct ImageSink(Rc<RefCell<Vec<(FrameId, String)>>>);
+
+impl LoadSink for ImageSink {
+    fn start_fetch(
+        &mut self,
+        _: FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn start_image_fetch(
+        &mut self,
+        frame: FrameId,
+        _: NodeId,
+        url: &str,
+        _: Option<&str>,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        self.0.borrow_mut().push((frame, url.to_owned()));
+        Some(1)
+    }
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: &str) {}
+    fn frame_gone(&self, _: FrameId) {}
+}
+
+/// An image of a child frame's document is asked of its local root's
+/// loads' host as the child frame's, the root's own as the root's.
+#[test]
+fn a_child_frames_image_is_asked_for_as_its_frames() {
+    let url = "https://example.test/";
+    let (mut engine, root, _, _) = setup(url, OpenMode::Allow);
+    let asked: Rc<RefCell<Vec<(FrameId, String)>>> = Rc::default();
+    engine
+        .local_root(root)
+        .unwrap()
+        .set_load_sink(Box::new(ImageSink(asked.clone())));
+    run(
+        &mut engine,
+        root,
+        url,
+        "var html = document.documentElement || document.appendChild(document.createElement('html')); \
+         var frame = html.appendChild(document.createElement('iframe')); \
+         html.appendChild(new Image()).src = 'https://example.test/top.png'; \
+         frame.contentDocument.body.appendChild(frame.contentDocument.createElement('img')).src = \
+         'https://example.test/inner.png';",
+    );
+    engine.local_root(root).unwrap().send_image_fetches();
+    let child = engine.child_frames(root)[0];
+    let mut asked = asked.borrow().clone();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            (root, "https://example.test/top.png".to_owned()),
+            (child, "https://example.test/inner.png".to_owned()),
+        ]
+    );
+}

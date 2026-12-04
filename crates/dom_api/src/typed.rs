@@ -2655,6 +2655,12 @@ pub struct ConstructorInfo {
 
 /// A member's front end as the script host of the member's function (a
 /// member that calls script).
+///
+/// Of the frame tree's hooks it hands on those a new window's making asks
+/// (`window.open()` is the one frame operation a member runs itself):
+/// the rest are asked as frames are made and go, which is after the
+/// member, under the engine's own host (`update_elements`), and are the
+/// defaults here.
 pub struct FrontHost<'a, F>(pub &'a mut F);
 
 impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {

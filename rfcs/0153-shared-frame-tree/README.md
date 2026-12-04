@@ -182,6 +182,7 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 36. **window 的名字、opener、是不是 script 開的、是不是正在關閉搬到 `dom` 的 `Frame`，這份 RFC 加一個階段做**（2026-12-04）：這四樣是 browsing context 的，記在 window 上所以每次換文件都要從舊 window 帶到新 window、再把指向舊 window 的 opener 改指過來，而那段只有 `dom_js` 有（wasm 的 local root 導覽後名字是空的）。Blink 記在 `Frame` 上，換文件時不用帶。不選把帶的那段抽成 `dom_api` 的共用函式：搬到 `Frame` 之後整段會刪掉，是過渡。不選記成限制另開 RFC：和 token、sandbox 搬到 `Frame` 是同一類的事，這份 RFC 收尾時不該留著已知的落差。
 37. **opener 指向開它的 frame，不是 window**（2026-12-04）：讀的時候回那個 frame 現在的 window（Blink 的 `Frame::opener_` 是 `Member<Frame>`，`window.opener` 回 `opener->DomWindow()`）。opener 的 frame 導覽時什麼都不用改，local 和遠端的 opener 不用分兩個欄位。不選欄位搬到 frame 但仍指向 window：opener 的 frame 導覽後指著舊 window，換文件時還是要改指，只解決一半。frame 和 proxy 互換時 frame 物件會換，那時指向它的 opener 仍要跟著換。
 38. **local root 換文件時，舊文件底下的 frame 走共用的 `frames_gone`**（2026-12-04）：和 iframe 被拿掉同一條路（Blink 導覽走掉的子 frame 和被移除的 iframe 都是 `LocalFrame::Detach`）。原本 `dom_js` 的兩條路自己停 worker、拿掉記錄、重設 security token，沒有告訴 load sink（那些 frame 的 realm 建的 blob URL 沒人撤銷）、沒有逐個告訴 inspector realm 沒了。不選只補上告訴 load sink：仍是兩種做法。不選不動。
+39. **送圖片、script、stylesheet 請求的三個函式是 `dom_api` 的**（2026-12-04）：第 25 條留下來要看的載入那一批裡，`fetch()`、storage、cookie、blob URL 只有 V8 有、不動；這三個兩個 engine 各寫一份，V8 的走過 local root 底下每個 frame 的文件、請求掛在顯示文件的 frame 上，wasm 的只看 local root 自己的文件（wasm 的文件沒有子 frame，結果一樣）。V8 的沒有 engine 專屬的部分，搬成 `Frames` 的方法，兩個 engine 都呼叫（Blink 的 `ResourceFetcher` 跟著文件、和 script engine 無關）。不選不動（兩份留著）。
 
 
 ## 待決定

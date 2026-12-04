@@ -610,3 +610,24 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 ### 早期的 mutation 清單（2026-12-04）
 
 階段 1a 到 3c-2 的清單裡有約 94 條套不上現在的程式（後面的階段把那些程式搬走或改寫了）。決定不處理：它們是當時那一段的紀錄，現在的行為由 `mutations-stage4c.toml`、`mutations-review.toml`、`mutations-stage6.toml` 守。
+
+### 5 的後續：`FrontHost` 沒轉的 hook（2026-12-04）
+
+查過，不用轉。成員函式經過 `FrontHost` 會走到的 frame 操作只有 `window.open()`（`open_window`），它用的 hook（`with_frames`、`new_root_realms`、`create_window_realm`、`set_realm_origin`、`realm_made`、`script_stack`）都有轉。沒轉的九個（`terminate_workers`、`realms_gone`、`local_root_gone`、`unload_frame_document`、`child_view_removed`、`child_view_created`、`window_leaving`、`make_remote_window_proxy`、`script_on_stack`）只在建、拆、換 frame 時問，那些都在成員函式之後、engine 自己的 host 底下跑（`update_elements`，或 engine 的方法）。在 `FrontHost` 的註解寫明；沒有改程式。之後如果有成員函式自己拆 frame，要先補轉。
+
+### 5 的後續：第 25 條留下的載入那一批（2026-12-04）
+
+已決定的事項第 39 條。
+
+- `fetch()`、storage、cookie、blob URL（`dom_js` 的 `send_fetches`、`open_storage_area`、`cookie_call`、`send_storage_changes`、`register_blob_url`、`revoke_blob_url`）：只有 V8 有（wasm 沒有這些功能），沒有重複，不動。
+- 送圖片、script、stylesheet 請求的三個：`dom_js` 的 `frames::send_image_fetches`、`send_script_fetches`、`send_sheet_fetches` 原樣搬成 `dom_api` 的 `Frames::send_image_fetches`、`send_script_fetches`、`send_sheet_fetches`（stylesheet 的那個把 local root 的 layout 當參數），兩個 engine 的 `ScriptEngine` 方法都呼叫它們；wasm 自己的三份和 `documents_of` 拿掉。
+
+**wasm 的行為**：wasm 的文件沒有子 frame（iframe 不建子文件），所以圖片和 stylesheet 的結果和原本一樣。script 有一處不同：原本「沒有任何 frame 顯示的文件」的 script 請求也會經由 local root 送，現在照 V8 的只送 local root 底下的 frame 顯示的文件的；沒有 frame 顯示的文件的 script 本來就不準備、不排請求，沒有看得到的差別。
+
+決定這一條時說「wasm 子 frame 文件的資源不會送」是錯的前提（wasm 根本沒有子 frame）；這個改動是去掉重複，不是修行為。
+
+新的測試：`dom_wasm` 的 `engine::a_local_roots_document_loads_through_its_own_host`（兩個 local root：沒有 load sink 時不送、各自的資源只經由自己的 sink、掛在自己的 frame 上）。子 frame 的歸屬由 `dom_js` 既有的測試守。
+
+另一個新的測試：`dom_js` 的 `window_open::a_child_frames_image_is_asked_for_as_its_frames`（子 frame 文件的圖片掛在子 frame 上；mutation 第一輪漏的那條，原本沒有測試守）。
+
+**Mutation test**：`mutations-review.toml` 加 7 條（三個函式各自：別的 local root 的不經過這個的 sink、送完 sink 放回去；圖片掛在顯示它的 frame），全抓到。**跑過的**：fmt、clippy、`sanity.py` 七項、`cargo test --workspace --no-fail-fast`（60 個 binary，沒有失敗）。

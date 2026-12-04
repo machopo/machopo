@@ -584,89 +584,17 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
     }
 }
 
-/// The images queued to fetch for local root `root`'s subtree (or detached
-/// documents shown in no local root), sent through `root`'s load sink; fetches
-/// belonging to other local roots remain queued in the DOM.
-pub(crate) fn send_image_fetches(state: &mut crate::state::State, root: FrameId) {
-    let Some(mut sink) = state
-        .frames
-        .local_root_data_mut(root)
-        .and_then(|data| data.load_sink.take())
-    else {
-        return;
-    };
-    let frames = &state.frames;
-    // Which frame shows each document, read before the DOM is lent to
-    // the sending (which asks of each fetch's document).
-    let shown = frames.shown_documents(&state.dom, root);
-    let root_token = frames.devtools_token(&state.dom, root);
-    let frame_of = |document| shown.iter().find(|(shown, ..)| *shown == document);
-    dom_api::send_image_fetches_for(
-        &mut state.dom,
-        sink.as_mut(),
-        |document| frame_of(document).is_none_or(|&(_, _, in_root, _)| in_root),
-        &|document| {
-            let (frame, token) = frame_of(document)
-                .map_or((root, root_token), |&(_, frame, _, token)| (frame, token));
-            (
-                frame,
-                token.map(|token| token.to_string()),
-                frames.get(frame).map(|frame| frame.document.clone()),
-            )
-        },
-    );
-    if let Some(data) = state.frames.local_root_data_mut(root) {
-        data.load_sink = Some(sink);
-    }
-}
-
 /// Sends queued image fetches for every local root through its own load sink.
 pub(crate) fn send_all_image_fetches(state: &mut crate::state::State) {
     for root in state.frames.local_root_ids() {
-        send_image_fetches(state, root);
-    }
-}
-
-/// The scripts queued to fetch for local root `root`'s subtree, sent through
-/// `root`'s load sink; fetches belonging to other local roots remain queued.
-pub(crate) fn send_script_fetches(state: &mut crate::state::State, root: FrameId) {
-    let Some(mut sink) = state
-        .frames
-        .local_root_data_mut(root)
-        .and_then(|data| data.load_sink.take())
-    else {
-        return;
-    };
-    let frames = &state.frames;
-    let shown = frames.shown_documents(&state.dom, root);
-    let frame_of = |document| {
-        shown
-            .iter()
-            .find(|&&(shown, _, in_root, _)| shown == document && in_root)
-            .and_then(|&(_, frame, _, token)| Some((frames.get(frame)?, token)))
-    };
-    dom_api::send_script_fetches_for(
-        &mut state.dom,
-        sink.as_mut(),
-        |document| frame_of(document).is_some(),
-        &|document| {
-            let (frame, token) = frame_of(document)?;
-            Some((
-                frame.id,
-                token.map(|token| token.to_string()),
-                Some(frame.document.clone()),
-            ))
-        },
-    );
-    if let Some(data) = state.frames.local_root_data_mut(root) {
-        data.load_sink = Some(sink);
+        state.frames.send_image_fetches(&mut state.dom, root);
     }
 }
 
 /// Sends queued script fetches for every local root through its own load sink.
 pub(crate) fn send_all_script_fetches(state: &mut crate::state::State) {
     for root in state.frames.local_root_ids() {
-        send_script_fetches(state, root);
+        state.frames.send_script_fetches(&mut state.dom, root);
     }
 }
 
@@ -698,48 +626,6 @@ pub(crate) fn tell_lifecycle(
         .and_then(|data| data.client.as_mut())
     {
         client.document_lifecycle(token, is_top, id, loader, event);
-    }
-}
-
-/// The sheets of the `<link>`s of local root `root`'s frames not asked for
-/// yet, asked for now through `root`'s load sink, matched against `root`'s
-/// layout.
-pub(crate) fn send_sheet_fetches(state: &mut crate::state::State, root: FrameId) {
-    let Some(mut sink) = state
-        .frames
-        .local_root_data_mut(root)
-        .and_then(|data| data.load_sink.take())
-    else {
-        return;
-    };
-    let documents: Vec<(FrameId, Option<String>, NodeRoot)> = state
-        .frames
-        .iter_in(&state.dom, root)
-        .map(|frame| {
-            (
-                frame.id,
-                state
-                    .frames
-                    .devtools_token(&state.dom, frame.id)
-                    .map(|token| token.to_string()),
-                frame.document.clone(),
-            )
-        })
-        .collect();
-    let mut layout = state.layouts.lend_root(root);
-    for (frame, token, document) in documents {
-        dom_api::send_sheet_fetches(
-            &mut state.dom,
-            layout.as_deref_mut(),
-            sink.as_mut(),
-            frame,
-            token,
-            &document,
-        );
-    }
-    state.layouts.restore_root(root, layout);
-    if let Some(data) = state.frames.local_root_data_mut(root) {
-        data.load_sink = Some(sink);
     }
 }
 
