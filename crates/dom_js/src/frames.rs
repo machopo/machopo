@@ -1,9 +1,8 @@
-//! The engine's pages, local roots, and browsing contexts (Blink's
-//! `blink::Page`, `WebFrameWidgetImpl` / local root `LocalFrame`, and child
-//! `LocalFrame`s, each with its `LocalWindowProxy`'s context): each local root
-//! owns a subtree of frames (itself plus a child frame for each connected
-//! `<iframe>`), its own `EventHandler`, `LoadSink`, `FrameClient`,
-//! `StorageHost`, `InputMonitor`, and V8 inspector `context_group`.
+//! What the V8 engine keeps of its own with a frame's records (Blink's
+//! `LocalWindowProxy`, a `LocalFrame`'s): each frame's realm and its
+//! modules, each local root's inspector context group; and what the
+//! frames' operations, the engine's as any's, ask of V8 as a realm is
+//! made, leaves its window or goes.
 
 use dom::{Dom, NodeId, NodeRoot, Window};
 use dom_api::{DevToolsFrameToken, FrameId, FrameRequest, PageId};
@@ -57,8 +56,8 @@ pub(crate) fn new_frame(
     )
 }
 
-/// `frame`'s realm and document are `frame`'s now (`Frames::set`): its
-/// modules stay if the realm did (the initial `about:blank`'s window
+/// Record `frame` is its frame's from now (`Frames::set`), in place of
+/// the one before: its modules stay if the realm did (the initial `about:blank`'s window
 /// reused).
 pub(crate) fn set_frame(frames: &mut Frames, frame: Frame) {
     let id = frame.id;

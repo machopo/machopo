@@ -93,7 +93,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         &mut self,
         root: dom_api::FrameId,
         data: &dom_api::LocalRootData<crate::frames::V8Frames>,
-        _removed: &[crate::frames::Frame],
     ) {
         crate::frames::local_root_gone(self.scope, root, data.engine.context_group);
     }

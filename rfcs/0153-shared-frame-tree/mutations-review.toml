@@ -170,3 +170,27 @@ name = "wasm: a local root's later document counts as its first"
 file = "crates/dom_wasm/src/engine.rs"
 from = '''        let first = self.frames.get(frame).is_none();'''
 to = '''        let first = true;'''
+
+[[mutant]]
+name = "a new proxy's window has no origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    cx.set_remote_window_origin(window, replicated_origin(replication));'''
+to = '''    let _ = replicated_origin(replication);'''
+
+[[mutant]]
+name = "a new proxy's frame has no DevTools token"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    frame_tree::set_tokens(cx, id, token.0, devtools_token);'''
+to = '''    let _ = devtools_token;'''
+
+[[mutant]]
+name = "a new proxy's frame has no sandbox flags"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    frame_tree::set_replicated_sandbox(cx, id, replication.sandbox);'''
+to = '''    let _ = replication.sandbox;'''
+
+[[mutant]]
+name = "a proxy the browser calls the main frame isn't"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            if init.is_main_frame {'''
+to = '''            if false {'''

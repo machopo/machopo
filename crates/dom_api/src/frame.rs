@@ -20,10 +20,11 @@ pub use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PortId, Remo
 use crate::ScriptHost;
 use elise::Persistent;
 
-/// A browsing context's number, the engine's and its host's: the window
-/// its realm has changes as it navigates, the number stays. Outside the
-/// renderer a frame is known by its token instead ([`LocalFrameToken`]),
-/// which the engine keeps with it.
+/// A frame's number, the DOM's, which gives it as the frame is made: the
+/// engine and its host keep what is theirs of a frame by it, and the
+/// window its realm has changes as it navigates while the number stays.
+/// Outside the renderer a frame is known by its token instead
+/// ([`LocalFrameToken`]), which is on the DOM's frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FrameId(pub u64);
 
@@ -430,14 +431,11 @@ fn create_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) -> Option
     host.mutate(|cx| {
         let document = document.get(cx.gc);
         fill_initial_about_blank(cx, document);
-        // Its frame is its host's, made with its realm (which leaves
-        // showing the document to here); a host that keeps no frames has
-        // it made here.
-        let owner = owner.get(cx.gc);
-        let frame = cx
-            .content_frame(owner)
-            .unwrap_or_else(|| cx.create_child_frame(owner));
-        cx.set_frame_document(frame, document);
+        // Its frame was made with its realm, which leaves showing the
+        // document to here.
+        if let Some(frame) = cx.content_frame(owner.get(cx.gc)) {
+            cx.set_frame_document(frame, document);
+        }
     });
     Some(owner)
 }
@@ -667,7 +665,7 @@ impl<'gc> crate::typed::Root<'gc> for OpenUrl {
     }
 }
 
-/// What `window.open` asks its host to open (`ScriptHost::open_window`).
+/// What `window.open` asks to be opened (`frame_ops::open_window`).
 #[derive(Debug, Clone, Copy)]
 pub struct WindowOpen<'a> {
     /// What it navigates to once made, resolved (empty: none, it stays
@@ -681,7 +679,7 @@ pub struct WindowOpen<'a> {
     pub noopener: bool,
 }
 
-/// What the host made of a new window (`ScriptHost::open_window`).
+/// What was made of a new window (`frame_ops::open_window`).
 pub enum OpenedWindow {
     /// None opened (the popup blocker).
     Blocked,

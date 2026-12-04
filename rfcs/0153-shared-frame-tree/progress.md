@@ -543,3 +543,12 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 - Mutation test：`mutations-review.toml` 共 25 條，全抓到（這一段 19 條；第一輪漏 4 條：1 條是上面那個多餘的判斷，刪掉；3 條補測試）。
 
 **看到、沒動的**：frame 換文件時 window 的 opener、名字、是不是 script 開的從舊 window 帶到新 window，這段還只在 `dom_js`（`create_window_reusing`，就在上面那次呼叫之前）；wasm 的 local root 導覽之後新 window 的名字是空的。和上面「清潔度」那項的重複迴圈是同一段，要一起處理。
+
+**不用選擇的清理**（2026-12-04）：
+
+- 建 proxy 的三處（`create_remote_frame`、`swap_local_to_remote`、`swap_local_root_to_remote`）各寫一次的「建遠端 window、設 origin、寫 token 和 sandbox」併成 `frame_ops` 的 `new_proxy`；三處各有的「找不到新 window 的 frame」分支到不了（`Cx::create_remote_window` 一定建），其中一處在不可逆的拆除之後，都拿掉，改成 `new_proxy` 裡一個 `expect`。
+- `create_child_frame` 裡「host 沒建 frame 就在這裡建」的分支到不了（`frame_ops::create_child` 一定建），拿掉。
+- `ScriptHost::local_root_gone` 沒有 engine 用的 `removed` 參數拿掉。
+- 過時的註解：`dom_js` 的 `frames.rs` 的模組說明、`dom_api` 的 `FrameId` 和 `WindowOpen`、`dom` 的 `agent_cluster.rs`、`dom_wasm` 的 `lib.rs`。
+- 文件：`docs/architecture.md`（`dom`、`dom_api`、`dom_wasm`、`dom_js` 四列和 frame token 那一段）、`docs/test-gaps.md`（三列放錯位置的表格搬回表裡、一個已刪的函式名）、`crates/dom_api/README.md`、`crates/dom_js/README.md`、`crates/dom_wasm/README.md` 裡舊的 hook 名、欄位和預設值。
+- Mutation test：`mutations-review.toml` 加 `new_proxy` 的 4 條，共 29 條，全抓到。較早的清單裡指著那三處的幾條（4c 的 proxy 的 origin、token、sandbox 等）原文不在了，和其他套不上的一起處理。

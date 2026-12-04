@@ -36,8 +36,8 @@ pub enum AgentClusterKey {
 /// An agent cluster (`Cx::context_agent_cluster`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentCluster {
-    /// The browsing context group's number (`Cx::set_page_group`); 0 for a
-    /// page given none.
+    /// The browsing context group's number (`Cx::page_group`); 0 for a
+    /// document of no page.
     group: u64,
     key: AgentClusterKey,
 }

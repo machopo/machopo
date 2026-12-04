@@ -231,8 +231,28 @@ pub fn destroy_local_root<H: ScriptHost>(
             sink.frame_gone(frame.id);
         }
     }
-    host.local_root_gone(root, &data, &removed);
+    host.local_root_gone(root, &data);
     Some(removed)
+}
+
+/// A new proxy at `parent` (Blink's `RemoteFrame`, with what the browser
+/// replicated to it): its window, of the name and origin `replication`
+/// tells, and its frame, which the browser knows by `token` and DevTools
+/// by `devtools_token`, sandboxed as told. The window and its frame's
+/// number.
+fn new_proxy<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    token: RemoteFrameToken,
+    devtools_token: crate::DevToolsFrameToken,
+    replication: &FrameReplicationState,
+    parent: dom::RemoteWindowParent<'gc>,
+) -> (Persistent<dom::RemoteWindow>, FrameId) {
+    let window = cx.create_remote_window(token.0, replication.name.clone(), parent);
+    cx.set_remote_window_origin(window, replicated_origin(replication));
+    let id = frame_tree::of_remote_window(cx, window).expect("a new remote window's frame");
+    frame_tree::set_tokens(cx, id, token.0, devtools_token);
+    frame_tree::set_replicated_sandbox(cx, id, replication.sandbox);
+    (Persistent::new(cx.gc, window), id)
 }
 
 /// `destroy_local_root` for a main frame whose document goes to another
@@ -252,20 +272,15 @@ pub fn swap_local_root_to_remote<H: ScriptHost>(
         return false;
     };
     host.window_leaving(root);
-    let made = host.with_frames(|frames, dom| {
+    let (window, id) = host.with_frames(|frames, dom| {
         let (window, id) = dom.mutate(|cx| {
-            let window = cx.create_remote_window(
-                init.token.0,
-                init.replication.name.clone(),
+            new_proxy(
+                cx,
+                init.token,
+                init.devtools_token,
+                &init.replication,
                 dom::RemoteWindowParent::Top(cx.page(init.page.0)),
-            );
-            cx.set_remote_window_origin(window, replicated_origin(&init.replication));
-            let id = frame_tree::of_remote_window(cx, window);
-            if let Some(id) = id {
-                frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
-                frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
-            }
-            (Persistent::new(cx.gc, window), id)
+            )
         });
         // What opened through it keeps it as its opener: before the
         // local root's windows' are cleared with it.
@@ -274,11 +289,8 @@ pub fn swap_local_root_to_remote<H: ScriptHost>(
             &WindowRoot::Local(before),
             &WindowRoot::Remote(window.clone()),
         );
-        Some((window, id?))
+        (window, id)
     });
-    let Some((window, id)) = made else {
-        return false;
-    };
     let removed = destroy_local_root(host, root).unwrap_or_default();
     // The page's main frame is the proxy now.
     host.with_frames(|_, dom| dom.mutate(|cx| frame_tree::set_main_frame(cx, id)));
@@ -399,20 +411,19 @@ pub fn create_remote_frame<H: ScriptHost>(host: &mut H, init: RemoteFrameInit) {
                 }
                 None => dom::RemoteWindowParent::Top(cx.page(init.page.0)),
             };
-            let window =
-                cx.create_remote_window(init.token.0, init.replication.name.clone(), parent);
-            cx.set_remote_window_origin(window, replicated_origin(&init.replication));
-            let id = frame_tree::of_remote_window(cx, window);
-            if let Some(id) = id {
-                frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
-                frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
-                if init.is_main_frame {
-                    frame_tree::set_main_frame(cx, id);
-                }
+            let made = new_proxy(
+                cx,
+                init.token,
+                init.devtools_token,
+                &init.replication,
+                parent,
+            );
+            if init.is_main_frame {
+                frame_tree::set_main_frame(cx, made.1);
             }
-            (Persistent::new(cx.gc, window), id)
+            made
         });
-        Some((window, id?))
+        Some((window, id))
     });
     let Some((window, id)) = made else {
         return;
@@ -482,23 +493,16 @@ pub fn swap_local_to_remote<H: ScriptHost>(
     let replaced = removed.into_iter().find(|removed| removed.id == frame_id);
     let (window, id) = host.with_frames(|_, dom| {
         dom.mutate(|cx| {
-            let owner_ref = owner.get(cx.gc);
-            let window = cx.create_remote_window(
-                remote_token.0,
-                replication.name.clone(),
-                dom::RemoteWindowParent::Owner(owner_ref),
-            );
-            cx.set_remote_window_origin(window, replicated_origin(&replication));
-            let id = frame_tree::of_remote_window(cx, window);
-            if let Some(id) = id {
-                // DevTools knows it by what it knew the frame it replaces by.
-                frame_tree::set_tokens(cx, id, remote_token.0, devtools_token);
-                frame_tree::set_replicated_sandbox(cx, id, replication.sandbox);
-            }
-            (Persistent::new(cx.gc, window), id)
+            // DevTools knows it by what it knew the frame it replaces by.
+            new_proxy(
+                cx,
+                remote_token,
+                devtools_token,
+                &replication,
+                dom::RemoteWindowParent::Owner(owner.get(cx.gc)),
+            )
         })
     });
-    let id = id?;
     host.child_view_removed(local_root, frame_id);
     host.make_remote_window_proxy(&window, replaced.as_ref().map(|replaced| &replaced.engine));
     host.with_frames(|frames, _| {

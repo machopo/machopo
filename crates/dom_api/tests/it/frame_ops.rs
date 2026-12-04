@@ -1377,7 +1377,7 @@ fn a_local_root_comes_with_its_frame_and_goes_with_all_below_it() {
             "workers 2".to_owned(),
             format!("sink {}", tree.root.0),
             format!("sink {}", tree.child.0),
-            format!("gone {0} {0} {0},{1} true true", tree.root.0, tree.child.0),
+            format!("gone {0} {0} true", tree.root.0),
         ]
     );
     let (opener, remote_there) = dom.read(|cx| {
@@ -1388,6 +1388,9 @@ fn a_local_root_comes_with_its_frame_and_goes_with_all_below_it() {
         )
     });
     assert!(!opener && !remote_there);
+    assert!(dom.read(|cx| {
+        cx.is_discarded(tree.document.get(cx.gc)) && cx.is_discarded(tree.child_document.get(cx.gc))
+    }));
     {
         let frames = dom.1.frames.borrow();
         assert!(!frames.has_local_root(tree.root));
@@ -1407,7 +1410,7 @@ fn a_local_root_comes_with_its_frame_and_goes_with_all_below_it() {
         hooks(&dom),
         [
             "workers 0".to_owned(),
-            format!("gone {0} {0}  true true", second.0)
+            format!("gone {0} {0} true", second.0)
         ]
     );
     assert!(!dom.1.frames.borrow().has_local_root(second));
@@ -1485,7 +1488,7 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
         [
             format!("leaving {}", tree.root.0),
             "workers 2".to_owned(),
-            format!("gone {0} {0} {0},{1} true true", tree.root.0, tree.child.0),
+            format!("gone {0} {0} true", tree.root.0),
             "proxy true".to_owned(),
         ]
     );
