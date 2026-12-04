@@ -1,20 +1,28 @@
 # RFC 0153：engine 共用的 frame 樹
 
 - 開始日期：2026-12-03
-- 狀態：👍 已接受：2026-12-03
+- 狀態：✅ 已完成：2026-12-04
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖軌道 D 的 **`E2`**。路線圖把它排在 `E1`（wasm 文件的子 frame）的草稿之後；`E1` 開始前要定的那一題（engine 每個 renderer 一個還是每個 frame 一個）已經由 [RFC 0136](../0136-multi-local-root-foundation/README.md) 的「已決定的事項」第 5 條定了、也上線了，所以這份先做，`E1` 之後另開一份（「理由和其他做法」的「順序」）。
 
 ## 摘要
 
-renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們之間 parent、owner 的關係）現在記在 `dom_js` 裡，和 V8 的程式寫在一起，`dom_wasm` 沒有對應。這份把它搬到兩個 engine 共用的地方，生命週期的操作（建子 frame、導覽、local 和 remote 互換、丟棄）只寫一份，engine 只留自己的那一段。JS 文件的行為不變。
+renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們之間 parent、owner 的關係）原本記在 `dom_js` 裡，和 V8 的程式寫在一起，`dom_wasm` 沒有對應。這份把它搬到兩個 engine 共用的地方：
 
-選了做到底的做法 B（「已決定的事項」）。frame 和 page 是 `dom` 的 heap 上的 GC 物件，`<iframe>` 指向 frame（Blink 的 `HTMLFrameOwnerElement::content_frame_`），操作在 `dom_api`。原型（2026-12-03，不合併）回答了動手前最不確定的一題：host 的物件留在 heap 外面時，借用寫得順，退回做法 A（表原樣搬到 `dom_api`，資料模型不變）的條件沒有碰到。
+- **frame 和 page 是 `dom` 的 heap 上的 GC 物件**，`<iframe>` 指向 frame（Blink 的 `HTMLFrameOwnerElement::content_frame_`），local 和遠端的 frame 是同一個型別、同一棵樹。frame 的 token、Browser 複製來的狀態，和 browsing context 的名字、opener、是不是 script 開的、是不是正在關閉都記在 frame 上。
+- **host 和 engine 的資料是 `dom_api` 的一張表**（`Frames<E>`），用 frame 的編號查，engine 的部分是型別參數。
+- **生命週期的操作只寫一份，在 `dom_api`**（建子 frame、開 window、frame 走了的收尾、local 和遠端互換、local root 的建立和銷毀、送圖片、script、stylesheet 的請求）；engine 專屬的步驟是 `ScriptHost` 的 hook。
+- **`dom_wasm` 用同一份**：它記遠端的 frame，在別的 process 底下的 wasm local root 知道自己在樹的哪裡。
+
+選的是做到底的做法 B（「已決定的事項」第 2 條）；不合併的原型（2026-12-03）先確認了 host 的物件留在 heap 外面時借用寫得順。
+
+草稿的目標是「JS 文件的行為不變」。大部分是；刻意改的和順手修掉的列在「詳細設計」的「和原本不同的行為」。
 
 ## 動機
 
-現況（2026-12-03 盤點，`details.md` 的「現況」）：
+做之前的樣子（2026-12-03 盤點，`details.md` 的「現況」）：
 
 - **同一棵樹記在三個地方**，靠每個操作手動保持一致：
   - `dom_js` 的 `Frames`（`crates/dom_js/src/frames.rs`）：page、local root、frame、遠端 frame 四張表，frame 記著 parent、owner、文件、token。
@@ -31,24 +39,26 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 1. frame 樹只記一份，兩個 engine 用同一份。
 2. 生命週期的操作只寫一份，engine 專屬的部分是它實作的 hook（Blink 的 `core/frame` 和 `WindowProxy` 的分法）。
 3. `dom_wasm` 改用同一份：遠端 frame 的訊息不再是空實作，在別的 process 底下的 wasm local root 知道自己在樹裡的位置。
-4. JS 文件的行為不變：現有的測試結果不變就是驗收。
+4. JS 文件的行為不變：現有的測試結果不變就是驗收（做完時不同的那幾處在「詳細設計」的「和原本不同的行為」）。
 
 **不在範圍內**：
 
-- wasm 文件的子 frame（wasm 嵌 wasm，或 wasm 文件嵌 JS、跨網站的文件）：`E1`，之後另一份 RFC。這份做完時 `dom_wasm` 的 `create_window` 對不是 local root 的 frame 照舊回 `None`。
+- wasm 文件的子 frame（wasm 嵌 wasm，或 wasm 文件嵌 JS、跨網站的文件）：`E1`，之後另一份 RFC。`dom_wasm` 不實作建子 frame 的 realm 的 hook，wasm 文件的 iframe 沒有子文件；wasm 文件也開不了新 window（`FrameEngine::OPENS_WINDOWS`）。
 - wasm guest 碰得到的 window 成員（`parent`、`postMessage`）：`machopo:dom` 的 WIT 不變。
 - 每個 frame 一個 engine（同一個 renderer 裡兩種 engine 的 frame）：不做，理由在「理由和其他做法」。
 - Browser 的 `FrameTree`、`protocol` 的訊息、`renderer` 經過 `ScriptEngine` 拿 `FrameId` 的用法：不動。`FrameId` 留著當編號。
+- 別的 process 的 window 送給 wasm 文件的訊息：`dom_wasm` 明寫成不收（第 31 條），guest 收不收、用什麼格式是另一個功能。
 - 不在樹上還留著的 frame（bfcache）。
 
-要解決的 `docs/limitations.md` 裡的限制：「wasm 文件的 iframe 沒有子文件」那一條的最後一句（wasm 的 engine 不記遠端的 frame，那個 renderer 不知道文件在 frame 樹的哪裡），階段 4 做完時拿掉；那一條其他的部分是 `E1` 的。`docs/test-gaps.md` 的「能補、還沒補的測試空缺」裡，JS 文件的 iframe 裡的 wasm 文件那一項的後半（每個遠端 frame 的訊息在 `dom_wasm` 補測試）也在階段 4。
+解決的 `docs/limitations.md` 裡的限制：「wasm 文件的 iframe 沒有子文件」那一條原本的最後一句（wasm 的 engine 不記遠端的 frame，那個 renderer 不知道文件在 frame 樹的哪裡），拿掉了；那一條其他的部分是 `E1` 的，並且加上這份明寫出來的兩件（訊息被丟掉、開不了新 window）。`docs/test-gaps.md` 的「能補、還沒補的測試空缺」裡，JS 文件的 iframe 裡的 wasm 文件那一項的後半（每個遠端 frame 的訊息在 `dom_wasm` 有測試）也補了。
 
 ## 設計概要
 
 給之後改這部分程式的人：
 
-- **加一個 frame 樹的功能只改一處**。例如要記一個新的、從 Browser 複製過來的 frame 狀態：現在要改 `dom_js` 的 `RemoteFrame`、`dom` 的 `RemoteWindow`，`dom_wasm` 不會有；做完之後改 frame 物件一處，兩個 engine 都有。
-- **寫一個新的 engine 不用抄 frame 樹**：它實作幾個 hook（建這個 frame 的 realm、realm 不用了、local 和 remote 互換時 global proxy 怎麼接），樹和操作是共用的。
+- **加一個 frame 樹的功能只改一處**。例如要記一個新的、從 Browser 複製過來的 frame 狀態：原本要改 `dom_js` 的 `RemoteFrame`、`dom` 的 `RemoteWindow`，`dom_wasm` 不會有；現在改 `dom` 的 `Frame` 一處，兩個 engine 都有。
+- **寫一個新的 engine 不用抄 frame 樹**：它實作 `ScriptHost` 的幾個 hook（建這個 frame 的 realm、realm 不用了、local 和 remote 互換時 global proxy 怎麼接），樹和操作是共用的。**這些 hook 有「什麼都不做」的預設值**：engine 漏接時不會編不過，只會靜靜不做事（「缺點」）。`ScriptEngine` 上和 frame 樹有關的方法沒有預設值，各 engine 一行轉呼叫（第 30 條）。
+- **讀一個操作要看兩處**：流程和先後在 `dom_api` 的 `frame_ops.rs`，engine 專屬的那幾步在 engine 的 hook 實作（`dom_js` 的 `listeners.rs` 和 `frames.rs`）。
 - **從 `<iframe>` 走到它的文件經過 frame**：iframe → frame → 目前的 window → 文件。`content_document` 這類現有的存取函式留著，裡面改走 frame，呼叫的地方大多不用動。
 - **什麼時候結束不變**：frame 是 GC 物件，但還是由明確的呼叫（iframe 移除、導覽換掉、local root 銷毀）結束，GC 只回收記憶體。
 
@@ -56,53 +66,87 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 
 ## 詳細設計
 
-選了做法 B；它裡面還沒定的細節列在「待決定」，各階段開始前才定。兩個做法的完整比較在 `details.md` 的「做法 A 和 B」，原型的結果在那裡的「原型」。
+兩個做法的完整比較在 `details.md` 的「做法 A 和 B」，原型的結果在那裡的「原型」；沒選的做法 A（表原樣搬到 `dom_api`，資料模型不變）在「理由和其他做法」。
 
-### 做法 A：表搬到 `dom_api`，資料模型不變
+### 資料在哪裡
 
-`Frames` 和它的四張表原樣搬到 `dom_api`，還是 heap 外面的 `Vec`、用 `FrameId` 查；V8 的欄位留在 `dom_js`。操作搬到 `dom_api`，拿 `ScriptHost` 而不是 V8 的 scope。`dom` 的 `content_document`、`RemoteWindow` 不動，三處記錄變成兩個 engine 共用的三處。
+- **`dom` 的 `Frame`**（`crates/dom/src/frame_tree.rs`；Blink 的 `Frame`、`LocalFrame`、`RemoteFrame`）：heap 上的 GC 物件，local 和遠端是同一個型別、用旗標分（第 3、18 條）。記著編號（`FrameId` 的數字，`dom` 發的）、page、parent、owner（那個 `<iframe>`）、children 的順序、是不是離開樹了；local 的記著它顯示的文件，遠端的記著它的 `RemoteWindow`。另外記著 frame token 和 DevTools 的 token、Browser 複製來的 sandbox（第 20 條），和 browsing context 的名字、opener（開它的 **frame**）、是不是 script 開的、是不是正在關閉（第 36、37 條）。`<iframe>` 只有一個指向 frame 的欄位，`content_document`、`frame_owner` 這些存取函式名字不變、裡面經過 frame。
+- **`dom` 的 `Page`**（Blink 的 `Page`）：編號、focused、hidden、browsing context group、session history 的位置和長度、main frame（可以是遠端的）（第 4、5、8、10 條）。文件經由 frame 找到 page；沒有 page 的文件是 hidden、沒有 focus（第 9 條）。
+- **`RemoteWindow` 只留 window 的部分**：origin、history 的長度，和 engine 的 wrapper。它在樹裡的位置、名字、opener 都是它的 frame 的。
+- **`dom_api` 的 `Frames<E: FrameEngine>`**（`crates/dom_api/src/frames.rs`）：用 frame 的編號當 key 的表，只放 host 和 engine 的資料。每個 local frame 一筆（文件、loader、進行中的導覽、title，和 engine 的 `E::Frame`：V8 是 context 和 module map，wasm 是空的）；每個 local root 一筆 `LocalRootData`（`FrameClient`、`LoadSink`、`StorageHost`、`InputMonitor`、`EventHandler`、第一份文件 commit 之前暫存的 Browser 說的事，和 engine 的 `E::Root`：V8 是 inspector 的 context group）；遠端的 frame 一筆（surface id、crashed）（第 19 到 21 條）。host 的物件留在 heap 外面的理由在第 2 條和「先例」。
+- **在樹的哪裡一律問 `dom`**（`crates/dom_api/src/frame_tree.rs` 是照編號問的那一層）：parent、local root、是不是 main frame、token 對到哪個 frame。表不記這些。
 
-### 做法 B：frame 是 `dom` 的 GC 物件（選了這個）
+### 操作在哪裡
 
-- **frame 物件**（Blink 的 `Frame`、`LocalFrame`、`RemoteFrame`）：在 `dom` 的 heap 上，local 和 remote 是同一個型別（「已決定的事項」第 3 條）。記著編號（`FrameId` 的數字）、token、page、parent、owner（那個 `<iframe>`）、children，local 的記著目前的 window，remote 的記著它的 `RemoteWindow` 和從 Browser 複製來的狀態。`<iframe>` 的 `content_document` 和 `remote_window` 兩個欄位換成一個指向 frame 的。
-- **page 物件**（Blink 的 `Page`）：在 `dom` 的 heap 上，page 層級的狀態只在這裡（編號、focused、hidden、browsing context group、session history 的位置和長度），frame 指向它，文件經由 frame 找到它（「已決定的事項」第 4 條）。
-- **`RemoteWindow` 留下 window 的部分**：它現在同時是遠端的 window 和遠端 frame 在樹裡的位置；位置（parent、owner、children、是否在載入）搬到 frame 物件，它留下 script 看得到的那些（global proxy、`closed`、opener）。
-- **host 的物件留在 heap 外面**：`LoadSink`、`FrameClient`、`StorageHost`、`InputMonitor`、`DocumentLoader`、`EventHandler` 和 layout 留在 heap 外面，理由有四個，都不是做不到（`LocalExternal` 放得進 trait object），是放進去比較差：(1) 它們的方法拿 `&mut self`，heap 上的物件只借得到 `&`，要用 `Cell` 拿出來再放回去或 `RefCell`；(2) 呼叫時常常同時要 `&Dom`（`child_frame_created`），而要從 heap 拿到它們得先借 `Dom`；(3) 這些 trait 在 `dom_api`、用到 `protocol` 的型別，`dom` 不依賴這兩個 crate，放進 `dom` 的物件要先把 trait 搬下去；(4) 它們是每個 local root 一份，不是每個 frame 一份，而且抓著送訊息給 Browser 的通道和 DevTools 的 agent，該在 local root 銷毀時就放掉，不是等 GC。它們留在一張用 `FrameId` 查的小表（每個 local root 一筆，現在的 `LocalRootData` 去掉樹的部分），放在 `dom_api`，兩個 engine 共用。Blink 也把它們和 frame 分成不同的物件（`Frame::client_` 指向 `FrameClient`，local root 的 widget 從 `LocalFrame::GetWidgetForLocalRoot` 拿），但它的 `FrameClient` 自己也是 GC 物件、由 frame 的 `Member` 抓著；machopo 的不放進去（「先例」）。
-- **engine 的資料**：V8 的 context、module map、inspector 的 context group 留在 `dom_js`，用 `FrameId` 對回去。frame 物件上放不放一個 engine 的 edge 直接指過去還沒定（「待決定」第 1 條）；原型沒有放。
-- **操作在 `dom_api`**：`create_child`、`navigate_child`、兩個 swap、discard、遠端 frame 的建和刪搬到 `crates/dom_api/src/frame.rs`（那裡已經有 `create_child_frame<H: ScriptHost>` 這一層，現在它只轉給 host 的 `create_child_window`）。host 的 hook 縮成 engine 專屬的那幾步。
-- **`ScriptEngine` 變小**：查樹的方法（`frame_parent`、`child_frames`、`local_root_of`、`page_of`、`frame_token`、`remote_frame_info`……）改成共用的實作，engine 不各寫一份。
+`crates/dom_api/src/frame_ops.rs`，收 `H: ScriptHost`，從它拿表和呼叫 engine（第 23 條）：
+
+- 建子 frame（`create_child`）、開 window（`open_window`；`FrameEngine::OPENS_WINDOWS` 是 false 的 engine 直接回被擋）。
+- frame 走了的收尾（`frames_gone`）：拿掉記錄、停 worker、告訴 load sink、engine 收 realm。iframe 被拿掉、子 frame 換成 proxy、local root 換文件時舊文件底下的 frame，都走這一條（第 38 條）。frame 從樹上拿掉本身是 `dom` 的 `detach_frame`，回傳拿掉了哪些（第 13 條）。
+- local 和遠端互換（`swap_local_to_remote`、`swap_remote_to_local`、`swap_local_root_to_remote`）；global proxy 不經過 `dom_api`，engine 從被取代的那筆記錄自己取（第 26、34 條）。
+- local root 的建立、銷毀（`Frames::new_local_root`、`destroy_local_root`），第一份文件 commit 時在樹裡就位（`Frames::local_root_committed`：取代 proxy 或掛到遠端 parent 底下、套用 Browser 說的名字和 opener；第 35 條）。
+- 遠端 frame 的建、刪、複製狀態的更新；導覽的請求、opener、focus。
+- 送排著的圖片、script、stylesheet 請求（`Frames::send_image_fetches` 等三個；第 39 條）。`fetch()`、storage、cookie、blob URL 只有 V8 有，留在 `dom_js`。
+
+engine 的 hook 一件事一個（第 24、27、33 條）：建 window 的 realm、設 realm 的 security token、告訴 inspector 有新的 realm、realm 不用了、local root 走了、window 要離開（global proxy 的交接）、給遠端 window 建 proxy、取現在的 JS stack、有沒有 script 在跑、layout 多了或少了子 frame 的 view、停 worker。先後寫在共用的操作裡。
+
+`ScriptEngine` 是以 `dyn` 用的，帶不了 engine 的型別，所以它上面和 frame 樹有關的方法在每個 engine 是一行轉呼叫，沒有預設值（第 30 條）。`dom_js` 的 `create_window` 重用 realm、換 global proxy 的部分沒有共用（第 35 條）。
+
+### 和原本不同的行為
+
+刻意改的：
+
+- 離開樹的文件沒有 page：讀到 hidden、沒有 focus（第 9 條）。
+- 沒有 frame 的 window 設名字、opener 沒有作用；opener 的 frame 離開樹之後讀不到 opener（原本讀到那個已經 discard 的 window）；`opener = null` 在 opener 已經走了時不再告訴 Browser（階段 6）。
+
+順手修掉的（原本只有 `dom_js` 做、或兩個 engine 都沒做）：
+
+- wasm 的 local root：知道自己在遠端 parent 底下、不是 main frame；記遠端的 frame 和它們複製來的狀態；銷毀時告訴 load sink；換成遠端時留下 proxy；第一份文件 commit 時取代 proxy、套用名字和 opener；導覽之後 window 的名字和 opener 留著。
+- wasm 文件點 `target` 指向新 window 的連結不再 panic（什麼都不做）。
+- iframe 的 proxy 被拿掉時，它底下的 proxy 的記錄一起走（原本留成孤兒）。
+- local root 換文件時，舊文件底下的 frame 走了會告訴 load sink（那些 frame 的 realm 建的 blob URL 原本沒人撤銷）、逐個告訴 inspector。
+
+V8 那幾步的先後和做之前有四處不同（告訴 Browser 子 frame 走了提前、拿掉 layout 的子 view 延後、子 frame 換成 proxy 時建遠端 window 延後、一個提早返回的條件），中間沒有跑 script 的地方，判斷是無害、沒有還原，也沒有測試守這個順序（`progress.md`）。
 
 ### 測試
 
-- **不改行為的回歸**：`cargo test --workspace`、`scripts/sanity.py`，和 CI 每天跑的 WPT、reftest、情境。每個階段 merge 前後比對 WPT 的結果沒有變。
-- **新的共用程式的單元測試**：frame 物件的樹（建、移除、互換之後 parent、children、owner 一致），在 `dom` 和 `dom_api`；這些現在只被 `dom_js` 的整合測試間接蓋到。新的測試跑 mutation test。
-- **`dom_wasm`**：遠端 frame 的每個訊息在 wasm 的 engine 上有測試（在遠端的 parent 底下的 local root 不是 main frame、複製的狀態有更新、互換和刪除之後樹是對的）。
-- **計數**：從文件找 frame 不再掃描整張表，用現有的 `frame_tree_walks_for_testing` 那一類計數守著（階段 1 時看要不要加）。
-- 只能靠審查的：操作搬家時 V8 那幾步的順序（inspector 的通知要在 realm 建好之前、security token 的繼承），逐個對照搬之前的程式。
+- **不改行為的回歸**：`cargo test --workspace`、`scripts/sanity.py` 每一段跑；WPT、reftest、情境由每天的 CI 跑。
+- **共用程式自己的測試**：frame 物件的樹在 `dom`（`frame_tree::`、`page::`），操作在 `dom_api`（`frame_ops::`，用不帶 V8 的測試 host，hook 被叫的先後記成清單來比）。每一段的新測試都跑 mutation test（各段的清單在這個資料夾）。
+- **`dom_wasm`**：遠端 frame 的每個訊息、local root 的建立、銷毀、換成遠端、第一份文件就位，在 wasm 的 engine 上有測試。
+- **只能靠審查的**：操作搬家時 V8 那幾步的先後，每一段搬之前和之後列成對照（`progress.md`）。
+- **沒有做的**：草稿寫的「從文件找 frame 不再掃描整張表，用計數守著」。從文件找 frame 現在是文件指向 frame（不掃）；`dom` 的編號到 frame 的索引（`Cx::frame`）仍是線性找（「之後的可能」）；`dom_api` 的表是 map。
 
 ### 分階段
 
-0. **原型**（2026-12-03 做完，不合併，在 `prototype/`）：只回答一題，結果見「已決定的事項」第 2 條。
-1. **`dom` 的 page 物件和 frame 物件**，分兩段各自測試、各自 commit。1a：page 物件，重複的 page 狀態拿掉。1b：local 的 frame 物件（「已決定的事項」第 12 到 17 條），建的時候就指向 page；`<iframe>` 指向 frame，`content_document` 這類存取函式改走 frame；`dom_js` 的表還在，建和丟的時候兩邊一起做。
-2. **`dom_js` 的表縮成 engine 和 host 的資料**：樹的關係只從 frame 物件讀；`RemoteWindow` 的位置搬到 frame 物件。
-3. **操作搬到 `dom_api`**，V8 的部分留成 hook。
-4. **`dom_wasm` 改用**：遠端 frame 的空實作拿掉，`ScriptEngine` 查樹的方法改成共用。
+實際做的（每一段的內容和檢查在 `progress.md`）：
 
-每個階段都不改行為，做完可以先 merge。退回做法 A 時是三個階段：表搬到 `dom_api`、操作搬過去、`dom_wasm` 改用。
+0. **原型**（不合併，在 `prototype/`）：只回答借用寫不寫得順。
+1. **`dom` 的 page 物件（1a）和 frame 物件（1b）**。
+2. **遠端的 frame 併進同一棵樹（2a）；`dom_js` 的表縮成 engine 和 host 的資料（2b）**。
+3. **token 和複製來的狀態搬到 `Frame`（3a）；表搬到 `dom_api`、`dom_wasm` 同時改用（3b）；操作分三批搬到 `dom_api`（3c-1 沒有 V8 的、3c-2 frame 走了的收尾和遠端 frame、3c-3 建 realm 的）**。
+4. **`ScriptEngine` 的方法**：只讀寫表和 `dom` 的（4a）、要 `ScriptHost` 的（4b，wasm 開始記遠端 frame）、local root 的建立、銷毀、換成遠端（4c）。
+5. **整份審核之後的修正**：wasm 開 window、巢狀 proxy 的記錄、local root 第一份文件就位、local root 換文件走 `frames_gone`、送請求的三個函式。
+6. **名字、opener、script 開的、正在關閉搬到 `Frame`**（審核時加的階段）。
+
+草稿排的是四個階段；3a、5、6 是做的時候加的（第 20、35、36 條）。
 
 ## 缺點
 
-- **在剛穩定、最細的程式上重構**：互換、丟棄、opener 的搬移在 2026-11-29 到 2026-12-02 之間才寫完，搬家時弄錯順序的 bug 不一定有測試抓得到。回報是之後的維護成本，不是新的功能。
-- **規模**：做法 B 照路線圖的尺規是 L，做法 A 是 M 到 M–L；都沒有試做過。
-- **存取變囉嗦**：frame 在 heap 上之後，讀它要在 `Dom` 的 `read` 或 `mutate` 裡，現在是直接借 `state.frames`。
-- **用 `FrameId` 找 frame 要另一個索引**：`renderer` 經過 `ScriptEngine` 用 `FrameId` 的地方很多，編號到 frame 物件要查得快。
+做完之後看到的：
+
+- **程式變多了，不是變少**。不算測試，淨增約 1300 行：`dom_js` 少約 2000 行，`dom_api` 多約 2650 行。搬到共用的地方要泛型化、要切 hook，比原地貴。
+- **多了一層間接**。讀一個操作要在 `dom_api` 的流程和 engine 的 hook 實作之間來回；原本在 `dom_js` 裡是一路讀下來的。
+- **hook 有「什麼都不做」的預設值**。wasm 和測試的 host 不用全部實作，代價是漏接不會報錯。成員函式的 host（`FrontHost`）只轉了開 window 用到的那幾個，其餘靠「那些操作不在成員函式裡跑」這個現況守著，寫在它的註解裡（「之後的可能」）。
+- **型別參數傳得廣**：`Frames<E: FrameEngine>` 為了兩個實作。
+- **行為不是完全沒變**（「和原本不同的行為」）：diff 比純搬家難審。
+- **在剛穩定、最細的程式上重構**：互換、丟棄、opener 的搬移在 2026-11-29 到 2026-12-02 之間才寫完。V8 的先後有四處和原本不同，沒有測試守。
+- **存取變囉嗦**：frame 在 heap 上，讀它要在 `Dom` 的 `read` 或 `mutate` 裡。
 - **`dom_wasm` 多了現在用不到的程式**：`E1` 還沒做時，它的樹只有 local root 和遠端的 frame。
 
 ## 理由和其他做法
 
 - **不做**：`dom_wasm` 繼續用空實作。wasm 文件維持只當葉節點時可以接受；代價是 frame 樹每加一項兩邊就差一項，`E1` 開始時要一次補齊或抄一份。
 - **`dom_wasm` 自己抄一份**：最快讓 wasm 有子 frame，之後兩份一起改。frame 樹改得這麼頻繁，不選。
-- **做法 A**：風險最低，資料模型不變。但 `dom` 和表各記一份的重複還在，結構和 Chromium 不同。
+- **做法 A**：`Frames` 和它的四張表原樣搬到 `dom_api`，還是 heap 外面的 `Vec`、用 `FrameId` 查，V8 的欄位留在 `dom_js`；`dom` 的 `content_document`、`RemoteWindow` 不動。風險最低，資料模型不變。但 `dom` 和表各記一份的重複還在（三處記錄變成兩個 engine 共用的三處），結構和 Chromium 不同。
 - **先 A、之後再 B**：不選。兩個做法搬去的地方不同（A 是 `dom_api` 的 `Vec`，B 是 `dom` 的 GC 物件），先做 A，搬過去的操作之後要照新的資料模型再改一次。要 B 就直接做 B。
 - **每個 frame 一個 engine**：不選。要拆掉 process 的鎖裡 engine 的那一維，V8 和 wasmtime 要共用一個 DOM heap、兩邊都想驅動 GC；換到的只是同源的 JS frame 和 wasm frame 能同步互相存取。不選的代價就是這個：同源的 JS 文件和 wasm 文件拿不到彼此的 `contentDocument`，照 HTML 它們可以；這是刻意的不同，記在 `docs/limitations.md`。Chromium 的 `SiteInfo` 也有 site 以外的維度讓同網站的內容分開（內建的 PDF viewer、fenced frame、沒有 `allow-same-origin` 的 sandbox），但它的原則是加的維度不能把能互相 script 的兩份文件分到不同 process（「先例」）；machopo 的 engine 這一維違反這個原則，理由是 wasm 的 guest 本來就沒有碰別的 window 的 API，JS 那一側少的只有 `contentDocument` 和同步的 window 存取。
 - **順序**：路線圖寫 `E1` 的草稿定了才搬，怕照 `dom_js` 的需要去猜 `dom_wasm` 的。engine 每個 renderer 一個之後，wasm 要的樹和 JS 的是同一個形狀（local 的子 frame、遠端的 frame、page、local root），剩下要猜的只有 engine 資料的接法；階段 4 讓 `dom_wasm` 當第二個實作，就是在驗證它。
@@ -184,16 +228,24 @@ renderer 裡的 frame 樹（page、local root、frame、遠端 frame，和它們
 38. **local root 換文件時，舊文件底下的 frame 走共用的 `frames_gone`**（2026-12-04）：和 iframe 被拿掉同一條路（Blink 導覽走掉的子 frame 和被移除的 iframe 都是 `LocalFrame::Detach`）。原本 `dom_js` 的兩條路自己停 worker、拿掉記錄、重設 security token，沒有告訴 load sink（那些 frame 的 realm 建的 blob URL 沒人撤銷）、沒有逐個告訴 inspector realm 沒了。不選只補上告訴 load sink：仍是兩種做法。不選不動。
 39. **送圖片、script、stylesheet 請求的三個函式是 `dom_api` 的**（2026-12-04）：第 25 條留下來要看的載入那一批裡，`fetch()`、storage、cookie、blob URL 只有 V8 有、不動；這三個兩個 engine 各寫一份，V8 的走過 local root 底下每個 frame 的文件、請求掛在顯示文件的 frame 上，wasm 的只看 local root 自己的文件（wasm 的文件沒有子 frame，結果一樣）。V8 的沒有 engine 專屬的部分，搬成 `Frames` 的方法，兩個 engine 都呼叫（Blink 的 `ResourceFetcher` 跟著文件、和 script engine 無關）。不選不動（兩份留著）。
 
-
 ## 待決定
 
-各階段開始前逐條列選項再定；原則是要改就一次改到底，不留兩份並存。
-
-1. **`ScriptEngine` 哪些方法改成共用的實作**：階段 4 開始前列出來。
+沒有。
 
 ## 之後的可能
 
+做完時留著、沒有處理的：
+
+- **hook 的預設值**：每個 engine 都該回答的 hook 改成沒有預設（漏了編不過），只留真的可選的；`FrontHost` 跟著補齊。
+- **第 27 到 29 條的合併沒有試**：建 realm、設 token、告訴 inspector 三個 hook 合成一個。`dom_wasm` 還沒有實作這幾個（它不建子 frame 的 realm），等它實作時看分這麼細好不好寫。
+- **`LocalRootData` 裡暫存的 opener 和名字**：frame 在建 local root 時就有了，Browser 說的 opener 和名字可以當場寫到 frame，不用等第一份文件；會改變「說的時候 opener 的 proxy 還沒建」這種先後下的結果，沒有動。
+- **`dom` 的編號到 frame 的索引是線性找**（`Cx::frame` 掃一個 `Vec`；`dom_api` 的表是 map）：共用的操作幾乎每一步都先用編號找 frame。frame 很多的頁面上花多少沒有量過。
+- **`configure_local_root` 說要取代的 proxy 在第一份文件 commit 之前先不見**時的行為沒有測試。
+- **`dom_js` 的 `create_window`**（重用 realm、換 global proxy）沒有共用。
+
+這份以外的：
+
 - window 的 agent cluster 在建 realm 時整個固定（HTML 和 Blink 是這樣；現在 origin 或 site 那一半用到時才算）：要先弄清楚 origin 在建 window 之後才定的那些情況（sandbox、`about:blank` 繼承）。
-- wasm 文件的子 frame（路線圖的 `E1`）：這份做完之後，剩下 `dom_wasm` 的 `create_window_realm` 等建 window 的 hook 和每個 frame 的 Store。
+- wasm 文件的子 frame（路線圖的 `E1`）：剩下 `dom_wasm` 的建 window 的 hook 和每個 frame 的 Store。
 - wasm guest 的 `parent`、`postMessage`（WIT 加成員）。
 - 不在樹上還留著的 frame（bfcache）：frame 是 GC 物件之後，留著一棵子樹不用另外想誰抓著它。
