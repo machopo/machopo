@@ -17,7 +17,7 @@
 | 3c-2. frame 走了的收尾、遠端 frame；realm 收尾和 proxy 交接的 hook | 完成 | 2026-12-04 |
 | 3c-3. 建 realm 的操作；realm、security token、inspector、stack 的 hook | 做完，等審核 | |
 | 4a. 只讀寫表和 `dom` 的 `ScriptEngine` 方法：拿掉預設值，邏輯推進 `dom_api`，`dom_wasm` 補上 | 做完，等審核 | |
-| 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 還沒開始 | |
+| 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame | 做完，等審核 | |
 | 4c. local root 的建立、銷毀、換成遠端；收尾 | 還沒開始 | |
 
 ## 驗收
@@ -440,3 +440,22 @@ local root 的記錄留著 `remote_parent` 和 `replaces`（Browser 說的、第
 **mutation test**（`mutations-stage4a.toml`，30 條；每個 mutant 先跑它自己那個 crate 的測試，沒抓到再跑 `dom_api`、`dom_js`、`dom_wasm` 的）：全部抓到。第一輪漏一條（V8 的 `set_opened_by_script` 整個拿掉），補了 `dom_js` 的 `window_open::a_local_root_the_browser_says_script_opened_has_a_window_script_opened`。
 
 **跑過的**：`cargo test --workspace`（60 組全過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項。`bench.py calls` 沒有量：這一段的方法只在 frame 增刪和 Browser 的訊息進來時跑。
+
+### 4b. 要 `ScriptHost` 的方法；`dom_wasm` 記遠端 frame（2026-12-04，Linux x86_64）
+
+這一段沒有新的決定：照第 30 條做。
+
+- `ScriptEngine` 的 `create_remote_frame`、`swap_local_to_remote`、`swap_remote_to_local`、`set_remote_frame_loading`、`dispatch_remote_frame_load` 沒有預設值了。
+- `dom_api` 的 `remote_frame_loading`、`dispatch_remote_frame_load` 改收 proxy 的 token、回有沒有這個 proxy（原本收 window，找 window 的那一步在 V8 的轉呼叫裡）。
+- `dom_wasm` 五個都轉給共用的操作（host 是 engine 自己的 `Host`）；`close_page` 多一步讓 page 的 proxy 跟著走（`Frames::close_page`，V8 原本就有）。
+- renderer 測試的 `StubEngine` 補兩個。
+
+**wasm 的新行為**：engine 記得 Browser 告訴它的別的 process 的 frame，所以 JS 文件的 iframe 裡的 wasm 文件知道它的 parent 是誰、Browser 之後對那些 frame 說的事不再被丟掉。`swap_local_to_remote`、`swap_remote_to_local` 在 wasm 一律是「沒有」：只有掛在 iframe 上的 frame 能換，wasm 文件的 iframe 沒有子文件。
+
+**看到、沒動的**：`swap_remote_to_local` 先拆掉 proxy 才向 engine 要 realm，engine 不建 realm 時（`create_window_realm` 的預設）proxy 已經沒了、frame 也沒建出來。wasm 走不到（它的 proxy 都不掛在 iframe 上，前面就返回了）；之後 wasm 的 iframe 有子文件時要先處理。
+
+**新的測試**（`dom_wasm` 的 `engine`）：`the_frames_of_other_processes_are_kept_as_the_browser_tells`（建、再告知一次、crash、更新、surface、page 的狀態、loading、`load`、opener 兩個方向、刪掉；4a 留下的 9 個方法也在這裡）、`only_a_frame_at_an_iframe_is_swapped_and_a_pages_proxies_go_with_it`。
+
+**mutation test**（`mutations-stage4b.toml`，17 條；跑法同 4a）：全部抓到。第一輪漏一條（V8 的 `dispatch_remote_frame_load` 之後不跑 microtask checkpoint），`dom_js` 的 `remote_window` 的 load 測試多查一件事：listener 留下的被拒絕的 promise 在 task 結束時報到 console（listener 自己結束時 microtask 和元素的更新本來就會跑，分辨不出來）。wasm 的 `swap_local_to_remote`、`swap_remote_to_local` 等固定回「沒有」的幾個不在清單裡，記在 `docs/test-gaps.md` 的等價那一節。
+
+**跑過的**：`cargo test --workspace`（60 組全過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 七項。

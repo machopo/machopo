@@ -907,3 +907,182 @@ fn what_the_browser_tells_of_a_local_root_is_its_windows() {
     assert!(engine.child_frames(root).is_empty());
     assert!(!engine.local_root_take_frames_changed(root));
 }
+
+const TOP: dom_api::RemoteFrameToken = dom_api::RemoteFrameToken([0xA1; 16]);
+const SIBLING: dom_api::RemoteFrameToken = dom_api::RemoteFrameToken([0xA2; 16]);
+
+fn told(name: &str) -> dom_api::FrameReplicationState {
+    dom_api::FrameReplicationState {
+        name: name.to_owned(),
+        origin: dom_api::ReplicatedOrigin::Tuple {
+            scheme: "https".to_owned(),
+            host: "top.test".to_owned(),
+            port: 443,
+        },
+        sandbox: dom_api::SandboxFlags::NONE,
+    }
+}
+
+/// An engine whose one local root is a frame below a page's main frame
+/// of another process, with a sibling there too: the proxies the browser
+/// told of.
+fn below_a_remote_main_frame() -> (WasmEngine, dom_api::PageId, dom_api::FrameId, NodeRoot) {
+    let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+    let page = engine.create_page();
+    engine.create_remote_frame(dom_api::RemoteFrameInit {
+        token: TOP,
+        devtools_token: dom_api::DevToolsFrameToken(TOP.0),
+        page,
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: true,
+        replication: told("top"),
+    });
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
+    engine.configure_local_root(root, false, Some(TOP), told("here"), None);
+    let document = engine
+        .create_window(root, "https://a.test/", Instant::now())
+        .unwrap();
+    engine.create_remote_frame(dom_api::RemoteFrameInit {
+        token: SIBLING,
+        devtools_token: dom_api::DevToolsFrameToken(SIBLING.0),
+        page,
+        parent: Some(dom_api::FrameToken::Remote(TOP)),
+        previous_sibling: Some(dom_api::FrameToken::Local(token)),
+        is_main_frame: false,
+        replication: told("sibling"),
+    });
+    (engine, page, root, document)
+}
+
+/// The engine keeps the frames of other processes the browser tells of:
+/// where each is in its page's tree, and what the browser says of it
+/// since (its name, that it crashed, its surface, its page's state, its
+/// opener), until the browser says it went.
+#[test]
+fn the_frames_of_other_processes_are_kept_as_the_browser_tells() {
+    let (mut engine, page, root, document) = below_a_remote_main_frame();
+    assert!(!engine.is_main_frame_root(root));
+    let top = engine.remote_frame_info(TOP).unwrap();
+    assert!(top.is_main_frame && top.parent.is_none() && !top.crashed);
+    assert_eq!(top.page, page);
+    let sibling = engine.remote_frame_info(SIBLING).unwrap();
+    assert!(!sibling.is_main_frame);
+    assert_eq!(sibling.parent, Some(dom_api::FrameToken::Remote(TOP)));
+    assert!(
+        engine
+            .remote_frame_info(dom_api::RemoteFrameToken([7; 16]))
+            .is_none()
+    );
+
+    let window = |engine: &mut WasmEngine, token| {
+        engine.dom_mut().read(|cx| {
+            let frame = dom_api::frame_tree::remote_of_token(cx, token).unwrap();
+            let window = dom_api::frame_tree::remote_window(cx, frame).unwrap();
+            (
+                cx.remote_window_name(window),
+                cx.remote_window_page_state(window),
+                cx.remote_window_loading(window),
+                cx.remote_window_opener(window).is_some(),
+            )
+        })
+    };
+    assert_eq!(window(&mut engine, SIBLING).0, "sibling");
+
+    // Told of again: only what it says now.
+    engine.create_remote_frame(dom_api::RemoteFrameInit {
+        token: SIBLING,
+        devtools_token: dom_api::DevToolsFrameToken(SIBLING.0),
+        page,
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: false,
+        replication: told("again"),
+    });
+    assert_eq!(window(&mut engine, SIBLING).0, "again");
+    assert_eq!(
+        engine.remote_frame_info(SIBLING).unwrap().parent,
+        Some(dom_api::FrameToken::Remote(TOP))
+    );
+
+    assert!(engine.child_frame_crashed(SIBLING));
+    assert!(!engine.child_frame_crashed(dom_api::RemoteFrameToken([7; 16])));
+    assert!(engine.remote_frame_info(SIBLING).unwrap().crashed);
+    assert!(engine.update_replication_state(SIBLING, told("renamed")));
+    assert!(!engine.update_replication_state(dom_api::RemoteFrameToken([7; 16]), told("none")));
+    assert!(!engine.remote_frame_info(SIBLING).unwrap().crashed);
+    assert_eq!(window(&mut engine, SIBLING).0, "renamed");
+
+    assert!(engine.set_remote_frame_surface(SIBLING, None));
+    assert!(!engine.set_remote_frame_surface(dom_api::RemoteFrameToken([7; 16]), None));
+
+    engine.set_remote_page_state(TOP, true, 3);
+    assert_eq!(window(&mut engine, TOP).1, (true, 3));
+    assert!(engine.set_remote_frame_loading(SIBLING, true));
+    assert!(!engine.set_remote_frame_loading(dom_api::RemoteFrameToken([7; 16]), true));
+    assert!(window(&mut engine, SIBLING).2);
+    assert!(engine.dispatch_remote_frame_load(SIBLING));
+    assert!(!engine.dispatch_remote_frame_load(dom_api::RemoteFrameToken([7; 16])));
+
+    // Its opener, a frame here; and a frame's here, one of another process.
+    let here = engine.frame_token(root).unwrap();
+    engine.set_frame_opener(
+        dom_api::FrameToken::Remote(SIBLING),
+        Some(dom_api::FrameToken::Local(here)),
+    );
+    assert!(window(&mut engine, SIBLING).3);
+    engine.set_frame_opener(
+        dom_api::FrameToken::Local(here),
+        Some(dom_api::FrameToken::Remote(TOP)),
+    );
+    assert!(engine.dom_mut().read(|cx| {
+        cx.window_opener(cx.window_of(document.get(cx.gc)).unwrap())
+            .is_some()
+    }));
+
+    assert!(engine.delete_remote_frame(SIBLING));
+    assert!(!engine.delete_remote_frame(SIBLING));
+    assert!(engine.remote_frame_info(SIBLING).is_none());
+    assert!(engine.remote_frame_info(TOP).is_some());
+}
+
+/// A local root is no frame to swap for a proxy, and a proxy at no iframe
+/// is none to swap for a frame: nothing changes. A page's proxies go with
+/// it.
+#[test]
+fn only_a_frame_at_an_iframe_is_swapped_and_a_pages_proxies_go_with_it() {
+    let (mut engine, page, root, document) = below_a_remote_main_frame();
+    let here = engine.frame_token(root).unwrap();
+    assert_eq!(
+        engine.swap_local_to_remote(here, dom_api::RemoteFrameToken([8; 16]), told("swapped")),
+        None
+    );
+    assert!(engine.has_local_root(root));
+    assert!(
+        engine
+            .remote_frame_info(dom_api::RemoteFrameToken([8; 16]))
+            .is_none()
+    );
+    assert_eq!(
+        engine.swap_remote_to_local(
+            SIBLING,
+            dom_api::new_frame_token(),
+            dom_api::DevToolsFrameToken([8; 16]),
+            dom_api::SandboxFlags::NONE,
+        ),
+        None
+    );
+    assert!(engine.remote_frame_info(SIBLING).is_some());
+
+    let frames = |engine: &mut WasmEngine| {
+        engine.dom_mut().read(|cx| {
+            [TOP, SIBLING].map(|token| dom_api::frame_tree::remote_of_token(cx, token).is_some())
+        })
+    };
+    assert_eq!(frames(&mut engine), [true, true]);
+    drop(document);
+    engine.close_page(page);
+    assert_eq!(frames(&mut engine), [false, false]);
+    assert!(engine.remote_frame_info(TOP).is_none());
+}

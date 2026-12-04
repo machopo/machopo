@@ -80,14 +80,18 @@ fn children_loading<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
         || cx.remote_children_loading(document)
 }
 
-/// The browser says the frame of `window` is loading or no longer
+/// The browser says proxy `remote`'s frame is loading or no longer
 /// (`RemoteFrame::DidStartLoading`, `DidStopLoading`): once it isn't, the
-/// document its `<iframe>` is in may have loaded.
+/// document its `<iframe>` is in may have loaded. Whether there is such
+/// a proxy.
 pub fn remote_frame_loading<H: ScriptHost>(
     host: &mut H,
-    window: &elise::Persistent<dom::RemoteWindow>,
+    remote: crate::RemoteFrameToken,
     loading: bool,
-) {
+) -> bool {
+    let Some(window) = host.with_frames(|frames, dom| frames.remote_window(dom, remote)) else {
+        return false;
+    };
     let parent = host.mutate(|cx| {
         let window = window.get(cx.gc);
         cx.set_remote_window_loading(window, loading);
@@ -100,17 +104,22 @@ pub fn remote_frame_loading<H: ScriptHost>(
     if let Some(parent) = parent {
         crate::frame::check_parent_completed(host, &parent);
     }
+    true
 }
 
-/// The frame of `window` fired its window's `load` in its own process:
+/// Proxy `remote`'s frame fired its window's `load` in its own process:
 /// its `<iframe>` fires `load` here (HTML's iframe load event steps, as
 /// `end_load` for a child frame of this process;
 /// `RemoteFrame::DispatchLoadEventForFrameOwner`), if it is its frame's
-/// still.
+/// still. Whether there is such a proxy; the event is a task's, whose
+/// end is the caller's.
 pub fn dispatch_remote_frame_load<H: ScriptHost>(
     host: &mut H,
-    window: &elise::Persistent<dom::RemoteWindow>,
-) {
+    remote: crate::RemoteFrameToken,
+) -> bool {
+    let Some(window) = host.with_frames(|frames, dom| frames.remote_window(dom, remote)) else {
+        return false;
+    };
     let owner = host.read(|cx| {
         let window = window.get(cx.gc);
         let owner = cx.remote_window_owner(window)?;
@@ -121,6 +130,7 @@ pub fn dispatch_remote_frame_load<H: ScriptHost>(
     if let Some(owner) = owner {
         fire_event(host, &TargetRoot::Node(owner), event::LOAD, false, false);
     }
+    true
 }
 
 /// Where a document's loading is (`document_ready`).

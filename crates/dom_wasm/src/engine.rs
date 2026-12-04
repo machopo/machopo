@@ -639,6 +639,8 @@ impl ScriptEngine for WasmEngine {
         for root in self.roots_of(page) {
             let _ = self.destroy_local_root(root);
         }
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.close_page(dom, page);
         self.dom().read(|cx| cx.close_page(page.0));
     }
 
@@ -755,6 +757,50 @@ impl ScriptEngine for WasmEngine {
         let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
         self.frames
             .configure_local_root(dom, root, is_main_frame, parent, replication, replaces);
+    }
+
+    fn create_remote_frame(&mut self, init: dom_api::RemoteFrameInit) {
+        dom_api::create_remote_frame(&mut self.host(), init);
+    }
+
+    fn swap_local_to_remote(
+        &mut self,
+        frame: LocalFrameToken,
+        remote: dom_api::RemoteFrameToken,
+        replication: dom_api::FrameReplicationState,
+    ) -> Option<FrameId> {
+        let swapped = dom_api::swap_local_to_remote(&mut self.host(), frame, remote, replication);
+        if swapped.is_some() {
+            self.perform_microtask_checkpoint();
+        }
+        swapped
+    }
+
+    fn swap_remote_to_local(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        new_local: LocalFrameToken,
+        devtools_token: DevToolsFrameToken,
+        sandbox: dom_api::SandboxFlags,
+    ) -> Option<FrameId> {
+        dom_api::swap_remote_to_local(&mut self.host(), remote, new_local, devtools_token, sandbox)
+    }
+
+    fn set_remote_frame_loading(
+        &mut self,
+        remote: dom_api::RemoteFrameToken,
+        loading: bool,
+    ) -> bool {
+        dom_api::remote_frame_loading(&mut self.host(), remote, loading)
+    }
+
+    fn dispatch_remote_frame_load(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
+        let dispatched = dom_api::dispatch_remote_frame_load(&mut self.host(), remote);
+        // The event is a task's.
+        if dispatched {
+            self.perform_microtask_checkpoint();
+        }
+        dispatched
     }
 
     fn is_main_frame_root(&mut self, root: FrameId) -> bool {

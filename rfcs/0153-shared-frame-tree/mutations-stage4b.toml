@@ -1,0 +1,145 @@
+# Stage 4b (the frames of other processes: made, swapped and told of loading through dom_api's operations by both engines):
+# `python3 scripts/test.py mutate rfcs/0153-shared-frame-tree/mutations-stage4b.toml`, under a memory limit
+# (see `progress.md`).
+test = ["cargo", "test", "-q", "-p", "dom_api", "-p", "dom_js", "-p", "dom_wasm"]
+timeout = 1800
+
+[[mutant]]
+name = "an unknown proxy's loading is taken"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''    loading: bool,
+) -> bool {
+    let Some(window) = host.with_frames(|frames, dom| frames.remote_window(dom, remote)) else {
+        return false;'''
+to = '''    loading: bool,
+) -> bool {
+    let Some(window) = host.with_frames(|frames, dom| frames.remote_window(dom, remote)) else {
+        return true;'''
+
+[[mutant]]
+name = "a proxy's loading says there is none"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''        crate::frame::check_parent_completed(host, &parent);
+    }
+    true'''
+to = '''        crate::frame::check_parent_completed(host, &parent);
+    }
+    false'''
+
+[[mutant]]
+name = "an unknown proxy's load is taken"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''    remote: crate::RemoteFrameToken,
+) -> bool {
+    let Some(window) = host.with_frames(|frames, dom| frames.remote_window(dom, remote)) else {
+        return false;'''
+to = '''    remote: crate::RemoteFrameToken,
+) -> bool {
+    let Some(window) = host.with_frames(|frames, dom| frames.remote_window(dom, remote)) else {
+        return true;'''
+
+[[mutant]]
+name = "a proxy's load says there is none"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''        fire_event(host, &TargetRoot::Node(owner), event::LOAD, false, false);
+    }
+    true'''
+to = '''        fire_event(host, &TargetRoot::Node(owner), event::LOAD, false, false);
+    }
+    false'''
+
+[[mutant]]
+name = "V8: a proxy's loading is dropped"
+file = "crates/dom_js/src/engine.rs"
+from = '''        dom_api::remote_frame_loading(
+            &mut crate::listeners::Host { scope: &mut scope },
+            remote,
+            loading,
+        )'''
+to = '''        let _ = (&mut scope, remote, loading);
+        false'''
+
+[[mutant]]
+name = "V8: a proxy's load's task doesn't end"
+file = "crates/dom_js/src/engine.rs"
+from = '''        // The event is a task's.
+        if dispatched {
+            self.perform_microtask_checkpoint();'''
+to = '''        // The event is a task's.
+        if dispatched && false {
+            self.perform_microtask_checkpoint();'''
+
+[[mutant]]
+name = "wasm: a proxy told of isn't made"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        dom_api::create_remote_frame(&mut self.host(), init);'''
+to = '''        let _ = init;'''
+
+[[mutant]]
+name = "wasm: a proxy's loading is dropped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        dom_api::remote_frame_loading(&mut self.host(), remote, loading)'''
+to = '''        let _ = (remote, loading);
+        false'''
+
+[[mutant]]
+name = "wasm: a proxy's load is dropped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        let dispatched = dom_api::dispatch_remote_frame_load(&mut self.host(), remote);'''
+to = '''        let dispatched = false;
+        let _ = remote;'''
+
+[[mutant]]
+name = "wasm: a proxy isn't deleted"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.delete_remote_frame(dom, remote)'''
+to = '''        let _ = (dom, remote);
+        false'''
+
+[[mutant]]
+name = "wasm: a proxy's update is dropped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames
+            .update_replication_state(dom, remote, &replication)'''
+to = '''        let _ = (dom, remote, &replication);
+        false'''
+
+[[mutant]]
+name = "wasm: a proxy's crash is dropped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.mark_remote_crashed(dom, remote)'''
+to = '''        let _ = (dom, remote);
+        false'''
+
+[[mutant]]
+name = "wasm: a proxy's surface is dropped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.set_remote_surface(dom, remote, surface_id)'''
+to = '''        let _ = (dom, remote, surface_id);
+        false'''
+
+[[mutant]]
+name = "wasm: a proxy isn't found"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.remote_info(dom, remote)'''
+to = '''        let _ = (dom, remote);
+        None'''
+
+[[mutant]]
+name = "wasm: a frame's opener is dropped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.set_frame_opener(dom, frame, opener);'''
+to = '''        let _ = (dom, frame, opener);'''
+
+[[mutant]]
+name = "wasm: a proxy's page state is dropped"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames
+            .set_remote_page_state(dom, remote, opened_by_script, history_length);'''
+to = '''        let _ = (dom, remote, opened_by_script, history_length);'''
+
+[[mutant]]
+name = "wasm: a page's proxies stay as it closes"
+file = "crates/dom_wasm/src/engine.rs"
+from = '''        self.frames.close_page(dom, page);'''
+to = '''        let _ = dom;'''

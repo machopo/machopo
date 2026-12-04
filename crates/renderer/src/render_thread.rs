@@ -3640,6 +3640,14 @@ mod tests {
 
         fn set_opened_by_script(&mut self, _: dom_api::FrameId) {}
 
+        fn set_remote_frame_loading(&mut self, _: dom_api::RemoteFrameToken, _: bool) -> bool {
+            false
+        }
+
+        fn dispatch_remote_frame_load(&mut self, _: dom_api::RemoteFrameToken) -> bool {
+            false
+        }
+
         fn set_remote_page_state(&mut self, _: dom_api::RemoteFrameToken, _: bool, _: u32) {}
 
         fn set_frame_opener(&mut self, _: dom_api::FrameToken, _: Option<dom_api::FrameToken>) {}

@@ -990,7 +990,7 @@ pub trait ScriptEngine: ParserHost {
 
     /// Creates a `RemoteFrame` proxy for an ancestor or sibling frame hosted
     /// in another renderer process (Blink's `WebRemoteFrame::Create*`).
-    fn create_remote_frame(&mut self, _init: RemoteFrameInit) {}
+    fn create_remote_frame(&mut self, init: RemoteFrameInit);
 
     /// Swaps an existing local child frame `frame` in place to a `RemoteFrame`
     /// proxy `remote`, preserving its owner `<iframe>` DOM element, unloading
@@ -999,12 +999,10 @@ pub trait ScriptEngine: ParserHost {
     /// replaced local `FrameId` when found.
     fn swap_local_to_remote(
         &mut self,
-        _frame: crate::LocalFrameToken,
-        _remote: crate::RemoteFrameToken,
-        _replication: crate::FrameReplicationState,
-    ) -> Option<crate::FrameId> {
-        None
-    }
+        frame: crate::LocalFrameToken,
+        remote: crate::RemoteFrameToken,
+        replication: crate::FrameReplicationState,
+    ) -> Option<crate::FrameId>;
 
     /// Swaps a `RemoteFrame` proxy `remote` attached to an `<iframe>` in place
     /// back into a fresh local child frame with browser-assigned `new_local`
@@ -1012,13 +1010,11 @@ pub trait ScriptEngine: ParserHost {
     /// the browser). Returns the new local `FrameId` when found.
     fn swap_remote_to_local(
         &mut self,
-        _remote: crate::RemoteFrameToken,
-        _new_local: crate::LocalFrameToken,
-        _devtools_token: crate::DevToolsFrameToken,
-        _sandbox: protocol::sandbox::SandboxFlags,
-    ) -> Option<crate::FrameId> {
-        None
-    }
+        remote: crate::RemoteFrameToken,
+        new_local: crate::LocalFrameToken,
+        devtools_token: crate::DevToolsFrameToken,
+        sandbox: protocol::sandbox::SandboxFlags,
+    ) -> Option<crate::FrameId>;
 
     /// Deletes the `RemoteFrame` proxy `remote` (clearing any owner element's
     /// remote flag without reporting `DidDetachFrame`). Returns whether `remote`
@@ -1059,20 +1055,12 @@ pub trait ScriptEngine: ParserHost {
     /// document its `<iframe>` is in doesn't fire `load`; once it isn't,
     /// that document may have loaded (its `load` queued here). Returns
     /// whether `remote` existed.
-    fn set_remote_frame_loading(
-        &mut self,
-        _remote: crate::RemoteFrameToken,
-        _loading: bool,
-    ) -> bool {
-        false
-    }
+    fn set_remote_frame_loading(&mut self, remote: crate::RemoteFrameToken, loading: bool) -> bool;
 
     /// `remote`'s frame fired its window's `load` in its own process: its
     /// `<iframe>` fires `load` (`RemoteFrame::DispatchLoadEventForFrameOwner`).
     /// Returns whether `remote` existed.
-    fn dispatch_remote_frame_load(&mut self, _remote: crate::RemoteFrameToken) -> bool {
-        false
-    }
+    fn dispatch_remote_frame_load(&mut self, remote: crate::RemoteFrameToken) -> bool;
 
     /// Updates the Viz [`protocol::viz::SurfaceId`] embedded for `remote`.
     /// Setting `Some(_)` also clears any crashed marker on `remote`. Returns

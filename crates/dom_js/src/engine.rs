@@ -662,10 +662,6 @@ impl ScriptEngine for V8Engine {
         remote: dom_api::RemoteFrameToken,
         loading: bool,
     ) -> bool {
-        let state = self.state();
-        let Some(window) = state.frames.remote_window(&state.dom, remote) else {
-            return false;
-        };
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
         let bootstrap = v8::Local::new(scope, &self.bootstrap);
@@ -673,18 +669,13 @@ impl ScriptEngine for V8Engine {
         let mut scope = state::scope(scope).expect("the engine's DOM");
         dom_api::remote_frame_loading(
             &mut crate::listeners::Host { scope: &mut scope },
-            &window,
+            remote,
             loading,
-        );
-        true
+        )
     }
 
     fn dispatch_remote_frame_load(&mut self, remote: dom_api::RemoteFrameToken) -> bool {
-        let state = self.state();
-        let Some(window) = state.frames.remote_window(&state.dom, remote) else {
-            return false;
-        };
-        {
+        let dispatched = {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
             let bootstrap = v8::Local::new(scope, &self.bootstrap);
@@ -692,12 +683,14 @@ impl ScriptEngine for V8Engine {
             let mut scope = state::scope(scope).expect("the engine's DOM");
             dom_api::dispatch_remote_frame_load(
                 &mut crate::listeners::Host { scope: &mut scope },
-                &window,
-            );
-        }
+                remote,
+            )
+        };
         // The event is a task's.
-        self.perform_microtask_checkpoint();
-        true
+        if dispatched {
+            self.perform_microtask_checkpoint();
+        }
+        dispatched
     }
 
     fn set_remote_frame_surface(

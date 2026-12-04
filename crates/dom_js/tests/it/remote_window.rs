@@ -532,7 +532,7 @@ fn a_page_waits_for_its_frame_of_another_process_to_load() {
         &mut engine,
         root,
         "(globalThis.log = [], addEventListener('load', () => log.push('window')), \
-         f.addEventListener('load', () => log.push('iframe')), 0)",
+         f.addEventListener('load', () => { log.push('iframe'); Promise.reject('lost') }), 0)",
     );
     engine
         .swap_local_to_remote(child, CHILD, replication("sub", "b.test"))
@@ -552,7 +552,15 @@ fn a_page_waits_for_its_frame_of_another_process_to_load() {
     assert!(!engine.run_due_tasks());
     // The frame's window fired `load` there: its iframe does here, and the
     // page still waits for the browser to say the frame stopped loading.
+    let unhandled: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::default();
+    let sink = unhandled.clone();
+    engine.set_console_sink(Box::new(move |message| {
+        sink.borrow_mut().push(message.text)
+    }));
     assert!(engine.dispatch_remote_frame_load(CHILD));
+    // The event is a task's: a promise its listener left rejected is
+    // reported as the task ends.
+    assert_eq!(*unhandled.borrow(), ["(in promise) lost"]);
     assert_eq!(eval(&mut engine, root, "log.join()"), "iframe");
     assert!(!engine.run_due_tasks());
     assert!(engine.set_remote_frame_loading(CHILD, false));
