@@ -114,6 +114,37 @@ fn report(console: &Option<ConsoleSink>, url: &str, text: String, uncaught: bool
     }
 }
 
+/// What the frames' operations ask of the engine as frames are made and
+/// go: little, a wasm document's windows having no realm each.
+impl dom_api::FrameHost for Host<'_> {
+    /// A wasm document has no workers.
+    fn terminate_workers(&mut self, _: &[NodeRoot]) {}
+
+    /// Nothing kept by frame: a guest's store is its local root's, and
+    /// goes with it (`WasmEngine::drop_scripts_for`).
+    fn realms_gone(&mut self, _: &[dom_api::LocalFrame<WasmFrames>]) {}
+
+    /// The root's stores went before its records, by the engine
+    /// (`destroy_local_root`), which has the stores' set.
+    fn local_root_gone(&mut self, _: FrameId, _: &dom_api::LocalRootData<WasmFrames>) {}
+
+    /// In this host: a frame has no realm of its own to enter.
+    fn unload_frame_document(&mut self, _: FrameId, document: &NodeRoot) {
+        dom_api::unload_document(self, document);
+    }
+
+    /// No realm holds a window's functions.
+    fn window_leaving(&mut self, _: FrameId) {}
+
+    /// A guest is handed no window of another process: no wrapper to make.
+    fn make_remote_window_proxy(&mut self, _: &Persistent<dom::RemoteWindow>, _: Option<&()>) {}
+
+    /// The iframes' steps run after a guest's turn, never in its call.
+    fn script_on_stack(&mut self) -> bool {
+        false
+    }
+}
+
 impl ScriptHost for Host<'_> {
     type Value = ();
     /// None: no member that defines custom elements is called through it.
@@ -124,6 +155,39 @@ impl ScriptHost for Host<'_> {
     fn with_frames<R>(&mut self, f: impl FnOnce(&mut Frames, &mut Dom) -> R) -> R {
         let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
         f(self.frames, dom)
+    }
+
+    /// A guest has no stack DevTools shows.
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+        None
+    }
+
+    /// A wasm document opens no window (`OPENS_WINDOWS`): not asked.
+    fn new_root_realms(&mut self) -> Option<()> {
+        None
+    }
+
+    /// No window but a local root's first, which the engine makes itself (`WasmEngine::create_window`): an iframe gets no frame.
+    fn create_window_realm(
+        &mut self,
+        _: bool,
+        _: Option<&Persistent<dom::RemoteWindow>>,
+    ) -> Option<((), NodeRoot)> {
+        None
+    }
+
+    /// No realm: a window's document is checked by its origin alone.
+    fn set_realm_origin(&mut self, _: &(), _: dom_api::RealmOrigin) {}
+
+    /// No realm: a window's document is checked by its origin alone.
+    fn realm_made(
+        &mut self,
+        _: &(),
+        _: dom_api::FrameId,
+        _: bool,
+        _: dom_api::DevToolsFrameToken,
+        _: &NodeRoot,
+    ) {
     }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {

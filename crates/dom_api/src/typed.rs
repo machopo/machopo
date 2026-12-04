@@ -421,33 +421,24 @@ pub trait ScriptFront: Front {
     ) -> R;
 
     /// `ScriptHost::script_stack`.
-    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
-        None
-    }
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>>;
 
     /// `ScriptHost::new_root_realms`.
-    fn new_root_realms(&mut self) -> Option<<Self::Engine as crate::FrameEngine>::Root> {
-        None
-    }
+    fn new_root_realms(&mut self) -> Option<<Self::Engine as crate::FrameEngine>::Root>;
 
     /// `ScriptHost::create_window_realm`.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&Persistent<dom::RemoteWindow>>,
-    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, NodeRoot)> {
-        let _ = (cross_origin_isolated, proxy_of);
-        None
-    }
+    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, NodeRoot)>;
 
     /// `ScriptHost::set_realm_origin`.
     fn set_realm_origin(
         &mut self,
         realm: &<Self::Engine as crate::FrameEngine>::Frame,
         origin: crate::RealmOrigin,
-    ) {
-        let _ = (realm, origin);
-    }
+    );
 
     /// `ScriptHost::realm_made`.
     fn realm_made(
@@ -457,9 +448,7 @@ pub trait ScriptFront: Front {
         is_local_root: bool,
         devtools: crate::DevToolsFrameToken,
         origin_of: &NodeRoot,
-    ) {
-        let _ = (realm, local_root, is_local_root, devtools, origin_of);
-    }
+    );
 
     /// What `define` read off its constructor that the engine keeps: the
     /// lifecycle callbacks, handed from the reading to the storing
@@ -2012,86 +2001,15 @@ pub trait ScriptHost {
         f: impl FnOnce(&mut crate::Frames<Self::Engine>, &mut dom::Dom) -> R,
     ) -> R;
 
-    /// The dedicated workers of `documents`' windows, terminated: their
-    /// documents gone with their frames (HTML terminates a discarded
-    /// document's workers, Blink's `DedicatedWorker::ContextDestroyed`).
-    /// Nothing by default: an engine with no workers.
-    fn terminate_workers(&mut self, documents: &[dom::NodeRoot]) {
-        let _ = documents;
-    }
-
-    /// The frames of `removed` are out of the engine's records: what the
-    /// engine kept of its own for them is gone (their realms, for the
-    /// inspector too). Nothing by default: an engine that keeps nothing.
-    fn realms_gone(&mut self, removed: &[crate::LocalFrame<Self::Engine>]) {
-        let _ = removed;
-    }
-
-    /// Local root `root` is gone, `data` its records, its frames'
-    /// documents discarded and out of the DOM's tree: what the engine kept of its own for the root goes (its
-    /// realms as one, for the inspector). Nothing by default: an engine
-    /// that keeps nothing.
-    fn local_root_gone(&mut self, root: crate::FrameId, data: &crate::LocalRootData<Self::Engine>) {
-        let _ = (root, data);
-    }
-
-    /// `document`, which `frame` shows, unloads (`unload_document`) in its
-    /// frame's realm. In the host's own by default: an engine whose frames
-    /// have no realm each.
-    fn unload_frame_document(&mut self, frame: crate::FrameId, document: &dom::NodeRoot)
-    where
-        Self: Sized,
-    {
-        let _ = frame;
-        crate::unload_document(self, document);
-    }
-
-    /// Child frame `frame` is no longer shown in `local_root`'s document:
-    /// its local root's layout drops its view of it. Nothing by default:
-    /// a host with no child frame's view.
-    fn child_view_removed(&mut self, local_root: crate::FrameId, frame: crate::FrameId) {
-        let _ = (local_root, frame);
-    }
-
-    /// `frame`'s document is to leave its realm for another process, the
-    /// realm kept for what holds its functions. Nothing by default.
-    fn window_leaving(&mut self, frame: crate::FrameId) {
-        let _ = frame;
-    }
-
-    /// Remote window `window` is made: its global proxy too, that of
-    /// `replaced` if it took a frame's place here (the engine's own of
-    /// that frame's record), so that the window script holds stays the
-    /// same object as its document goes to another process. Nothing by
-    /// default: an engine whose windows have no proxy.
-    fn make_remote_window_proxy(
-        &mut self,
-        window: &Persistent<dom::RemoteWindow>,
-        replaced: Option<&<Self::Engine as crate::FrameEngine>::Frame>,
-    ) {
-        let _ = (window, replaced);
-    }
-
     /// The stack of the script running now, as DevTools shows a request's
-    /// initiator. None by default: no script running, or an engine that
-    /// keeps none.
-    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
-        None
-    }
-
-    /// Whether script is running now: what is made now, script made
-    /// (Blink's `is_created_by_script`). False by default: an engine that
-    /// cannot tell, or none running.
-    fn script_on_stack(&mut self) -> bool {
-        false
-    }
+    /// initiator; none with no script running, or of an engine that keeps
+    /// none.
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>>;
 
     /// What the engine keeps of its own with a new local root (its
-    /// inspector's group for its realms). None by default: an engine whose
-    /// pages open no others.
-    fn new_root_realms(&mut self) -> Option<<Self::Engine as crate::FrameEngine>::Root> {
-        None
-    }
+    /// inspector's group for its realms); none of an engine whose pages
+    /// open no others.
+    fn new_root_realms(&mut self) -> Option<<Self::Engine as crate::FrameEngine>::Root>;
 
     /// A new realm whose global is a window of a new, empty HTML document
     /// at `about:blank`, with the cross-origin isolated capability or not:
@@ -2099,31 +2017,26 @@ pub trait ScriptHost {
     /// global proxy is that of `proxy_of`, a remote window whose frame it
     /// takes the place of (held from before its frame went), so that the
     /// window script holds stays the same object as its document comes
-    /// back to this process. None by default: an engine that makes no
-    /// window but its first.
+    /// back to this process. None of an engine that makes no window but
+    /// its first.
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
         proxy_of: Option<&Persistent<dom::RemoteWindow>>,
-    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot)> {
-        let _ = (cross_origin_isolated, proxy_of);
-        None
-    }
+    ) -> Option<(<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot)>;
 
     /// `realm`, just made, is of `origin` to the engine's own checks
-    /// between realms. Nothing by default: an engine with none.
+    /// between realms.
     fn set_realm_origin(
         &mut self,
         realm: &<Self::Engine as crate::FrameEngine>::Frame,
         origin: crate::RealmOrigin,
-    ) {
-        let _ = (realm, origin);
-    }
+    );
 
     /// `realm` is made for the frame DevTools knows by `devtools`, under
     /// `local_root` (itself, if `is_local_root`), its origin that of
     /// `origin_of`'s document: the inspector told, and a local root's
-    /// given what its engine gives one. Nothing by default.
+    /// given what its engine gives one.
     fn realm_made(
         &mut self,
         realm: &<Self::Engine as crate::FrameEngine>::Frame,
@@ -2131,23 +2044,7 @@ pub trait ScriptHost {
         is_local_root: bool,
         devtools: crate::DevToolsFrameToken,
         origin_of: &dom::NodeRoot,
-    ) {
-        let _ = (realm, local_root, is_local_root, devtools, origin_of);
-    }
-
-    /// Child frame `frame`, of `owner`'s iframe, shows `document` under
-    /// `local_root`: its local root's layout has a view of it at once,
-    /// for what script reads of it next. Nothing by default: a host with
-    /// no child frame's view.
-    fn child_view_created(
-        &mut self,
-        local_root: crate::FrameId,
-        frame: crate::FrameId,
-        owner: &dom::NodeRoot,
-        document: &dom::NodeRoot,
-    ) {
-        let _ = (local_root, frame, owner, document);
-    }
+    );
 
     /// A value of the engine's the host stores in the DOM's JS edges (an
     /// exception thrown, a promise rejected), as it holds it.
@@ -2640,6 +2537,53 @@ pub trait ScriptHost {
     }
 }
 
+/// What the frames' own operations ask of the engine as frames are made
+/// and go (`frame_ops`), besides what a new window's making asks (the
+/// `ScriptHost`'s). The engine's own host only: a member's (`FrontHost`)
+/// runs none of them, the iframes' steps coming after the member
+/// (`update_elements`), so it isn't one. Blink's `LocalFrameClient`, as
+/// far as it is the engine's: each is to be answered, by an empty body
+/// where the engine has nothing to do.
+pub trait FrameHost: ScriptHost {
+    /// The dedicated workers of `documents`' windows, terminated: their
+    /// documents gone with their frames (HTML terminates a discarded
+    /// document's workers, Blink's `DedicatedWorker::ContextDestroyed`).
+    fn terminate_workers(&mut self, documents: &[dom::NodeRoot]);
+
+    /// The frames of `removed` are out of the engine's records: what the
+    /// engine kept of its own for them is gone (their realms, for the
+    /// inspector too).
+    fn realms_gone(&mut self, removed: &[crate::LocalFrame<Self::Engine>]);
+
+    /// Local root `root` is gone, `data` its records, its frames'
+    /// documents discarded and out of the DOM's tree: what the engine
+    /// kept of its own for the root goes (its realms as one, for the
+    /// inspector).
+    fn local_root_gone(&mut self, root: crate::FrameId, data: &crate::LocalRootData<Self::Engine>);
+
+    /// `document`, which `frame` shows, unloads (`unload_document`) in its
+    /// frame's realm; in the host's own, where frames have no realm each.
+    fn unload_frame_document(&mut self, frame: crate::FrameId, document: &dom::NodeRoot);
+
+    /// `frame`'s document is to leave its realm for another process, the
+    /// realm kept for what holds its functions.
+    fn window_leaving(&mut self, frame: crate::FrameId);
+
+    /// Remote window `window` is made: its global proxy too, that of
+    /// `replaced` if it took a frame's place here (the engine's own of
+    /// that frame's record), so that the window script holds stays the
+    /// same object as its document goes to another process.
+    fn make_remote_window_proxy(
+        &mut self,
+        window: &Persistent<dom::RemoteWindow>,
+        replaced: Option<&<Self::Engine as crate::FrameEngine>::Frame>,
+    );
+
+    /// Whether script is running now: what is made now, script made
+    /// (Blink's `is_created_by_script`).
+    fn script_on_stack(&mut self) -> bool;
+}
+
 /// What HTML's `define` reads off a constructor
 /// (`ScriptHost::read_custom_element_constructor`), besides the callbacks
 /// the host keeps.
@@ -2657,10 +2601,9 @@ pub struct ConstructorInfo {
 /// member that calls script).
 ///
 /// Of the frame tree's hooks it hands on those a new window's making asks
-/// (`window.open()` is the one frame operation a member runs itself):
-/// the rest are asked as frames are made and go, which is after the
-/// member, under the engine's own host (`update_elements`), and are the
-/// defaults here.
+/// (`window.open()` is the one frame operation a member runs itself). It
+/// is no `FrameHost`: what frames ask as they are made and go comes after
+/// the member, under the engine's own host (`update_elements`).
 pub struct FrontHost<'a, F>(pub &'a mut F);
 
 impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
@@ -9815,6 +9758,39 @@ mod tests {
             _: impl FnOnce(&mut crate::Frames<NoFrames>, &mut dom::Dom) -> R,
         ) -> R {
             unreachable!("the members it binds change no frame")
+        }
+
+        /// No script's stack.
+        fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+            None
+        }
+
+        /// No frames: no root's realms.
+        fn new_root_realms(&mut self) -> Option<()> {
+            None
+        }
+
+        /// No frames: no window made.
+        fn create_window_realm(
+            &mut self,
+            _: bool,
+            _: Option<&elise::Persistent<dom::RemoteWindow>>,
+        ) -> Option<((), dom::NodeRoot)> {
+            None
+        }
+
+        /// No realm made.
+        fn set_realm_origin(&mut self, _: &(), _: crate::RealmOrigin) {}
+
+        /// No realm made.
+        fn realm_made(
+            &mut self,
+            _: &(),
+            _: crate::FrameId,
+            _: bool,
+            _: crate::DevToolsFrameToken,
+            _: &dom::NodeRoot,
+        ) {
         }
     }
 

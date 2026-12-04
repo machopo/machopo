@@ -253,10 +253,10 @@ pub use timer::{Reported, next_due, report_exception, run_task, until_next_due};
 pub use typed::RemoteWindowMessage;
 pub use typed::{
     Any, AnyArg, AnyOrNull, ArgType, Callback, ConstructorInfo, Created, DictFront, DictMember,
-    DictOrBool, Dictionary, DomStr, EmptyStringDefault, ErrorEventObject, Front, FrontHost,
-    FrontTypes, HtmlConstructed, NewElement, NewObject, NodeObject, NullableStr, ObjectType,
-    OpFront, PromiseRejectionEventObject, Rest, RetType, ScriptHost, Sequence, StringPairsArg,
-    Strings, TargetObject, TimerHandler, TransferArg, TypedMember, TypedVisitor,
+    DictOrBool, Dictionary, DomStr, EmptyStringDefault, ErrorEventObject, FrameHost, Front,
+    FrontHost, FrontTypes, HtmlConstructed, NewElement, NewObject, NodeObject, NullableStr,
+    ObjectType, OpFront, PromiseRejectionEventObject, Rest, RetType, ScriptHost, Sequence,
+    StringPairsArg, Strings, TargetObject, TimerHandler, TransferArg, TypedMember, TypedVisitor,
     UnrestrictedDouble, accepts_node, html_element_interface, interface_of, node_interface,
     node_interface_of, realm_document, visit_typed,
 };
@@ -378,6 +378,21 @@ impl<'a, 'gc> ApiCx<'a, 'gc> {
         let mut f = Some(f);
         let mut result = None;
         self.layout?.lend_for(Some(document), false, &mut |layout| {
+            result = f.take().map(|f| f(layout));
+        });
+        result
+    }
+
+    /// `f` with local root `root`'s layout, whatever it shows; none if
+    /// the operation has no layout or the root none.
+    pub(crate) fn lend_root_layout<R>(
+        &self,
+        root: FrameId,
+        f: impl FnOnce(&mut dyn FrameLayout) -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        let mut result = None;
+        self.layout?.lend_root_for(root, &mut |layout| {
             result = f.take().map(|f| f(layout));
         });
         result

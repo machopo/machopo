@@ -363,9 +363,101 @@ fn a_key_pressed_tells_the_host_of_the_activation() {
     drop(tree);
 }
 
-/// A `TestDom` with `make_tree`'s frames in its host's records.
+/// The host's layout as the frames' operations use it: the views of child
+/// frames it is told to make and drop, logged with what is asked of the
+/// engine. It shows no document: nothing else is asked of it.
+struct Views(Rc<RefCell<Vec<String>>>);
+
+impl dom_api::FrameLayout for Views {
+    fn shows(&mut self, _: dom::NodeId) -> bool {
+        false
+    }
+
+    fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+
+    fn element_box(&self, _: dom::NodeId) -> Option<gfx::ElementBox> {
+        None
+    }
+
+    fn client_rects(&self, _: dom::NodeId) -> Vec<gfx::RectF> {
+        Vec::new()
+    }
+
+    fn viewport(&self) -> gfx::Viewport {
+        unreachable!("not asked")
+    }
+
+    fn computed_style<'gc>(
+        &self,
+        _: &dom::Cx<'_, 'gc>,
+        _: dom::NodeRef<'gc>,
+    ) -> Option<std::sync::Arc<computed_style::ComputedStyle>> {
+        None
+    }
+
+    fn window_screen_rect(&self) -> Option<gfx::RectF> {
+        None
+    }
+
+    fn element_at(&mut self, _: gfx::PointF) -> Option<dom::NodeId> {
+        None
+    }
+
+    fn elements_at(&mut self, _: gfx::PointF) -> Vec<dom::NodeId> {
+        Vec::new()
+    }
+
+    fn child_frame_created(
+        &mut self,
+        frame: FrameId,
+        parent: dom::NodeId,
+        owner: dom::NodeId,
+        _: NodeRoot,
+        document: dom::NodeId,
+    ) {
+        self.0.borrow_mut().push(format!(
+            "view+ {} {parent:?} {owner:?} {document:?}",
+            frame.0
+        ));
+    }
+
+    fn child_frame_removed(&mut self, frame: FrameId) {
+        self.0.borrow_mut().push(format!("view {}", frame.0));
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// What `Views` logs of the view made for child frame `frame`, of
+/// `owner`'s iframe, showing `document`.
+fn view_made(
+    dom: &crate::TestDom,
+    frame: FrameId,
+    owner: &NodeRoot,
+    document: &NodeRoot,
+) -> String {
+    dom.read(|cx| {
+        let owner = owner.get(cx.gc);
+        format!(
+            "view+ {} {:?} {:?} {:?}",
+            frame.0,
+            cx.node_id(cx.document_of(owner)),
+            cx.node_id(owner),
+            cx.node_id(document.get(cx.gc))
+        )
+    })
+}
+
+/// A `TestDom` with `make_tree`'s frames in its host's records, its layout
+/// one that logs the child frames' views.
 fn hosted_tree(takes: bool) -> (crate::TestDom, Tree) {
     let test_dom = crate::TestDom::new();
+    test_dom
+        .1
+        .layout
+        .set(Some(Box::new(Views(test_dom.1.frame_hooks.clone()))));
     let tree = {
         let frames = test_dom.1.frames.clone();
         let mut dom = test_dom.0.borrow_mut();
@@ -433,7 +525,7 @@ fn a_child_gone_with_its_iframe_leaves_the_records() {
         [
             "workers 1".to_owned(),
             format!("realms {}", tree.child.0),
-            format!("view {} {}", tree.root.0, tree.child.0),
+            format!("view {}", tree.child.0),
         ]
     );
     // Nothing gone: nothing asked.
@@ -559,7 +651,7 @@ fn a_child_swapped_for_a_proxy_hands_its_realm_on() {
             format!("leaving {}", tree.child.0),
             "workers 1".to_owned(),
             format!("realms {}", tree.child.0),
-            format!("view {} {}", tree.root.0, tree.child.0),
+            format!("view {}", tree.child.0),
             "proxy true".to_owned(),
         ]
     );
@@ -652,7 +744,7 @@ fn a_removed_iframes_frames_unload_then_go() {
             format!("unload {} true", inner.0),
             "workers 2".to_owned(),
             format!("realms {},{}", tree.child.0, inner.0),
-            format!("view {} {}", tree.root.0, tree.child.0),
+            format!("view {}", tree.child.0),
         ]
     );
     assert_eq!(*gone.borrow(), [tree.child, inner]);
@@ -740,6 +832,8 @@ fn a_child_frame_is_made_realm_first_and_told_before_its_realm_is() {
 
     let document = crate::with_host(&dom, |host| dom_api::create_child(host, &owner)).unwrap();
     let id = dom.read(|cx| FrameId(cx.frame_id(cx.content_frame(owner.get(cx.gc)).unwrap())));
+    // Showing its document is its caller's.
+    assert!(dom.read(|cx| cx.content_document(owner.get(cx.gc)).is_none()));
     // Its DevTools token is its own.
     let (token, devtools) = dom.read(|cx| {
         (
@@ -758,8 +852,7 @@ fn a_child_frame_is_made_realm_first_and_told_before_its_realm_is() {
                 "made {} false {} https://a.test/",
                 tree.root.0, devtools.0[0]
             ),
-            // Showing its document is its caller's.
-            format!("view+ {} {} false", tree.root.0, id.0),
+            view_made(&dom, id, &owner, &document),
         ]
     );
     let sandbox = sandbox_of(&dom, "allow-same-origin");
@@ -1082,13 +1175,15 @@ fn a_proxy_swapped_for_a_child_hands_its_window_on() {
     });
 
     let id = swap(REMOTE, SandboxFlags::FORMS).unwrap();
+    // Its frame shows its document by now.
+    let shown = dom.read(|cx| cx.root(cx.content_document(owner.get(cx.gc)).unwrap()));
     assert_eq!(
         hooks(&dom),
         [
             "realm false true".to_owned(),
             format!("origin SameAs({:?})", tree.root),
             format!("made {} false 6 https://a.test/", tree.root.0),
-            format!("view+ {} {} true", tree.root.0, id.0),
+            view_made(&dom, id, &owner, &shown),
         ]
     );
     assert!(tree.told.borrow().made.is_empty());

@@ -432,9 +432,21 @@ pub(crate) trait LendLayout {
         fallback_any: bool,
         f: &mut dyn FnMut(&mut dyn FrameLayout),
     );
+
+    /// Lends local root `root`'s layout, whatever it shows now (a view of
+    /// a frame is made and dropped by its local root, not by a document);
+    /// a host's one layout is every root's.
+    fn lend_root_for(&self, root: FrameId, f: &mut dyn FnMut(&mut dyn FrameLayout));
 }
 
 impl LendLayout for LayoutCell {
+    fn lend_root_for(&self, _: FrameId, f: &mut dyn FnMut(&mut dyn FrameLayout)) {
+        if let Some(mut layout) = self.take() {
+            f(&mut *layout);
+            self.set(Some(layout));
+        }
+    }
+
     fn lend_for(
         &self,
         document: Option<NodeId>,
@@ -455,6 +467,13 @@ impl LendLayout for LayoutCell {
 }
 
 impl LendLayout for Layouts {
+    fn lend_root_for(&self, root: FrameId, f: &mut dyn FnMut(&mut dyn FrameLayout)) {
+        if let Some(mut layout) = self.lend_root(root) {
+            f(&mut *layout);
+            self.restore_root(root, Some(layout));
+        }
+    }
+
     fn lend_for(
         &self,
         document: Option<NodeId>,
@@ -498,6 +517,13 @@ impl<'l> LentLayout<'l> {
 }
 
 impl LendLayout for LentLayout<'_> {
+    fn lend_root_for(&self, _: FrameId, f: &mut dyn FnMut(&mut dyn FrameLayout)) {
+        if let Some(layout) = self.0.take() {
+            f(&mut *layout);
+            self.0.set(Some(layout));
+        }
+    }
+
     fn lend_for(
         &self,
         document: Option<NodeId>,
@@ -623,5 +649,47 @@ mod tests {
             seen = Some(l.viewport().size.width)
         });
         assert_eq!(seen, None);
+    }
+
+    /// A local root's layout is lent by the root's number, whatever
+    /// document it shows, and is back in its place after; a root with
+    /// none, or one lent already, lends nothing. A host's single layout
+    /// is any root's.
+    #[test]
+    fn a_roots_layout_is_lent_by_its_number() {
+        let mut dom = dom::Dom::new();
+        let (doc_a, doc_b) = dom.mutate(|cx| {
+            let (a, b) = (cx.create_document(true), cx.create_document(true));
+            (cx.node_id(a), cx.node_id(b))
+        });
+        let mock = |doc, tag| -> Box<dyn FrameLayout> { Box::new(MockLayout { doc, tag }) };
+        let mut layouts = Layouts::new();
+        layouts.set(FrameId(1), mock(doc_a, 10.0));
+        layouts.set(FrameId(2), mock(doc_b, 20.0));
+        let width = |layouts: &dyn LendLayout, root| {
+            let mut seen = Vec::new();
+            layouts.lend_root_for(FrameId(root), &mut |l| seen.push(l.viewport().size.width));
+            seen
+        };
+        // The second root's, not the first that is there; twice: it is
+        // put back.
+        assert_eq!(width(&layouts, 2), [20.0]);
+        assert_eq!(width(&layouts, 2), [20.0]);
+        assert_eq!(width(&layouts, 1), [10.0]);
+        assert_eq!(width(&layouts, 3), [] as [f32; 0]);
+        // One lent already isn't lent again.
+        let mut inner = Vec::new();
+        layouts.lend_root_for(FrameId(1), &mut |_| inner = width(&layouts, 1));
+        assert_eq!(inner, [] as [f32; 0]);
+        assert_eq!(width(&layouts, 1), [10.0]);
+
+        // A host with one layout: every root's, and back after.
+        let cell: LayoutCell = Cell::new(Some(mock(doc_a, 30.0)));
+        assert_eq!(width(&cell, 7), [30.0]);
+        assert_eq!(width(&cell, 8), [30.0]);
+        let mut held = mock(doc_a, 40.0);
+        let lent = LentLayout::new(&mut *held);
+        assert_eq!(width(&lent, 7), [40.0]);
+        assert_eq!(width(&lent, 7), [40.0]);
     }
 }

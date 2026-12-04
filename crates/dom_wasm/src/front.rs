@@ -1074,6 +1074,39 @@ impl<'r, 'g, A: ReadArgs> dom_api::typed::ScriptFront for WasmFront<'r, 'g, A> {
         f(&mut self.frames.borrow_mut(), &mut self.dom.borrow_mut())
     }
 
+    /// A guest has no stack DevTools shows.
+    fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+        None
+    }
+
+    /// A wasm document opens no window (`OPENS_WINDOWS`): not asked.
+    fn new_root_realms(&mut self) -> Option<()> {
+        None
+    }
+
+    /// A wasm document opens no window, the one frame a member makes: not asked.
+    fn create_window_realm(
+        &mut self,
+        _: bool,
+        _: Option<&elise::Persistent<dom::RemoteWindow>>,
+    ) -> Option<((), dom::NodeRoot)> {
+        None
+    }
+
+    /// No realm is made in a member's call.
+    fn set_realm_origin(&mut self, _: &(), _: dom_api::RealmOrigin) {}
+
+    /// No realm is made in a member's call.
+    fn realm_made(
+        &mut self,
+        _: &(),
+        _: dom_api::FrameId,
+        _: bool,
+        _: dom_api::DevToolsFrameToken,
+        _: &dom::NodeRoot,
+    ) {
+    }
+
     /// A listener of the event the member dispatched, called within the
     /// guest's call: this store's own (its `handle-event`, with a handle
     /// to the event the host takes back after). An event handler

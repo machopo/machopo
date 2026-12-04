@@ -17,7 +17,7 @@ pub use protocol::renderer::{FrameReplicationState, ReplicatedOrigin};
 pub use protocol::viz::SurfaceId;
 pub use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PortId, RemoteFrameToken};
 
-use crate::ScriptHost;
+use crate::{FrameHost, ScriptHost};
 use elise::Persistent;
 
 /// A frame's number, the DOM's, which gives it as the frame is made: the
@@ -225,9 +225,9 @@ pub enum FrameRequest {
 /// The steps for what happened to the iframes, and the script elements
 /// to prepare, since the last time (`Cx::take_element_changes`), in order:
 /// a script runs after the iframes before it in tree order got their
-/// browsing contexts. A host with no frames
-/// (`ScriptHost::create_window_realm` makes none) gives no iframe one.
-pub fn update_elements<H: ScriptHost>(host: &mut H) {
+/// browsing contexts. A host whose engine makes no window for one
+/// (`ScriptHost::create_window_realm`) gives no iframe one.
+pub fn update_elements<H: FrameHost>(host: &mut H) {
     // The blob URLs registered and revoked, before the loads the iframes'
     // and scripts' steps may start of them.
     for request in host.mutate(|cx| cx.take_blob_url_requests()) {
@@ -256,7 +256,7 @@ pub fn update_elements<H: ScriptHost>(host: &mut H) {
     crate::history::update_navigations(host);
 }
 
-fn update_element_changes<H: ScriptHost>(host: &mut H) {
+fn update_element_changes<H: FrameHost>(host: &mut H) {
     for change in host.mutate(|cx| cx.take_element_changes()) {
         let change = match change {
             ElementChange::Frame(change) => change,
@@ -331,7 +331,7 @@ fn update_element_changes<H: ScriptHost>(host: &mut H) {
 /// (`check_completed`; Blink's `FrameLoader::Detach` checks the parent as
 /// the child goes). The unload's handlers may have changed anything: its
 /// content document is looked for again.
-fn remove_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) {
+fn remove_child_frame<H: FrameHost>(host: &mut H, owner: dom::NodeId) {
     let found = host.read(|cx| {
         let owner = cx.node_by_id(owner)?;
         if let Some(frame) = cx.content_frame(owner)
@@ -416,7 +416,7 @@ pub(crate) fn check_parent_completed<H: ScriptHost>(host: &mut H, parent: &NodeR
 /// connected and its document is shown in a browsing context (has a
 /// window, not discarded, not unloading): its initial `about:blank` (`<html>`, `<head>`, `<body>`, in
 /// quirks mode) in a realm the engine makes. The iframe, if it got one.
-fn create_child_frame<H: ScriptHost>(host: &mut H, owner: dom::NodeId) -> Option<NodeRoot> {
+fn create_child_frame<H: FrameHost>(host: &mut H, owner: dom::NodeId) -> Option<NodeRoot> {
     let owner = host.read(|cx| {
         let owner = cx
             .node_by_id(owner)

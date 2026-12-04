@@ -1,7 +1,8 @@
 # RFC 0158：wasm 文件的子 frame
 
 - 開始日期：2026-12-04
-- 狀態：👍 已接受：2026-12-04
+- 狀態：🚧 已排程：2026-12-04
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 [RFC 0135](../0135-oopif-roadmap/README.md) 路線圖軌道 D 的 **`E1`**，接在 [RFC 0153](../0153-shared-frame-tree/README.md)（`E2`，engine 共用的 frame 樹）之後。`E1` 開始前要定的那一題（engine 每個 renderer 一個）已經由 [RFC 0136](../0136-multi-local-root-foundation/README.md) 的「已決定的事項」第 5 條定了，這份照著它。
@@ -70,8 +71,8 @@ guest 的介面（WIT）不加東西：guest 還是拿不到別的 frame 的 win
 
 全部拿掉預設值，和 `ScriptEngine` 的 frame 方法同一個規則（「已決定的事項」第 4 條）。實作 `ScriptHost` 的有四個（`dom_js` 的 `Host`、`dom_wasm` 的 `Host`、`dom_api` 的 `FrontHost`、`dom_api` 測試的 `TestHost`），`ScriptFront` 上對應的那幾個照樣處理。其中（「已決定的事項」第 6、7 條）：
 
-- `child_view_created`、`child_view_removed` 不當 hook，內容寫進共用的操作，經過 host 的 `mutate` 拿 layout。剩 12 個。
-- 開 window 用的 5 個留在 `ScriptHost`（`FrontHost` 照轉給 front）；其餘 7 個先試搬到 `FrameHost: ScriptHost`，只有 engine 自己的 host 實作。編不過或限制擴散時退回 `FrontHost` 明寫。
+- `child_view_created`、`child_view_removed` 不當 hook，內容寫進共用的操作，經過 host 的 `read` 照 local root 的編號借 layout。剩 12 個。
+- frame 建和走的時候問的 7 個在 `FrameHost: ScriptHost`，只有 engine 自己的 host 實作；開 window 用的 5 個留在 `ScriptHost`，`FrontHost` 照轉給 front。
 - `create_window_realm` 回 `Option`，`None` 是「這個 engine 不建」。第 2 段兩個 engine 都建之後 `None` 沒有意義，那時拿掉。
 
 ### wasm 的子 frame 和初始文件
@@ -143,8 +144,8 @@ guest 的介面（WIT）不加東西：guest 還是拿不到別的 frame 的 win
 3. **guest 的介面（WIT）這份不加跨 frame 的成員**：guest 拿不到別的 frame 的文件和 window。不選只加 `contentDocument`（同源檢查在 `dom_api`、是現成的，但要新的 guest case 才測得到，這台開發機編不了 guest；留到「之後的可能」）。不選全加（`contentWindow`、`parent`、`top`、`frameElement`）：拿到別的源的 window 之後哪些成員能碰，JS 那邊靠 V8 擋，wasm 要在 host 函式裡自己做，還要讓 guest 拿得到別的 process 的 window，是另一份設計。同一個 renderer 裡可以有同網站、不同源的 frame，所以這不是可以先加再補檢查的事。
 4. **frame 的 hook 全部必填**：`ScriptHost` 上的 14 個和 `ScriptFront` 上對應的 5 個（`script_stack`、`new_root_realms`、`create_window_realm`、`set_realm_origin`、`realm_made`）拿掉預設值，不做事的 engine 明寫空的 body 和一句為什麼。和 `ScriptEngine` 的 frame 方法同一個規則（RFC 0153 的「已決定的事項」第 30 條），也是 Chromium 的 `LocalFrameClient`（純虛擬，測試用 `EmptyLocalFrameClient`）的做法。不選只改「每個 engine 都該回答」的那幾個：哪些是 V8 專屬正是之前猜錯的那種判斷（`realms_gone` 在 wasm 沒有子 frame 時看起來是 V8 專屬的）。不選維持：wasm 補 hook 時漏一個沒有任何訊號。`FrontHost` 沒有轉給 front 的那幾個和兩個 `child_view` 的 hook 在第 6、7 條。
 5. **在開發機裝 wasi-sdk、需要時加 guest 的 case 重編**（guest 自己插入 iframe 那條路要新的 case）。2026-12-04 在這台 Linux（x86_64）裝了 wasi-sdk 34.0，沒改原始碼重編三個 guest，和 repo 裡 macOS 編的逐 byte 相同，所以 repo 的 `.wasm` 只在原始碼改了時才變。不選只用現有的 case（那條路只靠審查）。不選由人在 macOS 上編（卡在人的時間）。
-6. **`FrontHost` 沒有轉的 9 個 hook：先試拆成另一個 trait，不行就明寫**（第 1 段）。試的做法：開 window 用的 5 個留在 `ScriptHost`，其餘 9 個（後來是 7 個，見第 7 條）搬到 `FrameHost: ScriptHost`，engine 自己的 host 實作、`FrontHost` 不實作，frame 的操作要求它；「成員函式的 host 走不到這些步驟」由編譯器保證。只試到能不能編過；限制擴散到 `FrontHost` 要呼叫的函式就退回「`FrontHost` 明寫空的 body 和為什麼走不到」。和 RFC 0153 的「已決定的事項」第 23 條的關係：那一條試過 `FrameHost` 又撤掉，當時要搬的是拿表的存取和所有 frame 的 hook（導覽、focus），它們從 `focus.rs`、`input.rs` 走得到，每個 host 都得實作；那些 hook 後來刪了，剩下的這幾個只在 `frame_ops.rs` 裡被呼叫，`dom_api` 裡只有 `update_elements` 走得到（2026-12-04 讀程式的結論，沒有編過），拿表的 `with_frames` 留在 `ScriptHost`。不選全部經過 front 轉：四個 front 各多寫 9 個，wasm 的那份永遠不會跑。
-7. **`child_view_created`、`child_view_removed` 不當 hook，是 `dom_api` 共用的程式**（第 1 段）：兩個 engine 的實作會一樣，而共用的操作本來就經過 host 的 `read`、`mutate` 拿得到 layout（`ApiCx` 帶著 engine 的 `Layouts`，捲動、hit test 都這樣用），engine 不用加東西。呼叫的位置不變。找 layout 的方式從 local root 的編號變成「顯示那份文件的 layout」，拿掉子 view 的那幾個時間點找不找得到要用測試確認；找不到的話回報、不悄悄改回 hook。Chromium 的 `LocalFrameView` 也是 core 自己建和拆的。不選留著當 hook：wasm 要照 V8 抄一份。RFC 0153 的第 27 條把它列成 hook 是為了搬的時候先後不變，沒有討論它該不該是 hook。
+6. **frame 建和走的時候問 engine 的 7 個 hook 在另一個 trait `FrameHost: ScriptHost`**（第 1 段；先試、編得過才用，2026-12-04 試了、成立）：`terminate_workers`、`realms_gone`、`local_root_gone`、`unload_frame_document`、`window_leaving`、`make_remote_window_proxy`、`script_on_stack`。engine 自己的 host 實作，成員函式的 `FrontHost` 不實作；frame 的操作（`open_window`、`navigate_child` 以外）和 `update_elements` 要求它，所以「成員函式的 host 走不到這些步驟」由編譯器保證。開 window 用的 5 個和 `with_frames` 留在 `ScriptHost`，`FrontHost` 照轉。限制只擴散到 `frame_ops.rs` 的 11 個函式和 `frame.rs` 的 `update_elements` 那一串 4 個，沒有碰到 `FrontHost` 走的路。和 RFC 0153 的「已決定的事項」第 23 條的關係：那一條試過 `FrameHost` 又撤掉，當時要搬的是拿表的存取和所有 frame 的 hook（導覽、focus），它們從 `focus.rs`、`input.rs` 走得到，每個 host 都得實作；那些 hook 後來刪了，剩下的這幾個只在 `frame_ops.rs` 裡被呼叫。不選全部經過 front 轉：四個 front 各多寫 7 個，wasm 的那份永遠不會跑。不選 `FrontHost` 明寫空的 body：正確性靠註解，之後有成員函式自己拆 frame 時沒有訊號（原本的退路，沒用上）。
+7. **`child_view_created`、`child_view_removed` 不當 hook，是 `dom_api` 共用的程式**（第 1 段）：兩個 engine 的實作會一樣，而共用的操作本來就經過 host 的 `read`、`mutate` 拿得到 layout（`ApiCx` 帶著 engine 的 `Layouts`，捲動、hit test 都這樣用），engine 不用加東西。呼叫的位置不變。layout 照 local root 的編號借（`ApiCx::lend_root_layout`，`Layouts` 照編號、只有一個 layout 的 host 就是那一個），和原本的 hook 找的是同一個：確認時說的「改成找顯示那份文件的 layout、要用測試確認找不找得到」是當時想的做法，實作時發現照編號借一樣寫得出來，那個風險就沒有了。Chromium 的 `LocalFrameView` 也是 core 自己建和拆的。不選留著當 hook：wasm 要照 V8 抄一份。RFC 0153 的第 27 條把它列成 hook 是為了搬的時候先後不變，沒有討論它該不該是 hook。
 
 ## 待決定
 

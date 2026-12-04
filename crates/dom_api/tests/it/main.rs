@@ -502,6 +502,34 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
         self.listeners.script_stack.borrow().clone()
     }
 
+    /// No window is opened through a member here: the tests open theirs through the host.
+    fn new_root_realms(&mut self) -> Option<()> {
+        None
+    }
+
+    /// As `new_root_realms`.
+    fn create_window_realm(
+        &mut self,
+        _: bool,
+        _: Option<&elise::Persistent<dom::RemoteWindow>>,
+    ) -> Option<((), NodeRoot)> {
+        None
+    }
+
+    /// As `new_root_realms`.
+    fn set_realm_origin(&mut self, _: &(), _: dom_api::RealmOrigin) {}
+
+    /// As `new_root_realms`.
+    fn realm_made(
+        &mut self,
+        _: &(),
+        _: dom_api::FrameId,
+        _: bool,
+        _: dom_api::DevToolsFrameToken,
+        _: &NodeRoot,
+    ) {
+    }
+
     /// Logs the call, then does the callback's action.
     fn call_listener(&mut self, event: &elise::Persistent<dom::Event>, index: usize) {
         let listeners = self.listeners.clone();
@@ -1225,6 +1253,50 @@ impl TestHost<'_, '_> {
     }
 }
 
+/// What the frames' operations ask of the engine, logged in order.
+impl dom_api::FrameHost for TestHost<'_, '_> {
+    fn terminate_workers(&mut self, documents: &[NodeRoot]) {
+        self.hook(format!("workers {}", documents.len()));
+    }
+
+    fn realms_gone(&mut self, removed: &[dom_api::LocalFrame<TestFrames>]) {
+        let ids: Vec<String> = removed.iter().map(|frame| frame.id.0.to_string()).collect();
+        self.hook(format!("realms {}", ids.join(",")));
+    }
+
+    fn local_root_gone(
+        &mut self,
+        root: dom_api::FrameId,
+        data: &dom_api::LocalRootData<TestFrames>,
+    ) {
+        // Whether its frame is out of the tree by now.
+        let detached = dom_api::ScriptHost::read(self, |cx| cx.frame(root.0).is_none());
+        self.hook(format!("gone {} {} {detached}", root.0, data.id.0));
+    }
+
+    fn unload_frame_document(&mut self, frame: dom_api::FrameId, document: &NodeRoot) {
+        let unloading = dom_api::ScriptHost::read(self, |cx| cx.unloading(document.get(cx.gc)));
+        self.hook(format!("unload {} {unloading}", frame.0));
+    }
+
+    fn window_leaving(&mut self, frame: dom_api::FrameId) {
+        self.hook(format!("leaving {}", frame.0));
+    }
+
+    fn make_remote_window_proxy(
+        &mut self,
+        _: &elise::Persistent<dom::RemoteWindow>,
+        replaced: Option<&()>,
+    ) {
+        self.hook(format!("proxy {}", replaced.is_some()));
+    }
+
+    /// Script runs while the tests' engine has a stack to give.
+    fn script_on_stack(&mut self) -> bool {
+        self.0.listeners.script_stack.borrow().is_some()
+    }
+}
+
 impl dom_api::ScriptHost for TestHost<'_, '_> {
     type Value = u64;
     /// None: no member that defines custom elements is called through it.
@@ -1241,29 +1313,6 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
 
     fn script_stack(&mut self) -> Option<Rc<str>> {
         dom_api::typed::ScriptFront::script_stack(self.0)
-    }
-
-    fn terminate_workers(&mut self, documents: &[NodeRoot]) {
-        self.hook(format!("workers {}", documents.len()));
-    }
-
-    fn realms_gone(&mut self, removed: &[dom_api::LocalFrame<TestFrames>]) {
-        let ids: Vec<String> = removed.iter().map(|frame| frame.id.0.to_string()).collect();
-        self.hook(format!("realms {}", ids.join(",")));
-    }
-
-    fn unload_frame_document(&mut self, frame: dom_api::FrameId, document: &NodeRoot) {
-        let unloading = self.read(|cx| cx.unloading(document.get(cx.gc)));
-        self.hook(format!("unload {} {unloading}", frame.0));
-    }
-
-    fn child_view_removed(&mut self, local_root: dom_api::FrameId, frame: dom_api::FrameId) {
-        self.hook(format!("view {} {}", local_root.0, frame.0));
-    }
-
-    /// Script runs while the tests' engine has a stack to give.
-    fn script_on_stack(&mut self) -> bool {
-        self.0.listeners.script_stack.borrow().is_some()
     }
 
     fn new_root_realms(&mut self) -> Option<()> {
@@ -1311,42 +1360,6 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
             "made {} {is_local_root} {} {url}",
             local_root.0, devtools.0[0]
         ));
-    }
-
-    fn child_view_created(
-        &mut self,
-        local_root: dom_api::FrameId,
-        frame: dom_api::FrameId,
-        owner: &NodeRoot,
-        document: &NodeRoot,
-    ) {
-        let shown = self.read(|cx| {
-            cx.content_document(owner.get(cx.gc))
-                .is_some_and(|shown| elise::Gc::ptr_eq(shown, document.get(cx.gc)))
-        });
-        self.hook(format!("view+ {} {} {shown}", local_root.0, frame.0));
-    }
-
-    fn local_root_gone(
-        &mut self,
-        root: dom_api::FrameId,
-        data: &dom_api::LocalRootData<TestFrames>,
-    ) {
-        // Whether its frame is out of the tree by now.
-        let detached = dom_api::ScriptHost::read(self, |cx| cx.frame(root.0).is_none());
-        self.hook(format!("gone {} {} {detached}", root.0, data.id.0));
-    }
-
-    fn window_leaving(&mut self, frame: dom_api::FrameId) {
-        self.hook(format!("leaving {}", frame.0));
-    }
-
-    fn make_remote_window_proxy(
-        &mut self,
-        _: &elise::Persistent<dom::RemoteWindow>,
-        replaced: Option<&()>,
-    ) {
-        self.hook(format!("proxy {}", replaced.is_some()));
     }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {

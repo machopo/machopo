@@ -261,35 +261,6 @@ pub(crate) fn realm_made(
     }
 }
 
-/// `local_root`'s layout has a view of child frame `frame`, of `owner`'s
-/// iframe, showing `document` (`ScriptHost::child_view_created`).
-pub(crate) fn child_view_created(
-    state: &mut crate::state::State,
-    local_root: FrameId,
-    frame: FrameId,
-    owner: &NodeRoot,
-    document: &NodeRoot,
-) {
-    if let Some(mut layout) = state.layouts.lend_root(local_root) {
-        let (parent_document, owner_id, document_id) = state.dom.read(|cx| {
-            let owner = owner.get(cx.gc);
-            (
-                cx.node_id(cx.document_of(owner)),
-                cx.node_id(owner),
-                cx.node_id(document.get(cx.gc)),
-            )
-        });
-        layout.child_frame_created(
-            frame,
-            parent_document,
-            owner_id,
-            document.clone(),
-            document_id,
-        );
-        state.layouts.restore_root(local_root, Some(layout));
-    }
-}
-
 /// Top-level documents of the pages related to `document`'s (those of its
 /// browsing context group; Blink's `Page::RelatedPages`), its own page's
 /// not among them, in the order the pages were made.

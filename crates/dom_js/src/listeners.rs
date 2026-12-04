@@ -65,6 +65,46 @@ pub(crate) struct Host<'a, 'b, 's, 'i> {
     pub(crate) scope: &'a mut Scope<'b, 's, 'i>,
 }
 
+/// What the frames' operations ask of V8 as frames are made and go.
+impl dom_api::FrameHost for Host<'_, '_, '_, '_> {
+    fn terminate_workers(&mut self, documents: &[dom::NodeRoot]) {
+        let (state, _) = self.scope.state_mut();
+        crate::frames::terminate_workers(state, documents);
+    }
+
+    fn realms_gone(&mut self, removed: &[crate::frames::Frame]) {
+        crate::frames::realms_gone(self.scope, removed);
+    }
+
+    fn local_root_gone(
+        &mut self,
+        root: dom_api::FrameId,
+        data: &dom_api::LocalRootData<crate::frames::V8Frames>,
+    ) {
+        crate::frames::local_root_gone(self.scope, root, data.engine.context_group);
+    }
+
+    fn unload_frame_document(&mut self, frame: dom_api::FrameId, document: &dom::NodeRoot) {
+        crate::frames::unload_frame_document(self.scope, frame, document);
+    }
+
+    fn window_leaving(&mut self, frame: dom_api::FrameId) {
+        crate::frames::window_leaving(self.scope, frame);
+    }
+
+    fn make_remote_window_proxy(
+        &mut self,
+        window: &Persistent<dom::RemoteWindow>,
+        replaced: Option<&crate::frames::Realm>,
+    ) {
+        crate::frames::make_remote_window_proxy(self.scope, window, replaced);
+    }
+
+    fn script_on_stack(&mut self) -> bool {
+        crate::frames::script_on_stack(self.scope)
+    }
+}
+
 impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     type Value = v8::Local<'s, v8::Value>;
     /// None: no member that defines custom elements is called through it.
@@ -82,38 +122,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
 
     fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
         crate::state::capture_stack(self.scope)
-    }
-
-    fn terminate_workers(&mut self, documents: &[dom::NodeRoot]) {
-        let (state, _) = self.scope.state_mut();
-        crate::frames::terminate_workers(state, documents);
-    }
-
-    fn local_root_gone(
-        &mut self,
-        root: dom_api::FrameId,
-        data: &dom_api::LocalRootData<crate::frames::V8Frames>,
-    ) {
-        crate::frames::local_root_gone(self.scope, root, data.engine.context_group);
-    }
-    fn realms_gone(&mut self, removed: &[crate::frames::Frame]) {
-        crate::frames::realms_gone(self.scope, removed);
-    }
-
-    fn unload_frame_document(&mut self, frame: dom_api::FrameId, document: &dom::NodeRoot) {
-        crate::frames::unload_frame_document(self.scope, frame, document);
-    }
-
-    fn child_view_removed(&mut self, local_root: dom_api::FrameId, frame: dom_api::FrameId) {
-        let (state, _) = self.scope.state_mut();
-        if let Some(mut layout) = state.layouts.lend_root(local_root) {
-            layout.child_frame_removed(frame);
-            state.layouts.restore_root(local_root, Some(layout));
-        }
-    }
-
-    fn script_on_stack(&mut self) -> bool {
-        crate::frames::script_on_stack(self.scope)
     }
 
     fn new_root_realms(&mut self) -> Option<crate::frames::RootRealms> {
@@ -152,29 +160,6 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             devtools,
             origin_of,
         );
-    }
-
-    fn child_view_created(
-        &mut self,
-        local_root: dom_api::FrameId,
-        frame: dom_api::FrameId,
-        owner: &dom::NodeRoot,
-        document: &dom::NodeRoot,
-    ) {
-        let (state, _) = self.scope.state_mut();
-        crate::frames::child_view_created(state, local_root, frame, owner, document);
-    }
-
-    fn window_leaving(&mut self, frame: dom_api::FrameId) {
-        crate::frames::window_leaving(self.scope, frame);
-    }
-
-    fn make_remote_window_proxy(
-        &mut self,
-        window: &Persistent<dom::RemoteWindow>,
-        replaced: Option<&crate::frames::Realm>,
-    ) {
-        crate::frames::make_remote_window_proxy(self.scope, window, replaced);
     }
 
     fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {

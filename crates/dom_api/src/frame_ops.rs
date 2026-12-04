@@ -8,9 +8,9 @@ use dom::{Dom, NodeRoot};
 use elise::Persistent;
 
 use crate::{
-    ChildNavigation, FrameEngine, FrameId, FrameReplicationState, FrameToken, Frames, LocalFrame,
-    LocalFrameToken, Pending, RemoteFrame, RemoteFrameInit, RemoteFrameToken, ScriptHost,
-    frame_tree,
+    ChildNavigation, FrameEngine, FrameHost, FrameId, FrameReplicationState, FrameToken, Frames,
+    LocalFrame, LocalFrameToken, Pending, RemoteFrame, RemoteFrameInit, RemoteFrameToken,
+    ScriptHost, frame_tree,
 };
 
 /// `owner`'s iframe is to navigate (its `src` or `srcdoc` set, or it
@@ -138,7 +138,7 @@ pub fn navigate_child<H: ScriptHost>(
 /// (Blink's `LocalFrame::DetachImpl` unloads, then detaches its
 /// children): each in its realm, in the order they were made; an initial
 /// `about:blank` fires nothing.
-pub fn unload_child<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
+pub fn unload_child<H: FrameHost>(host: &mut H, document: &NodeRoot) {
     let frame = host.with_frames(|frames, dom| {
         let id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
         frames.of_document(dom, id).map(|frame| frame.id)
@@ -150,7 +150,7 @@ pub fn unload_child<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
 
 /// `frame`'s document unloads, then those of the frames in it: no frame
 /// is made in it and none navigates meanwhile (`Cx::unloading`).
-fn unload_frame<H: ScriptHost>(host: &mut H, frame: FrameId) {
+fn unload_frame<H: FrameHost>(host: &mut H, frame: FrameId) {
     let found = host.with_frames(|frames, dom| {
         frames.get(frame).map(|found| {
             let discarded = dom.read(|cx| cx.is_discarded(found.document.get(cx.gc)));
@@ -177,7 +177,7 @@ fn unload_frame<H: ScriptHost>(host: &mut H, frame: FrameId) {
 /// their loads' host told, and their realms gone. `local_root`'s client
 /// hears of those of `direct` (`Frames::take_gone`). The records, for
 /// what the caller hands on of them.
-pub fn frames_gone<H: ScriptHost>(
+pub fn frames_gone<H: FrameHost>(
     host: &mut H,
     local_root: FrameId,
     direct: &[(FrameId, FrameToken)],
@@ -208,7 +208,7 @@ pub fn frames_gone<H: ScriptHost>(
 /// kept for the root gone. No `unload` fires: the browser asked for that
 /// before, if it was to. The frames' records, for what the caller hands
 /// on of them; none if `root` is no local root.
-pub fn destroy_local_root<H: ScriptHost>(
+pub fn destroy_local_root<H: FrameHost>(
     host: &mut H,
     root: FrameId,
 ) -> Option<Vec<LocalFrame<H::Engine>>> {
@@ -261,7 +261,7 @@ fn new_proxy<'gc>(
 /// went, handed on after its frame is detached, as Blink's
 /// `Frame::SwapImpl`), and the windows whose `opener` it was have that one
 /// as theirs. Whether it was swapped: a root with no document isn't.
-pub fn swap_local_root_to_remote<H: ScriptHost>(
+pub fn swap_local_root_to_remote<H: FrameHost>(
     host: &mut H,
     root: FrameId,
     init: RemoteFrameInit,
@@ -307,7 +307,7 @@ pub fn swap_local_root_to_remote<H: ScriptHost>(
 /// A child frame of `parent` went with its iframe, and those below it:
 /// `gone`, the frames the DOM took out of its tree, its own first, which
 /// the browser knows by `token`.
-pub fn discard_child<H: ScriptHost>(
+pub fn discard_child<H: FrameHost>(
     host: &mut H,
     parent: FrameId,
     token: Option<FrameToken>,
@@ -321,14 +321,42 @@ pub fn discard_child<H: ScriptHost>(
     };
     let direct: Vec<_> = token.map(|token| (frame, token)).into_iter().collect();
     frames_gone(host, local_root, &direct, gone);
-    // No longer shown: its local root's layout drops its view of it.
-    host.child_view_removed(local_root, frame);
+    child_view_removed(host, local_root, frame);
+}
+
+/// Child frame `frame`, of `owner`'s iframe, shows `document` under
+/// `local_root`: its local root's layout has a view of it at once, for
+/// what script reads of it next (Blink makes the `LocalFrameView` as the
+/// frame is made, in core). Nothing for a host with no layout.
+fn child_view_created<H: ScriptHost>(
+    host: &mut H,
+    local_root: FrameId,
+    frame: FrameId,
+    owner: &NodeRoot,
+    document: &NodeRoot,
+) {
+    host.read(|cx| {
+        let owner = owner.get(cx.gc);
+        let parent = cx.node_id(cx.document_of(owner));
+        let (owner, document_node) = (cx.node_id(owner), cx.node_id(document.get(cx.gc)));
+        cx.lend_root_layout(local_root, |layout| {
+            layout.child_frame_created(frame, parent, owner, document.clone(), document_node);
+        });
+    });
+}
+
+/// Child frame `frame` is no longer shown in `local_root`'s document: its
+/// local root's layout drops its view of it.
+fn child_view_removed<H: ScriptHost>(host: &mut H, local_root: FrameId, frame: FrameId) {
+    host.read(|cx| {
+        cx.lend_root_layout(local_root, |layout| layout.child_frame_removed(frame));
+    });
 }
 
 /// The frames inside child frame `frame`'s document, as it navigates to
 /// another (Blink's `FrameLoader::DetachChildren`): gone as a removed
 /// iframe's are, `frame` itself kept.
-pub fn discard_descendants<H: ScriptHost>(host: &mut H, frame: FrameId) {
+pub fn discard_descendants<H: FrameHost>(host: &mut H, frame: FrameId) {
     let found = host.with_frames(|frames, dom| {
         let local_root = frames.local_root_of(dom, frame)?;
         Some(dom.mutate(|cx| {
@@ -368,7 +396,7 @@ pub fn replicated_origin(replication: &FrameReplicationState) -> String {
 /// window, a child of its parent's if that is a proxy too (after the
 /// sibling the browser names, first if none), and its global proxy. One it
 /// told of before only takes what it says now.
-pub fn create_remote_frame<H: ScriptHost>(host: &mut H, init: RemoteFrameInit) {
+pub fn create_remote_frame<H: FrameHost>(host: &mut H, init: RemoteFrameInit) {
     let made = host.with_frames(|frames, dom| {
         if let Some(window) = frames.update_remote_frame(dom, &init) {
             let name = init.replication.name.clone();
@@ -443,7 +471,7 @@ pub fn create_remote_frame<H: ScriptHost>(host: &mut H, init: RemoteFrameInit) {
 /// to the browser), removing its child layout `FrameView`, and binding the
 /// new proxy to the `<iframe>`, with the global proxy of the realm that
 /// went.
-pub fn swap_local_to_remote<H: ScriptHost>(
+pub fn swap_local_to_remote<H: FrameHost>(
     host: &mut H,
     local_token: LocalFrameToken,
     remote_token: RemoteFrameToken,
@@ -501,7 +529,7 @@ pub fn swap_local_to_remote<H: ScriptHost>(
             )
         })
     });
-    host.child_view_removed(local_root, frame_id);
+    child_view_removed(host, local_root, frame_id);
     host.make_remote_window_proxy(&window, replaced.as_ref().map(|replaced| &replaced.engine));
     host.with_frames(|frames, _| {
         // Its local root is changed already, by the frame that went.
@@ -546,7 +574,7 @@ impl RealmOrigin {
 /// is a window of a new HTML document at `about:blank`, the child of the
 /// frame showing `owner`'s document; the host told. None if no frame shows
 /// that document, or the engine makes no realm.
-pub fn create_child<H: ScriptHost>(host: &mut H, owner: &NodeRoot) -> Option<NodeRoot> {
+pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<NodeRoot> {
     let (parent, local_root) = host.with_frames(|frames, dom| {
         let document = dom.read(|cx| cx.node_id(cx.document_of(owner.get(cx.gc))));
         let parent = frames.of_document(dom, document)?.id;
@@ -657,7 +685,7 @@ pub fn create_child<H: ScriptHost>(host: &mut H, owner: &NodeRoot) -> Option<Nod
             data.changed = true;
         }
     });
-    host.child_view_created(local_root, id, owner, &document);
+    child_view_created(host, local_root, id, owner, &document);
     Some(document)
 }
 
@@ -810,7 +838,7 @@ pub fn open_window<H: ScriptHost>(
 /// back to the browser), sandboxed by `sandbox` and its parent's
 /// document's, its window the one the proxy was to script. A proxy whose
 /// iframe is out of its document only goes.
-pub fn swap_remote_to_local<H: ScriptHost>(
+pub fn swap_remote_to_local<H: FrameHost>(
     host: &mut H,
     remote_token: RemoteFrameToken,
     new_local: LocalFrameToken,
@@ -886,7 +914,7 @@ pub fn swap_remote_to_local<H: ScriptHost>(
             data.changed = true;
         }
     });
-    host.child_view_created(local_root, id, &owner, &document);
+    child_view_created(host, local_root, id, &owner, &document);
     Some(id)
 }
 
