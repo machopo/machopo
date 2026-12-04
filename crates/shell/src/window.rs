@@ -27,7 +27,7 @@ use protocol::renderer::CursorType;
 use protocol::viz::{ContextLostObserver, ContextProvider, DisplayMsg, VizMsg};
 use shell::automation_session::{AutomationSession, ClientEvent, Input, Reply};
 use shell::browser_view::Command;
-use shell::browser_window::{self, BrowserWindow};
+use shell::browser_window::{self, BrowserWindow, RedrawGate};
 use shell::chrome::UiLayout;
 use shell::devtools_http_handler::{self, DevToolsHttpHandler};
 use shell::devtools_pipe_handler::{self, Pipe, Read};
@@ -151,6 +151,8 @@ struct Running {
     pointer: PointF,
     /// `--scale`: the device scale factor in place of the screen's.
     forced_scale: Option<f64>,
+    /// Gates OS `RedrawRequested` / `Occluded` events -> `ForceRedraw`.
+    redraw_gate: RedrawGate,
 }
 
 impl Running {
@@ -429,6 +431,7 @@ impl App {
             clicks: ClickCounter::new(double_click_interval()),
             pointer: PointF::new(0.0, 0.0),
             forced_scale: self.forced_scale,
+            redraw_gate: RedrawGate::default(),
         };
         running.apply();
         Ok(running)
@@ -670,33 +673,45 @@ impl ApplicationHandler<ShellEvent> for App {
                 new_size = applied;
                 immediate = true;
             }
+            let resized_to = size_of(new_size);
+            running.redraw_gate.on_resized(!resized_to.is_empty());
             if let Some(done) = self.resized.take() {
-                running
-                    .browser
-                    .resize(size_of(new_size), f32_from_f64(scale));
+                running.browser.resize(resized_to, f32_from_f64(scale));
                 done.done();
             } else if immediate {
-                running
-                    .browser
-                    .resize(size_of(new_size), f32_from_f64(scale));
+                running.browser.resize(resized_to, f32_from_f64(scale));
             } else {
                 running
                     .browser
-                    .schedule_resize(size_of(new_size), f32_from_f64(scale));
+                    .schedule_resize(resized_to, f32_from_f64(scale));
             }
         }
         if let WindowEvent::RedrawRequested = event {
-            let viz = running.browser.viz();
-            let _ = viz.send(VizMsg::Display(DisplayMsg::ForceRedraw));
+            let has_pending_resize = running.browser.view().has_pending_resize();
+            if running.redraw_gate.on_redraw_requested(has_pending_resize) {
+                let viz = running.browser.viz();
+                let _ = viz.send(VizMsg::Display(DisplayMsg::ForceRedraw));
+            }
+        }
+        if let WindowEvent::Occluded(occluded) = event {
+            let has_pending_resize = running.browser.view().has_pending_resize();
+            if running
+                .redraw_gate
+                .on_occluded(occluded, has_pending_resize)
+            {
+                let viz = running.browser.viz();
+                let _ = viz.send(VizMsg::Display(DisplayMsg::ForceRedraw));
+            }
         }
         let view = running.browser.view_mut();
         match event {
             WindowEvent::CloseRequested => return self.exit(event_loop),
             // Above: they go to Viz too.
-            WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {}
+            WindowEvent::Resized(_) | WindowEvent::RedrawRequested | WindowEvent::Occluded(_) => {}
             // A `Resized` with the new physical size follows; both coalesce
             // onto the next Viz `BeginFrame`. A forced scale stays.
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                running.redraw_gate.on_scale_factor_changed();
                 view.schedule_resize(
                     size_of(running.window.inner_size()),
                     f32_from_f64(running.forced_scale.unwrap_or(scale_factor)),
@@ -712,7 +727,10 @@ impl ApplicationHandler<ShellEvent> for App {
                 view.move_to(PointF::new(p.x, p.y));
             }
             WindowEvent::ModifiersChanged(modifiers) => view.set_modifiers(modifiers.state()),
-            WindowEvent::Focused(focused) => view.set_window_focused(focused),
+            WindowEvent::Focused(focused) => {
+                running.redraw_gate.on_focused(focused);
+                view.set_window_focused(focused);
+            }
             WindowEvent::CursorLeft { .. } => view.pointer_left_window(),
             // The system's changed: the UI follows, unless `--ui-theme`
             // chose, or the pipe drives it.

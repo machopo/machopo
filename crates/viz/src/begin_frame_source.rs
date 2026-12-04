@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 
 use base::SequenceNumber;
-use protocol::viz::{BeginFrameArgs, CompositorFrameSinkMsg, FrameSinkId};
+use protocol::viz::{
+    BeginFrameArgs, CompositorFrameSinkMsg, DEFAULT_BEGIN_FRAME_INTERVAL_MS, FrameSinkId,
+};
 
 /// Delivers a `BeginFrame` to one client: the browser wires it to the
 /// renderer's compositor thread (`WebContents::begin_frame_sender`), so
@@ -77,17 +79,34 @@ impl BeginFrameSource {
         self.clients.values().any(|c| c.needs && !c.pending)
     }
 
+    /// Whether any client currently has `SetNeedsBeginFrame(true)`, even if it
+    /// is still answering the previous `BeginFrame`. Used to keep hardware
+    /// VSync steady across continuous animations without per-frame start/stop
+    /// churn.
+    pub fn has_clients_needing_begin_frame(&self) -> bool {
+        self.clients.values().any(|c| c.needs)
+    }
+
     /// Whether a client is still working on a `BeginFrame`.
     pub fn is_pending(&self) -> bool {
         self.clients.values().any(|c| c.pending)
     }
 
-    /// Sends a `BeginFrame` for `frame_time` (ms) to every client that
-    /// wants one and has answered the last. Returns how many got it.
+    /// Sends a `BeginFrame` for `frame_time` (ms) at the default 60 Hz
+    /// interval to every client that wants one and has answered the last.
+    /// Returns how many got it.
     pub fn issue(&mut self, frame_time: f64) -> usize {
+        self.issue_with_interval(frame_time, DEFAULT_BEGIN_FRAME_INTERVAL_MS)
+    }
+
+    /// Sends a `BeginFrame` for `frame_time` (ms) carrying the display's
+    /// nominal `interval_ms` to every client that wants one and has answered
+    /// the last. Returns how many got it.
+    pub fn issue_with_interval(&mut self, frame_time: f64, interval_ms: f64) -> usize {
         let args = BeginFrameArgs {
             sequence: self.sequence.peek(),
             frame_time,
+            interval_ms,
         };
         let mut sent: usize = 0;
         for client in self.clients.values_mut().filter(|c| c.needs && !c.pending) {
@@ -135,7 +154,8 @@ mod tests {
             rx.try_recv().unwrap(),
             BeginFrameArgs {
                 sequence: 1,
-                frame_time: 16.0
+                frame_time: 16.0,
+                interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
             }
         );
 

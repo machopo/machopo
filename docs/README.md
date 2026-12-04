@@ -19,6 +19,7 @@
 | `crates/*/README.md` | 那個 crate 的 API、使用規則、怎麼修改、測試怎麼跑；各子系統怎麼運作也寫在這裡。`crates/shell/README.md` 另外放視窗裡的鍵盤和滑鼠操作 | 進度 |
 | `crates/bindings/soundness.md` | `bindings` 的安全論證（DOM 的 GC 的在 elise 的 `docs/`，process 的 sandbox 的在 sunaba 的 `docs/`）：假設、不變式、找到的漏洞、mutation test、人工審查清單 | API 教學 |
 | `crates/ipc/soundness.md` | `ipc` 的安全論證：要保證的性質、信任誰、對 kernel 的假設（每個平台）、不變式、每一處 `unsafe`、修改時要審查什麼 | API 和各部分怎麼運作（在它的 README） |
+| `crates/viz_platform/soundness.md` | `viz_platform` 的安全論證：平台視窗 handle 生命週期、OS 合成器／VSync FFI 邊界、不變式與修改審查清單 | API 和各部分怎麼運作（在它的 README） |
 | `../third_party/*/README.machopo.md` | 放在 machopo 旁邊、各自是 git repo 的第三方專案裡，上游的 fork（`machopo` 分支；`../third_party/wpt` 是上游本身、不改，沒有這個檔，見 `tests/wpt/README.md`）：上游和分支的起點、為什麼 fork、本地的修改（`machopo` 分支上的 commit；taffy 和 vello 的另外標明上游的狀態，每個也是 machopo 的 `patches/<名稱>/` 底下的 patch）、怎麼更新。用英文 | 設計理由（寫在對應的 RFC） |
 | repo 根目錄的 `README.md` | 入口，英文：這是什麼、從哪幾份文件讀起、怎麼放第三方的專案、怎麼 build 和跑、常用的測試指令、哪些部分用哪一種授權（條文在 `LICENSE-MIT`、`LICENSE-APACHE`） | 設計、細節（寫在各自的文件） |
 | repo 根目錄的 `CLAUDE.md`、`AGENTS.md` | 給 AI 助手的常駐核心約定（先讀導覽、怎麼做決定、不要做的事、程式碼紅線）；`AGENTS.md` 直接引入 `CLAUDE.md` 供支援它的工具共用，不另存副本。在 repo 裡，`sanity.py docs` 也檢查它 | 設計、進度、特定任務的長篇操作手冊（寫在 `.claude/skills/` 或它指向的文件裡） |

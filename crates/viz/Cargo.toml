@@ -19,6 +19,7 @@ base.workspace = true
 bytes.workspace = true
 gfx.workspace = true
 protocol.workspace = true
+viz_platform.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true

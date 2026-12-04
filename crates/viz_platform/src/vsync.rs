@@ -1,0 +1,257 @@
+//! Display VSync timing sources (`gfx::VSyncProvider` /
+//! `viz::ExternalBeginFrameSource`).
+
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Receiver;
+
+/// Default 60 Hz refresh interval used by the software fallback timer.
+pub const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// Lower bound on software VSync interval (1000 Hz) so a malformed zero
+/// interval can never spin-loop the compositor thread.
+pub const MIN_VSYNC_INTERVAL: Duration = Duration::from_millis(1);
+
+/// A single VSync pulse emitted by a hardware display clock or software timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VSyncTick {
+    pub timestamp: Instant,
+    pub interval: Duration,
+}
+
+impl VSyncTick {
+    /// Nominal refresh interval in milliseconds for `BeginFrameArgs`.
+    pub fn interval_ms(self) -> f64 {
+        self.interval.as_secs_f64() * 1000.0
+    }
+}
+
+/// `instant + by`, where `instant` is near now and `by` is a refresh interval.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "an instant near now plus a display refresh interval (<= 1s) stays within any monotonic clock's range"
+)]
+fn after(instant: Instant, by: Duration) -> Instant {
+    instant + by
+}
+
+/// Advances a periodic schedule (`scheduled`) by `interval` without compounding
+/// timer overshoots (e.g. Windows' 15.625 ms default timer tick rounding a
+/// 16.667 ms wait up to 31.25 ms, which would otherwise lock a 60 Hz cadence
+/// to 32 Hz). If the schedule fell more than one interval behind `now` (such as
+/// after an idle period), snaps forward to `now + interval` so no catch-up
+/// burst fires.
+pub fn advance_interval(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = after(scheduled, interval);
+    if next > now {
+        next
+    } else {
+        after(now, interval)
+    }
+}
+
+/// Source of VSync ticks driving `VizCompositorThread`.
+///
+/// Supports two delivery mechanisms without forcing an extra timer thread for
+/// software/headless fallback:
+/// - **Timer-driven** (`external_receiver().is_none()`): `VizCompositorThread`
+///   waits until [`Self::next_tick_at`] and consumes ticks via [`Self::poll_tick`].
+/// - **Event-driven** (`external_receiver().is_some()`): hardware display sync
+///   (Windows Compositor Clock, macOS DisplayLink, Linux Wayland frame
+///   callbacks) pushes [`VSyncTick`]s on a channel multiplexed alongside
+///   `VizMsg` and `CrGpuMain` acks.
+pub trait VSyncSource: Send {
+    /// Enables or disables VSync delivery. Implementations should stop
+    /// hardware callbacks or timers while inactive (`active == false`) so idle
+    /// windows consume zero background power.
+    fn set_active(&mut self, active: bool);
+
+    /// Whether VSync delivery is currently enabled.
+    fn is_active(&self) -> bool;
+
+    /// Current nominal refresh interval (e.g. 16.667 ms at 60 Hz, 8.333 ms at
+    /// 120 Hz).
+    fn interval(&self) -> Duration;
+
+    /// Channel delivering push-driven [`VSyncTick`]s for external hardware
+    /// sources, or `None` for timer-driven sources.
+    fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
+        None
+    }
+
+    /// Next scheduled tick instant for timer-driven sources while active.
+    fn next_tick_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Consumes a due tick at `now` for timer-driven sources and advances the
+    /// schedule.
+    fn poll_tick(&mut self, _now: Instant) -> Option<VSyncTick> {
+        None
+    }
+}
+
+/// Drift-free fixed-interval software VSync source used for headless runs,
+/// tests, X11, and fallback when hardware VSync cannot start.
+pub struct SoftwareVSyncSource {
+    interval: Duration,
+    active: bool,
+    /// Next tick instant while active; `None` while inactive so idle windows
+    /// do not wake the thread.
+    next_tick: Option<Instant>,
+    /// Last scheduled deadline kept across idle deactivation so briefly
+    /// toggling `set_active(false) -> set_active(true)` within the same frame
+    /// interval does not double-fire.
+    last_scheduled: Option<Instant>,
+}
+
+impl SoftwareVSyncSource {
+    /// Creates a software VSync source ticking every `interval` (clamped to at
+    /// least [`MIN_VSYNC_INTERVAL`]).
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval: interval.max(MIN_VSYNC_INTERVAL),
+            active: false,
+            next_tick: None,
+            last_scheduled: None,
+        }
+    }
+
+    /// Creates a 60 Hz (`16.667 ms`) software VSync source.
+    pub fn default_60hz() -> Self {
+        Self::new(DEFAULT_VSYNC_INTERVAL)
+    }
+
+    /// Deterministic counterpart to [`VSyncSource::set_active`] taking an
+    /// explicit `now` timestamp for unit tests.
+    pub fn set_active_at(&mut self, active: bool, now: Instant) {
+        if active == self.active {
+            return;
+        }
+        self.active = active;
+        if active {
+            // Wake immediately after idle, while preserving an in-progress
+            // frame cadence if reactivated before the previous deadline passed.
+            self.next_tick = Some(match self.last_scheduled {
+                Some(prev) if prev > now => prev,
+                _ => now,
+            });
+        } else {
+            self.next_tick = None;
+        }
+    }
+}
+
+impl Default for SoftwareVSyncSource {
+    fn default() -> Self {
+        Self::default_60hz()
+    }
+}
+
+impl VSyncSource for SoftwareVSyncSource {
+    fn set_active(&mut self, active: bool) {
+        self.set_active_at(active, Instant::now());
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    fn next_tick_at(&self) -> Option<Instant> {
+        self.active.then_some(self.next_tick).flatten()
+    }
+
+    fn poll_tick(&mut self, now: Instant) -> Option<VSyncTick> {
+        if !self.active {
+            return None;
+        }
+        let scheduled = self.next_tick?;
+        if now < scheduled {
+            return None;
+        }
+        let next = advance_interval(scheduled, now, self.interval);
+        self.next_tick = Some(next);
+        self.last_scheduled = Some(next);
+        Some(VSyncTick {
+            timestamp: now,
+            interval: self.interval,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_interval_absorbs_overshoot_without_drifting_or_bursting() {
+        let t0 = Instant::now();
+        let interval = DEFAULT_VSYNC_INTERVAL;
+
+        // Exact firing: advances by one interval.
+        assert_eq!(advance_interval(t0, t0, interval), t0 + interval);
+
+        // Overshot by 14.5 ms (e.g. Windows 15.625 ms timer tick): stays on
+        // the original cadence rather than shifting forward by 14.5 ms.
+        let overshot = t0 + Duration::from_micros(14_500);
+        assert_eq!(advance_interval(t0, overshot, interval), t0 + interval);
+
+        // Fell more than a full interval behind (idle / stalled): snaps to
+        // `now + interval` instead of firing catch-up bursts.
+        let stalled = t0 + interval + Duration::from_millis(5);
+        assert_eq!(advance_interval(t0, stalled, interval), stalled + interval);
+    }
+
+    #[test]
+    fn software_vsync_starts_inactive_fires_immediately_on_activate_and_stops_when_idle() {
+        let t0 = Instant::now();
+        let mut src = SoftwareVSyncSource::default_60hz();
+        assert!(!src.is_active());
+        assert_eq!(src.next_tick_at(), None);
+        assert_eq!(src.poll_tick(t0), None);
+
+        // Activating from idle fires immediately at `t0`.
+        src.set_active_at(true, t0);
+        assert!(src.is_active());
+        assert_eq!(src.next_tick_at(), Some(t0));
+        let tick = src.poll_tick(t0).expect("due immediately");
+        assert_eq!(tick.timestamp, t0);
+        assert_eq!(tick.interval, DEFAULT_VSYNC_INTERVAL);
+        assert!((tick.interval_ms() - 16.667).abs() < 0.001);
+
+        // Before the next deadline, poll returns None.
+        let mid = t0 + Duration::from_millis(8);
+        assert_eq!(src.poll_tick(mid), None);
+        assert_eq!(src.next_tick_at(), Some(t0 + DEFAULT_VSYNC_INTERVAL));
+
+        // Deactivating clears next_tick_at so idle threads sleep cleanly.
+        src.set_active_at(false, mid);
+        assert!(!src.is_active());
+        assert_eq!(src.next_tick_at(), None);
+        assert_eq!(src.poll_tick(t0 + DEFAULT_VSYNC_INTERVAL), None);
+
+        // Re-activating within the same frame interval preserves the existing
+        // cadence instead of firing twice inside 16.667 ms.
+        let soon = t0 + Duration::from_millis(10);
+        src.set_active_at(true, soon);
+        assert_eq!(src.next_tick_at(), Some(t0 + DEFAULT_VSYNC_INTERVAL));
+        assert_eq!(src.poll_tick(soon), None);
+
+        // Re-activating after the previous deadline passed fires immediately.
+        src.set_active_at(false, soon);
+        let later = t0 + Duration::from_millis(50);
+        src.set_active_at(true, later);
+        assert_eq!(src.next_tick_at(), Some(later));
+        assert!(src.poll_tick(later).is_some());
+    }
+
+    #[test]
+    fn software_vsync_clamps_zero_interval_to_minimum() {
+        let src = SoftwareVSyncSource::new(Duration::ZERO);
+        assert_eq!(src.interval(), MIN_VSYNC_INTERVAL);
+    }
+}

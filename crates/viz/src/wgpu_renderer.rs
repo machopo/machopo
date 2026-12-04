@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base::numerics::saturated_cast;
 use gfx::{PointF, RectF, Size, Transform, Vector2dF};
@@ -26,6 +26,7 @@ use protocol::viz::{
     BlendMode, CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult,
     FilterOperation, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, TransferableResource,
 };
+use viz_platform::{FrameTarget, PlatformPresenter, SurfacePresenter};
 
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageHandle};
 use crate::filters::{FilterPipelines, FilterTextures, QuadMatrices, quad_matrices_at};
@@ -454,20 +455,11 @@ pub type MakeSurface = Box<dyn Fn() -> Result<wgpu::Surface<'static>, String> + 
 
 /// What a renderer draws into.
 enum Output {
-    /// A window's swap chain.
+    /// A window's swap chain, managed through `viz_platform::SurfacePresenter`.
     Surface {
-        surface: wgpu::Surface<'static>,
+        presenter: SurfacePresenter,
         /// For a new device that can't take this surface's swap chain.
         make_surface: MakeSurface,
-        config: wgpu::SurfaceConfiguration,
-        /// The surface's textures can be copied from, so frames can be
-        /// read back (asked for, and the surface allows it).
-        readback: bool,
-        needs_reconfigure: bool,
-        /// Frames skipped in a row because the surface had no texture to
-        /// draw into (the window occluded, a timeout...): logged when it
-        /// starts and when it ends, not for each.
-        skipped: u32,
     },
     /// A texture of its own, which copies are always read back from.
     Offscreen { texture: wgpu::Texture },
@@ -538,18 +530,14 @@ impl Output {
             surface.configure(&context.device, &config);
         }
         Ok(Output::Surface {
-            surface,
+            presenter: SurfacePresenter::new(surface, config, 1.0, readback),
             make_surface,
-            config,
-            readback,
-            needs_reconfigure: false,
-            skipped: 0,
         })
     }
 
     fn size(&self) -> Size {
         match self {
-            Output::Surface { config, .. } => Size::new(config.width, config.height),
+            Output::Surface { presenter, .. } => presenter.size(),
             Output::Offscreen { texture } => Size::new(texture.width(), texture.height()),
         }
     }
@@ -557,7 +545,7 @@ impl Output {
     /// Frames can be read back from it.
     fn readback(&self) -> bool {
         match self {
-            Output::Surface { readback, .. } => *readback,
+            Output::Surface { presenter, .. } => presenter.supports_readback(),
             Output::Offscreen { .. } => true,
         }
     }
@@ -701,21 +689,20 @@ impl WgpuRenderer {
         // swap chains). Vulkan's and Metal's surfaces take a new device.
         if self.context.adapter.get_info().backend == wgpu::Backend::Dx12
             && let Some(Output::Surface {
-                surface,
+                presenter,
                 make_surface,
-                ..
             }) = &mut self.output
         {
             let new =
                 make_surface().map_err(|err| format!("no new surface for the window: {err}"))?;
             // The old one goes before the new one is configured: a window
             // has one swap chain.
-            drop(std::mem::replace(surface, new));
+            presenter.replace_surface(new);
         }
         for (attempt, wait) in RECREATE_WAITS.into_iter().enumerate() {
             std::thread::sleep(wait);
             let surface = match self.output() {
-                Output::Surface { surface, .. } => Some(surface),
+                Output::Surface { presenter, .. } => Some(presenter.surface()),
                 Output::Offscreen { .. } => None,
             };
             let context = match GpuContext::replace_lost(&self.context, surface) {
@@ -737,11 +724,18 @@ impl WgpuRenderer {
             let taken = self.output.take().expect("an output");
             let output = match taken {
                 Output::Surface {
-                    surface,
+                    presenter,
                     make_surface,
-                    readback,
-                    ..
-                } => Output::surface(&self.context, surface, make_surface, size, readback),
+                } => {
+                    let readback = presenter.supports_readback();
+                    Output::surface(
+                        &self.context,
+                        presenter.into_surface(),
+                        make_surface,
+                        size,
+                        readback,
+                    )
+                }
                 Output::Offscreen { .. } => Ok(Output::offscreen(&self.context, size)),
             };
             match output {
@@ -799,20 +793,6 @@ impl WgpuRenderer {
         }
     }
 
-    fn reconfigure(&self) {
-        if let Some(Output::Surface {
-            surface, config, ..
-        }) = &self.output
-        {
-            let _no_submits = self
-                .context
-                .submit_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            surface.configure(&self.context.device, config);
-        }
-    }
-
     /// Target pixels -> clip space for an output of `size`.
     fn to_ndc(size: Size, x: f32, y: f32) -> [f32; 2] {
         [
@@ -834,22 +814,6 @@ impl WgpuRenderer {
     }
 }
 
-/// Records a new physical surface size and marks the swap chain for deferred
-/// reconfiguration on the next actual draw, coalescing queued or deferred
-/// resizes into a single `surface.configure()` call (Chromium's
-/// `SkiaOutputSurfaceImplOnGpu::Reshape`).
-fn apply_surface_resize(
-    config: &mut wgpu::SurfaceConfiguration,
-    needs_reconfigure: &mut bool,
-    size: Size,
-) {
-    if config.width != size.width || config.height != size.height {
-        config.width = size.width;
-        config.height = size.height;
-        *needs_reconfigure = true;
-    }
-}
-
 impl DirectRenderer for WgpuRenderer {
     fn resize(&mut self, size: Size) {
         if size.is_empty() || self.failed {
@@ -861,11 +825,7 @@ impl DirectRenderer for WgpuRenderer {
         )]
         let output = self.output.as_mut().expect("an output");
         match output {
-            Output::Surface {
-                config,
-                needs_reconfigure,
-                ..
-            } => apply_surface_resize(config, needs_reconfigure, size),
+            Output::Surface { presenter, .. } => presenter.resize(size, presenter.scale()),
             Output::Offscreen { texture } => {
                 if Size::new(texture.width(), texture.height()) != size {
                     self.output = Some(Output::offscreen(&self.context, size));
@@ -928,79 +888,18 @@ impl DirectRenderer for WgpuRenderer {
     }
 }
 
-/// Where a frame is drawn: a surface's texture (presented after), or the
-/// offscreen output's.
-enum Target {
-    Surface(wgpu::SurfaceTexture),
-    Offscreen(wgpu::Texture),
-}
-
-impl Target {
-    fn texture(&self) -> &wgpu::Texture {
-        match self {
-            Target::Surface(t) => &t.texture,
-            Target::Offscreen(t) => t,
-        }
-    }
-}
-
 impl WgpuRenderer {
     /// The texture to draw the next frame into. `NotDrawn` if a surface has
     /// none: the window hidden or minimised (macOS says so at once), a
     /// timeout...
-    fn target(&mut self) -> Result<Target, CopyFailure> {
-        let Some(Output::Surface {
-            surface,
-            needs_reconfigure,
-            skipped,
-            ..
-        }) = &mut self.output
-        else {
-            // No output (a failed renderer's) has nothing to draw into.
-            return match &self.output {
-                Some(Output::Offscreen { texture }) => Ok(Target::Offscreen(texture.clone())),
-                _ => Err(CopyFailure::NotDrawn),
-            };
-        };
-        // Getting one may wait for one to come free (the display's
-        // refresh); logged when that is long.
-        let asked = Instant::now();
-        let current = surface.get_current_texture();
-        let waited = asked.elapsed();
-        if waited > Duration::from_millis(100) {
-            tracing::debug!(?waited, "viz: waited for the surface's next texture");
+    fn target(&mut self) -> Result<FrameTarget, CopyFailure> {
+        match &mut self.output {
+            Some(Output::Surface { presenter, .. }) => presenter
+                .acquire_target(&self.context.device, &self.context.submit_lock)
+                .map_err(|_| CopyFailure::NotDrawn),
+            Some(Output::Offscreen { texture }) => Ok(FrameTarget::Texture(texture.clone())),
+            None => Err(CopyFailure::NotDrawn),
         }
-        let status = surface_status(&current);
-        let mut skip = || {
-            if *skipped == 0 {
-                tracing::info!(status, "viz: can't draw, skipping frames until it can");
-            }
-            // Only told apart from 0, and logged: saturating keeps that.
-            *skipped = skipped.saturating_add(1);
-        };
-        let texture = match current {
-            wgpu::CurrentSurfaceTexture::Success(t) => t,
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                // Draw this one, reconfigure for the next.
-                tracing::debug!("viz: suboptimal surface");
-                *needs_reconfigure = true;
-                t
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                skip();
-                self.reconfigure();
-                return Err(CopyFailure::NotDrawn);
-            }
-            _ => {
-                skip();
-                return Err(CopyFailure::NotDrawn);
-            }
-        };
-        if *skipped > 0 {
-            tracing::info!(skipped = *skipped, "viz: drawing again");
-            *skipped = 0;
-        }
-        Ok(Target::Surface(texture))
     }
 
     /// Draws `frame` (and presents it, to a surface); first copies it, if
@@ -1020,13 +919,6 @@ impl WgpuRenderer {
             self.fail(error);
             return Ok(None);
         }
-        if let Some(Output::Surface {
-            needs_reconfigure, ..
-        }) = &mut self.output
-            && std::mem::take(needs_reconfigure)
-        {
-            self.reconfigure();
-        }
         // A texture to draw into first: without one the frame is skipped
         // whole, and nothing is uploaded. Uploads wait in wgpu until the
         // next submit, which a skipped frame never makes: uploading a new
@@ -1042,8 +934,8 @@ impl WgpuRenderer {
         if error.is_some() {
             return Ok(None);
         }
-        if let Target::Surface(surface_texture) = target {
-            self.context.queue.present(surface_texture);
+        if let Some(Output::Surface { presenter, .. }) = &mut self.output {
+            presenter.present(&self.context.queue, target);
         }
         Ok(readback.and_then(|readback| readback.read(&self.context.device)))
     }
@@ -1054,7 +946,7 @@ impl WgpuRenderer {
     fn record(
         &mut self,
         frame: &AggregatedFrame<'_>,
-        target: &Target,
+        target: &FrameTarget,
         copy: bool,
     ) -> Option<Readback> {
         self.sync_resources(frame);
@@ -1662,19 +1554,6 @@ fn tightly_packed_rgba(rows: &[u8], size: Size, stride: u32, bgra: bool) -> Vec<
     pixels
 }
 
-/// What `get_current_texture` said, for the log.
-fn surface_status(current: &wgpu::CurrentSurfaceTexture) -> &'static str {
-    match current {
-        wgpu::CurrentSurfaceTexture::Success(_) => "success",
-        wgpu::CurrentSurfaceTexture::Suboptimal(_) => "suboptimal",
-        wgpu::CurrentSurfaceTexture::Timeout => "timeout",
-        wgpu::CurrentSurfaceTexture::Occluded => "occluded",
-        wgpu::CurrentSurfaceTexture::Outdated => "outdated",
-        wgpu::CurrentSurfaceTexture::Lost => "lost",
-        wgpu::CurrentSurfaceTexture::Validation => "validation error",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! What needs no device; drawing is in `drawing_tests`.
@@ -1995,12 +1874,24 @@ mod tests {
             color_space: Default::default(),
         };
         let mut needs_reconfigure = false;
-        apply_surface_resize(&mut config, &mut needs_reconfigure, Size::new(800, 600));
+        viz_platform::apply_surface_resize(
+            &mut config,
+            &mut needs_reconfigure,
+            Size::new(800, 600),
+        );
         assert!(!needs_reconfigure, "unchanged size must not reconfigure");
-        apply_surface_resize(&mut config, &mut needs_reconfigure, Size::new(1024, 768));
+        viz_platform::apply_surface_resize(
+            &mut config,
+            &mut needs_reconfigure,
+            Size::new(1024, 768),
+        );
         assert!(needs_reconfigure, "size change must mark needs_reconfigure");
         assert_eq!((config.width, config.height), (1024, 768));
-        apply_surface_resize(&mut config, &mut needs_reconfigure, Size::new(1200, 800));
+        viz_platform::apply_surface_resize(
+            &mut config,
+            &mut needs_reconfigure,
+            Size::new(1200, 800),
+        );
         assert!(needs_reconfigure, "queued resize keeps needs_reconfigure");
         assert_eq!((config.width, config.height), (1200, 800));
     }

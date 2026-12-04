@@ -532,6 +532,43 @@ pub struct AggregatedFrame<'a> {
     pub embedded: HashSet<FrameSinkId>,
 }
 
+/// Owned snapshot of an [`AggregatedFrame`] sent from `VizCompositorThread` to
+/// `CrGpuMain`.
+///
+/// Resource pixel payloads are `BigBuffer` (`Bytes`) and clone in O(1) without
+/// copying pixel bytes; `images` hold shared-image leases alive for the
+/// duration of the draw on `CrGpuMain`.
+pub struct OwnedAggregatedFrame {
+    pub render_pass_list: Vec<CompositorRenderPass>,
+    pub resources: HashMap<ResourceId, TransferableResource>,
+    pub images: HashMap<ResourceId, SharedImageHandle>,
+    pub background_color: Color,
+    pub size_in_pixels: Size,
+    pub embedded: HashSet<FrameSinkId>,
+}
+
+impl AggregatedFrame<'_> {
+    /// Converts this borrowed frame into an owned cross-thread snapshot.
+    pub fn into_owned(self) -> OwnedAggregatedFrame {
+        OwnedAggregatedFrame {
+            render_pass_list: self.render_pass_list,
+            resources: self
+                .resources
+                .into_iter()
+                .map(|(id, res)| (id, res.clone()))
+                .collect(),
+            images: self
+                .images
+                .into_iter()
+                .map(|(id, img)| (id, std::sync::Arc::clone(img)))
+                .collect(),
+            background_color: self.background_color,
+            size_in_pixels: self.size_in_pixels,
+            embedded: self.embedded,
+        }
+    }
+}
+
 /// The most a client's frame's passes other than its root may cover
 /// together, in its root pass's areas: Viz's own cap on what a client makes
 /// it draw offscreen (its GPU is the browser's, where Chromium's is a

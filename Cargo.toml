@@ -21,6 +21,7 @@ compositor_paint = { path = "crates/compositor_paint" }
 raster = { path = "crates/raster" }
 compositor = { path = "crates/compositor" }
 viz = { path = "crates/viz" }
+viz_platform = { path = "crates/viz_platform" }
 bindings = { path = "crates/bindings" }
 ipc = { path = "crates/ipc" }
 site = { path = "crates/site" }
@@ -71,6 +72,7 @@ v8 = { version = "=152.2.0", path = "../third_party/rusty_v8", features = ["v8_e
 wasmtime = { version = "=50.0.1", path = "../third_party/wasmtime/crates/wasmtime", features = ["gc-elise"] }
 wasmtime-wasi = { version = "=50.0.1", path = "../third_party/wasmtime/crates/wasi" }
 wgpu = "30"
+raw-window-handle = "0.6"
 winit = "0.30"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -259,9 +261,10 @@ ctor = { version = "1", default-features = false, features = ["std"] }
 # Its Verus lemmas are imported under Verus's `cfg(verus_only)`.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipc_loom)", "cfg(ipc_shuttle)", "cfg(verus_only)"] }
 unsafe_op_in_unsafe_fn = "deny"
-# `unsafe` is confined to `bindings` (V8 FFI) and `ipc` (the channels' shared
-# memory), which opt back in at their crate roots. Everything else builds on
-# their safe APIs, and on elise's (the GC's) and sunaba's (the sandbox's).
+# `unsafe` is confined to `bindings` (V8 FFI), `ipc` (the channels' shared
+# memory), and `viz_platform` (OS window presentation and display VSync FFI),
+# which opt back in at their crate roots. Everything else builds on their safe
+# APIs, and on elise's (the GC's) and sunaba's (the sandbox's).
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

@@ -1056,6 +1056,7 @@ mod tests {
             args: protocol::viz::BeginFrameArgs {
                 sequence: 1,
                 frame_time: 0.0,
+                interval_ms: protocol::viz::DEFAULT_BEGIN_FRAME_INTERVAL_MS,
             },
             scroll: None,
         }

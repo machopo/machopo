@@ -1,19 +1,114 @@
-//! The Viz compositor thread ("VizCompositorThread" in Chromium).
+//! The Viz compositor thread (`VizCompositorThread` in Chromium) and its paired
+//! blocking GPU presentation thread (`CrGpuMain` in Chromium).
+//!
+//! `VizCompositorThread` owns pure-CPU scheduling, `SurfaceManager`,
+//! `SurfaceAggregator`, `HitTestAggregator`, `BeginFrameSource`,
+//! [`DisplayScheduler`], and the [`VSyncSource`] connection. It never calls
+//! blocking GPU driver operations, so `BeginFrame` dispatch and
+//! `on_frame_token` resize-backpressure release remain responsive even while
+//! `CrGpuMain` is blocked inside `surface.configure()`,
+//! `get_current_texture()`, or `present()`.
+//!
+//! `CrGpuMain` exclusively owns the [`DirectRenderer`], uploads
+//! `CreateSharedImage` pixel buffers in strict FIFO order ahead of
+//! `DrawFrame`, drops each pixel buffer before firing `on_pixels_returned`,
+//! executes draws / `CopyOutputRequest` readbacks / `LoseContext` / `Shutdown`,
+//! and sends `SwapAck` back to `VizCompositorThread`.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
-use protocol::viz::{CompositorFrameSinkMsg, DisplayMsg, FrameSinkId, VizMsg};
+use base::SequenceNumber;
+use crossbeam_channel::{Receiver, Select, SelectTimeoutError, Sender, TryRecvError, unbounded};
+use gfx::Size;
+use protocol::SharedBuffer;
+use protocol::viz::{
+    BeginFrameObserver, CompositorFrameSinkMsg, CopyOutputRequest, DisplayMsg, FrameSinkId,
+    Mailbox, ResourceId, TransferableResource, VizMsg,
+};
+use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
-use crate::{BeginFrameSource, DirectRenderer, Display, HitTestObserver};
-
-/// How often `BeginFrame`s go out: 60 per second, the display rate we
-/// assume (there is no vsync signal to follow yet).
-const BEGIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+use crate::display::{DisplayCore, SharedImageHandle};
+use crate::{
+    AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
+    HitTestObserver, OwnedAggregatedFrame,
+};
 
 /// How long a `BeginFrame` may go unanswered before it is logged.
 const UNANSWERED: Duration = Duration::from_secs(1);
+
+/// Monotonic identifier assigned by `VizCompositorThread` to each accepted
+/// `CreateSharedImage` so `CrGpuMain` can track GPU texture lifetimes even when
+/// a client destroys and immediately reuses the same [`Mailbox`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SharedImageId(u64);
+
+/// Lease stored in `SurfaceManager` and in-flight [`OwnedAggregatedFrame`]s on
+/// `VizCompositorThread`. Dropping the final clone (after both client
+/// `DestroySharedImage` and every frame referencing it are gone) queues
+/// [`VizToGpu::ReleaseSharedImage`] on the same FIFO channel so `CrGpuMain`
+/// returns the GPU texture to its pool.
+struct SharedImageLease {
+    id: SharedImageId,
+    release_tx: Sender<VizToGpu>,
+}
+
+impl Drop for SharedImageLease {
+    fn drop(&mut self) {
+        let _ = self.release_tx.send(VizToGpu::ReleaseSharedImage(self.id));
+    }
+}
+
+/// FIFO command stream from `VizCompositorThread` to `CrGpuMain`.
+enum VizToGpu {
+    CreateSharedImage {
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        id: SharedImageId,
+        size: Size,
+        pixels: SharedBuffer,
+        observer: Option<BeginFrameObserver>,
+    },
+    FlushSharedImages,
+    ReleaseSharedImage(SharedImageId),
+    Resize(Size),
+    LoseContext,
+    DrawFrame {
+        frame: OwnedAggregatedFrame,
+        copy_requests: Vec<CopyOutputRequest>,
+    },
+    Shutdown,
+}
+
+/// Asynchronous completions sent from `CrGpuMain` back to `VizCompositorThread`.
+enum GpuToViz {
+    /// `make_renderer()` succeeded and `CrGpuMain` is ready for commands.
+    Ready,
+    /// A [`VizToGpu::DrawFrame`] finished. Any `CopyOutputRequest`s from a
+    /// skipped (`CopyFailure::NotDrawn`) draw are returned to wait for the next
+    /// drawn frame.
+    SwapAck {
+        retry_copy_requests: Vec<CopyOutputRequest>,
+    },
+    /// `DirectRenderer::create_shared_image` returned `None` (e.g. lost GPU),
+    /// so `VizCompositorThread` can reclaim the quota slot if still current.
+    SharedImageFailed {
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        id: SharedImageId,
+    },
+}
+
+enum WakeEvent {
+    Viz(VizMsg),
+    Gpu(GpuToViz),
+    VSync(VSyncTick),
+    VSyncDisconnected,
+    Timeout,
+    Disconnected,
+}
 
 /// `by` after `instant`, an instant of now or just before: a second or a
 /// frame later is well within the clock's range.
@@ -25,29 +120,180 @@ fn after(instant: Instant, by: Duration) -> Instant {
     instant + by
 }
 
-/// Advances a periodic schedule (`scheduled`) by `interval` without compounding
-/// timer overshoots (e.g. Windows' 15.625 ms default timer tick rounding a
-/// 16.667 ms wait up to 31.25 ms, which would otherwise lock a 60 Hz cadence
-/// to 32 Hz). If the schedule fell more than one interval behind `now` (such as
-/// after an idle period), snaps forward to `now + interval` so no catch-up
-/// burst fires.
-fn advance_interval(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
-    let next = after(scheduled, interval);
-    if next > now {
-        next
+fn frame_time_ms(now: Instant, start: Instant) -> f64 {
+    now.saturating_duration_since(start).as_secs_f64() * 1000.0
+}
+
+fn wait_for_event(
+    viz_rx: &Receiver<VizMsg>,
+    gpu_rx: &Receiver<GpuToViz>,
+    vsync_rx: Option<&Receiver<VSyncTick>>,
+    timeout: Option<Duration>,
+) -> WakeEvent {
+    let mut sel = Select::new();
+    let viz_idx = sel.recv(viz_rx);
+    let gpu_idx = sel.recv(gpu_rx);
+    let vsync_idx = vsync_rx.map(|r| sel.recv(r));
+
+    let oper = match timeout {
+        Some(wait) => match sel.select_timeout(wait) {
+            Ok(oper) => oper,
+            Err(SelectTimeoutError) => return WakeEvent::Timeout,
+        },
+        None => sel.select(),
+    };
+    let idx = oper.index();
+    if idx == viz_idx {
+        match oper.recv(viz_rx) {
+            Ok(msg) => WakeEvent::Viz(msg),
+            Err(_) => WakeEvent::Disconnected,
+        }
+    } else if idx == gpu_idx {
+        match oper.recv(gpu_rx) {
+            Ok(msg) => WakeEvent::Gpu(msg),
+            Err(_) => WakeEvent::Disconnected,
+        }
+    } else if Some(idx) == vsync_idx {
+        if let Some(rx) = vsync_rx {
+            match oper.recv(rx) {
+                Ok(tick) => WakeEvent::VSync(tick),
+                Err(_) => WakeEvent::VSyncDisconnected,
+            }
+        } else {
+            WakeEvent::Timeout
+        }
     } else {
-        after(now, interval)
+        WakeEvent::Timeout
     }
 }
 
-/// Spawns the Viz thread. `make_renderer` runs *on* that thread, so GPU
-/// device creation and every draw happen there.
-///
-/// The loop blocks for a message, drains everything already queued (so a
-/// burst of frames or resizes collapses into one draw), then draws once.
-/// While a client of `begin_frames` asks for them, it also wakes every
-/// `BEGIN_FRAME_INTERVAL` to send it a `BeginFrame` (their `frame_time` is
-/// milliseconds since the thread started).
+/// Runs on the dedicated `CrGpuMain` thread, owning `renderer` and the live
+/// GPU shared-image table exclusively.
+fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: Sender<GpuToViz>) {
+    let mut gpu_images: HashMap<SharedImageId, SharedImageHandle> = HashMap::new();
+    let mut images_created_since_flush = false;
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            VizToGpu::CreateSharedImage {
+                sink,
+                mailbox,
+                id,
+                size,
+                pixels,
+                observer,
+            } => {
+                let created = renderer.create_shared_image(size, (&pixels).into());
+                // The buffer is the client's again, whether or not an image
+                // came of it: release before notifying the client so pooled
+                // `Arc` buffers reach strong_count == 1 and IPC shared-memory
+                // regions return cleanly.
+                drop(pixels);
+                if let Some(handle) = created {
+                    gpu_images.insert(id, handle);
+                    images_created_since_flush = true;
+                } else {
+                    let _ = tx.send(GpuToViz::SharedImageFailed { sink, mailbox, id });
+                }
+                if let Some(observer) = observer {
+                    observer.on_pixels_returned(mailbox);
+                }
+            }
+            VizToGpu::FlushSharedImages => {
+                if std::mem::take(&mut images_created_since_flush) {
+                    renderer.flush_shared_images();
+                }
+            }
+            VizToGpu::ReleaseSharedImage(id) => {
+                gpu_images.remove(&id);
+            }
+            VizToGpu::Resize(size) => {
+                renderer.resize(size);
+            }
+            VizToGpu::LoseContext => {
+                renderer.lose_context();
+            }
+            VizToGpu::DrawFrame {
+                frame,
+                copy_requests,
+            } => {
+                if std::mem::take(&mut images_created_since_flush) {
+                    renderer.flush_shared_images();
+                }
+                let _span = trace_event::trace_event!("CrGpuMain::DrawFrame");
+                let OwnedAggregatedFrame {
+                    render_pass_list,
+                    resources: owned_resources,
+                    images: owned_leases,
+                    background_color,
+                    size_in_pixels,
+                    embedded,
+                } = frame;
+                let resources: HashMap<ResourceId, &TransferableResource> = owned_resources
+                    .iter()
+                    .map(|(&res_id, res)| (res_id, res))
+                    .collect();
+                let images: HashMap<ResourceId, &SharedImageHandle> = owned_leases
+                    .iter()
+                    .filter_map(|(&res_id, lease)| {
+                        let lease = lease.downcast_ref::<SharedImageLease>()?;
+                        let backing = gpu_images.get(&lease.id)?;
+                        Some((res_id, backing))
+                    })
+                    .collect();
+                let borrowed = AggregatedFrame {
+                    render_pass_list,
+                    resources,
+                    images,
+                    background_color,
+                    size_in_pixels,
+                    embedded,
+                };
+                let retry_copy_requests = if copy_requests.is_empty() {
+                    renderer.draw_frame(&borrowed);
+                    Vec::new()
+                } else {
+                    match renderer.draw_frame_and_copy(&borrowed) {
+                        Ok(copy) => {
+                            for request in copy_requests {
+                                request.send_result(Some(copy.clone()));
+                            }
+                            Vec::new()
+                        }
+                        Err(CopyFailure::Unsupported) => {
+                            for request in copy_requests {
+                                request.send_result(None);
+                            }
+                            Vec::new()
+                        }
+                        Err(CopyFailure::NotDrawn) => copy_requests,
+                    }
+                };
+                // Drop borrowed frame before leases so resolved GPU handles
+                // stay alive for the full duration of the draw call.
+                drop(borrowed);
+                drop(owned_leases);
+                if tx
+                    .send(GpuToViz::SwapAck {
+                        retry_copy_requests,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            VizToGpu::Shutdown => break,
+        }
+    }
+
+    gpu_images.clear();
+    renderer.shutdown();
+    tracing::debug!("viz: CrGpuMain exiting");
+}
+
+/// Spawns `VizCompositorThread` paired with `CrGpuMain` using the default
+/// 60 Hz software VSync source. `make_renderer` runs on `CrGpuMain`, so GPU
+/// device creation and every draw happen there without blocking scheduling.
 pub fn spawn_viz_compositor_thread<R, F>(
     rx: Receiver<VizMsg>,
     root_frame_sink: FrameSinkId,
@@ -56,7 +302,7 @@ pub fn spawn_viz_compositor_thread<R, F>(
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
 where
-    R: DirectRenderer,
+    R: DirectRenderer + 'static,
     F: FnOnce() -> Result<R, String> + Send + 'static,
 {
     spawn_viz_compositor_thread_with_hit_test(
@@ -70,95 +316,209 @@ where
 }
 
 /// Like [`spawn_viz_compositor_thread`], also notifying `hit_test_observer`
-/// whenever [`Display::draw_and_swap`] emits a changed aggregated hit-test
-/// snapshot.
+/// whenever a drawn frame produces a changed aggregated hit-test snapshot.
 pub fn spawn_viz_compositor_thread_with_hit_test<R, F>(
     rx: Receiver<VizMsg>,
     root_frame_sink: FrameSinkId,
-    mut begin_frames: BeginFrameSource,
+    begin_frames: BeginFrameSource,
     shared_image_limits: protocol::viz::SharedImageLimits,
     hit_test_observer: Option<HitTestObserver>,
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
 where
-    R: DirectRenderer,
+    R: DirectRenderer + 'static,
+    F: FnOnce() -> Result<R, String> + Send + 'static,
+{
+    spawn_viz_compositor_thread_with_vsync(
+        rx,
+        root_frame_sink,
+        begin_frames,
+        shared_image_limits,
+        hit_test_observer,
+        Box::new(SoftwareVSyncSource::default_60hz()),
+        make_renderer,
+    )
+}
+
+/// Like [`spawn_viz_compositor_thread_with_hit_test`], driven by `vsync`
+/// (native platform display VSync or software/test VSync source).
+pub fn spawn_viz_compositor_thread_with_vsync<R, F>(
+    rx: Receiver<VizMsg>,
+    root_frame_sink: FrameSinkId,
+    mut begin_frames: BeginFrameSource,
+    shared_image_limits: protocol::viz::SharedImageLimits,
+    hit_test_observer: Option<HitTestObserver>,
+    mut vsync: Box<dyn VSyncSource>,
+    make_renderer: F,
+) -> std::io::Result<JoinHandle<()>>
+where
+    R: DirectRenderer + 'static,
     F: FnOnce() -> Result<R, String> + Send + 'static,
 {
     std::thread::Builder::new()
         .name("VizCompositorThread".into())
         .spawn(move || {
-            let renderer = match make_renderer() {
-                Ok(r) => r,
+            let (to_gpu, gpu_rx) = unbounded::<VizToGpu>();
+            let (gpu_tx, from_gpu) = unbounded::<GpuToViz>();
+
+            let gpu_thread = match std::thread::Builder::new()
+                .name("CrGpuMain".into())
+                .spawn(move || {
+                    let renderer = match make_renderer() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::error!("viz: failed to create renderer: {e}");
+                            return;
+                        }
+                    };
+                    if gpu_tx.send(GpuToViz::Ready).is_err() {
+                        return;
+                    }
+                    run_gpu_main(renderer, gpu_rx, gpu_tx);
+                }) {
+                Ok(handle) => handle,
                 Err(e) => {
-                    tracing::error!("viz: failed to create renderer: {e}");
+                    tracing::error!("viz: failed to spawn CrGpuMain: {e}");
                     return;
                 }
             };
-            let mut display = Display::new(renderer, root_frame_sink);
-            display.set_shared_image_limits(shared_image_limits);
-            if let Some(observer) = hit_test_observer {
-                display.set_hit_test_observer(observer);
+
+            if !matches!(from_gpu.recv(), Ok(GpuToViz::Ready)) {
+                let _ = gpu_thread.join();
+                return;
             }
-            // The clients, for what Viz tells each besides its
-            // `BeginFrame`s.
-            let mut clients: std::collections::HashMap<
-                FrameSinkId,
-                protocol::viz::BeginFrameObserver,
-            > = std::collections::HashMap::new();
+
+            let mut core = DisplayCore::new(root_frame_sink);
+            core.set_shared_image_limits(shared_image_limits);
+            if let Some(observer) = hit_test_observer {
+                core.set_hit_test_observer(observer);
+            }
+            let mut scheduler = DisplayScheduler::new();
+            let mut next_shared_image_id: SequenceNumber<u64> = SequenceNumber::starting_at(1);
+
+            // The clients, for what Viz tells each besides its `BeginFrame`s.
+            let mut clients: HashMap<FrameSinkId, BeginFrameObserver> = HashMap::new();
             // Those whose first frame has come.
-            let mut first_frames: std::collections::HashSet<FrameSinkId> =
-                std::collections::HashSet::new();
+            let mut first_frames: HashSet<FrameSinkId> = HashSet::new();
+
             let start = Instant::now();
-            let mut next_begin_frame = start;
-            let mut deadline_tick_at: Option<Instant> = None;
             // When the last `BeginFrame` went out, and whether it has been
             // reported as unanswered: a client that never answers stops
             // every frame after it.
             let mut sent = start;
             let mut reported = false;
-            let notify_activated =
-                |clients: &std::collections::HashMap<
-                    FrameSinkId,
-                    protocol::viz::BeginFrameObserver,
-                >,
-                 first_frames: &mut std::collections::HashSet<FrameSinkId>,
-                 activated: Vec<crate::ActivatedSurface>| {
-                    for item in activated {
-                        if let Some(client) = clients.get(&item.sink) {
-                            if first_frames.insert(item.sink) {
-                                client.on_first_frame();
-                            }
-                            client.on_frame_token(item.frame_token, item.local_surface_id);
+            // A VSync tick that fired while all interested clients were still
+            // busy answering the previous BeginFrame (Chromium's MISSED catch-up).
+            let mut missed_vsync: Option<VSyncTick> = None;
+
+            let notify_activated = |core: &mut DisplayCore,
+                                    clients: &HashMap<FrameSinkId, BeginFrameObserver>,
+                                    first_frames: &mut HashSet<FrameSinkId>,
+                                    activated: Vec<crate::ActivatedSurface>| {
+                if activated.is_empty() {
+                    return;
+                }
+                // Publish aggregated hit-test regions strictly BEFORE
+                // reporting `on_frame_token`, even while `CrGpuMain` has a
+                // swap in flight: both travel over the browser's FIFO event
+                // channel, so input triggered by `FrameTokenChanged` /
+                // `VisualStateReady` always sees the newly activated surface's
+                // hit-test data.
+                core.update_hit_test();
+                for item in activated {
+                    if let Some(client) = clients.get(&item.sink) {
+                        if first_frames.insert(item.sink) {
+                            client.on_first_frame();
                         }
+                        client.on_frame_token(item.frame_token, item.local_surface_id);
                     }
-                };
+                }
+            };
+
+            let handle_gpu_msg = |msg: GpuToViz,
+                                  scheduler: &mut DisplayScheduler,
+                                  core: &mut DisplayCore| match msg {
+                GpuToViz::Ready => {}
+                GpuToViz::SwapAck {
+                    retry_copy_requests,
+                } => {
+                    scheduler.on_swap_ack();
+                    core.requeue_copy_requests(retry_copy_requests);
+                }
+                GpuToViz::SharedImageFailed { sink, mailbox, id } => {
+                    core.remove_shared_image_if(sink, mailbox, |handle| {
+                        handle
+                            .downcast_ref::<SharedImageLease>()
+                            .is_some_and(|lease| lease.id == id)
+                    });
+                }
+            };
+
+            let sync_vsync_active = |vsync: &mut dyn VSyncSource,
+                                     scheduler: &DisplayScheduler,
+                                     begin_frames: &BeginFrameSource,
+                                     core: &DisplayCore| {
+                let wants_vsync = scheduler.wants_vsync(
+                    begin_frames.has_clients_needing_begin_frame(),
+                    core.has_pending_surfaces(),
+                );
+                vsync.set_active(wants_vsync);
+            };
+
             'run: loop {
+                sync_vsync_active(vsync.as_mut(), &scheduler, &begin_frames, &core);
+
                 let now = Instant::now();
                 let mut wait: Option<Duration> = None;
                 let mut cap = |d: Duration| {
                     wait = Some(wait.map_or(d, |cur| cur.min(d)));
                 };
-                if begin_frames.wants_begin_frame() {
-                    cap(next_begin_frame.saturating_duration_since(now));
-                } else if begin_frames.is_pending() && !reported {
-                    cap(after(sent, UNANSWERED).saturating_duration_since(now));
-                }
-                if let Some(tick_at) = deadline_tick_at {
+                if vsync.external_receiver().is_none()
+                    && let Some(tick_at) = vsync.next_tick_at()
+                {
                     cap(tick_at.saturating_duration_since(now));
                 }
-                let first = if let Some(wait) = wait {
-                    match rx.recv_timeout(wait) {
-                        Ok(msg) => Some(msg),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => break 'run,
+                if begin_frames.is_pending() && !reported {
+                    cap(after(sent, UNANSWERED).saturating_duration_since(now));
+                }
+
+                let had_pending_surfaces = core.has_pending_surfaces();
+                let mut external_tick: Option<VSyncTick> = None;
+                let mut first_viz: Option<VizMsg> = None;
+
+                match wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait) {
+                    WakeEvent::Viz(msg) => first_viz = Some(msg),
+                    WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core),
+                    WakeEvent::VSync(tick) => external_tick = Some(tick),
+                    WakeEvent::VSyncDisconnected => {
+                        tracing::warn!(
+                            "viz: external VSync source disconnected; falling back to software 60 Hz"
+                        );
+                        vsync = Box::new(SoftwareVSyncSource::new(DEFAULT_VSYNC_INTERVAL));
                     }
-                } else {
-                    match rx.recv() {
-                        Ok(msg) => Some(msg),
-                        Err(_) => break 'run,
+                    WakeEvent::Timeout => {}
+                    WakeEvent::Disconnected => break 'run,
+                }
+
+                // Drain completed GPU acks first so `pending_swaps` opens up
+                // before we decide whether to draw this batch.
+                loop {
+                    match from_gpu.try_recv() {
+                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => break 'run,
                     }
-                };
-                let mut next = first;
+                }
+
+                // Drain every queued VizMsg (collapsing bursts of frames or
+                // resizes into one aggregation / draw).
+                let mut shared_images_queued = false;
+                let mut hit_test_dirty = false;
+                let mut next = first_viz.or_else(|| match rx.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(VizMsg::Display(DisplayMsg::Shutdown)),
+                });
                 while let Some(msg) = next.take() {
                     if let VizMsg::FrameSink(sink, msg) = &msg {
                         begin_frames.did_receive(*sink, msg);
@@ -172,8 +532,11 @@ where
                             },
                         ) => {
                             let activated =
-                                display.submit_compositor_frame(sink, local_surface_id, frame);
-                            notify_activated(&clients, &mut first_frames, activated);
+                                core.submit_compositor_frame(sink, local_surface_id, frame);
+                            if !activated.is_empty() {
+                                hit_test_dirty = false;
+                                notify_activated(&mut core, &clients, &mut first_frames, activated);
+                            }
                         }
                         VizMsg::FrameSink(_, CompositorFrameSinkMsg::SetNeedsBeginFrame(_))
                         | VizMsg::FrameSink(_, CompositorFrameSinkMsg::DidNotProduceFrame) => {}
@@ -185,30 +548,61 @@ where
                                 pixels,
                             },
                         ) => {
-                            display.create_shared_image(sink, mailbox, size, &pixels);
-                            // The buffer is the client's again, whether or
-                            // not an image came of it: let go here before
-                            // the client hears.
-                            drop(pixels);
-                            if let Some(client) = clients.get(&sink) {
-                                client.on_pixels_returned(mailbox);
+                            if let Some(bytes) =
+                                core.validate_shared_image(sink, mailbox, size, pixels.len())
+                            {
+                                let id = SharedImageId(next_shared_image_id.get_next());
+                                let lease: SharedImageHandle = Arc::new(SharedImageLease {
+                                    id,
+                                    release_tx: to_gpu.clone(),
+                                });
+                                core.insert_shared_image(sink, mailbox, lease, bytes);
+                                if to_gpu
+                                    .send(VizToGpu::CreateSharedImage {
+                                        sink,
+                                        mailbox,
+                                        id,
+                                        size,
+                                        pixels,
+                                        observer: clients.get(&sink).cloned(),
+                                    })
+                                    .is_err()
+                                {
+                                    break 'run;
+                                }
+                                shared_images_queued = true;
+                            } else {
+                                drop(pixels);
+                                if let Some(client) = clients.get(&sink) {
+                                    client.on_pixels_returned(mailbox);
+                                }
                             }
                         }
                         VizMsg::FrameSink(
                             sink,
                             CompositorFrameSinkMsg::DestroySharedImage { mailbox },
                         ) => {
-                            display.destroy_shared_image(sink, mailbox);
+                            core.destroy_shared_image(sink, mailbox);
                         }
-                        VizMsg::Display(DisplayMsg::Resize(size)) => display.resize(size),
-                        VizMsg::Display(DisplayMsg::ForceRedraw) => display.set_needs_draw(),
-                        VizMsg::Display(DisplayMsg::LoseContext) => display.lose_context(),
+                        VizMsg::Display(DisplayMsg::Resize(size)) => {
+                            core.set_output_size(size);
+                            if to_gpu.send(VizToGpu::Resize(size)).is_err() {
+                                break 'run;
+                            }
+                        }
+                        VizMsg::Display(DisplayMsg::ForceRedraw) => core.set_needs_draw(),
+                        VizMsg::Display(DisplayMsg::LoseContext) => {
+                            core.set_needs_draw();
+                            if to_gpu.send(VizToGpu::LoseContext).is_err() {
+                                break 'run;
+                            }
+                        }
                         VizMsg::Display(DisplayMsg::RequestCopyOfOutput(request)) => {
-                            display.request_copy_of_output(request)
+                            core.request_copy_of_output(request);
                         }
                         VizMsg::Display(DisplayMsg::Shutdown) => break 'run,
                         VizMsg::RegisterFrameSinkId(sink, observer) => {
-                            display.add_frame_sink(sink);
+                            core.add_frame_sink(sink);
                             clients.insert(sink, observer.clone());
                             begin_frames.add_client(
                                 sink,
@@ -219,15 +613,26 @@ where
                             begin_frames.remove_client(sink);
                             clients.remove(&sink);
                             first_frames.remove(&sink);
-                            let activated = display.remove_frame_sink(sink);
-                            notify_activated(&clients, &mut first_frames, activated);
+                            let activated = core.remove_frame_sink(sink);
+                            if activated.is_empty() {
+                                hit_test_dirty = true;
+                            } else {
+                                hit_test_dirty = false;
+                                notify_activated(&mut core, &clients, &mut first_frames, activated);
+                            }
                         }
                         VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
-                            display.register_frame_sink_hierarchy(parent, child);
+                            core.register_frame_sink_hierarchy(parent, child);
+                            hit_test_dirty = true;
                         }
                         VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                            let activated = display.unregister_frame_sink_hierarchy(parent, child);
-                            notify_activated(&clients, &mut first_frames, activated);
+                            let activated = core.unregister_frame_sink_hierarchy(parent, child);
+                            if activated.is_empty() {
+                                hit_test_dirty = true;
+                            } else {
+                                hit_test_dirty = false;
+                                notify_activated(&mut core, &clients, &mut first_frames, activated);
+                            }
                         }
                     }
                     next = match rx.try_recv() {
@@ -236,31 +641,95 @@ where
                         Err(TryRecvError::Disconnected) => break 'run,
                     };
                 }
-                display.flush_shared_images();
+                if hit_test_dirty {
+                    core.update_hit_test();
+                }
+                if shared_images_queued && to_gpu.send(VizToGpu::FlushSharedImages).is_err() {
+                    break 'run;
+                }
+
+                // Drain any GPU acks that arrived while processing VizMsgs.
+                loop {
+                    match from_gpu.try_recv() {
+                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => break 'run,
+                    }
+                }
+
+                // Coalesce any extra external VSync ticks, keeping only the
+                // latest pulse so stalled loops never fire catch-up bursts.
+                let mut vsync_disconnected = false;
+                if let Some(vsync_rx) = vsync.external_receiver() {
+                    loop {
+                        match vsync_rx.try_recv() {
+                            Ok(tick) => external_tick = Some(tick),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                vsync_disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if vsync_disconnected {
+                    tracing::warn!(
+                        "viz: external VSync source disconnected; falling back to software 60 Hz"
+                    );
+                    vsync = Box::new(SoftwareVSyncSource::new(DEFAULT_VSYNC_INTERVAL));
+                }
+
+                // Sync VSync active state immediately after draining messages
+                // so a fresh `SetNeedsBeginFrame(true)` wakes software VSync
+                // without waiting another loop iteration.
+                sync_vsync_active(vsync.as_mut(), &scheduler, &begin_frames, &core);
+
                 let now = Instant::now();
-                if let Some(tick_at) = deadline_tick_at
-                    && now >= tick_at
+                let due_tick = external_tick.or_else(|| vsync.poll_tick(now));
+                if let Some(tick) = due_tick {
+                    if had_pending_surfaces && core.has_pending_surfaces() {
+                        let activated = core.tick_deadlines();
+                        notify_activated(&mut core, &clients, &mut first_frames, activated);
+                    }
+                    if begin_frames.wants_begin_frame() {
+                        begin_frames
+                            .issue_with_interval(frame_time_ms(now, start), tick.interval_ms());
+                        missed_vsync = None;
+                        sent = now;
+                        reported = false;
+                    } else if begin_frames.has_clients_needing_begin_frame() {
+                        missed_vsync = Some(tick);
+                    }
+                } else if begin_frames.wants_begin_frame()
+                    && let Some(missed) = missed_vsync.take()
+                    && now < after(missed.timestamp, missed.interval)
                 {
-                    let activated = display.tick_deadlines();
-                    notify_activated(&clients, &mut first_frames, activated);
-                    deadline_tick_at = display
-                        .has_pending_surfaces()
-                        .then(|| advance_interval(tick_at, now, BEGIN_FRAME_INTERVAL));
-                } else if display.has_pending_surfaces() {
-                    deadline_tick_at.get_or_insert_with(|| after(now, BEGIN_FRAME_INTERVAL));
-                } else {
-                    deadline_tick_at = None;
-                }
-                if display.needs_draw() {
-                    display.draw_and_swap();
-                }
-                if begin_frames.wants_begin_frame() && now >= next_begin_frame {
-                    begin_frames.issue(now.saturating_duration_since(start).as_secs_f64() * 1000.0);
-                    next_begin_frame =
-                        advance_interval(next_begin_frame, now, BEGIN_FRAME_INTERVAL);
+                    begin_frames
+                        .issue_with_interval(frame_time_ms(now, start), missed.interval_ms());
                     sent = now;
                     reported = false;
                 }
+                if !begin_frames.has_clients_needing_begin_frame() {
+                    missed_vsync = None;
+                }
+
+                if scheduler.should_draw(core.needs_draw())
+                    && let Some(frame) = core.aggregate_owned()
+                {
+                    let copy_requests = core.take_copy_requests();
+                    core.finish_draw(frame.embedded.clone());
+                    scheduler.on_swap_submitted();
+                    if to_gpu
+                        .send(VizToGpu::DrawFrame {
+                            frame,
+                            copy_requests,
+                        })
+                        .is_err()
+                    {
+                        break 'run;
+                    }
+                }
+
                 if begin_frames.is_pending() && !reported && now >= after(sent, UNANSWERED) {
                     tracing::warn!(
                         waited = ?now.saturating_duration_since(sent),
@@ -269,26 +738,32 @@ where
                     reported = true;
                 }
             }
-            // Before the thread ends, so the process exits with nothing
-            // on the GPU and no device.
-            display.shutdown();
+
+            // Stop hardware VSync first, then wait for `CrGpuMain` to finish
+            // queued GPU work and run `renderer.shutdown()` before this thread
+            // returns (so the OS window outlives its presenter).
+            vsync.set_active(false);
+            let _ = to_gpu.send(VizToGpu::Shutdown);
+            drop(to_gpu);
+            let _ = gpu_thread.join();
+            drop(core);
             tracing::debug!("viz: thread exiting");
         })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use crossbeam_channel::unbounded;
-    use gfx::Size;
-
-    use gfx::{Color, RectF};
+    use gfx::{Color, RectF, Size};
     use protocol::viz::{
         BeginFrameObserver, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass,
-        CopyOutputRequest, CopyOutputResult, LocalSurfaceId, RenderPassId, SharedQuadState,
+        CopyOutputRequest, CopyOutputResult, LocalSurfaceId, Mailbox, RenderPassId,
+        SharedQuadState,
     };
+    use viz_platform::advance_interval;
 
     use super::*;
     use crate::AggregatedFrame;
@@ -361,6 +836,75 @@ mod tests {
         }
     }
 
+    /// Deterministic push-driven fake VSync source for dual-thread tests.
+    struct FakeVSync {
+        rx: Receiver<VSyncTick>,
+        interval: Duration,
+        active: Arc<AtomicBool>,
+        transitions: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl FakeVSync {
+        fn new(interval: Duration) -> (Self, Sender<VSyncTick>, Arc<Mutex<Vec<bool>>>) {
+            let (tx, rx) = unbounded();
+            let active = Arc::new(AtomicBool::new(false));
+            let transitions = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    rx,
+                    interval,
+                    active,
+                    transitions: Arc::clone(&transitions),
+                },
+                tx,
+                transitions,
+            )
+        }
+    }
+
+    impl VSyncSource for FakeVSync {
+        fn set_active(&mut self, active: bool) {
+            let prev = self.active.swap(active, Ordering::SeqCst);
+            if prev != active {
+                self.transitions.lock().unwrap().push(active);
+            }
+        }
+
+        fn is_active(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
+
+        fn interval(&self) -> Duration {
+            self.interval
+        }
+
+        fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
+            Some(&self.rx)
+        }
+    }
+
+    fn solid_frame(frame_token: u64, color: Color) -> CompositorFrame {
+        let rect = RectF::new(0.0, 0.0, 1.0, 1.0);
+        CompositorFrame {
+            metadata: CompositorFrameMetadata {
+                device_scale_factor: 1.0,
+                frame_token,
+                root_background_color: color,
+                ..Default::default()
+            },
+            resource_list: Vec::new(),
+            render_pass_list: vec![CompositorRenderPass {
+                filters: Vec::new(),
+                id: RenderPassId(1),
+                output_rect: rect,
+                damage_rect: rect,
+                shared_quad_state_list: vec![SharedQuadState::default()],
+                quad_list: Vec::new(),
+            }],
+            hit_test: None,
+        }
+    }
+
     /// The thread's display keeps the shared image limits it is started
     /// with: the client's second image isn't made.
     #[test]
@@ -385,7 +929,7 @@ mod tests {
             tx.send(VizMsg::FrameSink(
                 root,
                 CompositorFrameSinkMsg::CreateSharedImage {
-                    mailbox: protocol::viz::Mailbox(mailbox),
+                    mailbox: Mailbox(mailbox),
                     size: Size::new(1, 1),
                     pixels: protocol::SharedBuffer::from(bytes::Bytes::from_static(&[0; 4])),
                 },
@@ -494,20 +1038,19 @@ mod tests {
         }
         tx.send(VizMsg::InvalidateFrameSinkId(tab)).unwrap();
         // One may have gone out before Viz had the message.
-        std::thread::sleep(BEGIN_FRAME_INTERVAL * 3);
+        std::thread::sleep(DEFAULT_VSYNC_INTERVAL * 3);
         while frames.try_recv().is_ok() {}
-        std::thread::sleep(BEGIN_FRAME_INTERVAL * 6);
+        std::thread::sleep(DEFAULT_VSYNC_INTERVAL * 6);
         assert!(frames.try_recv().is_err(), "no BeginFrame after it went");
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
     }
 
     /// The pixels a client sends for a shared image come back to it once
-    /// Viz has done with them, taken or not: by then Viz holds the buffer
-    /// no more, and the client may draw into it again.
+    /// `CrGpuMain` has done with them, taken or not: by then Viz holds the
+    /// buffer no more, and the client may draw into it again.
     #[test]
     fn a_shared_images_pixels_come_back_to_its_client() {
-        use protocol::viz::Mailbox;
         let (tx, rx) = unbounded();
         let root = FrameSinkId {
             client_id: 0,
@@ -545,7 +1088,7 @@ mod tests {
                 tab,
                 CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox,
-                    size: gfx::Size::new(1, 1),
+                    size: Size::new(1, 1),
                     pixels: bytes::Bytes::from_owner(Shared(pixels.clone())).into(),
                 },
             ))
@@ -575,30 +1118,11 @@ mod tests {
             || Ok(Copying),
         )
         .unwrap();
-        let rect = RectF::new(0.0, 0.0, 1.0, 1.0);
-        let frame = CompositorFrame {
-            metadata: CompositorFrameMetadata {
-                device_scale_factor: 1.0,
-                frame_token: 1,
-                root_background_color: Color::BLACK,
-                ..Default::default()
-            },
-            resource_list: Vec::new(),
-            render_pass_list: vec![CompositorRenderPass {
-                filters: Vec::new(),
-                id: RenderPassId(1),
-                output_rect: rect,
-                damage_rect: rect,
-                shared_quad_state_list: vec![SharedQuadState::default()],
-                quad_list: Vec::new(),
-            }],
-            hit_test: None,
-        };
         tx.send(VizMsg::FrameSink(
             root,
             CompositorFrameSinkMsg::SubmitCompositorFrame {
                 local_surface_id: LocalSurfaceId::default(),
-                frame,
+                frame: solid_frame(1, Color::BLACK),
             },
         ))
         .unwrap();
@@ -638,30 +1162,12 @@ mod tests {
             client_id: 2,
             sink_id: 1,
         };
-        let rect = RectF::new(0.0, 0.0, 1.0, 1.0);
         let submit_to = |sink, frame_token| {
             tx.send(VizMsg::FrameSink(
                 sink,
                 CompositorFrameSinkMsg::SubmitCompositorFrame {
                     local_surface_id: LocalSurfaceId::default(),
-                    frame: CompositorFrame {
-                        metadata: CompositorFrameMetadata {
-                            device_scale_factor: 1.0,
-                            frame_token,
-                            root_background_color: Color::BLACK,
-                            ..Default::default()
-                        },
-                        resource_list: Vec::new(),
-                        render_pass_list: vec![CompositorRenderPass {
-                            filters: Vec::new(),
-                            id: RenderPassId(1),
-                            output_rect: rect,
-                            damage_rect: rect,
-                            shared_quad_state_list: vec![SharedQuadState::default()],
-                            quad_list: Vec::new(),
-                        }],
-                        hit_test: None,
-                    },
+                    frame: solid_frame(frame_token, Color::BLACK),
                 },
             ))
             .unwrap();
@@ -892,7 +1398,7 @@ mod tests {
 
     #[test]
     fn advance_interval_absorbs_coarse_timer_overshoot_without_bursting() {
-        let interval = BEGIN_FRAME_INTERVAL;
+        let interval = DEFAULT_VSYNC_INTERVAL;
         let t0 = Instant::now();
         // Simulate Windows' 15.625 ms OS clock tick rounding 16.667 ms up to
         // 31.25 ms on the first wake: the next target stays on the fixed grid
@@ -908,5 +1414,612 @@ mod tests {
         let after_idle = after(t0, Duration::from_millis(500));
         let snapped = advance_interval(scheduled, after_idle, interval);
         assert_eq!(snapped.duration_since(after_idle), interval);
+    }
+
+    /// Blocking inside `CrGpuMain::draw_frame` (simulating a 25 ms DXGI
+    /// `ResizeBuffers` / `AutoVsync` stall) must NOT block
+    /// `VizCompositorThread` from activating incoming frames, reporting
+    /// `on_frame_token`, or coalescing stale intermediate frames until
+    /// `SwapAck` returns.
+    #[test]
+    fn blocked_gpu_main_does_not_block_activation_and_coalesces_pending_swaps() {
+        let (entered_tx, entered_rx) = unbounded::<Color>();
+        let (release_tx, release_rx) = unbounded::<()>();
+        let drawn = Arc::new(Mutex::new(Vec::<Color>::new()));
+
+        struct BlockingRenderer {
+            entered_tx: Sender<Color>,
+            release_rx: Receiver<()>,
+            drawn: Arc<Mutex<Vec<Color>>>,
+            block_first: bool,
+        }
+
+        impl DirectRenderer for BlockingRenderer {
+            fn resize(&mut self, _: Size) {}
+            fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
+                let color = frame.background_color;
+                self.drawn.lock().unwrap().push(color);
+                let _ = self.entered_tx.send(color);
+                if self.block_first {
+                    self.block_first = false;
+                    let _ = self.release_rx.recv();
+                }
+            }
+        }
+
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let renderer = BlockingRenderer {
+            entered_tx,
+            release_rx,
+            drawn: Arc::clone(&drawn),
+            block_first: true,
+        };
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            move || Ok(renderer),
+        )
+        .unwrap();
+
+        let (tok_tx, tok_rx) = unbounded::<u64>();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
+                let _ = tok_tx.send(t);
+            }),
+        ))
+        .unwrap();
+
+        // 1. Frame 1 (RED) enters `CrGpuMain` and blocks inside `draw_frame`.
+        let red = Color::rgb(255, 0, 0);
+        let green = Color::rgb(0, 255, 0);
+        let blue = Color::rgb(0, 0, 255);
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(1, red),
+            },
+        ))
+        .unwrap();
+        assert_eq!(tok_rx.recv_timeout(Duration::from_secs(10)), Ok(1));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(10)), Ok(red));
+
+        // 2. While `CrGpuMain` is STILL blocked on RED, frames 2 (GREEN) and 3
+        //    (BLUE) must still activate and report `on_frame_token` right away.
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(2, green),
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            tok_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(2),
+            "frame 2 activation must not block behind CrGpuMain"
+        );
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(3, blue),
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            tok_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(3),
+            "frame 3 activation must not block behind CrGpuMain"
+        );
+
+        // 3. Unblock `CrGpuMain`: `pending_swaps = 1` coalesced GREEN away and
+        //    presents BLUE directly.
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(10)), Ok(blue));
+
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+
+        assert_eq!(
+            *drawn.lock().unwrap(),
+            vec![red, blue],
+            "stale intermediate frame GREEN must be coalesced while swap is pending"
+        );
+    }
+
+    /// FIFO `CreateSharedImage` -> `SubmitCompositorFrame` ->
+    /// `DestroySharedImage` preserves GPU texture availability for the active
+    /// frame across `VizCompositorThread` -> `CrGpuMain` and releases the
+    /// texture once replaced.
+    #[test]
+    fn dual_thread_shared_image_ordering_and_lease_lifetime() {
+        use protocol::viz::{DrawQuad, Material, ResourceFormat, SharedImage};
+
+        struct RecordingImages {
+            next_id: u32,
+            made: Arc<Mutex<Vec<std::sync::Weak<u32>>>>,
+            drawn: Arc<Mutex<Vec<Vec<u32>>>>,
+            flushed: Arc<AtomicBool>,
+        }
+
+        impl DirectRenderer for RecordingImages {
+            fn resize(&mut self, _: Size) {}
+            fn create_shared_image(
+                &mut self,
+                _: Size,
+                _: crate::Pixels<'_>,
+            ) -> Option<SharedImageHandle> {
+                self.next_id += 1;
+                let handle = Arc::new(self.next_id);
+                self.made.lock().unwrap().push(Arc::downgrade(&handle));
+                Some(handle)
+            }
+            fn flush_shared_images(&mut self) {
+                self.flushed.store(true, Ordering::Relaxed);
+            }
+            fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
+                let mut ids: Vec<u32> = frame
+                    .images
+                    .values()
+                    .map(|img| *img.downcast_ref::<u32>().unwrap())
+                    .collect();
+                ids.sort_unstable();
+                self.drawn.lock().unwrap().push(ids);
+            }
+            fn draw_frame_and_copy(
+                &mut self,
+                frame: &AggregatedFrame<'_>,
+            ) -> Result<CopyOutputResult, CopyFailure> {
+                self.draw_frame(frame);
+                Ok(CopyOutputResult {
+                    size: Size::new(1, 1),
+                    pixels: vec![0, 0, 0, 255],
+                })
+            }
+        }
+
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let drawn = Arc::new(Mutex::new(Vec::new()));
+        let flushed = Arc::new(AtomicBool::new(false));
+        let renderer = RecordingImages {
+            next_id: 0,
+            made: Arc::clone(&made),
+            drawn: Arc::clone(&drawn),
+            flushed: Arc::clone(&flushed),
+        };
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            move || Ok(renderer),
+        )
+        .unwrap();
+
+        let frame_with_mailbox = |token: u64, mailbox: u64| {
+            let mut frame = solid_frame(token, Color::WHITE);
+            let res_id = ResourceId(1);
+            frame.resource_list.push(TransferableResource {
+                id: res_id,
+                size: Size::new(1, 1),
+                format: ResourceFormat::Rgba8Premul,
+                pixels: protocol::BigBuffer::from([]),
+                shared_image: Some(SharedImage::from_mailbox(Mailbox(mailbox))),
+            });
+            frame.render_pass_list[0].quad_list.push(DrawQuad {
+                rect: RectF::new(0.0, 0.0, 1.0, 1.0),
+                shared_quad_state: 0,
+                material: Material::Texture {
+                    resource_id: res_id,
+                    tex_coord_rect: RectF::new(0.0, 0.0, 1.0, 1.0),
+                    nearest_neighbor: true,
+                },
+            });
+            frame
+        };
+
+        // Create mailbox 1, submit frame using it, immediately destroy mailbox 1,
+        // and request a copy so the draw must see image #1 intact.
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::CreateSharedImage {
+                mailbox: Mailbox(1),
+                size: Size::new(1, 1),
+                pixels: protocol::SharedBuffer::from(bytes::Bytes::from_static(&[0; 4])),
+            },
+        ))
+        .unwrap();
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: frame_with_mailbox(1, 1),
+            },
+        ))
+        .unwrap();
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::DestroySharedImage {
+                mailbox: Mailbox(1),
+            },
+        ))
+        .unwrap();
+        let (copy1_tx, copy1_rx) = unbounded();
+        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
+            CopyOutputRequest::new(move |r| {
+                let _ = copy1_tx.send(r);
+            }),
+        )))
+        .unwrap();
+        assert!(
+            copy1_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first copy")
+                .is_some()
+        );
+        assert!(
+            made.lock().unwrap()[0].upgrade().is_some(),
+            "destroyed mailbox stays alive while active frame references it"
+        );
+
+        // Replacing the active frame drops the final lease and frees GPU texture #1.
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: frame_with_mailbox(2, 1),
+            },
+        ))
+        .unwrap();
+        let (copy2_tx, copy2_rx) = unbounded();
+        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
+            CopyOutputRequest::new(move |r| {
+                let _ = copy2_tx.send(r);
+            }),
+        )))
+        .unwrap();
+        assert!(
+            copy2_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("second copy")
+                .is_some()
+        );
+
+        // Causal barrier on `CrGpuMain` BEFORE `Shutdown`: `ReleaseSharedImage`
+        // sent when frame 1's final lease dropped is processed strictly ahead
+        // of this third copy, proving GPU textures are freed live rather than
+        // leaked until shutdown.
+        let (copy3_tx, copy3_rx) = unbounded();
+        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
+            CopyOutputRequest::new(move |r| {
+                let _ = copy3_tx.send(r);
+            }),
+        )))
+        .unwrap();
+        assert!(
+            copy3_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("third copy barrier")
+                .is_some()
+        );
+        assert!(
+            made.lock().unwrap()[0].upgrade().is_none(),
+            "GPU texture must be released live once no frame references it"
+        );
+
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+
+        assert_eq!(drawn.lock().unwrap().first(), Some(&vec![1]));
+        assert_eq!(drawn.lock().unwrap().last(), Some(&vec![]));
+        assert!(flushed.load(Ordering::Relaxed));
+    }
+
+    /// A `CopyOutputRequest` whose draw hits `CopyFailure::NotDrawn` (hidden /
+    /// occluded window) is returned to `VizCompositorThread` and answered on
+    /// the next drawn frame without spinning.
+    #[test]
+    fn copy_request_retries_after_not_drawn_on_gpu_main() {
+        let shown = Arc::new(AtomicBool::new(false));
+        let drew = Arc::new(AtomicBool::new(false));
+
+        struct ToggleRenderer {
+            shown: Arc<AtomicBool>,
+            drew: Arc<AtomicBool>,
+        }
+
+        impl DirectRenderer for ToggleRenderer {
+            fn resize(&mut self, _: Size) {}
+            fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
+                self.drew.store(true, Ordering::Relaxed);
+            }
+            fn draw_frame_and_copy(
+                &mut self,
+                frame: &AggregatedFrame<'_>,
+            ) -> Result<CopyOutputResult, CopyFailure> {
+                self.drew.store(true, Ordering::Relaxed);
+                if self.shown.load(Ordering::SeqCst) {
+                    Ok(CopyOutputResult {
+                        size: Size::new(1, 1),
+                        pixels: frame.background_color.premultiplied().to_vec(),
+                    })
+                } else {
+                    Err(CopyFailure::NotDrawn)
+                }
+            }
+        }
+
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let renderer = ToggleRenderer {
+            shown: Arc::clone(&shown),
+            drew: Arc::clone(&drew),
+        };
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            move || Ok(renderer),
+        )
+        .unwrap();
+
+        let blue = Color::rgb(0, 0, 255);
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(1, blue),
+            },
+        ))
+        .unwrap();
+        let (copy_tx, copy_rx) = unbounded();
+        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
+            CopyOutputRequest::new(move |r| {
+                let _ = copy_tx.send(r);
+            }),
+        )))
+        .unwrap();
+
+        // Wait for the first (skipped) draw attempt via a causal barrier,
+        // confirming copy_rx is still unanswered and Viz is not busy-spinning.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drew.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "first draw attempt never ran");
+            std::thread::yield_now();
+        }
+        assert!(copy_rx.try_recv().is_err(), "NotDrawn must not answer copy");
+
+        // Now mark the window visible and trigger ForceRedraw: queued copy succeeds.
+        shown.store(true, Ordering::SeqCst);
+        tx.send(VizMsg::Display(DisplayMsg::ForceRedraw)).unwrap();
+        let copy = copy_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("copy answered after ForceRedraw")
+            .expect("pixels");
+        assert_eq!(copy.pixels, [0, 0, 255, 255]);
+
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// External `VSyncSource` activates when a client wants `BeginFrame`,
+    /// propagates its refresh interval (`interval_ms`, e.g. 120 Hz) into
+    /// `BeginFrameArgs`, and deactivates cleanly when idle.
+    #[test]
+    fn external_vsync_propagates_interval_and_toggles_active_on_idle() {
+        let interval_120hz = Duration::from_micros(8_333);
+        let (vsync, vsync_tx, transitions) = FakeVSync::new(interval_120hz);
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let tab = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let thread = spawn_viz_compositor_thread_with_vsync(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            None,
+            Box::new(vsync),
+            || Ok(Copying),
+        )
+        .unwrap();
+
+        let (bf_tx, bf_rx) = unbounded();
+        let observer = BeginFrameObserver::new(move |args| {
+            let _ = bf_tx.send(args);
+        });
+        tx.send(VizMsg::RegisterFrameSinkId(tab, observer)).unwrap();
+        tx.send(VizMsg::FrameSink(
+            tab,
+            CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+        ))
+        .unwrap();
+
+        // Wait until Viz turns VSync active.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while transitions.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "VSync never activated");
+            std::thread::yield_now();
+        }
+        assert_eq!(*transitions.lock().unwrap(), vec![true]);
+
+        // Push one 120 Hz VSync pulse and verify `BeginFrameArgs.interval_ms`.
+        vsync_tx
+            .send(VSyncTick {
+                timestamp: Instant::now(),
+                interval: interval_120hz,
+            })
+            .unwrap();
+        let args = bf_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("BeginFrame issued on VSync tick");
+        assert!((args.interval_ms - 8.333).abs() < 0.001);
+
+        // Client answers and stops needing frames -> VSync turns inactive.
+        tx.send(VizMsg::FrameSink(
+            tab,
+            CompositorFrameSinkMsg::DidNotProduceFrame,
+        ))
+        .unwrap();
+        tx.send(VizMsg::FrameSink(
+            tab,
+            CompositorFrameSinkMsg::SetNeedsBeginFrame(false),
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while transitions.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "VSync never deactivated on idle");
+            std::thread::yield_now();
+        }
+        assert_eq!(*transitions.lock().unwrap(), vec![true, false]);
+
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// Hit-test aggregation must publish the new snapshot strictly BEFORE
+    /// `on_frame_token` fires, even while `CrGpuMain` is still blocked on an
+    /// in-flight swap (`pending_swaps == 1`). Otherwise input triggered by
+    /// `FrameTokenChanged` / `VisualStateReady` (e.g. after scrolling an OOPIF
+    /// into view) routes against the stale pre-scroll hit-test tree.
+    #[test]
+    fn hit_test_updates_before_frame_token_even_while_gpu_main_is_blocked() {
+        use protocol::viz::{HitTestFlags, HitTestRegionList};
+
+        let (entered_tx, entered_rx) = unbounded::<()>();
+        let (release_tx, release_rx) = unbounded::<()>();
+
+        struct BlockingRenderer {
+            entered_tx: Sender<()>,
+            release_rx: Receiver<()>,
+            block_first: bool,
+        }
+
+        impl DirectRenderer for BlockingRenderer {
+            fn resize(&mut self, _: Size) {}
+            fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
+                let _ = self.entered_tx.send(());
+                if self.block_first {
+                    self.block_first = false;
+                    let _ = self.release_rx.recv();
+                }
+            }
+        }
+
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            HitTestWidth(f32),
+            FrameToken(u64),
+        }
+
+        let (ev_tx, ev_rx) = unbounded::<Event>();
+        let hit_ev_tx = ev_tx.clone();
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let renderer = BlockingRenderer {
+            entered_tx,
+            release_rx,
+            block_first: true,
+        };
+        let thread = spawn_viz_compositor_thread_with_hit_test(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            Some(Arc::new(move |regions| {
+                let w = regions.first().map_or(0.0, |r| r.rect.width);
+                let _ = hit_ev_tx.send(Event::HitTestWidth(w));
+            })),
+            move || Ok(renderer),
+        )
+        .unwrap();
+
+        let tok_ev_tx = ev_tx;
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
+                let _ = tok_ev_tx.send(Event::FrameToken(t));
+            }),
+        ))
+        .unwrap();
+
+        let frame_with_hit_width = |token: u64, width: f32| {
+            let mut frame = solid_frame(token, Color::WHITE);
+            frame.hit_test = Some(Box::new(HitTestRegionList {
+                flags: HitTestFlags::MINE,
+                bounds: RectF::new(0.0, 0.0, width, 100.0),
+                regions: Vec::new(),
+            }));
+            frame
+        };
+
+        // Frame 1 enters CrGpuMain and blocks inside draw_frame.
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: frame_with_hit_width(1, 100.0),
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            ev_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::HitTestWidth(100.0))
+        );
+        assert_eq!(
+            ev_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::FrameToken(1))
+        );
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(10)), Ok(()));
+
+        // While CrGpuMain is STILL blocked on Frame 1, submit Frame 2 with
+        // updated hit-test bounds: HitTestRegions(200) MUST arrive strictly
+        // ahead of FrameToken(2) without waiting for SwapAck.
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: frame_with_hit_width(2, 200.0),
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            ev_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::HitTestWidth(200.0)),
+            "updated hit-test snapshot must arrive strictly before FrameToken(2) while CrGpuMain is blocked"
+        );
+        assert_eq!(
+            ev_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::FrameToken(2))
+        );
+
+        release_tx.send(()).unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
     }
 }

@@ -32,22 +32,25 @@ ROOT = Path(__file__).resolve().parent.parent
 # --- unsafe -----------------------------------------------------------------
 
 # Where `#![allow(unsafe_code)]` may appear. The workspace denies
-# `unsafe_code`; only `bindings` (V8 FFI) and `ipc` (shared memory mapped
-# into two processes, and the Windows FFI) opt back in, at their crate roots,
-# plus their integration tests. The DOM's GC heap is elise's and the
+# `unsafe_code`; only `bindings` (V8 FFI), `ipc` (shared memory mapped
+# into two processes, and the Windows FFI), and `viz_platform` (platform
+# window compositing and display VSync FFI) opt back in, at their crate
+# roots, plus their integration tests. The DOM's GC heap is elise's and the
 # process's sandbox sunaba's (crates.io releases), under their own rules.
 UNSAFE_ALLOWED = [
     "crates/bindings/src/lib.rs",
     "crates/ipc/src/lib.rs",
+    "crates/viz_platform/src/lib.rs",
     "crates/bindings/tests/",
     "crates/ipc/tests/",
+    "crates/viz_platform/tests/",
 ]
 
 ALLOW_UNSAFE = re.compile(r"#!?\[\s*(?:allow|expect)\s*\([^\]]*\bunsafe_code\b", re.S)
 
 
 def cmd_unsafe(args: argparse.Namespace) -> int:
-    """`unsafe` stays in `bindings` and `ipc`: the workspace denies it, every
+    """`unsafe` stays in `bindings`, `ipc` and `viz_platform`: the workspace denies it, every
     crate inherits the workspace lints, and only the allowed files opt out.
     The files that may allow `unsafe_code` are `UNSAFE_ALLOWED` in this
     script: those crates' roots and their integration tests."""
@@ -72,13 +75,13 @@ def cmd_unsafe(args: argparse.Namespace) -> int:
         for match in ALLOW_UNSAFE.finditer(text):
             if not any(rel == a or (a.endswith("/") and rel.startswith(a)) for a in UNSAFE_ALLOWED):
                 line = text.count("\n", 0, match.start()) + 1
-                problems.append(f"{rel}:{line}: allows unsafe_code outside bindings / ipc")
+                problems.append(f"{rel}:{line}: allows unsafe_code outside bindings / ipc / viz_platform")
 
     for problem in problems:
         print(problem)
     if problems:
         return 1
-    print("unsafe is confined to bindings and ipc")
+    print("unsafe is confined to bindings, ipc and viz_platform")
     return 0
 
 
@@ -105,6 +108,13 @@ WASMTIME_DEPENDENCIES = {"wasmtime", "wasmtime-wasi"}
 # can be used on its own: its [dependencies] are only these. Another one is
 # a decision of its own, with why, where the crate's design is recorded.
 UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
+# `viz_platform` isolates OS presentation and display VSync FFI behind
+# `raw-window-handle` so `viz`/`shell`/`browser` stay safe and `viz_platform`
+# never couples to `winit` or higher browser/renderer layers.
+VIZ_PLATFORM_FORBIDDEN = {
+    "winit", "browser", "renderer", "dom", "dom_api", "dom_js", "dom_wasm",
+    "shell", "ui", "viz",
+}
 DEPENDENCY_SECTION = re.compile(r"^\[(?:target\.[^\]]+\.)?((?:dev-|build-)?dependencies)\]\s*$")
 
 def dependencies(manifest: Path) -> list[tuple[str, str]]:
@@ -162,6 +172,10 @@ def cmd_deps(args: argparse.Namespace) -> int:
             for name, section in sorted(set(dependencies(manifest))):
                 if section == "dependencies" and name not in UI_DEPENDENCIES:
                     problems.append(f"crates/ui/Cargo.toml: `{name}` in [{section}], but ui depends only on {', '.join(sorted(UI_DEPENDENCIES))}")
+        if crate == "viz_platform":
+            for name, section in sorted(set(dependencies(manifest))):
+                if name in VIZ_PLATFORM_FORBIDDEN:
+                    problems.append(f"crates/viz_platform/Cargo.toml: `{name}` in [{section}], but viz_platform must not depend on winit or higher browser/renderer crates")
         if crate in V8_CRATES:
             continue
         picks = ENGINE_PICKERS.get(crate, set())
@@ -262,7 +276,7 @@ RENDERER_SIDE = {
 # What they must not depend on: the browser's side.
 # `ui` too: the renderer draws its own way (Blink), not with the browser's UI
 # framework.
-BROWSER_SIDE = {"browser", "net", "viz", "shell", "ui"}
+BROWSER_SIDE = {"browser", "net", "viz", "viz_platform", "shell", "ui"}
 # What their code must not name: Viz's whole queue (the renderer gets a
 # `CompositorFrameSinkSender`, bound to its sink), and Viz's context lost
 # observers (the browser tells the renderer, with `CompositorMsg::ContextLost`).

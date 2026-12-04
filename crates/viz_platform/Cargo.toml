@@ -1,0 +1,23 @@
+[package]
+name = "viz_platform"
+description = "Platform window presentation and native VSync boundary for Viz (//ui/gfx, //components/viz/service/display_embedder)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base.workspace = true
+crossbeam-channel.workspace = true
+gfx.workspace = true
+raw-window-handle.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

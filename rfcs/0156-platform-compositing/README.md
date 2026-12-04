@@ -1,7 +1,7 @@
 # RFC 0156：Viz 平台視窗合成與系統真實 VSync
 
 - 開始日期：2026-12-04
-- 狀態：👍 已接受：2026-12-04（五項架構決定已確認，各階段細節於對應階段開始前逐段確認）
+- 狀態：🚧 進行中（2026-12-04 完成第 1 段跨平台底座與止血，待審核後進入第 2 段 Windows）
 - 細節：`details.md`
 
 承接 [RFC 0155](../0155-smooth-resize/README.md) 的純管線底座，將 Viz 的呈現輸出與系統真實顯示器 VSync 原生接軌至 Windows（DirectComposition）、macOS（Core Animation）與 Linux（Wayland，X11 保留退路），並將阻塞式 GPU 呈現移出 `VizCompositorThread` 排程迴圈，徹底解決三平台連續 resize 時的畫面拉伸、邊緣黑閃、高刷新率（120Hz+）跟手度不足與 swapchain 重建反咬排程問題。
@@ -212,14 +212,29 @@
    - 不選什麼：不先做無法在本機直接編譯實測的 macOS／Linux（`5B`），也不一次把三平台混在同一個階段合入。
    - 理由：善用本機硬體最快打磨 `PlatformPresenter` 與 `VSyncSource` 介面，降低跨機來回返工成本，且每段皆可獨立階段 merge。
 
+2026-12-04 確認第 1 段細部決定：
+
+6. **決定 1.1：選 `1.1A`——`DisplayScheduler` 的 `max_pending_swaps` 上限設為 `1`**（2026-12-04，使用者決定）。
+   - 選什麼：`CrGpuMain` 同時最多 1 幀在途呈現；未收到 `SwapAck` 前，新抵達的幀照常在 `VizCompositorThread` 激活並回報 `on_frame_token`，僅標記 `needs_draw = true`，待 `SwapAck` 回到時直接聚合最新一幀並跳過過期中間幀（上限保留為 `DisplayScheduler` 可調常數）。
+   - 不選什麼：不設為 `2`（`1.1B`，在 CPU tile raster 架構下無需重疊兩張 GPU command buffer，反而會在連續 resize／捲動時增加 1 幀排隊延遲）。
+   - 理由：互動延遲最低、狀態機與 `CopyOutputRequest` / `NotDrawn` 重試配對單純，對齊 Chromium 桌面預設 `max_frames_pending = 1`。
+7. **決定 1.2：選 `1.2A`——`CreateSharedImage` 經與 `DrawFrame` 同一條 FIFO channel 交由 `CrGpuMain` 批次上傳並在 `drop(pixels)` 後立刻觸發 `on_pixels_returned`**（2026-12-04，使用者決定）。
+   - 選什麼：`VizCompositorThread` 同步驗證權限／大小／重複 mailbox／配額，配發單調 `SharedImageId` 並以 `Arc` lease 交給 `SurfaceManager` 維持「client 銷毀後仍留到舊幀被替換」語意；合法圖片連同 owned `SharedBuffer` 送入同條 FIFO channel，由 `CrGpuMain` 上傳、`flush_shared_images()`、`drop(pixels)` 後立即呼叫 `on_pixels_returned`。
+   - 不選什麼：不讓 `VizCompositorThread` 直接呼叫 `GpuSharedImages::upload`（`1.2B`，會與 `WgpuRenderer::reconfigure()` 搶同一把 `GpuContext::submit_lock` 而在 `ResizeBuffers` 期間卡死排程執行緒）。
+   - 理由：`VizCompositorThread` 100% 無鎖、FIFO 天然保序、完整維持 `DirectRenderer` 單執行緒歸屬，對齊 Chromium `SharedImageStub` 位於 `CrGpuMain` 的分工。
+8. **決定 1.3：選 `1.3A`——只抑制 resize 期間／緊跟 `Resized` 或 `ScaleFactorChanged` 成對到達的 `RedrawRequested`，保留獨立系統重繪並加上 `Occluded(false)` 補畫**（2026-12-04，使用者決定）。
+   - 選什麼：在 `crates/shell/src/window.rs` 中，凡 `BrowserView` 有尚未 flush 的 `pending_resize` 或剛收到 `Resized`／`ScaleFactorChanged` 後成對緊跟而來的 `RedrawRequested` 均不送 `DisplayMsg::ForceRedraw`；獨立收到的 `RedrawRequested`（Windows 鎖定／喚醒 `WM_PAINT`、X11 部分露出 `Expose`、首次顯示）照常補畫，並監聽 `WindowEvent::Occluded(false)`（macOS 與 X11 全遮擋恢復）。
+   - 不選什麼：不完全移除 `RedrawRequested → ForceRedraw`（`1.3B`，經查證 `winit 0.30.13` 原始碼，Windows 與 Wayland 完全不支援 `Occluded`，X11 `VisibilityNotify` 亦不涵蓋部分遮擋，完全依賴 `Occluded` 會在 Windows 鎖定／喚醒與非合成 X11 留下畫面未補畫 bug）。
+   - 理由：同時消除三平台 resize 搶畫問題與保留系統真實 damage 補畫訊號。
+9. **`BeginFrameArgs` 動態 commit deadline 公式**：`protocol::viz::BeginFrameArgs` 新增 `interval_ms: f64`（預設 `1000.0 / 60.0`），`compositor::ProxyImpl` 的有效 `REGULAR` deadline 採 `configured_deadline.min(interval / 2)`（60 Hz 維持 `8 ms`，120 Hz 降為 `4.17 ms`，144 Hz 降為 `3.47 ms`）（2026-12-04，隨第 1 段決定一併確認）。
+
 ## 待決定
 
-各階段開始前再逐段確認，不在此預先鎖死：
+各階段開始前再逐段確認，不在此預先鎖死（第 1 段已確認，見「已決定的事項」）：
 
-1. **第 1 段（底座細節）**：`CrGpuMain` 的 `pending_swaps` 上限（1 或 2）、`CreateSharedImage` 在雙執行緒下的像素緩衝區歸還時機（`on_pixels_returned`），以及 `WindowEvent::RedrawRequested` 在哪些狀態下仍需觸發重繪（例如遮擋恢復、首次呈現）。
-2. **第 2 段（Windows 細節）**：`DCompositionWaitForCompositorClock` 在多螢幕不同更新率（如 60 Hz + 144 Hz）下的實測行為與退路條件；實機 `MACHOPO_TRACE` 後決定是否同段升級 `IDXGISwapChain2::SetSourceSize` 超額 swapchain（以及階梯大小與縮小時回收策略）。
-3. **第 3 段（macOS 細節）**：採用 `CVDisplayLink` 還是 macOS 14+ `CADisplayLink`（對 120 Hz ProMotion 自適應節拍的差異）；以小原型驗證 `CAMetalLayer` 的 `contentsGravity = kCAGravityTopLeft` + `backgroundColor` 是否已無邊框空隙，以及是否完全排除 `presentsWithTransaction`。
-4. **第 4 段（Linux Wayland 細節）**：實機原型比較主 `wl_surface` + `wl_surface.frame` vs 自有 `wl_subsurface` + `wp_viewport`（對分數縮放、透明視窗 compositor 與 `ASKED_SIZE_KEPT` 情境的影響），以及實測 `vkCreateSwapchainKHR` 耗時決定是否後續啟動 DMA-BUF BufferQueue。
+1. **第 2 段（Windows 細節）**：`DCompositionWaitForCompositorClock` 在多螢幕不同更新率（如 60 Hz + 144 Hz）下的實測行為與退路條件；實機 `MACHOPO_TRACE` 後決定是否同段升級 `IDXGISwapChain2::SetSourceSize` 超額 swapchain（以及階梯大小與縮小時回收策略）。
+2. **第 3 段（macOS 細節）**：採用 `CVDisplayLink` 還是 macOS 14+ `CADisplayLink`（對 120 Hz ProMotion 自適應節拍的差異）；以小原型驗證 `CAMetalLayer` 的 `contentsGravity = kCAGravityTopLeft` + `backgroundColor` 是否已無邊框空隙，以及是否完全排除 `presentsWithTransaction`。
+3. **第 4 段（Linux Wayland 細節）**：實機原型比較主 `wl_surface` + `wl_surface.frame` vs 自有 `wl_subsurface` + `wp_viewport`（對分數縮放、透明視窗 compositor 與 `ASKED_SIZE_KEPT` 情境的影響），以及實測 `vkCreateSwapchainKHR` 耗時決定是否後續啟動 DMA-BUF BufferQueue。
 
 ## 之後的可能
 

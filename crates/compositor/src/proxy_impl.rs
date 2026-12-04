@@ -174,6 +174,20 @@ pub(crate) struct ProxyImpl {
 /// right away.
 const PREPAINT_AFTER_RESIZE_DELAY: Duration = Duration::from_millis(64);
 
+/// Scales a configured `REGULAR` commit deadline cap against the current
+/// display `interval_ms` (`min(configured, interval / 2)`), keeping 8 ms at
+/// 60 Hz while shrinking automatically on 120 Hz+ displays so a slow main
+/// thread cannot burn an entire refresh interval.
+pub(crate) fn effective_commit_deadline(configured: Duration, interval_ms: f64) -> Duration {
+    if interval_ms.is_finite() && interval_ms > 0.0 {
+        let half_interval_secs = (interval_ms * 0.5) / 1000.0;
+        if let Ok(half_interval) = Duration::try_from_secs_f64(half_interval_secs) {
+            return configured.min(half_interval);
+        }
+    }
+    configured
+}
+
 impl ProxyImpl {
     pub(crate) fn new(
         settings: LayerTreeSettings,
@@ -303,8 +317,9 @@ impl ProxyImpl {
             self.commit_deadline = None;
         } else if starts_main_frame
             && !self.needs_redraw
-            && let Some(deadline) = self.begin_impl_frame_deadline
+            && let Some(configured) = self.begin_impl_frame_deadline
         {
+            let deadline = effective_commit_deadline(configured, args.interval_ms);
             self.begin_frame_pending = true;
             self.commit_deadline = now.checked_add(deadline);
             if self.commit_deadline.is_none() {
@@ -758,10 +773,13 @@ mod tests {
         }
     }
 
+    use protocol::viz::DEFAULT_BEGIN_FRAME_INTERVAL_MS;
+
     fn args(sequence: u64) -> BeginFrameArgs {
         BeginFrameArgs {
             sequence,
             frame_time: sequence as f64 * 16.0,
+            interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
         }
     }
 
@@ -2863,6 +2881,52 @@ mod tests {
                 .can_prepaint_at(t_resize + Duration::from_millis(16)),
             "prepaint must resume immediately after a scroll"
         );
+    }
+
+    #[test]
+    fn commit_deadline_scales_down_for_high_refresh_rate_intervals() {
+        let cap = crate::DEFAULT_BEGIN_IMPL_FRAME_DEADLINE;
+        assert_eq!(cap, Duration::from_millis(8));
+
+        // 60 Hz (16.667 ms): half-interval is 8.333 ms > 8 ms -> keeps 8 ms.
+        assert_eq!(
+            effective_commit_deadline(cap, DEFAULT_BEGIN_FRAME_INTERVAL_MS),
+            Duration::from_millis(8)
+        );
+
+        // 120 Hz (8.333 ms): clamps to half-interval (~4.167 ms).
+        let at_120 = effective_commit_deadline(cap, 1000.0 / 120.0);
+        assert!(at_120 >= Duration::from_micros(4_160) && at_120 <= Duration::from_micros(4_170));
+
+        // 144 Hz (6.944 ms): clamps to half-interval (~3.472 ms).
+        let at_144 = effective_commit_deadline(cap, 1000.0 / 144.0);
+        assert!(at_144 >= Duration::from_micros(3_470) && at_144 <= Duration::from_micros(3_475));
+
+        // Invalid / non-positive intervals fall back to the configured cap.
+        assert_eq!(effective_commit_deadline(cap, 0.0), cap);
+        assert_eq!(effective_commit_deadline(cap, -8.0), cap);
+        assert_eq!(effective_commit_deadline(cap, f64::NAN), cap);
+        assert_eq!(effective_commit_deadline(cap, f64::INFINITY), cap);
+
+        // End-to-end through `ProxyImpl::begin_frame_at`: 120 Hz shrinks `commit_deadline()`.
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: false,
+            begin_impl_frame_deadline: Some(cap),
+            ..LayerTreeSettings::default()
+        });
+        let t0 = Instant::now();
+        s.proxy.set_needs_begin_main_frame(true);
+        s.viz.take();
+        s.proxy.begin_frame_at(
+            BeginFrameArgs {
+                sequence: 1,
+                frame_time: 0.0,
+                interval_ms: 1000.0 / 120.0,
+            },
+            t0,
+        );
+        assert_eq!(s.proxy.commit_deadline(), Some(t0 + at_120));
     }
 
     #[test]

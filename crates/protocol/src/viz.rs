@@ -971,6 +971,10 @@ impl CompositorFrameSinkMsg {
     }
 }
 
+/// Default 60 Hz frame interval in milliseconds (`1000.0 / 60.0`), used when
+/// headless or when no native display refresh rate is known.
+pub const DEFAULT_BEGIN_FRAME_INTERVAL_MS: f64 = 1000.0 / 60.0;
+
 /// `viz::BeginFrameArgs`: a frame is due. Viz sends it to the clients that
 /// asked (`CompositorFrameSinkClient::OnBeginFrame`), and each answers with
 /// a frame or `DidNotProduceFrame` before it gets the next.
@@ -982,6 +986,11 @@ pub struct BeginFrameArgs {
     /// time in a window; frames times 1000/60 when headless, so tests see
     /// the same times every run). `requestAnimationFrame` callbacks get it.
     pub frame_time: f64,
+    /// Nominal interval between frames on the display driving this source, in
+    /// milliseconds (e.g. ~16.667 at 60 Hz, ~8.333 at 120 Hz). Compositor
+    /// schedulers scale their commit deadline from this so high-refresh
+    /// displays never burn an entire frame waiting on a slow main thread.
+    pub interval_ms: f64,
 }
 
 /// Browser -> Viz (`viz.mojom.DisplayPrivate`).

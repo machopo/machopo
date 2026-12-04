@@ -5716,6 +5716,19 @@ dependencies = [
  "trace_event",
  "tracing",
  "vello_common",
+ "viz_platform",
+ "wgpu",
+]
+
+[[package]]
+name = "viz_platform"
+version = "0.0.1"
+dependencies = [
+ "base",
+ "crossbeam-channel",
+ "gfx",
+ "raw-window-handle",
+ "tracing",
  "wgpu",
 ]
 

@@ -487,7 +487,9 @@ mod tests {
     use crossbeam_channel::unbounded;
     use gfx::{Color, RectF, Size, SizeF};
     use protocol::input::{InputEvent, MouseButton};
-    use protocol::viz::{BeginFrameArgs, CompositorFrame, LocalSurfaceId};
+    use protocol::viz::{
+        BeginFrameArgs, CompositorFrame, DEFAULT_BEGIN_FRAME_INTERVAL_MS, LocalSurfaceId,
+    };
 
     use super::*;
     use crate::fake_gpu::FakeGpu;
@@ -732,6 +734,7 @@ mod tests {
         let args = BeginFrameArgs {
             sequence: 0,
             frame_time: 0.0,
+            interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
         };
         viz_sender
             .send(Some(root), CompositorMsg::BeginFrame(args))
@@ -787,6 +790,7 @@ mod tests {
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 1,
                     frame_time: 16.0,
+                    interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
                 }),
             )
             .unwrap();
@@ -905,10 +909,12 @@ mod tests {
         let args_a = BeginFrameArgs {
             sequence: 1,
             frame_time: 16.0,
+            interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
         };
         let args_b = BeginFrameArgs {
             sequence: 2,
             frame_time: 32.0,
+            interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
         };
         viz_sender
             .send(Some(root_b), CompositorMsg::BeginFrame(args_b))
@@ -997,6 +1003,7 @@ mod tests {
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 3,
                     frame_time: 48.0,
+                    interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
                 }),
             )
             .unwrap();
@@ -1057,6 +1064,7 @@ mod tests {
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 1,
                     frame_time: 0.0,
+                    interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
                 }),
             )
             .unwrap();
@@ -1085,6 +1093,7 @@ mod tests {
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 2,
                     frame_time: 16.0,
+                    interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
                 }),
             )
             .unwrap();
@@ -1150,6 +1159,7 @@ mod tests {
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 1,
                     frame_time: 0.0,
+                    interval_ms: 100.0,
                 }),
             )
             .unwrap();
@@ -1178,6 +1188,7 @@ mod tests {
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 2,
                     frame_time: 16.0,
+                    interval_ms: 100.0,
                 }),
             )
             .unwrap();
@@ -1235,6 +1246,7 @@ mod tests {
                 CompositorMsg::BeginFrame(BeginFrameArgs {
                     sequence: 1,
                     frame_time: 0.0,
+                    interval_ms: 200.0,
                 }),
             )
             .unwrap();

@@ -20,7 +20,7 @@ pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + S
 
 use crate::hit_test::HitTestAggregator;
 use crate::surface_aggregator::{
-    ActivatedSurface, AggregatedFrame, SurfaceAggregator, SurfaceManager,
+    ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,
 };
 
 /// `viz::DirectRenderer`: draws an aggregated frame to some output.
@@ -131,20 +131,21 @@ pub enum CopyFailure {
     NotDrawn,
 }
 
-/// `viz::Display`: owns the surfaces, the aggregator and the renderer for one
-/// output (one window).
-pub struct Display<R: DirectRenderer> {
+/// Pure-CPU display state owned by `VizCompositorThread` (`SurfaceManager`,
+/// `SurfaceAggregator`, `HitTestAggregator`, shared-image quota/lease table,
+/// and pending `CopyOutputRequest`s), decoupled from the blocking
+/// [`DirectRenderer`] on `CrGpuMain`.
+pub(crate) struct DisplayCore {
     root_frame_sink: FrameSinkId,
     /// The other clients that may submit (`FrameSinkManagerImpl`'s
     /// registered sinks): a frame from any other sink is dropped, as one
     /// from a renderer that has been replaced.
     frame_sinks: HashSet<FrameSinkId>,
-    surfaces: SurfaceManager,
+    pub(crate) surfaces: SurfaceManager,
     aggregator: SurfaceAggregator,
     /// The sinks the last frame drawn embedded: a new frame from one of
     /// them is drawn too.
     embedded: HashSet<FrameSinkId>,
-    renderer: R,
     /// The shared images each client made (`CreateSharedImage`) and hasn't
     /// destroyed, by the client's sink and its own number for each
     /// (Chromium's `SharedImageManager`, by mailbox): a client names its
@@ -157,35 +158,28 @@ pub struct Display<R: DirectRenderer> {
     /// within `limits`.
     usage: SharedImageUsage,
     limits: SharedImageLimits,
-    /// Whether a shared image was made since the last flush.
-    shared_images_made: bool,
     needs_draw: bool,
-    /// Most recent physical output size passed to [`Self::resize`].
+    /// Most recent physical output size passed to resize.
     output_size: Option<Size>,
     /// Answered by the next draw.
     copy_requests: Vec<CopyOutputRequest>,
-    /// Latest aggregated hit-test snapshot emitted by [`Self::draw_and_swap`].
+    /// Latest aggregated hit-test snapshot emitted on draw.
     hit_test_regions: Option<Arc<[AggregatedHitTestRegion]>>,
     /// Optional observer notified whenever [`Self::hit_test_regions`] changes.
     hit_test_observer: Option<HitTestObserver>,
 }
 
-impl<R: DirectRenderer> Display<R> {
-    /// `root_frame_sink` is the client whose surface fills the output: in a
-    /// window the browser's own compositor (Chromium's `ui::Compositor`),
-    /// which embeds the tab; in headless mode the tab itself.
-    pub fn new(renderer: R, root_frame_sink: FrameSinkId) -> Self {
+impl DisplayCore {
+    pub(crate) fn new(root_frame_sink: FrameSinkId) -> Self {
         Self {
             root_frame_sink,
             frame_sinks: HashSet::new(),
             surfaces: SurfaceManager::default(),
             aggregator: SurfaceAggregator::default(),
             embedded: HashSet::new(),
-            renderer,
             shared_images: HashMap::new(),
             usage: SharedImageUsage::default(),
             limits: SharedImageLimits::default(),
-            shared_images_made: false,
             needs_draw: false,
             output_size: None,
             copy_requests: Vec::new(),
@@ -194,40 +188,33 @@ impl<R: DirectRenderer> Display<R> {
         }
     }
 
-    /// Registers an observer invoked whenever [`Self::draw_and_swap`] produces
-    /// a changed [`AggregatedHitTestRegion`] snapshot.
-    pub fn set_hit_test_observer(&mut self, observer: HitTestObserver) {
+    pub(crate) fn set_hit_test_observer(&mut self, observer: HitTestObserver) {
         self.hit_test_observer = Some(observer);
     }
 
-    /// Returns the most recent aggregated hit-test snapshot produced by
-    /// [`Self::draw_and_swap`], if any.
-    pub fn hit_test_regions(&self) -> Option<&Arc<[AggregatedHitTestRegion]>> {
+    pub(crate) fn hit_test_regions(&self) -> Option<&Arc<[AggregatedHitTestRegion]>> {
         self.hit_test_regions.as_ref()
     }
 
-    /// How much of the GPU's memory clients' shared images may take from
-    /// now on: one past it isn't made (those made stay).
-    pub fn set_shared_image_limits(&mut self, limits: SharedImageLimits) {
+    pub(crate) fn set_shared_image_limits(&mut self, limits: SharedImageLimits) {
         self.limits = limits;
     }
 
-    /// `sink` may submit frames (`RegisterFrameSinkId`).
-    pub fn add_frame_sink(&mut self, sink: FrameSinkId) {
+    pub(crate) fn add_frame_sink(&mut self, sink: FrameSinkId) {
         self.frame_sinks.insert(sink);
     }
 
-    /// Authorizes `parent` to embed `child` (`RegisterFrameSinkHierarchy`).
-    pub fn register_frame_sink_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) {
+    pub(crate) fn register_frame_sink_hierarchy(
+        &mut self,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    ) {
         if self.surfaces.register_hierarchy(parent, child) {
             self.needs_draw = true;
         }
     }
 
-    /// Revokes `parent`'s authorization to embed `child`
-    /// (`UnregisterFrameSinkHierarchy`). Returns any surfaces unblocked and
-    /// activated immediately as a result.
-    pub fn unregister_frame_sink_hierarchy(
+    pub(crate) fn unregister_frame_sink_hierarchy(
         &mut self,
         parent: FrameSinkId,
         child: FrameSinkId,
@@ -239,15 +226,11 @@ impl<R: DirectRenderer> Display<R> {
         activated
     }
 
-    /// Whether any sink currently holds a pending frame waiting on activation
-    /// dependencies (`SurfaceDependencyTracker`).
-    pub fn has_pending_surfaces(&self) -> bool {
+    pub(crate) fn has_pending_surfaces(&self) -> bool {
         self.surfaces.has_pending_surfaces()
     }
 
-    /// Advances all pending activation deadlines by one `BeginFrame` tick and
-    /// returns every surface forcibly activated.
-    pub fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
+    pub(crate) fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
         let activated = self.surfaces.tick_deadlines();
         if self.should_redraw_for(&activated) {
             self.needs_draw = true;
@@ -261,28 +244,12 @@ impl<R: DirectRenderer> Display<R> {
             .any(|a| a.sink == self.root_frame_sink || self.embedded.contains(&a.sink))
     }
 
-    /// The client whose surface fills the output is `sink` from now on (in
-    /// headless mode, the tab's next renderer's): drawn once it has a
-    /// frame.
-    pub fn set_root_frame_sink(&mut self, sink: FrameSinkId) {
+    pub(crate) fn set_root_frame_sink(&mut self, sink: FrameSinkId) {
         self.root_frame_sink = sink;
         self.needs_draw = true;
     }
 
-    /// `sink`'s new frame: one from a sink that isn't the root or
-    /// registered is dropped (Chromium's comes on a pipe closed with its
-    /// sink). What a frame is isn't checked here: a renderer of a process
-    /// of its own has had its frames checked as the browser's IO thread
-    /// read them ([`CompositorFrame::check`]: one that can't be right is
-    /// its bad message, and never comes); the rest are this process's own
-    /// compositors', whose debug builds check what they send. Whatever
-    /// comes, the renderer draws what it can of it (a state or resource the
-    /// frame hasn't is the default one, or nothing), and what wgpu reports
-    /// of it is caught.
-    ///
-    /// Returns every surface activated by this submission (including cascaded
-    /// embedders), empty if the frame was dropped as stale or queued pending.
-    pub fn submit_compositor_frame(
+    pub(crate) fn submit_compositor_frame(
         &mut self,
         sink: FrameSinkId,
         local_surface_id: LocalSurfaceId,
@@ -322,38 +289,33 @@ impl<R: DirectRenderer> Display<R> {
         activated
     }
 
-    /// `sink`'s `CreateSharedImage`: `pixels` on the GPU as its `mailbox`.
-    /// Not made, and the pixels dropped, if the sink isn't one that may
-    /// submit, the pixels aren't those of a texture of `size` Viz can make,
-    /// the client has an image of that number already, or there is no GPU
-    /// (its client hears of a new one, and makes its images again).
-    pub fn create_shared_image<'a>(
-        &mut self,
+    /// Validates `CreateSharedImage` authority, pixel size, mailbox uniqueness,
+    /// and GPU memory quota, returning the byte size if accepted.
+    pub(crate) fn validate_shared_image(
+        &self,
         sink: FrameSinkId,
         mailbox: Mailbox,
         size: Size,
-        pixels: impl Into<Pixels<'a>>,
-    ) {
-        let pixels = pixels.into();
+        pixel_bytes: usize,
+    ) -> Option<u64> {
         if sink != self.root_frame_sink && !self.frame_sinks.contains(&sink) {
             tracing::debug!(?sink, "viz: no shared image for a sink it doesn't know");
-            return;
+            return None;
         }
-        if size.is_empty() || !pixels_fit(size, pixels.len()) {
+        if size.is_empty() || !pixels_fit(size, pixel_bytes) {
             tracing::error!(
                 ?sink,
                 ?size,
-                bytes = pixels.len(),
+                bytes = pixel_bytes,
                 "viz: not a shared image's pixels"
             );
-            return;
+            return None;
         }
         if self.shared_images.contains_key(&(sink, mailbox)) {
             tracing::error!(?sink, ?mailbox, "viz: a shared image made twice");
-            return;
+            return None;
         }
-        // The pixels fit `size`: its bytes are theirs.
-        let bytes = u64::try_from(pixels.len()).unwrap_or(u64::MAX);
+        let bytes = u64::try_from(pixel_bytes).unwrap_or(u64::MAX);
         if let Some(past) = self.usage.past(sink, bytes, &self.limits) {
             tracing::error!(
                 ?sink,
@@ -361,79 +323,88 @@ impl<R: DirectRenderer> Display<R> {
                 past,
                 "viz: a shared image past the GPU memory's limit isn't made"
             );
-            return;
+            return None;
         }
-        if let Some(image) = self.renderer.create_shared_image(size, pixels) {
-            self.shared_images.insert((sink, mailbox), (image, bytes));
-            if let Some((bytes, images)) = self.usage.add(sink, bytes) {
-                tracing::debug!(
-                    client_id = sink.client_id,
-                    sink_id = sink.sink_id,
-                    bytes,
-                    images,
-                    all = self.usage.bytes,
-                    "viz: a client's shared images at their most yet"
-                );
-            }
-            self.shared_images_made = true;
+        Some(bytes)
+    }
+
+    pub(crate) fn insert_shared_image(
+        &mut self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        image: SharedImageHandle,
+        bytes: u64,
+    ) {
+        self.shared_images.insert((sink, mailbox), (image, bytes));
+        if let Some((bytes, images)) = self.usage.add(sink, bytes) {
+            tracing::debug!(
+                client_id = sink.client_id,
+                sink_id = sink.sink_id,
+                bytes,
+                images,
+                all = self.usage.bytes,
+                "viz: a client's shared images at their most yet"
+            );
         }
     }
 
-    /// `sink`'s `DestroySharedImage`: its `mailbox` is its client's no
-    /// more. A frame that draws it holds it until it is replaced.
-    pub fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
+    /// Reclaims a shared-image slot whose asynchronous GPU creation on
+    /// `CrGpuMain` returned `None` (e.g. lost device), provided the mailbox
+    /// still holds the same handle.
+    pub(crate) fn remove_shared_image_if(
+        &mut self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        matches: impl FnOnce(&SharedImageHandle) -> bool,
+    ) {
+        let should_remove = self
+            .shared_images
+            .get(&(sink, mailbox))
+            .is_some_and(|(handle, _)| matches(handle));
+        if should_remove {
+            self.destroy_shared_image(sink, mailbox);
+        }
+    }
+
+    pub(crate) fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
         if let Some((_, bytes)) = self.shared_images.remove(&(sink, mailbox)) {
             self.usage.remove(sink, bytes);
         }
     }
 
-    /// After a batch of messages: what the shared images made in it were
-    /// made from goes to the GPU, once.
-    pub fn flush_shared_images(&mut self) {
-        if std::mem::take(&mut self.shared_images_made) {
-            self.renderer.flush_shared_images();
-        }
-    }
-
-    /// How many shared images Viz keeps for `sink`.
-    pub fn shared_image_count(&self, sink: FrameSinkId) -> usize {
+    pub(crate) fn shared_image_count(&self, sink: FrameSinkId) -> usize {
         self.shared_images
             .keys()
             .filter(|(owner, _)| *owner == sink)
             .count()
     }
 
-    pub fn resize(&mut self, size: Size) {
+    pub(crate) fn set_output_size(&mut self, size: Size) {
         self.output_size = Some(size);
-        self.renderer.resize(size);
         self.needs_draw = true;
     }
 
-    /// Loses the renderer's GPU device; the next draw, which comes at once,
-    /// makes a new one.
-    pub fn lose_context(&mut self) {
-        self.renderer.lose_context();
-        self.needs_draw = true;
-    }
-
-    /// Viz is ending: the renderer finishes what it gave the GPU and lets
-    /// the device go (Chromium's display, destroyed, takes its output
-    /// surface and GPU context with it).
-    pub fn shutdown(&mut self) {
-        self.renderer.shutdown();
-    }
-
-    /// Hands a copy of the next frame drawn to `request`: one is drawn even
-    /// if nothing changed.
-    pub fn request_copy_of_output(&mut self, request: CopyOutputRequest) {
+    pub(crate) fn request_copy_of_output(&mut self, request: CopyOutputRequest) {
         self.copy_requests.push(request);
         self.needs_draw = true;
     }
 
-    /// `sink` has gone: its surface goes, any embedder waiting on it is
-    /// unblocked immediately, and the next draw shows what is left
-    /// (`SurfaceManager::InvalidateFrameSinkId`).
-    pub fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
+    pub(crate) fn take_copy_requests(&mut self) -> Vec<CopyOutputRequest> {
+        std::mem::take(&mut self.copy_requests)
+    }
+
+    /// Re-prepends unanswered `CopyOutputRequest`s returned from a skipped
+    /// (`CopyFailure::NotDrawn`) draw so they wait for the next drawn frame
+    /// without busy-spinning on a hidden/occluded window.
+    pub(crate) fn requeue_copy_requests(&mut self, mut retry: Vec<CopyOutputRequest>) {
+        if retry.is_empty() {
+            return;
+        }
+        retry.append(&mut self.copy_requests);
+        self.copy_requests = retry;
+    }
+
+    pub(crate) fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
         self.frame_sinks.remove(&sink);
         let activated = self.surfaces.remove(sink);
         // Its shared images go with it (its channel to the GPU closed).
@@ -444,18 +415,15 @@ impl<R: DirectRenderer> Display<R> {
         activated
     }
 
-    pub fn set_needs_draw(&mut self) {
+    pub(crate) fn set_needs_draw(&mut self) {
         self.needs_draw = true;
     }
 
-    pub fn needs_draw(&self) -> bool {
+    pub(crate) fn needs_draw(&self) -> bool {
         self.needs_draw
     }
 
-    /// `Display::DrawAndSwap`. Returns false if there was nothing to draw (or
-    /// the draw was deferred while a resized root surface waits on its
-    /// activation deadline).
-    pub fn draw_and_swap(&mut self) -> bool {
+    fn should_defer_root_resize(&self) -> bool {
         if let Some(output_size) = self.output_size
             && self.surfaces.pending_size(self.root_frame_sink) == Some(output_size)
             && self
@@ -463,66 +431,46 @@ impl<R: DirectRenderer> Display<R> {
                 .latest(self.root_frame_sink)
                 .is_some_and(|active| active.size_in_pixels() != output_size)
         {
+            return true;
+        }
+        false
+    }
+
+    /// Aggregates the current surface tree into an owned snapshot for
+    /// `CrGpuMain`, returning `None` if nothing is drawable or the draw is
+    /// deferred while a resized root waits on its activation deadline.
+    pub(crate) fn aggregate_owned(&mut self) -> Option<OwnedAggregatedFrame> {
+        if self.should_defer_root_resize() {
             self.needs_draw = false;
-            return false;
+            return None;
         }
         self.needs_draw = false;
-        let _span = trace_event::trace_event!("Display::DrawAndSwap");
-        match self
+        let _span = trace_event::trace_event!("Display::Aggregate");
+        let frame = self
             .aggregator
-            .aggregate(&self.surfaces, self.root_frame_sink)
-        {
-            Some(frame) => {
-                if self.copy_requests.is_empty() {
-                    self.renderer.draw_frame(&frame);
-                } else {
-                    let copy = match self.renderer.draw_frame_and_copy(&frame) {
-                        Ok(copy) => Some(copy),
-                        Err(CopyFailure::Unsupported) => None,
-                        Err(CopyFailure::NotDrawn) => {
-                            self.embedded = frame.embedded;
-                            self.update_hit_test();
-                            return true;
-                        }
-                    };
-                    for request in self.copy_requests.drain(..) {
-                        request.send_result(copy.clone());
-                    }
+            .aggregate(&self.surfaces, self.root_frame_sink)?;
+        Some(frame.into_owned())
+    }
+
+    pub(crate) fn finish_draw(&mut self, embedded: HashSet<FrameSinkId>) {
+        self.embedded = embedded;
+        self.update_hit_test();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let sinks = std::iter::once(self.root_frame_sink).chain(self.embedded.iter().copied());
+            for sink in sinks {
+                if let Some(drawn) = self.surfaces.latest(sink) {
+                    tracing::debug!(
+                        client_id = sink.client_id,
+                        sink_id = sink.sink_id,
+                        frame_token = drawn.metadata.frame_token,
+                        "viz: frame drawn"
+                    );
                 }
-                self.embedded = frame.embedded;
-                self.update_hit_test();
-                // Each client's frame that was in what was drawn, with
-                // the client's "frame submitted" of the same token: how
-                // long a frame takes to the screen.
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    let sinks =
-                        std::iter::once(self.root_frame_sink).chain(self.embedded.iter().copied());
-                    for sink in sinks {
-                        if let Some(drawn) = self.surfaces.latest(sink) {
-                            tracing::debug!(
-                                client_id = sink.client_id,
-                                sink_id = sink.sink_id,
-                                frame_token = drawn.metadata.frame_token,
-                                "viz: frame drawn"
-                            );
-                        }
-                    }
-                }
-                true
             }
-            None => false,
         }
     }
 
-    pub fn renderer(&self) -> &R {
-        &self.renderer
-    }
-
-    pub fn renderer_mut(&mut self) -> &mut R {
-        &mut self.renderer
-    }
-
-    fn update_hit_test(&mut self) {
+    pub(crate) fn update_hit_test(&mut self) {
         let (regions, hit_test_embedded) =
             HitTestAggregator::aggregate(&self.surfaces, self.root_frame_sink);
         self.embedded.extend(hit_test_embedded);
@@ -537,6 +485,240 @@ impl<R: DirectRenderer> Display<R> {
             }
             self.hit_test_regions = Some(shared);
         }
+    }
+}
+
+/// `viz::Display`: owns the surfaces, the aggregator and the renderer for one
+/// output (one window).
+pub struct Display<R: DirectRenderer> {
+    core: DisplayCore,
+    renderer: R,
+    /// Whether a shared image was made since the last flush.
+    shared_images_made: bool,
+}
+
+impl<R: DirectRenderer> Display<R> {
+    /// `root_frame_sink` is the client whose surface fills the output: in a
+    /// window the browser's own compositor (Chromium's `ui::Compositor`),
+    /// which embeds the tab; in headless mode the tab itself.
+    pub fn new(renderer: R, root_frame_sink: FrameSinkId) -> Self {
+        Self {
+            core: DisplayCore::new(root_frame_sink),
+            renderer,
+            shared_images_made: false,
+        }
+    }
+
+    /// Registers an observer invoked whenever [`Self::draw_and_swap`] produces
+    /// a changed [`AggregatedHitTestRegion`] snapshot.
+    pub fn set_hit_test_observer(&mut self, observer: HitTestObserver) {
+        self.core.set_hit_test_observer(observer);
+    }
+
+    /// Returns the most recent aggregated hit-test snapshot produced by
+    /// [`Self::draw_and_swap`], if any.
+    pub fn hit_test_regions(&self) -> Option<&Arc<[AggregatedHitTestRegion]>> {
+        self.core.hit_test_regions()
+    }
+
+    /// How much of the GPU's memory clients' shared images may take from
+    /// now on: one past it isn't made (those made stay).
+    pub fn set_shared_image_limits(&mut self, limits: SharedImageLimits) {
+        self.core.set_shared_image_limits(limits);
+    }
+
+    /// `sink` may submit frames (`RegisterFrameSinkId`).
+    pub fn add_frame_sink(&mut self, sink: FrameSinkId) {
+        self.core.add_frame_sink(sink);
+    }
+
+    /// Authorizes `parent` to embed `child` (`RegisterFrameSinkHierarchy`).
+    pub fn register_frame_sink_hierarchy(&mut self, parent: FrameSinkId, child: FrameSinkId) {
+        self.core.register_frame_sink_hierarchy(parent, child);
+    }
+
+    /// Revokes `parent`'s authorization to embed `child`
+    /// (`UnregisterFrameSinkHierarchy`). Returns any surfaces unblocked and
+    /// activated immediately as a result.
+    pub fn unregister_frame_sink_hierarchy(
+        &mut self,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    ) -> Vec<ActivatedSurface> {
+        self.core.unregister_frame_sink_hierarchy(parent, child)
+    }
+
+    /// Whether any sink currently holds a pending frame waiting on activation
+    /// dependencies (`SurfaceDependencyTracker`).
+    pub fn has_pending_surfaces(&self) -> bool {
+        self.core.has_pending_surfaces()
+    }
+
+    /// Advances all pending activation deadlines by one `BeginFrame` tick and
+    /// returns every surface forcibly activated.
+    pub fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
+        self.core.tick_deadlines()
+    }
+
+    /// The client whose surface fills the output is `sink` from now on (in
+    /// headless mode, the tab's next renderer's): drawn once it has a
+    /// frame.
+    pub fn set_root_frame_sink(&mut self, sink: FrameSinkId) {
+        self.core.set_root_frame_sink(sink);
+    }
+
+    /// `sink`'s new frame: one from a sink that isn't the root or
+    /// registered is dropped (Chromium's comes on a pipe closed with its
+    /// sink). What a frame is isn't checked here: a renderer of a process
+    /// of its own has had its frames checked as the browser's IO thread
+    /// read them ([`CompositorFrame::check`]: one that can't be right is
+    /// its bad message, and never comes); the rest are this process's own
+    /// compositors', whose debug builds check what they send. Whatever
+    /// comes, the renderer draws what it can of it (a state or resource the
+    /// frame hasn't is the default one, or nothing), and what wgpu reports
+    /// of it is caught.
+    ///
+    /// Returns every surface activated by this submission (including cascaded
+    /// embedders), empty if the frame was dropped as stale or queued pending.
+    pub fn submit_compositor_frame(
+        &mut self,
+        sink: FrameSinkId,
+        local_surface_id: LocalSurfaceId,
+        frame: CompositorFrame,
+    ) -> Vec<ActivatedSurface> {
+        self.core
+            .submit_compositor_frame(sink, local_surface_id, frame)
+    }
+
+    /// `sink`'s `CreateSharedImage`: `pixels` on the GPU as its `mailbox`.
+    /// Not made, and the pixels dropped, if the sink isn't one that may
+    /// submit, the pixels aren't those of a texture of `size` Viz can make,
+    /// the client has an image of that number already, or there is no GPU
+    /// (its client hears of a new one, and makes its images again).
+    pub fn create_shared_image<'a>(
+        &mut self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        size: Size,
+        pixels: impl Into<Pixels<'a>>,
+    ) {
+        let pixels = pixels.into();
+        let Some(bytes) = self
+            .core
+            .validate_shared_image(sink, mailbox, size, pixels.len())
+        else {
+            return;
+        };
+        if let Some(image) = self.renderer.create_shared_image(size, pixels) {
+            self.core.insert_shared_image(sink, mailbox, image, bytes);
+            self.shared_images_made = true;
+        }
+    }
+
+    /// `sink`'s `DestroySharedImage`: its `mailbox` is its client's no
+    /// more. A frame that draws it holds it until it is replaced.
+    pub fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
+        self.core.destroy_shared_image(sink, mailbox);
+    }
+
+    /// After a batch of messages: what the shared images made in it were
+    /// made from goes to the GPU, once.
+    pub fn flush_shared_images(&mut self) {
+        if std::mem::take(&mut self.shared_images_made) {
+            self.renderer.flush_shared_images();
+        }
+    }
+
+    /// How many shared images Viz keeps for `sink`.
+    pub fn shared_image_count(&self, sink: FrameSinkId) -> usize {
+        self.core.shared_image_count(sink)
+    }
+
+    pub fn resize(&mut self, size: Size) {
+        self.core.set_output_size(size);
+        self.renderer.resize(size);
+    }
+
+    /// Loses the renderer's GPU device; the next draw, which comes at once,
+    /// makes a new one.
+    pub fn lose_context(&mut self) {
+        self.renderer.lose_context();
+        self.core.set_needs_draw();
+    }
+
+    /// Viz is ending: the renderer finishes what it gave the GPU and lets
+    /// the device go (Chromium's display, destroyed, takes its output
+    /// surface and GPU context with it).
+    pub fn shutdown(&mut self) {
+        self.renderer.shutdown();
+    }
+
+    /// Hands a copy of the next frame drawn to `request`: one is drawn even
+    /// if nothing changed.
+    pub fn request_copy_of_output(&mut self, request: CopyOutputRequest) {
+        self.core.request_copy_of_output(request);
+    }
+
+    /// `sink` has gone: its surface goes, any embedder waiting on it is
+    /// unblocked immediately, and the next draw shows what is left
+    /// (`SurfaceManager::InvalidateFrameSinkId`).
+    pub fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
+        self.core.remove_frame_sink(sink)
+    }
+
+    pub fn set_needs_draw(&mut self) {
+        self.core.set_needs_draw();
+    }
+
+    pub fn needs_draw(&self) -> bool {
+        self.core.needs_draw()
+    }
+
+    /// `Display::DrawAndSwap`. Returns false if there was nothing to draw (or
+    /// the draw was deferred while a resized root surface waits on its
+    /// activation deadline).
+    pub fn draw_and_swap(&mut self) -> bool {
+        if self.core.should_defer_root_resize() {
+            self.core.needs_draw = false;
+            return false;
+        }
+        self.core.needs_draw = false;
+        let _span = trace_event::trace_event!("Display::DrawAndSwap");
+        match self
+            .core
+            .aggregator
+            .aggregate(&self.core.surfaces, self.core.root_frame_sink)
+        {
+            Some(frame) => {
+                if self.core.copy_requests.is_empty() {
+                    self.renderer.draw_frame(&frame);
+                } else {
+                    let copy = match self.renderer.draw_frame_and_copy(&frame) {
+                        Ok(copy) => Some(copy),
+                        Err(CopyFailure::Unsupported) => None,
+                        Err(CopyFailure::NotDrawn) => {
+                            self.core.embedded = frame.embedded;
+                            self.core.update_hit_test();
+                            return true;
+                        }
+                    };
+                    for request in self.core.copy_requests.drain(..) {
+                        request.send_result(copy.clone());
+                    }
+                }
+                self.core.finish_draw(frame.embedded);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn renderer(&self) -> &R {
+        &self.renderer
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut R {
+        &mut self.renderer
     }
 }
 
@@ -694,9 +876,9 @@ mod tests {
         let mut display = Display::new(Renderer::default(), ROOT);
         display.add_frame_sink(tab);
         display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::WHITE));
-        assert!(display.surfaces.latest(tab).is_some());
+        assert!(display.core.surfaces.latest(tab).is_some());
         display.remove_frame_sink(tab);
-        assert!(display.surfaces.latest(tab).is_none());
+        assert!(display.core.surfaces.latest(tab).is_none());
         assert!(display.needs_draw());
     }
 
@@ -711,13 +893,16 @@ mod tests {
         };
         let mut display = Display::new(Renderer::default(), ROOT);
         display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::WHITE));
-        assert!(display.surfaces.latest(tab).is_none(), "not registered yet");
+        assert!(
+            display.core.surfaces.latest(tab).is_none(),
+            "not registered yet"
+        );
         display.add_frame_sink(tab);
         display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::WHITE));
-        assert!(display.surfaces.latest(tab).is_some());
+        assert!(display.core.surfaces.latest(tab).is_some());
         display.remove_frame_sink(tab);
         display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::WHITE));
-        assert!(display.surfaces.latest(tab).is_none(), "removed");
+        assert!(display.core.surfaces.latest(tab).is_none(), "removed");
     }
 
     /// `about:gpucrash` reaches the renderer, and a draw follows at once,

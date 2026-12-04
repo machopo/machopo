@@ -41,6 +41,7 @@
 
 mod begin_frame_source;
 mod display;
+mod display_scheduler;
 mod filters;
 pub mod gpu_context;
 pub mod hit_test;
@@ -51,9 +52,13 @@ mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
 pub use display::{CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels};
+pub use display_scheduler::{DEFAULT_MAX_PENDING_SWAPS, DisplayScheduler};
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
 pub use surface_aggregator::{
-    ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, Surface,
+    ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, OwnedAggregatedFrame, Surface,
 };
-pub use thread::{spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_hit_test};
+pub use thread::{
+    spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_hit_test,
+    spawn_viz_compositor_thread_with_vsync,
+};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};

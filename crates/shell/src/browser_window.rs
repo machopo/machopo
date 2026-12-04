@@ -74,7 +74,7 @@ impl BrowserWindow {
         on_ui_begin_frame: Box<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String>
     where
-        R: DirectRenderer,
+        R: DirectRenderer + 'static,
         F: FnOnce() -> Result<R, String> + Send + 'static,
     {
         let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
@@ -226,6 +226,61 @@ impl Drop for BrowserWindow {
     }
 }
 
+/// Gates `WindowEvent::RedrawRequested` -> `DisplayMsg::ForceRedraw` so
+/// OS-paired paint notifications emitted immediately after a resize or scale
+/// change (Windows `WM_SIZE -> WM_PAINT`, macOS `frameDidChange -> drawRect:`,
+/// Wayland `Resized -> RedrawRequested`) do not force Viz to draw a stale
+/// surface while `BrowserView` is still coalescing or syncing the resize,
+/// while preserving standalone OS damage repaints (Windows lock/wake
+/// `WM_PAINT`, X11 partial `Expose`, initial show) and `Occluded(false)`
+/// recovery.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RedrawGate {
+    suppress_next_redraw_after_resize: bool,
+}
+
+impl RedrawGate {
+    /// Records a `Resized` event (`non_empty == true` for real visible sizes;
+    /// minimized `0x0` resizes do not expect a paired paint).
+    pub fn on_resized(&mut self, non_empty: bool) {
+        if non_empty {
+            self.suppress_next_redraw_after_resize = true;
+        }
+    }
+
+    /// Records a `ScaleFactorChanged` event (which is followed by a resize and
+    /// paired paint).
+    pub fn on_scale_factor_changed(&mut self) {
+        self.suppress_next_redraw_after_resize = true;
+    }
+
+    /// Clears any stale resize suppression when the window regains focus (e.g.
+    /// after returning from lock screen or another workspace).
+    pub fn on_focused(&mut self, focused: bool) {
+        if focused {
+            self.suppress_next_redraw_after_resize = false;
+        }
+    }
+
+    /// Handles `WindowEvent::Occluded(occluded)`. Returns `true` when the
+    /// window became visible again and no resize is pending so Viz should
+    /// force a redraw in case frames were skipped while occluded.
+    pub fn on_occluded(&mut self, occluded: bool, has_pending_resize: bool) -> bool {
+        if occluded {
+            return false;
+        }
+        self.suppress_next_redraw_after_resize = false;
+        !has_pending_resize
+    }
+
+    /// Handles `WindowEvent::RedrawRequested`. Returns `true` if the shell
+    /// should send `DisplayMsg::ForceRedraw` to Viz.
+    pub fn on_redraw_requested(&mut self, has_pending_resize: bool) -> bool {
+        let paired_with_resize = std::mem::take(&mut self.suppress_next_redraw_after_resize);
+        !(has_pending_resize || paired_with_resize)
+    }
+}
+
 /// Makes the window's tabs, all alike (Chromium's `Browser` with the
 /// window's profile), and tells Viz of their frame sinks
 /// (`HostFrameSinkManager`).
@@ -363,5 +418,54 @@ mod tests {
                 .try_iter()
                 .any(|msg| matches!(msg, VizMsg::InvalidateFrameSinkId(id) if id == sink))
         );
+    }
+
+    #[test]
+    fn redraw_gate_suppresses_resize_paired_redraw_but_preserves_standalone_and_unoccluded() {
+        let mut gate = RedrawGate::default();
+
+        // Standalone RedrawRequested (initial paint / Windows lock-wake WM_PAINT /
+        // X11 partial Expose) passes through when no resize is pending.
+        assert!(gate.on_redraw_requested(false));
+
+        // Paired Resized -> RedrawRequested while coalescing is suppressed,
+        // and any extra RedrawRequested while still coalescing stays suppressed.
+        gate.on_resized(true);
+        assert!(!gate.on_redraw_requested(true));
+        assert!(!gate.on_redraw_requested(true));
+        // Once the coalesced resize has flushed (`has_pending_resize == false`),
+        // a later standalone RedrawRequested passes through again.
+        assert!(gate.on_redraw_requested(false));
+
+        // Immediate resize (e.g. SetBounds / initial non-empty resize, where
+        // `has_pending_resize` is already false) still suppresses its paired
+        // RedrawRequested once, then allows subsequent standalone redraws.
+        gate.on_resized(true);
+        assert!(!gate.on_redraw_requested(false));
+        assert!(gate.on_redraw_requested(false));
+
+        // ScaleFactorChanged suppresses its paired RedrawRequested as well.
+        gate.on_scale_factor_changed();
+        assert!(!gate.on_redraw_requested(false));
+        assert!(gate.on_redraw_requested(false));
+
+        // Empty (minimized 0x0) resize does not arm suppression.
+        gate.on_resized(false);
+        assert!(gate.on_redraw_requested(false));
+
+        // Regaining focus clears stale suppression if an earlier resize had no
+        // paired RedrawRequested.
+        gate.on_resized(true);
+        gate.on_focused(false);
+        gate.on_focused(true);
+        assert!(gate.on_redraw_requested(false));
+
+        // Occluded(true) never forces redraw; Occluded(false) forces redraw
+        // when no resize is pending and clears stale suppression.
+        gate.on_resized(true);
+        assert!(!gate.on_occluded(true, false));
+        assert!(gate.on_occluded(false, false));
+        assert!(gate.on_redraw_requested(false));
+        assert!(!gate.on_occluded(false, true));
     }
 }

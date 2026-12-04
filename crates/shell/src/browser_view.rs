@@ -1243,6 +1243,12 @@ impl BrowserView {
         self.update_ui_needs_begin_frame();
     }
 
+    /// Whether an interactive window resize is coalesced and waiting for the
+    /// next Viz `BeginFrame` before being flushed.
+    pub fn has_pending_resize(&self) -> bool {
+        self.pending_resize.is_some()
+    }
+
     /// Handles a Viz `BeginFrame` for `BROWSER_FRAME_SINK`: ticks interactive
     /// resize backpressure deadlines, flushes coalesced window/sidebar resizes
     /// (and any deferred per-tab resize whose backpressure cleared), and always

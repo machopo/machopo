@@ -639,7 +639,7 @@ impl ActiveRoot<'_> {
             owners.push((frame, owner, shown));
             frame = parent;
         }
-        let Some((_, next)) = engine_frame(self.engine, self.root.root_frame) else {
+        let Some((dom, next)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
         let port = next.viewport().size;
@@ -667,6 +667,15 @@ impl ActiveRoot<'_> {
             target = owner;
         }
         next.view.scroll_into_view_after_layout(target);
+        if !self.root.is_main_frame {
+            // Execute the queued scroll synchronously so `run_webdriver`'s
+            // `tell_scroll_to_embedder` sends `ScrollRectToVisibleInParent`
+            // strictly before `reply_webdriver`: an offscreen OOPIF is
+            // throttled and skipped by `WebContents::request_visual_state`, so
+            // deferring to a future main frame would let the browser finish
+            // waiting on the parent's unscrolled frame.
+            dom.mutate(|cx| dom_api::FrameLayout::update_style_and_layout(next, cx));
+        }
         self.request_main_frame();
     }
 
