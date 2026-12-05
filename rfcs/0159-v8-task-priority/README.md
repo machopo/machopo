@@ -1,13 +1,13 @@
 # RFC 0159：V8 低優先權的 foreground task 排在其他工作之後
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05
+- 狀態：✅ 已完成：2026-12-05（一段；驗收結果見 `progress.md`）
 - 細節：`details.md`
-- 進度：`progress.md`
+- 進度和驗收：`progress.md`
 
 ## 摘要
 
-V8 貼給嵌入端的 foreground task 帶著優先權（`v8::TaskPriority`）：`kUserBlocking` 是要盡快做的，`kUserVisible` 和 `kBestEffort` 是「不急，閒了再做」的（新生代快滿時預先做的 scavenge、incremental marking 的步驟、memory reducer）。machopo 現在不看優先權，一律當成 thread 的下一個 task。這份 RFC 讓優先權從 V8 一路傳到 thread 的排程器：`base::sequence_manager` 的 queue 有優先權，低優先權的 platform task 只在沒有其他到期的 task 時才跑，和 Blink 一樣。main thread 和 worker 都照這樣做。
+V8 貼給嵌入端的 foreground task 帶著優先權（`v8::TaskPriority`）：`kUserBlocking` 是要盡快做的，`kUserVisible` 和 `kBestEffort` 是「不急，閒了再做」的（新生代快滿時預先做的 scavenge、incremental marking 的步驟、memory reducer）。machopo 原本不看優先權，一律當成 thread 的下一個 task。這份 RFC 讓優先權從 V8 一路傳到 thread 的排程器：`base::sequence_manager` 的 queue 有優先權，低優先權的 platform task 只在沒有其他到期的 task 時才跑，和 Blink 一樣。main thread 和 worker 都照這樣做。
 
 ## 動機
 
@@ -27,7 +27,7 @@ Chrome 做的 task 觸發的 scavenge 比 machopo 還多，但都在計時區間
 
 - V8 在新生代用到 80% 時貼一個 `MinorGCJob` task，優先權 `kUserVisible`。Speedometer 的一個 test 是一個 animation frame 加一個 0 ms 的 timer；task 是在 frame 裡的 script 配置時貼的，比 timer 早。
 - Blink 把 `kUserVisible` 的 task 放進低優先權的 queue：frame 做完之後，到期的 timer 先跑，test 結束，之後才輪到 scavenge。
-- machopo 的 platform task 不帶優先權（rusty_v8 的 `PlatformImpl` 不傳，`bindings` 的 `platform_tasks` 和 renderer 的排程器也沒有這個概念；`base::sequence_manager` 取的是所有 queue 裡最早貼的）：scavenge 排在 timer 前面，落在 test 的計時裡。這個行為是 2026-11-24 把 V8 的 platform task 變成排程器的 task 時開始的。
+- machopo 的 platform task 原本不帶優先權（rusty_v8 的 `PlatformImpl` 不傳，`bindings` 的 `platform_tasks` 和 renderer 的排程器也沒有這個概念；`base::sequence_manager` 取的是所有 queue 裡最早貼的）：scavenge 排在 timer 前面，落在 test 的計時裡。這個行為是 2026-11-24 把 V8 的 platform task 變成排程器的 task 時開始的。
 
 這不只是 benchmark 怎麼算：一個到期的 timer、一則訊息、一個輸入事件，被一次不急的 GC 擋在後面 1 到 6 ms（NewsSite-Nuxt 每次約 5.8 ms），正是 V8 標優先權要避免的事。
 
@@ -42,9 +42,9 @@ Chrome 做的 task 觸發的 scavenge 比 machopo 還多，但都在計時區間
 - Blink 排程器的其他優先權（input 最高、compositor 隨 use case 調整、frame 的 throttling）和 idle task（`requestIdleCallback` 的 deadline）。
 - V8 的 worker thread 上的 job 的優先權（`PostJob`）：那是 platform 的 thread pool，已經照優先權。
 
-**預期的效果不大，而且還不確定**：把 `MinorGCJob` 整個關掉（`--no-minor-gc-task`）量兩輪，Speedometer 合計 947.4 → 940.5 ms（−0.7%，幾何平均 0.994），在一次量測的起伏之內。關掉和排到後面不一樣（關掉之後那些垃圾改由計時區間裡配置觸發的 scavenge 收，排到後面則是在區間之外收），所以這個修改的效果應該在它和「區間裡 task 觸發的 14.4 ms 全部移出去」之間：每個 iteration 7 到 14 ms，0.7% 到 1.5%。這個幅度是做之前就知道的（「已決定的事項」第 1 條）。做完之後量到的是 −20.4 ms、−2.2%（`progress.md` 的「Speedometer」），比估的多。
+**效果**：做之前估的是 0.7% 到 1.5%，可能量不出來。依據是把 `MinorGCJob` 整個關掉（`--no-minor-gc-task`）量兩輪，Speedometer 合計 947.4 → 940.5 ms（−0.7%，幾何平均 0.994），在一次量測的起伏之內；關掉和排到後面不一樣（關掉之後那些垃圾改由計時區間裡配置觸發的 scavenge 收，排到後面則是在區間之外收），所以估在它和「區間裡 task 觸發的 14.4 ms 全部移出去」之間（「已決定的事項」第 1 條是照這個幅度決定的）。做完之後量到的比估的多：和改之前輪流各 5 次，合計 −20.4 ms、−2.2%，計時區間裡 task 觸發的 scavenge 從每個 iteration 9.1 次變成 0 次（`progress.md` 的「Speedometer」）。
 
-要解決的 `docs/limitations.md` 裡的限制：無。那裡有一條已經不成立的（「JS 文件的 V8 platform task……只在有別的 task 叫醒 renderer 的 event loop 時才執行」：2026-11-24 起 platform 放進 task 時就叫醒 loop），做的時候一起刪掉。
+要解決的 `docs/limitations.md` 裡的限制：無。那裡原本有一條已經不成立的（「JS 文件的 V8 platform task……只在有別的 task 叫醒 renderer 的 event loop 時才執行」：2026-11-24 起 platform 放進 task 時就叫醒 loop），一起刪掉了。
 
 ## 設計概要
 
@@ -52,10 +52,10 @@ Chrome 做的 task 觸發的 scavenge 比 machopo 還多，但都在計時區間
 
 例子：一個 animation frame 的 callback 配置了很多物件，新生代用到 80%，V8 貼了一個 scavenge 的 task；同一個 callback 裡頁面也排了 `setTimeout(f, 0)`。
 
-- 現在：frame 做完 → scavenge（1 到 6 ms）→ `f`。
-- 之後：frame 做完 → `f` → 沒有別的到期的 task 了 → scavenge。
+- 原本：frame 做完 → scavenge（1 到 6 ms）→ `f`。
+- 現在：frame 做完 → `f` → 沒有別的到期的 task 了 → scavenge。
 
-如果 `f` 還沒到期（例如 `setTimeout(f, 10)`），thread 是閒的，scavenge 馬上跑，和現在一樣。如果 scavenge 還沒輪到之前新生代就滿了，V8 照樣在配置失敗時做，並取消那個 task。
+如果 `f` 還沒到期（例如 `setTimeout(f, 10)`），thread 是閒的，scavenge 馬上跑，和原本一樣。如果 scavenge 還沒輪到之前新生代就滿了，V8 照樣在配置失敗時做，並取消那個 task。
 
 對之後改這部分的人：`base::sequence_manager` 的 `Spec` 多一個「這個 queue 的優先權」；取下一個 task 時先看優先權高的 queue，同一級裡照舊取最早貼的。
 
@@ -70,7 +70,7 @@ upstream 的 `CustomPlatform::GetForegroundTaskRunner(isolate, priority)` 已經
 - `CustomTaskRunner` 記下它的 `v8::TaskPriority`。
 - Rust 這一側多一個 `v8::TaskPriority`（`BestEffort`、`UserVisible`、`UserBlocking`，照 V8 的值；C++ 用 `static_assert` 釘住）。不認得的值（V8 之後加的優先權）當成最急的：不會把東西錯排到後面。
 - `PlatformImpl` 加**一個**有預設實作的新 method（「已決定的事項」第 5 條）（收 task、優先權、延後的秒數、能不能巢狀），預設轉給現有的四個 `post_*`；C++ 的四個 `Post*Impl` 改呼叫它。新的 method 是 `post_prioritized_task(isolate, task, priority, nestable, delay_in_seconds: Option<f64>)`，C++ 經過一個新的 callback（`v8__Platform__CustomPlatform__BASE__PostPrioritizedTask`）呼叫它；upstream 原本的四個 callback 留著（C++ 不再呼叫）。upstream 的 trait 的四個 method 簽名不動，fork 的差異最小，沒有覆寫新 method 的使用者行為不變。
-- 照約定標上 `machopo:`、更新 fork 的 `README.machopo.md` 和 `third_party.toml`，先 push fork。
+- 照約定標上 `machopo:`、記在 fork 的 `README.machopo.md`；fork 的 commit 是 `aa4bd6e`，prebuilt 從 release `machopo-v152.2.0-35` 起有這段 C++。
 
 ### `bindings`
 
@@ -102,17 +102,18 @@ upstream 的 `CustomPlatform::GetForegroundTaskRunner(isolate, priority)` 已經
 - `bindings`：V8 真的用 `kUserVisible` 貼的 task 到了低的那一級（配置到新生代 80% 讓 `MinorGCJob` 貼出來，或 `FinalizationRegistry` 的 cleanup 對照一般的那一級），`pump_platform_tasks` 只取要的那一級。
 - `renderer`：main thread 和 worker 各一個測試，低優先權的 platform task 排在已經到期的 DOM task 之後。
 - rusty_v8 的 fork：它自己的 platform 測試加一條，新的 method 收到正確的優先權，預設實作轉給原本的四個。
-- 上面每一條跑 mutation test。
-- 隨機 GC 旗標的那個 job（`MACHOPO_V8_FLAGS`）照舊要過：GC 的時機變了，不能有東西依賴舊的時機。
-- **量測當驗收，到時候由使用者決定要不要量**：`bench.py speedometer --trace` 之後照 `details.md` 的方法數計時區間裡 task 觸發的 scavenge（預期從每個 iteration 9.1 次降到 Chrome 的 0 次）；`bench.py speedometer --against main` 看合計。
+- 上面每一條跑過 mutation test（35 條，`progress.md`）。
+- 隨機 GC 旗標的那個 job（`MACHOPO_V8_FLAGS`）照舊要過：GC 的時機變了，不能有東西依賴舊的時機。新的測試在 `test.py matrix` 的每一組旗標下各跑過；整套由 CI 跑。
+- **量測當驗收**（使用者要求之後量的）：`bench.py speedometer --trace` 之後照 `details.md` 的方法數計時區間裡 task 觸發的 scavenge（每個 iteration 9.1 次變成 0 次，和 Chrome 一樣）；`bench.py speedometer --against` 看合計（−2.2%）。
+- 從 V8 到 renderer 的 loop 的整條路沒有自動的測試（scavenge 從 script 觀察不到），靠 trace 確認過一次：`docs/test-gaps.md`。
 
 ### 分階段
 
-一段做完，不需要原型：fork、`bindings`、`dom_api`、`base`、`renderer` 一起改才看得到行為。
+一段做完，沒有做原型：fork、`bindings`、`dom_api`、`base`、`renderer` 一起改才看得到行為。
 
 ## 缺點
 
-- **收穫小**：Speedometer 上估 0.7% 到 1.6%，可能量不出來。
+- **收穫不大**：Speedometer 合計 −2.2%（做之前估 0.7% 到 1.6%）。
 - **工作是移走，不是省掉**：scavenge 照樣做，只是不擋在到期的 task 前面。
 - **嚴格的優先權會餓死**：一個一直有到期 task 的頁面（例如不斷 `postMessage` 給自己）上，低優先權的 task 輪不到；V8 的後盾是配置失敗時的 scavenge 和配置時推進的 marking，memory reducer 則不會跑。Blink 也是這樣。
 - **fork 多一處差異**，升級 rusty_v8 時要帶著。

@@ -1,12 +1,13 @@
 # RFC 0159 的進度：V8 低優先權的 foreground task 排在其他工作之後
 
-開始日期：2026-12-05
+開始日期：2026-12-05。
+完成日期：2026-12-05（Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain，fork 用它自己釘的 1.91.0）。
 
 ## 步驟
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1. 優先權從 rusty_v8 傳到 `base::sequence_manager`；main thread 和 worker 的低優先權 platform task 排在其他到期的 task 之後 | 做完，等審核（fork 是 `aa4bd6e`，release `machopo-v152.2.0-35`，見「做過的檢查」的「release」） | 2026-12-05 |
+| 1. 優先權從 rusty_v8 傳到 `base::sequence_manager`；main thread 和 worker 的低優先權 platform task 排在其他到期的 task 之後 | 完成（fork 是 `aa4bd6e`，release `machopo-v152.2.0-35`，見「做過的檢查」的「release」） | 2026-12-05 |
 
 ## 驗收
 
@@ -26,13 +27,11 @@
 
 ## 做過的檢查
 
-每一步一段：日期和平台；新的測試；mutation test（弄壞了什麼、哪個測試失敗、沒抓到的和原因）；視窗裡的手動確認；找到的 bug；不穩定的測試；跑過的檢查和測試數字。
-
-### 步驟 1（2026-12-05，Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain，fork 用它自己釘的 1.91.0）
+只有一步，都在 2026-12-05、上面寫的平台上做。
 
 **新的測試**：上面驗收表的每一列（fork 3 個、`base` 2 個、`bindings` 2 個、`dom_js` 1 個、`renderer` 2 個）。
 
-**mutation test**（`mutants-1.toml`、`mutants-2.toml`、`mutants-3.toml`，在 `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` 底下跑；35 條都抓到）：
+**mutation test**（`test.py mutate` 的三份 spec，在 `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` 底下跑；35 條都抓到。spec 在 RFC 完成時刪掉了，要看的話在 git 的歷史裡）：
 
 - `base`（3 條，`sequence_manager` 的測試）：不看優先權；低的先取；同一級裡不看 post 的順序。
 - `bindings`（6 條，`platform_tasks`）：`kUserVisible` 當成一般的；`kUserBlocking` 當成低的；task 都放進一般的那一級；抽的時候拿另一級的；叫醒時一律說一般的；設 waker 時不通知已經在等的低優先權 task。
@@ -68,6 +67,6 @@
 - **量測工具讀 trace 時把 slice 解得太早**（修了，`scripts/bench/common.py` 的 `perfetto_track_packets`）：先前記的「User Timing 的 mark 比做它的 slice 晚約 0.9 ms」不是瀏覽器的問題。Perfetto 把一個 sequence 的每個封包都寫成「離上一個封包多久」，只帶 track descriptor 的封包也是（`TrackEventInternal::NewTracePacket`）；讀取器只在有 track event 的封包才往前推時鐘，所以每個 descriptor 帶的那一段時間被丟掉，它之後的 slice 都早了那麼多。mark 用的是絕對時間，不受影響，看起來就像 mark 晚了。machopo 的 main thread 是 thread 的 descriptor 那一次（process 起來到第一個事件之後約 0.8 ms，同一次執行裡固定）；別的 thread 可以差到 28 ms；Chrome 的 main thread 每個新的 track 累積一點，一個 suite 到最後約 4 ms。修了之後 mark 落在做它的 slice 裡（離 slice 開頭的中位數 0.06 ms，在 `performance.now()` 的 100 µs 以內）。新的單元測試 `test_a_packet_without_an_event_moves_the_incremental_clock`（拿掉修正會失敗）；`speedometer_test.py`、`blink_perf_test.py`、`gc_bench_test.py`、`census_test.py` 通過。影響到的舊數字：`details.md` 的「實測」裡 Chrome 計時區間裡 task 觸發的 1.4 次其實是 0 次，machopo 的 9.6 次是 9.1 次（上面的表是重算過的）；`--trace` 的 `phases.md` 各階段的合計在兩次錄的起伏以內（改之後的 binary，舊讀取器和新讀取器各錄一次：script 492.6 和 496.6 ms，GC 13.2 和 13.0 ms）。`--sample` 的區間是照 mark 切的、樣本用自己的時鐘，不受影響。
 - **`scripts/bench/raster/raster_test.py` 有兩個測試失敗**（`test_a_page_scrolled_and_resized`、`test_a_renderer_in_a_process_of_its_own`），讀取器修正之前就失敗，沒有修：前一個在修正之前是某個數量是 0，修正之後走到 `raster_threads` 是 3、預期 2；後一個是 Browser 的 `SharedImage::StageTexture` 在 scroll 的階段是 0 次。這份 RFC 沒有動到 raster 和 Browser 的這些地方；有沒有在 `main` 上失敗沒有另外確認。
 
-**release**（2026-12-05）：fork 的 `aa4bd6e`（含 `src/machopo.rs`、`src/scope.rs` 的排版）打成 `machopo-v152.2.0-35`；`RUSTY_V8_MIRROR_TAG` 換過去，`third_party.toml` 的 `rev` 拿掉，`python3 scripts/ci.py third-party` 通過。不設 `RUSTY_V8_ARCHIVE`、對著下載的 Linux release 的 prebuilt：`cargo test -p base -p bindings -p dom_js -p renderer -p shell` 通過（1983 個通過、1 個 ignored），驗收表裡對著 `-34` 會失敗的那三個測試在裡面。換 tag 的時候 Linux release 的 job 編好了，另外四個（Linux debug、macOS 的 release 和 debug、Windows release）還在編，沒有等它們：在那幾個平台上要等檔案上傳了才抓得到。
+**release**（2026-12-05）：fork 的 `aa4bd6e`（含 `src/machopo.rs`、`src/scope.rs` 的排版）打成 `machopo-v152.2.0-35`；`RUSTY_V8_MIRROR_TAG` 換過去，`third_party.toml` 的 `rev` 拿掉，`python3 scripts/ci.py third-party` 通過。不設 `RUSTY_V8_ARCHIVE`、對著下載的 Linux release 的 prebuilt：`cargo test -p base -p bindings -p dom_js -p renderer -p shell` 通過（1983 個通過、1 個 ignored），驗收表裡對著 `-34` 會失敗的那三個測試在裡面。換 tag 的時候只有 Linux release 的 job 編好了，沒有等另外四個；收尾時 macOS release 也好了，Linux debug、macOS debug 和 Windows release 還在編：在那幾個平台上要等檔案上傳了才抓得到。
 
-**跑過的檢查**：`cargo test --workspace`（6118 個通過、1 個 ignored）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`，都通過；fork 的 `cargo test --features v8_enable_pointer_compression --lib platform:: --test test_custom_platform --test test_custom_platform_priority`（4 個）通過。
+**跑過的檢查**：實作做完時（連結本機編的 V8）和換到 `machopo-v152.2.0-35` 之後（對著下載的 prebuilt）各跑一次，結果一樣：`cargo test --workspace`（63 個 binary，6118 個通過、1 個 ignored）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`，都通過；fork 的 `cargo test --features v8_enable_pointer_compression --lib platform:: --test test_custom_platform --test test_custom_platform_priority`（4 個）通過。`test.py matrix` 和 `fuzz` 整套由 CI 跑（merge 之後手動開始一次 `gc.yml`）。
