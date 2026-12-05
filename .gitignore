@@ -1,4 +1,6 @@
 /target
+# A prototype kept with an RFC is a Cargo project of its own.
+rfcs/**/target/
 *.png
 !tests/**/*.png
 __pycache__/
