@@ -1,7 +1,7 @@
 # RFC 0156：Viz 平台視窗合成與系統真實 VSync
 
 - 開始日期：2026-12-04
-- 狀態：🚧 進行中（2026-12-04 完成第 1、2 段；2026-12-05 完成第 3 段 macOS，準備進入第 4 段 Linux）
+- 狀態：🚧 進行中（2026-12-04 完成第 1、2 段；2026-12-05 完成第 3 段 macOS 與第 4 段 Linux；四段都做完，還沒收尾和 merge）
 - 細節：`details.md`
 
 承接 [RFC 0155](../0155-smooth-resize/README.md) 的純管線底座，將 Viz 的呈現輸出與系統真實顯示器 VSync 原生接軌至 Windows（DirectComposition）、macOS（Core Animation）與 Linux（Wayland，X11 保留退路），並將阻塞式 GPU 呈現移出 `VizCompositorThread` 排程迴圈，徹底解決三平台連續 resize 時的畫面拉伸、邊緣黑閃、高刷新率（120Hz+）跟手度不足與 swapchain 重建反咬排程問題。
@@ -122,9 +122,14 @@
   - 透過 `SurfaceTargetUnsafe::CoreAnimationLayer` 交給 `wgpu`（`CompositeAlphaMode::Opaque`、`presentsWithTransaction = false`、預設 `PresentMode::Fifo`／`displaySyncEnabled = true`，實測若出現雙重 VSync 卡拍再對照 `Immediate`），並支援 Metal 原地 `about:gpucrash` 重建。
   - `VSyncSource` 採用 macOS 14+ **`CADisplayLink`**（由 `NSView::displayLinkWithTarget:selector:` 建立，依螢幕 `NSScreen::maximumFramesPerSecond` 配置 `preferredFrameRateRange` 協商 ProMotion／高刷更新率並自動追蹤跨螢幕移動），移交至獨立 `VizVSyncMac` 背景 `CFRunLoop`/`NSRunLoop` 執行緒（閒置 `setPaused(true)` 0% CPU、關窗 `invalidate()` + `CFRunLoopStop` 零死鎖）；每拍以 `targetTimestamp - timestamp`（退回 `duration`）更新 `BeginFrameArgs.interval_ms`，不支援（macOS 13 以下）或無顯示器環境自動退回 `SoftwareVSyncSource`。
 - **第 4 段 — Linux（Wayland 原生呈現與 `wl_surface.frame` + X11 退路）**：
-  - 偵測 `RawDisplayHandle::Wayland` 時啟用 Wayland 路徑；X11 或無 Wayland 時自動退回既有 `wgpu::Surface` + 軟體 60 Hz `VSyncSource`。
-  - `viz_platform::linux` 透過 `wl_display` / `wl_surface` 實作 **`wl_surface.frame` callback** 驅動的 `VSyncSource`（對齊 compositor 真實更新率，並於閒置時停止掛 callback）。
-  - 第 4 段開工前以實機原型比較：(a) 留在主 `wl_surface` 搭配 `wl_surface.frame` + `Outdated` 重試 + 修掉 `ForceRedraw`，vs (b) 在父 `wl_surface` 下建立 `wl_subsurface` + `wp_viewport` 隔離 `winit` 的 configure 拉伸，以及實測 `vkCreateSwapchainKHR` 耗時決定是否依 `2C` 評估 DMA-BUF BufferQueue。
+  - **都有或都沒有**：`viz_platform::linux::create_wayland_window` 在視窗是 Wayland 的、而且 compositor 有 `wl_compositor`、`wl_subcompositor`、`wp_viewporter`、`wp_single_pixel_buffer_manager_v1` 時，一起建立 presenter 和 `VSyncSource`（`wp_presentation` 可有可無）；X11（含 XWayland）或缺任何一個時回 `Err`、不在視窗上留下東西，`shell` 退回既有的 `SurfacePresenter`＋60 Hz `SoftwareVSyncSource`。兩者分開退的組合（子 surface 配計時器、主 surface 配 frame callback）不做：present mode 的選擇和 commit 的排序都假設兩者同在。
+  - **另開 event queue**：從 `raw-window-handle` 拿到的 `wl_display*` 以 `wayland_backend` 的 guest backend 包起來（不擁有、不關閉），自己的物件都掛在自己的 `wl_event_queue` 上，`winit` 的 queue 和它的物件不碰；主 `wl_surface` 借成 proxy，只用來當子 surface 的父、attach 底色、commit。
+  - **`WaylandSubsurfacePresenter`**（決定 4.1）：內容畫在主 surface 底下自己的 `wl_subsurface`（位置 0,0、desync、空的 input region），`wgpu` 的 Vulkan surface 建在它上面（`SurfaceTargetUnsafe::RawHandle`）。它有自己的 `wp_viewport`，每次 present 設成 source = buffer 與視窗大小的交集、destination = source ÷ compositor 的真實縮放（`viewport_extent`），也就是 buffer 的像素 1:1 貼在左上角：視窗先變大時內容不被拉伸，視窗先變小時內容不凸出視窗（子 surface 不被父 surface 裁切，要自己裁）。視窗現在多大由 `shell` 在 UI thread 一收到 `Resized`／`ScaleFactorChanged` 或設完大小就寫進 `WaylandWindowExtent`（presenter 每幀讀；縮放是 compositor 的，不是 `--scale`）。主 surface 只放一個 1×1 的主題底色 buffer（`wp_single_pixel_buffer_manager_v1`），由 `winit` 設在主 surface 上的 viewport 鋪滿視窗，補在內容還沒畫到的地方；換主題時換一個 buffer。
+  - **commit 的順序**：每次 present 在 `CrGpuMain` 上、持有 commit 鎖：設子 surface 的 viewport →（輪到時）要 presentation feedback → `queue.present`（Mesa attach 新 buffer 並 commit 子 surface）→ commit 主 surface（套用 `winit` 累積的 window geometry 和 viewport，以及換過的底色）→ flush。主 surface 在第一次 present 之前不 attach 也不 commit：compositor 可能還沒送第一個 `xdg_surface.configure`，那時 attach 是 protocol error。commit 鎖擋的是 VSync 執行緒的空 commit 夾在「設 viewport」和「attach 新 buffer」之間：新的 source 會被套到舊 buffer 上，超出 buffer 就是 protocol error，整條連線（每個視窗）被關掉。
+  - **`WaylandVSyncSource`**（決定 4.2）：獨立 `VizVSyncWayland` 執行緒在內容的子 surface 上要 `wl_surface.frame`，每個 callback 推一拍並立刻要下一個（沒有新畫面時就是不帶 buffer 的 commit）；`prepare_read`＋`poll`（Wayland socket 和一個 `eventfd`）＋`read`，`set_active` 和 `Drop` 寫 `eventfd` 喚醒它，閒置時不要 callback。狀態機是純的 `CallbackPacer`：要了 callback 100 ms 沒回來（視窗最小化、被完全遮住、還沒顯示，compositor 不送）改由計時器照最後的更新率送，callback 一回來就切回。更新率取 `wp_presentation` 回報的 refresh：VSync 執行緒啟動時和每 60 次要一次，presenter 也在第一次和每 60 次 present 時要一次（Mutter 會丟掉被同一拍的 present 蓋掉的那次 commit 的 feedback，實測連續畫的時候 VSync 執行緒自己要的都回 `discarded`）；沒有 `wp_presentation` 或還沒回報時量 callback 的間隔（`smooth_measured_interval`）。
+  - **present mode**（決定 4.3）：`PresentMode::Mailbox`。節拍已經是 frame callback，`Fifo` 會讓 present 再等一次；而且沒有 `wp_fifo_v1` 的 compositor 上 Mesa 的 `Fifo` 是自己等 frame callback，視窗最小化時 present 會卡住 `CrGpuMain`。
+  - **swapchain**：每次大小改變仍重建（`vkCreateSwapchainKHR`）。實測 300 個尺寸 ×5 組 p50 1.8 ms、p99 3.1–3.8 ms、最大 5.5 ms，從未回 `Outdated`，所以不做 DMA-BUF BufferQueue。
+  - **做不到的**：視窗的 `xdg_surface.configure` 仍由 `winit` 立刻 `ack_configure`，新的大小和對應的畫面不在同一個 commit；放大時 compositor 先把視窗變大，內容晚一拍左右補上，中間是底色（和 Windows、macOS 一樣的觀感，不是拉伸）。
 
 ### 測試
 
@@ -156,8 +161,8 @@
    - 實作 `viz_platform` macOS 後端（根 `CALayer` 主題底色 + 自有 `CAMetalLayer` 設 `kCAGravityTopLeft`／`contentsScale`、`CATransaction` 關隱式動畫、`CVDisplayLink`／`CADisplayLink`）；
    - macOS（Apple Silicon，120 Hz ProMotion）實機驗收無拉伸、高刷流暢度、`about:gpucrash` 與 `--window` 情境。
 4. **第 4 段（Linux Wayland 原生呈現與 `wl_surface.frame` + X11 退路）**：
-   - 先於 Linux Wayland 實機做小原型確認主 surface vs `wl_subsurface` + `wp_viewport` 與 `wl_surface.frame` 節拍；
-   - 實作 `viz_platform` Linux Wayland 後端與 X11 自動退路，於 Linux 實機驗收 `--window` 情境、分數縮放與拖拉流暢度，依 `2C` 評估是否需要後續 DMA-BUF BufferQueue。
+   - 先於 Linux Wayland 實機做小原型確認主 surface vs `wl_subsurface` + `wp_viewport` 與 `wl_surface.frame` 節拍（結果見決定 4.1–4.3）；
+   - 實作 `viz_platform` Linux Wayland 後端與 X11 自動退路，於 Linux 實機驗收 `--window` 情境、分數縮放與拖拉流暢度；實測 swapchain 重建夠快，不做 DMA-BUF BufferQueue（決定 4.4）。
 
 ## 缺點
 
@@ -261,17 +266,36 @@
     - 選什麼：`wgpu-hal` Metal backend 僅提供 `Fifo`（`displaySyncEnabled = true`）與 `Immediate`（`displaySyncEnabled = false`）；本段第一波保持 `presentsWithTransaction = false`（杜絕 `CrGpuMain` 背景執行緒 `waitUntilScheduled()` 與主執行緒 `CATransaction` 互鎖）與預設 `Fifo`（沿用 `select_present_mode`、`maximumDrawableCount = 3` 配合 `DisplayScheduler` `max_pending_swaps = 1`），並於實機 60 Hz 與 144 Hz 外接螢幕搭配 `MACHOPO_TRACE` 驗證。
     - 不選什麼：不在未實測前即為 Metal 特例改走 `PresentMode::Immediate`（`3.3B`，關閉 `displaySyncEnabled` 可能影響高刷／ProMotion 幀節奏均勻度）。
     - 理由：符合 Apple 對 `CAMetalLayer` 的官方預設建議、跨平台 `select_present_mode` 零分歧，且若實測發現相位卡拍僅須單行調整即可對照驗證。
+17. **決定 4.1：選 `4.1B`——內容放在自己的 desync `wl_subsurface`（自己的 `wp_viewport`），主 surface 只放 1×1 主題底色 buffer；缺必要協定時整個退回主 surface**（2026-12-05，使用者決定）。
+    - 選什麼：在 `winit` 的主 `wl_surface` 底下建自己的 `wl_subsurface`（位置 0,0、desync、空的 input region），`wgpu` 的 surface 建在它上面；自己的 `wp_viewport` 每幀把 buffer 1:1 貼在左上角並裁在視窗內；主 surface attach `wp_single_pixel_buffer_manager_v1` 的 1×1 主題底色 buffer，由 `winit` 的 viewport 鋪滿。需要 `wl_subcompositor`、`wp_viewporter`、`wp_single_pixel_buffer_manager_v1`，缺一個就退回 `SurfacePresenter`。
+    - 不選什麼：不留在主 surface（`4.1A`：只接 frame callback、靠第 1 段的 `Outdated` 重試和 `RedrawRequested` 閘門）。
+    - 理由：拉伸的來源是 `winit` 0.30.13 自己（讀它的原始碼確認）：只要有 `wp_viewporter` 就在主 surface 建 `wp_viewport`，視窗大小一變就 `set_destination(新的邏輯大小)`，於是主 surface 上舊尺寸的 buffer 被拉成新的大小，直到新尺寸的畫面 present。一個 surface 只能有一個 `wp_viewport`（第二個是 protocol error），留在主 surface 就改不了它；`4.1A` 只能縮短拉伸的時間，消不掉。子 surface 有自己的 viewport，不受它影響，主 surface 被拉伸的只剩一個純色像素。原型在 GNOME 51（Mutter）、RADV、分數縮放 1.3333 上兩種都跑過，sync／desync 與 `Fifo`／`Mailbox` 的組合都能跑。
+    - 子 surface 用 desync：sync 的子 surface 每次 commit 要等父 surface commit 才生效，而父 surface 的 commit 會把 `winit` 累積的狀態一起套用；VSync 執行緒只為了要下一個 frame callback 的空 commit 不該有這個副作用，也不該被它擋住。
+    - 對照 Chromium：內容預設畫在 root surface（`ui/ozone/platform/wayland`），拉伸靠它自己掌握的 `xdg_surface.ack_configure` latching 避免（等對應大小的 frame 才 ack）；overlay delegation（sync 子 surface＋viewport＋single-pixel 的 root）預設關閉，分數縮放時不開。machopo 掌握不到 `ack_configure`（在 `winit` 裡），所以用子 surface 換到「不拉伸」，換不到「大小和畫面同一個 commit」。
+18. **決定 4.2：選 `4.2A`——`wl_surface.frame` callback 當 VSync 的 tick，獨立執行緒，100 ms 沒來改用計時器**（2026-12-05，使用者決定）。
+    - 選什麼：`VizVSyncWayland` 執行緒在內容 surface 上要 frame callback，callback 即 tick；沒有新畫面時用不帶 buffer 的 commit 要下一個；閒置（`set_active(false)`）時不要。更新率取 `wp_presentation` 的 refresh，沒有時量 callback 的間隔。要了 100 ms 沒回來改用計時器照最後的更新率 tick，callback 回來切回。
+    - 不選什麼：不用計時器加 presentation feedback 校正相位（`4.2B`，Chromium 預設的 `DelayBasedBeginFrameSource`），也不在 UI thread 的 `winit` queue 上收 callback（事件會被 UI thread 的工作延後，而且 `winit` 不給 queue）。
+    - 理由：原型量到 frame callback 間隔 p50 16.6 ms、240 次沒漏，`wp_presentation` 回報 16,667,080 ns；空 commit 要的 callback Mutter 51 都會回（120 次 0 逾時，抖動 0.1–34 ms），所以不必為了節拍而每拍 attach buffer。callback 直接就是 compositor 要畫下一幀的時機，換螢幕、變動更新率（VRR）時不用自己追。
+    - 對照：Chromium 新的 `BeginFrameSourceWayland` 就是 frame callback 驅動，`kFrameCallbackRecoveryTimeout` 100 ms，預設還關著；它的註解說 Mutter 在沒 attach 新 buffer 時不回 callback，在 Mutter 51 上沒有重現，真遇到時 100 ms 的計時器接手。Firefox 的 `WaylandVsyncSource` 也用空 commit 的 frame callback 當 vsync，視窗隱藏時降到 1 Hz 的計時器。machopo 的計時器不降頻：看不到的視窗的 renderer 本來就由可見性節流，Viz 這一層不另外做。
+19. **決定 4.3：選 `4.3A`——有 frame callback 時 `PresentMode::Mailbox`，退回主 surface 與計時器時 `AutoVsync`**（2026-12-05，使用者決定）。
+    - 選什麼：`WaylandSubsurfacePresenter` 固定用 `Mailbox`（`select_present_mode` 的 `prefer_mailbox`）；退路的 `SurfacePresenter` 維持 `AutoVsync`。
+    - 不選什麼：不用 `Fifo`（`4.3B`）。
+    - 理由：節拍已經對齊 compositor，`Fifo` 會在 present 裡再等一次 frame callback（Mesa 在沒有 `wp_fifo_v1` 的 compositor 上是這樣做的，而且視窗最小化時無限等，會卡住 `CrGpuMain`）。原型上兩種 present 都 < 0.6 ms，最小化時也不卡（這台的 Mutter 有 `wp_fifo_manager_v1`），差別在沒有它的 compositor。
+20. **決定 4.4：第 4 段的其他做法**（2026-12-05，隨決定 4.1–4.3 一併說明，使用者未反對）。
+    - **presenter 和 VSync source 一起建立、一起退回**：兩者共用一條連線、一個內容 surface 和 commit 鎖，present mode 也照「節拍來自 frame callback」選；分開退的組合不做、不測。
+    - **不做 DMA-BUF BufferQueue**（`2C` 的 Linux 局部升級）：`vkCreateSwapchainKHR` 實測最大 5.5 ms（300 個尺寸 ×5 組，p50 1.8 ms、p99 3.1–3.8 ms），遠小於一幀，而且在 `CrGpuMain` 上、不擋排程。
+    - **X11／XWayland 不做原生路徑**：維持現有的 surface 和 60 Hz 計時器。X11 的不拉伸要 `_NET_WM_SYNC_REQUEST`，是視窗宿主（`winit`）的事。
+    - **視窗大小經 `WaylandWindowExtent` 告訴 presenter**：`viz_platform` 不依賴 `winit`，自己的 queue 也收不到主 surface 的 configure，所以由 `shell` 寫、presenter 讀（一把 `Mutex`，一幀讀一次）。不走 `DisplayMsg::Resize` 是因為那是內容的大小，經過排程、晚於視窗；裁切要的是視窗此刻的大小。
 
 ## 待決定
 
-各階段開始前再逐段確認，不在此預先鎖死（第 1–3 段項目均已確認，見「已決定的事項」）：
-
-1. **第 4 段（Linux Wayland 細節）**：實機原型比較主 `wl_surface` + `wl_surface.frame` vs 自有 `wl_subsurface` + `wp_viewport`（對分數縮放、透明視窗 compositor 與 `ASKED_SIZE_KEPT` 情境的影響），以及實測 `vkCreateSwapchainKHR` 耗時決定是否後續啟動 DMA-BUF BufferQueue。
+沒有了：四段的項目都已確認，見「已決定的事項」。
 
 ## 之後的可能
 
 - **Windows 超額 swapchain 與 `IDXGISwapChain2::SetSourceSize`（`2C` Windows 局部升級）**：日後若於 120/144/240 Hz 高刷實測或 `MACHOPO_TRACE` 量測出每次縮放呼叫 `wgpu::Surface::configure()`／`ResizeBuffers()` 仍造成明顯尖峰，可在 `viz_platform::windows` 內部以 `wgpu-hal` DX12 超額配置 `IDXGISwapChain3`（例如依 256/512 px 階梯進位，縮小時於閒置延遲回收）搭配 `IDXGISwapChain2::SetSourceSize` 與 DirectComposition `SetClip`，無須更動 `PlatformPresenter` 上層介面。
 
+- **Linux 的 DMA-BUF BufferQueue 與其他 compositor**：swapchain 重建在別的驅動或 compositor 上量到明顯尖峰時，再評估 `zwp_linux_dmabuf_v1` 自己管理 buffer；KDE（KWin）與 wlroots 系 compositor、高更新率螢幕有環境時補驗（`wp_fifo_v1`、`wp_commit_timing_v1` 可用時也可以拿來排 present 的時間）。
 - **多層 OS 合成樹與 `OverlayProcessor`（`3B` 延伸）**：在 `3A` 的原生層樹上拆出 Chrome 層、網頁內容層與覆蓋層（並處理圓角裁切、`over_surfaces` 與多層截圖讀回），讓拖曳慢網頁時工具列外框 100% 獨立更新。
 - **自有跨平台視窗宿主取代 `winit`**：只替換 `crates/shell/src/window.rs` 與按鍵型別，無縫沿用 `viz_platform`，藉此在 Linux Wayland 完整掌控 `xdg_surface.ack_configure` 延遲原子提交（對齊 Chromium `WaylandWindow` latching）。
 - **獨立 GPU process**：沿用 `4A` 已切分好的 `VizCompositorThread` 與 `CrGpuMain` 邊界移入獨立子行程，徹底隔離顯卡驅動 crash。

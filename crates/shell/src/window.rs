@@ -154,6 +154,10 @@ struct Running {
     forced_scale: Option<f64>,
     /// Gates OS `RedrawRequested` / `Occluded` events -> `ForceRedraw`.
     redraw_gate: RedrawGate,
+    /// Where a Wayland window's presenter hears how big the window is now
+    /// (`None` on X11, or where the content is on the window's own surface).
+    #[cfg(target_os = "linux")]
+    window_extent: Option<viz_platform::linux::WaylandWindowExtent>,
 }
 
 impl Running {
@@ -161,6 +165,19 @@ impl Running {
     fn scale(&self) -> f64 {
         self.forced_scale
             .unwrap_or_else(|| self.window.scale_factor())
+    }
+
+    /// Tells a Wayland window's presenter the window is `size` now, as soon
+    /// as the window is: it clips the frames drawn for a bigger one to that
+    /// until the browser's frame for the new size comes. The scale is the
+    /// one the compositor shows the window at, whatever `--scale` says.
+    fn window_is_now(&self, size: PhysicalSize<u32>) {
+        #[cfg(target_os = "linux")]
+        if let Some(extent) = &self.window_extent {
+            extent.set(size_of(size), self.window.scale_factor());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = size;
     }
 
     /// Brings the window's cursor, title and IME in line with the view.
@@ -381,7 +398,49 @@ impl App {
                 )
             }
         };
-        #[cfg(not(any(windows, target_os = "macos")))]
+        // On Wayland the content goes on a subsurface of the window's with
+        // the compositor's frame callbacks for VSync, both or neither: an
+        // X11 window, or a compositor without what that needs, presents on
+        // the window's own surface, ticked by a software timer.
+        #[cfg(target_os = "linux")]
+        let wayland = viz_platform::NativeWindowHandles::from_host(window.as_ref())
+            .map_err(|e| format!("NativeWindowHandles: {e}"))
+            .and_then(|handles| {
+                viz_platform::linux::create_wayland_window(
+                    handles,
+                    &instance,
+                    size,
+                    window.scale_factor(),
+                    scale,
+                    initial_backdrop,
+                    automation,
+                )
+            })
+            .map_err(|err| {
+                tracing::info!(
+                    %err,
+                    "no Wayland subsurface presenter; using the window's own surface and a 60 Hz software timer"
+                );
+            })
+            .ok();
+        #[cfg(target_os = "linux")]
+        let (vsync, wayland_presenter, window_extent): (
+            Box<dyn viz_platform::VSyncSource>,
+            Option<Box<dyn PlatformPresenter>>,
+            _,
+        ) = match wayland {
+            Some(wayland) => (
+                Box::new(wayland.vsync),
+                Some(Box::new(wayland.presenter)),
+                Some(wayland.extent),
+            ),
+            None => (
+                Box::new(viz_platform::SoftwareVSyncSource::default_60hz()),
+                None,
+                None,
+            ),
+        };
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let (vsync, is_hardware_vsync): (Box<dyn viz_platform::VSyncSource>, bool) = (
             Box::new(viz_platform::SoftwareVSyncSource::default_60hz()),
             false,
@@ -467,7 +526,12 @@ impl App {
                     make_fallback_presenter(&window, &instance, self.proxy.clone())?
                 }
             };
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        let presenter: Box<dyn PlatformPresenter> = match wayland_presenter {
+            Some(presenter) => presenter,
+            None => make_fallback_presenter(&window, &instance, self.proxy.clone())?,
+        };
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let presenter: Box<dyn PlatformPresenter> = {
             let _ = (initial_backdrop, is_hardware_vsync);
             make_fallback_presenter(&window, &instance, self.proxy.clone())?
@@ -543,6 +607,8 @@ impl App {
             pointer: PointF::new(0.0, 0.0),
             forced_scale: self.forced_scale,
             redraw_gate: RedrawGate::default(),
+            #[cfg(target_os = "linux")]
+            window_extent,
         };
         running.apply();
         Ok(running)
@@ -699,6 +765,7 @@ impl App {
                     // keeps while it is maximized or tiled, say.) macOS,
                     // Windows and X11 send the request to the system and
                     // answer `None`, and their `Resized` does this.
+                    running.window_is_now(applied);
                     running
                         .browser
                         .resize(size_of(applied), f32_from_f64(scale));
@@ -784,6 +851,7 @@ impl ApplicationHandler<ShellEvent> for App {
                 new_size = applied;
                 immediate = true;
             }
+            running.window_is_now(new_size);
             let resized_to = size_of(new_size);
             running.redraw_gate.on_resized(!resized_to.is_empty());
             if let Some(done) = self.resized.take() {
@@ -813,6 +881,10 @@ impl ApplicationHandler<ShellEvent> for App {
                 let viz = running.browser.viz();
                 let _ = viz.send(VizMsg::Display(DisplayMsg::ForceRedraw));
             }
+        }
+        if let WindowEvent::ScaleFactorChanged { .. } = event {
+            // The same pixels, shown at another scale.
+            running.window_is_now(running.window.inner_size());
         }
         let mut backdrop_color = None;
         let view = running.browser.view_mut();

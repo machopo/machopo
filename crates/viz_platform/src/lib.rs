@@ -6,7 +6,7 @@
 //! and this crate never depends on `winit`.
 
 #![cfg_attr(
-    any(windows, target_os = "macos"),
+    any(windows, target_os = "macos", target_os = "linux"),
     allow(
         unsafe_code,
         reason = "OS compositor and display VSync FFI isolated in platform modules (see soundness.md)"
@@ -37,6 +37,8 @@
     )
 )]
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod presenter;
@@ -54,5 +56,6 @@ pub use vsync::{
     DEFAULT_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL, MIN_VSYNC_INTERVAL, SoftwareVSyncSource,
     VSyncSource, VSyncTick, advance_interval, clamp_vsync_interval,
     refresh_interval_from_display_link_timestamps, refresh_interval_from_dwm_timing,
-    refresh_interval_from_hz, smooth_measured_interval,
+    refresh_interval_from_hz, refresh_interval_from_presentation_feedback,
+    smooth_measured_interval,
 };

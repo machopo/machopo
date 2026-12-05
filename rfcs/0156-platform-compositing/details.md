@@ -160,6 +160,12 @@ pub trait PlatformPresenter: Send + 'static {
     - **方案 L1**：沿用主 `wl_surface` 搭配 `wl_surface.frame` VSync、修掉 `RedrawRequested → ForceRedraw` 與 `Outdated` 原地重試；
     - **方案 L2**：在父 `wl_surface` 下建立自有 `wl_subsurface` + `wp_viewport` 承接 `wgpu` Vulkan surface（避開與 `winit` 父 surface 搶 commit），同時特別驗證半透明視窗 compositor（如 Hyprland）不出現舊幀殘影、分數縮放（133% / 150%）與 `ASKED_SIZE_KEPT` 真視窗情境全數通過。
   - 依 `2C`，若實測 `vkCreateSwapchainKHR` 耗時仍是主要瓶頸，再單獨評估 Vulkan `VK_EXT_external_memory_dma_buf` + `zwp_linux_dmabuf_v1` BufferQueue。
+- **原型的結果**（2026-12-05，Fedora 45、GNOME 51 Mutter、Radeon 890M RADV、Mesa 26.2.8、60 Hz、縮放 1.3333；選了 L2，理由見 `README.md` 的決定 4.1–4.4）：
+  - compositor 有的 globals：`wl_compositor` 6、`wl_subcompositor` 1、`wp_viewporter` 1、`wp_single_pixel_buffer_manager_v1` 1、`wp_presentation` 2、`wp_fractional_scale_manager_v1` 1、`wp_fifo_manager_v1` 1、`wp_commit_timing_manager_v1` 1、`zwp_linux_dmabuf_v1` 5；沒有 `zxdg_decoration_manager_v1`。
+  - `winit` 0.30.13 的 Wayland 後端（讀原始碼）：有 `wp_viewporter` 就在主 surface 建 `wp_viewport`，resize 時 `set_destination(視窗邏輯大小)`＋`set_window_geometry`（pending）；初始 commit 之後自己不再 commit 主 surface，靠 app 的 present；`ack_configure` 立刻回；`request_inner_size` 立刻套用。
+  - 從 `winit` 的 `wl_display` 另開 event queue 收 frame callback：間隔 p50 16.6 ms，240 次沒漏；`wp_presentation` 的 refresh 16,667,080 ns。空 commit 要 callback：120 次 0 逾時，抖動 0.1–34 ms；空 commit 的 presentation feedback 120 次回 50 次。
+  - `surface.configure`（`vkCreateSwapchainKHR`）300 個尺寸 ×5 組：p50 1.8 ms、p99 3.1–3.8 ms、最大 5.5 ms，沒有回過 `Outdated`。present 在 `Fifo` 和 `Mailbox` 都 < 0.6 ms，最小化時也不卡；最小化時 callback 停。
+  - Mesa 的 Vulkan WSI（讀原始碼）：沒有 `wp_fifo_v1` 時 `Fifo` 的 present 自己等 frame callback，沒有逾時；`Mailbox` 不等；resize 不回 out-of-date；對 app 給的 `wl_surface` 用 proxy wrapper 和自己的 queue。
 
 ---
 

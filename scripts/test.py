@@ -785,6 +785,11 @@ def run_slow_test(target: str, filters: list[str], env: dict[str, str] | None = 
 # window, which runs only with `MACHOPO_WINDOW_TESTS`.
 WINDOW_PIPE_TEST = "automation_pipe::the_real_window_is_driven_the_same"
 
+# The tests in crates/viz_platform/src/linux/tests.rs, one of which shows a
+# window of its own on the session's Wayland compositor and runs only with
+# `MACHOPO_WINDOW_TESTS` (they skip themselves without a compositor).
+WINDOW_PLATFORM_TESTS = "linux::tests::"
+
 
 def cmd_scenarios(args: argparse.Namespace) -> int:
     """The scenarios under `tests/scenarios/`, in a browser window without
@@ -799,7 +804,8 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
     --remote-debugging-pipe`, without `--headless`), one at a time, with
     the system's keyboard shortcuts, its screenshots and machopo's log in
     `target/automation-results/`; then the pipe's test that drives the
-    window. Needs a display and a GPU. Each tab's renderer is a process of
+    window and, on Linux, the platform layer's tests against the Wayland
+    compositor. Needs a display and a GPU. Each tab's renderer is a process of
     its own, machopo's default; with `--single-process` too, threads of
     machopo's (as for the wptrunner commands)."""
     if not args.window:
@@ -832,6 +838,24 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
         else:
             failures += 1
             print(f"FAIL pipe --window {took}\n{pipe.stdout}{pipe.stderr}")
+    # The platform layer under the window, against the compositor itself.
+    if sys.platform == "linux" and (not args.filter or any(f in "platform" for f in args.filter)):
+        start = time.monotonic()
+        platform = subprocess.run(
+            ["cargo", "test", "-p", "viz_platform", "--lib", WINDOW_PLATFORM_TESTS],
+            cwd=ROOT,
+            env={**os.environ, "MACHOPO_WINDOW_TESTS": "1"},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        took = f"({time.monotonic() - start:.0f}s)"
+        if platform.returncode == 0 and "test result: ok" in platform.stdout:
+            print(f"ok   platform --window {took}")
+        else:
+            failures += 1
+            print(f"FAIL platform --window {took}\n{platform.stdout}{platform.stderr}")
     return 1 if failures else 0
 
 
@@ -2022,7 +2046,7 @@ def main() -> int:
         action="store_true",
         help="run each in a real window of its own, one at a time, with the system's keyboard "
         "shortcuts (screenshots and logs in target/automation-results/), then the pipe's test with "
-        "the window; needs a display and a GPU",
+        "the window and on Linux the platform layer's; needs a display and a GPU",
     )
     single_process_argument(scenarios)
     scenarios.add_argument(
@@ -2030,7 +2054,8 @@ def main() -> int:
         nargs="*",
         metavar="FILTER",
         help="run only the scenarios whose file name contains one of these, and with --window the "
-        "pipe's test if one is in `pipe` (default: all of them)",
+        "pipe's test if one is in `pipe` and the platform layer's if one is in `platform` "
+        "(default: all of them)",
     )
 
     wpt = command("wpt", cmd_wpt, "WPT's testharness.js tests, reftests and crashtests (wptrunner)")

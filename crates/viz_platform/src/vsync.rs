@@ -116,6 +116,17 @@ pub fn refresh_interval_from_display_link_timestamps(
     valid_secs(duration_secs)
 }
 
+/// Computes the display refresh interval from a Wayland
+/// `wp_presentation_feedback.presented` event's `refresh` field (nanoseconds
+/// until the output's next refresh; zero when the compositor cannot tell).
+///
+/// Returns `None` outside `[MIN_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL]`.
+pub fn refresh_interval_from_presentation_feedback(refresh_ns: u32) -> Option<Duration> {
+    let candidate = Duration::from_nanos(u64::from(refresh_ns));
+    (candidate >= MIN_VSYNC_INTERVAL && candidate <= MAX_HARDWARE_VSYNC_INTERVAL)
+        .then_some(candidate)
+}
+
 /// Exponentially smooths a measured inter-tick duration (`(previous * 3 + sample) / 4`),
 /// ignoring out-of-range spikes (such as idle gaps or system sleep).
 pub fn smooth_measured_interval(previous: Duration, sample: Duration) -> Duration {
@@ -152,7 +163,7 @@ impl VSyncTick {
     clippy::arithmetic_side_effects,
     reason = "an instant near now plus a display refresh interval (<= 1s) stays within any monotonic clock's range"
 )]
-fn after(instant: Instant, by: Duration) -> Instant {
+pub(crate) fn after(instant: Instant, by: Duration) -> Instant {
     instant + by
 }
 
@@ -437,6 +448,35 @@ mod tests {
             smooth_measured_interval(Duration::from_secs(1), Duration::from_millis(200)),
             MAX_HARDWARE_VSYNC_INTERVAL
         );
+    }
+
+    #[test]
+    fn refresh_interval_from_presentation_feedback_takes_display_rates_only() {
+        assert_eq!(
+            refresh_interval_from_presentation_feedback(16_667_080),
+            Some(Duration::from_nanos(16_667_080))
+        );
+        assert_eq!(
+            refresh_interval_from_presentation_feedback(6_944_444),
+            Some(Duration::from_nanos(6_944_444))
+        );
+        // The bounds themselves are display rates (1000 Hz and 20 Hz).
+        assert_eq!(
+            refresh_interval_from_presentation_feedback(1_000_000),
+            Some(MIN_VSYNC_INTERVAL)
+        );
+        assert_eq!(
+            refresh_interval_from_presentation_feedback(50_000_000),
+            Some(MAX_HARDWARE_VSYNC_INTERVAL)
+        );
+        // Zero is "can't tell"; the rest no display's.
+        assert_eq!(refresh_interval_from_presentation_feedback(0), None);
+        assert_eq!(refresh_interval_from_presentation_feedback(999_999), None);
+        assert_eq!(
+            refresh_interval_from_presentation_feedback(50_000_001),
+            None
+        );
+        assert_eq!(refresh_interval_from_presentation_feedback(u32::MAX), None);
     }
 
     #[test]

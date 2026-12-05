@@ -5736,8 +5736,13 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "pollster",
  "raw-window-handle",
+ "rustix 1.1.5",
  "tracing",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "windows",
 ]

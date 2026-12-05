@@ -115,6 +115,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+# The Wayland subsurface presenter and frame-callback VSync in `viz_platform`
+# on Linux (all in the tree already, through `winit`). `client_system`: the
+# window host's `wl_display` and `wl_surface` come as libwayland pointers.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Core Animation presentation and CADisplayLink VSync in `viz_platform` on
 # macOS (all in the tree already, through `wgpu-hal`'s Metal backend and
 # `raw-window-metal`).

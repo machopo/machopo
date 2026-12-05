@@ -9,7 +9,7 @@
 | 第 1 段：跨平台底座與止血（`viz_platform` 骨架、`BeginFrameArgs.interval_ms`＋動態 deadline、`VizCompositorThread`/`CrGpuMain` 雙執行緒與 `DisplayScheduler`、修 `Outdated` 丟幀與 `RedrawRequested` 閘門） | 完成 | 2026-12-04 |
 | 第 2 段：Windows DirectComposition + Compositor Clock | 完成 | 2026-12-04 |
 | 第 3 段：macOS Core Animation + `CADisplayLink` | 完成 | 2026-12-05 |
-| 第 4 段：Linux Wayland 原生呈現與 `wl_surface.frame` + X11 退路 | 未開始 | |
+| 第 4 段：Linux Wayland 原生呈現與 `wl_surface.frame` + X11 退路 | 完成 | 2026-12-05 |
 
 ## 驗收
 
@@ -26,6 +26,9 @@
 | 慢速 GPU／WARP 背壓防發散與全工作區零退步 | `cargo test -p viz --lib`（142 passed，含 `should_issue_begin_frame` 與 `gpu_backpressure_throttles_begin_frame_until_swap_ack`）、`MACHOPO_GPU_ADAPTER=cpu` WARP 真視窗 `resize`／`gpu-crash`／`card-corners` 5/5 通過、`cargo test --workspace`（63 suites、5985 passed、0 failed、2 ignored）、`python scripts/test.py scenarios`（110 runs、0 failed）、`MACHOPO_WINDOW_TESTS=1 cargo test -p shell --test it automation_pipe::`（62 passed、0 failed） |
 | macOS Core Animation 層樹、KVO 幾何／縮放同步、反轉座標 `contentsGravity` 與主題底色 | `cargo test -p viz_platform --lib`（26 passed、0 failed，含 `MachopoMetalLayer` flipped/unflipped `contentsGravity`、KVO bounds／scale 即時同步、停用隱式動畫 `actions`、sRGB `CGColor` 主題底色同步、`Drop` 解除 KVO，以及 `RunLoopWakeHandle` 預觸發／背景喚醒測試）、`python3 scripts/test.py mutate rfcs/0156-platform-compositing/mutations-stage3.toml`（18 of 18 caught）與 `crates/viz_platform/soundness.md` 審查（I1–I6 與 8 筆 macOS `unsafe` 項目） |
 | macOS `CADisplayLink` 真實 VSync、背景 `VizVSyncMac` RunLoop、Seatbelt sandbox 與全工作區零退步 | `cargo test -p shell --test it renderer_sandbox`（12 passed、0 failed）、`cargo test --workspace`（63 suites、5994 passed、0 failed、1 ignored）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`python3 scripts/sanity.py` 全 7 項、`python3 scripts/test.py scenarios`（110 runs、0 failed）、`python3 scripts/test.py scenarios --window`（83 runs、0 failed + `pipe --window` 通過；83/83 `machopo.log` 皆確認啟用 `MacOSCoreAnimationPresenter` 與 `VizVSyncMac` 真實 `CADisplayLink` 回呼 `interval_ms=16.666`，零退回、零錯誤）與 `MACHOPO_WINDOW_TESTS=1 cargo test -p shell --test it automation_pipe::`（66 passed、0 failed） |
+| Linux Wayland 的 frame callback 節拍、100 ms 計時器接手、啟停與更新率 | `cargo test -p viz_platform --lib linux::vsync::`（`CallbackPacer` 的純狀態機與 `Control`）、`cargo test -p viz_platform --lib linux::tests::`（對 session 的 compositor：沒被顯示的 surface 由計時器接手且不早於 100 ms、閒置後停、`Drop` 結束 worker）與 `python3 scripts/test.py mutate rfcs/0156-platform-compositing/mutations-stage4.toml` |
+| Linux Wayland 的子 surface、viewport 的裁切與縮放、底色、device lost 重建，且不留 protocol error | `cargo test -p viz_platform --lib linux::wayland::`（`viewport_extent`、`single_pixel_channel`、`feedback_due`）、`MACHOPO_WINDOW_TESTS=1 cargo test -p viz_platform --lib linux::tests::`（自己當視窗宿主開一個視窗：compositor 送 frame callback、縮小／放大／視窗比畫面小／換縮放／換底色／重建 surface 各一幀，每一步後 `roundtrip` 確認沒有 protocol error；沒有畫面時 12 拍仍是 frame callback）、`crates/viz_platform/soundness.md` 審查（I1–I7 與 3 筆 Linux `unsafe` 項目） |
+| Linux 真視窗走 Wayland 路徑、X11 與 CPU adapter 的退路，全工作區零退步 | `python3 scripts/test.py scenarios --window`（83 runs、0 failed，`pipe --window` 與 `platform --window` 通過；83/83 `machopo.log` 皆為 `configured Wayland subsurface presenter`＋`present_mode=Mailbox`＋`Wayland frame callbacks drive VSync interval_ms=16.667`，零退回）、`MACHOPO_GPU_ADAPTER=cpu python3 scripts/test.py scenarios --window resize gpu-crash card-corners`（lavapipe，5/5）、`env -u WAYLAND_DISPLAY python3 scripts/test.py scenarios --window resize gpu-crash card-corners sidebar`（XWayland，8/8，log 為 `no Wayland subsurface presenter … not a Wayland window`）、`python3 scripts/test.py scenarios`（110 runs、0 failed）、`MACHOPO_WINDOW_TESTS=1 cargo test -p shell --test it automation_pipe::`（67 passed）、`cargo test -p shell --test it renderer_sandbox`（18 passed）、`cargo test --workspace`（63 suites、5997 passed、0 failed、1 ignored） |
 
 ## 做過的檢查
 
@@ -72,3 +75,31 @@
   - `MACHOPO_WINDOW_TESTS=1 cargo test -p shell --test it automation_pipe::`：66 passed、0 failed。
 - **macOS 實機連續拖拉手動驗收**（2026-12-05，macOS 26.7.3 arm64、Apple M4、2940×1912 2× Retina 60 Hz；`release` build 實測 `VizVSyncMac` `CADisplayLink` `interval_ms = 16.666` / `60.00 Hz`，中途視窗短暫遮擋正常切入 `occluded` 並恢復，關窗 exit 0）：
   - 逐幀分析 7.36 秒連續來回拖拉錄影（442 幀 @ 60 FPS）：全程 **0 幀拉伸**（頂部藍色橫幅 442/442 幀鎖死在 `y = 144 pt`、`height = 97 pt`，確認 `WinitView::isFlipped == true` 下 `kCAGravityBottomLeft` 與 `actions = NSNull` 生效）、**0 幀右側黑閃**；縮小 91 幀空隙中位數與最大值皆為 `0 pt`；放大 83 幀淺灰主題底色補邊空隙中位數 `24 pt`、p90 `56 pt`，即使在高達 10,000 pt/s（20,000 px/s，單拍 `+167 pt`）極速甩拉當下工具列空隙亦僅 `90 pt`（≤ 1 拍）＋跨行程網頁 ~1 拍白色 gutter。本機無 120 Hz ProMotion／144 Hz 外接螢幕硬體，高刷與跨螢幕切換體感已誠實登記於 `docs/test-gaps.md`（程式層 `CAFrameRateRange` 60–240 Hz、`targetTimestamp - timestamp`、`ProxyImpl` 動態 deadline 與 KVO `contentsScale` 皆已由單元與 mutation test 守住）。
+
+### 2026-12-05（第 4 段，Fedora 45 x86-64，GNOME 51 Mutter／Wayland，Radeon 890M RADV，Mesa 26.2.8，60 Hz、縮放 1.3333）
+
+- **開工前的原型**（不在 repo 裡；數字在 `details.md` 的 4.3）：主 surface 與子 surface 兩種都接上 `winit` 0.30.13 的視窗跑過，量了 frame callback 的間隔、空 commit 的 callback、`wp_presentation`、swapchain 重建和 present 的時間，據此定下決定 4.1–4.4。
+- **靜態檢查、依賴與格式**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）與 `python3 scripts/sanity.py` 全 7 項皆通過（`unsafe` 的白名單和 `viz_platform` 禁止依賴 `winit` 的檢查都不用改）。`Cargo.lock` 沒有新的外部 crate：`wayland-backend`、`wayland-client`、`wayland-protocols`、`rustix` 都已經是 `winit` 的依賴，只是 `viz_platform` 現在直接用（`wayland-backend` 開 `client_system`，`winit` 本來就開）；`pollster` 是測試用的。
+- **Mutation test**（`python3 scripts/test.py mutate rfcs/0156-platform-compositing/mutations-stage4.toml`）：**49 of 49**（48 caught、1 hung）（涵蓋 `refresh_interval_from_presentation_feedback`、`CallbackPacer` 的啟停／callback／計時器／watchdog／feedback 的週期／量測、`Control` 的更新率、`WaylandVSyncSource` 的喚醒與停機、worker 送 tick 與等待的期限、`viewport_extent` 的裁切／縮放／下限、`single_pixel_channel`、`feedback_due`、`WaylandWindowExtent`、拒絕非 Wayland 的 handle，以及 presenter 對 compositor 的行為：commit 主 surface、底色、重建 surface、新的大小、要 frame callback 與空 commit）。「worker 在 source 被丟掉後不結束」是以逾時（hung）抓到的。
+  - 第一輪 50 個裡 5 個沒抓到，都處理了：
+    1. **啟用時不喚醒 worker**：測試一建好就 `set_active(true)`，worker 還沒進到第一次等待，自己就看到了。測試改成先等 300 ms（worker 已在 `poll` 裡）再啟用。
+    2. **要 frame callback 的 commit 沒送**：最後一次 present 的 commit 已經帶著一個 callback 的要求，測試只等一拍就過了。改成沒有畫面時連續 12 拍之後仍必須是 frame callback（順便把「空 commit 會得到 callback」這個假設放進測試）。
+    3. **共用更新率寫入時不夾緊**：等價，讀的時候也夾。拿掉寫入的那一次，mutant 換成「讀的時候不夾」。
+    4. **viewport 的 source 用要求的大小而不是 buffer 的**：等價（重新 configure 之後兩者相同），mutant 寫得不好。換成「不讀視窗現在的大小」，並把 buffer→viewport 這一步抽成 `viewport_for` 讓測試直接看。
+    5. **viewport 在 present 之後才設**：抓不到，也補不了：照協定這會讓 source 超出較小的新 buffer（protocol error），但實測 Mutter 51 不報錯（`WAYLAND_DEBUG` 確認 400×300 的 buffer 帶著 800×600 的 source 被接受）。從清單拿掉，記進 `docs/test-gaps.md`，順序靠 `crates/viz_platform/soundness.md` 的 I7 審查。
+- **實作中用 `WAYLAND_DEBUG` 對照協定發現並修正的事**：
+  - 原型在視窗一建好就對主 surface attach 底色並 commit；照 xdg-shell，第一個 `configure` 之前 attach buffer 是 `unconfigured_buffer`（Mutter 沒報）。實作改成第一次 present 才 attach。
+  - VSync 執行緒隨 frame callback 要的 presentation feedback，在連續畫的時候全部回 `discarded`（那次空 commit 被同一拍的 present 蓋掉）。改成 presenter 也隨第一次和每 60 次 present 要一次。
+  - 關閉時 libwayland 沒有印「queue destroyed while proxies still attached」，83 份 log 都沒有。
+- **真視窗與退路**：
+  - `python3 scripts/test.py scenarios --window`：83 runs、0 failed，`ok pipe --window`、`ok platform --window`；83 份 `machopo.log` 全部走 Wayland 子 surface（`present_mode=Mailbox`）且收到 frame callback（`interval_ms=16.667`），沒有非預期的錯誤或退回。看過 `resize/narrow.png`、`gpu-crash/recovered.png`：畫面正常。**截圖是從 swapchain 讀回的，看不出 compositor 實際顯示的樣子**（`docs/test-gaps.md`）。
+  - `MACHOPO_GPU_ADAPTER=cpu`（lavapipe）：`resize`、`gpu-crash`、`card-corners` 等 5/5 通過，同樣走 Wayland 路徑。
+  - XWayland（`env -u WAYLAND_DISPLAY`）：`resize`、`gpu-crash`、`card-corners`、`sidebar*` 8/8 通過，log 顯示退回視窗自己的 surface 和 60 Hz 計時器。
+  - `linux::tests` 的三個（含開視窗的）連跑 25 次都通過。
+- **實機連續拖拉的錄影**（2026-12-05，使用者以 GNOME 的螢幕錄影錄下拖拉右邊緣，9.5 秒、224 幀、1000×830 的區域，視窗寬度在 609–996 px 之間來回，相鄰兩幀最多差 191 px；`ffmpeg` 拆成原始畫面逐幀量像素）：
+  - **拉伸**：224/224 幀裡橫幅的上下緣（y 150–233）、它左邊框的寬度（20 px）和標題字「machopo」的左右緣（x 78–261）完全沒變，0 幀拉伸。
+  - **縮小**（52 幀）：內容沒有任何一幀超出視窗右緣；工具列的右端對齊視窗邊緣（2 幀是為較大視窗畫的工具列被裁掉 5 px，裁切有作用）。
+  - **放大**（68 幀量得到的）：工具列（Browser 自己的 UI）63 幀貼齊視窗邊緣（±2 px），5 幀落後 3–12 px，露出的是底色；跨 process 的網頁內容再晚一拍左右，橫幅右緣落後的中位數 7 px、p90 35 px、最大 79 px（那一幀視窗一次放大了 157 px），空隙是白色，沒有黑色或殘影。
+  - **靜止**（85 幀）：空隙 0。
+  - 錄影本身每 33–50 ms 才有一幀（GNOME 的錄影器），看不出 60 Hz 的節拍順不順；視窗超出錄影區域的幾幀沒有量。
+- **使用者實機確認**（2026-12-05）：拖拉的觀感可以接受，最小化再還原後畫面照常更新。這台只有 60 Hz 的螢幕和 GNOME；KDE、wlroots 系 compositor 與高更新率沒有環境（`docs/test-gaps.md`）。
