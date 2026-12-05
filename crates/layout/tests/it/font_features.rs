@@ -155,7 +155,7 @@ fn synthesis() {
     );
     let synthesized: Vec<(bool, bool)> = runs
         .iter()
-        .map(|run| (run.embolden, run.skew != 0.0))
+        .map(|run| (run.embolden(), run.skew() != 0.0))
         .collect();
     assert_eq!(synthesized, [(true, true), (false, false), (false, true)]);
 }
@@ -207,7 +207,7 @@ fn stretch_picks_the_width() {
         ),
         &fonts,
     );
-    let ids: Vec<u64> = runs.iter().map(|run| run.font.id).collect();
+    let ids: Vec<u64> = runs.iter().map(|run| run.font().id).collect();
     assert_ne!(ids[0], ids[1]);
     assert_ne!(ids[0], ids[2]);
     assert_ne!(ids[1], ids[2]);
@@ -218,7 +218,7 @@ fn stretch_picks_the_width() {
         ),
         &fonts,
     );
-    assert_ne!(spans[1].font.id, spans[0].font.id);
+    assert_ne!(spans[1].font().id, spans[0].font().id);
 }
 
 /// A variable font's axes, as the glyphs are drawn at: `wght` for the
@@ -242,7 +242,7 @@ fn a_variable_fonts_axes() {
         &["RobotoExtremo-VF.subset.ttf"],
     );
     let axis = |run: &TextFragment, tag: &[u8; 4]| {
-        run.variations
+        run.variations()
             .iter()
             .find(|v| &v.tag == tag)
             .map(|v| v.value)
@@ -252,7 +252,7 @@ fn a_variable_fonts_axes() {
     assert_eq!(axis(&runs[2], b"wght"), Some(300.0), "the settings win");
     assert_eq!(axis(&runs[3], b"opsz"), None);
     assert_eq!(axis(&runs[4], b"opsz"), Some(40.0));
-    assert!(runs[5].variations.is_empty(), "no axes");
+    assert!(runs[5].variations().is_empty(), "no axes");
     // Off: no `opsz`, where the weight gives the run axes.
     assert_eq!(axis(&runs[6], b"wght"), Some(700.0));
     assert_eq!(axis(&runs[6], b"opsz"), None);

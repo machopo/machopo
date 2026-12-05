@@ -615,7 +615,7 @@ fn bold_is_synthesized_on_a_lighter_face() {
         fragment
             .lines
             .iter()
-            .flat_map(|l| l.runs.iter().map(|r| r.embolden))
+            .flat_map(|l| l.runs.iter().map(|r| r.embolden()))
             .chain(fragment.children.iter().flat_map(|c| embolden(&c.fragment)))
             .collect()
     }
@@ -755,13 +755,13 @@ fn ends(html: &str) -> Vec<Option<(String, f32, f32)>> {
     fn walk(fragment: &BoxFragment, out: &mut Vec<Option<(String, f32, f32)>>) {
         for line in &fragment.lines {
             out.push(line.end.as_ref().map(|end| {
-                let kind = match end.kind() {
+                let kind = match end.kind(&line.runs) {
                     LineEndKind::Wrap { offset, .. } => format!("wrap {offset}"),
                     LineEndKind::End { offset, .. } => format!("end {offset}"),
                     LineEndKind::Newline { offset, .. } => format!("newline {offset}"),
                     LineEndKind::Break(_) => "break".to_string(),
                 };
-                (kind, end.x(), end.width)
+                (kind, end.x(&line.runs), end.width)
             }));
         }
         for child in &fragment.children {

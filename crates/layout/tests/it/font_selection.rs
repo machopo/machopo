@@ -17,7 +17,7 @@ fn runs(html: &str) -> Vec<(u64, f32, f32)> {
     fn collect(fragment: &BoxFragment, out: &mut Vec<(u64, f32, f32)>) {
         for line in &fragment.lines {
             for run in &line.runs {
-                out.push((run.font.id, run.skew, run.advance));
+                out.push((run.font().id, run.skew(), run.advance));
             }
         }
         for child in &fragment.children {
@@ -161,7 +161,7 @@ fn adding_fonts_looks_the_family_names_up_again() {
         let mut out = Vec::new();
         fn collect(fragment: &BoxFragment, out: &mut Vec<(u64, f32)>) {
             for line in &fragment.lines {
-                out.extend(line.runs.iter().map(|run| (run.font.id, run.advance)));
+                out.extend(line.runs.iter().map(|run| (run.font().id, run.advance)));
             }
             for child in &fragment.children {
                 collect(&child.fragment, out);

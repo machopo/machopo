@@ -590,14 +590,14 @@ impl Search<'_> {
                 let Some((node, _)) = &run.source else {
                     continue;
                 };
-                if run.style.rare.overflow_anchor == computed_style::OverflowAnchor::None {
+                if run.style().rare.overflow_anchor == computed_style::OverflowAnchor::None {
                     continue;
                 }
                 let rect = contents.map_rect(RectF::new(
                     run.x + offset.x,
-                    run.baseline - run.ascent + offset.y,
+                    run.baseline - run.ascent() + offset.y,
                     run.advance,
-                    run.ascent + run.descent,
+                    run.ascent() + run.descent(),
                 ));
                 match texts.iter_mut().find(|(n, _)| n == node) {
                     Some((_, union)) => *union = crate::geometry::bounding_rect(&[*union, rect]),

@@ -457,9 +457,9 @@ impl TextRects {
             let (left, right) = run.x_range(start, end);
             let rect = RectF::new(
                 left + offset.x,
-                run.baseline - run.ascent + offset.y,
+                run.baseline - run.ascent() + offset.y,
                 right - left,
-                run.ascent + run.descent,
+                run.ascent() + run.descent(),
             );
             let rect = contents.map_rect(rect);
             if !holds {

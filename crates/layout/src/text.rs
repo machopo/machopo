@@ -16,6 +16,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
+use rustc_hash::FxHashMap;
+
 use computed_style::{
     ComputedStyle, Display, FontDescription, Hyphens, LengthPercentage, LengthPercentageOrAuto,
     LineHeight, OverflowWrap, Position, PseudoId, Sides, TextAlign, TextTransform, UnicodeBidi,
@@ -33,7 +35,7 @@ use text::{
 
 use crate::font_features::{to_text_families, to_text_style};
 use crate::fragment::{
-    AtomicInline, InlineBoxFragment, LineEnd, LineEndAt, LineFragment, ShapedSpan, TextCluster,
+    AtomicInline, InlineBoxFragment, LineEnd, LineEndAt, LineFragment, SharedTextRun, TextCluster,
     TextEnd, TextFragment, TextGlyphs,
 };
 use crate::inline::{
@@ -328,6 +330,58 @@ impl SpanFonts {
     }
 }
 
+impl SharedTextRun {
+    /// What the fragments of run `run_index` of `shaped` in `style` share:
+    /// the run's font as it is drawn in that style, and its metrics.
+    pub(crate) fn new(
+        shaped: &Arc<ShapedText>,
+        run_index: usize,
+        metrics: ScaledMetrics,
+        text: Option<Arc<TextSource>>,
+        style: &Arc<ComputedStyle>,
+    ) -> Self {
+        let run = &shaped.runs[run_index];
+        let font = &shaped.fonts[run.font_index];
+        let (underline_offset, underline_size, strikethrough_offset, strikethrough_size) =
+            decoration_metrics(metrics, run.font_size);
+        Self {
+            shaped: Arc::clone(shaped),
+            text,
+            font: font.to_gfx_font(),
+            font_size: run.font_size,
+            embolden: crate::font_features::embolden(
+                &style.font,
+                font.synthesis.embolden()
+                    || ::text::needs_synthetic_bold(
+                        style.font.weight,
+                        font.blob.data(),
+                        font.index,
+                    ),
+            ),
+            skew: crate::font_features::skew(&style.font, font.synthesis.skew()),
+            variations: crate::font_features::run_variations(run),
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+            underline_offset,
+            underline_size,
+            strikethrough_offset,
+            strikethrough_size,
+            style: Arc::clone(style),
+            space_advance: OnceLock::new(),
+        }
+    }
+
+    /// A space's advance in its font: the width of the box a selection
+    /// over a line's end draws. Read from the font once for the lines that
+    /// end in the run.
+    fn space_advance(&self, read: &mut usize) -> f32 {
+        *self.space_advance.get_or_init(|| {
+            *read = read.saturating_add(1);
+            space_advance(&self.font, self.font_size)
+        })
+    }
+}
+
 /// Decoration metrics from `metrics`, falling back to HarfBuzz's defaults
 /// (`font_size / 18` thickness, `ascent / 2` strikethrough) when the font
 /// omits them.
@@ -482,11 +536,10 @@ fn substitute_fragment(
     };
     let shaped = shape_single(cx, text, style);
     let mut glyphs = Vec::new();
-    let mut fragment = TextFragment {
-        node: None,
-        pseudo: None,
-        source: None,
-        glyphs: TextGlyphs::Owned(Arc::default()),
+    // In its first run's font.
+    let mut shared = SharedTextRun {
+        shaped: Arc::clone(&shaped),
+        text: None,
         font: FontData {
             bytes: Arc::new(::text::Blob::new(Arc::new([]))),
             index: 0,
@@ -496,13 +549,6 @@ fn substitute_fragment(
         embolden: false,
         skew: 0.0,
         variations: Arc::new([]),
-        x: 0.0,
-        advance: 0.0,
-        hidden_from: None,
-        hidden_before: 0,
-        visible_start: 0.0,
-        visible_advance: 0.0,
-        baseline: 0.0,
         ascent: 0.0,
         descent: 0.0,
         underline_offset: 0.0,
@@ -510,32 +556,13 @@ fn substitute_fragment(
         strikethrough_offset: 0.0,
         strikethrough_size: 0.0,
         style: style.clone(),
+        space_advance: OnceLock::new(),
     };
     let mut cursor_x = 0.0_f32;
     for (run_index, run) in shaped.runs.iter().enumerate() {
-        let font = &shaped.fonts[run.font_index];
         let run_metrics = shaped.run_metrics_kept(&mut cx.fonts, run_index);
         if glyphs.is_empty() {
-            let (ul_off, ul_size, st_off, st_size) = decoration_metrics(run_metrics, run.font_size);
-            fragment.font = font.to_gfx_font();
-            fragment.font_size = run.font_size;
-            fragment.embolden = crate::font_features::embolden(
-                &style.font,
-                font.synthesis.embolden()
-                    || ::text::needs_synthetic_bold(
-                        style.font.weight,
-                        font.blob.data(),
-                        font.index,
-                    ),
-            );
-            fragment.skew = crate::font_features::skew(&style.font, font.synthesis.skew());
-            fragment.variations = crate::font_features::run_variations(run);
-            fragment.ascent = run_metrics.ascent;
-            fragment.descent = run_metrics.descent;
-            fragment.underline_offset = ul_off;
-            fragment.underline_size = ul_size;
-            fragment.strikethrough_offset = st_off;
-            fragment.strikethrough_size = st_size;
+            shared = SharedTextRun::new(&shaped, run_index, run_metrics, None, style);
         }
         let span = ::text::GlyphSpan {
             run_index,
@@ -553,11 +580,22 @@ fn substitute_fragment(
             x += g.advance;
         });
         cursor_x += span.advance(&shaped);
-        fragment.advance = cursor_x;
     }
-    fragment.glyphs = TextGlyphs::Owned(glyphs.into());
-    fragment.visible_advance = fragment.advance;
-    fragment
+    TextFragment {
+        node: None,
+        pseudo: None,
+        source: None,
+        run: Arc::new(shared),
+        glyphs: TextGlyphs::Owned(glyphs.into()),
+        clusters: OnceLock::new(),
+        x: 0.0,
+        advance: cursor_x,
+        hidden_from: None,
+        hidden_before: 0,
+        visible_start: 0.0,
+        visible_advance: cursor_x,
+        baseline: 0.0,
+    }
 }
 
 /// A line's in-flow child, for `text-overflow`: a run or an atomic inline,
@@ -724,6 +762,10 @@ fn truncate_line(
 pub(crate) struct TextPlaced {
     pub(crate) clusters: usize,
     pub(crate) glyphs: usize,
+    /// What the fragments of a shaped run in a style share, made, and
+    /// fonts read for a space's advance.
+    pub(crate) runs_made: usize,
+    pub(crate) space_advances_read: usize,
 }
 
 /// Inline content in DOM order, before white space processing (Blink's
@@ -984,12 +1026,27 @@ pub(crate) struct InlineContent {
     /// baseline 0: for each run with a soft hyphen whose `hyphens` isn't
     /// `none`; empty without any.
     hyphens: Vec<Option<TextFragment>>,
+    /// What the fragments of each shaped run in each style (its brush)
+    /// share, made as the first of them is and kept for the lines after
+    /// it and the layouts after this one: a paragraph broken into lines
+    /// again makes none.
+    shared_runs: SharedRuns,
     /// Whether `text-overflow` truncates the lines that overflow.
     truncates: bool,
     /// The line a line clamp ends with an ellipsis: the lines after it are
     /// hidden, laid out but not painted or hit (Blink's line clamp's
     /// `IsHiddenForPaint`). Set by the clamp container's layout.
     clamp: Option<usize>,
+}
+
+/// What the fragments of each shaped run in each style share, by the
+/// run's index and the brush, and how many were made and how many fonts
+/// read for a space's advance since they were last taken.
+#[derive(Default)]
+struct SharedRuns {
+    runs: FxHashMap<(usize, u32), Arc<SharedTextRun>>,
+    made: usize,
+    space_advances_read: usize,
 }
 
 struct InlineElement {
@@ -1558,6 +1615,7 @@ impl InlineContent {
             content_widths: None,
             ellipsis,
             hyphens,
+            shared_runs: SharedRuns::default(),
             truncates,
             clamp: None,
         })
@@ -2311,7 +2369,29 @@ impl InlineContent {
     /// The lines as broken last, offset by `origin` (the content box's
     /// position in the fragment), where each atomic inline's margin box is,
     /// in order, and the text's clusters and glyphs placed meanwhile.
-    pub(crate) fn fragments(&self, origin: PointF) -> (Vec<LineFragment>, Vec<PointF>, TextPlaced) {
+    pub(crate) fn fragments(
+        &mut self,
+        origin: PointF,
+    ) -> (Vec<LineFragment>, Vec<PointF>, TextPlaced) {
+        let mut shared = std::mem::take(&mut self.shared_runs);
+        let (lines, placed, mut text) = self.fragments_sharing(origin, &mut shared);
+        text.runs_made = std::mem::take(&mut shared.made);
+        text.space_advances_read = std::mem::take(&mut shared.space_advances_read);
+        self.shared_runs = shared;
+        (lines, placed, text)
+    }
+
+    /// Where its atomic inlines are, from `origin`: [`Self::fragments`]'s,
+    /// for a caller that makes no fragments of them.
+    pub(crate) fn atomics_placed(&self, origin: PointF) -> Vec<PointF> {
+        self.fragments_sharing(origin, &mut SharedRuns::default()).1
+    }
+
+    fn fragments_sharing(
+        &self,
+        origin: PointF,
+        shared: &mut SharedRuns,
+    ) -> (Vec<LineFragment>, Vec<PointF>, TextPlaced) {
         let mut lines = Vec::new();
         let mut text = TextPlaced::default();
         let mut placed = vec![origin; self.atomics.len()];
@@ -2386,6 +2466,7 @@ impl InlineContent {
                             glyph_run,
                             PointF::new(origin.x + dx, origin.y),
                             content_end + dx,
+                            shared,
                         );
                         for &element in within {
                             let at = line_box(&mut boxes, element, runs.len());
@@ -2482,7 +2563,10 @@ impl InlineContent {
                 let (style, owner) = self.styles[brush as usize].clone();
                 fragment.node = owner.map(|owner| owner.node);
                 fragment.pseudo = owner.and_then(|owner| owner.pseudo);
-                fragment.style = style;
+                fragment.run = Arc::new(SharedTextRun {
+                    style,
+                    ..SharedTextRun::clone(&fragment.run)
+                });
                 fragment.translate(at);
                 fragment.translate(by);
                 children.push((
@@ -2582,7 +2666,7 @@ impl InlineContent {
                 reason = "index < self.layout.line_count()"
             )]
             let last = index + 1 == self.layout.line_count();
-            let end = self.line_end(line, &runs, &children, origin, last);
+            let end = self.line_end(line, &runs, &children, origin, last, shared);
             for run in runs.iter().filter(|run| run.clusters_made()) {
                 text.clusters = text.clusters.saturating_add(run.clusters().len());
             }
@@ -2616,6 +2700,7 @@ impl InlineContent {
         children: &[(LineChild, f32, f32)],
         origin: PointF,
         last: bool,
+        shared: &mut SharedRuns,
     ) -> Option<LineEnd> {
         let explicit = line.break_reason == BreakReason::Explicit;
         let text_end = line.text_range.end;
@@ -2639,20 +2724,17 @@ impl InlineContent {
         if let Some(&(_, _, br)) = br {
             // The newline's run has no glyphs, but its font: the `<br>`'s.
             let (run_index, brush) = line.break_run?;
-            let shaped = self.layout.shaped_text();
-            let run = shaped.runs.get(run_index)?;
-            let (style, _) = self.styles[brush as usize].clone();
-            let font = shaped.fonts[run.font_index].to_gfx_font();
-            let metrics = self.layout.run_metrics(run_index);
+            self.layout.shaped_text().runs.get(run_index)?;
+            let run = self.shared_run(run_index, brush, shared);
             let x = atomic_end
                 .or(text.map(|text| runs[text].x + runs[text].advance))
                 .unwrap_or(origin.x + line.metrics.inline_min_coord + line.metrics.offset);
             return Some(LineEnd {
-                width: space_advance(&font, run.font_size),
+                width: run.space_advance(&mut shared.space_advances_read),
                 baseline: origin.y + line.metrics.baseline,
-                ascent: metrics.ascent,
-                descent: metrics.descent,
-                style,
+                ascent: run.ascent,
+                descent: run.descent,
+                style: run.style.clone(),
                 node: None,
                 at: LineEndAt::Break { br, x },
             });
@@ -2660,13 +2742,14 @@ impl InlineContent {
         if atomic_end.is_some() && !explicit {
             return None;
         }
-        let fragment = &runs[text?];
+        let run = text?;
+        let fragment = &runs[run];
         let (text, source) = fragment.source.as_ref()?;
-        // Where in the text is worked out from its clusters when asked: a
-        // run with a part of a text node's data has some.
+        // Where in the text is worked out from the run's clusters when
+        // asked: a run with a part of a text node's data has some.
         let text = TextEnd {
             node: *text,
-            glyphs: fragment.glyphs.clone(),
+            run,
             x: fragment.x,
             end: fragment.x + fragment.advance,
             start: source.start,
@@ -2679,11 +2762,11 @@ impl InlineContent {
             LineEndAt::Wrap(text)
         };
         Some(LineEnd {
-            width: space_advance(&fragment.font, fragment.font_size),
+            width: fragment.run.space_advance(&mut shared.space_advances_read),
             baseline: fragment.baseline,
-            ascent: fragment.ascent,
-            descent: fragment.descent,
-            style: fragment.style.clone(),
+            ascent: fragment.run.ascent,
+            descent: fragment.run.descent,
+            style: fragment.run.style.clone(),
             node: fragment.node,
             at,
         })
@@ -2740,24 +2823,15 @@ impl InlineContent {
         glyph_run: &LaidOutGlyphRun,
         origin: PointF,
         content_end: f32,
+        shared: &mut SharedRuns,
     ) -> TextFragment {
         let shaped = self.layout.shaped_text();
-        let run = glyph_run.span.run(shaped);
-        let font = glyph_run.span.font(shaped);
-        let run_metrics = self.layout.run_metrics(glyph_run.span.run_index);
-        let (ul_off, ul_size, st_off, st_size) = decoration_metrics(run_metrics, run.font_size);
-        let brush = glyph_run.brush as usize;
-        let (style, owner) = self.styles[brush].clone();
-        let embolden = crate::font_features::embolden(
-            &style.font,
-            font.synthesis.embolden()
-                || ::text::needs_synthetic_bold(style.font.weight, font.blob.data(), font.index),
-        );
-        let x = origin.x + glyph_run.offset;
-        // A span of the shaped text the lines share: its glyphs are placed
-        // and its clusters made when asked (Blink's `ShapeResultView`).
         let span = glyph_run.span.clone();
-        let text = self.sources[brush].clone();
+        let brush = glyph_run.brush as usize;
+        let owner = self.styles[brush].1;
+        let text = &self.sources[brush];
+        let run = self.shared_run(span.run_index, glyph_run.brush, shared);
+        let x = origin.x + glyph_run.offset;
         let source = text
             .as_ref()
             .and_then(|text| text.run_source(span.text_range(shaped)));
@@ -2766,17 +2840,12 @@ impl InlineContent {
             node: owner.map(|owner| owner.node),
             pseudo: owner.and_then(|owner| owner.pseudo),
             source,
-            glyphs: TextGlyphs::Shaped(Arc::new(ShapedSpan {
-                shaped: Arc::clone(shaped),
-                span,
-                source: text,
-                clusters: OnceLock::new(),
-            })),
-            font: font.to_gfx_font(),
-            font_size: run.font_size,
-            embolden,
-            skew: crate::font_features::skew(&style.font, font.synthesis.skew()),
-            variations: crate::font_features::run_variations(run),
+            run,
+            // A span of the shaped text the lines share: its glyphs are
+            // placed and its clusters made when asked (Blink's
+            // `ShapeResultView`).
+            glyphs: TextGlyphs::Shaped(span),
+            clusters: OnceLock::new(),
             x,
             advance,
             hidden_from: None,
@@ -2784,14 +2853,47 @@ impl InlineContent {
             visible_start: 0.0,
             visible_advance: advance,
             baseline: origin.y + glyph_run.baseline,
-            ascent: run_metrics.ascent,
-            descent: run_metrics.descent,
-            underline_offset: ul_off,
-            underline_size: ul_size,
-            strikethrough_offset: st_off,
-            strikethrough_size: st_size,
-            style,
         }
+    }
+
+    /// What the fragments of shaped run `run_index` in `brush`'s style share,
+    /// from `shared` or made into it.
+    fn shared_run(
+        &self,
+        run_index: usize,
+        brush: u32,
+        shared: &mut SharedRuns,
+    ) -> Arc<SharedTextRun> {
+        let shaped = self.layout.shaped_text();
+        let style = &self.styles[brush as usize].0;
+        // One kept from an earlier layout is of the shaped text and the
+        // style as they were then: tab stops give the shaped text other
+        // advances as its lines are broken, and a style that only paints
+        // differently is put in place.
+        let kept = shared
+            .runs
+            .get(&(run_index, brush))
+            .filter(|run| Arc::ptr_eq(&run.shaped, shaped) && Arc::ptr_eq(&run.style, style));
+        let make = || {
+            SharedTextRun::new(
+                shaped,
+                run_index,
+                self.layout.run_metrics(run_index),
+                self.sources[brush as usize].clone(),
+                style,
+            )
+        };
+        if let Some(run) = kept {
+            debug_assert!(
+                run.same_but_shaped(&make()),
+                "a shared text run kept is not what one made now is: {run:?}"
+            );
+            return Arc::clone(run);
+        }
+        let made = Arc::new(make());
+        shared.made = shared.made.saturating_add(1);
+        shared.runs.insert((run_index, brush), Arc::clone(&made));
+        made
     }
 
     /// An element's border box on one line: its horizontal extent, and
@@ -3028,11 +3130,11 @@ impl LineBox {
         self.left = self.left.min(run.x);
         self.right = self.right.max(run.x + run.advance);
         if own && !self.own_metrics {
-            self.metrics = Some((run.ascent, run.descent));
+            self.metrics = Some((run.ascent(), run.descent()));
             self.baseline = Some(run.baseline);
             self.own_metrics = true;
         } else if self.metrics.is_none() {
-            self.metrics = Some((run.ascent, run.descent));
+            self.metrics = Some((run.ascent(), run.descent()));
             self.baseline = Some(run.baseline);
         }
     }
@@ -4432,5 +4534,189 @@ mod tests {
             &lato_with(&[(b"fvar", fvar)]),
             0
         ));
+    }
+
+    /// Two text fragments are the same when they are the same by value:
+    /// each thing a fragment has, its run's too, makes two differ, but for
+    /// which shaped text their glyphs are of and whether their clusters
+    /// were worked out.
+    #[test]
+    fn text_fragments_are_compared_by_value() {
+        let cx = &mut TextContext::new(true);
+        let style = Arc::new(ComputedStyle::default());
+        // An ellipsis has its own glyphs.
+        let owned = ellipsis_fragment(cx, &style);
+        assert!(matches!(owned.glyphs, TextGlyphs::Owned(_)));
+        // A span of a shaped text, of a text node's data.
+        let shaped = shape_single(cx, "ab", &style);
+        let span = |clusters: std::ops::Range<usize>| {
+            let at = |index| shaped.position_for_testing(index);
+            TextGlyphs::Shaped(::text::GlyphSpan {
+                run_index: 0,
+                cluster_range: at(clusters.start)..at(clusters.end),
+                is_rtl: false,
+                spacing: RunSpacing {
+                    letter_spacing: 0.0,
+                    word_spacing: 0.0,
+                    extra_word_spacing: 0.0,
+                },
+            })
+        };
+        // A text node's data, each character kept.
+        let text_of = |data: &str| {
+            let chars = (0..data.len() as u32).map(|at| (at, at, at + 1)).collect();
+            Arc::new(TextSource {
+                node: NodeId::from_raw(7),
+                chars,
+                length: data.len() as u32,
+            })
+        };
+        let metrics = shaped.run_metrics_kept(&mut cx.fonts, 0);
+        let source = text_of("ab");
+        let base = TextFragment {
+            node: Some(NodeId::from_raw(3)),
+            pseudo: None,
+            source: Some((NodeId::from_raw(7), 0..2)),
+            run: Arc::new(SharedTextRun::new(
+                &shaped,
+                0,
+                metrics,
+                Some(source.clone()),
+                &style,
+            )),
+            glyphs: span(0..2),
+            clusters: OnceLock::new(),
+            x: 1.0,
+            advance: 2.0,
+            hidden_from: None,
+            hidden_before: 0,
+            visible_start: 0.0,
+            visible_advance: 2.0,
+            baseline: 3.0,
+        };
+        assert_eq!(base, base.clone());
+
+        // What is not compared.
+        let mut same = base.clone();
+        assert_eq!(same.clusters().len(), 2);
+        assert!(same.clusters_made() && !base.clusters_made());
+        assert_eq!(same, base);
+        // Another run of the same values.
+        same.run = Arc::new(SharedTextRun::clone(&base.run));
+        assert_eq!(same, base);
+        // Another shaped text of the same glyphs and clusters, and another
+        // text source of the same text.
+        let again = Arc::new(ShapedText::clone(&shaped));
+        let run = Arc::make_mut(&mut same.run);
+        run.shaped = again;
+        run.text = Some(text_of("ab"));
+        run.style = Arc::new(ComputedStyle::default());
+        run.space_advance = OnceLock::from(5.0);
+        assert_eq!(same, base);
+
+        // What is.
+        type Change = fn(&mut TextFragment);
+        let changes: [(&str, Change); 12] = [
+            ("node", |f| f.node = None),
+            ("pseudo", |f| f.pseudo = Some(PseudoId::Before)),
+            ("source", |f| f.source = Some((NodeId::from_raw(7), 0..1))),
+            ("x", |f| f.x += 1.0),
+            ("advance", |f| f.advance += 1.0),
+            ("hidden_from", |f| f.hidden_from = Some(1)),
+            ("hidden_before", |f| f.hidden_before = 1),
+            ("visible_start", |f| f.visible_start += 1.0),
+            ("visible_advance", |f| f.visible_advance += 1.0),
+            ("baseline", |f| f.baseline += 1.0),
+            ("glyphs", |f| {
+                f.glyphs = TextGlyphs::Owned(Arc::from([(1, PointF::new(0.0, 0.0))]));
+            }),
+            ("no glyphs", |f| {
+                f.glyphs = TextGlyphs::Owned(Arc::default())
+            }),
+        ];
+        for (what, change) in changes {
+            let mut other = base.clone();
+            change(&mut other);
+            assert_ne!(other, base, "{what}");
+        }
+        // A part of the same shaped text, and the same part of another.
+        let mut other = base.clone();
+        other.glyphs = span(0..1);
+        assert_ne!(other, base);
+        let mut other = base.clone();
+        Arc::make_mut(&mut other.run).shaped = shape_single(cx, "ac", &style);
+        assert_ne!(other, base);
+        // The same glyph of another cluster of the same shaped text.
+        let doubled = shape_single(cx, "aa", &style);
+        let (mut first, mut second) = (base.clone(), base.clone());
+        Arc::make_mut(&mut first.run).shaped = doubled.clone();
+        Arc::make_mut(&mut second.run).shaped = doubled;
+        let part = |from: usize| match span(from..from + 1) {
+            TextGlyphs::Shaped(span) => span,
+            TextGlyphs::Owned(_) => unreachable!(),
+        };
+        first.glyphs = TextGlyphs::Shaped(part(0));
+        second.glyphs = TextGlyphs::Shaped(part(1));
+        assert_eq!(
+            part(0).glyphs(&first.run.shaped),
+            part(1).glyphs(&first.run.shaped)
+        );
+        assert_ne!(first, second);
+        // Glyphs of its own are the same by value, and never a span's:
+        // they have no clusters, asked or not.
+        assert!(owned.clusters().is_empty() && !owned.clusters_made());
+        assert_eq!(owned, owned.clone());
+        let mut other = owned.clone();
+        other.glyphs = TextGlyphs::Owned(Arc::default());
+        assert_ne!(other, owned);
+        let mut other = owned.clone();
+        other.glyphs = base.glyphs.clone();
+        assert_ne!(other, owned);
+
+        type RunChange = fn(&mut SharedTextRun);
+        let run_changes: [(&str, RunChange); 14] = [
+            ("text", |r| r.text = None),
+            ("text of another", |r| {
+                r.text = Some(Arc::new(TextSource {
+                    node: NodeId::from_raw(7),
+                    chars: vec![(0, 0, 1), (1, 2, 3)],
+                    length: 3,
+                }));
+            }),
+            ("font", |r| r.font.index += 1),
+            ("font_size", |r| r.font_size += 1.0),
+            ("embolden", |r| r.embolden = !r.embolden),
+            ("skew", |r| r.skew += 1.0),
+            ("variations", |r| {
+                r.variations = Arc::from([gfx::FontVariation {
+                    tag: *b"wght",
+                    value: 500.0,
+                }]);
+            }),
+            ("ascent", |r| r.ascent += 1.0),
+            ("descent", |r| r.descent += 1.0),
+            ("underline_offset", |r| r.underline_offset += 1.0),
+            ("underline_size", |r| r.underline_size += 1.0),
+            ("strikethrough_offset", |r| r.strikethrough_offset += 1.0),
+            ("strikethrough_size", |r| r.strikethrough_size += 1.0),
+            ("style", |r| {
+                r.style = Arc::new(ComputedStyle {
+                    color: gfx::Color::rgb(1, 2, 3),
+                    ..ComputedStyle::default()
+                });
+            }),
+        ];
+        for (what, change) in run_changes {
+            let mut other = base.clone();
+            change(Arc::make_mut(&mut other.run));
+            assert_ne!(other, base, "{what}");
+        }
+        // One of no text node and one of a text node, either way.
+        let mut none = base.clone();
+        Arc::make_mut(&mut none.run).text = None;
+        assert_ne!(base, none);
+        let mut again = none.clone();
+        again.run = Arc::new(SharedTextRun::clone(&none.run));
+        assert_eq!(none, again);
     }
 }

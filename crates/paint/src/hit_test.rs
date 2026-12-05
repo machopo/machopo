@@ -1754,7 +1754,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
                     // `visibility: hidden` isn't hit, as it isn't painted.
                     // Nor is `pointer-events: none`.
                     LinePart::InlineBox(b) if !self.finds(&b.style) => None,
-                    LinePart::Run(run) if !self.finds(&run.style) => None,
+                    LinePart::Run(run) if !self.finds(run.style()) => None,
                     LinePart::InlineBox(b) => Some((b.rect, Some(b.node), None, true, &b.style)),
                     // The text's own box: its advance as far as it is
                     // visible (`text-overflow` hides the rest), and the
@@ -1762,14 +1762,14 @@ impl<V: WalkVisitor> Walker<'_, V> {
                     LinePart::Run(run) => Some((
                         RectF::new(
                             run.x + run.visible_start,
-                            run.baseline - run.ascent,
+                            run.baseline - run.ascent(),
                             run.visible_advance,
-                            run.ascent + run.descent,
+                            run.ascent() + run.descent(),
                         ),
                         run.node.or(node),
                         run.source.as_ref().map(|(text, _)| *text),
                         false,
-                        &run.style,
+                        run.style(),
                     )),
                     LinePart::Atomic(_) => None,
                 };

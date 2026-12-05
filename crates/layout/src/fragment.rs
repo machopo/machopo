@@ -230,24 +230,28 @@ pub(crate) enum LineEndAt {
 }
 
 /// The text a line ends with: its node, the line's last run with text in
-/// it (its glyphs, its left edge, and where its content ends, white space
-/// hanging past the line aside), and where the run's part of the data
-/// starts.
+/// it (which of the line's runs: its clusters are that run's, its left
+/// edge, and where its content ends, white space hanging past the line
+/// aside), and where the run's part of the data starts.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TextEnd {
     pub(crate) node: NodeId,
-    pub(crate) glyphs: TextGlyphs,
+    pub(crate) run: usize,
     pub(crate) x: f32,
     pub(crate) end: f32,
     pub(crate) start: u32,
 }
 
 impl TextEnd {
-    /// The last cluster (`TextFragment::clusters`) that starts before the
-    /// content's end.
-    fn last_kept(&self) -> Option<&TextCluster> {
-        self.glyphs
-            .clusters()
+    /// Its run's clusters (`TextFragment::clusters`), among its line's
+    /// `runs`.
+    fn clusters<'a>(&self, runs: &'a [TextFragment]) -> &'a [TextCluster] {
+        runs.get(self.run).map_or(&[], TextFragment::clusters)
+    }
+
+    /// The last cluster that starts before the content's end.
+    fn last_kept<'a>(&self, runs: &'a [TextFragment]) -> Option<&'a TextCluster> {
+        self.clusters(runs)
             .iter()
             .rev()
             .find(|cluster| self.x + cluster.x < self.end)
@@ -256,13 +260,12 @@ impl TextEnd {
 
 impl LineEnd {
     /// Where the box is: after the line's text, before the edges of the
-    /// elements that end with it (Chrome 152).
-    pub fn x(&self) -> f32 {
+    /// elements that end with it (Chrome 152). `runs` are its line's.
+    pub fn x(&self, runs: &[TextFragment]) -> f32 {
         match &self.at {
             LineEndAt::Break { x, .. } => *x,
             LineEndAt::Newline { text, atomic_end } => atomic_end.unwrap_or_else(|| {
-                text.glyphs
-                    .clusters()
+                text.clusters(runs)
                     .last()
                     .map_or(text.end, |newline| text.x + newline.x)
             }),
@@ -270,15 +273,14 @@ impl LineEnd {
         }
     }
 
-    /// What ends the line.
-    pub fn kind(&self) -> LineEndKind {
+    /// What ends the line, whose runs `runs` are.
+    pub fn kind(&self, runs: &[TextFragment]) -> LineEndKind {
         match &self.at {
             LineEndAt::Break { br, .. } => LineEndKind::Break(*br),
             LineEndAt::Newline { text, .. } => LineEndKind::Newline {
                 text: text.node,
                 offset: text
-                    .glyphs
-                    .clusters()
+                    .clusters(runs)
                     .last()
                     .map_or(text.start, |newline| newline.start),
             },
@@ -286,11 +288,15 @@ impl LineEnd {
             // are where the run ends.
             LineEndAt::Wrap(text) => LineEndKind::Wrap {
                 text: text.node,
-                offset: text.last_kept().map_or(text.start, |cluster| cluster.end),
+                offset: text
+                    .last_kept(runs)
+                    .map_or(text.start, |cluster| cluster.end),
             },
             LineEndAt::End(text) => LineEndKind::End {
                 text: text.node,
-                offset: text.last_kept().map_or(text.start, |cluster| cluster.end),
+                offset: text
+                    .last_kept(runs)
+                    .map_or(text.start, |cluster| cluster.end),
             },
         }
     }
@@ -413,7 +419,7 @@ impl TextFragment {
             TextGlyphs::Shaped(span) => {
                 let mut offset = 0.0;
                 let mut emitted: usize = 0;
-                span.span.for_each_glyph(&span.shaped, |g| {
+                span.for_each_glyph(&self.run.shaped, |g| {
                     if emitted < count {
                         f(
                             g.id,
@@ -443,7 +449,11 @@ impl TextFragment {
     /// part of the run (Blink's `ShapeResultView::LocalRect`). Worked out
     /// the first time they are asked for; none for a run of no text node.
     pub fn clusters(&self) -> &[TextCluster] {
-        self.glyphs.clusters()
+        self.clusters
+            .get_or_init(|| match (&self.glyphs, &self.run.text) {
+                (TextGlyphs::Shaped(span), Some(text)) => text.clusters(span, &self.run.shaped),
+                _ => Box::default(),
+            })
     }
 
     /// Where its first cluster (in `clusters`' order) starts: from its
@@ -451,96 +461,231 @@ impl TextFragment {
     /// look at each run of an editing host (a caret's first place, as the
     /// host takes the focus) doesn't work out every cluster of its text.
     pub fn first_cluster_start(&self) -> Option<u32> {
-        match &self.glyphs {
-            TextGlyphs::Shaped(span) => match span.clusters.get() {
-                Some(clusters) => clusters.first().map(|cluster| cluster.start),
-                None => span
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.first_cluster_start(&span.span, &span.shaped)),
-            },
-            TextGlyphs::Owned(_) => None,
+        match (&self.glyphs, self.clusters.get()) {
+            (_, Some(clusters)) => clusters.first().map(|cluster| cluster.start),
+            (TextGlyphs::Shaped(span), None) => self
+                .run
+                .text
+                .as_ref()
+                .and_then(|text| text.first_cluster_start(span, &self.run.shaped)),
+            (TextGlyphs::Owned(_), None) => None,
         }
     }
 
     /// Whether its clusters were worked out: layout leaves them to what
     /// asks for them, but for `text-overflow`.
     pub fn clusters_made(&self) -> bool {
-        match &self.glyphs {
-            TextGlyphs::Shaped(span) => span.clusters.get().is_some(),
-            TextGlyphs::Owned(_) => false,
-        }
+        matches!(self.glyphs, TextGlyphs::Shaped(_)) && self.clusters.get().is_some()
+    }
+
+    /// The font its glyphs are of.
+    pub fn font(&self) -> &FontData {
+        &self.run.font
+    }
+
+    pub fn font_size(&self) -> f32 {
+        self.run.font_size
+    }
+
+    /// Synthesized bold, and oblique angle in degrees (0 for none).
+    pub fn embolden(&self) -> bool {
+        self.run.embolden
+    }
+
+    pub fn skew(&self) -> f32 {
+        self.run.skew
+    }
+
+    /// A variable font's axes as the run was shaped with them; empty for
+    /// another font.
+    pub fn variations(&self) -> &Arc<[gfx::FontVariation]> {
+        &self.run.variations
+    }
+
+    /// Font metrics for decorations, in px: ascent and descent from the
+    /// baseline, and each decoration's offset (upwards from the baseline to
+    /// its top edge) and thickness.
+    pub fn ascent(&self) -> f32 {
+        self.run.ascent
+    }
+
+    pub fn descent(&self) -> f32 {
+        self.run.descent
+    }
+
+    pub fn underline_offset(&self) -> f32 {
+        self.run.underline_offset
+    }
+
+    pub fn underline_size(&self) -> f32 {
+        self.run.underline_size
+    }
+
+    pub fn strikethrough_offset(&self) -> f32 {
+        self.run.strikethrough_offset
+    }
+
+    pub fn strikethrough_size(&self) -> f32 {
+        self.run.strikethrough_size
+    }
+
+    /// The style of the text's element: color and decorations.
+    pub fn style(&self) -> &Arc<ComputedStyle> {
+        &self.run.style
     }
 }
 
-/// Where a text run's glyphs and clusters come from.
-#[derive(Debug, Clone, PartialEq)]
+/// The same glyphs and clusters of the same text in the same font and
+/// style at the same place, by value: a tree built again shapes its own.
+/// The same span of the same shaped text is that without walking them.
+impl PartialEq for TextFragment {
+    fn eq(&self, other: &Self) -> bool {
+        // Every field, so that a new one is compared or left out here.
+        let Self {
+            node,
+            pseudo,
+            source,
+            run,
+            glyphs,
+            clusters: _,
+            x,
+            advance,
+            hidden_from,
+            hidden_before,
+            visible_start,
+            visible_advance,
+            baseline,
+        } = self;
+        let same_glyphs = match (glyphs, &other.glyphs) {
+            (TextGlyphs::Shaped(a), TextGlyphs::Shaped(b)) => {
+                (Arc::ptr_eq(&run.shaped, &other.run.shaped) && a == b)
+                    || (a.glyphs(&run.shaped) == b.glyphs(&other.run.shaped)
+                        && a.clusters(&run.shaped) == b.clusters(&other.run.shaped))
+            }
+            (TextGlyphs::Owned(a), TextGlyphs::Owned(b)) => a == b,
+            _ => false,
+        };
+        *node == other.node
+            && *pseudo == other.pseudo
+            && *source == other.source
+            && *x == other.x
+            && *advance == other.advance
+            && *hidden_from == other.hidden_from
+            && *hidden_before == other.hidden_before
+            && *visible_start == other.visible_start
+            && *visible_advance == other.visible_advance
+            && *baseline == other.baseline
+            && (Arc::ptr_eq(run, &other.run) || run.same_but_shaped(&other.run))
+            && same_glyphs
+    }
+}
+
+/// Where a text run's glyphs come from.
+#[derive(Debug, Clone)]
 pub(crate) enum TextGlyphs {
-    /// A span of its paragraph's shaped text, which its lines share
-    /// (Blink's `ShapeResultView` of a `ShapeResult`).
-    Shaped(Arc<ShapedSpan>),
+    /// A span of its paragraph's shaped text (its run's), which its lines
+    /// share (Blink's `ShapeResultView` of a `ShapeResult`).
+    Shaped(text::GlyphSpan),
     /// Its own glyph ids and origins, from its start on its baseline: a
     /// soft hyphen's hyphen, an ellipsis. It has no clusters.
     Owned(Arc<[(u32, PointF)]>),
 }
 
-impl TextGlyphs {
-    fn clusters(&self) -> &[TextCluster] {
-        match self {
-            TextGlyphs::Shaped(span) => span.clusters(),
-            TextGlyphs::Owned(_) => &[],
-        }
-    }
-}
-
-/// A glyph run's span of its paragraph's shaped text, and the text node
-/// it is of (its data's UTF-16 offsets), with its clusters once made.
-pub(crate) struct ShapedSpan {
+/// What the text fragments of one shaped run in one style have the same,
+/// on every line: one of it is made and they share it, so that a fragment
+/// takes one counted pointer and allocates nothing. Blink's `FragmentItem`
+/// reads these through its `LayoutObject` (the style and its font) and its
+/// `ShapeResultView`'s `ShapeResult`.
+#[derive(Clone)]
+pub(crate) struct SharedTextRun {
+    /// The paragraph's shaped text, which a fragment's span is of.
     pub(crate) shaped: Arc<text::ShapedText>,
-    pub(crate) span: text::GlyphSpan,
-    pub(crate) source: Option<Arc<crate::text::TextSource>>,
-    pub(crate) clusters: std::sync::OnceLock<Box<[TextCluster]>>,
+    /// The text node the run is of (its data's UTF-16 offsets), for a
+    /// fragment's clusters; `None` for a run of no text node.
+    pub(crate) text: Option<Arc<crate::text::TextSource>>,
+    pub(crate) font: FontData,
+    pub(crate) font_size: f32,
+    pub(crate) embolden: bool,
+    pub(crate) skew: f32,
+    pub(crate) variations: Arc<[gfx::FontVariation]>,
+    pub(crate) ascent: f32,
+    pub(crate) descent: f32,
+    pub(crate) underline_offset: f32,
+    pub(crate) underline_size: f32,
+    pub(crate) strikethrough_offset: f32,
+    pub(crate) strikethrough_size: f32,
+    pub(crate) style: Arc<ComputedStyle>,
+    /// A space's advance in the font, once a line that ends in the run
+    /// asked (`crate::text`'s `space_advance`).
+    pub(crate) space_advance: std::sync::OnceLock<f32>,
 }
 
-impl ShapedSpan {
-    fn clusters(&self) -> &[TextCluster] {
-        self.clusters.get_or_init(|| match &self.source {
-            Some(source) => source.clusters(&self.span, &self.shaped),
-            None => Box::default(),
-        })
-    }
-}
-
-/// The same glyphs and clusters of the same text, by value: a tree built
-/// again shapes its own. The same span of the same shaped text is that
-/// without walking them.
-impl PartialEq for ShapedSpan {
-    fn eq(&self, other: &Self) -> bool {
-        let source = match (&self.source, &other.source) {
+impl SharedTextRun {
+    /// The same by value, but for the shaped text: fragments compare the
+    /// glyphs of their own spans of it.
+    pub(crate) fn same_but_shaped(&self, other: &Self) -> bool {
+        // Every field, so that a new one is compared or left out here.
+        let Self {
+            shaped: _,
+            text,
+            font,
+            font_size,
+            embolden,
+            skew,
+            variations,
+            ascent,
+            descent,
+            underline_offset,
+            underline_size,
+            strikethrough_offset,
+            strikethrough_size,
+            style,
+            // The font's and the size's.
+            space_advance: _,
+        } = self;
+        let same_text = match (text, &other.text) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
             (a, b) => a.is_none() && b.is_none(),
         };
-        let (a, b) = (&self.span, &other.span);
-        source
-            && ((Arc::ptr_eq(&self.shaped, &other.shaped) && a == b)
-                || (a.glyphs(&self.shaped) == b.glyphs(&other.shaped)
-                    && a.clusters(&self.shaped) == b.clusters(&other.shaped)))
+        same_text
+            && *font == other.font
+            && *font_size == other.font_size
+            && *embolden == other.embolden
+            && *skew == other.skew
+            && *variations == other.variations
+            && *ascent == other.ascent
+            && *descent == other.descent
+            && *underline_offset == other.underline_offset
+            && *underline_size == other.underline_size
+            && *strikethrough_offset == other.strikethrough_offset
+            && *strikethrough_size == other.strikethrough_size
+            && (Arc::ptr_eq(style, &other.style) || style == &other.style)
     }
 }
 
 /// Not its shaped text, which is the paragraph's.
-impl std::fmt::Debug for ShapedSpan {
+impl std::fmt::Debug for SharedTextRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShapedSpan")
-            .field("span", &self.span)
-            .field("clusters", &self.clusters.get())
+        f.debug_struct("SharedTextRun")
+            .field("font", &self.font)
+            .field("font_size", &self.font_size)
+            .field("embolden", &self.embolden)
+            .field("skew", &self.skew)
+            .field("variations", &self.variations)
+            .field("ascent", &self.ascent)
+            .field("descent", &self.descent)
+            .field("underline_offset", &self.underline_offset)
+            .field("underline_size", &self.underline_size)
+            .field("strikethrough_offset", &self.strikethrough_offset)
+            .field("strikethrough_size", &self.strikethrough_size)
+            .field("style", &self.style)
             .finish_non_exhaustive()
     }
 }
 
 /// One glyph run: text of one font and style on one line
 /// (`blink::PhysicalTextFragment`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TextFragment {
     /// The element the text is in (hit testing finds links through it).
     pub node: Option<NodeId>,
@@ -552,16 +697,14 @@ pub struct TextFragment {
     /// of it (white space that collapsed away goes with the run before
     /// it). `None` for a `<br>`'s.
     pub source: Option<(NodeId, std::ops::Range<u32>)>,
-    /// Its glyphs and clusters (`Self::glyphs`, `Self::clusters`).
+    /// Its font, metrics and style (`Self::font`, `Self::style`, ...):
+    /// what it has the same as the other fragments of its shaped run and
+    /// style.
+    pub(crate) run: Arc<SharedTextRun>,
+    /// Its glyphs (`Self::glyphs`), and its clusters once worked out
+    /// (`Self::clusters`).
     pub(crate) glyphs: TextGlyphs,
-    pub font: FontData,
-    pub font_size: f32,
-    /// Synthesized bold, and oblique angle in degrees (0 for none).
-    pub embolden: bool,
-    pub skew: f32,
-    /// A variable font's axes as the run was shaped with them; empty for
-    /// another font.
-    pub variations: Arc<[gfx::FontVariation]>,
+    pub(crate) clusters: std::sync::OnceLock<Box<[TextCluster]>>,
     /// Where the run starts, and its advance without white space that
     /// hangs at the line's end (that is removed, so gets no decorations).
     pub x: f32,
@@ -578,17 +721,6 @@ pub struct TextFragment {
     pub visible_start: f32,
     pub visible_advance: f32,
     pub baseline: f32,
-    /// Font metrics for decorations, in px: ascent and descent from the
-    /// baseline, and each decoration's offset (upwards from the baseline to
-    /// its top edge) and thickness.
-    pub ascent: f32,
-    pub descent: f32,
-    pub underline_offset: f32,
-    pub underline_size: f32,
-    pub strikethrough_offset: f32,
-    pub strikethrough_size: f32,
-    /// The style of the text's element: color and decorations.
-    pub style: Arc<ComputedStyle>,
 }
 
 impl TextFragment {

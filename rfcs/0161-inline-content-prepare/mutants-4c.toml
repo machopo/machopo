@@ -1,0 +1,537 @@
+# Mutation test of the text fragments of one shaped run in one style
+# sharing what they have the same: how two fragments compare, their
+# clusters and a line's end's, what is shared, kept and made again, and
+# the space's advance read once:
+# python3 scripts/test.py mutate rfcs/0161-inline-content-prepare/mutants-4c.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "-p", "paint"]
+timeout = 900
+
+[[mutant]]
+name = "fragment: two of different nodes are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''        *node == other.node
+            && *pseudo'''
+to = '''        true
+            && *pseudo'''
+
+[[mutant]]
+name = "fragment: two of different pseudo are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *pseudo == other.pseudo
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different source are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *source == other.source
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different x are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *x == other.x
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different advance are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *advance == other.advance
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different hidden_from are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *hidden_from == other.hidden_from
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different hidden_before are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *hidden_before == other.hidden_before
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different visible_start are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *visible_start == other.visible_start
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different visible_advance are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *visible_advance == other.visible_advance
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different baseline are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *baseline == other.baseline
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two of different runs are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && (Arc::ptr_eq(run, &other.run) || run.same_but_shaped(&other.run))
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: two are the same only sharing a run"
+file = "crates/layout/src/fragment.rs"
+from = '''            && (Arc::ptr_eq(run, &other.run) || run.same_but_shaped(&other.run))
+'''
+to = '''            && Arc::ptr_eq(run, &other.run)
+'''
+
+[[mutant]]
+name = "fragment: two of different glyphs are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && same_glyphs
+'''
+to = ''''''
+
+[[mutant]]
+name = "fragment: any two spans of one shaped text are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''                (Arc::ptr_eq(&run.shaped, &other.run.shaped) && a == b)
+'''
+to = '''                Arc::ptr_eq(&run.shaped, &other.run.shaped)
+'''
+
+[[mutant]]
+name = "fragment: two spans of the same glyphs are the same, whatever their clusters"
+file = "crates/layout/src/fragment.rs"
+from = '''                    || (a.glyphs(&run.shaped) == b.glyphs(&other.run.shaped)
+                        && a.clusters(&run.shaped) == b.clusters(&other.run.shaped))'''
+to = '''                    || a.glyphs(&run.shaped) == b.glyphs(&other.run.shaped)'''
+
+[[mutant]]
+name = "fragment: two spans are the same only of one shaped text"
+file = "crates/layout/src/fragment.rs"
+from = '''                (Arc::ptr_eq(&run.shaped, &other.run.shaped) && a == b)
+                    || (a.glyphs(&run.shaped) == b.glyphs(&other.run.shaped)
+                        && a.clusters(&run.shaped) == b.clusters(&other.run.shaped))'''
+to = '''                Arc::ptr_eq(&run.shaped, &other.run.shaped) && a == b'''
+
+[[mutant]]
+name = "fragment: any two with glyphs of their own are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            (TextGlyphs::Owned(a), TextGlyphs::Owned(b)) => a == b,
+            _ => false,
+        };
+        *node'''
+to = '''            (TextGlyphs::Owned(_), TextGlyphs::Owned(_)) => true,
+            _ => false,
+        };
+        *node'''
+
+[[mutant]]
+name = "fragment: one with glyphs of its own and one with a span are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            (TextGlyphs::Owned(a), TextGlyphs::Owned(b)) => a == b,
+            _ => false,
+        };
+        *node'''
+to = '''            (TextGlyphs::Owned(a), TextGlyphs::Owned(b)) => a == b,
+            _ => true,
+        };
+        *node'''
+
+[[mutant]]
+name = "run: two of different texts are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''        same_text
+            && *font == other.font'''
+to = '''        true
+            && *font == other.font'''
+
+[[mutant]]
+name = "run: two of different font are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''        same_text
+            && *font == other.font
+'''
+to = '''        same_text
+'''
+
+[[mutant]]
+name = "run: two of different font_size are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *font_size == other.font_size
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different embolden are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *embolden == other.embolden
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different skew are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *skew == other.skew
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different variations are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *variations == other.variations
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different ascent are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *ascent == other.ascent
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different descent are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *descent == other.descent
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different underline_offset are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *underline_offset == other.underline_offset
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different underline_size are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *underline_size == other.underline_size
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different strikethrough_offset are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *strikethrough_offset == other.strikethrough_offset
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different strikethrough_size are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && *strikethrough_size == other.strikethrough_size
+'''
+to = ''''''
+
+[[mutant]]
+name = "run: two of different styles are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            && (Arc::ptr_eq(style, &other.style) || style == &other.style)'''
+to = ''''''
+
+[[mutant]]
+name = "run: two are of the same style only sharing it"
+file = "crates/layout/src/fragment.rs"
+from = '''            && (Arc::ptr_eq(style, &other.style) || style == &other.style)'''
+to = '''            && Arc::ptr_eq(style, &other.style)'''
+
+[[mutant]]
+name = "run: two are of the same text only sharing it"
+file = "crates/layout/src/fragment.rs"
+from = '''            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same_text'''
+to = '''            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same_text'''
+
+[[mutant]]
+name = "run: one of a text and one of none are the same"
+file = "crates/layout/src/fragment.rs"
+from = '''            (a, b) => a.is_none() && b.is_none(),
+        };
+        same_text'''
+to = '''            _ => true,
+        };
+        same_text'''
+
+[[mutant]]
+name = "run: two of no text differ"
+file = "crates/layout/src/fragment.rs"
+from = '''            (a, b) => a.is_none() && b.is_none(),
+        };
+        same_text'''
+to = '''            _ => false,
+        };
+        same_text'''
+
+[[mutant]]
+name = "clusters: a run of a text node has none"
+file = "crates/layout/src/fragment.rs"
+from = '''                (TextGlyphs::Shaped(span), Some(text)) => text.clusters(span, &self.run.shaped),
+                _ => Box::default(),'''
+to = '''                _ => Box::default(),'''
+
+[[mutant]]
+name = "clusters: the first's start is only read from those worked out"
+file = "crates/layout/src/fragment.rs"
+from = '''                .and_then(|text| text.first_cluster_start(span, &self.run.shaped)),
+            (TextGlyphs::Owned(_), None) => None,'''
+to = '''                .and_then(|text| text.first_cluster_start(span, &self.run.shaped))
+                .filter(|_| false),
+            (TextGlyphs::Owned(_), None) => None,'''
+
+[[mutant]]
+name = "clusters: glyphs of its own asked for clusters have them made"
+file = "crates/layout/src/fragment.rs"
+from = '''        matches!(self.glyphs, TextGlyphs::Shaped(_)) && self.clusters.get().is_some()'''
+to = '''        self.clusters.get().is_some()'''
+
+[[mutant]]
+name = "clusters: none are ever made"
+file = "crates/layout/src/fragment.rs"
+from = '''        matches!(self.glyphs, TextGlyphs::Shaped(_)) && self.clusters.get().is_some()'''
+to = '''        false'''
+
+[[mutant]]
+name = "line end: its clusters are the line's first run's"
+file = "crates/layout/src/fragment.rs"
+from = '''        runs.get(self.run).map_or(&[], TextFragment::clusters)'''
+to = '''        runs.first().map_or(&[], TextFragment::clusters)'''
+
+[[mutant]]
+name = "line end: it has no clusters"
+file = "crates/layout/src/fragment.rs"
+from = '''        runs.get(self.run).map_or(&[], TextFragment::clusters)'''
+to = '''        runs.get(usize::MAX).map_or(&[], TextFragment::clusters)'''
+
+[[mutant]]
+name = "share: one kept is used with another shaped text"
+file = "crates/layout/src/text.rs"
+from = '''            .filter(|run| Arc::ptr_eq(&run.shaped, shaped) && Arc::ptr_eq(&run.style, style));'''
+to = '''            .filter(|run| Arc::ptr_eq(&run.style, style));'''
+
+[[mutant]]
+name = "share: one kept is used with another style"
+file = "crates/layout/src/text.rs"
+from = '''            .filter(|run| Arc::ptr_eq(&run.shaped, shaped) && Arc::ptr_eq(&run.style, style));'''
+to = '''            .filter(|run| Arc::ptr_eq(&run.shaped, shaped));'''
+
+[[mutant]]
+name = "share: none kept is used"
+file = "crates/layout/src/text.rs"
+from = '''            .filter(|run| Arc::ptr_eq(&run.shaped, shaped) && Arc::ptr_eq(&run.style, style));'''
+to = '''            .filter(|_| false);'''
+
+[[mutant]]
+name = "share: one made is not kept"
+file = "crates/layout/src/text.rs"
+from = '''        shared.runs.insert((run_index, brush), Arc::clone(&made));
+'''
+to = ''''''
+
+[[mutant]]
+name = "share: one made is not counted"
+file = "crates/layout/src/text.rs"
+from = '''        shared.made = shared.made.saturating_add(1);
+'''
+to = ''''''
+
+[[mutant]]
+name = "share: a run's is whatever its brush"
+file = "crates/layout/src/text.rs"
+from = '''            .get(&(run_index, brush))
+'''
+to = '''            .get(&(run_index, 0))
+'''
+
+[[mutant]]
+name = "share: a run's is kept whatever its brush"
+file = "crates/layout/src/text.rs"
+from = '''        shared.runs.insert((run_index, brush), Arc::clone(&made));'''
+to = '''        shared.runs.insert((run_index, 0), Arc::clone(&made));'''
+
+[[mutant]]
+name = "share: a brush's is whatever its run"
+file = "crates/layout/src/text.rs"
+from = '''            .get(&(run_index, brush))
+'''
+to = '''            .get(&(0, brush))
+'''
+
+[[mutant]]
+name = "share: a brush's is kept whatever its run"
+file = "crates/layout/src/text.rs"
+from = '''        shared.runs.insert((run_index, brush), Arc::clone(&made));'''
+to = '''        shared.runs.insert((0, brush), Arc::clone(&made));'''
+
+[[mutant]]
+name = "share: those made are counted again by the next layout"
+file = "crates/layout/src/text.rs"
+from = '''        text.runs_made = std::mem::take(&mut shared.made);'''
+to = '''        text.runs_made = shared.made;'''
+
+[[mutant]]
+name = "share: fonts read are counted again by the next layout"
+file = "crates/layout/src/text.rs"
+from = '''        text.space_advances_read = std::mem::take(&mut shared.space_advances_read);'''
+to = '''        text.space_advances_read = shared.space_advances_read;'''
+
+[[mutant]]
+name = "share: those kept are dropped after a layout"
+file = "crates/layout/src/text.rs"
+from = '''        self.shared_runs = shared;
+        (lines, placed, text)'''
+to = '''        (lines, placed, text)'''
+
+[[mutant]]
+name = "share: a font read for a space is not counted"
+file = "crates/layout/src/text.rs"
+from = '''            *read = read.saturating_add(1);
+            space_advance(&self.font, self.font_size)'''
+to = '''            space_advance(&self.font, self.font_size)'''
+
+[[mutant]]
+name = "share: a font is read for a space at every line's end"
+file = "crates/layout/src/text.rs"
+from = '''        *self.space_advance.get_or_init(|| {
+            *read = read.saturating_add(1);
+            space_advance(&self.font, self.font_size)
+        })'''
+to = '''        *read = read.saturating_add(1);
+        space_advance(&self.font, self.font_size)'''
+
+[[mutant]]
+name = "share: the layout doesn't count the runs made"
+file = "crates/layout/src/lib.rs"
+from = '''        layout.text_runs_made = layout.text_runs_made.saturating_add(text.runs_made);
+'''
+to = ''''''
+
+[[mutant]]
+name = "share: the layout doesn't count the fonts read"
+file = "crates/layout/src/lib.rs"
+from = '''            .saturating_add(text.space_advances_read);'''
+to = '''            .saturating_add(0);'''
+
+[[mutant]]
+name = "run: its text is none"
+file = "crates/layout/src/text.rs"
+from = '''                self.sources[brush as usize].clone(),
+                style,
+            )'''
+to = '''                None,
+                style,
+            )'''
+
+[[mutant]]
+name = "line end: a `<br>`'s is in the first brush's style"
+file = "crates/layout/src/text.rs"
+from = '''let run = self.shared_run(run_index, brush, shared);'''
+to = '''let run = self.shared_run(run_index, 0, shared);'''
+
+[[mutant]]
+name = "line end: a `<br>`'s box has no width"
+file = "crates/layout/src/text.rs"
+from = '''                width: run.space_advance(&mut shared.space_advances_read),'''
+to = '''                width: 0.0,'''
+
+[[mutant]]
+name = "line end: a `<br>`'s box is as high as the font is deep"
+file = "crates/layout/src/text.rs"
+from = '''                ascent: run.ascent,
+                descent: run.descent,'''
+to = '''                ascent: run.descent,
+                descent: run.descent,'''
+
+[[mutant]]
+name = "line end: the text's box has no width"
+file = "crates/layout/src/text.rs"
+from = '''            width: fragment.run.space_advance(&mut shared.space_advances_read),'''
+to = '''            width: 0.0,'''
+
+[[mutant]]
+name = "line end: the text's box is as deep as the font is high"
+file = "crates/layout/src/text.rs"
+from = '''            ascent: fragment.run.ascent,
+            descent: fragment.run.descent,'''
+to = '''            ascent: fragment.run.ascent,
+            descent: fragment.run.ascent,'''
+
+[[mutant]]
+name = "line end: the text's run is the line's first"
+file = "crates/layout/src/text.rs"
+from = '''            node: *text,
+            run,
+'''
+to = '''            node: *text,
+            run: 0,
+'''
+
+[[mutant]]
+name = "hyphen: it keeps the style it was shaped in"
+file = "crates/layout/src/text.rs"
+from = '''                fragment.run = Arc::new(SharedTextRun {
+                    style,
+                    ..SharedTextRun::clone(&fragment.run)
+                });
+'''
+to = '''                drop(style);
+'''
+
+[[mutant]]
+name = "substitute: it has no advance"
+file = "crates/layout/src/text.rs"
+from = '''        advance: cursor_x,
+'''
+to = '''        advance: 0.0,
+'''
+
+[[mutant]]
+name = "substitute: none of it is visible"
+file = "crates/layout/src/text.rs"
+from = '''        visible_advance: cursor_x,
+'''
+to = '''        visible_advance: 0.0,
+'''
+
+[[mutant]]
+name = "substitute: it has no font"
+file = "crates/layout/src/text.rs"
+from = '''            shared = SharedTextRun::new(&shaped, run_index, run_metrics, None, style);'''
+to = '''            let _ = run_metrics;'''
+
+[[mutant]]
+name = "run: it has no font size"
+file = "crates/layout/src/text.rs"
+from = '''            font_size: run.font_size,'''
+to = '''            font_size: 0.0,'''
+
+[[mutant]]
+name = "run: its ascent is its descent"
+file = "crates/layout/src/text.rs"
+from = '''            ascent: metrics.ascent,
+            descent: metrics.descent,'''
+to = '''            ascent: metrics.descent,
+            descent: metrics.descent,'''
+
+[[mutant]]
+name = "run: its descent is its ascent"
+file = "crates/layout/src/text.rs"
+from = '''            ascent: metrics.ascent,
+            descent: metrics.descent,'''
+to = '''            ascent: metrics.ascent,
+            descent: metrics.ascent,'''

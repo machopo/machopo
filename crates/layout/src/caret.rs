@@ -87,8 +87,8 @@ impl LaidOut {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                text.visible |= run.style.is_visible();
-                text.keeps_newlines |= run.style.white_space_collapse.preserves_newlines();
+                text.visible |= run.style().is_visible();
+                text.keeps_newlines |= run.style().white_space_collapse.preserves_newlines();
             }
         }
         for child in &fragment.children {

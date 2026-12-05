@@ -168,11 +168,11 @@ fn runs(view: &BoxFragment) -> Vec<Run> {
         for run in fragment.lines.iter().flat_map(|line| &line.runs) {
             let glyphs: Vec<_> = run.glyphs().collect();
             out.push(Run {
-                font: Font::of(&run.font),
+                font: Font::of(run.font()),
                 glyphs: glyphs.iter().map(|&(glyph, _)| glyph).collect(),
                 xs: glyphs.iter().map(|(_, at)| at.x).collect(),
-                embolden: run.embolden,
-                skew: run.skew,
+                embolden: run.embolden(),
+                skew: run.skew(),
             });
         }
         if let Some(content) = &fragment.svg {

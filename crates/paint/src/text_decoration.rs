@@ -33,13 +33,15 @@ pub(crate) fn line_ops(
     dsf: f32,
 ) -> Vec<(PaintOp, RectF)> {
     // Device pixels, as Blink's are.
-    let font_size = run.font_size * dsf;
-    let ascent = run.ascent * dsf;
+    let font_size = run.font_size() * dsf;
+    let ascent = run.ascent() * dsf;
     let thickness = match decoration.thickness {
         TextDecorationThickness::Auto => font_size / 10.0,
-        TextDecorationThickness::FromFont if run.underline_size > 0.0 => run.underline_size * dsf,
+        TextDecorationThickness::FromFont if run.underline_size() > 0.0 => {
+            run.underline_size() * dsf
+        }
         TextDecorationThickness::FromFont => font_size / 10.0,
-        TextDecorationThickness::Length(length) => (length.resolve(run.font_size) * dsf).round(),
+        TextDecorationThickness::Length(length) => (length.resolve(run.font_size()) * dsf).round(),
     }
     .max(1.0);
     // From the top of the text: `TextDecorationOffset`.
@@ -90,10 +92,10 @@ fn underline_offset(
     thickness: f32,
     dsf: f32,
 ) -> f32 {
-    let ascent = run.ascent * dsf;
+    let ascent = run.ascent() * dsf;
     let moved = decoration
         .underline_offset
-        .map_or(0.0, |offset| offset.resolve(run.font_size) * dsf);
+        .map_or(0.0, |offset| offset.resolve(run.font_size()) * dsf);
     let auto = || {
         let gap = if decoration.underline_offset.is_none() {
             (thickness / 2.0).ceil()
@@ -102,15 +104,16 @@ fn underline_offset(
         };
         ascent.round() + gap + moved.round()
     };
-    let position = run.style.rare_inherited.text_underline_position;
+    let position = run.style().rare_inherited.text_underline_position;
     if position.under {
         // The em box's share of the descent (Blink's `EmHeightDescent`
         // normalizes the font's ascent and descent to the em).
-        let em_descent = run.font_size * dsf * run.descent / (run.ascent + run.descent).max(1e-3);
+        let em_descent =
+            run.font_size() * dsf * run.descent() / (run.ascent() + run.descent()).max(1e-3);
         return (ascent + em_descent + moved).floor() + 1.0;
     }
-    if position.from_font && run.underline_size > 0.0 {
-        return (ascent - run.underline_offset * dsf + moved).round();
+    if position.from_font && run.underline_size() > 0.0 {
+        return (ascent - run.underline_offset() * dsf + moved).round();
     }
     auto()
 }

@@ -11,8 +11,8 @@
 | 3. 重建行內內容時重讀、重建的東西 | ✅ | 2026-12-05 |
 | 4a. 讀的邊界 | ✅ | 2026-12-05 |
 | 4b. 簡單的行找行尾；內容寬度 | ✅ | 2026-12-06 |
-| 4c. 一行的 run 和 fragment | 🚧 | |
-| 4d. 真的排版時不必要的內容寬度 | | |
+| 4c. 一行的 run 和 fragment | ✅ | 2026-12-06 |
+| 4d. 真的排版時不必要的內容寬度 | 🚧 | |
 | 5. 簡單的文字不建每個字元、每個 cluster 的紀錄 | | |
 
 ## 驗收
@@ -25,6 +25,8 @@
 | 讀 shaping 的結果只經過 `text` 的問法，讀到的和原本直接拿表的相同 | `cargo test -p text shape_read`（位置、一個和一段 cluster、旗標、glyph、spacing、grapheme、方向、run 的開頭）、`cargo test -p layout`（`TextStyles` 的 unit test；排成行、fragment、SVG 文字的既有測試）、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
 | 一段普通的 cluster 一次處理，排出來的行和內容寬度與逐個 cluster 的相同 | debug build 的每一行、每次量內容寬度都比對（`cargo test -p layout`、reftest、WPT 都走到）；`cargo test -p layout plain_clusters`、`a_stretch`（哪些 cluster 一次處理、哪些逐個）；`cargo test -p text shape_read`（`plain_clusters`） |
 | 沒有 atomic inline 的內容，兩個內容寬度只走一遍 | `cargo test -p layout content_is_gone_over_once_for_both_content_widths` |
+| 同一個 shaped run、同一個樣式的文字 fragment 共用一份紀錄，重新斷行時不重做；樣式或 shaped text 換了才重做 | `cargo test -p layout text_fragments`（`LayoutUpdate` 的 `text_runs_made`、`space_advances_read`）；debug build 每次取用留著的那一份都重做一份比對 |
+| 兩個文字 fragment 照值比較 | `cargo test -p layout text_fragments_are_compared_by_value` |
 
 ## 做過的檢查
 
@@ -229,3 +231,39 @@ TipTap 對 Chrome（46.1 ms）從 1.41 倍到 1.26 倍。尖峰記憶體沒有�
 
 - 一個沒有內容決定寬度的 block（`width: 100px`）也量了內容寬度（`content_widths_measured` 是 1）：這是 4d 要拿掉的那一次，測試現在記的是 1。
 - 這套測試字型裡 cluster 幾乎都是 grapheme 的開頭（harfrust 把 mark 併進 base）；不是的要用字型沒有 glyph 的複雜文字（Devanagari 的 conjunct 在 Ahem）。
+
+### 第 4 段 4c：一行的 run 和 fragment（2026-12-06，Linux x86_64）
+
+做法照「已決定的事項」第 13 條：`layout` 的 `SharedTextRun`（同一個 shaped run、同一個樣式的 fragment 共用的一份：shaped text、文字來源、字型、字級、合成的粗體和斜體、variations、ascent／descent、裝飾線的量、樣式、空白的寬度），`InlineContent` 照（run 的編號，brush）留著；`TextFragment` 拿一個指到它的 `Arc`，自己放那一段 glyph（`GlyphSpan`，不再另外配置）和算出來的 cluster。原本是欄位的十二項改成方法（`font()`、`style()`、`ascent()`……），`layout`、`paint` 和測試裡讀的地方跟著改（照編譯器的錯誤逐一改的）。
+
+一起改的（RFC「目標的形狀」第四節）：留著的紀錄取用時比對 shaped text 和樣式（tab 對齊和只改畫法的樣式會就地換）；行尾只記是那一行的哪一個 run，`LineEnd::x`、`kind` 多一個 `runs` 參數；空白的寬度每份紀錄讀一次字型；fragment 的相等改成手寫。
+
+**量測**（對 4b 的 `edd01399`）：
+
+| Editor-TipTap，取樣各 2 次（cycles 的樣本） | 4b | 4c |
+| --- | ---: | ---: |
+| 全部 | 2998 | 2941（−1.9%，範圍重疊） |
+| 建 fragment（`InlineContent::fragments` 和它呼叫的） | 174 | 151 |
+| 其中讀字型算空白的寬度 | 13.5 | 3.5 |
+| 釋放 fragment（`Arc<BoxFragment>` 的 `drop_slow`） | 26.5 | 20 |
+| paint 讀 fragment（`Painter::contents`） | 218.5 | 209.5 |
+
+| `bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against edd01399 --runs 7`（ms） | 4b | 4c | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap | 58.2（57.8–59.1） | 57.5（57.0–58.1） | −1.2% |
+| TodoMVC-Preact-Complex-DOM | 14.6（14.4–15.0） | 14.7（14.4–15.0） | +0.3%（雜訊內） |
+
+比 RFC 原本估的少（「建 fragment 的 3.6 ms 約四分之三是這些計數」）：TipTap 每次改動都重建行內內容，段落又多半一行、一個 fragment，共用的紀錄每個 fragment 還是要建一份，省下的是三次配置裡的兩次和每行讀字型的那一次。整套 Speedometer 沒有量（第 14 條）。
+
+**發現（取樣對到指令）**：4c 之後建 fragment 自己的時間（105 個樣本）約七成在同一個地方：`TextSource::run_source` 用二分搜尋在 text node 的字元表裡找 run 的頭尾（每個 fragment 兩次，沒有從上一次的位置找起）。算 cluster 的那一條路已經有從上一次找起的 `index_from`；這裡還沒用。這是下一個 commit。
+
+**新的測試**：
+
+- `layout` 的 unit test `text_fragments_are_compared_by_value`：fragment 的每個欄位、共用紀錄的每個欄位各自不同時不相等；不是同一份紀錄、同一份 shaped text、同一個樣式或文字來源但值相同時相等；同一份 shaped text 的另一段、glyph 相同但 cluster 不同的一段、自己存 glyph 的和拿一段的，都不相等；自己存 glyph 的問了 cluster 也不算算過。
+- `layout` 的 `update`：`text_fragments_share_what_their_run_and_style_give`（四行一個 run 建一份、換寬度重排建 0 份、每個樣式一份、只改顏色時只重做那個元素的而且 fragment 拿到新的樣式、`<br>` 的、同一個元素的兩個 text node 各一份而且 cluster 的位置各自從 0 起、一個 text node 兩個字型各一份；空白的寬度各讀幾次）、`text_fragments_made_again_are_of_the_text_as_it_is_now`（`text-indent` 是百分比時 tab 的寬度隨寬度變，重排後 glyph 的位置是新的）、`substitutes_and_line_ends_have_their_fonts_metrics`（省略號和 soft hyphen 的連字號的字型、字級、ascent／descent、樣式和寬度；行尾那一格的寬度和高度，`<br>` 的也是）。
+
+**mutation test**（`mutants-4c.toml`，71 條）：全部抓到。分類：fragment 的相等（18）、共用紀錄的相等（17）、cluster 和行尾（6）、共用和留著（16）、行尾的量（6）、省略號和連字號（4）、紀錄的內容（4）。第一輪漏掉、補了 `substitutes_and_line_ends_have_their_fonts_metrics` 之後抓到的 3 條：`<br>` 和文字的行尾的 ascent／descent（原本就沒有測試）、省略號沒有字型。
+
+**等價、沒有放進 spec 的**（`docs/test-gaps.md` 的「比較兩個文字 fragment 時的幾條捷徑」）：同一份紀錄不逐欄比、同一份 shaped text 的同一段不逐個 glyph 比（`Arc::ptr_eq` 的捷徑各自拿掉結果相同）；`first_cluster_start` 在 cluster 算過時直接讀；`line_end` 裡 `<br>` 的 run 編號不在 shaped text 裡時回傳 `None`（不會發生，留著是因為建紀錄會用它索引）。
+
+**跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui`（14296 個檢查），都沒有非預期的。量測是在加 debug build 的交叉檢查之前跑的（那個檢查不在 release build 裡）。

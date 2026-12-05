@@ -38,9 +38,9 @@ pub fn platform_fonts(
         {
             let mut glyphs = 0usize;
             run.for_each_glyph(usize::MAX, |_, _| glyphs = glyphs.saturating_add(1));
-            match fonts.iter_mut().find(|(font, _)| *font == run.font) {
+            match fonts.iter_mut().find(|(font, _)| font == run.font()) {
                 Some((_, count)) => *count = count.saturating_add(glyphs),
-                None => fonts.push((run.font.clone(), glyphs)),
+                None => fonts.push((run.font().clone(), glyphs)),
             }
         }
         // In tree order: the last child is popped last.

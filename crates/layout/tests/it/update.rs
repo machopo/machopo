@@ -209,7 +209,7 @@ fn a_new_color_reaches_the_hyphen() {
     let [text, hyphen] = &runs[..] else {
         panic!("{runs:?}")
     };
-    assert_eq!(hyphen.style.color, text.style.color);
+    assert_eq!(hyphen.style().color, text.style().color);
     assert_eq!(hyphen.node, text.node);
     assert_eq!(hyphen.source, None);
 }
@@ -3382,4 +3382,180 @@ fn what_a_selection_goes_over() {
     assert!(page.tree.is_rendered(id));
     page.change(|cx, _| cx.remove(text.get(cx.gc)));
     assert!(!page.tree.is_rendered(id));
+}
+
+/// The text runs of the line fragments in `view`, in tree order.
+fn text_runs(view: &BoxFragment) -> Vec<&layout::TextFragment> {
+    fn walk<'a>(fragment: &'a BoxFragment, out: &mut Vec<&'a layout::TextFragment>) {
+        out.extend(fragment.lines.iter().flat_map(|line| &line.runs));
+        for child in &fragment.children {
+            walk(&child.fragment, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(view, &mut out);
+    out
+}
+
+/// What the text fragments of one shaped run in one style have the same
+/// (their font, its metrics, their style) is made once for however many
+/// lines the run is on, and kept for the layouts after: lines broken again
+/// make none. The box a selection over a line's end draws is a space wide,
+/// read from the font once for the lines that end in the same run.
+#[test]
+fn text_fragments_share_what_their_run_and_style_give() {
+    const AHEM: &str = "<style>body { margin: 0; font: 20px/1 Ahem } p { margin: 0 }</style>";
+    let made = |page: &Page| (page.layout.text_runs_made, page.layout.space_advances_read);
+    // Four lines of one run in one style.
+    let mut page = Page::new(&format!("{AHEM}<p style='width: 50%'>XX XX XX XX</p>"));
+    page.viewport = SizeF::new(120.0, 600.0);
+    page.check();
+    assert_eq!(text_runs(&page.view()).len(), 4);
+    // Made as the page was first laid out, at another width.
+    assert_eq!(made(&page), (0, 0));
+    page.viewport = SizeF::new(200.0, 600.0);
+    page.check();
+    assert_eq!(text_runs(&page.view()).len(), 2);
+    assert_eq!(made(&page), (0, 0));
+    drop(page);
+
+    // One for each style a run is in: the text before the element, in it
+    // and after it. Three lines end in the first's, two in the last's.
+    let mut page = Page::build(&format!(
+        "{AHEM}<p id=p style='width: 60px'>XX XX XX <b id=b>XX</b> XX</p>"
+    ));
+    page.check();
+    // The space after the element hangs at the end of the element's line.
+    assert_eq!(text_runs(&page.view()).len(), 6);
+    assert_eq!(made(&page), (3, 2));
+    // A style that only paints differently is put in place: what shares
+    // the old one is made again, with the new.
+    assert_eq!(set_style(&mut page, "b", "color: blue"), update(0, 0, 1));
+    // No line ends in it.
+    assert_eq!(made(&page), (1, 0));
+    let view = page.view();
+    let colors: Vec<gfx::Color> = text_runs(&view)
+        .iter()
+        .map(|run| run.style().color)
+        .collect();
+    let (black, blue) = (gfx::Color::rgb(0, 0, 0), gfx::Color::rgb(0, 0, 255));
+    assert_eq!(colors, [black, black, black, blue, black, black]);
+    drop(view);
+    drop(page);
+
+    // A `<br>`'s box is its newline's run's, in its own style: each text
+    // node's and each `<br>`'s made, and each `<br>`'s and the last line's
+    // font read.
+    let page = Page::new(&format!("{AHEM}<p>XX<br>XX<br>XX</p>"));
+    assert_eq!(text_runs(&page.view()).len(), 3);
+    assert_eq!(made(&page), (5, 3));
+    drop(page);
+
+    // Two text nodes of one element, in one style and one shaped run: each
+    // has its own, which says where its clusters are in its own data.
+    let page = Page::new(&format!("{AHEM}<p>XX<!---->XXX</p>"));
+    let view = page.view();
+    let starts: Vec<Vec<u32>> = text_runs(&view)
+        .iter()
+        .map(|run| run.clusters().iter().map(|cluster| cluster.start).collect())
+        .collect();
+    assert_eq!(starts, [vec![0, 1], vec![0, 1, 2]]);
+    assert_eq!(made(&page), (2, 1));
+    drop(view);
+    drop(page);
+
+    // One text node in two fonts, the second for what the first has no
+    // glyph for: two shaped runs in one style, each with its font's.
+    let page = Page::new(
+        "<style>body { margin: 0; font: 20px/1 Ahem, Lato }</style><p>XX\u{142}\u{142}</p>",
+    );
+    let view = page.view();
+    let runs = text_runs(&view);
+    assert_eq!(runs.len(), 2);
+    assert_ne!(runs[0].font().id, runs[1].font().id);
+    assert_ne!(runs[0].ascent(), runs[1].ascent());
+    assert_eq!(made(&page), (2, 1));
+}
+
+/// A tab's advance is to its tab stop, which is where its line puts it:
+/// lines broken again give the shaped text other advances, and the text
+/// fragments what is of that text, not what the layout before left.
+#[test]
+fn text_fragments_made_again_are_of_the_text_as_it_is_now() {
+    let mut page = Page::build(
+        "<style>body { margin: 0; font: 20px/1 Ahem }</style>\
+         <p style='margin: 0; white-space: pre; text-indent: 10%'>X\tX</p>",
+    );
+    page.viewport = SizeF::new(400.0, 600.0);
+    page.check();
+    let xs = |page: &Page| -> Vec<f32> {
+        let view = page.view();
+        let runs = text_runs(&view);
+        runs.iter()
+            .flat_map(|run| run.glyphs().map(|(_, at)| at.x))
+            .collect()
+    };
+    // Indented by 40px, the tab ends at the stop 160px from the edge.
+    assert_eq!(xs(&page), [40.0, 60.0, 160.0]);
+    assert_eq!(page.layout.text_runs_made, 1);
+    // By 100px, at the next one.
+    page.viewport = SizeF::new(1000.0, 600.0);
+    page.check();
+    assert_eq!(xs(&page), [100.0, 120.0, 160.0]);
+    assert_eq!(page.layout.text_runs_made, 1);
+}
+
+/// An ellipsis and a soft hyphen's hyphen are drawn in the font their text
+/// shaped in, at its size and with its metrics, in the style of the text
+/// they are put after; and the box of a line's end is as high as the font
+/// of what ends it, a `<br>`'s too.
+#[test]
+fn substitutes_and_line_ends_have_their_fonts_metrics() {
+    let page = Page::new(
+        "<style>body { margin: 0; font: 20px/1 Ahem } div { width: 100px }</style>\
+         <div style='overflow: hidden; text-overflow: ellipsis; white-space: nowrap'>XXXXXXXX</div>\
+         <div><span style='color: blue'>XXXX&shy;</span>XXXX</div>\
+         <div style='font-size: 40px'>X<br>X</div>",
+    );
+    let view = page.view();
+    let runs = text_runs(&view);
+    // The cut text and its ellipsis; the text, its hyphen, and the rest.
+    assert_eq!(runs.len(), 7);
+    let blue = gfx::Color::rgb(0, 0, 255);
+    for (substitute, text, color) in [(1, 0, gfx::Color::rgb(0, 0, 0)), (3, 2, blue)] {
+        let (substitute, text) = (runs[substitute], runs[text]);
+        assert!(substitute.source.is_none() && text.source.is_some());
+        assert_eq!(substitute.font().id, text.font().id);
+        assert_eq!(
+            (
+                substitute.font_size(),
+                substitute.ascent(),
+                substitute.descent()
+            ),
+            (20.0, 16.0, 4.0)
+        );
+        assert_eq!(substitute.style().color, color);
+        assert_eq!(
+            (substitute.advance, substitute.visible_advance),
+            (20.0, 20.0)
+        );
+    }
+    fn ends(fragment: &BoxFragment, out: &mut Vec<(f32, f32, f32)>) {
+        out.extend(
+            fragment
+                .lines
+                .iter()
+                .filter_map(|line| line.end.as_ref())
+                .map(|end| (end.width, end.ascent, end.descent)),
+        );
+        for child in &fragment.children {
+            ends(&child.fragment, out);
+        }
+    }
+    let mut boxes = Vec::new();
+    ends(&view, &mut boxes);
+    let small = (20.0, 16.0, 4.0);
+    let large = (40.0, 32.0, 8.0);
+    // The last two: a `<br>`'s, and the text's.
+    assert_eq!(boxes, [small, small, small, large, large]);
 }

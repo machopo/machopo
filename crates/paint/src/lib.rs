@@ -2810,14 +2810,14 @@ impl Painter<'_> {
                 // baseline.
                 let target = match part {
                     LinePart::InlineBox(b) if hittable(&b.style) => Some((b.rect, &b.style)),
-                    LinePart::Run(run) if hittable(&run.style) => Some((
+                    LinePart::Run(run) if hittable(run.style()) => Some((
                         RectF::new(
                             run.x + run.visible_start,
-                            run.baseline - run.ascent,
+                            run.baseline - run.ascent(),
                             run.visible_advance,
-                            run.ascent + run.descent,
+                            run.ascent() + run.descent(),
                         ),
-                        &run.style,
+                        run.style(),
                     )),
                     _ => None,
                 };
@@ -3227,7 +3227,7 @@ impl Painter<'_> {
         origin: PointF,
         state: PropertyTreeState,
     ) {
-        let style = &run.style;
+        let style = run.style();
         if !style.is_visible() {
             return;
         }
@@ -3249,7 +3249,7 @@ impl Painter<'_> {
         let (ids, positions): (Arc<[u16]>, Arc<[PointF]>) =
             (Arc::from(&ids[..]), Arc::from(&positions[..]));
         let x = origin.x + run.x + run.visible_start;
-        let place = (x, baseline - run.ascent, run.visible_advance);
+        let place = (x, baseline - run.ascent(), run.visible_advance);
         let decorations = style.rare_inherited.applied_text_decorations.clone();
         let lines = |line: text_decoration::Line| {
             decorations
@@ -3268,25 +3268,25 @@ impl Painter<'_> {
             .collect();
         let through: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Through).collect();
 
-        let size = run.font_size;
+        let size = run.font_size();
         let (across, up) = glyph_reach(size);
         let bounds = RectF::new(
             x - across,
-            baseline - run.ascent - up,
+            baseline - run.ascent() - up,
             run.visible_advance + 2.0 * across,
-            run.ascent + run.descent + 2.0 * up,
+            run.ascent() + run.descent() + 2.0 * up,
         );
         let glyphs = (
             PaintOp::DrawGlyphs {
-                font: run.font.clone(),
+                font: run.font().clone(),
                 size,
                 glyphs: ids,
                 positions,
                 rotations: Arc::default(),
                 flags: PaintFlags::fill(style.resolve(style.rare_inherited.text_fill_color)),
-                embolden: run.embolden,
-                skew: run.skew,
-                variations: run.variations.clone(),
+                embolden: run.embolden(),
+                skew: run.skew(),
+                variations: run.variations().clone(),
                 bounds,
             },
             bounds,
@@ -3438,14 +3438,14 @@ impl Painter<'_> {
         origin: PointF,
     ) -> Option<Selected> {
         let (text, _) = run.source.as_ref()?;
-        if run.style.rare_inherited.user_select == computed_style::UserSelect::None {
+        if run.style().rare_inherited.user_select == computed_style::UserSelect::None {
             return None;
         }
         let selection = self.images.selection(*text)?;
         let (left, right) = run.x_range(selection.range.start, selection.range.end);
-        let font = (run.baseline - run.ascent, run.baseline + run.descent);
+        let font = (run.baseline - run.ascent(), run.baseline + run.descent());
         self.selection_rect(
-            &run.style,
+            run.style(),
             font,
             line,
             origin,
@@ -3471,7 +3471,7 @@ impl Painter<'_> {
         if let Some(text) = end.text() {
             self.images.selection(text)?;
         }
-        let selection = match end.kind() {
+        let selection = match end.kind(&line.runs) {
             LineEndKind::Wrap { text, offset } => self
                 .images
                 .selection(text)
@@ -3492,7 +3492,7 @@ impl Painter<'_> {
             font,
             line,
             origin,
-            (end.x(), end.x() + end.width),
+            (end.x(&line.runs), end.x(&line.runs) + end.width),
             selection.active,
         )?;
         Some((end.node, selected))
@@ -4891,7 +4891,7 @@ fn caret_place(
     fragment: &BoxFragment,
     at: CaretPosition,
 ) -> Option<(f32, f32, f32, &Arc<ComputedStyle>)> {
-    let font = |run: &TextFragment| (run.baseline - run.ascent, run.baseline + run.descent);
+    let font = |run: &TextFragment| (run.baseline - run.ascent(), run.baseline + run.descent());
     match at {
         CaretPosition::Text { text, offset } => {
             // The run that ends at it, if none has it.
@@ -4909,7 +4909,7 @@ fn caret_place(
                     }
                     if source.start <= offset && offset < source.end {
                         let (top, bottom) = font(run);
-                        return Some((run.x_range(offset, offset).0, top, bottom, &run.style));
+                        return Some((run.x_range(offset, offset).0, top, bottom, run.style()));
                     }
                     if offset == source.end {
                         ending = Some((index, run));
@@ -4917,8 +4917,9 @@ fn caret_place(
                 }
             }
             let (index, run) = ending?;
-            let after_newline = fragment.lines[index].end.as_ref().is_some_and(|end| {
-                end.kind()
+            let line = &fragment.lines[index];
+            let after_newline = line.end.as_ref().is_some_and(|end| {
+                end.kind(&line.runs)
                     == LineEndKind::Newline {
                         text,
                         offset: offset.wrapping_sub(1),
@@ -4932,24 +4933,32 @@ fn caret_place(
             match fragment.lines.get(next).filter(|_| after_newline) {
                 // That line's font, centered in it as on its line.
                 Some(next) => {
-                    let height = run.ascent + run.descent;
+                    let height = run.ascent() + run.descent();
                     let top = next.rect.y + (next.rect.height - height) / 2.0;
-                    Some((next.rect.x, top, top + height, &run.style))
+                    Some((next.rect.x, top, top + height, run.style()))
                 }
                 None => {
                     let (top, bottom) = font(run);
-                    Some((run.x_range(offset, offset).0, top, bottom, &run.style))
+                    Some((run.x_range(offset, offset).0, top, bottom, run.style()))
                 }
             }
         }
         CaretPosition::Break(br) => {
-            let end = fragment
-                .lines
-                .iter()
-                .filter(|line| !line.hidden)
-                .find_map(|line| line.end.as_ref().filter(|end| end.br() == Some(br)))?;
+            let (line, end) =
+                fragment
+                    .lines
+                    .iter()
+                    .filter(|line| !line.hidden)
+                    .find_map(|line| {
+                        Some((line, line.end.as_ref()?)).filter(|(_, end)| end.br() == Some(br))
+                    })?;
             let top = end.baseline - end.ascent;
-            Some((end.x(), top, end.baseline + end.descent, &end.style))
+            Some((
+                end.x(&line.runs),
+                top,
+                end.baseline + end.descent,
+                &end.style,
+            ))
         }
         CaretPosition::Empty {
             element,

@@ -457,6 +457,14 @@ pub struct LayoutUpdate {
     /// rest are placed when asked, by paint and hit testing.
     pub clusters_placed: usize,
     pub glyphs_placed: usize,
+    /// What the text fragments of one shaped run in one style share (their
+    /// font, metrics and style), made: one for however many lines the run
+    /// is on, none when kept from the layout before.
+    pub text_runs_made: usize,
+    /// Fonts read for a space's advance, the width of the box a selection
+    /// over a line's end draws: once for the lines ending in the same run
+    /// and style.
+    pub space_advances_read: usize,
 }
 
 /// How a new style differs from the one a box has (Blink's
@@ -1405,6 +1413,10 @@ impl BoxTree {
         let layout = &mut self.last_layout;
         layout.clusters_placed = layout.clusters_placed.saturating_add(text.clusters);
         layout.glyphs_placed = layout.glyphs_placed.saturating_add(text.glyphs);
+        layout.text_runs_made = layout.text_runs_made.saturating_add(text.runs_made);
+        layout.space_advances_read = layout
+            .space_advances_read
+            .saturating_add(text.space_advances_read);
     }
 
     /// Wraps `run` in an anonymous block, unless it is only white space
@@ -2100,7 +2112,7 @@ impl BoxTree {
         let width = (output.size.width - inset.left - inset.right).max(0.0);
         let statics = inline.static_positions(origin, width);
         let placed = if from_atomics {
-            inline.fragments(origin).1
+            inline.atomics_placed(origin)
         } else {
             Vec::new()
         };

@@ -283,7 +283,7 @@ fn text_in_a_contents_element_has_its_font() {
         fn sizes(fragment: &BoxFragment, out: &mut Vec<(f32, f32)>) {
             for line in &fragment.lines {
                 for run in &line.runs {
-                    out.push((run.font_size, line.rect.height));
+                    out.push((run.font_size(), line.rect.height));
                 }
             }
             for child in &fragment.children {

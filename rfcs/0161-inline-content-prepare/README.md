@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 4 段的 4c）
+- 狀態：🚧 已排程：2026-12-05（第 4 段的 4d）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -221,9 +221,17 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 
 **四、一行的 run 和 fragment**（第 4 段第三步）
 
-現在每個文字 fragment 自己配置一個 `Arc<ShapedSpan>`，裡面再各拿一份 `Arc<ShapedText>`、樣式和來源的 `Arc`：取樣上建 fragment 的 3.6 ms 約四分之三是這些計數。Blink 的一行是 `ShapeResultView`（指回 `ShapeResult` 的範圍），每個文字 fragment 也有一個指到它的指標（它現在是計數的還是 GC 管的沒有核對），所以這裡的目標不是零個，是一個 fragment 不要四個。
+現在每個文字 fragment 自己配置一個 `Arc<ShapedSpan>`，裡面再各拿一份 `Arc<ShapedText>`、樣式和來源的 `Arc`：取樣上建 fragment 的 3.6 ms 約四分之三是這些計數。對到行之後，每個文字 fragment 實際做的是：最多三次配置（`Arc<ShapedSpan>`、字型的 bytes 外面再包一層的 `Arc`、`variations` 的 `Arc<[..]>`）、四個計數（shaped text、文字來源、樣式、字型的 blob），粗體字每次重讀字型的表看它有沒有 `wght` 軸。
 
-做法在這一步開始前對到行再提（要看 paint 和 hit test 怎麼拿 fragment 的 glyph，以及 fragment 在 layout 之間被重用時誰擁有 shaped text）。
+Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`FragmentItem` 的文字 item 拿一個 `Member<const ShapeResultView>` 和文字範圍（`TextOffsetRange`），樣式不存、經 `Member<const LayoutObject> layout_object_` 取；`ShapeResultView` 是 `GarbageCollected`，每個文字 item 一個。指標都是 Oilpan 的，複製不計數：每個文字 fragment 一個 GC 物件、零個計數。
+
+做法（「已決定的事項」第 13 條）：同一個 shaped run、同一個樣式的 fragment 共用一份紀錄，放每個 fragment 都一樣的東西（shaped text、文字來源、字型、variations、字級、合成的粗體和斜體、ascent／descent 和裝飾線的量、樣式），第一次用到時建、留在行內內容裡給之後的行和之後的 layout 用；fragment 拿一個指到它的 `Arc`，自己只放這一行才有的（哪一段 glyph、位置、被 `text-overflow` 藏掉的範圍、算出來的 cluster）。每個 fragment 零次配置、一個計數；fragment 仍然自己讀得到全部（paint、hit test 不必連所屬的 box 一起傳），shaped text 由共用紀錄擁有，fragment 活著它就活著。形狀和 Blink 相同（item 自己拿指標），比它少一次配置、多一個計數。
+
+做的時候另外看到、一起改的：
+
+- **留著的紀錄會過期**：tab 對齊在斷行時就地改 shaped text 的寬度（有別人拿著時是換一份），只改畫法的樣式就地換進行內內容。取用留著的紀錄時比對這兩個是不是現在的那一個，不是就重做；debug build 每次取用都照現在的輸入重做一份比對。
+- **每一行的行尾**也各拿一份 glyph 的計數，而且每行重讀一次字型的 `cmap` 和 `hmtx` 算空白的寬度（選取蓋到行尾時畫的那一格）。行尾改成只記「這一行的第幾個 run」（`LineEnd::x`、`kind` 要傳那一行的 `runs`），空白的寬度放在共用的紀錄裡、每份讀一次。`<br>` 的行尾也用它那個 run 的紀錄，不再每行把字型包一次。
+- fragment 的相等原本是 derive 的，現在 shaped text 在共用的紀錄裡、那一段 glyph 在 fragment 裡，要兩邊一起看，改成手寫：照值比，欄位在比較裡全部列出來（加欄位時沒列會編譯不過）。
 
 **五、真的排版時不必要的內容寬度**（第 4 段第四步）：照上面原本寫的，先確認 taffy 的可捲動溢出範圍不變。
 
@@ -285,15 +293,18 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 11. 第 4 段分四步，順序 4a 讀的邊界 → 4b 簡單的行找行尾和內容寬度 → 4c 一行的 run 和 fragment → 4d 真的排版時不必要的內容寬度；每一步各自有測試和 mutation test、各自 commit。4a 一定在前（4b、4c 建在上面）；4b 在 4c 前（目標最大，也是 TodoMVC-Preact-Complex-DOM 要重新量的地方）；4d 最後（估計最小、不依賴邊界，而且要先確認 taffy 算的可捲動溢出範圍不變，確認不過就不做、記進 `docs/performance-gaps.md`）。量測：4a 做完量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM 兩個 suite 確認沒有變慢（約 60 處從直接索引改成呼叫函式）；4b 做完對 TipTap 取樣一次，決定要不要加位置表、4c 和 4d 還剩多少。
 
 12. （2026-12-06）4b 的「簡單的那一段」的條件放寬成「樣式會換行、沒有 `letter-spacing`／`word-spacing`」，`break-spaces` 和 `overflow-wrap` 不是 `normal` 的也走快的路（「目標的形狀」第三節）。原本排除它們是為了讓快的路只有一種空白的規則、沒有緊急斷行；做完量到 TipTap 的 `try_line` 沒有變快，才發現 ProseMirror 的文字正是這兩種，這份 RFC 要解決的 suite 一行都沒走到。放寬的代價是快的路多記兩件事（前一個是不是 `break-spaces` 的空白、最後一個字中間可以斷的地方），debug build 的逐行比對不變。4b 另外加了一項原本沒列的：內容寬度沒有 atomic inline 時只走一遍（讀程式時發現兩遍的輸入相同）。
+13. （2026-12-06）一個文字 fragment 拿一個計數的指標：同一個 shaped run、同一個樣式的 fragment 共用一份紀錄（「目標的形狀」第四節）。不選 fragment 只存索引、共用的表掛在所屬的 box 上（零個計數，和 Blink 的成本相同）：fragment 離開所屬的 box 就讀不了，paint、hit test、選取、DevTools 的 overlay 約兩百個讀的地方都要多傳一個 box，比這個做法多省的只是每個 fragment 一次不競爭的原子加減；之後量到這個計數時再做，讀的地方要再改一次。不選只把每個 run 算一次的東西存起來、形狀不變：留下一次配置和五個計數。
+14. （2026-12-06）整套 Speedometer 等 4d 做完、整個第 4 段一起量一次；4b、4c 各自只量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM（這幾步只動行內的排版）。
 
 ## 待決定
 
-1. 4c 開始前：一個文字 fragment 怎麼不拿四個計數的指標（「目標的形狀」第四節）。
-2. 4b、4c、4d 各自做完要不要量整套 Speedometer。
+（目前沒有。）
 
 ## 之後的可能
 
 - taffy 的 flex 在兩個寬度各排一次 item 的原因。
+- 文字 fragment 剩下的計數：paint 每個 fragment 把字型和 variations 各複製一次進 display list（`DrawGlyphs` 自己拿一份）；每一行的行尾拿一份樣式；fragment 自己的那一個（「已決定的事項」第 13 條）。
+- 只要 atomic inline 的位置時不建文字 fragment（`InlineContent::atomics_placed`，atomic inline 往上交 out-of-flow 的 box 時才走到）。
 - canvas 的 `measureText` 算墨水範圍的成本。
 - 文字裡的位置從 cluster 的編號換成文字位移（「已決定的事項」第 8 條，第 5 段收尾時評估）。
 - 邊界後面省的存法一類一類擴大：加上 inline object、多種 script 但全部 LTR 的文字（script 存成幾個範圍）、有 bidi 的文字（level 存成範圍）；用表的那條路沒剩多少文字在走時，評估要不要全部換成 Blink 的形狀、只留一種。換不掉的差別：文字是 UTF-8（非 ASCII 的文字仍需要 byte 和字元的對應）、字詞快取。
