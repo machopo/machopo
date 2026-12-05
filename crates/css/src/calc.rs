@@ -1296,6 +1296,7 @@ const NO_ELEMENT: ComputeContext<'static> = ComputeContext {
     font_size: 0.0,
     parent_font_size: 0.0,
     root_font_size: 0.0,
+    em_used: None,
     viewport: None,
     system_colors: &gfx::SystemColors::DEFAULT,
     link_colors: crate::values::TextLinkColors::DEFAULT,

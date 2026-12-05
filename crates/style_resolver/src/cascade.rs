@@ -268,17 +268,38 @@ pub fn cascade_blocks(
         root_font_size,
         applies,
     };
-    let hash = MatchedPropertiesCache::hash(&key);
-    let found = cache.borrow_mut().find_hashed(&key, hash);
+    let (base_hash, full_hash) = MatchedPropertiesCache::hashes(&key);
+    let found = {
+        let mut cache = cache.borrow_mut();
+        cache
+            .find_hashed(&key, full_hash)
+            .or_else(|| cache.find_partial_hashed(&key, base_hash, full_hash, env))
+    };
     match found {
         Some(style) => {
-            // What the cache gives is what cascading gives, adjusted.
+            // What the cache gives (full or partial hit) is what cascading gives, adjusted.
             debug_assert_eq!(*style, *styled());
             style
         }
         None => {
-            let style = styled();
-            cache.borrow_mut().add_hashed(&key, hash, &style);
+            let (cascaded, deps_flags) = cascade_declarations_with_deps(
+                blocks,
+                parent,
+                root_font_size,
+                env,
+                applies,
+                animated_font_size,
+            );
+            let (style, adjust_flags) =
+                adjust_with_flags(cascaded, parent, layout_parent, position);
+            let style = Arc::new(style);
+            cache.borrow_mut().add_with_hashes(
+                &key,
+                base_hash,
+                full_hash,
+                &style,
+                deps_flags | adjust_flags,
+            );
             style
         }
     }
@@ -332,8 +353,29 @@ pub fn cascade_declarations(
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
 ) -> Cascaded {
+    cascade_declarations_with_deps(
+        blocks,
+        parent,
+        root_font_size,
+        env,
+        applies,
+        animated_font_size,
+    )
+    .0
+}
+
+/// [`cascade_declarations`] together with `ENTRY_HAS_*` dependency flags
+/// recorded during the cascade for partial-hit validation.
+fn cascade_declarations_with_deps(
+    blocks: &[Block<'_>],
+    parent: &ComputedStyle,
+    root_font_size: f32,
+    env: Environment,
+    applies: fn(LonghandId) -> bool,
+    animated_font_size: Option<f32>,
+) -> (Cascaded, u8) {
     let parents = parent.writing_direction();
-    let (cascaded, flow_relative) = cascade_as(
+    let (cascaded, deps) = cascade_as(
         blocks,
         parent,
         root_font_size,
@@ -343,8 +385,8 @@ pub fn cascade_declarations(
         parents,
     );
     let own = cascaded.style.writing_direction();
-    if !flow_relative || own == parents {
-        return cascaded;
+    if deps & ENTRY_HAS_FLOW_RELATIVE == 0 || own == parents {
+        return (cascaded, deps);
     }
     cascade_as(
         blocks,
@@ -355,7 +397,6 @@ pub fn cascade_declarations(
         animated_font_size,
         own,
     )
-    .0
 }
 
 /// Applies one winning declaration to `style`, substituting `var()` against
@@ -417,7 +458,7 @@ fn cascade_as(
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     writing_direction: computed_style::WritingDirectionMode,
-) -> (Cascaded, bool) {
+) -> (Cascaded, u8) {
     // Pass 1: collect winning custom properties (for `var()`) and the highest-
     // priority `font-size` declaration (every other `em` is relative to it;
     // Blink's high-priority properties). Most blocks carry neither and skip in
@@ -465,12 +506,15 @@ fn cascade_as(
     let variables = own_variables.as_ref().unwrap_or(&parent.variables);
 
     let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
-    let viewport_used = std::cell::Cell::new(false);
+    let inherited_viewport_used = std::cell::Cell::new(false);
+    let non_inherited_viewport_used = std::cell::Cell::new(false);
+    let non_inherited_em_used = std::cell::Cell::new(false);
     let font_cx = ComputeContext {
         font_size: parent.font.size,
         parent_font_size: parent.font.size,
         root_font_size,
-        viewport: Some((env.viewport, &viewport_used)),
+        em_used: None,
+        viewport: Some((env.viewport, &inherited_viewport_used)),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
     };
@@ -502,9 +546,16 @@ fn cascade_as(
     // Pass 2: apply all remaining winning longhands directly from highest
     // priority down, each block from its end so the later of a flow-relative
     // property and its physical counterpart wins. `style.font.size` is final
-    // now, so one `ComputeContext` serves every declaration.
-    let cx = ComputeContext {
+    // now, so separate inherited / non-inherited `ComputeContext`s track
+    // non-inherited `em` and viewport-unit usage independently for partial hits.
+    let cx_inherited = ComputeContext {
         font_size: style.font.size,
+        ..font_cx
+    };
+    let cx_non_inherited = ComputeContext {
+        font_size: style.font.size,
+        em_used: Some(&non_inherited_em_used),
+        viewport: Some((env.viewport, &non_inherited_viewport_used)),
         ..font_cx
     };
     let mut flow_relative = false;
@@ -520,13 +571,18 @@ fn cascade_as(
             let index = id.index();
             if !seen.contains(index) && applies(id) {
                 seen.insert(index);
+                let cx = if id.is_inherited() {
+                    &cx_inherited
+                } else {
+                    &cx_non_inherited
+                };
                 apply_declaration(
                     &mut style,
                     id,
                     declaration,
                     parent,
                     variables,
-                    &cx,
+                    cx,
                     &mut substituted,
                 );
                 if is_author {
@@ -542,8 +598,130 @@ fn cascade_as(
         style.variables = own;
     }
     properties::finish(&mut style, parent);
-    style.has_viewport_units = viewport_used.get();
-    (Cascaded { style, author }, flow_relative)
+    let non_inherited_viewport = non_inherited_viewport_used.get();
+    style.has_viewport_units = inherited_viewport_used.get() || non_inherited_viewport;
+    let mut deps = 0;
+    if non_inherited_em_used.get() {
+        deps |= ENTRY_HAS_NON_INHERITED_EM;
+    }
+    if flow_relative {
+        deps |= ENTRY_HAS_FLOW_RELATIVE;
+    }
+    if non_inherited_viewport {
+        deps |= ENTRY_HAS_NON_INHERITED_VIEWPORT;
+    }
+    (Cascaded { style, author }, deps)
+}
+
+/// Applies only custom properties and inherited longhand declarations from
+/// `blocks` onto `style` (which already holds `parent`'s inherited values and
+/// a cached entry's non-inherited fields) for an MPC partial hit.
+fn cascade_inherited_only(
+    style: &mut ComputedStyle,
+    blocks: &[Block<'_>],
+    parent: &ComputedStyle,
+    root_font_size: f32,
+    env: Environment,
+    applies: fn(LonghandId) -> bool,
+) {
+    let mut custom: Vec<(&Arc<str>, CustomDeclared<'_>)> = Vec::new();
+    let mut custom_seen: Option<rustc_hash::FxHashSet<&str>> = None;
+    let mut font_size_decl: Option<&Declaration> = None;
+    let want_font_size = applies(LonghandId::FontSize);
+    for (_, block, important, _) in blocks.iter().rev() {
+        if block.has_custom(*important) {
+            for (name, value) in block.custom_declarations(*important) {
+                let is_new = match &mut custom_seen {
+                    Some(set) => set.insert(name),
+                    None if custom.len() < 8 => {
+                        !custom.iter().any(|(existing, _)| ***existing == **name)
+                    }
+                    None => {
+                        let mut set: rustc_hash::FxHashSet<&str> =
+                            custom.iter().map(|(existing, _)| &***existing).collect();
+                        let inserted = set.insert(name);
+                        custom_seen = Some(set);
+                        inserted
+                    }
+                };
+                if is_new {
+                    custom.push((name, CustomDeclared::new(value)));
+                }
+            }
+        }
+        if want_font_size && font_size_decl.is_none() && block.has_font_size(*important) {
+            font_size_decl = block
+                .declarations(*important)
+                .rev()
+                .find(|declaration| declaration.id == LonghandId::FontSize);
+        }
+    }
+
+    let own_variables =
+        (!custom.is_empty()).then(|| compute_custom_properties(&parent.variables, &custom));
+    let variables = own_variables.as_ref().unwrap_or(&parent.variables);
+
+    let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
+    let inherited_viewport_used = std::cell::Cell::new(false);
+    let font_cx = ComputeContext {
+        font_size: parent.font.size,
+        parent_font_size: parent.font.size,
+        root_font_size,
+        em_used: None,
+        viewport: Some((env.viewport, &inherited_viewport_used)),
+        system_colors: &env.system_colors,
+        link_colors: env.link_colors,
+    };
+
+    let mut seen = Declared::default();
+    if let Some(declaration) = font_size_decl {
+        apply_declaration(
+            style,
+            LonghandId::FontSize,
+            declaration,
+            parent,
+            variables,
+            &font_cx,
+            &mut substituted,
+        );
+        seen.insert(LonghandId::FontSize.index());
+    }
+
+    let cx = ComputeContext {
+        font_size: style.font.size,
+        ..font_cx
+    };
+    for (_, block, important, _) in blocks.iter().rev() {
+        if !block.has_inherited(*important) {
+            continue;
+        }
+        for declaration in block.declarations(*important).rev() {
+            let id = declaration.id;
+            if !id.is_inherited() {
+                continue;
+            }
+            let index = id.index();
+            if !seen.contains(index) && applies(id) {
+                seen.insert(index);
+                apply_declaration(
+                    style,
+                    id,
+                    declaration,
+                    parent,
+                    variables,
+                    &cx,
+                    &mut substituted,
+                );
+            }
+        }
+    }
+
+    if let Some(own) = own_variables {
+        style.variables = own;
+    }
+    if inherited_viewport_used.get() {
+        style.has_viewport_units = true;
+    }
 }
 
 /// The longhands a cascade has a winning declaration for (Blink's
@@ -593,6 +771,15 @@ pub fn adjust(
     layout_parent: &ComputedStyle,
     position: Position,
 ) -> ComputedStyle {
+    adjust_with_flags(cascaded, parent, layout_parent, position).0
+}
+
+fn adjust_with_flags(
+    cascaded: Cascaded,
+    parent: &ComputedStyle,
+    layout_parent: &ComputedStyle,
+    position: Position,
+) -> (ComputedStyle, u8) {
     let Position {
         is_root,
         in_flex_or_grid,
@@ -631,8 +818,11 @@ pub fn adjust(
     // An ancestor's text decorations aren't drawn in an atomic inline, a
     // float or an out-of-flow box, which start with their own (css-text-
     // decor 3, "Line Decoration"; Blink's `StopPropagateTextDecorations`).
-    if display.is_atomic_inline() || style.float != Float::None || style.is_out_of_flow() {
-        let decorations = style.applied_text_decorations_from(&Default::default());
+    let stop_propagate =
+        display.is_atomic_inline() || style.float != Float::None || style.is_out_of_flow();
+    if stop_propagate {
+        let empty = ComputedStyle::empty_applied_text_decorations();
+        let decorations = style.applied_text_decorations_from(&empty);
         if decorations != style.rare_inherited.applied_text_decorations {
             style.rare_inherited_mut().applied_text_decorations = decorations;
         }
@@ -691,7 +881,16 @@ pub fn adjust(
         }
         _ => {}
     }
-    style
+    let mut flags = 0;
+    if stop_propagate {
+        flags |= ENTRY_STOP_PROPAGATE_DECORATIONS;
+    }
+    // `theme::adjust_style` computes `SearchFieldCancelButton`'s auto size
+    // from `style.font.size`.
+    if style.effective_appearance == computed_style::EffectiveAppearance::SearchFieldCancelButton {
+        flags |= ENTRY_HAS_NON_INHERITED_EM;
+    }
+    (style, flags)
 }
 
 /// A declaration block in the cascade: where it sorts, whether it adds its
@@ -748,47 +947,70 @@ pub fn push_block<'a>(
     }
 }
 
-/// Ways per set and number of sets in [`MatchedPropertiesCache`] (4,096 slots
-/// total, lazily allocated on first insert; set-associative layout with
-/// packed tags like Ladybird's `MatchedDeclarationsCache`).
+/// Ways per set and number of sets in [`MatchedPropertiesCache`] (4,096 main
+/// full-hit slots + 2,048 non-inherited partial-hit slots, both lazily
+/// allocated on first insert; set-associative layout with packed tags).
 const CACHE_WAYS: usize = 4;
+const PARTIAL_WAYS: usize = 2;
 const CACHE_SETS: usize = 1024;
 const CACHE_SET_MASK: usize = CACHE_SETS - 1;
 
-/// Maximum number of cascades [`MatchedPropertiesCache`] retains at once.
+/// Dependency and adjustment flags stored on each [`CacheEntry`] for partial
+/// hit validation (all 6 bits pack into one `u8`).
+const ENTRY_HAS_NON_INHERITED_EM: u8 = 1 << 0;
+const ENTRY_HAS_FLOW_RELATIVE: u8 = 1 << 1;
+const ENTRY_HAS_NON_INHERITED_VAR: u8 = 1 << 2;
+const ENTRY_HAS_NON_INHERITED_VIEWPORT: u8 = 1 << 3;
+const ENTRY_STOP_PROPAGATE_DECORATIONS: u8 = 1 << 4;
+const ENTRY_HAS_INHERITED_OR_CUSTOM: u8 = 1 << 5;
+
+/// Maximum number of cascades [`MatchedPropertiesCache`] retains at once in
+/// its main full-hit table.
 pub const MATCHED_PROPERTIES_CACHE_SIZE: usize = CACHE_SETS * CACHE_WAYS;
 
 #[derive(Default)]
 struct CacheBucket {
     /// Full 64-bit hashes of each way in MRU order (index 0 is most recent);
     /// `0` marks an empty way so misses scan one cache line without touching
-    /// any `Box<CacheEntry>`.
+    /// any `Arc<CacheEntry>`.
     hashes: [u64; CACHE_WAYS],
-    entries: [Option<Box<CacheEntry>>; CACHE_WAYS],
+    entries: [Option<Arc<CacheEntry>>; CACHE_WAYS],
+}
+
+#[derive(Default)]
+struct PartialBucket {
+    /// Non-inherited 64-bit base hashes of each way in MRU order; `0` marks an
+    /// empty way (32 bytes per bucket, sharing `Arc<CacheEntry>` with the main
+    /// table).
+    hashes: [u64; PARTIAL_WAYS],
+    entries: [Option<Arc<CacheEntry>>; PARTIAL_WAYS],
 }
 
 /// What cascading sets of declaration blocks gave (Blink's
-/// `MatchedPropertiesCache`), for an element (or a pseudo-element) whose
-/// declarations, parent's inherited values and environment are those of
-/// one cascaded before: elements alike (a list's items, each a repeated
-/// component) cascade once. Organized as a lazily allocated 4-way
-/// set-associative cache with MRU/LRU replacement per set and 1st-hit
-/// admission (as Blink and Ladybird), keyed on the blocks, position,
-/// root font size and the parent's core inherited scalar values so distinct
-/// parents don't thrash one slot while still sharing across parents whose
-/// inherited values match. An entry keeps the rules it is of: no other block
-/// is at their address while it is here (their `url()`s resolved as they
-/// were parsed). Cleared when the document's sheets change (a shadow tree's
-/// sheets aren't looked at: many come and go).
+/// `MatchedPropertiesCache`), supporting both full hits (same rules, position,
+/// root font size, and parent inherited values) and non-inherited partial hits
+/// (same rules, position, and root font size under a different parent).
+///
+/// Uses a dual set-associative layout with prefix-reused hashing:
+/// - Main table (`1024 × 4` = 64 KB): keyed on the full hash including
+///   `parent.hash_inherited_summary()`, preserving multi-parent full hits with
+///   zero thrashing and zero partial-table touches on full hit.
+/// - Partial table (`1024 × 2` = 32 KB): keyed on the non-inherited base hash
+///   (reusing the same `FxHasher` prefix) and sharing `Arc<CacheEntry>` with
+///   the main table; consulted only on full miss, with partial-hit results
+///   backfilled into the main table so subsequent siblings full-hit.
 #[derive(Default)]
 pub struct MatchedPropertiesCache {
     buckets: Vec<CacheBucket>,
+    partial_buckets: Vec<PartialBucket>,
     len: usize,
     /// Environment all currently stored entries were cascaded under; when
     /// viewport, system colors, or link colors change, the cache clears.
     env: Option<Environment>,
-    /// How many cascades it has given, so far (for tests).
+    /// How many full-hit cascades it has given so far (for tests).
     pub hits: usize,
+    /// How many partial-hit cascades it has given so far (for tests).
+    pub partial_hits: usize,
 }
 
 /// What a cascade is looked for in the matched properties cache with.
@@ -813,12 +1035,15 @@ pub struct CacheEntry {
     /// Adjusted for its position: what each element with the key gets,
     /// shared.
     pub style: Arc<ComputedStyle>,
+    /// Packed `ENTRY_*` dependency and adjustment flags for partial hits.
+    flags: u8,
 }
 
 /// A block of a cached cascade: only the `(is_author, important, source)`
 /// fields that `cascade_declarations` actually reads (16 bytes total). Slice
 /// order already fixes cascade order, so `CascadePriority`'s `tree`,
 /// `specificity`, `order`, and `style_attribute` need not be stored.
+#[derive(Clone)]
 pub enum CachedBlock {
     RuleUaNormal(Arc<StyleRule>),
     RuleUaImportant(Arc<StyleRule>),
@@ -888,6 +1113,19 @@ impl CachedBlock {
             _ => false,
         }
     }
+
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::RuleUaNormal(a), Self::RuleUaNormal(b))
+            | (Self::RuleUaImportant(a), Self::RuleUaImportant(b))
+            | (Self::RuleAuthorNormal(a), Self::RuleAuthorNormal(b))
+            | (Self::RuleAuthorImportant(a), Self::RuleAuthorImportant(b)) => Arc::ptr_eq(a, b),
+            (Self::HintsNormal(a), Self::HintsNormal(b))
+            | (Self::HintsImportant(a), Self::HintsImportant(b)) => Arc::ptr_eq(a, b) || **a == **b,
+            _ => false,
+        }
+    }
 }
 
 #[inline]
@@ -939,7 +1177,11 @@ impl MatchedPropertiesCache {
                 .all(|(.., source)| !matches!(source, BlockSource::Own))
     }
 
-    pub fn hash(key: &CacheKey<'_, '_>) -> u64 {
+    /// Computes `(base_hash, full_hash)` in a single pass over `key.blocks`
+    /// and `key.position`: `base_hash` omits `parent` (for partial-hit lookup),
+    /// and `full_hash` continues the same `FxHasher` with `parent`'s core
+    /// inherited summary (for multi-parent full-hit lookup).
+    pub fn hashes(key: &CacheKey<'_, '_>) -> (u64, u64) {
         use std::hash::{Hash, Hasher};
         let mut hasher = rustc_hash::FxHasher::default();
         for (priority, _, important, source) in key.blocks {
@@ -969,16 +1211,23 @@ impl MatchedPropertiesCache {
             pseudo,
         )
             .hash(&mut hasher);
-        key.parent.hash_inherited_summary(&mut hasher);
         let root_font_bits = if key.root_font_size == 0.0 {
             0
         } else {
             key.root_font_size.to_bits()
         };
         hasher.write_u32(root_font_bits);
-        let hash = hasher.finish();
+        let base_raw = hasher.finish();
         // Reserve `0` for empty bucket ways.
-        if hash == 0 { 1 } else { hash }
+        let base_hash = if base_raw == 0 { 1 } else { base_raw };
+        key.parent.hash_inherited_summary(&mut hasher);
+        let full_raw = hasher.finish();
+        let full_hash = if full_raw == 0 { 1 } else { full_raw };
+        (base_hash, full_hash)
+    }
+
+    pub fn hash(key: &CacheKey<'_, '_>) -> u64 {
+        Self::hashes(key).1
     }
 
     pub fn find(&mut self, key: &CacheKey<'_, '_>) -> Option<Arc<ComputedStyle>> {
@@ -1009,6 +1258,98 @@ impl MatchedPropertiesCache {
         None
     }
 
+    /// Looks up a non-inherited template in the partial table on full miss,
+    /// applies inherited declarations and adjustments for `key.parent`, and
+    /// backfills the resulting style into the main full-hit table so
+    /// subsequent siblings with the same parent take the O(1) full-hit path.
+    fn find_partial_hashed(
+        &mut self,
+        key: &CacheKey<'_, '_>,
+        base_hash: u64,
+        full_hash: u64,
+        env: Environment,
+    ) -> Option<Arc<ComputedStyle>> {
+        if self.partial_buckets.is_empty() {
+            return None;
+        }
+        let partial_idx = set_index(base_hash);
+        let mut matched: Option<(usize, Arc<ComputedStyle>, Arc<CacheEntry>)> = None;
+        {
+            let bucket = &self.partial_buckets[partial_idx];
+            for way in 0..PARTIAL_WAYS {
+                if bucket.hashes[way] == base_hash
+                    && let Some(entry) = bucket.entries[way].as_ref()
+                    && entry.matches_base(key)
+                    && let Some(style) = try_partial_hit(entry, key, env)
+                {
+                    matched = Some((way, style, entry.clone()));
+                    break;
+                }
+            }
+        }
+        let (way, style, template) = matched?;
+        if way != 0 {
+            let bucket = &mut self.partial_buckets[partial_idx];
+            bucket.hashes.swap(0, way);
+            bucket.entries.swap(0, way);
+        }
+        self.partial_hits = self.partial_hits.wrapping_add(1);
+        // Backfill the main full-hit table so subsequent elements under the
+        // same parent hit the main table in O(1) without touching the partial
+        // table. Leave `partial_buckets` untouched: `template` already sits at
+        // way 0 for this `(base_hash, dependency signature)`.
+        if !style.explicit_inheritance {
+            let main_entry = Arc::new(CacheEntry {
+                blocks: template.blocks.clone(),
+                parent: key
+                    .shared_parent
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(key.parent.clone())),
+                position: key.position,
+                root_font_size: key.root_font_size,
+                applies: key.applies,
+                style: style.clone(),
+                flags: template.flags,
+            });
+            self.insert_main_entry(full_hash, main_entry);
+        }
+        Some(style)
+    }
+
+    fn insert_main_entry(&mut self, full_hash: u64, entry: Arc<CacheEntry>) {
+        if self.buckets.is_empty() {
+            self.buckets = (0..CACHE_SETS).map(|_| CacheBucket::default()).collect();
+        }
+        let bucket = &mut self.buckets[set_index(full_hash)];
+        if bucket.entries[CACHE_WAYS - 1].is_none() {
+            self.len = self.len.saturating_add(1);
+        }
+        bucket.hashes.rotate_right(1);
+        bucket.entries.rotate_right(1);
+        bucket.hashes[0] = full_hash;
+        bucket.entries[0] = Some(entry);
+    }
+
+    fn insert_partial_entry(&mut self, base_hash: u64, entry: Arc<CacheEntry>) {
+        if self.partial_buckets.is_empty() {
+            self.partial_buckets = (0..CACHE_SETS).map(|_| PartialBucket::default()).collect();
+        }
+        let bucket = &mut self.partial_buckets[set_index(base_hash)];
+        // If way 0 already holds an entry with the exact same base key and
+        // dependency signature, replace it in place rather than evicting way 1.
+        if bucket.hashes[0] == base_hash
+            && let Some(existing) = bucket.entries[0].as_deref()
+            && existing.same_partial_slot(&entry)
+        {
+            bucket.entries[0] = Some(entry);
+            return;
+        }
+        bucket.hashes.rotate_right(1);
+        bucket.entries.rotate_right(1);
+        bucket.hashes[0] = base_hash;
+        bucket.entries[0] = Some(entry);
+    }
+
     /// Keeps what `key`'s blocks gave at the MRU slot of its set (evicting
     /// the LRU slot if full), except for an explicit `inherit` of a
     /// non-inherited property where the parent's non-inherited values count.
@@ -1021,9 +1362,41 @@ impl MatchedPropertiesCache {
         if style.explicit_inheritance {
             return;
         }
-        if self.buckets.is_empty() {
-            self.buckets = (0..CACHE_SETS).map(|_| CacheBucket::default()).collect();
+        let entry = self.build_entry(key, style, 0);
+        self.insert_main_entry(hash, entry);
+    }
+
+    fn add_with_hashes(
+        &mut self,
+        key: &CacheKey<'_, '_>,
+        base_hash: u64,
+        full_hash: u64,
+        style: &Arc<ComputedStyle>,
+        cascade_flags: u8,
+    ) {
+        if style.explicit_inheritance {
+            return;
         }
+        let mut flags = cascade_flags;
+        for (_, block, important, _) in key.blocks {
+            if block.has_non_inherited_var() {
+                flags |= ENTRY_HAS_NON_INHERITED_VAR;
+            }
+            if block.has_inherited(*important) || block.has_custom(*important) {
+                flags |= ENTRY_HAS_INHERITED_OR_CUSTOM;
+            }
+        }
+        let entry = self.build_entry(key, style, flags);
+        self.insert_partial_entry(base_hash, entry.clone());
+        self.insert_main_entry(full_hash, entry);
+    }
+
+    fn build_entry(
+        &self,
+        key: &CacheKey<'_, '_>,
+        style: &Arc<ComputedStyle>,
+        flags: u8,
+    ) -> Arc<CacheEntry> {
         let blocks = key
             .blocks
             .iter()
@@ -1031,7 +1404,7 @@ impl MatchedPropertiesCache {
                 CachedBlock::from_block(*priority, block, *important, source)
             })
             .collect();
-        let entry = Box::new(CacheEntry {
+        Arc::new(CacheEntry {
             blocks,
             parent: key
                 .shared_parent
@@ -1041,28 +1414,165 @@ impl MatchedPropertiesCache {
             root_font_size: key.root_font_size,
             applies: key.applies,
             style: style.clone(),
-        });
-        let bucket = &mut self.buckets[set_index(hash)];
-        if bucket.entries[CACHE_WAYS - 1].is_none() {
-            self.len = self.len.saturating_add(1);
-        }
-        bucket.hashes.rotate_right(1);
-        bucket.entries.rotate_right(1);
-        bucket.hashes[0] = hash;
-        bucket.entries[0] = Some(entry);
+            flags,
+        })
     }
 
     pub fn clear(&mut self) {
         for bucket in &mut self.buckets {
             *bucket = CacheBucket::default();
         }
+        for bucket in &mut self.partial_buckets {
+            *bucket = PartialBucket::default();
+        }
         self.len = 0;
         self.env = None;
     }
 }
 
+/// Attempts a partial hit against `entry` for `key`: copies non-inherited
+/// fields from `entry.style` onto `key.parent`'s inherited fields, cascades
+/// any inherited or custom declarations in `key.blocks`, verifies the four
+/// non-inherited dependency conditions (`em`, flow-relative, `var()`, and
+/// `::marker`), and runs inherited post-cascade adjustments.
+fn try_partial_hit(
+    entry: &CacheEntry,
+    key: &CacheKey<'_, '_>,
+    env: Environment,
+) -> Option<Arc<ComputedStyle>> {
+    if entry.has_non_inherited_var() && key.parent.variables != entry.parent.variables {
+        return None;
+    }
+    if key.position.pseudo == Some(PseudoId::Marker)
+        && key.parent.rare_inherited.list_style_position
+            != entry.parent.rare_inherited.list_style_position
+    {
+        return None;
+    }
+
+    let has_inherited = entry.has_inherited_or_custom();
+    if !has_inherited {
+        if entry.has_non_inherited_em() && key.parent.font.size != entry.style.font.size {
+            return None;
+        }
+        if entry.has_flow_relative()
+            && key.parent.writing_direction() != entry.style.writing_direction()
+        {
+            return None;
+        }
+    }
+
+    let mut style = ComputedStyle::from_inherited_and_non_inherited(
+        key.parent,
+        &entry.style,
+        entry.has_non_inherited_viewport(),
+    );
+    if has_inherited {
+        cascade_inherited_only(
+            &mut style,
+            key.blocks,
+            key.parent,
+            key.root_font_size,
+            env,
+            key.applies,
+        );
+        if entry.has_non_inherited_em() && style.font.size != entry.style.font.size {
+            return None;
+        }
+        if entry.has_flow_relative() && style.writing_direction() != entry.style.writing_direction()
+        {
+            return None;
+        }
+    }
+
+    style.inside_blocking_wheel_event_handler |= key.position.blocking_wheel;
+    if matches!(
+        style.effective_appearance,
+        computed_style::EffectiveAppearance::Menulist
+            | computed_style::EffectiveAppearance::MenulistButton
+    ) {
+        style.line_height = computed_style::LineHeight::Normal;
+    }
+    if entry.stop_propagate_decorations() {
+        if !style.rare_inherited.applied_text_decorations.is_empty()
+            || !style.text_decoration_line.is_none()
+        {
+            let empty = ComputedStyle::empty_applied_text_decorations();
+            let decorations = style.applied_text_decorations_from(&empty);
+            if decorations != style.rare_inherited.applied_text_decorations {
+                style.rare_inherited_mut().applied_text_decorations = decorations;
+            }
+        }
+    } else if !style.text_decoration_line.is_none() {
+        let decorations = style
+            .applied_text_decorations_from(&key.parent.rare_inherited.applied_text_decorations);
+        if !Arc::ptr_eq(&decorations, &style.rare_inherited.applied_text_decorations) {
+            style.rare_inherited_mut().applied_text_decorations = decorations;
+        }
+    }
+    if key.position.pseudo == Some(PseudoId::Marker)
+        && style.rare_inherited.text_indent != LengthPercentage::Px(0.0)
+    {
+        style.rare_inherited_mut().text_indent = LengthPercentage::Px(0.0);
+    }
+    Some(Arc::new(style))
+}
+
 impl CacheEntry {
-    pub fn matches(&self, key: &CacheKey<'_, '_>) -> bool {
+    #[inline]
+    fn has_non_inherited_em(&self) -> bool {
+        self.flags & ENTRY_HAS_NON_INHERITED_EM != 0
+    }
+
+    #[inline]
+    fn has_flow_relative(&self) -> bool {
+        self.flags & ENTRY_HAS_FLOW_RELATIVE != 0
+    }
+
+    #[inline]
+    fn has_non_inherited_var(&self) -> bool {
+        self.flags & ENTRY_HAS_NON_INHERITED_VAR != 0
+    }
+
+    #[inline]
+    fn has_non_inherited_viewport(&self) -> bool {
+        self.flags & ENTRY_HAS_NON_INHERITED_VIEWPORT != 0
+    }
+
+    #[inline]
+    fn stop_propagate_decorations(&self) -> bool {
+        self.flags & ENTRY_STOP_PROPAGATE_DECORATIONS != 0
+    }
+
+    #[inline]
+    fn has_inherited_or_custom(&self) -> bool {
+        self.flags & ENTRY_HAS_INHERITED_OR_CUSTOM != 0
+    }
+
+    /// Whether `self` and `other` represent the same partial-hit template
+    /// (same base key and same dependency values), so inserting `other` can
+    /// overwrite `self` in place without evicting the other way.
+    fn same_partial_slot(&self, other: &Self) -> bool {
+        self.flags == other.flags
+            && self.position == other.position
+            && self.root_font_size.to_bits() == other.root_font_size.to_bits()
+            && std::ptr::fn_addr_eq(self.applies, other.applies)
+            && self.blocks.len() == other.blocks.len()
+            && self
+                .blocks
+                .iter()
+                .zip(&other.blocks)
+                .all(|(a, b)| a.same(b))
+            && (!self.has_non_inherited_em() || self.style.font.size == other.style.font.size)
+            && (!self.has_flow_relative()
+                || self.style.writing_direction() == other.style.writing_direction())
+            && (!self.has_non_inherited_var() || self.parent.variables == other.parent.variables)
+            && (self.position.pseudo != Some(PseudoId::Marker)
+                || self.parent.rare_inherited.list_style_position
+                    == other.parent.rare_inherited.list_style_position)
+    }
+
+    pub fn matches_base(&self, key: &CacheKey<'_, '_>) -> bool {
         self.blocks.len() == key.blocks.len()
             && self.position == key.position
             && self.root_font_size.to_bits() == key.root_font_size.to_bits()
@@ -1072,6 +1582,10 @@ impl CacheEntry {
                     cached.matches(*priority, block, *important, source)
                 },
             )
+    }
+
+    pub fn matches(&self, key: &CacheKey<'_, '_>) -> bool {
+        self.matches_base(key)
             && (key
                 .shared_parent
                 .is_some_and(|parent| Arc::ptr_eq(parent, &self.parent))
@@ -1414,5 +1928,361 @@ mod tests {
         cache.add(&key_with(&author_normal_high, &parent), &style);
         assert_eq!(cache.len(), 1);
         assert!(cache.find(&key_with(&author_normal_low, &parent)).is_some());
+    }
+
+    #[test]
+    fn partial_hit_shares_non_inherited_groups_backfills_main_and_guards_deps() {
+        let parse_rule = |css: &str| {
+            let sheet = css::stylesheet::Stylesheet::parse(
+                css,
+                Origin::Author,
+                &mut css::stylesheet::ParseLog::default(),
+            );
+            match &sheet.rules[0] {
+                css::CssRule::Style(rule) => rule.clone(),
+                _ => panic!("expected style rule"),
+            }
+        };
+        fn block_of(rule: &Arc<StyleRule>, order: usize, important: bool) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(Origin::Author, important),
+                    tree: CascadePriority::tree(0, important),
+                    style_attribute: false,
+                    specificity: 10,
+                    order,
+                },
+                &rule.block,
+                important,
+                BlockSource::Rule(rule),
+            )
+        }
+        let parent_with = |mutate: fn(&mut ComputedStyle)| {
+            let mut s = ComputedStyle::initial();
+            mutate(&mut s);
+            Arc::new(s)
+        };
+        let env = test_env();
+        let cache = RefCell::new(MatchedPropertiesCache::default());
+        cache.borrow_mut().sync_environment(env);
+
+        let run = |blocks: &[Block<'_>], parent: &Arc<ComputedStyle>, position: Position| {
+            cascade_blocks(
+                blocks,
+                parent,
+                parent,
+                position,
+                16.0,
+                env,
+                |_| true,
+                None,
+                Some(parent),
+                Some(&cache),
+            )
+        };
+
+        // 1. Pure non-inherited rule: partial hit shares all non-inherited Arcs,
+        // backfills main table for subsequent siblings, and keeps original parent full-hitting.
+        let r_box = parse_rule(
+            ".a { width: 50px; padding: 8px; border: 1px solid red; flex-grow: 2; transform: rotate(1deg); }",
+        );
+        let b_box = [block_of(&r_box, 1, false)];
+        let p_red = parent_with(|s| s.color = gfx::Color::rgb(255, 0, 0));
+        let p_blue = parent_with(|s| s.color = gfx::Color::rgb(0, 0, 255));
+
+        let s1 = run(&b_box, &p_red, test_position());
+        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (0, 0));
+        let s2 = run(&b_box, &p_blue, test_position());
+        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (0, 1));
+        assert_eq!(s2.color, p_blue.color);
+        assert!(Arc::ptr_eq(&s1.box_data, &s2.box_data));
+        assert!(Arc::ptr_eq(&s1.surround, &s2.surround));
+        assert!(Arc::ptr_eq(&s1.border, &s2.border));
+        assert!(Arc::ptr_eq(&s1.flex, &s2.flex));
+        assert!(Arc::ptr_eq(&s1.effects, &s2.effects));
+        // Backfilled into main table: second blue sibling full-hits; red parent still full-hits.
+        let s3 = run(&b_box, &p_blue, test_position());
+        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (1, 1));
+        assert!(Arc::ptr_eq(&s2, &s3));
+        let s4 = run(&b_box, &p_red, test_position());
+        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (2, 1));
+        assert!(Arc::ptr_eq(&s1, &s4));
+
+        // 2. Inherited + custom + inherited `var()` rule: still partial-hits even
+        // when parent's custom property changes, and invalid `font-size: var(--bad)`
+        // does not fall through to lower priority.
+        let r_low = parse_rule(".i { font-size: 24px; color: black; padding: 4px; }");
+        let r_high = parse_rule(".i { --x: 1; font-size: var(--bad); color: var(--fg); }");
+        let b_inh = [block_of(&r_low, 1, false), block_of(&r_high, 2, false)];
+        let p_var1 = parent_with(|s| s.variables.set("--fg".into(), Some("red".into())));
+        let p_var2 = parent_with(|s| s.variables.set("--fg".into(), Some("lime".into())));
+        let si1 = run(&b_inh, &p_var1, test_position());
+        let before = cache.borrow().partial_hits;
+        let si2 = run(&b_inh, &p_var2, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(Arc::ptr_eq(&si1.surround, &si2.surround));
+        assert_eq!(si2.color, gfx::Color::rgb(0, 255, 0));
+        assert_eq!(si2.font.size, 16.0);
+        assert_eq!(si2.variables.get("--x").map(|v| &**v), Some("1"));
+
+        // Relative `font-size: calc(2em + 0px)` evaluates `em` via `cx.font_size`;
+        // Pass 1 must mark `FontSize` seen so Pass 2 does not double it.
+        let r_calc_fs = parse_rule(".cfs { font-size: calc(2em + 0px); padding: 4px; }");
+        let b_calc_fs = [block_of(&r_calc_fs, 1, false)];
+        let _scfs1 = run(&b_calc_fs, &p_red, test_position());
+        let before = cache.borrow().partial_hits;
+        let scfs2 = run(&b_calc_fs, &p_blue, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert_eq!(scfs2.font.size, 32.0);
+
+        // 3. `em` dependency guard + 2-way partial bucket keeping two font sizes alive.
+        let r_em = parse_rule(".e { width: 2em; padding: 3px; }");
+        let b_em = [block_of(&r_em, 1, false)];
+        let p16_a = parent_with(|s| {
+            s.font_mut().size = 16.0;
+            s.color = gfx::Color::rgb(1, 0, 0);
+        });
+        let p16_b = parent_with(|s| {
+            s.font_mut().size = 16.0;
+            s.color = gfx::Color::rgb(2, 0, 0);
+        });
+        let p20_a = parent_with(|s| {
+            s.font_mut().size = 20.0;
+            s.color = gfx::Color::rgb(3, 0, 0);
+        });
+        let p16_c = parent_with(|s| {
+            s.font_mut().size = 16.0;
+            s.color = gfx::Color::rgb(4, 0, 0);
+        });
+        let se1 = run(&b_em, &p16_a, test_position());
+        let before = cache.borrow().partial_hits;
+        let se2 = run(&b_em, &p16_b, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(Arc::ptr_eq(&se1.box_data, &se2.box_data));
+        // Different font size declines partial hit and stores 20px in way 0 (16px moves to way 1).
+        let before = cache.borrow().partial_hits;
+        let se3 = run(&b_em, &p20_a, test_position());
+        assert_eq!(cache.borrow().partial_hits, before);
+        assert_eq!(
+            se3.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(40.0))
+        );
+        // 16px still hits way 1 in the 2-way partial bucket!
+        let se4 = run(&b_em, &p16_c, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(Arc::ptr_eq(&se1.box_data, &se4.box_data));
+
+        // Rule overriding `font-size` to fixed 20px with `width: 2em`: partial-hits
+        // across parents with different font sizes because own `font.size` matches.
+        let r_fixed_em = parse_rule(".fe { font-size: 20px; width: 2em; }");
+        let b_fixed_em = [block_of(&r_fixed_em, 1, false)];
+        let sf1 = run(&b_fixed_em, &p16_a, test_position());
+        let before = cache.borrow().partial_hits;
+        let sf2 = run(&b_fixed_em, &p20_a, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(Arc::ptr_eq(&sf1.box_data, &sf2.box_data));
+
+        // Rule with `font-size: 2em; width: 2em;`: declines partial hit when own `font.size` differs.
+        let r_rel_em = parse_rule(".re { font-size: 2em; width: 2em; }");
+        let b_rel_em = [block_of(&r_rel_em, 1, false)];
+        let _sr1 = run(&b_rel_em, &p16_a, test_position());
+        let before = cache.borrow().partial_hits;
+        let sr2 = run(&b_rel_em, &p20_a, test_position());
+        assert_eq!(cache.borrow().partial_hits, before);
+        assert_eq!(
+            sr2.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(80.0))
+        );
+
+        // `SearchFieldCancelButton` sizes from `style.font.size`: declines partial hit on font-size change.
+        let r_auto = parse_rule(".btn { appearance: auto; }");
+        let b_auto = [block_of(&r_auto, 1, false)];
+        let cancel_pos = Position {
+            control: theme::Control::for_part("-webkit-search-cancel-button"),
+            ..test_position()
+        };
+        let sc1 = run(&b_auto, &p16_a, cancel_pos);
+        let before = cache.borrow().partial_hits;
+        let sc2 = run(&b_auto, &p20_a, cancel_pos);
+        assert_eq!(cache.borrow().partial_hits, before);
+        assert_ne!(sc1.box_data.width, sc2.box_data.width);
+
+        // 4. Flow-relative guard: declines when writing direction differs, succeeds when same.
+        let r_flow = parse_rule(".fl { margin-inline-start: 10px; }");
+        let b_flow = [block_of(&r_flow, 1, false)];
+        let p_rtl = parent_with(|s| {
+            s.rare_inherited_mut().direction = computed_style::Direction::Rtl;
+        });
+        let sfl1 = run(&b_flow, &p_red, test_position());
+        let before = cache.borrow().partial_hits;
+        let sfl2 = run(&b_flow, &p_blue, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(Arc::ptr_eq(&sfl1.surround, &sfl2.surround));
+        let before = cache.borrow().partial_hits;
+        let sfl3 = run(&b_flow, &p_rtl, test_position());
+        assert_eq!(cache.borrow().partial_hits, before);
+        assert_eq!(
+            sfl3.surround.margin.right,
+            computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(10.0))
+        );
+
+        // Flow-relative + inherited property (`color: red`) without `direction`:
+        // declines partial hit when parent's direction differs (tests post-inherited check).
+        let r_flow_inh = parse_rule(".fli { color: red; margin-inline-start: 14px; }");
+        let b_flow_inh = [block_of(&r_flow_inh, 1, false)];
+        let _sfli1 = run(&b_flow_inh, &p_red, test_position());
+        let before = cache.borrow().partial_hits;
+        let sfli2 = run(&b_flow_inh, &p_rtl, test_position());
+        assert_eq!(cache.borrow().partial_hits, before);
+        assert_eq!(
+            sfli2.surround.margin.right,
+            computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(14.0))
+        );
+
+        // Flow-relative + `direction: rtl` in rule: partial-hits across LTR/RTL parents.
+        let r_flow_rtl = parse_rule(".flr { direction: rtl; margin-inline-start: 12px; }");
+        let b_flow_rtl = [block_of(&r_flow_rtl, 1, false)];
+        let sflr1 = run(&b_flow_rtl, &p_red, test_position());
+        let before = cache.borrow().partial_hits;
+        let sflr2 = run(&b_flow_rtl, &p_rtl, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(Arc::ptr_eq(&sflr1.surround, &sflr2.surround));
+
+        // 5. Non-inherited `var()` guard: partial-hits when variables match, declines when they differ.
+        let r_nvar = parse_rule(".nv { width: var(--w); }");
+        let b_nvar = [block_of(&r_nvar, 1, false)];
+        let p_w10_a = parent_with(|s| {
+            s.variables.set("--w".into(), Some("10px".into()));
+            s.color = gfx::Color::rgb(10, 0, 0);
+        });
+        let p_w10_b = parent_with(|s| {
+            s.variables.set("--w".into(), Some("10px".into()));
+            s.color = gfx::Color::rgb(20, 0, 0);
+        });
+        let p_w20 = parent_with(|s| {
+            s.variables.set("--w".into(), Some("20px".into()));
+            s.color = gfx::Color::rgb(30, 0, 0);
+        });
+        let snv1 = run(&b_nvar, &p_w10_a, test_position());
+        let before = cache.borrow().partial_hits;
+        let snv2 = run(&b_nvar, &p_w10_b, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(Arc::ptr_eq(&snv1.box_data, &snv2.box_data));
+        let before = cache.borrow().partial_hits;
+        let snv3 = run(&b_nvar, &p_w20, test_position());
+        assert_eq!(cache.borrow().partial_hits, before);
+        assert_eq!(
+            snv3.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0))
+        );
+
+        // 6. `::marker` guard (list-style-position) + inherited text-indent zeroing.
+        let r_marker = parse_rule(".m { padding: 2px; }");
+        let b_marker = [block_of(&r_marker, 1, false)];
+        let marker_pos = Position {
+            pseudo: Some(PseudoId::Marker),
+            ..test_position()
+        };
+        let p_out_indent = parent_with(|s| {
+            s.color = gfx::Color::rgb(0, 128, 0);
+            s.rare_inherited_mut().text_indent = LengthPercentage::Px(15.0);
+        });
+        let p_inside = parent_with(|s| {
+            s.rare_inherited_mut().list_style_position = ListStylePosition::Inside;
+        });
+        let sm1 = run(&b_marker, &p_red, marker_pos);
+        assert_eq!(sm1.display, Display::InlineBlock);
+        let before = cache.borrow().partial_hits;
+        let sm2 = run(&b_marker, &p_out_indent, marker_pos);
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert_eq!(sm2.display, Display::InlineBlock);
+        assert_eq!(sm2.rare_inherited.text_indent, LengthPercentage::Px(0.0));
+        let before = cache.borrow().partial_hits;
+        let sm3 = run(&b_marker, &p_inside, marker_pos);
+        assert_eq!(cache.borrow().partial_hits, before);
+        assert_eq!(sm3.display, Display::Inline);
+
+        // 7. Inherited post-cascade adjustments on partial hit:
+        // blocking wheel, Menulist line-height reset, text-decoration propagation & stopping,
+        // and inherited vs non-inherited viewport-unit tracking.
+        let wheel_pos = Position {
+            blocking_wheel: true,
+            ..test_position()
+        };
+        let _sw1 = run(&b_box, &p_red, wheel_pos);
+        let before = cache.borrow().partial_hits;
+        let sw2 = run(&b_box, &p_blue, wheel_pos);
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(sw2.inside_blocking_wheel_event_handler);
+
+        let menu_pos = Position {
+            control: theme::Control::for_element("select", "", true),
+            ..test_position()
+        };
+        let p_lh = parent_with(|s| {
+            s.color = gfx::Color::rgb(5, 5, 5);
+            s.line_height = computed_style::LineHeight::Px(30.0);
+        });
+        let _sml1 = run(&b_auto, &p_red, menu_pos);
+        let before = cache.borrow().partial_hits;
+        let sml2 = run(&b_auto, &p_lh, menu_pos);
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert_eq!(sml2.line_height, computed_style::LineHeight::Normal);
+
+        // Text-decoration propagation (`stop_propagate = false`) and stopping (`inline-block`).
+        let r_under = parse_rule(".u { text-decoration: underline; }");
+        let b_under = [block_of(&r_under, 1, false)];
+        let r_ib = parse_rule(".ib { display: inline-block; }");
+        let b_ib = [block_of(&r_ib, 1, false)];
+        let p_under = run(&b_under, &p_red, test_position());
+        let before = cache.borrow().partial_hits;
+        let su2 = run(&b_under, &p_blue, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert_eq!(su2.rare_inherited.applied_text_decorations.len(), 1);
+        assert_eq!(
+            su2.rare_inherited.applied_text_decorations[0].color,
+            p_blue.color
+        );
+        let _sib1 = run(&b_ib, &p_red, test_position());
+        let before = cache.borrow().partial_hits;
+        let sib2 = run(&b_ib, &p_under, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(sib2.rare_inherited.applied_text_decorations.is_empty());
+
+        // Viewport-unit separation: inherited `font-size: var(--s)` with `5vw` vs `10px`,
+        // and non-inherited `width: 10vw`.
+        let r_ivw = parse_rule(".ivw { font-size: var(--s); padding: 2px; }");
+        let b_ivw = [block_of(&r_ivw, 1, false)];
+        let p_vw = parent_with(|s| s.variables.set("--s".into(), Some("5vw".into())));
+        let p_px = parent_with(|s| s.variables.set("--s".into(), Some("10px".into())));
+        let p_vw2 = parent_with(|s| {
+            s.variables.set("--s".into(), Some("6vw".into()));
+            s.color = gfx::Color::rgb(7, 7, 7);
+        });
+        let siv1 = run(&b_ivw, &p_vw, test_position());
+        assert!(siv1.has_viewport_units);
+        let before = cache.borrow().partial_hits;
+        let siv2 = run(&b_ivw, &p_px, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(!siv2.has_viewport_units);
+        let siv3 = run(&b_ivw, &p_vw2, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 2);
+        assert!(siv3.has_viewport_units);
+        let r_nvw = parse_rule(".nvw { width: 10vw; }");
+        let b_nvw = [block_of(&r_nvw, 1, false)];
+        let snvw1 = run(&b_nvw, &p_red, test_position());
+        assert!(snvw1.has_viewport_units);
+        let before = cache.borrow().partial_hits;
+        let snvw2 = run(&b_nvw, &p_blue, test_position());
+        assert_eq!(cache.borrow().partial_hits, before + 1);
+        assert!(snvw2.has_viewport_units);
+
+        // `clear()` clears `partial_buckets` too (verify against `b_nvw`,
+        // which just partial-hit above so it is guaranteed present before `clear()`).
+        cache.borrow_mut().clear();
+        cache.borrow_mut().sync_environment(env);
+        let before = cache.borrow().partial_hits;
+        let _after_clear = run(&b_nvw, &p_blue, test_position());
+        assert_eq!(cache.borrow().partial_hits, before);
     }
 }

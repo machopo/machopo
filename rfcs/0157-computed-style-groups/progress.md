@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：低風險止血與高頻小重算加速（1A-a、1B-1a、1B-2a） | 完成 | 2026-12-05 |
 | 第 2 段：`ComputedStyle` 分組重構（2A-a、2A-1a、2A-2a、2B-a） | 完成 | 2026-12-05 |
-| 第 3 段：`MatchedPropertiesCache` partial hit 與 `GroupCache` | 待開始 | |
+| 第 3 段：`MatchedPropertiesCache` partial hit（3A-b、3B-b） | 完成 | 2026-12-05 |
 | 第 4 段：SVG Presentation Hints 深度優化 | 待開始 | |
 
 ## 驗收
@@ -19,6 +19,7 @@
 | 第 1 段（1B-1a）：`Walk::element` clean 兄弟 O(1) 早退（含 `viewport_used`／`!removed_since_styled` debug 斷言、只讀 `Cx::animations_moved_on`、`siblings_below` 在關閉 debug verify 時的傳遞）、移除 `CHILDREN_ATTRIBUTES_CHANGED` 改作 `StyleFlags::EMPTY_CHANGED`、文字 `data_changed` 僅於空／非空切換時標記（不觸發 `:nth-child`）、`FormState::seen` 擴為 `u32` 與 `LINK_COLORS_SEEN` 單調旗標早退及 `FORM_SUBTREE_SEEN` 收窄 | `cargo test -p dom --test it style::`、`cargo test -p style --test it -- recalc:: hints:: animations:: invalidation::` |
 | 第 1 段（1B-2a）：`FrameView::update_style_and_layout_for` 單鏈更新（跳過無關前後兄弟與子孫 iframe、父調整大小後仍正確更新目標鏈）、`FrameLayout::update_style_and_layout_for_selected` 與 `ApiCx::with_all_layout` 區分單 frame 查詢與跨 frame hit test／座標換算，以及 `FrameView::update_style_and_layout_only` 的 `LayoutTreeFlags::CLEAN` 早退（debug build 斷言 `BoxTree::update` 回傳空更新） | `cargo test -p renderer --lib update_style_and_layout_for`、`cargo test -p dom_api --test it geometry::` |
 | 第 2 段（2A-a、2A-1a、2A-2a、2B-a）：`ComputedStyle` 瘦身至 152 B（`StyleVariables` 壓為 8 B、外移 `BoxData`/`SurroundData`/`BorderData`/`FlexData`/`EffectsData`/`Arc<Transitions>`、`outline_*` 併入 `RareNonInherited`、表格／清單 4 欄位併入 `RareInherited`）、`BorderData` 雙單例零配置與 `set_group!` 無變動免 `make_mut`、`ComputedStyle::inherit`/`inherit_for_cascade` 直接自 `INITIAL` 組合，以及 `layout::StyleDifference::between`／`disables_scroll_anchoring` 零複製零配置窮舉比對 | `cargo test -p computed_style --lib`、`cargo test -p style --test it style_groups::`、`cargo test -p layout --lib style_difference_tests::` |
+| 第 3 段（3A-b、3B-b）：`CssPropertyValueSet` 8-bit 旗標（`has_inherited`、`has_non_inherited_var`）、`ComputeContext::em_used` 與分離繼承／非繼承 `viewport_used`、`ComputedStyle::from_inherited_and_non_inherited` 窮舉非繼承複製與 `empty_applied_text_decorations` 單例、`MatchedPropertiesCache` 主副雙表（`1024 × 4` full hit ＋ `1024 × 2` partial hit、前綴複用雜湊、共用 `Arc<CacheEntry>`、主表回填、`clear()` 同步清除）與四項相依條件＋繼承後處理調整 | `cargo test -p computed_style --lib`、`cargo test -p css --lib`、`cargo test -p style_resolver --lib cascade::tests::partial_hit`、`cargo test -p style --test it matched_properties::` |
 
 ## 做過的檢查
 
@@ -56,3 +57,22 @@
   - `cargo test --workspace`：**62 個 test suite、5,969 passed、0 failed、1 ignored**。
   - 目標 reftest（`python3 scripts/test.py reftest --processes 6 cascade/ invalidation/ flex/ grid/ block/ effects/ transforms/ tables/ svg/`）：**94 / 94 passed、0 unexpected**。
   - 目標 WPT（`python3 scripts/test.py wpt --processes 6 css/css-transitions/ css/css-flexbox/ css/css-grid/ css/css-variables/ svg/`）：**13,825 checks（12,868 subtests、957 tests）、13,814 expected、11 skipped、0 unexpected**。
+- **Speedometer 3.1 檢查點（`bench.py speedometer --against 18288190 --runs 3`，AC 供電，第 1＋2 段 `d65ad0dc` vs pre-RFC 基準 `18288190`）**：
+  - 20 套件幾何平均：**`0.986`（−1.4%）**；20 套件中位數總和：**`605.8 ms → 595.9 ms`（−9.9 ms / −1.6%）**（17 套件變快、無實質倒退）。
+  - 重點套件時間與 renderer 記憶體峰值：`Charts-observable-plot` **−4.5%**（renderer −36 MB、總 −10.6%）、`React-Stockcharts-SVG` **−3.6%**（renderer −26 MB、總 −7.0%）、`NewsSite-Next` **−2.8%**（renderer −38 MB、總 −9.0%）、`Editor-CodeMirror` **−2.6%**、`TodoMVC-React-Redux` **−2.4%**、`TodoMVC-Preact-Complex-DOM` **−2.4%**（renderer −11 MB）、`NewsSite-Nuxt` **−2.2%**、`Perf-Dashboard` **−2.2%**、`TodoMVC-React-Complex-DOM`（renderer −21 MB、總 −5.0%）。
+
+### 第 3 段（2026-12-05，macOS ARM64 / Apple M4）
+
+- **實作要點（`3A-b`、`3B-b`）**：
+  - `CssPropertyValueSet::flags` 用滿剩餘 3 個免費位元（`FLAG_NORMAL_INHERITED`、`FLAG_IMPORTANT_INHERITED`、`FLAG_NON_INHERITED_VAR`），其中 `FLAG_NON_INHERITED_VAR` 僅標記非繼承 `Value::Unparsed(_)`，讓僅在繼承屬性用 `var()`（如 `color: var(--fg)`）的規則仍可跨主題 partial hit。
+  - `ComputeContext` 增 `em_used: Option<&Cell<bool>>`；`cascade_as` 以獨立的 `cx_inherited`／`cx_non_inherited` 分離追蹤非繼承 `em`（含 `SearchFieldCancelButton`）與非繼承 `viewport_used`，避免繼承 `font-size: var(--s)` 在 `5vw` ↔ `10px` 切換時污染 `has_viewport_units`。
+  - `ComputedStyle::from_inherited_and_non_inherited` 採窮舉解構直接由 `parent` 繼承欄位與快取範本非繼承欄位建構（省去 9 組 `INITIAL` `Arc` 的 clone＋drop），並共用 `empty_applied_text_decorations()` 單例。
+  - `MatchedPropertiesCache` 採主表 `1024 × 4`（64 KB、`H_full` 含 `parent.hash_inherited_summary()`）＋副表 `1024 × 2`（32 KB、`H_base` 前綴複用雜湊不含 `parent`，共用 `Arc<CacheEntry>`）；full hit 完全不碰副表，full miss 查副表觸發 partial hit（無繼承／自訂宣告時先檢核四項相依條件、零 `cascade` 走訪；有繼承宣告時僅跑 `cascade_inherited_only`），並補跑 `blocking_wheel`、`Menulist` `line-height`、`applied_text_decorations` 與 `::marker` `text-indent` 調整後回填主表。
+- **Mutation test（`stage3-mutants.toml`）**：
+  - 首輪 35 / 36 抓到、1 條漏抓（`cascade_inherited_only skips FontSize seen guard`）；補上 `font-size: calc(2em + 0px)` 測試與確定性 `clear()` 副表測試後，完整重跑 **`36 of 36 run: 36 caught`**（0 missed、0 build failed），所有原始碼檔案皆已確認還原。
+- **全工作區測試與靜態檢查**：
+  - `python3 scripts/sanity.py` 全部 7 項通過（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`：522 docs 通過）。
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 皆通過。
+  - `cargo test --workspace`：**62 個 test suite、5,972 passed、0 failed、1 ignored**（全程開啟 debug build partial-hit 全量重算比對）。
+  - 目標 reftest（`python3 scripts/test.py reftest --processes 6 cascade/ invalidation/ text/ shadow/ generated/ tables/ svg/`）：**71 / 71 passed、0 unexpected**。
+  - 目標 WPT（`python3 scripts/test.py wpt --processes 6 css/css-variables/ css/css-values/ css/css-pseudo/ css/css-text/ css/selectors/`）：**9,705 checks（8,553 subtests、1,152 tests）、9,694 expected、11 skipped、0 unexpected**。

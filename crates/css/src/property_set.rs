@@ -174,6 +174,9 @@ const FLAG_NORMAL_CUSTOM: u8 = 1 << 1;
 const FLAG_IMPORTANT_CUSTOM: u8 = 1 << 2;
 const FLAG_NORMAL_FONT_SIZE: u8 = 1 << 3;
 const FLAG_IMPORTANT_FONT_SIZE: u8 = 1 << 4;
+const FLAG_NORMAL_INHERITED: u8 = 1 << 5;
+const FLAG_IMPORTANT_INHERITED: u8 = 1 << 6;
+const FLAG_NON_INHERITED_VAR: u8 = 1 << 7;
 
 /// A declaration block (Blink's `CSSPropertyValueSet`, mutable or not:
 /// machopo parses a `style` attribute again for every CSSOM change, so one type
@@ -206,16 +209,24 @@ impl CssPropertyValueSet {
                         FLAG_NORMAL_CUSTOM
                     };
                 }
-                PropertyDeclaration::Longhand(declaration)
-                    if declaration.id == LonghandId::FontSize =>
-                {
-                    flags |= if value.important {
-                        FLAG_IMPORTANT_FONT_SIZE
-                    } else {
-                        FLAG_NORMAL_FONT_SIZE
-                    };
+                PropertyDeclaration::Longhand(declaration) => {
+                    if declaration.id == LonghandId::FontSize {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_FONT_SIZE
+                        } else {
+                            FLAG_NORMAL_FONT_SIZE
+                        };
+                    }
+                    if declaration.id.is_inherited() {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_INHERITED
+                        } else {
+                            FLAG_NORMAL_INHERITED
+                        };
+                    } else if matches!(declaration.value, Value::Unparsed(_)) {
+                        flags |= FLAG_NON_INHERITED_VAR;
+                    }
                 }
-                PropertyDeclaration::Longhand(_) => {}
             }
         }
         flags
@@ -385,6 +396,26 @@ impl CssPropertyValueSet {
             FLAG_NORMAL_FONT_SIZE
         };
         self.flags & bit != 0
+    }
+
+    /// Whether the block has any inherited longhand declaration of `important`.
+    #[inline]
+    pub fn has_inherited(&self, important: bool) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        let bit = if important {
+            FLAG_IMPORTANT_INHERITED
+        } else {
+            FLAG_NORMAL_INHERITED
+        };
+        self.flags & bit != 0
+    }
+
+    /// Whether the block has any non-inherited longhand declaration containing
+    /// `var()` (`Value::Unparsed`).
+    #[inline]
+    pub fn has_non_inherited_var(&self) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        self.flags & FLAG_NON_INHERITED_VAR != 0
     }
 
     /// The number of declarations (`CSSStyleDeclaration.length`):
@@ -908,10 +939,32 @@ mod tests {
         assert!(!from_val.has_font_size(true));
         assert!(!from_val.has_important());
 
-        // from_declarations sets font-size flag when FontSize is present.
+        // from_declarations sets font-size and inherited flags when FontSize is present.
         let decls: Vec<Declaration> = from_val.declarations(false).cloned().collect();
         let from_decls = CssPropertyValueSet::from_declarations(decls);
         assert!(from_decls.has_font_size(false));
+        assert!(from_decls.has_inherited(false));
+        assert!(!from_decls.has_inherited(true));
         assert!(!from_decls.has_custom(false));
+        assert!(!from_decls.has_non_inherited_var());
+
+        // Track inherited and non-inherited `var()` flags across mutations.
+        let mut vars =
+            CssPropertyValueSet::parse("padding: 4px; color: var(--fg); width: var(--w);");
+        assert!(vars.has_inherited(false));
+        assert!(!vars.has_inherited(true));
+        assert!(vars.has_non_inherited_var());
+        // Removing the non-inherited `var()` clears `has_non_inherited_var`,
+        // even while inherited `color: var(--fg)` stays.
+        assert!(vars.remove_property("width").1);
+        assert!(!vars.has_non_inherited_var());
+        assert!(vars.has_inherited(false));
+        // Promoting `color` to !important flips normal/important inherited bits.
+        assert!(vars.set_property("color", "blue", "important"));
+        assert!(!vars.has_inherited(false));
+        assert!(vars.has_inherited(true));
+        // Setting a non-inherited `var()` sets `has_non_inherited_var` again.
+        assert!(vars.set_property("margin-top", "var(--m)", ""));
+        assert!(vars.has_non_inherited_var());
     }
 }

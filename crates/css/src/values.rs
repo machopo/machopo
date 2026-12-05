@@ -32,6 +32,7 @@ pub fn parse_length_px<'i>(
         font_size,
         parent_font_size: font_size,
         root_font_size: font_size,
+        em_used: None,
         viewport: Some((viewport, &used)),
         system_colors: &gfx::SystemColors::DEFAULT,
         link_colors: TextLinkColors::DEFAULT,
@@ -90,6 +91,10 @@ pub struct ComputeContext<'a> {
     /// What `rem` means: the root element's font size (for the root
     /// itself, the initial one).
     pub root_font_size: f32,
+    /// Set when an `em` length is resolved against `font_size`, so callers can
+    /// tell whether non-inherited values depend on the element's computed
+    /// `font-size` (`None` outside non-inherited cascade).
+    pub em_used: Option<&'a Cell<bool>>,
     /// What viewport units (`vw`) are of: the frame's viewport in px, and
     /// what to set when one is used (the style then depends on it, Blink's
     /// `ComputedStyle::HasViewportUnits`). `None` outside an element
@@ -255,7 +260,12 @@ impl Length {
     pub(crate) fn unclamped_px(&self, cx: &ComputeContext) -> f32 {
         match self {
             Self::Dimension { value: v, unit } => match unit {
-                LengthUnit::Em => v * cx.font_size,
+                LengthUnit::Em => {
+                    if let Some(used) = cx.em_used {
+                        used.set(true);
+                    }
+                    v * cx.font_size
+                }
                 LengthUnit::Rem => v * cx.root_font_size,
                 LengthUnit::Viewport(axis, _) => {
                     let Some((size, used)) = cx.viewport else {
@@ -1115,6 +1125,7 @@ mod tests {
             font_size: 16.0,
             parent_font_size: 16.0,
             root_font_size: 16.0,
+            em_used: None,
             viewport: None,
             system_colors,
             link_colors: TextLinkColors::DEFAULT,
@@ -1263,16 +1274,30 @@ mod tests {
     #[test]
     fn lengths() {
         let lp = |css, negative| parse(css, |p| LengthPercentage::parse(p, negative));
+        let em_used = Cell::new(false);
         let cx = ComputeContext {
             font_size: 20.0,
             parent_font_size: 10.0,
             root_font_size: 16.0,
+            em_used: Some(&em_used),
             viewport: None,
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: TextLinkColors::DEFAULT,
         };
         let px = |css| lp(css, true).map(|v| v.compute(&cx));
         assert_eq!(px("10px"), Some(ComputedLengthPercentage::Px(10.0)));
+        assert!(!em_used.get());
+        assert_eq!(px("2em"), Some(ComputedLengthPercentage::Px(40.0)));
+        assert!(em_used.get());
+        em_used.set(false);
+        assert_eq!(
+            px("calc(1em + 5px)"),
+            Some(ComputedLengthPercentage::Px(25.0))
+        );
+        assert!(em_used.get());
+        em_used.set(false);
+        assert_eq!(px("2rem"), Some(ComputedLengthPercentage::Px(32.0)));
+        assert!(!em_used.get());
         assert_eq!(px("1in"), Some(ComputedLengthPercentage::Px(96.0)));
         assert_eq!(px("2.54cm"), Some(ComputedLengthPercentage::Px(96.0)));
         assert_eq!(px("25.4mm"), Some(ComputedLengthPercentage::Px(96.0)));

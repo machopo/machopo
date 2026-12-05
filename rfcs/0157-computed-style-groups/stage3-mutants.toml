@@ -1,0 +1,403 @@
+# RFC 0157 Stage 3 mutation test spec (3A-b, 3B-b).
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+timeout = 180
+
+# --- computed_style: from_inherited_and_non_inherited ---
+
+[[mutant]]
+name = "computed_style/lib: from_inherited_and_non_inherited drops non_inherited_viewport_units"
+file = "crates/computed_style/src/lib.rs"
+from = '''                    has_viewport_units: non_inherited_viewport_units,'''
+to = '''                    has_viewport_units: { let _ = non_inherited_viewport_units; false },'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "from_inherited_and_non_inherited"]
+
+[[mutant]]
+name = "computed_style/lib: from_inherited_and_non_inherited copies source.font instead of parent.font"
+file = "crates/computed_style/src/lib.rs"
+from = '''                    font: parent.font.clone(),
+                    rare_inherited: parent.rare_inherited.clone(),
+                    svg: parent.svg.clone(),
+                    box_data: box_data.clone(),'''
+to = '''                    font: source.font.clone(),
+                    rare_inherited: parent.rare_inherited.clone(),
+                    svg: parent.svg.clone(),
+                    box_data: box_data.clone(),'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "from_inherited_and_non_inherited"]
+
+[[mutant]]
+name = "computed_style/lib: from_inherited_and_non_inherited copies parent.box_data instead of source.box_data"
+file = "crates/computed_style/src/lib.rs"
+from = '''                    box_data: box_data.clone(),
+                    surround: surround.clone(),'''
+to = '''                    box_data: { let _ = box_data; parent.box_data.clone() },
+                    surround: surround.clone(),'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "from_inherited_and_non_inherited"]
+
+# --- css/property_set: FLAG_NORMAL_INHERITED, FLAG_IMPORTANT_INHERITED, FLAG_NON_INHERITED_VAR ---
+
+[[mutant]]
+name = "css/property_set: compute_flags drops FLAG_NORMAL_INHERITED"
+file = "crates/css/src/property_set.rs"
+from = '''                            FLAG_NORMAL_INHERITED
+                        };'''
+to = '''                            0
+                        };'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::tests::"]
+
+[[mutant]]
+name = "css/property_set: compute_flags drops FLAG_IMPORTANT_INHERITED"
+file = "crates/css/src/property_set.rs"
+from = '''                    if declaration.id.is_inherited() {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_INHERITED'''
+to = '''                    if declaration.id.is_inherited() {
+                        flags |= if value.important {
+                            0'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::tests::"]
+
+[[mutant]]
+name = "css/property_set: compute_flags drops FLAG_NON_INHERITED_VAR"
+file = "crates/css/src/property_set.rs"
+from = '''                    } else if matches!(declaration.value, Value::Unparsed(_)) {
+                        flags |= FLAG_NON_INHERITED_VAR;
+                    }'''
+to = '''                    } else if matches!(declaration.value, Value::Unparsed(_)) {
+                        let _ = FLAG_NON_INHERITED_VAR;
+                    }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::tests::"]
+
+[[mutant]]
+name = "css/property_set: compute_flags sets FLAG_NON_INHERITED_VAR on inherited var()"
+file = "crates/css/src/property_set.rs"
+from = '''                    } else if matches!(declaration.value, Value::Unparsed(_)) {
+                        flags |= FLAG_NON_INHERITED_VAR;
+                    }'''
+to = '''                    }
+                    if matches!(declaration.value, Value::Unparsed(_)) {
+                        flags |= FLAG_NON_INHERITED_VAR;
+                    }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::tests::"]
+
+[[mutant]]
+name = "css/property_set: has_inherited ignores important"
+file = "crates/css/src/property_set.rs"
+from = '''        let bit = if important {
+            FLAG_IMPORTANT_INHERITED
+        } else {
+            FLAG_NORMAL_INHERITED
+        };'''
+to = '''        let _ = important;
+        let bit = FLAG_NORMAL_INHERITED;'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_set::tests::"]
+
+# --- css/values: em_used tracking ---
+
+[[mutant]]
+name = "css/values: unclamped_px omits em_used tracking"
+file = "crates/css/src/values.rs"
+from = '''                LengthUnit::Em => {
+                    if let Some(used) = cx.em_used {
+                        used.set(true);
+                    }
+                    v * cx.font_size
+                }'''
+to = '''                LengthUnit::Em => {
+                    let _ = cx.em_used;
+                    v * cx.font_size
+                }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::tests::lengths"]
+
+# --- style_resolver/cascade: dual-table MPC partial hit (3A-b) ---
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_blocks skips find_partial_hashed"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        cache
+            .find_hashed(&key, full_hash)
+            .or_else(|| cache.find_partial_hashed(&key, base_hash, full_hash, env))'''
+to = '''        cache.find_hashed(&key, full_hash)'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_as uses cx_inherited for non-inherited declarations"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''                let cx = if id.is_inherited() {
+                    &cx_inherited
+                } else {
+                    &cx_non_inherited
+                };'''
+to = '''                let _ = (&cx_non_inherited, id.is_inherited());
+                let cx = &cx_inherited;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_as drops ENTRY_HAS_NON_INHERITED_EM"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if non_inherited_em_used.get() {
+        deps |= ENTRY_HAS_NON_INHERITED_EM;
+    }'''
+to = '''    let _ = non_inherited_em_used.get();'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_as drops ENTRY_HAS_FLOW_RELATIVE"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if flow_relative {
+        deps |= ENTRY_HAS_FLOW_RELATIVE;
+    }'''
+to = '''    let _ = flow_relative;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_as drops ENTRY_HAS_NON_INHERITED_VIEWPORT"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if non_inherited_viewport {
+        deps |= ENTRY_HAS_NON_INHERITED_VIEWPORT;
+    }'''
+to = '''    let _ = non_inherited_viewport;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_inherited_only skips FontSize seen guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if let Some(declaration) = font_size_decl {
+        apply_declaration(
+            style,
+            LonghandId::FontSize,
+            declaration,
+            parent,
+            variables,
+            &font_cx,
+            &mut substituted,
+        );
+        seen.insert(LonghandId::FontSize.index());
+    }'''
+to = '''    if let Some(declaration) = font_size_decl {
+        apply_declaration(
+            style,
+            LonghandId::FontSize,
+            declaration,
+            parent,
+            variables,
+            &font_cx,
+            &mut substituted,
+        );
+    }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_inherited_only skips custom properties"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if let Some(own) = own_variables {
+        style.variables = own;
+    }
+    if inherited_viewport_used.get() {'''
+to = '''    let _ = own_variables;
+    if inherited_viewport_used.get() {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: cascade_inherited_only skips inherited_viewport_used"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if inherited_viewport_used.get() {
+        style.has_viewport_units = true;
+    }'''
+to = '''    let _ = inherited_viewport_used.get();'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: adjust_with_flags drops ENTRY_STOP_PROPAGATE_DECORATIONS"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if stop_propagate {
+        flags |= ENTRY_STOP_PROPAGATE_DECORATIONS;
+    }'''
+to = '''    let _ = stop_propagate;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: adjust_with_flags drops SearchFieldCancelButton em flag"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if style.effective_appearance == computed_style::EffectiveAppearance::SearchFieldCancelButton {
+        flags |= ENTRY_HAS_NON_INHERITED_EM;
+    }'''
+to = '''    let _ = style.effective_appearance;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: hashes feeds parent before base_hash"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        let base_raw = hasher.finish();
+        // Reserve `0` for empty bucket ways.
+        let base_hash = if base_raw == 0 { 1 } else { base_raw };
+        key.parent.hash_inherited_summary(&mut hasher);
+        let full_raw = hasher.finish();
+        let full_hash = if full_raw == 0 { 1 } else { full_raw };'''
+to = '''        key.parent.hash_inherited_summary(&mut hasher);
+        let full_raw = hasher.finish();
+        let full_hash = if full_raw == 0 { 1 } else { full_raw };
+        let base_hash = full_hash;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: find_partial_hashed only scans way 0"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''            for way in 0..PARTIAL_WAYS {'''
+to = '''            for way in 0..1 {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: find_partial_hashed skips main-table backfill"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        if !style.explicit_inheritance {
+            let main_entry = Arc::new(CacheEntry {'''
+to = '''        if false && !style.explicit_inheritance {
+            let main_entry = Arc::new(CacheEntry {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: add_with_hashes drops ENTRY_HAS_NON_INHERITED_VAR"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''            if block.has_non_inherited_var() {
+                flags |= ENTRY_HAS_NON_INHERITED_VAR;
+            }'''
+to = '''            let _ = block.has_non_inherited_var();'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: add_with_hashes drops ENTRY_HAS_INHERITED_OR_CUSTOM"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''            if block.has_inherited(*important) || block.has_custom(*important) {
+                flags |= ENTRY_HAS_INHERITED_OR_CUSTOM;
+            }'''
+to = '''            let _ = (block.has_inherited(*important), block.has_custom(*important));'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: clear omits partial_buckets"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        for bucket in &mut self.partial_buckets {
+            *bucket = PartialBucket::default();
+        }'''
+to = '''        let _ = &self.partial_buckets;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips non-inherited var guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if entry.has_non_inherited_var() && key.parent.variables != entry.parent.variables {
+        return None;
+    }'''
+to = '''    let _ = entry.has_non_inherited_var();'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips Marker list_style_position guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if key.position.pseudo == Some(PseudoId::Marker)
+        && key.parent.rare_inherited.list_style_position
+            != entry.parent.rare_inherited.list_style_position
+    {
+        return None;
+    }'''
+to = '''    let _ = key.position.pseudo;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips fast-path em guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if !has_inherited {
+        if entry.has_non_inherited_em() && key.parent.font.size != entry.style.font.size {
+            return None;
+        }'''
+to = '''    if !has_inherited {
+        if false && entry.has_non_inherited_em() && key.parent.font.size != entry.style.font.size {
+            return None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips fast-path flow_relative guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        if entry.has_flow_relative()
+            && key.parent.writing_direction() != entry.style.writing_direction()
+        {
+            return None;
+        }'''
+to = '''        if false
+            && entry.has_flow_relative()
+            && key.parent.writing_direction() != entry.style.writing_direction()
+        {
+            return None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips post-inherited em guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        if entry.has_non_inherited_em() && style.font.size != entry.style.font.size {
+            return None;
+        }'''
+to = '''        if false && entry.has_non_inherited_em() && style.font.size != entry.style.font.size {
+            return None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips post-inherited flow_relative guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''        if entry.has_flow_relative() && style.writing_direction() != entry.style.writing_direction()
+        {
+            return None;
+        }'''
+to = '''        if false
+            && entry.has_flow_relative()
+            && style.writing_direction() != entry.style.writing_direction()
+        {
+            return None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips blocking_wheel OR"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    style.inside_blocking_wheel_event_handler |= key.position.blocking_wheel;'''
+to = '''    let _ = key.position.blocking_wheel;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips Menulist line_height reset"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if matches!(
+        style.effective_appearance,
+        computed_style::EffectiveAppearance::Menulist
+            | computed_style::EffectiveAppearance::MenulistButton
+    ) {
+        style.line_height = computed_style::LineHeight::Normal;
+    }'''
+to = '''    let _ = style.effective_appearance;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips stop_propagate_decorations"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if entry.stop_propagate_decorations() {'''
+to = '''    if false && entry.stop_propagate_decorations() {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips own text-decoration propagation"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    } else if !style.text_decoration_line.is_none() {'''
+to = '''    } else if false && !style.text_decoration_line.is_none() {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]
+
+[[mutant]]
+name = "style_resolver/cascade: try_partial_hit skips Marker text_indent zeroing"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if key.position.pseudo == Some(PseudoId::Marker)
+        && style.rare_inherited.text_indent != LengthPercentage::Px(0.0)
+    {
+        style.rare_inherited_mut().text_indent = LengthPercentage::Px(0.0);
+    }'''
+to = '''    let _ = style.rare_inherited.text_indent;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::partial_hit"]

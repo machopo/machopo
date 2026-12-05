@@ -533,9 +533,15 @@ impl StyleEngine {
     }
 
     /// How many cascades the matched properties cache keeps, and how many
-    /// it has given so far.
+    /// full hits it has given so far.
     pub fn matched_properties_for_testing(&self) -> (usize, usize) {
         (self.matched_properties.len(), self.matched_properties.hits)
+    }
+
+    /// How many non-inherited partial hits the matched properties cache has
+    /// given so far.
+    pub fn matched_properties_partial_hits_for_testing(&self) -> usize {
+        self.matched_properties.partial_hits
     }
 
     /// How many attribute values the presentation attribute cache keeps.

@@ -391,3 +391,67 @@ fn same_core_inherited_scalars_with_different_rare_or_svg_coexist() {
         assert_eq!(append(&mut page, "p3", "span", &[("class", "k")]), 1);
     }
 }
+
+/// Matching the same rules under a different parent's inherited values takes a
+/// partial hit (sharing every non-inherited `Arc` group), backfills the main
+/// full-hit table for subsequent siblings, and respects `em`, flow-relative,
+/// `var()`, `::marker`, and text-decoration dependencies end to end.
+#[test]
+fn partial_hit_shares_non_inherited_groups_and_backfills_full_hit() {
+    let mut page = Page::new(
+        "<style>
+         .red { color: red }
+         .blue { color: blue }
+         .green { color: green }
+         .card { width: 40px; padding: 6px; border: 1px solid black; flex-grow: 1; transform: rotate(2deg) }
+         </style>
+         <div class=red id=r><p class=card id=c1></p></div>
+         <div class=blue id=b></div>
+         <div class=green id=g></div>",
+    );
+    let partial_before = page.engine.matched_properties_partial_hits_for_testing();
+    // First `.card` under `.blue`: 0 full hits, 1 partial hit, shares non-inherited groups with `c1`.
+    assert_eq!(
+        append(&mut page, "b", "p", &[("class", "card"), ("id", "c2")]),
+        0
+    );
+    assert_eq!(
+        page.engine.matched_properties_partial_hits_for_testing(),
+        partial_before + 1
+    );
+    let (c1, c2) = (page.style("c1"), page.style("c2"));
+    assert_ne!(c1.color, c2.color);
+    assert!(Arc::ptr_eq(&c1.box_data, &c2.box_data));
+    assert!(Arc::ptr_eq(&c1.surround, &c2.surround));
+    assert!(Arc::ptr_eq(&c1.border, &c2.border));
+    assert!(Arc::ptr_eq(&c1.flex, &c2.flex));
+    assert!(Arc::ptr_eq(&c1.effects, &c2.effects));
+
+    // Second `.card` under `.blue` takes a full hit from the backfilled main table,
+    // and `.red` still takes a full hit without thrashing.
+    assert_eq!(
+        append(&mut page, "b", "p", &[("class", "card"), ("id", "c3")]),
+        1
+    );
+    assert_eq!(
+        page.engine.matched_properties_partial_hits_for_testing(),
+        partial_before + 1
+    );
+    assert!(Arc::ptr_eq(&c2, &page.style("c3")));
+    assert_eq!(
+        append(&mut page, "r", "p", &[("class", "card"), ("id", "c4")]),
+        1
+    );
+    assert!(Arc::ptr_eq(&c1, &page.style("c4")));
+
+    // Third parent `.green`: another partial hit sharing the same non-inherited groups.
+    assert_eq!(
+        append(&mut page, "g", "p", &[("class", "card"), ("id", "c5")]),
+        0
+    );
+    assert_eq!(
+        page.engine.matched_properties_partial_hits_for_testing(),
+        partial_before + 2
+    );
+    assert!(Arc::ptr_eq(&c1.surround, &page.style("c5").surround));
+}

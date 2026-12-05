@@ -3479,6 +3479,108 @@ impl ComputedStyle {
         })
     }
 
+    /// Constructs a partial-hit style combining `parent`'s inherited fields
+    /// with `source`'s non-inherited fields directly (avoiding cloning and
+    /// immediately dropping `INITIAL`'s 9 non-inherited `Arc` groups; Blink's
+    /// `ComputedStyleBuilder::CopyNonInheritedFromCached`).
+    ///
+    /// `has_viewport_units` starts at `non_inherited_viewport_units`; callers
+    /// running inherited declarations OR any inherited viewport usage onto it.
+    #[allow(clippy::clone_on_copy)]
+    pub fn from_inherited_and_non_inherited(
+        parent: &Self,
+        source: &Self,
+        non_inherited_viewport_units: bool,
+    ) -> Self {
+        let Self {
+            // Non-inherited inline core (copied from `source`).
+            display,
+            original_display,
+            position,
+            float,
+            clear,
+            background_color,
+            text_decoration_line,
+            opacity,
+            overflow_x,
+            overflow_y,
+            table_layout,
+            text_overflow,
+            appearance,
+            effective_appearance,
+            unicode_bidi,
+            has_viewport_units: _,
+            explicit_inheritance,
+            // Non-inherited `Arc` groups (shared from `source`).
+            box_data,
+            surround,
+            border,
+            flex,
+            effects,
+            transitions,
+            backgrounds,
+            svg_non_inherited,
+            rare,
+            // Inherited fields (taken from `parent` below).
+            color: _,
+            line_height: _,
+            text_align: _,
+            white_space_collapse: _,
+            text_wrap_mode: _,
+            text_transform: _,
+            visibility: _,
+            pointer_events: _,
+            inside_blocking_wheel_event_handler: _,
+            variables: _,
+            font: _,
+            rare_inherited: _,
+            svg: _,
+        } = source;
+        macro_rules! from_parent {
+            ($($field:ident),*) => {
+                Self {
+                    display: *display,
+                    original_display: *original_display,
+                    position: *position,
+                    float: *float,
+                    clear: *clear,
+                    background_color: *background_color,
+                    text_decoration_line: *text_decoration_line,
+                    opacity: *opacity,
+                    overflow_x: *overflow_x,
+                    overflow_y: *overflow_y,
+                    table_layout: *table_layout,
+                    text_overflow: *text_overflow,
+                    appearance: *appearance,
+                    effective_appearance: *effective_appearance,
+                    unicode_bidi: *unicode_bidi,
+                    has_viewport_units: non_inherited_viewport_units,
+                    explicit_inheritance: *explicit_inheritance,
+                    $($field: parent.$field.clone(),)*
+                    font: parent.font.clone(),
+                    rare_inherited: parent.rare_inherited.clone(),
+                    svg: parent.svg.clone(),
+                    box_data: box_data.clone(),
+                    surround: surround.clone(),
+                    border: border.clone(),
+                    flex: flex.clone(),
+                    effects: effects.clone(),
+                    transitions: transitions.clone(),
+                    backgrounds: backgrounds.clone(),
+                    svg_non_inherited: svg_non_inherited.clone(),
+                    rare: rare.clone(),
+                }
+            };
+        }
+        inherited!(from_parent)
+    }
+
+    /// Shared empty `applied_text_decorations` slice from `INITIAL`, so
+    /// stopping text-decoration propagation avoids allocating a fresh `Arc<[]>`.
+    pub fn empty_applied_text_decorations() -> Arc<[AppliedTextDecoration]> {
+        INITIAL.with(|initial| initial.rare_inherited.applied_text_decorations.clone())
+    }
+
     #[allow(clippy::clone_on_copy)]
     fn inherit_with_border(parent: &Self, initial: &Self, border: Arc<BorderData>) -> Self {
         macro_rules! from_parent {
@@ -4270,5 +4372,72 @@ mod tests {
             !parent.same_inherited(&ComputedStyle::initial()),
             "same_inherited detects inherited SVG changes"
         );
+    }
+
+    #[test]
+    fn from_inherited_and_non_inherited_combines_fields_and_shares_arcs() {
+        let mut parent = ComputedStyle::initial();
+        parent.color = Color::rgb(1, 2, 3);
+        parent.line_height = LineHeight::Px(22.0);
+        parent.inside_blocking_wheel_event_handler = true;
+        parent.variables.set("--p".into(), Some("1".into()));
+        parent.font_mut().size = 20.0;
+        parent.rare_inherited_mut().direction = Direction::Rtl;
+        parent.svg_mut().fill = SvgPaint::None;
+
+        let mut source = ComputedStyle::initial();
+        source.display = Display::Flex;
+        source.position = Position::Relative;
+        source.opacity = 0.5;
+        source.background_color = StyleColor::Rgba(Color::rgb(9, 8, 7));
+        source.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(42.0));
+        source.surround_mut().padding.top = LengthPercentage::Px(6.0);
+        source.border_mut().width.left = 2.0;
+        source.flex_mut().flex_grow = 3.0;
+        source.effects_mut().transform = Arc::new([TransformOperation::Rotate(1.0)]);
+        source.transitions_mut().duration = Arc::new([0.5]);
+        source.backgrounds_mut().background_clip = Arc::new([BackgroundBox::ContentBox]);
+        source.svg_non_inherited_mut().x = LengthPercentage::Px(11.0);
+        source.rare_mut().outline_offset = 4.0;
+        source.has_viewport_units = true;
+
+        let combined = ComputedStyle::from_inherited_and_non_inherited(&parent, &source, false);
+        assert_eq!(combined.color, parent.color);
+        assert_eq!(combined.line_height, parent.line_height);
+        assert!(combined.inside_blocking_wheel_event_handler);
+        assert!(combined.variables.same_map(&parent.variables));
+        assert!(Arc::ptr_eq(&combined.font, &parent.font));
+        assert!(Arc::ptr_eq(
+            &combined.rare_inherited,
+            &parent.rare_inherited
+        ));
+        assert!(Arc::ptr_eq(&combined.svg, &parent.svg));
+
+        assert_eq!(combined.display, Display::Flex);
+        assert_eq!(combined.position, Position::Relative);
+        assert_eq!(combined.opacity, 0.5);
+        assert_eq!(combined.background_color, source.background_color);
+        assert!(!combined.has_viewport_units);
+        assert!(Arc::ptr_eq(&combined.box_data, &source.box_data));
+        assert!(Arc::ptr_eq(&combined.surround, &source.surround));
+        assert!(Arc::ptr_eq(&combined.border, &source.border));
+        assert!(Arc::ptr_eq(&combined.flex, &source.flex));
+        assert!(Arc::ptr_eq(&combined.effects, &source.effects));
+        assert!(Arc::ptr_eq(&combined.transitions, &source.transitions));
+        assert!(Arc::ptr_eq(&combined.backgrounds, &source.backgrounds));
+        assert!(Arc::ptr_eq(
+            &combined.svg_non_inherited,
+            &source.svg_non_inherited
+        ));
+        assert!(Arc::ptr_eq(&combined.rare, &source.rare));
+
+        let with_vw = ComputedStyle::from_inherited_and_non_inherited(&parent, &source, true);
+        assert!(with_vw.has_viewport_units);
+        assert!(Arc::ptr_eq(
+            &ComputedStyle::empty_applied_text_decorations(),
+            &ComputedStyle::initial()
+                .rare_inherited
+                .applied_text_decorations
+        ));
     }
 }

@@ -125,15 +125,16 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 
 | 選項 | 做法 | 優缺點與成本 | 四大瀏覽器對照 |
 | --- | --- | --- | --- |
-| **3A-a（2026-12-04 的看法：傾向採用，單表雙命中）** | 將 `MatchedPropertiesCache` 雜湊改為**不含 `parent`** 的非繼承鍵 `(blocks, position, root_font_size, applies)` 定位 bucket（可選升級為 4-way 或 8-way 組相聯，並於 `CacheEntry` 記 `has_em_units`/`has_flow_relative`/`has_var`/`has_inherited` 旗標）；查詢同組時先找 **full hit**（`same_inherited` 相符直接回傳 `Arc<ComputedStyle>`），若無 full hit 但同組內有匹配 `(blocks, position, root_font_size, applies)` 的 entry，即觸發 **partial hit**：先繼承 `parent` 的繼承群組／純量，僅若 `blocks` 含 `has_inherited`（經 `CssPropertyValueSet` 預計算旗標 O(1) 判斷）才對繼承宣告跑輕量 cascade，再確認上述 4 項相依條件後直接 `Arc::clone` 非繼承群組並補跑 `applied_text_decorations`／`adjust` 的繼承相關部分（debug build 全量比對完整重算） | 不需兩張表，一次查表同時覆蓋 full hit 與 partial hit；絕大多數規則無繼承宣告（`has_inherited == false`），partial hit 幾乎免跑 `cascade_as`；須實測 4-way vs 8-way 確認多組同規則不同父樣式的元素不會互相把 full hit 擠出 | **Blink** `MatchedPropertiesCache`（key 不含 parent，命中同條目時先檢 inherited 是否相同，不同即 `CopyNonInheritedFromCached` 做 partial hit，再單獨重算繼承屬性）；**WebKit** `MatchedDeclarationsCache` 同樣支援 non-inherited partial hit；**Stylo** 靠 Rule Tree 分離繼承與 reset；**Ladybird** 兩階段 MDC（第 1 階段 key 含父繼承群組指標，故無 partial hit，靠 `GroupCache` 彌補） |
-| **3A-b（雙雜湊：full 走含 parent、miss 再查不含 parent）** | 維持現有含 parent 雜湊保住 full-hit 分布，miss 時用不含 parent 的雜湊再查一次做 partial hit | 不會有不同 parent 互相擠出 full-hit slot，但每次 miss 都要算兩次雜湊、探查兩條 cache line，且表內重複存放多份相同 `blocks` | 變體方案（記憶體效率不如 Blink 單表） |
+| **3A-a1（單表每規則 1 格）** | 將 `MatchedPropertiesCache` 雜湊改為**不含 `parent`** 的 `(blocks, position, root_font_size)`，每組規則只留 1 筆 entry；同鍵時比對 `same_inherited` 決定 full hit 或 partial hit | 單表省記憶體且不跑 `hash_inherited_summary`；但同一規則在 2 種以上父樣式間交替時會互相覆蓋，把原本 ~1 ns 的 full hit 打回 ~30 ns＋heap 配置的 partial hit | **Blink** `MatchedPropertiesCache`（單表每 key 1 筆）；**WebKit** `MatchedDeclarationsCache`（同 Blink 單表） |
+| **3A-a2（單表同規則多格）** | 單表無 parent 鍵，但在同 bucket 內允許同規則佔多格（限佔 ≤ 2 格或升 8-way）以共存多父 full hit | 2 父內不抖動，但 3–10 種以上父樣式仍降級成 partial hit，或把同 bucket 碰撞的其他規則擠掉（升 8-way 則喪失 1 cache line 優勢） | Blink／WebKit 單表多格變體 |
+| **3A-b（採用，主副雙表＋前綴複用雜湊）** | 保留主表 `1024 × 4`（含 `parent` 的 `H_full`，100% 保住現有 4,096 格多父 full hit 零抖動），並新增共用 `Arc<CacheEntry>` 的 `1024 × 2` 副表（不含 `parent` 的 `H_base`，陣列僅 32 KB）。`hashes()` 先算完 `(blocks, position, root_font_size)` 取出 `H_base`，再沿用同一個 `FxHasher` 寫入 `parent.hash_inherited_summary()` 取出 `H_full`（零重複雜湊）；full hit 完全不碰副表，full miss 才查副表觸發 partial hit 並把新樣式回填主表（同父下一個兄弟立即 full hit），且 2-way 副表可同時保留兩個不同字級版本供 `em` 規則命中 | 零退化保住全部既有 full hit、前綴複用幾乎免雜湊成本、共用 `Arc<CacheEntry>` 不重複複製 `blocks`；僅雙 miss 冷元素多摸一條 32 B cache line（相較完整 cascade < 2%） | 結合 **Ladybird**（含 parent 零抖動 full hit）＋ **Stylo**（`RuleCache` 獨立依規則鏈存非繼承範本、依 font-size 分存）＋ **Blink / WebKit** partial hit |
 
 #### 選項 3B：群組級去重 `GroupCache`（Ladybird 路線）
 
 | 選項 | 做法 | 優缺點與成本 | 四大瀏覽器對照 |
 | --- | --- | --- | --- |
-| **3B-a（2026-12-04 的看法：第 3 段末實測決定，保留開關評估）** | 在 `StyleEngine` 上為高重複率且獨立於父樣式的非繼承群組（如 `BoxData`、`SurroundData`、`BorderData`、`FlexData`、`SvgNonInherited`）維護固定容量組相聯 `GroupCache`（只持標準 `Arc<G>`、無自訂 `Drop`，完全符合 `elise::External`），僅在 cascade 實際 `make_mut` 過該群組時才 intern 去重，配 Speedometer AC 實測決定留存或撤回 | 對含 inline `style`（MPC 跳過）或 MPC miss 的元素仍能共享 `Arc<G>`，進一步拉高 `PartialEq` 與 `StyleDifference::between` 的 `Arc::ptr_eq` 命中率、降低記憶體；但每次新建群組多一次 hash 查詢，須比照 RFC 0154 第 4 段的紀律以實測淨益決定去留 | **Ladybird** `GroupCache`（對所有 `StyleGroups` 跨元素 intern，是其低記憶體與高快取命中核心之一）；**Blink**／**WebKit**／**Stylo** 不做通用群組 hash intern（Blink 靠 MPC，Stylo 靠 Rule Tree） |
-| **3B-b** | 不做 `GroupCache`，僅依賴 MPC full + partial hit | 零額外 hash 成本與維護複雜度，但對 inline `style`（React/Chart 大量使用）與不同規則產生同結果的群組無法去重 | **Blink** / **WebKit** |
+| **3B-a** | 在 `StyleEngine` 上為高重複率非繼承群組維護固定容量組相聯 `GroupCache`，cascade 後針對異動群組 intern 去重 | 對 inline `style`（MPC 跳過）與不同規則同結果群組可減少駐留記憶體並提高 `Arc::ptr_eq`；但在無 stack `StyleBuilder` 下命中仍已做臨時 `Arc::make_mut`＋drop 且每個 MPC miss 須付雜湊與查表成本 | **Ladybird** `GroupCache`（因無 Blink 式 partial hit 且於配置前 intern） |
+| **3B-b（採用）** | 第 3 段先不做 `GroupCache`，專注落地 `3A-b` 並實測驗證，視取樣結果決定後續是否需要 | 對齊三家主流引擎、零額外雜湊開銷與維護複雜度，優先收下 `3A-b` 與第 4 段 SVG hints 的高確定性收益 | **Blink** / **WebKit** / **Stylo**（三家均不做通用群組 hash intern） |
 
 ---
 
@@ -199,12 +200,13 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 3. **2026-12-04（第 1 段 決定 1B-2 選 1B-2a）**：實作單鏈 `Frame::update_style_and_layout_for(selected)`（僅更新「頂層 → 目標 frame」祖先鏈，跳過無關兄弟與子孫 iframe）與 `BoxTree::update` 的 `LayoutTreeFlags::CLEAN` O(1) 早退（附 debug 斷言），並撤回原草稿對 `dom_api` `clientWidth`/`Element.scrollTop` 跳過 flush 的提議（核對 Chrome 實測非 noop 次數後確認 Chrome 同樣 flush，維持規範與 CSS 轉場測試相容）；不選保留全樹 flush 的 1B-2b。
 4. **2026-12-05（第 2 段 決定 2A 選 2A-a、2A-1a、2A-2a）**：採核心內聯＋分組 `Arc`（對齊 Blink/WebKit，避免無 Rule Tree 下的 `display`/`color` 每次寫入 heap 分配與多核 refcount 爭用），將 `z_index`/`effective_z_index` 併入 `BoxData`、將 `StyleVariables` 的 `len`/`hash` 收進 `Option<Arc<...>>`（24 B → 8 B）、`BorderData` 配雙單例避免 `cascade_start`/`finish` 分配、`outline_*` 併入 `RareNonInherited`（對齊 Blink/WebKit，且 `outline_width` 初始值已是 `3.0` 不觸發複製）、獨立輕量 `EffectsData` 收 `transform`/`transform_origin`/`transform_box`/`box_shadow`（保護 `transform` 動畫免複製 904 B `RareNonInherited`），並將 `layout::StyleDifference::between` 重寫為零 clone／零配置比對；不選全外移的 2A-b、小改動的 2A-c、把 `outline_*` 放進 `BorderData` 的 2A-1b/c 或把 `transform` 塞進 `RareNonInherited` 的 2A-2b。
 5. **2026-12-05（第 2 段 決定 2B 選 2B-a）**：沿用既有的具名 `pub Arc<Group>` 欄位＋`*_mut()` CoW helper（`box_data`/`surround`/`border`/`flex`/`transitions`/`effects`），與既有 6 個群組保持一致；不選新增上百個 boilerplate getter 的 2B-b。
+6. **2026-12-05（第 3 段 決定 3A 選 3A-b）**：採主副雙表＋前綴複用雜湊＋共用 `Arc<CacheEntry>`（主表維持 `1024 × 4` 用 `H_full` 100% 保住多父 full hit 零抖動、副表 `1024 × 2` 用 `H_base` 僅 32 KB 於 full miss 時提供 non-inherited partial hit 並立即回填主表，且以 `CssPropertyValueSet` 3 個剩餘 bit 預計算 `has_inherited`／`has_non_inherited_var`、`ComputeContext` 追蹤非繼承 `em` 與 `viewport`）；不選會把既有跨父 full hit 降級或引發同桶競爭的單表 3A-a1／3A-a2。
+7. **2026-12-05（第 3 段 決定 3B 選 3B-b）**：暫不做跨元素 `GroupCache`（對齊 Blink／WebKit／Stylo，避免在無 stack `StyleBuilder` 下付出臨時配置與雜湊成本），先專注完成 `3A-b` 並以實測驗證；不選先做實驗性 `GroupCache` 的 3B-a。
 
 ## 待決定
 
 每段開始前逐段確認，不一次拍板全部：
 
-- **第 3 段開始前**：確認 **選項 3A**（MPC 單表 4-way/8-way partial hit vs 雙雜湊）與 **選項 3B**（是否實測評估 `GroupCache`）。
 - **第 4 段開始前**：確認 **選項 4A**（是否啟用 `ElementStyle::presentation`／整元素快取或刪除該欄位）。
 
 ## 之後的可能
