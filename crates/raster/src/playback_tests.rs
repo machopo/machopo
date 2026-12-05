@@ -2719,37 +2719,13 @@ fn tile_params(clear_color: Color) -> PlaybackParams {
     }
 }
 
-/// What Vello panics on, were it handed it (`shows` keeps it back): a
-/// stroke clipped to a polygon, both beginning at the right edge of
-/// pixels 20 wide.
-fn vello_panics_on() -> Vec<PaintOp> {
-    let p = PointF::new;
-    vec![
-        PaintOp::Save,
-        PaintOp::ClipPath {
-            path: gfx::Path::polygons([vec![
-                p(23.0, -3.0),
-                p(23.0, 11.0),
-                p(20.0, 8.0),
-                p(20.0, 0.0),
-            ]]),
-            anti_alias: true,
-        },
-        PaintOp::DrawLine {
-            p0: p(21.5, -3.0),
-            p1: p(21.5, 11.0),
-            flags: PaintFlags::stroke(Color::BLACK, 3.0),
-        },
-        PaintOp::Restore,
-    ]
-}
-
-/// Whether playbacks with `cache` hand Vello what `shows` keeps from it.
-fn show_all(cache: &RasterCache, all: bool) {
+/// Makes playback with `cache` panic on the `op_number`th op (`1`-based)
+/// inside `Player::draw`, after earlier ops have already executed.
+fn fail_on_op(cache: &RasterCache, op_number: usize) {
     cache
         .vello
-        .shows_all
-        .store(all, std::sync::atomic::Ordering::Relaxed);
+        .fail_on_op
+        .store(op_number, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A playback that panics leaves the tile its clear color (not what the
@@ -2830,19 +2806,24 @@ fn failures_are_told_when_their_count_doubles() {
     assert_eq!(cache.take_failure(), None);
 }
 
-/// A panic of Vello's own, in the middle of a playback, is caught as one
-/// asked for is. (When this fails with the tile drawn, upstream fixed the
-/// panic: see `upstream_panics_on_a_clipped_stroke_at_the_right_edge`.)
+/// A panic in the middle of a playback (after earlier ops have already
+/// drawn into the context) is caught, leaves the tile its clear color, and
+/// discards the half-used context so the next playback succeeds.
 #[test]
-fn a_panic_of_vellos_is_caught() {
+fn a_panic_mid_playback_is_caught() {
     let cache = RasterCache::default();
     // Catching, as a release build.
     cache.fail_next_for_testing(0);
-    let mut ops = vec![PaintOp::DrawRect {
-        rect: RectF::new(0.0, 0.0, 20.0, 20.0),
-        flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
-    }];
-    ops.extend(vello_panics_on());
+    let ops = vec![
+        PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 20.0, 20.0),
+            flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
+        },
+        PaintOp::DrawRect {
+            rect: RectF::new(4.0, 4.0, 8.0, 8.0),
+            flags: PaintFlags::fill(Color::rgb(0, 0, 255)),
+        },
+    ];
     let list = list_of(ops);
     let all: Vec<usize> = (0..list.ops().len()).collect();
     let params = PlaybackParams {
@@ -2851,20 +2832,67 @@ fn a_panic_of_vellos_is_caught() {
         clear_color: Color::WHITE,
     };
     let red = [255, 0, 0, 255];
-    // As it is drawn: the clip isn't handed to Vello.
+    let blue = [0, 0, 255, 255];
+    // Without failure: both rects draw.
     let bmp = crate::playback_ops(&list, &all, &params, &cache);
-    assert_eq!(bmp.pixel(10, 10), red);
+    assert_eq!(bmp.pixel(1, 1), red);
+    assert_eq!(bmp.pixel(6, 6), blue);
     assert_eq!(cache.take_failure(), None);
-    show_all(&cache, true);
+    // Panic on the second op, after the first has already drawn into the context.
+    fail_on_op(&cache, 2);
     let bmp = crate::playback_ops(&list, &all, &params, &cache);
     assert_eq!(bmp.pixels, [255; 4].repeat(400));
     assert!(!crate::vello_backend::has_context());
-    show_all(&cache, false);
     let failure = cache.take_failure().expect("the panic is told");
     assert_eq!(failure.count, 1);
-    assert!(failure.message.contains("overflow"), "{}", failure.message);
+    assert!(
+        failure.message.contains("asked this op to fail"),
+        "{}",
+        failure.message
+    );
     let bmp = crate::playback_ops(&list, &all, &params, &cache);
-    assert_eq!(bmp.pixel(10, 10), red);
+    assert_eq!(bmp.pixel(1, 1), red);
+    assert_eq!(bmp.pixel(6, 6), blue);
+}
+
+/// A visible clip whose right edge lands exactly on a tile's right edge
+/// (at a non-zero tile origin and 2x scale) renders without panicking or
+/// leaving the tile blank.
+#[test]
+fn a_clip_touching_the_tiles_right_edge_draws_without_panicking() {
+    let cache = RasterCache::default();
+    cache.fail_next_for_testing(0);
+    // Tile covers physical x = 508..764, y = 1016..1272 -> CSS x = 254..382, y = 508..636.
+    // Right edge of the tile is CSS x = 382.0 (physical x = 256.0 inside the tile).
+    let p = PointF::new;
+    let list = list_of(vec![
+        PaintOp::Save,
+        PaintOp::ClipPath {
+            path: gfx::Path::polygons([vec![
+                p(254.0, 508.0),
+                p(383.5, 508.0),
+                p(383.5, 513.5),
+                p(382.0, 512.0),
+                p(382.0, 516.0),
+                p(254.0, 516.0),
+            ]]),
+            anti_alias: true,
+        },
+        PaintOp::DrawRect {
+            rect: RectF::new(254.0, 512.25, 130.0, 1.5),
+            flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
+        },
+        PaintOp::Restore,
+    ]);
+    let params = PlaybackParams {
+        content_rect: RectF::new(508.0, 1016.0, 256.0, 256.0),
+        contents_scale: Vector2dF::new(2.0, 2.0),
+        clear_color: Color::WHITE,
+    };
+    let bmp = crate::playback(&list, &params, &cache);
+    assert_eq!(cache.take_failure(), None);
+    assert_eq!(bmp.pixel(255, 9), [255, 0, 0, 255]);
+    assert_eq!(bmp.pixel(0, 9), [255, 0, 0, 255]);
 }
 
 /// On a canvas, a playback that panics leaves the bitmap what it had and
@@ -2886,18 +2914,22 @@ fn a_canvas_keeps_what_it_had_before_a_panic() {
     crate::draw_into(&red, &cache, size, false, &mut pixels);
     assert_eq!(pixels, [255, 0, 0, 255].repeat(400));
 
-    // Vello's own, after pixels were written: those are there, the red
-    // under them too, and an opaque bitmap's alpha is 255 for all that
+    // A panic mid-playback, after pixels were written: those are there, the
+    // red under them too, and an opaque bitmap's alpha is 255 for all that
     // the pixels written had none.
-    let mut ops = vec![PaintOp::WritePixels {
-        x: 1,
-        y: 0,
-        size: Size::new(1, 1),
-        pixels: vec![0, 0, 0, 0].into(),
-    }];
-    ops.extend(vello_panics_on());
-    let list = list_of(ops);
-    show_all(&cache, true);
+    let list = list_of(vec![
+        PaintOp::WritePixels {
+            x: 1,
+            y: 0,
+            size: Size::new(1, 1),
+            pixels: vec![0, 0, 0, 0].into(),
+        },
+        PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 20.0, 20.0),
+            flags: PaintFlags::fill(Color::rgb(0, 255, 0)),
+        },
+    ]);
+    fail_on_op(&cache, 2);
     crate::draw_into(&list, &cache, size, true, &mut pixels);
     assert_eq!(cache.take_failure().map(|failure| failure.count), Some(2));
     assert!(!crate::vello_backend::has_context());

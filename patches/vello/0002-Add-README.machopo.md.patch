@@ -1,19 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Wu Yuwei <yuweiwu@pm.me>
-Date: Tue, 10 Nov 2026 23:05:58 +0900
+From: Wu Yu Wei <yuweiwu@pm.me>
+Date: Sat, 5 Dec 2026 12:41:47 +0900
 Subject: [PATCH] Add README.machopo.md
 
 ---
- README.machopo.md | 59 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 59 insertions(+)
+ README.machopo.md | 60 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
  create mode 100644 README.machopo.md
 
 diff --git a/README.machopo.md b/README.machopo.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..178a82010227ec263f6c353cbd004a2233ef12d7
+index 0000000000000000000000000000000000000000..646a329735108616b6414548d3a9569a64fb25b6
 --- /dev/null
 +++ b/README.machopo.md
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +# vello (machopo's fork)
 +
 +| | |
@@ -42,6 +42,7 @@ index 0000000000000000000000000000000000000000..178a82010227ec263f6c353cbd004a22
 +
 +| Commit | What | Upstream |
 +| --- | --- | --- |
++| Cull lines starting at the viewport right edge | In `vello_common/src/tile.rs`, cull `line_left_x >= tile_columns` (instead of `>`) and clamp the single-tile branch to `tile_columns - 1` (instead of `tile_columns + 1`) so lines starting at `x == viewport_width` cannot emit an out-of-bounds tile past `viewport_width` and underflow `clip.rs`'s `cur_strip_fill_area`. | To be sent |
 +| Add README.machopo.md | This file. Always the last commit, and the only one that changes it, so that the others can go upstream as they are. | Fork only |
 +
 +Changes are marked with `machopo:` comments. A change meant for upstream

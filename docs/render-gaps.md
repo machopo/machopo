@@ -27,7 +27,6 @@
 | 圖案：圖塊是 display list、圖塊之間有間隔、某一軸只畫一塊 | 圖片的 paint 只有 `Extend`（pad、repeat、reflect） | `PaintShader::Tiled`：背景圖的 `background-repeat: space`、`no-repeat`，SVG 圖片當背景，canvas 的 pattern | `set_tiled`：圖塊（連同間隔）先畫成 pixmap；只畫一塊的那一軸用 clip 切 | 沒有 | 不會拿掉 |
 | mipmap | 沒有；縮小超過一半時只取四個像素。`linebender/vello#1289` 開著 | `<img>` 和背景圖縮小（`FilterQuality::Medium`、`High`） | `VelloCache::image_at`、`shrunk`：圖片的快取裡照 cc 的規則取一層預先縮好的（面積平均），第一次用到時才做 | 沒有 | 上游的圖片取樣支援 mipmap |
 | 結尾硬切的漸層，超過終點的顏色 | **bug**：最後兩個色標都在 offset 1、顏色不同時，超過終點的地方用兩個裡的第一個。還沒回報 | `linear-gradient(blue 0% 50px, green 50px)` 這類結尾硬切、漸層線比盒子短的 | `gradient`：這種漸層拉長一倍、色標的 offset 減半（只做不重複的 linear 和 radial） | `upstream_pads_a_gradient_past_a_hard_stop_with_the_color_before_it` | 上游修好 |
-| 從 context 右邊緣開始、被 clip 的 stroke | **bug**：clip 的交集算出負的寬度（`vello_common` 的 `clip.rs`）：有溢位檢查時 panic，沒有時寬度是錯的。還沒回報 | 邊框的一邊剛好貼著 tile 的邊界時，隔壁的 tile | `Player::shows`：整個在 context 外面的 clip 不交給 Vello，它底下的東西也不畫 | `upstream_panics_on_a_clipped_stroke_at_the_right_edge`（`playback_tests.rs` 的 `a_panic_of_vellos_is_caught` 也靠它） | 上游修好（`shows` 省掉的工作可以留著） |
 | 場景的 blend mode 只看得到場景裡的東西 | 設計如此：render 到已經有內容的像素上時，blend mode 不和那些像素混 | canvas：每次 flush 畫在已有的 bitmap 上 | `seed_canvas`、`render_canvas`：先把 bitmap 當成場景的第一樣東西畫進去；`putImageData` 之前先 render 一次 | 沒有 | 不會拿掉 |
 | context 外面的 glyph 和裡面的一樣貴 | Vello 先把 glyph 的外框線攤平，才知道它在外面 | 一段文字碰到的每個 tile 都收到整段 | `draw_glyphs`：離 tile 太遠、碰不到它的 glyph 不交給 Vello | 沒有 | 上游先用範圍濾掉 |
 | glyph 畫在哪就是哪 | 設計如此（Skia 的 glyph 快取把位置對齊） | 測試頁和參考頁同一段文字的位置差了浮點數的誤差時，邊緣的像素差 1 | `draw_glyphs`：matrix 只有縮放和位移時，每個 glyph 的原點沿著行對齊到四分之一個 device pixel、垂直方向對齊到整數 | 沒有 | 不會拿掉 |
@@ -46,7 +45,7 @@
 | 同一塊內容切成 tile 畫和整塊畫，邊緣和模糊的範圍最多差 1 | 設計如此：覆蓋率用浮點數算，從不同的原點算捨入不同 | 看不出來；scale 是 1 的形狀、文字和陰影逐位相同 | 接受 |
 | 邊長超過 65,535 的像素不畫 | context 的邊長是 `u16` | tile 不會這麼大；這麼大的 canvas 畫不出東西（記一筆 log） | 需要時分塊畫 |
 | 沒有外框線的 COLR glyph 沒有 ink bounds | 和 Vello 無關：`raster` 的 `ink_bounds` 只量外框線和點陣圖 | `measureText` 的 `actualBoundingBox*` 對這種 glyph 是 0 | 需要時照 COLR 的 clip box 或 paint 的範圍量 |
-| release 沒有整數溢位的檢查 | Vello 裡的溢位在 release 算出錯的值繼續跑，不 panic，接不到 | 已知的那一個（上面的 clip）擋掉了；其他的不知道 | 只對 Vello 的 crate 打開溢位檢查：慢多少還沒量 |
+| release 沒有整數溢位的檢查 | Vello 裡的溢位在 release 算出錯的值繼續跑，不 panic，接不到 | 已知的右邊界 clip 溢位已在 fork 修掉；其他的不知道 | 只對 Vello 的 crate 打開溢位檢查：慢多少還沒量 |
 
 ## 只在速度上看得出來的
 

@@ -48,9 +48,10 @@ pub(crate) struct VelloCache {
     /// How many images were decoded.
     #[cfg(test)]
     decodes: std::sync::atomic::AtomicUsize,
-    /// A test hands Vello what `shows` keeps from it.
+    /// A test panics on the Nth op drawn (`1` = next op, `0` = off) to
+    /// exercise mid-playback panic recovery after earlier ops have run.
     #[cfg(test)]
-    pub(crate) shows_all: std::sync::atomic::AtomicBool,
+    pub(crate) fail_on_op: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -1020,18 +1021,7 @@ impl<'a> Player<'a> {
 
     /// Whether anything of `path`, in the current space, is inside the
     /// context. What isn't doesn't go to Vello: it shows nothing.
-    ///
-    /// vello: a clipped stroke that begins at the right edge makes its
-    /// clip intersection subtract past zero (a panic, or a wrong width).
     fn shows(&self, path: &BezPath) -> bool {
-        #[cfg(test)]
-        if self
-            .cache
-            .shows_all
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return true;
-        }
         let seen = self.transform.transform_rect_bbox(path.bounding_box());
         let bounds = self.bounds();
         seen.x0 < bounds.x1 && seen.x1 > bounds.x0 && seen.y0 < bounds.y1 && seen.y1 > bounds.y0
@@ -1507,6 +1497,15 @@ impl<'a> Player<'a> {
     }
 
     fn draw(&mut self, op: &PaintOp) {
+        #[cfg(test)]
+        if self.cache.fail_on_op.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |n| n.checked_sub(1),
+        ) == Ok(1)
+        {
+            panic!("a test asked this op to fail");
+        }
         let state = matches!(
             op,
             PaintOp::Save
@@ -2060,57 +2059,81 @@ fn normalized_coords(font: &peniko::FontData, variations: &[gfx::FontVariation])
 mod tests {
     use super::*;
 
-    /// A stroke with butt caps that begins exactly at the context's right
-    /// edge, clipped to a polygon that begins there too, as `draw` hands
-    /// Vello nothing like (`shows`). `Some(true)` if Vello panicked.
-    fn clipped_stroke_at_the_edge(width: u16, clipped_out: bool) -> bool {
-        std::panic::catch_unwind(move || {
-            let mut context = RenderContext::new(width, 256);
+    /// Clips with segments starting exactly at the context's right edge —
+    /// both wholly past it and partially visible inside it — do not panic
+    /// in Vello's clip intersection (`vello_common/src/tile.rs` culls
+    /// `line_left_x >= tile_columns`), and `shows` still skips clips wholly
+    /// outside the context.
+    #[test]
+    fn clips_touching_the_right_edge_do_not_panic() {
+        for width in [32_u16, 256] {
             let edge = f64::from(width);
-            let mut clip = BezPath::new();
-            clip.move_to((edge + 3.0, -3.0));
-            clip.line_to((edge + 3.0, 11.0));
-            clip.line_to((edge, 8.0));
-            clip.line_to((edge, 0.0));
-            clip.close_path();
+
+            // Wholly past the right edge, starting right on it.
+            let mut outside_clip = BezPath::new();
+            outside_clip.move_to((edge + 3.0, -3.0));
+            outside_clip.line_to((edge + 3.0, 11.0));
+            outside_clip.line_to((edge, 8.0));
+            outside_clip.line_to((edge, 0.0));
+            outside_clip.close_path();
+
             let mut line = BezPath::new();
             line.move_to((edge + 1.5, -3.0));
             line.line_to((edge + 1.5, 11.0));
-            let mut player_context = RenderContext::new(width, 256);
+
+            let mut context = RenderContext::new(width, 256);
             let mut resources = Resources::new();
             let cache = VelloCache::default();
-            if clipped_out {
-                // Through the player: the clip doesn't show, so nothing
-                // is handed to Vello.
-                let player = Player::new(
-                    &mut player_context,
-                    &mut resources,
-                    &cache,
-                    Affine::IDENTITY,
-                );
-                assert!(!player.shows(&clip));
-                return;
-            }
-            context.push_clip_path(&clip);
+            let player = Player::new(&mut context, &mut resources, &cache, Affine::IDENTITY);
+            assert!(!player.shows(&outside_clip));
+            drop(player);
+
+            context.push_clip_path(&outside_clip);
             context.set_paint(peniko::Color::BLACK);
             context.set_stroke(Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter));
             context.stroke_path(&line);
             context.pop_clip();
-        })
-        .is_err()
-    }
+            context.flush();
+            let mut pixmap = Pixmap::new(width, 256);
+            context.render_with(
+                &mut pixmap,
+                &mut resources,
+                settings(TargetInit::Clear(peniko::Color::TRANSPARENT)),
+            );
+            assert!(
+                pixmap
+                    .take_rgba8(ImageAlphaType::AlphaPremultiplied)
+                    .iter()
+                    .all(|&b| b == 0)
+            );
 
-    /// Upstream's bug, at the commit pinned: Vello's clip intersection
-    /// subtracts past zero (`vello_common::clip`, `cur_strip_fill_area`)
-    /// for a clipped stroke wholly past the right edge and beginning at
-    /// it: a panic with overflow checks, a wrong width without. A border's
-    /// side in the tile beside it is one. When this fails, upstream fixed
-    /// it; `shows` keeps such clips from Vello either way.
-    #[test]
-    fn upstream_panics_on_a_clipped_stroke_at_the_right_edge() {
-        assert!(clipped_stroke_at_the_edge(32, false));
-        assert!(clipped_stroke_at_the_edge(256, false));
-        assert!(!clipped_stroke_at_the_edge(32, true));
+            // Partially visible clip with a single-tile segment starting at `edge`,
+            // combined with a filled rect whose edge row coincides with that row.
+            let mut visible_clip = BezPath::new();
+            visible_clip.move_to((0.0, 0.0));
+            visible_clip.line_to((edge + 3.0, 0.0));
+            visible_clip.line_to((edge + 3.0, 11.0));
+            visible_clip.line_to((edge, 8.0));
+            visible_clip.line_to((edge, 16.0));
+            visible_clip.line_to((0.0, 16.0));
+            visible_clip.close_path();
+
+            context.reset();
+            context.push_clip_path(&visible_clip);
+            context.set_paint(peniko::Color::from_rgb8(255, 0, 0));
+            context.fill_rect(&Rect::new(0.0, 8.5, edge + 4.0, 11.5));
+            context.pop_clip();
+            context.flush();
+            let mut pixmap = Pixmap::new(width, 256);
+            context.render_with(
+                &mut pixmap,
+                &mut resources,
+                settings(TargetInit::Clear(peniko::Color::TRANSPARENT)),
+            );
+            let pixels = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+            let right_pixel = (9 * usize::from(width) + usize::from(width - 1)) * 4;
+            assert_eq!(&pixels[right_pixel..right_pixel + 4], &[255, 0, 0, 255]);
+        }
     }
 
     /// The level an image is drawn from is cc's: the smallest whose sides

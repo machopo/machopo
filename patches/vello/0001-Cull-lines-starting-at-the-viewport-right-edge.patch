@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu Yu Wei <yuweiwu@pm.me>
+Date: Sat, 5 Dec 2026 12:41:47 +0900
+Subject: [PATCH] Cull lines starting at the viewport right edge
+
+In `make_tiles_analytic_aa_impl` and `make_tiles_msaa`, lines whose
+left-most endpoint lies exactly on the tiled viewport's right edge
+(`line_left_x == tile_columns`) were not culled (`>` instead of `>=`).
+When such a segment fell within a single 4x4 tile, the single-tile
+branch clamped `tile.x` to `tile_columns + 1` instead of
+`tile_columns - 1`, emitting an out-of-bounds tile at `x = tile_columns`.
+
+`strip::render` then emitted a strip ending at `viewport_width + 4`
+followed by the row-end fill-gap strip at `viewport_width`, causing
+`clip::cur_strip_fill_area` (`next.x - x`) to underflow in debug builds
+and wrap to `65532` in release builds (panicking on slice indexing in
+`clip::intersect_impl`).
+
+Because Vello scans left to right, lines at `x >= tile_columns * Tile::WIDTH`
+cannot contribute to pixels in `[0, viewport_width)`. Cull them with `>=`
+and clamp the single-tile branch to `tile_columns.saturating_sub(1)`,
+matching the multi-tile branches.
+---
+ vello_common/src/clip.rs | 75 +++++++++++++++++++++++++++++++++++++++-
+ vello_common/src/tile.rs | 58 +++++++++++++++++++++++++++----
+ 2 files changed, 126 insertions(+), 7 deletions(-)
+
+diff --git a/vello_common/src/clip.rs b/vello_common/src/clip.rs
+index cd1ad6179a7a5bf458e5ad3dc5542ecade3c47e3..e91a110a97d6612683d77229b63c6bc4f125560e 100644
+--- a/vello_common/src/clip.rs
++++ b/vello_common/src/clip.rs
+@@ -837,7 +837,7 @@ mod tests {
+         first_strip_at_or_after, intersect,
+     };
+     use crate::geometry::RectU16;
+-    use crate::kurbo::{Affine, BezPath, Rect};
++    use crate::kurbo::{Affine, BezPath, Cap, Join, Rect, Stroke};
+     use crate::peniko::Fill;
+     use crate::strip::Strip;
+     use crate::strip_generator::{StripGenerator, StripStorage};
+@@ -912,6 +912,79 @@ mod tests {
+         assert_eq!(clips.get().unwrap().shape, ClipShape::AxisAlignedRect(rect));
+     }
+ 
++    #[test]
++    fn clip_path_with_segment_at_right_edge_does_not_underflow() {
++        for width in [32_u16, 256] {
++            let edge = f64::from(width);
++            let mut generator = StripGenerator::new(width, 256, Level::baseline());
++            let mut clips = ClipContext::new();
++
++            // Partially visible clip whose right side contains a single-tile
++            // segment starting exactly at the viewport's right edge.
++            let mut visible_clip = BezPath::new();
++            visible_clip.move_to((0.0, 0.0));
++            visible_clip.line_to((edge + 3.0, 0.0));
++            visible_clip.line_to((edge + 3.0, 11.0));
++            visible_clip.line_to((edge, 8.0));
++            visible_clip.line_to((edge, 16.0));
++            visible_clip.line_to((0.0, 16.0));
++            visible_clip.close_path();
++
++            clips.push_clip_path(
++                visible_clip.iter(),
++                &mut generator,
++                Fill::NonZero,
++                Affine::IDENTITY,
++                None,
++            );
++            // Edge row coinciding with row 2 (`y = 8..12`) exercises the exact
++            // release-mode OOB slice path in `intersect_impl` as well as the
++            // debug-mode subtraction underflow in `cur_strip_fill_area`.
++            for rect in [
++                Rect::new(0.0, 0.5, edge + 4.0, 12.5),
++                Rect::new(0.0, 8.5, edge + 4.0, 11.5),
++            ] {
++                let mut rect_strips = StripStorage::default();
++                generator.generate_filled_rect_fast(&rect, &mut rect_strips, clips.get());
++                assert!(!rect_strips.strips.is_empty());
++            }
++            clips.pop_clip();
++
++            // Clip and stroke wholly past the right edge, beginning right at it.
++            let mut outside_clip = BezPath::new();
++            outside_clip.move_to((edge + 3.0, -3.0));
++            outside_clip.line_to((edge + 3.0, 11.0));
++            outside_clip.line_to((edge, 8.0));
++            outside_clip.line_to((edge, 0.0));
++            outside_clip.close_path();
++
++            clips.push_clip_path(
++                outside_clip.iter(),
++                &mut generator,
++                Fill::NonZero,
++                Affine::IDENTITY,
++                None,
++            );
++            assert!(clips.get().unwrap().path.strips.is_empty());
++
++            let mut line = BezPath::new();
++            line.move_to((edge + 1.5, -3.0));
++            line.line_to((edge + 1.5, 11.0));
++            let stroke = Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter);
++            let mut stroke_strips = StripStorage::default();
++            generator.generate_stroked_path(
++                line.iter(),
++                &stroke,
++                Affine::IDENTITY,
++                None,
++                &mut stroke_strips,
++                clips.get().map(|c| c.path),
++            );
++            assert!(stroke_strips.strips.is_empty());
++            clips.pop_clip();
++        }
++    }
++
+     #[test]
+     fn intersect_partly_overlapping_strips() {
+         let path_1 = StripBuilder::new().add_strip(0, 0, 32, false).finish();
+diff --git a/vello_common/src/tile.rs b/vello_common/src/tile.rs
+index 7ab48cbc68e4a6ef56d7178814758c7f341ead7d..774f1989a18256792762b46a9ad17d23d1ca13d1 100644
+--- a/vello_common/src/tile.rs
++++ b/vello_common/src/tile.rs
+@@ -569,8 +569,11 @@ impl Tiles {
+                 (p1_x, p0_x)
+             };
+ 
+-            // Lines whose left-most endpoint exceed the right edge of the viewport are culled
+-            if line_left_x > tile_columns as f32 {
++            // Lines whose left-most endpoint is at or past the right edge of the viewport are culled.
++            // machopo: `>=` rather than `>`; a line starting at `tile_columns` cannot affect pixels
++            // in `[0, tile_columns * Tile::WIDTH)` and would otherwise emit an out-of-bounds tile
++            // in the single-tile branch below.
++            if line_left_x >= tile_columns as f32 {
+                 continue;
+             }
+ 
+@@ -920,7 +923,8 @@ impl Tiles {
+             } else {
+                 // Case line is fully contained within a single tile: These also cannot cross edges!
+                 let tile = Tile::new_clamped(
+-                    (line_left_x as u16).min(tile_columns + 1),
++                    // machopo: clamp to `tile_columns - 1`, matching the multi-tile branches above.
++                    (line_left_x as u16).min(tile_columns.saturating_sub(1)),
+                     y_top_tiles,
+                     line_idx,
+                     ((f32::from(y_top_tiles) >= line_top_y) as u32) << WINDING_SHIFT,
+@@ -986,8 +990,11 @@ impl Tiles {
+                 (p1_x, p0_x)
+             };
+ 
+-            // Lines whose left-most endpoint exceed the right edge of the viewport are culled
+-            if line_left_x > tile_columns as f32 {
++            // Lines whose left-most endpoint is at or past the right edge of the viewport are culled.
++            // machopo: `>=` rather than `>`; a line starting at `tile_columns` cannot affect pixels
++            // in `[0, tile_columns * Tile::WIDTH)` and would otherwise emit an out-of-bounds tile
++            // in the single-tile branch below.
++            if line_left_x >= tile_columns as f32 {
+                 continue;
+             }
+ 
+@@ -1281,7 +1288,8 @@ impl Tiles {
+             } else {
+                 // Case: Line is fully contained within a single tile.
+                 let tile = Tile::new_clamped(
+-                    (line_left_x as u16).min(tile_columns + 1),
++                    // machopo: clamp to `tile_columns - 1`, matching the multi-tile branches above.
++                    (line_left_x as u16).min(tile_columns.saturating_sub(1)),
+                     y_top_tiles,
+                     line_idx,
+                     ((f32::from(y_top_tiles) >= line_top_y) as u32) << WINDING_SHIFT,
+@@ -1404,6 +1412,44 @@ mod tests {
+         tiles.assert_tiles_match(&lines, VIEW_DIM, VIEW_DIM, &[]);
+     }
+ 
++    #[test]
++    fn cull_lines_starting_at_right_edge() {
++        let lines = [
++            // Single-tile sloped segment starting exactly on the right edge.
++            Line {
++                p0: Point {
++                    x: F_V_DIM + 3.0,
++                    y: 11.0,
++                },
++                p1: Point { x: F_V_DIM, y: 8.0 },
++            },
++            // Single-tile vertical segment on the right edge.
++            Line {
++                p0: Point { x: F_V_DIM, y: 8.0 },
++                p1: Point {
++                    x: F_V_DIM,
++                    y: 11.0,
++                },
++            },
++            // Multi-tile vertical segment on the right edge.
++            Line {
++                p0: Point { x: F_V_DIM, y: 0.0 },
++                p1: Point { x: F_V_DIM, y: 8.0 },
++            },
++            // Multi-tile sloped segment starting on the right edge.
++            Line {
++                p0: Point { x: F_V_DIM, y: 0.0 },
++                p1: Point {
++                    x: F_V_DIM + 3.0,
++                    y: 11.0,
++                },
++            },
++        ];
++
++        let mut tiles = new_tiles();
++        tiles.assert_tiles_match(&lines, VIEW_DIM, VIEW_DIM, &[]);
++    }
++
+     #[test]
+     fn sloped_line_crossing_top() {
+         let lines = [

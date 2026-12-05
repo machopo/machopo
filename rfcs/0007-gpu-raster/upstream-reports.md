@@ -11,37 +11,43 @@
 - 第 5 份只在 machopo 的 playback 裡重現過（`atlas/machopo-raster.patch` 裡 `raster` 的 `a_glyph_the_atlas_has_upright_is_drawn_as_its_run_has_it`），下面的程式是照 playback 做的事寫的，沒有單獨對 Vello 跑過：送之前先跑一次。atlas 在上游標成實驗性，先看上游是不是已經知道。
 - 第 4 份可能是設計如此，不是 bug：寫成問題。它的程式是照 playback 做的事寫的（測試是經過 `raster::draw_into` 跑的），沒有單獨對 Vello 跑過：送之前先跑一次。
 
-## 1. vello_common：被 clip 的 stroke 從 context 的右邊緣開始時，clip 的交集減出負數
+## 1. vello_common：起點落在 viewport 右邊緣的短線段沒有被 cull，造成 clip 交集減出負數（已在 fork 修掉，待送上游）
 
-對應 `raster` 的 `upstream_panics_on_a_clipped_stroke_at_the_right_edge`、`Player::shows`。
+已在 `../third_party/vello` 的 fork 修掉（`vello_common/src/tile.rs`）；原本靠 `Player::shows` 只擋得住整個在 context 外面的 clip，2026-12-05 在 `https://machopo.org/` 上碰到「部分在 tile 內、又有短線段壓在右邊緣」的 clip 加 `fill_rect`，於是在 fork 根治（`raster` 的回歸測試是 `clips_touching_the_right_edge_do_not_panic` 與 `a_clip_touching_the_tiles_right_edge_draws_without_panicking`）。
 
-> **Title:** vello_cpu: `attempt to subtract with overflow` in `clip.rs` for a clipped stroke that begins at the context's right edge
+> **Title:** vello_common: single-tile lines starting at the viewport right edge emit out-of-bounds tiles and underflow `clip::cur_strip_fill_area`
 >
-> With overflow checks on, this panics at `vello_common/src/clip.rs:723` (`cur_strip_fill_area`, `let width = next.x - x;`); without them the width wraps.
+> In `vello_common/src/tile.rs`, both `make_tiles_analytic_aa_impl` and `make_tiles_msaa` cull right-of-viewport lines with `if line_left_x > tile_columns as f32` (missing `==`), and their single-tile `else` branch clamps `tile.x` with `(line_left_x as u16).min(tile_columns + 1)`.
+>
+> When a path has a short segment contained in a single 4×4 tile whose left endpoint lies exactly on `x == tile_columns * Tile::WIDTH`, `tile.rs` emits a tile at `x = tile_columns`. `strip::render` then emits a strip ending at `viewport_width + 4` followed by the row-end strip at `x = viewport_width` with `fill_gap = true`.
+>
+> In `vello_common/src/clip.rs:723` (`cur_strip_fill_area`, `let width = next.x - x;`):
+> - With overflow checks enabled, this panics with `attempt to subtract with overflow`.
+> - In release builds without overflow checks, `width` wraps to `65532` (`-4`), and when the clip is intersected with an edge-row `fill_rect`, `clip.rs:498` panics with `range end index 262128 out of range for slice of length 16`.
+>
+> Minimal repro (panics in both debug and release builds, even when the clip is visible inside the viewport):
 >
 > ```rust
-> let width = 32u16; // 256 does it too
+> let width = 256u16; // 32 does it too
 > let mut ctx = RenderContext::new(width, 256);
 > let edge = f64::from(width);
 > let mut clip = BezPath::new();
-> clip.move_to((edge + 3.0, -3.0));
+> clip.move_to((0.0, 0.0));
+> clip.line_to((edge + 3.0, 0.0));
 > clip.line_to((edge + 3.0, 11.0));
 > clip.line_to((edge, 8.0));
-> clip.line_to((edge, 0.0));
+> clip.line_to((edge, 16.0));
+> clip.line_to((0.0, 16.0));
 > clip.close_path();
-> let mut line = BezPath::new();
-> line.move_to((edge + 1.5, -3.0));
-> line.line_to((edge + 1.5, 11.0));
 > ctx.push_clip_path(&clip);
 > ctx.set_paint(Color::BLACK);
-> ctx.set_stroke(Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter));
-> ctx.stroke_path(&line);
+> ctx.fill_rect(&Rect::new(0.0, 8.5, edge + 4.0, 11.5));
 > ctx.pop_clip();
 > ```
 >
-> Both the clip and the stroke are wholly past the right edge and begin exactly at it. Moving the line one pixel left (so that it touches the last column) or giving it round caps doesn't panic.
+> Changing `>` to `>=` in the right-edge cull check and clamping the single-tile branch to `tile_columns.saturating_sub(1)` (matching the multi-tile branches) fixes both the offscreen-border and partially-visible-clip cases.
 >
-> Where it comes from: a browser draws each side of a box's border as a line clipped to a trapezoid. When a border lies along a tile's edge, the next tile gets exactly this.
+> Where it comes from: a browser rasters pages into 256×256 tiles, so box clips and borders frequently have segments landing exactly on a tile's right edge.
 
 ## 2. 漸層：最後兩個色標都在 offset 1 時，超過終點的地方用錯顏色
 
