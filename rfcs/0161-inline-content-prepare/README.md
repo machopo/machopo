@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 3 段）
+- 狀態：🚧 已排程：2026-12-05（第 4 段的 4b）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -147,7 +147,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 - **第 4 段**：立邊界；簡單的行在新的形狀上找行尾（位置表上二分搜尋，照 Blink 的 `ShapingLineBreaker`）、一行的 run 用範圍表示、建 fragment 不複製 `Arc`；真的排版時不必要的內容寬度（`compute_inline` 的 measure 只在 box 由內容決定寬度時才算 `fit`，要先確認 taffy 拿回報的寬度算的可捲動溢出範圍不變）。
 - **第 5 段**：簡單的文字不再建 cluster 的紀錄、`CharInfo` 和每個字元一格的樣式陣列。
 
-#### 目標的形狀（草稿，待確認）
+#### 目標的形狀
 
 **一、讀的邊界**（第 4 段第一步；行為和效能不變）
 
@@ -167,22 +167,30 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 - **範圍的問法**（新的；簡單的行靠它們，也是之後換存法時實作不一樣的地方）：從某個 cluster 起能放進多少寬度（回傳放不下的那個 cluster 和到它之前的寬度）；某個 cluster 之前最近的斷行機會；一段範圍的寬度；一段範圍裡下一個「特別的」cluster（強制換行、tab、soft hyphen、可忽略的）在哪裡。
 - **樣式**：`layout` 的 `char_styles`（每個字元一個 `u32`）改成照 byte 位置的範圍（span 的邊界），問「這個 cluster 的樣式、這個樣式到哪裡為止」。
 
-位址不變：`layout` 繼續用 cluster 的編號指文字裡的位置（`GlyphSpan`、`InlineBreakToken`）。不在這一段改成 Blink 那樣用文字位移當位址：那會同時動到斷行的 token、fragment、hit test，和換存法是兩件事；cluster 的編號在兩種存法下都有定義（下面）。
+位址（「已決定的事項」第 8 條）：文字裡的位置是 `text` 定義的一個不透明的型別，`layout` 只存它、比較它、交回去問（下一個、一段範圍、對應的 byte 位置），不自己做算術（`GlyphSpan`、`InlineBreakToken`、一行的 run、tab 的寬度都存它）。裡面現在裝的是 cluster 的編號，在兩種存法下都有定義（下面），hit test 和選取的行為不變。
+
+4a 做成的樣子，和上面不一樣的地方：
+
+- `text` 的 `shape/read.rs`：`ClusterPosition`（位置）、`Cluster`（一個 cluster；它是指著文字的一個小的值，各個性質問到才讀，不是先把全部抄出來：建 fragment 只問 glyph 的地方不必去讀字元那張表）、`Clusters`（一段，可以從兩頭走）、`RunStart`（run 的第一個字元：atomic inline 和 tag 後面要問）、`bidi_level_at`、`paragraph_level`。`ShapedText` 的 `clusters`、`glyphs`、`analysis` 和 `ShapedRun` 的 `cluster_range`、`char_range` 只在 crate 裡看得到；`CharInfo` 還是公開的，它是 `Analyzer` 的輸出，但從 `ShapedText` 拿不到。`*_for_testing` 給 shaping 自己的測試看存的東西（字詞拼回一段的測試逐項比對 cluster 和 glyph 的表）。
+- **範圍的問法還沒加**：4a 沒有用到它們的地方，和用它們的 4b 一起加、一起測。
+- **tab 的寬度沒有搬**：排成行時回頭改 cluster 的寬度（`set_cluster_advance`）還在，改成收位置。它是邊界上的一個寫入；簡單的存法怎麼處理（有 tab 要對齊的文字不算簡單，或改的時候轉成存表）在第 5 段定。原本想在 4a 把 tab 的寬度搬進行自己的資料，但那要讓一個 tab 自己成為一段 fragment，會改到 fragment 的切法和游標，不是「行為不變」的一步。
+- `layout` 每個字元一格的 `char_styles` 換成 `TextStyles`（照 byte 位置的範圍，收集文字時每個 run 推一筆），讀的時候用游標（`StyleCursor`：記著上一個 cluster 所在的範圍，還在裡面就不找；逐個帶 hint 查的第一版量到變慢，`progress.md`）；`InlineBreakToken` 的 cluster 位置從 `usize::MAX` 當「從頭」改成 `Option`。
 
 **二、簡單的文字存什麼**（第 5 段做；現在定是為了讓邊界的問法不必再改）
 
-條件：第 2 段的「簡單的文字」（字元都在那個範圍、LTR、每個字元一個 grapheme），而且 shaping 之後每個 cluster 剛好一個 glyph（ligature 可以：一個 glyph 對兩個字元；一個字元拆成兩個 glyph 的不行），沒有 inline object。一段文字只用一種存法。
+條件：第 2 段的「簡單的文字」（字元都在那個範圍、LTR、每個字元一個 grapheme），而且 shaping 之後每個 cluster 剛好一個 glyph（ligature 可以：一個 glyph 對兩個字元；一個字元拆成兩個 glyph 的不行），沒有 inline object，每個 run 的長度裝得進 glyph 那一筆的位置欄位（14 或 15 bit，看旗標要幾個，第 5 段對到行時定）。一段文字只用一種存法；不符合的（包括 shaping 到一半才發現的、接字詞時位置平移溢出的）整段照舊存表。
 
 | | 現在（每個字元） | 簡單的文字 |
 | --- | --- | --- |
-| glyph | `ShapedGlyph` 16 byte（id、x/y 位移、寬度） | 每個 glyph 一筆 16 byte：id、寬度、它的 cluster 在文字裡的 byte 位置、旗標（可以安全斷開）；x/y 位移只在有非零的 run 另外存 |
+| glyph | `ShapedGlyph` 16 byte（id、x/y 位移、寬度） | 每個 glyph 一筆 8 byte：id 16 bit（OpenType 的 glyph id 就是 16 bit）、寬度 32 bit、它的 cluster 相對 run 開頭的 byte 位置和旗標（可以安全斷開、可以安全接起來）共 16 bit；x/y 位移只在有非零的 run 另外存 |
 | cluster | `ShapedCluster` 32 byte | 不存：第 k 個 cluster 就是第 k 個 glyph，byte 範圍是它到下一個 glyph 的位置，寬度是 glyph 的寬度；空白、tab、soft hyphen、換行從那個位置的字元看出來 |
 | 字元 | `CharInfo` 12 byte | 不存：script 和 level 是整段一個值，每個字元都是 grapheme 的開頭 |
 | 斷行機會 | `CharInfo` 的旗標 | 排好序的 byte 位置（一個字大約一筆 4 byte） |
 | 樣式 | 三個每字元一格的陣列 9 byte | 照 byte 位置的範圍 |
-| 合計（普通的 Latin） | 約 77 byte | 約 17 byte |
+| 對回文字節點的位置（`layout` 的 `TextSource::chars`） | 12 byte | 照範圍：一段連續、沒有被收合的文字一筆 |
+| 合計（普通的 Latin） | 約 89 byte | 約 9 byte |
 
-和 Blink 的 `ShapeResult::RunInfo` 同一個形狀（每個 glyph 一筆，帶字元位移；cluster 從相鄰 glyph 的位移推）。差別：位置是 UTF-8 的 byte（Blink 是 UTF-16 的 code unit）；斷行機會是算好存著的（Blink 排到才問 ICU；我們已經有那張表，留著比較便宜）。
+和 Blink 的 `ShapeResult::RunInfo` 同一個形狀（每個 glyph 一筆，帶字元位移；cluster 從相鄰 glyph 的位移推），一筆也是同樣大小（它的欄位配置是記得的，第 5 段開始前對原文核對）。Blink 只有一種存法，run 太長時切開；我們裝不下的退回存表。其他差別：位置是 UTF-8 的 byte（Blink 是 UTF-16 的 code unit）；斷行機會是算好存著的（Blink 排到才問 ICU；我們已經有那張表，留著比較便宜）。
 
 **三、簡單的行怎麼找行尾**（第 4 段第二步）
 
@@ -205,7 +213,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 | 結果 | 加的順序和現在一樣，寬度逐位元相同，debug 的比對可以要求完全相等 | 寬度是兩個前綴和相減，和逐個加的結果差在最後一位：要嘛容許誤差（debug 的比對變弱、reftest 可能有次像素的差），要嘛找到候選之後再逐個加一次確認 |
 | Chromium | — | 這樣做（它的 run 以 item 為單位、一個 item 可能很長） |
 
-建議 **A**：成本的大頭是每個 cluster 做的那些事，不是加法本身；A 拿掉那些事而結果逐位元不變，debug 的比對最強。做完取樣，如果「一路加」本身還看得到，再加位置表（那時是邊界後面的事，不動 `layout`）。這和之前說的「照 Blink 用位置表」不一樣，所以列出來。
+選 **A**（「已決定的事項」第 10 條）：成本的大頭是每個 cluster 做的那些事，不是加法本身；A 拿掉那些事而結果逐位元不變，debug 的比對最強。Blink 的位置是定點數，前綴和相減沒有誤差；我們是浮點數，B 要結果一致就得在找到候選之後再逐個加一次，那一次就是 A 的成本。做完取樣，如果「一路加」本身還看得到，再加位置表（那時是邊界後面的事，不動 `layout`）。
 
 內容寬度（`compute_content_widths`）同樣改：簡單的那一段用範圍的問法（每個斷行機會之間的寬度），不逐個 cluster 判斷。
 
@@ -268,20 +276,22 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 5. 第 3 段做四項保留現在資料形狀的（metrics 留著、`OwnedShapeStyle` 一個 run 建一次、收集文字直接寫進字串、簡單的文字不逐字元查 script）。不在這一段把每個字元一格的樣式陣列改成範圍：單獨做只多省不到 1 ms，而且是下一條的一部分。
 6. 資料的形狀要改，現在就承諾（改掉第 3 條的「第 4 段收尾時再決定」）：簡單的文字用範圍表示，其他的文字照舊存表，兩種並存，debug build 比對。理由：每個字元一筆紀錄的形狀決定下限，簡單的文字付了複雜文字的價錢；第 4 段本來就要引進新的形狀（位置表），不先定目標會建在 cluster 的紀錄上、之後重寫。先立讀取的邊界，再換邊界後面的存法。不選「全部換成 Blink 的形狀、只留一種」：複雜的文字本來就需要逐字元的資訊，改動從簡單文字的存法變成整個文字引擎的存法；有了邊界，之後可以一類一類擴大（「之後的可能」）。代價：邊界後面的程式和測試多一份；立邊界動到的檔案多。
 7. TodoMVC-Preact-Complex-DOM 在第 3 段慢的約 0.5 ms（原因沒找到，`progress.md`）不繼續查，帶著往下做：使用者判斷不重要。第 4b 和第 5 段重寫收集文字和每份內容的字型時，對這個 suite 單獨量。
+8. 讀的邊界照「目標的形狀」的第一節（回傳值、不回傳 slice；一個 cluster 問一次；iterator；範圍的問法；樣式照範圍）。文字裡的位置用不透明的型別，裡面現在是 cluster 的編號。不選裸的編號：`layout` 對它做算術的地方之後換位址時都要再改。不選現在就換成文字位移（Blink 的做法；理論上比較好：位置屬於文字而不是某一次 shaping 的結果、能指到 cluster 中間、簡單文字不需要「每個 cluster 一個 glyph」的條件、和 DOM 之間少一層轉換）：要同時動斷行的 token、fragment、hit test 和選取，和立邊界疊在一起，錯了分不出是哪一件；值不值得現在也量不到。第 5 段收尾時評估要不要換，看三項：多少文字因為「每個 cluster 一個 glyph」退回存表（第 5 段加計數；多的話提前到第 5 段裡做）、需不需要斷在 cluster 中間（WPT）、要不要全部換成 Blink 的形狀。
+9. 簡單的文字的存法照「目標的形狀」的第二節：每個 glyph 一筆 8 byte，cluster 和字元不另外存，斷行機會存成排序的位置，樣式和對回文字節點的位置存成範圍；一段文字一種存法。glyph 的一筆不選 16 byte（id 和位置各 32 bit、沒有長度限制）：有存表那條路可以退，長度的限制寫成條件就好，不必像 Blink 切 run；「到一半發現不符合就退回存表」本來就要有，只是多一個觸發的條件；8 byte 每個字元合計約 9 而不是 17 byte，加寬度的迴圈一條 cache line 放 8 個而不是 4 個。斷行機會不選排到才算（Blink）：那張表分析時已經算好。不選一個 run 一種存法：同一段裡混著兩種，位置和 debug 的比對都變複雜；第 5 段加計數（各個條件各有多少段落退回存表），多的話再放寬。
+10. 簡單的行找行尾照「目標的形狀」的第三節，找放不下的那個 cluster 用 A（從行頭一路加 glyph 的寬度）。不選 B（位置表上二分搜尋，Blink 的做法）：寬度是兩個前綴和相減，浮點數下和逐個加的結果差在最後一位，要結果一致就得再逐個加一次確認，只省下「找」；每個 glyph 多 4 byte。A 的結果逐位元不變，debug build 兩條路都走、要求排出來的行完全相等。B 之後可以加在邊界後面（同一段文字在很多寬度下反覆排、段落又很長時才贏），取樣看得到加法的成本再做。
+
+11. 第 4 段分四步，順序 4a 讀的邊界 → 4b 簡單的行找行尾和內容寬度 → 4c 一行的 run 和 fragment → 4d 真的排版時不必要的內容寬度；每一步各自有測試和 mutation test、各自 commit。4a 一定在前（4b、4c 建在上面）；4b 在 4c 前（目標最大，也是 TodoMVC-Preact-Complex-DOM 要重新量的地方）；4d 最後（估計最小、不依賴邊界，而且要先確認 taffy 算的可捲動溢出範圍不變，確認不過就不做、記進 `docs/performance-gaps.md`）。量測：4a 做完量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM 兩個 suite 確認沒有變慢（約 60 處從直接索引改成呼叫函式）；4b 做完對 TipTap 取樣一次，決定要不要加位置表、4c 和 4d 還剩多少。
 
 ## 待決定
 
-1. 第 4 段開始前，「目標的形狀（草稿，待確認）」的四件事：
-   - 邊界的介面照那一節的樣子（回傳值、不回傳 slice；一個 cluster 問一次；範圍的問法），位址維持 cluster 的編號。
-   - 簡單的文字的存法：每個 glyph 一筆、cluster 和字元不另外存、斷行機會存成排序的位置、樣式存成範圍；條件是第 2 段的簡單文字加上每個 cluster 一個 glyph。
-   - 找行尾用 A（一路加）還是 B（位置表二分搜尋）。建議 A。
-   - 第 4 段分成 4a 到 4d 四步的順序。
-2. 每一段做完要不要量 Speedometer（第 1 到 3 段量了）。
+1. 4c 開始前：一個文字 fragment 怎麼不拿四個計數的指標（「目標的形狀」第四節）。
+2. 4b、4c、4d 各自做完要不要量整套 Speedometer。
 
 ## 之後的可能
 
 - taffy 的 flex 在兩個寬度各排一次 item 的原因。
 - canvas 的 `measureText` 算墨水範圍的成本。
+- 文字裡的位置從 cluster 的編號換成文字位移（「已決定的事項」第 8 條，第 5 段收尾時評估）。
 - 邊界後面省的存法一類一類擴大：加上 inline object、多種 script 但全部 LTR 的文字（script 存成幾個範圍）、有 bidi 的文字（level 存成範圍）；用表的那條路沒剩多少文字在走時，評估要不要全部換成 Blink 的形狀、只留一種。換不掉的差別：文字是 UTF-8（非 ASCII 的文字仍需要 byte 和字元的對應）、字詞快取。
 - 轉給 shaper 的字型跨行內內容留著（現在只在一份裡共用），以及照值而不是照位址共用（兄弟元素各自用 inline style 設同樣的字型時各轉一份）。
 - 簡單的文字裡容許 U+FFFC（inline object）：Blink 的範圍有它；要在那一趟裡補上它前後的斷行機會。

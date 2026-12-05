@@ -185,12 +185,12 @@ impl SourceText {
         let mut runs = Vec::new();
         let mut clusters = Vec::new();
         for (shaped_run_idx, run) in shaped.runs.iter().enumerate() {
-            if run.cluster_range.is_empty() {
+            let Some(first_cluster) = shaped.clusters(run.clusters()).next() else {
                 continue;
-            }
+            };
             let font = &shaped.fonts[run.font_index];
             let metrics = shaped.run_metrics(shaped_run_idx);
-            let first_char = shaped.clusters[run.cluster_range.start].char_range.start as usize;
+            let first_char = char_of(first_cluster.byte_range().start);
             let first_owner = owners.get(first_char).copied().unwrap_or(0);
             let style = &elements[first_owner].style;
             let run_index = runs.len();
@@ -210,14 +210,13 @@ impl SourceText {
                 word_spacing: run.word_spacing,
                 extra_word_spacing: 0.0,
             };
-            for ci in run.cluster_range.clone() {
-                let cluster = &shaped.clusters[ci];
+            for cluster in shaped.clusters(run.clusters()) {
                 let byte_range = cluster.byte_range();
                 let char_index = char_of(byte_range.start);
                 let element = owners.get(char_index).copied().unwrap_or(first_owner);
                 let single = text::GlyphSpan {
                     run_index: shaped_run_idx,
-                    cluster_range: ci..ci.saturating_add(1),
+                    cluster_range: cluster.position()..cluster.next_position(),
                     is_rtl: run.is_rtl(),
                     spacing,
                 };
@@ -237,7 +236,7 @@ impl SourceText {
                     element,
                     char_index,
                     units: content[byte_range].encode_utf16().count(),
-                    advance: spacing.cluster_advance(cluster),
+                    advance: cluster.spaced_advance(spacing),
                     glyphs,
                 });
             }

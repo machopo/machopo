@@ -39,7 +39,7 @@ use crate::fragment::{
 use crate::inline::{
     BREAK_TOLERANCE, BreakReason, FloatTrial, InlineBreakToken, InlineLayout, LaidOutGlyphRun,
     LaidOutItem, LaidOutLine, LineArgs, LineHeightSpec, LineMetrics, PreparedItem, SoftHyphens,
-    SpanFontSpec, SpanStyle, TabStops, VerticalAlign,
+    SpanFontSpec, SpanStyle, TabStops, TextStyles, VerticalAlign,
 };
 
 /// Fonts and shaping caches, one per renderer main thread.
@@ -432,7 +432,7 @@ pub(crate) fn measure_single_line_width(
     for (run_index, run) in shaped.runs.iter().enumerate() {
         let span = ::text::GlyphSpan {
             run_index,
-            cluster_range: run.cluster_range.clone(),
+            cluster_range: run.clusters(),
             is_rtl: run.is_rtl(),
             spacing: RunSpacing {
                 letter_spacing: run.letter_spacing,
@@ -539,7 +539,7 @@ fn substitute_fragment(
         }
         let span = ::text::GlyphSpan {
             run_index,
-            cluster_range: run.cluster_range.clone(),
+            cluster_range: run.clusters(),
             is_rtl: run.is_rtl(),
             spacing: RunSpacing {
                 letter_spacing: run.letter_spacing,
@@ -1247,7 +1247,7 @@ impl InlineContent {
         }
 
         let char_count = text.chars().count();
-        let mut char_styles: Vec<u32> = Vec::with_capacity(char_count);
+        let mut char_styles = TextStyles::default();
         let mut char_shape_styles: Vec<u32> = Vec::with_capacity(char_count);
         let mut char_line_breaks: Vec<LineBreakRule> = Vec::with_capacity(char_count);
         let mut out_of_flow_boxes: Vec<usize> = Vec::new();
@@ -1266,7 +1266,7 @@ impl InlineContent {
                             runs: &mut VecDeque<(usize, RunItem<'_>)>,
                             span_styles: &mut Vec<SpanStyle>,
                             span_fonts: &mut SpanFonts,
-                            char_styles: &mut Vec<u32>,
+                            char_styles: &mut TextStyles,
                             char_shape_styles: &mut Vec<u32>,
                             char_line_breaks: &mut Vec<LineBreakRule>,
                             styles: &mut Vec<(Arc<ComputedStyle>, Option<Owner>)>,
@@ -1295,8 +1295,8 @@ impl InlineContent {
                 let shape_id = span_fonts.push_shape_style(fonts, style);
 
                 let lb_rule = css_line_break_rule(style.rare_inherited.word_break);
+                char_styles.push(range.start, span_id);
                 for _ in text[range].chars() {
-                    char_styles.push(span_id);
                     char_shape_styles.push(shape_id);
                     char_line_breaks.push(lb_rule);
                 }
@@ -1367,7 +1367,7 @@ impl InlineContent {
                 InlineItem::Atomic(id, _) => {
                     let parent_style = *open_spans.last().expect("root span stays open");
                     let atomic_index = atomics.len();
-                    char_styles.push(parent_style);
+                    char_styles.push(byte_index, parent_style);
                     char_shape_styles.push(0);
                     char_line_breaks.push(LineBreakRule::Normal);
                     tag_metas.push((
@@ -1423,7 +1423,7 @@ impl InlineContent {
             &cx.fonts,
         );
         debug_assert_eq!(
-            char_styles.len(),
+            char_shape_styles.len(),
             char_count,
             "every character in processed text has a span style"
         );
@@ -1465,16 +1465,8 @@ impl InlineContent {
 
         // Merge shaped runs and tags in logical byte order into the flat
         // `PreparedItem` stream.
-        let base_level = shaped.analysis.paragraph_level;
-        let bidi_at = |byte_offset: usize| -> u8 {
-            let chars = &shaped.analysis.chars;
-            if chars.is_empty() {
-                return base_level;
-            }
-            let b = u32::try_from(byte_offset).unwrap_or(u32::MAX);
-            let idx = chars.partition_point(|c| c.byte_offset < b);
-            chars.get(idx).map_or(base_level, |c| c.bidi_level)
-        };
+        let base_level = shaped.paragraph_level();
+        let bidi_at = |byte_offset: usize| -> u8 { shaped.bidi_level_at(byte_offset) };
         let mut prepared = Vec::with_capacity(shaped.runs.len().saturating_add(tag_metas.len()));
         let mut tag_i = 0;
         let mut run_i = 0;
@@ -3129,7 +3121,7 @@ impl TextSource {
         // Where the last lookup ended: the clusters come in visual order, so
         // in left-to-right text each one starts where the one before ended.
         let mut hint = 0;
-        let mut out = Vec::with_capacity(span.cluster_range.len());
+        let mut out = Vec::with_capacity(shaped.cluster_count(&span.cluster_range));
         span.for_each_cluster(shaped, |cluster| {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -3795,9 +3787,9 @@ impl BlockTabs {
         unspaced.rare_inherited_mut().word_spacing = 0.0;
         let shaped = shape_single(cx, " ", &unspaced);
         let advance = shaped
-            .clusters
-            .first()
-            .map(|cluster| cluster.advance)
+            .clusters(shaped.all_clusters())
+            .next()
+            .map(|cluster| cluster.advance())
             .unwrap_or(container.font.size / 4.0);
         Self {
             space: advance
@@ -3910,8 +3902,8 @@ pub(crate) fn control_font_metrics(
             word_spacing: run.word_spacing,
             extra_word_spacing: 0.0,
         };
-        for (advance, ci) in advances.iter_mut().zip(run.cluster_range.clone()) {
-            *advance = spacing.cluster_advance(&shaped.clusters[ci]);
+        for (advance, cluster) in advances.iter_mut().zip(shaped.clusters(run.clusters())) {
+            *advance = cluster.spaced_advance(spacing);
         }
     }
     let (ascent, descent) = metrics.map_or((style.font.size, 0.0), |m| (m.ascent, m.descent));

@@ -38,6 +38,6 @@ pub use fonts::{
 };
 pub use line::{LineRun, ShapedLine, shape_line, shape_line_ranged};
 pub use shape::{
-    FontFeature, GlyphSpan, RunSpacing, ShapeContext, ShapeInput, ShapeStats, ShapeStyle,
-    ShapedCluster, ShapedGlyph, ShapedRun, ShapedText, SpanCluster,
+    Cluster, ClusterPosition, Clusters, FontFeature, GlyphSpan, RunSpacing, RunStart, ShapeContext,
+    ShapeInput, ShapeStats, ShapeStyle, ShapedGlyph, ShapedRun, ShapedText, SpanCluster,
 };

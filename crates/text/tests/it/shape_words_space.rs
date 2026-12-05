@@ -347,10 +347,15 @@ fn joined(rules: Rules, texts: &[&str]) -> Vec<Option<usize>> {
             let by_whole = whole.shape(&mut cx.fonts, &input);
             assert_eq!(by_words.runs, by_whole.runs, "{text:?} runs diverged");
             assert_eq!(
-                by_words.clusters, by_whole.clusters,
+                by_words.clusters_for_testing(),
+                by_whole.clusters_for_testing(),
                 "{text:?} clusters diverged"
             );
-            assert_eq!(by_words.glyphs, by_whole.glyphs, "{text:?} glyphs diverged");
+            assert_eq!(
+                by_words.glyphs_for_testing(),
+                by_whole.glyphs_for_testing(),
+                "{text:?} glyphs diverged"
+            );
             let after = cx.shaper.stats();
             let used_words = (after.words_reused, after.words_shaped)
                 != (before.words_reused, before.words_shaped);

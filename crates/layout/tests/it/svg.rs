@@ -1009,6 +1009,44 @@ fn svg_text_anchors_each_chunk() {
     assert_eq!(x("dy"), [80.0, 90.0, 100.0, 110.0]);
 }
 
+/// A run has the glyphs of its clusters, and is drawn as the element its
+/// first character is in asks: a bold `<tspan>` in a font with no bold face
+/// is emboldened unless it says not to synthesize one, and the text before
+/// it isn't.
+#[test]
+fn svg_text_runs_have_their_glyphs_and_their_element_s_font() {
+    let laid = lay_out(&format!(
+        "{AHEM}<svg id=svg width=200 height=100>\
+         <text id=t y=10>XX<tspan id=b style='font-weight: bold'>XXX</tspan></text>\
+         <text id=u y=30>X<tspan id=n style='font-weight: bold; font-synthesis-weight: none'>\
+         XXXX</tspan></text></svg>"
+    ));
+    let runs = |id: &str| -> Vec<(String, usize, bool)> {
+        let SvgNodeKind::Text(text) = laid.svg_node("svg", id).kind else {
+            panic!("#{id} isn't text");
+        };
+        for run in &text.runs {
+            assert_eq!(run.glyphs.len(), run.positions.len());
+            assert!(run.glyphs.iter().all(|&glyph| glyph != 0));
+        }
+        text.runs
+            .iter()
+            .map(|run| {
+                let id = laid.ids.get(&run.node).cloned().unwrap_or_default();
+                (id, run.glyphs.len(), run.embolden)
+            })
+            .collect()
+    };
+    assert_eq!(
+        runs("t"),
+        [("t".to_owned(), 2, false), ("b".to_owned(), 3, true)]
+    );
+    assert_eq!(
+        runs("u"),
+        [("u".to_owned(), 1, false), ("n".to_owned(), 4, false)]
+    );
+}
+
 /// A `<use>`'s copy of a `<text>`: its characters, styled as copied, all
 /// found as the `<use>`.
 #[test]

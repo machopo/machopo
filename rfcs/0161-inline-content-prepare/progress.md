@@ -9,7 +9,10 @@
 | 1. 字詞拼回一段 | ✅ | 2026-12-05 |
 | 2. 段落快取不命中時的分析 | ✅ | 2026-12-05 |
 | 3. 重建行內內容時重讀、重建的東西 | ✅ | 2026-12-05 |
-| 4. 讀和存分開；簡單的行在新的形狀上排成行；內容寬度 | | |
+| 4a. 讀的邊界 | ✅ | 2026-12-05 |
+| 4b. 簡單的行找行尾；內容寬度 | 🚧 | |
+| 4c. 一行的 run 和 fragment | | |
+| 4d. 真的排版時不必要的內容寬度 | | |
 | 5. 簡單的文字不建每個字元、每個 cluster 的紀錄 | | |
 
 ## 驗收
@@ -19,6 +22,7 @@
 | 以字為單位 shaping 的結果和整段 shaping 的相同（run、cluster、glyph 逐項） | `cargo test -p text`（`shape_words`、`shape_words_space` 逐項比對；debug build 每次用到字詞快取都再整段 shaping 一次比對）、`cargo test -p layout`、`python3 scripts/test.py reftest`、`python3 scripts/test.py wpt css/css-text css/css-fonts` |
 | 簡單的文字一趟分析出來的和一趟一趟分析的相同（每個字元的 byte、script、level 和旗標） | `cargo test -p text analysis`（範圍裡的每個字元單獨、夾在字母中間、全部排在一起各比對一次；debug build 每次走這條路都比對）、`cargo test -p layout`、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
 | 重建行內內容時不重做的四項結果不變：metrics 和重讀的相同（debug build 每次用到留著的都重讀比對）、收集出來的文字、run、tag 和來源位置 | `cargo test -p text fonts`、`cargo test -p text font_service`、`cargo test -p layout`（`collapse_white_space` 的 unit test、`shaping`）、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
+| 讀 shaping 的結果只經過 `text` 的問法，讀到的和原本直接拿表的相同 | `cargo test -p text shape_read`（位置、一個和一段 cluster、旗標、glyph、spacing、grapheme、方向、run 的開頭）、`cargo test -p layout`（`TextStyles` 的 unit test；排成行、fragment、SVG 文字的既有測試）、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
 
 ## 做過的檢查
 
@@ -155,3 +159,29 @@ TipTap 對 Chrome（46.1 ms）從 1.68 倍到 1.51 倍。其他 suite 的尖峰�
 - 還沒排除的：每份行內內容固定多出來的配置（`SpanFonts` 的四個 `Vec`、收集文字時先配置和原文一樣長的字串：這個 suite 是很多份很短的行內內容）；執行檔排列不同造成的（指令數沒有變多）。第 4、5 段會重寫這兩處，做的時候對這個 suite 單獨量。
 
 **跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts`（7301 個檢查），都沒有非預期的。
+
+### 第 4 段 4a：讀的邊界（2026-12-05，Linux x86_64）
+
+行為不變的一步：`layout` 讀 `ShapedText` 的 cluster、glyph 和字元分析的地方（`inline.rs` 34 處、`text.rs` 9 處、`svg_text.rs` 7 處）改成經過 `text` 的 `shape/read.rs`；`fragment.rs`、`paint`、`renderer` 和 `text` 的 `line.rs` 原本就只用 `GlyphSpan`，只改型別。做成的樣子和草稿不一樣的地方在 RFC 的「目標的形狀」第一節。
+
+**新的測試**：
+
+- `text` 的 `shape_read`（新檔）：`clusters_are_read_in_order_one_or_a_range_at_a_time`、`a_cluster_s_advance_takes_the_spacing_it_is_asked_with`、`a_cluster_inside_a_grapheme_cluster_starts_none`、`a_byte_s_direction_and_a_run_s_start_are_the_text_s_to_say`。
+- `layout` 的 `inline.rs` 的 unit test：`a_character_s_style_is_its_range_s_however_it_is_asked`（照順序、倒著、從任何一個位置開始亂序問，結果相同；照順序和倒著時游標一次移一個範圍；沒有範圍、第一個範圍不從 0 開始）。
+- `layout` 的 `svg`：`svg_text_runs_have_their_glyphs_and_their_element_s_font`（原本 SVG 文字的測試只看每個字元的位置，沒有看 run 的 glyph 和它用哪個元素的字型）。
+- `text` 的 `shape_cache`、`shape_words`、`shape_words_space` 讀表的地方改走新的問法或 `*_for_testing`。
+
+**mutation test**（`mutants-4a.toml`，34 條）：全部抓到，其中 2 條補了測試之後抓到（SVG 文字的 run 沒有 glyph、run 用第一個字元所在元素的字型：都是既有的行為原本沒有測試守著）。分類：讀的問法（18）、樣式的範圍和游標（10）、一行的 slice 和 glyph run（4）、SVG 文字（2）。
+
+**沒有放進 spec 的**：會讓斷行不前進的（接續的 token 指回同一個 cluster、忽略接續的位置），測試會卡住到逾時而不是失敗。這幾處的邏輯沒有改，只換了型別（`usize::MAX` 改成 `None`）。
+
+**量測**（`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against 40c79aec --runs 7`，ms，中位數和四分位）：
+
+| suite | 4a 之前 | 4a | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap | 64.6（64.2–65.1） | 63.7（63.2–64.4） | −1.4% |
+| TodoMVC-Preact-Complex-DOM | 15.0（14.7–15.5） | 14.9（14.6–15.2） | −1.0%（雜訊內） |
+
+第一版的 4a 慢了：TipTap 64.8 → 65.5 ms，取樣上指令數多 2.7%，都在逐個 cluster 的迴圈（`compute_content_widths` +10%、`try_line` +13%、`break_lines` 裡做 glyph run 的部分 +22%）。原因是樣式的查法：原本是每個字元一格的陣列、一次索引；換成範圍之後，第一版每個 cluster 帶著 hint 查（兩次取範圍、兩次比較，right-to-left 的 run 倒著走時每個都退回二分搜尋），而且每個 item 重新開始。改成游標（`StyleCursor`）：記著上一個 cluster 所在範圍的頭尾，還在裡面就只比兩次，出去了先看前後相鄰的範圍；游標放在 item 的迴圈外面。`Clusters` 也從「編號的範圍、每個再索引一次」改成直接走陣列。改完取樣：指令數比 4a 之前少 0.3%（收集文字時不再填每個字元一格的樣式，省的比迴圈多花的多），`compute_content_widths` 還多約 3%（4b 重寫這一段）。
+
+**跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts`（7301 個檢查），都沒有非預期的。

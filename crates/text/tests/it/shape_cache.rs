@@ -15,8 +15,8 @@ fn make_contexts() -> (FontContext, ShapeContext, Vec<text::FamilyId>) {
 
 fn glyphs_summary(shaped: &ShapedText) -> Vec<(u32, i32)> {
     shaped
-        .glyphs
-        .iter()
+        .clusters(shaped.all_clusters())
+        .flat_map(|c| c.glyphs())
         .map(|g| (g.id, (g.advance * 100.0).round() as i32))
         .collect()
 }
@@ -191,38 +191,36 @@ fn inline_object_and_tab_advances_copy_on_write_without_mutating_shared_cache() 
     let obj_input = ShapeInput::single("aa\u{FFFC}bb", &style, AnalysisOptions::default());
     let shared = shaper.shape(&mut fonts, &obj_input);
     let obj_cluster = shared
-        .clusters
-        .iter()
-        .position(|c| c.is_inline_object())
-        .expect("inline object cluster exists");
-    assert_eq!(shared.clusters[obj_cluster].advance, 0.0);
+        .clusters(shared.all_clusters())
+        .find(|c| c.is_inline_object())
+        .expect("inline object cluster exists")
+        .position();
+    assert_eq!(shared.cluster(obj_cluster).advance(), 0.0);
 
     // Copy-on-write mutation leaves cached Arc untouched.
     let mut owned = Arc::clone(&shared);
     Arc::make_mut(&mut owned).set_inline_object_advance(obj_cluster, 42.0);
-    assert_eq!(owned.clusters[obj_cluster].advance, 42.0);
-    assert_eq!(shared.clusters[obj_cluster].advance, 0.0);
+    assert_eq!(owned.cluster(obj_cluster).advance(), 42.0);
+    assert_eq!(shared.cluster(obj_cluster).advance(), 0.0);
 
     // Tab shapes as space (non-.notdef) and can be widened via set_cluster_advance.
     let tab_input = ShapeInput::single("a\tb", &style, AnalysisOptions::default());
     let tab_shaped = shaper.shape(&mut fonts, &tab_input);
     let tab_idx = tab_shaped
-        .clusters
-        .iter()
-        .position(|c| c.is_tab())
-        .expect("tab cluster exists");
-    let tab_glyphs = &tab_shaped.glyphs[tab_shaped.clusters[tab_idx].glyph_indices()];
+        .clusters(tab_shaped.all_clusters())
+        .find(|c| c.is_tab())
+        .expect("tab cluster exists")
+        .position();
+    let tab_glyphs: Vec<_> = tab_shaped.cluster(tab_idx).glyphs().collect();
     assert_eq!(tab_glyphs.len(), 1);
     assert_ne!(tab_glyphs[0].id, 0, "tab must not render as .notdef");
 
     let mut tab_owned = Arc::clone(&tab_shaped);
     Arc::make_mut(&mut tab_owned).set_cluster_advance(tab_idx, 80.0);
-    assert!((tab_owned.clusters[tab_idx].advance - 80.0).abs() < 1e-3);
-    assert!(
-        (tab_owned.glyphs[tab_owned.clusters[tab_idx].glyph_indices().start].advance - 80.0).abs()
-            < 1e-3
-    );
-    assert_ne!(tab_shaped.clusters[tab_idx].advance, 80.0);
+    assert!((tab_owned.cluster(tab_idx).advance() - 80.0).abs() < 1e-3);
+    let widened = tab_owned.cluster(tab_idx).glyphs().next().unwrap();
+    assert!((widened.advance - 80.0).abs() < 1e-3);
+    assert_ne!(tab_shaped.cluster(tab_idx).advance(), 80.0);
 }
 
 #[test]
@@ -238,7 +236,7 @@ fn glyph_span_slices_and_walks_shared_shaped_text() {
 
     let span = GlyphSpan {
         run_index: 0,
-        cluster_range: 1..4,
+        cluster_range: shaped.position_for_testing(1)..shaped.position_for_testing(4),
         is_rtl: false,
         spacing: RunSpacing {
             letter_spacing: 2.0,
@@ -309,7 +307,7 @@ fn a_text_shaped_before_is_not_analyzed_again() {
     assert_eq!(shaper.stats().line_breaks_looked_up, 1);
     // The analysis it is given is the text's all the same.
     assert_eq!(
-        first.analysis,
+        *first.analysis_for_testing(),
         Analyzer::new().analyze("aaa bb ccc", AnalysisOptions::default())
     );
 
@@ -368,7 +366,7 @@ fn a_text_analyzed_another_way_is_shaped_anew() {
         let result = shaper.shape_with_line_breaks(&mut fonts, &input, rules);
         assert_eq!(shaper.stats().layouts_reused, 0, "{options:?} {rules:?}");
         assert_eq!(
-            result.analysis,
+            *result.analysis_for_testing(),
             Analyzer::new().analyze_with_char_rules(text, options, rules),
             "{options:?} {rules:?}"
         );

@@ -1,0 +1,348 @@
+//! How a shaped text is read from outside shaping: by a cluster's position,
+//! one cluster or a range of them at a time, each answered with a value.
+//! Nothing here hands out the tables the answers come from, so what a text
+//! keeps can change without its readers (Blink reads a `ShapeResult` through
+//! `ShapeResultView` and its glyph iterators in the same way).
+
+use std::ops::Range;
+
+use super::{RunSpacing, ShapedCluster, ShapedGlyph, ShapedRun, ShapedText};
+
+/// Where a cluster is in a [`ShapedText`]: what a line, a break token and a
+/// [`super::GlyphSpan`] keep of a place in it. Positions of one text compare
+/// in logical order; what is at one, which comes next and how many are
+/// between two are for the text to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ClusterPosition(pub(super) usize);
+
+/// `range` as the clusters' numbers.
+#[inline]
+pub(super) fn indices(range: &Range<ClusterPosition>) -> Range<usize> {
+    range.start.0..range.end.0
+}
+
+/// `range` of the clusters' numbers as positions.
+#[inline]
+pub(super) fn positions(range: &Range<usize>) -> Range<ClusterPosition> {
+    ClusterPosition(range.start)..ClusterPosition(range.end)
+}
+
+impl ShapedRun {
+    /// Its clusters, in logical order.
+    #[inline]
+    pub fn clusters(&self) -> Range<ClusterPosition> {
+        positions(&self.cluster_range)
+    }
+}
+
+impl ShapedText {
+    /// Every cluster, in logical order.
+    #[inline]
+    pub fn all_clusters(&self) -> Range<ClusterPosition> {
+        ClusterPosition(0)..ClusterPosition(self.clusters.len())
+    }
+
+    /// The cluster at `at`, which is one of this text's.
+    #[inline]
+    pub fn cluster(&self, at: ClusterPosition) -> Cluster<'_> {
+        Cluster {
+            shaped: self,
+            at: at.0,
+            record: &self.clusters[at.0],
+        }
+    }
+
+    /// The clusters of `range`, in logical order.
+    #[inline]
+    pub fn clusters(&self, range: Range<ClusterPosition>) -> Clusters<'_> {
+        let range = indices(&range);
+        Clusters {
+            shaped: self,
+            first: range.start,
+            records: self.clusters[range].iter(),
+        }
+    }
+
+    /// How many clusters `range` has.
+    #[inline]
+    pub fn cluster_count(&self, range: &Range<ClusterPosition>) -> usize {
+        range.end.0.saturating_sub(range.start.0)
+    }
+
+    /// What `run`'s first character is, or `None` for a run of none.
+    #[inline]
+    pub fn run_start(&self, run: &ShapedRun) -> Option<RunStart> {
+        let first = self.analysis.chars.get(run.char_range.start)?;
+        Some(RunStart {
+            is_grapheme_start: first.is_grapheme_start(),
+            breaks_before: first.is_line_break_opportunity(),
+        })
+    }
+
+    /// The paragraph's embedding level (even is left to right).
+    #[inline]
+    pub fn paragraph_level(&self) -> u8 {
+        self.analysis.paragraph_level
+    }
+
+    /// The embedding level of the character at byte `offset` of the text, or
+    /// of the one after it; the paragraph's at the text's end.
+    pub fn bidi_level_at(&self, offset: usize) -> u8 {
+        let chars = &self.analysis.chars;
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        let index = chars.partition_point(|c| c.byte_offset < offset);
+        chars
+            .get(index)
+            .map_or(self.analysis.paragraph_level, |c| c.bidi_level)
+    }
+}
+
+/// A run's first character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunStart {
+    /// Whether a grapheme cluster starts with it.
+    pub is_grapheme_start: bool,
+    /// Whether a line may break before it.
+    pub breaks_before: bool,
+}
+
+/// What a text keeps, for the tests of shaping: nothing else reads these.
+impl ShapedText {
+    #[doc(hidden)]
+    pub fn clusters_for_testing(&self) -> &Vec<ShapedCluster> {
+        &self.clusters
+    }
+
+    #[doc(hidden)]
+    pub fn glyphs_for_testing(&self) -> &Vec<ShapedGlyph> {
+        &self.glyphs
+    }
+
+    #[doc(hidden)]
+    pub fn analysis_for_testing(&self) -> &crate::analysis::TextAnalysis {
+        &self.analysis
+    }
+
+    /// The position of the cluster numbered `index` in logical order.
+    #[doc(hidden)]
+    pub fn position_for_testing(&self, index: usize) -> ClusterPosition {
+        ClusterPosition(index)
+    }
+
+    /// The number, in logical order, of the cluster at `at`.
+    #[doc(hidden)]
+    pub fn index_for_testing(&self, at: ClusterPosition) -> usize {
+        at.0
+    }
+}
+
+impl ShapedRun {
+    #[doc(hidden)]
+    pub fn cluster_range_for_testing(&self) -> Range<usize> {
+        self.cluster_range.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn char_range_for_testing(&self) -> Range<usize> {
+        self.char_range.clone()
+    }
+}
+
+/// One cluster of a [`ShapedText`]: one or more characters, as zero or more
+/// glyphs.
+#[derive(Clone, Copy)]
+pub struct Cluster<'a> {
+    shaped: &'a ShapedText,
+    at: usize,
+    record: &'a ShapedCluster,
+}
+
+impl<'a> Cluster<'a> {
+    #[inline]
+    pub fn position(&self) -> ClusterPosition {
+        ClusterPosition(self.at)
+    }
+
+    /// Where the cluster after this one is, or the end of the text's.
+    #[inline]
+    pub fn next_position(&self) -> ClusterPosition {
+        // A cluster's number is below the count of them, a `Vec`'s length.
+        ClusterPosition(self.at.saturating_add(1))
+    }
+
+    /// Its bytes in the text.
+    #[inline]
+    pub fn byte_range(&self) -> Range<usize> {
+        self.record.byte_range()
+    }
+
+    /// Its advance in px without spacing: its glyphs', or what a tab or an
+    /// inline object was given.
+    #[inline]
+    pub fn advance(&self) -> f32 {
+        self.record.advance
+    }
+
+    /// Its advance with `spacing`.
+    #[inline]
+    pub fn spaced_advance(&self, spacing: RunSpacing) -> f32 {
+        spacing.advance_of(self.record)
+    }
+
+    /// What `spacing` adds to its advance.
+    #[inline]
+    pub fn spacing_delta(&self, spacing: RunSpacing) -> f32 {
+        spacing.delta_of(self.record)
+    }
+
+    #[inline]
+    pub fn is_whitespace(&self) -> bool {
+        self.record.is_whitespace()
+    }
+
+    #[inline]
+    pub fn is_word_separator(&self) -> bool {
+        self.record.is_word_separator()
+    }
+
+    #[inline]
+    pub fn is_tab(&self) -> bool {
+        self.record.is_tab()
+    }
+
+    #[inline]
+    pub fn is_mandatory_break(&self) -> bool {
+        self.record.is_mandatory_break()
+    }
+
+    #[inline]
+    pub fn is_soft_hyphen(&self) -> bool {
+        self.record.is_soft_hyphen()
+    }
+
+    #[inline]
+    pub fn is_inline_object(&self) -> bool {
+        self.record.is_inline_object()
+    }
+
+    #[inline]
+    pub fn is_default_ignorable(&self) -> bool {
+        self.record.is_default_ignorable()
+    }
+
+    #[inline]
+    pub fn safe_to_break_before(&self) -> bool {
+        self.record.safe_to_break_before()
+    }
+
+    #[inline]
+    pub fn safe_to_concat_before(&self) -> bool {
+        self.record.safe_to_concat_before()
+    }
+
+    /// Whether a grapheme cluster ends with it (`letter-spacing` goes
+    /// between grapheme clusters).
+    #[inline]
+    pub fn ends_grapheme(&self) -> bool {
+        self.record.ends_grapheme()
+    }
+
+    /// Whether a grapheme cluster starts with it.
+    #[inline]
+    pub fn is_grapheme_start(&self) -> bool {
+        self.shaped.analysis.chars[self.record.char_range.start as usize].is_grapheme_start()
+    }
+
+    /// Whether a line may break before it (UAX #14, under the rule the text
+    /// was analyzed with).
+    #[inline]
+    pub fn breaks_before(&self) -> bool {
+        self.shaped.analysis.chars[self.record.char_range.start as usize]
+            .is_line_break_opportunity()
+    }
+
+    #[inline]
+    pub fn glyph_count(&self) -> usize {
+        self.record.glyph_indices().len()
+    }
+
+    /// Its glyphs, in logical order.
+    #[inline]
+    pub fn glyphs(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = ShapedGlyph> + ExactSizeIterator + use<'a> {
+        self.shaped.glyphs[self.record.glyph_indices()]
+            .iter()
+            .copied()
+    }
+}
+
+/// By what a cluster is, with where it is: two texts shaped alike have equal
+/// clusters.
+impl PartialEq for Cluster<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at
+            && self.record == other.record
+            && self.is_grapheme_start() == other.is_grapheme_start()
+            && self.breaks_before() == other.breaks_before()
+            && self.glyphs().eq(other.glyphs())
+    }
+}
+
+impl std::fmt::Debug for Cluster<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster")
+            .field("at", &self.at)
+            .field("record", self.record)
+            .field("is_grapheme_start", &self.is_grapheme_start())
+            .field("breaks_before", &self.breaks_before())
+            .field("glyphs", &self.glyphs().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// The clusters of a range of a [`ShapedText`], in logical order.
+#[derive(Clone)]
+pub struct Clusters<'a> {
+    shaped: &'a ShapedText,
+    /// The number of the first one left.
+    first: usize,
+    records: std::slice::Iter<'a, ShapedCluster>,
+}
+
+impl<'a> Iterator for Clusters<'a> {
+    type Item = Cluster<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Cluster<'a>> {
+        let record = self.records.next()?;
+        let at = self.first;
+        // Below the count of the text's clusters, a `Vec`'s length.
+        self.first = at.wrapping_add(1);
+        Some(Cluster {
+            shaped: self.shaped,
+            at,
+            record,
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.records.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for Clusters<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let record = self.records.next_back()?;
+        Some(Cluster {
+            shaped: self.shaped,
+            // The ones left after taking it are those before it.
+            at: self.first.wrapping_add(self.records.len()),
+            record,
+        })
+    }
+}
+
+impl ExactSizeIterator for Clusters<'_> {}

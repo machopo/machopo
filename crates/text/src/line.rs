@@ -387,7 +387,7 @@ pub fn shape_line_ranged(
 
         let span = GlyphSpan {
             run_index,
-            cluster_range: run.cluster_range.clone(),
+            cluster_range: run.clusters(),
             is_rtl: run.is_rtl(),
             spacing: RunSpacing {
                 letter_spacing: run.letter_spacing,

@@ -415,10 +415,15 @@ fn shaped_as_whole_at(
     let by_whole = whole.shape(&mut cx.fonts, &input);
     assert_eq!(by_words.runs, by_whole.runs, "{text:?} runs diverged");
     assert_eq!(
-        by_words.clusters, by_whole.clusters,
+        by_words.clusters_for_testing(),
+        by_whole.clusters_for_testing(),
         "{text:?} clusters diverged"
     );
-    assert_eq!(by_words.glyphs, by_whole.glyphs, "{text:?} glyphs diverged");
+    assert_eq!(
+        by_words.glyphs_for_testing(),
+        by_whole.glyphs_for_testing(),
+        "{text:?} glyphs diverged"
+    );
     assert_eq!(
         by_words.normalized_coords, by_whole.normalized_coords,
         "{text:?} coords diverged"
@@ -447,18 +452,24 @@ fn a_word_met_again_goes_in_where_it_is_in_the_text() {
     // whole has them.
     let (shaped, counts) = shaped_as_whole(&mut cx, "bb a\u{301}b aa a\u{301}b", &[style], &[]);
     assert_eq!(counts, (7, 0));
-    let last = shaped.clusters.last().unwrap();
+    let last = shaped.clusters_for_testing().last().unwrap();
     assert_eq!(last.text_range, 14..15);
     assert_eq!(last.char_range, 12..13);
-    assert_eq!(last.glyph_range.end as usize, shaped.glyphs.len());
+    assert_eq!(
+        last.glyph_range.end as usize,
+        shaped.glyphs_for_testing().len()
+    );
     assert_eq!(shaped.runs.len(), 1);
-    assert_eq!(shaped.runs[0].cluster_range, 0..shaped.clusters.len());
+    assert_eq!(
+        shaped.runs[0].cluster_range_for_testing(),
+        0..shaped.clusters_for_testing().len()
+    );
     assert_eq!(shaped.runs[0].text_range, 0..15);
-    assert_eq!(shaped.runs[0].char_range, 0..13);
+    assert_eq!(shaped.runs[0].char_range_for_testing(), 0..13);
     // What a kept word holds is scaled as the text shaped whole is: the
     // glyphs are 1000 units of 1000 wide, at 20px.
-    assert_eq!(shaped.glyphs[0].advance, 20.0);
-    assert_eq!(shaped.clusters[0].advance, 20.0);
+    assert_eq!(shaped.glyphs_for_testing()[0].advance, 20.0);
+    assert_eq!(shaped.clusters_for_testing()[0].advance, 20.0);
 }
 
 #[test]
@@ -474,11 +485,11 @@ fn a_word_kept_at_one_size_is_not_the_word_at_another() {
     let (shaped, counts) = shaped_as_whole(&mut cx, "aa aa aa aa ", &[small, large], &indices);
     assert_eq!(counts, (4, 4));
     assert_eq!(shaped.runs.len(), 2);
-    assert_eq!(shaped.clusters[2].advance, 20.0);
-    assert_eq!(shaped.clusters[8].advance, 30.0);
+    assert_eq!(shaped.clusters_for_testing()[2].advance, 20.0);
+    assert_eq!(shaped.clusters_for_testing()[8].advance, 30.0);
     // The second run's clusters and glyphs are after the first's.
-    assert_eq!(shaped.runs[1].cluster_range, 6..12);
-    assert_eq!(shaped.clusters[6].glyph_range, 6..7);
+    assert_eq!(shaped.runs[1].cluster_range_for_testing(), 6..12);
+    assert_eq!(shaped.clusters_for_testing()[6].glyph_range, 6..7);
 }
 
 #[test]
@@ -500,10 +511,10 @@ fn a_word_in_two_fonts_is_kept_as_its_runs() {
     assert_eq!(counts, (7, 0));
     assert_eq!(shaped.runs.len(), 4);
     assert_eq!(shaped.runs[1].text_range, 5..7);
-    assert_eq!(shaped.runs[1].cluster_range, 5..7);
+    assert_eq!(shaped.runs[1].cluster_range_for_testing(), 5..7);
     assert_eq!(shaped.runs[2].text_range, 7..13);
-    assert_eq!(shaped.runs[3].cluster_range, 13..15);
-    assert_eq!(shaped.clusters[13].glyph_range, 13..14);
+    assert_eq!(shaped.runs[3].cluster_range_for_testing(), 13..15);
+    assert_eq!(shaped.clusters_for_testing()[13].glyph_range, 13..14);
 }
 
 #[test]
@@ -526,14 +537,14 @@ fn words_shaped_again_with_the_one_before_replace_what_they_were() {
     let (shaped, counts) = shaped_as_whole(&mut cx, "bb aT bb aT bb", &[style], &[]);
     assert_eq!(counts, (9, 0));
     assert_eq!(cx.shaper.stats().words_joined, 3);
-    assert_eq!(shaped.clusters.len(), 14);
-    assert_eq!(shaped.glyphs.len(), 14);
-    assert_eq!(shaped.runs[0].cluster_range, 0..14);
+    assert_eq!(shaped.clusters_for_testing().len(), 14);
+    assert_eq!(shaped.glyphs_for_testing().len(), 14);
+    assert_eq!(shaped.runs[0].cluster_range_for_testing(), 0..14);
 
     // At a scale, what is shaped again is scaled as the kept words are.
     let (shaped, _) = shaped_as_whole_at(&mut cx, "bb aT bb", &[style], &[], 2.0);
     assert_eq!(cx.shaper.stats().words_joined, 4);
-    assert_eq!(shaped.glyphs[0].advance, 40.0);
+    assert_eq!(shaped.glyphs_for_testing()[0].advance, 40.0);
 }
 
 #[test]
@@ -544,8 +555,8 @@ fn a_shaped_text_has_room_for_its_characters_up_front() {
     let text = "aa bb ".repeat(50);
     let (shaped, _) = shaped_as_whole(&mut cx, &text, &[style], &[]);
     // As many as characters, not the next power of two up.
-    assert_eq!(shaped.glyphs.capacity(), 300);
-    assert_eq!(shaped.clusters.capacity(), 300);
+    assert_eq!(shaped.glyphs_for_testing().capacity(), 300);
+    assert_eq!(shaped.clusters_for_testing().capacity(), 300);
 }
 
 #[test]
@@ -572,8 +583,8 @@ fn words_shaped_again_in_a_later_run_leave_the_runs_before_it() {
     let (shaped, joined) = small_then_large(&mut cx, "aaT bb", 2);
     assert_eq!(joined, 1);
     assert_eq!(shaped.runs.len(), 2);
-    assert_eq!(shaped.runs[0].cluster_range, 0..2);
-    assert_eq!(shaped.glyphs.len(), 6);
+    assert_eq!(shaped.runs[0].cluster_range_for_testing(), 0..2);
+    assert_eq!(shaped.glyphs_for_testing().len(), 6);
 
     // A space and the `T` after it made one glyph: the second run's first
     // two words are shaped as one, with no word before them in the run.
@@ -585,8 +596,8 @@ fn words_shaped_again_in_a_later_run_leave_the_runs_before_it() {
     let (shaped, joined) = small_then_large(&mut cx, "aa Tb", 2);
     assert_eq!(joined, 1);
     assert_eq!(shaped.runs.len(), 2);
-    assert_eq!(shaped.runs[0].cluster_range, 0..2);
-    assert_eq!(shaped.glyphs.len(), 4);
+    assert_eq!(shaped.runs[0].cluster_range_for_testing(), 0..2);
+    assert_eq!(shaped.glyphs_for_testing().len(), 4);
 }
 
 #[test]

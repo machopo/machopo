@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use computed_style::{OverflowWrap, TextAlign};
 use text::{
-    Attributes, FamilyId, FontContext, GlyphSpan, RunSpacing, ScaledMetrics, SelectedFont,
-    ShapedCluster, ShapedText, reorder_visual,
+    Attributes, Cluster, ClusterPosition, FamilyId, FontContext, GlyphSpan, RunSpacing,
+    ScaledMetrics, SelectedFont, ShapedText, reorder_visual,
 };
 
 /// How far past the available width a line may run before breaking (one Blink
@@ -367,9 +367,9 @@ pub(crate) enum PreparedItem {
 pub(crate) struct InlineBreakToken {
     /// Index into [`InlineLayout::items`].
     pub(crate) item_index: usize,
-    /// Global cluster index within `shaped.clusters` when resuming inside a
-    /// [`PreparedItem::Text`] run; `usize::MAX` means start of `items[item_index]`.
-    pub(crate) cluster_index: usize,
+    /// The cluster to resume at inside a [`PreparedItem::Text`] run; `None`
+    /// means start of `items[item_index]`.
+    pub(crate) cluster_index: Option<ClusterPosition>,
     /// Whether the immediately preceding line ended with a mandatory break.
     pub(crate) is_after_forced_break: bool,
     /// Whether the upcoming line is the first line of the inline formatting
@@ -384,7 +384,7 @@ impl InlineBreakToken {
     pub(crate) const fn start() -> Self {
         Self {
             item_index: 0,
-            cluster_index: usize::MAX,
+            cluster_index: None,
             is_after_forced_break: false,
             is_first_line: true,
             last_newline_style: None,
@@ -493,9 +493,9 @@ pub(crate) struct TrialLine {
     pub(crate) beside_floats: Vec<(usize, bool)>,
     /// Floats encountered that did not fit beside this line: `(float_index, on_line)`.
     pub(crate) below_floats: Vec<(usize, bool)>,
-    /// Tab cluster overrides (`cluster_index -> unspaced cluster advance`) to
-    /// apply when this trial is committed.
-    tab_overrides: Vec<(usize, f32)>,
+    /// Tab cluster overrides (a cluster and its unspaced advance) to apply
+    /// when this trial is committed.
+    tab_overrides: Vec<(ClusterPosition, f32)>,
     committed: CommittedLine,
 }
 
@@ -515,7 +515,7 @@ struct CommittedLine {
 enum CommittedSlice {
     Text {
         run_index: usize,
-        cluster_range: Range<usize>,
+        cluster_range: Range<ClusterPosition>,
         bidi_level: u8,
     },
     Atomic {
@@ -558,6 +558,97 @@ impl CommittedSlice {
     }
 }
 
+/// The span style of each character of a text, as ranges of its bytes: a
+/// style goes on for as long as its span's text does (Blink has a style per
+/// `InlineItem`, a range of the text).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TextStyles {
+    /// The byte each range starts at, ascending, and its style.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl TextStyles {
+    /// The characters from byte `start` on are in `style`. Starts are given
+    /// in order.
+    pub(crate) fn push(&mut self, start: usize, style: u32) {
+        if self.ranges.last().is_some_and(|&(_, last)| last == style) {
+            return;
+        }
+        // A text past 4 GB isn't built; its end would all be one style.
+        self.ranges
+            .push((u32::try_from(start).unwrap_or(u32::MAX), style));
+    }
+
+    /// The styles, to ask a text's clusters' in turn.
+    #[inline]
+    fn cursor(&self) -> StyleCursor<'_> {
+        StyleCursor {
+            ranges: &self.ranges,
+            index: 0,
+            // No byte is in this: the first one asked about is looked for.
+            start: u32::MAX,
+            end: 0,
+            style: 0,
+        }
+    }
+}
+
+/// Where the cluster asked about last was among a [`TextStyles`]' ranges:
+/// the clusters of a line are asked about in order, forwards or backwards,
+/// and most are in the range the one before was in, so each costs a
+/// comparison with that range's ends, not a search.
+struct StyleCursor<'a> {
+    ranges: &'a [(u32, u32)],
+    /// The range the bytes `start..end` are in, and its style.
+    index: usize,
+    start: u32,
+    end: u32,
+    style: u32,
+}
+
+impl StyleCursor<'_> {
+    /// The style of the character at `byte`.
+    #[inline]
+    fn at(&mut self, byte: usize) -> u32 {
+        let byte = u32::try_from(byte).unwrap_or(u32::MAX);
+        if byte < self.start || byte >= self.end {
+            self.seek(byte);
+        }
+        self.style
+    }
+
+    /// Moves to the range `byte` is in: the one after or before this one,
+    /// or wherever it is.
+    #[inline(never)]
+    fn seek(&mut self, byte: u32) {
+        let covers = |index: usize| {
+            self.ranges.get(index).is_some_and(|range| range.0 <= byte)
+                && self
+                    .ranges
+                    .get(index.wrapping_add(1))
+                    .is_none_or(|next| byte < next.0)
+        };
+        let (next, before) = (self.index.wrapping_add(1), self.index.wrapping_sub(1));
+        self.index = if self.start <= self.end && covers(next) {
+            next
+        } else if self.start <= self.end && covers(before) {
+            before
+        } else {
+            self.ranges
+                .partition_point(|range| range.0 <= byte)
+                .saturating_sub(1)
+        };
+        // No ranges is a text all in the first style.
+        let (start, style) = self.ranges.get(self.index).copied().unwrap_or((0, 0));
+        self.start = start;
+        self.style = style;
+        self.end = self
+            .ranges
+            .get(self.index.wrapping_add(1))
+            .map_or(u32::MAX, |next| next.0);
+    }
+}
+
 /// Shaped inline formatting context ready for intrinsic width measurement and
 /// line breaking at any width (Blink's `InlineNode` + `InlineItemsData`).
 pub(crate) struct InlineLayout {
@@ -567,8 +658,8 @@ pub(crate) struct InlineLayout {
     run_metrics: Vec<ScaledMetrics>,
     span_styles: Vec<SpanStyle>,
     style_metrics: Vec<StyleMetrics>,
-    /// Per-character index into `span_styles` (one entry per char in `text`).
-    char_styles: Vec<u32>,
+    /// Each character's index into `span_styles`.
+    char_styles: TextStyles,
     items: Vec<PreparedItem>,
     base_level: u8,
     line_after_final_break: bool,
@@ -588,7 +679,7 @@ impl InlineLayout {
         shaped: Arc<ShapedText>,
         span_styles: Vec<SpanStyle>,
         font_specs: &[SpanFontSpec<'_>],
-        char_styles: Vec<u32>,
+        char_styles: TextStyles,
         items: Vec<PreparedItem>,
         line_after_final_break: bool,
     ) -> Self {
@@ -597,7 +688,7 @@ impl InlineLayout {
             .collect();
         let style_metrics =
             resolve_style_metrics(fonts, &span_styles, font_specs, &shaped, &run_metrics);
-        let base_level = shaped.analysis.paragraph_level;
+        let base_level = shaped.paragraph_level();
         Self {
             text,
             shaped,
@@ -768,6 +859,7 @@ impl InlineLayout {
             *running_max = 0.0;
         };
 
+        let mut styles = self.char_styles.cursor();
         for (item_idx, item) in self.items.iter().enumerate() {
             match *item {
                 PreparedItem::OutOfFlow { .. } | PreparedItem::Float { .. } => {}
@@ -801,7 +893,7 @@ impl InlineLayout {
                     let glued = std::mem::take(&mut glue_next);
                     let style = &self.span_styles[parent_style as usize];
                     let run = &self.shaped.runs[run_index];
-                    let first_char = self.shaped.analysis.chars[run.char_range.start];
+                    let first_char = self.shaped.run_start(run).unwrap_or_default();
                     let prev_w = prev_wrap;
                     prev_wrap = style.wrap;
                     let prev_bs = std::mem::take(&mut prev_was_break_space);
@@ -809,7 +901,7 @@ impl InlineLayout {
                     soft_hyphen = SoftHyphens::Break;
                     if prev_w
                         && !glued
-                        && (first_char.is_line_break_opportunity()
+                        && (first_char.breaks_before
                             || prev_bs
                             || style.overflow_wrap == OverflowWrap::Anywhere)
                     {
@@ -838,11 +930,8 @@ impl InlineLayout {
                     let can_hang = bidi_level == self.base_level;
                     let glued = std::mem::take(&mut glue_next);
 
-                    for (offset, ci) in run.cluster_range.clone().enumerate() {
-                        let cluster = &self.shaped.clusters[ci];
-                        let first_char_idx = cluster.char_range.start as usize;
-                        let first_char = self.shaped.analysis.chars[first_char_idx];
-                        let style_idx = self.char_styles[first_char_idx] as usize;
+                    for (offset, cluster) in self.shaped.clusters(run.clusters()).enumerate() {
+                        let style_idx = styles.at(cluster.byte_range().start) as usize;
                         let style = &self.span_styles[style_idx];
 
                         let prev_w = prev_wrap;
@@ -858,8 +947,8 @@ impl InlineLayout {
                             },
                         );
 
-                        if prev_w && !(offset == 0 && glued) && first_char.is_grapheme_start() {
-                            let is_opp = first_char.is_line_break_opportunity() || prev_bs;
+                        if prev_w && !(offset == 0 && glued) && cluster.is_grapheme_start() {
+                            let is_opp = cluster.breaks_before() || prev_bs;
                             if is_opp && prev_sh != SoftHyphens::NoBreak {
                                 soft_break_after(
                                     prev_sh,
@@ -907,7 +996,7 @@ impl InlineLayout {
                             running_max += max_t;
                             max_t
                         } else {
-                            let a = spacing.cluster_advance(cluster);
+                            let a = cluster.spaced_advance(spacing);
                             running_min += a;
                             running_max += a;
                             a
@@ -986,6 +1075,7 @@ impl InlineLayout {
         let mut item_idx = start.item_index;
         let mut cluster_start = start.cluster_index;
 
+        let mut styles = self.char_styles.cursor();
         'items: while item_idx < self.items.len() {
             match self.items[item_idx] {
                 PreparedItem::Float {
@@ -1009,7 +1099,7 @@ impl InlineLayout {
                     }
                     state.slices.push(CommittedSlice::Float { bidi_level });
                     item_idx = item_idx.saturating_add(1);
-                    cluster_start = usize::MAX;
+                    cluster_start = None;
                 }
                 PreparedItem::OutOfFlow {
                     index,
@@ -1022,7 +1112,7 @@ impl InlineLayout {
                         bidi_level,
                     });
                     item_idx = item_idx.saturating_add(1);
-                    cluster_start = usize::MAX;
+                    cluster_start = None;
                 }
                 PreparedItem::OpenTag {
                     element,
@@ -1041,7 +1131,7 @@ impl InlineLayout {
                                 max_advance,
                                 InlineBreakToken {
                                     item_index: item_idx,
-                                    cluster_index: usize::MAX,
+                                    cluster_index: None,
                                     is_after_forced_break: false,
                                     is_first_line: false,
                                     last_newline_style: None,
@@ -1062,7 +1152,7 @@ impl InlineLayout {
                             width,
                         });
                         item_idx = item_idx.saturating_add(1);
-                        cluster_start = usize::MAX;
+                        cluster_start = None;
                     } else if let Some(saved) = prev_boundary.take() {
                         return Some(self.finalize_from_boundary(
                             saved,
@@ -1096,7 +1186,7 @@ impl InlineLayout {
                             width,
                         });
                         item_idx = item_idx.saturating_add(1);
-                        cluster_start = usize::MAX;
+                        cluster_start = None;
                     }
                 }
                 PreparedItem::CloseTag {
@@ -1118,7 +1208,7 @@ impl InlineLayout {
                             width,
                         });
                         item_idx = item_idx.saturating_add(1);
-                        cluster_start = usize::MAX;
+                        cluster_start = None;
                     } else if let Some(saved) = prev_boundary.take() {
                         return Some(self.finalize_from_boundary(
                             saved,
@@ -1152,7 +1242,7 @@ impl InlineLayout {
                             width,
                         });
                         item_idx = item_idx.saturating_add(1);
-                        cluster_start = usize::MAX;
+                        cluster_start = None;
                     }
                 }
                 PreparedItem::Atomic {
@@ -1168,7 +1258,7 @@ impl InlineLayout {
                 } => {
                     let glued = std::mem::take(&mut state.glue_next);
                     let run = &self.shaped.runs[run_index];
-                    let first_char = self.shaped.analysis.chars[run.char_range.start];
+                    let first_char = self.shaped.run_start(run).unwrap_or_default();
                     let style = &self.span_styles[parent_style as usize];
 
                     // Opportunities beside an atomic inline are its own.
@@ -1181,12 +1271,12 @@ impl InlineLayout {
 
                     let next_token = InlineBreakToken {
                         item_index: item_idx,
-                        cluster_index: usize::MAX,
+                        cluster_index: None,
                         is_after_forced_break: false,
                         is_first_line: false,
                         last_newline_style: None,
                     };
-                    if (first_char.is_line_break_opportunity() || prev_bs) && prev_w {
+                    if (first_char.breaks_before || prev_bs) && prev_w {
                         if state.advance != 0.0 && !glued {
                             prev_boundary = Some(state.save(next_token, 0.0, None));
                         }
@@ -1247,7 +1337,7 @@ impl InlineLayout {
                         baseline,
                     });
                     item_idx = item_idx.saturating_add(1);
-                    cluster_start = usize::MAX;
+                    cluster_start = None;
                 }
                 PreparedItem::Text {
                     run_index,
@@ -1259,18 +1349,14 @@ impl InlineLayout {
                         word_spacing: run.word_spacing,
                         extra_word_spacing: 0.0,
                     };
-                    let start_ci = if cluster_start == usize::MAX {
-                        run.cluster_range.start
-                    } else {
-                        cluster_start.max(run.cluster_range.start)
-                    };
+                    let clusters = run.clusters();
+                    let start_ci =
+                        cluster_start.map_or(clusters.start, |at| at.max(clusters.start));
 
-                    for ci in start_ci..run.cluster_range.end {
-                        let cluster = &self.shaped.clusters[ci];
+                    for cluster in self.shaped.clusters(start_ci..clusters.end) {
+                        let ci = cluster.position();
                         let glued = std::mem::take(&mut state.glue_next);
-                        let first_char_idx = cluster.char_range.start as usize;
-                        let first_char = self.shaped.analysis.chars[first_char_idx];
-                        let style_idx = self.char_styles[first_char_idx];
+                        let style_idx = styles.at(cluster.byte_range().start);
                         let style = &self.span_styles[style_idx as usize];
 
                         let next_soft_hyphen = if cluster.is_soft_hyphen() {
@@ -1288,6 +1374,7 @@ impl InlineLayout {
                             state.append_text_cluster(
                                 run_index,
                                 ci,
+                                cluster.next_position(),
                                 bidi_level,
                                 style_idx,
                                 &self.span_styles,
@@ -1295,10 +1382,10 @@ impl InlineLayout {
                                 &self.run_metrics,
                             );
                             let (next_item, next_cluster) =
-                                if ci.saturating_add(1) < run.cluster_range.end {
-                                    (item_idx, ci.saturating_add(1))
+                                if cluster.next_position() < clusters.end {
+                                    (item_idx, Some(cluster.next_position()))
                                 } else {
-                                    (item_idx.saturating_add(1), usize::MAX)
+                                    (item_idx.saturating_add(1), None)
                                 };
                             let end_token = InlineBreakToken {
                                 item_index: next_item,
@@ -1324,13 +1411,13 @@ impl InlineLayout {
 
                         let resume_token = InlineBreakToken {
                             item_index: item_idx,
-                            cluster_index: ci,
+                            cluster_index: Some(ci),
                             is_after_forced_break: false,
                             is_first_line: false,
                             last_newline_style: None,
                         };
-                        let is_opp = first_char.is_grapheme_start()
-                            && (first_char.is_line_break_opportunity() || prev_bs);
+                        let is_opp =
+                            cluster.is_grapheme_start() && (cluster.breaks_before() || prev_bs);
                         if is_opp && prev_w && state.soft_hyphen != SoftHyphens::NoBreak {
                             if state.advance != 0.0 && !glued {
                                 mark_opportunity_after_soft_hyphen(
@@ -1343,7 +1430,7 @@ impl InlineLayout {
                         } else if style.overflow_wrap != OverflowWrap::Normal
                             && prev_w
                             && state.advance != 0.0
-                            && first_char.is_grapheme_start()
+                            && cluster.is_grapheme_start()
                         {
                             emergency_boundary = Some(state.save(resume_token, 0.0, None));
                         }
@@ -1359,10 +1446,10 @@ impl InlineLayout {
                         {
                             let position = args.line_x + indent + state.advance;
                             let wanted = tab_advance(stops, spacing.letter_spacing, position);
-                            let delta = spacing.cluster_delta(cluster);
+                            let delta = cluster.spacing_delta(spacing);
                             (wanted, Some(wanted - delta))
                         } else {
-                            (spacing.cluster_advance(cluster), None)
+                            (cluster.spaced_advance(spacing), None)
                         };
 
                         let next_x = state.advance + advance;
@@ -1402,6 +1489,7 @@ impl InlineLayout {
                         state.append_text_cluster(
                             run_index,
                             ci,
+                            cluster.next_position(),
                             bidi_level,
                             style_idx,
                             &self.span_styles,
@@ -1413,7 +1501,7 @@ impl InlineLayout {
                     }
 
                     item_idx = item_idx.saturating_add(1);
-                    cluster_start = usize::MAX;
+                    cluster_start = None;
                     continue 'items;
                 }
             }
@@ -1421,7 +1509,7 @@ impl InlineLayout {
 
         let end_token = InlineBreakToken {
             item_index: self.items.len(),
-            cluster_index: usize::MAX,
+            cluster_index: None,
             is_after_forced_break: false,
             is_first_line: false,
             last_newline_style: None,
@@ -1449,22 +1537,16 @@ impl InlineLayout {
             match *item {
                 PreparedItem::Text { run_index, .. } => {
                     let run = &self.shaped.runs[run_index];
-                    return self
-                        .shaped
-                        .analysis
-                        .chars
-                        .get(run.char_range.start)
-                        .is_some_and(|first| {
-                            first.is_grapheme_start()
-                                && (first.is_line_break_opportunity() || prev_was_break_space)
-                        });
+                    return self.shaped.run_start(run).is_some_and(|first| {
+                        first.is_grapheme_start && (first.breaks_before || prev_was_break_space)
+                    });
                 }
                 PreparedItem::Atomic { run_index, .. } => {
                     let run = &self.shaped.runs[run_index];
-                    return run.char_range.start < self.shaped.analysis.chars.len()
-                        && (self.shaped.analysis.chars[run.char_range.start]
-                            .is_line_break_opportunity()
-                            || prev_was_break_space);
+                    return self
+                        .shaped
+                        .run_start(run)
+                        .is_some_and(|first| first.breaks_before || prev_was_break_space);
                 }
                 PreparedItem::OpenTag { .. }
                 | PreparedItem::CloseTag { .. }
@@ -1615,7 +1697,7 @@ impl InlineLayout {
         };
         let end_token = InlineBreakToken {
             item_index: self.items.len(),
-            cluster_index: usize::MAX,
+            cluster_index: None,
             is_after_forced_break: false,
             is_first_line: false,
             last_newline_style: None,
@@ -1657,6 +1739,7 @@ impl InlineLayout {
     /// line (CSS Text 3/4 §4.3.2 & §9.2).
     fn compute_hanging_advance(&self, state: &LineBuildState, overflow: f32) -> f32 {
         let mut hanging = 0.0_f32;
+        let mut styles = self.char_styles.cursor();
         'slices: for slice in state.slices.iter().rev() {
             match slice {
                 CommittedSlice::OutOfFlow { .. } | CommittedSlice::Float { .. } => {}
@@ -1675,14 +1758,14 @@ impl InlineLayout {
                         word_spacing: run.word_spacing,
                         extra_word_spacing: 0.0,
                     };
-                    for ci in cluster_range.clone().rev() {
-                        let cluster = &self.shaped.clusters[ci];
+                    for cluster in self.shaped.clusters(cluster_range.clone()).rev() {
+                        let ci = cluster.position();
                         if cluster.is_mandatory_break() {
                             continue;
                         }
                         let text_slice = &self.text[cluster.byte_range()];
-                        let style = &self.span_styles
-                            [self.char_styles[cluster.char_range.start as usize] as usize];
+                        let style =
+                            &self.span_styles[styles.at(cluster.byte_range().start) as usize];
                         if is_hangable_space(text_slice, cluster)
                             && style.wrap
                             && !style.break_spaces
@@ -1690,9 +1773,9 @@ impl InlineLayout {
                             let adv = if let Some(&(_, unspaced)) =
                                 state.tab_advances.iter().rev().find(|&&(idx, _)| idx == ci)
                             {
-                                unspaced + spacing.cluster_delta(cluster)
+                                unspaced + cluster.spacing_delta(spacing)
                             } else {
-                                spacing.cluster_advance(cluster)
+                                cluster.spaced_advance(spacing)
                             };
                             hanging += adv;
                         } else {
@@ -1710,10 +1793,10 @@ impl InlineLayout {
         let mut end = 0;
         for slice in slices {
             if let CommittedSlice::Text { cluster_range, .. } = slice
-                && !cluster_range.is_empty()
+                && let mut clusters = self.shaped.clusters(cluster_range.clone())
+                && let Some(first) = clusters.next()
             {
-                let first = &self.shaped.clusters[cluster_range.start];
-                let last = &self.shaped.clusters[cluster_range.end.saturating_sub(1)];
+                let last = clusters.next_back().unwrap_or(first);
                 start = start.min(first.byte_range().start);
                 end = end.max(last.byte_range().end);
             }
@@ -1765,6 +1848,7 @@ impl InlineLayout {
         let mut cursor_x = 0.0_f32;
         let mut items = Vec::with_capacity(line.slices.len());
 
+        let mut styles = self.char_styles.cursor();
         for slice in line.slices {
             match slice {
                 CommittedSlice::Edge {
@@ -1844,38 +1928,38 @@ impl InlineLayout {
                     // end or an unbroken soft hyphen) stay attached to their
                     // run's cluster range for DOM offset mapping, while runs
                     // with no glyphs at all (e.g. `<br>`) are not emitted.
-                    let mut cur: Option<(u32, usize, usize, f32, bool)> = None;
-                    let flush = |cur: Option<(u32, usize, usize, f32, bool)>,
-                                 cursor_x: &mut f32,
-                                 items: &mut Vec<LaidOutItem>| {
-                        let Some((style_idx, c_start, c_end, adv, has_glyphs)) = cur else {
-                            return;
+                    type Piece = (u32, ClusterPosition, ClusterPosition, f32, bool);
+                    let mut cur: Option<Piece> = None;
+                    let flush =
+                        |cur: Option<Piece>, cursor_x: &mut f32, items: &mut Vec<LaidOutItem>| {
+                            let Some((style_idx, c_start, c_end, adv, has_glyphs)) = cur else {
+                                return;
+                            };
+                            if !has_glyphs {
+                                return;
+                            }
+                            let offset = line_origin_x + *cursor_x;
+                            *cursor_x += adv;
+                            items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
+                                span: GlyphSpan {
+                                    run_index,
+                                    cluster_range: c_start..c_end,
+                                    is_rtl,
+                                    spacing,
+                                },
+                                brush: self.span_styles[style_idx as usize].brush,
+                                offset,
+                                advance: adv,
+                                baseline: style_baseline(style_idx),
+                            }));
                         };
-                        if !has_glyphs {
-                            return;
-                        }
-                        let offset = line_origin_x + *cursor_x;
-                        *cursor_x += adv;
-                        items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
-                            span: GlyphSpan {
-                                run_index,
-                                cluster_range: c_start..c_end,
-                                is_rtl,
-                                spacing,
-                            },
-                            brush: self.span_styles[style_idx as usize].brush,
-                            offset,
-                            advance: adv,
-                            baseline: style_baseline(style_idx),
-                        }));
-                    };
 
-                    let mut visit = |ci: usize| {
-                        let cluster = &self.shaped.clusters[ci];
-                        let glyph_nonempty = !cluster.glyph_indices().is_empty();
-                        let style_idx = self.char_styles[cluster.char_range.start as usize];
+                    let mut visit = |cluster: Cluster<'_>| {
+                        let ci = cluster.position();
+                        let glyph_nonempty = cluster.glyph_count() != 0;
+                        let style_idx = styles.at(cluster.byte_range().start);
                         let adv = if glyph_nonempty {
-                            spacing.cluster_advance(cluster)
+                            cluster.spaced_advance(spacing)
                         } else {
                             0.0
                         };
@@ -1884,7 +1968,7 @@ impl InlineLayout {
                                 if *cur_style == style_idx =>
                             {
                                 *c_start = (*c_start).min(ci);
-                                *c_end = (*c_end).max(ci.saturating_add(1));
+                                *c_end = (*c_end).max(cluster.next_position());
                                 *cur_adv += adv;
                                 *has_glyphs |= glyph_nonempty;
                             }
@@ -1892,7 +1976,7 @@ impl InlineLayout {
                                 let prev = cur.replace((
                                     style_idx,
                                     ci,
-                                    ci.saturating_add(1),
+                                    cluster.next_position(),
                                     adv,
                                     glyph_nonempty,
                                 ));
@@ -1902,12 +1986,12 @@ impl InlineLayout {
                     };
 
                     if is_rtl {
-                        for ci in cluster_range.rev() {
-                            visit(ci);
+                        for cluster in self.shaped.clusters(cluster_range).rev() {
+                            visit(cluster);
                         }
                     } else {
-                        for ci in cluster_range {
-                            visit(ci);
+                        for cluster in self.shaped.clusters(cluster_range) {
+                            visit(cluster);
                         }
                     }
                     flush(cur, &mut cursor_x, &mut items);
@@ -1990,7 +2074,7 @@ fn atomic_top(
 /// Whether `cluster` is hangable space/tab/ideographic-space (CSS Text 4
 /// §4.3.2; U+00A0 NBSP never hangs).
 #[inline]
-fn is_hangable_space(slice: &str, cluster: &ShapedCluster) -> bool {
+fn is_hangable_space(slice: &str, cluster: Cluster<'_>) -> bool {
     cluster.is_tab() || slice == " " || slice == "\u{3000}"
 }
 
@@ -2343,7 +2427,7 @@ struct LineBuildState {
     soft_hyphen: SoftHyphens,
     soft_hyphen_style: Option<u32>,
     slices: Vec<CommittedSlice>,
-    tab_advances: Vec<(usize, f32)>,
+    tab_advances: Vec<(ClusterPosition, f32)>,
     box_metrics: LineBoxMetrics,
 }
 
@@ -2354,7 +2438,7 @@ struct SavedBoundary {
     hyphen_advance: f32,
     soft_hyphen_style: Option<u32>,
     slices_len: usize,
-    last_slice_cluster_end: Option<usize>,
+    last_slice_cluster_end: Option<ClusterPosition>,
     tab_advances_len: usize,
     box_metrics: BoxMetricsSave,
 }
@@ -2412,7 +2496,8 @@ impl LineBuildState {
     fn append_text_cluster(
         &mut self,
         run_index: usize,
-        cluster_index: usize,
+        at: ClusterPosition,
+        next: ClusterPosition,
         bidi_level: u8,
         style_index: u32,
         span_styles: &[SpanStyle],
@@ -2432,13 +2517,13 @@ impl LineBuildState {
             ..
         }) = self.slices.last_mut()
             && *last_run == run_index
-            && cluster_range.end == cluster_index
+            && cluster_range.end == at
         {
-            cluster_range.end = cluster_index.saturating_add(1);
+            cluster_range.end = next;
         } else {
             self.slices.push(CommittedSlice::Text {
                 run_index,
-                cluster_range: cluster_index..cluster_index.saturating_add(1),
+                cluster_range: at..next,
                 bidi_level,
             });
         }
@@ -2453,6 +2538,56 @@ mod tests {
     };
 
     use super::*;
+
+    /// Each `(first byte, style)`, in order.
+    fn styles_of(ranges: &[(usize, u32)]) -> TextStyles {
+        let mut styles = TextStyles::default();
+        for &(start, style) in ranges {
+            styles.push(start, style);
+        }
+        styles
+    }
+
+    #[test]
+    fn a_character_s_style_is_its_range_s_however_it_is_asked() {
+        let styles = styles_of(&[(0, 4), (3, 5), (3, 5), (7, 4), (9, 6)]);
+        // A style given again goes on: four ranges.
+        assert_eq!(styles.ranges, [(0, 4), (3, 5), (7, 4), (9, 6)]);
+        let expected = [4, 4, 4, 5, 5, 5, 5, 4, 4, 6, 6, 6];
+        let ranges = [0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3];
+        // In order, as clusters are walked, and backwards, as a
+        // right-to-left run's and trailing spaces are: the cursor moves a
+        // range at a time.
+        let mut cursor = styles.cursor();
+        for (byte, &style) in expected.iter().enumerate() {
+            assert_eq!(cursor.at(byte), style, "byte {byte} in order");
+            assert_eq!(cursor.index, ranges[byte]);
+        }
+        for (byte, &style) in expected.iter().enumerate().rev() {
+            assert_eq!(cursor.at(byte), style, "byte {byte} backwards");
+            assert_eq!(cursor.index, ranges[byte]);
+        }
+        // In any order, from anywhere.
+        for first in 0..expected.len() {
+            let mut cursor = styles.cursor();
+            assert_eq!(cursor.at(first), expected[first], "byte {first} first");
+            for byte in [11, 0, 8, 3, 2, 9, 6, 7, 0, 12, 500, usize::MAX, 4] {
+                let style = expected.get(byte).copied().unwrap_or(6);
+                assert_eq!(cursor.at(byte), style, "byte {byte} after {first}");
+            }
+        }
+        // A text with no ranges is all in the first style.
+        let none = TextStyles::default();
+        let mut cursor = none.cursor();
+        assert_eq!(cursor.at(5), 0);
+        assert_eq!(cursor.at(0), 0);
+        assert_eq!(cursor.at(usize::MAX), 0);
+        // A text whose first range starts late has that style before it.
+        let late = styles_of(&[(2, 7), (4, 8)]);
+        let mut cursor = late.cursor();
+        assert_eq!([cursor.at(0), cursor.at(1), cursor.at(2)], [7, 7, 7]);
+        assert_eq!([cursor.at(4), cursor.at(3), cursor.at(0)], [8, 7, 7]);
+    }
 
     fn test_span(font_size: f32) -> SpanStyle {
         SpanStyle {
@@ -2502,7 +2637,7 @@ mod tests {
                 bidi_level: run.bidi_level,
             })
             .collect();
-        let char_styles = vec![0; shaped.analysis.chars.len()];
+        let char_styles = TextStyles::default();
         let spec = SpanFontSpec {
             families: &ahem,
             attrs: Attributes::default(),
@@ -2764,7 +2899,7 @@ mod tests {
             shaped,
             vec![test_span(10.0)],
             &[spec],
-            vec![0; 5],
+            TextStyles::default(),
             items,
             false,
         );
@@ -2890,7 +3025,7 @@ mod tests {
                     variations: &[],
                 },
             ],
-            vec![0, 0, 1],
+            styles_of(&[(0, 0), (2, 1)]),
             items,
             false,
         );
@@ -3089,7 +3224,7 @@ mod tests {
             shaped,
             vec![test_span(10.0)],
             &[spec],
-            vec![0; 5],
+            TextStyles::default(),
             items,
             false,
         );
