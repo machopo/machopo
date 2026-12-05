@@ -83,6 +83,7 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 選字型記住的第一個字型（`text` 的 `FontSelector`） | 不經過 query 用了它時，也跑整個 query，比對字型、index 和 synthesis |
 | 記住的第一個可用字型（`text` 的 `FontContext::first_available_font`） | 用了記住的答案時，也跑一次 query，比對 family、字型、index 和 synthesis |
 | 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
+| 簡單的文字一趟分析完（`text` 的 `analysis` 的 `plain_chars`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
 | 斷行機會的快速表（`text` 的 `analysis::line_table`） | 預設斷行規則下每段也跑一次完整的 ICU4X `LineSegmenter` 比對斷行點 |
 | 清單的編號和 CSS counters（`layout`） | 每次建完、更新完也跑一次整份文件的 pass，比對每個 marker 和 `counter()` 的文字 |
 | 瀏覽器 UI 的 view 留著的錄製（`ui` 的 `ViewTree::paint`） | 每次 paint 之後每個 view 重錄一次，比對和留著的相同（改了卻沒要求重畫的 view 會被找到）；`ui` 自己數 paint 次數的測試關掉它（`set_check_recordings`） |

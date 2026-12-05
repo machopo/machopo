@@ -99,10 +99,21 @@ Editor-TipTap（35.4 ms；括號裡是自己的，不含底下的）：
 - shaping 以 item 為單位整個交給 HarfBuzz；item 在字型、方向、script 改變的地方，和有 padding、margin、border 的行內 box 的邊上斷開（`ShouldBreakShapingBeforeText`、`ShouldBreakShapingBeforeBox`）。
 - 重新準備時能重用上一次的 `ShapeResult`（`ReusingTextShaper`、`CollectReusableShapeResults`）：方向和字型一樣、沒有套過 spacing 的 item；字型變了（例如變粗體）就重新 shaping。
 
+之後補讀的（同一天，`inline_node.cc` 的後半和 `inline_items_builder.cc`）：
+
+- **Blink 沒有每個字元一筆的分析結果**。準備時只做三件事（`InlineNode::SegmentText`）：bidi、script 和 emoji（`RunSegmenter`）、直排的方向；斷行的機會和 grapheme 的邊界不事先算，斷行時才問。
+- **「這段文字很簡單」是收集文字時順便知道的**：`InlineItemsBuilder::AppendTransformedString` 對不是 8-bit 的字串看每個字元是不是在 `IsNonOrc16BitCharacter` 的範圍外（U+0250 以下，或 U+2010 到 U+2027：Latin Extended-A/B 和一般標點的破折號、引號、省略號），結果是一個 bit（`has_non_orc_16bit_`）；8-bit 的字串（全部在 Latin-1 以內，建字串的時候就知道）不用看。
+- **簡單的文字不做 bidi**：`DidFinishCollectInlines` 只在有 bidi 的控制字元、或「有範圍外的字元而且可能有 RTL」時打開 `is_bidi_enabled_`；沒打開時 `SegmentBidiRuns` 直接當 LTR。
+- **簡單的文字不切 script 和 emoji**：`SegmentScriptRuns` 在「8-bit 或沒有範圍外的字元」而且沒有 bidi 時，整段當成一個 `USCRIPT_LATIN` 的範圍，不建 `RunSegmenter`。文字和上一次一樣時沿用上一次的切法。
+- `InlineNode::ComputeMinMaxSizes`：`LineBreaker` 以 `kMinContent` 跑一趟，同一趟記下算 max-content 要的（`MaxSizeCache`）；有些情況（它自己判斷）再以 `kMaxContent` 跑一趟。
+
+- **斷行不是一個字元一個字元走**（`shaping_line_breaker.cc` 的 `ShapingLineBreaker::ShapeLine`、`shape_result.cc` 的 `ShapeResult::CachedOffsetForPosition`）：算出這一行的終點位置（起點加可用寬度），在每個字元的位置表上二分搜尋到那個字元，再問斷行的 iterator 它前面最近的斷行機會；一行的結果是 `ShapeResultView::Create(result, start, end)`，原本那份 shaping 結果上的一個範圍，不複製、不逐個 cluster 分組。位置表是第一次要用時才建的（`EnsurePositionData`）。
+- 算 min-content 的快路（`LineBreaker::HandleTextForFastMinContent`）：在每個斷行機會切開、量每個字。
+
+第 1 段之後 TipTap 的差距照這些分（每個 iteration 的 ms，machopo 對 Chrome；取樣在 `progress.md`）：shaping 11.1 對 8.4；分析 5.8 對幾乎 0；準備的其他部分 10.9 對 3.8；排成行 10.3 對 4.5（`try_line` 4.7 是每個 cluster 走一次，`break_lines` 自己 1.8 是斷完再走一次、照樣式分組，`fragments` 3.6 的自己那部分約四分之三在 `Arc` 的計數上）；內容寬度 4.5 對 3.3。
+
 沒讀到原文、還沒核對的：
 
-- `InlineNode::ComputeMinMaxSizes` 怎麼算最小和最大（`LineBreaker` 跑一趟還是兩趟、建不建行）。
-- `SegmentText` 對 8-bit 字串有沒有不切 script、bidi 的快路。
 - `ShapeText` 什麼條件下查 shape cache（`allow_shape_cache_` 是怎麼決定的、長度的上限）。
 - 文字一樣、只有樣式變了的時候，block 要不要重新收集（`NeedsCollectInlines` 由誰設）。
 - `SimpleFontData` 是不是建的時候讀一次 `FontMetrics`、之後只拿；舊的以字為單位的 `CachingWordShaper` 現在還有沒有用。

@@ -13,7 +13,9 @@ use icu_properties::props::DefaultIgnorableCodePoint;
 use icu_segmenter::options::{
     LineBreakOptions, LineBreakStrictness, LineBreakWordOption, WordBreakInvariantOptions,
 };
-use icu_segmenter::{GraphemeClusterSegmenter, LineSegmenter, WordSegmenter};
+use icu_segmenter::{
+    GraphemeClusterSegmenter, LineSegmenter, LineSegmenterBorrowed, WordSegmenter,
+};
 
 pub use bidi::{BaseDirection, BidiAnalysis, reorder_visual};
 pub use emoji::scan_emoji_presentation;
@@ -125,8 +127,12 @@ pub struct TextAnalysis {
 #[derive(Default)]
 pub struct Analyzer {
     line_positions: Vec<usize>,
+    /// The line segmenter of each [`LineBreakRule`], made when first asked
+    /// for: making one looks its dictionaries and models up in ICU4X's data.
+    segmenters: [Option<LineSegmenterBorrowed<'static>>; 3],
     texts_looked_up: usize,
     words_given: usize,
+    plain_texts: usize,
 }
 
 impl Analyzer {
@@ -137,6 +143,22 @@ impl Analyzer {
     /// `(texts_looked_up_in_table, words_handed_to_icu4x)` counters for tests.
     pub fn line_breaks_looked_up(&self) -> (usize, usize) {
         (self.texts_looked_up, self.words_given)
+    }
+
+    /// How many texts were analyzed as plain ones, in one pass over their
+    /// characters, for tests.
+    pub fn plain_texts(&self) -> usize {
+        self.plain_texts
+    }
+
+    fn line_segmenter(&mut self, rule: LineBreakRule) -> LineSegmenterBorrowed<'static> {
+        let [normal, break_all, keep_all] = &mut self.segmenters;
+        let kept = match rule {
+            LineBreakRule::Normal => normal,
+            LineBreakRule::BreakAll => break_all,
+            LineBreakRule::KeepAll => keep_all,
+        };
+        *kept.get_or_insert_with(|| make_line_segmenter(rule))
     }
 
     /// Analyzes `text` under `options`. `U+FFFC` (Object Replacement
@@ -155,23 +177,53 @@ impl Analyzer {
         options: AnalysisOptions,
         char_line_breaks: &[LineBreakRule],
     ) -> TextAnalysis {
-        let bidi = bidi::analyze_bidi(text, options.base_direction);
-        let scripts = script::resolve_scripts(text);
-        let emoji = emoji::scan_emoji_presentation(text);
-
-        let char_count = scripts.len();
-        if char_count == 0 {
+        if text.is_empty() {
+            let rtl = options.base_direction == BaseDirection::Rtl;
             return TextAnalysis {
-                paragraph_level: bidi.paragraph_level,
-                is_pure_ltr: bidi.is_pure_ltr,
+                paragraph_level: u8::from(rtl),
+                is_pure_ltr: !rtl,
                 chars: Vec::new(),
             };
         }
+        self.find_line_breaks(text, options, char_line_breaks);
 
-        // Line break opportunities (byte positions BEFORE which a break may occur).
+        // Most texts are plain ones, and say so by their characters alone:
+        // one pass tells and fills them in, where the passes below each go
+        // over the text to find the same of it. Blink knows as much of a
+        // text when it collects it (an 8-bit string, or one of Latin and
+        // punctuation alone), and then neither resolves its bidi levels nor
+        // segments its scripts.
+        if options.base_direction != BaseDirection::Rtl
+            && !options.word_boundaries
+            && let Some(chars) = plain_chars(text, &self.line_positions)
+        {
+            self.plain_texts = self.plain_texts.wrapping_add(1);
+            let analysis = TextAnalysis {
+                paragraph_level: 0,
+                is_pure_ltr: true,
+                chars,
+            };
+            debug_assert_eq!(
+                analysis,
+                self.analyze_each(text, options),
+                "a plain text isn't as its characters say: {text:?}"
+            );
+            return analysis;
+        }
+        self.analyze_each(text, options)
+    }
+
+    /// Finds `text`'s line break opportunities, the byte positions before
+    /// which a line may break, into `line_positions`.
+    fn find_line_breaks(
+        &mut self,
+        text: &str,
+        options: AnalysisOptions,
+        char_line_breaks: &[LineBreakRule],
+    ) {
         self.line_positions.clear();
         if char_line_breaks.is_empty() {
-            let segmenter = make_line_segmenter(options.line_break);
+            let segmenter = self.line_segmenter(options.line_break);
             if options.line_break == LineBreakRule::Normal {
                 self.texts_looked_up = self.texts_looked_up.wrapping_add(1);
                 let given = line_table::line_breaks(text, segmenter, &mut self.line_positions);
@@ -198,11 +250,11 @@ impl Analyzer {
             let has_normal = char_line_breaks.contains(&LineBreakRule::Normal);
             let has_break_all = char_line_breaks.contains(&LineBreakRule::BreakAll);
             let has_keep_all = char_line_breaks.contains(&LineBreakRule::KeepAll);
-            let collect_for = |present: bool, rule: LineBreakRule| -> Vec<usize> {
+            let mut collect_for = |present: bool, rule: LineBreakRule| -> Vec<usize> {
                 if !present {
                     return Vec::new();
                 }
-                make_line_segmenter(rule)
+                self.line_segmenter(rule)
                     .segment_str(text)
                     .filter(|&pos| pos != 0 && pos != text.len())
                     .collect()
@@ -228,6 +280,16 @@ impl Analyzer {
                 }
             }
         }
+    }
+
+    /// The analysis of `text`, not empty, with the line break opportunities
+    /// found: each of bidi levels, scripts, emoji and grapheme clusters by a
+    /// pass of its own.
+    fn analyze_each(&self, text: &str, options: AnalysisOptions) -> TextAnalysis {
+        let bidi = bidi::analyze_bidi(text, options.base_direction);
+        let scripts = script::resolve_scripts(text);
+        let emoji = emoji::scan_emoji_presentation(text);
+        let char_count = scripts.len();
 
         // A text of characters that are each a grapheme cluster of their own
         // (most are: Latin and its punctuation) isn't given to the segmenter,
@@ -364,6 +426,82 @@ impl Analyzer {
             chars,
         }
     }
+}
+
+/// The flags of each ASCII character in a plain text, but for the line break
+/// opportunity before it and a line feed's after a carriage return.
+const PLAIN_ASCII: [u16; 0x80] = {
+    let mut flags = [FLAG_GRAPHEME_START; 0x80];
+    flags[0x09] |= FLAG_WHITESPACE;
+    flags[0x0A] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
+    flags[0x0B] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
+    flags[0x0C] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
+    flags[0x0D] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
+    flags[0x20] |= FLAG_WHITESPACE;
+    flags
+};
+
+/// The flags of `ch`, not ASCII, in a plain text, but for the line break
+/// opportunity before it; `None` of a character a plain text has none of.
+///
+/// A plain text's characters are those that are all of: Latin or of the
+/// script around them ([`script::resolve_scripts`]'s own such set has them),
+/// a grapheme cluster each ([`alone_in_grapheme`]), in no emoji-presentation
+/// sequence (before the first character that makes one), and of no bidi class
+/// that makes a text other than left to right throughout (which leaves out
+/// the embeddings and overrides, U+202A to U+202E). Whole blocks: up to Latin
+/// Extended-B, and General Punctuation from the dashes to U+204E.
+fn plain_flags(ch: char) -> Option<u16> {
+    Some(match ch {
+        '\u{85}' | '\u{2028}' | '\u{2029}' => {
+            FLAG_GRAPHEME_START | FLAG_WHITESPACE | FLAG_MANDATORY_BREAK
+        }
+        '\u{A0}' | '\u{202F}' => FLAG_GRAPHEME_START | FLAG_WHITESPACE,
+        '\u{AD}' => FLAG_GRAPHEME_START | FLAG_DEFAULT_IGNORABLE | FLAG_SOFT_HYPHEN,
+        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {
+            FLAG_GRAPHEME_START
+        }
+        _ => return None,
+    })
+}
+
+/// The characters of `text` if it is a plain one (see [`plain_flags`]), with
+/// its line break opportunities at `line_breaks`: what the passes over a text
+/// find of such a one, in one.
+fn plain_chars(text: &str, line_breaks: &[usize]) -> Option<Vec<CharInfo>> {
+    let bytes = text.as_bytes();
+    let mut chars = Vec::with_capacity(text.chars().count());
+    let mut line_breaks = line_breaks.iter().copied();
+    let mut next_break = line_breaks.next();
+    let mut after_carriage_return = false;
+    let mut at: usize = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let (mut flags, length) = if byte.is_ascii() {
+            (PLAIN_ASCII[usize::from(byte)], 1)
+        } else {
+            let ch = text.get(at..)?.chars().next()?;
+            (plain_flags(ch)?, ch.len_utf8())
+        };
+        // Only a line feed stays with the carriage return before it.
+        if byte == b'\n' && after_carriage_return {
+            flags &= !FLAG_GRAPHEME_START;
+        }
+        after_carriage_return = byte == b'\r';
+        // The opportunities are in order, each before a character.
+        if next_break == Some(at) {
+            flags |= FLAG_LINE_BREAK;
+            next_break = line_breaks.next();
+        }
+        chars.push(CharInfo {
+            byte_offset: u32::try_from(at).unwrap_or(u32::MAX),
+            script: script::LATIN,
+            bidi_level: 0,
+            flags,
+        });
+        at = at.saturating_add(length);
+    }
+    debug_assert!(next_break.is_none(), "an opportunity inside a character");
+    Some(chars)
 }
 
 /// Whether `ch` is a grapheme cluster of its own wherever it is among such
@@ -518,6 +656,216 @@ mod tests {
         // all of them: the mark and the line feed alike.
         assert_eq!(starts("e\u{301}\r\nb"), [true, false, true, false, true]);
         assert_eq!(starts("\u{201C}e\u{2014}"), [true, true, true]);
+    }
+
+    fn plain(ch: char) -> bool {
+        ch.is_ascii() || plain_flags(ch).is_some()
+    }
+
+    /// What `analyzer` gives of `text`, checked against the passes that each
+    /// go over it, and whether it took the text for a plain one.
+    fn analyzed(analyzer: &mut Analyzer, text: &str, base: BaseDirection) -> (TextAnalysis, bool) {
+        let options = AnalysisOptions {
+            base_direction: base,
+            ..AnalysisOptions::default()
+        };
+        let before = analyzer.plain_texts();
+        let analysis = analyzer.analyze(text, options);
+        assert_eq!(analysis, analyzer.analyze_each(text, options), "{text:?}");
+        (analysis, analyzer.plain_texts() != before)
+    }
+
+    #[test]
+    fn a_plain_text_s_characters_are_what_each_pass_finds_of_them() {
+        let mut analyzer = Analyzer::new();
+        let mut all = String::new();
+        let mut count: usize = 0;
+        for ch in ('\0'..='\u{2100}').filter(|&ch| plain(ch)) {
+            count += 1;
+            all.push(ch);
+            // Alone, where a character of the script around it has none to
+            // take, and among letters.
+            for text in [String::from(ch), format!("a{ch}a")] {
+                for base in [BaseDirection::Ltr, BaseDirection::Auto] {
+                    let (analysis, was_plain) = analyzed(&mut analyzer, &text, base);
+                    assert!(was_plain, "{text:?}");
+                    assert!(analysis.is_pure_ltr && analysis.paragraph_level == 0);
+                }
+            }
+        }
+        // The blocks: U+0000 to U+024F, U+2010 to U+2029, U+202F to U+204E.
+        assert_eq!(count, 0x250 + 0x1A + 0x20);
+        let (analysis, was_plain) = analyzed(&mut analyzer, &all, BaseDirection::Ltr);
+        assert!(was_plain);
+        assert_eq!(analysis.chars.len(), count);
+        // And in the other order, for what a character is after another.
+        let reversed: String = all.chars().rev().collect();
+        assert!(analyzed(&mut analyzer, &reversed, BaseDirection::Ltr).1);
+    }
+
+    #[test]
+    fn a_text_with_another_character_is_not_a_plain_one() {
+        let mut analyzer = Analyzer::new();
+        // Those just outside the blocks, and one of each thing a plain text
+        // has none of: a letter of another script, a combining mark, a bidi
+        // control, an emoji, an inline object.
+        for ch in [
+            '\u{250}',
+            '\u{2B0}',
+            '\u{300}',
+            '\u{5D0}',
+            '\u{200B}',
+            '\u{200D}',
+            '\u{200F}',
+            '\u{202A}',
+            '\u{202B}',
+            '\u{202C}',
+            '\u{202D}',
+            '\u{202E}',
+            '\u{204F}',
+            '\u{205F}',
+            '\u{2192}',
+            '\u{231A}',
+            '\u{4E2D}',
+            '\u{FFFC}',
+            '\u{1F600}',
+        ] {
+            assert!(!plain(ch), "U+{:04X}", u32::from(ch));
+            for text in [String::from(ch), format!("ab {ch}"), format!("{ch} ab")] {
+                let (_, was_plain) = analyzed(&mut analyzer, &text, BaseDirection::Ltr);
+                assert!(!was_plain, "{text:?}");
+            }
+        }
+        assert_eq!(analyzer.plain_texts(), 0);
+    }
+
+    #[test]
+    fn a_plain_text_is_one_under_a_direction_from_left_and_no_word_boundaries() {
+        let mut analyzer = Analyzer::new();
+        let (rtl, was_plain) = analyzed(&mut analyzer, "ab cd", BaseDirection::Rtl);
+        assert!(!was_plain);
+        assert_eq!((rtl.paragraph_level, rtl.is_pure_ltr), (1, false));
+
+        let words = analyzer.analyze(
+            "ab cd",
+            AnalysisOptions {
+                word_boundaries: true,
+                ..AnalysisOptions::default()
+            },
+        );
+        assert_eq!(analyzer.plain_texts(), 0);
+        let boundaries: Vec<bool> = words.chars.iter().map(|c| c.is_word_boundary()).collect();
+        assert_eq!(boundaries, [true, false, true, true, false]);
+
+        assert!(analyzed(&mut analyzer, "ab cd", BaseDirection::Auto).1);
+        assert!(analyzed(&mut analyzer, "ab cd", BaseDirection::Ltr).1);
+        assert_eq!(analyzer.plain_texts(), 2);
+    }
+
+    #[test]
+    fn a_plain_text_s_characters_have_their_bytes_breaks_and_flags() {
+        let mut analyzer = Analyzer::new();
+        // Two and three bytes a character before the ones looked at.
+        let text = "\u{E9}\u{2014} b\u{AD}c\u{A0}d\r\ne\n\rf\u{2028}g\u{85}h\u{202F}\ti";
+        let (analysis, was_plain) = analyzed(&mut analyzer, text, BaseDirection::Ltr);
+        assert!(was_plain);
+        let chars = &analysis.chars;
+        let offsets: Vec<u32> = chars.iter().map(|c| c.byte_offset).collect();
+        let expected: Vec<u32> = text
+            .char_indices()
+            .map(|(at, _)| u32::try_from(at).unwrap())
+            .collect();
+        assert_eq!(offsets, expected);
+        assert!(chars.iter().all(|c| c.bidi_level == 0));
+        assert!(chars.iter().all(|c| c.script == script::LATIN));
+        assert!(chars.iter().all(|c| !c.is_emoji() && !c.is_inline_object()));
+        assert!(chars.iter().all(|c| !c.is_word_boundary()));
+        let of = |flag: fn(CharInfo) -> bool| -> String {
+            text.chars()
+                .zip(chars)
+                .filter(|&(_, &info)| flag(info))
+                .map(|(ch, _)| ch)
+                .collect()
+        };
+        assert_eq!(
+            of(CharInfo::is_whitespace),
+            " \u{A0}\r\n\n\r\u{2028}\u{85}\u{202F}\t"
+        );
+        assert_eq!(of(CharInfo::is_mandatory_break), "\r\n\n\r\u{2028}\u{85}");
+        assert_eq!(of(CharInfo::is_soft_hyphen), "\u{AD}");
+        assert_eq!(of(CharInfo::is_default_ignorable), "\u{AD}");
+        // Every character starts a cluster but the line feed after the
+        // first carriage return: the one after the second is before it.
+        let starts: Vec<usize> = (0..chars.len())
+            .filter(|&i| !chars[i].is_grapheme_start())
+            .collect();
+        assert_eq!(starts, [9]);
+        // Before the dash, after the space, the soft hyphen, each mandatory
+        // break and the tab.
+        let breaks: Vec<u32> = chars
+            .iter()
+            .filter(|c| c.is_line_break_opportunity())
+            .map(|c| c.byte_offset)
+            .collect();
+        assert_eq!(breaks, [2, 6, 9, 15, 17, 18, 22, 25, 30]);
+    }
+
+    #[test]
+    fn a_plain_text_takes_its_breaks_under_each_rule() {
+        let mut analyzer = Analyzer::new();
+        let breaks = |analysis: &TextAnalysis| -> Vec<u32> {
+            analysis
+                .chars
+                .iter()
+                .filter(|c| c.is_line_break_opportunity())
+                .map(|c| c.byte_offset)
+                .collect()
+        };
+        let break_all = AnalysisOptions {
+            line_break: LineBreakRule::BreakAll,
+            ..AnalysisOptions::default()
+        };
+        let analysis = analyzer.analyze("\u{E9}bc d", break_all);
+        assert_eq!(breaks(&analysis), [2, 3, 5]);
+        assert_eq!(analysis, analyzer.analyze_each("\u{E9}bc d", break_all));
+
+        // A rule a character: the first word's may break anywhere.
+        let rules = [
+            LineBreakRule::BreakAll,
+            LineBreakRule::BreakAll,
+            LineBreakRule::BreakAll,
+            LineBreakRule::Normal,
+            LineBreakRule::Normal,
+            LineBreakRule::Normal,
+        ];
+        let options = AnalysisOptions::default();
+        let analysis = analyzer.analyze_with_char_rules("\u{E9}bc de", options, &rules);
+        assert_eq!(breaks(&analysis), [2, 3, 5]);
+        assert_eq!(analysis, analyzer.analyze_each("\u{E9}bc de", options));
+        assert_eq!(analyzer.plain_texts(), 2);
+    }
+
+    #[test]
+    fn an_empty_text_has_its_direction_s_level() {
+        let mut analyzer = Analyzer::new();
+        for (base, level) in [
+            (BaseDirection::Ltr, 0),
+            (BaseDirection::Auto, 0),
+            (BaseDirection::Rtl, 1),
+        ] {
+            let analysis = analyzer.analyze(
+                "",
+                AnalysisOptions {
+                    base_direction: base,
+                    ..AnalysisOptions::default()
+                },
+            );
+            assert_eq!(analysis.paragraph_level, level);
+            assert_eq!(analysis.is_pure_ltr, level == 0);
+            assert!(analysis.chars.is_empty());
+        }
+        assert_eq!(analyzer.line_breaks_looked_up(), (0, 0));
+        assert_eq!(analyzer.plain_texts(), 0);
     }
 
     #[test]

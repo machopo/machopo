@@ -10,7 +10,7 @@ use icu_properties::props::{BidiMirroringGlyph, BidiPairedBracketType, Script as
 use icu_properties::script::ScriptWithExtensions;
 use icu_properties::{CodePointMapData, PropertyNamesShort};
 
-const LATIN: FontiqueScript = FontiqueScript::from_bytes(*b"Latn");
+pub(super) const LATIN: FontiqueScript = FontiqueScript::from_bytes(*b"Latn");
 
 /// Maximum paired bracket nesting tracked for UAX #24 script matching.
 const MAX_BRACKET_STACK: usize = 64;

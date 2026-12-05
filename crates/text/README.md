@@ -13,7 +13,7 @@
 - `fonts`：`FontContext`（記住每組 family 和屬性的第一個可用字型，字型集合變了才重找）、`SystemFonts`、無 `head`／`units_per_em == 0` 字型過濾、字型度量與 `FontSelector`（含 primary font 快速路徑與 debug 交叉驗證）。
 - `font_families`：`FontFamily`、`GenericFamily`、`FontFallbackMap` 與 Chrome／Blink 字型別名、Linux metric-compatible 別名、預設 generic family 映射。
 - `font_service`：Browser 端 `SystemFontManager` 與 Renderer 端 `ServedFonts` / `FontDataService` 抽象。
-- `analysis`：UAX #9 Bidi（含純 LTR 快速路徑）、UAX #24 Script run、UTS #51 Emoji 序列、UAX #14 快速斷行表（`line_table`，debug 與 ICU4X 整段比對）、UAX #29 grapheme／word 邊界；簡單的文字不查 emoji、script、grapheme 的表（範圍由測試對 ICU 的資料驗證，debug 與查表的比對）。
+- `analysis`：UAX #9 Bidi（含純 LTR 快速路徑）、UAX #24 Script run、UTS #51 Emoji 序列、UAX #14 快速斷行表（`line_table`，debug 與 ICU4X 整段比對）、UAX #29 grapheme／word 邊界；簡單的文字不查 emoji、script、grapheme 的表（範圍由測試對 ICU 的資料驗證，debug 與查表的比對）；每個字元都在 Latin 到 Extended-B 和一般標點裡的文字（plain text）一趟填好全部的結果（`plain_chars`，debug 與逐趟的比對）。
 - `shape`：`harfrust` shaper、`Arc<ShapedText>` / `GlyphSpan`（Blink `ShapeResult` / `ShapeResultView`）、跨空白 OpenType 規則分析（`space_reach`）、字詞與段落雙層 shaping 快取（debug 整段比對；段落快取命中時不分析文字；字詞快取存做好的 glyph 和 cluster，遇到同一個字時複製進段落）。
 - `line`：單行文字排版（`shape_line`）與單行 cluster 幾何查詢（byte offset ↔ 視覺 x 座標、視覺選取區段）。
 

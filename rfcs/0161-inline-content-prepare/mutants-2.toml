@@ -1,0 +1,306 @@
+# Mutation test of analyzing a plain text in one pass: which characters make
+# a text a plain one, the flags it gives them, the line break opportunities
+# it takes, when it is taken, and the line segmenter kept for each rule:
+# python3 scripts/test.py mutate rfcs/0161-inline-content-prepare/mutants-2.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "text", "analysis"]
+timeout = 600
+
+[[mutant]]
+name = "set: the letters go one past Latin Extended-B"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {'''
+to = '''        '\u{80}'..='\u{250}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {'''
+
+[[mutant]]
+name = "set: the punctuation starts at the right-to-left mark"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {'''
+to = '''        '\u{80}'..='\u{24F}' | '\u{200F}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {'''
+
+[[mutant]]
+name = "set: the punctuation has the embeddings and overrides"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {'''
+to = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{204E}' => {'''
+
+[[mutant]]
+name = "set: the punctuation goes one past U+204E"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {'''
+to = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204F}' => {'''
+
+[[mutant]]
+name = "set: the punctuation stops before U+204E"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {'''
+to = '''        '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204D}' => {'''
+
+[[mutant]]
+name = "set: a text with a character that isn't plain is still one"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        _ => return None,
+    })
+}
+
+/// The characters of `text` if it is a plain one'''
+to = '''        _ => FLAG_GRAPHEME_START,
+    })
+}
+
+/// The characters of `text` if it is a plain one'''
+
+[[mutant]]
+name = "flags: the separators are no mandatory break"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            FLAG_GRAPHEME_START | FLAG_WHITESPACE | FLAG_MANDATORY_BREAK
+        }
+        '\u{A0}' '''
+to = '''            FLAG_GRAPHEME_START | FLAG_WHITESPACE
+        }
+        '\u{A0}' '''
+
+[[mutant]]
+name = "flags: the separators are no whitespace"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            FLAG_GRAPHEME_START | FLAG_WHITESPACE | FLAG_MANDATORY_BREAK
+        }
+        '\u{A0}' '''
+to = '''            FLAG_GRAPHEME_START | FLAG_MANDATORY_BREAK
+        }
+        '\u{A0}' '''
+
+[[mutant]]
+name = "flags: the no-break spaces are no whitespace"
+file = "crates/text/src/analysis/mod.rs"
+from = '''=> FLAG_GRAPHEME_START | FLAG_WHITESPACE,'''
+to = '''=> FLAG_GRAPHEME_START,'''
+
+[[mutant]]
+name = "flags: the narrow no-break space is a letter"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        '\u{A0}' | '\u{202F}' =>'''
+to = '''        '\u{A0}' =>'''
+
+[[mutant]]
+name = "flags: the soft hyphen isn't one"
+file = "crates/text/src/analysis/mod.rs"
+from = '''=> FLAG_GRAPHEME_START | FLAG_DEFAULT_IGNORABLE | FLAG_SOFT_HYPHEN,'''
+to = '''=> FLAG_GRAPHEME_START | FLAG_DEFAULT_IGNORABLE,'''
+
+[[mutant]]
+name = "flags: the soft hyphen isn't ignored by default"
+file = "crates/text/src/analysis/mod.rs"
+from = '''=> FLAG_GRAPHEME_START | FLAG_DEFAULT_IGNORABLE | FLAG_SOFT_HYPHEN,'''
+to = '''=> FLAG_GRAPHEME_START | FLAG_SOFT_HYPHEN,'''
+
+[[mutant]]
+name = "flags: a tab is no whitespace"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    flags[0x09] |= FLAG_WHITESPACE;'''
+to = '''    flags[0x09] |= 0;'''
+
+[[mutant]]
+name = "flags: a space is no whitespace"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    flags[0x20] |= FLAG_WHITESPACE;'''
+to = '''    flags[0x20] |= 0;'''
+
+[[mutant]]
+name = "flags: a line feed is no mandatory break"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    flags[0x0A] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;'''
+to = '''    flags[0x0A] |= FLAG_WHITESPACE;'''
+
+[[mutant]]
+name = "flags: a vertical tab is no whitespace"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    flags[0x0B] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;'''
+to = '''    flags[0x0B] |= FLAG_MANDATORY_BREAK;'''
+
+[[mutant]]
+name = "flags: a form feed is no mandatory break"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    flags[0x0C] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;'''
+to = '''    flags[0x0C] |= FLAG_WHITESPACE;'''
+
+[[mutant]]
+name = "flags: a carriage return is no mandatory break"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    flags[0x0D] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;'''
+to = '''    flags[0x0D] |= FLAG_WHITESPACE;'''
+
+[[mutant]]
+name = "flags: a character starts no grapheme cluster"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    let mut flags = [FLAG_GRAPHEME_START; 0x80];'''
+to = '''    let mut flags = [0; 0x80];'''
+
+[[mutant]]
+name = "grapheme: every line feed stays with the character before it"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if byte == b'\n' && after_carriage_return {
+            flags &= !FLAG_GRAPHEME_START;'''
+to = '''        if byte == b'\n' {
+            flags &= !FLAG_GRAPHEME_START;'''
+
+[[mutant]]
+name = "grapheme: a line feed after a carriage return starts a cluster"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if byte == b'\n' && after_carriage_return {
+            flags &= !FLAG_GRAPHEME_START;'''
+to = '''        if false {
+            flags &= !FLAG_GRAPHEME_START;'''
+
+[[mutant]]
+name = "grapheme: whatever follows a carriage return stays with it"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if byte == b'\n' && after_carriage_return {
+            flags &= !FLAG_GRAPHEME_START;'''
+to = '''        if after_carriage_return {
+            flags &= !FLAG_GRAPHEME_START;'''
+
+[[mutant]]
+name = "grapheme: a carriage return is remembered past the next character"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        after_carriage_return = byte == b'\r';
+        // The opportunities are in order'''
+to = '''        after_carriage_return |= byte == b'\r';
+        // The opportunities are in order'''
+
+[[mutant]]
+name = "breaks: a plain text has no line break opportunities"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if next_break == Some(at) {
+            flags |= FLAG_LINE_BREAK;'''
+to = '''        if next_break == Some(at) {
+            flags |= 0;'''
+
+[[mutant]]
+name = "breaks: a plain text has its first line break opportunity alone"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            flags |= FLAG_LINE_BREAK;
+            next_break = line_breaks.next();'''
+to = '''            flags |= FLAG_LINE_BREAK;
+            next_break = None;'''
+
+[[mutant]]
+name = "breaks: an opportunity is at the character after it"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if next_break == Some(at) {
+            flags |= FLAG_LINE_BREAK;'''
+to = '''        if next_break.is_some_and(|next| next < at) {
+            flags |= FLAG_LINE_BREAK;'''
+
+[[mutant]]
+name = "fill: a character's byte offset is its number"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            byte_offset: u32::try_from(at).unwrap_or(u32::MAX),
+            script: script::LATIN,'''
+to = '''            byte_offset: u32::try_from(chars.len()).unwrap_or(u32::MAX),
+            script: script::LATIN,'''
+
+[[mutant]]
+name = "fill: a plain text's characters are right to left"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            script: script::LATIN,
+            bidi_level: 0,'''
+to = '''            script: script::LATIN,
+            bidi_level: 1,'''
+
+[[mutant]]
+name = "fill: a character past ASCII is taken for a byte"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            (plain_flags(ch)?, ch.len_utf8())'''
+to = '''            (plain_flags(ch)?, 1)'''
+
+[[mutant]]
+name = "when: a text is never a plain one"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            && let Some(chars) = plain_chars(text, &self.line_positions)
+        {'''
+to = '''            && let Some(chars) = plain_chars(text, &self.line_positions)
+            && chars.is_empty()
+        {'''
+
+[[mutant]]
+name = "when: a plain text isn't counted"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            self.plain_texts = self.plain_texts.wrapping_add(1);'''
+to = '''            self.plain_texts = self.plain_texts.wrapping_add(0);'''
+
+[[mutant]]
+name = "when: a text from the right is a plain one"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if options.base_direction != BaseDirection::Rtl
+            && !options.word_boundaries'''
+to = '''        if !options.word_boundaries'''
+
+[[mutant]]
+name = "when: a text asked for its word boundaries is a plain one"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if options.base_direction != BaseDirection::Rtl
+            && !options.word_boundaries'''
+to = '''        if options.base_direction != BaseDirection::Rtl'''
+
+[[mutant]]
+name = "when: a plain text's paragraph is from the right"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            let analysis = TextAnalysis {
+                paragraph_level: 0,'''
+to = '''            let analysis = TextAnalysis {
+                paragraph_level: 1,'''
+
+[[mutant]]
+name = "when: a plain text isn't left to right throughout"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                paragraph_level: 0,
+                is_pure_ltr: true,'''
+to = '''                paragraph_level: 0,
+                is_pure_ltr: false,'''
+
+[[mutant]]
+name = "empty: an empty text from the right has the level of one from the left"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                paragraph_level: u8::from(rtl),'''
+to = '''                paragraph_level: 0,'''
+
+[[mutant]]
+name = "empty: an empty text from the right is left to right throughout"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                is_pure_ltr: !rtl,'''
+to = '''                is_pure_ltr: true,'''
+
+[[mutant]]
+name = "empty: an empty text is looked at as any other"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if text.is_empty() {
+            let rtl = options.base_direction == BaseDirection::Rtl;'''
+to = '''        if text.is_empty() && text.len() > 1 {
+            let rtl = options.base_direction == BaseDirection::Rtl;'''
+
+[[mutant]]
+name = "segmenter: break-all takes the one kept for normal"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            LineBreakRule::BreakAll => break_all,
+            LineBreakRule::KeepAll => keep_all,
+        };'''
+to = '''            LineBreakRule::BreakAll => normal,
+            LineBreakRule::KeepAll => keep_all,
+        };'''
+
+[[mutant]]
+name = "segmenter: keep-all takes the one kept for break-all"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            LineBreakRule::BreakAll => break_all,
+            LineBreakRule::KeepAll => keep_all,
+        };'''
+to = '''            LineBreakRule::BreakAll => break_all,
+            LineBreakRule::KeepAll => break_all,
+        };'''
+
+[[mutant]]
+name = "segmenter: a kept one is made for normal whatever the rule"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        *kept.get_or_insert_with(|| make_line_segmenter(rule))'''
+to = '''        *kept.get_or_insert_with(|| make_line_segmenter(LineBreakRule::Normal))'''
