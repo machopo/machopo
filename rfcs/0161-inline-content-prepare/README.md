@@ -191,12 +191,11 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 | cluster | `ShapedCluster` 32 byte | 不存：位移相同的相鄰 glyph 是一個 cluster，它的 byte 範圍到下一個位移為止，寬度是這幾個 glyph 的寬度相加 |
 | 不畫 glyph 的字元（tab、換行、inline object、被 shaper 拿掉的） | 沒有 glyph 的 cluster，寬度在 cluster 上 | 一筆「沒有 glyph」的紀錄（id 用 OpenType 用不到的 0xFFFF），寬度在這一筆上；tab 排成行時的寬度照舊寫回這一筆 |
 | 字元的 script、bidi level | `CharInfo` 12 byte 裡 | run 的（一個 run 本來就是一個 script、一個 level） |
-| 斷行機會、grapheme 的開頭、空白 | `CharInfo` 的旗標 | 每個 byte 一個 bit，各一份 |
-| 特別的字元（強制換行、tab、soft hyphen、inline object、可忽略的） | cluster 的旗標 | 排好序的（位移、種類），少見；「下一個特別的在哪」變成讀一筆 |
+| 字元的旗標（斷行機會、grapheme 的開頭、空白、強制換行、tab、soft hyphen、inline object、可忽略的、emoji） | `CharInfo` 的旗標 12 byte 裡，cluster 上再抄一份 | 文字的每個 byte 對一個旗標 byte，只有字元開頭的那一格有意義（「已決定的事項」第 21 條；原本寫的是三份每個 byte 一個 bit 加一份排好序的清單） |
 | 樣式 | 照 byte 位置的範圍（第 4 段做了） | 不變 |
 | 對回文字節點的位置（`layout` 的 `TextSource::chars`） | 12 byte | 照範圍：一段連續、沒有被收合、每個字元 UTF-8 和 UTF-16 長度都一樣的文字一筆 |
-| 合計（普通的 Latin） | 約 89 byte | 約 8.5 byte |
-| 合計（中文，一個字元 3 byte） | 約 89 byte | 約 9 byte |
+| 合計（普通的 Latin） | 約 89 byte | 約 9 byte |
+| 合計（中文，一個字元 3 byte） | 約 89 byte | 約 11 byte |
 
 和 Blink 的 `ShapeResult::RunInfo` 同一個形狀（每個 glyph 一筆，帶字元位移；cluster 從相鄰 glyph 的位移推），一筆也是同樣的配置（2026-12-06 對 Chromium `main` 的 `glyph_data.h` 核對：`HarfBuzzRunGlyphData` 是 glyph 16 bit、`character_index` 15 bit、`unsafe_to_break_before` 1 bit，加一個 `TextRunLayoutUnit` 的 `advance`；一個 run 最多 32768 個字元和 glyph；x/y 位移不在這一筆裡，`ShapeResultRun::GlyphDataCollection` 的 `RareData` 只在 run 有非零的位移時另外配置，grapheme 的資料也是）。
 
@@ -204,7 +203,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 
 - **位移是 UTF-8 的 byte**（Blink 是 UTF-16 的 code unit）：我們的文字是 `str`。
 - **多一個旗標**（可以安全接起來，字詞快取接字詞時要），所以位移是 14 bit、一個 run 最多 16383 byte；超過的 run 在 cluster 的邊界切成兩個（Blink 在 32768 切）。
-- **斷行機會算好存著**（Blink 排到才問 ICU）：分析時本來就算了，一個 byte 一個 bit；重新斷行不必再問。
+- **斷行機會和其他旗標算好存著**（Blink 排到才問 ICU，空白直接看文字）：分析時本來就算了；重新斷行不必再問。
 - **tab、換行、inline object 留在 shaped text 裡**（Blink 把它們切成各自的 inline item，不進 `ShapeResult`）：`layout` 的 item 和 fragment 的切法不變。
 - **glyph id 超過 16 bit 的**（OpenType 現在的表放不下，只有 HarfBuzz 實驗性的延伸有）當成沒有這個 glyph，和 Blink 一樣。
 
@@ -333,6 +332,7 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 18. （2026-12-06）第 5 段分五步，各自有測試、mutation test 和量測，各自 commit：5a 位置換成文字位移（`ClusterPosition` 裡面從 cluster 的編號換成它開頭的 byte 位移，表不動，`layout` 不改；先確認 cluster 的開頭嚴格遞增、沒有長度是 0 的 cluster）→ 5b 分析的結果（`CharInfo` 的表換成每個 byte 一個 bit 的三份和排好序的特別字元，script 和 level 從 run 讀）→ 5c glyph 一筆 8 byte、cluster 不另外存，字詞快取裡存的也是，太長的 run 切開 → 5d `layout` 的 text node 字元表照範圍存 → 5e 收尾。不選先做 5c（最大的一步）：它要位置先換好，否則 cluster 的編號要另外建索引；5b 和 5c 互不依賴，5b 小、先做，把「debug build 新舊兩份逐次比對」的做法先在小的一步上走通。
 19. （2026-12-06）舊的表和建它的程式在 5e 拿掉，不留在 debug build 當比對。留著的話每次讀都有比對，但 `text` 的 shaping 大半要永遠維護兩份，正是一種存法要省掉的。換的過程中（5b、5c）debug build 兩份都建、每次讀都比對；既有的兩個交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著。
 20. （2026-12-06）第 5 段的量測：每一步量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM、TipTap 取樣；整套 Speedometer 在 5e 量一次。非 Latin 的用 `blink-perf` 的 `layout/` 裡現成的頁（`ArabicLineLayout`、`hindi-line-layout`、`japanese-kokoro-insert`、`character_fallback`、`latin-ebook`、`line-layout`）：開始前量一次當基準，5b、5c、5e 各量一次。
+21. （2026-12-06）每個字元的旗標（grapheme 的開頭、斷行機會、空白、強制換行、tab、soft hyphen、inline object、可忽略、emoji）存成一個陣列，文字的每個 byte 對一個旗標 byte（只有字元開頭的那一格有意義）。不選第 17、18 條原本寫的「每個 byte 一個 bit 的三份加排好序的特別字元」：每個文字 byte 約 0.4 而不是 1 byte（合計 Latin 8.5 對 9、中文 9 對 11 byte／字元），但排成行最熱的迴圈每個 cluster 要讀四五個旗標，那樣是三四次讀取加一個清單的游標，建的時候每個字元要對三個陣列各設 bit；一個 byte 是一次讀、一次寫，程式也簡單。兩者都比現在的 12 byte 小一個量級。存法包在一個型別後面，之後要換只動它。script 和 level 照舊改成跟著 run。
 
 ## 待決定
 
