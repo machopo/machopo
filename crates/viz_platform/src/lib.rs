@@ -6,10 +6,10 @@
 //! and this crate never depends on `winit`.
 
 #![cfg_attr(
-    windows,
+    any(windows, target_os = "macos"),
     allow(
         unsafe_code,
-        reason = "Windows DirectComposition and compositor clock FFI isolated in `windows` module (see soundness.md)"
+        reason = "OS compositor and display VSync FFI isolated in platform modules (see soundness.md)"
     )
 )]
 // Runs inside the browser process: avoid accidental panics on window/GPU edge
@@ -37,6 +37,8 @@
     )
 )]
 
+#[cfg(target_os = "macos")]
+pub mod macos;
 mod presenter;
 mod vsync;
 #[cfg(windows)]
@@ -51,5 +53,6 @@ pub use presenter::{
 pub use vsync::{
     DEFAULT_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL, MIN_VSYNC_INTERVAL, SoftwareVSyncSource,
     VSyncSource, VSyncTick, advance_interval, clamp_vsync_interval,
-    refresh_interval_from_dwm_timing, smooth_measured_interval,
+    refresh_interval_from_display_link_timestamps, refresh_interval_from_dwm_timing,
+    refresh_interval_from_hz, smooth_measured_interval,
 };

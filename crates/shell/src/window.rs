@@ -364,7 +364,24 @@ impl App {
 
         #[cfg(windows)]
         let (vsync, is_hardware_vsync) = viz_platform::windows::create_windows_vsync_source();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let (vsync, is_hardware_vsync) = match viz_platform::NativeWindowHandles::from_host(
+            window.as_ref(),
+        ) {
+            Ok(handles) => viz_platform::macos::create_macos_vsync_source(handles),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "AppKit window handles unavailable for VSync; falling back to 60 Hz software timer"
+                );
+                (
+                    Box::new(viz_platform::SoftwareVSyncSource::default_60hz())
+                        as Box<dyn viz_platform::VSyncSource>,
+                    false,
+                )
+            }
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let (vsync, is_hardware_vsync): (Box<dyn viz_platform::VSyncSource>, bool) = (
             Box::new(viz_platform::SoftwareVSyncSource::default_60hz()),
             false,
@@ -426,7 +443,31 @@ impl App {
             let _ = (initial_backdrop, is_hardware_vsync);
             make_fallback_presenter(&window, &instance, self.proxy.clone())?
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let presenter: Box<dyn PlatformPresenter> =
+            match viz_platform::NativeWindowHandles::from_host(window.as_ref())
+                .map_err(|e| format!("NativeWindowHandles: {e}"))
+                .and_then(|handles| {
+                    viz_platform::macos::create_ca_presenter(
+                        handles,
+                        &instance,
+                        size,
+                        scale,
+                        initial_backdrop,
+                        automation,
+                        is_hardware_vsync,
+                    )
+                }) {
+                Ok(ca) => Box::new(ca),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "Core Animation presenter unavailable; falling back to default wgpu surface"
+                    );
+                    make_fallback_presenter(&window, &instance, self.proxy.clone())?
+                }
+            };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let presenter: Box<dyn PlatformPresenter> = {
             let _ = (initial_backdrop, is_hardware_vsync);
             make_fallback_presenter(&window, &instance, self.proxy.clone())?
@@ -865,6 +906,12 @@ impl ApplicationHandler<ShellEvent> for App {
             _ => {}
         }
         if let Some(color) = backdrop_color {
+            #[cfg(target_os = "macos")]
+            if let Ok(handles) =
+                viz_platform::NativeWindowHandles::from_host(running.window.as_ref())
+            {
+                let _ = viz_platform::macos::set_window_background_color(handles, color);
+            }
             running.browser.set_background_color(color);
         }
         running.apply();

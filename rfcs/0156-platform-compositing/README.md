@@ -1,7 +1,7 @@
 # RFC 0156：Viz 平台視窗合成與系統真實 VSync
 
 - 開始日期：2026-12-04
-- 狀態：🚧 進行中（2026-12-04 完成第 1、2 段，準備進入第 3 段 macOS）
+- 狀態：🚧 進行中（2026-12-04 完成第 1、2 段；2026-12-05 完成第 3 段 macOS，準備進入第 4 段 Linux）
 - 細節：`details.md`
 
 承接 [RFC 0155](../0155-smooth-resize/README.md) 的純管線底座，將 Viz 的呈現輸出與系統真實顯示器 VSync 原生接軌至 Windows（DirectComposition）、macOS（Core Animation）與 Linux（Wayland，X11 保留退路），並將阻塞式 GPU 呈現移出 `VizCompositorThread` 排程迴圈，徹底解決三平台連續 resize 時的畫面拉伸、邊緣黑閃、高刷新率（120Hz+）跟手度不足與 swapchain 重建反咬排程問題。
@@ -117,10 +117,10 @@
   - 視窗啟用 `WS_EX_NOREDIRECTIONBITMAP`（透過 `with_no_redirection_bitmap(true)` 避免 `winit` `hbrBackground = NULL` 冗餘黑色 GDI redirection surface；設 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 時自動關閉以配合 RenderDoc 等 HWND 除錯工具）。
   - `viz_platform::windows` 以 `LoadLibraryW`／`GetProcAddress` 動態載入 `dcomp.dll`（不產生靜態匯入，保護 renderer AppContainer sandbox），建立並持有 `IDCompositionDevice` → `IDCompositionTarget`（綁 `HWND`）→ `root_visual` →（底層 1×1 DX12 `bg_visual` 配 `IDCompositionScaleTransform(32768, 32768)`＋`NearestNeighbor` 繪製主題底色，僅於啟動、Light/Dark 主題切換與 device lost 重建時重畫一次；上層 `content_visual` 透過 `SurfaceTargetUnsafe::CompositionVisual` 交給 `wgpu`，DX12 `CreateSwapChainForComposition` + `CompositeAlphaMode::Opaque` + 硬體 VSync 下 `PresentMode::Mailbox`／軟體 VSync 下 `AutoVsync`，並於 `CrGpuMain` 原地重建 device lost swapchain）。
   - `VSyncSource` 採用獨立 `VizVSyncWin` 執行緒呼叫 Windows 11 的 **`DCompositionWaitForCompositorClock`**（搭配手動重設 Win32 event 實現 0% 閒置休眠與即時關閉，並於喚醒首拍及每 60 拍查 `DwmGetCompositionTimingInfo` 取得精確刷新週期；不支援或失敗時依序退回 `IDXGIOutput::WaitForVBlank` 與軟體 60 Hz），自動追蹤高刷新率與多螢幕；實測完若 `ResizeBuffers()` 尖峰在拆開 `CrGpuMain` 後仍造成可見卡頓，依 `2C` 評估升級超額 swapchain + `IDXGISwapChain2::SetSourceSize`。
-- **第 3 段 — macOS（Core Animation + `DisplayLink`）**：
-  - `viz_platform::macos` 在標準 `NSView` 底下建立並持有根 `CALayer`（設定主題 `backgroundColor`）與子層 **`CAMetalLayer`**（設定 **`contentsGravity = kCAGravityTopLeft`**、**`contentsScale = backingScaleFactor`**、`opaque = YES`），透過 `SurfaceTargetUnsafe::CoreAnimationLayer` 交給 `wgpu`；resize／scale 變更時於 `CATransaction`（關閉隱式動畫 `setDisableActions(YES)`）更新 layer 幾何與 `contentsScale`。
-  - `VSyncSource` 採用 `CVDisplayLink`（並於第 3 段開工前評估 macOS 14+ `CADisplayLink` 對 120 Hz ProMotion 自適應刷新率的效果），即時將螢幕真實 `interval` 送進 `BeginFrameArgs`。
-  - `presentsWithTransaction` 在背景 `CrGpuMain` 執行緒下易與 AppKit 主執行緒互相卡死，預設不啟用（第 3 段以小原型實測確認是否需要）。
+- **第 3 段 — macOS（Core Animation + `CADisplayLink`）**：
+  - `viz_platform::macos` 維持 layer-backed `NSView`（`wantsLayer = YES`），於 `root_layer` 下建立並掛載自有 `CAMetalLayer` 子類（以 KVO 即時同步 `root_layer` 的 `bounds` 與真實螢幕 `contentsScale`，不受 `--scale` 覆寫影響），依 `contentsAreFlipped()` 設為視覺左上角 `contentsGravity`（消除 `WinitView::isFlipped == true` 下預設 `kCAGravityResize` 拉伸）、設定 `actions = NSNull` 字典與顯式 `CATransaction::setDisableActions(true)` 徹底關閉隱式動畫，並將主題底色同步至 `CAMetalLayer`、`root_layer` 與初始 `NSWindow`（每幀底色 GPU 開銷為 0）。
+  - 透過 `SurfaceTargetUnsafe::CoreAnimationLayer` 交給 `wgpu`（`CompositeAlphaMode::Opaque`、`presentsWithTransaction = false`、預設 `PresentMode::Fifo`／`displaySyncEnabled = true`，實測若出現雙重 VSync 卡拍再對照 `Immediate`），並支援 Metal 原地 `about:gpucrash` 重建。
+  - `VSyncSource` 採用 macOS 14+ **`CADisplayLink`**（由 `NSView::displayLinkWithTarget:selector:` 建立，依螢幕 `NSScreen::maximumFramesPerSecond` 配置 `preferredFrameRateRange` 協商 ProMotion／高刷更新率並自動追蹤跨螢幕移動），移交至獨立 `VizVSyncMac` 背景 `CFRunLoop`/`NSRunLoop` 執行緒（閒置 `setPaused(true)` 0% CPU、關窗 `invalidate()` + `CFRunLoopStop` 零死鎖）；每拍以 `targetTimestamp - timestamp`（退回 `duration`）更新 `BeginFrameArgs.interval_ms`，不支援（macOS 13 以下）或無顯示器環境自動退回 `SoftwareVSyncSource`。
 - **第 4 段 — Linux（Wayland 原生呈現與 `wl_surface.frame` + X11 退路）**：
   - 偵測 `RawDisplayHandle::Wayland` 時啟用 Wayland 路徑；X11 或無 Wayland 時自動退回既有 `wgpu::Surface` + 軟體 60 Hz `VSyncSource`。
   - `viz_platform::linux` 透過 `wl_display` / `wl_surface` 實作 **`wl_surface.frame` callback** 驅動的 `VSyncSource`（對齊 compositor 真實更新率，並於閒置時停止掛 callback）。
@@ -247,12 +247,26 @@
     - 不選什麼：不在第 2 段繞過 `wgpu::Surface` 改寫 `wgpu-hal` DX12 超額 `IDXGISwapChain3` 與自管 barrier／fence／`about:gpucrash` 重建（`2.2B`）。
     - 理由：Windows 11（RX 7900 XTX、4K 60 Hz）實機錄影逐幀確認已完全消除黑閃與拉伸、縮小零空隙、正常速度放大空隙僅 1–16 px，極速 6,000–7,000 px/s 甩拉時工具列僅落後視窗外框約 1 拍（多數殘留來自 60 Hz 單拍 DWM 合成延遲與跨行程 renderer 1 拍白邊），直接改走不穩定的 `wgpu-hal` DX12 內部 API 維護成本高於邊際收益；日後若於高刷或 `MACHOPO_TRACE` 量測出明確 `ResizeBuffers` 尖峰再局部升級。
 
+2026-12-05 確認第 3 段（macOS）細部決定：
+
+14. **決定 3.1：選 `3.1A`——維持 layer-backed `NSView`（`wantsLayer = YES`），在 `root_layer` 下掛自有 KVO `CAMetalLayer` 子類同步 `bounds`／`contentsScale`，依 `contentsAreFlipped()` 設視覺左上角 `contentsGravity`、`actions = NSNull` 關隱式動畫並同步主題底色**（2026-12-05，使用者決定）。
+    - 選什麼：`viz_platform::macos` 以 `RawWindowHandle::AppKit(ns_view)` 啟用 `wantsLayer = YES`，保留 AppKit backing `root_layer`，在底下掛載自有 `CAMetalLayer` 子類透過 `Weak<CALayer>` KVO 即時同步 `root_layer.bounds` 與真實螢幕 `contentsScale`（不為 `--scale` 覆寫所破壞）；依 `contentsAreFlipped()` 選取正確視覺左上角 `contentsGravity` 應對 `WinitView::isFlipped == true`，以 `actions = NSNull` 字典與顯式 `CATransaction::setDisableActions(true)` 停用 0.25 s 隱式動畫，並將主題底色寫入 `CAMetalLayer` 與 `root_layer`（及初始 `NSWindow`）`backgroundColor`。
+    - 不選什麼：不把 `NSView` 改為 layer-hosting 覆寫 `NSView.layer`（`3.1B`，會停用 `drawRect:` 破壞 `winit` 重繪整合），也不改由 `CrGpuMain` 跨執行緒更新 `CAMetalLayer.frame`（`3.1C`，會與 `wgpu` `setDrawableSize`／`presentDrawable` 錯位且讓 `Surface::dimensions()` 讀到舊值）。
+    - 理由：零 `winit` 依賴、零新增外部 crate、保住 `wgpu-hal` 沿 `superlayer` 檢查 `NSWindow.occlusionState` 的保護，且底色由 Core Animation 原生填充、每幀 GPU 開銷為 0，對齊 Chromium `CARendererLayerTree` 的不拉伸與無隱式動畫原則。
+15. **決定 3.2：選 `3.2A`——macOS `VSyncSource` 採用 macOS 14+ `CADisplayLink`（由 `NSView::displayLinkWithTarget:selector:` 建立並配置 `preferredFrameRateRange`）掛載於獨立 `VizVSyncMac` 背景 `CFRunLoop`/`NSRunLoop` 執行緒，不支援時退回 `SoftwareVSyncSource`**（2026-12-05，使用者決定）。
+    - 選什麼：在 UI 主執行緒透過 `NSView::displayLinkWithTarget:selector:` 建立 `CADisplayLink`（依 `NSScreen::maximumFramesPerSecond` 設定 `CAFrameRateRange` 以協商 ProMotion／144 Hz 高刷更新率，自動追蹤視窗跨螢幕切換與離屏暫停），移交獨立 `VizVSyncMac` 執行緒加入其背景 `NSRunLoop`（`CFRunLoopPerformBlock` + `CFRunLoopWakeUp` 序列化 `setPaused` 與 `invalidate` + `CFRunLoopStop`），每拍以 `targetTimestamp - timestamp`（退回 `duration`）更新 `BeginFrameArgs.interval_ms`；macOS 13 以下或無螢幕環境直接退回 60 Hz `SoftwareVSyncSource`。
+    - 不選什麼：不額外維護 macOS 13 的 `CVDisplayLink` 退路（`3.2B`，須新引入 CoreVideo FFI 與 `NSWindowDidChangeScreenNotification` 手動重綁，且本機與 CI 均無法實測該分支），也不單獨採用已被 macOS 15+ 棄用且缺乏 `preferredFrameRateRange` 的 `CVDisplayLink`（`3.2C`）。
+    - 理由：原生支援 120 Hz ProMotion VRR 與 144 Hz 外接螢幕跨屏切換、閒置 `setPaused(true)` 0% CPU、關窗 `Drop` 永不與 UI 主執行緒 `BrowserWindow::shutdown` 死鎖、零新增 crate，對齊 Chromium `ui/display/mac/ca_display_link_mac.mm`。
+16. **決定 3.3：選 `3.3A`——維持 `presentsWithTransaction = false` 與 `PresentMode::Fifo`（`CAMetalLayer.displaySyncEnabled = true`），實機驗收後僅若出現雙重 VSync 卡拍再評估切 `Immediate`**（2026-12-05，使用者決定）。
+    - 選什麼：`wgpu-hal` Metal backend 僅提供 `Fifo`（`displaySyncEnabled = true`）與 `Immediate`（`displaySyncEnabled = false`）；本段第一波保持 `presentsWithTransaction = false`（杜絕 `CrGpuMain` 背景執行緒 `waitUntilScheduled()` 與主執行緒 `CATransaction` 互鎖）與預設 `Fifo`（沿用 `select_present_mode`、`maximumDrawableCount = 3` 配合 `DisplayScheduler` `max_pending_swaps = 1`），並於實機 60 Hz 與 144 Hz 外接螢幕搭配 `MACHOPO_TRACE` 驗證。
+    - 不選什麼：不在未實測前即為 Metal 特例改走 `PresentMode::Immediate`（`3.3B`，關閉 `displaySyncEnabled` 可能影響高刷／ProMotion 幀節奏均勻度）。
+    - 理由：符合 Apple 對 `CAMetalLayer` 的官方預設建議、跨平台 `select_present_mode` 零分歧，且若實測發現相位卡拍僅須單行調整即可對照驗證。
+
 ## 待決定
 
-各階段開始前再逐段確認，不在此預先鎖死（第 1、2 段項目均已確認，見「已決定的事項」）：
+各階段開始前再逐段確認，不在此預先鎖死（第 1–3 段項目均已確認，見「已決定的事項」）：
 
-1. **第 3 段（macOS 細節）**：採用 `CVDisplayLink` 還是 macOS 14+ `CADisplayLink`（對 120 Hz ProMotion 自適應節拍的差異）；以小原型驗證 `CAMetalLayer` 的 `contentsGravity = kCAGravityTopLeft` + `backgroundColor` 是否已無邊框空隙，以及是否完全排除 `presentsWithTransaction`。
-2. **第 4 段（Linux Wayland 細節）**：實機原型比較主 `wl_surface` + `wl_surface.frame` vs 自有 `wl_subsurface` + `wp_viewport`（對分數縮放、透明視窗 compositor 與 `ASKED_SIZE_KEPT` 情境的影響），以及實測 `vkCreateSwapchainKHR` 耗時決定是否後續啟動 DMA-BUF BufferQueue。
+1. **第 4 段（Linux Wayland 細節）**：實機原型比較主 `wl_surface` + `wl_surface.frame` vs 自有 `wl_subsurface` + `wp_viewport`（對分數縮放、透明視窗 compositor 與 `ASKED_SIZE_KEPT` 情境的影響），以及實測 `vkCreateSwapchainKHR` 耗時決定是否後續啟動 DMA-BUF BufferQueue。
 
 ## 之後的可能
 

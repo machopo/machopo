@@ -67,6 +67,55 @@ pub fn refresh_interval_from_dwm_timing(
     None
 }
 
+/// Computes the display refresh interval from a nominal refresh rate in Hz
+/// (e.g. macOS `NSScreen.maximumFramesPerSecond`).
+///
+/// Returns `None` if `hz` is non-finite, non-positive, or yields an interval
+/// outside `[MIN_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL]`.
+pub fn refresh_interval_from_hz(hz: f64) -> Option<Duration> {
+    if !hz.is_finite() || hz <= 0.0 {
+        return None;
+    }
+    let secs = 1.0 / hz;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let candidate = Duration::try_from_secs_f64(secs).ok()?;
+    (candidate >= MIN_VSYNC_INTERVAL && candidate <= MAX_HARDWARE_VSYNC_INTERVAL)
+        .then_some(candidate)
+}
+
+/// Computes the display refresh interval from macOS `CADisplayLink` timing
+/// fields (`targetTimestamp - timestamp` for variable-refresh-rate ProMotion
+/// accuracy, falling back to `duration` when the delta is absent or outside
+/// the sane display range).
+///
+/// Returns `None` if neither yields a finite positive period within
+/// `[MIN_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL]`.
+pub fn refresh_interval_from_display_link_timestamps(
+    timestamp_secs: f64,
+    target_timestamp_secs: f64,
+    duration_secs: f64,
+) -> Option<Duration> {
+    let valid_secs = |secs: f64| -> Option<Duration> {
+        if !secs.is_finite() || secs <= 0.0 {
+            return None;
+        }
+        let candidate = Duration::try_from_secs_f64(secs).ok()?;
+        (candidate >= MIN_VSYNC_INTERVAL && candidate <= MAX_HARDWARE_VSYNC_INTERVAL)
+            .then_some(candidate)
+    };
+
+    if timestamp_secs.is_finite()
+        && target_timestamp_secs.is_finite()
+        && let Some(delta) = valid_secs(target_timestamp_secs - timestamp_secs)
+    {
+        return Some(delta);
+    }
+
+    valid_secs(duration_secs)
+}
+
 /// Exponentially smooths a measured inter-tick duration (`(previous * 3 + sample) / 4`),
 /// ignoring out-of-range spikes (such as idle gaps or system sleep).
 pub fn smooth_measured_interval(previous: Duration, sample: Duration) -> Duration {
@@ -387,6 +436,65 @@ mod tests {
         assert_eq!(
             smooth_measured_interval(Duration::from_secs(1), Duration::from_millis(200)),
             MAX_HARDWARE_VSYNC_INTERVAL
+        );
+    }
+
+    #[test]
+    fn refresh_interval_from_hz_accepts_display_rates_and_rejects_invalid_values() {
+        let hz60 = refresh_interval_from_hz(60.0).unwrap();
+        assert!((hz60.as_secs_f64() * 1000.0 - 16.666_667).abs() < 0.01);
+
+        let hz120 = refresh_interval_from_hz(120.0).unwrap();
+        assert!((hz120.as_secs_f64() * 1000.0 - 8.333_333).abs() < 0.01);
+
+        let hz144 = refresh_interval_from_hz(144.0).unwrap();
+        assert!((hz144.as_secs_f64() * 1000.0 - 6.944_444).abs() < 0.01);
+
+        assert_eq!(refresh_interval_from_hz(0.0), None);
+        assert_eq!(refresh_interval_from_hz(-60.0), None);
+        assert_eq!(refresh_interval_from_hz(f64::NAN), None);
+        assert_eq!(refresh_interval_from_hz(f64::INFINITY), None);
+        // Below 20 Hz (> 50 ms) and above 1000 Hz (< 1 ms) are rejected.
+        assert_eq!(refresh_interval_from_hz(10.0), None);
+        assert_eq!(refresh_interval_from_hz(2000.0), None);
+    }
+
+    #[test]
+    fn refresh_interval_from_display_link_timestamps_prefers_delta_then_duration() {
+        // ProMotion 120 Hz: targetTimestamp - timestamp = 8.333 ms overrides nominal duration.
+        let pm120 =
+            refresh_interval_from_display_link_timestamps(100.0, 100.0 + 1.0 / 120.0, 1.0 / 60.0)
+                .unwrap();
+        assert!((pm120.as_secs_f64() * 1000.0 - 8.333_333).abs() < 0.01);
+
+        // 144 Hz external display: targetTimestamp - timestamp = 6.944 ms.
+        let hz144 =
+            refresh_interval_from_display_link_timestamps(50.0, 50.0 + 1.0 / 144.0, 1.0 / 144.0)
+                .unwrap();
+        assert!((hz144.as_secs_f64() * 1000.0 - 6.944_444).abs() < 0.01);
+
+        // Out-of-range delta (e.g. target == timestamp on first tick) falls back to duration.
+        let fallback =
+            refresh_interval_from_display_link_timestamps(10.0, 10.0, 1.0 / 60.0).unwrap();
+        assert!((fallback.as_secs_f64() * 1000.0 - 16.666_667).abs() < 0.01);
+
+        // Huge delta (200 ms > 50 ms) falls back to valid duration (80 Hz ProMotion step).
+        let clamped_fallback =
+            refresh_interval_from_display_link_timestamps(10.0, 10.2, 1.0 / 80.0).unwrap();
+        assert!((clamped_fallback.as_secs_f64() * 1000.0 - 12.5).abs() < 0.01);
+
+        // Both delta and duration invalid / out of range -> None.
+        assert_eq!(
+            refresh_interval_from_display_link_timestamps(10.0, 9.0, 0.0),
+            None
+        );
+        assert_eq!(
+            refresh_interval_from_display_link_timestamps(f64::NAN, 10.0, 0.2),
+            None
+        );
+        assert_eq!(
+            refresh_interval_from_display_link_timestamps(10.0, 10.0001, 0.0001),
+            None
         );
     }
 }

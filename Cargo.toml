@@ -115,6 +115,63 @@ windows = { version = "0.62", features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+# Core Animation presentation and CADisplayLink VSync in `viz_platform` on
+# macOS (all in the tree already, through `wgpu-hal`'s Metal backend and
+# `raw-window-metal`).
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "bitflags",
+    "CFCGTypes",
+    "CFDate",
+    "CFRunLoop",
+    "CFString",
+    "objc2",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "CGColor",
+    "CGColorSpace",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "bitflags",
+    "NSDictionary",
+    "NSGeometry",
+    "NSKeyValueObserving",
+    "NSNull",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "CADisplayLink",
+    "CAFrameRateRange",
+    "CALayer",
+    "CAMetalLayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "NSColor",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
 # Timing the connections reqwest opens (`net`'s connector layer; in the
 # tree already, through reqwest).
 tower-layer = "0.3"

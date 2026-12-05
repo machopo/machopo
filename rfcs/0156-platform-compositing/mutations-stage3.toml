@@ -1,0 +1,221 @@
+# Stage 3 mutation test specification (macOS Core Animation presenter layer
+# tree, flipped-coordinate top-left contentsGravity, KVO bounds/scale sync,
+# disabled implicit actions, theme backdrop sync, CADisplayLink timestamp/Hz
+# math, CAFrameRateRange selection, and CFRunLoopSource wake latching).
+timeout = 120
+
+[[mutant]]
+name = "viz_platform: refresh_interval_from_hz ignores upper/lower range bounds"
+file = "crates/viz_platform/src/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "refresh_interval_from_hz_accepts_display_rates_and_rejects_invalid_values"]
+from = '''    (candidate >= MIN_VSYNC_INTERVAL && candidate <= MAX_HARDWARE_VSYNC_INTERVAL)
+        .then_some(candidate)'''
+to = '''    Some(candidate)'''
+
+[[mutant]]
+name = "viz_platform: refresh_interval_from_display_link_timestamps ignores targetTimestamp - timestamp delta"
+file = "crates/viz_platform/src/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "refresh_interval_from_display_link_timestamps_prefers_delta_then_duration"]
+from = '''    if timestamp_secs.is_finite()
+        && target_timestamp_secs.is_finite()
+        && let Some(delta) = valid_secs(target_timestamp_secs - timestamp_secs)
+    {
+        return Some(delta);
+    }'''
+to = '''    if false
+        && timestamp_secs.is_finite()
+        && target_timestamp_secs.is_finite()
+        && let Some(delta) = valid_secs(target_timestamp_secs - timestamp_secs)
+    {
+        return Some(delta);
+    }'''
+
+[[mutant]]
+name = "viz_platform: refresh_interval_from_display_link_timestamps omits duration fallback"
+file = "crates/viz_platform/src/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "refresh_interval_from_display_link_timestamps_prefers_delta_then_duration"]
+from = '''    valid_secs(duration_secs)'''
+to = '''    let _ = duration_secs;
+    None'''
+
+[[mutant]]
+name = "viz_platform: refresh_interval_from_display_link_timestamps skips range validation"
+file = "crates/viz_platform/src/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "refresh_interval_from_display_link_timestamps_prefers_delta_then_duration"]
+from = '''        (candidate >= MIN_VSYNC_INTERVAL && candidate <= MAX_HARDWARE_VSYNC_INTERVAL)
+            .then_some(candidate)'''
+to = '''        Some(candidate)'''
+
+[[mutant]]
+name = "viz_platform: macOS srgb_components drops green/blue normalization"
+file = "crates/viz_platform/src/macos/mod.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "srgb_components_normalize_channels_accurately"]
+from = '''    (
+        f64::from(color.r) / 255.0,
+        f64::from(color.g) / 255.0,
+        f64::from(color.b) / 255.0,
+        f64::from(color.a) / 255.0,
+    )'''
+to = '''    (
+        f64::from(color.r) / 255.0,
+        0.0,
+        f64::from(color.b) / 255.0,
+        f64::from(color.a) / 255.0,
+    )'''
+
+[[mutant]]
+name = "viz_platform: extract_ns_view_ptr rejects AppKit handles too"
+file = "crates/viz_platform/src/macos/mod.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "extract_ns_view_ptr_accepts_appkit_and_rejects_other_handles"]
+from = '''        RawWindowHandle::AppKit(appkit) => Ok(appkit.ns_view),'''
+to = '''        RawWindowHandle::AppKit(_) => Err("rejected".to_owned()),'''
+
+[[mutant]]
+name = "viz_platform: visual_top_left_gravity inverts flipped coordinate mapping"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "visual_top_left_gravity_accounts_for_flipped_coordinates"]
+from = '''        if contents_are_flipped {
+            kCAGravityBottomLeft
+        } else {
+            kCAGravityTopLeft
+        }'''
+to = '''        let _ = contents_are_flipped;
+        kCAGravityTopLeft'''
+
+[[mutant]]
+name = "viz_platform: MachopoMetalLayer omits disabling implicit Core Animation actions"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "metal_layer_tracks_bounds_scale_gravity_actions_and_backdrop_without_leaking"]
+from = '''        let actions = disabled_layer_actions();
+        this.setActions(Some(&actions));'''
+to = '''        let _actions = disabled_layer_actions();'''
+
+[[mutant]]
+name = "viz_platform: MachopoMetalLayer queries contentsAreFlipped before attaching to root_layer"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "metal_layer_tracks_bounds_scale_gravity_actions_and_backdrop_without_leaking"]
+from = '''            root_layer.addSublayer(&this);
+            let gravity = visual_top_left_gravity(this.contentsAreFlipped());
+            this.setContentsGravity(gravity);'''
+to = '''            let gravity = visual_top_left_gravity(this.contentsAreFlipped());
+            root_layer.addSublayer(&this);
+            this.setContentsGravity(gravity);'''
+
+[[mutant]]
+name = "viz_platform: MachopoMetalLayer omits contentsScale KVO observer"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "metal_layer_tracks_bounds_scale_gravity_actions_and_backdrop_without_leaking"]
+from = '''            if key_path == Some(ns_string!("contentsScale")) {
+                if let Ok(number) = new_value.downcast::<NSNumber>() {
+                    let scale = number.as_cgfloat();
+                    if scale.is_finite() && scale > 0.0 {
+                        self.setContentsScale(scale);
+                    }
+                }
+            }'''
+to = '''            if key_path == Some(ns_string!("contentsScale")) {
+                let _ = new_value;
+            }'''
+
+[[mutant]]
+name = "viz_platform: MachopoMetalLayer omits bounds KVO observer"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "metal_layer_tracks_bounds_scale_gravity_actions_and_backdrop_without_leaking"]
+from = '''            } else if key_path == Some(ns_string!("bounds"))
+                && let Ok(value) = new_value.downcast::<NSValue>()
+                && let Some(bounds) = value.get_rect()
+            {
+                self.setFrame(bounds);
+            }'''
+to = '''            } else if key_path == Some(ns_string!("bounds")) {
+                let _ = new_value;
+            }'''
+
+[[mutant]]
+name = "viz_platform: CATree::set_background_color omits updating metal_layer backgroundColor"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "metal_layer_tracks_bounds_scale_gravity_actions_and_backdrop_without_leaking"]
+from = '''    fn set_background_color(&self, color: Color) {
+        with_disabled_actions(|| {
+            let bg = cg_color_from_srgb(color);
+            self.metal_layer.setBackgroundColor(Some(&bg));
+            self.root_layer.setBackgroundColor(Some(&bg));
+        });
+    }'''
+to = '''    fn set_background_color(&self, color: Color) {
+        with_disabled_actions(|| {
+            let bg = cg_color_from_srgb(color);
+            self.root_layer.setBackgroundColor(Some(&bg));
+        });
+    }'''
+
+[[mutant]]
+name = "viz_platform: CATree::set_background_color omits updating root_layer backgroundColor"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "metal_layer_tracks_bounds_scale_gravity_actions_and_backdrop_without_leaking"]
+from = '''    fn set_background_color(&self, color: Color) {
+        with_disabled_actions(|| {
+            let bg = cg_color_from_srgb(color);
+            self.metal_layer.setBackgroundColor(Some(&bg));
+            self.root_layer.setBackgroundColor(Some(&bg));
+        });
+    }'''
+to = '''    fn set_background_color(&self, color: Color) {
+        with_disabled_actions(|| {
+            let bg = cg_color_from_srgb(color);
+            self.metal_layer.setBackgroundColor(Some(&bg));
+        });
+    }'''
+
+[[mutant]]
+name = "viz_platform: CATree::drop omits detaching metal_layer from superlayer"
+file = "crates/viz_platform/src/macos/ca.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "metal_layer_tracks_bounds_scale_gravity_actions_and_backdrop_without_leaking"]
+from = '''impl Drop for CATree {
+    fn drop(&mut self) {
+        with_disabled_actions(|| {
+            self.metal_layer.removeFromSuperlayer();
+        });
+    }
+}'''
+to = '''impl Drop for CATree {
+    fn drop(&mut self) {}
+}'''
+
+[[mutant]]
+name = "viz_platform: preferred_frame_rate_range_values locks 60 Hz windows to 60 Hz ceiling"
+file = "crates/viz_platform/src/macos/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "preferred_frame_rate_range_values_supports_promotion_and_high_refresh"]
+from = '''    let max_fps = screen_fps.clamp(BASELINE_MAX_PREFERRED_FPS, MAX_PREFERRED_FPS_CAP);'''
+to = '''    let max_fps = screen_fps.clamp(MIN_PREFERRED_FPS, MAX_PREFERRED_FPS_CAP);'''
+
+[[mutant]]
+name = "viz_platform: preferred_frame_rate_range_values omits 480 Hz safety cap"
+file = "crates/viz_platform/src/macos/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "preferred_frame_rate_range_values_supports_promotion_and_high_refresh"]
+from = '''    let max_fps = screen_fps.clamp(BASELINE_MAX_PREFERRED_FPS, MAX_PREFERRED_FPS_CAP);'''
+to = '''    let max_fps = screen_fps.max(BASELINE_MAX_PREFERRED_FPS);'''
+
+[[mutant]]
+name = "viz_platform: RunLoopWakeHandle::wake omits signaling CFRunLoopSource"
+file = "crates/viz_platform/src/macos/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "run_loop_wake_handle_latches_signal_sent_before_run_in_mode"]
+from = '''    fn wake(&self) {
+        self.source.signal();
+        self.run_loop.wake_up();
+    }'''
+to = '''    fn wake(&self) {
+        self.run_loop.wake_up();
+    }'''
+
+[[mutant]]
+name = "viz_platform: RunLoopWakeHandle::wake omits waking CFRunLoop"
+file = "crates/viz_platform/src/macos/vsync.rs"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "run_loop_wake_handle_wakes_sleeping_background_thread_without_lost_wakeups"]
+from = '''    fn wake(&self) {
+        self.source.signal();
+        self.run_loop.wake_up();
+    }'''
+to = '''    fn wake(&self) {
+        self.source.signal();
+    }'''
