@@ -116,6 +116,10 @@ CRATES = {
     "tracing": SAMPLING, "tracing_core": SAMPLING, "tracing_subscriber": SAMPLING, "trace_event": SAMPLING,
     "sharded_slab": SAMPLING,
 }
+# The containers ICU4X keeps its data in: a lookup in one is whoever asked's
+# (the text's analysis, the DOM's case mapping, a URL's host), as a hash map's.
+PASS_CRATES = frozenset({"zerotrie", "zerovec", "icu_provider", "litemap", "potential_utf", "tinystr", "yoke",
+                         "writeable", "utf8_iter", "utf16_iter"})
 
 
 def rust_kind(frame: str) -> str | None:
@@ -129,6 +133,8 @@ def rust_kind(frame: str) -> str | None:
     if not crate:
         return None
     crate = crate.group(1)
+    if crate in PASS_CRATES:
+        return PASS
     if crate == "layout" and re.match(r"<?layout::(text|inline|font|shaping|line|bidi)", frame):
         return "text"
     if crate == "bindings" and re.match(r"<?bindings::(unified_heap|gc_platform)", frame):

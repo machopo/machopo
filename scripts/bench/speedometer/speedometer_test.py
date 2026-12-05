@@ -2507,6 +2507,13 @@ class CategoryTests(unittest.TestCase):
         # A Rust frame that names one of rusty_v8's traits isn't V8's own.
         self.assertEqual(self.kind("<bindings::unified_heap::Marking as v8::machopo::EmbedderMarking>::advance"), "GC")
 
+    def test_icu_data_lookups_go_to_their_caller(self):
+        probe = "<zerotrie::cursor::ZeroTrieSimpleAsciiCursor>::probe"
+        self.assertEqual(self.kind("main", "<text::analysis::Analyzer>::analyze_with_char_rules",
+                                   "icu_provider::baked::zerotrie::get_index", probe), "text")
+        self.assertEqual(self.kind("main", "<dom::Cx>::class_names", probe), "DOM")
+        self.assertEqual(self.kind("main", "<zerovec::ZeroVec<u8>>::get"), "other")
+
     def test_allocation_and_containers_go_to_their_caller(self):
         self.assertEqual(self.kind("main", "<dom::Cx>::class_names", "<alloc::vec::Vec<u8>>::push",
                                    "mi_malloc_aligned"), "DOM")

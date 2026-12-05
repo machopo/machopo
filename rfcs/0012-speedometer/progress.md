@@ -161,6 +161,40 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### 文字引擎重寫、style 第二輪、平台視窗合成之後的整體和分類（2026-12-05，Fedora 45，接電源）
+
+使用者要求量的，為了決定下一個效能方向。`main` 的 `d87b34e977db`（`cargo clean` 之後重編的 `perf` profile），Linux 7.3.6、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0–3、12–15），Chrome for Testing 152.0.7977.82。`bench.py speedometer`（各 10 個 iteration）跑了兩次：第一次 machopo 合計 932.9 ms、Chrome 670.3 ms、幾何平均 1.364；第二次（下表，分類用的是這一次）946.7 對 677.9 ms、1.381。
+
+| Suite | machopo | Chrome | machopo / Chrome | First iteration: machopo, Chrome |
+| --- | --- | --- | --- | --- |
+| TodoMVC-JavaScript-ES5 | 30.6 (28.9–43.2) | 25.2 (23.4–28.6) | 1.22 | 49.6, 40.7 |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 42.6 (41.6–46.1) | 25.5 (24.8–35.3) | 1.68 | 46.1, 37.5 |
+| TodoMVC-WebComponents | 23.8 (22.1–24.3) | 12.8 (12.0–13.6) | 1.86 | 24.3, 22.3 |
+| TodoMVC-React-Complex-DOM | 32.9 (31.0–37.1) | 26.1 (25.4–28.6) | 1.26 | 37.1, 40.3 |
+| TodoMVC-React-Redux | 29.2 (28.6–31.5) | 26.5 (25.8–28.4) | 1.10 | 36.1, 43.1 |
+| TodoMVC-Backbone | 23.7 (21.6–24.6) | 20.1 (18.7–21.9) | 1.18 | 29.8, 32.3 |
+| TodoMVC-Angular-Complex-DOM | 34.0 (31.4–36.7) | 25.4 (23.7–28.7) | 1.34 | 47.7, 38.7 |
+| TodoMVC-Vue | 25.2 (23.7–27.1) | 16.7 (15.7–18.2) | 1.51 | 32.4, 31.9 |
+| TodoMVC-jQuery | 110.7 (97.8–126.4) | 80.1 (76.5–88.1) | 1.38 | 112.8, 99.1 |
+| TodoMVC-Preact-Complex-DOM | 15.4 (14.1–17.6) | 11.3 (10.9–12.9) | 1.35 | 17.6, 20.5 |
+| TodoMVC-Svelte-Complex-DOM | 15.3 (13.7–16.0) | 10.7 (9.7–12.1) | 1.42 | 17.8, 21.8 |
+| TodoMVC-Lit-Complex-DOM | 21.7 (20.4–22.9) | 14.8 (13.8–15.4) | 1.46 | 22.9, 26.8 |
+| NewsSite-Next | 81.8 (78.4–87.8) | 65.9 (64.0–70.0) | 1.24 | 87.8, 75.7 |
+| NewsSite-Nuxt | 69.0 (66.1–76.0) | 49.7 (48.1–55.8) | 1.39 | 76.0, 59.9 |
+| Editor-CodeMirror | 23.2 (21.4–24.4) | 16.9 (16.4–18.3) | 1.37 | 41.2, 39.5 |
+| Editor-TipTap | 120.7 (118.9–124.9) | 45.4 (44.0–50.0) | 2.66 | 132.2, 76.8 |
+| Charts-observable-plot | 42.6 (41.0–47.7) | 36.2 (33.6–39.0) | 1.18 | 52.7, 57.6 |
+| Charts-chartjs | 63.8 (58.7–67.4) | 61.5 (58.4–63.6) | 1.04 | 75.3, 96.1 |
+| React-Stockcharts-SVG | 84.6 (81.6–96.4) | 60.7 (57.1–66.0) | 1.39 | 101.9, 77.5 |
+| Perf-Dashboard | 55.9 (54.1–60.2) | 46.4 (44.3–46.8) | 1.21 | 60.2, 57.0 |
+
+接著 `--sample --iterations 5`（machopo）和 `--sample --browser chrome --iterations 5`（Fedora 的 Chromium 158.0.8127.88；`dnf` 的 debug repo 沒有這一版的 debuginfo，照 build id 從 Fedora 的 debuginfod 取，`perf` 對它的樣本都有名字）。Chromium 對 Chrome for Testing 每個 suite 1.10 到 1.45 倍，幾何平均 1.21。各類（ms，machopo、Chrome、差）：文字 157.3、42.9、+114.4；JS 311.8、246.7、+65.2；DOM 112.6、73.1、+39.5；style 91.0、60.5、+30.5；GC 43.2、15.7、+27.5；box layout 77.9、58.4、+19.5；paint 58.2、39.4、+18.8；bindings 23.8、6.7、+17.2；HTML parse 16.8、14.6、+2.2；V8 API 13.6、19.7、−6.0；canvas 3.2、37.6；other 37.3、62.7。
+
+- **分類表改了一處再出報告**：ICU4X 放資料的容器（`zerotrie`、`zerovec`、`icu_provider` 等）原本掉進「other」，改成算給呼叫它的（多半是文字的分析）；同一批樣本，文字從 152.0 變成 157.3、other 從 42.6 變成 37.3。
+- **Editor-TipTap 變慢**：昨天對文字引擎重寫之前的 `main`（`d464fa3fa9a7`）量是 92.3 ms（下一筆），這次 120.7 ms；取樣裡它的文字是 91 ms（Chrome 20 ms），2026-11-10 的快照裡約 58 ms。這段期間動到文字的只有文字引擎和 inline layout 的重寫，沒有用 `--against` 逐個 commit 確認。
+- **其他**：NewsSite-Next 90.8 → 81.8 ms、NewsSite-Nuxt 78.2 → 69.0 ms、TodoMVC-WebComponents 26.8 → 23.8 ms、Preact 17.4 → 15.4 ms（style 的第二輪之後）。取樣的 GC 從 2026-11-10 的 28 ms 變成 43 ms，多的在 V8 的 scavenge（18 ms），沒有從 trace 重拆。
+- 分析寫在 `docs/performance-gaps.md`（整份照這次改寫；blink_perf 和 trace 拆的 GC 沒有重量）。
+
 ### RFC 0153（engine 共用的 frame 樹）收尾前，對 `main`（2026-12-04，Linux x86_64）
 
 `python3 scripts/bench.py speedometer --against main`：`against` 是 `main`（`d464fa3fa9a7`），`current` 是 branch `0153` 的 `c9738daea808`（工作目錄另有兩個 `browser` 測試檔的修改，不在量的 binary 裡）；兩邊的 renderer 都是自己的 process；各 3 次輪流、每次 10 個 iteration。
