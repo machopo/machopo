@@ -3026,12 +3026,12 @@ impl Painter<'_> {
         radii: [SizeF; 4],
         state: PropertyTreeState,
     ) {
-        if !style.outline_style.is_drawn() || !style.is_visible() {
+        if !style.rare.outline_style.is_drawn() || !style.is_visible() {
             return;
         }
         let dsf = self.pre.device_scale_factor;
-        let color = style.resolve(style.outline_color);
-        let offset = snap_to(style.outline_offset, dsf);
+        let color = style.resolve(style.rare.outline_color);
+        let offset = snap_to(style.rare.outline_offset, dsf);
         let edge = RRectF::new(snap(rect, dsf), radii).spread(offset);
         let mut ring = |inner: RRectF, outer: RRectF, color: Color| {
             if color.a == 0 || outer.rect.width <= 0.0 || outer.rect.height <= 0.0 {
@@ -3061,7 +3061,7 @@ impl Painter<'_> {
                 },
             );
         };
-        match style.outline_style {
+        match style.rare.outline_style {
             // Chrome's focus ring (`PaintFocusRing`): 2px of the outline
             // color against the box, and 1px of white around that, so it
             // shows on a dark page too; its corners rounded by the stroke
@@ -3080,7 +3080,7 @@ impl Painter<'_> {
             // it at least twice its width each way, around the box's
             // center (css-ui 4, "outline-offset").
             OutlineStyle::Line(_) => {
-                let width = snap_border_width(style.outline_width, dsf);
+                let width = snap_border_width(style.rare.outline_width, dsf);
                 if width > 0.0 {
                     let b = snap(rect, dsf);
                     let mut outer = RRectF::new(b, radii).spread(offset + width);
@@ -3088,7 +3088,7 @@ impl Painter<'_> {
                     let center = PointF::new(b.x + b.width / 2.0, b.y + b.height / 2.0);
                     let (w, h) = (r.width.max(2.0 * width), r.height.max(2.0 * width));
                     outer.rect = RectF::new(center.x - w / 2.0, center.y - h / 2.0, w, h);
-                    let OutlineStyle::Line(line) = style.outline_style else {
+                    let OutlineStyle::Line(line) = style.rare.outline_style else {
                         unreachable!()
                     };
                     let side = BorderSide {
@@ -3115,13 +3115,19 @@ impl Painter<'_> {
         inset: bool,
         state: PropertyTreeState,
     ) {
-        if style.box_shadow.is_empty() {
+        if style.effects.box_shadow.is_empty() {
             return;
         }
         let dsf = self.pre.device_scale_factor;
         let border_box = geometry.rrect(BackgroundBox::BorderBox, dsf);
         let padding_box = geometry.rrect(BackgroundBox::PaddingBox, dsf);
-        for shadow in style.box_shadow.iter().rev().filter(|s| s.inset == inset) {
+        for shadow in style
+            .effects
+            .box_shadow
+            .iter()
+            .rev()
+            .filter(|s| s.inset == inset)
+        {
             let color = style.resolve(shadow.color);
             if color.a == 0 {
                 continue;
@@ -3643,7 +3649,7 @@ impl Painter<'_> {
             style: border_style,
             color: style.resolve(color),
         };
-        let (s, c) = (&style.border_style, &style.border_color);
+        let (s, c) = (&style.border.style, &style.border.color);
         let sides = [
             side(width.top, s.top, c.top),
             side(width.right, s.right, c.right),
@@ -3988,7 +3994,7 @@ pub(crate) fn table_part(fragment: &BoxFragment) -> Option<TableDisplay> {
 /// (css-tables 3: no in-flow content; Blink's `IsEmptyTableCell`).
 fn hides_empty_cell(fragment: &BoxFragment) -> bool {
     !fragment.border_collapsed
-        && fragment.style.empty_cells == EmptyCells::Hide
+        && fragment.style.rare_inherited.empty_cells == EmptyCells::Hide
         && fragment.lines.is_empty()
         && fragment
             .children
@@ -4134,7 +4140,7 @@ pub(crate) fn table_grid(fragment: &BoxFragment) -> RectF {
             continue;
         }
         let height = caption.size.height + caption.margin.top + caption.margin.bottom;
-        match caption.style.caption_side {
+        match caption.style.rare_inherited.caption_side {
             CaptionSide::Top => top += height,
             CaptionSide::Bottom => bottom += height,
         }
@@ -4224,14 +4230,14 @@ impl BoxGeometry {
         let w = |width: f32| snap_border_width(width, dsf);
         let b = &self.border;
         let sides = [
-            (b.top, style.border_style.top, style.border_color.top),
-            (b.right, style.border_style.right, style.border_color.right),
+            (b.top, style.border.style.top, style.border.color.top),
+            (b.right, style.border.style.right, style.border.color.right),
             (
                 b.bottom,
-                style.border_style.bottom,
-                style.border_color.bottom,
+                style.border.style.bottom,
+                style.border.color.bottom,
             ),
-            (b.left, style.border_style.left, style.border_color.left),
+            (b.left, style.border.style.left, style.border.color.left),
         ];
         !RRectF::new(snap(self.border_box, dsf), self.radii).is_rect()
             && sides.iter().all(|&(width, border_style, color)| {

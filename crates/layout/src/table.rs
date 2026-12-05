@@ -1160,22 +1160,22 @@ impl BoxTree {
         let max_content = content(AvailableSpace::MaxContent);
         let edge = self.cell_edge(index, 0.0);
         let inset = edge.padding.left + edge.padding.right + edge.border.left + edge.border.right;
-        let border_box = |px: f32| match style.box_sizing {
+        let border_box = |px: f32| match style.box_data.box_sizing {
             BoxSizing::ContentBox => px + inset,
             BoxSizing::BorderBox => px.max(inset),
         };
-        let (width, percent) = match style.width {
+        let (width, percent) = match style.box_data.width {
             Size::LengthPercentage(v) if let Some(p) = percent_width(v) => (None, Some(p.max(0.0))),
             Size::LengthPercentage(v) => (v.px().map(border_box), None),
             _ => (None, None),
         };
-        let min_width = match style.min_width {
+        let min_width = match style.box_data.min_width {
             LengthPercentageOrAuto::LengthPercentage(v) => v.px().map(border_box),
             LengthPercentageOrAuto::Auto => None,
         };
         // A `max-width` under the `min-width` is the `min-width` (Blink's
         // `InlineSizesFromStyle`).
-        let max_width = match style.max_width {
+        let max_width = match style.box_data.max_width {
             LengthPercentageOrNone::LengthPercentage(v) => v
                 .px()
                 .map(border_box)
@@ -1291,9 +1291,9 @@ impl BoxTree {
     /// its column group's fixed one if it has none (Blink's
     /// `default_inline_size`).
     fn column_width(&self, def: ColumnDef) -> Size {
-        let own = self.boxes[def.index].style.width;
+        let own = self.boxes[def.index].style.box_data.width;
         match (own, def.group) {
-            (Size::Auto, Some(group)) => match self.boxes[group].style.width {
+            (Size::Auto, Some(group)) => match self.boxes[group].style.box_data.width {
                 width @ Size::LengthPercentage(v) if v.px().is_some() => width,
                 _ => own,
             },
@@ -1312,7 +1312,7 @@ impl BoxTree {
             collapsed: style.visibility == Visibility::Collapse,
             ..Column::default()
         };
-        if let LengthPercentageOrAuto::LengthPercentage(v) = style.min_width
+        if let LengthPercentageOrAuto::LengthPercentage(v) = style.box_data.min_width
             && let Some(px) = v.px().filter(|&px| px > 0.0)
         {
             column.min = px;
@@ -1381,11 +1381,11 @@ impl BoxTree {
             let edge = self.cell_edge(cell.index, 0.0);
             let inset =
                 edge.padding.left + edge.padding.right + edge.border.left + edge.border.right;
-            match style.width {
+            match style.box_data.width {
                 Size::LengthPercentage(v) if let Some(p) = percent_width(v) => {
                     // A spanning cell shares out its percentage, not its
                     // padding (Blink's).
-                    let padding = match style.box_sizing {
+                    let padding = match style.box_data.box_sizing {
                         BoxSizing::ContentBox if span == 1 => inset,
                         _ => 0.0,
                     };
@@ -1395,7 +1395,7 @@ impl BoxTree {
                     }
                 }
                 Size::LengthPercentage(v) if let Some(px) = v.px() => {
-                    let width = match style.box_sizing {
+                    let width = match style.box_data.box_sizing {
                         BoxSizing::ContentBox => px + inset,
                         BoxSizing::BorderBox => px.max(inset),
                     };
@@ -1428,7 +1428,7 @@ impl BoxTree {
         // Collapsed borders: each cell's are the half of its edges, the
         // table's the half of its outermost ones; the table has no padding
         // and no border spacing (css-tables 3; Blink's `TableBorders`).
-        let borders = (style.border_collapse == BorderCollapse::Collapse)
+        let borders = (style.rare_inherited.border_collapse == BorderCollapse::Collapse)
             .then(|| self.table_borders(index, &grid));
         let rows = grid
             .sections
@@ -1471,7 +1471,7 @@ impl BoxTree {
         };
         // `table-layout: fixed` with a `width` (css-tables 3, "Fixed table
         // layout"; Blink's `IsFixedTableLayout`).
-        let fixed = style.table_layout == TableLayout::Fixed && style.width != Size::Auto;
+        let fixed = style.table_layout == TableLayout::Fixed && style.box_data.width != Size::Auto;
         let columns = if fixed {
             self.fixed_column_constraints(&grid, spacing.horizontal)
         } else {
@@ -1511,7 +1511,7 @@ impl BoxTree {
         // `ComputeGridInlineMinMax` out of a layout pass).
         let intrinsic_max = (grid_intrinsic_max + spacing_x + inset_x).max(table_min);
         // Its own sizes, of the border box.
-        let border_box = |px: f32, inset: f32| match style.box_sizing {
+        let border_box = |px: f32, inset: f32| match style.box_data.box_sizing {
             BoxSizing::ContentBox => px + inset,
             BoxSizing::BorderBox => px.max(inset),
         };
@@ -1520,29 +1520,29 @@ impl BoxTree {
             None => base.map(|base| v.resolve(base)),
         };
         let (parent_width, parent_height) = (inputs.parent_size.width, inputs.parent_size.height);
-        let css_width = match style.width {
+        let css_width = match style.box_data.width {
             Size::LengthPercentage(v) => resolve(v, parent_width).map(|w| border_box(w, inset_x)),
             Size::MinContent => Some(table_min),
             Size::MaxContent => Some(intrinsic_max),
             Size::Auto | Size::FitContent => None,
         };
-        let min_width = match style.min_width {
+        let min_width = match style.box_data.min_width {
             LengthPercentageOrAuto::LengthPercentage(v) => {
                 resolve(v, parent_width).map(|w| border_box(w, inset_x))
             }
             LengthPercentageOrAuto::Auto => None,
         };
-        let max_width = match style.max_width {
+        let max_width = match style.box_data.max_width {
             LengthPercentageOrNone::LengthPercentage(v) => {
                 resolve(v, parent_width).map(|w| border_box(w, inset_x))
             }
             LengthPercentageOrNone::None => None,
         };
-        let css_height = match style.height {
+        let css_height = match style.box_data.height {
             Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
             _ => None,
         };
-        let min_height = match style.min_height {
+        let min_height = match style.box_data.min_height {
             LengthPercentageOrAuto::LengthPercentage(v) => {
                 resolve(v, parent_height).map(|h| border_box(h, inset_y))
             }
@@ -1667,7 +1667,7 @@ impl BoxTree {
                             - layout.collapsed;
                     }
                     for &caption in &grid.captions {
-                        if self.boxes[caption].style.caption_side == side {
+                        if self.boxes[caption].style.rare_inherited.caption_side == side {
                             y += self.lay_out_caption(
                                 caption,
                                 writing_direction,
@@ -1780,7 +1780,7 @@ impl BoxTree {
             index.into(),
             LayoutInput {
                 known_dimensions: taffy::Size {
-                    width: (style.width == Size::Auto).then_some(room),
+                    width: (style.box_data.width == Size::Auto).then_some(room),
                     height: None,
                 },
                 known_dimensions_are_definite: taffy::Size {
@@ -1895,7 +1895,7 @@ impl BoxTree {
         let mut sections = Vec::with_capacity(grid.sections.len());
         // Each row group's own fixed `height` (a percentage only takes
         // what the table's `height` leaves, below).
-        let own_height = |tree: &Self, index: usize| match tree.boxes[index].style.height {
+        let own_height = |tree: &Self, index: usize| match tree.boxes[index].style.box_data.height {
             Size::LengthPercentage(v) => v.px(),
             _ => None,
         };
@@ -1941,7 +1941,8 @@ impl BoxTree {
         let mut content = content;
         if definite {
             for (section, rows) in grid.sections.iter().zip(sections.iter_mut()) {
-                let Size::LengthPercentage(v) = self.boxes[section.index].style.height else {
+                let Size::LengthPercentage(v) = self.boxes[section.index].style.box_data.height
+                else {
                     continue;
                 };
                 if v.px().is_some() {
@@ -1970,7 +1971,7 @@ impl BoxTree {
                 .iter()
                 .zip(&sections)
                 .map(
-                    |(section, rows)| match self.boxes[section.index].style.height {
+                    |(section, rows)| match self.boxes[section.index].style.box_data.height {
                         Size::LengthPercentage(v) if v.px().is_none() => 2,
                         Size::LengthPercentage(_) => 1,
                         _ if rows.constrained.iter().any(|&c| c) => 1,
@@ -2193,14 +2194,13 @@ impl BoxTree {
         let index = laid.cell.index;
         let style = self.boxes[index].style.clone();
         let definite = definite || laid.css_height > 0.0;
-        let percent_children = definite
-            && self.boxes[index].children.iter().any(|&child| {
-                let style = &self.boxes[usize::from(child)].style;
-                !style.is_out_of_flow()
-                    && (matches!(style.height, Size::LengthPercentage(v) if v.has_percent())
-                        || matches!(style.min_height,
+        let percent_children = definite && self.boxes[index].children.iter().any(|&child| {
+            let style = &self.boxes[usize::from(child)].style;
+            !style.is_out_of_flow()
+                && (matches!(style.box_data.height, Size::LengthPercentage(v) if v.has_percent())
+                    || matches!(style.box_data.min_height,
                             LengthPercentageOrAuto::LengthPercentage(v) if v.has_percent()))
-            });
+        });
         let narrowed;
         let laid = if cell_width != laid.width {
             narrowed = self.lay_out_cell(laid.cell, cell_width, width);
@@ -2241,7 +2241,7 @@ impl BoxTree {
                 },
             ));
         }
-        let shift = match style.vertical_align {
+        let shift = match style.box_data.vertical_align {
             VerticalAlign::Top => 0.0,
             VerticalAlign::Middle => (height - laid.content_height) / 2.0,
             VerticalAlign::Bottom => height - laid.content_height,
@@ -2351,7 +2351,7 @@ impl BoxTree {
         let mut cells = Vec::new();
         for (r, row) in section.rows.iter().enumerate() {
             let row_style = self.boxes[row.index].style.clone();
-            let own = match row_style.height {
+            let own = match row_style.box_data.height {
                 Size::LengthPercentage(v) => v.px(),
                 _ => None,
             };
@@ -2368,7 +2368,7 @@ impl BoxTree {
                 let laid = self.lay_out_cell(cell, cell_width, width);
                 let needs = laid.content_height.max(laid.css_height);
                 let aligned = !matches!(
-                    self.boxes[cell.index].style.vertical_align,
+                    self.boxes[cell.index].style.box_data.vertical_align,
                     VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
                 );
                 // Below the baseline, its content: its `height` makes the
@@ -2484,8 +2484,8 @@ impl BoxTree {
         }
         let content_height = output.size.height;
         let inset_y = p.top + p.bottom + b.top + b.bottom;
-        let css_height = match style.height {
-            Size::LengthPercentage(v) => v.px().map_or(0.0, |px| match style.box_sizing {
+        let css_height = match style.box_data.height {
+            Size::LengthPercentage(v) => v.px().map_or(0.0, |px| match style.box_data.box_sizing {
                 BoxSizing::ContentBox => px + inset_y,
                 BoxSizing::BorderBox => px.max(inset_y),
             }),
@@ -2744,10 +2744,10 @@ impl CollapsedEdge {
 
 fn side_width(style: &ComputedStyle, side: EdgeSide) -> f32 {
     match side {
-        EdgeSide::Top => style.border_width.top,
-        EdgeSide::Right => style.border_width.right,
-        EdgeSide::Bottom => style.border_width.bottom,
-        EdgeSide::Left => style.border_width.left,
+        EdgeSide::Top => style.border.width.top,
+        EdgeSide::Right => style.border.width.right,
+        EdgeSide::Bottom => style.border.width.bottom,
+        EdgeSide::Left => style.border.width.left,
         EdgeSide::DoNotFill => 0.0,
     }
 }
@@ -2757,10 +2757,10 @@ fn side_width(style: &ComputedStyle, side: EdgeSide) -> f32 {
 /// `ComputedStyle::CollapsedBorderStyle`).
 fn side_style(style: &ComputedStyle, side: EdgeSide) -> BorderStyle {
     let s = match side {
-        EdgeSide::Top => style.border_style.top,
-        EdgeSide::Right => style.border_style.right,
-        EdgeSide::Bottom => style.border_style.bottom,
-        EdgeSide::Left => style.border_style.left,
+        EdgeSide::Top => style.border.style.top,
+        EdgeSide::Right => style.border.style.right,
+        EdgeSide::Bottom => style.border.style.bottom,
+        EdgeSide::Left => style.border.style.left,
         EdgeSide::DoNotFill => BorderStyle::None,
     };
     match s {
@@ -2999,7 +2999,7 @@ impl BoxTree {
             return;
         }
         b.collapsed_border = border;
-        b.taffy_style.border = border_rect(border.unwrap_or(b.style.border_width));
+        b.taffy_style.border = border_rect(border.unwrap_or(b.style.border.width));
         b.cache.clear();
     }
 
@@ -3147,7 +3147,7 @@ impl BoxTree {
             .into_iter()
             .map(|edge| {
                 let color = edge.style.as_deref().map_or(gfx::Color::TRANSPARENT, |s| {
-                    let c = &s.border_color;
+                    let c = &s.border.color;
                     s.resolve(match edge.side {
                         EdgeSide::Top => c.top,
                         EdgeSide::Right => c.right,

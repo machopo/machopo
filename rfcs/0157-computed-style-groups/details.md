@@ -64,7 +64,13 @@
 | Paint 常用純量（`background_color`/`opacity`/`text_decoration_line`） | 3 | 13 B | 35 | 保留頂層或隨 `EffectsData` 外移 |
 | 現有 5 個 `Arc` 群組（`font`/`rare_inherited`/`svg`/`rare`/`backgrounds`） | 5 | 40 B | 632 | 沿用（僅拆分 `svg` 非繼承 10 欄位） |
 
-合計 2A-a 僅需改動 **~430 處**（若把繼承表格／清單 25 處計入則 ~455 處），即可把本體由 **584 B → ~152–176 B（−72%）**，且同步讓 `layout::StyleDifference::between` 擺脫 584 B 整份 clone 與 904 B `RareNonInherited` 臨時配置。
+合計 2A-a 僅需改動 **~430 處**（若把繼承表格／清單 25 處計入則 ~455 處），即可把本體由 **584–592 B → 152 B（−74.3%）**，且同步讓 `layout::StyleDifference::between` 擺脫 592 B 整份 clone 與 904 B `RareNonInherited` 臨時配置。
+
+#### 第 2 段完成後實測大小（64-bit `repr(Rust)`）
+
+- **`ComputedStyle`**：**152 B**（原 592 B，縮小 74.3%；`StyleVariables` 由 24 B 縮為 **8 B**）
+- **繼承 `Arc` 群組（3）**：`FontDescription` **136 B**、`RareInherited` **184 B**（納入 4 個表格／清單欄位）、`SvgInherited` **112 B**
+- **非繼承 `Arc` 群組（9）**：`BoxData` **104 B**、`SurroundData` **144 B**、`BorderData` **40 B**（雙單例零配置）、`FlexData` **56 B**、`EffectsData` **64 B**（獨立於 `RareNonInherited` 保護動畫）、`Transitions` **80 B**、`Backgrounds` **128 B**、`SvgNonInherited` **112 B**、`RareNonInherited` **888 B**（移出 `transform_origin`/`transform_box`、納入 `outline_*`）
 
 ## Partial Hit 相依條件完整證明
 

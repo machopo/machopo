@@ -108,8 +108,14 @@ fn inherit_of_a_property_not_inherited_isnt_kept() {
         append(&mut page, "wide", "div", &[("class", "w"), ("id", "c")]),
         0
     );
-    assert_eq!(page.style("b").width, page.style("narrow").width);
-    assert_eq!(page.style("c").width, page.style("wide").width);
+    assert_eq!(
+        page.style("b").box_data.width,
+        page.style("narrow").box_data.width
+    );
+    assert_eq!(
+        page.style("c").box_data.width,
+        page.style("wide").box_data.width
+    );
 }
 
 /// The presentational hints are the element's, made for it: alike ones
@@ -127,7 +133,10 @@ fn presentational_hints_count_by_their_values() {
         0
     );
     assert_eq!(append(&mut page, "box", "img", &[("width", "20")]), 1);
-    assert_ne!(page.style("a").width, page.style("b").width);
+    assert_ne!(
+        page.style("a").box_data.width,
+        page.style("b").box_data.width
+    );
 }
 
 /// The viewport is part of what a cascade is looked for with: a `vw` is
@@ -143,13 +152,13 @@ fn another_viewport_cascades_again() {
         page.set_viewport(SizeF::new(width, 400.0), 1.0);
         page.recalc();
         assert_eq!(cache(&page).1, hits, "a cascade of another viewport");
-        assert_eq!(page.style("a").width, px(expected));
+        assert_eq!(page.style("a").box_data.width, px(expected));
     }
     assert_eq!(
         append(&mut page, "box", "div", &[("class", "v"), ("id", "b")]),
         1
     );
-    assert_eq!(page.style("b").width, px(50.0));
+    assert_eq!(page.style("b").box_data.width, px(50.0));
 }
 
 /// When the document's sheets change, the cache lets go of the old rules'
@@ -204,7 +213,7 @@ fn another_root_font_size_cascades_again() {
     page.with("root", |cx, root| cx.set_attribute(root, "class", "big"));
     page.recalc();
     assert_eq!(
-        page.style("p").width,
+        page.style("p").box_data.width,
         computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(40.0))
     );
 }

@@ -30,7 +30,7 @@ fn a_name_no_selector_asks_of_an_ancestor_styles_the_element_alone() {
     let child = page.style("s");
     page.with("d", |cx, d| cx.set_attribute(d, "class", "a"));
     page.recalc();
-    assert_eq!(page.style("d").width, px(10.0));
+    assert_eq!(page.style("d").box_data.width, px(10.0));
     assert!(
         Arc::ptr_eq(&child, &page.style("s")),
         "not inherited, not asked of"
@@ -92,8 +92,8 @@ fn children_that_came_restyle_those_matched_by_position() {
         "<!doctype html><style>p:first-child { width: 5px } p:nth-child(2) { width: 7px }</style>\
          <div id=d><p id=first>1</p><p id=second>2</p></div>",
     );
-    assert_eq!(page.style("first").width, px(5.0));
-    assert_eq!(page.style("second").width, px(7.0));
+    assert_eq!(page.style("first").box_data.width, px(5.0));
+    assert_eq!(page.style("second").box_data.width, px(7.0));
     // A new first child: the old one isn't any more.
     page.with("d", |cx, d| {
         let document = cx.document_of(d);
@@ -102,9 +102,13 @@ fn children_that_came_restyle_those_matched_by_position() {
         cx.insert(d, p, first);
     });
     page.recalc();
-    assert_eq!(page.style("first").width, px(7.0), "the next, flagged");
+    assert_eq!(
+        page.style("first").box_data.width,
+        px(7.0),
+        "the next, flagged"
+    );
     // Two siblings on, flagged by none: its parent's selector flags say.
-    assert_ne!(page.style("second").width, px(7.0));
+    assert_ne!(page.style("second").box_data.width, px(7.0));
 }
 
 #[test]
@@ -145,7 +149,7 @@ fn a_new_root_font_size_styles_everything() {
         cx.set_attribute(root, "style", "font-size: 20px");
     });
     page.recalc();
-    assert_eq!(page.style("p").width, px(20.0));
+    assert_eq!(page.style("p").box_data.width, px(20.0));
 }
 
 /// `:hover` and `:active` follow the document's chains: an element entering
@@ -166,11 +170,11 @@ fn hover_and_active_style_the_chain() {
     });
     page.recalc();
     assert_eq!(
-        page.style("d").width,
+        page.style("d").box_data.width,
         px(10.0),
         "an ancestor of the hover element"
     );
-    assert_eq!(page.style("p").width, px(20.0), ":active");
+    assert_eq!(page.style("p").box_data.width, px(20.0), ":active");
     assert!(
         Arc::ptr_eq(&child, &page.style("s")),
         "no selector asks `#d:hover` of an ancestor"
@@ -187,7 +191,11 @@ fn hover_and_active_style_the_chain() {
         "asked of an ancestor: its subtree"
     );
     assert_eq!(page.style("i").color, BLUE, "the next sibling");
-    assert_eq!(page.style("d").width, computed_style::Size::Auto, "left");
+    assert_eq!(
+        page.style("d").box_data.width,
+        computed_style::Size::Auto,
+        "left"
+    );
     page.with("t", |cx, t| {
         let document = cx.document_of(t);
         cx.set_hover_element(document, None);
@@ -196,7 +204,7 @@ fn hover_and_active_style_the_chain() {
     page.recalc();
     assert_ne!(page.style("t").color, RED);
     assert_ne!(page.style("i").color, BLUE);
-    assert_eq!(page.style("p").width, computed_style::Size::Auto);
+    assert_eq!(page.style("p").box_data.width, computed_style::Size::Auto);
 }
 
 /// `:focus`, `:focus-within` and `:focus-visible` follow the focused
@@ -223,8 +231,8 @@ fn focus_styles_its_chain() {
         cx.set_focused_element(document, Some(e), true);
     });
     page.recalc();
-    assert_eq!(page.style("e").width, px(10.0));
-    assert_eq!(page.style("e").height, px(5.0));
+    assert_eq!(page.style("e").box_data.width, px(10.0));
+    assert_eq!(page.style("e").box_data.height, px(5.0));
     assert_eq!(
         page.style("s").color,
         RED,
@@ -237,9 +245,9 @@ fn focus_styles_its_chain() {
         cx.set_focused_element(document, Some(e), false);
     });
     page.recalc();
-    assert_eq!(page.style("e").width, px(10.0));
+    assert_eq!(page.style("e").box_data.width, px(10.0));
     assert_eq!(
-        page.style("e").height,
+        page.style("e").box_data.height,
         computed_style::Size::Auto,
         "no :focus-visible"
     );
@@ -249,7 +257,7 @@ fn focus_styles_its_chain() {
         cx.set_page_focused(cx.window_of(document).expect("a window"), false);
     });
     page.recalc();
-    assert_eq!(page.style("e").width, computed_style::Size::Auto);
+    assert_eq!(page.style("e").box_data.width, computed_style::Size::Auto);
     assert_ne!(page.style("s").color, RED);
 }
 
@@ -264,20 +272,28 @@ fn defined_follows_the_custom_element_state() {
          x-a:defined span { color: red }</style>\
          <div id=d>d</div><x-a id=x><span id=s>s</span></x-a><x-a id=f>f</x-a>",
     );
-    assert_eq!(page.style("d").width, px(10.0));
-    assert_eq!(page.style("x").width, px(5.0), "undefined");
+    assert_eq!(page.style("d").box_data.width, px(10.0));
+    assert_eq!(page.style("x").box_data.width, px(5.0), "undefined");
     assert_ne!(page.style("s").color, RED);
     page.with("x", |cx, x| cx.set_custom_element_state(x, State::Failed));
     page.recalc();
-    assert_eq!(page.style("x").width, px(5.0), "failed: still not defined");
+    assert_eq!(
+        page.style("x").box_data.width,
+        px(5.0),
+        "failed: still not defined"
+    );
     page.with("x", |cx, x| cx.set_custom_element_state(x, State::Custom));
     page.with("f", |cx, f| {
         cx.set_custom_element_state(f, State::Precustomized)
     });
     page.recalc();
-    assert_eq!(page.style("x").width, px(10.0), "custom");
+    assert_eq!(page.style("x").box_data.width, px(10.0), "custom");
     assert_eq!(page.style("s").color, RED, "asked of an ancestor");
-    assert_eq!(page.style("f").width, px(5.0), "precustomized: not defined");
+    assert_eq!(
+        page.style("f").box_data.width,
+        px(5.0),
+        "precustomized: not defined"
+    );
 }
 
 /// `:defined` asked only of an ancestor (no rule's own element): its change
@@ -399,7 +415,7 @@ mod descendant_sets {
     fn a_subjects_feature_finds_what_to_style() {
         let mut page = tree(".x i { width: 1px }");
         assert_eq!(set_class(&mut page, "a", "x"), ["a", "d"]);
-        assert_eq!(page.style("d").width, px(1.0));
+        assert_eq!(page.style("d").box_data.width, px(1.0));
         // A name no rule uses: the DOM doesn't note it.
         assert!(set_class(&mut page, "a", "x z").is_empty());
     }
@@ -409,7 +425,7 @@ mod descendant_sets {
     fn a_subject_list_styles_each_of_its_subjects() {
         let mut page = tree(".x :is(span, em) { width: 1px }");
         assert_eq!(set_class(&mut page, "a", "x"), ["a", "c", "e"]);
-        assert_eq!(page.style("e").width, px(1.0));
+        assert_eq!(page.style("e").box_data.width, px(1.0));
     }
 
     /// An id, an attribute, and an id or class the subject has.
@@ -421,7 +437,7 @@ mod descendant_sets {
         );
         assert_eq!(set_attribute(&mut page, "a", "data-x", ""), ["a", "d"]);
         assert_eq!(set_attribute(&mut page, "a", "id", "on"), ["b", "on"]);
-        assert_eq!(page.style("b").width, px(1.0));
+        assert_eq!(page.style("b").box_data.width, px(1.0));
     }
 
     /// A link's `href` a rule uses of an ancestor (`a:any-link span`).
@@ -434,7 +450,7 @@ mod descendant_sets {
              a:any-link span { width: 1px }</style><a id=a><span id=s></span><i id=i></i></a>",
         );
         assert_eq!(set_attribute(&mut page, "a", "href", "x"), ["a", "s"]);
-        assert_eq!(page.style("s").width, px(1.0));
+        assert_eq!(page.style("s").box_data.width, px(1.0));
     }
 
     /// The walk goes down for a set, not for the debug build's check alone.
@@ -443,7 +459,7 @@ mod descendant_sets {
         let mut page = tree(".x i { width: 1px }");
         page.engine.set_verify_for_testing(false);
         assert_eq!(set_class(&mut page, "a", "x"), ["a", "d"]);
-        assert_eq!(page.style("d").width, px(1.0));
+        assert_eq!(page.style("d").box_data.width, px(1.0));
     }
 
     /// A state rules use of an ancestor (`:hover`): what below it they
@@ -457,7 +473,7 @@ mod descendant_sets {
         });
         assert!(restyled.contains(&"d".to_owned()), "{restyled:?}");
         assert!(!restyled.contains(&"c".to_owned()), "{restyled:?}");
-        assert_eq!(page.style("d").width, px(1.0));
+        assert_eq!(page.style("d").box_data.width, px(1.0));
     }
 
     /// `lang` and `dir`: what matches below depends on them whatever the
@@ -469,7 +485,7 @@ mod descendant_sets {
             set_attribute(&mut page, "a", "lang", "fr"),
             ["a", "b", "c", "d", "e"]
         );
-        assert_eq!(page.style("c").width, px(1.0));
+        assert_eq!(page.style("c").box_data.width, px(1.0));
     }
 
     /// A shadow tree's rules that use their host's class (`:host(.x) .b`):
@@ -486,7 +502,7 @@ mod descendant_sets {
             )],
         );
         assert_eq!(change_class(&mut page, "host", "x"), ["host", "sa"]);
-        assert_eq!(page.styles()["sa"].width, px(1.0));
+        assert_eq!(page.styles()["sa"].box_data.width, px(1.0));
         // A subject with no feature: each element of its shadow tree, and
         // what is assigned to its slot as it inherits from it (a slot is
         // `display: contents`).
@@ -510,7 +526,7 @@ mod descendant_sets {
         let restyled = change_class(&mut page, "slot", "x");
         assert!(restyled.contains(&"light".to_owned()), "{restyled:?}");
         assert!(!restyled.contains(&"sp".to_owned()), "{restyled:?}");
-        assert_eq!(page.styles()["light"].width, px(1.0));
+        assert_eq!(page.styles()["light"].box_data.width, px(1.0));
     }
 }
 
@@ -534,7 +550,7 @@ mod sibling_sets {
         drop(page);
         let mut page = list(".x + p + p { width: 1px }");
         assert_eq!(set_class(&mut page, "a", "x"), ["a", "b", "c"]);
-        assert_eq!(page.style("c").width, px(1.0));
+        assert_eq!(page.style("c").box_data.width, px(1.0));
     }
 
     /// The changed element's subtree stays: no rule uses its class of
@@ -601,10 +617,10 @@ mod sibling_sets {
         drop(page);
         let mut page = list("p:nth-last-child(1 of .x) { width: 1px }");
         change_class(&mut page, "b", "x");
-        assert_eq!(page.style("b").width, px(1.0));
+        assert_eq!(page.style("b").box_data.width, px(1.0));
         change_class(&mut page, "c", "x");
-        assert_eq!(page.style("b").width, computed_style::Size::Auto);
-        assert_eq!(page.style("c").width, px(1.0));
+        assert_eq!(page.style("b").box_data.width, computed_style::Size::Auto);
+        assert_eq!(page.style("c").box_data.width, px(1.0));
     }
 
     /// Left of a descendant combinator, it is an ancestor's.
@@ -613,7 +629,7 @@ mod sibling_sets {
         let mut page = list(".x p ~ div { width: 1px }");
         let restyled = set_class(&mut page, "list", "x");
         assert!(restyled.contains(&"d".to_owned()), "{restyled:?}");
-        assert_eq!(page.style("d").width, px(1.0));
+        assert_eq!(page.style("d").box_data.width, px(1.0));
     }
 
     /// An element's children changed, so may its `:empty`: what follows it
@@ -634,9 +650,9 @@ mod sibling_sets {
             "<!DOCTYPE html><style>:empty + p { width: 1px }</style>\
              <div><p id=a></p><p id=b></p><p id=c></p></div>",
         );
-        assert_eq!(page.style("b").width, px(1.0));
+        assert_eq!(page.style("b").box_data.width, px(1.0));
         assert_eq!(append_text(&mut page, "a"), ["a", "b"]);
-        assert_eq!(page.style("b").width, computed_style::Size::Auto);
+        assert_eq!(page.style("b").box_data.width, computed_style::Size::Auto);
         drop(page);
         // Nested in a list.
         let mut page = Page::new(
@@ -707,7 +723,7 @@ mod sibling_sets {
             cx.set_attribute(x, "class", "x");
             cx.insert(list, x, cx.first_child(list));
         });
-        assert_eq!(page.style("c").width, px(1.0));
+        assert_eq!(page.style("c").box_data.width, px(1.0));
         drop(page);
         let mut page = Page::new(
             "<!DOCTYPE html><style>.x ~ .c { width: 1px }</style>\
@@ -719,7 +735,7 @@ mod sibling_sets {
             cx.set_attribute(x, "class", "x");
             cx.insert(list, x, cx.first_child(list));
         });
-        assert_eq!(page.style("c").width, px(1.0));
+        assert_eq!(page.style("c").box_data.width, px(1.0));
     }
 
     /// A change of position (an element in) reaches as far as a run of
@@ -736,22 +752,22 @@ mod sibling_sets {
             cx.set_attribute(first, "class", "x");
             cx.insert(list, first, cx.first_child(list));
         });
-        assert_eq!(page.style("b").width, computed_style::Size::Auto);
-        assert_eq!(page.style("a").width, computed_style::Size::Auto);
+        assert_eq!(page.style("b").box_data.width, computed_style::Size::Auto);
+        assert_eq!(page.style("a").box_data.width, computed_style::Size::Auto);
         drop(page);
         // `.x`, `a`, `b`: `.c` is two after `.x` no longer.
         let mut page = Page::new(
             "<!DOCTYPE html><style>.x + * + .c { width: 1px }</style>\
              <div id=list><p id=a class=x></p><p id=c class=c></p></div>",
         );
-        assert_eq!(page.style("c").width, computed_style::Size::Auto);
+        assert_eq!(page.style("c").box_data.width, computed_style::Size::Auto);
         restyled(&mut page, |cx, document| {
             let list = crate::by_id(cx, document, "list").unwrap();
             let middle = cx.create_element(document, dom::QualName::html("p"));
             let c = crate::by_id(cx, document, "c").unwrap();
             cx.insert(list, middle, Some(c));
         });
-        assert_eq!(page.style("c").width, px(1.0));
+        assert_eq!(page.style("c").box_data.width, px(1.0));
         // Taken out again: two after no longer.
         restyled(&mut page, |cx, document| {
             let list = crate::by_id(cx, document, "list").unwrap();
@@ -760,7 +776,7 @@ mod sibling_sets {
             cx.insert(list, first, Some(a));
             cx.remove(a);
         });
-        assert_eq!(page.style("c").width, computed_style::Size::Auto);
+        assert_eq!(page.style("c").box_data.width, computed_style::Size::Auto);
     }
 
     /// A dropdown's toggle: what follows it that the rules look for, the
@@ -930,7 +946,7 @@ mod sheet_changes {
             add_sheet(&mut page, "big", ".Big { width: 9px }"),
             ["big", "e"]
         );
-        assert_eq!(page.style("e").width, px(9.0));
+        assert_eq!(page.style("e").box_data.width, px(9.0));
         // What it passes on goes down to the children.
         assert_eq!(
             add_sheet(&mut page, "s1", ".a { color: red }"),
@@ -959,7 +975,7 @@ mod sheet_changes {
             add_sheet(&mut page, "s6", ".a > * { height: 4px }"),
             ["a", "a1", "a2", "s6"]
         );
-        assert_eq!(page.style("a1").height, px(4.0));
+        assert_eq!(page.style("a1").box_data.height, px(4.0));
         drop(page);
         // Or a sibling's later siblings: one for `+`, every one for `~`,
         // below them for a descendant right of it (each on a page of its
@@ -972,7 +988,7 @@ mod sheet_changes {
         ] {
             let mut page = Page::new(HTML);
             assert_eq!(add_sheet(&mut page, "s", css), expected, "{css}");
-            assert_eq!(page.style(expected[0]).height, px(5.0), "{css}");
+            assert_eq!(page.style(expected[0]).box_data.height, px(5.0), "{css}");
         }
     }
 
@@ -989,7 +1005,7 @@ mod sheet_changes {
             add_sheet(&mut page, "s1", "@media all { #a { width: 1px } }"),
             ["a", "s1"]
         );
-        assert_eq!(page.style("a").width, px(1.0));
+        assert_eq!(page.style("a").box_data.width, px(1.0));
         assert_eq!(
             add_sheet(
                 &mut page,
@@ -1046,7 +1062,7 @@ mod sheet_changes {
             moved.contains(&"two".to_owned()),
             "another order: {moved:?}"
         );
-        assert_eq!(page.style("one").width, px(1.0));
+        assert_eq!(page.style("one").box_data.width, px(1.0));
     }
 
     /// A sheet that goes styles what its rules matched; one with `:has()`,
@@ -1058,7 +1074,7 @@ mod sheet_changes {
              <body><p id=one class=a></p><div id=two></div>",
         );
         assert_eq!(remove(&mut page, "s"), ["one"]);
-        assert_eq!(page.style("one").width, computed_style::Size::Auto);
+        assert_eq!(page.style("one").box_data.width, computed_style::Size::Auto);
         drop(page);
         let mut page = Page::new(
             "<!DOCTYPE html><html id=root><style id=s>p:has(i) { width: 1px }</style>\
@@ -1085,8 +1101,8 @@ mod sheet_changes {
             cx.set_text_content(style, ".b { width: 2px }");
         });
         assert_eq!(edited, ["one", "two"]);
-        assert_eq!(page.style("one").width, computed_style::Size::Auto);
-        assert_eq!(page.style("two").width, px(2.0));
+        assert_eq!(page.style("one").box_data.width, computed_style::Size::Auto);
+        assert_eq!(page.style("two").box_data.width, px(2.0));
         // The same sheet; and no rule uses `title`.
         assert!(set_attribute(&mut page, "s", "title", "").is_empty());
     }
@@ -1099,16 +1115,16 @@ mod sheet_changes {
             "<!DOCTYPE html><html id=root><style id=s>.a { width: 1px } @media (min-width: 100px) { .b { width: 2px } }</style>\
              <body id=body><p id=one class=a></p><p id=two class=b></p>",
         );
-        assert_eq!(page.style("one").width, px(1.0));
+        assert_eq!(page.style("one").box_data.width, px(1.0));
         // (Not the `<style>`: no rule uses `media`.)
         assert_eq!(set_attribute(&mut page, "s", "media", "print"), ["one"]);
-        assert_eq!(page.style("one").width, computed_style::Size::Auto);
+        assert_eq!(page.style("one").box_data.width, computed_style::Size::Auto);
         assert_eq!(set_attribute(&mut page, "s", "media", "all"), ["one"]);
         page.engine.set_viewport(gfx::SizeF::new(200.0, 100.0), 1.0);
         let resized = restyled(&mut page, |_, _| {});
         // The `<head>` too (`""`).
         assert_eq!(resized, ["", "body", "one", "root", "s", "two"]);
-        assert_eq!(page.style("two").width, px(2.0));
+        assert_eq!(page.style("two").box_data.width, px(2.0));
     }
 
     /// A `<link>`'s sheet that came: what its rules match.
@@ -1119,7 +1135,7 @@ mod sheet_changes {
         );
         crate::give_link_sheet(&mut page, "l", ".a { width: 1px }");
         assert_eq!(restyled(&mut page, |_, _| {}), ["one"]);
-        assert_eq!(page.style("one").width, px(1.0));
+        assert_eq!(page.style("one").box_data.width, px(1.0));
     }
 }
 
@@ -1164,7 +1180,7 @@ mod noted_names {
             cx.append_child(head, style).unwrap();
         });
         assert_eq!(set_class(&mut page, "p", "m"), ["p"]);
-        assert_eq!(page.style("p").width, px(1.0));
+        assert_eq!(page.style("p").box_data.width, px(1.0));
     }
 
     /// `css`'s page, styled, then the DOM given no names (as if style
@@ -1203,7 +1219,7 @@ mod noted_names {
             "<!doctype html><style>details:open { width: 5px }</style><details id=d><summary>s</summary></details>",
         );
         assert_eq!(set_attribute(&mut page, "d", "open", ""), ["d"]);
-        assert_eq!(page.style("d").width, px(5.0));
+        assert_eq!(page.style("d").box_data.width, px(5.0));
     }
 }
 
@@ -1465,9 +1481,12 @@ fn a_tables_attribute_styles_its_cells_again() {
         assert_eq!(restyled, ["table", "tbody", "td", "tr"], "{value}");
     }
     let td = &page.styles()["td"];
-    assert_eq!(td.padding.top, computed_style::LengthPercentage::Px(7.0));
-    assert_eq!(td.border_width.left, 1.0);
-    assert_eq!(td.border_style.left, computed_style::BorderStyle::Solid);
+    assert_eq!(
+        td.surround.padding.top,
+        computed_style::LengthPercentage::Px(7.0)
+    );
+    assert_eq!(td.border.width.left, 1.0);
+    assert_eq!(td.border.style.left, computed_style::BorderStyle::Solid);
 }
 
 /// A table's `bordercolor` is its cells' border color: changing it styles
@@ -1482,7 +1501,7 @@ fn a_tables_bordercolor_styles_its_cells_again() {
     let restyled = change_attribute(&mut page, "table", "bordercolor", "blue");
     assert!(restyled.contains(&"td".to_owned()), "{restyled:?}");
     assert_eq!(
-        page.styles()["td"].border_color.top,
+        page.styles()["td"].border.color.top,
         computed_style::StyleColor::Rgba(gfx::Color::rgb(0, 0, 255))
     );
 }
@@ -1641,7 +1660,7 @@ fn other_adopted_contents_style_what_their_rules_match() {
         adopt(&mut page, &mut made, std::slice::from_ref(&a)),
         ["one"]
     );
-    assert_eq!(page.styles()["one"].width, px(1.0));
+    assert_eq!(page.styles()["one"].box_data.width, px(1.0));
     assert_eq!(
         adopt(&mut page, &mut made, std::slice::from_ref(&a)),
         Vec::<String>::new()
@@ -1650,23 +1669,26 @@ fn other_adopted_contents_style_what_their_rules_match() {
         adopt(&mut page, &mut made, &[a.clone(), b.clone()]),
         ["one"]
     );
-    assert_eq!(page.styles()["one"].width, px(2.0));
+    assert_eq!(page.styles()["one"].box_data.width, px(2.0));
     assert_eq!(
         adopt(&mut page, &mut made, &[b.clone(), a.clone()]),
         everything
     );
-    assert_eq!(page.styles()["one"].width, px(1.0));
+    assert_eq!(page.styles()["one"].box_data.width, px(1.0));
     // An edit makes new contents, with the rules it kept: only the rule
     // it added is new.
     let edited = Arc::new(a.insert_rule("div { width: 3px }", 1).unwrap());
     assert_eq!(adopt(&mut page, &mut made, &[b.clone(), edited]), ["two"]);
-    assert_eq!(page.styles()["two"].width, px(3.0));
+    assert_eq!(page.styles()["two"].box_data.width, px(3.0));
     assert_eq!(
         adopt(&mut page, &mut made, &[b, crate::sheet("p { width: 1px }")]),
         everything
     );
     assert_eq!(adopt(&mut page, &mut made, &[]), ["one"]);
-    assert_eq!(page.styles()["one"].width, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["one"].box_data.width,
+        computed_style::Size::Auto
+    );
 }
 
 /// What an adopted sheet's selectors depend on counts as a `<style>`'s
@@ -1681,7 +1703,7 @@ fn an_adopted_sheets_selectors_count_for_invalidation() {
     );
     let restyled = change_class(&mut page, "a", "x");
     assert!(restyled.contains(&"b".to_string()), "{restyled:?}");
-    assert_eq!(page.styles()["b"].width, px(1.0));
+    assert_eq!(page.styles()["b"].box_data.width, px(1.0));
 }
 
 /// `rem` is the root's font size: when it changes, every element may change.
@@ -1691,7 +1713,7 @@ fn another_root_font_size_styles_everything_again() {
     let mut page = Page::new(html);
     let restyled = change_attribute(&mut page, "root", "style", "font-size: 10px");
     assert_eq!(restyled, ["one", "root", "two"]);
-    assert_eq!(page.styles()["one"].width, px(20.0));
+    assert_eq!(page.styles()["one"].box_data.width, px(20.0));
 }
 
 /// Each kind of selector that looks at siblings or the shape of the tree,
@@ -1802,7 +1824,7 @@ fn a_flex_items_z_index_follows_its_parent() {
     for (style, want) in [("display: flex", Some(1)), ("", None)] {
         change_attribute(&mut page, "d", "style", style);
         assert_eq!(
-            page.styles()["p"].effective_z_index,
+            page.styles()["p"].box_data.effective_z_index,
             want,
             "style={style:?}"
         );
@@ -1933,12 +1955,12 @@ fn the_focus_pseudo_classes_match() {
     let styles = page.styles();
     let (a, b) = (&styles["a"], &styles["b"]);
     // `:focus`'s, not the later `:focus-visible`'s: not shown.
-    assert_eq!(b.width, px(1.0));
-    assert_eq!(b.height, px(2.0));
-    assert_eq!(a.height, px(2.0));
-    assert_ne!(a.width, px(1.0));
+    assert_eq!(b.box_data.width, px(1.0));
+    assert_eq!(b.box_data.height, px(2.0));
+    assert_eq!(a.box_data.height, px(2.0));
+    assert_ne!(a.box_data.width, px(1.0));
     page.change(|cx, document| focus(cx, document, Some(at(cx, document, "b")), true, true));
-    assert_eq!(page.styles()["b"].width, px(3.0), "shown");
+    assert_eq!(page.styles()["b"].box_data.width, px(3.0), "shown");
 }
 
 /// `:hover` and `:active` match the hover and active elements and their
@@ -1959,14 +1981,14 @@ fn hover_and_active_match_and_style_only_what_rules_use() {
     });
     assert_eq!(restyled, ["a", "b"]);
     let styles = page.styles();
-    assert_eq!(styles["a"].width, px(1.0));
-    assert_eq!(styles["b"].width, px(1.0));
-    assert_ne!(styles["c"].width, px(1.0));
+    assert_eq!(styles["a"].box_data.width, px(1.0));
+    assert_eq!(styles["b"].box_data.width, px(1.0));
+    assert_ne!(styles["c"].box_data.width, px(1.0));
     page.change(|cx, document| cx.set_active_element(document, Some(at(cx, document, "b1"))));
-    assert_eq!(page.styles()["b1"].height, px(2.0));
-    assert_ne!(page.styles()["c"].height, px(2.0));
+    assert_eq!(page.styles()["b1"].box_data.height, px(2.0));
+    assert_ne!(page.styles()["c"].box_data.height, px(2.0));
     page.change(|cx, document| cx.set_hover_element(document, None));
-    assert_ne!(page.styles()["a"].width, px(1.0));
+    assert_ne!(page.styles()["a"].box_data.width, px(1.0));
 
     drop(page);
     // No rule uses `:hover` (the UA stylesheet's `:link:active` uses
@@ -2003,28 +2025,32 @@ fn the_form_states_match_and_style_only_what_rules_use() {
     });
     assert_eq!(restyled, ["a", "b"]);
     let styles = page.styles();
-    assert_eq!(styles["a"].width, px(1.0));
-    assert_ne!(styles["a"].height, px(2.0));
-    assert_eq!(styles["a"].flex_grow, 4.0);
-    assert_ne!(styles["b"].width, px(1.0));
-    assert_eq!(styles["b"].height, px(2.0), "not read-write is read-only");
-    assert_eq!(styles["b"].order, 3);
-    assert_ne!(styles["e1"].width, px(1.0));
+    assert_eq!(styles["a"].box_data.width, px(1.0));
+    assert_ne!(styles["a"].box_data.height, px(2.0));
+    assert_eq!(styles["a"].flex.flex_grow, 4.0);
+    assert_ne!(styles["b"].box_data.width, px(1.0));
+    assert_eq!(
+        styles["b"].box_data.height,
+        px(2.0),
+        "not read-write is read-only"
+    );
+    assert_eq!(styles["b"].flex.order, 3);
+    assert_ne!(styles["e1"].box_data.width, px(1.0));
     let restyled = change_attribute(&mut page, "e", "contenteditable", "");
     assert_eq!(restyled, ["e", "e1"]);
-    assert_eq!(page.styles()["e1"].width, px(1.0), "editable");
+    assert_eq!(page.styles()["e1"].box_data.width, px(1.0), "editable");
 
     drop(page);
     // `:read-only` alone depends on whether it is read-write too.
     let mut page = Page::new(
         "<!DOCTYPE html><style>input:read-only { height: 2px }</style><input id=a readonly>",
     );
-    assert_eq!(page.styles()["a"].height, px(2.0));
+    assert_eq!(page.styles()["a"].box_data.height, px(2.0));
     let restyled = page.change_at("a", |cx, a| {
         cx.remove_attribute(a, "readonly");
     });
     assert_eq!(restyled, ["a"]);
-    assert_ne!(page.styles()["a"].height, px(2.0));
+    assert_ne!(page.styles()["a"].box_data.height, px(2.0));
 
     drop(page);
     // No rule uses them: nothing is styled again.
@@ -2047,13 +2073,13 @@ fn target_matches_the_target_element() {
         cx.set_target_element(document, Some(at(cx, document, "a")));
     });
     assert_eq!(restyled, ["a"]);
-    assert_eq!(page.styles()["a"].width, px(1.0));
-    assert_ne!(page.styles()["a1"].width, px(1.0));
+    assert_eq!(page.styles()["a"].box_data.width, px(1.0));
+    assert_ne!(page.styles()["a1"].box_data.width, px(1.0));
     let restyled = page.change(|cx, document| {
         cx.set_target_element(document, Some(at(cx, document, "b")));
     });
     assert_eq!(restyled, ["a", "b"]);
-    assert_eq!(page.styles()["b"].width, px(1.0));
+    assert_eq!(page.styles()["b"].box_data.width, px(1.0));
 
     let target = style::SelectorQuery::parse(":target").unwrap();
     let b = page.root("b");
@@ -2105,26 +2131,29 @@ fn lang_matches_the_language() {
          <div id=g></div>"#,
     );
     let styles = page.styles();
-    assert_eq!(styles["a"].width, px(1.0));
-    assert_eq!(styles["a1"].width, px(1.0), "inherited");
-    assert_eq!(styles["b"].height, px(2.0), "a wildcard");
-    assert_eq!(styles["b"].flex_grow, 4.0, "skipping Latn");
-    assert_eq!(styles["b"].flex_shrink, 5.0, "a later wildcard");
-    assert_eq!(styles["a"].z_index, Some(6), "any language");
-    assert_eq!(styles["c"].order, 3, "one of the list");
+    assert_eq!(styles["a"].box_data.width, px(1.0));
+    assert_eq!(styles["a1"].box_data.width, px(1.0), "inherited");
+    assert_eq!(styles["b"].box_data.height, px(2.0), "a wildcard");
+    assert_eq!(styles["b"].flex.flex_grow, 4.0, "skipping Latn");
+    assert_eq!(styles["b"].flex.flex_shrink, 5.0, "a later wildcard");
+    assert_eq!(styles["a"].box_data.z_index, Some(6), "any language");
+    assert_eq!(styles["c"].flex.order, 3, "one of the list");
     assert_eq!(styles["d"].opacity, 1.0, "not past a singleton");
-    assert_ne!(styles["e"].width, px(1.0), "not a well-formed tag");
+    assert_ne!(styles["e"].box_data.width, px(1.0), "not a well-formed tag");
     for id in ["f", "g"] {
-        assert_ne!(styles[id].width, px(1.0), "#{id}: unknown");
-        assert_ne!(styles[id].order, 3, "#{id}: unknown");
-        assert_eq!(styles[id].z_index, None, "#{id}: unknown, even for *");
+        assert_ne!(styles[id].box_data.width, px(1.0), "#{id}: unknown");
+        assert_ne!(styles[id].flex.order, 3, "#{id}: unknown");
+        assert_eq!(
+            styles[id].box_data.z_index, None,
+            "#{id}: unknown, even for *"
+        );
     }
     // The document's content language (its response's, or a `<meta>`'s):
     // everything styled again, what has no `lang` around of it.
     let restyled = page.change(|cx, document| cx.set_content_language(document, Some("fr")));
     assert_eq!(restyled.len(), styles.len(), "everything: {restyled:?}");
-    assert_eq!(page.styles()["g"].order, 3, "the content language");
-    assert_ne!(page.styles()["a"].order, 3);
+    assert_eq!(page.styles()["g"].flex.order, 3, "the content language");
+    assert_ne!(page.styles()["a"].flex.order, 3);
 }
 
 /// A shadow tree's element with no `lang` of its own is of its host's
@@ -2138,7 +2167,7 @@ fn a_shadow_trees_elements_are_of_their_hosts_language() {
             "<style>:lang(fr) { order: 3 }</style><span id=in></span>",
         )],
     );
-    assert_eq!(page.style("in").order, 3);
+    assert_eq!(page.style("in").flex.order, 3);
 }
 
 const COMPONENT: &str = "<!DOCTYPE html><div id=doc></div>
@@ -2287,7 +2316,7 @@ fn a_loaded_links_sheet_follows_its_attributes() {
         Page::new("<!DOCTYPE html><link rel=stylesheet href=a.css id=link><div id=d></div>");
     crate::give_link_sheet(&mut page, "link", "#d { width: 5px }");
     page.recalc();
-    let width = |page: &mut Page| page.styles()["d"].width;
+    let width = |page: &mut Page| page.styles()["d"].box_data.width;
     assert_eq!(width(&mut page), px(5.0));
     for (name, value) in [("disabled", ""), ("rel", "alternate stylesheet")] {
         change_attribute(&mut page, "link", name, value);
@@ -2317,7 +2346,7 @@ fn structural_selectors_in_a_shadow_tree() {
              <ul id=list><li id=one></li></ul><p id=last></p>",
         )],
     );
-    assert_eq!(page.style("list").height, px(4.0));
+    assert_eq!(page.style("list").box_data.height, px(4.0));
     let restyled = page.change(|cx, document| {
         let list = at(cx, document, "list");
         let li = element(cx, document, "li", None);
@@ -2330,7 +2359,10 @@ fn structural_selectors_in_a_shadow_tree() {
         cx.insert(root, p, cx.first_child(root));
     });
     assert!(restyled.contains(&"list".to_owned()), "{restyled:?}");
-    assert_eq!(page.style("list").height, computed_style::Size::Auto);
+    assert_eq!(
+        page.style("list").box_data.height,
+        computed_style::Size::Auto
+    );
 }
 
 /// The host's attributes change what its `:host()` rules match, and what
@@ -2352,7 +2384,7 @@ fn host_rules_follow_the_host() {
     // Into the slot whose `::slotted()` rule it matches.
     let restyled = change_attribute(&mut page, "light", "slot", "a");
     assert_eq!(restyled, ["light"]);
-    assert_eq!(page.styles()["light"].width, px(5.0));
+    assert_eq!(page.styles()["light"].box_data.width, px(5.0));
 }
 
 /// A state that a shadow tree's `:host()` or `::slotted()` rules use
@@ -2495,7 +2527,7 @@ mod for_children {
         );
         let restyled = change_class(&mut page, "r", "big");
         assert!(restyled.contains(&"c".to_owned()), "{restyled:?}");
-        assert_eq!(page.styles()["c"].width, px(40.0));
+        assert_eq!(page.styles()["c"].box_data.width, px(40.0));
     }
 
     /// An attribute rules use of an ancestor: what below it they match
@@ -2541,10 +2573,10 @@ mod for_children {
         };
         let restyled = set(&mut page, "x");
         assert!(restyled.contains(&"c".to_owned()), "{restyled:?}");
-        assert_eq!(page.styles()["c"].width, px(1.0));
+        assert_eq!(page.styles()["c"].box_data.width, px(1.0));
         let restyled = set(&mut page, "z");
         assert!(restyled.contains(&"c".to_owned()), "{restyled:?}: x went");
-        assert_ne!(page.styles()["c"].width, px(1.0));
+        assert_ne!(page.styles()["c"].box_data.width, px(1.0));
     }
 
     #[test]
@@ -2579,7 +2611,7 @@ mod for_children {
             cx.set_hover_element(document, Some(at(cx, document, "b")));
         });
         assert_eq!(restyled, ["a", "b", "c"]);
-        assert_eq!(page.styles()["c"].width, px(1.0));
+        assert_eq!(page.styles()["c"].box_data.width, px(1.0));
     }
 }
 
@@ -2601,8 +2633,8 @@ fn the_bloom_filter_follows_what_is_styled_again() {
     });
     assert_eq!(restyled, ["deep", "far"]);
     let styles = page.styles();
-    assert_eq!(styles["deep"].width, px(5.0));
-    assert_eq!(styles["far"].height, px(6.0));
+    assert_eq!(styles["deep"].box_data.width, px(5.0));
+    assert_eq!(styles["far"].box_data.height, px(6.0));
 }
 
 /// Another document base URL (`pushState`, a `<base>`) styles nothing
@@ -2742,7 +2774,10 @@ mod siblings {
              <div id=list> <p id=a></p> <p id=b></p> </div>",
         );
         assert_eq!(insert_before(&mut page, None), ["a", "b", "new"]);
-        assert_eq!(page.styles()["b"].width, computed_style::Size::Auto);
+        assert_eq!(
+            page.styles()["b"].box_data.width,
+            computed_style::Size::Auto
+        );
     }
 
     /// A position its pseudo-element's rule takes: flagged as that rule is
@@ -3000,7 +3035,7 @@ fn host_and_slotted_rules_style_the_host_and_what_is_assigned() {
         ),
         ["light", "sl"]
     );
-    assert_eq!(page.styles()["light"].height, px(2.0));
+    assert_eq!(page.styles()["light"].box_data.height, px(2.0));
 }
 
 /// A constructed sheet edited through CSSOM (`insertRule`, `deleteRule`)
@@ -3031,8 +3066,11 @@ fn an_edited_sheet_styles_what_its_edit_may_match() {
         cx.replace_style_sheet_contents(sheet.get(cx.gc), deleted.clone());
     });
     assert_eq!(restyled, ["p", "sp"]);
-    assert_eq!(page.styles()["sp"].width, computed_style::Size::Auto);
-    assert_eq!(page.styles()["sd"].width, px(2.0));
+    assert_eq!(
+        page.styles()["sp"].box_data.width,
+        computed_style::Size::Auto
+    );
+    assert_eq!(page.styles()["sd"].box_data.width, px(2.0));
 }
 
 /// A shadow tree's sheets kept in another order: each of its elements is
@@ -3052,7 +3090,7 @@ fn a_shadow_trees_sheets_in_another_order_style_all_of_it() {
         cx.insert(root, at(cx, document, "x2"), Some(at(cx, document, "x1")));
     });
     assert_eq!(restyled, ["host", "sd", "sp", "x1", "x2"]);
-    assert_eq!(page.styles()["sp"].width, px(1.0));
+    assert_eq!(page.styles()["sp"].box_data.width, px(1.0));
 }
 
 /// A `<style>` whose sheet is disabled (`HTMLStyleElement.disabled`) isn't
@@ -3073,10 +3111,13 @@ fn a_disabled_style_elements_sheet_isnt_applied() {
         })
     };
     assert_eq!(disabled(&mut page, true), ["one"]);
-    assert_eq!(page.styles()["one"].width, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["one"].box_data.width,
+        computed_style::Size::Auto
+    );
     assert_eq!(disabled(&mut page, true), Vec::<String>::new());
     assert_eq!(disabled(&mut page, false), ["one"]);
-    assert_eq!(page.styles()["one"].width, px(1.0));
+    assert_eq!(page.styles()["one"].box_data.width, px(1.0));
     // Its text: a new sheet.
     disabled(&mut page, true);
     let restyled = page.change_at("s", |cx, style| {
@@ -3085,7 +3126,7 @@ fn a_disabled_style_elements_sheet_isnt_applied() {
     });
     assert_eq!(restyled, ["one", "two"]);
     assert!(!is_disabled(&mut page));
-    assert_eq!(page.styles()["two"].width, px(2.0));
+    assert_eq!(page.styles()["two"].box_data.width, px(2.0));
     // Taken out and put back: a new sheet.
     disabled(&mut page, true);
     page.change_at("s", |cx, style| {
@@ -3094,7 +3135,7 @@ fn a_disabled_style_elements_sheet_isnt_applied() {
         cx.append_child(body, style).unwrap();
     });
     assert!(!is_disabled(&mut page));
-    assert_eq!(page.styles()["one"].width, px(1.0));
+    assert_eq!(page.styles()["one"].box_data.width, px(1.0));
 }
 
 /// `count` rules of their own classes, none of which the page has: a
@@ -3142,9 +3183,17 @@ fn a_large_sheet_is_a_set_of_its_own() {
     let mut page = Page::new(&html);
     assert_eq!(page.engine.document_sets_for_testing(), 3);
     let styles = page.styles();
-    assert_eq!(styles["one"].height, px(3.0), "the large sheet's, later");
-    assert_eq!(styles["two"].height, px(9.0), "a class over a name");
-    assert_eq!(styles["two"].width, px(3.0), "an id over a class");
+    assert_eq!(
+        styles["one"].box_data.height,
+        px(3.0),
+        "the large sheet's, later"
+    );
+    assert_eq!(
+        styles["two"].box_data.height,
+        px(9.0),
+        "a class over a name"
+    );
+    assert_eq!(styles["two"].box_data.width, px(3.0), "an id over a class");
     let made = sets_made(&mut page, "s3", "div { height: 5px } p { width: 6px }");
     assert_eq!(made, (2, 1), "the last run's set only");
     let made = sets_made(&mut page, "s1", "p { height: 7px }");
@@ -3153,11 +3202,11 @@ fn a_large_sheet_is_a_set_of_its_own() {
     assert_eq!(made, (700, 1), "the large sheet's, the runs' taken again");
     let styles = page.styles();
     assert_eq!(
-        styles["one"].height,
+        styles["one"].box_data.height,
         px(2.0),
         "the second sheet's, now last"
     );
-    assert_eq!(styles["one"].width, px(6.0));
+    assert_eq!(styles["one"].box_data.width, px(6.0));
     // What styling everything again gives.
     page.change(|_, _| {});
 }
@@ -3171,7 +3220,7 @@ fn small_sheets_are_one_set() {
         .collect();
     let mut page = Page::new(&format!("<!DOCTYPE html>{sheets}<p id=p class=c42></p>"));
     assert_eq!(page.engine.document_sets_for_testing(), 1);
-    assert_eq!(page.styles()["p"].width, px(42.0));
+    assert_eq!(page.styles()["p"].box_data.width, px(42.0));
 }
 
 /// A large sheet's `media` decides whether its set cascades: when the
@@ -3186,11 +3235,14 @@ fn a_large_sheets_media_takes_its_set_or_leaves_it_out() {
     );
     let mut page = Page::new(&html);
     // Styled first with no viewport: it doesn't apply.
-    assert_eq!(page.styles()["p"].width, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["p"].box_data.width,
+        computed_style::Size::Auto
+    );
     assert_eq!(page.engine.document_sets_for_testing(), 1);
     assert!(page.set_viewport(gfx::SizeF::new(600.0, 300.0), 1.0));
     let made = indexed_in_recalc(&mut page);
-    assert_eq!(page.styles()["p"].width, px(5.0));
+    assert_eq!(page.styles()["p"].box_data.width, px(5.0));
     assert_eq!(page.engine.document_sets_for_testing(), 2);
     assert_eq!(
         made,
@@ -3199,12 +3251,15 @@ fn a_large_sheets_media_takes_its_set_or_leaves_it_out() {
     );
     assert!(page.set_viewport(gfx::SizeF::new(400.0, 300.0), 1.0));
     let made = indexed_in_recalc(&mut page);
-    assert_eq!(page.styles()["p"].width, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["p"].box_data.width,
+        computed_style::Size::Auto
+    );
     assert_eq!(page.engine.document_sets_for_testing(), 1);
     assert_eq!(made, (0, 0));
     assert!(page.set_viewport(gfx::SizeF::new(600.0, 300.0), 1.0));
     let made = indexed_in_recalc(&mut page);
-    assert_eq!(page.styles()["p"].width, px(5.0));
+    assert_eq!(page.styles()["p"].box_data.width, px(5.0));
     assert_eq!(made, (0, 0), "its set and features taken again");
 }
 
@@ -3225,7 +3280,7 @@ fn every_sets_rules_count_for_invalidation() {
     for (class, width) in [("a", 1.0), ("b", 2.0), ("c", 3.0)] {
         let restyled = change_class(&mut page, "p", class);
         assert_eq!(restyled, ["p", "x"], "{class}");
-        assert_eq!(page.styles()["x"].width, px(width), "{class}");
+        assert_eq!(page.styles()["x"].box_data.width, px(width), "{class}");
     }
 }
 
@@ -3254,7 +3309,7 @@ fn an_edit_through_a_style_elements_sheet_styles_what_it_may_match() {
         );
     });
     assert_eq!(restyled, ["two"]);
-    assert_eq!(page.styles()["two"].width, px(2.0));
+    assert_eq!(page.styles()["two"].box_data.width, px(2.0));
     let media = |page: &mut Page, text: &'static str| {
         page.change(|cx, _| {
             let list = Arc::new(css::media::MediaQueryList::parse(text));
@@ -3262,11 +3317,17 @@ fn an_edit_through_a_style_elements_sheet_styles_what_it_may_match() {
         })
     };
     assert_eq!(media(&mut page, "print"), ["one", "two"]);
-    assert_eq!(page.styles()["one"].width, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["one"].box_data.width,
+        computed_style::Size::Auto
+    );
     media(&mut page, "");
     let restyled = page.change(|cx, _| cx.set_style_sheet_disabled(sheet.get(cx.gc), true));
     assert_eq!(restyled, ["one", "two"]);
-    assert_eq!(page.styles()["two"].width, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["two"].box_data.width,
+        computed_style::Size::Auto
+    );
 }
 
 /// The preferred style sheet set (HTML's, as Chrome 152 has it): the title
@@ -3304,7 +3365,7 @@ fn only_the_preferred_sets_sheets_apply() {
         let styles = page.styles();
         ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "s"]
             .iter()
-            .map(|id| format!("{:?}", styles[*id].width))
+            .map(|id| format!("{:?}", styles[*id].box_data.width))
             .collect()
     };
     let auto = format!("{:?}", computed_style::Size::Auto);
@@ -3370,7 +3431,10 @@ fn every_sets_selectors_count_for_what_changes_style() {
         );
     });
     assert_eq!(restyled, ["one", "two", "zero"]);
-    assert_eq!(page.styles()["one"].width, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["one"].box_data.width,
+        computed_style::Size::Auto
+    );
 }
 
 /// A run of small sheets is made again when a media query of a rule in it
@@ -3383,10 +3447,13 @@ fn a_runs_media_rules_follow_the_viewport() {
         large_sheet(600)
     );
     let mut page = Page::new(&html);
-    assert_eq!(page.styles()["p"].height, computed_style::Size::Auto);
+    assert_eq!(
+        page.styles()["p"].box_data.height,
+        computed_style::Size::Auto
+    );
     assert!(page.set_viewport(gfx::SizeF::new(600.0, 300.0), 1.0));
     let made = indexed_in_recalc(&mut page);
-    assert_eq!(page.styles()["p"].height, px(5.0));
+    assert_eq!(page.styles()["p"].box_data.height, px(5.0));
     assert_eq!(
         made.0, 1,
         "the run's set made again, the large sheet's kept"

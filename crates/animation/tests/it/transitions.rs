@@ -15,13 +15,13 @@ use css::properties::LonghandId;
 /// {duration}s linear {delay}s`.
 fn styled(width: f32, property: &str, duration: f32, delay: f32) -> Arc<ComputedStyle> {
     let mut style = ComputedStyle::initial();
-    style.width = Size::LengthPercentage(LengthPercentage::Px(width));
+    style.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(width));
     style.transitions = transitions(&[property], duration, delay);
     Arc::new(style)
 }
 
-fn transitions(properties: &[&str], duration: f32, delay: f32) -> Transitions {
-    Transitions {
+fn transitions(properties: &[&str], duration: f32, delay: f32) -> Arc<Transitions> {
+    Arc::new(Transitions {
         property: properties
             .iter()
             .map(|&name| match name {
@@ -34,11 +34,11 @@ fn transitions(properties: &[&str], duration: f32, delay: f32) -> Transitions {
         timing_function: Arc::new([EasingFunction::Linear]),
         delay: Arc::new([delay]),
         behavior: Arc::new([TransitionBehavior::Normal]),
-    }
+    })
 }
 
 fn width(style: &ComputedStyle) -> f32 {
-    match style.width {
+    match style.box_data.width {
         Size::LengthPercentage(LengthPercentage::Px(px)) => px,
         other => panic!("{other:?}"),
     }
@@ -185,7 +185,7 @@ fn what_starts_nothing() {
     ));
     // `auto` against a length doesn't interpolate.
     let mut auto = (*styled(0.0, "width", 1.0, 0.0)).clone();
-    auto.width = Size::Auto;
+    auto.box_data_mut().width = Size::Auto;
     assert!(!start(Arc::new(auto), styled(9.0, "width", 1.0, 0.0)));
 }
 
@@ -197,7 +197,7 @@ fn allow_discrete() {
         let mut style = ComputedStyle::initial();
         style.position = position;
         style.transitions = transitions(&["position"], 1.0, 0.0);
-        style.transitions.behavior = Arc::new([behavior]);
+        style.transitions_mut().behavior = Arc::new([behavior]);
         Arc::new(style)
     };
     let mut e = Element::new(positioned(Position::Static, TransitionBehavior::Normal));
@@ -221,15 +221,15 @@ fn allow_discrete() {
     assert_eq!(e.style.position, Position::Absolute);
     // `auto` against a length too: a step of `width`.
     let mut auto = (*styled(0.0, "width", 1.0, 0.0)).clone();
-    auto.width = Size::Auto;
-    auto.transitions.behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
+    auto.box_data_mut().width = Size::Auto;
+    auto.transitions_mut().behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
     let mut wide = (*styled(100.0, "width", 1.0, 0.0)).clone();
-    wide.transitions.behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
+    wide.transitions_mut().behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
     let mut e = Element::new(Arc::new(auto));
     e.change(Arc::new(wide), 0.0);
     assert!(e.animations.is_running());
     e.tick(400.0);
-    assert_eq!(e.style.width, Size::Auto);
+    assert_eq!(e.style.box_data.width, Size::Auto);
     e.tick(600.0);
     assert_eq!(width(&e.style), 100.0);
 }
@@ -391,11 +391,12 @@ fn cancels() {
 fn matching_names() {
     let margins = |px: f32, properties: &[&str], durations: &[f32]| {
         let mut style = ComputedStyle::initial();
-        style.margin.left =
-            computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(px));
-        style.margin.top = style.margin.left;
+        let px = computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(px));
+        let margin = &mut style.surround_mut().margin;
+        margin.left = px;
+        margin.top = px;
         style.transitions = transitions(properties, 1.0, 0.0);
-        style.transitions.duration = durations.into();
+        style.transitions_mut().duration = durations.into();
         Arc::new(style)
     };
     let started = |properties: &[&str], durations: &[f32]| {
@@ -454,11 +455,11 @@ fn matching_names() {
 fn events_go_in_order() {
     let mut a = ComputedStyle::initial();
     a.transitions = transitions(&["opacity", "width"], 1.0, 0.0);
-    a.transitions.delay = Arc::new([0.5, 0.0]);
-    a.width = Size::LengthPercentage(LengthPercentage::Px(0.0));
+    a.transitions_mut().delay = Arc::new([0.5, 0.0]);
+    a.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(0.0));
     let mut b = a.clone();
     b.opacity = 0.0;
-    b.width = Size::LengthPercentage(LengthPercentage::Px(10.0));
+    b.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(10.0));
     let mut e = Element::new(Arc::new(a));
     e.change(Arc::new(b), 0.0);
     e.tick(2000.0);

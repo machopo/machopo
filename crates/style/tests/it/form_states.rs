@@ -17,7 +17,7 @@ fn px(value: f32) -> Size {
 }
 
 fn width(page: &mut Page, id: &str) -> Size {
-    page.style(id).width
+    page.style(id).box_data.width
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn checked_and_its_sibling() {
     page.with("c", |cx, c| cx.set_checked(c, true));
     page.recalc();
     assert_eq!(width(&mut page, "c"), px(1.0));
-    assert_eq!(page.style("cs").height, px(3.0), "below");
+    assert_eq!(page.style("cs").box_data.height, px(3.0), "below");
     assert_eq!(width(&mut page, "l"), px(2.0), "the next sibling");
     // A radio button checked: the other unchecked, styled again.
     page.with("r2", |cx, r2| cx.set_checked(r2, true));
@@ -101,7 +101,7 @@ fn indeterminate() {
     page.recalc();
     assert_eq!(width(&mut page, "q"), px(1.0));
     assert_eq!(
-        page.style("qs").height,
+        page.style("qs").box_data.height,
         px(3.0),
         "its value, for the sibling"
     );
@@ -192,9 +192,13 @@ fn disabled_and_enabled() {
     assert_eq!(width(&mut page, "i"), px(1.0), "in the fieldset");
     assert_eq!(width(&mut page, "b"), px(1.0));
     assert_eq!(width(&mut page, "l"), px(2.0), "in its first legend");
-    assert_eq!(page.style("sp").height, px(3.0), "asked of an ancestor");
     assert_eq!(
-        page.style("ii").height,
+        page.style("sp").box_data.height,
+        px(3.0),
+        "asked of an ancestor"
+    );
+    assert_eq!(
+        page.style("ii").box_data.height,
         px(4.0),
         "a sibling's, by the fieldset"
     );
@@ -224,7 +228,7 @@ fn required_optional_read_write_read_only() {
     );
     assert_eq!(width(&mut page, "c"), px(2.0));
     assert_eq!(width(&mut page, "s"), px(2.0));
-    let height = |page: &mut Page, id: &str| page.style(id).height;
+    let height = |page: &mut Page, id: &str| page.style(id).box_data.height;
     assert_eq!(height(&mut page, "t"), px(1.0));
     assert_eq!(height(&mut page, "a"), px(1.0));
     assert_eq!(height(&mut page, "c"), px(2.0), "`readonly` doesn't apply");
@@ -255,7 +259,7 @@ fn editable_elements_are_read_write() {
          <input id=r readonly></div><div id=plain><i id=i>z</i></div>\
          <div id=kept contenteditable style='overflow-wrap: normal'><i id=k>w</i></div>",
     );
-    let height = |page: &mut Page, id: &str| page.style(id).height;
+    let height = |page: &mut Page, id: &str| page.style(id).box_data.height;
     for (id, want) in [
         ("host", 1.0),
         ("p", 1.0),
@@ -315,7 +319,7 @@ fn placeholder_shown() {
     page.recalc();
     assert_eq!(width(&mut page, "v"), px(1.0));
     assert_eq!(
-        page.style("vs").height,
+        page.style("vs").box_data.height,
         px(3.0),
         "its value, for the sibling"
     );
@@ -341,7 +345,7 @@ fn a_textareas_placeholder_shown() {
          <form><textarea id=t placeholder=x></textarea><span id=ts>s</span></form>",
     );
     assert_eq!(width(&mut page, "t"), px(1.0));
-    assert_eq!(page.style("ts").height, px(3.0));
+    assert_eq!(page.style("ts").box_data.height, px(3.0));
     // Its children's text, inserted, changed and removed: its value while
     // it isn't set (the sibling sees each).
     page.with("t", |cx, t| {
@@ -350,31 +354,39 @@ fn a_textareas_placeholder_shown() {
     });
     page.recalc();
     assert_eq!(width(&mut page, "t"), Size::Auto);
-    assert_eq!(page.style("ts").height, Size::Auto);
+    assert_eq!(page.style("ts").box_data.height, Size::Auto);
     page.with("t", |cx, t| cx.set_data(cx.first_child(t).unwrap(), ""));
     page.recalc();
-    assert_eq!(page.style("ts").height, px(3.0), "a text child's data");
+    assert_eq!(
+        page.style("ts").box_data.height,
+        px(3.0),
+        "a text child's data"
+    );
     page.with("t", |cx, t| cx.set_data(cx.first_child(t).unwrap(), "b"));
     page.recalc();
-    assert_eq!(page.style("ts").height, Size::Auto);
+    assert_eq!(page.style("ts").box_data.height, Size::Auto);
     page.with("t", |cx, t| cx.remove(cx.first_child(t).unwrap()));
     page.recalc();
-    assert_eq!(page.style("ts").height, px(3.0), "a child removed");
+    assert_eq!(page.style("ts").box_data.height, px(3.0), "a child removed");
     // Set: its own, the children no longer.
     page.with("t", |cx, t| cx.set_textarea_value(t, "v"));
     page.recalc();
-    assert_eq!(page.style("ts").height, Size::Auto);
+    assert_eq!(page.style("ts").box_data.height, Size::Auto);
     // Reset: its children's (none) again.
     page.with("t", |cx, t| {
         cx.reset_form_controls(cx.form_owner(t).unwrap())
     });
     page.recalc();
-    assert_eq!(page.style("ts").height, px(3.0));
+    assert_eq!(page.style("ts").box_data.height, px(3.0));
     page.with("t", |cx, t| {
         cx.set_range_text(t, "x", None, dom::SelectionMode::Preserve);
     });
     page.recalc();
-    assert_eq!(page.style("ts").height, Size::Auto, "`setRangeText()`'s");
+    assert_eq!(
+        page.style("ts").box_data.height,
+        Size::Auto,
+        "`setRangeText()`'s"
+    );
 }
 
 #[test]
@@ -414,7 +426,7 @@ fn default() {
     );
     assert_eq!(width(&mut page, "c"), Size::Auto);
     assert_eq!(
-        page.style("cs").height,
+        page.style("cs").box_data.height,
         Size::Auto,
         "its `checked`, for the sibling"
     );
@@ -437,7 +449,7 @@ fn an_options_checked_default_and_disabled() {
         (width(&mut page, "a"), width(&mut page, "b")),
         (Size::Auto, px(1.0))
     );
-    assert_eq!(page.style("b").height, px(2.0));
+    assert_eq!(page.style("b").box_data.height, px(2.0));
     // Its selectedness: the other unselected, styled again.
     page.with("a", |cx, a| cx.set_option_selected(a, true));
     page.recalc();
@@ -445,11 +457,15 @@ fn an_options_checked_default_and_disabled() {
         (width(&mut page, "a"), width(&mut page, "b")),
         (px(1.0), Size::Auto)
     );
-    assert_eq!(page.style("b").height, px(2.0), "its attribute still");
+    assert_eq!(
+        page.style("b").box_data.height,
+        px(2.0),
+        "its attribute still"
+    );
     // Its `selected` attribute.
     page.with("c", |cx, c| cx.set_attribute(c, "selected", ""));
     page.recalc();
-    assert_eq!(page.style("c").height, px(2.0));
+    assert_eq!(page.style("c").box_data.height, px(2.0));
     assert_eq!(
         (width(&mut page, "c"), width(&mut page, "a")),
         (px(1.0), Size::Auto),
@@ -459,7 +475,7 @@ fn an_options_checked_default_and_disabled() {
     page.with("a", |cx, a| cx.set_attribute(a, "selected", ""));
     page.recalc();
     assert_eq!(
-        (width(&mut page, "a"), page.style("a").height),
+        (width(&mut page, "a"), page.style("a").box_data.height),
         (Size::Auto, px(2.0))
     );
     // Disabled by its select, the select's fieldset: the optgroup noted
@@ -467,7 +483,7 @@ fn an_options_checked_default_and_disabled() {
     // select's `color`, which the UA's `select:disabled` changes, is the
     // author's: nothing it inherits changes).
     let disabled = |page: &mut Page, id: &str| {
-        page.style(id).max_height != computed_style::LengthPercentageOrNone::None
+        page.style(id).box_data.max_height != computed_style::LengthPercentageOrNone::None
     };
     assert!(!disabled(&mut page, "g"));
     page.with("s", |cx, s| cx.set_attribute(s, "disabled", ""));
@@ -513,7 +529,7 @@ fn a_selects_open_popup() {
     page.with("s", |cx, s| cx.set_select_popup_open(s, true));
     page.recalc();
     assert_eq!(width(&mut page, "s"), px(1.0));
-    assert_eq!(page.style("n").height, px(2.0), "the sibling");
+    assert_eq!(page.style("n").box_data.height, px(2.0), "the sibling");
     page.with("s", |cx, s| cx.set_select_popup_open(s, false));
     page.recalc();
     assert_eq!(width(&mut page, "s"), Size::Auto);
@@ -554,7 +570,7 @@ fn a_list_boxs_multi_select_focus() {
     });
     page.recalc();
     let outlined = |page: &mut Page, id: &str| {
-        page.style(id).outline_style
+        page.style(id).rare.outline_style
             != computed_style::OutlineStyle::Line(computed_style::BorderStyle::None)
     };
     assert!(!outlined(&mut page, "b"));

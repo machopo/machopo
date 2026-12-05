@@ -23,7 +23,10 @@ fn width(page: &mut Page, id: &str) -> computed_style::Size {
     } = page;
     dom.read(|cx| {
         let element = find(cx, document.get(cx.gc), id).expect("an element with the id");
-        cx.computed_style(element, token).expect("styled").width
+        cx.computed_style(element, token)
+            .expect("styled")
+            .box_data
+            .width
     })
 }
 

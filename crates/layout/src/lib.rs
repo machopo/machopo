@@ -494,17 +494,329 @@ pub struct ScrollAnchoringChanges {
 /// ScrollAnchorDisablingPropertyChanged`): its offsets, margins, padding,
 /// sizes, `position` or `transform`.
 fn disables_scroll_anchoring(old: &ComputedStyle, new: &ComputedStyle) -> bool {
-    old.inset != new.inset
-        || old.margin != new.margin
-        || old.padding != new.padding
-        || old.width != new.width
-        || old.height != new.height
-        || old.min_width != new.min_width
-        || old.min_height != new.min_height
-        || old.max_width != new.max_width
-        || old.max_height != new.max_height
+    (!Arc::ptr_eq(&old.surround, &new.surround) && *old.surround != *new.surround)
+        || (!Arc::ptr_eq(&old.box_data, &new.box_data)
+            && (old.box_data.width != new.box_data.width
+                || old.box_data.height != new.box_data.height
+                || old.box_data.min_width != new.box_data.min_width
+                || old.box_data.min_height != new.box_data.min_height
+                || old.box_data.max_width != new.box_data.max_width
+                || old.box_data.max_height != new.box_data.max_height))
         || old.position != new.position
-        || old.transform != new.transform
+        || (!Arc::ptr_eq(&old.effects, &new.effects)
+            && old.effects.transform != new.effects.transform)
+}
+
+fn box_data_layout_equal(old: &computed_style::BoxData, new: &computed_style::BoxData) -> bool {
+    let computed_style::BoxData {
+        box_sizing,
+        width,
+        height,
+        min_width,
+        min_height,
+        max_width,
+        max_height,
+        vertical_align,
+        // Stacking order only affects paint order.
+        z_index: _,
+        effective_z_index: _,
+    } = old;
+    *box_sizing == new.box_sizing
+        && *width == new.width
+        && *height == new.height
+        && *min_width == new.min_width
+        && *min_height == new.min_height
+        && *max_width == new.max_width
+        && *max_height == new.max_height
+        && *vertical_align == new.vertical_align
+}
+
+fn surround_layout_equal(
+    old: &computed_style::SurroundData,
+    new: &computed_style::SurroundData,
+    both_sticky: bool,
+) -> bool {
+    let computed_style::SurroundData {
+        margin,
+        padding,
+        inset,
+    } = old;
+    // A sticky box is laid out unmoved: its inset is read after layout, for
+    // how it moves as its scrollport scrolls.
+    *margin == new.margin && *padding == new.padding && (both_sticky || *inset == new.inset)
+}
+
+fn border_layout_equal(old: &computed_style::BorderData, new: &computed_style::BorderData) -> bool {
+    let computed_style::BorderData {
+        width,
+        // Paint-only.
+        style: _,
+        color: _,
+    } = old;
+    *width == new.width
+}
+
+fn font_layout_equal(
+    old: &computed_style::FontDescription,
+    new: &computed_style::FontDescription,
+) -> bool {
+    let computed_style::FontDescription {
+        family,
+        size,
+        weight,
+        style,
+        stretch,
+        variant_caps,
+        variant_ligatures,
+        variant_numeric,
+        variant_east_asian,
+        variant_alternates,
+        variant_position,
+        variant_emoji,
+        feature_settings,
+        variation_settings,
+        kerning,
+        optical_sizing,
+        size_adjust,
+        language_override,
+        synthesis_weight,
+        synthesis_style,
+        synthesis_small_caps,
+        text_rendering,
+        // Parsed only.
+        smoothing: _,
+    } = old;
+    *family == new.family
+        && *size == new.size
+        && *weight == new.weight
+        && *style == new.style
+        && *stretch == new.stretch
+        && *variant_caps == new.variant_caps
+        && *variant_ligatures == new.variant_ligatures
+        && *variant_numeric == new.variant_numeric
+        && *variant_east_asian == new.variant_east_asian
+        && *variant_alternates == new.variant_alternates
+        && *variant_position == new.variant_position
+        && *variant_emoji == new.variant_emoji
+        && *feature_settings == new.feature_settings
+        && *variation_settings == new.variation_settings
+        && *kerning == new.kerning
+        && *optical_sizing == new.optical_sizing
+        && *size_adjust == new.size_adjust
+        && *language_override == new.language_override
+        && *synthesis_weight == new.synthesis_weight
+        && *synthesis_style == new.synthesis_style
+        && *synthesis_small_caps == new.synthesis_small_caps
+        && *text_rendering == new.text_rendering
+}
+
+fn rare_inherited_layout_equal(
+    old: &computed_style::RareInherited,
+    new: &computed_style::RareInherited,
+) -> bool {
+    let computed_style::RareInherited {
+        list_style_type,
+        list_style_position,
+        letter_spacing,
+        word_spacing,
+        tab_size,
+        text_indent,
+        word_break,
+        overflow_wrap,
+        direction,
+        text_security,
+        border_spacing,
+        border_collapse,
+        caption_side,
+        empty_cells,
+        hyphens,
+        // Paint-only, parsed-only, pointer, or highlight properties.
+        applied_text_decorations: _,
+        text_shadow: _,
+        text_fill_color: _,
+        text_underline_offset: _,
+        text_underline_position: _,
+        user_select: _,
+        user_modify: _,
+        cursor: _,
+        forced_color_adjust: _,
+        tap_highlight_color: _,
+        text_size_adjust: _,
+        caret_color: _,
+        highlight: _,
+    } = old;
+    *list_style_type == new.list_style_type
+        && *list_style_position == new.list_style_position
+        && *letter_spacing == new.letter_spacing
+        && *word_spacing == new.word_spacing
+        && *tab_size == new.tab_size
+        && *text_indent == new.text_indent
+        && *word_break == new.word_break
+        && *overflow_wrap == new.overflow_wrap
+        && *direction == new.direction
+        && *text_security == new.text_security
+        && *border_spacing == new.border_spacing
+        && *border_collapse == new.border_collapse
+        && *caption_side == new.caption_side
+        && *empty_cells == new.empty_cells
+        && *hyphens == new.hyphens
+}
+
+fn rare_layout_equal(
+    old: &computed_style::RareNonInherited,
+    new: &computed_style::RareNonInherited,
+) -> bool {
+    let computed_style::RareNonInherited {
+        animations,
+        grid_template_columns,
+        grid_template_rows,
+        grid_template_areas,
+        grid_auto_columns,
+        grid_auto_rows,
+        grid_auto_flow,
+        grid_row_start,
+        grid_row_end,
+        grid_column_start,
+        grid_column_end,
+        counter_reset,
+        counter_increment,
+        counter_set,
+        content,
+        object_fit,
+        object_position,
+        box_orient,
+        box_direction,
+        box_pack,
+        box_align,
+        box_flex,
+        box_ordinal_group,
+        line_clamp,
+        contain,
+        specified_display_webkit_box,
+        // Paint-only, parsed-only, scroll-anchoring, or highlight variables.
+        highlight_variables: _,
+        border_radius: _,
+        clip: _,
+        clip_path: _,
+        text_decoration_style: _,
+        text_decoration_color: _,
+        text_decoration_thickness: _,
+        filter: _,
+        isolation: _,
+        resize: _,
+        scroll_behavior: _,
+        overflow_anchor: _,
+        border_image: _,
+        outline_width: _,
+        outline_style: _,
+        outline_color: _,
+        outline_offset: _,
+    } = old;
+    *animations == new.animations
+        && *grid_template_columns == new.grid_template_columns
+        && *grid_template_rows == new.grid_template_rows
+        && *grid_template_areas == new.grid_template_areas
+        && *grid_auto_columns == new.grid_auto_columns
+        && *grid_auto_rows == new.grid_auto_rows
+        && *grid_auto_flow == new.grid_auto_flow
+        && *grid_row_start == new.grid_row_start
+        && *grid_row_end == new.grid_row_end
+        && *grid_column_start == new.grid_column_start
+        && *grid_column_end == new.grid_column_end
+        && *counter_reset == new.counter_reset
+        && *counter_increment == new.counter_increment
+        && *counter_set == new.counter_set
+        && *content == new.content
+        && *object_fit == new.object_fit
+        && *object_position == new.object_position
+        && *box_orient == new.box_orient
+        && *box_direction == new.box_direction
+        && *box_pack == new.box_pack
+        && *box_align == new.box_align
+        && *box_flex == new.box_flex
+        && *box_ordinal_group == new.box_ordinal_group
+        && *line_clamp == new.line_clamp
+        && *contain == new.contain
+        && *specified_display_webkit_box == new.specified_display_webkit_box
+}
+
+fn layout_equal(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    let ComputedStyle {
+        display,
+        original_display,
+        position,
+        float,
+        clear,
+        overflow_x,
+        overflow_y,
+        table_layout,
+        text_overflow,
+        appearance,
+        effective_appearance,
+        unicode_bidi,
+        line_height,
+        text_align,
+        white_space_collapse,
+        text_wrap_mode,
+        text_transform,
+        visibility,
+        pointer_events,
+        variables,
+        font,
+        rare_inherited,
+        svg,
+        box_data,
+        surround,
+        border,
+        flex,
+        transitions,
+        svg_non_inherited,
+        rare,
+        // Paint-only, hit-test-only, or style-invalidation-only fields.
+        background_color: _,
+        text_decoration_line: _,
+        opacity: _,
+        has_viewport_units: _,
+        explicit_inheritance: _,
+        color: _,
+        inside_blocking_wheel_event_handler: _,
+        effects: _,
+        backgrounds: _,
+    } = old;
+    let both_sticky = *position == Position::Sticky && new.position == Position::Sticky;
+    *display == new.display
+        && *original_display == new.original_display
+        && *position == new.position
+        && *float == new.float
+        && *clear == new.clear
+        && *overflow_x == new.overflow_x
+        && *overflow_y == new.overflow_y
+        && *table_layout == new.table_layout
+        && *text_overflow == new.text_overflow
+        && *appearance == new.appearance
+        && *effective_appearance == new.effective_appearance
+        && *unicode_bidi == new.unicode_bidi
+        && *line_height == new.line_height
+        && *text_align == new.text_align
+        && *white_space_collapse == new.white_space_collapse
+        && *text_wrap_mode == new.text_wrap_mode
+        && *text_transform == new.text_transform
+        && *visibility == new.visibility
+        && *pointer_events == new.pointer_events
+        && *variables == new.variables
+        && (Arc::ptr_eq(font, &new.font) || font_layout_equal(font, &new.font))
+        && (Arc::ptr_eq(rare_inherited, &new.rare_inherited)
+            || rare_inherited_layout_equal(rare_inherited, &new.rare_inherited))
+        && (Arc::ptr_eq(svg, &new.svg) || **svg == *new.svg)
+        && (Arc::ptr_eq(box_data, &new.box_data) || box_data_layout_equal(box_data, &new.box_data))
+        && (Arc::ptr_eq(surround, &new.surround)
+            || surround_layout_equal(surround, &new.surround, both_sticky))
+        && (Arc::ptr_eq(border, &new.border) || border_layout_equal(border, &new.border))
+        && (Arc::ptr_eq(flex, &new.flex) || **flex == *new.flex)
+        && (Arc::ptr_eq(transitions, &new.transitions) || **transitions == *new.transitions)
+        && (Arc::ptr_eq(svg_non_inherited, &new.svg_non_inherited)
+            || **svg_non_inherited == *new.svg_non_inherited)
+        && (Arc::ptr_eq(rare, &new.rare) || rare_layout_equal(rare, &new.rare))
 }
 
 impl StyleDifference {
@@ -519,136 +831,15 @@ impl StyleDifference {
             return Self::Reattach;
         }
         // A `<clipPath>` is captured as the box is built.
-        let url = |style: &ComputedStyle| {
-            matches!(style.rare.clip_path, computed_style::ClipPath::Url(_))
-        };
-        if (url(old) || url(new)) && old.rare.clip_path != new.rare.clip_path {
-            return Self::Reattach;
+        if !Arc::ptr_eq(&old.rare, &new.rare) {
+            let url = |style: &ComputedStyle| {
+                matches!(style.rare.clip_path, computed_style::ClipPath::Url(_))
+            };
+            if (url(old) || url(new)) && old.rare.clip_path != new.rare.clip_path {
+                return Self::Reattach;
+            }
         }
-        // The new style with the old values of what only painting uses:
-        // the same as the old, and nothing else changed.
-        let layout = ComputedStyle {
-            border_style: old.border_style,
-            border_color: old.border_color,
-            // The rare group's paint-only values from the old: the rest
-            // of the group compares as the new's.
-            rare: if new.rare.border_radius == old.rare.border_radius
-                && new.rare.transform_origin == old.rare.transform_origin
-                && new.rare.transform_box == old.rare.transform_box
-                && new.rare.clip == old.rare.clip
-                && new.rare.clip_path == old.rare.clip_path
-                && new.rare.text_decoration_style == old.rare.text_decoration_style
-                && new.rare.text_decoration_color == old.rare.text_decoration_color
-                && new.rare.text_decoration_thickness == old.rare.text_decoration_thickness
-                && new.rare.filter == old.rare.filter
-                && new.rare.isolation == old.rare.isolation
-                && new.rare.resize == old.rare.resize
-                && new.rare.scroll_behavior == old.rare.scroll_behavior
-                && new.rare.overflow_anchor == old.rare.overflow_anchor
-                && new.rare.border_image == old.rare.border_image
-                && new.rare.highlight_variables == old.rare.highlight_variables
-            {
-                new.rare.clone()
-            } else {
-                std::sync::Arc::new(computed_style::RareNonInherited {
-                    border_radius: old.rare.border_radius,
-                    transform_origin: old.rare.transform_origin,
-                    transform_box: old.rare.transform_box,
-                    clip: old.rare.clip,
-                    clip_path: old.rare.clip_path.clone(),
-                    text_decoration_style: old.rare.text_decoration_style,
-                    text_decoration_color: old.rare.text_decoration_color,
-                    text_decoration_thickness: old.rare.text_decoration_thickness,
-                    filter: old.rare.filter.clone(),
-                    isolation: old.rare.isolation,
-                    // Parsed only: nothing drawn or laid out differs.
-                    resize: old.rare.resize,
-                    scroll_behavior: old.rare.scroll_behavior,
-                    // Only which box anchors scrolling: the renderer's.
-                    overflow_anchor: old.rare.overflow_anchor,
-                    border_image: old.rare.border_image.clone(),
-                    // What `getComputedStyle` reads of its `::selection`.
-                    highlight_variables: old.rare.highlight_variables.clone(),
-                    ..(*new.rare).clone()
-                })
-            },
-            box_shadow: old.box_shadow.clone(),
-            outline_width: old.outline_width,
-            outline_style: old.outline_style,
-            outline_color: old.outline_color,
-            outline_offset: old.outline_offset,
-            background_color: old.background_color,
-            backgrounds: old.backgrounds.clone(),
-            text_decoration_line: old.text_decoration_line,
-            opacity: old.opacity,
-            transform: old.transform.clone(),
-            z_index: old.z_index,
-            effective_z_index: old.effective_z_index,
-            color: old.color,
-            // The font group's paint-only value (parsed only), likewise.
-            font: if new.font.smoothing == old.font.smoothing {
-                new.font.clone()
-            } else {
-                std::sync::Arc::new(computed_style::FontDescription {
-                    smoothing: old.font.smoothing,
-                    ..(*new.font).clone()
-                })
-            },
-            // The rare inherited group's paint-only values, likewise.
-            rare_inherited: if new.rare_inherited.applied_text_decorations
-                == old.rare_inherited.applied_text_decorations
-                && new.rare_inherited.text_shadow == old.rare_inherited.text_shadow
-                && new.rare_inherited.text_fill_color == old.rare_inherited.text_fill_color
-                && new.rare_inherited.text_underline_offset
-                    == old.rare_inherited.text_underline_offset
-                && new.rare_inherited.text_underline_position
-                    == old.rare_inherited.text_underline_position
-                && new.rare_inherited.user_select == old.rare_inherited.user_select
-                && new.rare_inherited.user_modify == old.rare_inherited.user_modify
-                && new.rare_inherited.cursor == old.rare_inherited.cursor
-                && new.rare_inherited.forced_color_adjust == old.rare_inherited.forced_color_adjust
-                && new.rare_inherited.tap_highlight_color == old.rare_inherited.tap_highlight_color
-                && new.rare_inherited.text_size_adjust == old.rare_inherited.text_size_adjust
-                && new.rare_inherited.caret_color == old.rare_inherited.caret_color
-                && new.rare_inherited.highlight == old.rare_inherited.highlight
-            {
-                new.rare_inherited.clone()
-            } else {
-                std::sync::Arc::new(computed_style::RareInherited {
-                    applied_text_decorations: old.rare_inherited.applied_text_decorations.clone(),
-                    text_shadow: old.rare_inherited.text_shadow.clone(),
-                    text_fill_color: old.rare_inherited.text_fill_color,
-                    text_underline_offset: old.rare_inherited.text_underline_offset,
-                    text_underline_position: old.rare_inherited.text_underline_position,
-                    // Parsed only: nothing drawn or laid out differs.
-                    user_select: old.rare_inherited.user_select,
-                    user_modify: old.rare_inherited.user_modify,
-                    // Only what the pointer looks like.
-                    cursor: old.rare_inherited.cursor.clone(),
-                    forced_color_adjust: old.rare_inherited.forced_color_adjust,
-                    tap_highlight_color: old.rare_inherited.tap_highlight_color,
-                    text_size_adjust: old.rare_inherited.text_size_adjust,
-                    // What the caret and a selection are drawn in.
-                    caret_color: old.rare_inherited.caret_color,
-                    highlight: old.rare_inherited.highlight.clone(),
-                    ..(*new.rare_inherited).clone()
-                })
-            },
-            // A sticky box is laid out unmoved: its inset is read after
-            // layout, for how it moves as its scrollport scrolls.
-            inset: if old.position == Position::Sticky && new.position == Position::Sticky {
-                old.inset
-            } else {
-                new.inset
-            },
-            // What hit testing's regions take from paint.
-            inside_blocking_wheel_event_handler: old.inside_blocking_wheel_event_handler,
-            // What the style phase keeps for its own invalidation.
-            has_viewport_units: old.has_viewport_units,
-            explicit_inheritance: old.explicit_inheritance,
-            ..new.clone()
-        };
-        if layout == *old {
+        if layout_equal(old, new) {
             Self::Paint
         } else {
             Self::Layout
@@ -739,7 +930,7 @@ fn replaced_taffy_style(
     // (CSS 2 § 10.3.3's `auto` width, as a block's), the height through
     // the ratio (`Replaced::fills_width`).
     if replaced.fills_width(style) {
-        let (mut px, mut percent) = (-(style.border_width.left + style.border_width.right), 100.0);
+        let (mut px, mut percent) = (-(style.border.width.left + style.border.width.right), 100.0);
         let mut leave = |value: LengthPercentage| match value {
             LengthPercentage::Px(v) => px -= v,
             LengthPercentage::Percent(p) => percent -= p,
@@ -750,13 +941,13 @@ fn replaced_taffy_style(
                 percent -= p;
             }
         };
-        for margin in [style.margin.left, style.margin.right] {
+        for margin in [style.surround.margin.left, style.surround.margin.right] {
             if let LengthPercentageOrAuto::LengthPercentage(margin) = margin {
                 leave(margin);
             }
         }
-        leave(style.padding.left);
-        leave(style.padding.right);
+        leave(style.surround.padding.left);
+        leave(style.surround.padding.right);
         taffy_style.size.width = Dimension::calc(calcs.handle(px, percent, true));
         taffy_style.size.height = Dimension::auto();
         taffy_style.aspect_ratio = replaced.ratio();
@@ -770,19 +961,20 @@ fn replaced_taffy_style(
     let ratio = replaced.ratio();
     // The intrinsic size keywords are its natural size, as `auto`.
     // A percentage (or a `calc()` with one) stays as `taffy_style` has it.
-    taffy_style.size.width = match style.width {
+    taffy_style.size.width = match style.box_data.width {
         Size::LengthPercentage(v) if v.has_percent() => taffy_style.size.width,
         _ => Dimension::length(known.width),
     };
     let height_is_px = matches!(
-        style.height,
+        style.box_data.height,
         Size::LengthPercentage(LengthPercentage::Px(_))
     );
-    let width_is_percent = matches!(style.width, Size::LengthPercentage(v) if v.has_percent());
+    let width_is_percent =
+        matches!(style.box_data.width, Size::LengthPercentage(v) if v.has_percent());
     // `min-width` or `max-width` may change the width taffy lays it out at.
-    let width_is_clamped = style.max_width != LengthPercentageOrNone::None
-        || style.min_width != LengthPercentageOrAuto::Auto
-            && style.min_width
+    let width_is_clamped = style.box_data.max_width != LengthPercentageOrNone::None
+        || style.box_data.min_width != LengthPercentageOrAuto::Auto
+            && style.box_data.min_width
                 != LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(0.0));
     // An `auto` height follows the width through the ratio where the width
     // isn't known here: a percentage, or what `max-width` and `min-width`
@@ -2730,9 +2922,9 @@ impl BoxTree {
             // still applies.
             let compressible = inputs.available_space.width == AvailableSpace::MinContent
                 && inputs.known_dimensions.width.is_none()
-                && (matches!(style.width, Size::LengthPercentage(v) if v.has_percent())
+                && (matches!(style.box_data.width, Size::LengthPercentage(v) if v.has_percent())
                     || matches!(
-                        style.max_width,
+                        style.box_data.max_width,
                         LengthPercentageOrNone::LengthPercentage(v) if v.has_percent()
                     ));
             let mut inputs = inputs;
@@ -2874,7 +3066,7 @@ impl BoxTree {
                 base::numerics::saturated_cast::<i32, _>(style.rare.box_ordinal_group)
                     .saturating_sub(1)
             } else {
-                style.order
+                style.flex.order
             }
         };
         let children = &self.boxes[index].children;
@@ -3110,7 +3302,7 @@ pub fn paint_contained(style: &ComputedStyle) -> bool {
 pub(crate) fn contains_out_of_flow(style: &ComputedStyle, root: bool) -> bool {
     use computed_style::Contain;
     let contain = applied_containment(style);
-    !style.transform.is_empty()
+    !style.effects.transform.is_empty()
         || (!style.rare.filter.is_empty() && !root)
         || contain.contains(Contain::LAYOUT)
         || contain.contains(Contain::PAINT)
@@ -3468,14 +3660,14 @@ pub fn reversed_axes(style: &ComputedStyle) -> (bool, bool) {
         use computed_style::FlexDirection;
         Some((
             matches!(
-                style.flex_direction,
+                style.flex.flex_direction,
                 FlexDirection::Row | FlexDirection::RowReverse
             ),
             matches!(
-                style.flex_direction,
+                style.flex.flex_direction,
                 FlexDirection::RowReverse | FlexDirection::ColumnReverse
             ),
-            style.flex_wrap == computed_style::FlexWrap::WrapReverse,
+            style.flex.flex_wrap == computed_style::FlexWrap::WrapReverse,
         ))
     } else {
         None
@@ -3509,8 +3701,8 @@ pub fn scrollable_overflow(fragment: &BoxFragment) -> gfx::RectF {
     // box sticks out of it only if its block-end margin collapsed through
     // (margin collapsing), and is then this box's own margin, outside it.
     // Blink carries that on in the margin strut, not the in-flow bounds.
-    let padding_end =
-        (fragment.style.height == computed_style::Size::Auto).then_some(padding_box.height);
+    let padding_end = (fragment.style.box_data.height == computed_style::Size::Auto)
+        .then_some(padding_box.height);
     // The in-flow content's bounds (Blink's `AddInflowBounds`), from the
     // padding box's origin.
     let origin = PointF::new(-b.left, -b.top);
@@ -3681,7 +3873,7 @@ fn webkit_box_item(
     taffy_style: &mut taffy::Style,
 ) {
     if container.rare.box_orient == computed_style::BoxOrient::Horizontal
-        && style.width == Size::Auto
+        && style.box_data.width == Size::Auto
     {
         taffy_style.flex_basis = taffy::Dimension::fit_content();
     }
@@ -3725,7 +3917,7 @@ fn button_taffy_style(
 ) -> taffy::Style {
     let mut taffy_style = role_taffy_style(style, role, calcs);
     taffy_style.contain = taffy::Contain::PAINT;
-    if !in_flex_or_grid && style.width == Size::Auto {
+    if !in_flex_or_grid && style.box_data.width == Size::Auto {
         taffy_style.size.width = taffy::Dimension::fit_content();
     }
     taffy_style
@@ -3851,54 +4043,54 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             start: grid_line(&style.rare.grid_column_start),
             end: grid_line(&style.rare.grid_column_end),
         },
-        justify_items: item_alignment(style.justify_items),
-        justify_self: style.justify_self.map(item_alignment),
-        flex_direction: match style.flex_direction {
+        justify_items: item_alignment(style.flex.justify_items),
+        justify_self: style.flex.justify_self.map(item_alignment),
+        flex_direction: match style.flex.flex_direction {
             FlexDirection::Row => taffy::FlexDirection::Row,
             FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
             FlexDirection::Column => taffy::FlexDirection::Column,
             FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
         },
-        flex_wrap: match style.flex_wrap {
+        flex_wrap: match style.flex.flex_wrap {
             FlexWrap::Nowrap => taffy::FlexWrap::NoWrap,
             FlexWrap::Wrap => taffy::FlexWrap::Wrap,
             FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
         },
-        flex_grow: style.flex_grow,
-        flex_shrink: style.flex_shrink,
-        flex_basis: match style.flex_basis {
+        flex_grow: style.flex.flex_grow,
+        flex_shrink: style.flex.flex_shrink,
+        flex_basis: match style.flex.flex_basis {
             FlexBasis::Content => Dimension::content(),
             FlexBasis::Size(size) => sized(size),
         },
-        justify_content: content_alignment(style.justify_content),
-        align_content: content_alignment(style.align_content),
-        align_items: item_alignment(style.align_items),
-        align_self: style.align_self.map(item_alignment),
+        justify_content: content_alignment(style.flex.justify_content),
+        align_content: content_alignment(style.flex.align_content),
+        align_items: item_alignment(style.flex.align_items),
+        align_self: style.flex.align_self.map(item_alignment),
         gap: taffy::Size {
-            width: lp(style.column_gap),
-            height: lp(style.row_gap),
+            width: lp(style.flex.column_gap),
+            height: lp(style.flex.row_gap),
         },
-        box_sizing: match style.box_sizing {
+        box_sizing: match style.box_data.box_sizing {
             BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
             BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
         },
         size: taffy::Size {
-            width: sized(style.width),
-            height: sized(style.height),
+            width: sized(style.box_data.width),
+            height: sized(style.box_data.height),
         },
         min_size: taffy::Size {
-            width: lpa(style.min_width),
-            height: lpa(style.min_height),
+            width: lpa(style.box_data.min_width),
+            height: lpa(style.box_data.min_height),
         },
         max_size: taffy::Size {
-            width: max(style.max_width),
-            height: max(style.max_height),
+            width: max(style.box_data.max_width),
+            height: max(style.box_data.max_height),
         },
         margin: taffy::Rect {
-            top: lpa(style.margin.top),
-            right: lpa(style.margin.right),
-            bottom: lpa(style.margin.bottom),
-            left: lpa(style.margin.left),
+            top: lpa(style.surround.margin.top),
+            right: lpa(style.surround.margin.right),
+            bottom: lpa(style.surround.margin.bottom),
+            left: lpa(style.surround.margin.left),
         },
         // An out-of-flow box goes up to its containing block, which taffy
         // lays it out against; a static one's inset is ignored. A sticky
@@ -3914,10 +4106,10 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             taffy::Rect::auto()
         } else {
             taffy::Rect {
-                top: lpa(style.inset.top),
-                right: lpa(style.inset.right),
-                bottom: lpa(style.inset.bottom),
-                left: lpa(style.inset.left),
+                top: lpa(style.surround.inset.top),
+                right: lpa(style.surround.inset.right),
+                bottom: lpa(style.surround.inset.bottom),
+                left: lpa(style.surround.inset.left),
             }
         },
         // Read by taffy's block layout only: a flex or grid item doesn't
@@ -3934,10 +4126,10 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             Clear::Both => taffy::Clear::Both,
         },
         padding: taffy::Rect {
-            top: lp(style.padding.top),
-            right: lp(style.padding.right),
-            bottom: lp(style.padding.bottom),
-            left: lp(style.padding.left),
+            top: lp(style.surround.padding.top),
+            right: lp(style.surround.padding.right),
+            bottom: lp(style.surround.padding.bottom),
+            left: lp(style.surround.padding.left),
         },
         // A scroll container establishes a block formatting context, and
         // a flex item's automatic minimum size is 0; a `clip` axis neither
@@ -3953,7 +4145,7 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
                 y: axis(style.overflow_y),
             }
         },
-        border: border_rect(style.border_width),
+        border: border_rect(style.border.width),
         ..taffy::Style::DEFAULT
     };
     // A `-webkit-box` is a flex container that goes by its own longhands
@@ -4012,7 +4204,7 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         Some(table::TablePart::Table) => {
             taffy_style.item_is_table = true;
             // Collapsed borders: a table has no padding (css-tables 3).
-            if style.border_collapse == BorderCollapse::Collapse {
+            if style.rare_inherited.border_collapse == BorderCollapse::Collapse {
                 taffy_style.padding = taffy::Rect::zero();
             }
             if style.is_out_of_flow() {
@@ -4106,7 +4298,7 @@ impl AtomicInlines for InlineChildren<'_, '_, '_> {
 /// `ComputeInlineSizeFromKeyword`). `fit-content` is the room, as `auto`
 /// is: the shrink-to-fit width.
 fn keyword_space(style: &ComputedStyle, space: AvailableSpace) -> AvailableSpace {
-    match style.width {
+    match style.box_data.width {
         Size::MinContent => AvailableSpace::MinContent,
         Size::MaxContent => AvailableSpace::MaxContent,
         _ => space,
@@ -4427,5 +4619,290 @@ impl LayoutFlexboxContainer for BoxTree {
 
     fn get_flexbox_child_style(&self, id: taffy::NodeId) -> &taffy::Style {
         &self.boxes[usize::from(id)].taffy_style
+    }
+}
+
+#[cfg(test)]
+mod style_difference_tests {
+    use super::*;
+
+    fn diff_after(mutate: impl FnOnce(&mut ComputedStyle)) -> StyleDifference {
+        let old = ComputedStyle::initial();
+        let mut new = old.clone();
+        mutate(&mut new);
+        StyleDifference::between(&old, &new)
+    }
+
+    #[test]
+    fn style_difference_classifies_reattach_paint_and_layout() {
+        // Reattach triggers.
+        assert_eq!(
+            diff_after(|s| s.display = Display::Block),
+            StyleDifference::Reattach
+        );
+        assert_eq!(
+            diff_after(|s| s.position = Position::Absolute),
+            StyleDifference::Reattach
+        );
+        assert_eq!(
+            diff_after(|s| s.float = Float::Left),
+            StyleDifference::Reattach
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().clip_path = computed_style::ClipPath::Url("clip".into())),
+            StyleDifference::Reattach
+        );
+
+        // Paint-only inline fields and groups.
+        assert_eq!(
+            diff_after(
+                |s| s.background_color = computed_style::StyleColor::Rgba(gfx::Color::rgb(1, 2, 3))
+            ),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.color = gfx::Color::rgb(9, 8, 7)),
+            StyleDifference::Paint
+        );
+        assert_eq!(diff_after(|s| s.opacity = 0.5), StyleDifference::Paint);
+        assert_eq!(
+            diff_after(|s| s.text_decoration_line.underline = true),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.inside_blocking_wheel_event_handler = true),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.has_viewport_units = true),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.explicit_inheritance = true),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.backgrounds_mut().background_clip =
+                Arc::new([computed_style::BackgroundBox::ContentBox])),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.box_data_mut().z_index = Some(5)),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.box_data_mut().effective_z_index = Some(5)),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.border_mut().style.top = computed_style::BorderStyle::Solid),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.border_mut().color.left =
+                computed_style::StyleColor::Rgba(gfx::Color::rgb(10, 20, 30))),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.effects_mut().transform =
+                Arc::new([computed_style::TransformOperation::Rotate(1.0)])),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.effects_mut().transform_origin.x = LengthPercentage::Px(10.0)),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.effects_mut().transform_box = computed_style::TransformBox::FillBox),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(
+                |s| s.effects_mut().box_shadow = Arc::new([computed_style::BoxShadow {
+                    inset: false,
+                    x: 2.0,
+                    y: 2.0,
+                    blur: 0.0,
+                    spread: 0.0,
+                    color: computed_style::StyleColor::CurrentColor,
+                }])
+            ),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.font_mut().smoothing = computed_style::FontSmoothing::Antialiased),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_inherited_mut().user_select = computed_style::UserSelect::None),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().outline_width = 8.0),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().outline_style =
+                computed_style::OutlineStyle::Line(computed_style::BorderStyle::Solid)),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().outline_color =
+                computed_style::StyleColor::Rgba(gfx::Color::rgb(5, 5, 5))),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().outline_offset = 4.0),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().border_radius.top_left.x = LengthPercentage::Px(6.0)),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().overflow_anchor = computed_style::OverflowAnchor::None),
+            StyleDifference::Paint
+        );
+
+        // Sticky inset change is paint-only; relative inset change triggers layout.
+        let mut sticky_old = ComputedStyle::initial();
+        sticky_old.position = Position::Sticky;
+        let mut sticky_new = sticky_old.clone();
+        sticky_new.surround_mut().inset.top =
+            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(12.0));
+        assert_eq!(
+            StyleDifference::between(&sticky_old, &sticky_new),
+            StyleDifference::Paint
+        );
+        let mut rel_old = ComputedStyle::initial();
+        rel_old.position = Position::Relative;
+        let mut rel_new = rel_old.clone();
+        rel_new.surround_mut().inset.top =
+            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(12.0));
+        assert_eq!(
+            StyleDifference::between(&rel_old, &rel_new),
+            StyleDifference::Layout
+        );
+
+        // Layout-affecting fields across every group.
+        assert_eq!(
+            diff_after(|s| s.position = Position::Relative),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.box_data_mut().width =
+                computed_style::Size::LengthPercentage(LengthPercentage::Px(50.0))),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.box_data_mut().box_sizing = BoxSizing::BorderBox),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.box_data_mut().vertical_align = computed_style::VerticalAlign::Middle),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.surround_mut().margin.top =
+                LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(5.0))),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.surround_mut().padding.left = LengthPercentage::Px(5.0)),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.border_mut().width.top = 2.0),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.flex_mut().flex_grow = 1.0),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.font_mut().size = 20.0),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_inherited_mut().list_style_position =
+                computed_style::ListStylePosition::Inside),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_inherited_mut().border_collapse =
+                computed_style::BorderCollapse::Collapse),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(
+                |s| s.rare_inherited_mut().caption_side = computed_style::CaptionSide::Bottom
+            ),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_inherited_mut().empty_cells = computed_style::EmptyCells::Hide),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().grid_row_start = computed_style::GridLine::Span(2)),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.svg_mut().stroke_width = LengthPercentage::Px(3.0)),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.svg_non_inherited_mut().x = LengthPercentage::Px(7.0)),
+            StyleDifference::Layout
+        );
+        assert_eq!(
+            diff_after(|s| s.transitions_mut().duration = Arc::new([0.5])),
+            StyleDifference::Layout
+        );
+    }
+
+    #[test]
+    fn disables_scroll_anchoring_detects_suppression_triggers_only() {
+        let base = ComputedStyle::initial();
+        assert!(!disables_scroll_anchoring(&base, &base));
+
+        // Non-triggers in the same groups do not disable anchoring.
+        let mut s = base.clone();
+        s.box_data_mut().z_index = Some(3);
+        s.box_data_mut().box_sizing = BoxSizing::BorderBox;
+        s.effects_mut().transform_origin.x = LengthPercentage::Px(8.0);
+        assert!(!disables_scroll_anchoring(&base, &s));
+
+        // Triggers across surround, box_data sizes, position, and transform.
+        let mut s = base.clone();
+        s.surround_mut().margin.top =
+            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(4.0));
+        assert!(disables_scroll_anchoring(&base, &s));
+
+        let mut s = base.clone();
+        s.surround_mut().padding.bottom = LengthPercentage::Px(4.0);
+        assert!(disables_scroll_anchoring(&base, &s));
+
+        let mut s = base.clone();
+        s.surround_mut().inset.left =
+            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(4.0));
+        assert!(disables_scroll_anchoring(&base, &s));
+
+        let mut s = base.clone();
+        s.box_data_mut().width = computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0));
+        assert!(disables_scroll_anchoring(&base, &s));
+
+        let mut s = base.clone();
+        s.box_data_mut().max_height =
+            LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(20.0));
+        assert!(disables_scroll_anchoring(&base, &s));
+
+        let mut s = base.clone();
+        s.position = Position::Relative;
+        assert!(disables_scroll_anchoring(&base, &s));
+
+        let mut s = base.clone();
+        s.effects_mut().transform = Arc::new([computed_style::TransformOperation::Rotate(1.0)]);
+        assert!(disables_scroll_anchoring(&base, &s));
     }
 }

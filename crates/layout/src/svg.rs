@@ -653,8 +653,16 @@ impl SourceNode {
                 let rect = RectF::new(
                     units.x(style.svg_non_inherited.x),
                     units.y(style.svg_non_inherited.y),
-                    size_of(style.width, sized_by.and_then(|(w, _)| w), viewport.width),
-                    size_of(style.height, sized_by.and_then(|(_, h)| h), viewport.height),
+                    size_of(
+                        style.box_data.width,
+                        sized_by.and_then(|(w, _)| w),
+                        viewport.width,
+                    ),
+                    size_of(
+                        style.box_data.height,
+                        sized_by.and_then(|(_, h)| h),
+                        viewport.height,
+                    ),
                 );
                 if style.overflow_x != Overflow::Visible {
                     clip = Some(rect);
@@ -917,7 +925,7 @@ impl Units {
 /// at its user space's origin (`view-box`). An empty one is at the
 /// origin.
 fn reference_box(node: &SvgNode, viewport: SizeF, is_use: bool) -> RectF {
-    match node.style.rare.transform_box {
+    match node.style.effects.transform_box {
         TransformBox::FillBox | TransformBox::ContentBox => {
             crate::svg_geometry::own_bbox(node, is_use).unwrap_or_default()
         }
@@ -981,8 +989,8 @@ fn empty_shape_bbox(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> 
             return Some(RectF::new(
                 units.x(svg.x),
                 units.y(svg.y),
-                length(style.width, units.viewport.width),
-                length(style.height, units.viewport.height),
+                length(style.box_data.width, units.viewport.width),
+                length(style.box_data.height, units.viewport.height),
             ));
         }
         SourceKind::Circle => {
@@ -1016,8 +1024,8 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
                 _ => 0.0,
             };
             let (x, y) = (units.x(svg.x), units.y(svg.y));
-            let w = length(style.width, units.viewport.width);
-            let h = length(style.height, units.viewport.height);
+            let w = length(style.box_data.width, units.viewport.width);
+            let h = length(style.box_data.height, units.viewport.height);
             if w <= 0.0 || h <= 0.0 {
                 return None;
             }

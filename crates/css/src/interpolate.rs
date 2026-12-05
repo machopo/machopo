@@ -1428,42 +1428,45 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
     };
     match id {
         Width => {
-            if let Size::LengthPercentage(v) = &mut style.width {
+            if let Size::LengthPercentage(v) = &mut style.box_data_mut().width {
                 lp(v)
             }
         }
         Height => {
-            if let Size::LengthPercentage(v) = &mut style.height {
+            if let Size::LengthPercentage(v) = &mut style.box_data_mut().height {
                 lp(v)
             }
         }
         FlexBasis => {
             if let computed_style::FlexBasis::Size(Size::LengthPercentage(v)) =
-                &mut style.flex_basis
+                &mut style.flex_mut().flex_basis
             {
                 lp(v)
             }
         }
-        MinWidth => lp_or_auto(&mut style.min_width),
-        MinHeight => lp_or_auto(&mut style.min_height),
+        MinWidth => lp_or_auto(&mut style.box_data_mut().min_width),
+        MinHeight => lp_or_auto(&mut style.box_data_mut().min_height),
         MaxWidth => {
-            if let LengthPercentageOrNone::LengthPercentage(v) = &mut style.max_width {
+            if let LengthPercentageOrNone::LengthPercentage(v) = &mut style.box_data_mut().max_width
+            {
                 lp(v)
             }
         }
         MaxHeight => {
-            if let LengthPercentageOrNone::LengthPercentage(v) = &mut style.max_height {
+            if let LengthPercentageOrNone::LengthPercentage(v) =
+                &mut style.box_data_mut().max_height
+            {
                 lp(v)
             }
         }
-        PaddingTop => lp(&mut style.padding.top),
-        PaddingRight => lp(&mut style.padding.right),
-        PaddingBottom => lp(&mut style.padding.bottom),
-        PaddingLeft => lp(&mut style.padding.left),
-        BorderTopWidth => style.border_width.top = style.border_width.top.max(0.0),
-        BorderRightWidth => style.border_width.right = style.border_width.right.max(0.0),
-        BorderBottomWidth => style.border_width.bottom = style.border_width.bottom.max(0.0),
-        BorderLeftWidth => style.border_width.left = style.border_width.left.max(0.0),
+        PaddingTop => lp(&mut style.surround_mut().padding.top),
+        PaddingRight => lp(&mut style.surround_mut().padding.right),
+        PaddingBottom => lp(&mut style.surround_mut().padding.bottom),
+        PaddingLeft => lp(&mut style.surround_mut().padding.left),
+        BorderTopWidth => style.border_mut().width.top = style.border.width.top.max(0.0),
+        BorderRightWidth => style.border_mut().width.right = style.border.width.right.max(0.0),
+        BorderBottomWidth => style.border_mut().width.bottom = style.border.width.bottom.max(0.0),
+        BorderLeftWidth => style.border_mut().width.left = style.border.width.left.max(0.0),
         BorderTopLeftRadius
         | BorderTopRightRadius
         | BorderBottomRightRadius
@@ -1479,7 +1482,7 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
                 lp(&mut corner.y);
             }
         }
-        OutlineWidth => style.outline_width = style.outline_width.max(0.0),
+        OutlineWidth => style.rare_mut().outline_width = style.rare.outline_width.max(0.0),
         WebkitBorderHorizontalSpacing => {
             let spacing = &mut style.rare_inherited_mut().border_spacing;
             spacing.horizontal = spacing.horizontal.max(0.0);
@@ -1519,10 +1522,10 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
             }
         }
         Opacity => style.opacity = style.opacity.clamp(0.0, 1.0),
-        FlexGrow => style.flex_grow = style.flex_grow.max(0.0),
-        FlexShrink => style.flex_shrink = style.flex_shrink.max(0.0),
-        RowGap => lp(&mut style.row_gap),
-        ColumnGap => lp(&mut style.column_gap),
+        FlexGrow => style.flex_mut().flex_grow = style.flex.flex_grow.max(0.0),
+        FlexShrink => style.flex_mut().flex_shrink = style.flex.flex_shrink.max(0.0),
+        RowGap => lp(&mut style.flex_mut().row_gap),
+        ColumnGap => lp(&mut style.flex_mut().column_gap),
         FontSize => style.font_mut().size = style.font.size.max(0.0),
         FontStretch => style.font_mut().stretch = style.font.stretch.max(0.0),
         FontSizeAdjust => {
@@ -1628,12 +1631,20 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         (svg_non_inherited . $($f:tt)+) => {
             field!(@ [svg_non_inherited . $($f)+] [svg_non_inherited_mut() . $($f)+])
         };
+        (box_data . $($f:tt)+) => { field!(@ [box_data . $($f)+] [box_data_mut() . $($f)+]) };
+        (surround . $($f:tt)+) => { field!(@ [surround . $($f)+] [surround_mut() . $($f)+]) };
+        (border . $($f:tt)+) => { field!(@ [border . $($f)+] [border_mut() . $($f)+]) };
+        (flex . $($f:tt)+) => { field!(@ [flex . $($f)+] [flex_mut() . $($f)+]) };
+        (effects . $($f:tt)+) => { field!(@ [effects . $($f)+] [effects_mut() . $($f)+]) };
+        (transitions . $($f:tt)+) => {
+            field!(@ [transitions . $($f)+] [transitions_mut() . $($f)+])
+        };
         ($($f:tt)+) => { field!(@ [$($f)+] [$($f)+]) };
     }
     match physical {
         crate::properties::logical_longhands!() => unreachable!("mapped to a physical longhand"),
         Display => field!(display),
-        BoxSizing => field!(box_sizing),
+        BoxSizing => field!(box_data.box_sizing),
         Position => field!(position),
         Float => field!(float),
         Clear => field!(clear),
@@ -1641,45 +1652,45 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         CounterReset => field!(rare.counter_reset),
         CounterIncrement => field!(rare.counter_increment),
         CounterSet => field!(rare.counter_set),
-        Top => field!(inset.top),
-        Right => field!(inset.right),
-        Bottom => field!(inset.bottom),
-        Left => field!(inset.left),
-        Width => field!(width),
-        Height => field!(height),
-        MinWidth => field!(min_width),
-        MinHeight => field!(min_height),
-        MaxWidth => field!(max_width),
-        MaxHeight => field!(max_height),
-        MarginTop => field!(margin.top),
-        MarginRight => field!(margin.right),
-        MarginBottom => field!(margin.bottom),
-        MarginLeft => field!(margin.left),
-        PaddingTop => field!(padding.top),
-        PaddingRight => field!(padding.right),
-        PaddingBottom => field!(padding.bottom),
-        PaddingLeft => field!(padding.left),
-        BorderTopWidth => field!(border_width.top),
-        BorderRightWidth => field!(border_width.right),
-        BorderBottomWidth => field!(border_width.bottom),
-        BorderLeftWidth => field!(border_width.left),
-        BorderTopStyle => field!(border_style.top),
-        BorderRightStyle => field!(border_style.right),
-        BorderBottomStyle => field!(border_style.bottom),
-        BorderLeftStyle => field!(border_style.left),
-        BorderTopColor => field!(border_color.top),
-        BorderRightColor => field!(border_color.right),
-        BorderBottomColor => field!(border_color.bottom),
-        BorderLeftColor => field!(border_color.left),
+        Top => field!(surround.inset.top),
+        Right => field!(surround.inset.right),
+        Bottom => field!(surround.inset.bottom),
+        Left => field!(surround.inset.left),
+        Width => field!(box_data.width),
+        Height => field!(box_data.height),
+        MinWidth => field!(box_data.min_width),
+        MinHeight => field!(box_data.min_height),
+        MaxWidth => field!(box_data.max_width),
+        MaxHeight => field!(box_data.max_height),
+        MarginTop => field!(surround.margin.top),
+        MarginRight => field!(surround.margin.right),
+        MarginBottom => field!(surround.margin.bottom),
+        MarginLeft => field!(surround.margin.left),
+        PaddingTop => field!(surround.padding.top),
+        PaddingRight => field!(surround.padding.right),
+        PaddingBottom => field!(surround.padding.bottom),
+        PaddingLeft => field!(surround.padding.left),
+        BorderTopWidth => field!(border.width.top),
+        BorderRightWidth => field!(border.width.right),
+        BorderBottomWidth => field!(border.width.bottom),
+        BorderLeftWidth => field!(border.width.left),
+        BorderTopStyle => field!(border.style.top),
+        BorderRightStyle => field!(border.style.right),
+        BorderBottomStyle => field!(border.style.bottom),
+        BorderLeftStyle => field!(border.style.left),
+        BorderTopColor => field!(border.color.top),
+        BorderRightColor => field!(border.color.right),
+        BorderBottomColor => field!(border.color.bottom),
+        BorderLeftColor => field!(border.color.left),
         BorderTopLeftRadius => field!(rare.border_radius.top_left),
         BorderTopRightRadius => field!(rare.border_radius.top_right),
         BorderBottomRightRadius => field!(rare.border_radius.bottom_right),
         BorderBottomLeftRadius => field!(rare.border_radius.bottom_left),
-        BoxShadow => field!(box_shadow),
-        OutlineColor => field!(outline_color),
-        OutlineStyle => field!(outline_style),
-        OutlineWidth => field!(outline_width),
-        OutlineOffset => field!(outline_offset),
+        BoxShadow => field!(effects.box_shadow),
+        OutlineColor => field!(rare.outline_color),
+        OutlineStyle => field!(rare.outline_style),
+        OutlineWidth => field!(rare.outline_width),
+        OutlineOffset => field!(rare.outline_offset),
         BackgroundColor => field!(background_color),
         BackgroundImage => field!(backgrounds.background_image),
         BackgroundPositionX => field!(backgrounds.background_position_x),
@@ -1702,9 +1713,9 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         Opacity => field!(opacity),
         OverflowX => field!(overflow_x),
         OverflowY => field!(overflow_y),
-        Transform => field!(transform),
-        TransformOrigin => field!(rare.transform_origin),
-        TransformBox => field!(rare.transform_box),
+        Transform => field!(effects.transform),
+        TransformOrigin => field!(effects.transform_origin),
+        TransformBox => field!(effects.transform_box),
         ObjectFit => field!(rare.object_fit),
         ObjectPosition => field!(rare.object_position),
         Clip => field!(rare.clip),
@@ -1718,19 +1729,19 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         WebkitBoxOrdinalGroup => field!(rare.box_ordinal_group),
         WebkitLineClamp => field!(rare.line_clamp),
         Contain => field!(rare.contain),
-        FlexDirection => field!(flex_direction),
-        FlexWrap => field!(flex_wrap),
-        FlexGrow => field!(flex_grow),
-        FlexShrink => field!(flex_shrink),
-        FlexBasis => field!(flex_basis),
-        Order => field!(order),
-        JustifyContent => field!(justify_content),
-        AlignContent => field!(align_content),
-        AlignItems => field!(align_items),
-        AlignSelf => field!(align_self),
-        RowGap => field!(row_gap),
-        ColumnGap => field!(column_gap),
-        ZIndex => field!(z_index),
+        FlexDirection => field!(flex.flex_direction),
+        FlexWrap => field!(flex.flex_wrap),
+        FlexGrow => field!(flex.flex_grow),
+        FlexShrink => field!(flex.flex_shrink),
+        FlexBasis => field!(flex.flex_basis),
+        Order => field!(flex.order),
+        JustifyContent => field!(flex.justify_content),
+        AlignContent => field!(flex.align_content),
+        AlignItems => field!(flex.align_items),
+        AlignSelf => field!(flex.align_self),
+        RowGap => field!(flex.row_gap),
+        ColumnGap => field!(flex.column_gap),
+        ZIndex => field!(box_data.z_index),
         GridTemplateColumns => field!(rare.grid_template_columns),
         GridTemplateRows => field!(rare.grid_template_rows),
         GridAutoColumns => field!(rare.grid_auto_columns),
@@ -1741,8 +1752,8 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         GridRowEnd => field!(rare.grid_row_end),
         GridColumnStart => field!(rare.grid_column_start),
         GridColumnEnd => field!(rare.grid_column_end),
-        JustifyItems => field!(justify_items),
-        JustifySelf => field!(justify_self),
+        JustifyItems => field!(flex.justify_items),
+        JustifySelf => field!(flex.justify_self),
         Color => field!(color),
         FontFamily => field!(font.family),
         FontSize => field!(font.size),
@@ -1769,12 +1780,12 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         TextAlign => field!(text_align),
         Direction => field!(rare_inherited.direction),
         UnicodeBidi => field!(unicode_bidi),
-        VerticalAlign => field!(vertical_align),
+        VerticalAlign => field!(box_data.vertical_align),
         WhiteSpaceCollapse => field!(white_space_collapse),
         TextWrapMode => field!(text_wrap_mode),
         TextTransform => field!(text_transform),
         ListStyleType => field!(rare_inherited.list_style_type),
-        ListStylePosition => field!(list_style_position),
+        ListStylePosition => field!(rare_inherited.list_style_position),
         // Only `none`.
         ListStyleImage => matches!(op, Op::Same),
         TextOverflow => field!(text_overflow),
@@ -1811,12 +1822,12 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         Visibility => field!(visibility),
         WebkitTextSecurity => field!(rare_inherited.text_security),
         PointerEvents => field!(pointer_events),
-        BorderCollapse => field!(border_collapse),
+        BorderCollapse => field!(rare_inherited.border_collapse),
         WebkitBorderHorizontalSpacing => field!(rare_inherited.border_spacing.horizontal),
         WebkitBorderVerticalSpacing => field!(rare_inherited.border_spacing.vertical),
         TableLayout => field!(table_layout),
-        CaptionSide => field!(caption_side),
-        EmptyCells => field!(empty_cells),
+        CaptionSide => field!(rare_inherited.caption_side),
+        EmptyCells => field!(rare_inherited.empty_cells),
         UserSelect => field!(rare_inherited.user_select),
         WebkitUserModify => field!(rare_inherited.user_modify),
         Hyphens => field!(rare_inherited.hyphens),

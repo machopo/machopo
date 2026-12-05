@@ -4444,28 +4444,69 @@ fn parse_font<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<Value>> {
         .collect())
 }
 
+/// Sets `$group`'s `$field` on `$style` unless it already holds `$value`,
+/// keeping the shared `Arc` intact when a rule writes an initial or inherited
+/// value (e.g. `* { margin: 0; padding: 0; }` or `outline: none`).
+macro_rules! set_group {
+    ($style:expr, $group:ident, $mut:ident, $($field:ident).+, $value:expr) => {{
+        let value = $value;
+        if $style.$group.$($field).+ != value {
+            $style.$mut().$($field).+ = value;
+        }
+    }};
+}
+
 /// Sets a font property, leaving the font group shared while the value is
 /// the one it has (most elements' `font` shorthand and `font: inherit`
 /// set them to what they inherit).
 macro_rules! set_font {
-    ($style:expr, $field:ident, $value:expr) => {{
-        let value = $value;
-        if $style.font.$field != value {
-            $style.font_mut().$field = value;
-        }
-    }};
+    ($style:expr, $field:ident, $value:expr) => {
+        set_group!($style, font, font_mut, $field, $value)
+    };
 }
 
 /// Sets the rare group's `$field` to `$value` unless it is that already:
 /// `border` resets `border-image` on every element it is set on, and each
 /// element that writes the group gets its own copy.
 macro_rules! set_rare {
-    ($style:expr, $($field:ident).+, $value:expr) => {{
-        let value = $value;
-        if $style.rare.$($field).+ != value {
-            $style.rare_mut().$($field).+ = value;
-        }
-    }};
+    ($style:expr, $($field:ident).+, $value:expr) => {
+        set_group!($style, rare, rare_mut, $($field).+, $value)
+    };
+}
+
+/// Sets a `BoxData` field unless it already holds `$value`.
+macro_rules! set_box {
+    ($style:expr, $field:ident, $value:expr) => {
+        set_group!($style, box_data, box_data_mut, $field, $value)
+    };
+}
+
+/// Sets a `FlexData` field unless it already holds `$value`.
+macro_rules! set_flex {
+    ($style:expr, $field:ident, $value:expr) => {
+        set_group!($style, flex, flex_mut, $field, $value)
+    };
+}
+
+/// Sets a `RareInherited` field unless it already holds `$value`.
+macro_rules! set_rare_inherited {
+    ($style:expr, $($field:ident).+, $value:expr) => {
+        set_group!($style, rare_inherited, rare_inherited_mut, $($field).+, $value)
+    };
+}
+
+/// Sets a `EffectsData` field unless it already holds `$value`.
+macro_rules! set_effects {
+    ($style:expr, $field:ident, $value:expr) => {
+        set_group!($style, effects, effects_mut, $field, $value)
+    };
+}
+
+/// Sets a `Transitions` field unless it already holds `$value`.
+macro_rules! set_transitions {
+    ($style:expr, $field:ident, $value:expr) => {
+        set_group!($style, transitions, transitions_mut, $field, $value)
+    };
 }
 
 /// Applies one declaration on top of `style`, as `id`: the longhand it
@@ -4506,7 +4547,7 @@ pub fn apply(
     let side = |ids: [LonghandId; 4]| ids.iter().position(|&i| i == id).unwrap();
     match (id, declaration.value.clone()) {
         (Display, Value::Display(v)) => style.display = v,
-        (BoxSizing, Value::BoxSizing(v)) => style.box_sizing = v,
+        (BoxSizing, Value::BoxSizing(v)) => set_box!(style, box_sizing, v),
         (Position, Value::Position(v)) => style.position = v,
         (Float, Value::Float(v)) => style.float = v,
         (Clear, Value::Clear(v)) => style.clear = v,
@@ -4515,50 +4556,75 @@ pub fn apply(
         (CounterIncrement, Value::CounterChanges(v)) => style.rare_mut().counter_increment = v,
         (CounterSet, Value::CounterChanges(v)) => style.rare_mut().counter_set = v,
         (ListStyleType, Value::ListStyleType(v)) => style.rare_inherited_mut().list_style_type = v,
-        (ListStylePosition, Value::ListStylePosition(v)) => style.list_style_position = v,
+        (ListStylePosition, Value::ListStylePosition(v)) => {
+            set_rare_inherited!(style, list_style_position, v)
+        }
         (ListStyleImage, Value::ListStyleImage) => {}
         (Top | Right | Bottom | Left, Value::AutoOr(v)) => {
-            *side_mut(&mut style.inset, side(INSET)) = auto_or(v);
+            let i = side(INSET);
+            let value = auto_or(v);
+            if *crate::properties::side(&style.surround.inset, i) != value {
+                *side_mut(&mut style.surround_mut().inset, i) = value;
+            }
         }
-        (Width, Value::Size(v)) => style.width = v.compute(cx),
-        (Height, Value::Size(v)) => style.height = v.compute(cx),
-        (MinWidth, Value::AutoOr(v)) => style.min_width = auto_or(v),
-        (MinHeight, Value::AutoOr(v)) => style.min_height = auto_or(v),
+        (Width, Value::Size(v)) => set_box!(style, width, v.compute(cx)),
+        (Height, Value::Size(v)) => set_box!(style, height, v.compute(cx)),
+        (MinWidth, Value::AutoOr(v)) => set_box!(style, min_width, auto_or(v)),
+        (MinHeight, Value::AutoOr(v)) => set_box!(style, min_height, auto_or(v)),
         (MaxWidth | MaxHeight, Value::NoneOr(v)) => {
             let v = match v {
                 None => LengthPercentageOrNone::None,
                 Some(lp) => LengthPercentageOrNone::LengthPercentage(lp.compute(cx)),
             };
             if id == MaxWidth {
-                style.max_width = v;
+                set_box!(style, max_width, v);
             } else {
-                style.max_height = v;
+                set_box!(style, max_height, v);
             }
         }
         (MarginTop | MarginRight | MarginBottom | MarginLeft, Value::AutoOr(v)) => {
-            *side_mut(&mut style.margin, side(MARGIN)) = auto_or(v);
+            let i = side(MARGIN);
+            let value = auto_or(v);
+            if *crate::properties::side(&style.surround.margin, i) != value {
+                *side_mut(&mut style.surround_mut().margin, i) = value;
+            }
         }
         (PaddingTop | PaddingRight | PaddingBottom | PaddingLeft, Value::LengthPercentage(v)) => {
-            *side_mut(&mut style.padding, side(PADDING)) = v.compute(cx);
+            let i = side(PADDING);
+            let value = v.compute(cx);
+            if *crate::properties::side(&style.surround.padding, i) != value {
+                *side_mut(&mut style.surround_mut().padding, i) = value;
+            }
         }
         (
             BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth,
             Value::LineWidth(v),
         ) => {
             // Zeroed later if the style ends up `none` (`finish`).
-            *side_mut(&mut style.border_width, side(BORDER_WIDTH)) = v.to_px(cx);
+            let i = side(BORDER_WIDTH);
+            let value = v.to_px(cx);
+            if *crate::properties::side(&style.border.width, i) != value {
+                *side_mut(&mut style.border_mut().width, i) = value;
+            }
         }
         (
             BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle,
             Value::BorderStyle(v),
         ) => {
-            *side_mut(&mut style.border_style, side(BORDER_STYLE)) = v;
+            let i = side(BORDER_STYLE);
+            if *crate::properties::side(&style.border.style, i) != v {
+                *side_mut(&mut style.border_mut().style, i) = v;
+            }
         }
         (
             BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor,
             Value::Color(v),
         ) => {
-            *side_mut(&mut style.border_color, side(BORDER_COLOR)) = v.compute(cx);
+            let i = side(BORDER_COLOR);
+            let value = v.compute(cx);
+            if *crate::properties::side(&style.border.color, i) != value {
+                *side_mut(&mut style.border_mut().color, i) = value;
+            }
         }
         (
             BorderTopLeftRadius
@@ -4574,12 +4640,13 @@ pub fn apply(
             };
             *corner_mut(&mut style.rare_mut().border_radius, corner(id)) = radius;
         }
-        (BoxShadow, Value::BoxShadows(v)) => style.box_shadow = compute_shadows(&v, cx),
-        // Zeroed later if the style ends up `none` (`finish`).
-        (OutlineWidth, Value::LineWidth(v)) => style.outline_width = v.to_px(cx),
-        (OutlineStyle, Value::OutlineStyle(v)) => style.outline_style = v,
-        (OutlineColor, Value::Color(v)) => style.outline_color = v.compute(cx),
-        (OutlineOffset, Value::Length(v)) => style.outline_offset = v.to_px(cx),
+        (BoxShadow, Value::BoxShadows(v)) => {
+            set_effects!(style, box_shadow, compute_shadows(&v, cx))
+        }
+        (OutlineWidth, Value::LineWidth(v)) => set_rare!(style, outline_width, v.to_px(cx)),
+        (OutlineStyle, Value::OutlineStyle(v)) => set_rare!(style, outline_style, v),
+        (OutlineColor, Value::Color(v)) => set_rare!(style, outline_color, v.compute(cx)),
+        (OutlineOffset, Value::Length(v)) => set_rare!(style, outline_offset, v.to_px(cx)),
         (BackgroundColor, Value::Color(v)) => style.background_color = v.compute(cx),
         (BackgroundImage, Value::BackgroundImages(v)) => {
             style.backgrounds_mut().background_image =
@@ -4638,11 +4705,13 @@ pub fn apply(
         (Opacity, Value::Opacity(v)) => style.opacity = v.clamp(0.0, 1.0),
         (OverflowX, Value::Overflow(v)) => style.overflow_x = v.compute(),
         (OverflowY, Value::Overflow(v)) => style.overflow_y = v.compute(),
-        (Transform, Value::Transform(v)) => style.transform = compute_transform(&v, cx),
-        (TransformOrigin, Value::TransformOrigin(v)) => {
-            style.rare_mut().transform_origin = compute_transform_origin(&v, cx)
+        (Transform, Value::Transform(v)) => {
+            set_effects!(style, transform, compute_transform(&v, cx))
         }
-        (TransformBox, Value::TransformBox(v)) => style.rare_mut().transform_box = v,
+        (TransformOrigin, Value::TransformOrigin(v)) => {
+            set_effects!(style, transform_origin, compute_transform_origin(&v, cx))
+        }
+        (TransformBox, Value::TransformBox(v)) => set_effects!(style, transform_box, v),
         (ObjectFit, Value::ObjectFit(v)) => style.rare_mut().object_fit = v,
         (ObjectPosition, Value::ObjectPosition(v)) => {
             style.rare_mut().object_position = v.compute(cx)
@@ -4664,26 +4733,30 @@ pub fn apply(
         (ClipPath, Value::ClipPath(v)) => {
             style.rare_mut().clip_path = crate::masking::compute_clip_path(&v, cx)
         }
-        (FlexDirection, Value::FlexDirection(v)) => style.flex_direction = v,
-        (FlexWrap, Value::FlexWrap(v)) => style.flex_wrap = v,
-        (FlexGrow, Value::Number(v)) => style.flex_grow = v,
-        (FlexShrink, Value::Number(v)) => style.flex_shrink = v,
-        (FlexBasis, Value::Size(v)) => {
-            style.flex_basis = match v {
+        (FlexDirection, Value::FlexDirection(v)) => set_flex!(style, flex_direction, v),
+        (FlexWrap, Value::FlexWrap(v)) => set_flex!(style, flex_wrap, v),
+        (FlexGrow, Value::Number(v)) => set_flex!(style, flex_grow, v),
+        (FlexShrink, Value::Number(v)) => set_flex!(style, flex_shrink, v),
+        (FlexBasis, Value::Size(v)) => set_flex!(
+            style,
+            flex_basis,
+            match v {
                 SizeValue::Content => computed_style::FlexBasis::Content,
                 v => computed_style::FlexBasis::Size(v.compute(cx)),
             }
-        }
-        (Order, Value::Integer(v)) => style.order = v,
-        (JustifyContent, Value::ContentAlignment(v)) => style.justify_content = v,
-        (AlignContent, Value::ContentAlignment(v)) => style.align_content = v,
-        (AlignItems, Value::ItemAlignment(v)) => style.align_items = v,
-        (AlignSelf, Value::AlignSelf(v)) => style.align_self = v,
+        ),
+        (Order, Value::Integer(v)) => set_flex!(style, order, v),
+        (JustifyContent, Value::ContentAlignment(v)) => set_flex!(style, justify_content, v),
+        (AlignContent, Value::ContentAlignment(v)) => set_flex!(style, align_content, v),
+        (AlignItems, Value::ItemAlignment(v)) => set_flex!(style, align_items, v),
+        (AlignSelf, Value::AlignSelf(v)) => set_flex!(style, align_self, v),
         // `normal` is 0 in flex and grid layout, the only ones with gaps
         // so far.
-        (RowGap, Value::Gap(v)) => style.row_gap = v.map_or(ZERO_GAP, |v| v.compute(cx)),
-        (ColumnGap, Value::Gap(v)) => style.column_gap = v.map_or(ZERO_GAP, |v| v.compute(cx)),
-        (ZIndex, Value::AutoOrInteger(v)) => style.z_index = v,
+        (RowGap, Value::Gap(v)) => set_flex!(style, row_gap, v.map_or(ZERO_GAP, |v| v.compute(cx))),
+        (ColumnGap, Value::Gap(v)) => {
+            set_flex!(style, column_gap, v.map_or(ZERO_GAP, |v| v.compute(cx)))
+        }
+        (ZIndex, Value::AutoOrInteger(v)) => set_box!(style, z_index, v),
         (GridTemplateColumns, Value::TrackList(v)) => {
             style.rare_mut().grid_template_columns = compute_track_list(&v, cx)
         }
@@ -4702,8 +4775,8 @@ pub fn apply(
         (GridRowEnd, Value::GridLine(v)) => style.rare_mut().grid_row_end = v,
         (GridColumnStart, Value::GridLine(v)) => style.rare_mut().grid_column_start = v,
         (GridColumnEnd, Value::GridLine(v)) => style.rare_mut().grid_column_end = v,
-        (JustifyItems, Value::ItemAlignment(v)) => style.justify_items = v,
-        (JustifySelf, Value::AlignSelf(v)) => style.justify_self = v,
+        (JustifyItems, Value::ItemAlignment(v)) => set_flex!(style, justify_items, v),
+        (JustifySelf, Value::AlignSelf(v)) => set_flex!(style, justify_self, v),
         (FontFamily, Value::FontFamily(v)) => set_font!(style, family, v),
         (FontFamily, Value::SystemFont(_)) => set_font!(
             style,
@@ -4785,9 +4858,13 @@ pub fn apply(
         (TextAlign, Value::TextAlign(v)) => style.text_align = v,
         (Direction, Value::Direction(v)) => style.rare_inherited_mut().direction = v,
         (UnicodeBidi, Value::UnicodeBidi(v)) => style.unicode_bidi = v,
-        (VerticalAlign, Value::VerticalAlign(v)) => style.vertical_align = v,
+        (VerticalAlign, Value::VerticalAlign(v)) => set_box!(style, vertical_align, v),
         (VerticalAlign, Value::LengthPercentage(v)) => {
-            style.vertical_align = computed_style::VerticalAlign::Length(v.compute(cx));
+            set_box!(
+                style,
+                vertical_align,
+                computed_style::VerticalAlign::Length(v.compute(cx))
+            );
         }
         (WhiteSpaceCollapse, Value::WhiteSpaceCollapse(v)) => style.white_space_collapse = v,
         (TextWrapMode, Value::TextWrapMode(v)) => style.text_wrap_mode = v,
@@ -4852,7 +4929,9 @@ pub fn apply(
             style.rare_inherited_mut().text_security = v
         }
         (PointerEvents, Value::PointerEvents(v)) => style.pointer_events = v,
-        (BorderCollapse, Value::BorderCollapse(v)) => style.border_collapse = v,
+        (BorderCollapse, Value::BorderCollapse(v)) => {
+            set_rare_inherited!(style, border_collapse, v)
+        }
         (WebkitBorderHorizontalSpacing, Value::Length(v)) => {
             style.rare_inherited_mut().border_spacing.horizontal = v.to_px(cx)
         }
@@ -4860,8 +4939,8 @@ pub fn apply(
             style.rare_inherited_mut().border_spacing.vertical = v.to_px(cx)
         }
         (TableLayout, Value::TableLayout(v)) => style.table_layout = v,
-        (CaptionSide, Value::CaptionSide(v)) => style.caption_side = v,
-        (EmptyCells, Value::EmptyCells(v)) => style.empty_cells = v,
+        (CaptionSide, Value::CaptionSide(v)) => set_rare_inherited!(style, caption_side, v),
+        (EmptyCells, Value::EmptyCells(v)) => set_rare_inherited!(style, empty_cells, v),
         (UserSelect, Value::UserSelect(v)) => style.rare_inherited_mut().user_select = v,
         (WebkitUserModify, Value::UserModify(v)) => style.rare_inherited_mut().user_modify = v,
         (Hyphens, Value::Hyphens(v)) => style.rare_inherited_mut().hyphens = v,
@@ -4919,17 +4998,33 @@ pub fn apply(
         (BorderImageRepeat, Value::BorderImageRepeat(horizontal, vertical)) => {
             set_rare!(style, border_image.repeat, (horizontal, vertical))
         }
-        (TransitionProperty, Value::TransitionProperties(v)) => style.transitions.property = v,
+        (TransitionProperty, Value::TransitionProperties(v)) => {
+            set_transitions!(style, property, v)
+        }
         (TransitionDuration, Value::Times(v)) => {
-            style.transitions.duration = v.iter().map(|t| t.seconds()).collect();
+            set_transitions!(
+                style,
+                duration,
+                v.iter().map(|t| t.seconds()).collect::<Arc<[_]>>()
+            );
         }
         (TransitionTimingFunction, Value::Easings(v)) => {
-            style.transitions.timing_function = v.iter().map(SpecifiedEasing::compute).collect();
+            set_transitions!(
+                style,
+                timing_function,
+                v.iter().map(SpecifiedEasing::compute).collect::<Arc<[_]>>()
+            );
         }
         (TransitionDelay, Value::Times(v)) => {
-            style.transitions.delay = v.iter().map(|t| t.seconds()).collect();
+            set_transitions!(
+                style,
+                delay,
+                v.iter().map(|t| t.seconds()).collect::<Arc<[_]>>()
+            );
         }
-        (TransitionBehavior, Value::TransitionBehaviors(v)) => style.transitions.behavior = v,
+        (TransitionBehavior, Value::TransitionBehaviors(v)) => {
+            set_transitions!(style, behavior, v)
+        }
         (AnimationDuration, Value::AnimationDurations(v)) => {
             style.rare_mut().animations.duration =
                 v.iter().map(|t| t.map_or(0.0, |t| t.seconds())).collect();
@@ -4993,9 +5088,20 @@ pub fn finish(style: &mut ComputedStyle, parent: &ComputedStyle) {
     if !Arc::ptr_eq(&decorations, &style.rare_inherited.applied_text_decorations) {
         style.rare_inherited_mut().applied_text_decorations = decorations;
     }
-    for i in 0..4 {
-        if !side_mut(&mut style.border_style, i).is_drawn() {
-            *side_mut(&mut style.border_width, i) = 0.0;
+    if computed_style::BorderData::is_cascade_start(&style.border)
+        || (style.border.style == computed_style::Sides::all(computed_style::BorderStyle::None)
+            && style.border.color
+                == computed_style::Sides::all(computed_style::StyleColor::CurrentColor))
+    {
+        style.border = computed_style::BorderData::initial_arc();
+    } else if (0..4)
+        .any(|i| !side(&style.border.style, i).is_drawn() && *side(&style.border.width, i) != 0.0)
+    {
+        let border = style.border_mut();
+        for i in 0..4 {
+            if !side(&border.style, i).is_drawn() {
+                *side_mut(&mut border.width, i) = 0.0;
+            }
         }
     }
 }
@@ -5007,18 +5113,12 @@ thread_local! {
 }
 
 /// Where cascading an element with parent style `parent` starts: its
-/// inherited properties, the others initial. The border and outline
-/// widths start at `medium`, their initial value: [`finish`] zeroes the
-/// borders whose style ends up `none`, which is what the initial computed
-/// style (`ComputedStyle::initial`) has.
+/// inherited properties, the others initial. The border widths start at
+/// `medium` via the shared cascade-start singleton: [`finish`] swaps back
+/// to the initial border singleton (or zeroes undrawn sides if border
+/// declarations ran).
 pub fn cascade_start(parent: &ComputedStyle) -> ComputedStyle {
-    // `medium`'s width, which depends on nothing.
-    let medium = 3.0;
-    ComputedStyle {
-        border_width: computed_style::Sides::all(medium),
-        outline_width: medium,
-        ..ComputedStyle::inherit(parent)
-    }
+    ComputedStyle::inherit_for_cascade(parent)
 }
 
 /// Which corner `id` is, in `border-radius` order.
@@ -5079,7 +5179,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
     let side_of = |ids: [LonghandId; 4]| ids.iter().position(|&i| i == id);
     match id {
         Display => to.display = from.display,
-        BoxSizing => to.box_sizing = from.box_sizing,
+        BoxSizing => set_box!(to, box_sizing, from.box_data.box_sizing),
         Position => to.position = from.position,
         Float => to.float = from.float,
         Clear => to.clear = from.clear,
@@ -5090,19 +5190,25 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         ListStyleType => {
             to.rare_inherited_mut().list_style_type = from.rare_inherited.list_style_type.clone()
         }
-        ListStylePosition => to.list_style_position = from.list_style_position,
+        ListStylePosition => {
+            set_rare_inherited!(
+                to,
+                list_style_position,
+                from.rare_inherited.list_style_position
+            )
+        }
         ListStyleImage => {}
-        Width => to.width = from.width,
-        Height => to.height = from.height,
-        MinWidth => to.min_width = from.min_width,
-        MinHeight => to.min_height = from.min_height,
-        MaxWidth => to.max_width = from.max_width,
-        MaxHeight => to.max_height = from.max_height,
-        BoxShadow => to.box_shadow = from.box_shadow.clone(),
-        OutlineWidth => to.outline_width = from.outline_width,
-        OutlineStyle => to.outline_style = from.outline_style,
-        OutlineColor => to.outline_color = from.outline_color,
-        OutlineOffset => to.outline_offset = from.outline_offset,
+        Width => set_box!(to, width, from.box_data.width),
+        Height => set_box!(to, height, from.box_data.height),
+        MinWidth => set_box!(to, min_width, from.box_data.min_width),
+        MinHeight => set_box!(to, min_height, from.box_data.min_height),
+        MaxWidth => set_box!(to, max_width, from.box_data.max_width),
+        MaxHeight => set_box!(to, max_height, from.box_data.max_height),
+        BoxShadow => set_effects!(to, box_shadow, from.effects.box_shadow.clone()),
+        OutlineWidth => set_rare!(to, outline_width, from.rare.outline_width),
+        OutlineStyle => set_rare!(to, outline_style, from.rare.outline_style),
+        OutlineColor => set_rare!(to, outline_color, from.rare.outline_color),
+        OutlineOffset => set_rare!(to, outline_offset, from.rare.outline_offset),
         BackgroundColor => to.background_color = from.background_color,
         BackgroundImage => {
             to.backgrounds_mut().background_image = from.backgrounds.background_image.clone()
@@ -5158,9 +5264,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Opacity => to.opacity = from.opacity,
         OverflowX => to.overflow_x = from.overflow_x,
         OverflowY => to.overflow_y = from.overflow_y,
-        Transform => to.transform = from.transform.clone(),
-        TransformOrigin => to.rare_mut().transform_origin = from.rare.transform_origin,
-        TransformBox => to.rare_mut().transform_box = from.rare.transform_box,
+        Transform => set_effects!(to, transform, from.effects.transform.clone()),
+        TransformOrigin => set_effects!(to, transform_origin, from.effects.transform_origin),
+        TransformBox => set_effects!(to, transform_box, from.effects.transform_box),
         ObjectFit => to.rare_mut().object_fit = from.rare.object_fit,
         ObjectPosition => to.rare_mut().object_position = from.rare.object_position,
         WebkitBoxOrient => to.rare_mut().box_orient = from.rare.box_orient,
@@ -5173,19 +5279,19 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Contain => to.rare_mut().contain = from.rare.contain,
         Clip => to.rare_mut().clip = from.rare.clip,
         ClipPath => to.rare_mut().clip_path = from.rare.clip_path.clone(),
-        FlexDirection => to.flex_direction = from.flex_direction,
-        FlexWrap => to.flex_wrap = from.flex_wrap,
-        FlexGrow => to.flex_grow = from.flex_grow,
-        FlexShrink => to.flex_shrink = from.flex_shrink,
-        FlexBasis => to.flex_basis = from.flex_basis,
-        Order => to.order = from.order,
-        JustifyContent => to.justify_content = from.justify_content,
-        AlignContent => to.align_content = from.align_content,
-        AlignItems => to.align_items = from.align_items,
-        AlignSelf => to.align_self = from.align_self,
-        RowGap => to.row_gap = from.row_gap,
-        ColumnGap => to.column_gap = from.column_gap,
-        ZIndex => to.z_index = from.z_index,
+        FlexDirection => set_flex!(to, flex_direction, from.flex.flex_direction),
+        FlexWrap => set_flex!(to, flex_wrap, from.flex.flex_wrap),
+        FlexGrow => set_flex!(to, flex_grow, from.flex.flex_grow),
+        FlexShrink => set_flex!(to, flex_shrink, from.flex.flex_shrink),
+        FlexBasis => set_flex!(to, flex_basis, from.flex.flex_basis),
+        Order => set_flex!(to, order, from.flex.order),
+        JustifyContent => set_flex!(to, justify_content, from.flex.justify_content),
+        AlignContent => set_flex!(to, align_content, from.flex.align_content),
+        AlignItems => set_flex!(to, align_items, from.flex.align_items),
+        AlignSelf => set_flex!(to, align_self, from.flex.align_self),
+        RowGap => set_flex!(to, row_gap, from.flex.row_gap),
+        ColumnGap => set_flex!(to, column_gap, from.flex.column_gap),
+        ZIndex => set_box!(to, z_index, from.box_data.z_index),
         GridTemplateColumns => {
             to.rare_mut().grid_template_columns = from.rare.grid_template_columns.clone()
         }
@@ -5200,8 +5306,8 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         GridRowEnd => to.rare_mut().grid_row_end = from.rare.grid_row_end.clone(),
         GridColumnStart => to.rare_mut().grid_column_start = from.rare.grid_column_start.clone(),
         GridColumnEnd => to.rare_mut().grid_column_end = from.rare.grid_column_end.clone(),
-        JustifyItems => to.justify_items = from.justify_items,
-        JustifySelf => to.justify_self = from.justify_self,
+        JustifyItems => set_flex!(to, justify_items, from.flex.justify_items),
+        JustifySelf => set_flex!(to, justify_self, from.flex.justify_self),
         Color => to.color = from.color,
         FontFamily => set_font!(to, family, from.font.family.clone()),
         FontSize => set_font!(to, size, from.font.size),
@@ -5238,7 +5344,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TextAlign => to.text_align = from.text_align,
         Direction => to.rare_inherited_mut().direction = from.rare_inherited.direction,
         UnicodeBidi => to.unicode_bidi = from.unicode_bidi,
-        VerticalAlign => to.vertical_align = from.vertical_align,
+        VerticalAlign => set_box!(to, vertical_align, from.box_data.vertical_align),
         WhiteSpaceCollapse => to.white_space_collapse = from.white_space_collapse,
         TextWrapMode => to.text_wrap_mode = from.text_wrap_mode,
         TextTransform => to.text_transform = from.text_transform,
@@ -5282,7 +5388,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.rare_inherited_mut().text_security = from.rare_inherited.text_security
         }
         PointerEvents => to.pointer_events = from.pointer_events,
-        BorderCollapse => to.border_collapse = from.border_collapse,
+        BorderCollapse => {
+            set_rare_inherited!(to, border_collapse, from.rare_inherited.border_collapse)
+        }
         WebkitBorderHorizontalSpacing => {
             to.rare_inherited_mut().border_spacing.horizontal =
                 from.rare_inherited.border_spacing.horizontal
@@ -5292,8 +5400,8 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
                 from.rare_inherited.border_spacing.vertical
         }
         TableLayout => to.table_layout = from.table_layout,
-        CaptionSide => to.caption_side = from.caption_side,
-        EmptyCells => to.empty_cells = from.empty_cells,
+        CaptionSide => set_rare_inherited!(to, caption_side, from.rare_inherited.caption_side),
+        EmptyCells => set_rare_inherited!(to, empty_cells, from.rare_inherited.empty_cells),
         UserSelect => to.rare_inherited_mut().user_select = from.rare_inherited.user_select,
         WebkitUserModify => to.rare_inherited_mut().user_modify = from.rare_inherited.user_modify,
         Hyphens => to.rare_inherited_mut().hyphens = from.rare_inherited.hyphens,
@@ -5328,13 +5436,17 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         BorderImageWidth => to.rare_mut().border_image.width = from.rare.border_image.width,
         BorderImageOutset => to.rare_mut().border_image.outset = from.rare.border_image.outset,
         BorderImageRepeat => to.rare_mut().border_image.repeat = from.rare.border_image.repeat,
-        TransitionProperty => to.transitions.property = from.transitions.property.clone(),
-        TransitionDuration => to.transitions.duration = from.transitions.duration.clone(),
+        TransitionProperty => set_transitions!(to, property, from.transitions.property.clone()),
+        TransitionDuration => set_transitions!(to, duration, from.transitions.duration.clone()),
         TransitionTimingFunction => {
-            to.transitions.timing_function = from.transitions.timing_function.clone();
+            set_transitions!(
+                to,
+                timing_function,
+                from.transitions.timing_function.clone()
+            );
         }
-        TransitionDelay => to.transitions.delay = from.transitions.delay.clone(),
-        TransitionBehavior => to.transitions.behavior = from.transitions.behavior.clone(),
+        TransitionDelay => set_transitions!(to, delay, from.transitions.delay.clone()),
+        TransitionBehavior => set_transitions!(to, behavior, from.transitions.behavior.clone()),
         AnimationDuration => {
             to.rare_mut().animations.duration = from.rare.animations.duration.clone()
         }
@@ -5366,17 +5478,35 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         _ => {
             if let Some(i) = side_of(MARGIN) {
-                *side_mut(&mut to.margin, i) = *side(&from.margin, i);
+                let value = *side(&from.surround.margin, i);
+                if *side(&to.surround.margin, i) != value {
+                    *side_mut(&mut to.surround_mut().margin, i) = value;
+                }
             } else if let Some(i) = side_of(PADDING) {
-                *side_mut(&mut to.padding, i) = *side(&from.padding, i);
+                let value = *side(&from.surround.padding, i);
+                if *side(&to.surround.padding, i) != value {
+                    *side_mut(&mut to.surround_mut().padding, i) = value;
+                }
             } else if let Some(i) = side_of(INSET) {
-                *side_mut(&mut to.inset, i) = *side(&from.inset, i);
+                let value = *side(&from.surround.inset, i);
+                if *side(&to.surround.inset, i) != value {
+                    *side_mut(&mut to.surround_mut().inset, i) = value;
+                }
             } else if let Some(i) = side_of(BORDER_WIDTH) {
-                *side_mut(&mut to.border_width, i) = *side(&from.border_width, i);
+                let value = *side(&from.border.width, i);
+                if *side(&to.border.width, i) != value {
+                    *side_mut(&mut to.border_mut().width, i) = value;
+                }
             } else if let Some(i) = side_of(BORDER_STYLE) {
-                *side_mut(&mut to.border_style, i) = *side(&from.border_style, i);
+                let value = *side(&from.border.style, i);
+                if *side(&to.border.style, i) != value {
+                    *side_mut(&mut to.border_mut().style, i) = value;
+                }
             } else if let Some(i) = side_of(BORDER_COLOR) {
-                *side_mut(&mut to.border_color, i) = *side(&from.border_color, i);
+                let value = *side(&from.border.color, i);
+                if *side(&to.border.color, i) != value {
+                    *side_mut(&mut to.border_mut().color, i) = value;
+                }
             } else if BORDER_RADIUS.contains(&id) {
                 let i = corner(id);
                 *corner_mut(&mut to.rare_mut().border_radius, i) =

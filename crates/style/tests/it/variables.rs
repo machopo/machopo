@@ -36,10 +36,10 @@ fn var_substitutes_and_custom_properties_inherit() {
          <div id=outer><div id=inner><div id=deep></div></div></div>",
     );
     assert_eq!(s["outer"].color, rgb(1, 2, 3));
-    assert_eq!(s["outer"].width, px(10.0));
-    assert_eq!(s["inner"].width, px(20.0));
+    assert_eq!(s["outer"].box_data.width, px(10.0));
+    assert_eq!(s["inner"].box_data.width, px(20.0));
     // Inherited from #inner, not the root.
-    assert_eq!(s["deep"].width, px(20.0));
+    assert_eq!(s["deep"].box_data.width, px(20.0));
     assert_eq!(var(&s, "deep", "--c"), "rgb(1, 2, 3)");
     assert_eq!(var(&s, "deep", "--w"), "20px");
     // Not set: the empty string.
@@ -64,22 +64,22 @@ fn fallbacks_and_invalid_at_computed_value_time() {
          </style>
          <body><p id=a><p id=b><p id=c><p id=d><p id=e><p id=f><p id=g><p id=h></body>",
     );
-    assert_eq!(s["a"].width, px(5.0));
-    assert_eq!(s["b"].width, px(7.0));
+    assert_eq!(s["a"].box_data.width, px(5.0));
+    assert_eq!(s["b"].box_data.width, px(7.0));
     // The winning declaration doesn't substitute: `unset`, not the
     // earlier rule's red. `color` inherits.
     assert_eq!(s["c"].color, rgb(9, 9, 9));
     // `width` doesn't: its initial value.
-    assert_eq!(s["d"].width, Size::Auto);
+    assert_eq!(s["d"].box_data.width, Size::Auto);
     // Substitutes, but not as a width.
-    assert_eq!(s["e"].width, Size::Auto);
+    assert_eq!(s["e"].box_data.width, Size::Auto);
     // An empty fallback: nothing, which isn't a width.
-    assert_eq!(s["f"].width, Size::Auto);
+    assert_eq!(s["f"].box_data.width, Size::Auto);
     // An empty value substitutes as nothing.
-    assert_eq!(s["g"].width, px(4.0));
+    assert_eq!(s["g"].box_data.width, px(4.0));
     assert_eq!(var(&s, "g", "--empty"), "");
     // A fallback that fails fails the whole value: invalid, not empty.
-    assert_eq!(s["h"].width, px(5.0));
+    assert_eq!(s["h"].box_data.width, px(5.0));
 }
 
 #[test]
@@ -106,8 +106,8 @@ fn cycles_are_invalid_and_references_to_them_take_their_fallback() {
     // Not in it: it refers to one in it, and takes its own fallback.
     assert_eq!(var(&s, "a", "--outside"), "3px");
     assert_eq!(var(&s, "a", "--uses-fine"), "4px");
-    assert_eq!(s["a"].width, px(9.0));
-    assert_eq!(s["a"].height, px(3.0));
+    assert_eq!(s["a"].box_data.width, px(9.0));
+    assert_eq!(s["a"].box_data.height, px(3.0));
 }
 
 #[test]
@@ -121,11 +121,11 @@ fn custom_properties_cascade_like_any_other() {
          <div id=a style='--h: 3px; width: var(--w); height: var(--h)'></div>
          <div id=b style='width: var(--W, 6px); height: var(--w)'></div>",
     );
-    assert_eq!(s["a"].width, px(1.0));
-    assert_eq!(s["a"].height, px(3.0));
+    assert_eq!(s["a"].box_data.width, px(1.0));
+    assert_eq!(s["a"].box_data.height, px(3.0));
     // Names are case-sensitive.
-    assert_eq!(s["b"].width, px(5.0));
-    assert_eq!(s["b"].height, px(1.0));
+    assert_eq!(s["b"].box_data.width, px(5.0));
+    assert_eq!(s["b"].box_data.height, px(1.0));
 }
 
 #[test]
@@ -148,11 +148,11 @@ fn css_wide_keywords() {
          </div>",
     );
     // `initial` is the guaranteed-invalid value.
-    assert_eq!(s["initial"].width, px(1.0));
+    assert_eq!(s["initial"].box_data.width, px(1.0));
     assert_eq!(var(&s, "initial", "--x"), "");
-    assert_eq!(s["inherit-child"].width, px(4.0));
+    assert_eq!(s["inherit-child"].box_data.width, px(4.0));
     // Custom properties inherit: `unset` is `inherit`.
-    assert_eq!(s["unset-child"].width, px(6.0));
+    assert_eq!(s["unset-child"].box_data.width, px(6.0));
     // A CSS-wide keyword from a fallback works as one.
     assert_eq!(s["fallback"].color, rgb(5, 5, 5));
 }
@@ -171,7 +171,7 @@ fn shorthands_substitute_into_each_longhand() {
     );
     let lp = |v| LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
     assert_eq!(
-        s["a"].margin,
+        s["a"].surround.margin,
         Sides {
             top: lp(1.0),
             right: lp(2.0),
@@ -180,12 +180,12 @@ fn shorthands_substitute_into_each_longhand() {
         }
     );
     // The shorthand doesn't substitute: every longhand is `unset`.
-    assert_eq!(s["b"].margin, Sides::all(lp(0.0)));
-    assert_eq!(s["c"].border_width, Sides::all(2.0));
-    assert_eq!(s["c"].border_color.top, StyleColor::Rgba(rgb(1, 2, 3)));
+    assert_eq!(s["b"].surround.margin, Sides::all(lp(0.0)));
+    assert_eq!(s["c"].border.width, Sides::all(2.0));
+    assert_eq!(s["c"].border.color.top, StyleColor::Rgba(rgb(1, 2, 3)));
     // A longhand that doesn't substitute: only it is `unset`.
-    assert_eq!(s["d"].margin.top, lp(7.0));
-    assert_eq!(s["d"].margin.left, lp(0.0));
+    assert_eq!(s["d"].surround.margin.top, lp(7.0));
+    assert_eq!(s["d"].surround.margin.left, lp(0.0));
 }
 
 #[test]
@@ -202,10 +202,10 @@ fn substitution_is_of_tokens() {
          <p id=a><p id=b><p id=c><p id=d><p id=e>",
     );
     // A number then an identifier, not `10px`.
-    assert_eq!(s["a"].width, Size::Auto);
-    assert_eq!(s["b"].width, Size::Auto);
-    assert_eq!(s["c"].width, px(5.0));
-    assert_eq!(s["d"].width, Size::Auto);
+    assert_eq!(s["a"].box_data.width, Size::Auto);
+    assert_eq!(s["b"].box_data.width, Size::Auto);
+    assert_eq!(s["c"].box_data.width, px(5.0));
+    assert_eq!(s["d"].box_data.width, Size::Auto);
     // Kept apart where they would run together, as written elsewhere.
     assert_eq!(var(&s, "d", "--twice"), "5px/**/5px");
     assert_eq!(var(&s, "e", "--cat"), "a 10 b");
@@ -224,7 +224,7 @@ fn values_compute_where_they_are_used() {
          <div id=outer><p id=inner></div><p id=rem>",
     );
     // `em` is the element's own, at the `var()`.
-    assert_eq!(s["inner"].width, px(40.0));
+    assert_eq!(s["inner"].box_data.width, px(40.0));
     assert_eq!(var(&s, "inner", "--w"), "2em");
     assert_eq!(s["rem"].font.size, 30.0);
 }
@@ -241,7 +241,7 @@ fn substitution_has_a_limit() {
     ));
     assert_eq!(var(&s, "a", "--v30"), "");
     assert_eq!(var(&s, "a", "--v3").len(), "xx xx xx xx xx xx xx xx".len());
-    assert_eq!(s["a"].width, px(8.0));
+    assert_eq!(s["a"].box_data.width, px(8.0));
 }
 
 #[test]
@@ -251,7 +251,7 @@ fn a_style_attribute_and_presentation_attributes_take_var() {
          <p id=a style='width: var(--w)'>
          <svg><rect id=r fill='var(--fill)' /></svg>",
     );
-    assert_eq!(s["a"].width, px(12.0));
+    assert_eq!(s["a"].box_data.width, px(12.0));
     assert_eq!(
         s["r"].svg.fill,
         computed_style::SvgPaint::Color(StyleColor::Rgba(rgb(1, 2, 3)))
@@ -372,9 +372,9 @@ fn a_css_wide_keyword_after_substitution_is_one() {
          <div id=outer><p id=initial><p id=inherit><p id=literal></div>",
     );
     assert_eq!(var(&s, "initial", "--x"), "");
-    assert_eq!(s["initial"].width, px(1.0));
+    assert_eq!(s["initial"].box_data.width, px(1.0));
     assert_eq!(var(&s, "inherit", "--x"), "3px");
-    assert_eq!(s["inherit"].width, px(3.0));
+    assert_eq!(s["inherit"].box_data.width, px(3.0));
     assert_eq!(var(&s, "literal", "--x"), "initial x");
 }
 
@@ -457,6 +457,6 @@ fn the_cascade_reads_the_inline_style_cssom_left() {
     page.recalc();
     let style = page.style("a");
     let lp = |v| LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
-    assert_eq!(style.margin.top, lp(10.0));
-    assert_eq!(style.margin.left, lp(4.0));
+    assert_eq!(style.surround.margin.top, lp(10.0));
+    assert_eq!(style.surround.margin.left, lp(4.0));
 }

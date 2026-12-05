@@ -1183,7 +1183,7 @@ impl BoxTree {
                     table::TablePart::of(style.display),
                     Some(table::TablePart::ColumnGroup | table::TablePart::Column)
                 ) || (table::TablePart::of(style.display).is_some()
-                    && style.border_collapse == BorderCollapse::Collapse) =>
+                    && style.rare_inherited.border_collapse == BorderCollapse::Collapse) =>
             {
                 StyleDifference::Layout
             }
@@ -1543,7 +1543,7 @@ impl BoxTree {
         }
         let parent_id = dom.id(parent);
         if parent_style.display == Display::ListItem
-            && parent_style.list_style_position == ListStylePosition::Inside
+            && parent_style.rare_inherited.list_style_position == ListStylePosition::Inside
             && let Some((style, text)) = self.marker_content(dom, parent)
         {
             let owner = Owner {
@@ -1857,7 +1857,7 @@ impl BoxTree {
         }
         let style = &self.boxes[index].style;
         if style.display != Display::ListItem
-            || style.list_style_position != ListStylePosition::Outside
+            || style.rare_inherited.list_style_position != ListStylePosition::Outside
         {
             return;
         }

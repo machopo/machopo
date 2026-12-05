@@ -287,14 +287,14 @@ fn lengths_and_percentages() {
     interpolate(id("width"), &a, &b, -1.0, &mut out);
     assert!(
         matches!(
-            out.width,
+            out.box_data.width,
             computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Calc {
                 non_negative: true,
                 ..
             })
         ),
         "{:?}",
-        out.width
+        out.box_data.width
     );
     // A flow-relative longhand animates its physical one.
     assert_at("margin-inline-start", "0px", "20px", &[(0.5, "10px")]);
@@ -393,7 +393,7 @@ fn colors() {
     let mut out = a.clone();
     interpolate(id("border-top-color"), &a, &b, 0.5, &mut out);
     assert_eq!(
-        out.border_color.top,
+        out.border.color.top,
         computed_style::StyleColor::CurrentColor
     );
     assert_at("fill", "red", "blue", &[(0.5, "rgb(128, 0, 128)")]);

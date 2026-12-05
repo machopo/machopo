@@ -2598,9 +2598,9 @@ impl SvgNonInherited {
     }
 }
 
-/// The inherited properties of `ComputedStyle` (`font`, `rare_inherited`,
-/// and `svg` are shared whole): one list, so that `inherit` and
-/// `same_inherited` can't disagree.
+/// The inline inherited properties of `ComputedStyle` (`font`,
+/// `rare_inherited`, and `svg` are shared whole): one list, so that
+/// `inherit` and `same_inherited` can't disagree.
 macro_rules! inherited {
     ($then:ident) => {
         $then!(
@@ -2610,16 +2610,216 @@ macro_rules! inherited {
             white_space_collapse,
             text_wrap_mode,
             text_transform,
-            list_style_position,
             visibility,
             pointer_events,
             inside_blocking_wheel_event_handler,
-            border_collapse,
-            caption_side,
-            empty_cells,
             variables
         )
     };
+}
+
+/// Box sizing, dimensions, `vertical-align`, and stacking order
+/// (`z-index`), in an `Arc` shared until one is set
+/// (`ComputedStyle::box_data_mut`; Blink's `StyleBoxData`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxData {
+    pub box_sizing: BoxSizing,
+    pub width: Size,
+    pub height: Size,
+    pub min_width: LengthPercentageOrAuto,
+    pub min_height: LengthPercentageOrAuto,
+    pub max_width: LengthPercentageOrNone,
+    pub max_height: LengthPercentageOrNone,
+    pub vertical_align: VerticalAlign,
+    /// `None` is `auto`.
+    pub z_index: Option<i32>,
+    /// `z_index` where it applies, `None` elsewhere (Blink's
+    /// `EffectiveZIndex`): on positioned boxes, and on flex and grid
+    /// items. Style sets it, knowing the parent.
+    pub effective_z_index: Option<i32>,
+}
+
+impl BoxData {
+    pub fn initial() -> Self {
+        Self {
+            box_sizing: BoxSizing::ContentBox,
+            width: Size::Auto,
+            height: Size::Auto,
+            min_width: LengthPercentageOrAuto::Auto,
+            min_height: LengthPercentageOrAuto::Auto,
+            max_width: LengthPercentageOrNone::None,
+            max_height: LengthPercentageOrNone::None,
+            vertical_align: VerticalAlign::Baseline,
+            z_index: None,
+            effective_z_index: None,
+        }
+    }
+}
+
+/// Box surround lengths (`margin`, `padding`, `inset`), in an `Arc` shared
+/// until one is set (`ComputedStyle::surround_mut`; Blink's
+/// `StyleSurroundData`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurroundData {
+    pub margin: Sides<LengthPercentageOrAuto>,
+    pub padding: Sides<LengthPercentage>,
+    /// `top`, `right`, `bottom` and `left`.
+    pub inset: Sides<LengthPercentageOrAuto>,
+}
+
+impl SurroundData {
+    pub fn initial() -> Self {
+        Self {
+            margin: Sides::all(LengthPercentageOrAuto::LengthPercentage(
+                LengthPercentage::ZERO,
+            )),
+            padding: Sides::all(LengthPercentage::ZERO),
+            inset: Sides {
+                top: LengthPercentageOrAuto::Auto,
+                right: LengthPercentageOrAuto::Auto,
+                bottom: LengthPercentageOrAuto::Auto,
+                left: LengthPercentageOrAuto::Auto,
+            },
+        }
+    }
+}
+
+/// Border width, style, and color on all four sides, in an `Arc` shared
+/// until one is set (`ComputedStyle::border_mut`; Blink's `BorderData`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderData {
+    /// 0 on every side whose style is `none`.
+    pub width: Sides<f32>,
+    pub style: Sides<BorderStyle>,
+    pub color: Sides<StyleColor>,
+}
+
+impl BorderData {
+    pub fn initial() -> Self {
+        Self {
+            // `medium`, computed to 0 because the style is `none`.
+            width: Sides::all(0.0),
+            style: Sides::all(BorderStyle::None),
+            color: Sides::all(StyleColor::CurrentColor),
+        }
+    }
+
+    fn cascade_start() -> Self {
+        Self {
+            // `medium` (3 px): `css::properties::finish` zeroes sides whose
+            // style ends up `none` (or swaps back to `initial_arc()` when no
+            // border property was written).
+            width: Sides::all(3.0),
+            style: Sides::all(BorderStyle::None),
+            color: Sides::all(StyleColor::CurrentColor),
+        }
+    }
+
+    /// Shared initial `BorderData` (`width: 0`, `style: none`), pointer-equal
+    /// to `ComputedStyle::initial().border`.
+    pub fn initial_arc() -> Arc<Self> {
+        INITIAL.with(|initial| initial.border.clone())
+    }
+
+    /// Shared cascade-start `BorderData` (`width: 3px`, `style: none`).
+    pub fn cascade_start_arc() -> Arc<Self> {
+        CASCADE_START_BORDER.with(Arc::clone)
+    }
+
+    /// Whether `border` is still the untouched cascade-start singleton.
+    pub fn is_cascade_start(border: &Arc<Self>) -> bool {
+        CASCADE_START_BORDER.with(|start| Arc::ptr_eq(border, start))
+    }
+}
+
+/// Flex and grid alignment/gap properties, in an `Arc` shared until one is
+/// set (`ComputedStyle::flex_mut`; Blink's `StyleFlexibleBoxData`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlexData {
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    /// Non-negative.
+    pub flex_grow: f32,
+    /// Non-negative.
+    pub flex_shrink: f32,
+    pub flex_basis: FlexBasis,
+    /// Where a flex item goes among its siblings: the container lays them
+    /// out, and paints them, in `order`-modified document order.
+    pub order: i32,
+    pub justify_content: ContentAlignment,
+    pub align_content: ContentAlignment,
+    pub align_items: ItemAlignment,
+    /// `None` is `auto`: the parent's `align-items`.
+    pub align_self: Option<ItemAlignment>,
+    /// Non-negative; `normal` is 0, which it is for flex containers.
+    pub row_gap: LengthPercentage,
+    pub column_gap: LengthPercentage,
+    /// `legacy`, the initial value, is `normal` with no inheritance of
+    /// `left` / `right` / `center`, which aren't supported.
+    pub justify_items: ItemAlignment,
+    /// `None` is `auto`: the parent's `justify-items`.
+    pub justify_self: Option<ItemAlignment>,
+}
+
+impl FlexData {
+    pub fn initial() -> Self {
+        Self {
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Nowrap,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: FlexBasis::Size(Size::Auto),
+            order: 0,
+            justify_content: ContentAlignment::Normal,
+            align_content: ContentAlignment::Normal,
+            align_items: ItemAlignment::Normal,
+            align_self: None,
+            row_gap: LengthPercentage::ZERO,
+            column_gap: LengthPercentage::ZERO,
+            justify_items: ItemAlignment::Normal,
+            justify_self: None,
+        }
+    }
+}
+
+/// Transform and box-shadow properties, kept in a lightweight `Arc` group
+/// separate from `RareNonInherited` so setting or animating `transform`
+/// avoids copying rare data (`ComputedStyle::effects_mut`; Blink's
+/// `StyleTransformData`).
+#[derive(Debug, Clone)]
+pub struct EffectsData {
+    /// Empty for `none`.
+    pub transform: Arc<[TransformOperation]>,
+    pub transform_origin: TransformOrigin,
+    pub transform_box: TransformBox,
+    /// `box-shadow`, the first on top; empty for `none`.
+    pub box_shadow: Arc<[BoxShadow]>,
+}
+
+impl PartialEq for EffectsData {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            transform,
+            transform_origin,
+            transform_box,
+            box_shadow,
+        } = self;
+        arc_eq(transform, &other.transform)
+            && *transform_origin == other.transform_origin
+            && *transform_box == other.transform_box
+            && arc_eq(box_shadow, &other.box_shadow)
+    }
+}
+
+impl EffectsData {
+    pub fn initial() -> Self {
+        Self {
+            transform: Arc::new([]),
+            transform_origin: TransformOrigin::CENTER,
+            transform_box: TransformBox::ViewBox,
+            box_shadow: Arc::new([]),
+        }
+    }
 }
 
 /// `ComputedStyle`'s non-inherited properties most elements leave
@@ -2655,8 +2855,6 @@ pub struct RareNonInherited {
     pub counter_set: Arc<[CounterChange]>,
     /// Only `::before`'s, `::after`'s and `::marker`'s generate anything.
     pub content: Content,
-    pub transform_origin: TransformOrigin,
-    pub transform_box: TransformBox,
     pub object_fit: ObjectFit,
     pub object_position: Position2D,
     /// The `-webkit-box` longhands: they apply to a `-webkit-box` and its
@@ -2689,6 +2887,11 @@ pub struct RareNonInherited {
     pub scroll_behavior: ScrollBehavior,
     pub overflow_anchor: OverflowAnchor,
     pub border_image: BorderImage,
+    /// As written, whatever the style (css-ui 4: unlike a border's).
+    pub outline_width: f32,
+    pub outline_style: OutlineStyle,
+    pub outline_color: StyleColor,
+    pub outline_offset: f32,
 }
 
 /// `ComputedStyle`'s font properties, in an `Arc` it shares with its parent
@@ -2737,6 +2940,7 @@ pub struct FontDescription {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareInherited {
     pub list_style_type: ListStyleType,
+    pub list_style_position: ListStylePosition,
     /// px; `None` is `normal`, which 0 computes to as well (Chrome).
     pub letter_spacing: Option<f32>,
     /// px; `normal` is 0, as Chrome computes it.
@@ -2761,6 +2965,9 @@ pub struct RareInherited {
     pub text_underline_position: TextUnderlinePosition,
     pub text_security: TextSecurity,
     pub border_spacing: BorderSpacing,
+    pub border_collapse: BorderCollapse,
+    pub caption_side: CaptionSide,
+    pub empty_cells: EmptyCells,
     pub user_select: UserSelect,
     pub user_modify: UserModify,
     pub hyphens: Hyphens,
@@ -2893,35 +3100,21 @@ pub struct Backgrounds {
     pub background_origin: Arc<[BackgroundBox]>,
 }
 
-/// The computed style of one element.
+/// The computed style of one element: highest-frequency core scalars inline,
+/// bulk and rare property groups behind `Arc` (Blink's `ComputedStyleBase`
+/// layout).
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
+    // Inline non-inherited core.
     pub display: Display,
     /// `display` before blockification (Blink's `OriginalDisplay`): an
     /// out-of-flow box's static position is where it would have been as
     /// the inline-level or block-level box it was.
     pub original_display: Display,
-    pub box_sizing: BoxSizing,
-    pub width: Size,
-    pub height: Size,
-    pub min_width: LengthPercentageOrAuto,
-    pub min_height: LengthPercentageOrAuto,
-    pub max_width: LengthPercentageOrNone,
-    pub max_height: LengthPercentageOrNone,
-    pub margin: Sides<LengthPercentageOrAuto>,
     pub position: Position,
     /// `none` for an out-of-flow box (CSS 2 § 9.7).
     pub float: Float,
     pub clear: Clear,
-    /// `top`, `right`, `bottom` and `left`.
-    pub inset: Sides<LengthPercentageOrAuto>,
-    pub padding: Sides<LengthPercentage>,
-    /// 0 on every side whose style is `none`.
-    pub border_width: Sides<f32>,
-    pub border_style: Sides<BorderStyle>,
-    pub border_color: Sides<StyleColor>,
-    /// `box-shadow`, the first on top; empty for `none`.
-    pub box_shadow: Arc<[BoxShadow]>,
     pub background_color: StyleColor,
     pub text_decoration_line: TextDecorationLine,
     /// 0 to 1.
@@ -2930,59 +3123,34 @@ pub struct ComputedStyle {
     /// isn't computes to `auto` (css-overflow).
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
-    /// Empty for `none`.
-    pub transform: Arc<[TransformOperation]>,
-    pub flex_direction: FlexDirection,
-    pub flex_wrap: FlexWrap,
-    /// Non-negative.
-    pub flex_grow: f32,
-    /// Non-negative.
-    pub flex_shrink: f32,
-    pub flex_basis: FlexBasis,
-    /// Where a flex item goes among its siblings: the container lays them
-    /// out, and paints them, in `order`-modified document order.
-    pub order: i32,
-    pub justify_content: ContentAlignment,
-    pub align_content: ContentAlignment,
-    pub align_items: ItemAlignment,
-    /// `None` is `auto`: the parent's `align-items`.
-    pub align_self: Option<ItemAlignment>,
-    /// Non-negative; `normal` is 0, which it is for flex containers.
-    pub row_gap: LengthPercentage,
-    pub column_gap: LengthPercentage,
-    /// `legacy`, the initial value, is `normal` with no inheritance of
-    /// `left` / `right` / `center`, which aren't supported.
-    pub justify_items: ItemAlignment,
-    /// `None` is `auto`: the parent's `justify-items`.
-    pub justify_self: Option<ItemAlignment>,
-    /// `None` is `auto`.
-    pub z_index: Option<i32>,
-    /// `z_index` where it applies, `None` elsewhere (Blink's
-    /// `EffectiveZIndex`): on positioned boxes, and on flex and grid
-    /// items. Style sets it, knowing the parent.
-    pub effective_z_index: Option<i32>,
-    pub vertical_align: VerticalAlign,
     pub table_layout: TableLayout,
-    /// The `transition-*` longhands.
-    pub transitions: Transitions,
-
-    // Inherited.
-    pub color: Color,
-    /// The font properties: shared with the parent until one is set
-    /// (Blink's `FontDescription`).
-    pub font: Arc<FontDescription>,
-    pub line_height: LineHeight,
-    pub text_align: TextAlign,
-    pub white_space_collapse: WhiteSpaceCollapse,
-    pub text_wrap_mode: TextWrapMode,
-    pub text_transform: TextTransform,
-    pub list_style_position: ListStylePosition,
     /// Not inherited.
     pub text_overflow: TextOverflow,
     /// Not inherited.
     pub appearance: Appearance,
     /// What `appearance` is used as (style's adjustment sets it).
     pub effective_appearance: EffectiveAppearance,
+    /// Not in a group: the UA stylesheet sets it on most block elements
+    /// (`isolate`), which would copy the group for each.
+    pub unicode_bidi: UnicodeBidi,
+    /// A value of it came from a viewport unit (`vw`): it is styled again
+    /// when the viewport changes (Blink's `HasViewportUnits`). Not
+    /// inherited: a child takes the parent's computed px, and is styled
+    /// again with it.
+    pub has_viewport_units: bool,
+    /// A property that doesn't inherit took its parent's value (`inherit`;
+    /// Blink's `HasExplicitInheritance`): the element is styled again when
+    /// its parent's non-inherited values change, not only its inherited
+    /// ones. Not inherited.
+    pub explicit_inheritance: bool,
+
+    // Inline inherited core.
+    pub color: Color,
+    pub line_height: LineHeight,
+    pub text_align: TextAlign,
+    pub white_space_collapse: WhiteSpaceCollapse,
+    pub text_wrap_mode: TextWrapMode,
+    pub text_transform: TextTransform,
     pub visibility: Visibility,
     pub pointer_events: PointerEvents,
     /// The element, or one around it in the flat tree, has a blocking
@@ -2996,44 +3164,42 @@ pub struct ComputedStyle {
     /// updates down the layout tree; machopo's pre-paint walks fragments by
     /// their containing block.
     pub inside_blocking_wheel_event_handler: bool,
-    pub border_collapse: BorderCollapse,
-    pub caption_side: CaptionSide,
-    /// Not in a group: the UA stylesheet sets it on most block elements
-    /// (`isolate`), which would copy the group for each.
-    pub unicode_bidi: UnicodeBidi,
-    pub empty_cells: EmptyCells,
+    /// Custom properties, with `var()` substituted; they all inherit.
+    pub variables: StyleVariables,
+
+    // Inherited `Arc` groups.
+    /// The font properties: shared with the parent until one is set
+    /// (Blink's `FontDescription`).
+    pub font: Arc<FontDescription>,
     /// The inherited properties most elements leave as their parent's:
     /// shared with it until one is set (Blink's `StyleRareInheritedData`).
     pub rare_inherited: Arc<RareInherited>,
     /// Inherited SVG painting properties, shared with the parent until set.
     pub svg: Arc<SvgInherited>,
-    /// Non-inherited SVG stop and shape geometry properties, shared with
-    /// `INITIAL` until set.
-    pub svg_non_inherited: Arc<SvgNonInherited>,
-    /// Custom properties, with `var()` substituted; they all inherit.
-    pub variables: StyleVariables,
-    /// A value of it came from a viewport unit (`vw`): it is styled again
-    /// when the viewport changes (Blink's `HasViewportUnits`). Not
-    /// inherited: a child takes the parent's computed px, and is styled
-    /// again with it.
-    pub has_viewport_units: bool,
-    /// A property that doesn't inherit took its parent's value (`inherit`;
-    /// Blink's `HasExplicitInheritance`): the element is styled again when
-    /// its parent's non-inherited values change, not only its inherited
-    /// ones. Not inherited.
-    pub explicit_inheritance: bool,
-    /// As written, whatever the style (css-ui 4: unlike a border's).
-    pub outline_width: f32,
-    pub outline_style: OutlineStyle,
-    pub outline_color: StyleColor,
-    pub outline_offset: f32,
-    /// The non-inherited properties most elements leave initial (grid,
-    /// animations, `border-radius`, counters, `content`): one
-    /// shared copy until one is set (Blink's `StyleRareNonInheritedData`).
-    pub rare: Arc<RareNonInherited>,
+
+    // Non-inherited `Arc` groups.
+    /// Box sizing, dimensions, `vertical-align`, and `z-index`.
+    pub box_data: Arc<BoxData>,
+    /// `margin`, `padding`, and `inset`.
+    pub surround: Arc<SurroundData>,
+    /// `border-width`, `border-style`, and `border-color`.
+    pub border: Arc<BorderData>,
+    /// Flex and grid alignment/gap properties.
+    pub flex: Arc<FlexData>,
+    /// `transform`, `transform-origin`, `transform-box`, and `box-shadow`.
+    pub effects: Arc<EffectsData>,
+    /// The `transition-*` longhands.
+    pub transitions: Arc<Transitions>,
     /// The background layers' lists (`background-color` apart): shared
     /// until one is set (Blink's `StyleBackgroundData`).
     pub backgrounds: Arc<Backgrounds>,
+    /// Non-inherited SVG stop and shape geometry properties, shared with
+    /// `INITIAL` until set.
+    pub svg_non_inherited: Arc<SvgNonInherited>,
+    /// The non-inherited properties most elements leave initial (grid,
+    /// animations, `border-radius`, `outline`, counters, `content`): one
+    /// shared copy until one is set (Blink's `StyleRareNonInheritedData`).
+    pub rare: Arc<RareNonInherited>,
 }
 
 impl PartialEq for ComputedStyle {
@@ -3041,153 +3207,83 @@ impl PartialEq for ComputedStyle {
         let Self {
             display,
             original_display,
-            box_sizing,
-            width,
-            height,
-            min_width,
-            min_height,
-            max_width,
-            max_height,
-            margin,
             position,
             float,
             clear,
-            inset,
-            padding,
-            border_width,
-            border_style,
-            border_color,
-            box_shadow,
             background_color,
             text_decoration_line,
             opacity,
             overflow_x,
             overflow_y,
-            transform,
-            flex_direction,
-            flex_wrap,
-            flex_grow,
-            flex_shrink,
-            flex_basis,
-            order,
-            justify_content,
-            align_content,
-            align_items,
-            align_self,
-            row_gap,
-            column_gap,
-            justify_items,
-            justify_self,
-            z_index,
-            effective_z_index,
-            vertical_align,
             table_layout,
-            transitions,
+            text_overflow,
+            appearance,
+            effective_appearance,
+            unicode_bidi,
+            has_viewport_units,
+            explicit_inheritance,
             color,
-            font,
             line_height,
             text_align,
             white_space_collapse,
             text_wrap_mode,
             text_transform,
-            list_style_position,
-            text_overflow,
-            appearance,
-            effective_appearance,
             visibility,
             pointer_events,
             inside_blocking_wheel_event_handler,
-            border_collapse,
-            caption_side,
-            unicode_bidi,
-            empty_cells,
+            variables,
+            font,
             rare_inherited,
             svg,
-            svg_non_inherited,
-            variables,
-            has_viewport_units,
-            explicit_inheritance,
-            outline_width,
-            outline_style,
-            outline_color,
-            outline_offset,
-            rare,
+            box_data,
+            surround,
+            border,
+            flex,
+            effects,
+            transitions,
             backgrounds,
+            svg_non_inherited,
+            rare,
         } = self;
         *display == other.display
             && *original_display == other.original_display
-            && *box_sizing == other.box_sizing
-            && *width == other.width
-            && *height == other.height
-            && *min_width == other.min_width
-            && *min_height == other.min_height
-            && *max_width == other.max_width
-            && *max_height == other.max_height
-            && *margin == other.margin
             && *position == other.position
             && *float == other.float
             && *clear == other.clear
-            && *inset == other.inset
-            && *padding == other.padding
-            && *border_width == other.border_width
-            && *border_style == other.border_style
-            && *border_color == other.border_color
-            && arc_eq(box_shadow, &other.box_shadow)
             && *background_color == other.background_color
             && *text_decoration_line == other.text_decoration_line
             && *opacity == other.opacity
             && *overflow_x == other.overflow_x
             && *overflow_y == other.overflow_y
-            && arc_eq(transform, &other.transform)
-            && *flex_direction == other.flex_direction
-            && *flex_wrap == other.flex_wrap
-            && *flex_grow == other.flex_grow
-            && *flex_shrink == other.flex_shrink
-            && *flex_basis == other.flex_basis
-            && *order == other.order
-            && *justify_content == other.justify_content
-            && *align_content == other.align_content
-            && *align_items == other.align_items
-            && *align_self == other.align_self
-            && *row_gap == other.row_gap
-            && *column_gap == other.column_gap
-            && *justify_items == other.justify_items
-            && *justify_self == other.justify_self
-            && *z_index == other.z_index
-            && *effective_z_index == other.effective_z_index
-            && *vertical_align == other.vertical_align
             && *table_layout == other.table_layout
-            && *transitions == other.transitions
+            && *text_overflow == other.text_overflow
+            && *appearance == other.appearance
+            && *effective_appearance == other.effective_appearance
+            && *unicode_bidi == other.unicode_bidi
+            && *has_viewport_units == other.has_viewport_units
+            && *explicit_inheritance == other.explicit_inheritance
             && *color == other.color
-            && arc_eq(font, &other.font)
             && *line_height == other.line_height
             && *text_align == other.text_align
             && *white_space_collapse == other.white_space_collapse
             && *text_wrap_mode == other.text_wrap_mode
             && *text_transform == other.text_transform
-            && *list_style_position == other.list_style_position
-            && *text_overflow == other.text_overflow
-            && *appearance == other.appearance
-            && *effective_appearance == other.effective_appearance
             && *visibility == other.visibility
             && *pointer_events == other.pointer_events
             && *inside_blocking_wheel_event_handler == other.inside_blocking_wheel_event_handler
-            && *border_collapse == other.border_collapse
-            && *caption_side == other.caption_side
-            && *unicode_bidi == other.unicode_bidi
-            && *empty_cells == other.empty_cells
+            && *variables == other.variables
+            && arc_eq(font, &other.font)
             && arc_eq(rare_inherited, &other.rare_inherited)
             && arc_eq(svg, &other.svg)
-            && arc_eq(svg_non_inherited, &other.svg_non_inherited)
-            && *variables == other.variables
-            && *has_viewport_units == other.has_viewport_units
-            && *explicit_inheritance == other.explicit_inheritance
-            && *outline_width == other.outline_width
-            && *outline_style == other.outline_style
-            && *outline_color == other.outline_color
-            && *outline_offset == other.outline_offset
-            && arc_eq(rare, &other.rare)
+            && arc_eq(box_data, &other.box_data)
+            && arc_eq(surround, &other.surround)
+            && arc_eq(border, &other.border)
+            && arc_eq(flex, &other.flex)
+            && arc_eq(effects, &other.effects)
+            && arc_eq(transitions, &other.transitions)
             && arc_eq(backgrounds, &other.backgrounds)
+            && arc_eq(svg_non_inherited, &other.svg_non_inherited)
+            && arc_eq(rare, &other.rare)
     }
 }
 
@@ -3196,6 +3292,10 @@ thread_local! {
     /// thread: its lists are shared (Blink's `ComputedStyle::
     /// GetInitialStyleSingleton`, one in each renderer process).
     static INITIAL: ComputedStyle = ComputedStyle::make_initial();
+    /// Border group with initial `medium` (3 px) width and `none` style,
+    /// shared as the starting point of `cascade_start` so elements without
+    /// border declarations never heap-allocate `BorderData`.
+    static CASCADE_START_BORDER: Arc<BorderData> = Arc::new(BorderData::cascade_start());
 }
 
 impl ComputedStyle {
@@ -3208,58 +3308,34 @@ impl ComputedStyle {
         Self {
             display: Display::Inline,
             original_display: Display::Inline,
-            box_sizing: BoxSizing::ContentBox,
-            width: Size::Auto,
-            height: Size::Auto,
-            min_width: LengthPercentageOrAuto::Auto,
-            min_height: LengthPercentageOrAuto::Auto,
-            max_width: LengthPercentageOrNone::None,
-            max_height: LengthPercentageOrNone::None,
-            margin: Sides::all(LengthPercentageOrAuto::LengthPercentage(
-                LengthPercentage::ZERO,
-            )),
-            padding: Sides::all(LengthPercentage::ZERO),
-            // `medium`, computed to 0 because the style is `none`.
-            border_width: Sides::all(0.0),
-            border_style: Sides::all(BorderStyle::None),
-            border_color: Sides::all(StyleColor::CurrentColor),
-            box_shadow: Arc::new([]),
+            position: Position::Static,
+            float: Float::None,
+            clear: Clear::None,
             background_color: StyleColor::Rgba(Color::TRANSPARENT),
             text_decoration_line: TextDecorationLine::NONE,
             opacity: 1.0,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
-            transform: Arc::new([]),
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Nowrap,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: FlexBasis::Size(Size::Auto),
-            order: 0,
-            justify_content: ContentAlignment::Normal,
-            align_content: ContentAlignment::Normal,
-            align_items: ItemAlignment::Normal,
-            align_self: None,
-            row_gap: LengthPercentage::ZERO,
-            column_gap: LengthPercentage::ZERO,
-            justify_items: ItemAlignment::Normal,
-            justify_self: None,
-            z_index: None,
-            effective_z_index: None,
-            vertical_align: VerticalAlign::Baseline,
             table_layout: TableLayout::Auto,
-            transitions: Transitions::initial(),
-            position: Position::Static,
-            float: Float::None,
-            clear: Clear::None,
-            inset: Sides {
-                top: LengthPercentageOrAuto::Auto,
-                right: LengthPercentageOrAuto::Auto,
-                bottom: LengthPercentageOrAuto::Auto,
-                left: LengthPercentageOrAuto::Auto,
-            },
+            text_overflow: TextOverflow::Clip,
+            appearance: Appearance::None,
+            effective_appearance: EffectiveAppearance::None,
+            unicode_bidi: UnicodeBidi::Normal,
+            has_viewport_units: false,
+            explicit_inheritance: false,
+
             // `CanvasText`.
             color: Color::BLACK,
+            line_height: LineHeight::Normal,
+            text_align: TextAlign::Start,
+            white_space_collapse: WhiteSpaceCollapse::Collapse,
+            text_wrap_mode: TextWrapMode::Wrap,
+            text_transform: TextTransform::None,
+            visibility: Visibility::Visible,
+            pointer_events: PointerEvents::Auto,
+            inside_blocking_wheel_event_handler: false,
+            variables: StyleVariables::new(),
+
             font: Arc::new(FontDescription {
                 // The standard font, as in Chromium.
                 family: Arc::new([FontFamily::Generic(GenericFamily::Serif)]),
@@ -3286,24 +3362,9 @@ impl ComputedStyle {
                 text_rendering: TextRendering::Auto,
                 smoothing: FontSmoothing::Auto,
             }),
-            line_height: LineHeight::Normal,
-            text_align: TextAlign::Start,
-            white_space_collapse: WhiteSpaceCollapse::Collapse,
-            text_wrap_mode: TextWrapMode::Wrap,
-            text_transform: TextTransform::None,
-            list_style_position: ListStylePosition::Outside,
-            text_overflow: TextOverflow::Clip,
-            appearance: Appearance::None,
-            effective_appearance: EffectiveAppearance::None,
-            visibility: Visibility::Visible,
-            pointer_events: PointerEvents::Auto,
-            inside_blocking_wheel_event_handler: false,
-            border_collapse: BorderCollapse::Separate,
-            caption_side: CaptionSide::Top,
-            unicode_bidi: UnicodeBidi::Normal,
-            empty_cells: EmptyCells::Show,
             rare_inherited: Arc::new(RareInherited {
                 list_style_type: ListStyleType::Disc,
+                list_style_position: ListStylePosition::Outside,
                 letter_spacing: None,
                 word_spacing: 0.0,
                 tab_size: TabSize::Spaces(8.0),
@@ -3323,6 +3384,9 @@ impl ComputedStyle {
                 },
                 text_security: TextSecurity::None,
                 border_spacing: BorderSpacing::ZERO,
+                border_collapse: BorderCollapse::Separate,
+                caption_side: CaptionSide::Top,
+                empty_cells: EmptyCells::Show,
                 user_select: UserSelect::Auto,
                 user_modify: UserModify::ReadOnly,
                 hyphens: Hyphens::Manual,
@@ -3335,15 +3399,24 @@ impl ComputedStyle {
                 highlight: None,
             }),
             svg: Arc::new(SvgInherited::initial()),
-            svg_non_inherited: Arc::new(SvgNonInherited::initial()),
-            variables: StyleVariables::new(),
-            has_viewport_units: false,
-            explicit_inheritance: false,
 
-            outline_width: 3.0,
-            outline_style: OutlineStyle::Line(BorderStyle::None),
-            outline_color: StyleColor::CurrentColor,
-            outline_offset: 0.0,
+            box_data: Arc::new(BoxData::initial()),
+            surround: Arc::new(SurroundData::initial()),
+            border: Arc::new(BorderData::initial()),
+            flex: Arc::new(FlexData::initial()),
+            effects: Arc::new(EffectsData::initial()),
+            transitions: Arc::new(Transitions::initial()),
+            backgrounds: Arc::new(Backgrounds {
+                background_image: Arc::new([BackgroundImage::None]),
+                background_position_x: Arc::new([PositionComponent::START]),
+                background_position_y: Arc::new([PositionComponent::START]),
+                background_size: Arc::new([BackgroundSize::AUTO]),
+                background_repeat: Arc::new([(BackgroundRepeat::Repeat, BackgroundRepeat::Repeat)]),
+                background_attachment: Arc::new([BackgroundAttachment::Scroll]),
+                background_clip: Arc::new([BackgroundBox::BorderBox]),
+                background_origin: Arc::new([BackgroundBox::PaddingBox]),
+            }),
+            svg_non_inherited: Arc::new(SvgNonInherited::initial()),
             rare: Arc::new(RareNonInherited {
                 animations: Animations::initial(),
                 grid_template_columns: TrackList::none(),
@@ -3361,8 +3434,6 @@ impl ComputedStyle {
                 counter_increment: Arc::new([]),
                 counter_set: Arc::new([]),
                 content: Content::Normal,
-                transform_origin: TransformOrigin::CENTER,
-                transform_box: TransformBox::ViewBox,
                 object_fit: ObjectFit::Fill,
                 object_position: Position2D::CENTER,
                 box_orient: BoxOrient::Horizontal,
@@ -3386,36 +3457,98 @@ impl ComputedStyle {
                 scroll_behavior: ScrollBehavior::Auto,
                 overflow_anchor: OverflowAnchor::Auto,
                 border_image: BorderImage::initial(),
-            }),
-            backgrounds: Arc::new(Backgrounds {
-                background_image: Arc::new([BackgroundImage::None]),
-                background_position_x: Arc::new([PositionComponent::START]),
-                background_position_y: Arc::new([PositionComponent::START]),
-                background_size: Arc::new([BackgroundSize::AUTO]),
-                background_repeat: Arc::new([(BackgroundRepeat::Repeat, BackgroundRepeat::Repeat)]),
-                background_attachment: Arc::new([BackgroundAttachment::Scroll]),
-                background_clip: Arc::new([BackgroundBox::BorderBox]),
-                background_origin: Arc::new([BackgroundBox::PaddingBox]),
+                outline_width: 3.0,
+                outline_style: OutlineStyle::Line(BorderStyle::None),
+                outline_color: StyleColor::CurrentColor,
+                outline_offset: 0.0,
             }),
         }
     }
 
-    /// The inherited properties of `parent`, everything else initial:
-    /// where cascading an element starts.
-    #[allow(clippy::clone_on_copy)]
+    /// The inherited properties of `parent`, everything else initial.
     pub fn inherit(parent: &Self) -> Self {
+        INITIAL.with(|initial| Self::inherit_with_border(parent, initial, initial.border.clone()))
+    }
+
+    /// Like [`Self::inherit`], but starts `border` at the cascade-start
+    /// singleton (`width: 3px`, `style: none`) without cloning and dropping
+    /// the initial border `Arc`.
+    pub fn inherit_for_cascade(parent: &Self) -> Self {
+        INITIAL.with(|initial| {
+            Self::inherit_with_border(parent, initial, BorderData::cascade_start_arc())
+        })
+    }
+
+    #[allow(clippy::clone_on_copy)]
+    fn inherit_with_border(parent: &Self, initial: &Self, border: Arc<BorderData>) -> Self {
         macro_rules! from_parent {
             ($($field:ident),*) => {
                 Self {
+                    display: initial.display,
+                    original_display: initial.original_display,
+                    position: initial.position,
+                    float: initial.float,
+                    clear: initial.clear,
+                    background_color: initial.background_color,
+                    text_decoration_line: initial.text_decoration_line,
+                    opacity: initial.opacity,
+                    overflow_x: initial.overflow_x,
+                    overflow_y: initial.overflow_y,
+                    table_layout: initial.table_layout,
+                    text_overflow: initial.text_overflow,
+                    appearance: initial.appearance,
+                    effective_appearance: initial.effective_appearance,
+                    unicode_bidi: initial.unicode_bidi,
+                    has_viewport_units: initial.has_viewport_units,
+                    explicit_inheritance: initial.explicit_inheritance,
                     $($field: parent.$field.clone(),)*
                     font: parent.font.clone(),
                     rare_inherited: parent.rare_inherited.clone(),
                     svg: parent.svg.clone(),
-                    ..Self::initial()
+                    box_data: initial.box_data.clone(),
+                    surround: initial.surround.clone(),
+                    border,
+                    flex: initial.flex.clone(),
+                    effects: initial.effects.clone(),
+                    transitions: initial.transitions.clone(),
+                    backgrounds: initial.backgrounds.clone(),
+                    svg_non_inherited: initial.svg_non_inherited.clone(),
+                    rare: initial.rare.clone(),
                 }
             };
         }
         inherited!(from_parent)
+    }
+
+    /// Box sizing, dimensions, `vertical-align`, and `z-index`, to set one.
+    pub fn box_data_mut(&mut self) -> &mut BoxData {
+        Arc::make_mut(&mut self.box_data)
+    }
+
+    /// `margin`, `padding`, and `inset`, to set one.
+    pub fn surround_mut(&mut self) -> &mut SurroundData {
+        Arc::make_mut(&mut self.surround)
+    }
+
+    /// `border-width`, `border-style`, and `border-color`, to set one.
+    pub fn border_mut(&mut self) -> &mut BorderData {
+        Arc::make_mut(&mut self.border)
+    }
+
+    /// Flex and grid alignment/gap properties, to set one.
+    pub fn flex_mut(&mut self) -> &mut FlexData {
+        Arc::make_mut(&mut self.flex)
+    }
+
+    /// `transform`, `transform-origin`, `transform-box`, and `box-shadow`, to
+    /// set one.
+    pub fn effects_mut(&mut self) -> &mut EffectsData {
+        Arc::make_mut(&mut self.effects)
+    }
+
+    /// The `transition-*` longhands, to set one.
+    pub fn transitions_mut(&mut self) -> &mut Transitions {
+        Arc::make_mut(&mut self.transitions)
     }
 
     /// The rare non-inherited properties, to set one: this style's own
@@ -3532,14 +3665,14 @@ impl ComputedStyle {
     /// context.
     pub fn is_stacking_context(&self) -> bool {
         self.opacity < 1.0
-            || !self.transform.is_empty()
+            || !self.effects.transform.is_empty()
             || self.rare.clip_path != ClipPath::None
             || !self.rare.filter.is_empty()
             || self.rare.isolation == Isolation::Isolate
             // A sticky box moves as a whole as its scrollport scrolls
             // (Blink's `StyleAdjuster` makes it one with `z-index: auto`).
             || self.position == Position::Sticky
-            || self.effective_z_index.is_some()
+            || self.box_data.effective_z_index.is_some()
             || self.contains_layout_or_paint()
     }
 
@@ -3584,7 +3717,7 @@ impl ComputedStyle {
     /// `HasStickyConstrainedPosition`): one with all four `auto` stays
     /// where the flow put it, as a relative one that isn't moved.
     pub fn is_sticky_constrained(&self) -> bool {
-        let inset = &self.inset;
+        let inset = &self.surround.inset;
         self.position == Position::Sticky
             && [inset.top, inset.right, inset.bottom, inset.left]
                 .iter()
@@ -3609,7 +3742,7 @@ impl ComputedStyle {
     /// Where a stacking context goes among its siblings (CSS 2 Appendix E):
     /// its `z-index`, 0 for `auto`.
     pub fn stack_level(&self) -> i32 {
-        self.effective_z_index.unwrap_or(0)
+        self.box_data.effective_z_index.unwrap_or(0)
     }
 
     /// Whether the box clips its content to its padding box. Such a box
@@ -3737,7 +3870,7 @@ impl ComputedStyle {
     /// `getComputedStyle` resolves `transform` to. Identity with no
     /// transform.
     pub fn transform_matrix(&self, size: SizeF) -> Transform {
-        transform_list_matrix(&self.transform, size)
+        transform_list_matrix(&self.effects.transform, size)
     }
 
     /// The transform about `transform-origin`, `reference` the reference
@@ -3745,10 +3878,10 @@ impl ComputedStyle {
     /// (Blink's `ComputedStyle::ApplyTransform` with the origin): what
     /// pre-paint puts on the element's box. `None` with no transform.
     pub fn transform_about_origin(&self, reference: RectF) -> Option<Transform> {
-        if self.transform.is_empty() {
+        if self.effects.transform.is_empty() {
             return None;
         }
-        let origin = self.rare.transform_origin;
+        let origin = self.effects.transform_origin;
         let x = reference.x + origin.x.resolve(reference.width);
         let y = reference.y + origin.y.resolve(reference.height);
         Some(
@@ -3941,9 +4074,13 @@ mod tests {
         cloned.svg_non_inherited_mut();
         cloned.rare_mut();
         cloned.backgrounds_mut();
-        cloned.box_shadow = Arc::new([]);
-        cloned.transform = Arc::new([]);
-        cloned.transitions = Transitions::initial();
+        cloned.box_data_mut();
+        cloned.surround_mut();
+        cloned.border_mut();
+        cloned.flex_mut();
+        cloned.effects_mut().box_shadow = Arc::new([]);
+        cloned.effects_mut().transform = Arc::new([]);
+        *cloned.transitions_mut() = Transitions::initial();
         assert!(!Arc::ptr_eq(&base.font, &cloned.font));
         assert!(!Arc::ptr_eq(&base.svg, &cloned.svg));
         assert!(!Arc::ptr_eq(
@@ -3952,6 +4089,12 @@ mod tests {
         ));
         assert!(!Arc::ptr_eq(&base.rare, &cloned.rare));
         assert!(!Arc::ptr_eq(&base.backgrounds, &cloned.backgrounds));
+        assert!(!Arc::ptr_eq(&base.box_data, &cloned.box_data));
+        assert!(!Arc::ptr_eq(&base.surround, &cloned.surround));
+        assert!(!Arc::ptr_eq(&base.border, &cloned.border));
+        assert!(!Arc::ptr_eq(&base.flex, &cloned.flex));
+        assert!(!Arc::ptr_eq(&base.effects, &cloned.effects));
+        assert!(!Arc::ptr_eq(&base.transitions, &cloned.transitions));
         assert_eq!(base, cloned);
 
         // Mutating each Arc group or Transitions slice makes styles unequal.
@@ -3976,11 +4119,31 @@ mod tests {
         assert_ne!(base, s);
 
         let mut s = base.clone();
+        s.rare_mut().outline_offset = 4.0;
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
         s.backgrounds_mut().background_clip = Arc::new([BackgroundBox::ContentBox]);
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.box_shadow = Arc::new([BoxShadow {
+        s.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(10.0));
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.surround_mut().padding.top = LengthPercentage::Px(4.0);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.border_mut().width.left = 2.0;
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.flex_mut().flex_grow = 2.0;
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.effects_mut().box_shadow = Arc::new([BoxShadow {
             inset: false,
             x: 1.0,
             y: 2.0,
@@ -3991,28 +4154,97 @@ mod tests {
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.transform = Arc::new([TransformOperation::Rotate(1.0)]);
+        s.effects_mut().transform = Arc::new([TransformOperation::Rotate(1.0)]);
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.transitions.property = Arc::new([TransitionProperty::None]);
+        s.effects_mut().transform_origin.x = LengthPercentage::Px(12.0);
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.transitions.duration = Arc::new([0.5]);
+        s.effects_mut().transform_box = TransformBox::FillBox;
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.transitions.timing_function = Arc::new([EasingFunction::Linear]);
+        s.transitions_mut().property = Arc::new([TransitionProperty::None]);
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.transitions.delay = Arc::new([0.25]);
+        s.transitions_mut().duration = Arc::new([0.5]);
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.transitions.behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
+        s.transitions_mut().timing_function = Arc::new([EasingFunction::Linear]);
         assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transitions_mut().delay = Arc::new([0.25]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transitions_mut().behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
+        assert_ne!(base, s);
+    }
+
+    #[test]
+    fn computed_style_is_compact_and_shares_border_singletons() {
+        assert!(
+            std::mem::size_of::<ComputedStyle>() <= 152,
+            "ComputedStyle grew to {} bytes",
+            std::mem::size_of::<ComputedStyle>()
+        );
+        assert_eq!(
+            std::mem::size_of::<StyleVariables>(),
+            std::mem::size_of::<usize>()
+        );
+        let init = ComputedStyle::initial();
+        assert!(Arc::ptr_eq(&init.border, &BorderData::initial_arc()));
+        assert!(!BorderData::is_cascade_start(&init.border));
+
+        let mut parent = ComputedStyle::initial();
+        parent.font_mut().size = 24.0;
+        parent.rare_inherited_mut().border_collapse = BorderCollapse::Collapse;
+        parent.svg_mut().fill = SvgPaint::None;
+        parent.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(50.0));
+        parent.surround_mut().margin.top =
+            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(8.0));
+        parent.border_mut().width.top = 2.0;
+        parent.flex_mut().flex_grow = 3.0;
+        parent.effects_mut().transform = Arc::new([TransformOperation::Rotate(1.0)]);
+        parent.transitions_mut().duration = Arc::new([2.0]);
+
+        let inherited = ComputedStyle::inherit(&parent);
+        assert!(Arc::ptr_eq(&inherited.font, &parent.font));
+        assert!(Arc::ptr_eq(
+            &inherited.rare_inherited,
+            &parent.rare_inherited
+        ));
+        assert!(Arc::ptr_eq(&inherited.svg, &parent.svg));
+        assert!(Arc::ptr_eq(&inherited.border, &init.border));
+        assert!(!BorderData::is_cascade_start(&inherited.border));
+        assert!(Arc::ptr_eq(&inherited.box_data, &init.box_data));
+        assert!(Arc::ptr_eq(&inherited.surround, &init.surround));
+        assert!(Arc::ptr_eq(&inherited.flex, &init.flex));
+        assert!(Arc::ptr_eq(&inherited.effects, &init.effects));
+        assert!(Arc::ptr_eq(&inherited.transitions, &init.transitions));
+
+        let started = ComputedStyle::inherit_for_cascade(&parent);
+        assert!(Arc::ptr_eq(&started.font, &parent.font));
+        assert!(Arc::ptr_eq(&started.rare_inherited, &parent.rare_inherited));
+        assert!(Arc::ptr_eq(&started.svg, &parent.svg));
+        assert!(BorderData::is_cascade_start(&started.border));
+        assert_eq!(started.border.width, Sides::all(3.0));
+        assert!(Arc::ptr_eq(&started.box_data, &init.box_data));
+        assert!(Arc::ptr_eq(&started.surround, &init.surround));
+        assert!(Arc::ptr_eq(&started.flex, &init.flex));
+        assert!(Arc::ptr_eq(&started.effects, &init.effects));
+        assert!(Arc::ptr_eq(&started.transitions, &init.transitions));
+        assert!(Arc::ptr_eq(&started.backgrounds, &init.backgrounds));
+        assert!(Arc::ptr_eq(
+            &started.svg_non_inherited,
+            &init.svg_non_inherited
+        ));
+        assert!(Arc::ptr_eq(&started.rare, &init.rare));
     }
 
     #[test]

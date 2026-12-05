@@ -251,7 +251,7 @@ impl Control {
                     ascent: metrics.ascent.round(),
                     line_height,
                     padding: block,
-                    centered: style.align_items == ItemAlignment::Center,
+                    centered: style.flex.align_items == ItemAlignment::Center,
                 },
                 SizeF::new(widest.ceil() + inline, line_height + 2.0 * block),
             )

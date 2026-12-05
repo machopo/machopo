@@ -248,7 +248,7 @@ fn resolved_from_box(
         let block = element_box.block?;
         let mut size = element_box.border_box.size();
         if matches!(
-            style.rare.transform_box,
+            style.effects.transform_box,
             computed_style::TransformBox::ContentBox | computed_style::TransformBox::FillBox
         ) {
             let [top, right, bottom, left] =
@@ -314,10 +314,10 @@ fn inset_of<'a>(
     property: &str,
 ) -> &'a computed_style::LengthPercentageOrAuto {
     match property {
-        "top" => &style.inset.top,
-        "right" => &style.inset.right,
-        "bottom" => &style.inset.bottom,
-        _ => &style.inset.left,
+        "top" => &style.surround.inset.top,
+        "right" => &style.surround.inset.right,
+        "bottom" => &style.surround.inset.bottom,
+        _ => &style.surround.inset.left,
     }
 }
 

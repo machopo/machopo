@@ -110,7 +110,7 @@ pub fn physical_property(property: &str, style: &ComputedStyle) -> Option<&'stat
 /// element with no box resolves to `none` in Chrome, which is the caller's
 /// to write, having the box.
 pub fn resolved_transform(style: &ComputedStyle, size: SizeF) -> String {
-    if style.transform.is_empty() {
+    if style.effects.transform.is_empty() {
         return "none".to_owned();
     }
     let matrix = style.transform_matrix(size);
@@ -130,7 +130,7 @@ pub fn resolved_transform(style: &ComputedStyle, size: SizeF) -> String {
 /// `ComputedStyleUtils::ValueForTransformOrigin`), and the depth if it
 /// isn't 0.
 pub fn resolved_transform_origin(style: &ComputedStyle, reference: SizeF) -> String {
-    let origin = style.rare.transform_origin;
+    let origin = style.effects.transform_origin;
     let mut out = String::new();
     for (i, value) in [
         origin.x.resolve(reference.width),
@@ -470,52 +470,54 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         CounterIncrement => counter_changes(&style.rare.counter_increment, dest),
         CounterSet => counter_changes(&style.rare.counter_set, dest),
         ListStyleType => list_style_type(&style.rare_inherited.list_style_type, dest),
-        ListStylePosition => dest.push_str(list_style_position_name(style.list_style_position)),
+        ListStylePosition => dest.push_str(list_style_position_name(
+            style.rare_inherited.list_style_position,
+        )),
         ListStyleImage => dest.push_str("none"),
         // The computed value; Chrome's resolved value for a positioned box
         // is the used offset, which needs the box.
-        Top => auto_or(style.inset.top, dest),
-        Right => auto_or(style.inset.right, dest),
-        Bottom => auto_or(style.inset.bottom, dest),
-        Left => auto_or(style.inset.left, dest),
-        BoxSizing => dest.push_str(box_sizing_name(style.box_sizing)),
-        Width => size_to_css(style.width, dest),
-        Height => size_to_css(style.height, dest),
-        MinWidth => auto_or(style.min_width, dest),
-        MinHeight => auto_or(style.min_height, dest),
-        MaxWidth => none_or(style.max_width, dest),
-        MaxHeight => none_or(style.max_height, dest),
-        MarginTop => auto_or(style.margin.top, dest),
-        MarginRight => auto_or(style.margin.right, dest),
-        MarginBottom => auto_or(style.margin.bottom, dest),
-        MarginLeft => auto_or(style.margin.left, dest),
-        PaddingTop => length_percentage(style.padding.top, dest),
-        PaddingRight => length_percentage(style.padding.right, dest),
-        PaddingBottom => length_percentage(style.padding.bottom, dest),
-        PaddingLeft => length_percentage(style.padding.left, dest),
-        BorderTopWidth => px_to_css(style.border_width.top, dest),
-        BorderRightWidth => px_to_css(style.border_width.right, dest),
-        BorderBottomWidth => px_to_css(style.border_width.bottom, dest),
-        BorderLeftWidth => px_to_css(style.border_width.left, dest),
-        BorderTopStyle => dest.push_str(border_style_name(style.border_style.top)),
-        BorderRightStyle => dest.push_str(border_style_name(style.border_style.right)),
-        BorderBottomStyle => dest.push_str(border_style_name(style.border_style.bottom)),
-        BorderLeftStyle => dest.push_str(border_style_name(style.border_style.left)),
-        BorderTopColor => style_color_to_css(style, style.border_color.top, dest),
-        BorderRightColor => style_color_to_css(style, style.border_color.right, dest),
-        BorderBottomColor => style_color_to_css(style, style.border_color.bottom, dest),
-        BorderLeftColor => style_color_to_css(style, style.border_color.left, dest),
+        Top => auto_or(style.surround.inset.top, dest),
+        Right => auto_or(style.surround.inset.right, dest),
+        Bottom => auto_or(style.surround.inset.bottom, dest),
+        Left => auto_or(style.surround.inset.left, dest),
+        BoxSizing => dest.push_str(box_sizing_name(style.box_data.box_sizing)),
+        Width => size_to_css(style.box_data.width, dest),
+        Height => size_to_css(style.box_data.height, dest),
+        MinWidth => auto_or(style.box_data.min_width, dest),
+        MinHeight => auto_or(style.box_data.min_height, dest),
+        MaxWidth => none_or(style.box_data.max_width, dest),
+        MaxHeight => none_or(style.box_data.max_height, dest),
+        MarginTop => auto_or(style.surround.margin.top, dest),
+        MarginRight => auto_or(style.surround.margin.right, dest),
+        MarginBottom => auto_or(style.surround.margin.bottom, dest),
+        MarginLeft => auto_or(style.surround.margin.left, dest),
+        PaddingTop => length_percentage(style.surround.padding.top, dest),
+        PaddingRight => length_percentage(style.surround.padding.right, dest),
+        PaddingBottom => length_percentage(style.surround.padding.bottom, dest),
+        PaddingLeft => length_percentage(style.surround.padding.left, dest),
+        BorderTopWidth => px_to_css(style.border.width.top, dest),
+        BorderRightWidth => px_to_css(style.border.width.right, dest),
+        BorderBottomWidth => px_to_css(style.border.width.bottom, dest),
+        BorderLeftWidth => px_to_css(style.border.width.left, dest),
+        BorderTopStyle => dest.push_str(border_style_name(style.border.style.top)),
+        BorderRightStyle => dest.push_str(border_style_name(style.border.style.right)),
+        BorderBottomStyle => dest.push_str(border_style_name(style.border.style.bottom)),
+        BorderLeftStyle => dest.push_str(border_style_name(style.border.style.left)),
+        BorderTopColor => style_color_to_css(style, style.border.color.top, dest),
+        BorderRightColor => style_color_to_css(style, style.border.color.right, dest),
+        BorderBottomColor => style_color_to_css(style, style.border.color.bottom, dest),
+        BorderLeftColor => style_color_to_css(style, style.border.color.left, dest),
         BorderTopLeftRadius => corner_radius_to_css(style.rare.border_radius.top_left, dest),
         BorderTopRightRadius => corner_radius_to_css(style.rare.border_radius.top_right, dest),
         BorderBottomRightRadius => {
             corner_radius_to_css(style.rare.border_radius.bottom_right, dest)
         }
         BorderBottomLeftRadius => corner_radius_to_css(style.rare.border_radius.bottom_left, dest),
-        BoxShadow => shadows_to_css(style, &style.box_shadow, true, dest),
-        OutlineColor => style_color_to_css(style, style.outline_color, dest),
-        OutlineStyle => dest.push_str(outline_style_name(style.outline_style)),
-        OutlineWidth => px_to_css(style.outline_width, dest),
-        OutlineOffset => px_to_css(style.outline_offset, dest),
+        BoxShadow => shadows_to_css(style, &style.effects.box_shadow, true, dest),
+        OutlineColor => style_color_to_css(style, style.rare.outline_color, dest),
+        OutlineStyle => dest.push_str(outline_style_name(style.rare.outline_style)),
+        OutlineWidth => px_to_css(style.rare.outline_width, dest),
+        OutlineOffset => px_to_css(style.rare.outline_offset, dest),
         BackgroundColor => style_color_to_css(style, style.background_color, dest),
         BackgroundImage => images_to_css(style, dest),
         BackgroundPositionX => {
@@ -558,9 +560,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         Opacity => write_number(dest, style.opacity.into()),
         OverflowX => dest.push_str(overflow_name(style.overflow_x)),
         OverflowY => dest.push_str(overflow_name(style.overflow_y)),
-        Transform => transform_to_css(&style.transform, dest),
+        Transform => transform_to_css(&style.effects.transform, dest),
         TransformOrigin => {
-            let origin = style.rare.transform_origin;
+            let origin = style.effects.transform_origin;
             length_percentage(origin.x, dest);
             dest.push(' ');
             length_percentage(origin.y, dest);
@@ -570,7 +572,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
                 dest.push_str("px");
             }
         }
-        TransformBox => dest.push_str(crate::effects::transform_box_name(style.rare.transform_box)),
+        TransformBox => dest.push_str(crate::effects::transform_box_name(
+            style.effects.transform_box,
+        )),
         ObjectFit => dest.push_str(crate::serialize::object_fit_name(style.rare.object_fit)),
         ObjectPosition => {
             let position = style.rare.object_position;
@@ -593,24 +597,24 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             None => dest.push_str("none"),
             Some(lines) => dest.push_str(&lines.to_string()),
         },
-        FlexDirection => dest.push_str(flex_direction_name(style.flex_direction)),
-        FlexWrap => dest.push_str(flex_wrap_name(style.flex_wrap)),
-        FlexGrow => write_number(dest, style.flex_grow.into()),
-        FlexShrink => write_number(dest, style.flex_shrink.into()),
-        FlexBasis => match style.flex_basis {
+        FlexDirection => dest.push_str(flex_direction_name(style.flex.flex_direction)),
+        FlexWrap => dest.push_str(flex_wrap_name(style.flex.flex_wrap)),
+        FlexGrow => write_number(dest, style.flex.flex_grow.into()),
+        FlexShrink => write_number(dest, style.flex.flex_shrink.into()),
+        FlexBasis => match style.flex.flex_basis {
             computed_style::FlexBasis::Content => dest.push_str("content"),
             computed_style::FlexBasis::Size(size) => size_to_css(size, dest),
         },
-        Order => dest.push_str(&style.order.to_string()),
-        JustifyContent => dest.push_str(content_alignment_name(style.justify_content)),
-        AlignContent => dest.push_str(content_alignment_name(style.align_content)),
-        AlignItems => dest.push_str(item_alignment_name(style.align_items)),
-        AlignSelf => match style.align_self {
+        Order => dest.push_str(&style.flex.order.to_string()),
+        JustifyContent => dest.push_str(content_alignment_name(style.flex.justify_content)),
+        AlignContent => dest.push_str(content_alignment_name(style.flex.align_content)),
+        AlignItems => dest.push_str(item_alignment_name(style.flex.align_items)),
+        AlignSelf => match style.flex.align_self {
             None => dest.push_str("auto"),
             Some(alignment) => dest.push_str(item_alignment_name(alignment)),
         },
-        RowGap => length_percentage(style.row_gap, dest),
-        ColumnGap => length_percentage(style.column_gap, dest),
+        RowGap => length_percentage(style.flex.row_gap, dest),
+        ColumnGap => length_percentage(style.flex.column_gap, dest),
         GridTemplateColumns => track_list_to_css(&style.rare.grid_template_columns, dest),
         GridTemplateRows => track_list_to_css(&style.rare.grid_template_rows, dest),
         GridAutoColumns => track_sizes_to_css(&style.rare.grid_auto_columns, dest),
@@ -621,12 +625,12 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         GridRowEnd => grid_line_to_css(&style.rare.grid_row_end, dest),
         GridColumnStart => grid_line_to_css(&style.rare.grid_column_start, dest),
         GridColumnEnd => grid_line_to_css(&style.rare.grid_column_end, dest),
-        JustifyItems => dest.push_str(item_alignment_name(style.justify_items)),
-        JustifySelf => match style.justify_self {
+        JustifyItems => dest.push_str(item_alignment_name(style.flex.justify_items)),
+        JustifySelf => match style.flex.justify_self {
             None => dest.push_str("auto"),
             Some(alignment) => dest.push_str(item_alignment_name(alignment)),
         },
-        ZIndex => match style.z_index {
+        ZIndex => match style.box_data.z_index {
             None => dest.push_str("auto"),
             Some(index) => dest.push_str(&index.to_string()),
         },
@@ -694,7 +698,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         TextAlign => dest.push_str(text_align_name(style.text_align)),
         Direction => dest.push_str(direction_name(style.rare_inherited.direction)),
         UnicodeBidi => dest.push_str(unicode_bidi_name(style.unicode_bidi)),
-        VerticalAlign => match style.vertical_align {
+        VerticalAlign => match style.box_data.vertical_align {
             computed_style::VerticalAlign::Length(length) => length_percentage(length, dest),
             keyword => dest.push_str(vertical_align_name(keyword)),
         },
@@ -753,7 +757,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             style.rare_inherited.text_security,
         )),
         PointerEvents => dest.push_str(pointer_events_name(style.pointer_events)),
-        BorderCollapse => dest.push_str(border_collapse_name(style.border_collapse)),
+        BorderCollapse => dest.push_str(border_collapse_name(style.rare_inherited.border_collapse)),
         WebkitBorderHorizontalSpacing => {
             px_to_css(style.rare_inherited.border_spacing.horizontal, dest)
         }
@@ -761,8 +765,8 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             px_to_css(style.rare_inherited.border_spacing.vertical, dest)
         }
         TableLayout => dest.push_str(table_layout_name(style.table_layout)),
-        CaptionSide => dest.push_str(caption_side_name(style.caption_side)),
-        EmptyCells => dest.push_str(empty_cells_name(style.empty_cells)),
+        CaptionSide => dest.push_str(caption_side_name(style.rare_inherited.caption_side)),
+        EmptyCells => dest.push_str(empty_cells_name(style.rare_inherited.empty_cells)),
         UserSelect => dest.push_str(user_select_name(style.rare_inherited.user_select)),
         WebkitUserModify => dest.push_str(user_modify_name(style.rare_inherited.user_modify)),
         Hyphens => dest.push_str(hyphens_name(style.rare_inherited.hyphens)),

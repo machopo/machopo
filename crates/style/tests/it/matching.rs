@@ -110,9 +110,9 @@ fn the_buckets_give_the_same_styles() {
     // from the document's first sheet, its height from the second (later
     // wins); a rule counts with its most specific matching selector
     // (`#w`, not `.w`, against `div.w`).
-    assert_eq!(style(&styles, "a").width, px(1.0));
-    assert_eq!(style(&styles, "a").height, px(30.0));
-    assert_eq!(style(&styles, "w").height, px(50.0));
+    assert_eq!(style(&styles, "a").box_data.width, px(1.0));
+    assert_eq!(style(&styles, "a").box_data.height, px(30.0));
+    assert_eq!(style(&styles, "w").box_data.height, px(50.0));
     same_as_linear(&format!("{SHEETS}{BODY}"), &[]);
     let styles = same_as_linear(
         &format!("<!DOCTYPE html>{SHEETS}{BODY}"),
@@ -122,8 +122,8 @@ fn the_buckets_give_the_same_styles() {
         ],
     );
     // The adopted sheets come after the document's.
-    assert_eq!(style(&styles, "a").height, px(40.0));
-    assert_eq!(style(&styles, "r").width, px(41.0));
+    assert_eq!(style(&styles, "a").box_data.height, px(40.0));
+    assert_eq!(style(&styles, "r").box_data.width, px(41.0));
 }
 
 const ANCESTOR_SHEET: &str = "<style>
@@ -157,18 +157,18 @@ fn the_bloom_filter_gives_the_same_styles() {
         &format!("<!DOCTYPE html>{ANCESTOR_SHEET}{ANCESTOR_BODY}"),
         &[],
     );
-    assert_eq!(style(&styles, "p1").height, px(2.0));
-    assert_eq!(style(&styles, "p3").width, px(1.0));
-    assert_eq!(style(&styles, "p4").width, Size::Auto);
-    assert_eq!(style(&styles, "y").width, px(4.0));
-    assert_eq!(style(&styles, "y2").width, Size::Auto);
-    assert_eq!(style(&styles, "e").height, px(5.0));
-    assert_eq!(style(&styles, "r1").width, px(8.0));
-    assert_eq!(style(&styles, "r2").height, px(9.0));
-    assert_eq!(style(&styles, "h").width, px(10.0));
-    assert_eq!(style(&styles, "k").height, px(12.0));
+    assert_eq!(style(&styles, "p1").box_data.height, px(2.0));
+    assert_eq!(style(&styles, "p3").box_data.width, px(1.0));
+    assert_eq!(style(&styles, "p4").box_data.width, Size::Auto);
+    assert_eq!(style(&styles, "y").box_data.width, px(4.0));
+    assert_eq!(style(&styles, "y2").box_data.width, Size::Auto);
+    assert_eq!(style(&styles, "e").box_data.height, px(5.0));
+    assert_eq!(style(&styles, "r1").box_data.width, px(8.0));
+    assert_eq!(style(&styles, "r2").box_data.height, px(9.0));
+    assert_eq!(style(&styles, "h").box_data.width, px(10.0));
+    assert_eq!(style(&styles, "k").box_data.height, px(12.0));
     let quirks = same_as_linear(&format!("{ANCESTOR_SHEET}{ANCESTOR_BODY}"), &[]);
-    assert_eq!(style(&quirks, "p7").height, px(7.0));
+    assert_eq!(style(&quirks, "p7").box_data.height, px(7.0));
     // `.zz p` against `p`s with no `.zz` above them.
     assert_eq!(extra_matched(".zz p { width: 1px }", "<p></p><p></p>"), 0);
 }
@@ -185,8 +185,8 @@ fn has_s_filter_has_the_subtree_s_names() {
         &[],
         false,
     );
-    assert_eq!(style(&styles, "box").width, px(3.0));
-    assert_eq!(style(&styles, "box").height, px(2.0));
+    assert_eq!(style(&styles, "box").box_data.width, px(3.0));
+    assert_eq!(style(&styles, "box").box_data.height, px(2.0));
 }
 
 /// How many selectors a document with `rules` matches in full, beyond one
@@ -492,10 +492,10 @@ fn subject_bloom_rejects_mismatched_tag_class_and_id_without_full_match() {
         &[],
     );
     let s = style(&styles, "mine");
-    assert_eq!(s.width, px(11.0));
-    assert_eq!(s.height, px(12.0));
+    assert_eq!(s.box_data.width, px(11.0));
+    assert_eq!(s.box_data.height, px(12.0));
     assert_eq!(
-        s.min_width,
+        s.box_data.min_width,
         computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(13.0))
     );
 }
@@ -562,16 +562,16 @@ fn covered_shortcut_respects_case_namespace_and_quirks() {
     });
     page.recalc();
 
-    assert_eq!(page.style("html-div").width, px(10.0));
+    assert_eq!(page.style("html-div").box_data.width, px(10.0));
     assert_eq!(
-        page.style("html-div").margin.left,
+        page.style("html-div").surround.margin.left,
         computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(30.0))
     );
     assert_eq!(
-        page.style("lower-only").margin.left,
+        page.style("lower-only").surround.margin.left,
         computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(0.0))
     );
-    assert_eq!(page.style("upper-html-div").width, Size::Auto);
+    assert_eq!(page.style("upper-html-div").box_data.width, Size::Auto);
     assert_eq!(
         page.style("html-div").display,
         computed_style::Display::Block
@@ -581,8 +581,8 @@ fn covered_shortcut_respects_case_namespace_and_quirks() {
         page.style("svg-div").display,
         computed_style::Display::Inline
     );
-    assert_eq!(page.style("svg-clip").height, px(20.0));
-    assert_eq!(page.style("svg-clip-lower").height, Size::Auto);
+    assert_eq!(page.style("svg-clip").box_data.height, px(20.0));
+    assert_eq!(page.style("svg-clip-lower").box_data.height, Size::Auto);
     drop(page);
 
     // Quirks mode: `.Mixed` and `#CaseId` match case-insensitively and match linear mode.
@@ -600,9 +600,9 @@ fn covered_shortcut_respects_case_namespace_and_quirks() {
         ),
         &[],
     );
-    assert_eq!(style(&quirks, "caseid").width, px(15.0));
-    assert_eq!(style(&quirks, "caseid").height, px(25.0));
-    assert_eq!(style(&quirks, "other").height, Size::Auto);
+    assert_eq!(style(&quirks, "caseid").box_data.width, px(15.0));
+    assert_eq!(style(&quirks, "caseid").box_data.height, px(25.0));
+    assert_eq!(style(&quirks, "other").box_data.height, Size::Auto);
 }
 
 #[test]
@@ -625,7 +625,7 @@ fn multi_selector_rules_merge_max_specificity_over_threshold() {
     let styles = same_as_linear(&html, &[]);
     // Rule 24's `#target` specificity (0,1,0,0) beats `div.c24.c23` (0,0,2,1).
     assert_eq!(
-        style(&styles, "target").padding.left,
+        style(&styles, "target").surround.padding.left,
         LengthPercentage::Px(24.0)
     );
 
@@ -678,11 +678,11 @@ fn attribute_subject_bloom_handles_present_absent_svg_case_and_cssom_style() {
         </style><div id=d data-k=v></div><div id=no></div><svg id=s viewBox='0 0 10 10'></svg>",
         &[],
     );
-    assert_eq!(style(&styles, "d").width, px(11.0));
-    assert_eq!(style(&styles, "d").height, px(12.0));
-    assert_eq!(style(&styles, "no").width, Size::Auto);
+    assert_eq!(style(&styles, "d").box_data.width, px(11.0));
+    assert_eq!(style(&styles, "d").box_data.height, px(12.0));
+    assert_eq!(style(&styles, "no").box_data.width, Size::Auto);
     assert_eq!(
-        style(&styles, "s").min_width,
+        style(&styles, "s").box_data.min_width,
         computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(13.0))
     );
 
@@ -695,7 +695,7 @@ fn attribute_subject_bloom_handles_present_absent_svg_case_and_cssom_style() {
     let initial_width = page.dom.read(|cx| {
         let wrap = crate::find(cx, page.document.get(cx.gc), "wrap").unwrap();
         let div = cx.first_child(wrap).unwrap();
-        cx.computed_style(div, &page.token).unwrap().width
+        cx.computed_style(div, &page.token).unwrap().box_data.width
     });
     assert_eq!(initial_width, Size::Auto);
     page.with("wrap", |cx, wrap| {
@@ -708,7 +708,7 @@ fn attribute_subject_bloom_handles_present_absent_svg_case_and_cssom_style() {
     let updated_width = page.dom.read(|cx| {
         let wrap = crate::find(cx, page.document.get(cx.gc), "wrap").unwrap();
         let div = cx.first_child(wrap).unwrap();
-        cx.computed_style(div, &page.token).unwrap().width
+        cx.computed_style(div, &page.token).unwrap().box_data.width
     });
     assert_eq!(updated_width, px(42.0));
 }
@@ -748,23 +748,23 @@ fn easy_selector_handles_compounds_backtracking_quirks_namespaces_and_shadow_bou
 
     // Standards mode parity with linear matching.
     let std_styles = same_as_linear(&format!("<!DOCTYPE html><style>{css}</style>{body}"), &[]);
-    assert_eq!(style(&std_styles, "c").width, px(10.0));
-    assert_eq!(style(&std_styles, "c").height, px(11.0));
-    assert_eq!(style(&std_styles, "r").width, px(12.0));
-    assert_eq!(style(&std_styles, "z").height, px(13.0));
-    assert_eq!(style(&std_styles, "bt").width, px(14.0));
-    assert_eq!(style(&std_styles, "no-bt").width, Size::Auto);
-    assert_eq!(style(&std_styles, "hp").height, px(15.0));
-    assert_eq!(style(&std_styles, "desc").width, px(16.0));
-    assert_eq!(style(&std_styles, "desc-low").width, Size::Auto);
-    assert_eq!(style(&std_styles, "sub-low").height, Size::Auto);
-    assert_eq!(style(&std_styles, "sub-exact").height, px(17.0));
-    assert_eq!(style(&std_styles, "bar").width, px(18.0));
+    assert_eq!(style(&std_styles, "c").box_data.width, px(10.0));
+    assert_eq!(style(&std_styles, "c").box_data.height, px(11.0));
+    assert_eq!(style(&std_styles, "r").box_data.width, px(12.0));
+    assert_eq!(style(&std_styles, "z").box_data.height, px(13.0));
+    assert_eq!(style(&std_styles, "bt").box_data.width, px(14.0));
+    assert_eq!(style(&std_styles, "no-bt").box_data.width, Size::Auto);
+    assert_eq!(style(&std_styles, "hp").box_data.height, px(15.0));
+    assert_eq!(style(&std_styles, "desc").box_data.width, px(16.0));
+    assert_eq!(style(&std_styles, "desc-low").box_data.width, Size::Auto);
+    assert_eq!(style(&std_styles, "sub-low").box_data.height, Size::Auto);
+    assert_eq!(style(&std_styles, "sub-exact").box_data.height, px(17.0));
+    assert_eq!(style(&std_styles, "bar").box_data.width, px(18.0));
 
     // Quirks mode parity: `#RootId .desc` and `.Mixed .Sub` match case-insensitively.
     let quirks_styles = same_as_linear(&format!("<style>{css}</style>{body}"), &[]);
-    assert_eq!(style(&quirks_styles, "desc-low").width, px(16.0));
-    assert_eq!(style(&quirks_styles, "sub-low").height, px(17.0));
+    assert_eq!(style(&quirks_styles, "desc-low").box_data.width, px(16.0));
+    assert_eq!(style(&quirks_styles, "sub-low").box_data.height, px(17.0));
 
     // Shadow tree boundary: light-DOM `.outer` above the host must NOT match
     // `.outer .inner` inside the shadow tree, while `.in-shadow > .inner` inside
@@ -806,10 +806,10 @@ fn easy_selector_handles_compounds_backtracking_quirks_namespaces_and_shadow_bou
         );
     });
     page.recalc();
-    assert_eq!(page.style("s1").width, px(25.0));
-    assert_eq!(page.style("s2").width, Size::Auto);
+    assert_eq!(page.style("s1").box_data.width, px(25.0));
+    assert_eq!(page.style("s2").box_data.width, Size::Auto);
     assert_eq!(
-        page.style("html-hg-p").margin.top,
+        page.style("html-hg-p").surround.margin.top,
         computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(0.0))
     );
     assert_eq!(

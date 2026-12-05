@@ -24,7 +24,12 @@ use std::sync::Arc;
 
 #[derive(Clone, Default)]
 pub struct StyleVariables {
-    root: Option<Arc<Node>>,
+    inner: Option<Arc<VariablesInner>>,
+}
+
+#[derive(Clone)]
+struct VariablesInner {
+    root: Node,
     len: usize,
     /// XOR of every entry's `mix`.
     hash: u64,
@@ -163,7 +168,7 @@ impl StyleVariables {
     }
 
     fn entry(&self, name: &str) -> Option<&Entry> {
-        self.root.as_ref()?.get(hash(name), name, 0)
+        self.inner.as_ref()?.root.get(hash(name), name, 0)
     }
 
     /// The value of custom property `name`; `None` if it has none (not
@@ -189,27 +194,32 @@ impl StyleVariables {
             return;
         }
         let mix = entry.mix();
-        let root = self.root.get_or_insert_with(|| {
-            Arc::new(Node {
-                bitmap: 0,
-                slots: Vec::new(),
+        let inner = self.inner.get_or_insert_with(|| {
+            Arc::new(VariablesInner {
+                root: Node {
+                    bitmap: 0,
+                    slots: Vec::new(),
+                },
+                len: 0,
+                hash: 0,
             })
         });
-        match Arc::make_mut(root).insert(entry, 0) {
-            Some(old) => self.hash ^= old.mix(),
+        let inner = Arc::make_mut(inner);
+        match inner.root.insert(entry, 0) {
+            Some(old) => inner.hash ^= old.mix(),
             #[expect(
                 clippy::arithmetic_side_effects,
                 reason = "one per custom property set, each in memory"
             )]
-            None => self.len += 1,
+            None => inner.len += 1,
         }
-        self.hash ^= mix;
+        inner.hash ^= mix;
     }
 
     /// Whether the two are copies of one map, unchanged since: they
     /// compare equal without a walk.
     pub fn same_map(&self, other: &Self) -> bool {
-        match (&self.root, &other.root) {
+        match (&self.inner, &other.inner) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
@@ -218,37 +228,36 @@ impl StyleVariables {
 
     /// The number of names, with a value or not.
     pub fn len(&self) -> usize {
-        self.len
+        self.inner.as_ref().map_or(0, |inner| inner.len)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// Every name with its value (`None` for invalid at computed-value
     /// time), in no particular order.
     pub fn entries(&self) -> Vec<(&Arc<str>, Option<&Arc<str>>)> {
-        let mut entries = Vec::with_capacity(self.len);
-        if let Some(root) = &self.root {
-            root.for_each(&mut |e| entries.push((&e.name, e.value.as_ref())));
-        }
+        let Some(inner) = &self.inner else {
+            return Vec::new();
+        };
+        let mut entries = Vec::with_capacity(inner.len);
+        inner
+            .root
+            .for_each(&mut |e| entries.push((&e.name, e.value.as_ref())));
         entries
     }
 }
 
 impl PartialEq for StyleVariables {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.root, &other.root) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return true,
-            _ => {}
-        }
-        if self.len != other.len || self.hash != other.hash {
-            return false;
-        }
-        match (&self.root, &other.root) {
-            (Some(a), Some(b)) => Node::same(a, b),
-            _ => true,
+        match (&self.inner, &other.inner) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.len == b.len && a.hash == b.hash && Node::same(&a.root, &b.root))
+            }
+            _ => false,
         }
     }
 }
@@ -325,11 +334,17 @@ mod tests {
         }
         // The same value again changes nothing.
         let before = child.clone();
+        assert!(child.same_map(&before));
         child.set("--own".into(), value("x"));
-        assert!(Arc::ptr_eq(
-            child.root.as_ref().unwrap(),
-            before.root.as_ref().unwrap()
-        ));
+        assert!(child.same_map(&before));
+        assert!(StyleVariables::new().same_map(&StyleVariables::new()));
+        assert_eq!(StyleVariables::new(), StyleVariables::new());
+        assert!(!StyleVariables::new().same_map(&child));
+        assert_ne!(StyleVariables::new(), child);
+        assert_eq!(
+            std::mem::size_of::<StyleVariables>(),
+            std::mem::size_of::<usize>()
+        );
     }
 
     #[test]

@@ -127,7 +127,7 @@ fn a_controls_native_look() {
     assert_eq!(look(&mut page, "d"), EffectiveAppearance::None);
     // A check box is the theme's size.
     assert_eq!(
-        page.style("c").width,
+        page.style("c").box_data.width,
         computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(13.0))
     );
     // A search field's clear button, a part.

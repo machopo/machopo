@@ -355,21 +355,32 @@ mod shadow_sheets {
     #[test]
     fn a_shadow_trees_sheets_style_its_host_and_what_its_slots_show() {
         let mut page = page();
-        assert_eq!(page.style("inner").width, px(1.0), "its own element");
-        assert_eq!(page.style("host").width, px(2.0), ":host, not `div`");
-        assert_eq!(page.style("light").width, px(3.0), "::slotted(b)");
         assert_eq!(
-            page.style("lp").width,
+            page.style("inner").box_data.width,
+            px(1.0),
+            "its own element"
+        );
+        assert_eq!(
+            page.style("host").box_data.width,
+            px(2.0),
+            ":host, not `div`"
+        );
+        assert_eq!(page.style("light").box_data.width, px(3.0), "::slotted(b)");
+        assert_eq!(
+            page.style("lp").box_data.width,
             computed_style::Size::Auto,
             "a light `p`: not its tree's"
         );
-        assert_eq!(page.style("outside").width, computed_style::Size::Auto);
         assert_eq!(
-            page.style("fb").width,
+            page.style("outside").box_data.width,
+            computed_style::Size::Auto
+        );
+        assert_eq!(
+            page.style("fb").box_data.width,
             px(5.0),
             "a fallback: its tree's, not slotted"
         );
-        assert_ne!(page.style("host").height, px(9.0));
+        assert_ne!(page.style("host").box_data.height, px(9.0));
     }
 
     /// The host's class: `:host(.big)` and a rule below it in the tree
@@ -386,7 +397,7 @@ mod shadow_sheets {
         );
         page.with("host", |cx, host| cx.set_attribute(host, "class", "big"));
         page.recalc();
-        assert_eq!(page.style("host").height, px(9.0));
+        assert_eq!(page.style("host").box_data.height, px(9.0));
         assert_eq!(page.style("inner").color, RED);
         // A class only the shadow tree's sheet uses, of one of its elements.
         page.with("d", |cx, d| cx.set_attribute(d, "class", "on"));
@@ -407,17 +418,26 @@ mod shadow_sheets {
             );
         });
         page.recalc();
-        assert_eq!(page.style("inner").width, px(7.0));
-        assert_eq!(page.style("host").width, px(8.0));
-        assert_eq!(page.style("light").width, px(6.0));
+        assert_eq!(page.style("inner").box_data.width, px(7.0));
+        assert_eq!(page.style("host").box_data.width, px(8.0));
+        assert_eq!(page.style("light").box_data.width, px(6.0));
         page.with("inner", |cx, inner| {
             let style = cx.first_child(cx.parent(inner).unwrap()).unwrap();
             cx.remove(style);
         });
         page.recalc();
-        assert_eq!(page.style("inner").width, computed_style::Size::Auto);
-        assert_eq!(page.style("host").width, computed_style::Size::Auto);
-        assert_eq!(page.style("light").width, computed_style::Size::Auto);
+        assert_eq!(
+            page.style("inner").box_data.width,
+            computed_style::Size::Auto
+        );
+        assert_eq!(
+            page.style("host").box_data.width,
+            computed_style::Size::Auto
+        );
+        assert_eq!(
+            page.style("light").box_data.width,
+            computed_style::Size::Auto
+        );
         // One that comes, in a subtree.
         page.with("inner", |cx, inner| {
             let fragment = html::parser::parse_fragment_in(
@@ -429,7 +449,7 @@ mod shadow_sheets {
             cx.append_child(inner, fragment).unwrap();
         });
         page.recalc();
-        assert_eq!(page.style("inner").width, px(5.0));
+        assert_eq!(page.style("inner").box_data.width, px(5.0));
     }
 
     /// Shadow roots of one `<style>` text share its parsed contents and
@@ -443,8 +463,8 @@ mod shadow_sheets {
                 ("b", "<style>p { width: 1px }</style><p id=pb>b</p>"),
             ],
         );
-        assert_eq!(page.style("pa").width, px(1.0));
-        assert_eq!(page.style("pb").width, px(1.0));
+        assert_eq!(page.style("pa").box_data.width, px(1.0));
+        assert_eq!(page.style("pb").box_data.width, px(1.0));
         assert_eq!(page.engine.shadow_indexes_for_testing(), 1);
     }
 
@@ -466,7 +486,7 @@ mod shadow_sheets {
             });
         }
         page.recalc();
-        assert_eq!(page.style("inner").width, px(4.0));
+        assert_eq!(page.style("inner").box_data.width, px(4.0));
     }
 
     /// To its own tree's `:host` rules the host has no ancestors (`body
@@ -481,8 +501,11 @@ mod shadow_sheets {
                 <link id=alt rel='alternate stylesheet' href=a.css><p id=inner>p</p>",
             )],
         );
-        assert_eq!(page.style("host").height, px(3.0));
-        assert_eq!(page.style("host").width, computed_style::Size::Auto);
+        assert_eq!(page.style("host").box_data.height, px(3.0));
+        assert_eq!(
+            page.style("host").box_data.width,
+            computed_style::Size::Auto
+        );
         {
             let Page { dom, document, .. } = &mut page;
             dom.mutate(|cx| {
@@ -491,7 +514,10 @@ mod shadow_sheets {
             });
         }
         page.recalc();
-        assert_eq!(page.style("inner").width, computed_style::Size::Auto);
+        assert_eq!(
+            page.style("inner").box_data.width,
+            computed_style::Size::Auto
+        );
     }
 
     /// A shadow tree's sheet whose media come to match: the names its
@@ -509,7 +535,7 @@ mod shadow_sheets {
         page.recalc();
         page.with("d", |cx, d| cx.set_attribute(d, "class", "on"));
         page.recalc();
-        assert_eq!(page.style("inner").width, px(4.0));
+        assert_eq!(page.style("inner").box_data.width, px(4.0));
     }
 
     /// A shadow tree's `:has()`: a change below styles what it matches.
@@ -524,7 +550,7 @@ mod shadow_sheets {
         );
         page.with("inner", |cx, inner| cx.set_attribute(inner, "class", "x"));
         page.recalc();
-        assert_eq!(page.style("d").width, px(3.0));
+        assert_eq!(page.style("d").box_data.width, px(3.0));
     }
 
     /// A shadow tree's sibling combinator left of a descendant one: an
@@ -545,7 +571,7 @@ mod shadow_sheets {
             cx.insert(cx.parent(d).unwrap(), a, Some(d));
         });
         page.recalc();
-        assert_eq!(page.style("sp").width, px(3.0));
+        assert_eq!(page.style("sp").box_data.width, px(3.0));
     }
 
     /// A `<style id=id>` of `css` appended to `host`'s shadow root,
@@ -591,7 +617,7 @@ mod shadow_sheets {
             add_to_shadow(&mut page, "host", "c", ".k { width: 1px }"),
             ["c", "s1"]
         );
-        assert_eq!(page.style("s1").width, px(1.0));
+        assert_eq!(page.style("s1").box_data.width, px(1.0));
         assert_eq!(
             add_to_shadow(&mut page, "host", "h", ":host(.nope) { width: 1px }"),
             ["h", "host"]
@@ -600,7 +626,7 @@ mod shadow_sheets {
             add_to_shadow(&mut page, "host", "sl", "::slotted(i) { height: 2px }"),
             ["light", "other", "sl"]
         );
-        assert_eq!(page.style("light").height, px(2.0));
+        assert_eq!(page.style("light").box_data.height, px(2.0));
         // A sibling's later siblings in the tree.
         assert_eq!(
             add_to_shadow(&mut page, "host", "sb", "#slot-b + * { height: 3px }"),
@@ -627,7 +653,7 @@ mod shadow_sheets {
                 "host", "light", "other", "s1", "s1a", "s2", "sheet", "slot-a", "slot-b"
             ]
         );
-        assert_eq!(page.style("s2").width, px(7.0));
+        assert_eq!(page.style("s2").box_data.width, px(7.0));
         // Two sheets the other way round.
         add_to_shadow(&mut page, "host", "x2", "p { margin: 2px }");
         page.with("s1", |cx, s1| {
@@ -644,7 +670,7 @@ mod shadow_sheets {
             ]
         );
         assert_eq!(
-            page.style("s1").margin.top,
+            page.style("s1").surround.margin.top,
             computed_style::LengthPercentageOrAuto::LengthPercentage(
                 computed_style::LengthPercentage::Px(1.0)
             )
@@ -673,7 +699,7 @@ mod shadow_sheets {
             add_to_shadow(&mut page, "inner", "st", "::slotted(i) { height: 3px }"),
             ["light", "s1", "st"]
         );
-        assert_eq!(page.style("light").height, px(3.0));
+        assert_eq!(page.style("light").box_data.height, px(3.0));
     }
 
     /// A host's or a slotted element's change styles again what the
@@ -697,8 +723,8 @@ mod shadow_sheets {
         assert_eq!(changed("host", "big"), ["host"]);
         assert_eq!(changed("host", "big huge"), ["host", "inner"]);
         assert_eq!(changed("light", "on"), ["light"]);
-        assert_eq!(page.style("light").width, px(2.0));
-        assert_eq!(page.style("inner").width, px(3.0));
+        assert_eq!(page.style("light").box_data.width, px(2.0));
+        assert_eq!(page.style("inner").box_data.width, px(3.0));
     }
 
     /// A shadow tree's `<style media>`, and an `@media` in its sheet,
@@ -713,12 +739,15 @@ mod shadow_sheets {
                  <style>@media (min-width: 100px) { i { width: 5px } }</style><p id=inner>p</p><i id=it>i</i>",
             )],
         );
-        assert_eq!(page.style("inner").width, computed_style::Size::Auto);
-        assert_eq!(page.style("it").width, computed_style::Size::Auto);
+        assert_eq!(
+            page.style("inner").box_data.width,
+            computed_style::Size::Auto
+        );
+        assert_eq!(page.style("it").box_data.width, computed_style::Size::Auto);
         page.engine.set_viewport(gfx::SizeF::new(200.0, 100.0), 1.0);
         page.recalc();
-        assert_eq!(page.style("inner").width, px(4.0));
-        assert_eq!(page.style("it").width, px(5.0));
+        assert_eq!(page.style("inner").box_data.width, px(4.0));
+        assert_eq!(page.style("it").box_data.width, px(5.0));
     }
 
     /// A shadow tree's viewport units follow the viewport.
@@ -730,11 +759,11 @@ mod shadow_sheets {
         );
         page.engine.set_viewport(gfx::SizeF::new(50.0, 50.0), 1.0);
         page.recalc();
-        assert_eq!(page.style("inner").width, px(50.0));
+        assert_eq!(page.style("inner").box_data.width, px(50.0));
         page.engine.set_viewport(gfx::SizeF::new(100.0, 100.0), 1.0);
         page.recalc();
-        assert_eq!(page.style("light").width, px(100.0));
-        assert_eq!(page.style("inner").width, px(100.0));
+        assert_eq!(page.style("light").box_data.width, px(100.0));
+        assert_eq!(page.style("inner").box_data.width, px(100.0));
     }
 }
 
@@ -821,15 +850,15 @@ fn a_tree_scopes_sheets_match_its_own_elements() {
     let inner = page.style("inner");
     assert_eq!(inner.color, GREEN);
     assert_eq!(
-        inner.width,
+        inner.box_data.width,
         computed_style::Size::Auto,
         "not the document's .x"
     );
-    assert_eq!(inner.height, size_px(7.0));
+    assert_eq!(inner.box_data.height, size_px(7.0));
     let light = page.style("light");
     assert_eq!(light.color, RED, "not the shadow tree's p");
-    assert_eq!(light.width, size_px(5.0));
-    assert_eq!(light.height, computed_style::Size::Auto);
+    assert_eq!(light.box_data.width, size_px(5.0));
+    assert_eq!(light.box_data.height, computed_style::Size::Auto);
 }
 
 /// What a shadow root adopts cascades after its `<style>`s, and applies to
@@ -1020,7 +1049,7 @@ fn display_contents() {
     assert_eq!(page.style("c").display, Display::Contents);
     let item = page.style("item");
     assert_eq!(item.display, Display::Block);
-    assert_eq!(item.effective_z_index, Some(3));
+    assert_eq!(item.box_data.effective_z_index, Some(3));
     assert_eq!(page.style("inline").display, Display::Inline);
     assert_eq!(
         page.pseudo("c").unwrap().before.unwrap().display,
@@ -1050,12 +1079,12 @@ fn host_rules_match_the_host() {
     );
     let host = page.style("host");
     assert_eq!(host.color, GREEN);
-    assert_eq!(host.width, size_px(5.0));
+    assert_eq!(host.box_data.width, size_px(5.0));
     assert_eq!(host.font.size, 20.0);
     let inner = page.style("inner");
-    assert_eq!(inner.height, size_px(7.0));
+    assert_eq!(inner.box_data.height, size_px(7.0));
     assert_eq!(
-        inner.margin.top,
+        inner.surround.margin.top,
         computed_style::LengthPercentageOrAuto::LengthPercentage(
             computed_style::LengthPercentage::Px(3.0)
         )
@@ -1064,7 +1093,7 @@ fn host_rules_match_the_host() {
     // The light child inherits from the default slot, and from the host.
     let light = page.style("light");
     assert_eq!(
-        light.height,
+        light.box_data.height,
         computed_style::Size::Auto,
         "not the shadow tree's `p`"
     );
@@ -1096,14 +1125,26 @@ fn slotted_rules_match_what_is_assigned() {
     );
     let deep = page.style("deep");
     assert_eq!(deep.color, GREEN);
-    assert_eq!(deep.width, size_px(3.0));
+    assert_eq!(deep.box_data.width, size_px(3.0));
     // The inner tree's, through the outer slot, which is no slottable of
     // its own.
-    assert_eq!(deep.height, size_px(9.0));
-    assert_eq!(page.style("outer-slot").width, computed_style::Size::Auto);
-    assert_eq!(page.style("inside").width, computed_style::Size::Auto);
-    assert_eq!(page.style("fallback").width, computed_style::Size::Auto);
-    assert_eq!(page.style("unassigned").width, computed_style::Size::Auto);
+    assert_eq!(deep.box_data.height, size_px(9.0));
+    assert_eq!(
+        page.style("outer-slot").box_data.width,
+        computed_style::Size::Auto
+    );
+    assert_eq!(
+        page.style("inside").box_data.width,
+        computed_style::Size::Auto
+    );
+    assert_eq!(
+        page.style("fallback").box_data.width,
+        computed_style::Size::Auto
+    );
+    assert_eq!(
+        page.style("unassigned").box_data.width,
+        computed_style::Size::Auto
+    );
 }
 
 /// The ancestors the bloom filter has for an element of a shadow tree are
@@ -1124,11 +1165,14 @@ fn the_bloom_filter_follows_each_trees_ancestors() {
              <div class=in><slot></slot></div>",
         )],
     );
-    assert_eq!(page.style("inner").width, size_px(3.0));
-    assert_eq!(page.style("inner").height, computed_style::Size::Auto);
+    assert_eq!(page.style("inner").box_data.width, size_px(3.0));
+    assert_eq!(
+        page.style("inner").box_data.height,
+        computed_style::Size::Auto
+    );
     assert_eq!(page.style("light").color, GREEN);
-    assert_eq!(page.style("light").height, size_px(8.0));
-    assert_eq!(page.style("light").width, size_px(7.0));
+    assert_eq!(page.style("light").box_data.height, size_px(8.0));
+    assert_eq!(page.style("light").box_data.width, size_px(7.0));
 }
 
 /// Declarations of other trees: for normal ones the outer tree's win, for
@@ -1152,11 +1196,15 @@ fn the_outer_trees_normal_and_the_inner_trees_important_win() {
     );
     let host = page.style("host");
     assert_eq!(host.color, RED, "the document's normal");
-    assert_eq!(host.width, size_px(8.0), "the shadow tree's important");
-    assert_eq!(host.height, size_px(4.0), "the style attribute");
+    assert_eq!(
+        host.box_data.width,
+        size_px(8.0),
+        "the shadow tree's important"
+    );
+    assert_eq!(host.box_data.height, size_px(4.0), "the style attribute");
     let slotted = page.style("slotted");
     assert_eq!(slotted.color, BLUE);
-    assert_eq!(slotted.width, size_px(9.0));
+    assert_eq!(slotted.box_data.width, size_px(9.0));
 }
 
 /// `:host::before` gives the host a `::before`.
@@ -1203,7 +1251,7 @@ fn the_host_is_featureless_and_slotted_takes_before() {
     );
     let host = page.style("host");
     assert_eq!(host.color, gfx::Color::BLACK);
-    assert_eq!(host.width, size_px(2.0));
+    assert_eq!(host.box_data.width, size_px(2.0));
     assert_eq!(page.pseudo("slotted").unwrap().before.unwrap().color, GREEN);
 }
 
@@ -1229,5 +1277,5 @@ fn slotted_comes_before_host() {
     );
     let both = page.style("both");
     assert_eq!(both.color, GREEN);
-    assert_eq!(both.width, size_px(2.0));
+    assert_eq!(both.box_data.width, size_px(2.0));
 }

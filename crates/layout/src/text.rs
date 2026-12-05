@@ -2692,15 +2692,15 @@ impl InlineContent {
             .unwrap_or((baseline - line_top, line_bottom - baseline));
         let (left_edge, right_edge) = (line_box.left_edge, line_box.right_edge);
         let border = Sides {
-            top: style.border_width.top,
-            bottom: style.border_width.bottom,
+            top: style.border.width.top,
+            bottom: style.border.width.bottom,
             left: if left_edge {
-                style.border_width.left
+                style.border.width.left
             } else {
                 0.0
             },
             right: if right_edge {
-                style.border_width.right
+                style.border.width.right
             } else {
                 0.0
             },
@@ -2749,7 +2749,7 @@ pub(crate) fn relative_offset(style: &ComputedStyle, width: f32, height: Option<
             None => base.map(|base| v.resolve(base)),
         },
     };
-    let inset = &style.inset;
+    let inset = &style.surround.inset;
     let x = resolve(inset.left, Some(width))
         .or_else(|| resolve(inset.right, Some(width)).map(|right| -right))
         .unwrap_or(0.0);
@@ -2778,18 +2778,18 @@ impl Edge {
         };
         Self {
             margin: Sides {
-                top: lpa(style.margin.top),
-                right: lpa(style.margin.right),
-                bottom: lpa(style.margin.bottom),
-                left: lpa(style.margin.left),
+                top: lpa(style.surround.margin.top),
+                right: lpa(style.surround.margin.right),
+                bottom: lpa(style.surround.margin.bottom),
+                left: lpa(style.surround.margin.left),
             },
             padding: Sides {
-                top: lp(style.padding.top),
-                right: lp(style.padding.right),
-                bottom: lp(style.padding.bottom),
-                left: lp(style.padding.left),
+                top: lp(style.surround.padding.top),
+                right: lp(style.surround.padding.right),
+                bottom: lp(style.surround.padding.bottom),
+                left: lp(style.surround.padding.left),
             },
-            border: style.border_width,
+            border: style.border.width,
         }
     }
 
@@ -3684,7 +3684,7 @@ impl BlockTabs {
 /// (the font's, for `normal`).
 fn vertical_align(cx: &mut TextContext, style: &ComputedStyle) -> VerticalAlign {
     use computed_style::VerticalAlign as Css;
-    match style.vertical_align {
+    match style.box_data.vertical_align {
         Css::Baseline => VerticalAlign::Baseline,
         Css::Sub => VerticalAlign::Sub,
         Css::Super => VerticalAlign::Super,

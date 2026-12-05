@@ -271,7 +271,7 @@ impl StickyPositions {
             LengthPercentageOrAuto::Auto => 0.0,
             LengthPercentageOrAuto::LengthPercentage(v) => v.resolve(content_width),
         };
-        let m = &style.margin;
+        let m = &style.surround.margin;
         let (top, right, bottom, left) = (
             p.top + margin(m.top),
             p.right + margin(m.right),
@@ -301,10 +301,10 @@ impl StickyPositions {
             other => other,
         };
         let resolved_inset = [
-            inset(style.inset.top, constraining.height),
-            inset(style.inset.right, constraining.width),
-            inset(style.inset.bottom, constraining.height),
-            inset(style.inset.left, constraining.width),
+            inset(style.surround.inset.top, constraining.height),
+            inset(style.surround.inset.right, constraining.width),
+            inset(style.surround.inset.bottom, constraining.height),
+            inset(style.surround.inset.left, constraining.width),
         ];
         let [top, right, bottom, left] = resolved_inset;
         let (top, bottom) = axis(top, bottom, constraining.height, fragment.size.height);

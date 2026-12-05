@@ -23,15 +23,19 @@ fn attributes_map_to_css_below_the_rules() {
          <ol id=o type=I start=3><li id=l value=9>a</ol><font id=f color=green size=5>f</font>\
          <hr id=h width=40 noshade>",
     );
-    assert_eq!(page.style("t").width, px(300.0));
-    assert_eq!(page.style("c").width, px(50.0));
-    assert_eq!(page.style("w").width, px(7.0), "a rule wins over a hint");
+    assert_eq!(page.style("t").box_data.width, px(300.0));
+    assert_eq!(page.style("c").box_data.width, px(50.0));
     assert_eq!(
-        page.style("c").padding.left,
+        page.style("w").box_data.width,
+        px(7.0),
+        "a rule wins over a hint"
+    );
+    assert_eq!(
+        page.style("c").surround.padding.left,
         LengthPercentage::Px(4.0),
         "its table's cellpadding"
     );
-    assert_eq!(page.style("c").border_width.left, 1.0, "its table's border");
+    assert_eq!(page.style("c").border.width.left, 1.0, "its table's border");
     assert_eq!(
         page.style("o").rare_inherited.list_style_type,
         ListStyleType::UpperRoman
@@ -39,7 +43,7 @@ fn attributes_map_to_css_below_the_rules() {
     assert_eq!(page.style("o").rare.counter_reset[0].value, Some(2));
     assert_eq!(page.style("l").rare.counter_set[0].value, 9);
     assert_eq!(page.style("f").color, GREEN);
-    assert_eq!(page.style("h").width, px(40.0));
+    assert_eq!(page.style("h").box_data.width, px(40.0));
 }
 
 /// `contenteditable` true or plaintext-only wraps long words
@@ -160,13 +164,19 @@ fn a_tables_attributes_style_its_cells_again() {
     let mut page = Page::new(
         "<!doctype html><table id=t cellpadding=1><tbody><tr><td id=c>x</td></tr></tbody></table>",
     );
-    assert_eq!(page.style("c").padding.left, LengthPercentage::Px(1.0));
+    assert_eq!(
+        page.style("c").surround.padding.left,
+        LengthPercentage::Px(1.0)
+    );
     page.with("t", |cx, t| cx.set_attribute(t, "cellpadding", "6"));
     page.recalc();
-    assert_eq!(page.style("c").padding.left, LengthPercentage::Px(6.0));
+    assert_eq!(
+        page.style("c").surround.padding.left,
+        LengthPercentage::Px(6.0)
+    );
     page.with("t", |cx, t| cx.set_attribute(t, "border", "3"));
     page.recalc();
-    assert_eq!(page.style("c").border_width.left, 1.0);
+    assert_eq!(page.style("c").border.width.left, 1.0);
 }
 
 #[test]
@@ -186,9 +196,9 @@ fn hints_key_the_matched_properties_cache() {
     let mut page = Page::new(
         "<!doctype html><table><tr><td id=a width=50>a<td id=b width=60>b<td id=c width=50>c</table>",
     );
-    assert_eq!(page.style("a").width, px(50.0));
-    assert_eq!(page.style("b").width, px(60.0));
-    assert_eq!(page.style("c").width, px(50.0));
+    assert_eq!(page.style("a").box_data.width, px(50.0));
+    assert_eq!(page.style("b").box_data.width, px(60.0));
+    assert_eq!(page.style("c").box_data.width, px(50.0));
 }
 
 /// Only HTML elements have HTML's hints.
@@ -210,7 +220,7 @@ fn another_namespaces_element_has_no_hints() {
         cx.append_child(d, cell).unwrap();
     });
     page.recalc();
-    assert_eq!(page.style("x").width, Size::Auto);
+    assert_eq!(page.style("x").box_data.width, Size::Auto);
 }
 
 /// A cell's table is its row's parent, or its row group's: a cell put
@@ -234,9 +244,12 @@ fn a_cell_outside_a_row_has_no_table() {
         cx.append_child(g, cell).unwrap();
     });
     page.recalc();
-    assert_eq!(page.style("c").padding.left, LengthPercentage::Px(4.0));
     assert_eq!(
-        page.style("out").padding.left,
+        page.style("c").surround.padding.left,
+        LengthPercentage::Px(4.0)
+    );
+    assert_eq!(
+        page.style("out").surround.padding.left,
         LengthPercentage::Px(1.0),
         "the UA stylesheet's, not its table's"
     );
@@ -270,11 +283,11 @@ fn svg_presentation_attributes() {
         LengthPercentage::Px(0.0),
         "no `r` on a rect"
     );
-    assert_eq!(rect.width, px(10.0));
+    assert_eq!(rect.box_data.width, px(10.0));
     assert_eq!(rect.svg_non_inherited.x, LengthPercentage::Px(2.0));
     let none = page.style("g").svg.fill.clone();
     assert_eq!(rect.svg.fill, none, "nonsense ignored");
-    assert!(!rect.transform.is_empty());
+    assert!(!rect.effects.transform.is_empty());
     assert!(page.style("p").svg_non_inherited.d.is_some());
     assert_eq!(
         page.style("a").svg.fill,
@@ -310,16 +323,20 @@ fn dynamic_dir_bdi_contenteditable_and_svg_single_pass_hints() {
         let row = crate::find(cx, page.document.get(cx.gc), "row").unwrap();
         let td = cx.first_child(row).unwrap();
         assert_eq!(cx.attribute_count(td), 0);
-        cx.computed_style(td, &page.token).unwrap().padding.left
+        cx.computed_style(td, &page.token)
+            .unwrap()
+            .surround
+            .padding
+            .left
     });
     assert_eq!(zero_attr_td_padding, LengthPercentage::Px(4.0));
     assert_eq!(
         page.style("r1").svg.fill,
         SvgPaint::Color(StyleColor::Rgba(GREEN))
     );
-    assert_eq!(page.style("r1").width, px(12.0));
-    assert_eq!(page.style("r2").width, px(12.0));
-    assert_eq!(page.style("r3").width, px(12.0));
+    assert_eq!(page.style("r1").box_data.width, px(12.0));
+    assert_eq!(page.style("r2").box_data.width, px(12.0));
+    assert_eq!(page.style("r3").box_data.width, px(12.0));
 
     // A namespaced `x:fill` attribute on an SVG element is NOT a presentation attribute.
     let default_fill = page.style("rns").svg.fill.clone();

@@ -172,8 +172,9 @@ impl<'t, 'd, 'gc> Capture<'t, 'd, 'gc> {
             .iter()
             .find_map(|e| {
                 let style = e.computed_style()?;
-                (!style.transform.is_empty() || e.attribute(SvgAttr::GradientTransform).is_some())
-                    .then(|| style.transform.clone())
+                (!style.effects.transform.is_empty()
+                    || e.attribute(SvgAttr::GradientTransform).is_some())
+                .then(|| style.effects.transform.clone())
             })
             .unwrap_or_default();
         let stops = chain

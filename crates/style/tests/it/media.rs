@@ -32,7 +32,7 @@ impl Page {
 }
 
 fn width(style: &ComputedStyle) -> Option<f32> {
-    match style.width {
+    match style.box_data.width {
         Size::LengthPercentage(LengthPercentage::Px(px)) => Some(px),
         _ => None,
     }

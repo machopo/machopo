@@ -194,7 +194,7 @@ impl Painter<'_> {
         // Its outline (a focus ring) after what it draws, around that, in
         // its own space: turned with it (`SVGModelObjectPainter::
         // PaintOutline`).
-        if node.style.outline_style.is_drawn()
+        if node.style.rare.outline_style.is_drawn()
             && let Some(rect) = outline_rect(node)
         {
             let state = self.pre.svg_states[&(node as *const SvgNode)];

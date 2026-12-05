@@ -284,9 +284,9 @@ fn webkit_boxes() {
         [None, Some(2), Some(2), Some(2), None]
     );
     assert_eq!(v("d", "display"), "inline");
-    assert_eq!(styles["d"].effective_z_index, Some(3));
+    assert_eq!(styles["d"].box_data.effective_z_index, Some(3));
     assert_eq!(v("i", "display"), "block");
-    assert_eq!(styles["i"].effective_z_index, Some(3));
+    assert_eq!(styles["i"].box_data.effective_z_index, Some(3));
 }
 
 /// The text decorations' properties: lengths in px, percentages kept (of

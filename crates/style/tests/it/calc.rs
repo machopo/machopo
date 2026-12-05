@@ -118,18 +118,18 @@ fn computed() {
            <p id=e style='width: calc(50%); line-height: calc(1em + 50%)'>
          </div>",
     );
-    assert_eq!(s["a"].width, px(25.0));
+    assert_eq!(s["a"].box_data.width, px(25.0));
     assert_eq!(
-        s["a"].height,
+        s["a"].box_data.height,
         Size::LengthPercentage(LengthPercentage::Calc {
             px: -10.0,
             percent: 50.0,
             non_negative: true,
         })
     );
-    assert_eq!(s["b"].width, px(10.0));
+    assert_eq!(s["b"].box_data.width, px(10.0));
     assert_eq!(
-        s["b"].margin.left,
+        s["b"].surround.margin.left,
         LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Calc {
             px: 10.0,
             percent: 10.0,
@@ -137,18 +137,18 @@ fn computed() {
         })
     );
     // Clamped where negative isn't allowed, kept where it is.
-    assert_eq!(s["b"].padding.left, LengthPercentage::Px(0.0));
+    assert_eq!(s["b"].surround.padding.left, LengthPercentage::Px(0.0));
     assert_eq!(
-        s["b"].margin.top,
+        s["b"].surround.margin.top,
         LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(-5.0))
     );
     // `em` in `font-size` is the parent's, elsewhere the element's own.
     assert_eq!(s["c"].font.size, 12.0);
-    assert_eq!(s["c"].width, px(12.0));
+    assert_eq!(s["c"].box_data.width, px(12.0));
     // A percentage in `font-size` is of the parent's.
     assert_eq!(s["d"].font.size, 22.0);
     assert_eq!(
-        s["e"].width,
+        s["e"].box_data.width,
         Size::LengthPercentage(LengthPercentage::Percent(50.0))
     );
     // `line-height`'s percentage is of the font size.
@@ -163,14 +163,14 @@ fn with_var() {
          <p id=b style='width: calc(var(--gap) * 2)'>",
     );
     assert_eq!(
-        s["a"].width,
+        s["a"].box_data.width,
         Size::LengthPercentage(LengthPercentage::Calc {
             px: -24.0,
             percent: 100.0,
             non_negative: true,
         })
     );
-    assert_eq!(s["b"].width, px(16.0));
+    assert_eq!(s["b"].box_data.width, px(16.0));
 }
 
 /// Values too big for an f32, infinite or NaN (css-values-4's constants,
@@ -233,7 +233,7 @@ fn huge_and_non_finite_values_as_chrome_has_them() {
     // Not what CSSOM reads back (a used value, once laid out), but what
     // layout gets: each part of a length-percentage in range.
     assert_eq!(
-        s["g"].margin.right,
+        s["g"].surround.margin.right,
         LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Calc {
             px: computed_style::MAX_CSS_LENGTH,
             percent: computed_style::MAX_CSS_LENGTH,
@@ -241,14 +241,14 @@ fn huge_and_non_finite_values_as_chrome_has_them() {
         })
     );
     assert_eq!(
-        s["g"].padding.left,
+        s["g"].surround.padding.left,
         LengthPercentage::Percent(computed_style::MAX_CSS_LENGTH)
     );
     // NaN is 0, not a NaN CSSOM would write as 0 too.
-    assert_eq!(s["c"].width, px(0.0));
+    assert_eq!(s["c"].box_data.width, px(0.0));
     assert_eq!(s["c"].opacity, 0.0);
     assert_eq!(
-        s["h"].margin.left,
+        s["h"].surround.margin.left,
         LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(0.0))
     );
     for (id, property, value) in [
@@ -324,14 +324,14 @@ fn numbers_integers_and_angles_are_worked_out_when_parsed() {
     let a = &s["a"];
     assert_eq!(a.opacity, 0.5);
     // Integers round to the nearest, halves up.
-    assert_eq!(a.z_index, Some(3));
-    assert_eq!(a.order, -1);
+    assert_eq!(a.box_data.z_index, Some(3));
+    assert_eq!(a.flex.order, -1);
     // Clamped to what the property takes.
-    assert_eq!(a.flex_grow, 0.0);
+    assert_eq!(a.flex.flex_grow, 0.0);
     assert_eq!(a.font.weight, 1000.0);
     assert_eq!(a.line_height, computed_style::LineHeight::Number(1.5));
     assert_eq!(
-        a.transform[..],
+        a.effects.transform[..],
         [computed_style::TransformOperation::Scale(4.0, 1.0)]
     );
     for id in ["b", "c"] {
@@ -366,19 +366,19 @@ fn viewport_units() {
     assert!(!page.set_viewport(gfx::SizeF::new(800.0, 600.0), 1.0));
     page.recalc();
     let w = page.style("w");
-    assert_eq!(w.width, px(400.0));
-    assert_eq!(w.height, px(60.0));
+    assert_eq!(w.box_data.width, px(400.0));
+    assert_eq!(w.box_data.height, px(60.0));
     assert_eq!(
-        w.margin.left,
+        w.surround.margin.left,
         LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(790.0))
     );
     assert!(w.has_viewport_units);
     let m = page.style("m");
-    assert_eq!(m.width, px(60.0));
-    assert_eq!(m.height, px(80.0));
-    assert_eq!(m.padding.left, LengthPercentage::Px(80.0));
+    assert_eq!(m.box_data.width, px(60.0));
+    assert_eq!(m.box_data.height, px(80.0));
+    assert_eq!(m.surround.padding.left, LengthPercentage::Px(80.0));
     assert_eq!(page.style("v").font.size, 16.0);
-    assert_eq!(page.style("child").width, px(160.0));
+    assert_eq!(page.style("child").box_data.width, px(160.0));
     assert!(!page.style("plain").has_viewport_units);
     // The child's `em` uses the parent's computed px: no viewport of its
     // own.
@@ -393,10 +393,10 @@ fn viewport_units() {
         "the same again"
     );
     page.recalc();
-    assert_eq!(page.style("w").width, px(500.0));
-    assert_eq!(page.style("m").width, px(50.0));
+    assert_eq!(page.style("w").box_data.width, px(500.0));
+    assert_eq!(page.style("m").box_data.width, px(50.0));
     assert_eq!(page.style("v").font.size, 20.0);
-    assert_eq!(page.style("child").width, px(200.0));
+    assert_eq!(page.style("child").box_data.width, px(200.0));
     assert!(std::sync::Arc::ptr_eq(&page.style("plain"), &plain));
     drop(page);
 
@@ -626,7 +626,7 @@ fn the_other_math_functions_computed() {
     let s = styles(&format!("<div style='font-size: 10px'>{html}</div>"));
     for (i, (value, px)) in cases.iter().enumerate() {
         assert_eq!(
-            s[&format!("p{i}")].margin.left,
+            s[&format!("p{i}")].surround.margin.left,
             LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(*px)),
             "{value}"
         );
@@ -636,11 +636,11 @@ fn the_other_math_functions_computed() {
         "<p id=a style='width: round(10%, 3%)'><p id=b style='width: calc(10% * sign(1em))'>",
     );
     assert_eq!(
-        s["a"].width,
+        s["a"].box_data.width,
         Size::LengthPercentage(LengthPercentage::Percent(9.0))
     );
     assert_eq!(
-        s["b"].width,
+        s["b"].box_data.width,
         Size::LengthPercentage(LengthPercentage::Percent(10.0))
     );
 }

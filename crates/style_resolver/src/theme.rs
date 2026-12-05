@@ -93,15 +93,17 @@ const MENU_LIST_INNER: &str = "-internal-menulist-inner";
 pub(crate) fn adjust_menu_list_inner(style: &mut ComputedStyle, select: &ComputedStyle) {
     if select.effective_appearance != EffectiveAppearance::None {
         let px = |px| LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(px));
-        style.margin.left = px(4.0);
-        style.margin.right = px(16.0);
-        style.padding.top = LengthPercentage::Px(1.0);
-        style.padding.bottom = LengthPercentage::Px(1.0);
+        let surround = style.surround_mut();
+        surround.margin.left = px(4.0);
+        surround.margin.right = px(16.0);
+        surround.padding.top = LengthPercentage::Px(1.0);
+        surround.padding.bottom = LengthPercentage::Px(1.0);
     }
-    if select.align_items == ItemAlignment::Center {
-        style.margin.top = LengthPercentageOrAuto::Auto;
-        style.margin.bottom = LengthPercentageOrAuto::Auto;
-        style.align_self = Some(ItemAlignment::Start);
+    if select.flex.align_items == ItemAlignment::Center {
+        let surround = style.surround_mut();
+        surround.margin.top = LengthPercentageOrAuto::Auto;
+        surround.margin.bottom = LengthPercentageOrAuto::Auto;
+        style.flex_mut().align_self = Some(ItemAlignment::Start);
     }
 }
 
@@ -213,11 +215,15 @@ pub(crate) fn adjust_style(style: &mut ComputedStyle) {
         }
         _ => (None, None),
     };
-    for (size, theirs) in [(&mut style.width, width), (&mut style.height, height)] {
-        if let Some(theirs) = theirs
-            && *size == Size::Auto
-        {
-            *size = Size::LengthPercentage(LengthPercentage::Px(theirs));
+    let set_width = width.filter(|_| style.box_data.width == Size::Auto);
+    let set_height = height.filter(|_| style.box_data.height == Size::Auto);
+    if set_width.is_some() || set_height.is_some() {
+        let box_data = style.box_data_mut();
+        if let Some(w) = set_width {
+            box_data.width = Size::LengthPercentage(LengthPercentage::Px(w));
+        }
+        if let Some(h) = set_height {
+            box_data.height = Size::LengthPercentage(LengthPercentage::Px(h));
         }
     }
 }

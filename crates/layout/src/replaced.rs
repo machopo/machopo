@@ -273,8 +273,8 @@ impl Replaced {
     pub(crate) fn fills_width(&self, style: &ComputedStyle) -> bool {
         self.natural_dimensions() == (None, None)
             && self.ratio().is_some()
-            && style.width.length_percentage().is_none()
-            && style.height.length_percentage().is_none()
+            && style.box_data.width.length_percentage().is_none()
+            && style.box_data.height.length_percentage().is_none()
     }
 
     /// A replaced flex item's content size given what is known of it: the
@@ -328,17 +328,23 @@ impl Replaced {
             // A `max-*` below the `min-*` is the `min-*` (§ 10.4).
             (min, max.max(min))
         };
-        let (min_w, max_w) = bounds(style.min_width, style.max_width, percent_base, &|w| {
-            extra.to_content_width(w)
-        });
-        let (min_h, max_h) = bounds(style.min_height, style.max_height, None, &|h| {
-            extra.to_content_height(h)
-        });
+        let (min_w, max_w) = bounds(
+            style.box_data.min_width,
+            style.box_data.max_width,
+            percent_base,
+            &|w| extra.to_content_width(w),
+        );
+        let (min_h, max_h) = bounds(
+            style.box_data.min_height,
+            style.box_data.max_height,
+            None,
+            &|h| extra.to_content_height(h),
+        );
         let clamp_w = |w: f32| w.clamp(min_w, max_w);
         let clamp_h = |h: f32| h.clamp(min_h, max_h);
         let (w, h) = (size.width, size.height);
-        let width_auto = specified(sized(style.width), percent_base).is_none();
-        let height_auto = specified(sized(style.height), None).is_none();
+        let width_auto = specified(sized(style.box_data.width), percent_base).is_none();
+        let height_auto = specified(sized(style.box_data.height), None).is_none();
         let ratio = self.sizing_ratio(style).filter(|_| w > 0.0 && h > 0.0);
         let (width, height) = match (width_auto, height_auto, ratio) {
             (false, true, Some(r)) => {
@@ -408,8 +414,10 @@ impl Replaced {
     ) -> SizeF {
         use computed_style::Contain;
         let extra = Extra::of(style, percent_base.unwrap_or(0.0));
-        let width = specified(sized(style.width), percent_base).map(|w| extra.to_content_width(w));
-        let height = specified(sized(style.height), None).map(|h| extra.to_content_height(h));
+        let width =
+            specified(sized(style.box_data.width), percent_base).map(|w| extra.to_content_width(w));
+        let height =
+            specified(sized(style.box_data.height), None).map(|h| extra.to_content_height(h));
         let contain = crate::applied_containment(style);
         let (natural, ratio) = if contain.contains(Contain::SIZE) {
             (Some(SizeF::new(0.0, 0.0)), None)
@@ -443,8 +451,8 @@ impl Replaced {
                             |m: LengthPercentageOrAuto| specified(m, Some(base)).unwrap_or(0.0);
                         (base
                             - extra.horizontal
-                            - margin(style.margin.left)
-                            - margin(style.margin.right))
+                            - margin(style.surround.margin.left)
+                            - margin(style.surround.margin.right))
                         .max(0.0)
                     });
                     (width, width / ratio)
@@ -488,11 +496,11 @@ struct Extra {
 impl Extra {
     fn of(style: &ComputedStyle, percent_base: f32) -> Self {
         let lp = |v: LengthPercentage| v.resolve(percent_base);
-        let (p, b) = (&style.padding, &style.border_width);
+        let (p, b) = (&style.surround.padding, &style.border.width);
         Self {
             horizontal: lp(p.left) + lp(p.right) + b.left + b.right,
             vertical: lp(p.top) + lp(p.bottom) + b.top + b.bottom,
-            border_box: style.box_sizing == BoxSizing::BorderBox,
+            border_box: style.box_data.box_sizing == BoxSizing::BorderBox,
         }
     }
 
@@ -536,11 +544,11 @@ mod tests {
                 computed_style::Size::LengthPercentage(v)
             }
         };
-        Arc::new(ComputedStyle {
-            width: size(width),
-            height: size(height),
-            ..ComputedStyle::initial()
-        })
+        let mut style = ComputedStyle::initial();
+        let box_data = style.box_data_mut();
+        box_data.width = size(width);
+        box_data.height = size(height);
+        Arc::new(style)
     }
 
     fn px(v: f32) -> LengthPercentageOrAuto {
@@ -647,25 +655,23 @@ mod tests {
     #[test]
     fn border_box_sizing_and_min_max() {
         let image = loaded(40, 30);
-        let style = Arc::new(ComputedStyle {
-            width: computed_style::Size::LengthPercentage(LengthPercentage::Px(60.0)),
-            box_sizing: BoxSizing::BorderBox,
-            padding: computed_style::Sides {
-                left: LengthPercentage::Px(10.0),
-                right: LengthPercentage::Px(10.0),
-                ..ComputedStyle::initial().padding
-            },
-            ..ComputedStyle::initial()
-        });
+        let mut style = ComputedStyle::initial();
+        let box_data = style.box_data_mut();
+        box_data.width = computed_style::Size::LengthPercentage(LengthPercentage::Px(60.0));
+        box_data.box_sizing = BoxSizing::BorderBox;
+        let padding = &mut style.surround_mut().padding;
+        padding.left = LengthPercentage::Px(10.0);
+        padding.right = LengthPercentage::Px(10.0);
+        let style = Arc::new(style);
         // 60px border box, 20px of padding: 40px content, 30px high.
         assert_eq!(
             image.content_size(&style, Some(200.0)),
             SizeF::new(40.0, 30.0)
         );
-        let style = Arc::new(ComputedStyle {
-            max_width: LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(20.0)),
-            ..ComputedStyle::initial()
-        });
+        let mut style = ComputedStyle::initial();
+        style.box_data_mut().max_width =
+            LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(20.0));
+        let style = Arc::new(style);
         assert_eq!(image.content_size(&style, Some(200.0)).width, 20.0);
     }
 
@@ -679,13 +685,12 @@ mod tests {
         let max = |v: f32| LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(v));
         let none = LengthPercentageOrNone::None;
         let size = |width, height, min: [f32; 2], max: [LengthPercentageOrNone; 2]| {
-            let style = ComputedStyle {
-                min_width: px(min[0]),
-                min_height: px(min[1]),
-                max_width: max[0],
-                max_height: max[1],
-                ..(*with(width, height)).clone()
-            };
+            let mut style = (*with(width, height)).clone();
+            let box_data = style.box_data_mut();
+            box_data.min_width = px(min[0]);
+            box_data.min_height = px(min[1]);
+            box_data.max_width = max[0];
+            box_data.max_height = max[1];
             let size = image.content_size(&style, Some(500.0));
             (size.width, size.height)
         };
@@ -736,17 +741,16 @@ mod tests {
     fn min_and_max_of_the_border_box() {
         let image = loaded(200, 100);
         let five = LengthPercentage::Px(5.0);
-        let style = ComputedStyle {
-            box_sizing: BoxSizing::BorderBox,
-            padding: computed_style::Sides {
-                top: five,
-                right: five,
-                bottom: five,
-                left: five,
-            },
-            max_width: LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(60.0)),
-            min_height: px(40.0),
-            ..(*with(AUTO, AUTO)).clone()
+        let mut style = (*with(AUTO, AUTO)).clone();
+        let box_data = style.box_data_mut();
+        box_data.box_sizing = BoxSizing::BorderBox;
+        box_data.max_width = LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(60.0));
+        box_data.min_height = px(40.0);
+        style.surround_mut().padding = computed_style::Sides {
+            top: five,
+            right: five,
+            bottom: five,
+            left: five,
         };
         let size = image.content_size(&style, Some(500.0));
         assert_eq!((size.width, size.height), (50.0, 30.0));

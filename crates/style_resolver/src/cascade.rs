@@ -661,11 +661,14 @@ pub fn adjust(
     // `z-index` applies to positioned boxes and to flex and grid items, a
     // `-webkit-box`'s items too: Blink's `StyleAdjuster` sets its
     // effective value.
-    style.effective_z_index = if style.is_positioned() || in_flex_or_grid || in_webkit_box {
-        style.z_index
+    let effective_z_index = if style.is_positioned() || in_flex_or_grid || in_webkit_box {
+        style.box_data.z_index
     } else {
         None
     };
+    if style.box_data.effective_z_index != effective_z_index {
+        style.box_data_mut().effective_z_index = effective_z_index;
+    }
     match pseudo {
         // A marker is laid out as its position says, whatever its
         // `display` (which doesn't apply to it): an outside one as an
@@ -674,7 +677,7 @@ pub fn adjust(
         // AdjustStyleForMarker`). Its `content: normal` is its
         // `list-style-type`'s.
         Some(PseudoId::Marker) => {
-            style.display = match parent.list_style_position {
+            style.display = match parent.rare_inherited.list_style_position {
                 ListStylePosition::Outside => Display::InlineBlock,
                 ListStylePosition::Inside => Display::Inline,
             };
@@ -1219,7 +1222,7 @@ mod tests {
         let cascaded = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
         assert_eq!(cascaded.style.font.size, 24.0);
         assert_eq!(
-            cascaded.style.width,
+            cascaded.style.box_data.width,
             computed_style::Size::LengthPercentage(LengthPercentage::Px(48.0))
         );
 
@@ -1233,7 +1236,7 @@ mod tests {
         let cascaded = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
         assert_eq!(cascaded.style.font.size, 16.0);
         assert_eq!(
-            cascaded.style.width,
+            cascaded.style.box_data.width,
             computed_style::Size::LengthPercentage(LengthPercentage::Px(32.0))
         );
 
@@ -1245,7 +1248,7 @@ mod tests {
         let cascaded = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
         assert_eq!(cascaded.style.font.size, 32.0);
         assert_eq!(
-            cascaded.style.width,
+            cascaded.style.box_data.width,
             computed_style::Size::LengthPercentage(LengthPercentage::Px(64.0))
         );
 
@@ -1259,7 +1262,7 @@ mod tests {
             cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, Some(20.0));
         assert_eq!(cascaded.style.font.size, 20.0);
         assert_eq!(
-            cascaded.style.width,
+            cascaded.style.box_data.width,
             computed_style::Size::LengthPercentage(LengthPercentage::Px(40.0))
         );
     }
@@ -1301,7 +1304,7 @@ mod tests {
         );
         // In RTL, `margin-inline-start` maps to `margin-right`, which is later in `high`.
         assert_eq!(
-            cascaded.style.margin.right,
+            cascaded.style.surround.margin.right,
             computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(5.0))
         );
         // UA `!important` beat author `background-color`, so `author.background` is false;

@@ -65,7 +65,7 @@ impl Mapping {
 /// one.
 pub fn box_transform(fragment: &BoxFragment) -> Option<Transform> {
     let size = fragment.size;
-    let reference = match fragment.style.rare.transform_box {
+    let reference = match fragment.style.effects.transform_box {
         TransformBox::ContentBox | TransformBox::FillBox => {
             let (border, padding) = (&fragment.border, &fragment.padding);
             let (left, top) = (border.left + padding.left, border.top + padding.top);
@@ -801,10 +801,12 @@ fn used_inset(fragment: &BoxFragment, parent: Option<(&BoxFragment, PointF)>) ->
         };
         let (left, top) = (at.x - m.left - b.left, at.y - m.top - b.top);
         return [
-            computed(style.inset.top, height).unwrap_or(top),
-            computed(style.inset.right, width).unwrap_or(width - left - fragment.size.width),
-            computed(style.inset.bottom, height).unwrap_or(height - top - fragment.size.height),
-            computed(style.inset.left, width).unwrap_or(left),
+            computed(style.surround.inset.top, height).unwrap_or(top),
+            computed(style.surround.inset.right, width)
+                .unwrap_or(width - left - fragment.size.width),
+            computed(style.surround.inset.bottom, height)
+                .unwrap_or(height - top - fragment.size.height),
+            computed(style.surround.inset.left, width).unwrap_or(left),
         ];
     }
     if style.position == computed_style::Position::Relative {
@@ -819,12 +821,12 @@ fn used_inset(fragment: &BoxFragment, parent: Option<(&BoxFragment, PointF)>) ->
         // As above: an inset it was given keeps its computed value; an
         // `auto` one is the other side's, negated (CSS 2 § 9.4.3), or 0.
         let (top, bottom) = (
-            computed(style.inset.top, height),
-            computed(style.inset.bottom, height),
+            computed(style.surround.inset.top, height),
+            computed(style.surround.inset.bottom, height),
         );
         let (left, right) = (
-            computed(style.inset.left, width),
-            computed(style.inset.right, width),
+            computed(style.surround.inset.left, width),
+            computed(style.surround.inset.right, width),
         );
         return [
             top.unwrap_or(-bottom.unwrap_or(0.0)),
@@ -845,10 +847,10 @@ fn used_inset(fragment: &BoxFragment, parent: Option<(&BoxFragment, PointF)>) ->
             LengthPercentageOrAuto::LengthPercentage(v) => v.resolve(basis),
         };
         return [
-            computed(style.inset.top, height),
-            computed(style.inset.right, width),
-            computed(style.inset.bottom, height),
-            computed(style.inset.left, width),
+            computed(style.surround.inset.top, height),
+            computed(style.surround.inset.right, width),
+            computed(style.surround.inset.bottom, height),
+            computed(style.surround.inset.left, width),
         ];
     }
     [0.0; 4]

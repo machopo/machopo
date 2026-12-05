@@ -1,12 +1,10 @@
-//! `ComputedStyle`'s shared groups: the rare non-inherited properties, the
-//! rare inherited ones, the font, the background layers' lists and the SVG
-//! properties
-//! are each one `Arc` that styles share until one of them is set, and
-//! compare by their values.
+//! `ComputedStyle`'s shared groups: each inherited and non-inherited
+//! property group is an `Arc` that styles share until a property in that
+//! group differs from its starting value, and compares by value.
 
 use std::sync::Arc;
 
-use computed_style::ComputedStyle;
+use computed_style::{BorderData, BorderStyle, ComputedStyle, Sides};
 
 use crate::Page;
 
@@ -130,6 +128,12 @@ fn styles_compare_by_the_groups_values() {
     copied.svg_mut();
     copied.svg_non_inherited_mut();
     copied.rare_inherited_mut();
+    copied.box_data_mut();
+    copied.surround_mut();
+    copied.border_mut();
+    copied.flex_mut();
+    copied.effects_mut();
+    copied.transitions_mut();
     assert!(!Arc::ptr_eq(&initial.rare, &copied.rare));
     assert!(!Arc::ptr_eq(&initial.svg, &copied.svg));
     assert!(!Arc::ptr_eq(
@@ -140,6 +144,12 @@ fn styles_compare_by_the_groups_values() {
         &initial.rare_inherited,
         &copied.rare_inherited
     ));
+    assert!(!Arc::ptr_eq(&initial.box_data, &copied.box_data));
+    assert!(!Arc::ptr_eq(&initial.surround, &copied.surround));
+    assert!(!Arc::ptr_eq(&initial.border, &copied.border));
+    assert!(!Arc::ptr_eq(&initial.flex, &copied.flex));
+    assert!(!Arc::ptr_eq(&initial.effects, &copied.effects));
+    assert!(!Arc::ptr_eq(&initial.transitions, &copied.transitions));
     assert!(initial.same_inherited(&copied));
     assert_eq!(initial, copied);
     copied.svg_non_inherited_mut().x = computed_style::LengthPercentage::Px(4.0);
@@ -154,4 +164,158 @@ fn styles_compare_by_the_groups_values() {
     assert_eq!(initial, copied, "the initial value again");
     copied.rare_mut().grid_row_start = computed_style::GridLine::Span(2);
     assert_ne!(initial, copied);
+}
+
+/// Every non-inherited group (`box_data`, `surround`, `border`, `flex`,
+/// `effects`, `transitions`, `rare`) shares its initial `Arc` until one of
+/// its own properties is set to a non-initial value, and setting one group
+/// leaves all other groups shared (notably `transform` does not clone
+/// `rare`).
+#[test]
+fn non_inherited_groups_share_initial_independently() {
+    let s = styles(
+        "<!DOCTYPE html>\
+         <div id=a></div><div id=b style='color: red'></div>\
+         <div id=sized style='width: 10px'></div>\
+         <div id=margined style='margin-top: 4px'></div>\
+         <div id=bordered style='border: 1px solid red'></div>\
+         <div id=flexed style='flex-grow: 1'></div>\
+         <div id=transformed style='transform: translateX(5px)'></div>\
+         <div id=origin style='transform-origin: 0 0'></div>\
+         <div id=shadowed style='box-shadow: 1px 1px black'></div>\
+         <div id=transitioned style='transition-duration: 1s'></div>\
+         <div id=outlined style='outline: 2px solid blue'></div>",
+    );
+    // Plain elements share every non-inherited group, and unbordered ones
+    // point directly at the initial border singleton.
+    assert!(Arc::ptr_eq(&s["a"].box_data, &s["b"].box_data));
+    assert!(Arc::ptr_eq(&s["a"].surround, &s["b"].surround));
+    assert!(Arc::ptr_eq(&s["a"].border, &s["b"].border));
+    assert!(Arc::ptr_eq(&s["a"].border, &BorderData::initial_arc()));
+    assert!(Arc::ptr_eq(&s["a"].flex, &s["b"].flex));
+    assert!(Arc::ptr_eq(&s["a"].effects, &s["b"].effects));
+    assert!(Arc::ptr_eq(&s["a"].transitions, &s["b"].transitions));
+    assert!(Arc::ptr_eq(&s["a"].rare, &s["b"].rare));
+
+    // Each group splits independently without disturbing siblings.
+    assert!(!Arc::ptr_eq(&s["a"].box_data, &s["sized"].box_data));
+    assert!(Arc::ptr_eq(&s["a"].surround, &s["sized"].surround));
+    assert!(Arc::ptr_eq(&s["a"].border, &s["sized"].border));
+    assert!(Arc::ptr_eq(&s["a"].flex, &s["sized"].flex));
+    assert!(Arc::ptr_eq(&s["a"].effects, &s["sized"].effects));
+    assert!(Arc::ptr_eq(&s["a"].transitions, &s["sized"].transitions));
+
+    assert!(!Arc::ptr_eq(&s["a"].surround, &s["margined"].surround));
+    assert!(Arc::ptr_eq(&s["a"].box_data, &s["margined"].box_data));
+
+    assert!(!Arc::ptr_eq(&s["a"].border, &s["bordered"].border));
+    assert!(Arc::ptr_eq(&s["a"].box_data, &s["bordered"].box_data));
+    assert!(Arc::ptr_eq(&s["a"].rare, &s["bordered"].rare));
+
+    assert!(!Arc::ptr_eq(&s["a"].flex, &s["flexed"].flex));
+    assert!(Arc::ptr_eq(&s["a"].box_data, &s["flexed"].box_data));
+
+    // `transform`, `transform-origin`, and `box-shadow` split `effects`,
+    // keeping `rare` shared.
+    for id in ["transformed", "origin", "shadowed"] {
+        assert!(!Arc::ptr_eq(&s["a"].effects, &s[id].effects), "{id}");
+        assert!(Arc::ptr_eq(&s["a"].rare, &s[id].rare), "{id} keeps rare");
+        assert!(Arc::ptr_eq(&s["a"].box_data, &s[id].box_data), "{id}");
+    }
+
+    assert!(!Arc::ptr_eq(
+        &s["a"].transitions,
+        &s["transitioned"].transitions
+    ));
+    assert!(Arc::ptr_eq(&s["a"].rare, &s["transitioned"].rare));
+
+    // `outline` lives in `rare`, keeping `effects` and `border` shared.
+    assert!(!Arc::ptr_eq(&s["a"].rare, &s["outlined"].rare));
+    assert!(Arc::ptr_eq(&s["a"].effects, &s["outlined"].effects));
+    assert!(Arc::ptr_eq(&s["a"].border, &s["outlined"].border));
+}
+
+/// No-op CSS resets (`margin: 0`, `padding: 0`, `border: none`, `border: 0`,
+/// `outline: none`, `box-sizing: content-box`) preserve shared `Arc`s, and
+/// `finish` zeroes undrawn border sides while preserving `hidden` style.
+#[test]
+fn noop_resets_and_border_finish_preserve_sharing_and_widths() {
+    let s = styles(
+        "<!DOCTYPE html>\
+         <div id=base></div>\
+         <div id=reset style='margin: 0; padding: 0; border: none; outline: none; \
+             box-sizing: content-box; transform: none; box-shadow: none; flex-grow: 0; \
+             transition-duration: 0s'></div>\
+         <div id=bzero style='border: 0'></div>\
+         <div id=bwidth style='border-width: 5px'></div>\
+         <div id=partial style='border-width: 5px; border-top-style: solid'></div>\
+         <div id=hidden style='border: 4px hidden red'></div>",
+    );
+    assert!(Arc::ptr_eq(&s["base"].surround, &s["reset"].surround));
+    assert!(Arc::ptr_eq(&s["base"].border, &s["reset"].border));
+    assert!(Arc::ptr_eq(&s["base"].rare, &s["reset"].rare));
+    assert!(Arc::ptr_eq(&s["base"].box_data, &s["reset"].box_data));
+    assert!(Arc::ptr_eq(&s["base"].effects, &s["reset"].effects));
+    assert!(Arc::ptr_eq(&s["base"].flex, &s["reset"].flex));
+    assert!(Arc::ptr_eq(&s["base"].transitions, &s["reset"].transitions));
+
+    // `border: 0` and undrawn `border-width: 5px` both finish back at the
+    // shared initial `BorderData` singleton with zero width.
+    for id in ["bzero", "bwidth"] {
+        assert!(
+            Arc::ptr_eq(&s[id].border, &BorderData::initial_arc()),
+            "{id} shares initial border singleton"
+        );
+        assert_eq!(s[id].border.width, Sides::all(0.0), "{id}");
+    }
+
+    // Only drawn sides keep their width; undrawn sides zero out.
+    assert_eq!(
+        s["partial"].border.width,
+        Sides {
+            top: 5.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }
+    );
+    assert_eq!(s["partial"].border.style.top, BorderStyle::Solid);
+
+    // `border-style: hidden` zeroes widths but preserves `BorderStyle::Hidden`
+    // and color (cannot be collapsed into `BorderData::initial_arc()`).
+    assert!(!Arc::ptr_eq(
+        &s["hidden"].border,
+        &BorderData::initial_arc()
+    ));
+    assert_eq!(s["hidden"].border.width, Sides::all(0.0));
+    assert_eq!(s["hidden"].border.style, Sides::all(BorderStyle::Hidden));
+}
+
+/// Table and list properties moved into `RareInherited` (`list-style-position`,
+/// `border-collapse`, `caption-side`, `empty-cells`) inherit by sharing the
+/// parent's `Arc`, and re-declaring the same value keeps the `Arc` shared.
+#[test]
+fn table_and_list_rare_inherited_share_with_parent() {
+    let s = styles(
+        "<!DOCTYPE html>\
+         <div id=parent style='border-collapse: collapse; list-style-position: inside; \
+             caption-side: bottom; empty-cells: hide'>\
+           <div id=child style='color: green'></div>\
+           <div id=same style='border-collapse: collapse; list-style-position: inside; \
+               caption-side: bottom; empty-cells: hide'></div>\
+           <div id=diff style='caption-side: top'></div>\
+         </div>",
+    );
+    assert!(Arc::ptr_eq(
+        &s["parent"].rare_inherited,
+        &s["child"].rare_inherited
+    ));
+    assert!(Arc::ptr_eq(
+        &s["parent"].rare_inherited,
+        &s["same"].rare_inherited
+    ));
+    assert!(!Arc::ptr_eq(
+        &s["parent"].rare_inherited,
+        &s["diff"].rare_inherited
+    ));
 }
